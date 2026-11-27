@@ -155,7 +155,7 @@ func (s *Server) hostRoom(r *http.Request, h *store.Host, row map[string]any) er
 		// machine resting as a save holds none). review pass 2: the form
 		// said "12.4 GB free" while 8 + 8 + 4 GB filled the 20 GB.
 		var held int64
-		if err := s.d.Pool.QueryRow(r.Context(), `select coalesce(sum((p.vm_size->>'mem_mib')::bigint), 0) << 20
+		if err := s.d.Pool.QueryRow(r.Context(), `select coalesce(sum((p.vm_size->>'mem_mib')::bigint), 0)::bigint << 20
 			  from projects p
 			  left join lateral (select resting, mem_rss from meter_samples m where m.project_id = p.id order by ts desc limit 1) l on true
 			 where p.host_id = $1 and p.destroyed_at is null and p.state in ('running', 'starting') and p.vm_size is not null

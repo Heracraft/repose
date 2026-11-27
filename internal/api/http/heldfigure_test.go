@@ -92,6 +92,8 @@ func TestCLIRestartPathShowsParkedThroughSamples(t *testing.T) {
 		}
 		return parked["waits_for"]
 	}
+	// A sample in the start's own second reads as from before it (I-225).
+	time.Sleep(1100 * time.Millisecond)
 	e.h.Fake.SetParkedForRestart(guest, true)
 	e.h.WaitFor("parked for the restart", func() bool { return waits() == "restart" })
 	// The api keys samples by the second (I-448).
