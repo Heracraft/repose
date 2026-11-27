@@ -311,6 +311,11 @@ func HostLsCmd(ctx context.Context, e *Env) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	for _, h := range hosts {
+		if h.Locked {
+			_, _ = fmt.Fprintf(e.Out, "%s: %s\n", h.Name, macLockedLine)
+		}
+	}
 	// On a Mac still holding design 1's appliance, which no longer runs
 	// (I-1684): the table shows its host not answering, and this is why.
 	if appliancePresent(e) {

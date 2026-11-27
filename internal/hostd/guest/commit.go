@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"context"
 	"errors"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/state"
@@ -85,8 +86,40 @@ func (m *Manager) commitRoom(guestID, class string) *Error {
 	if m.cfg.CommitMemMiB == 0 {
 		return nil
 	}
-	_, e := m.commitSize(&state.Guest{GuestID: guestID, Class: class})
+	g := &state.Guest{GuestID: guestID, Class: class}
+	_, e := m.commitSize(g)
+	if e != nil && m.saveForRoom(context.Background()) > 0 {
+		_, e = m.commitSize(g)
+	}
 	return e
+}
+
+// saveForRoom saves the guests resting by pause, whatever their rest's
+// length, when a start would be refused for the commit: a saved guest
+// holds none of it (I-1712), so the start gets the memory the resting
+// ones held instead of a refusal (DECISIONS I-1726: the early save "when
+// macOS is short" never fired, because macOS counts a paused VM's pages
+// as reclaimable, 91-93 percent free with 13.6 GB held; the refusal is
+// the signal that is true). It needs the session a save needs
+// (RestBySave), so on a locked Mac it saves nothing.
+func (m *Manager) saveForRoom(ctx context.Context) int {
+	if m.d.RestBySave == nil {
+		return 0
+	}
+	n := m.saveRests(ctx, true)
+	if n > 0 {
+		m.d.Log.Info("resting machines saved to make room for a start", "event", "guest_resting", "guests", n)
+	}
+	return n
+}
+
+// CommitFull reports whether the machines holding the commit leave no
+// room for one more machine of the host's size (I-1726).
+func (m *Manager) CommitFull() bool {
+	if m.cfg.CommitMemMiB == 0 {
+		return false
+	}
+	return m.committedMiB("")+m.classOf("").MemMiB > m.cfg.CommitMemMiB
 }
 
 // MinCommitVCPUs is the fewest vCPUs a machine starts with when the

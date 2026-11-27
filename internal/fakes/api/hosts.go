@@ -91,6 +91,8 @@ var hostNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 // is taken by the row of GET /internal/hosts, which is the edge's view
 // of the fleet and a different thing entirely.
 type OwnedHost struct {
+	// Locked: a Mac logged in with its screen locked (I-1726); SetHostLocked.
+	Locked          bool   `json:"locked,omitempty"`
 	ID              string `json:"id"`
 	Name            string `json:"name"`
 	State           string `json:"state"`
@@ -521,6 +523,18 @@ func (f *Fake) nextHostName(owner string) string {
 // ever makes a `registering` one, because in the real api a host
 // becomes `ready` by running hostd, which nothing here does; a test
 // about what a working host looks like starts from this.
+// SetHostLocked marks an owned host a Mac logged in with its screen
+// locked, as its hostd's heartbeat says (DECISIONS I-1726).
+func (f *Fake) SetHostLocked(id string, locked bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, h := range f.ownedHosts {
+		if h.ID == id {
+			h.Locked = locked
+		}
+	}
+}
+
 func (f *Fake) AddOwnedHost(name string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

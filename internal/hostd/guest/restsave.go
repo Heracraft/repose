@@ -246,6 +246,12 @@ func (m *Manager) UnsaveRests(ctx context.Context) int {
 // rest as save files again while the user is at the Mac. It returns how
 // many were saved.
 func (m *Manager) SaveRests(ctx context.Context) int {
+	return m.saveRests(ctx, false)
+}
+
+// saveRests is SaveRests; force saves every guest resting by pause
+// whatever its rest's length (saveForRoom).
+func (m *Manager) saveRests(ctx context.Context, force bool) int {
 	if m.d.RestBySave == nil {
 		return 0
 	}
@@ -253,7 +259,7 @@ func (m *Manager) SaveRests(ctx context.Context) int {
 	if err != nil {
 		return 0
 	}
-	tight := m.d.MemoryTight != nil && m.d.MemoryTight()
+	tight := force || (m.d.MemoryTight != nil && m.d.MemoryTight()) || m.CommitFull()
 	n := 0
 	for _, g := range gs {
 		if g.Resting == nil || g.State != StateRunning || m.restSaved(g) || !m.d.RestBySave(ctx, g.GuestID) {

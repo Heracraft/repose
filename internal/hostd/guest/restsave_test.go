@@ -305,3 +305,30 @@ func TestRestSaveSampleHoldsNoMemory(t *testing.T) {
 		t.Fatalf("saved: %d, want 0", m)
 	}
 }
+
+// DECISIONS I-1726: on a Mac whose commit is full of machines resting by
+// pause, a start saves them and gets their memory rather than being
+// refused (a fourth machine was refused while 13.6 GB sat paused,
+// review-mac-2 2026-11-27, because the early save waited for a macOS
+// free figure that never fell).
+func TestStartSavesRestingMachinesForRoom(t *testing.T) {
+	fh := newParkHarness(t, nil)
+	fh.m.cfg.CommitMemMiB = 16384
+	fh.m.d.CH = saveCH{parkCH{Fake: fh.chc, h: fh.harness}}
+	fh.m.d.RestBySave = func(context.Context, string) bool { return true }
+	fh.m.d.RestSaveAfter = time.Hour
+	fh.create(gid1)
+	fh.create(gid2)
+	fh.pauseOK(gid1)
+	fh.pauseOK(gid2)
+	if fh.m.restSaved(fh.guest(gid1)) || fh.m.restSaved(fh.guest(gid2)) {
+		t.Fatal("saved at the pause; this test needs them paused")
+	}
+	fh.create(gidC3)
+	if g := fh.guest(gidC3); g.State != StateRunning || g.MemMiB < MinCommitMiB {
+		t.Fatalf("third start: %s %d MiB", g.State, g.MemMiB)
+	}
+	if !fh.m.restSaved(fh.guest(gid1)) && !fh.m.restSaved(fh.guest(gid2)) {
+		t.Fatal("no resting machine was saved to make room")
+	}
+}

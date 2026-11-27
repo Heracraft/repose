@@ -296,7 +296,7 @@ func TestMacHostAddInstallsDesign2(t *testing.T) {
 		t.Errorf("the binaries are not root's: %v", m.sudo)
 	}
 	said := errOut.String()
-	for _, w := range []string{"mac-mini: installing repose on this Mac.", "fetching repose " + d2TestVersion, "waiting for mac-mini to join your account", "mac-mini joined your account in"} {
+	for _, w := range []string{"mac-mini: installing repose on this Mac.", "fetching repose " + d2TestVersion, "waiting for mac-mini to join your account", "mac-mini joined your account in", "While this Mac's screen is locked, resting machines keep their memory"} {
 		if !strings.Contains(said, w) {
 			t.Errorf("progress does not say %q:\n%s", w, said)
 		}

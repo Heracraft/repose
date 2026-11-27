@@ -3,6 +3,7 @@
 package app
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,5 +36,18 @@ func TestKeptClonesOnlyForLiveMachines(t *testing.T) {
 	got := keptClonesWanted(dir, map[string]bool{"live": true})
 	if len(got) != 1 || got[0] != "u/live/2026-11-26T10-00-00Z.img.zst" {
 		t.Fatalf("kept %v", got)
+	}
+}
+
+// The early save's signal is macOS's pressure level, not a free figure
+// macOS itself calls reclaimable (DECISIONS I-1726).
+func TestMemoryTightIsThePressureLevel(t *testing.T) {
+	for lvl, want := range map[int]bool{1: false, 2: true, 4: true} {
+		if got := memoryTight(func() (int, error) { return lvl, nil }); got != want {
+			t.Fatalf("level %d: %v", lvl, got)
+		}
+	}
+	if memoryTight(func() (int, error) { return 0, errors.New("no sysctl") }) {
+		t.Fatal("an unreadable level read as tight")
 	}
 }
