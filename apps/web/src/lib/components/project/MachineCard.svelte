@@ -67,7 +67,7 @@
 	let frozen = $derived(frozenSince(project));
 	// A Mac machine resting as a save reports no memory in use (hostd,
 	// I-1690 amendment): it holds none of the Mac's.
-	let givenBack = $derived(!!frozen && !!project.vm && !project.mem_used_bytes);
+	let givenBack = $derived(!!frozen && !!project.vm && project.mem_used_bytes === 0);
 	// "Memory in use" beside "2.4 GB of e2e-mac's 11.7 GB" wrapped at 1440
 	// (review-dash 9): on an owned machine the figure carries the host's
 	// name, so the label is the one word (I-1654).
@@ -107,6 +107,15 @@
 					valueText="{bytes(held)} of {bytes(project.vm.mem_bytes)}"
 				/>
 			</div>
+		{:else if project.vm && project.state === 'running'}
+			<!-- A Mac with no footprint read yet: no figure, rather than the
+			     guest's own reading under "held" (review-dash-2 P3 5). -->
+			<div class="line" data-testid="memory-held-none">
+				<span class="line-label">{memLabel}</span>
+				<span class="line-value line-value--off"
+					>{parkedText(project) ? 'parked, kept' : 'no reading yet'}</span
+				>
+			</div>
 		{:else if memUsed !== undefined}
 			<!-- A frozen machine's memory is what is frozen: the bar fills in
 			     ice ink with a lit top edge (lib/hk/frost.css). -->
@@ -134,7 +143,7 @@
 					label="Disk"
 					used={diskUsed / GIB}
 					limit={diskSize / GIB}
-					valueText="{gb(diskUsed)} of {gb(diskSize)}"
+					valueText="{gb(diskUsed)} of {gb(project.volume_bytes || diskSize)}"
 				/>
 			{:else}
 				<div class="line">

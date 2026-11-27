@@ -575,6 +575,18 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 func (d *Daemon) samplesLoop(ctx context.Context) {
 	t := time.NewTicker(60 * time.Second)
 	defer t.Stop()
+	if d.mgr.RestartOn() {
+		// On a Mac, one sample soon after the start, so machines restored
+		// after a restart through repose stop reading parked (and their
+		// held memory reads again) within seconds, not at the minute's
+		// tick (review pass 2, P2-1, P2-2; I-1690 amendment).
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+			d.strm.Samples(d.mgr.CollectSamples(ctx))
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():

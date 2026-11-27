@@ -2014,6 +2014,21 @@ func (m *Manager) heldSince(id string) int64 {
 	return parkedAt(r).Unix()
 }
 
+// parkedForRestart is when a guest on a host that restarts through repose
+// (a Mac, Deps.RestartHost) was parked, while its park image waits for the
+// restore; 0 elsewhere and for a guest not parked. Linux hosts never set
+// RestartHost, so their samples are unchanged.
+func (m *Manager) parkedForRestart(id string) int64 {
+	if m.d.RestartHost == nil || m.cfg.Park.RecordDir == "" {
+		return 0
+	}
+	r, err := m.records().Get(id)
+	if err != nil || r == nil || r.DoneAt.IsZero() {
+		return 0
+	}
+	return parkedAt(r).Unix()
+}
+
 // ReasonHeldTooLong is the stop reason of a held guest whose image passed
 // the park's MaxAge without a login (I-653, I-1386): its memory is gone and
 // its next start boots it.

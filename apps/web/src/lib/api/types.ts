@@ -387,6 +387,9 @@ export interface OwnedHost {
 	/** A Mac that parks its machines before a restart, so Restart keeps
 	 * their memory (I-1690). */
 	can_restart?: boolean;
+	/** On a Mac without the appliance, what its running machines leave of
+	 * the memory it gives its machines (I-1690 amendment). */
+	room_bytes?: number;
 	/** Set between a restart through repose and the return of its
 	 * machines (I-1690 amendment). */
 	restarting_since?: string;

@@ -199,12 +199,18 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			out["root_used_bytes"] = x.latest.RootUsed
 			out["root_size_bytes"] = x.latest.RootSize
 		}
-		if p.State == "running" && p.VMSize != nil && !sampleBeforeStart(p, x.latest) {
+		if p.State == "running" && p.VMSize != nil && !sampleBeforeStart(p, x.latest) && (x.latest.MemRss > 0 || x.latest.Resting) {
 			// On a Mac (its hostd sizes each start, I-1680) the figure is
 			// what macOS gives up for the machine, its VM's footprint, 0
 			// while it rests as a save (DECISIONS I-1712): that, not what
 			// the guest uses, decides whether the next machine starts.
-			out["mem_used_bytes"] = x.latest.MemRss
+			// 0 only for a machine resting as a save; a running machine
+			// whose footprint was not read has no figure (review pass 2,
+			// P2-2). Never above the VM's size: macOS counts compressed
+			// pages in the footprint at their full size, and a machine
+			// cannot hold more of the Mac than its VM was given (12.0 GB
+			// read for an 8 GB machine, I-1690 amendment).
+			out["mem_used_bytes"] = min(x.latest.MemRss, int64(p.VMSize.MemMiB)<<20)
 		} else if p.State == "running" && x.latest.MemUsed > 0 && !sampleBeforeStart(p, x.latest) {
 			// What the machine uses now, as the guest sees it (I-1632):
 			// on a host the user owns it is what the clients show in
@@ -250,8 +256,8 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			// waits_for is "unlock" when the Mac's user is logged in with
 			// the screen locked (I-1682), else "login" as before.
 			waits := "login"
-			if x.latest.WaitsFor == "unlock" {
-				waits = "unlock"
+			if x.latest.WaitsFor == "unlock" || x.latest.WaitsFor == "restart" {
+				waits = x.latest.WaitsFor
 			}
 			if _, set := out["parked"]; !set {
 				out["parked"] = map[string]any{"since": x.latest.ParkedWaitingSince.UTC(), "waits_for": waits}

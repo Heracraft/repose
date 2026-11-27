@@ -314,6 +314,11 @@ func (m *Manager) waitsFor(ctx context.Context, g *state.Guest) string {
 const (
 	WaitsForUnlock = "unlock"
 	WaitsForLogin  = "login"
+	// WaitsForRestart is a guest parked for a restart of its Mac and not
+	// restored yet: `repose host restart` parks through the control
+	// socket, so only hostd's samples can tell the api (review pass 2,
+	// P2-1; DECISIONS I-1690 amendment).
+	WaitsForRestart = "restart"
 )
 
 // The user's session on a Mac, as Deps.SessionState reads it.

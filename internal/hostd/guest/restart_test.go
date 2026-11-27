@@ -145,3 +145,36 @@ func waitFor(t *testing.T, ok func() bool) {
 	}
 	t.Fatal("condition not met in 2s")
 }
+
+// A machine parked for a restart of its Mac reads parked, waiting for the
+// restart, in its sample until it is restored, so the api can say so
+// before the Mac goes down: `repose host restart` parks through the
+// control socket and the api sees nothing else (review pass 2, P2-1).
+// A host that does not restart through repose (Linux) reports nothing new.
+func TestParkedForRestartIsInTheSample(t *testing.T) {
+	sample := func(fh *parkHarness) (int64, string) {
+		for _, gs := range fh.m.CollectSamples(context.Background()).Guests {
+			if gs.GuestId == gid1 {
+				return gs.ParkedWaitingSince, gs.WaitsFor
+			}
+		}
+		return -1, "?"
+	}
+	fh := newParkHarness(t, nil)
+	fh.create(gid1)
+	if r := fh.parkOne(gid1); !r.OK {
+		t.Fatalf("park: %+v", r)
+	}
+	if since, waits := sample(fh); since != 0 || waits != "" {
+		t.Fatalf("without a restart: %d %q, want nothing", since, waits)
+	}
+	fh.m.d.RestartHost = func(context.Context) error { return nil }
+	since, waits := sample(fh)
+	if want := fh.record(gid1).DoneAt.Unix(); since != want || waits != WaitsForRestart {
+		t.Fatalf("parked on a Mac: %d %q, want %d restart", since, waits, want)
+	}
+	fh.m.UnparkAll(context.Background())
+	if since, waits := sample(fh); since != 0 || waits != "" {
+		t.Fatalf("restored: %d %q, want nothing", since, waits)
+	}
+}

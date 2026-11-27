@@ -154,6 +154,8 @@ describe('held on a Mac (I-1712)', () => {
 		const { heldText, sizeText } = await import('./format');
 		expect(heldText(3.8 * 1024 ** 3)).toBe('3.8 GB held');
 		expect(heldText(0)).toBe('0 B held');
+		// No reading is not 0 (review pass 2, P2-2).
+		expect(sizeText({ class: 'large', sized: false, state: 'running', vm: { vcpus: 5 } })).toBe('');
 		const vm = { vcpus: 5 };
 		expect(
 			sizeText({ class: 'large', sized: false, state: 'running', mem_used_bytes: 0, vm })

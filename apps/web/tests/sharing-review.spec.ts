@@ -299,6 +299,12 @@ test('a Mac machine shows its smaller start in the header and row, and memory gi
 		await expect(row.getByTestId('row-sized-down')).toHaveText(
 			'started at 2 of 5 vCPUs · 4 GB of 8 GB'
 		);
+		// And the phone row (review-dash-2 P3 7).
+		await page.setViewportSize({ width: 390, height: 844 });
+		await expect(page.getByTestId('mrow-sized-down')).toHaveText(
+			'started at 2 of 5 vCPUs · 4 GB of 8 GB'
+		);
+		await page.setViewportSize({ width: 1280, height: 720 });
 		await fakeAdmin('/resting', { project_id: p.id, minutes: 40, saved: true });
 		await page.goto(`/projects/${p.id}`);
 		await expect(page.getByTestId('memory-given-back')).toContainText('given back while it rests');

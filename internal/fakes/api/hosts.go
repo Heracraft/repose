@@ -115,6 +115,9 @@ type OwnedHost struct {
 	// RestartingSince is set while the host restarts through repose
 	// (I-1690 amendment).
 	RestartingSince *time.Time `json:"restarting_since,omitempty"`
+	// RoomBytes is a Mac's room: its memory less 4 GiB less the VM size of
+	// each running machine there not resting as a save (I-1690 amendment).
+	RoomBytes       *int64     `json:"room_bytes,omitempty"`
 	LastHeartbeatAt *time.Time `json:"last_heartbeat_at,omitempty"`
 	RegisteredAt    *time.Time `json:"registered_at,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
@@ -317,6 +320,16 @@ func (f *Fake) listHosts(w http.ResponseWriter, r *http.Request) *apiError {
 			}
 		}
 		row.CanRestart = h.restarts
+		if h.restarts && h.State == "ready" && !h.oldHostd && h.MemBytes > 0 {
+			room := h.MemBytes - 4<<30
+			for _, p := range f.projects {
+				if p.HostID == h.ID && !p.destroyed && p.State == "running" && p.VM != nil && !(p.Resting != nil && p.restSaved) {
+					room -= p.VM.MemBytes
+				}
+			}
+			room = max(room, 0)
+			row.RoomBytes = &room
+		}
 		out = append(out, &row)
 	}
 	writeJSON(w, 200, out)

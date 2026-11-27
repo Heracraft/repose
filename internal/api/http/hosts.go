@@ -147,8 +147,29 @@ func (s *Server) hostRoom(r *http.Request, h *store.Host, row map[string]any) er
 	if hostArch(h) == "aarch64" && h.VCPUs > 0 && !own {
 		row["running_limit"] = max((h.VCPUs-2)/nestedOwnedVCPUs, 1)
 	}
+	if own && h.MemBytes > 0 {
+		// A Mac without the appliance starts a machine against what its
+		// running machines were started with, not macOS's free memory
+		// (I-1666's commit guard, I-1712): its memory less macOS's 4 GiB
+		// less the VM size of each machine there that holds a VM (a
+		// machine resting as a save holds none). review pass 2: the form
+		// said "12.4 GB free" while 8 + 8 + 4 GB filled the 20 GB.
+		var held int64
+		if err := s.d.Pool.QueryRow(r.Context(), `select coalesce(sum((p.vm_size->>'mem_mib')::bigint), 0) << 20
+			  from projects p
+			  left join lateral (select resting, mem_rss from meter_samples m where m.project_id = p.id order by ts desc limit 1) l on true
+			 where p.host_id = $1 and p.destroyed_at is null and p.state in ('running', 'starting') and p.vm_size is not null
+			   and not (coalesce(l.resting, false) and coalesce(l.mem_rss, 0) = 0)`, h.ID).Scan(&held); err != nil {
+			return err
+		}
+		row["room_bytes"] = max(h.MemBytes-macReserveBytes-held, 0)
+	}
 	return nil
 }
+
+// macReserveBytes is what hostd on a Mac keeps for macOS (hostd's
+// app.macReserveBytes, I-1666); the api does not import hostd.
+const macReserveBytes = 4 << 30
 
 func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 	u := userFrom(r.Context())

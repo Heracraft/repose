@@ -62,6 +62,10 @@ type Guest struct {
 	// RestingAt, the sample carries the flag, and WakeGuest clears both.
 	Resting   bool
 	RestingAt time.Time
+	// ParkedForRestart is when a restart of this (Mac) host parked the
+	// guest; its samples then say parked, waits_for restart, as hostd's
+	// do (I-1690 amendment). Zero otherwise.
+	ParkedForRestart time.Time
 	// BurstDenied is the api's withdrawal of this guest's burst, which
 	// hostd keeps and reports in Hello (DECISIONS I-1128).
 	BurstDenied bool
@@ -608,6 +612,14 @@ func (f *Fake) Samples() *hostdv1.Samples {
 	s := &hostdv1.Samples{Ts: time.Now().Unix(), Host: &hostdv1.HostSample{MemFree: 200 << 30, PoolFree: 1 << 40, Load1: 0.1}}
 	for _, g := range f.guests {
 		gs := &hostdv1.GuestSample{GuestId: g.GuestID, State: g.State, Class: g.Class, DiskAllocBytes: 40 << 30, DiskUsedBytes: 5 << 30, Signals: &hostdv1.GuestSignals{}}
+		if !g.ParkedForRestart.IsZero() {
+			// Parked for a restart: guestd is gone with the VM, and the
+			// sample says what the machine waits for (I-1690 amendment).
+			gs.ParkedWaitingSince = g.ParkedForRestart.Unix()
+			gs.WaitsFor = "restart"
+			s.Guests = append(s.Guests, gs)
+			continue
+		}
 		if g.Resting {
 			// A resting guest's sample: the state stays running, which is
 			// what bills the minute; `resting` is the marker; guestd_ok
@@ -710,6 +722,27 @@ func kind(cmd *hostdv1.Command) string {
 		return "RestartHost"
 	}
 	return ""
+}
+
+// SetParkedForRestart marks a guest parked for a restart of the Mac (as
+// `repose host restart` does through hostd's control socket), or restored
+// (I-1690 amendment).
+func (f *Fake) SetParkedForRestart(guestID string, on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if g, ok := f.guests[guestID]; ok {
+		g.ParkedForRestart = time.Time{}
+		if on {
+			g.ParkedForRestart = time.Now()
+		}
+	}
+	// hostd sends a sample at once after a park or an unpark on a Mac.
+	send := f.send
+	f.mu.Unlock()
+	if send != nil {
+		_ = send(&hostdv1.HostMessage{Msg: &hostdv1.HostMessage_Samples{Samples: f.Samples()}})
+	}
+	f.mu.Lock()
 }
 
 // SetNotParked sets the guest ids the next RestartHost cannot park
