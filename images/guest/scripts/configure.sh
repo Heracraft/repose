@@ -160,3 +160,10 @@ rm -rf /home/dev && mkdir -p /home/dev && chown 1000:1000 /home/dev && chmod 075
 mkdir -p /var/lib/repose/services /var/lib/docker
 chmod 0440 /etc/sudoers.d/repose
 visudo -cf /etc/sudoers.d/repose >/dev/null
+
+# /etc/tmux.conf loads clean under the tmux this base ships: a line that
+# tmux does not take is a config error on every attach (DECISIONS I-1756).
+rc=0
+tmux -L conf-check -f /dev/null new-session -d \; source-file /etc/tmux.conf || rc=$?
+tmux -L conf-check kill-server 2>/dev/null || true
+[ "$rc" = 0 ] || { echo "/etc/tmux.conf has a line $(tmux -V) does not take (above)" >&2; exit 1; }

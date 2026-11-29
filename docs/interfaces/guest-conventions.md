@@ -309,7 +309,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   focus-events on`, `set -g update-environment "DISPLAY SSH_AUTH_SOCK
   SSH_CONNECTION LANG COLORTERM"` (no `TZ`: an attach from a terminal
   without one would clear the session's zone), and since DECISIONS I-264
-  `set -g extended-keys on`, `set -g extended-keys-format csi-u`, `set -as
+  `set -g extended-keys on`, `set -g extended-keys-format csi-u` (`set -gq`
+  on the erofs guest, whose tmux 3.4 does not have it, I-1756), `set -as
   terminal-features ",*:extkeys"`, `set -as terminal-features
   ",*:hyperlinks"`, `set -g allow-passthrough on` (tmux 3.7: tmux asks
   every client terminal for modifyOtherKeys, `\E[>4;2m`, and a program

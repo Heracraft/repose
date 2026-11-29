@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1188 entries.
+1189 entries.
 
 ## Scope
 
@@ -1096,7 +1096,7 @@ pointer, not a summary.
 - **I-1450** Modal `<dialog>` refusals render inside the dialog rather than moving `Toaster` into the top layer (web-hosts-ux, 2026-11-21) — L38956
 - **I-1456** Three-tier CI with pure-bash path filtering, sharded Nix evaluation, `-p 2` Go test concurrency, and `ci-heavy.yml` for packaging and Lighthouse accessibility (ci-tiering, 2026-11-22) — L38962
 - **I-1454** `basebump.Sweep` touches only running projects, stopped unheld projects update on next `start`, `ops.Engine` paces per-host `Build` commands and reuses built closures across `KindBuild` and `KindStart`, and `failWithLines` attaches `op.Error` before `OnOpFinished` (fix-basebump-queue, 2026-11-22) — amended by I-1464; L38978
-- **I-1466** The erofs guest: Ubuntu 24.04 from `images/guest/Dockerfile`, flattened to `rootfs.erofs`, booted through a BusyBox initramfs that composes it with the project's ext4 volume, with `nix/guest/base` ported as files (nonix-guest-image, 2026-11-22) — amended by I-1554; amended by I-1556; L38989
+- **I-1466** The erofs guest: Ubuntu 24.04 from `images/guest/Dockerfile`, flattened to `rootfs.erofs`, booted through a BusyBox initramfs that composes it with the project's ext4 volume, with `nix/guest/base` ported as files (nonix-guest-image, 2026-11-22) — amended by I-1554; amended by I-1556; amended by I-1756; L38989
 - **I-1468** The guest base is published as one GitHub release `guest-<version>` per version, never marked latest, with each architecture's files named `<arch>-<file>` (nonix-guest-image, 2026-11-22) — partly amended by I-1506; L38999
 - **I-1470** `images/guest/versions.json` is the agents' list; `scripts/bump-agents.sh` writes it and copies it byte for byte to `nix/overlay/agents/versions.json`, and it pins `playwright-mcp` (nonix-guest-image, 2026-11-22) — L39005
 - **I-1472** The erofs guest's machine guide is `images/guest/agent-guide.md`; `nix/guest/base/agent-guide.md` stays the NixOS guest's (nonix-guest-image, 2026-11-22) — L39010
@@ -1220,3 +1220,4 @@ pointer, not a summary.
 - **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
+- **I-1756** The erofs guest's `/etc/tmux.conf` loads clean on Ubuntu's tmux 3.4: `set -gq` for `extended-keys-format`, not a `%if` on the version, and the image build refuses a line its tmux does not take (ENG-207, 2026-11-29) — L39971

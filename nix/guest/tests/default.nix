@@ -661,6 +661,11 @@ in
           assert opt("-sv", "extended-keys") == "on", opt("-s", "extended-keys")
           assert opt("-sv", "extended-keys-format") == "csi-u", opt("-s", "extended-keys-format")
           assert opt("-gv", "allow-passthrough") == "on", opt("-g", "allow-passthrough")
+          # I-1756: every line of /etc/tmux.conf is one this tmux takes,
+          # so an attach opens on the shell, not on a config error.
+          guest.succeed("sudo -H -u dev tmux -L confcheck -f /dev/null new-session -d \\; source-file /etc/tmux.conf; rc=$?; sudo -H -u dev tmux -L confcheck kill-server; exit $rc")
+          assert guest.succeed("sudo -H -u dev tmux display -p -t todo-app '#{pane_in_mode}'").strip() == "0"
+          print("first pane line: " + guest.succeed("sudo -H -u dev tmux capture-pane -p -t todo-app | head -1"))
           features = guest.succeed("sudo -H -u dev tmux show-options -s terminal-features")
           print(features)
           assert "*:extkeys" in features and "*:hyperlinks" in features, features
