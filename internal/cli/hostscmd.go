@@ -61,6 +61,20 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				}
 				return macHostInstall(cmd.Context(), e, argument, "", joinFile)
 			}
+			if name != "" {
+				if err := checkHostName(name); err != nil {
+					return err
+				}
+			}
+			// A new user's first command may be this one, on the box
+			// that becomes the host (I-1750).
+			if again, err := loginFirst(cmd.Context(), e); err != nil {
+				return err
+			} else if again {
+				if e, err = env(); err != nil {
+					return err
+				}
+			}
 			return HostAddCmd(cmd.Context(), e, name)
 		},
 	}

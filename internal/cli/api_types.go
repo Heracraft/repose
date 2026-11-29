@@ -34,6 +34,10 @@ type Me struct {
 		MemoryGB int `json:"memory_gb"`
 		DiskGB   int `json:"disk_gb"`
 		EgressGB int `json:"egress_gb"`
+		// Hosts is how many hosts of their own the account may add
+		// (I-1364): more than 0 on an account with no plan is the Free
+		// plan (I-1750).
+		Hosts int `json:"hosts"`
 	} `json:"limits"`
 	Notify struct {
 		Email   bool    `json:"email"`

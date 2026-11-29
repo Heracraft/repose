@@ -461,22 +461,30 @@ func loginOptsFromEnv(browser, noBrowser bool) loginOptions {
 	}
 }
 
-// loginFirst logs in before a `repose run` on a laptop that has never
-// logged in, when a person is at the terminal (DECISIONS I-627): the run
-// would only refuse with exit 3 and send them to `repose login`. It
-// returns true when it logged in, so the caller builds its Env again.
+// loginFirst logs in before a `repose run`, or a `repose host add` that
+// is not finishing an install with --join, on a computer that has never
+// logged in, when a person is at the terminal (DECISIONS I-627, I-1750):
+// the command would only refuse with exit 3 and send them to `repose
+// login`. Either is how a new user's account is made. It returns true
+// when it logged in, so the caller builds its Env again.
 func loginFirst(ctx context.Context, e *Env) (bool, error) {
-	if _, ok := e.Client.Tokens.(notLoggedInSource); !ok || e.JSON || !canPrompt(os.Stdin) || !isatty(os.Stderr) {
+	if _, ok := e.Client.Tokens.(notLoggedInSource); !ok || e.JSON || !loginFirstAtTerminal() {
 		return false, nil
 	}
 	opts := loginOptsFromEnv(false, false)
 	opts.Stdout = os.Stderr
-	opts.ForRun = true
-	if err := runLogin(ctx, e.Dir, e.Cfg, e.httpClient, opts); err != nil {
+	if err := loginFirstLogin(ctx, e.Dir, e.Cfg, e.httpClient, opts); err != nil {
 		return false, err
 	}
 	return true, nil
 }
+
+// loginFirstAtTerminal and loginFirstLogin are loginFirst's terminal
+// check and login; tests replace them.
+var (
+	loginFirstAtTerminal = func() bool { return canPrompt(os.Stdin) && isatty(os.Stderr) }
+	loginFirstLogin      = runLogin
+)
 
 func newLogoutCmd(env func() (*Env, error)) *cobra.Command {
 	var purge bool

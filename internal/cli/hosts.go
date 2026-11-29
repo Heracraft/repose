@@ -86,6 +86,10 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 		if err := macHostCanInstall(e); err != nil {
 			return err
 		}
+		if macIsLaptop() {
+			// A host is a computer left on (I-1750).
+			_, _ = fmt.Fprintln(e.ErrOut, "Closing this MacBook's lid puts its machines to sleep.")
+		}
 	}
 	req := CreateHostRequest{Name: name}
 	if onAppleSilicon() {

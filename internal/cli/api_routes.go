@@ -544,10 +544,17 @@ type Billing struct {
 		EgressGB         float64  `json:"egress_gb"`
 		EgressIncludedGB int      `json:"egress_included_gb"`
 	} `json:"usage"`
-	Plans []struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	} `json:"plans"`
+	Plans []BillingPlan `json:"plans"`
+}
+
+// BillingPlan is one of GET /billing's plans, as the CLI reads it: the
+// first-run question names a plan's price and trial from it (DECISIONS
+// I-1750) rather than from a copy of the plan table.
+type BillingPlan struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	PriceCents int64  `json:"price_cents"`
+	TrialDays  int    `json:"trial_days"`
 }
 
 // BillingSubscription is GET /billing's subscription, as the CLI reads it.

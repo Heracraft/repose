@@ -774,11 +774,34 @@
 						</p>
 					</div>
 				{:else if banner === 'none'}
+					<!-- The two ways in, cloud first, as `repose run` asks them
+					     (I-1750). A host without a plan is the Free plan's, when
+					     /me allows one; until then it is the Own hardware plan's,
+					     where the deployment sells it. -->
+					{@const freeHosts = me?.limits.hosts ?? 0}
+					{@const cloudTrial = billingStore.info?.plans.find((p) => p.id !== 'own')?.trial_days}
+					{@const own = billingStore.info?.plans.find((p) => p.id === 'own')}
 					<div class="hk-empty-row" data-testid="no-plan">
 						<span
-							>Choose a plan before your first machine can start. Seven days free, card at checkout.</span
+							>{#if freeHosts > 0}Your first machine runs on Repose cloud, {cloudTrial
+									? `${cloudTrial} days free`
+									: 'free at first'}, or on a Linux box or Mac mini you leave on, free.{:else if own}Your
+								first machine needs a plan: Repose cloud, {cloudTrial
+									? `${cloudTrial} days free`
+									: 'free at first'}, or Own hardware at ${own.price_cents / 100} a month for a Linux
+								box or Mac mini you leave on.{:else}Choose a plan before your first machine can
+								start. Seven days free, card at checkout.{/if}</span
 						>
-						<a href={resolve('/billing')} class="hk-btn-secondary hk-btn-sm">Choose a plan</a>
+						<span class="no-plan-actions">
+							<a href={resolve('/billing')} class="hk-btn-secondary hk-btn-sm"
+								>{freeHosts > 0 ? 'Start a cloud trial' : 'Choose a plan'}</a
+							>
+							{#if freeHosts > 0}
+								<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"
+									>Add a Linux box or Mac mini</a
+								>
+							{/if}
+						</span>
 					</div>
 				{/if}
 				<div class="hk-empty-row">
@@ -1538,6 +1561,11 @@
 	}
 	.empty-more {
 		margin-top: 0;
+	}
+	.no-plan-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem;
 	}
 	.empty :global(.empty-commands) {
 		margin-top: 1rem;

@@ -669,6 +669,55 @@ test('the empty list offers a plan, then the install, login and run commands', a
 	await expect(page.locator('main').getByTestId('plan-strip')).toHaveCount(0);
 });
 
+// I-1750 (ENG-289): where the deployment sells Own hardware, the empty
+// list names both ways in, cloud first, with the price the api lists.
+test('the empty list names the cloud trial and Own hardware', async ({ page }) => {
+	await setBilling({ mode: 'none', own_for_sale: true });
+	await page.route(/\/v1\/projects$/, (route) =>
+		route.request().method() === 'GET' ? route.fulfill({ json: [] }) : route.fallback()
+	);
+	await page.route(/\/v1\/projects\/destroyed/, (route) => route.fulfill({ json: [] }));
+	await page.goto('/projects');
+	const plan = page.getByTestId('no-plan');
+	await expect(plan).toContainText(
+		'Your first machine needs a plan: Repose cloud, 7 days free, or Own hardware at $10 a month for a Linux box or Mac mini you leave on.'
+	);
+	await expect(plan.getByRole('link')).toHaveCount(1);
+	await expect(plan.getByRole('link', { name: 'Choose a plan' })).toHaveAttribute(
+		'href',
+		'/billing'
+	);
+});
+
+// Once /me allows a host with no plan (the Free plan, ENG-283), the same
+// row offers the host for free beside the cloud trial.
+test('the empty list offers a free host when the account may add one', async ({ page }) => {
+	await setBilling({ mode: 'none', own_for_sale: true });
+	await page.route(/\/v1\/me$/, async (route) => {
+		const res = await route.fetch();
+		const me = await res.json();
+		me.limits.hosts = 1;
+		await route.fulfill({ response: res, json: me });
+	});
+	await page.route(/\/v1\/projects$/, (route) =>
+		route.request().method() === 'GET' ? route.fulfill({ json: [] }) : route.fallback()
+	);
+	await page.route(/\/v1\/projects\/destroyed/, (route) => route.fulfill({ json: [] }));
+	await page.goto('/projects');
+	const plan = page.getByTestId('no-plan');
+	await expect(plan).toContainText(
+		'Your first machine runs on Repose cloud, 7 days free, or on a Linux box or Mac mini you leave on, free.'
+	);
+	await expect(plan.getByRole('link', { name: 'Start a cloud trial' })).toHaveAttribute(
+		'href',
+		'/billing'
+	);
+	await expect(plan.getByRole('link', { name: 'Add a Linux box or Mac mini' })).toHaveAttribute(
+		'href',
+		'/settings/hosts'
+	);
+});
+
 // ENG-24, from the customer review: at 1440 the Disk cell read "15...."
 // and the Agents cell dropped ", idle" — clientWidth 61 against
 // scrollWidth 66. Disk is a billed limit, so a customer has to be able

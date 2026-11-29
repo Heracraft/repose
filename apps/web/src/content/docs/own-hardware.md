@@ -46,7 +46,7 @@ A new machine's disk is 40 GB. On a Mac it grows only while the machine is stopp
 
 ## Adding it
 
-On the Mac mini, with the [CLI installed](/docs/cli) and logged in:
+On the Mac mini, with the [CLI installed](/docs/cli) (`repose host add` logs you in first if this Mac never has):
 
 ```shell
 repose host add
