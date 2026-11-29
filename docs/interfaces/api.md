@@ -93,6 +93,7 @@ Host { id, name, state, provider?, arch?, mem_bytes, vcpus, cores,
        free_mem_bytes?, running_limit?,          -- GET, a ready host that shares (I-1654)
        can_restart?,                             -- GET, true on a host whose hostd parks before a restart (I-1690)
        restarting_since?,                        -- GET, while a restart through repose is under way (I-1690 amendment)
+       room_bytes?,                              -- GET, a ready Mac without the appliance: memory less 4 GiB less its running machines' VM sizes (I-1690 amendment)
        created_at,
        join_token?, join_token_expires_at?,     -- the POST answer only
        install?: {command, argument, url} }     -- the POST answer only
@@ -294,7 +295,10 @@ stored, returned and accepted on create and PATCH, and means nothing
 there; a client shows `mem_used_bytes` instead. `mem_used_bytes` is
 memory in use as the guest sees it (MemTotal less MemAvailable) from the
 newest sample, present on a `running` project whose newest sample is
-from this run and carries it, on any host. An api older than I-1632
+from this run and carries it, on any host. On a Mac without the appliance
+(a project with `vm`, I-1712) it is the VM's footprint instead, never above
+the VM's size, `0` only for a machine resting as a save, and absent while
+hostd has sent no footprint for a running machine (I-1690 amendment). An api older than I-1632
 sends neither; a client reads a missing `sized` as true. On such a host
 a create's `class` changes nothing, the disk included: the project is
 made `class: "large"` with a 40 GiB volume whatever was asked (I-1654;

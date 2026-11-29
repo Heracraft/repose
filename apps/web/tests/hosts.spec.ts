@@ -450,6 +450,9 @@ test('a Mac that parks its machines restarts from the Hosts page', async ({ page
 
 	// One machine the Mac cannot park: refused with its name, nothing
 	// restarted; Restart anyway goes ahead and says it starts fresh.
+	// The fake reads the Mac as restarting after a done restart, as the
+	// api does; it is back for the next step.
+	await ownedHost({ state_host: 'mac-mini', restart: true, restarting: false });
 	await ownedHost({ state_host: 'mac-mini', restart: true, not_parked: [p.slug] });
 	await page.reload();
 	await row.getByRole('button', { name: 'Restart mac-mini…' }).click();
@@ -464,6 +467,7 @@ test('a Mac that parks its machines restarts from the Hosts page', async ({ page
 	);
 
 	// A locked Mac parks nothing, and the refusal says to unlock it.
+	await ownedHost({ state_host: 'mac-mini', restart: true, restarting: false });
 	await ownedHost({ state_host: 'mac-mini', restart: true, not_parked: [p.slug], locked: true });
 	await page.reload();
 	await row.getByRole('button', { name: 'Restart mac-mini…' }).click();

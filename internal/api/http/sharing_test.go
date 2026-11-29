@@ -209,3 +209,45 @@ func TestDesignTwoMacHasNoRunningLimit(t *testing.T) {
 		t.Fatalf("hosts: %s, want free_mem_bytes and no running_limit", raw)
 	}
 }
+
+// A Mac without the appliance gives room_bytes: its memory less macOS's
+// 4 GiB less the VM size of each running machine there, not counting one
+// resting as a save (review pass 2: New project counted free memory).
+func TestDesignTwoMacSaysItsRoom(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-room3", "room3")
+	uid := e.exempt(t, "sub-room3")
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update hosts set owner_account_id = $1, arch = 'aarch64', vcpus = 10, mem_bytes = 24::bigint << 30 where id = $2", uid, e.h.HostID); err != nil {
+		t.Fatal(err)
+	}
+	shareHost(t, e)
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update hosts set features = array_append(features, 'restart') where id = $1", e.h.HostID); err != nil {
+		t.Fatal(err)
+	}
+	raw := string(e.do(t, tok, "GET", "/hosts", nil).raw)
+	if !strings.Contains(raw, `"room_bytes":21474836480`) {
+		t.Fatalf("hosts with nothing running: %s, want room_bytes 20 GiB", raw)
+	}
+	r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "vz1", "class": "large"})
+	if r.status != 201 {
+		t.Fatalf("create: %d %s", r.status, r.raw)
+	}
+	if op := e.waitOp(t, r); op.State != "done" {
+		t.Fatalf("create op: %+v", op.Error)
+	}
+	id := r.body["id"].(string)
+	if _, err := e.h.Pool.Exec(e.h.Ctx, `update projects set vm_size = '{"vcpus":5,"mem_mib":8192,"full_vcpus":5,"full_mem_mib":8192}'::jsonb where id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	raw = string(e.do(t, tok, "GET", "/hosts", nil).raw)
+	if !strings.Contains(raw, `"room_bytes":12884901888`) {
+		t.Fatalf("hosts with an 8 GiB machine: %s, want room_bytes 12 GiB", raw)
+	}
+	if _, err := e.h.Pool.Exec(e.h.Ctx, `insert into meter_samples (ts, project_id, host_id, state, class, resting, mem_rss) values (now(), $1, $2, 'running', 'large', true, 0)`, id, e.h.HostID); err != nil {
+		t.Fatal(err)
+	}
+	raw = string(e.do(t, tok, "GET", "/hosts", nil).raw)
+	if !strings.Contains(raw, `"room_bytes":21474836480`) {
+		t.Fatalf("hosts with the machine resting as a save: %s, want room_bytes 20 GiB", raw)
+	}
+}

@@ -164,6 +164,10 @@
 	let hostFull = $derived.by(() => {
 		const h = target;
 		if (!h || h.state !== 'ready') return '';
+		// A Mac without the appliance starts a machine against the room its
+		// running machines leave, down to 2 GB (I-1666, review-dash-2 P3 8).
+		if (h.room_bytes !== undefined && h.room_bytes < 2 * 1024 * 1024 * 1024)
+			return `${h.name}'s running machines hold the memory it gives its machines.`;
 		if (h.running_limit && h.running_projects >= h.running_limit)
 			return `${h.name} is running as many machines as it can.`;
 		if (h.free_mem_bytes !== undefined && h.free_mem_bytes < START_FREE)
@@ -177,6 +181,7 @@
 		const running = h.running_limit
 			? `${h.running_projects} of ${h.running_limit} running`
 			: `${h.running_projects} running`;
+		if (h.room_bytes !== undefined) return `${bytes(h.room_bytes)} room · ${running}`;
 		return `${bytes(h.free_mem_bytes)} free · ${running}`;
 	});
 	let hostRunning = $derived(
@@ -539,6 +544,12 @@
 	.nmwide {
 		grid-column: 1 / -1;
 		max-width: 28rem;
+	}
+	/* The checkbox has no field label above it: on a row of its own it
+	   neither sits in the labels' line nor wraps in a 12rem column
+	   (review-dash-2 P3 10). */
+	.nmcheck {
+		grid-column: 1 / -1;
 	}
 	.nmroom {
 		display: flex;

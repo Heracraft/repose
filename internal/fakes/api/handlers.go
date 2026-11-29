@@ -1428,7 +1428,9 @@ func (f *Fake) projectSamples(w http.ResponseWriter, r *http.Request) *apiError 
 				// Two vCPUs each on a Mac (I-1640, I-1654).
 				vcpus = min(vcpus, 2)
 			}
-			used = f.out(p).MemUsedBytes
+			if m := f.out(p).MemUsedBytes; m != nil {
+				used = *m
+			}
 		}
 	}
 	points := []map[string]any{}

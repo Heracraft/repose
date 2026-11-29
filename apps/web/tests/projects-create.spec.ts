@@ -735,3 +735,56 @@ test('New project on a full Mac says so before Create, with both ways out', asyn
 		await removeOwnedHosts(api).catch(() => {});
 	}
 });
+
+// A Mac without the appliance starts a machine against the room its
+// running machines leave, not macOS's free memory: the summary says the
+// room, and a full Mac holds Create (review-dash-2 P3 8, I-1690 amendment).
+test('on a Mac the form counts the room its running machines leave', async ({ page }) => {
+	const api = apiURLFromEnv();
+	await removeOwnedHosts(api);
+	await ownedHost({ limit: -1 });
+	const hostID = await ownedHost({ name: 'mac-mini' });
+	await ownedHost({ state_host: 'mac-mini', restart: true });
+	const G = 1024 * 1024 * 1024;
+	const made: string[] = [];
+	const vm = async (id: string, mem: number) => {
+		const res = await fetch(`${process.env.FAKEAPI_ADMIN_URL}/vm`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				project_id: id,
+				vcpus: 5,
+				mem_bytes: mem,
+				full_vcpus: 5,
+				full_mem_bytes: mem
+			})
+		});
+		if (!res.ok) throw new Error(`/vm: ${res.status}`);
+	};
+	try {
+		const a = await createProjectAs(api, unique('room-a'), 'large');
+		made.push(a.id);
+		await ownedHost({ project_id: a.id, host_id: hostID });
+		await vm(a.id, 8 * G);
+		await openForm(page);
+		const summary = form(page).getByTestId('nm-summary');
+		// 24 GB less macOS's 4 less the 8 GB machine.
+		await expect(summary).toContainText('12 GB room · 1 running');
+		await shots(page, 'new-project-mac-room');
+		const b = await createProjectAs(api, unique('room-b'), 'large');
+		made.push(b.id);
+		await ownedHost({ project_id: b.id, host_id: hostID });
+		await vm(b.id, 8 * G);
+		const c = await createProjectAs(api, unique('room-c'), 'large');
+		made.push(c.id);
+		await ownedHost({ project_id: c.id, host_id: hostID });
+		await vm(c.id, 4 * G);
+		await openForm(page);
+		await expect(form(page)).toContainText(
+			"mac-mini's running machines hold the memory it gives its machines."
+		);
+	} finally {
+		while (made.length) await destroyProject(api, made.pop()!);
+		await removeOwnedHosts(api).catch(() => {});
+	}
+});

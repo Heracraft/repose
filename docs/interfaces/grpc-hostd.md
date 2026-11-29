@@ -650,7 +650,10 @@ in before it can be restored; 0 otherwise. Only hostd on a Mac without the
 appliance sets it (Virtualization.framework restores a save file only in
 the user's unlocked session, I-1662); its `guestd_ok` is false, since no
 guest runs, and the api reads the field before that. The api keeps it only
-from a host an account owns. 0 from every other hostd.
+from a host an account owns. 0 from every other hostd. hostd on a Mac also
+sends its first samples 5 s after it starts, so the api reads machines
+restored after a restart as running, with their held memory, within
+seconds (I-1690 amendment).
 
 What a Mac's saved memory waits for (DECISIONS I-1682). `waits_for`
 (field 23) is `unlock` while the guest's memory is in a save file (it

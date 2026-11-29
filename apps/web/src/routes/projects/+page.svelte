@@ -1028,8 +1028,14 @@
 										<!-- A temporary machine's countdown and the unused warning
 										     are losses the reader cannot undo, so the stacked row
 										     carries them as the table's state cell does. -->
-										{#if p.expires_at || (p.state === 'running' && p.idle && !frozen) || p.host_unreachable || reason(p) || notAnsweringSince(p) || parkedText(p)}
+										{#if p.expires_at || (p.state === 'running' && p.idle && !frozen) || p.host_unreachable || reason(p) || notAnsweringSince(p) || parkedText(p) || sizedDownShort(p) || restingWaitText(p)}
 											<div class="mrow-sub">
+												<!-- The phone row carries the Mac's facts the table's state
+												     cell does (review-dash-2 P3 7). -->
+												{#if sizedDownShort(p)}<span data-testid="mrow-sized-down"
+														>started at {sizedDownShort(p)}</span
+													>{/if}
+												{#if restingWaitText(p)}<span>{restingWaitText(p)}</span>{/if}
 												{#if parkedText(p)}<span data-testid="row-parked">{parkedText(p)}</span
 													>{/if}
 												{#if notAnsweringSince(p)}<span data-testid="row-not-answering"
