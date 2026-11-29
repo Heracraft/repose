@@ -356,7 +356,7 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 		// and not a 500 (ENG-215, I-1754); the error line is the
 		// operator's signal to free or widen the pool.
 		obs.Logger(r.Context(), s.d.Log).Error("host add refused: every host address is in use", "event", "host_add", "error_code", "host_address_exhausted")
-		return withDetail(errf("unavailable", "repose has no room for another host right now. Try again later"),
+		return withDetail(errf("unavailable", "Repose has no room for another host right now. Try again later"),
 			map[string]any{"reason": "host_address_exhausted"})
 	}
 	if err != nil {

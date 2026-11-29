@@ -311,7 +311,7 @@ func TestHostAddWhenAddressesRunOut(t *testing.T) {
 	r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "mac-mini"})
 	msg, _ := r.body["error"].(map[string]any)["message"].(string)
 	if r.status != 503 || r.body["error"].(map[string]any)["code"] != "unavailable" || detailOf(t, r)["reason"] != "host_address_exhausted" ||
-		msg != "repose has no room for another host right now. Try again later" {
+		msg != "Repose has no room for another host right now. Try again later" {
 		t.Fatalf("full pool: %d %s, want 503 unavailable host_address_exhausted", r.status, r.raw)
 	}
 	var n int

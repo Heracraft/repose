@@ -528,7 +528,7 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 	// Every address held: the api's answer once the plan and the waiting
 	// cap have passed, since it comes from the allocation after them.
 	if f.hostAddressesFull {
-		return errf("unavailable", "repose has no room for another host right now. Try again later").
+		return errf("unavailable", "Repose has no room for another host right now. Try again later").
 			withDetail(map[string]any{"reason": "host_address_exhausted"})
 	}
 	if name == "" {
