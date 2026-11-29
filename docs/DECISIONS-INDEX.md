@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1189 entries.
+1190 entries.
 
 ## Scope
 
@@ -1010,7 +1010,7 @@ pointer, not a summary.
 - **I-1236** `repose config --global add` puts the package list in when machine.nix has none — 2026-11-16; L34537
 - **I-1238** `repose browser` tells one machine's viewer from another's — 2026-11-16; L34559
 - **I-1240** `repose stop` and `repose rm` fetch nothing first — 2026-11-16; L34588
-- **I-1242** A question is never held, and a question being answered does not expire — 2026-11-16; amended by I-1276; L34623
+- **I-1242** A question is never held, and a question being answered does not expire — 2026-11-16; amended by I-1276; partly amended by I-1770; L34623
 - **I-1244** SnapshotStale counts from the later of the newest snapshot and the machine's start, and the gauge refreshes hourly — 2026-11-16; L34670
 - **I-1248** Triggers: an event or a time starts an agent session on the project's machine. The trigger is a row in the api; its prompt and every payload are files in the machine, and the api holds neither — 2026-11-17; L34702
 - **I-1250** The event door is the webhook route that exists, pointed at a receiver guestd owns on `127.0.0.1:9227`; what the edge refuses becomes a skipped run — 2026-11-17; L34749
@@ -1221,3 +1221,4 @@ pointer, not a summary.
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
 - **I-1768** A `repose-ask` from an agent outside every terminal is recorded under the process that agent's hooks name, so a prompt typed in Claude Desktop closes the question, and questions carry the asking agent's `agent_id` on the wire (agent-int ai-registry, stage 2 item 5 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39971
+- **I-1770** A hold taken on the dashboard reaches the machine through the question's row: the http process marks it, and the questions worker in the process that holds the host streams sends the new deadline (agent-int ai-registry, 2026-11-29) — L39979
