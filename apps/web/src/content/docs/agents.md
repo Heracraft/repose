@@ -209,10 +209,10 @@ Gemini CLI on the machine doesn't ask whether you trust a folder. Turning `secur
 
 ## What agents are told about the machine
 
-repose gives every agent on the machine a short guide to it: that the machine is its own Ubuntu machine and can't reach your laptop, how to install a missing tool with `apt-get` or `mise` and what a base update keeps, where your secrets are and never to print them, and how to reach you. It also points the agent at [/llms.txt](https://repose.run/llms.txt), these docs as plain markdown, so a `repose` command it suggests to you is checked against them. Your own `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` are never changed, and what they say comes on top of the guide, which changes only with a platform update. To read the guide, on the machine:
+repose gives every agent on the machine a short guide to it: that the machine is its own Ubuntu machine and can't reach your laptop, how to install a missing tool with `apt-get` or `mise` and what a base update keeps, where your secrets are and never to print them, and how to reach you. It also points the agent at [/llms.txt](https://repose.run/llms.txt), these docs as plain markdown, so a `repose` command it suggests to you is checked against them. Your own `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` are never changed, and what they say comes on top of the guide, which changes only with a platform update. On the Ubuntu base every agent reads a project's `AGENTS.md`, except Claude Code where the project also has a `CLAUDE.md`; a project with only a `CLAUDE.md` is read by all but Gemini CLI. To read the guide, on the machine:
 
 ```
-cat /etc/repose/AGENTS.md
+cat /etc/claude-code/CLAUDE.md
 ```
 
 Antigravity CLI (`agy`) isn't on the machine, but if you install it, it gets the guide and the machine's browser tools from a plugin named `repose`, which `agy plugin list` shows.
