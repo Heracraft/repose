@@ -232,6 +232,12 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 		case opts.Sync:
 			// `repose sync` exists to send a checkout (I-358).
 			return exitf(ExitUsage, "This folder is not a git checkout, so there is nothing to sync.")
+		case outcome == gitInitNotAsked && !canAskGitInit() && res.Project == nil && opts.Name == "" && opts.ProjectArg == "" && opts.Temp == 0 && !e.inHome():
+			// No terminal to ask on, and nothing named the machine: a
+			// script in the wrong folder would build one with nothing
+			// synced to it (ENG-30, I-1720). Named, an empty machine is
+			// what was asked for (I-358).
+			return exitf(ExitUsage, "%s isn't a git repository, so a new machine would get nothing from it. Run from your checkout, or name the machine to make an empty one: `repose run NAME`.", filepath.Base(e.Cwd))
 		default:
 			skipSync = true // outside a repository: an empty machine (I-358)
 			noRepo = outcome
@@ -1598,6 +1604,10 @@ func ensureRunningFrom(ctx context.Context, e *Env, project *Project, pr *progre
 				return err
 			}
 			if op.State == "error" && !stopping {
+				if gone := notCreated(ctx, e, project); gone != nil {
+					pr.Fail()
+					return gone
+				}
 				return failedStart(e, project, op, pr)
 			}
 			if w := opWarning(op); w != "" {
@@ -2163,6 +2173,12 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			// slug every later line and command uses, not the name as
 			// typed ("teksafari.org" is created as teksafari-org); the
 			// POST itself takes well under a second (I-191).
+			if l := waitingLine(p); l != "" {
+				// The host is still installing (I-1700): said once, and
+				// the wait below lasts until it registers.
+				pr.Fail()
+				_, _ = fmt.Fprintln(e.ErrOut, l)
+			}
 			pr.Phase("Creating "+p.Slug, createdLabel(p, class))
 			if opts.Size != "" && unsized(p) {
 				sizeIgnored(e.ErrOut, p.Slug, p.HostName)
@@ -2313,11 +2329,11 @@ func createRefusal(apiErr *APIError, host string) string {
 	if reason != "no_own_host" {
 		return capacityRefusal(apiErr)
 	}
-	next := ""
+	alt := ""
 	if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && host == "" {
-		next = "`repose run --host " + hostRepose + "` makes it on repose's servers instead."
+		alt = "run it on repose's servers: repose run --host " + hostRepose
 	}
-	return withNext(apiErr.Message, next)
+	return plainLines(apiErr.Message, alt)
 }
 
 // capacityRefusal is the sentence for a `capacity` refusal with no next
@@ -2326,9 +2342,9 @@ func createRefusal(apiErr *APIError, host string) string {
 // about repose's servers otherwise.
 func capacityRefusal(apiErr *APIError) string {
 	if reason, _ := apiErr.Detail["reason"].(string); reason == "no_own_host" && strings.TrimSpace(apiErr.Message) != "" {
-		return withNext(apiErr.Message, "")
+		return plainLines(apiErr.Message, "")
 	}
-	return "repose has no room for this machine. A machine holds its memory while it runs, so stopping one frees room for it."
+	return "Repose has no room for this machine right now.\nStop one of your running machines to make room."
 }
 
 // noRuntimeHost is the sentence for a 503 capacity whose reason is
