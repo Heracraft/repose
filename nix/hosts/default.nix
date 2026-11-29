@@ -28,7 +28,6 @@ in
     ./vm-hardening.nix
     ./park.nix
     ./wg-watchdog.nix
-    ./mac.nix
   ];
 
   options.repose.host = {
@@ -96,13 +95,11 @@ in
     };
 
     provider = lib.mkOption {
-      type = lib.types.enum [ "azure" "none" "mac" ];
+      type = lib.types.enum [ "azure" "none" ];
       default = "azure";
       description = ''
         Where the host runs. `azure` enables waagent, cloud-init for the join
-        token, and the Hyper-V drivers. `mac` is the Mac mini appliance
-        (mac.nix, DECISIONS I-1376): one disk, the join from the launcher's
-        share, the api over the hub. `none` is for the VM tests and for a
+        token, and the Hyper-V drivers. `none` is for the VM tests and for a
         future provider module (DECISIONS R3-20: Hetzner is a second module,
         added when it exists).
       '';
@@ -345,7 +342,7 @@ in
         How long a starting guest has to say Ready over vsock before the
         start fails (hostd --ready-timeout, a Go duration such as "5m").
         Empty is hostd's 60 s, which every Azure host meets in seconds.
-        The Mac appliance sets minutes (mac.nix, DECISIONS I-1376): under
+        Design 1's Mac appliance set minutes (DECISIONS I-1376): under
         nested virtualization a guest's first boot said Ready at 70 s.
       '';
     };

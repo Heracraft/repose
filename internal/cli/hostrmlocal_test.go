@@ -22,7 +22,6 @@ func TestHostRmLocalSaysWhatGoesWithIt(t *testing.T) {
 		local  string
 		host   *Host
 		unread bool
-		d2     bool
 		want   []string
 		not    []string
 	}{
@@ -30,7 +29,6 @@ func TestHostRmLocalSaysWhatGoesWithIt(t *testing.T) {
 			name:  "three machines are counted",
 			local: "mac-park3",
 			host:  &Host{Name: "mac-park3", Projects: 3},
-			d2:    true,
 			want:  []string{"Remove mac-park3 from this Mac?", "The 3 machines on it cannot be recovered", "their disks are on this Mac"},
 			not:   []string{"every machine and snapshot"},
 		},
@@ -61,19 +59,12 @@ func TestHostRmLocalSaysWhatGoesWithIt(t *testing.T) {
 		{
 			name:  "repose added with --join has no name to look up",
 			local: "",
-			d2:    true,
 			want:  []string{"Remove repose from this Mac, with every machine and snapshot on its disk?"},
-		},
-		{
-			name:  "an appliance added with --join has no name to look up",
-			local: "",
-			want:  []string{"Remove the appliance on this Mac, with every machine and snapshot on its disk?"},
-			not:   []string{"could not be read", "cannot be recovered"},
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got := localRemovePrompt(c.local, c.host, c.unread, c.d2)
+			got := localRemovePrompt(c.local, c.host, c.unread)
 			for _, w := range c.want {
 				if !strings.Contains(got, w) {
 					t.Errorf("prompt does not say %q:\n%s", w, got)

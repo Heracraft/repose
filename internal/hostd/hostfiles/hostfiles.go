@@ -1,8 +1,8 @@
 // Package hostfiles brings an appliance or an installer-made x86 host the
 // host files it was set up without (DECISIONS I-1638). hostd's own update
 // replaces only its binary (images/appliance-arm64/host/bin/
-// repose-hostd-update), and a Mac's image is never replaced in place
-// (internal/cli/appliance.go fetches one only for a new install), so the
+// repose-hostd-update), and design 1's Mac image was never replaced in
+// place (it is gone, DECISIONS I-1776; ENG-298 removes its branch), so the
 // zram swap (I-1626), the snapshot store volume (I-1636) and the
 // --owned-host flag reach a host set up before them only through hostd.
 //

@@ -153,10 +153,13 @@ func TestTheGuestsPathsWaitOutlastsTheHostsPathsDeadline(t *testing.T) {
 	root := repoRoot(t)
 	guestWait := nixSeconds(t, filepath.Join(root, "nix/guest/base/guestd.nix"),
 		`options.repose.guestd.pathsWait`, `default = (\d+);`)
-	hostPaths := nixDuration(t, filepath.Join(root, "nix/hosts/mac.nix"),
-		`guestPathsTimeout = lib.mkDefault "([^"]+)"`)
-	hostReady := nixDuration(t, filepath.Join(root, "nix/hosts/mac.nix"),
-		`guestReadyTimeout = lib.mkDefault "([^"]+)"`)
+	// The longest host deadlines are a Mac's (internal/machost's hostd
+	// flags); they were design 1's appliance's in nix/hosts/mac.nix, gone
+	// with it (I-1776). NixOS hosts set neither and keep hostd's defaults.
+	hostPaths := nixDuration(t, filepath.Join(root, "internal/machost/machost.go"),
+		`"--paths-timeout", "([^"]+)"`)
+	hostReady := nixDuration(t, filepath.Join(root, "internal/machost/machost.go"),
+		`"--ready-timeout", "([^"]+)"`)
 
 	// The guest starts waiting at guestd.service and the host starts its
 	// paths clock after Ready, so the guest burns the ready phase first.
