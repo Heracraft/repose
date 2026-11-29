@@ -441,6 +441,26 @@ test('the Mac part draws every figure from lib/data/mac-figures.ts and says wher
 	const startBar = mac.locator('.mf-chart').first().locator('.mf-own').first();
 	const w = await startBar.evaluate((e) => (e as HTMLElement).style.width);
 	expect(parseFloat(w)).toBeCloseTo((START.rows[0].own.lo / START.max) * 100, 3);
+	// The band at 1x, 1440 and 390, light and dark, cropped to the Mac part
+	// (CLAUDE.md "Judge visuals at real size"), with REPOSE_SHOTS_DIR set.
+	const dir = process.env.REPOSE_SHOTS_DIR;
+	if (dir) {
+		for (const width of [1440, 390]) {
+			for (const scheme of ['light', 'dark'] as const) {
+				await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+				await page.emulateMedia({ colorScheme: scheme });
+				for (const [i, li] of (await mac.locator('ul.mf > li').all()).entries()) {
+					await li.scrollIntoViewIfNeeded();
+					await li.screenshot({ path: `${dir}/mac-band-${i + 1}-${width}-${scheme}.png` });
+				}
+				await mac
+					.locator('.mf-head')
+					.screenshot({ path: `${dir}/mac-band-head-${width}-${scheme}.png` });
+			}
+		}
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await page.emulateMedia({ colorScheme: null });
+	}
 	// Screen readers get one sentence per chart; the bars are hidden from them.
 	await expect(mac.locator('.mf-chart[role="img"]')).toHaveCount(4);
 	await expect(mac.locator('.mf-chart').first()).toHaveAttribute(
