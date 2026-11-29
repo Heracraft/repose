@@ -23,11 +23,12 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { onMount } from 'svelte';
-	import { createProject, listHosts } from '$lib/api/client';
+	import { createProject, destroyProject, listHosts } from '$lib/api/client';
 	import { ApiError, errorText } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
 	import { bytes, classMemoryGB, classVCPUs, normalizeRemoteDisplay } from '$lib/format';
 	import { hostStateWord } from '$lib/offlinehost';
+	import { waitingForHostText } from '$lib/components/project/host';
 	import { withoutBillingURL } from '$lib/refusal';
 	import { repoName, wordName } from '$lib/machineName';
 	import { AGENTS, agentName } from '$lib/agents';
@@ -100,6 +101,13 @@
 	let saving = $state(false);
 	let error = $state<string | undefined>(undefined);
 	let billingRefusal = $state(false);
+	/** The account's own host refused the create, or the create waits
+	 * for it to install, and the plan runs machines on repose's servers:
+	 * the form offers them instead (I-1740). */
+	let offerHosted = $state(false);
+	/** The create that waits for its host, while the form offers repose's
+	 * servers instead of the wait (I-1740). */
+	let waiting = $state<Project | undefined>(undefined);
 	/** The agent the machine starts (I-1702): the one the account's
 	 * machines already use, or, with none to go by, the form asks. '' is
 	 * none. */
@@ -224,6 +232,33 @@
 
 	async function onsubmit(event: SubmitEvent) {
 		event.preventDefault();
+		await create();
+	}
+
+	/** The offer taken (I-1740): the same machine on repose's servers.
+	 * A create that waited for its host is taken back first, and its name
+	 * is free once that destroy has gone through. */
+	async function useHosted() {
+		if (saving) return;
+		runsOn = 'hosted';
+		const took = waiting;
+		waiting = undefined;
+		if (took) {
+			saving = true;
+			try {
+				await destroyProject(took.id);
+			} catch (err) {
+				saving = false;
+				toastApiError(err, 'Could not take the waiting machine back.');
+				onsaved(took);
+				return;
+			}
+			saving = false;
+		}
+		await create(took ? 10 : 0);
+	}
+
+	async function create(conflictRetries = 0) {
 		// The host would refuse it (I-1654): Create waits until there is
 		// room, or until Runs on is repose's servers (pass2-dash N2).
 		if (saving || hostFull) return;
@@ -234,6 +269,7 @@
 		}
 		error = undefined;
 		billingRefusal = false;
+		offerHosted = false;
 		saving = true;
 		try {
 			const p = await createProject({
@@ -254,12 +290,37 @@
 						}
 					: undefined)
 			});
+			if (p.waiting_for_host?.hosted_allowed && runsOn === 'own') {
+				// Still installing (I-1700): the wait, or repose's servers
+				// now (I-1740).
+				waiting = p;
+				return;
+			}
 			onsaved(p);
 		} catch (err) {
+			if (err instanceof ApiError && err.code === 'conflict' && conflictRetries > 0) {
+				// The name is still the waiting machine's while its destroy
+				// runs: a second at most.
+				saving = false;
+				await new Promise((r) => setTimeout(r, 1000));
+				return create(conflictRetries - 1);
+			}
 			if (err instanceof ApiError && err.code !== 'internal') {
 				billingRefusal = err.code === 'payment_required';
 				const text = errorText(err, 'Could not create the machine.');
 				error = billingRefusal ? withoutBillingURL(text) : text;
+				if (err.detail?.reason === 'no_own_host') {
+					// Its own host refused it (I-1740): repose's servers
+					// instead, where the plan runs machines there and Runs on
+					// did not name the host; else the host's one action.
+					offerHosted = err.detail?.hosted_allowed === true && runsOn === 'own';
+					if (
+						!offerHosted &&
+						err.detail?.host_state === 'unreachable' &&
+						!/\. /.test(err.message.trim())
+					)
+						error = `${error.replace(/\.?$/, '.')} Switch it on, or wake it from sleep.`;
+				}
 				// Size, place and lifetime are what most refusals are about,
 				// so the choices are in view next to the sentence.
 				options = true;
@@ -390,6 +451,33 @@
 				{error}
 				{#if billingRefusal}<a href={resolve('/billing')}>See your plan</a>{/if}
 			</p>
+			{#if offerHosted}
+				<div class="nmstops" data-testid="nm-offer-hosted">
+					<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={useHosted}
+						>Make it on repose's servers</button
+					>
+				</div>
+			{/if}
+		{/if}
+
+		{#if waiting}
+			<div class="nmroom" role="status" data-testid="nm-waiting">
+				<p>{waitingForHostText(waiting)}</p>
+				<div class="nmstops">
+					<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={useHosted}
+						>Make it on repose's servers</button
+					>
+					<button
+						type="button"
+						class="hk-btn-ghost hk-btn-sm"
+						onclick={() => {
+							const p = waiting;
+							waiting = undefined;
+							if (p) onsaved(p);
+						}}>Wait for it</button
+					>
+				</div>
+			</div>
 		{/if}
 
 		{#if options}

@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1188 entries.
+1189 entries.
 
 ## Scope
 
@@ -1209,7 +1209,7 @@ pointer, not a summary.
 - **I-1710** A stop or destroy cut off by a plain hostd restart is neither stored nor sent, as one cut off by a host shutdown is: the api's resend after Hello runs it again on the next hostd, which finishes it; a boot cut off that way is still answered (d2-install, 2026-11-27) — L39867
 - **I-1712** On a Mac a machine resting as a save holds no memory in the commit, the screen lock reads back only the saved machines that fit with room for one more machine, a wake of one the locked Mac cannot read answers at once with what it waits for, MEMORY is what macOS gives up for a machine, and a destroyed machine keeps no clone of its disk (d2-core, review-mac's findings on the shipped build, 2026-11-27) — L39873
 - **I-1714** Agents open their own pull requests with `gh pr create --base integrated --label queued --title ... --body-file ...` and write the title; a `pr-record` check on the PR refuses a body or a title that breaks docs/PR.md; `release-queue` keeps the conductor's half, and `add` stays one release with a required `--title` (queue-prs, 2026-11-27) — L39881
-- **I-1726** A Mac says, once at `repose host add` and in `repose host ls` while it is, that a locked screen keeps resting machines' memory, and how to stop it locking; a start that the memory commit would refuse saves the machines resting by pause first; and a destroyed project keeps its kept snapshot clones for five minutes, so an in-place restore reads its clone again (d2-core, review pass 2 on the shipped build, 2026-11-27) — L39891
+- **I-1726** A Mac says, once at `repose host add` and in `repose host ls` while it is, that a locked screen keeps resting machines' memory, and how to stop it locking; a start that the memory commit would refuse saves the machines resting by pause first; and a destroyed project keeps its kept snapshot clones for five minutes, so an in-place restore reads its clone again (d2-core, review pass 2 on the shipped build, 2026-11-27) — amended by I-1742; L39891
 - **I-1724** Every refusal and failure a user reads is plain and short: it names the thing in the user's words ("your Mac e2e-d2lab", "your host box", the machine by its name), says what happened in everyday words, and gives the one action, on two lines at most; no error code or status is shown in brackets (owner, 2026-11-27; d2-install) — amended by I-1728; L39896
 - **I-1716** A signed-in visitor to repose.run goes to the dashboard before the landing paints; the logo shows the landing on purpose (sweep-dash, 2026-11-27) — L39903
 - **I-1718** Dashboard sweep, batch 2: temporary machines' snapshots, Messages to the latest 3, a webhook route's deliveries, the browser view's paste and full screen, and the suite's per-file host reset (sweep-dash, 2026-11-27) — L39909
@@ -1220,3 +1220,4 @@ pointer, not a summary.
 - **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
+- **I-1742** How I-1738 and I-1740 are built: the lock question's edges, the offer as a [y/N] question, `waiting_for_host.hosted_allowed`, and the offline host's one action (sw-mac, 2026-11-29) — superseded by I-1738; L39971

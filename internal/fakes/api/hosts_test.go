@@ -332,7 +332,7 @@ func TestFakeCreateWaitsForAnInstallingHost(t *testing.T) {
 		want(t, r, 201)
 		var p created
 		r.json(t, &p)
-		if p.State != "creating" || p.HostID != "" || p.WaitingForHost == nil || *p.WaitingForHost != (WaitingForHost{Name: "mac-mini", Provider: "mac"}) {
+		if p.State != "creating" || p.HostID != "" || p.WaitingForHost == nil || *p.WaitingForHost != (WaitingForHost{Name: "mac-mini", Provider: "mac", HostedAllowed: true}) {
 			t.Fatalf("create while mac-mini installs: %+v", p.Project)
 		}
 		var o Op

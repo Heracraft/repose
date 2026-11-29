@@ -741,7 +741,7 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 	// A plan that sells a host sells no fleet memory (I-1364), so `hosted`
 	// is refused on it. De Morgan of !(set && above zero); the nil check
 	// still short-circuits the deref.
-	hostedAllowed := f.hostLimit == nil || *f.hostLimit <= 0
+	hostedAllowed := f.hostedAllowed()
 	if pin != nil {
 		// The pinned host alone, under the same memory term (I-1586,
 		// I-1630).
@@ -796,6 +796,11 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 	return "", nil, errf("capacity", "%s", msg).withDetail(map[string]any{
 		"reason": "no_own_host", "host": own[0].Name, "host_state": own[0].State, "hosted_allowed": hostedAllowed})
 }
+
+// hostedAllowed is the api's FleetAllowed: a plan that sells a host
+// sells no fleet memory (I-1364). De Morgan of !(set && above zero);
+// the nil check still short-circuits the deref.
+func (f *Fake) hostedAllowed() bool { return f.hostLimit == nil || *f.hostLimit <= 0 }
 
 // hostPin is the api's createHostPin (I-1584): POST /projects' `host`,
 // one live host the account owns by id or name, refused as `invalid`

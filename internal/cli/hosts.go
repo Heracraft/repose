@@ -114,6 +114,7 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 			}
 			_, _ = fmt.Fprintln(e.Out, hostInstallX86FromFile(path))
 			_, _ = fmt.Fprintln(e.ErrOut, hostJoinFileLine(h, path))
+			_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(h.Name, ""))
 			return nil
 		}
 	}
@@ -132,7 +133,19 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 		return exitf(ExitGeneric, "%s was added, but this repose api sent nothing to install it with.", h.Name)
 	}
 	_, _ = fmt.Fprintln(e.ErrOut, hostAddedLine(h, installed))
+	_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(h.Name, ""))
 	return nil
+}
+
+// newProjectsLine is the last line of `repose host add` (DECISIONS
+// I-1740): from now on a project made without --host goes to this host,
+// and the user is told so once instead of asked. orElse names the host
+// when the name is not known here (the --join path on a Mac).
+func newProjectsLine(name, orElse string) string {
+	if name == "" {
+		name = orElse
+	}
+	return "New projects run on " + name + "."
 }
 
 // hostInstallHere installs repose on this Mac for h, the host just

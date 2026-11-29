@@ -2207,7 +2207,7 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 	}
 
 	waited := map[string]bool{}
-	waitedPlan, stoppedForPlan := false, false
+	waitedPlan, stoppedForPlan, offeredHosted := false, false, false
 	for attempt := 1; attempt <= 10; attempt++ {
 		p, err := e.Client.CreateProject(ctx, req)
 		if err != nil && ctx.Err() != nil {
@@ -2233,7 +2233,25 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 				// The host is still installing (I-1700): said once, and
 				// the wait below lasts until it registers.
 				pr.Fail()
-				_, _ = fmt.Fprintln(e.ErrOut, l)
+				if !offeredHosted && opts.Host == "" && p.WaitingForHost.HostedAllowed && e.canOfferHosted() {
+					// Or repose's servers now (I-1740): a yes takes the
+					// waiting create back and makes it there instead.
+					offeredHosted = true
+					ok, aerr := askHosted(ctx, l+"\n"+hostedQuestion)
+					if aerr != nil {
+						return nil, aerr
+					}
+					if ok {
+						if _, err := e.Client.DestroyProject(ctx, p.ID); err != nil {
+							return nil, err
+						}
+						req.Placement, req.Host = "hosted", ""
+						attempt--
+						continue
+					}
+				} else {
+					_, _ = fmt.Fprintln(e.ErrOut, l)
+				}
 			}
 			pr.Phase("Creating "+p.Slug, createdLabel(p, class))
 			if opts.Size != "" && unsized(p) {
@@ -2282,6 +2300,21 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			return nil, exitf(ExitPaymentRequired, "%s", paymentRequiredMessage(apiErr))
 		}
 		if errors.As(err, &apiErr) && apiErr.Code == "capacity" {
+			if !offeredHosted && offersHosted(apiErr, opts.Host) && e.canOfferHosted() {
+				// The account's own host cannot take it now (I-1740): said
+				// in one line, and repose's servers offered instead of a
+				// refusal.
+				offeredHosted = true
+				pr.Fail()
+				if ok, aerr := askHosted(ctx, plainLines(apiErr.Message, "")+"\n"+hostedQuestion); aerr != nil {
+					return nil, aerr
+				} else if ok {
+					req.Placement, req.Host = "hosted", ""
+					attempt--
+					continue
+				}
+				return nil, exitf(ExitCapacity, "Not created.")
+			}
 			return nil, exitf(ExitCapacity, "%s", createRefusal(apiErr, opts.Host))
 		}
 		if errors.As(err, &apiErr) && apiErr.Code == "conflict" {
@@ -2388,9 +2421,39 @@ func createRefusal(apiErr *APIError, host string) string {
 	alt := ""
 	if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && host == "" {
 		alt = "run it on repose's servers: repose run --host " + hostRepose
+	} else if state, _ := apiErr.Detail["host_state"].(string); state == "unreachable" && !strings.Contains(apiErr.Message, ". ") {
+		// With no other way out, the host's state and its one action
+		// (I-1740): the api's sentence says only how long it has been
+		// quiet.
+		alt = "switch it on, or wake it from sleep"
 	}
 	return plainLines(apiErr.Message, alt)
 }
+
+// offersHosted is whether a create refused by the account's own host
+// may be made on repose's servers instead (I-1740): the host refused
+// it, the plan runs machines there, and --host did not name a place.
+func offersHosted(apiErr *APIError, host string) bool {
+	reason, _ := apiErr.Detail["reason"].(string)
+	allowed, _ := apiErr.Detail["hosted_allowed"].(bool)
+	return reason == "no_own_host" && allowed && host == ""
+}
+
+// hostedQuestion is that offer.
+const hostedQuestion = "Run it on repose's servers instead? [y/N] "
+
+// askHosted asks the offer and reads the answer; tests replace it.
+var askHosted = func(ctx context.Context, prompt string) (bool, error) {
+	return askYesNoFrom(ctx, os.Stdin, os.Stderr, prompt, false)
+}
+
+// canAskHosted is whether there is somebody at a terminal to ask;
+// tests replace it.
+var canAskHosted = func() bool { return canPrompt(os.Stdin) && isatty(os.Stderr) }
+
+// canOfferHosted is whether this command may ask: a terminal, and not
+// --json, whose caller reads the refusal instead.
+func (e *Env) canOfferHosted() bool { return !e.JSON && canAskHosted() }
 
 // capacityRefusal is the sentence for a `capacity` refusal with no next
 // step to add: the api's own words when the user's own host refused

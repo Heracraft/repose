@@ -497,7 +497,15 @@ test('Runs on lets a customer whose host is waiting make the machine on repose i
 		await form(page).getByLabel('Name').fill(name);
 		await form(page).getByRole('button', { name: 'Create' }).click();
 		// The Mac is still installing: the project is made and waits for
-		// it (I-1700), and its page says so in the CLI's words.
+		// it (I-1700); the plan runs machines on repose's servers, so the
+		// form offers them instead of the wait (I-1740).
+		const offer = form(page).getByTestId('nm-waiting');
+		await expect(offer).toContainText(
+			/Waiting for your (Mac \(mac-mini\)|host mac-mini) to finish installing\./
+		);
+		await shots(page, 'new-project-waiting-offer');
+		await offer.getByRole('button', { name: 'Wait for it' }).click();
+		// Its page says so in the CLI's words.
 		await page.waitForURL(/\/projects\/[^/]+$/);
 		const waiting = await fromApi(name);
 		expect(waiting).toBeTruthy();
@@ -520,6 +528,68 @@ test('Runs on lets a customer whose host is waiting make the machine on repose i
 		// A throw here would hide the failure that sent us here.
 		while (litter.length) await destroyProject(api, litter.pop()!).catch(() => {});
 		await removeOwnedHosts(api).catch(() => {});
+	}
+});
+
+// DECISIONS I-1740: a create the account's own host cannot take offers
+// repose's servers. Still installing: the wait line, with Make it on
+// repose's servers, which takes the waiting machine back and makes it
+// there. Offline: the api's sentence, with the same button. On the Own
+// hardware plan the offline sentence carries its one action and no offer.
+test("a create your host cannot take offers repose's servers", async ({ page }) => {
+	const api = apiURLFromEnv();
+	await removeOwnedHosts(api);
+	await ownedHost({ limit: -1 });
+	const hostId = await ownedHost({ name: 'mac-mini' });
+	await ownedHost({ state_host: 'mac-mini', state: 'registering' });
+	try {
+		const name = unique('offer');
+		await openForm(page);
+		await form(page).getByLabel('Name').fill(name);
+		await form(page).getByRole('button', { name: 'Create' }).click();
+		const offer = form(page).getByTestId('nm-waiting');
+		await offer.getByRole('button', { name: "Make it on repose's servers" }).click();
+		await page.waitForURL(/\/projects\/[^/]+$/, { timeout: 20_000 });
+		const made = await fromApi(name);
+		expect(made).toBeTruthy();
+		litter.push(made!.id);
+		expect(made!.placement).toBe('hosted');
+		expect(made!.host_name ?? '').toBe('');
+
+		// Offline: the sentence, and the same offer.
+		await ownedHost({ state_host: 'mac-mini', state: 'ready' });
+		await ownedHost({ id: hostId, quiet_minutes: 14 });
+		const second = unique('offer-off');
+		await openForm(page);
+		await form(page).getByLabel('Name').fill(second);
+		await form(page).getByRole('button', { name: 'Create' }).click();
+		const error = form(page).getByTestId('new-machine-error');
+		await expect(error).toContainText('has not answered for 14m');
+		await expect(error).not.toContainText('Switch it on');
+		await shots(page, 'new-project-offline-offer');
+		await form(page)
+			.getByTestId('nm-offer-hosted')
+			.getByRole('button', { name: "Make it on repose's servers" })
+			.click();
+		await page.waitForURL(/\/projects\/[^/]+$/);
+		const there = await fromApi(second);
+		expect(there).toBeTruthy();
+		litter.push(there!.id);
+		expect(there!.placement).toBe('hosted');
+
+		// The Own hardware plan: the state and its one action, no offer.
+		await ownedHost({ limit: 1 });
+		await openForm(page);
+		await form(page).getByLabel('Name').fill(unique('offer-own'));
+		await form(page).getByRole('button', { name: 'Create' }).click();
+		await expect(error).toContainText(
+			/has not answered for 14m\. Switch it on, or wake it from sleep\./
+		);
+		await expect(form(page).getByTestId('nm-offer-hosted')).toHaveCount(0);
+	} finally {
+		while (litter.length) await destroyProject(api, litter.pop()!).catch(() => {});
+		await removeOwnedHosts(api).catch(() => {});
+		await ownedHost({ limit: -1 }).catch(() => {});
 	}
 });
 
@@ -609,9 +679,7 @@ test('a full host of your own names itself and the memory it has', async ({ page
 		await openForm(page);
 		await form(page).getByLabel('Name').fill(name);
 		// The form says so before Create, and Create waits (I-1654, I-1658).
-		await expect(form(page).getByTestId('nm-host-full')).toContainText(
-			'mac-full is full.'
-		);
+		await expect(form(page).getByTestId('nm-host-full')).toContainText('mac-full is full.');
 		await form(page).getByRole('button', { name: 'Create' }).click({ force: true });
 		expect(await fromApi(name)).toBeUndefined();
 	} finally {
@@ -671,8 +739,7 @@ test('a machine on your own host shows what it uses, not a size', async ({ page 
 // the form opens says the machine was not created and why, in the api's
 // sentence, the list has no row for it, and the name works again.
 test('a create the host refuses says why and leaves no row', async ({ page }) => {
-	const why =
-		'its host is running as many machines as it can. Stop a machine there';
+	const why = 'its host is running as many machines as it can. Stop a machine there';
 	await openForm(page);
 	const name = unique('refused');
 	await form(page).getByLabel('Name').fill(name);

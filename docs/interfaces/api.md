@@ -320,11 +320,14 @@ sends nothing.
 
 `waiting_for_host` (I-1700) is set on a `creating` project with no host
 whose create waits for a host of the account's own to finish installing:
-`{name, provider}`, the host's name and its `provider` (`mac` when it was
-added from that Mac). The clients say `Waiting for your Mac (NAME) to
-finish installing. This project starts there when it's ready.`, or `your
-host NAME` for any other provider. Absent everywhere else and from an api
-older than I-1700.
+`{name, provider, hosted_allowed}`, the host's name, its `provider` (`mac`
+when it was added from that Mac), and, since I-1742, `hosted_allowed`,
+whether the account's plan runs machines on repose's servers, so a client
+can offer them instead of the wait (I-1740); an api older than I-1742
+sends no `hosted_allowed`, which reads as false. The clients say `Waiting
+for your Mac (NAME) to finish installing. This project starts there when
+it's ready.`, or `your host NAME` for any other provider. Absent
+everywhere else and from an api older than I-1700.
 
 `parked` (I-1672) is set on a `running` project on a host an account
 owns whose newest sample says the machine is parked and waits for the

@@ -75,9 +75,41 @@
 	 */
 	let live = $derived((hosts ?? []).filter((h) => h.state !== 'retired' && h.state !== 'lost'));
 
+	/** Hosts seen still installing on this page, and the ones of them
+	 * that have joined since: each says once where new projects go
+	 * (I-1740), as `repose host add` ends. */
+	// Read and written only by load(), never by the markup, so a plain record.
+	const seenInstalling: Record<string, true> = {};
+	let cameOnline = $state<Record<string, boolean>>({});
+	/** A host here can still join: the page reads the list again until it
+	 * has, so the line comes when it does. */
+	let installing = $derived(live.some((h) => h.state === 'registering' && !expired(h)));
+
+	$effect(() => {
+		if (!installing) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let stopped = false;
+		const tick = async () => {
+			await load();
+			if (!stopped) timer = setTimeout(tick, 5_000);
+		};
+		timer = setTimeout(tick, 5_000);
+		return () => {
+			stopped = true;
+			if (timer) clearTimeout(timer);
+		};
+	});
+
 	async function load() {
 		try {
-			hosts = await listHosts();
+			const all = await listHosts();
+			const joined = all.filter((h) => h.state === 'ready' && seenInstalling[h.id]);
+			if (joined.length) {
+				cameOnline = { ...cameOnline, ...Object.fromEntries(joined.map((h) => [h.id, true])) };
+				for (const h of joined) delete seenInstalling[h.id];
+			}
+			for (const h of all) if (h.state === 'registering') seenInstalling[h.id] = true;
+			hosts = all;
 			loadError = undefined;
 		} catch (err) {
 			if (hosts === undefined) loadError = loadErrorText(err, 'Could not load your hosts.');
@@ -478,9 +510,9 @@
 								     a separator (review-dash 9, I-1654). -->
 								<span class="phone-meta">
 									<span class="pm-line"
-										><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(
-											h
-										)}{#if h.last_heartbeat_at}<span class="nw">&nbsp;· heard {heard(h)}</span
+										><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}
+										></span>{hostWord(h)}{#if h.last_heartbeat_at}<span class="nw"
+												>&nbsp;· heard {heard(h)}</span
 											>{/if}</span
 									>
 									{#if h.mem_bytes}<span class="pm-line">{size(h)}</span>{/if}
@@ -488,7 +520,9 @@
 								</span>
 							</td>
 							<td class="c-state"
-								><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(h)}</td
+								><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(
+									h
+								)}</td
 							>
 							<td class="c-size">{size(h)}</td>
 							<td class="c-machines">{machines(h)}</td>
@@ -522,6 +556,15 @@
 								<td colspan="6">
 									<p class="restarted" data-testid="host-expired">
 										{h.name} never finished installing. Remove it and add it again.
+									</p>
+								</td>
+							</tr>
+						{/if}
+						{#if cameOnline[h.id] && confirming !== h.id && restartFor !== h.id}
+							<tr class="confirm-row">
+								<td colspan="6">
+									<p class="restarted" role="status" data-testid="host-online">
+										New projects run on {h.name}.
 									</p>
 								</td>
 							</tr>
@@ -748,6 +791,11 @@
 						>
 					</p>
 				{/if}
+				{#if cameOnline[made.id]}
+					<p class="hdlg-once hdlg-online" role="status" data-testid="host-dialog-online">
+						New projects run on {made.name}.
+					</p>
+				{/if}
 			</div>
 			<div class="hk-modal-foot">
 				<button type="button" id="host-done" class="hk-btn" onclick={close}>Done</button>
@@ -893,6 +941,10 @@
 		font-size: 0.875rem;
 		color: var(--hk-text-2);
 		text-wrap: pretty;
+	}
+	.hdlg-online {
+		margin: 1rem 0 0;
+		color: var(--hk-text);
 	}
 	/* A refusal the api sent, between the field and the buttons: the
 	   dialog is in the top layer and a toast is not, so this is the only
