@@ -376,6 +376,10 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 		{"the Gemini extension's context file AGENTS.md", conf, `contextFileName: "AGENTS.md"`},
 		{"the Gemini extension's AGENTS.md a link to it", conf, "ln -sfn " + guide + " /etc/repose/gemini-extension/AGENTS.md\n"},
 		{"the pi extension reading it", pi, `readFileSync("` + guide + `"`},
+		// A project's own file: Gemini CLI reads AGENTS.md as well as
+		// GEMINI.md, Codex falls back to CLAUDE.md (I-1758).
+		{"Gemini CLI reading a project's AGENTS.md", conf, `context: {fileName: ["AGENTS.md", "GEMINI.md"]}`},
+		{"Codex falling back to a project's CLAUDE.md", conf, `project_doc_fallback_filenames = ["CLAUDE.md"]`},
 		// Antigravity CLI loads plugins, not Gemini CLI extensions (I-1760).
 		{"the Antigravity plugin named repose", conf, `name: "repose"`},
 		{"the Antigravity plugin's always-on rule a link to it", conf, "ln -sfn " + guide + " /etc/repose/antigravity-plugin/rules/AGENTS.md\n"},
@@ -395,7 +399,7 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 	}
 	// A copy is a second file to keep in step: every name but AGENTS.md
 	// is a link, and nothing writes into one.
-	for _, re := range []string{`\bcp [^\n]*(AGENTS|CLAUDE|GEMINI|agent-guide)\.md`, `> */etc/(claude-code/CLAUDE|repose/agent-guide|repose/gemini-extension/[A-Z]+)\.md`, `GEMINI\.md`} {
+	for _, re := range []string{`\bcp [^\n]*(AGENTS|CLAUDE|GEMINI|agent-guide)\.md`, `> */etc/(claude-code/CLAUDE|repose/agent-guide|repose/gemini-extension/[A-Z]+)\.md`, `gemini-extension/GEMINI\.md`} {
 		if m := regexp.MustCompile(re).FindString(conf); m != "" {
 			t.Errorf("configure.sh writes a copy of the guide: %q", m)
 		}

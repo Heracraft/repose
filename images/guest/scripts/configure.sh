@@ -43,6 +43,9 @@ ln -sfn /etc/repose/AGENTS.md /etc/claude-code/CLAUDE.md
 ln -sfn AGENTS.md /etc/repose/agent-guide.md
 {
   printf 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\ncheck_for_update_on_startup = false\n'
+  # A project with only a CLAUDE.md is read too; AGENTS.md wins where
+  # both are (I-1758).
+  printf 'project_doc_fallback_filenames = ["CLAUDE.md"]\n'
   printf 'developer_instructions = '; jq -Rs . /etc/repose/AGENTS.md
   printf '\n[features]\nhooks = true\n'
   printf '\n[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = "command"\ncommand = "repose-hook --agent codex"\n'
@@ -71,7 +74,8 @@ jq -n --arg cdp "$cdp" '{
 jq '{
   mcpServers: (.mcpServers | map_values({command, args})),
   security: {folderTrust: {enabled: false}},
-  general: {enableAutoUpdate: false, enableAutoUpdateNotification: false}
+  general: {enableAutoUpdate: false, enableAutoUpdateNotification: false},
+  context: {fileName: ["AGENTS.md", "GEMINI.md"]}
 }' /etc/repose/mcp.json > /etc/gemini-cli/system-defaults.json
 chmod 0644 /etc/gemini-cli/system-defaults.json /etc/repose/*.json
 
