@@ -286,3 +286,41 @@ func TestSignalsCarryNoProcessNumber(t *testing.T) {
 		}
 	}
 }
+
+// remoteControl is a Remote Control server in its tmux window and one
+// session it spawned: the session is its own claude process under the
+// server's, in the same pane (ENG-259).
+var remoteControl = []fakeProc{
+	{pid: 100, ppid: 1, comm: "bash", start: 10},
+	{pid: 101, ppid: 100, comm: "claude", ticks: 50, start: 11},
+	{pid: 140, ppid: 101, comm: "claude", ticks: 5, start: 40},
+}
+
+// TestRemoteControlSessionIsItsOwnAgent (ENG-259, I-1772): a session the
+// Remote Control server spawned is listed as its own agent, with its own
+// state, beside the server's window, and is not dropped for sitting in
+// that window's pane. Before, every refresh dropped it and its turns
+// moved the server window's state.
+func TestRemoteControlSessionIsItsOwnAgent(t *testing.T) {
+	w, run, _, clk, _ := newWatcherFixture(t, remoteControl)
+	run.Match["list-windows"] = tmuxOutput([4]string{"remote-control", "101", "claude", "0"})
+	ctx := context.Background()
+	w.Refresh(ctx)
+	w.RecordAgentHook(AgentHook{Agent: "claude", Kind: KindPrompt, Proc: "140:40"}, clk.now())
+	clk.advance(Interval)
+	w.Refresh(ctx)
+	got := agentsOf(t, w)
+	if got[w.WireID("140:40")] != StateWorking || len(got) != 2 {
+		t.Fatalf("agents = %v, want the server's window and the session %s working", got, w.WireID("140:40"))
+	}
+	if got["tmux:remote-control"] == StateWorking {
+		t.Fatalf("the session's prompt moved the server's window: %v", got)
+	}
+	// The server's own process is still the window's, and listed once.
+	w.RecordAgentHook(AgentHook{Agent: "claude", Kind: KindPrompt, Proc: "101:11"}, clk.now())
+	clk.advance(Interval)
+	w.Refresh(ctx)
+	if got := agentsOf(t, w); len(got) != 2 {
+		t.Fatalf("the window's own process listed twice: %v", got)
+	}
+}

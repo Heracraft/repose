@@ -166,8 +166,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   synced with its folder), then runs `repose-tmux-save` as dev (5 s at
   most) before `systemctl poweroff`. It writes `~/.repose/agent-windows`,
   one line per window whose name is an agent's (`claude`, `claude-2`,
-  `<checkout>/codex`): name, agent, the pane's folder and the pane option
-  `@repose-session`, separated by `\037`, after a first line `#project
+  `<checkout>/codex`): name, agent, the pane's folder and the agent's
+  conversation id, separated by `\037`, after a first line `#project
   <project id>` (from project.json; a restore from before I-646 skips it,
   having no folder), and removes `agent-windows.live`. No such window, or
   a tmux that does not answer (its agents ended with it), removes both
@@ -177,10 +177,16 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   opens the window as the shell it held (DECISIONS I-757, which amends
   I-636: until then such a row was left out and the window was lost). A
   restore from before I-757 reads the first four fields of that row and
-  resumes the agent in the window instead. `repose-hook` sets
-  `@repose-session` on its `$TMUX_PANE` to the agent's conversation id
-  from every hook payload: Claude Code's `session_id`, Codex's
-  `thread-id`.
+  resumes the agent in the window instead. The conversation id is
+  guestd's record (I-1772): `/run/repose/agent-sessions` (root, 0644),
+  one `name\037id` line per tmux agent window, from the `session_id` its
+  hooks carry, kept with the agent process that sent it and listed only
+  while the window runs that process, so a new agent in a window of the
+  same name resumes nothing. A window with no line there falls back to
+  the pane option `@repose-session` for one release. `repose-hook` still
+  sets `@repose-session` on its `$TMUX_PANE` to the agent's conversation
+  id from every hook payload (Claude Code's `session_id`, Codex's
+  `thread-id`), which `repose sync --session` reads.
 - `repose-tmux-save.timer` (system, `OnBootSec=60`, `OnUnitActiveSec=60`)
   runs `repose-tmux-save --periodic` as dev at nice 10 and idle I/O,
   skipped by `repose-multiplexer-is tmux`. It writes

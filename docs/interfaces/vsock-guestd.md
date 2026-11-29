@@ -116,8 +116,8 @@ whose agent also names an ask that sent none or `shell`, else the walk
 above; so that prompt closes it. The registry is kept in `/run/repose/agents.json`
 (0600, at most 32 records) and read back at start. Each 5 s refresh
 drops a record whose `/proc/<pid>/stat` start time no longer matches
-(announced `unknown`) and one whose process sits in an agent window's
-pane (the window lists it), and turns a `working` record `idle` after 10
+(announced `unknown`) and one that is an agent window's own process
+(the window lists it; I-1772), and turns a `working` record `idle` after 10
 minutes with no hook and no CPU in its process tree. `Sample` lists the
 records after the windows, with `agent_id` and no window. No process
 number leaves the guest: every `agent_id` guestd sends (in `Sample`,
@@ -127,7 +127,15 @@ HMAC-SHA256(`pid:starttime`) under a random 32-byte key in
 after a boot), so an agent keeps its id across a guestd restart and a
 reused pid gets a new one. A
 `session_start` or `session_end` from a tmux window or herdr pane is
-answered 204 and changes nothing. `SayToAgent` does not reach a record;
+answered 204 and changes nothing. A hook from a tmux window whose caller's
+nearest agent process is not the window's own (a session Remote Control's
+server spawned, which inherits the server's `TMUX_PANE`) goes to the
+registry under that process like a windowless one (I-1772), so the window
+keeps its own agent's state; a record is dropped at a refresh only when it
+is a window's own agent process. A window hook's `session_id` is kept
+with the window and the agent process that sent it, and written to
+`/run/repose/agent-sessions` for the restart reopen (`guest-conventions.md`
+"tmux"). `SayToAgent` does not reach a record;
 with no agent window it answers `not_found` with `AGENT runs outside a
 terminal repose can type into`.
 

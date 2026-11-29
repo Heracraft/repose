@@ -265,8 +265,8 @@ func (w *Watcher) announce(agent, id, state string) {
 
 // refreshAgents is the registry's part of a refresh: a record whose
 // process is gone, or whose pid now runs another process, is removed; a
-// record whose process sits in an agent window's pane is dropped, since
-// the window lists it; a working record whose process tree has been
+// record that is an agent window's own process is dropped, since the
+// window lists it; a working record whose process tree has been
 // still for WindowlessQuietAfter goes idle. It reads stat files only.
 func (w *Watcher) refreshAgents() {
 	w.mu.Lock()
@@ -274,7 +274,15 @@ func (w *Watcher) refreshAgents() {
 		w.mu.Unlock()
 		return
 	}
-	panes := w.agentPanes
+	// The windows' own agent processes: a record that is one of them is
+	// listed by its window. A record whose process only sits under one
+	// (a session Remote Control's server spawned, ENG-259) is its own.
+	windowAgents := map[string]bool{}
+	for _, ws := range w.windows {
+		if ws.agentID != "" {
+			windowAgents[ws.agentID] = true
+		}
+	}
 	w.mu.Unlock()
 
 	children, _ := w.procs.childIndex()
@@ -293,7 +301,7 @@ func (w *Watcher) refreshAgents() {
 			}
 			continue
 		}
-		if w.inAgentPane(r.pid, panes) {
+		if windowAgents[id] {
 			// The window lists it, under its window name.
 			delete(w.agents, id)
 			changed = true
@@ -362,25 +370,6 @@ func (w *Watcher) statParentStart(pid int) (int, string, bool) {
 		return 0, "", false
 	}
 	return ppid, string(f[19]), true
-}
-
-// inAgentPane reports whether pid is an agent window's pane process or
-// one of its descendants, walking up at most 32 parents.
-func (w *Watcher) inAgentPane(pid int, panes map[int]string) bool {
-	if len(panes) == 0 {
-		return false
-	}
-	for i := 0; i < 32 && pid > 1; i++ {
-		if _, ok := panes[pid]; ok {
-			return true
-		}
-		ppid, _, ok := w.statParentStart(pid)
-		if !ok {
-			return false
-		}
-		pid = ppid
-	}
-	return false
 }
 
 // agentIDIn is the "pid:starttime" of the agent's own process in a pane's

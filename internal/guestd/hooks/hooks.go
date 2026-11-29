@@ -132,6 +132,12 @@ type Server struct {
 	// agentLookup names the registry's agent for a "pid:starttime", ""
 	// for none (ENG-258).
 	agentLookup func(proc string) string
+	// windowProc is a tmux window's agent process ("pid:starttime"), ""
+	// before the watcher found it (ENG-259).
+	windowProc func(window string) string
+	// sessionSink keeps a window's conversation id with the agent
+	// process it came from (ENG-259).
+	sessionSink func(window, proc, sessionID string)
 	// procRoot is where the caller's process tree is read, /proc on a
 	// guest.
 	procRoot string
@@ -145,6 +151,15 @@ type Server struct {
 
 // SetAgentSink routes the hooks of agents with no terminal to f.
 func (s *Server) SetAgentSink(f AgentSink) { s.agentSink = f }
+
+// SetWindowProc gives the hook path each tmux window's agent process, so
+// a hook from a second agent process under it (a Remote Control session)
+// goes to the registry (ENG-259).
+func (s *Server) SetWindowProc(f func(window string) string) { s.windowProc = f }
+
+// SetSessionSink receives a window's conversation id from its hooks, with
+// the agent process the hook came from (ENG-259).
+func (s *Server) SetSessionSink(f func(window, proc, sessionID string)) { s.sessionSink = f }
 
 // NewServer builds the hook server. gid owns the socket's group, so the dev
 // user can write to it and nothing else can.
@@ -278,6 +293,26 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if s.agentSink != nil && s.windowProc != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
+		// A second agent process under a window's agent: a session
+		// Remote Control's server spawned, which inherits the server's
+		// TMUX_PANE (ENG-259). It is its own agent, so it goes to the
+		// registry under its own process, and the window keeps the
+		// server's state.
+		pid, _ := r.Context().Value(peerKey{}).(int)
+		if proc := agentProc(s.procRoot, pid, p.Agent); proc != "" {
+			if wp := s.windowProc(p.Window); wp != "" && wp != proc {
+				s.handleWindowless(w, p, proc)
+				return
+			}
+		}
+	}
+	if p.SessionID != "" && s.sessionSink != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
+		// The window's conversation id, kept by guestd for the restart
+		// reopen (ENG-259); herdr resumes its own agents.
+		pid, _ := r.Context().Value(peerKey{}).(int)
+		s.sessionSink(p.Window, agentProc(s.procRoot, pid, p.Agent), p.SessionID)
 	}
 	if p.Kind == KindSessionStart || p.Kind == KindSessionEnd {
 		// A window's agent is its window; a session hook changes nothing.

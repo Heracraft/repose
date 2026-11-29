@@ -229,6 +229,8 @@ func New(cfg Config) (*Server, error) {
 	s.hooks.SetHerdrResolver(s.watcher.ResolveHerdr)
 	s.hooks.SetAgentSink(s.onAgentHook)
 	s.hooks.SetAgentLookup(s.watcher.RegistryAgent)
+	s.hooks.SetWindowProc(s.watcher.WindowAgentProc)
+	s.hooks.SetSessionSink(s.watcher.RecordSession)
 	s.hooks.SetProcRoot(paths.Proc())
 	s.asks = questions.New(paths.QuestionsDir(), s.emitQuestion, log, cfg.Now)
 	s.hooks.EnableAsk(s.asks, s.AgentEvent)

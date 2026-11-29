@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1190 entries.
+1191 entries.
 
 ## Scope
 
@@ -685,7 +685,7 @@ pointer, not a summary.
 - **I-633** The second cli-devx follow-up: the fake says the gate's words, a project word after a group, run's phase says what it does, a second machine gets its own remote, the stash flags say machine (cli-devx, 2026-10-09) — amended by I-894; L17937
 - **I-634** The first run waits for a plan, links open on the laptop, and the CLI says what it does not know (cli-devx, 2026-10-09) — amended by I-637; amended by I-638; amended by I-710; amended by I-740; amended by I-1108; L18035
 - **I-635** Help topics, flag suggestions, and the project's agent from the CLI (cli-devx, 2026-10-09) — L18098
-- **I-636** A stop records the tmux agent windows and the next start opens them on their conversations (cli-devx, 2026-10-09) — amended by I-640; amended by I-646; amended by I-757; L18130
+- **I-636** A stop records the tmux agent windows and the next start opens them on their conversations (cli-devx, 2026-10-09) — amended by I-640; amended by I-646; amended by I-757; amended by I-1772; L18130
 - **I-637** A start the plan's memory refuses asks to stop what is in the way (cli-devx, 2026-10-09) — L18172
 - **I-638** stop fetches and status counts in every laptop folder of the machine (cli-devx, 2026-10-09) — amended by I-641; L18195
 - **I-639** `run -w WINDOW -p TEXT` types into an agent's window, `stop -w WINDOW` closes one (cli-devx, 2026-10-09) — L18216
@@ -1222,3 +1222,4 @@ pointer, not a summary.
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
 - **I-1768** A `repose-ask` from an agent outside every terminal is recorded under the process that agent's hooks name, so a prompt typed in Claude Desktop closes the question, and questions carry the asking agent's `agent_id` on the wire (agent-int ai-registry, stage 2 item 5 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39971
 - **I-1770** A hold taken on the dashboard reaches the machine through the question's row: the http process marks it, and the questions worker in the process that holds the host streams sends the new deadline (agent-int ai-registry, 2026-11-29) — L39979
+- **I-1772** A session Remote Control's server spawns is its own agent in the registry, and the restart reopen takes each window's conversation id from guestd's record of the window's hooks rather than from the tmux pane option (agent-int ai-registry, stage 2 item 8 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39986
