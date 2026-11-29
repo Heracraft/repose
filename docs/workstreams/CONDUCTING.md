@@ -224,7 +224,7 @@ where its evidence is a vendor doc rather than a measurement.
 6. Merge each branch as it lands and build and test the **combination** every time.
 7. Keep a written list of what is deliberately held or withheld, and give it to the reviewers.
 8. Run the review by surface; confer; fix every P0 and P1; run a second pass that must find no P0.
-9. Queue the branch with `ops/dev/release-queue add`, and let the release conductor merge it.
+9. Open the branch's PR with `gh pr create --base integrated --label queued` (docs/PR.md, DECISIONS I-1714), and let the release conductor merge it.
 10. Record the decisions in `docs/DECISIONS.md`, close the cards with evidence, and write what is **not** done into `STATUS.md` before stopping.
 
 ## Writing someone else's claim down makes it yours

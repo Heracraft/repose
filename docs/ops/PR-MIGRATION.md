@@ -3,6 +3,11 @@
 Done on 2026-11-18 (DECISIONS I-1352). What changes for a session that
 already knows the old way, and nothing else.
 
+**Superseded in part on 2026-11-27 (DECISIONS I-1714):** a session now
+pushes its branch and opens its own PR (`gh pr create --base integrated
+--label queued`, docs/PR.md); `release-queue add` is kept for one release.
+Steps 1 and 2 below describe the old way.
+
 1. **Write the PR body before you queue.** The shape is `docs/PR.md`: five
    sentences on what changes, three lines of why, an "In depth" fold, a
    "For agents" fold, and a record block the tool fills. Put it in a
