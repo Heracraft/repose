@@ -1,6 +1,7 @@
 <!--
   One message's text in Messages (ENG-280): two lines, and "Show all"
-  under a text that runs longer, which opens the rest in place.
+  under a text that runs longer, which opens the rest in place. It is
+  measured again when the text changes as well as when its box does.
 -->
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
@@ -14,6 +15,13 @@
 	function measure() {
 		if (el && !open) clamped = el.scrollHeight > el.clientHeight + 1;
 	}
+
+	// A message's text can grow in place: the api's 60-second dedupe
+	// folds a repeat into the event already drawn.
+	$effect(() => {
+		void text;
+		void tick().then(measure);
+	});
 
 	onMount(() => {
 		measure();

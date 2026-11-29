@@ -34,7 +34,7 @@ hold: 2m
 
 `notify set --hold off|DURATION` (I-1282) is how long a report waits
 while somebody is typing in the machine: `off` sends at once, an hour is
-the most. A question and a stopped agent are never held.
+the most. A question is never held.
 
 On the phone (ntfy):
 

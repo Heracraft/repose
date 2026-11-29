@@ -2,9 +2,9 @@
 	// /questions (DECISIONS I-841): every question an agent waits on, under
 	// its project's name, count and state, answered in place; then the last
 	// 7 days' closed ones, each with its outcome and where it came from.
-	// Between them, the agents waiting at a prompt in their own terminal,
-	// as `repose questions` names them: a permission prompt notifies
-	// nobody (DECISIONS I-1744), so this page is where it is seen.
+	// Under "Waiting on you", after the questions, the agents waiting at a
+	// prompt in their own terminal, as `repose questions` names them: a
+	// permission prompt notifies nobody (DECISIONS I-1744).
 	// The pending list is the rail's own (lib/questions.svelte.ts): this
 	// page's 10s poll hands it each answer, so the rail reads nothing more.
 	import { onMount } from 'svelte';
@@ -87,16 +87,8 @@
 	const live = (id: string) => !projectsStore.list || !!projectOf(id);
 
 	let rows = $derived(answeredRows(all, clock.now));
-	/** Agents at a terminal prompt (`needs_input`) on running machines. */
-	let atPrompt = $derived(
-		(projectsStore.list ?? []).flatMap((p) =>
-			p.state === 'running'
-				? (p.signals?.agents ?? [])
-						.filter((a) => a.state === 'needs_input')
-						.map((a) => ({ project: p, name: a.window || a.agent }))
-				: []
-		)
-	);
+	/** Agents at a terminal prompt with no question of theirs pending (I-1744). */
+	let atPrompt = $derived(pendingQuestions.prompts);
 	let shown = $derived(showAll ? rows : rows.slice(0, ANSWERED_SHOWN));
 </script>
 
@@ -114,29 +106,28 @@
 			{projectOf}
 			empty="No questions waiting."
 			onclosed={() => void readAll()}
-		/>
-
-		{#if atPrompt.length > 0}
-			<section class="hk-section" aria-labelledby="prompt-title" data-testid="at-prompt">
-				<div class="hk-section-head">
-					<h2 id="prompt-title" class="hk-h2-app">Waiting at a prompt in their terminal</h2>
+			promptCount={atPrompt.length}
+		>
+			{#snippet prompts()}
+				<div data-testid="at-prompt">
+					<p class="prompt-head">At a prompt in their terminal</p>
+					<ul class="prompt-list">
+						{#each atPrompt as w (w.project.id + w.name)}
+							<li class="prompt-row">
+								<span><span class="prompt-agent">{w.name}</span> on {w.project.name}</span>
+								<!-- eslint-disable svelte/no-navigation-without-resolve -- resolve()'s path with the section's hash -->
+								<a
+									class="hk-link"
+									href={resolve('/projects/[id]', { id: w.project.id }) + '#messages'}
+									>Answer in Messages</a
+								>
+								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							</li>
+						{/each}
+					</ul>
 				</div>
-				<ul class="prompt-list">
-					{#each atPrompt as w (w.project.id + w.name)}
-						<li class="prompt-row">
-							<span><span class="prompt-agent">{w.name}</span> on {w.project.name}</span>
-							<!-- eslint-disable svelte/no-navigation-without-resolve -- resolve()'s path with the section's hash -->
-							<a
-								class="hk-link"
-								href={resolve('/projects/[id]', { id: w.project.id }) + '#messages'}
-								>Answer in Messages</a
-							>
-							<!-- eslint-enable svelte/no-navigation-without-resolve -->
-						</li>
-					{/each}
-				</ul>
-			</section>
-		{/if}
+			{/snippet}
+		</WaitingCard>
 
 		{#if rows.length > 0}
 			<section class="hk-section answered" aria-labelledby="answered-title">
@@ -181,9 +172,10 @@
 		font-size: 0.875rem;
 		color: var(--hk-text-2);
 	}
-	.prompt-row:first-child {
-		border-top: 0;
-		padding-top: 0;
+	.prompt-head {
+		margin: 1rem 0 0;
+		font-size: 0.8125rem;
+		color: var(--hk-text-3);
 	}
 	.prompt-agent {
 		font-family: var(--hk-font-mono);

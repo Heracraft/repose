@@ -15,7 +15,7 @@
   follows what the api answers (I-1242).
 -->
 <script lang="ts">
-	import { onMount, tick, untrack } from 'svelte';
+	import { onMount, tick, untrack, type Snippet } from 'svelte';
 	import { page } from '$app/state';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
@@ -53,7 +53,9 @@
 		projectOf,
 		empty,
 		onclosed,
-		testid = 'questions'
+		testid = 'questions',
+		prompts,
+		promptCount = 0
 	}: {
 		/** The open questions; the page's first load fills it, so the card is in the first paint. */
 		questions?: Question[];
@@ -71,6 +73,10 @@
 		/** A question here closed, by this card or elsewhere. */
 		onclosed?: (q: Question) => void;
 		testid?: string;
+		/** Rows for agents waiting at a prompt in their terminal, drawn after the questions (I-1744). */
+		prompts?: Snippet;
+		/** How many rows `prompts` draws; the empty row is left out while any are. */
+		promptCount?: number;
 	} = $props();
 
 	/** Questions that closed while on screen, kept as their one line for 8 seconds. */
@@ -461,7 +467,7 @@
 	}}
 />
 
-{#if open.length > 0 || closed.size > 0 || empty}
+{#if open.length > 0 || closed.size > 0 || empty || promptCount > 0}
 	<!-- A section on the page's paper, no frame (I-837). -->
 	<section
 		class="hk-section waiting"
@@ -477,7 +483,7 @@
 		</div>
 		<!-- Always in the page, so the line put in it is announced. -->
 		<p class="hk-sr" role="status">{said}</p>
-		{#if shown.length === 0 && empty}
+		{#if shown.length === 0 && empty && promptCount === 0}
 			<div class="hk-empty-row" data-testid="questions-empty"><span>{empty}</span></div>
 		{/if}
 		<ul class="waiting-list" class:waiting-list--empty={shown.length === 0}>
@@ -532,6 +538,9 @@
 				</li>
 			{/each}
 		</ul>
+		{#if prompts && promptCount > 0}
+			{@render prompts()}
+		{/if}
 		{#if more > 0}
 			<a href={resolve('/questions')} class="hk-more hk-tap waiting-more"
 				>{more} more on Questions</a

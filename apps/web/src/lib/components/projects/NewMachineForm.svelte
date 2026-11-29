@@ -457,9 +457,10 @@
 							oninput={(e) => onRepo(e.currentTarget.value)}
 						/>
 						<p id="nm-repo-help" class="nmhelp">
-							Links this machine to the repository; nothing is cloned onto it.
-							<code class="hk-mono">repose run</code> in your clone of the repository then uses this machine
-							instead of making a new one.
+							<code class="hk-mono">repose run</code> in your clone of this repository uses this
+							machine instead of making a new one, and copies your code onto it the first time;
+							after that,
+							<code class="hk-mono">repose sync</code> sends changes. Nothing is cloned here.
 						</p>
 					</div>
 				{:else}

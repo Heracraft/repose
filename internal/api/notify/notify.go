@@ -387,6 +387,21 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 			return
 		}
 	}
+	// A permission prompt notifies nobody (DECISIONS I-1744). A row an api
+	// from before it queued goes without a word on the event, as a
+	// disabled channel's does below: "it was over by then" would not be
+	// true, and a prompt now carries no delivery line at all. A retry's
+	// "error: <why>" from before the upgrade is cleared with it.
+	if r.kind == "needs_input" {
+		_ = db.InTx(ctx, o.pool, func(tx db.Tx) error { // best effort; it is re-picked and dropped again otherwise
+			if _, err := tx.Exec(ctx, "update events set delivered = delivered - $2::text where id = $1", r.eventID, r.channel); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, "delete from events_outbox where event_id = $1 and channel = $2", r.eventID, r.channel)
+			return err
+		})
+		return
+	}
 	// A channel disabled since the row was queued is dropped. Account
 	// mail is transactional and ignores notify_email (I-269, I-291).
 	if (r.channel == "email" && ((!r.notifyEmail && !transactional(r.kind)) || r.email == nil || *r.email == "")) || (r.channel == "ntfy" && (r.ntfy == nil || *r.ntfy == "")) ||
@@ -536,14 +551,12 @@ func (o *Outbox) markBroken(ctx context.Context, userID uuid.UUID, gchatURL stri
 // agentKinds are what an agent reports to its owner (DECISIONS I-689): a
 // row of one of them is dropped when its news is over by the time it
 // would go. Platform and account kinds are never dropped or held.
-var agentKinds = map[string]bool{"agent_question": true, "agent_done": true, "agent_message": true, "needs_input": true, "error": true}
+var agentKinds = map[string]bool{"agent_question": true, "agent_done": true, "agent_message": true, "error": true}
 
 // heldKinds are the agent kinds held while the owner is at the machine.
 // A question is not one of them (DECISIONS I-1242, amending I-689): an
 // agent stopped until the owner acts, and the hold stopped it for as long
-// as it ran. What is left is the reports, which can wait. `needs_input`
-// is in agentKinds only so that resolved drops a row queued before
-// I-1744.
+// as it ran. What is left is the reports, which can wait.
 var heldKinds = map[string]bool{"agent_done": true, "agent_message": true, "error": true}
 
 // The hold (DECISIONS I-689, shortened by I-1274): a row of a held kind
@@ -601,8 +614,8 @@ func (o *Outbox) present(ctx context.Context, projectID uuid.UUID, now time.Time
 // behind slow sends, and the question may close meanwhile (I-689).
 //
 // A permission prompt (`needs_input`) notifies nobody since I-1744,
-// which supersedes I-1278's rule for it; a row an api from before I-1744
-// queued is dropped here, so none goes out after the upgrade.
+// which supersedes I-1278's rule for it; pass removes a row an older api
+// queued for one before it gets here.
 func (o *Outbox) resolved(ctx context.Context, r row) (bool, error) {
 	switch r.kind {
 	case "agent_question":
@@ -615,8 +628,6 @@ func (o *Outbox) resolved(ctx context.Context, r row) (bool, error) {
 			return r.qState != nil && *r.qState != "pending", nil
 		}
 		return err == nil && state != "pending", err
-	case "needs_input":
-		return true, nil
 	}
 	return false, nil
 }

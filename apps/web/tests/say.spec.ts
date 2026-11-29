@@ -329,3 +329,35 @@ test('a long message shows two lines and Show all opens the rest', async ({ page
 	await less.click();
 	await expect(longItem.getByRole('button', { name: 'Show all' })).toBeVisible();
 });
+
+// A message whose text grows in place (the api's 60 s dedupe folds a
+// repeat into the event already drawn) gets Show all on the next poll.
+test('a message that grows in place gets Show all', async ({ page }) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'say-grows',
+		remote_url: 'github.com/heracraft/say-grows'
+	});
+	await addEvents(p.id, 1, {
+		kinds: ['error'],
+		agents: ['claude'],
+		windows: ['claude'],
+		summaries: ['npm test exited 1.']
+	});
+	let grow = false;
+	const long = Array.from({ length: 10 }, (_, i) => `npm test exited 1, run ${i + 1}.`).join('\n');
+	await page.route(`**/v1/projects/${p.id}/events?*`, async (route) => {
+		const res = await route.fetch();
+		const body = await res.json();
+		if (grow) {
+			const list = Array.isArray(body) ? body : body.events;
+			for (const e of list) if (e.summary === 'npm test exited 1.') e.summary = long;
+		}
+		await route.fulfill({ response: res, json: body });
+	});
+	await page.goto(`/projects/${p.id}`);
+	const item = thread(page).locator(':scope > li');
+	await expect(item).toHaveCount(1);
+	await expect(item.getByRole('button', { name: 'Show all' })).toHaveCount(0);
+	grow = true;
+	await expect(item.getByRole('button', { name: 'Show all' })).toBeVisible({ timeout: 20_000 });
+});
