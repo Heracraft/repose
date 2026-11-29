@@ -75,6 +75,17 @@ jq '{
 }' /etc/repose/mcp.json > /etc/gemini-cli/system-defaults.json
 chmod 0644 /etc/gemini-cli/system-defaults.json /etc/repose/*.json
 
+# --- Antigravity CLI's plugin (DECISIONS I-1760): the guide as an
+# always-on rule and the platform MCP servers, linked into dev's home by
+# repose-agent-setup whether or not agy is installed.
+mkdir -p /etc/repose/antigravity-plugin/rules
+jq -n '{ name: "repose", version: "1.0.0", description: "The machine guide and the browser tools of a repose machine." }' \
+  > /etc/repose/antigravity-plugin/plugin.json
+ln -sfn /etc/repose/AGENTS.md /etc/repose/antigravity-plugin/rules/AGENTS.md
+jq '{ mcpServers: (.mcpServers | map_values({command, args})) }' /etc/repose/mcp.json \
+  > /etc/repose/antigravity-plugin/mcp_config.json
+chmod 0644 /etc/repose/antigravity-plugin/*.json
+
 # --- environment, shell and sshd.
 grep -v '^#' /etc/repose/session.env > /etc/environment
 grep -q /etc/repose/bashrc.sh /etc/bash.bashrc || \

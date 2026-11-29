@@ -214,3 +214,5 @@ repose gives every agent on the machine a short guide to it: that the machine is
 ```
 cat /etc/repose/AGENTS.md
 ```
+
+Antigravity CLI (`agy`) isn't on the machine, but if you install it, it gets the guide and the machine's browser tools from a plugin named `repose`, which `agy plugin list` shows.

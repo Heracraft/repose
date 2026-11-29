@@ -970,3 +970,4 @@ month the line is dated in.
 - 2026-11-29 release conductor: board sweep of 2026-11-29 started (sw-mac ENG-279/107, sw-notify ENG-292/281/280, sw-hostls ENG-173/219/244, sw-ops ENG-99/294/193/174, sw-firstrun ENG-289, sw-addr ENG-215 part). Brief ~/briefs/sweep-2026-11-29.md, ids I-1742..I-1756. Not done: all of it; nothing queued yet.
 - 2026-11-29 agent-int mini-conductor (ai-conductor): ENG-295 batch plus ENG-297 claimed on branch agent-int; builders ai-guide (276, 261), ai-say (232, 256), ai-registry (258, 243, 259, 257), ai-design1 (297); ids I-1758..I-1788 even. Not done: all of it.
 - 2026-11-29 ai-guide (agent-int builder): ENG-276 claimed on branch ai-guide (I-1758), ENG-261 next (I-1760). Not done: all
+- 2026-11-29 ai-guide: ENG-261 on branch ai-guide-261 (stacked on ai-guide f8f3e62a until 276 is in agent-int), I-1760. Not done: all

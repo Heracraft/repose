@@ -297,6 +297,16 @@ setup_gemini() {
   mcp_sync gemini
 }
 
+# setup_antigravity: Antigravity CLI (agy) loads plugins from
+# ~/.gemini/config/plugins/, not Gemini CLI extensions, so the guide and
+# the platform servers reach it as a plugin (DECISIONS I-1760). Linked
+# whether or not agy is installed: a user who installs it later gets
+# them at its first start. Antigravity's user-level AGENTS.md beside
+# plugins/ is the user's and is never written (I-243).
+setup_antigravity() {
+  link_owned "$HOME/.gemini/config/plugins/repose" /etc/repose/antigravity-plugin
+}
+
 setup_pi() {
   link_owned "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/repose-machine-guide.js" /etc/repose/pi-extension.js
   mcp_sync pi
@@ -364,6 +374,7 @@ case "$agent" in
   opencode) setup_opencode ;;
   gemini) setup_gemini ;;
   pi) setup_pi ;;
+  antigravity) setup_antigravity ;;
   *) echo "repose-agent-setup: unknown agent '$agent'" >&2 ;;
 esac
 case "$agent" in

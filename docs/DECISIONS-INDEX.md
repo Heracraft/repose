@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1189 entries.
+1190 entries.
 
 ## Scope
 
@@ -1221,3 +1221,4 @@ pointer, not a summary.
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
 - **I-1758** On the Ubuntu base the machine guide is one file, `/etc/repose/AGENTS.md`, and every agent's instructions name it or a link to it (ai-guide, agent integration batch, 2026-11-29) — L39971
+- **I-1760** Antigravity CLI gets the machine guide and the platform MCP servers as a plugin, `/etc/repose/antigravity-plugin`, linked into dev's home whether or not agy is installed (ai-guide, agent integration batch, 2026-11-29) — L39997
