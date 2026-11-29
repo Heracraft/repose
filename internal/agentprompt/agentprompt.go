@@ -171,22 +171,39 @@ const GuardTail = 14
 const dialogFooters = `^ ?(Enter to (select|confirm)|Press Enter to continue)`
 
 // trustLines are lines that, beside a footer, make the dialog a folder
-// trust dialog: Claude Code's option, Codex's (0.171) and Gemini CLI's
-// (0.70) titles, and the earlier Claude Code wordings.
+// trust dialog: Claude Code's option and its earlier wordings.
 var trustLines = []string{
 	"Yes, I trust this folder",
 	"Is this a project you created or one you trust",
 	"Do you trust the files in this folder?",
-	"Trust this folder? Codex",
 }
 
-// setupScreens are whole lines of an agent's screens before its session
-// starts, which take an Enter and have no footer: Claude Code's theme
-// picker and login method (2.1.330 to 2.1.332).
+// Option and title lines of dialogs whose footer is not one of
+// dialogFooters, matched at the start of a line after a dialog's own
+// decorations (a cursor, a bullet, a border, "1. "), so a transcript line
+// that quotes one does not match. Each string is in the pinned binary
+// (images/guest/versions.json, checked 2026-11-29): Codex 0.171's folder
+// trust title and its hooks review ("Hooks need review"), whose default
+// trusts every hook; Gemini CLI 0.70's folder trust option.
+var (
+	bareTrust    = []string{"Trust this folder? Codex", "Trust parent folder ("}
+	bareQuestion = []string{"Trust all and continue"}
+)
+
+// setupScreens are lines of an agent's screens before its session
+// starts, which take an Enter and have no footer, matched at the start of
+// a line anywhere on the screen: Claude Code's theme picker, login method
+// and custom API key screens (2.1.330 to 2.1.332).
 var setupScreens = []string{
 	"Choose the text style that looks best with your terminal",
 	"Select login method:",
+	"Detected a custom API key in your environment",
+	"Do you want to use this API key?",
 }
+
+// decorated is the start of a dialog's own line: spaces, a border, a
+// cursor or bullet, and an option's number.
+const decorated = `^[[:space:]│┃|❯›>●○◯•*]*([0-9]+\. )?`
 
 // Guard is shell that reads the bottom of the terminal's screen once and
 // exits with one of the codes above when it shows a dialog an Enter
@@ -194,17 +211,19 @@ var setupScreens = []string{
 // script, in the same shell, so nothing is typed into a dialog on the
 // screen when the typing starts (DECISIONS I-1764). A dialog is its
 // footer in the last GuardTail lines, then classified by what else those
-// lines hold; a setup screen is one of its whole lines anywhere on the
-// screen (Claude Code's theme picker draws a preview under its title). A screen that
-// cannot be read falls through: the submit script's own capture says
-// what it can.
+// lines hold, or one of the bare option lines there; a setup screen is
+// one of its lines anywhere on the screen (Claude Code's theme picker
+// draws a preview under its title). A screen that cannot be read falls
+// through: the submit script's own capture says what it can.
 func Guard(sh Shell) string {
-	alt := func(ls []string) string {
-		q := make([]string, len(ls))
-		for i, l := range ls {
-			q[i] = regexpQuote(l)
+	alt := func(ls ...[]string) string {
+		var q []string
+		for _, l := range ls {
+			for _, x := range l {
+				q = append(q, regexpQuote(x))
+			}
 		}
-		return strings.Join(q, "|")
+		return "(" + strings.Join(q, "|") + ")"
 	}
 	return fmt.Sprintf(`repose_gs=$(%[1]s 2>/dev/null) || repose_gs=
 repose_gt=$(printf '%%s\n' "$repose_gs" | grep -v '^[[:space:]]*$' | tail -n %[2]d)
@@ -214,13 +233,17 @@ if repose_gm %[3]s; then
   repose_gm %[6]s && exit %[7]d
   exit %[8]d
 fi
-printf '%%s\n' "$repose_gs" | grep -qE %[9]s && exit %[10]d
+repose_gm %[9]s && exit %[7]d
+repose_gm %[10]s && exit %[8]d
+printf '%%s\n' "$repose_gs" | grep -qE %[11]s && exit %[12]d
 `, sh.Capture, GuardTail,
 		Quote(dialogFooters),
 		Quote(regexpQuote(MCPDialog)), ExitMCPDialog,
-		Quote(alt(trustLines)), ExitTrustDialog,
+		Quote(alt(trustLines, bareTrust)), ExitTrustDialog,
 		ExitQuestionDialog,
-		Quote(`^ ?(`+alt(setupScreens)+`)[[:space:]]*$`), ExitSetupScreen)
+		Quote(decorated+alt(bareTrust)),
+		Quote(decorated+alt(bareQuestion)),
+		Quote(`^ ?`+alt(setupScreens)), ExitSetupScreen)
 }
 
 // regexpQuote escapes s for grep -E.

@@ -1221,4 +1221,4 @@ pointer, not a summary.
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
 - **I-1764** `repose say` and the dashboard's Messages box read the agent's screen before they type, and refuse in one sentence when it shows a dialog the message's Enter would answer; checkouts are not pre-trusted at boot (ai-say, agent integration batch, 2026-11-29) — L39971
-- **I-1766** `repose say` and the dashboard's Messages box reach a Claude Code with no terminal through its own inbox socket, and the machines set `crossSessionInbound: "accept"` where the user chose nothing (ai-say, agent integration batch, 2026-11-29) — L39981
+- **I-1766** `repose say` and the dashboard's Messages box reach a Claude Code with no terminal through its own inbox socket, and the machines set `crossSessionInbound: "accept"` where the user chose nothing (ai-say, agent integration batch, 2026-11-29) — L39982

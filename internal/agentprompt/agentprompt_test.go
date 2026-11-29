@@ -58,6 +58,12 @@ func TestGuardRefusesClaudeCodesScreens(t *testing.T) {
 		{"claude-2.1.332-theme.txt", ExitSetupScreen},
 		{"claude-2.1.332-login.txt", ExitSetupScreen},
 		{"claude-2.1.332-prompt.txt", 0},
+		// cr-say P3-8: the version images/guest/versions.json ships.
+		{"claude-2.1.330-trust.txt", ExitTrustDialog},
+		{"claude-2.1.330-askuserquestion.txt", ExitQuestionDialog},
+		{"claude-2.1.330-theme.txt", ExitSetupScreen},
+		{"claude-2.1.330-login.txt", ExitSetupScreen},
+		{"claude-2.1.330-prompt.txt", 0},
 	} {
 		if got := runGuard(t, fixture(t, tc.file), true); got != tc.want {
 			t.Errorf("%s: exit %d, want %d", tc.file, got, tc.want)
@@ -105,6 +111,22 @@ func TestGuardReadsEveryDialog(t *testing.T) {
 	}
 	if got := runGuard(t, "Press Enter to continue…\n", true); got != ExitQuestionDialog {
 		t.Errorf("exit %d after a login, want %d", got, ExitQuestionDialog)
+	}
+	// cr-say P3-7: dialogs with no footer of Claude Code's, each string
+	// checked in the pinned binary.
+	for _, tc := range []struct {
+		screen string
+		want   int
+	}{
+		{"  Trust this folder? Codex can read, edit, and run files here\n  › 1. Yes, continue\n    2. No, quit\n", ExitTrustDialog},
+		{"  Hooks need review\n  › 1. Trust all and continue\n    2. Continue without trusting (hooks won't run)\n", ExitQuestionDialog},
+		{"│ ● 1. Trust folder (todo-app)        │\n│   2. Trust parent folder (dev)      │\n│   3. Don't trust                    │\n", ExitTrustDialog},
+		{" Detected a custom API key in your environment\n ❯ 1. Yes\n   2. No (recommended)\n", ExitSetupScreen},
+		{"● The guard knows Codex says Trust all and continue there.\n", 0},
+	} {
+		if got := runGuard(t, tc.screen, true); got != tc.want {
+			t.Errorf("exit %d on %q, want %d", got, tc.screen, tc.want)
+		}
 	}
 }
 
