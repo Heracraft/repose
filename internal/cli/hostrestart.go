@@ -2,8 +2,8 @@ package cli
 
 import (
 	"context"
-	"net/url"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"

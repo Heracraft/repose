@@ -528,7 +528,6 @@ func (e *Engine) ownHostCPURefusal(ctx context.Context, hostID, projectID uuid.U
 	return ownLabel(name, arch) + " is running as many machines as it can. " + stopWhich(slugs), true
 }
 
-
 // elsewhere is the second way out of a create an owned host refused for
 // room (I-1654): repose's servers, when the account's plan runs machines
 // there. A start stays where its disk is, so it has none.
@@ -546,7 +545,6 @@ func (e *Engine) elsewhere(ctx context.Context, op *store.Op) string {
 	}
 	return ", or run it on repose's servers: repose run --host repose"
 }
-
 
 // restingNow reports whether the api believes the op's project rests.
 func (e *Engine) restingNow(ctx context.Context, op *store.Op) bool {
