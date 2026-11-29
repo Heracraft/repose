@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
@@ -453,6 +454,15 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 		m.log(g).Info("wake held: the Mac cannot read the rest save now", "event", "guest_resting", "reason", reason, "waits_for", w)
 		return &hostdv1.WakeResult{WasResting: true, WaitsFor: w}, nil
 	}
+	// A rest by save ended the hypervisor, and with it every guestd
+	// connection it carried: the session from before the save can only
+	// fail, so the wake waits for the one the restored guest dials. Taken
+	// before the restore, which is when a new one can appear (ENG-277: a
+	// write to the old one broke on "broken pipe" 3 in 1000 runs).
+	var stale vsockclient.Session
+	if fromSave {
+		stale, _ = m.session(id)
+	}
 	if err := m.restResume(ctx, g, sock); err != nil {
 		m.countWakeFailed("resume")
 		m.Warn("guest_wake_failed", "guest "+id+": the hypervisor did not resume")
@@ -481,7 +491,7 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 	}
 	// The monitor dials nothing while the mark stands (I-1228); now it may.
 	m.pokeMonitor(id)
-	sess, serr := m.awaitSession(ctx, id, WakeGuestdWait, nil)
+	sess, serr := m.awaitSession(ctx, id, WakeGuestdWait, stale)
 	if serr != nil {
 		m.countWakeFailed("guestd")
 		m.Warn("guest_wake_failed", "guest "+id+": no answer from the guest after the resume")
@@ -579,7 +589,10 @@ func connectionGone(s vsockclient.Session, err error) bool {
 		return true
 	default:
 	}
-	return errors.Is(err, io.EOF) || errors.Is(err, vsockrpc.ErrClosed) || errors.Is(err, net.ErrClosed)
+	// A write to a connection whose peer has gone fails with EPIPE or
+	// ECONNRESET before the read loop has seen its EOF and closed Done.
+	return errors.Is(err, io.EOF) || errors.Is(err, vsockrpc.ErrClosed) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
 }
 
 func (m *Manager) countWakeFailed(reason string) {
