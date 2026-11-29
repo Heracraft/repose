@@ -545,9 +545,10 @@ func (s *Server) Questions() *questions.Store { return s.asks }
 // the tmux window named "claude" is not the Claude in a herdr pane.
 //
 // A prompt (I-690) or a resume never leaves the guest: it only marks the
-// window working.
+// window working. A SessionStart only marks the window's agent at its
+// prompt (I-1764).
 func (s *Server) onHook(agent, window, kind, summary string) {
-	if kind == hooks.KindPrompt || kind == hooks.KindResume {
+	if kind == hooks.KindPrompt || kind == hooks.KindResume || kind == hooks.KindSessionStart {
 		if window != "" {
 			s.watcher.RecordHook(window, kind, s.now())
 		}

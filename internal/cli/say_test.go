@@ -78,8 +78,9 @@ func TestSayNamesTheAgentsWhenThereIsMoreThanOne(t *testing.T) {
 	if out.buf.Len() != 0 {
 		t.Fatalf("a refusal printed on stdout: %q", out.buf.String())
 	}
-	if n := len(fake.Says()); n != 0 {
-		t.Fatalf("%d messages stored for a refused say", n)
+	// The api keeps a refused message as `failed` (cr-say P3-6).
+	if s := fake.Says(); len(s) != 1 || s[0].State != "failed" {
+		t.Fatalf("stored for a refused say: %+v, want one failed row", s)
 	}
 
 	// Named, it goes through.
@@ -112,12 +113,12 @@ func TestSayToAnAgentAtItsDialog(t *testing.T) {
 	e, p, fake, out := sayTestEnv(t)
 	fake.SetSayDialog("trust")
 	err := SayCmd(context.Background(), e, p.Name, "", "run the tests")
-	want := "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it in its terminal, then send the message again."
-	if err == nil || err.Error() != "C"+want[1:] {
-		t.Fatalf("refusal %v, want %q", err, "C"+want[1:])
+	want := "Claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again."
+	if err == nil || err.Error() != want {
+		t.Fatalf("refusal %v, want %q", err, want)
 	}
-	if out.buf.Len() != 0 || len(fake.Says()) != 0 {
-		t.Fatalf("stdout %q, %d stored", out.buf.String(), len(fake.Says()))
+	if s := fake.Says(); out.buf.Len() != 0 || len(s) != 1 || s[0].State != "failed" {
+		t.Fatalf("stdout %q, stored %+v", out.buf.String(), s)
 	}
 }
 

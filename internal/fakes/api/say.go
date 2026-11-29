@@ -47,10 +47,11 @@ func (f *Fake) SetSayState(state string, replaced bool) {
 }
 
 // SetSayDialog makes every window the fake picks show a dialog: "trust"
-// (Claude Code's folder trust), "mcp" (its .mcp.json dialog), or "" for
-// none. A message is then refused the way guestd refuses one whose
-// Enter would answer the dialog (DECISIONS I-1764): 409 at_dialog, with
-// the machine's sentence, and nothing stored.
+// (Claude Code's folder trust), "mcp" (its .mcp.json dialog), "question"
+// (AskUserQuestion and the other select dialogs), or "" for none. A
+// message is then refused the way guestd refuses one whose Enter would
+// answer the dialog (DECISIONS I-1764): 409 at_dialog, with the
+// machine's sentence, and the row stored `failed`, as the api keeps it.
 func (f *Fake) SetSayDialog(dialog string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -89,6 +90,16 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	if p.State != "running" {
 		return errf("conflict", "the machine is not running").withDetail(map[string]any{"reason": "not_running"})
 	}
+	// From here the real api has stored the row (internal/api/say Send),
+	// so a refusal from the machine leaves it `failed`, and GET /says
+	// lists it (cr-say P3-6).
+	refuse := func(e *apiError) *apiError {
+		f.says = append(f.says, Say{
+			ID: f.nextID(), ProjectID: p.ID, Window: body.Agent, Text: text,
+			Sender: userFrom(r).Handle, State: "failed", CreatedAt: f.now().UTC(),
+		})
+		return e
+	}
 	windows := f.sayAgents
 	if !f.sayAgentsSet {
 		windows = []string{"claude"}
@@ -106,7 +117,7 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 				continue
 			}
 			if a.Agent != "claude" {
-				return errf("conflict", "%s runs outside a terminal repose can type into", a.Agent).withDetail(map[string]any{"reason": "no_agent"})
+				return refuse(errf("conflict", "%s runs outside a terminal repose can type into", a.Agent).withDetail(map[string]any{"reason": "no_agent"}))
 			}
 			windows, window, inbox = []string{a.Agent}, a.Agent, true
 			break
@@ -115,26 +126,29 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	switch {
 	case window != "" && !slices.Contains(windows, window):
 		if len(windows) == 0 {
-			return errf("conflict", "no agent is running on this machine").withDetail(map[string]any{"reason": "no_agent"})
+			return refuse(errf("conflict", "no agent is running on this machine").withDetail(map[string]any{"reason": "no_agent"}))
 		}
-		return errf("conflict", "no agent in window %s; the agents here are %s", window, strings.Join(windows, ", ")).
-			withDetail(map[string]any{"reason": "no_agent"})
+		return refuse(errf("conflict", "no agent in window %s; the agents here are %s", window, strings.Join(windows, ", ")).
+			withDetail(map[string]any{"reason": "no_agent"}))
 	case window == "" && len(windows) == 0:
-		return errf("conflict", "no agent is running on this machine").withDetail(map[string]any{"reason": "no_agent"})
+		return refuse(errf("conflict", "no agent is running on this machine").withDetail(map[string]any{"reason": "no_agent"}))
 	case window == "" && len(windows) > 1:
-		return invalid("%d agents are running: %s. Name one with --agent", len(windows), strings.Join(windows, ", ")).
-			withDetail(map[string]any{"reason": "several_agents"})
+		return refuse(invalid("%d agents are running: %s. Name one with --agent", len(windows), strings.Join(windows, ", ")).
+			withDetail(map[string]any{"reason": "several_agents"}))
 	case window == "":
 		window = windows[0]
 	}
 	if f.sayDialog != "" && !inbox {
 		// internal/guestd/sample/say.go atDialog's words.
-		what := "whether you trust the folder it started in"
-		if f.sayDialog == "mcp" {
-			what = "whether to use an MCP server from the checkout's .mcp.json"
+		attach := "`repose attach " + p.Slug + " -w " + window + "`"
+		sentence := window + " is asking whether you trust the folder it started in, so your message was not typed. Answer it with " + attach + ", then send the message again"
+		switch f.sayDialog {
+		case "mcp":
+			sentence = window + " is asking whether to use an MCP server from the checkout's .mcp.json, so your message was not typed. Answer it with " + attach + ", then send the message again"
+		case "question":
+			sentence = window + " is asking you a question in its terminal, so your message was not typed. Answer it with " + attach + ", then send the message again"
 		}
-		return errf("conflict", "%s is asking %s, so your message was not typed. Answer it in its terminal, then send the message again", window, what).
-			withDetail(map[string]any{"reason": "at_dialog"})
+		return refuse(errf("conflict", "%s", sentence).withDetail(map[string]any{"reason": "at_dialog"}))
 	}
 
 	state := f.sayState

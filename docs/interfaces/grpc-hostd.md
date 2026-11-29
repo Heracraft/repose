@@ -505,10 +505,13 @@ HostSample { uint64 mem_free; uint64 pool_free; double load1; uint32 builds_runn
 
 **Event** (host-originated, at most once each, api acks by `event_id`):
 `guest_state_changed {guest_id, state, reason}`, `agent_event {guest_id,
-agent, kind (completed|needs_input|error|agent_message|agent_done|agent_prompted;
+agent, kind (completed|needs_input|error|agent_message|agent_done|agent_prompted|agent_not_prompted;
 agent_done from `repose-notify --done`, I-688; agent_prompted is a
 `repose say` that reached the agent's terminal, whose summary is the
-sender's name and never the message, I-1144), summary (capped 1 KB),
+sender's name and never the message, I-1144; agent_not_prompted is a
+`repose say` that waited for a turn's end and was dropped without going
+in, whose summary is the sentence the sender reads and never the
+message, I-1764; a hostd before I-1764 drops it), summary (capped 1 KB),
 tmux_window (the window guestd resolved for the hook, empty when unknown;
 I-121; a tmux window name or a herdr agent key since I-504), link_url and
 link_label (fields 6 and 7, I-931: a `repose-notify --link`, which hostd

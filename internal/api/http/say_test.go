@@ -247,6 +247,42 @@ func TestAWaitingSayStopsWaitingWhenTheMachineTypesItIn(t *testing.T) {
 	})
 }
 
+// TestAWaitingSayThatMetADialogEnds (cr-say P2-3, I-1764): a message
+// stored `waiting` that the machine dropped at the end of the turn,
+// because a dialog was on the screen, is ended by the machine's
+// `agent_not_prompted` event: `failed`, with the machine's sentence kept
+// on the row, and no event stored for it.
+func TestAWaitingSayThatMetADialogEnds(t *testing.T) {
+	a := newAskEnv(t, "saynotdelivered")
+	a.h.Fake.SetSayAnswer("waiting", "claude")
+	r := a.do(t, a.tok, "POST", "/projects/"+a.p.ID.String()+"/say", map[string]any{"text": "and squash the fixups"})
+	if r.status != 200 || r.body["state"] != "waiting" {
+		t.Fatalf("POST say: %d %s", r.status, r.raw)
+	}
+	const why = "claude is asking you a question in its terminal, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"
+	a.h.Fake.AgentEvent(&hostdv1.AgentEvent{
+		GuestId: a.p.GuestID.String(), Agent: "claude", TmuxWindow: "claude",
+		Kind: "agent_not_prompted", Summary: why,
+	})
+	a.h.WaitFor("the says row to fail", func() bool {
+		var state string
+		_ = a.h.Pool.QueryRow(a.h.Ctx, "select state from says where id = $1", r.body["id"]).Scan(&state)
+		return state == "failed"
+	})
+	var code, refusal string
+	if err := a.h.Pool.QueryRow(a.h.Ctx, "select coalesce(error, ''), coalesce(refusal, '') from says where id = $1", r.body["id"]).Scan(&code, &refusal); err != nil {
+		t.Fatal(err)
+	}
+	if code != "at_dialog" || refusal != why {
+		t.Fatalf("row error %q refusal %q", code, refusal)
+	}
+	var n int
+	_ = a.h.Pool.QueryRow(a.h.Ctx, "select count(*) from events where project_id = $1 and kind = 'agent_not_prompted'", a.p.ID).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d agent_not_prompted events stored, want none", n)
+	}
+}
+
 // TestListSaysIsTheOwnersHalfOfTheThread (I-1604): GET
 // /projects/:id/says answers the project's messages newest first, with
 // the state each one reached, leaves out a row still in the hand-off,

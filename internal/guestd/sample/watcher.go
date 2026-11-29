@@ -47,6 +47,12 @@ const (
 	// terminal (DECISIONS I-1144). It notifies nobody and carries the
 	// sender, never the message. The watcher writes it; no hook sends it.
 	KindAgentPrompted = "agent_prompted"
+	// KindAgentNotPrompted records that a `repose say` that waited for
+	// the end of a turn was dropped without going in (DECISIONS I-1764):
+	// a dialog was on the screen, the window closed, or tmux kept
+	// refusing. Its summary is the sentence the sender reads, never the
+	// message, and the api ends the waiting message with it.
+	KindAgentNotPrompted = "agent_not_prompted"
 )
 
 // hooksFile is where the hook states are kept across a guestd restart,
@@ -154,6 +160,12 @@ type windowState struct {
 	// agentID is the agent's process in the pane as "pid:starttime"
 	// (DECISIONS I-1676), "" for a herdr pane or before it is found.
 	agentID string
+	// born is set for a window this guestd saw open, after its first
+	// read of tmux: its agent's hooks since it started all reached this
+	// guestd, so a Claude Code with no hook record has not reached its
+	// prompt yet (I-1764). A window there at the first read may predate
+	// guestd, and its missing record says nothing.
+	born bool
 }
 
 // Watcher keeps the guest's signals fresh in the background so that a Sample
@@ -226,6 +238,8 @@ type Watcher struct {
 	runWindows func() map[string]bool
 	// self is the guestd binary `claude-inbox` runs from (SetSelf).
 	self string
+	// panesRead is set after the first good read of tmux (windowState.born).
+	panesRead bool
 }
 
 // NewWatcher builds a watcher. now may be nil for time.Now.
@@ -549,7 +563,7 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 				// other's: the hook recorded on it was the old agent's.
 				delete(w.hooks, p.Key)
 			}
-			ws = &windowState{agent: p.Agent, windowName: p.Key, source: source, lastActive: now, stateSince: now}
+			ws = &windowState{agent: p.Agent, windowName: p.Key, source: source, lastActive: now, stateSince: now, born: w.panesRead}
 			w.windows[p.Key] = ws
 		}
 		if old := w.herdrKeys[p.Ref]; source == multiplexer.Herdr && old != "" && old != p.Key {
@@ -649,6 +663,7 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 		}
 		w.agentPanes = panes
 		w.tmuxKeys = tmuxKeys
+		w.panesRead = true
 	}
 	w.herdrKeys = herdrKeys
 	w.herdrDropped = herdrDropped

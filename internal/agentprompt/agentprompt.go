@@ -142,32 +142,97 @@ var Dialogs = []string{
 // typed Enter would answer it (I-556).
 const MCPDialog = "New MCP server found in this project"
 
-// ExitTrustDialog and ExitMCPDialog are Guard's exit codes when the
-// screen shows a folder trust dialog or the .mcp.json one. They follow
+// Guard's exit codes: the screen shows a folder trust dialog
+// (ExitTrustDialog), Claude Code's .mcp.json dialog (ExitMCPDialog), any
+// other dialog an Enter would answer, such as AskUserQuestion, plan
+// approval or a permission prompt (ExitQuestionDialog), or an agent's
+// setup screens before its session starts (ExitSetupScreen). They follow
 // ExitNotSubmitted and must not collide with it.
 const (
-	ExitTrustDialog = 6
-	ExitMCPDialog   = 7
+	ExitTrustDialog    = 6
+	ExitMCPDialog      = 7
+	ExitQuestionDialog = 8
+	ExitSetupScreen    = 9
 )
 
-// Guard is shell that reads the terminal's screen once and exits
-// ExitMCPDialog or ExitTrustDialog when it shows one of Dialogs, and
-// falls through otherwise. It goes in front of For's script, in the same
-// shell, so nothing is typed into a dialog that is on the screen when
-// the typing starts (DECISIONS I-1764). A screen that cannot be read
-// falls through: the submit script's own capture says what it can.
+// GuardTail is how many non-empty lines at the bottom of the screen Guard
+// reads. A dialog sits at the bottom with its footer last; a transcript
+// above the agent's input box is not read.
+const GuardTail = 14
+
+// dialogFooters are the footers of the dialogs an Enter answers, as the
+// whole start of a line with at most one space before it. Claude Code
+// 2.1.330 to 2.1.332 draws "Enter to confirm · Esc to cancel" under its
+// trust and .mcp.json dialogs, "Enter to select · ↑/↓ to navigate · Esc
+// to cancel" under AskUserQuestion, plan approval and permission prompts,
+// and "Press Enter to continue…" after a login; its transcript is
+// indented by two spaces or starts with a marker, so a quoted footer does
+// not match (cr-say P2-3).
+const dialogFooters = `^ ?(Enter to (select|confirm)|Press Enter to continue)`
+
+// trustLines are lines that, beside a footer, make the dialog a folder
+// trust dialog: Claude Code's option, Codex's (0.171) and Gemini CLI's
+// (0.70) titles, and the earlier Claude Code wordings.
+var trustLines = []string{
+	"Yes, I trust this folder",
+	"Is this a project you created or one you trust",
+	"Do you trust the files in this folder?",
+	"Trust this folder? Codex",
+}
+
+// setupScreens are whole lines of an agent's screens before its session
+// starts, which take an Enter and have no footer: Claude Code's theme
+// picker and login method (2.1.330 to 2.1.332).
+var setupScreens = []string{
+	"Choose the text style that looks best with your terminal",
+	"Select login method:",
+}
+
+// Guard is shell that reads the bottom of the terminal's screen once and
+// exits with one of the codes above when it shows a dialog an Enter
+// would answer, and falls through otherwise. It goes in front of For's
+// script, in the same shell, so nothing is typed into a dialog on the
+// screen when the typing starts (DECISIONS I-1764). A dialog is its
+// footer in the last GuardTail lines, then classified by what else those
+// lines hold; a setup screen is one of its whole lines anywhere on the
+// screen (Claude Code's theme picker draws a preview under its title). A screen that
+// cannot be read falls through: the submit script's own capture says
+// what it can.
 func Guard(sh Shell) string {
-	var trust strings.Builder
-	for _, d := range Dialogs {
-		if d == MCPDialog {
-			continue
+	alt := func(ls []string) string {
+		q := make([]string, len(ls))
+		for i, l := range ls {
+			q[i] = regexpQuote(l)
 		}
-		trust.WriteString(" -e " + Quote(d))
+		return strings.Join(q, "|")
 	}
 	return fmt.Sprintf(`repose_gs=$(%[1]s 2>/dev/null) || repose_gs=
-case "$repose_gs" in *%[2]s*) exit %[3]d ;; esac
-printf '%%s\n' "$repose_gs" | grep -qF%[4]s && exit %[5]d
-`, sh.Capture, Quote(MCPDialog), ExitMCPDialog, trust.String(), ExitTrustDialog)
+repose_gt=$(printf '%%s\n' "$repose_gs" | grep -v '^[[:space:]]*$' | tail -n %[2]d)
+repose_gm() { printf '%%s\n' "$repose_gt" | grep -qE "$1"; }
+if repose_gm %[3]s; then
+  repose_gm %[4]s && exit %[5]d
+  repose_gm %[6]s && exit %[7]d
+  exit %[8]d
+fi
+printf '%%s\n' "$repose_gs" | grep -qE %[9]s && exit %[10]d
+`, sh.Capture, GuardTail,
+		Quote(dialogFooters),
+		Quote(regexpQuote(MCPDialog)), ExitMCPDialog,
+		Quote(alt(trustLines)), ExitTrustDialog,
+		ExitQuestionDialog,
+		Quote(`^ ?(`+alt(setupScreens)+`)[[:space:]]*$`), ExitSetupScreen)
+}
+
+// regexpQuote escapes s for grep -E.
+func regexpQuote(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if strings.ContainsRune(`\.+*?()|[]{}^$`, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // Quote single-quotes s for a POSIX shell command line, the way the

@@ -276,8 +276,17 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if p.Kind == KindSessionStart || p.Kind == KindSessionEnd {
-		// A window's agent is its window; a session hook changes nothing.
+	if p.Kind == KindSessionEnd {
+		// A window's agent is its window; its end changes nothing.
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if p.Kind == KindSessionStart {
+		// A window's agent has reached its prompt: Claude Code sends
+		// SessionStart after its trust dialog and setup screens, never
+		// before (cr-say P2-2, DECISIONS I-1764). It marks the window
+		// and never leaves the guest.
+		s.sink(p.Agent, s.windowOf(r, p.Window), KindSessionStart, "")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

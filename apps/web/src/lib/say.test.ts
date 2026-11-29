@@ -34,6 +34,7 @@ describe('sayRefusal', () => {
 				refusal(reason, reason === 'several_agents' ? 'invalid' : 'conflict')
 			);
 			expect(text, reason).toBeTruthy();
+			if (reason === 'at_dialog') continue;
 			expect(text, reason).not.toContain('the api said something else');
 		}
 	});
@@ -45,6 +46,24 @@ describe('sayRefusal', () => {
 		for (const reason of REASONS) {
 			expect(sayRefusal(refusal(reason, 'invalid'))).not.toContain('--');
 		}
+	});
+
+	// cr-say P3-5, I-1764: the machine's sentence names the dialog and the
+	// command that reaches it; the dashboard has no terminal of its own.
+	it('passes the machine sentence for a dialog through, as a sentence', () => {
+		const err = new ApiError(
+			{
+				code: 'conflict',
+				message:
+					'claude is asking you a question in its terminal, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again',
+				detail: { reason: 'at_dialog' }
+			},
+			409,
+			null
+		);
+		expect(sayRefusal(err)).toBe(
+			'Claude is asking you a question in its terminal, so your message was not typed. Answer it with repose attach todo-app -w claude, then send the message again.'
+		);
 	});
 
 	it('leaves anything it does not know to the caller', () => {
