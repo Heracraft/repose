@@ -138,20 +138,7 @@ func (d *Daemon) Park(ctx context.Context, reason string) ([]guest.ParkResult, e
 		}
 		return nil, errors.New("the guest park is off on this host (repose.host.park.enable)")
 	}
-	res := d.mgr.ParkAll(ctx, reason)
-	d.pushParkSamples(ctx)
-	return res, nil
-}
-
-// pushParkSamples sends a sample of every guest at once on a host that
-// restarts through repose, so the api reads its parked guests as parked
-// before the Mac goes down instead of at the next minute's tick, which a
-// restart never reaches (review pass 2, P2-1; I-1690 amendment). Linux
-// hosts send nothing new.
-func (d *Daemon) pushParkSamples(ctx context.Context) {
-	if d.mgr.RestartOn() && d.strm != nil {
-		d.strm.Samples(d.mgr.CollectSamples(ctx))
-	}
+	return d.mgr.ParkAll(ctx, reason), nil
 }
 
 // Unpark implements control.ParkBackend.
@@ -159,9 +146,7 @@ func (d *Daemon) Unpark(ctx context.Context) ([]guest.ParkResult, error) {
 	res := d.mgr.UnparkAll(ctx)
 	// Guests restored here were parked with hostd running: reconcile so
 	// their monitors and shapes are as at a start.
-	err := d.mgr.Reconcile(ctx)
-	d.pushParkSamples(ctx)
-	return res, err
+	return res, d.mgr.Reconcile(ctx)
 }
 
 // eventHost adapts the manager to the Scheduled Events listener.

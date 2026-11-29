@@ -219,8 +219,7 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 	// as parked is, only from a host an account owns, and only the two
 	// words hostd sends.
 	var waits *string
-	// "restart" (I-1690 amendment): parked for a restart of the Mac.
-	if w := g.GetWaitsFor(); w == "unlock" || w == "login" || w == "restart" {
+	if w := g.GetWaitsFor(); w == "unlock" || w == "login" {
 		waits = &w
 	}
 	batch.Queue(`insert into meter_samples (ts, project_id, host_id, state, class, cpu_ns, mem_rss, net_tx, net_rx, disk_alloc, disk_used, ssh_sessions, tmux_clients, agents, docker_containers, guestd_ok, cpu_pressure_us, host_cpu_wait_us, mem_used, root_used, root_size, resting, net_egress, burst_cpu_ns, last_input_at, parked_waiting_since, waits_for)

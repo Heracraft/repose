@@ -407,14 +407,6 @@ func TestIngestKeepsParkedWaitingOnlyFromAnOwnedHost(t *testing.T) {
 	if err != nil || !ok || l.ParkedWaitingSince != nil || l.WaitsFor != "" {
 		t.Fatalf("a fleet host's sample kept parked_waiting_since or waits_for: %+v %v %v", l, ok, err)
 	}
-	// "restart": parked for a restart of the Mac through repose, kept as
-	// the other two words are (I-1690 amendment).
-	ing.OnSamples(ctx, owned, &hostdv1.Samples{Ts: now.Unix() + 1, Guests: []*hostdv1.GuestSample{
-		{GuestId: gidMac.String(), State: "running", Class: "large", Signals: &hostdv1.GuestSignals{}, ParkedWaitingSince: parkedAt.Unix(), WaitsFor: "restart"},
-	}})
-	if l, ok, err := meter.LatestSample(ctx, pool, pidMac); err != nil || !ok || l.WaitsFor != "restart" {
-		t.Fatalf("waits_for restart: %+v %v %v", l, ok, err)
-	}
 	// The size the VM got (I-1680), kept only from a host an account owns.
 	for pid, want := range map[uuid.UUID]bool{pidMac: true, pidFleet: false} {
 		p, err := store.GetProject(ctx, pool, pid)

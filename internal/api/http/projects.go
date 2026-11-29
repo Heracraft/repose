@@ -256,8 +256,8 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			// waits_for is "unlock" when the Mac's user is logged in with
 			// the screen locked (I-1682), else "login" as before.
 			waits := "login"
-			if x.latest.WaitsFor == "unlock" || x.latest.WaitsFor == "restart" {
-				waits = x.latest.WaitsFor
+			if x.latest.WaitsFor == "unlock" {
+				waits = "unlock"
 			}
 			if _, set := out["parked"]; !set {
 				out["parked"] = map[string]any{"since": x.latest.ParkedWaitingSince.UTC(), "waits_for": waits}

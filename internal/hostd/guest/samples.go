@@ -399,11 +399,6 @@ func (m *Manager) CollectSamples(ctx context.Context) *hostdv1.Samples {
 				// api reads the mark and says so instead of "not
 				// answering".
 				gsm.ParkedWaitingSince = since
-			} else if since := m.parkedForRestart(g.GuestID); since > 0 {
-				// Parked on a Mac and not held: a restart through repose
-				// is under way (I-1690 amendment).
-				gsm.ParkedWaitingSince = since
-				gsm.WaitsFor = WaitsForRestart
 			} else if m.restingMark(g.GuestID) != nil {
 				// A resting guest is paused, not lost (S4 of
 				// docs/workstreams/18-idle-pause.md): guestd is paused
