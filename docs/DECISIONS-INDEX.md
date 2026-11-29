@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1188 entries.
+1189 entries.
 
 ## Scope
 
@@ -746,7 +746,7 @@ pointer, not a summary.
 - **I-696** The launch gates only the owner can close live in `CHECKLIST.md`, not in a handoff file — 2026-10-12; L21019
 - **I-688** A finished turn notifies nobody; an agent says it is done with `repose-notify --done` (notify-revamp, 2026-10-12). Amends I-244, I-49, I-504 — L21046
 - **I-689** Nothing reaches the phone while the owner is at the machine (notify-revamp, 2026-10-12) — amended by I-1242; amended by I-1272; amended by I-1274; amended by I-1276; amended by I-1278; L21059
-- **I-690** A question closes when the owner answers in the terminal, and an agent can take one back (notify-revamp, 2026-10-12). Amends I-244, I-245, I-445 — amended by I-729; L21069
+- **I-690** A question closes when the owner answers in the terminal, and an agent can take one back (notify-revamp, 2026-10-12). Amends I-244, I-245, I-445 — amended by I-729; amended by I-1768; L21069
 - **I-691** Notification delivery repairs: the hourly cap counts sends, one slow endpoint no longer holds every user, and a failure never stores a URL (notify-revamp, 2026-10-12). Amends I-445 and workstream 13 §5.6 — L21085
 - **I-692** Google Chat is a third channel (notify-revamp, 2026-10-12). Amends I-444 — amended by I-731; L21099
 - **I-693** Questions on the dashboard: one row, answered where you see it (notify-revamp, 2026-10-12). Amends I-664, I-680 — amended by I-837; amended by I-841; L21112
@@ -1220,3 +1220,4 @@ pointer, not a summary.
 - **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
+- **I-1768** A `repose-ask` from an agent outside every terminal is recorded under the process that agent's hooks name, so a prompt typed in Claude Desktop closes the question, and questions carry the asking agent's `agent_id` on the wire (agent-int ai-registry, stage 2 item 5 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39971

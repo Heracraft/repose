@@ -129,6 +129,9 @@ type Server struct {
 	secretRelay func() bool
 	// linkSink takes a notify with a link (I-931).
 	linkSink LinkSink
+	// agentLookup names the registry's agent for a "pid:starttime", ""
+	// for none (ENG-258).
+	agentLookup func(proc string) string
 	// procRoot is where the caller's process tree is read, /proc on a
 	// guest.
 	procRoot string

@@ -531,7 +531,10 @@ plain cancel; `secret` (field 10, I-929) is the named secret a `repose-ask
 --secret` asks for, `[A-Z][A-Z0-9_]{0,63}`, with no options beside it;
 hostd drops a question whose name breaks that rule or that has both;
 `link_url` and `link_label` (fields 11 and 12, I-931) are the ask's
-`--link`, checked as on `agent_event`),
+`--link`, checked as on `agent_event`; `agent_id` (field 13, I-1768) is
+the asking agent's AgentProc.agent_id, kept by hostd only in the forms
+`agent_event`'s is and empty from an ask under no agent process and from
+an older guestd; the api does not store it yet),
 `guest_resting {guest_id, resting, at, reason}` (DECISIONS I-818: the guest
 was paused or woken, so the api shows the marker within seconds rather than
 at the next minute's sample. It is **not** a `guest_state_changed`: the

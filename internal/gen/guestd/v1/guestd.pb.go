@@ -2705,8 +2705,11 @@ type Question struct {
 	// that closes the question carries no answer.
 	Secret string `protobuf:"bytes,9,opt,name=secret,proto3" json:"secret,omitempty"`
 	// The `--link URL --label TEXT` of the ask (DECISIONS I-931).
-	LinkUrl       string `protobuf:"bytes,10,opt,name=link_url,json=linkUrl,proto3" json:"link_url,omitempty"`
-	LinkLabel     string `protobuf:"bytes,11,opt,name=link_label,json=linkLabel,proto3" json:"link_label,omitempty"`
+	LinkUrl   string `protobuf:"bytes,10,opt,name=link_url,json=linkUrl,proto3" json:"link_url,omitempty"`
+	LinkLabel string `protobuf:"bytes,11,opt,name=link_label,json=linkLabel,proto3" json:"link_label,omitempty"`
+	// The asking agent's id, as AgentProc.agent_id (DECISIONS I-1768); empty
+	// for an ask from no agent process and from older guests.
+	AgentId       string `protobuf:"bytes,12,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2814,6 +2817,13 @@ func (x *Question) GetLinkUrl() string {
 func (x *Question) GetLinkLabel() string {
 	if x != nil {
 		return x.LinkLabel
+	}
+	return ""
+}
+
+func (x *Question) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
 	}
 	return ""
 }
@@ -3328,7 +3338,7 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\bagent_id\x18\x04 \x01(\tR\aagentId\"5\n" +
 	"\aWarning\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x16\n" +
-	"\x06detail\x18\x02 \x01(\tR\x06detail\"\xad\x02\n" +
+	"\x06detail\x18\x02 \x01(\tR\x06detail\"\xc8\x02\n" +
 	"\bQuestion\x12\x1f\n" +
 	"\vquestion_id\x18\x01 \x01(\tR\n" +
 	"questionId\x12\x14\n" +
@@ -3344,7 +3354,8 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\blink_url\x18\n" +
 	" \x01(\tR\alinkUrl\x12\x1d\n" +
 	"\n" +
-	"link_label\x18\v \x01(\tR\tlinkLabel\"\x81\x03\n" +
+	"link_label\x18\v \x01(\tR\tlinkLabel\x12\x19\n" +
+	"\bagent_id\x18\f \x01(\tR\aagentId\"\x81\x03\n" +
 	"\n" +
 	"TriggerRun\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x18\n" +

@@ -228,6 +228,7 @@ func New(cfg Config) (*Server, error) {
 	s.hooks = hooks.NewServer(hookPath, devGID, s.onHook, s.sampler.WindowOfPane, log)
 	s.hooks.SetHerdrResolver(s.watcher.ResolveHerdr)
 	s.hooks.SetAgentSink(s.onAgentHook)
+	s.hooks.SetAgentLookup(s.watcher.RegistryAgent)
 	s.hooks.SetProcRoot(paths.Proc())
 	s.asks = questions.New(paths.QuestionsDir(), s.emitQuestion, log, cfg.Now)
 	s.hooks.EnableAsk(s.asks, s.AgentEvent)
@@ -524,7 +525,7 @@ func (s *Server) emitQuestion(q questions.Question) {
 	s.enqueue(&guestdv1.Notify{N: &guestdv1.Notify_Question{Question: &guestdv1.Question{
 		QuestionId: q.ID, Agent: q.Agent, TmuxWindow: q.Window, Text: q.Text,
 		Options: q.Options, TimeoutS: q.TimeoutS, State: state, Reason: q.Reason, Secret: q.Secret,
-		LinkUrl: q.LinkURL, LinkLabel: q.LinkLabel,
+		LinkUrl: q.LinkURL, LinkLabel: q.LinkLabel, AgentId: s.watcher.WireID(q.AgentProc),
 	}}})
 }
 

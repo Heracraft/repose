@@ -6207,8 +6207,11 @@ type AgentQuestion struct {
 	// a question that takes a written answer.
 	Secret string `protobuf:"bytes,10,opt,name=secret,proto3" json:"secret,omitempty"`
 	// The `--link URL --label TEXT` of the ask (DECISIONS I-931).
-	LinkUrl       string `protobuf:"bytes,11,opt,name=link_url,json=linkUrl,proto3" json:"link_url,omitempty"`
-	LinkLabel     string `protobuf:"bytes,12,opt,name=link_label,json=linkLabel,proto3" json:"link_label,omitempty"`
+	LinkUrl   string `protobuf:"bytes,11,opt,name=link_url,json=linkUrl,proto3" json:"link_url,omitempty"`
+	LinkLabel string `protobuf:"bytes,12,opt,name=link_label,json=linkLabel,proto3" json:"link_label,omitempty"`
+	// The asking agent, as AgentProc.agent_id (DECISIONS I-1768); empty for
+	// an ask from no agent process and from older guests.
+	AgentId       string `protobuf:"bytes,13,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6323,6 +6326,13 @@ func (x *AgentQuestion) GetLinkUrl() string {
 func (x *AgentQuestion) GetLinkLabel() string {
 	if x != nil {
 		return x.LinkLabel
+	}
+	return ""
+}
+
+func (x *AgentQuestion) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
 	}
 	return ""
 }
@@ -7578,7 +7588,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\blink_url\x18\x06 \x01(\tR\alinkUrl\x12\x1d\n" +
 	"\n" +
 	"link_label\x18\a \x01(\tR\tlinkLabel\x12\x19\n" +
-	"\bagent_id\x18\b \x01(\tR\aagentId\"\xcd\x02\n" +
+	"\bagent_id\x18\b \x01(\tR\aagentId\"\xe8\x02\n" +
 	"\rAgentQuestion\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x1f\n" +
 	"\vquestion_id\x18\x02 \x01(\tR\n" +
@@ -7595,7 +7605,8 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	" \x01(\tR\x06secret\x12\x19\n" +
 	"\blink_url\x18\v \x01(\tR\alinkUrl\x12\x1d\n" +
 	"\n" +
-	"link_label\x18\f \x01(\tR\tlinkLabel\"k\n" +
+	"link_label\x18\f \x01(\tR\tlinkLabel\x12\x19\n" +
+	"\bagent_id\x18\r \x01(\tR\aagentId\"k\n" +
 	"\fGuestResting\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x18\n" +
 	"\aresting\x18\x02 \x01(\bR\aresting\x12\x0e\n" +

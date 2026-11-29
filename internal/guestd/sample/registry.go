@@ -429,6 +429,18 @@ func (w *Watcher) AgentSession(id string) string {
 	return ""
 }
 
+// RegistryAgent is the agent of the registry record for a process
+// ("pid:starttime"), or "": how a repose-ask from Desktop's shell finds
+// the agent it runs under (ENG-258).
+func (w *Watcher) RegistryAgent(proc string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if r := w.agents[proc]; r != nil {
+		return r.Agent
+	}
+	return ""
+}
+
 // registryPIDs is every registry record's pid, for the OOM priority
 // (I-200): an agent with no terminal is protected as a pane's is.
 func (w *Watcher) registryPIDs() []int {

@@ -790,6 +790,9 @@ message AgentQuestion {
   // The `--link URL --label TEXT` of the ask (DECISIONS I-931).
   string link_url = 11;
   string link_label = 12;
+  // The asking agent, as AgentProc.agent_id (DECISIONS I-1768); empty for
+  // an ask from no agent process and from older guests.
+  string agent_id = 13;
 }
 // GuestResting is a guest paused or woken (DECISIONS I-818), so the api
 // shows the marker within seconds rather than at the next minute's

@@ -1,11 +1,13 @@
 package hooks
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -130,5 +132,69 @@ func TestWindowedSessionHooksChangeNothing(t *testing.T) {
 	}
 	if got := ar.all(); len(got) != 0 {
 		t.Fatalf("agent sink = %v, want nothing from a window", got)
+	}
+}
+
+// TestDesktopAskClosesOnItsNextPrompt (ENG-258, I-1768): a repose-ask
+// from Desktop's version-named CLI is recorded under that CLI's process,
+// the one its windowless prompt hook names, so the next prompt typed in
+// Desktop closes it. A repose-ask that could not name its agent (no
+// REPOSE_HOOK_AGENT in Desktop's shell, and no "claude" among its
+// parents) is found through the registry and attributed to claude.
+func TestDesktopAskClosesOnItsNextPrompt(t *testing.T) {
+	for _, tc := range []struct{ name, agent string }{{"named", "claude"}, {"unnamed", ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec, c := newHookServer(t, nil)
+			s.SetProcRoot(desktopProc(t))
+			s.SetAgentSink((&agentRecorder{}).sink)
+			s.SetAgentLookup(func(proc string) string {
+				if proc == "300:777" {
+					return "claude"
+				}
+				return ""
+			})
+			store := questions.New(t.TempDir(), func(questions.Question) {}, quietLog(), nil)
+			s.EnableAsk(store, rec.sink)
+
+			resp, err := c.Post("http://guestd/ask", "application/json",
+				strings.NewReader(`{"agent":"`+tc.agent+`","text":"which branch?","timeout_s":600}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var st AskState
+			_ = json.NewDecoder(resp.Body).Decode(&st)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("ask status = %d", resp.StatusCode)
+			}
+			q, _ := store.Get(st.ID)
+			if q.AgentProc != "300:777" || q.Agent != "claude" {
+				t.Fatalf("question asked from Desktop = agent %q proc %q, want claude under 300:777", q.Agent, q.AgentProc)
+			}
+			post(t, c, `{"agent":"claude","kind":"prompt"}`)
+			if q, _ := store.Get(st.ID); q.Open() || q.Reason != questions.ReasonTerminal {
+				t.Fatalf("Desktop's next prompt left its question %+v", q)
+			}
+		})
+	}
+}
+
+// TestAskInAWindowKeepsTheBinaryWalk: in a tmux window, an ask under no
+// agent binary keeps an empty process key, so the window's prompt still
+// closes it by window (I-690).
+func TestAskInAWindowKeepsTheBinaryWalk(t *testing.T) {
+	s, rec, c := newHookServer(t, nil)
+	s.SetProcRoot(desktopProc(t))
+	store := questions.New(t.TempDir(), func(questions.Question) {}, quietLog(), nil)
+	s.EnableAsk(store, rec.sink)
+	resp, err := c.Post("http://guestd/ask", "application/json", strings.NewReader(`{"agent":"claude","window":"claude","text":"q","timeout_s":600}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st AskState
+	_ = json.NewDecoder(resp.Body).Decode(&st)
+	_ = resp.Body.Close()
+	if q, _ := store.Get(st.ID); q.AgentProc != "" || q.Window != "claude" {
+		t.Fatalf("windowed ask = %+v, want no process and window claude", q)
 	}
 }
