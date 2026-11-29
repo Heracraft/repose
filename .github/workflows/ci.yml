@@ -121,16 +121,20 @@ jobs:
       # grouped with the project's that is destroyed on detach. tmux 3.4,
       # which is all ubuntu-24.04 has, segfaults in that destruction when
       # the machine is busy, taking the project's session with it: two of
-      # the runs on main a9056ba7 died that way. Guests run nixpkgs' tmux,
-      # so the crash is this runner's and not what repose ships; the
-      # release here is the one nix/guest has (DECISIONS I-1166).
+      # the runs on main a9056ba7 died that way (DECISIONS I-1166). Both
+      # guests now ship 3.7c: nix/guest from nixpkgs, the Ubuntu (erofs)
+      # base built from this tarball (images/guest/Dockerfile, I-1792);
+      # bases before that shipped 3.4 and crashed the same way.
       - name: tmux 3.7c (ubuntu's 3.4 crashes on a grouped session)
         env:
           TMUX_VERSION: "3.7c"
+          TMUX_SHA256: 7c60cae9a0e25288e2e24750aafc9e8800fc7fd4555e447e1b29ee4201cfb3bf
         run: |
           sudo apt-get install -y libevent-dev libncurses-dev bison pkg-config
           cd "$(mktemp -d)"
-          curl -fsSL "https://github.com/tmux/tmux/releases/download/$TMUX_VERSION/tmux-$TMUX_VERSION.tar.gz" | tar xz
+          curl -fsSL -o tmux.tar.gz "https://github.com/tmux/tmux/releases/download/$TMUX_VERSION/tmux-$TMUX_VERSION.tar.gz"
+          echo "$TMUX_SHA256  tmux.tar.gz" | sha256sum -c -
+          tar xzf tmux.tar.gz
           cd "tmux-$TMUX_VERSION"
           ./configure --prefix=/usr/local
           make -j"$(nproc)"

@@ -39968,12 +39968,27 @@ Turn off the automatic lock? You can still lock it yourself. [y/N]
 - `--host repose` on a create, or Settings, puts a project elsewhere, as today.
 - When that host is full, offline or still installing, the create says so in one line and offers repose's servers instead of refusing (the conductor's recommendation, accepted by the owner 2026-11-29). On the Own hardware plan, which sells no server memory, the line names the host's state and its one action only.
 
-**I-1756. The erofs guest's `/etc/tmux.conf` loads clean on Ubuntu's tmux 3.4: `set -gq` for `extended-keys-format`, not a `%if` on the version, and the image build refuses a line its tmux does not take (ENG-207, 2026-11-29).** *Made during implementation. Amends I-1466 ("tmux is Ubuntu's 3.4 ... the line is behind `%if` on the version") and I-264 for the erofs guest.*
+**I-1756. The erofs guest's `/etc/tmux.conf` loads clean, and the image build refuses a line its tmux does not take (ENG-207, 2026-11-29).** *Made during implementation. Amends I-1466 ("tmux is Ubuntu's 3.4 ... the line is behind `%if` on the version") and I-264 for the erofs guest.*
 
-Every attach to an erofs guest opened on `/etc/tmux.conf:27: invalid option: extended-keys-format` (report 2026-11-23-x86-multihost-1, F9). The guard was `%if #{e|>=|f:#{version},3.5}`. With the `f` flag tmux prints the result as a float, `0.00` for false, and `%if` takes every string except the empty one and `0` as true, so the guard passed on 3.4. Measured on Ubuntu 24.04's `tmux 3.4-1ubuntu0.2`: `#{e|>=|f:3.4,3.5}` is `0.00`, `#{e|>=:3.4,3.5}` is `1` (integer compare, 3 >= 3).
+Every attach to an erofs guest opened on `/etc/tmux.conf:27: invalid option: extended-keys-format` (report 2026-11-23-x86-multihost-1, F9). The guard was `%if #{e|>=|f:#{version},3.5}`. With the `f` flag tmux prints the result as a float, `0.00` for false, and `%if` takes every string except the empty one and `0` as true, so the guard passed on Ubuntu's 3.4. Measured on `tmux 3.4-1ubuntu0.2`: `#{e|>=|f:3.4,3.5}` is `0.00`, `#{e|>=:3.4,3.5}` is `1`.
 
-- The line is now `set -gq extended-keys-format csi-u`. `-q` is tmux's own switch for an option this version may not know: 3.5 and later set it, 3.4 skips it in silence. A version comparison was rejected: `#{version}` is `3.7c` or `next-3.6` on other builds, which the float compare cannot read (it prints nothing, so a later Ubuntu tmux would lose the option without a word), and a string compare breaks at 3.10.
-- `images/guest/scripts/configure.sh` sources `/etc/tmux.conf` on a throwaway server of the base's own tmux and fails the image build on any error, so the next option a newer config line needs cannot reach a published base. The rest of the file is clean on 3.4 (the same check, run on 3.4 before the fix, named only this line).
-- The nix guest is unchanged: its tmux is 3.7c, which knows the option, and keeps `set -g` so a misspelt option still fails. guest-base now checks the same thing there: `/etc/tmux.conf` sources clean and the project's pane is not in a mode (a config error opens one).
-- What a user loses on 3.4 without the option: nothing measured. In a booted base 2026.11.27.1, a pane that asks for extended keys reads Shift+Enter as `\E[13;2u` and Enter as `\r`, the bytes I-264 promises; 3.4 already sends CSI u.
-- Takes effect with the next base publish, at a machine's next start (when its tmux server starts).
+- The base now ships tmux 3.7c (I-1792), which knows the option, so the line is a plain `set -g extended-keys-format csi-u`, as on the nix guest, with no `%if`. No guard on `#{version}` again: the float compare cannot read `3.7c` or `next-3.6`, and a string compare breaks at 3.10.
+- `images/guest/scripts/configure.sh` sources `/etc/tmux.conf` on a throwaway server of the base's own tmux and fails the image build on any error, a misspelt option included.
+- guest-base checks the same on the nix guest: `/etc/tmux.conf` sources clean and the project's pane is not in a mode (a config error opens one).
+- Machines keep the error line until their next start on a base with this change.
+
+**I-1792. The Ubuntu (erofs) base ships tmux 3.7c, built from its release tarball pinned by sha256, and the build refuses a tmux before 3.5 (ENG-301, 2026-11-29).** *Made during implementation. Amends I-1466 (Ubuntu's own tmux) and I-1166 ("guests run nixpkgs' tmux").*
+
+Every attach is a session grouped with the project's and destroyed on detach (I-1067). tmux before 3.5 crashes in that destruction and takes the server, so every window and every agent, with it (I-1166). The erofs base shipped Ubuntu's `tmux 3.4-1ubuntu0.2`: cr-tmux measured the CLI's grouped attach on it, server exit 139 within 2 detaches, 4 runs of 4.
+
+- `images/guest/Dockerfile` has a `tmux-build` stage: tmux 3.7c (the nix guest's release) from `https://github.com/tmux/tmux/releases/download/3.7c/tmux-3.7c.tar.gz`, sha256 `7c60cae9...cfb3bf` checked before it is unpacked, `--prefix=/usr/local --sysconfdir=/etc`, copied into the base's `/usr/local`. Ubuntu's `tmux` package is no longer installed; its one runtime library, `libevent-core-2.1-7t64`, is installed by name. `devshell.sh` names `/usr/local/bin/tmux`. ci.yml's own 3.7c build checks the same sha256.
+- `configure.sh` fails the build when `tmux -V` is before 3.5.
+- 3.7c also does what 3.4 did not: it takes a client's `COLORTERM=truecolor` as RGB (I-515) and asks the terminal for modifyOtherKeys mode 2 (I-264), so the erofs guest matches the docs without a workaround.
+- *Rejected:* a newer tmux from a PPA or backports (noble has none past 3.4; a third-party repository is a trust root for one binary); nix's tmux in the base (pulls a store into a base built to have none, I-1466).
+
+**I-1794. On a guest whose tmux is before 3.5, the CLI attaches to the project's session itself, not through a grouped session destroyed on detach (ENG-301, 2026-11-29).** *Made during implementation. Amends I-1067 for those guests.*
+
+Machines started on an Ubuntu base before I-1792 keep tmux 3.4 until their next start, and one detach there can end every agent. The guest-side attach command (`tmuxAttachSession`) now asks `tmux -V` in the same ssh; before 3.5 it runs `tmux attach -t =<slug> -c <checkout>` (with the window and message, as the grouped path has them), the attach before I-1067. Those machines lose what I-1067 gave (each laptop its own window and size) until their next start; they keep their agents. 3.5 and later, and any version string that does not read as 3.0 to 3.4 or older (`next-3.6`, `master`), take the grouped path.
+
+- Evidence: `TestAttachAvoidsTheDestroyedGroupBeforeTmux35` (red on the old attach for 3.4, green after); 40 attach-detach rounds each, server alive, with Ubuntu's 3.4 and 3.7c (below in the PR).
+

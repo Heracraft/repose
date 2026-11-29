@@ -161,9 +161,17 @@ mkdir -p /var/lib/repose/services /var/lib/docker
 chmod 0440 /etc/sudoers.d/repose
 visudo -cf /etc/sudoers.d/repose >/dev/null
 
-# /etc/tmux.conf loads clean under the tmux this base ships: a line that
-# tmux does not take is a config error on every attach (DECISIONS I-1756).
+# The base's tmux is 3.5 or later (DECISIONS I-1792): before 3.5 the
+# server crashes when a session in a group is destroyed on detach, which
+# every attach makes (I-1067, I-1166). Then /etc/tmux.conf loads clean
+# under it: a line that tmux does not take is a config error on every
+# attach (I-1756).
+tv=$(tmux -V)
+case $tv in
+  "tmux "[0-2].* | "tmux 3."[0-4] | "tmux 3."[0-4][a-z])
+    echo "the base's tmux is ${tv#tmux }; it must be 3.5 or later (DECISIONS I-1792)" >&2; exit 1 ;;
+esac
 rc=0
 tmux -L conf-check -f /dev/null new-session -d \; source-file /etc/tmux.conf || rc=$?
 tmux -L conf-check kill-server 2>/dev/null || true
-[ "$rc" = 0 ] || { echo "/etc/tmux.conf has a line $(tmux -V) does not take (above)" >&2; exit 1; }
+[ "$rc" = 0 ] || { echo "/etc/tmux.conf has a line $tv does not take (above)" >&2; exit 1; }
