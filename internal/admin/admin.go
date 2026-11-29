@@ -58,6 +58,9 @@ const Usage = `repose-admin <command> [args]
   exec      ID -- ARGV...
   users     list | show HANDLE | suspend HANDLE --reason R | unsuspend HANDLE | exempt HANDLE | limits HANDLE [--projects N (above 100)] [--xl N] | rename OLD NEW [--github-login L] (no projects)
   certs     revoke --user HANDLE
+
+  A host N is its id, the name of a host repose runs, HANDLE/NAME for a host
+  an account owns, or the bare name when one live owned host has it.
   secrets   rewrap
   billing   show HANDLE | rollup [--hour 2026-09-17T14] | explain PROJECT 2026-09-17T14 | suspend HANDLE | unsuspend HANDLE
             overage-now HANDLE (send this period's egress line to Polar now)
@@ -373,15 +376,57 @@ func (e *Env) findProject(ctx context.Context, ref string) (*store.Project, erro
 	return nil, fmt.Errorf("%d projects have slug %q; use <slug>.<handle> or the id", len(ids), ref)
 }
 
+// findHost resolves a host by id, by a host repose runs' name, by
+// HANDLE/NAME for a host an account owns, or by a bare name that one
+// live owned host has. Host names are unique per owner since migration
+// 0048, so a bare owned name used to answer "no host" (ENG-121), and the
+// operator reached for psql while the account was wedged. A name two
+// accounts use is refused with each way to say it.
 func (e *Env) findHost(ctx context.Context, ref string) (*store.Host, error) {
 	if id, err := uuid.Parse(ref); err == nil {
 		return store.GetHost(ctx, e.pool, id)
 	}
-	h, err := store.GetHostByName(ctx, e.pool, ref)
-	if errors.Is(err, db.ErrNotFound) {
-		return nil, fmt.Errorf("no host %q", ref)
+	if handle, name, ok := strings.Cut(ref, "/"); ok {
+		u, err := e.findUser(ctx, handle)
+		if err != nil {
+			return nil, err
+		}
+		h, err := store.GetAccountHostByName(ctx, e.pool, u.ID, name)
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, fmt.Errorf("%s has no host %q", handle, name)
+		}
+		return h, err
 	}
-	return h, err
+	h, err := store.GetHostByName(ctx, e.pool, ref)
+	if err == nil || !errors.Is(err, db.ErrNotFound) {
+		return h, err
+	}
+	rows, err := e.pool.Query(ctx, `select h.id, u.handle from hosts h join users u on u.id = h.owner_account_id
+		where h.name = $1 and h.state not in ('retired', 'lost') order by u.handle`, ref)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []uuid.UUID
+	var refs []string
+	for rows.Next() {
+		var id uuid.UUID
+		var handle string
+		if err := rows.Scan(&id, &handle); err != nil {
+			return nil, err
+		}
+		ids, refs = append(ids, id), append(refs, handle+"/"+ref)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	switch len(ids) {
+	case 0:
+		return nil, fmt.Errorf("no host %q", ref)
+	case 1:
+		return store.GetHost(ctx, e.pool, ids[0])
+	}
+	return nil, fmt.Errorf("%d accounts have a host %q; name one: %s", len(ids), ref, strings.Join(refs, ", "))
 }
 
 func (e *Env) findUser(ctx context.Context, handle string) (*store.User, error) {

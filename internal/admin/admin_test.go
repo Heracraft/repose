@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/heracraft/repose/internal/admin"
 	"github.com/heracraft/repose/internal/api/apitest"
 	"github.com/heracraft/repose/internal/api/hostmgr"
@@ -456,5 +457,129 @@ func TestMoveKeepsAStoppedProjectStopped(t *testing.T) {
 	}
 	if n != 0 {
 		t.Errorf("host_moved notifications: %d, want 0 for a stopped project", n)
+	}
+}
+
+// TestFindHostResolvesAnOwnedHostByName is ENG-121: host names are unique
+// per owner since migration 0048, so an owned host's name did not resolve
+// and `hosts mark-lost mac-rig2` answered "no host" while the account it
+// belonged to was wedged. A bare name finds the one live owned host of
+// that name; HANDLE/NAME picks the owner's; a name two accounts use is
+// refused with both ways to say it.
+func TestFindHostResolvesAnOwnedHostByName(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	e := &admin.Env{KV: h.KV, Actor: "admin:test"}
+	e.SetPool(h.Pool)
+	ctx := h.Ctx
+	ann, bob := h.NewUser("ann"), h.NewUser("bob")
+	mk := func(owner uuid.UUID, name string) uuid.UUID {
+		id := store.NewID()
+		if _, err := h.Pool.Exec(ctx, "insert into hosts (id, name, provider, state, owner_account_id) values ($1, $2, 'mac', 'unreachable', $3)", id, name, owner); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	rig := mk(ann.ID, "mac-rig2")
+	if out, err := run(t, e, "hosts", "mark-lost", "mac-rig2"); err != nil {
+		t.Fatalf("mark-lost by an owned host's name: %s %v", out, err)
+	}
+	var state string
+	if err := h.Pool.QueryRow(ctx, "select state from hosts where id = $1", rig).Scan(&state); err != nil || state != "lost" {
+		t.Fatalf("mac-rig2 is %q %v, want lost", state, err)
+	}
+	mk(ann.ID, "studio")
+	other := mk(bob.ID, "studio")
+	out, err := run(t, e, "hosts", "drain", "studio")
+	if err == nil || !strings.Contains(err.Error()+out, "ann/studio") || !strings.Contains(err.Error()+out, "bob/studio") {
+		t.Fatalf("an ambiguous name: %q %v, want a refusal naming ann/studio and bob/studio", out, err)
+	}
+	if out, err := run(t, e, "hosts", "drain", "bob/studio"); err != nil {
+		t.Fatalf("drain bob/studio: %s %v", out, err)
+	}
+	var draining bool
+	if err := h.Pool.QueryRow(ctx, "select draining from hosts where id = $1", other).Scan(&draining); err != nil || !draining {
+		t.Fatalf("bob's studio draining %v %v", draining, err)
+	}
+}
+
+// TestHostsAddForAnOwnerPrintsTheJoinBundle is ENG-35: a host added on an
+// account's behalf joins the way the account's own `POST /hosts` makes it
+// join, over the hub (I-1380), so the operator gets what `repose host add
+// --join-file` takes: the join bundle with the token and the WireGuard
+// place inside, not a bare token that command refuses.
+func TestHostsAddForAnOwnerPrintsTheJoinBundle(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	e := &admin.Env{KV: h.KV, Actor: "admin:test"}
+	e.SetPool(h.Pool)
+	h.NewUser("zed")
+	// The deployment's edge, as `repose-admin edge init` records it.
+	for k, v := range map[string]string{
+		hostmgr.SettingEdgeWGPubkey:   "dyP2l2byrPpr9ehOwYga0Ya9/qkUChpSCR0vJVRa0f8=",
+		hostmgr.SettingEdgeWGEndpoint: "edge.example:51820",
+	} {
+		if err := store.SetSetting(h.Ctx, h.Pool, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, errb bytes.Buffer
+	e.Stdout, e.Stderr = &out, &errb
+	if err := admin.Run(context.Background(), e, []string{"hosts", "add", "--name", "mac-mini", "--owner", "zed"}); err != nil {
+		t.Fatalf("hosts add --owner: %v (%s)", err, errb.String())
+	}
+	b, err := hostmgr.DecodeJoinBundle(strings.TrimSpace(out.String()))
+	if err != nil || b.Token == "" || b.WG == nil {
+		t.Fatalf("stdout %q is no join bundle with a hub place: %+v %v", out.String(), b, err)
+	}
+	if !strings.Contains(errb.String(), "repose host add --join-file") {
+		t.Fatalf("stderr %q does not say what takes it", errb.String())
+	}
+}
+
+// TestMarkLostPromisesNoRestoreWithoutASnapshot is ENG-122's second half:
+// mark-lost told the user "the platform will restore it from the latest
+// snapshot" and the operator `projects restore --latest` for a project
+// that had no snapshot to restore. Now each says the disk is gone when
+// no snapshot survives the host, and a host the account owns takes the
+// snapshots on its disk with it, as removing it does (I-1542).
+func TestMarkLostPromisesNoRestoreWithoutASnapshot(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	e := &admin.Env{KV: h.KV, Actor: "admin:test"}
+	e.SetPool(h.Pool)
+	ctx := h.Ctx
+	ann := h.NewUser("ann")
+	host := store.NewID()
+	if _, err := h.Pool.Exec(ctx, "insert into hosts (id, name, provider, state, owner_account_id) values ($1, 'rig2', 'mac', 'unreachable', $2)", host, ann.ID); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(slug string) uuid.UUID {
+		id := store.NewID()
+		if _, err := h.Pool.Exec(ctx, `insert into projects (id, user_id, name, slug, class, state, volume_bytes, host_id) values ($1, $2, $3, $3, 'large', 'running', 1, $4)`, id, ann.ID, slug, host); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	rig1, kept := mk("rig1"), mk("kept")
+	if _, err := h.Pool.Exec(ctx, `insert into snapshots (id, project_id, host_id, blob_path, bytes, reason, taken_at) values ($1, $2, $3, 'local:x', 1, 'manual', now())`, store.NewID(), kept, host); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run(t, e, "hosts", "mark-lost", "rig2")
+	if err != nil {
+		t.Fatalf("mark-lost: %s %v", out, err)
+	}
+	// Both were on the host's disk only, its snapshots included.
+	for _, slug := range []string{"rig1", "kept"} {
+		if !strings.Contains(out, slug+" (") || !strings.Contains(out, "no snapshot survives the host; its disk is gone") {
+			t.Fatalf("output %q for %s", out, slug)
+		}
+	}
+	if strings.Contains(out, "--latest") {
+		t.Fatalf("an operator line names a restore that cannot happen: %q", out)
+	}
+	var summary string
+	if err := h.Pool.QueryRow(ctx, "select summary from events where project_id = $1 and kind = 'host_moved'", rig1).Scan(&summary); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(summary, "restore") || !strings.Contains(summary, "its disk is gone") {
+		t.Fatalf("the user's event %q", summary)
 	}
 }

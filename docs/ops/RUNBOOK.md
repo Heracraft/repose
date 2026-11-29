@@ -3647,12 +3647,17 @@ upstream asset is running the defect I-872 exists to remove.
 A host is gone (Azure repair, disk lost, or a deliberate retirement without
 drain).
 
-1. `repose-admin hosts mark-lost host-NN`: every project on it goes to
+1. `repose-admin hosts mark-lost host-NN` (an account's own host: its
+   id, `HANDLE/NAME`, or its name when no other account uses it; every
+   hosts command takes these, ENG-121): every project on it goes to
    `error` with reason `host_lost`, and the `host_moved` event appears in
    each project's feed. **No notification is sent**: `mark-lost` writes
    that row with raw SQL rather than through `events.Insert`, so nothing
    reaches the outbox that email, ntfy and Chat are delivered from, and
-   nothing scans `events` for rows that have none. Tell the affected
+   nothing scans `events` for rows that have none. Where no snapshot of a project survives the host (an
+   account's own host kept them on its disk, and they are marked gone
+   with it), the event and the printed line say its disk is gone
+   instead of promising a restore (ENG-122). Tell the affected
    tenants yourself (I-1076). Its certificate
    stops working at once (I-432); if the machine comes back, it joins
    again with `hosts add --name host-NN --reissue`.

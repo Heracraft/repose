@@ -83,6 +83,11 @@ func hostJSON(h *store.Host, projects, running int, token string, expires any, i
 		out["join_token"] = token
 		out["join_token_expires_at"] = expires
 		out["install"] = install
+	} else if h.RegisteredAt == nil && h.State == "registering" && h.JoinTokenExpiresAt != nil {
+		// A host that has not joined says until when it can (ENG-60):
+		// past it, the install never finished and the clients say so,
+		// where "waiting" alone lasted for ever.
+		out["join_token_expires_at"] = *h.JoinTokenExpiresAt
 	}
 	return out
 }

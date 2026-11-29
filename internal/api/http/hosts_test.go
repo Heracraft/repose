@@ -1111,3 +1111,31 @@ func TestCreateWaitsForAnInstallingHost(t *testing.T) {
 		t.Fatalf("the waiting create after the destroy: %+v %v", op, err)
 	}
 }
+
+// TestHostListSaysUntilWhenAHostCanJoin is ENG-60: a host that has not
+// joined carries join_token_expires_at on GET /hosts, so the clients can
+// say an install that never finished instead of "waiting" for ever; a
+// host that registered carries none.
+func TestHostListSaysUntilWhenAHostCanJoin(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-wait", "wait")
+	e.exempt(t, "sub-wait")
+	if r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "mac-mini"}); r.status != 201 {
+		t.Fatalf("add: %d %s", r.status, r.raw)
+	}
+	r := e.do(t, tok, "GET", "/hosts", nil)
+	if r.status != 200 || len(r.list) != 1 {
+		t.Fatalf("list: %d %s", r.status, r.raw)
+	}
+	row := r.list[0].(map[string]any)
+	if row["state"] != "registering" || row["join_token_expires_at"] == nil || row["join_token"] != nil {
+		t.Fatalf("a waiting host: %v, want registering with join_token_expires_at and no token", row)
+	}
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update hosts set state = 'ready', registered_at = now() where name = 'mac-mini'"); err != nil {
+		t.Fatal(err)
+	}
+	r = e.do(t, tok, "GET", "/hosts", nil)
+	if row := r.list[0].(map[string]any); row["join_token_expires_at"] != nil {
+		t.Fatalf("a registered host carries join_token_expires_at: %v", row)
+	}
+}

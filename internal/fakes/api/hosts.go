@@ -374,6 +374,10 @@ func (f *Fake) listHosts(w http.ResponseWriter, r *http.Request) *apiError {
 		}
 		row := h.OwnedHost
 		row.JoinToken, row.JoinTokenExpiresAt, row.Install = "", nil, nil
+		if h.State == "registering" && h.RegisteredAt == nil {
+			// Until when it can join, as the api says it (ENG-60).
+			row.JoinTokenExpiresAt = h.JoinTokenExpiresAt
+		}
 		row.Projects, row.RunningProjects = f.machinesOn(h.ID)
 		row.Snapshots = f.snapshotsOn(h.ID)
 		if h.State == "ready" && !h.oldHostd {

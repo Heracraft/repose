@@ -286,6 +286,10 @@ test('a host that has registered shows its size, its machines and when it last a
 	const row = page.getByTestId('own-hosts').getByRole('row').filter({ hasText: 'mac-mini' });
 	await expect(row).toContainText('online');
 	await expect(row).toContainText('24 GB · 8 cores');
+	// What it has left for machines (ENG-217), as `repose host ls` says it.
+	await ownedHost({ state_host: 'mac-mini', free_bytes: 750 * 2 ** 20 });
+	await page.reload();
+	await expect(row).toContainText('24 GB · 8 cores · 0.7 GB free');
 	await expect(row).toContainText('1 machine, 1 running');
 	await expect(row).toContainText('Mac');
 	await expect(row).not.toContainText('aarch64');
@@ -324,6 +328,29 @@ test('a host that has registered shows its size, its machines and when it last a
 		'It is not answering, and the machine on it cannot be recovered'
 	);
 	await page.getByTestId('confirm-remove-host').getByRole('button', { name: 'Keep it' }).click();
+});
+
+// An install that never finished is not "waiting" for ever (ENG-60):
+// once its join token runs out the row says expired, and one line says
+// how to start over, as `repose host ls` does.
+test('a host whose install never finished reads expired, with the way to start over', async ({
+	page
+}) => {
+	await clearHosts(page);
+	await ownedHost({ name: 'mac-mini' });
+	await ownedHost({ state_host: 'mac-mini', state: 'registering' });
+	await page.goto('/settings/hosts');
+	const row = page.getByTestId('own-hosts').getByRole('row').filter({ hasText: 'mac-mini' });
+	await expect(row.first()).toContainText('waiting');
+	await expect(page.getByTestId('host-expired')).toHaveCount(0);
+
+	await ownedHost({ state_host: 'mac-mini', expire_token: true });
+	await page.reload();
+	await expect(row.first()).toContainText('expired');
+	await expect(page.getByTestId('host-expired')).toHaveText(
+		'mac-mini never finished installing. Remove it and add it again.'
+	);
+	await shots(page, 'hosts-expired');
 });
 
 // The empty list is this page's most common state -- every account owns

@@ -461,6 +461,8 @@ export async function ownedHost(body: {
 	locked?: boolean;
 	/** With state_host: the host is restarting through repose (I-1690 amendment). */
 	restarting?: boolean;
+	/** With state_host: its join token runs out now (ENG-60). */
+	expire_token?: boolean;
 }): Promise<string> {
 	const res = await fetch(`${adminURL()}/owned-host`, {
 		method: 'POST',

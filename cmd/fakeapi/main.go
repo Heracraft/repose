@@ -261,6 +261,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			// Restarting, with state_host: the host is restarting through
 			// repose, or back with false (I-1690 amendment).
 			Restarting *bool `json:"restarting"`
+			// ExpireToken, with state_host: its join token runs out now,
+			// as 24 hours after `repose host add` (ENG-60, I-1700).
+			ExpireToken bool `json:"expire_token"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -280,6 +283,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		}
 		if body.StateHost != "" && body.State != "" {
 			f.SetOwnedHostState(body.StateHost, body.State)
+		}
+		if body.StateHost != "" && body.ExpireToken {
+			f.ExpireJoinToken(body.StateHost)
 		}
 		if body.StateHost != "" && body.OldHostd != nil {
 			f.SetOwnedHostOldHostd(body.StateHost, *body.OldHostd)

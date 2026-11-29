@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -46,6 +47,26 @@ func hostStateWord(state string) string {
 		return "removed"
 	}
 	return state
+}
+
+// hostWord is h's state as `repose host ls` says it: hostStateWord, and
+// `expired` for a host that never joined and whose join token has run
+// out, so an install that died is not "waiting" for ever (ENG-60).
+func hostWord(h Host, now time.Time) string {
+	if hostExpired(h, now) {
+		return "expired"
+	}
+	return hostStateWord(h.State)
+}
+
+func hostExpired(h Host, now time.Time) bool {
+	return h.State == "registering" && h.RegisteredAt == nil && h.JoinTokenExpiresAt != nil && now.After(*h.JoinTokenExpiresAt)
+}
+
+// hostExpiredLine is the line under the table for such a host, in the
+// words a create refused on it uses.
+func hostExpiredLine(name string) string {
+	return "never finished installing. Remove it and add it again: repose host rm " + name + ", then repose host add"
 }
 
 // HostAddCmd implements `repose host add [NAME]`. On a Mac with Apple
@@ -291,7 +312,7 @@ func HostLsCmd(ctx context.Context, e *Env) error {
 		out := make([]Host, len(hosts))
 		copy(out, hosts)
 		for i := range out {
-			out[i].State = hostStateWord(out[i].State)
+			out[i].State = hostWord(out[i], time.Now())
 		}
 		return writeJSONOut(e.Out, out)
 	}
@@ -310,12 +331,15 @@ func HostLsCmd(ctx context.Context, e *Env) error {
 	_, _ = fmt.Fprintln(tw, "HOST\tSTATE\tMEMORY\tMACHINES\tRUNNING\tLAST SEEN")
 	for _, h := range hosts {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\n",
-			h.Name, hostStateWord(h.State), orDash(hostMemory(h)), h.Projects, h.RunningProjects, orDash(hostSeen(h)))
+			h.Name, hostWord(h, time.Now()), orDash(hostMemory(h)), h.Projects, h.RunningProjects, orDash(hostSeen(h)))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 	for _, h := range hosts {
+		if hostExpired(h, time.Now()) {
+			_, _ = fmt.Fprintf(e.Out, "%s: %s\n", h.Name, hostExpiredLine(h.Name))
+		}
 		if h.Locked {
 			_, _ = fmt.Fprintf(e.Out, "%s: %s\n", h.Name, macLockedLine)
 		}
@@ -336,10 +360,18 @@ func hostMemory(h Host) string {
 	if h.MemBytes <= 0 {
 		return ""
 	}
+	total := fmt.Sprintf("%d GB", (h.MemBytes+1<<29)>>30)
 	if h.MemBytes < 1<<30 {
-		return humanBytes(h.MemBytes)
+		total = humanBytes(h.MemBytes)
 	}
-	return fmt.Sprintf("%d GB", (h.MemBytes+1<<29)>>30)
+	if h.FreeMemBytes != nil {
+		// What is left for machines, so a customer with two boxes sees
+		// which has room before a create is refused (ENG-217).
+		// In the api's own figure, as its refusal says it.
+		free := strconv.FormatFloat(float64(max(*h.FreeMemBytes, 0))/(1<<30), 'f', 1, 64)
+		return total + ", " + strings.TrimSuffix(free, ".0") + " GB free"
+	}
+	return total
 }
 
 // hostSeen is when the host last spoke to the api, "" for one that
