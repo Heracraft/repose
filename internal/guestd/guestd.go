@@ -18,6 +18,7 @@ import (
 	"time"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	"github.com/heracraft/repose/internal/guestd/authshare"
 	"github.com/heracraft/repose/internal/guestd/config"
 	"github.com/heracraft/repose/internal/guestd/exec"
 	"github.com/heracraft/repose/internal/guestd/freeze"
@@ -141,10 +142,13 @@ type Server struct {
 	project *project.Handler
 	sampler *sample.Handler
 	watcher *sample.Watcher
-	exec    *exec.Handler
-	warn    *warn.Checker
-	hooks   *hooks.Server
-	asks    *questions.Store
+	// authShare keeps the Claude login file bound to the share's file
+	// (DECISIONS I-1780).
+	authShare *authshare.Keeper
+	exec      *exec.Handler
+	warn      *warn.Checker
+	hooks     *hooks.Server
+	asks      *questions.Store
 	// menu is ApplyMenu's, on an erofs guest (DECISIONS I-1460, I-1476).
 	menu *config.Handler
 	// triggers is the machine's half of a trigger (DECISIONS I-1248):
@@ -217,6 +221,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.sampler = sample.NewHandler(paths, s.watcher, log, cfg.Now)
 	s.exec = exec.New(paths, runner, log)
+	s.authShare = &authshare.Keeper{Paths: paths, Run: runner, Log: log, Now: cfg.Now}
 	s.menu = config.New(paths, runner, cfg.MenuPortWait, log)
 	s.warn = warn.New(paths, s.Warn, log, cfg.Now)
 
@@ -303,6 +308,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	go s.watcher.Run(ctx)
 	go s.asks.Run(ctx)
+	go s.authShare.Loop(ctx)
 	// The trigger receiver and the runs' supervisor (DECISIONS I-1250,
 	// I-1256). The set comes off the volume and the reconcile runs
 	// first, so a delivery that lands a second after a guestd restart

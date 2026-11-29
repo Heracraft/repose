@@ -1519,6 +1519,15 @@ share on this host" and exits 0, and the file stays the guest's own. A
 symlink at `~/.claude/.credentials.json` is left alone and not shared.
 Re-running the unit changes nothing.
 
+A bind pins the file it was made from. guestd (Ubuntu base, where the
+unit's script is `/usr/local/libexec/repose/repose-claude-auth`) compares
+the two every 15 s with `stat`, never opening either (DECISIONS I-1780):
+when `~/.claude/.credentials.json` is on the share's filesystem but is
+another inode than the share's file, or a deleted one (the share's file
+was replaced by rename), it drops the bind with `umount -l` and runs the
+unit's script again, logged `auth_share` "login file bound again". A
+failed rebind waits 10 minutes before the next try.
+
 `repose-agent-setup claude` sets `hasCompletedOnboarding: true` in
 `~/.claude.json` when `~/.claude/.credentials.json` is a mount point and
 the key is absent, since Claude Code's first-run onboarding asks for a

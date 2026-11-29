@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1191 entries.
+1192 entries.
 
 ## Scope
 
@@ -361,7 +361,7 @@ pointer, not a summary.
 - **I-281** Every ssh to `<project>.repose` first runs `repose ssh-prepare`, so plain ssh, scp, rsync, git and editors reach every project — 2026-09-26; L7220
 - **I-282** `repose code [PROJECT]` opens the checkout in VS Code, Cursor or Zed over that host — 2026-09-26; partly amended by I-1606; L7283
 - **I-280** `run` and `attach` proxy the terminal, so a dropped file or a Ctrl+V image reaches the agent in the guest — 2026-09-26; amended by I-468; amended by I-509; partly superseded by I-940; L7302
-- **I-278** One Claude login per user: the login share — 2026-09-26; amended by I-464; amended by I-556; L7401
+- **I-278** One Claude login per user: the login share — 2026-09-26; amended by I-464; amended by I-556; amended by I-1780; L7401
 - **I-283** No auto-mode offer on a machine in bypass mode — 2026-09-27; L7490
 - **I-284** The nothing-new check trusts the commits the last sync recorded, not the guest's ref tips — 2026-09-27; L7518
 - **I-286** The repository is `Heracraft/repose` — 2026-09-27; L7550
@@ -1223,3 +1223,4 @@ pointer, not a summary.
 - **I-1768** A `repose-ask` from an agent outside every terminal is recorded under the process that agent's hooks name, so a prompt typed in Claude Desktop closes the question, and questions carry the asking agent's `agent_id` on the wire (agent-int ai-registry, stage 2 item 5 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39971
 - **I-1770** A hold taken on the dashboard reaches the machine through the question's row: the http process marks it, and the questions worker in the process that holds the host streams sends the new deadline (agent-int ai-registry, 2026-11-29) — L39979
 - **I-1772** A session Remote Control's server spawns is its own agent in the registry, and the restart reopen takes each window's conversation id from guestd's record of the window's hooks rather than from the tmux pane option (agent-int ai-registry, stage 2 item 8 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39986
+- **I-1780** guestd binds the Claude login file again when the share's file has been replaced by rename, comparing the two with `stat` every 15 s and never opening either (agent-int ai-registry, 2026-11-29) — L39994
