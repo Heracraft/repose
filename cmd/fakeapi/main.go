@@ -95,6 +95,8 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 moves to before the first of them (f.BackdateCreation), so it stays the oldest event
 //	GET  /say        -> f.Says: the messages the fake has taken, for a test to assert what was sent
 //	POST /runtime    {"default": nix|erofs} -> f.SetDefaultGuestRuntime: the runtime every new machine gets (I-1462)
+//	POST /no-runtime-host {"runtime": nix|erofs|""} -> f.SetNoRuntimeHost: no host runs that runtime, so a
+//	                 create of it is 503 capacity, detail.reason no_runtime_host; "" clears it (I-1464)
 //	POST /pending-base {"project_id","version"} -> f.SetPendingBase: the base the next start boots; "" clears it (I-1464)
 //	POST /desktop    {"on": bool, "copy": "text"} -> f.SetDesktop: the browser view's stream route
 //	                 serves a static grey screen over RFB instead of refusing, so a test can reach
@@ -357,6 +359,22 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 	})
 	// {default}: the guest runtime a new machine gets, nix or erofs, for
 	// every account (settings.default_guest_runtime, I-1462).
+	// {runtime}: no host runs it, so its creates are refused for
+	// no_runtime_host; "" clears it.
+	mux.HandleFunc("POST /no-runtime-host", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Runtime string `json:"runtime"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if body.Runtime != "" && body.Runtime != "nix" && body.Runtime != "erofs" {
+			http.Error(w, "runtime is nix, erofs or empty", http.StatusBadRequest)
+			return
+		}
+		f.SetNoRuntimeHost(body.Runtime)
+	})
 	mux.HandleFunc("POST /runtime", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Default string `json:"default"`

@@ -1530,7 +1530,13 @@ func (e *Env) publishErofs(ctx context.Context, fs *flag.FlagSet) error {
 	if _, err := e.audited(ctx, "base_publish", version, map[string]any{"format": "erofs", "arches": arches, "kernel_version": kernel, "security": security}); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(e.Stdout, "base %s (erofs, %s, kernel %s) published; unheld erofs projects boot it at their next start\n", version, arches, kernel)
+	// The base sweep marks projects pending, and only a start after the
+	// mark boots the new base (ENG-193): say when the mark lands.
+	when := "the 04:00 UTC sweep"
+	if security {
+		when = "the next security sweep (within 10 minutes)"
+	}
+	_, _ = fmt.Fprintf(e.Stdout, "base %s (erofs, %s, kernel %s) published; unheld erofs projects boot it at their first start after %s\n", version, arches, kernel, when)
 	return nil
 }
 

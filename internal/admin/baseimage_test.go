@@ -115,7 +115,7 @@ func TestBasePublishErofsChecksFiles(t *testing.T) {
 	// GET answers 206), is written.
 	headRefused = true
 	out, err = run(t, e, args("2026.11.22.1", map[string]string{"--amd64-url": srv.URL + "/moved/rootfs.erofs"})...)
-	if err != nil || !strings.Contains(out, "base 2026.11.22.1 (erofs, amd64, kernel 6.8.0-49-generic) published") {
+	if err != nil || !strings.Contains(out, "base 2026.11.22.1 (erofs, amd64, kernel 6.8.0-49-generic) published; unheld erofs projects boot it at their first start after the 04:00 UTC sweep") {
 		t.Fatalf("good release: %s %v", out, err)
 	}
 	b, err := store.GetBase(h.Ctx, h.Pool, "2026.11.22.1")

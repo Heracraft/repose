@@ -194,7 +194,10 @@ type Fake struct {
 	hostLimit      *int
 	// defaultRuntime is settings.default_guest_runtime (I-1462); "" is nix.
 	defaultRuntime string
-	gatewayCerts   int // POST /internal/gateway-certs calls, for cache tests
+	// noRuntimeHost is a guest runtime no host runs (SetNoRuntimeHost):
+	// a create of it is refused as the api's placement refuses it.
+	noRuntimeHost string
+	gatewayCerts  int // POST /internal/gateway-certs calls, for cache tests
 	// wakeFails makes POST /internal/wake answer an error, so a gateway
 	// test can see what a failed wake does to a dial (DECISIONS I-818).
 	wakeFails bool

@@ -3,37 +3,22 @@ package cli
 import (
 	"bytes"
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	fakeapi "github.com/heracraft/repose/internal/fakes/api"
 )
 
-// The api's answer when no host runs the kind of machine the account
-// makes (internal/api/ops/place.go, I-1464): 503 capacity, detail.reason
-// no_runtime_host. The fake does not produce it, so the test serves the
-// fake with that one answer in front of POST /v1/projects.
-const noRuntimeHostBody = `{"error":{"code":"capacity","message":"no host with capacity","detail":{"reason":"no_runtime_host","hosted_allowed":true}}}`
-
 // The x86 check (I-1538): "repose has no room for this machine" was false
-// there, since the user's own host was online and empty.
+// there, since the user's own host was online and empty. The fake gives
+// the api's answer when no host runs the kind of machine the account
+// makes (internal/api/ops/place.go, I-1464): 503 capacity,
+// detail.reason no_runtime_host.
 func TestRunNoRuntimeHostSaysWhy(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
-	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/v1/projects" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(noRuntimeHostBody))
-			return
-		}
-		fake.Server.Config.Handler.ServeHTTP(w, r)
-	}))
-	defer front.Close()
+	fake.SetNoRuntimeHost("nix")
 	f := newRunFixture(t, fake)
-	f.env.Client = newClient(front.URL+"/v1", staticToken("tok"))
 	err := runRun(context.Background(), f.env, RunOptions{NoAttach: true}, false)
 	var errOut bytes.Buffer
 	code := exitCodeFor(err, &errOut)

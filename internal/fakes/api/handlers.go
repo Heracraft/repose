@@ -589,6 +589,9 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 	if e != nil {
 		return e
 	}
+	if e := f.refuseNoRuntimeHost(runtime); e != nil {
+		return e
+	}
 	ownHostID, waitFor, e := f.placeNew(u, body.Class, placement, pin)
 	if e != nil {
 		return e

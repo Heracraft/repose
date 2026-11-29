@@ -8,10 +8,16 @@
 # release and the newest hostd-<version> manifest (I-1500, I-1496). gh reads the release
 # list with the job's token; every asset is fetched anonymously.
 #
-# A red run is the signal; it reaches whoever GitHub notifies of a failed
-# scheduled workflow. On 2026-11-19 the appliance image was missing for 47
-# minutes and releases/latest pointed at the wrong release for 26, with no
-# release in progress for either; this is what would have said so.
+# A red run is the signal, and the `tell` job posts it to the owner's
+# Google Chat space (ENG-99): GitHub's own notice of a failed scheduled
+# workflow reaches only whoever it emails. On 2026-11-19 the appliance
+# image was missing for 47 minutes and releases/latest pointed at the
+# wrong release for 26, with no release in progress for either, and
+# nobody was told. The space's incoming-webhook URL is the Actions secret
+# REPOSE_OPS_GCHAT_WEBHOOK (`gh secret set REPOSE_OPS_GCHAT_WEBHOOK`); it
+# is never in the repository or a log. Without it, `tell` fails with that
+# name, so a red run still shows the missing piece. A manual run with
+# `mac` set to an unpublished version is the forced red that proves the path.
 # Actions are pinned by commit (DECISIONS I-429).
 
 name: release-assets
@@ -20,6 +26,11 @@ on:
   schedule:
     - cron: "41 */6 * * *"
   workflow_dispatch:
+    inputs:
+      mac:
+        description: "a Mac bundle version to check instead of the pinned one (an unpublished one forces a red run)"
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -38,7 +49,8 @@ jobs:
           go-version-file: go.mod
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: ops/dev/release-assets
+          MAC: ${{ inputs.mac }}
+        run: ops/dev/release-assets ${MAC:+--mac "$MAC"}
 
   released:
     name: what the latest CLI release pins
@@ -82,3 +94,21 @@ jobs:
           else
             echo "::notice::$TAG predates ops/dev/release-assets; the main job's pins are the check until the next CLI release"
           fi
+
+  tell:
+    name: tell the owner
+    needs: [main, released]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          WEBHOOK: ${{ secrets.REPOSE_OPS_GCHAT_WEBHOOK }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "::error::no Actions secret REPOSE_OPS_GCHAT_WEBHOOK, so this red run reached nobody; set it with gh secret set REPOSE_OPS_GCHAT_WEBHOOK"
+            exit 1
+          fi
+          body=$(jq -n --arg run "$RUN" '{text: ("release-assets failed: a file customers or hosts download is missing or broken. " + $run)}')
+          curl -fsS -o /dev/null -X POST -H 'Content-Type: application/json; charset=UTF-8' --data "$body" "$WEBHOOK"
