@@ -36,22 +36,35 @@ func (w *Watcher) RecordSession(window, proc, id string) {
 	}
 	w.hooks[window] = rec
 	w.saveHooks()
-	body, write := w.sessionsLocked()
+	w.keepSessionsLocked()
 	w.mu.Unlock()
-	if write {
-		w.writeSessions(body)
-	}
 }
 
 // WindowAgentProc is a tmux window's agent process as "pid:starttime",
-// "" when there is no such window or its process is not found yet.
+// "" when there is no such window, its process is not found yet, or the
+// process it found has ended (a claude restarted in the window between
+// two refreshes is not a second agent; cr-registry F5).
 func (w *Watcher) WindowAgentProc(window string) string {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if ws := w.windows[window]; ws != nil && ws.source == multiplexer.Tmux {
-		return ws.agentID
+	ws := w.windows[window]
+	id := ""
+	if ws != nil && ws.source == multiplexer.Tmux {
+		id = ws.agentID
 	}
-	return ""
+	w.mu.Unlock()
+	if pid, start, ok := splitProcKey(id); !ok || w.procStart(pid) != start {
+		return ""
+	}
+	return id
+}
+
+// keepSessionsLocked writes sessionsFile when its body changed; called
+// with mu held, so two writers never land out of order (a tmpfs write,
+// as saveHooks makes under the lock; cr-registry F1).
+func (w *Watcher) keepSessionsLocked() {
+	if body, write := w.sessionsLocked(); write {
+		w.writeSessionsLocked(body)
+	}
 }
 
 // sessionsLocked is sessionsFile's body and whether it must be written;
@@ -85,14 +98,12 @@ func (w *Watcher) sessionsLocked() (string, bool) {
 // writeSessions replaces sessionsFile. Best effort: without it the save
 // falls back to the pane option for one release, then reopens the window
 // on the folder's newest conversation.
-func (w *Watcher) writeSessions(body string) {
+func (w *Watcher) writeSessionsLocked(body string) {
 	dir := w.paths.RunDir()
 	tmp := filepath.Join(dir, sessionsFile+".tmp")
 	if os.MkdirAll(dir, 0o755) != nil || os.WriteFile(tmp, []byte(body), 0o644) != nil || os.Chmod(tmp, 0o644) != nil ||
 		os.Rename(tmp, filepath.Join(dir, sessionsFile)) != nil {
-		w.mu.Lock()
 		w.sessionsWritten = false
-		w.mu.Unlock()
 		w.log.Debug("could not keep the agent windows' sessions", "event", "agent_state", "reason", "write")
 	}
 }

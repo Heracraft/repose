@@ -661,11 +661,8 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 	}
 	w.herdrKeys = herdrKeys
 	w.herdrDropped = herdrDropped
-	sessions, writeSessions := w.sessionsLocked()
+	w.keepSessionsLocked()
 	w.mu.Unlock()
-	if writeSessions {
-		w.writeSessions(sessions)
-	}
 
 	slug := w.slugs.Slug()
 	for _, e := range states {
