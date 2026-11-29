@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/guestd/hooks"
@@ -115,4 +116,49 @@ func TestDesktopQuestionCarriesItsAgentAndClosesOnPrompt(t *testing.T) {
 		q := n.GetQuestion()
 		return q.GetQuestionId() == st.ID && q.GetReason() == questions.ReasonTerminal && q.GetAgentId() == id
 	})
+}
+
+// TestDesktopPromptIsHavingTyped (ENG-257, I-1774): a prompt typed in
+// Claude Desktop moves the guest's last input, as typing in tmux does,
+// so the notification hold (I-1272) sees the owner at the machine; one
+// that follows a delivery guestd made to its inbox does not. Before,
+// only tmux's client_activity moved it.
+func TestDesktopPromptIsHavingTyped(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		mustMkdir(t, filepath.Dir(h.paths.ProjectJSON()))
+		mustWrite(t, h.paths.ProjectJSON(), `{"slug":"todo-app"}`)
+		// An attached client that last typed long ago.
+		h.runner.Match["list-clients"] = sysdep.RunResult{Stdout: []byte("todo-app\t\t1000\n")}
+		writeStartProc(t, h.paths, os.Getpid(), 400, "repose-hook", "900")
+		writeStartProc(t, h.paths, 400, 300, "sh", "850")
+		writeStartProc(t, h.paths, 300, 200, "2.1.330-3cc8a86", "777")
+		writeStartProc(t, h.paths, 200, 1, "server", "700")
+	})
+	ctx := context.Background()
+	lastInput := func() uint64 {
+		t.Helper()
+		h.srv.watcher.Refresh(ctx)
+		sig, _ := h.srv.watcher.Signals()
+		return sig.GetLastInputUnix()
+	}
+	sock := h.srv.HookSocketPath()
+	postHook(t, sock, `{"agent":"claude","kind":"session_start"}`)
+	before := lastInput()
+	if before == 0 {
+		t.Fatal("no last input: tmux is not readable in this harness")
+	}
+	// The next whole second, so a prompt is later than the watcher's start.
+	for uint64(time.Now().Unix()) <= before {
+		time.Sleep(50 * time.Millisecond)
+	}
+	h.srv.watcher.MarkDelivered("300:777", time.Now())
+	postHook(t, sock, `{"agent":"claude","kind":"prompt"}`)
+	if got := lastInput(); got != before {
+		t.Fatalf("the prompt a say delivered moved the last input %d -> %d", before, got)
+	}
+	at := uint64(time.Now().Unix())
+	postHook(t, sock, `{"agent":"claude","kind":"prompt","summary":"secret"}`)
+	if got := lastInput(); got < at {
+		t.Fatalf("after a prompt typed in Desktop, last input = %d, want %d or later (was %d)", got, at, before)
+	}
 }

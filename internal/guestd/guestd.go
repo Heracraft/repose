@@ -562,7 +562,8 @@ func (s *Server) onHook(agent, window, kind, summary string) {
 // completion, a needs_input or an error is relayed as before, under the
 // agent's name, now with the agent's id.
 func (s *Server) onAgentHook(h hooks.AgentHook) {
-	s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox}, s.now())
+	s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox,
+		AppCLI: h.AppCLI}, s.now())
 	switch h.Kind {
 	case sample.KindCompleted, sample.KindNeedsInput, sample.KindError:
 		s.agentEventOf(h.Agent, h.Agent, s.watcher.WireID(h.Proc), h.Kind, h.Summary)

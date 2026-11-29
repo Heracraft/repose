@@ -92,6 +92,12 @@ type Payload struct {
 // empty for the rest.
 type AgentHook struct {
 	Agent, Kind, Summary, Proc, SessionID, Inbox string
+	// AppCLI is set when Proc was found as the nearest ancestor that is
+	// no shell, not as the agent's own binary: Claude Desktop's
+	// version-named CLI (ENG-255). Its prompts are a person typing in
+	// the app (I-1774); a `claude -p` a script runs, or a Remote
+	// Control session, is the agent's binary and is not.
+	AppCLI bool
 }
 
 // AgentSink takes a hook from an agent with no terminal.
@@ -289,7 +295,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		if p.Window = s.windowOfCaller(r); p.Window == "" {
 			pid, _ := r.Context().Value(peerKey{}).(int)
 			if proc := agentOrAncestor(s.procRoot, pid, p.Agent); proc != "" {
-				s.handleWindowless(w, p, proc)
+				s.handleWindowless(w, r, p, proc)
 				return
 			}
 		}
@@ -303,7 +309,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		pid, _ := r.Context().Value(peerKey{}).(int)
 		if proc := agentProc(s.procRoot, pid, p.Agent); proc != "" {
 			if wp := s.windowProc(p.Window); wp != "" && wp != proc {
-				s.handleWindowless(w, p, proc)
+				s.handleWindowless(w, r, p, proc)
 				return
 			}
 		}
@@ -362,8 +368,10 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, p Payload)
 // closes the questions asked from its process, and the hook goes to the
 // agent sink. The prompt's text is dropped unread, as handlePrompt drops
 // it.
-func (s *Server) handleWindowless(w http.ResponseWriter, p Payload, proc string) {
-	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox}
+func (s *Server) handleWindowless(w http.ResponseWriter, r *http.Request, p Payload, proc string) {
+	pid, _ := r.Context().Value(peerKey{}).(int)
+	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox,
+		AppCLI: agentProc(s.procRoot, pid, p.Agent) != proc}
 	closed := 0
 	switch p.Kind {
 	case KindPrompt:
