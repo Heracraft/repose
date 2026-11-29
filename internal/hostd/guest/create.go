@@ -306,6 +306,9 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 		m.commitMu.Lock()
 		if m.cfg.CommitMemMiB > 0 {
 			mib, e := m.commitSize(g)
+			if e != nil && m.saveForRoom(ctx) > 0 {
+				mib, e = m.commitSize(g)
+			}
 			if e != nil {
 				m.commitMu.Unlock()
 				return m.fail(g, firstStep, e)

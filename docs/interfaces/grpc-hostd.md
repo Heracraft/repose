@@ -272,7 +272,10 @@ MenuSpec  { repeated MenuItem items; string revision_id; }
 `load1`, `running_guests`, `draining` (bool; set after `Drain`, the scheduler
 places nothing on a draining host), `pool_bytes` (field 6, I-586) and
 `pool_unavailable` (field 7, I-644, as in Hello: the api keeps
-`hosts.pool_unavailable` from it and places nothing on such a host). The
+`hosts.pool_unavailable` from it and places nothing on such a host), and
+`session_locked` (field 8, I-1726: a Mac logged in with its screen locked,
+where resting machines keep their memory; false from every other hostd,
+kept as `hosts.session_locked`). The
 api keeps `hosts.pool_bytes` from the newest non-zero `pool_bytes`, since
 autoextend grows the pool after registration, and places a new project
 only where the pool stays at most 70 percent used with the new volume's

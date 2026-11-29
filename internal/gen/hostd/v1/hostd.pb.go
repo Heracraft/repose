@@ -938,8 +938,12 @@ type Heartbeat struct {
 	PoolBytes uint64 `protobuf:"varint,6,opt,name=pool_bytes,json=poolBytes,proto3" json:"pool_bytes,omitempty"`
 	// As Hello's pool_unavailable (DECISIONS I-644).
 	PoolUnavailable bool `protobuf:"varint,7,opt,name=pool_unavailable,json=poolUnavailable,proto3" json:"pool_unavailable,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The Mac's user is logged in with the screen locked (DECISIONS
+	// I-1726): no machine is saved or restored there until the unlock, so
+	// resting machines keep their memory. False from every other hostd.
+	SessionLocked bool `protobuf:"varint,8,opt,name=session_locked,json=sessionLocked,proto3" json:"session_locked,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Heartbeat) Reset() {
@@ -1017,6 +1021,13 @@ func (x *Heartbeat) GetPoolBytes() uint64 {
 func (x *Heartbeat) GetPoolUnavailable() bool {
 	if x != nil {
 		return x.PoolUnavailable
+	}
+	return false
+}
+
+func (x *Heartbeat) GetSessionLocked() bool {
+	if x != nil {
+		return x.SessionLocked
 	}
 	return false
 }
@@ -7096,7 +7107,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"hostBootAt\x12\x1a\n" +
 	"\bfeatures\x18\t \x03(\tR\bfeatures\x12\x12\n" +
 	"\x04arch\x18\n" +
-	" \x01(\tR\x04arch\"\xfc\x01\n" +
+	" \x01(\tR\x04arch\"\xa3\x02\n" +
 	"\tHeartbeat\x12$\n" +
 	"\x0efree_mem_bytes\x18\x01 \x01(\x04R\ffreeMemBytes\x12&\n" +
 	"\x0fpool_free_bytes\x18\x02 \x01(\x04R\rpoolFreeBytes\x12\x14\n" +
@@ -7105,7 +7116,8 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\bdraining\x18\x05 \x01(\bR\bdraining\x12\x1d\n" +
 	"\n" +
 	"pool_bytes\x18\x06 \x01(\x04R\tpoolBytes\x12)\n" +
-	"\x10pool_unavailable\x18\a \x01(\bR\x0fpoolUnavailable\"2\n" +
+	"\x10pool_unavailable\x18\a \x01(\bR\x0fpoolUnavailable\x12%\n" +
+	"\x0esession_locked\x18\b \x01(\bR\rsessionLocked\"2\n" +
 	"\x06Secret\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\"s\n" +

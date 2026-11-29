@@ -13,9 +13,13 @@ import (
 
 // Host is a row of GET /hosts.
 type Host struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	State string `json:"state"`
+	// Locked is set while the host is a Mac logged in with its screen
+	// locked: resting machines keep their memory until the unlock
+	// (DECISIONS I-1726). Absent from older apis and other hosts.
+	Locked bool   `json:"locked,omitempty"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	State  string `json:"state"`
 	// Provider is where it runs (`mac`, `metal`); Arch its machine
 	// architecture (`aarch64`, `x86_64`). Both are what the host said at
 	// registration, and both are empty until then.

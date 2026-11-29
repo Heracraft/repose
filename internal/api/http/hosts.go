@@ -144,6 +144,12 @@ func (s *Server) hostRoom(r *http.Request, h *store.Host, row map[string]any) er
 		return err
 	}
 	row["free_mem_bytes"] = max(h.FreeMemBytes, 0)
+	// A Mac logged in with its screen locked (I-1726): resting machines
+	// keep their memory until the unlock, and the clients say so.
+	var locked bool
+	if err := s.d.Pool.QueryRow(r.Context(), "select session_locked from hosts where id = $1", h.ID).Scan(&locked); err == nil && locked {
+		row["locked"] = true
+	}
 	if hostArch(h) == "aarch64" && h.VCPUs > 0 && !own {
 		row["running_limit"] = max((h.VCPUs-2)/nestedOwnedVCPUs, 1)
 	}

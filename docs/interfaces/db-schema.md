@@ -43,6 +43,8 @@ hosts        (id pk, name text, hostname text, sku text, provider text, region t
               draining bool, free_mem_bytes bigint, pool_free_bytes bigint, load1 float, running_guests int,
               pool_unavailable bool not null default false,  -- the thin pool cannot serve volumes, from Hello and
                                                              -- every Heartbeat; nothing is placed here (0021, I-644)
+              session_locked bool not null default false,  -- a Mac logged in with its screen locked, from every
+                                                           -- Heartbeat (0056, I-1726)
               last_heartbeat_at, cert_serial text, prev_cert_serial text (0012, I-432), cert_expires_at,
               nixos_system text, arch text, ch_version text,
                                                             -- arch (0050, I-1448): CPU architecture (`x86_64`, `aarch64`)
