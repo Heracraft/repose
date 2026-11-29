@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1186 entries.
+1188 entries.
 
 ## Scope
 
@@ -1200,7 +1200,7 @@ pointer, not a summary.
 - **I-1690** A Mac without the appliance restarts from the dashboard as `repose host restart` restarts it on the Mac: a host op through the api, hostd's `RestartHost`, every machine parked before the Mac goes down (d2-surface, design 2 build, 2026-11-27) — L39788
 - **I-1688** hostd's darwin paths are tested against vzfake, a stand-in for the Mac's launcher that answers Cloud Hypervisor's API with repose-vm's bodies and refuses what Virtualization.framework refuses, through hostd's real client; a restore VZ refuses because the session cannot restore at that moment holds the machine for the unlock instead of throwing its image away; and a macOS CI job runs the darwin Go tests and builds the launcher (d2-int, design 2 build, 2026-11-27) — L39796
 - **I-1692** The api reads a Mac without the appliance as what it is, not as D1's nested Mac: no `running_limit` for it, so the dashboard's New project form never holds Create at D1's count (d2-surface, design 2 build, 2026-11-27) — L39808
-- **I-1694** Design 2 is built for customers and replaces design 1 on the Mac, with no migration; idle machines on a Mac give their memory back by rest by save (conductor, design 2 build, 2026-11-27) — L39817
+- **I-1694** Design 2 is built for customers and replaces design 1 on the Mac, with no migration; idle machines on a Mac give their memory back by rest by save (conductor, design 2 build, 2026-11-27) — amended by I-1738; L39817
 - **I-1700** A create whose only destination is a host of the account's own that is still installing waits for it instead of being refused: the project is written `creating` with no host and `waiting_for_host`, the create op is placed on that host alone once it registers, and the wait ends, with the project not created, when the host is removed or its join token expires; `repose rm` takes a waiting project back (sweep-cli, board sweep, 2026-11-27) — L39825
 - **I-1698** `repose config add` and the dashboard's menu are removed: on an Ubuntu machine an agent's apt-get does what the menu did, and what apt-get installs comes back after every base update (sweep-cli, 2026-11-27) — L39836
 - **I-1696** A wake waits as long as the machine takes to come back, up to two minutes, through the gateway, the api and the ops engine, so the first ssh to a machine resting as a save succeeds however long its restore takes; and a restore into a project with no host goes where the snapshot is kept (d2-core, after the design 2 release, 2026-11-27) — L39843
@@ -1218,5 +1218,5 @@ pointer, not a summary.
 - **I-1728** What the CLI says when a Mac host stands between the user and a machine is said at once and plainly: a machine the locked Mac keeps saved answers with the gateway's own sentence the moment ssh has it, an offline host is "Your Mac NAME is offline." and the one thing to do, a full Mac whose memory resting machines hold says they rest and names them, and `repose host restart` restarts through the api when it can, so the machines read parked while the Mac restarts (d2-install, 2026-11-27) — L39928
 - **I-1734** Placement on a host repose runs asks for the class's memory and hostd's 512 MiB overhead, the figure hostd admits a guest with; a host an account owns is asked as before (sweep-cli, board sweep 3, 2026-11-29) — L39936
 - **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
-- **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly; yes runs `sysadminctl -screenLock off`, no keeps `locked` in host ls (owner, 2026-11-29; ENG-279) — amends I-1694
-- **I-1740** An own host says once "New projects run on NAME."; a create it cannot take (full, offline, installing) offers repose's servers (owner, 2026-11-29; ENG-107)
+- **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
+- **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
