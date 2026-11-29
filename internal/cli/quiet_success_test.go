@@ -63,6 +63,12 @@ var quietAllowed = map[string]string{
 	"carry_mcp.go:mcpLines: Set them from your laptop's values with":              "unblocks: carried servers lack their secrets (I-556)",
 	"carry_mcp.go:mcpLines: Set each with repose secrets set NAME.":               "unblocks: carried servers lack their secrets (I-556)",
 	"carry_mcp.go:mcpLines: from your laptop's values with repose s":              "unblocks: carried servers lack their secrets (I-556)",
+	"firstrun.go:refusal:, or add a Linux box or Mac mini for fre":                "a refusal: exit 7, no plan and no host, and this names the two ways in (I-1750)",
+	"firstrun.go:refusal:/month) there for a Linux box or Mac min":                "a refusal: exit 7, no plan and no host, and this names the two ways in (I-1750)",
+	"firstrun.go:waitForFirstHost:Choose Own hardware at %s, then run repo":       "unblocks: the step the user just chose, which the run waits on (I-1750)",
+	"firstrun.go:waitForFirstHost:Run repose host add on your Linux box or":       "unblocks: the step the user just chose, which the run waits on (I-1750)",
+	"firstrun.go:waitForFirstHost:To use this MacBook instead, run repose ":       "unblocks: the same step on this computer, with the lid's cost (I-1750)",
+	"firstrun.go:waitForFirstHost:To use this computer instead, run repose":       "unblocks: the same step on this computer (I-1750)",
 }
 
 // quietFailureCalls are the calls whose string arguments are a failure or

@@ -310,7 +310,7 @@ func TestLoginPrintsNoBillingNagOnFreeAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	if err := runLogin(context.Background(), t.TempDir(), cfg, http.DefaultClient, loginOptions{Browser: true, GOOS: "linux", Display: ":0", Open: openViaGet, Stdout: f}); err != nil {
 		t.Fatal(err)
 	}
