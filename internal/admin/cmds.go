@@ -119,7 +119,7 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 	case "add":
 		fs, err := flagsFor("hosts add", args[1:], func(fs *flag.FlagSet) {
 			fs.String("name", "", "host name, e.g. host-01")
-			fs.String("provider", "azure", "provider")
+			fs.String("provider", "", "provider: azure (the default for a host repose runs), or mac or metal (the default with --owner)")
 			fs.String("sku", "", "sku")
 			fs.String("region", "", "region")
 			fs.Bool("reissue", false, "mint a new token for a re-imaged host")
@@ -140,7 +140,23 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 		// `POST /hosts` does for itself (I-1366); this is here for the
 		// operator adding a host on somebody's behalf and for the live
 		// checks of 19a, and it is the only way an operator can make one.
-		req := hostmgr.JoinTokenRequest{Name: name, Provider: fs.Lookup("provider").Value.String(), SKU: fs.Lookup("sku").Value.String(), Region: fs.Lookup("region").Value.String(), Reissue: reissue}
+		provider := fs.Lookup("provider").Value.String()
+		req := hostmgr.JoinTokenRequest{Name: name, SKU: fs.Lookup("sku").Value.String(), Region: fs.Lookup("region").Value.String(), Reissue: reissue}
+		// A machine an account owns is never an Azure VM of repose's: the
+		// old default wrote "azure" on every own host this made, a Mac
+		// included (ENG-173, I-1746). It is what POST /hosts takes.
+		if handle := fs.Lookup("owner").Value.String(); handle != "" {
+			switch provider {
+			case "":
+				provider = "metal"
+			case "mac", "metal":
+			default:
+				return fmt.Errorf("%w: a host an account owns is --provider mac or metal", ErrUsage)
+			}
+		} else if provider == "" {
+			provider = "azure"
+		}
+		req.Provider = provider
 		if handle := fs.Lookup("owner").Value.String(); handle != "" {
 			u, err := e.findUser(ctx, handle)
 			if err != nil {

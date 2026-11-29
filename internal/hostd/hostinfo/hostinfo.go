@@ -287,9 +287,14 @@ func archFor(goarch string) string {
 	}
 }
 
+// OS returns the operating system hostd runs on, Go's GOOS ("linux",
+// "darwin"), which Register and Hello report so the api can record an own
+// host that is a Mac as one (DECISIONS I-1746).
+func OS() string { return runtime.GOOS }
+
 // Collect builds the HostInfo message.
 func Collect(ctx context.Context, r shell.Runner, l lvm.LVM) *hostdv1.HostInfo {
-	info := &hostdv1.HostInfo{Vcpus: uint32(runtime.NumCPU()), Cores: PhysicalCores(), Arch: Arch()}
+	info := &hostdv1.HostInfo{Vcpus: uint32(runtime.NumCPU()), Cores: PhysicalCores(), Arch: Arch(), Os: OS()}
 	info.Hostname, _ = os.Hostname() // an unreadable hostname is reported as empty
 	info.MemBytes, _, _ = MemInfo()  // same
 	info.Sku = SKU(ctx)
