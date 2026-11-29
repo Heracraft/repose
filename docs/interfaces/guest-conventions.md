@@ -98,7 +98,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
 | `/etc/repose/bash-env.sh` | `BASH_ENV` of every bash, and sourced by `/etc/profile.d/repose.sh`: sources `/run/repose/secrets.refresh` when its first line names another generation than the process's `REPOSE_ENV_GEN`; POSIX sh, silent, runs no other program, keeps `$?`, `$_`, the positional parameters and the shell options, leaves the unexported `__repose_bash_env_u`, a no-op when the file is missing or unreadable (I-475); in a `bash -c` string (`BASH_EXECUTION_STRING` set) it also defines `command_not_found_handle` (`repose-command-not-found`, exit 127) unless one is defined, which runs a program only when a command is missing (I-219, I-516) |
 | `/run/repose/hooks.sock` | hook ingest, HTTP over unix, 0660 root:dev, created by guestd |
 | `/run/repose/agent-id.key` | 32 random bytes, root 0600: the key of the opaque `agent_id` guestd sends for an agent process (DECISIONS I-1676); never leaves the guest |
-| `/run/repose/agents.json` | the agent registry (DECISIONS I-1676): `[{id, agent, session_id?, inbox?, kind, at}]`, the agents outside any terminal, keyed `pid:starttime`; root 0600, written by guestd on every change and read back at its start (`vsock-guestd.md`, "The agent registry") |
+| `/run/repose/agents.json` | the agent registry (DECISIONS I-1676): `[{id, agent, session_id?, inbox?, kind, at, in_window?}]`, the agents outside any terminal, keyed `pid:starttime`, and the sessions under a window's own claude (`in_window`, I-1772); root 0600, written by guestd on every change and read back at its start (`vsock-guestd.md`, "The agent registry") |
+| `/run/repose/agent-sessions` | each tmux agent window's conversation id (DECISIONS I-1772): `name\037id` lines; root 0644, written by guestd when it changes, read by `repose-tmux-save` ("tmux") |
 | `/run/repose/guestd.sock` | dev-only stand-in for vsock (absent in real guests) |
 | `/run/repose/project-set-up` | written by guestd once `SetupProject` has started the session unit; the mark, in a boot record, that the project was set up (DECISIONS I-706) |
 | `/run/repose/paths-registered` | written by guestd after the first `RegisterPaths`; `repose-paths.service` waits for it (up to 180 s) and `home-manager-dev.service` runs after that (DECISIONS I-67) |
@@ -168,8 +169,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   synced with its folder), then runs `repose-tmux-save` as dev (5 s at
   most) before `systemctl poweroff`. It writes `~/.repose/agent-windows`,
   one line per window whose name is an agent's (`claude`, `claude-2`,
-  `<checkout>/codex`): name, agent, the pane's folder and the pane option
-  `@repose-session`, separated by `\037`, after a first line `#project
+  `<checkout>/codex`): name, agent, the pane's folder and the agent's
+  conversation id, separated by `\037`, after a first line `#project
   <project id>` (from project.json; a restore from before I-646 skips it,
   having no folder), and removes `agent-windows.live`. No such window, or
   a tmux that does not answer (its agents ended with it), removes both
@@ -179,10 +180,16 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   opens the window as the shell it held (DECISIONS I-757, which amends
   I-636: until then such a row was left out and the window was lost). A
   restore from before I-757 reads the first four fields of that row and
-  resumes the agent in the window instead. `repose-hook` sets
-  `@repose-session` on its `$TMUX_PANE` to the agent's conversation id
-  from every hook payload: Claude Code's `session_id`, Codex's
-  `thread-id`.
+  resumes the agent in the window instead. The conversation id is
+  guestd's record (I-1772): `/run/repose/agent-sessions` (root, 0644),
+  one `name\037id` line per tmux agent window, from the `session_id` its
+  hooks carry, kept with the agent process that sent it and listed only
+  while the window runs that process, so a new agent in a window of the
+  same name resumes nothing. A window with no line there falls back to
+  the pane option `@repose-session` for one release. `repose-hook` still
+  sets `@repose-session` on its `$TMUX_PANE` to the agent's conversation
+  id from every hook payload (Claude Code's `session_id`, Codex's
+  `thread-id`), which `repose sync --session` reads.
 - `repose-tmux-save.timer` (system, `OnBootSec=60`, `OnUnitActiveSec=60`)
   runs `repose-tmux-save --periodic` as dev at nice 10 and idle I/O,
   skipped by `repose-multiplexer-is tmux`. It writes

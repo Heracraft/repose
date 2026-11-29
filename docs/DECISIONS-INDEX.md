@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1190 entries.
+1193 entries.
 
 ## Scope
 
@@ -685,7 +685,7 @@ pointer, not a summary.
 - **I-633** The second cli-devx follow-up: the fake says the gate's words, a project word after a group, run's phase says what it does, a second machine gets its own remote, the stash flags say machine (cli-devx, 2026-10-09) — amended by I-894; L17937
 - **I-634** The first run waits for a plan, links open on the laptop, and the CLI says what it does not know (cli-devx, 2026-10-09) — amended by I-637; amended by I-638; amended by I-710; amended by I-740; amended by I-1108; L18035
 - **I-635** Help topics, flag suggestions, and the project's agent from the CLI (cli-devx, 2026-10-09) — L18098
-- **I-636** A stop records the tmux agent windows and the next start opens them on their conversations (cli-devx, 2026-10-09) — amended by I-640; amended by I-646; amended by I-757; L18130
+- **I-636** A stop records the tmux agent windows and the next start opens them on their conversations (cli-devx, 2026-10-09) — amended by I-640; amended by I-646; amended by I-757; amended by I-1772; L18130
 - **I-637** A start the plan's memory refuses asks to stop what is in the way (cli-devx, 2026-10-09) — L18172
 - **I-638** stop fetches and status counts in every laptop folder of the machine (cli-devx, 2026-10-09) — amended by I-641; L18195
 - **I-639** `run -w WINDOW -p TEXT` types into an agent's window, `stop -w WINDOW` closes one (cli-devx, 2026-10-09) — L18216
@@ -746,7 +746,7 @@ pointer, not a summary.
 - **I-696** The launch gates only the owner can close live in `CHECKLIST.md`, not in a handoff file — 2026-10-12; L21019
 - **I-688** A finished turn notifies nobody; an agent says it is done with `repose-notify --done` (notify-revamp, 2026-10-12). Amends I-244, I-49, I-504 — L21046
 - **I-689** Nothing reaches the phone while the owner is at the machine (notify-revamp, 2026-10-12) — amended by I-1242; amended by I-1272; amended by I-1274; amended by I-1276; amended by I-1278; L21059
-- **I-690** A question closes when the owner answers in the terminal, and an agent can take one back (notify-revamp, 2026-10-12). Amends I-244, I-245, I-445 — amended by I-729; L21069
+- **I-690** A question closes when the owner answers in the terminal, and an agent can take one back (notify-revamp, 2026-10-12). Amends I-244, I-245, I-445 — amended by I-729; amended by I-1768; L21069
 - **I-691** Notification delivery repairs: the hourly cap counts sends, one slow endpoint no longer holds every user, and a failure never stores a URL (notify-revamp, 2026-10-12). Amends I-445 and workstream 13 §5.6 — L21085
 - **I-692** Google Chat is a third channel (notify-revamp, 2026-10-12). Amends I-444 — amended by I-731; L21099
 - **I-693** Questions on the dashboard: one row, answered where you see it (notify-revamp, 2026-10-12). Amends I-664, I-680 — amended by I-837; amended by I-841; L21112
@@ -1010,7 +1010,7 @@ pointer, not a summary.
 - **I-1236** `repose config --global add` puts the package list in when machine.nix has none — 2026-11-16; L34537
 - **I-1238** `repose browser` tells one machine's viewer from another's — 2026-11-16; L34559
 - **I-1240** `repose stop` and `repose rm` fetch nothing first — 2026-11-16; L34588
-- **I-1242** A question is never held, and a question being answered does not expire — 2026-11-16; amended by I-1276; L34623
+- **I-1242** A question is never held, and a question being answered does not expire — 2026-11-16; amended by I-1276; partly amended by I-1770; L34623
 - **I-1244** SnapshotStale counts from the later of the newest snapshot and the machine's start, and the gauge refreshes hourly — 2026-11-16; L34670
 - **I-1248** Triggers: an event or a time starts an agent session on the project's machine. The trigger is a row in the api; its prompt and every payload are files in the machine, and the api holds neither — 2026-11-17; L34702
 - **I-1250** The event door is the webhook route that exists, pointed at a receiver guestd owns on `127.0.0.1:9227`; what the edge refuses becomes a skipped run — 2026-11-17; L34749
@@ -1220,5 +1220,8 @@ pointer, not a summary.
 - **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
-- **I-1758** On the Ubuntu base the machine guide is one file, `/etc/repose/AGENTS.md`, and every agent's instructions name it or a link to it (ai-guide, agent integration batch, 2026-11-29) — L39971
-- **I-1760** Antigravity CLI gets the machine guide and the platform MCP servers as a plugin, `/etc/repose/antigravity-plugin`, linked into dev's home whether or not agy is installed (ai-guide, agent integration batch, 2026-11-29) — L39997
+- **I-1768** A `repose-ask` from an agent outside every terminal is recorded under the process that agent's hooks name, so a prompt typed in Claude Desktop closes the question, and questions carry the asking agent's `agent_id` on the wire (agent-int ai-registry, stage 2 item 5 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39971
+- **I-1770** A hold taken on the dashboard reaches the machine through the question's row: the http process marks it, and the questions worker in the process that holds the host streams sends the new deadline (agent-int ai-registry, 2026-11-29) — L39979
+- **I-1772** A session Remote Control's server spawns is its own agent in the registry, and the restart reopen takes each window's conversation id from guestd's record of the window's hooks rather than from the tmux pane option (agent-int ai-registry, stage 2 item 8 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39986
+- **I-1758** On the Ubuntu base the machine guide is one file, `/etc/repose/AGENTS.md`, and every agent's instructions name it or a link to it (ai-guide, agent integration batch, 2026-11-29) — L39993
+- **I-1760** Antigravity CLI gets the machine guide and the platform MCP servers as a plugin, `/etc/repose/antigravity-plugin`, linked into dev's home whether or not agy is installed (ai-guide, agent integration batch, 2026-11-29) — L40019

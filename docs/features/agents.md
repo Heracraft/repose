@@ -385,9 +385,12 @@ activity). A frozen machine is offline in the app and nothing from the app
 wakes it; the wake list stays I-822's. A session the phone drives runs the
 hooks, so its turns report `working` and hold the machine awake as a
 laptop prompt does. The `remote-control` window counts as a `claude` agent
-by its foreground program (I-421), which is also how those turns are
-reported: every session the server spawns inherits the server's
-`TMUX_PANE`, so they all report under that one window.
+by its foreground program (I-421). Every session the server spawns
+inherits the server's `TMUX_PANE`; a hook whose nearest `claude` is not
+the window's own agent process is that session's, so guestd keeps it in
+the agent registry under its own process, with its own state, and the
+window keeps the server's (I-1772). Before I-1772 they all reported under
+that one window.
 
 **Security.** With it on, a signed-in claude.ai session is a second way to
 run commands on the machine as `dev`, in the machine's permission mode,

@@ -2,12 +2,16 @@ package guestd
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	"github.com/heracraft/repose/internal/guestd/hooks"
+	"github.com/heracraft/repose/internal/guestd/questions"
 	"github.com/heracraft/repose/internal/guestd/sample"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
@@ -76,4 +80,39 @@ func TestDesktopSessionIsListed(t *testing.T) {
 	if got := listed(); len(got) != 0 {
 		t.Fatalf("after SessionEnd, agents = %v, want none", got)
 	}
+}
+
+// TestDesktopQuestionCarriesItsAgentAndClosesOnPrompt (ENG-258, I-1768):
+// through guestd, a repose-ask from Desktop's shell that names no agent
+// is recorded under Desktop's CLI (found in the registry), announced with
+// claude and the agent's opaque id, and closed by Desktop's next prompt.
+func TestDesktopQuestionCarriesItsAgentAndClosesOnPrompt(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		writeStartProc(t, h.paths, os.Getpid(), 400, "repose-hook", "900")
+		writeStartProc(t, h.paths, 400, 300, "bash", "850")
+		writeStartProc(t, h.paths, 300, 200, "2.1.330-3cc8a86", "777")
+		writeStartProc(t, h.paths, 200, 1, "server", "700")
+	})
+	sock := h.srv.HookSocketPath()
+	postHook(t, sock, `{"agent":"claude","kind":"session_start"}`)
+	c := hookClient(sock)
+	code, body := hookDo(t, c, http.MethodPost, "/ask", hooks.AskPayload{Text: "which branch?", TimeoutS: 600})
+	if code != http.StatusCreated {
+		t.Fatalf("POST /ask = %d %s", code, body)
+	}
+	var st hooks.AskState
+	_ = json.Unmarshal(body, &st)
+	id := h.srv.watcher.WireID("300:777")
+	n := h.waitForNotify(t, "Question", func(n *guestdv1.Notify) bool { return n.GetQuestion().GetQuestionId() == st.ID })
+	if q := n.GetQuestion(); q.GetAgent() != "claude" || q.GetAgentId() != id || q.GetAgentId() == "" {
+		t.Fatalf("question = agent %q agent_id %q, want claude %q", q.GetAgent(), q.GetAgentId(), id)
+	}
+	postHook(t, sock, `{"agent":"claude","kind":"prompt","summary":"secret"}`)
+	if q, _ := h.srv.Questions().Get(st.ID); q.Open() || q.Reason != questions.ReasonTerminal {
+		t.Fatalf("Desktop's prompt left %+v", q)
+	}
+	h.waitForNotify(t, "the close", func(n *guestdv1.Notify) bool {
+		q := n.GetQuestion()
+		return q.GetQuestionId() == st.ID && q.GetReason() == questions.ReasonTerminal && q.GetAgentId() == id
+	})
 }

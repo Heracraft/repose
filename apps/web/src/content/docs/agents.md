@@ -109,7 +109,7 @@ remote_control = false
 
 With it on, and once you've [logged in](#log-in) with a claude.ai subscription, the next `run` or `attach` sets it up. Each agent window registers itself, and a `remote-control` window on the machine runs `claude remote-control`, which is what lets you start a new session on the machine from the app. The first time, that window holds Claude Code's own `Enable Remote Control?` question; attach and answer it. Sessions you start from the app each get their own git worktree, so they don't write in the checkout an agent is already working in; `git fetch repose` brings their branches to your laptop.
 
-The `remote-control` window shows in `repose ps` as a `claude` agent, because that's what runs in it. While you drive a session from the app it reads `working`, like a prompt you typed.
+The `remote-control` window shows in `repose ps` as a `claude` agent, because that's what runs in it. Each session you start from the app shows as its own `claude` with `no terminal`, from the machine's next [base update](/docs/machine#base-updates): while you drive it from the app it reads `working`, like a prompt you typed. Before that update every session reports under the `remote-control` window.
 
 A session from the app runs with the machine's [permission mode](#permissions), which is `bypassPermissions` unless you set another one. Your claude.ai login is then a second way to run commands on the machine as `dev`, alongside your repose login and its SSH certificate. Turn on **Require trusted devices** in your Claude settings if you want phone access bound to an enrolled device.
 
