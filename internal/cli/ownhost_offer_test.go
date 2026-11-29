@@ -51,7 +51,7 @@ func TestCreateOnAnOfflineHostOffersReposeServers(t *testing.T) {
 				if err != nil {
 					t.Fatalf("run after yes: %v", err)
 				}
-				if len(*asked) != 1 || !strings.HasPrefix((*asked)[0], "Your host mac-mini has not answered for") || !strings.HasSuffix((*asked)[0], ".\nRun it on repose's servers instead? [y/N] ") {
+				if len(*asked) != 1 || !strings.HasPrefix((*asked)[0], "Your Mac mac-mini has not answered for") || !strings.HasSuffix((*asked)[0], ".\nRun it on repose's servers instead? [y/N] ") {
 					t.Fatalf("asked %q", *asked)
 				}
 				if p := bySlug(listed(t, e), "todo-app"); p == nil || p.Placement != "hosted" || p.State != "running" {
@@ -68,7 +68,7 @@ func TestCreateOnAnOfflineHostOffersReposeServers(t *testing.T) {
 				if len(*asked) != 0 {
 					t.Fatalf("asked with no terminal: %q", *asked)
 				}
-				if exitCodeOf(err) != ExitCapacity || !strings.Contains(err.Error(), "has not answered for") || !strings.HasSuffix(err.Error(), "\nRun it on repose's servers: repose run --host repose.") {
+				if exitCodeOf(err) != ExitCapacity || !strings.Contains(err.Error(), "has not answered for") || !strings.HasSuffix(err.Error(), "\nRun it on repose's servers: repose run --host repose") {
 					t.Fatalf("no terminal: %v, want the state and --host repose", err)
 				}
 			}
@@ -94,7 +94,7 @@ func TestCreateOnAnOfflineHostOffersNothingWhenTheresNoOtherPlace(t *testing.T) 
 	}
 	fake.SetHostLimit(1)
 	err = runRun(ctx, e, RunOptions{Name: "todo-app", NoSync: true, NoAttach: true}, false)
-	if exitCodeOf(err) != ExitCapacity || !strings.HasPrefix(err.Error(), "Your host mac-mini has not answered for") || !strings.HasSuffix(err.Error(), ".\nSwitch it on, or wake it from sleep.") || strings.Contains(err.Error(), "repose's servers") {
+	if exitCodeOf(err) != ExitCapacity || !strings.HasPrefix(err.Error(), "Your Mac mac-mini has not answered for") || !strings.HasSuffix(err.Error(), ".\nSwitch it on, or wake it from sleep.") || strings.Contains(err.Error(), "repose's servers") {
 		t.Fatalf("own hardware plan offline: %v", err)
 	}
 	if len(*asked) != 0 {
@@ -116,7 +116,7 @@ func TestCreateOnAFullHostOffersReposeServers(t *testing.T) {
 	if err := runRun(ctx, e, RunOptions{Name: "todo-app", NoSync: true, NoAttach: true}, false); err != nil {
 		t.Fatalf("run after yes: %v", err)
 	}
-	if len(*asked) != 1 || !strings.HasPrefix((*asked)[0], "Your host mac-mini is full.\nStop a machine there.\nRun it on repose's servers instead?") {
+	if len(*asked) != 1 || !strings.HasPrefix((*asked)[0], "Your Mac mac-mini is full.\nStop a machine there.\nRun it on repose's servers instead?") {
 		t.Fatalf("asked %q", *asked)
 	}
 	if p := bySlug(listed(t, e), "todo-app"); p == nil || p.Placement != "hosted" {

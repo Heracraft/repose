@@ -1030,8 +1030,10 @@ func TestCreateWaitsForAnInstallingHost(t *testing.T) {
 	if r.status != 201 || r.body["state"] != "creating" || r.body["host_id"] != nil {
 		t.Fatalf("create while mac-mini installs: %d %s, want 201 creating with no host", r.status, r.raw)
 	}
-	if w, _ := r.body["waiting_for_host"].(map[string]any); w["name"] != "mac-mini" || w["provider"] != "mac" {
-		t.Fatalf("waiting_for_host %v, want mac-mini, mac", r.body["waiting_for_host"])
+	if w, _ := r.body["waiting_for_host"].(map[string]any); w["name"] != "mac-mini" || w["provider"] != "mac" || w["hosted_allowed"] != true {
+		// hosted_allowed: the plan runs machines on repose's servers, so
+		// the wait may offer them (I-1742).
+		t.Fatalf("waiting_for_host %v, want mac-mini, mac, hosted_allowed", r.body["waiting_for_host"])
 	}
 	pid := r.body["id"].(string)
 	opID := uuid.MustParse(r.body["op_id"].(string))
