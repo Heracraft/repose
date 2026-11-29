@@ -351,6 +351,20 @@ test('a host that comes online says new projects run on it', async ({ page }) =>
 	await dialog.getByRole('button', { name: 'Done' }).click();
 	await expect(page.getByTestId('host-online')).toHaveText('New projects run on mac-mini.');
 	await shots(page, 'hosts-online');
+
+	// A second host: a new project goes to the one with the most room
+	// (I-1584), and the line says so rather than naming the new one.
+	await ownedHost({ name: 'box-b' });
+	await ownedHost({ state_host: 'box-b', state: 'registering' });
+	await page.reload();
+	const rowB = page.getByTestId('own-hosts').locator('tr', { hasText: 'box-b' });
+	// The page sees it installing first, then it joins.
+	await expect(rowB.first()).toContainText('waiting');
+	await ownedHost({ state_host: 'box-b', state: 'ready' });
+	await expect(rowB.first()).toContainText('online', { timeout: 15_000 });
+	await expect(page.getByTestId('host-online')).toHaveText(
+		'New projects run on whichever of your hosts has the most room.'
+	);
 });
 
 // An install that never finished is not "waiting" for ever (ENG-60):

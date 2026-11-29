@@ -564,8 +564,9 @@ test("a create your host cannot take offers repose's servers", async ({ page }) 
 		await form(page).getByLabel('Name').fill(second);
 		await form(page).getByRole('button', { name: 'Create' }).click();
 		const error = form(page).getByTestId('new-machine-error');
-		await expect(error).toContainText('has not answered for 14m');
-		await expect(error).not.toContainText('Switch it on');
+		// The api's sentence as a sentence (I-1742), and no action: the
+		// offer is the way out.
+		await expect(error).toHaveText(/^Your (Mac|host) mac-mini has not answered for 14m\.\s*$/);
 		await shots(page, 'new-project-offline-offer');
 		await form(page)
 			.getByTestId('nm-offer-hosted')
@@ -577,19 +578,23 @@ test("a create your host cannot take offers repose's servers", async ({ page }) 
 		litter.push(there!.id);
 		expect(there!.placement).toBe('hosted');
 
-		// The Own hardware plan: the state and its one action, no offer.
-		await ownedHost({ limit: 1 });
+		// The Own hardware plan (the fake's SetPlan("own"), as the api's
+		// FleetAllowed reads the plan): the state and its one action, and
+		// no button the api would refuse.
+		await setBilling({ mode: 'active', plan: 'own' });
 		await openForm(page);
 		await form(page).getByLabel('Name').fill(unique('offer-own'));
 		await form(page).getByRole('button', { name: 'Create' }).click();
-		await expect(error).toContainText(
-			/has not answered for 14m\. Switch it on, or wake it from sleep\./
+		await expect(error).toHaveText(
+			/^Your (Mac|host) mac-mini has not answered for 14m\. Switch it on, or wake it from sleep\.\s*$/
 		);
 		await expect(form(page).getByTestId('nm-offer-hosted')).toHaveCount(0);
+		await shots(page, 'new-project-offline-own');
 	} finally {
 		while (litter.length) await destroyProject(api, litter.pop()!).catch(() => {});
 		await removeOwnedHosts(api).catch(() => {});
 		await ownedHost({ limit: -1 }).catch(() => {});
+		await resetBilling().catch(() => {});
 	}
 });
 

@@ -2313,7 +2313,8 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 					attempt--
 					continue
 				}
-				return nil, exitf(ExitCapacity, "Not created.")
+				// A no is exit 1, as every question's no (I-614).
+				return nil, exitf(ExitGeneric, "Not created.")
 			}
 			return nil, exitf(ExitCapacity, "%s", createRefusal(apiErr, opts.Host))
 		}
@@ -2421,13 +2422,27 @@ func createRefusal(apiErr *APIError, host string) string {
 	alt := ""
 	if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && host == "" {
 		alt = "run it on repose's servers: repose run --host " + hostRepose
-	} else if state, _ := apiErr.Detail["host_state"].(string); state == "unreachable" && !strings.Contains(apiErr.Message, ". ") {
+	} else if offlineAlone(apiErr) {
 		// With no other way out, the host's state and its one action
 		// (I-1740): the api's sentence says only how long it has been
 		// quiet.
-		alt = "switch it on, or wake it from sleep"
+		alt = offlineAction
 	}
 	return plainLines(apiErr.Message, alt)
+}
+
+// offlineAction is the one thing to do about a host of your own that
+// has stopped answering (I-1742).
+const offlineAction = "switch it on, or wake it from sleep"
+
+// offlineAlone is whether the refusal is about one host, and that host
+// is offline: the api's host_count says host_state is the whole story
+// (I-1742). An api older than that sends no host_count, and nothing is
+// added.
+func offlineAlone(apiErr *APIError) bool {
+	n, _ := apiErr.Detail["host_count"].(float64)
+	state, _ := apiErr.Detail["host_state"].(string)
+	return n == 1 && state == "unreachable"
 }
 
 // offersHosted is whether a create refused by the account's own host

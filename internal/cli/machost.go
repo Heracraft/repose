@@ -328,7 +328,7 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 	// memory back on this Mac (DECISIONS I-1738, amending I-1726).
 	macAskLock(ctx, e, user)
 	// The last line: where new projects go from now on (I-1740).
-	_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(hostName, "this Mac"))
+	_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(ctx, e, hostName, "this Mac"))
 	return nil
 }
 

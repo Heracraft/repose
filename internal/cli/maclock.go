@@ -93,8 +93,11 @@ var macTurnLockOff = func() error {
 	}
 	// sysadminctl has exited 0 on a refusal before; read the setting
 	// back rather than trust the exit.
-	if out, err := exec.Command("/usr/sbin/sysadminctl", "-screenLock", "status").CombinedOutput(); err == nil && parseScreenLockStatus(string(out)) != macLockOff {
-		return errors.New("the setting did not change")
+	out, err := exec.Command("/usr/sbin/sysadminctl", "-screenLock", "status").CombinedOutput()
+	if err != nil || parseScreenLockStatus(string(out)) != macLockOff {
+		// Not read back as off, for whatever reason: the user is told
+		// it is still on and shown the setting.
+		return errors.New("the setting did not read back as off")
 	}
 	return nil
 }

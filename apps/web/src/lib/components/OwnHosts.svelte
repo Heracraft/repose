@@ -100,6 +100,15 @@
 		};
 	});
 
+	/** What `repose host add` ends with (I-1740): with another host
+	 * beside it, a new project goes to the one with the most room
+	 * (I-1584), so the line says that instead (I-1742). */
+	function newProjectsLine(name: string): string {
+		return live.length > 1
+			? 'New projects run on whichever of your hosts has the most room.'
+			: `New projects run on ${name}.`;
+	}
+
 	async function load() {
 		try {
 			const all = await listHosts();
@@ -564,7 +573,7 @@
 							<tr class="confirm-row">
 								<td colspan="6">
 									<p class="restarted" role="status" data-testid="host-online">
-										New projects run on {h.name}.
+										{newProjectsLine(h.name)}
 									</p>
 								</td>
 							</tr>
@@ -729,6 +738,13 @@
 		<div class="hdlg-made">
 			<div class="hdlg-head"><h2 id="hdlg-title" class="hk-modal-title">{made.name}</h2></div>
 			<div class="hdlg-body">
+				{#if cameOnline[made.id]}
+					<!-- First, where it is seen at 390 px too: the step below is
+					     done once the host is online (cr-mac F8). -->
+					<p class="hdlg-online" role="status" data-testid="host-dialog-online">
+						{newProjectsLine(made.name)}
+					</p>
+				{/if}
 				{#if step}
 					<p class="hdlg-once">
 						Run this on the machine you are adding. It is not shown again, and it works once.
@@ -789,11 +805,6 @@
 						<a class="hk-link" href={resolve('/docs/[slug]', { slug: 'own-hardware' })}
 							>Adding your own hardware</a
 						>
-					</p>
-				{/if}
-				{#if cameOnline[made.id]}
-					<p class="hdlg-once hdlg-online" role="status" data-testid="host-dialog-online">
-						New projects run on {made.name}.
 					</p>
 				{/if}
 			</div>
@@ -943,7 +954,11 @@
 		text-wrap: pretty;
 	}
 	.hdlg-online {
-		margin: 1rem 0 0;
+		margin: 0 0 1rem;
+		padding: 0.5rem 0.75rem;
+		border: 1px solid var(--hk-hairline);
+		border-radius: 6px;
+		font-size: 0.875rem;
 		color: var(--hk-text);
 	}
 	/* A refusal the api sent, between the field and the buttons: the

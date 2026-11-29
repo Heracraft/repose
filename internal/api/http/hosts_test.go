@@ -649,8 +649,8 @@ func TestCreateRefusedBeforeTheRowIsWritten(t *testing.T) {
 	for attempt := 1; attempt <= 2; attempt++ {
 		r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "todo-app", "class": "small"})
 		d := detailOf(t, r)
-		if r.status != 503 || d["reason"] != "no_own_host" || d["host"] != "mac-mini" || d["host_state"] != "registering" || d["hosted_allowed"] != true {
-			t.Fatalf("attempt %d while the host waits: %d %s, want 503 capacity no_own_host for mac-mini", attempt, r.status, r.raw)
+		if r.status != 503 || d["reason"] != "no_own_host" || d["host"] != "mac-mini" || d["host_state"] != "registering" || d["host_count"] != float64(1) || d["hosted_allowed"] != true {
+			t.Fatalf("attempt %d while the host waits: %d %s, want 503 capacity no_own_host for mac-mini, its one host (I-1742)", attempt, r.status, r.raw)
 		}
 		if msg, _ := r.body["error"].(map[string]any)["message"].(string); msg != "your host mac-mini never finished installing. Remove it and add it again: repose host rm mac-mini, then repose host add" {
 			t.Fatalf("attempt %d: message %q does not name the host and its state", attempt, msg)

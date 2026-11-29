@@ -28,7 +28,7 @@
 	import { toastApiError } from '$lib/api/toast';
 	import { bytes, classMemoryGB, classVCPUs, normalizeRemoteDisplay } from '$lib/format';
 	import { hostStateWord } from '$lib/offlinehost';
-	import { waitingForHostText } from '$lib/components/project/host';
+	import { sentence, waitingForHostText } from '$lib/components/project/host';
 	import { withoutBillingURL } from '$lib/refusal';
 	import { repoName, wordName } from '$lib/machineName';
 	import { AGENTS, agentName } from '$lib/agents';
@@ -308,18 +308,24 @@
 			if (err instanceof ApiError && err.code !== 'internal') {
 				billingRefusal = err.code === 'payment_required';
 				const text = errorText(err, 'Could not create the machine.');
-				error = billingRefusal ? withoutBillingURL(text) : text;
+				// The api's sentence as a sentence, as the CLI prints it
+				// (I-1742): it sends "your Mac mac-mini has not answered
+				// for 14m", lower case and with no full stop.
+				error = sentence(billingRefusal ? withoutBillingURL(text) : text);
 				if (err.detail?.reason === 'no_own_host') {
 					// Its own host refused it (I-1740): repose's servers
 					// instead, where the plan runs machines there and Runs on
 					// did not name the host; else the host's one action.
 					offerHosted = err.detail?.hosted_allowed === true && runsOn === 'own';
+					// One host, and it is offline: its one action. host_count
+					// says host_state is the whole story; an older api sends
+					// none, and nothing is added.
 					if (
 						!offerHosted &&
-						err.detail?.host_state === 'unreachable' &&
-						!/\. /.test(err.message.trim())
+						err.detail?.host_count === 1 &&
+						err.detail?.host_state === 'unreachable'
 					)
-						error = `${error.replace(/\.?$/, '.')} Switch it on, or wake it from sleep.`;
+						error = `${error} Switch it on, or wake it from sleep.`;
 				}
 				// Size, place and lifetime are what most refusals are about,
 				// so the choices are in view next to the sentence.

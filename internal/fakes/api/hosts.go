@@ -752,7 +752,7 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 			return "", pin, nil
 		}
 		return "", nil, errf("capacity", "your host %s %s", pin.Name, f.ownHostWhy(pin, class, false)).withDetail(map[string]any{
-			"reason": "no_own_host", "host": pin.Name, "host_state": pin.State, "hosted_allowed": hostedAllowed})
+			"reason": "no_own_host", "host": pin.Name, "host_state": pin.State, "host_count": 1, "hosted_allowed": hostedAllowed})
 	}
 	var own []*ownedHostRec
 	best, bestFree := "", int64(-1)
@@ -794,13 +794,28 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 		}
 	}
 	return "", nil, errf("capacity", "%s", msg).withDetail(map[string]any{
-		"reason": "no_own_host", "host": own[0].Name, "host_state": own[0].State, "hosted_allowed": hostedAllowed})
+		"reason": "no_own_host", "host": own[0].Name, "host_state": own[0].State, "host_count": len(own), "hosted_allowed": hostedAllowed})
 }
 
-// hostedAllowed is the api's FleetAllowed: a plan that sells a host
-// sells no fleet memory (I-1364). De Morgan of !(set && above zero);
-// the nil check still short-circuits the deref.
-func (f *Fake) hostedAllowed() bool { return f.hostLimit == nil || *f.hostLimit <= 0 }
+// hostedAllowed is the api's FleetAllowed (billing SellsFleetMemory):
+// false on the Own hardware plan, which sells no memory on repose's
+// servers (I-1364), whether a test chose it with SetPlan("own") or
+// with a host limit above zero; true on the hosted plans, with no plan
+// and with billing off, as the api answers an exempt account.
+func (f *Fake) hostedAllowed() bool {
+	if f.hostLimit != nil && *f.hostLimit > 0 {
+		return false
+	}
+	switch f.bill.mode {
+	case BillingOff, BillingExempt, BillingNone:
+		// Billing off, an exempt account, no live plan: the api allows.
+		return true
+	}
+	if p := planByID(f.bill.plan); p != nil && !hostedPlan(p) {
+		return false
+	}
+	return true
+}
 
 // hostPin is the api's createHostPin (I-1584): POST /projects' `host`,
 // one live host the account owns by id or name, refused as `invalid`

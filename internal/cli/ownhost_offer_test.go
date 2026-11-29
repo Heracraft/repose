@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	fakeapi "github.com/heracraft/repose/internal/fakes/api"
 )
@@ -58,8 +59,8 @@ func TestCreateOnAnOfflineHostOffersReposeServers(t *testing.T) {
 					t.Fatalf("after yes: %+v, want it running on repose's servers", p)
 				}
 			case "no":
-				if exitCodeOf(err) != ExitCapacity || err.Error() != "Not created." {
-					t.Fatalf("after no: %v, want exit 8 Not created.", err)
+				if exitCodeOf(err) != ExitGeneric || err.Error() != "Not created." {
+					t.Fatalf("after no: %v, want exit 1 Not created. (I-614)", err)
 				}
 				if n := len(listed(t, e)); n != 0 {
 					t.Fatalf("no made %d project(s)", n)
@@ -174,5 +175,48 @@ func TestCreateWaitingOnTheOwnHardwarePlanOffersNothing(t *testing.T) {
 	}
 	if len(*asked) != 0 {
 		t.Fatalf("asked %q", *asked)
+	}
+}
+
+// Two hosts on the Own hardware plan, one offline and one full: the
+// api's sentence names each, and no one host's action is added, because
+// stopping a machine on the full one would make room (I-1742, host_count).
+func TestCreateOnSeveralHostsAddsNoOneHostsAction(t *testing.T) {
+	ctx := context.Background()
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	f := newRunFixture(t, fake)
+	e, _, _ := freshEnv(f.env, f.local)
+	fake.SetHostLimit(1)
+	a := fake.AddOwnedHost("box-a")
+	fake.AddOwnedHost("box-b")
+	fake.SetOwnedHostOffline(a, 14*time.Minute)
+	fake.SetOwnedHostFree("box-b", 100<<20)
+	offerAnswers(t, true, true)
+
+	err := runRun(ctx, e, RunOptions{Name: "todo-app", NoSync: true, NoAttach: true}, false)
+	if exitCodeOf(err) != ExitCapacity || !strings.Contains(err.Error(), "box-a has not answered for 14m") || strings.Contains(err.Error(), "Switch it on") {
+		t.Fatalf("two hosts, one offline: %v", err)
+	}
+}
+
+// `repose host add` beside another host says the placement rule, not
+// that new projects run on the new one (I-1742).
+func TestHostAddBesideAnotherHostSaysTheRule(t *testing.T) {
+	ctx := context.Background()
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	f := newRunFixture(t, fake)
+	e, _, _ := freshEnv(f.env, f.local)
+	if got := newProjectsLine(ctx, e, "box-a", ""); got != "New projects run on box-a." {
+		t.Fatalf("no host yet: %q", got)
+	}
+	fake.AddOwnedHost("box-a")
+	if got := newProjectsLine(ctx, e, "box-a", ""); got != "New projects run on box-a." {
+		t.Fatalf("its only host: %q", got)
+	}
+	fake.AddOwnedHost("box-b")
+	if got := newProjectsLine(ctx, e, "box-b", ""); got != newProjectsSeveral {
+		t.Fatalf("beside box-a: %q", got)
 	}
 }
