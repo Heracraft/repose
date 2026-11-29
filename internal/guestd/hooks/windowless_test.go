@@ -258,4 +258,3 @@ func TestRemoteControlSessionHooksGoToTheRegistry(t *testing.T) {
 		t.Fatalf("session sink = %v", sessions)
 	}
 }
-
