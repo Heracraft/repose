@@ -149,15 +149,34 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 			req.Owner = &u.ID
 		}
 		var token string
+		var hub *hostmgr.HubBootstrap
 		if err := db.InTx(ctx, e.pool, func(tx db.Tx) error {
 			var err error
-			token, _, err = hostmgr.MintJoinTokenIn(ctx, tx, req)
+			var id uuid.UUID
+			token, id, err = hostmgr.MintJoinTokenIn(ctx, tx, req)
+			if err != nil || req.Owner == nil {
+				return err
+			}
+			// A host an account owns reaches the api over the hub, as its
+			// owner's POST /hosts arranges (I-1380): the operator gets
+			// the same bundle, which `repose host add --join-file` takes,
+			// not a bare token it refuses (ENG-35).
+			hub, err = hostmgr.PrepareHub(ctx, tx, id)
 			return err
 		}); err != nil {
 			return err
 		}
 		if _, err := e.audited(ctx, "host_add", name, map[string]any{"reissue": reissue, "owned": req.Owner != nil}); err != nil {
 			return err
+		}
+		if req.Owner != nil {
+			bundle, err := hostmgr.EncodeJoinBundle(hostmgr.JoinBundle{Token: token, WG: hub})
+			if err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(e.Stderr, "join bundle for %s (valid %s, single use; it carries a WireGuard key): save it to a file on the machine and run `repose host add --join-file FILE` there\n", name, hostmgr.JoinTokenValidity)
+			_, _ = fmt.Fprintln(e.Stdout, bundle)
+			return nil
 		}
 		_, _ = fmt.Fprintf(e.Stderr, "join token for %s (valid %s, single use; put it in infra/azure/prod/prod.local.tfvars or /run/repose/join-token):\n", name, hostmgr.JoinTokenValidity)
 		_, _ = fmt.Fprintln(e.Stdout, token) // stdout
@@ -260,12 +279,36 @@ func (e *Env) hosts(ctx context.Context, args []string) error {
 		if _, err := e.pool.Exec(ctx, "update hosts set state = 'lost', draining = true, cert_serial = null, prev_cert_serial = null where id = $1", h.ID); err != nil {
 			return err
 		}
+		if h.OwnerAccountID != nil {
+			// A host an account owns kept its snapshots on its own disk,
+			// which went with it, as removing it marks them (I-1542).
+			if _, err := e.pool.Exec(ctx, `update snapshots set gone_with_host = $2
+				where host_id = $1 and gone_with_host is null and deleted_at is null`, h.ID, h.Name); err != nil {
+				return err
+			}
+		}
 		for _, p := range projects {
 			if _, err := e.pool.Exec(ctx, "update projects set state = 'error', last_error = 'host_lost', host_unreachable = true where id = $1", p.ID); err != nil {
 				return err
 			}
-			if _, err := e.pool.Exec(ctx, "insert into events (id, project_id, ts, ts_second, kind, summary, source) values ($1, $2, now(), extract(epoch from now())::bigint, 'host_moved', $3, 'api')", store.NewID(), p.ID, "the host holding "+p.Slug+" was lost; the platform will restore it from the latest snapshot"); err != nil {
+			// A restore is promised only where a snapshot survives the
+			// host: told for a project with none, the user waited for a
+			// restore and the operator ran one that could not happen
+			// (ENG-122).
+			var kept int
+			if err := e.pool.QueryRow(ctx, "select count(*) from snapshots where project_id = $1 and deleted_at is null and gone_with_host is null", p.ID).Scan(&kept); err != nil {
 				return err
+			}
+			summary := "the host holding " + p.Slug + " was lost; the platform will restore it from the latest snapshot"
+			if kept == 0 {
+				summary = "the host holding " + p.Slug + " was lost, and no snapshot of it survives the host, so its disk is gone"
+			}
+			if _, err := e.pool.Exec(ctx, "insert into events (id, project_id, ts, ts_second, kind, summary, source) values ($1, $2, now(), extract(epoch from now())::bigint, 'host_moved', $3, 'api')", store.NewID(), p.ID, summary); err != nil {
+				return err
+			}
+			if kept == 0 {
+				_, _ = fmt.Fprintf(e.Stdout, "%s (%s): error host_lost; no snapshot survives the host; its disk is gone\n", p.Slug, p.ID)
+				continue
 			}
 			_, _ = fmt.Fprintf(e.Stdout, "%s (%s): error host_lost; restore with: repose-admin projects restore %s --latest --to <host>\n", p.Slug, p.ID, p.ID)
 		}
