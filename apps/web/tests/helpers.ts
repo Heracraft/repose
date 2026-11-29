@@ -284,6 +284,8 @@ export async function setSay(
 		/** What the agent answers a delivered message with, after replyMs (I-1604). */
 		reply?: string;
 		replyMs?: number;
+		/** A dialog on the agent's screen that refuses the message (I-1764). */
+		dialog?: 'trust' | 'mcp';
 	} = {}
 ): Promise<void> {
 	const res = await fetch(`${adminURL()}/say`, {
@@ -294,7 +296,8 @@ export async function setSay(
 			state: opts.state ?? '',
 			replaced: opts.replaced ?? false,
 			reply: opts.reply ?? '',
-			reply_ms: opts.replyMs ?? 0
+			reply_ms: opts.replyMs ?? 0,
+			dialog: opts.dialog ?? ''
 		})
 	});
 	if (!res.ok) throw new Error(`/say: ${res.status} ${await res.text()}`);

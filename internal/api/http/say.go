@@ -83,8 +83,11 @@ func sayErr(err error) error {
 	case errors.As(err, &agentErr):
 		reason := "no_agent"
 		code := "conflict"
-		if agentErr.Several {
+		switch {
+		case agentErr.Several:
 			reason, code = "several_agents", "invalid"
+		case agentErr.Dialog:
+			reason = "at_dialog"
 		}
 		return withDetail(errf(code, "%s", agentErr.Detail), map[string]any{"reason": reason})
 	}

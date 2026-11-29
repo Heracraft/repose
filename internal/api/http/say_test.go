@@ -168,6 +168,22 @@ func TestSayRefusals(t *testing.T) {
 		}
 	})
 
+	// ENG-232, I-1764: the agent's terminal shows a dialog the message's
+	// Enter would answer, so the machine typed nothing; the sender reads
+	// the machine's sentence, which says which dialog and what to do.
+	t.Run("an agent at its dialog", func(t *testing.T) {
+		const sentence = "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it in its terminal, then send the message again"
+		a.h.Fake.SetSayFailure("at_dialog", sentence)
+		t.Cleanup(func() { a.h.Fake.SetSayFailure("", "") })
+		r := a.do(t, a.tok, "POST", path, map[string]any{"text": "hello"})
+		if r.status != 409 || reasonOf(r) != "at_dialog" {
+			t.Fatalf("%d %s", r.status, r.raw)
+		}
+		if msg := errMessage(r); msg != sentence {
+			t.Fatalf("message %q, want the machine's sentence", msg)
+		}
+	})
+
 	t.Run("a stopped machine", func(t *testing.T) {
 		stopProject(t, a)
 		r := a.do(t, a.tok, "POST", path, map[string]any{"text": "hello"})

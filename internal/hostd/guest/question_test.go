@@ -114,6 +114,24 @@ func TestSayToAgentRefusalKeepsItsCode(t *testing.T) {
 	}
 }
 
+// TestSayToAgentRefusalIsTheGuestsSentence (DECISIONS I-1764): the
+// sentence a refusal carries is shown to the sender as it is, so hostd
+// passes guestd's words through without a prefix of its own, and
+// at_dialog (the agent's terminal shows a dialog, ENG-232) keeps its
+// code too.
+func TestSayToAgentRefusalIsTheGuestsSentence(t *testing.T) {
+	for _, code := range []string{"not_found", "invalid_argument", "at_dialog"} {
+		h := newHarness(t, nil)
+		msg := "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it in its terminal, then send the message again"
+		h.gopts.Fail = map[string]*guestdv1.Error{"SayToAgent": {Code: code, Message: msg}}
+		h.create(gid1)
+		res := h.mustFail(cmd(&hostdv1.SayToAgent{GuestId: gid1, SayId: "s", Text: "hi"}), code)
+		if got := res.GetError().GetMessage(); got != msg {
+			t.Fatalf("%s: message %q, want guestd's %q", code, got, msg)
+		}
+	}
+}
+
 // TestAnswerQuestionExtendedRelaysTheDeadline (DECISIONS I-1242): a hold
 // reaches guestd as the same request with status extended and its
 // expires_unix, and a guestd from before it, which answers

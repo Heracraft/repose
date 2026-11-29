@@ -104,3 +104,19 @@ func TestSayWithNoAgentOrNoMachine(t *testing.T) {
 		t.Fatalf("an empty message: %v, want a usage error (exit 2)", err)
 	}
 }
+
+// TestSayToAnAgentAtItsDialog (ENG-232, I-1764): the machine typed
+// nothing because the Enter would have answered the agent's dialog, and
+// the sender reads the machine's sentence as one line, with no code.
+func TestSayToAnAgentAtItsDialog(t *testing.T) {
+	e, p, fake, out := sayTestEnv(t)
+	fake.SetSayDialog("trust")
+	err := SayCmd(context.Background(), e, p.Name, "", "run the tests")
+	want := "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it in its terminal, then send the message again."
+	if err == nil || err.Error() != "C"+want[1:] {
+		t.Fatalf("refusal %v, want %q", err, "C"+want[1:])
+	}
+	if out.buf.Len() != 0 || len(fake.Says()) != 0 {
+		t.Fatalf("stdout %q, %d stored", out.buf.String(), len(fake.Says()))
+	}
+}

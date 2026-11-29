@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1188 entries.
+1189 entries.
 
 ## Scope
 
@@ -979,7 +979,7 @@ pointer, not a summary.
 - **I-1082** `repose fork` is removed: the command, the api route's work and the api's half of hostd's clone — 2026-11-11; L32565
 - **I-1148** A headless `gemini -p` is not the configuration an agent on a machine runs in, and the browser check was reading it as one — 2026-11-11; L32655
 - **I-1150** A test clock read before the fixture exists is a proxy for the database's clock, and it fails in the direction that reads as a bug — 2026-11-11; L32722
-- **I-1144** The owner speaks first: `repose say` types a message into the agent's own terminal, and waits for the agent's prompt to do it (say, 2026-11-11) — amended by I-1162; L32766
+- **I-1144** The owner speaks first: `repose say` types a message into the agent's own terminal, and waits for the agent's prompt to do it (say, 2026-11-11) — amended by I-1162; amended by I-1764; L32766
 - **I-1146** A free-text reply from Google Chat needs a Chat app, not an endpoint, so it is not built (say, 2026-11-11) — L32848
 - **I-1094** `base_updated` notifies nobody; it stays an event — 2026-11-11; L32892
 - **I-1096** A notification carries a way into the dashboard only where the dashboard has an act — 2026-11-11; L32922
@@ -1220,3 +1220,4 @@ pointer, not a summary.
 - **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
+- **I-1764** `repose say` and the dashboard's Messages box read the agent's screen before they type, and refuse in one sentence when it shows a dialog the message's Enter would answer; checkouts are not pre-trusted at boot (ai-say, agent integration batch, 2026-11-29) — L39971

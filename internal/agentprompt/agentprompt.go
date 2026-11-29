@@ -119,6 +119,57 @@ func For(sh Shell, prompt string) string {
 	return assign + Script(sh)
 }
 
+// Dialogs are lines an agent's dialog shows that a typed prompt must not
+// answer, since the Enter that submits a prompt picks the dialog's
+// default instead: Claude Code's folder trust dialog, in the wording of
+// 2.1.283 to 2.1.332 and of earlier releases ("No, exit" is its default,
+// so the Enter quits Claude Code, ENG-232), Codex's (0.157), and Claude
+// Code's dialog for a server in the checkout's .mcp.json (MCPDialog).
+// Matching one only stops the typing; nothing ever presses a key in the
+// dialog (DECISIONS I-486, I-544, I-1764). The CLI's wait for a fresh
+// window and guestd's `repose say` read this one list.
+var Dialogs = []string{
+	"Yes, I trust this folder",
+	"Is this a project you created or one you trust",
+	"Do you trust the files in this folder?",
+	"Trust this folder? Codex",
+	MCPDialog,
+}
+
+// MCPDialog is the line of Claude Code's dialog for a server in the
+// checkout's .mcp.json it has no answer for, shown outside
+// bypassPermissions (2.1.283). Its default leaves the server off, so a
+// typed Enter would answer it (I-556).
+const MCPDialog = "New MCP server found in this project"
+
+// ExitTrustDialog and ExitMCPDialog are Guard's exit codes when the
+// screen shows a folder trust dialog or the .mcp.json one. They follow
+// ExitNotSubmitted and must not collide with it.
+const (
+	ExitTrustDialog = 6
+	ExitMCPDialog   = 7
+)
+
+// Guard is shell that reads the terminal's screen once and exits
+// ExitMCPDialog or ExitTrustDialog when it shows one of Dialogs, and
+// falls through otherwise. It goes in front of For's script, in the same
+// shell, so nothing is typed into a dialog that is on the screen when
+// the typing starts (DECISIONS I-1764). A screen that cannot be read
+// falls through: the submit script's own capture says what it can.
+func Guard(sh Shell) string {
+	var trust strings.Builder
+	for _, d := range Dialogs {
+		if d == MCPDialog {
+			continue
+		}
+		trust.WriteString(" -e " + Quote(d))
+	}
+	return fmt.Sprintf(`repose_gs=$(%[1]s 2>/dev/null) || repose_gs=
+case "$repose_gs" in *%[2]s*) exit %[3]d ;; esac
+printf '%%s\n' "$repose_gs" | grep -qF%[4]s && exit %[5]d
+`, sh.Capture, Quote(MCPDialog), ExitMCPDialog, trust.String(), ExitTrustDialog)
+}
+
 // Quote single-quotes s for a POSIX shell command line, the way the
 // literal `tmux send-keys -l '<prompt>'` needs when the prompt itself may
 // contain spaces or shell metacharacters.

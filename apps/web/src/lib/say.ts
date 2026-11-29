@@ -33,6 +33,8 @@ export function sayRefusal(err: unknown): string | undefined {
 			return 'That agent is no longer running on this machine.';
 		case 'several_agents':
 			return 'The machine runs more than one agent now. Reload the page.';
+		case 'at_dialog':
+			return 'The agent is waiting on a dialog in its terminal, so the message was not typed. Answer it there, then send the message again.';
 		default:
 			return undefined;
 	}

@@ -223,6 +223,7 @@ type Fake struct {
 	sayAgentsSet bool
 	sayState     string
 	sayReplaced  bool
+	sayDialog    string // SetSayDialog: "trust", "mcp" or ""
 	// sayReply is the agent's answer SetSayReply makes up for a
 	// preview, and sayReplyAfter how long the agent takes to give it.
 	sayReply      string

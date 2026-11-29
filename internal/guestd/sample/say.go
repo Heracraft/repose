@@ -31,6 +31,10 @@ const (
 	SayWaiting = "waiting"
 )
 
+// CodeAtDialog is SayToAgent's refusal when the agent's terminal shows a
+// dialog the message's Enter would answer (DECISIONS I-1764).
+const CodeAtDialog = "at_dialog"
+
 // SayTextCap is the longest message that may be typed into an agent's
 // terminal. It is four times an event summary: a message is something a
 // person wrote, and a paragraph does not fit in 1 KB.
@@ -133,11 +137,30 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 	w.mu.Unlock()
 
 	out := SayOutcome{State: SayWaiting, Window: window, Replaced: replaced}
-	if ready && w.deliverSay(ctx, slug, window) {
-		out.State = SayDelivered
+	if ready {
+		switch d := w.deliverSay(ctx, slug, window); {
+		case d.ok:
+			out.State = SayDelivered
+		case d.dialog != 0:
+			// Not remembered: a resent command reads the screen again,
+			// and the user may have answered the dialog by then.
+			return SayOutcome{}, atDialog(window, d.dialog)
+		}
 	}
 	w.rememberSay(r.ID, out)
 	return out, nil
+}
+
+// atDialog is the refusal for a message the submit script did not type
+// because the window's screen showed a dialog (agentprompt.Guard): the
+// Enter would have answered it, and Claude Code's folder trust dialog
+// answers "No, exit" (ENG-232, DECISIONS I-1764).
+func atDialog(window string, exit int) error {
+	what := "whether you trust the folder it started in"
+	if exit == agentprompt.ExitMCPDialog {
+		what = "whether to use an MCP server from the checkout's .mcp.json"
+	}
+	return sysdep.Errf(CodeAtDialog, "%s is asking %s, so your message was not typed. Answer it in its terminal, then send the message again", window, what)
 }
 
 // saySendable reports whether a message may be typed into an agent in
@@ -285,12 +308,21 @@ func (w *Watcher) drainSays(ctx context.Context, slug string) {
 	}
 }
 
+// delivery is what deliverSay did: ok when the message went in; dialog
+// is agentprompt's ExitTrustDialog or ExitMCPDialog when the window
+// showed that dialog, nothing was typed and the message is dropped.
+type delivery struct {
+	ok     bool
+	dialog int
+}
+
 // deliverSay types the message waiting on one window into its terminal
-// and reports whether it went in. On success it emits the agent_prompted
+// and reports whether it went in. The screen is read first
+// (agentprompt.Guard), so a dialog on it is never typed into. On success it emits the agent_prompted
 // event, which records the delivery, its sender and its window, and
 // never the text. A failure is retried at the next refresh, SayTries
 // times, and then dropped with a log line.
-func (w *Watcher) deliverSay(ctx context.Context, slug, window string) bool {
+func (w *Watcher) deliverSay(ctx context.Context, slug, window string) delivery {
 	w.mu.Lock()
 	p := w.pending[window]
 	ws := w.windows[window]
@@ -299,7 +331,7 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string) bool {
 		// at its prompt, and the refresh that follows must not type the
 		// same message a second time.
 		w.mu.Unlock()
-		return false
+		return delivery{}
 	}
 	if w.delivering == nil {
 		w.delivering = map[string]bool{}
@@ -308,7 +340,8 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string) bool {
 	agent, text, sender := ws.agent, p.text, p.sender
 	w.mu.Unlock()
 
-	script := agentprompt.For(agentprompt.TmuxShell(sayTarget(slug, window)), text)
+	sh := agentprompt.TmuxShell(sayTarget(slug, window))
+	script := agentprompt.Guard(sh) + agentprompt.For(sh, text)
 	res, err := w.tmux.client.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"sh", "-c", script},
 		User:      "dev",
@@ -324,14 +357,24 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string) bool {
 		// Replaced while this one was being typed; the newer message
 		// stands and this delivery's outcome is forgotten.
 		w.mu.Unlock()
-		return ok
+		return delivery{ok: ok}
 	}
 	if ok {
 		delete(w.pending, window)
 		w.mu.Unlock()
 		w.log.Info("message delivered", "event", "agent_prompted", "agent", agent, "window", window)
 		w.emit.AgentEvent(agent, window, KindAgentPrompted, sender)
-		return true
+		return delivery{ok: true}
+	}
+	if err == nil && (res.ExitCode == agentprompt.ExitTrustDialog || res.ExitCode == agentprompt.ExitMCPDialog) {
+		// Nothing was typed. The message is dropped, not retried: the
+		// dialog waits for the user, and a message typed after they
+		// answer it would land in a session they have moved on in.
+		delete(w.pending, window)
+		w.mu.Unlock()
+		w.log.Warn("message not delivered", "event", "agent_prompted", "agent", agent, "window", window,
+			"reason", CodeAtDialog, "dropped", true)
+		return delivery{dialog: res.ExitCode}
 	}
 	// A failure is retried at the next refresh, SayTries times, unless
 	// the agent took the text and did not submit it (I-752's exit 5):
@@ -355,7 +398,7 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string) bool {
 	}
 	level("message not delivered", "event", "agent_prompted", "agent", agent, "window", window,
 		"reason", reason, "tries", tries, "dropped", give)
-	return false
+	return delivery{}
 }
 
 // sayTarget is the tmux target of one agent window, named exactly so a

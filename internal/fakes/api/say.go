@@ -46,6 +46,17 @@ func (f *Fake) SetSayState(state string, replaced bool) {
 	f.sayState, f.sayReplaced = state, replaced
 }
 
+// SetSayDialog makes every window the fake picks show a dialog: "trust"
+// (Claude Code's folder trust), "mcp" (its .mcp.json dialog), or "" for
+// none. A message is then refused the way guestd refuses one whose
+// Enter would answer the dialog (DECISIONS I-1764): 409 at_dialog, with
+// the machine's sentence, and nothing stored.
+func (f *Fake) SetSayDialog(dialog string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sayDialog = dialog
+}
+
 // Says are the messages the fake took, oldest first.
 func (f *Fake) Says() []Say {
 	f.mu.Lock()
@@ -98,6 +109,15 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 			withDetail(map[string]any{"reason": "several_agents"})
 	case window == "":
 		window = windows[0]
+	}
+	if f.sayDialog != "" {
+		// internal/guestd/sample/say.go atDialog's words.
+		what := "whether you trust the folder it started in"
+		if f.sayDialog == "mcp" {
+			what = "whether to use an MCP server from the checkout's .mcp.json"
+		}
+		return errf("conflict", "%s is asking %s, so your message was not typed. Answer it in its terminal, then send the message again", window, what).
+			withDetail(map[string]any{"reason": "at_dialog"})
 	}
 
 	state := f.sayState
