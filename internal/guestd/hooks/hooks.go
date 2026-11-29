@@ -92,6 +92,9 @@ type Payload struct {
 // empty for the rest.
 type AgentHook struct {
 	Agent, Kind, Summary, Proc, SessionID, Inbox string
+	// InWindow is set for a claude under a tmux window's own claude: a
+	// session Remote Control's server spawned (DECISIONS I-1772).
+	InWindow bool
 }
 
 // AgentSink takes a hook from an agent with no terminal.
@@ -129,6 +132,15 @@ type Server struct {
 	secretRelay func() bool
 	// linkSink takes a notify with a link (I-931).
 	linkSink LinkSink
+	// agentLookup names the registry's agent for a "pid:starttime", ""
+	// for none (ENG-258).
+	agentLookup func(proc string) string
+	// windowProc is a tmux window's agent process ("pid:starttime"), ""
+	// before the watcher found it (ENG-259).
+	windowProc func(window string) string
+	// sessionSink keeps a window's conversation id with the agent
+	// process it came from (ENG-259).
+	sessionSink func(window, proc, sessionID string)
 	// procRoot is where the caller's process tree is read, /proc on a
 	// guest.
 	procRoot string
@@ -142,6 +154,15 @@ type Server struct {
 
 // SetAgentSink routes the hooks of agents with no terminal to f.
 func (s *Server) SetAgentSink(f AgentSink) { s.agentSink = f }
+
+// SetWindowProc gives the hook path each tmux window's agent process, so
+// a hook from a second agent process under it (a Remote Control session)
+// goes to the registry (ENG-259).
+func (s *Server) SetWindowProc(f func(window string) string) { s.windowProc = f }
+
+// SetSessionSink receives a window's conversation id from its hooks, with
+// the agent process the hook came from (ENG-259).
+func (s *Server) SetSessionSink(f func(window, proc, sessionID string)) { s.sessionSink = f }
 
 // NewServer builds the hook server. gid owns the socket's group, so the dev
 // user can write to it and nothing else can.
@@ -271,10 +292,32 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		if p.Window = s.windowOfCaller(r); p.Window == "" {
 			pid, _ := r.Context().Value(peerKey{}).(int)
 			if proc := agentOrAncestor(s.procRoot, pid, p.Agent); proc != "" {
-				s.handleWindowless(w, p, proc)
+				s.handleWindowless(w, r, p, proc)
 				return
 			}
 		}
+	}
+	if p.Agent == "claude" && s.agentSink != nil && s.windowProc != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
+		// A second claude process under a window's claude: a session
+		// Remote Control's server spawned, which inherits the server's
+		// TMUX_PANE (ENG-259). It is its own agent, so it goes to the
+		// registry under its own process, and the window keeps the
+		// server's state. Claude only: Gemini CLI relaunches itself as
+		// a child node and Codex runs its turns in an app-server, so a
+		// second process of theirs is the same agent.
+		pid, _ := r.Context().Value(peerKey{}).(int)
+		if proc := agentProc(s.procRoot, pid, p.Agent); proc != "" {
+			if wp := s.windowProc(p.Window); wp != "" && wp != proc {
+				s.handleWindowlessIn(w, r, p, proc, true)
+				return
+			}
+		}
+	}
+	if p.SessionID != "" && s.sessionSink != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
+		// The window's conversation id, kept by guestd for the restart
+		// reopen (ENG-259); herdr resumes its own agents.
+		pid, _ := r.Context().Value(peerKey{}).(int)
+		s.sessionSink(p.Window, agentProc(s.procRoot, pid, p.Agent), p.SessionID)
 	}
 	if p.Kind == KindSessionStart || p.Kind == KindSessionEnd {
 		// A window's agent is its window; a session hook changes nothing.
@@ -324,8 +367,14 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, p Payload)
 // closes the questions asked from its process, and the hook goes to the
 // agent sink. The prompt's text is dropped unread, as handlePrompt drops
 // it.
-func (s *Server) handleWindowless(w http.ResponseWriter, p Payload, proc string) {
-	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox}
+func (s *Server) handleWindowless(w http.ResponseWriter, r *http.Request, p Payload, proc string) {
+	s.handleWindowlessIn(w, r, p, proc, false)
+}
+
+// handleWindowlessIn is handleWindowless; inWindow marks a session under
+// a window's own agent (I-1772).
+func (s *Server) handleWindowlessIn(w http.ResponseWriter, _ *http.Request, p Payload, proc string, inWindow bool) {
+	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox, InWindow: inWindow}
 	closed := 0
 	switch p.Kind {
 	case KindPrompt:

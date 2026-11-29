@@ -260,6 +260,9 @@ message Question {
   // The `--link URL --label TEXT` of the ask (DECISIONS I-931).
   string link_url = 10;
   string link_label = 11;
+  // The asking agent's id, as AgentProc.agent_id (DECISIONS I-1768); empty
+  // for an ask from no agent process and from older guests.
+  string agent_id = 12;
 }
 
 // TriggerRun is a run's state as the runner changes it (DECISIONS

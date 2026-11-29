@@ -131,6 +131,13 @@ type hookRecord struct {
 	// then on its state comes from hooks (I-694). An older extension, or
 	// an agent that reports turn ends only, stays running.
 	Prompted bool `json:"prompted,omitempty"`
+	// Session is the agent's own conversation id from the window's
+	// hooks, and SessionProc the agent process ("pid:starttime") that
+	// sent it, so a window of the same name with another agent never
+	// resumes it (ENG-259). The restart reopen reads them through
+	// sessionsFile instead of tmux's pane option.
+	Session     string `json:"session,omitempty"`
+	SessionProc string `json:"session_proc,omitempty"`
 }
 
 type windowState struct {
@@ -224,6 +231,10 @@ type Watcher struct {
 	// runs (SetRunWindows, I-1356). nil means none, which is what a
 	// guestd without a runner has.
 	runWindows func() map[string]bool
+	// sessionsBody is what sessionsFile last got, so a refresh writes it
+	// only when it changes; sessionsWritten is whether it was written.
+	sessionsBody    string
+	sessionsWritten bool
 }
 
 // NewWatcher builds a watcher. now may be nil for time.Now.
@@ -650,7 +661,11 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 	}
 	w.herdrKeys = herdrKeys
 	w.herdrDropped = herdrDropped
+	sessions, writeSessions := w.sessionsLocked()
 	w.mu.Unlock()
+	if writeSessions {
+		w.writeSessions(sessions)
+	}
 
 	slug := w.slugs.Slug()
 	for _, e := range states {
@@ -844,8 +859,9 @@ func (w *Watcher) RecordHook(window, kind string, at time.Time) {
 	if window == "" {
 		return
 	}
-	prompted := w.hooks[window].Prompted || kind == KindPrompt || kind == KindResume
-	w.hooks[window] = hookRecord{Kind: kind, At: at, Prompted: prompted}
+	old := w.hooks[window]
+	prompted := old.Prompted || kind == KindPrompt || kind == KindResume
+	w.hooks[window] = hookRecord{Kind: kind, At: at, Prompted: prompted, Session: old.Session, SessionProc: old.SessionProc}
 	w.saveHooks()
 	if ws, ok := w.windows[window]; ok && kind != KindNeedsInput {
 		if st := hookState(kind); ws.state != st {
