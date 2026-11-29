@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	MAC_DESIGN2_LIVE,
 	REST,
 	RESTART,
 	SNAPSHOT,
@@ -41,6 +42,7 @@ describe('mac-figures', () => {
 			expect(ticks(c).at(-1)).toBe(c.max);
 		}
 		expect(REST.wake.n).toBeGreaterThanOrEqual(1);
+		expect(REST.pauseWake.n).toBeGreaterThanOrEqual(1);
 	});
 
 	it('the claims in the titles hold for the figures', () => {
@@ -57,9 +59,16 @@ describe('mac-figures', () => {
 		}
 		// A stopped one starts ahead of the nested layout's fastest run.
 		expect(START.rows[1].own.hi).toBeLessThan(START.rows[1].nested.lo);
-		// The new-sandbox slow run is said on the page.
-		expect(START.note).toContain(seconds({ ...START.rows[0].own, lo: START.rows[0].own.hi }));
-		// "when there is room": the refusals travel with the restart figure.
-		expect(RESTART.note).toMatch(/refused/);
+		// "Restart and keep memory": the shipped restart kept every machine's
+		// memory (12 of 12), and the note says which restarts do not.
+		expect(RESTART.rows[0].ownSays).toBe('memory kept');
+		expect(RESTART.note).toMatch(/Apple menu/);
+		expect(RESTART.note).not.toMatch(/refused/);
+		// A wake from a rest on disk takes longer than one from a pause.
+		expect(REST.pauseWake.hi).toBeLessThan(REST.wake.lo);
+	});
+
+	it('is on the page: design 2 shipped', () => {
+		expect(MAC_DESIGN2_LIVE).toBe(true);
 	});
 });
