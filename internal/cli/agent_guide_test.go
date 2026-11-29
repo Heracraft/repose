@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -14,8 +13,8 @@ import (
 
 // The machine guide agents in the guest read (DECISIONS I-243) is
 // images/guest/agent-guide.md, the Ubuntu base's (I-1492), which
-// images/guest/scripts/configure.sh renders into /etc/claude-code/CLAUDE.md
-// and the other agents' instruction files. These tests keep it in step
+// images/guest/scripts/configure.sh renders into /etc/repose/AGENTS.md,
+// the file every agent's instructions name (I-1758). These tests keep it in step
 // with the user docs and the guest: every section of the machine, agents
 // and limits pages is summarised by a guide line (or listed below with why
 // not), every reference names a real page and heading, and every command
@@ -26,10 +25,6 @@ const (
 	guidePath         = "../../images/guest/agent-guide.md"
 	guideCommandsPath = "testdata/agent-guide.commands"
 	docsDir           = "../../apps/web/src/content/docs"
-	// guideCopyPath is PR 2's guide at f99e9726 (ws/nonix-guest-image),
-	// read only while images/guest is not on this branch; delete it once
-	// it is.
-	guideCopyPath = "testdata/agent-guide.md"
 	// imageDir holds what the guest is built from; a guestCommands source
 	// under it is checked only when it is here.
 	imageDir = "../../images/guest"
@@ -134,10 +129,6 @@ var (
 func readGuide(t *testing.T) []guideLine {
 	t.Helper()
 	b, err := os.ReadFile(guidePath)
-	if errors.Is(err, os.ErrNotExist) {
-		t.Logf("%s is not on this branch; reading the copy in %s", guidePath, guideCopyPath)
-		b, err = os.ReadFile(guideCopyPath)
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,5 +347,43 @@ func TestAgentGuideCommandsExist(t *testing.T) {
 	got, err := os.ReadFile(guideCommandsPath)
 	if err != nil || string(got) != want {
 		t.Errorf("%s is stale; run go test ./internal/cli -run AgentGuide -update-agent-guide", guideCommandsPath)
+	}
+}
+
+// TestAgentGuideReachesEveryAgent checks that configure.sh renders the
+// guide once, as /etc/repose/AGENTS.md, and that every agent's
+// instructions name that file or a link to it (I-1758): no agent reads a
+// copy that can fall out of step.
+func TestAgentGuideReachesEveryAgent(t *testing.T) {
+	read := func(p string) string {
+		b, err := os.ReadFile(filepath.Join(imageDir, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	conf := read("scripts/configure.sh")
+	pi := read("rootfs/etc/repose/pi-extension.js")
+	const guide = "/etc/repose/AGENTS.md"
+	for _, c := range []struct{ what, in, want string }{
+		{"the guide rendered to " + guide, conf, `"s/@playwrightVersion@/$pwv/g" > ` + guide + "\n"},
+		{"Claude Code's managed memory a link to it", conf, "ln -sfn " + guide + " /etc/claude-code/CLAUDE.md\n"},
+		{"agent-guide.md a link to it for one release", conf, "ln -sfn AGENTS.md /etc/repose/agent-guide.md\n"},
+		{"Codex developer_instructions rendered from it", conf, "printf 'developer_instructions = '; jq -Rs . " + guide + "\n"},
+		{"opencode instructions naming it", conf, `instructions: [ "` + guide + `" ]`},
+		{"the Gemini extension's context file AGENTS.md", conf, `contextFileName: "AGENTS.md"`},
+		{"the Gemini extension's AGENTS.md a link to it", conf, "ln -sfn " + guide + " /etc/repose/gemini-extension/AGENTS.md\n"},
+		{"the pi extension reading it", pi, `readFileSync("` + guide + `"`},
+	} {
+		if !strings.Contains(c.in, c.want) {
+			t.Errorf("%s: no %q", c.what, c.want)
+		}
+	}
+	// A copy is a second file to keep in step: every name but AGENTS.md
+	// is a link, and nothing writes into one.
+	for _, re := range []string{`\bcp [^\n]*(AGENTS|CLAUDE|GEMINI|agent-guide)\.md`, `> */etc/(claude-code/CLAUDE|repose/agent-guide|repose/gemini-extension/[A-Z]+)\.md`, `GEMINI\.md`} {
+		if m := regexp.MustCompile(re).FindString(conf); m != "" {
+			t.Errorf("configure.sh writes a copy of the guide: %q", m)
+		}
 	}
 }

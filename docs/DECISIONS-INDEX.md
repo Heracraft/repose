@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1191 entries.
+1192 entries.
 
 ## Scope
 
@@ -325,7 +325,7 @@ pointer, not a summary.
 - **I-239** A known cryptocurrency miner stops its guest automatically; three stops in 24 hours hold the project until an operator clears it; the pool ports are blocked; full CPU with nobody there for six hours is an alert — 2026-09-24; L5784
 - **I-240** New outbound flows are rate-limited per guest, far above what development does; flows over the limit are dropped and counted, open ones are never cut — 2026-09-24; L5865
 - **I-242** A feature without user docs is not done, and a test says so — 2026-09-24; L5908
-- **I-243** Every agent in the guest is told what the machine offers, from one source, without a word written into the user's files — 2026-09-24; L5946
+- **I-243** Every agent in the guest is told what the machine offers, from one source, without a word written into the user's files — 2026-09-24; amended by I-1758; L5946
 - **I-247** The laptop's ssh-agent is never forwarded; GitHub pushes go over HTTPS with the carried gh login — 2026-09-24; L5990
 - **I-248** `repose run` with nothing new on the laptop attaches without syncing instead of refusing a guest that changed — 2026-09-24; amended by I-573; amended by I-618; amended by I-753; L6029
 - **I-249** The command-not-found hint is the plain bash line plus two aligned commands — 2026-09-24; L6061
@@ -1223,3 +1223,4 @@ pointer, not a summary.
 - **I-1768** A `repose-ask` from an agent outside every terminal is recorded under the process that agent's hooks name, so a prompt typed in Claude Desktop closes the question, and questions carry the asking agent's `agent_id` on the wire (agent-int ai-registry, stage 2 item 5 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39971
 - **I-1770** A hold taken on the dashboard reaches the machine through the question's row: the http process marks it, and the questions worker in the process that holds the host streams sends the new deadline (agent-int ai-registry, 2026-11-29) — L39979
 - **I-1772** A session Remote Control's server spawns is its own agent in the registry, and the restart reopen takes each window's conversation id from guestd's record of the window's hooks rather than from the tmux pane option (agent-int ai-registry, stage 2 item 8 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39986
+- **I-1758** On the Ubuntu base the machine guide is one file, `/etc/repose/AGENTS.md`, and every agent's instructions name it or a link to it (ai-guide, agent integration batch, 2026-11-29) — L39993

@@ -27,7 +27,7 @@ module.exports = function (pi) {
   pi.on("agent_end", (event) => { report("completed", lastText(event && event.messages) || "pi finished"); });
   pi.on("before_agent_start", (event) => {
     let text;
-    try { text = fs.readFileSync("/etc/repose/agent-guide.md", "utf8"); } catch { return; }
+    try { text = fs.readFileSync("/etc/repose/AGENTS.md", "utf8"); } catch { return; }
     const sections = event.systemPromptOptions && event.systemPromptOptions.sections;
     if (sections) { sections.repose_machine = text; return; }
     return { systemPrompt: event.systemPrompt + "\n\n" + text };
