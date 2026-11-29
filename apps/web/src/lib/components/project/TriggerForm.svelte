@@ -61,7 +61,7 @@
 
 	const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 	const TARGET_RE = /^:?([0-9]{1,5})(\/[^\s?#]*)?$/;
-	const AGENTS = ['claude', 'codex', 'opencode', 'gemini', 'pi'];
+	const AGENTS = ['claude', 'codex', 'opencode', 'gemini', 'agy', 'pi'];
 	// The form opens on what the trigger is now and is its own state
 	// after that: the list behind it polls every ten seconds, and a
 	// field that re-read the row would throw away what is being typed.

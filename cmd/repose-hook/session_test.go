@@ -9,6 +9,7 @@ func TestSessionIDOf(t *testing.T) {
 		{"claude", `{"hook_event_name":"Stop","session_id":"0199aa11-2222-7333-8444-555566667777"}`, "0199aa11-2222-7333-8444-555566667777"},
 		{"codex", `{"type":"agent-turn-complete","thread-id":"0199b0c1-aaaa-7bbb-8ccc-dddddddddddd"}`, "0199b0c1-aaaa-7bbb-8ccc-dddddddddddd"},
 		{"codex", `{"type":"agent-turn-complete"}`, ""},
+		{"agy", `{"hookEventName":"Stop","conversationId":"02f59dbc-cb88-49ef-be19-6a549d3ad616"}`, "02f59dbc-cb88-49ef-be19-6a549d3ad616"},
 		{"claude", `{"session_id":"x; rm -rf ~"}`, ""},
 		{"opencode", `{"session_id":"abc"}`, ""},
 		{"claude", `not json`, ""},

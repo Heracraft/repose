@@ -73,7 +73,7 @@ body=""
 exited_body=""
 while IFS="$us" read -r name command state cwd sid; do
   base=${name##*/}
-  [[ $base =~ ^(claude|codex|opencode|gemini|pi)(-[0-9]+)?$ ]] || continue
+  [[ $base =~ ^(claude|codex|opencode|gemini|agy|pi)(-[0-9]+)?$ ]] || continue
   agent=${base%-[0-9]*}
   if [ -n "${sessions[$name]:-}" ]; then
     sid=${sessions[$name]}

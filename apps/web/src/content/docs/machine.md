@@ -34,7 +34,7 @@ and shows what it uses instead.
 
 ## What's installed
 
-- **Agents:** [Claude Code, Codex CLI, opencode, Gemini CLI and pi](/docs/agents).
+- **Agents:** [Claude Code, Codex CLI, opencode, Gemini CLI, Antigravity CLI and pi](/docs/agents).
 - **Languages:** Node.js 24 with npm, pnpm and yarn (through corepack), Python 3.12 with uv, Go, and rustup, which comes with no toolchain: run `rustup default stable` once.
 - **Build tools:** gcc, g++, make, cmake and pkg-config, so cgo, node-gyp, Python extensions and Rust crates like `openssl-sys` build. pkg-config finds OpenSSL, zlib, SQLite, libffi, libyaml, libpq, libxml2, libxslt and the MySQL client, with `pg_config` and `mysql_config` on `PATH`, so native gems like `pg`, `mysql2` and `nokogiri` build too.
 - **Containers:** Docker with `docker compose`; neither needs `sudo`. Images, containers and volumes stay through a [base update](#base-updates).

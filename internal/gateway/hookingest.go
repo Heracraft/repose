@@ -28,7 +28,7 @@ const (
 // written by the api and never come from a guest.
 var (
 	hookKinds  = map[string]bool{"completed": true, "needs_input": true, "error": true, "agent_message": true, "agent_done": true}
-	hookAgents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "pi": true, "shell": true}
+	hookAgents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "agy": true, "pi": true, "shell": true}
 )
 
 // HookIngest is the HTTPS forwarder guests reach over WireGuard when guestd

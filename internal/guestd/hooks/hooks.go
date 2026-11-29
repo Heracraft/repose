@@ -72,7 +72,7 @@ var kinds = map[string]bool{"completed": true, "needs_input": true, "error": tru
 
 // agents that may report. A wrapper for an agent not in this list is a
 // packaging mistake, and saying so is more useful than accepting it.
-var agents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "pi": true}
+var agents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "agy": true, "pi": true}
 
 // Payload is what a wrapper POSTs. session_id and inbox are what
 // repose-hook read from the agent's own payload and environment

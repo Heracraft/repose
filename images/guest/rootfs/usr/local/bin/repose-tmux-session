@@ -143,6 +143,7 @@ if [ -n "$created" ]; then
         opencode) cmd="opencode --continue" ;;
         pi) cmd="pi --continue" ;;
         gemini) cmd="gemini --resume latest" ;;
+        agy) if [ -n "$sid" ]; then cmd="agy --conversation $sid"; else cmd="agy --continue"; fi ;;
         *) continue ;;
       esac
       if [ -n "$exited" ]; then

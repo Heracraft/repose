@@ -42,6 +42,8 @@ func Map(agent string, payload []byte) (Payload, error) {
 		return mapOpencode(agent, payload)
 	case "gemini":
 		return mapGemini(payload)
+	case "agy":
+		return mapAgy(payload)
 	case "pi":
 		// The platform's pi extension posts the socket's own shape
 		// (asNative above); nothing else is an event.
@@ -238,6 +240,97 @@ func mapGemini(payload []byte) (Payload, error) {
 	default:
 		return Payload{}, ErrNoEvent
 	}
+}
+
+// agyHook is the part of an Antigravity CLI hook payload repose reads
+// (agy 1.5.20, from the platform plugin's hooks.json, DECISIONS I-1762;
+// testdata/agy). lastUserInput, the prompt, is not decoded.
+type agyHook struct {
+	HookEventName  string `json:"hookEventName"`
+	InvocationNum  *int   `json:"invocationNum"`
+	FullyIdle      *bool  `json:"fullyIdle"`
+	TranscriptPath string `json:"transcriptPath"`
+}
+
+// mapAgy: agy fires PreInvocation before every model call of a turn,
+// numbered from 0 within the turn, so only the first is the user's
+// prompt. Stop ends the execution loop; with fullyIdle false a
+// background task is still running and the turn is not over.
+func mapAgy(payload []byte) (Payload, error) {
+	var h agyHook
+	if err := json.Unmarshal(payload, &h); err != nil {
+		return Payload{}, fmt.Errorf("hooks: parse agy payload: %w", err)
+	}
+	switch h.HookEventName {
+	case "PreInvocation":
+		if h.InvocationNum == nil || *h.InvocationNum != 0 {
+			return Payload{}, ErrNoEvent
+		}
+		return Payload{Agent: "agy", Kind: KindPrompt}, nil
+	case "Stop":
+		if h.FullyIdle == nil || !*h.FullyIdle {
+			return Payload{}, ErrNoEvent
+		}
+		summary := lastAgyResponse(h.TranscriptPath)
+		if summary == "" {
+			summary = "agy finished"
+		}
+		return Payload{Agent: "agy", Kind: "completed", Summary: summary}, nil
+	default:
+		return Payload{}, ErrNoEvent
+	}
+}
+
+// AgyTranscriptTail is how much of an agy transcript is read for the last
+// answer: each line is one whole step, so it is larger than Claude's.
+const AgyTranscriptTail = 16 << 10
+
+// lastAgyResponse is the content of the last PLANNER_RESPONSE step with
+// text in an agy transcript_full.jsonl tail, clipped; "" when there is
+// none or the file cannot be read.
+func lastAgyResponse(path string) string {
+	if path == "" {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close() //nolint:errcheck // read-only
+	fi, err := f.Stat()
+	if err != nil {
+		return ""
+	}
+	offset := int64(0)
+	if fi.Size() > AgyTranscriptTail {
+		offset = fi.Size() - AgyTranscriptTail
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return ""
+	}
+	buf, err := io.ReadAll(f)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(string(buf), "\n")
+	if offset > 0 && len(lines) > 0 {
+		lines = lines[1:]
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if !strings.Contains(line, `"PLANNER_RESPONSE"`) {
+			continue
+		}
+		var step struct {
+			Type    string `json:"type"`
+			Content string `json:"content"`
+		}
+		if json.Unmarshal([]byte(line), &step) != nil || step.Type != "PLANNER_RESPONSE" || strings.TrimSpace(step.Content) == "" {
+			continue
+		}
+		return clip(step.Content)
+	}
+	return ""
 }
 
 // opencodeHook is opencode's event payload.

@@ -1,0 +1,14 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/7ff1befa-d56b-4b6b-8709-475a8aac9a57",
+  "conversationId": "7ff1befa-d56b-4b6b-8709-475a8aac9a57",
+  "cwd": "/home/dev/proj",
+  "hookEventName": "PreInvocation",
+  "initialNumSteps": 3,
+  "invocationNum": 1,
+  "lastUserInput": "run it",
+  "modelName": "gemini-3.1-pro-low",
+  "transcriptPath": "/home/dev/.gemini/antigravity-cli/brain/7ff1befa-d56b-4b6b-8709-475a8aac9a57/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/home/dev/proj"
+  ]
+}

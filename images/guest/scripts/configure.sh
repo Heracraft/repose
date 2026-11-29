@@ -88,6 +88,13 @@ jq -n '{ name: "repose", version: "1.0.0", description: "The machine guide and t
 ln -sfn /etc/repose/AGENTS.md /etc/repose/antigravity-plugin/rules/AGENTS.md
 jq '{ mcpServers: (.mcpServers | map_values({command, args})) }' /etc/repose/mcp.json \
   > /etc/repose/antigravity-plugin/mcp_config.json
+# agy's turns (I-1762): the first PreInvocation of a turn is the prompt,
+# Stop its end. agy reads a PreInvocation's stdout only for steps to
+# inject, and repose-hook prints nothing.
+jq -n '{ repose: {
+  PreInvocation: [ { type: "command", command: "repose-hook --agent agy" } ],
+  Stop: [ { type: "command", command: "repose-hook --agent agy" } ] } }' \
+  > /etc/repose/antigravity-plugin/hooks.json
 chmod 0644 /etc/repose/antigravity-plugin/*.json
 
 # --- environment, shell and sshd.

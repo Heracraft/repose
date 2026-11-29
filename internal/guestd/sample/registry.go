@@ -191,9 +191,9 @@ func (w *Watcher) saveAgents() {
 	}
 }
 
-// agentNames are the five agents a hook may name (the hook socket checks
+// agentNames are the six agents a hook may name (the hook socket checks
 // it first; this is the registry's own guard for the file it reads).
-var agentNames = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "pi": true}
+var agentNames = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "agy": true, "pi": true}
 
 // recordState is the state a registry record's last hook leaves.
 func recordState(kind string) string {
