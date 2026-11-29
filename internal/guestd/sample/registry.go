@@ -75,9 +75,6 @@ type AgentHook struct {
 	// environment (CLAUDE_CODE_MESSAGING_SOCKET), or "". Kept for `say`
 	// (proposal item 7); never sent off the guest.
 	Inbox string
-	// AppCLI is the hook socket's (hooks.AgentHook): a prompt counts as
-	// having typed (I-1272) only from an app's own CLI (DECISIONS I-1774).
-	AppCLI bool
 	// InWindow is the hook socket's: a claude under a window's own
 	// claude, a Remote Control session (DECISIONS I-1772). Its record is
 	// kept although its process sits in the window's pane.
@@ -246,11 +243,6 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 		r.Inbox = h.Inbox
 	}
 	r.Kind, r.At = h.Kind, at
-	if h.Kind == KindPrompt && h.AppCLI && !w.takeDeliveredLocked(h.Proc, at) && at.Unix() > w.lastInput {
-		// A prompt typed in Claude Desktop is the owner at the machine,
-		// as typing in tmux is (DECISIONS I-1774).
-		w.lastInput = at.Unix()
-	}
 	if st := recordState(h.Kind); st != r.state {
 		r.state, r.stateSince = st, at
 	}

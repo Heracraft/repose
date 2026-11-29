@@ -235,9 +235,6 @@ type Watcher struct {
 	// only when it changes; sessionsWritten is whether it was written.
 	sessionsBody    string
 	sessionsWritten bool
-	// delivered is the registry processes repose last delivered an
-	// inbox message to, and when (delivered.go, DECISIONS I-1774).
-	delivered map[string]time.Time
 }
 
 // NewWatcher builds a watcher. now may be nil for time.Now.

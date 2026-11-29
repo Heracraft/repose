@@ -80,7 +80,7 @@ A notification goes to every channel you have on.
 
 A question and a permission prompt always go out at once, wherever you are: an agent is stopped until you answer. An agent's report (**is done**, a message, an error) waits 2 minutes while you're at the machine, then goes anyway.
 
-Being at the machine means somebody typed in the machine's tmux, or sent a prompt in a [Claude Desktop](/docs/ssh-and-editors#claude-desktop) session on it (from the machine's next [base update](/docs/machine#base-updates)), in the last 5 minutes. A message `repose say` delivers doesn't count. A session you left open doesn't count: a laptop that stays connected overnight isn't you.
+Being at the machine means somebody typed in the machine's tmux in the last 5 minutes. A session you left open doesn't count: a laptop that stays connected overnight isn't you.
 
 ```
 repose notify set --hold off
