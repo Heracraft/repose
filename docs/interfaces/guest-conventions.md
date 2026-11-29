@@ -82,7 +82,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
 | `/etc/opencode/opencode.json` | `instructions` naming the guide, and no MCP servers: opencode 2 reads this file above the user's, so the platform servers go in `~/.config/opencode/opencode.json` through `repose-mcp sync`, where the user's `disabled: true` on an entry turns it off (I-553, I-1050; a base before I-1050 wrote `mcp.NAME` here, which opencode 2 ignores) |
 | `/etc/gemini-cli/system-defaults.json` | Gemini CLI's system defaults: `mcpServers` with the platform servers (`command` and `args` only) and `security.folderTrust.enabled: false`, since Gemini disables every MCP server in a folder it was not told to trust (I-553). A copied file, root 0644, in a root 0755 directory: Gemini skips a system file whose resolved directory is not root-owned or is group-writable, which a store symlink is |
 | `/etc/repose/pi-extension.js` | pi's machine guide extension (I-243), which also calls `pi.registerMcpServer` for each server in `/etc/repose/mcp.json` and, once present, `~/.repose/mcp/agents/pi.json`, each call guarded on its own (I-554) |
-| `/etc/repose/agent-guide.md` | the machine guide agents read, rendered from `nix/guest/base/agent-guide.md` (DECISIONS I-243); the same text is `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory), `developer_instructions` in `/etc/codex/config.toml` (whose top-level keys before it are `approval_policy = "never"`, `sandbox_mode = "danger-full-access"` and `check_for_update_on_startup = false`, I-546; a key in `~/.codex/config.toml` wins), the file named by `instructions` in `/etc/opencode/opencode.json`, and `GEMINI.md` in `/etc/repose/gemini-extension/`; `/etc/repose/pi-extension.js` reads it at each pi run |
+| `/etc/repose/AGENTS.md` | the Ubuntu base's machine guide, every agent's instructions naming it or a link to it (DECISIONS I-1758; "What differs from the NixOS guest" below) |
+| `/etc/repose/agent-guide.md` | on a NixOS guest, the machine guide agents read, rendered from `nix/guest/base/agent-guide.md` (DECISIONS I-243); on the Ubuntu base a link to `AGENTS.md`, kept for one release (I-1758); the same text is `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory), `developer_instructions` in `/etc/codex/config.toml` (whose top-level keys before it are `approval_policy = "never"`, `sandbox_mode = "danger-full-access"` and `check_for_update_on_startup = false`, I-546; a key in `~/.codex/config.toml` wins), the file named by `instructions` in `/etc/opencode/opencode.json`, and `GEMINI.md` in `/etc/repose/gemini-extension/`; `/etc/repose/pi-extension.js` reads it at each pi run |
 | `/etc/repose/agents.json` | `{<agent>: {binary, version, hook}}` for every shipped agent, for `repose status --verbose` |
 | `/etc/profile.d/repose.sh` | sources `/etc/repose/env`, then the named secrets through `/etc/repose/bash-env.sh` (or `/run/repose/secrets.env` when no `secrets.refresh` exists yet), exports `DISPLAY=:99` while the X display `:99` is up (the agents' browser or the desktop viewer runs), prepends the user bin dirs to `PATH` |
 | `/etc/ssh/principals/dev` | the accepted certificate principals (the project id), written by guestd `SetPrincipals` |
@@ -1624,5 +1625,13 @@ it. `fstrim.timer` (daily) and `repose-trim-on-stop.service` trim
   `repose-paths.service`, no home-manager, no `repose-store-gc`; a
   flake's dev shell is not loaded (`.envrc` is). A missing command names
   its apt package (Ubuntu's command-not-found).
-- `/etc/repose/agent-guide.md` (and `/etc/claude-code/CLAUDE.md`) is
-  rendered from `images/guest/agent-guide.md`.
+- The machine guide is `/etc/repose/AGENTS.md`, rendered from
+  `images/guest/agent-guide.md` (DECISIONS I-1758). Every other name is a
+  link to it: `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory,
+  which has no AGENTS.md form), `/etc/repose/gemini-extension/AGENTS.md`
+  (the extension's `contextFileName` is `AGENTS.md`; there is no
+  `GEMINI.md`), and `/etc/repose/agent-guide.md` (for one release, for what
+  still names it). `/etc/opencode/opencode.json` `instructions` and
+  `/etc/repose/pi-extension.js` read `/etc/repose/AGENTS.md`; Codex's
+  `developer_instructions` is rendered from it, since that layer takes a
+  string.

@@ -34,18 +34,22 @@ while IFS= read -r line || [ -n "$line" ]; do
   printf '%s\n' "$line"
 done < /usr/local/share/repose/agent-guide.md \
   | sed -E 's/[[:space:]]*<!--([^-]|-[^-])*-->//g; s/[[:space:]]+$//' \
-  | sed '/./,$!d' | sed "s/@playwrightVersion@/$pwv/g" > /etc/repose/agent-guide.md
+  | sed '/./,$!d' | sed "s/@playwrightVersion@/$pwv/g" > /etc/repose/AGENTS.md
+# AGENTS.md is the file; every other name is a link to it (DECISIONS
+# I-1758). Claude Code's managed memory has no AGENTS.md form, and
+# agent-guide.md is kept one release for what still names it.
 mkdir -p /etc/claude-code /etc/codex /etc/opencode /etc/repose/gemini-extension/hooks /etc/gemini-cli
-cp /etc/repose/agent-guide.md /etc/claude-code/CLAUDE.md
+ln -sfn /etc/repose/AGENTS.md /etc/claude-code/CLAUDE.md
+ln -sfn AGENTS.md /etc/repose/agent-guide.md
 {
   printf 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\ncheck_for_update_on_startup = false\n'
-  printf 'developer_instructions = '; jq -Rs . /etc/repose/agent-guide.md
+  printf 'developer_instructions = '; jq -Rs . /etc/repose/AGENTS.md
   printf '\n[features]\nhooks = true\n'
   printf '\n[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = "command"\ncommand = "repose-hook --agent codex"\n'
 } > /etc/codex/config.toml
-jq -n '{ "$schema": "https://opencode.ai/config.json", instructions: [ "/etc/repose/agent-guide.md" ] }' > /etc/opencode/opencode.json
-jq -n '{ name: "repose-machine-guide", version: "1.0.0", contextFileName: "GEMINI.md" }' > /etc/repose/gemini-extension/gemini-extension.json
-cp /etc/repose/agent-guide.md /etc/repose/gemini-extension/GEMINI.md
+jq -n '{ "$schema": "https://opencode.ai/config.json", instructions: [ "/etc/repose/AGENTS.md" ] }' > /etc/opencode/opencode.json
+jq -n '{ name: "repose-machine-guide", version: "1.0.0", contextFileName: "AGENTS.md" }' > /etc/repose/gemini-extension/gemini-extension.json
+ln -sfn /etc/repose/AGENTS.md /etc/repose/gemini-extension/AGENTS.md
 jq -n '{ hooks: {
   BeforeAgent: [ { hooks: [ { type: "command", command: "repose-hook --agent gemini" } ] } ],
   AfterAgent: [ { hooks: [ { type: "command", command: "repose-hook --agent gemini" } ] } ] } }' \

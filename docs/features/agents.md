@@ -162,6 +162,11 @@ a file the user owns:
 | Gemini CLI | `~/.gemini/extensions/repose-machine-guide` → `/etc/repose/gemini-extension` | extension context file, linked by the wrapper; no system-level context exists and `@` imports outside the workspace are refused |
 | pi | `~/.pi/agent/extensions/repose-machine-guide.js` → `/etc/repose/pi-extension.js` | extension adding a system prompt section, linked by the wrapper |
 
+On the Ubuntu base the source is `images/guest/agent-guide.md`, rendered
+by `images/guest/scripts/configure.sh` to `/etc/repose/AGENTS.md`, and each
+place above is a link to that file or reads it; Codex's string is rendered
+from it (I-1758).
+
 The user's `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` are never edited, and
 the carried `~/.claude/CLAUDE.md` (I-196) stays the user's. A new guest
 capability updates the guide in the same commit; `internal/cli/agent_guide_test.go`

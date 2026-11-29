@@ -39967,3 +39967,29 @@ Turn off the automatic lock? You can still lock it yourself. [y/N]
 - `repose host add` ends with one line, `New projects run on NAME.`, and the dashboard shows the same line when the host comes online. No question is asked.
 - `--host repose` on a create, or Settings, puts a project elsewhere, as today.
 - When that host is full, offline or still installing, the create says so in one line and offers repose's servers instead of refusing (the conductor's recommendation, accepted by the owner 2026-11-29). On the Own hardware plan, which sells no server memory, the line names the host's state and its one action only.
+
+**I-1758. On the Ubuntu base the machine guide is one file, `/etc/repose/AGENTS.md`, and every agent's instructions name it or a link to it (ai-guide, agent integration batch, 2026-11-29).** *Made during implementation; ENG-276, scoped by the owner 2026-11-27 and 2026-11-29. Amends I-243 (where the guide is installed) for the Ubuntu base only; the NixOS base (`nix/guest/base/agent-guide.nix`) is left as it is.*
+
+AGENTS.md is the first-class name for agent instructions, and a second copy of the guide is a file that can fall out of step. `images/guest/scripts/configure.sh` now renders `images/guest/agent-guide.md` once, to `/etc/repose/AGENTS.md`, and:
+
+- `/etc/claude-code/CLAUDE.md` is a symlink to it: Claude Code's managed memory has no AGENTS.md form.
+- The Gemini extension's `contextFileName` is `AGENTS.md`, and `/etc/repose/gemini-extension/AGENTS.md` is a symlink to it. No `GEMINI.md` is written.
+- `/etc/opencode/opencode.json` `instructions` and `/etc/repose/pi-extension.js` read `/etc/repose/AGENTS.md`.
+- Codex keeps `developer_instructions` inline in `/etc/codex/config.toml`, rendered from the same file: that system layer takes a string, not a path.
+- `/etc/repose/agent-guide.md` stays one release as a symlink to `AGENTS.md`, for anything that still names it (guest-conventions.md); remove it in the release after.
+
+Out of scope: the user's own files (the carried `~/.claude/CLAUDE.md`, a project's `CLAUDE.md`, `AGENTS.md` or `GEMINI.md`) are still never written (I-243).
+
+Each agent's lookup order, measured against the shipped binaries (`images/guest/versions.json`, each download's sha256 matched the pinned hash) by pointing the agent at a local endpoint that records the request, in a project holding marker files:
+
+| Agent | Project file it reads | Machine guide reaches the model through |
+|---|---|---|
+| Claude Code 2.1.330 | `CLAUDE.md`; `AGENTS.md` only where there is no `CLAUDE.md` | managed memory `/etc/claude-code/CLAUDE.md`, followed through the symlink |
+| Codex 0.171.0 | `AGENTS.md` only; a lone `CLAUDE.md` is not read | `developer_instructions` |
+| opencode 2.3.2 | `AGENTS.md`; `CLAUDE.md` only where there is no `AGENTS.md` | `instructions`, followed through a symlink |
+| Gemini CLI 0.70.0 | `GEMINI.md` only (its `context.fileName` default); a project `AGENTS.md` is not read, and the extension's `contextFileName` does not change that | the extension's `AGENTS.md`, followed through the symlink |
+| pi 1.6.0 | `AGENTS.md`; `CLAUDE.md` only where there is no `AGENTS.md` | the extension's system prompt section |
+
+So in a project whose `AGENTS.md` is the file and `CLAUDE.md` a symlink to it (this repository's own shape), every agent but Gemini CLI reads it; Gemini CLI needs a `GEMINI.md` link or the user's `context.fileName`. repose does not set `context.fileName` for the user: that would change which of a user's own files Gemini reads.
+
+- *Evidence.* `TestAgentGuideReachesEveryAgent` (internal/cli/agent_guide_test.go): red on agent-int 2c5610f4 (eleven findings, among them `cp /etc/repose/agent-guide.md /etc/claude-code/CLAUDE.md` and `GEMINI.md`), green after. `internal/cli/testdata/agent-guide.md`, a copy kept while images/guest was not on the branch, is removed. The Ubuntu root built from this branch (Dockerfile target `rootfs`, amd64) has `/etc/repose/AGENTS.md` (20641 bytes), the three links, `contextFileName "AGENTS.md"`, and Codex's `developer_instructions` equal to the file byte for byte; in that root, each shipped agent run against the recording endpoint sent the guide's first line in its request (claude, codex, opencode, gemini through the linked extension, pi through its extension).
