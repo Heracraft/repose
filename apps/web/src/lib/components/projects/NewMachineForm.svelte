@@ -147,6 +147,8 @@
 	 * size and shares the host's memory (I-1630, I-1632): no Size field,
 	 * no size in the summary, and the plan's memory does not apply. */
 	let onOwnHost = $derived(hosts.length > 0 && runsOn !== 'hosted');
+	/** The plan would refuse this size now (I-1612). */
+	let tooBig = $derived(!!room && !onOwnHost && !fits(room, cls));
 
 	/** The one host of the account's own this would go to, when that is
 	 * known before Create: the only host, or the one chosen. */
@@ -167,9 +169,9 @@
 		if (h.room_bytes !== undefined && h.room_bytes < 2 * 1024 * 1024 * 1024)
 			return `${h.name}'s running machines hold the memory it gives its machines.`;
 		if (h.running_limit && h.running_projects >= h.running_limit)
-			return `${h.name} runs as many machines at once as its cores allow.`;
+			return `${h.name} is running as many machines as it can.`;
 		if (h.free_mem_bytes !== undefined && h.free_mem_bytes < START_FREE)
-			return `${h.name} has ${bytes(h.free_mem_bytes)} of memory free, and a machine starts there at 1 GB.`;
+			return `${h.name} is full.`;
 		return '';
 	});
 	/** What the host has, for the summary: "3.2 GB free · 2 of 3 running". */
@@ -198,7 +200,11 @@
 	let summary = $derived(
 		[
 			onOwnHost ? '' : sizeLabel(cls),
-			room && !onOwnHost ? `${free} GB of your plan's ${room.limitGB} GB free` : '',
+			// The plan's room is said once: here, or in the note under
+			// the line when this size does not fit (ENG-233).
+			room && !onOwnHost && fits(room, cls)
+				? `${free} GB of your plan's ${room.limitGB} GB free`
+				: '',
 			whereWords,
 			hostRoom,
 			agent ? `starts ${agentName(agent)}` : 'no agent',
@@ -301,7 +307,11 @@
 				oninput={() => (nameIsOurs = false)}
 			/>
 			<div class="nmacts">
-				<button type="submit" class="hk-btn" aria-disabled={saving || hostFull ? 'true' : undefined}
+				<!-- Not the primary action while the plan would refuse it (ENG-233). -->
+				<button
+					type="submit"
+					class={tooBig ? 'hk-btn-secondary' : 'hk-btn'}
+					aria-disabled={saving || hostFull ? 'true' : undefined}
 					>{saving ? 'Creating…' : 'Create'}</button
 				>
 				<button type="button" class="hk-btn-ghost" onclick={oncancel}>Cancel</button>
@@ -336,7 +346,7 @@
 				<p>
 					{full
 						? `Your plan's ${room.limitGB} GB is in use. Stop a machine to make one here.`
-						: `A ${cls} machine needs ${classMemoryGB(cls)} GB; ${free} GB is free.`}
+						: `${cls === 'xl' ? 'An' : 'A'} ${cls} machine needs ${classMemoryGB(cls)} GB; ${free} GB is free.`}
 				</p>
 				{#if full && onstop}
 					<div class="nmstops">
@@ -354,7 +364,7 @@
 			<!-- The host would refuse it (I-1654): said before Create, with
 			     both ways out beside it. -->
 			<div class="nmroom" data-testid="nm-host-full">
-				<p>{hostFull} Stop one of its machines, or make this one on repose's servers.</p>
+				<p>{hostFull} Stop a machine there, or make this one on repose's servers.</p>
 				<div class="nmstops">
 					{#if onstop}
 						{#each hostRunning as m (m.id)}

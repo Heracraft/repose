@@ -232,6 +232,12 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 		case opts.Sync:
 			// `repose sync` exists to send a checkout (I-358).
 			return exitf(ExitUsage, "This folder is not a git checkout, so there is nothing to sync.")
+		case outcome == gitInitNotAsked && !canAskGitInit() && res.Project == nil && opts.Name == "" && opts.ProjectArg == "" && opts.Temp == 0 && !e.inHome():
+			// No terminal to ask on, and nothing named the machine: a
+			// script in the wrong folder would build one with nothing
+			// synced to it (ENG-30, I-1720). Named, an empty machine is
+			// what was asked for (I-358).
+			return exitf(ExitUsage, "%s isn't a git repository, so a new machine would get nothing from it. Run from your checkout, or name the machine to make an empty one: `repose run NAME`.", filepath.Base(e.Cwd))
 		default:
 			skipSync = true // outside a repository: an empty machine (I-358)
 			noRepo = outcome
@@ -1007,6 +1013,9 @@ func connect(ctx context.Context, e *Env, project *Project) (sshTarget, error) {
 		_, err := ensureCert(ctx, e.Client, params, nil)
 		return err
 	}))
+	if errors.Is(err, errHostOffline) {
+		return sshTarget{}, offlineError(ctx, e, project)
+	}
 	if err != nil {
 		return sshTarget{}, err
 	}
@@ -1312,6 +1321,45 @@ func attachNamedCommand(slug, extra, window string) string {
 const attachTTYGuard = `[ -t 0 ] || { echo 'Attaching needs a terminal, and this command has none.' >&2; exit 1; }
 `
 
+// The gateway's banners the CLI acts on (internal/gateway/server.go).
+const (
+	gatewayResting  = " is resting and wakes once you "
+	gatewayOffline  = " is on a host the control plane cannot reach right now"
+	gatewayNotReady = " is not accepting connections yet"
+)
+
+// errHostOffline is an ssh the gateway refused because the machine's host
+// does not answer; the caller says which host (offlineError).
+var errHostOffline = errors.New("host offline")
+
+// gatewayFinal is the gateway's banner line in ssh's stderr that holds
+// marker, "" when there is none.
+func gatewayFinal(stderr, marker string) string {
+	for _, l := range strings.Split(stderr, "\n") {
+		if l = strings.TrimSpace(l); strings.Contains(l, marker) {
+			return strings.TrimSuffix(l, ".")
+		}
+	}
+	return ""
+}
+
+// offlineError is what a user reads when the machine's host is offline
+// (review pass 2, P1-2): the host by name and the one thing to do.
+func offlineError(ctx context.Context, e *Env, p *Project) error {
+	who := "Its host"
+	if p.HostName != "" {
+		who = "Your host " + p.HostName
+		if hs, err := e.Client.ListHosts(ctx); err == nil {
+			for _, h := range hs {
+				if h.Name == p.HostName && (h.Arch == "aarch64" || h.Arch == "arm64") {
+					who = "Your Mac " + p.HostName
+				}
+			}
+		}
+	}
+	return exitf(ExitGeneric, "%s is offline.\nWake it or turn it on; %s answers again once it is back.", who, p.Slug)
+}
+
 // waitForSSH is step 4: `ssh <target> true` until it answers, for up to
 // sshWaitTimeout. onRefused is offered each ssh failure and returns true
 // when it changed something worth an immediate retry (a re-issued
@@ -1343,6 +1391,18 @@ func waitForSSH(ctx context.Context, t sshTarget, wait time.Duration, slow func(
 				return exitf(ExitGeneric, "%s", strings.TrimSpace(fmt.Sprintf("ssh on this laptop failed before it reached %s: %s. %s", targetName(t), sshStderrDetail(se.Stderr), fix)))
 			}
 		}
+		if se != nil {
+			// The gateway's answer for a machine that waits for its Mac
+			// to be unlocked, or for an offline host, is final: waiting
+			// out the minute changed nothing and then said "did not
+			// answer ssh", which was false (review pass 2, P1-2).
+			if line := gatewayFinal(se.Stderr, gatewayResting); line != "" {
+				return exitf(ExitGeneric, "%s.", line)
+			}
+			if gatewayFinal(se.Stderr, gatewayOffline) != "" {
+				return errHostOffline
+			}
+		}
 		if se != nil && onRefused != nil {
 			retry, err := onRefused(se)
 			if err != nil {
@@ -1353,10 +1413,12 @@ func waitForSSH(ctx context.Context, t sshTarget, wait time.Duration, slow func(
 			}
 		}
 		if time.Now().After(deadline) {
-			msg := fmt.Sprintf("%s is running but did not answer ssh in %d s.", targetName(t), int(wait.Seconds()))
+			msg := fmt.Sprintf("%s did not answer in %d s.", targetName(t), int(wait.Seconds()))
 			if se != nil {
-				if detail := sshStderrDetail(se.Stderr); detail != "" {
-					msg += " Last error from ssh: " + detail
+				// The gateway's "not accepting connections yet" names an
+				// internal noun and adds nothing to the line above.
+				if detail := sshStderrDetail(se.Stderr); detail != "" && !strings.Contains(detail, gatewayNotReady) {
+					msg += " ssh said: " + detail
 				}
 			}
 			return exitf(ExitGeneric, "%s", msg)
@@ -1598,6 +1660,10 @@ func ensureRunningFrom(ctx context.Context, e *Env, project *Project, pr *progre
 				return err
 			}
 			if op.State == "error" && !stopping {
+				if gone := notCreated(ctx, e, project); gone != nil {
+					pr.Fail()
+					return gone
+				}
 				return failedStart(e, project, op, pr)
 			}
 			if w := opWarning(op); w != "" {
@@ -2163,6 +2229,12 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			// slug every later line and command uses, not the name as
 			// typed ("teksafari.org" is created as teksafari-org); the
 			// POST itself takes well under a second (I-191).
+			if l := waitingLine(p); l != "" {
+				// The host is still installing (I-1700): said once, and
+				// the wait below lasts until it registers.
+				pr.Fail()
+				_, _ = fmt.Fprintln(e.ErrOut, l)
+			}
 			pr.Phase("Creating "+p.Slug, createdLabel(p, class))
 			if opts.Size != "" && unsized(p) {
 				sizeIgnored(e.ErrOut, p.Slug, p.HostName)
@@ -2313,11 +2385,11 @@ func createRefusal(apiErr *APIError, host string) string {
 	if reason != "no_own_host" {
 		return capacityRefusal(apiErr)
 	}
-	next := ""
+	alt := ""
 	if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && host == "" {
-		next = "`repose run --host " + hostRepose + "` makes it on repose's servers instead."
+		alt = "run it on repose's servers: repose run --host " + hostRepose
 	}
-	return withNext(apiErr.Message, next)
+	return plainLines(apiErr.Message, alt)
 }
 
 // capacityRefusal is the sentence for a `capacity` refusal with no next
@@ -2326,9 +2398,9 @@ func createRefusal(apiErr *APIError, host string) string {
 // about repose's servers otherwise.
 func capacityRefusal(apiErr *APIError) string {
 	if reason, _ := apiErr.Detail["reason"].(string); reason == "no_own_host" && strings.TrimSpace(apiErr.Message) != "" {
-		return withNext(apiErr.Message, "")
+		return plainLines(apiErr.Message, "")
 	}
-	return "repose has no room for this machine. A machine holds its memory while it runs, so stopping one frees room for it."
+	return "Repose has no room for this machine right now.\nStop one of your running machines to make room."
 }
 
 // noRuntimeHost is the sentence for a 503 capacity whose reason is
