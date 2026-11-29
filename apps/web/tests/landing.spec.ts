@@ -409,7 +409,7 @@ test('the Mac part draws every figure from lib/data/mac-figures.ts and says wher
 		'Start in seconds',
 		'Restore a snapshot in seconds',
 		'Stopped sandboxes give memory back',
-		'Restart and keep memory, when there is room'
+		'Restart and keep memory'
 	]);
 	// Each value on the page is the data file's, formatted once.
 	const vals = (await mac.locator('.mf-val').allTextContents()).map((t) => t.trim());
@@ -420,17 +420,23 @@ test('the Mac part draws every figure from lib/data/mac-figures.ts and says wher
 		}
 	}
 	await expect(mac.locator('ul.mf .copy').nth(0)).toContainText(
-		`your next command wakes it in ${seconds(REST.wake)}`
+		`your next command wakes it in ${seconds(REST.pauseWake)}`
 	);
-	// The conditions travel with the figures.
-	await expect(mac.locator('ul.mf .copy').nth(0)).toContainText('keeps its memory');
-	await expect(mac.locator('ul.mf .copy').nth(1)).toContainText('refuses when the disk');
-	await expect(mac.locator('.mf-note')).toHaveText([
-		START.note!,
-		SNAPSHOT.note!,
-		REST.chart.note!,
-		RESTART.note!
-	]);
+	await expect(mac.locator('ul.mf .copy').nth(0)).toContainText(
+		`the next command then wakes it in ${seconds(REST.wake)}`
+	);
+	// The conditions travel with the figures (own-hardware.md): memory goes
+	// back at rest only after 30 minutes and while the screen is unlocked,
+	// and a restart through repose needs the screen unlocked.
+	await expect(mac.locator('ul.mf .copy').nth(0)).toContainText(
+		"After 30 minutes, while the Mac's screen is unlocked"
+	);
+	await expect(mac.locator('ul.mf .copy').nth(1)).toContainText(
+		"It needs the Mac's screen unlocked."
+	);
+	await expect(mac.locator('.mf-note')).toHaveText(
+		[START.note, SNAPSHOT.note, REST.chart.note, RESTART.note].filter((n): n is string => !!n)
+	);
 	// A bar's length is its figure on its chart's axis.
 	const startBar = mac.locator('.mf-chart').first().locator('.mf-own').first();
 	const w = await startBar.evaluate((e) => (e as HTMLElement).style.width);
