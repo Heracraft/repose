@@ -96,6 +96,14 @@ test('an agent other than Claude Code outside a terminal cannot take a message',
 	page
 }) => {
 	const p = await project('nt-codex', [{ ...desktop, agent: 'codex' }]);
+	// With nothing in the thread and nobody to write to, Messages is not
+	// drawn at all; one turn makes it draw, with its box off.
+	await addEvents(p.id, 1, {
+		kinds: ['completed'],
+		agents: ['codex'],
+		windows: ['codex'],
+		summaries: ['Fixed the flaky checkout test.']
+	});
 	await page.goto(`/projects/${p.id}`);
 	const field = page.getByTestId('conversation').locator('textarea');
 	await expect(field).toBeDisabled();
