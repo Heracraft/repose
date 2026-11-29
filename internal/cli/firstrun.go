@@ -117,23 +117,25 @@ func (f firstRun) ownTerms() string {
 // question is the prompt, numbered choices and all.
 func (f firstRun) question(slug string) string {
 	return "Where should " + slug + " run?\n" +
-		"  1. Repose cloud — " + f.cloudTrial() + "; keeps running when your laptop closes\n" +
-		"  2. Your own hardware — " + f.ownTerms() + " (a Linux box or Mac mini you leave on)\n" +
+		"  1. Repose cloud: " + f.cloudTrial() + "; runs while your laptop is closed\n" +
+		"  2. Your own hardware: " + f.ownTerms() + "\n" +
+		"     on a Linux box or Mac mini you leave on\n" +
 		"Choose 1 or 2: "
 }
 
 // refusal is the run's exit 7 when nobody can answer the question: two
-// plain lines naming both ways in (I-1724's shape).
+// plain lines naming both ways in (I-1724's shape), short enough for the
+// docs' code column.
 func (f firstRun) refusal(slug string) error {
-	cloud := "a cloud trial"
-	if f.cloudTrialDays > 0 {
-		cloud = fmt.Sprintf("a %d-day cloud trial", f.cloudTrialDays)
+	second := "Choose Repose cloud or Own hardware at " + billingURL + "."
+	if f.freeHosts > 0 {
+		cloud := "a cloud trial"
+		if f.cloudTrialDays > 0 {
+			cloud = fmt.Sprintf("a %d-day cloud trial", f.cloudTrialDays)
+		}
+		second = "Start " + cloud + " at " + billingURL + ", or add a Linux box or Mac mini for free: repose host add"
 	}
-	second := "Start " + cloud + " at " + billingURL + ", or add a Linux box or Mac mini for free: repose host add"
-	if f.freeHosts == 0 {
-		second = "Start " + cloud + " at " + billingURL + ", or choose Own hardware (" + dollars(f.ownCents) + "/month) there for a Linux box or Mac mini, then run repose host add on it."
-	}
-	return exitf(ExitPaymentRequired, "Could not start %s: this account has no cloud plan and no host of your own.\n%s", slug, second)
+	return exitf(ExitPaymentRequired, "Could not start %s: no cloud plan and no host of your own.\n%s", slug, second)
 }
 
 // unlimitedHosts is billing.UnlimitedHosts, the finite figure /me sends

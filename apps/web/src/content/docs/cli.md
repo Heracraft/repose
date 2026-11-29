@@ -38,16 +38,17 @@ Starting a machine needs a [plan](/docs/billing) or a [host of your own](/docs/o
 
 ```text
 Where should todo-app run?
-  1. Repose cloud — 7-day free trial; keeps running when your laptop closes
-  2. Your own hardware — $10/month after a 7-day trial (a Linux box or Mac mini you leave on)
+  1. Repose cloud: 7-day free trial; runs while your laptop is closed
+  2. Your own hardware: $10/month after a 7-day trial
+     on a Linux box or Mac mini you leave on
 Choose 1 or 2:
 ```
 
 `1` opens the billing page, prints `Waiting for a plan at https://repose.run/billing...` and waits up to 30 minutes for you to choose a plan, then creates the machine. `2` opens the billing page for the Own hardware plan, says to run `repose host add` on your Linux box or Mac mini, and waits up to an hour for the host to join, then creates the machine there. Off a terminal, with `--json`, or with no answer, it exits 7:
 
 ```text
-Could not start todo-app: this account has no cloud plan and no host of your own.
-Start a 7-day cloud trial at https://repose.run/billing, or choose Own hardware ($10/month) there for a Linux box or Mac mini, then run repose host add on it.
+Could not start todo-app: no cloud plan and no host of your own.
+Choose Repose cloud or Own hardware at https://repose.run/billing.
 ```
 
 An account that has a host already but no plan, or a `run --host repose`, is not asked: `run` opens the billing page and waits for a plan, and off a terminal exits 7 with the api's sentence.

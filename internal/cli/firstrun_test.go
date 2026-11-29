@@ -76,8 +76,9 @@ func TestFirstRunPromptOffersCloudAndOwnHardware(t *testing.T) {
 	// Today, with no Free plan, the second choice says what a host of
 	// your own costs, from the api's plan table.
 	want := "Where should todo-app run?\n" +
-		"  1. Repose cloud — 7-day free trial; keeps running when your laptop closes\n" +
-		"  2. Your own hardware — $10/month after a 7-day trial (a Linux box or Mac mini you leave on)\n" +
+		"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
+		"  2. Your own hardware: $10/month after a 7-day trial\n" +
+		"     on a Linux box or Mac mini you leave on\n" +
 		"Choose 1 or 2: "
 	if len(*asked) != 1 || (*asked)[0] != want {
 		t.Fatalf("asked %q, want %q", *asked, want)
@@ -146,8 +147,8 @@ func TestFirstRunOwnHardwareWaitsForTheHost(t *testing.T) {
 // plain lines naming both ways in (I-1724's shape), and so does a person
 // who answers nothing.
 func TestNonTTYFirstRunWithNoPlanAndNoHostExits7Plainly(t *testing.T) {
-	want := "Could not start todo-app: this account has no cloud plan and no host of your own.\n" +
-		"Start a 7-day cloud trial at " + billingURL + ", or choose Own hardware ($10/month) there for a Linux box or Mac mini, then run repose host add on it.\n"
+	want := "Could not start todo-app: no cloud plan and no host of your own.\n" +
+		"Choose Repose cloud or Own hardware at " + billingURL + ".\n"
 	for _, c := range []struct {
 		name     string
 		waitable bool
@@ -208,14 +209,15 @@ func TestFirstRunAsksOnlyWithNoPlanAndNoHost(t *testing.T) {
 func TestFirstRunWordsFollowTheApi(t *testing.T) {
 	free := firstRun{freeHosts: 1, cloudTrialDays: 7, ownCents: 1000, ownTrialDays: 7}
 	if got, want := free.question("todo-app"), "Where should todo-app run?\n"+
-		"  1. Repose cloud — 7-day free trial; keeps running when your laptop closes\n"+
-		"  2. Your own hardware — free for 1 host (a Linux box or Mac mini you leave on)\n"+
+		"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n"+
+		"  2. Your own hardware: free for 1 host\n"+
+		"     on a Linux box or Mac mini you leave on\n"+
 		"Choose 1 or 2: "; got != want {
 		t.Errorf("free question %q, want %q", got, want)
 	}
 	var out strings.Builder
 	exitCodeFor(free.refusal("todo-app"), &out)
-	if want := "Could not start todo-app: this account has no cloud plan and no host of your own.\n" +
+	if want := "Could not start todo-app: no cloud plan and no host of your own.\n" +
 		"Start a 7-day cloud trial at " + billingURL + ", or add a Linux box or Mac mini for free: repose host add\n"; out.String() != want {
 		t.Errorf("free refusal %q, want %q", out.String(), want)
 	}
