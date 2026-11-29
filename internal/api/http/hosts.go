@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/heracraft/repose/internal/api/hostmgr"
 	"github.com/heracraft/repose/internal/api/scheduler"
@@ -309,18 +310,35 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 		// Hosts that have not joined yet are capped per account, whatever
 		// the plan: each holds one of the thousand host addresses every
 		// account shares until its token expires, so an account adding
-		// them without limit could leave none for anyone (ENG-211).
-		var waiting int
-		if err := tx.QueryRow(r.Context(), `select count(*) from hosts where owner_account_id = $1 and state = 'registering'
-			and registered_at is null and join_token_hash is not null and join_token_expires_at > now()`, u.ID).Scan(&waiting); err != nil {
+		// them without limit could leave none for anyone (ENG-211). An
+		// account that pays nothing may have one (ENG-215, I-1754). The
+		// address lock is taken before the count, so two adds at once
+		// from one account cannot both pass it.
+		if _, err := tx.Exec(r.Context(), "select pg_advisory_xact_lock($1)", db.LockHostAddress); err != nil {
 			return err
 		}
-		if waiting >= hostmgr.MaxWaitingHosts {
-			return withDetail(errf("conflict", "%s have not joined yet; install repose on one, or remove one, before you add another", plural(waiting, "host")),
-				map[string]any{"reason": "waiting_limit", "limit": hostmgr.MaxWaitingHosts})
+		limit, err := waitingAllowed(r.Context(), tx, u)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(r.Context(), `select name from hosts where owner_account_id = $1 and state = 'registering'
+			and registered_at is null and join_token_hash is not null and join_token_expires_at > now() order by created_at`, u.ID)
+		if err != nil {
+			return err
+		}
+		waiting, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		if len(waiting) >= limit {
+			msg := fmt.Sprintf("%s have not joined yet; install repose on one, or remove one, before you add another", plural(len(waiting), "host"))
+			if len(waiting) == 1 {
+				msg = fmt.Sprintf("%s has not joined yet. Install repose on it, or remove it, before you add another", waiting[0])
+			}
+			return withDetail(errf("conflict", "%s", msg),
+				map[string]any{"reason": "waiting_limit", "limit": limit, "hosts": waiting})
 		}
 		owner := u.ID
-		var err error
 		token, hostID, err = hostmgr.MintJoinTokenIn(r.Context(), tx,
 			hostmgr.JoinTokenRequest{Name: name, Provider: provider, Owner: &owner, Reissue: reissue})
 		if err != nil {
@@ -332,6 +350,15 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 		hub, err = hostmgr.PrepareHub(r.Context(), tx, hostID)
 		return err
 	})
+	if errors.Is(err, hostmgr.ErrNoSlot) {
+		// Every host address in the deployment is held. It is no fault
+		// of this account's and nothing it can fix, so it is an answer
+		// and not a 500 (ENG-215, I-1754); the error line is the
+		// operator's signal to free or widen the pool.
+		obs.Logger(r.Context(), s.d.Log).Error("host add refused: every host address is in use", "event", "host_add", "error_code", "host_address_exhausted")
+		return withDetail(errf("unavailable", "repose has no room for another host right now. Try again later"),
+			map[string]any{"reason": "host_address_exhausted"})
+	}
 	if err != nil {
 		return err
 	}
@@ -477,6 +504,27 @@ func (s *Server) hostsAllowed(r *http.Request, u *store.User) (int, error) {
 		return 1, nil
 	}
 	return s.d.Gate.HostsAllowed(r.Context(), s.d.Pool, u)
+}
+
+// waitingAllowed is how many hosts the account may have that have not
+// joined yet: hostmgr.MaxWaitingHosts for a billing-exempt account and
+// for one whose live plan has a price, and hostmgr.MaxWaitingHostsUnpaid
+// for every other account, which pays nothing (ENG-215, I-1754). It is
+// read from the subscription whatever the gate enforces: the cap guards
+// the addresses every account shares, not money, so an api with billing
+// enforcement off keeps it too.
+func waitingAllowed(ctx context.Context, q store.Querier, u *store.User) (int, error) {
+	if u.BillingStatus == "exempt" {
+		return hostmgr.MaxWaitingHosts, nil
+	}
+	sub, err := billing.LiveSubscription(ctx, q, u.ID)
+	if err != nil {
+		return 0, err
+	}
+	if sub.Live() && sub.PlanOrSolo().PriceCents > 0 {
+		return hostmgr.MaxWaitingHosts, nil
+	}
+	return hostmgr.MaxWaitingHostsUnpaid, nil
 }
 
 // hostInstall is the `install` object of the POST answer: the one line to

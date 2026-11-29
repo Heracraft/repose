@@ -452,6 +452,55 @@ func TestFakeCapsWaitingHosts(t *testing.T) {
 	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "box-11"}), 201)
 }
 
+// TestFakeUnpaidAccountWaitsForOneHost mirrors the api's cap for an
+// account that pays nothing (ENG-215, I-1754): with billing off and no
+// plan (and a host limit, as billing enforcement off gives the api), the
+// second waiting host is refused naming the first; on a paid plan the
+// cap is ten again.
+func TestFakeUnpaidAccountWaitsForOneHost(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	f.SetBilling(BillingNone)
+	f.SetHostLimit(5)
+	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "mac-mini"}), 201)
+	r := call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "spare"})
+	wantErr(t, r, 409, "conflict")
+	d := detailOf(t, r)
+	if hosts, _ := d["hosts"].([]any); d["reason"] != "waiting_limit" || d["limit"] != float64(maxWaitingHostsUnpaid) || len(hosts) != 1 || hosts[0] != "mac-mini" {
+		t.Fatalf("second waiting host while unpaid: %v", d)
+	}
+	var body struct {
+		Error struct{ Message string } `json:"error"`
+	}
+	r.json(t, &body)
+	if want := "mac-mini has not joined yet. Install repose on it, or remove it, before you add another"; body.Error.Message != want {
+		t.Fatalf("message %q, want %q", body.Error.Message, want)
+	}
+	f.SetBilling(BillingActive)
+	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "spare"}), 201)
+}
+
+// TestFakeHostAddressesFull mirrors the api when every host address is
+// held (ENG-215, I-1754): 503 unavailable, host_address_exhausted, and
+// nothing added.
+func TestFakeHostAddressesFull(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	f.SetHostAddressesFull(true)
+	r := call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "mac-mini"})
+	wantErr(t, r, 503, "unavailable")
+	if d := detailOf(t, r); d["reason"] != "host_address_exhausted" {
+		t.Fatalf("full pool: %v", d)
+	}
+	var hosts []map[string]any
+	call(t, f, "GET", "/v1/hosts", tok, nil).json(t, &hosts)
+	if len(hosts) != 0 {
+		t.Fatalf("a refused add left %d hosts", len(hosts))
+	}
+	f.SetHostAddressesFull(false)
+	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "mac-mini"}), 201)
+}
+
 // TestFakeOldHostdPlacesByClass: as the api, an owned host whose hostd
 // does not share keeps the class arithmetic and its machines keep their
 // size (I-1630): the fake's 24 GiB Mac takes 21 GiB of classes.

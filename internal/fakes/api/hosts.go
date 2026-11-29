@@ -39,6 +39,37 @@ const maxFakeHosts = unlimitedHosts
 // have added that have not joined yet (ENG-211).
 const maxWaitingHosts = 10
 
+// maxWaitingHostsUnpaid is hostmgr.MaxWaitingHostsUnpaid: the same for
+// an account that pays nothing, no live plan or a plan with no price
+// (ENG-215, I-1754).
+const maxWaitingHostsUnpaid = 1
+
+// waitingAllowed is the api's waitingAllowed in the fake's terms: ten
+// for a billing-exempt account and a live plan with a price, one for
+// every other account. The api reads it from the subscription whatever
+// the gate enforces; an account with none reaches it only through a
+// host limit a test set (SetHostLimit), as one reaches the api's only
+// with billing enforcement off.
+func (f *Fake) waitingAllowed() int {
+	// "off" is the fake's exempt account (BillingOff), as hostsAllowed
+	// reads it.
+	if f.bill.mode == BillingExempt || f.bill.mode == BillingOff {
+		return maxWaitingHosts
+	}
+	if p := f.currentPlan(); p != nil && p.PriceCents > 0 {
+		return maxWaitingHosts
+	}
+	return maxWaitingHostsUnpaid
+}
+
+// SetHostAddressesFull makes every host address in the deployment held,
+// so `POST /hosts` answers as the api does then (ENG-215, I-1754).
+func (f *Fake) SetHostAddressesFull(full bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hostAddressesFull = full
+}
+
 // ownHardwareRequired is billing.OwnHardwareRequiredMessage's sentence,
 // word for word, built from the fake's own plan table so that a change
 // to the real one is a deliberate change here too
@@ -455,7 +486,8 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 		return errf("payment_required", "%s", ownHardwareRequired()).
 			withDetail(map[string]any{"reason": "own_hardware_plan_required", "limit": 0})
 	}
-	have, waiting := 0, 0
+	have := 0
+	var waiting []string
 	var revive *ownedHostRec
 	for _, h := range f.ownedHosts {
 		gone := h.State == "retired" || h.State == "lost"
@@ -463,7 +495,7 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 			have++
 		}
 		if h.owner == u.ID && h.State == "registering" && h.JoinTokenExpiresAt != nil && h.JoinTokenExpiresAt.After(f.now()) {
-			waiting++
+			waiting = append(waiting, h.Name)
 		}
 		if h.owner == u.ID && name != "" && h.Name == name {
 			if !gone {
@@ -485,9 +517,19 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	// The api's per-account cap on hosts that have not joined (ENG-211),
 	// checked after the plan's as there.
-	if waiting >= maxWaitingHosts {
-		return errf("conflict", "%d hosts have not joined yet; install repose on one, or remove one, before you add another", waiting).
-			withDetail(map[string]any{"reason": "waiting_limit", "limit": maxWaitingHosts})
+	if limit := f.waitingAllowed(); len(waiting) >= limit {
+		msg := fmt.Sprintf("%d hosts have not joined yet; install repose on one, or remove one, before you add another", len(waiting))
+		if len(waiting) == 1 {
+			msg = fmt.Sprintf("%s has not joined yet. Install repose on it, or remove it, before you add another", waiting[0])
+		}
+		return errf("conflict", "%s", msg).
+			withDetail(map[string]any{"reason": "waiting_limit", "limit": limit, "hosts": waiting})
+	}
+	// Every address held: the api's answer once the plan and the waiting
+	// cap have passed, since it comes from the allocation after them.
+	if f.hostAddressesFull {
+		return errf("unavailable", "repose has no room for another host right now. Try again later").
+			withDetail(map[string]any{"reason": "host_address_exhausted"})
 	}
 	if name == "" {
 		name = f.nextHostName(u.ID)

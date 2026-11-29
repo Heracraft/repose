@@ -463,6 +463,8 @@ export async function ownedHost(body: {
 	restarting?: boolean;
 	/** With state_host: its join token runs out now (ENG-60). */
 	expire_token?: boolean;
+	/** Every host address in the deployment held, or free again (ENG-215). */
+	addresses_full?: boolean;
 }): Promise<string> {
 	const res = await fetch(`${adminURL()}/owned-host`, {
 		method: 'POST',
@@ -524,6 +526,6 @@ export function cleanSlate(): void {
 		const api = process.env.PUBLIC_API_URL;
 		if (!api) return;
 		await removeOwnedHosts(api);
-		await ownedHost({ limit: -1 });
+		await ownedHost({ limit: -1, addresses_full: false });
 	});
 }

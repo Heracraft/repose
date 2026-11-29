@@ -707,7 +707,8 @@ func allDestroying(ctx context.Context, e *Env, slugs []string) bool {
 // hostErr turns the api's answers on the host routes into the line the
 // user reads: an api from before these routes, a name that is taken, a
 // host that is not theirs, a plan's host limit (none is sold since
-// I-1594; an api from before it answers one), and an account with no
+// I-1594; an api from before it answers one), hosts still waiting to
+// join, a deployment with no host address left, and an account with no
 // plan.
 func hostErr(err error, name string) error {
 	var apiErr *APIError
@@ -725,7 +726,17 @@ func hostErr(err error, name string) error {
 	case reason == "host_limit":
 		return exitf(ExitGeneric, "Your plan takes %s. `repose host ls` lists what you have.", hostCount(detailInt(apiErr.Detail["limit"])))
 	case reason == "waiting_limit":
-		return exitf(ExitGeneric, "%s have not joined yet. Install repose on one, or `repose host rm` one, before you add another.", hostCount(detailInt(apiErr.Detail["limit"])))
+		// One waiting host is named, so the command that clears it is
+		// whole; an api from before I-1754 sends no names.
+		if on := detailStrings(apiErr.Detail["hosts"]); len(on) == 1 {
+			return exitf(ExitGeneric, "%s has not joined yet.\nInstall repose on it, or remove it: repose host rm %s", on[0], on[0])
+		}
+		return exitf(ExitGeneric, "%s have not joined yet.\nInstall repose on one, or remove one with `repose host rm`, before you add another.", hostCount(detailInt(apiErr.Detail["limit"])))
+	case reason == "host_address_exhausted":
+		// Every host address in the deployment is held (ENG-215,
+		// I-1754): nothing the user did, nothing they can fix, and
+		// exit 8, as a script that retries on capacity should retry it.
+		return exitf(ExitCapacity, "Repose has no room for another host right now.\nTry again later.")
 	case reason == "own_hardware_plan_required":
 		// Every plan includes hosts since I-1704, so this is an account
 		// with no plan; an older api also says it to a hosted plan.

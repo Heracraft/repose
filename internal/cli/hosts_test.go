@@ -65,6 +65,39 @@ func TestHostAddOnLinuxX86(t *testing.T) {
 	}
 }
 
+// TestHostAddRefusalsArePlain: the two refusals of ENG-215 (I-1754) in
+// the I-1724 shape, what happened and then the one thing to do. A full
+// address pool is exit 8, as capacity is; one waiting host is named, with
+// the command that removes it.
+func TestHostAddRefusalsArePlain(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	e, _ := newRoundtripEnv(t, fake)
+	ctx := context.Background()
+	e.Out, e.ErrOut = &discardWriter{}, &discardWriter{}
+	onLinuxX86 = func() bool { return false }
+	t.Cleanup(func() { onLinuxX86 = func() bool { return runtime.GOOS == "linux" && runtime.GOARCH == "amd64" } })
+
+	fake.SetHostAddressesFull(true)
+	err := HostAddCmd(ctx, e, "mac-mini")
+	if want := "Repose has no room for another host right now.\nTry again later."; err == nil || err.Error() != want || exitCodeOf(err) != ExitCapacity {
+		t.Fatalf("full pool: %q exit %d, want %q exit %d", err, exitCodeOf(err), want, ExitCapacity)
+	}
+	fake.SetHostAddressesFull(false)
+
+	// An account that pays nothing, which reaches POST /hosts only with
+	// a host limit (billing enforcement off on the api).
+	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(5)
+	if err := HostAddCmd(ctx, e, "mac-mini"); err != nil {
+		t.Fatal(err)
+	}
+	err = HostAddCmd(ctx, e, "spare")
+	if want := "mac-mini has not joined yet.\nInstall repose on it, or remove it: repose host rm mac-mini"; err == nil || err.Error() != want || exitCodeOf(err) != ExitGeneric {
+		t.Fatalf("one waiting: %q exit %d, want %q", err, exitCodeOf(err), want)
+	}
+}
+
 // `repose host add|ls|rm` (DECISIONS I-1370): add prints the install
 // step alone on stdout and where it goes on stderr; ls is the one table
 // a Mac mini owner reads; rm asks once and refuses while machines are

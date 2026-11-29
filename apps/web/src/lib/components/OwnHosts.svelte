@@ -30,6 +30,7 @@
 	import { projectsStore } from '$lib/projects.svelte';
 	import { notAnsweringSince } from '$lib/answering';
 	import { pollUntilDone } from '$lib/poll';
+	import { sentence } from '$lib/components/project/host';
 
 	const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 	/** What a Mac downloads and the free disk `repose host add` asks for
@@ -142,7 +143,11 @@
 				// — was behind the thing they were looking at. The api's
 				// sentences say what the plan includes, so they are the
 				// ones shown, beside the button that was pressed.
-				addError = errorText(err, 'Could not add the host.');
+				// The api's sentences end without a period and some start
+				// lower case (`repose has no room for another host right
+				// now. Try again later`, ENG-215); the dialog prints them
+				// as sentences.
+				addError = sentence(errorText(err, 'Could not add the host.'));
 			}
 		} finally {
 			saving = false;

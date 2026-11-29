@@ -192,6 +192,9 @@ type Fake struct {
 	hostInstall    string
 	hostInstallSet bool
 	hostLimit      *int
+	// hostAddressesFull is SetHostAddressesFull: every host address in
+	// the deployment is held (ENG-215).
+	hostAddressesFull bool
 	// defaultRuntime is settings.default_guest_runtime (I-1462); "" is nix.
 	defaultRuntime string
 	gatewayCerts   int // POST /internal/gateway-certs calls, for cache tests
@@ -492,6 +495,10 @@ var statusOf = map[string]int{
 	"rate_limited":     http.StatusTooManyRequests,
 	"internal":         http.StatusInternalServerError,
 	"billing_disabled": http.StatusServiceUnavailable,
+	// The api's 503 for a thing it has none of now: a view relay, a
+	// wake, a host address (ENG-215). Missing here, the fake answered
+	// 500 where the api answers 503.
+	"unavailable": http.StatusServiceUnavailable,
 	// A Nix file sent to an erofs machine (I-1462).
 	"nix_config_retired": http.StatusConflict,
 	// A config PUT from a client that read an older revision (I-1528).

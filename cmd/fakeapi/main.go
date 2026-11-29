@@ -227,7 +227,8 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 	// {project_id, host_id} places a machine on it;
 	// {state_host, state} moves the host of that name to a state, which
 	// is how a test gets one that is still `registering` (waiting);
-	// {limit} is the plan's host count, -1 to let it be the default.
+	// {limit} is the plan's host count, -1 to let it be the default;
+	// {addresses_full} holds every host address, or frees them.
 	mux.HandleFunc("POST /owned-host", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Name         string `json:"name"`
@@ -264,6 +265,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			// ExpireToken, with state_host: its join token runs out now,
 			// as 24 hours after `repose host add` (ENG-60, I-1700).
 			ExpireToken bool `json:"expire_token"`
+			// AddressesFull: every host address in the deployment is
+			// held, or free again with false (ENG-215, I-1754).
+			AddressesFull *bool `json:"addresses_full"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -271,6 +275,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		}
 		if body.Limit != nil {
 			f.SetHostLimit(*body.Limit)
+		}
+		if body.AddressesFull != nil {
+			f.SetHostAddressesFull(*body.AddressesFull)
 		}
 		if body.SetInstall {
 			f.SetHostInstall(body.InstallLine)
