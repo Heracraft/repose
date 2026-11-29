@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/heracraft/repose/internal/agentprompt"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
@@ -363,5 +364,48 @@ func TestAWaitingMessageGoesWithItsWindow(t *testing.T) {
 	}
 	if n := len(submitted(run)); n != 0 {
 		t.Fatalf("%d submit scripts after the window closed", n)
+	}
+}
+
+// ENG-232, I-1764: a Claude Code at its folder trust dialog has sent no
+// hook, so it reads idle, and the Enter a message ends with picks the
+// dialog's default, "No, exit". The submit script reads the screen
+// first and exits ExitTrustDialog (agentprompt.Guard); say refuses in
+// one sentence, keeps nothing waiting and records no delivery. The MCP
+// dialog is refused the same way, in its own words.
+func TestSayRefusesAnAgentAtItsDialog(t *testing.T) {
+	for _, tc := range []struct {
+		exit int
+		want string
+	}{
+		{agentprompt.ExitTrustDialog, "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it in its terminal, then send the message again"},
+		{agentprompt.ExitMCPDialog, "claude is asking whether to use an MCP server from the checkout's .mcp.json, so your message was not typed. Answer it in its terminal, then send the message again"},
+	} {
+		w, run, rec, _ := sayFixture(t)
+		run.Match["repose_pp="] = sysdep.RunResult{ExitCode: tc.exit}
+		out, err := w.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", Sender: "heracraft", FromOwner: true})
+		if err == nil {
+			t.Fatalf("exit %d: outcome %+v, want a refusal", tc.exit, out)
+		}
+		if sysdep.CodeOf(err) != CodeAtDialog || err.Error() != tc.want {
+			t.Fatalf("exit %d: refusal %q (%s), want %q (%s)", tc.exit, err.Error(), sysdep.CodeOf(err), tc.want, CodeAtDialog)
+		}
+		scripts := submitted(run)
+		if len(scripts) != 1 {
+			t.Fatalf("%d submit scripts, want 1", len(scripts))
+		}
+		if g, s := strings.Index(scripts[0], "capture-pane"), strings.Index(scripts[0], "send-keys"); g < 0 || s < 0 || g > s {
+			t.Fatalf("the screen is not read before the typing:\n%s", scripts[0])
+		}
+		if _, events, _ := rec.snapshot(); len(events) != 0 {
+			t.Fatalf("events = %v, want no delivery", events)
+		}
+		if n := w.PendingSays(); n != 0 {
+			t.Fatalf("%d messages waiting on a dialog, want none", n)
+		}
+		// A resent command is refused again, not answered "delivered".
+		if _, err := w.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", FromOwner: true}); sysdep.CodeOf(err) != CodeAtDialog {
+			t.Fatalf("resent: %v, want the refusal again", err)
+		}
 	}
 }

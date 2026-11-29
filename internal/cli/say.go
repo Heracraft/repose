@@ -69,7 +69,7 @@ func SayCmd(ctx context.Context, e *Env, projectArg, agent, text string) error {
 		// what the sender needs to pick one; it is printed as it is,
 		// without a code after it.
 		switch apiErr.Detail["reason"] {
-		case "several_agents", "no_agent", "not_running", "machine_unreachable":
+		case "several_agents", "no_agent", "not_running", "machine_unreachable", "at_dialog":
 			return exitf(ExitGeneric, "%s.", sayRefusalLine(apiErr.Message))
 		}
 	}

@@ -101,10 +101,11 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 the watching state and its clipboard panel; "copy" is handed to the page as the
 //	                 machine's own cut-text. GET /desktop -> f.DesktopPastes, what Send sent (I-1216)
 //	POST /say        {"agents": ["claude","codex-2"], "state": delivered|waiting, "replaced": bool,
-//	                 "reply": "text", "reply_ms": 1500}
-//	                 -> f.SetSayAgents, f.SetSayState and f.SetSayReply: which agents the machines run,
-//	                 what a `repose say` is answered with (I-1144), and the turn-ended event a
-//	                 delivered message gets back after reply_ms (I-1604; empty reply: none)
+//	                 "reply": "text", "reply_ms": 1500, "dialog": trust|mcp}
+//	                 -> f.SetSayAgents, f.SetSayState, f.SetSayReply and f.SetSayDialog: which agents
+//	                 the machines run, what a `repose say` is answered with (I-1144), the turn-ended
+//	                 event a delivered message gets back after reply_ms (I-1604; empty reply: none),
+//	                 and a dialog on the agent's screen that refuses it (I-1764; empty: none)
 //	POST /agents     {"project_id","agents": [{agent, window, state, agent_id?, terminal?}],"ssh_sessions","tmux_clients"}
 //	                 -> f.SetAgents, and f.SetSessions when either count is given
 //
@@ -575,6 +576,8 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			// agent (I-1604). Empty turns it off.
 			Reply   string `json:"reply"`
 			ReplyMS int    `json:"reply_ms"`
+			// Dialog is the dialog the agent's screen shows (I-1764).
+			Dialog string `json:"dialog"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -585,6 +588,7 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		}
 		f.SetSayState(body.State, body.Replaced)
 		f.SetSayReply(body.Reply, time.Duration(body.ReplyMS)*time.Millisecond)
+		f.SetSayDialog(body.Dialog)
 		w.WriteHeader(http.StatusNoContent)
 	})
 

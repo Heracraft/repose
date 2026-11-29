@@ -76,6 +76,7 @@ const (
 	reasonNotSent   = "the message could not be sent"
 	codeNoAgent     = "not_found"
 	codeSeveral     = "invalid_argument"
+	codeAtDialog    = "at_dialog"
 	deliverBatch    = 20
 	deliverInterval = time.Second
 	pollInterval    = 100 * time.Millisecond
@@ -96,12 +97,16 @@ var (
 
 // ErrAgent is the machine's refusal to pick a window: no agent is
 // running, the named window has none, or several are and the sender has
-// to name one. Detail is the machine's own sentence, which names the
-// windows, and is shown to the owner.
+// to name one; or the agent's terminal shows a dialog the message's
+// Enter would answer, so nothing was typed (DECISIONS I-1764). Detail is
+// the machine's own sentence, which names the windows or the dialog, and
+// is shown to the owner.
 type ErrAgent struct {
 	Detail string
 	// Several is set when the refusal is "pick one", not "there is none".
 	Several bool
+	// Dialog is set when the agent is at a dialog (at_dialog).
+	Dialog bool
 }
 
 func (e *ErrAgent) Error() string { return "say: " + e.Detail }
@@ -367,10 +372,10 @@ func answer(w *row) (*Say, error) {
 // sender gets. It is the other half of fail and refuse.
 func rowError(reason, refusal string) error {
 	switch reason {
-	case codeNoAgent, codeSeveral:
-		// The machine's own sentence names the windows, which is the
-		// whole value of the refusal.
-		return &ErrAgent{Detail: refusal, Several: reason == codeSeveral}
+	case codeNoAgent, codeSeveral, codeAtDialog:
+		// The machine's own sentence names the windows, or the dialog,
+		// which is the whole value of the refusal.
+		return &ErrAgent{Detail: refusal, Several: reason == codeSeveral, Dialog: reason == codeAtDialog}
 	case reasonNoAnswer:
 		return ErrTimeout
 	case reasonNoHost, reasonNoWake, reasonNotSent, "":
@@ -652,11 +657,12 @@ func (s *Service) fail(ctx context.Context, id uuid.UUID, reason string) {
 }
 
 // refuse records the machine's own refusal. detail is the machine's
-// sentence and is kept only for the two refusals that name the agent
-// windows, which is what the sender reads to pick one; it is stored
-// beside the message it belongs to and reaches no log line.
+// sentence and is kept only for the refusals that name the agent
+// windows, which is what the sender reads to pick one, and the one that
+// names the dialog in the way (I-1764); it is stored beside the message
+// it belongs to and reaches no log line.
 func (s *Service) refuse(ctx context.Context, id uuid.UUID, code, detail string) {
-	if code != codeNoAgent && code != codeSeveral {
+	if code != codeNoAgent && code != codeSeveral && code != codeAtDialog {
 		detail = ""
 	}
 	if _, err := s.pool.Exec(ctx,

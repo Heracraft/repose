@@ -9,13 +9,14 @@ const guestSource = readFileSync(join(repo, 'internal', 'guestd', 'sample', 'say
 const apiSource = readFileSync(join(repo, 'internal', 'api', 'http', 'say.go'), 'utf8');
 const serviceSource = readFileSync(join(repo, 'internal', 'api', 'say', 'say.go'), 'utf8');
 
-/** The five refusal reasons internal/api/http/say.go's sayErr can send. */
+/** The six refusal reasons internal/api/http/say.go's sayErr can send. */
 const REASONS = [
 	'text_too_long',
 	'not_running',
 	'machine_unreachable',
 	'no_agent',
-	'several_agents'
+	'several_agents',
+	'at_dialog'
 ] as const;
 
 function refusal(reason: string, code = 'conflict'): ApiError {

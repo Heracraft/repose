@@ -135,6 +135,8 @@ An agent at its prompt, or waiting for your permission, gets the message at once
 
 An agent with [no terminal](#agent-states) can't take a message: `repose say` refuses with `claude runs outside a terminal repose can type into`, and the dashboard's box says the same. Write to it where it runs.
 
+An agent showing a dialog in its terminal isn't typed into, because the Enter that sends the message would answer the dialog: Claude Code's "Is this a project you trust?" answers "No, exit" and quits. That dialog shows when you start Claude Code yourself in a folder it hasn't seen; repose trusts the folders it starts agents in. `repose say` exits 1 with `claude is asking whether you trust the folder it started in, so your message was not typed. Answer it in its terminal, then send the message again.` Claude Code's dialog for a server in the checkout's `.mcp.json`, and Codex's folder trust, are refused the same way.
+
 `--agent WINDOW` picks the agent when the machine runs more than one; without it, a machine with several names their windows and sends nothing. A [trigger's run](/docs/triggers) takes a message only when you name its window or it is the machine's only agent. The dashboard sends to the agent named under the box. Full options are under [`repose say`](/docs/cli#repose-say-project-message).
 
 A delivered message is an event, so `repose events` and the project page show that the agent got one and who sent it. The message itself is never in an event, a log line or a notification.

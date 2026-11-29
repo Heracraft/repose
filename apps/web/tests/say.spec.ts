@@ -203,6 +203,30 @@ test("a refusal is said in the dashboard's words and the text comes back", async
 	await expect(thread(page)).toHaveCount(0);
 });
 
+// ENG-232, I-1764: a Claude Code at its folder trust dialog reads idle,
+// and the Enter a message ends with would answer "No, exit". The machine
+// types nothing and the box says so in the dashboard's words.
+test('an agent at a dialog in its terminal is not typed into, and the text comes back', async ({
+	page
+}) => {
+	const p = await withAgents('say-at-dialog', [
+		{ agent: 'claude', window: 'claude', state: 'idle' }
+	]);
+	await setSay({ agents: ['claude'], dialog: 'trust' });
+	await page.goto(`/projects/${p.id}`);
+
+	const field = convo(page).getByLabel('Message for claude');
+	await field.fill('run the tests');
+	await field.press('Enter');
+
+	await expect(convo(page).getByTestId('convo-error')).toHaveText(
+		'The agent is waiting on a dialog in its terminal, so the message was not typed. Answer it there, then send the message again.'
+	);
+	await expect(field).toHaveValue('run the tests');
+	await expect(thread(page)).toHaveCount(0);
+	expect((await says()).filter((s) => s.project_id === p.id)).toHaveLength(0);
+});
+
 test('a failed send says so once, under the field, and keeps the text', async ({ page }) => {
 	const p = await withAgents('say-failed', [
 		{ agent: 'claude', window: 'claude', state: 'needs_input' }

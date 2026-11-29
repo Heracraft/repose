@@ -100,6 +100,10 @@ func (m *Manager) answerQuestion(ctx context.Context, c *hostdv1.AnswerQuestion)
 	return nil
 }
 
+// CodeAtDialog is guestd's SayToAgent refusal when the agent's terminal
+// shows a dialog the message's Enter would answer (DECISIONS I-1764).
+const CodeAtDialog = "at_dialog"
+
 // sayToAgent relays a message the owner typed to the guest's agent
 // (DECISIONS I-1144). The text is tenant content and is not logged; a
 // guest that is not running has no agent to say it to.
@@ -128,8 +132,11 @@ func (m *Manager) sayToAgent(ctx context.Context, c *hostdv1.SayToAgent) (*hostd
 	})
 	if err != nil {
 		if re, ok := vsockclient.IsRemote(err); ok {
-			if re.Code == CodeNotFound || re.Code == CodeInvalidArgument {
-				return nil, errf(re.Code, "guestd SayToAgent: %s", re.Message)
+			// The sender reads these sentences as they are (they name
+			// the windows, or the dialog in the way), so nothing is put
+			// in front of them (DECISIONS I-1764).
+			if re.Code == CodeNotFound || re.Code == CodeInvalidArgument || re.Code == CodeAtDialog {
+				return nil, errf(re.Code, "%s", re.Message)
 			}
 			return nil, errf(CodeInternal, "guestd SayToAgent: %s: %s", re.Code, re.Message)
 		}

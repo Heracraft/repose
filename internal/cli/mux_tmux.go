@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/heracraft/repose/internal/agentprompt"
 	"github.com/heracraft/repose/internal/agentwindow"
 	"github.com/heracraft/repose/internal/multiplexer"
 )
@@ -493,24 +494,14 @@ func claudeTrustScript(dir string, appr mcpApprovals) string {
 
 func codexTrustScript(dir string) string { return agentwindow.CodexTrustScript(dir) }
 
-// agentDialogs are lines an agent's dialog shows that a typed prompt
-// must not answer: Claude Code's folder trust dialog, in the wording of
-// 2.1.283 and of earlier releases, and Codex's (0.157). Matching them only
-// stops the CLI from typing; it never presses a key in the dialog (I-486,
-// I-544, I-283's rejected answer).
-var agentDialogs = []string{
-	"Yes, I trust this folder",
-	"Is this a project you created or one you trust",
-	"Do you trust the files in this folder?",
-	"Trust this folder? Codex",
-	mcpjsonDialog,
-}
+// agentDialogs are internal/agentprompt's Dialogs, the lines of a dialog
+// a typed prompt must not answer, which guestd's `repose say` reads too
+// (I-486, I-544, I-1764). Matching them only stops the CLI from typing;
+// it never presses a key in the dialog.
+var agentDialogs = agentprompt.Dialogs
 
-// mcpjsonDialog is the line of Claude Code's dialog for a server in the
-// checkout's .mcp.json it has no answer for, shown outside
-// bypassPermissions (2.1.283). Its default leaves the server off, so a
-// typed Enter would answer it (I-556).
-const mcpjsonDialog = "New MCP server found in this project"
+// mcpjsonDialog is Claude Code's .mcp.json dialog line (I-556).
+const mcpjsonDialog = agentprompt.MCPDialog
 
 // agentDisplayNames are the names the CLI's messages give the agents
 // (docs/features/agents.md).
