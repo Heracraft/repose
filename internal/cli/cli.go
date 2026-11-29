@@ -2096,8 +2096,10 @@ func newSayCmd(envJSON func(*cobra.Command) (*Env, error), env func() (*Env, err
 			"the agent's own terminal, so the agent reads it as if you had typed it there.\n" +
 			"An agent at its prompt gets it at once; one in the middle of a turn gets it\n" +
 			"when the turn ends, and a second message replaces the one still waiting.\n" +
-			"The message is one quoted argument. --agent WINDOW picks one agent when the\n" +
-			"machine runs more than one.",
+			"A Claude Code with no terminal, such as Claude Desktop's, gets it at once\n" +
+			"through its own inbox. The message is one quoted argument. --agent WINDOW\n" +
+			"picks one agent when the machine runs more than one; a Claude Code with no\n" +
+			"terminal is named by the AGENT_ID repose ps --json shows.",
 		Example: "  repose say \"run the tests before you commit\"\n  repose say todo-app \"use the staging database\"\n  repose say --agent codex-2 \"leave the migration alone\"",
 		Args: func(cmd *cobra.Command, args []string) error {
 			switch len(args) {
@@ -2126,7 +2128,7 @@ func newSayCmd(envJSON func(*cobra.Command) (*Env, error), env func() (*Env, err
 		},
 	}
 	cmd.Flags().Bool("json", false, "print the message as JSON")
-	cmd.Flags().StringVar(&agent, "agent", "", "the agent `WINDOW` to speak to, as repose ps names it")
+	cmd.Flags().StringVar(&agent, "agent", "", "the agent `WINDOW` to speak to, as repose ps names it, or the agent_id of a Claude Code with no terminal")
 	return cmd
 }
 

@@ -95,6 +95,23 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	sort.Strings(windows)
 	window := body.Agent
+	inbox := false
+	// A Claude Code with no terminal, named by its agent_id, takes the
+	// message through its inbox (DECISIONS I-1766): delivered at once,
+	// under the agent's name, as guestd answers. Any other windowless
+	// agent is refused in guestd's words.
+	if p.Signals != nil && window != "" {
+		for _, a := range p.Signals.Agents {
+			if a.Window != "" || a.AgentID != window {
+				continue
+			}
+			if a.Agent != "claude" {
+				return errf("conflict", "%s runs outside a terminal repose can type into", a.Agent).withDetail(map[string]any{"reason": "no_agent"})
+			}
+			windows, window, inbox = []string{a.Agent}, a.Agent, true
+			break
+		}
+	}
 	switch {
 	case window != "" && !slices.Contains(windows, window):
 		if len(windows) == 0 {
@@ -110,7 +127,7 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	case window == "":
 		window = windows[0]
 	}
-	if f.sayDialog != "" {
+	if f.sayDialog != "" && !inbox {
 		// internal/guestd/sample/say.go atDialog's words.
 		what := "whether you trust the folder it started in"
 		if f.sayDialog == "mcp" {

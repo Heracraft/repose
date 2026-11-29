@@ -132,6 +132,11 @@ setup_claude() {
         # none; "default" from the user or the laptop is theirs.
         | if ($platform | has("tui")) and (has("tui") | not)
           then .tui = $platform.tui else . end
+        # Cross-session messages delivered without a hold (I-1766), so
+        # `repose say` reaches a Claude Code with no terminal, only where
+        # the user chose nothing; their "hold" or "refuse" is theirs.
+        | if ($platform | has("crossSessionInbound")) and (has("crossSessionInbound") | not)
+          then .crossSessionInbound = $platform.crossSessionInbound else . end
       ' "$settings" "$platform_claude" | write_atomic "$settings" 0600
     else
       echo "repose-agent-setup: $settings is not valid JSON; leaving it alone" >&2

@@ -498,6 +498,13 @@ func (s *Server) AgentEvent(agent, window, kind, summary string) {
 	s.agentEventOf(agent, window, "", kind, summary)
 }
 
+// AgentEventOf is AgentEvent with the agent's id (the
+// sample.AgentEventIDEmitter interface): a say posted to a windowless
+// Claude Code's inbox (DECISIONS I-1766).
+func (s *Server) AgentEventOf(agent, window, agentID, kind, summary string) {
+	s.agentEventOf(agent, window, agentID, kind, summary)
+}
+
 func (s *Server) agentEventOf(agent, window, agentID, kind, summary string) {
 	s.triggers.OnAgentEvent(window, kind, summary, "", "")
 	s.enqueue(&guestdv1.Notify{N: &guestdv1.Notify_AgentEvent{

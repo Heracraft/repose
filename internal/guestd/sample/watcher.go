@@ -224,6 +224,8 @@ type Watcher struct {
 	// runs (SetRunWindows, I-1356). nil means none, which is what a
 	// guestd without a runner has.
 	runWindows func() map[string]bool
+	// self is the guestd binary `claude-inbox` runs from (SetSelf).
+	self string
 }
 
 // NewWatcher builds a watcher. now may be nil for time.Now.

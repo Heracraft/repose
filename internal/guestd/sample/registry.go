@@ -92,6 +92,10 @@ type agentRecord struct {
 	announced  string
 	lastCPU    uint64
 	lastActive time.Time
+	// said is how many inbox deliveries (I-1766) have not yet been
+	// matched to a prompt hook, saidAt when the last one went in.
+	said   int
+	saidAt time.Time
 }
 
 // AgentIDEmitter is an Emitter that also carries an agent's id with its

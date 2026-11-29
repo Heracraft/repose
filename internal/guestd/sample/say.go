@@ -114,10 +114,23 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 		w.mu.Unlock()
 		return out, nil
 	}
-	window, err := w.sayWindow(r.Window, runs)
+	window, inbox, err := w.sayWindow(r.Window, runs)
 	if err != nil {
 		w.mu.Unlock()
 		return SayOutcome{}, err
+	}
+	if inbox != nil {
+		// A Claude Code with no terminal: posted to its own inbox, at
+		// once, whatever its state, since Claude Code queues it itself
+		// (DECISIONS I-1766).
+		to := inboxTarget{proc: inbox.ID, agent: inbox.Agent, socket: inbox.Inbox, pid: inbox.pid}
+		w.mu.Unlock()
+		out, err := w.sayInbox(ctx, r, to)
+		if err != nil {
+			return SayOutcome{}, err
+		}
+		w.rememberSay(r.ID, out)
+		return out, nil
 	}
 	ws := w.windows[window]
 	if ws.source == multiplexer.Herdr {
@@ -197,7 +210,8 @@ func (w *Watcher) triggerRuns() map[string]bool {
 
 // sayWindow resolves the window a message is for, out of the windows the
 // agents list shows (Signals) and runs, the ones the trigger registry
-// says hold its own runs. The caller holds the lock.
+// says hold its own runs, or the Claude Code with no terminal whose inbox
+// it goes to (inbox, DECISIONS I-1766). The caller holds the lock.
 //
 // An empty name means the machine's one agent, whatever its window is
 // called: with several the refusal names them, so the sender picks with
@@ -206,8 +220,11 @@ func (w *Watcher) triggerRuns() map[string]bool {
 // user has an agent of their own: a 03:00 sweep must not turn an ordinary
 // `repose say` into `several_agents` (I-1256). It is still the one agent
 // running when it is the only one, and `--agent t-apply` reaches a run
-// either way.
-func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, error) {
+// either way. A Claude Code outside any terminal with an inbox is one of
+// the user's agents and is named by its agent_id, as `repose ps` shows
+// it, or by "claude" when no window has that name and it is the only
+// such Claude.
+func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, *agentRecord, error) {
 	var all, mine []string
 	for name := range w.windows {
 		all = append(all, name)
@@ -217,27 +234,67 @@ func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, error) {
 	}
 	sort.Strings(all)
 	sort.Strings(mine)
+	inboxes := w.inboxRecords()
 	if want != "" {
-		if _, ok := w.windows[want]; !ok {
-			if len(all) == 0 {
-				return "", w.noAgentToType()
-			}
-			return "", sysdep.NotFound("no agent in window %s; the agents here are %s", want, strings.Join(all, ", "))
+		if _, ok := w.windows[want]; ok {
+			return want, nil, nil
 		}
-		return want, nil
+		var named []*agentRecord
+		for _, r := range inboxes {
+			if w.WireID(r.ID) == want {
+				return "", r, nil
+			}
+			if r.Agent == want {
+				named = append(named, r)
+			}
+		}
+		switch {
+		case len(named) == 1:
+			return "", named[0], nil
+		case len(named) > 1:
+			return "", nil, sysdep.Invalid("%d agents are running: %s. Name one with --agent", len(named), strings.Join(w.inboxNames(named), ", "))
+		case len(all) == 0 && len(inboxes) == 0:
+			return "", nil, w.noAgentToType()
+		}
+		return "", nil, sysdep.NotFound("no agent in window %s; the agents here are %s", want, strings.Join(append(all, w.inboxNames(inboxes)...), ", "))
 	}
 	names := mine
-	if len(names) == 0 {
+	if len(names) == 0 && len(inboxes) == 0 {
 		names = all
 	}
-	switch len(names) {
-	case 0:
-		return "", w.noAgentToType()
-	case 1:
-		return names[0], nil
-	default:
-		return "", sysdep.Invalid("%d agents are running: %s. Name one with --agent", len(names), strings.Join(names, ", "))
+	switch {
+	case len(names)+len(inboxes) == 0:
+		return "", nil, w.noAgentToType()
+	case len(names) == 1 && len(inboxes) == 0:
+		return names[0], nil, nil
+	case len(names) == 0 && len(inboxes) == 1:
+		return "", inboxes[0], nil
 	}
+	list := append(names, w.inboxNames(inboxes)...)
+	return "", nil, sysdep.Invalid("%d agents are running: %s. Name one with --agent", len(list), strings.Join(list, ", "))
+}
+
+// inboxRecords are the registry's Claude Code records that have an
+// inbox, oldest process first; called with mu held.
+func (w *Watcher) inboxRecords() []*agentRecord {
+	var out []*agentRecord
+	for _, r := range w.agents {
+		if r.Agent == "claude" && r.Inbox != "" {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// inboxNames are the names a refusal lists inbox records by: the agent_id
+// `--agent` takes, with what it is.
+func (w *Watcher) inboxNames(recs []*agentRecord) []string {
+	out := make([]string, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, w.WireID(r.ID)+" ("+r.Agent+", no terminal)")
+	}
+	return out
 }
 
 // noAgentToType is the refusal when no window has an agent: an agent

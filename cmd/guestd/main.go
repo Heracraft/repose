@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/heracraft/repose/internal/guestd"
+	"github.com/heracraft/repose/internal/guestd/sample"
 	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/vsockrpc"
 )
@@ -37,6 +38,8 @@ func run() error {
 			return nil
 		case "call":
 			return runCall(os.Args[2:])
+		case sample.InboxSubcommand:
+			os.Exit(runClaudeInbox(os.Stdin))
 		}
 	}
 

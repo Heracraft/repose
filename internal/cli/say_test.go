@@ -120,3 +120,20 @@ func TestSayToAnAgentAtItsDialog(t *testing.T) {
 		t.Fatalf("stdout %q, %d stored", out.buf.String(), len(fake.Says()))
 	}
 }
+
+// TestSayToAClaudeWithNoTerminal (ENG-256, I-1766): a Claude Code with
+// no terminal is named by its agent_id and takes the message through
+// its inbox, which the line names by the agent.
+func TestSayToAClaudeWithNoTerminal(t *testing.T) {
+	e, p, fake, out := sayTestEnv(t)
+	fake.SetAgents(p.ID, []fakeapi.AgentSignal{{Agent: "claude", State: "idle", AgentID: "a3e81b07c4d29f560"}})
+	if err := SayCmd(context.Background(), e, p.Name, "a3e81b07c4d29f560", "run the tests"); err != nil {
+		t.Fatalf("say: %v", err)
+	}
+	if got := out.buf.String(); got != "Sent to claude.\n" {
+		t.Fatalf("output = %q", got)
+	}
+	if s := fake.Says(); len(s) != 1 || s[0].Window != "claude" {
+		t.Fatalf("the api got %+v", s)
+	}
+}

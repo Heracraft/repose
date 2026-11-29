@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1189 entries.
+1190 entries.
 
 ## Scope
 
@@ -1191,7 +1191,7 @@ pointer, not a summary.
 - **I-1670** On macOS the edge tunnel is wireguard-go on a NIC of the same netstack: the gateway's SSH to a guest's port 22 is spliced to the guest from the edge's own address, a guest's hook-ingest connection leaves the tunnel with the guest's own address, and hostd's api connections, registration included, are dials on that NIC (d2-net, design 2 program, 2026-11-26) — L39715
 - **I-1674** The landing gets a band "03 Your hardware" between 02 Safety and Pricing (amended the same day, below; first drafted as "03 Your Mac"): four measured comparisons, on one M4 Mac mini, of each sandbox as its own Virtualization.framework VM against every sandbox inside one Linux VM (start, snapshots, idle memory, a restart through repose), every figure read from `apps/web/src/lib/data/mac-figures.ts`; held on branch `landing-d2` until design 2 ships (landing-d2, design 2 program, 2026-11-26) — L39722
 - **I-1672** A machine parked on a Mac that waits for the Mac's user to log in has a state of its own on the api, `parked: {since, waits_for: "login"}`, and is never called not answering, never offered a restart and never restarted by a start (d2-runtime, design 2 program, 2026-11-26) — L39731
-- **I-1676** An agent is one running agent process, keyed `pid:starttime`; guestd keeps an agent registry for the agents with no terminal repose can see, fed by their hooks, so Claude Desktop's "Open in Claude" session is listed with its state (agent-registry, stage 1 of docs/proposals/2026-11-26-agent-model.md, 2026-11-26) — L39738
+- **I-1676** An agent is one running agent process, keyed `pid:starttime`; guestd keeps an agent registry for the agents with no terminal repose can see, fed by their hooks, so Claude Desktop's "Open in Claude" session is listed with its state (agent-registry, stage 1 of docs/proposals/2026-11-26-agent-model.md, 2026-11-26) — amended by I-1766; L39738
 - **I-1678** The lists say `no terminal` where a window name goes for an agent outside any terminal, and the two commands that need a terminal say where it runs instead of failing as if it were gone (agent-registry, 2026-11-26) — L39750
 - **I-1680** On a Mac without the appliance, a start sized below what a machine gets with the host to itself says so (hostd reports the size its VM got, the api keeps it, `repose start`, `run`, `ls` and `status` print one line), and a start or create the host refuses for room leaves the machine as it was: a refused start leaves it stopped, every host (d2-core, design 2 build, 2026-11-27) — L39756
 - **I-1682** On a Mac without the appliance an idle machine rests as a save file whenever the user's session is unlocked, giving all its memory back; the moment the screen locks hostd restores every machine resting as a save, which then rests by pause through the lock, and a minute into the unlock saves it again; nothing is saved while the screen is locked; and what a machine's saved memory waits for is said on the api (d2-core, design 2 build, 2026-11-27) — partly amended by I-1712; partly amended by I-1726; L39761
@@ -1221,3 +1221,4 @@ pointer, not a summary.
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
 - **I-1764** `repose say` and the dashboard's Messages box read the agent's screen before they type, and refuse in one sentence when it shows a dialog the message's Enter would answer; checkouts are not pre-trusted at boot (ai-say, agent integration batch, 2026-11-29) — L39971
+- **I-1766** `repose say` and the dashboard's Messages box reach a Claude Code with no terminal through its own inbox socket, and the machines set `crossSessionInbound: "accept"` where the user chose nothing (ai-say, agent integration batch, 2026-11-29) — L39981
