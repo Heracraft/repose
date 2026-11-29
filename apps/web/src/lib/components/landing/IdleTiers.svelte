@@ -13,7 +13,7 @@
 		{ name: 'docs-refresh', state: 'paused', action: 'resumes in ms', mem: 36 },
 		{ name: 'cve-triage', state: 'frozen', action: 'thaws on connect', mem: 0 },
 		{ name: 'billing-v2', state: 'frozen', action: 'thaws on connect', mem: 0 },
-		{ name: 'mobile-sync', state: 'frozen', action: 'thaws on connect', mem: 0 }
+		{ name: 'mobile-sync', state: 'stopped', action: 'starts on attach', mem: 0 }
 	] as const;
 
 	const FROZEN_SINCE = '2026-01-01T00:00:00Z';
@@ -154,6 +154,22 @@
 	}
 	.it-dot--paused {
 		background: var(--hk-text-3);
+	}
+	/* Stopped: nothing running and nothing held, so a hollow dot and no frost. */
+	.it-badge--stopped {
+		color: var(--hk-text-3);
+	}
+	.it-dot--stopped {
+		border: 1.5px solid var(--hk-text-3);
+		background: transparent;
+	}
+	.it-row--stopped .it-mem {
+		height: auto;
+		background: transparent;
+		overflow: visible;
+	}
+	.it-row--stopped .it-mem-empty {
+		color: var(--hk-text-3);
 	}
 	.it-mem {
 		display: flex;

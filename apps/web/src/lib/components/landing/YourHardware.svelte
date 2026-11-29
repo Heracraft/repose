@@ -8,14 +8,14 @@
 	<ul class="yh-list">
 		<li>
 			<strong>Your own hardware is already fast enough.</strong>
-			<span>Linux server or Mac mini — first host free, no per-minute meter.</span>
+			<span>x86 server or Mac mini — first host free, no per-minute meter.</span>
 		</li>
 		<li>
 			<strong>Reach it from anywhere.</strong>
 			<span>No port forwarding, no static IP, no VPN to configure.</span>
 		</li>
 		<li>
-			<strong>Real physical cores, either way.</strong>
+			<strong>Real physical cores.</strong>
 			<span>On your own box, or on repose Cloud when you don't want to manage hardware.</span>
 		</li>
 	</ul>

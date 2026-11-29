@@ -1,210 +1,105 @@
 <!--
-  02 Always on: horizontal scroll-driven expanding cards.
-  Natural viewport scroll drives 2.1 -> 2.2 -> 2.3 (zero empty runway gap).
-  Collapsed cards act as clean architectural book-spines with a subtle
-  bottom cue + icon so they never look like half-empty boxes.
+  01 Always on: three use-case cards that widen one at a time.
+  From 960px wide (and 720px tall, without reduced motion), the band
+  holds the page still: once its top reaches the site header, the wheel
+  opens Development, Scheduled and Webhooks in turn, and only after the
+  last does the page scroll on; on the way back up it closes them in
+  reverse before the page moves. The band keeps its own height, so
+  nothing around it is padded. One card per gesture: a change waits
+  STEP_MS and a fresh WHEEL_PX of travel, so a trackpad's momentum cannot
+  run through all three. Keyboard and scrollbar scrolling pass through,
+  and a click opens a card. Narrower, the cards stack open.
 -->
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, type Snippet } from 'svelte';
 
-	let trackEl: HTMLElement | undefined = $state();
+	let { head }: { head?: Snippet } = $props();
+
+	const LAST = 2;
+	const STEP_MS = 650;
+	const WHEEL_PX = 60;
+	// The gap between the site header and the band's top while it holds.
+	const GAP = 16;
+	let band: HTMLElement | undefined = $state();
 	let active = $state(0);
-	let manualUntil = 0;
-
-	function pick(idx: number) {
-		active = idx;
-		manualUntil = Date.now() + 900;
-	}
 
 	onMount(() => {
-		const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-		if (reduced) return;
+		const media = window.matchMedia(
+			'(min-width: 960px) and (min-height: 720px) and (prefers-reduced-motion: no-preference)'
+		);
+		let acc = 0;
+		let last = 0;
+		const anchor = () =>
+			(document.querySelector('.site-header')?.getBoundingClientRect().bottom ?? 0) + GAP;
 
-		let raf = 0;
-		const update = () => {
-			raf = 0;
-			if (!trackEl || window.innerWidth < 960) return;
-			if (Date.now() < manualUntil) return;
-			const rect = trackEl.getBoundingClientRect();
-			const vh = window.innerHeight || 900;
-			const progress = Math.max(0, Math.min(1, (vh * 0.62 - rect.top) / (vh * 0.56)));
-			active = progress < 0.34 ? 0 : progress < 0.72 ? 1 : 2;
+		const onWheel = (e: WheelEvent) => {
+			if (!media.matches || !band || e.ctrlKey) return;
+			const dy = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? window.innerHeight : 1);
+			if (!dy) return;
+			const down = dy > 0;
+			if (down ? active >= LAST : active <= 0) return;
+			const a = anchor();
+			const top = band.getBoundingClientRect().top;
+			// Held when the band stands at the anchor, or this wheel would
+			// carry its top across it.
+			const at = Math.abs(top - a) < 2;
+			const crossing = down ? top > a && top - dy <= a : top < a && top - dy >= a;
+			if (!at && !crossing) return;
+			e.preventDefault();
+			if (!at) {
+				window.scrollBy(0, top - a);
+				acc = 0;
+				last = performance.now();
+				return;
+			}
+			acc += dy;
+			const now = performance.now();
+			if (now - last < STEP_MS || Math.abs(acc) < WHEEL_PX) return;
+			active += down ? 1 : -1;
+			acc = 0;
+			last = now;
 		};
-		const onScroll = () => {
-			if (!raf) raf = requestAnimationFrame(update);
-		};
-		update();
-		window.addEventListener('scroll', onScroll, { passive: true });
-		window.addEventListener('resize', onScroll, { passive: true });
-		return () => {
-			window.removeEventListener('scroll', onScroll);
-			window.removeEventListener('resize', onScroll);
-			if (raf) cancelAnimationFrame(raf);
-		};
+		window.addEventListener('wheel', onWheel, { passive: false });
+		return () => window.removeEventListener('wheel', onWheel);
 	});
 </script>
 
-<div class="uc-track" bind:this={trackEl} data-testid="use-cases-stack">
-	<div class="uc-row">
-		<!-- Card 1: Development -->
-		<!-- svelte-ignore a11y_click_events_have_key_events -->
-		<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-		<article class="uc-card" class:is-open={active === 0} onclick={() => pick(0)}>
-			<div class="uc-head">
-				<p class="label num"><span class="n">1.1 </span>Development</p>
-				<h3 class="item-title">Your tools and secrets, ready</h3>
-				<p class="copy">
-					Bring your own setup and chosen credentials. When an agent hits a missing key, it asks
-					you directly instead of stalling.
-				</p>
-			</div>
-			<div class="uc-body" aria-hidden="true">
-				<div class="uc-stage">
-					<div class="uc-bg-win">
-						<div class="uc-bg-bar">
-							<span class="uc-dot uc-dot--on"></span>
-							<span class="uc-mono">payments-api</span>
-							<span class="uc-tag">tools + gh synced</span>
-						</div>
-						<div class="uc-bg-lines">
-							<span>Running integration tests against checkout…</span>
-							<span>Missing env STRIPE_TEST_KEY — waiting for secret</span>
-						</div>
-					</div>
-					<div class="uc-popover">
-						<div class="uc-pop-h">
-							<svg
-								class="uc-ico uc-ico--warn"
-								viewBox="0 0 16 16"
-								width="13"
-								height="13"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.5"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-								aria-hidden="true"
-							>
-								<circle cx="5.5" cy="8" r="2.75" />
-								<path d="M8.25 8h5.5m-1.75 0v2m-2-2v1.5" />
-							</svg>
-							<span>Agent requested a secret</span>
-						</div>
-						<div class="uc-pop-row">
-							<code class="uc-key">STRIPE_TEST_KEY</code>
-							<span class="uc-pill">Grant</span>
-						</div>
-					</div>
+<div class="uc-band" bind:this={band}>
+	{#if head}{@render head()}{/if}
+	<div class="uc-track" data-testid="use-cases-stack">
+		<div class="uc-row">
+			<!-- Card 1: Development -->
+			<!-- svelte-ignore a11y_click_events_have_key_events -->
+			<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+			<article class="uc-card" class:is-open={active === 0} onclick={() => (active = 0)}>
+				<div class="uc-head">
+					<p class="label num"><span class="n">1.1 </span>Development</p>
+					<h3 class="item-title">Your tools and secrets, ready</h3>
+					<p class="copy">
+						Bring your own setup and chosen credentials. When an agent hits a missing key, it asks
+						you directly instead of stalling.
+					</p>
 				</div>
-			</div>
-			<div class="uc-peek" aria-hidden="true">
-				<svg
-					class="uc-ico"
-					viewBox="0 0 16 16"
-					width="13"
-					height="13"
-					fill="none"
-					stroke="currentColor"
-					stroke-width="1.5"
-					stroke-linecap="round"
-					stroke-linejoin="round"
-				>
-					<circle cx="5.5" cy="8" r="2.75" />
-					<path d="M8.25 8h5.5m-1.75 0v2m-2-2v1.5" />
-				</svg>
-				<span>Secret prompts &amp; logins</span>
-			</div>
-		</article>
-
-		<!-- Card 2: Scheduled -->
-		<!-- svelte-ignore a11y_click_events_have_key_events -->
-		<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-		<article class="uc-card" class:is-open={active === 1} onclick={() => pick(1)}>
-			<div class="uc-head">
-				<p class="label num"><span class="n">1.2 </span>Scheduled</p>
-				<h3 class="item-title">Work that finishes while you sleep</h3>
-				<p class="copy">
-					Nightly dependency updates, flaky-test sweeps, or long refactors — with your laptop shut.
-				</p>
-			</div>
-			<div class="uc-body" aria-hidden="true">
-				<div class="uc-stage">
-					<div class="uc-bg-win uc-bg-fade">
-						<div class="uc-bg-bar">
-							<svg
-								class="uc-ico"
-								viewBox="0 0 16 16"
-								width="13"
-								height="13"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.5"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-								aria-hidden="true"
-							>
-								<circle cx="8" cy="8" r="5.75" />
-								<path d="M8 4.75V8l2.25 1.5" />
-							</svg>
-							<span class="uc-mono">02:00 UTC</span>
-							<span class="uc-tag">laptop closed</span>
+				<div class="uc-body" aria-hidden="true">
+					<div class="uc-stage">
+						<div class="uc-bg-win">
+							<div class="uc-bg-bar">
+								<span class="uc-dot uc-dot--on"></span>
+								<span class="uc-mono">payments-api</span>
+								<span class="uc-tag">tools + gh synced</span>
+							</div>
+							<div class="uc-bg-lines">
+								<span>Running integration tests against checkout…</span>
+								<span>Missing env STRIPE_TEST_KEY — waiting for secret</span>
+							</div>
 						</div>
-						<div class="uc-bg-lines">
-							<span>Woke sandbox · pulled main</span>
-							<span>Upgraded 14 packages · all checks green</span>
-						</div>
-					</div>
-					<div class="uc-popover">
-						<div class="uc-pop-h">
-							<span class="uc-dot uc-dot--on"></span>
-							<span class="uc-mono">PR #142</span>
-							<span class="uc-diff"><i class="add">+135</i> <i class="del">-42</i></span>
-						</div>
-						<p class="uc-pop-sub">Ready for morning review</p>
-					</div>
-				</div>
-			</div>
-			<div class="uc-peek" aria-hidden="true">
-				<svg
-					class="uc-ico"
-					viewBox="0 0 16 16"
-					width="13"
-					height="13"
-					fill="none"
-					stroke="currentColor"
-					stroke-width="1.5"
-					stroke-linecap="round"
-					stroke-linejoin="round"
-				>
-					<circle cx="8" cy="8" r="5.75" />
-					<path d="M8 4.75V8l2.25 1.5" />
-				</svg>
-				<span>Nightly &amp; cron runs</span>
-			</div>
-		</article>
-
-		<!-- Card 3: Webhooks -->
-		<!-- svelte-ignore a11y_click_events_have_key_events -->
-		<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-		<article class="uc-card" class:is-open={active === 2} onclick={() => pick(2)}>
-			<div class="uc-head">
-				<p class="label num"><span class="n">1.3 </span>Webhooks</p>
-				<h3 class="item-title">Wake an agent on any event</h3>
-				<p class="copy">
-					Trigger from a security advisory, failing alert, or PR. Reproduce in isolation and open a
-					fix.
-				</p>
-			</div>
-			<div class="uc-body" aria-hidden="true">
-				<div class="uc-stage uc-stage--grid">
-					<div class="uc-pipe">
-						<div class="uc-node">
-							<span class="uc-node-k">
+						<div class="uc-popover">
+							<div class="uc-pop-h">
 								<svg
-									class="uc-ico"
+									class="uc-ico uc-ico--warn"
 									viewBox="0 0 16 16"
-									width="12"
-									height="12"
+									width="13"
+									height="13"
 									fill="none"
 									stroke="currentColor"
 									stroke-width="1.5"
@@ -212,42 +107,171 @@
 									stroke-linejoin="round"
 									aria-hidden="true"
 								>
-									<path d="M9.5 2L4.25 8.75H8L6.5 14l5.25-6.75H8L9.5 2z" />
+									<circle cx="5.5" cy="8" r="2.75" />
+									<path d="M8.25 8h5.5m-1.75 0v2m-2-2v1.5" />
 								</svg>
-								Webhook
-							</span>
-							<span class="uc-node-v">CVE alert</span>
-						</div>
-						<span class="uc-link"></span>
-						<div class="uc-node">
-							<span class="uc-node-k">Isolated VM</span>
-							<span class="uc-node-v">Reproduce &amp; patch</span>
-						</div>
-						<span class="uc-link"></span>
-						<div class="uc-node">
-							<span class="uc-node-k">Output</span>
-							<span class="uc-node-v">Fix PR opened</span>
+								<span>Agent requested a secret</span>
+							</div>
+							<div class="uc-pop-row">
+								<code class="uc-key">STRIPE_TEST_KEY</code>
+								<span class="uc-pill">Grant</span>
+							</div>
 						</div>
 					</div>
 				</div>
-			</div>
-			<div class="uc-peek" aria-hidden="true">
-				<svg
-					class="uc-ico"
-					viewBox="0 0 16 16"
-					width="13"
-					height="13"
-					fill="none"
-					stroke="currentColor"
-					stroke-width="1.5"
-					stroke-linecap="round"
-					stroke-linejoin="round"
-				>
-					<path d="M9.5 2L4.25 8.75H8L6.5 14l5.25-6.75H8L9.5 2z" />
-				</svg>
-				<span>Alerts &amp; PR triggers</span>
-			</div>
-		</article>
+				<div class="uc-peek" aria-hidden="true">
+					<svg
+						class="uc-ico"
+						viewBox="0 0 16 16"
+						width="13"
+						height="13"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.5"
+						stroke-linecap="round"
+						stroke-linejoin="round"
+					>
+						<circle cx="5.5" cy="8" r="2.75" />
+						<path d="M8.25 8h5.5m-1.75 0v2m-2-2v1.5" />
+					</svg>
+					<span>Secret prompts &amp; logins</span>
+				</div>
+			</article>
+
+			<!-- Card 2: Scheduled -->
+			<!-- svelte-ignore a11y_click_events_have_key_events -->
+			<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+			<article class="uc-card" class:is-open={active === 1} onclick={() => (active = 1)}>
+				<div class="uc-head">
+					<p class="label num"><span class="n">1.2 </span>Scheduled</p>
+					<h3 class="item-title">Work that finishes while you sleep</h3>
+					<p class="copy">
+						Nightly dependency updates, flaky-test sweeps, or long refactors — with your laptop
+						shut.
+					</p>
+				</div>
+				<div class="uc-body" aria-hidden="true">
+					<div class="uc-stage">
+						<div class="uc-bg-win uc-bg-fade">
+							<div class="uc-bg-bar">
+								<svg
+									class="uc-ico"
+									viewBox="0 0 16 16"
+									width="13"
+									height="13"
+									fill="none"
+									stroke="currentColor"
+									stroke-width="1.5"
+									stroke-linecap="round"
+									stroke-linejoin="round"
+									aria-hidden="true"
+								>
+									<circle cx="8" cy="8" r="5.75" />
+									<path d="M8 4.75V8l2.25 1.5" />
+								</svg>
+								<span class="uc-mono">02:00 UTC</span>
+								<span class="uc-tag">laptop closed</span>
+							</div>
+							<div class="uc-bg-lines">
+								<span>Woke sandbox · pulled main</span>
+								<span>Upgraded 14 packages · all checks green</span>
+							</div>
+						</div>
+						<div class="uc-popover">
+							<div class="uc-pop-h">
+								<span class="uc-dot uc-dot--on"></span>
+								<span class="uc-mono">PR #142</span>
+								<span class="uc-diff"><i class="add">+135</i> <i class="del">-42</i></span>
+							</div>
+							<p class="uc-pop-sub">Ready for morning review</p>
+						</div>
+					</div>
+				</div>
+				<div class="uc-peek" aria-hidden="true">
+					<svg
+						class="uc-ico"
+						viewBox="0 0 16 16"
+						width="13"
+						height="13"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.5"
+						stroke-linecap="round"
+						stroke-linejoin="round"
+					>
+						<circle cx="8" cy="8" r="5.75" />
+						<path d="M8 4.75V8l2.25 1.5" />
+					</svg>
+					<span>Nightly &amp; cron runs</span>
+				</div>
+			</article>
+
+			<!-- Card 3: Webhooks -->
+			<!-- svelte-ignore a11y_click_events_have_key_events -->
+			<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+			<article class="uc-card" class:is-open={active === 2} onclick={() => (active = 2)}>
+				<div class="uc-head">
+					<p class="label num"><span class="n">1.3 </span>Webhooks</p>
+					<h3 class="item-title">Wake an agent on any event</h3>
+					<p class="copy">
+						Trigger from a security advisory, failing alert, or PR. Reproduce in isolation and open
+						a fix.
+					</p>
+				</div>
+				<div class="uc-body" aria-hidden="true">
+					<div class="uc-stage uc-stage--grid">
+						<div class="uc-pipe">
+							<div class="uc-node">
+								<span class="uc-node-k">
+									<svg
+										class="uc-ico"
+										viewBox="0 0 16 16"
+										width="12"
+										height="12"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="1.5"
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										aria-hidden="true"
+									>
+										<path d="M9.5 2L4.25 8.75H8L6.5 14l5.25-6.75H8L9.5 2z" />
+									</svg>
+									Webhook
+								</span>
+								<span class="uc-node-v">CVE alert</span>
+							</div>
+							<span class="uc-link"></span>
+							<div class="uc-node">
+								<span class="uc-node-k">Isolated VM</span>
+								<span class="uc-node-v">Reproduce &amp; patch</span>
+							</div>
+							<span class="uc-link"></span>
+							<div class="uc-node">
+								<span class="uc-node-k">Output</span>
+								<span class="uc-node-v">Fix PR opened</span>
+							</div>
+						</div>
+					</div>
+				</div>
+				<div class="uc-peek" aria-hidden="true">
+					<svg
+						class="uc-ico"
+						viewBox="0 0 16 16"
+						width="13"
+						height="13"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.5"
+						stroke-linecap="round"
+						stroke-linejoin="round"
+					>
+						<path d="M9.5 2L4.25 8.75H8L6.5 14l5.25-6.75H8L9.5 2z" />
+					</svg>
+					<span>Alerts &amp; PR triggers</span>
+				</div>
+			</article>
+		</div>
 	</div>
 </div>
 

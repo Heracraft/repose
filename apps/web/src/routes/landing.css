@@ -183,6 +183,11 @@ main.landing .plans .p-name {
 	min-width: 2.75em;
 	color: var(--pic-accent);
 }
+/* The numbered section labels (01 Always on, ...) are hidden while the
+   owner tries the page without them; delete this rule to bring them back. */
+.landing p.label.num {
+	display: none;
+}
 .landing span.label {
 	color: var(--pic-accent);
 }
@@ -259,6 +264,14 @@ main.landing .plans .p-name {
 
 .landing .hero {
 	padding-top: 0;
+}
+/* With its picture, the hero fills the first screen under the site header
+   (57px), its content centred in it. Copy alone stays at its own height. */
+.landing .hero.full {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	min-height: calc(100svh - 57px);
 }
 .landing .hero-grid {
 	display: grid;
@@ -1198,5 +1211,145 @@ main.landing #pricing .hw-what {
 @media (min-width: 1024px) {
 	.landing #hardware .head > .links {
 		justify-content: flex-end;
+	}
+}
+
+/* ---------- Hero, Linear's composition (branch landing-v2-linear) ---------- */
+
+.landing .hero.hero--linear {
+	padding-top: 0;
+}
+.landing .lh-head {
+	padding: 4.5rem 0 2.5rem;
+}
+.landing .lh-title.hk-h1 {
+	max-width: 14ch;
+	margin: 0;
+	text-align: left;
+	font-size: clamp(2.5rem, 1.2rem + 4.2vw, 4.25rem);
+	line-height: 1.04;
+	letter-spacing: -0.02em;
+}
+.landing .lh-row {
+	display: flex;
+	flex-direction: column;
+	gap: 1.5rem;
+	margin-top: 1.5rem;
+}
+.landing .hero .lh-lead {
+	max-width: 38rem;
+	margin: 0;
+}
+.landing .lh-act {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 0.875rem;
+	min-width: 0;
+}
+.landing .lh-act .hero-btns {
+	gap: 0.75rem;
+}
+.landing .lh-act .hero-meta {
+	margin: 0;
+}
+@media (min-width: 1024px) {
+	.landing .lh-head {
+		padding: 6.5rem 0 3.5rem;
+	}
+	.landing .lh-row {
+		flex-direction: row;
+		align-items: flex-end;
+		justify-content: space-between;
+		gap: 3rem;
+	}
+	.landing .lh-act {
+		flex: none;
+		align-items: flex-end;
+	}
+}
+
+/* The product window: the real dashboard, wider than the text column, cut
+   by the fold and fading out at its foot. */
+.landing .lh-shot {
+	position: relative;
+	margin-inline: calc(-1 * var(--edge));
+	max-height: 34rem;
+	overflow: hidden;
+	border: 1px solid var(--hk-border);
+	border-bottom: 0;
+	border-radius: 16px 16px 0 0;
+	/* A step off the page, as Linear frames its app: padding round the
+	   dashboard and a faint tint, so the product reads apart from the hero. */
+	padding: 0.75rem 0.75rem 0;
+	background: color-mix(in srgb, var(--hk-text) 7%, var(--hk-bg));
+	box-shadow:
+		inset 0 1px 0 color-mix(in srgb, var(--hk-text) 6%, transparent),
+		0 -24px 80px -48px rgb(0 0 0 / 0.35);
+	mask-image: linear-gradient(#000 70%, transparent);
+	-webkit-mask-image: linear-gradient(#000 70%, transparent);
+}
+.landing .lh-img {
+	display: block;
+	width: 100%;
+	height: auto;
+	border: 1px solid var(--hk-border);
+	border-bottom: 0;
+	border-radius: 9px 9px 0 0;
+}
+.landing .lh-dark,
+.landing .lh-phone {
+	display: none;
+}
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light']) .landing .lh-wide.lh-light {
+		display: none;
+	}
+	:root:not(.light):not([data-theme='light']) .landing .lh-wide.lh-dark {
+		display: block;
+	}
+}
+:root[data-theme='dark'] .landing .lh-wide.lh-light {
+	display: none;
+}
+:root[data-theme='dark'] .landing .lh-wide.lh-dark {
+	display: block;
+}
+@media (max-width: 719.98px) {
+	.landing .lh-shot {
+		max-height: 26rem;
+		margin-inline: 0;
+		padding: 0.5rem 0.5rem 0;
+		border-radius: 12px 12px 0 0;
+	}
+	.landing .lh-wide {
+		display: none !important;
+	}
+	.landing .lh-phone.lh-light {
+		display: block;
+	}
+	@media (prefers-color-scheme: dark) {
+		:root:not(.light):not([data-theme='light']) .landing .lh-phone.lh-light {
+			display: none;
+		}
+		:root:not(.light):not([data-theme='light']) .landing .lh-phone.lh-dark {
+			display: block;
+		}
+	}
+	:root[data-theme='dark'] .landing .lh-phone.lh-light {
+		display: none;
+	}
+	:root[data-theme='dark'] .landing .lh-phone.lh-dark {
+		display: block;
+	}
+}
+@media (max-width: 1023.98px) {
+	.landing .lh-act,
+	.landing .lh-act .hero-btns {
+		width: 100%;
+	}
+	.landing .lh-act .hero-btns > * {
+		flex: 1 1 100%;
+		justify-content: center;
 	}
 }

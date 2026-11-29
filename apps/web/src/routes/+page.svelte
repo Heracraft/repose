@@ -13,13 +13,12 @@
 	import { OWN_HARDWARE, PLANS } from '$lib/plans';
 	import PlanCells from '$lib/components/PlanCells.svelte';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
+	import CopyButton from '$lib/hk/CopyButton.svelte';
 	// import HeroVisual from '$lib/components/landing/HeroVisual.svelte';
-	import Wreck from '$lib/components/landing/Wreck.svelte';
-	import PauseButton from '$lib/components/landing/PauseButton.svelte';
 	import UseCasesStack from '$lib/components/landing/UseCasesStack.svelte';
 	import YourHardware from '$lib/components/landing/YourHardware.svelte';
 	import IdleTiers from '$lib/components/landing/IdleTiers.svelte';
-	import AttachMix from '$lib/components/landing/AttachMix.svelte';
+	import AttachHub from '$lib/components/landing/AttachHub.svelte';
 	// import { loadHero } from '$lib/components/landing/heroes';
 
 	// /** Optional `?hero=` gallery candidate override; defaults to HeroVisual. */
@@ -68,14 +67,13 @@
 
 	const introEligible = $derived(seats?.founding_left !== 0);
 	const solo = PLANS[0];
-	const soloPrice = $derived(introEligible && solo.intro ? solo.intro.priceCents : solo.priceCents);
 </script>
 
 <svelte:head>
 	<title>repose: sandboxes for your coding agents</title>
 	<meta
 		name="description"
-		content="Run coding agents with full permissions in isolated Linux VMs with whole-disk undo. On our cloud, or your Linux server or Mac mini."
+		content="Run coding agents with full permissions in isolated Linux VMs with whole-disk undo. On our cloud, or your x86 server or Mac mini."
 	/>
 </svelte:head>
 
@@ -109,83 +107,89 @@
 {/snippet}
 
 <main id="main" tabindex="-1" class="frame landing">
-	<section class="band hero" aria-labelledby="hero-h">
-		<div class="hero-top">
-			<div class="hero-top-copy">
-				<h1 class="hk-h1" id="hero-h">
-					A sandbox per repo, <span class="muted">with undo</span>
-				</h1>
-				<p class="hk-lead">
+	<section class="band hero hero--linear" aria-labelledby="hero-h">
+		<!-- Linear's hero composition (owner, 2026-11-29): a left headline, the
+		     lead with the ways in beside it, and the product itself under them,
+		     running past the fold. The product is the real dashboard, captured
+		     whole from the app with a made-up account's data. -->
+		<div class="lh-head">
+			<h1 class="hk-h1 lh-title" id="hero-h">
+				A sandbox per repo, <span class="muted">with undo</span>
+			</h1>
+			<div class="lh-row">
+				<p class="hk-lead lh-lead">
 					Give coding agents full permissions in isolated Linux VMs that keep going after you close
-					your laptop — on our cloud, or your Linux server or Mac mini.
+					your laptop, on our cloud or on your own x86 server or Mac mini.
 				</p>
-			</div>
-			<div class="hero-top-act">
-				<div class="hero-act">
+				<div class="lh-act">
 					<div class="hero-btns">
 						{@render authAction('Start a free week', 'Open the dashboard', '/billing')}
-						<a class="hk-more hero-docs" href={resolve('/docs')}>Read docs</a>
-					</div>
-					<div class="hero-install">
-						<CodeCopy
-							command={INSTALL_COMMAND}
-							what="the install command"
-							prompt
-							labelFrom={1200}
+						<CopyButton
+							text={INSTALL_COMMAND}
+							label="Copy install command"
+							ariaLabel="Copy the install command"
+							size="lg"
 						/>
 					</div>
+
+					<p class="hero-meta">
+						<span class="nw">{solo.trialDays} days free on cloud</span>
+						<span class="sep" aria-hidden="true">·</span>
+						<a class="meta-link nw" href="#pricing">Free on your own host</a>
+						<span class="sep" aria-hidden="true">·</span>
+						<span class="nw">Apache 2.0</span>
+					</p>
 				</div>
-				<p class="hero-meta">
-					<span class="nw">{solo.trialDays} days free on cloud</span>
-					<span class="sep" aria-hidden="true">·</span>
-					<a class="meta-link nw" href="#pricing">Free on your own host</a>
-					<span class="sep" aria-hidden="true">·</span>
-					<span class="nw">Apache 2.0</span>
-				</p>
 			</div>
 		</div>
-
-		<!-- Desktop: full interactive Wreck -> Restore visual above the fold -->
-		<div class="fig hero-wreck-desktop">
-			<div class="stage">
-				<Wreck />
-			</div>
-			<PauseButton />
-		</div>
-
-		<!-- Mobile: compact single-card summary (avoids the 8-row vertical column) -->
-		<div class="hero-wreck-mobile" aria-hidden="true">
-			<div class="hwm-card">
-				<div class="hwm-row">
-					<span class="hwm-dot hwm-dot--ok"></span>
-					<span class="hwm-k">Your laptop</span>
-					<span class="hwm-v">Untouched</span>
-				</div>
-				<div class="hwm-row hwm-row--mid">
-					<span class="hwm-dot hwm-dot--err"></span>
-					<span class="hwm-k">Isolated sandbox</span>
-					<span class="hwm-v">Agent breaks OS &amp; deps</span>
-				</div>
-				<div class="hwm-row hwm-row--undo">
-					<span class="hwm-dot hwm-dot--acc"></span>
-					<span class="hwm-k">Whole-disk undo</span>
-					<span class="hwm-v">Restored in seconds</span>
-				</div>
-			</div>
+		<div class="lh-shot">
+			<img
+				class="lh-img lh-wide lh-light"
+				src="/landing/hero/linear/projects-light.webp"
+				width="1200"
+				height="723"
+				alt="The repose dashboard: seven projects, each a machine with its own agent, on repose cloud, a Mac mini and an x86 box; two of them frozen."
+				fetchpriority="high"
+			/>
+			<img
+				class="lh-img lh-wide lh-dark"
+				src="/landing/hero/linear/projects-dark.webp"
+				width="1200"
+				height="723"
+				alt=""
+			/>
+			<img
+				class="lh-img lh-phone lh-light"
+				src="/landing/hero/linear/projects-phone-light.webp"
+				width="390"
+				height="704"
+				alt=""
+			/>
+			<img
+				class="lh-img lh-phone lh-dark"
+				src="/landing/hero/linear/projects-phone-dark.webp"
+				width="390"
+				height="704"
+				alt=""
+			/>
 		</div>
 	</section>
 
 	<section class="band" id="agents" aria-labelledby="agents-h">
-		<div class="head">
-			{@render label('01', 'Always on')}
-			<h2 class="hk-h2" id="agents-h">
-				One machine, <span class="muted">any kind of agent</span>
-			</h2>
-			<p class="copy side">
-				Sandboxes stay up after you close your laptop, run on schedules, and wake up on webhooks.
-			</p>
-		</div>
-		<UseCasesStack />
+		<UseCasesStack>
+			{#snippet head()}
+				<div class="head">
+					{@render label('01', 'Always on')}
+					<h2 class="hk-h2" id="agents-h">
+						One machine, <span class="muted">any kind of agent</span>
+					</h2>
+					<p class="copy side">
+						Sandboxes stay up after you close your laptop, run on schedules, and wake up on
+						webhooks.
+					</p>
+				</div>
+			{/snippet}
+		</UseCasesStack>
 	</section>
 
 	<section class="band" id="hardware" aria-labelledby="hardware-h">
@@ -217,7 +221,7 @@
 				subscriptions with full control of the machine.
 			</p>
 		</div>
-		<AttachMix />
+		<AttachHub />
 	</section>
 
 	<section class="band" id="pricing" aria-labelledby="pricing-h">
@@ -254,8 +258,9 @@
 				<span class="per">for your first host</span>
 			</p>
 			<p class="hw-what">
-				Bring your own Linux server or Mac mini — run as many sandboxes as its memory and disk hold.
-				Add unlimited hosts for {price(OWN_HARDWARE.priceCents)}/mo, or included with any cloud plan.
+				Bring your own x86 server or Mac mini — run as many sandboxes as its memory and disk hold.
+				Add unlimited hosts for {price(OWN_HARDWARE.priceCents)}/mo, or included with any cloud
+				plan.
 			</p>
 		</div>
 	</section>
