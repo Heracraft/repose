@@ -29,9 +29,12 @@ func TestBasePublishErofsChecksFiles(t *testing.T) {
 	for n, b := range files {
 		fmt.Fprintf(&sums, "%s  %s\n", sum(b), n)
 	}
-	manifest := fmt.Sprintf(`{"version": "2026.11.22.1", "arch": "amd64", "kernel_version": "6.8.0-49-generic",
+	manifestVersion := "2026.11.22.1"
+	manifestFor := func(v string) string {
+		return fmt.Sprintf(`{"version": %q, "arch": "amd64", "kernel_version": "6.8.0-49-generic",
 		"files": [{"name": "rootfs.erofs", "sha256": %q}, {"name": "vmlinuz", "sha256": %q}, {"name": "initramfs.img", "sha256": %q}]}`,
-		sum(files["rootfs.erofs"]), sum(files["vmlinuz"]), sum(files["initramfs.img"]))
+			v, sum(files["rootfs.erofs"]), sum(files["vmlinuz"]), sum(files["initramfs.img"]))
+	}
 	headRefused := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
@@ -51,7 +54,7 @@ func TestBasePublishErofsChecksFiles(t *testing.T) {
 		case name == "SHA256SUMS":
 			body = sums.String()
 		case name == "manifest.json":
-			body = manifest
+			body = manifestFor(manifestVersion)
 		case files[name] != "":
 			body = files[name]
 		default:
@@ -115,8 +118,14 @@ func TestBasePublishErofsChecksFiles(t *testing.T) {
 	// GET answers 206), is written.
 	headRefused = true
 	out, err = run(t, e, args("2026.11.22.1", map[string]string{"--amd64-url": srv.URL + "/moved/rootfs.erofs"})...)
-	if err != nil || !strings.Contains(out, "base 2026.11.22.1 (erofs, amd64, kernel 6.8.0-49-generic) published; unheld erofs projects boot it at their first start after the 04:00 UTC sweep") {
+	if err != nil || !strings.Contains(out, "base 2026.11.22.1 (erofs, amd64, kernel 6.8.0-49-generic) published; unheld erofs projects boot it at their first start after the next 04:00 UTC sweep") {
 		t.Fatalf("good release: %s %v", out, err)
+	}
+	// A security base is marked within ten minutes, and says so (ENG-193).
+	manifestVersion = "2026.11.22.2"
+	out, err = run(t, e, append(args("2026.11.22.2", nil), "--security")...)
+	if err != nil || !strings.Contains(out, "published; unheld erofs projects boot it at their first start after the next security sweep (within 10 minutes)") {
+		t.Fatalf("security release: %s %v", out, err)
 	}
 	b, err := store.GetBase(h.Ctx, h.Pool, "2026.11.22.1")
 	if err != nil || b.Format != "erofs" || b.KernelAmd64SHA256 == nil || *b.KernelAmd64SHA256 != sum(files["vmlinuz"]) || b.ImageArm64URL != nil {

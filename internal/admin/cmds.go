@@ -1532,7 +1532,7 @@ func (e *Env) publishErofs(ctx context.Context, fs *flag.FlagSet) error {
 	}
 	// The base sweep marks projects pending, and only a start after the
 	// mark boots the new base (ENG-193): say when the mark lands.
-	when := "the 04:00 UTC sweep"
+	when := "the next 04:00 UTC sweep"
 	if security {
 		when = "the next security sweep (within 10 minutes)"
 	}

@@ -33,6 +33,7 @@
 	import { AGENTS, agentName } from '$lib/agents';
 	import { defaultClass, fits, freeGB, type PlanRoom } from '$lib/planRoom';
 	import type { OwnedHost, Placement, Project } from '$lib/api/types';
+	import { capacityRefusalText } from '$lib/components/project/host';
 
 	let {
 		taken = [],
@@ -258,7 +259,10 @@
 		} catch (err) {
 			if (err instanceof ApiError && err.code !== 'internal') {
 				billingRefusal = err.code === 'payment_required';
-				const text = errorText(err, 'Could not create the machine.');
+				const text =
+					err.code === 'capacity' && err.detail?.reason === 'no_runtime_host'
+						? capacityRefusalText(err)
+						: errorText(err, 'Could not create the machine.');
 				error = billingRefusal ? withoutBillingURL(text) : text;
 				// Size, place and lifetime are what most refusals are about,
 				// so the choices are in view next to the sentence.
