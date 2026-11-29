@@ -306,7 +306,7 @@ func TestRemoteControlSessionIsItsOwnAgent(t *testing.T) {
 	run.Match["list-windows"] = tmuxOutput([4]string{"remote-control", "101", "claude", "0"})
 	ctx := context.Background()
 	w.Refresh(ctx)
-	w.RecordAgentHook(AgentHook{Agent: "claude", Kind: KindPrompt, Proc: "140:40"}, clk.now())
+	w.RecordAgentHook(AgentHook{Agent: "claude", Kind: KindPrompt, Proc: "140:40", InWindow: true}, clk.now())
 	clk.advance(Interval)
 	w.Refresh(ctx)
 	got := agentsOf(t, w)

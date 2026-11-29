@@ -563,7 +563,7 @@ func (s *Server) onHook(agent, window, kind, summary string) {
 // agent's name, now with the agent's id.
 func (s *Server) onAgentHook(h hooks.AgentHook) {
 	s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox,
-		AppCLI: h.AppCLI}, s.now())
+		AppCLI: h.AppCLI, InWindow: h.InWindow}, s.now())
 	switch h.Kind {
 	case sample.KindCompleted, sample.KindNeedsInput, sample.KindError:
 		s.agentEventOf(h.Agent, h.Agent, s.watcher.WireID(h.Proc), h.Kind, h.Summary)

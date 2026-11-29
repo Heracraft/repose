@@ -78,6 +78,10 @@ type AgentHook struct {
 	// AppCLI is the hook socket's (hooks.AgentHook): a prompt counts as
 	// having typed (I-1272) only from an app's own CLI (DECISIONS I-1774).
 	AppCLI bool
+	// InWindow is the hook socket's: a claude under a window's own
+	// claude, a Remote Control session (DECISIONS I-1772). Its record is
+	// kept although its process sits in the window's pane.
+	InWindow bool
 }
 
 type agentRecord struct {
@@ -87,6 +91,8 @@ type agentRecord struct {
 	Inbox     string    `json:"inbox,omitempty"`
 	Kind      string    `json:"kind"`
 	At        time.Time `json:"at"`
+	// InWindow: a session under a window's own agent (I-1772).
+	InWindow bool `json:"in_window,omitempty"`
 
 	pid        int
 	start      string
@@ -230,7 +236,7 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 			w.log.Warn("too many agents with no terminal; this one is not listed", "event", "agent_state", "agent", h.Agent)
 			return
 		}
-		r = &agentRecord{ID: h.Proc, Agent: h.Agent, pid: pid, start: start, stateSince: at, lastActive: at}
+		r = &agentRecord{ID: h.Proc, Agent: h.Agent, InWindow: h.InWindow, pid: pid, start: start, stateSince: at, lastActive: at}
 		w.agents[h.Proc] = r
 	}
 	if sessionShape.MatchString(h.SessionID) {
@@ -273,8 +279,9 @@ func (w *Watcher) announce(agent, id, state string) {
 
 // refreshAgents is the registry's part of a refresh: a record whose
 // process is gone, or whose pid now runs another process, is removed; a
-// record that is an agent window's own process is dropped, since the
-// window lists it; a working record whose process tree has been
+// record whose process sits in an agent window's pane is dropped, since
+// the window lists it, unless it is a session under the window's agent
+// (I-1772); a working record whose process tree has been
 // still for WindowlessQuietAfter goes idle. It reads stat files only.
 func (w *Watcher) refreshAgents() {
 	w.mu.Lock()
@@ -282,9 +289,11 @@ func (w *Watcher) refreshAgents() {
 		w.mu.Unlock()
 		return
 	}
+	panes := w.agentPanes
 	// The windows' own agent processes: a record that is one of them is
 	// listed by its window. A record whose process only sits under one
-	// (a session Remote Control's server spawned, ENG-259) is its own.
+	// is too (a hook whose pane lookup failed), except a session Remote
+	// Control's server spawned, which is its own (ENG-259).
 	windowAgents := map[string]bool{}
 	for _, ws := range w.windows {
 		if ws.agentID != "" {
@@ -309,7 +318,7 @@ func (w *Watcher) refreshAgents() {
 			}
 			continue
 		}
-		if windowAgents[id] {
+		if windowAgents[id] || (!r.InWindow && w.inAgentPane(r.pid, panes)) {
 			// The window lists it, under its window name.
 			delete(w.agents, id)
 			changed = true
@@ -378,6 +387,25 @@ func (w *Watcher) statParentStart(pid int) (int, string, bool) {
 		return 0, "", false
 	}
 	return ppid, string(f[19]), true
+}
+
+// inAgentPane reports whether pid is an agent window's pane process or
+// one of its descendants, walking up at most 32 parents.
+func (w *Watcher) inAgentPane(pid int, panes map[int]string) bool {
+	if len(panes) == 0 {
+		return false
+	}
+	for i := 0; i < 32 && pid > 1; i++ {
+		if _, ok := panes[pid]; ok {
+			return true
+		}
+		ppid, _, ok := w.statParentStart(pid)
+		if !ok {
+			return false
+		}
+		pid = ppid
+	}
+	return false
 }
 
 // agentIDIn is the "pid:starttime" of the agent's own process in a pane's

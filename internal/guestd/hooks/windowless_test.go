@@ -238,7 +238,7 @@ func TestRemoteControlSessionHooksGoToTheRegistry(t *testing.T) {
 	s.SetSessionSink(func(w, proc, id string) { sessions = append(sessions, w+"|"+proc+"|"+id) })
 
 	post(t, c, `{"agent":"claude","kind":"prompt","window":"remote-control","session_id":"aaaa-1"}`)
-	if got := ar.all(); len(got) != 1 || got[0].Proc != "140:40" || got[0].Kind != KindPrompt || got[0].SessionID != "aaaa-1" || got[0].AppCLI {
+	if got := ar.all(); len(got) != 1 || got[0].Proc != "140:40" || got[0].Kind != KindPrompt || got[0].SessionID != "aaaa-1" || got[0].AppCLI || !got[0].InWindow {
 		t.Fatalf("agent sink = %v, want the session's prompt under 140:40", got)
 	}
 	if got := rec.all(); len(got) != 0 {
@@ -256,5 +256,39 @@ func TestRemoteControlSessionHooksGoToTheRegistry(t *testing.T) {
 	}
 	if len(sessions) != 1 || sessions[0] != "remote-control|140:40|bbbb-2" {
 		t.Fatalf("session sink = %v", sessions)
+	}
+}
+
+// TestGeminisRelaunchStaysItsWindow (I-1772): Gemini CLI relaunches
+// itself as a child node, so a hook from that child is the window's own
+// agent, not a second one.
+func TestGeminisRelaunchStaysItsWindow(t *testing.T) {
+	root := t.TempDir()
+	write := func(pid int, comm string, ppid, start int) {
+		dir := filepath.Join(root, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stat := fmt.Sprintf("%d (%s) S %d 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 0 0\n", pid, comm, ppid, start)
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(os.Getpid(), "repose-hook", 400, 900)
+	write(400, "sh", 140, 850)
+	write(140, "node", 101, 40)
+	write(101, "node", 100, 11)
+	write(100, "bash", 1, 10)
+	s, rec, c := newHookServer(t, nil)
+	s.SetProcRoot(root)
+	ar := &agentRecorder{}
+	s.SetAgentSink(ar.sink)
+	s.SetWindowProc(func(string) string { return "101:11" })
+	post(t, c, `{"agent":"gemini","kind":"prompt","window":"gemini"}`)
+	if got := rec.all(); len(got) != 1 || got[0] != "gemini|gemini|prompt|" {
+		t.Fatalf("window sink = %v, want the window's prompt", got)
+	}
+	if got := ar.all(); len(got) != 0 {
+		t.Fatalf("agent sink = %v, want nothing", got)
 	}
 }

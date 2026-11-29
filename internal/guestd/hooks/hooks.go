@@ -98,6 +98,9 @@ type AgentHook struct {
 	// the app (I-1774); a `claude -p` a script runs, or a Remote
 	// Control session, is the agent's binary and is not.
 	AppCLI bool
+	// InWindow is set for a claude under a tmux window's own claude: a
+	// session Remote Control's server spawned (DECISIONS I-1772).
+	InWindow bool
 }
 
 // AgentSink takes a hook from an agent with no terminal.
@@ -300,16 +303,18 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if s.agentSink != nil && s.windowProc != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
-		// A second agent process under a window's agent: a session
+	if p.Agent == "claude" && s.agentSink != nil && s.windowProc != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
+		// A second claude process under a window's claude: a session
 		// Remote Control's server spawned, which inherits the server's
 		// TMUX_PANE (ENG-259). It is its own agent, so it goes to the
 		// registry under its own process, and the window keeps the
-		// server's state.
+		// server's state. Claude only: Gemini CLI relaunches itself as
+		// a child node and Codex runs its turns in an app-server, so a
+		// second process of theirs is the same agent.
 		pid, _ := r.Context().Value(peerKey{}).(int)
 		if proc := agentProc(s.procRoot, pid, p.Agent); proc != "" {
 			if wp := s.windowProc(p.Window); wp != "" && wp != proc {
-				s.handleWindowless(w, r, p, proc)
+				s.handleWindowlessIn(w, r, p, proc, true)
 				return
 			}
 		}
@@ -369,9 +374,15 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, p Payload)
 // agent sink. The prompt's text is dropped unread, as handlePrompt drops
 // it.
 func (s *Server) handleWindowless(w http.ResponseWriter, r *http.Request, p Payload, proc string) {
+	s.handleWindowlessIn(w, r, p, proc, false)
+}
+
+// handleWindowlessIn is handleWindowless; inWindow marks a session under
+// a window's own agent (I-1772).
+func (s *Server) handleWindowlessIn(w http.ResponseWriter, r *http.Request, p Payload, proc string, inWindow bool) {
 	pid, _ := r.Context().Value(peerKey{}).(int)
 	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox,
-		AppCLI: agentProc(s.procRoot, pid, p.Agent) != proc}
+		AppCLI: agentProc(s.procRoot, pid, p.Agent) != proc, InWindow: inWindow}
 	closed := 0
 	switch p.Kind {
 	case KindPrompt:
