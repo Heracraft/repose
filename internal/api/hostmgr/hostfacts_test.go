@@ -97,7 +97,7 @@ func TestHelloRefreshesMemoryAndCPUs(t *testing.T) {
 // ENG-173: an own host's provider was the caller's word at mint, and
 // `repose-admin hosts add` said "azure" for every host. What the host says
 // it runs decides now: darwin is a Mac; Linux is metal unless the caller
-// named it a Mac; a host repose runs keeps what the operator recorded.
+// minted it mac; a host repose runs keeps what the operator recorded.
 func TestRegisterAndHelloRecordAnOwnHostsProvider(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -135,14 +135,14 @@ func TestRegisterAndHelloRecordAnOwnHostsProvider(t *testing.T) {
 	hello(t, h, x86, &hostdv1.Hello{Os: "linux"})
 	waitFor(t, "Hello to correct an own Linux host's provider", func() bool { return provider(x86.HostId) == "metal" })
 
-	// The appliance on a Mac runs Linux, and the CLI on that Mac said mac.
-	tok, _ = mintOwned(t, h, owner, "appliance", "mac", false)
+	// A Linux host whose row already says mac keeps it.
+	tok, _ = mintOwned(t, h, owner, "linux-mac", "mac", false)
 	app, err := client.Register(ctx, &hostdv1.RegisterRequest{JoinToken: tok, Info: &hostdv1.HostInfo{Os: "linux"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := provider(app.HostId); got != "mac" {
-		t.Fatalf("the Mac appliance registered as %q, want mac", got)
+		t.Fatalf("a Linux host minted mac registered as %q, want mac", got)
 	}
 
 	// A host repose runs keeps the operator's provider.
@@ -209,5 +209,35 @@ func TestReissuingARemovedHostForgetsTheOldMachine(t *testing.T) {
 	}
 	if r.State != "registering" || r.GuestCIDR == nil {
 		t.Fatalf("state %s cidr %v: the reissue must keep the row's addresses and wait for the new machine", r.State, r.GuestCIDR)
+	}
+}
+
+// An operator's --reissue of a host repose runs is not a new machine
+// under an old name: its sku, region and history stay (I-1746).
+func TestAnOperatorReissueKeepsTheFleetHostsFacts(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	tok, err := hostmgr.MintJoinToken(ctx, h.pool, "host-05", "azure", "Standard_D16s_v7", "eastus", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := hostdv1.NewHostServiceClient(h.dial(t, nil))
+	resp, err := client.Register(ctx, &hostdv1.RegisterRequest{JoinToken: tok, Info: &hostdv1.HostInfo{MemBytes: 64 << 30, Vcpus: 16, Cores: 8}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.MustParse(resp.HostId)
+	if _, err := h.pool.Exec(ctx, "update hosts set state = 'retired' where id = $1", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hostmgr.MintJoinToken(ctx, h.pool, "host-05", "azure", "", "", true); err != nil {
+		t.Fatal(err)
+	}
+	r, err := store.GetHost(ctx, h.pool, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.SKU == nil || *r.SKU != "Standard_D16s_v7" || r.Region == nil || *r.Region != "eastus" || r.MemBytes != 64<<30 {
+		t.Fatalf("an operator reissue changed the fleet host: sku %v region %v mem %d", r.SKU, r.Region, r.MemBytes)
 	}
 }

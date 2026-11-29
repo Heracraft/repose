@@ -36,7 +36,8 @@ users        (id pk, logto_sub text unique, handle text unique, email text,
               -- record is sum(credit_ledger.cents) (09 §5.3)
 
 hosts        (id pk, name text, hostname text, sku text, provider text, region text,
-                                    -- provider: an owned host's from hostd's os at Register/Rotate/Hello (I-1746)
+                                    -- provider: an owned host's from hostd's os at Register/Rotate/Hello;
+                                    -- an owned row is never 'azure' (0057, I-1746)
               mem_bytes bigint, vcpus int, pool_bytes bigint, guest_cidr cidr,  -- pool_bytes: registered, then the newest heartbeat's (I-586)
                                     -- mem_bytes, vcpus, cores: registered, then every Hello's when above 0 (I-1746)
               cores int not null default 0,  -- physical cores, what placement counts committed guest vCPUs

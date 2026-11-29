@@ -205,11 +205,12 @@ func MintJoinTokenIn(ctx context.Context, tx db.Tx, req JoinTokenRequest) (strin
 			registered_at = null, state = 'registering', draining = false,
 			cert_serial = null, prev_cert_serial = null, provider = coalesce($4, provider)
 			where id = $1`, h.ID, hash, expires, nilIfEmpty(req.Provider))
-		if err != nil || (h.State != "retired" && h.State != "lost") {
+		if err != nil || req.Owner == nil || (h.State != "retired" && h.State != "lost") {
 			return token, h.ID, err
 		}
-		// A removed host's row takes the name for whatever machine joins
-		// under it next (POST /hosts, I-1366), and that machine has said
+		// A removed host of an account's takes the name for whatever
+		// machine joins under it next (POST /hosts, I-1366), and that
+		// machine has said
 		// nothing yet: what the old one reported goes, so a host that has
 		// never answered is not listed as last seen hours ago with the old
 		// machine's memory, and its provider is the caller's word, not the
@@ -888,9 +889,9 @@ func (s *Server) onHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello
 // providerFromOS is the SQL for hosts.provider once the host has said
 // which operating system it runs, the placeholder p holding hostd's os
 // ("" from a hostd older than I-1746). Only a host an account owns is
-// changed, and only by what it says: "darwin" is a Mac, and a Linux host
-// is "metal" unless the caller named it a Mac (the appliance a Mac runs,
-// I-1700). Before, the row kept the caller's word at mint, and
+// changed, and only by what it says: "darwin" is "mac", and a Linux host
+// is "metal" unless its row already says "mac". Before, the row kept the
+// caller's word at mint, and
 // `repose-admin hosts add` said "azure" for every host it made, an own
 // Mac included (ENG-173). A host repose runs keeps what the operator
 // recorded.

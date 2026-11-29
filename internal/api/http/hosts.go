@@ -267,7 +267,7 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 		return withDetail(errf("payment_required", "%s", billing.OwnHardwareRequiredMessage(s.billingURL())),
 			map[string]any{"reason": "own_hardware_plan_required", "limit": 0})
 	}
-	token, hostID := "", uuid.Nil
+	token, hostID, reissued := "", uuid.Nil, false
 	var hub *hostmgr.HubBootstrap
 	err = db.InTx(r.Context(), s.d.Pool, func(tx db.Tx) error {
 		// The name before the count: an account at its plan's limit
@@ -320,6 +320,7 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 				map[string]any{"reason": "waiting_limit", "limit": hostmgr.MaxWaitingHosts})
 		}
 		owner := u.ID
+		reissued = reissue
 		var err error
 		token, hostID, err = hostmgr.MintJoinTokenIn(r.Context(), tx,
 			hostmgr.JoinTokenRequest{Name: name, Provider: provider, Owner: &owner, Reissue: reissue})
@@ -339,7 +340,7 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := store.Audit(r.Context(), s.d.Pool, "user:"+u.ID.String(), "host_add", h.Name, map[string]any{"host_id": h.ID.String()}); err != nil {
+	if _, err := store.Audit(r.Context(), s.d.Pool, "user:"+u.ID.String(), "host_add", h.Name, map[string]any{"host_id": h.ID.String(), "reissue": reissued}); err != nil {
 		return err
 	}
 	// The token is never logged: it is a credential that takes over a

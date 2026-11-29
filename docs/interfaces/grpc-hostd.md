@@ -63,8 +63,8 @@ and keeps whatever `hosts.arch` holds.
 `os` (field 10 of `HostInfo` and field 11 of `Hello`, DECISIONS I-1746)
 is the operating system hostd runs on, Go's `GOOS` (`linux`, `darwin`).
 It decides `hosts.provider` for a host an account owns, at `Register`,
-`Rotate` and every `Hello`: `darwin` is `mac`; `linux` is `mac` when the
-row already says `mac` (the appliance a Mac runs) and `metal` otherwise.
+`Rotate` and every `Hello`: `darwin` is `mac`; `linux` is `metal` unless
+the row already says `mac`.
 A host repose runs keeps the provider the operator recorded. A hostd
 older than I-1746 sends `""`, which keeps the row's provider; that
 shape stays accepted.
