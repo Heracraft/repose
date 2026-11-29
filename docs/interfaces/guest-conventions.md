@@ -81,6 +81,7 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
 | `/etc/repose/mcp.json` | the platform MCP servers (`playwright --cdp-endpoint http://127.0.0.1:9224`, `chrome-devtools --browserUrl http://127.0.0.1:9224`, DECISIONS I-246) the Claude wrapper merges into `~/.claude.json` `mcpServers`, and `repose_retired`: the entries earlier bases registered (both `--headless`), which the merge replaces when a user's entry is exactly one of them; the source for Claude Code and Codex (through `repose-mcp sync`, or `repose-agent-setup` on a base without it) and for the VM tests. The other agents get the same servers in their own system layer, rows below (DECISIONS I-553) |
 | `/etc/opencode/opencode.json` | `instructions` naming the guide, and no MCP servers: opencode 2 reads this file above the user's, so the platform servers go in `~/.config/opencode/opencode.json` through `repose-mcp sync`, where the user's `disabled: true` on an entry turns it off (I-553, I-1050; a base before I-1050 wrote `mcp.NAME` here, which opencode 2 ignores) |
 | `/etc/gemini-cli/system-defaults.json` | Gemini CLI's system defaults: `mcpServers` with the platform servers (`command` and `args` only) and `security.folderTrust.enabled: false`, since Gemini disables every MCP server in a folder it was not told to trust (I-553). A copied file, root 0644, in a root 0755 directory: Gemini skips a system file whose resolved directory is not root-owned or is group-writable, which a store symlink is |
+| `/etc/repose/antigravity-plugin/` | on the Ubuntu base, Antigravity CLI's plugin `repose` (DECISIONS I-1760): `plugin.json`, `rules/AGENTS.md` a link to `/etc/repose/AGENTS.md` (an always-on rule), and `mcp_config.json` with the platform servers (`command` and `args`; agy names them `repose_<server>`). `repose-agent-setup antigravity`, run by `repose-agent-hooks` at login, links `~/.gemini/config/plugins/repose` to it whether or not agy is installed; a stale link is repointed and anything else at the path is left alone. `~/.gemini/config/AGENTS.md` is the user's and never written. No turn hooks yet |
 | `/etc/repose/pi-extension.js` | pi's machine guide extension (I-243), which also calls `pi.registerMcpServer` for each server in `/etc/repose/mcp.json` and, once present, `~/.repose/mcp/agents/pi.json`, each call guarded on its own (I-554) |
 | `/etc/repose/AGENTS.md` | the Ubuntu base's machine guide, every agent's instructions naming it or a link to it (DECISIONS I-1758; "What differs from the NixOS guest" below) |
 | `/etc/repose/agent-guide.md` | on a NixOS guest, the machine guide agents read, rendered from `nix/guest/base/agent-guide.md` (DECISIONS I-243); on the Ubuntu base a link to `AGENTS.md`, kept for one release (I-1758); the same text is `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory), `developer_instructions` in `/etc/codex/config.toml` (whose top-level keys before it are `approval_policy = "never"`, `sandbox_mode = "danger-full-access"` and `check_for_update_on_startup = false`, I-546; a key in `~/.codex/config.toml` wins), the file named by `instructions` in `/etc/opencode/opencode.json`, and `GEMINI.md` in `/etc/repose/gemini-extension/`; `/etc/repose/pi-extension.js` reads it at each pi run |
@@ -604,7 +605,9 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
      `@google/gemini-cli` package in `${NPM_CONFIG_PREFIX:-~/.npm-global}`
      and its `bin/gemini` link are removed: an earlier base's Gemini CLI
      updated itself there, ahead of this wrapper on PATH (I-543). The
-     `repose-agent-hooks` user unit runs `gemini` setup at login too.
+     `repose-agent-hooks` user unit runs `gemini` setup at login too, and
+     `antigravity` setup, which only links the Antigravity plugin (Ubuntu
+     base, I-1760).
    - every agent: last, `repose-mcp sync <agent>` where `repose-mcp`
      exists (DECISIONS I-555, "MCP registry").
 2. Set `TERM=tmux-256color` (when inside tmux), `COLORTERM=truecolor`,
@@ -1639,6 +1642,7 @@ it. `fstrim.timer` (daily) and `repose-trim-on-stop.service` trim
   (the extension's `contextFileName` is `AGENTS.md`; there is no
   `GEMINI.md`), and `/etc/repose/agent-guide.md` (for one release, for what
   still names it). `/etc/opencode/opencode.json` `instructions` and
-  `/etc/repose/pi-extension.js` read `/etc/repose/AGENTS.md`; Codex's
+  `/etc/repose/pi-extension.js` read `/etc/repose/AGENTS.md`, as does
+  the Antigravity plugin's `rules/AGENTS.md` link (I-1760); Codex's
   `developer_instructions` is rendered from it, since that layer takes a
   string.

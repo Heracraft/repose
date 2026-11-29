@@ -1,6 +1,7 @@
-# The opencode plugin and the Gemini extension at login (agents.nix).
+# The opencode plugin, the Gemini extension and the Antigravity plugin at
+# login (agents.nix; Antigravity, I-1760).
 [Unit]
-Description=repose: install the opencode plugin and the Gemini extension
+Description=repose: install the opencode plugin, the Gemini extension and the Antigravity plugin
 ConditionUser=dev
 DefaultDependencies=no
 Conflicts=shutdown.target
@@ -10,6 +11,7 @@ Before=shutdown.target
 Type=oneshot
 ExecStart=/usr/local/bin/repose-agent-setup opencode
 ExecStart=/usr/local/bin/repose-agent-setup gemini
+ExecStart=/usr/local/bin/repose-agent-setup antigravity
 
 [Install]
 WantedBy=default.target

@@ -165,7 +165,10 @@ a file the user owns:
 On the Ubuntu base the source is `images/guest/agent-guide.md`, rendered
 by `images/guest/scripts/configure.sh` to `/etc/repose/AGENTS.md`, and each
 place above is a link to that file or reads it; Codex's string is rendered
-from it (I-1758).
+from it (I-1758). Antigravity CLI (`agy`), which repose does not install,
+reads neither a Gemini CLI extension nor a system file; it gets the guide as
+an always-on rule of the plugin `/etc/repose/antigravity-plugin`, linked at
+`~/.gemini/config/plugins/repose` (I-1760).
 
 The user's `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` are never edited, and
 the carried `~/.claude/CLAUDE.md` (I-196) stays the user's. A new guest

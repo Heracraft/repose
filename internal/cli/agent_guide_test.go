@@ -364,6 +364,8 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 	}
 	conf := read("scripts/configure.sh")
 	pi := read("rootfs/etc/repose/pi-extension.js")
+	setup := read("rootfs/usr/local/bin/repose-agent-setup")
+	hooks := read("rootfs/etc/systemd/user/repose-agent-hooks.service")
 	const guide = "/etc/repose/AGENTS.md"
 	for _, c := range []struct{ what, in, want string }{
 		{"the guide rendered to " + guide, conf, `"s/@playwrightVersion@/$pwv/g" > ` + guide + "\n"},
@@ -374,10 +376,22 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 		{"the Gemini extension's context file AGENTS.md", conf, `contextFileName: "AGENTS.md"`},
 		{"the Gemini extension's AGENTS.md a link to it", conf, "ln -sfn " + guide + " /etc/repose/gemini-extension/AGENTS.md\n"},
 		{"the pi extension reading it", pi, `readFileSync("` + guide + `"`},
+		// Antigravity CLI loads plugins, not Gemini CLI extensions (I-1760).
+		{"the Antigravity plugin named repose", conf, `name: "repose"`},
+		{"the Antigravity plugin's always-on rule a link to it", conf, "ln -sfn " + guide + " /etc/repose/antigravity-plugin/rules/AGENTS.md\n"},
+		{"the Antigravity plugin's MCP servers", conf, "> /etc/repose/antigravity-plugin/mcp_config.json\n"},
+		{"the Antigravity plugin linked into the home", setup, `link_owned "$HOME/.gemini/config/plugins/repose" /etc/repose/antigravity-plugin`},
+		{"repose-agent-setup taking antigravity", setup, "  antigravity) setup_antigravity ;;\n"},
+		{"the link made at login", hooks, "ExecStart=/usr/local/bin/repose-agent-setup antigravity\n"},
 	} {
 		if !strings.Contains(c.in, c.want) {
 			t.Errorf("%s: no %q", c.what, c.want)
 		}
+	}
+	// ~/.gemini/config/AGENTS.md is Antigravity's user-level file: the
+	// user's, never written (I-243).
+	if strings.Contains(setup, ".gemini/config/AGENTS.md") || strings.Contains(conf, ".gemini/config/AGENTS.md") {
+		t.Error("the image writes ~/.gemini/config/AGENTS.md, the user's Antigravity file")
 	}
 	// A copy is a second file to keep in step: every name but AGENTS.md
 	// is a link, and nothing writes into one.
