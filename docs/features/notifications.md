@@ -61,7 +61,7 @@ todo-app  running 3h12m  large
 
 Events (see agents.md for how each agent produces them):
 
-- Kinds: `needs_input`, `error`, `agent_done`, plus the platform-originated
+- Kinds: `error`, `agent_done`, plus the platform-originated
   `trigger_failed` (I-1256: a trigger's run that failed or timed out),
   `billing_stopped`, `base_update_failed`, `snapshot_failed`,
   `destroy_failed` (DECISIONS I-165: the CLI no longer waits for a
@@ -149,8 +149,7 @@ Events (see agents.md for how each agent produces them):
   the owner is at the machine, a report an agent makes waits before it
   reaches their phone. Only the three reports wait: `agent_done`,
   `agent_message` and `error`. A question (`agent_question`, a secret
-  ask included, I-1242) and a stopped agent (`needs_input`, I-1276) go
-  out at once, present or not: the owner at the machine may be in
+  ask included, I-1242) goes out at once, present or not: the owner at the machine may be in
   another window or on another desktop, and an agent waiting on an
   answer is not news that keeps. Platform and account kinds are never
   held.
@@ -176,11 +175,14 @@ Events (see agents.md for how each agent produces them):
 - Before sending a row of an agent kind, the worker drops it and writes
   `dropped: resolved` when what it reports is over (a question too,
   though never held): the question is no longer pending (answered
-  anywhere, answered in the terminal, withdrawn, expired), or a
-  `needs_input` has a later `completed` or `agent_done` from the same
-  agent and window. A later `needs_input` or `agent_question` from that
-  window does not resolve it (I-1278): the agent is blocked again, not
-  freed.
+  anywhere, answered in the terminal, withdrawn, expired). A
+  `needs_input` row, which only an api from before I-1744 queues, is
+  always dropped.
+- A permission prompt (`needs_input`) notifies nobody (DECISIONS I-1744,
+  superseding I-1276 and I-1278 for it). It is an event, deduped like a
+  notifying kind, sets the agent's state, and is listed in Messages, in
+  `repose questions` and on the dashboard's Questions page under
+  "Waiting at a prompt in their terminal".
 - Delivery runs on up to 8 workers. Each user's rows on one channel go in
   order on one lane, so a hanging ntfy server delays its owner's rows
   only (I-691). Resend gets `Idempotency-Key: <event id>/email`, so a
@@ -372,7 +374,7 @@ Channels (`workstreams/13-notifications.md` §5.6):
   default change.
 - ntfy: the user sets any ntfy-compatible URL, including a self-hosted
   server; the platform POSTs the message with a title, a priority (5 for
-  `needs_input` and `agent_question`, 4 for `agent_done`, failures and
+  `agent_question`, 4 for `agent_done`, failures and
   `machines_restarted` (I-645), 3 for the rest), no tags (ntfy shows a tag as an
   emoji), and a `Click` URL to the project's page (`/projects` for a
   notice that names no project) (I-691). Setting the URL sends nothing; a

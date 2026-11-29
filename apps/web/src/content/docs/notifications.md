@@ -1,6 +1,6 @@
 ---
 title: Notifications
-description: Get told by email, on your phone or in Google Chat when an agent is done, needs you, or asks you something, and answer from there.
+description: Get told by email, on your phone or in Google Chat when an agent is done or asks you something, and answer from there.
 section: Using repose
 order: 16
 ---
@@ -57,7 +57,6 @@ Google refuses a webhook that was deleted, or whose space removed it. repose the
 | `todo-app: claude is done`                      | The agent ran `repose-notify --done`. The body is its report.                                                                                                                                                        |
 | `todo-app: claude says`                         | An agent, or you, ran `repose-notify`. The body is the message.                                                                                                                                                      |
 | `todo-app: claude asks`                         | An agent ran `repose-ask` and is waiting for your answer.                                                                                                                                                            |
-| `todo-app: claude needs input`                  | The agent is waiting for your permission; [not every agent reports one](/docs/agents#agent-states).                                                                                                                  |
 | `todo-app: claude hit an error`                 | The agent reported an error.                                                                                                                                                                                         |
 | `todo-app: snapshot failed`                     | A snapshot couldn't be taken; the body says why.                                                                                                                                                                     |
 | `todo-app: base update failed`                  | A [platform update](/docs/config#revisions-and-base-updates) didn't apply to the machine, which keeps what it had.                                                     |
@@ -78,7 +77,7 @@ A notification goes to every channel you have on.
 
 ## While you're at the machine
 
-A question and a permission prompt always go out at once, wherever you are: an agent is stopped until you answer. An agent's report (**is done**, a message, an error) waits 2 minutes while you're at the machine, then goes anyway.
+A question always goes out at once, wherever you are: the agent is stopped until you answer. An agent's report (**is done**, a message, an error) waits 2 minutes while you're at the machine, then goes anyway.
 
 Being at the machine means somebody typed in the machine's tmux in the last 5 minutes. A session you left open doesn't count: a laptop that stays connected overnight isn't you.
 
@@ -86,17 +85,17 @@ Being at the machine means somebody typed in the machine's tmux in the last 5 mi
 repose notify set --hold off
 ```
 
-`--hold off` sends reports the moment they happen. `--hold 5m` waits longer. An hour is the most, and **Settings → Notifications** has the same choice. Questions and permission prompts ignore it.
+`--hold off` sends reports the moment they happen. `--hold 5m` waits longer. An hour is the most, and **Settings → Notifications** has the same choice. Questions ignore it.
 
-A report that's over by the time it would go isn't sent: a question you answered in the terminal or the agent withdrew, a permission prompt whose turn has since ended. `repose events` says so on the line (`not sent: it was over by then`), and so does the event on the project page. Notices from repose itself, such as a failed snapshot, are never held.
+A report that's over by the time it would go isn't sent: a question you answered in the terminal or the agent withdrew. `repose events` says so on the line (`not sent: it was over by then`), and so does the event on the project page. Notices from repose itself, such as a failed snapshot, are never held.
 
-On ntfy, questions and permission prompts come at urgent priority, done reports, failures and server restarts at high, and the rest at default. Tapping one opens the project's page, or the Questions page for a question.
+On ntfy, questions come at urgent priority, done reports, failures and server restarts at high, and the rest at default. Tapping one opens the project's page, or the Questions page for a question.
 
 Every email comes as HTML with a plain-text version. There are no images and no tracking in any of them. Times in emails, and in the paused notice, are in the timezone on the **Settings** page, or UTC when none is set.
 
 The body is what the agent said at that moment, never your prompt and never your terminal. It does pass through ntfy.sh, Google or your email provider, so run your own ntfy server if that matters.
 
-An agent finishing its turn sends you nothing. The turn lands in `repose events` as `finished`. A [platform update](/docs/config#revisions-and-base-updates) that reached the machine sends you nothing either; it lands there as `base updated`, and says whether it's running or waits for a stop and start, which a kernel change needs. A machine that has [not answered](/docs/troubleshooting#machine-state) for about three minutes sends you nothing; it lands there as `not answering`, and `repose ls` and the dashboard say so.
+An agent finishing its turn sends you nothing. The turn lands in `repose events` as `finished`. An agent waiting at a permission prompt sends you nothing; it shows as `needs input` in `repose ls`, `repose questions`, the dashboard's **Questions** page and the project's **Messages**. A [platform update](/docs/config#revisions-and-base-updates) that reached the machine sends you nothing either; it lands there as `base updated`, and says whether it's running or waits for a stop and start, which a kernel change needs. A machine that has [not answered](/docs/troubleshooting#machine-state) for about three minutes sends you nothing; it lands there as `not answering`, and `repose ls` and the dashboard say so.
 
 A notification carries a way into the dashboard only where the dashboard has something for you to do: a question's answers, a failed payment, a seat that's yours. Everything else says what happened and stops. A `--link` an agent passed is its own button.
 
@@ -143,7 +142,7 @@ A question can be answered in five places:
 - **ntfy:** if the question has options, the notification has a button for each. Tapping one answers it. No login is needed.
 - **Google Chat:** the card has a button for each option. It opens a page with the question and a button; pressing it answers.
 - **Email:** the email has a link for each option, which opens the same page. Replying to the email doesn't work.
-- **The dashboard:** waiting questions are on the dashboard's **Questions** page, which also lists the last week's answers, and on the project's page, with a button per option or a text box. The Projects page shows the first one. In the text box, Enter sends and Shift+Enter starts a new line.
+- **The dashboard:** waiting questions are on the dashboard's **Questions** page, which also lists the agents waiting at a prompt in their terminal and the last week's answers, and on the project's page, with a button per option or a text box. The Projects page shows the first one. In the text box, Enter sends and Shift+Enter starts a new line.
 - **Your laptop:** `repose questions` lists the waiting ones, `repose reply` answers and `repose reply --dismiss` dismisses.
 
 ### When an agent asks for a secret

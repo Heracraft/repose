@@ -664,3 +664,32 @@ test('long questions on /questions wrap and expand on mobile and desktop without
 		}
 	}
 });
+
+// I-1744: a permission prompt notifies nobody, so /questions lists the
+// agents waiting at a prompt in their terminal, as `repose questions`
+// does, each with a way to the project's Messages.
+test('agents at a terminal prompt are listed on /questions', async ({ page }) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'prompt-app',
+		remote_url: 'github.com/heracraft/prompt-app'
+	});
+	await setAgents(p.id, [
+		{ agent: 'claude', window: 'claude-2', state: 'needs_input' },
+		{ agent: 'codex', window: 'codex', state: 'working' }
+	]);
+	await page.goto('/questions');
+	const section = page.getByTestId('at-prompt');
+	await expect(
+		section.getByRole('heading', { name: 'Waiting at a prompt in their terminal' })
+	).toBeVisible();
+	const row = section.getByRole('listitem');
+	await expect(row).toHaveCount(1);
+	await expect(row).toContainText('claude-2 on prompt-app');
+	await expect(row.getByRole('link', { name: 'Answer in Messages' })).toHaveAttribute(
+		'href',
+		`/projects/${p.id}#messages`
+	);
+	await setAgents(p.id, [{ agent: 'claude', window: 'claude-2', state: 'idle' }]);
+	await page.reload();
+	await expect(page.getByTestId('at-prompt')).toHaveCount(0);
+});

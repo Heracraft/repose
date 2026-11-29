@@ -29,9 +29,11 @@ import (
 // is done on purpose with agent_done (DECISIONS I-688). base_updated is
 // an event and notifies nobody either: a base that reached the machine
 // asks nothing of the owner (DECISIONS I-1094); base_update_failed, which
-// leaves the machine on its old base, still does.
+// leaves the machine on its old base, still does. A permission prompt
+// (needs_input) is an event, sets the agent's state and is in Messages,
+// and notifies nobody (DECISIONS I-1744).
 var notifyKinds = map[string]bool{
-	"needs_input": true, "error": true,
+	"error":           true,
 	"billing_stopped": true, "base_update_failed": true, "snapshot_failed": true, "host_moved": true,
 	"destroy_failed": true,
 	// A stop that failed; the CLI returned when it began (I-710).
@@ -136,10 +138,11 @@ const GuestEventsPerHour = 600
 var noDedupe = map[string]bool{"agent_message": true, "agent_question": true, "agent_done": true}
 
 // dedupes says a kind collapses a repeat within DedupeWindow: the
-// notifying kinds a person did not send on purpose, and a turn end, which
-// notifies nobody but is still one event per burst.
+// notifying kinds a person did not send on purpose, and a turn end and a
+// permission prompt, which notify nobody but are still one event per
+// burst (DECISIONS I-1744).
 func dedupes(kind string) bool {
-	return (notifyKinds[kind] || kind == "completed") && kind != "notifications_paused" && !noDedupe[kind]
+	return (notifyKinds[kind] || kind == "completed" || kind == "needs_input") && kind != "notifications_paused" && !noDedupe[kind]
 }
 
 // QuestionHandler is the question store (internal/api/questions), which

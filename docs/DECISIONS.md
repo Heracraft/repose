@@ -39967,3 +39967,15 @@ Turn off the automatic lock? You can still lock it yourself. [y/N]
 - `repose host add` ends with one line, `New projects run on NAME.`, and the dashboard shows the same line when the host comes online. No question is asked.
 - `--host repose` on a create, or Settings, puts a project elsewhere, as today.
 - When that host is full, offline or still installing, the create says so in one line and offers repose's servers instead of refusing (the conductor's recommendation, accepted by the owner 2026-11-29). On the Own hardware plan, which sells no server memory, the line names the host's state and its one action only.
+
+**I-1744. A permission prompt notifies nobody; it stays where questions are seen (owner, 2026-11-28; sw-notify, 2026-11-29).** *Made during implementation; records the owner's ruling on ENG-292 and closes ENG-281's first item and ENG-280. Supersedes I-1276 and I-1278 for `needs_input`; amends I-689 (a `needs_input` was an agent kind the outbox sends) and I-691 (ntfy priority 5 for it).*
+
+The owner, 2026-11-28 (ENG-292): kill the notification that says an agent needs your permission, completely; it should never fire. The prompt itself stays visible where the user already sees questions (the sweep brief, 2026-11-29).
+
+- `needs_input` leaves the notifying kinds in internal/api/events. It is still an event, still collapsed by the 60-second dedupe (as a turn end is), still sets the agent's state, and is still a line in Messages. No channel (email, ntfy, Google Chat) hears of it. It had no setting of its own, so none goes.
+- An outbox row an older api queued for one is dropped as `dropped: resolved` on its first pick, so none goes out after the upgrade. ntfy's priority 5 is `agent_question` alone.
+- Where the user already sees questions, the prompt is there: `repose questions` names agents waiting at a prompt in their terminal (as shipped), and the dashboard's Questions page now lists them the same way, under "Waiting at a prompt in their terminal", each with a link to the project's Messages, which types an answer into that terminal at once.
+- ENG-281: the New machine form's Repository help, which read "Not cloned. `repose run` in that checkout uses this machine.", now reads "Links this machine to the repository; nothing is cloned onto it. `repose run` in your clone of the repository then uses this machine instead of making a new one."
+- ENG-280: Messages already drew the latest 3 (I-1718). Each text now shows two lines, with **Show all** under a text that runs longer and **Show less** to fold it again, the pattern the Questions page's Answered rows use.
+
+*Checked:* `TestAPermissionPromptNotifiesNobody`, `TestAPromptQueuedBeforeI1744IsDropped` (internal/api/notify), `TestDedupeOutboxAndRateCap` (internal/api/events), apps/web/tests/say.spec.ts and questions.spec.ts.

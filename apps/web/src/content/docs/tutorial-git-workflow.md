@@ -49,7 +49,7 @@ WINDOW       COMMAND  STATE        TREE        ACTIVE
 
 `repose ps todo-app claude-2` prints that agent's last lines without attaching.
 
-A [notification](/docs/notifications#what-youll-get) reaches you when an agent asks you something, waits for permission, or reports its work done. [`repose questions` and `repose reply`](/docs/notifications#agents-can-message-you-and-ask-questions) handle the asking without an attach.
+A [notification](/docs/notifications#what-youll-get) reaches you when an agent asks you something or reports its work done. [`repose questions` and `repose reply`](/docs/notifications#agents-can-message-you-and-ask-questions) handle the asking without an attach.
 
 ## 3. Fetch and review on your laptop
 

@@ -64,7 +64,6 @@ func fixtures() map[string]notify.Message {
 	done.Window, done.At = "main", fixtureExpires
 	return map[string]notify.Message{
 		"completed":              agent("completed", "Added the auth flow, 14 tests green, committed 3f9e2a1."),
-		"needs_input":            agent("needs_input", "Allow Bash(rm -rf node_modules)?"),
 		"error":                  agent("error", "npm test exited 1: 3 failures in auth.test.ts"),
 		"agent_message":          agent("agent_message", "Deploy to staging is green."),
 		"agent_question":         q,

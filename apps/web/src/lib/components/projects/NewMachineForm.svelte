@@ -457,7 +457,9 @@
 							oninput={(e) => onRepo(e.currentTarget.value)}
 						/>
 						<p id="nm-repo-help" class="nmhelp">
-							Not cloned. <code class="hk-mono">repose run</code> in that checkout uses this machine.
+							Links this machine to the repository; nothing is cloned onto it.
+							<code class="hk-mono">repose run</code> in your clone of the repository then uses this machine
+							instead of making a new one.
 						</p>
 					</div>
 				{:else}
