@@ -93,7 +93,7 @@ type Project struct {
 	Sized bool `json:"sized"`
 	// MemUsedBytes is memory in use as the guest sees it, from the newest
 	// sample, on a running machine only (I-1632). Fake.out sets it.
-	MemUsedBytes int64 `json:"mem_used_bytes,omitempty"`
+	MemUsedBytes *int64 `json:"mem_used_bytes,omitempty"`
 }
 
 // WaitingForHost is the api's `waiting_for_host` (I-1700): the host a
@@ -136,17 +136,18 @@ func (f *Fake) out(p *project) Project {
 	if o.Parked != nil {
 		o.NotAnswering = nil // never both (I-1672)
 	}
-	o.MemUsedBytes = 0
+	o.MemUsedBytes = nil
 	if o.State == "running" && o.NotAnswering == nil {
-		o.MemUsedBytes = fakeMemUsed
+		m := int64(fakeMemUsed)
 		if p.memUsed > 0 {
-			o.MemUsedBytes = p.memUsed
+			m = p.memUsed
 		}
 		if o.Resting != nil && p.restSaved {
 			// Resting as a save on a Mac: hostd reports no memory in
-			// use, and the api sends none (I-1690 amendment).
-			o.MemUsedBytes = 0
+			// use, and the api sends 0, present (I-1690 amendment).
+			m = 0
 		}
+		o.MemUsedBytes = &m
 	}
 	return o
 }

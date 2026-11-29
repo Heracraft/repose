@@ -379,7 +379,8 @@ func (f *Fake) listHosts(w http.ResponseWriter, r *http.Request) *apiError {
 			// I-1640 bound on a Mac.
 			free := h.reportedFree()
 			row.FreeMemBytes = &free
-			if row.Arch == "aarch64" && row.VCPUs > 0 {
+			// None on a Mac without the appliance (I-1692).
+			if row.Arch == "aarch64" && row.VCPUs > 0 && !h.restarts {
 				row.RunningLimit = max((row.VCPUs-2)/2, 1)
 			}
 		}
@@ -387,7 +388,7 @@ func (f *Fake) listHosts(w http.ResponseWriter, r *http.Request) *apiError {
 		if h.restarts && h.State == "ready" && !h.oldHostd && h.MemBytes > 0 {
 			room := h.MemBytes - 4<<30
 			for _, p := range f.projects {
-				if p.HostID == h.ID && !p.destroyed && p.State == "running" && p.VM != nil && !(p.Resting != nil && p.restSaved) {
+				if p.HostID == h.ID && !p.destroyed && p.State == "running" && p.VM != nil && (p.Resting == nil || !p.restSaved) {
 					room -= p.VM.MemBytes
 				}
 			}

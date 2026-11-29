@@ -143,7 +143,7 @@
 					label="Disk"
 					used={diskUsed / GIB}
 					limit={diskSize / GIB}
-					valueText="{gb(diskUsed)} of {gb(project.volume_bytes || diskSize)}"
+					valueText="{gb(diskUsed)} of {gb(diskSize)}"
 				/>
 			{:else}
 				<div class="line">
