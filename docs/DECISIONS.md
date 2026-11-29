@@ -39946,3 +39946,24 @@ except where §6's gating is overtaken, below.)
 - *ENG-121.* `findHost` takes an id, a fleet host's name, `HANDLE/NAME`, or a bare name one live owned host has; a name two accounts use is refused naming each. Every hosts subcommand uses it. Evidence: `TestFindHostResolvesAnOwnedHostByName` (red: `no host "mac-rig2"`).
 - *ENG-35.* `hosts add --owner` prepares the host's place on the hub and prints the join bundle, which `repose host add --join-file` takes, with a stderr line that says so; a fleet host still gets its token. Evidence: `TestHostsAddForAnOwnerPrintsTheJoinBundle` (red: a bare token).
 - *ENG-122.* `mark-lost` marks an owned host's snapshots `gone_with_host`, as removing it does (I-1542), and where no snapshot of a project survives, the user's event and the operator's line say its disk is gone instead of promising a restore. The pointer in `projects show` was already fixed (I-1548). Evidence: `TestMarkLostPromisesNoRestoreWithoutASnapshot` (red: the `--latest` line for a project with none).
+
+**I-1738. A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29).** *Made during implementation; records the owner's ruling on ENG-279. Amends I-1694 (rest by save on a Mac) where the Mac is locked; supersedes the conductor's option (c) "Is this Mac only for repose?".*
+
+VZ cannot save or restore a machine's memory while the Mac's session is locked, and macOS locks it on its own after idle at its defaults, so a Mac nobody sits at keeps every resting machine's memory. The owner ruled: do not imply the Mac should run only repose; say why, and offer to turn the automatic lock off. After the install, `repose host add` asks once:
+
+```
+While this Mac is locked, resting machines can't give their memory back.
+Turn off the automatic lock? You can still lock it yourself. [y/N]
+```
+
+- Yes: repose sets Lock Screen's "Require password after screen saver begins or display is turned off" to Never with macOS's `sysadminctl -screenLock off` (it asks for the Mac's password); if that fails, it opens that setting. The display still sleeps, the password at startup stays, and a lock by hand (Ctrl-Cmd-Q) still works; while locked by hand, resting machines keep their memory until unlock.
+- No, or no terminal: nothing changes; `repose host ls` and Settings → Hosts say `locked` while the Mac is locked (as shipped).
+- A Mac whose lock a profile enforces: the question is skipped.
+- Not yet measured, and to be measured on a Mac before this ships: `sysadminctl -screenLock off` on macOS 26, and a rest by save with the lock off while the display sleeps.
+- Later, not now: libkrun (I-1662's second runtime) gives memory back without a save.
+
+**I-1740. An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29).** *Made during implementation; records the owner's ruling on ENG-107. Keeps the placement rule (an own host takes new projects unless `--host repose` or Runs on says otherwise); supersedes the conductor's option (c) question at `repose host add`.*
+
+- `repose host add` ends with one line, `New projects run on NAME.`, and the dashboard shows the same line when the host comes online. No question is asked.
+- `--host repose` on a create, or Settings, puts a project elsewhere, as today.
+- When that host is full, offline or still installing, the create says so in one line and offers repose's servers instead of refusing (the conductor's recommendation, accepted by the owner 2026-11-29). On the Own hardware plan, which sells no server memory, the line names the host's state and its one action only.
