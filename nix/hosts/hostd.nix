@@ -105,6 +105,10 @@ let
       # so it needs no record of which guests rest. With the park on
       # (park.nix) hostd has already snapshotted and stopped them by
       # the time this unit runs, and there is nothing here to resume.
+      # A guest whose memory a freeze is saving, or has saved, is never
+      # resumed: a snapshotted VM's virtio-fs stops answering (I-652,
+      # I-1818). Its hypervisor ends as it is; the save holds its memory.
+      [ -e "${stateDir}/rest/$id.json" ] && exit 0
       curl -s -m 2 --unix-socket "$sock" -X PUT http://localhost/api/v1/vm.resume >/dev/null || true
       curl -s -m 2 --unix-socket "$sock" -X PUT http://localhost/api/v1/vm.power-button >/dev/null || exit 0
       echo "repose-guest-clean-stop: event=guest_power_button guest_id=$id"

@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/rsa"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/park"
@@ -25,8 +28,10 @@ func newFreezeHarness(t *testing.T) *parkHarness {
 	// (<state>/rest next to <state>/freeze), and host-02's measured write
 	// rate (nix/hosts/host-02.nix) makes every class's save fit
 	// maxFreezeSnapshot.
+	state := t.TempDir() // one per harness: t.TempDir()s of one test share a parent
 	fh := newParkHarness(t, func(c *ParkConfig) {
-		c.RestRecordDir = filepath.Join(filepath.Dir(c.RecordDir), "rest")
+		c.RecordDir = filepath.Join(state, "freeze")
+		c.RestRecordDir = filepath.Join(state, "rest")
 		c.WriteRate = 400_000_000
 	})
 	fh.m.d.RestBySave = func(context.Context, string) bool { return true }
@@ -420,13 +425,16 @@ func (c heldOnceCH) Snapshot(ctx context.Context, sock, dir string) error {
 	return c.Fake.Snapshot(ctx, sock, dir)
 }
 
-// cr-idle P1-2: a host restart that lands during a freeze parks every
-// other running machine (the freeze holds no park lock through its
-// snapshot) and leaves the one being saved to its freeze.
+// cr-idle P1-2 and pass 2 P2-A: a host restart that lands during a
+// freeze parks every other running machine (the freeze holds no park lock
+// through its snapshot), and returns only once the freeze has finished,
+// so the shutdown after it never stops or resumes a VM mid-snapshot
+// (I-652).
 func TestParkDuringAFreezeParksTheOthers(t *testing.T) {
-	recDir := t.TempDir()
+	state := t.TempDir()
 	fh := newParkHarness(t, func(c *ParkConfig) {
-		c.RestRecordDir = recDir
+		c.RecordDir = filepath.Join(state, "freeze")
+		c.RestRecordDir = filepath.Join(state, "rest")
 		c.WriteRate = 400_000_000
 		c.Deadline = time.Minute
 		c.StopGrace = 10 * time.Second
@@ -443,25 +451,42 @@ func TestParkDuringAFreezeParksTheOthers(t *testing.T) {
 	frozeDone := make(chan int, 1)
 	go func() { frozeDone <- fh.m.SaveRests(context.Background()) }()
 	<-hc.in // the freeze's snapshot is in flight
-	res := fh.m.ParkAll(context.Background(), ParkShutdown)
+	type parkOut struct {
+		res    []ParkResult
+		frozen bool
+	}
+	parked := make(chan parkOut, 1)
+	go func() {
+		res := fh.m.ParkAll(context.Background(), ParkShutdown)
+		parked <- parkOut{res, fh.m.restSaved(fh.guest(gid1))}
+	}()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if r := fh.record(gid2); r != nil && r.State == park.StateComplete {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the running machine was not parked while a freeze ran")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	select {
+	case <-parked:
+		t.Fatal("the park returned while a freeze was still writing")
+	case <-time.After(300 * time.Millisecond):
+	}
 	close(hc.release)
+	out := <-parked
 	if n := <-frozeDone; n != 1 {
 		t.Fatalf("the freeze did not finish: %d", n)
 	}
-	parked := false
-	for _, r := range res {
+	if !out.frozen {
+		t.Fatal("the park returned before the freeze it waited for was complete")
+	}
+	for _, r := range out.res {
 		if r.GuestID == gid1 {
 			t.Fatalf("the park took the guest being frozen: %+v", r)
 		}
-		if r.GuestID == gid2 && r.OK {
-			parked = true
-		}
-	}
-	if !parked {
-		t.Fatalf("the running machine was not parked during a freeze: %+v", res)
-	}
-	if !fh.m.restSaved(fh.guest(gid1)) {
-		t.Fatal("the guest being frozen is not frozen")
 	}
 }
 
@@ -508,21 +533,57 @@ func TestThawRefusesAStaleSave(t *testing.T) {
 	}
 }
 
-// cr-idle P2-6: a key that can never unwrap (a disabled key version, the
-// wrong key file) loses the save at once with the reason; one Key Vault
-// cannot unwrap now is kept (TestThawKeepsTheSaveWhenTheKeyIsNotUnwrapped).
-func TestThawWithAKeyThatIsGoneStopsTheMachine(t *testing.T) {
-	fh := newFreezeHarness(t)
-	fh.create(gid1)
-	fh.pauseOK(gid1)
-	fh.pastFreezeLine(gid1)
-	fh.m.SaveRests(context.Background())
-	fh.sealer.unwrapErr = rsa.ErrDecryption
-	if r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"})); r.GetOk() {
-		t.Fatal("wake answered ok with a key that is gone")
+// cr-idle P2-6 and pass 2 P2-B: only a key Key Vault no longer has (404)
+// or has disabled loses the save, at once, with the reason. A 403 or 400
+// (often a missing access policy for the host's identity, which an
+// operator can fix) and a wrong key file keep the save, and the wake
+// says plainly that it waits for its server's key.
+func TestThawKeepsOrLosesTheSaveByTheKeyError(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		lost bool
+	}{
+		{"404", &azcore.ResponseError{StatusCode: 404, ErrorCode: "KeyNotFound"}, true},
+		{"403 disabled", &azcore.ResponseError{StatusCode: 403, ErrorCode: "Forbidden", RawResponse: &http.Response{StatusCode: 403, Status: "403 Operation unwrapKey is not allowed on a disabled key"}}, true},
+		{"403 access", &azcore.ResponseError{StatusCode: 403, ErrorCode: "Forbidden"}, false},
+		{"400", &azcore.ResponseError{StatusCode: 400, ErrorCode: "BadParameter"}, false},
+		{"wrong key file", rsa.ErrDecryption, false},
+	} {
+		t.Run(c.name, func(t *testing.T) { thawWithKeyError(t, c.err, c.lost) })
 	}
-	if g := fh.guest(gid1); g.State != StateStopped || g.Reason != ReasonRestSaveLost || fh.img.has(restImageName(gid1)) {
-		t.Fatalf("state %s %q, volume left %v", g.State, g.Reason, fh.img.has(restImageName(gid1)))
+}
+
+func thawWithKeyError(t *testing.T, keyErr error, lost bool) {
+	c := struct {
+		name string
+		err  error
+		lost bool
+	}{t.Name(), keyErr, lost}
+	{
+		fh := newFreezeHarness(t)
+		fh.create(gid1)
+		fh.pauseOK(gid1)
+		fh.pastFreezeLine(gid1)
+		fh.m.SaveRests(context.Background())
+		fh.sealer.unwrapErr = c.err
+		r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"}))
+		if r.GetOk() {
+			t.Fatalf("%s: wake answered ok", c.name)
+		}
+		g := fh.guest(gid1)
+		if c.lost {
+			if g.State != StateStopped || g.Reason != ReasonRestSaveLost || fh.img.has(restImageName(gid1)) {
+				t.Fatalf("%s: state %s %q, volume left %v; want the save lost", c.name, g.State, g.Reason, fh.img.has(restImageName(gid1)))
+			}
+			return
+		}
+		if g.State != StateRunning || !fh.m.restSaved(g) || !fh.img.has(restImageName(gid1)) {
+			t.Fatalf("%s: state %s %q, saved %v; want the save kept", c.name, g.State, g.Reason, fh.m.restSaved(g))
+		}
+		if msg := r.GetError().GetMessage(); !strings.Contains(msg, "waits for its server's key") {
+			t.Fatalf("%s: message %q", c.name, msg)
+		}
 	}
 }
 

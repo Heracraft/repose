@@ -183,7 +183,8 @@ The idle pause (DECISIONS I-818), additive:
   park image's 6-hour age limit does not apply to it. A thaw that cannot
   run now (no key on the host, Key Vault not answering) answers
   `guest_unresponsive` with `thaw: ...` or `its saved memory waits for its
-  server's key` and keeps the save. A `Snapshot` of a frozen guest takes
+  server's key` and keeps the save; a key vault that refuses with 403 or 400
+  keeps it too, and only a 404 or a disabled key version loses it. A `Snapshot` of a frozen guest takes
   its volume as it is, with no thaw; a `DestroyGuest` drops the save with
   no thaw.
 

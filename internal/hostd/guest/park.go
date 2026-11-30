@@ -321,6 +321,7 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 		return nil
 	}
 	var run []*state.Guest
+	var freezing []string
 	for _, g := range gs {
 		if g.State != StateRunning {
 			continue
@@ -330,12 +331,15 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 		}
 		if m.restSaveUnderway(g.GuestID) {
 			// A freeze is writing its memory to disk now (DECISIONS
-			// I-1818): it is parked as far as this park goes, and its
-			// own save finishes it.
+			// I-1818): its own save parks it. The park waits for it
+			// below, after the others, so the shutdown that follows
+			// never stops (or resumes, I-652) a VM mid-snapshot.
+			freezing = append(freezing, g.GuestID)
 			continue
 		}
 		run = append(run, g)
 	}
+	defer m.waitFreezes(freezing, wall)
 	if err := m.d.Park.Sealer.Ready(); err != nil {
 		m.d.Log.Error("park skipped: no image key", "event", "guest_park", "reason", reason, "err", err.Error())
 		m.countSkipped(ctx, reason, "no_key", run)
@@ -527,6 +531,23 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 	m.d.Log.Info("guests parked", "event", "guest_park", "reason", reason, "parked", n, "guests", len(run),
 		"skipped", left, "duration_ms", m.d.Now().Sub(start).Milliseconds())
 	return results
+}
+
+// waitFreezes waits, until the park's wall at most, for the freezes that
+// were under way when the park began to finish (their records complete,
+// or gone after a failure): the shutdown after a park must not stop a VM
+// mid-snapshot. A freeze is capped at an estimated minute of writing
+// (maxFreezeSnapshot), well inside the park's deadline.
+func (m *Manager) waitFreezes(ids []string, wall time.Time) {
+	for _, id := range ids {
+		for m.restSaveUnderway(id) {
+			if !m.d.Now().Before(wall) {
+				m.d.Log.Error("park done with a freeze still writing; that machine may lose its memory", "event", "guest_park", "guest_id", id)
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 }
 
 // touchedBytes is, for each guest of run on a host whose park image is

@@ -343,7 +343,11 @@ func (m *Manager) thawRest(ctx context.Context, g *state.Guest, sock string) (ti
 		if park.KeyGone(err) {
 			return lost("the save's key is gone", err)
 		}
-		return 0, fmt.Errorf("the save's key was not unwrapped: %w", err)
+		// Kept for the next wake: Key Vault not answering, or refusing
+		// this host's identity (403), which an operator can fix. The
+		// user reads the plain line; the log has the vault's answer.
+		m.log(g).Warn("the save's key was not unwrapped; the save is kept", "event", "guest_resting", "err", err.Error())
+		return 0, fmt.Errorf("%w: %v", errNoKey, err)
 	}
 	defer park.Wipe(key)
 	if park.KeyCheck(key) != rec.KeyCheck {
