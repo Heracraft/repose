@@ -345,8 +345,9 @@ test('a delivered message says who sent it', async ({ page }) => {
 	});
 	await page.goto(`/projects/${p.id}/events`);
 	const ev = eventsCard(page);
-	await expect(ev.rows).toHaveCount(3);
-	const text = (await ev.rows.allInnerTexts()).join('\n');
+	const delivered = ev.card.locator('[data-kind="agent_prompted"]');
+	await expect(delivered).toHaveCount(3);
+	const text = (await delivered.allInnerTexts()).join('\n');
 	expect(text).toContain('from codex in w2');
 	expect(text).toContain('from claude');
 	expect(text).toContain('from heracraft');
