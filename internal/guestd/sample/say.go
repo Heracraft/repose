@@ -2,6 +2,9 @@ package sample
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -165,7 +168,7 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 		w.pending = map[string]*pendingSay{}
 	}
 	w.pending[window] = &pendingSay{id: r.ID, text: SayText(r), sender: r.Sender, at: w.now()}
-	ready := saySendable(ws.state)
+	ready := saySendable(ws.state) || w.freshAgent(ws)
 	slug := w.slugs.Slug()
 	w.mu.Unlock()
 	if replaced && !typing {
@@ -215,6 +218,22 @@ func atDialog(slug, window string, exit int) error {
 // that takes a typed answer gets the text.
 func saySendable(state string) bool {
 	return state == StateIdle || state == StateNeedsInput
+}
+
+// freshAgent reports whether ws is an agent window that has sent no hook
+// at all and reads `running` for that reason alone: Gemini CLI, agy,
+// opencode and pi before their first prompt, which only a typed prompt
+// brings, or an agent whose hooks are off. No turn will end to deliver
+// at, so the message goes through the guard at once, typed at the
+// agent's prompt or refused at a screen it shows (review pass 1,
+// rv-guest P1-1). Claude Code and Codex are idle before any hook already.
+// The caller holds the lock.
+func (w *Watcher) freshAgent(ws *windowState) bool {
+	if ws.state != StateRunning || ws.source != multiplexer.Tmux {
+		return false
+	}
+	_, hooked := w.hooks[keyFor(ws)]
+	return !hooked
 }
 
 // SetRunWindows gives the watcher the trigger registry's own run
@@ -375,6 +394,60 @@ func (w *Watcher) rememberSay(id string, out SayOutcome) {
 		delete(w.saidAlready, w.saidOrder[0])
 		w.saidOrder = w.saidOrder[1:]
 	}
+	w.saveSaid()
+}
+
+// saidFile keeps the delivered say ids across a guestd restart, beside
+// hooksFile in the run directory (a tmpfs): hostd or the api may resend
+// a command after guestd restarts, and the record is what answers it
+// instead of typing it again (review pass 1, rv-guest P2-4). Ids and
+// outcomes only, never a message.
+const saidFile = "said.json"
+
+type saidRecord struct {
+	ID       string `json:"id"`
+	State    string `json:"state"`
+	Window   string `json:"window,omitempty"`
+	Replaced bool   `json:"replaced,omitempty"`
+}
+
+// saveSaid writes the remembered say ids, oldest first; called with mu
+// held. A run directory that cannot be written costs only the record.
+func (w *Watcher) saveSaid() {
+	recs := make([]saidRecord, 0, len(w.saidOrder))
+	for _, id := range w.saidOrder {
+		o := w.saidAlready[id]
+		recs = append(recs, saidRecord{ID: id, State: o.State, Window: o.Window, Replaced: o.Replaced})
+	}
+	b, _ := json.Marshal(recs)
+	dir := w.paths.RunDir()
+	tmp := filepath.Join(dir, saidFile+".tmp")
+	if os.MkdirAll(dir, 0o755) != nil || os.WriteFile(tmp, b, 0o600) != nil || os.Rename(tmp, filepath.Join(dir, saidFile)) != nil {
+		w.log.Debug("could not keep the said ids", "event", "agent_prompted", "reason", "write")
+	}
+}
+
+// loadSaid reads the say ids a previous guestd remembered.
+func (w *Watcher) loadSaid() {
+	b, err := os.ReadFile(filepath.Join(w.paths.RunDir(), saidFile))
+	if err != nil {
+		return
+	}
+	var recs []saidRecord
+	if json.Unmarshal(b, &recs) != nil {
+		return
+	}
+	w.saidAlready = map[string]SayOutcome{}
+	w.saidOrder = nil
+	for _, r := range recs {
+		if r.ID == "" || len(w.saidOrder) >= SayRemembered {
+			continue
+		}
+		if _, dup := w.saidAlready[r.ID]; !dup {
+			w.saidOrder = append(w.saidOrder, r.ID)
+		}
+		w.saidAlready[r.ID] = SayOutcome{State: r.State, Window: r.Window, Replaced: r.Replaced}
+	}
 }
 
 // drainSays types in the messages waiting on windows whose agent has
@@ -394,7 +467,7 @@ func (w *Watcher) drainSays(ctx context.Context, slug string) {
 			gone = append(gone, window)
 			continue
 		}
-		if saySendable(ws.state) {
+		if saySendable(ws.state) || w.freshAgent(ws) {
 			ready = append(ready, window)
 		}
 	}

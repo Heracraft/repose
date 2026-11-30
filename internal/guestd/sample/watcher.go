@@ -286,6 +286,7 @@ func NewWatcher(p sysdep.Paths, run sysdep.Runner, docker sysdep.Docker, slugs S
 	w.loadHooks()
 	w.loadAgentKey()
 	w.loadAgents()
+	w.loadSaid()
 	return w
 }
 
