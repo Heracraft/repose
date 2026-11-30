@@ -53,7 +53,7 @@ type Config struct {
 	// edge's hub, which routes it and cannot read it).
 	ProxyURL string
 	// ClientCert is the host's current certificate, read at each new
-	// connection to the proxy, since hostd rotates it (I-1384).
+	// connection to the proxy, since hostd rotates it.
 	ClientCert func() (*tls.Certificate, error)
 	// RootCAs verify the proxy's certificate: the api's CA, which issued
 	// it. ServerName, when set, is the name checked; empty checks the
