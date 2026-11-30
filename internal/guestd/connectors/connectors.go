@@ -365,7 +365,7 @@ func (h *Handler) writeOne(c *hostdv1.ConnectorDelivery) (*Entry, error) {
 	if err := os.MkdirAll(d, 0o755); err != nil {
 		return nil, sysdep.Errf(sysdep.CodeInternal, "create connector directory: %w", err)
 	}
-	keep := map[string]bool{envFile: true}
+	keep := map[string]bool{envFile: true, LastFailureFile: true}
 	if c.GetTransport() == string(connectors.TransportDirect) {
 		db, _ := json.Marshal(directSpec{Origin: c.GetDirectOrigin(), Header: c.GetDirectHeader(), Format: c.GetDirectFormat()})
 		if err := sysdep.WriteFileAtomic(filepath.Join(d, directFile), db, 0o644, 0, 0); err != nil {
