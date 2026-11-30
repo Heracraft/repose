@@ -45,6 +45,7 @@ table inet repose-edge {
     iifname "wg0" oifname "wg0" ip daddr { 10.255.0.3/32 } tcp dport { 3100 } accept
     iifname "wg0" oifname "wg0" ip saddr 10.255.255.1 ip daddr { 10.255.0.3/32 } tcp dport { 9090 } accept
     iifname "wg0" oifname "wg0" ip saddr 10.255.0.0/22 ip daddr 10.255.255.1 tcp dport 8443 accept
+    iifname "wg0" oifname "wg0" ip saddr 10.255.0.0/22 ip daddr 10.255.255.1 tcp dport 8446 accept
     iifname "wg0" oifname "wg0" ip saddr { 10.255.0.0/22, 10.64.0.0/12 } counter name host_forward_dropped drop
     counter drop
   }

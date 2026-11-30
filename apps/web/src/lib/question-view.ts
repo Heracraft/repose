@@ -65,6 +65,7 @@ export function closedLine(q: Question): ClosedLine {
 		// --dismiss`); a close with no source (asker_gone,
 		// interrupted, a machine stop) is not the owner's doing.
 		if (via === 'dashboard' || via === 'cli') return { text: 'Dismissed', tone: 'closed' };
+		if (via === 'token') return { text: 'Dismissed with an API token', tone: 'closed' };
 		return { text: 'The agent stopped waiting', tone: 'closed' };
 	}
 	if (q.state === 'expired') return { text: 'Expired', tone: 'closed' };

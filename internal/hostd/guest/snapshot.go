@@ -476,6 +476,7 @@ func (m *Manager) restore(ctx context.Context, c *hostdv1.Restore) (*hostdv1.Cre
 		}
 	}
 	m.cacheTriggers(g.GuestID, c.Triggers)
+	m.cacheConnectors(g.GuestID, c.Connectors)
 	if err := m.cacheSecrets(g.GuestID, c.Secrets, c.SshCaPub, c.HostKey, c.HostCert); err != nil {
 		return fail(err)
 	}

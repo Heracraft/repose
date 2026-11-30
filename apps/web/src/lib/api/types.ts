@@ -66,7 +66,8 @@ export type ErrorCode =
 	| 'connectors_not_enabled'
 	| 'connector_not_allowed'
 	| 'connector_broken'
-	| 'not_running';
+	| 'not_running'
+	| 'connector_tokens_live';
 
 export interface ApiErrorBody {
 	code: ErrorCode;
@@ -746,7 +747,15 @@ export interface EventsPage {
 /** A repose-ask question (docs/interfaces/api.md "Questions", I-245). */
 export type QuestionState = 'pending' | 'answered' | 'cancelled' | 'expired' | 'no_channel';
 
-export type QuestionVia = 'dashboard' | 'cli' | 'ntfy' | 'email' | 'gchat' | 'terminal' | 'agent';
+export type QuestionVia =
+	| 'dashboard'
+	| 'cli'
+	| 'ntfy'
+	| 'email'
+	| 'gchat'
+	| 'terminal'
+	| 'agent'
+	| 'token';
 
 export interface Question {
 	id: string;
@@ -849,6 +858,8 @@ export interface Connector {
 	tools: string[];
 	live_grants: number;
 	created_at: string;
+	/** The provider's MCP server did not answer at the last check (a Coolify with MCP off): machines get no MCP entry for it. */
+	mcp_off?: boolean;
 }
 
 /** A grant of a connector to a project's machine. */
@@ -884,9 +895,23 @@ export interface ProjectConnector {
 export interface ConnectorSetup {
 	issuer: string;
 	audience: string;
-	scopes: { name: string; sub: string; role_name?: string; policy?: string }[];
+	scopes: {
+		name: string;
+		sub: string;
+		role_name?: string;
+		policy?: string;
+		/** Azure: the identity whose federated credential names `sub`. */
+		client_id?: string;
+		/** Azure: that federated credential, as `az` takes it. */
+		credential?: string;
+		/** GCP: the principal the scope's roles are granted to. */
+		principal?: string;
+	}[];
 	template?: string;
 	console_url?: string;
+	/** Azure, GCP: the setup as CLI commands, titled `commands_title`. */
+	commands?: string;
+	commands_title?: string;
 }
 
 /**

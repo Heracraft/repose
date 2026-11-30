@@ -38,8 +38,9 @@ func init() {
 			Args:    []string{"mcp-proxy-for-aws==1.8.0", "https://aws-mcp.{region}.api.aws/mcp", "--disable-telemetry"},
 		},
 		Steps: []string{
-			"Open the CloudFormation link for your AWS account. It makes an identity provider for https://id.repose.run and one role per scope, each trusting only its own scope.",
-			"Paste the role ARNs the stack prints here.",
+			"Connect here first: the roles trust this connector's id, which it gets now.",
+			"On the next page, create a stack from the CloudFormation template. It makes an identity provider for https://id.repose.run and one role per scope, each trusting only its own scope.",
+			"Paste the role ARNs the stack prints under Change details, and check again.",
 		},
 	})
 }

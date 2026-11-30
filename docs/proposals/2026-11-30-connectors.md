@@ -727,6 +727,7 @@ with `{"error": code, "message": text}`.
 | `proxy_unreachable` | `The connector proxy did not answer. Try again in a minute.` |
 | `upstream_unreachable` | `dash.example.com did not answer.` |
 | `not_on_this_host` | `The coolify connector does not work on machines on this host yet.` |
+| `forbidden` | `dash.example.com refused this request.` (HTTP 403: the provider answered 401 to one path moments after the same grant's credential worked, so the path refused it, not the token; nothing is marked broken. Added in slice B, critic cr-cn-proxy P2-4, P3-C) |
 
 ### 8.4 OAuth where a provider needs it (stage 2)
 
@@ -972,7 +973,7 @@ scopes, check request, MCP entry), so a template format can come later.
   App installation tokens are supported ([policies](https://raw.githubusercontent.com/github/github-mcp-server/main/docs/policies-and-governance.md)),
   but no doc shows one working against `api.githubcopilot.com`. Slice D
   starts by asking the conductor to mint one for a test installation and
-  call `initialize` and `tools/list` with it. If it fails: §19 question 5.
+  call `initialize` and `tools/list` with it. *Measured 2026-11-30: it works (`initialize` and `tools/list` 200, 42 tools; I-1856), so §19 question 5 is closed.*
 
 ### 11.5 Cloudflare (mint, direct; slice D)
 
@@ -1512,10 +1513,7 @@ None blocks the build; each is built as the first answer and can change.
    its time ends.
 3. **Account-wide by default, with a project list.** Built.
 4. **The per-account gate** until slice D closes. Built.
-5. **GitHub's fallback** if installation tokens do not work against
-   GitHub's MCP server: the App's user token through OAuth (§8.4; acts
-   as the user, refreshes), or the local `github-mcp-server` started by
-   the shim with the installation token. Proposed: the user token.
+5. **GitHub's fallback.** Closed 2026-11-30: installation tokens work at GitHub's MCP server (measured, I-1856); no fallback is built.
 6. **Cloud CLIs in the base.** `aws`, `az` and `gcloud` are not in the
    Nix base, and the closure has about 1 GiB of room. Proposed: not in
    the base; the guide says how to get each, and the erofs menu already
@@ -1612,7 +1610,7 @@ timing test (§16) measures both.
 | A1 | A guest is one trust zone: `dev` has passwordless sudo, so whatever the guest holds, malware in it holds (old §5.5) | By design | Nothing changes; the design already assumes the worst inside a guest |
 | A2 | hostd is trusted for the guests it runs, as the api already trusts the `guest_id` hostd stamps (I-445) | By design | A compromised host could use its own guests' grants, which it can already do by reading their memory |
 | A3 | The api, Postgres and Key Vault together are the trust base; a compromised api reaches every connector, as it reaches every named secret (§6.2) | Accepted by the mini-conductor | Stage 2's card moves signing and minting into the proxy |
-| A4 | The providers' MCP servers take a bearer token | Confirmed for Coolify, Cloudflare, GitHub (PAT); unverified for GitHub installation tokens | GitHub falls back per §19 question 5 |
+| A4 | The providers' MCP servers take a bearer token | Confirmed for Coolify, Cloudflare, GitHub (PAT and, measured 2026-11-30, installation tokens) | — |
 | A5 | Agents keep a stdio server that answers the list methods healthy, and show an `isError` text | Unverified; slice C and §8.5 measure it | An agent that marks it failed gets a restart line in the guide |
 | A6 | Relayed traffic is small: MCP JSON and API calls, not bulk data | Unmeasured; the egress meter shows it | A heavy user moves to an owned-host proxy, or a scope narrows it |
 | A7 | Grants are rare (minutes to hours apart), so per-grant work (a mint, a derive, a Key Vault sign every 30 minutes) is cheap | Reasoning | Batch signing, or longer tokens |

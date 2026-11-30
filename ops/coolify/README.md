@@ -1,6 +1,6 @@
 # The control plane on Coolify, as files
 
-Four Coolify resources on the control VM, one per thing, so each deploys on
+Five Coolify resources on the control VM, one per thing, so each deploys on
 its own and the three applications get rolling deploys (DECISIONS I-87):
 
 | resource | type | from | env |
@@ -9,6 +9,7 @@ its own and the three applications get rolling deploys (DECISIONS I-87):
 | `api` | Dockerfile application, `cmd/api/Dockerfile`, context `/` | this repo, `main` | `api.env.example` |
 | `api-grpc` | Dockerfile application, same Dockerfile | this repo, `main` | `api-grpc.env.example` |
 | `web` | Dockerfile application, `apps/web/Dockerfile`, context `/` | this repo, `main` | `web.env.example` |
+| `connector-proxy` | Dockerfile application, `cmd/connector-proxy/Dockerfile`, context `/` | this repo, `main` | `connector-proxy.env.example` |
 
 `docs/ops/coolify.md` is the order of operations around them.
 
@@ -53,6 +54,8 @@ repose-postgres").
   image's `HEALTHCHECK` (`api -healthcheck`) drives the rolling deploy (the
   image is distroless, so Coolify's curl-based check cannot run in it).
 - `api-grpc`: no domain; port mappings `8443:8443`, `8444:8444`,
+  `10.255.255.1:8448:8448` (the connector proxy's pulls,
+  `API_CONNECTOR_PROXY_LISTEN`, WireGuard address only),
   `10.255.255.1:9104:9103` (Configuration -> Network, "Ports Mappings"; a
   Dockerfile application publishes nothing until they are set); Coolify's
   health check **off** (same reason). The control NSG never opens
@@ -89,6 +92,52 @@ Required before anything serves: `LOGTO_M2M_CLIENT_ID/SECRET` (the
 `POLAR_*` (the block `ops/polar/bootstrap.sh` prints, DECISIONS I-604),
 `OTEL_EXPORTER_OTLP_ENDPOINT`. The web application needs no Polar value:
 the api answers the checkout's URL (I-182, I-604).
+
+## connector-proxy
+
+The connector proxy (DECISIONS I-1836) adds a connector's credential to
+a guest's request and holds the one key seed that opens every sealed
+credential. It is its own application so that seed is in one process's
+memory, never the api's.
+
+- **Ports**: `10.200.3.4:8446:8446` (fleet hosts dial the VNet address),
+  `10.255.255.1:8446:8446` (a host the customer owns comes through the
+  edge's hub), `10.255.255.1:9105:9105` (metrics, plain HTTP, the
+  WireGuard address alone as for api-grpc's 9103). A mapping of 8446
+  without an address is a regression: the public IP never carries it.
+  The control NSG opens no 8446.
+- **No swap, no core dumps**: Resource limits, maximum swap equal to
+  maximum memory (256m each), and custom Docker options
+  `--ulimit core=0`. The binary also sets the core limit to 0 and makes
+  itself undumpable at start, so a resource that drifts still dumps
+  nothing.
+- **Coolify's health check off**; the image's `HEALTHCHECK` probes the
+  loopback health listener, which answers once the key is unwrapped.
+- **The api side**: `api-grpc` sets `API_CONNECTOR_PROXY_LISTEN=:8448`
+  and maps `10.255.255.1:8448:8448`; the proxy's
+  `CONNECTOR_PROXY_API_URL` is `https://10.255.255.1:8448`. That listener
+  takes the proxy's certificate (CN `connector-proxy`) and nothing else;
+  the gateway's `/internal` on 8444 refuses it, and a proxy pointed there
+  stops at start naming the URL. Both `api` and `api-grpc` set
+  `CONNECTOR_PROXY_URL=https://10.200.3.4:8446` and the `OIDC_*`,
+  `CONNECTORS_GATE` and `AWS_STS_ENDPOINT` lines of their env files.
+- **Deploy order**: after `api-grpc`, whose `/internal/connector-proxy/*`
+  routes the proxy reads its key rows and lists from. Until they answer,
+  the proxy retries every 5 s and serves nothing.
+- **First start** (the key ceremony, proposal §17 item 3): with
+  `CONNECTOR_PROXY_ROOT_KEY` empty and no key row, the proxy makes a seed,
+  wraps it with `connector-wrap`, posts the row and prints
+  `pin CONNECTOR_PROXY_ROOT_KEY=sha256:...`. Set that value and redeploy.
+  A start with key rows and no pin refuses and prints the fingerprint to
+  pin, so the api can never hand the proxy a key of its own.
+- **Rotation**: `POST /v1/rotate` from the api makes a chained key; the
+  api reseals every parent and derives new children within 12 h. Then
+  append the new fingerprint to `CONNECTOR_PROXY_ROOT_KEY`
+  (comma-separated, oldest first) and redeploy, and only then retire the
+  old row. The newest pin is the anchor: from then on the old key opens
+  nothing, and hiding or retiring the new row cannot roll the proxy back
+  to the old one (DECISIONS I-1840). Until the new pin is set, a rollback
+  to the old key is possible, so set it as soon as the reseal is done.
 
 ## The api's metrics
 

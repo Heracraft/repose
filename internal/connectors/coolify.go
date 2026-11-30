@@ -23,6 +23,10 @@ func init() {
 		Inject:  Inject{Header: "Authorization", Format: "Bearer %s"},
 		Checks:  []Check{{Method: "GET", Path: "/api/v1/teams/current"}},
 		MCPPath: "/mcp",
+		// REST for scripts, and for agents when Coolify's MCP is off: the
+		// relay's base on the machine; the sealed token goes on at the
+		// proxy, so env holds no credential (owner ruling 2026-11-30).
+		Env:     []EnvVar{{Name: "COOLIFY_URL", Value: "http://127.0.0.1:9228/{name}"}},
 		Warning: "A token with write permission can deploy host bind mounts.",
 		Steps: []string{
 			"In Coolify, under Settings, Advanced, turn on API access and \"API and MCP\".",

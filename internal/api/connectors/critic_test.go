@@ -82,8 +82,8 @@ func TestDisconnectRefusedWhileTokensAreLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.proxy.SetDown(true)
-	err := e.svc.Disconnect(e.ctx, e.user, "grafana")
-	if code(err) != "unavailable" {
+	err := e.svc.Disconnect(e.ctx, e.user, "grafana", false)
+	if code(err) != "connector_tokens_live" {
 		t.Fatalf("disconnect while the proxy is down: %v", err)
 	}
 	t.Logf("refused: %v", err)
@@ -95,7 +95,7 @@ func TestDisconnectRefusedWhileTokensAreLive(t *testing.T) {
 		t.Fatalf("grant %+v", gs[0])
 	}
 	e.proxy.SetDown(false)
-	if err := e.svc.Disconnect(e.ctx, e.user, "grafana"); err != nil {
+	if err := e.svc.Disconnect(e.ctx, e.user, "grafana", false); err != nil {
 		t.Fatal(err)
 	}
 	if len(e.proxy.Live()) != 0 || len(e.proxy.Revoked()) != 1 {
@@ -156,4 +156,74 @@ func TestFederationTokenEndsWithTheGrant(t *testing.T) {
 	if c.Exp-c.Iat != 600 {
 		t.Fatalf("token life %d, want the grant's 600", c.Exp-c.Iat)
 	}
+}
+
+// Round 2, N2: a provider that refuses every revoke (its parent deleted)
+// gets a refusal naming the tokens left, and anyway goes through.
+func TestDisconnectNamesTokensLeftAndGoesAnyway(t *testing.T) {
+	e := newEnv(t)
+	e.connectGrafana()
+	g, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "grafana", ProjectID: e.proj, Scope: "viewer", Via: cn.ViaDashboard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.proxy.RevokeRefused = true
+	err = e.svc.Disconnect(e.ctx, e.user, "grafana", false)
+	var ce *connectors.Error
+	if !errorsAs(err, &ce) || ce.Code != "connector_tokens_live" || ce.Status != 409 {
+		t.Fatalf("refusal: %v", err)
+	}
+	name := cn.MintName(g.ConnectorID, g.ID, 1)
+	if left, _ := ce.Detail["tokens"].([]string); len(left) != 1 || left[0] != name || !strings.Contains(ce.Message, "Grafana") {
+		t.Fatalf("detail %+v message %q", ce.Detail, ce.Message)
+	}
+	t.Logf("refused: %s", ce.Message)
+	if err := e.svc.Disconnect(e.ctx, e.user, "grafana", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Get(e.ctx, e.user, "grafana"); code(err) != "not_found" {
+		t.Fatalf("after anyway: %v", err)
+	}
+	var detail string
+	_ = e.pool.QueryRow(e.ctx, "select detail::text from audit_log where action = 'connector_disconnect'").Scan(&detail)
+	if !strings.Contains(detail, name) {
+		t.Fatalf("audit %s", detail)
+	}
+}
+
+// Round 2, N3 and N4: a grant of a connector in setup says so; a new
+// grant's lease outlasts the proxy client's timeout.
+func TestIssueRefusalWordsAndCreatingLease(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Via: cn.ViaDashboard})
+	if code(err) != "connector_broken" || !strings.Contains(err.Error(), "not set up yet") || strings.Contains(err.Error(), "token") {
+		t.Fatalf("setup refusal: %v", err)
+	}
+	// The lease: while Issue's own derive runs, the row is not due for the
+	// tick until 90 s after its start, past the client's 30 s timeout.
+	e.connectCoolify("coolify")
+	var lease float64
+	e.svc.Proxy = leaseProbe{API: e.svc.Proxy, during: func() {
+		_ = e.pool.QueryRow(e.ctx, "select extract(epoch from next_try_at - starts_at) from connector_grants where pending_reason = 'creating'").Scan(&lease)
+	}}
+	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "coolify", ProjectID: e.proj, Via: cn.ViaDashboard}); err != nil {
+		t.Fatal(err)
+	}
+	if lease < 90 {
+		t.Fatalf("lease %v s", lease)
+	}
+	t.Logf("a creating grant is due for the tick %v s after its start", lease)
+}
+
+type leaseProbe struct {
+	cpc.API
+	during func()
+}
+
+func (l leaseProbe) Derive(ctx context.Context, req cpc.DeriveRequest) (cpc.DeriveResponse, error) {
+	l.during()
+	return l.API.Derive(ctx, req)
 }

@@ -382,7 +382,8 @@ export const patchConnector = (
 	name: string,
 	body: { name?: string; env_default?: boolean; inputs?: Record<string, string>; token?: string }
 ) => request<Connector>(cname(name), { method: 'PATCH', body });
-export const deleteConnector = (name: string) => request<void>(cname(name), { method: 'DELETE' });
+export const deleteConnector = (name: string, anyway = false) =>
+	request<void>(`${cname(name)}${anyway ? '?anyway=1' : ''}`, { method: 'DELETE' });
 export const checkConnector = (name: string) =>
 	request<Connector>(`${cname(name)}/check`, { method: 'POST' });
 export const putConnectorProjects = (name: string, projects: string[]) =>
@@ -392,6 +393,12 @@ export const putConnectorStanding = (name: string, standing: ConnectorStanding[]
 export const listConnectorGrants = (name: string) =>
 	request<ConnectorGrant[]>(`${cname(name)}/grants`);
 export const getConnectorSetup = (name: string) => request<ConnectorSetup>(`${cname(name)}/setup`);
+/** The GitHub App's install URL; `state` comes back with the code. */
+export const getGitHubInstallUrl = (state: string) =>
+	request<{ url: string }>(`/connectors/github/install-url?state=${encodeURIComponent(state)}`);
+/** What GitHub sent back after an install: connects or refreshes the connector. */
+export const githubSetup = (body: { installation_id: string; code?: string; name?: string }) =>
+	request<Connector>('/connectors/github/setup', { method: 'POST', body });
 export const listProjectConnectors = (projectId: string) =>
 	request<ProjectConnector[]>(`/projects/${projectId}/connectors`);
 export const listProjectGrants = (projectId: string) =>

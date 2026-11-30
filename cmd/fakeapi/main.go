@@ -88,7 +88,7 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 (Polar's hosted checkout, paid, and its webhook; every checkout's URL points here)
 //	POST /question   {"project_id","agent","text","options","timeout_s","secret","grant","scope","for_s","link","link_label"} -> f.AddQuestion,
 //	                 or f.AddSecretQuestion with "secret" (I-929)
-//	POST /connector  {"user_id","name","broken","check_passes","project_id","not_on_this_host"} -> f.SetConnectorBroken, f.CheckPasses, f.SetNotOnThisHost;
+//	POST /connector  {"user_id","name","broken","check_passes","project_id","not_on_this_host","tokens_live"} -> f.SetConnectorBroken, f.CheckPasses, f.SetNotOnThisHost;
 //	POST /question/close {"question_id","state","reason"} -> f.CloseQuestion: the guest closes it;
 //	                 reason terminal answers it in the terminal, withdrawn withdraws it (I-690)
 //	POST /events     {"project_id","count","kinds","agents","windows","agent_ids","summaries","spacing_minutes","delivered"}: count events
@@ -475,12 +475,13 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 	// the connector forward.
 	mux.HandleFunc("POST /connector", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			UserID      string `json:"user_id"`
-			Name        string `json:"name"`
-			Broken      bool   `json:"broken"`
-			CheckPasses bool   `json:"check_passes"`
-			ProjectID   string `json:"project_id"`
-			NotOnHost   *bool  `json:"not_on_this_host"`
+			UserID      string   `json:"user_id"`
+			Name        string   `json:"name"`
+			Broken      bool     `json:"broken"`
+			CheckPasses bool     `json:"check_passes"`
+			ProjectID   string   `json:"project_id"`
+			NotOnHost   *bool    `json:"not_on_this_host"`
+			TokensLive  []string `json:"tokens_live"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -497,6 +498,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		}
 		if body.NotOnHost != nil {
 			f.SetNotOnThisHost(body.ProjectID, *body.NotOnHost)
+		}
+		if body.TokensLive != nil {
+			f.SetConnectorTokensLive(body.UserID, body.Name, body.TokensLive)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})

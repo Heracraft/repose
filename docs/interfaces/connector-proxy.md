@@ -168,7 +168,12 @@ line carries the check's outcome name (`allowed`, `stale`, `bad_seal`,
   `/.well-known/openid-configuration`, and to `/register`, `/authorize`
   and `/token` at the connector's root (`connectors.OAuthPath`).
 - An upstream `401` becomes `502 connector_broken`, and the proxy posts
-  `auth_failed` to the api. No `WWW-Authenticate` header ever goes back.
+  `auth_failed` to the api (with the child's `sid`, which names the grant
+  through `connector_seals`), at most once a minute per grant. A `401`
+  within 2 minutes of a `2xx` with the same grant's credential is that
+  path's own refusal (a Grafana data source's): `403 forbidden`,
+  `{"error": "forbidden", "message": "<host> refused this request."}`,
+  and no event. No `WWW-Authenticate` header ever goes back.
 
 Responses carry the provider's status, headers (less `WWW-Authenticate`,
 `Set-Cookie`) and body. Server-sent events stream unbuffered. Request
@@ -178,10 +183,10 @@ bodies are capped at 10 MiB.
 
 | Route | Answer |
 |---|---|
-| `GET /internal/connector-proxy/state` | `{at, revoked_sids: [...], placements: [{guest_id, host_id}]}` (`connproxyclient.State`). Revoked `sid`s whose child has expired are left out. Read from Postgres at every call, so an api restart serves it at once. The proxy pulls it every 5 s |
+| `GET /internal/connector-proxy/state` | `{at, revoked_sids: [...], placements: [{guest_id, host_id}], hosts: [{host_id, cert_serials: [current, previous?]}]}` (`connproxyclient.State`). Revoked `sid`s whose child has expired are left out. `hosts` are the hosts neither lost nor retired, each with the decimal serial of its current client certificate and, until the host first uses the new one, the one it replaced; the proxy refuses a host certificate whose serial is not listed. A placement is listed only on such a host. Read from Postgres at every call, so an api restart serves it at once. The proxy pulls it every 5 s |
 | `GET /internal/connector-proxy/keys` | `{keys: [KeyRow]}`, newest first (`connproxyclient.KeyRow`: id, box_public, wrapped_seed, chain_mac, kv_key_version, created_at, active_at, retired_at) |
 | `POST /internal/connector-proxy/keys` | a `KeyRow`: a new id is stored as given (the api cannot open it). For an id that exists, only `active_at` and `retired_at` change, and a retired row loses `wrapped_seed`; another `box_public` under the same id is `409`. The newest row with `active_at` set and no `retired_at` is the key the api seals new parents to |
-| `POST /internal/connector-proxy/events` | one event, or `{events: [...]}`, at most 10,000. `{kind: auth_failed, connector_id, guest_id?, sid?, at}`: the api marks the connector `broken` and tells the owner once. `{kind: egress, project_id, bytes_in, bytes_out, at}` (I-1864): one project's relayed bytes for the minute `at` falls in, `bytes_out` sent to the provider and `bytes_in` answered; the proxy posts one per project per minute that had traffic, batched; the api adds them into `connector_egress`, which counts toward the project's egress. `204` |
+| `POST /internal/connector-proxy/events` | one event, or `{events: [...]}`, at most 10,000. `{kind: auth_failed, connector_id, guest_id?, sid?, at}`: the api runs the connector's check with its parent (`/v1/check`) and marks it `broken`, telling the owner once, only when the provider refuses that too; a passing check marks nothing, and so does a check that gets no answer. `{kind: egress, project_id, bytes_in, bytes_out, at}` (I-1864): one project's relayed bytes for the minute `at` falls in, `bytes_out` sent to the provider and `bytes_in` answered; the proxy posts one per project per minute that had traffic, batched; the api adds them into `connector_egress`, which counts toward the project's egress. `204` |
 
 ## Fake
 

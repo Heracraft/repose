@@ -20,7 +20,7 @@
 		putConnectorStanding,
 		revokeProjectGrant
 	} from '$lib/api/client';
-	import { errorText } from '$lib/api/errors';
+	import { ApiError, errorText } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
 	import { dateTime } from '$lib/format';
 	import { title } from '$lib/title';
@@ -197,15 +197,26 @@
 		}
 	}
 
-	async function disconnect() {
+	/** Minted tokens the provider would not revoke: the disconnect anyway confirm lists them. */
+	let tokensLeft = $state<{ message: string; tokens: string[] } | undefined>(undefined);
+
+	async function disconnect(anyway = false) {
 		if (!c || disconnecting) return;
 		disconnecting = true;
 		try {
-			await deleteConnector(c.name);
+			await deleteConnector(c.name, anyway);
 			toast.success(`Disconnected ${c.name}.`);
 			await goto(resolve('/settings/connectors'));
 		} catch (err) {
-			toastApiError(err, 'Could not disconnect it.');
+			if (err instanceof ApiError && err.code === 'connector_tokens_live') {
+				tokensLeft = {
+					message: err.message,
+					tokens: (err.detail?.tokens as string[] | undefined) ?? []
+				};
+				grants = await listConnectorGrants(c.name).catch(() => grants);
+			} else {
+				toastApiError(err, 'Could not disconnect it.');
+			}
 		} finally {
 			disconnecting = false;
 		}
@@ -231,6 +242,13 @@
 		disconnected: 'disconnected',
 		replaced: 'replaced'
 	};
+	// The input each kind needs per scope, for a scope not set up yet.
+	const scopeInput: Record<string, string> = {
+		aws: 'role_arn',
+		azure: 'client_id',
+		gcp: 'service_account',
+		grafana: 'service_account_id'
+	};
 </script>
 
 <svelte:head><title>{title(`${name} · Connectors · Settings`)}</title></svelte:head>
@@ -252,9 +270,20 @@
 					data-testid="connector-broken"
 				>
 					<p>
-						{#if c.status_reason === 'setup'}
+						{#if c.status_reason === 'setup' && c.kind === 'azure'}
+							Not set up yet. Add the federated credentials below to each identity, wait a few
+							minutes, and check again.
+						{:else if c.status_reason === 'setup' && c.kind === 'gcp'}
+							Not set up yet. Make the pool's provider with the commands below, and check again.
+						{:else if c.status_reason === 'setup'}
 							Not set up yet. Make the roles with the template below, paste their ARNs under Manage,
 							Change details, and check again.
+						{:else if c.status_reason === 'owner_left'}
+							The GitHub account that connected this is no longer an owner of {c.inputs.account}.
+							Another owner can connect it again.
+						{:else if c.status_reason === 'needs_members'}
+							GitHub does not let repose's app read {c.inputs.account}'s owners yet. An owner
+							approves its new permissions on GitHub, then check again.
 						{:else if c.method === 'federate'}
 							{c.title} refused this connector's roles. Check them below, then check again.
 						{:else if c.status_reason === 'check_failed'}
@@ -323,7 +352,14 @@
 				{/if}
 				<div>
 					<dt>Tools</dt>
-					<dd>{c.tools.length > 0 ? c.tools.join(', ') : 'Listed once a machine has used it'}</dd>
+					<dd data-testid="connector-tools">
+						{#if c.mcp_off}
+							Turn on MCP in {c.title} for tools. Agents reach its API at <code>$COOLIFY_URL</code>
+							until then.
+						{:else}
+							{c.tools.length > 0 ? c.tools.join(', ') : 'Listed once a machine has used it'}
+						{/if}
+					</dd>
 				</div>
 				<div>
 					<dt>Scopes</dt>
@@ -346,8 +382,16 @@
 					<h2 id="setup-h" class="hk-h2-app">Setup in {c.title}</h2>
 				</div>
 				<p class="lede">
-					Each scope's role trusts only its own subject, so a viewer grant cannot take the editor
-					role.
+					{#if c.kind === 'azure'}
+						Each scope's identity trusts only its own subject, so a viewer grant cannot act as the
+						editor identity.
+					{:else if c.kind === 'gcp'}
+						Each scope's principal is its own subject, so a viewer grant gets only the viewer's
+						roles.
+					{:else}
+						Each scope's role trusts only its own subject, so a viewer grant cannot take the editor
+						role.
+					{/if}
 				</p>
 				<dl class="hk-facts">
 					<div>
@@ -364,6 +408,10 @@
 							<dd>
 								<span class="mono sub">{s.sub}</span>
 								{#if s.role_name}<span class="muted">role {s.role_name}</span>{/if}
+								{#if s.client_id}<span class="muted"
+										>identity <span class="mono">{s.client_id}</span></span
+									>{/if}
+								{#if s.principal}<span class="mono sub">{s.principal}</span>{/if}
 							</dd>
 						</div>
 					{/each}
@@ -382,6 +430,29 @@
 						lang="text"
 						title="repose-connector.yaml"
 						copyLabel="Copy the template"
+						maxHeight="24rem"
+					/>
+				{/if}
+				{#if setup.commands}
+					<h3 class="hk-h4 tpl-h">{setup.commands_title}</h3>
+					<p class="lede">
+						{#if c.kind === 'azure'}
+							Run these where you are signed in to your tenant with <code>az login</code>, or add
+							the same values in the
+						{:else}
+							Run these where you are signed in with <code>gcloud auth login</code>, or make the
+							same in the
+						{/if}
+						<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- a cloud console URL -->
+						<a class="hk-link" href={setup.console_url} target="_blank" rel="noopener noreferrer"
+							>{c.kind === 'azure' ? 'Azure portal' : 'Google Cloud console'}</a
+						>. Then check again.
+					</p>
+					<CodeBlock
+						code={setup.commands}
+						lang="text"
+						title={c.kind === 'azure' ? 'azure-setup.sh' : 'gcp-setup.sh'}
+						copyLabel="Copy the commands"
 						maxHeight="24rem"
 					/>
 				{/if}
@@ -537,14 +608,21 @@
 						newName = c?.name ?? '';
 					}}>Rename</button
 				>
-				<button
-					type="button"
-					class="hk-btn-secondary hk-btn-sm"
-					onclick={() => {
-						editing = !editing;
-						draft = { ...(c?.inputs ?? {}) };
-					}}>Change details</button
-				>
+				{#if c.kind === 'github'}
+					<a
+						class="hk-btn-secondary hk-btn-sm"
+						href={resolve('/settings/connectors/connect/github')}>Change repositories</a
+					>
+				{:else}
+					<button
+						type="button"
+						class="hk-btn-secondary hk-btn-sm"
+						onclick={() => {
+							editing = !editing;
+							draft = { ...(c?.inputs ?? {}) };
+						}}>Change details</button
+					>
+				{/if}
 				{#if c.has_token}
 					<button
 						type="button"
@@ -569,8 +647,10 @@
 			{#if editing}
 				<form class="details" onsubmit={saveDetails} data-testid="details-form">
 					{#each Object.keys(draft).concat(c.scopes
-							.filter((s) => !s.ready)
-							.map( (s) => (c?.kind === 'aws' ? `${s.name}_role_arn` : `${s.name}_service_account_id`) )
+							// GCP's scopes are always ready; its optional service
+							// account per scope can still be added
+							.filter((s) => !s.ready || c?.kind === 'gcp')
+							.map((s) => `${s.name}_${scopeInput[c?.kind ?? ''] ?? 'service_account_id'}`)
 							.filter((k) => !(k in draft))) as k (k)}
 						<label class="hk-field-label" for={`d-${k}`}>{k.replaceAll('_', ' ')}</label>
 						<input
@@ -609,13 +689,29 @@
 						Disconnect <code>{c.name}</code>? Every grant ends now and agents lose its MCP server at
 						their next start.
 					</p>
+					{#if tokensLeft}
+						<p class="hk-field-error" role="alert" data-testid="tokens-left">
+							{tokensLeft.message}
+						</p>
+					{/if}
 					<div class="hk-confirm-actions">
-						<button
-							type="button"
-							class="hk-btn-danger hk-btn-sm"
-							aria-disabled={disconnecting ? 'true' : undefined}
-							onclick={disconnect}>{disconnecting ? 'Disconnecting…' : 'Disconnect'}</button
-						>
+						{#if tokensLeft}
+							<button
+								type="button"
+								class="hk-btn-danger hk-btn-sm"
+								aria-disabled={disconnecting ? 'true' : undefined}
+								onclick={() => disconnect(true)}
+								>{disconnecting ? 'Disconnecting…' : 'Disconnect anyway'}</button
+							>
+						{:else}
+							<button
+								type="button"
+								class="hk-btn-danger hk-btn-sm"
+								aria-disabled={disconnecting ? 'true' : undefined}
+								onclick={() => disconnect()}
+								>{disconnecting ? 'Disconnecting…' : 'Disconnect'}</button
+							>
+						{/if}
 						<button
 							type="button"
 							class="hk-btn-ghost hk-btn-sm"

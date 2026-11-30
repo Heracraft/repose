@@ -42,6 +42,7 @@ type Mint struct {
 	Kind, Scope, Name, Handle, GrantID string
 	SecondsToLive                      int64
 	Token                              string
+	Plaintext                          bool
 }
 
 // Fake is the fake proxy.
@@ -59,10 +60,20 @@ type Fake struct {
 	now      func() time.Time
 	// Cache is the MCP cache /v1/check returns for a check with mcp_path.
 	Cache json.RawMessage
+	// RevokeRefused makes the provider refuse every revoke, as it does
+	// once the owner deleted the parent token there.
+	RevokeRefused bool
 	// FailMintAfter, when > 0, makes the n-th mint fail after it reached
 	// the provider (the child exists, the answer is lost): the crash
 	// between mint and insert that the daily sweep catches.
 	FailMintAfter int
+	// MCPOff: the provider's MCP server does not answer (a Coolify with
+	// MCP off): a check with mcp_path fails at that path after every REST
+	// check passed, as the proxy answers it.
+	MCPOff bool
+	// MCPStatus is the status a failing MCP path answers with: 404 (MCP
+	// off) unless set; 502 is a provider that did not answer in time.
+	MCPStatus int
 }
 
 // New starts a fake proxy. Close it with Close.
@@ -116,6 +127,9 @@ func (f *Fake) SetDown(down bool) {
 }
 
 // SetNow replaces the fake's clock.
+// SetMCPOff turns the provider's MCP server off or on.
+func (f *Fake) SetMCPOff(off bool) { f.mu.Lock(); f.MCPOff = off; f.mu.Unlock() }
+
 func (f *Fake) SetNow(now func() time.Time) {
 	f.mu.Lock()
 	f.now = now
@@ -274,6 +288,20 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp := cpc.CheckResponse{OK: true}
+		f.mu.Lock()
+		off, st := f.MCPOff, f.MCPStatus
+		f.mu.Unlock()
+		if st == 0 {
+			st = 404
+		}
+		if req.MCPPath != "" && off {
+			code := cpc.CodeUpstreamError
+			if st == 0 || st >= 500 {
+				code = cpc.CodeUpstreamUnreachable
+			}
+			writeJSON(w, cpc.CheckResponse{OK: false, Code: code, Status: st, Failed: req.MCPPath})
+			return
+		}
 		if req.MCPPath != "" {
 			resp.MCPCache = f.Cache
 		}
@@ -323,10 +351,20 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "name")
 			return
 		}
+		// As the proxy refuses (internal/connproxy manage.go): a relayed
+		// kind's token never goes back in clear, the binding must name the
+		// parent's connector and account, and a child lives at most a day
+		// and an hour.
+		if (req.Plaintext && req.Kind == string(connectors.KindGrafana)) || p.Kind != connectors.Kind(req.Kind) ||
+			req.Binding.ConnectorID != p.ConnectorID || (p.AccountID != "" && req.Binding.AccountID != p.AccountID) ||
+			req.SecondsToLive <= 0 || req.SecondsToLive > connectors.MaxGrantSeconds+3600 {
+			writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "bad mint request")
+			return
+		}
 		f.mu.Lock()
 		f.nextMint++
 		n := f.nextMint
-		m := Mint{Kind: req.Kind, Scope: req.Scope, Name: req.Name, Handle: fmt.Sprintf("fake-%d", n), GrantID: req.Binding.GrantID, SecondsToLive: req.SecondsToLive, Token: "minted-" + hex.EncodeToString([]byte(req.Name))}
+		m := Mint{Kind: req.Kind, Scope: req.Scope, Name: req.Name, Handle: fmt.Sprintf("fake-%d", n), GrantID: req.Binding.GrantID, SecondsToLive: req.SecondsToLive, Token: "minted-" + hex.EncodeToString([]byte(req.Name)), Plaintext: req.Plaintext}
 		for _, x := range f.mints {
 			if x.Name == req.Name {
 				f.mu.Unlock()
@@ -368,6 +406,15 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.mu.Lock()
+		if f.RevokeRefused {
+			f.mu.Unlock()
+			var failed []cpc.RevokeFailed
+			for _, h := range req.Handles {
+				failed = append(failed, cpc.RevokeFailed{Handle: h, Code: cpc.CodeUpstreamAuth})
+			}
+			writeJSON(w, cpc.RevokeResponse{Revoked: []string{}, Failed: failed})
+			return
+		}
 		f.revoked = append(f.revoked, req.Handles...)
 		for _, h := range req.Handles {
 			delete(f.live, h)

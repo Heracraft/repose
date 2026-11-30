@@ -4,6 +4,9 @@ import (
 	"context"
 	"strings"
 
+	"github.com/google/uuid"
+
+	"github.com/heracraft/repose/internal/connectors"
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/vsockclient"
@@ -318,4 +321,84 @@ func (m *Manager) exec(ctx context.Context, c *hostdv1.Exec) (*hostdv1.ExecResul
 		errb = errb[:ExecOutputCap]
 	}
 	return &hostdv1.ExecResult{ExitCode: r.ExitCode, Stdout: out, Stderr: errb}, nil
+}
+
+// updateConnectors relays the guest's whole connector set to guestd
+// (DECISIONS I-1860), as updateSecrets relays the named set: kept in
+// memory for the next boot, written to the guest now if it runs. hostd
+// keeps none of it on disk: the set carries sealed children and minted
+// tokens (I-26's rule for secrets).
+func (m *Manager) updateConnectors(ctx context.Context, c *hostdv1.UpdateConnectors) *Error {
+	g, gerr := m.getGuest(c.GuestId)
+	if gerr != nil {
+		return gerr
+	}
+	m.cacheConnectors(g.GuestID, c.Connectors)
+	if g.State != StateRunning {
+		return nil
+	}
+	// A grant given mid-session must reach the shim within seconds, so a
+	// resting guest is woken first, as for a changed secret (I-818).
+	sess, serr := m.sessionAwake(ctx, g)
+	if serr != nil {
+		return serr
+	}
+	if err := sess.WriteConnectors(ctx, c.Connectors); err != nil {
+		if re, ok := vsockclient.IsRemote(err); ok {
+			// The api reads the code; guestd's message goes back to it
+			// (it may name a connector, so hostd does not log it).
+			return errf(CodeInvalidArgument, "guestd WriteConnectors: %s: %s", re.Code, re.Message)
+		}
+		return errf(CodeGuestUnresponsive, "guestd WriteConnectors: %v", err)
+	}
+	m.log(g).Info("connectors updated", "event", "guest_connectors", "count", len(c.Connectors))
+	return nil
+}
+
+// cacheConnectors records the set a create, start, restore or
+// UpdateConnectors carried; an empty set removes the guest's entry.
+// Unlike cacheSecrets after I-26, a start that carries no set drops what
+// hostd held: the set is the api's whole word on every start (an api
+// before connectors sends none and has none to send), and a stale set
+// would hand a guest sealed children for grants that a stop ended.
+func (m *Manager) cacheConnectors(guestID string, set []*hostdv1.ConnectorDelivery) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(set) == 0 {
+		delete(m.connectors, guestID)
+		return
+	}
+	if m.connectors == nil {
+		m.connectors = map[string][]*hostdv1.ConnectorDelivery{}
+	}
+	m.connectors[guestID] = set
+}
+
+func (m *Manager) cachedConnectors(guestID string) []*hostdv1.ConnectorDelivery {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.connectors[guestID]
+}
+
+// cleanGrant keeps a `repose-ask --grant`'s fields when they have the
+// shapes the api reads (DECISIONS I-1852): a connector name, a scope
+// word, a duration no longer than the longest grant. Anything else is
+// dropped, and the question reaches the api as a plain one.
+func cleanGrant(name, scope string, durationS uint32) (string, string, uint32) {
+	if name == "" || !connectors.ValidName(name) {
+		return "", "", 0
+	}
+	if scope != "" && (len(scope) > 32 || !connectors.ValidName(scope)) {
+		scope = ""
+	}
+	if durationS > connectors.MaxGrantSeconds {
+		durationS = connectors.MaxGrantSeconds
+	}
+	return name, scope, durationS
+}
+
+// isUUID: a connector id from a guest, before it becomes an event.
+func isUUID(s string) bool {
+	u, err := uuid.Parse(s)
+	return err == nil && u.String() == s
 }

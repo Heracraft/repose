@@ -18,6 +18,8 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protojson"
+
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/testca"
 	"github.com/heracraft/repose/internal/obs"
@@ -41,6 +43,7 @@ const Usage = `usage: hostdev [--state-dir DIR] <command> [flags]
   restore   --project P --blob-path PATH [--class C] [--volume 40G] [--closure PATH]
   secrets   set --project P K=V...
   principals --project P PRINCIPAL...
+  connectors --project P --file SET.json         send the guest's whole connector set (UpdateConnectors; an empty file's [] removes all)
   exec      --project P -- ARGV...
   drain
   ssh-cert  --project P --pubkey ~/.ssh/id_ed25519.pub   sign the operator's key for the guest
@@ -135,6 +138,8 @@ func run(ctx context.Context, dir, cmd string, args []string) error {
 		return secretsCmd(ctx, c, args)
 	case "principals":
 		return principalsCmd(ctx, c, args)
+	case "connectors":
+		return connectorsCmd(ctx, c, args)
 	case "exec":
 		return execCmd(ctx, c, args)
 	case "drain":
@@ -680,6 +685,44 @@ func secretsCmd(ctx context.Context, c *Client, args []string) error {
 		return err
 	}
 	_, err = submitAndWait(ctx, c, &hostdv1.Command{Cmd: &hostdv1.Command_UpdateSecrets{UpdateSecrets: &hostdv1.UpdateSecrets{GuestId: p.GuestID, Secrets: secretsOf(p)}}}, p.Name, false)
+	return err
+}
+
+// connectorsCmd sends UpdateConnectors with the set in a file: a JSON
+// array of ConnectorDelivery in protojson (DECISIONS I-1860). The set is
+// not kept in the stand-in's state: it carries sealed children and
+// tokens, which a host keeps in memory only.
+func connectorsCmd(ctx context.Context, c *Client, args []string) error {
+	fs := flag.NewFlagSet("connectors", flag.ContinueOnError)
+	name := fs.String("project", "", "project name")
+	file := fs.String("file", "", "JSON array of ConnectorDelivery")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *file == "" {
+		return errors.New("usage: connectors --project P --file SET.json")
+	}
+	p, _, err := projectOf(ctx, c, *name)
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(*file)
+	if err != nil {
+		return err
+	}
+	var raw []json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return fmt.Errorf("%s: want a JSON array: %w", *file, err)
+	}
+	set := make([]*hostdv1.ConnectorDelivery, 0, len(raw))
+	for i, r := range raw {
+		d := &hostdv1.ConnectorDelivery{}
+		if err := protojson.Unmarshal(r, d); err != nil {
+			return fmt.Errorf("%s: entry %d: %w", *file, i, err)
+		}
+		set = append(set, d)
+	}
+	_, err = submitAndWait(ctx, c, &hostdv1.Command{Cmd: &hostdv1.Command_UpdateConnectors{UpdateConnectors: &hostdv1.UpdateConnectors{GuestId: p.GuestID, Connectors: set}}}, p.Name, false)
 	return err
 }
 

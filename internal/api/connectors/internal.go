@@ -16,7 +16,7 @@ import (
 // child has not expired, and every running guest's host. Read from
 // Postgres at each call, so an api restart serves it at once (F9).
 func (s *Service) State(ctx context.Context) (cpc.State, error) {
-	st := cpc.State{At: s.now().UnixMilli(), RevokedSID: []string{}, Placements: []cpc.Placement{}}
+	st := cpc.State{At: s.now().UnixMilli(), RevokedSID: []string{}, Placements: []cpc.Placement{}, Hosts: []cpc.HostCert{}}
 	rows, err := s.Pool.Query(ctx, "select sid from connector_seals where revoked_at is not null and expires_at > $1 order by sid", s.now())
 	if err != nil {
 		return st, err
@@ -30,7 +30,28 @@ func (s *Service) State(ctx context.Context) (cpc.State, error) {
 		st.RevokedSID = append(st.RevokedSID, sid.String())
 	}
 	rows.Close()
-	rows, err = s.Pool.Query(ctx, "select guest_id, host_id from projects where state = 'running' and guest_id is not null and host_id is not null and destroyed_at is null order by guest_id")
+	rows, err = s.Pool.Query(ctx, `select id, coalesce(cert_serial, ''), coalesce(prev_cert_serial, '') from hosts
+		where state not in ('lost', 'retired') and cert_serial is not null order by id`)
+	if err != nil {
+		return st, err
+	}
+	for rows.Next() {
+		var id uuid.UUID
+		var cur, prev string
+		if err := rows.Scan(&id, &cur, &prev); err != nil {
+			rows.Close()
+			return st, err
+		}
+		h := cpc.HostCert{HostID: id.String(), CertSerials: []string{cur}}
+		if prev != "" && prev != cur {
+			h.CertSerials = append(h.CertSerials, prev)
+		}
+		st.Hosts = append(st.Hosts, h)
+	}
+	rows.Close()
+	rows, err = s.Pool.Query(ctx, `select p.guest_id, p.host_id from projects p join hosts h on h.id = p.host_id
+		where p.state = 'running' and p.guest_id is not null and p.destroyed_at is null
+		and h.state not in ('lost', 'retired') and h.cert_serial is not null order by p.guest_id`)
 	if err != nil {
 		return st, err
 	}
@@ -151,5 +172,14 @@ func (s *Service) Event(ctx context.Context, ev cpc.Event) error {
 	if err != nil {
 		return refuse(http.StatusBadRequest, "invalid", "Unknown connector.")
 	}
-	return s.AuthFailed(ctx, id)
+	// The child that failed, by its seal id: its grant is re-minted when
+	// the parent still works (critic cr-cn-proxy P3-B).
+	var grantID *uuid.UUID
+	if sid, err := uuid.Parse(ev.SID); err == nil {
+		var g uuid.UUID
+		if s.Pool.QueryRow(ctx, "select s.grant_id from connector_seals s join connector_grants g on g.id = s.grant_id where s.sid = $1 and g.connector_id = $2", sid, id).Scan(&g) == nil {
+			grantID = &g
+		}
+	}
+	return s.authFailed(ctx, id, grantID)
 }

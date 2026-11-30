@@ -354,7 +354,7 @@ questions    (id pk,               -- chosen by guestd (UUIDv7); a re-announceme
               project_id fk, guest_id uuid, event_id uuid,  -- the agent_question event that notified the owner
               agent text, tmux_window text null, text text, options text[],  -- 0..3
               state text,          -- pending|answered|cancelled|expired|no_channel|no_connector|duplicate (0062, I-1852)
-              answer text null, answered_via text null,  -- dashboard|cli|ntfy|email|gchat|terminal|agent (I-690, I-692)
+              answer text null, answered_via text null,  -- dashboard|cli|ntfy|email|gchat|terminal|agent|token (I-690, I-692; token: a dismissal with an API token, I-1852)
               expires_at, answered_at null,
               delivered_at null, delivery text null,  -- ok|gone|given_up|guest: the close reached the guest, or why not
               deliver_command_id uuid null, deliver_attempts int, deliver_next_at null,
@@ -387,7 +387,10 @@ connectors   (id pk, user_id fk, name text,     -- unique (user_id, name), ^[a-z
               env_default bool,                  -- unique per (user_id, kind) where true
               status text, status_reason text null, status_at,  -- ok|expiring|broken; auth_failed|check_failed|setup
               notified_at null,                  -- the owner was told it broke; cleared when it works again
-              checked_at null, created_at, updated_at)
+              checked_at null, created_at, updated_at,
+              github_repos jsonb null)           -- 0063, GitHub only: [{id, name, push}], the installation's
+                                                 -- repositories the connecting owner reaches; every token is
+                                                 -- minted for these ids only (editor: those with push)
 
 connector_projects (connector_id fk, project_id fk)   -- no rows: every project may use it (0062, I-1852)
 

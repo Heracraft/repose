@@ -120,6 +120,9 @@ const (
 	ReasonAskerGone   = "asker_gone"
 	ViaTerminal       = "terminal"
 	ViaAgent          = "agent"
+	// ViaToken is a dismissal made with an API token: how the request
+	// authenticated, never what its body claimed (critic cr-cn-api).
+	ViaToken = "token"
 )
 
 // reasonLabel is a close reason for a log line: one of the fixed set, or
@@ -662,9 +665,11 @@ func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Questio
 	if err != nil {
 		return q, err
 	}
-	// Claim the question first, so two taps issue one grant. The close
-	// is held (deliver_next_at null) until the grant's push is queued.
-	tag, err := s.pool.Exec(ctx, `update questions set state = 'answered', answer = $2, answered_via = $3, answered_at = now(), deliver_next_at = null
+	// Claim the question first, so two taps issue one grant. The close is
+	// held a minute: the update below pulls it to now once the grant's push
+	// is queued, and if this process dies in between, the close still goes
+	// out after the minute instead of never (critic cr-cn-api N1).
+	tag, err := s.pool.Exec(ctx, `update questions set state = 'answered', answer = $2, answered_via = $3, answered_at = now(), deliver_next_at = now() + interval '1 minute'
 		where id = $1 and state = 'pending' and expires_at > now()`, q.ID, GrantAnswer, via)
 	if err != nil {
 		return nil, err
@@ -903,7 +908,7 @@ func (s *Service) tellGuest(ctx context.Context, id uuid.UUID, until time.Time) 
 // Cancel dismisses a pending question; the waiting ask exits cancelled.
 // via is where the owner dismissed it: cli or dashboard.
 func (s *Service) Cancel(ctx context.Context, userID uuid.UUID, id uuid.UUID, via string) (*Question, error) {
-	if via != "cli" {
+	if via != "cli" && via != ViaToken {
 		via = "dashboard"
 	}
 	q, err := s.Get(ctx, &userID, id)

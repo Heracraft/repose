@@ -103,6 +103,10 @@ module "environment" {
   keyvault_name          = var.keyvault_name
   park_keyvault_name     = var.park_keyvault_name
 
+  connectors_keyvault_name  = var.connectors_keyvault_name
+  connector_proxy_object_id = var.connector_proxy_object_id
+  oidc_sign_key_name        = var.oidc_sign_key_name
+
   manage_dns         = var.manage_dns
   cloudflare_zone_id = var.cloudflare_zone_id
   dns_zone           = var.dns_zone

@@ -41,6 +41,7 @@ type FakeConnector struct {
 	Tools        []string          `json:"tools"`
 	LiveGrants   int               `json:"live_grants"`
 	CreatedAt    time.Time         `json:"created_at"`
+	MCPOff       bool              `json:"mcp_off,omitempty"`
 	owner        string
 }
 
@@ -82,6 +83,24 @@ type connectorState struct {
 	disabled map[string]bool
 	checkOK  map[string]bool // connector id -> the AWS trust is in place
 	notHere  map[string]bool // project id -> its host has no connector forward (an owned Mac)
+	// tokensLive are the minted token names a connector's provider would
+	// not revoke (its parent deleted there), by connector id.
+	tokensLive map[string][]string
+}
+
+// SetConnectorTokensLive makes the account's connector name hold minted
+// tokens its provider will not revoke, as after the owner deleted its
+// parent token there: a disconnect is refused connector_tokens_live
+// naming them, unless sent with anyway=1 (critic cr-cn-api N2).
+func (f *Fake) SetConnectorTokensLive(userID, name string, tokens []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c := f.connectorByName(userID, name); c != nil {
+		if f.cstate().tokensLive == nil {
+			f.cstate().tokensLive = map[string][]string{}
+		}
+		f.cstate().tokensLive[c.ID] = tokens
+	}
 }
 
 // SetNotOnThisHost puts the project on a host without the connector
@@ -160,6 +179,8 @@ func init() {
 	statusOf["connector_not_allowed"] = http.StatusForbidden
 	statusOf["connector_broken"] = http.StatusConflict
 	statusOf["not_running"] = http.StatusConflict
+	statusOf["installation_taken"] = http.StatusConflict
+	statusOf["connector_tokens_live"] = http.StatusConflict
 }
 
 func (f *Fake) registerConnectors() {
@@ -178,6 +199,8 @@ func (f *Fake) registerConnectors() {
 	f.handle("GET /v1/projects/{id}/connector-grants", f.listProjectGrants)
 	f.handle("POST /v1/projects/{id}/connector-grants", f.createProjectGrant)
 	f.handle("DELETE /v1/projects/{id}/connector-grants/{grant_id}", f.deleteProjectGrant)
+	f.handle("GET /v1/connectors/github/install-url", f.githubInstallURL)
+	f.handle("POST /v1/connectors/github/setup", f.githubSetup)
 }
 
 type fakeKind struct {
@@ -298,6 +321,9 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 	if d == nil {
 		return invalid("Repose cannot connect %s yet.", body.Kind)
 	}
+	if d.SetupOnly {
+		return invalid("Connect %s from its page under Settings, Connectors.", d.Title)
+	}
 	if body.Name == "" {
 		body.Name = body.Kind
 	}
@@ -317,7 +343,10 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 	now := time.Now().UTC()
 	c := &FakeConnector{ID: f.nextUUID(), Name: body.Name, Kind: body.Kind, Title: d.Title, Method: string(d.Method), Inputs: inputs, HasToken: d.HasParent,
 		Status: cn.StatusOK, StatusAt: now, CheckedAt: &now, UpstreamMCP: d.UpstreamMCP(inputs), CreatedAt: now, owner: u.ID}
-	if d.MCPPath != "" || d.MCPURL != "" {
+	if d.MCPPath != "" && strings.Contains(inputs["url"], "nomcp") {
+		// As the api: the REST check passed, the MCP server did not answer.
+		c.MCPOff = true
+	} else if d.MCPPath != "" || d.MCPURL != "" {
 		c.Tools = []string{"deploy", "list_applications"}
 	}
 	c.Scopes = scopesFor(d, c.ID, inputs)
@@ -383,6 +412,9 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 			return errf("connector_check_failed", "%s refused the token. Check that it is valid and has the permissions the steps name.", d.Title).withDetail(map[string]any{"reason": "upstream_auth_failed", "status": 401})
 		}
 	}
+	if body.Inputs != nil && d.SetupOnly {
+		return invalid("%s sets this connector's details itself. Install the app again to change them.", d.Title)
+	}
 	if body.Inputs != nil {
 		merged := map[string]string{}
 		for k, v := range c.Inputs {
@@ -395,8 +427,13 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 		if err != nil {
 			return invalid("%s", err.Error())
 		}
+		for _, k := range d.ParentInputs {
+			if in[k] != c.Inputs[k] && body.Token == nil {
+				return invalid("Paste the token again with the new details.")
+			}
+		}
 		if d.Method == cn.MethodFederate && !f.cstate().checkOK[c.ID] {
-			return errf("connector_check_failed", "AWS refused the viewer role. Check that its trust policy names https://id.repose.run and this connector's viewer scope.").withDetail(map[string]any{"scope": "viewer"})
+			return errf("connector_check_failed", "%s", federatedRefusal(d.Kind)).withDetail(map[string]any{"scope": "viewer"})
 		}
 		c.Inputs, c.Scopes, c.UpstreamMCP = in, scopesFor(d, c.ID, in), d.UpstreamMCP(in)
 	}
@@ -444,6 +481,14 @@ func (f *Fake) deleteConnector(w http.ResponseWriter, r *http.Request) *apiError
 		return e
 	}
 	f.endGrants(func(g *FakeGrant) bool { return g.ConnectorID == c.ID }, cn.EndDisconnected)
+	if left := f.cstate().tokensLive[c.ID]; len(left) > 0 && r.URL.Query().Get("anyway") != "1" {
+		d := cn.Lookup(cn.Kind(c.Kind))
+		word := "tokens"
+		if len(left) == 1 {
+			word = "token"
+		}
+		return errf("connector_tokens_live", "Its grants have ended, but %d %s it made at %s could not be revoked: %s. Replace its token and disconnect again, or disconnect anyway and delete those tokens in %s.", len(left), word, d.Title, strings.Join(left, ", "), d.Title).withDetail(map[string]any{"tokens": left})
+	}
 	list := f.cstate().byUser[u.ID]
 	for i, x := range list {
 		if x == c {
@@ -467,7 +512,7 @@ func (f *Fake) checkConnector(w http.ResponseWriter, r *http.Request) *apiError 
 		if c.StatusReason != "setup" {
 			c.Status, c.StatusReason = cn.StatusBroken, "check_failed"
 		}
-		return errf("connector_check_failed", "AWS refused the viewer role. Check that its trust policy names https://id.repose.run and this connector's viewer scope.").withDetail(map[string]any{"scope": "viewer"})
+		return errf("connector_check_failed", "%s", federatedRefusal(d.Kind)).withDetail(map[string]any{"scope": "viewer"})
 	}
 	if c.Status == cn.StatusBroken && c.StatusReason == "auth_failed" && d.HasParent {
 		return errf("connector_check_failed", "%s refused the token. Check that it is valid and has the permissions the steps name.", d.Title).withDetail(map[string]any{"reason": "upstream_auth_failed", "status": 401})
@@ -599,6 +644,10 @@ func (f *Fake) getConnectorSetup(w http.ResponseWriter, r *http.Request) *apiErr
 		return invalid("Only a federated connector has a setup to make at the provider.")
 	}
 	aud := c.Inputs["audience"]
+	if d.Kind != cn.KindAWS {
+		writeJSON(w, http.StatusOK, federatedSetup(c, d))
+		return nil
+	}
 	scopes, tpl := cn.AWSSetup("https://id.repose.run", aud, c.ID, c.Name)
 	region := c.Inputs["region"]
 	if region == "" {

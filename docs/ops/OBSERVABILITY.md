@@ -13,6 +13,7 @@ hosts (NixOS)          journald ─▶ Fluent Bit ─▶ Loki  (labels host, com
 edge (NixOS)           gateway :9102 /metrics; journald ─▶ Fluent Bit ─▶ Loki
 Coolify VM (Ubuntu)    api, web containers: stdout ─▶ Coolify log drain ─▶ Loki
                        api :9103 /metrics ◀─ Alloy on the Docker network ─▶ remote_write to Prometheus (I-960)
+                       connector-proxy :9105 /metrics, published on 10.255.255.1 only (I-1864)
                        alloy :12345 /metrics, node_exporter :9100  ◀─ Prometheus scrape over WireGuard
 Postgres               meter_samples, proc_samples, rest_verdicts, usage_hours, events, audit_log (read with psql, or a Grafana datasource the owner adds by hand)
 personal server        Loki, Prometheus, Grafana (evaluates the alerts and notifies the owner)
@@ -369,6 +370,48 @@ log, `repose-admin abuse list`); a third stop in 24 hours holds the
 project until `repose-admin abuse clear`. Six hours at full CPU with no
 session, tmux client or agent is BusyUnattended. The user is never
 suspended automatically.
+
+## The connector proxy
+
+The connector proxy (`component=connector-proxy`, DECISIONS I-1836,
+I-1864) is the one process that sees a relayed connector's credential,
+for one request at a time. Its lines and hostd's forward lines carry ids,
+outcomes, sizes and durations, never the request.
+
+| Line (`event`) | Where | Fields |
+|---|---|---|
+| `connector_proxy_request` | proxy, every relayed request | `outcome`, `status`, `host_id`, `guest_id`, `connector_id`, `project_id`, `grant_id`, `sid`, `bytes_out` (sent to the provider), `bytes_in` (its answer), `duration_ms` |
+| `connector_proxy_manage` | proxy, every management call from the api | `route` (`/v1/check`, `/v1/mint`, ...), `outcome` (`ok` or the error code) |
+| `connector_proxy_key` | proxy, start and rotation | `outcome` (`created`, `unwrapped`, `rotated`, `retry`, `rotate_failed`), `key_id`, `cert_fingerprint` (the public key's) |
+| `connector_proxy_state` | proxy, the 5 s pull of the api's lists | `outcome` (`pull_failed` once when it starts failing, `fresh` when it recovers) |
+| `connector_proxy_event` | proxy, an `auth_failed` or a minute's egress it could not post | `outcome` (`post_failed`, `egress_post_failed`, `egress_posted`), `connector_id` |
+| `connector_forward` | hostd, per guest | `guest_id`, `outcome` (`bound`, `closed`, `relayed`, `proxy_unreachable`, `busy`, `bad_request`, `bind_failed`), `status`, bytes, `duration_ms` |
+| `connector_auth_failed` | hostd | `connector_id`: a direct connector's provider refused guestd's token |
+
+The request outcomes say which check failed: `allowed`, `stale` (the
+api's lists are over 30 s old: every relayed request is refused until
+the api answers again), `wrong_guest`, `wrong_connector`, `no_seal`,
+`bad_seal`, `bad_mac` (a blob the proxy did not make: someone sealed
+their own), `expired`, `revoked`, `discovery` (an OAuth path, answered
+404), `upstream_401` (the connector's token stopped working; the api
+marks it broken), `upstream_401_path` (a provider 401 moments after the same credential worked: the path's refusal, answered 403, nothing marked broken), `not_placed` (the guest is not in the api's placements yet: `grant_pending`), `bad_method` (CONNECT, TRACE, TRACK), `host_refused` (a lost or retired host, or a certificate serial the api no longer lists for it), `upstream_error` (the provider did not answer, or its
+address is not public), `bad_request`, `forbidden` (a certificate that
+may not use the route).
+
+Each project's relayed bytes go to the api once a minute as `egress` events and count toward its egress (I-1864).
+
+**Never in these lines:** the request's path or query (a path can name a
+tenant's resources), any header, the body, the connector's name (the
+user chose it) or its URL.
+
+Metrics (`internal/obs/metrics`): `repose_connector_proxy_requests_total{result}`,
+`repose_connector_proxy_bytes_total{direction}`, `repose_connector_proxy_discovery_total`
+(what proposal §8.5's per-agent test reads), `repose_connector_proxy_forbidden_total`,
+`repose_connector_proxy_manage_total{route,result}`, `repose_connector_proxy_mints_total{kind}`,
+`repose_connector_proxy_revokes_total{kind}`, `repose_connector_proxy_sweeps_total{kind}`,
+`repose_connector_proxy_key_events_total{kind}` (one `unwrapped` per key at each start,
+matching Key Vault's audit log) and `repose_connector_proxy_state_age_seconds`, which
+is the number to alert on: above 30, relayed connectors are down.
 
 ## Log field rules
 

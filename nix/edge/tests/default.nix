@@ -154,6 +154,7 @@ in
       listen(hostB, "10.64.8.2", 22)       # a guest's sshd
       listen(control, "10.255.255.1", 8443)  # the api's gRPC
       listen(control, "10.255.255.1", 8444)  # the api's /internal, the gateway's alone
+      listen(control, "10.255.255.1", 8446)  # the connector proxy
       listen(mon, "10.255.0.3", 3100)      # Loki push
       listen(mon, "10.255.0.3", 9090)      # Prometheus remote-write
       listen(edge, "10.255.0.1", 8443)     # hook ingest
@@ -175,6 +176,12 @@ in
           refused(hostA, "10.255.255.1", 8444, "host_forward_dropped")
           # a guest is not a host: no gRPC for it
           refused(hostA, "10.255.255.1", 8443, "host_forward_dropped", src="10.64.4.2")
+
+      with subtest("an owned host reaches the connector proxy; a guest behind it does not (I-1836, I-1844)"):
+          reached(hostA, "10.255.255.1", 8446)
+          reached(hostB, "10.255.255.1", 8446)
+          refused(hostA, "10.255.255.1", 8446, "host_forward_dropped", src="10.64.4.2")
+          refused(hostB, "10.255.255.1", 8446, "host_forward_dropped", src="10.64.8.2")
 
       with subtest("a host pushes to Loki and nothing else on the monitoring peer; remote-write is the control plane's"):
           reached(hostA, "10.255.0.3", 3100)

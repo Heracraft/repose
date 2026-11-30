@@ -42,6 +42,18 @@ type Definition struct {
 	// over the inputs and the grant: {file} is the token file's path,
 	// {role_arn} the scope's role, {session} SessionName, {input:NAME}.
 	Env []EnvVar
+	// SetupOnly: the inputs come from the provider's own setup flow (the
+	// GitHub App's install), never from a form, so a plain connect or an
+	// input change is refused (slice D).
+	SetupOnly bool
+	// Upstream is a fixed origin the parent is sealed with, for a kind
+	// whose API lives at one address (Cloudflare's api.cloudflare.com);
+	// "" takes the url input (slice D).
+	Upstream string
+	// ParentInputs are connector inputs copied into the sealed parent's
+	// mint map under their own names, for a minter that needs them
+	// (Cloudflare's account id; slice D).
+	ParentInputs []string
 	// Warning is one line the connect page shows under the token field.
 	Warning string
 	// Steps are the owner's setup steps on the connect page, one each.
@@ -59,6 +71,10 @@ type Input struct {
 	// or "" for the connector.
 	Scope   string
 	Default string
+	// Clean, when set, checks and rewrites a value after the Kind rule
+	// (a GCP provider name in any of its three spellings; slice D). Its
+	// error is the form's message.
+	Clean func(v string) (string, error) `json:"-"`
 }
 
 // Scope is a named preset mapped to the provider's own permissions; the
@@ -198,6 +214,13 @@ func (d *Definition) Normalize(in map[string]string) (map[string]string, error) 
 				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " is too long."}
 			}
 		}
+		if inp.Clean != nil {
+			c, err := inp.Clean(v)
+			if err != nil {
+				return nil, &ErrInput{Input: inp.Name, Message: err.Error()}
+			}
+			v = c
+		}
 		out[inp.Name] = v
 	}
 	// At least one scope must be usable.
@@ -227,6 +250,28 @@ func (d *Definition) ScopeUsable(s string, inputs map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// HasMCP reports whether the kind has an MCP server for the shim: a remote
+// one or a local one. A kind with none (GCP until a Google MCP server is
+// measured to take federated tokens) is not rendered into any agent.
+func (d *Definition) HasMCP() bool { return d.MCPURL != "" || d.MCPPath != "" || d.Local != nil }
+
+// ParentUpstream is the origin a parent of d is sealed with: the fixed
+// Upstream, else the url input.
+func (d *Definition) ParentUpstream(inputs map[string]string) string {
+	if d.Upstream != "" {
+		return d.Upstream
+	}
+	return inputs["url"]
+}
+
+// CheckPath fills a check's {input:NAME} from inputs, path-escaped.
+func CheckPath(p string, inputs map[string]string) string {
+	for k, v := range inputs {
+		p = strings.ReplaceAll(p, "{input:"+k+"}", url.PathEscape(v))
+	}
+	return p
 }
 
 // UpstreamOrigin is the origin (scheme://host[:port]) of the url input.

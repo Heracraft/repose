@@ -26,7 +26,8 @@ the Ubuntu base; see Config), `menu_stale` (409, I-1528: a config change
 from a client that read an older revision; see Config), the connector
 codes of "Connectors" (`connector_exists`, `connector_name_reserved`,
 `connector_check_failed`, `connectors_not_enabled`,
-`connector_not_allowed`, `connector_broken`, `not_running`), `internal`.
+`connector_not_allowed`, `connector_broken`, `not_running`,
+`connector_tokens_live`), `internal`.
 Three codes come with a 503 and are answers: `capacity` (no
 host can take the machine), `waitlisted` and `billing_disabled`; any other
 5xx is the api failing. This is the one list; the dashboard's outage bar
@@ -601,11 +602,14 @@ the sealed form is stored (I-1842).
 
 `Connector = {id, name, kind: coolify|grafana|aws|github|cloudflare|azure|gcp,
 title, method: relay|mint|federate, inputs: {name: value} (non-secret),
-has_token, status: ok|expiring|broken, status_reason?: auth_failed|check_failed,
+has_token, status: ok|expiring|broken, status_reason?: auth_failed|check_failed|setup|owner_left|needs_members,
 status_at, checked_at?, env_default, projects: [project id] (empty: every
 project), standing: [{project_id, scope, max_duration_s}], scopes: [{name,
 description, ready, sub?}], upstream_mcp?, tools: [name], live_grants,
-created_at}`. `sub` is a federated scope's subject, which the provider's
+created_at, mcp_off?}`. `mcp_off` is a connector whose provider answered
+its REST check but not its MCP server (a Coolify with MCP off): it works
+through the relay, with no MCP entry on machines, until a check finds the
+MCP server. `sub` is a federated scope's subject, which the provider's
 trust names (I-1854).
 
 `Grant = {id, connector, connector_id, kind, project_id, guest_id, scope,
@@ -622,12 +626,14 @@ minute.
 | POST | `/me/connectors` | `{kind, name?, inputs, token?}` → `201 Connector`. `name` defaults to the kind and matches `^[a-z][a-z0-9-]{1,31}$`; a repose-mcp word or a platform server name (`playwright`, `chrome-devtools`, `repose-agents`) is `400 connector_name_reserved`; a name the account uses is `409 connector_exists` with `detail.suggest` (`<kind>-2`). A `url` input is https, a public address and not a repose domain (`400 invalid`, `detail.input`). The token is sealed and checked through the connector proxy before anything is stored; a refusal is `422 connector_check_failed` with `detail.reason` (`upstream_auth_failed`, `upstream_unreachable`, `upstream_error`) and `detail.status`, and nothing is kept. A federated connector (AWS) may be connected with no role ARN and is kept when its check fails, with `status: broken`, `status_reason: setup`: its roles trust its id, which exists only once it is saved. A connector in `setup` stays there through failed checks and the owner gets no broken notice for it; once a check passes, a later failure is `check_failed` (or `auth_failed`) and notifies once. `503 unavailable` when the connector proxy does not answer |
 | GET | `/me/connectors/:name` | `Connector` |
 | PATCH | `/me/connectors/:name` | `{name?, env_default?, inputs?, token?}` → `Connector`. A new token or new inputs are checked before they are stored (`422 connector_check_failed`, the old ones kept); a new token re-derives every live grant's credential and pushes it. A new `url` needs the token again. `env_default: true` takes it from the kind's other connector |
-| DELETE | `/me/connectors/:name` | `204`. Every grant ends (`disconnected`) and each minted token is revoked at the provider. When a minted token could not be revoked (the provider or the connector service did not answer), the grants stay ended, the connector stays, and the answer is `503 unavailable` naming how many: the connector holds what revoking them needs. Send it again |
+| DELETE | `/me/connectors/:name` | `204`. Every grant ends (`disconnected`) and each minted token is revoked at the provider. When a minted token could not be revoked (the provider refused, as after its parent token was deleted there, or did not answer), the grants stay ended, the connector stays, and the answer is `409 connector_tokens_live` with `detail.tokens` naming them: replace the token and send it again, or send `?anyway=1`, which disconnects and leaves those tokens for the owner to delete at the provider |
 | POST | `/me/connectors/:name/check` | `Connector`, the check run again: `ok` clears `broken`; a failure is `422 connector_check_failed` and the connector is `broken` |
 | PUT | `/me/connectors/:name/projects` | `{projects: [project id]}` → `Connector`. Empty: every project may use it. A live grant or standing grant of a project left off ends |
 | PUT | `/me/connectors/:name/standing` | `{standing: [{project_id, scope, max_duration_s}]}` → `Connector`. Issued at every start of the project, without asking; `max_duration_s` 60 to 86400 (default 28800). A login's route only |
 | GET | `/me/connectors/:name/grants` | `[Grant]`: live ones first, then the last 50 ended |
-| GET | `/me/connectors/:name/setup` | federated only: `{issuer, audience, scopes: [{name, sub, role_name?, policy?}], template?, console_url?}`; for AWS, a CloudFormation template that makes the identity provider and one role per scope, each trusting only its own scope's `sub` |
+| GET | `/me/connectors/:name/setup` | federated only: `{issuer, audience, scopes: [{name, sub, role_name?, policy?, client_id?, credential?, principal?}], template?, console_url?, commands?, commands_title?}`; for AWS, a CloudFormation template that makes the identity provider and one role per scope, each trusting only its own scope's `sub`; for Azure, each scope's identity (`client_id`) and its federated credential as `az` takes it (`credential`, JSON: name, issuer, subject = the scope's `sub`, audiences `api://AzureADTokenExchange`), with the `az` commands in `commands`; for GCP, each scope's `principal://` and the `gcloud` commands. Slice D's fields are new and optional |
+| GET | `/connectors/github/install-url?state=` | `{url}`: repose's GitHub App's install URL carrying `state` (at most 128 characters, no spaces, `&` or `#`). `503 unavailable` when the App is not set up. A login's route only |
+| POST | `/connectors/github/setup` | `{installation_id, code?, name?}` → `Connector`: what GitHub sent back after an install or a change of repositories. With `code`, the api exchanges it for the installing GitHub user's token; that user must own the installation (it is installed on that user, or the user is an active owner, role `admin`, of its organisation), else `403 forbidden`; it reads the installation's repositories that user reaches, with push or not, keeps them, deletes the token, and connects the installation or refreshes the connector that has it. Every installation token is minted for those repositories only (`editor`: those with push). Without `code`, only an installation this account holds is refreshed (`400 invalid` otherwise). An installation another account holds is `409 installation_taken`, unless that account's connector is broken `owner_left` (its owner left the organisation): another owner's setup then replaces it. An organisation's owner check needs the App's Organization Members: read; without it the setup is `400 invalid` saying so. `POST /me/connectors` refuses `github` (`400 invalid`), and a PATCH of a GitHub connector's `inputs` is refused: only GitHub's install sets them. A login's route only |
 | GET | `/projects/:id/connectors` | `[{name, kind, title, state: ok\|broken\|not_on_this_host, grant: none\|pending\|live, scope?, expires_at?, scopes: [ready scope]}]`: every connector the project may use and what its machine has of it now. `not_on_this_host` is a relayed connector on a host without the connector forward (an owned Mac today, I-1844) |
 | GET | `/projects/:id/connector-grants` | `[Grant]` |
 | POST | `/projects/:id/connector-grants` | `{connector, scope?, duration_s?, via?: cli\|dashboard}` → `201 Grant`: the owner grants unasked. `scope` defaults to the first ready one, `duration_s` to 14400 (60 to 86400). A live grant of the same connector on the machine ends first. `409 not_running` (the machine is not running), `409 connector_broken`, `403 connector_not_allowed` (the project is off the connector's list) |
@@ -887,7 +893,7 @@ message the machine refused at the send is kept `failed` too, and listed.
 A question is what an agent asked with `repose-ask` in the guest:
 `Question = {id, project_id, project (slug), agent, window, text, options:
 [string] (0 to 3), state: pending|answered|cancelled|expired|no_channel|no_connector|duplicate,
-answer: string|null, answered_via: dashboard|cli|ntfy|email|gchat|terminal|agent|null,
+answer: string|null, answered_via: dashboard|cli|ntfy|email|gchat|terminal|agent|token|null,
 created_at, expires_at, answered_at: time|null}`. `text` and `answer` are
 tenant content (at most 1 KB each): shown to the owner, never logged.
 Since I-690 a guest's close carries a reason: `terminal` (the owner
