@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -532,6 +533,42 @@ func TestHostsAddForAnOwnerPrintsTheJoinBundle(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "repose host add --join-file") {
 		t.Fatalf("stderr %q does not say what takes it", errb.String())
+	}
+}
+
+// TestHostsAddForAnOwnerDefaultsToMetal is ENG-173's operator half: the
+// flag's old default wrote "azure" on every host it made, an account's
+// own Mac included (I-1746). A fleet host keeps azure.
+func TestHostsAddForAnOwnerDefaultsToMetal(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	e := &admin.Env{KV: h.KV, Actor: "admin:test"}
+	e.SetPool(h.Pool)
+	h.NewUser("zed")
+	var out, errb bytes.Buffer
+	e.Stdout, e.Stderr = &out, &errb
+	provider := func(name string) string {
+		t.Helper()
+		var hst store.Host
+		err := h.Pool.QueryRow(h.Ctx, "select provider from hosts where name = $1", name).Scan(&hst.Provider)
+		if err != nil || hst.Provider == nil {
+			t.Fatalf("host %s: %v", name, err)
+		}
+		return *hst.Provider
+	}
+	if err := admin.Run(context.Background(), e, []string{"hosts", "add", "--name", "box-a", "--owner", "zed"}); err != nil {
+		t.Fatalf("hosts add --owner: %v (%s)", err, errb.String())
+	}
+	if got := provider("box-a"); got != "metal" {
+		t.Fatalf("an own host was minted %q, want metal", got)
+	}
+	if err := admin.Run(context.Background(), e, []string{"hosts", "add", "--name", "host-07"}); err != nil {
+		t.Fatalf("hosts add: %v (%s)", err, errb.String())
+	}
+	if got := provider("host-07"); got != "azure" {
+		t.Fatalf("a fleet host was minted %q, want azure", got)
+	}
+	if err := admin.Run(context.Background(), e, []string{"hosts", "add", "--name", "box-b", "--owner", "zed", "--provider", "azure"}); !errors.Is(err, admin.ErrUsage) {
+		t.Fatalf("an own host as azure: %v, want a usage error", err)
 	}
 }
 
