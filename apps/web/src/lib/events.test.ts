@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { EVENT_FILTERS, eventKind, notSent } from './events';
+import { EVENT_FILTERS, eventKind, eventSummary, notSent } from './events';
 
 describe('eventKind', () => {
 	it('names the agent kinds', () => {
@@ -120,5 +120,17 @@ describe('notSent (I-1280)', () => {
 		expect(notSent({ gchat: 'held', email: 'dropped: resolved' })).toBe(
 			'not sent yet: you are at the machine'
 		);
+	});
+});
+
+describe('eventSummary', () => {
+	// rv-web P3-4: a delivery says who sent it, with no opaque id and no
+	// name twice (I-1786).
+	it('names who a message came from', () => {
+		expect(eventSummary('agent_prompted', 'codex w2 (a1b2c3d4e)')).toBe('from codex in w2');
+		expect(eventSummary('agent_prompted', 'claude claude (a1b2c3d4e)')).toBe('from claude');
+		expect(eventSummary('agent_prompted', 'claude (a1b2c3d4e)')).toBe('from claude');
+		expect(eventSummary('agent_prompted', 'heracraft')).toBe('from heracraft');
+		expect(eventSummary('completed', 'codex w2 (a1b2c3d4e)')).toBe('codex w2 (a1b2c3d4e)');
 	});
 });

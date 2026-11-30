@@ -21,7 +21,7 @@ func TestRelayShowsAndSwitches(t *testing.T) {
 	if err := RelayCmd(context.Background(), e, p.Name, nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); got != "on: 1 messages between agents in the last 24 hours\n" {
+	if got := out.buf.String(); got != "on: 1 message between agents in the last 24 hours\n" {
 		t.Fatalf("show = %q", got)
 	}
 	out.buf.Reset()

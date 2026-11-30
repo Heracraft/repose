@@ -329,3 +329,27 @@ test('an event says why its notification went nowhere, and only then', async ({ 
 	).toHaveCount(0);
 	await shots(page, 'events-unsent');
 });
+
+// rv-web P3-4 (I-1786): a message an agent sent through the relay says
+// who it came from, with no opaque id and no name twice; the owner's own
+// say says the owner.
+test('a delivered message says who sent it', async ({ page }) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'relay-events-app',
+		remote_url: 'github.com/heracraft/relay-events-app'
+	});
+	await addEvents(p.id, 3, {
+		kinds: ['agent_prompted'],
+		agents: ['claude'],
+		summaries: ['codex w2 (a1b2c3d4e)', 'claude claude (a1b2c3d4e)', 'heracraft']
+	});
+	await page.goto(`/projects/${p.id}/events`);
+	const ev = eventsCard(page);
+	await expect(ev.rows).toHaveCount(3);
+	const text = (await ev.rows.allInnerTexts()).join('\n');
+	expect(text).toContain('from codex in w2');
+	expect(text).toContain('from claude');
+	expect(text).toContain('from heracraft');
+	expect(text).not.toContain('(a1b2c3d4e)');
+	expect(text).not.toContain('claude claude');
+});
