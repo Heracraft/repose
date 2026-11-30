@@ -140,6 +140,8 @@ type rig struct {
 	now    time.Time
 	nowMu  sync.Mutex
 	caller string
+	// extraSerials are admitted beside testSerial.
+	extraSerials []string
 }
 
 func (r *rig) clock() time.Time {
@@ -163,7 +165,7 @@ func newRig(t *testing.T, upstream http.Handler) *rig {
 	}
 	r.ring = ring
 	r.lists = NewLists(r.clock)
-	r.lists.Set(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}, {GuestID: guest2, HostID: hostB}}})
+	r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}, {GuestID: guest2, HostID: hostB}}})
 	if upstream == nil {
 		upstream = http.NotFoundHandler()
 	}
@@ -172,7 +174,8 @@ func newRig(t *testing.T, upstream http.Handler) *rig {
 	log := obs.NewTestLogger(t, obs.ComponentConnectorProxy, r.logs)
 	r.s = &Server{Ring: ring, Lists: r.lists, Upstream: r.up.Client().Transport, Events: r.ev, Log: log, Now: r.clock,
 		Metrics: NewMetrics(func() float64 { return r.lists.Age().Seconds() }),
-		Caller:  func(*http.Request) string { return r.caller }}
+		Caller:  func(*http.Request) string { return r.caller },
+		Serial:  func(*http.Request) string { return testSerial }}
 	return r
 }
 
@@ -227,3 +230,16 @@ func httptestRequest(method, path, body string) *http.Request {
 }
 
 func newRecorder() *httptest.ResponseRecorder { return httptest.NewRecorder() }
+
+// testSerial is the certificate serial the rig's hosts present.
+const testSerial = "4242"
+
+// setState is Lists.Set with both test hosts admitted under testSerial
+// and any extra serials (a real certificate's).
+func (r *rig) setState(st cpc.State) {
+	if st.Hosts == nil {
+		serials := append([]string{testSerial}, r.extraSerials...)
+		st.Hosts = []cpc.HostCert{{HostID: hostA, CertSerials: serials}, {HostID: hostB, CertSerials: serials}}
+	}
+	r.lists.Set(st)
+}

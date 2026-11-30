@@ -33,6 +33,7 @@ const (
 	OutcomeBadRequest     = "bad_request"
 	OutcomeBadMethod      = "bad_method"
 	OutcomeNotPlaced      = "not_placed"
+	OutcomeHostRefused    = "host_refused"
 	OutcomeRefusedByPath  = "upstream_401_path"
 )
 
@@ -168,6 +169,21 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	// 2. Freshness, failing closed.
 	if s.Lists == nil || !s.Lists.Fresh() {
 		s.fail(w, rl, OutcomeStale, connectors.ErrProxyUnreachable, name, "")
+		return
+	}
+	// 1b. The host is neither lost nor retired, and this is its current
+	// certificate or the one it replaced (critic P3-5, as hostmgr admits
+	// a host's stream).
+	serial := ""
+	if s.Serial != nil {
+		serial = s.Serial(r)
+	} else {
+		serial = callerSerial(r)
+	}
+	if !s.Lists.HostAdmitted(hostID, serial) {
+		rl.outcome, rl.status = OutcomeHostRefused, http.StatusForbidden
+		writeError(w, rl.status, "forbidden", "This host may not use the connector proxy.")
+		s.finish(rl)
 		return
 	}
 	// 3. hostd's attestation names a guest placed on this host.

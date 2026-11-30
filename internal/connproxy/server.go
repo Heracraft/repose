@@ -42,6 +42,9 @@ type Server struct {
 	// from the verified TLS chain (production). A test of the routes
 	// alone may set it.
 	Caller func(r *http.Request) string
+	// Serial names the client certificate's serial (decimal); nil reads it
+	// from the verified chain. Tests set it with Caller.
+	Serial func(r *http.Request) string
 
 	auth authTracker
 }
@@ -70,6 +73,15 @@ func callerCN(r *http.Request) string {
 		return ""
 	}
 	return r.TLS.VerifiedChains[0][0].Subject.CommonName
+}
+
+// callerSerial is the verified leaf's serial, as the api's CA wrote it
+// (x509 SerialNumber.String()).
+func callerSerial(r *http.Request) string {
+	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 || r.TLS.VerifiedChains[0][0].SerialNumber == nil {
+		return ""
+	}
+	return r.TLS.VerifiedChains[0][0].SerialNumber.String()
 }
 
 // ServeHTTP routes by caller (proposal §4.3, contract "Transport and

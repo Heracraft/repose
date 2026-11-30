@@ -3,6 +3,7 @@ package connproxy
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -255,7 +256,7 @@ func TestDeriveAndCheck(t *testing.T) {
 // no certificate fails the handshake.
 func TestCallersByCertificate(t *testing.T) {
 	r := newRig(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
-	r.s.Caller = nil
+	r.s.Caller, r.s.Serial = nil, nil
 	ca, err := pki.Generate("repose test ca")
 	if err != nil {
 		t.Fatal(err)
@@ -266,9 +267,19 @@ func TestCallersByCertificate(t *testing.T) {
 	ts.EnableHTTP2 = true
 	ts.StartTLS()
 	defer ts.Close()
+	hc, _ := ca.ClientTLS(hostA)
+	leaf, _ := x509.ParseCertificate(hc.Certificate[0])
+	r.extraSerials = []string{leaf.SerialNumber.String()}
+	r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
 	client := func(cn string) *http.Client {
 		cfg := &tls.Config{RootCAs: ca.Pool(), MinVersion: tls.VersionTLS13}
-		if cn != "" {
+		switch {
+		case cn == "stale:"+hostA:
+			c, _ := ca.ClientTLS(hostA)
+			cfg.Certificates = []tls.Certificate{c}
+		case cn == hostA:
+			cfg.Certificates = []tls.Certificate{hc}
+		case cn != "":
 			c, _ := ca.ClientTLS(cn)
 			cfg.Certificates = []tls.Certificate{c}
 		}
@@ -299,6 +310,9 @@ func TestCallersByCertificate(t *testing.T) {
 		{"gateway", "/r/" + conn1 + "/x", 403},
 		{"gateway", cpc.PathHealth, 403},
 		{"", cpc.PathHealth, 0},
+		// A second certificate for the same host the api does not list:
+		// replaced, or a lost host's.
+		{"stale:" + hostA, "/r/" + conn1 + "/x", 403},
 	} {
 		st, proto := get(tc.cn, tc.path, child)
 		if st != tc.want {

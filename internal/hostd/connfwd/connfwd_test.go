@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -234,7 +235,8 @@ func TestSSEStreamsThroughHostdAndProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	lists := connproxy.NewLists(nil)
-	lists.Set(cpc.State{Placements: []cpc.Placement{{GuestID: gidA, HostID: hostID}}})
+	leaf, _ := x509.ParseCertificate(cliCert.Certificate[0])
+	lists.Set(cpc.State{Placements: []cpc.Placement{{GuestID: gidA, HostID: hostID}}, Hosts: []cpc.HostCert{{HostID: hostID, CertSerials: []string{leaf.SerialNumber.String()}}}})
 	srv := &connproxy.Server{Ring: ring, Lists: lists, Upstream: upstream.Client().Transport}
 	proxy := httptest.NewUnstartedServer(srv)
 	proxy.TLS = connproxy.TLSConfig(srvCert, ca.Pool())

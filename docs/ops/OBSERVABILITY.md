@@ -394,7 +394,7 @@ the api answers again), `wrong_guest`, `wrong_connector`, `no_seal`,
 `bad_seal`, `bad_mac` (a blob the proxy did not make: someone sealed
 their own), `expired`, `revoked`, `discovery` (an OAuth path, answered
 404), `upstream_401` (the connector's token stopped working; the api
-marks it broken), `upstream_401_path` (a provider 401 moments after the same credential worked: the path's refusal, answered 403, nothing marked broken), `not_placed` (the guest is not in the api's placements yet: `grant_pending`), `bad_method` (CONNECT, TRACE, TRACK), `upstream_error` (the provider did not answer, or its
+marks it broken), `upstream_401_path` (a provider 401 moments after the same credential worked: the path's refusal, answered 403, nothing marked broken), `not_placed` (the guest is not in the api's placements yet: `grant_pending`), `bad_method` (CONNECT, TRACE, TRACK), `host_refused` (a lost or retired host, or a certificate serial the api no longer lists for it), `upstream_error` (the provider did not answer, or its
 address is not public), `bad_request`, `forbidden` (a certificate that
 may not use the route).
 
