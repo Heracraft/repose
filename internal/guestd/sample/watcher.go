@@ -47,6 +47,12 @@ const (
 	// terminal (DECISIONS I-1144). It notifies nobody and carries the
 	// sender, never the message. The watcher writes it; no hook sends it.
 	KindAgentPrompted = "agent_prompted"
+	// KindAgentNotPrompted records that a `repose say` that waited for
+	// the end of a turn was dropped without going in (DECISIONS I-1764):
+	// a dialog was on the screen, the window closed, or tmux kept
+	// refusing. Its summary is the sentence the sender reads, never the
+	// message, and the api ends the waiting message with it.
+	KindAgentNotPrompted = "agent_not_prompted"
 )
 
 // hooksFile is where the hook states are kept across a guestd restart,
@@ -131,6 +137,13 @@ type hookRecord struct {
 	// then on its state comes from hooks (I-694). An older extension, or
 	// an agent that reports turn ends only, stays running.
 	Prompted bool `json:"prompted,omitempty"`
+	// Session is the agent's own conversation id from the window's
+	// hooks, and SessionProc the agent process ("pid:starttime") that
+	// sent it, so a window of the same name with another agent never
+	// resumes it (ENG-259). The restart reopen reads them through
+	// sessionsFile instead of tmux's pane option.
+	Session     string `json:"session,omitempty"`
+	SessionProc string `json:"session_proc,omitempty"`
 }
 
 type windowState struct {
@@ -154,6 +167,14 @@ type windowState struct {
 	// agentID is the agent's process in the pane as "pid:starttime"
 	// (DECISIONS I-1676), "" for a herdr pane or before it is found.
 	agentID string
+	// born is set for a window this guestd saw open, after its first
+	// read of tmux: its agent's hooks since it started all reached this
+	// guestd, so a Claude Code with no hook record has not reached its
+	// prompt yet (I-1764). A window there at the first read may predate
+	// guestd, and its missing record says nothing.
+	born bool
+	// seenAt is when this guestd first saw the window.
+	seenAt time.Time
 }
 
 // Watcher keeps the guest's signals fresh in the background so that a Sample
@@ -176,9 +197,12 @@ type Watcher struct {
 	// "pid:starttime" (registry.go, DECISIONS I-1676).
 	agents map[string]*agentRecord
 	// idKey is WireID's key (registry.go).
-	idKey      []byte
-	clients    uint32
-	lastInput  int64 // unix seconds; see the refresh, and Signals
+	idKey     []byte
+	clients   uint32
+	lastInput int64 // unix seconds; see the refresh, and Signals
+	// appInput is the last Desktop prompt's time (I-1774), which stands
+	// in for the last input when tmux cannot be read.
+	appInput   int64
 	containers uint32
 	dockerUp   bool
 	tmuxUp     bool
@@ -224,6 +248,18 @@ type Watcher struct {
 	// runs (SetRunWindows, I-1356). nil means none, which is what a
 	// guestd without a runner has.
 	runWindows func() map[string]bool
+	// self is the guestd binary `claude-inbox` runs from (SetSelf).
+	self string
+	// sayObs hears each say's fate (SetSayObserver, I-1786).
+	sayObs SayObserver
+	// panesRead is set after the first good read of tmux (windowState.born).
+	panesRead bool
+	// refreshMu serialises Refresh; never taken under mu.
+	refreshMu sync.Mutex
+	// sessionsBody is what sessionsFile last got, so a refresh writes it
+	// only when it changes; sessionsWritten is whether it was written.
+	sessionsBody    string
+	sessionsWritten bool
 }
 
 // NewWatcher builds a watcher. now may be nil for time.Now.
@@ -252,6 +288,7 @@ func NewWatcher(p sysdep.Paths, run sysdep.Runner, docker sysdep.Docker, slugs S
 	w.loadHooks()
 	w.loadAgentKey()
 	w.loadAgents()
+	w.loadSaid()
 	return w
 }
 
@@ -320,6 +357,10 @@ func (w *Watcher) Run(ctx context.Context) {
 
 // Refresh does one pass. It is exported so tests drive it without a ticker.
 func (w *Watcher) Refresh(ctx context.Context) {
+	// One refresh at a time: Say reads the machine again for a window
+	// opened since the last one (rv-guest pass 2 P3-6), beside Run's.
+	w.refreshMu.Lock()
+	defer w.refreshMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, Interval)
 	defer cancel()
 
@@ -547,7 +588,7 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 				// other's: the hook recorded on it was the old agent's.
 				delete(w.hooks, p.Key)
 			}
-			ws = &windowState{agent: p.Agent, windowName: p.Key, source: source, lastActive: now, stateSince: now}
+			ws = &windowState{agent: p.Agent, windowName: p.Key, source: source, lastActive: now, stateSince: now, born: w.panesRead, seenAt: now}
 			w.windows[p.Key] = ws
 		}
 		if old := w.herdrKeys[p.Ref]; source == multiplexer.Herdr && old != "" && old != p.Key {
@@ -647,9 +688,11 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 		}
 		w.agentPanes = panes
 		w.tmuxKeys = tmuxKeys
+		w.panesRead = true
 	}
 	w.herdrKeys = herdrKeys
 	w.herdrDropped = herdrDropped
+	w.keepSessionsLocked()
 	w.mu.Unlock()
 
 	slug := w.slugs.Slug()
@@ -844,8 +887,9 @@ func (w *Watcher) RecordHook(window, kind string, at time.Time) {
 	if window == "" {
 		return
 	}
-	prompted := w.hooks[window].Prompted || kind == KindPrompt || kind == KindResume
-	w.hooks[window] = hookRecord{Kind: kind, At: at, Prompted: prompted}
+	old := w.hooks[window]
+	prompted := old.Prompted || kind == KindPrompt || kind == KindResume
+	w.hooks[window] = hookRecord{Kind: kind, At: at, Prompted: prompted, Session: old.Session, SessionProc: old.SessionProc}
 	w.saveHooks()
 	if ws, ok := w.windows[window]; ok && kind != KindNeedsInput {
 		if st := hookState(kind); ws.state != st {
@@ -877,6 +921,12 @@ func (w *Watcher) WindowAgent(window string) (string, bool) {
 // machine nobody has merely touched yet. Call it under w.mu.
 func (w *Watcher) lastInputUnix() uint64 {
 	if !w.tmuxUp {
+		// No tmux to read (a herdr machine): a recent Desktop prompt is
+		// still an answer; otherwise 0, and the api keeps the session
+		// counts there (cr-presence F2, I-1774).
+		if w.appInput > 0 && w.now().Unix()-w.appInput < int64(AppInputHold/time.Second) {
+			return uint64(w.appInput)
+		}
 		return 0
 	}
 	if w.lastInput > 0 {

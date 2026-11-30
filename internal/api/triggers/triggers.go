@@ -148,7 +148,7 @@ var (
 	ErrDedupeOnSchedule = errors.New("--dedupe reads a delivery's header or body, so a schedule has nothing to read")
 	ErrInvalidWorkdir   = errors.New("a workdir is checkout, worktree-N, ~/PATH or /PATH")
 	ErrInvalidPrompt    = errors.New("a prompt path is relative to the working directory, with no `..` in it")
-	ErrInvalidAgent     = errors.New("an agent is claude, codex, opencode, gemini or pi")
+	ErrInvalidAgent     = errors.New("an agent is claude, codex, opencode, gemini, agy or pi")
 	ErrInvalidTimeout   = fmt.Errorf("a timeout is 0 or up to %s", MaxTimeout)
 	ErrAtPromptOnPi     = errors.New("pi reads a prompt that begins with @ as a file, so it cannot be a trigger's prompt")
 	ErrPromptTooLarge   = fmt.Errorf("a prompt is at most %d bytes", PromptCap)
@@ -168,9 +168,9 @@ var (
 	workdirRe = regexp.MustCompile(`^(checkout|worktree-[1-9][0-9]?|~/[^\x00]{1,200}|/[^\x00]{1,200})$`)
 )
 
-// Agents are the five the base installs, as `repose run --agent` takes
+// Agents are the six the base installs, as `repose run --agent` takes
 // them.
-var Agents = map[string]bool{"claude": true, "codex": true, "opencode": true, "gemini": true, "pi": true}
+var Agents = map[string]bool{"claude": true, "codex": true, "opencode": true, "gemini": true, "agy": true, "pi": true}
 
 // inputErrors are the refusals a caller caused, which every surface
 // turns into `invalid` and exit 2 rather than a 500 (round 3's blocker:

@@ -384,3 +384,36 @@ test('a waiting base shows on the Overview and the project list', async ({ page 
 	const row = page.getByRole('row').filter({ hasText: p.slug });
 	await expect(row).toContainText('new base at next restart');
 });
+
+// The agent relay's switch (I-1786) on an Ubuntu machine's Config: on by
+// default, with the last day's count; unticking it is kept by the api
+// and is still off after a reload. A Nix machine has no row.
+test('an Ubuntu machine lets its agents message each other, and the switch is kept', async ({
+	page
+}) => {
+	const p = await makeProject('relay-app', 'erofs');
+	await page.goto(`/projects/${p.id}/config`);
+	const relay = page.getByRole('checkbox', {
+		name: 'Let the agents on this machine message each other'
+	});
+	await expect(relay).toBeChecked();
+	await expect(page.getByTestId('relay-count')).toHaveText('0 messages in the last 24 hours');
+	await expect(page.getByTestId('relay-when')).toHaveAttribute(
+		'href',
+		/\/docs\/agents#agents-that-talk-to-each-other$/
+	);
+	await relay.uncheck();
+	await expect(relay).not.toBeChecked();
+	await page.reload();
+	await expect(
+		page.getByRole('checkbox', { name: 'Let the agents on this machine message each other' })
+	).not.toBeChecked();
+	await shots(page, 'config-relay', page.getByTestId('relay-count'));
+	const res = await fetch(`${apiURLFromEnv()}/projects/${p.id}/relay`, { headers: auth });
+	expect(await res.json()).toEqual({ on: false, messages_24h: 0 });
+
+	const nix = await makeProject('relay-nix', 'nix');
+	await page.goto(`/projects/${nix.id}/config`);
+	await expect(page.getByText('Never freeze this machine')).toBeVisible();
+	await expect(page.getByTestId('relay-switch')).toHaveCount(0);
+});

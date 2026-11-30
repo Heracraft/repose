@@ -13,7 +13,7 @@ import (
 // docs/interfaces/guest-conventions.md. Further instances of an agent get
 // "<agent>-N" for any N >= 2 (DECISIONS I-253), which AgentOf also
 // recognises.
-var Agents = []string{"claude", "opencode", "codex", "gemini", "pi"}
+var Agents = []string{"claude", "opencode", "codex", "gemini", "agy", "pi"}
 
 // binaries and matchesBinary live in internal/agentproc, which is a leaf:
 // the hook socket needs IsAgentCommand and must not link this package's
@@ -31,7 +31,8 @@ func IsAgentCommand(agent, comm string) bool { return agentproc.IsAgentCommand(a
 func matchesBinary(wants []string, name string) bool { return agentproc.Matches(wants, name) }
 
 // HookedAgents are the agents whose turns are always reported by a real
-// hook. gemini and pi report through the platform extensions (I-690),
+// hook. gemini, agy and pi report through the platform extensions and
+// the agy plugin (I-690, I-1762),
 // which a user may replace, so they count as hooked once a hook from
 // their window arrives; until then they fall back to the pane-idle
 // heuristic, and the event says so ("gemini went idle"), and show
@@ -133,7 +134,7 @@ func (t tmuxClient) listWindows(ctx context.Context, session string) ([]tmuxWind
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"tmux", "list-windows", "-t", session, "-F", format},
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 32 << 10,
 	})
 	if err != nil {
@@ -190,7 +191,7 @@ func (t tmuxClient) listPanes(ctx context.Context, session string) ([]tmuxPane, 
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"tmux", "list-panes", "-s", "-t", session, "-F", format},
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 64 << 10,
 	})
 	if err != nil {
@@ -229,7 +230,7 @@ func (t tmuxClient) listClients(ctx context.Context, session string) (uint32, in
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"tmux", "list-clients", "-F", "#{session_name}\t#{session_group}\t#{client_activity}"},
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 8 << 10,
 	})
 	if err != nil {
@@ -270,7 +271,7 @@ func (t tmuxClient) windowOfPane(ctx context.Context, pane string) (string, erro
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"tmux", "display-message", "-p", "-t", pane, "#{window_name}"},
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 4 << 10,
 	})
 	if err != nil {
@@ -305,7 +306,7 @@ func (t tmuxClient) windowOption(ctx context.Context, argv []string) error {
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      argv,
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 4 << 10,
 	})
 	if err != nil {

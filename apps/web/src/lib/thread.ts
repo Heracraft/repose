@@ -41,6 +41,11 @@ export type ThreadItem =
 			window: string;
 			/** The say's state, or `sending` while the POST is out. */
 			state: SayState;
+			/** The agent with no terminal it went to (I-1784). */
+			agentId?: string;
+			/** Why a failed one failed (GET /says, I-1784). */
+			reason?: string;
+			detail?: string;
 	  }
 	| {
 			from: 'agent';
@@ -51,6 +56,8 @@ export type ThreadItem =
 			window: string;
 			kind: string;
 			text: string;
+			/** The agent with no terminal it came from (I-1784). */
+			agentId?: string;
 	  };
 
 /**
@@ -71,7 +78,10 @@ export function mergeThread(
 				at: s.created_at,
 				text: s.text,
 				window: s.window,
-				state: s.state
+				state: s.state,
+				agentId: s.agent_id,
+				reason: s.reason,
+				detail: s.detail
 			})
 		),
 		...events
@@ -84,7 +94,8 @@ export function mergeThread(
 					who: e.agent || e.window || 'agent',
 					window: e.window ?? '',
 					kind: e.kind,
-					text: e.summary
+					text: e.summary,
+					agentId: e.agent_id
 				})
 			)
 	];
@@ -126,22 +137,56 @@ export function agentVerb(kind: string): string {
 }
 
 /**
- * The window a message goes to: the one the owner picked while it still
- * runs, else the agent that spoke last, else the first running. undefined
- * when no agent runs.
+ * What a message to agent `a` is addressed by (POST /projects/:id/say's
+ * `agent`): its window, or for a Claude Code with no terminal, its
+ * `agent_id`, since the machine posts to that session's inbox (DECISIONS
+ * I-1766) and it has no window name.
+ */
+export function sayKey(a: AgentSignal): string {
+	return !a.window && a.agent_id ? a.agent_id : a.window || a.agent;
+}
+
+/**
+ * Whether the box can send to `a`: an agent in a terminal, or a Claude
+ * Code outside one, through its inbox (I-1766). Any other agent outside
+ * a terminal (I-1676) cannot take a message.
+ */
+export function sayable(a: AgentSignal): boolean {
+	// A Claude Code whose hooks gave the machine no inbox socket (`inbox`
+	// false, I-1784) cannot take one either, so it is not offered
+	// (rv-web P3-3); an api older than that says nothing, and it is.
+	return !!a.window || !a.agent_id || (a.agent === 'claude' && a.inbox !== false);
+}
+
+/**
+ * The agent a message goes to, as sayKey names it: the one the owner
+ * picked while it still runs, else the agent that spoke last, else the
+ * first running. undefined when no agent runs. The thread names an agent
+ * by its window, and a windowless one by its agent's name, so a name
+ * goes to the window of that name first.
  */
 export function pickWindow(
 	agents: AgentSignal[],
 	thread: ThreadItem[],
 	chosen?: string
 ): string | undefined {
-	const windows = agents.map((a) => a.window || a.agent);
-	if (windows.length === 0) return undefined;
-	if (chosen && windows.includes(chosen)) return chosen;
+	const keys = agents.map(sayKey);
+	if (keys.length === 0) return undefined;
+	if (chosen && keys.includes(chosen)) return chosen;
+	const byName = (w: string): string | undefined => {
+		const a =
+			agents.find((x) => x.window && x.window === w) ??
+			agents.find((x) => !x.window && x.agent === w);
+		return a && sayKey(a);
+	};
 	for (let i = thread.length - 1; i >= 0; i--) {
 		const it = thread[i];
+		// An item from or to an agent with no terminal names it exactly
+		// (I-1784), where its name may be another session's too.
+		if (it.agentId && keys.includes(it.agentId)) return it.agentId;
 		const w = it.from === 'agent' ? it.window || it.who : it.window;
-		if (w && windows.includes(w)) return w;
+		const k = w ? byName(w) : undefined;
+		if (k) return k;
 	}
-	return windows[0];
+	return keys[0];
 }

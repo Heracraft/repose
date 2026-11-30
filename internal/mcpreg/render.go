@@ -58,7 +58,8 @@ func (r *Registry) Render(agent string) *Rendered {
 	for _, l := range ls {
 		if l.From == FromRepose && agent != "claude" && agent != "codex" && agent != "opencode" {
 			// Gemini and pi get the platform servers from their own system
-			// layers (DECISIONS I-553). opencode 2 puts /etc/opencode above
+			// layers (DECISIONS I-553), agy from the platform plugin
+			// (I-1760). opencode 2 puts /etc/opencode above
 			// the reader's file, so its platform servers go in the reader's
 			// file like Codex's, where a `disabled: true` turns one off
 			// (I-1050).
@@ -155,6 +156,8 @@ func renderOne(agent string, l logical, secretsDir string, native bool) (any, st
 		return renderCodex(l)
 	case "gemini":
 		return renderGemini(l)
+	case "agy":
+		return renderAgy(l)
 	case "opencode":
 		return renderOpencode(l)
 	case "pi":
@@ -391,6 +394,35 @@ func renderPi(l logical) (any, string) {
 			v["headers"] = anyMap(h)
 		}
 		return v, ""
+	}
+}
+
+// renderAgy: Antigravity CLI's plugin mcp_config.json takes a stdio
+// server's command and args, or a Streamable HTTP server's serverUrl and
+// headers (agy's docs, mcp.md; DECISIONS I-1762). agy 1.5.20 sends a
+// header's ${X} as written (measured: "Bearer ${TOKX}" reached the server
+// with TOKX set), so every stdio server starts through `repose-mcp run
+// NAME`, which fills its secrets, as Codex's does, and a remote server
+// with a ${X} in its address or headers is not given to it. agy takes no
+// SSE or WebSocket server.
+func renderAgy(l logical) (any, string) {
+	s := l.Server
+	switch transport(s) {
+	case "stdio":
+		return launch(l.Name), ""
+	case "http":
+		for _, v := range remoteStrings(s) {
+			if strings.Contains(v, "${") {
+				return nil, "a remote server with a secret, which Antigravity CLI would send unfilled"
+			}
+		}
+		v := map[string]any{"serverUrl": str(s, "url")}
+		if h := strMap(s["headers"]); len(h) > 0 {
+			v["headers"] = anyMap(h)
+		}
+		return v, ""
+	default:
+		return nil, "an SSE or WebSocket server, which Antigravity CLI does not take"
 	}
 }
 

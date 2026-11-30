@@ -142,8 +142,8 @@ exit 0
 EOF
   chmod +x "$root/bin/pnpm"
   # The release-asset check (ops/dev/release-assets, DECISIONS I-1398)
-  # answers for the appliance image, its checksum and vfkit over the
-  # network; the scratch world has none. The queue takes the script's
+  # answers for the Mac's manifest and bundle and the CLI's archives
+  # over the network; the scratch world has none. The queue takes the script's
   # path from REPOSE_QUEUE_ASSETS, and this stub is what the fixture
   # names there: it prints what the real one prints, and refuses when
   # the tree plants REPOSE_FIXTURE_ASSETS_FAIL. The queue has no other way
@@ -153,7 +153,7 @@ EOF
 #!/usr/bin/env bash
 # fixture stub: the release-asset check's answer
 if [ -n "${REPOSE_FIXTURE_ASSETS_FAIL:-}" ]; then
-  echo "FAIL 404 https://example/releases/download/appliance-0/repose-appliance-aarch64.raw.gz (the appliance image)"
+  echo "FAIL 404 https://example/releases/download/hostd-0/manifest-darwin.json (the Mac's manifest)"
   echo "1 of 3 do not answer; the release does not go"
   exit 1
 fi

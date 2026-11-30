@@ -111,7 +111,7 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	add.Flags().StringVarP(&addPrompt, "prompt", "p", "", "the prompt as `TEXT`, written into the machine as .repose/triggers/NAME.md")
 	add.Flags().StringVar(&addPromptFile, "prompt-file", "", "the prompt as a `PATH` in the machine (default .repose/triggers/NAME.md)")
 	add.Flags().StringVar(&addWorkdir, "workdir", "", "the session's `DIR`: checkout, worktree-N, ~/PATH or /PATH")
-	add.Flags().StringVar(&addAgent, "agent", "", "the `AGENT` to start: claude, codex, opencode, gemini or pi")
+	add.Flags().StringVar(&addAgent, "agent", "", "the `AGENT` to start: claude, codex, opencode, gemini, agy or pi")
 	add.Flags().DurationVar(&addTimeout, "timeout", time.Hour, "kill the window when the run has worked this long, at most 24h")
 	add.Flags().IntVar(&addConcurrency, "concurrency", 1, "how many runs of this trigger may work at once (1 to 3)")
 	add.Flags().StringVar(&addGate, "gate", "", "run `CMD` with the payload on stdin; a non-zero exit skips the run")

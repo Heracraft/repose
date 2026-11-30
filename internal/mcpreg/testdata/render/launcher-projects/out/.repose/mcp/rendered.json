@@ -1,6 +1,17 @@
 {
   "version": 1,
   "agents": {
+    "agy": {
+      "user": {
+        "db": {
+          "args": [
+            "run",
+            "db"
+          ],
+          "command": "repose-mcp"
+        }
+      }
+    },
     "claude": {
       "projects": {
         "/home/dev/app": {

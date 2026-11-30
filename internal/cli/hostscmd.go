@@ -69,7 +69,7 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			// A Mac that cannot be a host says so before a login makes
 			// an account for it (I-1750).
 			if onAppleSilicon() {
-				if err := macHostCanInstall(e); err != nil {
+				if err := macHostCanInstall(); err != nil {
 					return err
 				}
 			}
@@ -89,18 +89,24 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	add.Flags().StringVar(&join, "join", "", "install on this Mac with the `argument` that repose host add printed elsewhere; `-` reads it from standard input")
 	add.Flags().StringVar(&joinFile, "join-file", "", "install on this Mac with the argument in `PATH`, which keeps it off the command line")
 
-	// `host run` was what design 1's launchd job ran (I-1376). A Mac that
-	// still has that job runs this binary at every boot; it says what to
-	// do once, in the job's log, and waits, rather than fail and be
-	// started again every ten seconds (I-1684).
+	// `host run` was what design 1's launchd job ran (I-1376). A lab Mac
+	// that still has that job runs this binary at every login; it says
+	// once, in the job's log, that the appliance no longer runs and how to
+	// take it off, and waits for launchd's SIGTERM rather than exit and be
+	// started again every ten seconds (its plist has KeepAlive). Kept one
+	// release after the rest of design 1 went (I-1776).
 	run := &cobra.Command{
 		Use:    "run",
-		Short:  "What design 1's appliance job ran; it no longer runs anything",
+		Short:  "What the Mac appliance an earlier repose installed ran; it no longer runs anything",
 		Hidden: true,
 		Args:   cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), d1LeftLine)
-			<-cmd.Context().Done()
+			// Only launchd's job on a Mac needs the wait; anywhere else
+			// nothing will send the signal (rv-cli P3-8).
+			if onAppleSilicon() {
+				<-cmd.Context().Done()
+			}
 			return nil
 		},
 	}
@@ -223,3 +229,10 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	bareRuns(root, list)
 	return root
 }
+
+// d1LeftLine is what design 1's leftover launchd job prints (I-1776):
+// the appliance does not run, and the CLI no longer removes it.
+const d1LeftLine = "The appliance an earlier repose installed on this Mac no longer runs. To remove it, with its machines and snapshots, run:\n" +
+	"  launchctl bootout gui/$(id -u)/run.repose.appliance; sudo launchctl bootout system/run.repose.appliance; pkill -x vfkit\n" +
+	"  sudo rm -f /Library/LaunchDaemons/run.repose.appliance.plist; rm -f ~/Library/LaunchAgents/run.repose.appliance.plist\n" +
+	"  rm -rf ~/Library/Application\\ Support/repose ~/Library/Logs/repose"

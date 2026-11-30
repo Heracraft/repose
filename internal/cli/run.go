@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/heracraft/repose/internal/agentprompt"
 	"io"
 	"os"
 	"path/filepath"
@@ -2225,6 +2226,18 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			// (I-575). Nothing is cached either way.
 			return nil, interruptedInFlight(e, req.Name)
 		}
+		var ae *APIError
+		if errors.As(err, &ae) && !opts.SetAgent && req.AgentDefault == "agy" {
+			if reason, _ := ae.Detail["reason"].(string); reason == "agent_not_on_base" {
+				// config.toml's default_agent, not this command's
+				// --agent: the machine is made with the api's default,
+				// and the line says why (review pass 1).
+				_, _ = fmt.Fprintln(e.ErrOut, `default_agent = "agy" in config.toml is not used here: new machines run the older NixOS base, which has no Antigravity CLI.`)
+				req.AgentDefault = ""
+				attempt--
+				continue
+			}
+		}
 		if ae, ok := baseGateRefusal(err); ok && req.Multiplexer != "" {
 			if !auto {
 				return nil, exitf(ExitGeneric, "%s", ae.Message)
@@ -2872,6 +2885,9 @@ func (e *Env) startAgentFor(ctx context.Context, pr *progress, target sshTarget,
 		// A Claude Code conversation resumes in Claude Code.
 		agent = "claude"
 	}
+	if msg := agentNotOnBase(agent, project); msg != "" {
+		return "", exitf(ExitGeneric, "%s", msg)
+	}
 	pr.Phase("Starting "+agent, "")
 	name, dir := "", ""
 	if checkout != nil {
@@ -2947,6 +2963,19 @@ func (e *Env) startAgentFor(ctx context.Context, pr *progress, target sshTarget,
 			return "", exitCausef(ExitGeneric, errPromptNotSubmitted, "%s did not take your prompt; it is in its input in the %s %s. `repose attach %s -w %s`, then press Enter.", agentDisplayName(agent), name, mux.Unit(), project.Slug, name)
 		}
 		_, _ = fmt.Fprintf(e.ErrOut, "%s did not take your prompt; it is in its input. Press Enter in the %s that opens.\n", agentDisplayName(agent), mux.Unit())
+	} else if err == nil && opts.NoAttach && prompt != "" && firstRunAgents[agent] && mux.Name() != multiplexer.Herdr {
+		// Nobody is attached to answer a first-start screen, and the
+		// prompt waits behind it: say so instead of Ready (review pass 2).
+		if _, ferr := runSSH(ctx, target, firstRunScript(project.Slug, name), nil); ferr != nil {
+			var se *sshError
+			if errors.As(ferr, &se) && se.ExitCode >= agentprompt.ExitTrustDialog && se.ExitCode <= agentprompt.ExitSetupScreen {
+				pr.Fail()
+				return "", exitf(ExitGeneric, "%s", (&agentFirstRunError{agent: agent, slug: project.Slug, window: name}).Error())
+			}
+		}
+	} else if missing := (*agentMissingError)(nil); errors.As(err, &missing) {
+		pr.Fail()
+		return "", exitf(ExitGeneric, "%s.", missing.Error())
 	} else if err != nil {
 		return "", stepFailed("start "+agent+" on the machine", err, "")
 	}

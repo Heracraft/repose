@@ -1,11 +1,22 @@
 // An agent outside any terminal repose can see (DECISIONS I-1676, I-1678,
 // ENG-255): Claude Desktop's "Open in Claude" session. The Agents card
-// lists it with "no terminal" where a window goes and its state; the
-// message box leaves it out of its targets, and says why when it is the
-// only agent. AR_SHOTS=<dir> also writes the captures the change was
-// judged by, at 1x, 1440 and 390 wide, light and dark.
+// lists it with "no terminal" where a window goes and its state. The
+// message box sends to a Claude Code outside a terminal through its
+// inbox, by its agent_id (I-1766), and leaves any other such agent out of
+// its targets, saying why when it is the only agent. AR_SHOTS=<dir> also
+// writes the captures the change was judged by, at 1x, 1440 and 390
+// wide, light and dark.
 import { test, expect, type Page } from '@playwright/test';
-import { addEvents, apiURLFromEnv, createProject, setAgents, signIn, cleanSlate } from './helpers';
+import {
+	addEvents,
+	apiURLFromEnv,
+	createProject,
+	says,
+	setAgents,
+	setSay,
+	signIn,
+	cleanSlate
+} from './helpers';
 
 cleanSlate();
 
@@ -63,18 +74,104 @@ test('a Desktop session shows on the Agents card with its state and no terminal'
 	await expect(card).toContainText('claude');
 	await expect(card.getByTestId('agent-no-terminal')).toHaveText('no terminal');
 	await expect(card.locator('[data-agent-state="working"]')).toHaveText('working');
-	// The box can't type into it, and says why rather than "No agent".
-	const field = page.getByTestId('conversation').locator('textarea');
+	// The box posts to its inbox, by its agent_id, and names it by its
+	// agent (I-1766).
+	await setSay({ agents: ['claude'] });
+	const convo = page.getByTestId('conversation');
+	const field = convo.getByLabel('Message for claude');
+	await expect(field).toBeEnabled();
+	await expect(convo).toContainText('claude · no terminal');
+	await field.fill('run the tests');
+	await field.press('Enter');
+	const mine = convo.getByRole('list', { name: 'Messages' }).locator('[data-from="you"]');
+	await expect(mine).toContainText('Delivered to claude');
+	const sent = (await says()).filter((s) => s.project_id === p.id);
+	expect(sent).toHaveLength(1);
+	expect(sent[0].window).toBe('claude');
+	await expect(page.locator('body')).not.toContainText(desktop.agent_id);
+	await shoot(page, 'desktop-alone');
+});
+
+// cr-say second pass P3-d: a Claude Code outside a terminal whose hooks
+// gave no inbox socket is refused in the machine's words, not as an agent
+// that stopped; the name keeps its lower case (rv-web P3-2).
+test('a Claude Code with no inbox is refused in the machine words', async ({ page }) => {
+	const p = await project('nt-noinbox', [desktop]);
+	await page.goto(`/projects/${p.id}`);
+	const field = page.getByTestId('conversation').getByLabel('Message for claude');
+	await expect(field).toBeEnabled();
+	// The machine lost its inbox after the page read the agents.
+	await setSay({ agents: ['claude'], noInbox: [desktop.agent_id] });
+	try {
+		await field.fill('run the tests');
+		await field.press('Enter');
+		await expect(page.getByTestId('conversation').getByTestId('convo-error')).toHaveText(
+			'claude runs outside a terminal repose can type into.'
+		);
+	} finally {
+		await setSay({ agents: ['claude'] });
+	}
+});
+
+// rv-web P3-3, I-1784: the machine says it has no inbox for that session,
+// so the box does not offer it; with no other agent the box is off and
+// says why.
+test('a Claude Code whose machine has no inbox for it is not offered', async ({ page }) => {
+	const p = await project('nt-noinbox-off', [
+		{
+			agent: 'claude',
+			window: 'claude',
+			state: 'idle',
+			agent_id: 'a5f0c2e19b7d4a630',
+			terminal: 'tmux:claude'
+		},
+		{ ...desktop, inbox: false }
+	]);
+	await page.goto(`/projects/${p.id}`);
+	const convo = page.getByTestId('conversation');
+	await expect(convo.getByLabel('To')).toHaveCount(0);
+	await expect(convo.getByLabel('Message for claude')).toBeEnabled();
+	await expect(page.getByTestId('agents-card').locator('li')).toHaveCount(2);
+	await setAgents(p.id, [{ ...desktop, inbox: false }]);
+	// With nothing in the thread and nobody to write to, Messages is not
+	// drawn; one turn makes it draw, with its box off.
+	await addEvents(p.id, 1, {
+		kinds: ['completed'],
+		agents: ['claude'],
+		windows: ['claude'],
+		summaries: ['Done.']
+	});
+	await page.reload();
+	const field = convo.locator('textarea');
 	await expect(field).toBeDisabled();
 	await expect(field).toHaveAttribute(
 		'placeholder',
 		'claude runs outside a terminal repose can type into.'
 	);
-	await expect(page.getByTestId('conversation')).not.toContainText('No agent is running');
-	await shoot(page, 'desktop-alone');
 });
 
-test('beside a tmux agent, the box goes to the tmux one and the card lists both', async ({
+test('an agent other than Claude Code outside a terminal cannot take a message', async ({
+	page
+}) => {
+	const p = await project('nt-codex', [{ ...desktop, agent: 'codex' }]);
+	// With nothing in the thread and nobody to write to, Messages is not
+	// drawn at all; one turn makes it draw, with its box off.
+	await addEvents(p.id, 1, {
+		kinds: ['completed'],
+		agents: ['codex'],
+		windows: ['codex'],
+		summaries: ['Fixed the flaky checkout test.']
+	});
+	await page.goto(`/projects/${p.id}`);
+	const field = page.getByTestId('conversation').locator('textarea');
+	await expect(field).toBeDisabled();
+	await expect(field).toHaveAttribute(
+		'placeholder',
+		'codex runs outside a terminal repose can type into.'
+	);
+});
+
+test('beside a tmux agent, the box starts on the tmux one, and To picks either', async ({
 	page
 }) => {
 	const p = await project('nt-mixed', [
@@ -93,7 +190,11 @@ test('beside a tmux agent, the box goes to the tmux one and the card lists both'
 	await expect(card.getByTestId('agent-no-terminal')).toHaveCount(1);
 	const convo = page.getByTestId('conversation');
 	await expect(convo.getByLabel('Message for claude')).toBeEnabled();
-	await expect(convo.getByLabel('To')).toHaveCount(0);
+	const to = convo.getByLabel('To');
+	await expect(to.locator('option')).toHaveText(['claude · idle', 'claude · no terminal · idle']);
+	await expect(to).toHaveValue('claude');
+	await to.selectOption(desktop.agent_id);
+	await expect(to).toHaveValue(desktop.agent_id);
 	await shoot(page, 'desktop-mixed');
 });
 

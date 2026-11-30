@@ -236,6 +236,8 @@ type Fake struct {
 	sayAgentsSet bool
 	sayState     string
 	sayReplaced  bool
+	sayDialog    string          // SetSayDialog: "trust", "mcp" or ""
+	sayNoInbox   map[string]bool // SetSayNoInbox: windowless agent ids with no inbox
 	// sayReply is the agent's answer SetSayReply makes up for a
 	// preview, and sayReplyAfter how long the agent takes to give it.
 	sayReply      string
@@ -331,6 +333,16 @@ func (f *Fake) AddEventAs(projectID string, ts time.Time, kind, agent, window, s
 	defer f.mu.Unlock()
 	if p, ok := f.projects[projectID]; ok {
 		p.events = append(p.events, &Event{ID: f.nextID(), TS: ts, Kind: kind, Agent: agent, Window: window, Summary: summary})
+	}
+}
+
+// AddAgentEvent records an event from an agent with no terminal, with its
+// agent_id and its agent's name as the window, as guestd relays it (I-1784).
+func (f *Fake) AddAgentEvent(projectID string, ts time.Time, kind, agent, agentID, summary string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p, ok := f.projects[projectID]; ok {
+		p.events = append(p.events, &Event{ID: f.nextID(), TS: ts, Kind: kind, Agent: agent, Window: agent, AgentID: agentID, Summary: summary, Source: "host"})
 	}
 }
 
@@ -808,6 +820,8 @@ func (f *Fake) register() {
 	f.handle(logPattern, f.opLog)
 	f.handle("POST /v1/projects/{id}/resize", f.resizeProject)
 	f.handle("GET /v1/projects/{id}/route", f.projectRoute)
+	f.handle("GET /v1/projects/{id}/relay", f.getRelay)
+	f.handle("PUT /v1/projects/{id}/relay", f.putRelay)
 	f.handle("GET /v1/projects/{id}/samples", f.projectSamples)
 	// Config.
 	f.handle("GET /v1/projects/{id}/config", f.getConfig)

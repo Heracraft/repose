@@ -22,6 +22,7 @@
   form nobody reads.
 -->
 <script lang="ts">
+	import { agentName } from '$lib/agents';
 	import { untrack } from 'svelte';
 	import { putTrigger, putWebhook } from '$lib/api/client';
 	import { toastApiError } from '$lib/api/toast';
@@ -61,7 +62,12 @@
 
 	const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 	const TARGET_RE = /^:?([0-9]{1,5})(\/[^\s?#]*)?$/;
-	const AGENTS = ['claude', 'codex', 'opencode', 'gemini', 'pi'];
+	// agy is on the Ubuntu base only (I-1762).
+	const AGENTS = $derived(
+		['claude', 'codex', 'opencode', 'gemini', 'agy', 'pi'].filter(
+			(a) => a !== 'agy' || project.guest_runtime === 'erofs'
+		)
+	);
 	// The form opens on what the trigger is now and is its own state
 	// after that: the list behind it polls every ten seconds, and a
 	// field that re-read the row would throw away what is being typed.
@@ -458,8 +464,8 @@
 				<div class="tfield">
 					<label for="trigger-agent" class="hk-field-label">Agent</label>
 					<select id="trigger-agent" class="hk-select" bind:value={agent}>
-						<option value="">{project.agent_default} (the project's)</option>
-						{#each AGENTS as a (a)}<option value={a}>{a}</option>{/each}
+						<option value="">{agentName(project.agent_default)} (the project's)</option>
+						{#each AGENTS as a (a)}<option value={a}>{agentName(a)}</option>{/each}
 					</select>
 				</div>
 				<div class="tfield">

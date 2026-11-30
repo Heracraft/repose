@@ -1,6 +1,16 @@
 {
   "version": 1,
   "agents": {
+    "agy": {
+      "user": {
+        "bar": {
+          "serverUrl": "https://bar.example/mcp"
+        },
+        "baz": {
+          "serverUrl": "https://baz.example/mcp"
+        }
+      }
+    },
     "claude": {
       "user": {
         "bar": {

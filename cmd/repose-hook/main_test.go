@@ -295,3 +295,52 @@ func TestDesktopSessionHooksCarryTheSession(t *testing.T) {
 		}
 	}
 }
+
+// TestHookIsSilentWhileGuestdIsDown (customer review P3-3): an agent shows
+// a hook's stderr to its user (Gemini prints it as "Hook system message"),
+// so a hook that cannot reach guestd, for a guestd restart, prints nothing
+// and exits 0; a socket that comes back within the restart window gets
+// the event.
+func TestHookIsSilentWhileGuestdIsDown(t *testing.T) {
+	bin := buildHook(t)
+	gone := filepath.Join(t.TempDir(), "hooks.sock")
+	start := time.Now()
+	code, out := runHook(t, bin, `{"hook_event_name":"AfterAgent"}`, []string{"REPOSE_HOOK_SOCKET=" + gone}, "--agent", "gemini")
+	if code != 0 || out != "" {
+		t.Fatalf("with guestd down: exit %d, output %q, want 0 and nothing", code, out)
+	}
+	if took := time.Since(start); took > Timeout+time.Second {
+		t.Fatalf("with guestd down the hook took %s", took)
+	}
+
+	// guestd comes back half a second into the hook's wait.
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "hooks.sock")
+	got := make(chan string, 1)
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		l, err := net.Listen("unix", sock)
+		if err != nil {
+			got <- "listen: " + err.Error()
+			return
+		}
+		defer l.Close() //nolint:errcheck // test
+		c, err := l.Accept()
+		if err != nil {
+			got <- "accept: " + err.Error()
+			return
+		}
+		defer c.Close() //nolint:errcheck // test
+		buf := make([]byte, 4096)
+		n, _ := c.Read(buf)
+		_, _ = c.Write([]byte("HTTP/1.1 204 No Content\r\n\r\n"))
+		got <- string(buf[:n])
+	}()
+	code, out = runHook(t, bin, `{"hook_event_name":"AfterAgent"}`, []string{"REPOSE_HOOK_SOCKET=" + sock}, "--agent", "gemini")
+	if code != 0 || out != "" {
+		t.Fatalf("guestd back mid-wait: exit %d, output %q", code, out)
+	}
+	if req := <-got; !strings.Contains(req, `"agent":"gemini"`) {
+		t.Fatalf("the event did not reach guestd once it was back: %q", req)
+	}
+}

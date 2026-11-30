@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/heracraft/repose/internal/guestd/hooks"
@@ -107,10 +108,32 @@ func run() string {
 		p.Inbox = os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")
 	}
 
-	if err := post(*socket, p); err != nil {
-		return err.Error()
+	// A failed post prints nothing: an agent shows a hook's stderr to its
+	// user (Gemini as "Hook system message"), and a guestd that is
+	// restarting is not theirs to read about. A socket that is missing or
+	// refuses is tried again for RestartWait, a guestd restart's window;
+	// after that the event is dropped, as a hook may never block the agent.
+	deadline := time.Now().Add(RestartWait)
+	for {
+		err := post(*socket, p)
+		if err == nil || !guestdDown(err) || time.Now().After(deadline) {
+			return ""
+		}
+		time.Sleep(RestartStep)
 	}
-	return ""
+}
+
+// RestartWait is how long a hook waits for a guestd that is not
+// listening (a restart), and RestartStep how often it tries.
+const (
+	RestartWait = 2 * time.Second
+	RestartStep = 200 * time.Millisecond
+)
+
+// guestdDown reports whether a post failed because nothing listens on the
+// hook socket: it is missing, or refuses.
+func guestdDown(err error) bool {
+	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // agentDefault reads the variable the agent wrappers export.

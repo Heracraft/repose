@@ -125,8 +125,6 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 
 **`stopped: your host mac-mini ran out of memory, so repose stopped api to keep the others running`**. Your machines on that host together wanted more memory than it has, so repose stopped the one whose memory grew most, or the one started most recently when none grew, before the host ran out. Its disk is kept; `repose start api` starts it again. Stop a machine you are not using first, or it can happen again ([What fits](/docs/own-hardware#what-fits-on-a-mac)).
 
-**`This Mac still has the appliance an earlier repose installed`**. Repose no longer runs a Linux virtual machine on a Mac, and the one an earlier version installed does not start. `repose host rm --local` removes it, with the machines and snapshots on its disk, which do not move across; then `repose host add` installs repose again.
-
 **`your host mac-mini has not answered for 14m`** (or `repose host ls` says `offline`). The Mac is asleep, shut down, off the network, or hostd stopped (its log is `/Library/Logs/repose/hostd.log`). If it is only offline, bring the Mac back on the network and wait for `repose host ls` to show `online`. If the host is gone for good or you want to replace it, retire the offline host with `repose host rm mac-mini` (it asks once and removes the host even with machines still on it, because their disks were on that host and cannot be recovered), then run `repose rm` on each stranded machine to clear its row without the host. Once the host is retired, your host slot is free for `repose host add` ([Taking it off](/docs/own-hardware#taking-it-off)).
 
 **`mac-mini still has todo-app on it.`** `repose host rm` refuses to remove a host that is still answering while machines remain on it. Run `repose rm` on each listed machine first, then `repose host rm mac-mini`. If you already ran `repose host rm --local` on the Mac first, the host stays on your account until its heartbeat times out (about 90 seconds): wait until `repose host ls` shows `offline`, then run `repose host rm mac-mini` and `repose rm` each stranded machine ([Taking it off](/docs/own-hardware#taking-it-off)).
@@ -178,6 +176,8 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 ## Agents
 
 **`Claude Code is not logged in on todo-app.`** Claude Code's login is never copied from your laptop ([Log in](/docs/agents#log-in)). With `--no-attach` nothing opened and nothing was typed: attach, log in there, then run the prompt again.
+
+**`Antigravity CLI on todo-app stopped at a screen of its first start (sign-in or terms), so your prompt has not run.`** With `--no-attach`, Antigravity CLI and Gemini CLI wait at their first start's sign-in, terms or colour scheme with nobody to answer. Attach with the command the message gives and finish them there.
 
 **An [image you dropped or pasted](/docs/run-and-attach#drop-a-file-or-paste-an-image) didn't attach.**
 

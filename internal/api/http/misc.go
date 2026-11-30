@@ -106,6 +106,10 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) error {
 		if l := store.EventLink(e.LinkURL, e.LinkLabel); l != nil {
 			ev["link"] = l
 		}
+		if e.AgentID != nil {
+			// An agent with no terminal's id (I-1784).
+			ev["agent_id"] = *e.AgentID
+		}
 		out = append(out, ev)
 	}
 	w.Header().Set(eventCountHeader, strconv.Itoa(total))

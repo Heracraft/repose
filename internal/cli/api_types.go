@@ -151,7 +151,7 @@ type Project struct {
 	// answered for about three minutes (DECISIONS I-1652): hung, its
 	// memory full or its kernel stuck. Absent from older apis.
 	NotAnswering *ProjectNotAnswering `json:"not_answering,omitempty"`
-	// Parked is set while a machine on a Mac without the appliance is
+	// Parked is set while a machine on a Mac host is
 	// parked and waits for the Mac's user to log in before it runs again,
 	// with its memory kept (DECISIONS I-1672). Absent from older apis and
 	// on every other host.

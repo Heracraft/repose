@@ -51,7 +51,7 @@ git branch -r | grep repose/worktree- # the workers' branches
 
 ## The rules that came out of doing it
 
-Put them in the conductor's prompt or in the repository's `CLAUDE.md`, where every worker reads them.
+Put them in the conductor's prompt or in the repository's `AGENTS.md`, with `CLAUDE.md` a symlink to it, where every worker reads them.
 
 - **Workers claim before they build and record when they stop.** Keep a STATUS file with one line per task, appended by whoever is working. The next session reads it first.
 - **Merge one branch at a time.** Run the checks after each merge.

@@ -57,7 +57,10 @@ const (
 // agent_prompted is the record that a `repose say` reached the agent's
 // terminal (DECISIONS I-1144): it notifies nobody and its summary is the
 // sender's name, never the message.
-var guestAgentKinds = map[string]bool{"completed": true, "needs_input": true, "error": true, "agent_message": true, "agent_done": true, "agent_prompted": true}
+// agent_not_prompted is a `repose say` that waited for a turn's end and
+// was dropped without going in (DECISIONS I-1764); its summary is the
+// sentence the sender reads.
+var guestAgentKinds = map[string]bool{"completed": true, "needs_input": true, "error": true, "agent_message": true, "agent_done": true, "agent_prompted": true, "agent_not_prompted": true}
 
 // guestWarningKinds are the Warning kinds guestd sends
 // (docs/interfaces/vsock-guestd.md). Any other becomes guestOtherWarning.
@@ -309,8 +312,15 @@ func cleanSignals(in *hostdv1.GuestSignals, now time.Time) *hostdv1.GuestSignals
 		if !agentStates[st] {
 			st = "unknown"
 		}
-		out.Agents = append(out.Agents, &hostdv1.AgentProc{Agent: cleanToken(a.Agent, capAgent), TmuxWindow: cleanLine(a.TmuxWindow, capWindow), State: st,
-			AgentId: cleanAgentID(a.AgentId), Terminal: cleanTerminal(a.Terminal)})
+		p := &hostdv1.AgentProc{Agent: cleanToken(a.Agent, capAgent), TmuxWindow: cleanLine(a.TmuxWindow, capWindow), State: st,
+			AgentId: cleanAgentID(a.AgentId), Terminal: cleanTerminal(a.Terminal)}
+		// An agent with no terminal carries when it started and whether
+		// guestd holds its inbox (I-1784). The start is the guest's
+		// clock, so the host's is its ceiling, as for last_input_unix.
+		if p.TmuxWindow == "" {
+			p.StartedUnix, p.Inbox = min(a.GetStartedUnix(), uint64(now.Unix())), a.GetInbox()
+		}
+		out.Agents = append(out.Agents, p)
 	}
 	return out
 }

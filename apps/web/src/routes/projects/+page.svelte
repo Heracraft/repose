@@ -735,6 +735,7 @@
 			named={page.url.searchParams.get('name') ?? undefined}
 			room={planRoom(billingStore.mode, billingStore.info, projects)}
 			machines={projects ?? []}
+			runtime={me?.new_machine_runtime}
 			hostedAllowed={me?.billing.plan !== 'own'}
 			onstop={(id) => {
 				const p = (projects ?? []).find((x) => x.id === id);

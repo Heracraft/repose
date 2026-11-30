@@ -43,10 +43,10 @@ var hiddenCommands = map[string]string{
 	// Removed in v0.1.45 (I-1082): hidden for one release, it prints
 	// where to go and exits 2, and v0.1.46 deletes it.
 	"repose fork": "removed in v0.1.45; prints where to go",
-	// What design 1's appliance job ran at every boot (I-1376); on a Mac
-	// that still has that job it says what to do, once, in the job's log
-	// (I-1684). Nobody types it.
-	"repose host run": "run by design 1's leftover launchd job; prints what to do",
+	// What design 1's appliance job ran at every login (I-1376); on a lab
+	// Mac that still has that job it says how to remove it, once, in the
+	// job's log (I-1776). Nobody types it.
+	"repose host run": "run by design 1's leftover launchd job; prints how to remove it",
 	// What a git or npm user types for the CLI's settings; each only
 	// says those are config.toml keys (I-622).
 	"repose config set": "answers that the CLI's settings are config.toml keys",

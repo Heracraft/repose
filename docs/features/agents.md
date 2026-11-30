@@ -1,7 +1,7 @@
 # Agents
 
-Five coding agents ship in every guest: Claude Code, opencode, Codex CLI,
-Gemini CLI, and pi. The platform wraps each so it reports to the notification
+Six coding agents ship in every guest: Claude Code, opencode, Codex CLI,
+Gemini CLI, Antigravity CLI (on the Ubuntu base, I-1762), and pi. The platform wraps each so it reports to the notification
 system and lands in the right tmux window; otherwise they are the upstream
 binaries, unmodified.
 
@@ -60,8 +60,15 @@ agents     claude (no terminal) working
 ```
 
 It counts for the stop question and the rest rule as a window's agent
-does, and its process is OOM-protected. `repose say` and `attach -w`
-refuse it with a sentence that says where it runs. The model and its
+does, and its process is OOM-protected. `attach -w` refuses it with a
+sentence that says where it runs. `repose say` posts to it through Claude
+Code's own per-session inbox when it is a Claude Code whose hooks gave the
+socket, named by its `agent_id` or by `claude`, and refuses any other with
+that sentence (DECISIONS I-1766); the machines set `crossSessionInbound:
+"accept"` where the user's settings say nothing, so the message is not
+held. On the dashboard two such agents of one name read with when each
+process started, `claude (started 09:12)`, and one whose machine holds no
+inbox for it is not offered in **To** (DECISIONS I-1784). The model and its
 later stages are in `docs/proposals/2026-11-26-agent-model.md`.
 
 ## The five agents
@@ -72,6 +79,7 @@ later stages are in `docs/proposals/2026-11-26-agent-model.md`.
 | opencode | `opencode` | `opencode` | plugin `~/.config/opencode/plugins/repose.js` (version 2, the machine's, and version 1 for a reader who kept one: I-481, I-1050) sends prompt (V2 `session.execution.started`; V1 `chat.message`, I-690), finished (V2 `session.execution.succeeded`; V1 `session.idle`), needs input (`permission.asked`), error (V2 `session.execution.failed`; V1 `session.error`) | `~/.local/share/opencode/auth.json` synced from the laptop; version 2 keeps its own logins in `~/.local/share/opencode/opencode.db`, so whether a copied `auth.json` still reaches it is the live check on I-1050 |
 | Codex CLI | `codex` | `codex` | `notify = ["repose-hook"]` in `~/.codex/config.toml`: finished; a `UserPromptSubmit` hook in `/etc/codex/config.toml` (I-690): prompt | `~/.codex/auth.json` synced from the laptop |
 | Gemini CLI | `gemini` | `gemini` | `BeforeAgent` and `AfterAgent` hooks in the platform extension's `hooks/hooks.json` (I-690): prompt, finished; the tmux pane-idle heuristic until the first hook, or herdr's own detection on a herdr project (I-504) | `GEMINI_API_KEY` named secret, or log in on the machine |
+| Antigravity CLI | `agy` | `agy` | `PreInvocation` (the first of a turn) and `Stop` (with `fullyIdle`) hooks in the platform plugin's `hooks.json` (I-1762): prompt, finished; the tmux pane-idle heuristic until the first hook | sign in by running `agy` on the machine |
 | pi | `pi` | `pi` | the platform pi extension's `input` and `agent_end` handlers (I-690): prompt, finished; the tmux pane-idle heuristic until the first hook, or herdr's own detection on a herdr project (I-504) | provider API key as a named secret |
 
 `repose-agent-setup` (`nix/overlay/agents/agent-setup.nix`) writes these
@@ -140,6 +148,10 @@ snapshot restores it; `dev` is not root, which bypass mode requires.
   "danger-full-access"`, `check_for_update_on_startup = false` (I-546). A
   key in `~/.codex/config.toml` wins; the user docs say to set both of the
   first two to opt out.
+- Antigravity CLI starts at `"toolPermission": "always-proceed"`, written
+  into `~/.gemini/antigravity-cli/settings.json` only when the file has no
+  `toolPermission` (I-1762). Without it agy asks before every command, and
+  `agy -p` denies one it cannot ask about.
 - opencode, Gemini CLI and pi keep their own defaults.
 
 ## The machine guide (DECISIONS I-243)
@@ -161,6 +173,14 @@ a file the user owns:
 | opencode | `/etc/opencode/opencode.json` `instructions` | managed config dir; `instructions` arrays are unioned with the user's |
 | Gemini CLI | `~/.gemini/extensions/repose-machine-guide` → `/etc/repose/gemini-extension` | extension context file, linked by the wrapper; no system-level context exists and `@` imports outside the workspace are refused |
 | pi | `~/.pi/agent/extensions/repose-machine-guide.js` → `/etc/repose/pi-extension.js` | extension adding a system prompt section, linked by the wrapper |
+
+On the Ubuntu base the source is `images/guest/agent-guide.md`, rendered
+by `images/guest/scripts/configure.sh` to `/etc/repose/AGENTS.md`, and each
+place above is a link to that file or reads it; Codex's string is rendered
+from it (I-1758). Antigravity CLI (`agy`) reads neither a Gemini CLI
+extension nor a system file; it gets the guide as
+an always-on rule of the plugin `/etc/repose/antigravity-plugin`, linked at
+`~/.gemini/config/plugins/repose` (I-1760).
 
 The user's `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` are never edited, and
 the carried `~/.claude/CLAUDE.md` (I-196) stays the user's. A new guest
@@ -377,9 +397,12 @@ activity). A frozen machine is offline in the app and nothing from the app
 wakes it; the wake list stays I-822's. A session the phone drives runs the
 hooks, so its turns report `working` and hold the machine awake as a
 laptop prompt does. The `remote-control` window counts as a `claude` agent
-by its foreground program (I-421), which is also how those turns are
-reported: every session the server spawns inherits the server's
-`TMUX_PANE`, so they all report under that one window.
+by its foreground program (I-421). Every session the server spawns
+inherits the server's `TMUX_PANE`; a hook whose nearest `claude` is not
+the window's own agent process is that session's, so guestd keeps it in
+the agent registry under its own process, with its own state, and the
+window keeps the server's (I-1772). Before I-1772 they all reported under
+that one window.
 
 **Security.** With it on, a signed-in claude.ai session is a second way to
 run commands on the machine as `dev`, in the machine's permission mode,
@@ -423,6 +446,10 @@ window's contents: nothing here reads the window.
   message waits per window and a second replaces it. A delivery is an
   `agent_prompted` event that notifies nobody and carries the sender and
   the window, never the text. `notifications.md` has the whole rule.
+  The screen is read first, and a window that shows a dialog the Enter
+  would answer (Claude Code's folder trust, whose default quits it) is
+  refused in one sentence and typed nothing (I-1764). A Claude Code with
+  no terminal gets it at once through its inbox (I-1766).
 - On the dashboard (DECISIONS I-1604, amending I-1220) the same message
   is written under **Messages** on a project's Overview: one thread of
   the owner's messages (`GET /projects/:id/says`, newest 30) and the
@@ -475,6 +502,7 @@ I-553, I-554):
 | Codex | `~/.codex/config.toml` `[mcp_servers.NAME]`, by `repose-mcp sync codex` (I-555); on a base without `repose-mcp`, appended by `repose-agent-setup` when the parsed file lacks NAME; a file that is a symlink (home-manager) is left alone | `enabled = false` in that table | wins; repose never touches a table it did not write |
 | opencode | `~/.config/opencode/opencode.json` `mcp.servers.NAME`, `{type: "local", command: [...]}`, by `repose-mcp sync opencode` (I-1050: opencode 2 puts `/etc/opencode` above the user's file, so a platform layer there would take the switch away; version 1 read `mcp.NAME` beneath it) | `"disabled": true` on that entry; the entry is then the user's and stays as written | wins; repose never touches an entry it did not write |
 | Gemini CLI | `/etc/gemini-cli/system-defaults.json` `mcpServers`, a copied root 0644 file | `{"mcp":{"excluded":["playwright"]}}` in `~/.gemini/settings.json` | replaces ours whole |
+| Antigravity CLI | `mcp_config.json` of the plugin `/etc/repose/antigravity-plugin` (I-1760); the registry's servers in the plugin `~/.gemini/config/plugins/repose-mcp`, by `repose-mcp sync agy` (I-1762) | `agy plugin disable repose`, which also stops its guide and hooks | both run: ours is named `repose_<server>` |
 | pi | `pi.registerMcpServer` in `/etc/repose/pi-extension.js` (pi 0.99 and later) | `{"mcpServers":{"playwright":{"command":"playwright-mcp","enabled":false}}}` in `~/.pi/agent/mcp.json` | wins |
 
 Gemini CLI declares an MCP tool to the model only where it could ask
@@ -504,6 +532,19 @@ repo. Servers bound to the laptop (Apple Notes, Xcode, iMessage, desktop
 automation, filesystem servers pointed at laptop paths) stay there; the
 carry names them once, and `repose mcp forward` (below) runs one on the
 laptop for the machine's agents while the laptop is open.
+
+On the Ubuntu base the same layers carry a third platform server,
+`repose-agents` (`repose-mcp relay`), the agent relay (DECISIONS I-1786,
+`docs/proposals/2026-11-30-agent-relay.md`): `agents_list`, `agent_send`
+and `agent_wait`, served by guestd behind the hook socket. A send is a
+`repose say` whose sender is the calling agent, named by guestd from the
+caller's process tree, never from what it says; the answer and the
+target's turn end come back to the sender's `agent_wait`, or are typed
+into the idle sender as one message from `the agent relay`. Limits: a
+chain of 6 `agent_send`s (a woken turn end is not one), 30 messages an
+hour between two agents, 30 a minute from one; trigger runs receive
+only; a Codex daemon or opencode service shared by two windows cannot
+send.
 
 ### One list per machine, rendered per agent (DECISIONS I-555)
 

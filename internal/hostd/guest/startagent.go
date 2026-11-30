@@ -12,9 +12,9 @@ import (
 	"github.com/heracraft/repose/internal/hostd/vsockclient"
 )
 
-// StartAgentAgents are the agents a StartAgent may open: the five every
+// StartAgentAgents are the agents a StartAgent may open: the six every
 // guest ships (docs/features/agents.md), as the CLI's agentNames.
-var StartAgentAgents = []string{"claude", "opencode", "codex", "gemini", "pi"}
+var StartAgentAgents = []string{"claude", "opencode", "codex", "gemini", "agy", "pi"}
 
 // CodeNoTerminal is a StartAgent the machine has no tmux session for: a
 // herdr machine, or a session that did not come up (DECISIONS I-1702).
@@ -31,7 +31,13 @@ var startAgentSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 const (
 	startAgentExitNoSession = 3
 	startAgentExitHerdr     = 4
+	startAgentExitMissing   = 5
 )
+
+// newAgents are agents a machine on an earlier base does not have, so
+// the script looks for the command before it opens a window that would
+// only say "command not found" (agy, DECISIONS I-1762).
+var newAgents = map[string]bool{"agy": true}
 
 // startAgentScript is the shell a StartAgent runs as dev (DECISIONS
 // I-1702): it waits for the project's tmux session, turns on Remote
@@ -72,6 +78,9 @@ login_path=$(repose-login-path 2>/dev/null || true)
 [ -z "$login_path" ] || PATH=$login_path
 export PATH
 `)
+	if newAgents[agent] {
+		fmt.Fprintf(&b, "command -v \"$agent\" >/dev/null 2>&1 || exit %d\n", startAgentExitMissing)
+	}
 	b.WriteString(agentwindow.NewWindow(agentwindow.Quote(slug), agentwindow.Quote(agent), `"$repose_co"`, agent, "", ""))
 	b.WriteString(" || exit 1\necho started\n")
 	return b.String()
@@ -80,7 +89,8 @@ export PATH
 // startAgent opens an agent's window in a running guest (DECISIONS
 // I-1702). It is one of hostd's own Execs, as dev: nothing a tenant
 // typed is in it (the agent is one of five names, the slug the api's),
-// and neither the script nor its output is logged.
+// and neither the script nor its output is logged. A newAgents agent the
+// machine's base does not have is refused before a window opens.
 func (m *Manager) startAgent(ctx context.Context, c *hostdv1.StartAgent) (*hostdv1.StartAgentResult, *Error) {
 	if !slices.Contains(StartAgentAgents, c.Agent) {
 		return nil, errf(CodeInvalidArgument, "agent must be one of %s", strings.Join(StartAgentAgents, ", "))
@@ -115,6 +125,8 @@ func (m *Manager) startAgent(ctx context.Context, c *hostdv1.StartAgent) (*hostd
 		return nil, errf(CodeNoTerminal, "this machine's terminals are herdr's, which an agent is not started in from here")
 	case startAgentExitNoSession:
 		return nil, errf(CodeNoTerminal, "the machine's tmux session did not start within 60 seconds")
+	case startAgentExitMissing:
+		return nil, errf(CodeInvalidArgument, "%s is not on this machine yet; it comes with the next base update", c.Agent)
 	default:
 		return nil, errf(CodeInternal, "the agent's window did not open (exit %d)", r.GetExitCode())
 	}

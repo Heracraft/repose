@@ -712,7 +712,7 @@ test('agents at a terminal prompt wait on you on /questions, in the count and th
 	await expect(row).toContainText('claude-2 on prompt-app');
 	await expect(row.getByRole('link', { name: 'Answer in Messages' })).toHaveAttribute(
 		'href',
-		`/projects/${p.id}#messages`
+		`/projects/${p.id}?to=claude-2#messages`
 	);
 	await expect(
 		page.getByRole('link', { name: `Questions, ${before + 1} waiting` }).first()
@@ -725,4 +725,58 @@ test('agents at a terminal prompt wait on you on /questions, in the count and th
 	await expect(page).toHaveTitle(
 		before > 0 ? new RegExp(`^\\(${before}\\) Questions`) : /^Questions/
 	);
+});
+
+// Review F4 (ENG-259, I-1766, I-1784): an agent at a prompt outside any
+// terminal is answered in Messages only when a message can reach it (a
+// Claude Code with an inbox), and the link opens the box on that agent;
+// one a message cannot reach says where to answer instead.
+test('an agent outside any terminal at a prompt is answered where a message reaches it', async ({
+	page
+}) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'prompt-desk',
+		remote_url: 'github.com/heracraft/prompt-desk'
+	});
+	await setAgents(p.id, [
+		// A window's agent first, so the box would pick it unless told; a
+		// window named claude at a prompt too, which once shared the
+		// windowless claude's row key and failed the page.
+		{ agent: 'codex', window: 'codex', state: 'idle' },
+		{ agent: 'claude', window: 'claude', state: 'needs_input' },
+		{
+			agent: 'claude',
+			window: '',
+			agent_id: 'a5d1e2f3a4b5c6d7e',
+			inbox: true,
+			state: 'needs_input',
+			started_at: '2026-11-30T08:00:00Z'
+		},
+		{
+			agent: 'gemini',
+			window: '',
+			agent_id: 'a6e2f3a4b5c6d7e8f',
+			state: 'needs_input',
+			started_at: '2026-11-30T08:01:00Z'
+		}
+	]);
+	await page.goto('/questions');
+	const section = page.getByTestId('questions').getByTestId('at-prompt');
+	const desk = section
+		.getByRole('listitem')
+		.filter({ hasText: 'claude (no terminal) on prompt-desk' });
+	await expect(desk.getByRole('link', { name: 'Answer in Messages' })).toHaveAttribute(
+		'href',
+		`/projects/${p.id}?to=a5d1e2f3a4b5c6d7e#messages`
+	);
+	const gem = section
+		.getByRole('listitem')
+		.filter({ hasText: 'gemini (no terminal) on prompt-desk' });
+	await expect(gem.getByRole('link')).toHaveCount(0);
+	await expect(gem).toContainText('Answer it where it runs.');
+
+	await desk.getByRole('link', { name: 'Answer in Messages' }).click();
+	await expect(page).toHaveURL(new RegExp(`/projects/${p.id}\\?to=a5d1e2f3a4b5c6d7e#messages$`));
+	await expect(page.locator('#convo-to')).toHaveValue('a5d1e2f3a4b5c6d7e');
+	await setAgents(p.id, []);
 });

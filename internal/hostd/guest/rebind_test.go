@@ -54,3 +54,16 @@ func TestRestoreRebindsTheLoginFile(t *testing.T) {
 		t.Fatalf("rebinds after the wake from a rest save: %d", n)
 	}
 }
+
+// TestRebindPrefersTheSwapBeneath (I-1780): hostd's rebind runs the base's
+// repose-auth-rebind, which swaps a fresh bind in beneath the old one, and
+// keeps the unmount-then-bind only for a base without it or a login path
+// that no longer resolves (exit 3).
+func TestRebindPrefersTheSwapBeneath(t *testing.T) {
+	s := rebindAuthScript
+	swap := strings.Index(s, `"$r"; rc=$?; [ "$rc" -eq 3 ] || exit "$rc"`)
+	old := strings.Index(s, "umount -l")
+	if !strings.HasPrefix(s, "r=/usr/local/libexec/repose/repose-auth-rebind;") || swap < 0 || old < swap {
+		t.Fatalf("rebind script = %s", s)
+	}
+}

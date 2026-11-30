@@ -212,6 +212,22 @@ func (f *Fake) SetAgents(projectID string, agents []AgentSignal) {
 			p.Signals = &Signals{GuestdOK: true}
 		}
 		p.Signals.Agents = agents
+		f.fillInbox(p.Signals)
+	}
+}
+
+// fillInbox sets Inbox on each windowless agent that has none, as the
+// api serves it (I-1784): a Claude Code's inbox is held unless
+// SetSayNoInbox names it; any other windowless agent has none. Called
+// under f.mu.
+func (f *Fake) fillInbox(s *Signals) {
+	for i := range s.Agents {
+		a := &s.Agents[i]
+		if a.Window != "" || a.AgentID == "" || a.Inbox != nil {
+			continue
+		}
+		v := a.Agent == "claude" && !f.sayNoInbox[a.AgentID]
+		a.Inbox = &v
 	}
 }
 

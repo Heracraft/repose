@@ -92,7 +92,12 @@ message Trigger {
 }
 // SetTriggers carries the project's whole set, as WriteSecrets carries the
 // whole named set (DECISIONS I-1248). An empty list removes every trigger.
-message SetTriggers { repeated Trigger triggers = 1; }
+message SetTriggers {
+  repeated Trigger triggers = 1;
+  // The agent relay's switch (DECISIONS I-1786); guestd keeps it in
+  // project.json. Absent leaves it as it is.
+  optional bool agent_relay = 2;
+}
 // WriteTriggerPrompt writes one trigger's prompt into the machine as dev
 // (DECISIONS I-1266). The dashboard has no SSH, so a prompt typed in the
 // browser reaches the machine this way; the api holds the text for the
@@ -260,6 +265,9 @@ message Question {
   // The `--link URL --label TEXT` of the ask (DECISIONS I-931).
   string link_url = 10;
   string link_label = 11;
+  // The asking agent's id, as AgentProc.agent_id (DECISIONS I-1768); empty
+  // for an ask from no agent process and from older guests.
+  string agent_id = 12;
 }
 
 // TriggerRun is a run's state as the runner changes it (DECISIONS

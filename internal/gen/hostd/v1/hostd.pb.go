@@ -3205,9 +3205,13 @@ func (x *Trigger) GetEnabled() bool {
 // the whole named set (DECISIONS I-1248). An empty list removes every
 // trigger. hostd keeps none of it: the api re-sends it on every start.
 type SetTriggers struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	GuestId       string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
-	Triggers      []*Trigger             `protobuf:"bytes,2,rep,name=triggers,proto3" json:"triggers,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	GuestId  string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
+	Triggers []*Trigger             `protobuf:"bytes,2,rep,name=triggers,proto3" json:"triggers,omitempty"`
+	// The agent relay's machine switch (DECISIONS I-1786), which rides
+	// with the trigger set: both are project state the api pushes at every
+	// start and on change. Absent leaves the machine's switch as it is.
+	AgentRelay    *bool `protobuf:"varint,3,opt,name=agent_relay,json=agentRelay,proto3,oneof" json:"agent_relay,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3254,6 +3258,13 @@ func (x *SetTriggers) GetTriggers() []*Trigger {
 		return x.Triggers
 	}
 	return nil
+}
+
+func (x *SetTriggers) GetAgentRelay() bool {
+	if x != nil && x.AgentRelay != nil {
+		return *x.AgentRelay
+	}
+	return false
 }
 
 // WriteTriggerPrompt writes one trigger's prompt into the machine as dev
@@ -5439,6 +5450,11 @@ func (x *BuildLog) GetLine() string {
 // derives "tmux:<tmux_window>". tmux_window is the tmux window name or
 // herdr agent key, empty for an agent with no terminal. terminal is
 // "tmux:<window>", "herdr:<key>" or empty.
+// started_unix and inbox are set for an agent with no terminal only
+// (DECISIONS I-1784): when its process started, in Unix seconds from the
+// guest's clock, so two of the same agent can be told apart by a person;
+// and whether guestd holds its Claude Code inbox socket, so a message can
+// be posted to it (I-1766). An older guestd sends neither.
 type AgentProc struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Agent         string                 `protobuf:"bytes,1,opt,name=agent,proto3" json:"agent,omitempty"`
@@ -5446,6 +5462,8 @@ type AgentProc struct {
 	State         string                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
 	AgentId       string                 `protobuf:"bytes,4,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	Terminal      string                 `protobuf:"bytes,5,opt,name=terminal,proto3" json:"terminal,omitempty"`
+	StartedUnix   uint64                 `protobuf:"varint,6,opt,name=started_unix,json=startedUnix,proto3" json:"started_unix,omitempty"`
+	Inbox         bool                   `protobuf:"varint,7,opt,name=inbox,proto3" json:"inbox,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5513,6 +5531,20 @@ func (x *AgentProc) GetTerminal() string {
 		return x.Terminal
 	}
 	return ""
+}
+
+func (x *AgentProc) GetStartedUnix() uint64 {
+	if x != nil {
+		return x.StartedUnix
+	}
+	return 0
+}
+
+func (x *AgentProc) GetInbox() bool {
+	if x != nil {
+		return x.Inbox
+	}
+	return false
 }
 
 type ProcSample struct {
@@ -6256,8 +6288,11 @@ type AgentQuestion struct {
 	// a question that takes a written answer.
 	Secret string `protobuf:"bytes,10,opt,name=secret,proto3" json:"secret,omitempty"`
 	// The `--link URL --label TEXT` of the ask (DECISIONS I-931).
-	LinkUrl       string `protobuf:"bytes,11,opt,name=link_url,json=linkUrl,proto3" json:"link_url,omitempty"`
-	LinkLabel     string `protobuf:"bytes,12,opt,name=link_label,json=linkLabel,proto3" json:"link_label,omitempty"`
+	LinkUrl   string `protobuf:"bytes,11,opt,name=link_url,json=linkUrl,proto3" json:"link_url,omitempty"`
+	LinkLabel string `protobuf:"bytes,12,opt,name=link_label,json=linkLabel,proto3" json:"link_label,omitempty"`
+	// The asking agent, as AgentProc.agent_id (DECISIONS I-1768); empty for
+	// an ask from no agent process and from older guests.
+	AgentId       string `protobuf:"bytes,13,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6372,6 +6407,13 @@ func (x *AgentQuestion) GetLinkUrl() string {
 func (x *AgentQuestion) GetLinkLabel() string {
 	if x != nil {
 		return x.LinkLabel
+	}
+	return ""
+}
+
+func (x *AgentQuestion) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
 	}
 	return ""
 }
@@ -7378,10 +7420,13 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x04gate\x18\t \x01(\tR\x04gate\x12\x16\n" +
 	"\x06dedupe\x18\n" +
 	" \x01(\tR\x06dedupe\x12\x18\n" +
-	"\aenabled\x18\v \x01(\bR\aenabled\"^\n" +
+	"\aenabled\x18\v \x01(\bR\aenabled\"\x94\x01\n" +
 	"\vSetTriggers\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x124\n" +
-	"\btriggers\x18\x02 \x03(\v2\x18.repose.hostd.v1.TriggerR\btriggers\"\x98\x01\n" +
+	"\btriggers\x18\x02 \x03(\v2\x18.repose.hostd.v1.TriggerR\btriggers\x12$\n" +
+	"\vagent_relay\x18\x03 \x01(\bH\x00R\n" +
+	"agentRelay\x88\x01\x01B\x0e\n" +
+	"\f_agent_relay\"\x98\x01\n" +
 	"\x12WriteTriggerPrompt\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x18\n" +
 	"\atrigger\x18\x02 \x01(\tR\atrigger\x12\x18\n" +
@@ -7559,14 +7604,16 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x12\n" +
-	"\x04line\x18\x03 \x01(\tR\x04line\"\x8f\x01\n" +
+	"\x04line\x18\x03 \x01(\tR\x04line\"\xc8\x01\n" +
 	"\tAgentProc\x12\x14\n" +
 	"\x05agent\x18\x01 \x01(\tR\x05agent\x12\x1f\n" +
 	"\vtmux_window\x18\x02 \x01(\tR\n" +
 	"tmuxWindow\x12\x14\n" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12\x19\n" +
 	"\bagent_id\x18\x04 \x01(\tR\aagentId\x12\x1a\n" +
-	"\bterminal\x18\x05 \x01(\tR\bterminal\"_\n" +
+	"\bterminal\x18\x05 \x01(\tR\bterminal\x12!\n" +
+	"\fstarted_unix\x18\x06 \x01(\x04R\vstartedUnix\x12\x14\n" +
+	"\x05inbox\x18\a \x01(\bR\x05inbox\"_\n" +
 	"\n" +
 	"ProcSample\x12\x12\n" +
 	"\x04comm\x18\x01 \x01(\tR\x04comm\x12 \n" +
@@ -7633,7 +7680,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\blink_url\x18\x06 \x01(\tR\alinkUrl\x12\x1d\n" +
 	"\n" +
 	"link_label\x18\a \x01(\tR\tlinkLabel\x12\x19\n" +
-	"\bagent_id\x18\b \x01(\tR\aagentId\"\xcd\x02\n" +
+	"\bagent_id\x18\b \x01(\tR\aagentId\"\xe8\x02\n" +
 	"\rAgentQuestion\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x1f\n" +
 	"\vquestion_id\x18\x02 \x01(\tR\n" +
@@ -7650,7 +7697,8 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	" \x01(\tR\x06secret\x12\x19\n" +
 	"\blink_url\x18\v \x01(\tR\alinkUrl\x12\x1d\n" +
 	"\n" +
-	"link_label\x18\f \x01(\tR\tlinkLabel\"k\n" +
+	"link_label\x18\f \x01(\tR\tlinkLabel\x12\x19\n" +
+	"\bagent_id\x18\r \x01(\tR\aagentId\"k\n" +
 	"\fGuestResting\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x18\n" +
 	"\aresting\x18\x02 \x01(\bR\aresting\x12\x0e\n" +
@@ -7931,6 +7979,7 @@ func file_repose_hostd_v1_hostd_proto_init() {
 		(*HostMessage_Event)(nil),
 		(*HostMessage_Log)(nil),
 	}
+	file_repose_hostd_v1_hostd_proto_msgTypes[36].OneofWrappers = []any{}
 	file_repose_hostd_v1_hostd_proto_msgTypes[39].OneofWrappers = []any{
 		(*Command_CreateGuest)(nil),
 		(*Command_StartGuest)(nil),

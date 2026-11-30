@@ -308,6 +308,12 @@ func (s *Server) setTriggers(m *guestdv1.SetTriggers) {
 		})
 	}
 	s.triggers.SetTriggers(set)
+	if m.AgentRelay != nil {
+		// The relay's switch rides with the set (I-1786).
+		if err := s.project.SetRelay(m.GetAgentRelay()); err != nil {
+			s.log.Warn("agent relay switch not written", "event", "agent_relay_set", "error_code", sysdep.CodeOf(err))
+		}
+	}
 }
 
 // writeTriggerPrompt writes a trigger's prompt into the machine as dev

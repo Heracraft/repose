@@ -31,7 +31,7 @@
 	import { sentence, waitingForHostText } from '$lib/components/project/host';
 	import { withoutBillingURL } from '$lib/refusal';
 	import { repoName, wordName } from '$lib/machineName';
-	import { AGENTS, agentName } from '$lib/agents';
+	import { agentsFor, agentName } from '$lib/agents';
 	import { defaultClass, fits, freeGB, type PlanRoom } from '$lib/planRoom';
 	import type { OwnedHost, Placement, Project } from '$lib/api/types';
 	import { capacityRefusalText } from '$lib/components/project/host';
@@ -43,6 +43,7 @@
 		named,
 		room,
 		machines = [],
+		runtime,
 		hostedAllowed = true,
 		onstop,
 		onsaved,
@@ -58,6 +59,8 @@
 		/** The account's machines, so a full host of its own names the ones
 		 * running there, with a Stop each (I-1654). */
 		machines?: Pick<Project, 'id' | 'name' | 'state' | 'host_id' | 'agent_default'>[];
+		/** What a new machine runs (GET /me): agy is offered on erofs only (I-1762). */
+		runtime?: string;
 		/** Whether the plan runs machines on repose's servers (the api's
 		 * hosted_allowed): false on the Own hardware plan, where they are
 		 * never offered, as the CLI offers them only when the api says so. */
@@ -109,6 +112,8 @@
 	let options = $state(false);
 	let saving = $state(false);
 	let error = $state<string | undefined>(undefined);
+	/** The refusal is about the agent, not the name: the Name field is not marked. */
+	let agentRefused = $state(false);
 	let billingRefusal = $state(false);
 	/** The refusal leaves nothing to do but tell us (no_runtime_host
 	 * with no other place to try): the feedback board, as the CLI says. */
@@ -125,7 +130,10 @@
 	 * none. */
 	let knownAgent = $derived(machines.find((m) => m.agent_default)?.agent_default);
 	let agentChosen = $state<string | undefined>(undefined);
-	let agent = $derived(agentChosen ?? knownAgent ?? 'claude');
+	let agents = $derived(agentsFor(runtime));
+	let agent = $derived(
+		agentChosen ?? (agents.some((a) => a.id === knownAgent) ? knownAgent : undefined) ?? 'claude'
+	);
 	let remoteControl = $state(false);
 	let nameField = $state<HTMLInputElement | undefined>();
 
@@ -191,7 +199,7 @@
 	let hostFull = $derived.by(() => {
 		const h = target;
 		if (!h || h.state !== 'ready') return '';
-		// A Mac without the appliance starts a machine against the room its
+		// A Mac host starts a machine against the room its
 		// running machines leave, down to 2 GB (I-1666, review-dash-2 P3 8).
 		if (h.room_bytes !== undefined && h.room_bytes < 2 * 1024 * 1024 * 1024)
 			return `${h.name}'s running machines hold the memory it gives its machines.`;
@@ -305,6 +313,7 @@
 			return;
 		}
 		error = undefined;
+		agentRefused = false;
 		billingRefusal = false;
 		feedbackRefusal = false;
 		offerHosted = false;
@@ -345,6 +354,7 @@
 			}
 			if (err instanceof ApiError && err.code !== 'internal') {
 				billingRefusal = err.code === 'payment_required';
+				agentRefused = err.detail?.reason === 'agent_not_on_base';
 				const text =
 					err.code === 'capacity' && err.detail?.reason === 'no_runtime_host'
 						? capacityRefusalText(err)
@@ -404,7 +414,7 @@
 
 {#snippet agentSelect()}
 	<select id="nm-agent" class="hk-select" bind:value={() => agent, (v) => (agentChosen = v)}>
-		{#each AGENTS as a (a.id)}
+		{#each agents as a (a.id)}
 			<option value={a.id}>{a.name}</option>
 		{/each}
 		<option value="">No agent</option>
@@ -422,7 +432,7 @@
 				class="hk-input nmname"
 				autocomplete="off"
 				spellcheck="false"
-				aria-invalid={error ? 'true' : undefined}
+				aria-invalid={error && !agentRefused ? 'true' : undefined}
 				aria-describedby={error ? 'nm-error' : 'nm-summary'}
 				bind:this={nameField}
 				bind:value={name}

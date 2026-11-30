@@ -1,0 +1,50 @@
+repose-mcp: another repose-mcp sync held ~/.repose/mcp/.lock; MCP servers not updated
+
+ ▝▜▄      ▗█▀▀▜▙▝█▛▀▀▌▜██▖▟██▘▜█▘▜██▖▝█▛▝█▛
+   ▝▜▄    █▌     █▙▟  ▐█▝█▛▐█ ▐█ ▐█▝█▖█▌ █▌
+  ▗▟▀     ▜▙ ▝█▛ █▌▝ ▖▐█   ▐█ ▐█ ▐█ ▝██▌ █▌
+ ▝▀        ▀▀▀▀▘▝▀▀▀▀▘▀▀▘  ▀▀▘▀▀▘▀▀▘ ▝▀▀▝▀▀
+
+ Gemini CLI v0.70.0
+
+
+
+Tips for getting started:
+1. /help for more information
+2. Ask coding questions, edit code or run commands
+3. Be specific for the best results
+
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│                                                                                                                                                                                                      │
+│ ? Get started                                                                                                                                                                                        │
+│                                                                                                                                                                                                      │
+│   How would you like to authenticate for this project?                                                                                                                                               │
+│                                                                                                                                                                                                      │
+│     1. Sign in with Google                                                                                                                                                                           │
+│   ● 2. Use Gemini API Key                                                                                                                                                                            │
+│     3. Vertex AI                                                                                                                                                                                     │
+│                                                                                                                                                                                                      │
+│   Existing API key detected (GEMINI_API_KEY). Select "Gemini API Key" option to use it.                                                                                                              │
+│                                                                                                                                                                                                      │
+│   (Use Enter to select)                                                                                                                                                                              │
+│                                                                                                                                                                                                      │
+│   Terms of Services and Privacy Notice for Gemini CLI                                                                                                                                                │
+│                                                                                                                                                                                                      │
+│   https://geminicli.com/docs/resources/tos-privacy/                                                                                                                                                  │
+│                                                                                                                                                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

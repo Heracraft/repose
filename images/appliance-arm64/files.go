@@ -1,7 +1,7 @@
-// Package appliance holds the host files of the Mac appliance and the x86
-// installer (host/), which build.sh copies into the image and embed.sh
-// into the installer, and the tests of the host scripts with logic worth
-// one. HostFiles is the part hostd installs itself on a host that was set
+// Package appliance holds the host files of the x86 installer (host/),
+// which embed.sh copies into the installer, and the tests of the host
+// scripts with logic worth one. The name is design 1's Mac appliance,
+// which shared these files and is gone (DECISIONS I-1776). HostFiles is the part hostd installs itself on a host that was set
 // up before the file existed (DECISIONS I-1638).
 package appliance
 

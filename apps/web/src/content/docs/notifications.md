@@ -79,7 +79,7 @@ A notification goes to every channel you have on.
 
 A question always goes out at once, wherever you are: the agent is stopped until you answer. An agent's report (**is done**, a message, an error) waits 2 minutes while you're at the machine, then goes anyway.
 
-Being at the machine means somebody typed in the machine's tmux in the last 5 minutes. A session you left open doesn't count: a laptop that stays connected overnight isn't you.
+Being at the machine means somebody typed in the machine's tmux, or sent a prompt in a [Claude Desktop](/docs/ssh-and-editors#claude-desktop) session on it (from the machine's next [base update](/docs/machine#base-updates)), in the last 5 minutes. A message you send with `repose say` or from the project page's message box doesn't count. A session you left open doesn't count: a laptop that stays connected overnight isn't you.
 
 ```
 repose notify set --hold off
@@ -95,7 +95,7 @@ Every email comes as HTML with a plain-text version. There are no images and no 
 
 The body is what the agent said at that moment, never your prompt and never your terminal. It does pass through ntfy.sh, Google or your email provider, so run your own ntfy server if that matters.
 
-An agent finishing its turn sends you nothing. The turn lands in `repose events` as `finished`. An agent waiting at a permission prompt sends you nothing; it shows as `needs input` in `repose ls`, `repose questions` and the project's **Messages**, and on the dashboard it is listed under **Waiting on you** on the **Questions** page and counted with the questions beside **Questions** and in the tab's title. A [platform update](/docs/config#revisions-and-base-updates) that reached the machine sends you nothing either; it lands there as `base updated`, and says whether it's running or waits for a stop and start, which a kernel change needs. A machine that has [not answered](/docs/troubleshooting#machine-state) for about three minutes sends you nothing; it lands there as `not answering`, and `repose ls` and the dashboard say so.
+An agent finishing its turn sends you nothing. The turn lands in `repose events` as `finished`. An agent waiting at a permission prompt sends you nothing; it shows as `needs input` in `repose ls`, `repose questions` and the project's **Messages**, and on the dashboard it is listed under **Waiting on you** on the **Questions** page, with a link to answer it in **Messages** where a message can reach it, and counted with the questions beside **Questions** and in the tab's title. A [platform update](/docs/config#revisions-and-base-updates) that reached the machine sends you nothing either; it lands there as `base updated`, and says whether it's running or waits for a stop and start, which a kernel change needs. A machine that has [not answered](/docs/troubleshooting#machine-state) for about three minutes sends you nothing; it lands there as `not answering`, and `repose ls` and the dashboard say so.
 
 A notification carries a way into the dashboard only where the dashboard has something for you to do: a question's answers, a failed payment, a seat that's yours. Everything else says what happened and stops. A `--link` an agent passed is its own button.
 
@@ -151,7 +151,7 @@ A question can be answered in five places:
 
 The value is stored as the project's secret NAME, as [`repose secrets set NAME`](/docs/secrets#store-an-api-key) stores it, and replaces a value the project already had. The agent never sees it in the answer. Its `repose-ask` waits 2 hours unless the agent asks for less, and returns once the machine has the secret; its next command reads `$NAME`.
 
-You can also answer the agent in its own terminal: any prompt you send the agent that asked closes its open questions.
+You can also answer the agent in its own terminal: any prompt you send the agent that asked closes its open questions. The same holds for a session in Claude Desktop, from the machine's next [base update](/docs/machine#base-updates).
 
 The first answer wins. A link or button used after that says the question was already answered, and what the answer was. The dashboard says where an answer came from, such as `Answered yes by email` or `Answered in the terminal`. **Dismiss** on the dashboard ends a question without answering.
 

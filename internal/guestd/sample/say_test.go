@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/heracraft/repose/internal/agentprompt"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
@@ -363,5 +364,199 @@ func TestAWaitingMessageGoesWithItsWindow(t *testing.T) {
 	}
 	if n := len(submitted(run)); n != 0 {
 		t.Fatalf("%d submit scripts after the window closed", n)
+	}
+}
+
+// ENG-232, I-1764, cr-say P1-1: a Claude Code at a dialog an Enter
+// answers reads idle (trust: no hook yet) or needs_input (AskUserQuestion,
+// plan approval, a permission prompt: Notification permission_prompt).
+// The submit script reads the screen first (agentprompt.Guard) and exits
+// with the dialog's code; say refuses in one sentence that names the
+// dialog and the command that reaches it, keeps nothing waiting and
+// records no delivery.
+func TestSayRefusesAnAgentAtItsDialog(t *testing.T) {
+	for _, tc := range []struct {
+		exit  int
+		state string
+		want  string
+	}{
+		{agentprompt.ExitTrustDialog, KindCompleted, "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"},
+		{agentprompt.ExitMCPDialog, KindCompleted, "claude is asking whether to use an MCP server from the checkout's .mcp.json, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"},
+		{agentprompt.ExitQuestionDialog, KindNeedsInput, "claude is asking you a question in its terminal, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"},
+		{agentprompt.ExitSetupScreen, KindCompleted, "claude has not finished starting, so your message was not typed. Finish its setup with `repose attach todo-app -w claude`, then send the message again"},
+	} {
+		w, run, rec, clk := sayFixture(t)
+		w.RecordHook("claude", tc.state, clk.now())
+		run.Match["repose_pp="] = sysdep.RunResult{ExitCode: tc.exit}
+		out, err := w.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", Sender: "heracraft", FromOwner: true})
+		if err == nil {
+			t.Fatalf("exit %d: outcome %+v, want a refusal", tc.exit, out)
+		}
+		if sysdep.CodeOf(err) != CodeAtDialog || err.Error() != tc.want {
+			t.Fatalf("exit %d: refusal %q (%s), want %q (%s)", tc.exit, err.Error(), sysdep.CodeOf(err), tc.want, CodeAtDialog)
+		}
+		scripts := submitted(run)
+		if len(scripts) != 1 {
+			t.Fatalf("%d submit scripts, want 1", len(scripts))
+		}
+		if g, s := strings.Index(scripts[0], "capture-pane"), strings.Index(scripts[0], "send-keys"); g < 0 || s < 0 || g > s {
+			t.Fatalf("the screen is not read before the typing:\n%s", scripts[0])
+		}
+		if _, events, _ := rec.snapshot(); len(events) != 0 {
+			t.Fatalf("events = %v, want no delivery", events)
+		}
+		if n := w.PendingSays(); n != 0 {
+			t.Fatalf("%d messages waiting on a dialog, want none", n)
+		}
+		// A resent command is refused again, not answered "delivered".
+		if _, err := w.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", FromOwner: true}); sysdep.CodeOf(err) != CodeAtDialog {
+			t.Fatalf("resent: %v, want the refusal again", err)
+		}
+	}
+}
+
+// cr-say P2-2: a Claude Code this guestd saw start has sent no
+// SessionStart until it reaches its prompt: before that it shows its
+// trust dialog or its setup screens (theme, login), which an Enter
+// answers. say refuses it without typing; once SessionStart comes, the
+// message goes in.
+func TestSayRefusesAClaudeThatHasNotStarted(t *testing.T) {
+	procs := []fakeProc{{pid: 100, ppid: 1, comm: "bash"}, {pid: 101, ppid: 100, comm: "claude", ticks: 50}}
+	w, run, _, clk, _ := newWatcherFixture(t, procs)
+	ctx := context.Background()
+	w.Refresh(ctx) // the first read of tmux: no window yet
+	run.Match["list-windows"] = tmuxOutput([4]string{"claude", "101", "claude", "0"})
+	clk.advance(Interval)
+	w.Refresh(ctx)
+
+	_, err := w.Say(ctx, SayRequest{ID: "s1", Text: "run the tests", FromOwner: true})
+	want := "claude has not finished starting, so your message was not typed. Finish its setup with `repose attach todo-app -w claude`, then send the message again"
+	if err == nil || err.Error() != want || sysdep.CodeOf(err) != CodeAtDialog {
+		t.Fatalf("before SessionStart: %v, want %q", err, want)
+	}
+	if n := len(submitted(run)); n != 0 {
+		t.Fatalf("%d submit scripts before SessionStart, want none", n)
+	}
+	// cr-say second pass P3-e: a Claude with hooks off never sends one;
+	// past StartGrace the screen decides, and the guard is in the script.
+	clk.advance(StartGrace)
+	if out, err := w.Say(ctx, SayRequest{ID: "s3", Text: "run the tests", FromOwner: true}); err != nil || out.State != SayDelivered || len(submitted(run)) != 1 {
+		t.Fatalf("past the grace with no hook: %+v %v, %d scripts", out, err, len(submitted(run)))
+	}
+	w.RecordHook("claude", "session_start", clk.now())
+	out, err := w.Say(ctx, SayRequest{ID: "s2", Text: "run the tests", FromOwner: true})
+	if err != nil || out.State != SayDelivered || len(submitted(run)) != 2 {
+		t.Fatalf("after SessionStart: %+v %v, %d scripts", out, err, len(submitted(run)))
+	}
+}
+
+// cr-say P2-3: a message that waited for the end of a turn and met a
+// dialog is not dropped in silence: the agent_not_prompted event carries
+// the sentence, which ends the message's row in the api.
+func TestADrainedRefusalEndsTheMessage(t *testing.T) {
+	w, run, rec, clk := sayFixture(t)
+	ctx := context.Background()
+	w.RecordHook("claude", KindPrompt, clk.now())
+	if out, err := w.Say(ctx, SayRequest{ID: "s1", Text: "and squash the fixups", Sender: "heracraft", FromOwner: true}); err != nil || out.State != SayWaiting {
+		t.Fatalf("say: %+v %v", out, err)
+	}
+	run.Match["repose_pp="] = sysdep.RunResult{ExitCode: agentprompt.ExitQuestionDialog}
+	w.RecordHook("claude", KindNeedsInput, clk.now())
+	clk.advance(Interval)
+	w.Refresh(ctx)
+	_, events, _ := rec.snapshot()
+	want := "claude/claude=agent_not_prompted:claude is asking you a question in its terminal, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"
+	if len(events) != 1 || events[0] != want {
+		t.Fatalf("events = %q, want %q", events, want)
+	}
+	if n := w.PendingSays(); n != 0 {
+		t.Fatalf("%d messages still waiting", n)
+	}
+	for _, e := range events {
+		if strings.Contains(e, "squash") {
+			t.Fatalf("the message is in an event: %q", e)
+		}
+	}
+}
+
+// Review pass 1, rv-guest P1-1, P2-2: a fresh Gemini CLI, agy, opencode
+// or pi reads `running` until its first prompt hook, which only a typed
+// prompt brings, so a say that waited for "the end of the turn" waited
+// for ever. An agent window with no hook record at all goes through the
+// guard at once: typed at its prompt, refused at a first-run screen.
+func TestSayReachesAFreshAgentWithNoHookYet(t *testing.T) {
+	procs := []fakeProc{{pid: 100, ppid: 1, comm: "bash"}, {pid: 101, ppid: 100, comm: "pi", ticks: 50}}
+	w, run, rec, _, _ := newWatcherFixture(t, procs)
+	run.Match["list-windows"] = tmuxOutput([4]string{"pi", "101", "pi", "0"})
+	ctx := context.Background()
+	w.Refresh(ctx)
+	out, err := w.Say(ctx, SayRequest{ID: "s1", Text: "run the tests", Sender: "heracraft", FromOwner: true})
+	if err != nil || out.State != SayDelivered || len(submitted(run)) != 1 {
+		t.Fatalf("a fresh pi: %+v %v, %d scripts, want delivered now", out, err, len(submitted(run)))
+	}
+	if _, events, _ := rec.snapshot(); len(events) != 1 || events[0] != "pi/pi=agent_prompted:heracraft" {
+		t.Fatalf("events = %v", events)
+	}
+	// At a first-run screen the guard refuses with the attach sentence.
+	run.Match["repose_pp="] = sysdep.RunResult{ExitCode: agentprompt.ExitSetupScreen}
+	if _, err := w.Say(ctx, SayRequest{ID: "s2", Text: "again", FromOwner: true}); sysdep.CodeOf(err) != CodeAtDialog {
+		t.Fatalf("at a first-run screen: %v, want at_dialog", err)
+	}
+}
+
+// Review pass 1, rv-guest P2-4: a say id answered before a guestd
+// restart is answered from the record after it, not typed a second time.
+func TestARepeatedSayIdSurvivesARestart(t *testing.T) {
+	procs := []fakeProc{{pid: 100, ppid: 1, comm: "bash"}, {pid: 101, ppid: 100, comm: "claude", ticks: 50}}
+	w, run, _, clk, paths := newWatcherFixture(t, procs)
+	run.Match["list-windows"] = tmuxOutput([4]string{"claude", "101", "claude", "0"})
+	w.Refresh(context.Background())
+	if out, err := w.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", FromOwner: true}); err != nil || out.State != SayDelivered {
+		t.Fatalf("say: %+v %v", out, err)
+	}
+	// guestd restarts: a new watcher over the same run directory.
+	w2 := NewWatcher(paths, run, &sysdep.FakeDocker{Up: true}, fixedSlug("todo-app"), &recorder{}, quietLog(), clk.now)
+	w2.Refresh(context.Background())
+	out, err := w2.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", FromOwner: true})
+	if err != nil || out.State != SayDelivered || out.Window != "claude" {
+		t.Fatalf("resent after a restart: %+v %v", out, err)
+	}
+	if n := len(submitted(run)); n != 1 {
+		t.Fatalf("%d submit scripts, want 1: the resend was typed again", n)
+	}
+}
+
+// rv-guest pass 2 P3-5: a resent say id answers the message's current
+// state: one that waited and went in at the turn's end is delivered.
+func TestAResentSayIdAnswersTheCurrentState(t *testing.T) {
+	w, run, _, clk := sayFixture(t)
+	ctx := context.Background()
+	w.RecordHook("claude", KindPrompt, clk.now())
+	if out, _ := w.Say(ctx, SayRequest{ID: "s1", Text: "and squash", FromOwner: true}); out.State != SayWaiting {
+		t.Fatalf("first: %+v", out)
+	}
+	w.RecordHook("claude", KindCompleted, clk.now())
+	clk.advance(Interval)
+	w.Refresh(ctx)
+	out, err := w.Say(ctx, SayRequest{ID: "s1", Text: "and squash", FromOwner: true})
+	if err != nil || out.State != SayDelivered || len(submitted(run)) != 1 {
+		t.Fatalf("resent after it went in: %+v %v, %d scripts", out, err, len(submitted(run)))
+	}
+}
+
+// rv-guest pass 2 P3-6: a window opened since the last refresh is read
+// again before say refuses it as "no agent in window ...".
+func TestSayReadsAWindowOpenedSinceTheLastRefresh(t *testing.T) {
+	procs := []fakeProc{{pid: 100, ppid: 1, comm: "bash"}, {pid: 101, ppid: 100, comm: "opencode", ticks: 50}}
+	w, run, _, _, _ := newWatcherFixture(t, procs)
+	ctx := context.Background()
+	w.Refresh(ctx) // no window yet
+	run.Match["list-windows"] = tmuxOutput([4]string{"opencode", "101", "opencode", "0"})
+	out, err := w.Say(ctx, SayRequest{ID: "s1", Window: "opencode", Text: "hello", FromOwner: true})
+	if err != nil || out.Window != "opencode" {
+		t.Fatalf("a window opened a moment ago: %+v %v", out, err)
+	}
+	if _, err := w.Say(ctx, SayRequest{ID: "s2", Window: "nope", Text: "hello", FromOwner: true}); sysdep.CodeOf(err) != sysdep.CodeNotFound {
+		t.Fatalf("a window that is not there: %v", err)
 	}
 }

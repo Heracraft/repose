@@ -1386,6 +1386,7 @@ func (mon *monitor) handleNotify(n *guestdv1.Notify) {
 			return
 		}
 		aq.LinkUrl, aq.LinkLabel = cleanLink(q.LinkUrl, q.LinkLabel)
+		aq.AgentId = cleanAgentID(q.AgentId)
 		if aq.State == "" {
 			mon.opened.open(aq.QuestionId, m.d.Now())
 		}

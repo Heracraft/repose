@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/heracraft/repose/internal/agentprompt"
 )
 
 // runScript runs a trust script with HOME set to home and CODEX_HOME
@@ -215,5 +218,76 @@ func TestHerdrStartScriptTrustsPerAgent(t *testing.T) {
 		if f, ok := files[a]; ok && (!strings.Contains(c, `cd "$repose_d" `) || strings.Index(c, f) > strings.Index(c, "herdr tab create")) {
 			t.Fatalf("%s: trust not written in the tab's folder before the tab: %s", a, c)
 		}
+	}
+}
+
+// TestAgentWindowCommandLooksForAgyFirst: agy's window ssh trusts the
+// folder, then refuses with typeExitNoAgent on a machine without agy,
+// before tmux opens anything; the message says so plainly (I-1762).
+func TestAgentWindowCommandLooksForAgyFirst(t *testing.T) {
+	c := agentWindowCommand("proj", "", "agy", "~/proj", "agy", "", "", mcpApprovals{})
+	guard := "command -v agy >/dev/null 2>&1 || exit 6\n"
+	if !strings.Contains(c, guard) || strings.Index(c, guard) > strings.Index(c, "tmux new-window") || !strings.Contains(c, "trustedWorkspaces") {
+		t.Fatalf("agy: %s", c)
+	}
+	if c := agentWindowCommand("proj", "", "gemini", "~/proj", "gemini", "", "", mcpApprovals{}); strings.Contains(c, "command -v") {
+		t.Fatalf("gemini is on every base: %s", c)
+	}
+	// One sentence for the base the machine runs, ended once by the
+	// caller (review pass 1).
+	if got := (&agentMissingError{agent: "agy"}).Error(); got != "Antigravity CLI is not on this machine yet; it comes with the machine's next base update" {
+		t.Fatalf("message %q", got)
+	}
+	if got := agentNotOnBase("agy", &Project{Slug: "todo-app", GuestRuntime: "nix"}); got != "Antigravity CLI is only on the Ubuntu base, and todo-app runs the older NixOS base." {
+		t.Fatalf("NixOS %q", got)
+	}
+	if got := agentNotOnBase("agy", &Project{Slug: "todo-app", GuestRuntime: "erofs"}); got != "" {
+		t.Fatalf("Ubuntu %q", got)
+	}
+	if got := agentNotOnBase("gemini", &Project{Slug: "todo-app", GuestRuntime: "nix"}); got != "" {
+		t.Fatalf("gemini %q", got)
+	}
+}
+
+// TestFirstRunScriptStopsAtASetupScreen runs firstRunScript against a
+// tmux stand-in showing each captured screen (review pass 2): agy's
+// sign-in, colour scheme and terms and Gemini CLI's authentication choice
+// end it with ExitSetupScreen at once; a ready prompt ends it with 0.
+func TestFirstRunScriptStopsAtASetupScreen(t *testing.T) {
+	for _, c := range []struct {
+		screen string
+		exit   int
+	}{
+		{"../agentwindow/testdata/agy-screens/sign-in.txt", agentprompt.ExitSetupScreen},
+		{"../agentwindow/testdata/agy-screens/colour-scheme.txt", agentprompt.ExitSetupScreen},
+		{"../agentwindow/testdata/agy-screens/consent.txt", agentprompt.ExitSetupScreen},
+		{"../agentprompt/testdata/gemini-0.70-auth.txt", agentprompt.ExitSetupScreen},
+		{"testdata/gemini-0.70-ready.txt", 0},
+	} {
+		bin := t.TempDir()
+		screen, err := filepath.Abs(c.screen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stub := "#!/bin/sh\ncase \"$1\" in capture-pane) cat " + screen + " ;; esac\n"
+		if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", "-c", firstRunScript("todo-app", "agy"))
+		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
+		start := time.Now()
+		err = cmd.Run()
+		code := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if code != c.exit || time.Since(start) > 3*time.Second {
+			t.Errorf("%s: exit %d after %s, want %d at once", c.screen, code, time.Since(start), c.exit)
+		}
+	}
+	if got := (&agentFirstRunError{agent: "agy", slug: "todo-app", window: "agy"}).Error(); got != "Antigravity CLI on todo-app stopped at a screen of its first start (sign-in or terms), so your prompt has not run. Finish it with `repose attach todo-app -w agy`." {
+		t.Errorf("message %q", got)
 	}
 }

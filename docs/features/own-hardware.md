@@ -313,6 +313,11 @@ loss, so both surfaces carry it.
 
 ## 7. The Mac appliance
 
+*Removed (DECISIONS I-1776).* Design 2 replaced this section's appliance
+(I-1684); its NixOS and Debian images, its CLI code, and the checks named
+for it below (`host-mac`, `TestAppliance*`, `TestMacNixAgreesOnThePort`)
+are gone. The section stays as the record of what it was.
+
 One aarch64 NixOS VM on Apple's Virtualization framework runs hostd and
 the user's machines as Cloud Hypervisor microVMs under its KVM
 (`nix/hosts/mac.nix`, `nixosConfigurations.mac`, I-1376). The launcher
@@ -360,7 +365,9 @@ grace), the unit's wall is 270, the launcher's plug 330 and launchd's kill
 it allows an agent at a restart was the one thing only the Mac could
 show, and it has shown it: about a second, so every number above it is
 unreachable at a restart and only the clean-stop path uses them. `repose host add`,
-`repose host run` and `repose host rm` are the user's side on the Mac.
+`repose host run` and `repose host rm` were the user's side on the Mac
+(design 1; `host run` now only tells a leftover job how to remove it,
+I-1776).
 
 The two downloads a first install makes, vfkit and the 2.08 GB image,
 run on a client of their own with no whole-request deadline (I-1414).
@@ -480,13 +487,13 @@ The host itself (I-1372, I-1368, I-1376, I-1380):
   (internal/api/http), `TestHubBootstrapPeersTheHostBeforeItRegisters`
   (internal/api/hostmgr); an unregistered host whose token expired or
   that was removed is not a peer (the first test).
-- The appliance splits the bundle, brings wg0 up on the bootstrap key,
-  registers over it at the hub address, swaps to the registration's key
-  and ignores a second bundle; the one-disk layout grows to the disk:
-  the `host-mac` VM check. The launcher's sizing, its sparse unpack, the
-  bundle, the config, the agent and vfkit's arguments:
-  `TestAppliance*` (internal/cli); the Mac refusals:
-  `TestApplianceRefusesTheWrongMac`.
+- *Removed with design 1 (I-1776):* the appliance's join, bootstrap
+  tunnel and one-disk layout (the `host-mac` VM check) and the
+  launcher's sizing, config, agent and vfkit arguments (`TestAppliance*`).
+  What remains of the join on an x86 host: the bundle is split and its
+  token and key never reach a log line, `TestLauncherJoinLogsNoSecret`
+  (images/appliance-arm64). Design 2's Mac refusals and install:
+  `TestMacHostAdd*` (internal/cli).
 - An owned host writes snapshots to its own disk and carries no bucket
   credentials; the module refuses to build otherwise: the
   `owned-host-keeps-snapshots-local` flake check.
@@ -506,11 +513,11 @@ The park on the Mac (I-1386, I-1394):
   at the socket fails within its timeout: `TestNoLauncher`.
 - The launcher makes one keychain item the first time, reads it back
   rather than trusting the add, never logs the value, tries no add
-  against a locked keychain and refuses a value that is not a key:
-  `TestKeychainKeeper*` (internal/cli). The agent's `ExitTimeOut` and the
-  vsock device are in the plist and vfkit's arguments:
-  `TestApplianceConfigAndPlist`; the port is the same on both sides of
-  the VM boundary: `TestMacNixAgreesOnThePort`.
+  against a locked keychain and refuses a value that is not a key
+  (design 1's launcher; its tests went with it, I-1776). The plist,
+  vfkit's arguments and the port on both sides of the VM boundary were
+  design 1's (`TestApplianceConfigAndPlist`, `TestMacNixAgreesOnThePort`,
+  removed, I-1776).
 - On the Mac itself: a park at a stop, a real restart, and an unpark
   with the `guest_restored` phase timings. Run by whoever holds the Mac;
   not run at this line.

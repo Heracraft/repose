@@ -168,6 +168,22 @@ func TestSayRefusals(t *testing.T) {
 		}
 	})
 
+	// ENG-232, I-1764: the agent's terminal shows a dialog the message's
+	// Enter would answer, so the machine typed nothing; the sender reads
+	// the machine's sentence, which says which dialog and what to do.
+	t.Run("an agent at its dialog", func(t *testing.T) {
+		const sentence = "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it in its terminal, then send the message again"
+		a.h.Fake.SetSayFailure("at_dialog", sentence)
+		t.Cleanup(func() { a.h.Fake.SetSayFailure("", "") })
+		r := a.do(t, a.tok, "POST", path, map[string]any{"text": "hello"})
+		if r.status != 409 || reasonOf(r) != "at_dialog" {
+			t.Fatalf("%d %s", r.status, r.raw)
+		}
+		if msg := errMessage(r); msg != sentence {
+			t.Fatalf("message %q, want the machine's sentence", msg)
+		}
+	})
+
 	t.Run("a stopped machine", func(t *testing.T) {
 		stopProject(t, a)
 		r := a.do(t, a.tok, "POST", path, map[string]any{"text": "hello"})
@@ -231,6 +247,42 @@ func TestAWaitingSayStopsWaitingWhenTheMachineTypesItIn(t *testing.T) {
 	})
 }
 
+// TestAWaitingSayThatMetADialogEnds (cr-say P2-3, I-1764): a message
+// stored `waiting` that the machine dropped at the end of the turn,
+// because a dialog was on the screen, is ended by the machine's
+// `agent_not_prompted` event: `failed`, with the machine's sentence kept
+// on the row, and no event stored for it.
+func TestAWaitingSayThatMetADialogEnds(t *testing.T) {
+	a := newAskEnv(t, "saynotdelivered")
+	a.h.Fake.SetSayAnswer("waiting", "claude")
+	r := a.do(t, a.tok, "POST", "/projects/"+a.p.ID.String()+"/say", map[string]any{"text": "and squash the fixups"})
+	if r.status != 200 || r.body["state"] != "waiting" {
+		t.Fatalf("POST say: %d %s", r.status, r.raw)
+	}
+	const why = "claude is asking you a question in its terminal, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"
+	a.h.Fake.AgentEvent(&hostdv1.AgentEvent{
+		GuestId: a.p.GuestID.String(), Agent: "claude", TmuxWindow: "claude",
+		Kind: "agent_not_prompted", Summary: why,
+	})
+	a.h.WaitFor("the says row to fail", func() bool {
+		var state string
+		_ = a.h.Pool.QueryRow(a.h.Ctx, "select state from says where id = $1", r.body["id"]).Scan(&state)
+		return state == "failed"
+	})
+	var code, refusal string
+	if err := a.h.Pool.QueryRow(a.h.Ctx, "select coalesce(error, ''), coalesce(refusal, '') from says where id = $1", r.body["id"]).Scan(&code, &refusal); err != nil {
+		t.Fatal(err)
+	}
+	if code != "not_prompted" || refusal != why {
+		t.Fatalf("row error %q refusal %q", code, refusal)
+	}
+	var n int
+	_ = a.h.Pool.QueryRow(a.h.Ctx, "select count(*) from events where project_id = $1 and kind = 'agent_not_prompted'", a.p.ID).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d agent_not_prompted events stored, want none", n)
+	}
+}
+
 // TestListSaysIsTheOwnersHalfOfTheThread (I-1604): GET
 // /projects/:id/says answers the project's messages newest first, with
 // the state each one reached, leaves out a row still in the hand-off,
@@ -284,5 +336,48 @@ func TestListSaysIsTheOwnersHalfOfTheThread(t *testing.T) {
 	other := a.signIn(t, "sub-saylistother", "saylistother")
 	if r := a.do(t, other, "GET", path, nil); r.status != 404 {
 		t.Fatalf("a stranger's list: %d, want 404", r.status)
+	}
+}
+
+// TestListSaysGivesAFailedMessagesReasonAndItsAgent (I-1784, amending
+// I-1604; rv-web P3-7, P2-1): a failed message is listed with why, as
+// POST /say's detail.reason names it, and the machine's sentence where
+// one was kept (a dialog, a message dropped at the end of a turn), so
+// the dashboard can say it under the message after a reload; a message
+// to an agent with no terminal keeps the agent_id it went to, so two
+// sessions both named "claude" stay apart in the thread.
+func TestListSaysGivesAFailedMessagesReasonAndItsAgent(t *testing.T) {
+	a := newAskEnv(t, "sayreason")
+	path := "/projects/" + a.p.ID.String() + "/says"
+	ins := func(text, window, state, errCode, refusal, agentID string, ago int) {
+		t.Helper()
+		if _, err := a.h.Pool.Exec(a.h.Ctx,
+			`insert into says (id, project_id, user_id, tmux_window, text, state, error, refusal, agent_id, command_id, created_at)
+			 values ($1, $2, $3, $4, $5, $6, nullif($7, ''), nullif($8, ''), nullif($9, ''), $10, now() - make_interval(secs => $11))`,
+			uuid.Must(uuid.NewV7()), a.p.ID, a.u.ID, window, text, state, errCode, refusal, agentID, uuid.Must(uuid.NewV7()), ago); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dropped := "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with `repose attach sayreason -w claude`, then send the message again"
+	ins("dropped", "claude", "failed", "not_prompted", dropped, "", 40)
+	ins("timed out", "claude", "failed", "the machine did not answer", "", "", 30)
+	ins("to desktop", "claude", "delivered", "", "", "a0000000000000002", 20)
+	r := a.do(t, a.tok, "GET", path, nil)
+	if r.status != 200 {
+		t.Fatalf("list: %d %s", r.status, r.raw)
+	}
+	got, _ := r.body["says"].([]any)
+	if len(got) != 3 {
+		t.Fatalf("says: %s", r.raw)
+	}
+	desk, timedOut, drop := got[0].(map[string]any), got[1].(map[string]any), got[2].(map[string]any)
+	if drop["reason"] != "not_prompted" || drop["detail"] != dropped {
+		t.Errorf("dropped = %v, want reason not_prompted and the machine's sentence", drop)
+	}
+	if timedOut["reason"] != "machine_unreachable" || timedOut["detail"] != nil {
+		t.Errorf("timed out = %v, want reason machine_unreachable and no detail", timedOut)
+	}
+	if desk["agent_id"] != "a0000000000000002" || desk["reason"] != nil {
+		t.Errorf("desktop = %v, want agent_id and no reason", desk)
 	}
 }

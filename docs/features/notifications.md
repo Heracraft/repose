@@ -156,7 +156,9 @@ Events (see agents.md for how each agent produces them):
 - Present means the project's latest guest sample, at most 2 minutes
   old, says somebody typed in the machine's tmux within the last 5
   minutes (`meter_samples.last_input_at`, from the newest
-  `client_activity` of a tmux client, I-1272). An open session is not
+  `client_activity` of a tmux client, I-1272, or the last prompt typed in
+  Claude Desktop on the machine, I-1774: not one `say`, a trigger or the
+  relay delivered). An open session is not
   presence: a laptop left attached answers "a session exists" all day
   and said nothing about whether anyone was there, which held the
   owner's pings for the whole window while they were away. A sample
@@ -182,7 +184,14 @@ Events (see agents.md for how each agent produces them):
   superseding I-1276 and I-1278 for it). It is an event, deduped like a
   notifying kind, sets the agent's state, and is listed in Messages, in
   `repose questions` and on the dashboard's Questions page under
-  "Waiting at a prompt in their terminal".
+  "Waiting at a prompt in their terminal". Each row's "Answer in
+  Messages" opens the project's Messages box on that agent (`?to=` its
+  window, or a windowless agent's id), and an agent outside any terminal
+  reads "claude (no terminal)"; one that
+  a message cannot reach (no inbox: not a Claude Code, or one whose hooks
+  gave no inbox, I-1766, I-1784) has no link and reads "Answer it where
+  it runs." (agent-int review F4, after I-1772 made Remote Control
+  sessions such agents).
 - Delivery runs on up to 8 workers. Each user's rows on one channel go in
   order on one lane, so a hanging ntfy server delays its owner's rows
   only (I-691). Resend gets `Idempotency-Key: <event id>/email`, so a
@@ -256,7 +265,9 @@ Agents can message you and ask questions (DECISIONS I-244, I-245):
   that asked closes its open questions; all five agents report the prompt
   through a hook (gemini and pi through the platform's extensions). The
   guest matches the agent process, not the window, and never reads the
-  prompt. `repose-ask --cancel` withdraws the agent's own open questions
+  prompt. An agent outside any terminal (Claude Desktop) is matched by the
+  process its own hooks name, found through the agent registry (I-1768).
+  `repose-ask --cancel` withdraws the agent's own open questions
   (`--cancel ID` one, `--cancel --all` every one on the machine), and a
   question whose asker was killed closes after 90 seconds without a poll.
   Each close reaches the api with its reason and is re-sent on hostd
