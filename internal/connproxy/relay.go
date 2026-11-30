@@ -1,0 +1,304 @@
+package connproxy
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/heracraft/repose/internal/connectors"
+	cpc "github.com/heracraft/repose/internal/connproxyclient"
+)
+
+// Request-path outcomes, the log's and the metrics' words (proposal §14,
+// docs/ops/OBSERVABILITY.md). Never the path, query, headers or body.
+const (
+	OutcomeAllowed        = "allowed"
+	OutcomeStale          = "stale"
+	OutcomeBadSeal        = "bad_seal"
+	OutcomeBadMAC         = "bad_mac"
+	OutcomeRevoked        = "revoked"
+	OutcomeExpired        = "expired"
+	OutcomeWrongGuest     = "wrong_guest"
+	OutcomeWrongConnector = "wrong_connector"
+	OutcomeNoSeal         = "no_seal"
+	OutcomeDiscovery      = "discovery"
+	OutcomeUpstream401    = "upstream_401"
+	OutcomeUpstreamError  = "upstream_error"
+	OutcomeBadRequest     = "bad_request"
+)
+
+// HeaderConnector is the connector's name, which guestd may add so the
+// error text names it as the agent knows it. It is used only in that
+// text, never logged, and dropped with every other Repose-* header.
+const HeaderConnector = "Repose-Connector"
+
+// hopByHop are the headers that belong to one connection, never passed
+// on (RFC 9110 §7.6.1), plus the ones the proxy owns.
+var hopByHop = map[string]bool{
+	"Connection": true, "Keep-Alive": true, "Proxy-Connection": true, "Te": true, "Trailer": true,
+	"Transfer-Encoding": true, "Upgrade": true, "Proxy-Authenticate": true, "Proxy-Authorization": true,
+}
+
+// dropRequestHeader: what a guest sent that never reaches a provider
+// (proposal §4.4 item 9): every Authorization (the placeholder
+// repose-connector with it), Cookie, Proxy-* and Repose-* header, the
+// hop-by-hop ones, and the forwarding headers that would name the guest.
+func dropRequestHeader(h string) bool {
+	switch {
+	case hopByHop[h], h == "Authorization", h == "Cookie", h == "Host",
+		strings.HasPrefix(h, "Proxy-"), strings.HasPrefix(h, "Repose-"),
+		h == "Forwarded", strings.HasPrefix(h, "X-Forwarded-"):
+		return true
+	}
+	return false
+}
+
+// dropResponseHeader: what a provider sent that never reaches an agent:
+// WWW-Authenticate (no OAuth reaches an agent, I-1850), Set-Cookie (the
+// guest holds no session of the provider's), and the hop-by-hop ones.
+func dropResponseHeader(h string) bool {
+	return hopByHop[h] || h == "Www-Authenticate" || h == "Set-Cookie"
+}
+
+// relayed is one request's record for its log line and metrics.
+type relayed struct {
+	host, guest, connector, project, grant, sid string
+	outcome                                     string
+	status                                      int
+	bytesIn, bytesOut                           int64
+	start                                       time.Time
+}
+
+func (s *Server) finish(rl *relayed) {
+	s.Metrics.relayed(rl.outcome, rl.bytesIn, rl.bytesOut)
+	s.log().Info("relayed request", "event", "connector_proxy_request", "outcome", rl.outcome, "status", rl.status,
+		"host_id", rl.host, "guest_id", rl.guest, "connector_id", rl.connector, "project_id", rl.project,
+		"grant_id", rl.grant, "sid", rl.sid, "bytes_in", rl.bytesIn, "bytes_out", rl.bytesOut,
+		"duration_ms", s.now().Sub(rl.start).Milliseconds())
+}
+
+// fail answers an agent-facing error for a failed check and records it.
+func (s *Server) fail(w http.ResponseWriter, rl *relayed, outcome, code, name, host string) {
+	rl.outcome = outcome
+	rl.status = connectors.HTTPStatus(code)
+	writeError(w, rl.status, code, agentMessage(code, name, host))
+	s.finish(rl)
+}
+
+// agentMessage is connectors.Message, or a sentence that needs no name
+// when guestd did not say which connector this is.
+func agentMessage(code, name, host string) string {
+	if name != "" && connectors.ValidName(name) {
+		return connectors.Message(code, name, host)
+	}
+	switch code {
+	case connectors.ErrNoGrant:
+		return "This machine has no grant for this connector. Ask for one with repose-ask --grant."
+	case connectors.ErrGrantEnded:
+		return "The grant for this connector ended. Ask again with repose-ask --grant."
+	case connectors.ErrConnectorBroken:
+		return "This connector's token stopped working. The account owner can replace it at " + connectors.SettingsURL + "."
+	}
+	return connectors.Message(code, "this", host)
+}
+
+// relay is the request path (contract "The request path"): the checks in
+// order, the first failure answered, then the request to the sealed
+// origin with the credential added, streamed back.
+func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
+	rl := &relayed{host: hostID, start: s.now()}
+	name := r.Header.Get(HeaderConnector)
+	// /r/<connector id>/<path>
+	rest := strings.TrimPrefix(r.URL.Path, cpc.RequestPathPrefix)
+	connID, sub, _ := strings.Cut(rest, "/")
+	sub = "/" + sub
+	if connID == "" || r.Method == http.MethodConnect {
+		// CONNECT is refused as the Tokenizer refuses it: a tunnel would
+		// carry bytes past every check below.
+		s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
+		return
+	}
+	rl.connector = connID
+	// No OAuth reaches an agent (I-1850): the discovery paths answer 404
+	// here, whatever the seal, so nothing is sent upstream.
+	if connectors.OAuthPath(sub) {
+		rl.outcome, rl.status = OutcomeDiscovery, http.StatusNotFound
+		s.Metrics.discovery()
+		writeError(w, http.StatusNotFound, "not_found", "Not found.")
+		s.finish(rl)
+		return
+	}
+	// 2. Freshness, failing closed.
+	if s.Lists == nil || !s.Lists.Fresh() {
+		s.fail(w, rl, OutcomeStale, connectors.ErrProxyUnreachable, name, "")
+		return
+	}
+	// 3. hostd's attestation names a guest placed on this host.
+	src := r.Header.Get(connectors.HeaderSource)
+	guest, ok := strings.CutPrefix(src, "guest=")
+	if !ok || guest == "" || strings.Contains(src, ",") {
+		s.fail(w, rl, OutcomeWrongGuest, connectors.ErrNoGrant, name, "")
+		return
+	}
+	rl.guest = guest
+	if !s.Lists.Placed(guest, hostID) {
+		s.fail(w, rl, OutcomeWrongGuest, connectors.ErrNoGrant, name, "")
+		return
+	}
+	// 4, 5. The child opens with a key of ours and its MAC is ours.
+	sealed := r.Header.Get(connectors.HeaderSealed)
+	if sealed == "" {
+		s.fail(w, rl, OutcomeNoSeal, connectors.ErrNoGrant, name, "")
+		return
+	}
+	c, err := s.Ring.OpenChild([]byte(sealed))
+	switch {
+	case errors.Is(err, ErrBadMAC):
+		s.fail(w, rl, OutcomeBadMAC, connectors.ErrNoGrant, name, "")
+		return
+	case err != nil:
+		s.fail(w, rl, OutcomeBadSeal, connectors.ErrNoGrant, name, "")
+		return
+	}
+	rl.project, rl.grant, rl.sid = c.ProjectID, c.GrantID, c.SID
+	// 6. The binding.
+	if c.GuestID != guest {
+		s.fail(w, rl, OutcomeWrongGuest, connectors.ErrNoGrant, name, "")
+		return
+	}
+	if c.ConnectorID != connID {
+		s.fail(w, rl, OutcomeWrongConnector, connectors.ErrNoGrant, name, "")
+		return
+	}
+	if c.Exp <= s.now().Unix() {
+		s.fail(w, rl, OutcomeExpired, connectors.ErrGrantEnded, name, "")
+		return
+	}
+	if s.Lists.Revoked(c.SID) {
+		s.fail(w, rl, OutcomeRevoked, connectors.ErrGrantEnded, name, "")
+		return
+	}
+	// 7. The upstream is the sealed origin; the guest names only a path.
+	u, _ := url.Parse(c.Upstream) // OpenChild checked it is an https origin
+	host := u.Hostname()
+	escSub := "/" + strings.TrimPrefix(strings.TrimPrefix(r.URL.EscapedPath(), cpc.RequestPathPrefix+connID), "/")
+	target := &url.URL{Scheme: "https", Host: u.Host, Path: sub, RawPath: escSub, RawQuery: r.URL.RawQuery}
+	var counted *countReader
+	var reqBody io.Reader
+	if r.ContentLength != 0 {
+		// A length of 0 with a body would go out as an unknown length,
+		// chunked; a request with none is sent with none.
+		counted = &countReader{r: http.MaxBytesReader(w, r.Body, MaxBody)}
+		reqBody = counted
+	}
+	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), reqBody)
+	if err != nil {
+		s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
+		return
+	}
+	if r.ContentLength > 0 {
+		out.ContentLength = r.ContentLength
+	}
+	// 9. The guest's headers, less what the proxy owns, then the
+	// credential.
+	for k, vs := range r.Header {
+		if dropRequestHeader(k) {
+			continue
+		}
+		out.Header[k] = append([]string(nil), vs...)
+	}
+	out.Header.Set(c.Inject.Header, injectValue(c.Inject))
+	// 8. The dial: public addresses only, no redirect followed.
+	resp, err := s.Upstream.RoundTrip(out)
+	if counted != nil {
+		rl.bytesIn = counted.n
+	}
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			s.fail(w, rl, OutcomeBadRequest, connectors.ErrUpstreamUnreachable, name, host)
+			return
+		}
+		s.fail(w, rl, OutcomeUpstreamError, connectors.ErrUpstreamUnreachable, name, host)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	// 10. No provider 401 reaches an agent: it is the connector's token
+	// that stopped working, which only the owner can fix.
+	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) // drained for the connection's reuse; its content is the provider's
+		s.authFailed(c, guest)
+		s.fail(w, rl, OutcomeUpstream401, connectors.ErrConnectorBroken, name, host)
+		return
+	}
+	for k, vs := range resp.Header {
+		if dropResponseHeader(k) {
+			continue
+		}
+		w.Header()[k] = append([]string(nil), vs...)
+	}
+	w.WriteHeader(resp.StatusCode)
+	rl.status = resp.StatusCode
+	rl.outcome = OutcomeAllowed
+	rl.bytesOut, _ = streamCopy(w, resp.Body) // a reset from either side ends the copy; the bytes so far are counted
+	s.finish(rl)
+}
+
+// authFailed tells the api, in the background, that a connector's
+// credential was refused: it marks the connector broken and tells the
+// owner once (proposal §8.2 rule 3).
+func (s *Server) authFailed(c connectors.Child, guest string) {
+	if s.Events == nil {
+		return
+	}
+	ev := cpc.Event{Kind: cpc.EventAuthFailed, ConnectorID: c.ConnectorID, GuestID: guest, SID: c.SID, At: s.now().Unix()}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), apiTimeout)
+		defer cancel()
+		if err := s.Events.Event(ctx, ev); err != nil {
+			s.log().Warn("auth_failed not posted", "event", "connector_proxy_event", "outcome", "post_failed", "connector_id", ev.ConnectorID, "err", err.Error())
+		}
+	}()
+}
+
+// streamCopy copies an answer as it comes, flushing after every read, so
+// a server-sent event stream (an MCP reply) is never held in a buffer.
+func streamCopy(w http.ResponseWriter, r io.Reader) (int64, error) {
+	rc := http.NewResponseController(w)
+	buf := make([]byte, 32<<10)
+	var n int64
+	for {
+		k, err := r.Read(buf)
+		if k > 0 {
+			wk, werr := w.Write(buf[:k])
+			n += int64(wk)
+			if werr != nil {
+				return n, werr
+			}
+			_ = rc.Flush() // a writer that cannot flush still delivers at the end
+		}
+		if err == io.EOF {
+			return n, nil
+		}
+		if err != nil {
+			return n, err
+		}
+	}
+}
+
+type countReader struct {
+	r io.ReadCloser
+	n int64
+}
+
+func (c *countReader) Read(p []byte) (int, error) {
+	k, err := c.r.Read(p)
+	c.n += int64(k)
+	return k, err
+}
+
+func (c *countReader) Close() error { return c.r.Close() }

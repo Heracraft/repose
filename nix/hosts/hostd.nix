@@ -28,6 +28,9 @@ let
   # The idle pause (DECISIONS I-818); nothing when it is off, and then
   # this host reports no `pause` feature and rests nothing.
   pauseFlags = lib.optionalString cfg.pauseIdle "--pause-idle";
+  # The connector forward (DECISIONS I-1844); nothing when it is off, and
+  # then this host reports no `connector_forward` feature.
+  connectorFlags = lib.optionalString (cfg.connectorProxy != "") " --connector-proxy ${lib.escapeShellArg cfg.connectorProxy}";
   # Burst cores (DECISIONS I-1126, I-1798); nothing when it is off, and
   # then this host reports no `burst` feature, boots every guest at its
   # class's base vCPUs and runs no controller. No gate since I-1798: the
@@ -207,7 +210,7 @@ in
       coreutils
     ];
     serviceConfig = {
-      ExecStart = "${hostd}/bin/hostd --state ${stateDir} --images-dir ${imagesDir} ${apiFlags} ${snapshotFlags} ${buildFlags} ${parkFlags} ${pauseFlags} ${burstFlags} ${readyFlags}${phaseFlags}";
+      ExecStart = "${hostd}/bin/hostd --state ${stateDir} --images-dir ${imagesDir} ${apiFlags} ${snapshotFlags} ${buildFlags} ${parkFlags} ${pauseFlags} ${burstFlags} ${readyFlags}${phaseFlags}${connectorFlags}";
       Restart = "always";
       RestartSec = 2;
       # A join token that has been used is not retried (03-hostd §6).

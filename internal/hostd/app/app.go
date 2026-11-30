@@ -92,6 +92,12 @@ type Options struct {
 	Park ParkOptions
 	// Mac is a Mac host's substrate (design 2); unused elsewhere.
 	Mac MacOptions
+	// ConnectorProxy is the connector proxy's host:port; set, hostd binds
+	// each running guest's vsock port 5300 and forwards its connector
+	// requests there, and names connector_forward in Hello (DECISIONS
+	// I-1844). ConnectorProxyServerName is its TLS name when it differs.
+	ConnectorProxy           string
+	ConnectorProxyServerName string
 	// PauseIdle lets this host rest an idle guest (DECISIONS I-818). It
 	// is what puts `pause` in Hello.features, so an api asks this host
 	// for no pause and no wake without it.
@@ -496,6 +502,19 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		GuestMemory:         hostinfo.GuestMemory,
 		SliceOOMKills:       hostinfo.SliceOOMKills,
 		SetOOMScoreAdj:      hostinfo.SetOOMScoreAdj,
+	}
+	if o.ConnectorProxy != "" && runtime.GOOS != "linux" {
+		// A Mac's substrate answers only host-initiated vsock connections
+		// (proposal §4.5): its guests' relayed connectors are "not on this
+		// host" until it has a listener.
+		log.Warn("connector forward needs Linux; off", "event", "start", "part", "connector_forward")
+	} else if o.ConnectorProxy != "" {
+		fwd, err := d.connectorForward(o, roots, cfg.Lookup, log)
+		if err != nil {
+			return err
+		}
+		defer fwd.Close()
+		deps.ConnFwd = fwd
 	}
 	if plat.adapt != nil {
 		if err := plat.adapt(ctx, r, log, &cfg, &deps); err != nil {

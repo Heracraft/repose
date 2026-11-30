@@ -14,6 +14,7 @@ import (
 	"time"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/vsockrpc"
 )
 
@@ -106,6 +107,10 @@ type Session interface {
 	RegisterPaths(ctx context.Context, registration []byte) error
 	GrowFs(ctx context.Context) (uint64, error)
 	WriteSecrets(ctx context.Context, secrets []*guestdv1.Secret) error
+	// WriteConnectors gives guestd the guest's whole connector set
+	// (DECISIONS I-1860); guestd validates it whole and writes
+	// /run/repose/connectors/.
+	WriteConnectors(ctx context.Context, set []*hostdv1.ConnectorDelivery) error
 	SetPrincipals(ctx context.Context, principals []string) error
 	SetupProject(ctx context.Context, p *guestdv1.SetupProject) error
 	Sample(ctx context.Context) (*guestdv1.SampleResult, error)
@@ -225,8 +230,10 @@ func (s *session) call(ctx context.Context, timeout time.Duration, req *guestdv1
 
 // Features is what this hostd relays that an older one does not, told to
 // guestd in every Ping: "question_secret" is AgentQuestion.secret
-// (DECISIONS I-929), without which guestd refuses `repose-ask --secret`.
-var Features = []string{"question_secret"}
+// (DECISIONS I-929), without which guestd refuses `repose-ask --secret`;
+// "connectors" is AgentQuestion.grant_* and WriteConnectors (DECISIONS
+// I-1852), without which guestd refuses `repose-ask --grant`.
+var Features = []string{"question_secret", "connectors"}
 
 func (s *session) Ping(ctx context.Context) (*guestdv1.PingResult, error) {
 	r, err := s.call(ctx, s.t.def, &guestdv1.Request{Req: &guestdv1.Request_Ping{Ping: &guestdv1.Ping{Features: Features}}})
@@ -272,6 +279,11 @@ func (s *session) GrowFs(ctx context.Context) (uint64, error) {
 
 func (s *session) WriteSecrets(ctx context.Context, secrets []*guestdv1.Secret) error {
 	_, err := s.call(ctx, s.t.def, &guestdv1.Request{Req: &guestdv1.Request_WriteSecrets{WriteSecrets: &guestdv1.WriteSecrets{Secrets: secrets}}})
+	return err
+}
+
+func (s *session) WriteConnectors(ctx context.Context, set []*hostdv1.ConnectorDelivery) error {
+	_, err := s.call(ctx, s.t.def, &guestdv1.Request{Req: &guestdv1.Request_WriteConnectors{WriteConnectors: &guestdv1.WriteConnectors{Connectors: set}}})
 	return err
 }
 

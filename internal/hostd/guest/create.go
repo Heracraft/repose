@@ -261,6 +261,7 @@ func (m *Manager) create(ctx context.Context, c *hostdv1.CreateGuest) (*hostdv1.
 		return nil, m.fail(g, stepSecrets, err)
 	}
 	m.cacheTriggers(g.GuestID, c.Triggers)
+	m.cacheConnectors(g.GuestID, c.Connectors)
 	if err := m.cacheSecrets(g.GuestID, c.Secrets, c.SshCaPub, c.HostKey, c.HostCert); err != nil {
 		return nil, m.fail(g, stepSecrets, err)
 	}
@@ -627,6 +628,14 @@ func (m *Manager) deliver(ctx context.Context, g *state.Guest, sess vsockclient.
 			return t, fmt.Errorf("SetTriggers: %w", err)
 		}
 	}
+	// The connector set, before SetupProject starts the agents
+	// (DECISIONS I-1860). A guestd too old for it answers unimplemented;
+	// the machine boots without connectors rather than not at all.
+	if set := m.cachedConnectors(g.GuestID); len(set) > 0 {
+		if err := sess.WriteConnectors(ctx, set); err != nil {
+			m.log(g).Warn("connectors not written at boot", "event", "guest_connectors", "count", len(set), "err", err.Error())
+		}
+	}
 	slug := g.ProjectSlug
 	if slug == "" {
 		slug = g.ProjectID
@@ -889,6 +898,8 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 			return nil, err
 		}
 	}
+	// The whole connector set, every start (DECISIONS I-1860).
+	m.cacheConnectors(g.GuestID, c.Connectors)
 	if len(c.Principals) > 0 {
 		g.Principals = c.Principals
 	}
@@ -995,6 +1006,14 @@ func (m *Manager) startMonitor(g *state.Guest) *monitor {
 		mon.stopCon = stopCon
 		mon.mu.Unlock()
 	}
+	// The guest's connector listener (DECISIONS I-1844): bound with the
+	// monitor, so at every boot, restore and reconcile of a running
+	// guest, and before Hello at hostd's start.
+	if m.d.ConnFwd != nil {
+		if err := m.d.ConnFwd.Start(g.GuestID, m.guestDir(g.GuestID)); err != nil {
+			m.log(g).Warn("connector listener not bound", "event", "connector_forward", "outcome", "bind_failed", "err", err.Error())
+		}
+	}
 	go mon.run()
 	return mon
 }
@@ -1016,9 +1035,12 @@ func (m *Manager) pokeMonitor(id string) {
 
 func (m *Manager) removeMonitor(id string) *monitor {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	mon := m.monitors[id]
 	delete(m.monitors, id)
+	m.mu.Unlock()
+	if mon != nil && m.d.ConnFwd != nil {
+		m.d.ConnFwd.Stop(id)
+	}
 	return mon
 }
 
@@ -1327,7 +1349,7 @@ func (mon *monitor) regained() {
 func (mon *monitor) handleNotify(n *guestdv1.Notify) {
 	m := mon.m
 	switch v := n.N.(type) {
-	case *guestdv1.Notify_AgentEvent, *guestdv1.Notify_Question, *guestdv1.Notify_Warning, *guestdv1.Notify_TriggerRun:
+	case *guestdv1.Notify_AgentEvent, *guestdv1.Notify_Question, *guestdv1.Notify_Warning, *guestdv1.Notify_TriggerRun, *guestdv1.Notify_ConnectorAuthFailed:
 		// The ones that become api events pass the guest's bucket, so one
 		// guest cannot fill the host's stream (I-445). The first close of
 		// a question hostd passed as open takes no token (I-690): a lost
@@ -1387,6 +1409,7 @@ func (mon *monitor) handleNotify(n *guestdv1.Notify) {
 		}
 		aq.LinkUrl, aq.LinkLabel = cleanLink(q.LinkUrl, q.LinkLabel)
 		aq.AgentId = cleanAgentID(q.AgentId)
+		aq.GrantConnector, aq.GrantScope, aq.GrantDurationS = cleanGrant(q.GrantConnector, q.GrantScope, q.GrantDurationS)
 		if aq.State == "" {
 			mon.opened.open(aq.QuestionId, m.d.Now())
 		}
@@ -1406,6 +1429,16 @@ func (mon *monitor) handleNotify(n *guestdv1.Notify) {
 		m.log(mon.g).Info("trigger run", "event", "trigger_run", "run_id", tr.RunId,
 			"state", tr.State, "source", tr.Source, "summary_bytes", len(tr.Summary))
 		m.emitGuestEvent(&hostdv1.Event_TriggerRun{TriggerRun: tr})
+	case *guestdv1.Notify_ConnectorAuthFailed:
+		// A direct connector's provider refused the token guestd added
+		// (DECISIONS I-1850): ids only, relayed as the event.
+		cid := v.ConnectorAuthFailed.GetConnectorId()
+		if !isUUID(cid) {
+			m.notifyDropped("invalid")
+			return
+		}
+		m.log(mon.g).Info("connector token refused", "event", "connector_auth_failed", "connector_id", cid)
+		m.emitGuestEvent(&hostdv1.Event_ConnectorAuthFailed{ConnectorAuthFailed: &hostdv1.ConnectorAuthFailed{GuestId: mon.g.GuestID, ConnectorId: cid, At: m.d.Now().Unix()}})
 	case *guestdv1.Notify_Warning:
 		w := cleanWarning(mon.g.GuestID, v.Warning.Kind, v.Warning.Detail)
 		m.log(mon.g).Warn("guest warning", "event", "host_warning", "kind", w.Kind)
