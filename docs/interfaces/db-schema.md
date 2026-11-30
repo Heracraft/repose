@@ -168,6 +168,21 @@ webhook_routes (id pk, project_id fk on delete cascade, name text, port int, pat
               -- account's data key with the secrets envelope, so `repose webhooks url`
               -- can print it again. 20 rows per project
 
+slack_installs (user_id pk fk on delete cascade, team_id text, team_name text, app_id text,
+              bot_user_id text, installer text,     -- the Slack user who added the app; only
+                                                    -- their presses and answers count
+              channel_id text, channel_name text,   -- null: a DM to the installer
+              ciphertext bytea, dek_wrapped bytea, kv_key_version text,  -- the bot token
+              broken_at timestamptz)                -- 0059, DECISIONS I-1800
+              -- the Slack app, one per account. The bot token is a credential under the
+              -- secrets envelope (bound to "slack-install:<user id>"), as a webhook
+              -- route's token is; broken_at is set once when Slack refuses the token or
+              -- the channel or the app is uninstalled, and nothing goes to Slack while set
+
+slack_messages (question_id pk fk on delete cascade, user_id fk, channel text, ts text)
+              -- 0059, I-1800: where a question's Slack message is, so its close updates
+              -- it in place (chat.update)
+
 webhook_tombstones (token_sha256 bytea pk, project_id uuid, at timestamptz)
               -- a token rotated, removed or destroyed with its project. The edge answers
               -- 410 for 30 days from `at` and 404 after, so a sender that obeys the 410
@@ -346,7 +361,7 @@ questions    (id pk,               -- chosen by guestd (UUIDv7); a re-announceme
               project_id fk, guest_id uuid, event_id uuid,  -- the agent_question event that notified the owner
               agent text, tmux_window text null, text text, options text[],  -- 0..3
               state text,          -- pending|answered|cancelled|expired|no_channel
-              answer text null, answered_via text null,  -- dashboard|cli|ntfy|email|gchat|terminal|agent (I-690, I-692)
+              answer text null, answered_via text null,  -- dashboard|cli|ntfy|email|gchat|slack|terminal|agent (I-690, I-692, I-1800)
               expires_at, answered_at null,
               delivered_at null, delivery text null,  -- ok|gone|given_up|guest: the close reached the guest, or why not
               deliver_command_id uuid null, deliver_attempts int, deliver_next_at null,

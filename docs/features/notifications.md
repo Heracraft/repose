@@ -1,7 +1,7 @@
 # Notifications
 
-The user hears on their phone, in their inbox or in a Google Chat space
-when an agent says it is done, asks something or gets stuck, whichever agent it was. Agents' own notification features
+The user hears on their phone, in their inbox, in a Google Chat space or
+in Slack when an agent says it is done, asks something or gets stuck, whichever agent it was. Agents' own notification features
 keep working on top.
 
 ## What the user sees
@@ -16,7 +16,7 @@ email: ok
 ntfy: ok
 ```
 
-`notify set` takes `--email on|off`, `--ntfy URL|off` (I-8; `none`, the first spelling, still works, I-619), `--gchat URL|off` (I-692) and `--hold off|DURATION` (I-1282) and sends
+`notify set` takes `--email on|off`, `--ntfy URL|off` (I-8; `none`, the first spelling, still works, I-619), `--gchat URL|off` (I-692), `--slack on|off|dm|CHANNEL` (I-1802) and `--hold off|DURATION` (I-1282) and sends
 no test; `notify test` does, and exits 1 when a channel failed.
 
 ```
@@ -29,6 +29,7 @@ $ repose notify
 email: on
 ntfy: off
 gchat: broken since 2026-10-12 (Google refused the webhook)
+slack: on, workspace Acme, DM
 hold: 2m
 ```
 
@@ -263,7 +264,8 @@ Agents can message you and ask questions (DECISIONS I-244, I-245):
 - The owner answers from ntfy (one `http` button per option, calling a
   signed reply link; no login), Google Chat (one `openLink` button per
   option to the same link with `via=gchat`, whose GET shows the confirm
-  page), email (one link per option, which opens a
+  page), Slack (one button per option, or an Answer button that opens a
+  dialog, answering in Slack itself, `answered_via='slack'`, I-1800), email (one link per option, which opens a
   page whose button answers; replying to the email does nothing), the
   dashboard's Questions page, which lists every waiting question and the
   last week's answers, the first one on /projects and the project's own on
@@ -417,6 +419,37 @@ Channels (`workstreams/13-notifications.md` §5.6):
   account email in the same transaction; no gchat row is queued or sent
   while it is set, and the channel does not count for `repose-ask`.
   Saving a URL, or a `notify test` that gets through, clears it.
+- Slack (DECISIONS I-1800, I-1802): a bot app the user adds with "Add
+  to Slack" from Settings → Notifications or `repose notify set --slack
+  on` (OAuth v2; bot scopes `chat:write`, `chat:write.public`,
+  `im:write`, `channels:read`, `groups:read`). Messages go as a DM to
+  the Slack user who added it, or to a channel they choose (a public one,
+  or a private one the app was invited to). The bot token is a
+  credential, stored as ciphertext under the account's data key and
+  never returned or logged; the api, the CLI and the dashboard show the
+  workspace and the channel. A message is a header (`<project> ·
+  <agent> <verb>`), the tenant's text as `plain_text` (no markup or link
+  a tenant could add), a context line with when a question stays open,
+  and buttons: one per option, answering in Slack; **Answer** for a
+  free question, which opens a dialog whose submission answers and is
+  never posted to the channel; **Enter NAME** for a secret, a link to the
+  project page's dialog and never a field for the value; the agent's
+  `--link`; **Your plan** for `billing_stopped`; nothing on every other
+  kind (I-1096). Only the Slack user who added the app, in that
+  workspace, can answer: anyone else's press gets an ephemeral refusal.
+  When the question closes by any route the message is updated in
+  place (`chat.update`) to say how, in the words of the Google Chat
+  reply but without a written answer's text, and its buttons go. Slack's own requests (interactivity, events)
+  are refused unless signed with the app's signing secret within 5
+  minutes. Posts to one channel are at least 1.1 s apart; 429 and 5xx
+  retry. `invalid_auth`, `account_inactive`, `token_revoked`,
+  `channel_not_found`, `is_archived` and the like, and the
+  `app_uninstalled` and `tokens_revoked` events, set
+  `slack_installs.broken_at` once with one `notify_channel_broken` email
+  (`Slack notifications stopped`); nothing goes to Slack while it is set,
+  and the channel does not count for `repose-ask`. Adding it again,
+  choosing a channel, or a `notify test` that gets through clears it.
+  Removing it uninstalls the app from the workspace.
 - All can be on. None is required. Turning one off (`PATCH /me` or the
   unsubscribe link) deletes its already-queued deliveries, the user
   notices such as `machines_restarted` included, rather than sending one
@@ -461,7 +494,7 @@ one email, ours.
 | `subscription_ended` | Your plan has ended | billing, at the end: machines stopped, the retention date, how to come back | `{plan, ended_at, retention_until}` |
 | `plan_changed` | Your plan changed | billing, on an upgrade or a scheduled downgrade | `{from_plan, to_plan, effective_at}` |
 | `egress_stopped` | Your machines were stopped: egress limit | billing, at four times the egress allowance: the period's egress, the limit, until when, the upgrade link | `{plan, egress_gb, limit_gb, until}` |
-| `notify_channel_broken` | Google Chat notifications stopped | the outbox, the first time Google refuses the user's Chat webhook with 401, 403 or 404 (I-692), in the transaction that sets `gchat_broken_at`: the space, the date, that nothing goes to Google Chat until a new URL is saved or a test gets through | `{channel, space, since}` |
+| `notify_channel_broken` | Google Chat notifications stopped, or Slack notifications stopped when `channel` is `slack` | the outbox, the first time Google refuses the user's Chat webhook with 401, 403 or 404 (I-692), in the transaction that sets `gchat_broken_at`: the space, the date, that nothing goes to Google Chat until a new URL is saved or a test gets through; for Slack (I-1800) the first refusal or uninstall, in the transaction that sets `slack_installs.broken_at`, naming the workspace | `{channel, space, since}` |
 | `trigger_failed` | `<project>: the <trigger> trigger failed` | a run that ended `failed` or `timeout`, from the machine's own report (I-1256), unless the trigger says `--no-notify`: the reason in the words of `features/triggers.md` §4.1, and the run id | `{trigger, run_id, state, reason}` |
 | `disk_over_plan` | Your projects hold more than your plan's disk | billing's hourly tick, once a period, when the projects hold more than the plan's disk (I-585): what they hold, the plan's disk, that machines keep running and starting, what is refused until they hold less, and that a deleted file stops counting within a day or at the machine's stop | `{plan, held_gb, limit_gb}` |
 
@@ -505,7 +538,7 @@ Dashboard and CLI:
 
 ## Depends on
 
-Workstreams 13 (delivery, dedupe, rate cap, Resend, ntfy, Google Chat, unsubscribe), 04
+Workstreams 13 (delivery, dedupe, rate cap, Resend, ntfy, Google Chat, Slack, unsubscribe), 04
 (hook socket, AgentEvent, the tmux-idle watcher), 03 (Event forwarding), 05
 (ingest, events routes, `PATCH /me` notify settings, the ops engine's
 platform-event hook), 07 (`notify` and `events` commands), 08 (settings and

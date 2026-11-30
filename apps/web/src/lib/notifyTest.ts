@@ -9,7 +9,7 @@ export interface TestReport {
 	text: string;
 }
 
-const NAMES = { email: 'email', ntfy: 'ntfy', gchat: 'Google Chat' } as const;
+const NAMES = { email: 'email', ntfy: 'ntfy', gchat: 'Google Chat', slack: 'Slack' } as const;
 type Channel = keyof typeof NAMES;
 
 /** "email", "email and ntfy", "email, ntfy and Google Chat". */
@@ -23,7 +23,8 @@ export function testReport(r: NotifyTestResult): TestReport {
 	const sent = channels.filter((c) => r[c] === 'ok').map((c) => NAMES[c]);
 	const why: Partial<Record<Channel, string | undefined>> = {
 		ntfy: r.ntfy_error?.replace(/\.+$/, ''),
-		gchat: r.gchat_error?.replace(/\.+$/, '')
+		gchat: r.gchat_error?.replace(/\.+$/, ''),
+		slack: r.slack_error?.replace(/\.+$/, '')
 	};
 	const failed = channels
 		.filter((c) => r[c] === 'error')

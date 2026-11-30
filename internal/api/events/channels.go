@@ -14,19 +14,23 @@ const (
 	ChannelEmail = "email"
 	ChannelNtfy  = "ntfy"
 	ChannelGChat = "gchat"
+	// ChannelSlack is the Slack app (DECISIONS I-1800).
+	ChannelSlack = "slack"
 )
 
 // Channels lists the channels a user's notifications go to, in the order
 // their outbox rows are written: email when notify_email is on and the
 // account has an address, ntfy when a URL is set, Google Chat when a
-// webhook is set that Google has not refused (DECISIONS I-692). Every
+// webhook is set that Google has not refused (DECISIONS I-692), Slack when
+// the app is installed and Slack has not refused it (I-1800). Every
 // place that queues a notification or counts the user's channels reads
 // this one list (enqueue, InsertUserNotice, the questions store's
 // no_channel check), so a new channel is added here once (DECISIONS I-691).
 func Channels(ctx context.Context, q store.Querier, userID uuid.UUID) ([]string, error) {
-	var email, ntfy, gchat bool
+	var email, ntfy, gchat, slack bool
 	if err := q.QueryRow(ctx, `select u.notify_email and coalesce(u.email, '') <> '', coalesce(u.ntfy_url, '') <> '',
-		coalesce(u.gchat_url, '') <> '' and u.gchat_broken_at is null from users u where u.id = $1`, userID).Scan(&email, &ntfy, &gchat); err != nil {
+		coalesce(u.gchat_url, '') <> '' and u.gchat_broken_at is null,
+		exists (select 1 from slack_installs s where s.user_id = u.id and s.broken_at is null) from users u where u.id = $1`, userID).Scan(&email, &ntfy, &gchat, &slack); err != nil {
 		return nil, err
 	}
 	var out []string
@@ -38,6 +42,9 @@ func Channels(ctx context.Context, q store.Querier, userID uuid.UUID) ([]string,
 	}
 	if gchat {
 		out = append(out, ChannelGChat)
+	}
+	if slack {
+		out = append(out, ChannelSlack)
 	}
 	return out, nil
 }

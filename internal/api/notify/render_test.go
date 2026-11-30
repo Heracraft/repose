@@ -63,36 +63,37 @@ func fixtures() map[string]notify.Message {
 	done := agent("agent_done", "Billing export is in place: 14 tests pass, committed on branch export.\nLook at docs/export.md first.")
 	done.Window, done.At = "main", fixtureExpires
 	return map[string]notify.Message{
-		"completed":              agent("completed", "Added the auth flow, 14 tests green, committed 3f9e2a1."),
-		"needs_input":            agent("needs_input", "Allow Bash(rm -rf node_modules)?"),
-		"error":                  agent("error", "npm test exited 1: 3 failures in auth.test.ts"),
-		"agent_message":          agent("agent_message", "Deploy to staging is green."),
-		"agent_question":         q,
-		"agent_question_free":    free,
-		"agent_done":             done,
-		"idle_running":           agent("idle_running", "todo-app (large) has run 24h with no session, no tmux client and no agent working. Stop it with `repose stop todo-app` if you are done."),
-		"base_updated":           platform("base_updated", "Platform base 2026.09.27.1 is running on this machine."),
-		"base_update_failed":     platform("base_update_failed", "Platform base 2026.09.27.1 did not build with your configuration; the machine stays on 2026.09.20.3. See the build log on the dashboard."),
-		"snapshot_failed":        platform("snapshot_failed", "The nightly snapshot failed: the volume was busy. The next one runs tonight."),
-		"host_moved":             platform("host_moved", "todo-app was restored onto another server from its snapshot of 2026-09-27 02:00 UTC."),
-		"destroy_failed":         platform("destroy_failed", "The destroy did not finish: the host did not answer. It is retried."),
-		"notifications_paused":   platform("notifications_paused", "30+ events in the last hour; notifications for this project are paused until the top of the hour. See the dashboard."),
-		"billing_stopped":        platform("billing_stopped", "Your payment has been failing for three days, so todo-app was snapshotted and stopped."),
-		"abuse_stopped":          platform("abuse_stopped", "xmrig was running at full CPU on todo-app; the machine was stopped."),
-		"welcome":                account("welcome", nil),
-		"waitlist_joined":        account("waitlist_joined", map[string]any{"position": 7}),
-		"waitlist_invited":       account("waitlist_invited", map[string]any{"hold_until": "2026-09-30T14:00:00Z"}),
-		"waitlist_expired":       account("waitlist_expired", map[string]any{}),
-		"trial_ending":           account("trial_ending", map[string]any{"plan": "solo", "amount_cents": 2900, "charge_at": "2026-10-04T14:00:00Z"}),
-		"payment_failed":         account("payment_failed", map[string]any{"plan": "pro", "amount_cents": 5900, "portal_url": "https://polar.sh/repose/portal?customer_session_token=polar_cst_abc"}),
-		"subscription_cancelled": account("subscription_cancelled", map[string]any{"plan": "solo", "ends_at": "2026-10-27T14:00:00Z"}),
-		"subscription_ended":     account("subscription_ended", map[string]any{"plan": "solo", "ended_at": "2026-10-27T14:00:00Z", "retention_until": "2026-11-26T14:00:00Z"}),
-		"plan_changed":           account("plan_changed", map[string]any{"from_plan": "solo", "to_plan": "pro", "effective_at": "2026-09-27T15:04:00Z"}),
-		"egress_stopped":         account("egress_stopped", map[string]any{"plan": "solo", "egress_gb": 1002.4, "limit_gb": 250, "until": "2026-10-27T14:00:00Z"}),
-		"disk_over_plan":         account("disk_over_plan", map[string]any{"plan": "solo", "held_gb": 112.4, "limit_gb": 100}),
-		"machines_restarted":     machinesRestarted(),
-		"test":                   {Kind: notify.TestKind, Summary: "This is a test from repose.", Email: "u@example.com", Dashboard: dash},
-		"notify_channel_broken":  account("notify_channel_broken", map[string]any{"channel": "gchat", "space": "AAAAx1yZ", "since": "2026-10-12T09:30:00Z"}),
+		"completed":                   agent("completed", "Added the auth flow, 14 tests green, committed 3f9e2a1."),
+		"needs_input":                 agent("needs_input", "Allow Bash(rm -rf node_modules)?"),
+		"error":                       agent("error", "npm test exited 1: 3 failures in auth.test.ts"),
+		"agent_message":               agent("agent_message", "Deploy to staging is green."),
+		"agent_question":              q,
+		"agent_question_free":         free,
+		"agent_done":                  done,
+		"idle_running":                agent("idle_running", "todo-app (large) has run 24h with no session, no tmux client and no agent working. Stop it with `repose stop todo-app` if you are done."),
+		"base_updated":                platform("base_updated", "Platform base 2026.09.27.1 is running on this machine."),
+		"base_update_failed":          platform("base_update_failed", "Platform base 2026.09.27.1 did not build with your configuration; the machine stays on 2026.09.20.3. See the build log on the dashboard."),
+		"snapshot_failed":             platform("snapshot_failed", "The nightly snapshot failed: the volume was busy. The next one runs tonight."),
+		"host_moved":                  platform("host_moved", "todo-app was restored onto another server from its snapshot of 2026-09-27 02:00 UTC."),
+		"destroy_failed":              platform("destroy_failed", "The destroy did not finish: the host did not answer. It is retried."),
+		"notifications_paused":        platform("notifications_paused", "30+ events in the last hour; notifications for this project are paused until the top of the hour. See the dashboard."),
+		"billing_stopped":             platform("billing_stopped", "Your payment has been failing for three days, so todo-app was snapshotted and stopped."),
+		"abuse_stopped":               platform("abuse_stopped", "xmrig was running at full CPU on todo-app; the machine was stopped."),
+		"welcome":                     account("welcome", nil),
+		"waitlist_joined":             account("waitlist_joined", map[string]any{"position": 7}),
+		"waitlist_invited":            account("waitlist_invited", map[string]any{"hold_until": "2026-09-30T14:00:00Z"}),
+		"waitlist_expired":            account("waitlist_expired", map[string]any{}),
+		"trial_ending":                account("trial_ending", map[string]any{"plan": "solo", "amount_cents": 2900, "charge_at": "2026-10-04T14:00:00Z"}),
+		"payment_failed":              account("payment_failed", map[string]any{"plan": "pro", "amount_cents": 5900, "portal_url": "https://polar.sh/repose/portal?customer_session_token=polar_cst_abc"}),
+		"subscription_cancelled":      account("subscription_cancelled", map[string]any{"plan": "solo", "ends_at": "2026-10-27T14:00:00Z"}),
+		"subscription_ended":          account("subscription_ended", map[string]any{"plan": "solo", "ended_at": "2026-10-27T14:00:00Z", "retention_until": "2026-11-26T14:00:00Z"}),
+		"plan_changed":                account("plan_changed", map[string]any{"from_plan": "solo", "to_plan": "pro", "effective_at": "2026-09-27T15:04:00Z"}),
+		"egress_stopped":              account("egress_stopped", map[string]any{"plan": "solo", "egress_gb": 1002.4, "limit_gb": 250, "until": "2026-10-27T14:00:00Z"}),
+		"disk_over_plan":              account("disk_over_plan", map[string]any{"plan": "solo", "held_gb": 112.4, "limit_gb": 100}),
+		"machines_restarted":          machinesRestarted(),
+		"test":                        {Kind: notify.TestKind, Summary: "This is a test from repose.", Email: "u@example.com", Dashboard: dash},
+		"notify_channel_broken":       account("notify_channel_broken", map[string]any{"channel": "gchat", "space": "AAAAx1yZ", "since": "2026-10-12T09:30:00Z"}),
+		"notify_channel_broken_slack": account("notify_channel_broken", map[string]any{"channel": "slack", "space": "Repose", "since": "2026-11-30T09:30:00Z"}),
 	}
 }
 
@@ -178,7 +179,7 @@ func TestGoldenEmails(t *testing.T) {
 		}
 		// The test message is sent straight to the user, without the
 		// outbox's unsubscribe link.
-		transactional := events.AccountKinds[kind] || kind == notify.TestKind
+		transactional := events.AccountKinds[m.Kind] || kind == notify.TestKind
 		if strings.Contains(r.Text, "Stop these emails") != !transactional || strings.Contains(r.HTML, "Stop these emails") != !transactional {
 			t.Errorf("%s: unsubscribe line present=%v, transactional=%v", kind, !transactional, transactional)
 		}

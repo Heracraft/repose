@@ -38,6 +38,7 @@ import (
 	"github.com/heracraft/repose/internal/api/ratelimit"
 	"github.com/heracraft/repose/internal/api/say"
 	"github.com/heracraft/repose/internal/api/secrets"
+	"github.com/heracraft/repose/internal/api/slack"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/api/tokens"
 	"github.com/heracraft/repose/internal/api/triggers"
@@ -151,6 +152,9 @@ type Deps struct {
 	// nil makes every one of them answer 500, which is what a test that
 	// does not care gets.
 	WebhookRoutes *webhooks.Store
+	// Slack is the Slack app (DECISIONS I-1800); nil or unconfigured makes
+	// its routes answer `unavailable` and Slack's requests 503.
+	Slack *slack.Service
 }
 
 // ViewDialer is internal/api/edge's Dial, the one leg where the api dials
@@ -268,6 +272,10 @@ func New(d Deps) *Server {
 	// Reply links carry their own signed token, like the unsubscribe link.
 	s.route(s.user, "GET /v1/questions/reply", s.replyGet)
 	s.route(s.user, "POST /v1/questions/reply", s.replyPost)
+	// Slack's own calls carry its signature instead of a token (I-1800).
+	s.route(s.user, "GET /v1/slack/oauth", s.slackOAuth)
+	s.route(s.user, "POST /v1/slack/interactivity", s.slackInteractivity)
+	s.route(s.user, "POST /v1/slack/events", s.slackEvents)
 	s.user.HandleFunc("GET /healthz", s.healthz)
 	s.user.HandleFunc("GET /readyz", s.readyz)
 	// /metrics is not on this mux. The user listener sits behind the public

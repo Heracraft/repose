@@ -18,7 +18,8 @@ const FROM: Partial<Record<QuestionVia, string>> = {
 	cli: 'from the CLI',
 	email: 'by email',
 	ntfy: 'in ntfy',
-	gchat: 'in Google Chat'
+	gchat: 'in Google Chat',
+	slack: 'in Slack'
 };
 
 export interface ClosedLine {

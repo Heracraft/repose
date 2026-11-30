@@ -36,6 +36,7 @@ import type {
 	Samples,
 	SampleWindow,
 	Say,
+	SlackChannel,
 	Snapshot,
 	Trigger,
 	TriggerRun,
@@ -149,6 +150,10 @@ export const patchMe = (body: {
 		ntfy_url?: string | null;
 		gchat_url?: string | null;
 		hold_seconds?: number;
+		/** A channel id from slackChannels; "" goes back to a direct message. */
+		slack_channel?: string;
+		/** null removes the Slack app from the account and the workspace. */
+		slack?: null;
 	};
 	/** The account's GitHub answer (I-1340): login_copy false tells every
 	 * laptop to stop copying its gh login. token_expires_at is written
@@ -168,15 +173,23 @@ export const deleteMe = () => request<void>('/me', { method: 'DELETE' });
  */
 export const revokeAllCerts = () =>
 	request<{ revoked: number }>('/certs/revoke', { method: 'POST', body: { all: true } });
-/** Each channel that is on: ok or error, with why for ntfy and Google Chat. */
+/** Each channel that is on: ok or error, with why for ntfy, Google Chat and Slack. */
 export interface NotifyTestResult {
 	email?: 'ok' | 'error';
 	ntfy?: 'ok' | 'error';
 	ntfy_error?: string;
 	gchat?: 'ok' | 'error';
 	gchat_error?: string;
+	slack?: 'ok' | 'error';
+	slack_error?: string;
 }
 export const notifyTest = () => request<NotifyTestResult>('/me/notify-test', { method: 'POST' });
+/** Slack's "Add to Slack" page for this user, good for 15 minutes. */
+export const slackInstall = () =>
+	request<{ url: string }>('/me/slack/install', { method: 'POST' });
+/** The channels the Slack app can post to; conflict when Slack is not added. */
+export const slackChannels = () =>
+	request<{ channels: SlackChannel[] }>('/me/slack/channels').then((r) => r.channels);
 /** The account's machine.nix (DECISIONS I-490). */
 export const getPersonal = () => request<PersonalConfig>('/me/config');
 /** Saves machine.nix; base is the revision the text started from, refused with conflict when the account has another. */

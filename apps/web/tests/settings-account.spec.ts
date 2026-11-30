@@ -3,7 +3,7 @@
 // retention." The account is a section of Settings (DECISIONS I-578), and
 // Settings is four tabs: General, Notifications, Secrets, machine.nix (I-841).
 import { test, expect, type Page } from '@playwright/test';
-import { apiURLFromEnv, fail, failNext, signIn, unfail, cleanSlate } from './helpers';
+import { apiURLFromEnv, BASE_URL, fail, failNext, signIn, unfail, cleanSlate } from './helpers';
 
 cleanSlate();
 
@@ -124,6 +124,112 @@ test('the hold saves on change and comes back after a reload', async ({ page }) 
 	await page.getByLabel('A report waits before it reaches your phone').selectOption('120');
 	await expect(page.getByText('Hold saved.')).toBeVisible();
 	await shots(page, 'settings-notifications');
+});
+
+// ENG-291: Slack is added on Slack's own page, which sends the browser
+// back with ?slack=<result>. The test browser never reaches slack.com:
+// the route below answers for it as Slack would after an Add.
+test('Slack is added, posts to a channel, is tested and removed', async ({ page }) => {
+	// Three sets of four screenshots on top of the flow.
+	test.setTimeout(120_000);
+	await page.goto('/settings/notifications');
+	const section = page.locator('#slack');
+	await expect(section.getByRole('heading', { level: 2, name: 'Slack' })).toBeVisible();
+	await expect(
+		section.getByText(
+			'A direct message, or a channel you choose, for each notification. Questions are answered with their buttons.'
+		)
+	).toBeVisible();
+	await shots(page, 'settings-slack-off', '#slack');
+
+	const asked: string[] = [];
+	await page.route('https://slack.com/**', async (route) => {
+		asked.push(route.request().url());
+		await route.fulfill({
+			status: 302,
+			headers: { location: `${BASE_URL}/settings/notifications?slack=connected` }
+		});
+	});
+	await section.getByRole('button', { name: 'Add to Slack' }).click();
+	await expect(page.getByText('Slack connected.')).toBeVisible();
+	expect(asked).toHaveLength(1);
+	expect(asked[0]).toMatch(/^https:\/\/slack\.com\/oauth\/v2\/authorize\?/);
+	// The result is said once: the query is gone, so a reload is quiet.
+	await expect(page).toHaveURL('/settings/notifications');
+	await expect(section.getByText('Workspace Repose')).toBeVisible();
+
+	const channel = page.getByLabel('Messages go to');
+	await expect(channel).toHaveValue('');
+	await expect(channel.locator('option')).toHaveText(['Direct message', '#general', '#agents']);
+	await channel.selectOption('#agents');
+	await expect(page.getByText('Slack messages go to #agents.')).toBeVisible();
+	await page.reload();
+	await expect(page.getByLabel('Messages go to')).toHaveValue('C0AGENTS01');
+
+	// A refused change shows the api's message and puts the choice back.
+	await failNext('PATCH', '/me', 'invalid');
+	await page.getByLabel('Messages go to').selectOption('Direct message');
+	await expect(page.locator('[data-sonner-toast][data-type="error"]')).toBeVisible();
+	await expect(page.getByLabel('Messages go to')).toHaveValue('C0AGENTS01');
+
+	await page.getByRole('button', { name: 'Send test' }).click();
+	await expect(page.getByTestId('test-report')).toContainText(/sent by .*Slack\./);
+	await shots(page, 'settings-slack-on', '#slack');
+
+	// Remove asks first, since it uninstalls the app from the workspace.
+	await section.getByRole('button', { name: 'Remove…' }).click();
+	const confirm = page.getByTestId('confirm-remove-slack');
+	await expect(confirm).toHaveText(/Remove Slack\? The Repose app is uninstalled from Repose\./);
+	await expect(confirm.getByRole('button', { name: 'Keep it' })).toBeFocused();
+	await shots(page, 'settings-slack-remove', '#slack');
+	await confirm.getByRole('button', { name: 'Keep it' }).click();
+	await expect(confirm).toBeHidden();
+	await expect(section.getByRole('button', { name: 'Remove…' })).toBeFocused();
+	await section.getByRole('button', { name: 'Remove…' }).click();
+	await confirm.getByRole('button', { name: 'Remove', exact: true }).click();
+	await expect(page.getByText('Slack removed.')).toBeVisible();
+	await expect(section.getByRole('button', { name: 'Add to Slack' })).toBeVisible();
+	await expect(section.getByText('Workspace Repose')).toBeHidden();
+});
+
+test("Slack's answer when it was not added is one line, said once", async ({ page }) => {
+	for (const [result, text] of [
+		['cancelled', 'Slack was not added.'],
+		['expired', 'The Add to Slack link expired. Try again.'],
+		['failed', 'Slack refused the install. Try again.'],
+		['unavailable', 'Slack is not set up on this server.']
+	] as const) {
+		await page.goto(`/settings/notifications?slack=${result}`);
+		await expect(page.getByTestId('slack-return')).toHaveText(text);
+		await expect(page).toHaveURL('/settings/notifications');
+	}
+	await shots(page, 'settings-slack-unavailable', '#slack');
+	await page.reload();
+	await expect(page.locator('#slack h2')).toBeVisible();
+	await expect(page.getByTestId('slack-return')).toHaveCount(0);
+});
+
+test('a Slack install that stopped working offers Add to Slack again', async ({ page }) => {
+	await page.route(/\/v1\/me$/, async (route) => {
+		if (route.request().method() !== 'GET') return route.fallback();
+		const res = await route.fetch();
+		const me = await res.json();
+		me.notify.slack = {
+			workspace: 'Repose',
+			team_id: 'T0FAKE',
+			channel: { id: 'C0AGENTS01', name: 'agents' },
+			broken_at: '2026-11-20T10:00:00Z'
+		};
+		await route.fulfill({ response: res, json: me });
+	});
+	await page.goto('/settings/notifications');
+	const section = page.locator('#slack');
+	await expect(section.getByText(/^broken since \d{4}-\d\d-\d\d$/)).toBeVisible();
+	await expect(section.getByRole('button', { name: 'Add to Slack again' })).toBeVisible();
+	await expect(section.getByRole('combobox')).toHaveCount(0);
+	await expect(section.getByRole('button', { name: 'Remove…' })).toBeVisible();
+	await expect(page.getByLabel('Messages go to')).toHaveCount(0);
+	await shots(page, 'settings-slack-broken', '#slack');
 });
 
 test('a failed email toggle reverts the checkbox', async ({ page }) => {
@@ -259,7 +365,7 @@ test('each Settings tab holds its own sections, the account first', async ({ pag
 			'/settings/notifications',
 			// Hold sits after Email and before the channels (I-1282): it is
 			// about when, and the three below it about where.
-			['Email', 'Hold', 'ntfy', 'Google Chat', 'Test']
+			['Email', 'Hold', 'ntfy', 'Google Chat', 'Slack', 'Test']
 		],
 		['Secrets', '/settings/secrets', [/^(Secrets|\d+ secrets?)$/]],
 		// API tokens' head is its count too ("3 tokens"), and "API tokens"

@@ -1,0 +1,13 @@
+Slack notifications stopped
+
+Slack refused repose in the workspace Repose on 30 November 2026 at 09:30 UTC. The app was removed, its access was revoked, or the channel it posts in is gone.
+
+repose sends nothing to Slack until you add it again or choose another channel.
+
+Add Slack again
+  repose notify set --slack on
+
+Notification settings: https://repose.run/settings/notifications
+
+--
+repose. Open the dashboard: https://repose.run

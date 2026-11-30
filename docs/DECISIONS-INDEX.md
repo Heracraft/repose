@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1188 entries.
+1190 entries.
 
 ## Scope
 
@@ -1220,3 +1220,5 @@ pointer, not a summary.
 - **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
+- **I-1800** Slack is the fourth notification channel, a bot app the user adds in one click: it DMs the Slack user who added it (or posts in a channel they choose), a question's options are buttons that answer in Slack, a free question opens an answer dialog, only the user who added the app can answer, and the message is updated in place when the question closes anywhere (owner, 2026-11-29/30; slack builder, 2026-11-30) — L39971
+- **I-1802** `repose notify set --slack on|off|dm|CHANNEL` is Slack's one flag: `on` opens Slack's page in the browser and waits for the install, `off` removes it, `dm` and a channel name choose where messages go (slack builder, 2026-11-30) — L39983

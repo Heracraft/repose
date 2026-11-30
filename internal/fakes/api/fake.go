@@ -764,6 +764,8 @@ func (f *Fake) register() {
 	f.handle("PATCH /v1/me", f.patchMe)
 	f.handle("DELETE /v1/me", f.deleteMe)
 	f.handle("POST /v1/me/notify-test", f.notifyTest)
+	f.handle("POST /v1/me/slack/install", f.slackInstall)
+	f.handle("GET /v1/me/slack/channels", f.slackChannels)
 	f.handle("GET /v1/me/config", f.getPersonal)
 	f.handle("PUT /v1/me/config", f.putPersonal)
 	f.handle("GET /v1/me/config/revisions", f.listPersonal)

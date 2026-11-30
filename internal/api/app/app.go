@@ -39,6 +39,7 @@ import (
 	"github.com/heracraft/repose/internal/api/resume"
 	"github.com/heracraft/repose/internal/api/say"
 	"github.com/heracraft/repose/internal/api/secrets"
+	"github.com/heracraft/repose/internal/api/slack"
 	"github.com/heracraft/repose/internal/api/snapshots"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/api/temp"
@@ -77,6 +78,7 @@ type App struct {
 	questions    *questions.Service
 	say          *say.Service
 	routes       *webhooks.Store
+	slack        *slack.Service
 	triggers     *triggers.Store
 	triggerClock *triggers.Clock
 	resting      *resting.Service
@@ -262,7 +264,13 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			a.logs.AppendFrom(hostID, l.CommandId, int64(l.Seq), l.Line) // a line from another host is refused (I-1368)
 		},
 	})
-	senders := map[string]notify.Sender{"email": &notify.Email{APIKey: cfg.ResendAPIKey, From: cfg.NotifyFrom}, "ntfy": &notify.Ntfy{}, "gchat": &notify.GChat{}}
+	scfg := cfg.Slack
+	scfg.Dashboard = cfg.DashboardURL
+	a.slack = slack.NewService(a.pool, a.sec, scfg, log)
+	if !scfg.Enabled() {
+		log.Info("slack disabled until SLACK_CLIENT_ID, SLACK_CLIENT_SECRET and SLACK_SIGNING_SECRET are set (DECISIONS I-1800)", "event", "slack_disabled")
+	}
+	senders := map[string]notify.Sender{"email": &notify.Email{APIKey: cfg.ResendAPIKey, From: cfg.NotifyFrom}, "ntfy": &notify.Ntfy{}, "gchat": &notify.GChat{}, "slack": &notify.Slack{Svc: a.slack}}
 	a.outbox = notify.New(a.pool, senders, a.m, log)
 	a.outbox.Dashboard = cfg.DashboardURL
 	a.outbox.APIBase = cfg.APIResource
@@ -360,6 +368,7 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		// The webhook routes the edge serves (DECISIONS I-1110); the
 		// token's envelope is the secrets store's, so it takes it.
 		WebhookRoutes: a.routes,
+		Slack:         a.slack,
 		Triggers:      a.triggers,
 		Tokens:        tokens.NewStore(a.pool),
 		// The http process cannot send a command (I-1162), so a changed
