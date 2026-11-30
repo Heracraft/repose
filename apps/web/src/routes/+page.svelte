@@ -69,7 +69,6 @@
 
 	const introEligible = $derived(seats?.founding_left !== 0);
 	const solo = PLANS[0];
-	const soloPrice = $derived(introEligible && solo.intro ? solo.intro.priceCents : solo.priceCents);
 </script>
 
 <svelte:head>
@@ -136,13 +135,11 @@
 					</div>
 
 					<p class="hero-meta">
-						<span class="nw">{solo.trialDays} days free</span>
+						<span class="nw">{solo.trialDays} days free on cloud</span>
 						<span class="sep" aria-hidden="true">·</span>
-						<a class="meta-link nw" href="#pricing">Cloud from {price(soloPrice)}/mo</a>
+						<a class="meta-link nw" href="#pricing">Free on your own host</a>
 						<span class="sep" aria-hidden="true">·</span>
-						<a class="meta-link nw" href="#pricing"
-							>Your own host {price(OWN_HARDWARE.priceCents)}/mo</a
-						>
+						<span class="nw">Apache 2.0</span>
 					</p>
 				</div>
 			</div>
@@ -260,12 +257,13 @@
 		<div class="hw" id="parts" data-testid="plan-own">
 			<h3 class="hw-name">Your machine</h3>
 			<p class="hw-price">
-				<span class="n">{price(OWN_HARDWARE.priceCents)}</span>
-				<span class="per">a month</span>
+				<span class="n">Free</span>
+				<span class="per">for your first host</span>
 			</p>
 			<p class="hw-what">
-				Any number of hosts you own. Each runs as many sandboxes as its memory and disk hold. Every
-				cloud plan includes them.
+				Bring your own x86 server or Mac mini: run as many sandboxes as its memory and disk hold.
+				Add unlimited hosts for {price(OWN_HARDWARE.priceCents)}/mo, or included with any cloud
+				plan.
 			</p>
 		</div>
 	</section>

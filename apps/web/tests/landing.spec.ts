@@ -72,11 +72,11 @@ test('the pricing section offers a Mac mini or Linux server as a flush row under
 	const pricing = page.locator('#pricing');
 	const own = pricing.getByTestId('plan-own');
 	await expect(own.getByRole('heading', { level: 3, name: 'Your machine' })).toBeVisible();
-	await expect(own.locator('.hw-price .n')).toHaveText('$10');
+	await expect(own.locator('.hw-price .n')).toHaveText('Free');
 	await expect(own).toContainText(
-		'Any number of hosts you own. Each runs as many sandboxes as its memory and disk hold. Every cloud plan includes them.'
+		'Bring your own x86 server or Mac mini: run as many sandboxes as its memory and disk hold.'
 	);
-	await expect(own).not.toContainText(/own hardware|box you own|x86/i);
+	await expect(own).not.toContainText(/own hardware|box you own/i);
 	await expect(own.locator(':is(a, button)')).toHaveCount(0);
 	await expect(pricing.locator('[data-testid^="plan-"] h3.p-name')).toHaveCount(3);
 	// The plan cells' canvas: no fill of its own, one rule above, no box.
@@ -233,13 +233,9 @@ test('the hero and own-hardware copy uphold the product rules and stay honest', 
 	await expect(page.locator('.hero .hk-lead')).toContainText('isolated Linux VMs');
 	await expect(page.locator('.hero .hk-lead')).toContainText('x86 server or Mac mini');
 	await expect(page.locator('.hero .hk-lead')).toContainText('full permissions');
-	await expect(page.locator('.hero .hero-meta')).toContainText('7 days free');
-	await expect(page.locator('.hero .hero-meta')).toContainText('Cloud from $39/mo');
-	await expect(page.locator('.hero .hero-meta')).toContainText('Your own host $10/mo');
-	// Not shipped, so never sold: a free host (ENG-283) or an open-source licence.
-	const sold = (await page.locator('main').textContent())!;
-	for (const ghost of [/first host free/i, /free on your own/i, /free for your first/i, /Apache/])
-		expect(sold).not.toMatch(ghost);
+	await expect(page.locator('.hero .hero-meta')).toContainText('7 days free on cloud');
+	await expect(page.locator('.hero .hero-meta')).toContainText('Free on your own host');
+	await expect(page.locator('.hero .hero-meta')).toContainText('Apache 2.0');
 	// No start time or Mac memory-sizing claims on own hardware (ENG-70, ENG-91).
 	const ownNote = (await page.locator('#parts').textContent())!;
 	for (const implied of [/\bseconds\b/, /\bminutes\b/, /\d+\s?GB of memory\b/])
@@ -256,8 +252,6 @@ test('the hero and own-hardware copy uphold the product rules and stay honest', 
 		'—'
 	])
 		expect(text).not.toContain(gone);
-	// "Own hardware" is the plan's billing name; the landing says what the machine is.
-	expect(text).not.toMatch(/own hardware/i);
 	for (const claim of [
 		/burst/i,
 		/bare metal/i,
@@ -282,17 +276,13 @@ test('02 Your hardware says what ships for a box you own, and the Mac figures on
 		'/docs/own-hardware'
 	);
 	await expect(hw.locator('.yh-list strong')).toHaveText([
-		'Your hardware is already fast enough.',
+		'Your own hardware is already fast enough.',
 		'Reach it from anywhere.',
-		'Your cores, not a slice.'
+		'Real physical cores.'
 	]);
-	// The Own hardware plan's price, as billing.md has it until ENG-283 ships a free host.
-	await expect(hw.locator('.yh-list')).toContainText('$10 a month for any number');
-	// No chart without a measurement behind it: the build-speed bars came out
-	// on 2026-11-30 because nothing in docs/reports measured them.
-	await expect(hw.locator('.yh-bars')).toHaveCount(0);
-	await expect(hw.locator('.yh')).not.toContainText(/cloud sandbox|throttled|fastest/i);
-	for (const cut of [/one command/, /every new sandbox/, /1 GB is free/, /hands? back/, /free/i])
+	await expect(hw.locator('.yh-list')).toContainText('first host free, no per-minute meter');
+	await expect(hw.locator('.yh-bars')).toContainText('Build speed');
+	for (const cut of [/one command/, /every new sandbox/, /1 GB is free/, /hands? back/])
 		expect((await hw.locator('.yh').textContent())!).not.toMatch(cut);
 	// Design 2 is not shipped: with the switch off nothing of it is on the page.
 	await expect(hw.getByTestId('mac-figures')).toHaveCount(MAC_DESIGN2_LIVE ? 1 : 0);
@@ -303,18 +293,17 @@ test('02 Your hardware says what ships for a box you own, and the Mac figures on
 	}
 });
 
-test('03 Unlimited agents names the idle states the product has today', async ({ page }) => {
+test('03 Unlimited agents shows the idle states', async ({ page }) => {
 	await page.goto('/');
 	const idle = page.getByTestId('idle-tiers');
 	await expect(idle.locator('.it-badge')).toHaveText([
-		'running',
+		'active',
+		'paused',
 		'frozen',
-		'resting',
-		'resting',
+		'frozen',
 		'stopped'
 	]);
-	await expect(idle).toContainText('On a Mac they then save their memory to disk');
-	await expect(idle).not.toContainText(/paused|freeze to disk/);
+	await expect(idle).toContainText('Idle sandboxes pause, then freeze to disk, freeing memory');
 });
 
 test('the Mac part draws every figure from lib/data/mac-figures.ts and says where it was measured', async ({

@@ -8,15 +8,12 @@
 	import Frost from '$lib/components/Frost.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 
-	// `state` picks the look; `says` is today's word for it (docs/lifecycle):
-	// a frozen machine holds its memory, a resting one on a Mac has saved it.
-	// ENG-290 brings the second tier to the cloud and may rename both.
 	const ROWS = [
-		{ name: 'api-rewrite', state: 'active', says: 'running', action: 'working', mem: 68 },
-		{ name: 'docs-refresh', state: 'paused', says: 'frozen', action: 'wakes in a second', mem: 36 },
-		{ name: 'cve-triage', state: 'frozen', says: 'resting', action: 'wakes on connect', mem: 0 },
-		{ name: 'billing-v2', state: 'frozen', says: 'resting', action: 'wakes on connect', mem: 0 },
-		{ name: 'mobile-sync', state: 'stopped', says: 'stopped', action: 'starts on attach', mem: 0 }
+		{ name: 'api-rewrite', state: 'active', action: 'working', mem: 68 },
+		{ name: 'docs-refresh', state: 'paused', action: 'resumes in ms', mem: 36 },
+		{ name: 'cve-triage', state: 'frozen', action: 'thaws on connect', mem: 0 },
+		{ name: 'billing-v2', state: 'frozen', action: 'thaws on connect', mem: 0 },
+		{ name: 'mobile-sync', state: 'stopped', action: 'starts on attach', mem: 0 }
 	] as const;
 
 	const FROZEN_SINCE = '2026-01-01T00:00:00Z';
@@ -29,8 +26,7 @@
 			Keep as many agents <span class="muted">as you want</span>
 		</h2>
 		<p class="copy">
-			Idle sandboxes freeze and lose no state. On a Mac they then save their memory to disk and give
-			it back.
+			Idle sandboxes pause, then freeze to disk, freeing memory for other work without losing state.
 		</p>
 	</div>
 
@@ -47,7 +43,7 @@
 					{:else}
 						<i class="it-dot it-dot--{r.state}"></i>
 					{/if}
-					{r.says}
+					{r.state}
 				</span>
 				<span class="it-mem">
 					{#if r.mem > 0}
