@@ -291,7 +291,7 @@ test('02 Your hardware says what ships for a box you own, and the Mac figures on
 	await expect(hw.locator('.yh-bars')).toContainText('Build speed');
 	for (const cut of [/one command/, /every new sandbox/, /1 GB is free/, /hands? back/])
 		expect((await hw.locator('.yh').textContent())!).not.toMatch(cut);
-	// Design 2 is not shipped: with the switch off nothing of it is on the page.
+	// The Mac figures are off (owner, 2026-11-30); with the switch off nothing of them is on the page.
 	await expect(hw.getByTestId('mac-figures')).toHaveCount(MAC_DESIGN2_LIVE ? 1 : 0);
 	if (!MAC_DESIGN2_LIVE) {
 		const text = (await hw.textContent())!;
@@ -313,7 +313,7 @@ test('03 Unlimited agents shows the idle states', async ({ page }) => {
 	await expect(idle).toContainText('Idle sandboxes pause, then freeze to disk, freeing memory');
 });
 
-test('the Mac part is titles and bars, every figure from lib/data/mac-figures.ts, and says where it was measured', async ({
+test('the Mac part draws every figure from lib/data/mac-figures.ts and says where it was measured', async ({
 	page
 }) => {
 	test.skip(!MAC_DESIGN2_LIVE, 'design 2 is not shipped: MAC_DESIGN2_LIVE is off');
@@ -323,6 +323,9 @@ test('the Mac part is titles and bars, every figure from lib/data/mac-figures.ts
 	await expect(mac.getByRole('heading', { level: 3, name: /^And on a Mac/ })).toHaveText(
 		'And on a Mac, each sandbox is its own VM'
 	);
+	await expect(mac.locator('.mf-where')).toContainText(
+		`Measured on ${MEASURED.machine}, ${MEASURED.date}.`
+	);
 	await expect(mac.locator('ul.mf .item-title')).toHaveText([
 		'Start in seconds',
 		'Restore a snapshot in seconds',
@@ -331,23 +334,29 @@ test('the Mac part is titles and bars, every figure from lib/data/mac-figures.ts
 	]);
 	// Each value on the page is the data file's, formatted once.
 	const vals = (await mac.locator('.mf-val').allTextContents()).map((t) => t.trim());
-	for (const c of [START, SNAPSHOT, REST, RESTART]) {
+	for (const c of [START, SNAPSHOT, REST.chart, RESTART]) {
 		for (const r of c.rows) {
 			expect(vals).toContain(figure(r.own, c.unit) + (r.ownSays ?? ''));
 			expect(vals).toContain(figure(r.nested, c.unit) + (r.nestedSays ?? ''));
 		}
 	}
-	// Titles and bars only (owner, 2026-11-30): no paragraph, no caption,
-	// and the head says where it was measured, nothing more.
-	await expect(mac.locator('ul.mf .copy, .mf-note')).toHaveCount(0);
-	await expect(mac.locator('ul.mf > li')).toHaveText([
-		/^\s*2\.1\s*Start\s*Start in seconds\s*New sandbox from your repo/,
-		/^\s*2\.2\s*Snapshots\s*Restore a snapshot in seconds\s*Take a snapshot/,
-		/^\s*2\.3\s*Memory\s*Stopped sandboxes give memory back\s*Memory held once stopped/,
-		/^\s*2\.4\s*Restart\s*Restart and keep memory\s*Restart to sandboxes back/
-	]);
-	await expect(mac.locator('.mf-where')).toHaveText(
-		`Measured on ${MEASURED.machine}, ${MEASURED.date}.`
+	await expect(mac.locator('ul.mf .copy').nth(0)).toContainText(
+		`your next command wakes it in ${seconds(REST.pauseWake)}`
+	);
+	await expect(mac.locator('ul.mf .copy').nth(0)).toContainText(
+		`the next command then wakes it in ${seconds(REST.wake)}`
+	);
+	// The conditions travel with the figures (own-hardware.md): memory goes
+	// back at rest only after 30 minutes and while the screen is unlocked,
+	// and a restart through repose needs the screen unlocked.
+	await expect(mac.locator('ul.mf .copy').nth(0)).toContainText(
+		"After 30 minutes, while the Mac's screen is unlocked"
+	);
+	await expect(mac.locator('ul.mf .copy').nth(1)).toContainText(
+		"It needs the Mac's screen unlocked."
+	);
+	await expect(mac.locator('.mf-note')).toHaveText(
+		[START.note, SNAPSHOT.note, REST.chart.note, RESTART.note].filter((n): n is string => !!n)
 	);
 	// A bar's length is its figure on its chart's axis.
 	const startBar = mac.locator('.mf-chart').first().locator('.mf-own').first();

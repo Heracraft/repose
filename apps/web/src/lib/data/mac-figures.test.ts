@@ -29,7 +29,7 @@ describe('mac-figures', () => {
 	});
 
 	it('every figure is measured (n >= 1, lo <= hi) and fits its axis', () => {
-		const charts: Chart[] = [START, SNAPSHOT, REST, RESTART];
+		const charts: Chart[] = [START, SNAPSHOT, REST.chart, RESTART];
 		for (const c of charts) {
 			expect(c.max % c.step).toBe(0);
 			for (const r of c.rows) {
@@ -41,6 +41,8 @@ describe('mac-figures', () => {
 			}
 			expect(ticks(c).at(-1)).toBe(c.max);
 		}
+		expect(REST.wake.n).toBeGreaterThanOrEqual(1);
+		expect(REST.pauseWake.n).toBeGreaterThanOrEqual(1);
 	});
 
 	it('the claims in the titles hold for the figures', () => {
@@ -48,9 +50,8 @@ describe('mac-figures', () => {
 		expect(SNAPSHOT.rows[1].own.hi).toBeLessThan(10);
 		expect(SNAPSHOT.rows[1].own.hi).toBeLessThan(SNAPSHOT.rows[1].nested.lo);
 		// "Stopped sandboxes give memory back"
-		expect(REST.rows[0].label).toMatch(/stopped/);
-		expect(REST.rows[0].own.hi).toBe(0);
-		expect(REST.rows[0].nested.lo).toBeGreaterThan(0);
+		expect(REST.chart.rows[0].label).toMatch(/stopped/);
+		expect(REST.chart.rows[0].own.hi).toBe(0);
 		// "Start in seconds": under a minute, and starting from faster than the nested layout
 		for (const r of START.rows) {
 			expect(r.own.hi).toBeLessThan(60);
@@ -58,17 +59,16 @@ describe('mac-figures', () => {
 		}
 		// A stopped one starts ahead of the nested layout's fastest run.
 		expect(START.rows[1].own.hi).toBeLessThan(START.rows[1].nested.lo);
-		// "Restart and keep memory": the shipped restart through repose kept
-		// every machine's memory (12 of 12); the nested layout kept none.
+		// "Restart and keep memory": the shipped restart kept every machine's
+		// memory (12 of 12), and the note says which restarts do not.
 		expect(RESTART.rows[0].ownSays).toBe('memory kept');
-		expect(RESTART.rows[0].nestedSays).toBe('memory lost');
+		expect(RESTART.note).toMatch(/Apple menu/);
+		expect(RESTART.note).not.toMatch(/refused/);
+		// A wake from a rest on disk takes longer than one from a pause.
+		expect(REST.pauseWake.hi).toBeLessThan(REST.wake.lo);
 	});
 
-	it('says nothing but titles and bars: no chart carries a note', () => {
-		for (const c of [START, SNAPSHOT, REST, RESTART]) expect(Object.keys(c)).not.toContain('note');
-	});
-
-	it('is on the page: design 2 shipped', () => {
-		expect(MAC_DESIGN2_LIVE).toBe(true);
+	it('is off the page: the owner hid it (2026-11-30); the cut version waits on landing-macband-cut', () => {
+		expect(MAC_DESIGN2_LIVE).toBe(false);
 	});
 });
