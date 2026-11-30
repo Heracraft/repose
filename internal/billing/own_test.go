@@ -263,7 +263,7 @@ func TestOwnHardwareUsageAndLimits(t *testing.T) {
 	if n, ml := hosts(none), billing.LimitsFor(user(t, pool, none), nil).Hosts; n != billing.UnlimitedHosts || ml != n {
 		t.Fatalf("an account with no plan and its trial to come: the route allows %d, /me says %d", n, ml)
 	}
-	if _, err := pool.Exec(ctx, "update users set own_trial_ends_at = now() - interval '1 hour' where id = $1", none.UserID); err != nil {
+	if _, err := pool.Exec(ctx, "update users set own_trial_ends_at = '2026-10-01T00:00:00Z' where id = $1", none.UserID); err != nil {
 		t.Fatal(err)
 	}
 	if n, ml := hosts(none), billing.LimitsFor(user(t, pool, none), nil).Hosts; n != 0 || ml != 0 {
