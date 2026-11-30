@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '$lib/api/errors';
-import { TEXT_CAP, failedProblem, machineProblem, sayRefusal } from './say';
+import { TEXT_CAP, failedProblem, machineProblem, sayRefusal, shortProblem } from './say';
 
 const repo = join(__dirname, '..', '..', '..', '..');
 const guestSource = readFileSync(join(repo, 'internal', 'guestd', 'sample', 'say.go'), 'utf8');
@@ -180,6 +180,22 @@ describe('failedProblem', () => {
 			expect(p?.text, reason).not.toContain('--');
 		}
 		expect(failedProblem({})).toBeUndefined();
+	});
+});
+
+// rv-web pass 2 P3-5: an older failed message keeps what was in the way
+// and drops the instruction and the command.
+describe('shortProblem', () => {
+	it('keeps what was in the way, without the instruction or the command', () => {
+		expect(
+			shortProblem({
+				text: 'claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with the command below, then send the message again.',
+				command: 'repose attach todo-app -w claude'
+			})
+		).toEqual({ text: 'claude is asking whether you trust the folder it started in.' });
+		expect(shortProblem({ text: 'claude closed before your message went in.' })).toEqual({
+			text: 'claude closed before your message went in.'
+		});
 	});
 });
 

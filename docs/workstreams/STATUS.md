@@ -995,3 +995,4 @@ month the line is dated in.
 - 2026-11-30 agent-int builder ai-relay, branch ai-relay-rv2: rv-cli pass 2 P3-1 (relay on/off line true whatever the host) and the relay's part of P3-2 (refusal no longer opens with the slug). Not done: nothing of these.
 - 2026-11-30 ai-agy review pass 2 (webhooks.spec.ts:163, rv-cli pass 2 P2 and P3-3), branch ai-agy-rv2: DONE, merged into agent-int c7e37328 and approved. Not done: whether agy runs a prompt given at start once its sign-in is done (needs a signed-in agy)
 - 2026-11-30 agent-int builder ai-relay, branch ai-relay-rv3: rv-web pass 2 P3-2 (the relay row links to when a change applies). Not done: nothing of this.
+2026-11-30 | agent-int ai-web-2 | ai-web | done | rv-web pass 2 P3-1, P3-3, P3-4, P3-5 (I-1784 pass 2): ended sessions keep their names, To not cut at 390, refusal clears on To change, only the newest failure keeps its command. Not done: an ended session's start is kept per browser, not on the server.
