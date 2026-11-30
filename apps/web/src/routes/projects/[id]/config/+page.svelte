@@ -443,6 +443,14 @@
 				<span class="cfact" data-testid="relay-count"
 					>{relay.messages_24h} {relay.messages_24h === 1 ? 'message' : 'messages'} in the last 24 hours</span
 				>
+				<!-- When an untick applies depends on the host's release (I-1786),
+				     which the page cannot tell: the docs say it once. -->
+				<a
+					class="hk-link"
+					data-testid="relay-when"
+					href={resolve('/docs/[slug]', { slug: 'agents' }) + '#agents-that-talk-to-each-other'}
+					>When a change applies</a
+				>
 			</div>
 		{/if}
 		{#if erofs && oldMenu.length}
