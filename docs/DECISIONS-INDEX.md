@@ -10,7 +10,11 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
+<<<<<<< HEAD
 1200 entries.
+=======
+1197 entries.
+>>>>>>> d21e606f2e95780475080131cebba3603b5b8f94
 
 ## Scope
 
@@ -1215,6 +1219,7 @@ pointer, not a summary.
 - **I-1718** Dashboard sweep, batch 2: temporary machines' snapshots, Messages to the latest 3, a webhook route's deliveries, the browser view's paste and full screen, and the suite's per-file host reset (sweep-dash, 2026-11-27) — L39909
 - **I-1720** A `repose run` with no terminal, from a folder that is not a git repository, that would make a new machine and names none, is refused with exit 2 before anything is made; named, or with `--temp`, it makes the empty machine as before (sweep-cli, board sweep 2, 2026-11-27) — L39917
 - **I-1722** What the CLI tells a customer about money and about a host that cannot join: `repose login --status` names the next charge or the trial's end beside the plan, and an own host that never registered and whose join token has expired is "never finished installing", not "has not registered yet" (sweep-cli, board sweep 2, 2026-11-27) — L39923
+<<<<<<< HEAD
 - **I-1730** The landing page is reworked around user value rather than internal architecture comparisons: the hero pairs a left-aligned header with `Wreck` on desktop (and a compact 3-row undo summary on mobile), followed by horizontal scroll-expanding use-case cards (Development, Scheduled, Webhooks), a trimmed 2-column Your hardware band with a longer-is-faster build-speed bar (`Your Mac mini`, `repose Cloud`, `Average cloud sandbox`), a 2-column Unlimited agents band using the real dashboard `Frost` component (`active -> paused -> frozen`), a No lock-in band (`repose attach`, Claude Code Desktop, Terminal, t3code, mixed agents), and Pricing without the live seats-left counter (landing-v2, 2026-11-28) — L39929
 - **I-1728** What the CLI says when a Mac host stands between the user and a machine is said at once and plainly: a machine the locked Mac keeps saved answers with the gateway's own sentence the moment ssh has it, an offline host is "Your Mac NAME is offline." and the one thing to do, a full Mac whose memory resting machines hold says they rest and names them, and `repose host restart` restarts through the api when it can, so the machines read parked while the Mac restarts (d2-install, 2026-11-27) — L39930
 - **I-1734** Placement on a host repose runs asks for the class's memory and hostd's 512 MiB overhead, the figure hostd admits a guest with; a host an account owns is asked as before (sweep-cli, board sweep 3, 2026-11-29) — L39938
@@ -1232,3 +1237,19 @@ pointer, not a summary.
 - **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40048
 - **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40056
 - **I-1812** The dashboard's origin and its www twin carry credentials; every other origin stays `*`, and the fake api mirrors it (sw-browser, ENG-310, 2026-11-30) — L40069
+=======
+- **I-1728** What the CLI says when a Mac host stands between the user and a machine is said at once and plainly: a machine the locked Mac keeps saved answers with the gateway's own sentence the moment ssh has it, an offline host is "Your Mac NAME is offline." and the one thing to do, a full Mac whose memory resting machines hold says they rest and names them, and `repose host restart` restarts through the api when it can, so the machines read parked while the Mac restarts (d2-install, 2026-11-27) — L39928
+- **I-1734** Placement on a host repose runs asks for the class's memory and hostd's 512 MiB overhead, the figure hostd admits a guest with; a host an account owns is asked as before (sweep-cli, board sweep 3, 2026-11-29) — L39936
+- **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
+- **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
+- **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
+- **I-1748** A broken download between releases is caught by monitors outside GitHub, not by a chat post from release-assets.yml (conductor ruling on ENG-99, 2026-11-29) — superseded by I-942 and I-944; L39971
+- **I-1744** A permission prompt notifies nobody; it stays where questions are seen (owner, 2026-11-28; sw-notify, 2026-11-29) — L39977
+- **I-1742** How I-1738 and I-1740 are built: the lock question's edges, the offer as a [y/N] question, `waiting_for_host.hosted_allowed` and `detail.host_count`, and the offline host's one action (sw-mac, 2026-11-29) — L39991
+- **I-1746** A host is listed with what it has and what it is now, and a removed host's name taken again starts clean (sw-hostls, board sweep, 2026-11-29) — L40000
+- **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40009
+- **I-1750** A new user's first `repose run` asks where the machine runs, cloud first and a Linux box or Mac mini second, instead of opening the billing page; `repose host add` logs in inline as `repose run` does and, with no plan, waits for one; `repose login` names no plan (owner, 2026-11-28; sw-firstrun, board sweep 2026-11-29) — L40017
+- **I-1756** The erofs guest's `/etc/tmux.conf` loads clean, and the image build refuses a line its tmux does not take (ENG-207, 2026-11-29) — L40030
+- **I-1792** The Ubuntu (erofs) base ships tmux 3.7c, built from its release tarball pinned by sha256, and the build refuses a tmux before 3.5 (ENG-301, 2026-11-29) — L40039
+- **I-1794** On a guest whose tmux is before 3.5, the CLI attaches to the project's session itself, not through a grouped session destroyed on detach (ENG-301, 2026-11-29) — L40048
+>>>>>>> d21e606f2e95780475080131cebba3603b5b8f94

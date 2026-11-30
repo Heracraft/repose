@@ -45,7 +45,9 @@ func (f *Fake) refuseNoRuntimeHost(runtime string) *apiError {
 	if f.noRuntimeHost == "" || f.noRuntimeHost != runtime {
 		return nil
 	}
-	hostedAllowed := f.hostLimit == nil || *f.hostLimit <= 0
+	// The plan's FleetAllowed, as ops/place.go sends t.Fleet: false on
+	// the Own hardware plan however a test chose it.
+	hostedAllowed := f.hostedAllowed()
 	return errf("capacity", "no host with capacity").withDetail(map[string]any{"reason": "no_runtime_host", "hosted_allowed": hostedAllowed})
 }
 

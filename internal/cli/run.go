@@ -2320,13 +2320,14 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			return nil, exitf(ExitPaymentRequired, "%s", paymentRequiredMessage(apiErr))
 		}
 		if errors.As(err, &apiErr) && apiErr.Code == "capacity" {
-			if !offeredHosted && offersHosted(apiErr, opts.Host) && e.canOfferHosted() {
+			ownTried := req.Placement != "hosted" && ownRefused(ctx, e, apiErr, opts.Host)
+			if !offeredHosted && offersHosted(apiErr, opts.Host, ownTried) && e.canOfferHosted() {
 				// The account's own host cannot take it now (I-1740): said
 				// in one line, and repose's servers offered instead of a
 				// refusal.
 				offeredHosted = true
 				pr.Fail()
-				if ok, aerr := askHosted(ctx, plainLines(apiErr.Message, "")+"\n"+hostedQuestion); aerr != nil {
+				if ok, aerr := askHosted(ctx, refusalLine(apiErr)+"\n"+hostedQuestion); aerr != nil {
 					return nil, aerr
 				} else if ok {
 					req.Placement, req.Host = "hosted", ""
@@ -2336,7 +2337,7 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 				// A no is exit 1, as every question's no (I-614).
 				return nil, exitf(ExitGeneric, "Not created.")
 			}
-			return nil, exitf(ExitCapacity, "%s", createRefusal(apiErr, opts.Host))
+			return nil, exitf(ExitCapacity, "%s", createRefusal(apiErr, opts.Host, ownTried))
 		}
 		if errors.As(err, &apiErr) && apiErr.Code == "conflict" {
 			// A name held by a project still being destroyed (`repose rm`
@@ -2422,26 +2423,31 @@ const hostRepose = "repose"
 // `capacity` (DECISIONS I-1390). The api's own words name the cause: a
 // host of the user's that has not registered or answered, or a fleet
 // with no room. When it is the user's host and their plan sells memory
-// on repose's servers, the way out is named, unless --host already
-// chose; a fleet with no room keeps I-724's sentence, the one lever that
-// works for it.
-func createRefusal(apiErr *APIError, host string) string {
+// on repose's servers, the way out is named in one line, the same line
+// for every refusal that can be offered (hostedHint), unless --host
+// already chose; a fleet with no room keeps I-724's sentence, the one
+// lever that works for it. ownTried is whether a host of the user's own
+// is what refused (ownRefused): when repose's servers refused, they are
+// not a way out.
+func createRefusal(apiErr *APIError, host string, ownTried bool) string {
 	reason, _ := apiErr.Detail["reason"].(string)
 	if reason == "no_runtime_host" {
 		// No host runs this kind of machine (I-1464): stopping one frees
-		// nothing, so the room sentence would be false (I-1538).
-		next := ""
-		if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && host == "" {
-			next = "`repose run --host " + hostRepose + "` tries repose's servers."
+		// nothing, so the room sentence would be false (I-1538). Repose's
+		// servers are named when the plan runs machines there and they did
+		// not refuse it already, --host naming a host of the user's
+		// included; otherwise the one thing left is to tell us.
+		if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && ownTried {
+			return plainLines(noRuntimeHost, hostedHint)
 		}
-		return withNext(noRuntimeHost, next)
+		return noRuntimeHost + "\n" + noRuntimeHostAction
 	}
 	if reason != "no_own_host" {
 		return capacityRefusal(apiErr)
 	}
 	alt := ""
-	if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && host == "" {
-		alt = "run it on repose's servers: repose run --host " + hostRepose
+	if offersHosted(apiErr, host, true) {
+		alt = hostedHint
 	} else if offlineAlone(apiErr) {
 		// With no other way out, the host's state and its one action
 		// (I-1740): the api's sentence says only how long it has been
@@ -2449,6 +2455,40 @@ func createRefusal(apiErr *APIError, host string) string {
 		alt = offlineAction
 	}
 	return plainLines(apiErr.Message, alt)
+}
+
+// hostedHint is the offer of repose's servers off a terminal, where
+// hostedQuestion cannot be asked: one line, the same for every refusal
+// that can be offered.
+const hostedHint = "run it on repose's servers: repose run --host " + hostRepose
+
+// noRuntimeHostAction is what is left when no host the account may use
+// runs its kind of machine: hosts run the kinds they were set up for, so
+// it is ours to fix (troubleshooting.md).
+const noRuntimeHostAction = "Tell us on the feedback board: https://repose.fider.io"
+
+// refusalLine is a refusal the offer follows, as the line before the
+// question.
+func refusalLine(apiErr *APIError) string {
+	if reason, _ := apiErr.Detail["reason"].(string); reason == "no_runtime_host" {
+		return noRuntimeHost
+	}
+	return plainLines(apiErr.Message, "")
+}
+
+// ownRefused is whether a host of the account's own is what refused a
+// create: always for no_own_host, and for no_runtime_host when the
+// create went to the account's hosts (newOnOwnHost), not to repose's
+// servers. The api's no_runtime_host does not say which refused.
+func ownRefused(ctx context.Context, e *Env, apiErr *APIError, host string) bool {
+	switch reason, _ := apiErr.Detail["reason"].(string); reason {
+	case "no_own_host":
+		return true
+	case "no_runtime_host":
+		_, own := newOnOwnHost(ctx, e, host)
+		return own
+	}
+	return false
 }
 
 // offlineAction is the one thing to do about a host of your own that
@@ -2467,11 +2507,13 @@ func offlineAlone(apiErr *APIError) bool {
 
 // offersHosted is whether a create refused by the account's own host
 // may be made on repose's servers instead (I-1740): the host refused
-// it, the plan runs machines there, and --host did not name a place.
-func offersHosted(apiErr *APIError, host string) bool {
+// it (full, offline, never installed, or it does not run the account's
+// kind of machine, ownTried), the plan runs machines there, and --host
+// did not name a place.
+func offersHosted(apiErr *APIError, host string, ownTried bool) bool {
 	reason, _ := apiErr.Detail["reason"].(string)
 	allowed, _ := apiErr.Detail["hosted_allowed"].(bool)
-	return reason == "no_own_host" && allowed && host == ""
+	return (reason == "no_own_host" || reason == "no_runtime_host") && ownTried && allowed && host == ""
 }
 
 // hostedQuestion is that offer.

@@ -486,7 +486,8 @@ func TestHostAddWithNoPlanWaitsForOne(t *testing.T) {
 	if err := HostAddCmd(context.Background(), e, "box-1"); err != nil {
 		t.Fatalf("after the plan: %v (%s)", err, errOut.String())
 	}
-	if want := "A host of your own needs Own hardware, or any cloud plan.\nWaiting for a plan at " + billingURL + "...\n"; !strings.HasPrefix(errOut.String(), want) {
+	// The api's sentence, without the address the wait line says next.
+	if want := "A host of your own needs a plan. Own hardware is $10 a month for any number of hosts, and Solo, Plus and Pro include them.\nWaiting for a plan at " + billingURL + "...\n"; !strings.HasPrefix(errOut.String(), want) {
 		t.Fatalf("stderr %q, want it to start %q", errOut.String(), want)
 	}
 	if strings.TrimSpace(out.String()) == "" {

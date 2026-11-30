@@ -117,7 +117,9 @@ func TestCreateOnAFullHostOffersReposeServers(t *testing.T) {
 	if err := runRun(ctx, e, RunOptions{Name: "todo-app", NoSync: true, NoAttach: true}, false); err != nil {
 		t.Fatalf("run after yes: %v", err)
 	}
-	if len(*asked) != 1 || !strings.HasPrefix((*asked)[0], "Your Mac mac-mini is full.\nStop a machine there.\nRun it on repose's servers instead?") {
+	// No machine of the account's is on it, so stopping one frees
+	// nothing: what it has and what a machine needs (cr-customer P3-4).
+	if len(*asked) != 1 || !strings.HasPrefix((*asked)[0], "Your Mac mac-mini has 0.1 GB free and a machine needs 1 GB.\nFree memory on it.\nRun it on repose's servers instead?") {
 		t.Fatalf("asked %q", *asked)
 	}
 	if p := bySlug(listed(t, e), "todo-app"); p == nil || p.Placement != "hosted" {

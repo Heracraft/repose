@@ -2051,6 +2051,9 @@ func roomWhy(r scheduler.Room, class string, short bool) string {
 		if short {
 			return "is full"
 		}
+		if r.Guests == 0 {
+			return ownMemoryNoMachinesWhy(r.FreeBytes, need, class, r.Shares)
+		}
 		return ownMemoryWhy(r.FreeBytes)
 	case r.PoolUnavailable:
 		return "cannot use its disk right now"
@@ -2077,6 +2080,18 @@ func aClass(class string) string {
 // refusal and by a start hostd refused for memory, so both read alike.
 func ownMemoryWhy(free int64) string {
 	return "is full. Stop a machine there"
+}
+
+// ownMemoryNoMachinesWhy is ownMemoryWhy for a host with no machine
+// on it (cr-customer P3-4): stopping one frees nothing, so the words say
+// what the host has free and what a machine needs, and the actions that
+// work: free memory on the host, or, where the machine has a size
+// (a host that does not share, I-1630), a smaller size.
+func ownMemoryNoMachinesWhy(free, need int64, class string, shares bool) string {
+	if shares {
+		return "has " + gbText(free) + " free and a machine needs " + gbText(need) + ". Free memory on it"
+	}
+	return "has " + gbText(free) + " free and " + aClass(class) + " machine needs " + gbText(need) + ". Choose a smaller size, or free memory on it"
 }
 
 // ownLabel is a host of the user's own as the user knows it (the owner's

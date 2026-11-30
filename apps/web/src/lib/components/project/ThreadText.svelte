@@ -78,12 +78,15 @@
 		border-radius: var(--hk-radius-sm);
 		background: var(--hk-surface-2);
 	}
+	/* Two whole lines and no ellipsis: line-clamp draws one after the
+	   last word shown, so a line ending in a full stop read "green.…"
+	   (cr-customer P3-8). Show all says there is more. */
 	.text--clamped {
-		display: -webkit-box;
-		-webkit-box-orient: vertical;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
+		max-height: 2lh;
 		overflow: hidden;
+	}
+	.text--you.text--clamped {
+		max-height: calc(2lh + 1rem);
 	}
 	.more {
 		display: block;

@@ -32,8 +32,6 @@ var quietAllowed = map[string]string{
 	"hosts.go:hostExpiredLine:never finished installing. Remove it and":           "a failure: the host's install died and it can no longer join, and starting over is the only way back (ENG-60)",
 	"hosts.go:hostExpiredLine:, then repose host add":                             "the same failure line's second half (ENG-60)",
 	"run.go:ensureRunningFrom:. `repose stop ":                                    "cut from a failed stop's reason, never printed (I-730)",
-	"run.go:createRefusal:`repose run --host ":                                    "a refusal: exit 8, the user's own host cannot take the machine, and this is the one way out (I-1390)",
-	"run.go:createRefusal:run it on repose's servers: repose run -":               "a refusal: exit 8, the user's own host cannot take the machine, and this is the one way out (I-1390)",
 	"hosts.go:HostRmLocalCmd:%s is still on your account, with %s. Re":            "unblocks: the removal leaves a host holding machines that have nowhere to run, and until it goes the machines cannot be destroyed and no replacement can be added (I-1440)",
 	"status.go:diskFullLine:%s; `repose resize %s %dG` grows it":                  "a full disk fails writes, a loss the user cannot undo (I-567)",
 	"lifecycle.go:destroyOne:`repose rm %s` tries again.":                         "the failed destroy's next step, passed to opFailed",

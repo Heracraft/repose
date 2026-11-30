@@ -101,7 +101,7 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 		// host is added once a plan is chosen, as `repose run`'s second
 		// choice does (I-1750), instead of a refusal after the login
 		// that made the account.
-		_, _ = fmt.Fprintln(e.ErrOut, "A host of your own needs Own hardware, or any cloud plan.")
+		_, _ = fmt.Fprintln(e.ErrOut, hostPlanSentence(err, false))
 		ok, werr := waitForPlan(ctx, e, nil)
 		if werr != nil {
 			return werr
@@ -753,12 +753,6 @@ func allDestroying(ctx context.Context, e *Env, slugs []string) bool {
 	return true
 }
 
-// hostErr turns the api's answers on the host routes into the line the
-// user reads: an api from before these routes, a name that is taken, a
-// host that is not theirs, a plan's host limit (none is sold since
-// I-1594; an api from before it answers one), hosts still waiting to
-// join, a deployment with no host address left, and an account with no
-// plan.
 // needsHostPlan is `POST /hosts` refused for having no plan.
 func needsHostPlan(err error) bool {
 	var apiErr *APIError
@@ -769,6 +763,38 @@ func needsHostPlan(err error) bool {
 	return reason == "own_hardware_plan_required"
 }
 
+// hostPlanSentence is `POST /hosts`'s own_hardware_plan_required in the
+// api's words, which the dashboard's Add a host shows too: one sentence
+// for "a host needs a plan" wherever it is read, with the plans and the
+// price from the plan table (billing.OwnHardwareRequiredMessage). At a
+// terminal the billing page's address is said by the wait line that
+// follows, so withURL false drops it from the sentence. An api that
+// sends no sentence gets this command's own.
+func hostPlanSentence(err error, withURL bool) string {
+	var apiErr *APIError
+	msg := ""
+	if errors.As(err, &apiErr) {
+		msg = strings.TrimSpace(apiErr.Message)
+	}
+	if msg == "" {
+		msg = "A host of your own needs a plan: Own hardware, or any cloud plan. Choose one at " + billingURL + "."
+	}
+	if !withURL {
+		msg = choosePlanAt.ReplaceAllString(msg, ".")
+	}
+	return msg
+}
+
+// choosePlanAt is the clause that names the billing page at the end of
+// the api's sentence: ": choose one at URL." or ". Choose one at URL.".
+var choosePlanAt = regexp.MustCompile(`[:.] [Cc]hoose (?:one|it) at \S+?\.?$`)
+
+// hostErr turns the api's answers on the host routes into the line the
+// user reads: an api from before these routes, a name that is taken, a
+// host that is not theirs, a plan's host limit (none is sold since
+// I-1594; an api from before it answers one), hosts still waiting to
+// join, a deployment with no host address left, and an account with no
+// plan.
 func hostErr(err error, name string) error {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
@@ -796,7 +822,7 @@ func hostErr(err error, name string) error {
 	case reason == "own_hardware_plan_required":
 		// Every plan includes hosts since I-1704, so this is an account
 		// with no plan; an older api also says it to a hosted plan.
-		return exitf(ExitPaymentRequired, "Hardware of your own needs a plan: Own hardware, or any hosted plan. Choose one at https://repose.run/billing")
+		return exitf(ExitPaymentRequired, "%s", hostPlanSentence(err, true))
 	case reason == "host_has_projects":
 		// A machine moves host only by restore (DESIGN §3), so the api
 		// refuses rather than leave them with nowhere to run. It names
