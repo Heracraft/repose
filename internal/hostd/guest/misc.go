@@ -345,6 +345,8 @@ func (m *Manager) updateConnectors(ctx context.Context, c *hostdv1.UpdateConnect
 	}
 	if err := sess.WriteConnectors(ctx, c.Connectors); err != nil {
 		if re, ok := vsockclient.IsRemote(err); ok {
+			// The api reads the code; guestd's message goes back to it
+			// (it may name a connector, so hostd does not log it).
 			return errf(CodeInvalidArgument, "guestd WriteConnectors: %s: %s", re.Code, re.Message)
 		}
 		return errf(CodeGuestUnresponsive, "guestd WriteConnectors: %v", err)

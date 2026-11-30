@@ -633,7 +633,13 @@ func (m *Manager) deliver(ctx context.Context, g *state.Guest, sess vsockclient.
 	// the machine boots without connectors rather than not at all.
 	if set := m.cachedConnectors(g.GuestID); len(set) > 0 {
 		if err := sess.WriteConnectors(ctx, set); err != nil {
-			m.log(g).Warn("connectors not written at boot", "event", "guest_connectors", "count", len(set), "err", err.Error())
+			// guestd's message may name a connector, the user's word: the
+			// code only.
+			code := "unanswered"
+			if re, ok := vsockclient.IsRemote(err); ok {
+				code = re.Code
+			}
+			m.log(g).Warn("connectors not written at boot", "event", "guest_connectors", "count", len(set), "code", code)
 		}
 	}
 	slug := g.ProjectSlug
