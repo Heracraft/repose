@@ -78,6 +78,7 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 		}
 		d := &hostdv1.ConnectorDelivery{Name: r.Name, ConnectorId: r.ID.String(), Kind: string(r.Kind), Transport: string(def.Transport),
 			Grant: cn.GrantNone, State: cn.StateOK, UpstreamMcp: def.UpstreamMCP(r.Inputs), McpCache: r.MCPCache, EnvDefault: r.EnvDefault}
+		directFields(d, def, r)
 		if r.Status == cn.StatusBroken {
 			d.State = cn.StateBroken
 		}
@@ -98,6 +99,14 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 				} else if tok := s.federationToken(ctx, r, g); tok != "" {
 					d.Grant = cn.GrantLive
 					d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.TokenFile, Value: []byte(tok)})
+					d.Files = append(d.Files, federatedFiles(r, g)...)
+				}
+			case cn.MethodMint:
+				if !def.Relayed {
+					s.deliverDirect(ctx, d, r, g, sign)
+				} else if len(g.SealedChild) > 0 {
+					d.Grant = cn.GrantLive
+					d.Sealed = g.SealedChild
 				}
 			default:
 				if len(g.SealedChild) > 0 {
@@ -106,7 +115,7 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 				}
 			}
 			if d.Grant == cn.GrantLive {
-				d.Env = envFor(def, r, g)
+				d.Env = envFor(def, r, g, fileValue(d, cn.TokenFile))
 			}
 		}
 		out = append(out, d)
@@ -135,11 +144,23 @@ func (s *Service) federationToken(ctx context.Context, r *row, g *grant) string 
 
 // envFor fills the kind's env templates: stable values only (DECISIONS
 // I-1860).
-func envFor(def *cn.Definition, r *row, g *grant) []*hostdv1.ConnectorEnv {
+// A minted direct child's value fills {token}: Cloudflare's, which
+// changes once per grant (slice D).
+func envFor(def *cn.Definition, r *row, g *grant, token string) []*hostdv1.ConnectorEnv {
 	var out []*hostdv1.ConnectorEnv
 	for _, e := range def.Env {
 		v := e.Value
+		if strings.Contains(v, "{token}") {
+			if def.Method != cn.MethodMint || def.Relayed || token == "" {
+				continue
+			}
+			v = strings.ReplaceAll(v, "{token}", token)
+		}
 		v = strings.ReplaceAll(v, "{file}", path.Join(cn.GuestDir, r.Name, cn.TokenFile))
+		v = strings.ReplaceAll(v, "{dir}", path.Join(cn.GuestDir, r.Name))
+		if in := def.ScopeInput(g.Scope, "id"); in != nil {
+			v = strings.ReplaceAll(v, "{scope_id}", r.Inputs[in.Name])
+		}
 		v = strings.ReplaceAll(v, "{session}", cn.SessionName(g.GuestID.String()))
 		if in := def.ScopeInput(g.Scope, "arn"); in != nil {
 			v = strings.ReplaceAll(v, "{role_arn}", r.Inputs[in.Name])

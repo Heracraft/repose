@@ -115,6 +115,16 @@
 						/>
 					</div>
 				{/each}
+				{#if kind.kind === 'azure' || kind.kind === 'gcp'}
+					<p class="hint" data-testid="connect-next">
+						{#if kind.kind === 'azure'}
+							The next page gives the federated credential each scope's identity needs. Paste the
+							identities' client ids there.
+						{:else}
+							The next page gives the principal of each scope to grant roles to.
+						{/if}
+					</p>
+				{/if}
 				{#if kind.has_token}
 					<div class="field">
 						<label for="cn-token" class="hk-field-label">Token</label>

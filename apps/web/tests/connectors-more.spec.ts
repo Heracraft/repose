@@ -1,0 +1,150 @@
+// Slice D's connectors on the dashboard (DECISIONS I-1856, I-1860):
+// GitHub connects through the App's install (the install URL carries a
+// state, GitHub's answer comes back to the connect page, a GitHub user
+// who cannot see the installation is refused); Cloudflare connects with an
+// account id and a token; Azure and GCP connect, then show each scope's
+// federated credential or principal and the CLI commands. With
+// REPOSE_SHOTS_DIR set, every state is captured at 1440 and 390, light
+// and dark, at 1x (CLAUDE.md "Judge visuals at real size").
+import { test, expect, type Page, type Locator } from '@playwright/test';
+import { signIn, apiURLFromEnv, cleanSlate } from './helpers';
+
+cleanSlate();
+
+const auth = { Authorization: 'Bearer playwright', 'Content-Type': 'application/json' };
+
+async function shots(page: Page, name: string, region?: Locator): Promise<void> {
+	const dir = process.env.REPOSE_SHOTS_DIR;
+	if (!dir) return;
+	for (const width of [1440, 390]) {
+		for (const scheme of ['light', 'dark'] as const) {
+			await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+			await page.emulateMedia({ colorScheme: scheme });
+			if (region) await region.evaluate((el) => el.scrollIntoView({ block: 'start' }));
+			await page.screenshot({ path: `${dir}/connectors-${name}-${width}-${scheme}.png` });
+		}
+	}
+	await page.setViewportSize({ width: 1280, height: 720 });
+	await page.emulateMedia({ colorScheme: null });
+}
+
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+	return fetch(`${apiURLFromEnv()}${path}`, { ...init, headers: auth });
+}
+
+test.afterAll(async () => {
+	for (const name of ['github', 'cloudflare', 'azure', 'gcp']) {
+		await api(`/me/connectors/${name}`, { method: 'DELETE' });
+	}
+});
+
+test.beforeEach(async ({ page }) => {
+	await signIn(page);
+});
+
+test('GitHub connects through the App install', async ({ page }) => {
+	await page.goto('/settings/connectors');
+	await page.getByTestId('connect-github').click();
+	await expect(page).toHaveURL('/settings/connectors/connect/github');
+	await expect(page.getByRole('heading', { name: 'Connect GitHub' })).toBeVisible();
+	await expect(page.getByLabel('Token')).toHaveCount(0);
+	await shots(page, 'connect-github');
+
+	// The button asks for the install URL and goes to GitHub with a state.
+	let installURL = '';
+	await page.route('https://github.com/**', async (route) => {
+		installURL = route.request().url();
+		await route.fulfill({ status: 200, contentType: 'text/html', body: '<p>GitHub</p>' });
+	});
+	await page.getByTestId('github-install').click();
+	await expect.poll(() => installURL).toContain('/apps/repose-test/installations/new?state=');
+	const state = new URL(installURL).searchParams.get('state') ?? '';
+	expect(state).toMatch(/^[0-9a-f-]{36}$/);
+
+	// GitHub sends another GitHub user's code: refused, nothing kept.
+	await page.goto(`/settings/connectors/connect/github?installation_id=4242&code=other-user&state=${state}`);
+	await expect(page.getByTestId('connect-error')).toContainText('cannot see that installation');
+	await shots(page, 'connect-github-refused');
+	expect((await api('/me/connectors/github')).status).toBe(404);
+
+	// A state from another tab is refused before the api is asked.
+	await page.evaluate(() => sessionStorage.setItem('repose.github.install.state', 'mine'));
+	await page.goto('/settings/connectors/connect/github?installation_id=4242&code=c1&state=theirs');
+	await expect(page.getByTestId('connect-error')).toContainText('started somewhere else');
+
+	// The installer's own code: connected, on its page, no token anywhere.
+	await page.evaluate(() => sessionStorage.setItem('repose.github.install.state', 's1'));
+	await page.goto('/settings/connectors/connect/github?installation_id=4242&code=c2&state=s1&setup_action=install');
+	await expect(page).toHaveURL('/settings/connectors/github');
+	await expect(page.getByRole('heading', { name: 'github', exact: true })).toBeVisible();
+	await expect(page.getByText('acme')).toBeVisible();
+	await expect(page.getByRole('link', { name: 'Change repositories' })).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Change details' })).toHaveCount(0);
+	await shots(page, 'github');
+
+	// A typed installation id never connects (the api refuses it too).
+	const r = await api('/me/connectors', {
+		method: 'POST',
+		body: JSON.stringify({ kind: 'github', name: 'gh2', inputs: { installation_id: '999' } })
+	});
+	expect(r.status).toBe(400);
+});
+
+test('Cloudflare connects with an account id and a token', async ({ page }) => {
+	await page.goto('/settings/connectors/connect/cloudflare');
+	await expect(page.getByRole('heading', { name: 'Connect Cloudflare' })).toBeVisible();
+	await expect(page.getByText('Account API Tokens Edit').first()).toBeVisible();
+	await page.getByLabel('Account id').fill('not-an-id');
+	await page.getByLabel('Token').fill('cf-tok');
+	await page.getByRole('button', { name: 'Connect' }).click();
+	await expect(page.getByTestId('connect-error')).toContainText('32 letters and digits');
+	await shots(page, 'connect-cloudflare-refused');
+	await page.getByLabel('Account id').fill('0123456789ABCDEF0123456789abcdef');
+	await page.getByRole('button', { name: 'Connect' }).click();
+	await expect(page).toHaveURL('/settings/connectors/cloudflare');
+	await expect(page.getByText('0123456789abcdef0123456789abcdef')).toBeVisible();
+	await expect(page.getByText('https://mcp.cloudflare.com/mcp')).toBeVisible();
+	expect(await page.content()).not.toContain('cf-tok');
+	await shots(page, 'cloudflare');
+});
+
+test('Azure shows each scope its federated credential', async ({ page }) => {
+	await page.goto('/settings/connectors/connect/azure');
+	await expect(page.getByLabel(/Viewer client id/)).toHaveCount(0);
+	await expect(page.getByTestId('connect-next')).toContainText('federated credential');
+	await page.getByLabel('Tenant id').fill('aaaaaaaa-0000-0000-0000-000000000000');
+	await shots(page, 'connect-azure');
+	await page.getByRole('button', { name: 'Connect' }).click();
+	await expect(page).toHaveURL('/settings/connectors/azure');
+	await expect(page.getByTestId('connector-broken')).toContainText('federated credentials below');
+	const setup = page.getByTestId('connector-setup');
+	await expect(setup).toContainText('Azure CLI');
+	await expect(setup).toContainText('az ad app federated-credential create');
+	await expect(setup).toContainText('api://AzureADTokenExchange');
+	await expect(setup).toContainText('repose:connector:');
+	await shots(page, 'azure-setup', setup);
+	await page.getByRole('button', { name: 'Change details' }).click();
+	await expect(page.getByLabel('viewer client id')).toBeVisible();
+	await expect(page.getByLabel('editor client id')).toBeVisible();
+});
+
+test('GCP shows each scope its principal', async ({ page }) => {
+	await page.goto('/settings/connectors/connect/gcp');
+	await expect(page.getByRole('heading', { name: 'Connect Google Cloud' })).toBeVisible();
+	await page.getByLabel('Workload identity provider').fill('projects/123/pools');
+	await page.getByRole('button', { name: 'Connect' }).click();
+	await expect(page.getByTestId('connect-error')).toContainText("provider's full name");
+	await page
+		.getByLabel('Workload identity provider')
+		.fill('projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose');
+	await shots(page, 'connect-gcp');
+	await page.getByRole('button', { name: 'Connect' }).click();
+	await expect(page).toHaveURL('/settings/connectors/gcp');
+	const setup = page.getByTestId('connector-setup');
+	await expect(setup).toContainText('gcloud');
+	await expect(setup).toContainText(
+		'principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/repose/subject/repose:connector:'
+	);
+	await expect(setup).toContainText('google.subject=assertion.sub');
+	await shots(page, 'gcp-setup', setup);
+});

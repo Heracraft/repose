@@ -323,6 +323,12 @@ func (s *Service) makeCredential(ctx context.Context, g *grant) {
 		}
 		s.storeChild(ctx, g, res.Child, res.SID, res.Exp)
 	case cn.MethodMint:
+		if !def.Relayed {
+			// GitHub and Cloudflare: a plaintext child for the guest,
+			// stored as ciphertext (direct.go).
+			s.mintDirect(ctx, g, def)
+			return
+		}
 		if s.Proxy == nil {
 			s.setPending(ctx, g, cn.ErrProxyUnreachable)
 			return
@@ -444,6 +450,7 @@ func (s *Service) endGrants(ctx context.Context, reason, where string, args ...a
 		}
 		s.log().Info("connector grant ended", "event", "connector_grant_end", "grant_id", g.ID.String(), "connector_id", g.ConnectorID.String(), "project_id", g.ProjectID.String(), "reason", reason)
 		s.revokeHandles(ctx, g.ConnectorID, g.Kind, g.Parent, "grant_id = $1", g.ID)
+		s.dropChildren(ctx, g.ID)
 		projects[g.ProjectID] = true
 	}
 	if reason == cn.EndStopped || reason == cn.EndDestroyed || reason == cn.EndRestored {
@@ -458,6 +465,11 @@ func (s *Service) endGrants(ctx context.Context, reason, where string, args ...a
 // revokeHandles revokes the unrevoked children matching where at the
 // provider and records each one revoked.
 func (s *Service) revokeHandles(ctx context.Context, connectorID uuid.UUID, kind cn.Kind, parent []byte, where string, args ...any) {
+	if kind == cn.KindGitHub {
+		// Revoked in the api with each token itself (githubapp.go).
+		s.revokeGitHub(ctx, connectorID, where, args...)
+		return
+	}
 	rows, err := s.Pool.Query(ctx, "select handle from connector_children where revoked_at is null and ("+where+")", args...)
 	if err != nil {
 		return
