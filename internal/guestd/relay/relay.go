@@ -30,6 +30,7 @@ import (
 
 	"github.com/heracraft/repose/internal/guestd/sample"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
+	"github.com/heracraft/repose/internal/obs"
 )
 
 // Limits (I-1786). Variables so tests can shorten the clocks.
@@ -274,7 +275,7 @@ func New(cfg Config) *Relay {
 		cfg.Now = time.Now
 	}
 	if cfg.Log == nil {
-		cfg.Log = slog.New(slog.DiscardHandler)
+		cfg.Log = obs.Nop(obs.ComponentGuestd)
 	}
 	if cfg.ProcRoot == "" {
 		cfg.ProcRoot = "/proc"
