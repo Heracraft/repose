@@ -54,7 +54,8 @@ for (const tier of ['paused', 'frozen'] as const) {
 			await expect(row.locator(tier === 'frozen' ? '[data-frozen]' : '[data-paused]')).toHaveCount(
 				1
 			);
-			await expect(page.locator('[data-frost-on]')).toHaveCount(tier === 'frozen' ? 1 : 0);
+			if (tier === 'frozen') await expect(row).toHaveAttribute('data-frost-on', 'row');
+			else await expect(page.locator('[data-frost-on]')).toHaveCount(0);
 			await expect(page.getByRole('link', { name: new RegExp(`${p.name}.*${tier}`) })).toHaveCount(
 				1
 			);
