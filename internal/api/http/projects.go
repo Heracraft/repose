@@ -580,6 +580,9 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 		if agent, err = agentChoice(&agent, "claude", body.RemoteControl); err != nil {
 			return err
 		}
+		if err := agentOnRuntime(agent, runtime); err != nil {
+			return err
+		}
 		if mux == multiplexer.Herdr {
 			return withDetail(errf("invalid", "start_agent starts an agent in tmux; a herdr machine starts one with `repose run`"), map[string]any{"reason": "start_agent"})
 		}

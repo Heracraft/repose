@@ -8,7 +8,7 @@ import (
 	fakeapi "github.com/heracraft/repose/internal/fakes/api"
 )
 
-// --agent and config.toml's default_agent accept exactly the five agents
+// --agent and config.toml's default_agent accept exactly the six agents
 // every guest ships (features/run-and-attach.md); anything else is refused
 // before a tmux window is opened for it.
 func TestIsAgent(t *testing.T) {

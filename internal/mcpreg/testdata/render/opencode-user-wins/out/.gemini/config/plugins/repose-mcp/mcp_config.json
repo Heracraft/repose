@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "bar": {
+      "serverUrl": "https://bar.example/mcp"
+    },
+    "baz": {
+      "serverUrl": "https://baz.example/mcp"
+    }
+  }
+}

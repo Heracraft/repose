@@ -46,6 +46,13 @@ const SayTextCap = 4 << 10
 // type into a window the user has moved on from.
 const SayTries = 3
 
+// StartGrace is how long a Claude Code window this guestd saw open is
+// refused for having sent no SessionStart (I-1764). Claude Code sends it
+// within seconds of reaching its prompt; a window still silent after this
+// is a session with hooks off, or one waiting at a screen, and the guard
+// reads the screen instead.
+const StartGrace = 2 * time.Minute
+
 // SayRemembered is how many delivered say ids are kept so a command that
 // hostd or the api resends does not type the same message twice.
 const SayRemembered = 64
@@ -139,10 +146,12 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 		// tmux, and guestd only reads from it today.
 		return SayOutcome{}, sysdep.Invalid("%s runs under herdr, which repose say does not reach yet", window)
 	}
-	if _, hooked := w.hooks[keyFor(ws)]; ws.born && ws.agent == "claude" && !hooked {
+	if _, hooked := w.hooks[keyFor(ws)]; ws.born && ws.agent == "claude" && !hooked && w.now().Sub(ws.seenAt) < StartGrace {
 		// A Claude Code this guestd saw start has sent no SessionStart:
 		// it is at its trust dialog or its setup screens, which an Enter
-		// answers (cr-say P2-2, I-1764). Refused, as a dialog is.
+		// answers (cr-say P2-2, I-1764). Refused, as a dialog is. Past
+		// StartGrace the screen decides: a user whose settings turn
+		// hooks off never sends one (cr-say second pass P3-e).
 		slug := w.slugs.Slug()
 		w.mu.Unlock()
 		return SayOutcome{}, atDialog(slug, window, agentprompt.ExitSetupScreen)

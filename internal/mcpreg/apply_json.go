@@ -38,6 +38,44 @@ func applyGemini(p Paths, want *Rendered, prev *agentRecord, warn func(string)) 
 	return &agentRecord{User: want.User}
 }
 
+// AgyPlugin is the Antigravity CLI plugin repose owns by name under
+// ~/.gemini/config/plugins (DECISIONS I-1762), as GeminiExtension is
+// Gemini CLI's; agy names its servers `repose-mcp_<server>`.
+const AgyPlugin = "repose-mcp"
+
+// applyAgy writes the registry's servers as the plugin AgyPlugin:
+// plugin.json and mcp_config.json. With none, both go and the directory
+// is removed when empty.
+func applyAgy(p Paths, want *Rendered, prev *agentRecord, warn func(string)) *agentRecord {
+	dir := filepath.Join(p.Home, ".gemini", "config", "plugins", AgyPlugin)
+	manifest, servers := filepath.Join(dir, "plugin.json"), filepath.Join(dir, "mcp_config.json")
+	if st, err := os.Lstat(dir); err == nil && !st.IsDir() {
+		warn("~/.gemini/config/plugins/" + AgyPlugin + " is not a directory; leaving it alone")
+		return prev
+	}
+	if len(want.User) == 0 {
+		for _, f := range []string{servers, manifest} {
+			if _, err := os.Stat(f); err == nil {
+				if err := os.Remove(f); err != nil {
+					warn("cannot remove the " + AgyPlugin + " Antigravity CLI plugin: " + err.Error())
+					return prev
+				}
+			}
+		}
+		_ = os.Remove(dir) // only when empty; anything the user put there stays
+		return &agentRecord{}
+	}
+	if err := writeJSONFile(manifest, map[string]any{"name": AgyPlugin, "version": "1.0.0", "description": "The MCP servers repose carries to this machine."}); err != nil {
+		warn("cannot write the " + AgyPlugin + " Antigravity CLI plugin: " + err.Error())
+		return prev
+	}
+	if err := writeJSONFile(servers, map[string]any{"mcpServers": want.User}); err != nil {
+		warn("cannot write the " + AgyPlugin + " Antigravity CLI plugin: " + err.Error())
+		return prev
+	}
+	return &agentRecord{User: want.User}
+}
+
 // applyOpencode merges want into ~/.config/opencode/opencode.json
 // `mcp.servers` (DECISIONS I-1050), the platform servers included: version
 // 2 puts /etc/opencode above the reader's file, so a platform layer there

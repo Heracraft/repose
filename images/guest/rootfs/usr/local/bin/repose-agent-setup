@@ -339,6 +339,7 @@ setup_agy() {
   elif [ "$(jq -r 'if type == "object" then (has("toolPermission") | tostring) else "skip" end' "$settings" 2>/dev/null)" = false ]; then
     jq '.toolPermission = "always-proceed"' "$settings" | write_atomic "$settings" 0600
   fi
+  mcp_sync agy
 }
 
 setup_pi() {

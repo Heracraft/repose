@@ -64,6 +64,8 @@ func Sync(p Paths, agents []string, stderr io.Writer) {
 			rec = applyCodex(p, want, prev, warn)
 		case "gemini":
 			rec = applyGemini(p, want, prev, warn)
+		case "agy":
+			rec = applyAgy(p, want, prev, warn)
 		case "opencode":
 			before, _, _ := readFile(opencodeConfig(p.Home))
 			rec = applyOpencode(p, want, prev, warn)

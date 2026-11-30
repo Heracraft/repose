@@ -196,6 +196,26 @@ func TestMapAgy(t *testing.T) {
 			t.Fatalf("%s = %+v %v, want no event", f, p, err)
 		}
 	}
+	// The execution a finished background task starts is a resume; a
+	// user's next turn in the same conversation is a prompt. Each fixture
+	// is the payload and the transcript as they were at that hook.
+	for _, c := range []struct{ payload, transcript, kind string }{
+		{"agy/pre-invocation-after-background.json", "agy/transcript_background.jsonl", KindResume},
+		{"agy/pre-invocation-second-turn.json", "agy/transcript_second_turn.jsonl", KindPrompt},
+	} {
+		var m map[string]any
+		if err := json.Unmarshal(fixture(t, c.payload), &m); err != nil {
+			t.Fatal(err)
+		}
+		m["transcriptPath"] = filepath.Join("testdata", c.transcript)
+		b, _ := json.Marshal(m)
+		if p, err := Map("agy", b); err != nil || p.Kind != c.kind {
+			t.Fatalf("%s = %+v %v, want %s", c.payload, p, err, c.kind)
+		}
+	}
+	if p, err := Map("agy", fixture(t, "agy/stop-background-running.json")); !errors.Is(err, ErrNoEvent) {
+		t.Fatalf("captured Stop with fullyIdle false = %+v %v, want no event", p, err)
+	}
 	var stop map[string]any
 	if err := json.Unmarshal(fixture(t, "agy/stop.json"), &stop); err != nil {
 		t.Fatal(err)

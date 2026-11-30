@@ -217,3 +217,20 @@ func TestHerdrStartScriptTrustsPerAgent(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentWindowCommandLooksForAgyFirst: agy's window ssh trusts the
+// folder, then refuses with typeExitNoAgent on a machine without agy,
+// before tmux opens anything; the message says so plainly (I-1762).
+func TestAgentWindowCommandLooksForAgyFirst(t *testing.T) {
+	c := agentWindowCommand("proj", "", "agy", "~/proj", "agy", "", "", mcpApprovals{})
+	guard := "command -v agy >/dev/null 2>&1 || exit 6\n"
+	if !strings.Contains(c, guard) || strings.Index(c, guard) > strings.Index(c, "tmux new-window") || !strings.Contains(c, "trustedWorkspaces") {
+		t.Fatalf("agy: %s", c)
+	}
+	if c := agentWindowCommand("proj", "", "gemini", "~/proj", "gemini", "", "", mcpApprovals{}); strings.Contains(c, "command -v") {
+		t.Fatalf("gemini is on every base: %s", c)
+	}
+	if got := (&agentMissingError{agent: "agy"}).Error(); !strings.HasPrefix(got, "Antigravity CLI is not on this machine yet.") {
+		t.Fatalf("message %q", got)
+	}
+}

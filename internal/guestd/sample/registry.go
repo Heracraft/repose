@@ -78,6 +78,9 @@ type AgentHook struct {
 	// InWindow is the hook socket's: a claude under a window's own
 	// claude, a Remote Control session (DECISIONS I-1772). Its record is
 	// kept although its process sits in the window's pane.
+	// AppCLI is the hook socket's (hooks.AgentHook): a prompt counts as
+	// having typed (I-1272) only from an app's own CLI (DECISIONS I-1774).
+	AppCLI   bool
 	InWindow bool
 }
 
@@ -216,8 +219,16 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 	if !ok || !agentNames[h.Agent] {
 		return
 	}
+	// A prompt typed in Claude Desktop is the owner at the machine, as
+	// typing in tmux is (DECISIONS I-1774), unless repose delivered it:
+	// one call, so every delivery path (say, the relay) feeds the same
+	// mark. It takes the lock itself, so it runs before it is held here.
+	typed := h.Kind == KindPrompt && h.AppCLI && !w.TakeDelivered(h.Proc, at)
 	var gone *agentRecord
 	w.mu.Lock()
+	if typed && at.Unix() > w.lastInput {
+		w.lastInput = at.Unix()
+	}
 	r := w.agents[h.Proc]
 	switch {
 	case h.Kind == KindSessionEnd:

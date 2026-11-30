@@ -66,6 +66,21 @@ describe('sayRefusal', () => {
 		);
 	});
 
+	// cr-say second pass P3-d: a windowless Claude with no inbox is refused
+	// in the machine's words, not as an agent that stopped.
+	it('says a windowless agent with no inbox runs outside a terminal', () => {
+		const err = new ApiError(
+			{
+				code: 'conflict',
+				message: 'claude runs outside a terminal repose can type into',
+				detail: { reason: 'no_agent' }
+			},
+			409,
+			null
+		);
+		expect(sayRefusal(err)).toBe('Claude runs outside a terminal repose can type into.');
+	});
+
 	it('leaves anything it does not know to the caller', () => {
 		expect(sayRefusal(refusal('something_new'))).toBeUndefined();
 		expect(

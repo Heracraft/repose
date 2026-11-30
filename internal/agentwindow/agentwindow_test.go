@@ -6,6 +6,11 @@
 package agentwindow_test
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -185,5 +190,77 @@ func TestOpencodeTakesThePromptOnAPrivateServer(t *testing.T) {
 	want := []string{"--standalone", "--prompt=create hello.txt"}
 	if strings.Join(args, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("opencode argv = %q, want %q", args, want)
+	}
+}
+
+// TestAgyTrustScriptAddsTheFolderOnce runs AgyTrustScript against a temp
+// home (DECISIONS I-1762): it adds the resolved folder to agy's
+// trustedWorkspaces, keeps every other key, adds nothing a second time,
+// and leaves a symlinked or non-object settings.json alone.
+func TestAgyTrustScriptAddsTheFolderOnce(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("no jq here")
+	}
+	home := t.TempDir()
+	proj := filepath.Join(home, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
+	run := func() {
+		t.Helper()
+		cmd := exec.Command("/bin/sh", "-c", agentwindow.AgyTrustScript(agentwindow.Quote(proj)))
+		cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	read := func() map[string]any {
+		t.Helper()
+		var m map[string]any
+		b, err := os.ReadFile(settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatalf("%s: %v", b, err)
+		}
+		return m
+	}
+	run()
+	if m := read(); fmt.Sprint(m["trustedWorkspaces"]) != "["+proj+"]" {
+		t.Fatalf("a fresh home: %v", m)
+	}
+	if err := os.WriteFile(settings, []byte(`{"toolPermission":"request-review","trustedWorkspaces":["/elsewhere"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	run()
+	if m := read(); m["toolPermission"] != "request-review" || fmt.Sprint(m["trustedWorkspaces"]) != "[/elsewhere "+proj+"]" {
+		t.Fatalf("an existing file, twice: %v", m)
+	}
+	if err := os.WriteFile(settings, []byte(`["not", "an object"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if b, _ := os.ReadFile(settings); string(b) != `["not", "an object"]` {
+		t.Fatalf("a file that is not an object was changed: %s", b)
+	}
+	if err := os.Remove(settings); err != nil {
+		t.Fatal(err)
+	}
+	mine := filepath.Join(home, "mine.json")
+	if err := os.WriteFile(mine, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(mine, settings); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if b, _ := os.ReadFile(mine); string(b) != `{}` {
+		t.Fatalf("a symlinked settings.json was written through: %s", b)
+	}
+	if got := agentwindow.TrustScript("agy", "~/proj", ""); !strings.Contains(got, "trustedWorkspaces") {
+		t.Fatalf("TrustScript(agy) = %q", got)
 	}
 }

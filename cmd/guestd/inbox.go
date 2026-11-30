@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/heracraft/repose/internal/claudeinbox"
 	"github.com/heracraft/repose/internal/guestd/sample"
@@ -27,7 +29,7 @@ func runClaudeInbox(stdin io.Reader) int {
 		return 1
 	}
 	err := claudeinbox.Send(context.Background(), claudeinbox.Message{
-		Socket: req.Socket, PID: req.PID, SessionsDir: sessionsDir(),
+		Socket: req.Socket, PID: req.PID, SessionsDir: sessionsDir("/proc", req.PID),
 		MsgID: req.MsgID, From: req.From, Text: req.Text,
 	})
 	switch {
@@ -41,11 +43,21 @@ func runClaudeInbox(stdin io.Reader) int {
 	return 1
 }
 
-// sessionsDir is Claude Code's own: $CLAUDE_CONFIG_DIR/sessions, else
-// ~/.claude/sessions.
-func sessionsDir() string {
-	if d := os.Getenv("CLAUDE_CONFIG_DIR"); d != "" {
-		return filepath.Join(d, "sessions")
+// sessionsDir is the session's own: $CLAUDE_CONFIG_DIR/sessions as the
+// session's process has it, else ~/.claude/sessions. The session may run
+// with a CLAUDE_CONFIG_DIR of its own, which this process does not have
+// (cr-say second pass P3-f). It reads that one variable from the
+// session's environ, which this process may read since it runs as the
+// session's user, keeps nothing else, and logs none of it.
+func sessionsDir(procRoot string, pid int) string {
+	if pid > 0 {
+		if b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "environ")); err == nil {
+			for _, kv := range bytes.Split(b, []byte{0}) {
+				if v, ok := bytes.CutPrefix(kv, []byte("CLAUDE_CONFIG_DIR=")); ok && filepath.IsAbs(string(v)) {
+					return filepath.Join(string(v), "sessions")
+				}
+			}
+		}
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".claude", "sessions")

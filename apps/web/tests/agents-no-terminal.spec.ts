@@ -92,6 +92,22 @@ test('a Desktop session shows on the Agents card with its state and no terminal'
 	await shoot(page, 'desktop-alone');
 });
 
+// cr-say second pass P3-d: a Claude Code outside a terminal whose hooks
+// gave no inbox socket is refused in the machine's words, not as an agent
+// that stopped.
+test('a Claude Code with no inbox is refused in the machine words', async ({ page }) => {
+	const p = await project('nt-noinbox', [desktop]);
+	await setSay({ agents: ['claude'], noInbox: [desktop.agent_id] });
+	await page.goto(`/projects/${p.id}`);
+	const field = page.getByTestId('conversation').getByLabel('Message for claude');
+	await field.fill('run the tests');
+	await field.press('Enter');
+	await expect(page.getByTestId('conversation').getByTestId('convo-error')).toHaveText(
+		'Claude runs outside a terminal repose can type into.'
+	);
+	await setSay({ agents: ['claude'] });
+});
+
 test('an agent other than Claude Code outside a terminal cannot take a message', async ({
 	page
 }) => {

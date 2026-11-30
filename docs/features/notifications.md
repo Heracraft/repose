@@ -157,7 +157,9 @@ Events (see agents.md for how each agent produces them):
 - Present means the project's latest guest sample, at most 2 minutes
   old, says somebody typed in the machine's tmux within the last 5
   minutes (`meter_samples.last_input_at`, from the newest
-  `client_activity` of a tmux client, I-1272). An open session is not
+  `client_activity` of a tmux client, I-1272, or the last prompt typed in
+  Claude Desktop on the machine, I-1774: not one `say`, a trigger or the
+  relay delivered). An open session is not
   presence: a laptop left attached answers "a session exists" all day
   and said nothing about whether anyone was there, which held the
   owner's pings for the whole window while they were away. A sample

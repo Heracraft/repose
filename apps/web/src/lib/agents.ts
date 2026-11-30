@@ -10,5 +10,12 @@ export const AGENTS: { id: string; name: string }[] = [
 	{ id: 'pi', name: 'pi' }
 ];
 
+/**
+ * The agents a machine on this runtime has: Antigravity CLI is on the
+ * Ubuntu base (erofs) only, so a NixOS machine is not offered it (I-1762).
+ */
+export const agentsFor = (runtime: string | undefined) =>
+	runtime === 'erofs' ? AGENTS : AGENTS.filter((a) => a.id !== 'agy');
+
 /** "Claude Code" for claude; an id that is not one of the six is itself. */
 export const agentName = (id: string) => AGENTS.find((a) => a.id === id)?.name ?? id;

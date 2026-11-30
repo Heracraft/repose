@@ -71,12 +71,15 @@ func TestGuardRefusesClaudeCodesScreens(t *testing.T) {
 	}
 }
 
-// cr-say P2-3: a transcript that quotes a dialog's lines, footer
-// included, is not a dialog; only the dialog's own shape at the bottom
+// cr-say P2-3 and second pass P3-b: a transcript that quotes a
+// dialog's lines, footer and options included, is not a dialog; only the dialog's own shape at the bottom
 // of the screen is.
 func TestGuardIgnoresAQuotedDialog(t *testing.T) {
 	prompt := fixture(t, "claude-2.1.332-prompt.txt")
-	quoted := "● Read internal/agentprompt/agentprompt.go\n" +
+	quoted := "● The dialog offers two options:\n" +
+		"  ❯ No, exit\n" +
+		"  Yes, I trust this folder\n" +
+		"● Read internal/agentprompt/agentprompt.go\n" +
 		"  internal/agentprompt/agentprompt.go:149: \"Yes, I trust this folder\",\n" +
 		"  New MCP server found in this project\n" +
 		"  Enter to confirm · Esc to cancel\n" +

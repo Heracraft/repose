@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/heracraft/repose/internal/claudeinbox"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
@@ -19,13 +20,6 @@ import (
 // sender's uid, so guestd posts it through its own binary run as dev
 // (`guestd claude-inbox`, cmd/guestd); the token is read there, from
 // dev's ~/.claude/sessions, and never passes through guestd.
-
-// InboxFrom is the sender address the message carries. Claude Code shows
-// it to the user in a held message's dialog ("from uds:..."), so it names
-// repose. Nothing listens on it: Claude Code sends no status back for a
-// message, held or delivered (measured on 2.1.332), and the agent answers
-// in its own session.
-const InboxFrom = "uds:/run/repose/say.sock"
 
 // InboxSubcommand is the guestd subcommand that posts one message.
 const InboxSubcommand = "claude-inbox"
@@ -101,7 +95,11 @@ func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (S
 		_, _ = rand.Read(b)
 		id = hex.EncodeToString(b)
 	}
-	stdin, err := json.Marshal(InboxRequest{Socket: to.socket, PID: to.pid, MsgID: id, From: InboxFrom, Text: SayText(r)})
+	// The sender is the message's own (claudeinbox.From): Claude Code
+	// drops a repeat by sender and text. Nothing listens on it; Claude
+	// Code sends no status back (measured on 2.1.332), and the agent
+	// answers in its own session.
+	stdin, err := json.Marshal(InboxRequest{Socket: to.socket, PID: to.pid, MsgID: id, From: claudeinbox.From(id), Text: SayText(r)})
 	if err != nil {
 		return SayOutcome{}, sysdep.Errf(sysdep.CodeInternal, "the message could not be encoded")
 	}

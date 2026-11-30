@@ -412,6 +412,10 @@ func startAgentWindow(ctx context.Context, t sshTarget, slug, windowName, dir, b
 	}
 	_, carried := agentPromptArgv(binary, argv)
 	if _, err := runSSH(ctx, t, agentWindowCommand(slug, t.Checkout, windowName, dir, binary, argv, resume, appr), nil); err != nil {
+		var se *sshError
+		if errors.As(err, &se) && se.ExitCode == typeExitNoAgent {
+			return &agentMissingError{agent: binary}
+		}
 		return err
 	}
 	if attachOnly {
@@ -464,6 +468,11 @@ func agentWindowCommand(slug, extra, windowName, dir, binary, prompt, resume str
 		prefix, cdir = checkoutVar(slug, extra), `"$repose_co"`
 	}
 	prefix += agentTrustScript(binary, cdir, appr)
+	if newAgents[binary] {
+		// An earlier base has no agy: say so instead of opening a window
+		// on "command not found" (DECISIONS I-1762).
+		prefix += fmt.Sprintf("command -v %s >/dev/null 2>&1 || exit %d\n", binary, typeExitNoAgent)
+	}
 	line := prefix + fmt.Sprintf("tmux new-window -t %s -n %s -c %s -d %s", slug, windowName, cdir, agentStartCommand(binary, prompt, resume))
 	if resume == "" {
 		return line
@@ -530,6 +539,17 @@ func agentDisplayName(binary string) string {
 		return n
 	}
 	return binary
+}
+
+// newAgents are agents an earlier base lacks, so the window's ssh looks
+// for the command first (agy, DECISIONS I-1762).
+var newAgents = map[string]bool{"agy": true}
+
+// agentMissingError is an agent the machine's base does not have.
+type agentMissingError struct{ agent string }
+
+func (e *agentMissingError) Error() string {
+	return agentDisplayName(e.agent) + " is not on this machine yet. It comes with the Ubuntu base's next update; a NixOS machine does not have it."
 }
 
 // agentDialogError says the agent's pane settled on a dialog, so the
