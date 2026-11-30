@@ -1,0 +1,150 @@
+package connectors
+
+import (
+	"context"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/heracraft/repose/internal/api/oidc"
+	cn "github.com/heracraft/repose/internal/connectors"
+	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+)
+
+// ForGuest is the project's machine's whole connector set
+// (ConnectorDelivery, DECISIONS I-1860): every connector the project may
+// use, granted or not, with the stored sealed child of a live relayed
+// grant re-pushed as it is (no derive or mint happens here, DECISIONS
+// I-1856) and a fresh federation token for a live federated one. nil
+// when the account has connectors off or the machine has no guest.
+func (s *Service) ForGuest(ctx context.Context, projectID uuid.UUID) ([]*hostdv1.ConnectorDelivery, error) {
+	var userID uuid.UUID
+	var gid, hostID *uuid.UUID
+	if err := s.Pool.QueryRow(ctx, "select user_id, guest_id, host_id from projects where id = $1", projectID).Scan(&userID, &gid, &hostID); err != nil {
+		return nil, err
+	}
+	if gid == nil {
+		return nil, nil
+	}
+	if on, err := s.Enabled(ctx, userID); err != nil || !on {
+		return nil, err
+	}
+	forward := false
+	if hostID != nil {
+		var feats []string
+		if err := s.Pool.QueryRow(ctx, "select features from hosts where id = $1", *hostID).Scan(&feats); err == nil {
+			for _, f := range feats {
+				if f == cn.FeatureForward {
+					forward = true
+				}
+			}
+		}
+	}
+	rows, err := s.list(ctx, s.Pool, userID)
+	if err != nil {
+		return nil, err
+	}
+	live, err := s.liveGrants(ctx, "g.guest_id = $1", *gid)
+	if err != nil {
+		return nil, err
+	}
+	byConn := map[uuid.UUID]*grant{}
+	now := s.now()
+	for _, g := range live {
+		if g.ExpiresAt.After(now) {
+			byConn[g.ConnectorID] = g
+		}
+	}
+	out := []*hostdv1.ConnectorDelivery{}
+	for _, r := range rows {
+		def := cn.Lookup(r.Kind)
+		if def == nil {
+			continue
+		}
+		ok, err := s.allowed(ctx, s.Pool, r.ID, projectID, userID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		d := &hostdv1.ConnectorDelivery{Name: r.Name, ConnectorId: r.ID.String(), Kind: string(r.Kind), Transport: string(def.Transport),
+			Grant: cn.GrantNone, State: cn.StateOK, UpstreamMcp: def.UpstreamMCP(r.Inputs), McpCache: r.MCPCache, EnvDefault: r.EnvDefault}
+		if r.Status == cn.StatusBroken {
+			d.State = cn.StateBroken
+		}
+		if def.Relayed && !forward {
+			d.State = cn.StateNotOnThisHost
+		}
+		g := byConn[r.ID]
+		if g != nil && d.State == cn.StateOK {
+			d.Scope = g.Scope
+			d.GrantExpiresUnix = g.ExpiresAt.Unix()
+			d.Grant = cn.GrantPending
+			switch def.Method {
+			case cn.MethodFederate:
+				if tok := s.federationToken(ctx, r, g); tok != "" {
+					d.Grant = cn.GrantLive
+					d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.TokenFile, Value: []byte(tok)})
+				}
+			default:
+				if len(g.SealedChild) > 0 {
+					d.Grant = cn.GrantLive
+					d.Sealed = g.SealedChild
+				}
+			}
+			if d.Grant == cn.GrantLive {
+				d.Env = envFor(def, r, g)
+			}
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func (s *Service) federationToken(ctx context.Context, r *row, g *grant) string {
+	if s.Issuer == nil {
+		return ""
+	}
+	aud := r.Inputs["audience"]
+	if aud == "" {
+		aud = "sts.amazonaws.com"
+	}
+	tok, _, err := s.Issuer.Token(ctx, oidc.Claims{Sub: cn.FederationSub(r.ID.String(), g.Scope), Aud: aud, Project: g.ProjectID.String(), Guest: g.GuestID.String()})
+	if err != nil {
+		s.log().Warn("federation token not signed", "event", "connector_token_signed", "grant_id", g.ID.String(), "err", err.Error())
+		return ""
+	}
+	if _, err := s.Pool.Exec(ctx, "update connector_grants set token_pushed_at = $2 where id = $1", g.ID, s.now()); err != nil {
+		s.log().Warn("connector grant not updated", "event", "connector_token_signed", "grant_id", g.ID.String(), "err", err.Error())
+	}
+	return tok
+}
+
+// envFor fills the kind's env templates: stable values only (DECISIONS
+// I-1860).
+func envFor(def *cn.Definition, r *row, g *grant) []*hostdv1.ConnectorEnv {
+	var out []*hostdv1.ConnectorEnv
+	for _, e := range def.Env {
+		v := e.Value
+		v = strings.ReplaceAll(v, "{file}", path.Join(cn.GuestDir, r.Name, cn.TokenFile))
+		v = strings.ReplaceAll(v, "{session}", cn.SessionName(g.GuestID.String()))
+		if in := def.ScopeInput(g.Scope, "arn"); in != nil {
+			v = strings.ReplaceAll(v, "{role_arn}", r.Inputs[in.Name])
+		}
+		for k, iv := range r.Inputs {
+			v = strings.ReplaceAll(v, "{input:"+k+"}", iv)
+		}
+		if v == "" || strings.Contains(v, "{") {
+			continue
+		}
+		out = append(out, &hostdv1.ConnectorEnv{Name: e.Name, Value: v})
+	}
+	return out
+}
+
+// tokenStale is how old a pushed federation token may get before the tick
+// pushes a fresh one: the push is every 30 minutes (DECISIONS I-1854).
+const tokenStale = time.Duration(cn.FederationRefreshSeconds-300) * time.Second

@@ -223,7 +223,10 @@ message ConnectorDelivery {
   int64 grant_expires_unix = 6;   // 0 without a live grant
   bytes sealed = 7;               // the sealed child, relay only, at most 8 KiB
   repeated ConnectorFile files = 8;
-  repeated ConnectorEnv env = 9;  // only the kind's env default carries env
+  // Stable env for the connector's live grant, sent for every live grant so
+  // the shim can start the connector's local server; guestd exports to the
+  // file BASH_ENV loads only the env of the entry with env_default set.
+  repeated ConnectorEnv env = 9;
   bytes mcp_cache = 10;           // JSON {initialize, tools, fetched}; empty for a local server
   string state = 11;              // ok|broken|not_on_this_host
   // The provider's MCP URL, for adoption by URL (I-1848) and for a direct
@@ -236,6 +239,10 @@ message ConnectorDelivery {
   string direct_header = 14;
   string direct_format = 15;
   string scope = 16;              // the live grant's scope; empty without one
+  // This connector is its kind's env default (DECISIONS I-1860): guestd
+  // exports its env to every shell. Absent from an api before it: guestd
+  // treats every entry's env as the default's.
+  bool env_default = 17;
 }
 
 message Limits {
