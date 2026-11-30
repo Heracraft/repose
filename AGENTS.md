@@ -141,6 +141,10 @@ and never a secret of a tenant's (I-1386). The image is removed once it has
 been read, and after 6 hours whether it is read or not. It never leaves the
 host.
 
+A frozen machine's memory is the same kind of image (owner, 2026-11-30,
+I-1818): same encryption, never leaves the host, but kept until the machine
+wakes or is destroyed, with no 6-hour limit.
+
 ## Every host and guest operation is idempotent and reconciles
 
 hostd may restart at any time; the api may resend any command. A command
