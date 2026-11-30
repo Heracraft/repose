@@ -142,8 +142,9 @@ func TestConnectorListenersRebindBeforeHello(t *testing.T) {
 // connectors as not_on_this_host.
 func TestHostWithoutForwardSaysNothing(t *testing.T) {
 	h := newHarness(t, nil)
-	if slices.Contains(h.m.Hello().Features, connectors.FeatureForward) {
-		t.Fatal("connector_forward without a forwarder")
+	f := h.m.Hello().Features
+	if slices.Contains(f, connectors.FeatureForward) || !slices.Contains(f, connectors.FeatureGuest) {
+		t.Fatalf("Hello.features %v: want connectors and no connector_forward", f)
 	}
 }
 
@@ -193,7 +194,7 @@ func TestUpdateConnectorsRelayedAndNotKept(t *testing.T) {
 	h.mustOK(cmd(&hostdv1.StopGuest{GuestId: gid1}))
 	h.mustOK(cmd(&hostdv1.StartGuest{GuestId: gid1, Connectors: set}))
 	kinds := h.guestd(gid1).Kinds()
-	wi, si := slices.Index(kinds, "unknown"), slices.Index(kinds, "SetupProject")
+	wi, si := slices.Index(kinds, "WriteConnectors"), slices.Index(kinds, "SetupProject")
 	var bootWrite *guestdv1.WriteConnectors
 	for _, call := range h.guestd(gid1).Calls() {
 		if x := call.Req.GetWriteConnectors(); x != nil {
@@ -225,6 +226,15 @@ func TestUpdateConnectorsRelayedAndNotKept(t *testing.T) {
 		})
 	}
 	dbPath := h.st.Path()
+	// The grep finds a planted copy, so an empty answer below means none.
+	plant := filepath.Join(h.cfg.GuestsDir, gid1, "plant")
+	_ = os.WriteFile(plant, []byte("x SEALED-CHILD-MARKER x"), 0o600)
+	scan(h.cfg.GuestsDir)
+	if len(hits) != 1 {
+		t.Fatalf("the grep missed a planted copy: %v", hits)
+	}
+	hits = nil
+	_ = os.Remove(plant)
 	scan(filepath.Dir(dbPath))
 	scan(h.cfg.GuestsDir)
 	t.Logf("grep for the sealed child and the minted token in %s and %s: %d files", filepath.Dir(dbPath), h.cfg.GuestsDir, len(hits))

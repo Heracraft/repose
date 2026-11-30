@@ -160,14 +160,15 @@ func (r *Ring) Reseal(b []byte) ([]byte, string, error) {
 	return out, k.ID, err
 }
 
-// checkOrigin accepts an https origin and nothing else: no path, query,
-// fragment or user info, so the guest's path is the only path and the
-// sealed host is the only host (proposal §5.2 item 1).
+// checkOrigin accepts an https base URL (https://host[:port][/path], the
+// connector's address as the owner entered it) and nothing else: no
+// query, fragment or user info. The guest's path is appended to it, so
+// the sealed host is the only host (proposal §5.2 item 1).
 func checkOrigin(s string) error {
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" || u.User != nil ||
-		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
-		return errors.New("upstream must be an https origin")
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || strings.Contains(u.Path, "..") {
+		return errors.New("upstream must be an https base URL")
 	}
 	return nil
 }

@@ -123,6 +123,14 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 		return
 	}
 	rl.connector = connID
+	// The path is appended to the sealed base URL: a dot segment would
+	// climb out of it (a Grafana under /grafana reaching the host's root).
+	for _, seg := range strings.Split(sub, "/") {
+		if seg == ".." || seg == "." {
+			s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
+			return
+		}
+	}
 	// No OAuth reaches an agent (I-1850): the discovery paths answer 404
 	// here, whatever the seal, so nothing is sent upstream.
 	if connectors.OAuthPath(sub) {
@@ -182,11 +190,14 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 		s.fail(w, rl, OutcomeRevoked, connectors.ErrGrantEnded, name, "")
 		return
 	}
-	// 7. The upstream is the sealed origin; the guest names only a path.
-	u, _ := url.Parse(c.Upstream) // OpenChild checked it is an https origin
+	// 7. The upstream is the sealed base URL; the guest names only the
+	// path appended to it.
+	u, _ := url.Parse(c.Upstream) // OpenChild checked it is an https base URL
 	host := u.Hostname()
 	escSub := "/" + strings.TrimPrefix(strings.TrimPrefix(r.URL.EscapedPath(), cpc.RequestPathPrefix+connID), "/")
-	target := &url.URL{Scheme: "https", Host: u.Host, Path: sub, RawPath: escSub, RawQuery: r.URL.RawQuery}
+	base := strings.TrimSuffix(u.Path, "/")
+	escBase := strings.TrimSuffix(u.EscapedPath(), "/")
+	target := &url.URL{Scheme: "https", Host: u.Host, Path: base + sub, RawPath: escBase + escSub, RawQuery: r.URL.RawQuery}
 	var counted *countReader
 	var reqBody io.Reader
 	if r.ContentLength != 0 {

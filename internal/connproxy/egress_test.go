@@ -122,3 +122,28 @@ func TestFreshnessFailsClosed(t *testing.T) {
 	}
 	t.Logf("api answers again: 200 (outcome=%s)", r.lastOutcome())
 }
+
+// TestBaseURLPath: a connector whose address has a path (a Grafana under
+// /grafana) gets the guest's path appended to it, and the guest cannot
+// climb out of it.
+func TestBaseURLPath(t *testing.T) {
+	var got string
+	r := newRig(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { got = req.URL.EscapedPath() }))
+	d, err := r.ring.MakeChild(cpc.Binding{AccountID: acct, ProjectID: proj, GuestID: guest1, ConnectorID: conn1, GrantID: grant1}, 0,
+		r.up.URL+"/grafana/", connectors.InjectSpec{Header: "Authorization", Fmt: "Bearer %s", Token: goodTok}, r.clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := r.do("GET", "/r/"+conn1+"/api/search", d.Child, nil); w.Code != 200 || got != "/grafana/api/search" {
+		t.Fatalf("%d path %q", w.Code, got)
+	}
+	t.Logf("base %s/grafana/ + /api/search -> provider path %s", r.up.URL, got)
+	got = ""
+	if w := r.do("GET", "/r/"+conn1+"/api/%2e%2e/%2e%2e/admin", d.Child, nil); w.Code != 403 || got != "" {
+		t.Fatalf("dot segments: %d, provider saw %q", w.Code, got)
+	}
+	if _, err := r.ring.MakeChild(cpc.Binding{AccountID: acct, ProjectID: proj, GuestID: guest1, ConnectorID: conn1, GrantID: grant1}, 0,
+		r.up.URL+"/a?b=c", connectors.InjectSpec{Header: "Authorization", Fmt: "Bearer %s", Token: goodTok}, r.clock()); err == nil {
+		t.Fatal("a base URL with a query was taken")
+	}
+}

@@ -1067,6 +1067,8 @@ func (m *Manager) newEvent(ev any) *hostdv1.Event {
 		e.Ev = v
 	case *hostdv1.Event_TriggerRun:
 		e.Ev = v
+	case *hostdv1.Event_ConnectorAuthFailed:
+		e.Ev = v
 	default:
 		// An event kind nobody added here is an event with no payload,
 		// which the api reads as nothing and nobody sees. That is how
@@ -1187,6 +1189,10 @@ func (m *Manager) Hello() *hostdv1.Hello {
 	// lists in place of what it had at Register (I-1746, ENG-244).
 	h.Os, h.MemBytes, h.Vcpus, h.Cores = hostinfo.OS(), m.cfg.TotalMemBytes, hostinfo.VCPUs(), m.cfg.Cores
 	h.HostBootId, h.HostBootAt = m.hostBootInfo()
+	// "connectors": this hostd relays UpdateConnectors and the connector
+	// fields; "connector_forward": it also binds vsock 5300 and reaches
+	// the proxy (DECISIONS I-1844, I-1860).
+	h.Features = append(h.Features, connectors.FeatureGuest)
 	if m.d.ConnFwd != nil {
 		h.Features = append(h.Features, connectors.FeatureForward)
 	}
