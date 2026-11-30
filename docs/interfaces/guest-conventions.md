@@ -671,7 +671,12 @@ from `REPOSE_HOOK_SOCKET`, `REPOSE_HOOKS_SOCKET` or `--socket`, defaulting to
 `argv[1]`, which is how Codex's `notify` passes it), maps it to `{agent, kind,
 summary, window?}`, POSTs it to the socket, and exits 0 always so a hook
 failure
-never blocks an agent. Mapping:
+never blocks an agent. A post that fails prints nothing, since agents show
+a hook's stderr to their user (Gemini as "Hook system message"): a socket
+that is missing or refuses (a guestd restart) is tried every 200 ms for 2 s,
+then the event is dropped (customer review 2026-11-30). guestd runs its own
+tmux calls with `LC_ALL=C.UTF-8` (`sysdep.TmuxEnv`), so its reads do not
+depend on the guest's `LANG`. Mapping:
 
 | Agent | Payload | kind | summary |
 |---|---|---|---|

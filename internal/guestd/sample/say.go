@@ -452,9 +452,10 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 	// know the message is going in now (cr-relay pass 4).
 	w.sayTyping(p.id)
 	res, err := w.tmux.client.run.Run(ctx, sysdep.RunSpec{
-		Argv:      []string{"sh", "-c", script},
-		User:      "dev",
-		Env:       sysdep.DevEnv(w.paths, "dev"),
+		Argv: []string{"sh", "-c", script},
+		User: "dev",
+		Env:  sysdep.TmuxEnv(w.paths, "dev"), // a script of tmux calls only
+
 		MaxOutput: 4 << 10,
 	})
 	ok := err == nil && res.ExitCode == 0

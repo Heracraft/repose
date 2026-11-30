@@ -276,6 +276,17 @@ func DevEnv(p Paths, user string) []string {
 	return env
 }
 
+// TmuxEnv is DevEnv for a tmux call guestd makes: with LC_ALL=C.UTF-8, so
+// tmux passes the tab between -F fields (and non-ASCII text) through, as
+// it does in any UTF-8 locale and not in the POSIX one, where it prints
+// `_` (I-640). guestd sets it itself rather than rely on the guest's
+// LANG reaching its environment (customer review 2026-11-30, P3-4). C.UTF-8
+// is built into glibc. Only for tmux clients: an agent or a user's
+// command keeps the guest's own locale.
+func TmuxEnv(p Paths, user string) []string {
+	return append(DevEnv(p, user), "LC_ALL=C.UTF-8")
+}
+
 // tailBuffer keeps at most max bytes, discarding from the front, so a command
 // that floods stdout cannot exhaust the guest's memory and the interesting end
 // of the output survives.

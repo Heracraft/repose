@@ -134,7 +134,7 @@ func (t tmuxClient) listWindows(ctx context.Context, session string) ([]tmuxWind
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"tmux", "list-windows", "-t", session, "-F", format},
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 32 << 10,
 	})
 	if err != nil {
@@ -191,7 +191,7 @@ func (t tmuxClient) listPanes(ctx context.Context, session string) ([]tmuxPane, 
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"tmux", "list-panes", "-s", "-t", session, "-F", format},
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 64 << 10,
 	})
 	if err != nil {
@@ -230,7 +230,7 @@ func (t tmuxClient) listClients(ctx context.Context, session string) (uint32, in
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"tmux", "list-clients", "-F", "#{session_name}\t#{session_group}\t#{client_activity}"},
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 8 << 10,
 	})
 	if err != nil {
@@ -271,7 +271,7 @@ func (t tmuxClient) windowOfPane(ctx context.Context, pane string) (string, erro
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"tmux", "display-message", "-p", "-t", pane, "#{window_name}"},
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 4 << 10,
 	})
 	if err != nil {
@@ -306,7 +306,7 @@ func (t tmuxClient) windowOption(ctx context.Context, argv []string) error {
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      argv,
 		User:      "dev",
-		Env:       sysdep.DevEnv(t.paths, "dev"),
+		Env:       sysdep.TmuxEnv(t.paths, "dev"),
 		MaxOutput: 4 << 10,
 	})
 	if err != nil {
