@@ -102,6 +102,9 @@ type Project struct {
 type WaitingForHost struct {
 	Name     string `json:"name"`
 	Provider string `json:"provider"`
+	// HostedAllowed is the api's: the plan runs machines on repose's
+	// servers, so the wait offers them (I-1740).
+	HostedAllowed bool `json:"hosted_allowed"`
 }
 
 // fakeMemUsed is the memory every running fake machine reports in use,
@@ -125,7 +128,7 @@ func (f *Fake) out(p *project) Project {
 	if p.waitHost != "" && o.State == "creating" {
 		for _, h := range f.ownedHosts {
 			if h.ID == p.waitHost {
-				o.WaitingForHost = &WaitingForHost{Name: h.Name, Provider: h.Provider}
+				o.WaitingForHost = &WaitingForHost{Name: h.Name, Provider: h.Provider, HostedAllowed: f.hostedAllowed()}
 			}
 		}
 	}

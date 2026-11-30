@@ -16,6 +16,10 @@ import (
 type ProjectWaitingForHost struct {
 	Name     string `json:"name"`
 	Provider string `json:"provider"`
+	// HostedAllowed is whether the account's plan runs machines on
+	// repose's servers, so the wait can offer them instead (I-1740).
+	// False from an api older than I-1740, which offers nothing.
+	HostedAllowed bool `json:"hosted_allowed"`
 }
 
 // waitingForHost is the host p's create waits for, as the sentence names

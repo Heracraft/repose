@@ -114,6 +114,7 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 			}
 			_, _ = fmt.Fprintln(e.Out, hostInstallX86FromFile(path))
 			_, _ = fmt.Fprintln(e.ErrOut, hostJoinFileLine(h, path))
+			_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(ctx, e, h.Name, ""))
 			return nil
 		}
 	}
@@ -132,8 +133,38 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 		return exitf(ExitGeneric, "%s was added, but this repose api sent nothing to install it with.", h.Name)
 	}
 	_, _ = fmt.Fprintln(e.ErrOut, hostAddedLine(h, installed))
+	_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(ctx, e, h.Name, ""))
 	return nil
 }
+
+// newProjectsLine is the last line of `repose host add` (DECISIONS
+// I-1740): from now on a project made without --host goes to this host,
+// and the user is told so once instead of asked. orElse names the host
+// when the name is not known here (the --join path on a Mac). With
+// another live host on the account a new project goes to the one with
+// the most room (I-1584), so the line says that instead (I-1742).
+func newProjectsLine(ctx context.Context, e *Env, name, orElse string) string {
+	if name == "" {
+		name = orElse
+	}
+	if e.Client != nil {
+		if hosts, err := e.Client.ListHosts(ctx); err == nil {
+			live := 0
+			for _, h := range hosts {
+				if h.State != "retired" && h.State != "lost" {
+					live++
+				}
+			}
+			if live > 1 {
+				return newProjectsSeveral
+			}
+		}
+	}
+	return "New projects run on " + name + "."
+}
+
+// newProjectsSeveral is that line for an account with more than one host.
+const newProjectsSeveral = "New projects run on whichever of your hosts has the most room."
 
 // hostInstallHere installs repose on this Mac for h, the host just
 // made. The argument goes into a file first, so a failed install names
