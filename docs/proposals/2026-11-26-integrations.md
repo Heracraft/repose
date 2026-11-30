@@ -1,5 +1,7 @@
 # Integrations: connect a provider once, every agent can use it (proposal, 2026-11-26)
 
+Superseded where it differs by docs/proposals/2026-11-30-connectors.md.
+
 **Status: proposal for the owner's judgment. Docs only; no product
 code.** Nothing here is decided. Each item that changes behaviour needs
 its own `DECISIONS.md` entry (section 15) and ships with its public
