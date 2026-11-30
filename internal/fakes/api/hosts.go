@@ -412,10 +412,10 @@ func (f *Fake) hostsAllowed() int {
 	}
 	plan := f.currentPlan()
 	if plan == nil {
-		// No live plan: Own hardware's any number while the trial may
-		// start or runs (I-1814), none once it has ended.
+		// No live plan: the trial's ownTrialHosts while it may start or
+		// runs (I-1814), none once it has ended.
 		if f.bill.mode == BillingNone && !f.ownTrialEnded() {
-			return OwnPlan.Hosts
+			return ownTrialHosts
 		}
 		return 0
 	}
@@ -533,6 +533,18 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 			revive = h
 		}
 	}
+	if have >= allowed && f.bill.mode == BillingNone && f.hostLimit == nil && !f.ownTrialEnded() {
+		// The api's TrialHostLimitMessage, word for word.
+		var names []string
+		for _, h := range f.ownedHosts {
+			if h.owner == u.ID && h.State != "retired" && h.State != "lost" {
+				names = append(names, h.Name)
+			}
+		}
+		return errf("payment_required", "Your trial includes %d hosts of your own, and you have %s. %s is %s a month for any number: choose it at %s/billing.",
+			ownTrialHosts, joinAnd(names), OwnPlan.Name, dollars(OwnPlan.PriceCents), FakeDashboard).
+			withDetail(map[string]any{"reason": "host_limit", "limit": allowed, "hosts": names})
+	}
 	if have >= allowed {
 		word := "hosts"
 		if allowed == 1 {
@@ -592,12 +604,6 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 		*revive = *h
 	} else {
 		f.ownedHosts = append(f.ownedHosts, h)
-	}
-	// The first host of an account with no plan starts its Own hardware
-	// trial, once (the api's Gate.StartOwnTrial, I-1814).
-	if f.bill.mode == BillingNone && f.bill.ownTrialEnds == nil && f.hostLimit == nil {
-		ends := f.now().Add(ownTrialDays * 24 * time.Hour).UTC()
-		f.bill.ownTrialEnds = &ends
 	}
 	writeJSON(w, 201, h.OwnedHost)
 	return nil
@@ -889,9 +895,9 @@ func (f *Fake) hostedAllowed() bool {
 		// Billing off, an exempt account: the api allows.
 		return true
 	case BillingNone:
-		// No live plan: in the Own hardware trial its machines run on its
-		// own hosts only (I-1814); otherwise the gate refuses first.
-		return !f.ownTrialRunning()
+		// No live plan, the trial to come or running: its machines run on
+		// its own hosts only (I-1814); after it the gate refuses first.
+		return f.ownTrialEnded()
 	}
 	if p := planByID(f.bill.plan); p != nil && !hostedPlan(p) {
 		return false

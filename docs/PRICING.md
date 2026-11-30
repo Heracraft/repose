@@ -151,21 +151,27 @@ with 300 GB of egress pays $49 plus $2.50. Two `large` machines at once need Plu
 
 **Own hardware starts with a 14-day trial, with no card.** (owner,
 2026-11-30; DECISIONS I-1814.) The trial is kept in repose, not Polar:
-an account with no plan starts it with its first `POST /hosts`, once,
-and for 14 days it is on Own hardware in all but the charge: any number
-of hosts, every machine on them, nothing on repose's servers. Polar's
-card-less trial exists only from its API version 2027-01, and repose
-pins 2026-10. Choosing Own hardware during or after the trial goes
-through Polar's checkout and is charged at once: the plan's Polar
-product has no trial of its own, and the checkout sends `allow_trial:
-false` so a product that still carries one gives none.
+it starts when a host of an account with no plan has joined, once, and
+for 14 days the account is on Own hardware in all but the charge, with up
+to three hosts (`OwnTrialHosts`: the deployment's 1,000 host addresses
+are shared, and the trial needs no card), every machine on them, and
+nothing on repose's servers. Polar's card-less trial exists only from its
+API version 2027-01, and repose pins 2026-10. Two emails warn of the end,
+three days and one day before. Choosing Own hardware during the trial
+keeps the days left: its checkout carries them as a trial, so the card
+is taken then and the first charge falls on the trial's end. After the
+trial the checkout charges at once (`allow_trial: false`).
 
 When the trial ends with no plan, or a plan ends (owner, 2026-11-30;
 I-1816): nothing is deleted. Running machines are snapshotted and
-stopped, as on day 3 of a failed payment, and a create or a start is
-refused with `subscription_required`, in words that name Own hardware's
-$10 a month. Choosing a plan lifts it, and every host, project and
-snapshot is where it was.
+stopped, as on day 3 of a failed payment, with one email, and a create
+or a start is refused with `subscription_required`, in words that name
+Own hardware's $10 a month. Choosing a plan lifts it, and every host,
+project and snapshot is where it was. A plan that ends during a running
+trial stops only the machines on repose's servers. A host of an account
+with no plan and no trial left that has not answered for 30 days and
+holds no machine is marked removed, which frees its address; its name
+takes it back.
 
 **Own hardware is $10 a month for any number of hosts.** A host is the user's own
 machine: a Mac mini running the repose appliance, or an x86 box running

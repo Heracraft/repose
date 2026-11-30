@@ -264,8 +264,13 @@ type CheckoutRequest struct {
 	// NoTrial turns the product's trial off for this checkout
 	// (Polar's allow_trial false): the plan sells no trial, whatever the
 	// product in Polar's catalogue still carries. Own hardware since
-	// DECISIONS I-1814: Free is its unlimited trial.
+	// DECISIONS I-1814, whose trial is repose's.
 	NoTrial bool
+	// TrialDays, above 0, is this checkout's own trial in days, which
+	// overrides the product's (Polar's trial_interval and
+	// trial_interval_count on a checkout session): what is left of the
+	// account's Own hardware trial when it pays during it (cr-free P2-3).
+	TrialDays int
 }
 
 // Checkout is the subset of a Polar checkout session the api reads.
@@ -299,7 +304,10 @@ func (p *Polar) CreateCheckout(ctx context.Context, r CheckoutRequest) (Checkout
 	if r.CustomerIP != "" {
 		body["customer_ip_address"] = r.CustomerIP
 	}
-	if r.NoTrial {
+	switch {
+	case r.TrialDays > 0:
+		body["trial_interval"], body["trial_interval_count"] = "day", r.TrialDays
+	case r.NoTrial:
 		body["allow_trial"] = false
 	}
 	var out Checkout

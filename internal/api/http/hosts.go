@@ -304,6 +304,23 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if have >= allowed {
+			// The trial's three hosts: a plan is the way past them, so
+			// it is payment_required and names the hosts and the price
+			// (I-1814). A plan's own finite figure keeps 409.
+			if trial, err := s.inOwnTrial(r, tx, u); err != nil {
+				return err
+			} else if trial {
+				hosts, err := billing.LiveOwnHosts(r.Context(), tx, u.ID)
+				if err != nil {
+					return err
+				}
+				names := make([]string, 0, len(hosts))
+				for _, h := range hosts {
+					names = append(names, h.Name)
+				}
+				return withDetail(errf("payment_required", "%s", billing.TrialHostLimitMessage(names, s.billingURL())),
+					map[string]any{"reason": billing.ReasonHostLimit, "limit": allowed, "hosts": names})
+			}
 			return withDetail(errf("conflict", "your plan includes %s; remove one before you add another", plural(allowed, "host")),
 				map[string]any{"reason": "host_limit", "limit": allowed})
 		}
@@ -344,12 +361,8 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 		// A machine of the user's has no route to the api's VNet address,
 		// so it gets its place on the hub now and reaches the api over
 		// WireGuard from its first boot (DECISIONS I-1380).
-		if hub, err = hostmgr.PrepareHub(r.Context(), tx, hostID); err != nil {
-			return err
-		}
-		// The first host of an account with no plan starts its Own
-		// hardware trial, in the transaction that adds it (I-1814).
-		return s.startOwnTrial(r, tx, u)
+		hub, err = hostmgr.PrepareHub(r.Context(), tx, hostID)
+		return err
 	})
 	if errors.Is(err, hostmgr.ErrNoSlot) {
 		// Every host address in the deployment is held. It is no fault
@@ -507,13 +520,21 @@ func (s *Server) hostsAllowed(r *http.Request, u *store.User) (int, error) {
 	return s.d.Gate.HostsAllowed(r.Context(), s.d.Pool, u)
 }
 
-// startOwnTrial is Gate.StartOwnTrial: an account with no plan adding a
-// host starts its Own hardware trial, once (I-1814).
-func (s *Server) startOwnTrial(r *http.Request, q store.Querier, u *store.User) error {
+// inOwnTrial is whether u has no live plan and its Own hardware trial is
+// to come or running, which is what caps its hosts at
+// billing.OwnTrialHosts (I-1814).
+func (s *Server) inOwnTrial(r *http.Request, q store.Querier, u *store.User) (bool, error) {
 	if s.d.Gate == nil {
-		return nil
+		return false, nil
 	}
-	return s.d.Gate.StartOwnTrial(r.Context(), q, u)
+	if u.BillingStatus == "exempt" || !s.d.Gate.Enforce {
+		return false, nil
+	}
+	sub, err := billing.LiveSubscription(r.Context(), q, u.ID)
+	if err != nil || (sub != nil && s.d.Gate.Enabled) {
+		return false, err
+	}
+	return !billing.OwnTrialOf(u).Ended(s.d.Gate.Now()), nil
 }
 
 // waitingRefusal is the waiting_limit sentence, from the hosts waiting

@@ -392,7 +392,9 @@ func (w *Webhooks) subscription(ctx context.Context, ev *Event) error {
 		}
 	}
 	if status == StatusCanceled && (prev == nil || prev.Status != StatusCanceled) && w.Stop != nil {
-		if _, err := stopUserMachines(ctx, w.pool, w.Stop, w.m, w.log, u.ID, StopReasonEnded); err != nil {
+		// During the account's Own hardware trial its own hosts' machines
+		// are the trial's, not the plan's (cr-free P3-2).
+		if _, err := stopUserMachinesOn(ctx, w.pool, w.Stop, w.m, w.log, u.ID, StopReasonEnded, OwnTrialOf(u).Running(now)); err != nil {
 			return err
 		}
 	}

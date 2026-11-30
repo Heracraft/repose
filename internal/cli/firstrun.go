@@ -190,7 +190,12 @@ func (f firstRun) refusal(slug string) error {
 	if f.hostsNow > 0 {
 		// A host of the account's own needs nothing bought first (the
 		// trial, I-1814). At most 70 columns, as the docs quote it.
-		second = "Try repose cloud at " + billingURL + ", or run repose host add"
+		second = "Cloud at " + billingURL + ", or run repose host add"
+		if f.trialDays > 0 {
+			// The host path's terms, as the question says them (cr-free
+			// P3-8).
+			second = fmt.Sprintf("Cloud at %s, or %d days free: repose host add", billingURL, f.trialDays)
+		}
 	}
 	return exitf(ExitPaymentRequired, "Could not start %s: no cloud plan and no host of your own.\n%s", slug, second)
 }

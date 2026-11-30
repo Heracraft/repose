@@ -792,6 +792,8 @@ var platformSubjects = map[string]string{
 	"waitlist_invited":       "A seat is yours for 72 hours",
 	"waitlist_expired":       "Your seat hold ran out",
 	"trial_ending":           "Your free week ends soon",
+	"own_trial_ending":       "Your Own hardware trial ends soon",
+	"own_trial_ended":        "Your Own hardware trial has ended",
 	"payment_failed":         "Your payment failed",
 	"subscription_cancelled": "Your plan is ending",
 	"subscription_ended":     "Your plan has ended",

@@ -35,11 +35,13 @@ You can't change between Own hardware and a hosted plan: they sell different thi
 
 ### The 14 days free
 
-Your first host, added with [`repose host add`](/docs/own-hardware) or the dashboard's **Add a host** on an account with no plan, starts the trial. For 14 days everything works on your hosts as on the plan, with any number of hosts. Machines on repose's servers need Solo, Plus or Pro. **Billing** and `repose login --status` say when the trial ends. Each account gets it once.
+The trial starts when your first host, added with [`repose host add`](/docs/own-hardware) or the dashboard's **Add a host** on an account with no plan, has joined and runs a machine, or within the hour after it joins. For 14 days everything works on your hosts as on the plan, with up to three hosts; a fourth exits 7 with `Your trial includes 3 hosts of your own, and you have box, mac-mini and spare.` and the plan's price. Machines on repose's servers need Solo, Plus or Pro. **Billing** and `repose login --status` say when the trial ends, as a date in UTC. Each account gets it once, including an account that had hosts before the trial existed or whose plan has ended.
 
-When it ends without a plan, nothing is deleted: your running machines are snapshotted and stopped, and you get a notification. Until you choose a plan, starting or creating a machine exits 7 with `Your Own hardware trial ended on 14 December.` and the plan's price.
+You get an email three days and one day before the end. Choosing Own hardware during the trial keeps the days left: the card goes in now and the first charge falls on the day the trial would have ended.
 
-Choose Own hardware on **Billing**, then `repose start` each machine: your hosts, projects and snapshots are where they were. The checkout charges at once, since the trial came first.
+When it ends without a plan, nothing is deleted: your running machines are snapshotted and stopped, and you get an email. Until you choose a plan, starting or creating a machine exits 7 with `Your Own hardware trial ended on 14 December.` and the plan's price. Choose Own hardware on **Billing**, then `repose start` each machine: your hosts, projects and snapshots are where they were.
+
+A host of an account with no plan that has not answered for 30 days and holds no machine is marked removed, which gives its network address back to repose. It leaves `repose host ls`, its snapshots stay on its disk, and running `repose host add NAME` on that box with the same name takes it back.
 
 ### Hosts of your own on a hosted plan
 

@@ -257,10 +257,10 @@ func TestOwnHardwareUsageAndLimits(t *testing.T) {
 	if n, ml := hosts(ex), billing.LimitsFor(user(t, pool, ex), nil).Hosts; n != billing.ExemptHosts || ml != billing.ExemptHosts {
 		t.Fatalf("an exempt account: the route allows %d, /me says %d", n, ml)
 	}
-	// An account with no plan may start the Own hardware trial, which is
-	// Own hardware's any number (I-1814); once it has ended, none.
+	// An account with no plan may have the Own hardware trial's three
+	// hosts before and during it (I-1814); once it has ended, none.
 	none := seedAccount(t, pool, "", "none", "", "")
-	if n, ml := hosts(none), billing.LimitsFor(user(t, pool, none), nil).Hosts; n != billing.UnlimitedHosts || ml != n {
+	if n, ml := hosts(none), billing.LimitsFor(user(t, pool, none), nil).Hosts; n != billing.OwnTrialHosts || ml != n {
 		t.Fatalf("an account with no plan and its trial to come: the route allows %d, /me says %d", n, ml)
 	}
 	if _, err := pool.Exec(ctx, "update users set own_trial_ends_at = '2026-10-01T00:00:00Z' where id = $1", none.UserID); err != nil {

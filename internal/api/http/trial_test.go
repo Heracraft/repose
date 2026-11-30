@@ -31,16 +31,17 @@ func TestOwnTrialDoesEverythingOnItsOwnHost(t *testing.T) {
 	if trial["days"] != float64(billing.OwnTrialDays) || trial["ends_at"] != nil {
 		t.Fatalf("/me own_trial before a host: %v, want 14 days, not started", trial)
 	}
-	// The first host starts the trial.
+	// A host added, not yet joined: the trial waits for it (cr-free P3-1).
 	if r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "box-2"}); r.status != 201 {
 		t.Fatalf("a first host with no plan: %d %s, want 201", r.status, r.raw)
 	}
 	me = e.do(t, tok, "GET", "/me", nil)
 	trial, _ = me.body["billing"].(map[string]any)["own_trial"].(map[string]any)
-	if l, _ := me.body["limits"].(map[string]any); trial["ends_at"] == nil || l["hosts"] != float64(billing.UnlimitedHosts) {
-		t.Fatalf("/me after the first host: own_trial %v limits %v, want it started and any number of hosts", trial, l)
+	if l, _ := me.body["limits"].(map[string]any); trial["ends_at"] != nil || l["hosts"] != float64(billing.OwnTrialHosts) {
+		t.Fatalf("/me after an added host: own_trial %v limits %v, want not started and 3 hosts", trial, l)
 	}
-	// The env's own host is the account's, ready, where machines go.
+	// The env's own host is the account's and has joined; the first
+	// machine there starts the trial.
 	if _, err := e.h.Pool.Exec(ctx, "update hosts set owner_account_id = $1 where id = $2", uid, e.h.HostID); err != nil {
 		t.Fatal(err)
 	}
@@ -50,6 +51,22 @@ func TestOwnTrialDoesEverythingOnItsOwnHost(t *testing.T) {
 		t.Fatalf("create on the own host: %d %s", r.status, r.raw)
 	}
 	pid := r.body["id"].(string)
+	me = e.do(t, tok, "GET", "/me", nil)
+	if trial, _ = me.body["billing"].(map[string]any)["own_trial"].(map[string]any); trial["ends_at"] == nil {
+		t.Fatalf("/me own_trial after the first machine: %v, want it started", trial)
+	}
+	// Three hosts in the trial: the fourth is refused with the price.
+	if _, err := e.h.Pool.Exec(ctx, "update hosts set registered_at = now() where name = 'box-2' and owner_account_id = $1", uid); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "box-3"}); r.status != 201 {
+		t.Fatalf("a third host in the trial: %d %s", r.status, r.raw)
+	}
+	if r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "box-4"}); r.status != 402 || detailOf(t, r)["reason"] != "host_limit" ||
+		!strings.HasPrefix(errMessage(r), "Your trial includes 3 hosts of your own, and you have ") ||
+		!strings.HasSuffix(errMessage(r), "Own hardware is $10 a month for any number: choose it at https://repose.run/billing.") {
+		t.Fatalf("a fourth host in the trial: %d %s", r.status, r.raw)
+	}
 	if op := e.waitOp(t, r); op.State != "done" {
 		t.Fatalf("create: %+v", op.Error)
 	}
@@ -128,7 +145,7 @@ func TestOwnTrialDoesEverythingOnItsOwnHost(t *testing.T) {
 	}
 	r = e.do(t, tok, "POST", "/projects/"+pid+"/start", nil)
 	if r.status != 402 || detailOf(t, r)["reason"] != "subscription_required" || !strings.HasPrefix(errMessage(r), "Your Own hardware trial ended on ") ||
-		!strings.HasSuffix(errMessage(r), "Own hardware is $10 a month: choose it at https://repose.run/billing to start your machines again.") {
+		!strings.HasSuffix(errMessage(r), "Own hardware is $10 a month: choose it at https://repose.run/billing.") {
 		t.Fatalf("a start after the trial: %d %s", r.status, r.raw)
 	}
 	if r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "mac-mini"}); r.status != 402 || detailOf(t, r)["reason"] != "own_hardware_plan_required" {

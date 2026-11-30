@@ -23,12 +23,31 @@ func paymentRequiredMessage(e *APIError) string {
 		if e.Message != "" {
 			return namePlanFix(e)
 		}
-	case "subscription_required", "disk_limit", "egress_limit", "past_due", "suspended":
+	case "subscription_required":
+		// Two sentences on two lines when the api sends two (the Own
+		// hardware trial's end, I-1814); one stays one.
+		if e.Message != "" && e.Detail["waitlist"] == nil {
+			return twoLines(e.Message)
+		}
+		if e.Message != "" {
+			return e.Message
+		}
+	case "disk_limit", "egress_limit", "past_due", "suspended":
 		if e.Message != "" {
 			return e.Message
 		}
 	}
 	return "Choose a plan at " + billingURL + " first."
+}
+
+// twoLines puts an api sentence pair on two lines (I-1724): the first
+// sentence, then the rest as the api wrote it.
+func twoLines(msg string) string {
+	what, action, ok := strings.Cut(strings.TrimSpace(msg), ". ")
+	if !ok {
+		return strings.TrimSpace(msg)
+	}
+	return what + ".\n" + action
 }
 
 // projectLimitMessage is what every command prints when a create or a

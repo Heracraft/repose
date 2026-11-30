@@ -241,9 +241,13 @@ func TestFakeHostFollowsTheBillingMode(t *testing.T) {
 					t.Fatalf("mode %s plan %q: host %d: %d %s, want a host", c.mode, c.plan, i, r.status, r.body)
 				}
 			}
+			wantHosts := unlimitedHosts
+			if c.mode == BillingNone {
+				wantHosts = ownTrialHosts // the trial's three (I-1814)
+			}
 			r := call(t, f, "GET", "/v1/me", tok, nil)
-			if !strings.Contains(string(r.body), fmt.Sprintf(`"hosts":%d`, unlimitedHosts)) {
-				t.Fatalf("mode %s plan %q: /me %s, want limits.hosts %d", c.mode, c.plan, r.body, unlimitedHosts)
+			if !strings.Contains(string(r.body), fmt.Sprintf(`"hosts":%d`, wantHosts)) {
+				t.Fatalf("mode %s plan %q: /me %s, want limits.hosts %d", c.mode, c.plan, r.body, wantHosts)
 			}
 		})
 	}

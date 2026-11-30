@@ -68,9 +68,9 @@ type DunningResult struct {
 	Suspended     []Stopped
 	SecondNotices []uuid.UUID
 	TrialEnding   []uuid.UUID
-	// OwnTrialsEnded are the accounts whose Own hardware trial ended with
-	// no plan this run (I-1814).
-	OwnTrialsEnded []Stopped
+	// OwnTrials is what the Own hardware trial's jobs did (I-1814,
+	// I-1816), which run first, each account on its own.
+	OwnTrials OwnTrialResult
 }
 
 // Run does the three jobs. It is idempotent: an account already suspended
@@ -80,6 +80,10 @@ type DunningResult struct {
 func (d *Dunning) Run(ctx context.Context) (DunningResult, error) {
 	var res DunningResult
 	now := d.Now().UTC()
+	// The Own hardware trial first, so an error in the jobs below never
+	// keeps a trial from ending; each account's error is logged and the
+	// next account goes on (cr-free P3-5).
+	res.OwnTrials = d.ownTrials(ctx, now)
 	// Day 2.
 	rows, err := d.pool.Query(ctx, `select id, past_due_since from users where billing_status = 'past_due' and past_due_since is not null
 		and past_due_since <= $1 and past_due_since > $2 order by past_due_since`, now.Add(-SecondNoticeAfter), now.Add(-d.Grace))
@@ -171,82 +175,7 @@ func (d *Dunning) Run(ctx context.Context) (DunningResult, error) {
 		}
 		res.TrialEnding = append(res.TrialEnding, sub.UserID)
 	}
-	ended, err := d.endOwnTrials(ctx, now)
-	res.OwnTrialsEnded = ended
-	return res, err
-}
-
-// endOwnTrials acts on Own hardware trials that ended (DECISIONS I-1814,
-// I-1816): an account with no plan by then has its running machines
-// snapshotted and stopped, as day 3 of a failed payment does, and nothing
-// deleted; one that chose a plan is only marked. own_trial_closed_at is
-// set once no machine of the account is left running without a stop on
-// its way, so a machine with an op in progress is taken at the next run
-// and the job is idempotent.
-func (d *Dunning) endOwnTrials(ctx context.Context, now time.Time) ([]Stopped, error) {
-	rows, err := d.pool.Query(ctx, `select id, handle from users where own_trial_ends_at <= $1 and own_trial_closed_at is null
-		and billing_status <> 'exempt' and deleted_at is null order by own_trial_ends_at`, now)
-	if err != nil {
-		return nil, fmt.Errorf("list ended own trials: %w", err)
-	}
-	type named struct {
-		id     uuid.UUID
-		handle string
-	}
-	var due []named
-	for rows.Next() {
-		var a named
-		if err := rows.Scan(&a.id, &a.handle); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		due = append(due, a)
-	}
-	rows.Close()
-	var out []Stopped
-	for _, a := range due {
-		sub, err := LiveSubscription(ctx, d.pool, a.id)
-		if err != nil {
-			return out, err
-		}
-		if sub == nil {
-			if !d.Enforce {
-				d.log.Warn("BILLING_ENFORCE=false: ended own-hardware trial not stopped", "event", obs.EventBillingStopped,
-					"user_id", a.id.String(), "enforced", false)
-				continue
-			}
-			stopped, err := stopUserMachines(ctx, d.pool, d.stop, d.m, d.log, a.id, StopReasonOwnTrial)
-			if err != nil {
-				return out, err
-			}
-			if d.events != nil {
-				msg := "Your machine was stopped because your Own hardware trial ended. Choose Own hardware at " + d.cfg.BillingURL() + " to start it again; nothing is deleted."
-				if plan, ok := OwnPlan(); ok {
-					msg = fmt.Sprintf("Your machine was stopped because your Own hardware trial ended. %s is %s a month: choose it at %s to start it again; nothing is deleted.",
-						plan.Name, Dollars(plan.PriceCents), d.cfg.BillingURL())
-				}
-				for _, pid := range stopped {
-					if err := d.events.Platform(ctx, pid, KindBillingStopped, msg); err != nil {
-						return out, err
-					}
-				}
-			}
-			out = append(out, Stopped{UserID: a.id, Handle: a.handle, Projects: stopped})
-			var left int
-			if err := d.pool.QueryRow(ctx, `select count(*) from projects p where p.user_id = $1 and p.destroyed_at is null and p.state in ('running', 'starting')
-				and not exists (select 1 from ops o where o.project_id = p.id and o.kind = 'stop' and o.state in ('pending', 'running'))`, a.id).Scan(&left); err != nil {
-				return out, err
-			}
-			if left > 0 {
-				continue
-			}
-			d.log.Info("own-hardware trial ended", "event", obs.EventBillingStopped, "user_id", a.id.String(), "projects", len(stopped), "reason", StopReasonOwnTrial)
-		}
-		if _, err := d.pool.Exec(ctx, "update users set own_trial_closed_at = $2 where id = $1 and own_trial_closed_at is null", a.id, now); err != nil {
-			return out, err
-		}
-	}
-	return out, nil
+	return res, nil
 }
 
 // suspend stops one account's machines and marks it suspended.

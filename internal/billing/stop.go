@@ -27,6 +27,24 @@ const (
 // op in progress are left for the next run. It returns the projects it
 // enqueued stops for.
 func stopUserMachines(ctx context.Context, pool *db.Pool, stop Stopper, m *metrics.M, log *slog.Logger, userID uuid.UUID, why string) ([]uuid.UUID, error) {
+	return stopUserMachinesOn(ctx, pool, stop, m, log, userID, why, false)
+}
+
+// stopUserMachinesOn is stopUserMachines; with fleetOnly it leaves the
+// machines on hosts the account owns running: a plan that ends during
+// the account's Own hardware trial stops only what the trial does not
+// allow (I-1816, cr-free P3-2).
+func stopUserMachinesOn(ctx context.Context, pool *db.Pool, stop Stopper, m *metrics.M, log *slog.Logger, userID uuid.UUID, why string, fleetOnly bool) ([]uuid.UUID, error) {
+	keep := map[uuid.UUID]bool{}
+	if fleetOnly {
+		hosts, err := LiveOwnHosts(ctx, pool, userID)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range hosts {
+			keep[h.ID] = true
+		}
+	}
 	projects, err := store.ListUserProjects(ctx, pool, userID)
 	if err != nil {
 		return nil, err
@@ -35,6 +53,9 @@ func stopUserMachines(ctx context.Context, pool *db.Pool, stop Stopper, m *metri
 	for i := range projects {
 		p := &projects[i]
 		if p.State != "running" && p.State != "starting" {
+			continue
+		}
+		if p.HostID != nil && keep[*p.HostID] {
 			continue
 		}
 		pid := p.ID

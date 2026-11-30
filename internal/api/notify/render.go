@@ -204,6 +204,8 @@ func (p payload) Plan(k string) string {
 		return "Plus"
 	case "pro":
 		return "Pro"
+	case "own":
+		return "Own hardware"
 	case "":
 		return "your plan"
 	}

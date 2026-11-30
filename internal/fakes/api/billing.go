@@ -85,6 +85,10 @@ var OwnPlan = PlanDef{ID: "own", Name: "Own hardware", PriceCents: 1000, Currenc
 // no plan (DECISIONS I-1814). TestOwnTrialIsTheApis holds the two equal.
 const ownTrialDays = 14
 
+// ownTrialHosts is billing.OwnTrialHosts: the hosts an account may have
+// before and during its trial.
+const ownTrialHosts = 3
+
 // unlimitedHosts is billing.UnlimitedHosts: the hosts figure of a plan
 // that sells any number (I-1594), a finite number so every comparison
 // reads it right. TestUnlimitedHostsIsTheApis holds the two equal.
@@ -748,7 +752,17 @@ func (f *Fake) ownGate(u *userRec, p *project) *apiError {
 			// refused a machine anywhere without a plan.
 			return f.standingGate(u)
 		}
-		if f.ownTrialRunning() {
+		if !f.ownTrialEnded() {
+			// The api's Gate.StartOwnTrialIfDue: a joined host starts it.
+			if f.bill.ownTrialEnds == nil {
+				for _, h := range f.ownedHosts {
+					if h.owner == u.ID && h.State == "ready" {
+						ends := f.now().Add(ownTrialDays * 24 * time.Hour).UTC()
+						f.bill.ownTrialEnds = &ends
+						break
+					}
+				}
+			}
 			return nil
 		}
 		return errf("payment_required", "%s", f.ownNeedsPlan()).withDetail(map[string]any{"reason": "subscription_required", "waitlist": nil})
@@ -768,11 +782,11 @@ func (f *Fake) ownTrialEnded() bool {
 
 // ownNeedsPlan is billing.OwnNeedsPlanMessage, word for word.
 func (f *Fake) ownNeedsPlan() string {
-	what := "Machines on your own hosts need a plan."
+	what := "Your own hosts need a plan."
 	if f.ownTrialEnded() {
 		what = "Your Own hardware trial ended on " + f.bill.ownTrialEnds.UTC().Format("2 January") + "."
 	}
-	return fmt.Sprintf("%s %s is %s a month: choose it at %s/billing to start your machines again.", what, OwnPlan.Name, dollars(OwnPlan.PriceCents), FakeDashboard)
+	return fmt.Sprintf("%s %s is %s a month: choose it at %s/billing.", what, OwnPlan.Name, dollars(OwnPlan.PriceCents), FakeDashboard)
 }
 
 // ownTrialJSON is /me's and GET /billing's own_trial.

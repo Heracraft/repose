@@ -137,6 +137,10 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 
 **`Your Own hardware trial ended on 14 December.`** Your machines were stopped with a snapshot and nothing was deleted. Choose Own hardware at https://repose.run/billing, then `repose start` them.
 
+**`Your trial includes 3 hosts of your own`**. The 14 days free take up to three hosts. Remove one with `repose host rm`, or choose Own hardware for any number. `repose host add` exits 7.
+
+**`Your own hosts need a plan.`** Your plan ended and your 14 days free were used. Choose a plan, then `repose start` your machines.
+
 ## Sync
 
 **`Not synced: the machine changed 2 files that your laptop changed too`.** Something on the machine, usually an agent, changed the files the message lists, and your laptop's work changes them too. Commit or move them on the machine, or run `repose sync --stash-machine` to move the machine's uncommitted changes to `git stash` there. Changes at [any other path](/docs/sync#when-the-machine-has-changes-of-its-own) never stop a sync.

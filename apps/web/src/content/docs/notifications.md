@@ -112,6 +112,8 @@ Account emails are email only, they're sent even with notification emails off, a
 | `A seat is yours for 72 hours`                  | It's your turn.                                                                                                 |
 | `Your seat hold ran out`                        | You didn't choose a plan in time.                                                                               |
 | `Your free week ends soon`                      | Two days before the first charge ([The free week](/docs/billing#the-free-week)).                                |
+| `Your Own hardware trial ends soon`             | Three days and one day before your [14 days free](/docs/billing#the-14-days-free) end.                          |
+| `Your Own hardware trial has ended`             | The trial ended with no plan and your running machines were stopped.                                            |
 | `Your payment failed`                           | A charge didn't go through ([If a payment fails](/docs/billing#if-a-payment-fails)).                            |
 | `Your plan is ending`                           | You cancelled ([Changing and cancelling](/docs/billing#changing-and-cancelling)).                               |
 | `Your plan has ended`                           | The period ended after a cancellation.                                                                          |

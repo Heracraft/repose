@@ -35,6 +35,10 @@ const (
 	// `placement: "hosted"` on a plan that sells no memory on repose's
 	// own hosts.
 	ReasonHostedPlanRequired = "hosted_plan_required"
+	// ReasonHostLimit is `POST /hosts` past a finite host figure: 409
+	// conflict on a plan's own figure, 402 payment_required past the
+	// trial's OwnTrialHosts (I-1814).
+	ReasonHostLimit = "host_limit"
 )
 
 // OwnTrialDays is the Own hardware trial (DECISIONS I-1814): 14 days with
@@ -45,6 +49,20 @@ const (
 // TrialDays is 0, so its checkout charges at once.
 const OwnTrialDays = 14
 
+// OwnTrialHosts is how many hosts of its own an account may have during
+// the trial and before it (I-1814, cr-free P1-1). The deployment holds
+// 1,000 host addresses for every account and repose's own hosts
+// (hostmgr.MaxSlots), and a trial needs no card, so an unlimited count
+// would let a script of sign-ups hold every address. Three is room to try
+// a Linux box and a Mac mini and a spare; any number is what the plan buys.
+const OwnTrialHosts = 3
+
+// LapsedHostDays is how long a host of an account with no plan and no
+// trial left may stay offline before repose takes back its address
+// (I-1816, cr-free P1-1): the host is marked removed and nothing else
+// changes. 30 days is the proposal's figure (§3.1), the time a plan's
+// snapshots are kept after it ends, and longer than a holiday.
+const LapsedHostDays = 30
 // StopReasonOwnTrial is the end of an Own hardware trial with no plan.
 const StopReasonOwnTrial = "own_trial"
 
@@ -81,21 +99,29 @@ func StartOwnTrial(ctx context.Context, q store.Querier, userID uuid.UUID, now t
 	return ends, err
 }
 
-// StartOwnTrial starts u's Own hardware trial when a host is added with
-// billing enforced, no exemption and no live plan (I-1814). An account
-// that has had one keeps it, so this is a no-op after the first.
-func (g *Gate) StartOwnTrial(ctx context.Context, q store.Querier, u *store.User) error {
-	if u.BillingStatus == "exempt" || !g.Enforce || u.OwnTrialEndsAt != nil {
-		return nil
+// StartOwnTrialIfDue starts u's Own hardware trial when the account,
+// with billing enforced, no exemption and no live plan, has a host of its
+// own that has joined (I-1814, cr-free P3-1): the trial starts when there
+// is something to try, not when a host is added and may never install.
+// The gate calls it on a machine's first own-host check, and the dunning
+// tick for accounts whose host joined with no machine yet; an account
+// that had one keeps it. It returns u's trial as it now stands.
+func (g *Gate) StartOwnTrialIfDue(ctx context.Context, q store.Querier, u *store.User) (OwnTrial, error) {
+	t := OwnTrialOf(u)
+	if u.BillingStatus == "exempt" || !g.Enforce || !t.Available() {
+		return t, nil
 	}
-	if g.Enabled {
-		sub, err := LiveSubscription(ctx, q, u.ID)
-		if err != nil || sub != nil {
-			return err
-		}
+	var joined bool
+	if err := q.QueryRow(ctx, `select exists (select 1 from hosts where owner_account_id = $1 and registered_at is not null
+		and state not in ('retired', 'lost'))`, u.ID).Scan(&joined); err != nil || !joined {
+		return t, err
 	}
-	_, err := StartOwnTrial(ctx, q, u.ID, g.Now())
-	return err
+	ends, err := StartOwnTrial(ctx, q, u.ID, g.Now())
+	if err != nil {
+		return t, err
+	}
+	u.OwnTrialEndsAt = &ends
+	return OwnTrialOf(u), nil
 }
 
 // LiveOwnHosts lists the account's hosts that are not removed or lost,
@@ -120,15 +146,31 @@ type OwnHost struct {
 // plan ended. It names Own hardware's price from the plan table, and that
 // nothing is lost.
 func OwnNeedsPlanMessage(t OwnTrial, now time.Time, url string) string {
-	what := "Machines on your own hosts need a plan."
+	what := "Your own hosts need a plan."
 	if t.Ended(now) {
-		what = fmt.Sprintf("Your Own hardware trial ended on %s.", t.EndsAt.UTC().Format("2 January"))
+		what = fmt.Sprintf("Your Own hardware trial ended on %s.", TrialDay(*t.EndsAt))
 	}
 	plan, ok := OwnPlan()
 	if !ok {
-		return what + " Choose a plan at " + url + " to start your machines again."
+		return what + " Choose a plan at " + url + "."
 	}
-	return fmt.Sprintf("%s %s is %s a month: choose it at %s to start your machines again.", what, plan.Name, Dollars(plan.PriceCents), url)
+	return fmt.Sprintf("%s %s is %s a month: choose it at %s.", what, plan.Name, Dollars(plan.PriceCents), url)
+}
+
+// TrialDay is how every client names the trial's last day (cr-free
+// P3-3): the UTC calendar date, "14 December", so the refusal, the email,
+// the CLI and the dashboard never differ by a day near midnight.
+func TrialDay(t time.Time) string { return t.UTC().Format("2 January") }
+
+// TrialHostLimitMessage is `POST /hosts`'s refusal of a host past
+// OwnTrialHosts (I-1814): the hosts the account has and the plan that
+// adds any number, with its price from the plan table.
+func TrialHostLimitMessage(have []string, url string) string {
+	what := fmt.Sprintf("Your trial includes %d hosts of your own, and you have %s.", OwnTrialHosts, joinAnd(have))
+	if plan, ok := OwnPlan(); ok {
+		return fmt.Sprintf("%s %s is %s a month for any number: choose it at %s.", what, plan.Name, Dollars(plan.PriceCents), url)
+	}
+	return what + " Choose a plan at " + url + "."
 }
 
 // ExemptHosts is how many hosts a billing-exempt account may own, and
@@ -148,17 +190,17 @@ const ExemptHosts = UnlimitedHosts
 // gate knows (billing off, enforcement off) and `POST /hosts` refuses
 // past it, LimitsFor reports the same figure as /me's `limits.hosts`,
 // and the two therefore cannot tell a user different things.
-func planHosts(u *store.User, sub *Sub) int {
+func planHosts(u *store.User, sub *Sub, now time.Time) int {
 	if u != nil && u.BillingStatus == "exempt" {
 		return ExemptHosts
 	}
 	if sub != nil && sub.Live() {
 		return sub.PlanOrSolo().Hosts
 	}
-	// No plan: the Own hardware trial's any number while it may start or
-	// runs (I-1814), and none once it has ended.
-	if u != nil && !OwnTrialOf(u).Ended(time.Now()) {
-		return Own.Hosts
+	// No plan: the Own hardware trial's OwnTrialHosts while it may start
+	// or runs (I-1814), and none once it has ended.
+	if u != nil && !OwnTrialOf(u).Ended(now) {
+		return OwnTrialHosts
 	}
 	return 0
 }
@@ -178,12 +220,9 @@ func (g *Gate) HostsAllowed(ctx context.Context, q store.Querier, u *store.User)
 		return 0, err
 	}
 	if sub == nil || !g.Enabled {
-		if OwnTrialOf(u).Ended(g.Now()) {
-			return 0, nil
-		}
-		return Own.Hosts, nil
+		return planHosts(u, nil, g.Now()), nil
 	}
-	return planHosts(u, sub), nil
+	return planHosts(u, sub, g.Now()), nil
 }
 
 // FleetAllowed is whether the account's machines may be placed on the
@@ -219,7 +258,9 @@ func (g *Gate) FleetAllowed(ctx context.Context, q store.Querier, userID uuid.UU
 		return false, err
 	}
 	if sub == nil || !g.Enabled {
-		return !OwnTrialOf(u).Running(g.Now()), nil
+		// No plan and the trial to come or running: its machines go to
+		// its own hosts only. After the trial the gate refuses first.
+		return OwnTrialOf(u).Ended(g.Now()), nil
 	}
 	// The same predicate the gate's skip reads (Plan.SellsFleetMemory):
 	// a plan with no fleet memory is neither placed on the fleet nor

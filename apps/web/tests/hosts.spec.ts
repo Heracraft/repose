@@ -475,18 +475,20 @@ test('a full address pool and a waiting host refuse in the dialog, in plain word
 	}
 });
 
-test('the Own hardware trial starts with the first host, Billing says when it ends, and after it a host is refused', async ({
+test('Billing says the Own hardware trial before, during and after it, and after it a host is refused', async ({
 	page
 }) => {
-	// DECISIONS I-1814: an account with no plan starts its 14-day trial,
-	// with no card, by adding a host; once it has ended a host needs the
-	// plan, in the api's words naming its price.
+	// DECISIONS I-1814: an account with no plan has a 14-day trial, with
+	// no card, from when its first host joins (the api starts it at the
+	// first machine there or the next tick, which the fake's state stands
+	// for here); once it has ended a host needs the plan, in the api's
+	// words naming its price.
 	await clearHosts(page);
 	await setBilling({ mode: 'none', own_for_sale: true, own_trial_ends_at: '' });
 	try {
 		await page.goto('/billing');
 		await expect(page.getByTestId('own-trial')).toHaveText(
-			'Own hardware is 14 days free, with no card: your first host starts it. Add a host'
+			'Own hardware is 14 days free, with no card, from when your first host joins. Add a host'
 		);
 		await page.goto('/settings/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
@@ -496,6 +498,9 @@ test('the Own hardware trial starts with the first host, Billing says when it en
 		await expect(dialog.getByRole('heading', { name: 'box', exact: true })).toBeVisible();
 		await dialog.getByRole('button', { name: 'Done' }).click();
 
+		await setBilling({
+			own_trial_ends_at: new Date(Date.now() + 10 * 86400e3).toISOString().replace(/\.\d+Z$/, 'Z')
+		});
 		await page.goto('/billing');
 		const banner = page.getByTestId('own-trial');
 		await expect(banner).toContainText('Own hardware trial until ');
@@ -505,7 +510,7 @@ test('the Own hardware trial starts with the first host, Billing says when it en
 		await setBilling({ own_trial_ends_at: '2026-01-02T09:00:00Z' });
 		await page.goto('/billing');
 		await expect(banner).toHaveText(
-			'Your Own hardware trial ended on 2026-01-02. Your machines are stopped and kept; choose Own hardware to start them again.'
+			'Your Own hardware trial ended on 2 January. Choose Own hardware to run machines on your hosts again.'
 		);
 		await shots(page, 'billing-own-trial-ended');
 		await page.goto('/settings/hosts');

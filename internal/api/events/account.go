@@ -31,6 +31,10 @@ var AccountKinds = map[string]bool{
 	"plan_changed":           true,
 	"egress_stopped":         true,
 	"disk_over_plan":         true,
+	// The Own hardware trial (I-1814, I-1816): a warning three days and
+	// one day before it ends, and its end.
+	"own_trial_ending": true,
+	"own_trial_ended":  true,
 	// A channel stopped working (I-692): sent whatever notify_email says,
 	// since the user may have no working channel left to hear it on.
 	KindChannelBroken: true,

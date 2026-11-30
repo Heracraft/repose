@@ -616,3 +616,24 @@ func TestHostLsSaysHowMuchRoomIsLeft(t *testing.T) {
 		t.Fatalf("host ls:\n%s", got)
 	}
 }
+
+// TestTrialHostLimitIsExit7InTwoLines: before and during the Own hardware
+// trial an account has three hosts (I-1814); the fourth is refused with
+// exit 7, the api's two sentences on two lines, naming the price.
+func TestTrialHostLimitIsExit7InTwoLines(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	e, _ := newRoundtripEnv(t, fake)
+	e.Out, e.ErrOut = &discardWriter{}, &discardWriter{}
+	onLinuxX86 = func() bool { return false }
+	t.Cleanup(func() { onLinuxX86 = func() bool { return runtime.GOOS == "linux" && runtime.GOARCH == "amd64" } })
+	fake.SetBilling(fakeapi.BillingNone)
+	for _, n := range []string{"box", "mac-mini", "spare"} {
+		fake.AddOwnedHost(n)
+	}
+	err := HostAddCmd(context.Background(), e, "fourth")
+	want := "Your trial includes 3 hosts of your own, and you have box, mac-mini and spare.\nOwn hardware is $10 a month for any number: choose it at https://repose.run/billing."
+	if err == nil || err.Error() != want || exitCodeOf(err) != ExitPaymentRequired {
+		t.Fatalf("a fourth host in the trial: %q exit %d, want %q exit 7", err, exitCodeOf(err), want)
+	}
+}

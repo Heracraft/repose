@@ -135,7 +135,9 @@ func loginStatus(ctx context.Context, e *Env) error {
 		me.Billing.OwnTrial != nil && me.Billing.OwnTrial.EndsAt != nil && me.Billing.OwnTrial.EndsAt.After(time.Now()):
 		// No plan, in the Own hardware trial (I-1814): when it ends, and
 		// what the plan costs after it.
-		plan = "Own hardware trial until " + me.Billing.OwnTrial.EndsAt.Local().Format("2006-01-02")
+		// The UTC day, as the api's refusal, the email and the dashboard
+		// name it (cr-free P3-3).
+		plan = "Own hardware trial until " + me.Billing.OwnTrial.EndsAt.UTC().Format("2 January")
 		if b, err := e.Client.GetBilling(ctx); err == nil {
 			for _, p := range b.Plans {
 				if p.ID == "own" && p.PriceCents > 0 {

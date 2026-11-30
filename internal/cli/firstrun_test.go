@@ -318,7 +318,7 @@ func TestFirstRunWordsFollowTheApi(t *testing.T) {
 	var out strings.Builder
 	exitCodeFor(trial.refusal("todo-app"), &out)
 	if want := "Could not start todo-app: no cloud plan and no host of your own.\n" +
-		"Try repose cloud at " + billingURL + ", or run repose host add\n"; out.String() != want {
+		"Cloud at " + billingURL + ", or 14 days free: repose host add\n"; out.String() != want {
 		t.Errorf("trial refusal %q, want %q", out.String(), want)
 	}
 	for _, c := range []struct {
@@ -441,7 +441,7 @@ func TestLoginStatusNamesTheOwnTrial(t *testing.T) {
 	if err := loginStatus(context.Background(), e); err != nil {
 		t.Fatal(err)
 	}
-	if want := ", Own hardware trial until " + ends.Local().Format("2006-01-02") + ", then $10/month\n"; !strings.HasSuffix(out.String(), want) {
+	if want := ", Own hardware trial until " + ends.UTC().Format("2 January") + ", then $10/month\n"; !strings.HasSuffix(out.String(), want) {
 		t.Fatalf("status %q, want it to end %q", out.String(), want)
 	}
 }
@@ -567,7 +567,7 @@ func TestFirstRunOffersTheOwnTrial(t *testing.T) {
 	_, err = createProjectForRun(context.Background(), e2, "", RunOptions{Name: "todo-app"}, nil)
 	var out strings.Builder
 	wantOut := "Could not start todo-app: no cloud plan and no host of your own.\n" +
-		"Try repose cloud at " + billingURL + ", or run repose host add\n"
+		"Cloud at " + billingURL + ", or 14 days free: repose host add\n"
 	if code := exitCodeFor(err, &out); code != ExitPaymentRequired || out.String() != wantOut {
 		t.Fatalf("exit %d, printed %q, want 7 and %q", code, out.String(), wantOut)
 	}
