@@ -159,6 +159,8 @@ message Hello {
   // (DECISIONS I-1458). The api places an erofs project only on a host
   // that names "erofs", and a Nix project only on a host that names
   // "nix" or names neither, which is every hostd older than I-1458.
+  // "connectors": hostd relays UpdateConnectors and the connectors fields
+  // of a create, start and restore to guestd (DECISIONS I-1860).
   // "connector_forward": hostd listens on each guest's vsock port 5300 and
   // can reach the connector proxy (DECISIONS I-1844); a host without it
   // gets relayed connectors with state not_on_this_host.
