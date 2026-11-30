@@ -23,7 +23,10 @@ func TestConnectorsCLI(t *testing.T) {
 	e.Out, e.ErrOut = out, errOut
 	asked := 0
 	token := func(string) func(*connectors.Definition) ([]byte, error) {
-		return func(d *connectors.Definition) ([]byte, error) { asked++; return []byte("tok-" + string(d.Kind) + "\n"), nil }
+		return func(d *connectors.Definition) ([]byte, error) {
+			asked++
+			return []byte("tok-" + string(d.Kind) + "\n"), nil
+		}
 	}
 	step := func(what string, err error) {
 		t.Helper()
