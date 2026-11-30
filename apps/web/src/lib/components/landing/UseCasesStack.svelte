@@ -90,7 +90,7 @@
 							</div>
 							<div class="uc-bg-lines">
 								<span>Running integration tests against checkout…</span>
-								<span>Missing env STRIPE_TEST_KEY — waiting for secret</span>
+								<span>Missing env STRIPE_TEST_KEY, waiting for secret</span>
 							</div>
 						</div>
 						<div class="uc-popover">
@@ -146,8 +146,7 @@
 					<p class="label num"><span class="n">1.2 </span>Scheduled</p>
 					<h3 class="item-title">Work that finishes while you sleep</h3>
 					<p class="copy">
-						Nightly dependency updates, flaky-test sweeps, or long refactors — with your laptop
-						shut.
+						Nightly dependency updates, flaky-test sweeps or long refactors, with your laptop shut.
 					</p>
 				</div>
 				<div class="uc-body" aria-hidden="true">

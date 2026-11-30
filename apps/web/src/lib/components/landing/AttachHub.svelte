@@ -33,6 +33,8 @@
 	import { onMount } from 'svelte';
 	import { agentMarks } from '$lib/components/illustrations/marks';
 	import { brandMarks, type BrandMark } from '$lib/components/illustrations/brandMarks';
+	import PauseButton from './PauseButton.svelte';
+	import { Picture } from './motion.svelte';
 
 	type Glyph = 'term' | 'phone' | 'browser' | 'folder';
 	type Part = { name: string; brand?: BrandMark; agent?: string; glyph?: Glyph };
@@ -198,17 +200,21 @@
 		return `M${sx} ${lead.y}C${m} ${lead.y} ${m} ${w.y} ${ex} ${w.y}`;
 	}
 
+	// The loop runs through the page's motion controller (I-666), so the
+	// visitor can pause it (WCAG 2.2.2) and it holds out of view, under the
+	// pointer or focus. A held setup stays lit where it is.
+	const picture = new Picture();
 	onMount(() => {
 		if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 		let timer = 0;
-		const io = new IntersectionObserver(([e]) => {
+		picture.start(root, (m) => {
 			clearInterval(timer);
-			live = e.isIntersecting;
-			if (live) timer = window.setInterval(() => (cur = (cur + 1) % setups.length), BEAT_MS);
+			if (m !== 'play') return;
+			live = true;
+			timer = window.setInterval(() => (cur = (cur + 1) % setups.length), BEAT_MS);
 		});
-		io.observe(root);
 		return () => {
-			io.disconnect();
+			picture.stop();
 			clearInterval(timer);
 		};
 	});
@@ -363,18 +369,38 @@
 	</svg>
 {/snippet}
 
-<div
-	class="hub-pic"
-	data-testid="attach-mix"
-	bind:this={root}
-	role="img"
-	aria-label="Attach to your sandbox from a terminal, Claude Desktop, Cursor, JetBrains or your phone, and your config comes with you. Inside runs your own agent setup, each agent on its own maker: Claude Code on Anthropic leading Codex on OpenAI and opencode on DeepSeek, with GitHub, a browser and Postgres; or Codex leading opencode and Gemini; or three CLIs side by side."
->
-	{@render pic(wide)}
-	{@render pic(tall)}
+<div class="hub-frame" use:picture.frame>
+	<PauseButton {picture} name="attach" />
+	<div
+		class="hub-pic"
+		data-testid="attach-mix"
+		bind:this={root}
+		role="img"
+		aria-label="Attach to your sandbox from a terminal, Claude Desktop, Cursor, JetBrains or your phone, and your config comes with you. Inside runs your own agent setup, each agent on its own maker: Claude Code on Anthropic leading Codex on OpenAI and opencode on DeepSeek, with GitHub, a browser and Postgres; or Codex leading opencode and Gemini; or three CLIs side by side."
+	>
+		{@render pic(wide)}
+		{@render pic(tall)}
+	</div>
 </div>
 
 <style>
+	/* The pause control's right edge on the text line. In the tall picture
+	   the front tiles reach the corner, so the control sits above them. */
+	.hub-frame {
+		--pause-r: 0px;
+		--pause-y: 0px;
+	}
+	.hub-frame:has(:global(.pic-pause)) {
+		padding-top: 2.5rem;
+	}
+	@media (min-width: 720px) {
+		.hub-frame {
+			--pause-y: 8px;
+		}
+		.hub-frame:has(:global(.pic-pause)) {
+			padding-top: 0;
+		}
+	}
 	.hub-pic {
 		padding-bottom: 2.5rem;
 	}

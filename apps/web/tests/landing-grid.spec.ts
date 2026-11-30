@@ -1,109 +1,63 @@
-// Landing geometry & interactive showcase tests: the scroll-driven
-// ScrollWheel across 3 beats on desktop (and stacked on phones), left-to-right
-// Safety Wreck layout, and flush PlanCells on thirds.
+// Landing geometry & interactive showcase tests: the 01 use-case cards that
+// widen one at a time on desktop (and stack open on phones), and flush
+// PlanCells on thirds (I-1730).
 import { test, expect } from '@playwright/test';
 import { cleanSlate } from './helpers';
 
 cleanSlate();
 
-const HEADS = [
-	'Pick where each sandbox runs',
-	'Mix subscriptions and API keys',
-	'Use your browser and editor'
-];
+const CARDS = ['Development', 'Scheduled', 'Webhooks'];
 
-test('01 How it works: scroll-driven wheel turns across three beats on desktop and supports click and keyboard', async ({
+test('01 Always on: one card open at a time on desktop, the wheel opens the next, a click opens any', async ({
 	page
 }) => {
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await page.goto('/');
+	const stack = page.getByTestId('use-cases-stack');
+	const cards = stack.locator('.uc-card');
+	// The number's space is its span's width (landing.css .label .n), not text.
+	await expect(cards.locator('.uc-head .label')).toHaveText(
+		CARDS.map((c, i) => new RegExp(`^1\\.${i + 1}\\s*${c}$`))
+	);
+	await expect(stack.locator('.uc-card.is-open')).toHaveCount(1);
+	await expect(cards.nth(0)).toHaveClass(/is-open/);
+	await expect(cards.nth(1).locator('.uc-body')).toBeHidden();
+	const [open, shut] = await Promise.all([cards.nth(0).boundingBox(), cards.nth(1).boundingBox()]);
+	expect(open!.width).toBeGreaterThan(shut!.width * 2);
 
-	const track = page.locator('#agents .sw-track');
-	const stage = page.locator('#agents .sw-desktop');
-	await expect(track).toHaveClass(/sw-track--scroll/);
-	await expect(stage).toBeVisible();
-	await expect(page.locator('#agents .sw-mobile')).toBeHidden();
-
-	const navBtns = stage.locator('.sw-nav [role="tab"]');
-	await expect(navBtns).toHaveText(['Where it runs', 'Accounts', 'Your tools']);
-	await expect(navBtns.nth(0)).toHaveAttribute('aria-selected', 'true');
-	await expect(stage.locator('#where-h')).toHaveText(HEADS[0]);
-
-	// The end of the track turns the wheel to the last beat (two steps).
-	const geom = await track.evaluate((el) => {
-		const r = el.getBoundingClientRect();
-		return { top: r.top + window.scrollY, height: r.height };
-	});
-	const vh = 900 - 57;
-	const scrollable = geom.height - vh;
-	await page.evaluate((y) => window.scrollTo(0, y), geom.top - 57 + scrollable);
-	await expect(navBtns.nth(2)).toHaveAttribute('aria-selected', 'true');
-	await expect(stage.locator('#where-h')).toHaveText(HEADS[2]);
-	const dialAngle = await page
-		.locator('#agents .sw-rotor:not(.sw-index)')
-		.evaluate((el) => parseFloat(el.style.getPropertyValue('--angle')));
-	expect(dialAngle).toBeGreaterThan(40);
-
-	// Halfway: the agents beat, three sandboxes on three different logins.
-	await page.evaluate((y) => window.scrollTo(0, y), geom.top - 57 + scrollable / 2);
-	await expect(navBtns.nth(1)).toHaveAttribute('aria-selected', 'true');
-	const rows = stage.locator('.sw-panel-wrap.is-active .sw-mix li');
-	await expect(rows).toHaveCount(3);
-	await expect(rows.locator('svg')).toHaveCount(3);
-	await expect(rows.locator('.sw-mix-login')).toHaveText([
-		'Claude subscription',
-		'ChatGPT login',
-		'GEMINI_API_KEY'
-	]);
-
-	// Keyboard navigation on the wheel nav works under reduced motion (direct jump).
-	await page.emulateMedia({ reducedMotion: 'reduce' });
-	await navBtns.nth(1).focus();
-	await page.keyboard.press('ArrowDown');
-	await expect(navBtns.nth(2)).toHaveAttribute('aria-selected', 'true');
-	await expect(stage.locator('#where-h')).toHaveText(HEADS[2]);
-	await page.keyboard.press('ArrowUp');
-	await expect(navBtns.nth(1)).toHaveAttribute('aria-selected', 'true');
-});
-
-test('01 How it works: stacks the three beats vertically on phones without hidden tabs', async ({
-	page
-}) => {
-	await page.setViewportSize({ width: 390, height: 844 });
-	await page.goto('/');
-
-	await expect(page.locator('#agents .sw-desktop')).toBeHidden();
-	const mob = page.locator('#agents .sw-mobile');
-	await expect(mob).toBeVisible();
-	await expect(mob.locator('.sw-mb-head h2')).toHaveText(HEADS);
-	const tops = await mob
-		.locator('.sw-mob-beats > li')
-		.evaluateAll((els) => els.map((e) => e.getBoundingClientRect().top));
-	expect(tops).toHaveLength(3);
-	for (let i = 1; i < tops.length; i++) {
-		expect(tops[i]).toBeGreaterThan(tops[i - 1]);
+	// Wheeling down onto the band holds the page there and opens the next card.
+	await page.evaluate(() => window.scrollTo(0, 0));
+	await page.mouse.move(720, 600);
+	for (let i = 0; i < 30; i++) {
+		if (await cards.nth(1).evaluate((e) => e.classList.contains('is-open'))) break;
+		await page.mouse.wheel(0, 100);
+		await page.waitForTimeout(250);
 	}
+	await expect(cards.nth(1)).toHaveClass(/is-open/);
+	const header = await page.evaluate(
+		() => document.querySelector('.site-header')!.getBoundingClientRect().bottom
+	);
+	const top = (await page.locator('.uc-band').boundingBox())!.y;
+	expect(Math.abs(top - header - 16)).toBeLessThanOrEqual(2);
+	await expect(stack.locator('.uc-card.is-open')).toHaveCount(1);
+
+	await cards.nth(2).click();
+	await expect(cards.nth(2)).toHaveClass(/is-open/);
+	await expect(cards.nth(2).locator('.uc-body')).toBeVisible();
+	await expect(stack.locator('.uc-card.is-open')).toHaveCount(1);
 });
 
-test('02 Safety arranges laptop, sandbox, and snapshots left-to-right on desktop and stacked on phones', async ({
-	page
-}) => {
-	await page.setViewportSize({ width: 1440, height: 900 });
-	await page.goto('/');
-	const safety = page.locator('#safety');
-	const [lap, side] = await Promise.all([
-		safety.locator('.side.laptop').boundingBox(),
-		safety.locator('.side.right').boundingBox()
-	]);
-	expect(lap!.x + lap!.width).toBeLessThan(side!.x);
-	expect(Math.abs(lap!.y - side!.y)).toBeLessThan(80);
-
+test('01 Always on: the cards stack open on phones, one above the next', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
-	const [mlap, mside] = await Promise.all([
-		safety.locator('.side.laptop').boundingBox(),
-		safety.locator('.side.right').boundingBox()
-	]);
-	expect(mlap!.y + mlap!.height).toBeLessThanOrEqual(mside!.y);
+	await page.goto('/');
+	const cards = page.getByTestId('use-cases-stack').locator('.uc-card');
+	await expect(cards).toHaveCount(3);
+	const tops: number[] = [];
+	for (let i = 0; i < 3; i++) {
+		await expect(cards.nth(i).locator('.uc-head .copy')).toBeVisible();
+		tops.push((await cards.nth(i).boundingBox())!.y);
+	}
+	for (let i = 1; i < tops.length; i++) expect(tops[i]).toBeGreaterThan(tops[i - 1]);
 });
 
 test('the plans stand on the thirds at 1440', async ({ page }) => {
