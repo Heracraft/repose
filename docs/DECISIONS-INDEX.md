@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1195 entries.
+1196 entries.
 
 ## Scope
 
@@ -1224,6 +1224,7 @@ pointer, not a summary.
 - **I-1770** A hold taken on the dashboard reaches the machine through the question's row: the http process marks it, and the questions worker in the process that holds the host streams sends the new deadline (agent-int ai-registry, 2026-11-29) — L39979
 - **I-1772** A session Remote Control's server spawns is its own agent in the registry, and the restart reopen takes each window's conversation id from guestd's record of the window's hooks rather than from the tmux pane option (agent-int ai-registry, stage 2 item 8 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39986
 - **I-1758** On the Ubuntu base the machine guide is one file, `/etc/repose/AGENTS.md`, and every agent's instructions name it or a link to it (ai-guide, agent integration batch, 2026-11-29) — L39993
-- **I-1760** Antigravity CLI gets the machine guide and the platform MCP servers as a plugin, `/etc/repose/antigravity-plugin`, linked into dev's home whether or not agy is installed (ai-guide, agent integration batch, 2026-11-29) — L40019
+- **I-1760** Antigravity CLI gets the machine guide and the platform MCP servers as a plugin, `/etc/repose/antigravity-plugin`, linked into dev's home whether or not agy is installed (ai-guide, agent integration batch, 2026-11-29) — amended by I-1762; L40019
 - **I-1764** `repose say` and the dashboard's Messages box read the agent's screen before they type, and refuse in one sentence when it shows a dialog the message's Enter would answer; checkouts are not pre-trusted at boot (ai-say, agent integration batch, 2026-11-29) — L40029
 - **I-1776** Design 1, the Mac appliance, is removed from the tree: its NixOS and Debian images, its CI, its CLI code and its leftover handling; its published releases stay up for the CLIs that pin them (ai-design1, agent integration batch, 2026-11-29) — L40038
+- **I-1762** Antigravity CLI (`agy`) is the sixth agent on the Ubuntu base, beside Gemini CLI: installed at its pin, started at always-proceed, reporting its turns through the plugin's hooks, resumed by its conversation id (ai-agy, agent integration batch, 2026-11-29) — L40047

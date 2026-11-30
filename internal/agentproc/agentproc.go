@@ -20,7 +20,9 @@ var Binaries = map[string][]string{
 	// window was never an agent window and the heuristic never fired on
 	// host-01 (I-122).
 	"gemini": {"gemini", "node"},
-	"pi":     {"pi"},
+	// Antigravity CLI is one Go binary, installed as agy (I-1762).
+	"agy": {"agy"},
+	"pi":  {"pi"},
 }
 
 // Matches reports whether a process name (comm, or the exe link's

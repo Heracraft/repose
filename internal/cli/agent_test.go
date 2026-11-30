@@ -36,7 +36,7 @@ func TestRunRejectsUnknownAgent(t *testing.T) {
 	if !ok {
 		t.Fatalf("err = %T %v, want a usage error (exit 2)", err, err)
 	}
-	for _, w := range []string{"claude, opencode, codex, gemini, pi", `"aider"`} {
+	for _, w := range []string{"claude, opencode, codex, gemini, agy, pi", `"aider"`} {
 		if !strings.Contains(ue.Error(), w) {
 			t.Errorf("message lacks %q: %s", w, ue.Error())
 		}

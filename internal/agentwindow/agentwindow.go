@@ -77,6 +77,15 @@ var promptArgs = map[string]func(prompt string) ([]string, bool){
 	// arguments now default to interactive mode" line into the user's
 	// pane, so the flag is used. NOT verified live: no Gemini auth here.
 	"gemini": func(p string) ([]string, bool) { return []string{"--prompt-interactive=" + p}, true },
+	// Antigravity CLI: `--prompt-interactive`, "Run an initial prompt
+	// interactively and continue the session" (`agy --help`, 1.5.20).
+	// Joined with `=` so a leading `-` stays the prompt's. Seen live on
+	// the dev box (I-1762): in a tmux window, `agy
+	// '--prompt-interactive=-dash first prompt'` against a stand-in
+	// model API ran the turn (the plugin's PreInvocation hook carried
+	// lastUserInput "-dash first prompt") while the first-run colour
+	// scheme screen was still up, and the TUI stayed open.
+	"agy": func(p string) ([]string, bool) { return []string{"--prompt-interactive=" + p}, true },
 	// opencode: the TUI's `--prompt`, "prompt to use" (`opencode --help`).
 	// Joined with `=`: `opencode --prompt '-lead'` falls out of yargs into
 	// the help banner, `--prompt=-lead` starts the TUI. The positional is

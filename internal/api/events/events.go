@@ -81,9 +81,9 @@ const KindAgentPrompted = "agent_prompted"
 var GuestKinds = map[string]bool{"completed": true, "needs_input": true, "error": true, "agent_message": true, "agent_done": true, KindAgentPrompted: true}
 
 // guestAgents are the agent names a guest may attribute an event to:
-// guestd's five and "shell" for repose-notify and repose-ask run from a
+// guestd's six and "shell" for repose-notify and repose-ask run from a
 // shell. The name reaches the notification's title and subject.
-var guestAgents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "pi": true, "shell": true}
+var guestAgents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "agy": true, "pi": true, "shell": true}
 
 // GuestAgent is the agent name to store for a guest-sourced event: the
 // name itself when it is one guestd sends, else "".

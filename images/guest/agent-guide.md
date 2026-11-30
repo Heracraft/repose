@@ -90,7 +90,7 @@ The user may have added other repositories to this machine as folders beside it,
 
 ## Agents
 
-- Claude Code (`claude`), Codex (`codex`), opencode (`opencode`), Gemini CLI (`gemini`) and pi (`pi`) are installed. <!-- /docs/agents -->
+- Claude Code (`claude`), Codex (`codex`), opencode (`opencode`), Gemini CLI (`gemini`), Antigravity CLI (`agy`) and pi (`pi`) are installed. <!-- /docs/agents -->
 - If an agent says it isn't logged in, ask the user to log it in on this machine; logins are never copied here for Claude Code. <!-- /docs/agents#log-in -->
 - `~/.claude/CLAUDE.md`, settings and skills are copied from the user's laptop at each `repose run`, so lasting changes to them belong on the laptop. <!-- /docs/agents#your-agent-setup-comes-along -->
 - Claude Code, Codex and Gemini CLI can search the web. opencode can only with a search provider's key, which the user stores as a secret ($EXA_API_KEY, $FIRECRAWL_API_KEY, $PARALLEL_API_KEY, $TAVILY_API_KEY or $TINYFISH_API_KEY); pi has no search tool, so fetch pages with `curl`. <!-- /docs/agents#web-search -->

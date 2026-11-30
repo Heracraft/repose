@@ -1,0 +1,23 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/7ff1befa-d56b-4b6b-8709-475a8aac9a57",
+  "conversationId": "7ff1befa-d56b-4b6b-8709-475a8aac9a57",
+  "cwd": "/home/dev/proj",
+  "error": "",
+  "hookEventName": "PostToolUse",
+  "lastUserInput": "run it",
+  "modelName": "gemini-3.1-pro-low",
+  "stepIdx": 2,
+  "toolCall": {
+    "args": {
+      "CommandLine": "touch /tmp/agy-ran-it",
+      "WaitMsBeforeAsync": 2000,
+      "toolSummary": "Touch probe"
+    },
+    "id": "4cdb5fd5-75a4-4797-9207-e0a681efddde",
+    "name": "run_command"
+  },
+  "transcriptPath": "/home/dev/.gemini/antigravity-cli/brain/7ff1befa-d56b-4b6b-8709-475a8aac9a57/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/home/dev/proj"
+  ]
+}

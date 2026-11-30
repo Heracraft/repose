@@ -95,7 +95,7 @@ var baseCommands = setOf(
 	// the native gems' configs (compat.nix, I-265)
 	"pg_config", "mysql_config", "mariadb_config",
 	// agents and their helpers (agents.nix)
-	"claude", "codex", "opencode", "gemini", "pi", "playwright-mcp", "chrome-devtools-mcp",
+	"claude", "codex", "opencode", "gemini", "agy", "pi", "playwright-mcp", "chrome-devtools-mcp",
 	// shell builtins and keywords
 	"cd", "echo", "exit", "export", "set", "unset", "true", "false", "test", "[", "printf", "read",
 	"source", ".", "eval", "exec", "if", "then", "else", "fi", "for", "do", "done", "while", "case", "esac",

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs the five agents, the two browser MCP servers and herdr from the
+# Installs the six agents, the two browser MCP servers and herdr from the
 # URLs and SRI hashes in versions.json, inside the guest image build
 # (images/guest/Dockerfile). Each download is checked against its hash
 # before anything is unpacked; a mismatch fails the build. The layout and
@@ -136,12 +136,26 @@ export PI_SKIP_VERSION_CHECK=1
 exec /opt/repose/pi/pi "$@"
 EOF
 
+# --- Antigravity CLI (agy): Google's one static binary, installed as agy,
+# the name its own installer gives it (DECISIONS I-1762). The base's pin
+# is the version: the wrapper turns its self-update off.
+d=$opt/agy; mkdir -p "$d"
+fetch "$(v ".\"antigravity-cli\".\"$sys\".url")" "$(v ".\"antigravity-cli\".\"$sys\".hash")" "$dl/agy.tgz"
+tar -xzf "$dl/agy.tgz" -C "$dl" antigravity
+install -m 0755 "$dl/antigravity" "$d/agy"
+cat > "$lib/agy" <<'EOF'
+#!/bin/sh
+export AGY_CLI_DISABLE_AUTO_UPDATE=1
+exec /opt/repose/agy/agy "$@"
+EOF
+
 chmod 0755 "$lib"/*
 
 wrap claude "$lib/claude"
 wrap opencode "$lib/opencode"
 wrap codex "$opt/codex/bin/codex"
 wrap gemini "$lib/gemini"
+wrap agy "$lib/agy"
 wrap pi "$lib/pi"
 
 # --- herdr: the static release binary, refused unless it speaks
@@ -220,6 +234,7 @@ jq '{
   "claude-code": {binary: "claude", version: ."claude-code".version, hook: "settings.json hooks Notification+Stop+UserPromptSubmit+SessionStart+SessionEnd"},
   "codex": {binary: "codex", version: .codex.version, hook: "config.toml notify, /etc/codex/config.toml hooks UserPromptSubmit"},
   "gemini-cli": {binary: "gemini", version: ."gemini-cli".version, hook: "extension hooks BeforeAgent+AfterAgent"},
+  "antigravity-cli": {binary: "agy", version: ."antigravity-cli".version, hook: "plugin hooks PreInvocation+Stop"},
   "opencode": {binary: "opencode", version: .opencode.version, hook: "plugin ~/.config/opencode/plugins/repose.js"},
   "pi-coding-agent": {binary: "pi", version: ."pi-coding-agent".version, hook: "extension events input+agent_end"}
 }' "$versions" > /etc/repose/agents.json

@@ -111,6 +111,21 @@ func TestStartAgentScript(t *testing.T) {
 		t.Fatalf("no session: %v, want exit %d", err, startAgentExitNoSession)
 	}
 
+	// agy on a base that has none: exit 5, before any window opens; with
+	// an agy on the login PATH it opens as any other (I-1762).
+	if _, code := runStartAgent(t, bin, home, "todo-app", "agy", false); code != startAgentExitMissing {
+		t.Fatalf("agy missing: exit %d, want %d", code, startAgentExitMissing)
+	}
+	if b, _ := os.ReadFile(filepath.Join(state, "windows")); strings.Contains(string(b), "agy") {
+		t.Fatalf("windows %q: a window opened for a missing agy", b)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "agy"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := runStartAgent(t, bin, home, "todo-app", "agy", false); code != 0 || strings.TrimSpace(out) != "started" {
+		t.Fatalf("agy: exit %d, %q", code, out)
+	}
+
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("no jq here for the herdr case")
 	}

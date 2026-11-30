@@ -90,6 +90,7 @@ var guestCommands = map[string]string{
 	"codex":       "images/guest/scripts/install-agents.sh:codex",
 	"opencode":    "images/guest/scripts/install-agents.sh:opencode",
 	"gemini":      "images/guest/scripts/install-agents.sh:gemini",
+	"agy":         "images/guest/scripts/install-agents.sh:agy",
 	"pi":          "images/guest/scripts/install-agents.sh:pi",
 }
 
@@ -366,6 +367,7 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 	pi := read("rootfs/etc/repose/pi-extension.js")
 	setup := read("rootfs/usr/local/bin/repose-agent-setup")
 	hooks := read("rootfs/etc/systemd/user/repose-agent-hooks.service")
+	install := read("scripts/install-agents.sh")
 	const guide = "/etc/repose/AGENTS.md"
 	for _, c := range []struct{ what, in, want string }{
 		{"the guide rendered to " + guide, conf, `"s/@playwrightVersion@/$pwv/g" > ` + guide + "\n"},
@@ -387,19 +389,30 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 		{"the Antigravity plugin linked into the home", setup, `link_owned "$HOME/.gemini/config/plugins/repose" /etc/repose/antigravity-plugin`},
 		{"repose-agent-setup taking antigravity", setup, "  antigravity) setup_antigravity ;;\n"},
 		{"the link made at login", hooks, "ExecStart=/usr/local/bin/repose-agent-setup antigravity\n"},
+		// agy is installed and reports its turns (I-1762).
+		{"agy installed", install, `wrap agy "$lib/agy"`},
+		{"agy's self-update off", install, "export AGY_CLI_DISABLE_AUTO_UPDATE=1\n"},
+		{"agy's wrapper setup", setup, "  agy) setup_agy ;;\n"},
+		{"agy's prompt hook", conf, `PreInvocation: [ { type: "command", command: "repose-hook --agent agy" } ]`},
+		{"agy's end-of-turn hook", conf, `Stop: [ { type: "command", command: "repose-hook --agent agy" } ]`},
+		{"agy's hooks in the plugin", conf, "> /etc/repose/antigravity-plugin/hooks.json\n"},
 	} {
 		if !strings.Contains(c.in, c.want) {
 			t.Errorf("%s: no %q", c.what, c.want)
 		}
 	}
-	// ~/.gemini/config/AGENTS.md is Antigravity's user-level file: the
-	// user's, never written (I-243).
-	if strings.Contains(setup, ".gemini/config/AGENTS.md") || strings.Contains(conf, ".gemini/config/AGENTS.md") {
-		t.Error("the image writes ~/.gemini/config/AGENTS.md, the user's Antigravity file")
+	// Antigravity's user-level instructions are the user's, never written
+	// (I-243): ~/.gemini/config/{AGENTS,GEMINI}.md, ~/.gemini/{AGENTS,
+	// GEMINI}.md and ~/.gemini/config/rules/*.md.
+	userFiles := regexp.MustCompile(`\.gemini/(config/)?(AGENTS|GEMINI)\.md|\.gemini/config/rules/`)
+	for name, src := range map[string]string{"configure.sh": conf, "repose-agent-setup": setup, "install-agents.sh": install} {
+		if m := userFiles.FindString(src); m != "" {
+			t.Errorf("%s names %q, a file of the user's Antigravity setup", name, m)
+		}
 	}
 	// A copy is a second file to keep in step: every name but AGENTS.md
 	// is a link, and nothing writes into one.
-	for _, re := range []string{`\bcp [^\n]*(AGENTS|CLAUDE|GEMINI|agent-guide)\.md`, `> */etc/(claude-code/CLAUDE|repose/agent-guide|repose/gemini-extension/[A-Z]+)\.md`, `gemini-extension/GEMINI\.md`} {
+	for _, re := range []string{`\bcp [^\n]*(AGENTS|CLAUDE|GEMINI|agent-guide)\.md`, `> */etc/(claude-code/CLAUDE|repose/agent-guide|repose/gemini-extension/[A-Z]+|repose/antigravity-plugin/rules/[^ \n]+)\.md`, `gemini-extension/GEMINI\.md`} {
 		if m := regexp.MustCompile(re).FindString(conf); m != "" {
 			t.Errorf("configure.sh writes a copy of the guide: %q", m)
 		}
