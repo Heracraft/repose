@@ -90,6 +90,16 @@ func (s *Service) checkGCP(ctx context.Context, id uuid.UUID, inputs map[string]
 	if s.Issuer == nil {
 		return refuse(http.StatusServiceUnavailable, "unavailable", "Repose's identity provider is not set up yet. Try again later.")
 	}
+	// One provider per connector: its attribute condition admits only this
+	// connector, so a second connector on it would lock the first out
+	// (critic cr-cn-more P3-c).
+	var shared bool
+	if err := s.Pool.QueryRow(ctx, "select exists (select 1 from connectors where kind = 'gcp' and inputs->>'audience' = $1 and id <> $2)", inputs["audience"], id).Scan(&shared); err != nil {
+		return err
+	}
+	if shared {
+		return &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "Another connector uses that provider. Each Google Cloud connector needs a provider of its own in the pool.", Detail: map[string]any{"reason": "provider_shared"}}
+	}
 	tok, _, err := s.Issuer.Token(ctx, oidc.Claims{Sub: cn.FederationSub(id.String(), "viewer"), Aud: inputs["audience"]})
 	if err != nil {
 		return refuse(http.StatusServiceUnavailable, "unavailable", "Repose could not sign a token. Try again in a minute.")

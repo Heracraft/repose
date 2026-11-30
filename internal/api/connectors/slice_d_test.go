@@ -140,7 +140,7 @@ func envOf(d *hostdv1.ConnectorDelivery) map[string]string {
 	return m
 }
 
-var ghAllPerms = map[string]string{"contents": "write", "metadata": "read", "issues": "write", "pull_requests": "write", "actions": "read", "workflows": "write"}
+var ghAllPerms = map[string]string{"contents": "write", "metadata": "read", "issues": "write", "pull_requests": "write", "actions": "read", "workflows": "write", "members": "read"}
 
 // GitHub: install (the code proves the installer owns the installation),
 // mint at grant start and 10 minutes before each hour, the token and the

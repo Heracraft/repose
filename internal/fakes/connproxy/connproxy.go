@@ -71,6 +71,9 @@ type Fake struct {
 	// MCP off): a check with mcp_path fails at that path after every REST
 	// check passed, as the proxy answers it.
 	MCPOff bool
+	// MCPStatus is the status a failing MCP path answers with: 404 (MCP
+	// off) unless set; 502 is a provider that did not answer in time.
+	MCPStatus int
 }
 
 // New starts a fake proxy. Close it with Close.
@@ -286,10 +289,17 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		resp := cpc.CheckResponse{OK: true}
 		f.mu.Lock()
-		off := f.MCPOff
+		off, st := f.MCPOff, f.MCPStatus
 		f.mu.Unlock()
+		if st == 0 {
+			st = 404
+		}
 		if req.MCPPath != "" && off {
-			writeJSON(w, cpc.CheckResponse{OK: false, Code: cpc.CodeUpstreamError, Status: 404, Failed: req.MCPPath})
+			code := cpc.CodeUpstreamError
+			if st == 0 || st >= 500 {
+				code = cpc.CodeUpstreamUnreachable
+			}
+			writeJSON(w, cpc.CheckResponse{OK: false, Code: code, Status: st, Failed: req.MCPPath})
 			return
 		}
 		if req.MCPPath != "" {

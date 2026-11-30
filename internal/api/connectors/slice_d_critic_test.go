@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -132,6 +133,7 @@ func TestCriticGitHubAuthFailedChecksFirst(t *testing.T) {
 	if v, _ := e.svc.Get(e.ctx, e.user, "github"); v.Status != "ok" {
 		t.Fatalf("one 401 broke a healthy connector: %s", v.Status)
 	}
+	e.advance(2 * time.Minute) // one check a minute per connector
 	e.gh.RemoveInstallation(4242)
 	if err := e.svc.AuthFailed(e.ctx, uid); err != nil {
 		t.Fatal(err)
@@ -194,6 +196,8 @@ func TestCriticRefusedChildIsMintedAgain(t *testing.T) {
 		}
 		grants[n] = gv
 	}
+	// Past the minute between checks and the window between re-mints.
+	e.advance(11 * time.Minute)
 	handles := func(n string) []string {
 		return e.rows("select handle || ' ' || coalesce(revoked_at::text, 'live') from connector_children where grant_id = $1 order by created_at", mustUUID(t, grants[n].ID))
 	}
@@ -205,6 +209,7 @@ func TestCriticRefusedChildIsMintedAgain(t *testing.T) {
 	if got := handles("grafana"); len(got) != len(g0) {
 		t.Fatalf("an event without a child re-minted: %v", got)
 	}
+	e.advance(2 * time.Minute)
 	// Grafana, by the failed child's seal id.
 	var sid string
 	if err := e.pool.QueryRow(e.ctx, "select sid::text from connector_seals where grant_id = $1 and revoked_at is null", mustUUID(t, grants["grafana"].ID)).Scan(&sid); err != nil {

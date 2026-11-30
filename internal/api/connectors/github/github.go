@@ -317,6 +317,11 @@ func (a *App) Revoke(ctx context.Context, token string) error {
 // may reach for that scope.
 var ErrNoRepositories = errors.New("github: no repository for this scope")
 
+// ErrNeedsMembers is GitHub refusing the organisation membership read:
+// the App lacks Organization "Members: read", or the organisation has not
+// approved it yet.
+var ErrNeedsMembers = errors.New("github: the app may not read the organisation's members")
+
 // ErrNotYours is the signed-in GitHub user not owning the installation:
 // not the user it is installed on, nor an owner of the organisation.
 var ErrNotYours = errors.New("github: the signed-in GitHub user does not own that installation")
@@ -376,6 +381,9 @@ func (a *App) Owner(ctx context.Context, code string, ins *Installation) (string
 		if errors.As(err, &e) && e.Status == http.StatusNotFound {
 			return me.Login, nil, ErrNotYours
 		}
+		if errors.As(err, &e) && e.Status == http.StatusForbidden && !e.RateLimited {
+			return me.Login, nil, ErrNeedsMembers
+		}
 		if err != nil {
 			return me.Login, nil, err
 		}
@@ -415,6 +423,45 @@ func (a *App) Owner(ctx context.Context, code string, ins *Installation) (string
 		}
 	}
 	return me.Login, repos, nil
+}
+
+// OrgAdmin reports whether login is still an active owner (role admin)
+// of the organisation org the installation is on. It asks with a token of
+// its own carrying Organization "Members: read" only (GET
+// /orgs/{org}/memberships/{username}), revoked at once, so no agent's
+// token ever reads the members. A 404 is no member at all.
+func (a *App) OrgAdmin(ctx context.Context, installationID, org, login string) (bool, error) {
+	auth, err := a.appAuth()
+	if err != nil {
+		return false, err
+	}
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_, err = a.do(ctx, "members token", http.MethodPost, a.api()+"/app/installations/"+url.PathEscape(installationID)+"/access_tokens", auth,
+		map[string]any{"permissions": map[string]string{"members": "read"}}, &tok)
+	var e *Error
+	if errors.As(err, &e) && e.Status == http.StatusUnprocessableEntity {
+		return false, ErrNeedsMembers
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = a.Revoke(context.WithoutCancel(ctx), tok.Token) }()
+	var m struct {
+		State string `json:"state"`
+		Role  string `json:"role"`
+	}
+	_, err = a.do(ctx, "org membership", http.MethodGet, a.api()+"/orgs/"+url.PathEscape(org)+"/memberships/"+url.PathEscape(login), "Bearer "+tok.Token, nil, &m)
+	switch {
+	case errors.As(err, &e) && e.Status == http.StatusNotFound:
+		return false, nil
+	case errors.As(err, &e) && e.Status == http.StatusForbidden && !e.RateLimited:
+		return false, ErrNeedsMembers
+	case err != nil:
+		return false, err
+	}
+	return m.State == "active" && m.Role == "admin", nil
 }
 
 // revokeUser deletes the user token Confirm made (DELETE

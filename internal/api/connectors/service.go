@@ -310,14 +310,20 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 	if err != nil {
 		return nil, err
 	}
+	cr, _ := ctx.Value(checkResultKey{}).(*checkResult)
 	if !res.OK && def.MCPPath != "" && res.Failed == def.MCPPath {
-		// Every REST check passed and only the MCP server did not answer:
-		// a Coolify with MCP off still works through the relay, with no
-		// MCP entry (owner ruling 2026-11-30).
-		if cr, ok := ctx.Value(checkResultKey{}).(*checkResult); ok {
+		// Every REST check passed and only the MCP server failed. A plain
+		// "not here" (404, 405) is a Coolify with MCP off: it works through
+		// the relay with no MCP entry (owner ruling 2026-11-30). Anything
+		// else (a timeout, a 5xx) changes nothing: the connector stays as
+		// the last check left it (critic cr-cn-more P3-b).
+		if cr != nil && (res.Status == http.StatusNotFound || res.Status == http.StatusMethodNotAllowed) {
 			cr.mcpOff = true
 		}
 		return nil, nil
+	}
+	if res.OK && def.MCPPath != "" && cr != nil {
+		cr.mcpOff = false
 	}
 	if !res.OK {
 		return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: checkMessage(res.Code, res.Status, def), Detail: map[string]any{"reason": res.Code, "status": res.Status}}
@@ -410,7 +416,7 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 		}
 		keyID = &k
 	}
-	cctx, cres := withCheckResult(withCheckUser(ctx, userID))
+	cctx, cres := withCheckResult(withCheckUser(ctx, userID), false)
 	cache, err := s.check(cctx, id, kind, inputs, sealed)
 	status, reason := cn.StatusOK, ""
 	if err != nil {
@@ -465,7 +471,7 @@ func (s *Service) Check(ctx context.Context, userID uuid.UUID, name string) (*Vi
 	if err != nil {
 		return nil, err
 	}
-	cctx, cres := withCheckResult(withCheckUser(ctx, userID))
+	cctx, cres := withCheckResult(withCheckUser(ctx, userID), r.MCPOff)
 	cache, cerr := s.check(cctx, r.ID, r.Kind, r.Inputs, r.Sealed)
 	var e *Error
 	switch {
@@ -572,7 +578,7 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 	cres := &checkResult{mcpOff: r.MCPOff}
 	if recheck {
 		var cctx context.Context
-		cctx, cres = withCheckResult(withCheckUser(ctx, userID))
+		cctx, cres = withCheckResult(withCheckUser(ctx, userID), r.MCPOff)
 		cache, err = s.check(cctx, r.ID, r.Kind, inputs, sealed)
 		if err != nil {
 			return nil, err
@@ -896,12 +902,19 @@ func (s *Service) authFailed(ctx context.Context, connectorID uuid.UUID, grantID
 	if !checkable {
 		return s.markBroken(ctx, connectorID, "auth_failed")
 	}
+	if r.Kind == cn.KindGitHub && r.CheckedAt != nil && s.now().Sub(*r.CheckedAt) < authCheckEvery {
+		// Checked a moment ago: one check (a GitHub mint) per connector a
+		// minute, however many machines report (critic cr-cn-more P2-A).
+		// A parent kind's check is one proxy call and is not limited; the
+		// re-mint window bounds what it may lead to.
+		return nil
+	}
 	_, cerr := s.check(withCheckUser(ctx, r.UserID), r.ID, r.Kind, r.Inputs, r.Sealed)
 	var ce *Error
 	switch {
 	case cerr == nil:
 		s.log().Info("connector refusal not confirmed by its check", "event", "connector_auth_check", "connector_id", connectorID.String(), "kind", string(r.Kind), "outcome", "ok")
-		if _, err := s.Pool.Exec(ctx, "update connectors set checked_at = now() where id = $1", connectorID); err != nil {
+		if _, err := s.Pool.Exec(ctx, "update connectors set checked_at = $2 where id = $1", connectorID, s.now()); err != nil {
 			return err
 		}
 		if grantID != nil && def.Method == cn.MethodMint {

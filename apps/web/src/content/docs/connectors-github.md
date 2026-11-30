@@ -14,6 +14,8 @@ The GitHub connector uses repose's GitHub App. You install it on your GitHub acc
 
 GitHub sends you back to the dashboard. Repose connects the installation only when the GitHub account you signed in with owns it: it is that account's own installation, or that account is an owner of the organisation. Seeing an organisation's repositories as a member is not enough. One installation belongs to one repose account.
 
+For an organisation, repose checks before each new token that the account that connected it is still an owner there. If it isn't, the connector shows as broken and no token is made; another owner of the organisation can then connect the installation on their own repose account, which replaces it. Reading the organisation's owners needs the app's **Members: read** permission: when GitHub asks an owner to approve the app's new permissions, approve them.
+
 Tokens reach the installation's repositories that your GitHub account reaches, at most 500. To add or remove repositories, open the connector's page, select **Change repositories**, and sign in again when GitHub asks, so repose reads your access again.
 
 An organisation on Copilot Business or Enterprise must allow **MCP servers in Copilot** for the MCP server to answer.
@@ -37,4 +39,4 @@ The token is at `/run/repose/connectors/github/token`; with an `editor` grant, `
 
 Running `gh auth login` or `gh auth setup-git` on the machine rewrites your git config so that only `gh` answers for GitHub; the connector's token is then not used by git until you remove those lines from `~/.gitconfig`. With `credential.helper store` set, git saves the token to `~/.git-credentials`, where it stops working within the hour.
 
-If you uninstall the App, or remove a permission it needs, the connector shows as broken; install it again from its page.
+If you uninstall the App, or remove a permission it needs, the connector shows as broken; install it again from its page. An `editor` grant is refused when you can push to none of the installation's repositories.

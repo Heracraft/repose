@@ -27,6 +27,40 @@ type GitHubApp interface {
 	Installation(ctx context.Context, id string) (*github.Installation, error)
 	Mint(ctx context.Context, installationID string, perms map[string]string, repoIDs []int64, max int) (*github.Token, error)
 	Revoke(ctx context.Context, token string) error
+	OrgAdmin(ctx context.Context, installationID, org, login string) (bool, error)
+}
+
+// Status reasons of a GitHub connector the api breaks itself.
+const (
+	// ReasonOwnerLeft: the GitHub account that connected an organisation's
+	// installation is no longer an active owner of it (critic cr-cn-more
+	// P1-B). Another owner may connect it again.
+	ReasonOwnerLeft = "owner_left"
+	// ReasonNeedsMembers: GitHub refused the organisation membership read
+	// (the App's Organization "Members: read" not approved).
+	ReasonNeedsMembers = "needs_members"
+)
+
+// githubOwnerStill checks, for an organisation's installation, that the
+// GitHub account that connected it is still an active owner. It breaks
+// the connector (owner_left or needs_members) and returns an error when
+// not; a transient failure returns an error and breaks nothing.
+func (s *Service) githubOwnerStill(ctx context.Context, connectorID uuid.UUID, inputs map[string]string) error {
+	if inputs["org"] != "true" {
+		return nil
+	}
+	ok, err := s.GitHub.OrgAdmin(ctx, inputs["installation_id"], inputs["account"], inputs["owner"])
+	switch {
+	case errors.Is(err, github.ErrNeedsMembers):
+		_ = s.markBroken(ctx, connectorID, ReasonNeedsMembers)
+		return err
+	case err != nil:
+		return err
+	case !ok || inputs["owner"] == "":
+		_ = s.markBroken(ctx, connectorID, ReasonOwnerLeft)
+		return github.ErrNotYours
+	}
+	return nil
 }
 
 // githubHandle is an installation token's handle: tokens cannot be named,
@@ -179,8 +213,16 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		return nil, err
 	}
 	mine := err == nil && holder == userID
+	takeover := false
 	if err == nil && !mine {
-		return nil, refuse(http.StatusConflict, "installation_taken", "Another repose account has connected that installation. Disconnect it there first.")
+		// An installation whose connecting owner left the organisation may
+		// be taken over by another owner (critic cr-cn-more P1-B).
+		var reason *string
+		if s.Pool.QueryRow(ctx, "select status_reason from connectors where user_id = $1 and name = $2", holder, existing).Scan(&reason) != nil ||
+			reason == nil || *reason != ReasonOwnerLeft || in.Code == "" {
+			return nil, refuse(http.StatusConflict, "installation_taken", "Another repose account has connected that installation. Disconnect it there first.")
+		}
+		takeover = true
 	}
 	ins, err := s.GitHub.Installation(ctx, inst)
 	if err != nil {
@@ -190,6 +232,15 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
 	}
 	inputs := map[string]string{"installation_id": inst, "account": ins.Account}
+	if ins.Org {
+		inputs["org"] = "true"
+	}
+	if mine {
+		// A refresh without a code keeps the owner who connected it.
+		if r, err := s.byName(ctx, s.Pool, userID, existing); err == nil {
+			inputs["owner"] = r.Inputs["owner"]
+		}
+	}
 	ij, _ := json.Marshal(inputs)
 	if in.Code == "" {
 		// A change of repositories made on GitHub, back without a code:
@@ -213,10 +264,12 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		s.pushUser(ctx, userID)
 		return s.Get(ctx, userID, existing)
 	}
-	_, repos, err := s.GitHub.Owner(ctx, in.Code, ins)
+	login, repos, err := s.GitHub.Owner(ctx, in.Code, ins)
 	switch {
 	case errors.Is(err, github.ErrNotYours):
 		return nil, refuse(http.StatusForbidden, "forbidden", "Only the GitHub account the app is installed on, or an owner of that organisation, can connect it.")
+	case errors.Is(err, github.ErrNeedsMembers):
+		return nil, refuse(http.StatusBadRequest, "invalid", "Repose's GitHub app may not read "+ins.Account+"'s members yet. An owner approves its new permissions in the organisation's settings on GitHub, under GitHub Apps; then connect again.")
 	case err != nil:
 		var ge *github.Error
 		if errors.As(err, &ge) && ge.Status == http.StatusUnauthorized {
@@ -226,8 +279,16 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 	case len(repos) == 0:
 		return nil, refuse(http.StatusBadRequest, "invalid", "That installation has no repository. Pick at least one on GitHub.")
 	}
+	inputs["owner"] = login
+	ij, _ = json.Marshal(inputs)
 	rj, _ := json.Marshal(repos)
 	ctx = context.WithValue(ctx, setupReposKey{}, repos)
+	if takeover {
+		if err := s.Disconnect(ctx, holder, existing, false); err != nil {
+			return nil, err
+		}
+		s.log().Info("github installation taken over by another owner", "event", "connector_disconnect", "kind", "github")
+	}
 	if mine {
 		r, err := s.byName(ctx, s.Pool, userID, existing)
 		if err != nil {

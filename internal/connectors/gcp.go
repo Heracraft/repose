@@ -132,8 +132,8 @@ func GCPSetup(issuer, connectorID string, inputs map[string]string) (facts map[s
 		return nil, "", "", false
 	}
 	var b strings.Builder
-	b.WriteString("# The pool, if it does not exist, and this connector's provider. For a provider\n")
-	b.WriteString("# that exists, run providers update-oidc with the same --attribute-condition.\n")
+	b.WriteString("# The pool, if it does not exist, and this connector's own provider: each\n")
+	b.WriteString("# connector needs a provider of its own, since the condition admits one connector.\n")
 	b.WriteString("gcloud iam workload-identity-pools create " + pool + " --location=global --project=<project id>\n")
 	b.WriteString("gcloud iam workload-identity-pools providers create-oidc " + provider + " --location=global --workload-identity-pool=" + pool + " \\\n")
 	// Every repose account's tokens come from one issuer: the condition

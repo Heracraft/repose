@@ -78,6 +78,7 @@ type Mint struct {
 	// Repositories the token reaches: the requested repository_ids, or
 	// every repository of the installation when none was asked.
 	Repositories []string
+	membersOnly  bool
 }
 
 // Fake is the fake GitHub.
@@ -97,6 +98,7 @@ type Fake struct {
 	gitAuth  []GitRequest
 	mcpCalls []string
 	n        int
+	memberTokens int
 	// UserTokensRevoked counts DELETE /applications/{client_id}/token.
 	UserTokensRevoked int
 }
@@ -160,6 +162,9 @@ func (f *Fake) Mints() []Mint {
 	defer f.mu.Unlock()
 	return append([]Mint(nil), f.mints...)
 }
+
+// MemberTokens counts members-only tokens (owner checks).
+func (f *Fake) MemberTokens() int { f.mu.Lock(); defer f.mu.Unlock(); return f.memberTokens }
 
 // Revoked are the tokens revoked, in order.
 func (f *Fake) Revoked() []string {
@@ -276,7 +281,9 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		m := f.liveToken(r)
 		if m != nil {
 			delete(f.tokens, m.Token)
-			f.revoked = append(f.revoked, m.Token)
+			if !m.membersOnly {
+				f.revoked = append(f.revoked, m.Token)
+			}
 		}
 		f.mu.Unlock()
 		if m == nil {
@@ -331,12 +338,15 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		org := strings.TrimPrefix(p, "/user/memberships/orgs/")
 		f.mu.Lock()
 		login, ok := f.users[bearer(r)]
-		role := ""
+		role, perm := "", false
 		for _, in := range f.inst {
-			if in.Org && in.Account == org && contains(in.Users, login) {
-				role = "member"
-				if contains(in.Admins, login) {
-					role = "admin"
+			if in.Org && in.Account == org {
+				perm = perm || in.Permissions["members"] != ""
+				if contains(in.Users, login) {
+					role = "member"
+					if contains(in.Admins, login) {
+						role = "admin"
+					}
 				}
 			}
 		}
@@ -345,11 +355,43 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			msg(w, 401, "Bad credentials")
 			return
 		}
+		if !perm {
+			// A user token of the App reads memberships only with the
+			// App's Organization "Members: read".
+			msg(w, 403, "Resource not accessible by integration")
+			return
+		}
 		if role == "" {
 			msg(w, 404, "Not Found")
 			return
 		}
 		writeJSON(w, 200, map[string]any{"state": "active", "role": role, "organization": map[string]any{"login": org}})
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/orgs/") && strings.Contains(p, "/memberships/"):
+		parts := strings.Split(strings.TrimPrefix(p, "/orgs/"), "/memberships/")
+		f.mu.Lock()
+		m := f.liveToken(r)
+		var in *Installation
+		if m != nil {
+			in = f.inst[m.Installation]
+		}
+		f.mu.Unlock()
+		if m == nil || in == nil {
+			msg(w, 401, "Bad credentials")
+			return
+		}
+		if m.Permissions["members"] == "" || !in.Org || in.Account != parts[0] {
+			msg(w, 403, "Resource not accessible by integration")
+			return
+		}
+		if !contains(in.Users, parts[1]) {
+			msg(w, 404, "Not Found")
+			return
+		}
+		role := "member"
+		if contains(in.Admins, parts[1]) {
+			role = "admin"
+		}
+		writeJSON(w, 200, map[string]any{"state": "active", "role": role})
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/user/installations/") && strings.HasSuffix(p, "/repositories"):
 		id, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(p, "/user/installations/"), "/repositories"), 10, 64)
 		f.mu.Lock()
@@ -438,7 +480,14 @@ func (f *Fake) mint(w http.ResponseWriter, r *http.Request, idStr string) {
 	f.n++
 	m := &Mint{Installation: id, Token: fmt.Sprintf("ghs_fake%04d", f.n), Permissions: body.Permissions, Expires: f.now().Add(time.Hour).UTC().Truncate(time.Second), Repositories: repos}
 	f.tokens[m.Token] = m
-	f.mints = append(f.mints, *m)
+	if len(body.Permissions) == 1 && body.Permissions["members"] != "" {
+		m.membersOnly = true
+		// A members-only token (the organisation owner check) reaches no
+		// repository: kept out of Mints.
+		f.memberTokens++
+	} else {
+		f.mints = append(f.mints, *m)
+	}
 	writeJSON(w, 201, map[string]any{"token": m.Token, "expires_at": m.Expires.Format(time.RFC3339), "permissions": m.Permissions, "repository_selection": "selected"})
 }
 

@@ -157,6 +157,9 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 	if def == nil {
 		return nil, refuse(http.StatusBadRequest, "invalid", "Repose cannot grant this connector yet.")
 	}
+	if err := s.scopeReachable(ctx, r.ID, r.Kind, in.Scope); err != nil {
+		return nil, err
+	}
 	if r.Status == cn.StatusBroken {
 		return nil, refuse(http.StatusConflict, "connector_broken", brokenRefusal(def, r))
 	}
@@ -349,7 +352,7 @@ func (s *Service) makeCredential(ctx context.Context, g *grant) {
 		name := cn.MintName(g.ConnectorID.String(), g.ID.String(), n)
 		// Count the mint before it is made, so a crash after the provider
 		// made it never reuses the name.
-		if _, err := s.Pool.Exec(ctx, "update connector_grants set mint_count = $2, minted_at = now() where id = $1", g.ID, n); err != nil {
+		if _, err := s.Pool.Exec(ctx, "update connector_grants set mint_count = $2, minted_at = $3 where id = $1", g.ID, n, s.now()); err != nil {
 			s.setPending(ctx, g, "store")
 			return
 		}

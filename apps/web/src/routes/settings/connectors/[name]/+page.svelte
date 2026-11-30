@@ -278,6 +278,12 @@
 						{:else if c.status_reason === 'setup'}
 							Not set up yet. Make the roles with the template below, paste their ARNs under Manage,
 							Change details, and check again.
+						{:else if c.status_reason === 'owner_left'}
+							The GitHub account that connected this is no longer an owner of {c.inputs.account}.
+							Another owner can connect it again.
+						{:else if c.status_reason === 'needs_members'}
+							GitHub does not let repose's app read {c.inputs.account}'s owners yet. An owner
+							approves its new permissions on GitHub, then check again.
 						{:else if c.method === 'federate'}
 							{c.title} refused this connector's roles. Check them below, then check again.
 						{:else if c.status_reason === 'check_failed'}

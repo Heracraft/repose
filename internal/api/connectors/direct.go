@@ -63,7 +63,7 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 	name := cn.MintName(g.ConnectorID.String(), g.ID.String(), n)
 	// Count the mint before it is made, so a crash after the provider
 	// made it never reuses the name.
-	if _, err := s.Pool.Exec(ctx, "update connector_grants set mint_count = $2, minted_at = now() where id = $1", g.ID, n); err != nil {
+	if _, err := s.Pool.Exec(ctx, "update connector_grants set mint_count = $2, minted_at = $3 where id = $1", g.ID, n, s.now()); err != nil {
 		s.setPending(ctx, g, "store")
 		return
 	}
@@ -82,6 +82,17 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 			// The owner who connected it may push to none of its
 			// repositories: an editor grant has nothing to reach.
 			s.setPending(ctx, g, "no_repositories")
+			return
+		}
+		// An organisation's installation mints only while the account that
+		// connected it is still an owner there (critic cr-cn-more P1-B).
+		if err := s.githubOwnerStill(ctx, g.ConnectorID, g.Inputs); err != nil {
+			if errors.Is(err, github.ErrNotYours) || errors.Is(err, github.ErrNeedsMembers) {
+				s.setPending(ctx, g, cn.ErrConnectorBroken)
+			} else {
+				// The installation gone breaks it; anything else waits.
+				s.directFailed(ctx, g, err)
+			}
 			return
 		}
 		tok, err := s.GitHub.Mint(ctx, g.Inputs["installation_id"], cn.GitHubPermissions[g.Scope], ids, cn.MaxGitHubRepositories)
@@ -314,6 +325,16 @@ func (s *Service) checkDirect(ctx context.Context, id uuid.UUID, kind cn.Kind, i
 		repos, _ := ctx.Value(setupReposKey{}).([]github.Repo)
 		if repos == nil {
 			repos = s.githubRepos(ctx, id)
+			// A check of a stored connector also checks its owner.
+			if err := s.githubOwnerStill(ctx, id, inputs); err != nil {
+				if github.Gone(err) && !errors.Is(err, github.ErrNotYours) && !errors.Is(err, github.ErrNeedsMembers) {
+					return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "GitHub refused repose's app for that installation. Install it again, with every permission it asks for.", Detail: map[string]any{"reason": cpc.CodeUpstreamAuth}}
+				}
+				if errors.Is(err, github.ErrNotYours) || errors.Is(err, github.ErrNeedsMembers) {
+					return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "The GitHub account that connected this is no longer an owner of " + inputs["account"] + ". Another owner can connect it again.", Detail: map[string]any{"reason": cpc.CodeUpstreamAuth}}
+				}
+				return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
+			}
 		}
 		tok, err := s.GitHub.Mint(ctx, inputs["installation_id"], cn.GitHubPermissions["viewer"], repoIDsFor(repos, "viewer"), 1)
 		if err != nil {
@@ -508,7 +529,10 @@ func rpcResult(body io.Reader, ctype string, id int) (json.RawMessage, error) {
 // revoked, the stored child dropped, a new one minted under the next
 // name, and the machine pushed (critic cr-cn-proxy P3-B).
 func (s *Service) remintGrant(ctx context.Context, grantID uuid.UUID) {
-	gs, err := s.liveGrants(ctx, "g.id = $1", grantID)
+	// At most once per grant in remintWindow: each re-mint makes a new
+	// token (and a new CLOUDFLARE_API_TOKEN value), so a machine that keeps
+	// reporting cannot burn tokens (critic cr-cn-more P2-A).
+	gs, err := s.liveGrants(ctx, "g.id = $1 and (g.minted_at is null or g.minted_at <= $2)", grantID, s.now().Add(-remintWindow))
 	if err != nil || len(gs) == 0 {
 		return
 	}
@@ -531,13 +555,39 @@ func (s *Service) remintGrant(ctx context.Context, grantID uuid.UUID) {
 	s.push(ctx, g.ProjectID)
 }
 
+// authCheckEvery is how often a provider refusal reported by a machine or
+// the proxy runs the connector's check.
+const authCheckEvery = time.Minute
+
+// remintWindow is how long after a mint a grant is not minted again on a
+// refusal.
+const remintWindow = 10 * time.Minute
+
 type checkResultKey struct{}
 
 // checkResult is what a connect check found beyond pass or fail: whether
 // the provider's MCP server answered (owner ruling 2026-11-30).
 type checkResult struct{ mcpOff bool }
 
-func withCheckResult(ctx context.Context) (context.Context, *checkResult) {
-	r := &checkResult{}
+// withCheckResult starts from prev, the connector's mcp_off, which a check
+// whose MCP answer is neither a plain yes nor a plain no keeps.
+func withCheckResult(ctx context.Context, prev bool) (context.Context, *checkResult) {
+	r := &checkResult{mcpOff: prev}
 	return context.WithValue(ctx, checkResultKey{}, r), r
+}
+
+// scopeReachable refuses a GitHub grant whose scope reaches no repository:
+// an editor grant for an owner who can push to none of the installation's
+// repositories would wait for nothing (critic cr-cn-more P3-a).
+func (s *Service) scopeReachable(ctx context.Context, connectorID uuid.UUID, kind cn.Kind, scope string) error {
+	if kind != cn.KindGitHub {
+		return nil
+	}
+	if len(repoIDsFor(s.githubRepos(ctx, connectorID), scope)) == 0 {
+		if scope == "editor" {
+			return refuse(http.StatusConflict, "invalid", "You can push to none of this installation's repositories, so an editor grant would reach nothing. Grant viewer, or change repositories on GitHub.")
+		}
+		return refuse(http.StatusConflict, "invalid", "This connector reaches no repository. Change repositories on its page.")
+	}
+	return nil
 }
