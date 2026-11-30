@@ -134,3 +134,43 @@ func TestGuestdRunsTheLoginKeeper(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// TestDesktopPromptIsHavingTyped (ENG-257, I-1774): a prompt typed in
+// Claude Desktop moves the guest's last input, as typing in tmux does,
+// so the notification hold (I-1272) sees the owner at the machine.
+// Before, only tmux's client_activity moved it. The delivered prompt's
+// exclusion is TestPresenceFromAnAppsPrompt (internal/guestd/sample).
+func TestDesktopPromptIsHavingTyped(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		mustMkdir(t, filepath.Dir(h.paths.ProjectJSON()))
+		mustWrite(t, h.paths.ProjectJSON(), `{"slug":"todo-app"}`)
+		// An attached client that last typed long ago.
+		h.runner.Match["list-clients"] = sysdep.RunResult{Stdout: []byte("todo-app\t\t1000\n")}
+		writeStartProc(t, h.paths, os.Getpid(), 400, "repose-hook", "900")
+		writeStartProc(t, h.paths, 400, 300, "sh", "850")
+		writeStartProc(t, h.paths, 300, 200, "2.1.330-3cc8a86", "777")
+		writeStartProc(t, h.paths, 200, 1, "server", "700")
+	})
+	ctx := context.Background()
+	lastInput := func() uint64 {
+		t.Helper()
+		h.srv.watcher.Refresh(ctx)
+		sig, _ := h.srv.watcher.Signals()
+		return sig.GetLastInputUnix()
+	}
+	sock := h.srv.HookSocketPath()
+	postHook(t, sock, `{"agent":"claude","kind":"session_start"}`)
+	before := lastInput()
+	if before == 0 {
+		t.Fatal("no last input: tmux is not readable in this harness")
+	}
+	// The next whole second, so a prompt is later than the watcher's start.
+	for uint64(time.Now().Unix()) <= before {
+		time.Sleep(50 * time.Millisecond)
+	}
+	at := uint64(time.Now().Unix())
+	postHook(t, sock, `{"agent":"claude","kind":"prompt","summary":"secret"}`)
+	if got := lastInput(); got < at {
+		t.Fatalf("after a prompt typed in Desktop, last input = %d, want %d or later (was %d)", got, at, before)
+	}
+}

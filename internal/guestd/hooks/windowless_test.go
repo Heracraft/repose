@@ -102,10 +102,10 @@ func TestWindowlessHooksGoToTheAgentSink(t *testing.T) {
 	}
 	got := ar.all()
 	want := []AgentHook{
-		{Agent: "claude", Kind: KindSessionStart, Proc: "300:777", SessionID: "08b87fc9-c37a-4bc4-b0af-a55bc5dfc98a"},
-		{Agent: "claude", Kind: KindPrompt, Proc: "300:777", Inbox: "/tmp/cc/inbox.sock"},
-		{Agent: "claude", Kind: "completed", Proc: "300:777", Summary: "done"},
-		{Agent: "claude", Kind: KindSessionEnd, Proc: "300:777"},
+		{Agent: "claude", Kind: KindSessionStart, Proc: "300:777", SessionID: "08b87fc9-c37a-4bc4-b0af-a55bc5dfc98a", AppCLI: true},
+		{Agent: "claude", Kind: KindPrompt, Proc: "300:777", Inbox: "/tmp/cc/inbox.sock", AppCLI: true},
+		{Agent: "claude", Kind: "completed", Proc: "300:777", Summary: "done", AppCLI: true},
+		{Agent: "claude", Kind: KindSessionEnd, Proc: "300:777", AppCLI: true},
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("agent sink =\n %v\nwant\n %v", got, want)
@@ -241,7 +241,7 @@ func TestRemoteControlSessionHooksGoToTheRegistry(t *testing.T) {
 	s.SetSessionSink(func(w, proc, id string) { sessions = append(sessions, w+"|"+proc+"|"+id) })
 
 	post(t, c, `{"agent":"claude","kind":"prompt","window":"remote-control","session_id":"aaaa-1"}`)
-	if got := ar.all(); len(got) != 1 || got[0].Proc != "140:40" || got[0].Kind != KindPrompt || got[0].SessionID != "aaaa-1" || !got[0].InWindow {
+	if got := ar.all(); len(got) != 1 || got[0].Proc != "140:40" || got[0].Kind != KindPrompt || got[0].SessionID != "aaaa-1" || !got[0].InWindow || got[0].AppCLI {
 		t.Fatalf("agent sink = %v, want the session's prompt under 140:40", got)
 	}
 	if got := rec.all(); len(got) != 0 {
