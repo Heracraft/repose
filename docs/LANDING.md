@@ -142,24 +142,27 @@ your hardware."). It replaces no band.
   h3 "And on a Mac, each sandbox is its own VM" with the legend (the accent
   swatch "Each sandbox its own VM", the grey one "Every sandbox inside one
   Linux VM (repose 0.1.66)") and where and when it was measured, then four
-  compact charts, 3.4 to 3.7: start, snapshots, memory once idle, a
-  restart through `repose host restart`. Four across from 1280px, two from
+  compact charts, 3.4 to 3.7: start, snapshots, memory once stopped, a
+  restart through `repose host restart`. Each item is its title and its
+  bars, nothing more: no paragraph, no caption (owner, 2026-11-30: show,
+  don't tell; as little text as possible). Four across from 1280px, two from
   1024px, one below; the cells of a row share their rows (subgrid). Turn
   it on the day design 2 ships and its public docs say what the charts
   say; nothing else changes.
 - **One bar idiom** (the Mac charts). A bar is solid to the fastest run and
-  lighter to the slowest, and the Mac head says so; its value, in mono,
+  lighter to the slowest; its value, in mono,
   stands in one column to the right, with words that go with it ("memory
   kept") under it; the axis is a hairline under the bars' column, labelled
   at its ends only. Accent for design 2, `--hk-text-4` for the nested
   layout; no other colour.
 - **Every Mac figure comes from the data file**: the bar's length, its
   value, the screen reader's sentence (one `aria-label` per chart, the bars
-  hidden) and the notes. A figure there is a measured range with its n,
-  and its comment names who measured it, when and where the raw data is. A
-  comparison that is not like for like says what differs under its chart;
-  a condition (an unlocked Mac for the rest, a restart started by repose
-  for the memory) is said on the page, from the same file.
+  hidden). A figure there is a measured range with its n, and its comment
+  names who measured it, when and where the raw data is, what differs when
+  a comparison is not like for like, and any condition on it (a restart
+  started by repose keeps memory; an Apple-menu restart does not). The
+  page says none of that: a title that a condition would make untrue is
+  changed instead, and own-hardware.md carries the conditions.
 - **When a number moves**, edit it in that file and its comment, and
   nothing else; change an axis's `max` only when a bar would overrun it
   (`mac-figures.test.ts` fails then, and when a title's claim, "under a
