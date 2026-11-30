@@ -315,9 +315,17 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.SessionID != "" && s.sessionSink != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
 		// The window's conversation id, kept by guestd for the restart
-		// reopen (ENG-259); herdr resumes its own agents.
-		pid, _ := r.Context().Value(peerKey{}).(int)
-		s.sessionSink(p.Window, agentProc(s.procRoot, pid, p.Agent), p.SessionID)
+		// reopen (ENG-259); herdr resumes its own agents. With Claude's
+		// process, so a new claude in a window of that name resumes
+		// nothing; Codex's hooks run in its app-server, never the
+		// window's own process, so its id is kept with the window alone
+		// (cr-registry F2).
+		proc := ""
+		if p.Agent == "claude" {
+			pid, _ := r.Context().Value(peerKey{}).(int)
+			proc = agentProc(s.procRoot, pid, p.Agent)
+		}
+		s.sessionSink(p.Window, proc, p.SessionID)
 	}
 	if p.Kind == KindSessionStart || p.Kind == KindSessionEnd {
 		// A window's agent is its window; a session hook changes nothing.

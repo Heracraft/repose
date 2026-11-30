@@ -186,7 +186,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   one `name\037id` line per tmux agent window, from the `session_id` its
   hooks carry, kept with the agent process that sent it and listed only
   while the window runs that process, so a new agent in a window of the
-  same name resumes nothing. A window with no line there falls back to
+  same name resumes nothing (Codex: kept with the window alone, since its
+  hooks run in its app-server). A window with no line there falls back to
   the pane option `@repose-session` for one release. `repose-hook` still
   sets `@repose-session` on its `$TMUX_PANE` to the agent's conversation
   id from every hook payload (Claude Code's `session_id`, Codex's
@@ -1535,6 +1536,15 @@ older hostd, a share that failed to start) the unit logs "no Claude login
 share on this host" and exits 0, and the file stays the guest's own. A
 symlink at `~/.claude/.credentials.json` is left alone and not shared.
 Re-running the unit changes nothing.
+
+A bind pins the file it was made from. guestd (Ubuntu base, where the
+unit's script is `/usr/local/libexec/repose/repose-claude-auth`) compares
+the two every 15 s with `stat`, never opening either (DECISIONS I-1780):
+when `~/.claude/.credentials.json` is on the share's filesystem but is
+another inode than the share's file, or a deleted one (the share's file
+was replaced by rename), it drops the bind with `umount -l` and runs the
+unit's script again, logged `auth_share` "login file bound again". A
+failed rebind waits 10 minutes before the next try.
 
 `repose-agent-setup claude` sets `hasCompletedOnboarding: true` in
 `~/.claude.json` when `~/.claude/.credentials.json` is a mount point and

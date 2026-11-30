@@ -355,7 +355,7 @@ questions    (id pk,               -- chosen by guestd (UUIDv7); a re-announceme
               secret_op_id uuid null,  -- the UpdateSecrets op the answer queued; the close is
                                        -- delivered once that op is done or error
               hold_pending bool not null default false)  -- a dashboard hold the worker has yet to
-                                       -- send the guest (0057, I-1770)
+                                       -- send the guest (0058, I-1770)
               -- repose-ask (0006, I-244/I-245); text and answer are tenant content stored
               -- like events.summary: plain, shown to the owner, never logged
 
@@ -511,7 +511,7 @@ desc)`, `certificates(user_id) where revoked_at is null`, `usage_hours(hour)`,
 `usage_hours(project_id, period_start)`, `abuse_events(project_id, ts desc)`,
 `questions(project_id, created_at desc)`, `questions(expires_at) where state
 = 'pending'`, `questions(deliver_next_at) where state <> 'pending' and
-delivered_at is null`, `questions(deliver_command_id)`, `questions(id) where hold_pending` (0057), `says(project_id, created_at desc)`,
+delivered_at is null`, `questions(deliver_command_id)`, `questions(id) where hold_pending` (0058), `says(project_id, created_at desc)`,
 `says(project_id, tmux_window) where state = 'waiting'` (0039),
 `says(created_at) where state in ('pending', 'sending')` (0040),
 `triggers(next_at) where enabled and next_at is not null`,
