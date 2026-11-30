@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1196 entries.
+1197 entries.
 
 ## Scope
 
@@ -1228,3 +1228,4 @@ pointer, not a summary.
 - **I-1764** `repose say` and the dashboard's Messages box read the agent's screen before they type, and refuse in one sentence when it shows a dialog the message's Enter would answer; checkouts are not pre-trusted at boot (ai-say, agent integration batch, 2026-11-29) — L40029
 - **I-1776** Design 1, the Mac appliance, is removed from the tree: its NixOS and Debian images, its CI, its CLI code and its leftover handling; its published releases stay up for the CLIs that pin them (ai-design1, agent integration batch, 2026-11-29) — L40038
 - **I-1762** Antigravity CLI (`agy`) is the sixth agent on the Ubuntu base, beside Gemini CLI: installed at its pin, started at always-proceed, reporting its turns through the plugin's hooks, resumed by its conversation id (ai-agy, agent integration batch, 2026-11-29) — L40047
+- **I-1786** Agents on one machine talk to each other through a relay in guestd, addressed by `agent_id`, with each CLI's own door first and typing only where none exists; three MCP tools (`agents_list`, `agent_send`, `agent_wait`) reach every agent as the platform server `agents` (ai-relay, agent integration batch phase 4, 2026-11-30) — L40057
