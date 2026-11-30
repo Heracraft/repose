@@ -394,7 +394,8 @@
 							<dd>
 								<span class="mono sub">{s.sub}</span>
 								{#if s.role_name}<span class="muted">role {s.role_name}</span>{/if}
-								{#if s.client_id}<span class="muted">identity <span class="mono">{s.client_id}</span></span
+								{#if s.client_id}<span class="muted"
+										>identity <span class="mono">{s.client_id}</span></span
 									>{/if}
 								{#if s.principal}<span class="mono sub">{s.principal}</span>{/if}
 							</dd>
@@ -425,8 +426,8 @@
 							Run these where you are signed in to your tenant with <code>az login</code>, or add
 							the same values in the
 						{:else}
-							Run these where you are signed in with <code>gcloud auth login</code>, or make the same
-							in the
+							Run these where you are signed in with <code>gcloud auth login</code>, or make the
+							same in the
 						{/if}
 						<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- a cloud console URL -->
 						<a class="hk-link" href={setup.console_url} target="_blank" rel="noopener noreferrer"
@@ -594,8 +595,9 @@
 					}}>Rename</button
 				>
 				{#if c.kind === 'github'}
-					<a class="hk-btn-secondary hk-btn-sm" href={resolve('/settings/connectors/connect/github')}
-						>Change repositories</a
+					<a
+						class="hk-btn-secondary hk-btn-sm"
+						href={resolve('/settings/connectors/connect/github')}>Change repositories</a
 					>
 				{:else}
 					<button
