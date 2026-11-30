@@ -1,10 +1,12 @@
 package connectors
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/heracraft/repose/internal/connectors"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
@@ -101,5 +103,43 @@ func (h *Handler) writeGitConfig(list []*hostdv1.ConnectorDelivery) error {
 	if err := sysdep.WriteFileAtomic(p, []byte(text), 0o644, 0, 0); err != nil {
 		return sysdep.Errf(sysdep.CodeInternal, "write connectors git config: %w", err)
 	}
+	h.cleanGhSetupGit()
 	return nil
+}
+
+// ghSetupGitCleanup takes out of dev's ~/.gitconfig what `gh auth
+// setup-git` (and `gh auth login`) writes for GitHub: an empty `helper =`,
+// which would reset the system's list and with it the connector's helper,
+// and gh's own line, which the system config already has after it. The
+// NixOS base runs the same at login (git.nix, I-526); on both bases guestd
+// runs it at each push that carries a GitHub connector, about hourly.
+const ghSetupGitCleanup = `g="$HOME/.gitconfig"
+[ -f "$g" ] && [ ! -L "$g" ] || exit 0
+gh='^!(/nix/store/[^ ]*gh[^ ]*|/usr/bin/gh|/usr/local/bin/gh|gh) auth git-credential$'
+for h in https://github.com https://gist.github.com; do
+  k="credential.$h.helper"
+  v=$(git config --file "$g" --get-all "$k" 2>/dev/null) || continue
+  printf '%s\n' "$v" | grep -qE "$gh" || continue
+  git config --file "$g" --unset-all "$k" "$gh"
+  git config --file "$g" --unset-all "$k" '^$' || true
+done
+`
+
+// cleanGhSetupGit runs ghSetupGitCleanup as dev; a failure costs only
+// that git asks gh first, which is what the user set up.
+func (h *Handler) cleanGhSetupGit() {
+	if h.run == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := h.run.Run(ctx, sysdep.RunSpec{
+		Argv:      []string{"bash", "-c", ghSetupGitCleanup},
+		User:      "dev",
+		Env:       sysdep.DevEnv(h.paths, "dev"),
+		MaxOutput: 4 << 10,
+	})
+	if err != nil || res.ExitCode != 0 {
+		h.log.Warn("gh's git helper not taken out of ~/.gitconfig", "event", "write_connectors")
+	}
 }

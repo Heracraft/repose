@@ -60,6 +60,12 @@ func (r *Registry) loadConnectors(p Paths) {
 		// A connector renders only with its mcpServers entry: guestd leaves
 		// that out for a kind with no MCP server (GCP until measured).
 		if _, mcp := gf.MCPServers[name]; !mcp {
+			if connectors.ValidName(name) {
+				if r.NoMCP == nil {
+					r.NoMCP = map[string]connectors.GuestEntry{}
+				}
+				r.NoMCP[name] = e
+			}
 			continue
 		}
 		if connectors.ValidName(name) && !Reserved[name] {
@@ -102,12 +108,19 @@ func (r *Registry) adopter(s Server) string {
 	if u == "" {
 		return ""
 	}
+	// Only one connector may adopt: two accounts at one provider share its
+	// MCP URL (every GitHub connector does), and which account the
+	// laptop's server meant is not for repose to guess.
+	found := ""
 	for _, n := range sortedKeys(r.Connectors) {
 		if up := normURL(r.Connectors[n].UpstreamMCP); up != "" && up == u {
-			return n
+			if found != "" {
+				return ""
+			}
+			found = n
 		}
 	}
-	return ""
+	return found
 }
 
 // renderConnector is agent's entry for the shim of connector.

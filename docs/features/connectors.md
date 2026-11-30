@@ -35,7 +35,7 @@ proxy halves are slices A and B of the proposal, §16.
    https origin and a one-`%s` format) rejects the batch and writes nothing. The fake guestd refuses
    the same batches.
 2. Modes: `mcp.json` 0644 root; `<name>/sealed` 0400 root; `<name>/token`
-   and other files 0400 dev; `<name>/env.json` 0444 root.
+   and other files 0400 dev; `<name>/env.json` 0400 dev; `<name>/direct.json` 0644 root.
 3. Env: a connector's env joins the file `BASH_ENV` loads; a named secret
    of the same name wins; a push that changes only a file (a token
    refresh) leaves `REPOSE_ENV_GEN` as it was, so no shell re-reads.

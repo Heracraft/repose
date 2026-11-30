@@ -40,7 +40,7 @@ A Coolify without MCP on still works: the connector's page says "Turn on MCP in 
 2. Make a token on a service account that may create tokens for those two (Admin, or `serviceaccounts:write`).
 3. Paste the address, the two service accounts' ids and that token.
 
-Your Grafana must be on a public `https://` address with a certificate from a public authority. For each grant, repose makes a token on the scope's service account that lasts as long as the grant, and deletes it when the grant ends. Agents get [`mcp-grafana`](https://github.com/grafana/mcp-grafana), which starts on the machine at the agent's first call (a 17 MB download the first time) and sends every Grafana request through the connector proxy.
+Your Grafana must be on a public `https://` address with a certificate from a public authority. For each grant, repose makes a token on the scope's service account that lasts as long as the grant, and deletes it when the grant ends. Agents get [`mcp-grafana`](https://github.com/grafana/mcp-grafana): its tools are listed before any grant, and it starts on the machine when a grant arrives (a 17 MB download the first time), sending every Grafana request through the connector proxy.
 
 The scopes are `viewer` and `editor`.
 
@@ -51,7 +51,7 @@ The scopes are `viewer` and `editor`.
 
 Nothing secret is stored. While a grant lives, the machine gets a token from repose's identity provider every 30 minutes, and AWS exchanges it for the scope's role, whose own maximum session sets how long its credentials last. A `viewer` token can't assume the `editor` role.
 
-On the machine, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_SESSION_NAME` and `AWS_REGION` are set, so the AWS SDKs and the `aws` CLI use the grant. The `aws` CLI isn't installed: run it with `uvx --from awscli aws`, or install it with `uv tool install awscli`. Agents get the [AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.md) through AWS's signing proxy, which starts on the machine at the agent's first call.
+On the machine, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_SESSION_NAME` and `AWS_REGION` are set, so the AWS SDKs and the `aws` CLI use the grant. The `aws` CLI isn't installed: run it with `uvx --from awscli aws`, or install it with `uv tool install awscli`. Agents get the [AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.md) through AWS's signing proxy, which starts on the machine when a grant arrives and signs as the grant's role, never with AWS keys of your own. In a shell, a secret named `AWS_ACCESS_KEY_ID` comes before the grant, as it does for any AWS tool.
 
 The scopes are `viewer` and `editor`. When the account has two AWS connectors, only the one marked **env default** on the dashboard sets the environment; the other works through its MCP server.
 
@@ -82,7 +82,7 @@ todo-app may use grafana (viewer) until 18:00.
 
 A grant ends when its time ends, when you revoke it (`repose connectors revoke grafana`), at `repose stop`, and when the project is restored or removed or the connector is disconnected. A **standing grant**, set on the connector's dashboard page for one project and one scope, is given again at every start without asking, so an agent a trigger starts at 3 a.m. has it.
 
-A live grant lets any process on the machine use the connector, within its scope, until it ends. It never lets one read the token, take it to another machine, or widen the scope.
+A live grant lets any process on the machine use the connector, within its scope, until it ends, and never widen the scope. A Coolify or Grafana grant never puts the token on the machine. A GitHub or Cloudflare grant does: a token made for that grant, which ends with it (GitHub's within the hour), and which a process could copy until then.
 
 ## What the agents see
 
@@ -133,7 +133,8 @@ When a provider refuses a token, the connector shows as broken on the dashboard 
 
 ## Limits
 
-- A grant lasts 4 hours unless asked otherwise, 24 hours at most. A machine has one open grant question per connector; a second ask waits on the first one's answer.
+- A grant lasts 4 hours unless asked otherwise, 24 hours at most. A machine has one open grant question per connector: a second ask waits on the first one's answer, and one asked while you already have an open question for that connector from this project exits 7.
+- If your git config stores credentials (`credential.helper store`), git on the machine also saves a GitHub connector's token in `~/.git-credentials`. It stops working within the hour.
 - Coolify and Grafana connectors don't work on machines on a Mac you own yet: they show `not on this host`. AWS works there.
 - Your Coolify or Grafana address must be `https://`, reachable from the internet, and not a private address.
 - Where each token is kept is in [Secrets and security](/docs/secrets#connectors).

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/heracraft/repose/internal/connectors"
 	"github.com/heracraft/repose/internal/mcpreg"
+	"github.com/heracraft/repose/internal/mcpshim/localcache"
 )
 
 // The connector mode (DECISIONS I-1846): `repose-mcp connector NAME`, the
@@ -78,6 +80,7 @@ type cshim struct {
 	cacheInit   json.RawMessage
 	cacheVer    string
 	sess        session
+	sessLocal   bool // sess is a local server, whose credential errors are rewritten
 	starting    bool
 	held        [][]byte
 	pending     map[string]string
@@ -152,9 +155,14 @@ var localFor = func(k connectors.Kind) *connectors.Local {
 // delivery's cache for a remote server, the last answers seen for a
 // local one. Called with mu held.
 func (s *cshim) loadCache() {
-	if s.local() != nil {
+	if l := s.local(); l != nil {
+		// What the server answered when it last ran here, else the list
+		// shipped for its pin (internal/mcpshim/localcache), so its tools
+		// show before any grant.
 		if f, ok, err := mcpreg.LoadForwardFile(s.paths.ConnectorCacheFile(s.name)); ok && err == nil {
 			s.cacheInit, s.cacheVer, s.tools = f.Initialize, f.ProtocolVersion, f.Tools
+		} else if c := localcache.For(s.entry.Kind, l); c != nil {
+			s.cacheInit, s.cacheVer, s.tools = c.Initialize, c.ProtocolVersion, c.Tools
 		}
 	} else if s.entry.Cache != nil {
 		s.cacheInit, s.cacheVer, s.tools = s.entry.Cache.Initialize, s.entry.Cache.ProtocolVersion, s.entry.Cache.Tools
@@ -174,7 +182,9 @@ func (s *cshim) reload() {
 	}
 	s.mu.Lock()
 	s.entry, s.have = e, ok
-	if d := connectors.Lookup(e.Kind); d != nil {
+	if u, err := url.Parse(e.UpstreamMCP); err == nil && u.Hostname() != "" {
+		s.title.Store(u.Hostname())
+	} else if d := connectors.Lookup(e.Kind); d != nil {
 		s.title.Store(d.Title)
 	}
 	if s.usableLocked() == "" {
@@ -474,6 +484,7 @@ func (s *cshim) start() {
 		return
 	}
 	s.sess = sess
+	_, s.sessLocal = sess.(*localSession)
 	held := s.held
 	s.held = nil
 	s.starting = false
@@ -590,6 +601,14 @@ func (s *cshim) replacement(m msg) (string, bool) {
 		if strings.Contains(body, `"error":"`+code+`"`) || strings.Contains(body, `\"error\":\"`+code+`\"`) {
 			return s.text(code), true
 		}
+	}
+	s.mu.Lock()
+	local := s.sessLocal
+	s.mu.Unlock()
+	if !local {
+		// A remote server's tool error is the tool's: guestd and the proxy
+		// already turned a dead credential into a code.
+		return "", false
 	}
 	for _, sign := range credentialSigns {
 		if strings.Contains(body, sign) {
@@ -712,6 +731,13 @@ func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
 	// The server's environment: the agent's own, the delivery's stable
 	// values, then the definition's (DECISIONS I-1860).
 	envList := os.Environ()
+	if d := connectors.Lookup(s.entry.Kind); d != nil && d.Method == connectors.MethodFederate {
+		// The grant's role, never the agent's own keys: botocore reads
+		// AWS_ACCESS_KEY_ID and a profile before web identity.
+		envList = withoutEnv(envList, "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+			"AWS_SECURITY_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+			"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN")
+	}
 	for k, v := range env {
 		envList = append(envList, k+"="+v)
 	}
@@ -851,6 +877,8 @@ type httpSession struct {
 	once   sync.Once
 	ctx    context.Context
 	cancel context.CancelFunc
+	// renewMu makes calls that found the session gone wait on one renewal.
+	renewMu sync.Mutex
 }
 
 func (h *httpSession) closed() <-chan struct{} { return h.done }
@@ -978,9 +1006,22 @@ func (h *httpSession) send(line []byte) error {
 	}
 	m, _ := parse(line)
 	go func() {
-		_, err := h.post(h.ctx, line, h.s.fromServer)
+		status, err := h.post(h.ctx, line, h.s.fromServer)
+		if err != nil && status == http.StatusNotFound && h.ctx.Err() == nil {
+			// The server forgot the session (a restart, an idle expiry):
+			// MCP's answer is a new one, and the call is sent again once.
+			if h.renew() == nil {
+				status, err = h.post(h.ctx, line, h.s.fromServer)
+			}
+		}
 		if err == nil || !m.request() || h.ctx.Err() != nil {
 			return
+		}
+		if status == http.StatusForbidden {
+			var ge *guestError
+			if !errors.As(err, &ge) {
+				err = &guestError{code: errForbidden}
+			}
 		}
 		text := h.s.text(connectors.ErrUpstreamUnreachable)
 		var ge *guestError
@@ -1000,6 +1041,34 @@ func (h *httpSession) send(line []byte) error {
 			h.s.toAgent(rpcError(m.ID, -32000, text))
 		}
 	}()
+	return nil
+}
+
+// renew opens a new session in place of one the server forgot.
+func (h *httpSession) renew() error {
+	h.renewMu.Lock()
+	defer h.renewMu.Unlock()
+	h.mu.Lock()
+	h.id = ""
+	h.mu.Unlock()
+	h.s.mu.Lock()
+	params := h.s.initParams
+	h.s.mu.Unlock()
+	if len(params) == 0 {
+		params = json.RawMessage(`{"protocolVersion":"` + LatestProtocol + `","capabilities":{},"clientInfo":{"name":"repose-mcp","version":"1"}}`)
+	}
+	id := h.s.privateID("init")
+	ok := false
+	ctx, cancel := context.WithTimeout(h.ctx, 60*time.Second)
+	defer cancel()
+	if _, err := h.post(ctx, request(id, "initialize", params), func(b []byte) {
+		if m, good := parse(b); good && m.response() && string(m.ID) == `"`+id+`"` && len(m.Result) > 0 {
+			ok = true
+		}
+	}); err != nil || !ok {
+		return errors.New("no new session")
+	}
+	_, _ = h.post(ctx, notification("notifications/initialized"), func([]byte) {})
 	return nil
 }
 
@@ -1041,4 +1110,20 @@ func (s *cshim) startRemote() (session, error) {
 	_, _ = h.post(nctx, notification("notifications/initialized"), func([]byte) {})
 	ncancel()
 	return h, nil
+}
+
+// withoutEnv is env without the named variables.
+func withoutEnv(env []string, names ...string) []string {
+	drop := map[string]bool{}
+	for _, n := range names {
+		drop[n] = true
+	}
+	out := env[:0:0]
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if !drop[k] {
+			out = append(out, kv)
+		}
+	}
+	return out
 }

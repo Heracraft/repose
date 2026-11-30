@@ -47,16 +47,74 @@ type discoveryCounter struct{ n atomic.Int64 }
 // since it started.
 func (h *Handler) DiscoveryHits() int64 { return h.discovery.n.Load() }
 
-// Serve listens on 127.0.0.1:9228 (and ::1) until ctx ends.
+// listenRetry is how often a failed bind of 9228 is tried again.
+var listenRetry = 5 * time.Second
+
+// Serve listens on 127.0.0.1:9228 and [::1]:9228 until ctx ends. A bind
+// that fails (the port held for a moment, no IPv6 loopback yet) is tried
+// again every listenRetry rather than given up until guestd restarts.
 func (h *Handler) Serve(ctx context.Context) error {
-	ln, err := net.Listen("tcp", "localhost:"+strconv.Itoa(connectors.GuestPort))
-	if err != nil {
-		ln, err = net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(connectors.GuestPort))
+	errs := make(chan error, 2)
+	for _, addr := range []string{"127.0.0.1", "::1"} {
+		go func(addr string) {
+			warned := false
+			for {
+				ln, err := net.Listen("tcp", net.JoinHostPort(addr, strconv.Itoa(connectors.GuestPort)))
+				if err == nil {
+					errs <- h.ServeListener(ctx, ln)
+					return
+				}
+				if !warned {
+					h.log.Warn("connector listener not bound; trying again", "event", "listen", "listener", "connectors", "loopback", addr)
+					warned = true
+				}
+				select {
+				case <-ctx.Done():
+					errs <- nil
+					return
+				case <-time.After(listenRetry):
+				}
+			}
+		}(addr)
+	}
+	if err := <-errs; err != nil {
+		return err
+	}
+	return <-errs
+}
+
+// fromABrowser reports whether a request comes from a web page rather
+// than a program on the machine: a Host that is not a loopback name (DNS
+// rebinding), an Origin that is not loopback, or a Sec-Fetch-Site other
+// than same-origin or none. The agents drive a browser on this loopback,
+// and a page must not spend a connector's credential (MCP's "validate
+// Origin").
+func fromABrowser(r *http.Request) bool {
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return true
+	}
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "", "same-origin", "none":
+	default:
+		return true
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		u, err := url.Parse(o)
 		if err != nil {
-			return err
+			return true
+		}
+		switch u.Hostname() {
+		case "127.0.0.1", "localhost", "::1":
+		default:
+			return true
 		}
 	}
-	return h.ServeListener(ctx, ln)
+	return false
 }
 
 // ServeListener serves the HTTP path on ln (tests pass their own).
@@ -90,6 +148,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rest = "/" + rest
 	if r.Method == http.MethodConnect || r.URL.Path == "" || !connectors.ValidName(name) {
 		http.NotFound(w, r)
+		return
+	}
+	if fromABrowser(r) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `{"error":"forbidden","message":"Requests from a web page are refused here."}`+"\n")
+		h.log.Info("connector request from a web page refused", "event", "connector_request", "outcome", "browser_refused")
 		return
 	}
 	e, ok, ended := h.lookup(name)

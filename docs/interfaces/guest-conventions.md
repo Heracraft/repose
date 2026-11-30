@@ -92,7 +92,7 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
 | `/run/repose/` | tmpfs (part of `/run`), 0755 root |
 | `/run/repose/ssh_host_ed25519_key`, `/run/repose/ssh_host_ed25519_key-cert.pub`, `/run/repose/user_ca.pub` | the reserved secrets, root 0600 / 0644, written by guestd `WriteSecrets`; a throwaway key is generated at first sshd start when none was delivered yet |
 | `/run/repose/secrets/<NAME>` | named secret values, tmpfs, 0400 dev, directory 0700 dev |
-| `/run/repose/connectors/` | the connectors' set guestd's `WriteConnectors` writes (DECISIONS I-1860), tmpfs, directory 0755 root: `mcp.json` (0644 root, `internal/connectors.GuestFile`: `version`, `mcpServers` of the shim per connector, and `connectors` NAME → `{id, kind, transport, upstream_mcp, grant, grant_expires, scope, state, cache}`); per connector `<name>/sealed` (the sealed child, 0400 root; only guestd reads it), `<name>/<file>` (a minted child or a federation token, `token`, 0400 dev) and `<name>/env.json` (the delivery's stable env, 0444 root, which the shim gives a local server). A connector of a kind with no MCP server, or one the api marks `mcp_off`, has no `mcpServers` entry and reaches no agent. `gitconfig` (0644 root) holds a credential helper per GitHub connector, `repose-mcp git-credential NAME` then `gh auth git-credential`, for the host its `git-host` file names (else github.com); the base's system git config includes it and git skips it when absent. A connector absent from the set loses its directory; the set is lost at every stop |
+| `/run/repose/connectors/` | the connectors' set guestd's `WriteConnectors` writes (DECISIONS I-1860), tmpfs, directory 0755 root: `mcp.json` (0644 root, `internal/connectors.GuestFile`: `version`, `mcpServers` of the shim per connector, and `connectors` NAME → `{id, kind, transport, upstream_mcp, grant, grant_expires, scope, state, cache}`); per connector `<name>/sealed` (the sealed child, 0400 root; only guestd reads it), `<name>/<file>` (a minted child or a federation token, `token`, 0400 dev), `<name>/env.json` (the delivery's env, 0400 dev, which the shim gives a local server; a direct kind's may hold a token minted for the grant) and, for a direct connector, `<name>/direct.json` (origin, header and format, 0644 root, read back after a guestd restart). A connector of a kind with no MCP server, or one the api marks `mcp_off`, has no `mcpServers` entry and reaches no agent. `gitconfig` (0644 root) holds a credential helper per GitHub connector, `repose-mcp git-credential NAME` then `gh auth git-credential`, for the host its `git-host` file names (else github.com); the base's system git config includes it and git skips it when absent, and while it exists guestd takes the empty `helper =` and gh's own line that `gh auth setup-git` writes out of dev's `~/.gitconfig` at each push (NixOS does the same at login, I-526), since that reset would drop the connector's helper. A connector of a kind with no MCP server still gets a `repose-mcp status` row, `no MCP server; <grant state>`. A connector absent from the set loses its directory; the set is lost at every stop |
 | `/run/repose/connectors-env.json` | the connectors' env rows, root 0600: JSON `[{name, value}]`, which the secrets refresh merges into `secrets.env` and `secrets.refresh`, a named secret of the same name winning (I-1860) |
 | `/run/repose/secrets.env` | first line `export REPOSE_ENV_GEN=<16 hex>` (changes when the set of exported secrets does, and only then), then one `export NAME='...'` line per current secret; 0400 dev (DECISIONS I-475) |
 | `/run/repose/secrets.refresh` | first line `# repose-env-gen <16 hex>`, then one POSIX sh line per name guestd exports or exported before: `case ${NAME+s$NAME} in ''\|s'earlier1'\|...) export NAME='current' ;; esac` for a current secret, `case ${NAME+s$NAME} in s'earlier1'\|...) unset NAME ;; esac` for a removed one, and last `export REPOSE_ENV_GEN=<gen>`; 0400 dev; holds up to 16 earlier values per name, a removed name's included, until the guest restarts (I-475, I-476) |
@@ -892,8 +892,10 @@ connector on a host without `connector_forward`).
 
 **The shim.** `repose-mcp connector NAME` answers `initialize`,
 `tools/list`, `ping` and the empty list methods itself: from the
-delivery's `cache` for a remote server, from `NAME.json` for a local one,
-else a minimal `initialize` and no tools. A `tools/call` without a live
+delivery's `cache` for a remote server; for a local one from `NAME.json`,
+else the list shipped for its pin (`internal/mcpshim/localcache`, made by
+`ops/dev/connector-tool-cache.py`, which a test holds to the pin), else a
+minimal `initialize` and no tools. A `tools/call` without a live
 grant answers an `isError` result with the plain text of the code
 (`no_grant`, `grant_pending`, `grant_ended`, `connector_broken`,
 `not_on_this_host`; `internal/connectors.Message`) and sends nothing. With
@@ -908,9 +910,15 @@ delivery's env and the definition's, started as soon as the grant is live
 `notifications/tools/list_changed` when its tools differ from what the
 agent has. It reads `mcp.json` every second: a grant that arrives lets the
 next call through with no restart, one that ends closes the session and
-answers the calls in flight. A server's own error about its credential
+answers the calls in flight. A local server's own error about its credential
 (a quoted guestd answer, `Unable to locate credentials`,
-`InvalidIdentityToken`, a 401) is replaced by the code's text. guestd's
+`InvalidIdentityToken`, a 401) is replaced by the code's text; a remote
+server's tool error passes as it came. A federated kind's server starts
+without the agent's `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+`AWS_SESSION_TOKEN`, `AWS_PROFILE` and the container credential
+variables, so botocore signs as the grant's role. A remote session the
+server forgot (404 to its `Mcp-Session-Id`) is opened again and the call
+sent once more. guestd's
 or the proxy's `{"error", "message"}` reads as the code's text, the
 proxy's `forbidden` (the credential works, the request is refused) as
 `The NAME connector refused this request. Your access works; this action
@@ -1517,8 +1525,12 @@ channel to it exactly as it does for a user's own port, and asks for
 `POST /t/<trigger>`; anything else on that port is 404. A payload's bytes
 are written to the run's directory below and never logged.
 
-9228 is guestd's connector listener (I-1844), on `127.0.0.1` and `::1`
-only: `/<name>/<path>` for each connector in the pushed set. A path with
+9228 is guestd's connector listener (I-1844), bound on `127.0.0.1` and
+`::1`, each retried every 5 s until it binds: `/<name>/<path>` for each
+connector in the pushed set. A request from a web page is 403 first: a
+Host that is not `127.0.0.1`, `localhost` or `::1` (DNS rebinding), an
+`Origin` that is not loopback, or a `Sec-Fetch-Site` other than
+`same-origin` or `none`; the agents drive a browser on this loopback. A path with
 `/.well-known/oauth-protected-resource`,
 `/.well-known/oauth-authorization-server` or
 `/.well-known/openid-configuration` in it, or `/register`, `/authorize` or

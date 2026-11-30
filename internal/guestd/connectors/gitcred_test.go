@@ -2,9 +2,9 @@ package connectors
 
 import (
 	"context"
-	"encoding/json"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/json"
 	"encoding/pem"
 	"os"
 	"os/exec"

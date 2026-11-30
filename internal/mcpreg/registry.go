@@ -105,6 +105,9 @@ type Registry struct {
 	// Connectors are the connectors the project may use (I-1846), from
 	// /run/repose/connectors/mcp.json.
 	Connectors map[string]connectors.GuestEntry
+	// NoMCP are connectors with no MCP server here (a kind without one, a
+	// Coolify with MCP off): no agent gets them, status still lists them.
+	NoMCP map[string]connectors.GuestEntry
 	// ProjectNames are the server names of the checkouts' .mcp.json,
 	// which win over a connector of the same name in Claude Code.
 	ProjectNames map[string]bool

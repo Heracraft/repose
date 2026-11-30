@@ -130,3 +130,37 @@ func TestConnectorWithoutMCPEntryIsNotRendered(t *testing.T) {
 		}
 	}
 }
+
+// TestNoMCPConnectorHasARow: a Coolify with MCP off (no mcpServers entry)
+// reaches no agent but shows in status with its grant.
+func TestNoMCPConnectorHasARow(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(root, "connectors.json"), `{"version":1,"mcpServers":{},"connectors":{"coolify":{"id":"c1","kind":"coolify","transport":"relay","grant":"none","state":"ok"}}}`)
+	p := Paths{Home: home, Platform: filepath.Join(root, "none.json"), SecretsDir: filepath.Join(root, "s"), SocketDir: root, Etc: root, Connectors: filepath.Join(root, "connectors.json")}
+	st, err := ReadStatus(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range st.Servers {
+		if s.Name == "coolify" && s.Connector == "coolify" && s.State == "no MCP server; no grant" && len(s.Agents) == 0 {
+			return
+		}
+	}
+	t.Fatalf("no row: %+v", st.Servers)
+}
+
+// TestAdoptionNeedsOneMatch (critic P3-7): two connectors of one MCP URL
+// adopt nothing; the laptop's server stays the laptop's.
+func TestAdoptionNeedsOneMatch(t *testing.T) {
+	r := &Registry{Connectors: map[string]connectors.GuestEntry{
+		"github":      {UpstreamMCP: "https://api.githubcopilot.com/mcp/"},
+		"github-work": {UpstreamMCP: "https://api.githubcopilot.com/mcp/"},
+		"coolify":     {UpstreamMCP: "https://dash.example.com/mcp"},
+	}}
+	if got := r.adopter(Server{"type": "http", "url": "https://api.githubcopilot.com/mcp"}); got != "" {
+		t.Fatalf("adopted by %s", got)
+	}
+	if got := r.adopter(Server{"type": "http", "url": "https://dash.example.com/mcp/"}); got != "coolify" {
+		t.Fatalf("coolify: %q", got)
+	}
+}

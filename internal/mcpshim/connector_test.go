@@ -394,3 +394,31 @@ func TestConnectorShimPlainRefusals(t *testing.T) {
 		t.Fatalf("unknown code: %s", l)
 	}
 }
+
+// TestConnectorShimLocalListsToolsBeforeAnyGrant (critic P1-1): a local
+// connector that never ran here lists the tools shipped for its pin, and a
+// call answers no_grant with the command to ask.
+func TestConnectorShimLocalListsToolsBeforeAnyGrant(t *testing.T) {
+	for _, kind := range []string{"grafana", "aws"} {
+		p := testPaths(t)
+		dir := t.TempDir()
+		connFile(t, dir, map[string]connectors.GuestEntry{kind: {ID: "x", Kind: connectors.Kind(kind), Transport: "local", Grant: "none", State: "ok"}})
+		a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), "http://127.0.0.1:1", kind)
+		a.send(initLine)
+		a.next()
+		a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+		var tl struct {
+			Result struct {
+				Tools []json.RawMessage `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(a.next()), &tl); err != nil || len(tl.Result.Tools) == 0 {
+			t.Fatalf("%s: no tools before a grant (%v)", kind, err)
+		}
+		t.Logf("%s: %d tools before any grant", kind, len(tl.Result.Tools))
+		a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"x","arguments":{}}}`)
+		if l := a.next(); !strings.Contains(l, "repose-ask --grant "+kind) {
+			t.Fatalf("%s: %s", kind, l)
+		}
+	}
+}

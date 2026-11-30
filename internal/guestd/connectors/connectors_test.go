@@ -68,9 +68,9 @@ func TestWriteConnectorsFilesAndModes(t *testing.T) {
 	for path, want := range map[string]os.FileMode{
 		filepath.Join(dir, "mcp.json"):                   0o644,
 		filepath.Join(dir, "coolify", "sealed"):          0o400,
-		filepath.Join(dir, "coolify", "env.json"):        0o444,
+		filepath.Join(dir, "coolify", "env.json"):        0o400,
 		filepath.Join(dir, "aws", "token"):               0o400,
-		filepath.Join(dir, "aws", "env.json"):            0o444,
+		filepath.Join(dir, "aws", "env.json"):            0o400,
 		filepath.Join(p.RunDir(), "connectors-env.json"): 0o600,
 	} {
 		if got := mode(t, path); got != want {

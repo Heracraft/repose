@@ -140,6 +140,13 @@ func ReadStatus(p Paths) (*Status, error) {
 		}
 		row(k)
 	}
+	// A connector with no MCP server here still has a row, so the user
+	// sees it and its grant.
+	for name, e := range reg.NoMCP {
+		r := row(key{name, FromRepose, ""})
+		r.Connector = name
+		r.State = "no MCP server; " + ConnectorState(e)
+	}
 	// A connector whose name the user's own entry holds gets a row that
 	// says so (I-1848).
 	for _, t := range taken {

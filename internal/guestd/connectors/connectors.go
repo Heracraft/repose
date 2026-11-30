@@ -44,9 +44,15 @@ var (
 )
 
 // envFile is the file under a connector's directory holding the
-// delivery's stable env, which the shim gives a local server. Not a
-// secret: env carries stable values only (I-1860).
+// delivery's env, which the shim gives a local server: stable values, but
+// a direct kind's may be a token minted for the grant's life (Cloudflare),
+// so it is 0400 dev like the token files (proposal §3.3).
 const envFile = "env.json"
+
+// directFile holds a direct connector's origin, header and format, which
+// are not secret and not in mcp.json, so a guestd restart serves the
+// connector without waiting for the next push.
+const directFile = "direct.json"
 
 // shellNames are env names a connector never sets: they run the BASH_ENV
 // loader (DECISIONS I-475) or the shell itself.
@@ -201,7 +207,7 @@ func Validate(list []*hostdv1.ConnectorDelivery) error {
 		files := map[string]bool{}
 		for _, f := range c.GetFiles() {
 			fn := f.GetName()
-			if !fileNameRe.MatchString(fn) || fn == "." || fn == ".." || fn == connectors.SealedFile || fn == envFile || strings.HasPrefix(fn, ".") {
+			if !fileNameRe.MatchString(fn) || fn == "." || fn == ".." || fn == connectors.SealedFile || fn == envFile || fn == directFile || strings.HasPrefix(fn, ".") {
 				return sysdep.Invalid("write connectors: %s has a file with a name outside [a-z0-9_.-]{1,64}", name)
 			}
 			if files[fn] {
@@ -298,6 +304,11 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 	if err != nil {
 		return err
 	}
+	// git's helpers first: a connector that shows live in mcp.json has its
+	// git path in place.
+	if err := h.writeGitConfig(list); err != nil {
+		return err
+	}
 	b, err := json.MarshalIndent(gf, "", "  ")
 	if err != nil {
 		return sysdep.Errf(sysdep.CodeInternal, "encode connectors file: %w", err)
@@ -305,9 +316,6 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 	// dev reads it (sync, the shim, repose-mcp status); it holds no secret.
 	if err := sysdep.WriteFileAtomic(filepath.Join(dir, "mcp.json"), append(b, '\n'), 0o644, 0, 0); err != nil {
 		return sysdep.Errf(sysdep.CodeInternal, "write connectors file: %w", err)
-	}
-	if err := h.writeGitConfig(list); err != nil {
-		return err
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
 	rb, _ := json.Marshal(rows)
@@ -351,13 +359,20 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 }
 
 // writeOne writes one connector's directory: the sealed child 0400 root,
-// each file 0400 dev, env.json 0444 root, and removes files that left.
+// each file and env.json 0400 dev, direct.json 0644 root, and removes files that left.
 func (h *Handler) writeOne(c *hostdv1.ConnectorDelivery) (*Entry, error) {
 	d := filepath.Join(h.Dir(), c.GetName())
 	if err := os.MkdirAll(d, 0o755); err != nil {
 		return nil, sysdep.Errf(sysdep.CodeInternal, "create connector directory: %w", err)
 	}
 	keep := map[string]bool{envFile: true}
+	if c.GetTransport() == string(connectors.TransportDirect) {
+		db, _ := json.Marshal(directSpec{Origin: c.GetDirectOrigin(), Header: c.GetDirectHeader(), Format: c.GetDirectFormat()})
+		if err := sysdep.WriteFileAtomic(filepath.Join(d, directFile), db, 0o644, 0, 0); err != nil {
+			return nil, sysdep.Errf(sysdep.CodeInternal, "write connector origin: %w", err)
+		}
+		keep[directFile] = true
+	}
 	if len(c.GetSealed()) > 0 {
 		if err := sysdep.WriteFileAtomic(filepath.Join(d, connectors.SealedFile), c.GetSealed(), 0o400, 0, 0); err != nil {
 			return nil, sysdep.Errf(sysdep.CodeInternal, "write sealed child: %w", err)
@@ -375,7 +390,7 @@ func (h *Handler) writeOne(c *hostdv1.ConnectorDelivery) (*Entry, error) {
 		env[e.GetName()] = e.GetValue()
 	}
 	eb, _ := json.Marshal(env)
-	if err := sysdep.WriteFileAtomic(filepath.Join(d, envFile), eb, 0o444, 0, 0); err != nil {
+	if err := sysdep.WriteFileAtomic(filepath.Join(d, envFile), eb, 0o400, h.uid, h.gid); err != nil {
 		return nil, sysdep.Errf(sysdep.CodeInternal, "write connector env: %w", err)
 	}
 	ents, err := os.ReadDir(d)
@@ -446,9 +461,17 @@ func (h *Handler) Restore() {
 		}
 		set[name] = e
 	}
-	// The direct fields are not in mcp.json; they come back with the next
-	// push, which every Hello reconcile sends. Until then a direct
-	// connector answers proxy_unreachable rather than guess an origin.
+	// A direct connector's origin, header and format come back from
+	// direct.json; hostd re-sends the set only at a start and on a change.
+	for name, e := range set {
+		if e.Transport != string(connectors.TransportDirect) {
+			continue
+		}
+		var ds directSpec
+		if b, err := os.ReadFile(filepath.Join(h.Dir(), name, directFile)); err == nil && json.Unmarshal(b, &ds) == nil {
+			e.DirectOrigin, e.DirectHeader, e.DirectFormat = ds.Origin, ds.Header, ds.Format
+		}
+	}
 	h.mu.Lock()
 	h.set = set
 	h.mu.Unlock()
@@ -545,4 +568,11 @@ func (h *Handler) CheckGrantAsk(connector, scope string) string {
 // with no delivery marked counts every delivery's env as the default's.
 func envDefault(c *hostdv1.ConnectorDelivery, anyDefault bool) bool {
 	return c.GetEnvDefault() || !anyDefault
+}
+
+// directSpec is direct.json.
+type directSpec struct {
+	Origin string `json:"origin"`
+	Header string `json:"header"`
+	Format string `json:"format"`
 }
