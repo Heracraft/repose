@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1192 entries.
+1195 entries.
 
 ## Scope
 
@@ -955,7 +955,7 @@ pointer, not a summary.
 - **I-1078** `ops/check.sh` refuses a documented `repose-admin` command that does not exist — 2026-11-10; L31116
 - **I-1063** Egress is what a guest sends the internet, counted by nft, not by its tap — 2026-11-10; amended by I-1120; L31161
 - **I-1065** A folder that is not a git repository is offered one — 2026-11-10; L31241
-- **I-1067** Each attach is its own tmux session, grouped with the project's — 2026-11-10; L31302
+- **I-1067** Each attach is its own tmux session, grouped with the project's — 2026-11-10; amended by I-1794; L31302
 - **I-1110** Webhooks: a project's named routes on one public hostname, routed by path, owned by the api — 2026-11-11; partly amended by I-1260; partly amended by I-1360; L31348
 - **I-1112** The edge's :443 serves the webhook hostname with an autocert certificate from TLS-ALPN-01, beside the preview stub — 2026-11-11; L31434
 - **I-1114** A delivery wakes a frozen machine, gets 503 from a stopped one, and 410 from a URL that is gone — 2026-11-11; L31498
@@ -1096,7 +1096,7 @@ pointer, not a summary.
 - **I-1450** Modal `<dialog>` refusals render inside the dialog rather than moving `Toaster` into the top layer (web-hosts-ux, 2026-11-21) — L38956
 - **I-1456** Three-tier CI with pure-bash path filtering, sharded Nix evaluation, `-p 2` Go test concurrency, and `ci-heavy.yml` for packaging and Lighthouse accessibility (ci-tiering, 2026-11-22) — L38962
 - **I-1454** `basebump.Sweep` touches only running projects, stopped unheld projects update on next `start`, `ops.Engine` paces per-host `Build` commands and reuses built closures across `KindBuild` and `KindStart`, and `failWithLines` attaches `op.Error` before `OnOpFinished` (fix-basebump-queue, 2026-11-22) — amended by I-1464; L38978
-- **I-1466** The erofs guest: Ubuntu 24.04 from `images/guest/Dockerfile`, flattened to `rootfs.erofs`, booted through a BusyBox initramfs that composes it with the project's ext4 volume, with `nix/guest/base` ported as files (nonix-guest-image, 2026-11-22) — amended by I-1554; amended by I-1556; L38989
+- **I-1466** The erofs guest: Ubuntu 24.04 from `images/guest/Dockerfile`, flattened to `rootfs.erofs`, booted through a BusyBox initramfs that composes it with the project's ext4 volume, with `nix/guest/base` ported as files (nonix-guest-image, 2026-11-22) — amended by I-1554; amended by I-1556; amended by I-1756; amended by I-1792; L38989
 - **I-1468** The guest base is published as one GitHub release `guest-<version>` per version, never marked latest, with each architecture's files named `<arch>-<file>` (nonix-guest-image, 2026-11-22) — partly amended by I-1506; L38999
 - **I-1470** `images/guest/versions.json` is the agents' list; `scripts/bump-agents.sh` writes it and copies it byte for byte to `nix/overlay/agents/versions.json`, and it pins `playwright-mcp` (nonix-guest-image, 2026-11-22) — L39005
 - **I-1472** The erofs guest's machine guide is `images/guest/agent-guide.md`; `nix/guest/base/agent-guide.md` stays the NixOS guest's (nonix-guest-image, 2026-11-22) — L39010
@@ -1224,3 +1224,6 @@ pointer, not a summary.
 - **I-1744** A permission prompt notifies nobody; it stays where questions are seen (owner, 2026-11-28; sw-notify, 2026-11-29) — L39977
 - **I-1742** How I-1738 and I-1740 are built: the lock question's edges, the offer as a [y/N] question, `waiting_for_host.hosted_allowed` and `detail.host_count`, and the offline host's one action (sw-mac, 2026-11-29) — L39991
 - **I-1746** A host is listed with what it has and what it is now, and a removed host's name taken again starts clean (sw-hostls, board sweep, 2026-11-29) — L40000
+- **I-1756** The erofs guest's `/etc/tmux.conf` loads clean, and the image build refuses a line its tmux does not take (ENG-207, 2026-11-29) — L40009
+- **I-1792** The Ubuntu (erofs) base ships tmux 3.7c, built from its release tarball pinned by sha256, and the build refuses a tmux before 3.5 (ENG-301, 2026-11-29) — L40018
+- **I-1794** On a guest whose tmux is before 3.5, the CLI attaches to the project's session itself, not through a grouped session destroyed on detach (ENG-301, 2026-11-29) — L40027

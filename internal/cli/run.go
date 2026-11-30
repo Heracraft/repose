@@ -1280,18 +1280,28 @@ if [ -z "$repose_w" ]; then repose_w=%[2]s; tmux new-window -d -t %[1]s -n "$rep
 // the project's session to the window it shows, so the next attach opens
 // the window last used, as one session did. A session that is missing is
 // attached to as before, so tmux's own refusal says so.
+//
+// A tmux before 3.5 (Ubuntu's 3.4, on an erofs base before 2026-11-30)
+// crashes when a grouped session is destroyed on detach, and takes every
+// window, agents included, with it (DECISIONS I-1166, I-1794). There the
+// terminal attaches to the project's session itself, as before I-1067:
+// one guest-side `tmux -V` in the same ssh decides, so no detach of an
+// attach the CLI makes can crash that server.
 func tmuxAttachSession(slug, window, msg string) string {
-	sel := ""
+	sel, oldSel := "", ""
 	if window != "" {
 		sel = ` \; select-window -t "=$repose_s:"` + window
+		oldSel = ` \; select-window -t ` + shQuote("="+slug+":") + window
 	}
 	if msg != "" {
 		sel += ` \; display-message -d 10000 ` + msg
+		oldSel += ` \; display-message -d 10000 ` + msg
 	}
 	return fmt.Sprintf(`tmux has-session -t %[1]s 2>/dev/null || exec tmux attach -t %[1]s
+case $(tmux -V) in "tmux "[0-2].*|"tmux 3."[0-4]|"tmux 3."[0-4][a-z]) exec tmux attach -t %[1]s -c "$repose_co"%[5]s ;; esac
 repose_s=%[2]s~$$
 exec tmux new-session -t %[1]s -s "$repose_s" -c "$repose_co" \; set-option destroy-unattached on \; set-hook session-window-changed %[3]s%[4]s`,
-		shQuote("="+slug), shQuote(slug), shQuote(`run-shell -b "tmux select-window -t '=`+slug+`:#{window_id}'"`), sel)
+		shQuote("="+slug), shQuote(slug), shQuote(`run-shell -b "tmux select-window -t '=`+slug+`:#{window_id}'"`), sel, oldSel)
 }
 
 // tmuxWindowSuffix is a window target's part after the colon, quoted for

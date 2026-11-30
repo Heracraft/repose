@@ -37,11 +37,13 @@ import (
 // is why they failed on about half of CI's runs (42985983675, main
 // a9056ba7) and never here (DECISIONS I-1166).
 //
-// A guest runs nixpkgs' tmux, 3.7c, so this is a limit of the machine
-// the test runs on and not of what repose ships; ubuntu-24.04, the CI
-// runner, is the one that has 3.4. ci.yml therefore builds tmux and
-// this says so rather than skipping, which in the one place the test
-// has to run would read as a pass (I-1036).
+// Both guests ship 3.7c now (nixpkgs on the nix guest, a pinned build
+// on the Ubuntu base, I-1792), but Ubuntu bases before 2026-11-30
+// shipped 3.4 and crashed this way on every machine, so the attach
+// itself checks the guest's tmux (tmuxAttachSession, I-1794). On the
+// machine the tests run on, ubuntu-24.04 (the CI runner) has 3.4:
+// ci.yml builds tmux and this says so rather than skipping, which in
+// the one place the test has to run would read as a pass (I-1036).
 func requireAttachTmux(t *testing.T) {
 	t.Helper()
 	out, err := exec.Command("tmux", "-V").Output()

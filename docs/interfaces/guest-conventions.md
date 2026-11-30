@@ -292,6 +292,9 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   symlink is left alone). A pane that settles on Codex's trust dialog
   gets no prompt, and the message names the agent. For `gemini`, `run`
   waits for a pane whose `pane_current_command` is `node`.
+- Both guests run tmux 3.7c: nixpkgs' on the nix guest, a pinned build on
+  the erofs guest (DECISIONS I-1792). An attach to a guest whose tmux is
+  before 3.5 attaches to the project's session itself (I-1794).
 - `/etc/tmux.conf`: `set -g set-clipboard on`, `set -g mouse off` (DECISIONS I-364;
   `~/.tmux.conf` may turn it on), `set -g
   history-limit 50000`, `set -g default-terminal tmux-256color`, `set -as
