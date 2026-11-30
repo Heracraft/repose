@@ -62,7 +62,7 @@ func firstRunStubs(t *testing.T, answers ...string) (asked *[]string, opened *[]
 // plan table. The tests that use it set the fake's host limit to 0.
 const firstRunQuestionToday = "Where should todo-app run?\n" +
 	"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
-	"  2. Your own hardware: $10/month after a 7-day trial\n" +
+	"  2. Your own hardware: $10/month\n" +
 	"     on a Linux box or Mac mini you leave on\n"
 
 // The second choice's step, today.
