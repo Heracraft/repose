@@ -74,7 +74,9 @@ func answer(w http.ResponseWriter, code, name, host string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(connectors.HTTPStatus(code))
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": code, "message": connectors.Message(code, name, host)})
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]string{"error": code, "message": connectors.Message(code, name, host)})
 }
 
 // ServeHTTP is /<name>/<path>.

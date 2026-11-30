@@ -79,6 +79,10 @@ const (
 	StateCancelled = "cancelled"
 	StateExpired   = "expired"
 	StateNoChannel = "no_channel"
+	// StateNoConnector closes a grant question whose connector the api
+	// does not know or the project may not use (DECISIONS I-1852);
+	// repose-ask --grant exits 8.
+	StateNoConnector = "no_connector"
 )
 
 // StatusExtended is the one AnswerQuestion status that closes nothing
@@ -446,7 +450,7 @@ func (s *Store) Wait(ctx context.Context, id string) (Question, error) {
 // question already closed is a no-op, so the api may resend.
 func (s *Store) Answer(id, status, answer string) error {
 	switch status {
-	case StateAnswered, StateCancelled, StateExpired, StateNoChannel:
+	case StateAnswered, StateCancelled, StateExpired, StateNoChannel, StateNoConnector:
 	default:
 		return fmt.Errorf("%w: unknown status %q", ErrInvalid, status)
 	}

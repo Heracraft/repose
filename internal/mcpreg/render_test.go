@@ -23,6 +23,7 @@ func testPaths(t *testing.T, caseDir, home string) Paths {
 		SecretsDir: filepath.Join(caseDir, "in", "secrets"),
 		SocketDir:  filepath.Join(caseDir, "in", "sockets"),
 		Etc:        filepath.Join(caseDir, "in", "root"),
+		Connectors: filepath.Join(caseDir, "in", "connectors.json"),
 	}
 	return p
 }

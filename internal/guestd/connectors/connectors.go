@@ -254,6 +254,10 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 	next := map[string]*Entry{}
 	var rows []EnvRow
 	envTaken := map[string]bool{}
+	anyDefault := false
+	for _, c := range list {
+		anyDefault = anyDefault || c.GetEnvDefault()
+	}
 	for _, c := range list {
 		e, err := h.writeOne(c)
 		if err != nil {
@@ -273,11 +277,10 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 			}
 		}
 		gf.Connectors[e.Name] = ge
-		// Every live federated delivery carries env for its own shim; only
-		// the env default's joins the file BASH_ENV loads. Until the api
-		// sends env_default (cn-api, field 17) a delivery's env is the
-		// default's, and a name a first connector set keeps its value.
-		if envDefault(c) {
+		// Every live delivery carries env for its own shim; only the env
+		// default's joins the file BASH_ENV loads, and of two that set one
+		// name the first keeps it.
+		if envDefault(c, anyDefault) {
 			for _, v := range c.GetEnv() {
 				if !envTaken[v.GetName()] {
 					envTaken[v.GetName()] = true
@@ -528,10 +531,10 @@ func (h *Handler) CheckGrantAsk(connector, scope string) string {
 	return ""
 }
 
-// envDefault reports whether c's env joins the file BASH_ENV loads.
-// ConnectorDelivery.env_default (field 17) is on its way from cn-api;
-// until it lands every delivery's env counts as the default's.
-func envDefault(c *hostdv1.ConnectorDelivery) bool {
-	_ = c
-	return true
+// envDefault reports whether c's env joins the file BASH_ENV loads: the
+// kind's env default's (ConnectorDelivery.env_default). An api from before
+// that field sends env for the default alone and marks none, so a set
+// with no delivery marked counts every delivery's env as the default's.
+func envDefault(c *hostdv1.ConnectorDelivery, anyDefault bool) bool {
+	return c.GetEnvDefault() || !anyDefault
 }

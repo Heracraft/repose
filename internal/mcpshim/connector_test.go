@@ -1,0 +1,350 @@
+package mcpshim
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/heracraft/repose/internal/connectors"
+	"github.com/heracraft/repose/internal/mcpreg"
+)
+
+// The fake local server: this test binary, run with REPOSE_FAKE_MCP=1,
+// speaks MCP on stdio with one tool, "search". A call with
+// {"fail": true} answers botocore's credential error as an isError.
+func init() {
+	if os.Getenv("REPOSE_FAKE_MCP") != "1" {
+		return
+	}
+	in := bufio.NewScanner(os.Stdin)
+	for in.Scan() {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(in.Bytes(), &m) != nil || len(m.ID) == 0 {
+			continue
+		}
+		var res any
+		switch m.Method {
+		case "initialize":
+			res = map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "fake-local", "version": "1"}}
+		case "tools/list":
+			res = map[string]any{"tools": []any{map[string]any{"name": "search", "inputSchema": map[string]any{"type": "object"}}}}
+		case "tools/call":
+			if m.Params.Arguments["fail"] == true {
+				res = map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "botocore.exceptions.NoCredentialsError: Unable to locate credentials"}}}
+			} else if m.Params.Arguments["tool_error"] == true {
+				res = map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "dashboard Fleet not found"}}}
+			} else {
+				res = map[string]any{"content": []any{map[string]any{"type": "text", "text": "found Fleet; GRAFANA_URL=" + os.Getenv("GRAFANA_URL") + " ROLE=" + os.Getenv("AWS_ROLE_ARN")}}}
+			}
+		default:
+			res = map[string]any{}
+		}
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": res})
+		fmt.Println(string(b))
+	}
+	os.Exit(0)
+}
+
+// connAgent is an agent's end of the shim's stdio.
+type connAgent struct {
+	t     *testing.T
+	in    *io.PipeWriter
+	lines chan string
+	done  chan int
+}
+
+func startConnShim(t *testing.T, p mcpreg.Paths, file, base, name string) *connAgent {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	a := &connAgent{t: t, in: inW, lines: make(chan string, 64), done: make(chan int, 1)}
+	go func() {
+		a.done <- serveConnector(p, file, base, name, inR, outW, io.Discard)
+		_ = outW.Close()
+	}()
+	go func() {
+		sc := bufio.NewScanner(outR)
+		sc.Buffer(make([]byte, 1<<20), 1<<20)
+		for sc.Scan() {
+			a.lines <- sc.Text()
+		}
+		close(a.lines)
+	}()
+	t.Cleanup(func() { _ = inW.Close(); <-a.done })
+	return a
+}
+
+func (a *connAgent) send(s string) {
+	a.t.Helper()
+	a.t.Logf(">> %s", s)
+	if _, err := io.WriteString(a.in, s+"\n"); err != nil {
+		a.t.Fatal(err)
+	}
+}
+
+// next is the next line from the shim, within 5 s.
+func (a *connAgent) next() string {
+	a.t.Helper()
+	select {
+	case l := <-a.lines:
+		a.t.Logf("<< %s", trunc(l))
+		return l
+	case <-time.After(10 * time.Second):
+		a.t.Fatal("the shim said nothing for 10 s")
+	}
+	return ""
+}
+
+func trunc(s string) string {
+	if len(s) > 300 {
+		return s[:300] + "..."
+	}
+	return s
+}
+
+func connFile(t *testing.T, dir string, entries map[string]connectors.GuestEntry) {
+	t.Helper()
+	gf := connectors.GuestFile{Version: 1, MCPServers: map[string]map[string]any{}, Connectors: entries}
+	for n := range entries {
+		gf.MCPServers[n] = connectors.ShimServer(n)
+	}
+	b, _ := json.Marshal(gf)
+	tmp := filepath.Join(dir, ".mcp.json.tmp")
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, "mcp.json")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fastConn(t *testing.T) {
+	old := connPoll.get()
+	connPoll.set(20 * time.Millisecond)
+	t.Cleanup(func() { connPoll.set(old) })
+}
+
+const initLine = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"2"}}}`
+
+// TestConnectorShimRemote (F2): with no grant, initialize and tools/list
+// answer from the delivery's cache and tools/call answers no_grant with
+// nothing sent; a grant arriving mid-session lets the next call through to
+// guestd's /NAME/mcp with no restart; guestd's own refusal reads as its
+// text; a grant that ends answers grant_ended.
+func TestConnectorShimRemote(t *testing.T) {
+	fastConn(t)
+	p := testPaths(t)
+	dir := t.TempDir()
+	var hits atomic.Int64
+	var mu sync.Mutex
+	broken := false
+	guestd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path != "/coolify/mcp" {
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		b := broken
+		mu.Unlock()
+		if b {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(502)
+			_, _ = io.WriteString(w, `{"error":"connector_broken","message":"`+connectors.Message("connector_broken", "coolify", "")+`"}`)
+			return
+		}
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		if len(m.ID) == 0 {
+			w.WriteHeader(202)
+			return
+		}
+		w.Header().Set("Mcp-Session-Id", "sess-1")
+		var res string
+		switch m.Method {
+		case "initialize":
+			res = `{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"coolify","version":"4"}}`
+		case "tools/call":
+			if r.Header.Get("Mcp-Session-Id") != "sess-1" {
+				w.WriteHeader(400)
+				return
+			}
+			// A streamed answer, as Streamable HTTP allows.
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"deployed\"}]}}\n\n", m.ID)
+			return
+		default:
+			res = `{}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, m.ID, res)
+	}))
+	t.Cleanup(guestd.Close)
+	cache := &connectors.MCPCache{ProtocolVersion: "2025-06-18", Initialize: json.RawMessage(`{"capabilities":{"tools":{}},"serverInfo":{"name":"coolify","version":"4"}}`),
+		Tools: []json.RawMessage{tool("deploy"), tool("list_applications")}}
+	entry := connectors.GuestEntry{ID: "c1", Kind: "coolify", Transport: "relay", UpstreamMCP: "https://dash.example.com/mcp", Grant: "none", State: "ok", Cache: cache}
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": entry})
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), guestd.URL, "coolify")
+
+	a.send(initLine)
+	if l := a.next(); !strings.Contains(l, `"name":"coolify"`) || !strings.Contains(l, `"listChanged":true`) {
+		t.Fatalf("initialize: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if l := a.next(); !strings.Contains(l, `"deploy"`) || !strings.Contains(l, `"list_applications"`) {
+		t.Fatalf("tools/list: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	l := a.next()
+	if !strings.Contains(l, `"isError":true`) || !strings.Contains(l, `repose-ask --grant coolify`) {
+		t.Fatalf("no grant: %s", l)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("guestd saw %d requests before a grant", hits.Load())
+	}
+
+	// The grant arrives while the agent runs.
+	entry.Grant, entry.GrantExpires = "live", time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": entry})
+	time.Sleep(100 * time.Millisecond)
+	a.send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, `"deployed"`) || !strings.Contains(l, `"id":4`) {
+		t.Fatalf("with a grant: %s", l)
+	}
+
+	// guestd refuses (the proxy saw the provider's 401): its text.
+	mu.Lock()
+	broken = true
+	mu.Unlock()
+	a.send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, `"isError":true`) || !strings.Contains(l, "stopped working") || strings.Contains(l, "WWW-Authenticate") {
+		t.Fatalf("broken: %s", l)
+	}
+
+	// The grant ends.
+	entry.Grant, entry.GrantExpires = "none", ""
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": entry})
+	time.Sleep(100 * time.Millisecond)
+	a.send(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, "ended. Ask again") {
+		t.Fatalf("after the grant: %s", l)
+	}
+}
+
+// TestConnectorShimLocal (F2, F12): a local connector's server starts when
+// its grant arrives, its tools reach the agent with
+// notifications/tools/list_changed and are cached, the delivery's env and
+// the definition's reach it, and its credential error reads as the §8.3
+// text while a tool's own error passes.
+func TestConnectorShimLocal(t *testing.T) {
+	fastConn(t)
+	p := testPaths(t)
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REPOSE_FAKE_MCP", "1")
+	old := localFor
+	localFor = func(k connectors.Kind) *connectors.Local {
+		return &connectors.Local{Command: exe, Args: []string{"-test.run=^$"},
+			Env: []connectors.EnvVar{{Name: "GRAFANA_URL", Value: "http://127.0.0.1:9228/{name}"}}}
+	}
+	t.Cleanup(func() { localFor = old })
+	entry := connectors.GuestEntry{ID: "g1", Kind: "grafana", Transport: "local", Grant: "none", State: "ok"}
+	connFile(t, dir, map[string]connectors.GuestEntry{"grafana": entry})
+	if err := os.MkdirAll(filepath.Join(dir, "grafana"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "grafana", "env.json"), []byte(`{"AWS_ROLE_ARN":"arn:x"}`), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), "http://127.0.0.1:1", "grafana")
+	a.send(initLine)
+	if l := a.next(); !strings.Contains(l, `"protocolVersion":"2025-06-18"`) {
+		t.Fatalf("initialize before any run: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if l := a.next(); !strings.Contains(l, `"tools":[]`) {
+		t.Fatalf("tools/list before any run: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, "no grant for the grafana connector") {
+		t.Fatalf("no grant: %s", l)
+	}
+
+	entry.Grant = "live"
+	connFile(t, dir, map[string]connectors.GuestEntry{"grafana": entry})
+	if l := a.next(); !strings.Contains(l, "notifications/tools/list_changed") {
+		t.Fatalf("after the grant: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","id":4,"method":"tools/list"}`)
+	if l := a.next(); !strings.Contains(l, `"search"`) {
+		t.Fatalf("live tools/list: %s", l)
+	}
+	if f, ok, err := mcpreg.LoadForwardFile(p.ConnectorCacheFile("grafana")); !ok || err != nil || len(f.Tools) != 1 {
+		t.Fatalf("cache file: %v %v %v", f, ok, err)
+	}
+	a.send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, "GRAFANA_URL=http://127.0.0.1:9228/grafana") || !strings.Contains(l, "ROLE=arn:x") {
+		t.Fatalf("call: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"search","arguments":{"fail":true}}}`)
+	if l := a.next(); strings.Contains(l, "botocore") || !strings.Contains(l, "stopped working") {
+		t.Fatalf("credential error passed: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search","arguments":{"tool_error":true}}}`)
+	if l := a.next(); !strings.Contains(l, "dashboard Fleet not found") {
+		t.Fatalf("a tool's own error was replaced: %s", l)
+	}
+
+	// The grant ends: the server stops and calls answer grant_ended.
+	entry.Grant = "none"
+	connFile(t, dir, map[string]connectors.GuestEntry{"grafana": entry})
+	time.Sleep(150 * time.Millisecond)
+	a.send(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"search","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, "ended. Ask again") {
+		t.Fatalf("after the grant: %s", l)
+	}
+	// The next run's cache: tools/list answers the cached tool.
+	a.send(`{"jsonrpc":"2.0","id":9,"method":"tools/list"}`)
+	if l := a.next(); !strings.Contains(l, `"search"`) {
+		t.Fatalf("cached tools/list: %s", l)
+	}
+}
+
+// TestConnectorShimNotOnThisHost: a relayed connector on a host without
+// the forward answers that text.
+func TestConnectorShimNotOnThisHost(t *testing.T) {
+	p := testPaths(t)
+	dir := t.TempDir()
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": {ID: "c1", Kind: "coolify", Transport: "relay", Grant: "none", State: "not_on_this_host"}})
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), "http://127.0.0.1:1", "coolify")
+	a.send(initLine)
+	a.next()
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, "does not work on machines on this host yet") {
+		t.Fatalf("%s", l)
+	}
+}

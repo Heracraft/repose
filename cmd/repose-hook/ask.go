@@ -617,6 +617,9 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 			}
 			_, _ = fmt.Fprintln(stderr, "repose-ask: no answer before the timeout")
 			return ExitTimeout
+		case questions.StateNoConnector:
+			_, _ = fmt.Fprintf(stderr, "repose-ask: this project has no connector named %s\n", o.grant)
+			return ExitNoConnector
 		case "no_channel":
 			_, _ = fmt.Fprintln(stderr, "repose-ask: no notification channel is on; the owner can turn one on with `repose notify set`")
 			return ExitNoChannel
@@ -744,7 +747,7 @@ func opened(code int, body []byte, o subOpts, c *http.Client) (hooks.AskState, *
 				msg: fmt.Sprintf("this machine's host cannot carry a grant question yet; ask the owner to grant %s on the dashboard", o.grant)}
 		case code == http.StatusNotFound && strings.Contains(string(body), "no_such_connector"):
 			return hooks.AskState{}, &outcome{code: ExitNoConnector,
-				msg: fmt.Sprintf("this project has no connector named %s; repose mcp ls on the laptop lists them", o.grant)}
+				msg: fmt.Sprintf("this project has no connector named %s", o.grant)}
 		case code == http.StatusNotFound && strings.Contains(string(body), "invalid_scope"):
 			return hooks.AskState{}, &outcome{code: ExitUsage,
 				msg: fmt.Sprintf("the %s connector has no scope %s", o.grant, o.scope)}

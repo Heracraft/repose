@@ -160,7 +160,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return ConnectorsAddCmd(cmd.Context(), e, args[0], name, addURL, addInputs)
+			return ConnectorsAddCmd(cmd.Context(), e, args[0], name, addURL, addInputs, readConnectorToken(e))
 		},
 	}
 	add.Flags().StringVar(&addURL, "url", "", "the provider's address (`URL`), https")
@@ -283,7 +283,7 @@ func connectorErr(err error, name string) error {
 		return err
 	}
 	switch {
-	case apiErr.Status == 404 && apiErr.Code != "not_found" && apiErr.Code != connectors.APIErrNotAllowed:
+	case apiErr.Status == 404 && (strings.Contains(apiErr.Message, "route not found") || apiErr.Code != "not_found" && apiErr.Code != connectors.APIErrNotAllowed):
 		return exitf(ExitGeneric, "This repose api does not have connectors yet.")
 	case apiErr.Code == connectors.APIErrNotEnabled:
 		return exitf(ExitGeneric, "Connectors are not on for your account yet.")
@@ -322,8 +322,23 @@ func ConnectorsListCmd(ctx context.Context, e *Env) error {
 	return tw.Flush()
 }
 
+// readConnectorToken asks for a token at a terminal, without echo, or
+// reads it from a pipe; it is never an argument.
+func readConnectorToken(e *Env) func(def *connectors.Definition) ([]byte, error) {
+	return func(def *connectors.Definition) ([]byte, error) {
+		if !term.IsTerminal(int(os.Stdin.Fd())) {
+			return readPipedSecret(os.Stdin, "the token")
+		}
+		if def.Warning != "" {
+			_, _ = fmt.Fprintln(e.ErrOut, def.Warning)
+		}
+		_, _ = fmt.Fprintf(e.ErrOut, "%s token: ", def.Title)
+		return readHiddenLine()
+	}
+}
+
 // ConnectorsAddCmd implements `repose connectors add KIND [NAME]`.
-func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, inputFlags []string) error {
+func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, inputFlags []string, readToken func(*connectors.Definition) ([]byte, error)) error {
 	def := connectors.Lookup(connectors.Kind(kind))
 	if def == nil {
 		return cobraUsageError{fmt.Errorf("KIND is one of %s, got %q", strings.Join(kindNames(), ", "), kind)}
@@ -354,16 +369,7 @@ func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, in
 	}
 	in := connectInput{Kind: kind, Name: name, Inputs: norm}
 	if def.HasParent {
-		var tok []byte
-		if !term.IsTerminal(int(os.Stdin.Fd())) {
-			tok, err = readPipedSecret(os.Stdin, "the token")
-		} else {
-			if def.Warning != "" {
-				_, _ = fmt.Fprintln(e.ErrOut, def.Warning)
-			}
-			_, _ = fmt.Fprintf(e.ErrOut, "%s token: ", def.Title)
-			tok, err = readHiddenLine()
-		}
+		tok, err := readToken(def)
 		if err != nil {
 			return err
 		}

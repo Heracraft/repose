@@ -238,6 +238,9 @@ func ReadStatus(p Paths) (*Status, error) {
 				if _, meant := wants[agent].User[k.name]; reason == "" && meant {
 					reason = heldReason(p, rendered.Agents[agent], agent, k.name)
 				}
+				if strings.HasPrefix(reason, YoursWinsPrefix) && (r.Connector == "" || k.from != FromRepose) {
+					reason = "" // a connector's skip, not this row's
+				}
 				if r.Connector != "" && k.from == FromRepose {
 					if strings.HasPrefix(r.State, YoursWinsPrefix) {
 						continue // said once for every agent

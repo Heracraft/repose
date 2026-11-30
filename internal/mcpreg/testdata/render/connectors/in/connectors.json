@@ -1,0 +1,7 @@
+{"version":1,
+ "mcpServers":{"coolify":{"type":"stdio","command":"repose-mcp","args":["connector","coolify"]},"grafana":{"type":"stdio","command":"repose-mcp","args":["connector","grafana"]},"aws":{"type":"stdio","command":"repose-mcp","args":["connector","aws"]},"coolify-read":{"type":"stdio","command":"repose-mcp","args":["connector","coolify-read"]}},
+ "connectors":{
+  "coolify":{"id":"c1","kind":"coolify","transport":"relay","upstream_mcp":"https://dash.example.com/mcp","grant":"live","grant_expires":"2026-11-30T18:00:00Z","scope":"token","state":"ok"},
+  "coolify-read":{"id":"c4","kind":"coolify","transport":"relay","upstream_mcp":"https://read.example.com/mcp","grant":"none","state":"ok"},
+  "grafana":{"id":"c2","kind":"grafana","transport":"local","grant":"none","state":"ok"},
+  "aws":{"id":"c3","kind":"aws","transport":"local","grant":"none","state":"ok"}}}

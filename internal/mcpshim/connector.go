@@ -130,7 +130,12 @@ func (s *cshim) local() *connectors.Local {
 	if s.entry.Transport != connectors.TransportLocal {
 		return nil
 	}
-	if d := connectors.Lookup(s.entry.Kind); d != nil {
+	return localFor(s.entry.Kind)
+}
+
+// localFor is a kind's pinned local server; tests replace it.
+var localFor = func(k connectors.Kind) *connectors.Local {
+	if d := connectors.Lookup(k); d != nil {
 		return d.Local
 	}
 	return nil
