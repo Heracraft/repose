@@ -178,6 +178,8 @@ func (f *Fake) registerConnectors() {
 	f.handle("GET /v1/projects/{id}/connector-grants", f.listProjectGrants)
 	f.handle("POST /v1/projects/{id}/connector-grants", f.createProjectGrant)
 	f.handle("DELETE /v1/projects/{id}/connector-grants/{grant_id}", f.deleteProjectGrant)
+	f.handle("GET /v1/connectors/github/install-url", f.githubInstallURL)
+	f.handle("POST /v1/connectors/github/setup", f.githubSetup)
 }
 
 type fakeKind struct {
@@ -298,6 +300,9 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 	if d == nil {
 		return invalid("Repose cannot connect %s yet.", body.Kind)
 	}
+	if d.SetupOnly {
+		return invalid("Connect %s from its page under Settings, Connectors.", d.Title)
+	}
 	if body.Name == "" {
 		body.Name = body.Kind
 	}
@@ -383,6 +388,9 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 			return errf("connector_check_failed", "%s refused the token. Check that it is valid and has the permissions the steps name.", d.Title).withDetail(map[string]any{"reason": "upstream_auth_failed", "status": 401})
 		}
 	}
+	if body.Inputs != nil && d.SetupOnly {
+		return invalid("%s sets this connector's details itself. Install the app again to change them.", d.Title)
+	}
 	if body.Inputs != nil {
 		merged := map[string]string{}
 		for k, v := range c.Inputs {
@@ -395,8 +403,13 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 		if err != nil {
 			return invalid("%s", err.Error())
 		}
+		for _, k := range d.ParentInputs {
+			if in[k] != c.Inputs[k] && body.Token == nil {
+				return invalid("Paste the token again with the new details.")
+			}
+		}
 		if d.Method == cn.MethodFederate && !f.cstate().checkOK[c.ID] {
-			return errf("connector_check_failed", "AWS refused the viewer role. Check that its trust policy names https://id.repose.run and this connector's viewer scope.").withDetail(map[string]any{"scope": "viewer"})
+			return errf("connector_check_failed", "%s", federatedRefusal(d.Kind)).withDetail(map[string]any{"scope": "viewer"})
 		}
 		c.Inputs, c.Scopes, c.UpstreamMCP = in, scopesFor(d, c.ID, in), d.UpstreamMCP(in)
 	}
@@ -467,7 +480,7 @@ func (f *Fake) checkConnector(w http.ResponseWriter, r *http.Request) *apiError 
 		if c.StatusReason != "setup" {
 			c.Status, c.StatusReason = cn.StatusBroken, "check_failed"
 		}
-		return errf("connector_check_failed", "AWS refused the viewer role. Check that its trust policy names https://id.repose.run and this connector's viewer scope.").withDetail(map[string]any{"scope": "viewer"})
+		return errf("connector_check_failed", "%s", federatedRefusal(d.Kind)).withDetail(map[string]any{"scope": "viewer"})
 	}
 	if c.Status == cn.StatusBroken && c.StatusReason == "auth_failed" && d.HasParent {
 		return errf("connector_check_failed", "%s refused the token. Check that it is valid and has the permissions the steps name.", d.Title).withDetail(map[string]any{"reason": "upstream_auth_failed", "status": 401})
@@ -599,6 +612,10 @@ func (f *Fake) getConnectorSetup(w http.ResponseWriter, r *http.Request) *apiErr
 		return invalid("Only a federated connector has a setup to make at the provider.")
 	}
 	aud := c.Inputs["audience"]
+	if d.Kind != cn.KindAWS {
+		writeJSON(w, http.StatusOK, federatedSetup(c, d))
+		return nil
+	}
 	scopes, tpl := cn.AWSSetup("https://id.repose.run", aud, c.ID, c.Name)
 	region := c.Inputs["region"]
 	if region == "" {

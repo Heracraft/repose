@@ -1,6 +1,7 @@
 package connectors
 
 import (
+	"encoding/json"
 	"regexp"
 	"strings"
 )
@@ -48,7 +49,7 @@ func init() {
 		},
 		Steps: []string{
 			"For each scope, make an app registration or a user-assigned managed identity and give it the role assignments that scope means.",
-			"Paste the tenant id and each identity's client id here, then add the federated credential this connector's page shows to each identity.",
+			"Paste your tenant id here.",
 		},
 	})
 }
@@ -77,4 +78,54 @@ func digits(label string) func(string) (string, error) {
 		}
 		return v, nil
 	}
+}
+
+// ScopeFacts are one federated scope's setup facts beyond its `sub`: for
+// Azure the identity whose federated credential names it and that
+// credential as az takes it, for GCP the principal its roles go to.
+type ScopeFacts struct {
+	ClientID   string
+	Credential string
+	Principal  string
+}
+
+// AzureConsoleURL is where app registrations are listed.
+const AzureConsoleURL = "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
+
+// AzureSetup is each scope's federated credential (one per scope, on that
+// scope's identity, naming that scope's `sub`; DECISIONS I-1854) and the
+// az commands that add them. The api and the fake api both serve it.
+func AzureSetup(issuer, connectorID, name string, inputs map[string]string) (map[string]ScopeFacts, string) {
+	def := Lookup(KindAzure)
+	aud := inputs["audience"]
+	if aud == "" {
+		aud = AzureAudience
+	}
+	short := strings.ReplaceAll(connectorID, "-", "")
+	if len(short) > 8 {
+		short = short[len(short)-8:]
+	}
+	out := map[string]ScopeFacts{}
+	var b strings.Builder
+	b.WriteString("# One federated credential per scope, on that scope's app registration.\n")
+	b.WriteString("# For a user-assigned managed identity instead, use\n")
+	b.WriteString("# az identity federated-credential create --identity-name <name> --resource-group <group>\n")
+	b.WriteString("# with --name, --issuer, --subject and --audiences from the same values.\n")
+	for _, sc := range def.Scopes {
+		in := def.ScopeInput(sc.Name, "id")
+		cred := map[string]any{"name": "repose-" + name + "-" + sc.Name + "-" + short, "issuer": issuer, "subject": FederationSub(connectorID, sc.Name),
+			"audiences": []string{aud}, "description": "repose connector " + name + ", scope " + sc.Name}
+		cj, _ := json.Marshal(cred)
+		f := ScopeFacts{Credential: string(cj)}
+		if in != nil {
+			f.ClientID = inputs[in.Name]
+		}
+		out[sc.Name] = f
+		id := f.ClientID
+		if id == "" {
+			id = "<" + sc.Name + " app's client id>"
+		}
+		b.WriteString("\naz ad app federated-credential create --id " + id + " --parameters '" + string(cj) + "'\n")
+	}
+	return out, b.String()
 }

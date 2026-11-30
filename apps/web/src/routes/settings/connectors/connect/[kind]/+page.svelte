@@ -117,8 +117,15 @@
 				{/each}
 				{#if kind.method === 'federate'}
 					<p class="hint" data-testid="connect-next">
-						The next page gives a CloudFormation template that makes one role per scope. Paste the
-						role ARNs it prints there.
+						{#if kind.kind === 'azure'}
+							The next page gives the federated credential each scope's identity needs. Paste the
+							identities' client ids there.
+						{:else if kind.kind === 'gcp'}
+							The next page gives the principal of each scope to grant roles to.
+						{:else}
+							The next page gives a CloudFormation template that makes one role per scope. Paste the
+							role ARNs it prints there.
+						{/if}
 					</p>
 				{/if}
 				{#if kind.has_token}

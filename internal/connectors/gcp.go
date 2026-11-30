@@ -26,8 +26,8 @@ func init() {
 			// The token's audience: the provider's full resource URL,
 			// which a provider made without --allowed-audiences accepts.
 			{Name: "audience", Label: "Workload identity provider", Required: true, Kind: "text", Clean: gcpProvider},
-			{Name: "viewer_service_account", Label: "Viewer service account (optional)", Kind: "text", Clean: gcpServiceAccount},
-			{Name: "editor_service_account", Label: "Editor service account (optional)", Kind: "text", Clean: gcpServiceAccount},
+			{Name: "viewer_service_account", Label: "Viewer service account", Kind: "text", Clean: gcpServiceAccount},
+			{Name: "editor_service_account", Label: "Editor service account", Kind: "text", Clean: gcpServiceAccount},
 		},
 		Scopes: []Scope{
 			{Name: "viewer", Description: "The roles granted to the viewer principal"},
@@ -39,7 +39,7 @@ func init() {
 		},
 		Steps: []string{
 			"In your Google Cloud project, make a workload identity pool and an OIDC provider for https://id.repose.run that maps google.subject to assertion.sub.",
-			"Paste the provider's name here. This connector's page then shows the principal of each scope to grant roles to.",
+			"Paste the provider's name here.",
 		},
 	})
 }
@@ -109,4 +109,38 @@ func GCPCredentials(audience, tokenPath, serviceAccount string) ([]byte, error) 
 		m["service_account_impersonation_url"] = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" + serviceAccount + ":generateAccessToken"
 	}
 	return json.MarshalIndent(m, "", "  ")
+}
+
+// GCPConsoleURL is a project's workload identity pools page.
+func GCPConsoleURL(projectNumber string) string {
+	return "https://console.cloud.google.com/iam-admin/workload-identity-pools?project=" + projectNumber
+}
+
+// GCPSetup is each scope's principal and the gcloud commands that make
+// the pool's provider and grant each scope its roles (DECISIONS I-1854).
+// The api and the fake api both serve it. ok is false when the audience is
+// not a provider's name.
+func GCPSetup(issuer, connectorID string, inputs map[string]string) (facts map[string]ScopeFacts, commands, consoleURL string, ok bool) {
+	project, pool, provider, ok := GCPProvider(inputs["audience"])
+	if !ok {
+		return nil, "", "", false
+	}
+	var b strings.Builder
+	b.WriteString("# The pool and its provider, once per Google Cloud project (skip what exists).\n")
+	b.WriteString("gcloud iam workload-identity-pools create " + pool + " --location=global --project=<project id>\n")
+	b.WriteString("gcloud iam workload-identity-pools providers create-oidc " + provider + " --location=global --workload-identity-pool=" + pool + " \\\n")
+	b.WriteString("  --issuer-uri=" + issuer + " --attribute-mapping=google.subject=assertion.sub --project=<project id>\n")
+	roles := map[string]string{"viewer": "roles/viewer", "editor": "roles/editor"}
+	facts = map[string]ScopeFacts{}
+	for _, sc := range Lookup(KindGCP).Scopes {
+		p := GCPPrincipal(inputs["audience"], FederationSub(connectorID, sc.Name))
+		facts[sc.Name] = ScopeFacts{Principal: p}
+		b.WriteString("\n# " + sc.Name + ": grant the roles this scope means to its principal (" + roles[sc.Name] + " is an example).\n")
+		if sa := inputs[sc.Name+"_service_account"]; sa != "" {
+			b.WriteString("gcloud iam service-accounts add-iam-policy-binding " + sa + " \\\n  --member=" + p + " --role=roles/iam.workloadIdentityUser\n")
+			continue
+		}
+		b.WriteString("gcloud projects add-iam-policy-binding <project id> \\\n  --member=" + p + " --role=" + roles[sc.Name] + "\n")
+	}
+	return facts, b.String(), GCPConsoleURL(project), true
 }

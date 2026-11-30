@@ -135,39 +135,13 @@ func azureAudience(inputs map[string]string) string {
 	return cn.AzureAudience
 }
 
-// azureSetup is each scope's federated credential, as az takes it, and
-// the commands that add them to the scopes' app registrations.
+// azureSetup adds each scope's identity and federated credential and the
+// az commands (cn.AzureSetup, which the fake api serves too).
 func azureSetup(r *row, out *Setup) {
-	def := cn.Lookup(cn.KindAzure)
-	short := shortID(r.ID)
-	var b strings.Builder
-	b.WriteString("# One federated credential per scope, on that scope's app registration.\n")
-	b.WriteString("# For a user-assigned managed identity instead, use\n")
-	b.WriteString("# az identity federated-credential create --identity-name <name> --resource-group <group>\n")
-	b.WriteString("# with --name, --issuer, --subject and --audiences from the same values.\n")
+	facts, cmds := cn.AzureSetup(out.Issuer, r.ID.String(), r.Name, r.Inputs)
 	for i := range out.Scopes {
-		sc := &out.Scopes[i]
-		in := def.ScopeInput(sc.Name, "id")
-		if in == nil {
-			continue
-		}
-		sc.ClientID = r.Inputs[in.Name]
-		cred := map[string]any{"name": "repose-" + r.Name + "-" + sc.Name + "-" + short, "issuer": out.Issuer, "subject": sc.Sub,
-			"audiences": []string{azureAudience(r.Inputs)}, "description": "repose connector " + r.Name + ", scope " + sc.Name}
-		cj, _ := json.Marshal(cred)
-		sc.Credential = string(cj)
-		if sc.ClientID == "" {
-			fmt.Fprintf(&b, "\n# %s: paste this scope's client id on the connector first.\n", sc.Name)
-			continue
-		}
-		fmt.Fprintf(&b, "\naz ad app federated-credential create --id %s --parameters '%s'\n", sc.ClientID, cj)
+		f := facts[out.Scopes[i].Name]
+		out.Scopes[i].ClientID, out.Scopes[i].Credential = f.ClientID, f.Credential
 	}
-	out.Commands = b.String()
-	out.CommandsTitle = "Azure CLI"
-	out.ConsoleURL = "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
-}
-
-func shortID(id uuid.UUID) string {
-	s := strings.ReplaceAll(id.String(), "-", "")
-	return s[len(s)-8:]
+	out.Commands, out.CommandsTitle, out.ConsoleURL = cmds, "Azure CLI", cn.AzureConsoleURL
 }

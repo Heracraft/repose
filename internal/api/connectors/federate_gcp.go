@@ -121,30 +121,15 @@ func federatedFiles(r *row, g *grant) []*hostdv1.ConnectorFile {
 	return []*hostdv1.ConnectorFile{{Name: cn.GCPCredentialsFile, Value: b}}
 }
 
-// gcpSetup is each scope's principal and the gcloud commands that make the
-// pool's provider and grant each scope its roles.
+// gcpSetup adds each scope's principal and the gcloud commands
+// (cn.GCPSetup, which the fake api serves too).
 func gcpSetup(r *row, out *Setup) {
-	project, pool, provider, ok := cn.GCPProvider(r.Inputs["audience"])
+	facts, cmds, console, ok := cn.GCPSetup(out.Issuer, r.ID.String(), r.Inputs)
 	if !ok {
 		return
 	}
-	var b strings.Builder
-	b.WriteString("# The pool and its provider, once per Google Cloud project (skip what exists).\n")
-	fmt.Fprintf(&b, "gcloud iam workload-identity-pools create %s --location=global --project=<project id>\n", pool)
-	fmt.Fprintf(&b, "gcloud iam workload-identity-pools providers create-oidc %s --location=global --workload-identity-pool=%s \\\n", provider, pool)
-	fmt.Fprintf(&b, "  --issuer-uri=%s --attribute-mapping=google.subject=assertion.sub --project=<project id>\n", out.Issuer)
-	roles := map[string]string{"viewer": "roles/viewer", "editor": "roles/editor"}
 	for i := range out.Scopes {
-		sc := &out.Scopes[i]
-		sc.Principal = cn.GCPPrincipal(r.Inputs["audience"], sc.Sub)
-		fmt.Fprintf(&b, "\n# %s: grant the roles this scope means to its principal (%s is an example).\n", sc.Name, roles[sc.Name])
-		if sa := r.Inputs[sc.Name+"_service_account"]; sa != "" {
-			fmt.Fprintf(&b, "gcloud iam service-accounts add-iam-policy-binding %s \\\n  --member=%s --role=roles/iam.workloadIdentityUser\n", sa, sc.Principal)
-			continue
-		}
-		fmt.Fprintf(&b, "gcloud projects add-iam-policy-binding <project id> \\\n  --member=%s --role=%s\n", sc.Principal, roles[sc.Name])
+		out.Scopes[i].Principal = facts[out.Scopes[i].Name].Principal
 	}
-	out.Commands = b.String()
-	out.CommandsTitle = "gcloud"
-	out.ConsoleURL = "https://console.cloud.google.com/iam-admin/workload-identity-pools?project=" + project
+	out.Commands, out.CommandsTitle, out.ConsoleURL = cmds, "gcloud", console
 }
