@@ -82,3 +82,45 @@ func TestFakeFirstGrantOnlyOnTheDashboard(t *testing.T) {
 		t.Fatalf("repeat %+v", q2)
 	}
 }
+
+// Customer review rv-cli: the fake mirrors the api where it differed: a
+// stop ends grants, a reply grants nothing on a broken connector, a second
+// grant question closes duplicate and one after a Deny closes cancelled,
+// and a second GCP connector on one provider never checks.
+func TestFakeMirrorsTheAPIAfterReview(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	p, _ := f.CreateProject("cn-rv", "large")
+	want(t, call(t, f, "POST", "/v1/me/connectors", tok, map[string]any{"kind": "coolify", "inputs": map[string]string{"url": "https://dash.example.com"}, "token": "t"}), 201)
+	want(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/connector-grants", tok, map[string]any{"connector": "coolify"}), 201)
+	want(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/stop", tok, nil), 202)
+	f.SetState(p.ID, "running")
+	var gs []FakeGrant
+	call(t, f, "GET", "/v1/projects/"+p.ID+"/connector-grants", tok, nil).json(t, &gs)
+	if len(gs) != 1 || gs[0].State != "ended" || gs[0].EndReason != "stopped" {
+		t.Fatalf("after stop: %+v", gs)
+	}
+	q1, _ := f.AddGrantQuestion(p.ID, "claude", "coolify", "", 0, "x", 0)
+	q2, _ := f.AddGrantQuestion(p.ID, "claude", "coolify", "", 0, "y", 0)
+	if q1.State != "pending" || q2.State != "duplicate" {
+		t.Fatalf("duplicate: %s %s", q1.State, q2.State)
+	}
+	f.SetConnectorBroken(CannedUser.ID, "coolify")
+	r := call(t, f, "POST", "/v1/projects/"+p.ID+"/questions/"+q1.ID+"/answer", tok, map[string]any{"answer": "Grant"})
+	if r.status != 409 || r.errCode(t) != "connector_broken" {
+		t.Fatalf("grant on a broken connector: %d %s", r.status, r.body)
+	}
+	want(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/questions/"+q1.ID+"/answer", tok, map[string]any{"answer": "Deny"}), 200)
+	q3, _ := f.AddGrantQuestion(p.ID, "claude", "coolify", "", 0, "z", 0)
+	if q3.State != "cancelled" {
+		t.Fatalf("after a deny: %s", q3.State)
+	}
+	prov := "projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose"
+	want(t, call(t, f, "POST", "/v1/me/connectors", tok, map[string]any{"kind": "gcp", "inputs": map[string]string{"audience": prov}}), 201)
+	want(t, call(t, f, "POST", "/v1/me/connectors", tok, map[string]any{"kind": "gcp", "name": "gcp-2", "inputs": map[string]string{"audience": prov}}), 201)
+	f.CheckPasses(CannedUser.ID, "gcp-2")
+	r = call(t, f, "POST", "/v1/me/connectors/gcp-2/check", tok, nil)
+	if r.status != 422 || !strings.Contains(string(r.body), "provider_shared") {
+		t.Fatalf("shared provider: %d %s", r.status, r.body)
+	}
+}

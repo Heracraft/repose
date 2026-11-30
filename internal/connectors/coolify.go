@@ -19,7 +19,7 @@ func init() {
 		// The token's own permissions are the scope. An owner who wants a
 		// read-only and a deploy grant connects two tokens as two
 		// connectors.
-		Scopes:  []Scope{{Name: "token", Description: "What the token allows"}},
+		Scopes:  []Scope{{Name: "full", Description: "Everything the token you pasted allows"}},
 		Inject:  Inject{Header: "Authorization", Format: "Bearer %s"},
 		Checks:  []Check{{Method: "GET", Path: "/api/v1/teams/current"}},
 		MCPPath: "/mcp",

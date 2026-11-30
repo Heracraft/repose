@@ -136,7 +136,8 @@ func (f *Fake) githubSetup(w http.ResponseWriter, r *http.Request) *apiError {
 	inputs := map[string]string{"installation_id": body.InstallationID, "account": "acme"}
 	c := &FakeConnector{ID: f.nextUUID(), Name: name, Kind: string(cn.KindGitHub), Title: d.Title, Method: string(d.Method), Inputs: inputs,
 		Status: cn.StatusOK, StatusAt: now, CheckedAt: &now, UpstreamMCP: d.UpstreamMCP(inputs), CreatedAt: now, owner: u.ID,
-		Tools: []string{"get_file_contents", "create_pull_request", "list_issues"}}
+		Tools:        []string{"get_file_contents", "create_pull_request", "list_issues"},
+		Repositories: []FakeRepo{{Name: "acme/app", Push: true}, {Name: "acme/docs", Push: false}}}
 	c.Scopes = scopesFor(d, c.ID, inputs)
 	c.EnvDefault = true
 	for _, o := range f.cstate().byUser[u.ID] {

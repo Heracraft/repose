@@ -199,7 +199,15 @@ func MCPRegReserved() []string { return append([]string(nil), mcpregReserved...)
 
 // SuggestName proposes a free name for kind given the names the account
 // already uses: the kind itself, else <kind>-2, <kind>-3, ...
-func SuggestName(kind Kind, taken []string) string {
+func SuggestName(kind Kind, taken []string) string { return SuggestFrom(string(kind), taken) }
+
+// SuggestFrom proposes a free name like name: name itself, else name-2,
+// name-3, ... (a trailing -N of name is replaced, not stacked).
+func SuggestFrom(name string, taken []string) string {
+	if i := strings.LastIndexByte(name, '-'); i > 0 && strings.Trim(name[i+1:], "0123456789") == "" && i+1 < len(name) {
+		name = name[:i]
+	}
+	kind := Kind(name)
 	used := map[string]bool{}
 	for _, t := range taken {
 		used[t] = true

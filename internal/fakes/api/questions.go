@@ -91,6 +91,19 @@ func (f *Fake) AddGrantQuestion(projectID, agent, connector, scope string, durat
 			}
 		}
 	}
+	// As the api: a second ask while one is open closes duplicate, and
+	// one within ten minutes of a Deny closes cancelled.
+	closeAs := ""
+	for _, q := range f.questions {
+		if q.Grant == nil || q.ProjectID != p.ID || q.Grant.ConnectorID != c.ID {
+			continue
+		}
+		if f.pendingNow(q) {
+			closeAs = "duplicate"
+		} else if closeAs == "" && q.State == "cancelled" && q.Answer != nil && *q.Answer == "denied" && q.AnsweredAt != nil && f.now().Sub(*q.AnsweredAt) < 10*time.Minute {
+			closeAs = "cancelled"
+		}
+	}
 	f.mu.Unlock()
 	var opts []string
 	if g.Repeat {
@@ -105,6 +118,10 @@ func (f *Fake) AddGrantQuestion(projectID, agent, connector, scope string, durat
 	for _, x := range f.questions {
 		if x.ID == q.ID {
 			x.Grant = g
+			if closeAs != "" {
+				now := f.now()
+				x.State, x.AnsweredAt = closeAs, &now
+			}
 			return *x, nil
 		}
 	}
@@ -518,6 +535,21 @@ func (f *Fake) answerGrant(q *Question, answer, via string) *apiError {
 	}
 	if !q.Grant.Repeat && via != "dashboard" {
 		return errf("forbidden", "Confirm a first grant on the dashboard: https://repose.run/questions")
+	}
+	// As the api: a connector gone or broken grants nothing.
+	var conn *FakeConnector
+	for _, list := range f.cstate().byUser {
+		for _, c := range list {
+			if c.ID == q.Grant.ConnectorID {
+				conn = c
+			}
+		}
+	}
+	if conn == nil {
+		return errf("not_found", "No connector by that name.")
+	}
+	if conn.Status == cn.StatusBroken {
+		return errf("connector_broken", "The %s connector is not working. Fix it at %s/%s first.", conn.Name, cn.SettingsURL, conn.Name)
 	}
 	p := f.projects[q.ProjectID]
 	g := &FakeGrant{ID: f.nextUUID(), Connector: q.Grant.Connector, ConnectorID: q.Grant.ConnectorID, Kind: q.Grant.Kind, ProjectID: q.ProjectID, GuestID: q.ProjectID,

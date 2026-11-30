@@ -8,7 +8,12 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { getGitHubInstallUrl, githubSetup, listConnectorKinds } from '$lib/api/client';
+	import {
+		getGitHubInstallUrl,
+		githubSetup,
+		listConnectorKinds,
+		listConnectors
+	} from '$lib/api/client';
 	import { errorText } from '$lib/api/errors';
 	import { title } from '$lib/title';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
@@ -21,6 +26,8 @@
 	let refusal = $state<string | undefined>(undefined);
 	let busy = $state(false);
 	let finishing = $state(false);
+	/** GitHub sent back an install request an organisation owner must approve. */
+	let requested = $state(false);
 
 	function storedState(): string | null {
 		try {
@@ -44,6 +51,19 @@
 			// no storage: the check below refuses a new connection
 		}
 		if (code && (!kept || sent !== kept)) {
+			// A reload of the page GitHub sent back to, after it connected:
+			// the connector is there, so open it (customer review rv-web P3-7).
+			const done = await listConnectors()
+				.then((l) =>
+					l.find((c) => c.kind === 'github' && c.inputs.installation_id === installationId)
+				)
+				.catch(() => undefined);
+			if (done) {
+				await goto(resolve('/settings/connectors/[name]', { name: done.name }), {
+					replaceState: true
+				});
+				return;
+			}
 			refusal = 'This install was not started from this page. Install the app again from here.';
 			finishing = false;
 			return;
@@ -67,6 +87,10 @@
 			}
 		} catch (err) {
 			loadError = loadErrorText(err, 'Could not load the page.');
+			return;
+		}
+		if (page.url.searchParams.get('setup_action') === 'request') {
+			requested = true;
 			return;
 		}
 		const inst = page.url.searchParams.get('installation_id');
@@ -109,6 +133,12 @@
 				<h2 id="connect-h" class="hk-h2-app">Connect GitHub</h2>
 				<a class="hk-btn-ghost hk-btn-sm" href={resolve('/settings/connectors')}>Back</a>
 			</div>
+			{#if requested}
+				<p class="lede" role="status" data-testid="github-requested">
+					Your request went to the organisation's owners on GitHub. Once one of them approves it,
+					install again from here.
+				</p>
+			{/if}
 			{#if finishing}
 				<p class="lede" role="status" data-testid="github-finishing">Checking the installation…</p>
 			{:else}

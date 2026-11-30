@@ -365,7 +365,7 @@ func (s *Service) checkName(ctx context.Context, q store.Querier, userID uuid.UU
 	rows.Close()
 	for _, t := range taken {
 		if t == name {
-			sug := cn.SuggestName(kind, taken)
+			sug := cn.SuggestFrom(name, taken)
 			return &Error{Status: http.StatusConflict, Code: cn.APIErrExists, Message: "You already have a connector named " + name + ". Choose another, like " + sug + ".", Detail: map[string]any{"suggest": sug}}
 		}
 	}
@@ -580,6 +580,22 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 		var cctx context.Context
 		cctx, cres = withCheckResult(withCheckUser(ctx, userID), r.MCPOff)
 		cache, err = s.check(cctx, r.ID, r.Kind, inputs, sealed)
+		var ce *Error
+		if err != nil && def.Method == cn.MethodFederate && !replaced && errors.As(err, &ce) && ce.Code == cn.APIErrCheckFailed && ce.Detail["reason"] != "provider_shared" {
+			// New roles are often refused for a few seconds after they
+			// are made: the ARNs are kept, shown as not working yet, and
+			// Check again tries them (customer review rv-web P2-5).
+			reason := "check_failed"
+			if r.StatusReason != nil && *r.StatusReason == ReasonSetup {
+				reason = ReasonSetup
+			}
+			ij, _ := json.Marshal(inputs)
+			if _, xerr := s.Pool.Exec(ctx, `update connectors set inputs = $2, status = 'broken', status_reason = $3, status_at = case when status <> 'broken' then now() else status_at end, checked_at = now() where id = $1`, r.ID, ij, reason); xerr != nil {
+				return nil, xerr
+			}
+			s.pushUser(ctx, userID)
+			return nil, err
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -606,6 +622,13 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 			}
 			if _, err := tx.Exec(ctx, "update connectors set env_default = $2 where id = $1", r.ID, *in.EnvDefault); err != nil {
 				return err
+			}
+			if !*in.EnvDefault {
+				// The kind keeps a default while it has a connector: the
+				// oldest other one takes it (customer review rv-web P3-1).
+				if _, err := tx.Exec(ctx, `update connectors set env_default = true where id = (select id from connectors where user_id = $1 and kind = $2 and id <> $3 order by created_at limit 1)`, userID, string(r.Kind), r.ID); err != nil {
+					return err
+				}
 			}
 		}
 		if recheck {
@@ -685,6 +708,13 @@ func (s *Service) Disconnect(ctx context.Context, userID uuid.UUID, name string,
 		return &Error{Status: http.StatusConflict, Code: "connector_tokens_live", Message: msg, Detail: map[string]any{"tokens": left}}
 	}
 	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		// An open grant question for it closes as no_connector (repose-ask
+		// exits 8): there is nothing left to grant (customer review rv-web
+		// P3-3).
+		if _, err := tx.Exec(ctx, `update questions set state = 'no_connector', answered_at = now(), deliver_next_at = now()
+			where grant_connector_id = $1 and state = 'pending'`, r.ID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, "delete from connectors where id = $1", r.ID); err != nil {
 			return err
 		}
@@ -724,8 +754,12 @@ func (s *Service) SetProjects(ctx context.Context, userID uuid.UUID, name string
 				return err
 			}
 		}
+		// Standing grants of a project left off are kept, paused: they
+		// apply again when it is ticked back (customer review rv-web
+		// P2-1). Its open grant questions close as no_connector.
 		if len(projects) > 0 {
-			if _, err := tx.Exec(ctx, "delete from connector_standing where connector_id = $1 and not (project_id = any($2))", r.ID, projects); err != nil {
+			if _, err := tx.Exec(ctx, `update questions set state = 'no_connector', answered_at = now(), deliver_next_at = now()
+				where grant_connector_id = $1 and state = 'pending' and not (project_id = any($2))`, r.ID, projects); err != nil {
 				return err
 			}
 		}
@@ -748,6 +782,9 @@ type Standing struct {
 	ProjectID    uuid.UUID `json:"project_id"`
 	Scope        string    `json:"scope"`
 	MaxDurationS int       `json:"max_duration_s"`
+	// Paused: the project is off the connector's list, so the grant is
+	// not given until it is ticked back (answers only).
+	Paused bool `json:"paused,omitempty"`
 }
 
 // SetStanding replaces the connector's standing grants. Set only on the
@@ -775,12 +812,12 @@ func (s *Service) SetStanding(ctx context.Context, userID uuid.UUID, name string
 			if st.MaxDurationS < 60 || st.MaxDurationS > cn.MaxGrantSeconds {
 				return refuse(http.StatusBadRequest, "invalid", "A standing grant lasts between a minute and 24 hours.")
 			}
-			ok, err := s.allowed(ctx, tx, r.ID, st.ProjectID, userID)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return refuse(http.StatusBadRequest, "invalid", "That project may not use this connector.")
+			// A project off the connector's list may keep a standing
+			// grant, paused until it is ticked back; it must be the
+			// account's.
+			var owner uuid.UUID
+			if err := tx.QueryRow(ctx, "select user_id from projects where id = $1 and destroyed_at is null", st.ProjectID).Scan(&owner); err != nil || owner != userID {
+				return refuse(http.StatusBadRequest, "invalid", "That project is not yours.")
 			}
 			if _, err := tx.Exec(ctx, "insert into connector_standing (connector_id, project_id, scope, max_duration_s) values ($1, $2, $3, $4)", r.ID, st.ProjectID, st.Scope, st.MaxDurationS); err != nil {
 				return err

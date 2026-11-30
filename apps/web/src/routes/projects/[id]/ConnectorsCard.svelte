@@ -17,6 +17,7 @@
 	import { errorText } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
 	import { dateTime } from '$lib/format';
+	import { stateWord } from '$lib/connectorState';
 	import type { ConnectorGrant, ProjectConnector } from '$lib/api/types';
 
 	let { projectId, running }: { projectId: string; running: boolean } = $props();
@@ -50,9 +51,9 @@
 
 	function stateText(r: ProjectConnector): string {
 		if (r.state === 'not_on_this_host') return 'Does not work on machines on this host yet';
-		if (r.state === 'broken') return 'Token stopped working';
+		if (r.state === 'broken') return stateWord('broken', r.status_reason, r.method);
 		if (r.grant === 'live')
-			return `Granted ${r.scope ?? ''}${r.expires_at ? ` until ${dateTime(r.expires_at)}` : ''}`;
+			return `Granted${r.scope ? `, scope ${r.scope}` : ''}${r.expires_at ? `, until ${dateTime(r.expires_at)}` : ''}`;
 		if (r.grant === 'pending') return 'Grant setting up';
 		return 'No grant';
 	}

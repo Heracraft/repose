@@ -24,7 +24,7 @@ func TestRestoreCarriesTheConnectorSet(t *testing.T) {
 	if _, err := h.Connectors.Issue(h.Ctx, connectors.IssueInput{UserID: u.ID, Name: "coolify", ProjectID: pid, Via: cn.ViaDashboard}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Connectors.SetStanding(h.Ctx, u.ID, "coolify", []connectors.Standing{{ProjectID: pid, Scope: "token", MaxDurationS: 3600}}); err != nil {
+	if _, err := h.Connectors.SetStanding(h.Ctx, u.ID, "coolify", []connectors.Standing{{ProjectID: pid, Scope: "full", MaxDurationS: 3600}}); err != nil {
 		t.Fatal(err)
 	}
 	h.WaitIdle(pid)
