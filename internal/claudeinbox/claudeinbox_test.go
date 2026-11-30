@@ -98,3 +98,22 @@ func TestSendWithoutASession(t *testing.T) {
 		t.Fatal("pid 0 accepted")
 	}
 }
+
+// cr-say second pass P1: Claude Code drops a repeat by sender and text,
+// so each say id is its own sender, and a resend of one id is the same
+// sender, which Claude Code still drops.
+func TestFromIsOneSenderPerMessage(t *testing.T) {
+	a, b := From("0199aaaa-0000-7000-8000-000000000001"), From("0199aaaa-0000-7000-8000-000000000002")
+	if a == b {
+		t.Fatalf("two say ids, one sender: %q", a)
+	}
+	if a != "uds:/run/repose/say-0199aaaa-0000-7000-8000-000000000001.sock" {
+		t.Fatalf("from = %q", a)
+	}
+	if From("0199aaaa-0000-7000-8000-000000000001") != a {
+		t.Fatal("a resend of one say id is another sender")
+	}
+	if got := From("../x y\n"); got != "uds:/run/repose/say-xy.sock" {
+		t.Fatalf("an odd id gives %q", got)
+	}
+}

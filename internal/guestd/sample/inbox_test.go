@@ -54,7 +54,7 @@ func TestSayPostsToAWindowlessClaudesInbox(t *testing.T) {
 	if err := json.Unmarshal(c.Stdin, &req); err != nil {
 		t.Fatalf("stdin %q: %v", c.Stdin, err)
 	}
-	if req["socket"] != desktopInbox || req["pid"] != float64(501) || req["msg_id"] != "0199aaaa-0000-7000-8000-000000000001" || req["text"] != "run the tests" || req["from"] != "uds:/run/repose/say.sock" {
+	if req["socket"] != desktopInbox || req["pid"] != float64(501) || req["msg_id"] != "0199aaaa-0000-7000-8000-000000000001" || req["text"] != "run the tests" || req["from"] != "uds:/run/repose/say-0199aaaa-0000-7000-8000-000000000001.sock" {
 		t.Fatalf("request = %v", req)
 	}
 	if strings.Contains(strings.Join(c.Argv, " "), "run the tests") {
@@ -206,5 +206,33 @@ func TestATurnEndClearsAnUnusedDeliveryMark(t *testing.T) {
 	w2.RecordAgentHook(AgentHook{Agent: "claude", Kind: KindCompleted, Proc: desktopID}, clk2.now().Add(2*time.Second))
 	if !w2.TakeDelivered(desktopID, clk2.now().Add(3*time.Second)) {
 		t.Fatal("a Stop that raced the delivery cleared its mark")
+	}
+}
+
+// cr-say second pass P1: an owner's second "continue" is a second message.
+// Claude Code drops a repeat by sender and text, so two say ids with the
+// same text go out under two senders.
+func TestTwoSaysWithOneTextAreTwoSenders(t *testing.T) {
+	w, run, _, clk, _ := newWatcherFixture(t, desktop)
+	w.RecordAgentHook(AgentHook{Agent: "claude", Kind: KindSessionStart, Proc: desktopID, Inbox: desktopInbox}, clk.now())
+	for _, id := range []string{"0199aaaa-0000-7000-8000-00000000000a", "0199aaaa-0000-7000-8000-00000000000b"} {
+		if _, err := w.Say(context.Background(), SayRequest{ID: id, Text: "continue", FromOwner: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := inboxCalls(run)
+	if len(calls) != 2 {
+		t.Fatalf("%d posts, want 2", len(calls))
+	}
+	var from [2]string
+	for i, c := range calls {
+		var req map[string]any
+		if err := json.Unmarshal(c.Stdin, &req); err != nil {
+			t.Fatal(err)
+		}
+		from[i], _ = req["from"].(string)
+	}
+	if from[0] == from[1] || from[0] == "" {
+		t.Fatalf("senders %q and %q, want two", from[0], from[1])
 	}
 }

@@ -58,6 +58,19 @@ func (f *Fake) SetSayDialog(dialog string) {
 	f.sayDialog = dialog
 }
 
+// SetSayNoInbox marks the windowless agents, by agent_id, whose hooks
+// gave guestd no inbox socket: a message to one is refused as guestd
+// refuses it, "claude runs outside a terminal repose can type into"
+// (cr-say second pass P3-d). None clears it.
+func (f *Fake) SetSayNoInbox(agentIDs ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sayNoInbox = map[string]bool{}
+	for _, id := range agentIDs {
+		f.sayNoInbox[id] = true
+	}
+}
+
 // Says are the messages the fake took, oldest first.
 func (f *Fake) Says() []Say {
 	f.mu.Lock()
@@ -116,7 +129,7 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 			if a.Window != "" || a.AgentID != window {
 				continue
 			}
-			if a.Agent != "claude" {
+			if a.Agent != "claude" || f.sayNoInbox[a.AgentID] {
 				return refuse(errf("conflict", "%s runs outside a terminal repose can type into", a.Agent).withDetail(map[string]any{"reason": "no_agent"}))
 			}
 			windows, window, inbox = []string{a.Agent}, a.Agent, true

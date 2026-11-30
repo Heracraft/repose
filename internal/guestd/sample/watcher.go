@@ -173,6 +173,8 @@ type windowState struct {
 	// prompt yet (I-1764). A window there at the first read may predate
 	// guestd, and its missing record says nothing.
 	born bool
+	// seenAt is when this guestd first saw the window.
+	seenAt time.Time
 }
 
 // Watcher keeps the guest's signals fresh in the background so that a Sample
@@ -574,7 +576,7 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 				// other's: the hook recorded on it was the old agent's.
 				delete(w.hooks, p.Key)
 			}
-			ws = &windowState{agent: p.Agent, windowName: p.Key, source: source, lastActive: now, stateSince: now, born: w.panesRead}
+			ws = &windowState{agent: p.Agent, windowName: p.Key, source: source, lastActive: now, stateSince: now, born: w.panesRead, seenAt: now}
 			w.windows[p.Key] = ws
 		}
 		if old := w.herdrKeys[p.Ref]; source == multiplexer.Herdr && old != "" && old != p.Key {

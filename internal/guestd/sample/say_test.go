@@ -437,9 +437,15 @@ func TestSayRefusesAClaudeThatHasNotStarted(t *testing.T) {
 	if n := len(submitted(run)); n != 0 {
 		t.Fatalf("%d submit scripts before SessionStart, want none", n)
 	}
+	// cr-say second pass P3-e: a Claude with hooks off never sends one;
+	// past StartGrace the screen decides, and the guard is in the script.
+	clk.advance(StartGrace)
+	if out, err := w.Say(ctx, SayRequest{ID: "s3", Text: "run the tests", FromOwner: true}); err != nil || out.State != SayDelivered || len(submitted(run)) != 1 {
+		t.Fatalf("past the grace with no hook: %+v %v, %d scripts", out, err, len(submitted(run)))
+	}
 	w.RecordHook("claude", "session_start", clk.now())
 	out, err := w.Say(ctx, SayRequest{ID: "s2", Text: "run the tests", FromOwner: true})
-	if err != nil || out.State != SayDelivered || len(submitted(run)) != 1 {
+	if err != nil || out.State != SayDelivered || len(submitted(run)) != 2 {
 		t.Fatalf("after SessionStart: %+v %v, %d scripts", out, err, len(submitted(run)))
 	}
 }

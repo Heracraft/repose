@@ -30,6 +30,12 @@ export function sayRefusal(err: unknown): string | undefined {
 		case 'machine_unreachable':
 			return 'The machine did not take the message.';
 		case 'no_agent':
+			// A Claude Code with no terminal whose hooks gave no inbox
+			// socket is refused in the machine's words, which name no flag
+			// (cr-say second pass P3-d); the agents list says nothing of the
+			// inbox, so the box can pick it.
+			if (/ runs outside a terminal repose can type into\.?$/.test(err.message ?? ''))
+				return machineSentence(err.message);
 			return 'That agent is no longer running on this machine.';
 		case 'several_agents':
 			return 'The machine runs more than one agent now. Reload the page.';

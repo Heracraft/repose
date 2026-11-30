@@ -286,6 +286,8 @@ export async function setSay(
 		replyMs?: number;
 		/** A dialog on the agent's screen that refuses the message (I-1764). */
 		dialog?: 'trust' | 'mcp' | 'question';
+		/** Windowless agent ids whose hooks gave no inbox socket. */
+		noInbox?: string[];
 	} = {}
 ): Promise<void> {
 	const res = await fetch(`${adminURL()}/say`, {
@@ -297,7 +299,8 @@ export async function setSay(
 			replaced: opts.replaced ?? false,
 			reply: opts.reply ?? '',
 			reply_ms: opts.replyMs ?? 0,
-			dialog: opts.dialog ?? ''
+			dialog: opts.dialog ?? '',
+			no_inbox: opts.noInbox ?? []
 		})
 	});
 	if (!res.ok) throw new Error(`/say: ${res.status} ${await res.text()}`);

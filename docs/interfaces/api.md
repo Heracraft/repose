@@ -763,7 +763,7 @@ machine types it in at the end of the turn. One message waits per
 window, so a second while one waits answers `replaced: true` and the
 earlier row moves to `replaced`. A `waiting` row becomes `delivered` on
 the machine's `agent_prompted` event, which is the only thing that knows
-a mid-turn message went in at the end of the turn, and `failed` on its
+a mid-turn message went in at the end of the turn, and `failed` (reason `not_prompted`) on its
 `agent_not_prompted` event, when the machine dropped it at the end of the
 turn because a dialog was on the screen, the window closed or tmux kept
 refusing (DECISIONS I-1764); that event is not stored as an event. A

@@ -77,6 +77,10 @@ const (
 	codeNoAgent     = "not_found"
 	codeSeveral     = "invalid_argument"
 	codeAtDialog    = "at_dialog"
+	// codeNotPrompted is a waiting message the machine dropped at the
+	// end of a turn: a dialog, a closed window or tmux refusing; the
+	// refusal column holds the machine's sentence, which says which.
+	codeNotPrompted = "not_prompted"
 	deliverBatch    = 20
 	deliverInterval = time.Second
 	pollInterval    = 100 * time.Millisecond
@@ -651,12 +655,13 @@ func (s *Service) Delivered(ctx context.Context, projectID uuid.UUID, window str
 // NotDelivered ends the message still waiting for window: the machine
 // dropped it without typing it in (DECISIONS I-1764), and why is the
 // machine's sentence, which names the window and the dialog, never the
-// message. The row goes to `failed` with the reason at_dialog, as a
-// refusal at the send does, so no row stays `waiting` for ever.
+// message. The row goes to `failed` with the neutral reason not_prompted
+// (the sentence says which of a dialog, a closed window or tmux refusing
+// it was), so no row stays `waiting` for ever.
 func (s *Service) NotDelivered(ctx context.Context, projectID uuid.UUID, window, why string) {
 	if _, err := s.pool.Exec(ctx,
 		"update says set state = $1, error = $2, refusal = nullif($3, '') where project_id = $4 and tmux_window = $5 and state = $6",
-		StateFailed, codeAtDialog, why, projectID, window, StateWaiting); err != nil {
+		StateFailed, codeNotPrompted, why, projectID, window, StateWaiting); err != nil {
 		s.log.Warn("message failure not recorded", "event", "agent_prompted", "project_id", projectID.String())
 	}
 }

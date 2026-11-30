@@ -187,9 +187,12 @@ var trustLines = []string{
 // trusts every hook; Gemini CLI 0.70's folder trust option.
 // Antigravity CLI 1.5.20 (agy) draws its folder trust as "Do you trust
 // the contents of this project?" over "> Yes, I trust this folder", and a
-// data consent toggle on first run, measured by cr-agy2 (2026-11-30).
+// data consent toggle on first run, measured by cr-agy2 (2026-11-30). Its
+// title is matched, not the option: Claude's prose listing the trust
+// options starts a line with "Yes, I trust this folder" too (cr-say
+// second pass P3-b).
 var (
-	bareTrust    = []string{"Trust this folder? Codex", "Trust parent folder (", "Do you trust the contents of this project?", "Yes, I trust this folder"}
+	bareTrust    = []string{"Trust this folder? Codex", "Trust parent folder (", "Do you trust the contents of this project?"}
 	bareQuestion = []string{"Trust all and continue"}
 	bareSetup    = []string{"Yes, I agree to help improve Antigravity CLI"}
 )
