@@ -733,10 +733,13 @@ ConnectorDelivery {
   transport (relay|direct|local), grant (none|pending|live), grant_expires_unix,
   sealed (bytes: the child sealed to the connector proxy, relay only, <= 8 KiB),
   files [{name, value}]   -- a minted child or a federation token, `token`, <= 16 KiB
-  env [{name, value}]     -- stable values only; only the kind's env default carries env
+  env [{name, value}]     -- stable values only, on every live grant (the shim starts a local server with them)
   mcp_cache (bytes: JSON {protocolVersion, initialize, tools, fetched}),
   state (ok|broken|not_on_this_host), upstream_mcp, direct_origin,
-  direct_header, direct_format, scope }
+  direct_header, direct_format, scope,
+  env_default (bool, field 17: this entry is its kind's env default; guestd
+    exports only its env to the file BASH_ENV loads. Absent from an older
+    api, guestd treats every entry's env as the default's) }
 ```
 
 - `sealed` is opaque to hostd and guestd; only the proxy opens it

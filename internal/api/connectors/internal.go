@@ -1,0 +1,124 @@
+package connectors
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/heracraft/repose/internal/api/store"
+	cpc "github.com/heracraft/repose/internal/connproxyclient"
+	"github.com/heracraft/repose/internal/db"
+)
+
+// State is GET /internal/connector-proxy/state: the revoked seal ids whose
+// child has not expired, and every running guest's host. Read from
+// Postgres at each call, so an api restart serves it at once (F9).
+func (s *Service) State(ctx context.Context) (cpc.State, error) {
+	st := cpc.State{At: s.now().UnixMilli(), RevokedSID: []string{}, Placements: []cpc.Placement{}}
+	rows, err := s.Pool.Query(ctx, "select sid from connector_seals where revoked_at is not null and expires_at > $1 order by sid", s.now())
+	if err != nil {
+		return st, err
+	}
+	for rows.Next() {
+		var sid uuid.UUID
+		if err := rows.Scan(&sid); err != nil {
+			rows.Close()
+			return st, err
+		}
+		st.RevokedSID = append(st.RevokedSID, sid.String())
+	}
+	rows.Close()
+	rows, err = s.Pool.Query(ctx, "select guest_id, host_id from projects where state = 'running' and guest_id is not null and host_id is not null and destroyed_at is null order by guest_id")
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var g, h uuid.UUID
+		if err := rows.Scan(&g, &h); err != nil {
+			return st, err
+		}
+		st.Placements = append(st.Placements, cpc.Placement{GuestID: g.String(), HostID: h.String()})
+	}
+	return st, rows.Err()
+}
+
+// Keys is GET /internal/connector-proxy/keys, newest first.
+func (s *Service) Keys(ctx context.Context) (cpc.KeysResponse, error) {
+	out := cpc.KeysResponse{Keys: []cpc.KeyRow{}}
+	rows, err := s.Pool.Query(ctx, `select id, box_public, wrapped_seed, chain_mac, kv_key_version, created_at, active_at, retired_at from connector_proxy_keys order by created_at desc`)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k cpc.KeyRow
+		var id uuid.UUID
+		var created time.Time
+		var active, retired *time.Time
+		if err := rows.Scan(&id, &k.BoxPublic, &k.WrappedSeed, &k.ChainMAC, &k.KVKeyVersion, &created, &active, &retired); err != nil {
+			return out, err
+		}
+		k.ID, k.CreatedAt = id.String(), created.Unix()
+		if active != nil {
+			k.ActiveAt = active.Unix()
+		}
+		if retired != nil {
+			k.RetiredAt = retired.Unix()
+		}
+		out.Keys = append(out.Keys, k)
+	}
+	return out, rows.Err()
+}
+
+func unixOrNil(v int64) any {
+	if v == 0 {
+		return nil
+	}
+	return time.Unix(v, 0)
+}
+
+// PostKey is POST /internal/connector-proxy/keys: a new row stored as
+// given; for an id that exists, only active_at and retired_at change, and
+// a retired row loses its wrapped seed. The api cannot open any of it.
+func (s *Service) PostKey(ctx context.Context, k cpc.KeyRow) error {
+	id, err := uuid.Parse(k.ID)
+	if err != nil || len(k.BoxPublic) != 32 || k.CreatedAt == 0 {
+		return refuse(http.StatusBadRequest, "invalid_argument", "A key row needs an id, a 32-byte public key and a creation time.")
+	}
+	return db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		var pub []byte
+		err := tx.QueryRow(ctx, "select box_public from connector_proxy_keys where id = $1 for update", id).Scan(&pub)
+		switch {
+		case db.IsNoRows(err):
+			if _, err := tx.Exec(ctx, `insert into connector_proxy_keys (id, box_public, wrapped_seed, chain_mac, kv_key_version, created_at, active_at, retired_at)
+				values ($1, $2, $3, $4, $5, $6, $7, $8)`, id, k.BoxPublic, k.WrappedSeed, k.ChainMAC, k.KVKeyVersion, time.Unix(k.CreatedAt, 0), unixOrNil(k.ActiveAt), unixOrNil(k.RetiredAt)); err != nil {
+				return err
+			}
+			_, err = store.Audit(ctx, tx, "connector-proxy", "connector_proxy_key_rotate", id.String(), map[string]any{"active": k.ActiveAt != 0})
+			return err
+		case err != nil:
+			return err
+		}
+		if string(pub) != string(k.BoxPublic) {
+			return refuse(http.StatusConflict, "conflict", "That key id holds another public key.")
+		}
+		_, err = tx.Exec(ctx, `update connector_proxy_keys set active_at = coalesce($2, active_at), retired_at = coalesce($3, retired_at),
+			wrapped_seed = case when $3::timestamptz is not null then null else wrapped_seed end where id = $1`, id, unixOrNil(k.ActiveAt), unixOrNil(k.RetiredAt))
+		return err
+	})
+}
+
+// Event is POST /internal/connector-proxy/events.
+func (s *Service) Event(ctx context.Context, ev cpc.Event) error {
+	if ev.Kind != cpc.EventAuthFailed {
+		return refuse(http.StatusBadRequest, "invalid_argument", "Unknown event.")
+	}
+	id, err := uuid.Parse(ev.ConnectorID)
+	if err != nil {
+		return refuse(http.StatusBadRequest, "invalid_argument", "Unknown connector.")
+	}
+	return s.AuthFailed(ctx, id)
+}
