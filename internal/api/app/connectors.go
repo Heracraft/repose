@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/heracraft/repose/internal/api/connectors"
+	"github.com/heracraft/repose/internal/api/connectors/github"
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/oidc"
 	"github.com/heracraft/repose/internal/api/ops"
@@ -51,6 +52,20 @@ func (a *App) setupConnectors(ctx context.Context) error {
 	}
 	if a.cfg.STSEndpoint != "" {
 		c.STS = &connectors.HTTPSTS{Endpoint: a.cfg.STSEndpoint}
+	}
+	c.Secrets = a.sec
+	if a.cfg.GitHubAppKey != "" {
+		app, err := github.New(a.cfg.GitHubAppID, a.cfg.GitHubAppSlug, a.cfg.GitHubAppClientID, a.cfg.GitHubAppClientSecret, []byte(a.cfg.GitHubAppKey))
+		if err != nil {
+			return err
+		}
+		c.GitHub = app
+	}
+	if a.cfg.EntraAuthority != "" {
+		c.Entra = &connectors.HTTPEntra{Authority: a.cfg.EntraAuthority}
+	}
+	if a.cfg.GoogleSTSEndpoint != "" {
+		c.GoogleSTS = &connectors.HTTPGoogleSTS{Endpoint: a.cfg.GoogleSTSEndpoint}
 	}
 	c.Push = func(ctx context.Context, projectID uuid.UUID) error {
 		pid := projectID

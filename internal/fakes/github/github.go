@@ -1,0 +1,390 @@
+// Package github is a fake GitHub for the GitHub connector's tests (slice
+// D, DECISIONS I-1856): the App endpoints repose calls (installation
+// tokens, the installation, its repositories, revoking a token), the
+// install's code exchange and the user's installations, a remote MCP
+// server that takes an installation token as Bearer, and git's smart HTTP
+// info/refs, which records whose credential each git request carried.
+//
+// It refuses what GitHub refuses: an App JWT not signed by the App's key
+// or past 10 minutes, an unknown installation, a permission the
+// installation was not granted (422), a revoked or expired token, a code
+// used twice.
+package github
+
+import (
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// Installation is one installation of the App on the fake.
+type Installation struct {
+	ID           int64
+	Account      string
+	Repositories []string // owner/repo
+	// Permissions the owner granted the App on this installation.
+	Permissions map[string]string
+	// Users are the GitHub logins who can see it (GET /user/installations).
+	Users []string
+}
+
+// Mint is one installation token the fake made.
+type Mint struct {
+	Installation int64
+	Token        string
+	Permissions  map[string]string
+	Expires      time.Time
+}
+
+// Fake is the fake GitHub.
+type Fake struct {
+	srv *httptest.Server
+	pub *rsa.PublicKey
+	iss string
+	now func() time.Time
+
+	mu       sync.Mutex
+	inst     map[int64]*Installation
+	tokens   map[string]*Mint
+	revoked  []string
+	mints    []Mint
+	codes    map[string]string // code -> login
+	users    map[string]string // user token -> login
+	gitAuth  []GitRequest
+	mcpCalls []string
+	n        int
+	// UserTokensRevoked counts DELETE /applications/{client_id}/token.
+	UserTokensRevoked int
+}
+
+// GitRequest is one git info/refs request: the repository and the
+// credential it carried ("" for none).
+type GitRequest struct {
+	Repo     string
+	Service  string
+	Username string
+	Password string
+}
+
+// New starts a fake that trusts JWTs signed by the App's key pub with iss.
+func New(pub *rsa.PublicKey, iss string) *Fake {
+	f := &Fake{pub: pub, iss: iss, now: time.Now, inst: map[int64]*Installation{}, tokens: map[string]*Mint{}, codes: map[string]string{}, users: map[string]string{}}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	return f
+}
+
+// NewTLS starts the fake behind TLS (for git, whose credential helpers
+// answer only for https); Client trusts it.
+func NewTLS(pub *rsa.PublicKey, iss string) *Fake {
+	f := &Fake{pub: pub, iss: iss, now: time.Now, inst: map[int64]*Installation{}, tokens: map[string]*Mint{}, codes: map[string]string{}, users: map[string]string{}}
+	f.srv = httptest.NewTLSServer(http.HandlerFunc(f.serve))
+	return f
+}
+
+// URL is the fake's base URL, both api.github.com's and github.com's.
+func (f *Fake) URL() string { return f.srv.URL }
+
+// Client trusts the fake's certificate.
+func (f *Fake) Client() *http.Client { return f.srv.Client() }
+
+// Server is the httptest server (its certificate, for git).
+func (f *Fake) Server() *httptest.Server { return f.srv }
+
+// Close stops it.
+func (f *Fake) Close() { f.srv.Close() }
+
+// SetNow sets the fake's clock.
+func (f *Fake) SetNow(now func() time.Time) { f.mu.Lock(); f.now = now; f.mu.Unlock() }
+
+// AddInstallation adds an installation.
+func (f *Fake) AddInstallation(in Installation) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := in
+	f.inst[in.ID] = &cp
+}
+
+// RemoveInstallation uninstalls the App.
+func (f *Fake) RemoveInstallation(id int64) { f.mu.Lock(); delete(f.inst, id); f.mu.Unlock() }
+
+// AddCode makes code an install's code for login.
+func (f *Fake) AddCode(code, login string) { f.mu.Lock(); f.codes[code] = login; f.mu.Unlock() }
+
+// Mints are every installation token made, in order.
+func (f *Fake) Mints() []Mint { f.mu.Lock(); defer f.mu.Unlock(); return append([]Mint(nil), f.mints...) }
+
+// Revoked are the tokens revoked, in order.
+func (f *Fake) Revoked() []string { f.mu.Lock(); defer f.mu.Unlock(); return append([]string(nil), f.revoked...) }
+
+// GitRequests are the git requests seen.
+func (f *Fake) GitRequests() []GitRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]GitRequest(nil), f.gitAuth...)
+}
+
+// MCPCalls are the MCP methods called, as "method token-prefix".
+func (f *Fake) MCPCalls() []string { f.mu.Lock(); defer f.mu.Unlock(); return append([]string(nil), f.mcpCalls...) }
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func msg(w http.ResponseWriter, status int, m string) {
+	writeJSON(w, status, map[string]string{"message": m})
+}
+
+func bearer(r *http.Request) string {
+	a := r.Header.Get("Authorization")
+	for _, p := range []string{"Bearer ", "token "} {
+		if strings.HasPrefix(a, p) {
+			return strings.TrimPrefix(a, p)
+		}
+	}
+	return ""
+}
+
+func (f *Fake) appOK(r *http.Request) bool {
+	tok, err := jwt.Parse(bearer(r), func(*jwt.Token) (any, error) { return f.pub, nil },
+		jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer(f.iss), jwt.WithExpirationRequired(), jwt.WithTimeFunc(f.now))
+	if err != nil || !tok.Valid {
+		return false
+	}
+	exp, _ := tok.Claims.GetExpirationTime()
+	iat, _ := tok.Claims.GetIssuedAt()
+	return exp != nil && iat != nil && exp.Sub(iat.Time) <= 10*time.Minute
+}
+
+// liveToken returns the installation token's mint, unrevoked and
+// unexpired; f.mu is held.
+func (f *Fake) liveToken(r *http.Request) *Mint {
+	m := f.tokens[bearer(r)]
+	if m == nil || !f.now().Before(m.Expires) {
+		return nil
+	}
+	return m
+}
+
+func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	switch {
+	case r.Method == http.MethodPost && strings.HasPrefix(p, "/app/installations/") && strings.HasSuffix(p, "/access_tokens"):
+		f.mint(w, r, strings.TrimSuffix(strings.TrimPrefix(p, "/app/installations/"), "/access_tokens"))
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/app/installations/"):
+		if !f.appOK(r) {
+			msg(w, 401, "A JSON web token could not be decoded")
+			return
+		}
+		id, _ := strconv.ParseInt(strings.TrimPrefix(p, "/app/installations/"), 10, 64)
+		f.mu.Lock()
+		in := f.inst[id]
+		f.mu.Unlock()
+		if in == nil {
+			msg(w, 404, "Not Found")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": in.ID, "account": map[string]any{"login": in.Account}, "repository_selection": "selected", "suspended_at": nil})
+	case r.Method == http.MethodGet && p == "/installation/repositories":
+		f.mu.Lock()
+		m := f.liveToken(r)
+		var repos []string
+		if m != nil && f.inst[m.Installation] != nil {
+			repos = append(repos, f.inst[m.Installation].Repositories...)
+		}
+		f.mu.Unlock()
+		if m == nil {
+			msg(w, 401, "Bad credentials")
+			return
+		}
+		per, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		if per <= 0 || per > 100 {
+			per = 30
+		}
+		if page <= 0 {
+			page = 1
+		}
+		var out []map[string]any
+		for i := (page - 1) * per; i < len(repos) && i < page*per; i++ {
+			out = append(out, map[string]any{"full_name": repos[i]})
+		}
+		writeJSON(w, 200, map[string]any{"total_count": len(repos), "repositories": out})
+	case r.Method == http.MethodDelete && p == "/installation/token":
+		f.mu.Lock()
+		m := f.liveToken(r)
+		if m != nil {
+			delete(f.tokens, m.Token)
+			f.revoked = append(f.revoked, m.Token)
+		}
+		f.mu.Unlock()
+		if m == nil {
+			msg(w, 401, "Bad credentials")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodPost && p == "/login/oauth/access_token":
+		_ = r.ParseForm()
+		f.mu.Lock()
+		login, ok := f.codes[r.Form.Get("code")]
+		delete(f.codes, r.Form.Get("code"))
+		tok := ""
+		if ok {
+			f.n++
+			tok = fmt.Sprintf("ghu_fake%d", f.n)
+			f.users[tok] = login
+		}
+		f.mu.Unlock()
+		if !ok {
+			writeJSON(w, 200, map[string]string{"error": "bad_verification_code"})
+			return
+		}
+		writeJSON(w, 200, map[string]string{"access_token": tok, "token_type": "bearer"})
+	case r.Method == http.MethodGet && p == "/user/installations":
+		f.mu.Lock()
+		login, ok := f.users[bearer(r)]
+		var out []map[string]any
+		for _, in := range f.inst {
+			for _, u := range in.Users {
+				if ok && u == login {
+					out = append(out, map[string]any{"id": in.ID})
+				}
+			}
+		}
+		f.mu.Unlock()
+		if !ok {
+			msg(w, 401, "Bad credentials")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"total_count": len(out), "installations": out})
+	case r.Method == http.MethodDelete && strings.HasPrefix(p, "/applications/") && strings.HasSuffix(p, "/token"):
+		var b struct {
+			AccessToken string `json:"access_token"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		f.mu.Lock()
+		delete(f.users, b.AccessToken)
+		f.UserTokensRevoked++
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	case strings.HasPrefix(p, "/mcp"):
+		f.mcp(w, r)
+	case strings.HasSuffix(p, "/info/refs"):
+		f.git(w, r)
+	default:
+		msg(w, 404, "Not Found")
+	}
+}
+
+func (f *Fake) mint(w http.ResponseWriter, r *http.Request, idStr string) {
+	if !f.appOK(r) {
+		msg(w, 401, "A JSON web token could not be decoded")
+		return
+	}
+	id, _ := strconv.ParseInt(idStr, 10, 64)
+	var body struct {
+		Permissions map[string]string `json:"permissions"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	in := f.inst[id]
+	if in == nil {
+		msg(w, 404, "Not Found")
+		return
+	}
+	for k, v := range body.Permissions {
+		g := in.Permissions[k]
+		if g == "" || (v == "write" && g != "write") {
+			msg(w, 422, "The permissions requested are not granted to this installation.")
+			return
+		}
+	}
+	f.n++
+	m := &Mint{Installation: id, Token: fmt.Sprintf("ghs_fake%04d", f.n), Permissions: body.Permissions, Expires: f.now().Add(time.Hour).UTC().Truncate(time.Second)}
+	f.tokens[m.Token] = m
+	f.mints = append(f.mints, *m)
+	writeJSON(w, 201, map[string]any{"token": m.Token, "expires_at": m.Expires.Format(time.RFC3339), "permissions": m.Permissions, "repository_selection": "selected"})
+}
+
+// mcp answers initialize, notifications/initialized and tools/list for a
+// live installation token, and 401 with WWW-Authenticate otherwise, as
+// GitHub's remote server answers an anonymous client.
+func (f *Fake) mcp(w http.ResponseWriter, r *http.Request) {
+	var m struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&m)
+	f.mu.Lock()
+	t := f.liveToken(r)
+	pre := bearer(r)
+	if len(pre) > 8 {
+		pre = pre[:8]
+	}
+	f.mcpCalls = append(f.mcpCalls, m.Method+" "+pre)
+	f.mu.Unlock()
+	if t == nil {
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+f.srv.URL+`/.well-known/oauth-protected-resource/mcp/"`)
+		msg(w, 401, "bad credentials")
+		return
+	}
+	w.Header().Set("Mcp-Session-Id", "fake-session")
+	switch m.Method {
+	case "initialize":
+		writeJSON(w, 200, map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]any{"name": "github-mcp-server", "version": "fake"}}})
+	case "tools/list":
+		writeJSON(w, 200, map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": map[string]any{"tools": []map[string]any{
+			{"name": "get_file_contents", "inputSchema": map[string]any{"type": "object"}},
+			{"name": "create_pull_request", "inputSchema": map[string]any{"type": "object"}},
+		}}})
+	default:
+		w.WriteHeader(http.StatusAccepted)
+	}
+}
+
+// git answers info/refs: 401 with a Basic challenge until a credential
+// comes, then records it and answers 403 (the fake keeps no repository),
+// which ends git's attempt after the credential was used.
+func (f *Fake) git(w http.ResponseWriter, r *http.Request) {
+	repo := strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), "/info/refs"), ".git")
+	gr := GitRequest{Repo: repo, Service: r.URL.Query().Get("service")}
+	if a := r.Header.Get("Authorization"); strings.HasPrefix(a, "Basic ") {
+		b, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(a, "Basic "))
+		gr.Username, gr.Password, _ = strings.Cut(string(b), ":")
+	}
+	f.mu.Lock()
+	f.gitAuth = append(f.gitAuth, gr)
+	f.mu.Unlock()
+	if gr.Username == "" {
+		w.Header().Set("WWW-Authenticate", `Basic realm="GitHub"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = w.Write([]byte("recorded\n"))
+}
+
+// Repos returns an installation's repositories sorted, for assertions.
+func (f *Fake) Repos(id int64) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	in := f.inst[id]
+	if in == nil {
+		return nil
+	}
+	out := append([]string(nil), in.Repositories...)
+	sort.Strings(out)
+	return out
+}

@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/heracraft/repose/internal/api/oidc"
+	"github.com/heracraft/repose/internal/api/secrets"
 	"github.com/heracraft/repose/internal/api/store"
 	cn "github.com/heracraft/repose/internal/connectors"
 	cpc "github.com/heracraft/repose/internal/connproxyclient"
@@ -73,6 +74,18 @@ type Service struct {
 	// Gate: true refuses every account whose users.connectors_enabled is
 	// false with connectors_not_enabled (DECISIONS I-1862).
 	Gate bool
+	// Slice D (direct.go, githubapp.go, federate_*.go). Secrets seals a
+	// minted child the guest needs in clear (GitHub, Cloudflare) under the
+	// account's data key; nil leaves those grants pending. GitHub is
+	// repose's GitHub App; nil: GitHub cannot connect or grant. Entra and
+	// GoogleSTS are the Azure and GCP connect checks; nil skips them.
+	// Provider is the client for providers' own MCP servers, for the
+	// cache of a direct connector; nil is a 20 s default.
+	Secrets   *secrets.Store
+	GitHub    GitHubApp
+	Entra     Entra
+	GoogleSTS GoogleSTS
+	Provider  *http.Client
 }
 
 func (s *Service) now() time.Time {
@@ -194,8 +207,16 @@ func (s *Service) sealParent(ctx context.Context, q store.Querier, id, userID uu
 	if err != nil {
 		return nil, uuid.Nil, err
 	}
-	p := cn.Parent{ConnectorID: id.String(), AccountID: userID.String(), Kind: kind, Upstream: inputs["url"],
+	p := cn.Parent{ConnectorID: id.String(), AccountID: userID.String(), Kind: kind, Upstream: def.ParentUpstream(inputs),
 		Inject: cn.InjectSpec{Header: def.Inject.Header, Fmt: def.Inject.Format, Token: token}}
+	for _, k := range def.ParentInputs {
+		if inputs[k] != "" {
+			if p.Mint == nil {
+				p.Mint = map[string]string{}
+			}
+			p.Mint[k] = inputs[k]
+		}
+	}
 	for _, sc := range def.Scopes {
 		if in := def.ScopeInput(sc.Name, "id"); in != nil && inputs[in.Name] != "" {
 			if p.Mint == nil {
@@ -230,7 +251,10 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 	def := cn.Lookup(kind)
 	switch def.Method {
 	case cn.MethodFederate:
-		if kind != cn.KindAWS || s.STS == nil {
+		if kind != cn.KindAWS {
+			return nil, s.checkFederated(ctx, id, kind, inputs)
+		}
+		if s.STS == nil {
 			return nil, nil
 		}
 		if s.Issuer == nil {
@@ -261,9 +285,12 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 	if s.Proxy == nil {
 		return nil, errNoProxy
 	}
+	if !def.HasParent {
+		return s.checkDirect(ctx, id, kind, inputs, nil)
+	}
 	req := cpc.CheckRequest{ConnectorID: id.String(), Kind: string(kind), Parent: sealed, MCPPath: def.MCPPath}
 	for _, c := range def.Checks {
-		req.Checks = append(req.Checks, cpc.Check{Method: c.Method, Path: c.Path})
+		req.Checks = append(req.Checks, cpc.Check{Method: c.Method, Path: cn.CheckPath(c.Path, inputs)})
 	}
 	res, err := s.Proxy.Check(ctx, req)
 	if errors.Is(err, cpc.ErrUnreachable) {
@@ -274,6 +301,9 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 	}
 	if !res.OK {
 		return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: checkMessage(res.Code, res.Status, def), Detail: map[string]any{"reason": res.Code, "status": res.Status}}
+	}
+	if def.Transport == cn.TransportDirect {
+		return s.checkDirect(ctx, id, kind, inputs, sealed)
 	}
 	return res.MCPCache, nil
 }
@@ -328,6 +358,9 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 	if def == nil {
 		return nil, refuse(http.StatusBadRequest, "invalid", "Repose cannot connect "+in.Kind+" yet.")
 	}
+	if def.SetupOnly {
+		return nil, refuse(http.StatusBadRequest, "invalid", "Connect "+def.Title+" from its page under Settings, Connectors.")
+	}
 	if in.Name == "" {
 		in.Name = string(kind)
 	}
@@ -357,7 +390,7 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 		}
 		keyID = &k
 	}
-	cache, err := s.check(ctx, id, kind, inputs, sealed)
+	cache, err := s.check(withCheckUser(ctx, userID), id, kind, inputs, sealed)
 	status, reason := cn.StatusOK, ""
 	if err != nil {
 		// A federated connector is kept when its check fails: the trust
@@ -411,7 +444,7 @@ func (s *Service) Check(ctx context.Context, userID uuid.UUID, name string) (*Vi
 	if err != nil {
 		return nil, err
 	}
-	cache, cerr := s.check(ctx, r.ID, r.Kind, r.Inputs, r.Sealed)
+	cache, cerr := s.check(withCheckUser(ctx, userID), r.ID, r.Kind, r.Inputs, r.Sealed)
 	var e *Error
 	switch {
 	case cerr == nil:
@@ -460,6 +493,9 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 	inputs := r.Inputs
 	sealed, keyID := r.Sealed, r.SealedKeyID
 	recheck := false
+	if in.Inputs != nil && def.SetupOnly {
+		return nil, refuse(http.StatusBadRequest, "invalid", def.Title+" sets this connector's details itself. Install the app again to change them.")
+	}
 	if in.Inputs != nil {
 		merged := map[string]string{}
 		for k, v := range r.Inputs {
@@ -496,10 +532,12 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 		recheck, replaced = true, true
 	} else if in.Inputs != nil && def.HasParent && inputs["url"] != r.Inputs["url"] {
 		return nil, refuse(http.StatusBadRequest, "invalid", "Paste the token again with a new address.")
+	} else if in.Inputs != nil && def.HasParent && parentInputsChanged(def, r.Inputs, inputs) {
+		return nil, refuse(http.StatusBadRequest, "invalid", "Paste the token again with the new details.")
 	}
 	var cache []byte
 	if recheck {
-		cache, err = s.check(ctx, r.ID, r.Kind, inputs, sealed)
+		cache, err = s.check(withCheckUser(ctx, userID), r.ID, r.Kind, inputs, sealed)
 		if err != nil {
 			return nil, err
 		}

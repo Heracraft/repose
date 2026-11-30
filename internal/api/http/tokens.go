@@ -133,6 +133,8 @@ var tokenNever = map[string]string{
 	"POST /v1/me/connectors/{name}/check":                  "connectors",
 	"PUT /v1/me/connectors/{name}/projects":                "connectors",
 	"PUT /v1/me/connectors/{name}/standing":                "connectors",
+	"GET /v1/connectors/github/install-url":                "connectors",
+	"POST /v1/connectors/github/setup":                     "connectors",
 	"POST /v1/projects/{id}/connector-grants":              "connector grants",
 	"DELETE /v1/projects/{id}/connector-grants/{grant_id}": "connector grants",
 	"DELETE /v1/hosts/{id}":                                "your hosts",

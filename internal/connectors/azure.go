@@ -1,0 +1,80 @@
+package connectors
+
+import (
+	"regexp"
+	"strings"
+)
+
+// Azure: federated (proposal §11.6). Per scope, an app registration or a
+// user-assigned managed identity in the owner's tenant holds a federated
+// credential for repose's issuer, https://id.repose.run, with that scope's
+// `sub` and the audience api://AzureADTokenExchange (DECISIONS I-1854).
+// Nothing secret is stored. The guest gets a federation token file and the
+// stable env WorkloadIdentityCredential reads; the shim starts the pinned
+// Azure MCP Server, which Microsoft does not host.
+func init() {
+	register(&Definition{
+		Kind:      KindAzure,
+		Title:     "Azure",
+		Method:    MethodFederate,
+		Transport: TransportLocal,
+		Inputs: []Input{
+			{Name: "tenant_id", Label: "Tenant id", Required: true, Kind: "id", Clean: azureGUID("The tenant id")},
+			{Name: "viewer_client_id", Label: "Viewer client id", Kind: "id", Scope: "viewer", Clean: azureGUID("The viewer client id")},
+			{Name: "editor_client_id", Label: "Editor client id", Kind: "id", Scope: "editor", Clean: azureGUID("The editor client id")},
+			{Name: "audience", Label: "Audience", Kind: "text", Default: AzureAudience},
+		},
+		Scopes: []Scope{
+			{Name: "viewer", Description: "The viewer identity's role assignments"},
+			{Name: "editor", Description: "The editor identity's role assignments"},
+		},
+		Env: []EnvVar{
+			{Name: "AZURE_CLIENT_ID", Value: "{scope_id}"},
+			{Name: "AZURE_TENANT_ID", Value: "{input:tenant_id}"},
+			{Name: "AZURE_FEDERATED_TOKEN_FILE", Value: "{file}"},
+		},
+		Local: &Local{
+			// Measured 2026-11-30 (cn-more): @azure/mcp 3.0.0 (2026-10-12,
+			// the newest stable; npm's latest tag is a 4.0 beta) lists 69
+			// tools with no credential, and its default credential chain
+			// has no WorkloadIdentityCredential, so it is named; a first
+			// run fills about 214 MB of npm cache.
+			Command: "npx",
+			Args:    []string{"-y", "@azure/mcp@3.0.0", "server", "start"},
+			Env: []EnvVar{
+				{Name: "AZURE_TOKEN_CREDENTIALS", Value: "WorkloadIdentityCredential"},
+				{Name: "AZURE_MCP_COLLECT_TELEMETRY", Value: "false"},
+			},
+		},
+		Steps: []string{
+			"For each scope, make an app registration or a user-assigned managed identity and give it the role assignments that scope means.",
+			"Paste the tenant id and each identity's client id here, then add the federated credential this connector's page shows to each identity.",
+		},
+	})
+}
+
+// AzureAudience is the audience every Azure federated credential names.
+const AzureAudience = "api://AzureADTokenExchange"
+
+var guidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func azureGUID(label string) func(string) (string, error) {
+	return func(v string) (string, error) {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if !guidRe.MatchString(v) {
+			return "", &ErrInput{Message: label + " is a GUID, like 00000000-0000-0000-0000-000000000000."}
+		}
+		return v, nil
+	}
+}
+
+// digits accepts a decimal id, such as a GitHub installation id.
+func digits(label string) func(string) (string, error) {
+	return func(v string) (string, error) {
+		v = strings.TrimSpace(v)
+		if v == "" || len(v) > 20 || strings.Trim(v, "0123456789") != "" {
+			return "", &ErrInput{Message: label + " is a number."}
+		}
+		return v, nil
+	}
+}

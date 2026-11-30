@@ -21,6 +21,10 @@ type Setup struct {
 	Scopes     []SetupScope `json:"scopes"`
 	Template   string       `json:"template,omitempty"`
 	ConsoleURL string       `json:"console_url,omitempty"`
+	// Commands is a shell script that makes the setup with the
+	// provider's CLI (az, gcloud; slice D), titled CommandsTitle.
+	Commands      string `json:"commands,omitempty"`
+	CommandsTitle string `json:"commands_title,omitempty"`
 }
 
 // SetupScope is one scope's subject and the role the template names.
@@ -29,6 +33,12 @@ type SetupScope struct {
 	Sub      string `json:"sub"`
 	RoleName string `json:"role_name,omitempty"`
 	Policy   string `json:"policy,omitempty"`
+	// Azure: the identity whose federated credential names Sub, and that
+	// credential as az takes it. GCP: the principal the scope's roles are
+	// granted to (slice D).
+	ClientID   string `json:"client_id,omitempty"`
+	Credential string `json:"credential,omitempty"`
+	Principal  string `json:"principal,omitempty"`
 }
 
 // awsPolicies are the managed policies the template's roles start with.
@@ -70,6 +80,12 @@ func (s *Service) SetupFor(ctx context.Context, userID uuid.UUID, name string) (
 			ss.Policy = awsPolicies[sc.Name]
 		}
 		out.Scopes = append(out.Scopes, ss)
+	}
+	switch r.Kind {
+	case cn.KindAzure:
+		azureSetup(r, out)
+	case cn.KindGCP:
+		gcpSetup(r, out)
 	}
 	if r.Kind == cn.KindAWS {
 		out.Template = awsTemplate(iss, out.Audience, out.Scopes)

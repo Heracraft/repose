@@ -41,6 +41,7 @@ func (s *Service) Tick(ctx context.Context) error {
 			push[g.ProjectID] = true
 		}
 	}
+	s.tickDirect(ctx, push)
 	rows, err := s.Pool.Query(ctx, `select distinct g.project_id from connector_grants g join connectors c on c.id = g.connector_id join projects p on p.id = g.project_id
 		where g.ended_at is null and c.kind = any($1) and p.state = 'running' and p.resting_since is null
 		and (g.token_pushed_at is null or g.token_pushed_at <= $2)`, federatedKinds(), now.Add(-tokenStale))
