@@ -31,6 +31,9 @@ type ServerStatus struct {
 	Missing  []string          `json:"missing,omitempty"`
 	Skipped  map[string]string `json:"skipped,omitempty"`
 	Checkout string            `json:"checkout,omitempty"`
+	// Connector is the connector the row comes from or was adopted by
+	// (DECISIONS I-1846, I-1848).
+	Connector string `json:"connector,omitempty"`
 }
 
 // layer is where an agent's entry was found.
@@ -61,6 +64,7 @@ func ReadStatus(p Paths) (*Status, error) {
 		return r
 	}
 	wants := map[string]*Rendered{}
+	foundBy := map[string][]found{}
 	for _, agent := range Agents {
 		want := reg.Render(agent)
 		wants[agent] = want
@@ -106,7 +110,9 @@ func ReadStatus(p Paths) (*Status, error) {
 			}
 			return FromMachine
 		}
-		for _, f := range agentEntries(p, agent, checkouts, fromOf) {
+		entries := agentEntries(p, agent, checkouts, fromOf)
+		foundBy[agent] = entries
+		for _, f := range entries {
 			r := row(key(f))
 			if !contains(r.Agents, agent) {
 				r.Agents = append(r.Agents, agent)
@@ -114,9 +120,13 @@ func ReadStatus(p Paths) (*Status, error) {
 		}
 	}
 	// Registry servers no agent has still get a row, so the reason shows.
-	all, _ := reg.list(true)
+	all, taken := reg.list(true)
 	for _, l := range all {
-		k := key{l.Name, l.From, ""}
+		from := l.From
+		if from == fromConnector {
+			from = FromRepose
+		}
+		k := key{l.Name, from, ""}
 		if l.Project != "" {
 			k.checkout = l.Project
 		}
@@ -129,6 +139,17 @@ func ReadStatus(p Paths) (*Status, error) {
 			continue
 		}
 		row(k)
+	}
+	// A connector whose name the user's own entry holds gets a row that
+	// says so (I-1848).
+	for _, t := range taken {
+		if _, ok := reg.Connectors[t.Name]; ok && strings.HasPrefix(t.Reason, YoursWinsPrefix) {
+			r := row(key{t.Name, FromRepose, ""})
+			r.Connector = t.Name
+			if r.State == "" {
+				r.State = t.Reason
+			}
+		}
 	}
 	for _, s := range reg.Laptop.Skipped {
 		if _, ok := reg.Forward[s.Name]; ok {
@@ -172,6 +193,28 @@ func ReadStatus(p Paths) (*Status, error) {
 				parts = append(parts, "laptop not connected")
 			}
 		}
+		// Connectors (proposal §3.5): the delivery's state, or the
+		// connector that adopted a laptop server.
+		conn := ""
+		for _, agent := range Agents {
+			if c := wants[agent].Connector[k.name]; c != "" && (wants[agent].From[k.name] == k.from || k.checkout != "") {
+				conn = c
+				break
+			}
+		}
+		if conn == "" && r.Connector != "" {
+			conn = r.Connector
+		}
+		if e, ok := reg.Connectors[conn]; ok && conn != "" {
+			r.Connector = conn
+			r.Needs = nil // an adopted server drops the laptop's headers
+			r.Missing = nil
+			if k.from == FromRepose && !strings.HasPrefix(r.State, YoursWinsPrefix) {
+				parts = append(parts, ConnectorState(e))
+			} else if k.from != FromRepose {
+				parts = append(parts, "through connector "+conn)
+			}
+		}
 		needsSkip := ""
 		if len(r.Needs) > 0 {
 			parts = append(parts, "needs "+strings.Join(r.Needs, ", "))
@@ -194,6 +237,24 @@ func ReadStatus(p Paths) (*Status, error) {
 				}
 				if _, meant := wants[agent].User[k.name]; reason == "" && meant {
 					reason = heldReason(p, rendered.Agents[agent], agent, k.name)
+				}
+				if r.Connector != "" && k.from == FromRepose {
+					if strings.HasPrefix(r.State, YoursWinsPrefix) {
+						continue // said once for every agent
+					}
+					if reason == "" || strings.HasPrefix(reason, YoursWinsPrefix) {
+						// The agent's own entry of that name keeps it.
+						for _, f := range foundBy[agent] {
+							if f.name == k.name && f.from == FromProject {
+								reason = YoursWins(FromProject)
+								break
+							}
+							if f.name == k.name && f.from == FromMachine {
+								reason = YoursWinsPrefix + agent + "'s own config"
+								break
+							}
+						}
+					}
 				}
 				if reason != "" {
 					if r.Skipped == nil {

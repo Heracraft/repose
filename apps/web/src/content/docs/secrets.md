@@ -240,10 +240,20 @@ Your Claude Code setup is copied too, with the keys that hold credentials taken 
 - **Not your other projects.** Each is a separate machine, and the network stops them from reaching each other. Your [Claude Code login](/docs/agents#log-in) and your [account's secrets](#secrets-for-every-project) are the exceptions; a hook or a setting an agent writes stays on its machine.
 - **Not your laptop.** Nothing on the machine can open a connection to it. A tunnel you open is the exception: a [Chrome bridge](/docs/your-chrome#what-the-agents-can-and-cant-do-in-your-chrome) hands anything on the machine your logged-in Chrome, [`repose mcp forward`](/docs/agents#mcp-servers) runs a server on your laptop for the agents to call, and a port in [`forward.reverse`](/docs/machine#your-laptops-ports-on-the-machine) is a plain pipe to that port on your laptop for as long as you're attached.
 
+## Connectors
+
+A [connector](/docs/connectors)'s token is kept in two places, and neither can read it alone:
+
+- **repose's database**, sealed to the connector proxy's key, which only the proxy can open. A database copy or a backup reveals nothing.
+- **The machine**, for a live grant: a sealed copy of its own, bound to that machine, project and account, that ends with the grant. The machine sends it with each request through `http://127.0.0.1:9228`, and the proxy opens it, adds the token, and keeps nothing once the request is done.
+
+The proxy runs on repose's control servers, never on the machine or the server it runs on. An AWS connector stores no secret: the machine holds an hour-long token from repose's identity provider in `/run/repose/connectors/aws/token`, which ends when the grant does. Nothing of a connector is copied to your laptop, and nothing is kept on the machine past a stop.
+
 ## What repose stores
 
 - Your account (GitHub login, email), and each project's name, git remote, size, state, configuration and build logs.
 - Named secrets, encrypted with a key for your account that is itself protected by a key in Azure Key Vault.
+- Connectors: their names, addresses and role ARNs, their tokens sealed to the connector proxy, and every grant with who gave it. The proxy sees the requests an agent makes through a connector, in memory, and keeps none of them.
 - Once a minute, for billing and abuse detection: whether the machine is running, CPU, memory, network and disk use, and the names of running processes. Never a process's arguments or environment. The same sample carries which agents are running, in which window, and each one's [state](/docs/agents#agent-states).
 - Agent events: which agent, what kind of event, and the summary the agent wrote. The messages and questions [agents send you](/docs/notifications#agents-can-message-you-and-ask-questions) are stored with your answers.
 

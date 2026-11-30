@@ -26,6 +26,9 @@ type Rendered struct {
 	Skipped []Skip
 	// Retired is name -> values earlier bases wrote, which sync replaces.
 	Retired map[string][]any
+	// Connector is name -> the connector it renders as: a connector's own
+	// entry, or a laptop server adopted by one (I-1846, I-1848).
+	Connector map[string]string
 	// Legacy is name -> the native shape an earlier base wrote for a
 	// carried server that now starts through the launcher or is left out
 	// (DECISIONS I-555, amended): sync replaces it as its own, and status
@@ -52,7 +55,7 @@ func (r *Rendered) replaceable() map[string][]any {
 
 // Render is the registry as agent's config entries.
 func (r *Registry) Render(agent string) *Rendered {
-	out := &Rendered{Agent: agent, User: map[string]any{}, From: map[string]string{}, Retired: map[string][]any{}, Legacy: map[string][]any{}}
+	out := &Rendered{Agent: agent, User: map[string]any{}, From: map[string]string{}, Retired: map[string][]any{}, Legacy: map[string][]any{}, Connector: map[string]string{}}
 	ls, taken := r.list(agent == "claude")
 	out.Skipped = append(out.Skipped, taken...)
 	for _, l := range ls {
@@ -63,6 +66,11 @@ func (r *Registry) Render(agent string) *Rendered {
 			// the reader's file, so its platform servers go in the reader's
 			// file like Codex's, where a `disabled: true` turns one off
 			// (I-1050).
+			continue
+		}
+		if l.From == fromConnector && agent == "claude" && r.ProjectNames[l.Name] {
+			// Claude Code's project scope outranks its user scope.
+			out.Skipped = append(out.Skipped, Skip{l.Name, YoursWins(FromProject)})
 			continue
 		}
 		v, reason := renderOne(agent, l, r.SecretsDir, false)
@@ -99,7 +107,14 @@ func (r *Registry) Render(agent string) *Rendered {
 			out.User[l.Name] = v
 		}
 		if _, ok := out.From[l.Name]; !ok {
-			out.From[l.Name] = l.From
+			from := l.From
+			if from == fromConnector {
+				from = FromRepose
+			}
+			out.From[l.Name] = from
+		}
+		if l.Connector != "" {
+			out.Connector[l.Name] = l.Connector
 		}
 	}
 	for name, vals := range r.Platform.Retired {
@@ -121,6 +136,12 @@ func (r *Registry) Render(agent string) *Rendered {
 func renderOne(agent string, l logical, secretsDir string, native bool) (any, string) {
 	if l.From == FromForward {
 		return renderForward(agent, l.Name), ""
+	}
+	if l.From == fromConnector || (l.Connector != "" && !native) {
+		// The shim, never the URL: no agent can start OAuth against a
+		// connector (I-1850), and an adopted server drops the laptop's
+		// headers and their secrets (I-1848).
+		return renderConnector(agent, l.Connector), ""
 	}
 	s := l.Server
 	if s == nil {

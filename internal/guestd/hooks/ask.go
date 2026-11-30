@@ -61,6 +61,12 @@ type AskPayload struct {
 	// Link and LinkLabel are `--link URL --label TEXT` (DECISIONS I-931).
 	Link      string `json:"link,omitempty"`
 	LinkLabel string `json:"link_label,omitempty"`
+	// Grant asks for a grant of the named connector (DECISIONS I-1852),
+	// with GrantScope (empty: the kind's default) and GrantDurationS (0:
+	// the default); it takes no Options.
+	Grant          string `json:"grant,omitempty"`
+	GrantScope     string `json:"grant_scope,omitempty"`
+	GrantDurationS uint32 `json:"grant_duration_s,omitempty"`
 }
 
 // AskState is what POST /ask and GET /ask/{id} answer, and one entry of
@@ -77,6 +83,9 @@ type AskState struct {
 	// echoes it, so a repose-ask that asked for a secret knows this
 	// guestd took the question as one and not as a written answer.
 	Secret string `json:"secret,omitempty"`
+	// Grant is the connector a grant question asks for (I-1852), echoed
+	// so a repose-ask --grant knows this guestd took it as one.
+	Grant string `json:"grant,omitempty"`
 }
 
 // AskList is GET /ask.
@@ -119,6 +128,16 @@ func (s *Server) EnableAsk(q *questions.Store, msg Sink) {
 // open now: only while the hostd that last pinged said it relays the
 // secret's name (DECISIONS I-929).
 func (s *Server) SetSecretRelay(relays func() bool) { s.secretRelay = relays }
+
+// SetGrantRelay tells the ask routes whether a `repose-ask --grant` may
+// open now: only while the hostd that last pinged said it relays grant
+// questions (DECISIONS I-1852).
+func (s *Server) SetGrantRelay(relays func() bool) { s.grantRelay = relays }
+
+// SetGrantCheck gives the ask routes the machine's connectors: check
+// answers "" when a grant of connector at scope may be asked for, else
+// the refusal's code (no_such_connector, invalid_scope).
+func (s *Server) SetGrantCheck(check func(connector, scope string) string) { s.grantCheck = check }
 
 // callerAgent is the agent a notify or an ask is attributed to: the one the
 // client named if it is one of the six, else "shell".
@@ -201,8 +220,25 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if p.Grant != "" {
+		if len(p.Options) > 0 || p.Secret != "" || !questions.ValidGrant(p.Grant, p.GrantScope) {
+			s.reject(w, r, http.StatusBadRequest, "invalid_question")
+			return
+		}
+		if s.grantRelay == nil || !s.grantRelay() {
+			s.reject(w, r, http.StatusConflict, "grant_not_relayed")
+			return
+		}
+		if s.grantCheck != nil {
+			if code := s.grantCheck(p.Grant, p.GrantScope); code != "" {
+				s.reject(w, r, http.StatusNotFound, code)
+				return
+			}
+		}
+	}
 	q, repeat, err := s.questions.OpenAsk(questions.Question{Agent: agent, Window: window, AgentProc: proc, Text: p.Text, Options: p.Options,
-		Secret: p.Secret, LinkURL: link.URL, LinkLabel: link.Label, RequestID: questions.Clean(p.RequestID, RequestIDCap)}, time.Duration(p.TimeoutS)*time.Second)
+		Secret: p.Secret, LinkURL: link.URL, LinkLabel: link.Label, RequestID: questions.Clean(p.RequestID, RequestIDCap),
+		Grant: p.Grant, GrantScope: p.GrantScope, GrantDurationS: p.GrantDurationS}, time.Duration(p.TimeoutS)*time.Second)
 	switch {
 	case errors.Is(err, questions.ErrTooMany):
 		s.reject(w, r, http.StatusTooManyRequests, "too_many_questions")
@@ -222,7 +258,7 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.log.Info("agent question opened", "event", "agent_question", "agent", agent, "question_id", q.ID,
-		"options", len(q.Options), "has_secret", q.Secret != "", "timeout_s", q.TimeoutS, "text_bytes", len(q.Text))
+		"options", len(q.Options), "has_secret", q.Secret != "", "is_grant", q.Grant != "", "timeout_s", q.TimeoutS, "text_bytes", len(q.Text))
 	writeState(w, http.StatusCreated, q)
 }
 
@@ -393,5 +429,5 @@ func (s *Server) handleAskCancelMany(w http.ResponseWriter, r *http.Request) {
 func writeState(w http.ResponseWriter, status int, q questions.Question) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(AskState{ID: q.ID, State: q.State, Answer: q.Answer, Reason: q.Reason, Expires: q.Expires, Secret: q.Secret}) // the asker went away
+	_ = json.NewEncoder(w).Encode(AskState{ID: q.ID, State: q.State, Answer: q.Answer, Reason: q.Reason, Expires: q.Expires, Secret: q.Secret, Grant: q.Grant}) // the asker went away
 }

@@ -27,12 +27,16 @@ func init() {
 		// them), so this proves both the address and the token.
 		Checks: []Check{{Method: "GET", Path: "/api/serviceaccounts/search?perpage=1"}},
 		Local: &Local{
-			// Pinned by slice C's measurement (F19).
+			// Pinned by slice C's measurement (F19, 2026-11-30): 2.2.0
+			// (2026-11-02) takes an http:// GRAFANA_URL with a path and
+			// sends the placeholder as "Bearer repose-connector". Usage
+			// statistics off: a tenant's machine reports nothing.
 			Command: "uvx",
-			Args:    []string{"mcp-grafana==0.7.10", "-t", "stdio"},
+			Args:    []string{"mcp-grafana==2.2.0", "-t", "stdio"},
 			Env: []EnvVar{
 				{Name: "GRAFANA_URL", Value: "http://127.0.0.1:9228/{name}"},
 				{Name: "GRAFANA_SERVICE_ACCOUNT_TOKEN", Value: Placeholder},
+				{Name: "GRAFANA_USAGE_STATS", Value: "disabled"},
 			},
 		},
 		Steps: []string{

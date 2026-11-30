@@ -1,0 +1,127 @@
+---
+title: Connectors
+description: Connect Coolify, Grafana or AWS once for your account, and let a project's agents use it under a grant, without the machine ever holding the token.
+section: Using repose
+order: 14.2
+---
+
+A connector is one provider account, connected once for your whole repose account. Every agent on a project's machine sees it as an MCP server of the same name. A call through it works while that machine has a **grant**: permission for one project's machine to use one connector, at one scope, until a time. An agent asks for a grant with `repose-ask --grant`; you can also give one yourself.
+
+The machine never holds a Coolify or Grafana token. It holds a sealed copy that only repose's connector proxy can open, and the proxy adds the token to each request on its way to your provider. An AWS connector stores nothing secret at all: AWS trusts repose as an identity provider, and the machine gets a token that lasts an hour.
+
+## Connect a provider
+
+On the dashboard, open **Settings**, **Connectors**, and pick the provider. The page lists the steps and checks the connection before it saves it. From your laptop:
+
+```
+$ repose connectors add coolify --url https://coolify.example.com
+Coolify token: ****************************************
+Connected coolify (Coolify).
+```
+
+The token is asked for, or read from a pipe; it is never an argument. The name is the provider's unless you give one (`repose connectors add coolify coolify-read`). It is also the MCP server's name on every machine, so two accounts at one provider need two names. A name is 2 to 32 lower-case letters, digits and dashes, starting with a letter, and can't be one repose uses (`playwright`, `chrome-devtools`, `repose-agents`, `sync`, `run`, `status`, `hold`, `help`, `relay`).
+
+A connector belongs to the account. Every project can ask for a grant of it unless you narrow it to a list of projects on its dashboard page; a project left off the list doesn't see it at all.
+
+### Coolify
+
+1. In Coolify, under **Settings**, **Advanced**, turn on API access and **API and MCP**.
+2. Check that MCP is on for your team.
+3. Under **Keys & Tokens**, **API Tokens**, make a token with the permissions agents should have.
+4. Paste the address and the token.
+
+Agents get Coolify's own MCP server, at `https://<your Coolify>/mcp`. The token's permissions are the grant's scope: for a read-only grant and a deploy grant, connect two tokens as two connectors, such as `coolify-read` and `coolify`. A token with write permission can deploy host bind mounts.
+
+### Grafana
+
+1. In Grafana, make two service accounts: one with the Viewer role, one with the Editor role.
+2. Make a token on a service account that may create tokens for those two (Admin, or `serviceaccounts:write`).
+3. Paste the address, the two service accounts' ids and that token.
+
+Your Grafana must be on a public `https://` address with a certificate from a public authority. For each grant, repose makes a token on the scope's service account that lasts as long as the grant, and deletes it when the grant ends. Agents get [`mcp-grafana`](https://github.com/grafana/mcp-grafana), which starts on the machine at the agent's first call (a 17 MB download the first time) and sends every Grafana request through the connector proxy.
+
+The scopes are `viewer` and `editor`.
+
+### AWS
+
+1. Open the CloudFormation link on the connector's page in your AWS account. The stack makes an identity provider for `https://id.repose.run` and one IAM role per scope, each trusting only its own scope.
+2. Paste the role ARNs the stack prints.
+
+Nothing secret is stored. While a grant lives, the machine gets a token from repose's identity provider every 30 minutes, and AWS exchanges it for the scope's role, whose own maximum session sets how long its credentials last. A `viewer` token can't assume the `editor` role.
+
+On the machine, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_SESSION_NAME` and `AWS_REGION` are set, so the AWS SDKs and the `aws` CLI use the grant. The `aws` CLI isn't installed: run it with `uvx --from awscli aws`, or install it with `uv tool install awscli`. Agents get the [AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.md) through AWS's signing proxy, which starts on the machine at the agent's first call.
+
+The scopes are `viewer` and `editor`. When the account has two AWS connectors, only the one marked **env default** on the dashboard sets the environment; the other works through its MCP server.
+
+## Grants
+
+An agent asks:
+
+```
+$ repose-ask --grant coolify "deploy the fix for issue 812"
+repose-ask: this machine has the coolify connector until 18:00
+```
+
+`--scope` picks one of the connector's scopes (the first unless given) and `--for` how long: 4 hours unless given, 24 hours at most. You get the question on your channels. A repeat of a grant you allowed before, at the same scope or a narrower one, has an **Allow** button; a first or wider grant opens the dashboard to confirm. `repose-ask` returns once the machine has the grant, and the connector's tools work from the agent's next call, with no restart. It exits 8 when the project has no connector of that name; its other exit codes are a [question's](/docs/notifications#agents-can-message-you-and-ask-questions).
+
+You can grant unasked, on the project's page or from your laptop:
+
+```
+$ repose connectors grant grafana --scope viewer --for 8h
+todo-app may use grafana (viewer) until 18:00.
+```
+
+A grant ends when its time ends, when you revoke it (`repose connectors revoke grafana`), at `repose stop`, and when the project is restored or removed or the connector is disconnected. A **standing grant**, set on the connector's dashboard page for one project and one scope, is given again at every start without asking, so an agent a trigger starts at 3 a.m. has it.
+
+A live grant lets any process on the machine use the connector, within its scope, until it ends. It never lets one read the token, take it to another machine, or widen the scope.
+
+## What the agents see
+
+Each connector the project may use is an MCP server in every agent, with or without a grant: Claude Code, Codex, Gemini CLI, Antigravity CLI, opencode and pi. Its tools are listed from a copy repose keeps, so an agent starts without waiting on your provider. Every connector's tools take room in every agent's context; narrowing a connector to the projects that need it is how to save it. An agent that's already running sees a connector you just connected after you restart it.
+
+Your own MCP server of the same name wins: one in a checkout's `.mcp.json`, one you added to an agent on the machine, or one copied from your laptop. A server copied from your laptop whose address is a connector's MCP address runs through the connector instead, under your laptop's name, without the laptop's headers or their secrets.
+
+[`repose mcp list`](/docs/cli#repose-mcp-list-project) shows each connector as from `repose`, with one of these states:
+
+| State | Meaning |
+|---|---|
+| `no grant` | Calls answer how to ask for one |
+| `grant pending` | The grant is being set up |
+| `grant ends 18:00 UTC` | Calls work until then |
+| `broken: replace it at https://repose.run/settings/connectors` | The provider refused the token |
+| `yours wins: laptop` | Your server of the same name is used instead; also `the checkout's .mcp.json` or `claude's own config` |
+| `through connector github` | On your own server's row: it was adopted |
+| `not on this host` | The machine's host can't reach the connector proxy |
+
+## From a script
+
+A script on the machine reaches a Coolify or Grafana connector's API at `http://127.0.0.1:9228/NAME/`, and the connector proxy adds the token:
+
+```
+$ curl -s http://127.0.0.1:9228/coolify/api/v1/applications
+```
+
+Never put a token in such a request: anything you send in `Authorization` or `Cookie` is dropped. OAuth sign-in addresses (`/.well-known/...`, `/authorize`, `/token`, `/register`) answer 404 there, so no agent or tool starts a sign-in of its own against a connector.
+
+## When a call fails
+
+An agent reads one of these in place of the provider's own error. On the HTTP path a script gets the same text as `{"error": CODE, "message": TEXT}`, with HTTP 403 or 502.
+
+| Code | What the agent reads |
+|---|---|
+| `no_grant` | This machine has no grant for the coolify connector. Ask for one: repose-ask --grant coolify "<why>" |
+| `grant_pending` | The grant for the coolify connector is being set up. Try again in a minute. |
+| `connector_broken` | The coolify connector's token stopped working. The account owner can replace it at https://repose.run/settings/connectors. |
+| `grant_ended` | The grant for the coolify connector ended. Ask again: repose-ask --grant coolify "<why>" |
+| `proxy_unreachable` | The connector proxy did not answer. Try again in a minute. |
+| `upstream_unreachable` | dash.example.com did not answer. |
+| `not_on_this_host` | The coolify connector does not work on machines on this host yet. |
+
+When a provider refuses a token, the connector shows as broken on the dashboard and you get one notification. Replace the token on the connector's page, or run its check again once the provider is back.
+
+## Limits
+
+- A grant lasts 4 hours unless asked otherwise, 24 hours at most. A machine has one open grant question per connector; a second ask waits on the first one's answer.
+- Coolify and Grafana connectors don't work on machines on a Mac you own yet: they show `not on this host`. AWS works there.
+- Your Coolify or Grafana address must be `https://`, reachable from the internet, and not a private address.
+- Where each token is kept is in [Secrets and security](/docs/secrets#connectors).

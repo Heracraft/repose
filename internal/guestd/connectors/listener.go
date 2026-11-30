@@ -1,0 +1,349 @@
+package connectors
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/heracraft/repose/internal/connectors"
+	"github.com/heracraft/repose/internal/vsockrpc"
+)
+
+// netConn is a connection to hostd.
+type netConn = net.Conn
+
+// HostCID is the host's vsock context id.
+const HostCID = 2
+
+// Dial retry (proposal §4.6): once a second for up to 10 s, then
+// proxy_unreachable.
+var (
+	dialEvery = 1 * time.Second
+	dialFor   = 10 * time.Second
+)
+
+// discoveryCounter counts the OAuth discovery requests guestd answered
+// 404 (proposal §8.5 reads it through the log line).
+type discoveryCounter struct{ n atomic.Int64 }
+
+// DiscoveryHits is how many OAuth discovery requests guestd answered 404
+// since it started.
+func (h *Handler) DiscoveryHits() int64 { return h.discovery.n.Load() }
+
+// Serve listens on 127.0.0.1:9228 (and ::1) until ctx ends.
+func (h *Handler) Serve(ctx context.Context) error {
+	ln, err := net.Listen("tcp", "localhost:"+strconv.Itoa(connectors.GuestPort))
+	if err != nil {
+		ln, err = net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(connectors.GuestPort))
+		if err != nil {
+			return err
+		}
+	}
+	return h.ServeListener(ctx, ln)
+}
+
+// ServeListener serves the HTTP path on ln (tests pass their own).
+func (h *Handler) ServeListener(ctx context.Context, ln net.Listener) error {
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	h.log.Info("connector listener up", "event", "listen", "listener", "connectors")
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// answer writes the plain error of proposal §8.3 as {"error", "message"}.
+func answer(w http.ResponseWriter, code, name, host string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(connectors.HTTPStatus(code))
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": code, "message": connectors.Message(code, name, host)})
+}
+
+// ServeHTTP is /<name>/<path>.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	name, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	rest = "/" + rest
+	if r.Method == http.MethodConnect || r.URL.Path == "" || !connectors.ValidName(name) {
+		http.NotFound(w, r)
+		return
+	}
+	e, ok, ended := h.lookup(name)
+	if !ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "not_found", "message": "This machine has no connector named " + name + "."})
+		return
+	}
+	// Discovery first: no agent or script starts OAuth against a
+	// connector, grant or not (proposal §8.2 rule 2, DECISIONS I-1850).
+	if connectors.OAuthPath(rest) {
+		h.discovery.n.Add(1)
+		h.log.Info("oauth discovery refused", "event", "connector_request", "connector_id", e.ID, "outcome", "discovery_404")
+		http.NotFound(w, r)
+		return
+	}
+	outcome, status := h.route(w, r, e, ended, rest)
+	h.log.Info("connector request", "event", "connector_request", "connector_id", e.ID, "kind", e.Kind,
+		"outcome", outcome, "status", status, "duration_ms", time.Since(start).Milliseconds())
+}
+
+// route answers the grant checks locally and sends the rest on.
+func (h *Handler) route(w http.ResponseWriter, r *http.Request, e Entry, ended bool, rest string) (string, int) {
+	refuse := func(code string) (string, int) {
+		answer(w, code, e.Name, "")
+		return code, connectors.HTTPStatus(code)
+	}
+	switch {
+	case e.State == connectors.StateNotOnThisHost && e.relayed():
+		return refuse(connectors.ErrNotOnThisHost)
+	case e.State == connectors.StateBroken:
+		return refuse(connectors.ErrConnectorBroken)
+	case e.Grant == connectors.GrantPending:
+		return refuse(connectors.ErrGrantPending)
+	case e.Grant != connectors.GrantLive && ended:
+		return refuse(connectors.ErrGrantEnded)
+	case e.Grant != connectors.GrantLive:
+		return refuse(connectors.ErrNoGrant)
+	case e.GrantExpires > 0 && h.now().Unix() >= e.GrantExpires:
+		return refuse(connectors.ErrGrantEnded)
+	}
+	switch {
+	case e.relayed():
+		if !e.HasSealed {
+			return refuse(connectors.ErrNoGrant)
+		}
+		return h.relay(w, r, e, rest)
+	case e.Transport == string(connectors.TransportDirect):
+		if e.DirectOrigin == "" {
+			return refuse(connectors.ErrProxyUnreachable)
+		}
+		return h.direct(w, r, e, rest)
+	}
+	// A local server that talks to its provider itself (AWS) has no HTTP
+	// path here.
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusNotFound)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": "not_found", "message": "The " + e.Name + " connector has no HTTP path on this machine; use its MCP server."})
+	return "no_http_path", http.StatusNotFound
+}
+
+// stripped reports whether a header from the caller is dropped before
+// guestd adds its own (proposal §4.1).
+func stripped(k string) bool {
+	ck := http.CanonicalHeaderKey(k)
+	for _, s := range connectors.StripHeaders {
+		if strings.HasSuffix(s, "-") {
+			if strings.HasPrefix(ck, s) {
+				return true
+			}
+		} else if ck == s {
+			return true
+		}
+	}
+	switch ck {
+	case "Connection", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Upgrade", "Host":
+		return true
+	}
+	return false
+}
+
+// copyRequestHeaders copies what the caller sent minus the stripped
+// headers.
+func copyRequestHeaders(dst, src http.Header) {
+	for k, vs := range src {
+		if stripped(k) {
+			continue
+		}
+		for _, v := range vs {
+			dst.Add(k, v)
+		}
+	}
+}
+
+// passResponse writes resp to w: never a 401 and never WWW-Authenticate
+// (proposal §8.2 rule 3), and a streamed body flushed as it comes, since
+// MCP replies are server-sent events.
+func passResponse(w http.ResponseWriter, resp *http.Response) {
+	for k, vs := range resp.Header {
+		ck := http.CanonicalHeaderKey(k)
+		if ck == "Www-Authenticate" || ck == "Connection" || ck == "Keep-Alive" || ck == "Transfer-Encoding" || ck == "Content-Length" {
+			continue
+		}
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	fl, _ := w.(http.Flusher)
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// relay sends the request to hostd over vsock: path /r/<connector
+// id>/<path>, the sealed child in Repose-Sealed, none of the caller's
+// Authorization, Cookie, Proxy-* or Repose-* (vsock-guestd.md
+// "Guest-initiated vsock").
+func (h *Handler) relay(w http.ResponseWriter, r *http.Request, e Entry, rest string) (string, int) {
+	sealed, err := os.ReadFile(filepath.Join(h.Dir(), e.Name, connectors.SealedFile))
+	if err != nil || len(sealed) == 0 {
+		answer(w, connectors.ErrNoGrant, e.Name, "")
+		return connectors.ErrNoGrant, 403
+	}
+	target := "http://connector-proxy/r/" + url.PathEscape(e.ID) + rest
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	out, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
+	if err != nil {
+		answer(w, connectors.ErrProxyUnreachable, e.Name, "")
+		return connectors.ErrProxyUnreachable, 502
+	}
+	out.ContentLength = r.ContentLength
+	copyRequestHeaders(out.Header, r.Header)
+	out.Header.Set(connectors.HeaderSealed, strings.TrimSpace(string(sealed)))
+	tr := &http.Transport{
+		DialContext:        func(ctx context.Context, _, _ string) (net.Conn, error) { return h.dialRetry(ctx) },
+		DisableKeepAlives:  true, // one request per connection
+		DisableCompression: true,
+	}
+	defer tr.CloseIdleConnections()
+	resp, err := tr.RoundTrip(out)
+	if err != nil {
+		answer(w, connectors.ErrProxyUnreachable, e.Name, "")
+		return connectors.ErrProxyUnreachable, 502
+	}
+	defer resp.Body.Close() //nolint:errcheck // read to the end below
+	if resp.StatusCode == http.StatusUnauthorized {
+		// The proxy rewrites a provider 401 itself; this is the backstop.
+		answer(w, connectors.ErrConnectorBroken, e.Name, "")
+		return connectors.ErrConnectorBroken, 502
+	}
+	passResponse(w, resp)
+	return "relayed", resp.StatusCode
+}
+
+// dialRetry dials hostd once a second for up to 10 s.
+func (h *Handler) dialRetry(ctx context.Context) (net.Conn, error) {
+	dial := h.DialHost
+	if dial == nil {
+		dial = func(context.Context) (net.Conn, error) { return vsockrpc.Dial(HostCID, connectors.VsockPort) }
+	}
+	deadline := time.Now().Add(dialFor)
+	for {
+		c, err := dial(ctx)
+		if err == nil {
+			return c, nil
+		}
+		if time.Now().Add(dialEvery).After(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(dialEvery):
+		}
+	}
+}
+
+// directClient follows no redirect: a 3xx goes back as it came.
+var directClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport: &http.Transport{
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
+// direct sends the request to the provider from the guest's own egress
+// with the minted token from the connector's file (proposal §4.1, F17).
+func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest string) (string, int) {
+	token, err := os.ReadFile(filepath.Join(h.Dir(), e.Name, connectors.TokenFile))
+	tok := strings.TrimSpace(string(token))
+	if err != nil || tok == "" {
+		answer(w, connectors.ErrGrantPending, e.Name, "")
+		return connectors.ErrGrantPending, 403
+	}
+	target := e.DirectOrigin + rest
+	if r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	out, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
+	if err != nil {
+		answer(w, connectors.ErrUpstreamUnreachable, e.Name, hostOf(e.DirectOrigin))
+		return connectors.ErrUpstreamUnreachable, 502
+	}
+	out.ContentLength = r.ContentLength
+	copyRequestHeaders(out.Header, r.Header)
+	out.Header.Set(e.DirectHeader, fmt.Sprintf(e.DirectFormat, tok))
+	resp, err := directClient.Do(out)
+	if err != nil {
+		answer(w, connectors.ErrUpstreamUnreachable, e.Name, hostOf(e.DirectOrigin))
+		return connectors.ErrUpstreamUnreachable, 502
+	}
+	defer resp.Body.Close() //nolint:errcheck // read to the end below
+	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		h.reportAuthFailed(e.ID, tok)
+		answer(w, connectors.ErrConnectorBroken, e.Name, "")
+		return "upstream_401", 502
+	}
+	passResponse(w, resp)
+	return "direct", resp.StatusCode
+}
+
+// reportAuthFailed tells the api once per token value.
+func (h *Handler) reportAuthFailed(id, tok string) {
+	sum := sha256.Sum256([]byte(tok))
+	key := hex.EncodeToString(sum[:8])
+	h.mu.Lock()
+	seen := h.authReported[id] == key
+	h.authReported[id] = key
+	h.mu.Unlock()
+	if !seen && h.AuthFailed != nil {
+		h.AuthFailed(id)
+	}
+}
+
+func hostOf(origin string) string {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}

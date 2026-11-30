@@ -248,11 +248,11 @@ apple-notes  forward  claude codex gemini opencode pi
 my-db        machine  claude
 ```
 
-FROM is `repose` for the [browser tools](/docs/machine#browser), `laptop` for a server copied from your laptop's Claude Code or kept there (AGENTS `none`, the reason in STATE), `project` for a checkout's `.mcp.json` (Claude Code only), `forward` for [`repose mcp forward`](#repose-mcp-forward-name), and `machine` for one you added on the machine. STATE is empty when the server needs nothing. It starts with the checkout for a server that belongs to one (`~/todo-app`), reads `laptop not connected` for a forwarded server whose laptop is away, and names each agent that lacks the server with why (`codex: ~/.codex/config.toml is a link, which repose does not write`). A file repose had to leave out, such as a `laptop.json` that doesn't parse, is named on stderr after the rows. Piped, each server is one tab-separated `NAME FROM AGENTS STATE` line with no header.
+FROM is `repose` for the [browser tools](/docs/machine#browser) and your [connectors](/docs/connectors#what-the-agents-see), `laptop` for a server copied from your laptop's Claude Code or kept there (AGENTS `none`, the reason in STATE), `project` for a checkout's `.mcp.json` (Claude Code only), `forward` for [`repose mcp forward`](#repose-mcp-forward-name), and `machine` for one you added on the machine. STATE is empty when the server needs nothing. It starts with the checkout for a server that belongs to one (`~/todo-app`), reads `laptop not connected` for a forwarded server whose laptop is away, gives a connector's grant (`no grant`, `grant ends 18:00 UTC`) or why your own server of its name wins (`yours wins: laptop`), and names each agent that lacks the server with why (`codex: ~/.codex/config.toml is a link, which repose does not write`). A file repose had to leave out, such as a `laptop.json` that doesn't parse, is named on stderr after the rows. Piped, each server is one tab-separated `NAME FROM AGENTS STATE` line with no header.
 
 | Flag     | What it does                                                                                                                                                                                           |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--json` | The machine's answer as it sent it: a `servers` array with `name`, `from`, `agents` and `state`, the `checkout`, `needs`, `missing` and `skipped` behind STATE, and `problems` for the files left out. |
+| `--json` | The machine's answer as it sent it: a `servers` array with `name`, `from`, `agents` and `state`, the `checkout`, `needs`, `missing` and `skipped` behind STATE, `connector` on a connector's row or one it adopted, and `problems` for the files left out. |
 
 ### `repose cp SRC... DST`
 
@@ -509,6 +509,20 @@ A name matches `[a-z0-9][a-z0-9-]{0,31}`; anything else exits 2, as does a targe
 | `repose tokens rm NAME...`       | Revoke tokens. Alias `remove`. A call with one is refused from that moment. |
 
 A name matches `[a-z0-9][a-z0-9-]{0,31}`; anything else exits 2, as does a scope that is not one of the six. An account holds 20 live tokens. These three commands take a login, not `REPOSE_TOKEN`. A revoked token stays in the list for 30 days.
+
+## Connectors
+
+| Command                                  | What it does |
+| ---------------------------------------- | ------------ |
+| `repose connectors list`                 | Your [connectors](/docs/connectors) with their kind, status and live grants. Alias `ls`, and `repose connectors` alone. `--json` for JSON. |
+| `repose connectors add KIND [NAME]`      | Connect a provider: `coolify`, `grafana` or `aws`, as NAME, the kind unless given. A kind with a token asks for it, or reads it from a pipe; it is never an argument. `--url URL` is the provider's address; `--input KEY=VALUE` (repeatable) sets any other value the kind takes, such as `viewer_role_arn`. `--json` prints the connector. |
+| `repose connectors rm NAME`              | Disconnect NAME: its grants end and its token is deleted from repose. Alias `remove`. Asks first; `-y`/`--yes` doesn't. |
+| `repose connectors rename NAME NEW`      | Rename it, which renames its MCP server on every machine from the next push. |
+| `repose connectors grant NAME [PROJECT]` | Let the project's machine use NAME, unasked. `--scope SCOPE` picks one of its scopes, the first unless given; `--for DURATION` is how long, 4h unless given, 24h at most. `--json` prints the grant. |
+| `repose connectors revoke NAME [PROJECT]`| End the project's live grant of NAME. |
+| `repose connectors grants [NAME]`        | The project's grants, live ones first, or with NAME every grant of that connector. `--all` adds ended ones; `--json` for JSON. |
+
+A name is 2 to 32 lower-case letters, digits and dashes, starting with a letter; anything else exits 2. A name repose uses (`playwright`, `sync`, ...) is refused.
 
 ## Your own hardware
 

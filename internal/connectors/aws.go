@@ -29,10 +29,13 @@ func init() {
 			{Name: "AWS_REGION", Value: "{input:region}"},
 		},
 		Local: &Local{
-			// Package name and version are slice C's first measurement
-			// (F18).
+			// Slice C's first measurement (F18, 2026-11-30): the package
+			// is mcp-proxy-for-aws (mcp-proxy-for-aws-cli is the same code
+			// with pinned dependencies); 1.8.0 (2026-11-03) signs with
+			// AssumeRoleWithWebIdentity credentials from AWS_ROLE_ARN and
+			// AWS_WEB_IDENTITY_TOKEN_FILE through botocore's default chain.
 			Command: "uvx",
-			Args:    []string{"mcp-proxy-for-aws@1.1.0", "https://aws-mcp.{region}.api.aws/mcp"},
+			Args:    []string{"mcp-proxy-for-aws==1.8.0", "https://aws-mcp.{region}.api.aws/mcp", "--disable-telemetry"},
 		},
 		Steps: []string{
 			"Open the CloudFormation link for your AWS account. It makes an identity provider for https://id.repose.run and one role per scope, each trusting only its own scope.",

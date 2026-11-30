@@ -1,0 +1,1001 @@
+package mcpshim
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/heracraft/repose/internal/connectors"
+	"github.com/heracraft/repose/internal/mcpreg"
+)
+
+// The connector mode (DECISIONS I-1846): `repose-mcp connector NAME`, the
+// stdio server every agent has for each connector the project may use.
+// It answers initialize, tools/list and ping from a cache, so the server
+// is healthy in every agent with or without a grant, and a tools/call
+// without a live grant gets the plain text of proposal §8.3 as an isError
+// result; nothing leaves the guest. With a live grant it connects: an MCP
+// session over Streamable HTTP to guestd's http://127.0.0.1:9228/NAME/mcp
+// for a relayed or direct connector, or the pinned server of the kind's
+// definition for a local one, started when the grant's files appear. It
+// reads /run/repose/connectors/mcp.json every second, so a grant that
+// arrives mid-session lets the next call through with no restart, and a
+// grant that ends closes the session. A server's own error about its
+// credentials is replaced by the §8.3 text (F12).
+//
+// Nothing here logs what passes through: stderr lines name the connector
+// and the outcome only.
+
+var (
+	// connPoll is how often the shim reads the connectors file.
+	connPoll = newDur(time.Second)
+	// localStart bounds a local server's start and first answers: uvx
+	// downloads the server on its first run.
+	localStart = newDur(3 * time.Minute)
+)
+
+// GuestBase is guestd's connector listener.
+var GuestBase = fmt.Sprintf("http://127.0.0.1:%d", connectors.GuestPort)
+
+// session is one live connection to the connector's server.
+type session interface {
+	send(line []byte) error
+	close()
+	closed() <-chan struct{}
+}
+
+type cshim struct {
+	name   string
+	paths  mcpreg.Paths
+	file   string // the connectors file
+	dir    string // the connectors directory
+	base   string // guestd's listener
+	stderr io.Writer
+
+	outMu sync.Mutex
+	out   io.Writer
+
+	mu          sync.Mutex
+	entry       connectors.GuestEntry
+	have        bool // the connector is in the file
+	everLive    bool // a grant was live while this shim ran
+	initParams  json.RawMessage
+	told        string
+	initialized bool
+	tools       []json.RawMessage
+	cacheInit   json.RawMessage
+	cacheVer    string
+	sess        session
+	starting    bool
+	held        [][]byte
+	pending     map[string]string
+	seq         int
+	failText    string // why the last start failed, for the calls it held
+	quit        chan struct{}
+	wake        chan struct{}
+}
+
+// ServeConnector runs the shim for connector name on stdin and stdout and
+// returns the exit code.
+func ServeConnector(name string, stdin io.Reader, stdout, stderr io.Writer) int {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, "repose-mcp: no home directory")
+		return 1
+	}
+	p := mcpreg.DefaultPaths(home)
+	return serveConnector(p, p.Connectors, GuestBase, name, stdin, stdout, stderr)
+}
+
+func serveConnector(p mcpreg.Paths, file, base, name string, stdin io.Reader, stdout, stderr io.Writer) int {
+	s := &cshim{name: name, paths: p, file: file, dir: filepath.Dir(file), base: base, stderr: stderr, out: stdout,
+		pending: map[string]string{}, quit: make(chan struct{}), wake: make(chan struct{}, 1)}
+	s.reload()
+	s.mu.Lock()
+	s.loadCache()
+	s.mu.Unlock()
+	go s.watch()
+	lr := newLineReader(stdin)
+	for {
+		line, err := lr.next()
+		if err != nil {
+			break
+		}
+		s.fromAgent(line)
+	}
+	close(s.quit)
+	s.mu.Lock()
+	sess := s.sess
+	s.sess = nil
+	s.mu.Unlock()
+	if sess != nil {
+		sess.close()
+	}
+	return 0
+}
+
+// local is the kind's local server, or nil for a remote one.
+func (s *cshim) local() *connectors.Local {
+	if s.entry.Transport != connectors.TransportLocal {
+		return nil
+	}
+	if d := connectors.Lookup(s.entry.Kind); d != nil {
+		return d.Local
+	}
+	return nil
+}
+
+// loadCache sets what initialize and tools/list answer from: the
+// delivery's cache for a remote server, the last answers seen for a
+// local one. Called with mu held.
+func (s *cshim) loadCache() {
+	if s.local() != nil {
+		if f, ok, err := mcpreg.LoadForwardFile(s.paths.ConnectorCacheFile(s.name)); ok && err == nil {
+			s.cacheInit, s.cacheVer, s.tools = f.Initialize, f.ProtocolVersion, f.Tools
+		}
+	} else if s.entry.Cache != nil {
+		s.cacheInit, s.cacheVer, s.tools = s.entry.Cache.Initialize, s.entry.Cache.ProtocolVersion, s.entry.Cache.Tools
+	}
+	if s.tools == nil {
+		s.tools = []json.RawMessage{}
+	}
+}
+
+// reload reads the connector's entry from the file.
+func (s *cshim) reload() {
+	var gf connectors.GuestFile
+	b, err := os.ReadFile(s.file)
+	e, ok := connectors.GuestEntry{}, false
+	if err == nil && json.Unmarshal(b, &gf) == nil {
+		e, ok = gf.Connectors[s.name]
+	}
+	s.mu.Lock()
+	s.entry, s.have = e, ok
+	if s.usableLocked() == "" {
+		s.everLive = true
+	}
+	s.mu.Unlock()
+}
+
+// usableLocked is "" when a call may go through now, else the §8.3 code
+// it answers. Called with mu held.
+func (s *cshim) usableLocked() string {
+	e := s.entry
+	switch {
+	case !s.have:
+		return connectors.ErrNoGrant
+	case e.State == connectors.StateNotOnThisHost && (e.Transport == connectors.TransportRelay || relayedKind(e.Kind)):
+		return connectors.ErrNotOnThisHost
+	case e.State == connectors.StateBroken:
+		return connectors.ErrConnectorBroken
+	case e.Grant == connectors.GrantPending:
+		return connectors.ErrGrantPending
+	case e.Grant != connectors.GrantLive && s.everLive:
+		return connectors.ErrGrantEnded
+	case e.Grant != connectors.GrantLive:
+		return connectors.ErrNoGrant
+	}
+	if t, err := time.Parse(time.RFC3339, e.GrantExpires); err == nil && !time.Now().Before(t) {
+		return connectors.ErrGrantEnded
+	}
+	if s.local() != nil && !relayedKind(e.Kind) {
+		// A federated local server reads its token file; the grant is
+		// usable once the file is there.
+		if _, err := os.Stat(filepath.Join(s.dir, s.name, connectors.TokenFile)); err != nil {
+			return connectors.ErrGrantPending
+		}
+	}
+	return ""
+}
+
+func relayedKind(k connectors.Kind) bool {
+	d := connectors.Lookup(k)
+	return d != nil && d.Relayed
+}
+
+func (s *cshim) text(code string) string { return connectors.Message(code, s.name, s.upstreamHost()) }
+
+func (s *cshim) upstreamHost() string {
+	if d := connectors.Lookup(s.entry.Kind); d != nil {
+		return d.Title
+	}
+	return ""
+}
+
+func (s *cshim) toAgent(b []byte) {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	_, _ = s.out.Write(b)
+}
+
+func (s *cshim) poke() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *cshim) privateID(kind string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seq++
+	return fmt.Sprintf("$repose-%s-%d", kind, s.seq)
+}
+
+func (s *cshim) fromAgent(line []byte) {
+	m, ok := parse(line)
+	if !ok {
+		return
+	}
+	switch {
+	case m.Method == "initialize" && m.hasID():
+		s.answerInitialize(m)
+		return
+	case m.Method == "notifications/initialized":
+		s.mu.Lock()
+		s.initialized = true
+		s.mu.Unlock()
+		s.poke()
+		return
+	}
+	s.mu.Lock()
+	if sess := s.sess; sess != nil {
+		if m.request() {
+			s.pending[string(m.ID)] = m.Method
+		}
+		s.mu.Unlock()
+		if err := sess.send(line); err != nil {
+			s.down(sess, s.text(connectors.ErrUpstreamUnreachable))
+		}
+		return
+	}
+	if fromCache[m.Method] || !m.request() {
+		s.mu.Unlock()
+		s.answerLocally(m, "")
+		return
+	}
+	if s.starting {
+		s.held = append(s.held, append([]byte{}, line...))
+		s.mu.Unlock()
+		return
+	}
+	if code := s.usableLocked(); code != "" {
+		s.mu.Unlock()
+		s.answerLocally(m, s.text(code))
+		return
+	}
+	s.held = append(s.held, append([]byte{}, line...))
+	s.starting = true
+	s.mu.Unlock()
+	go s.start()
+}
+
+// answerInitialize answers from the cache, never waiting on a server.
+func (s *cshim) answerInitialize(m msg) {
+	var params struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	_ = json.Unmarshal(m.Params, &params)
+	s.mu.Lock()
+	cachedInit, cached := s.cacheInit, s.cacheVer
+	s.mu.Unlock()
+	var res map[string]any
+	if len(cachedInit) > 0 {
+		_ = json.Unmarshal(cachedInit, &res)
+	}
+	if res == nil {
+		res = map[string]any{}
+	}
+	if cached == "" {
+		if v, _ := res["protocolVersion"].(string); v != "" {
+			cached = v
+		}
+	}
+	told := params.ProtocolVersion
+	if told == "" || (cached != "" && cached < told) {
+		told = cached
+	}
+	if told == "" {
+		told = LatestProtocol
+	}
+	res["protocolVersion"] = told
+	caps, _ := res["capabilities"].(map[string]any)
+	if caps == nil {
+		caps = map[string]any{}
+	}
+	tools, _ := caps["tools"].(map[string]any)
+	if tools == nil {
+		tools = map[string]any{}
+	}
+	tools["listChanged"] = true
+	caps["tools"] = tools
+	res["capabilities"] = caps
+	if _, ok := res["serverInfo"]; !ok {
+		res["serverInfo"] = map[string]any{"name": s.name, "version": "0"}
+	}
+	s.mu.Lock()
+	s.initParams = m.Params
+	s.told = told
+	s.mu.Unlock()
+	s.toAgent(result(m.ID, res))
+}
+
+// answerLocally answers a request without a session; text is the error a
+// call reads.
+func (s *cshim) answerLocally(m msg, text string) {
+	if !m.request() {
+		return
+	}
+	s.mu.Lock()
+	tools := s.tools
+	if text == "" {
+		if code := s.usableLocked(); code != "" {
+			text = s.text(code)
+		} else {
+			text = s.text(connectors.ErrUpstreamUnreachable)
+		}
+	}
+	s.mu.Unlock()
+	switch m.Method {
+	case "tools/list":
+		s.toAgent(result(m.ID, map[string]any{"tools": tools}))
+	case "ping":
+		s.toAgent(result(m.ID, map[string]any{}))
+	case "resources/list":
+		s.toAgent(result(m.ID, map[string]any{"resources": []any{}}))
+	case "resources/templates/list":
+		s.toAgent(result(m.ID, map[string]any{"resourceTemplates": []any{}}))
+	case "prompts/list":
+		s.toAgent(result(m.ID, map[string]any{"prompts": []any{}}))
+	case "tools/call":
+		s.toAgent(toolError(m.ID, text))
+	default:
+		s.toAgent(rpcError(m.ID, -32000, text))
+	}
+}
+
+// watch reads the connectors file every connPoll: a grant that arrives
+// starts a local server, one that ends closes the session.
+func (s *cshim) watch() {
+	t := time.NewTicker(connPoll.get())
+	defer t.Stop()
+	for {
+		select {
+		case <-s.quit:
+			return
+		case <-t.C:
+		case <-s.wake:
+		}
+		s.reload()
+		s.mu.Lock()
+		code := s.usableLocked()
+		sess := s.sess
+		startLocal := code == "" && sess == nil && !s.starting && s.initialized && s.local() != nil
+		if startLocal {
+			s.starting = true
+		}
+		s.mu.Unlock()
+		switch {
+		case code != "" && sess != nil:
+			s.down(sess, s.text(code))
+		case startLocal:
+			go s.start()
+		}
+	}
+}
+
+// start opens a session, then sends the held calls over it, or answers
+// them with why it failed.
+func (s *cshim) start() {
+	var sess session
+	var err error
+	if l := s.localSpec(); l != nil {
+		sess, err = s.startLocal(l)
+	} else {
+		sess, err = s.startRemote()
+	}
+	s.mu.Lock()
+	select {
+	case <-s.quit:
+		s.mu.Unlock()
+		if sess != nil {
+			sess.close()
+		}
+		return
+	default:
+	}
+	if err != nil {
+		held := s.held
+		s.held = nil
+		s.starting = false
+		text := err.Error()
+		s.failText = text
+		s.mu.Unlock()
+		_, _ = fmt.Fprintf(s.stderr, "repose-mcp: %s: the connector's server did not start\n", s.name)
+		for _, line := range held {
+			if m, ok := parse(line); ok {
+				s.answerLocally(m, text)
+			}
+		}
+		return
+	}
+	s.sess = sess
+	held := s.held
+	s.held = nil
+	s.starting = false
+	s.failText = ""
+	for _, line := range held {
+		if m, ok := parse(line); ok && m.request() {
+			s.pending[string(m.ID)] = m.Method
+		}
+	}
+	s.mu.Unlock()
+	go func() {
+		<-sess.closed()
+		s.down(sess, s.text(connectors.ErrUpstreamUnreachable))
+	}()
+	for _, line := range held {
+		if err := sess.send(line); err != nil {
+			s.down(sess, s.text(connectors.ErrUpstreamUnreachable))
+			return
+		}
+	}
+}
+
+func (s *cshim) localSpec() *connectors.Local {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.local()
+}
+
+// down ends sess and answers every call still pending on it with text.
+func (s *cshim) down(sess session, text string) {
+	sess.close()
+	s.mu.Lock()
+	if s.sess != sess {
+		s.mu.Unlock()
+		return
+	}
+	s.sess = nil
+	pending := s.pending
+	s.pending = map[string]string{}
+	if code := s.usableLocked(); code != "" {
+		text = s.text(code)
+	}
+	s.mu.Unlock()
+	for id, method := range pending {
+		if method == "tools/call" {
+			s.toAgent(toolError(json.RawMessage(id), text))
+		} else {
+			s.toAgent(rpcError(json.RawMessage(id), -32000, text))
+		}
+	}
+}
+
+// fromServer passes a server's line to the agent: a response only to a
+// request still pending, and a tools/call error about credentials
+// replaced by the §8.3 text.
+func (s *cshim) fromServer(line []byte) {
+	m, ok := parse(line)
+	if !ok {
+		return
+	}
+	if m.response() {
+		s.mu.Lock()
+		method, pending := s.pending[string(m.ID)]
+		delete(s.pending, string(m.ID))
+		if pending && method == "tools/list" {
+			var tl struct {
+				Tools []json.RawMessage `json:"tools"`
+			}
+			if json.Unmarshal(m.Result, &tl) == nil && tl.Tools != nil {
+				s.tools = tl.Tools
+			}
+		}
+		s.mu.Unlock()
+		if !pending {
+			return
+		}
+		if method == "tools/call" {
+			if text, replace := s.replacement(m); replace {
+				s.toAgent(toolError(m.ID, text))
+				return
+			}
+		}
+	}
+	s.toAgent(append(append([]byte{}, line...), '\n'))
+}
+
+// credentialSigns are what a server says when its credential failed:
+// mcp-grafana's status errors, botocore's (F12).
+var credentialSigns = []string{
+	"Unable to locate credentials", "NoCredentialsError", "InvalidIdentityToken", "ExpiredToken",
+	"web identity token", "WebIdentityErr", "status 401", "401 Unauthorized", "Unauthorized",
+	"invalid API key", "invalid token",
+}
+
+// replacement reads a tools/call answer from the server and returns the
+// §8.3 text to answer instead, when the server's error is a connector's
+// failure rather than the tool's own.
+func (s *cshim) replacement(m msg) (string, bool) {
+	var body string
+	if len(m.Error) > 0 {
+		body = string(m.Error)
+	} else {
+		var r struct {
+			IsError bool `json:"isError"`
+		}
+		if json.Unmarshal(m.Result, &r) != nil || !r.IsError {
+			return "", false
+		}
+		body = string(m.Result)
+	}
+	// guestd's and the proxy's own answers, as a server quoted them.
+	for _, code := range []string{connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrConnectorBroken,
+		connectors.ErrGrantEnded, connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost} {
+		if strings.Contains(body, `"error":"`+code+`"`) || strings.Contains(body, `\"error\":\"`+code+`\"`) {
+			return s.text(code), true
+		}
+	}
+	for _, sign := range credentialSigns {
+		if strings.Contains(body, sign) {
+			s.mu.Lock()
+			code := s.usableLocked()
+			s.mu.Unlock()
+			if code == "" {
+				code = connectors.ErrConnectorBroken
+			}
+			return s.text(code), true
+		}
+	}
+	return "", false
+}
+
+// --- the local server ---
+
+type localSession struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	wmu    sync.Mutex
+	done   chan struct{}
+	once   sync.Once
+	waits  map[string]chan msg
+	wmapMu sync.Mutex
+	up     bool
+	upMu   sync.Mutex
+	early  [][]byte
+}
+
+func (l *localSession) send(line []byte) error {
+	l.wmu.Lock()
+	defer l.wmu.Unlock()
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		line = append(append([]byte{}, line...), '\n')
+	}
+	_, err := l.stdin.Write(line)
+	return err
+}
+
+func (l *localSession) close() {
+	l.once.Do(func() {
+		_ = l.stdin.Close()
+		if l.cmd.Process != nil {
+			_ = l.cmd.Process.Signal(os.Interrupt)
+			go func(p *os.Process) {
+				time.Sleep(3 * time.Second)
+				_ = p.Kill()
+			}(l.cmd.Process)
+		}
+		close(l.done)
+	})
+}
+
+func (l *localSession) closed() <-chan struct{} { return l.done }
+
+// call sends a private request and waits for its answer.
+func (l *localSession) call(id, method string, params any, wait time.Duration) (msg, error) {
+	ch := make(chan msg, 1)
+	l.wmapMu.Lock()
+	l.waits[`"`+id+`"`] = ch
+	l.wmapMu.Unlock()
+	if err := l.send(request(id, method, params)); err != nil {
+		return msg{}, err
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case m := <-ch:
+		if len(m.Error) > 0 {
+			return m, fmt.Errorf("%s failed", method)
+		}
+		return m, nil
+	case <-l.done:
+		return msg{}, io.EOF
+	case <-t.C:
+		return msg{}, fmt.Errorf("no answer to %s", method)
+	}
+}
+
+// expandLocal fills a definition's template: {name}, {region}, {file},
+// {input:NAME} and any env value of the delivery.
+func expandLocal(v, name, dir string, env map[string]string) string {
+	r := strings.NewReplacer(
+		"{name}", name,
+		"{file}", filepath.Join(dir, name, connectors.TokenFile),
+		"{region}", firstNonEmpty(env["AWS_REGION"], "us-east-1"),
+		"{role_arn}", env["AWS_ROLE_ARN"],
+	)
+	v = r.Replace(v)
+	for k, val := range env {
+		v = strings.ReplaceAll(v, "{env:"+k+"}", val)
+	}
+	return v
+}
+
+func firstNonEmpty(a ...string) string {
+	for _, s := range a {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// startLocal starts the kind's pinned server with the grant's env,
+// replays the agent's initialize, and lists its tools; a list that
+// differs from what the agent has is cached and announced with
+// notifications/tools/list_changed.
+func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
+	env := map[string]string{}
+	if b, err := os.ReadFile(filepath.Join(s.dir, s.name, "env.json")); err == nil {
+		_ = json.Unmarshal(b, &env)
+	}
+	args := make([]string, len(spec.Args))
+	for i, a := range spec.Args {
+		args[i] = expandLocal(a, s.name, s.dir, env)
+	}
+	cmd := exec.Command(spec.Command, args...)
+	// The server's environment: the agent's own, the delivery's stable
+	// values, then the definition's (DECISIONS I-1860).
+	envList := os.Environ()
+	for k, v := range env {
+		envList = append(envList, k+"="+v)
+	}
+	for _, e := range spec.Env {
+		envList = append(envList, e.Name+"="+expandLocal(e.Value, s.name, s.dir, env))
+	}
+	cmd.Env = envList
+	cmd.Stderr = io.Discard // a server's log may quote a request
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, errors.New(s.text(connectors.ErrUpstreamUnreachable))
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, errors.New(s.text(connectors.ErrUpstreamUnreachable))
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("The %s connector's server (%s) is not on this machine.", s.name, spec.Command)
+	}
+	l := &localSession{cmd: cmd, stdin: stdin, done: make(chan struct{}), waits: map[string]chan msg{}}
+	go func() {
+		lr := newLineReader(stdout)
+		for {
+			line, err := lr.next()
+			if err != nil {
+				break
+			}
+			m, ok := parse(line)
+			if !ok {
+				continue
+			}
+			if m.response() {
+				l.wmapMu.Lock()
+				ch, private := l.waits[string(m.ID)]
+				delete(l.waits, string(m.ID))
+				l.wmapMu.Unlock()
+				if private {
+					ch <- m
+					continue
+				}
+			}
+			l.upMu.Lock()
+			if l.up {
+				l.upMu.Unlock()
+				s.fromServer(line)
+				continue
+			}
+			if len(l.early) < maxEarly {
+				l.early = append(l.early, append([]byte{}, line...))
+			}
+			l.upMu.Unlock()
+		}
+		_ = cmd.Wait()
+		l.close()
+	}()
+	fail := func() (session, error) {
+		l.close()
+		return nil, errors.New(s.text(connectors.ErrUpstreamUnreachable))
+	}
+	s.mu.Lock()
+	params := s.initParams
+	s.mu.Unlock()
+	if len(params) == 0 {
+		params = json.RawMessage(`{"protocolVersion":"` + LatestProtocol + `","capabilities":{},"clientInfo":{"name":"repose-mcp","version":"1"}}`)
+	}
+	ir, err := l.call(s.privateID("init"), "initialize", params, localStart.get())
+	if err != nil {
+		return fail()
+	}
+	if err := l.send(notification("notifications/initialized")); err != nil {
+		return fail()
+	}
+	var tools []json.RawMessage
+	cursor := ""
+	for page := 0; page < 100; page++ {
+		var p any
+		if cursor != "" {
+			p = map[string]any{"cursor": cursor}
+		}
+		res, err := l.call(s.privateID("tools"), "tools/list", p, localStart.get())
+		if err != nil {
+			return fail()
+		}
+		var tl struct {
+			Tools      []json.RawMessage `json:"tools"`
+			NextCursor string            `json:"nextCursor"`
+		}
+		_ = json.Unmarshal(res.Result, &tl)
+		tools = append(tools, tl.Tools...)
+		if tl.NextCursor == "" {
+			break
+		}
+		cursor = tl.NextCursor
+	}
+	if tools == nil {
+		tools = []json.RawMessage{}
+	}
+	var iv struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	_ = json.Unmarshal(ir.Result, &iv)
+	s.mu.Lock()
+	changed := !sameJSON(tools, s.tools)
+	s.tools = tools
+	s.cacheInit, s.cacheVer = ir.Result, iv.ProtocolVersion
+	s.mu.Unlock()
+	if changed {
+		_ = mcpreg.WriteForwardFile(s.paths.ConnectorCacheFile(s.name), &mcpreg.Forward{
+			Version: mcpreg.ForwardVersion, Name: s.name, ProtocolVersion: iv.ProtocolVersion,
+			Initialize: ir.Result, Tools: tools, Updated: time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+	l.upMu.Lock()
+	early := l.early
+	l.early = nil
+	l.up = true
+	l.upMu.Unlock()
+	for _, line := range early {
+		s.fromServer(line)
+	}
+	if changed {
+		s.toAgent(notification("notifications/tools/list_changed"))
+	}
+	return l, nil
+}
+
+// --- the remote server, through guestd ---
+
+type httpSession struct {
+	url    string
+	client *http.Client
+	s      *cshim
+	mu     sync.Mutex
+	id     string // Mcp-Session-Id
+	ver    string
+	done   chan struct{}
+	once   sync.Once
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (h *httpSession) closed() <-chan struct{} { return h.done }
+
+func (h *httpSession) close() {
+	h.once.Do(func() {
+		h.mu.Lock()
+		id := h.id
+		h.mu.Unlock()
+		if id != "" {
+			req, err := http.NewRequest(http.MethodDelete, h.url, nil)
+			if err == nil {
+				req.Header.Set("Mcp-Session-Id", id)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if resp, err := h.client.Do(req.WithContext(ctx)); err == nil {
+					_ = resp.Body.Close()
+				}
+				cancel()
+			}
+		}
+		h.cancel()
+		close(h.done)
+	})
+}
+
+// post sends one message and returns the messages that answer it.
+func (h *httpSession) post(ctx context.Context, line []byte, deliver func([]byte)) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.url, bytes.NewReader(line))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	h.mu.Lock()
+	if h.id != "" {
+		req.Header.Set("Mcp-Session-Id", h.id)
+	}
+	if h.ver != "" {
+		req.Header.Set("Mcp-Protocol-Version", h.ver)
+	}
+	h.mu.Unlock()
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close() //nolint:errcheck // read to the end below
+	if id := resp.Header.Get("Mcp-Session-Id"); id != "" {
+		h.mu.Lock()
+		h.id = id
+		h.mu.Unlock()
+	}
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		var e struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(b, &e) == nil && e.Error != "" && e.Message != "" {
+			return resp.StatusCode, &guestError{code: e.Error, text: e.Message}
+		}
+		return resp.StatusCode, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	ct := resp.Header.Get("Content-Type")
+	switch {
+	case strings.HasPrefix(ct, "text/event-stream"):
+		readSSE(resp.Body, deliver)
+	case strings.HasPrefix(ct, "application/json"):
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		if err != nil {
+			return resp.StatusCode, err
+		}
+		b = bytes.TrimSpace(b)
+		if len(b) > 0 && b[0] == '[' {
+			var batch []json.RawMessage
+			if json.Unmarshal(b, &batch) == nil {
+				for _, one := range batch {
+					deliver(one)
+				}
+			}
+		} else if len(b) > 0 {
+			deliver(b)
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+// guestError is guestd's or the proxy's plain answer on the HTTP path.
+type guestError struct{ code, text string }
+
+func (e *guestError) Error() string { return e.text }
+
+// readSSE delivers each event's data.
+func readSSE(r io.Reader, deliver func([]byte)) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	var data []byte
+	flush := func() {
+		if len(bytes.TrimSpace(data)) > 0 {
+			deliver(bytes.TrimSpace(data))
+		}
+		data = nil
+	}
+	for sc.Scan() {
+		line := sc.Bytes()
+		switch {
+		case len(line) == 0:
+			flush()
+		case bytes.HasPrefix(line, []byte("data:")):
+			if len(data) > 0 {
+				data = append(data, '\n')
+			}
+			data = append(data, bytes.TrimPrefix(bytes.TrimPrefix(line, []byte("data:")), []byte(" "))...)
+		}
+	}
+	flush()
+}
+
+// send posts one message from the agent; the answers come back through
+// fromServer, a guestd refusal as the §8.3 text.
+func (h *httpSession) send(line []byte) error {
+	select {
+	case <-h.done:
+		return io.EOF
+	default:
+	}
+	m, _ := parse(line)
+	go func() {
+		_, err := h.post(h.ctx, line, h.s.fromServer)
+		if err == nil || !m.request() || h.ctx.Err() != nil {
+			return
+		}
+		text := h.s.text(connectors.ErrUpstreamUnreachable)
+		var ge *guestError
+		if errors.As(err, &ge) {
+			text = ge.text
+		}
+		h.s.mu.Lock()
+		method, pending := h.s.pending[string(m.ID)]
+		delete(h.s.pending, string(m.ID))
+		h.s.mu.Unlock()
+		if !pending {
+			return
+		}
+		if method == "tools/call" {
+			h.s.toAgent(toolError(m.ID, text))
+		} else {
+			h.s.toAgent(rpcError(m.ID, -32000, text))
+		}
+	}()
+	return nil
+}
+
+// startRemote opens an MCP session to guestd's /NAME/mcp by replaying the
+// agent's initialize.
+func (s *cshim) startRemote() (session, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &httpSession{url: s.base + "/" + s.name + "/mcp", client: &http.Client{}, s: s, done: make(chan struct{}), ctx: ctx, cancel: cancel}
+	s.mu.Lock()
+	params := s.initParams
+	told := s.told
+	s.mu.Unlock()
+	if len(params) == 0 {
+		params = json.RawMessage(`{"protocolVersion":"` + LatestProtocol + `","capabilities":{},"clientInfo":{"name":"repose-mcp","version":"1"}}`)
+	}
+	id := s.privateID("init")
+	var got msg
+	cctx, ccancel := context.WithTimeout(ctx, 60*time.Second)
+	_, err := h.post(cctx, request(id, "initialize", params), func(b []byte) {
+		if m, ok := parse(b); ok && m.response() && string(m.ID) == `"`+id+`"` {
+			got = m
+		}
+	})
+	ccancel()
+	if err != nil || len(got.Result) == 0 {
+		cancel()
+		var ge *guestError
+		if errors.As(err, &ge) {
+			return nil, ge
+		}
+		return nil, errors.New(s.text(connectors.ErrUpstreamUnreachable))
+	}
+	var iv struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	_ = json.Unmarshal(got.Result, &iv)
+	h.ver = firstNonEmpty(iv.ProtocolVersion, told)
+	nctx, ncancel := context.WithTimeout(ctx, 30*time.Second)
+	_, _ = h.post(nctx, notification("notifications/initialized"), func([]byte) {})
+	ncancel()
+	return h, nil
+}

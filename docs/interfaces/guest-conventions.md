@@ -92,6 +92,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
 | `/run/repose/` | tmpfs (part of `/run`), 0755 root |
 | `/run/repose/ssh_host_ed25519_key`, `/run/repose/ssh_host_ed25519_key-cert.pub`, `/run/repose/user_ca.pub` | the reserved secrets, root 0600 / 0644, written by guestd `WriteSecrets`; a throwaway key is generated at first sshd start when none was delivered yet |
 | `/run/repose/secrets/<NAME>` | named secret values, tmpfs, 0400 dev, directory 0700 dev |
+| `/run/repose/connectors/` | the connectors' set guestd's `WriteConnectors` writes (DECISIONS I-1860), tmpfs, directory 0755 root: `mcp.json` (0644 root, `internal/connectors.GuestFile`: `version`, `mcpServers` of the shim per connector, and `connectors` NAME → `{id, kind, transport, upstream_mcp, grant, grant_expires, scope, state, cache}`); per connector `<name>/sealed` (the sealed child, 0400 root; only guestd reads it), `<name>/<file>` (a minted child or a federation token, `token`, 0400 dev) and `<name>/env.json` (the delivery's stable env, 0444 root, which the shim gives a local server). A connector absent from the set loses its directory; the set is lost at every stop |
+| `/run/repose/connectors-env.json` | the connectors' env rows, root 0600: JSON `[{name, value}]`, which the secrets refresh merges into `secrets.env` and `secrets.refresh`, a named secret of the same name winning (I-1860) |
 | `/run/repose/secrets.env` | first line `export REPOSE_ENV_GEN=<16 hex>` (changes when the set of exported secrets does, and only then), then one `export NAME='...'` line per current secret; 0400 dev (DECISIONS I-475) |
 | `/run/repose/secrets.refresh` | first line `# repose-env-gen <16 hex>`, then one POSIX sh line per name guestd exports or exported before: `case ${NAME+s$NAME} in ''\|s'earlier1'\|...) export NAME='current' ;; esac` for a current secret, `case ${NAME+s$NAME} in s'earlier1'\|...) unset NAME ;; esac` for a removed one, and last `export REPOSE_ENV_GEN=<gen>`; 0400 dev; holds up to 16 earlier values per name, a removed name's included, until the guest restarts (I-475, I-476) |
 | `/run/repose/secrets.state` | JSON `{"gen", "current": {NAME: base64}, "earlier": {NAME: [base64, ...]}}`: the current generation and values, and per name the values exported before, distinct, oldest first, at most 16; root 0600; guestd reads it back after a restart (I-475) |
@@ -857,6 +859,67 @@ reason, `laptop not connected` for a forward whose
 are absent when empty. Rows are ordered by `from` in the order above,
 then by name.
 
+### Connectors (DECISIONS I-1846, I-1848, I-1850)
+
+The connectors source is `/run/repose/connectors/mcp.json`
+(`REPOSE_CONNECTORS_DIR` moves its directory, for tests), which guestd
+writes from each push. It claims a name after every other source: each
+connector the project may use renders under its own name, for all six
+agents, as the stdio shim `repose-mcp connector NAME` (opencode:
+`{"type": "local", "command": ["repose-mcp", "connector", NAME]}`), never a
+URL, so no agent can start OAuth against a connector. Its row has `from:
+repose` and `connector: NAME`, and `state` is one of `no grant`, `grant
+pending`, `grant ends HH:MM UTC`, `broken: replace it at
+https://repose.run/settings/connectors` and `not on this host` (a relayed
+connector on a host without `connector_forward`).
+
+- **The user's entry of the same name wins** (I-1848): a laptop server, a
+  forward, or, in Claude Code, a checkout's `.mcp.json` takes the name,
+  and the connector's row reads `yours wins: laptop` (or `yours wins: the
+  checkout's .mcp.json`) with no agents. An entry in an agent's own config
+  is kept by sync's ownership rule, and that agent's `skipped` reads
+  `yours wins: AGENT's own config`.
+- **Adoption by URL.** A laptop http server whose URL equals a connector's
+  `upstream_mcp` (scheme and host in lower case, the path without a
+  trailing slash, query ignored) renders under the laptop's name as that
+  connector's shim, without its headers or their `needs`. Its row keeps
+  `from: laptop`, gains `connector`, and its `state` reads `through
+  connector NAME`; the connector's own name is then not rendered.
+- `~/.repose/mcp/connector/NAME.json` (the forward's `Forward` shape) is
+  what a local connector server (Grafana, AWS) last answered to
+  `initialize` and `tools/list`, which the shim answers from before the
+  server runs again.
+
+**The shim.** `repose-mcp connector NAME` answers `initialize`,
+`tools/list`, `ping` and the empty list methods itself: from the
+delivery's `cache` for a remote server, from `NAME.json` for a local one,
+else a minimal `initialize` and no tools. A `tools/call` without a live
+grant answers an `isError` result with the plain text of the code
+(`no_grant`, `grant_pending`, `grant_ended`, `connector_broken`,
+`not_on_this_host`; `internal/connectors.Message`) and sends nothing. With
+a live grant it opens a session at the first call: for a relayed or direct
+connector an MCP session over Streamable HTTP to
+`http://127.0.0.1:9228/NAME/mcp`, replaying the agent's `initialize`; for
+a local one the kind's pinned server (`internal/connectors` `Local`:
+`uvx mcp-grafana==2.2.0 -t stdio`, `uvx mcp-proxy-for-aws==1.8.0
+https://aws-mcp.<region>.api.aws/mcp`) with the agent's environment, the
+delivery's env and the definition's, started as soon as the grant is live
+(for AWS, once `token` is there) and announced with
+`notifications/tools/list_changed` when its tools differ from what the
+agent has. It reads `mcp.json` every second: a grant that arrives lets the
+next call through with no restart, one that ends closes the session and
+answers the calls in flight. A server's own error about its credential
+(a quoted guestd answer, `Unable to locate credentials`,
+`InvalidIdentityToken`, a 401) is replaced by the code's text. The
+server's stderr is discarded.
+
+`repose-mcp git-credential CONNECTOR get` is git's credential helper for
+a connector's repositories: for `https` on the connector's host
+(`<name>/git-host`, else `github.com`) and a path `owner/repo` listed in
+`<name>/repositories`, it prints `username=x-access-token` and the
+`token` file's value, read at each call; for anything else it prints
+nothing, so git asks its next helper. It always exits 0.
+
 ## Messages and questions (DECISIONS I-244)
 
 `repose-notify` and `repose-ask` are `repose-hook` under two more names
@@ -868,6 +931,7 @@ shell tool, a script, the user.
 repose-notify [--done] [--link URL [--label TEXT]] [--agent NAME] MESSAGE...   # or the message on stdin
 repose-ask [--options A,B,C] [--timeout 30m] [--link URL [--label TEXT]] [--agent NAME] QUESTION...
 repose-ask --secret NAME [--timeout 2h] [--link URL [--label TEXT]] [--agent NAME] REASON...
+repose-ask --grant CONNECTOR [--scope S] [--for 4h] [--timeout 2h] [--agent NAME] REASON...
 repose-ask --cancel [ID | --all]
 ```
 
@@ -940,6 +1004,23 @@ repose-ask --cancel [ID | --all]
   a hostd that relays the name has pinged; a guestd that does not echo
   `secret` from `POST /ask` predates it, and the question is withdrawn at
   once with exit 1.
+- `repose-ask --grant CONNECTOR` (I-1852) asks the owner to let this
+  machine use the connector CONNECTOR (`^[a-z][a-z0-9-]{1,31}$`), with
+  REASON; `--scope` (`[a-z][a-z0-9_-]{0,31}`, the kind's first unless
+  given) and `--for` (a duration, at most 24h, the api's default unless
+  given) ride as `grant_scope` and `grant_duration_s`. Exit 2 with
+  `--options` or `--secret`, a bad name or a `--for` over 24h. guestd
+  refuses it with `404 no_such_connector` (exit 8) for a connector the
+  pushed set lacks, `404 invalid_scope` (exit 2) for a scope its kind
+  lacks, and `409 grant_not_relayed` (exit 1) until a hostd whose `Ping`
+  names `connectors` has pinged. A second ask for a connector with an open
+  grant question gets that question (one per connector). It waits 2 hours
+  without `--timeout`. The close that grants it carries no value; the
+  asker then waits up to 60 s for `mcp.json` to show the grant `live`,
+  prints `this machine has the CONNECTOR connector until HH:MM` on stderr
+  and exits 0, or exits 1 when it does not arrive. A denial is a dismiss:
+  exit 5. A guestd that does not echo `grant` predates it, and the
+  question is withdrawn at once with exit 1.
 - guestd keys each question to the asker's agent process, `pid:starttime`
   of the nearest of the six agents among the asker's ancestors (by
   `/proc/<pid>/stat` comm, or the exe link's name for Gemini CLI's
@@ -969,12 +1050,13 @@ reads 7 as 3 proceeds as though the owner declined to answer.
 |---|---|
 | 0 | answered; the answer is on stdout (with `--secret`, the secret is on the machine and nothing is printed) |
 | 1 | no question of the caller's is waiting for an answer: guestd did not answer within `--timeout` (at most 2 minutes) and holds none of theirs, or it refused the question, or the asker withdrew it |
-| 2 | usage: no question, more than 3 options, a bad `--timeout`, a bad `--secret` name or `--secret` with `--options` |
+| 2 | usage: no question, more than 3 options, a bad `--timeout`, a bad `--secret` name or `--secret` with `--options`, a bad `--grant` name or scope, `--for` over 24h |
 | 3 | no answer before the timeout |
 | 4 | no notification channel is on for the owner (email off, no ntfy, no working Google Chat webhook) |
 | 5 | cancelled: the owner dismissed it, the agent withdrew it, the guest stopped, or the question is gone (the guest rebooted) |
 | 6 | the user sent the asking agent a prompt, which closed the question (I-690) |
 | 7 | asked, open, and nothing is waiting for it: the asker stopped waiting, because guestd was lost for 2 minutes while it waited or answered the wait with something it could not read. The id is on stderr. The owner may still answer, and guestd closes it 90 seconds after the last poll (`asker_gone`), so a caller that needs the answer asks again and one that no longer wants it withdraws it with `--cancel ID` (I-1406) |
+| 8 | `--grant` names a connector this project does not have or may not use (I-1852) |
 | 130 | interrupted |
 
 ## Triggers (DECISIONS I-1248..I-1262)
@@ -1387,7 +1469,7 @@ inside the guest is reachable through `repose open <port>` (SSH `-L`), and
 is forwarded automatically while a CLI is attached (DECISIONS I-199), read
 with `ss -Hltn` (iproute2, in the base). Platform-owned ports, never
 auto-forwarded: 6080, 6081, 5900, 9224, 9225 (I-246), 9226 (I-296), 9227
-(I-1250), and 5353, 5355 (I-215). Nor is the guest end of a reverse forward any laptop
+(I-1250), 9228 (I-1844), and 5353, 5355 (I-215). Nor is the guest end of a reverse forward any laptop
 holds (I-1104). Each attached CLI records its forwarded
 ports in `/home/dev/.repose/forwards/<id>`; the project session's
 `status-right` is set from their union and unset when none is left.
@@ -1429,6 +1511,28 @@ only. The edge's delivery for a trigger's route opens a `direct-tcpip`
 channel to it exactly as it does for a user's own port, and asks for
 `POST /t/<trigger>`; anything else on that port is 404. A payload's bytes
 are written to the run's directory below and never logged.
+
+9228 is guestd's connector listener (I-1844), on `127.0.0.1` and `::1`
+only: `/<name>/<path>` for each connector in the pushed set. A path with
+`/.well-known/oauth-protected-resource`,
+`/.well-known/oauth-authorization-server` or
+`/.well-known/openid-configuration` in it, or `/register`, `/authorize` or
+`/token` at the connector's root, answers 404 before anything else
+(I-1850). Without a live, unexpired grant it answers
+`{"error", "message"}` (403 `no_grant`, `grant_pending`, `grant_ended`,
+`not_on_this_host`; 502 `connector_broken`) and sends nothing. A relayed
+connector (a `relay` transport, or a local server of a relayed kind:
+Grafana) goes to hostd over vsock CID 2 port 5300 as `/r/<connector
+id>/<path>` with `Repose-Sealed` from `<name>/sealed`, one request per
+connection, retried once a second for 10 s, then 502 `proxy_unreachable`.
+A direct connector goes from the guest's own egress to `direct_origin`
+with `direct_header: direct_format % token`, following no redirect. The
+caller's `Authorization`, `Cookie`, `Proxy-*` and `Repose-*` headers are
+dropped first. No answer passes a 401 or a `WWW-Authenticate`: an upstream
+401 is 502 `connector_broken`, and on a direct connector guestd also sends
+`ConnectorAuthFailed` once per token. A local server that talks to its
+provider itself (AWS) has no path there (404). Log lines carry the
+connector id, kind, outcome, status and duration, never the path.
 
 `repose-prisma-engines.socket` listens on `127.0.0.1:850` (under 1024, so
 never forwarded) and answers every GET with a redirect to

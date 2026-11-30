@@ -1,7 +1,8 @@
 # guestd: the in-guest daemon (workstream 04). This module only runs it and
 # prepares the paths it needs (guest-conventions.md "Filesystem"):
 # /run/repose (tmpfs, part of /run), /run/repose/secrets (0700 dev),
-# /run/repose/mcp (0700 dev, the forward's sockets), and the hooks socket
+# /run/repose/mcp (0700 dev, the forward's sockets), /run/repose/connectors
+# (0755 root, the connectors guestd writes, I-1860), and the hooks socket
 # directory. guestd creates hooks.sock itself. The binary comes
 # from the flake's packages.guestd through `repose.guestd.package`.
 { config, lib, pkgs, ... }:
@@ -57,6 +58,9 @@
       "d /run/repose/desktop 0700 dev dev -"
       # repose-mcp hold's sockets, one per forwarded MCP server (I-557).
       "d /run/repose/mcp 0700 dev dev -"
+      # The connectors' set (I-1860): mcp.json, which dev reads, and per
+      # connector a sealed child only root reads and token files dev reads.
+      "d /run/repose/connectors 0755 root root -"
     ];
 
     systemd.services.guestd = {
