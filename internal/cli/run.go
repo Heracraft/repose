@@ -2286,8 +2286,18 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			return p, nil
 		}
 		if noPlanYet(err) && !waitedPlan {
-			// No plan yet (I-634): wait for the checkout, then create.
 			waitedPlan = true
+			// No plan and no host yet: ask where it runs (I-1750), unless
+			// --host said.
+			if opts.Host == "" {
+				if ok, ferr := firstRunPlace(ctx, e, req.Name, pr); ferr != nil {
+					return nil, ferr
+				} else if ok {
+					attempt--
+					continue
+				}
+			}
+			// No plan yet (I-634): wait for the checkout, then create.
 			if ok, werr := waitForPlan(ctx, e, pr); werr != nil {
 				return nil, werr
 			} else if ok {

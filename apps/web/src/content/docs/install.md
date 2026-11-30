@@ -49,7 +49,7 @@ This confirms that the repose release workflow built the archive. It works for v
 repose login
 ```
 
-[`repose login --status`](/docs/cli#account) shows the account you're logged in as. You stay logged in until `repose logout`. Starting a machine needs a [plan](/docs/billing).
+[`repose login --status`](/docs/cli#account) shows the account you're logged in as. You stay logged in until `repose logout`. Starting a machine needs a [plan](/docs/billing) or a [host of your own](/docs/own-hardware); the first `repose run` on an account with neither asks which.
 
 ## Set up by an agent
 

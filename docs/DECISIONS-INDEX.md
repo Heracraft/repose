@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1195 entries.
+1196 entries.
 
 ## Scope
 
@@ -683,7 +683,7 @@ pointer, not a summary.
 - **I-631** The cli-devx follow-ups: ids the tables print work everywhere, rm takes each fork's remote, attach starts a stopped machine, a word that names no project is a window, and a sync into another repository's history is refused (cli-devx, 2026-10-09) — amended by I-641; amended by I-709; amended by I-750; amended by I-888; L17801
 - **I-632** A copy pass over the cli-devx lines: facts once, no reassurance, one pointer to help (cli-devx, 2026-10-09) — L17898
 - **I-633** The second cli-devx follow-up: the fake says the gate's words, a project word after a group, run's phase says what it does, a second machine gets its own remote, the stash flags say machine (cli-devx, 2026-10-09) — amended by I-894; L17937
-- **I-634** The first run waits for a plan, links open on the laptop, and the CLI says what it does not know (cli-devx, 2026-10-09) — amended by I-637; amended by I-638; amended by I-710; amended by I-740; amended by I-1108; L18035
+- **I-634** The first run waits for a plan, links open on the laptop, and the CLI says what it does not know (cli-devx, 2026-10-09) — amended by I-637; amended by I-638; amended by I-710; amended by I-740; amended by I-1108; amended by I-1750; L18035
 - **I-635** Help topics, flag suggestions, and the project's agent from the CLI (cli-devx, 2026-10-09) — L18098
 - **I-636** A stop records the tmux agent windows and the next start opens them on their conversations (cli-devx, 2026-10-09) — amended by I-640; amended by I-646; amended by I-757; L18130
 - **I-637** A start the plan's memory refuses asks to stop what is in the way (cli-devx, 2026-10-09) — L18172
@@ -1227,3 +1227,4 @@ pointer, not a summary.
 - **I-1756** The erofs guest's `/etc/tmux.conf` loads clean, and the image build refuses a line its tmux does not take (ENG-207, 2026-11-29) — L40009
 - **I-1792** The Ubuntu (erofs) base ships tmux 3.7c, built from its release tarball pinned by sha256, and the build refuses a tmux before 3.5 (ENG-301, 2026-11-29) — L40018
 - **I-1794** On a guest whose tmux is before 3.5, the CLI attaches to the project's session itself, not through a grouped session destroyed on detach (ENG-301, 2026-11-29) — L40027
+- **I-1750** A new user's first `repose run` asks where the machine runs, cloud first and a Linux box or Mac mini second, instead of opening the billing page; `repose host add` logs in inline as `repose run` does and, with no plan, waits for one; `repose login` names no plan (owner, 2026-11-28; sw-firstrun, board sweep 2026-11-29) — L40033

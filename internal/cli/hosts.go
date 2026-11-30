@@ -86,12 +86,30 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 		if err := macHostCanInstall(e); err != nil {
 			return err
 		}
+		if thisIsLaptop() {
+			// A host is a computer left on (I-1750).
+			_, _ = fmt.Fprintln(e.ErrOut, "Closing this MacBook's lid puts its machines to sleep.")
+		}
 	}
 	req := CreateHostRequest{Name: name}
 	if onAppleSilicon() {
 		req.Provider = "mac" // the host is this Mac (I-1700)
 	}
 	h, err := e.Client.CreateHost(ctx, req)
+	if needsHostPlan(err) && planWaitable(e) {
+		// No plan yet, at a terminal: the billing page opens and the
+		// host is added once a plan is chosen, as `repose run`'s second
+		// choice does (I-1750), instead of a refusal after the login
+		// that made the account.
+		_, _ = fmt.Fprintln(e.ErrOut, "A host of your own needs Own hardware, or any cloud plan.")
+		ok, werr := waitForPlan(ctx, e, nil)
+		if werr != nil {
+			return werr
+		}
+		if ok {
+			h, err = e.Client.CreateHost(ctx, req)
+		}
+	}
 	if err != nil {
 		return hostErr(err, name)
 	}
@@ -740,6 +758,16 @@ func allDestroying(ctx context.Context, e *Env, slugs []string) bool {
 // host that is not theirs, a plan's host limit (none is sold since
 // I-1594; an api from before it answers one), and an account with no
 // plan.
+// needsHostPlan is `POST /hosts` refused for having no plan.
+func needsHostPlan(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	reason, _ := apiErr.Detail["reason"].(string)
+	return reason == "own_hardware_plan_required"
+}
+
 func hostErr(err error, name string) error {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
