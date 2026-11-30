@@ -313,6 +313,11 @@ loss, so both surfaces carry it.
 
 ## 7. The Mac appliance
 
+*Removed (DECISIONS I-1776).* Design 2 replaced this section's appliance
+(I-1684); its NixOS and Debian images, its CLI code, and the checks named
+for it below (`host-mac`, `TestAppliance*`, `TestMacNixAgreesOnThePort`)
+are gone. The section stays as the record of what it was.
+
 One aarch64 NixOS VM on Apple's Virtualization framework runs hostd and
 the user's machines as Cloud Hypervisor microVMs under its KVM
 (`nix/hosts/mac.nix`, `nixosConfigurations.mac`, I-1376). The launcher

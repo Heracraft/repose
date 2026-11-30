@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -145,18 +144,5 @@ func TestBadRequests(t *testing.T) {
 		if !strings.Contains(string(buf[:n]), `"ok":false`) {
 			t.Fatalf("%q answered %q", in[:min(len(in), 30)], buf[:n])
 		}
-	}
-}
-
-// The port is a constant on both sides of the VM boundary: here, and
-// in nix/hosts/mac.nix's park.launcherPort, which hostd is started with.
-func TestMacNixAgreesOnThePort(t *testing.T) {
-	b, err := os.ReadFile("../../nix/hosts/mac.nix")
-	if err != nil {
-		t.Skip(err)
-	}
-	want := fmt.Sprintf("launcherPort = lib.mkDefault %d;", Port)
-	if !strings.Contains(string(b), want) {
-		t.Fatalf("nix/hosts/mac.nix does not set %q", want)
 	}
 }

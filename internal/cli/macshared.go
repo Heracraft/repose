@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -25,63 +24,10 @@ import (
 	"golang.org/x/term"
 )
 
-// What is left of design 1's appliance on a Mac (DECISIONS I-1376,
-// I-1380, I-1684): a Linux VM, run by vfkit from a launchd job that ran
-// `repose host run`, holding hostd and every machine. Design 2 installs
-// none of it (machost.go), and there is no move across: a Mac that still
-// holds an appliance is told so in one line (d1LeftLine), and `repose
-// host rm --local` removes it, disk, machines and snapshots with it. What
-// stays here is that removal, and the helpers the Mac's install shares
-// (the downloads, the join argument, the Mac's facts, sudo).
-//
-// The appliance lived under ~/Library/Application Support/repose: disk.raw,
-// config, vfkit.sock, bin/vfkit, the launchd agent or, with sudo, a
-// LaunchDaemon in /Library/LaunchDaemons, and logs under
-// ~/Library/Logs/repose.
-
-const (
-	applianceLabel = "run.repose.appliance"
-	// applianceStopGrace is how long a removal gives the appliance to
-	// power off before the plug is pulled: its park's 120 s deadline and
-	// stop grace, inside the unit's 270 s wall, plus 60.
-	applianceStopGrace = 330 * time.Second
-)
-
-// appliancePaths is where the launcher keeps everything on a Mac.
-type appliancePaths struct {
-	Dir, Logs, Plist, Config, Disk, Share, Join, Argument, Sock, ParkKeySock, EFIVars, Vfkit, LauncherLog, ConsoleLog string
-}
-
-func applianceFor(home string) appliancePaths {
-	dir := filepath.Join(home, "Library", "Application Support", "repose")
-	logs := filepath.Join(home, "Library", "Logs", "repose")
-	return appliancePaths{
-		Dir:    dir,
-		Logs:   logs,
-		Plist:  filepath.Join(home, "Library", "LaunchAgents", applianceLabel+".plist"),
-		Config: filepath.Join(dir, "config"),
-		Disk:   filepath.Join(dir, "disk.raw"),
-		Share:  filepath.Join(dir, "share"),
-		Join:   filepath.Join(dir, "share", "join"),
-		// The install argument, kept 0600 beside the install so a retry
-		// after a failed download does not need it on the command line
-		// (ENG-42). It goes with the directory at `repose host rm`.
-		Argument:    filepath.Join(dir, "join-argument"),
-		Sock:        filepath.Join(dir, "vfkit.sock"),
-		ParkKeySock: filepath.Join(dir, "park-key.sock"),
-		EFIVars:     filepath.Join(dir, "efi-vars.bin"),
-		Vfkit:       filepath.Join(dir, "bin", "vfkit"),
-		LauncherLog: filepath.Join(logs, "launcher.log"),
-		ConsoleLog:  filepath.Join(logs, "console.log"),
-	}
-}
-
-// ---- the sizing rules -------------------------------------------------
-// Three quarters of the Mac's memory for the VM, in whole MiB, never
-// under 8 GiB: 12,288 on a 16 GB Mac and 18,432 on 24 (I-1376); macOS
-// keeps the quarter, and the host reserve inside the VM is the fleet's
-// eighth (DESIGN §4). All but two cores, never under four. A disk of 100
-// GB, bounded by what the volume has free less 20, never under 20.
+// The helpers `repose host add` and `repose host rm` use on a Mac
+// (machost.go): the Mac's facts, the join argument, the resumable
+// downloads, sudo. Design 1's appliance, which these once served too, is
+// gone with everything that only it used (DECISIONS I-1776).
 
 // ---- the Mac ----------------------------------------------------------
 
@@ -134,7 +80,7 @@ func readMacFacts() (macFacts, error) {
 	return f, nil
 }
 
-// onAppleSilicon is whether this binary runs where the appliance can.
+// onAppleSilicon is whether this binary runs where a Mac host can.
 // A var, as macExec is, so a test on another box can drive the install.
 var onAppleSilicon = func() bool { return runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" }
 
@@ -142,8 +88,8 @@ var onAppleSilicon = func() bool { return runtime.GOOS == "darwin" && runtime.GO
 
 // joinBundle is the install step's argument as the api mints it
 // (docs/interfaces/api.md `install.argument`): the token and the
-// machine's place on the hub. The launcher validates it and hands it to
-// the appliance whole; the appliance splits it.
+// machine's place on the hub. The CLI validates it and hands it to
+// hostd whole; hostd splits it.
 type joinBundle struct {
 	Version int    `json:"v"`
 	Token   string `json:"token"`
@@ -168,60 +114,21 @@ func encodeTokenBundle(token string) string {
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-// ---- the files --------------------------------------------------------
-
-// applianceConfig is the appliance's `config` beside its disk; its
-// HOST_NAME says which host the appliance was.
-type applianceConfig struct {
-	MemoryMiB int
-	CPUs      int
-	MAC       string
-	HostName  string
-}
-
-func readApplianceConfig(path string) (applianceConfig, error) {
-	var c applianceConfig
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return c, err
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		switch k {
-		case "VM_MEMORY_MIB":
-			c.MemoryMiB, _ = strconv.Atoi(v)
-		case "VM_CPUS":
-			c.CPUs, _ = strconv.Atoi(v)
-		case "VM_MAC":
-			c.MAC = v
-		case "HOST_NAME":
-			c.HostName = v
-		}
-	}
-	if c.MemoryMiB == 0 || c.CPUs == 0 || c.MAC == "" {
-		return c, fmt.Errorf("%s: no VM_MEMORY_MIB, VM_CPUS and VM_MAC", path)
-	}
-	return c, nil
-}
-
-// applianceStallWindow is how long a download may make no progress
-// before it is given up. There is no whole-request deadline on a 2 GB
-// fetch (ENG-117, I-1414), so this is what ends a connection that died:
+// downloadStallWindow is how long a download may make no progress
+// before it is given up. There is no whole-request deadline on a
+// download (ENG-117, I-1414), so this is what ends a connection that died:
 // TCP alone can hold a dead one open for a quarter of an hour. It covers
 // the wait for the response headers too, because the watchdog starts
 // before the request and counts from zero. A var so a test can shorten
 // it; detection takes between one and two windows, since the watchdog
 // ticks at the window.
-var applianceStallWindow = 60 * time.Second
+var downloadStallWindow = 60 * time.Second
 
-// applianceFetchTries is how many times a download is attempted. A 2 GB
-// fetch over a home connection fails for real, and every attempt after
-// the first continues from the bytes already on disk, so a retry is not
-// 2 GB again.
-const applianceFetchTries = 3
+// downloadFetchTries is how many times a download is attempted. A fetch
+// over a home connection fails for real, and every attempt after the
+// first continues from the bytes already on disk, so a retry does not
+// start from nothing.
+const downloadFetchTries = 3
 
 // stallError is a download that stopped making progress, told apart from
 // the context cancellation that the watchdog actually raises so the
@@ -303,7 +210,7 @@ func (e *fetchStatusError) Error() string {
 // checksumError is a complete download that is not the file we wanted.
 // resumed says the attempt continued from a part file, which is the one
 // way this is worth retrying: the part may be a prefix of an older
-// image, left by an install the customer gave up on before the CLI was
+// file, left by an install the customer gave up on before the CLI was
 // upgraded. The part file is gone by then, so the retry starts fresh.
 type checksumError struct {
 	name, got, want string
@@ -367,14 +274,14 @@ func hashFile(h hash.Hash, path string) (int64, error) {
 // fetchTo downloads url to dest, verifying its SHA-256 when want is set,
 // and reports the hex digest. A failed attempt leaves what it got in
 // dest.part and the next one continues from there; out, when it is not
-// nil, gets a line per retry, because a 2 GB fetch that starts again in
+// nil, gets a line per retry, because a fetch that starts again in
 // silence reads as a hang.
 func fetchTo(ctx context.Context, c *http.Client, out io.Writer, url, dest, want string) (string, error) {
 	var got string
 	var err error
 	for try := 1; ; try++ {
 		got, err = fetchOnce(ctx, c, url, dest, want)
-		if err == nil || try == applianceFetchTries || ctx.Err() != nil || !retryableFetch(err) {
+		if err == nil || try == downloadFetchTries || ctx.Err() != nil || !retryableFetch(err) {
 			return got, err
 		}
 		if out != nil {
@@ -382,7 +289,7 @@ func fetchTo(ctx context.Context, c *http.Client, out io.Writer, url, dest, want
 			if st, serr := os.Stat(dest + ".part"); serr == nil && st.Size() > 0 {
 				from = fmt.Sprintf(", continuing from %s", humanBytes(st.Size()))
 			}
-			_, _ = fmt.Fprintf(out, "%v; trying again (%d of %d)%s\n", err, try+1, applianceFetchTries, from)
+			_, _ = fmt.Fprintf(out, "%v; trying again (%d of %d)%s\n", err, try+1, downloadFetchTries, from)
 		}
 		select {
 		case <-ctx.Done():
@@ -412,7 +319,7 @@ func fetchOnce(ctx context.Context, c *http.Client, url, dest, want string) (str
 	sr := &stallReader{}
 	var fired atomic.Bool
 	done := make(chan struct{})
-	go watchProgress(sr, applianceStallWindow, cancel, &fired, done)
+	go watchProgress(sr, downloadStallWindow, cancel, &fired, done)
 	defer close(done)
 
 	body, start, err := openRange(ctx, c, url, off)
@@ -459,14 +366,14 @@ func fetchOnce(ctx context.Context, c *http.Client, url, dest, want string) (str
 // about what happened.
 func fetchErr(err error, fired *atomic.Bool, sr *stallReader, had int64) error {
 	if fired.Load() {
-		return &stallError{after: had + sr.n.Load(), window: applianceStallWindow}
+		return &stallError{after: had + sr.n.Load(), window: downloadStallWindow}
 	}
 	return err
 }
 
 // fetchText is a small file (a checksum) as a string. The download
-// client has no whole-request deadline, because an image is 2 GB
-// (ENG-117); 64 bytes get one of their own, so a server that accepts the
+// client has no whole-request deadline, because a bundle can take
+// minutes (ENG-117); 64 bytes get one of their own, so a server that accepts the
 // connection and says nothing does not hold the install.
 func fetchText(ctx context.Context, c *http.Client, url string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -541,16 +448,16 @@ func trimArgument(s, from string) (string, error) {
 	return s, nil
 }
 
-// applianceHTTP is the client the downloads use: the Env's transport, so
+// downloadHTTP is the client the downloads use: the Env's transport, so
 // -v and --timing still log, on a client with no whole-request deadline,
-// since an image is 2 GB. The Env's own client carries a 30 s Timeout
+// since a bundle can take minutes. The Env's own client carries a 30 s Timeout
 // for the api's calls and http.Client.Timeout covers reading the body,
-// so taking that client whole capped the image download at 30 seconds
-// and failed the first `repose host add` about half the time (ENG-117,
+// so taking that client whole capped design 1's image download at 30
+// seconds and failed the first `repose host add` about half the time (ENG-117,
 // I-1414). What ends a dead connection instead is the stall window in
 // fetchOnce. A test's client is still the one used; only its deadline
 // goes.
-func (e *Env) applianceHTTP() *http.Client {
+func (e *Env) downloadHTTP() *http.Client {
 	if e.httpClient == nil {
 		return &http.Client{}
 	}
@@ -564,28 +471,6 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
-}
-
-// launchdDomain is the user's GUI session when there is one, else the
-// per-user domain (a Mac reached over ssh alone).
-func launchdDomain() string {
-	uid := strconv.Itoa(os.Getuid())
-	if _, err := macExec("launchctl", "print", "gui/"+uid); err == nil {
-		return "gui/" + uid
-	}
-	return "user/" + uid
-}
-
-// launchDaemonsDir is where the boot job's plist goes; tests move it.
-var launchDaemonsDir = "/Library/LaunchDaemons"
-
-func bootPlistPath() string { return filepath.Join(launchDaemonsDir, applianceLabel+".plist") }
-
-// bootJobInstalled is whether the appliance starts when the Mac boots:
-// its plist is in /Library/LaunchDaemons, which anyone may read.
-func bootJobInstalled() bool {
-	_, err := os.Stat(bootPlistPath())
-	return err == nil
 }
 
 // macSudo runs `sudo` with the terminal, so it can ask for the password
@@ -612,161 +497,12 @@ func macUser() (string, error) {
 	return u, nil
 }
 
-// applianceFileVaultLine says the one thing a LaunchDaemon cannot do:
+// macFileVaultLine says the one thing a LaunchDaemon cannot do:
 // with FileVault on, macOS itself waits at its unlock screen after a
 // power cut, before any job of anyone's runs.
-func applianceFileVaultLine(e *Env) {
+func macFileVaultLine(e *Env) {
 	out, err := macExec("fdesetup", "status")
 	if err == nil && strings.Contains(string(out), "FileVault is On") {
 		_, _ = fmt.Fprintln(e.ErrOut, "FileVault is on: after a power cut or a restart this Mac waits at its unlock screen, and repose starts once someone unlocks it")
 	}
-}
-
-// vfkitClient speaks to vfkit's REST socket.
-func vfkitClient(sock string) *http.Client {
-	return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
-		},
-	}}
-}
-
-// vmState is vfkit's state, "" when it does not answer.
-func vmState(p appliancePaths) string {
-	resp, err := vfkitClient(p.Sock).Get("http://vfkit/vm/state")
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var v struct {
-		State string `json:"state"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&v)
-	return v.State
-}
-
-func applianceRunning(p appliancePaths) bool { return vmState(p) != "" }
-
-func vmRequest(p appliancePaths, state string) {
-	body := strings.NewReader(`{"state":"` + state + `"}`)
-	resp, err := vfkitClient(p.Sock).Post("http://vfkit/vm/state", "application/json", body)
-	if err == nil {
-		_ = resp.Body.Close()
-	}
-}
-
-// applianceShutdown presses the power button and gives the appliance
-// `grace` to power off, then pulls the plug.
-func applianceShutdown(p appliancePaths, grace time.Duration) {
-	vmRequest(p, "Stop")
-	deadline := time.Now().Add(grace)
-	for time.Now().Before(deadline) {
-		s := vmState(p)
-		if s == "" || s == "VirtualMachineStateStopped" {
-			return
-		}
-		time.Sleep(time.Second)
-	}
-	vmRequest(p, "HardStop")
-}
-
-// ---- stop and remove --------------------------------------------------
-
-// applianceStop stops the VM cleanly: through launchd when a job holds
-// it (the boot job needs sudo for that), else through vfkit's socket.
-func applianceStop(p appliancePaths) error {
-	if bootJobInstalled() {
-		if _, err := macExec("launchctl", "print", "system/"+applianceLabel); err == nil {
-			if err := macSudo("launchctl", "bootout", "system/"+applianceLabel); err != nil {
-				return fmt.Errorf("the appliance starts at boot, and stopping it takes sudo, which refused: %v", err)
-			}
-			waitStopped(p)
-			return nil
-		}
-	}
-	if applianceStopAgent(p) {
-		return nil
-	}
-	if applianceRunning(p) {
-		applianceShutdown(p, applianceStopGrace)
-	}
-	return nil
-}
-
-// applianceStopAgent boots the login agent out, when it holds the VM,
-// and waits for the VM to stop; false when no agent was loaded.
-func applianceStopAgent(p appliancePaths) bool {
-	dom := launchdDomain()
-	if _, err := os.Stat(p.Plist); err != nil {
-		return false
-	}
-	if _, err := macExec("launchctl", "print", dom+"/"+applianceLabel); err != nil {
-		return false
-	}
-	_, _ = macExec("launchctl", "bootout", dom+"/"+applianceLabel)
-	waitStopped(p)
-	return true
-}
-
-func waitStopped(p appliancePaths) {
-	deadline := time.Now().Add(applianceStopGrace + 10*time.Second)
-	for applianceRunning(p) && time.Now().Before(deadline) {
-		time.Sleep(time.Second)
-	}
-}
-
-// applianceRemove takes the appliance off this Mac: the VM stopped, the
-// launchd job gone, the directory with the disk, every machine's volume
-// and snapshot in it, removed. The boot job's plist is root's, so it
-// goes first and through sudo; a refusal leaves everything in place
-// rather than a job that restarts a VM on a disk that is gone.
-func applianceRemove(e *Env) error {
-	p := applianceFor(e.HomeDir)
-	if err := applianceStop(p); err != nil {
-		return err
-	}
-	if bootJobInstalled() {
-		if err := macSudo("rm", "-f", bootPlistPath()); err != nil {
-			return fmt.Errorf("removing %s takes sudo, which refused: %v", bootPlistPath(), err)
-		}
-	}
-	_, _ = macExec("launchctl", "bootout", launchdDomain()+"/"+applianceLabel)
-	_ = os.Remove(p.Plist)
-	return os.RemoveAll(p.Dir)
-}
-
-// appliancePresent is whether there is anything of an appliance on this
-// Mac to remove, finished or not: a part file from a download that
-// stopped, a disk from an install that did not reach its config, a
-// vfkit binary, or the launchd agent. localAppliance below answers a
-// different question, whether one is installed and live, and the two
-// were the same question until an unfinished install left bytes that
-// `rm --local` refused to clear and `rm NAME` walked past (ENG-118,
-// DECISIONS I-1422).
-func appliancePresent(e *Env) bool {
-	if !onAppleSilicon() {
-		return false
-	}
-	p := applianceFor(e.HomeDir)
-	if _, err := os.Stat(p.Plist); err == nil || bootJobInstalled() {
-		return true
-	}
-	ents, err := os.ReadDir(p.Dir)
-	return err == nil && len(ents) > 0
-}
-
-// localAppliance is the appliance installed on this Mac, if any: its
-// recorded host name ("" for one added with --join) and whether it is
-// there at all.
-func localAppliance(e *Env) (name string, installed bool) {
-	if !onAppleSilicon() {
-		return "", false
-	}
-	p := applianceFor(e.HomeDir)
-	c, err := readApplianceConfig(p.Config)
-	if err != nil {
-		return "", false
-	}
-	return c.HostName, true
 }

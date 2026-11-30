@@ -491,7 +491,7 @@ func TestRemovingAHostThatIsGoneSaysWhatGoesWithIt(t *testing.T) {
 
 // ENG-204, DECISIONS I-1590: an x86 box keeps hostd and its disk until
 // its installer's --uninstall runs there, so removing the host says the
-// one line to run; a Mac's does not, since the appliance is the CLI's.
+// one line to run; a Mac's does not, since the CLI removes repose there.
 func TestHostRmOfAnX86BoxSaysHowToUninstall(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()

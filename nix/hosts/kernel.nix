@@ -151,7 +151,8 @@ let
   # CVE-2026-99999: the first stable kernel carrying the backport of
   # 6785011f8b16, "ipv4: validate checksum_start before completing checksum".
   #
-  # On the Mac appliance this floor meets a ceiling (DECISIONS I-1376,
+  # On design 1's Mac appliance, now gone (I-1776), this floor met a
+  # ceiling (DECISIONS I-1376,
   # docs/research/mac-mini-nested-kvm.md §7): under Apple's nested
   # virtualization a Cloud Hypervisor guest boots on 6.8.0-147 and on
   # 6.18.57 and hangs two seconds into boot on 7.0.0-43 (rcu_preempt timer
@@ -165,8 +166,9 @@ in
   # Not `pkgs.linuxPackages`: the flake pins the host kernel separately until
   # `nixpkgs` reaches patchedKernel (DECISIONS I-778).
   #
-  # On aarch64 the pin carries a second constraint (DECISIONS I-1374,
-  # docs/research/mac-mini-nested-kvm.md §7): the Mac mini appliance runs
+  # On aarch64 the pin carried a second constraint while design 1's Mac
+  # appliance existed (it is gone, I-1776; DECISIONS I-1374,
+  # docs/research/mac-mini-nested-kvm.md §7): the Mac mini appliance ran
   # its guests under nested KVM, and on the AWS M4 on 2026-11-19 every
   # guest hung two seconds into boot on 7.0.0-43 ("rcu_preempt kthread
   # timer wakeup didn't happen", Cloud Hypervisor and QEMU alike, one and

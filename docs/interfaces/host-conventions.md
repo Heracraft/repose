@@ -550,6 +550,11 @@ repose. Two things follow, and the module asserts the second:
 
 ### The Mac appliance (DECISIONS I-1376, I-1380, I-1494)
 
+*Removed (DECISIONS I-1776).* Neither image is built or installed any
+more, and `images/appliance-arm64/build.sh` and `nix/hosts/mac.nix` are
+gone. hostd still accepts what this section names until ENG-298 removes
+it; nothing new is built against it.
+
 Debian 13 arm64 with no Nix, built by `images/appliance-arm64/build.sh`
 and published as the release `appliance-<version>`
 (`repose-appliance-aarch64.raw.zst` and `.sha256`). It is the owned host

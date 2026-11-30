@@ -83,7 +83,7 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 	// host minted and then refused is a record the retry collides with
 	// and a token nobody kept (I-1422).
 	if onAppleSilicon() {
-		if err := macHostCanInstall(e); err != nil {
+		if err := macHostCanInstall(); err != nil {
 			return err
 		}
 	}
@@ -344,11 +344,6 @@ func HostLsCmd(ctx context.Context, e *Env) error {
 			_, _ = fmt.Fprintf(e.Out, "%s: %s\n", h.Name, macLockedLine)
 		}
 	}
-	// On a Mac still holding design 1's appliance, which no longer runs
-	// (I-1684): the table shows its host not answering, and this is why.
-	if appliancePresent(e) {
-		_, _ = fmt.Fprintln(e.ErrOut, d1LeftLine)
-	}
 	return nil
 }
 
@@ -436,19 +431,6 @@ func HostRmCmd(ctx context.Context, e *Env, name string, yes bool, confirm func(
 			_, _ = fmt.Fprintln(e.ErrOut, "This Mac's repose was added with --join and stays.")
 		}
 	}
-	// Design 1's appliance, which no longer runs (I-1684).
-	switch local, installed := localAppliance(e); {
-	case !installed && appliancePresent(e):
-		if err := applianceRemove(e); err != nil {
-			return exitf(ExitGeneric, "%s is off your account, but the unfinished install on this Mac could not be removed: %v", h.Name, err)
-		}
-		_, _ = fmt.Fprintln(e.ErrOut, "An unfinished install on this Mac went with it.")
-	case !installed:
-	case local == h.Name:
-		if err := applianceRemove(e); err != nil {
-			return exitf(ExitGeneric, "%s is off your account, but the appliance on this Mac could not be removed: %v", h.Name, err)
-		}
-	}
 	// An x86 box keeps hostd, the guest pool and its disk until its
 	// installer takes them off; nothing here can reach the box to do it
 	// (ENG-204, DECISIONS I-1590).
@@ -458,12 +440,12 @@ func HostRmCmd(ctx context.Context, e *Env, name string, yes bool, confirm func(
 	return nil
 }
 
-// HostRmLocalCmd implements `repose host rm --local`: the appliance on
-// this Mac, and nothing on the account.
+// HostRmLocalCmd implements `repose host rm --local`: repose on this
+// Mac, and nothing on the account.
 func HostRmLocalCmd(ctx context.Context, e *Env, yes bool, confirm func(prompt string) (bool, error)) error {
-	// Off a Mac there is no appliance. An x86 box made a host by the
-	// installer is taken off by the installer, as root, which this
-	// command does not do for the user (ENG-204, DECISIONS I-1590).
+	// An x86 box made a host by the installer is taken off by the
+	// installer, as root, which this command does not do for the user
+	// (ENG-204, DECISIONS I-1590).
 	if !onAppleSilicon() {
 		if x86HostHere() {
 			return exitf(ExitGeneric, "Repose comes off this machine with its installer, run here as root:\n  %s", hostUninstallX86)
@@ -472,44 +454,26 @@ func HostRmLocalCmd(ctx context.Context, e *Env, yes bool, confirm func(prompt s
 			return exitf(ExitGeneric, "There is no repose host on this machine.")
 		}
 	}
-	d2 := macHostPresent()
-	name, installed := localAppliance(e)
-	if d2 {
-		name = ""
-		if r := macRecord(); r != nil {
-			name = r.Host
-		}
-	}
-	// Present, not installed: an install that stopped before its config.
-	// It still holds the bytes, so it is still what this command is for
-	// (ENG-118).
-	if !d2 && !installed && !appliancePresent(e) {
+	if !macHostPresent() {
 		return exitf(ExitGeneric, "There is no repose host on this Mac.")
 	}
-	what := "the appliance on this Mac"
-	if d2 {
-		what = "repose on this Mac"
+	name := ""
+	if r := macRecord(); r != nil {
+		name = r.Host
 	}
 	h, unread := localHostOnAccount(ctx, e, name)
 	if !yes {
 		if confirm == nil {
-			return exitf(ExitUsage, "Removing %s needs a confirmation; pass --yes to skip it.", what)
+			return exitf(ExitUsage, "Removing repose on this Mac needs a confirmation; pass --yes to skip it.")
 		}
-		if err := confirmOr(confirm, localRemovePrompt(name, h, unread, d2), "Nothing removed."); err != nil {
+		if err := confirmOr(confirm, localRemovePrompt(name, h, unread), "Nothing removed."); err != nil {
 			return err
 		}
 	}
-	if d2 {
-		if err := macHostRemove(e); err != nil {
-			return exitf(ExitGeneric, "%v", err)
-		}
+	if err := macHostRemove(e); err != nil {
+		return exitf(ExitGeneric, "%v", err)
 	}
-	if !d2 || appliancePresent(e) {
-		if err := applianceRemove(e); err != nil {
-			return err
-		}
-	}
-	// Where both of 2026-11-20's wedges happened: the appliance gone, the
+	// Where both of 2026-11-20's wedges happened: repose gone, the
 	// host still on the account holding a machine whose destroy needs the
 	// host that just went, and the plan's slot still held so no
 	// replacement could be added. I-1420 is the way out and this is the
@@ -536,7 +500,7 @@ func HostRmLocalCmd(ctx context.Context, e *Env, yes bool, confirm func(prompt s
 // The answer is advisory, and deliberately so. `--local` is the command
 // that works when nothing else does: on 2026-11-20 an expired login
 // refused `repose rm` and `repose host rm NAME` while `--local` ran and
-// took the appliance, which is correct -- the appliance is on this Mac
+// took the host off the Mac, which is correct -- repose is on this Mac
 // and removing it needs nobody's permission -- and is also how a user
 // with no session reached the wedge. So a login that cannot answer makes
 // this say less, never refuse. unread is true when the account could not
@@ -564,18 +528,13 @@ func localHostOnAccount(ctx context.Context, e *Env, name string) (h *Host, unre
 }
 
 // localRemovePrompt is the question `host rm --local` asks. It says how
-// many machines go with the appliance whenever the account can be read,
+// many machines go with repose whenever the account can be read,
 // because "every machine on its disk" was true and told a customer with
 // three machines the same thing it told one with none (ENG-141).
-func localRemovePrompt(name string, h *Host, unread, d2 bool) string {
-	what := "the appliance on this Mac"
-	switch {
-	case d2 && name != "":
+func localRemovePrompt(name string, h *Host, unread bool) string {
+	what := "repose from this Mac"
+	if name != "" {
 		what = name + " from this Mac"
-	case d2:
-		what = "repose from this Mac"
-	case name != "":
-		what = name + "'s appliance on this Mac"
 	}
 	switch {
 	case h != nil && h.Projects > 0:

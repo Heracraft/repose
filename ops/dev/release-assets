@@ -38,9 +38,6 @@ mac="" cli="" install="" guest="" hostd=""
 while [ $# -gt 0 ]; do
   case $1 in
     --mac) mac=${2:?}; shift 2 ;;
-    # The design 1 appliance image is gone (I-1684); its flag is accepted
-    # for one release and checks nothing.
-    --appliance) shift 2 ;;
     --guest) guest=${2:?}; shift 2 ;;
     --hostd) hostd=${2:?}; shift 2 ;;
     --cli) cli=${2:?}; shift 2 ;;
