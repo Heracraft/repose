@@ -133,6 +133,14 @@ test('a Claude Code whose machine has no inbox for it is not offered', async ({ 
 	await expect(convo.getByLabel('Message for claude')).toBeEnabled();
 	await expect(page.getByTestId('agents-card').locator('li')).toHaveCount(2);
 	await setAgents(p.id, [{ ...desktop, inbox: false }]);
+	// With nothing in the thread and nobody to write to, Messages is not
+	// drawn; one turn makes it draw, with its box off.
+	await addEvents(p.id, 1, {
+		kinds: ['completed'],
+		agents: ['claude'],
+		windows: ['claude'],
+		summaries: ['Done.']
+	});
 	await page.reload();
 	const field = convo.locator('textarea');
 	await expect(field).toBeDisabled();
