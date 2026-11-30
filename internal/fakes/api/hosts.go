@@ -830,6 +830,13 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 		return best, nil, nil
 	}
 	if len(own) == 0 {
+		// A plan that sells no memory on repose's servers (Own hardware)
+		// has nowhere to put the machine until a host joins: the api's
+		// ownHostRefusalDetail with no live host (ops/phases.go).
+		if plan := f.currentPlan(); plan != nil && !hostedPlan(plan) {
+			return "", nil, errf("capacity", "you have no host of your own yet. `repose host add` adds one").withDetail(map[string]any{
+				"reason": "no_own_host", "hosted_allowed": false})
+		}
 		return "", nil, nil
 	}
 	for _, h := range own {
