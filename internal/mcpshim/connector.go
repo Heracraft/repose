@@ -701,7 +701,7 @@ func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
 		return nil, errors.New(s.text(connectors.ErrUpstreamUnreachable))
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("The %s connector's server (%s) is not on this machine.", s.name, spec.Command)
+		return nil, &guestError{code: connectors.ErrUpstreamUnreachable, text: "The " + s.name + " connector's server (" + spec.Command + ") is not on this machine."}
 	}
 	l := &localSession{cmd: cmd, stdin: stdin, done: make(chan struct{}), waits: map[string]chan msg{}}
 	go func() {
