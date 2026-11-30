@@ -178,6 +178,8 @@ type Fake struct {
 	users    map[string]*userRec
 	projects map[string]*project
 	ops      map[string]*op
+	// conns is the connectors' state (DECISIONS I-1834), connectors.go.
+	conns *connectorState
 	// webhookTombstones are the hex sha256 of tokens rotated or removed
 	// (DECISIONS I-1110); the edge answers 410 for them.
 	webhookTombstones []string
@@ -419,6 +421,9 @@ func (f *Fake) SetSessions(projectID string, ssh, tmux int) {
 }
 
 // nextID returns the next deterministic UUIDv7-looking id. Callers hold mu.
+// nextUUID is nextID, named for the connectors' ids.
+func (f *Fake) nextUUID() string { return f.nextID() }
+
 func (f *Fake) nextID() string {
 	f.seq++
 	return fmt.Sprintf("01900000-0000-7000-8000-%012d", f.seq)
@@ -838,6 +843,7 @@ func (f *Fake) register() {
 	f.handle("DELETE /v1/projects/{id}/secrets/{name}", f.deleteSecret)
 	// Webhook routes (DECISIONS I-1110)
 	// Triggers (DECISIONS I-1248..I-1262).
+	f.registerConnectors()
 	f.handle("GET /v1/projects/{id}/triggers", f.listTriggers)
 	f.handle("POST /v1/projects/{id}/triggers", f.putTrigger)
 	f.handle("GET /v1/projects/{id}/triggers/{name}", f.getTrigger)

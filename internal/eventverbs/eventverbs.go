@@ -37,6 +37,8 @@ var Verbs = map[string]string{
 	// project event, and the user's notice that names no project.
 	"host_restarted":     "server restarted",
 	"machines_restarted": "server restarted",
+	// A connector's token stopped working (DECISIONS I-1850).
+	"connector_broken": "connector broken",
 	// A host of the user's own ran out of memory and the kernel stopped
 	// this machine (DECISIONS I-1632).
 	"oom_stopped": "stopped, host out of memory",

@@ -71,6 +71,10 @@ type Guest struct {
 	BaseVersion string
 	BaseImage   *hostdv1.BaseImage
 	Menu        *hostdv1.MenuSpec
+	// Connectors is the whole connector set the last create, start,
+	// restore or UpdateConnectors delivered (DECISIONS I-1860), kept in
+	// memory as hostd keeps it.
+	Connectors []*hostdv1.ConnectorDelivery
 }
 
 // Options tune the fake.
@@ -117,6 +121,12 @@ type Options struct {
 	// NotParked are the guest ids its restart cannot park: the answer
 	// names them, and without force it does not restart.
 	Restart   bool
+	// NoConnectors leaves `connectors` and `connector_forward` out of
+	// Hello's features, as a hostd before I-1860 does, and answers
+	// UpdateConnectors invalid_argument as it would. NoForward leaves out
+	// only `connector_forward`, as hostd on a Mac does (I-1844).
+	NoConnectors bool
+	NoForward    bool
 	NotParked []string
 	// NotParkedReason is the park's reason for each of NotParked;
 	// "" is "started with nobody logged in".
@@ -511,6 +521,12 @@ func (f *Fake) Hello() *hostdv1.Hello {
 	if f.opts.Restart {
 		h.Features = append(h.Features, "restart")
 	}
+	if !f.opts.NoConnectors {
+		h.Features = append(h.Features, "connectors")
+		if !f.opts.NoForward {
+			h.Features = append(h.Features, "connector_forward")
+		}
+	}
 	if f.poolDown {
 		h.PoolFreeBytes, h.PoolBytes, h.PoolUnavailable = 0, 0, true
 	}
@@ -687,6 +703,8 @@ func kind(cmd *hostdv1.Command) string {
 		return "Restore"
 	case *hostdv1.Command_UpdateSecrets:
 		return "UpdateSecrets"
+	case *hostdv1.Command_UpdateConnectors:
+		return "UpdateConnectors"
 	case *hostdv1.Command_SetPrincipals:
 		return "SetPrincipals"
 	case *hostdv1.Command_Exec:
@@ -789,6 +807,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 		for _, s := range c.CreateGuest.Secrets {
 			g.Secrets[s.Name] = s.Value
 		}
+		g.Connectors = c.CreateGuest.Connectors
 		f.guests[g.GuestID] = g
 		console, bad := f.bad[g.Closure]
 		f.mu.Unlock()
@@ -833,6 +852,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			for _, s := range c.StartGuest.Secrets {
 				g.Secrets[s.Name] = s.Value
 			}
+			g.Connectors = c.StartGuest.Connectors
 			console, bad := f.bad[g.Closure]
 			f.mu.Unlock()
 			f.setState(g, "starting", "")
@@ -1062,7 +1082,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			from = cl.SourceGuestId
 		}
 		f.nextIP++
-		g := &Guest{GuestID: c.Restore.GuestId, ProjectID: c.Restore.ProjectId, Class: c.Restore.Class, State: "restoring", IP: fmt.Sprintf("10.64.4.%d", 1+f.nextIP), CID: uint32(1000 + f.nextIP), Closure: c.Restore.SystemClosure, ProjectJSON: c.Restore.ProjectJson, ClonedFrom: from}
+		g := &Guest{GuestID: c.Restore.GuestId, ProjectID: c.Restore.ProjectId, Class: c.Restore.Class, State: "restoring", IP: fmt.Sprintf("10.64.4.%d", 1+f.nextIP), CID: uint32(1000 + f.nextIP), Closure: c.Restore.SystemClosure, ProjectJSON: c.Restore.ProjectJson, ClonedFrom: from, Connectors: c.Restore.Connectors}
 		if bi := c.Restore.GetBaseImage(); bi != nil {
 			g.BaseImage, g.BaseVersion = bi, bi.Version
 		}
@@ -1083,6 +1103,21 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			for _, s := range c.UpdateSecrets.Secrets {
 				g.Secrets[s.Name] = s.Value
 			}
+		}
+		f.mu.Unlock()
+		if e != nil {
+			return e
+		}
+		return ok(nil)
+	case *hostdv1.Command_UpdateConnectors:
+		if f.opts.NoConnectors {
+			return errResult(id, "invalid_argument", "unknown command")
+		}
+		f.mu.Lock()
+		g, e := get(c.UpdateConnectors.GuestId)
+		if e == nil {
+			// The whole set: a connector left out is removed.
+			g.Connectors = c.UpdateConnectors.Connectors
 		}
 		f.mu.Unlock()
 		if e != nil {

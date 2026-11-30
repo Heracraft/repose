@@ -20,6 +20,12 @@ import (
 // I-1856) and a fresh federation token for a live federated one. nil
 // when the account has connectors off or the machine has no guest.
 func (s *Service) ForGuest(ctx context.Context, projectID uuid.UUID) ([]*hostdv1.ConnectorDelivery, error) {
+	return s.deliveries(ctx, projectID, true)
+}
+
+// deliveries is ForGuest; sign false leaves the federation token out (and
+// writes nothing), for the project page's view of the same set.
+func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool) ([]*hostdv1.ConnectorDelivery, error) {
 	var userID uuid.UUID
 	var gid, hostID *uuid.UUID
 	if err := s.Pool.QueryRow(ctx, "select user_id, guest_id, host_id from projects where id = $1", projectID).Scan(&userID, &gid, &hostID); err != nil {
@@ -85,7 +91,11 @@ func (s *Service) ForGuest(ctx context.Context, projectID uuid.UUID) ([]*hostdv1
 			d.Grant = cn.GrantPending
 			switch def.Method {
 			case cn.MethodFederate:
-				if tok := s.federationToken(ctx, r, g); tok != "" {
+				if !sign {
+					if s.Issuer != nil {
+						d.Grant = cn.GrantLive
+					}
+				} else if tok := s.federationToken(ctx, r, g); tok != "" {
 					d.Grant = cn.GrantLive
 					d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.TokenFile, Value: []byte(tok)})
 				}
@@ -148,3 +158,89 @@ func envFor(def *cn.Definition, r *row, g *grant) []*hostdv1.ConnectorEnv {
 // tokenStale is how old a pushed federation token may get before the tick
 // pushes a fresh one: the push is every 30 minutes (DECISIONS I-1854).
 const tokenStale = time.Duration(cn.FederationRefreshSeconds-300) * time.Second
+
+// ProjectConnector is one connector as a project's page shows it: what
+// the machine has of it now.
+type ProjectConnector struct {
+	Name      string     `json:"name"`
+	Kind      string     `json:"kind"`
+	Title     string     `json:"title"`
+	State     string     `json:"state"` // ok|broken|not_on_this_host
+	Grant     string     `json:"grant"` // none|pending|live
+	Scope     string     `json:"scope,omitempty"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Scopes    []string   `json:"scopes"`
+}
+
+// ProjectConnectors is GET /v1/projects/{id}/connectors: every connector
+// the project may use and what its machine has of it. A machine with no
+// guest has every connector at grant none.
+func (s *Service) ProjectConnectors(ctx context.Context, userID, projectID uuid.UUID) ([]ProjectConnector, error) {
+	if err := s.gate(ctx, userID); err != nil {
+		return nil, err
+	}
+	var owner uuid.UUID
+	if err := s.Pool.QueryRow(ctx, "select user_id from projects where id = $1 and destroyed_at is null", projectID).Scan(&owner); err != nil || owner != userID {
+		return nil, refuse(404, "not_found", "No project by that id.")
+	}
+	ds, err := s.deliveries(ctx, projectID, false)
+	if err != nil {
+		return nil, err
+	}
+	out := []ProjectConnector{}
+	if ds == nil {
+		rows, err := s.list(ctx, s.Pool, userID)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			def := cn.Lookup(r.Kind)
+			ok, err := s.allowed(ctx, s.Pool, r.ID, projectID, userID)
+			if err != nil {
+				return nil, err
+			}
+			if def == nil || !ok {
+				continue
+			}
+			st := cn.StateOK
+			if r.Status == cn.StatusBroken {
+				st = cn.StateBroken
+			}
+			out = append(out, ProjectConnector{Name: r.Name, Kind: string(r.Kind), Title: def.Title, State: st, Grant: cn.GrantNone, Scopes: readyScopes(def, r.Inputs)})
+		}
+		return out, nil
+	}
+	rows, err := s.list(ctx, s.Pool, userID)
+	if err != nil {
+		return nil, err
+	}
+	byName := map[string]*row{}
+	for _, r := range rows {
+		byName[r.Name] = r
+	}
+	for _, d := range ds {
+		pc := ProjectConnector{Name: d.Name, Kind: d.Kind, State: d.State, Grant: d.Grant, Scope: d.Scope}
+		if def := cn.Lookup(cn.Kind(d.Kind)); def != nil {
+			pc.Title = def.Title
+			if r := byName[d.Name]; r != nil {
+				pc.Scopes = readyScopes(def, r.Inputs)
+			}
+		}
+		if d.GrantExpiresUnix > 0 {
+			t := time.Unix(d.GrantExpiresUnix, 0).UTC()
+			pc.ExpiresAt = &t
+		}
+		out = append(out, pc)
+	}
+	return out, nil
+}
+
+func readyScopes(def *cn.Definition, inputs map[string]string) []string {
+	out := []string{}
+	for _, sc := range def.Scopes {
+		if def.ScopeUsable(sc.Name, inputs) {
+			out = append(out, sc.Name)
+		}
+	}
+	return out
+}
