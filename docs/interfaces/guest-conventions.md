@@ -185,7 +185,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   one `name\037id` line per tmux agent window, from the `session_id` its
   hooks carry, kept with the agent process that sent it and listed only
   while the window runs that process, so a new agent in a window of the
-  same name resumes nothing. A window with no line there falls back to
+  same name resumes nothing (Codex: kept with the window alone, since its
+  hooks run in its app-server). A window with no line there falls back to
   the pane option `@repose-session` for one release. `repose-hook` still
   sets `@repose-session` on its `$TMUX_PANE` to the agent's conversation
   id from every hook payload (Claude Code's `session_id`, Codex's

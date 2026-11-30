@@ -292,3 +292,18 @@ func TestGeminisRelaunchStaysItsWindow(t *testing.T) {
 		t.Fatalf("agent sink = %v, want nothing", got)
 	}
 }
+
+// TestCodexSessionIsKeptWithItsWindow (cr-registry F2): Codex's hooks run
+// in its app-server, so its id goes to the session sink with no process,
+// and the window keeps it while it lives.
+func TestCodexSessionIsKeptWithItsWindow(t *testing.T) {
+	s, _, c := newHookServer(t, nil)
+	s.SetProcRoot(fakeProc(t))
+	s.SetAgentSink((&agentRecorder{}).sink)
+	var sessions []string
+	s.SetSessionSink(func(w, proc, id string) { sessions = append(sessions, w+"|"+proc+"|"+id) })
+	post(t, c, `{"agent":"codex","kind":"prompt","window":"codex","session_id":"019a-thread"}`)
+	if len(sessions) != 1 || sessions[0] != "codex||019a-thread" {
+		t.Fatalf("session sink = %v", sessions)
+	}
+}

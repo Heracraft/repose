@@ -2,8 +2,10 @@ package sample
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/heracraft/repose/internal/guestd/sysdep"
@@ -57,5 +59,56 @@ func TestSessionsFileFollowsTheWindowsAgent(t *testing.T) {
 	again.Refresh(ctx)
 	if got := read(); got != "" {
 		t.Fatalf("another agent's window kept the id: %q", got)
+	}
+}
+
+// TestSessionsFileUnderConcurrentWriters (cr-registry F1): two windows'
+// ids recorded at once, many times over, always leave the file with the
+// last id of each. Before, the write happened after the lock was let go,
+// through one temp file, and an older body could land last.
+func TestSessionsFileUnderConcurrentWriters(t *testing.T) {
+	procs := []fakeProc{
+		{pid: 100, ppid: 1, comm: "bash", start: 10},
+		{pid: 101, ppid: 100, comm: "claude", ticks: 50, start: 11},
+		{pid: 200, ppid: 1, comm: "bash", start: 20},
+		{pid: 201, ppid: 200, comm: "claude", ticks: 50, start: 21},
+	}
+	w, run, _, _, p := newWatcherFixture(t, procs)
+	run.Match["list-windows"] = tmuxOutput([4]string{"claude", "101", "claude", "0"}, [4]string{"claude-2", "201", "claude", "0"})
+	w.Refresh(context.Background())
+	file := filepath.Join(p.RunDir(), sessionsFile)
+	for round := 0; round < 3000; round++ {
+		a := fmt.Sprintf("08b87fc9-c37a-4bc4-b0af-%012d", 2*round)
+		b := fmt.Sprintf("08b87fc9-c37a-4bc4-b0af-%012d", 2*round+1)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); w.RecordSession("claude", "101:11", a) }()
+		go func() { defer wg.Done(); w.RecordSession("claude-2", "201:21", b) }()
+		wg.Wait()
+		got, _ := os.ReadFile(file)
+		if want := "claude\x1f" + a + "\nclaude-2\x1f" + b + "\n"; string(got) != want {
+			t.Fatalf("round %d: file = %q, want %q", round, got, want)
+		}
+	}
+}
+
+// TestWindowAgentProcForgetsAnEndedProcess (cr-registry F5): between two
+// refreshes, a window's agent that ended is not the window's agent.
+func TestWindowAgentProcForgetsAnEndedProcess(t *testing.T) {
+	procs := []fakeProc{
+		{pid: 100, ppid: 1, comm: "bash", start: 10},
+		{pid: 101, ppid: 100, comm: "claude", ticks: 50, start: 11},
+	}
+	w, run, _, _, p := newWatcherFixture(t, procs)
+	run.Match["list-windows"] = tmuxOutput([4]string{"claude", "101", "claude", "0"})
+	w.Refresh(context.Background())
+	if got := w.WindowAgentProc("claude"); got != "101:11" {
+		t.Fatalf("WindowAgentProc = %q", got)
+	}
+	if err := os.RemoveAll(p.ProcPID("101")); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.WindowAgentProc("claude"); got != "" {
+		t.Fatalf("after its process ended = %q, want none", got)
 	}
 }
