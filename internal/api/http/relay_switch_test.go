@@ -25,7 +25,7 @@ func TestAgentRelaySwitchAndCount(t *testing.T) {
 		t.Fatalf("create: %+v", op.Error)
 	}
 	// A machine on the NixOS base has no relay: both routes say so.
-	if g := e.do(t, tok, "GET", "/projects/"+pid+"/relay", nil); g.status != 409 || errCode(g) != "conflict" || !strings.Contains(string(g.raw), "runs the NixOS base, which has no agent relay") {
+	if g := e.do(t, tok, "GET", "/projects/"+pid+"/relay", nil); g.status != 409 || errCode(g) != "conflict" || !strings.Contains(string(g.raw), "there is no agent relay on") {
 		t.Fatalf("nix get: %d %s", g.status, g.raw)
 	}
 	if g := e.do(t, tok, "PUT", "/projects/"+pid+"/relay", map[string]any{"on": false}); g.status != 409 {
