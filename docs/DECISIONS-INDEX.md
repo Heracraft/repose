@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1188 entries.
+1189 entries.
 
 ## Scope
 
@@ -1069,7 +1069,7 @@ pointer, not a summary.
 - **I-1392** A host the account owns is named where the account looks: `host_name` beside `host_id` in the project JSON, a HOST column in `repose ls` and a `host` row in `repose status` for a machine on one of them, not only when the host has stopped answering (fix-placement, 2026-11-19) — L37418
 - **I-1404** `repose-ask --timeout` is the only deadline that ends an ask, and opening a question is idempotent (fix-ask ENG-105, 2026-11-20) — L37476
 - **I-1406** `repose-ask` exit 7: the question is open and nothing is waiting for it (fix-ask ENG-105, 2026-11-20) — L37547
-- **I-1398** Every URL the shipped CLI fetches on a customer's machine is checked anonymously, at queue time, before a tag publishes, and every six hours (ENG-62, 2026-11-19) — L37574
+- **I-1398** Every URL the shipped CLI fetches on a customer's machine is checked anonymously, at queue time, before a tag publishes, and every six hours (ENG-62, 2026-11-19) — partly amended by I-1748; L37574
 - **I-1402** An agent packaged from an npm tarball reads its entry script from `package.json`'s `bin`, and the build fails when that file is not shipped (2026-11-20) — L37647
 - **I-1400** The buf job posts no pull request comment, and the workflow's token stays `contents: read` (2026-11-20) — L37691
 - **I-1412** A test that seeds a timestamp a windowed query reads computes it when the row goes in, not when the table is built (2026-11-20) — L37731
@@ -1220,3 +1220,4 @@ pointer, not a summary.
 - **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
+- **I-1748** A broken download between releases is caught by monitors outside GitHub, not by a chat post from release-assets.yml (conductor ruling on ENG-99, 2026-11-29) — superseded by I-942 and I-944; L39971

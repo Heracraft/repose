@@ -44,6 +44,32 @@ func TestGuestRuntimeFake(t *testing.T) {
 	wantErr(t, call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "ero4", "class": "large", "guest_runtime": "x"}), http.StatusBadRequest, "invalid")
 }
 
+// SetNoRuntimeHost refuses a create of that runtime as the api's
+// placement does (I-1464): 503 capacity, detail.reason no_runtime_host,
+// nothing written; another runtime and a cleared switch are created.
+func TestNoRuntimeHostFake(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	f.SetNoRuntimeHost("nix")
+	r := call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "nixy", "class": "large"})
+	wantErr(t, r, http.StatusServiceUnavailable, "capacity")
+	var body struct {
+		Error struct {
+			Detail map[string]any `json:"detail"`
+		} `json:"error"`
+	}
+	r.json(t, &body)
+	if body.Error.Detail["reason"] != "no_runtime_host" || body.Error.Detail["hosted_allowed"] != true {
+		t.Fatalf("detail: %+v", body.Error.Detail)
+	}
+	if n := len(f.projects); n != 0 {
+		t.Fatalf("a refused create kept %d project(s)", n)
+	}
+	want(t, call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "ero", "class": "large", "guest_runtime": "erofs"}), http.StatusCreated)
+	f.SetNoRuntimeHost("")
+	want(t, call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "nixy", "class": "large"}), http.StatusCreated)
+}
+
 // An erofs menu PUT validates apt names and logs ApplyMenu's lines.
 func TestErofsMenuFake(t *testing.T) {
 	f := New(Options{})

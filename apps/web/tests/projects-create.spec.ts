@@ -12,6 +12,7 @@ import {
 	ownedHost,
 	pruneProjects,
 	refuseNextCreate,
+	setNoRuntimeHost,
 	removeOwnedHosts,
 	resetBilling,
 	setBilling,
@@ -609,9 +610,7 @@ test('a full host of your own names itself and the memory it has', async ({ page
 		await openForm(page);
 		await form(page).getByLabel('Name').fill(name);
 		// The form says so before Create, and Create waits (I-1654, I-1658).
-		await expect(form(page).getByTestId('nm-host-full')).toContainText(
-			'mac-full is full.'
-		);
+		await expect(form(page).getByTestId('nm-host-full')).toContainText('mac-full is full.');
 		await form(page).getByRole('button', { name: 'Create' }).click({ force: true });
 		expect(await fromApi(name)).toBeUndefined();
 	} finally {
@@ -671,8 +670,7 @@ test('a machine on your own host shows what it uses, not a size', async ({ page 
 // the form opens says the machine was not created and why, in the api's
 // sentence, the list has no row for it, and the name works again.
 test('a create the host refuses says why and leaves no row', async ({ page }) => {
-	const why =
-		'its host is running as many machines as it can. Stop a machine there';
+	const why = 'its host is running as many machines as it can. Stop a machine there';
 	await openForm(page);
 	const name = unique('refused');
 	await form(page).getByLabel('Name').fill(name);
@@ -695,6 +693,27 @@ test('a create the host refuses says why and leaves no row', async ({ page }) =>
 	const made = await fromApi(name);
 	expect(made).toBeTruthy();
 	litter.push(made!.id);
+});
+
+// No host runs the kind of machine the account makes (no_runtime_host,
+// I-1464): the form says so in the CLI's words (I-1538), never "no
+// capacity", which would send the user to stop machines for nothing, and
+// nothing is created.
+test('a create no host can run says why', async ({ page }) => {
+	const name = unique('noruntime');
+	await setNoRuntimeHost('nix');
+	try {
+		await openForm(page);
+		await form(page).getByLabel('Name').fill(name);
+		await form(page).getByLabel('Name').press('Enter');
+		await expect(page.getByTestId('new-machine-error')).toHaveText(
+			'No host can run the kind of machine your account makes (Ubuntu or NixOS), so stopping machines frees nothing for it.'
+		);
+		await shots(page, 'create-no-runtime-host');
+		expect(await fromApi(name)).toBeFalsy();
+	} finally {
+		await setNoRuntimeHost('');
+	}
 });
 
 // A Mac runs three machines at once on eight cores (I-1640): with three
