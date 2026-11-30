@@ -47,7 +47,9 @@ func TestRelayShowsAndSwitches(t *testing.T) {
 // rv-cli pass 2 P3-2: an api refusal that opens with the project's name
 // keeps the name as the user wrote it; the CLI capitalises a sentence,
 // never a user's name ("todo-app" had a hyphen and was spared; a plain
-// slug was not). The name is the one the CLI resolved the project by.
+// slug was not). The name is the one the CLI read from the api. The
+// refusal is a start of a machine that is stopping, which opens with
+// its slug (internal/api/lifecycle's answer, which the fake mirrors).
 func TestARefusalKeepsTheProjectsName(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	t.Cleanup(fake.Close)
@@ -56,12 +58,13 @@ func TestARefusalKeepsTheProjectsName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = RelayCmd(context.Background(), e, p.Name, nil)
+	fake.SetState(p.ID, "stopping")
+	_, err = e.Client.StartProject(context.Background(), p.ID)
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
-		t.Fatalf("relay on nix: %v", err)
+		t.Fatalf("start of a stopping machine: %v", err)
 	}
-	if got := apiRefusal(apiErr); got != "nixapp runs the NixOS base, which has no agent relay." {
+	if got := apiRefusal(apiErr); got != "nixapp is stopping; wait for it to settle." {
 		t.Fatalf("refusal = %q", got)
 	}
 	if got := capitalFirst("the machine is not running"); got != "The machine is not running" {
