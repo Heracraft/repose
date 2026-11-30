@@ -910,8 +910,13 @@ agent has. It reads `mcp.json` every second: a grant that arrives lets the
 next call through with no restart, one that ends closes the session and
 answers the calls in flight. A server's own error about its credential
 (a quoted guestd answer, `Unable to locate credentials`,
-`InvalidIdentityToken`, a 401) is replaced by the code's text. The
-server's stderr is discarded.
+`InvalidIdentityToken`, a 401) is replaced by the code's text. guestd's
+or the proxy's `{"error", "message"}` reads as the code's text, the
+proxy's `forbidden` (the credential works, the request is refused) as
+`The NAME connector refused this request. Your access works; this action
+is not allowed.`, and an unknown code as its message when that is one
+plain line, else `The NAME connector could not do this. Try again in a
+minute.`, never a raw body. The server's stderr is discarded.
 
 `repose-mcp git-credential CONNECTOR get` is git's credential helper for
 a connector's repositories: for `https` on the connector's host

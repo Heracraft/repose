@@ -116,6 +116,9 @@ An agent reads one of these in place of the provider's own error. On the HTTP pa
 | `proxy_unreachable` | The connector proxy did not answer. Try again in a minute. |
 | `upstream_unreachable` | dash.example.com did not answer. |
 | `not_on_this_host` | The coolify connector does not work on machines on this host yet. |
+| `forbidden` | The coolify connector refused this request. Your access works; this action is not allowed. |
+
+Any other failure reads `The coolify connector could not do this. Try again in a minute.`
 
 When a provider refuses a token, the connector shows as broken on the dashboard and you get one notification. Replace the token on the connector's page, or run its check again once the provider is back.
 
