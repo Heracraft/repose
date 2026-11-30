@@ -26,7 +26,7 @@ func TestFakeRoundTrip(t *testing.T) {
 		t.Fatalf("check %+v %v", chk, err)
 	}
 	b := cpc.Binding{AccountID: "u", ProjectID: "p", GuestID: "g", ConnectorID: "c1", GrantID: "gr"}
-	m, err := c.Mint(ctx, cpc.MintRequest{Parent: parent, Kind: "grafana", Scope: "viewer", Name: connectors.MintName("gr", 1), SecondsToLive: 3600, Binding: b, Exp: time.Now().Add(time.Hour).Unix()})
+	m, err := c.Mint(ctx, cpc.MintRequest{Parent: parent, Kind: "grafana", Scope: "viewer", Name: connectors.MintName("c1", "gr", 1), SecondsToLive: 3600, Binding: b, Exp: time.Now().Add(time.Hour).Unix()})
 	if err != nil || m.Handle == "" || len(m.Child) == 0 || m.PlaintextToken != "" {
 		t.Fatalf("mint %+v %v", m, err)
 	}

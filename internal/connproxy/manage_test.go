@@ -109,7 +109,7 @@ func TestGrafanaMintRevokeSweep(t *testing.T) {
 	parent, _ := connectors.SealParent(r.ring.Active().Pub[:], connectors.Parent{ConnectorID: conn1, AccountID: acct, Kind: connectors.KindGrafana,
 		Upstream: r.up.URL, Inject: connectors.InjectSpec{Header: "Authorization", Fmt: "Bearer %s", Token: g.parent}, Mint: map[string]string{"viewer": "7", "editor": "8"}})
 	bind := cpc.Binding{AccountID: acct, ProjectID: proj, GuestID: guest1, ConnectorID: conn1, GrantID: grant1}
-	name := connectors.MintName(grant1, 1)
+	name := connectors.MintName(conn1, grant1, 1)
 	st, body := r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "grafana", Scope: "viewer", Name: name, SecondsToLive: 3600, Binding: bind})
 	var mr cpc.MintResponse
 	_ = json.Unmarshal(body, &mr)
@@ -135,8 +135,8 @@ func TestGrafanaMintRevokeSweep(t *testing.T) {
 	}
 	// A token the owner made, not repose's.
 	g.tokens["8"]["99"] = "owner-made"
-	_, _ = r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "grafana", Scope: "editor", Name: connectors.MintName(grant1, 2), SecondsToLive: 60, Binding: bind})
-	st, body = r.manage(cpc.PathSweep, cpc.SweepRequest{Parent: parent, Kind: "grafana", Prefix: connectors.MintPrefix})
+	_, _ = r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "grafana", Scope: "editor", Name: connectors.MintName(conn1, grant1, 2), SecondsToLive: 60, Binding: bind})
+	st, body = r.manage(cpc.PathSweep, cpc.SweepRequest{Parent: parent, Kind: "grafana", Prefix: connectors.MintPrefixFor(conn1)})
 	var sr cpc.SweepResponse
 	_ = json.Unmarshal(body, &sr)
 	if st != 200 || len(sr.Children) != 2 {
@@ -151,8 +151,13 @@ func TestGrafanaMintRevokeSweep(t *testing.T) {
 	}
 	t.Logf("revoke: %s; grafana keeps %v", strings.TrimSpace(string(body)), g.tokens)
 	// A sweep under another prefix is refused: it would list the owner's.
-	if st, _ := r.manage(cpc.PathSweep, cpc.SweepRequest{Parent: parent, Kind: "grafana", Prefix: "owner"}); st != 400 {
-		t.Fatalf("foreign prefix sweep: %d", st)
+	for _, pre := range []string{"owner", connectors.MintPrefix, connectors.MintPrefixFor("0193d000-0000-7000-8000-0000000000ff")} {
+		if st, _ := r.manage(cpc.PathSweep, cpc.SweepRequest{Parent: parent, Kind: "grafana", Prefix: pre}); st != 400 {
+			t.Fatalf("sweep under %q: %d, want 400", pre, st)
+		}
+	}
+	if st, _ := r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "grafana", Scope: "viewer", Name: connectors.MintName("0193d000-0000-7000-8000-0000000000ff", grant1, 9), SecondsToLive: 60, Binding: bind}); st != 400 {
+		t.Fatalf("mint under another connector's prefix: %d", st)
 	}
 	if strings.Contains(r.logs.String(), "glsa_") {
 		t.Fatal("a Grafana token reached the log")
@@ -239,7 +244,7 @@ func TestDeriveAndCheck(t *testing.T) {
 			t.Fatalf("refusal %d: %d %s", i, st, body)
 		}
 	}
-	if st, body := r.manage(cpc.PathMint, cpc.MintRequest{Parent: dr.Child, Kind: "grafana", Name: "repose-x-1", SecondsToLive: 1, Binding: bind}); st != 400 || !strings.Contains(string(body), cpc.CodeBadSeal) {
+	if st, body := r.manage(cpc.PathMint, cpc.MintRequest{Parent: dr.Child, Kind: "grafana", Name: connectors.MintName(conn1, "x", 1), SecondsToLive: 1, Binding: bind}); st != 400 || !strings.Contains(string(body), cpc.CodeBadSeal) {
 		t.Fatalf("child as parent: %d %s", st, body)
 	}
 }

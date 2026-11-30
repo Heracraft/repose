@@ -206,6 +206,10 @@ export async function addQuestion(
 		options?: string[];
 		timeout_s?: number;
 		secret?: string;
+		/** A grant question for this connector (I-1852), with its scope and seconds. */
+		grant?: string;
+		scope?: string;
+		for_s?: number;
 		link?: string;
 		link_label?: string;
 	}

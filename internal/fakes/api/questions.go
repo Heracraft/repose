@@ -350,6 +350,10 @@ func (f *Fake) answerQuestion(w http.ResponseWriter, r *http.Request) *apiError 
 	if via != "cli" {
 		via = "dashboard"
 	}
+	// As the api: no API token answers a grant question (I-1852).
+	if q.Grant != nil && tokenFrom(r) != nil {
+		return errf("forbidden", "An API token cannot answer a grant question. Log in for that.").withDetail(map[string]any{"reason": "token_never"})
+	}
 	if body.Value != nil {
 		if e := f.answerSecret(q, *body.Value, via); e != nil {
 			return e
@@ -505,7 +509,8 @@ func (f *Fake) answerGrant(q *Question, answer, via string) *apiError {
 	}
 	now := f.now()
 	if no {
-		q.State, q.AnsweredVia, q.AnsweredAt = "cancelled", &via, &now
+		denied := "denied"
+		q.State, q.Answer, q.AnsweredVia, q.AnsweredAt = "cancelled", &denied, &via, &now
 		return nil
 	}
 	if !q.Grant.Repeat && via != "dashboard" {

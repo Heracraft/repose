@@ -28,6 +28,12 @@ import type {
 	Route,
 	SecretMeta,
 	AccountSecretPut,
+	Connector,
+	ConnectorGrant,
+	ConnectorKind,
+	ConnectorSetup,
+	ConnectorStanding,
+	ProjectConnector,
 	ApiToken,
 	CreateTokenRequest,
 	OwnedHost,
@@ -361,6 +367,42 @@ export const mintBrowserView = (id: string) =>
 export const viewStreamUrl = (streamPath: string) => wsUrl(baseUrl(), streamPath);
 
 // Account secrets, for every project (DECISIONS I-697).
+// Connectors (DECISIONS I-1834..I-1862).
+const cname = (n: string) => `/me/connectors/${encodeURIComponent(n)}`;
+export const listConnectorKinds = () => request<{ kinds: ConnectorKind[] }>('/connectors/kinds');
+export const listConnectors = () => request<Connector[]>('/me/connectors');
+export const getConnector = (name: string) => request<Connector>(cname(name));
+export const createConnector = (body: {
+	kind: string;
+	name?: string;
+	inputs: Record<string, string>;
+	token?: string;
+}) => request<Connector>('/me/connectors', { method: 'POST', body });
+export const patchConnector = (
+	name: string,
+	body: { name?: string; env_default?: boolean; inputs?: Record<string, string>; token?: string }
+) => request<Connector>(cname(name), { method: 'PATCH', body });
+export const deleteConnector = (name: string) => request<void>(cname(name), { method: 'DELETE' });
+export const checkConnector = (name: string) =>
+	request<Connector>(`${cname(name)}/check`, { method: 'POST' });
+export const putConnectorProjects = (name: string, projects: string[]) =>
+	request<Connector>(`${cname(name)}/projects`, { method: 'PUT', body: { projects } });
+export const putConnectorStanding = (name: string, standing: ConnectorStanding[]) =>
+	request<Connector>(`${cname(name)}/standing`, { method: 'PUT', body: { standing } });
+export const listConnectorGrants = (name: string) =>
+	request<ConnectorGrant[]>(`${cname(name)}/grants`);
+export const getConnectorSetup = (name: string) => request<ConnectorSetup>(`${cname(name)}/setup`);
+export const listProjectConnectors = (projectId: string) =>
+	request<ProjectConnector[]>(`/projects/${projectId}/connectors`);
+export const listProjectGrants = (projectId: string) =>
+	request<ConnectorGrant[]>(`/projects/${projectId}/connector-grants`);
+export const createProjectGrant = (
+	projectId: string,
+	body: { connector: string; scope?: string; duration_s?: number }
+) => request<ConnectorGrant>(`/projects/${projectId}/connector-grants`, { method: 'POST', body });
+export const revokeProjectGrant = (projectId: string, grantId: string) =>
+	request<void>(`/projects/${projectId}/connector-grants/${grantId}`, { method: 'DELETE' });
+
 export const listAccountSecrets = () => request<SecretMeta[]>('/me/secrets');
 export const putAccountSecret = (name: string, valueBase64: string) =>
 	request<AccountSecretPut>(`/me/secrets/${encodeURIComponent(name)}`, {

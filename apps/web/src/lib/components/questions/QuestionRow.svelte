@@ -53,6 +53,12 @@
 	let expiry = $derived(expiryLine(q, now));
 	let windowName = $derived(q.window && q.window !== q.agent ? q.window : '');
 	let link = $derived(agentLink(q.link));
+	/** A grant's length, in the words the card uses. */
+	function grantFor(s: number): string {
+		if (s < 3600) return `${Math.round(s / 60)} minutes`;
+		const h = Math.round(s / 360) / 10;
+		return h === 1 ? '1 hour' : `${h} hours`;
+	}
 
 	// The question turns "Show all" on only when the clamp cuts it.
 	let open = $state(false);
@@ -84,6 +90,7 @@
 		const wide = window.matchMedia('(min-width: 768px)').matches;
 		inline =
 			wide &&
+			!q.grant &&
 			q.options.length > 0 &&
 			!q.text.trim().includes('\n') &&
 			!!lineEl &&
@@ -216,6 +223,37 @@
 				onclick={toggle}>{open ? 'Show less' : 'Show all'}</button
 			>
 		{/if}
+		{#if q.grant}
+			<!-- A grant question (I-1852): what the agent asks for, from the
+			     api, which the machine cannot write; the text above is the
+			     agent's reason. -->
+			<dl class="qrow-grant" data-testid="question-grant">
+				<div>
+					<dt>Connector</dt>
+					<dd><span class="qrow-mono">{q.grant.connector}</span> ({q.grant.kind})</dd>
+				</div>
+				<div>
+					<dt>Scope</dt>
+					<dd>
+						<span class="qrow-mono">{q.grant.scope}</span>{q.grant.scope_description
+							? `: ${q.grant.scope_description}`
+							: ''}
+					</dd>
+				</div>
+				<div>
+					<dt>For</dt>
+					<dd>{grantFor(q.grant.duration_s)}, or until the machine stops</dd>
+				</div>
+				<div>
+					<dt>Before</dt>
+					<dd>
+						{q.grant.recent_grants === 0
+							? 'First grant of this connector to this project'
+							: `${q.grant.recent_grants} ${q.grant.recent_grants === 1 ? 'grant' : 'grants'} in the last 30 days`}
+					</dd>
+				</div>
+			</dl>
+		{/if}
 		{#if link}
 			<!-- What the question is about (I-931), before the answer. -->
 			<!-- eslint-disable svelte/no-navigation-without-resolve -- the agent's own address, checked by agentLink -->
@@ -243,7 +281,24 @@
 					>{/if}
 			</p>
 			<div class="qrow-answer">
-				{#if q.secret}
+				{#if q.grant}
+					<div class="qrow-options" role="group" aria-label="Answers">
+						<button
+							type="button"
+							class="hk-btn-secondary hk-btn-sm"
+							data-qrow-first
+							data-testid="question-grant-yes"
+							disabled={busy}
+							onclick={() => onanswer('Grant')}>Grant</button
+						>
+						<button
+							type="button"
+							class="hk-btn-secondary hk-btn-sm"
+							disabled={busy}
+							onclick={() => onanswer('Deny')}>Deny</button
+						>
+					</div>
+				{:else if q.secret}
 					<!-- The value is never typed into the row: the button opens
 					     the dialog over a blurred page (I-929). -->
 					<button
@@ -293,6 +348,26 @@
 {/if}
 
 <style>
+	.qrow-grant {
+		margin: 0.5rem 0 0;
+		display: grid;
+		grid-template-columns: max-content minmax(0, 1fr);
+		gap: 0.125rem 1rem;
+		font-size: 0.8125rem;
+	}
+	.qrow-grant > div {
+		display: contents;
+	}
+	.qrow-grant dt {
+		color: var(--hk-text-3);
+	}
+	.qrow-grant dd {
+		margin: 0;
+		overflow-wrap: anywhere;
+	}
+	.qrow-mono {
+		font-family: var(--hk-font-mono);
+	}
 	.qrow {
 		padding: 0.875rem 0;
 	}

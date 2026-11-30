@@ -33,6 +33,17 @@ export interface ClosedLine {
 /** The one line a closed question collapses to: what ended it, and where. */
 export function closedLine(q: Question): ClosedLine {
 	const via = q.answered_via ?? undefined;
+	if (q.grant && q.state === 'answered' && q.answer === 'granted') {
+		// A grant question (I-1852): the answer is the grant, not a word.
+		const from = via ? FROM[via] : undefined;
+		return {
+			text: from ? `Granted ${q.grant.connector} ${from}` : `Granted ${q.grant.connector}`,
+			tone: 'answered'
+		};
+	}
+	if (q.grant && q.state === 'cancelled' && via && via !== 'agent') {
+		return { text: `Denied ${q.grant.connector}`, tone: 'closed' };
+	}
 	if (q.state === 'answered') {
 		if (q.secret && via !== 'terminal') {
 			const from = via ? FROM[via] : undefined;

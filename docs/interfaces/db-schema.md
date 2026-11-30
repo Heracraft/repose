@@ -353,7 +353,7 @@ abuse_events (id pk, project_id fk, user_id fk, ts, kind text,  -- miner
 questions    (id pk,               -- chosen by guestd (UUIDv7); a re-announcement inserts nothing
               project_id fk, guest_id uuid, event_id uuid,  -- the agent_question event that notified the owner
               agent text, tmux_window text null, text text, options text[],  -- 0..3
-              state text,          -- pending|answered|cancelled|expired|no_channel|no_connector (0062, I-1852)
+              state text,          -- pending|answered|cancelled|expired|no_channel|no_connector|duplicate (0062, I-1852)
               answer text null, answered_via text null,  -- dashboard|cli|ntfy|email|gchat|terminal|agent (I-690, I-692)
               expires_at, answered_at null,
               delivered_at null, delivery text null,  -- ok|gone|given_up|guest: the close reached the guest, or why not
@@ -364,7 +364,8 @@ questions    (id pk,               -- chosen by guestd (UUIDv7); a re-announceme
                                        -- delivered once that op is done or error
               hold_pending bool not null default false,  -- a dashboard hold the worker has yet to
                                        -- send the guest (0058, I-1770)
-              grant_connector_id uuid null, grant_scope text null, grant_duration_s int null)
+              grant_connector_id uuid null, grant_scope text null, grant_duration_s int null,
+              grant_op_id uuid null)   -- the UpdateConnectors a grant answer queued; the close waits for it
                                        -- a `repose-ask --grant` (0062, I-1852); its answer is
                                        -- "granted" or the question closes cancelled
               -- repose-ask (0006, I-244/I-245); text and answer are tenant content stored
@@ -384,7 +385,7 @@ connectors   (id pk, user_id fk, name text,     -- unique (user_id, name), ^[a-z
               sealed_key_id uuid null fk,        -- connector_proxy_keys.id it is sealed to
               mcp_cache jsonb null,              -- initialize and tools/list, from connect and each check
               env_default bool,                  -- unique per (user_id, kind) where true
-              status text, status_reason text null, status_at,  -- ok|expiring|broken; auth_failed|check_failed
+              status text, status_reason text null, status_at,  -- ok|expiring|broken; auth_failed|check_failed|setup
               notified_at null,                  -- the owner was told it broke; cleared when it works again
               checked_at null, created_at, updated_at)
 
@@ -399,14 +400,16 @@ connector_grants (id pk, connector_id fk, project_id fk, guest_id uuid, scope te
               question_id uuid null,
               granted_via text,                  -- dashboard|link|cli|standing
               sealed_child bytea null, sealed_child_exp null,  -- relayed: the child sealed by the proxy
-              mint_count int,                    -- n of the last repose-<grant id>-<n>, counted before the mint
+              mint_count int,                    -- n of the last repose-<connector id>-<grant id>-<n>, counted before the mint
+              minted_at null,                    -- when mint_count moved: the sweep leaves that mint ten minutes
               pending_reason text null, next_try_at null,  -- the credential is not made yet, and why
+                                                 -- ('creating' from the insert, so a crash is retried)
               token_pushed_at null,              -- federate: when the last token went to the machine
               created_at, updated_at)
               -- one live grant per (connector_id, guest_id) (0062, I-1852, I-1856)
 
 connector_children (id pk, grant_id fk, connector_id fk,
-              name text unique,                  -- repose-<grant id>-<n>
+              name text unique,                  -- repose-<connector id>-<grant id>-<n>
               handle text,                       -- the provider's id, never the value; unique per connector
               ciphertext bytea null, dek_wrapped bytea null, kv_key_version text null,
                                                  -- a minted child the guest needs in clear (slice D), under

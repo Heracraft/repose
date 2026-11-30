@@ -1,7 +1,6 @@
 package connectors
 
 import (
-	"errors"
 	"net"
 	"net/url"
 	"sort"
@@ -208,7 +207,9 @@ func (d *Definition) Normalize(in map[string]string) (map[string]string, error) 
 			usable = true
 		}
 	}
-	if !usable {
+	// A federated connector may be saved before any role exists: its
+	// roles trust its id, which it has only once it is saved.
+	if !usable && d.Method != MethodFederate {
 		return nil, &ErrInput{Message: "Fill in at least one scope."}
 	}
 	return out, nil
@@ -259,32 +260,35 @@ var reposeDomains = []string{"repose.run"}
 func CheckURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
-		return "", errors.New("Enter the full address, like https://coolify.example.com.")
+		return "", urlErr("Enter the full address, like https://coolify.example.com.")
 	}
 	if u.Scheme != "https" {
-		return "", errors.New("The address must start with https://.")
+		return "", urlErr("The address must start with https://.")
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("Enter the address without a user name, query or fragment.")
+		return "", urlErr("Enter the address without a user name, query or fragment.")
 	}
 	host := strings.ToLower(u.Hostname())
 	if ip := net.ParseIP(host); ip != nil {
 		if !PublicIP(ip) {
-			return "", errors.New("The address must be reachable from the internet, not a private one.")
+			return "", urlErr("The address must be reachable from the internet, not a private one.")
 		}
 	} else {
 		if !strings.Contains(host, ".") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || host == "localhost" || strings.HasSuffix(host, ".localhost") {
-			return "", errors.New("The address must be reachable from the internet, not a private one.")
+			return "", urlErr("The address must be reachable from the internet, not a private one.")
 		}
 		for _, d := range reposeDomains {
 			if host == d || strings.HasSuffix(host, "."+d) {
-				return "", errors.New("The address cannot be a repose address.")
+				return "", urlErr("The address cannot be a repose address.")
 			}
 		}
 	}
 	out := u.Scheme + "://" + u.Host + strings.TrimSuffix(u.EscapedPath(), "/")
 	return out, nil
 }
+
+// urlErr is a url input's problem, in the user's words.
+func urlErr(msg string) error { return &ErrInput{Input: "url", Message: msg} }
 
 // PublicIP reports whether ip is a public unicast address: not private,
 // loopback, link-local, CGNAT (100.64.0.0/10), Azure's 168.63.129.16,
@@ -325,9 +329,40 @@ func FederationSub(connectorID, scope string) string {
 }
 
 // MintName is the provider-side name of a grant's n-th mint
-// (DECISIONS I-1856): repose-<grant id>-<n>, unique per mint.
-func MintName(grantID string, n int) string { return "repose-" + grantID + "-" + itoa(n) }
+// (DECISIONS I-1856): repose-<connector id>-<grant id>-<n>, unique per
+// mint. The connector id is in it so that the daily sweep of one
+// connector never takes another's tokens: two connectors may share a
+// provider's service accounts (critic cr-cn-api finding 3).
+func MintName(connectorID, grantID string, n int) string {
+	return MintPrefixFor(connectorID) + grantID + "-" + itoa(n)
+}
 
-// MintPrefix is what every repose mint's name starts with; the daily
-// sweep lists a provider's children by it.
+// MintPrefix is what every repose mint's name starts with.
 const MintPrefix = "repose-"
+
+// MintPrefixFor is what every mint of one connector starts with; the
+// daily sweep lists the provider's children by it.
+func MintPrefixFor(connectorID string) string { return MintPrefix + connectorID + "-" }
+
+// ParseMintName reads a mint name of the connector back: its grant id and
+// n. ok is false for a name the connector did not make.
+func ParseMintName(connectorID, name string) (grantID string, n int, ok bool) {
+	rest, found := strings.CutPrefix(name, MintPrefixFor(connectorID))
+	if !found {
+		return "", 0, false
+	}
+	i := strings.LastIndexByte(rest, '-')
+	if i <= 0 {
+		return "", 0, false
+	}
+	for _, c := range rest[i+1:] {
+		if c < '0' || c > '9' {
+			return "", 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	if n == 0 {
+		return "", 0, false
+	}
+	return rest[:i], n, true
+}

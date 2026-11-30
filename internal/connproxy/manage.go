@@ -206,7 +206,7 @@ func (s *Server) mint(ctx context.Context, w http.ResponseWriter, req cpc.MintRe
 		s.mgmtFail(w, cpc.PathMint, http.StatusBadRequest, cpc.CodeBadRequest)
 		return
 	}
-	if !strings.HasPrefix(req.Name, connectors.MintPrefix) || len(req.Name) > 190 || req.SecondsToLive <= 0 || req.SecondsToLive > connectors.MaxGrantSeconds+3600 ||
+	if !strings.HasPrefix(req.Name, connectors.MintPrefixFor(p.ConnectorID)) || len(req.Name) > 190 || req.SecondsToLive <= 0 || req.SecondsToLive > connectors.MaxGrantSeconds+3600 ||
 		req.Binding.ConnectorID != p.ConnectorID || (p.AccountID != "" && req.Binding.AccountID != p.AccountID) {
 		s.mgmtFail(w, cpc.PathMint, http.StatusBadRequest, cpc.CodeBadRequest)
 		return
@@ -283,9 +283,10 @@ func (s *Server) sweep(ctx context.Context, w http.ResponseWriter, req cpc.Sweep
 		s.mgmtFail(w, cpc.PathSweep, http.StatusBadRequest, cpc.CodeUnsupported)
 		return
 	}
-	if !strings.HasPrefix(req.Prefix, connectors.MintPrefix) {
-		// Only repose's own children are listed: a sweep never reaches a
-		// token the owner made.
+	if !strings.HasPrefix(req.Prefix, connectors.MintPrefixFor(p.ConnectorID)) {
+		// Only this connector's children are listed: a sweep never reaches
+		// a token the owner made, or another connector's on the same
+		// provider.
 		s.mgmtFail(w, cpc.PathSweep, http.StatusBadRequest, cpc.CodeBadRequest)
 		return
 	}

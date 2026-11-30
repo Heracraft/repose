@@ -148,14 +148,13 @@ func New(t *testing.T, o Options) *Harness {
 		t.Fatal(err)
 	}
 	h.Connectors = &connectors.Service{Pool: pool, Proxy: h.ConnProxy.Client(), Log: log,
-		Push: func(ctx context.Context, projectID uuid.UUID) error {
+		Push: func(ctx context.Context, projectID uuid.UUID) (uuid.UUID, error) {
 			pid := projectID
 			e := h.engine.Load()
 			if e == nil {
-				return nil
+				return uuid.Nil, nil
 			}
-			_, err := e.Enqueue(ctx, pool, ops.NewOp{Kind: ops.KindUpdateConnectors, ProjectID: &pid, Phases: ops.PlanUpdateConnectors()}, true)
-			return err
+			return e.Enqueue(ctx, pool, ops.NewOp{Kind: ops.KindUpdateConnectors, ProjectID: &pid, Phases: ops.PlanUpdateConnectors()}, true)
 		}}
 	h.Questions.Grants = h.Connectors
 	h.Events.SetConnectorAuth(h.Connectors.GuestAuthFailed)

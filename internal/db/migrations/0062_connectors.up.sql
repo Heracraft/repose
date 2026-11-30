@@ -84,7 +84,8 @@ create table connector_grants (
   granted_via      text not null,
   sealed_child     bytea,              -- relay only: the child sealed by the proxy
   sealed_child_exp timestamptz,
-  mint_count       integer not null default 0,  -- n of the last repose-<grant id>-<n>
+  mint_count       integer not null default 0,  -- n of the last repose-<connector id>-<grant id>-<n>
+  minted_at        timestamptz,        -- when mint_count last moved: the sweep leaves that mint alone 10 minutes
   pending_reason   text,               -- why the credential is not made yet (proxy_unreachable, ...)
   next_try_at      timestamptz,
   token_pushed_at  timestamptz,        -- federate: when the last token went to the guest
@@ -143,6 +144,9 @@ create table connector_egress (
 -- once as no_connector, which repose-ask exits 8 on.
 alter table questions add column if not exists grant_connector_id uuid;
 alter table questions drop constraint if exists questions_state;
-alter table questions add constraint questions_state check (state in ('pending','answered','cancelled','expired','no_channel','no_connector'));
+alter table questions add constraint questions_state check (state in ('pending','answered','cancelled','expired','no_channel','no_connector','duplicate'));
 alter table questions add column if not exists grant_scope text;
 alter table questions add column if not exists grant_duration_s integer;
+-- The UpdateConnectors op a grant answer queued: the close reaches the
+-- machine once that op has finished, so the grant is there first.
+alter table questions add column if not exists grant_op_id uuid;

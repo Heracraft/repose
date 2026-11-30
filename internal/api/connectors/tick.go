@@ -2,6 +2,7 @@ package connectors
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -121,13 +122,18 @@ func (s *Service) Sweep(ctx context.Context) error {
 	rows.Close()
 	for _, x := range cs {
 		s.revokeHandles(ctx, x.id, x.kind, x.parent, "connector_id = $1 and grant_id in (select id from connector_grants where ended_at is not null)", x.id)
-		res, err := s.Proxy.Sweep(ctx, cpc.SweepRequest{Parent: x.parent, Kind: string(x.kind), Prefix: cn.MintPrefix})
+		// Only this connector's children: another connector may mint on
+		// the same service accounts (critic cr-cn-api finding 3).
+		res, err := s.Proxy.Sweep(ctx, cpc.SweepRequest{Parent: x.parent, Kind: string(x.kind), Prefix: cn.MintPrefixFor(x.id.String())})
 		if err != nil {
 			s.log().Warn("connector sweep failed", "event", "connector_sweep", "connector_id", x.id.String(), "err", err.Error())
 			continue
 		}
 		var orphans []string
 		for _, ch := range res.Children {
+			if s.mintInFlight(ctx, x.id, ch.Name) {
+				continue
+			}
 			var live bool
 			if err := s.Pool.QueryRow(ctx, `select exists (select 1 from connector_children cc join connector_grants g on g.id = cc.grant_id
 				where cc.connector_id = $1 and cc.handle = $2 and cc.revoked_at is null and g.ended_at is null)`, x.id, ch.Handle).Scan(&live); err != nil {
@@ -160,4 +166,26 @@ func mintKinds() []string {
 		}
 	}
 	return out
+}
+
+// mintFresh is how long a grant's latest mint is left alone by the sweep:
+// the row is written right after the provider answers, and a sweep in that
+// gap would revoke a token about to be recorded.
+const mintFresh = 10 * time.Minute
+
+// mintInFlight reports whether name is the latest mint of a live grant
+// that started within mintFresh: possibly made and not yet recorded.
+func (s *Service) mintInFlight(ctx context.Context, connectorID uuid.UUID, name string) bool {
+	grantID, n, ok := cn.ParseMintName(connectorID.String(), name)
+	if !ok {
+		return false
+	}
+	gid, err := uuid.Parse(grantID)
+	if err != nil {
+		return false
+	}
+	var fresh bool
+	err = s.Pool.QueryRow(ctx, `select exists (select 1 from connector_grants where id = $1 and connector_id = $2 and ended_at is null
+		and mint_count = $3 and minted_at > now() - $4::interval)`, gid, connectorID, n, fmt.Sprintf("%d seconds", int(mintFresh.Seconds()))).Scan(&fresh)
+	return err == nil && fresh
 }
