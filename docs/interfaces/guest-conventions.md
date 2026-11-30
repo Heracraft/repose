@@ -571,7 +571,8 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
      servers itself, with the same rule. Every write agent-setup makes to
      `~/.claude.json` holds Claude Code's lock `~/.claude.json.lock`.
    - `codex`: `~/.codex/config.toml` gains `notify = ["repose-hook"]`
-     unless a `notify` key exists, under `flock ~/.repose/mcp/.lock`.
+     unless a `notify` key exists or the file does not parse as TOML,
+     under `flock ~/.repose/mcp/.lock`.
      The prompt hook is not in the user's file: the base's
      `/etc/codex/config.toml` sets `[features] hooks = true` and a
      `[[hooks.UserPromptSubmit]]` running `repose-hook --agent codex`
@@ -619,7 +620,8 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
      `AGY_CLI_DISABLE_AUTO_UPDATE=true` (`1` still updates). A link setup owns by name is
      repointed only when it is dangling or points into `/etc/repose` or
      `/nix/store`; a link of the user's to anywhere else is left alone
-     (for every agent).
+     (for every agent), and said once per path
+     (`~/.local/state/repose/left-alone` lists the paths said).
    - every agent: last, `repose-mcp sync <agent>` where `repose-mcp`
      exists (DECISIONS I-555, "MCP registry").
 2. Set `TERM=tmux-256color` (when inside tmux), `COLORTERM=truecolor`,
@@ -671,7 +673,12 @@ from `REPOSE_HOOK_SOCKET`, `REPOSE_HOOKS_SOCKET` or `--socket`, defaulting to
 `argv[1]`, which is how Codex's `notify` passes it), maps it to `{agent, kind,
 summary, window?}`, POSTs it to the socket, and exits 0 always so a hook
 failure
-never blocks an agent. Mapping:
+never blocks an agent. A post that fails prints nothing, since agents show
+a hook's stderr to their user (Gemini as "Hook system message"): a socket
+that is missing or refuses (a guestd restart) is tried every 200 ms for 2 s,
+then the event is dropped (customer review 2026-11-30). guestd runs its own
+tmux calls with `LC_ALL=C.UTF-8` (`sysdep.TmuxEnv`), so its reads do not
+depend on the guest's `LANG`. Mapping:
 
 | Agent | Payload | kind | summary |
 |---|---|---|---|
@@ -1559,11 +1566,15 @@ old way.
 `~/.claude.json` when `~/.claude/.credentials.json` is a mount point and
 the key is absent, since Claude Code's first-run onboarding asks for a
 login method even when the shared file holds one. On the Ubuntu base it
-also sets `projects["/home/dev"].hasTrustDialogAccepted: true` there when
-that key is absent (I-1782), under Claude Code's lock, so the folder
-trust dialog does not show under the home: Claude Code inherits trust in
-subfolders and git worktrees. The user's own value, false included, is
-kept.
+also sets `projects["<dir>"].hasTrustDialogAccepted: true` there when
+that key is absent (I-1782), under Claude Code's lock, for the home and
+for the checkout (`repose-checkout`); `repose-agent-setup claude-trust
+DIR`, which `repose-tmux-session` runs once the checkout exists, does the
+same for DIR. `<dir>` is the root of the git repository the folder is
+in, else the folder: Claude Code walks up for trust only as far as a git
+root, so the home's trust covers its plain subfolders and not a
+repository under it (measured on 2.1.330). The user's own value, false
+included, is kept.
 
 
 ## The erofs guest (DECISIONS I-1466, I-1468, I-1470)

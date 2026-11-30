@@ -1052,7 +1052,7 @@ func (r *Runner) gcRuns(name string) {
 func (r *Runner) windows(ctx context.Context) ([]string, error) {
 	res, err := r.run.Run(ctx, sysdep.RunSpec{
 		Argv: []string{"tmux", "list-windows", "-t", r.project().Slug, "-F", "#{window_name}"},
-		User: "dev", Env: sysdep.DevEnv(r.paths, "dev"), MaxOutput: 16 << 10,
+		User: "dev", Env: sysdep.TmuxEnv(r.paths, "dev"), MaxOutput: 16 << 10,
 	})
 	if err != nil {
 		return nil, err
@@ -1262,7 +1262,7 @@ func (r *Runner) sweep(ctx context.Context) {
 			// takes every agent on the machine with it.
 			if _, err := r.run.Run(ctx, sysdep.RunSpec{
 				Argv: []string{"tmux", "kill-window", "-t", r.project().Slug + ":" + e.rn.Window},
-				User: "dev", Env: sysdep.DevEnv(r.paths, "dev"), MaxOutput: 4 << 10,
+				User: "dev", Env: sysdep.TmuxEnv(r.paths, "dev"), MaxOutput: 4 << 10,
 			}); err != nil {
 				r.log.Warn("trigger window not killed", "event", "trigger_run", "run_id", e.rn.ID)
 			}

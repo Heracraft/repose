@@ -67,6 +67,8 @@ export interface ApiErrorBody {
 }
 
 export interface Me {
+	/** What a new machine runs (I-1762): its agents follow it. */
+	new_machine_runtime?: GuestRuntime;
 	id: string;
 	handle: string;
 	email: string;

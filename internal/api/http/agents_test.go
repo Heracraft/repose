@@ -96,6 +96,7 @@ func TestCreateStartsTheAgent(t *testing.T) {
 	if r.status != 201 {
 		t.Fatalf("create: %d %s", r.status, r.raw)
 	}
+	made := r.body["id"].(string)
 	if op := e.waitOp(t, r); op.State != "done" || op.Result["agent"] != "opencode" || op.Result["existed"] != false {
 		t.Fatalf("create with an agent: %s %+v %v", op.State, op.Error, op.Result)
 	}
@@ -110,5 +111,16 @@ func TestCreateStartsTheAgent(t *testing.T) {
 	}
 	if r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "made-3", "class": "small", "remote_control": true}); r.status != 400 || detailOf(t, r)["reason"] != "remote_control" {
 		t.Fatalf("remote_control without start_agent: %d %s", r.status, r.raw)
+	}
+	// agy as the default of a machine on the NixOS base, started now or
+	// not, at create and at PATCH (review pass 1): refused, nothing stored.
+	if r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "made-4", "class": "small", "agent_default": "agy"}); r.status != 400 || detailOf(t, r)["reason"] != "agent_not_on_base" || errMessage(r) != httpapi.MsgNoAgyForNewNix {
+		t.Fatalf("create with agent_default agy on NixOS: %d %s", r.status, r.raw)
+	}
+	if r := e.do(t, tok, "PATCH", "/projects/"+made, map[string]any{"agent_default": "agy"}); r.status != 400 || errMessage(r) != httpapi.MsgNoAgyOnNix {
+		t.Fatalf("PATCH agent_default agy on NixOS: %d %s", r.status, r.raw)
+	}
+	if got := e.do(t, tok, "GET", "/projects/"+made, nil).body["agent_default"]; got != "opencode" {
+		t.Fatalf("agent_default after the refused PATCH = %v", got)
 	}
 }

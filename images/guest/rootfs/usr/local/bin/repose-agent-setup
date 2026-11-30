@@ -153,6 +153,11 @@ setup_claude() {
   # project a user opens by hand under it. Only added: the user's own
   # answer for the home, false included, stays.
   with_claude_lock trust_home
+  # And the checkout repose made, a git repository the home's trust does
+  # not reach (I-1782, review pass 1).
+  if command -v repose-checkout >/dev/null 2>&1; then
+    with_claude_lock trust_dir "$(repose-checkout)"
+  fi
   # The shared login (I-278) is signed in already; without this, the
   # first interactive start still shows the theme and login-method
   # screens. /login stays available.
@@ -181,13 +186,22 @@ setup_claude() {
 # value). A file that is not JSON is left alone. Called through
 # with_claude_lock.
 # shellcheck disable=SC2329
-trust_home() {
-  local userjson="$HOME/.claude.json" home
-  home=$(cd "$HOME" 2>/dev/null && pwd -P) || return 0
+trust_home() { trust_dir "$HOME"; }
+
+# trust_dir DIR: the same for DIR's project as Claude Code keys it: the
+# root of the git repository DIR is in, else DIR itself. Claude Code
+# 2.1.330 walks up for trust only as far as a git root, so a trusted home
+# does not cover a repository under it (measured, review pass 1, rv-guest
+# P2-3). Called through with_claude_lock.
+# shellcheck disable=SC2329
+trust_dir() {
+  local userjson="$HOME/.claude.json" dir root
+  dir=$(cd "$1" 2>/dev/null && pwd -P) || return 0
+  root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && dir=$(cd "$root" && pwd -P)
   if [ ! -s "$userjson" ]; then
-    jq -n --arg p "$home" '{projects: {($p): {hasTrustDialogAccepted: true}}}' | write_atomic "$userjson" 0600
-  elif jq -e --arg p "$home" '((.projects // {})[$p] // {}) | has("hasTrustDialogAccepted") | not' "$userjson" >/dev/null 2>&1; then
-    jq --arg p "$home" '.projects[$p] = (((.projects // {})[$p] // {}) + {hasTrustDialogAccepted: true})' "$userjson" | write_atomic "$userjson" 0600
+    jq -n --arg p "$dir" '{projects: {($p): {hasTrustDialogAccepted: true}}}' | write_atomic "$userjson" 0600
+  elif jq -e --arg p "$dir" '((.projects // {})[$p] // {}) | has("hasTrustDialogAccepted") | not' "$userjson" >/dev/null 2>&1; then
+    jq --arg p "$dir" '.projects[$p] = (((.projects // {})[$p] // {}) + {hasTrustDialogAccepted: true})' "$userjson" | write_atomic "$userjson" 0600
   fi
 }
 
@@ -228,7 +242,10 @@ setup_codex() {
       local body target warned="$HOME/.repose/mcp/codex-link-warned"
       target=$(readlink -f "$cfg" 2>/dev/null) || target=
       if [ -n "$target" ] && [ -f "$target" ] && [ -w "$target" ] && [ -w "$(dirname "$target")" ] && body=$(cat "$target"); then
-        printf 'notify = ["repose-hook"]\n%s\n' "$body" | write_atomic "$target" "$(stat -c %a "$target")"
+        # A file that does not parse is left as it is (review pass 1).
+        if toml_json < "$target" >/dev/null 2>&1; then
+          printf 'notify = ["repose-hook"]\n%s\n' "$body" | write_atomic "$target" "$(stat -c %a "$target")"
+        fi
       elif [ "$(cat "$warned" 2>/dev/null)" != "$target" ]; then
         echo "repose-agent-setup: $cfg links to a file repose cannot write; add notify = [\"repose-hook\"] to it for Codex notifications" >&2
         printf '%s\n' "$target" > "$warned"
@@ -240,7 +257,10 @@ setup_codex() {
   fi
   if [ ! -e "$cfg" ]; then
     printf 'notify = ["repose-hook"]\n' | write_atomic "$cfg" 0600
-  elif ! grep -Eq '^[[:space:]]*notify[[:space:]]*=' "$cfg"; then
+  elif ! grep -Eq '^[[:space:]]*notify[[:space:]]*=' "$cfg" && toml_json < "$cfg" >/dev/null 2>&1; then
+    # Only a file Codex can read is written: notify put in front of one
+    # that does not parse leaves it as broken, and a fix of the user's
+    # would meet a line they did not write (review pass 1).
     { printf 'notify = ["repose-hook"]\n'; cat "$cfg"; } | write_atomic "$cfg" 0600
   fi
   # repose-mcp sync takes the same lock, so it runs after the release.
@@ -290,6 +310,16 @@ codex_mcp() {
 # target unless the user put something there. A link is repointed only
 # when it is dangling or points into /etc/repose or /nix/store (a base's
 # own, I-1762); a link of the user's to anywhere else is theirs.
+# left_alone <link> <target>: say once per path that a file of the
+# user's sits where repose would link, not at every agent start (review
+# pass 1); ~/.local/state/repose/left-alone lists the paths said.
+left_alone() {
+  local list="$HOME/.local/state/repose/left-alone"
+  grep -qxF -- "$1" "$list" 2>/dev/null && return 0
+  echo "repose-agent-setup: $1 is not a link to $2; leaving it alone" >&2
+  mkdir -p "$(dirname "$list")" && printf '%s\n' "$1" >> "$list"
+}
+
 link_owned() {
   local link="$1" target="$2" was
   [ -e "$target" ] || return 0
@@ -299,13 +329,13 @@ link_owned() {
     case "$was" in
       /etc/repose/*|/nix/store/*) ln -sfn "$target" "$link" ;;
       *) if [ -e "$link" ]; then
-           echo "repose-agent-setup: $link is not a link to $target; leaving it alone" >&2
+           left_alone "$link" "$target"
          else
            ln -sfn "$target" "$link"
          fi ;;
     esac
   elif [ -e "$link" ]; then
-    echo "repose-agent-setup: $link is not a link to $target; leaving it alone" >&2
+    left_alone "$link" "$target"
   else
     mkdir -p "$(dirname "$link")"
     ln -s "$target" "$link"
@@ -426,6 +456,9 @@ setup_herdr() {
 
 case "$agent" in
   claude) setup_claude ;;
+  # claude-trust DIR: trust DIR's project for Claude Code (I-1782), as
+  # repose-tmux-session does for the checkout once it exists.
+  claude-trust) [ -n "${2:-}" ] && with_claude_lock trust_dir "$2" ;;
   codex) setup_codex ;;
   opencode) setup_opencode ;;
   gemini) setup_gemini ;;

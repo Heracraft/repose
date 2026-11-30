@@ -113,7 +113,7 @@ func TestSayToAnAgentAtItsDialog(t *testing.T) {
 	e, p, fake, out := sayTestEnv(t)
 	fake.SetSayDialog("trust")
 	err := SayCmd(context.Background(), e, p.Name, "", "run the tests")
-	want := "Claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again."
+	want := "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again."
 	if err == nil || err.Error() != want {
 		t.Fatalf("refusal %v, want %q", err, want)
 	}
@@ -137,4 +137,84 @@ func TestSayToAClaudeWithNoTerminal(t *testing.T) {
 	if s := fake.Says(); len(s) != 1 || s[0].Window != "claude" {
 		t.Fatalf("the api got %+v", s)
 	}
+}
+
+// Review pass 1, rv-cli P3-4: a refusal that starts with a window's name
+// keeps it as the name it is ("claude-2 is asking ...", not "Claude-2").
+func TestSayRefusalKeepsTheWindowName(t *testing.T) {
+	for in, want := range map[string]string{
+		"claude-2 is asking you a question in its terminal": "claude-2 is asking you a question in its terminal",
+		"agy has not finished starting":                      "agy has not finished starting",
+		"t-nightly is asking whether you trust the folder":   "t-nightly is asking whether you trust the folder",
+		"no agent is running on this machine":                "No agent is running on this machine",
+	} {
+		if got := sayRefusalLine(in); got != want {
+			t.Errorf("sayRefusalLine(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Review pass 1, rv-cli P3-6: a message over 4 KB is the sender's to
+// shorten: one sentence, exit 2, and nothing sent.
+func TestSayRefusesATooLongMessageItself(t *testing.T) {
+	e, p, fake, _ := sayTestEnv(t)
+	err := SayCmd(context.Background(), e, p.Name, "", strings.Repeat("x", 5000))
+	var usage cobraUsageError
+	if !errors.As(err, &usage) || err.Error() != "A message is at most 4 KB; this one is 5000 bytes." {
+		t.Fatalf("5000 bytes: %v, want a usage error (exit 2) with one sentence", err)
+	}
+	if n := len(fake.Says()); n != 0 {
+		t.Fatalf("%d stored", n)
+	}
+}
+
+// Review pass 1, rv-cli P3-5: a say to a stopped machine exits 5, as the
+// exit-code table says and cli.md now says too.
+func TestSayToAStoppedMachineExits5(t *testing.T) {
+	e, p, fake, _ := sayTestEnv(t)
+	fake.SetState(p.ID, "stopped")
+	if err := SayCmd(context.Background(), e, p.Name, "", "hello"); exitCodeOf(err) != 5 {
+		t.Fatalf("a stopped machine: %v (exit %d), want exit 5", err, exitCodeOf(err))
+	}
+}
+
+// Review pass 1, rv-cli P3-10: the fake answers as guestd does. A Claude
+// Code with no terminal is the one agent when it is the only one, and
+// the delivery is an agent_prompted event; beside a window, the refusal
+// names both, the windowless one by its agent_id; a Claude that has not
+// finished starting is refused in guestd's words.
+func TestSayAgainstTheFakeMirrorsGuestd(t *testing.T) {
+	e, p, fake, out := sayTestEnv(t)
+	desktop := fakeapi.AgentSignal{Agent: "claude", State: "idle", AgentID: "a3e81b07c4d29f560"}
+	fake.SetSayAgents()
+	fake.SetAgents(p.ID, []fakeapi.AgentSignal{desktop})
+	if err := SayCmd(context.Background(), e, p.Name, "", "run the tests"); err != nil || out.buf.String() != "Sent to claude.\n" {
+		t.Fatalf("the only agent, windowless: %v %q", err, out.buf.String())
+	}
+	if n := countEvents(fake, p.ID, "agent_prompted"); n != 1 {
+		t.Fatalf("%d agent_prompted events, want 1", n)
+	}
+
+	fake.SetSayAgents("claude")
+	err := SayCmd(context.Background(), e, p.Name, "", "hello")
+	if err == nil || !strings.Contains(err.Error(), "claude, a3e81b07c4d29f560 (claude, no terminal)") {
+		t.Fatalf("a window and a windowless claude: %v", err)
+	}
+
+	fake.SetSayDialog("setup")
+	t.Cleanup(func() { fake.SetSayDialog("") })
+	err = SayCmd(context.Background(), e, p.Name, "claude", "hello")
+	if err == nil || !strings.HasPrefix(err.Error(), "claude has not finished starting, so your message was not typed.") {
+		t.Fatalf("not started: %v", err)
+	}
+}
+
+func countEvents(fake *fakeapi.Fake, projectID, kind string) int {
+	n := 0
+	for _, k := range fake.EventKinds(projectID) {
+		if k == kind {
+			n++
+		}
+	}
+	return n
 }

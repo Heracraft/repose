@@ -545,11 +545,29 @@ func agentDisplayName(binary string) string {
 // for the command first (agy, DECISIONS I-1762).
 var newAgents = map[string]bool{"agy": true}
 
-// agentMissingError is an agent the machine's base does not have.
+// agentMissingError is an agent an Ubuntu machine's base does not have
+// yet: one from before agy (a NixOS machine is refused before the ssh,
+// agentNotOnBase).
 type agentMissingError struct{ agent string }
 
 func (e *agentMissingError) Error() string {
-	return agentDisplayName(e.agent) + " is not on this machine yet. It comes with the Ubuntu base's next update; a NixOS machine does not have it."
+	return agentDisplayName(e.agent) + " is not on this machine yet; it comes with the machine's next base update"
+}
+
+// agentNotOnBase is the one sentence for an agent the project's base
+// never ships (agy on the NixOS base, I-1762), "" when it may run there.
+// The api refuses the same in the same words.
+func agentNotOnBase(agent string, p *Project) string {
+	if agent != "agy" || p == nil || p.GuestRuntime == "erofs" {
+		return ""
+	}
+	return "Antigravity CLI is only on the Ubuntu base, and " + p.Slug + " runs the older NixOS base."
+}
+
+// agentFlagError is the one wording of an --agent that is not an agent,
+// for run and triggers add alike (review pass 1).
+func agentFlagError(name string) string {
+	return fmt.Sprintf("--agent must be one of %s, got %q", strings.Join(agentNames, ", "), name)
 }
 
 // agentDialogError says the agent's pane settled on a dialog, so the

@@ -56,7 +56,8 @@ func (f *Fake) SetSayState(state string, replaced bool) {
 
 // SetSayDialog makes every window the fake picks show a dialog: "trust"
 // (Claude Code's folder trust), "mcp" (its .mcp.json dialog), "question"
-// (AskUserQuestion and the other select dialogs), or "" for none. A
+// (AskUserQuestion and the other select dialogs), "setup" (an agent that
+// has not finished starting), or "" for none. A
 // message is then refused the way guestd refuses one whose Enter would
 // answer the dialog (DECISIONS I-1764): 409 at_dialog, with the
 // machine's sentence, and the row stored `failed`, as the api keeps it.
@@ -103,6 +104,20 @@ func (f *Fake) DropWaitingSay(projectID, window, why string) {
 			s.State, s.Reason, s.Detail = "failed", "not_prompted", why
 		}
 	}
+}
+
+// EventKinds are the kinds of the project's events, oldest first, for a
+// test that checks what a say recorded.
+func (f *Fake) EventKinds(projectID string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	if p, ok := f.projects[projectID]; ok {
+		for _, ev := range p.events {
+			out = append(out, ev.Kind)
+		}
+	}
+	return out
 }
 
 // Says are the messages the fake took, oldest first.
@@ -164,38 +179,86 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 		windows = []string{"claude"}
 	}
 	sort.Strings(windows)
-	window := body.Agent
-	inbox := false
-	// A Claude Code with no terminal, named by its agent_id, takes the
-	// message through its inbox (DECISIONS I-1766): delivered at once,
-	// under the agent's name, as guestd answers. Any other windowless
-	// agent is refused in guestd's words.
-	if p.Signals != nil && window != "" {
+	// The pick mirrors internal/guestd/sample/say.go sayWindow (rv-cli
+	// P3-10): the windows, and the Claude Codes with no terminal and an
+	// inbox (DECISIONS I-1766), named by agent_id, or by their agent when
+	// no window has that name, and counted in the pick of the one agent.
+	var inboxes []AgentSignal
+	var windowless []string
+	if p.Signals != nil {
 		for _, a := range p.Signals.Agents {
-			if a.Window != "" || a.AgentID != window {
+			if a.Window != "" || a.AgentID == "" {
 				continue
 			}
-			if a.Agent != "claude" || f.sayNoInbox[a.AgentID] || (a.Inbox != nil && !*a.Inbox) {
-				return refuse(errf("conflict", "%s runs outside a terminal repose can type into", a.Agent).withDetail(map[string]any{"reason": "no_agent"}))
+			if a.Agent == "claude" && !f.sayNoInbox[a.AgentID] && (a.Inbox == nil || *a.Inbox) {
+				inboxes = append(inboxes, a)
+			} else if !slices.Contains(windowless, a.Agent) {
+				windowless = append(windowless, a.Agent)
 			}
-			windows, window, inbox = []string{a.Agent}, a.Agent, true
-			break
 		}
 	}
-	switch {
-	case window != "" && !slices.Contains(windows, window):
-		if len(windows) == 0 {
-			return refuse(errf("conflict", "no agent is running on this machine").withDetail(map[string]any{"reason": "no_agent"}))
+	sort.Slice(inboxes, func(i, j int) bool { return inboxes[i].AgentID < inboxes[j].AgentID })
+	inboxNames := func(as []AgentSignal) []string {
+		out := make([]string, 0, len(as))
+		for _, a := range as {
+			out = append(out, a.AgentID+" ("+a.Agent+", no terminal)")
 		}
-		return refuse(errf("conflict", "no agent in window %s; the agents here are %s", window, strings.Join(windows, ", ")).
-			withDetail(map[string]any{"reason": "no_agent"}))
-	case window == "" && len(windows) == 0:
+		return out
+	}
+	noAgent := func() *apiError {
+		if len(windowless) > 0 {
+			sort.Strings(windowless)
+			return refuse(errf("conflict", "%s runs outside a terminal repose can type into", strings.Join(windowless, " and ")).withDetail(map[string]any{"reason": "no_agent"}))
+		}
 		return refuse(errf("conflict", "no agent is running on this machine").withDetail(map[string]any{"reason": "no_agent"}))
-	case window == "" && len(windows) > 1:
-		return refuse(invalid("%d agents are running: %s. Name one with --agent", len(windows), strings.Join(windows, ", ")).
-			withDetail(map[string]any{"reason": "several_agents"}))
-	case window == "":
-		window = windows[0]
+	}
+	window := body.Agent
+	inbox := false
+	switch want := body.Agent; {
+	case want != "" && slices.Contains(windows, want):
+	case want != "":
+		var named []AgentSignal
+		for _, a := range inboxes {
+			if a.AgentID == want {
+				named = []AgentSignal{a}
+				break
+			}
+			if a.Agent == want {
+				named = append(named, a)
+			}
+		}
+		if p.Signals != nil && len(named) == 0 {
+			for _, a := range p.Signals.Agents {
+				if a.Window == "" && a.AgentID == want {
+					return refuse(errf("conflict", "%s runs outside a terminal repose can type into", a.Agent).withDetail(map[string]any{"reason": "no_agent"}))
+				}
+			}
+		}
+		switch {
+		case len(named) == 1:
+			window, inbox = named[0].Agent, true
+		case len(named) > 1:
+			return refuse(invalid("%d agents are running: %s. Name one with --agent", len(named), strings.Join(inboxNames(named), ", ")).
+				withDetail(map[string]any{"reason": "several_agents"}))
+		case len(windows) == 0 && len(inboxes) == 0:
+			return noAgent()
+		default:
+			return refuse(errf("conflict", "no agent in window %s; the agents here are %s", want, strings.Join(append(append([]string{}, windows...), inboxNames(inboxes)...), ", ")).
+				withDetail(map[string]any{"reason": "no_agent"}))
+		}
+	default:
+		switch {
+		case len(windows)+len(inboxes) == 0:
+			return noAgent()
+		case len(windows) == 1 && len(inboxes) == 0:
+			window = windows[0]
+		case len(windows) == 0 && len(inboxes) == 1:
+			window, inbox = inboxes[0].Agent, true
+		default:
+			list := append(append([]string{}, windows...), inboxNames(inboxes)...)
+			return refuse(invalid("%d agents are running: %s. Name one with --agent", len(list), strings.Join(list, ", ")).
+				withDetail(map[string]any{"reason": "several_agents"}))
+		}
 	}
 	if f.sayDialog != "" && !inbox {
 		// internal/guestd/sample/say.go atDialog's words.
@@ -206,12 +269,15 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 			sentence = window + " is asking whether to use an MCP server from the checkout's .mcp.json, so your message was not typed. Answer it with " + attach + ", then send the message again"
 		case "question":
 			sentence = window + " is asking you a question in its terminal, so your message was not typed. Answer it with " + attach + ", then send the message again"
+		case "setup":
+			sentence = window + " has not finished starting, so your message was not typed. Finish its setup with " + attach + ", then send the message again"
 		}
 		return refuse(errf("conflict", "%s", sentence).withDetail(map[string]any{"reason": "at_dialog"}))
 	}
 
 	state := f.sayState
-	if state == "" {
+	if state == "" || inbox {
+		// An inbox delivery is final at once, as guestd answers it.
 		state = "delivered"
 	}
 	s := Say{
@@ -230,6 +296,11 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 		}
 	}
 	f.says = append(f.says, s)
+	if state == "delivered" {
+		// The machine's agent_prompted event, carrying the sender, never
+		// the message (I-1144), as the api records it (rv-cli P3-10).
+		p.events = append(p.events, &Event{ID: f.nextID(), TS: f.now(), Kind: "agent_prompted", Agent: AgentOfWindow(window), Window: window, AgentID: agentID, Summary: s.Sender})
+	}
 	if f.sayReply != "" && state == "delivered" {
 		f.replyLater(p.ID, window, agentID, f.sayReply, f.sayReplyAfter)
 	}
@@ -295,3 +366,14 @@ func (f *Fake) replyLater(projectID, window, agentID, text string, after time.Du
 // agentIDShape is an agent_id as guestd makes it for an agent with no
 // terminal (sample.WireID).
 var agentIDShape = regexp.MustCompile(`^a[0-9a-f]{16}$`)
+
+// AgentOfWindow is the agent a window's name names: "claude-2" is
+// claude, a trigger's run "t-apply" is its own name.
+func AgentOfWindow(window string) string {
+	if i := strings.LastIndexByte(window, '-'); i > 0 {
+		if _, err := strconv.Atoi(window[i+1:]); err == nil {
+			return window[:i]
+		}
+	}
+	return window
+}

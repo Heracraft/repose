@@ -716,6 +716,7 @@
 			named={page.url.searchParams.get('name') ?? undefined}
 			room={planRoom(billingStore.mode, billingStore.info, projects)}
 			machines={projects ?? []}
+			runtime={me?.new_machine_runtime}
 			onstop={(id) => {
 				const p = (projects ?? []).find((x) => x.id === id);
 				if (p) pressed(p, 'stop');
