@@ -110,6 +110,10 @@ func RelayCmd(ctx context.Context, e *Env, projectArg string, set *bool) error {
 		_, _ = fmt.Fprintf(e.Out, "The agent relay is now %s for %s.\n", onOff(st.On), project.Slug)
 		return nil
 	}
-	_, _ = fmt.Fprintf(e.Out, "%s: %d messages between agents in the last 24 hours\n", onOff(st.On), st.Messages24h)
+	noun := "messages"
+	if st.Messages24h == 1 {
+		noun = "message"
+	}
+	_, _ = fmt.Fprintf(e.Out, "%s: %d %s between agents in the last 24 hours\n", onOff(st.On), st.Messages24h, noun)
 	return nil
 }

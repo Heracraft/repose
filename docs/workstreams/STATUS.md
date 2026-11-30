@@ -991,3 +991,4 @@ month the line is dated in.
 - 2026-11-30 ai-design1 rv-cli P3-8 on branch ai-design1-rv: hidden `repose host run` exits at once off a Mac, prints all of I-1776's removal steps, help without "design 1"; READY. Not done: nothing of P3-8.
 - 2026-11-30 ai-agy review pass 1 fixes (rv-cli P3-1/2/3/9, rv-web P2-2, P3-5/6/8, rv-guest P3-1/2), branch ai-agy-rv: ready. Not done: a signed-in agy, the setup fixes proven in a booted image (run on the host in a temp HOME)
 2026-11-30 | agent-int ai-say-rv | ai-say | progress | review pass 1 fixes (rv-guest P1-1 P1-3 P2-1..P2-4, rv-cli P3-4 P3-5 P3-6 P3-10) READY on ai-say-rv; I-1764 and I-1782 amended.
+- 2026-11-30 agent-int builder ai-relay, branch ai-relay-rv: review pass 1: rv-guest P1-2 re-measured (idle 3/3, busy 1/1 turn_ended), rv-web P3-1 (1 message), P3-4 (event rows say who sent a message). Not done: nothing of these.

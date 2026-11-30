@@ -441,7 +441,7 @@
 					Let the agents on this machine message each other
 				</label>
 				<span class="cfact" data-testid="relay-count"
-					>{relay.messages_24h} messages in the last 24 hours</span
+					>{relay.messages_24h} {relay.messages_24h === 1 ? 'message' : 'messages'} in the last 24 hours</span
 				>
 			</div>
 		{/if}

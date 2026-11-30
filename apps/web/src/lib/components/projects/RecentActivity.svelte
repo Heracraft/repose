@@ -13,7 +13,7 @@
 	import { browser } from '$app/environment';
 	import { resolve } from '$app/paths';
 	import { listEvents } from '$lib/api/client';
-	import { eventKind, toneDot } from '$lib/events';
+	import { eventKind, eventSummary, toneDot } from '$lib/events';
 	import { clockTime, dateTime, dayLabel, relativeTime } from '$lib/format';
 	import type { Project, ProjectEvent } from '$lib/api/types';
 	import { foldActivity, type Folded } from './activity';
@@ -123,9 +123,9 @@
 						><span class="hk-sr">Project </span>{e.project.name}</a
 					>
 					<span class="ra-tail">
-						<span class="ra-summary" title={e.summary}
+						<span class="ra-summary" title={eventSummary(e.kind, e.summary)}
 							>{#if e.agent}<span class="ra-agent">{e.agent}</span
-								>{/if}{e.summary}{#if e.more > 0}<span class="ra-more">and {e.more} more</span
+								>{/if}{eventSummary(e.kind, e.summary)}{#if e.more > 0}<span class="ra-more">and {e.more} more</span
 								>{/if}</span
 						>
 						{#if link}
