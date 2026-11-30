@@ -634,7 +634,7 @@ name's `www.` twin (`https://repose.run` and `https://www.repose.run`),
 because both serve the dashboard and a credentialed mint answered `*` is
 blocked by the browser, which the page can only read as the api being
 unreachable (ENG-310). The same two are the stream's allowed `Origin`s.
-An origin on another site, such as the old `repose.herakraft.co`, is not
+An origin on another site, such as the old domain I-1156 moved from, is not
 echoed: the view cookie is `SameSite=Strict` and never reaches the stream
 from there, so that name redirects to `DASHBOARD_URL` instead (I-1156).
 
