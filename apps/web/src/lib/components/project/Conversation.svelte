@@ -209,6 +209,11 @@
 	}
 
 	onMount(() => {
+		// A link that names the agent (the Questions page's "Answer in
+		// Messages", review F4) opens the box on it: `?to=` is its key,
+		// as sayKey makes it; one that no longer runs is ignored.
+		const to = new URLSearchParams(location.search).get('to');
+		if (to) chosen = to;
 		// The first load already has them; the poll's first tick waits its turn.
 		let first = true;
 		const stop = pollWhileVisible(() => {
