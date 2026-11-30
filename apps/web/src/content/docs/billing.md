@@ -1,11 +1,11 @@
 ---
 title: Pricing
-description: Hosted plans and Own hardware, what each one buys, the free week, and what happens when you change, cancel or miss a payment.
+description: Free, the hosted plans and Own hardware, what each one buys, the free week, and what happens when you change, cancel or miss a payment.
 section: Account
 order: 30
 ---
 
-Your plan buys memory for running machines, disk for what your projects hold, and egress for the month. The first week is free. If the machine is yours, [Own hardware](#own-hardware) is $10 a month instead. Every plan lets you add [hosts of your own](#hosts-of-your-own-on-a-hosted-plan).
+Your plan buys memory for running machines, disk for what your projects hold, and egress for the month. The first week is free. If the machine is yours, one host is [Free](#free), and [Own hardware](#own-hardware) is $10 a month for more. Every plan lets you add [hosts of your own](#hosts-of-your-own-on-a-hosted-plan).
 
 <!-- plans: the page draws lib/plans.ts here; this table is for /docs/billing.md -->
 
@@ -23,9 +23,22 @@ Prices are in USD and exclude tax, which Polar adds at checkout for your country
 
 Your plan's memory is how much runs at once, around the clock: the month costs the same however many hours your machines run. An account can have [100 projects](/docs/limits#projects) on every plan, and a stopped one counts toward your disk. [`repose ls`](/docs/cli#repose-ls) ends with your plan and how much of it is in use, as the dashboard's **Billing** page and the foot of its side menu do. On a narrower screen the dashboard shows a line under its menu only when the plan needs you: a failed payment, a suspended account, no plan, the waitlist or a held seat. An account marked billing-exempt has no plan and nothing is refused it: **Billing** lists what it holds with no limit beside it, and `repose login --status` says `billing-exempt`.
 
+## Free
+
+An account with no plan is on Free: **one host of your own, at no charge and with no card**. Add a Linux box or a Mac mini you leave on with [`repose host add`](/docs/own-hardware), and everything works on it as on a paid plan: machines, agents, the browser view, rest and wake, snapshots and restores, resizing, webhooks, triggers and notifications. Your host's memory and disk are the limits. Machines on repose's servers need Solo, Plus or Pro.
+
+A second host needs Own hardware. `repose host add` refuses it with exit code 7:
+
+```
+Free includes one host of your own, and you have box.
+Own hardware adds more for $10 a month: https://repose.run/billing
+```
+
+The dashboard's **Add a host** says the same. **Billing** shows `Free` and the plans.
+
 ## Own hardware
 
-If you have machines of your own, Mac minis or x86 boxes, the Own hardware plan is **$10 a month** for any number of hosts you own, with [seven days free](#the-free-week) first. Your projects run on them, and everything else is included: the dashboard, the CLI, SSH through the gateway, the browser view, triggers, notifications and snapshots.
+If you have machines of your own, Mac minis or x86 boxes, the Own hardware plan is **$10 a month** for any number of hosts you own. Your first host is [Free](#free), so the plan has no free week: it is charged at checkout. Your projects run on them, and everything else is included: the dashboard, the CLI, SSH through the gateway, the browser view, triggers, notifications and snapshots.
 
 The plan buys none of repose's compute, disk or egress, so you can't place machines on repose's servers on it and it doesn't limit your hardware. What may run at once is whatever your machines' memory holds, a project's disk is whatever its host's disk holds, and egress isn't counted, because your machines send their traffic over your own connection. A machine on your own host counts nothing under **Running** on the Billing page or in the memory running on the plan line under `repose ls`. There is no seat to wait for: you can choose it while repose is full.
 
@@ -45,11 +58,18 @@ Solo, Plus and Pro include any number of hosts of your own at no extra price. Ad
 
 ## The free week
 
-Seven days free on any plan, once per email and card: if either has had a free week before, the checkout has none and charges at once. Your card goes in at checkout and is first charged on day eight, unless you cancel before then. Nothing stops on day eight. Cancelling during the week ends the plan at the week's end.
+Seven days free on Solo, Plus and Pro, once per email and card: if either has had a free week before, the checkout has none and charges at once. Your card goes in at checkout and is first charged on day eight, unless you cancel before then. Nothing stops on day eight. Cancelling during the week ends the plan at the week's end.
 
 ## Changing and cancelling
 
 Upgrading to a bigger plan takes effect at once, and Polar charges the prorated difference that day. It needs the extra [seats](/docs/limits#when-repose-is-full) free and never goes on the waitlist: without them it's refused with `no seat is free for the upgrade right now; try again later`, and you keep the plan you have. Downgrading takes effect at your next renewal. It's refused while your running machines or the disk your projects hold wouldn't fit the smaller plan: stop machines, or destroy projects or delete files in them, first. Cancelling ends the plan at the end of the month you have paid for: machines run until then, stop then, and their snapshots stay 30 days. You can undo a cancellation until it takes effect.
+
+When a plan ends, the account is on [Free](#free) again and nothing is deleted. Machines on the first host of your own you added keep running. Machines on repose's servers, and on your other hosts, are snapshotted and stopped. Until you remove those hosts or choose a plan again, a new machine, or a start of one on another host, is refused with exit code 7, naming the hosts:
+
+```
+Free includes one host of your own, and box-2 is past it.
+Remove it, or choose a plan at https://repose.run/billing
+```
 
 ## If a payment fails
 

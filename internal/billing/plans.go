@@ -78,8 +78,10 @@ var (
 	// Own is the Mac minis or x86 boxes the user owns: as many hosts as
 	// they add (DECISIONS I-1594), no seat on the fleet, and no memory,
 	// disk or egress of ours to sell, because the machines are theirs.
-	// The hosted plans are untouched by it.
-	Own = Plan{ID: "own", Name: "Own hardware", PriceCents: 1000, Currency: "USD", TrialDays: 7, Hosts: UnlimitedHosts}
+	// The hosted plans are untouched by it. No trial since I-1814: the
+	// first host is free (FreeOwnHosts), so the plan starts at the
+	// second and is charged from its checkout.
+	Own = Plan{ID: "own", Name: "Own hardware", PriceCents: 1000, Currency: "USD", TrialDays: 0, Hosts: UnlimitedHosts}
 )
 
 // UnlimitedHosts is the Hosts figure of a plan that sells as many hosts

@@ -82,6 +82,13 @@ func productFits(pr Product, plan Plan, meterID string) bool {
 	if metered != plan.EgressMetered() {
 		return false
 	}
+	if plan.TrialDays == 0 {
+		// A plan with no trial (Own hardware, I-1814) fits a product with
+		// or without one: its checkout sends allow_trial false, so the
+		// trial a product made before the ruling still carries is never
+		// given, and the price customers subscribed on is not replaced.
+		return fixed && pr.RecurringInterval == "month"
+	}
 	return fixed && pr.RecurringInterval == "month" && pr.TrialInterval == "day" && pr.TrialIntervalCount == plan.TrialDays
 }
 
@@ -160,9 +167,9 @@ func Bootstrap(ctx context.Context, p *Polar, o BootstrapOptions) (*BootstrapRes
 				return nil, fmt.Errorf("create the %s product: %w", plan.ID, err)
 			}
 			id = pr.ID
-			note := fmt.Sprintf(" (%d %s a month, %d-day trial, egress overage %d cents a GB)", plan.PriceCents, plan.Currency, plan.TrialDays, OveragePerGBCents)
+			note := fmt.Sprintf(" (%d %s a month, %s, egress overage %d cents a GB)", plan.PriceCents, plan.Currency, trialPhrase(plan), OveragePerGBCents)
 			if !plan.EgressMetered() {
-				note = fmt.Sprintf(" (%d %s a month, %d-day trial, %s, no metered price)", plan.PriceCents, plan.Currency, plan.TrialDays, HostsPhrase(plan.Hosts))
+				note = fmt.Sprintf(" (%d %s a month, %s, %s, no metered price)", plan.PriceCents, plan.Currency, trialPhrase(plan), HostsPhrase(plan.Hosts))
 			}
 			created("product "+plan.ID, id, note)
 		}
@@ -308,4 +315,12 @@ func (r *BootstrapResult) EnvBlock() string {
 	}
 	b.WriteString("# POLAR_ACCESS_TOKEN: the organization access token this ran with\n")
 	return b.String()
+}
+
+// trialPhrase is the bootstrap's word for a plan's trial.
+func trialPhrase(plan Plan) string {
+	if plan.TrialDays == 0 {
+		return "no trial"
+	}
+	return fmt.Sprintf("%d-day trial", plan.TrialDays)
 }

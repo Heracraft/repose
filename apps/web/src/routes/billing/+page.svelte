@@ -35,6 +35,7 @@
 		HOLD_HOURS,
 		fromApi,
 		holdsMemory,
+		hostsPhrase,
 		isOwnHardware,
 		ordinal,
 		type PlanFigures
@@ -556,6 +557,21 @@
 	</div>
 {/snippet}
 
+<!-- The Free plan (I-1814): an account with no plan has one host of its
+     own. Not a card: it has no price, no checkout and no seat. -->
+{#snippet freePlan()}
+	{#if billing?.free_hosts}
+		<section class="current free" data-testid="plan-free" aria-labelledby="free-h">
+			<p class="hk-label">Current plan</p>
+			<h2 id="free-h" class="hk-h2 plan-name">Free</h2>
+			<p class="free-what">
+				{hostsPhrase(billing.free_hosts)} of your own, at no charge. Machines on repose's servers need
+				a plan below; more hosts need Own hardware.
+			</p>
+		</section>
+	{/if}
+{/snippet}
+
 {#snippet pricesNote()}
 	<p class="terms">
 		Prices in USD, before tax. <a href={resolve('/refunds')} class="hk-link">Refunds</a>
@@ -700,6 +716,7 @@
 			</div>
 			{@render thisMonth()}
 		{:else if holdActive || anyAvailable}
+			{@render freePlan()}
 			{#if holdActive && billing.waitlist?.hold_until}
 				<div class="hk-banner hk-banner--ok" role="status" data-testid="seat-held">
 					<p>
@@ -713,6 +730,7 @@
 			{#if own}<OwnHardwarePlan plan={own} action={chooseAction} />{/if}
 			{@render pricesNote()}
 		{:else}
+			{@render freePlan()}
 			{#if billing.waitlist}
 				<div class="place" data-testid="waitlist-place">
 					<div class="hk-banner hk-banner--info" role="status">
@@ -1139,6 +1157,14 @@
 	}
 	.plan-name {
 		margin: 0.25rem 0 0;
+	}
+	.free {
+		margin-bottom: 1.5rem;
+	}
+	.free-what {
+		margin: 0.5rem 0 0;
+		color: var(--hk-text-2);
+		text-wrap: pretty;
 	}
 	.facts {
 		margin-top: 1.25rem;

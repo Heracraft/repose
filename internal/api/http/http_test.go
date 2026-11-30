@@ -608,7 +608,7 @@ func TestSignInAndProjectsLifecycle(t *testing.T) {
 	if r.status != 402 || errCode(r) != "payment_required" || errDetail(r, "reason") != "subscription_required" {
 		t.Fatalf("no plan: %d %s", r.status, r.raw)
 	}
-	if msg, _ := r.body["error"].(map[string]any)["message"].(string); msg != "Choose a plan at https://repose.run/billing first." {
+	if msg, _ := r.body["error"].(map[string]any)["message"].(string); msg != "Choose a cloud plan at https://repose.run/billing, or add a Linux box or Mac mini of your own for free." {
 		t.Fatalf("message %q", msg)
 	}
 	e.subscribe(t, "sub-alice", "plus")

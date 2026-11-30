@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1215 entries.
+1217 entries.
 
 ## Scope
 
@@ -369,7 +369,7 @@ pointer, not a summary.
 - **I-288** Every landing shape names a feature and appears where the feature is; the footer collects them; the logo is an r-mark — 2026-09-27; L7588
 - **I-289** Monthly plans through Paddle: Solo and Pro buy memory that may run at once, disk and egress; a week free with a card; no hourly meter — 2026-09-27; amended by I-362; amended by I-497; amended by I-569; amended by I-585; partly amended by I-616; amended by I-634; amended by I-604; amended by I-1128; L7610
 - **I-290** Seats: the waitlist gates checkout, not the first project; a seat is 8 GB running at once; invitations hold a seat 72 hours — 2026-09-27; amended by I-362; partly amended by I-402; amended by I-739; amended by I-902; amended by I-1033; amended by I-1090; amended by I-1730; L7688
-- **I-291** Every email is HTML with a plain-text twin, from one template, and the account emails exist — 2026-09-27; amended by I-934; L7727
+- **I-291** Every email is HTML with a plain-text twin, from one template, and the account emails exist — 2026-09-27; amended by I-934; partly amended by I-1816; L7727
 - **I-293** How the plans landed in the code: repose_api_ metric names, the limits an exempt account keeps, stops counted, once-only emails derived from the events table, and a subscriptions-only seat count until I-290 merges — 2026-09-27; amended by I-569; L7754
 - **I-294** Seats and emails, the choices the spec left open: one account-event helper, the sentence, a re-queue on a new checkout, no `!` in an email — 2026-09-27; amended by I-902; amended by I-1033; amended by I-1090; L7811
 - **I-295** The dashboard under plans: the fake's default is exempt, the Paddle stub, one site-wide CSP, and what the pages stop showing — 2026-09-27; L7879
@@ -1056,7 +1056,7 @@ pointer, not a summary.
 - **I-1360** One door, two receivers: the Triggers tab lists every way the outside reaches a machine with what answers it, and Config's Webhooks section is gone (doors, 2026-11-19) — L36272
 - **I-1370** `repose host` is the noun for hardware you own: `host add` prints the install step, `host ls` is the one table, `host rm` takes it off; an owned host that has stopped answering is named wherever it shows (mac-mini 19c, 2026-11-19) — partly amended by I-1614; L36326
 - **I-1372** Snapshots of an owned host's machines stay on that host's own disk, and the docs say a dead disk loses them (mac-mini 19c, 2026-11-19) — amended by I-1636; L36390
-- **I-1364** The Own hardware plan: $10 a month for one host the user owns, and it sells none of repose's compute (19d, 2026-11-19) — partly amended by I-1582; partly amended by I-1594; amended by I-1704; L36426
+- **I-1364** The Own hardware plan: $10 a month for one host the user owns, and it sells none of repose's compute (19d, 2026-11-19) — partly amended by I-1582; partly amended by I-1594; amended by I-1704; amended by I-1814; L36426
 - **I-1368** The hub, the gateway and the api treat a host as hostile: a host reaches no other host, from a host only the api's gRPC, Loki's push and the hub's own echo and hook ingest, the gateway routes a project on an owned host to its owner alone, and every host report is bound to the host whose stream carried it (mac-mini 19b, 2026-11-19) — L36531
 - **I-1382** The one path a host is forwarded through the hub: the api's gRPC at the control plane's WireGuard address, 10.255.255.1:8443, from the host range alone (mac-mini 19b, 2026-11-19) — L36650
 - **I-1366** A host has an owning account: placement puts only that account's projects on it, and the seat count, the waitlist and the host gauges leave it out (19a mac-mini-ownership, 2026-11-19) — partly amended by I-1390; partly amended by I-1586; amended by I-1704; partly amended by I-1736; amended by I-1746; L36691
@@ -1204,7 +1204,7 @@ pointer, not a summary.
 - **I-1700** A create whose only destination is a host of the account's own that is still installing waits for it instead of being refused: the project is written `creating` with no host and `waiting_for_host`, the create op is placed on that host alone once it registers, and the wait ends, with the project not created, when the host is removed or its join token expires; `repose rm` takes a waiting project back (sweep-cli, board sweep, 2026-11-27) — amended by I-1742; L39825
 - **I-1698** `repose config add` and the dashboard's menu are removed: on an Ubuntu machine an agent's apt-get does what the menu did, and what apt-get installs comes back after every base update (sweep-cli, 2026-11-27) — L39836
 - **I-1696** A wake waits as long as the machine takes to come back, up to two minutes, through the gateway, the api and the ops engine, so the first ssh to a machine resting as a save succeeds however long its restore takes; and a restore into a project with no host goes where the snapshot is kept (d2-core, after the design 2 release, 2026-11-27) — L39843
-- **I-1704** The hosted plans (Solo, Plus, Pro) include any number of hosts of the user's own at no extra price, and a machine on such a host counts nothing against the plan (sweep-dash, 2026-11-27) — L39849
+- **I-1704** The hosted plans (Solo, Plus, Pro) include any number of hosts of the user's own at no extra price, and a machine on such a host counts nothing against the plan (sweep-dash, 2026-11-27) — amended by I-1814; L39849
 - **I-1702** The dashboard starts agents: a machine made there starts its agent, the form asks which when the account has none to go by, and a running machine's page has Start agent with Claude Code's Remote Control as an option (sweep-dash, 2026-11-27) — L39858
 - **I-1710** A stop or destroy cut off by a plain hostd restart is neither stored nor sent, as one cut off by a host shutdown is: the api's resend after Hello runs it again on the next hostd, which finishes it; a boot cut off that way is still answered (d2-install, 2026-11-27) — L39867
 - **I-1712** On a Mac a machine resting as a save holds no memory in the commit, the screen lock reads back only the saved machines that fit with room for one more machine, a wake of one the locked Mac cannot read answers at once with what it waits for, MEMORY is what macOS gives up for a machine, and a destroyed machine keeps no clone of its disk (d2-core, review-mac's findings on the shipped build, 2026-11-27) — L39873
@@ -1247,3 +1247,5 @@ pointer, not a summary.
 - **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40252
 - **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40260
 - **I-1812** The dashboard's origin and its www twin carry credentials; every other origin stays `*`, and the fake api mirrors it (sw-browser, ENG-310, 2026-11-30) — L40273
+- **I-1814** Free: an account with no plan owns one host of its own and does everything on it, at no charge and with no card; a second host is `402 payment_required` `host_limit`, Own hardware ($10 a month for any number) has no trial, and placement keeps a Free account off repose's servers (owner, 2026-11-27; lb-free, ENG-283, launch batch 2026-11-30) — L40282
+- **I-1816** When a plan ends, nothing is deleted: machines on the account's oldest `FreeOwnHosts` hosts keep running, machines on its other hosts and on repose's servers are snapshotted and stopped, and a create, or a start on a host past the first, is refused naming the hosts until they are removed or a plan is chosen (owner, 2026-11-30; lb-free, ENG-283) — L40292

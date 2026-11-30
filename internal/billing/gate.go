@@ -159,7 +159,25 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 		return nil, err
 	}
 	if sub == nil || !g.Enabled {
-		r := &Refusal{Reason: ReasonSubscriptionRequired, Message: fmt.Sprintf("Choose a plan at %s first.", url), Detail: map[string]any{"reason": ReasonSubscriptionRequired, "waitlist": nil}}
+		// The Free plan (DECISIONS I-1814): a machine on a host the
+		// account owns runs, as on every plan (I-1704), within the hosts
+		// Free includes; one on repose's servers needs a plan.
+		own := req.OwnHost
+		if !own {
+			if own, err = OnOwnHost(ctx, q, req.Project); err != nil {
+				return nil, err
+			}
+		}
+		if own {
+			return g.freeCheck(ctx, q, u, req)
+		}
+		msg := fmt.Sprintf("Machines on repose's servers need a cloud plan. Choose one at %s.", url)
+		if hosts, err := LiveOwnHosts(ctx, q, u.ID); err != nil {
+			return nil, err
+		} else if len(hosts) == 0 {
+			msg = fmt.Sprintf("Choose a cloud plan at %s, or add a Linux box or Mac mini of your own for free.", url)
+		}
+		r := &Refusal{Reason: ReasonSubscriptionRequired, Message: msg, Detail: map[string]any{"reason": ReasonSubscriptionRequired, "waitlist": nil}}
 		if place, err := WaitlistPlace(ctx, q, u.ID); err != nil {
 			return nil, err
 		} else if place != nil && place.Position > 0 {
@@ -315,7 +333,8 @@ type Limits struct {
 	EgressGB int
 	// Hosts is how many hosts of their own the account may register: the
 	// plan's (DECISIONS I-1364), any number on every plan since I-1704,
-	// and 0 without a plan. POST /hosts refuses past it (item 19a).
+	// and FreeOwnHosts without a plan (I-1814). POST /hosts refuses past
+	// it (item 19a).
 	Hosts int
 	Plan  *Plan
 }

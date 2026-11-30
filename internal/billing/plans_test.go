@@ -62,8 +62,12 @@ func TestPlansMatchPricingDoc(t *testing.T) {
 	if own.MemoryGB != 0 || own.DiskGB != 0 || own.EgressGB != 0 || own.Seats != 0 || own.BurstCoreHours != 0 || own.HasIntro() {
 		t.Errorf("the own-hardware plan sells none of repose's compute and has no founding price: %+v", own)
 	}
-	if own.TrialDays != billing.Solo.TrialDays {
-		t.Errorf("Own hardware's trial is %d days; every plan has %d", own.TrialDays, billing.Solo.TrialDays)
+	// No trial on Own hardware since I-1814: Free is its trial.
+	if own.TrialDays != 0 {
+		t.Errorf("Own hardware's trial is %d days; it has none (I-1814)", own.TrialDays)
+	}
+	if billing.FreeOwnHosts != 1 || !strings.Contains(doc, "**Free is one host of your own, at no charge and with no card.**") {
+		t.Errorf("PRICING.md no longer states the Free plan in one sentence, or FreeOwnHosts is %d", billing.FreeOwnHosts)
 	}
 	if own.EgressMetered() || own.EgressHardStopBytes() != 0 || !own.AllowsXL() {
 		t.Errorf("the own-hardware plan meters no egress, stops at nothing and allows every class: %+v", own)

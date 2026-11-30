@@ -27,8 +27,25 @@ func paymentRequiredMessage(e *APIError) string {
 		if e.Message != "" {
 			return e.Message
 		}
+	case "host_limit":
+		// A create or a start on the Free plan while the account holds
+		// more hosts than it includes (I-1814): what, then what to do.
+		if e.Message != "" {
+			return twoLines(e.Message)
+		}
 	}
 	return "Choose a plan at " + billingURL + " first."
+}
+
+// twoLines puts an api sentence pair on two lines (I-1724): the first
+// sentence, then the rest as the api wrote it, so a line that ends in an
+// address copies clean.
+func twoLines(msg string) string {
+	what, action, ok := strings.Cut(strings.TrimSpace(msg), ". ")
+	if !ok {
+		return strings.TrimSpace(msg)
+	}
+	return what + ".\n" + action
 }
 
 // projectLimitMessage is what every command prints when a create or a

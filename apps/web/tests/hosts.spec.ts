@@ -475,6 +475,46 @@ test('a full address pool and a waiting host refuse in the dialog, in plain word
 	}
 });
 
+test('Free adds one host, refuses a second in two lines, and Billing says Free', async ({
+	page
+}) => {
+	// DECISIONS I-1814: an account with no plan is on Free, one host of its
+	// own; the second is the api's payment_required host_limit.
+	await clearHosts(page);
+	await setBilling({ mode: 'none' });
+	try {
+		await page.goto('/settings/hosts');
+		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
+		const dialog = page.getByTestId('host-dialog');
+		await dialog.getByLabel('Name', { exact: true }).fill('box');
+		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+		await expect(dialog.getByRole('heading', { name: 'box' })).toBeVisible();
+		await dialog.getByRole('button', { name: 'Done' }).click();
+		await expect(dialog).not.toBeVisible();
+		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
+		await dialog.getByLabel('Name', { exact: true }).fill('mac-mini');
+		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+		const refusal = dialog.getByTestId('host-add-error');
+		await expect(refusal).toHaveText(
+			'Free includes one host of your own, and you have box. Own hardware adds more for $10 a month: https://repose.run/billing'
+		);
+		// Two lines, as the CLI prints them, with no period after the address.
+		expect(await refusal.evaluate((el) => (el.textContent ?? '').trim())).toBe(
+			'Free includes one host of your own, and you have box.\nOwn hardware adds more for $10 a month: https://repose.run/billing'
+		);
+		await shots(page, 'hosts-free-limit');
+		await dialog.getByRole('button', { name: 'Cancel' }).click();
+
+		await page.goto('/billing');
+		const free = page.getByTestId('plan-free');
+		await expect(free.getByRole('heading', { name: 'Free' })).toBeVisible();
+		await expect(free).toContainText('One host of your own, at no charge.');
+		await shots(page, 'billing-free');
+	} finally {
+		await resetBilling();
+	}
+});
+
 test('the Hosts tab is reachable from Settings at both widths', async ({ page }) => {
 	for (const width of [1440, 390]) {
 		await page.setViewportSize({ width, height: 900 });

@@ -117,7 +117,7 @@ export const OWN_HARDWARE: PlanFigures = {
 	id: 'own',
 	name: 'Own hardware',
 	priceCents: 1000,
-	trialDays: 7,
+	trialDays: 0,
 	seats: 0,
 	memoryGB: 0,
 	diskGB: 0,

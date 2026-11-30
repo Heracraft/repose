@@ -257,9 +257,10 @@ func TestOwnHardwareUsageAndLimits(t *testing.T) {
 	if n, ml := hosts(ex), billing.LimitsFor(user(t, pool, ex), nil).Hosts; n != billing.ExemptHosts || ml != billing.ExemptHosts {
 		t.Fatalf("an exempt account: the route allows %d, /me says %d", n, ml)
 	}
+	// An account with no plan is on Free: one host of its own (I-1814).
 	none := seedAccount(t, pool, "", "none", "", "")
-	if n, ml := hosts(none), billing.LimitsFor(user(t, pool, none), nil).Hosts; n != 0 || ml != 0 {
-		t.Fatalf("an account with no plan: the route allows %d, /me says %d", n, ml)
+	if n, ml := hosts(none), billing.LimitsFor(user(t, pool, none), nil).Hosts; n != billing.FreeOwnHosts || ml != n {
+		t.Fatalf("an account with no plan: the route allows %d, /me says %d, want 1", n, ml)
 	}
 }
 
@@ -305,7 +306,7 @@ func TestOwnPlanIsSoldOnlyWhereItsProductIs(t *testing.T) {
 		t.Fatalf("with the product id the plan is listed last: %v", ids)
 	}
 	own := planRow(out, "own")
-	if own["price_cents"] != int64(1000) || own["hosts"] != billing.UnlimitedHosts || own["seats"] != 0 || own["trial_days"] != 7 ||
+	if own["price_cents"] != int64(1000) || own["hosts"] != billing.UnlimitedHosts || own["seats"] != 0 || own["trial_days"] != 0 ||
 		own["memory_gb"] != 0 || own["disk_gb"] != 0 || own["egress_gb"] != 0 || own["available"] != true {
 		t.Fatalf("the own-hardware row: %v", own)
 	}
@@ -320,6 +321,18 @@ func TestOwnPlanIsSoldOnlyWhereItsProductIs(t *testing.T) {
 	// No founding discount on it: the offer is Solo's (I-672).
 	if body["discount_id"] != nil {
 		t.Fatalf("the own-hardware checkout carries a discount: %v", body["discount_id"])
+	}
+	// No trial either (I-1814), whatever the product in Polar's
+	// catalogue still carries: the checkout turns it off.
+	if body["allow_trial"] != false {
+		t.Fatalf("the own-hardware checkout allows the product's trial: %v", body["allow_trial"])
+	}
+	// The hosted plans keep theirs: no allow_trial is sent.
+	if _, err := on.Checkout(ctx, user(t, pool, seedAccount(t, pool, "", "none", "", "")), "solo", ""); err != nil {
+		t.Fatal(err)
+	}
+	if solo := f.Bodies["POST /checkouts/"][1]; solo["allow_trial"] != nil {
+		t.Fatalf("a Solo checkout sends allow_trial %v; its trial applies", solo["allow_trial"])
 	}
 }
 

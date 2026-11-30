@@ -448,7 +448,7 @@ func (f *Fake) createGated(u *userRec, name, remoteURL, class, gateClass string,
 	// start (I-290): no plan, no compute; a plan, its memory and disk.
 	gate := f.gate(u, gateClass, &diskAsk{addGB: newProjectHeldGB, volumeBytes: classes[class]}, nil)
 	if own {
-		gate = f.standingGate(u)
+		gate = f.ownGate(u, nil)
 	}
 	if gate != nil {
 		return nil, gate
@@ -568,7 +568,9 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 		// A plan that sells no fleet memory cannot ask for a machine on
 		// repose's own hosts (I-1366): the Own hardware plan, or an
 		// account whose host limit a test set above zero.
-		if *body.Placement == "hosted" && !f.hostedAllowed() {
+		// With no plan the gate answers first, as the api's create does:
+		// subscription_required, not this.
+		if *body.Placement == "hosted" && !f.hostedAllowed() && f.bill.mode != BillingNone {
 			return errf("payment_required", "Your plan runs machines on your own host. Choose a plan at %s/billing to run one on repose's servers.", FakeDashboard).
 				withDetail(map[string]any{"reason": "hosted_plan_required"})
 		}

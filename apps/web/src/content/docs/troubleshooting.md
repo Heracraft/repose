@@ -133,7 +133,9 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 
 **`Repose has no room for another host right now.`**, then `Try again later.` Repose has given out every address it has for hosts, across all accounts, and nothing was added. Your other hosts and machines are not affected. `repose host add` exits 8.
 
-**`A host of your own needs a plan`**. Your account has no plan. Every plan includes hosts of your own: [Own hardware](/docs/billing#own-hardware) is $10 a month for any number of them, and Solo, Plus and Pro include them at no extra price.
+**`Free includes one host of your own, and you have box.`** Your account has no plan, and [Free](/docs/billing#free) includes one host. [Own hardware](/docs/billing#own-hardware) is $10 a month for any number of them, and Solo, Plus and Pro include them at no extra price. `repose host add` exits 7.
+
+**`Free includes one host of your own, and box-2 is past it.`** A plan of yours ended while you had more than one host. Nothing was deleted: machines on your first host run, and the others were stopped with a snapshot. Remove the hosts it names with `repose host rm`, or choose a plan, to start them again.
 
 ## Sync
 

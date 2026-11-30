@@ -196,6 +196,10 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 		"intro_eligible": intro,
 		"seats":          map[string]any{"total": count.Total, "held": count.Held, "free": count.Free, "waiting": count.Waiting},
 		"waitlist":       place.JSON(),
+		// The Free plan (I-1814): hosts of their own an account with no
+		// plan may have. Not a plan row: it has no product, no checkout
+		// and no seat.
+		"free_hosts": FreeOwnHosts,
 	}
 	return out, nil
 }
@@ -318,7 +322,7 @@ func (s *Service) Checkout(ctx context.Context, u *store.User, planID, customerI
 	}
 	billingURL := s.cfg.BillingURL()
 	co, err := s.polar.CreateCheckout(ctx, CheckoutRequest{ProductID: s.cfg.PlanProduct(plan.ID), UserID: u.ID, Email: *u.Email, DiscountID: discount,
-		CustomerIP: customerIP, SuccessURL: billingURL + "?checkout=done", ReturnURL: billingURL})
+		CustomerIP: customerIP, SuccessURL: billingURL + "?checkout=done", ReturnURL: billingURL, NoTrial: plan.TrialDays == 0})
 	if err != nil {
 		return "", fmt.Errorf("create the checkout: %w", err)
 	}

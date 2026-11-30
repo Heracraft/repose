@@ -57,8 +57,9 @@ func firstRunStubs(t *testing.T, answers ...string) (asked *[]string, opened *[]
 	return &a, &o
 }
 
-// The question as today's api makes it: no Free plan, so the second
-// choice says what a host of your own costs, from the api's plan table.
+// The question as an api from before I-1814 makes it: no Free plan, so
+// the second choice says what a host of your own costs, from the api's
+// plan table. The tests that use it set the fake's host limit to 0.
 const firstRunQuestionToday = "Where should todo-app run?\n" +
 	"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
 	"  2. Your own hardware: $10/month after a 7-day trial\n" +
@@ -75,6 +76,7 @@ func TestFirstRunPromptOffersCloudAndOwnHardware(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 	sellOwn(t, fake)
 	e := newLifecycleEnv(t, fake)
 	var errOut strings.Builder
@@ -84,6 +86,7 @@ func TestFirstRunPromptOffersCloudAndOwnHardware(t *testing.T) {
 	go func() {
 		time.Sleep(40 * time.Millisecond)
 		fake.SetBilling(fakeapi.BillingTrial)
+		fake.SetHostLimit(-1)
 	}()
 	p, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil)
 	if err != nil {
@@ -113,6 +116,7 @@ func TestFirstRunCloudChoiceThenOwnHardwareWaitsForTheHost(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 	sellOwn(t, fake)
 	e := newLifecycleEnv(t, fake)
 	var errOut strings.Builder
@@ -123,6 +127,7 @@ func TestFirstRunCloudChoiceThenOwnHardwareWaitsForTheHost(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		fake.SetBilling(fakeapi.BillingTrial)
 		fake.SetPlan("own")
+		fake.SetHostLimit(-1)
 		time.Sleep(60 * time.Millisecond)
 		fake.AddOwnedHost("box-1")
 	}()
@@ -164,6 +169,7 @@ func TestFirstRunOwnHardwareWaitsForTheHost(t *testing.T) {
 			fake := fakeapi.New(fakeapi.Options{})
 			defer fake.Close()
 			fake.SetBilling(fakeapi.BillingNone)
+			fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 			sellOwn(t, fake)
 			e := newLifecycleEnv(t, fake)
 			var errOut strings.Builder
@@ -177,6 +183,7 @@ func TestFirstRunOwnHardwareWaitsForTheHost(t *testing.T) {
 				time.Sleep(40 * time.Millisecond)
 				fake.SetBilling(fakeapi.BillingTrial)
 				fake.SetPlan("own")
+				fake.SetHostLimit(-1)
 				fake.AddOwnedHost("box-1")
 			}()
 			p, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil)
@@ -239,6 +246,7 @@ func TestNonTTYFirstRunWithNoPlanAndNoHostExits7Plainly(t *testing.T) {
 			fake := fakeapi.New(fakeapi.Options{})
 			defer fake.Close()
 			fake.SetBilling(fakeapi.BillingNone)
+			fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 			sellOwn(t, fake)
 			e := newLifecycleEnv(t, fake)
 			e.ErrOut = io.Discard
@@ -266,6 +274,7 @@ func TestFirstRunAsksOnlyWithNoPlanAndNoHost(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 	fake.AddOwnedHost("box-1")
 	e := newLifecycleEnv(t, fake)
 	var errOut strings.Builder
@@ -274,6 +283,7 @@ func TestFirstRunAsksOnlyWithNoPlanAndNoHost(t *testing.T) {
 	go func() {
 		time.Sleep(40 * time.Millisecond)
 		fake.SetBilling(fakeapi.BillingTrial)
+		fake.SetHostLimit(-1)
 	}()
 	if _, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil); err != nil {
 		t.Fatalf("%v (%s)", err, errOut.String())
@@ -465,6 +475,7 @@ func TestHostAddWithNoPlanWaitsForOne(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 	sellOwn(t, fake)
 	e := newLifecycleEnv(t, fake)
 	var out, errOut strings.Builder
@@ -482,6 +493,7 @@ func TestHostAddWithNoPlanWaitsForOne(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		fake.SetBilling(fakeapi.BillingTrial)
 		fake.SetPlan("own")
+		fake.SetHostLimit(-1)
 	}()
 	if err := HostAddCmd(context.Background(), e, "box-1"); err != nil {
 		t.Fatalf("after the plan: %v (%s)", err, errOut.String())
@@ -495,5 +507,63 @@ func TestHostAddWithNoPlanWaitsForOne(t *testing.T) {
 	}
 	if len(*opened) != 1 || (*opened)[0] != billingURL {
 		t.Fatalf("opened %v", *opened)
+	}
+}
+
+// TestFirstRunOnFreeOffersTheHostForFree: with the Free plan (I-1814) the
+// fake's /me says limits.hosts 1 with no plan, as the api does, so the
+// second choice says the host is free, opens no checkout, and the run
+// goes on once a host joins; off a terminal the refusal names the free
+// host. No CLI change: I-1750 built for this.
+func TestFirstRunOnFreeOffersTheHostForFree(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	fake.SetBilling(fakeapi.BillingNone)
+	sellOwn(t, fake)
+	e := newLifecycleEnv(t, fake)
+	var errOut strings.Builder
+	e.ErrOut = &errOut
+	_, opened := firstRunStubs(t, "2")
+	thisIsLaptop = func() bool { return false }
+	onLinuxX86 = func() bool { return false }
+	onAppleSilicon = func() bool { return false }
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		fake.AddOwnedHost("box-1")
+	}()
+	p, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil)
+	if err != nil {
+		t.Fatalf("after the host joined: %v (%s)", err, errOut.String())
+	}
+	if p.HostName != "box-1" {
+		t.Fatalf("created on %q, want box-1", p.HostName)
+	}
+	want := "Where should todo-app run?\n" +
+		"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
+		"  2. Your own hardware: free for 1 host\n" +
+		"     on a Linux box or Mac mini you leave on\n" +
+		"Choose 1 or 2: 2\n" +
+		"On your Linux box or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n" +
+		"Waiting for a host to join your account...\n"
+	if errOut.String() != want {
+		t.Fatalf("stderr %q, want %q", errOut.String(), want)
+	}
+	if len(*opened) != 0 {
+		t.Fatalf("Free opened %v; there is nothing to buy", *opened)
+	}
+
+	// Off a terminal, on a new account.
+	fake2 := fakeapi.New(fakeapi.Options{})
+	defer fake2.Close()
+	fake2.SetBilling(fakeapi.BillingNone)
+	e2 := newLifecycleEnv(t, fake2)
+	e2.ErrOut = io.Discard
+	planWaitable = func(*Env) bool { return false }
+	_, err = createProjectForRun(context.Background(), e2, "", RunOptions{Name: "todo-app"}, nil)
+	var out strings.Builder
+	wantOut := "Could not start todo-app: no cloud plan and no host of your own.\n" +
+		"Start a 7-day cloud trial at " + billingURL + ", or add a Linux box or Mac mini for free: repose host add\n"
+	if code := exitCodeFor(err, &out); code != ExitPaymentRequired || out.String() != wantOut {
+		t.Fatalf("exit %d, printed %q, want 7 and %q", code, out.String(), wantOut)
 	}
 }

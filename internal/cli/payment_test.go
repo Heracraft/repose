@@ -87,6 +87,7 @@ func TestRunWaitsForAPlan(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(0) // an api from before I-1814: no Free plan, so no first-run question
 	e := newLifecycleEnv(t, fake)
 	var errOut strings.Builder
 	e.ErrOut = &errOut
@@ -112,6 +113,7 @@ func TestRunWaitsForAPlan(t *testing.T) {
 	go func() {
 		time.Sleep(40 * time.Millisecond)
 		fake.SetBilling(fakeapi.BillingTrial)
+		fake.SetHostLimit(-1)
 	}()
 	p, err := createProjectForRun(ctx, e, "", RunOptions{Name: "todo-app"}, nil)
 	if err != nil {

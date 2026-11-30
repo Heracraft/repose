@@ -52,7 +52,7 @@ func TestGateEveryReason(t *testing.T) {
 	// subscription_required: no plan; with a waitlist place in detail.
 	a := seedAccount(t, pool, "", "none", "", "")
 	r := refusal(t, g.Check(ctx, user(t, pool, a), billing.Request{Class: "large"}))
-	if r.Reason != "subscription_required" || r.Message != "Choose a plan at "+url+" first." || r.Detail["waitlist"] != nil {
+	if r.Reason != "subscription_required" || r.Message != "Choose a cloud plan at "+url+", or add a Linux box or Mac mini of your own for free." || r.Detail["waitlist"] != nil {
 		t.Fatalf("no plan: %+v", r)
 	}
 	if _, err := pool.Exec(ctx, "insert into waitlist (user_id, joined_at) values ($1, now())", a.UserID); err != nil {

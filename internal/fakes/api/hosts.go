@@ -394,7 +394,8 @@ func (f *Fake) hostsAllowed() int {
 	}
 	// The api's answer, in the fake's terms (billing.Gate.HostsAllowed):
 	// a billing-exempt account and an api with billing off get any
-	// number, an account with no live subscription gets none, and
+	// number, an account with no live subscription gets Free's one
+	// (I-1814), and
 	// otherwise the plan's own figure decides -- any number on Own
 	// hardware (I-1594), none on the plans that sell memory on repose's
 	// fleet.
@@ -411,6 +412,10 @@ func (f *Fake) hostsAllowed() int {
 	}
 	plan := f.currentPlan()
 	if plan == nil {
+		// No live plan: the Free plan's one host (I-1814).
+		if f.bill.mode == BillingNone {
+			return freeOwnHosts
+		}
 		return 0
 	}
 	return plan.Hosts
@@ -526,6 +531,9 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 			// it back, as the api does.
 			revive = h
 		}
+	}
+	if have >= allowed && f.bill.mode == BillingNone && f.hostLimit == nil {
+		return f.freeHostLimit(u)
 	}
 	if have >= allowed {
 		word := "hosts"
@@ -865,16 +873,21 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 // hostedAllowed is the api's FleetAllowed (billing SellsFleetMemory):
 // false on the Own hardware plan, which sells no memory on repose's
 // servers (I-1364), whether a test chose it with SetPlan("own") or
-// with a host limit above zero; true on the hosted plans, with no plan
-// and with billing off, as the api answers an exempt account.
+// with a host limit above zero, and with no plan (Free, I-1814); true on
+// the hosted plans and with billing off, as the api answers an exempt
+// account.
 func (f *Fake) hostedAllowed() bool {
 	if f.hostLimit != nil && *f.hostLimit > 0 {
 		return false
 	}
 	switch f.bill.mode {
-	case BillingOff, BillingExempt, BillingNone:
-		// Billing off, an exempt account, no live plan: the api allows.
+	case BillingOff, BillingExempt:
+		// Billing off, an exempt account: the api allows.
 		return true
+	case BillingNone:
+		// No live plan is the Free plan (I-1814): its machines run on
+		// its own host only.
+		return false
 	}
 	if p := planByID(f.bill.plan); p != nil && !hostedPlan(p) {
 		return false

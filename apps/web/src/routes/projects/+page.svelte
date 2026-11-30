@@ -152,13 +152,15 @@
 	let ownHosts = $state(new Map<string, OwnedHost>());
 
 	/**
-	 * How many hosts an Own hardware account has, read once while its list
-	 * is empty: that plan runs nothing until a host joins, so the empty
-	 * list says how to add one (I-1750). Undefined until read.
+	 * How many hosts an Own hardware or Free account has, read once while
+	 * its list is empty: such an account runs nothing until a host joins,
+	 * so the empty list says how to add one (I-1750), and a Free account
+	 * that has its host is not told to add one (I-1814). Undefined until read.
 	 */
 	let ownPlanHosts = $state<number | undefined>(undefined);
+	let onFree = $derived(me?.billing.status === 'none' && (me?.limits.hosts ?? 0) > 0);
 	$effect(() => {
-		if (projects?.length !== 0 || me?.billing.plan !== 'own' || ownPlanHosts !== undefined) return;
+		if (projects?.length !== 0 || (me?.billing.plan !== 'own' && !onFree) || ownPlanHosts !== undefined) return;
 		listHosts({ passive: true })
 			.then(
 				(hs) =>
@@ -776,7 +778,7 @@
 					? 'held'
 					: me?.waitlist
 						? 'waitlist'
-						: me?.billing.status === 'none'
+						: me?.billing.status === 'none' && !(onFree && (ownPlanHosts ?? 0) > 0)
 							? 'none'
 							: me?.billing.plan === 'own' && ownPlanHosts === 0
 								? 'own-no-host'

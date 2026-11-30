@@ -147,6 +147,26 @@ Example: a Solo user with a `large` running all month, a 40 GB disk, and
 20 GB of egress pays $49, or $39 in the founding months. The same user
 with 300 GB of egress pays $49 plus $2.50. Two `large` machines at once need Plus; three or four need Pro.
 
+## Free
+
+**Free is one host of your own, at no charge and with no card.** An
+account with no plan may add one host (`billing.FreeOwnHosts`, DECISIONS
+I-1814) and do everything on it that a paying account does: create,
+start, wake, restore, resize, the browser view, agents, snapshots,
+webhooks and triggers. What runs is bounded by that host's memory and
+disk and the 100-project abuse bound, as on Own hardware below. Nothing
+runs on repose's servers: that needs Solo, Plus or Pro, and `POST
+/hosts` for a second host answers `402 payment_required`, `detail.reason
+= host_limit`, naming Own hardware's price.
+
+**When a plan ends** (owner, 2026-11-30): nothing is deleted. The account
+is on Free again. Machines on its oldest host of its own keep running;
+machines on its other hosts, and on repose's servers, are snapshotted and
+stopped. While it holds more hosts than Free includes, a create, and a
+start of a machine on a host past the first, are refused with
+`host_limit`, naming the hosts to remove; removing them or choosing a
+plan again lifts it.
+
 ## Own hardware
 
 **Own hardware is $10 a month for any number of hosts.** A host is the user's own
@@ -180,8 +200,12 @@ The plan sells none of repose's compute, so it caps none of it:
   selling a plan to themselves.
 - **Projects.** The same 100 abuse bound as every account.
 
-What does not change: the week free is the same seven days; the
-founding price is Solo's alone; prices are in USD and exclude tax, which
+It starts at the second host: the first is Free, so the plan has no
+trial (I-1814) and is charged from its checkout. The checkout turns the
+Polar product's trial off (`allow_trial: false`), whatever the product
+in the catalogue carries.
+
+What does not change: the founding price is Solo's alone; prices are in USD and exclude tax, which
 Polar adds as merchant of record; a failed payment runs the same course,
 and on day 3 the machines on the user's own host are snapshotted and
 stopped like any others.
@@ -211,8 +235,8 @@ decides whether $10 holds.
 
 ## The trial
 
-Seven days free on any plan, card at checkout, first charge on day eight
-unless cancelled. The seven-day trial on each plan's Polar product does
+Seven days free on Solo, Plus and Pro, card at checkout, first charge on day eight
+unless cancelled (Own hardware has none since I-1814). The seven-day trial on each plan's Polar product does
 this, and Polar's trial abuse prevention gives an email or card one trial
 only; the
 account is `trial` until the first payment and `active` after. Nothing
@@ -221,8 +245,9 @@ credit balance and no per-hour arithmetic any more; the trial is the same
 plan, with the first charge a week out. Cancelling during the trial ends
 the plan at the trial's end: machines stop then, snapshots stay 30 days.
 
-The trial is the only free thing. No launch account gets a free plan
-(owner, 2026-09-27: "I actually don't have enough money"); a discount code
+The trial and Free (one host of the user's own, I-1814) are the only free
+things. Nothing on repose's servers is free (owner, 2026-09-27: "I
+actually don't have enough money"); a discount code
 made in Polar's dashboard is how a promotion works, and none is required
 by the code. The checkout turns codes off today (I-604), so a promotion
 needs that changed first.

@@ -261,6 +261,11 @@ type CheckoutRequest struct {
 	CustomerIP string
 	SuccessURL string
 	ReturnURL  string
+	// NoTrial turns the product's trial off for this checkout
+	// (Polar's allow_trial false): the plan sells no trial, whatever the
+	// product in Polar's catalogue still carries. Own hardware since
+	// DECISIONS I-1814: Free is its unlimited trial.
+	NoTrial bool
 }
 
 // Checkout is the subset of a Polar checkout session the api reads.
@@ -275,7 +280,7 @@ type Checkout struct {
 // makes the customer when the checkout completes), the user id in the
 // metadata so the webhook can find the account, discount codes off. A
 // non-empty DiscountID applies the introductory discount (DECISIONS
-// I-497); the product's trial applies.
+// I-497); the product's trial applies unless NoTrial.
 func (p *Polar) CreateCheckout(ctx context.Context, r CheckoutRequest) (Checkout, error) {
 	body := map[string]any{
 		"products":             []string{r.ProductID},
@@ -293,6 +298,9 @@ func (p *Polar) CreateCheckout(ctx context.Context, r CheckoutRequest) (Checkout
 	}
 	if r.CustomerIP != "" {
 		body["customer_ip_address"] = r.CustomerIP
+	}
+	if r.NoTrial {
+		body["allow_trial"] = false
 	}
 	var out Checkout
 	err := p.do(ctx, http.MethodPost, "/checkouts/", body, &out)
@@ -593,17 +601,21 @@ func (p *Polar) CreatePlanProduct(ctx context.Context, plan Plan, meterID, key s
 	if plan.EgressMetered() {
 		prices = append(prices, map[string]any{"amount_type": "metered_unit", "price_currency": strings.ToLower(plan.Currency), "meter_id": meterID, "unit_amount": strconv.FormatInt(OveragePerGBCents, 10), "tax_behavior": TaxBehavior})
 	}
-	var out Product
-	err := p.do(ctx, http.MethodPost, "/products/", map[string]any{
+	body := map[string]any{
 		"name":                     "repose " + plan.Name,
 		"description":              PlanProductDescription(plan),
 		"recurring_interval":       "month",
 		"recurring_interval_count": 1,
-		"trial_interval":           "day",
-		"trial_interval_count":     plan.TrialDays,
 		"prices":                   prices,
 		"metadata":                 map[string]any{"repose": key},
-	}, &out)
+	}
+	if plan.TrialDays > 0 {
+		// A plan with no trial (Own hardware since I-1814) sends none:
+		// Polar takes a count from 1, so 0 is not "no trial".
+		body["trial_interval"], body["trial_interval_count"] = "day", plan.TrialDays
+	}
+	var out Product
+	err := p.do(ctx, http.MethodPost, "/products/", body, &out)
 	return out, err
 }
 

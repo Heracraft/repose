@@ -222,6 +222,8 @@ export interface Billing {
 	intro_eligible?: boolean;
 	seats: Seats;
 	waitlist: WaitlistPlace | null;
+	/** The Free plan's hosts of the user's own, with no plan (I-1814); absent from an older api. */
+	free_hosts?: number;
 }
 
 /** POST /billing/checkout's answer: Polar's hosted checkout, where the browser goes (I-604). */

@@ -201,6 +201,7 @@ func TestFakeHostFollowsTheBillingMode(t *testing.T) {
 	}{
 		{"billing off is the exempt account", BillingOff, "", true},
 		{"a billing-exempt account", BillingExempt, "", true},
+		// No plan is Free (I-1814): one host, then host_limit.
 		{"no plan at all", BillingNone, "", false},
 		{"a hosted plan includes hosts (I-1704)", BillingActive, "solo", true},
 		{"Pro includes hosts too", BillingActive, "pro", true},
@@ -219,9 +220,10 @@ func TestFakeHostFollowsTheBillingMode(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !c.sells {
+				want(t, call(t, f, "POST", "/v1/hosts", tok, nil), 201)
 				r := call(t, f, "POST", "/v1/hosts", tok, nil)
 				wantErr(t, r, 402, "payment_required")
-				if detailOf(t, r)["reason"] != "own_hardware_plan_required" {
+				if detailOf(t, r)["reason"] != "host_limit" {
 					t.Fatalf("mode %s plan %q: detail %v", c.mode, c.plan, detailOf(t, r))
 				}
 				return

@@ -77,7 +77,13 @@ var Plans = []PlanDef{
 // month for any number of hosts the user owns (I-1594). It sells no
 // memory, disk or egress of ours, so those are 0 and no gate of theirs
 // refuses anything; the hosts' own memory and disk are the limits.
-var OwnPlan = PlanDef{ID: "own", Name: "Own hardware", PriceCents: 1000, Currency: "USD", TrialDays: 7, Hosts: unlimitedHosts, ProjectLimit: ProjectCap}
+// No trial since I-1814: the first host is Free (freeOwnHosts).
+var OwnPlan = PlanDef{ID: "own", Name: "Own hardware", PriceCents: 1000, Currency: "USD", TrialDays: 0, Hosts: unlimitedHosts, ProjectLimit: ProjectCap}
+
+// freeOwnHosts is billing.FreeOwnHosts: the Free plan's hosts of the
+// user's own, for an account with no plan (DECISIONS I-1814).
+// TestFreeOwnHostsIsTheApis holds the two equal.
+const freeOwnHosts = 1
 
 // unlimitedHosts is billing.UnlimitedHosts: the hosts figure of a plan
 // that sells any number (I-1594), a finite number so every comparison
@@ -700,15 +706,83 @@ func fmtGB(gb float64) string {
 // whose own class is being counted, so a restart of a running project
 // does not count itself twice.
 func (f *Fake) gate(u *userRec, class string, disk *diskAsk, exclude *project) *apiError {
+	if exclude != nil && f.onOwnedHost(exclude) {
+		// A machine on a host the account owns counts nothing against the
+		// plan (I-1704), as the api's Gate.check; on Free it runs within
+		// the hosts Free includes (I-1814).
+		return f.ownGate(u, exclude)
+	}
 	if e := f.standingGate(u); e != nil {
 		return e
 	}
-	if exclude != nil && f.onOwnedHost(exclude) {
-		// A machine on a host the account owns counts nothing against the
-		// plan (I-1704), as the api's Gate.check.
+	return f.resourceGate(u, class, disk, exclude)
+}
+
+// ownGate is the gate for a machine on a host the account owns: p, or a
+// new one placement puts there (nil). With no plan it is the Free plan's
+// (I-1814); otherwise the account's standing alone.
+func (f *Fake) ownGate(u *userRec, p *project) *apiError {
+	if f.bill.mode == BillingNone {
+		if f.hostLimit != nil && *f.hostLimit == 0 {
+			// SetHostLimit(0): an api from before I-1814, with no Free
+			// plan, refused a machine anywhere without a plan.
+			return f.standingGate(u)
+		}
+		return f.freeGate(u, p)
+	}
+	return f.standingGate(u)
+}
+
+// liveOwnHosts is billing.LiveOwnHosts: the account's hosts that are not
+// removed or lost, oldest first.
+func (f *Fake) liveOwnHosts(u *userRec) []*ownedHostRec {
+	var out []*ownedHostRec
+	for _, h := range f.ownedHosts {
+		if h.owner == u.ID && h.State != "retired" && h.State != "lost" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// freeGate is the api's Gate.freeCheck (I-1814): a machine on the oldest
+// freeOwnHosts hosts runs; while the account holds more, a new machine
+// or one on another host is refused, naming the hosts past the limit.
+func (f *Fake) freeGate(u *userRec, p *project) *apiError {
+	hosts := f.liveOwnHosts(u)
+	if len(hosts) <= freeOwnHosts {
 		return nil
 	}
-	return f.resourceGate(u, class, disk, exclude)
+	if p != nil {
+		for _, h := range hosts[:freeOwnHosts] {
+			if h.ID == p.HostID {
+				return nil
+			}
+		}
+	}
+	var past []string
+	for _, h := range hosts[freeOwnHosts:] {
+		past = append(past, h.Name)
+	}
+	verb, them := "is", "it"
+	if len(past) > 1 {
+		verb, them = "are", "them"
+	}
+	return errf("payment_required", "Free includes %s of your own, and %s %s past it. Remove %s, or choose a plan at %s/billing",
+		hostsPhrase(freeOwnHosts), joinAnd(past), verb, them, FakeDashboard).
+		withDetail(map[string]any{"reason": "host_limit", "limit": freeOwnHosts, "hosts": past})
+}
+
+// freeHostLimit is billing.FreeHostLimitMessage's refusal of a host past
+// Free's at `POST /hosts`.
+func (f *Fake) freeHostLimit(u *userRec) *apiError {
+	var have []string
+	for _, h := range f.liveOwnHosts(u) {
+		have = append(have, h.Name)
+	}
+	return errf("payment_required", "Free includes %s of your own, and you have %s. %s adds more for %s a month: %s/billing",
+		hostsPhrase(freeOwnHosts), joinAnd(have), OwnPlan.Name, dollars(OwnPlan.PriceCents), FakeDashboard).
+		withDetail(map[string]any{"reason": "host_limit", "limit": freeOwnHosts, "hosts": have})
 }
 
 // standingGate is the part of every gate that a machine on a host the
@@ -718,8 +792,13 @@ func (f *Fake) standingGate(u *userRec) *apiError {
 	case BillingOff, BillingExempt:
 		return nil
 	case BillingNone:
+		// The api's words (billing/gate.go): with no host of the account's
+		// own, both ways in; with one, the servers need a plan (I-1814).
 		detail := map[string]any{"reason": "subscription_required", "waitlist": nil}
-		msg := "Choose a plan at https://repose.run/billing before a machine can start."
+		msg := "Machines on repose's servers need a cloud plan. Choose one at https://repose.run/billing."
+		if len(f.liveOwnHosts(u)) == 0 {
+			msg = "Choose a cloud plan at https://repose.run/billing, or add a Linux box or Mac mini of your own for free."
+		}
 		if w := f.bill.waitlist; w != nil {
 			detail["waitlist"] = map[string]any{"position": w.Position, "joined_at": w.JoinedAt}
 			// The api's gate says the same while the user waits (billing/gate.go).
@@ -834,6 +913,8 @@ type billingResp struct {
 	IntroEligible bool              `json:"intro_eligible"`
 	Seats         Seats             `json:"seats"`
 	Waitlist      *WaitlistPlace    `json:"waitlist"`
+	// FreeHosts is the Free plan's hosts of the user's own (I-1814).
+	FreeHosts int `json:"free_hosts"`
 }
 
 func (f *Fake) subscriptionOf() *subscriptionView {
@@ -929,7 +1010,8 @@ func (f *Fake) meLimits() limitsView {
 	}
 	plan := f.currentPlan()
 	if plan == nil {
-		return limitsView{}
+		// No plan: the Free plan's hosts (I-1814), as /me's limits.hosts.
+		return limitsView{Hosts: f.hostsAllowed()}
 	}
 	// An xl fits any plan that holds 16 GB of memory for running machines
 	// (Plus and Pro), and every class fits an own-hardware plan: what
@@ -966,6 +1048,7 @@ func (f *Fake) getBilling(w http.ResponseWriter, r *http.Request) *apiError {
 	out.Usage = f.usageOf(u)
 	out.Seats = f.seatsOf()
 	out.Waitlist = f.bill.waitlist
+	out.FreeHosts = freeOwnHosts
 	out.IntroEligible = !f.hasSubscription() && !f.bill.introUsed
 	for _, p := range f.plansForSale() {
 		available := f.seatsFor() >= p.Seats
