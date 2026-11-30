@@ -12,7 +12,7 @@
 # vdb, so Docker's overlay2, the home and the services' data never sit on
 # overlayfs (proposal §2.3 #1-#3). When the base version on vdb differs
 # from the erofs's, the old upper is rotated aside before the overlay is
-# mounted (§2.3 #4).
+# mounted (§2.3 #4), and the last boot's /tmp is set aside (I-1866).
 #
 # Kernel command line: repose.shell drops to a shell instead of failing
 # (local debugging only); repose.init=PATH replaces /sbin/init.
@@ -97,6 +97,22 @@ if [ ! -s "$rw/etc-persist/machine-id" ]; then
   chmod 0444 "$rw/etc-persist/machine-id"
 fi
 
+# What a boot never waits for (DECISIONS I-417, I-1866): aside renames a
+# directory into tmp-old/<uuid>/ on the volume, outside the overlay, and
+# repose-tmp-purge deletes tmp-old a minute after the boot, at idle
+# priority. Each is one rename on the volume's ext4, whatever it holds.
+# Inside the booted root it would not be: /tmp is on the overlay, the
+# erofs has a /tmp too, and overlayfs refuses to rename a directory the
+# lower layer has (EXDEV), so mv copied the tree file by file. A
+# 74,516-file /tmp held a start past hostd's one-minute limit (ENG-329).
+trash="$rw/tmp-old/$(cat /proc/sys/kernel/random/uuid)"
+aside() { # DIR NAME
+  [ -d "$1" ] && [ ! -L "$1" ] || return 0
+  if ! { mkdir -p "$trash" && mv "$1" "$trash/$2"; }; then
+    say "cannot set $1 aside"
+  fi
+}
+
 # A new base under an old upper: the old upper (packages installed with
 # apt, /etc edits) is moved to upper.prev, replacing the one an earlier
 # bump kept, and the new base boots clean. guestd replays the project's
@@ -105,6 +121,7 @@ if [ -z "$first" ]; then
   was=$(cat "$rw/.base-version" 2>/dev/null)
   if [ "$was" != "$base" ]; then
     say "base $was -> $base: rotating overlay/upper to overlay/upper.prev"
+    aside "$rw/overlay/upper.prev" upper.prev
     rm -rf "$rw/overlay/upper.prev"
     mv "$rw/overlay/upper" "$rw/overlay/upper.prev" || fail "cannot rotate overlay/upper"
     rm -rf "$rw/overlay/work"
@@ -112,6 +129,14 @@ if [ -z "$first" ]; then
     printf '%s %s\n' "$was" "$base" > "$rw/.base-upgraded"
   fi
 fi
+# The last boot's /tmp, so every boot starts with an empty one (the
+# erofs's, 1777), and what the in-root rotate of base 2026.11.27.1 and
+# earlier left: its tmp-old, and the partial copies its failed starts
+# left there. upper.prev holds the same from before the last base change.
+for u in upper upper.prev; do
+  aside "$rw/overlay/$u/tmp" "$u-tmp"
+  aside "$rw/overlay/$u/var/lib/repose/tmp-old" "$u-var-tmp-old"
+done
 echo "$base" > "$rw/.base-version.new" || fail "cannot stamp the base version"
 mv "$rw/.base-version.new" "$rw/.base-version" || fail "cannot stamp the base version"
 

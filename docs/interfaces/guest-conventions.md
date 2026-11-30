@@ -1641,12 +1641,18 @@ one run the same code:
 | `/etc-persist/machine-id` | `/etc/machine-id`, a file bind mount; 32 hex digits made once from `/proc/sys/kernel/random/uuid` |
 | `/overlay/upper/`, `/overlay/work/` | the overlayfs over the erofs that is `/`: what `apt-get` installs and every other change outside the four paths above |
 | `/overlay/upper.prev/` | the upper before the last base change, kept until the next one replaces it |
+| `/tmp-old/` | what a boot set aside, one `<uuid>/` directory a boot: the last boot's `/tmp` (`upper-tmp`), and on a base change the old `upper.prev`; `repose-tmp-purge.timer` empties it a minute after the boot |
 
 When `/.base-version` exists and differs from the erofs's
-`/etc/repose/base-version`, the initramfs removes `overlay/upper.prev`,
-renames `overlay/upper` to it, makes `overlay/upper` and `overlay/work`
+`/etc/repose/base-version`, the initramfs renames `overlay/upper.prev`
+into `tmp-old`, renames `overlay/upper` to `overlay/upper.prev`, makes `overlay/upper` and `overlay/work`
 empty and writes `/.base-upgraded`, before the overlay is mounted. The
-four bind-mounted paths are never touched by it.
+four bind-mounted paths are never touched by it. At every boot it then
+renames `overlay/upper/tmp` and `overlay/upper.prev/tmp` (and the
+`var/lib/repose/tmp-old` of bases before I-1866) into `tmp-old`, so `/tmp`
+starts empty without a boot waiting on its size: each is one rename on the
+volume, where the same rename inside the booted root crosses the overlay
+and becomes a copy (DECISIONS I-417, I-1866).
 
 ### Mounts in the guest
 
