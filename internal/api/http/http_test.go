@@ -105,13 +105,14 @@ func newEnvWith(t *testing.T, limits *httpapi.RateLimits, tweak func(*httpapi.De
 	deps := httpapi.Deps{
 		Pool: h.Pool, Verifier: auth.NewVerifier(lf.Issuer(), aud, nil), Users: auth.NewProvisioner(h.Pool, auth.NewLogtoManagement(lf.Issuer(), "m2m", "s", nil)),
 		CA: h.CA, Secrets: h.Secrets, Engine: h.Engine, Logs: h.Logs, Events: h.Events, Parser: parser, Metrics: h.Metrics, Registry: reg, Log: log,
-		Outbox:    notify.New(h.Pool, map[string]notify.Sender{"email": sender, "ntfy": sender, "gchat": sender}, h.Metrics, log),
-		Unsub:     unsub,
-		Questions: h.Questions,
-		Say:       h.Say,
-		Triggers:  h.Triggers,
-		Tokens:    e.tokens,
-		Resting:   h.Resting,
+		Outbox:     notify.New(h.Pool, map[string]notify.Sender{"email": sender, "ntfy": sender, "gchat": sender}, h.Metrics, log),
+		Unsub:      unsub,
+		Questions:  h.Questions,
+		Say:        h.Say,
+		Triggers:   h.Triggers,
+		Connectors: h.Connectors,
+		Tokens:     e.tokens,
+		Resting:    h.Resting,
 		// hooks.test keeps the URLs in these tests short and names the
 		// host the assertions check (DECISIONS I-1110).
 		WebhookRoutes: webhooks.New(h.Pool, h.Secrets, "hooks.test"),

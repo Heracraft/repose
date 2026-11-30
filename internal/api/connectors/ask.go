@@ -1,0 +1,88 @@
+package connectors
+
+import (
+	"context"
+
+	"github.com/google/uuid"
+
+	"github.com/heracraft/repose/internal/api/questions"
+	cn "github.com/heracraft/repose/internal/connectors"
+)
+
+// ResolveAsk is a `repose-ask --grant NAME [--scope S] [--for D]` from the
+// project's machine (DECISIONS I-1852): the connector by name in the
+// project's account, the scope (the first ready one when none is named),
+// the duration (the default when none, capped at 24 h), and whether one
+// tap may answer it: a repeat of a grant this project had at this scope
+// or a wider one (scopes are listed narrowest first).
+func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, scope string, durationS int) (questions.GrantAsk, error) {
+	unknown := questions.GrantAsk{Unknown: true}
+	var userID uuid.UUID
+	if err := s.Pool.QueryRow(ctx, "select user_id from projects where id = $1", projectID).Scan(&userID); err != nil {
+		return unknown, err
+	}
+	if on, err := s.Enabled(ctx, userID); err != nil || !on {
+		return unknown, err
+	}
+	r, err := s.byName(ctx, s.Pool, userID, name)
+	if err == ErrNotFound {
+		return unknown, nil
+	}
+	if err != nil {
+		return unknown, err
+	}
+	ok, err := s.allowed(ctx, s.Pool, r.ID, projectID, userID)
+	if err != nil || !ok {
+		return unknown, err
+	}
+	def := cn.Lookup(r.Kind)
+	if def == nil {
+		return unknown, nil
+	}
+	if scope == "" {
+		scope = firstReadyScope(def, r.Inputs)
+	}
+	if !def.ScopeUsable(scope, r.Inputs) {
+		return unknown, nil
+	}
+	if durationS <= 0 {
+		durationS = cn.DefaultGrantSeconds
+	}
+	if durationS > cn.MaxGrantSeconds {
+		durationS = cn.MaxGrantSeconds
+	}
+	if durationS < 60 {
+		durationS = 60
+	}
+	idx := map[string]int{}
+	for i, sc := range def.Scopes {
+		idx[sc.Name] = i
+	}
+	var wider []string
+	for _, sc := range def.Scopes {
+		if idx[sc.Name] >= idx[scope] {
+			wider = append(wider, sc.Name)
+		}
+	}
+	var repeat bool
+	if err := s.Pool.QueryRow(ctx, "select exists (select 1 from connector_grants where connector_id = $1 and project_id = $2 and scope = any($3))", r.ID, projectID, wider).Scan(&repeat); err != nil {
+		return unknown, err
+	}
+	return questions.GrantAsk{ConnectorID: r.ID, Connector: r.Name, Kind: string(r.Kind), Scope: scope, DurationS: durationS, Repeat: repeat}, nil
+}
+
+// IssueFromQuestion issues the grant an answered grant question asked for.
+func (s *Service) IssueFromQuestion(ctx context.Context, projectID, questionID, connectorID uuid.UUID, scope string, durationS int, via string) (uuid.UUID, error) {
+	var userID uuid.UUID
+	if err := s.Pool.QueryRow(ctx, "select user_id from projects where id = $1", projectID).Scan(&userID); err != nil {
+		return uuid.Nil, err
+	}
+	qid := questionID
+	g, err := s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: connectorID, ProjectID: projectID, Scope: scope, DurationS: durationS, Via: via, QuestionID: &qid})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return g.pushOp, nil
+}
+
+var _ questions.Grants = (*Service)(nil)

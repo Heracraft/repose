@@ -92,6 +92,10 @@ func questionErr(q *questions.Question, err error) error {
 	switch {
 	case errors.Is(err, questions.ErrClosed):
 		return withDetail(errf("conflict", "%s", questions.Describe(q)), map[string]any{"question": q})
+	case errors.Is(err, questions.ErrGrantConfirm):
+		return errf("forbidden", "Confirm a first grant on the dashboard: https://repose.run/questions")
+	case errors.Is(err, questions.ErrNotOption) && q != nil && q.Grant != nil:
+		return withDetail(errf("invalid", "Answer Grant or Deny."), map[string]any{"options": []string{questions.GrantYes, questions.GrantNo}})
 	case errors.Is(err, questions.ErrNotOption):
 		return withDetail(errf("invalid", "the answer must be one of the options"), map[string]any{"options": q.Options})
 	case errors.Is(err, questions.ErrEmpty):
@@ -127,6 +131,15 @@ func (s *Server) answerQuestion(w http.ResponseWriter, r *http.Request) error {
 		via = "dashboard"
 	}
 	uid := userFrom(r.Context()).ID
+	// A grant is the owner's approval: an API token never answers a grant
+	// question, whatever via it claims, or an agent holding an agents
+	// token could approve itself (DECISIONS I-1852; critic cr-cn-api
+	// finding 1). A repeat's one tap stays on its signed link.
+	if tokenFrom(r.Context()) != nil {
+		if q, err := s.d.Questions.Get(r.Context(), &uid, qid); err == nil && q.Grant != nil {
+			return withDetail(errf("forbidden", "An API token cannot answer a grant question. Log in for that."), map[string]any{"reason": "token_never"})
+		}
+	}
 	if body.Value != nil {
 		return s.answerSecret(w, r, qid, *body.Value, via)
 	}

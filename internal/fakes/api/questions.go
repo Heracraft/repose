@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	cn "github.com/heracraft/repose/internal/connectors"
 )
 
 // Question is a repose-ask question as docs/interfaces/api.md
@@ -29,6 +31,84 @@ type Question struct {
 	Secret string `json:"secret,omitempty"`
 	// Link is the agent's `--link` (DECISIONS I-931).
 	Link map[string]string `json:"link,omitempty"`
+	// Grant is a `repose-ask --grant` (DECISIONS I-1852).
+	Grant *QuestionGrant `json:"grant,omitempty"`
+}
+
+// QuestionGrant is what a grant question asks for, as the api shows it.
+type QuestionGrant struct {
+	ConnectorID      string `json:"connector_id"`
+	Connector        string `json:"connector"`
+	Kind             string `json:"kind"`
+	Scope            string `json:"scope"`
+	ScopeDescription string `json:"scope_description,omitempty"`
+	DurationS        int    `json:"duration_s"`
+	Repeat           bool   `json:"repeat"`
+	RecentGrants     int    `json:"recent_grants"`
+}
+
+// AddGrantQuestion has the project's guest ask for a grant of the
+// account's connector, as `repose-ask --grant NAME --scope S --for D
+// REASON` would (DECISIONS I-1852): a repeat of a grant this project had
+// gets Grant and Deny as its options, a first none (the dashboard
+// confirms it). An unknown connector is an error, which the api answers
+// no_connector.
+func (f *Fake) AddGrantQuestion(projectID, agent, connector, scope string, durationS int, text string, timeout time.Duration) (Question, error) {
+	f.mu.Lock()
+	p, ok := f.projects[projectID]
+	if !ok {
+		f.mu.Unlock()
+		return Question{}, fmt.Errorf("project %s not found", projectID)
+	}
+	c := f.connectorByName(p.owner, connector)
+	if c == nil {
+		f.mu.Unlock()
+		return Question{}, fmt.Errorf("no connector %s", connector)
+	}
+	d := cn.Lookup(cn.Kind(c.Kind))
+	if scope == "" {
+		for _, sc := range d.Scopes {
+			if d.ScopeUsable(sc.Name, c.Inputs) {
+				scope = sc.Name
+				break
+			}
+		}
+	}
+	if durationS == 0 {
+		durationS = cn.DefaultGrantSeconds
+	}
+	g := &QuestionGrant{ConnectorID: c.ID, Connector: c.Name, Kind: c.Kind, Scope: scope, DurationS: durationS}
+	for _, sc := range d.Scopes {
+		if sc.Name == scope {
+			g.ScopeDescription = sc.Description
+		}
+	}
+	for _, x := range f.cstate().grants {
+		if x.ConnectorID == c.ID && x.ProjectID == p.ID {
+			g.Repeat = true
+			if x.StartsAt.After(time.Now().Add(-30 * 24 * time.Hour)) {
+				g.RecentGrants++
+			}
+		}
+	}
+	f.mu.Unlock()
+	var opts []string
+	if g.Repeat {
+		opts = []string{"Grant", "Deny"}
+	}
+	q, err := f.AddQuestion(projectID, agent, text, opts, timeout)
+	if err != nil {
+		return q, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, x := range f.questions {
+		if x.ID == q.ID {
+			x.Grant = g
+			return *x, nil
+		}
+	}
+	return q, nil
 }
 
 // AddQuestion has the project's guest ask a question, as a repose-ask in
@@ -229,6 +309,9 @@ func (f *Fake) answer(q *Question, answer, via string) *apiError {
 	if q.Secret != "" {
 		return invalid("this question asks for the secret %s: send its value", q.Secret).withDetail(map[string]any{"secret": q.Secret})
 	}
+	if q.Grant != nil {
+		return f.answerGrant(q, answer, via)
+	}
 	answer = strings.TrimSpace(answer)
 	if answer == "" {
 		return invalid("answer is required")
@@ -266,6 +349,10 @@ func (f *Fake) answerQuestion(w http.ResponseWriter, r *http.Request) *apiError 
 	via := body.Via
 	if via != "cli" {
 		via = "dashboard"
+	}
+	// As the api: no API token answers a grant question (I-1852).
+	if q.Grant != nil && tokenFrom(r) != nil {
+		return errf("forbidden", "An API token cannot answer a grant question. Log in for that.").withDetail(map[string]any{"reason": "token_never"})
 	}
 	if body.Value != nil {
 		if e := f.answerSecret(q, *body.Value, via); e != nil {
@@ -408,5 +495,36 @@ func (f *Fake) replyQuestion(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprintf(w, "Answered: %s", *q.Answer)
+	return nil
+}
+
+// answerGrant mirrors the api's grant answers (DECISIONS I-1852): Grant or
+// Deny only; a first grant only from the dashboard; Grant issues the grant
+// and answers "granted", Deny cancels.
+func (f *Fake) answerGrant(q *Question, answer, via string) *apiError {
+	answer = strings.TrimSpace(answer)
+	yes, no := strings.EqualFold(answer, "Grant"), strings.EqualFold(answer, "Deny")
+	if !yes && !no {
+		return invalid("Answer Grant or Deny.").withDetail(map[string]any{"options": []string{"Grant", "Deny"}})
+	}
+	now := f.now()
+	if no {
+		denied := "denied"
+		q.State, q.Answer, q.AnsweredVia, q.AnsweredAt = "cancelled", &denied, &via, &now
+		return nil
+	}
+	if !q.Grant.Repeat && via != "dashboard" {
+		return errf("forbidden", "Confirm a first grant on the dashboard: https://repose.run/questions")
+	}
+	p := f.projects[q.ProjectID]
+	g := &FakeGrant{ID: f.nextUUID(), Connector: q.Grant.Connector, ConnectorID: q.Grant.ConnectorID, Kind: q.Grant.Kind, ProjectID: q.ProjectID, GuestID: q.ProjectID,
+		Scope: q.Grant.Scope, State: cn.GrantLive, StartsAt: now, ExpiresAt: now.Add(time.Duration(q.Grant.DurationS) * time.Second), GrantedVia: via}
+	if via != "dashboard" && via != "cli" {
+		g.GrantedVia = "link"
+	}
+	f.endGrants(func(x *FakeGrant) bool { return x.ConnectorID == g.ConnectorID && x.ProjectID == p.ID }, cn.EndRevoked)
+	f.cstate().grants = append(f.cstate().grants, g)
+	granted := "granted"
+	q.State, q.Answer, q.AnsweredVia, q.AnsweredAt = "answered", &granted, &via, &now
 	return nil
 }

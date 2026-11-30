@@ -28,6 +28,7 @@ import (
 	"github.com/heracraft/repose/internal/api/resting"
 	"github.com/heracraft/repose/internal/api/secrets"
 	"github.com/heracraft/repose/internal/api/store"
+	connectorkinds "github.com/heracraft/repose/internal/connectors"
 	"github.com/heracraft/repose/internal/db"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 )
@@ -39,7 +40,56 @@ const (
 	StateCancelled = "cancelled"
 	StateExpired   = "expired"
 	StateNoChannel = "no_channel"
+	// StateNoConnector closes a `repose-ask --grant` for a connector that
+	// does not exist or that the project may not use; repose-ask exits 8
+	// (DECISIONS I-1852).
+	StateNoConnector = "no_connector"
+	// StateDuplicate closes a `repose-ask --grant` while the same
+	// machine's question for that connector is still open; repose-ask
+	// exits 7, the asked-not-answered code (critic cr-cn-api finding 6).
+	StateDuplicate = "duplicate"
 )
+
+// A grant question's two options (DECISIONS I-1852) and the answer text
+// the guest gets for a grant.
+const (
+	GrantYes     = "Grant"
+	GrantNo      = "Deny"
+	GrantAnswer  = "granted"
+	// grantDenied is the answer text a Deny stores on its cancelled row:
+	// the cool-off counts these and nothing else (a Dismiss, a machine
+	// stop, a failed grant are not a deny).
+	grantDenied  = "denied"
+	grantCooloff = 10 * time.Minute
+)
+
+// GrantAsk is what the connectors service makes of a `repose-ask --grant`.
+type GrantAsk struct {
+	ConnectorID uuid.UUID
+	Connector   string
+	Kind        string
+	Scope       string
+	DurationS   int
+	// Repeat: this project has had a grant of this connector at this
+	// scope or wider before, so one tap answers it; a first or wider
+	// grant takes the dashboard's confirm (DECISIONS I-1852).
+	Repeat bool
+	// Unknown: no such connector, or the project may not use it.
+	Unknown bool
+}
+
+// Grants is internal/api/connectors' side of a grant question. nil closes
+// every grant question as no_connector.
+type Grants interface {
+	ResolveAsk(ctx context.Context, projectID uuid.UUID, name, scope string, durationS int) (GrantAsk, error)
+	// IssueFromQuestion issues the grant and returns the UpdateConnectors
+	// op it queued (uuid.Nil when none), which the close waits for.
+	IssueFromQuestion(ctx context.Context, projectID, questionID, connectorID uuid.UUID, scope string, durationS int, via string) (uuid.UUID, error)
+}
+
+// ErrGrantConfirm: a first or wider grant answered anywhere but the
+// dashboard (DECISIONS I-1852).
+var ErrGrantConfirm = errors.New("questions: a first grant is confirmed on the dashboard")
 
 // StatusExtended is the one AnswerQuestion status that closes nothing
 // (DECISIONS I-1242): a hold, carrying the question's new expiry to the
@@ -159,6 +209,24 @@ type Question struct {
 	// Link is the agent's `--link` (DECISIONS I-931), kept on the
 	// question's event: {url, label}, absent when there is none.
 	Link map[string]string `json:"link,omitempty"`
+	// Grant is a `repose-ask --grant` (DECISIONS I-1852), absent on every
+	// other question. Its answer is Grant or Deny; a grant's Answer is
+	// "granted".
+	Grant *GrantInfo `json:"grant,omitempty"`
+}
+
+// GrantInfo is what a grant question asks for.
+type GrantInfo struct {
+	ConnectorID      string `json:"connector_id"`
+	Connector        string `json:"connector"`
+	Kind             string `json:"kind"`
+	Scope            string `json:"scope"`
+	ScopeDescription string `json:"scope_description,omitempty"`
+	DurationS        int    `json:"duration_s"`
+	Repeat           bool   `json:"repeat"`
+	// RecentGrants is how many grants of this connector the project had
+	// in the last 30 days (the old proposal's §5.6 facts).
+	RecentGrants int `json:"recent_grants"`
 }
 
 // Service is the question store and its delivery worker.
@@ -173,6 +241,8 @@ type Service struct {
 	Interval time.Duration
 	// Waker wakes a resting machine before a delivery; set in app.go.
 	Waker Waker
+	// Grants resolves and issues grant questions (DECISIONS I-1852).
+	Grants Grants
 
 	// holds are the AnswerQuestion commands Hold sent and has heard no
 	// result of yet, command id to question id and send time, so the
@@ -295,6 +365,47 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 				opts = append(opts, o)
 			}
 		}
+		// A grant question (DECISIONS I-1852): the connector resolved for
+		// this project, Grant and Deny as the options of a repeat (one
+		// tap), none for a first or wider grant (the dashboard confirms).
+		var grantID, grantScope, grantDur any
+		closeAs := ""
+		if n := q.GetGrantConnector(); n != "" {
+			if secret != nil || len(opts) > 0 {
+				return nil
+			}
+			ask := GrantAsk{Unknown: true}
+			if s.Grants != nil {
+				ask, err = s.Grants.ResolveAsk(ctx, p.ID, n, q.GetGrantScope(), int(q.GetGrantDurationS()))
+				if err != nil {
+					return err
+				}
+			}
+			if ask.Unknown {
+				closeAs = StateNoConnector
+			} else {
+				grantID, grantScope, grantDur = ask.ConnectorID, ask.Scope, ask.DurationS
+				if ask.Repeat {
+					opts = []string{GrantYes, GrantNo}
+				}
+				// One open grant question per machine per connector
+				// (closed duplicate, exit 7), and ten minutes after an
+				// explicit Deny (closed cancelled, exit 5) (proposal §9).
+				var open, denied bool
+				if err := s.pool.QueryRow(ctx, `select
+					exists (select 1 from questions where project_id = $1 and grant_connector_id = $2 and state = 'pending' and expires_at > now()),
+					exists (select 1 from questions where project_id = $1 and grant_connector_id = $2 and state = 'cancelled' and answer = $4 and answered_at > $3)`,
+					p.ID, ask.ConnectorID, s.Now().Add(-grantCooloff), grantDenied).Scan(&open, &denied); err != nil {
+					return err
+				}
+				switch {
+				case open:
+					closeAs = StateDuplicate
+				case denied:
+					closeAs = StateCancelled
+				}
+			}
+		}
 		timeout := time.Duration(q.TimeoutS) * time.Second
 		if timeout <= 0 {
 			timeout = DefaultTimeout
@@ -317,6 +428,9 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 			// exit code instead of waiting out the timeout.
 			state, nextAt = StateNoChannel, now
 		}
+		if closeAs != "" {
+			state, nextAt = closeAs, now
+		}
 		eventID = store.NewID()
 		agent := events.GuestAgent(store.CleanText(q.Agent, events.MaxAgent))
 		if agent == "" {
@@ -326,9 +440,9 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		if w := store.CleanText(strings.Map(dropHidden, q.TmuxWindow), events.MaxWindow); w != "" {
 			window = &w
 		}
-		if _, err := s.pool.Exec(ctx, `insert into questions (id, project_id, guest_id, event_id, agent, tmux_window, text, options, state, expires_at, deliver_next_at, created_at, secret_name)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) on conflict (id) do nothing`,
-			id, p.ID, gid, eventID, agent, window, text, opts, state, ts.Add(timeout), nextAt, ts, secret); err != nil {
+		if _, err := s.pool.Exec(ctx, `insert into questions (id, project_id, guest_id, event_id, agent, tmux_window, text, options, state, expires_at, deliver_next_at, created_at, secret_name, grant_connector_id, grant_scope, grant_duration_s)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) on conflict (id) do nothing`,
+			id, p.ID, gid, eventID, agent, window, text, opts, state, ts.Add(timeout), nextAt, ts, secret, grantID, grantScope, grantDur); err != nil {
 			return err
 		}
 		// Whatever row won a race, its event id is the one to use; a row
@@ -339,7 +453,7 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		if owner != p.ID {
 			return nil
 		}
-		s.log.Info("question opened", "event", "agent_question", "question_id", id.String(), "project_id", p.ID.String(), "agent", agent, "state", state, "options", len(opts), "has_secret", secret != nil, "text_bytes", len(text))
+		s.log.Info("question opened", "event", "agent_question", "question_id", id.String(), "project_id", p.ID.String(), "agent", agent, "state", state, "options", len(opts), "has_secret", secret != nil, "has_grant", q.GetGrantConnector() != "", "text_bytes", len(text))
 	}
 	// The event is inserted last and by a fixed id, so a failure between
 	// the two inserts is repaired by the host's resend.
@@ -380,13 +494,31 @@ func closedIDs(rows pgx.Rows, err error) ([]uuid.UUID, error) {
 }
 
 const selectCols = `q.id, q.project_id, p.slug, q.agent, coalesce(q.tmux_window, ''), q.text, q.options, q.state, q.answer, q.answered_via, q.created_at, q.expires_at, q.answered_at, coalesce(q.secret_name, ''),
-	(select e.link_url from events e where e.id = q.event_id), (select e.link_label from events e where e.id = q.event_id)`
+	(select e.link_url from events e where e.id = q.event_id), (select e.link_label from events e where e.id = q.event_id),
+	q.grant_connector_id, coalesce(q.grant_scope, ''), coalesce(q.grant_duration_s, 0),
+	coalesce((select c.name from connectors c where c.id = q.grant_connector_id), ''), coalesce((select c.kind from connectors c where c.id = q.grant_connector_id), ''),
+	(select count(*) from connector_grants g where g.connector_id = q.grant_connector_id and g.project_id = q.project_id and g.created_at > now() - interval '30 days')`
 
 func scan(r interface{ Scan(...any) error }) (Question, error) {
 	var q Question
 	var linkURL, linkLabel *string
-	err := r.Scan(&q.ID, &q.ProjectID, &q.Project, &q.Agent, &q.Window, &q.Text, &q.Options, &q.State, &q.Answer, &q.AnsweredVia, &q.CreatedAt, &q.ExpiresAt, &q.AnsweredAt, &q.Secret, &linkURL, &linkLabel)
+	var grantID *uuid.UUID
+	var g GrantInfo
+	err := r.Scan(&q.ID, &q.ProjectID, &q.Project, &q.Agent, &q.Window, &q.Text, &q.Options, &q.State, &q.Answer, &q.AnsweredVia, &q.CreatedAt, &q.ExpiresAt, &q.AnsweredAt, &q.Secret, &linkURL, &linkLabel,
+		&grantID, &g.Scope, &g.DurationS, &g.Connector, &g.Kind, &g.RecentGrants)
 	q.Link = store.EventLink(linkURL, linkLabel)
+	if grantID != nil {
+		g.ConnectorID = grantID.String()
+		g.Repeat = len(q.Options) == 2 && q.Options[0] == GrantYes
+		if d := connectorkinds.Lookup(connectorkinds.Kind(g.Kind)); d != nil {
+			for _, sc := range d.Scopes {
+				if sc.Name == g.Scope {
+					g.ScopeDescription = sc.Description
+				}
+			}
+		}
+		q.Grant = &g
+	}
 	if q.Options == nil {
 		q.Options = []string{}
 	}
@@ -469,6 +601,9 @@ func (s *Service) Answer(ctx context.Context, userID *uuid.UUID, id uuid.UUID, a
 		// guest's answer: refused, whatever came in (I-929).
 		return q, ErrSecret
 	}
+	if q.Grant != nil {
+		return s.answerGrant(ctx, userID, q, answer, via)
+	}
 	a, err := normalise(q, answer)
 	if err != nil {
 		return q, err
@@ -488,6 +623,84 @@ func (s *Service) Answer(ctx context.Context, userID *uuid.UUID, id uuid.UUID, a
 	s.log.Info("question answered", "event", "agent_question", "question_id", id.String(), "via", via)
 	s.replyInChat(ctx, "", id)
 	return s.Get(ctx, userID, id)
+}
+
+// answerGrant answers a grant question (DECISIONS I-1852): Grant issues
+// the grant, then closes the question answered "granted"; Deny closes it
+// cancelled, which starts the ten-minute cool-off. A first or wider grant
+// is granted only from the dashboard.
+func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Question, answer, via string) (*Question, error) {
+	yes := strings.EqualFold(strings.TrimSpace(answer), GrantYes)
+	no := strings.EqualFold(strings.TrimSpace(answer), GrantNo)
+	if !yes && !no {
+		return q, ErrNotOption
+	}
+	if no {
+		tag, err := s.pool.Exec(ctx, `update questions set state = 'cancelled', answer = $3, answered_via = $2, answered_at = now(), deliver_next_at = now()
+			where id = $1 and state = 'pending' and expires_at > now()`, q.ID, via, grantDenied)
+		if err != nil {
+			return nil, err
+		}
+		if tag.RowsAffected() == 0 {
+			q, err = s.Get(ctx, userID, q.ID)
+			if err != nil {
+				return nil, err
+			}
+			return q, ErrClosed
+		}
+		s.log.Info("grant question denied", "event", "agent_question", "question_id", q.ID.String(), "via", via)
+		s.replyInChat(ctx, "", q.ID)
+		return s.Get(ctx, userID, q.ID)
+	}
+	if !q.Grant.Repeat && via != "dashboard" {
+		return q, ErrGrantConfirm
+	}
+	if s.Grants == nil {
+		return q, ErrClosed
+	}
+	cid, err := uuid.Parse(q.Grant.ConnectorID)
+	if err != nil {
+		return q, err
+	}
+	// Claim the question first, so two taps issue one grant. The close
+	// is held (deliver_next_at null) until the grant's push is queued.
+	tag, err := s.pool.Exec(ctx, `update questions set state = 'answered', answer = $2, answered_via = $3, answered_at = now(), deliver_next_at = null
+		where id = $1 and state = 'pending' and expires_at > now()`, q.ID, GrantAnswer, via)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		q, err = s.Get(ctx, userID, q.ID)
+		if err != nil {
+			return nil, err
+		}
+		return q, ErrClosed
+	}
+	grantVia := via
+	if via != "dashboard" && via != "cli" {
+		grantVia = "link"
+	}
+	op, err := s.Grants.IssueFromQuestion(ctx, q.ProjectID, q.ID, cid, q.Grant.Scope, q.Grant.DurationS, grantVia)
+	if err != nil {
+		// No grant: the asker hears cancelled, not granted, and it is
+		// no deny, so no cool-off starts.
+		_, _ = s.pool.Exec(ctx, "update questions set state = 'cancelled', answer = null, answered_via = null, answered_at = null, deliver_next_at = now() where id = $1", q.ID)
+		s.log.Warn("grant not issued for an answered question", "event", "agent_question", "question_id", q.ID.String(), "err", err.Error())
+		return q, err
+	}
+	// The close reaches the machine once the push carrying the grant has
+	// finished (critic cr-cn-api finding 4), as a secret answer waits for
+	// its UpdateSecrets (I-929).
+	var opArg any
+	if op != uuid.Nil {
+		opArg = op
+	}
+	if _, err := s.pool.Exec(ctx, "update questions set grant_op_id = $2, deliver_next_at = now() where id = $1", q.ID, opArg); err != nil {
+		return nil, err
+	}
+	s.log.Info("grant question granted", "event", "agent_question", "question_id", q.ID.String(), "via", via)
+	s.replyInChat(ctx, "", q.ID)
+	return s.Get(ctx, userID, q.ID)
 }
 
 // AnswerOption answers with the option a reply link names.
@@ -774,6 +987,7 @@ func (s *Service) Once(ctx context.Context) error {
 			from questions q join projects p on p.id = q.project_id and p.guest_id = q.guest_id
 			where q.state <> 'pending' and q.delivered_at is null and q.deliver_next_at <= $1
 			and (q.secret_op_id is null or exists (select 1 from ops o where o.id = q.secret_op_id and o.state in ('done', 'error')))
+			and (q.grant_op_id is null or exists (select 1 from ops o where o.id = q.grant_op_id and o.state in ('done', 'error')))
 			order by q.deliver_next_at limit 50 for update of q skip locked`, now)
 		if err != nil {
 			return err

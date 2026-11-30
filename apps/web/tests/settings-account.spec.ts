@@ -245,6 +245,7 @@ test('each Settings tab holds its own sections, the account first', async ({ pag
 		'Notifications',
 		'Secrets',
 		'API tokens',
+		'Connectors',
 		'machine.nix',
 		'Hosts'
 	]);

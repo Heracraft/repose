@@ -66,6 +66,7 @@
 	import Conversation from '$lib/components/project/Conversation.svelte';
 	import { AGENT_KINDS, THREAD_READ } from '$lib/thread';
 	import DetailsList from '$lib/components/project/DetailsList.svelte';
+	import ConnectorsCard from './ConnectorsCard.svelte';
 	import LatestEvents, { LATEST_EVENTS } from '$lib/components/project/LatestEvents.svelte';
 	import { useProject } from '$lib/components/project/context.svelte';
 	import { destroyRefusalMessage } from '$lib/components/project/host';
@@ -552,6 +553,8 @@
 			<LatestEvents projectId={id} bind:events pollFailures={ctx.pollFailures} />
 		</div>
 	</div>
+
+	<ConnectorsCard projectId={id} running={project.state === 'running'} />
 
 	<DetailsList {project} {revision} onkeep={onKeep} />
 

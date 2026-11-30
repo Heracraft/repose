@@ -162,7 +162,7 @@ func TestF4StoredChildrenRepushedNotRemade(t *testing.T) {
 		t.Fatalf("grafana grant %+v %v", gg, err)
 	}
 	mints := e.proxy.Mints()
-	if len(mints) != 1 || mints[0].Name != "repose-"+gg.ID+"-1" || mints[0].Scope != "viewer" {
+	if len(mints) != 1 || mints[0].Name != cn.MintName(gg.ConnectorID, gg.ID, 1) || mints[0].Scope != "viewer" {
 		t.Fatalf("mints %+v", mints)
 	}
 	var handle string
@@ -242,6 +242,15 @@ func TestF4StoredChildrenRepushedNotRemade(t *testing.T) {
 		t.Fatalf("live at provider %v", live)
 	}
 	orphan := e.proxy.Live()[0]
+	// The sweep leaves a grant's latest mint alone for ten minutes (it may
+	// be about to be recorded); then it is an orphan.
+	if err := e.svc.Sweep(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.proxy.Revoked()) != 1 {
+		t.Fatalf("a fresh mint was swept: %v", e.proxy.Revoked())
+	}
+	e.exec("update connector_grants set minted_at = now() - interval '11 minutes' where id = $1", uuid.MustParse(g2.ID))
 	if err := e.svc.Sweep(e.ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +272,7 @@ func TestF4StoredChildrenRepushedNotRemade(t *testing.T) {
 		}
 		names[m.Name] = true
 	}
-	if len(ms) != 3 || ms[2].Name != "repose-"+g2.ID+"-2" {
+	if len(ms) != 3 || ms[2].Name != cn.MintName(g2.ConnectorID, g2.ID, 2) {
 		t.Fatalf("mints %+v", ms)
 	}
 	var rows int
@@ -272,6 +281,15 @@ func TestF4StoredChildrenRepushedNotRemade(t *testing.T) {
 		t.Fatalf("children rows %d (one per recorded mint)", rows)
 	}
 	t.Logf("mint names: %v", keys(names))
+	// Every connector table after connecting, granting, minting and
+	// revoking: no token, parent or minted, in any row.
+	dump := e.dumpTables()
+	for _, secret := range []string{coolifyToken, grafanaToken, "minted-"} {
+		if strings.Contains(dump, secret) {
+			t.Fatalf("%q in the rows", secret)
+		}
+	}
+	t.Logf("select over every connector table after grants (no token):\n%s", dump)
 }
 
 func keys(m map[string]bool) []string {
@@ -400,7 +418,7 @@ func TestF1ScopeInSubIsEnforced(t *testing.T) {
 	// Before the roles trust repose, the connector is saved broken: its
 	// trust names its id, which exists only once it is saved.
 	v, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Inputs: map[string]string{"viewer_role_arn": viewer, "editor_role_arn": editor}})
-	if err != nil || v.Status != "broken" || v.StatusReason != "check_failed" {
+	if err != nil || v.Status != "broken" || v.StatusReason != connectors.ReasonSetup {
 		t.Fatalf("untrusted: %+v %v", v, err)
 	}
 	if _, err := e.svc.Check(e.ctx, e.user, "aws"); code(err) != cn.APIErrCheckFailed {
@@ -560,4 +578,26 @@ func TestEnvOnEveryLiveGrantDefaultMarked(t *testing.T) {
 		}
 		t.Logf("%s: env %d names, env_default %v, AWS_ROLE_ARN %s", d.Name, len(d.Env), d.EnvDefault, d.Env[0].Value)
 	}
+}
+
+// The proxy's minute of egress per project is added up per minute.
+func TestEgressEventsAddUp(t *testing.T) {
+	e := newEnv(t)
+	at := e.clock.Unix()
+	req := cpc.EventsRequest{Events: []cpc.Event{
+		{Kind: cpc.EventEgress, ProjectID: e.proj.String(), BytesIn: 1000, BytesOut: 200, At: at},
+		{Kind: cpc.EventEgress, ProjectID: e.proj.String(), BytesIn: 500, BytesOut: 50, At: at},
+		{Kind: cpc.EventEgress, ProjectID: uuid.New().String(), BytesIn: 9, BytesOut: 9, At: at},
+	}}
+	if err := e.svc.Events(e.ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var in, out int64
+	if err := e.pool.QueryRow(e.ctx, "select bytes_in, bytes_out from connector_egress where project_id = $1", e.proj).Scan(&in, &out); err != nil || in != 1500 || out != 250 {
+		t.Fatalf("egress %d %d %v", in, out, err)
+	}
+	if err := e.svc.Events(e.ctx, cpc.EventsRequest{Event: cpc.Event{Kind: "nope"}}); code(err) != "invalid" {
+		t.Fatalf("unknown kind: %v", err)
+	}
+	t.Logf("connector_egress for the minute: in %d out %d (a destroyed project's line dropped)", in, out)
 }

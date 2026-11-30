@@ -86,7 +86,7 @@ func unixOrNil(v int64) any {
 func (s *Service) PostKey(ctx context.Context, k cpc.KeyRow) error {
 	id, err := uuid.Parse(k.ID)
 	if err != nil || len(k.BoxPublic) != 32 || k.CreatedAt == 0 {
-		return refuse(http.StatusBadRequest, "invalid_argument", "A key row needs an id, a 32-byte public key and a creation time.")
+		return refuse(http.StatusBadRequest, "invalid", "A key row needs an id, a 32-byte public key and a creation time.")
 	}
 	return db.InTx(ctx, s.Pool, func(tx db.Tx) error {
 		var pub []byte
@@ -111,14 +111,45 @@ func (s *Service) PostKey(ctx context.Context, k cpc.KeyRow) error {
 	})
 }
 
-// Event is POST /internal/connector-proxy/events.
+// Events is POST /internal/connector-proxy/events: one event or a batch.
+func (s *Service) Events(ctx context.Context, req cpc.EventsRequest) error {
+	evs := req.Events
+	if req.Kind != "" {
+		evs = append([]cpc.Event{req.Event}, evs...)
+	}
+	if len(evs) > 10000 {
+		return refuse(http.StatusBadRequest, "invalid", "Too many events.")
+	}
+	for _, ev := range evs {
+		if err := s.Event(ctx, ev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Event is one event of POST /internal/connector-proxy/events.
 func (s *Service) Event(ctx context.Context, ev cpc.Event) error {
+	if ev.Kind == cpc.EventEgress {
+		pid, err := uuid.Parse(ev.ProjectID)
+		if err != nil || ev.BytesIn < 0 || ev.BytesOut < 0 || ev.At == 0 {
+			return refuse(http.StatusBadRequest, "invalid", "An egress event needs a project, its bytes and a time.")
+		}
+		minute := time.Unix(ev.At, 0).UTC().Truncate(time.Minute)
+		// A project destroyed since is dropped, not refused: the batch
+		// carries other projects' minutes.
+		_, err = s.Pool.Exec(ctx, `insert into connector_egress (project_id, minute, bytes_in, bytes_out)
+			select $1, $2, $3, $4 where exists (select 1 from projects where id = $1)
+			on conflict (project_id, minute) do update set bytes_in = connector_egress.bytes_in + excluded.bytes_in, bytes_out = connector_egress.bytes_out + excluded.bytes_out`,
+			pid, minute, ev.BytesIn, ev.BytesOut)
+		return err
+	}
 	if ev.Kind != cpc.EventAuthFailed {
-		return refuse(http.StatusBadRequest, "invalid_argument", "Unknown event.")
+		return refuse(http.StatusBadRequest, "invalid", "Unknown event.")
 	}
 	id, err := uuid.Parse(ev.ConnectorID)
 	if err != nil {
-		return refuse(http.StatusBadRequest, "invalid_argument", "Unknown connector.")
+		return refuse(http.StatusBadRequest, "invalid", "Unknown connector.")
 	}
 	return s.AuthFailed(ctx, id)
 }

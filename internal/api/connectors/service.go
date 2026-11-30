@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	cn "github.com/heracraft/repose/internal/connectors"
 	cpc "github.com/heracraft/repose/internal/connproxyclient"
 	"github.com/heracraft/repose/internal/db"
+	"github.com/heracraft/repose/internal/obs"
 )
 
 // Error is a refusal in the user's words, with the api error code and the
@@ -50,8 +52,8 @@ func refuse(status int, code, msg string) *Error {
 var (
 	ErrNotEnabled = refuse(http.StatusForbidden, cn.APIErrNotEnabled, "Connectors are not on for this account yet.")
 	ErrNotFound   = refuse(http.StatusNotFound, "not_found", "No connector by that name.")
-	errNoProxy    = refuse(http.StatusServiceUnavailable, "unavailable", "The connector proxy did not answer. Try again in a minute.")
-	errNoKey      = refuse(http.StatusServiceUnavailable, "unavailable", "The connector proxy is not set up yet. Try again later.")
+	errNoProxy    = refuse(http.StatusServiceUnavailable, "unavailable", "Repose could not check the token just now. Try again in a minute.")
+	errNoKey      = refuse(http.StatusServiceUnavailable, "unavailable", "Repose cannot store tokens yet. Try again later.")
 )
 
 // Service is the api's connectors.
@@ -65,7 +67,8 @@ type Service struct {
 	// Push queues an UpdateConnectors for a project's running machine. It
 	// is the grpc process's job; the http process reaches it through the
 	// ops queue, which both share.
-	Push func(ctx context.Context, projectID uuid.UUID) error
+	// It returns the op's id, uuid.Nil when none was queued.
+	Push func(ctx context.Context, projectID uuid.UUID) (uuid.UUID, error)
 	// Notify tells the account's owner once that a connector broke.
 	Notify func(ctx context.Context, userID uuid.UUID, connectorID uuid.UUID, kind string)
 	// Gate: true refuses every account whose users.connectors_enabled is
@@ -84,7 +87,7 @@ func (s *Service) log() *slog.Logger {
 	if s.Log != nil {
 		return s.Log
 	}
-	return slog.Default()
+	return obs.NewLogger(obs.LogOptions{Component: obs.ComponentAPI, Writer: io.Discard})
 }
 
 // Enabled reports whether the account may use connectors.
@@ -228,6 +231,15 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 	def := cn.Lookup(kind)
 	switch def.Method {
 	case cn.MethodFederate:
+		ready := false
+		for _, sc := range def.Scopes {
+			if def.ScopeUsable(sc.Name, inputs) {
+				ready = true
+			}
+		}
+		if !ready {
+			return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "Make the roles with the template, then paste a role ARN for at least one scope.", Detail: map[string]any{"reason": "no_role"}}
+		}
 		if kind != cn.KindAWS || s.STS == nil {
 			return nil, nil
 		}
@@ -286,7 +298,7 @@ type ConnectInput struct {
 
 func (s *Service) checkName(ctx context.Context, q store.Querier, userID uuid.UUID, kind cn.Kind, name string) error {
 	if !cn.ValidName(name) {
-		return &Error{Status: http.StatusBadRequest, Code: "invalid_argument", Message: "A name is 2 to 32 lower-case letters, digits and dashes, starting with a letter."}
+		return &Error{Status: http.StatusBadRequest, Code: "invalid", Message: "A name is 2 to 32 lower-case letters, digits and dashes, starting with a letter."}
 	}
 	if cn.Reserved(name) {
 		return &Error{Status: http.StatusBadRequest, Code: cn.APIErrNameReserved, Message: name + " is a name repose uses. Choose another."}
@@ -324,7 +336,7 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 	kind := cn.Kind(in.Kind)
 	def := cn.Lookup(kind)
 	if def == nil {
-		return nil, refuse(http.StatusBadRequest, "invalid_argument", "Repose cannot connect "+in.Kind+" yet.")
+		return nil, refuse(http.StatusBadRequest, "invalid", "Repose cannot connect "+in.Kind+" yet.")
 	}
 	if in.Name == "" {
 		in.Name = string(kind)
@@ -336,7 +348,7 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 	if err != nil {
 		var ie *cn.ErrInput
 		if errors.As(err, &ie) {
-			return nil, &Error{Status: http.StatusBadRequest, Code: "invalid_argument", Message: ie.Message, Detail: map[string]any{"input": ie.Input}}
+			return nil, &Error{Status: http.StatusBadRequest, Code: "invalid", Message: ie.Message, Detail: map[string]any{"input": ie.Input}}
 		}
 		return nil, err
 	}
@@ -346,7 +358,7 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 	if def.HasParent {
 		tok := strings.TrimSpace(in.Token)
 		if tok == "" || len(tok) > 4096 || strings.ContainsAny(tok, "\r\n") {
-			return nil, refuse(http.StatusBadRequest, "invalid_argument", "Paste the token.")
+			return nil, refuse(http.StatusBadRequest, "invalid", "Paste the token.")
 		}
 		var k uuid.UUID
 		sealed, k, err = s.sealParent(ctx, s.Pool, id, userID, kind, inputs, tok)
@@ -356,8 +368,16 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 		keyID = &k
 	}
 	cache, err := s.check(ctx, id, kind, inputs, sealed)
+	status, reason := cn.StatusOK, ""
 	if err != nil {
-		return nil, err
+		// A federated connector is kept when its check fails: the trust
+		// at the provider names this connector's id, which exists only
+		// once it is saved. It is broken until the check passes.
+		var ce *Error
+		if def.Method != cn.MethodFederate || !errors.As(err, &ce) || ce.Code != cn.APIErrCheckFailed {
+			return nil, err
+		}
+		status, reason = cn.StatusBroken, ReasonSetup
 	}
 	ij, _ := json.Marshal(inputs)
 	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
@@ -369,8 +389,8 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 			return err
 		}
 		now := s.now()
-		if _, err := tx.Exec(ctx, `insert into connectors (id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_at, checked_at)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'ok', $10, $10)`, id, userID, in.Name, string(kind), ij, sealed, keyID, nullJSON(cache), others == 0, now); err != nil {
+		if _, err := tx.Exec(ctx, `insert into connectors (id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nullif($11, ''), $12, $12)`, id, userID, in.Name, string(kind), ij, sealed, keyID, nullJSON(cache), others == 0, status, reason, now); err != nil {
 			return err
 		}
 		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_connect", id.String(), map[string]any{"kind": string(kind)})
@@ -409,7 +429,13 @@ func (s *Service) Check(ctx context.Context, userID uuid.UUID, name string) (*Vi
 			return nil, err
 		}
 	case errors.As(cerr, &e) && e.Code == cn.APIErrCheckFailed:
-		if err := s.markBroken(ctx, r.ID, "check_failed"); err != nil {
+		// A connector that has never passed its check is being set up:
+		// it stays in setup and the owner is not told it broke.
+		if r.StatusReason != nil && *r.StatusReason == ReasonSetup {
+			if _, err := s.Pool.Exec(ctx, "update connectors set checked_at = now() where id = $1", r.ID); err != nil {
+				return nil, err
+			}
+		} else if err := s.markBroken(ctx, r.ID, "check_failed"); err != nil {
 			return nil, err
 		}
 		v, err := s.Get(ctx, userID, name)
@@ -445,7 +471,7 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 	}
 	def := cn.Lookup(r.Kind)
 	if def == nil {
-		return nil, refuse(http.StatusBadRequest, "invalid_argument", "Repose cannot change this connector yet.")
+		return nil, refuse(http.StatusBadRequest, "invalid", "Repose cannot change this connector yet.")
 	}
 	inputs := r.Inputs
 	sealed, keyID := r.Sealed, r.SealedKeyID
@@ -462,7 +488,7 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 		if err != nil {
 			var ie *cn.ErrInput
 			if errors.As(err, &ie) {
-				return nil, &Error{Status: http.StatusBadRequest, Code: "invalid_argument", Message: ie.Message, Detail: map[string]any{"input": ie.Input}}
+				return nil, &Error{Status: http.StatusBadRequest, Code: "invalid", Message: ie.Message, Detail: map[string]any{"input": ie.Input}}
 			}
 			return nil, err
 		}
@@ -471,11 +497,11 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 	replaced := false
 	if in.Token != nil {
 		if !def.HasParent {
-			return nil, refuse(http.StatusBadRequest, "invalid_argument", def.Title+" connectors have no token.")
+			return nil, refuse(http.StatusBadRequest, "invalid", def.Title+" connectors have no token.")
 		}
 		tok := strings.TrimSpace(*in.Token)
 		if tok == "" || len(tok) > 4096 || strings.ContainsAny(tok, "\r\n") {
-			return nil, refuse(http.StatusBadRequest, "invalid_argument", "Paste the token.")
+			return nil, refuse(http.StatusBadRequest, "invalid", "Paste the token.")
 		}
 		var k uuid.UUID
 		sealed, k, err = s.sealParent(ctx, s.Pool, r.ID, userID, r.Kind, inputs, tok)
@@ -485,7 +511,7 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 		keyID = &k
 		recheck, replaced = true, true
 	} else if in.Inputs != nil && def.HasParent && inputs["url"] != r.Inputs["url"] {
-		return nil, refuse(http.StatusBadRequest, "invalid_argument", "Paste the token again with a new address.")
+		return nil, refuse(http.StatusBadRequest, "invalid", "Paste the token again with a new address.")
 	}
 	var cache []byte
 	if recheck {
@@ -562,10 +588,18 @@ func (s *Service) Disconnect(ctx context.Context, userID uuid.UUID, name string)
 	if err := s.endGrants(ctx, cn.EndDisconnected, "g.connector_id = $1", r.ID); err != nil {
 		return err
 	}
-	// A handle the provider would not revoke stays for the sweep, which
-	// needs the parent; keep the connector until then would leave a row
-	// the owner removed, so the sweep's list of the provider's children
-	// is the backstop (proposal §5.4).
+	// Revoke what the grants left (a handle an earlier end could not
+	// revoke), then refuse while any stays live at the provider: the row
+	// holds the parent, and without it nothing could ever revoke them
+	// (critic cr-cn-api finding 8). The grants have ended either way.
+	s.revokeHandles(ctx, r.ID, r.Kind, r.Sealed, "connector_id = $1", r.ID)
+	var live int
+	if err := s.Pool.QueryRow(ctx, "select count(*) from connector_children where connector_id = $1 and revoked_at is null and expires_at > now()", r.ID).Scan(&live); err != nil {
+		return err
+	}
+	if live > 0 {
+		return refuse(http.StatusServiceUnavailable, "unavailable", fmt.Sprintf("Its grants have ended, but %d of its tokens at %s could not be revoked yet. Try again in a minute.", live, cn.Lookup(r.Kind).Title))
+	}
 	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
 		if _, err := tx.Exec(ctx, "delete from connectors where id = $1", r.ID); err != nil {
 			return err
@@ -595,7 +629,7 @@ func (s *Service) SetProjects(ctx context.Context, userID uuid.UUID, name string
 		for _, p := range projects {
 			var owner uuid.UUID
 			if err := tx.QueryRow(ctx, "select user_id from projects where id = $1 and destroyed_at is null", p).Scan(&owner); err != nil || owner != userID {
-				return refuse(http.StatusBadRequest, "invalid_argument", "One of those projects is not yours.")
+				return refuse(http.StatusBadRequest, "invalid", "One of those projects is not yours.")
 			}
 		}
 		if _, err := tx.Exec(ctx, "delete from connector_projects where connector_id = $1", r.ID); err != nil {
@@ -649,20 +683,20 @@ func (s *Service) SetStanding(ctx context.Context, userID uuid.UUID, name string
 		}
 		for _, st := range set {
 			if !def.ScopeUsable(st.Scope, r.Inputs) {
-				return refuse(http.StatusBadRequest, "invalid_argument", "This connector has no "+st.Scope+" scope set up.")
+				return refuse(http.StatusBadRequest, "invalid", "This connector has no "+st.Scope+" scope set up.")
 			}
 			if st.MaxDurationS == 0 {
 				st.MaxDurationS = 8 * 3600
 			}
 			if st.MaxDurationS < 60 || st.MaxDurationS > cn.MaxGrantSeconds {
-				return refuse(http.StatusBadRequest, "invalid_argument", "A standing grant lasts between a minute and 24 hours.")
+				return refuse(http.StatusBadRequest, "invalid", "A standing grant lasts between a minute and 24 hours.")
 			}
 			ok, err := s.allowed(ctx, tx, r.ID, st.ProjectID, userID)
 			if err != nil {
 				return err
 			}
 			if !ok {
-				return refuse(http.StatusBadRequest, "invalid_argument", "That project may not use this connector.")
+				return refuse(http.StatusBadRequest, "invalid", "That project may not use this connector.")
 			}
 			if _, err := tx.Exec(ctx, "insert into connector_standing (connector_id, project_id, scope, max_duration_s) values ($1, $2, $3, $4)", r.ID, st.ProjectID, st.Scope, st.MaxDurationS); err != nil {
 				return err
@@ -695,7 +729,7 @@ func (s *Service) pushUser(ctx context.Context, userID uuid.UUID) {
 	}
 	rows, err := s.Pool.Query(ctx, "select id from projects where user_id = $1 and state = 'running' and guest_id is not null and destroyed_at is null", userID)
 	if err != nil {
-		s.log().Warn("connector push not queued", "event", "connector_push_failed", "user_id", userID.String(), "error", err.Error())
+		s.log().Warn("connector push not queued", "event", "connector_push_failed", "user_id", userID.String(), "err", err.Error())
 		return
 	}
 	var ids []uuid.UUID
@@ -711,16 +745,25 @@ func (s *Service) pushUser(ctx context.Context, userID uuid.UUID) {
 	}
 }
 
-func (s *Service) push(ctx context.Context, projectID uuid.UUID) {
+func (s *Service) push(ctx context.Context, projectID uuid.UUID) uuid.UUID {
 	if s.Push == nil {
-		return
+		return uuid.Nil
 	}
-	if err := s.Push(ctx, projectID); err != nil {
-		s.log().Warn("connector push not queued", "event", "connector_push_failed", "project_id", projectID.String(), "error", err.Error())
+	id, err := s.Push(ctx, projectID)
+	if err != nil {
+		s.log().Warn("connector push not queued", "event", "connector_push_failed", "project_id", projectID.String(), "err", err.Error())
+		return uuid.Nil
 	}
+	return id
 }
 
-// markBroken sets a connector broken and tells the owner once.
+// ReasonSetup is the status_reason of a connector that has never passed its
+// check (a federated one saved before its trust exists): broken to a
+// machine, never notified as broken (critic cr-cn-api finding 5).
+const ReasonSetup = "setup"
+
+// markBroken sets a connector broken and tells the owner once. A connector
+// still in setup stays in setup and nobody is told.
 func (s *Service) markBroken(ctx context.Context, id uuid.UUID, reason string) error {
 	var userID uuid.UUID
 	var kind string
@@ -728,7 +771,7 @@ func (s *Service) markBroken(ctx context.Context, id uuid.UUID, reason string) e
 	err := s.Pool.QueryRow(ctx, `update connectors set status = 'broken', status_reason = $2,
 		status_at = case when status <> 'broken' then now() else status_at end,
 		notified_at = coalesce(notified_at, now()), checked_at = now()
-		where id = $1 returning user_id, kind, notified_at = now()`, id, reason).Scan(&userID, &kind, &notify)
+		where id = $1 and status_reason is distinct from 'setup' returning user_id, kind, notified_at = now()`, id, reason).Scan(&userID, &kind, &notify)
 	if db.IsNoRows(err) {
 		return nil
 	}
@@ -748,4 +791,15 @@ func (s *Service) markBroken(ctx context.Context, id uuid.UUID, reason string) e
 // connector is broken (DECISIONS I-1850).
 func (s *Service) AuthFailed(ctx context.Context, connectorID uuid.UUID) error {
 	return s.markBroken(ctx, connectorID, "auth_failed")
+}
+
+// BrokenNotice is the owner's one notice that a connector broke, in the
+// kind's own words: a federated one has no token to replace (critic
+// cr-cn-api finding 5).
+func BrokenNotice(kind cn.Kind, name string) string {
+	def := cn.Lookup(kind)
+	if def != nil && def.Method == cn.MethodFederate {
+		return "The " + name + " connector stopped working: " + def.Title + " refused its roles. Check them at " + cn.SettingsURL + "."
+	}
+	return cn.Message(cn.ErrConnectorBroken, name, "")
 }

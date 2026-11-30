@@ -21,6 +21,27 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "GET /v1/me/secrets", a(s.listAccountSecrets))
 	s.route(m, "PUT /v1/me/secrets/{name}", a(s.putAccountSecret))
 	s.route(m, "DELETE /v1/me/secrets/{name}", a(s.deleteAccountSecret))
+	// Connectors (DECISIONS I-1834..I-1862): connected once for the
+	// account, granted to a project's machine.
+	s.route(m, "GET /v1/connectors/kinds", a(s.listConnectorKinds))
+	s.route(m, "GET /v1/me/connectors", a(s.listConnectors))
+	s.route(m, "POST /v1/me/connectors", a(s.createConnector))
+	s.route(m, "GET /v1/me/connectors/{name}", a(s.getConnector))
+	s.route(m, "PATCH /v1/me/connectors/{name}", a(s.patchConnector))
+	s.route(m, "DELETE /v1/me/connectors/{name}", a(s.deleteConnector))
+	s.route(m, "POST /v1/me/connectors/{name}/check", a(s.checkConnector))
+	s.route(m, "PUT /v1/me/connectors/{name}/projects", a(s.putConnectorProjects))
+	s.route(m, "PUT /v1/me/connectors/{name}/standing", a(s.putConnectorStanding))
+	s.route(m, "GET /v1/me/connectors/{name}/grants", a(s.listConnectorGrants))
+	s.route(m, "GET /v1/me/connectors/{name}/setup", a(s.getConnectorSetup))
+	s.route(m, "GET /v1/projects/{id}/connectors", a(s.listProjectConnectors))
+	s.route(m, "GET /v1/projects/{id}/connector-grants", a(s.listProjectConnectorGrants))
+	s.route(m, "POST /v1/projects/{id}/connector-grants", a(s.createProjectConnectorGrant))
+	s.route(m, "DELETE /v1/projects/{id}/connector-grants/{grant_id}", a(s.deleteProjectConnectorGrant))
+	// The OIDC issuer's public documents, served at the issuer's root
+	// (https://id.repose.run, DECISIONS I-1854).
+	m.HandleFunc("GET /.well-known/openid-configuration", s.issuerDoc)
+	m.HandleFunc("GET /jwks.json", s.issuerDoc)
 	// API tokens (DECISIONS I-1314): a login's routes, never a token's.
 	s.route(m, "GET /v1/me/tokens", a(s.listTokens))
 	s.route(m, "POST /v1/me/tokens", a(s.createToken))

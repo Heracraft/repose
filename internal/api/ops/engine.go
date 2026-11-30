@@ -101,6 +101,17 @@ type TriggerSet interface {
 	ForGuest(ctx context.Context, projectID uuid.UUID) ([]*hostdv1.Trigger, error)
 }
 
+// ConnectorSet is internal/api/connectors' side of the engine (DECISIONS
+// I-1860): the guest's whole connector set for every create, start,
+// restore and UpdateConnectors, and the grant ends and standing grants an
+// op's end brings (grants end at a stop, a destroy and a restore; a start
+// issues the standing ones, I-1852). An interface because the engine is
+// below the connectors package.
+type ConnectorSet interface {
+	ForGuest(ctx context.Context, projectID uuid.UUID) ([]*hostdv1.ConnectorDelivery, error)
+	OpFinished(ctx context.Context, kind string, projectID uuid.UUID)
+}
+
 // FleetPolicy answers whether an account's plan sells memory on the
 // hosts repose runs (DECISIONS I-1366): false keeps every
 // placement of that account on hardware it owns. An interface, like
@@ -126,6 +137,10 @@ type Engine struct {
 	// carries (DECISIONS I-1248); nil sends none, which is an api
 	// configured without triggers.
 	triggers TriggerSet
+
+	// connectors fills the connector set and hears each op's end
+	// (DECISIONS I-1860); nil sends none.
+	connectors ConnectorSet
 
 	// fleet says whether an account may be placed on the hosts repose
 	// runs (DECISIONS I-1366); nil says yes for every account.
@@ -1282,6 +1297,9 @@ func (e *Engine) finish(ctx context.Context, op *store.Op) {
 	}
 	op.State = "done"
 	e.notifyWaiters(op)
+	if e.connectors != nil && op.ProjectID != nil {
+		e.connectors.OpFinished(ctx, op.Kind, *op.ProjectID)
+	}
 	if f := e.finishedHook(); f != nil {
 		f(ctx, op)
 	}
@@ -1332,6 +1350,10 @@ func (e *Engine) setResult(ctx context.Context, op *store.Op, fields map[string]
 // SetTriggers gives the engine the trigger set to deliver, as app.go
 // installs the other sinks after New.
 func (e *Engine) SetTriggers(t TriggerSet) { e.triggers = t }
+
+// SetConnectors installs the connector set (DECISIONS I-1860). Call it
+// before Run.
+func (e *Engine) SetConnectors(c ConnectorSet) { e.connectors = c }
 
 // SetFleetPolicy gives the engine the plan question placement asks
 // (DECISIONS I-1366), installed after New as the other sinks are.
