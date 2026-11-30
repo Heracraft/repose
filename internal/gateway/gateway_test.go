@@ -811,3 +811,50 @@ func TestOneBannerPerRefusal(t *testing.T) {
 	}
 	t.Logf("banners: %q", banners)
 }
+
+// lb-sec F1 (ENG-284): one connection relays at most maxChannels channels
+// at once. Each holds up to a 2 MiB window on the edge, so a user who
+// opened thousands and never read could hold the edge's memory for every
+// tenant. A channel closed gives its slot back.
+func TestChannelCapPerConnection(t *testing.T) {
+	h := newHarness(t, harnessOpts{})
+	echo := echoServer(t)
+	_, key := genKey(t)
+	c, _, err := h.dial(h.login, h.userCert(t, key, []string{h.project.ID}, time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	var held []net.Conn
+	defer func() {
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	}()
+	for i := 0; i < maxChannels; i++ {
+		conn, err := c.Dial("tcp", echo)
+		if err != nil {
+			t.Fatalf("channel %d: %v", i, err)
+		}
+		held = append(held, conn)
+	}
+	_, err = c.Dial("tcp", echo)
+	var oe *ssh.OpenChannelError
+	if !errors.As(err, &oe) || oe.Reason != ssh.ResourceShortage {
+		t.Fatalf("channel %d: err = %v, want a resource shortage", maxChannels+1, err)
+	}
+	_ = held[0].Close()
+	held = held[1:]
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := c.Dial("tcp", echo)
+		if err == nil {
+			held = append(held, conn)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a closed channel's slot never came back: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

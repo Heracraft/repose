@@ -24,7 +24,10 @@ https://hooks.repose.run/<project_id>/<route>/<token>[/rest][?query]
 - `route` is the name the user chose, `[a-z0-9][a-z0-9-]{0,31}`.
 - `token` is 22 characters of base64url, 128 random bits.
 - Anything after the token is appended to the target path, and the
-  query string passes as it came.
+  query string passes as it came. A `.` or `..` segment there, plain or
+  percent-encoded, or an encoded `/` or `\`, is a 404 that reaches no
+  machine: an app server that normalises paths would otherwise serve
+  `<target>/../../admin` (ENG-284, I-1826).
 
 One hostname, routed by path, on one certificate from TLS-ALPN-01 on the
 edge's own :443 (I-1112). A subdomain per project would need a wildcard,
@@ -129,7 +132,13 @@ in order, except:
   `.localhost` and IP addresses by default, so a dev server would refuse
   the public name. No provider signs `Host` except Twilio, which signs
   the whole URL and is covered below;
-- any `Repose-*` header the sender set, replaced by the edge's.
+- any `Repose-*` header the sender set, replaced by the edge's;
+- `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`,
+  `X-Forwarded-Port`, `Forwarded` and `X-Real-IP` the sender set: the
+  edge writes its own, so an app that reads the first value reads the
+  edge's (ENG-284);
+- `Expect`: the edge holds the whole body before it sends, and an app's
+  `100 Continue` would otherwise be read as its answer.
 
 Order *across different field names* is not kept: Go's server parses a
 request into a map, so the arrival order is gone before the handler
@@ -183,6 +192,10 @@ full public URL with HTML, files and no rate limit.
 | `creating`, `building`, `starting`, `stopping`, `restoring` | 503, `Retry-After: 30` |
 | `error`, host unreachable, no address | 503, `Retry-After: 300` |
 | destroyed, route removed, token rotated | 410 for 30 days, then 404 |
+
+Before any of these, a route table the edge has not refreshed for longer
+than an hour answers every delivery 503 with `Retry-After: 60`, so a
+route removed or rotated meanwhile does not stay live (ENG-284).
 
 The start is not held open: a start takes 12 to 14 s, longer than
 GitHub's 10 s timeout and far beyond Slack's 3 s, so a held request

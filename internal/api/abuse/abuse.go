@@ -1,8 +1,8 @@
 // Package abuse is the api's automatic response to a cryptocurrency miner
 // in a guest (DECISIONS I-239) and the abuse gauges the alert rules read.
 //
-// A guest whose process sample names a miner (internal/abuse.MinerName,
-// the name only) is stopped through the normal stop op with a snapshot, so
+// A guest whose process sample names a miner (internal/abuse, the shipped
+// list plus the operator's ABUSE_LIST; the name only) is stopped through the normal stop op with a snapshot, so
 // nothing is lost; the stop is recorded in abuse_events, the project's
 // last_error says why in plain words, the user gets an abuse_stopped
 // notification and the operator gets the MinerStopped alert. The user is
@@ -68,11 +68,14 @@ type Guard struct {
 	m      *metrics.M
 	log    *slog.Logger
 	Now    func() time.Time
+	// List is the miners a guest is stopped for: the shipped default
+	// plus the operator's ABUSE_LIST (DECISIONS I-1826).
+	List *miners.List
 }
 
 // New builds a guard.
 func New(pool *db.Pool, stop Stopper, events EventSink, m *metrics.M, log *slog.Logger) *Guard {
-	return &Guard{pool: pool, stop: stop, events: events, m: m, log: log, Now: time.Now}
+	return &Guard{pool: pool, stop: stop, events: events, m: m, log: log, Now: time.Now, List: miners.Default}
 }
 
 // StoppedMessage is the reason shown on `repose status` and the dashboard
@@ -96,7 +99,7 @@ func (g *Guard) OnSamples(ctx context.Context, hostID uuid.UUID, s *hostdv1.Samp
 		}
 		process := ""
 		for _, p := range gs.Procs {
-			if name, ok := miners.MinerName(p.Comm); ok {
+			if name, ok := g.List.MinerName(p.Comm); ok {
 				process = name
 				break
 			}

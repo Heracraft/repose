@@ -7,6 +7,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	miners "github.com/heracraft/repose/internal/abuse"
 	"github.com/heracraft/repose/internal/api/secrets"
 	"github.com/heracraft/repose/internal/api/webhooks"
 	"github.com/heracraft/repose/internal/billing"
@@ -71,6 +72,10 @@ type Config struct {
 	// WaitlistPercentSet says WAITLIST_PERCENT was in the environment; it
 	// is ignored since I-290 and logged once so the operator removes it.
 	WaitlistPercentSet bool
+	// AbuseList is ABUSE_LIST: the operator's miner and watch names, added
+	// to the shipped list (internal/abuse, DECISIONS I-1826). It lives in
+	// the deployment's environment, never in this repository.
+	AbuseList *miners.List
 	// Dev enables the in-memory Key Vault and self-issued certificates;
 	// it is refused unless REPOSE_DEV=1 and never in a container with a
 	// KEYVAULT_URL.
@@ -137,6 +142,11 @@ func FromEnv() (Config, error) {
 	}
 	c.SeatsTotal = seats
 	c.WaitlistPercentSet = os.Getenv("WAITLIST_PERCENT") != ""
+	al, err := miners.Parse(os.Getenv("ABUSE_LIST"))
+	if err != nil {
+		return c, fmt.Errorf("ABUSE_LIST: %w", err)
+	}
+	c.AbuseList = miners.Default.With(al)
 	if c.ReplicaID == "" {
 		h, err := os.Hostname()
 		if err != nil || h == "" {

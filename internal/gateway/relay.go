@@ -37,10 +37,12 @@ type session struct {
 
 	startedAt time.Time
 	relays    sync.WaitGroup
-	guest     ssh.Conn
-	toGuest   atomic.Int64
-	toClient  atomic.Int64
-	log       *slog.Logger
+	// open counts the channels relayed now, both ways (maxChannels).
+	open     atomic.Int64
+	guest    ssh.Conn
+	toGuest  atomic.Int64
+	toClient atomic.Int64
+	log      *slog.Logger
 
 	// cancel ends the relay; endReason says why, for the close log line.
 	cancel    context.CancelFunc
@@ -424,12 +426,40 @@ func (s *session) reject(nc ssh.NewChannel, reason ssh.RejectionReason, msg stri
 	}
 }
 
+// maxChannels is the most channels one connection relays at once, both
+// ways together. Each can hold a 2 MiB window on the edge while the far
+// side does not read, so without a cap one user's connection could hold
+// the edge's memory for every tenant (ENG-284). An interactive session,
+// its port forwards and a few scp runs use well under it.
+const maxChannels = 64
+
+// claim takes one of the connection's channel slots; release gives it back.
+func (s *session) claim() bool {
+	if s.open.Add(1) > maxChannels {
+		s.open.Add(-1)
+		return false
+	}
+	return true
+}
+
+func (s *session) release() { s.open.Add(-1) }
+
 // clientChannel relays a channel the client opened to the guest.
 func (s *session) clientChannel(ctx context.Context, nc ssh.NewChannel) {
 	if !clientChannelTypes[nc.ChannelType()] {
 		s.reject(nc, ssh.UnknownChannelType, "channel type not relayed by the gateway")
 		return
 	}
+	if !s.claim() {
+		s.reject(nc, ssh.ResourceShortage, fmt.Sprintf("at most %d channels at once on one connection", maxChannels))
+		return
+	}
+	relayed := false
+	defer func() {
+		if !relayed {
+			s.release()
+		}
+	}()
 	gch, greqs, err := s.guest.OpenChannel(nc.ChannelType(), nc.ExtraData())
 	if err != nil {
 		var oe *ssh.OpenChannelError
@@ -446,9 +476,11 @@ func (s *session) clientChannel(ctx context.Context, nc ssh.NewChannel) {
 		return
 	}
 	isSession := nc.ChannelType() == "session"
+	relayed = true
 	s.relays.Add(1)
 	go func() {
 		defer s.relays.Done()
+		defer s.release()
 		s.pipe(cch, creqs, gch, greqs, isSession)
 	}()
 }
@@ -460,6 +492,16 @@ func (s *session) guestChannel(ctx context.Context, nc ssh.NewChannel) {
 		s.reject(nc, ssh.Prohibited, "channel type not relayed by the gateway")
 		return
 	}
+	if !s.claim() {
+		s.reject(nc, ssh.ResourceShortage, fmt.Sprintf("at most %d channels at once on one connection", maxChannels))
+		return
+	}
+	relayed := false
+	defer func() {
+		if !relayed {
+			s.release()
+		}
+	}()
 	cch, creqs, err := s.conn.OpenChannel(nc.ChannelType(), nc.ExtraData())
 	if err != nil {
 		var oe *ssh.OpenChannelError
@@ -475,9 +517,11 @@ func (s *session) guestChannel(ctx context.Context, nc ssh.NewChannel) {
 		_ = cch.Close() // the guest withdrew; drop the client half
 		return
 	}
+	relayed = true
 	s.relays.Add(1)
 	go func() {
 		defer s.relays.Done()
+		defer s.release()
 		s.pipe(cch, creqs, gch, greqs, false)
 	}()
 }

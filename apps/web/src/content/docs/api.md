@@ -35,7 +35,7 @@ A token has a name, one or more scopes, a project or all of them, and an end: 30
 | `triggers` | make, change, fire and remove triggers and webhook routes                  |
 | `agents`   | message an agent and answer its questions                                  |
 
-A token bound to one project sees that project alone: `GET /projects` lists only it, and a call on another project, or on an account route other than `GET /me`, `GET /catalog` and `GET /projects`, is refused.
+A token bound to one project sees that project alone: `GET /projects` lists only it, and a call on another project, or on an account route other than `GET /me`, `GET /catalog` and `GET /projects`, is refused, as is restoring its snapshot as a new project.
 
 No token reaches your account, billing, SSH, the browser view, other tokens, or adding, removing and restarting a host of your own. Those take a login.
 

@@ -46,17 +46,21 @@ func (r *Relay) senderOf(pid int, all []sample.RelayAgent) (*sample.RelayAgent, 
 	}
 	sharedBy := "" // the agent whose shared process the walk passed
 	var found *sample.RelayAgent
+	// The walk goes on past the first agent to the top: a trigger run
+	// anywhere above the caller makes the trigger run the sender, so an
+	// agent or a daemon it starts cannot send for it (ENG-284).
 	for i := 0; i < walkDepth && pid > 1; i++ {
 		comm, ppid, start, ok := procStat(r.cfg.ProcRoot, pid)
 		if !ok || stopAt[comm] {
 			break
 		}
 		if j, ok := byProc[strconv.Itoa(pid)+":"+start]; ok {
-			a := all[j]
-			found = &a
-			break
-		}
-		if sharedBy == "" {
+			if a := all[j]; a.Trigger {
+				return &a, nil
+			} else if found == nil {
+				found = &a
+			}
+		} else if found == nil && sharedBy == "" {
 			if ag := agentOf(comm, exeName(r.cfg.ProcRoot, pid)); shared[ag] && servesMany(r.cfg.ProcRoot, pid, ag) {
 				sharedBy = ag
 			}

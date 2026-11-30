@@ -173,6 +173,12 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	abuse.TermsURL = strings.TrimSuffix(cfg.DashboardURL, "/") + "/terms"
 	a.engine = ops.New(a.pool, a.hostMgr, a.ca, a.sec, a.logs, a.events, a.m, log, ops.Config{BaseRef: cfg.BaseRef})
 	a.abuse = abuse.New(a.pool, a.engine, a.events, a.m, log)
+	if cfg.AbuseList != nil {
+		// The operator's names reach no log, only their counts (I-1826).
+		a.abuse.List, a.meterIn.Watched = cfg.AbuseList, cfg.AbuseList.Watched
+		n, p, w := cfg.AbuseList.Counts()
+		log.Info("abuse list", "event", "abuse_list", "names", n, "prefixes", p, "watch", w)
+	}
 	a.questions = questions.New(a.pool, a.events, a.hostMgr, log)
 	a.questions.Metrics = a.m
 	a.events.SetQuestions(a.questions)

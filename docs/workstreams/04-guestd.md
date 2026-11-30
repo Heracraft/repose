@@ -158,10 +158,10 @@ restarts and belongs to `dev`'s tmux server.
   `needs_input`, and `idle_prompt` is ignored since I-418; `Stop` sets `idle` then `completed`).
 - `docker_containers`: `docker ps -q | wc -l` via the socket, 2 s timeout.
 - `procs`: from `/proc/*/stat`, keyed by `comm`, summing `utime+stime`
-  deltas since the previous sample and RSS; capped at the top 50 by CPU
-  plus any process whose name is on a watch list (`xmrig`, `minerd`,
-  `kdevtmpfsi`, `kinsing`, etc., list in `internal/guestd/sample/watch.go`
-  and mirrored in `SECURITY.md`). `comm` only. `/proc/<pid>/cmdline` is
+  deltas since the previous sample and RSS; the top 50 by CPU, then any
+  process whose name is on the shipped miner list (`internal/abuse`,
+  mirrored in `SECURITY.md`), then the next by CPU up to 128, so the api
+  can match the operator's `ABUSE_LIST` (DECISIONS I-1826). `comm` only. `/proc/<pid>/cmdline` is
   never opened by guestd; this is enforced by a test that runs guestd under
   `strace -e openat` and asserts no `cmdline` open.
 

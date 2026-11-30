@@ -205,3 +205,32 @@ func TestEveryUserRouteHasATokenPolicy(t *testing.T) {
 		t.Fatalf("user routes without a token policy (tokens.go): %s", strings.Join(missing, ", "))
 	}
 }
+
+// lb-sec F5 (ENG-284, I-1318): a token bound to one project cannot make a
+// new project in the account by restoring its snapshot as one, as it
+// cannot through POST /projects or POST /projects/restore.
+func TestABoundTokenCannotRestoreIntoANewProject(t *testing.T) {
+	e := newEnv(t)
+	login := e.signIn(t, "sub-tokrestore", "tokrestore")
+	r := e.do(t, login, "POST", "/projects", map[string]any{"name": "pa", "class": "small"})
+	pa := r.body["id"].(string)
+	e.waitOp(t, r)
+	r = e.do(t, login, "POST", "/projects/"+pa+"/snapshots", nil)
+	if op := e.waitOp(t, r); op.State != "done" {
+		t.Fatalf("snapshot op: %+v", op.Error)
+	}
+	g := e.do(t, login, "GET", "/projects/"+pa+"/ops/"+r.body["op_id"].(string), nil)
+	sid := g.body["result"].(map[string]any)["snapshot_id"].(string)
+	r = e.do(t, login, "POST", "/me/tokens", map[string]any{"name": "pa-only", "scopes": []string{"projects"}, "project_id": pa})
+	if r.status != 201 {
+		t.Fatalf("bound create: %d %s", r.status, r.raw)
+	}
+	bound := r.body["token"].(string)
+	r = e.do(t, bound, "POST", "/projects/"+pa+"/snapshots/"+sid+"/restore", map[string]any{"as_new_project": "pa-copy", "start": false})
+	if r.status != 403 || r.body["error"].(map[string]any)["detail"].(map[string]any)["reason"] != "token_project" {
+		t.Fatalf("bound restore as new: %d %s", r.status, r.raw)
+	}
+	if r = e.do(t, login, "GET", "/projects", nil); len(r.list) != 1 {
+		t.Fatalf("the account holds %d projects, want 1", len(r.list))
+	}
+}

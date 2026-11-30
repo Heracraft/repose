@@ -155,6 +155,11 @@ func (s *Server) restoreSnapshot(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
+	// A token bound to one project makes no other: a copy is a new
+	// project, as POST /projects is (I-1318, ENG-284).
+	if t := tokenFrom(ctx); t != nil && t.ProjectID != nil && body.AsNewProject != nil {
+		return withDetail(errf("forbidden", "this token is for one project; a copy is a new project"), map[string]any{"reason": "token_project", "project_id": t.ProjectID.String()})
+	}
 	start := body.Start == nil || *body.Start
 	// Restoring in place needs the memory to start; as a new project it
 	// adds a volume holding about what the source holds (I-585).

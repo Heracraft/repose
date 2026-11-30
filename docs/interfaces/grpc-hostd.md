@@ -643,7 +643,12 @@ clamped to the api's clock.
 `GuestSample` (at most 32 `agents` and 128 `procs`, `comm` at most 16
 bytes without control characters, agent `state` one of `working`, `idle`,
 `needs_input`, `running`, `unknown`; a hostd before I-694 sends `running`
-as `unknown`). The api stores each guest's rows in a batch of
+as `unknown`). guestd orders `procs` as its top 50 by CPU, then the names
+on the shipped miner list below them, then the next by CPU up to 128; the
+api matches the miner list and the operator's `ABUSE_LIST` across all of
+them and stores the first 50 and the matched names (DECISIONS I-1826). A
+guestd before I-1826 sends the top 50 and the miner names only, which the
+api reads the same way. The api stores each guest's rows in a batch of
 its own; when a guest's rows are refused it stores the host-measured
 fields alone, and counts it in `repose_api_samples_failed_total{reason}`.
 

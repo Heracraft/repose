@@ -2,6 +2,7 @@ package meter_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/heracraft/repose/internal/abuse"
 	"github.com/heracraft/repose/internal/api/meter"
 	"github.com/heracraft/repose/internal/api/metrics"
 	"github.com/heracraft/repose/internal/api/store"
@@ -469,5 +471,42 @@ func TestAgentRowDerivesOnlyForAWindow(t *testing.T) {
 	}
 	if got := meter.AgentRow(map[string]string{"agent": "claude", "window": "", "agent_id": "a0000000000000001"}); got["agent_id"] != "a0000000000000001" || got["terminal"] != "" {
 		t.Fatalf("windowless = %v", got)
+	}
+}
+
+// guestd sends its top 50 by CPU, the watched names, then more by CPU for
+// the abuse check (DECISIONS I-1826). Only the top and the watched names,
+// the operator's included, are stored.
+func TestIngestStoresTheTopAndTheWatchedOnly(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := meter.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	op, err := abuse.Parse("watch:scanthing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ing.Watched = abuse.Default.With(op).Watched
+	now := time.Now().UTC().Truncate(time.Second)
+	ing.SetNow(func() time.Time { return now })
+	pid, gid := seed(t, pool, "large", now.Add(-time.Hour))
+	var procs []*hostdv1.ProcSample
+	for i := 0; i < 50; i++ {
+		procs = append(procs, &hostdv1.ProcSample{Comm: fmt.Sprintf("top%02d", i), CpuNsDelta: uint64(1000 - i)})
+	}
+	procs = append(procs, &hostdv1.ProcSample{Comm: "xmrig"})
+	for i := 0; i < 70; i++ {
+		procs = append(procs, &hostdv1.ProcSample{Comm: fmt.Sprintf("fill%02d", i)})
+	}
+	procs = append(procs, &hostdv1.ProcSample{Comm: "scanthing"})
+	ing.OnSamples(ctx, testHost, &hostdv1.Samples{Ts: now.Unix(), Guests: []*hostdv1.GuestSample{
+		{GuestId: gid.String(), State: "running", Class: "large", Signals: &hostdv1.GuestSignals{GuestdOk: true}, Procs: procs},
+	}})
+	var n, fill, watched int
+	if err := pool.QueryRow(ctx, `select count(*), count(*) filter (where comm like 'fill%'),
+		count(*) filter (where comm in ('xmrig', 'scanthing')) from proc_samples where project_id = $1`, pid).Scan(&n, &fill, &watched); err != nil {
+		t.Fatal(err)
+	}
+	if n != 52 || fill != 0 || watched != 2 {
+		t.Fatalf("stored %d rows, %d fill, %d watched; want 52, 0, 2", n, fill, watched)
 	}
 }

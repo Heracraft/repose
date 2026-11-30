@@ -482,30 +482,36 @@ Rules that hold regardless of convenience. Each names its failure.
 
 ## The abuse watch list
 
-`internal/guestd/sample/watch.go` holds process names that are always reported
-in a guest sample even when they fall below the top fifty by CPU, so a miner
-that throttles itself to stay off the top of the list still appears in the
-Grafana "Abuse" panel. It is a list of names worth seeing and accuses no one.
-It leaves what is collected unchanged and decides only which of the names
-already collected survive the trim.
+`internal/abuse` ships the best-known mining programs, each matched as a
+prefix in any case (lolMiner, xmrig-notls). A guest whose sample names one
+is stopped by the api (DECISIONS I-239), and guestd always reports these
+names even when they fall below the top fifty by CPU, so a miner that
+throttles itself to stay off the top of the list still appears in the
+Grafana "Abuse" panel. It is a list of names worth seeing and accuses no
+one. It leaves what is collected unchanged and decides only which of the
+names already collected survive the trim.
 
 ```
-xmrig  minerd  cpuminer  ccminer  cgminer  bfgminer  ethminer  nbminer
-phoenixminer  t-rex  lolminer  xmr-stak  kdevtmpfsi  kinsing  tsm  sysrv
-masscan  zmap  hashcat  john
+xmrig*  xmr-stak*  cpuminer*  minerd*  ccminer*  cgminer*  bfgminer*
+ethminer*  t-rex*  nbminer*  lolminer*  phoenixminer*
 ```
 
-Keep this list and `watch.go` in step; `TestWatchListIsNotEmpty` checks the
-file is populated, and a reviewer checks the two agree.
+Every other name is the operator's, in the api's `ABUSE_LIST` environment
+variable on the deployment (DECISIONS I-1826), never in this repository: a
+list in the source is a list an abuser renames around. Its syntax is the
+block above plus exact names (`name`) and names only kept in samples
+(`watch:name`), separated by spaces, commas or new lines. The api refuses
+to start on an entry that cannot be a process name, and logs only how many
+entries it read. The operator's names never reach a guest, whose root could
+read them: guestd sends its top fifty by CPU, the names above, then the
+next names by CPU up to hostd's cap of 128, and the api matches the
+operator's names across all of it and stores the top fifty and the watched.
+`TestWatchListMatchesSecurityDoc` checks this block against the code.
 
-Beside the list, every name `internal/abuse.MinerName` matches is watched
-too (DECISIONS I-239): the miners whose name gets a guest stopped by the
-api, matched in any case and with a fork's suffix (lolMiner,
-xmrig-notls, SRBMiner-MULTI). The matching reads the name only, as the
-sample always has. The same decisions block a guest's outbound tcp 25 and
-the mining-pool ports and rate-limit its new outbound flows at the host
-(I-238, I-240), counting each attempt per guest as a number, never an
-address.
+The matching reads the name only, as the sample always has. The same
+decisions block a guest's outbound tcp 25 and the mining-pool ports and
+rate-limit its new outbound flows at the host (I-238, I-240), counting each
+attempt per guest as a number, never an address.
 
 ## Verifying the boundaries
 

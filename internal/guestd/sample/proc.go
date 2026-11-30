@@ -14,8 +14,15 @@ import (
 )
 
 // TopProcs is how many process names are reported by CPU, before the watch
-// list is added (docs/workstreams/04-guestd.md).
+// list is added (docs/workstreams/04-guestd.md). The api stores these and
+// the watched names below them.
 const TopProcs = 50
+
+// SendProcs is the most names a sample carries, hostd's cap
+// (docs/interfaces/grpc-hostd.md). Below the top and the watched names, the
+// rest is filled by CPU, so the api can match the operator's names that a
+// guest never sees (DECISIONS I-1826).
+const SendProcs = 128
 
 // clockTicks is the kernel's USER_HZ. It is 100 on every Linux architecture
 // the guest runs on; /proc/<pid>/stat reports CPU in these units.
@@ -79,16 +86,30 @@ func (r *procReader) read(devUID int) ([]*hostdv1.ProcSample, uint32, error) {
 	return trim(out), sessions, nil
 }
 
-// trim keeps the top slice by CPU plus every watched name below it.
+// trim keeps the top slice by CPU, then every watched name below it, then
+// the next names by CPU, up to SendProcs. in is sorted by CPU, highest
+// first.
 func trim(in []*hostdv1.ProcSample) []*hostdv1.ProcSample {
-	if len(in) <= TopProcs {
+	if len(in) <= SendProcs {
 		return in
 	}
-	out := in[:TopProcs:TopProcs]
-	for _, p := range in[TopProcs:] {
-		if Watched(p.GetComm()) {
+	out := append(make([]*hostdv1.ProcSample, 0, SendProcs), in[:TopProcs]...)
+	rest := in[TopProcs:]
+	var others []*hostdv1.ProcSample
+	for _, p := range rest {
+		switch {
+		case len(out) == SendProcs:
+		case Watched(p.GetComm()):
 			out = append(out, p)
+		default:
+			others = append(others, p)
 		}
+	}
+	for _, p := range others {
+		if len(out) == SendProcs {
+			break
+		}
+		out = append(out, p)
 	}
 	return out
 }

@@ -127,6 +127,13 @@ func (c *Client) doWith(ctx context.Context, hc *http.Client, method, path strin
 	if hc == nil {
 		hc = c.http
 	}
+	// Errors name the path without its query and never repeat the URL:
+	// /route?login=<slug>.<handle> carries a user's handle, and these
+	// errors reach the log (docs/ops/OBSERVABILITY.md; ENG-284).
+	full := path
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -135,7 +142,7 @@ func (c *Client) doWith(ctx context.Context, hc *http.Client, method, path strin
 		}
 		rd = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+full, rd)
 	if err != nil {
 		return fmt.Errorf("api: %s: %w", path, err)
 	}
@@ -145,6 +152,10 @@ func (c *Client) doWith(ctx context.Context, hc *http.Client, method, path strin
 	req.Header.Set("Accept", "application/json")
 	resp, err := hc.Do(req)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return fmt.Errorf("api: %s %s: %w", method, path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()

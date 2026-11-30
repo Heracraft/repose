@@ -327,6 +327,45 @@ func TestHelloCountsOnlyForTheHostsOwnGuests(t *testing.T) {
 	}
 }
 
+// lb-sec F6 (ENG-284, I-1368): a host reports its own guests' addresses,
+// and only inside the range the api gave it. A hostile owned host
+// claiming another host's guest address would make the unique index
+// refuse that host's own guest and route hooks from it to the wrong
+// project.
+func TestAHostCannotClaimAnAddressOutsideItsRange(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	u := h.NewUser("addrsquat")
+	p := h.CreateRunning(u, "squat")
+	h.WaitIdle(p.ID)
+	before := h.Project(p.ID).GuestIP
+	if before == nil {
+		t.Fatal("the create recorded no address")
+	}
+	hostRow, err := store.GetHost(h.Ctx, h.Pool, h.HostID)
+	if err != nil || hostRow.GuestCIDR == nil {
+		t.Fatalf("host range: %v", err)
+	}
+	if !hostRow.GuestCIDR.Contains(*before) {
+		t.Fatalf("the fake gave %s outside its range %s", before, hostRow.GuestCIDR)
+	}
+	base := hostRow.GuestCIDR.Masked().Addr()
+	for _, ip := range []string{"10.200.0.9", base.String(), base.Next().String()} {
+		h.Engine.OnHello(h.Ctx, h.HostID, &hostdv1.Hello{Guests: []*hostdv1.GuestStatus{{GuestId: p.GuestID.String(), State: "running", Ip: ip}}})
+		if got := h.Project(p.ID).GuestIP; got == nil || *got != *before {
+			t.Fatalf("Hello with %s recorded %v", ip, got)
+		}
+	}
+	if n := h.Refused("foreign_guest"); n != 3 {
+		t.Fatalf("foreign_guest refusals %d, want 3", n)
+	}
+	// An address inside the range is still the host's word.
+	inside := base.Next().Next().Next().Next().Next()
+	h.Engine.OnHello(h.Ctx, h.HostID, &hostdv1.Hello{Guests: []*hostdv1.GuestStatus{{GuestId: p.GuestID.String(), State: "running", Ip: inside.String()}}})
+	if got := h.Project(p.ID).GuestIP; got == nil || *got != inside {
+		t.Fatalf("an address inside the range was not recorded: %v", got)
+	}
+}
+
 func TestHumanErrorVolumeUnavailable(t *testing.T) {
 	got, ok := ops.HumanErrorForTest(ops.KindStart, ops.PhaseStartGuest, "volume_unavailable", "volume_unavailable: lvs: Volume group \"vg-guests\" not found", false)
 	if !ok || strings.Contains(got, "vg-guests") || !strings.Contains(got, "disk is safe") {

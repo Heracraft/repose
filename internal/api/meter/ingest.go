@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/heracraft/repose/internal/abuse"
 	"github.com/heracraft/repose/internal/api/metrics"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/db"
@@ -27,6 +28,10 @@ type Ingest struct {
 	pool *db.Pool
 	m    *metrics.M
 	log  *slog.Logger
+
+	// Watched names are stored from below the top slice of a sample
+	// (DECISIONS I-1826); app sets it from the abuse list.
+	Watched func(comm string) bool
 
 	mu      sync.Mutex
 	guests  map[uuid.UUID]guestEntry
@@ -42,7 +47,7 @@ type guestEntry struct {
 
 // New builds an ingest.
 func New(pool *db.Pool, m *metrics.M, log *slog.Logger) *Ingest {
-	return &Ingest{pool: pool, m: m, log: log.With("component", "api"), guests: map[uuid.UUID]guestEntry{}, months: map[string]bool{}, nowFunc: time.Now}
+	return &Ingest{pool: pool, m: m, log: log.With("component", "api"), Watched: abuse.Default.Watched, guests: map[uuid.UUID]guestEntry{}, months: map[string]bool{}, nowFunc: time.Now}
 }
 
 // project resolves a sampled guest to its project, only when the project
@@ -93,9 +98,11 @@ func (i *Ingest) ensureMonth(ctx context.Context, ts time.Time) error {
 const (
 	maxAgents = 32
 	maxProcs  = 128
-	maxComm   = 16
-	maxAgent  = 32
-	maxWindow = 64
+	// storedProcs is guestd's top slice by CPU (sample.TopProcs).
+	storedProcs = 50
+	maxComm     = 16
+	maxAgent    = 32
+	maxWindow   = 64
 	// maxAgentID bounds agent_id and terminal (DECISIONS I-1676).
 	maxAgentID = 72
 	// maxPressureUs is an hour of CPU pressure in microseconds: more than
@@ -250,13 +257,16 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 			and exists (select 1 from hosts where id = $3 and owner_account_id is not null)`, pid, string(vj), hostID)
 	}
 	if guestFields {
+		// guestd sends its top storedProcs by CPU first, then the
+		// watched names, then more by CPU for the abuse check to read
+		// (DECISIONS I-1826); only the top and the watched are stored.
 		seen := map[string]bool{}
-		for _, p := range g.Procs {
-			if len(seen) == maxProcs {
+		for n, p := range g.Procs {
+			if n == maxProcs {
 				break
 			}
 			comm := store.CleanText(p.Comm, maxComm)
-			if comm == "" || seen[comm] {
+			if comm == "" || seen[comm] || (n >= storedProcs && !i.Watched(comm)) {
 				continue
 			}
 			seen[comm] = true

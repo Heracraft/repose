@@ -64,4 +64,5 @@ picking the batch after design 2.
   be read, and abusers rename their binaries around them.
 - **Trigger:** the public repository is announced (ENG-285).
 - **Plan:** ENG-284 item 1: load the lists from runtime operator config
-  on repose.run.
+  on repose.run. Built as DECISIONS I-1826: the source keeps the
+  best-known miners only, everything else is `ABUSE_LIST` on api-grpc.

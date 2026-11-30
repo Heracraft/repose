@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1215 entries.
+1217 entries.
 
 ## Scope
 
@@ -322,7 +322,7 @@ pointer, not a summary.
 - **I-237** The first ssh to a guest that was just started goes out the moment its op finishes, and it is the sync's probe — 2026-09-24; L5648
 - **I-241** Gaps the user docs found, closed in code rather than documented as broken — 2026-09-23; amended by I-475; L5693
 - **I-238** Guests cannot send mail straight to port 25; submission ports stay open, and blocked attempts are counted per guest — 2026-09-24; L5745
-- **I-239** A known cryptocurrency miner stops its guest automatically; three stops in 24 hours hold the project until an operator clears it; the pool ports are blocked; full CPU with nobody there for six hours is an alert — 2026-09-24; L5784
+- **I-239** A known cryptocurrency miner stops its guest automatically; three stops in 24 hours hold the project until an operator clears it; the pool ports are blocked; full CPU with nobody there for six hours is an alert — 2026-09-24; amended by I-1826; L5784
 - **I-240** New outbound flows are rate-limited per guest, far above what development does; flows over the limit are dropped and counted, open ones are never cut — 2026-09-24; L5865
 - **I-242** A feature without user docs is not done, and a test says so — 2026-09-24; L5908
 - **I-243** Every agent in the guest is told what the machine offers, from one source, without a word written into the user's files — 2026-09-24; amended by I-1758; L5946
@@ -956,7 +956,7 @@ pointer, not a summary.
 - **I-1063** Egress is what a guest sends the internet, counted by nft, not by its tap — 2026-11-10; amended by I-1120; L31161
 - **I-1065** A folder that is not a git repository is offered one — 2026-11-10; L31241
 - **I-1067** Each attach is its own tmux session, grouped with the project's — 2026-11-10; amended by I-1794; L31302
-- **I-1110** Webhooks: a project's named routes on one public hostname, routed by path, owned by the api — 2026-11-11; partly amended by I-1260; partly amended by I-1360; L31348
+- **I-1110** Webhooks: a project's named routes on one public hostname, routed by path, owned by the api — 2026-11-11; partly amended by I-1260; partly amended by I-1360; amended by I-1828; L31348
 - **I-1112** The edge's :443 serves the webhook hostname with an autocert certificate from TLS-ALPN-01, beside the preview stub — 2026-11-11; L31434
 - **I-1114** A delivery wakes a frozen machine, gets 503 from a stopped one, and 410 from a URL that is gone — 2026-11-11; L31498
 - **I-1116** A webhook route may answer a provider and may not serve a page, which is why it does not reopen the preview question — 2026-11-11; L31552
@@ -1247,3 +1247,5 @@ pointer, not a summary.
 - **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40252
 - **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40260
 - **I-1812** The dashboard's origin and its www twin carry credentials; every other origin stays `*`, and the fake api mirrors it (sw-browser, ENG-310, 2026-11-30) — L40273
+- **I-1826** The source ships only the best-known miners; every other abuse name is the operator's `ABUSE_LIST` on api-grpc, and never reaches a guest (lb-sec, ENG-284, 2026-11-30) — L40282
+- **I-1828** The pre-public adversarial pass: eleven fixes across the gateway, the api's host checks, token scope and the agent relay; govulncheck and CodeQL in CI; the reachable vulnerable modules bumped (lb-sec, ENG-284, 2026-11-30) — L40292

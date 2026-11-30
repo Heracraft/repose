@@ -325,15 +325,29 @@ func metricsHandler(reg *obsmetrics.Metrics) http.Handler {
 	return mux
 }
 
+// sideServer is the http.Server for the metrics, hook-ingest and public
+// :443 listeners. None of them holds a long stream (the view relay has
+// its own), so every connection has a deadline: without one, a guest on
+// :8443 or anyone on :443 could open connections and hold them idle, or
+// send a body slowly, for ever, each a descriptor and buffers in the
+// process that also carries every SSH session (ENG-284). The write
+// deadline is past the webhook's 30 s wait for the app.
+func sideServer(h http.Handler, cfg *tls.Config) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		TLSConfig:         cfg,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      90 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
 // serveHTTP serves h on ln (over TLS when certFile is set) until ctx ends.
 // Shutting down closes this process's descriptor only; after a handover
 // the new gateway's copy keeps the socket.
 func serveHTTP(ctx context.Context, log *slog.Logger, name string, ln net.Listener, h http.Handler, certFile, keyFile string) {
-	srv := &http.Server{
-		Handler:           h,
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := sideServer(h, &tls.Config{MinVersion: tls.VersionTLS12})
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -368,11 +382,7 @@ func handlerOrNil(h *webhook.Handler) http.Handler {
 // serveTLS serves h on ln under cfg until ctx ends. It is serveHTTP with
 // the certificate decided per handshake rather than read from a file.
 func serveTLS(ctx context.Context, log *slog.Logger, name string, ln net.Listener, h http.Handler, cfg *tls.Config) {
-	srv := &http.Server{
-		Handler:           h,
-		TLSConfig:         cfg,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := sideServer(h, cfg)
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
