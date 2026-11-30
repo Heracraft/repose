@@ -75,9 +75,50 @@
 	 */
 	let live = $derived((hosts ?? []).filter((h) => h.state !== 'retired' && h.state !== 'lost'));
 
+	/** Hosts seen still installing on this page, and the ones of them
+	 * that have joined since: each says once where new projects go
+	 * (I-1740), as `repose host add` ends. */
+	// Read and written only by load(), never by the markup, so a plain record.
+	const seenInstalling: Record<string, true> = {};
+	let cameOnline = $state<Record<string, boolean>>({});
+	/** A host here can still join: the page reads the list again until it
+	 * has, so the line comes when it does. */
+	let installing = $derived(live.some((h) => h.state === 'registering' && !expired(h)));
+
+	$effect(() => {
+		if (!installing) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let stopped = false;
+		const tick = async () => {
+			await load();
+			if (!stopped) timer = setTimeout(tick, 5_000);
+		};
+		timer = setTimeout(tick, 5_000);
+		return () => {
+			stopped = true;
+			if (timer) clearTimeout(timer);
+		};
+	});
+
+	/** What `repose host add` ends with (I-1740): with another host
+	 * beside it, a new project goes to the one with the most room
+	 * (I-1584), so the line says that instead (I-1742). */
+	function newProjectsLine(name: string): string {
+		return live.length > 1
+			? 'New projects run on whichever of your hosts has the most room.'
+			: `New projects run on ${name}.`;
+	}
+
 	async function load() {
 		try {
-			hosts = await listHosts();
+			const all = await listHosts();
+			const joined = all.filter((h) => h.state === 'ready' && seenInstalling[h.id]);
+			if (joined.length) {
+				cameOnline = { ...cameOnline, ...Object.fromEntries(joined.map((h) => [h.id, true])) };
+				for (const h of joined) delete seenInstalling[h.id];
+			}
+			for (const h of all) if (h.state === 'registering') seenInstalling[h.id] = true;
+			hosts = all;
 			loadError = undefined;
 		} catch (err) {
 			if (hosts === undefined) loadError = loadErrorText(err, 'Could not load your hosts.');
@@ -99,6 +140,12 @@
 			reset();
 		}
 	});
+
+	/** Ends a sentence with a period when it has no final punctuation. */
+	function withPeriod(text: string): string {
+		const t = text.trim();
+		return /[.!?]$/.test(t) ? t : `${t}.`;
+	}
 
 	function reset() {
 		name = '';
@@ -142,7 +189,11 @@
 				// — was behind the thing they were looking at. The api's
 				// sentences say what the plan includes, so they are the
 				// ones shown, beside the button that was pressed.
-				addError = errorText(err, 'Could not add the host.');
+				// The api's sentences end without a period (`Repose has no
+				// room for another host right now. Try again later`,
+				// ENG-215); the dialog ends them with one. Never
+				// capitalised here: some start with the host's name.
+				addError = withPeriod(errorText(err, 'Could not add the host.'));
 			}
 		} finally {
 			saving = false;
@@ -478,9 +529,9 @@
 								     a separator (review-dash 9, I-1654). -->
 								<span class="phone-meta">
 									<span class="pm-line"
-										><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(
-											h
-										)}{#if h.last_heartbeat_at}<span class="nw">&nbsp;· heard {heard(h)}</span
+										><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}
+										></span>{hostWord(h)}{#if h.last_heartbeat_at}<span class="nw"
+												>&nbsp;· heard {heard(h)}</span
 											>{/if}</span
 									>
 									{#if h.mem_bytes}<span class="pm-line">{size(h)}</span>{/if}
@@ -488,7 +539,9 @@
 								</span>
 							</td>
 							<td class="c-state"
-								><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(h)}</td
+								><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(
+									h
+								)}</td
 							>
 							<td class="c-size">{size(h)}</td>
 							<td class="c-machines">{machines(h)}</td>
@@ -522,6 +575,15 @@
 								<td colspan="6">
 									<p class="restarted" data-testid="host-expired">
 										{h.name} never finished installing. Remove it and add it again.
+									</p>
+								</td>
+							</tr>
+						{/if}
+						{#if cameOnline[h.id] && confirming !== h.id && restartFor !== h.id}
+							<tr class="confirm-row">
+								<td colspan="6">
+									<p class="restarted" role="status" data-testid="host-online">
+										{newProjectsLine(h.name)}
 									</p>
 								</td>
 							</tr>
@@ -686,6 +748,13 @@
 		<div class="hdlg-made">
 			<div class="hdlg-head"><h2 id="hdlg-title" class="hk-modal-title">{made.name}</h2></div>
 			<div class="hdlg-body">
+				{#if cameOnline[made.id]}
+					<!-- First, where it is seen at 390 px too: the step below is
+					     done once the host is online (cr-mac F8). -->
+					<p class="hdlg-online" role="status" data-testid="host-dialog-online">
+						{newProjectsLine(made.name)}
+					</p>
+				{/if}
 				{#if step}
 					<p class="hdlg-once">
 						Run this on the machine you are adding. It is not shown again, and it works once.
@@ -696,7 +765,7 @@
 						     the api composed it or this page did (review-dash-2 P2 2:
 						     the live api sends the command, and the line was gone). -->
 						<p class="hdlg-facts hdlg-first" data-testid="host-mac-cli">
-							The Mac needs the repose CLI and <code>repose login</code> first:
+							The Mac needs the repose CLI first:
 							<a class="hk-link" href={resolve('/docs/[slug]', { slug: 'cli' })}>Install</a>.
 						</p>
 					{/if}
@@ -893,6 +962,14 @@
 		font-size: 0.875rem;
 		color: var(--hk-text-2);
 		text-wrap: pretty;
+	}
+	.hdlg-online {
+		margin: 0 0 1rem;
+		padding: 0.5rem 0.75rem;
+		border: 1px solid var(--hk-hairline);
+		border-radius: 6px;
+		font-size: 0.875rem;
+		color: var(--hk-text);
 	}
 	/* A refusal the api sent, between the field and the buttons: the
 	   dialog is in the top layer and a toast is not, so this is the only

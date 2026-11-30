@@ -54,7 +54,7 @@ Codex CLI also starts without asking: `approval_policy = "never"` and `sandbox_m
 
 Antigravity CLI also starts without asking: the machine sets `"toolPermission": "always-proceed"` in `~/.gemini/antigravity-cli/settings.json` when that file has no `toolPermission`. Your own `ask` and `deny` rules there still apply, and a business or enterprise account keeps its own permission system. Set your own `toolPermission` to change it; yours is kept. A machine on the older NixOS base has no Antigravity CLI.
 
-opencode, Gemini CLI and pi keep their own permission prompts unless you configure them. An agent waiting on a permission prompt sends a "needs input" notification (Claude Code and opencode) or waits until you attach.
+opencode, Gemini CLI and pi keep their own permission prompts unless you configure them. An agent waiting on one shows as `needs input` (Claude Code and opencode) and sends no notification; answer it in its terminal or in **Messages**.
 
 ## Web search
 
@@ -94,7 +94,7 @@ If you installed version 2 yourself while the machine's `opencode` was version 1
 
 Gemini CLI and pi report through the machine's extension for them, `repose-machine-guide`; Antigravity CLI through the machine's plugin `repose`.
 
-A hookless agent's turn ends in `repose events` as `finished` with the summary `gemini went idle`, once its window has printed nothing for about 90 seconds. On a [herdr project](/docs/run-and-attach#herdr-instead-of-tmux) herdr reports the turn end and the state instead, and a permission prompt it reports sets `needs input` with no notification.
+A hookless agent's turn ends in `repose events` as `finished` with the summary `gemini went idle`, once its window has printed nothing for about 90 seconds. On a [herdr project](/docs/run-and-attach#herdr-instead-of-tmux) herdr reports the turn end and the state instead, and a permission prompt it reports sets `needs input`.
 
 A window with another name counts as an agent's while the agent is its foreground program, `claude` typed in the `shell` window for example; Gemini CLI counts only in a window named `gemini`, because it runs as `node`.
 
@@ -133,7 +133,7 @@ Any agent can message you or ask you a question from the machine with `repose-no
 
 `repose say "run the tests before you commit"` sends a message to the agent on a project. The machine types it into the agent's own terminal, so the agent reads it as your next prompt and answers in the session you attach to.
 
-On the dashboard, **Messages** on a project's Overview is the same conversation, on a laptop or a phone. It lists what you sent, with what became of each message, and what the agents said back: the end of each turn with the first 200 characters of the agent's last message, its [`repose-notify`](#let-it-ask-you) messages, its questions and its permission prompts. It shows the latest 3; **Earlier messages** adds ten more at a time. The terminal has the full text. Write the next message in the box under it and press Enter; Shift+Enter starts a new line. The box goes to the machine's agent; with more than one, pick it in **To**, which starts on the agent that spoke last.
+On the dashboard, **Messages** on a project's Overview is the same conversation, on a laptop or a phone. It lists what you sent, with what became of each message, and what the agents said back: the end of each turn with the first 200 characters of the agent's last message, its [`repose-notify`](#let-it-ask-you) messages, its questions and its permission prompts. It shows the latest 3, two lines of each; **Show all** opens a longer one, and **Earlier messages** adds ten more at a time. The terminal has the full text. Write the next message in the box under it and press Enter; Shift+Enter starts a new line. The box goes to the machine's agent; with more than one, pick it in **To**, which starts on the agent that spoke last.
 
 An agent at its prompt gets the message at once, and so does one that has not had a prompt yet, such as a Gemini CLI you just started. An agent in the middle of a turn gets it when the turn ends: the six agents don't all take input typed mid-turn, and a message half-swallowed is worse than one that lands five seconds later. One message waits per agent, so a second while one waits replaces it.
 

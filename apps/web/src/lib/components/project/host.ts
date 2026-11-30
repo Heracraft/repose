@@ -127,12 +127,23 @@ export function errorBannerText(p: Pick<Project, 'state' | 'last_error'>): strin
 }
 
 /**
- * The banner text for a `503 capacity` refusal on Start/Restart. Own-host
- * refusals (`detail.reason === 'no_own_host'`) carry the real cause (such as
- * "your host stalehost has not registered yet") and must not be replaced with
- * the generic fleet line.
+ * The sentence for a `503 capacity` whose reason is `no_runtime_host`: no
+ * host runs the kind of machine the account makes, so stopping machines
+ * frees nothing. The CLI's words (internal/cli/run.go noRuntimeHost,
+ * DECISIONS I-1538).
+ */
+export const NO_RUNTIME_HOST =
+	'No host can run the kind of machine your account makes (Ubuntu or NixOS), so stopping machines frees nothing for it.';
+
+/**
+ * The banner text for a `503 capacity` refusal on Create, Start or Restart.
+ * Own-host refusals (`detail.reason === 'no_own_host'`) carry the real cause
+ * (such as "your host stalehost has not registered yet") and must not be
+ * replaced with the generic fleet line; neither may `no_runtime_host`, where
+ * "no capacity" would send the user to stop machines for nothing.
  */
 export function capacityRefusalText(err: ApiError): string {
+	if (err.detail?.reason === 'no_runtime_host') return NO_RUNTIME_HOST;
 	if (err.detail?.reason === 'no_own_host' && err.message.trim()) {
 		return sentence(err.message);
 	}

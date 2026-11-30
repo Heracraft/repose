@@ -392,7 +392,7 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 		size, free, err := (&apfsvol.Volumes{Dir: vols}).PoolStats(context.Background())
 		return size, size - free, err
 	}
-	d.CgroupCPUPressure, d.CgroupCPUUsage, d.SetCgroupCPUMax = nil, nil, nil
+	d.CgroupCPUPressure, d.CgroupCPUUsage, d.SetCgroupCPUMax, d.CgroupCPUMax = nil, nil, nil, nil
 	d.GuestsSliceMemory, d.GuestMemory, d.SliceOOMKills, d.SetOOMScoreAdj = nil, nil, nil, nil
 	d.SystemStopping = nil
 	d.AfterHypervisorExit = nil

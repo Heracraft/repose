@@ -65,6 +65,55 @@ func TestHostAddOnLinuxX86(t *testing.T) {
 	}
 }
 
+// TestHostAddRefusalsArePlain: the two refusals of ENG-215 (I-1754) in
+// the I-1724 shape, what happened and then the one thing to do. A full
+// address pool is exit 8, as capacity is; one waiting host is named, with
+// the command that removes it.
+func TestHostAddRefusalsArePlain(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	e, _ := newRoundtripEnv(t, fake)
+	ctx := context.Background()
+	e.Out, e.ErrOut = &discardWriter{}, &discardWriter{}
+	onLinuxX86 = func() bool { return false }
+	t.Cleanup(func() { onLinuxX86 = func() bool { return runtime.GOOS == "linux" && runtime.GOARCH == "amd64" } })
+
+	fake.SetHostAddressesFull(true)
+	err := HostAddCmd(ctx, e, "mac-mini")
+	if want := "Repose has no room for another host right now.\nTry again later."; err == nil || err.Error() != want || exitCodeOf(err) != ExitCapacity {
+		t.Fatalf("full pool: %q exit %d, want %q exit %d", err, exitCodeOf(err), want, ExitCapacity)
+	}
+	fake.SetHostAddressesFull(false)
+
+	// An account that pays nothing, which reaches POST /hosts only with
+	// a host limit (billing enforcement off on the api).
+	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(5)
+	if err := HostAddCmd(ctx, e, "mac-mini"); err != nil {
+		t.Fatal(err)
+	}
+	err = HostAddCmd(ctx, e, "spare")
+	if want := "mac-mini has not joined yet.\nRemove it before you add another: repose host rm mac-mini"; err == nil || err.Error() != want || exitCodeOf(err) != ExitGeneric {
+		t.Fatalf("one waiting: %q exit %d, want %q", err, exitCodeOf(err), want)
+	}
+	// Three waiting with a limit of one: all three must go (cr-addr, P2).
+	fake.SetBilling(fakeapi.BillingActive)
+	for _, n := range []string{"spare", "third"} {
+		if err := HostAddCmd(ctx, e, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake.SetBilling(fakeapi.BillingNone)
+	err = HostAddCmd(ctx, e, "fourth")
+	if want := "mac-mini, spare and third have not joined yet.\nRemove them before you add another: repose host rm NAME"; err == nil || err.Error() != want {
+		t.Fatalf("three waiting: %q, want %q", err, want)
+	}
+	// What an api from before I-1754 sends, with no names: ten.
+	if got := waitingErr(nil, 10).Error(); got != "10 hosts have not joined yet.\nFinish installing one, or remove one before you add another: repose host rm NAME" {
+		t.Fatalf("an older api: %q", got)
+	}
+}
+
 // `repose host add|ls|rm` (DECISIONS I-1370): add prints the install
 // step alone on stdout and where it goes on stderr; ls is the one table
 // a Mac mini owner reads; rm asks once and refuses while machines are
@@ -122,7 +171,9 @@ func TestHostAddListRm(t *testing.T) {
 	// A plan that sells no host at all is 0; a figure below 0 puts the
 	// fake's default plan back, which sells any number (I-1390's knob).
 	fake.SetHostLimit(0)
-	if err := HostAddCmd(ctx, e, "spare"); err == nil || !strings.Contains(err.Error(), "Hardware of your own needs a plan") {
+	// The api's own sentence, the one the dashboard shows (cr-customer
+	// P3-2), with the billing page's address off a terminal.
+	if err := HostAddCmd(ctx, e, "spare"); err == nil || !strings.HasPrefix(err.Error(), "A host of your own needs a plan. Own hardware is $10 a month") || !strings.HasSuffix(err.Error(), "/billing.") {
 		t.Fatalf("no plan: %v", err)
 	}
 	fake.SetHostLimit(2)

@@ -473,8 +473,9 @@ entry and this list with it. Counts as of 2026-10-21.
       sign job; shown red first (`--mac <unpublished>` or `--cli
       <wrong tag>` exits 1 naming the asset). The agent runs it before
       opening a PR that ships `cli` (`docs/ops/RELEASE.md`), `release.yml` refuses to publish without it,
-      and `release-assets.yml` runs it every six hours against `main`
-      and against the released tag.
+      and `release-assets.yml` runs it on a schedule GitHub keeps about
+      every 12 hours against `main` and against the released tag
+      (I-1748: between releases, external monitors are the alarm).
 
 ## For every workstream, before it is called done
 

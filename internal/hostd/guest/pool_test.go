@@ -3,6 +3,7 @@ package guest
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	"github.com/heracraft/repose/internal/hostd/hostinfo"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 )
 
@@ -449,5 +451,16 @@ func TestCreateInterruptedByHostShutdownResends(t *testing.T) {
 	}
 	if r := m2.Execute(context.Background(), cmd(other)); r.Ok || r.Error.Code != CodeAlreadyExists {
 		t.Fatalf("a create over a stopped guest that has booted: %v", r)
+	}
+}
+
+// Hello carries what the host has at this hostd's start, so an api that
+// recorded the host at Register lists it with today's memory and CPUs and
+// knows a Mac by its OS (DECISIONS I-1746, ENG-244, ENG-173).
+func TestHelloCarriesTheHostsMemoryCPUsAndOS(t *testing.T) {
+	h := newHarness(t, func(c *Config) { c.TotalMemBytes, c.Cores = 18<<30, 6 })
+	hello := h.m.Hello()
+	if hello.MemBytes != 18<<30 || hello.Cores != 6 || hello.Vcpus != hostinfo.VCPUs() || hello.Os != runtime.GOOS {
+		t.Fatalf("hello mem %d cores %d vcpus %d os %q, want %d 6 %d %q", hello.MemBytes, hello.Cores, hello.Vcpus, hello.Os, uint64(18<<30), hostinfo.VCPUs(), runtime.GOOS)
 	}
 }

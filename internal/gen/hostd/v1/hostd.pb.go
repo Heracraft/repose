@@ -47,7 +47,12 @@ type HostInfo struct {
 	// until the host upgrades and sends it in Hello or Rotate. Never parsed
 	// from nixos_system, which is the /nix/store/... closure path
 	// (DECISIONS I-1448).
-	Arch          string `protobuf:"bytes,9,opt,name=arch,proto3" json:"arch,omitempty"`
+	Arch string `protobuf:"bytes,9,opt,name=arch,proto3" json:"arch,omitempty"`
+	// The operating system hostd runs on, Go's GOOS ("linux", "darwin"),
+	// so the api records an own host that is a Mac as provider "mac"
+	// whatever the caller said at POST /hosts (DECISIONS I-1746). Empty
+	// from an older hostd, which keeps the row's provider.
+	Os            string `protobuf:"bytes,10,opt,name=os,proto3" json:"os,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -141,6 +146,13 @@ func (x *HostInfo) GetCores() uint32 {
 func (x *HostInfo) GetArch() string {
 	if x != nil {
 		return x.Arch
+	}
+	return ""
+}
+
+func (x *HostInfo) GetOs() string {
+	if x != nil {
+		return x.Os
 	}
 	return ""
 }
@@ -822,7 +834,16 @@ type Hello struct {
 	// registered host populates hosts.arch on its first reconnect after
 	// upgrading hostd without re-registering (DECISIONS I-1448). Empty from
 	// a hostd older than this, which keeps whatever hosts.arch already holds.
-	Arch          string `protobuf:"bytes,10,opt,name=arch,proto3" json:"arch,omitempty"`
+	Arch string `protobuf:"bytes,10,opt,name=arch,proto3" json:"arch,omitempty"`
+	// HostInfo's os, mem_bytes, vcpus and cores as they are at this hostd's
+	// start, so a host whose memory or CPUs changed after it registered
+	// (an appliance given more memory, a resized VM) is listed with what it
+	// has now, not what it had at Register (DECISIONS I-1746, ENG-244).
+	// Empty and 0 from an older hostd, which keeps the recorded values.
+	Os            string `protobuf:"bytes,11,opt,name=os,proto3" json:"os,omitempty"`
+	MemBytes      uint64 `protobuf:"varint,12,opt,name=mem_bytes,json=memBytes,proto3" json:"mem_bytes,omitempty"`
+	Vcpus         uint32 `protobuf:"varint,13,opt,name=vcpus,proto3" json:"vcpus,omitempty"`
+	Cores         uint32 `protobuf:"varint,14,opt,name=cores,proto3" json:"cores,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -925,6 +946,34 @@ func (x *Hello) GetArch() string {
 		return x.Arch
 	}
 	return ""
+}
+
+func (x *Hello) GetOs() string {
+	if x != nil {
+		return x.Os
+	}
+	return ""
+}
+
+func (x *Hello) GetMemBytes() uint64 {
+	if x != nil {
+		return x.MemBytes
+	}
+	return 0
+}
+
+func (x *Hello) GetVcpus() uint32 {
+	if x != nil {
+		return x.Vcpus
+	}
+	return 0
+}
+
+func (x *Hello) GetCores() uint32 {
+	if x != nil {
+		return x.Cores
+	}
+	return 0
 }
 
 type Heartbeat struct {
@@ -7071,7 +7120,7 @@ var File_repose_hostd_v1_hostd_proto protoreflect.FileDescriptor
 
 const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\n" +
-	"\x1brepose/hostd/v1/hostd.proto\x12\x0frepose.hostd.v1\"\xf6\x01\n" +
+	"\x1brepose/hostd/v1/hostd.proto\x12\x0frepose.hostd.v1\"\x86\x02\n" +
 	"\bHostInfo\x12\x1a\n" +
 	"\bhostname\x18\x01 \x01(\tR\bhostname\x12\x10\n" +
 	"\x03sku\x18\x02 \x01(\tR\x03sku\x12\x1b\n" +
@@ -7083,7 +7132,9 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\n" +
 	"pool_bytes\x18\a \x01(\x04R\tpoolBytes\x12\x14\n" +
 	"\x05cores\x18\b \x01(\rR\x05cores\x12\x12\n" +
-	"\x04arch\x18\t \x01(\tR\x04arch\"\x85\x01\n" +
+	"\x04arch\x18\t \x01(\tR\x04arch\x12\x0e\n" +
+	"\x02os\x18\n" +
+	" \x01(\tR\x02os\"\x85\x01\n" +
 	"\rWireguardPeer\x12\x1a\n" +
 	"\bendpoint\x18\x01 \x01(\tR\bendpoint\x12\x1d\n" +
 	"\n" +
@@ -7134,7 +7185,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"resting_at\x18\b \x01(\x03R\trestingAt\x12!\n" +
 	"\fburst_denied\x18\t \x01(\bR\vburstDenied\x12!\n" +
 	"\fbase_version\x18\n" +
-	" \x01(\tR\vbaseVersion\"\xe2\x02\n" +
+	" \x01(\tR\vbaseVersion\"\xbb\x03\n" +
 	"\x05Hello\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x124\n" +
 	"\x06guests\x18\x02 \x03(\v2\x1c.repose.hostd.v1.GuestStatusR\x06guests\x12$\n" +
@@ -7149,7 +7200,11 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"hostBootAt\x12\x1a\n" +
 	"\bfeatures\x18\t \x03(\tR\bfeatures\x12\x12\n" +
 	"\x04arch\x18\n" +
-	" \x01(\tR\x04arch\"\xa3\x02\n" +
+	" \x01(\tR\x04arch\x12\x0e\n" +
+	"\x02os\x18\v \x01(\tR\x02os\x12\x1b\n" +
+	"\tmem_bytes\x18\f \x01(\x04R\bmemBytes\x12\x14\n" +
+	"\x05vcpus\x18\r \x01(\rR\x05vcpus\x12\x14\n" +
+	"\x05cores\x18\x0e \x01(\rR\x05cores\"\xa3\x02\n" +
 	"\tHeartbeat\x12$\n" +
 	"\x0efree_mem_bytes\x18\x01 \x01(\x04R\ffreeMemBytes\x12&\n" +
 	"\x0fpool_free_bytes\x18\x02 \x01(\x04R\rpoolFreeBytes\x12\x14\n" +

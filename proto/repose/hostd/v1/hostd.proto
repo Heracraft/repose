@@ -35,6 +35,11 @@ message HostInfo {
   // from nixos_system, which is the /nix/store/... closure path
   // (DECISIONS I-1448).
   string arch = 9;
+  // The operating system hostd runs on, Go's GOOS ("linux", "darwin"),
+  // so the api records an own host that is a Mac as provider "mac"
+  // whatever the caller said at POST /hosts (DECISIONS I-1746). Empty
+  // from an older hostd, which keeps the row's provider.
+  string os = 10;
 }
 
 message WireguardPeer {
@@ -162,6 +167,15 @@ message Hello {
   // upgrading hostd without re-registering (DECISIONS I-1448). Empty from
   // a hostd older than this, which keeps whatever hosts.arch already holds.
   string arch = 10;
+  // HostInfo's os, mem_bytes, vcpus and cores as they are at this hostd's
+  // start, so a host whose memory or CPUs changed after it registered
+  // (an appliance given more memory, a resized VM) is listed with what it
+  // has now, not what it had at Register (DECISIONS I-1746, ENG-244).
+  // Empty and 0 from an older hostd, which keeps the recorded values.
+  string os = 11;
+  uint64 mem_bytes = 12;
+  uint32 vcpus = 13;
+  uint32 cores = 14;
 }
 
 message Heartbeat {

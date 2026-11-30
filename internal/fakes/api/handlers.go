@@ -566,10 +566,9 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 			return invalid("placement must be own or hosted").withDetail(map[string]any{"reason": "placement"})
 		}
 		// A plan that sells no fleet memory cannot ask for a machine on
-		// repose's own hosts (I-1366); the fake's own-hardware account
-		// is one whose host limit a test set above zero and whose
-		// memory it set to none.
-		if *body.Placement == "hosted" && f.hostLimit != nil && *f.hostLimit > 0 {
+		// repose's own hosts (I-1366): the Own hardware plan, or an
+		// account whose host limit a test set above zero.
+		if *body.Placement == "hosted" && !f.hostedAllowed() {
 			return errf("payment_required", "Your plan runs machines on your own host. Choose a plan at %s/billing to run one on repose's servers.", FakeDashboard).
 				withDetail(map[string]any{"reason": "hosted_plan_required"})
 		}
@@ -597,6 +596,9 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 	// strands nothing.
 	pin, e := f.hostPin(u, body.Host, placement)
 	if e != nil {
+		return e
+	}
+	if e := f.refuseNoRuntimeHost(runtime); e != nil {
 		return e
 	}
 	ownHostID, waitFor, e := f.placeNew(u, body.Class, placement, pin)

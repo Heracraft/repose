@@ -54,6 +54,10 @@
     # (../../docs/workstreams/18-idle-pause.md section 7).
     pauseIdle = true;
 
+    # Burst cores as production runs them (I-1326), so a change to how
+    # guests share the CPU is proven here first (DECISIONS I-1798).
+    burst.enable = true;
+
     # The guest park is proven here before host-01 (DECISIONS I-652,
     # I-653), with staging's own vault (`make output ENV=staging`,
     # park_keyvault).

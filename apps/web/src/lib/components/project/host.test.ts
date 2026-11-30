@@ -3,6 +3,7 @@ import { ApiError } from '$lib/api/errors';
 import type { OwnedHost } from '$lib/api/types';
 import {
 	capacityRefusalText,
+	NO_RUNTIME_HOST,
 	destroyRefusalMessage,
 	errorBannerText,
 	hostCell,
@@ -148,6 +149,20 @@ describe('error and capacity copy', () => {
 			null
 		);
 		expect(capacityRefusalText(fleetErr)).toBe('No capacity right now.');
+	});
+
+	it('says why when no host runs the kind of machine (no_runtime_host, I-1538)', () => {
+		const err = new ApiError(
+			{
+				code: 'capacity',
+				message: 'no host with capacity',
+				detail: { reason: 'no_runtime_host', hosted_allowed: true }
+			},
+			503,
+			null
+		);
+		expect(capacityRefusalText(err)).toBe(NO_RUNTIME_HOST);
+		expect(capacityRefusalText(err)).not.toContain('No capacity');
 	});
 });
 

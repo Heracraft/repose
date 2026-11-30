@@ -335,3 +335,87 @@ test('Messages shows the latest 3 and Earlier messages adds the rest', async ({ 
 	await expect(items).toHaveCount(15);
 	await expect(convo(page).getByRole('button', { name: 'Earlier messages' })).toHaveCount(0);
 });
+
+// ENG-280: each text in Messages shows two lines; Show all opens a longer
+// one and Show less folds it again. A short one has no button.
+test('a long message shows two lines and Show all opens the rest', async ({ page }) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'say-two-lines',
+		remote_url: 'github.com/heracraft/say-two-lines'
+	});
+	const long = Array.from({ length: 12 }, (_, i) => `Line ${i + 1} of the report.`).join('\n');
+	await addEvents(p.id, 2, {
+		kinds: ['agent_message', 'agent_done'],
+		agents: ['claude'],
+		windows: ['claude'],
+		summaries: ['Short one.', long]
+	});
+	await page.goto(`/projects/${p.id}`);
+	const items = thread(page).locator(':scope > li');
+	await expect(items).toHaveCount(2);
+	const longItem = items.filter({ hasText: 'Line 1 of the report.' });
+	const shortItem = items.filter({ hasText: 'Short one.' });
+	await expect(shortItem.getByRole('button', { name: 'Show all' })).toHaveCount(0);
+	const text = longItem.getByTestId('thread-text');
+	const lineHeight = await text.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight));
+	const folded = await text.evaluate((el) => el.getBoundingClientRect().height);
+	expect(folded).toBeLessThanOrEqual(lineHeight * 2 + 1);
+	// No ellipsis after the second line's full stop (cr-customer P3-8):
+	// the clamp cuts whole lines and draws nothing of its own.
+	expect(await text.evaluate((el) => getComputedStyle(el).webkitLineClamp)).toBe('none');
+	const dir = process.env.REPOSE_SHOTS_DIR;
+	if (dir) {
+		await longItem.scrollIntoViewIfNeeded();
+		for (const width of [1440, 390]) {
+			for (const scheme of ['light', 'dark'] as const) {
+				await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+				await page.emulateMedia({ colorScheme: scheme });
+				await longItem.scrollIntoViewIfNeeded();
+				await page.screenshot({ path: `${dir}/messages-clamp-${width}-${scheme}.png` });
+			}
+		}
+		await page.setViewportSize({ width: 1280, height: 720 });
+		await page.emulateMedia({ colorScheme: null });
+	}
+	const more = longItem.getByRole('button', { name: 'Show all' });
+	await expect(more).toHaveAttribute('aria-expanded', 'false');
+	await more.click();
+	const opened = await text.evaluate((el) => el.getBoundingClientRect().height);
+	expect(opened).toBeGreaterThanOrEqual(lineHeight * 12 - 1);
+	const less = longItem.getByRole('button', { name: 'Show less' });
+	await expect(less).toHaveAttribute('aria-expanded', 'true');
+	await less.click();
+	await expect(longItem.getByRole('button', { name: 'Show all' })).toBeVisible();
+});
+
+// A message whose text grows in place (the api's 60 s dedupe folds a
+// repeat into the event already drawn) gets Show all on the next poll.
+test('a message that grows in place gets Show all', async ({ page }) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'say-grows',
+		remote_url: 'github.com/heracraft/say-grows'
+	});
+	await addEvents(p.id, 1, {
+		kinds: ['error'],
+		agents: ['claude'],
+		windows: ['claude'],
+		summaries: ['npm test exited 1.']
+	});
+	let grow = false;
+	const long = Array.from({ length: 10 }, (_, i) => `npm test exited 1, run ${i + 1}.`).join('\n');
+	await page.route(`**/v1/projects/${p.id}/events?*`, async (route) => {
+		const res = await route.fetch();
+		const body = await res.json();
+		if (grow) {
+			const list = Array.isArray(body) ? body : body.events;
+			for (const e of list) if (e.summary === 'npm test exited 1.') e.summary = long;
+		}
+		await route.fulfill({ response: res, json: body });
+	});
+	await page.goto(`/projects/${p.id}`);
+	const item = thread(page).locator(':scope > li');
+	await expect(item).toHaveCount(1);
+	await expect(item.getByRole('button', { name: 'Show all' })).toHaveCount(0);
+	grow = true;
+	await expect(item.getByRole('button', { name: 'Show all' })).toBeVisible({ timeout: 20_000 });
+});

@@ -250,4 +250,7 @@ func TestArchReportsCPUArchitectureNotStorePath(t *testing.T) {
 	if info.Arch != got {
 		t.Fatalf("Collect().Arch = %q, want %q", info.Arch, got)
 	}
+	if info.Os != runtime.GOOS || OS() != runtime.GOOS {
+		t.Fatalf("Collect().Os = %q, OS() = %q, want %q (I-1746)", info.Os, OS(), runtime.GOOS)
+	}
 }

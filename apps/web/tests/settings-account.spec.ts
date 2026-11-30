@@ -108,7 +108,7 @@ test('the hold saves on change and comes back after a reload', async ({ page }) 
 	await page.goto('/settings/notifications');
 	const hold = page.getByLabel('A report waits before it reaches your phone');
 	await expect(hold).toHaveValue('120');
-	await expect(page.getByText('A question or a stopped agent is never held.')).toBeVisible();
+	await expect(page.getByText('A question is never held.')).toBeVisible();
 
 	await hold.selectOption('0');
 	await expect(page.getByText('Reports are sent at once.')).toBeVisible();

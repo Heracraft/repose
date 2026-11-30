@@ -39,6 +39,57 @@ const maxFakeHosts = unlimitedHosts
 // have added that have not joined yet (ENG-211).
 const maxWaitingHosts = 10
 
+// maxWaitingHostsUnpaid is hostmgr.MaxWaitingHostsUnpaid: the same for
+// an account that pays nothing, no live plan or a plan with no price
+// (ENG-215, I-1754).
+const maxWaitingHostsUnpaid = 1
+
+// waitingAllowed is the api's waitingAllowed in the fake's terms: ten
+// for a billing-exempt account and a live plan with a price, one for
+// every other account. The api reads it from the subscription whatever
+// the gate enforces; an account with none reaches it only through a
+// host limit a test set (SetHostLimit), as one reaches the api's only
+// with billing enforcement off.
+func (f *Fake) waitingAllowed() int {
+	// "off" is the fake's exempt account (BillingOff), as hostsAllowed
+	// reads it.
+	if f.bill.mode == BillingExempt || f.bill.mode == BillingOff {
+		return maxWaitingHosts
+	}
+	if p := f.currentPlan(); p != nil && p.PriceCents > 0 {
+		return maxWaitingHosts
+	}
+	return maxWaitingHostsUnpaid
+}
+
+// waitingRefusal is the api's waitingRefusal, word for word: the
+// waiting_limit sentence, from the hosts waiting
+// (oldest first) and the account's limit: how many wait, and how many
+// must go before another may be added (ENG-215, I-1754). With a limit of
+// one, removing is the way out, because the install step is shown once,
+// at add; with ten, finishing one install is too.
+func waitingRefusal(names []string, limit int) string {
+	n := len(names)
+	drop := n - limit + 1
+	switch {
+	case n == 1:
+		return fmt.Sprintf("%s has not joined yet. Remove it before you add another", names[0])
+	case drop >= n:
+		return fmt.Sprintf("%s have not joined yet. Remove them before you add another", joinAnd(names))
+	case drop == 1:
+		return fmt.Sprintf("%d hosts have not joined yet. Finish installing one, or remove one, before you add another", n)
+	}
+	return fmt.Sprintf("%d hosts have not joined yet. Remove %d of them before you add another", n, drop)
+}
+
+// SetHostAddressesFull makes every host address in the deployment held,
+// so `POST /hosts` answers as the api does then (ENG-215, I-1754).
+func (f *Fake) SetHostAddressesFull(full bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hostAddressesFull = full
+}
+
 // ownHardwareRequired is billing.OwnHardwareRequiredMessage's sentence,
 // word for word, built from the fake's own plan table so that a change
 // to the real one is a deliberate change here too
@@ -455,7 +506,8 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 		return errf("payment_required", "%s", ownHardwareRequired()).
 			withDetail(map[string]any{"reason": "own_hardware_plan_required", "limit": 0})
 	}
-	have, waiting := 0, 0
+	have := 0
+	var waiting []string
 	var revive *ownedHostRec
 	for _, h := range f.ownedHosts {
 		gone := h.State == "retired" || h.State == "lost"
@@ -463,7 +515,7 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 			have++
 		}
 		if h.owner == u.ID && h.State == "registering" && h.JoinTokenExpiresAt != nil && h.JoinTokenExpiresAt.After(f.now()) {
-			waiting++
+			waiting = append(waiting, h.Name)
 		}
 		if h.owner == u.ID && name != "" && h.Name == name {
 			if !gone {
@@ -485,9 +537,15 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	// The api's per-account cap on hosts that have not joined (ENG-211),
 	// checked after the plan's as there.
-	if waiting >= maxWaitingHosts {
-		return errf("conflict", "%d hosts have not joined yet; install repose on one, or remove one, before you add another", waiting).
-			withDetail(map[string]any{"reason": "waiting_limit", "limit": maxWaitingHosts})
+	if limit := f.waitingAllowed(); len(waiting) >= limit {
+		return errf("conflict", "%s", waitingRefusal(waiting, limit)).
+			withDetail(map[string]any{"reason": "waiting_limit", "limit": limit, "hosts": waiting})
+	}
+	// Every address held: the api's answer once the plan and the waiting
+	// cap have passed, since it comes from the allocation after them.
+	if f.hostAddressesFull {
+		return errf("unavailable", "Repose has no room for another host right now. Try again later").
+			withDetail(map[string]any{"reason": "host_address_exhausted"})
 	}
 	if name == "" {
 		name = f.nextHostName(u.ID)
@@ -741,7 +799,7 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 	// A plan that sells a host sells no fleet memory (I-1364), so `hosted`
 	// is refused on it. De Morgan of !(set && above zero); the nil check
 	// still short-circuits the deref.
-	hostedAllowed := f.hostLimit == nil || *f.hostLimit <= 0
+	hostedAllowed := f.hostedAllowed()
 	if pin != nil {
 		// The pinned host alone, under the same memory term (I-1586,
 		// I-1630).
@@ -752,7 +810,7 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 			return "", pin, nil
 		}
 		return "", nil, errf("capacity", "your host %s %s", pin.Name, f.ownHostWhy(pin, class, false)).withDetail(map[string]any{
-			"reason": "no_own_host", "host": pin.Name, "host_state": pin.State, "hosted_allowed": hostedAllowed})
+			"reason": "no_own_host", "host": pin.Name, "host_state": pin.State, "host_count": 1, "hosted_allowed": hostedAllowed})
 	}
 	var own []*ownedHostRec
 	best, bestFree := "", int64(-1)
@@ -772,6 +830,13 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 		return best, nil, nil
 	}
 	if len(own) == 0 {
+		// A plan that sells no memory on repose's servers (Own hardware)
+		// has nowhere to put the machine until a host joins: the api's
+		// ownHostRefusalDetail with no live host (ops/phases.go).
+		if plan := f.currentPlan(); plan != nil && !hostedPlan(plan) {
+			return "", nil, errf("capacity", "you have no host of your own yet. `repose host add` adds one").withDetail(map[string]any{
+				"reason": "no_own_host", "hosted_allowed": false})
+		}
 		return "", nil, nil
 	}
 	for _, h := range own {
@@ -794,7 +859,27 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 		}
 	}
 	return "", nil, errf("capacity", "%s", msg).withDetail(map[string]any{
-		"reason": "no_own_host", "host": own[0].Name, "host_state": own[0].State, "hosted_allowed": hostedAllowed})
+		"reason": "no_own_host", "host": own[0].Name, "host_state": own[0].State, "host_count": len(own), "hosted_allowed": hostedAllowed})
+}
+
+// hostedAllowed is the api's FleetAllowed (billing SellsFleetMemory):
+// false on the Own hardware plan, which sells no memory on repose's
+// servers (I-1364), whether a test chose it with SetPlan("own") or
+// with a host limit above zero; true on the hosted plans, with no plan
+// and with billing off, as the api answers an exempt account.
+func (f *Fake) hostedAllowed() bool {
+	if f.hostLimit != nil && *f.hostLimit > 0 {
+		return false
+	}
+	switch f.bill.mode {
+	case BillingOff, BillingExempt, BillingNone:
+		// Billing off, an exempt account, no live plan: the api allows.
+		return true
+	}
+	if p := planByID(f.bill.plan); p != nil && !hostedPlan(p) {
+		return false
+	}
+	return true
 }
 
 // hostPin is the api's createHostPin (I-1584): POST /projects' `host`,
@@ -853,7 +938,31 @@ func (f *Fake) ownHostWhy(h *ownedHostRec, class string, short bool) string {
 	if short {
 		return "is full"
 	}
+	if f.guestsOn(h) == 0 {
+		// The api's ownMemoryNoMachinesWhy: no machine to stop there.
+		free, need := f.room(h, class)
+		if h.oldHostd {
+			return "has " + gbText(free) + " free and " + aClass(class) + " machine needs " + gbText(need) + ". Choose a smaller size, or free memory on it"
+		}
+		return "has " + gbText(free) + " free and a machine needs " + gbText(need) + ". Free memory on it"
+	}
 	return "is full. Stop a machine there"
+}
+
+// guestsOn is the api's host_reservations.guests for h: the machines on
+// it in a state that holds a place there.
+func (f *Fake) guestsOn(h *ownedHostRec) int {
+	n := 0
+	for _, p := range f.projects {
+		if p.destroyed || p.HostID != h.ID {
+			continue
+		}
+		switch p.State {
+		case "creating", "building", "starting", "running", "stopping", "restoring":
+			n++
+		}
+	}
+	return n
 }
 
 // ownedStartFreeBytes is scheduler.OwnedStartFreeBytes, the free memory

@@ -12,6 +12,7 @@ import {
 	ownedHost,
 	pruneProjects,
 	refuseNextCreate,
+	setNoRuntimeHost,
 	removeOwnedHosts,
 	resetBilling,
 	setBilling,
@@ -497,7 +498,15 @@ test('Runs on lets a customer whose host is waiting make the machine on repose i
 		await form(page).getByLabel('Name').fill(name);
 		await form(page).getByRole('button', { name: 'Create' }).click();
 		// The Mac is still installing: the project is made and waits for
-		// it (I-1700), and its page says so in the CLI's words.
+		// it (I-1700); the plan runs machines on repose's servers, so the
+		// form offers them instead of the wait (I-1740).
+		const offer = form(page).getByTestId('nm-waiting');
+		await expect(offer).toContainText(
+			/Waiting for your (Mac \(mac-mini\)|host mac-mini) to finish installing\./
+		);
+		await shots(page, 'new-project-waiting-offer');
+		await offer.getByRole('button', { name: 'Wait for it' }).click();
+		// Its page says so in the CLI's words.
 		await page.waitForURL(/\/projects\/[^/]+$/);
 		const waiting = await fromApi(name);
 		expect(waiting).toBeTruthy();
@@ -520,6 +529,73 @@ test('Runs on lets a customer whose host is waiting make the machine on repose i
 		// A throw here would hide the failure that sent us here.
 		while (litter.length) await destroyProject(api, litter.pop()!).catch(() => {});
 		await removeOwnedHosts(api).catch(() => {});
+	}
+});
+
+// DECISIONS I-1740: a create the account's own host cannot take offers
+// repose's servers. Still installing: the wait line, with Make it on
+// repose's servers, which takes the waiting machine back and makes it
+// there. Offline: the api's sentence, with the same button. On the Own
+// hardware plan the offline sentence carries its one action and no offer.
+test("a create your host cannot take offers repose's servers", async ({ page }) => {
+	const api = apiURLFromEnv();
+	await removeOwnedHosts(api);
+	await ownedHost({ limit: -1 });
+	const hostId = await ownedHost({ name: 'mac-mini' });
+	await ownedHost({ state_host: 'mac-mini', state: 'registering' });
+	try {
+		const name = unique('offer');
+		await openForm(page);
+		await form(page).getByLabel('Name').fill(name);
+		await form(page).getByRole('button', { name: 'Create' }).click();
+		const offer = form(page).getByTestId('nm-waiting');
+		await offer.getByRole('button', { name: "Make it on repose's servers" }).click();
+		await page.waitForURL(/\/projects\/[^/]+$/, { timeout: 20_000 });
+		const made = await fromApi(name);
+		expect(made).toBeTruthy();
+		litter.push(made!.id);
+		expect(made!.placement).toBe('hosted');
+		expect(made!.host_name ?? '').toBe('');
+
+		// Offline: the sentence, and the same offer.
+		await ownedHost({ state_host: 'mac-mini', state: 'ready' });
+		await ownedHost({ id: hostId, quiet_minutes: 14 });
+		const second = unique('offer-off');
+		await openForm(page);
+		await form(page).getByLabel('Name').fill(second);
+		await form(page).getByRole('button', { name: 'Create' }).click();
+		const error = form(page).getByTestId('new-machine-error');
+		// The api's sentence as a sentence (I-1742), and no action: the
+		// offer is the way out.
+		await expect(error).toHaveText(/^Your (Mac|host) mac-mini has not answered for 14m\.\s*$/);
+		await shots(page, 'new-project-offline-offer');
+		await form(page)
+			.getByTestId('nm-offer-hosted')
+			.getByRole('button', { name: "Make it on repose's servers" })
+			.click();
+		await page.waitForURL(/\/projects\/[^/]+$/);
+		const there = await fromApi(second);
+		expect(there).toBeTruthy();
+		litter.push(there!.id);
+		expect(there!.placement).toBe('hosted');
+
+		// The Own hardware plan (the fake's SetPlan("own"), as the api's
+		// FleetAllowed reads the plan): the state and its one action, and
+		// no button the api would refuse.
+		await setBilling({ mode: 'active', plan: 'own' });
+		await openForm(page);
+		await form(page).getByLabel('Name').fill(unique('offer-own'));
+		await form(page).getByRole('button', { name: 'Create' }).click();
+		await expect(error).toHaveText(
+			/^Your (Mac|host) mac-mini has not answered for 14m\. Switch it on, or wake it from sleep\.\s*$/
+		);
+		await expect(form(page).getByTestId('nm-offer-hosted')).toHaveCount(0);
+		await shots(page, 'new-project-offline-own');
+	} finally {
+		while (litter.length) await destroyProject(api, litter.pop()!).catch(() => {});
+		await removeOwnedHosts(api).catch(() => {});
+		await ownedHost({ limit: -1 }).catch(() => {});
+		await resetBilling().catch(() => {});
 	}
 });
 
@@ -609,9 +685,7 @@ test('a full host of your own names itself and the memory it has', async ({ page
 		await openForm(page);
 		await form(page).getByLabel('Name').fill(name);
 		// The form says so before Create, and Create waits (I-1654, I-1658).
-		await expect(form(page).getByTestId('nm-host-full')).toContainText(
-			'mac-full is full.'
-		);
+		await expect(form(page).getByTestId('nm-host-full')).toContainText('mac-full is full.');
 		await form(page).getByRole('button', { name: 'Create' }).click({ force: true });
 		expect(await fromApi(name)).toBeUndefined();
 	} finally {
@@ -671,8 +745,7 @@ test('a machine on your own host shows what it uses, not a size', async ({ page 
 // the form opens says the machine was not created and why, in the api's
 // sentence, the list has no row for it, and the name works again.
 test('a create the host refuses says why and leaves no row', async ({ page }) => {
-	const why =
-		'its host is running as many machines as it can. Stop a machine there';
+	const why = 'its host is running as many machines as it can. Stop a machine there';
 	await openForm(page);
 	const name = unique('refused');
 	await form(page).getByLabel('Name').fill(name);
@@ -695,6 +768,124 @@ test('a create the host refuses says why and leaves no row', async ({ page }) =>
 	const made = await fromApi(name);
 	expect(made).toBeTruthy();
 	litter.push(made!.id);
+});
+
+// No host runs the kind of machine the account makes (no_runtime_host,
+// I-1464): the form says so in the CLI's words (I-1538), never "no
+// capacity", which would send the user to stop machines for nothing, and
+// nothing is created.
+test('a create no host can run says why', async ({ page }) => {
+	const name = unique('noruntime');
+	await setNoRuntimeHost('nix');
+	try {
+		await openForm(page);
+		await form(page).getByLabel('Name').fill(name);
+		await form(page).getByLabel('Name').press('Enter');
+		// No host of the account's own: repose's servers refused it, so
+		// they are not offered, and telling us is what is left (P2-3).
+		const error = page.getByTestId('new-machine-error');
+		await expect(error).toHaveText(
+			/^No host can run the kind of machine your account makes \(Ubuntu or NixOS\), so stopping machines frees nothing for it\.\s*Tell us on the feedback board$/
+		);
+		await expect(
+			error.getByRole('link', { name: 'Tell us on the feedback board' })
+		).toHaveAttribute('href', 'https://repose.fider.io');
+		await expect(form(page).getByTestId('nm-offer-hosted')).toHaveCount(0);
+		await shots(page, 'create-no-runtime-host');
+		expect(await fromApi(name)).toBeFalsy();
+	} finally {
+		await setNoRuntimeHost('');
+	}
+});
+
+// The same refusal from a host of the account's own, on a plan that runs
+// machines on repose's servers: the one offer every refusal has
+// (cr-customer P3-1), with no feedback link.
+test("a create your host cannot run offers repose's servers", async ({ page }) => {
+	const api = apiURLFromEnv();
+	await removeOwnedHosts(api);
+	await ownedHost({ limit: -1 });
+	await ownedHost({ name: 'mac-mini' });
+	await setNoRuntimeHost('nix');
+	try {
+		await openForm(page);
+		await form(page).getByLabel('Name').fill(unique('noruntime-own'));
+		await form(page).getByRole('button', { name: 'Create' }).click();
+		await expect(page.getByTestId('new-machine-error')).toHaveText(
+			'No host can run the kind of machine your account makes (Ubuntu or NixOS), so stopping machines frees nothing for it.'
+		);
+		await expect(
+			form(page)
+				.getByTestId('nm-offer-hosted')
+				.getByRole('button', { name: "Make it on repose's servers" })
+		).toBeVisible();
+		await shots(page, 'create-no-runtime-host-own');
+	} finally {
+		await setNoRuntimeHost('');
+		await removeOwnedHosts(api).catch(() => {});
+	}
+});
+
+// The Own hardware plan runs machines on hosts of the account's own and
+// nowhere else, so New project never offers repose's servers there, as
+// the CLI never asks (cr-customer P2-1): no host yet says so with the
+// one way to add one and asks no size (P3-3); a full host with no machine
+// on it says what it has and what a machine needs (P3-4), with no button
+// the api would refuse; Runs on never lists repose's servers.
+test("on the Own hardware plan New project never offers repose's servers", async ({ page }) => {
+	const api = apiURLFromEnv();
+	await removeOwnedHosts(api);
+	await ownedHost({ limit: -1 });
+	await setBilling({ mode: 'active', plan: 'own' });
+	try {
+		// No host.
+		await openForm(page);
+		const none = form(page).getByTestId('nm-no-host');
+		await expect(none).toHaveText(
+			/^\s*You have no host of your own yet\.\s*Add a Linux box or Mac mini\s*$/
+		);
+		await expect(none.getByRole('link', { name: 'Add a Linux box or Mac mini' })).toHaveAttribute(
+			'href',
+			'/settings/hosts'
+		);
+		await expect(form(page).getByRole('button', { name: 'Create' })).toHaveAttribute(
+			'aria-disabled',
+			'true'
+		);
+		await expect(form(page).getByTestId('nm-summary')).not.toContainText('large');
+		await options(page);
+		await expect(form(page).getByLabel('Size')).toHaveCount(0);
+		await expect(form(page)).not.toContainText('`');
+		await shots(page, 'new-project-own-no-host');
+
+		// One host, full, with no machine on it.
+		await ownedHost({ name: 'mac-mini' });
+		await ownedHost({ state_host: 'mac-mini', free_bytes: 500_000_000 });
+		await openForm(page);
+		const full = form(page).getByTestId('nm-host-full');
+		await expect(full).toHaveText(
+			/^\s*mac-mini has 477 MB free and a machine needs 1 GB\. Free memory on it\.\s*$/
+		);
+		await expect(
+			form(page).getByRole('button', { name: "Make it on repose's servers" })
+		).toHaveCount(0);
+		await options(page);
+		await expect(form(page).getByLabel('Runs on')).toHaveCount(0);
+		await shots(page, 'new-project-own-full');
+
+		// Two hosts: Runs on lists them, and not repose's servers.
+		await ownedHost({ name: 'box-b' });
+		await openForm(page);
+		await options(page);
+		await expect(form(page).getByLabel('Runs on').locator('option')).toHaveText([
+			'Any of your hosts',
+			'mac-mini',
+			'box-b'
+		]);
+	} finally {
+		await removeOwnedHosts(api).catch(() => {});
+		await resetBilling().catch(() => {});
+	}
 });
 
 // A Mac runs three machines at once on eight cores (I-1640): with three
@@ -726,10 +917,15 @@ test('New project on a full Mac says so before Create, with both ways out', asyn
 		await create.click({ force: true });
 		await expect(page).toHaveURL(/\/projects(\?.*)?$/);
 		await shots(page, 'new-project-host-full');
-		await full.getByRole('button', { name: "Use repose's servers" }).click();
-		await expect(form(page).getByLabel('Runs on')).toHaveValue('hosted');
-		await expect(full).toHaveCount(0);
-		await expect(create).not.toHaveAttribute('aria-disabled', 'true');
+		// The one button every offer has (cr-customer P3-1): it makes the
+		// machine on repose's servers, as it does after a refusal.
+		const name = await form(page).getByLabel('Name').inputValue();
+		await full.getByRole('button', { name: "Make it on repose's servers" }).click();
+		await page.waitForURL(/\/projects\/[^/]+$/);
+		const there = await fromApi(name);
+		expect(there).toBeTruthy();
+		made.push(there!.id);
+		expect(there!.placement).toBe('hosted');
 	} finally {
 		for (const id of made) await destroyProject(api, id);
 		await removeOwnedHosts(api).catch(() => {});

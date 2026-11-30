@@ -1264,6 +1264,27 @@ t_pr_record_title_rule() {
   "$rec" check --title "the body is fine" "$root/b2.md" || { note "a good title and body failed"; return 1; }
 }
 
+# PR 275 (2026-11-30) went up with its own Why, In depth and For agents
+# and then a second, empty copy of each: render appended the whole
+# template to a body that lacked only the Record, and check read the
+# first copy and passed. Upstream fixed it on 2026-11-27 (agent-release-
+# queue e0f450d) and this copy missed it; this test keeps the two equal.
+t_pr_record_render_adds_only_missing_parts() {
+  local rec=$repo/ops/dev/pr-record o rc=0
+  printf 'What changes.\n\n**Why.** Because.\n\n<details>\n<summary>In depth</summary>\n\nMore.\n\n</details>\n\n<details>\n<summary>For agents</summary>\n\nFiles.\n\n</details>\n' > "$root/nr.md"
+  "$rec" render --branch b --commit abc < "$root/nr.md" > "$root/nr2.md"
+  for p in "**Why.**" "<summary>In depth</summary>" "<summary>For agents</summary>" "<summary>Record</summary>"; do
+    assert_eq "render leaves one $p" "$(grep -cF "$p" "$root/nr2.md")" "1" || { note "$(cat "$root/nr2.md")"; return 1; }
+  done
+  "$rec" check "$root/nr2.md" || { note "the rendered body failed check"; return 1; }
+  cat "$root/nr2.md" "$root/nr2.md" > "$root/dup.md"
+  o=$("$rec" check "$root/dup.md" 2>&1) || rc=$?
+  assert_eq "check refuses a doubled body" "$rc" "1" || return 1
+  assert_has "and names the part" "$o" "more than one <details><summary>In depth</summary> part" || return 1
+  printf 'One line.\n' | "$rec" render --branch b --commit abc > "$root/bare.md"
+  assert_eq "a bare body still gets every part" "$(grep -c '<summary>' "$root/bare.md")" "3" || return 1
+}
+
 # The rule a refusal quotes is docs/PR.md's, word for word.
 t_pr_record_title_rule_is_docs_pr_md() {
   local rule

@@ -252,62 +252,61 @@ func TestTheUsersOwnHoldIsTheWindow(t *testing.T) {
 	}
 }
 
-// TestNeedsInputIsNeverHeld (I-1276): an agent stopped at a permission
-// prompt is not a report that can wait, so it goes out at once with the
-// owner typing.
-func TestNeedsInputIsNeverHeld(t *testing.T) {
+// TestAPermissionPromptNotifiesNobody (I-1744, superseding I-1276 and
+// I-1278 for it): a `needs_input` is stored, and no channel hears of it.
+// Probe: with "needs_input" back in events' notifyKinds, the outbox holds
+// a row for it and the pass sends it.
+func TestAPermissionPromptNotifiesNobody(t *testing.T) {
 	h := newHoldEnv(t)
 	start := h.now
-	h.typed(start, start)
 	prompt := h.insert("needs_input", "main")
-	h.pass(start.Add(time.Second))
-	if len(h.sent.sent) != 1 || h.sent.sent[0].Kind != "needs_input" {
-		t.Fatalf("sent %v, want the prompt at once", h.sent.sent)
+	var rows int
+	if err := h.pool.QueryRow(h.ctx, "select count(*) from events_outbox where event_id = $1", prompt).Scan(&rows); err != nil {
+		t.Fatal(err)
 	}
-	if got := h.delivered(prompt); got == notify.DeliveredHeld || got == "" {
-		t.Fatalf("delivered %q, want a send time", got)
+	if rows != 0 {
+		t.Fatalf("%d outbox rows for a permission prompt, want none", rows)
+	}
+	h.pass(start.Add(time.Second))
+	if len(h.sent.sent) != 0 {
+		t.Fatalf("sent %v, want nothing", h.sent.sent)
+	}
+	if got := h.delivered(prompt); got != "" {
+		t.Fatalf("delivered %q, want nothing recorded: no notification was due", got)
 	}
 }
 
-// TestALaterPromptDoesNotResolveAnEarlierOne (I-1278): only the end of
-// the turn means a `needs_input` is over. On 30 days of prod, 7 of 20
-// dropped prompts were killed by a later `needs_input` and one by an
-// `agent_question`, which left an agent still waiting and the owner
-// told nothing.
-func TestALaterPromptDoesNotResolveAnEarlierOne(t *testing.T) {
+// TestAPromptQueuedBeforeI1744IsDropped: a row an older api queued for a
+// permission prompt is removed on its first pick, never sent, and leaves
+// no delivery line on the event ("it was over by then" would not be
+// true), clearing a retry's "error: <why>" from before the upgrade.
+// Probe: without pass's needs_input case, the pass sends it.
+func TestAPromptQueuedBeforeI1744IsDropped(t *testing.T) {
 	h := newHoldEnv(t)
 	start := h.now
-	// A prompt is never held (I-1276), so each row here is parked past
-	// the later events instead, which is the race the drop is about: a
-	// row still queued when the next event of its window lands.
-	park := func(id uuid.UUID, at time.Time) {
-		if _, err := h.pool.Exec(h.ctx, "update events_outbox set next_at = $2 where event_id = $1", id, at); err != nil {
-			t.Fatal(err)
-		}
+	prompt := h.insert("needs_input", "main")
+	h.queuedBefore1744(prompt, start)
+	if _, err := h.pool.Exec(h.ctx, `update events set delivered = '{"ntfy": "error: 502"}' where id = $1`, prompt); err != nil {
+		t.Fatal(err)
 	}
-	first := h.insert("needs_input", "main")
-	park(first, start.Add(time.Hour))
-	// Later events in the same window: another prompt and a question.
-	// Each is more than the ingest's 60 second dedupe window after the
-	// one before it and less than its 5 minute skew clamp from now, or
-	// the ingest would fold them into one event.
-	h.now = start.Add(2 * time.Minute)
-	h.insert("needs_input", "main")
-	h.now = start.Add(3 * time.Minute)
-	h.insert("agent_question", "main")
-	h.pass(start.Add(time.Hour + time.Second))
-	if got := h.delivered(first); got == notify.DeliveredDropped || got == "" {
-		t.Fatalf("prompt %q after a later prompt and question, want a send: the agent is still waiting", got)
+	h.pass(start.Add(time.Second))
+	if len(h.sent.sent) != 0 {
+		t.Fatalf("sent %v, want the old row dropped", h.sent.sent)
 	}
-	// The turn ending does resolve a prompt.
-	h.now = start.Add(4 * time.Minute)
-	prompt := h.insert("needs_input", "w2")
-	park(prompt, start.Add(2*time.Hour))
-	h.now = start.Add(4*time.Minute + 30*time.Second)
-	h.insert("completed", "w2")
-	h.pass(start.Add(2*time.Hour + time.Second))
-	if got := h.delivered(prompt); got != notify.DeliveredDropped {
-		t.Fatalf("prompt %q after its turn ended, want dropped", got)
+	if got := h.delivered(prompt); got != "" {
+		t.Fatalf("delivered %q, want no delivery line", got)
+	}
+	if _, _, ok := h.outbox(prompt); ok {
+		t.Fatal("the old row is still in the outbox")
+	}
+}
+
+// queuedBefore1744 writes the ntfy outbox row an api from before I-1744
+// wrote for a permission prompt, due at next.
+func (h *holdEnv) queuedBefore1744(id uuid.UUID, next time.Time) {
+	h.t.Helper()
+	if _, err := h.pool.Exec(h.ctx, "insert into events_outbox (event_id, channel, next_at) values ($1, 'ntfy', $2)", id, next); err != nil {
+		h.t.Fatal(err)
 	}
 }
 
@@ -317,7 +316,7 @@ func TestNotHeldWhenAwayOrStale(t *testing.T) {
 	h := newHoldEnv(t)
 	start := h.now
 	h.sample(start.Add(-3*time.Minute), 2, 0) // stale
-	h.insert("needs_input", "main")
+	h.insert("error", "main")
 	h.pass(start.Add(time.Second))
 	h.sample(start.Add(30*time.Second), 0, 0) // fresh, nobody
 	h.insert("agent_message", "main")
@@ -458,10 +457,17 @@ func TestHoldMetricsAndLag(t *testing.T) {
 	h.hold(10 * time.Minute)
 	h.insert("agent_done", "main")
 	h.insert("agent_message", "w2")
-	prompt := h.insert("needs_input", "w3")
-	// The prompt is never held (I-1276); it is parked past the passes so
-	// the drop below is the one being counted.
-	if _, err := h.pool.Exec(h.ctx, "update events_outbox set next_at = $2 where event_id = $1", prompt, start.Add(3*time.Minute)); err != nil {
+	// A question, parked past the passes and answered before its send,
+	// so the drop below is the one being counted.
+	qid, asked := store.NewID(), store.NewID()
+	if _, err := h.pool.Exec(h.ctx, `insert into questions (id, project_id, guest_id, event_id, agent, text, options, state, expires_at, created_at) values ($1, $2, $3, $4, 'claude', 'ok?', '{}', 'pending', $5, $6)`,
+		qid, h.pid, store.NewID(), asked, start.Add(time.Hour), start); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := h.ing.Insert(h.ctx, events.Incoming{ID: asked, ProjectID: h.pid, TS: start, Kind: "agent_question", Agent: "claude", Window: "w3", Summary: "ok?"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.pool.Exec(h.ctx, "update events_outbox set next_at = $2 where event_id = $1", asked, start.Add(3*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {
@@ -477,10 +483,12 @@ func TestHoldMetricsAndLag(t *testing.T) {
 	}
 	h.now = start.Add(3 * time.Minute)
 	h.typed(h.now, h.now)
-	h.insert("completed", "w3") // ends the prompt's turn
+	if _, err := h.pool.Exec(h.ctx, "update questions set state = 'answered', answered_via = 'terminal' where id = $1", qid); err != nil {
+		t.Fatal(err)
+	}
 	h.pass(start.Add(3*time.Minute + time.Second))
-	if h.delivered(prompt) != notify.DeliveredDropped {
-		t.Fatalf("prompt %q, want dropped", h.delivered(prompt))
+	if h.delivered(asked) != notify.DeliveredDropped {
+		t.Fatalf("question %q, want dropped", h.delivered(asked))
 	}
 	if got := testutil.ToFloat64(h.m.NotifyTotal.WithLabelValues("ntfy", "dropped")); got != 1 {
 		t.Fatalf("dropped counted %v, want 1", got)

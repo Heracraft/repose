@@ -67,7 +67,7 @@ A [stop](/docs/lifecycle#stop-and-start) ends herdr with everything else on the 
 ## What changes on a repose machine
 
 - **Claude Code doesn't ask.** It runs in [`bypassPermissions`](/docs/agents#permissions) mode, so herdr seldom shows it as blocked.
-- **Notifications come from the machine.** `needs input` and an agent's `repose-notify --done` reach your phone and email as on tmux. The sidebar's connection counts as [being at the machine](/docs/notifications#what-youll-get).
+- **Notifications come from the machine.** An agent's `repose-ask` and `repose-notify --done` reach your phone and email as on tmux. The sidebar's connection counts as [being at the machine](/docs/notifications#what-youll-get).
 - **A restore takes herdr with it.** Its layout lives in `~/.config/herdr`, so restoring a [snapshot](/docs/lifecycle#snapshots) puts the workspaces back as they were then.
 
 ## When it doesn't work

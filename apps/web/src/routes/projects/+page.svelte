@@ -17,6 +17,7 @@
 		dateTime,
 		gb,
 		normalizeRemoteDisplay,
+		price,
 		relativeTime,
 		sinceLabel,
 		sizeText,
@@ -149,6 +150,24 @@
 	 * Empty the rest of the time, so the common poll costs no extra read.
 	 */
 	let ownHosts = $state(new Map<string, OwnedHost>());
+
+	/**
+	 * How many hosts an Own hardware account has, read once while its list
+	 * is empty: that plan runs nothing until a host joins, so the empty
+	 * list says how to add one (I-1750). Undefined until read.
+	 */
+	let ownPlanHosts = $state<number | undefined>(undefined);
+	$effect(() => {
+		if (projects?.length !== 0 || me?.billing.plan !== 'own' || ownPlanHosts !== undefined) return;
+		listHosts({ passive: true })
+			.then(
+				(hs) =>
+					(ownPlanHosts = hs.filter((h) => h.state !== 'retired' && h.state !== 'lost').length)
+			)
+			.catch(() => {
+				// Nothing to say: the list keeps its plain empty state.
+			});
+	});
 
 	/** Questions agents are waiting on, across every project (I-245). */
 	let questions = $state<Question[]>([]);
@@ -717,6 +736,7 @@
 			room={planRoom(billingStore.mode, billingStore.info, projects)}
 			machines={projects ?? []}
 			runtime={me?.new_machine_runtime}
+			hostedAllowed={me?.billing.plan !== 'own'}
 			onstop={(id) => {
 				const p = (projects ?? []).find((x) => x.id === id);
 				if (p) pressed(p, 'stop');
@@ -758,7 +778,9 @@
 						? 'waitlist'
 						: me?.billing.status === 'none'
 							? 'none'
-							: undefined}
+							: me?.billing.plan === 'own' && ownPlanHosts === 0
+								? 'own-no-host'
+								: undefined}
 			<div class="empty">
 				{#if banner === 'held' && me?.waitlist?.hold_until}
 					<div class="hk-banner hk-banner--ok" role="status" data-testid="seat-held">
@@ -775,11 +797,43 @@
 						</p>
 					</div>
 				{:else if banner === 'none'}
+					<!-- The two ways in, cloud first, as `repose run` asks them
+					     (I-1750). A host without a plan is the Free plan's, when
+					     /me allows one; until then it is the Own hardware plan's,
+					     where the deployment sells it. -->
+					{@const freeHosts = me?.limits.hosts ?? 0}
+					{@const cloudTrial = billingStore.info?.plans.find((p) => p.id !== 'own')?.trial_days}
+					{@const own = billingStore.info?.plans.find((p) => p.id === 'own')}
 					<div class="hk-empty-row" data-testid="no-plan">
 						<span
-							>Choose a plan before your first machine can start. Seven days free, card at checkout.</span
+							>{#if freeHosts > 0}Your first machine runs on Repose cloud, {cloudTrial
+									? `${cloudTrial} days free`
+									: 'free at first'}, or on a Linux box or Mac mini you leave on, free.{:else if own}Your
+								first machine needs a plan: Repose cloud, {cloudTrial
+									? `${cloudTrial} days free`
+									: 'free at first'}, or Own hardware at {price(own.price_cents)} a month for a Linux
+								box or Mac mini you leave on.{:else}Choose a plan before your first machine can
+								start. Seven days free, card at checkout.{/if}</span
 						>
-						<a href={resolve('/billing')} class="hk-btn-secondary hk-btn-sm">Choose a plan</a>
+						<span class="no-plan-actions">
+							<a href={resolve('/billing')} class="hk-btn-secondary hk-btn-sm"
+								>{freeHosts > 0 ? 'Start a cloud trial' : 'Choose a plan'}</a
+							>
+							{#if freeHosts > 0}
+								<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"
+									>Add a Linux box or Mac mini</a
+								>
+							{/if}
+						</span>
+					</div>
+				{:else if banner === 'own-no-host' && !formOpen}
+					<!-- While New project is open it says this, with the same
+					     way in, above. -->
+					<div class="hk-empty-row" data-testid="own-no-host">
+						<span>Own hardware runs your machines on a host of your own.</span>
+						<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"
+							>Add a Linux box or Mac mini</a
+						>
 					</div>
 				{/if}
 				<div class="hk-empty-row">
@@ -792,6 +846,15 @@
 					commands={[
 						{ command: INSTALL_COMMAND, what: 'the install command' },
 						{ command: 'repose login', what: 'repose login' },
+						...(banner === 'own-no-host'
+							? [
+									{
+										command: 'repose host add',
+										what: 'repose host add',
+										note: 'on the Linux box or Mac mini'
+									}
+								]
+							: []),
 						{
 							command: 'repose run',
 							what: 'repose run',
@@ -1539,6 +1602,11 @@
 	}
 	.empty-more {
 		margin-top: 0;
+	}
+	.no-plan-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem;
 	}
 	.empty :global(.empty-commands) {
 		margin-top: 1rem;

@@ -92,6 +92,12 @@ func newD2Mac(t *testing.T) (*Env, *bytes.Buffer, *d2Mac) {
 		return nil, nil
 	}
 	macSudo = m.doSudo
+	// The lock as a Mac at its defaults has it, and nobody at a
+	// terminal (I-1738); maclock_test.go answers otherwise.
+	oldLock, oldCan := macScreenLockState, macCanAsk
+	t.Cleanup(func() { macScreenLockState, macCanAsk = oldLock, oldCan })
+	macScreenLockState = func(string) macLock { return macLockOn }
+	macCanAsk = func() bool { return false }
 	macWaitJoined = func(context.Context, string) (string, error) {
 		if m.joinErr != nil {
 			return "", m.joinErr
@@ -296,7 +302,7 @@ func TestMacHostAddInstallsDesign2(t *testing.T) {
 		t.Errorf("the binaries are not root's: %v", m.sudo)
 	}
 	said := errOut.String()
-	for _, w := range []string{"mac-mini: installing repose on this Mac.", "fetching repose " + d2TestVersion, "waiting for mac-mini to join your account", "mac-mini joined your account in", "While this Mac's screen is locked, resting machines keep their memory"} {
+	for _, w := range []string{"mac-mini: installing repose on this Mac.", "fetching repose " + d2TestVersion, "waiting for mac-mini to join your account", "mac-mini joined your account in", macLockNotice + "\nNew projects run on mac-mini.\n"} {
 		if !strings.Contains(said, w) {
 			t.Errorf("progress does not say %q:\n%s", w, said)
 		}

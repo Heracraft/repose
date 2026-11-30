@@ -528,6 +528,10 @@ type Room struct {
 	// machines have no size and FreeBytes is placed against
 	// OwnedStartFreeBytes; without it, against the class (I-1630).
 	Shares bool
+	// Guests is how many machines hold a place on the host
+	// (host_reservations.guests): with none, stopping a machine there
+	// frees nothing, and a refusal says what is true instead.
+	Guests int
 }
 
 // OwnedRooms is Room for every host account owns, by host id, computed
@@ -544,7 +548,8 @@ func OwnedRooms(ctx context.Context, q interface {
 		            then h.pool_bytes / 100 * (100 - `+strconv.Itoa(PlacementPoolPct)+`) + $2
 		            else $3 end,
 		       h.pool_unavailable,
-		       `+sharesSQL+`
+		       `+sharesSQL+`,
+		       coalesce(r.guests, 0)
 		  from hosts h
 		  left join host_reservations r on r.host_id = h.id
 		 where h.owner_account_id = $1`, account, holdBytes, volumeBytes)
@@ -556,7 +561,7 @@ func OwnedRooms(ctx context.Context, q interface {
 	for rows.Next() {
 		var id uuid.UUID
 		var r Room
-		if err := rows.Scan(&id, &r.FreeBytes, &r.PoolFreeBytes, &r.PoolNeedBytes, &r.PoolUnavailable, &r.Shares); err != nil {
+		if err := rows.Scan(&id, &r.FreeBytes, &r.PoolFreeBytes, &r.PoolNeedBytes, &r.PoolUnavailable, &r.Shares, &r.Guests); err != nil {
 			return nil, err
 		}
 		out[id] = r

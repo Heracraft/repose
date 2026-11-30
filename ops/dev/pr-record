@@ -91,13 +91,21 @@ def sentences(text):
     return [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
 
 
+WHY_RE = re.compile(r"(?m)^\*\*Why\.\*\*")
+DETAILS_RE = re.compile(r"(?m)^<details>[ \t]*$")
+
+
+def summary_re(part):
+    return re.compile(rf"(?m)^(?:<details>)?[ \t]*<summary>{re.escape(part)}</summary>[ \t]*$")
+
+
 def head_of(text):
     """The what-changes part: everything before **Why.** or the first details."""
     cut = len(text)
-    for mark in ("**Why.**", "<details>"):
-        i = text.find(mark)
-        if i != -1:
-            cut = min(cut, i)
+    for pat in (WHY_RE, DETAILS_RE):
+        m = pat.search(text)
+        if m:
+            cut = min(cut, m.start())
     return text[:cut]
 
 
@@ -108,19 +116,27 @@ def check(text):
         faults.append("the what-changes part is empty")
     elif len(sentences(head)) > 5:
         faults.append(f"the what-changes part has {len(sentences(head))} sentences; five at most")
-    if "**Why.**" not in text:
+    why_matches = list(WHY_RE.finditer(text))
+    if not why_matches:
         faults.append("no **Why.** line")
     else:
-        why = text.split("**Why.**", 1)[1]
-        why = why[: why.find("<details>")] if "<details>" in why else why
+        if len(why_matches) > 1:
+            faults.append("more than one **Why.** line")
+        why = text[why_matches[0].end():]
+        m = DETAILS_RE.search(why)
+        if m:
+            why = why[: m.start()]
         why_lines = [l for l in why.strip().splitlines() if l.strip() and not l.strip().startswith("<!--")]
         if not why_lines:
             faults.append("the Why part is empty")
         elif len(why_lines) > 3:
             faults.append(f"the Why part has {len(why_lines)} lines; three at most")
     for p in PARTS:
-        if f"<summary>{p}</summary>" not in text:
+        count = len(summary_re(p).findall(text))
+        if count == 0:
             faults.append(f"no <details><summary>{p}</summary> part")
+        elif count > 1:
+            faults.append(f"more than one <details><summary>{p}</summary> part")
     rec = parse_record(text)
     if rec is None:
         faults.append("no ```record block")
@@ -211,27 +227,12 @@ def cmd_check(args):
     sys.exit(1 if faults else 0)
 
 
-TEMPLATE_TAIL = """
-**Why.**
-
-<details>
-<summary>In depth</summary>
-
-</details>
-
-<details>
-<summary>For agents</summary>
-
-</details>
-
-<details>
-<summary>Record</summary>
-
-```record
-```
-
-</details>
-"""
+TEMPLATE_PARTS = [
+    (WHY_RE, "**Why.**"),
+    (summary_re("In depth"), "<details>\n<summary>In depth</summary>\n\n</details>"),
+    (summary_re("For agents"), "<details>\n<summary>For agents</summary>\n\n</details>"),
+    (summary_re("Record"), "<details>\n<summary>Record</summary>\n\n```record\n```\n\n</details>"),
+]
 
 
 def cmd_render(args):
@@ -248,10 +249,14 @@ def cmd_render(args):
         opts[k] = v
     body = sys.stdin.read() if not sys.stdin.isatty() else ""
     if parse_record(body) is None:
-        if "<summary>Record</summary>" not in body:
-            body = body.rstrip("\n") + "\n" + TEMPLATE_TAIL
+        rec_hdr = summary_re("Record").search(body)
+        if rec_hdr is None:
+            missing = [block for pat, block in TEMPLATE_PARTS if not pat.search(body)]
+            if missing:
+                tail = "\n\n".join(missing)
+                body = (body.rstrip("\n") + "\n\n" + tail + "\n") if body.strip() else (tail + "\n")
         else:
-            body = body.replace("<summary>Record</summary>", "<summary>Record</summary>\n\n```record\n```", 1)
+            body = body[: rec_hdr.end()] + "\n\n```record\n```" + body[rec_hdr.end():]
     rec = parse_record(body) or {}
     for k in FIELDS:
         if k in opts:

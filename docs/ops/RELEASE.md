@@ -482,6 +482,9 @@ page. The job also fails before the publish when an asset the tag's code
 fetches at run time (the Mac bundle it pins and its signed manifest)
 does not answer 200 to an anonymous client, and after it when the
 published release's own assets do not (`ops/dev/release-assets`, I-1398).
+Between releases the owner's Uptime Kuma watches the same URLs (I-1748):
+after a CLI release that moves `macHostVersion`, point its
+`manifest-darwin.json` monitor at the new `hostd-<macHostVersion>`.
 
 **The Mac's bundle comes before the CLI that pins it** (DECISIONS
 I-1686). `repose host add` on a Mac installs the `hostd-<version>` release

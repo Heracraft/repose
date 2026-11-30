@@ -86,12 +86,30 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 		if err := macHostCanInstall(); err != nil {
 			return err
 		}
+		if thisIsLaptop() {
+			// A host is a computer left on (I-1750).
+			_, _ = fmt.Fprintln(e.ErrOut, "Closing this MacBook's lid puts its machines to sleep.")
+		}
 	}
 	req := CreateHostRequest{Name: name}
 	if onAppleSilicon() {
 		req.Provider = "mac" // the host is this Mac (I-1700)
 	}
 	h, err := e.Client.CreateHost(ctx, req)
+	if needsHostPlan(err) && planWaitable(e) {
+		// No plan yet, at a terminal: the billing page opens and the
+		// host is added once a plan is chosen, as `repose run`'s second
+		// choice does (I-1750), instead of a refusal after the login
+		// that made the account.
+		_, _ = fmt.Fprintln(e.ErrOut, hostPlanSentence(err, false))
+		ok, werr := waitForPlan(ctx, e, nil)
+		if werr != nil {
+			return werr
+		}
+		if ok {
+			h, err = e.Client.CreateHost(ctx, req)
+		}
+	}
 	if err != nil {
 		return hostErr(err, name)
 	}
@@ -114,6 +132,7 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 			}
 			_, _ = fmt.Fprintln(e.Out, hostInstallX86FromFile(path))
 			_, _ = fmt.Fprintln(e.ErrOut, hostJoinFileLine(h, path))
+			_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(ctx, e, h.Name, ""))
 			return nil
 		}
 	}
@@ -132,8 +151,38 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 		return exitf(ExitGeneric, "%s was added, but this repose api sent nothing to install it with.", h.Name)
 	}
 	_, _ = fmt.Fprintln(e.ErrOut, hostAddedLine(h, installed))
+	_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(ctx, e, h.Name, ""))
 	return nil
 }
+
+// newProjectsLine is the last line of `repose host add` (DECISIONS
+// I-1740): from now on a project made without --host goes to this host,
+// and the user is told so once instead of asked. orElse names the host
+// when the name is not known here (the --join path on a Mac). With
+// another live host on the account a new project goes to the one with
+// the most room (I-1584), so the line says that instead (I-1742).
+func newProjectsLine(ctx context.Context, e *Env, name, orElse string) string {
+	if name == "" {
+		name = orElse
+	}
+	if e.Client != nil {
+		if hosts, err := e.Client.ListHosts(ctx); err == nil {
+			live := 0
+			for _, h := range hosts {
+				if h.State != "retired" && h.State != "lost" {
+					live++
+				}
+			}
+			if live > 1 {
+				return newProjectsSeveral
+			}
+		}
+	}
+	return "New projects run on " + name + "."
+}
+
+// newProjectsSeveral is that line for an account with more than one host.
+const newProjectsSeveral = "New projects run on whichever of your hosts has the most room."
 
 // hostInstallHere installs repose on this Mac for h, the host just
 // made. The argument goes into a file first, so a failed install names
@@ -663,10 +712,47 @@ func allDestroying(ctx context.Context, e *Env, slugs []string) bool {
 	return true
 }
 
+// needsHostPlan is `POST /hosts` refused for having no plan.
+func needsHostPlan(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	reason, _ := apiErr.Detail["reason"].(string)
+	return reason == "own_hardware_plan_required"
+}
+
+// hostPlanSentence is `POST /hosts`'s own_hardware_plan_required in the
+// api's words, which the dashboard's Add a host shows too: one sentence
+// for "a host needs a plan" wherever it is read, with the plans and the
+// price from the plan table (billing.OwnHardwareRequiredMessage). At a
+// terminal the billing page's address is said by the wait line that
+// follows, so withURL false drops it from the sentence. An api that
+// sends no sentence gets this command's own.
+func hostPlanSentence(err error, withURL bool) string {
+	var apiErr *APIError
+	msg := ""
+	if errors.As(err, &apiErr) {
+		msg = strings.TrimSpace(apiErr.Message)
+	}
+	if msg == "" {
+		msg = "A host of your own needs a plan: Own hardware, or any cloud plan. Choose one at " + billingURL + "."
+	}
+	if !withURL {
+		msg = choosePlanAt.ReplaceAllString(msg, ".")
+	}
+	return msg
+}
+
+// choosePlanAt is the clause that names the billing page at the end of
+// the api's sentence: ": choose one at URL." or ". Choose one at URL.".
+var choosePlanAt = regexp.MustCompile(`[:.] [Cc]hoose (?:one|it) at \S+?\.?$`)
+
 // hostErr turns the api's answers on the host routes into the line the
 // user reads: an api from before these routes, a name that is taken, a
 // host that is not theirs, a plan's host limit (none is sold since
-// I-1594; an api from before it answers one), and an account with no
+// I-1594; an api from before it answers one), hosts still waiting to
+// join, a deployment with no host address left, and an account with no
 // plan.
 func hostErr(err error, name string) error {
 	var apiErr *APIError
@@ -684,11 +770,18 @@ func hostErr(err error, name string) error {
 	case reason == "host_limit":
 		return exitf(ExitGeneric, "Your plan takes %s. `repose host ls` lists what you have.", hostCount(detailInt(apiErr.Detail["limit"])))
 	case reason == "waiting_limit":
-		return exitf(ExitGeneric, "%s have not joined yet. Install repose on one, or `repose host rm` one, before you add another.", hostCount(detailInt(apiErr.Detail["limit"])))
+		// One waiting host is named, so the command that clears it is
+		// whole; an api from before I-1754 sends no names.
+		return waitingErr(detailStrings(apiErr.Detail["hosts"]), detailInt(apiErr.Detail["limit"]))
+	case reason == "host_address_exhausted":
+		// Every host address in the deployment is held (ENG-215,
+		// I-1754): nothing the user did, nothing they can fix, and
+		// exit 8, as a script that retries on capacity should retry it.
+		return exitf(ExitCapacity, "Repose has no room for another host right now.\nTry again later.")
 	case reason == "own_hardware_plan_required":
 		// Every plan includes hosts since I-1704, so this is an account
 		// with no plan; an older api also says it to a hosted plan.
-		return exitf(ExitPaymentRequired, "Hardware of your own needs a plan: Own hardware, or any hosted plan. Choose one at https://repose.run/billing")
+		return exitf(ExitPaymentRequired, "%s", hostPlanSentence(err, true))
 	case reason == "host_has_projects":
 		// A machine moves host only by restore (DESIGN §3), so the api
 		// refuses rather than leave them with nowhere to run. It names
@@ -708,6 +801,27 @@ func hostErr(err error, name string) error {
 		return exitf(ExitGeneric, "%s still has %s on it. `repose rm` each of them first.", name, joinNames(on))
 	}
 	return err
+}
+
+// waitingErr is waiting_limit in two lines: how many hosts wait, then
+// how many must go, with the command that removes one. With a limit of
+// one, removing is the way out: the install step is shown once, at
+// add. An api from before I-1754 sends no names and always 10.
+func waitingErr(on []string, limit int) error {
+	n := len(on)
+	if n == 0 {
+		n = limit
+	}
+	drop := n - limit + 1
+	switch {
+	case len(on) == 1:
+		return exitf(ExitGeneric, "%s has not joined yet.\nRemove it before you add another: repose host rm %s", on[0], on[0])
+	case len(on) > 1 && drop >= n:
+		return exitf(ExitGeneric, "%s have not joined yet.\nRemove them before you add another: repose host rm NAME", joinNames(on))
+	case drop <= 1:
+		return exitf(ExitGeneric, "%d hosts have not joined yet.\nFinish installing one, or remove one before you add another: repose host rm NAME", n)
+	}
+	return exitf(ExitGeneric, "%d hosts have not joined yet.\nRemove %d of them before you add another: repose host rm NAME", n, drop)
 }
 
 // hostCount is a number of hosts in words, for a refusal that quotes

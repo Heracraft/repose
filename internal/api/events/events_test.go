@@ -49,13 +49,13 @@ func TestDedupeOutboxAndRateCap(t *testing.T) {
 	ing := events.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	pid, gid, host := seedOn(t, pool)
 	now := time.Now()
-	// Two permission prompts within a minute collapse to one event with
-	// both summaries.
-	id1, ins1, err := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: now, Kind: "needs_input", Agent: "claude", Summary: "ran tests"})
+	// Two errors within a minute collapse to one event with both
+	// summaries.
+	id1, ins1, err := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: now, Kind: "error", Agent: "claude", Summary: "ran tests"})
 	if err != nil || !ins1 {
 		t.Fatal(err)
 	}
-	id2, ins2, err := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: now.Add(20 * time.Second), Kind: "needs_input", Agent: "claude", Summary: "3 failures fixed"})
+	id2, ins2, err := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: now.Add(20 * time.Second), Kind: "error", Agent: "claude", Summary: "3 failures fixed"})
 	if err != nil || ins2 || id2 != id1 {
 		t.Fatalf("second within window: inserted=%v id=%s (first %s) err=%v", ins2, id2, id1, err)
 	}
@@ -73,8 +73,21 @@ func TestDedupeOutboxAndRateCap(t *testing.T) {
 	if _, ins, _ := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: now.Add(30 * time.Second), Kind: "agent_done", Agent: "claude", Summary: "?"}); !ins {
 		t.Fatal("different kind collapsed")
 	}
-	if _, ins, _ := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: now.Add(2 * time.Minute), Kind: "needs_input", Agent: "claude", Summary: "later"}); !ins {
+	if _, ins, _ := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: now.Add(2 * time.Minute), Kind: "error", Agent: "claude", Summary: "later"}); !ins {
 		t.Fatal("event past the window collapsed")
+	}
+	// A permission prompt is stored and collapsed the same way, and
+	// queues no notification (DECISIONS I-1744).
+	p1, pins1, err := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: now.Add(3 * time.Minute), Kind: "needs_input", Agent: "claude", Summary: "Allow Bash?"})
+	if err != nil || !pins1 {
+		t.Fatal(err)
+	}
+	if p2, pins2, _ := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: now.Add(3*time.Minute + 20*time.Second), Kind: "needs_input", Agent: "claude", Summary: "Allow Write?"}); pins2 || p2 != p1 {
+		t.Fatalf("second prompt within window: inserted=%v id=%s (first %s)", pins2, p2, p1)
+	}
+	_ = pool.QueryRow(ctx, "select count(*) from events_outbox where event_id = $1", p1).Scan(&n)
+	if n != 0 {
+		t.Fatalf("permission prompt queued %d notifications, want none", n)
 	}
 	// The hostd event path: same event id twice is one row; a state change
 	// updates the project when no op is open.
@@ -143,7 +156,7 @@ func TestDedupeOutboxAndRateCap(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		ts := base.Add(time.Duration(i) * 61 * time.Second)
 		ing.SetNow(func() time.Time { return ts })
-		if _, _, err := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: ts, Kind: "needs_input", Agent: "pi", Summary: fmt.Sprint("loop ", i)}); err != nil {
+		if _, _, err := ing.Insert(ctx, events.Incoming{ProjectID: pid, TS: ts, Kind: "error", Agent: "pi", Summary: fmt.Sprint("loop ", i)}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := ob.Once(ctx); err != nil {

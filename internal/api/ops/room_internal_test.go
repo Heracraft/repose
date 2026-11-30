@@ -19,12 +19,17 @@ func TestRoomWhyNamesTheFigure(t *testing.T) {
 		want  string
 	}{
 		// A hostd that does not share yet places by class (I-1586).
-		{scheduler.Room{FreeBytes: 5 << 30, PoolFreeBytes: 900 << 30, PoolNeedBytes: 300 << 30}, false,
+		{scheduler.Room{FreeBytes: 5 << 30, PoolFreeBytes: 900 << 30, PoolNeedBytes: 300 << 30, Guests: 1}, false,
 			"is full. Stop a machine there"},
+		{scheduler.Room{Shares: true, FreeBytes: 1 << 29, PoolFreeBytes: 900 << 30, PoolNeedBytes: 300 << 30, Guests: 2}, false,
+			"is full. Stop a machine there"},
+		{scheduler.Room{Shares: true, FreeBytes: 0, PoolFreeBytes: 900 << 30, PoolNeedBytes: 300 << 30, Guests: 1}, false,
+			"is full. Stop a machine there"},
+		// No machine on it: stopping one frees nothing (cr-customer P3-4).
 		{scheduler.Room{Shares: true, FreeBytes: 1 << 29, PoolFreeBytes: 900 << 30, PoolNeedBytes: 300 << 30}, false,
-			"is full. Stop a machine there"},
-		{scheduler.Room{Shares: true, FreeBytes: 0, PoolFreeBytes: 900 << 30, PoolNeedBytes: 300 << 30}, false,
-			"is full. Stop a machine there"},
+			"has 0.5 GB free and a machine needs 1 GB. Free memory on it"},
+		{scheduler.Room{FreeBytes: 5 << 30, PoolFreeBytes: 900 << 30, PoolNeedBytes: 300 << 30}, false,
+			"has 5 GB free and a large machine needs 8 GB. Choose a smaller size, or free memory on it"},
 		{scheduler.Room{Shares: true, FreeBytes: 3 << 28, PoolFreeBytes: 0, PoolNeedBytes: 1}, true, "is full"},
 		// 5 GB free took a large before I-1630; now it is room.
 		{scheduler.Room{Shares: true, FreeBytes: 5 << 30, PoolFreeBytes: 900 << 30, PoolNeedBytes: 300 << 30}, false, ""},

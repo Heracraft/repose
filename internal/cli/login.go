@@ -29,10 +29,6 @@ type loginOptions struct {
 	// it with a stub that hits the loopback callback directly instead of
 	// launching a real browser.
 	Open func(string) error
-	// ForRun is the login a first `repose run` does inline: the run waits
-	// for a plan itself and names the billing page then (I-634), so
-	// login's own no-plan line would print the URL twice.
-	ForRun bool
 }
 
 func runLogin(ctx context.Context, dir string, cfg Config, httpClient *http.Client, opts loginOptions) error {
@@ -92,9 +88,6 @@ func runLogin(ctx context.Context, dir string, cfg Config, httpClient *http.Clie
 		return exitf(ExitGeneric, "Logged in, but could not fetch your account: %v", err)
 	}
 	_, _ = fmt.Fprintf(stdout, "Logged in as %s (%s)\n", me.Handle, me.Email)
-	if !opts.ForRun && (me.Billing.Status == "none" || (me.Billing.Status == "" && !me.Billing.HasCard)) {
-		_, _ = fmt.Fprintf(stdout, "No plan yet: %s\n", billingURL)
-	}
 	if !opts.GuestEnv {
 		setUpPlainSSH()
 	}
@@ -138,6 +131,10 @@ func loginStatus(ctx context.Context, e *Env) error {
 	}
 	plan := "no plan"
 	switch {
+	case (me.Billing.Plan == nil || *me.Billing.Plan == "") && me.Billing.Status != "exempt" && me.Limits.Hosts > 0:
+		// No plan, and hosts of its own allowed: the Free plan
+		// (I-1750, ENG-283).
+		plan = freePlanLine(me.Limits.Hosts)
 	case me.Billing.Plan != nil && *me.Billing.Plan != "":
 		plan = planTitle(*me.Billing.Plan) + " plan"
 		charge := ""
@@ -160,6 +157,17 @@ func loginStatus(ctx context.Context, e *Env) error {
 	}
 	_, _ = fmt.Fprintf(e.Out, "%s (%s) on %s, %s\n", me.Handle, me.Email, hostOf(e.Cfg.APIURL), plan)
 	return nil
+}
+
+// freePlanLine is the Free plan as `login --status` names it.
+func freePlanLine(hosts int) string {
+	switch {
+	case hosts == 1:
+		return "Free (1 host of your own)"
+	case hosts >= unlimitedHosts:
+		return "Free (any number of hosts of your own)"
+	}
+	return fmt.Sprintf("Free (%d hosts of your own)", hosts)
 }
 
 // chargeClause is what the subscription costs next and when, from GET

@@ -125,6 +125,16 @@ export async function refuseNextCreate(message: string): Promise<void> {
 	if (!res.ok) throw new Error(`/refuse-create: ${res.status}`);
 }
 
+/** No host runs this guest runtime, so its creates are refused for no_runtime_host; '' clears it (I-1464). */
+export async function setNoRuntimeHost(runtime: 'nix' | 'erofs' | ''): Promise<void> {
+	const res = await fetch(`${adminURL()}/no-runtime-host`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ runtime })
+	});
+	if (!res.ok) throw new Error(`/no-runtime-host: ${res.status}`);
+}
+
 export const failNext = (method: string, path: string, code: string) =>
 	adminCall('/fail-next', { method, path, code });
 export const fail = (method: string, path: string, code: string) =>
@@ -499,6 +509,8 @@ export async function ownedHost(body: {
 	restarting?: boolean;
 	/** With state_host: its join token runs out now (ENG-60). */
 	expire_token?: boolean;
+	/** Every host address in the deployment held, or free again (ENG-215). */
+	addresses_full?: boolean;
 }): Promise<string> {
 	const res = await fetch(`${adminURL()}/owned-host`, {
 		method: 'POST',
@@ -560,6 +572,6 @@ export function cleanSlate(): void {
 		const api = process.env.PUBLIC_API_URL;
 		if (!api) return;
 		await removeOwnedHosts(api);
-		await ownedHost({ limit: -1 });
+		await ownedHost({ limit: -1, addresses_full: false });
 	});
 }

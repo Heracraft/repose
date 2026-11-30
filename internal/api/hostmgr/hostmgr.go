@@ -205,6 +205,22 @@ func MintJoinTokenIn(ctx context.Context, tx db.Tx, req JoinTokenRequest) (strin
 			registered_at = null, state = 'registering', draining = false,
 			cert_serial = null, prev_cert_serial = null, provider = coalesce($4, provider)
 			where id = $1`, h.ID, hash, expires, nilIfEmpty(req.Provider))
+		if err != nil || req.Owner == nil || (h.State != "retired" && h.State != "lost") {
+			return token, h.ID, err
+		}
+		// A removed host of an account's takes the name for whatever
+		// machine joins under it next (POST /hosts, I-1366), and that
+		// machine has said
+		// nothing yet: what the old one reported goes, so a host that has
+		// never answered is not listed as last seen hours ago with the old
+		// machine's memory, and its provider is the caller's word, not the
+		// old row's (ENG-219, DECISIONS I-1746). The id, the addresses
+		// PrepareHub reuses and the history that points at the row stay.
+		_, err = tx.Exec(ctx, `update hosts set provider = $2, sku = $3, region = $4,
+			hostname = null, mem_bytes = 0, vcpus = 0, cores = 0, pool_bytes = 0, free_mem_bytes = 0, pool_free_bytes = 0,
+			pool_unavailable = false, load1 = 0, running_guests = 0, last_heartbeat_at = null, nixos_system = null,
+			arch = null, ch_version = null, features = '{}', session_locked = false, created_at = now()
+			where id = $1`, h.ID, nilIfEmpty(req.Provider), nilIfEmpty(req.SKU), nilIfEmpty(req.Region))
 		return token, h.ID, err
 	}
 	id := store.NewID()
@@ -389,7 +405,16 @@ const MaxSlots = 1000
 // soon as the first ten are up.
 const MaxWaitingHosts = 10
 
+// MaxWaitingHostsUnpaid is MaxWaitingHosts for an account that pays
+// nothing: no live plan, or a plan with no price (ENG-215, I-1754). Such
+// an account costs nothing to make, so ten slots each would let a few
+// hundred of them hold every address for a day; one is enough to install
+// the host it is adding.
+const MaxWaitingHostsUnpaid = 1
+
 // ErrNoSlot is nextSlot's answer when every slot is held by a host.
+// `POST /hosts` answers it as `503 unavailable`, `detail.reason`
+// `host_address_exhausted`, never a 500 (ENG-215, I-1754).
 var ErrNoSlot = errors.New("every host address is in use")
 
 // releaseSlotsSQL frees the addresses of the rows of hosts users own
@@ -636,10 +661,10 @@ func (s *Server) Register(ctx context.Context, req *hostdv1.RegisterRequest) (*h
 			hostname = $5, sku = coalesce(nullif($6, ''), sku), mem_bytes = $7, vcpus = $8, pool_bytes = $9, nixos_system = $10, ch_version = $11,
 			cert_serial = $12, prev_cert_serial = null, cert_expires_at = $13, state = 'registering',
 			cores = case when $14::int > 0 then $14::int when $8::int > 1 then $8::int / 2 else 0 end,
-			arch = $15
+			arch = $15, provider = `+providerFromOS("$16")+`
 			where id = $1`,
 			h.ID, cidr, wgIP, wgPub, nilIfEmpty(info.Hostname), info.Sku, int64(info.MemBytes), int32(info.Vcpus), int64(info.PoolBytes), nilIfEmpty(info.NixosSystem), nilIfEmpty(info.ChVersion),
-			serial, time.Now().Add(pki.HostCertValidity), int32(info.Cores), nilIfEmpty(cleanArch(info.Arch))); err != nil {
+			serial, time.Now().Add(pki.HostCertValidity), int32(info.Cores), nilIfEmpty(cleanArch(info.Arch)), cleanArch(info.Os)); err != nil {
 			return err
 		}
 		resp = &hostdv1.RegisterResponse{HostId: h.ID.String(), ClientCert: certPEM, ClientKey: keyPEM, GuestCidr: cidr.String(), HostCaPub: s.hostCAPubLine()}
@@ -698,13 +723,15 @@ func (s *Server) Rotate(ctx context.Context, req *hostdv1.RegisterRequest) (*hos
 	// (DECISIONS I-735). A field the host sends as 0 keeps the recorded
 	// value, so an older hostd changes nothing, and a hostd that reports
 	// threads but no cores gets the same vcpus / 2 reading Register gives
-	// it.
+	// it. mem_bytes and provider follow the same rule (I-1746).
 	tag, err := s.pool.Exec(ctx, `update hosts set cert_serial = $2, prev_cert_serial = $4, cert_expires_at = $3,
 		vcpus = case when $5::int > 0 then $5::int else hosts.vcpus end,
 		cores = case when $6::int > 0 then $6::int when $5::int > 1 then $5::int / 2 else hosts.cores end,
-		arch = case when $7 <> '' then $7 else hosts.arch end
+		arch = case when $7 <> '' then $7 else hosts.arch end,
+		mem_bytes = case when $8::bigint > 0 then $8::bigint else hosts.mem_bytes end,
+		provider = `+providerFromOS("$9")+`
 		where id = $1 and state not in ('lost', 'retired')`,
-		h.ID, serial, time.Now().Add(pki.HostCertValidity), presented, int32(info.Vcpus), int32(info.Cores), cleanArch(info.Arch))
+		h.ID, serial, time.Now().Add(pki.HostCertValidity), presented, int32(info.Vcpus), int32(info.Cores), cleanArch(info.Arch), int64(info.MemBytes), cleanArch(info.Os))
 	if err != nil {
 		return nil, status.Error(codes.Internal, "rotate failed")
 	}
@@ -838,9 +865,18 @@ func (s *Server) onHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello
 	if features == nil {
 		features = []string{}
 	}
-	if err := s.pool.QueryRow(ctx, `update hosts h set state = case when h.state in ('registering','unreachable') then 'ready' else h.state end, free_mem_bytes = $2, pool_free_bytes = $3, pool_bytes = case when $4::bigint > 0 then $4::bigint else h.pool_bytes end, pool_unavailable = $5, features = $6, arch = case when $7 <> '' then $7 else h.arch end, last_heartbeat_at = now()
+	// mem_bytes, vcpus and cores are what the host has at this hostd's
+	// start (I-1746): Register ran once, and an appliance given more
+	// memory since was listed with what it had then (ENG-244). 0 from an
+	// older hostd keeps the recorded figure.
+	if err := s.pool.QueryRow(ctx, `update hosts h set state = case when h.state in ('registering','unreachable') then 'ready' else h.state end, free_mem_bytes = $2, pool_free_bytes = $3, pool_bytes = case when $4::bigint > 0 then $4::bigint else h.pool_bytes end, pool_unavailable = $5, features = $6, arch = case when $7 <> '' then $7 else h.arch end, last_heartbeat_at = now(),
+		mem_bytes = case when $8::bigint > 0 then $8::bigint else h.mem_bytes end,
+		vcpus = case when $9::int > 0 then $9::int else h.vcpus end,
+		cores = case when $10::int > 0 then $10::int else h.cores end,
+		provider = `+providerFromOS("$11")+`
 		from (select id, last_heartbeat_at from hosts where id = $1 for update) prev where h.id = prev.id returning prev.last_heartbeat_at`,
-		hostID, int64(h.FreeMemBytes), int64(h.PoolFreeBytes), int64(h.PoolBytes), h.PoolUnavailable, features, cleanArch(h.Arch)).Scan(&lastHeard); err != nil {
+		hostID, int64(h.FreeMemBytes), int64(h.PoolFreeBytes), int64(h.PoolBytes), h.PoolUnavailable, features, cleanArch(h.Arch),
+		int64(h.MemBytes), int32(h.Vcpus), int32(h.Cores), cleanArch(h.Os)).Scan(&lastHeard); err != nil {
 		s.log.Error("hello update failed", "event", "hello", "host_id", hostID.String(), "err", err.Error())
 	}
 	s.log.Info("hello", "event", "hello", "host_id", hostID.String(), "guests", len(h.Guests), "pool_unavailable", h.PoolUnavailable, "boot_id", h.HostBootId)
@@ -857,6 +893,22 @@ func (s *Server) onHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello
 		}
 	}
 	return nil
+}
+
+// providerFromOS is the SQL for hosts.provider once the host has said
+// which operating system it runs, the placeholder p holding hostd's os
+// ("" from a hostd older than I-1746). Only a host an account owns is
+// changed, and only by what it says: "darwin" is "mac", and a Linux host
+// is "metal" unless its row already says "mac". Before, the row kept the
+// caller's word at mint, and
+// `repose-admin hosts add` said "azure" for every host it made, an own
+// Mac included (ENG-173). A host repose runs keeps what the operator
+// recorded.
+func providerFromOS(p string) string {
+	return `case when owner_account_id is null or ` + p + ` = '' then provider
+		when ` + p + ` = 'darwin' then 'mac'
+		when provider = 'mac' then 'mac'
+		else 'metal' end`
 }
 
 // cleanArch returns a trimmed CPU architecture identifier ("x86_64",

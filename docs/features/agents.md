@@ -456,7 +456,8 @@ window's contents: nothing here reads the window.
   agents' own events (`completed` with its 200-character summary of the
   last message, `agent_message`, `agent_done`, `agent_question`,
   `needs_input`, `error`), oldest first, each message with what became
-  of it. The box sends to the only agent, else the one picked in **To**,
+  of it. It draws the latest 3 (I-1718), each text clamped to two lines
+  with "Show all" under one that runs longer (ENG-280, I-1744). The box sends to the only agent, else the one picked in **To**,
   else the one that spoke last. A phone gets the same page. The thread
   shows on a machine that runs an agent or ever had a message or a reply.
 - A missing login produces the agent's own login prompt in the window plus

@@ -18,7 +18,7 @@ RegisterResponse { string host_id; bytes client_cert; bytes client_key;
                    string loki_url; string host_ca_pub; }
 HostInfo { string hostname; string sku; uint64 mem_bytes; uint32 vcpus;
            uint32 cores; string nixos_system; string ch_version;
-           uint64 pool_bytes; string arch; }
+           uint64 pool_bytes; string arch; string os; }
 ```
 
 `repose-admin hosts add` mints the join token, and it reaches the host's
@@ -30,7 +30,7 @@ by `repose-admin hosts add --owner <handle>` (DECISIONS I-1366). Nothing
 on this wire changes: the token already names one host row, and that row
 now carries `owner_account_id`, so the host binds to its owner by
 registering at all. `Register` and `Rotate` neither read nor report it,
-`HostInfo` gains no field, and a host cannot say whose it is. What
+and a host cannot say whose it is. What
 changes is on the api's side of the row: placement puts only that
 account's projects there, and the seat count and the host gauges leave
 it out. Not through cloud-init:
@@ -59,6 +59,15 @@ an already-registered host populates `hosts.arch` on its first reconnect
 after upgrading hostd without re-registering. The api accepts only a
 plain identifier (`[a-z0-9_]{1,32}`); a hostd older than I-1448 sends `""`
 and keeps whatever `hosts.arch` holds.
+
+`os` (field 10 of `HostInfo` and field 11 of `Hello`, DECISIONS I-1746)
+is the operating system hostd runs on, Go's `GOOS` (`linux`, `darwin`).
+It decides `hosts.provider` for a host an account owns, at `Register`,
+`Rotate` and every `Hello`: `darwin` is `mac`; `linux` is `metal` unless
+the row already says `mac`.
+A host repose runs keeps the provider the operator recorded. A hostd
+older than I-1746 sends `""`, which keeps the row's provider; that
+shape stays accepted.
 
 `Rotate` and `Session` admit a certificate only when its serial is the
 host's `cert_serial`, or the serial the last rotate replaced until the host
@@ -107,6 +116,15 @@ volumes (inactive after a reboot, its VG missing, or its health `failed` or
 `metadata_read_only`). While it is set both pool byte fields are 0, so an
 api older than the field also places nothing there. Absent from a hostd
 older than I-644, which reads as false.
+
+`Hello.os`, `mem_bytes`, `vcpus` and `cores` (fields 11-14, DECISIONS
+I-1746) are `HostInfo`'s figures as they are at this hostd's start, and
+the api records each non-empty one over what `Register` wrote: `Register`
+runs once per host, so a host given more memory or CPUs since (an
+appliance grown from 12 to 18 GiB, a resized VM) was listed with what it
+had when it joined (ENG-244). 0 and `""` from an older hostd keep the
+recorded values; that shape stays accepted. `Rotate` records `mem_bytes`
+and `os` the same way.
 
 `GuestStatus.ip` (field 3) and `vsock_cid` (field 4) are the address the
 host allocated the guest, held in bbolt across a stop. The api records
@@ -503,8 +521,10 @@ ProcSample { string comm; uint64 cpu_ns_delta; uint64 rss_bytes; }  // comm only
 // not from the minute's average, which undercounts a guest that bursts in spurts.
 // hostd bounds it at (ceiling - base) x 66 s and the api clamps it again. Absent from
 // a hostd older than I-1126 and from every host without the `burst` feature, which
-// billing reads as no burst. burst_cap_millicores is the cap the controller has the
-// guest at now, in thousandths of a core; 0 on a host that runs no controller.
+// billing reads as no burst. burst_cap_millicores is the most CPU the guest may use now,
+// in thousandths of a core: its class ceiling while it runs uncapped, its base while
+// its account is past the allowance or it is resting (I-1798); 0 on a host that runs
+// no controller.
 HostSample { uint64 mem_free; uint64 pool_free; double load1; uint32 builds_running; }
 ```
 

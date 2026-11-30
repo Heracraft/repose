@@ -1281,18 +1281,28 @@ if [ -z "$repose_w" ]; then repose_w=%[2]s; tmux new-window -d -t %[1]s -n "$rep
 // the project's session to the window it shows, so the next attach opens
 // the window last used, as one session did. A session that is missing is
 // attached to as before, so tmux's own refusal says so.
+//
+// A tmux before 3.5 (Ubuntu's 3.4, on an erofs base before 2026-11-30)
+// crashes when a grouped session is destroyed on detach, and takes every
+// window, agents included, with it (DECISIONS I-1166, I-1794). There the
+// terminal attaches to the project's session itself, as before I-1067:
+// one guest-side `tmux -V` in the same ssh decides, so no detach of an
+// attach the CLI makes can crash that server.
 func tmuxAttachSession(slug, window, msg string) string {
-	sel := ""
+	sel, oldSel := "", ""
 	if window != "" {
 		sel = ` \; select-window -t "=$repose_s:"` + window
+		oldSel = ` \; select-window -t ` + shQuote("="+slug+":") + window
 	}
 	if msg != "" {
 		sel += ` \; display-message -d 10000 ` + msg
+		oldSel += ` \; display-message -d 10000 ` + msg
 	}
 	return fmt.Sprintf(`tmux has-session -t %[1]s 2>/dev/null || exec tmux attach -t %[1]s
+case $(tmux -V) in "tmux "[0-2].*|"tmux 3."[0-4]|"tmux 3."[0-4][a-z]) exec tmux attach -t %[1]s -c "$repose_co"%[5]s ;; esac
 repose_s=%[2]s~$$
 exec tmux new-session -t %[1]s -s "$repose_s" -c "$repose_co" \; set-option destroy-unattached on \; set-hook session-window-changed %[3]s%[4]s`,
-		shQuote("="+slug), shQuote(slug), shQuote(`run-shell -b "tmux select-window -t '=`+slug+`:#{window_id}'"`), sel)
+		shQuote("="+slug), shQuote(slug), shQuote(`run-shell -b "tmux select-window -t '=`+slug+`:#{window_id}'"`), sel, oldSel)
 }
 
 // tmuxWindowSuffix is a window target's part after the colon, quoted for
@@ -2208,7 +2218,7 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 	}
 
 	waited := map[string]bool{}
-	waitedPlan, stoppedForPlan := false, false
+	waitedPlan, stoppedForPlan, offeredHosted := false, false, false
 	for attempt := 1; attempt <= 10; attempt++ {
 		p, err := e.Client.CreateProject(ctx, req)
 		if err != nil && ctx.Err() != nil {
@@ -2246,7 +2256,25 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 				// The host is still installing (I-1700): said once, and
 				// the wait below lasts until it registers.
 				pr.Fail()
-				_, _ = fmt.Fprintln(e.ErrOut, l)
+				if !offeredHosted && opts.Host == "" && p.WaitingForHost.HostedAllowed && e.canOfferHosted() {
+					// Or repose's servers now (I-1740): a yes takes the
+					// waiting create back and makes it there instead.
+					offeredHosted = true
+					ok, aerr := askHosted(ctx, l+"\n"+hostedQuestion)
+					if aerr != nil {
+						return nil, aerr
+					}
+					if ok {
+						if _, err := e.Client.DestroyProject(ctx, p.ID); err != nil {
+							return nil, err
+						}
+						req.Placement, req.Host = "hosted", ""
+						attempt--
+						continue
+					}
+				} else {
+					_, _ = fmt.Fprintln(e.ErrOut, l)
+				}
 			}
 			pr.Phase("Creating "+p.Slug, createdLabel(p, class))
 			if opts.Size != "" && unsized(p) {
@@ -2271,8 +2299,18 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			return p, nil
 		}
 		if noPlanYet(err) && !waitedPlan {
-			// No plan yet (I-634): wait for the checkout, then create.
 			waitedPlan = true
+			// No plan and no host yet: ask where it runs (I-1750), unless
+			// --host said.
+			if opts.Host == "" {
+				if ok, ferr := firstRunPlace(ctx, e, req.Name, pr); ferr != nil {
+					return nil, ferr
+				} else if ok {
+					attempt--
+					continue
+				}
+			}
+			// No plan yet (I-634): wait for the checkout, then create.
 			if ok, werr := waitForPlan(ctx, e, pr); werr != nil {
 				return nil, werr
 			} else if ok {
@@ -2295,7 +2333,24 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 			return nil, exitf(ExitPaymentRequired, "%s", paymentRequiredMessage(apiErr))
 		}
 		if errors.As(err, &apiErr) && apiErr.Code == "capacity" {
-			return nil, exitf(ExitCapacity, "%s", createRefusal(apiErr, opts.Host))
+			ownTried := req.Placement != "hosted" && ownRefused(ctx, e, apiErr, opts.Host)
+			if !offeredHosted && offersHosted(apiErr, opts.Host, ownTried) && e.canOfferHosted() {
+				// The account's own host cannot take it now (I-1740): said
+				// in one line, and repose's servers offered instead of a
+				// refusal.
+				offeredHosted = true
+				pr.Fail()
+				if ok, aerr := askHosted(ctx, refusalLine(apiErr)+"\n"+hostedQuestion); aerr != nil {
+					return nil, aerr
+				} else if ok {
+					req.Placement, req.Host = "hosted", ""
+					attempt--
+					continue
+				}
+				// A no is exit 1, as every question's no (I-614).
+				return nil, exitf(ExitGeneric, "Not created.")
+			}
+			return nil, exitf(ExitCapacity, "%s", createRefusal(apiErr, opts.Host, ownTried))
 		}
 		if errors.As(err, &apiErr) && apiErr.Code == "conflict" {
 			// A name held by a project still being destroyed (`repose rm`
@@ -2381,29 +2436,114 @@ const hostRepose = "repose"
 // `capacity` (DECISIONS I-1390). The api's own words name the cause: a
 // host of the user's that has not registered or answered, or a fleet
 // with no room. When it is the user's host and their plan sells memory
-// on repose's servers, the way out is named, unless --host already
-// chose; a fleet with no room keeps I-724's sentence, the one lever that
-// works for it.
-func createRefusal(apiErr *APIError, host string) string {
+// on repose's servers, the way out is named in one line, the same line
+// for every refusal that can be offered (hostedHint), unless --host
+// already chose; a fleet with no room keeps I-724's sentence, the one
+// lever that works for it. ownTried is whether a host of the user's own
+// is what refused (ownRefused): when repose's servers refused, they are
+// not a way out.
+func createRefusal(apiErr *APIError, host string, ownTried bool) string {
 	reason, _ := apiErr.Detail["reason"].(string)
 	if reason == "no_runtime_host" {
 		// No host runs this kind of machine (I-1464): stopping one frees
-		// nothing, so the room sentence would be false (I-1538).
-		next := ""
-		if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && host == "" {
-			next = "`repose run --host " + hostRepose + "` tries repose's servers."
+		// nothing, so the room sentence would be false (I-1538). Repose's
+		// servers are named when the plan runs machines there and they did
+		// not refuse it already, --host naming a host of the user's
+		// included; otherwise the one thing left is to tell us.
+		if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && ownTried {
+			return plainLines(noRuntimeHost, hostedHint)
 		}
-		return withNext(noRuntimeHost, next)
+		return noRuntimeHost + "\n" + noRuntimeHostAction
 	}
 	if reason != "no_own_host" {
 		return capacityRefusal(apiErr)
 	}
 	alt := ""
-	if allowed, _ := apiErr.Detail["hosted_allowed"].(bool); allowed && host == "" {
-		alt = "run it on repose's servers: repose run --host " + hostRepose
+	if offersHosted(apiErr, host, true) {
+		alt = hostedHint
+	} else if offlineAlone(apiErr) {
+		// With no other way out, the host's state and its one action
+		// (I-1740): the api's sentence says only how long it has been
+		// quiet.
+		alt = offlineAction
 	}
 	return plainLines(apiErr.Message, alt)
 }
+
+// hostedHint is the offer of repose's servers off a terminal, where
+// hostedQuestion cannot be asked: one line, the same for every refusal
+// that can be offered.
+const hostedHint = "run it on repose's servers: repose run --host " + hostRepose
+
+// noRuntimeHostAction is what is left when no host the account may use
+// runs its kind of machine: hosts run the kinds they were set up for, so
+// it is ours to fix (troubleshooting.md).
+const noRuntimeHostAction = "Tell us on the feedback board: https://repose.fider.io"
+
+// refusalLine is a refusal the offer follows, as the line before the
+// question.
+func refusalLine(apiErr *APIError) string {
+	if reason, _ := apiErr.Detail["reason"].(string); reason == "no_runtime_host" {
+		return noRuntimeHost
+	}
+	return plainLines(apiErr.Message, "")
+}
+
+// ownRefused is whether a host of the account's own is what refused a
+// create: always for no_own_host, and for no_runtime_host when the
+// create went to the account's hosts (newOnOwnHost), not to repose's
+// servers. The api's no_runtime_host does not say which refused.
+func ownRefused(ctx context.Context, e *Env, apiErr *APIError, host string) bool {
+	switch reason, _ := apiErr.Detail["reason"].(string); reason {
+	case "no_own_host":
+		return true
+	case "no_runtime_host":
+		_, own := newOnOwnHost(ctx, e, host)
+		return own
+	}
+	return false
+}
+
+// offlineAction is the one thing to do about a host of your own that
+// has stopped answering (I-1742).
+const offlineAction = "switch it on, or wake it from sleep"
+
+// offlineAlone is whether the refusal is about one host, and that host
+// is offline: the api's host_count says host_state is the whole story
+// (I-1742). An api older than that sends no host_count, and nothing is
+// added.
+func offlineAlone(apiErr *APIError) bool {
+	n, _ := apiErr.Detail["host_count"].(float64)
+	state, _ := apiErr.Detail["host_state"].(string)
+	return n == 1 && state == "unreachable"
+}
+
+// offersHosted is whether a create refused by the account's own host
+// may be made on repose's servers instead (I-1740): the host refused
+// it (full, offline, never installed, or it does not run the account's
+// kind of machine, ownTried), the plan runs machines there, and --host
+// did not name a place.
+func offersHosted(apiErr *APIError, host string, ownTried bool) bool {
+	reason, _ := apiErr.Detail["reason"].(string)
+	allowed, _ := apiErr.Detail["hosted_allowed"].(bool)
+	return (reason == "no_own_host" || reason == "no_runtime_host") && ownTried && allowed && host == ""
+}
+
+// hostedQuestion is that offer.
+const hostedQuestion = "Run it on repose's servers instead? [y/N] "
+
+// askHosted asks the offer and reads the answer; tests replace it.
+var askHosted = func(ctx context.Context, prompt string) (bool, error) {
+	return askYesNoFrom(ctx, os.Stdin, os.Stderr, prompt, false)
+}
+
+// canAskHosted is whether there is somebody at a terminal to ask;
+// tests replace it.
+var canAskHosted = func() bool { return canPrompt(os.Stdin) && isatty(os.Stderr) }
+
+// canOfferHosted is whether this command may ask: a terminal, and not
+// --json, whose caller reads the refusal instead.
+func (e *Env) canOfferHosted() bool { return !e.JSON && canAskHosted() }
 
 // capacityRefusal is the sentence for a `capacity` refusal with no next
 // step to add: the api's own words when the user's own host refused

@@ -1,10 +1,9 @@
-// Landing page contract: 6-chapter layout (Hero + HeroVisual, 01 How it works
-// ScrollWheel, 02 Safety Wreck, 03 Your hardware (I-1674; its Mac figures behind
-// MAC_DESIGN2_LIVE), 04 Pricing +
-// the Mac mini or Linux server row, 05 Start
-// with a Cloud / Your machine toggle), live pricing from lib/plans.ts +
-// GET /public/seats, strict honesty rules, zero horizontal overflow, and
-// preserved `?hero=orbitv1` gallery contract.
+// Landing page contract (I-1730): the hero with the dashboard picture, 01
+// Always on, 02 Your hardware (I-1674; its Mac figures behind
+// MAC_DESIGN2_LIVE), 03 Unlimited agents, 04 No lock-in, 05 Pricing + the
+// Your machine row, 06 Start with a Cloud / Your machine toggle; live pricing
+// from lib/plans.ts + GET /public/seats, strict honesty rules and zero
+// horizontal overflow.
 import { test, expect } from '@playwright/test';
 import { setBilling, resetBilling, cleanSlate } from './helpers';
 import {
@@ -55,8 +54,8 @@ test('the pricing section shows the three plans and what each runs at once', asy
 	await expect(pricing.getByTestId('mem-plus')).toContainText('Four 4 GB sandboxes');
 	await expect(pricing.getByTestId('mem-pro')).toContainText('Eight 4 GB sandboxes');
 	await expect(pricing.locator('[data-testid="mem-solo"] .mem-bar i.on')).toHaveCount(2);
-	// The seats line and the button stay in pricing (owner, 2026-11-22; I-1552).
-	await expect(page.getByTestId('seats-line')).toHaveText('18 cloud seats left');
+	// The button stays in pricing; the seats-left line is gone (I-1730, amends I-290).
+	await expect(page.getByTestId('seats-line')).toHaveCount(0);
 	await expect(pricing.getByRole('link', { name: 'Start a free week' })).toBeVisible();
 	await expect(pricing.locator('.pricing-lead')).toHaveText(
 		"Stopped sandboxes don't count against your memory."
@@ -73,11 +72,11 @@ test('the pricing section offers a Mac mini or Linux server as a flush row under
 	const pricing = page.locator('#pricing');
 	const own = pricing.getByTestId('plan-own');
 	await expect(own.getByRole('heading', { level: 3, name: 'Your machine' })).toBeVisible();
-	await expect(own.locator('.hw-price .n')).toHaveText('$10');
+	await expect(own.locator('.hw-price .n')).toHaveText('Free');
 	await expect(own).toContainText(
-		'Any number of hosts you own. Each runs as many sandboxes as its memory and disk hold. Every cloud plan includes them.'
+		'Bring your own x86 server or Mac mini: run as many sandboxes as its memory and disk hold.'
 	);
-	await expect(own).not.toContainText(/own hardware|box you own|x86/i);
+	await expect(own).not.toContainText(/own hardware|box you own/i);
 	await expect(own.locator(':is(a, button)')).toHaveCount(0);
 	await expect(pricing.locator('[data-testid^="plan-"] h3.p-name')).toHaveCount(3);
 	// The plan cells' canvas: no fill of its own, one rule above, no box.
@@ -101,25 +100,6 @@ test('with no founding places left, Solo shows $49 and no founding line', async 
 	await expect(solo.locator('.p-then')).toHaveCount(0);
 	await expect(solo.locator('.p-price .was')).toHaveCount(0);
 	await setBilling({ founding_left: 30 });
-});
-
-test('one seat free: the line is singular', async ({ page }) => {
-	await setBilling({ seats: { total: 30, held: 29, waiting: 0 } });
-	await page.goto('/');
-	await expect(page.getByTestId('seats-line')).toHaveText('1 cloud seat left');
-	await resetBilling();
-});
-
-test('when full, the line says so with the number waiting and notes your own machine has no waitlist', async ({
-	page
-}) => {
-	await setBilling({ seats: { total: 30, held: 30, waiting: 41 } });
-	await page.goto('/');
-	const pricing = page.locator('#pricing');
-	await expect(pricing.getByRole('link', { name: 'Start a free week' })).toBeVisible();
-	await expect(page.getByTestId('seats-line')).toHaveText(
-		'Cloud full for now, 41 waiting. Your machine has no waitlist.'
-	);
 });
 
 test('the start section toggles between Cloud and your machine and copies commands cleanly', async ({
@@ -158,27 +138,23 @@ test('the start section toggles between Cloud and your machine and copies comman
 	expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('repose host add');
 });
 
-// The install command shows twice, under the hero's buttons and as the first
-// step (I-843, kept by the owner in I-1552). Its copy button copies the exact
+// The install command shows once, as the first step; the hero has a button
+// that copies it (I-843, I-1552 amended by I-1730). Both copy the exact
 // command without the `$ ` prompt.
-test('the install command shows in the hero and the first step, and copies cleanly', async ({
-	page,
-	context
-}) => {
+test('the hero copies the install command the first step shows', async ({ page, context }) => {
 	await context.grantPermissions(['clipboard-read', 'clipboard-write']);
 	await page.goto('/');
 	const install = 'curl -fsSL https://repose.run/install.sh | sh';
-	await expect(page.locator('.hero .hero-install .code-copy .line')).toContainText(install);
 	await expect(page.locator('.steps li').first().locator('.code-copy')).toContainText(install);
 	expect(
 		await page.locator('main').evaluate((m, i) => m.textContent!.split(i).length - 1, install)
-	).toBe(2);
+	).toBe(1);
 	const button = page.locator('.hero').getByRole('button', { name: 'Copy the install command' });
 	await button.click();
 	expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(install);
 });
 
-test('the headline aligns with the logo edge and sits beside the HeroVisual from 1024px', async ({
+test('the headline aligns with the logo edge and the dashboard picture sits under the hero copy', async ({
 	page
 }) => {
 	for (const width of [390, 768, 1024, 1440]) {
@@ -192,12 +168,10 @@ test('the headline aligns with the logo edge and sits beside the HeroVisual from
 			.boundingBox())!;
 		const headline = (await page.locator('h1').boundingBox())!;
 		expect(Math.abs(logo.x - headline.x), `at ${width}`).toBeLessThanOrEqual(2);
-		const hv = (await page.locator('.hero .hv').boundingBox())!;
-		if (width >= 1024) {
-			expect(hv.x, `at ${width}`).toBeGreaterThan(headline.x + headline.width - 10);
-		} else {
-			expect(hv.y, `at ${width}`).toBeGreaterThan(headline.y + headline.height);
-		}
+		const shot = (await page.locator('.hero .lh-shot').boundingBox())!;
+		const lead = (await page.locator('.hero .hk-lead').boundingBox())!;
+		expect(shot.y, `at ${width}`).toBeGreaterThan(lead.y + lead.height);
+		expect(shot.y, `at ${width}`).toBeGreaterThan(headline.y + headline.height);
 	}
 });
 
@@ -215,14 +189,19 @@ test('the page never scrolls sideways', async ({ page }) => {
 test('one numbering: the chapters and start steps', async ({ page }) => {
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await page.goto('/');
-	await expect(page.locator('#agents .sw-desktop .num')).toHaveText('01 Setup');
-	await expect(page.locator('main .band > .head > .num')).toHaveText([
-		'02 Safety',
-		'03 Your hardware',
-		'04 Pricing',
-		'05 Start'
+	// Chapter numbers are two digits; a part's own (1.1, 2.1) is not a chapter.
+	await expect(page.locator('main .band .num').filter({ hasText: /^\d{2}\D/ })).toHaveText([
+		/^01\s*Always on$/,
+		/^02\s*Your hardware$/,
+		/^03\s*Unlimited agents$/,
+		/^04\s*No lock-in$/,
+		/^05\s*Pricing$/,
+		/^06\s*Start$/
 	]);
-	// The steps are an ordered list; they carry no 4.n numbers of their own.
+	await expect(page.locator('#hardware .num').filter({ hasText: /^\d\.\d/ })).toHaveText(
+		MAC_DESIGN2_LIVE ? [/^2\.1/, /^2\.2/, /^2\.3/, /^2\.4/] : []
+	);
+	// The steps are an ordered list; they carry no numbers of their own.
 	await expect(page.locator('.steps .step-title .label')).toHaveCount(0);
 	await expect(page.locator('.steps .step-title')).toHaveText([
 		'Install',
@@ -251,25 +230,12 @@ test('the hero and own-hardware copy uphold the product rules and stay honest', 
 	);
 	await expect(page.locator('.hero .eyebrow')).toHaveCount(0);
 	await expect(page.getByRole('heading', { level: 1 })).toHaveText('A sandbox per repo, with undo');
-	await expect(page.locator('.hero .hk-lead')).toContainText('a Linux VM set up like your laptop');
-	await expect(page.locator('.hero .hk-lead')).toContainText('Mac mini or Linux server');
+	await expect(page.locator('.hero .hk-lead')).toContainText('isolated Linux VMs');
+	await expect(page.locator('.hero .hk-lead')).toContainText('x86 server or Mac mini');
 	await expect(page.locator('.hero .hk-lead')).toContainText('full permissions');
-	await expect(page.locator('.hero .hero-meta')).toContainText('7 days free');
-	await expect(page.locator('.hero .hero-meta')).toContainText('Cloud from $39/mo');
-	await expect(page.locator('.hero .hero-meta')).toContainText(
-		'Your Mac mini or Linux server $10/mo'
-	);
-	// The agents are drawn by their marks alone, named only for hover and screen readers.
-	const agents = page.locator('.hero .hv .hv-agents li');
-	await expect(agents).toHaveCount(5);
-	await expect(agents).toHaveText(['', '', '', '', '']);
-	expect(await agents.evaluateAll((l) => l.map((e) => e.getAttribute('title')))).toEqual([
-		'Claude Code',
-		'Codex',
-		'opencode',
-		'Gemini CLI',
-		'pi'
-	]);
+	await expect(page.locator('.hero .hero-meta')).toContainText('7 days free on cloud');
+	await expect(page.locator('.hero .hero-meta')).toContainText('Free on your own host');
+	await expect(page.locator('.hero .hero-meta')).toContainText('Apache 2.0');
 	// No start time or Mac memory-sizing claims on own hardware (ENG-70, ENG-91).
 	const ownNote = (await page.locator('#parts').textContent())!;
 	for (const implied of [/\bseconds\b/, /\bminutes\b/, /\d+\s?GB of memory\b/])
@@ -286,8 +252,6 @@ test('the hero and own-hardware copy uphold the product rules and stay honest', 
 		'—'
 	])
 		expect(text).not.toContain(gone);
-	// "Own hardware" is the plan's billing name; the landing says what the machine is.
-	expect(text).not.toMatch(/own hardware/i);
 	for (const claim of [
 		/burst/i,
 		/bare metal/i,
@@ -298,91 +262,28 @@ test('the hero and own-hardware copy uphold the product rules and stay honest', 
 		expect(text).not.toMatch(claim);
 });
 
-test('the hero visual renders cleanly and holds zero animations under reduced motion', async ({
-	browser
-}) => {
-	const context = await browser.newContext({
-		reducedMotion: 'reduce',
-		viewport: { width: 1440, height: 900 }
-	});
-	const page = await context.newPage();
-	await page.goto('/');
-	const hv = page.locator('.hero .hv');
-	await expect(hv).toHaveAttribute('aria-label', /SSH keys and documents stay on the laptop/);
-	await expect(hv).toContainText('Your laptop');
-	await expect(hv).toContainText('repose run');
-	await expect(hv).toContainText('snapshots');
-	const pane = (await hv.boundingBox())!;
-	expect(pane.height).toBeLessThanOrEqual(900 - 64);
-	expect(await page.evaluate(() => document.getAnimations().length)).toBe(0);
-	await context.close();
-});
-
-test('the Orbit keeps its contract as a gallery candidate', async ({ browser }) => {
-	const context = await browser.newContext({
-		reducedMotion: 'reduce',
-		viewport: { width: 1440, height: 900 }
-	});
-	const page = await context.newPage();
-	await page.goto('/?hero=orbitv1');
-	const orb = page.locator('.hero .orb');
-	await expect(orb).toHaveAttribute('role', 'img');
-	await expect(orb).toHaveAttribute('aria-label', /^repose in the middle: one always-on machine\./);
-	await expect(orb).toHaveAttribute(
-		'aria-label',
-		/Claude Code, Codex, opencode, Gemini CLI and pi/
-	);
-	await expect(orb.locator('.ag .nm')).toHaveText([
-		'Claude Code',
-		'Codex',
-		'opencode',
-		'Gemini CLI',
-		'pi'
-	]);
-	await expect(orb.locator('.ag .bub svg')).toHaveCount(5);
-	await expect(orb.locator('.ag.active')).toHaveCount(1);
-	await expect(orb.locator('.wake .chip')).toHaveText([
-		'every night at 2',
-		'an alert goes off',
-		'a webhook arrives'
-	]);
-	await expect(orb.locator('.carry .chip')).toHaveText([
-		'your code, tools, logins',
-		'your secrets'
-	]);
-	await expect(orb.locator('.phone .q')).toHaveText('Roll back the last deploy?');
-	const text = (await orb.textContent())!;
-	for (const jargon of [/repose run/, /[A-Z]+_[A-Z]+/]) expect(text).not.toMatch(jargon);
-	const box = (await orb.boundingBox())!;
-	expect(box.height).toBeLessThanOrEqual(900 - 64);
-	expect(await page.evaluate(() => document.getAnimations().length)).toBe(0);
-	await expect(page.locator('.orb-frame')).not.toHaveAttribute('data-motion', 'play');
-	await context.close();
-});
-
-test('03 Your hardware says what ships for a box you own, and the Mac figures only behind their switch', async ({
+test('02 Your hardware says what ships for a box you own, and the Mac figures only behind their switch', async ({
 	page
 }) => {
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await page.goto('/');
 	const hw = page.locator('section#hardware');
-	await expect(hw.getByRole('heading', { level: 2 })).toHaveText('Run it on hardware you own');
+	await expect(hw.getByRole('heading', { level: 2 })).toHaveText(
+		'Run it on hardware you already own'
+	);
 	await expect(hw.getByRole('link', { name: 'What it needs' })).toHaveAttribute(
 		'href',
 		'/docs/own-hardware'
 	);
-	await expect(hw.locator('.yh .item-title')).toHaveText([
-		'Add a box you already have',
-		'Sandboxes share its memory',
-		'Reach it from anywhere'
+	await expect(hw.locator('.yh-list strong')).toHaveText([
+		'Your own hardware is already fast enough.',
+		'Reach it from anywhere.',
+		'Real physical cores.'
 	]);
-	await expect(hw.locator('.yh')).toContainText('your new sandboxes go there');
-	await expect(hw.locator('.yh')).toContainText('repose ls shows what each one uses');
-	// Checked against own-hardware.md for both an x86 box and a Mac (I-1674): none of
-	// these is true of both without a condition, so none is on the page.
+	await expect(hw.locator('.yh-list')).toContainText('first host free, no per-minute meter');
+	await expect(hw.locator('.yh-bars')).toContainText('Build speed');
 	for (const cut of [/one command/, /every new sandbox/, /1 GB is free/, /hands? back/])
 		expect((await hw.locator('.yh').textContent())!).not.toMatch(cut);
-	await expect(hw.locator('.yh')).toContainText('ssh your-project.repose');
 	// Design 2 is not shipped: with the switch off nothing of it is on the page.
 	await expect(hw.getByTestId('mac-figures')).toHaveCount(MAC_DESIGN2_LIVE ? 1 : 0);
 	if (!MAC_DESIGN2_LIVE) {
@@ -390,6 +291,19 @@ test('03 Your hardware says what ships for a box you own, and the Mac figures on
 		for (const held of ['host restart', 'own VM', 'APFS', /\bseconds?\b/])
 			expect(text).not.toMatch(held);
 	}
+});
+
+test('03 Unlimited agents shows the idle states', async ({ page }) => {
+	await page.goto('/');
+	const idle = page.getByTestId('idle-tiers');
+	await expect(idle.locator('.it-badge')).toHaveText([
+		'active',
+		'paused',
+		'frozen',
+		'frozen',
+		'stopped'
+	]);
+	await expect(idle).toContainText('Idle sandboxes pause, then freeze to disk, freeing memory');
 });
 
 test('the Mac part draws every figure from lib/data/mac-figures.ts and says where it was measured', async ({
