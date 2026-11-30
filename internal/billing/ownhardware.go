@@ -63,6 +63,7 @@ const OwnTrialHosts = 3
 // changes. 30 days is the proposal's figure (§3.1), the time a plan's
 // snapshots are kept after it ends, and longer than a holiday.
 const LapsedHostDays = 30
+
 // StopReasonOwnTrial is the end of an Own hardware trial with no plan.
 const StopReasonOwnTrial = "own_trial"
 
