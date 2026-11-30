@@ -199,14 +199,14 @@ are for the hardest work, builds, test suites and several agents at once.
 No class is "the class for agents" (DECISIONS I-1168).
 
 **Burst ceilings**, on a host with `repose.host.burst.enable` (DECISIONS
-I-1126; off on every host at the time of writing): tiny 2, small 4,
-large 6, xl 8. A guest cold-started there boots with that many vCPUs and its
-cgroup still starts at the base quota its class sells; hostd raises the
-quota toward the ceiling while the host's busy CPU stays under a gate,
-and cuts every guest to its base in one tick when it does not. The vCPU
-column above is what the class sells, and it is the only number
-placement, the seat count and the cgroup weight read. Memory does not
-burst.
+I-1126, I-1798; on for host-02): tiny 2, small 4, large 6, xl 8. A guest
+cold-started there boots with that many vCPUs and runs with no CPU cap. A
+busy host is divided by the guests' cgroup weights, in proportion to the
+cores each class sells, so every guest keeps at least its base; a guest is
+capped at its base only when its account is past the period's burst
+allowance or it is resting. The vCPU column above is what the class sells,
+and it is the only number placement, the seat count and the cgroup weight
+read. Memory does not burst.
 
 Volumes are thin-provisioned, resizable upward from the CLI. The plan's
 disk counts the bytes a volume holds (the thin volume's allocated blocks),

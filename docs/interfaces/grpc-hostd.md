@@ -498,8 +498,10 @@ ProcSample { string comm; uint64 cpu_ns_delta; uint64 rss_bytes; }  // comm only
 // not from the minute's average, which undercounts a guest that bursts in spurts.
 // hostd bounds it at (ceiling - base) x 66 s and the api clamps it again. Absent from
 // a hostd older than I-1126 and from every host without the `burst` feature, which
-// billing reads as no burst. burst_cap_millicores is the cap the controller has the
-// guest at now, in thousandths of a core; 0 on a host that runs no controller.
+// billing reads as no burst. burst_cap_millicores is the most CPU the guest may use now,
+// in thousandths of a core: its class ceiling while it runs uncapped, its base while
+// its account is past the allowance or it is resting (I-1798); 0 on a host that runs
+// no controller.
 HostSample { uint64 mem_free; uint64 pool_free; double load1; uint32 builds_running; }
 ```
 
