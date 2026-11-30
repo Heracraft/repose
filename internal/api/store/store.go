@@ -68,7 +68,7 @@ type User struct {
 	CreatedAt         time.Time  `db:"created_at"`
 	UpdatedAt         time.Time  `db:"updated_at"`
 	// OwnTrialEndsAt is the end of the account's Own hardware trial, set
-	// once by its first host added with no plan (0062, I-1814); nil when it
+	// once by its first host added with no plan (0064, I-1814); nil when it
 	// has not started. OwnTrialClosedAt is when its end was acted on.
 	OwnTrialEndsAt   *time.Time `db:"own_trial_ends_at"`
 	OwnTrialClosedAt *time.Time `db:"own_trial_closed_at"`
