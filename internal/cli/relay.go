@@ -107,7 +107,7 @@ func RelayCmd(ctx context.Context, e *Env, projectArg string, set *bool) error {
 		return writeJSONOut(e.Out, st)
 	}
 	if set != nil {
-		_, _ = fmt.Fprintf(e.Out, "The agent relay is now %s for %s.\n", onOff(st.On), project.Slug)
+		_, _ = fmt.Fprintf(e.Out, "Turned the agent relay %s for %s.\n", onOff(st.On), project.Slug)
 		return nil
 	}
 	noun := "messages"

@@ -21,7 +21,7 @@ import (
 // noRelay is the answer for a machine on the NixOS base, which has no
 // relay (CLI review P2-1): no switch to show or move.
 func noRelay(slug string) error {
-	return withDetail(errf("conflict", "%s runs the NixOS base, which has no agent relay", slug), map[string]any{"reason": "no_relay"})
+	return withDetail(errf("conflict", "there is no agent relay on %s, which runs the NixOS base", slug), map[string]any{"reason": "no_relay"})
 }
 
 // relaySenderSQL matches an agent_prompted summary the relay wrote.

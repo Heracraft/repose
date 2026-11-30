@@ -27,7 +27,7 @@ func (f *Fake) relayState(p *project) map[string]any {
 // noRelay is the api's refusal for a machine on the NixOS base, which
 // has no relay.
 func noRelay(p *project) *apiError {
-	return errf("conflict", "%s runs the NixOS base, which has no agent relay", p.Slug).withDetail(map[string]any{"reason": "no_relay"})
+	return errf("conflict", "there is no agent relay on %s, which runs the NixOS base", p.Slug).withDetail(map[string]any{"reason": "no_relay"})
 }
 
 func (f *Fake) getRelay(w http.ResponseWriter, r *http.Request) *apiError {
