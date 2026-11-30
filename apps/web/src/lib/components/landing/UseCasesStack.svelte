@@ -390,7 +390,7 @@
 		border-radius: 7px;
 		background: var(--hk-surface);
 		padding: 0.75rem 0.875rem;
-		opacity: 0.6;
+		opacity: 0.9;
 	}
 	.uc-bg-fade {
 		mask-image: linear-gradient(90deg, #000 66%, transparent 100%);
@@ -487,7 +487,7 @@
 		padding: 0.25rem 0.65rem;
 		border-radius: 5px;
 		background: var(--pic-accent);
-		color: #fff;
+		color: var(--hk-surface);
 		font-size: 0.75rem;
 		font-weight: 500;
 	}

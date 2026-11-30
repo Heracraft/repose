@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1215 entries.
+1216 entries.
 
 ## Scope
 
@@ -1247,3 +1247,4 @@ pointer, not a summary.
 - **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40252
 - **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40260
 - **I-1812** The dashboard's origin and its www twin carry credentials; every other origin stays `*`, and the fake api mirrors it (sw-browser, ENG-310, 2026-11-30) — L40273
+- **I-1830** The owner keeps the agent relay's three recommended defaults: decision 1 covers other agents' messages, a trigger run's agent does not send in v1, and the loop budget is a chain of 6 with 30 a pair an hour and 30 a minute per sender (lb-fixes, launch batch, 2026-11-30) — L40282

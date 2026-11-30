@@ -126,12 +126,7 @@
 				<div class="lh-act">
 					<div class="hero-btns">
 						{@render authAction('Start a free week', 'Open the dashboard', '/billing')}
-						<CopyButton
-							text={INSTALL_COMMAND}
-							label="Copy install command"
-							ariaLabel="Copy the install command"
-							size="lg"
-						/>
+						<CopyButton text={INSTALL_COMMAND} label="Copy install command" size="lg" />
 					</div>
 
 					<p class="hero-meta">

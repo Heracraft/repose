@@ -149,7 +149,7 @@ test('the hero copies the install command the first step shows', async ({ page, 
 	expect(
 		await page.locator('main').evaluate((m, i) => m.textContent!.split(i).length - 1, install)
 	).toBe(1);
-	const button = page.locator('.hero').getByRole('button', { name: 'Copy the install command' });
+	const button = page.locator('.hero').getByRole('button', { name: 'Copy install command' });
 	await button.click();
 	expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(install);
 });

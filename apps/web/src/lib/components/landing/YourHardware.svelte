@@ -135,7 +135,7 @@
 	}
 	.yh-cue--cloud {
 		color: var(--pic-accent);
-		opacity: 0.78;
+		opacity: 0.95;
 	}
 	.yh-track {
 		display: block;
