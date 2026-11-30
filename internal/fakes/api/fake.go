@@ -99,7 +99,7 @@ type Options struct {
 	NoProjectOpID bool
 	// ViewOrigins, when set, are the only origins answered by name with
 	// Allow-Credentials, every other origin gets `*`, as the real api does
-	// with httpapi.DashboardOrigins(DASHBOARD_URL) (ENG-310). Nil keeps
+	// with httpapi.DashboardOrigins(DASHBOARD_URL) (I-1812). Nil keeps
 	// the old answer: any Origin echoed, for a harness that serves the
 	// dashboard from wherever it likes.
 	ViewOrigins []string

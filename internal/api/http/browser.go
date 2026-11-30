@@ -550,7 +550,7 @@ func (v *viewStream) flush(ctx context.Context, n int64) (int64, error) {
 }
 
 // DashboardOrigins is the browser origins the dashboard is served from,
-// given DASHBOARD_URL: its own origin and its www twin (ENG-310). They are
+// given DASHBOARD_URL: its own origin and its www twin (DECISIONS I-1812). They are
 // the origins the view's stream route accepts an upgrade from -- the
 // ticket rides a cookie, so it is ambient, and the Origin check is what
 // stops another site from opening a stream with it (DECISIONS I-1216) --

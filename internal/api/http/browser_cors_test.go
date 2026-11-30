@@ -8,7 +8,7 @@ import (
 	httpapi "github.com/heracraft/repose/internal/api/http"
 )
 
-// ENG-310: the dashboard is served from DASHBOARD_URL and from its www
+// DECISIONS I-1812 (ENG-310): the dashboard is served from DASHBOARD_URL and from its www
 // twin, and the view's mint is a credentialed fetch. A browser refuses a
 // credentialed answer that says `*`, the fetch throws, and the page shows
 // "Cannot reach the API". So both origins get their own name back with
