@@ -103,6 +103,8 @@ The scope each route needs. `:id` is a project's id, which `GET /projects` lists
 | `POST /me/connectors/:name/check`                 | none: log in                                                                  |
 | `PUT /me/connectors/:name/projects`               | none: log in                                                                  |
 | `PUT /me/connectors/:name/standing`               | none: log in                                                                  |
+| `GET /connectors/github/install-url`              | none: log in                                                                  |
+| `POST /connectors/github/setup`                   | none: log in                                                                  |
 | `POST /projects/:id/connector-grants`             | none: log in                                                                  |
 | `DELETE /projects/:id/connector-grants/:grant_id` | none: log in                                                                  |
 | `POST /projects`                                  | `projects`                                                                    |
