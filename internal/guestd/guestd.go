@@ -221,7 +221,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.sampler = sample.NewHandler(paths, s.watcher, log, cfg.Now)
 	s.exec = exec.New(paths, runner, log)
-	s.authShare = &authshare.Keeper{Paths: paths, Run: runner, Log: log, Now: cfg.Now}
+	s.authShare = &authshare.Keeper{Paths: paths, Log: log, Now: cfg.Now, Every: authshare.Interval}
 	s.menu = config.New(paths, runner, cfg.MenuPortWait, log)
 	s.warn = warn.New(paths, s.Warn, log, cfg.Now)
 

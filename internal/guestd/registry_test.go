@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	"github.com/heracraft/repose/internal/guestd/authshare"
 	"github.com/heracraft/repose/internal/guestd/hooks"
 	"github.com/heracraft/repose/internal/guestd/questions"
 	"github.com/heracraft/repose/internal/guestd/sample"
@@ -115,4 +117,20 @@ func TestDesktopQuestionCarriesItsAgentAndClosesOnPrompt(t *testing.T) {
 		q := n.GetQuestion()
 		return q.GetQuestionId() == st.ID && q.GetReason() == questions.ReasonTerminal && q.GetAgentId() == id
 	})
+}
+
+// TestGuestdRunsTheLoginKeeper (I-1780, cr-login): guestd starts the
+// login-share keeper with the server.
+func TestGuestdRunsTheLoginKeeper(t *testing.T) {
+	old := authshare.Interval
+	authshare.Interval = 10 * time.Millisecond
+	t.Cleanup(func() { authshare.Interval = old })
+	h := newHarness(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for h.srv.authShare.Checks.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the keeper never looked")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
