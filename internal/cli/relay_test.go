@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	fakeapi "github.com/heracraft/repose/internal/fakes/api"
 	"strings"
 	"testing"
 )
@@ -39,5 +41,30 @@ func TestRelayShowsAndSwitches(t *testing.T) {
 	}
 	if got := out.buf.String(); got != "{\n  \"on\": false,\n  \"messages_24h\": 1\n}\n" {
 		t.Fatalf("json = %q", got)
+	}
+}
+
+// rv-cli pass 2 P3-2: an api refusal that opens with the project's name
+// keeps the name as the user wrote it; the CLI capitalises a sentence,
+// never a user's name ("todo-app" had a hyphen and was spared; a plain
+// slug was not). The name is the one the CLI resolved the project by.
+func TestARefusalKeepsTheProjectsName(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	t.Cleanup(fake.Close)
+	e := newLifecycleEnv(t, fake)
+	p, err := e.Client.CreateProject(context.Background(), CreateProjectRequest{Name: "nixapp", Class: "large"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = RelayCmd(context.Background(), e, p.Name, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("relay on nix: %v", err)
+	}
+	if got := apiRefusal(apiErr); got != "nixapp runs the NixOS base, which has no agent relay." {
+		t.Fatalf("refusal = %q", got)
+	}
+	if got := capitalFirst("the machine is not running"); got != "The machine is not running" {
+		t.Fatalf("a plain sentence = %q", got)
 	}
 }

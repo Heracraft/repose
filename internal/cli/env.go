@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -342,13 +343,34 @@ func apiRefusal(apiErr *APIError) string {
 }
 
 // capitalFirst capitalises a sentence's first letter, unless its first
-// word is a name (a machine's or a host's: a hyphen or a digit in it),
-// which is written as the user wrote it: "E2e-rc-f2 has no usable volume"
-// (review-cli, 2026-11-27).
+// word is a name, which is written as the user wrote it: one with a
+// hyphen or a digit in it ("e2e-rc-f2 has no usable volume", review-cli
+// 2026-11-27), or a project's name or slug this run has seen from the
+// api ("nixapp runs the NixOS base", rv-cli pass 2 P3-2).
 func capitalFirst(m string) string {
 	first, _, _ := strings.Cut(m, " ")
-	if strings.ContainsAny(first, "-0123456789_") {
+	first = strings.TrimRight(first, ":,;.")
+	if strings.ContainsAny(first, "-0123456789_") || knownName(first) {
 		return m
 	}
 	return strings.ToUpper(m[:1]) + m[1:]
+}
+
+// names are the project names and slugs this run of the CLI has read
+// from the api, which capitalFirst leaves as they are. One run is one
+// command, so the set is the command's own.
+var names sync.Map
+
+// noteNames remembers names the api answered with.
+func noteNames(ns ...string) {
+	for _, n := range ns {
+		if n != "" {
+			names.Store(n, true)
+		}
+	}
+}
+
+func knownName(s string) bool {
+	_, ok := names.Load(s)
+	return ok
 }
