@@ -22,6 +22,7 @@
   form nobody reads.
 -->
 <script lang="ts">
+	import { agentName } from '$lib/agents';
 	import { untrack } from 'svelte';
 	import { putTrigger, putWebhook } from '$lib/api/client';
 	import { toastApiError } from '$lib/api/toast';
@@ -463,8 +464,8 @@
 				<div class="tfield">
 					<label for="trigger-agent" class="hk-field-label">Agent</label>
 					<select id="trigger-agent" class="hk-select" bind:value={agent}>
-						<option value="">{project.agent_default} (the project's)</option>
-						{#each AGENTS as a (a)}<option value={a}>{a}</option>{/each}
+						<option value="">{agentName(project.agent_default)} (the project's)</option>
+						{#each AGENTS as a (a)}<option value={a}>{agentName(a)}</option>{/each}
 					</select>
 				</div>
 				<div class="tfield">

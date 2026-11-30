@@ -571,7 +571,8 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
      servers itself, with the same rule. Every write agent-setup makes to
      `~/.claude.json` holds Claude Code's lock `~/.claude.json.lock`.
    - `codex`: `~/.codex/config.toml` gains `notify = ["repose-hook"]`
-     unless a `notify` key exists, under `flock ~/.repose/mcp/.lock`.
+     unless a `notify` key exists or the file does not parse as TOML,
+     under `flock ~/.repose/mcp/.lock`.
      The prompt hook is not in the user's file: the base's
      `/etc/codex/config.toml` sets `[features] hooks = true` and a
      `[[hooks.UserPromptSubmit]]` running `repose-hook --agent codex`
@@ -619,7 +620,8 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
      `AGY_CLI_DISABLE_AUTO_UPDATE=true` (`1` still updates). A link setup owns by name is
      repointed only when it is dangling or points into `/etc/repose` or
      `/nix/store`; a link of the user's to anywhere else is left alone
-     (for every agent).
+     (for every agent), and said once per path
+     (`~/.local/state/repose/left-alone` lists the paths said).
    - every agent: last, `repose-mcp sync <agent>` where `repose-mcp`
      exists (DECISIONS I-555, "MCP registry").
 2. Set `TERM=tmux-256color` (when inside tmux), `COLORTERM=truecolor`,

@@ -139,3 +139,24 @@ func TestTriggerAddOverARouteThatForwardsAsks(t *testing.T) {
 		}
 	})
 }
+
+// TestTriggerAddAgyOnNixOSWritesNothing: on a NixOS machine an agy
+// trigger is refused before its prompt file is written into the machine
+// (review pass 1, rv-cli P3-3), in the api's sentence.
+func TestTriggerAddAgyOnNixOSWritesNothing(t *testing.T) {
+	ctx := context.Background()
+	fake := fakeapi.New(fakeapi.Options{})
+	t.Cleanup(fake.Close)
+	e, p := newRoundtripEnv(t, fake)
+	out := &discardWriter{}
+	e.Out, e.ErrOut = out, out
+	agy := "agy"
+	err := TriggersAddCmd(ctx, e, "", "nightly", TriggerAddOptions{Every: "daily 03:00", Prompt: "tidy up", Agent: &agy})
+	want := "Antigravity CLI is only on the Ubuntu base, and " + p.Slug + " runs the older NixOS base."
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	if ts, _ := e.Client.ListTriggers(ctx, p.ID); len(ts) != 0 {
+		t.Fatalf("a trigger was made: %+v", ts)
+	}
+}

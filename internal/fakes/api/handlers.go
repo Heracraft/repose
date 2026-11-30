@@ -78,6 +78,8 @@ type meView struct {
 	// Waitlist is the place on the waitlist, null when not waiting
 	// (DECISIONS I-269, I-290).
 	Waitlist *WaitlistPlace `json:"waitlist"`
+	// NewMachineRuntime is what a create without guest_runtime makes.
+	NewMachineRuntime string `json:"new_machine_runtime"`
 }
 
 // billingView is GET /me's billing block: a projection of the subscription
@@ -134,7 +136,10 @@ func (f *Fake) meOf(u *userRec) meView {
 		Limits:   f.meLimits(),
 		Notify:   notifyView{Email: u.NotifyEmail, HoldSeconds: u.NotifyHoldSeconds},
 		GitHub:   githubView{LoginCopy: u.GhLoginCopy, TokenExpiresAt: u.GhTokenExpiresAt},
-		Waitlist: f.bill.waitlist}
+		Waitlist: f.bill.waitlist, NewMachineRuntime: "nix"}
+	if f.defaultRuntime == "erofs" {
+		v.NewMachineRuntime = "erofs"
+	}
 	if u.NtfyURL != "" {
 		url := u.NtfyURL
 		v.Notify.NtfyURL = &url
@@ -541,11 +546,10 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 	if e != nil {
 		return e
 	}
-	if body.StartAgent {
-		agent := body.AgentDefault
-		if e := fakeAgentOnRuntime(agent, runtime); e != nil {
-			return e
-		}
+	// agent_default is refused for a new NixOS machine, started or not,
+	// in the api's create sentence.
+	if body.AgentDefault == "agy" && runtime != "erofs" {
+		return invalid("Antigravity CLI is only on the Ubuntu base, and new machines here run the older NixOS base. Choose another agent.").withDetail(map[string]any{"reason": "agent_not_on_base"})
 	}
 	if body.Multiplexer != nil {
 		if e := checkMultiplexer(*body.Multiplexer); e != nil {
@@ -859,6 +863,11 @@ func (f *Fake) patchProject(w http.ResponseWriter, r *http.Request) *apiError {
 		return e
 	}
 	// Checked before anything changes, as the api does.
+	if body.AgentDefault != nil {
+		if e := fakeAgentOnRuntime(*body.AgentDefault, p.GuestRuntime); e != nil {
+			return e
+		}
+	}
 	if body.Checkout != nil && !checkoutname.Valid(*body.Checkout) {
 		return invalid("checkout must be a folder name of letters, digits, '.', '_' and '-', at most 100 characters, or empty")
 	}

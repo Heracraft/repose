@@ -65,3 +65,40 @@ func TestCreateSendsDefaultAgent(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentFlagOneWording: run and triggers add refuse an --agent that is
+// not an agent in the same words (review pass 1, rv-cli P3-9).
+func TestAgentFlagOneWording(t *testing.T) {
+	aider := "aider"
+	err := TriggersAddCmd(context.Background(), &Env{}, "", "nightly", TriggerAddOptions{Every: "daily 03:00", Agent: &aider})
+	if err == nil || err.Error() != agentFlagError("aider") {
+		t.Fatalf("triggers add: %v, want %q", err, agentFlagError("aider"))
+	}
+	if got := agentFlagError("aider"); got != `--agent must be one of claude, opencode, codex, gemini, agy, pi, got "aider"` {
+		t.Fatalf("wording %q", got)
+	}
+}
+
+// TestCreateWithDefaultAgentAgyOnNixOS: config.toml's default_agent agy
+// where new machines run NixOS makes the machine with the api's default
+// and says so in one line; --agent agy is refused in the api's words
+// (review pass 1, rv-cli P3-1).
+func TestCreateWithDefaultAgentAgyOnNixOS(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	e := newLifecycleEnv(t, fake)
+	errOut := &discardWriter{}
+	e.ErrOut = errOut
+	e.Cfg.DefaultAgent = "agy"
+	p, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, newProgress(&discardWriter{}, false))
+	if err != nil || p.AgentDefault != "claude" {
+		t.Fatalf("default_agent agy: %v %+v", err, p)
+	}
+	if !strings.Contains(errOut.buf.String(), `default_agent = "agy" in config.toml is not used here`) {
+		t.Fatalf("no line said why: %q", errOut.buf.String())
+	}
+	_, err = createProjectForRun(context.Background(), e, "", RunOptions{Name: "other-app", Agent: "agy", SetAgent: true}, newProgress(&discardWriter{}, false))
+	if err == nil || !strings.Contains(err.Error(), "new machines here run the older NixOS base") {
+		t.Fatalf("--agent agy: %v", err)
+	}
+}

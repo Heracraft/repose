@@ -230,7 +230,18 @@ func TestAgentWindowCommandLooksForAgyFirst(t *testing.T) {
 	if c := agentWindowCommand("proj", "", "gemini", "~/proj", "gemini", "", "", mcpApprovals{}); strings.Contains(c, "command -v") {
 		t.Fatalf("gemini is on every base: %s", c)
 	}
-	if got := (&agentMissingError{agent: "agy"}).Error(); !strings.HasPrefix(got, "Antigravity CLI is not on this machine yet.") {
+	// One sentence for the base the machine runs, ended once by the
+	// caller (review pass 1).
+	if got := (&agentMissingError{agent: "agy"}).Error(); got != "Antigravity CLI is not on this machine yet; it comes with the machine's next base update" {
 		t.Fatalf("message %q", got)
+	}
+	if got := agentNotOnBase("agy", &Project{Slug: "todo-app", GuestRuntime: "nix"}); got != "Antigravity CLI is only on the Ubuntu base, and todo-app runs the older NixOS base." {
+		t.Fatalf("NixOS %q", got)
+	}
+	if got := agentNotOnBase("agy", &Project{Slug: "todo-app", GuestRuntime: "erofs"}); got != "" {
+		t.Fatalf("Ubuntu %q", got)
+	}
+	if got := agentNotOnBase("gemini", &Project{Slug: "todo-app", GuestRuntime: "nix"}); got != "" {
+		t.Fatalf("gemini %q", got)
 	}
 }

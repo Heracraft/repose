@@ -29,6 +29,7 @@
   `prompt` it carries to the machine and forgets, so it can.
 -->
 <script lang="ts">
+	import { agentName } from '$lib/agents';
 	import { onMount } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import {
@@ -228,9 +229,11 @@
 		return `:${r.port}${r.path === '/' ? '/' : r.path}`;
 	}
 
-	/** Who answers the door: an agent, or the app on a port in the machine. */
+	/** Who answers the door: the agent by name (the trigger's own, else the
+	 * project's), or the app on a port in the machine. */
 	function receiver(row: Row): string {
-		return row.route ? 'your app' : 'an agent';
+		if (row.route) return 'your app';
+		return agentName(row.trigger?.agent || project.agent_default || 'claude');
 	}
 
 	async function onToggle(t: Trigger) {

@@ -537,7 +537,7 @@ func newRunCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				opts.ProjectArg = g.project
 			}
 			if opts.Agent != "" && !isAgent(opts.Agent) {
-				return cobraUsageError{fmt.Errorf("--agent must be one of %s, got %q", strings.Join(agentNames, ", "), opts.Agent)}
+				return cobraUsageError{errors.New(agentFlagError(opts.Agent))}
 			}
 			if err := checkSizeFlag(opts.Size); err != nil {
 				return err

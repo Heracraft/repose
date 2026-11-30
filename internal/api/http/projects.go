@@ -575,12 +575,14 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 	if body.Agent != nil {
 		agent = *body.Agent
 	}
+	// agent_default is stored whether or not it starts now, so an agent
+	// the new machine's base lacks is refused either way (review pass 1).
+	if err := agentOnNewRuntime(agent, runtime); err != nil {
+		return err
+	}
 	if body.StartAgent {
 		// Only an agent the machine can start is started.
 		if agent, err = agentChoice(&agent, "claude", body.RemoteControl); err != nil {
-			return err
-		}
-		if err := agentOnRuntime(agent, runtime); err != nil {
 			return err
 		}
 		if mux == multiplexer.Herdr {
@@ -835,6 +837,13 @@ func (s *Server) patchProject(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	if body.Checkout != nil && !checkoutname.Valid(*body.Checkout) {
 		return errf("invalid", "checkout must be a folder name of letters, digits, '.', '_' and '-', at most 100 characters, or empty")
+	}
+	// Checked before any field is written (review pass 1): an agent this
+	// machine's base does not ship is not its default.
+	if body.Agent != nil {
+		if err := agentOnRuntime(*body.Agent, p.GuestRuntime); err != nil {
+			return err
+		}
 	}
 	if body.Multiplexer != nil {
 		// Checked before any field is written, so a refusal here
