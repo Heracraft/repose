@@ -336,3 +336,58 @@ func TestConnectorsGate(t *testing.T) {
 	}
 	t.Logf("GET /me/connectors with the gate shut: %d %s", r.status, strings.TrimSpace(string(r.raw)))
 }
+
+// Critic cr-cn-api finding 6: a second grant question while one is open
+// closes duplicate (repose-ask exits 7), a Dismiss starts no cool-off, an
+// explicit Deny does (the next closes cancelled, exit 5).
+func TestGrantQuestionDuplicateAndCoolOff(t *testing.T) {
+	a := newAskEnv(t, "cndup")
+	pid := a.p.ID.String()
+	guest := a.p.GuestID.String()
+	if r := a.do(t, a.tok, "PATCH", "/me", map[string]any{"notify": map[string]any{"ntfy_url": "https://ntfy.example/topic"}}); r.status != 200 {
+		t.Fatal(r.status)
+	}
+	if r := a.do(t, a.tok, "POST", "/me/connectors", map[string]any{"kind": "coolify", "inputs": map[string]string{"url": "https://dash.example.com"}, "token": "t"}); r.status != 201 {
+		t.Fatalf("connect %d %s", r.status, r.raw)
+	}
+	ask := func() uuid.UUID {
+		q := uuid.Must(uuid.NewV7())
+		a.h.Fake.Ask(&hostdv1.AgentQuestion{GuestId: guest, QuestionId: q.String(), Agent: "claude", Text: "x", TimeoutS: 600, GrantConnector: "coolify"})
+		a.h.WaitFor("the question row", func() bool {
+			var n int
+			_ = a.h.Pool.QueryRow(a.h.Ctx, "select count(*) from questions where id = $1", q).Scan(&n)
+			return n == 1
+		})
+		return q
+	}
+	state := func(q uuid.UUID) string {
+		var s string
+		_ = a.h.Pool.QueryRow(a.h.Ctx, "select state from questions where id = $1", q).Scan(&s)
+		return s
+	}
+	qa := ask()
+	qb := ask()
+	if state(qa) != "pending" || state(qb) != "duplicate" {
+		t.Fatalf("duplicate: %s %s", state(qa), state(qb))
+	}
+	a.h.WaitFor("the duplicate close at the guest", func() bool {
+		_ = a.h.Questions.Once(a.h.Ctx)
+		aq := a.h.Fake.Answer(qb.String())
+		return aq != nil && aq.Status == "duplicate"
+	})
+	if r := a.do(t, a.tok, "POST", "/projects/"+pid+"/questions/"+qa.String()+"/cancel", nil); r.status != 200 {
+		t.Fatalf("dismiss %d %s", r.status, r.raw)
+	}
+	qc := ask()
+	if state(qc) != "pending" {
+		t.Fatalf("a dismiss started a cool-off: %s", state(qc))
+	}
+	if r := a.do(t, a.tok, "POST", "/projects/"+pid+"/questions/"+qc.String()+"/answer", map[string]any{"answer": "Deny"}); r.status != 200 {
+		t.Fatalf("deny %d %s", r.status, r.raw)
+	}
+	qd := ask()
+	if state(qd) != "cancelled" {
+		t.Fatalf("no cool-off after a deny: %s", state(qd))
+	}
+	t.Logf("states: open %s, second %s, after dismiss %s, after deny %s", state(qa), state(qb), state(qc), state(qd))
+}

@@ -131,6 +131,15 @@ func (s *Server) answerQuestion(w http.ResponseWriter, r *http.Request) error {
 		via = "dashboard"
 	}
 	uid := userFrom(r.Context()).ID
+	// A grant is the owner's approval: an API token never answers a grant
+	// question, whatever via it claims, or an agent holding an agents
+	// token could approve itself (DECISIONS I-1852; critic cr-cn-api
+	// finding 1). A repeat's one tap stays on its signed link.
+	if tokenFrom(r.Context()) != nil {
+		if q, err := s.d.Questions.Get(r.Context(), &uid, qid); err == nil && q.Grant != nil {
+			return withDetail(errf("forbidden", "An API token cannot answer a grant question. Log in for that."), map[string]any{"reason": "token_never"})
+		}
+	}
 	if body.Value != nil {
 		return s.answerSecret(w, r, qid, *body.Value, via)
 	}

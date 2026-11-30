@@ -173,7 +173,13 @@ func TestDefinitions(t *testing.T) {
 	if connectors.FederationSub("abc", "viewer") != "repose:connector:abc:scope:viewer" {
 		t.Fatal("sub")
 	}
-	if connectors.MintName("g1", 2) != "repose-g1-2" {
+	if connectors.MintName("c1", "g1", 2) != "repose-c1-g1-2" {
 		t.Fatal("mint name")
+	}
+	if g, n, ok := connectors.ParseMintName("c1", "repose-c1-0193-ab-7"); !ok || g != "0193-ab" || n != 7 {
+		t.Fatalf("parse %q %d %v", g, n, ok)
+	}
+	if _, _, ok := connectors.ParseMintName("c1", "repose-c2-g-1"); ok {
+		t.Fatal("another connector's name parsed")
 	}
 }

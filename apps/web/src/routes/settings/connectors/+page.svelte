@@ -36,6 +36,8 @@
 
 	function statusText(c: Connector): string {
 		if (c.status === 'broken') {
+			if (c.status_reason === 'setup') return 'Not set up yet';
+			if (c.method === 'federate') return 'Roles refused';
 			return c.status_reason === 'check_failed' ? 'Check failed' : 'Token stopped working';
 		}
 		if (c.status === 'expiring') return 'Token expiring';
@@ -97,7 +99,8 @@
 								<span
 									class="hk-badge"
 									class:hk-badge--ok={c.status === 'ok'}
-									class:hk-badge--err={c.status === 'broken'}
+									class:hk-badge--err={c.status === 'broken' && c.status_reason !== 'setup'}
+									class:hk-badge--info={c.status_reason === 'setup'}
 									class:hk-badge--warn={c.status === 'expiring'}
 									title={c.checked_at ? `Checked ${dateTime(c.checked_at)}` : undefined}
 									>{statusText(c)}</span

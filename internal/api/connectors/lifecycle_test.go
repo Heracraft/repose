@@ -162,7 +162,7 @@ func TestF4StoredChildrenRepushedNotRemade(t *testing.T) {
 		t.Fatalf("grafana grant %+v %v", gg, err)
 	}
 	mints := e.proxy.Mints()
-	if len(mints) != 1 || mints[0].Name != "repose-"+gg.ID+"-1" || mints[0].Scope != "viewer" {
+	if len(mints) != 1 || mints[0].Name != cn.MintName(gg.ConnectorID, gg.ID, 1) || mints[0].Scope != "viewer" {
 		t.Fatalf("mints %+v", mints)
 	}
 	var handle string
@@ -242,6 +242,15 @@ func TestF4StoredChildrenRepushedNotRemade(t *testing.T) {
 		t.Fatalf("live at provider %v", live)
 	}
 	orphan := e.proxy.Live()[0]
+	// The sweep leaves a grant's latest mint alone for ten minutes (it may
+	// be about to be recorded); then it is an orphan.
+	if err := e.svc.Sweep(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.proxy.Revoked()) != 1 {
+		t.Fatalf("a fresh mint was swept: %v", e.proxy.Revoked())
+	}
+	e.exec("update connector_grants set minted_at = now() - interval '11 minutes' where id = $1", uuid.MustParse(g2.ID))
 	if err := e.svc.Sweep(e.ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +272,7 @@ func TestF4StoredChildrenRepushedNotRemade(t *testing.T) {
 		}
 		names[m.Name] = true
 	}
-	if len(ms) != 3 || ms[2].Name != "repose-"+g2.ID+"-2" {
+	if len(ms) != 3 || ms[2].Name != cn.MintName(g2.ConnectorID, g2.ID, 2) {
 		t.Fatalf("mints %+v", ms)
 	}
 	var rows int
@@ -409,7 +418,7 @@ func TestF1ScopeInSubIsEnforced(t *testing.T) {
 	// Before the roles trust repose, the connector is saved broken: its
 	// trust names its id, which exists only once it is saved.
 	v, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Inputs: map[string]string{"viewer_role_arn": viewer, "editor_role_arn": editor}})
-	if err != nil || v.Status != "broken" || v.StatusReason != "check_failed" {
+	if err != nil || v.Status != "broken" || v.StatusReason != connectors.ReasonSetup {
 		t.Fatalf("untrusted: %+v %v", v, err)
 	}
 	if _, err := e.svc.Check(e.ctx, e.user, "aws"); code(err) != cn.APIErrCheckFailed {

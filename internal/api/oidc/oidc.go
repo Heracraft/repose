@@ -57,6 +57,9 @@ type Claims struct {
 	Aud     string // per cloud
 	Project string // repose_project, for the provider's logs
 	Guest   string // repose_guest
+	// NotAfter caps exp: a grant's end, so no token outlives its grant
+	// (critic cr-cn-api finding 7). Zero is no cap.
+	NotAfter time.Time
 }
 
 // Issuer signs tokens and serves discovery.
@@ -81,6 +84,12 @@ func (i *Issuer) Token(ctx context.Context, c Claims) (string, time.Time, error)
 	}
 	now := i.Now().UTC().Truncate(time.Second)
 	exp := now.Add(TokenLife)
+	if !c.NotAfter.IsZero() && c.NotAfter.Before(exp) {
+		exp = c.NotAfter.UTC().Truncate(time.Second)
+	}
+	if !exp.After(now) {
+		return "", time.Time{}, errors.New("oidc: the grant has ended")
+	}
 	keys, err := i.Signer.Keys(ctx)
 	if err != nil || len(keys) == 0 {
 		return "", time.Time{}, errors.New("oidc: no signing key")
