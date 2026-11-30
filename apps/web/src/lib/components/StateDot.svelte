@@ -6,7 +6,7 @@
   halo (still under reduced motion), stopped is a hollow 3:1 ring. A frozen
   machine (I-683, I-1818: its memory saved to disk) shows the snowflake and
   "frozen" in the ice ink in place of the dot and "running"; a paused one
-  (memory held, I-1818) is lighter: a muted dot and "paused", no frost.
+  (memory held, I-1818) is lighter: a filled muted dot and "paused", no frost.
   data-state and data-tone let
   a stylesheet or a test read the state without this component knowing.
 -->
@@ -67,7 +67,7 @@
 	<!-- The lighter tier (I-1818): no snowflake and no ice, since nothing
 	     is frozen; the state is the title and accessible name, as above. -->
 	<span class="state paused" data-state={state} data-paused="" title={`${state}, paused`} aria-label={`${state}, paused`}>
-		<span class="hk-dot hk-dot--idle" data-tone="idle" aria-hidden="true"></span>
+		<span class="hk-dot paused-dot" data-tone="on" aria-hidden="true"></span>
 		<span>paused</span>
 	</span>
 {:else if silent && state === 'running'}
@@ -94,5 +94,10 @@
 	}
 	.paused {
 		color: var(--hk-text-2);
+	}
+	/* Filled, as running is, in the muted ink: on but resting. Not the
+	   hollow ring, which is stopped's (I-1818). */
+	.paused-dot {
+		background: var(--hk-text-3);
 	}
 </style>
