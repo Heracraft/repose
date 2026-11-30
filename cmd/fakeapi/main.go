@@ -86,8 +86,9 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 "own_for_sale" (the Own hardware plan is sold here, I-1364)}; every field optional
 //	GET  /polar/checkout/{id} -> f.CompleteCheckout, then 303 to the dashboard's /billing?checkout=done
 //	                 (Polar's hosted checkout, paid, and its webhook; every checkout's URL points here)
-//	POST /question   {"project_id","agent","text","options","timeout_s","secret","link","link_label"} -> f.AddQuestion,
+//	POST /question   {"project_id","agent","text","options","timeout_s","secret","grant","scope","for_s","link","link_label"} -> f.AddQuestion,
 //	                 or f.AddSecretQuestion with "secret" (I-929)
+//	POST /connector  {"user_id","name","broken","check_passes","project_id","not_on_this_host"} -> f.SetConnectorBroken, f.CheckPasses, f.SetNotOnThisHost;
 //	POST /question/close {"question_id","state","reason"} -> f.CloseQuestion: the guest closes it;
 //	                 reason terminal answers it in the terminal, withdrawn withdraws it (I-690)
 //	POST /events     {"project_id","count","kinds","agents","windows","agent_ids","summaries","spacing_minutes","delivered"}: count events
@@ -436,6 +437,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			Options   []string `json:"options"`
 			TimeoutS  int      `json:"timeout_s"`
 			Secret    string   `json:"secret"`
+			Grant     string   `json:"grant"`
+			Scope     string   `json:"scope"`
+			ForS      int      `json:"for_s"`
 			Link      string   `json:"link"`
 			LinkLabel string   `json:"link_label"`
 		}
@@ -445,7 +449,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		}
 		var q api.Question
 		var err error
-		if body.Secret != "" {
+		if body.Grant != "" {
+			q, err = f.AddGrantQuestion(body.ProjectID, body.Agent, body.Grant, body.Scope, body.ForS, body.Text, time.Duration(body.TimeoutS)*time.Second)
+		} else if body.Secret != "" {
 			q, err = f.AddSecretQuestion(body.ProjectID, body.Agent, body.Secret, body.Text, time.Duration(body.TimeoutS)*time.Second)
 		} else {
 			q, err = f.AddQuestion(body.ProjectID, body.Agent, body.Text, body.Options, time.Duration(body.TimeoutS)*time.Second)
@@ -463,6 +469,36 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(q)
+	})
+	// Connectors (DECISIONS I-1834): a connector's provider refusing its
+	// token, an AWS connector's roles made, a project on a host without
+	// the connector forward.
+	mux.HandleFunc("POST /connector", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			UserID      string `json:"user_id"`
+			Name        string `json:"name"`
+			Broken      bool   `json:"broken"`
+			CheckPasses bool   `json:"check_passes"`
+			ProjectID   string `json:"project_id"`
+			NotOnHost   *bool  `json:"not_on_this_host"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if body.UserID == "" {
+			body.UserID = api.CannedUser.ID
+		}
+		if body.Broken {
+			f.SetConnectorBroken(body.UserID, body.Name)
+		}
+		if body.CheckPasses {
+			f.CheckPasses(body.UserID, body.Name)
+		}
+		if body.NotOnHost != nil {
+			f.SetNotOnThisHost(body.ProjectID, *body.NotOnHost)
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /question/close", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
