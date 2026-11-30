@@ -79,7 +79,7 @@ func (l *List) add(tok string) error {
 		return fmt.Errorf("abuse list: %q must be 1 to %d characters", tok, maxName)
 	}
 	for _, r := range tok {
-		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || strings.ContainsRune("-_.+", r)) {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && !strings.ContainsRune("-_.+", r) {
 			return fmt.Errorf("abuse list: %q may hold only letters, digits and - _ . +", tok)
 		}
 	}
