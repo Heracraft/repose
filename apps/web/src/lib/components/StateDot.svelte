@@ -66,7 +66,13 @@
 {:else if paused && state === 'running'}
 	<!-- The lighter tier (I-1818): no snowflake and no ice, since nothing
 	     is frozen; the state is the title and accessible name, as above. -->
-	<span class="state paused" data-state={state} data-paused="" title={`${state}, paused`} aria-label={`${state}, paused`}>
+	<span
+		class="state paused"
+		data-state={state}
+		data-paused=""
+		title={`${state}, paused`}
+		aria-label={`${state}, paused`}
+	>
 		<span class="hk-dot paused-dot" data-tone="on" aria-hidden="true"></span>
 		<span>paused</span>
 	</span>
