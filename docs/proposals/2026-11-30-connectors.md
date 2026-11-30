@@ -1574,6 +1574,178 @@ None blocks the build; each is built as the first answer and can change.
   moves its share off.
 - **Context cost** of always-present tool lists (§3.2).
 
+## 22. Assumptions and alternatives
+
+Added at the owner's rule of 2026-11-30: name what the design rests on,
+and compare each non-trivial choice with at least three others. This
+section changes no slice and no contract; a builder is already on slice
+A.
+
+### 22.1 Measurements used below
+
+Run on the dev box (Azure, AMD EPYC 9V45, Go from the dev profile) on
+2026-11-30. The box is not a host and not the control VM, so these are
+orders of magnitude, not host figures (CLAUDE.md).
+
+| # | What | Result |
+|---|---|---|
+| M1 | Crypto per 600-byte payload, Go, 2000 runs each (`/mnt/nixstore/sharing/cn-design/bench/b_test.go`) | `box.SealAnonymous` 94 µs; `box.OpenAnonymous` 63 µs; `secretbox.Open` 1.1 µs; HMAC-SHA256 0.6 µs; Ed25519 verify 36 µs |
+| M2 | An anonymous POST to each provider endpoint, 3 runs each, `curl -w` | `mcp.cloudflare.com`: TLS done at 10-26 ms, total 21-37 ms; `api.githubcopilot.com`: 26-47 ms, total 60-94 ms; `aws-mcp.us-east-1.api.aws`: 10-87 ms, total 31-125 ms; `api.github.com`: 20-28 ms, total 24-31 ms |
+| M3 | First `uvx` run, own cache dir | `mcp-grafana`: a 17.6 MiB download, 60 MB of cache; `mcp-proxy-for-aws`: 151 MB of cache (botocore alone 16.4 MiB). For scale, `gh` is 84 MB in the store; the base closure has about 1 GiB of room |
+
+What M1 and M2 say together: opening a sealed child costs under 0.1 ms,
+against 20 to 125 ms for the provider's own round trip, so the seal is
+not where a request spends its time; a new upstream TLS connection
+costs 10 to 45 ms, which is why the proxy reuses connections per origin
+(§5.2 item 9). An open could also be cached by the blob's hash for the
+child's life, if a profile ever shows it.
+
+Not measured, and estimated: the vsock hop from guestd to hostd (a local
+Unix socket, expected well under 1 ms) and the hop from a fleet host to
+the control VM inside one Azure region (expected 1 to 2 ms). Slice B's
+timing test (§16) measures both.
+
+### 22.2 Assumptions
+
+| # | Assumption | Status | If it is wrong |
+|---|---|---|---|
+| A1 | A guest is one trust zone: `dev` has passwordless sudo, so whatever the guest holds, malware in it holds (old §5.5) | By design | Nothing changes; the design already assumes the worst inside a guest |
+| A2 | hostd is trusted for the guests it runs, as the api already trusts the `guest_id` hostd stamps (I-445) | By design | A compromised host could use its own guests' grants, which it can already do by reading their memory |
+| A3 | The api, Postgres and Key Vault together are the trust base; a compromised api reaches every connector, as it reaches every named secret (§6.2) | Accepted by the mini-conductor | Stage 2's card moves signing and minting into the proxy |
+| A4 | The providers' MCP servers take a bearer token | Confirmed for Coolify, Cloudflare, GitHub (PAT); unverified for GitHub installation tokens | GitHub falls back per §19 question 5 |
+| A5 | Agents keep a stdio server that answers the list methods healthy, and show an `isError` text | Unverified; slice C and §8.5 measure it | An agent that marks it failed gets a restart line in the guide |
+| A6 | Relayed traffic is small: MCP JSON and API calls, not bulk data | Unmeasured; the egress meter shows it | A heavy user moves to an owned-host proxy, or a scope narrows it |
+| A7 | Grants are rare (minutes to hours apart), so per-grant work (a mint, a derive, a Key Vault sign every 30 minutes) is cheap | Reasoning | Batch signing, or longer tokens |
+| A8 | Fleet guests have outbound internet, which the direct and federated paths use | True today (masquerade NAT, `nix/hosts/nftables.nix`) | Those paths would go through the proxy too |
+| A9 | Owned hosts are few in this program and Macs are out | Owner ruling of 2026-11-27 ("Mac path has no users") | Stage 2's listener and owned-host proxy |
+| A10 | Cloud Hypervisor delivers a guest-initiated vsock connection to `vsock.sock_<port>` on Linux | Unverified; slice B's first host test | The path would need the tap network (§22.5, alternative c) |
+| A11 | The owner accepts a restart to see a new connector, and the context cost of always-present tools | Owner ruling of 2026-11-30 (restart); noted (cost) | A gateway (§22.6, alternative b) |
+| A12 | The cloud SDKs read the token file again when they refresh | Confirmed for botocore; unverified for Azure | The api pushes a token that lasts the session's whole life |
+| A13 | The proxy's dial rules (`notify/egress.go`) are the right public-only set | Already used for webhooks and notifications (I-444) | One fix there covers both |
+
+### 22.3 Where the proxy runs
+
+| Option | Cost | Risk | Efficiency |
+|---|---|---|---|
+| **a. Its own container on the control VM (chosen)** | One Coolify resource, one app registration | The seed lives in one process that serves no public traffic; a container restart is a short outage of relayed connectors only | One extra hop inside the region (estimated 1-2 ms) against a 20-125 ms upstream (M2) |
+| b. On the edge (old proposal) | No new VM | The edge faces the internet; a credential in its memory is a fourth home; the owner ruled it out | Same hop count; the edge is already on the path for owned hosts only |
+| c. In every hostd | No central service | Tenant credentials in the process a guest escape reaches first, on every fleet host; the key copied to every host | Lowest latency, no control-VM egress |
+| d. Inside the api process | No new deploy | The seed in the api's memory: the api could open every parent, and an api crash takes relayed connectors with it | Same as a |
+| e. A managed Azure service (Container Apps) | A new platform to run and pay for; a managed identity comes free | New ops surface; egress leaves from an Azure public address | Similar |
+
+**Why a:** it is the only option that keeps the seed out of anything
+internet-facing, multi-tenant-guest-facing, or able to read the database,
+at the cost of one container. Option c's latency gain is a few ms against
+upstream round trips of 20 ms or more (M2), and it spreads tenant keys to
+every host. Option c survives, limited to a host the customer owns
+(§6.3), where the only tenant is the customer.
+
+### 22.4 Sealing scheme
+
+| Option | Cost | Risk | Efficiency |
+|---|---|---|---|
+| **a. NaCl sealed box to the proxy's public key, children MAC'd with a seed-derived key (chosen)** | Small: `nacl/box` and `crypto/hmac` | The api and later the browser can seal and never open (ruling 3); a guest-made blob fails the MAC | Open 63 µs, MAC 0.6 µs (M1) |
+| b. Symmetric `secretbox`, only the proxy seals (F16) | Smallest | Only the proxy can seal, so every connect sends plaintext to the proxy through the api, and browser sealing is impossible | Open 1.1 µs (M1), 60 times faster, which saves 0.06 ms per request |
+| c. No sealing: the credential in Postgres under the account's data key, the proxy asks the api for it per request or caches it | No crypto work | A credential table at the proxy or an api call on every request; breaks ruling 3 | A network call per request unless cached; a cache is a table |
+| d. Key Vault decrypts each blob per request | No key in the proxy at all | Key Vault on the hot path; its throttling becomes a connector outage | A network call to Key Vault per request (not measured; at least one in-region round trip) |
+| e. Macaroons (a Tokenizer option) | A new library and caveat language | Attenuation the design does not use yet | Similar to a |
+| f. Sealed box plus an Ed25519 signature (the first version) | One more key | Same as a | Verify 36 µs (M1), 60 times the MAC, for a check only the proxy makes |
+
+**Why a:** it meets ruling 3 (seal without the ability to open) at a cost
+measured in microseconds. b is faster by an amount no request will notice
+and loses the property the owner asked for. f buys a public verifier that
+nobody needs until stage 2's owned-host proxy, which adds it then.
+
+### 22.5 The guest-to-proxy path
+
+| Option | Cost | Risk | Efficiency |
+|---|---|---|---|
+| **a. guestd loopback, vsock to hostd, hostd's attestation, mTLS to the proxy (chosen)** | A vsock listener per guest in hostd; guestd's listener | No guest route to the control plane; the source cannot be spoofed; nothing new in nftables | A local hop (estimated under 1 ms) and the regional hop |
+| b. A guest network route to the proxy, with a client certificate per guest | Certificates per guest; an nftables hole per host | A path from tenant VMs into the control plane, which I-1382 excluded on purpose; the guest holds a credential (its certificate) | One hop fewer |
+| c. The guest's tap network to hostd, identified by its tap address | DNAT and anti-spoof rules per guest | Address-based identity depends on every anti-spoof rule holding | Same as a |
+| d. The edge's public endpoint, with a token per guest | A public route and a token per guest | The edge faces the internet; a stolen guest token works from anywhere | An extra trip to the edge |
+| e. The Tokenizer's model: plain HTTP to the proxy over a VPN, a bearer in the seal | A VPN into every guest | The bearer sits beside the blob, so it adds nothing (§5.2 item 2) | One hop fewer than a |
+
+**Why a:** hostd already is the authority on which guest is which (I-445),
+and vsock gives that identity for free with no address to spoof and no
+new network path into the control plane. The cost is one listener per
+guest. c is the fallback if A10 turns out false.
+
+### 22.6 One MCP entry per connector, as a stdio shim
+
+| Option | Cost | Risk | Efficiency |
+|---|---|---|---|
+| **a. One stdio shim entry per connector, list methods from a cache (chosen)** | The shim, on I-557's code | Agents never see a URL, so none can start OAuth; healthy without a grant | One small process per connector per agent session (not measured); a cached `tools/list` costs nothing upstream |
+| b. A gateway: one MCP server for all connectors | One server to keep up | The owner ruled it out for its upkeep; one bug takes every connector away | New connectors without a restart |
+| c. One http entry per connector straight to guestd (the first version) | Less code | `initialize` fails without a grant, so agents mark the server failed (F2); agents see a URL and may probe OAuth | No extra process |
+| d. Entries only while a grant lives (old §6.5) | Less code | A restart after every grant | Tools load only when usable |
+| e. No MCP, CLIs and env only | Least code | Breaks "MCP first"; agents must know each CLI | No context cost |
+
+**Why a:** it is the only option that is present without a grant, needs
+no restart for a grant, and never shows an agent anything it could run
+OAuth against; the cost is a shim that already exists for the forward.
+
+### 22.7 Child storage and minting
+
+| Option | Cost | Risk | Efficiency |
+|---|---|---|---|
+| **a. Store the sealed child and minted ciphertext; mint once per grant and before expiry (chosen)** | Two columns and a table | Every handle is known and revoked; no provider token leaks across restarts | No provider call on a start or a Hello |
+| b. Derive or mint at every push (the first version) | No storage | Duplicate names or leaked tokens at the provider (F4); a provider outage blocks starts | A provider call per start, per Hello, per refresh |
+| c. The proxy caches children in memory | No database change | The proxy becomes stateful and loses the cache at every restart | Fast while warm |
+| d. Children that never expire, a revocation list only | Simplest | A child copied off a guest stays good until someone revokes it | No refresh work |
+
+**Why a:** it is the only option where a restart or a reconcile makes no
+call to a provider and leaves no token behind, at the cost of storage that
+is ciphertext in a home that already exists.
+
+### 22.8 Where the federation issuer signs
+
+| Option | Cost | Risk | Efficiency |
+|---|---|---|---|
+| **a. The api signs through a Key Vault key (chosen for this program)** | A Key Vault key and a sign permission for the api | A compromised api can sign for any connector (§6.2) | One Key Vault call per token, every 30 minutes per grant |
+| b. The proxy signs | The proxy needs grant data from the api and a sign permission | Narrows the api's reach only if the proxy checks grants itself, which needs a grant feed it can trust | Same |
+| c. An external IdP (Logto, Entra) as the issuer | Custom claims per connector in a user IdP; coupling to its uptime | Logto is the users' login; mixing machine tokens in it widens its blast radius | Same order |
+| d. Static cloud keys, sealed and relayed with the Tokenizer's `sigv4` processor | The processor, and a key per account | Long-lived AWS keys stored; Azure and GCP have no equivalent | A proxy hop on every cloud call |
+
+**Why a:** it stores nothing and covers all three clouds with one issuer.
+b is the right next step (§19 question 9) once the proxy can trust a grant
+feed; doing it now would move code without moving trust, since the api
+would still tell the proxy what to sign.
+
+### 22.9 GitHub's credential path
+
+| Option | Cost | Risk | Efficiency |
+|---|---|---|---|
+| **a. MCP with the installation token added by guestd; a git helper scoped to the installation's repositories; no `GH_TOKEN` (chosen)** | The helper and its config | The user's `gh` login keeps working for everything else; rotation never touches env | Direct from the guest, no proxy hop (`api.github.com` 24-31 ms, M2) |
+| b. `GH_TOKEN` from the App (the first version) | Least code | Hides the carried login and fails pushes outside the installation; hourly rotation outruns I-475's 16 values (F14) | Same |
+| c. The user's PAT as a named secret (today's `repose github setup`) | None; it exists | Long-lived, made by hand, broad | Same |
+| d. The App's user-to-server token through OAuth | OAuth through the proxy (§8.4) | Acts as the user, so it reaches what the user reaches; refresh tokens rotate | Same |
+| e. Git through the proxy (`insteadOf` the loopback) | Large: every clone and push through the control VM | No token in the guest at all | Every byte of every clone through the control VM's egress; `gh` cannot follow |
+
+**Why a:** it adds the App's narrow, short-lived token where it applies
+and leaves the user's own login in charge everywhere else, with no env
+rotation. d is the fallback if installation tokens fail at the MCP
+server.
+
+### 22.10 Grafana's and AWS's local servers
+
+| Option | Cost | Risk | Efficiency |
+|---|---|---|---|
+| **Grafana a. `uvx mcp-grafana` in the guest, pointed at the proxy (chosen)** | Nothing in the base | The service account token never reaches the guest | 17.6 MiB download on first use (M3) |
+| Grafana b. `mcp-grafana` in the base closure | Its size against the base's 1 GiB of room, on every guest | Same as a | No first-use download |
+| Grafana c. Grafana Cloud's hosted MCP | None to run | OAuth only, Assistant billing per user, preview; the owner's Grafana is self-hosted | No local process |
+| Grafana d. A plaintext minted token in a file (`GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE`), no proxy | Least | The token is in the guest; minted short, but plaintext | No proxy hop |
+| Grafana e. One shared `mcp-grafana` on the control plane, per-request headers | A multi-tenant service to run | Every tenant's token through one server's memory | One process for all |
+| **AWS a. `uvx mcp-proxy-for-aws` in the guest, federated credentials (chosen)** | Nothing in the base | Short-lived credentials the guest already has | 151 MB of cache on first use (M3) |
+| AWS b. The managed server relayed through the proxy with `sigv4` | The processor | Needs long-lived AWS keys stored | A proxy hop per call |
+| AWS c. AWS's bearer token from `aws signin create-oauth2-token-with-iam`, relayed | A mint step and its IAM permissions | The token is made in the guest anyway | An extra call per hour |
+| AWS d. No MCP; the `aws` CLI only | Least | Agents know the CLI well | No first-use download |
+
+**Why the chosen ones:** both keep the base closure unchanged (M3 shows
+`mcp-proxy-for-aws` alone would take about 15 percent of the remaining
+room), and neither puts a long-lived credential in the guest. Grafana d
+and AWS d are the fallbacks if the measurements of §16 fail.
+
 ## Sources
 
 Read on 2026-11-30.
