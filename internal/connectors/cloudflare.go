@@ -39,7 +39,7 @@ func init() {
 			{Name: "CLOUDFLARE_API_TOKEN", Value: "{token}"},
 			{Name: "CLOUDFLARE_ACCOUNT_ID", Value: "{input:account_id}"},
 		},
-		Warning: "The token needs Account API Tokens Edit. Repose makes a token for each grant from it and deletes that token when the grant ends.",
+		Warning: "The token needs Account API Tokens Edit, which lets it make tokens with any permission in the account. Repose keeps it sealed, makes a token with the grant's scope from it for each grant, and deletes that token when the grant ends.",
 		Steps: []string{
 			"In the Cloudflare dashboard, under Manage Account, Account API Tokens, create a token with the Account API Tokens Edit permission and no client IP filter.",
 			"Paste your account id and that token here.",
@@ -62,6 +62,8 @@ const CloudflareMCPURL = "https://mcp.cloudflare.com/mcp"
 type CloudflarePermission struct {
 	Names []string
 	Zone  bool
+	// Optional: minted without it when the account lists none of Names.
+	Optional bool
 }
 
 // cfPerm builds a permission whose dashboard and API names may differ.
@@ -70,10 +72,13 @@ func cfPerm(zone bool, names ...string) CloudflarePermission {
 }
 
 // cloudflareAccountRead lets the MCP server find the account an account
-// token belongs to; its README calls it "Account Resources : Read", and
-// the permissions reference lists "Account Settings Read" for account
-// resources. Every scope has it (proposal §11.5).
-var cloudflareAccountRead = cfPerm(false, "Account Resources Read", "Account Settings Read")
+// token belongs to; its README calls it "Account Resources : Read". It is
+// not in Cloudflare's permissions reference, so a token is minted without
+// it when the account does not list it; it is never stood in for by
+// "Account Settings Read", which also reads the account's members and
+// their emails (critic cr-cn-more P3-7). Without it the agent passes the
+// account id, which CLOUDFLARE_ACCOUNT_ID carries.
+var cloudflareAccountRead = CloudflarePermission{Names: []string{"Account Resources Read"}, Optional: true}
 
 // CloudflarePolicies are each scope's permissions. Never an IP condition:
 // Cloudflare's MCP server refuses IP-filtered tokens.

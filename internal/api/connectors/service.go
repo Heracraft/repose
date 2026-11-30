@@ -860,10 +860,14 @@ func (s *Service) AuthFailed(ctx context.Context, connectorID uuid.UUID) error {
 		return err
 	}
 	def := cn.Lookup(r.Kind)
-	if def == nil || !def.HasParent || len(r.Sealed) == 0 || s.Proxy == nil {
+	// GitHub (no parent) is checked too, with a fresh token from the App:
+	// a 401 from a machine may be a token past its hour or one revoked as
+	// its grant ended (critic cr-cn-more P1-2).
+	checkable := def != nil && (def.HasParent && len(r.Sealed) > 0 && s.Proxy != nil || r.Kind == cn.KindGitHub && s.GitHub != nil)
+	if !checkable {
 		return s.markBroken(ctx, connectorID, "auth_failed")
 	}
-	_, cerr := s.check(ctx, r.ID, r.Kind, r.Inputs, r.Sealed)
+	_, cerr := s.check(withCheckUser(ctx, r.UserID), r.ID, r.Kind, r.Inputs, r.Sealed)
 	var ce *Error
 	switch {
 	case cerr == nil:

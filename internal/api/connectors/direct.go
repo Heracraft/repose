@@ -77,7 +77,14 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 			s.setPending(ctx, g, "github_unavailable")
 			return
 		}
-		tok, err := s.GitHub.Mint(ctx, g.Inputs["installation_id"], cn.GitHubPermissions[g.Scope], cn.MaxGitHubRepositories)
+		ids := repoIDsFor(s.githubRepos(ctx, g.ConnectorID), g.Scope)
+		if len(ids) == 0 {
+			// The owner who connected it may push to none of its
+			// repositories: an editor grant has nothing to reach.
+			s.setPending(ctx, g, "no_repositories")
+			return
+		}
+		tok, err := s.GitHub.Mint(ctx, g.Inputs["installation_id"], cn.GitHubPermissions[g.Scope], ids, cn.MaxGitHubRepositories)
 		if err != nil {
 			s.directFailed(ctx, g, err)
 			return
@@ -217,7 +224,10 @@ func (s *Service) deliverDirect(ctx context.Context, d *hostdv1.ConnectorDeliver
 	}
 	d.Grant = cn.GrantLive
 	d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.TokenFile, Value: []byte(val.Token)})
-	if r.Kind == cn.KindGitHub {
+	// Only an editor grant answers git: a viewer token cannot push, and a
+	// 403 from it would stop git before it asks the user's own gh login
+	// (critic cr-cn-more P1-1).
+	if r.Kind == cn.KindGitHub && g.Scope == "editor" {
 		var b strings.Builder
 		for _, repo := range val.Repositories {
 			b.WriteString(repo)
@@ -301,10 +311,17 @@ func (s *Service) checkDirect(ctx context.Context, id uuid.UUID, kind cn.Kind, i
 		if s.GitHub == nil {
 			return nil, refuse(http.StatusServiceUnavailable, "unavailable", "Repose's GitHub app is not set up yet. Try again later.")
 		}
-		tok, err := s.GitHub.Mint(ctx, inputs["installation_id"], cn.GitHubPermissions["viewer"], 1)
+		repos, _ := ctx.Value(setupReposKey{}).([]github.Repo)
+		if repos == nil {
+			repos = s.githubRepos(ctx, id)
+		}
+		tok, err := s.GitHub.Mint(ctx, inputs["installation_id"], cn.GitHubPermissions["viewer"], repoIDsFor(repos, "viewer"), 1)
 		if err != nil {
 			if github.Gone(err) {
 				return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "GitHub refused repose's app for that installation. Install it again, with every permission it asks for.", Detail: map[string]any{"reason": cpc.CodeUpstreamAuth}}
+			}
+			if errors.Is(err, github.ErrNoRepositories) {
+				return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "This connector reaches no repository. Change repositories on its page.", Detail: map[string]any{"reason": "no_repositories"}}
 			}
 			return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
 		}

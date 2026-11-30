@@ -1,8 +1,8 @@
 // Package github is the api's client for repose's GitHub App (proposal
 // §11.4, DECISIONS I-1856): the App JWT, installation tokens minted per
 // grant with the scope's permissions, the repositories a token reaches,
-// revoking a token, and proving at connect that the signed-in user can
-// see the installation they came back with.
+// revoking a token, and proving at connect that the signed-in GitHub user
+// owns the installation they came back with.
 //
 // The App's private key is repose's own, a platform credential in the
 // api's environment like the Polar and Resend keys (I-1842). A minted
@@ -113,10 +113,13 @@ func (a *App) InstallURL(state string) string {
 	return u
 }
 
-// Error is GitHub's refusal.
+// Error is GitHub's refusal. RateLimited marks a 403 or 429 that is
+// GitHub's rate limit (x-ratelimit-remaining 0 or retry-after), which
+// passes.
 type Error struct {
-	Status int
-	Op     string
+	Status      int
+	Op          string
+	RateLimited bool
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("github %s: HTTP %d", e.Op, e.Status) }
@@ -127,7 +130,7 @@ func (e *Error) Error() string { return fmt.Sprintf("github %s: HTTP %d", e.Op, 
 // The connector is broken until the owner installs or approves again.
 func Gone(err error) bool {
 	var e *Error
-	if !errors.As(err, &e) {
+	if !errors.As(err, &e) || e.RateLimited {
 		return false
 	}
 	switch e.Status {
@@ -166,7 +169,9 @@ func (a *App) do(ctx context.Context, op, method, u, auth string, body any, out 
 	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.Header, &Error{Status: resp.StatusCode, Op: op}
+		rl := (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) &&
+			(resp.Header.Get("X-Ratelimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "")
+		return resp.Header, &Error{Status: resp.StatusCode, Op: op, RateLimited: rl}
 	}
 	if out != nil && len(b) > 0 {
 		if err := json.Unmarshal(b, out); err != nil {
@@ -189,6 +194,7 @@ func (a *App) appAuth() (string, error) {
 type Installation struct {
 	ID                  string
 	Account             string // the user's or organisation's login
+	Org                 bool   // installed on an organisation
 	RepositorySelection string // all | selected
 	Suspended           bool
 }
@@ -204,6 +210,7 @@ func (a *App) Installation(ctx context.Context, id string) (*Installation, error
 		Account struct {
 			Login string `json:"login"`
 			Slug  string `json:"slug"`
+			Type  string `json:"type"`
 		} `json:"account"`
 		RepositorySelection string  `json:"repository_selection"`
 		SuspendedAt         *string `json:"suspended_at"`
@@ -215,7 +222,8 @@ func (a *App) Installation(ctx context.Context, id string) (*Installation, error
 	if acct == "" {
 		acct = out.Account.Slug
 	}
-	return &Installation{ID: strconv.FormatInt(out.ID, 10), Account: acct, RepositorySelection: out.RepositorySelection, Suspended: out.SuspendedAt != nil}, nil
+	return &Installation{ID: strconv.FormatInt(out.ID, 10), Account: acct, Org: out.Account.Type == "Organization",
+		RepositorySelection: out.RepositorySelection, Suspended: out.SuspendedAt != nil}, nil
 }
 
 // Token is one installation token and the repositories it reaches.
@@ -225,10 +233,18 @@ type Token struct {
 	Repositories []string // owner/repo, sorted
 }
 
+// MaxRepositoryIDs is GitHub's limit on repository_ids in one token.
+const MaxRepositoryIDs = 500
+
 // Mint makes an installation token with perms (a scope's
-// connectors.GitHubPermissions) and lists the repositories it reaches, at
-// most max of them.
-func (a *App) Mint(ctx context.Context, installationID string, perms map[string]string, max int) (*Token, error) {
+// connectors.GitHubPermissions) for repoIDs only (at most
+// MaxRepositoryIDs; never empty: a token without them would reach every
+// repository of the installation), and lists the repositories it reaches,
+// at most max of them.
+func (a *App) Mint(ctx context.Context, installationID string, perms map[string]string, repoIDs []int64, max int) (*Token, error) {
+	if len(repoIDs) == 0 || len(repoIDs) > MaxRepositoryIDs {
+		return nil, ErrNoRepositories
+	}
 	auth, err := a.appAuth()
 	if err != nil {
 		return nil, err
@@ -237,7 +253,8 @@ func (a *App) Mint(ctx context.Context, installationID string, perms map[string]
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
-	if _, err := a.do(ctx, "mint", http.MethodPost, a.api()+"/app/installations/"+url.PathEscape(installationID)+"/access_tokens", auth, map[string]any{"permissions": perms}, &out); err != nil {
+	if _, err := a.do(ctx, "mint", http.MethodPost, a.api()+"/app/installations/"+url.PathEscape(installationID)+"/access_tokens", auth,
+		map[string]any{"permissions": perms, "repository_ids": repoIDs}, &out); err != nil {
 		return nil, err
 	}
 	if out.Token == "" {
@@ -296,58 +313,108 @@ func (a *App) Revoke(ctx context.Context, token string) error {
 	return err
 }
 
-// ErrNotYours is the installer's user token not seeing the installation.
-var ErrNotYours = errors.New("github: the signed-in GitHub user cannot see that installation")
+// ErrNoRepositories is a mint with no repository the connecting owner
+// may reach for that scope.
+var ErrNoRepositories = errors.New("github: no repository for this scope")
 
-// Confirm proves that the GitHub user who finished the install can see
-// installationID: it exchanges code for that user's token, looks for the
-// installation in GET /user/installations, and revokes the user token.
-// The user token is used for nothing else and kept nowhere.
-func (a *App) Confirm(ctx context.Context, code, installationID string) error {
+// ErrNotYours is the signed-in GitHub user not owning the installation:
+// not the user it is installed on, nor an owner of the organisation.
+var ErrNotYours = errors.New("github: the signed-in GitHub user does not own that installation")
+
+// Repo is one repository the owner reaches in the installation.
+type Repo struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+	Push bool   `json:"push"`
+}
+
+// Owner proves that the GitHub user who finished the install owns ins:
+// it exchanges code for that user's token; the user must see the
+// installation, and be the user it is installed on or an owner (role
+// admin, active) of its organisation. It returns the user's login and the
+// repositories of the installation the user reaches, with push or not
+// (GET /user/installations/{id}/repositories), at most MaxRepositoryIDs.
+// The user token is used for nothing else, kept nowhere, and deleted.
+func (a *App) Owner(ctx context.Context, code string, ins *Installation) (string, []Repo, error) {
 	if a.ClientID == "" || a.ClientSecret == "" {
-		return errors.New("github: the app's client id and secret are not set")
+		return "", nil, errors.New("github: the app's client id and secret are not set")
 	}
 	form := url.Values{"client_id": {a.ClientID}, "client_secret": {a.ClientSecret}, "code": {code}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.web()+"/login/oauth/access_token", strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := a.hc().Do(req)
 	if err != nil {
-		return errors.New("github code exchange: unreachable")
+		return "", nil, errors.New("github code exchange: unreachable")
 	}
 	var tok struct {
 		AccessToken string `json:"access_token"`
-		Error       string `json:"error"`
 	}
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &tok) != nil || tok.AccessToken == "" {
-		return &Error{Status: http.StatusUnauthorized, Op: "code exchange"}
+		return "", nil, &Error{Status: http.StatusUnauthorized, Op: "code exchange"}
 	}
 	defer a.revokeUser(tok.AccessToken)
-	for page := 1; page <= 10; page++ {
+	auth := "Bearer " + tok.AccessToken
+	var me struct {
+		Login string `json:"login"`
+	}
+	if _, err := a.do(ctx, "user", http.MethodGet, a.api()+"/user", auth, nil, &me); err != nil {
+		return "", nil, err
+	}
+	if ins.Org {
+		var m struct {
+			State string `json:"state"`
+			Role  string `json:"role"`
+		}
+		_, err := a.do(ctx, "membership", http.MethodGet, a.api()+"/user/memberships/orgs/"+url.PathEscape(ins.Account), auth, nil, &m)
+		var e *Error
+		if errors.As(err, &e) && e.Status == http.StatusNotFound {
+			return me.Login, nil, ErrNotYours
+		}
+		if err != nil {
+			return me.Login, nil, err
+		}
+		if m.State != "active" || m.Role != "admin" {
+			return me.Login, nil, ErrNotYours
+		}
+	} else if !strings.EqualFold(me.Login, ins.Account) {
+		return me.Login, nil, ErrNotYours
+	}
+	var repos []Repo
+	for page := 1; page <= 10 && len(repos) < MaxRepositoryIDs; page++ {
 		var out struct {
-			Installations []struct {
-				ID int64 `json:"id"`
-			} `json:"installations"`
+			Repositories []struct {
+				ID          int64  `json:"id"`
+				FullName    string `json:"full_name"`
+				Permissions struct {
+					Push bool `json:"push"`
+				} `json:"permissions"`
+			} `json:"repositories"`
 		}
-		u := a.api() + "/user/installations?per_page=100&page=" + strconv.Itoa(page)
-		if _, err := a.do(ctx, "user installations", http.MethodGet, u, "Bearer "+tok.AccessToken, nil, &out); err != nil {
-			return err
+		u := a.api() + "/user/installations/" + url.PathEscape(ins.ID) + "/repositories?per_page=100&page=" + strconv.Itoa(page)
+		_, err := a.do(ctx, "user repositories", http.MethodGet, u, auth, nil, &out)
+		var e *Error
+		if errors.As(err, &e) && e.Status == http.StatusNotFound {
+			return me.Login, nil, ErrNotYours
 		}
-		for _, in := range out.Installations {
-			if strconv.FormatInt(in.ID, 10) == installationID {
-				return nil
+		if err != nil {
+			return me.Login, nil, err
+		}
+		for _, r := range out.Repositories {
+			if len(repos) < MaxRepositoryIDs {
+				repos = append(repos, Repo{ID: r.ID, Name: r.FullName, Push: r.Permissions.Push})
 			}
 		}
-		if len(out.Installations) < 100 {
+		if len(out.Repositories) < 100 {
 			break
 		}
 	}
-	return ErrNotYours
+	return me.Login, repos, nil
 }
 
 // revokeUser deletes the user token Confirm made (DELETE

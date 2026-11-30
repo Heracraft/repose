@@ -63,14 +63,21 @@ test('GitHub connects through the App install', async ({ page }) => {
 
 	// GitHub sends another GitHub user's code: refused, nothing kept.
 	await page.goto(`/settings/connectors/connect/github?installation_id=4242&code=other-user&state=${state}`);
-	await expect(page.getByTestId('connect-error')).toContainText('cannot see that installation');
+	await expect(page.getByTestId('connect-error')).toContainText('owner of that organisation');
 	await shots(page, 'connect-github-refused');
 	expect((await api('/me/connectors/github')).status).toBe(404);
 
-	// A state from another tab is refused before the api is asked.
+	// A state from another tab, or none kept here (a link someone sent):
+	// refused before the api is asked.
 	await page.evaluate(() => sessionStorage.setItem('repose.github.install.state', 'mine'));
 	await page.goto('/settings/connectors/connect/github?installation_id=4242&code=c1&state=theirs');
-	await expect(page.getByTestId('connect-error')).toContainText('started somewhere else');
+	await expect(page.getByTestId('connect-error')).toContainText('not started from this page');
+	await page.evaluate(() => sessionStorage.removeItem('repose.github.install.state'));
+	await page.goto('/settings/connectors/connect/github?installation_id=4242&code=c1&state=any');
+	await expect(page.getByTestId('connect-error')).toContainText('not started from this page');
+	// Without a code nothing new connects.
+	await page.goto('/settings/connectors/connect/github?installation_id=4242&setup_action=update');
+	await expect(page.getByTestId('connect-error')).toContainText('did not send the sign-in back');
 
 	// The installer's own code: connected, on its page, no token anywhere.
 	await page.evaluate(() => sessionStorage.setItem('repose.github.install.state', 's1'));
@@ -81,6 +88,9 @@ test('GitHub connects through the App install', async ({ page }) => {
 	await expect(page.getByRole('link', { name: 'Change repositories' })).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Change details' })).toHaveCount(0);
 	await shots(page, 'github');
+	// Back from a change made on GitHub, with no code: refreshed.
+	await page.goto('/settings/connectors/connect/github?installation_id=4242&setup_action=update');
+	await expect(page).toHaveURL('/settings/connectors/github');
 
 	// A typed installation id never connects (the api refuses it too).
 	const r = await api('/me/connectors', {
@@ -146,5 +156,9 @@ test('GCP shows each scope its principal', async ({ page }) => {
 		'principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/repose/subject/repose:connector:'
 	);
 	await expect(setup).toContainText('google.subject=assertion.sub');
+	await expect(setup).toContainText('--attribute-condition=');
 	await shots(page, 'gcp-setup', setup);
+	// A scope's service account can be added after connect.
+	await page.getByRole('button', { name: 'Change details' }).click();
+	await expect(page.getByLabel('editor service account')).toBeVisible();
 });

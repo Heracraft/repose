@@ -17,7 +17,8 @@ const cfAcct = "0123456789abcdef0123456789abcdef"
 // cloudflareDouble is Cloudflare's account token API: permission groups,
 // create, delete and list, for the parent token only.
 type cloudflareDouble struct {
-	mu      sync.Mutex
+	noResources bool // the account lists no "Account Resources Read"
+	mu          sync.Mutex
 	created []map[string]any // each create's body
 	live    map[string]string
 	n       int
@@ -25,6 +26,7 @@ type cloudflareDouble struct {
 
 var cfGroups = []map[string]string{
 	{"id": "g-acct-settings-read", "name": "Account Settings Read"},
+	{"id": "g-acct-resources-read", "name": "Account Resources Read"},
 	{"id": "g-workers-read", "name": "Workers Scripts Read"}, {"id": "g-workers-write", "name": "Workers Scripts Write"},
 	{"id": "g-pages-read", "name": "Cloudflare Pages Read"}, {"id": "g-pages-write", "name": "Pages Write"},
 	{"id": "g-kv-read", "name": "Workers KV Storage Read"}, {"id": "g-kv-write", "name": "Workers KV Storage Write"},
@@ -48,7 +50,13 @@ func (c *cloudflareDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer c.mu.Unlock()
 	switch {
 	case r.Method == "GET" && r.URL.Path == base+"/permission_groups":
-		ok(cfGroups, nil)
+		var gs []map[string]string
+		for _, g := range cfGroups {
+			if !(c.noResources && g["name"] == "Account Resources Read") {
+				gs = append(gs, g)
+			}
+		}
+		ok(gs, nil)
 	case r.Method == "POST" && r.URL.Path == base:
 		var b map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&b)
@@ -79,8 +87,8 @@ func (c *cloudflareDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // TestCloudflareMintRevokeSweep: the proxy mints an account token with
-// the scope's policies (Account Resources Read, here under its Account
-// Settings Read name, in every scope; zone permissions on every zone of
+// the scope's policies (Account Resources Read in every scope, never
+// Account Settings Read in its place; zone permissions on every zone of
 // the account), expires_on at the grant's end, no IP condition, the name
 // the api chose; the token comes back in clear for wrangler and no child
 // is sealed; revoke deletes it (one gone already counts); sweep lists
@@ -112,7 +120,7 @@ func TestCloudflareMintRevokeSweep(t *testing.T) {
 		}
 		js, _ := json.Marshal(b["policies"])
 		pol := string(js)
-		if !strings.Contains(pol, `"g-acct-settings-read"`) || !strings.Contains(pol, `"com.cloudflare.api.account.`+cfAcct+`":"*"`) ||
+		if !strings.Contains(pol, `"g-acct-resources-read"`) || strings.Contains(pol, `"g-acct-settings-read"`) || !strings.Contains(pol, `"com.cloudflare.api.account.`+cfAcct+`":"*"`) ||
 			!strings.Contains(pol, `{"com.cloudflare.api.account.zone.*":"*"}`) {
 			t.Fatalf("%s policies %s", scope, pol)
 		}
@@ -121,22 +129,31 @@ func TestCloudflareMintRevokeSweep(t *testing.T) {
 		}
 		t.Logf("%s mint: handle=%s token_expires=%d; create body: name=%s expires_on=%s policies=%s", scope, mr.Handle, mr.TokenExpires, b["name"], b["expires_on"], pol)
 	}
+	// An account that lists no Account Resources Read: minted without it,
+	// never with Account Settings Read (it reads members' emails).
+	cf.noResources = true
+	st, body := r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "cloudflare", Scope: "viewer", Name: connectors.MintName(conn1, grant1, 7), SecondsToLive: 60, Binding: bind, Plaintext: true})
+	js, _ := json.Marshal(cf.created[len(cf.created)-1]["policies"])
+	if st != 200 || strings.Contains(string(js), "g-acct-") {
+		t.Fatalf("without Account Resources Read: %d %s policies %s", st, body, js)
+	}
+	cf.noResources = false
 	// Grafana's rule holds for Cloudflare too: no plaintext unless asked;
 	// a scope the kind has not is refused.
 	if st, _ := r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "cloudflare", Scope: "admin", Name: connectors.MintName(conn1, grant1, 9), SecondsToLive: 60, Binding: bind, Plaintext: true}); st != 400 {
 		t.Fatalf("unknown scope: %d", st)
 	}
-	st, body := r.manage(cpc.PathSweep, cpc.SweepRequest{Parent: parent, Kind: "cloudflare", Prefix: connectors.MintPrefixFor(conn1)})
+	st, body = r.manage(cpc.PathSweep, cpc.SweepRequest{Parent: parent, Kind: "cloudflare", Prefix: connectors.MintPrefixFor(conn1)})
 	var sr cpc.SweepResponse
 	_ = json.Unmarshal(body, &sr)
-	if st != 200 || len(sr.Children) != 2 {
+	if st != 200 || len(sr.Children) != 3 {
 		t.Fatalf("sweep: %d %s", st, body)
 	}
 	t.Logf("sweep: %s", strings.TrimSpace(string(body)))
-	st, body = r.manage(cpc.PathRevoke, cpc.RevokeRequest{Parent: parent, Kind: "cloudflare", Handles: []string{sr.Children[0].Handle, sr.Children[1].Handle, "tok0404"}})
+	st, body = r.manage(cpc.PathRevoke, cpc.RevokeRequest{Parent: parent, Kind: "cloudflare", Handles: []string{sr.Children[0].Handle, sr.Children[1].Handle, sr.Children[2].Handle, "tok0404"}})
 	var rr cpc.RevokeResponse
 	_ = json.Unmarshal(body, &rr)
-	if st != 200 || len(rr.Revoked) != 3 || len(cf.live) != 0 {
+	if st != 200 || len(rr.Revoked) != 4 || len(cf.live) != 0 {
 		t.Fatalf("revoke: %d %s live=%v", st, body, cf.live)
 	}
 	t.Logf("revoke: %s; cloudflare keeps %v", strings.TrimSpace(string(body)), cf.live)

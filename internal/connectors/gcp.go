@@ -38,8 +38,8 @@ func init() {
 			{Name: "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", Value: "{dir}/" + GCPCredentialsFile},
 		},
 		Steps: []string{
-			"In your Google Cloud project, make a workload identity pool and an OIDC provider for https://id.repose.run that maps google.subject to assertion.sub.",
-			"Paste the provider's name here.",
+			"In your Google Cloud project, make a workload identity pool.",
+			"Paste the name its repose provider will have here, like projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose.",
 		},
 	})
 }
@@ -111,6 +111,12 @@ func GCPCredentials(audience, tokenPath, serviceAccount string) ([]byte, error) 
 	return json.MarshalIndent(m, "", "  ")
 }
 
+// GCPCondition is the provider's attribute condition: only this
+// connector's tokens pass.
+func GCPCondition(connectorID string) string {
+	return "assertion.sub.startsWith('repose:connector:" + connectorID + ":')"
+}
+
 // GCPConsoleURL is a project's workload identity pools page.
 func GCPConsoleURL(projectNumber string) string {
 	return "https://console.cloud.google.com/iam-admin/workload-identity-pools?project=" + projectNumber
@@ -126,10 +132,15 @@ func GCPSetup(issuer, connectorID string, inputs map[string]string) (facts map[s
 		return nil, "", "", false
 	}
 	var b strings.Builder
-	b.WriteString("# The pool and its provider, once per Google Cloud project (skip what exists).\n")
+	b.WriteString("# The pool, if it does not exist, and this connector's provider. For a provider\n")
+	b.WriteString("# that exists, run providers update-oidc with the same --attribute-condition.\n")
 	b.WriteString("gcloud iam workload-identity-pools create " + pool + " --location=global --project=<project id>\n")
 	b.WriteString("gcloud iam workload-identity-pools providers create-oidc " + provider + " --location=global --workload-identity-pool=" + pool + " \\\n")
-	b.WriteString("  --issuer-uri=" + issuer + " --attribute-mapping=google.subject=assertion.sub --project=<project id>\n")
+	// Every repose account's tokens come from one issuer: the condition
+	// lets only this connector's into the pool (critic cr-cn-more P2-3).
+	b.WriteString("  --issuer-uri=" + issuer + " --attribute-mapping=google.subject=assertion.sub \\\n")
+	b.WriteString("  --attribute-condition=\"" + GCPCondition(connectorID) + "\" --project=<project id>\n")
+	b.WriteString("# Grant roles to each scope's principal below, never to the pool's principalSet.\n")
 	roles := map[string]string{"viewer": "roles/viewer", "editor": "roles/editor"}
 	facts = map[string]ScopeFacts{}
 	for _, sc := range Lookup(KindGCP).Scopes {

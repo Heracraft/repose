@@ -73,9 +73,11 @@ func (f *Fake) githubInstallURL(w http.ResponseWriter, r *http.Request) *apiErro
 }
 
 // githubSetup connects the installation GitHub sent back. As the api
-// refuses: no code or a malformed id is invalid, a code starting "other"
-// is a GitHub user who cannot see the installation (forbidden); a second
-// setup of the same installation refreshes the connector.
+// refuses: a malformed id is invalid; a code starting "other" is a GitHub
+// user who does not own the installation (forbidden); an installation
+// another account holds is installation_taken; without a code only an
+// installation this account holds is refreshed. A second setup of the
+// same installation refreshes the connector.
 func (f *Fake) githubSetup(w http.ResponseWriter, r *http.Request) *apiError {
 	u := userFrom(r)
 	if e := f.connectorsGate(u); e != nil {
@@ -89,11 +91,27 @@ func (f *Fake) githubSetup(w http.ResponseWriter, r *http.Request) *apiError {
 	if e := decodeBody(r, &body, false); e != nil {
 		return e
 	}
-	if body.InstallationID == "" || strings.Trim(body.InstallationID, "0123456789") != "" || body.Code == "" {
+	if body.InstallationID == "" || strings.Trim(body.InstallationID, "0123456789") != "" {
 		return invalid("GitHub did not send the installation back. Install the app again from this page.")
 	}
+	for owner, cs := range f.cstate().byUser {
+		for _, c := range cs {
+			if owner != u.ID && c.Kind == string(cn.KindGitHub) && c.Inputs["installation_id"] == body.InstallationID {
+				return errf("installation_taken", "Another repose account has connected that installation. Disconnect it there first.")
+			}
+		}
+	}
+	mine := false
+	for _, c := range f.cstate().byUser[u.ID] {
+		if c.Kind == string(cn.KindGitHub) && c.Inputs["installation_id"] == body.InstallationID {
+			mine = true
+		}
+	}
+	if body.Code == "" && !mine {
+		return invalid("GitHub did not send the sign-in back. Install the app again from this page.")
+	}
 	if strings.HasPrefix(body.Code, "other") {
-		return errf("forbidden", "The GitHub account you signed in with cannot see that installation.")
+		return errf("forbidden", "Only the GitHub account the app is installed on, or an owner of that organisation, can connect it.")
 	}
 	d := cn.Lookup(cn.KindGitHub)
 	now := time.Now().UTC()

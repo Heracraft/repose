@@ -112,6 +112,9 @@ func cfPolicies(ctx context.Context, up Upstream, acct, scope string) ([]map[str
 				break
 			}
 		}
+		if id == "" && p.Optional {
+			continue
+		}
 		if id == "" {
 			// The account does not list a permission the scope means:
 			// nothing is minted rather than a token short of it.

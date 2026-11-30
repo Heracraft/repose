@@ -23,9 +23,9 @@ import (
 // tests use a fake GitHub behind the same client).
 type GitHubApp interface {
 	InstallURL(state string) string
-	Confirm(ctx context.Context, code, installationID string) error
+	Owner(ctx context.Context, code string, ins *github.Installation) (string, []github.Repo, error)
 	Installation(ctx context.Context, id string) (*github.Installation, error)
-	Mint(ctx context.Context, installationID string, perms map[string]string, max int) (*github.Token, error)
+	Mint(ctx context.Context, installationID string, perms map[string]string, repoIDs []int64, max int) (*github.Token, error)
 	Revoke(ctx context.Context, token string) error
 }
 
@@ -116,17 +116,51 @@ func (s *Service) GitHubInstallURL(ctx context.Context, userID uuid.UUID, state 
 
 // GitHubSetupInput is POST /v1/connectors/github/setup: what GitHub sent
 // back to the dashboard after an install or a change of repositories.
+// Code is empty when GitHub sent none (a change made on GitHub): that
+// refreshes an installation this account has connected already, and
+// connects nothing new.
 type GitHubSetupInput struct {
 	InstallationID string `json:"installation_id"`
-	Code           string `json:"code"`
+	Code           string `json:"code,omitempty"`
 	Name           string `json:"name,omitempty"`
 }
 
+// githubRepos reads a GitHub connector's repositories.
+func (s *Service) githubRepos(ctx context.Context, connectorID uuid.UUID) []github.Repo {
+	var b []byte
+	if err := s.Pool.QueryRow(ctx, "select github_repos from connectors where id = $1", connectorID).Scan(&b); err != nil || len(b) == 0 {
+		return nil
+	}
+	var out []github.Repo
+	_ = json.Unmarshal(b, &out)
+	return out
+}
+
+// repoIDsFor is the repositories a scope's token is minted for: every one
+// the connecting owner reaches for viewer, those they can push to for
+// editor (critic cr-cn-more P0-1).
+func repoIDsFor(repos []github.Repo, scope string) []int64 {
+	var out []int64
+	for _, r := range repos {
+		if scope == "editor" && !r.Push {
+			continue
+		}
+		out = append(out, r.ID)
+	}
+	return out
+}
+
+type setupReposKey struct{}
+
 // GitHubSetup connects, or refreshes, the account's GitHub connector for
-// an installation. GitHub's setup URL warns that installation_id can be
-// spoofed, so the code GitHub sent with it is exchanged for the installing
-// user's token and the installation must be one that user can see
-// (DECISIONS I-1856). That user token is used for nothing else.
+// an installation (DECISIONS I-1856). GitHub's setup URL warns that
+// installation_id can be spoofed, and seeing an installation proves
+// nothing (an organisation's member sees it), so the code GitHub sent is
+// exchanged for the installing user's token, and that user must own the
+// installation: be the user it is installed on, or an owner of its
+// organisation. The repositories they reach, with push or not, are kept;
+// every token is minted for those only. One installation belongs to one
+// repose account. The user token is used for nothing else.
 func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSetupInput) (*View, error) {
 	if err := s.gate(ctx, userID); err != nil {
 		return nil, err
@@ -135,18 +169,18 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		return nil, refuse(http.StatusServiceUnavailable, "unavailable", "Repose's GitHub app is not set up yet. Try again later.")
 	}
 	inst := strings.TrimSpace(in.InstallationID)
-	if inst == "" || strings.Trim(inst, "0123456789") != "" || len(inst) > 20 || in.Code == "" || len(in.Code) > 256 {
+	if inst == "" || strings.Trim(inst, "0123456789") != "" || len(inst) > 20 || len(in.Code) > 256 {
 		return nil, refuse(http.StatusBadRequest, "invalid", "GitHub did not send the installation back. Install the app again from this page.")
 	}
-	if err := s.GitHub.Confirm(ctx, in.Code, inst); err != nil {
-		if errors.Is(err, github.ErrNotYours) {
-			return nil, refuse(http.StatusForbidden, "forbidden", "The GitHub account you signed in with cannot see that installation.")
-		}
-		var ge *github.Error
-		if errors.As(err, &ge) {
-			return nil, refuse(http.StatusBadRequest, "invalid", "GitHub did not accept the sign-in. Install the app again from this page.")
-		}
-		return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
+	var holder uuid.UUID
+	var existing string
+	err := s.Pool.QueryRow(ctx, "select user_id, name from connectors where kind = 'github' and inputs->>'installation_id' = $1", inst).Scan(&holder, &existing)
+	if err != nil && !db.IsNoRows(err) {
+		return nil, err
+	}
+	mine := err == nil && holder == userID
+	if err == nil && !mine {
+		return nil, refuse(http.StatusConflict, "installation_taken", "Another repose account has connected that installation. Disconnect it there first.")
 	}
 	ins, err := s.GitHub.Installation(ctx, inst)
 	if err != nil {
@@ -157,11 +191,13 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 	}
 	inputs := map[string]string{"installation_id": inst, "account": ins.Account}
 	ij, _ := json.Marshal(inputs)
-	// The installation is connected already: refresh it (a change of
-	// repositories sends the owner back here).
-	var existing string
-	err = s.Pool.QueryRow(ctx, "select name from connectors where user_id = $1 and kind = 'github' and inputs->>'installation_id' = $2", userID, inst).Scan(&existing)
-	if err == nil {
+	if in.Code == "" {
+		// A change of repositories made on GitHub, back without a code:
+		// only an installation this account owns already is refreshed,
+		// and its repositories stay as the owner's last sign-in read them.
+		if !mine {
+			return nil, refuse(http.StatusBadRequest, "invalid", "GitHub did not send the sign-in back. Install the app again from this page.")
+		}
 		r, err := s.byName(ctx, s.Pool, userID, existing)
 		if err != nil {
 			return nil, err
@@ -177,8 +213,36 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		s.pushUser(ctx, userID)
 		return s.Get(ctx, userID, existing)
 	}
-	if !db.IsNoRows(err) {
-		return nil, err
+	_, repos, err := s.GitHub.Owner(ctx, in.Code, ins)
+	switch {
+	case errors.Is(err, github.ErrNotYours):
+		return nil, refuse(http.StatusForbidden, "forbidden", "Only the GitHub account the app is installed on, or an owner of that organisation, can connect it.")
+	case err != nil:
+		var ge *github.Error
+		if errors.As(err, &ge) && ge.Status == http.StatusUnauthorized {
+			return nil, refuse(http.StatusBadRequest, "invalid", "GitHub did not accept the sign-in. Install the app again from this page.")
+		}
+		return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
+	case len(repos) == 0:
+		return nil, refuse(http.StatusBadRequest, "invalid", "That installation has no repository. Pick at least one on GitHub.")
+	}
+	rj, _ := json.Marshal(repos)
+	ctx = context.WithValue(ctx, setupReposKey{}, repos)
+	if mine {
+		r, err := s.byName(ctx, s.Pool, userID, existing)
+		if err != nil {
+			return nil, err
+		}
+		cache, cerr := s.check(withCheckUser(ctx, userID), r.ID, cn.KindGitHub, inputs, nil)
+		if cerr != nil {
+			return nil, cerr
+		}
+		if _, err := s.Pool.Exec(ctx, `update connectors set inputs = $2, github_repos = $4, mcp_cache = coalesce($3, mcp_cache), status = 'ok', status_reason = null,
+			notified_at = null, status_at = case when status <> 'ok' then now() else status_at end, checked_at = now() where id = $1`, r.ID, ij, nullJSON(cache), rj); err != nil {
+			return nil, err
+		}
+		s.pushUser(ctx, userID)
+		return s.Get(ctx, userID, existing)
 	}
 	name := in.Name
 	if name == "" {
@@ -205,6 +269,18 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		return nil, err
 	}
 	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		// One installation, one repose account, even when two connect it
+		// at once.
+		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock(hashtext('repose-github-installation:' || $1))", inst); err != nil {
+			return err
+		}
+		var taken bool
+		if err := tx.QueryRow(ctx, "select exists (select 1 from connectors where kind = 'github' and inputs->>'installation_id' = $1)", inst).Scan(&taken); err != nil {
+			return err
+		}
+		if taken {
+			return refuse(http.StatusConflict, "installation_taken", "Another repose account has connected that installation. Disconnect it there first.")
+		}
 		if err := s.checkName(ctx, tx, userID, cn.KindGitHub, name); err != nil {
 			return err
 		}
@@ -213,8 +289,8 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 			return err
 		}
 		now := s.now()
-		if _, err := tx.Exec(ctx, `insert into connectors (id, user_id, name, kind, inputs, mcp_cache, env_default, status, status_at, checked_at)
-			values ($1, $2, $3, 'github', $4, $5, $6, 'ok', $7, $7)`, id, userID, name, ij, nullJSON(cache), others == 0, now); err != nil {
+		if _, err := tx.Exec(ctx, `insert into connectors (id, user_id, name, kind, inputs, github_repos, mcp_cache, env_default, status, status_at, checked_at)
+			values ($1, $2, $3, 'github', $4, $5, $6, $7, 'ok', $8, $8)`, id, userID, name, ij, rj, nullJSON(cache), others == 0, now); err != nil {
 			return err
 		}
 		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_connect", id.String(), map[string]any{"kind": "github"})

@@ -5,35 +5,36 @@ section: Using repose
 order: 14.21
 ---
 
-The GitHub connector uses repose's GitHub App. You install it on your GitHub account or organisation and pick the repositories. While a machine has a grant, it gets an installation token for those repositories that lasts an hour; repose makes a new one ten minutes before each hour ends and revokes every one when the grant ends.
+The GitHub connector uses repose's GitHub App. You install it on your GitHub account, or on an organisation you own, and pick the repositories. While a machine has a grant, it gets an installation token that lasts an hour; repose makes a new one ten minutes before each hour ends and revokes every one when the grant ends.
 
 ## Connect
 
 1. On the dashboard, open **Settings**, **Connectors**, **GitHub**, and select **Install on GitHub**.
 2. On GitHub, pick the account or organisation and the repositories, and approve.
 
-GitHub sends you back to the dashboard, and repose checks that the GitHub account you signed in with can see that installation before it connects it. To add or remove repositories later, open the connector's page and select **Change repositories**.
+GitHub sends you back to the dashboard. Repose connects the installation only when the GitHub account you signed in with owns it: it is that account's own installation, or that account is an owner of the organisation. Seeing an organisation's repositories as a member is not enough. One installation belongs to one repose account.
+
+Tokens reach the installation's repositories that your GitHub account reaches, at most 500. To add or remove repositories, open the connector's page, select **Change repositories**, and sign in again when GitHub asks, so repose reads your access again.
 
 An organisation on Copilot Business or Enterprise must allow **MCP servers in Copilot** for the MCP server to answer.
 
-The connector can't be added with `repose connectors add`, because only GitHub's install flow proves the installation is yours.
+The connector can't be added with `repose connectors add`: only GitHub's install shows the installation is yours.
 
 ## Scopes
 
-| Scope | The token may |
-|---|---|
-| `viewer` | Read code, issues, pull requests and Actions runs |
-| `editor` | Push code, and open and change issues and pull requests; read Actions runs |
+| Scope | The token may | git |
+|---|---|---|
+| `viewer` | Read code, issues, pull requests and Actions runs | Your own `gh` login, as before |
+| `editor` | Push code and workflow files, and open and change issues and pull requests, in the repositories you can push to | The App's token for those repositories, your `gh` login for the rest |
 
 ## What the agents see
 
 - An MCP server named `github`, which is GitHub's own [remote MCP server](https://github.com/github/github-mcp-server), reached from the machine with the installation token.
-- git: for a repository in the installation, `git push`, `git pull` and `git clone` over `https://github.com` use the installation token, read fresh at each call. For every other repository, git uses your own `gh` login as before.
-- No `GH_TOKEN`. `gh` keeps using the login `repose` copied from your laptop, so it still reaches every repository that login reaches.
+- With an `editor` grant, git over `https://github.com` uses the installation token for the repositories it may push to, read fresh at each call; for every other repository git uses your own `gh` login.
+- No `GH_TOKEN`. `gh` keeps using the login `repose` copied from your laptop.
 
-The token is at `/run/repose/connectors/github/token`, and the repositories it reaches are listed in `/run/repose/connectors/github/repositories`. Both go when the grant ends.
+The token is at `/run/repose/connectors/github/token`; with an `editor` grant, `/run/repose/connectors/github/repositories` lists the repositories git uses it for. Both go when the grant ends.
 
-## Limits
+Running `gh auth login` or `gh auth setup-git` on the machine rewrites your git config so that only `gh` answers for GitHub; the connector's token is then not used by git until you remove those lines from `~/.gitconfig`. With `credential.helper store` set, git saves the token to `~/.git-credentials`, where it stops working within the hour.
 
-- A grant carries at most 1,000 repositories for git; the MCP server reaches everything the installation does.
-- If you uninstall the App or remove a permission it needs, the connector shows as broken; install it again from its page.
+If you uninstall the App, or remove a permission it needs, the connector shows as broken; install it again from its page.

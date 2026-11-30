@@ -397,7 +397,7 @@ export const getConnectorSetup = (name: string) => request<ConnectorSetup>(`${cn
 export const getGitHubInstallUrl = (state: string) =>
 	request<{ url: string }>(`/connectors/github/install-url?state=${encodeURIComponent(state)}`);
 /** What GitHub sent back after an install: connects or refreshes the connector. */
-export const githubSetup = (body: { installation_id: string; code: string; name?: string }) =>
+export const githubSetup = (body: { installation_id: string; code?: string; name?: string }) =>
 	request<Connector>('/connectors/github/setup', { method: 'POST', body });
 export const listProjectConnectors = (projectId: string) =>
 	request<ProjectConnector[]>(`/projects/${projectId}/connectors`);

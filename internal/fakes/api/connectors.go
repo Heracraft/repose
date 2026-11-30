@@ -178,6 +178,7 @@ func init() {
 	statusOf["connector_not_allowed"] = http.StatusForbidden
 	statusOf["connector_broken"] = http.StatusConflict
 	statusOf["not_running"] = http.StatusConflict
+	statusOf["installation_taken"] = http.StatusConflict
 	statusOf["connector_tokens_live"] = http.StatusConflict
 }
 

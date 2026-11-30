@@ -121,7 +121,8 @@
 							The next page gives the federated credential each scope's identity needs. Paste the
 							identities' client ids there.
 						{:else}
-							The next page gives the principal of each scope to grant roles to.
+							The next page gives the commands that make the provider and grant each scope's
+							principal its roles.
 						{/if}
 					</p>
 				{/if}

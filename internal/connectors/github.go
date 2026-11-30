@@ -22,13 +22,13 @@ func init() {
 			{Name: "account", Label: "Account", Kind: "text"},
 		},
 		Scopes: []Scope{
-			{Name: "viewer", Description: "Read code, issues and pull requests"},
-			{Name: "editor", Description: "Push code, and open and change issues and pull requests"},
+			{Name: "viewer", Description: "Read code, issues and pull requests, through the MCP server"},
+			{Name: "editor", Description: "Push code and workflows with git, and open and change issues and pull requests"},
 		},
 		Inject: Inject{Header: "Authorization", Format: "Bearer %s"},
 		MCPURL: GitHubMCPURL,
 		Steps: []string{
-			"Install the repose app on your GitHub account or organisation and pick the repositories agents may reach.",
+			"Install the repose app on your GitHub account, or on an organisation you own, and pick the repositories agents may reach.",
 			"An organisation on Copilot Business or Enterprise must allow MCP servers in Copilot.",
 		},
 	})
@@ -42,13 +42,15 @@ const GitHubMCPURL = "https://api.githubcopilot.com/mcp/"
 // registration must hold at least the editor set (proposal §17 item 12).
 var GitHubPermissions = map[string]map[string]string{
 	"viewer": {"contents": "read", "metadata": "read", "issues": "read", "pull_requests": "read", "actions": "read"},
-	"editor": {"contents": "write", "metadata": "read", "issues": "write", "pull_requests": "write", "actions": "read"},
+	"editor": {"contents": "write", "metadata": "read", "issues": "write", "pull_requests": "write", "actions": "read", "workflows": "write"},
 }
 
-// GitHubRepositoriesFile is the file a GitHub delivery carries with the
-// repositories the token reaches, one owner/repo per line; the git helper
-// answers only for those.
+// GitHubRepositoriesFile is the file an editor GitHub delivery carries
+// with the repositories the token may push to, one owner/repo per line;
+// the git helper answers only for those. A viewer grant carries none, so
+// git keeps using the user's own gh login (critic cr-cn-more P1-1).
 const GitHubRepositoriesFile = "repositories"
 
-// MaxGitHubRepositories caps the list a grant carries (10 pages of 100).
-const MaxGitHubRepositories = 1000
+// MaxGitHubRepositories caps the repositories a token is minted for:
+// GitHub's limit on repository_ids.
+const MaxGitHubRepositories = 500
