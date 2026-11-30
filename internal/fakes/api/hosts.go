@@ -497,7 +497,7 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	name := strings.TrimSpace(body.Name)
 	if name != "" && !hostNameRe.MatchString(name) {
-		return invalid("a host name is lower-case letters, digits and dashes, at most 32 characters, like mac-mini").
+		return invalid("a host name is lower-case letters, digits and dashes, at most 32 characters, like home-box").
 			withDetail(map[string]any{"reason": "name"})
 	}
 	u := userFrom(r)

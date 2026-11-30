@@ -257,7 +257,7 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 	}
 	name := strings.TrimSpace(body.Name)
 	if name != "" && !hostNameRe.MatchString(name) {
-		return withDetail(errf("invalid", "a host name is lower-case letters, digits and dashes, at most 32 characters, like mac-mini"),
+		return withDetail(errf("invalid", "a host name is lower-case letters, digits and dashes, at most 32 characters, like home-box"),
 			map[string]any{"reason": "name"})
 	}
 	allowed, err := s.hostsAllowed(r, u)

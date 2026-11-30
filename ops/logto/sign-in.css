@@ -8,9 +8,19 @@
  *
  * Logto's class names are hashed per build except the logto_* hooks, so
  * colours go through Logto's own CSS variables and the only other selectors
- * are the hooks and [class*="_headline"] / [class*="_title"], which match the
- * readable part of the hashed name. A Logto upgrade can rename those; the
- * page then falls back to Logto's defaults in the same colours.
+ * are the hooks and [class*="_headline"] / [class*="_title"] /
+ * [class*="_primary"], which match the readable part of the hashed name. A
+ * Logto upgrade can rename those; the page then falls back to Logto's
+ * defaults in the same colours.
+ *
+ * Dark: Logto sets data-theme="dark" on <html> when the sign-in experience
+ * has dark mode on and the visitor's system asks for dark (DECISIONS I-1824).
+ * The dark values are the dashboard's (apps/web/src/lib/hk/tokens.css) and
+ * the favicon's accent, so the page a dark-mode visitor signs in on matches
+ * the one they land on.
+ *
+ * The brand colours carry !important: Logto writes the console's primary
+ * colour inline on body, and an inline value beats a sheet without it.
  */
 @import url('https://fonts.googleapis.com/css2?family=Noto+Serif:wght@600&display=swap');
 
@@ -30,18 +40,58 @@ html body[class] {
 	--color-type-link: #2f4b86;
 	--color-line-border: #cfcfcb;
 	--color-line-divider: #e6e6e3;
-	--color-brand-default: #181817;
-	--color-brand-hover: #2c2c2a;
-	--color-brand-pressed: #000000;
-	--color-overlay-brand-focused: rgba(47, 75, 134, 0.2);
+	--color-brand-default: #181817 !important;
+	--color-brand-hover: #2c2c2a !important;
+	--color-brand-pressed: #000000 !important;
+	--color-brand-loading: #767671 !important;
+	--color-overlay-brand-focused: rgba(47, 75, 134, 0.2) !important;
+	--color-overlay-brand-hover: rgba(24, 24, 23, 0.06) !important;
+	--color-overlay-brand-pressed: rgba(24, 24, 23, 0.1) !important;
 	--color-shadow-1: none;
 	--color-shadow-2: none;
 	--radius: 3px;
 }
 
+html[data-theme='dark'] body[class] {
+	--color-bg-body-base: #09090b;
+	--color-bg-float-base: #09090b;
+	--color-bg-body: #111113;
+	--color-bg-body-overlay: #18181b;
+	--color-bg-float: #111113;
+	--color-bg-float-overlay: #18181b;
+	--color-bg-layer-1: #111113;
+	--color-bg-layer-2: #18181b;
+	--color-bg-light: #18181b;
+	--color-type-primary: #f4f4f5;
+	--color-type-secondary: #a1a1aa;
+	--color-type-link: #8aa4d8;
+	--color-line-border: #3f3f46;
+	--color-line-divider: #27272a;
+	/* The primary button inverts, as the dashboard's does in the dark. */
+	--color-brand-default: #f4f4f5 !important;
+	--color-brand-hover: #d4d4d8 !important;
+	--color-brand-pressed: #ffffff !important;
+	--color-brand-loading: #a1a1aa !important;
+	--color-overlay-brand-focused: rgba(138, 164, 216, 0.3) !important;
+	--color-overlay-brand-hover: rgba(244, 244, 245, 0.06) !important;
+	--color-overlay-brand-pressed: rgba(244, 244, 245, 0.1) !important;
+}
+
+/* Logto writes white on the primary button; on the light fill above it
+   would vanish. */
+html[data-theme='dark'] button[class*='_primary'] {
+	color: #09090b !important;
+}
+
+/* Logto colours its links with the brand colour, which is the ink here; a
+   link takes the accent, as on the sites. */
+.logto_main-content a[class*='_primary'] {
+	color: var(--color-type-link) !important;
+}
+
 /* A hairline frame on the paper instead of a floating card. */
 .logto_main-content {
-	border: 1px solid #e6e6e3 !important;
+	border: 1px solid var(--color-line-divider) !important;
 	border-radius: 4px !important;
 	box-shadow: none !important;
 }

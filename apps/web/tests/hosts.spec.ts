@@ -99,6 +99,11 @@ test('Settings adds, lists and removes a host of your own', async ({ page }) => 
 	await section.getByRole('button', { name: 'Add a host' }).click();
 	await expect(dialog.getByLabel('Name', { exact: true })).toBeFocused();
 	await expect(dialog.getByText('Leave it empty and it is named for you.')).toBeVisible();
+	// No Mac first in the example name either (ENG-208, I-1822).
+	await expect(dialog.getByLabel('Name', { exact: true })).toHaveAttribute(
+		'placeholder',
+		'home-box'
+	);
 	await dialog.getByLabel('Name', { exact: true }).fill('Mac Mini');
 	await dialog.getByRole('button', { name: 'Add', exact: true }).click();
 	await expect(dialog.getByText(/^1 to 32 of a-z/)).toBeVisible();

@@ -20,9 +20,13 @@ renaming an app renames it in every email it causes.
 
 Each repose app has an application sign-in experience (Applications, the
 app, Branding): display name `repose`, logo
-`https://repose.run/favicon.png` (the mark), terms
-`https://repose.run/terms`, privacy
-`https://repose.run/privacy`. Job Alerts has display name `Job
+`https://repose.run/favicon.png` (the mark), dark logo
+`https://repose.run/favicon.svg` (the same mark; it takes the light ink
+in the dark scheme), terms `https://repose.run/terms`, privacy
+`https://repose.run/privacy`, and brand colour `#181817`, dark mode on,
+dark brand colour `#F4F4F5` (I-1824). An application's colour replaces
+the tenant's for that app, which is how the SPA's sign-in button came to
+be a stock blue `#60A5FA` (ENG-53). Job Alerts has display name `Job
 Alerts` and logo `https://recruiting.herakraft.co/apple-touch-icon.png`.
 The logo is also the mark in the sign-in emails
 (`{{application.branding.logoUrl}}`), so it has to be a PNG or JPEG over
@@ -34,9 +38,38 @@ drawing, kept for a larger PNG render.
 - Sign-in: email with a verification code, or GitHub. Sign-in and
   register on one page.
 - Social: automatic account linking on.
+- Branding: brand colour `#181817`, dark mode off (Job Alerts takes the
+  tenant's colours; each repose app turns dark mode on for itself); hide
+  Logto branding on (the `Powered by Logto` footer, for both products).
 - Custom CSS: `ops/logto/sign-in.css`, pasted whole.
 - Unknown-session fallback: `https://repose.run`.
 - MFA: passkey and TOTP offered, never prompted.
+
+Dark mode (I-1824): with it on, Logto sets `data-theme="dark"` on the page
+when the visitor's system asks for dark, and `sign-in.css` gives that theme
+the dashboard's dark colours. Off, every visitor gets the light page.
+
+To apply through the Management API (token from the `repose api` app; the
+console's Sign-in experience and Applications pages set the same fields):
+
+```
+PATCH /api/sign-in-exp
+{"hideLogtoBranding": true,
+ "unknownSessionRedirectUrl": "https://repose.run",
+ "customCss": "<ops/logto/sign-in.css>"}
+
+PUT /api/applications/<id>/sign-in-experience   (each of the three repose apps)
+{"displayName": "repose",
+ "color": {"primaryColor": "#181817", "isDarkModeEnabled": true, "darkPrimaryColor": "#F4F4F5"},
+ "branding": {"logoUrl": "https://repose.run/favicon.png", "darkLogoUrl": "https://repose.run/favicon.svg",
+              "favicon": "https://repose.run/favicon.png"},
+ "termsOfUseUrl": "https://repose.run/terms", "privacyPolicyUrl": "https://repose.run/privacy"}
+```
+
+`GET /api/.well-known/sign-in-exp?appId=<id>` shows what a visitor's page
+gets, with no token. `node preview.mjs <dir>` loads the live page at 1440
+and 390 in both schemes, as it is and as it is with these settings, and
+prints each one's colours.
 
 ## Emails
 

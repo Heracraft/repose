@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1215 entries.
+1217 entries.
 
 ## Scope
 
@@ -169,7 +169,7 @@ pointer, not a summary.
 - **I-81** The gateway's metrics live in `internal/obs/metrics` as an extended `GatewayMetrics` family, and `auth_fail_total`'s reason enum is the union the gateway actually distinguishes — 2026-09-20; L1787
 - **I-82** The gateway relay closes the client channel only after the guest's in-flight request replies are delivered, and the connection tears down guest first — 2026-09-20; L1820
 - **I-83** The control VM is a server managed by the owner's existing Coolify instance; Coolify itself is not installed on it — 2026-09-20; L1838
-- **I-84** Logto is the owner's existing instance at `accounts.herakraft.co`; no Logto container, and no `auth.repose.herakraft.co` — 2026-09-20; L1871
+- **I-84** Logto is the owner's existing instance at `accounts.herakraft.co`; no Logto container, and no `auth.repose.herakraft.co` — 2026-09-20; amended by I-1824; L1871
 - **I-85** The api verifies `iss` as `<LOGTO_ISSUER>/oidc` — 2026-09-20; L1885
 - **I-86** The owner's Coolify reaches the control VM over Tailscale; the public-IP rule is the fallback — 2026-09-20; L1897
 - **I-87** Postgres and its backup are one Docker Compose resource from `ops/coolify/postgres/docker-compose.yml`; api, api-grpc and web stay separate Coolify Dockerfile applications with rolling deploys; the grpc api issues its own server certificate; the Logto M2M application is `repose-api` — 2026-09-20; L1912
@@ -405,7 +405,7 @@ pointer, not a summary.
 - **I-316** The user's Chrome has one page, "Lend the agents your Chrome" (`/docs/your-chrome`), under Using repose; the tutorial page it replaces is removed — 2026-09-28; L8583
 - **I-328** The build log stream reads the table on its tick, so lines another process stored arrive while the op runs — 2026-09-28; L8602
 - **I-299** A first sign-in with no GitHub identity takes its handle from the email address, the part before the `@` and before any `+tag`; `user-<sub>` is left for an address with nothing usable there — 2026-09-28; L8620
-- **I-340** repose and the recruiting app (Job Alerts) share the Logto tenant at `accounts.herakraft.co`; everything a person sees there names the app they came from, and the setup lives in `ops/logto/` — 2026-09-28; L8643
+- **I-340** repose and the recruiting app (Job Alerts) share the Logto tenant at `accounts.herakraft.co`; everything a person sees there names the app they came from, and the setup lives in `ops/logto/` — 2026-09-28; partly amended by I-1824; L8643
 - **I-344** The docs sidebar is a drawer below `lg` that keeps its state, and the docs are prerendered; the docs stay in-house — 2026-09-28; amended by I-383; amended by I-841; L8689
 - **I-345** Docs code blocks scroll; the docs are written to fit the column — 2026-09-28; amended by I-382; amended by I-383; L8726
 - **I-341** On macOS, Cmd+V with an image on the clipboard pastes it, by a watcher that gives an image-only clipboard the path of a copy — 2026-09-28; L8754
@@ -1247,3 +1247,5 @@ pointer, not a summary.
 - **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40252
 - **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40260
 - **I-1812** The dashboard's origin and its www twin carry credentials; every other origin stays `*`, and the fake api mirrors it (sw-browser, ENG-310, 2026-11-30) — L40273
+- **I-1822** A Linux x86 box comes first and a Mac mini second wherever repose names the hardware a user may bring: `repose host` help, the dashboard's Add a host and plan card, and the public docs (owner, 2026-11-28; lb-linux, ENG-208, 2026-11-30) — L40281
+- **I-1824** The sign-in page at accounts.herakraft.co follows the visitor's dark mode, carries repose's colours and mark, and no Logto footer; the settings live in ops/logto and the owner's tenant takes them by hand (lb-linux, ENG-53, 2026-11-30) — L40287
