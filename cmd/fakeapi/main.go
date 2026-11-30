@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	httpapi "github.com/heracraft/repose/internal/api/http"
 	"github.com/heracraft/repose/internal/fakes/api"
 )
 
@@ -32,6 +33,7 @@ func main() {
 	gatewayHost := flag.String("gateway-host", "", "the gateway POST /certs names (default 127.0.0.1, at a port nothing listens on)")
 	listen := flag.String("listen", "", "the address the api listens on (default 127.0.0.1 on a random port)")
 	gatewayPort := flag.Int("gateway-port", 0, "the gateway port POST /certs names (default api.FakeGatewayPort)")
+	dashboardURL := flag.String("dashboard-url", "", "answer CORS with credentials only for this dashboard URL's origins (httpapi.DashboardOrigins), as the real api does with DASHBOARD_URL; empty echoes any origin")
 	flag.Parse()
 	if *defaultRuntime != "nix" && *defaultRuntime != "erofs" {
 		fmt.Fprintln(os.Stderr, "fakeapi: -default-runtime is nix or erofs")
@@ -39,7 +41,7 @@ func main() {
 	}
 
 	f := api.New(api.Options{Listen: *listen, Billing: *billing, CLILatest: *cliLatest, CLIOldest: *cliOldest, ConfigDelay: *configDelay,
-		GatewayHost: *gatewayHost, GatewayPort: *gatewayPort})
+		GatewayHost: *gatewayHost, GatewayPort: *gatewayPort, ViewOrigins: httpapi.DashboardOrigins(*dashboardURL)})
 	f.SetDefaultGuestRuntime(*defaultRuntime)
 	defer f.Close()
 

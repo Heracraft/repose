@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -96,6 +97,12 @@ type Options struct {
 	// NoProjectOpID makes GET /projects/:id leave out op_id, as the api
 	// before I-722 did.
 	NoProjectOpID bool
+	// ViewOrigins, when set, are the only origins answered by name with
+	// Allow-Credentials, every other origin gets `*`, as the real api does
+	// with httpapi.DashboardOrigins(DASHBOARD_URL) (I-1812). Nil keeps
+	// the old answer: any Origin echoed, for a harness that serves the
+	// dashboard from wherever it likes.
+	ViewOrigins []string
 }
 
 // OpWaitMax caps ?wait on the op read, as the api does (I-236).
@@ -607,10 +614,10 @@ func (f *Fake) handle(pattern string, h handler) {
 // (I-1216): the browser view's mint answers with a `Set-Cookie`, which a
 // browser drops from an uncredentialed cross-origin fetch and refuses
 // from a credentialed answer that says `*`. The real api echoes only the
-// origins on its view list; this fixture serves one dashboard and has no
-// list.
+// origins on its view list; with Options.ViewOrigins this fixture does the
+// same, and without it echoes any origin.
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if origin := r.Header.Get("Origin"); origin != "" {
+	if origin := r.Header.Get("Origin"); origin != "" && (f.opts.ViewOrigins == nil || slices.Contains(f.opts.ViewOrigins, origin)) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Add("Vary", "Origin")
