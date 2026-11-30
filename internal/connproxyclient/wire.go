@@ -212,6 +212,20 @@ type State struct {
 	At         int64       `json:"at"` // unix ms, the api's clock
 	RevokedSID []string    `json:"revoked_sids"`
 	Placements []Placement `json:"placements"`
+	// Hosts are the hosts neither lost nor retired, with the serials of
+	// their current and previous client certificate, so the proxy refuses a
+	// certificate the api replaced or a retired host's (critic
+	// cr-cn-proxy P3-5). A placement is listed only on such a host.
+	Hosts []HostCert `json:"hosts"`
+}
+
+// HostCert is one host's certificate serials: the decimal serial the
+// api's CA issued (x509 SerialNumber.String()), current first, then the
+// one it replaced until the host first used the new one; empty strings are
+// left out.
+type HostCert struct {
+	HostID      string   `json:"host_id"`
+	CertSerials []string `json:"cert_serials"`
 }
 
 // Placement is one guest on one host.

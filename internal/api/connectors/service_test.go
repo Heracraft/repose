@@ -62,7 +62,7 @@ func newEnv(t *testing.T) *env {
 	sb := &syncBuf{}
 	e.user, e.proj, e.guest, e.host = store.NewID(), store.NewID(), store.NewID(), store.NewID()
 	e.exec("insert into users (id, logto_sub, handle, email, billing_status, has_card, connectors_enabled) values ($1, 'sub-cn', 'cnuser', 'cn@example.com', 'trial', true, true)", e.user)
-	e.exec("insert into hosts (id, name, state, features) values ($1, 'host-cn', 'ready', $2)", e.host, []string{cn.FeatureForward})
+	e.exec("insert into hosts (id, name, state, features, cert_serial, prev_cert_serial) values ($1, 'host-cn', 'ready', $2, '1001', '1000')", e.host, []string{cn.FeatureForward})
 	e.exec("insert into projects (id, user_id, name, slug, class, state, volume_bytes, host_id, guest_id) values ($1, $2, 'web', 'web', 'small', 'running', 1, $3, $4)", e.proj, e.user, e.host, e.guest)
 	// The proxy's key row, as the proxy posts it at first start.
 	e.exec("insert into connector_proxy_keys (id, box_public, kv_key_version, active_at) values ($1, $2, 'v1', now())", store.NewID(), e.proxy.PublicKey())
