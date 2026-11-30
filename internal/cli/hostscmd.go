@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -66,6 +67,24 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	add.Flags().BoolVar(&g.json, "json", false, "print the host as JSON; the join argument goes to a file, never to the output")
 	add.Flags().StringVar(&join, "join", "", "install on this Mac with the `argument` that repose host add printed elsewhere; `-` reads it from standard input")
 	add.Flags().StringVar(&joinFile, "join-file", "", "install on this Mac with the argument in `PATH`, which keeps it off the command line")
+
+	// `host run` was what design 1's launchd job ran (I-1376). A lab Mac
+	// that still has that job runs this binary at every login; it says
+	// once, in the job's log, that the appliance no longer runs and how to
+	// take it off, and waits for launchd's SIGTERM rather than exit and be
+	// started again every ten seconds (its plist has KeepAlive). Kept one
+	// release after the rest of design 1 went (I-1776).
+	run := &cobra.Command{
+		Use:    "run",
+		Short:  "What design 1's appliance job ran; it no longer runs anything",
+		Hidden: true,
+		Args:   cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), d1LeftLine)
+			<-cmd.Context().Done()
+			return nil
+		},
+	}
 
 	var listQuiet bool
 	list := &cobra.Command{
@@ -181,7 +200,11 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	restart.Flags().BoolVarP(&restartYes, "yes", "y", false, "skip the confirmation")
 	restart.Flags().BoolVar(&restartForce, "force", false, "restart even if a machine could not be parked; it starts fresh")
 
-	root.AddCommand(add, list, rm, restart)
+	root.AddCommand(add, run, list, rm, restart)
 	bareRuns(root, list)
 	return root
 }
+
+// d1LeftLine is what design 1's leftover launchd job prints (I-1776):
+// the appliance does not run, and the CLI no longer removes it.
+const d1LeftLine = "The appliance an earlier repose installed on this Mac no longer runs. To remove it, with its machines and snapshots: launchctl bootout gui/$(id -u)/run.repose.appliance, then delete ~/Library/LaunchAgents/run.repose.appliance.plist and ~/Library/Application Support/repose."

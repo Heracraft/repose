@@ -463,6 +463,21 @@ func TestMacHostRmOfAnotherHostKeepsThisMac(t *testing.T) {
 	}
 }
 
+func TestHostRunOnAD1MacSaysHowToRemoveIt(t *testing.T) {
+	var out bytes.Buffer
+	cmd := newHostCmd(func() (*Env, error) { return &Env{}, nil }, &globalFlags{})
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"run"})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // launchd's SIGTERM, already sent
+	if err := cmd.ExecuteContext(ctx); err != nil {
+		t.Fatalf("host run exited with %v; launchd would start it again every ten seconds", err)
+	}
+	if !strings.Contains(out.String(), "launchctl bootout gui/$(id -u)/run.repose.appliance") {
+		t.Errorf("host run said %q", out.String())
+	}
+}
+
 // TestFreeDiskIsInTheGBFinderShows is ENG-87: the free disk the Mac's
 // check states is in the GB that Finder and `df -H` show (10^9 bytes),
 // not GiB under the word GB. The council's volume: 48,937,352 KiB free,
