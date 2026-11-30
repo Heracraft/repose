@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -25,8 +26,22 @@ func sayRefusalLine(s string) string {
 	if len(r) == 0 {
 		return s
 	}
+	first, _, _ := strings.Cut(s, " ")
+	if sayWindowName.MatchString(first) {
+		// The machine's sentence starts with the window it names, which
+		// stays the name `repose ps` shows (review pass 1, rv-cli P3-4).
+		return s
+	}
 	return strings.ToUpper(string(r[0])) + string(r[1:])
 }
+
+// sayWindowName is an agent window's name as guestd names it: an agent
+// with an optional -N, or a trigger's run, t-NAME.
+var sayWindowName = regexp.MustCompile(`^((claude|codex|gemini|opencode|pi|agy)(-[0-9]+)?|t-[a-z0-9][a-z0-9-]*)$`)
+
+// sayTextCap is internal/api/say's TextCap: the longest message, in
+// bytes, which the CLI refuses itself (review pass 1, rv-cli P3-6).
+const sayTextCap = 4 << 10
 
 // Say is the says row POST /projects/:id/say answers with.
 type Say struct {
@@ -57,6 +72,9 @@ func (c *Client) SayToAgent(ctx context.Context, projectID, agent, text string) 
 func SayCmd(ctx context.Context, e *Env, projectArg, agent, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return cobraUsageError{fmt.Errorf("repose say takes the message: repose say [PROJECT] \"<message>\"")}
+	}
+	if n := len(strings.TrimSpace(text)); n > sayTextCap {
+		return cobraUsageError{fmt.Errorf("A message is at most 4 KB; this one is %d bytes.", n)}
 	}
 	p, err := requireRunningProject(ctx, e, projectArg)
 	if err != nil {
