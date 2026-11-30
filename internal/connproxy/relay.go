@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,6 +31,10 @@ const (
 	OutcomeUpstream401    = "upstream_401"
 	OutcomeUpstreamError  = "upstream_error"
 	OutcomeBadRequest     = "bad_request"
+	OutcomeBadMethod      = "bad_method"
+	OutcomeNotPlaced      = "not_placed"
+	OutcomeHostRefused    = "host_refused"
+	OutcomeRefusedByPath  = "upstream_401_path"
 )
 
 // HeaderConnector is the connector's name, which guestd may add so the
@@ -110,6 +115,8 @@ func agentMessage(code, name, host string) string {
 		return "This machine has no grant for this connector. Ask for one with repose-ask --grant."
 	case connectors.ErrGrantEnded:
 		return "The grant for this connector ended. Ask again with repose-ask --grant."
+	case connectors.ErrGrantPending:
+		return "The grant for this connector is being set up. Try again in a minute."
 	case connectors.ErrConnectorBroken:
 		return "This connector's token stopped working. The account owner can replace it at " + connectors.SettingsURL + "."
 	}
@@ -123,13 +130,22 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	rl := &relayed{host: hostID, start: s.now()}
 	name := r.Header.Get(HeaderConnector)
 	// /r/<connector id>/<path>
+	switch r.Method {
+	case http.MethodConnect, http.MethodTrace, "TRACK":
+		// Refused before the seal is touched. CONNECT is a tunnel past
+		// every check below (the Tokenizer refuses it too); TRACE and TRACK
+		// make an upstream echo the request it got, the injected
+		// credential with it (critic cr-cn-proxy P3-1).
+		rl.outcome, rl.status = OutcomeBadMethod, http.StatusMethodNotAllowed
+		writeError(w, rl.status, "bad_request", "This method is not relayed.")
+		s.finish(rl)
+		return
+	}
 	rest := strings.TrimPrefix(r.URL.Path, cpc.RequestPathPrefix)
 	connID, sub, _ := strings.Cut(rest, "/")
 	sub = "/" + sub
-	if connID == "" || r.Method == http.MethodConnect {
-		// CONNECT is refused as the Tokenizer refuses it: a tunnel would
-		// carry bytes past every check below.
-		s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
+	if connID == "" {
+		s.badRequest(w, rl)
 		return
 	}
 	rl.connector = connID
@@ -137,7 +153,7 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	// climb out of it (a Grafana under /grafana reaching the host's root).
 	for _, seg := range strings.Split(sub, "/") {
 		if seg == ".." || seg == "." {
-			s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
+			s.badRequest(w, rl)
 			return
 		}
 	}
@@ -155,6 +171,21 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 		s.fail(w, rl, OutcomeStale, connectors.ErrProxyUnreachable, name, "")
 		return
 	}
+	// 1b. The host is neither lost nor retired, and this is its current
+	// certificate or the one it replaced (critic P3-5, as hostmgr admits
+	// a host's stream).
+	serial := ""
+	if s.Serial != nil {
+		serial = s.Serial(r)
+	} else {
+		serial = callerSerial(r)
+	}
+	if !s.Lists.HostAdmitted(hostID, serial) {
+		rl.outcome, rl.status = OutcomeHostRefused, http.StatusForbidden
+		writeError(w, rl.status, "forbidden", "This host may not use the connector proxy.")
+		s.finish(rl)
+		return
+	}
 	// 3. hostd's attestation names a guest placed on this host.
 	src := r.Header.Get(connectors.HeaderSource)
 	guest, ok := strings.CutPrefix(src, "guest=")
@@ -164,7 +195,10 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	}
 	rl.guest = guest
 	if !s.Lists.Placed(guest, hostID) {
-		s.fail(w, rl, OutcomeWrongGuest, connectors.ErrNoGrant, name, "")
+		// The api lists a guest once its project is running, and hostd
+		// starts the agents a moment before that (critic P3-2): a guest
+		// not placed yet is a grant being set up, not a missing one.
+		s.fail(w, rl, OutcomeNotPlaced, connectors.ErrGrantPending, name, "")
 		return
 	}
 	// 4, 5. The child opens with a key of ours and its MAC is ours.
@@ -251,9 +285,24 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	// that stopped working, which only the owner can fix.
 	if resp.StatusCode == http.StatusUnauthorized {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) // drained for the connection's reuse; its content is the provider's
-		s.authFailed(c, guest)
+		if s.auth.recentOK(c.ConnectorID, s.now()) {
+			// The same credential worked moments ago: this 401 is the
+			// path's own (Grafana's data source proxy passes a data
+			// source's 401 through), not the connector's token (critic
+			// P2-4). A 403, no WWW-Authenticate, nothing marked broken.
+			rl.outcome, rl.status = OutcomeRefusedByPath, http.StatusForbidden
+			writeError(w, rl.status, "forbidden", host+" refused this request.")
+			s.finish(rl)
+			return
+		}
+		if s.auth.mayReport(c.ConnectorID, s.now()) {
+			s.authFailed(c, guest)
+		}
 		s.fail(w, rl, OutcomeUpstream401, connectors.ErrConnectorBroken, name, host)
 		return
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		s.auth.ok(c.ConnectorID, s.now())
 	}
 	for k, vs := range resp.Header {
 		if dropResponseHeader(k) {
@@ -266,6 +315,58 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	rl.outcome = OutcomeAllowed
 	rl.fromProvider, _ = streamCopy(w, resp.Body) // a reset from either side ends the copy; the bytes so far are counted
 	s.finish(rl)
+}
+
+// badRequest answers a request that is not a connector request's shape.
+func (s *Server) badRequest(w http.ResponseWriter, rl *relayed) {
+	rl.outcome, rl.status = OutcomeBadRequest, http.StatusBadRequest
+	writeError(w, rl.status, "bad_request", "Not a connector request.")
+	s.finish(rl)
+}
+
+// authTracker remembers, per connector, when its credential last got a
+// 2xx and when the proxy last told the api it failed.
+type authTracker struct {
+	mu       sync.Mutex
+	lastOK   map[string]time.Time
+	reported map[string]time.Time
+}
+
+// RecentOKWindow: a 401 within this long of a 2xx with the same
+// connector's credential is the path's refusal, not the token's.
+// ReportEvery: at most one auth_failed per connector per this long.
+const (
+	RecentOKWindow = 2 * time.Minute
+	ReportEvery    = time.Minute
+)
+
+func (a *authTracker) ok(id string, now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lastOK == nil {
+		a.lastOK = map[string]time.Time{}
+	}
+	a.lastOK[id] = now
+}
+
+func (a *authTracker) recentOK(id string, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	t, ok := a.lastOK[id]
+	return ok && now.Sub(t) < RecentOKWindow
+}
+
+func (a *authTracker) mayReport(id string, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.reported == nil {
+		a.reported = map[string]time.Time{}
+	}
+	if t, ok := a.reported[id]; ok && now.Sub(t) < ReportEvery {
+		return false
+	}
+	a.reported[id] = now
+	return true
 }
 
 // authFailed tells the api, in the background, that a connector's

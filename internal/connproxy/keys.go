@@ -138,13 +138,13 @@ type LoadResult struct {
 }
 
 // LoadRing reads the rows through store, checks that the active row
-// chains back to a pinned fingerprint, unwraps every row that still has
-// a seed, and returns the ring. pins is CONNECTOR_PROXY_ROOT_KEY split on
-// commas: the first row's fingerprint, and after a rotation whose old
-// key will be retired, the new one too (DECISIONS I-1840: a retired row
-// keeps no seed, so the link after it can no longer be checked, and the
-// pin moves forward with the conductor's word rather than with the
-// api's).
+// chains back to the newest pinned fingerprint, unwraps every row that
+// still has a seed, and returns the ring. pins is CONNECTOR_PROXY_ROOT_KEY
+// split on commas, oldest first: the first row's fingerprint, then each
+// rotation's new key, appended by the conductor once the api has resealed
+// every parent and derived new children (DECISIONS I-1840). Only the
+// newest pin anchors: the keys from the active one back to it open, and
+// none older.
 //
 // With no row, LoadRing makes the first key (the first start of §6.1).
 // With rows and no pin it refuses (ErrNoPin), naming the fingerprint to
@@ -224,37 +224,39 @@ func LoadRing(ctx context.Context, store KeyStore, wrap Wrapper, pins []string, 
 		k.created = time.Unix(row.CreatedAt, 0)
 		keys[i] = k
 	}
-	// Walk back from the active row: each link is checked with the key
-	// before it. The walk must reach a pinned fingerprint; past it, it
-	// goes on while the links check, so an older key still holding its
-	// seed (a rotation not yet retired) keeps opening. A link that cannot
-	// be checked before a pin is reached is refused.
+	// Walk back from the active row to the newest pin: each link is
+	// checked with the key before it, and the walk stops at the newest
+	// pinned fingerprint. Only the keys on that segment open; nothing
+	// older than the newest pin ever does, so the api can neither plant a
+	// row below a pin and rewrite the pinned row's link (critic
+	// cr-cn-proxy P2-1) nor roll the proxy back to a key a rotation
+	// replaced by hiding or retiring the newer row (P2-2): the newest pin
+	// must be on the active key's chain, at or before it.
+	newest := pins[len(pins)-1]
 	anchor := ""
 	segment := []*Key{}
 	for i := act; i >= 0; i-- {
-		if rows[i].RetiredAt == 0 && keys[i] != nil {
+		if keys[i] != nil && rows[i].RetiredAt == 0 {
 			segment = append(segment, keys[i])
 		}
 		fp := connectors.Fingerprint(rows[i].BoxPublic)
-		if anchor == "" && slices.Contains(pins, fp) {
+		if fp == newest {
 			anchor = fp
+			break
 		}
 		if i == 0 {
 			break
 		}
 		prev := keys[i-1]
-		if prev == nil || !hmac.Equal(prev.ChainMAC(rows[i]), rows[i].ChainMAC) {
-			if anchor != "" {
-				break
-			}
-			if prev == nil {
-				return nil, LoadResult{}, fmt.Errorf("connproxy: key row %s cannot be checked: the row before it keeps no seed and %s is not pinned", rows[i].ID, fp)
-			}
+		if prev == nil {
+			return nil, LoadResult{}, fmt.Errorf("connproxy: key row %s cannot be checked: the row before it keeps no seed and the newest pin was not reached", rows[i].ID)
+		}
+		if !hmac.Equal(prev.ChainMAC(rows[i]), rows[i].ChainMAC) {
 			return nil, LoadResult{}, fmt.Errorf("connproxy: key row %s does not chain to the row before it", rows[i].ID)
 		}
 	}
 	if anchor == "" {
-		return nil, LoadResult{}, errors.New("connproxy: the active key row does not chain back to a pinned root key")
+		return nil, LoadResult{}, fmt.Errorf("connproxy: the newest pinned key %s is not on the active key's chain", newest)
 	}
 	r.active = keys[act]
 	r.open = segment

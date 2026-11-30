@@ -75,7 +75,7 @@ func (a *silentAPI) State(ctx context.Context) (cpc.State, error) {
 		<-ctx.Done()
 		return cpc.State{}, ctx.Err()
 	}
-	return cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}}, nil
+	return cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}, Hosts: []cpc.HostCert{{HostID: hostA, CertSerials: []string{testSerial}}}}, nil
 }
 
 func (a *silentAPI) set(s bool) {
@@ -139,7 +139,7 @@ func TestBaseURLPath(t *testing.T) {
 	}
 	t.Logf("base %s/grafana/ + /api/search -> provider path %s", r.up.URL, got)
 	got = ""
-	if w := r.do("GET", "/r/"+conn1+"/api/%2e%2e/%2e%2e/admin", d.Child, nil); w.Code != 403 || got != "" {
+	if w := r.do("GET", "/r/"+conn1+"/api/%2e%2e/%2e%2e/admin", d.Child, nil); w.Code != 400 || got != "" {
 		t.Fatalf("dot segments: %d, provider saw %q", w.Code, got)
 	}
 	if _, err := r.ring.MakeChild(cpc.Binding{AccountID: acct, ProjectID: proj, GuestID: guest1, ConnectorID: conn1, GrantID: grant1}, 0,
@@ -192,7 +192,7 @@ func TestEgressPerProjectMinute(t *testing.T) {
 		t.Fatal("a failed post reported success")
 	}
 	r.advance(time.Minute)
-	r.lists.Set(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
+	r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
 	post(strings.Repeat("b", 10))
 	p.fail = false
 	if err := r.s.Egress.Flush(context.Background(), r.clock().Add(time.Minute)); err != nil {

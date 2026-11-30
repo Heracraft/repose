@@ -94,12 +94,12 @@ func TestRequestPathChecks(t *testing.T) {
 			r.advance(31 * time.Second)
 			return "/r/" + conn1 + "/x", good, nil
 		}, func() {
-			r.lists.Set(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
+			r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
 		}, 502, connectors.ErrProxyUnreachable, OutcomeStale},
 		{"3 the guest is placed on another host", func() (string, []byte, map[string]string) {
 			r.caller = hostB
 			return "/r/" + conn1 + "/x", good, nil
-		}, func() { r.caller = hostA }, 403, connectors.ErrNoGrant, OutcomeWrongGuest},
+		}, func() { r.caller = hostA }, 403, connectors.ErrGrantPending, OutcomeNotPlaced},
 		{"4 the seal does not open", func() (string, []byte, map[string]string) {
 			return "/r/" + conn1 + "/x", []byte("bm90IGEgYm94"), nil
 		}, nil, 403, connectors.ErrNoGrant, OutcomeBadSeal},
@@ -124,10 +124,10 @@ func TestRequestPathChecks(t *testing.T) {
 		}, nil, 0, "", ""},
 		{"6 the child's sid is revoked", func() (string, []byte, map[string]string) {
 			c, _ := r.ring.OpenChild(good)
-			r.lists.Set(cpc.State{RevokedSID: []string{c.SID}, Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
+			r.setState(cpc.State{RevokedSID: []string{c.SID}, Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
 			return "/r/" + conn1 + "/x", good, nil
 		}, func() {
-			r.lists.Set(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
+			r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
 		}, 403, connectors.ErrGrantEnded, OutcomeRevoked},
 	}
 	for _, tc := range cases {
@@ -136,7 +136,7 @@ func TestRequestPathChecks(t *testing.T) {
 			// The expiry case: made valid for one second, then the clock
 			// moves past it.
 			r.advance(2 * time.Second)
-			r.lists.Set(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
+			r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
 			tc.status, tc.code, tc.outcome = 403, connectors.ErrGrantEnded, OutcomeExpired
 		}
 		before := hits.Load()
@@ -266,4 +266,91 @@ func TestNoOAuthReachesAnAgent(t *testing.T) {
 	}
 	t.Logf("good token -> %d %s, WWW-Authenticate=%q Set-Cookie=%q; discovery hits upstream=%d authorize/token hits=%d",
 		w.Code, w.Body.String(), w.Header().Get("WWW-Authenticate"), w.Header().Get("Set-Cookie"), h.discovery.Load(), h.authorize.Load())
+}
+
+// TestPathRefusalIsNotABrokenToken (critic P2-4): a 401 on one path
+// moments after the same credential got a 2xx is that path's refusal (a
+// Grafana data source's own 401): a 403 with no WWW-Authenticate and no
+// event. A 401 with no recent success is connector_broken, and the api
+// hears of it at most once a minute per connector.
+func TestPathRefusalIsNotABrokenToken(t *testing.T) {
+	r := newRig(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.HasPrefix(req.URL.Path, "/api/datasources/proxy/") {
+			w.Header().Set("WWW-Authenticate", `Basic realm="loki"`)
+			w.WriteHeader(401)
+			return
+		}
+		_, _ = io.WriteString(w, "{}")
+	}))
+	child := r.child(nil)
+	for i := 0; i < 3; i++ {
+		w := r.do("GET", "/r/"+conn1+"/api/datasources/proxy/uid/loki/x", child, nil)
+		if w.Code != 502 || !strings.Contains(w.Body.String(), connectors.ErrConnectorBroken) {
+			t.Fatalf("401 with no recent success: %d %s", w.Code, w.Body)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(r.ev.all()); n != 1 {
+		t.Fatalf("auth_failed events for three 401s in a minute: %d, want 1", n)
+	}
+	if w := r.do("GET", "/r/"+conn1+"/api/search", child, nil); w.Code != 200 {
+		t.Fatalf("search: %d", w.Code)
+	}
+	w := r.do("GET", "/r/"+conn1+"/api/datasources/proxy/uid/loki/x", child, nil)
+	if w.Code != 403 || w.Header().Get("WWW-Authenticate") != "" || r.lastOutcome() != OutcomeRefusedByPath {
+		t.Fatalf("401 after a success: %d %v %s", w.Code, w.Header(), r.lastOutcome())
+	}
+	t.Logf("three 401s, no success: 502 connector_broken, %d event; after a 200: %d %s (outcome %s)", len(r.ev.all()), w.Code, strings.TrimSpace(w.Body.String()), r.lastOutcome())
+	r.advance(RecentOKWindow + time.Second)
+	r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
+	if w := r.do("GET", "/r/"+conn1+"/api/datasources/proxy/uid/loki/x", child, nil); w.Code != 502 {
+		t.Fatalf("401 past the window: %d", w.Code)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(r.ev.all()); n != 2 {
+		t.Fatalf("events after the window: %d, want 2", n)
+	}
+}
+
+// TestMethodsAndShapesRefusedEarly (critic P3-1, P3-2): CONNECT, TRACE
+// and TRACK are refused before the seal is used; a path that is not a
+// connector request's shape is a plain 400.
+func TestMethodsAndShapesRefusedEarly(t *testing.T) {
+	var hits int
+	r := newRig(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits++ }))
+	child := r.child(nil)
+	for _, m := range []string{"TRACE", "TRACK", "CONNECT"} {
+		if w := r.do(m, "/r/"+conn1+"/x", child, nil); w.Code != 405 || r.lastOutcome() != OutcomeBadMethod {
+			t.Fatalf("%s: %d %s", m, w.Code, r.lastOutcome())
+		}
+	}
+	for _, p := range []string{"/r/", "/r//x", "/r/" + conn1 + "/a/../../b"} {
+		if w := r.do("GET", p, child, nil); w.Code != 400 {
+			t.Fatalf("%s: %d", p, w.Code)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("upstream hits %d", hits)
+	}
+}
+
+// TestLostHostOrOldCertRefused (critic P3-5): a host the api no longer
+// lists (lost or retired), or a certificate serial it does not list for
+// the host (replaced), reaches nothing.
+func TestLostHostOrOldCertRefused(t *testing.T) {
+	r := newRig(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	child := r.child(nil)
+	r.s.Serial = func(*http.Request) string { return "9999" }
+	if w := r.do("GET", "/r/"+conn1+"/x", child, nil); w.Code != 403 || r.lastOutcome() != OutcomeHostRefused {
+		t.Fatalf("old serial: %d %s", w.Code, r.lastOutcome())
+	}
+	r.s.Serial = func(*http.Request) string { return testSerial }
+	r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}, Hosts: []cpc.HostCert{{HostID: hostB, CertSerials: []string{testSerial}}}})
+	if w := r.do("GET", "/r/"+conn1+"/x", child, nil); w.Code != 403 || r.lastOutcome() != OutcomeHostRefused {
+		t.Fatalf("host not listed: %d %s", w.Code, r.lastOutcome())
+	}
+	r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
+	if w := r.do("GET", "/r/"+conn1+"/x", child, nil); w.Code != 200 {
+		t.Fatalf("listed host: %d", w.Code)
+	}
 }
