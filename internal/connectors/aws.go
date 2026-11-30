@@ -1,5 +1,10 @@
 package connectors
 
+import (
+	"regexp"
+	"strings"
+)
+
 // AWS: federated (proposal §11.3). The account's IAM trusts repose's
 // issuer, https://id.repose.run, with one role per scope pinned to that
 // scope's `sub` (DECISIONS I-1854). Nothing secret is stored. The guest
@@ -16,7 +21,7 @@ func init() {
 			{Name: "viewer_role_arn", Label: "Viewer role ARN", Kind: "arn", Scope: "viewer"},
 			{Name: "editor_role_arn", Label: "Editor role ARN", Kind: "arn", Scope: "editor"},
 			{Name: "audience", Label: "Audience", Kind: "text", Default: "sts.amazonaws.com"},
-			{Name: "region", Label: "Region", Kind: "text", Default: "us-east-1"},
+			{Name: "region", Label: "Region", Kind: "text", Default: "us-east-1", Clean: awsRegion},
 		},
 		Scopes: []Scope{
 			{Name: "viewer", Description: "The viewer role's permissions"},
@@ -43,4 +48,16 @@ func init() {
 			"Paste the role ARNs the stack prints under Change details, and check again.",
 		},
 	})
+}
+
+var awsRegionRe = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]$`)
+
+// awsRegion accepts a region's shape (us-east-1, eu-central-2,
+// us-gov-west-1); the AWS MCP Server's URL is built from it.
+func awsRegion(v string) (string, error) {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if !awsRegionRe.MatchString(v) {
+		return "", &ErrInput{Message: "The region is an AWS region, like us-east-1."}
+	}
+	return v, nil
 }

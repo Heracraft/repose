@@ -38,6 +38,9 @@ type Connector struct {
 	Tools        []string          `json:"tools"`
 	LiveGrants   int               `json:"live_grants"`
 	CreatedAt    time.Time         `json:"created_at"`
+	// MCPOff: the provider answered its REST check but not its MCP server
+	// (a Coolify with MCP off); machines get no MCP entry for it.
+	MCPOff bool `json:"mcp_off,omitempty"`
 }
 
 // ConnectorGrant is one grant as the api answers it.
@@ -84,8 +87,27 @@ func (c *Client) RenameConnector(ctx context.Context, name, to string) (*Connect
 	return &out, c.patch(ctx, "/me/connectors/"+url.PathEscape(name), map[string]any{"name": to}, &out)
 }
 
-func (c *Client) DeleteConnector(ctx context.Context, name string) error {
-	return c.delete(ctx, "/me/connectors/"+url.PathEscape(name), nil)
+func (c *Client) DeleteConnector(ctx context.Context, name string, anyway bool) error {
+	p := "/me/connectors/" + url.PathEscape(name)
+	if anyway {
+		p += "?anyway=1"
+	}
+	return c.delete(ctx, p, nil)
+}
+
+func (c *Client) PatchConnector(ctx context.Context, name string, body map[string]any) (*Connector, error) {
+	var out Connector
+	return &out, c.patch(ctx, "/me/connectors/"+url.PathEscape(name), body, &out)
+}
+
+func (c *Client) CheckConnector(ctx context.Context, name string) (*Connector, error) {
+	var out Connector
+	return &out, c.post(ctx, "/me/connectors/"+url.PathEscape(name)+"/check", nil, &out)
+}
+
+func (c *Client) GetConnector(ctx context.Context, name string) (*Connector, error) {
+	var out Connector
+	return &out, c.get(ctx, "/me/connectors/"+url.PathEscape(name), &out)
 }
 
 func (c *Client) ConnectorGrants(ctx context.Context, name string) ([]ConnectorGrant, error) {
@@ -107,53 +129,117 @@ func (c *Client) RevokeConnectorGrant(ctx context.Context, projectID, grantID st
 	return c.delete(ctx, "/projects/"+url.PathEscape(projectID)+"/connector-grants/"+url.PathEscape(grantID), nil)
 }
 
+// connArgs checks a connectors command's word count without repeating
+// the words: a pasted token must never be echoed back, and these commands
+// take PROJECT as a word, so no --project advice is given (rv-cli P2-6).
+func connArgs(min, max int, takes string) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if len(args) >= min && len(args) <= max {
+			return nil
+		}
+		n := "no words"
+		if len(args) == 1 {
+			n = "1 word"
+		} else if len(args) > 1 {
+			n = fmt.Sprintf("%d words", len(args))
+		}
+		msg := fmt.Sprintf("%s takes %s, got %s.", cmd.CommandPath(), takes, n)
+		if cmd.Name() == "add" && len(args) > max {
+			msg += " A token is never an argument: it is asked for, or read from a pipe."
+		}
+		return cobraUsageError{errors.New(msg)}
+	}
+}
+
+// connectorPage is a connector's page on the dashboard.
+func connectorPage(name string) string { return connectors.SettingsURL + "/" + url.PathEscape(name) }
+
+// kindHelp lists each kind and the --url and --input keys it takes.
+func kindHelp() string {
+	var b strings.Builder
+	for _, k := range connectors.Built() {
+		d := connectors.Lookup(k)
+		if d.SetupOnly {
+			fmt.Fprintf(&b, "  %-10s connect on the dashboard: %s/connect/%s\n", k, connectors.SettingsURL, k)
+			continue
+		}
+		var parts []string
+		for _, in := range d.Inputs {
+			key := "--input " + in.Name
+			if in.Name == "url" {
+				key = "--url"
+			}
+			switch {
+			case in.Required:
+				key += " (required)"
+			case in.Default != "":
+				key += " (default " + in.Default + ")"
+			}
+			parts = append(parts, key)
+		}
+		if d.HasParent {
+			parts = append(parts, "a token")
+		}
+		fmt.Fprintf(&b, "  %-10s %s\n", k, strings.Join(parts, ", "))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
 func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
+	var listQuiet bool
+	runList := func(cmd *cobra.Command, args []string) error {
+		e, err := env()
+		if err != nil {
+			return err
+		}
+		if listQuiet && e.JSON {
+			return cobraUsageError{errors.New("-q and --json are two different outputs; pass one")}
+		}
+		e.Quiet = listQuiet
+		return ConnectorsListCmd(cmd.Context(), e)
+	}
 	root := &cobra.Command{
 		Use:   "connectors",
 		Short: "Connect providers for your agents to use",
-		Long: "A connector is one provider account (Coolify, Grafana, AWS) connected once\n" +
-			"for your whole account. Every agent on a project's machine sees it as an MCP\n" +
-			"server; a call works while the machine has a grant, which an agent asks for\n" +
-			"with repose-ask --grant, or you give with repose connectors grant. The\n" +
-			"machine never holds the connector's own token. Alone, list them.",
+		Long: "A connector is one provider account (" + strings.Join(kindNames(), ", ") + ")\n" +
+			"connected once for your whole account. Every agent on a project's machine\n" +
+			"sees it as an MCP server; a call works while the machine has a grant, which\n" +
+			"an agent asks for with repose-ask --grant, or you give with repose connectors\n" +
+			"grant. The machine never holds a relayed connector's own token. Alone, list\n" +
+			"them.",
 		Example: "  repose connectors add coolify --url https://coolify.example.com\n" +
 			"  repose connectors grant coolify --for 2h\n" +
 			"  repose connectors grants",
 		SuggestFor: []string{"connector", "integrations", "integration"},
 	}
+	root.Flags().BoolVar(&g.json, "json", false, "print every field of every connector as JSON")
+	root.Flags().BoolVarP(&listQuiet, "quiet", "q", false, "print only the names, one per line")
 
 	list := &cobra.Command{
 		Use: "list", Aliases: []string{"ls"},
 		Short: "List your connectors",
-		Long:  "List your connectors with their kind, status and live grants.",
+		Long:  "List your connectors with their kind, status, env default and live grants.",
 		Args:  noArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			e, err := env()
-			if err != nil {
-				return err
-			}
-			return ConnectorsListCmd(cmd.Context(), e)
-		},
+		RunE:  runList,
 	}
 	list.Flags().BoolVar(&g.json, "json", false, "print every field of every connector as JSON")
+	list.Flags().BoolVarP(&listQuiet, "quiet", "q", false, "print only the names, one per line")
 
 	var addURL string
 	var addInputs []string
 	add := &cobra.Command{
 		Use:   "add KIND [NAME]",
 		Short: "Connect a provider",
-		Long: "Connect a provider of KIND as NAME, the kind unless given. KIND is one of\n" +
-			"  " + strings.Join(kindNames(), ", ") + "\n" +
-			"GitHub connects from the dashboard. A kind with a token asks for it, or\n" +
-			"reads it from a pipe; it is never an argument. --url is the provider's\n" +
-			"address; --input sets any other value the kind takes, such as an AWS role ARN.",
+		Long: "Connect a provider of KIND as NAME, the kind unless given. A kind with a\n" +
+			"token asks for it, or reads it from a pipe; it is never an argument. --url is\n" +
+			"the provider's address; --input KEY=VALUE sets any other value. What each\n" +
+			"kind takes:\n" + kindHelp(),
 		Example: "  repose connectors add coolify --url https://coolify.example.com\n" +
 			"  op read op://ops/grafana/token | repose connectors add grafana \\\n" +
 			"      --url https://grafana.example.com \\\n" +
 			"      --input viewer_service_account_id=2 --input editor_service_account_id=3\n" +
-			"  repose connectors add aws \\\n" +
-			"      --input viewer_role_arn=arn:aws:iam::123456789012:role/repose-viewer",
-		Args: argsN(1, 2, "KIND and an optional NAME"),
+			"  repose connectors add azure --input tenant_id=00000000-0000-0000-0000-000000000000",
+		Args: connArgs(1, 2, "KIND and an optional NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := ""
 			if len(args) == 2 {
@@ -170,33 +256,79 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	add.Flags().StringArrayVar(&addInputs, "input", nil, "another value the kind takes (`KEY=VALUE`, repeatable)")
 	add.Flags().BoolVar(&g.json, "json", false, "print the connector as JSON")
 
-	var rmYes bool
+	var rmYes, rmAnyway bool
 	rm := &cobra.Command{
 		Use: "rm NAME", Aliases: []string{"remove"}, SuggestFor: []string{"delete", "disconnect"},
 		Short: "Disconnect a connector",
-		Long:  "Disconnect NAME: every grant of it ends, and its token is deleted from repose.",
-		Args:  argsN(1, 1, "one NAME"),
+		Long: "Disconnect NAME: every grant of it ends, and its token is deleted from repose.\n" +
+			"When a token it minted at the provider could not be revoked, it is kept;\n" +
+			"--anyway disconnects it all the same, leaving that token at the provider.",
+		Args: connArgs(1, 1, "one NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := env()
 			if err != nil {
 				return err
 			}
-			return ConnectorsRmCmd(cmd.Context(), e, args[0], rmYes)
+			return ConnectorsRmCmd(cmd.Context(), e, args[0], rmYes, rmAnyway)
 		},
 	}
 	rm.Flags().BoolVarP(&rmYes, "yes", "y", false, "disconnect without asking")
+	rm.Flags().BoolVar(&rmAnyway, "anyway", false, "disconnect even when a minted token could not be revoked")
 
 	rename := &cobra.Command{
 		Use:   "rename NAME NEW",
 		Short: "Rename a connector",
 		Long:  "Rename NAME to NEW, which is also its MCP server's name on every machine\nfrom the next push.",
-		Args:  argsN(2, 2, "NAME and NEW"),
+		Args:  connArgs(2, 2, "NAME and NEW"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := env()
 			if err != nil {
 				return err
 			}
 			return ConnectorsRenameCmd(cmd.Context(), e, args[0], args[1])
+		},
+	}
+
+	check := &cobra.Command{
+		Use:   "check NAME",
+		Short: "Check a connector again",
+		Long:  "Run NAME's check again: after you made its setup at the provider, or to see\nwhether a broken one works again.",
+		Args:  connArgs(1, 1, "one NAME"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return ConnectorsCheckCmd(cmd.Context(), e, args[0])
+		},
+	}
+	check.Flags().BoolVar(&g.json, "json", false, "print the connector as JSON")
+
+	replace := &cobra.Command{
+		Use:   "replace NAME",
+		Short: "Replace a connector's token",
+		Long:  "Replace NAME's token. It is asked for, or read from a pipe, and checked before\nit is kept; every live grant then uses the new one.",
+		Args:  connArgs(1, 1, "one NAME"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return ConnectorsReplaceCmd(cmd.Context(), e, args[0], readConnectorToken(e))
+		},
+	}
+
+	setDefault := &cobra.Command{
+		Use:   "default NAME",
+		Short: "Make a connector its kind's env default",
+		Long:  "Make NAME the connector whose environment variables machines get, when the\naccount has two of its kind.",
+		Args:  connArgs(1, 1, "one NAME"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return ConnectorsDefaultCmd(cmd.Context(), e, args[0])
 		},
 	}
 
@@ -208,7 +340,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			"its scopes (the first unless given); --for is how long, 4h unless given, 24h at\n" +
 			"most. A grant ends at repose stop.",
 		Example: "  repose connectors grant grafana --scope viewer --for 8h",
-		Args:    argsN(1, 2, "NAME and an optional PROJECT"),
+		Args:    connArgs(1, 2, "NAME and an optional PROJECT"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			project := g.project
 			if len(args) == 2 {
@@ -229,7 +361,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Use:   "revoke NAME [PROJECT]",
 		Short: "End a project's grant of a connector",
 		Long:  "End the project's live grant of NAME. The machine's next call through it\nis refused.",
-		Args:  argsN(1, 2, "NAME and an optional PROJECT"),
+		Args:  connArgs(1, 2, "NAME and an optional PROJECT"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			project := g.project
 			if len(args) == 2 {
@@ -249,7 +381,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Short: "List grants",
 		Long: "List the project's grants, live ones first, or with NAME every grant of that\n" +
 			"connector across projects. --all includes ended ones.",
-		Args: argsN(0, 1, "an optional NAME"),
+		Args: connArgs(0, 1, "an optional NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := ""
 			if len(args) == 1 {
@@ -265,7 +397,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	grants.Flags().BoolVar(&grantsAll, "all", false, "include ended grants")
 	grants.Flags().BoolVar(&g.json, "json", false, "print every field of every grant as JSON")
 
-	root.AddCommand(list, add, rm, rename, grant, revoke, grants)
+	root.AddCommand(list, add, rm, rename, check, replace, setDefault, grant, revoke, grants)
 	bareRuns(root, list)
 	return root
 }
@@ -278,11 +410,15 @@ func kindNames() []string {
 	return out
 }
 
+// whenText is a time as the CLI prints it: date, time and zone.
+func whenText(t time.Time) string { return t.Local().Format("Jan 2 15:04 MST") }
+
 // connectorErr turns the api's answers on the connector routes into the
-// line the user reads.
+// line the user reads. A 5xx goes back as it came, so the CLI's one
+// wording with the request id prints it (rv-cli P3).
 func connectorErr(err error, name string) error {
 	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
+	if !errors.As(err, &apiErr) || apiErr.Raw || apiErr.Status >= 500 {
 		return err
 	}
 	switch {
@@ -292,12 +428,27 @@ func connectorErr(err error, name string) error {
 		return exitf(ExitGeneric, "Connectors are not on for your account yet.")
 	case apiErr.Code == "not_found" && name != "":
 		return exitf(ExitGeneric, "You have no connector named %s.", name)
+	case apiErr.Code == "connector_broken" && name != "":
+		return exitf(ExitGeneric, "The %s connector is broken. Fix it on its page, %s, or replace its token with `repose connectors replace %s`.", name, connectorPage(name), name)
 	case apiErr.Message != "":
 		// The api's own refusals are written for the user
 		// (connector_exists, connector_name_reserved, connector_check_failed).
 		return exitf(ExitGeneric, "%s", strings.TrimSpace(apiErr.Message))
 	}
 	return err
+}
+
+// statusText is a connector's STATUS cell.
+func statusText(c Connector) string {
+	switch {
+	case c.Status == connectors.StatusBroken && c.StatusReason == "setup":
+		return "not set up"
+	case c.Status == connectors.StatusBroken && c.StatusReason != "":
+		return "broken: " + terminalText(c.StatusReason)
+	case c.MCPOff:
+		return c.Status + ", no MCP"
+	}
+	return c.Status
 }
 
 // ConnectorsListCmd implements `repose connectors` and `repose connectors ls`.
@@ -309,18 +460,24 @@ func ConnectorsListCmd(ctx context.Context, e *Env) error {
 	if e.JSON {
 		return writeJSONOut(e.Out, list)
 	}
+	if e.Quiet {
+		for _, c := range list {
+			_, _ = fmt.Fprintln(e.Out, terminalText(c.Name))
+		}
+		return nil
+	}
 	if len(list) == 0 {
 		_, _ = fmt.Fprintln(e.Out, "No connectors.")
 		return nil
 	}
 	tw := tabwriter.NewWriter(e.Out, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAME\tKIND\tSTATUS\tGRANTS")
+	_, _ = fmt.Fprintln(tw, "NAME\tKIND\tSTATUS\tENV\tGRANTS")
 	for _, c := range list {
-		status := c.Status
-		if c.Status == connectors.StatusBroken && c.StatusReason != "" {
-			status += ": " + terminalText(c.StatusReason)
+		envDefault := "-"
+		if c.EnvDefault {
+			envDefault = "default"
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\n", terminalText(c.Name), terminalText(c.Kind), status, c.LiveGrants)
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n", terminalText(c.Name), terminalText(c.Kind), statusText(c), envDefault, c.LiveGrants)
 	}
 	return tw.Flush()
 }
@@ -340,11 +497,22 @@ func readConnectorToken(e *Env) func(def *connectors.Definition) ([]byte, error)
 	}
 }
 
+// inputFlag is how an input is given on the command line.
+func inputFlag(key string) string {
+	if key == "url" {
+		return "--url"
+	}
+	return "--input " + key
+}
+
 // ConnectorsAddCmd implements `repose connectors add KIND [NAME]`.
 func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, inputFlags []string, readToken func(*connectors.Definition) ([]byte, error)) error {
 	def := connectors.Lookup(connectors.Kind(kind))
 	if def == nil {
 		return cobraUsageError{fmt.Errorf("KIND is one of %s, got %q", strings.Join(kindNames(), ", "), kind)}
+	}
+	if def.SetupOnly {
+		return exitf(ExitUsage, "Connect %s on the dashboard, through its install: %s/connect/%s", def.Title, connectors.SettingsURL, kind)
 	}
 	if name == "" {
 		name = kind
@@ -355,19 +523,44 @@ func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, in
 	if connectors.Reserved(name) {
 		return exitf(ExitUsage, "%s is a name repose uses; choose another.", name)
 	}
+	known := map[string]bool{}
+	var keys []string
+	for _, in := range def.Inputs {
+		known[in.Name] = true
+		if in.Name != "url" {
+			keys = append(keys, in.Name)
+		}
+	}
 	inputs := map[string]string{}
 	for _, f := range inputFlags {
 		k, v, ok := strings.Cut(f, "=")
 		if !ok || k == "" {
-			return cobraUsageError{fmt.Errorf("--input %s: give KEY=VALUE", f)}
+			return cobraUsageError{fmt.Errorf("--input takes KEY=VALUE")}
+		}
+		if !known[k] || k == "url" {
+			if len(keys) == 0 {
+				return exitf(ExitUsage, "%s takes no --input.", def.Title)
+			}
+			return exitf(ExitUsage, "%s takes no --input %s; its keys are %s.", def.Title, terminalText(k), strings.Join(keys, ", "))
 		}
 		inputs[k] = v
 	}
 	if rawURL != "" {
+		if !known["url"] {
+			return exitf(ExitUsage, "%s takes no --url.", def.Title)
+		}
 		inputs["url"] = rawURL
 	}
 	norm, err := def.Normalize(inputs)
 	if err != nil {
+		var ie *connectors.ErrInput
+		if errors.As(err, &ie) && ie.Input != "" {
+			msg := inputFlag(ie.Input) + ": " + ie.Message
+			if inputs[ie.Input] == "" && len(def.Steps) > 0 {
+				msg += "\nTo connect " + def.Title + ":\n  " + strings.Join(def.Steps, "\n  ")
+			}
+			return exitf(ExitUsage, "%s", msg)
+		}
 		return exitf(ExitUsage, "%s", err.Error())
 	}
 	in := connectInput{Kind: kind, Name: name, Inputs: norm}
@@ -383,17 +576,79 @@ func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, in
 	}
 	c, err := e.Client.CreateConnector(ctx, in)
 	if err != nil {
+		var apiErr *APIError
+		if def.HasParent && !errors.As(err, &apiErr) {
+			// The api never answered: the token went nowhere.
+			_, _ = fmt.Fprintln(e.ErrOut, "The token was not saved; run the command again.")
+		}
 		return connectorErr(err, "")
 	}
 	if e.JSON {
 		return writeJSONOut(e.Out, c)
 	}
 	_, _ = fmt.Fprintf(e.Out, "Connected %s (%s).\n", c.Name, def.Title)
+	if def.Method == connectors.MethodFederate && c.Status == connectors.StatusBroken {
+		// rv-cli P2-3: the setup at the provider comes next.
+		_, _ = fmt.Fprintf(e.Out, "Make its setup in %s, shown at %s, then run `repose connectors check %s`.\n", def.Title, connectorPage(c.Name), c.Name)
+	}
+	if c.MCPOff {
+		_, _ = fmt.Fprintf(e.Out, "Turn on MCP in %s for tools; until then agents reach its API through the connector.\n", def.Title)
+	}
+	return nil
+}
+
+// ConnectorsCheckCmd implements `repose connectors check NAME`.
+func ConnectorsCheckCmd(ctx context.Context, e *Env, name string) error {
+	c, err := e.Client.CheckConnector(ctx, name)
+	if err != nil {
+		return connectorErr(err, name)
+	}
+	if e.JSON {
+		return writeJSONOut(e.Out, c)
+	}
+	_, _ = fmt.Fprintf(e.Out, "%s works.\n", c.Name)
+	if c.MCPOff {
+		_, _ = fmt.Fprintf(e.Out, "Turn on MCP in %s for tools.\n", c.Title)
+	}
+	return nil
+}
+
+// ConnectorsReplaceCmd implements `repose connectors replace NAME`.
+func ConnectorsReplaceCmd(ctx context.Context, e *Env, name string, readToken func(*connectors.Definition) ([]byte, error)) error {
+	c, err := e.Client.GetConnector(ctx, name)
+	if err != nil {
+		return connectorErr(err, name)
+	}
+	def := connectors.Lookup(connectors.Kind(c.Kind))
+	if def == nil || !def.HasParent {
+		return exitf(ExitUsage, "%s has no token to replace; fix it on its page, %s.", name, connectorPage(name))
+	}
+	tok, err := readToken(def)
+	if err != nil {
+		return err
+	}
+	t := strings.TrimSpace(string(tok))
+	if t == "" {
+		return exitf(ExitUsage, "No token given.")
+	}
+	if _, err := e.Client.PatchConnector(ctx, name, map[string]any{"token": t}); err != nil {
+		return connectorErr(err, name)
+	}
+	_, _ = fmt.Fprintf(e.Out, "Replaced %s's token.\n", name)
+	return nil
+}
+
+// ConnectorsDefaultCmd implements `repose connectors default NAME`.
+func ConnectorsDefaultCmd(ctx context.Context, e *Env, name string) error {
+	if _, err := e.Client.PatchConnector(ctx, name, map[string]any{"env_default": true}); err != nil {
+		return connectorErr(err, name)
+	}
+	_, _ = fmt.Fprintf(e.Out, "%s sets its kind's environment variables on machines from the next push.\n", name)
 	return nil
 }
 
 // ConnectorsRmCmd implements `repose connectors rm NAME`.
-func ConnectorsRmCmd(ctx context.Context, e *Env, name string, yes bool) error {
+func ConnectorsRmCmd(ctx context.Context, e *Env, name string, yes, anyway bool) error {
 	if !connectors.ValidName(name) {
 		return exitf(ExitUsage, "You have no connector named %s.", name)
 	}
@@ -401,7 +656,7 @@ func ConnectorsRmCmd(ctx context.Context, e *Env, name string, yes bool) error {
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
 			return exitf(ExitUsage, "Disconnecting deletes the token from repose; pass --yes to do it without a terminal.")
 		}
-		ok, err := askYesNo(ctx, fmt.Sprintf("Disconnect %s? Its grants end and its token is deleted from repose.", name), false, "disconnect")
+		ok, err := askYesNo(ctx, fmt.Sprintf("Disconnect %s? Its grants end and its token is deleted from repose. [y/N] ", name), false, "disconnect")
 		if err != nil {
 			return err
 		}
@@ -409,9 +664,14 @@ func ConnectorsRmCmd(ctx context.Context, e *Env, name string, yes bool) error {
 			return exitf(ExitGeneric, "Kept %s.", name)
 		}
 	}
-	if err := e.Client.DeleteConnector(ctx, name); err != nil {
+	if err := e.Client.DeleteConnector(ctx, name, anyway); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status == 503 && !anyway && !apiErr.Raw {
+			return exitf(ExitGeneric, "%s Run `repose connectors rm %s --anyway` to disconnect it all the same.", strings.TrimSpace(apiErr.Message), name)
+		}
 		return connectorErr(err, name)
 	}
+	_, _ = fmt.Fprintf(e.Out, "Disconnected %s.\n", name)
 	return nil
 }
 
@@ -424,8 +684,13 @@ func ConnectorsRenameCmd(ctx context.Context, e *Env, name, to string) error {
 		return exitf(ExitUsage, "%s is a name repose uses; choose another.", to)
 	}
 	if _, err := e.Client.RenameConnector(ctx, name, to); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Code == connectors.APIErrExists {
+			return exitf(ExitGeneric, "You already have a connector named %s. Choose another name.", to)
+		}
 		return connectorErr(err, name)
 	}
+	_, _ = fmt.Fprintf(e.Out, "Renamed %s to %s.\n", name, to)
 	return nil
 }
 
@@ -445,6 +710,16 @@ func ConnectorsGrantCmd(ctx context.Context, e *Env, name, projectArg, scope, fo
 		}
 		secs = int(d / time.Second)
 	}
+	if scope != "" {
+		// The scopes, when the scope is not one of them (rv-cli P3).
+		if c, err := e.Client.GetConnector(ctx, name); err == nil {
+			if def := connectors.Lookup(connectors.Kind(c.Kind)); def != nil && !def.HasScope(scope) {
+				return exitf(ExitUsage, "--scope is one of %s for %s.", strings.Join(def.ScopeNames(), ", "), name)
+			}
+		} else {
+			return connectorErr(err, name)
+		}
+	}
 	project, err := requireProject(ctx, e, projectArg)
 	if err != nil {
 		return err
@@ -456,11 +731,16 @@ func ConnectorsGrantCmd(ctx context.Context, e *Env, name, projectArg, scope, fo
 	if e.JSON {
 		return writeJSONOut(e.Out, gr)
 	}
-	_, _ = fmt.Fprintf(e.Out, "%s may use %s (%s) until %s.\n", project.Slug, name, gr.Scope, gr.ExpiresAt.Local().Format("15:04"))
+	if gr.State == connectors.GrantPending {
+		_, _ = fmt.Fprintf(e.Out, "%s will use %s (%s) until %s, once its credential is made.\n", project.Slug, name, gr.Scope, whenText(gr.ExpiresAt))
+		return nil
+	}
+	_, _ = fmt.Fprintf(e.Out, "%s may use %s (%s) until %s.\n", project.Slug, name, gr.Scope, whenText(gr.ExpiresAt))
 	return nil
 }
 
 // ConnectorsRevokeCmd implements `repose connectors revoke NAME [PROJECT]`.
+// No live grant is not an error: the grant is ended either way.
 func ConnectorsRevokeCmd(ctx context.Context, e *Env, name, projectArg string) error {
 	project, err := requireProject(ctx, e, projectArg)
 	if err != nil {
@@ -481,8 +761,13 @@ func ConnectorsRevokeCmd(ctx context.Context, e *Env, name, projectArg string) e
 		n++
 	}
 	if n == 0 {
-		return exitf(ExitGeneric, "%s has no live grant of %s.", project.Slug, name)
+		if _, err := e.Client.GetConnector(ctx, name); err != nil {
+			return connectorErr(err, name)
+		}
+		_, _ = fmt.Fprintf(e.Out, "%s has no live grant of %s.\n", project.Slug, name)
+		return nil
 	}
+	_, _ = fmt.Fprintf(e.Out, "Revoked %s's grant of %s.\n", project.Slug, name)
 	return nil
 }
 
@@ -539,14 +824,14 @@ func ConnectorsGrantsCmd(ctx context.Context, e *Env, name, projectArg string, a
 		if project == "" {
 			project = g.ProjectID
 		}
-		state, until := g.State, g.ExpiresAt.Local().Format("Jan 2 15:04")
+		state, until := g.State, whenText(g.ExpiresAt)
 		if g.State == "ended" {
 			state = "ended"
 			if g.EndReason != "" {
 				state += " (" + g.EndReason + ")"
 			}
 			if g.EndedAt != nil {
-				until = g.EndedAt.Local().Format("Jan 2 15:04")
+				until = whenText(*g.EndedAt)
 			}
 		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", terminalText(g.Connector), terminalText(project), terminalText(g.Scope), state, until, g.GrantedVia)

@@ -46,7 +46,7 @@ func TestConnectorsCLI(t *testing.T) {
 	step("grants coolify", ConnectorsGrantsCmd(ctx, e, "coolify", "", false))
 	step("revoke coolify", ConnectorsRevokeCmd(ctx, e, "coolify", p.Slug))
 	step("grants --all", ConnectorsGrantsCmd(ctx, e, "", p.Slug, true))
-	step("rm grafana-ops --yes", ConnectorsRmCmd(ctx, e, "grafana-ops", true))
+	step("rm grafana-ops --yes", ConnectorsRmCmd(ctx, e, "grafana-ops", true, false))
 	step("list", ConnectorsListCmd(ctx, e))
 
 	for _, c := range []struct {
@@ -59,8 +59,8 @@ func TestConnectorsCLI(t *testing.T) {
 		{"add a bad name", ConnectorsAddCmd(ctx, e, "coolify", "Bad_Name", "https://coolify.example.com", nil, token("")), "lower-case letters"},
 		{"add an unknown kind", ConnectorsAddCmd(ctx, e, "jira", "", "", nil, token("")), "KIND is one of"},
 		{"add a private address", ConnectorsAddCmd(ctx, e, "coolify", "c2", "https://10.0.0.5", nil, token("")), "reachable from the internet"},
-		{"rm a missing one", ConnectorsRmCmd(ctx, e, "nope", true), "no connector named nope"},
-		{"revoke with no grant", ConnectorsRevokeCmd(ctx, e, "coolify", p.Slug), "no live grant of coolify"},
+		{"rm a missing one", ConnectorsRmCmd(ctx, e, "nope", true, false), "no connector named nope"},
+		{"revoke an unknown connector", ConnectorsRevokeCmd(ctx, e, "nope", p.Slug), "no connector named nope"},
 		{"grant for 25h", ConnectorsGrantCmd(ctx, e, "coolify", p.Slug, "", "25h"), "at most 24h"},
 	} {
 		if c.err == nil || !strings.Contains(c.err.Error(), c.want) {
