@@ -92,6 +92,12 @@ type Payload struct {
 // empty for the rest.
 type AgentHook struct {
 	Agent, Kind, Summary, Proc, SessionID, Inbox string
+	// AppCLI is set when Proc was found as the nearest ancestor that is
+	// no shell, not as the agent's own binary: Claude Desktop's
+	// version-named CLI (ENG-255). Its prompts are a person typing in
+	// the app (I-1774); a `claude -p` a script runs, or a Remote
+	// Control session, is the agent's binary and is not.
+	AppCLI bool
 	// InWindow is set for a claude under a tmux window's own claude: a
 	// session Remote Control's server spawned (DECISIONS I-1772).
 	InWindow bool
@@ -390,8 +396,10 @@ func (s *Server) handleWindowless(w http.ResponseWriter, r *http.Request, p Payl
 
 // handleWindowlessIn is handleWindowless; inWindow marks a session under
 // a window's own agent (I-1772).
-func (s *Server) handleWindowlessIn(w http.ResponseWriter, _ *http.Request, p Payload, proc string, inWindow bool) {
-	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox, InWindow: inWindow}
+func (s *Server) handleWindowlessIn(w http.ResponseWriter, r *http.Request, p Payload, proc string, inWindow bool) {
+	pid, _ := r.Context().Value(peerKey{}).(int)
+	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox, InWindow: inWindow,
+		AppCLI: agentProc(s.procRoot, pid, p.Agent) != proc}
 	closed := 0
 	switch p.Kind {
 	case KindPrompt:

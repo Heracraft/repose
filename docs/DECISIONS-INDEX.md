@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1198 entries.
+1199 entries.
 
 ## Scope
 
@@ -1025,7 +1025,7 @@ pointer, not a summary.
 - **I-1266** A user-visible feature is not shipped until the dashboard can make, change, run and remove it (triggers-dashboard, 2026-11-17) — L35188
 - **I-1268** The api carries a trigger's prompt to the machine and stores none of it, over a hand-off row that is deleted the moment the guest has it (triggers-dashboard, 2026-11-17) — L35223
 - **I-1270** The Triggers tab makes and changes a trigger in a form, and the row grows a fourth button (triggers-dashboard, 2026-11-17) — L35283
-- **I-1272** Being at the machine is having typed, not having a session open (notify-hold, 2026-11-17). Amends I-689 — L35327
+- **I-1272** Being at the machine is having typed, not having a session open (notify-hold, 2026-11-17). Amends I-689 — partly amended by I-1774; L35327
 - **I-1274** The hold is 2 minutes, a step at a time of 30 seconds (notify-hold, 2026-11-17). Amends I-689 — L35374
 - **I-1276** A stopped agent is never held (notify-hold, 2026-11-17). Amends I-689 and I-1242 — L35387
 - **I-1278** Only the end of a turn resolves a permission prompt (notify-hold, 2026-11-17). Amends I-689 — L35398
@@ -1230,3 +1230,4 @@ pointer, not a summary.
 - **I-1776** Design 1, the Mac appliance, is removed from the tree: its NixOS and Debian images, its CI, its CLI code and its leftover handling; its published releases stay up for the CLIs that pin them (ai-design1, agent integration batch, 2026-11-29) — L40053
 - **I-1762** Antigravity CLI (`agy`) is the sixth agent on the Ubuntu base, beside Gemini CLI: installed at its pin, started at always-proceed, reporting its turns through the plugin's hooks, resumed by its conversation id (ai-agy, agent integration batch, 2026-11-29) — L40062
 - **I-1780** guestd binds the Claude login file again when the share's file has been replaced by rename, comparing the two with `stat` every 15 s, and swaps the new bind in beneath the old one so the login path is never unmounted; hostd's rebind after a restore on a Mac makes the same swap (agent-int ai-registry, 2026-11-29) — L40082
+- **I-1774** A prompt typed in Claude Desktop is having typed for the notification hold; a prompt `say`, a trigger or the relay delivered is not (agent-int ai-registry, stage 2 item 6 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L40097
