@@ -354,7 +354,7 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 			live++
 		}
 	}
-	h.log.Info("connectors written", "event", "write_connectors", "count", len(next), "live", live, "removed", removed, "env", len(rows))
+	h.log.Info("connectors written", "event", "write_connectors", "count", len(next), "live", live, "removed", removed, "env_rows", len(rows))
 	return nil
 }
 

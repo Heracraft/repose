@@ -87,9 +87,9 @@ A live grant lets any process on the machine use the connector, within its scope
 
 ## What the agents see
 
-Each connector the project may use is an MCP server in every agent, with or without a grant: Claude Code, Codex, Gemini CLI, Antigravity CLI, opencode and pi. Its tools are listed from a copy repose keeps, so an agent starts without waiting on your provider. Every connector's tools take room in every agent's context; narrowing a connector to the projects that need it is how to save it. An agent that's already running sees a connector you just connected after you restart it.
+Each connector the project may use is an MCP server in every agent, with or without a grant: Claude Code, Codex, Gemini CLI, Antigravity CLI, opencode and pi. Its tools are listed from a copy repose keeps, so an agent starts without waiting on your provider. Antigravity CLI names it `repose-mcp_NAME`, so its permission rules name that; every other agent names it `NAME`. Every connector's tools take room in every agent's context; narrowing a connector to the projects that need it is how to save it. An agent that's already running sees a connector you just connected after you restart it.
 
-Your own MCP server of the same name wins: one in a checkout's `.mcp.json`, one you added to an agent on the machine, or one copied from your laptop. A server copied from your laptop whose address is a connector's MCP address runs through the connector instead, under your laptop's name, without the laptop's headers or their secrets.
+Your own MCP server of the same name wins: one in a checkout's `.mcp.json`, one you added to an agent on the machine, or one copied from your laptop. A server copied from your laptop whose address is the MCP address of exactly one of your connectors runs through that connector instead, under your laptop's name, without the laptop's headers or their secrets.
 
 [`repose mcp list`](/docs/cli#repose-mcp-list-project) shows each connector as from `repose`, with one of these states:
 
@@ -126,9 +126,12 @@ An agent reads one of these in place of the provider's own error. On the HTTP pa
 | `proxy_unreachable` | The connector proxy did not answer. Try again in a minute. |
 | `upstream_unreachable` | dash.example.com did not answer. |
 | `not_on_this_host` | The coolify connector does not work on machines on this host yet. |
-| `forbidden` | The coolify connector refused this request. Your access works; this action is not allowed. |
+| `forbidden` | The coolify connector refused this request: it is not allowed, or the connector's token was just replaced or removed. |
+| `upstream_error` | dash.example.com answered with an error. Try again later. |
+| (no longer available) | This project can no longer use the coolify connector. |
+| (AWS refused the role) | AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed. |
 
-Any other failure reads `The coolify connector could not do this. Try again in a minute.`
+An agent behind Grafana's or AWS's server on the machine reads the same lines in place of the server's own. Any other failure reads `The coolify connector could not do this. Try again in a minute.`
 
 When a provider refuses a token, the connector shows as broken on the dashboard and you get one notification. Replace the token on the connector's page, or run its check again once the provider is back.
 

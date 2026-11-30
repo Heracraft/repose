@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +25,7 @@ func TestAskGrant(t *testing.T) {
 	dir := t.TempDir()
 	withEnv(t, "REPOSE_HOOK_SOCKET", g.socket, "REPOSE_HOOK_AGENT", "", "REPOSE_AGENT", "", "REPOSE_CONNECTORS_DIR", dir)
 	writeConn := func(grant string) {
-		body := `{"version":1,"connectors":{"grafana":{"id":"g1","kind":"grafana","transport":"local","grant":"` + grant + `","grant_expires":"2026-11-30T18:00:00Z","state":"ok"}}}`
+		body := `{"version":1,"connectors":{"grafana":{"id":"g1","kind":"grafana","transport":"local","grant":"` + grant + `","grant_expires":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `","scope":"viewer","state":"ok"}}}`
 		if err := os.WriteFile(filepath.Join(dir, "mcp.json"), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -40,7 +42,7 @@ func TestAskGrant(t *testing.T) {
 		_ = g.store.Answer(q.ID, questions.StateAnswered, "granted")
 		c := waitExit(t, done)
 		t.Logf("exit %d stdout %q stderr %q", c, out, errb)
-		if c != ExitOK || out.Len() != 0 || !strings.Contains(errb.String(), "this machine has the grafana connector until") {
+		if c != ExitOK || out.Len() != 0 || !strings.Contains(errb.String(), "this machine has the grafana connector (viewer) until") {
 			t.Fatalf("exit %d stdout %q stderr %q", c, out, errb)
 		}
 	})
@@ -54,11 +56,11 @@ func TestAskGrant(t *testing.T) {
 		}
 	})
 	t.Run("denied: exit 5", func(t *testing.T) {
-		done, _, _ := ask([]string{"--grant", "grafana", "why"}, make(chan os.Signal))
+		done, _, errb := ask([]string{"--grant", "grafana", "why"}, make(chan os.Signal))
 		q := g.open(t)
 		_ = g.store.Answer(q.ID, questions.StateCancelled, "")
-		if c := waitExit(t, done); c != ExitCancelled {
-			t.Fatalf("exit %d", c)
+		if c := waitExit(t, done); c != ExitCancelled || !strings.Contains(errb.String(), "the owner did not grant grafana") {
+			t.Fatalf("exit %d stderr %q", c, errb)
 		}
 	})
 	t.Run("the api knows no such connector: exit 8", func(t *testing.T) {
@@ -106,6 +108,51 @@ func TestAskGrant(t *testing.T) {
 		done, _, errb := ask([]string{"--grant", "grafana", "why"}, make(chan os.Signal))
 		if c := waitExit(t, done); c != ExitError || !strings.Contains(errb.String(), "grant grafana on the dashboard") {
 			t.Fatalf("exit %d stderr %q", c, errb)
+		}
+	})
+	t.Run("a live grant of that scope: exit 0 at once, nobody asked", func(t *testing.T) {
+		writeConn("live")
+		defer writeConn("none")
+		n := g.distinctAsked()
+		done, _, errb := ask([]string{"--grant", "grafana", "--scope", "viewer", "why"}, make(chan os.Signal))
+		c := waitExit(t, done)
+		t.Logf("exit %d stderr %q", c, errb)
+		if c != ExitOK || !strings.Contains(errb.String(), "(viewer) until") || g.distinctAsked() != n {
+			t.Fatalf("exit %d stderr %q", c, errb)
+		}
+	})
+	t.Run("a wider ask does not join a narrower open question", func(t *testing.T) {
+		d1, _, _ := ask([]string{"--grant", "grafana", "--scope", "viewer", "read"}, make(chan os.Signal))
+		q := openGrantQ(t, g, "viewer")
+		d2, _, errb := ask([]string{"--grant", "grafana", "--scope", "editor", "change"}, make(chan os.Signal))
+		c := waitExit(t, d2)
+		t.Logf("exit %d stderr %q", c, errb)
+		if c != ExitAskedNotAnswered || !strings.Contains(errb.String(), "another scope is open") {
+			t.Fatalf("exit %d stderr %q", c, errb)
+		}
+		_ = g.store.Answer(q.ID, questions.StateCancelled, "")
+		waitExit(t, d1)
+	})
+	t.Run("granted a narrower scope than asked: exit 1", func(t *testing.T) {
+		done, _, errb := ask([]string{"--grant", "grafana", "--scope", "editor", "change"}, make(chan os.Signal))
+		q := openGrantQ(t, g, "editor")
+		writeConn("live") // the entry's scope is viewer
+		defer writeConn("none")
+		_ = g.store.Answer(q.ID, questions.StateAnswered, "granted")
+		if c := waitExit(t, done); c != ExitError || !strings.Contains(errb.String(), "not editor") {
+			t.Fatalf("exit %d stderr %q", c, errb)
+		}
+	})
+	t.Run("usage is one line, --for over 24h says so, no reason never waits on stdin", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		r, w := io.Pipe() // an agent's tool that holds stdin open
+		defer w.Close()   //nolint:errcheck // test pipe
+		if c := runAsk([]string{"--grant", "grafana"}, r, &out, &errb, make(chan os.Signal)); c != ExitUsage || strings.Count(errb.String(), "\n") > 2 {
+			t.Fatalf("no reason: exit %d stderr %q", c, errb.String())
+		}
+		errb.Reset()
+		if c := runAsk([]string{"--grant", "grafana", "--for", "25h", "why"}, strings.NewReader(""), &out, &errb, make(chan os.Signal)); c != ExitUsage || !strings.Contains(errb.String(), "--for is at most 24h") {
+			t.Fatalf("--for 25h: exit %d stderr %q", c, errb.String())
 		}
 	})
 	t.Run("usage", func(t *testing.T) {
@@ -156,4 +203,18 @@ func TestGitCredential(t *testing.T) {
 	if got := run("protocol=https\nhost=github.com\npath=acme/app\n", "nothere", "get"); got != "" {
 		t.Errorf("unknown connector answered %q", got)
 	}
+}
+
+// openGrantQ waits for the open grant question at scope.
+func openGrantQ(t *testing.T, g *guestSide, scope string) questions.Question {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if p := g.store.List(func(q questions.Question) bool { return q.Open() && q.Grant != "" && q.GrantScope == scope }); len(p) > 0 {
+			return p[0]
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the grant ask never reached guestd")
+	return questions.Question{}
 }

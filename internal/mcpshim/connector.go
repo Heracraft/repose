@@ -85,6 +85,7 @@ type cshim struct {
 	held        [][]byte
 	pending     map[string]string
 	sentAt      map[string]time.Time // when each pending call left, for the last-failure match
+	lastSig     string               // cacheSig when the cache was last loaded
 	seq         int
 	failText    string       // why the last start failed, for the calls it held
 	title       atomic.Value // the kind's title, a string
@@ -110,6 +111,7 @@ func serveConnector(p mcpreg.Paths, file, base, name string, stdin io.Reader, st
 	s.reload()
 	s.mu.Lock()
 	s.loadCache()
+	s.lastSig = s.cacheSig()
 	s.mu.Unlock()
 	watched := make(chan struct{})
 	go func() {
@@ -156,6 +158,7 @@ var localFor = func(k connectors.Kind) *connectors.Local {
 // delivery's cache for a remote server, the last answers seen for a
 // local one. Called with mu held.
 func (s *cshim) loadCache() {
+	s.cacheInit, s.cacheVer, s.tools = nil, "", nil
 	if l := s.local(); l != nil {
 		// What the server answered when it last ran here, else the list
 		// shipped for its pin (internal/mcpshim/localcache), so its tools
@@ -171,6 +174,16 @@ func (s *cshim) loadCache() {
 	if s.tools == nil {
 		s.tools = []json.RawMessage{}
 	}
+}
+
+// cacheSig names what loadCache reads from the entry: whether it exists,
+// its kind and transport, and its cache. Called with mu held.
+func (s *cshim) cacheSig() string {
+	if !s.have {
+		return ""
+	}
+	b, _ := json.Marshal(s.entry.Cache)
+	return string(s.entry.Kind) + "|" + string(s.entry.Transport) + "|" + string(b)
 }
 
 // reload reads the connector's entry from the file.
@@ -464,6 +477,16 @@ func (s *cshim) watch() {
 		}
 		s.reload()
 		s.mu.Lock()
+		// The entry appeared after this shim started, or a push carried a
+		// new cache (the daily check found new tools): answer from it, and
+		// tell an agent that already listed.
+		changed := false
+		if sig := s.cacheSig(); sig != s.lastSig && s.sess == nil {
+			s.lastSig = sig
+			before := s.tools
+			s.loadCache()
+			changed = s.initialized && !sameJSON(before, s.tools)
+		}
 		code := s.usableLocked()
 		sess := s.sess
 		startLocal := code == "" && sess == nil && !s.starting && s.initialized && s.local() != nil
@@ -471,6 +494,9 @@ func (s *cshim) watch() {
 			s.starting = true
 		}
 		s.mu.Unlock()
+		if changed {
+			s.toAgent(notification("notifications/tools/list_changed"))
+		}
 		switch {
 		case code != "" && sess != nil:
 			s.down(sess, s.text(code))
@@ -624,6 +650,7 @@ var localSigns = []struct{ sign, code string }{
 	{"InvalidIdentityToken", connectors.ErrConnectorBroken},
 	{"expired or invalid AWS credentials", errAWSDenied},
 	{"Server error '5", errUpstreamError},
+	{"Server disconnected without sending a response", connectors.ErrUpstreamUnreachable},
 	{"All connection attempts failed", connectors.ErrUpstreamUnreachable},
 	{"ConnectError", connectors.ErrUpstreamUnreachable},
 	{"ConnectTimeout", connectors.ErrUpstreamUnreachable},

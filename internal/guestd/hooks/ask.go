@@ -240,6 +240,9 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		Secret: p.Secret, LinkURL: link.URL, LinkLabel: link.Label, RequestID: questions.Clean(p.RequestID, RequestIDCap),
 		Grant: p.Grant, GrantScope: p.GrantScope, GrantDurationS: p.GrantDurationS}, time.Duration(p.TimeoutS)*time.Second)
 	switch {
+	case errors.Is(err, questions.ErrGrantOpen):
+		s.reject(w, r, http.StatusConflict, "grant_question_open")
+		return
 	case errors.Is(err, questions.ErrTooMany):
 		s.reject(w, r, http.StatusTooManyRequests, "too_many_questions")
 		return
