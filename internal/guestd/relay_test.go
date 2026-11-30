@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	"github.com/heracraft/repose/internal/guestd/hooks"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
@@ -101,5 +102,67 @@ func TestTheRelaySendsThroughSayAndHearsTheTurnEnd(t *testing.T) {
 	code, ev := post("/relay/wait", `{"timeout_s":2}`)
 	if code != http.StatusOK || ev["kind"] != "turn_ended" || ev["reply_to"] != sent["msg_id"] || ev["summary"] != "3 passed" {
 		t.Fatalf("wait: %d %v", code, ev)
+	}
+}
+
+// I-1786 with ENG-256: a Claude Code with no terminal (Desktop's) is
+// reached through its inbox, by say's own `guestd claude-inbox`, with
+// the sender's prefix in the posted text; the delivery sets say's mark,
+// so the prompt it starts is not presence (ENG-257); and its turn's end
+// comes back to the sender.
+func TestTheRelayReachesAClaudeWithNoTerminalThroughItsInbox(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.runner.Match["list-windows"] = sysdep.RunResult{Stdout: []byte("codex\t201\tcodex\t0\n")}
+	})
+	writeProc(t, h, 201, 1, "codex")
+	writeProc(t, h, 501, 1, "claude")
+	writeProc(t, h, os.Getpid(), 201, "repose-hook")
+	if err := h.srv.project.Setup(t.Context(), &guestdv1.SetupProject{ProjectSlug: "todo-app"}); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.watcher.Refresh(t.Context())
+	h.srv.watcher.SetSelf("/usr/local/bin/guestd")
+	desktop := "501:0"
+	h.srv.onAgentHook(hooks.AgentHook{Agent: "claude", Kind: "session_start", Proc: desktop, Inbox: "/run/user/1000/cc-socks/501.sock"})
+	id := h.srv.watcher.WireID(desktop)
+
+	c := hookClient(h.srv.HookSocketPath())
+	resp, err := c.Post("http://guestd/relay/send", "application/json", strings.NewReader(`{"to":"`+id+`","text":"review the diff"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&sent)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || sent["state"] != "delivered" {
+		t.Fatalf("send: %d %v", resp.StatusCode, sent)
+	}
+	var posted map[string]any
+	for _, call := range h.runner.Calls() {
+		if len(call.Argv) == 2 && call.Argv[1] == "claude-inbox" {
+			if call.User != "dev" {
+				t.Fatalf("claude-inbox ran as %q", call.User)
+			}
+			_ = json.Unmarshal(call.Stdin, &posted)
+		}
+	}
+	text, _ := posted["text"].(string)
+	if !strings.HasPrefix(text, "[from codex (a") || !strings.Contains(text, "] review the diff\n\n(reply with agent_send to a") {
+		t.Fatalf("posted text = %q", text)
+	}
+	if !h.srv.watcher.TakeDelivered(desktop, h.srv.now()) {
+		t.Fatal("the relay's delivery did not set say's mark, so its prompt would count as presence")
+	}
+	h.srv.onAgentHook(hooks.AgentHook{Agent: "claude", Kind: "prompt", Proc: desktop})
+	h.srv.onAgentHook(hooks.AgentHook{Agent: "claude", Kind: "completed", Proc: desktop, Summary: "looks fine"})
+	resp, err = c.Post("http://guestd/relay/wait", "application/json", strings.NewReader(`{"timeout_s":2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ev map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&ev)
+	_ = resp.Body.Close()
+	if ev["kind"] != "turn_ended" || ev["from"] != id || ev["summary"] != "looks fine" || ev["reply_to"] != sent["msg_id"] {
+		t.Fatalf("wait = %v", ev)
 	}
 }

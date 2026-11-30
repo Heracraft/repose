@@ -524,16 +524,12 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 	r.mu.Lock()
 	r.sends[fk] = append(r.sends[fk], now)
 	r.pairs[pk] = append(r.pairs[pk], now)
-	if out.State == sample.SayDelivered && to.State == sample.StateWorking {
-		// Read mid-turn (an inbox): no prompt hook will start a turn on
-		// it, so the turn it lands in is the one reported.
-		r.subs[tk] = append(r.subs[tk], sub{key: fk, msgID: req.MsgID})
-		if hop > r.hops[tk] {
-			r.hops[tk] = hop
-		}
-	} else {
-		r.arms[tk] = append(r.arms[tk], arm{sub: fk, msgID: req.MsgID, hop: hop, at: now})
-	}
+	// Every delivery arms its target, and the target's next prompt hook
+	// takes the arm: a typed message's own prompt, and an inbox message's
+	// UserPromptSubmit, which Claude Code fires at once when idle and at
+	// the next tool round mid-turn (measured on 2.1.330 and 2.1.332,
+	// cr-relay P3-9, ENG-256), so the turn reported is the message's.
+	r.arms[tk] = append(r.arms[tk], arm{sub: fk, msgID: req.MsgID, hop: hop, at: now})
 	r.mu.Unlock()
 	return res, r.remember(req.MsgID, to.ID, out.State, nil)
 }

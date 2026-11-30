@@ -156,7 +156,7 @@ A message goes the way a [`repose say`](#send-it-a-message) does, named for the 
 - Two agents can send each other 30 messages an hour, and one agent 30 a minute.
 - A [trigger's run](/docs/triggers) gets messages and can't send them, because it reads text from outside.
 - Codex runs its sessions in one shared background process, and so does an opencode you start without a prompt. While two of either kind run, repose can't tell which one is sending, so their sends are refused; whoever sent to them still hears when their turns end.
-- An agent with [no terminal](#agent-states) can't take a message.
+- A Claude Code with [no terminal](#agent-states), Claude Desktop's for one, gets messages through its inbox, as a `repose say` does; any other agent with no terminal can't take one.
 
 Each delivery is an event naming who sent it, as a `repose say` is. The message itself is never in an event, a log line or a notification.
 
