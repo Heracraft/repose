@@ -858,6 +858,8 @@ export interface Connector {
 	tools: string[];
 	live_grants: number;
 	created_at: string;
+	/** The provider's MCP server did not answer at the last check (a Coolify with MCP off): machines get no MCP entry for it. */
+	mcp_off?: boolean;
 }
 
 /** A grant of a connector to a project's machine. */

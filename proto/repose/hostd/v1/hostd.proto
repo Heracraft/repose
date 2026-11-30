@@ -245,6 +245,11 @@ message ConnectorDelivery {
   // exports its env to every shell. Absent from an api before it: guestd
   // treats every entry's env as the default's.
   bool env_default = 17;
+  // The provider's MCP server is not answering for this connector (a
+  // Coolify with MCP off, owner ruling 2026-11-30): guestd renders no MCP
+  // entry for it, and the agent reaches its REST API through the relay.
+  // False (and absent from an older api) keeps the entry.
+  bool mcp_off = 18;
 }
 
 message Limits {

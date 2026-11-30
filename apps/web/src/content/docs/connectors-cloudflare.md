@@ -5,7 +5,7 @@ section: Using repose
 order: 14.22
 ---
 
-You give repose one Cloudflare token that may create tokens. For each grant, repose makes a new account token with the grant's scope that expires when the grant does, and deletes it when the grant ends. The token you gave never reaches a machine.
+You give repose one Cloudflare token that may create tokens. Such a token can make tokens with any permission in the account, so treat it as an account owner's key: repose keeps it sealed and never sends it to a machine. For each grant, repose makes a new account token with the grant's scope that expires when the grant does, and deletes it when the grant ends.
 
 ## Connect
 
@@ -21,7 +21,7 @@ Cloudflare token: ****************************************
 
 ## Scopes
 
-Every scope can read the account's resources, which Cloudflare's MCP server needs.
+Every scope also gets **Account Resources : Read** when your account lists it, so Cloudflare's MCP server finds the account by itself; without it, agents pass the account id, which `CLOUDFLARE_ACCOUNT_ID` holds.
 
 | Scope | The token may |
 |---|---|

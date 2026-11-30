@@ -31,7 +31,10 @@ type View struct {
 	UpstreamMCP  string            `json:"upstream_mcp,omitempty"`
 	Tools        []string          `json:"tools"`
 	LiveGrants   int               `json:"live_grants"`
-	CreatedAt    time.Time         `json:"created_at"`
+	// MCPOff: the provider's MCP server did not answer at the last check
+	// (a Coolify with MCP off); machines get no MCP entry for it.
+	MCPOff    bool      `json:"mcp_off,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // ScopeView is one scope and whether the connector has what it needs.
@@ -46,7 +49,7 @@ type ScopeView struct {
 func (s *Service) view(ctx context.Context, r *row) (*View, error) {
 	def := cn.Lookup(r.Kind)
 	v := &View{ID: r.ID.String(), Name: r.Name, Kind: string(r.Kind), Inputs: r.Inputs, HasToken: len(r.Sealed) > 0,
-		Status: r.Status, StatusAt: r.StatusAt, CheckedAt: r.CheckedAt, EnvDefault: r.EnvDefault, CreatedAt: r.CreatedAt,
+		Status: r.Status, StatusAt: r.StatusAt, CheckedAt: r.CheckedAt, EnvDefault: r.EnvDefault, CreatedAt: r.CreatedAt, MCPOff: r.MCPOff,
 		Projects: []string{}, Standing: []Standing{}, Scopes: []ScopeView{}, Tools: []string{}}
 	if r.StatusReason != nil {
 		v.StatusReason = *r.StatusReason

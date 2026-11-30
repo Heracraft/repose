@@ -74,7 +74,14 @@ func (s *Service) GuestAuthFailed(ctx context.Context, projectID, connectorID uu
 		s.log().Warn("connector auth failure for another account's connector", "event", "connector_broken", "project_id", projectID.String(), "connector_id", connectorID.String())
 		return
 	}
-	if err := s.AuthFailed(ctx, connectorID); err != nil {
+	// A direct connector's token on this machine: its live grant here.
+	var grantID *uuid.UUID
+	var g uuid.UUID
+	if s.Pool.QueryRow(ctx, `select g.id from connector_grants g join projects p on p.guest_id = g.guest_id
+		where p.id = $1 and g.connector_id = $2 and g.ended_at is null`, projectID, connectorID).Scan(&g) == nil {
+		grantID = &g
+	}
+	if err := s.authFailed(ctx, connectorID, grantID); err != nil {
 		s.log().Warn("connector not marked broken", "event", "connector_broken", "connector_id", connectorID.String(), "err", err.Error())
 	}
 }

@@ -41,6 +41,7 @@ type FakeConnector struct {
 	Tools        []string          `json:"tools"`
 	LiveGrants   int               `json:"live_grants"`
 	CreatedAt    time.Time         `json:"created_at"`
+	MCPOff       bool              `json:"mcp_off,omitempty"`
 	owner        string
 }
 
@@ -178,6 +179,7 @@ func init() {
 	statusOf["connector_not_allowed"] = http.StatusForbidden
 	statusOf["connector_broken"] = http.StatusConflict
 	statusOf["not_running"] = http.StatusConflict
+	statusOf["installation_taken"] = http.StatusConflict
 	statusOf["connector_tokens_live"] = http.StatusConflict
 }
 
@@ -341,7 +343,10 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 	now := time.Now().UTC()
 	c := &FakeConnector{ID: f.nextUUID(), Name: body.Name, Kind: body.Kind, Title: d.Title, Method: string(d.Method), Inputs: inputs, HasToken: d.HasParent,
 		Status: cn.StatusOK, StatusAt: now, CheckedAt: &now, UpstreamMCP: d.UpstreamMCP(inputs), CreatedAt: now, owner: u.ID}
-	if d.MCPPath != "" || d.MCPURL != "" {
+	if d.MCPPath != "" && strings.Contains(inputs["url"], "nomcp") {
+		// As the api: the REST check passed, the MCP server did not answer.
+		c.MCPOff = true
+	} else if d.MCPPath != "" || d.MCPURL != "" {
 		c.Tools = []string{"deploy", "list_applications"}
 	}
 	c.Scopes = scopesFor(d, c.ID, inputs)

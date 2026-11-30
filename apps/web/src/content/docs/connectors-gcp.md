@@ -9,11 +9,11 @@ The Google Cloud connector stores nothing secret. A workload identity pool in yo
 
 ## Connect
 
-1. In your Google Cloud project, make a workload identity pool and an OIDC provider for `https://id.repose.run` that maps `google.subject` to `assertion.sub`.
-2. On the dashboard, open **Settings**, **Connectors**, **Google Cloud**, and paste the provider's name, such as `projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose`. A scope can also act as a service account: paste its email.
-3. The connector's page shows each scope's principal and the `gcloud` commands that grant it roles. Run them, or grant the same in the Google Cloud console.
+1. In your Google Cloud project, make a workload identity pool.
+2. On the dashboard, open **Settings**, **Connectors**, **Google Cloud**, and paste the name its provider will have, such as `projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose`. A scope can also act as a service account: paste its email.
+3. The connector's page shows the `gcloud` commands that make the pool's OIDC provider for `https://id.repose.run` and grant each scope's principal its roles. Run them, or make the same in the Google Cloud console.
 
-Each principal is one scope's subject in your pool, `repose:connector:<id>:scope:<scope>`, so a `viewer` grant gets only the roles you gave the viewer principal.
+Every repose account's tokens come from the same identity provider, so the provider carries an attribute condition that lets in only this connector's tokens. Grant roles to each scope's principal, `principal://…/subject/repose:connector:<id>:scope:<scope>`, and never to the pool's `principalSet`. A `viewer` grant then gets only the roles you gave the viewer principal.
 
 ## Scopes
 

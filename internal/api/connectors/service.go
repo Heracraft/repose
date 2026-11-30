@@ -140,15 +140,16 @@ type row struct {
 	StatusAt     time.Time
 	CheckedAt    *time.Time
 	CreatedAt    time.Time
+	MCPOff       bool
 }
 
-const rowCols = `id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at, created_at`
+const rowCols = `id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at, created_at, mcp_off`
 
 func scanRow(r pgx.Row) (*row, error) {
 	var x row
 	var inputs []byte
 	var kind string
-	if err := r.Scan(&x.ID, &x.UserID, &x.Name, &kind, &inputs, &x.Sealed, &x.SealedKeyID, &x.MCPCache, &x.EnvDefault, &x.Status, &x.StatusReason, &x.StatusAt, &x.CheckedAt, &x.CreatedAt); err != nil {
+	if err := r.Scan(&x.ID, &x.UserID, &x.Name, &kind, &inputs, &x.Sealed, &x.SealedKeyID, &x.MCPCache, &x.EnvDefault, &x.Status, &x.StatusReason, &x.StatusAt, &x.CheckedAt, &x.CreatedAt, &x.MCPOff); err != nil {
 		return nil, err
 	}
 	x.Kind = cn.Kind(kind)
@@ -309,6 +310,15 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 	if err != nil {
 		return nil, err
 	}
+	if !res.OK && def.MCPPath != "" && res.Failed == def.MCPPath {
+		// Every REST check passed and only the MCP server did not answer:
+		// a Coolify with MCP off still works through the relay, with no
+		// MCP entry (owner ruling 2026-11-30).
+		if cr, ok := ctx.Value(checkResultKey{}).(*checkResult); ok {
+			cr.mcpOff = true
+		}
+		return nil, nil
+	}
 	if !res.OK {
 		return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: checkMessage(res.Code, res.Status, def), Detail: map[string]any{"reason": res.Code, "status": res.Status}}
 	}
@@ -400,7 +410,8 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 		}
 		keyID = &k
 	}
-	cache, err := s.check(withCheckUser(ctx, userID), id, kind, inputs, sealed)
+	cctx, cres := withCheckResult(withCheckUser(ctx, userID))
+	cache, err := s.check(cctx, id, kind, inputs, sealed)
 	status, reason := cn.StatusOK, ""
 	if err != nil {
 		// A federated connector is kept when its check fails: the trust
@@ -422,8 +433,8 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 			return err
 		}
 		now := s.now()
-		if _, err := tx.Exec(ctx, `insert into connectors (id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nullif($11, ''), $12, $12)`, id, userID, in.Name, string(kind), ij, sealed, keyID, nullJSON(cache), others == 0, status, reason, now); err != nil {
+		if _, err := tx.Exec(ctx, `insert into connectors (id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at, mcp_off)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nullif($11, ''), $12, $12, $13)`, id, userID, in.Name, string(kind), ij, sealed, keyID, nullJSON(cache), others == 0, status, reason, now, cres.mcpOff); err != nil {
 			return err
 		}
 		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_connect", id.String(), map[string]any{"kind": string(kind)})
@@ -454,12 +465,18 @@ func (s *Service) Check(ctx context.Context, userID uuid.UUID, name string) (*Vi
 	if err != nil {
 		return nil, err
 	}
-	cache, cerr := s.check(withCheckUser(ctx, userID), r.ID, r.Kind, r.Inputs, r.Sealed)
+	cctx, cres := withCheckResult(withCheckUser(ctx, userID))
+	cache, cerr := s.check(cctx, r.ID, r.Kind, r.Inputs, r.Sealed)
 	var e *Error
 	switch {
 	case cerr == nil:
-		if _, err := s.Pool.Exec(ctx, `update connectors set status = 'ok', status_reason = null, status_at = case when status <> 'ok' then now() else status_at end, notified_at = null, checked_at = now(), mcp_cache = coalesce($2, mcp_cache) where id = $1`, r.ID, nullJSON(cache)); err != nil {
+		if _, err := s.Pool.Exec(ctx, `update connectors set status = 'ok', status_reason = null, status_at = case when status <> 'ok' then now() else status_at end, notified_at = null, checked_at = now(), mcp_cache = coalesce($2, mcp_cache), mcp_off = $3 where id = $1`, r.ID, nullJSON(cache), cres.mcpOff); err != nil {
 			return nil, err
+		}
+		if cres.mcpOff != r.MCPOff {
+			// MCP turned on or off at the provider: machines gain or lose
+			// the entry.
+			s.pushUser(ctx, userID)
 		}
 	case errors.As(cerr, &e) && e.Code == cn.APIErrCheckFailed:
 		// A connector that has never passed its check is being set up:
@@ -552,8 +569,11 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 		return nil, refuse(http.StatusBadRequest, "invalid", "Paste the token again with the new details.")
 	}
 	var cache []byte
+	cres := &checkResult{mcpOff: r.MCPOff}
 	if recheck {
-		cache, err = s.check(withCheckUser(ctx, userID), r.ID, r.Kind, inputs, sealed)
+		var cctx context.Context
+		cctx, cres = withCheckResult(withCheckUser(ctx, userID))
+		cache, err = s.check(cctx, r.ID, r.Kind, inputs, sealed)
 		if err != nil {
 			return nil, err
 		}
@@ -584,7 +604,7 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 		}
 		if recheck {
 			ij, _ := json.Marshal(inputs)
-			if _, err := tx.Exec(ctx, `update connectors set inputs = $2, sealed = $3, sealed_key_id = $4, mcp_cache = coalesce($5, mcp_cache), status = 'ok', status_reason = null, notified_at = null, status_at = now(), checked_at = now() where id = $1`, r.ID, ij, sealed, keyID, nullJSON(cache)); err != nil {
+			if _, err := tx.Exec(ctx, `update connectors set inputs = $2, sealed = $3, sealed_key_id = $4, mcp_cache = coalesce($5, mcp_cache), status = 'ok', status_reason = null, notified_at = null, status_at = now(), checked_at = now(), mcp_off = $6 where id = $1`, r.ID, ij, sealed, keyID, nullJSON(cache), cres.mcpOff); err != nil {
 				return err
 			}
 		}
@@ -852,6 +872,15 @@ func (s *Service) markBroken(ctx context.Context, id uuid.UUID, reason string) e
 // (critic cr-cn-proxy P2-4). An inconclusive check (the proxy or the
 // provider did not answer) marks nothing; the next refusal asks again.
 func (s *Service) AuthFailed(ctx context.Context, connectorID uuid.UUID) error {
+	return s.authFailed(ctx, connectorID, nil)
+}
+
+// authFailed is AuthFailed naming, when known, the grant whose child the
+// provider refused: when the connector's check passes, that grant's
+// minted child is dead on its own (deleted at the provider, or past its
+// time), so it is revoked and minted again (slice D, critic cr-cn-proxy
+// P3-B).
+func (s *Service) authFailed(ctx context.Context, connectorID uuid.UUID, grantID *uuid.UUID) error {
 	r, err := s.byID(ctx, s.Pool, connectorID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -860,16 +889,25 @@ func (s *Service) AuthFailed(ctx context.Context, connectorID uuid.UUID) error {
 		return err
 	}
 	def := cn.Lookup(r.Kind)
-	if def == nil || !def.HasParent || len(r.Sealed) == 0 || s.Proxy == nil {
+	// GitHub (no parent) is checked too, with a fresh token from the App:
+	// a 401 from a machine may be a token past its hour or one revoked as
+	// its grant ended (critic cr-cn-more P1-2).
+	checkable := def != nil && (def.HasParent && len(r.Sealed) > 0 && s.Proxy != nil || r.Kind == cn.KindGitHub && s.GitHub != nil)
+	if !checkable {
 		return s.markBroken(ctx, connectorID, "auth_failed")
 	}
-	_, cerr := s.check(ctx, r.ID, r.Kind, r.Inputs, r.Sealed)
+	_, cerr := s.check(withCheckUser(ctx, r.UserID), r.ID, r.Kind, r.Inputs, r.Sealed)
 	var ce *Error
 	switch {
 	case cerr == nil:
 		s.log().Info("connector refusal not confirmed by its check", "event", "connector_auth_check", "connector_id", connectorID.String(), "kind", string(r.Kind), "outcome", "ok")
-		_, err := s.Pool.Exec(ctx, "update connectors set checked_at = now() where id = $1", connectorID)
-		return err
+		if _, err := s.Pool.Exec(ctx, "update connectors set checked_at = now() where id = $1", connectorID); err != nil {
+			return err
+		}
+		if grantID != nil && def.Method == cn.MethodMint {
+			s.remintGrant(ctx, *grantID)
+		}
+		return nil
 	case errors.As(cerr, &ce) && ce.Code == cn.APIErrCheckFailed && ce.Detail["reason"] == cpc.CodeUpstreamAuth:
 		return s.markBroken(ctx, connectorID, "auth_failed")
 	default:

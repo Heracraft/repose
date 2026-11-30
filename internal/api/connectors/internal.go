@@ -172,5 +172,14 @@ func (s *Service) Event(ctx context.Context, ev cpc.Event) error {
 	if err != nil {
 		return refuse(http.StatusBadRequest, "invalid", "Unknown connector.")
 	}
-	return s.AuthFailed(ctx, id)
+	// The child that failed, by its seal id: its grant is re-minted when
+	// the parent still works (critic cr-cn-proxy P3-B).
+	var grantID *uuid.UUID
+	if sid, err := uuid.Parse(ev.SID); err == nil {
+		var g uuid.UUID
+		if s.Pool.QueryRow(ctx, "select s.grant_id from connector_seals s join connector_grants g on g.id = s.grant_id where s.sid = $1 and g.connector_id = $2", sid, id).Scan(&g) == nil {
+			grantID = &g
+		}
+	}
+	return s.authFailed(ctx, id, grantID)
 }

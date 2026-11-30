@@ -140,14 +140,16 @@ func envOf(d *hostdv1.ConnectorDelivery) map[string]string {
 	return m
 }
 
-// GitHub: install (the code proves the installer sees the installation),
+var ghAllPerms = map[string]string{"contents": "write", "metadata": "read", "issues": "write", "pull_requests": "write", "actions": "read", "workflows": "write"}
+
+// GitHub: install (the code proves the installer owns the installation),
 // mint at grant start and 10 minutes before each hour, the token and the
 // repositories on the machine and no GH_TOKEN, every token revoked at the
 // grant's end; a typed installation id is refused.
 func TestGitHubInstallMintRemintRevoke(t *testing.T) {
 	e := newDEnv(t)
-	e.gh.AddInstallation(fakegh.Installation{ID: 4242, Account: "acme", Repositories: []string{"acme/web", "acme/api"},
-		Permissions: map[string]string{"contents": "write", "metadata": "read", "issues": "write", "pull_requests": "write", "actions": "read"}, Users: []string{"owner"}})
+	e.gh.AddInstallation(fakegh.Installation{ID: 4242, Account: "acme", Org: true, Admins: []string{"owner"}, Repositories: []string{"acme/web", "acme/api"},
+		Permissions: ghAllPerms, Users: []string{"owner"}})
 	e.gh.AddInstallation(fakegh.Installation{ID: 999, Account: "victim", Repositories: []string{"victim/secret"},
 		Permissions: map[string]string{"contents": "write", "metadata": "read"}, Users: []string{"victim"}})
 
@@ -192,7 +194,7 @@ func TestGitHubInstallMintRemintRevoke(t *testing.T) {
 	}
 	mints := e.gh.Mints()
 	first := mints[len(mints)-1]
-	if first.Permissions["contents"] != "write" || first.Permissions["pull_requests"] != "write" {
+	if first.Permissions["contents"] != "write" || first.Permissions["pull_requests"] != "write" || first.Permissions["workflows"] != "write" {
 		t.Fatalf("editor permissions %v", first.Permissions)
 	}
 	d = e.delivery("github")
@@ -354,7 +356,7 @@ func TestAzureCredentialPerScopeFakeEntra(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Status != "broken" || v.Inputs["tenant_id"] != "aaaaaaaa-0000-0000-0000-000000000000" || v.Inputs["audience"] != cn.AzureAudience {
+	if v.Status != "broken" || v.StatusReason != connectors.ReasonSetup || v.Inputs["tenant_id"] != "aaaaaaaa-0000-0000-0000-000000000000" || v.Inputs["audience"] != cn.AzureAudience {
 		t.Fatalf("before the credentials exist: %+v", v)
 	}
 	st, err := e.svc.SetupFor(e.ctx, e.user, "azure")
@@ -501,6 +503,9 @@ func TestGCPExternalAccountAndPrincipals(t *testing.T) {
 		if sc.Principal != want[sc.Name] || !strings.Contains(st.Commands, sc.Principal) {
 			t.Fatalf("scope %s principal %q", sc.Name, sc.Principal)
 		}
+	}
+	if !strings.Contains(st.Commands, `--attribute-condition="assertion.sub.startsWith('repose:connector:`+v.ID+`:')"`) {
+		t.Fatalf("no attribute condition:\n%s", st.Commands)
 	}
 	t.Logf("setup commands:\n%s", st.Commands)
 

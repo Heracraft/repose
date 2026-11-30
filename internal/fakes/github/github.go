@@ -31,11 +31,42 @@ import (
 type Installation struct {
 	ID           int64
 	Account      string
-	Repositories []string // owner/repo
+	Repositories []string // owner/repo; a repository's id is its index + 1000
 	// Permissions the owner granted the App on this installation.
 	Permissions map[string]string
 	// Users are the GitHub logins who can see it (GET /user/installations).
 	Users []string
+	// Org marks an organisation's installation (account.type
+	// Organization); Admins are its owners (GET /user/memberships/orgs
+	// role admin). On a user's installation the owner is Account.
+	Org    bool
+	Admins []string
+	// Access is each user's access to each repository: "pull" or "push".
+	// Unlisted, an owner (Account on a user installation, an Admin on an
+	// org) has push on every repository and anyone else none.
+	Access map[string]map[string]string
+}
+
+// RepoID is the fake's id of an installation's i-th repository.
+func RepoID(i int) int64 { return int64(1000 + i) }
+
+func (in *Installation) access(login, repo string) string {
+	if a := in.Access[login][repo]; a != "" {
+		return a
+	}
+	if (!in.Org && login == in.Account) || contains(in.Admins, login) {
+		return "push"
+	}
+	return ""
+}
+
+func contains(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }
 
 // Mint is one installation token the fake made.
@@ -44,6 +75,9 @@ type Mint struct {
 	Token        string
 	Permissions  map[string]string
 	Expires      time.Time
+	// Repositories the token reaches: the requested repository_ids, or
+	// every repository of the installation when none was asked.
+	Repositories []string
 }
 
 // Fake is the fake GitHub.
@@ -207,13 +241,17 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			msg(w, 404, "Not Found")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"id": in.ID, "account": map[string]any{"login": in.Account}, "repository_selection": "selected", "suspended_at": nil})
+		typ := "User"
+		if in.Org {
+			typ = "Organization"
+		}
+		writeJSON(w, 200, map[string]any{"id": in.ID, "account": map[string]any{"login": in.Account, "type": typ}, "repository_selection": "selected", "suspended_at": nil})
 	case r.Method == http.MethodGet && p == "/installation/repositories":
 		f.mu.Lock()
 		m := f.liveToken(r)
 		var repos []string
 		if m != nil && f.inst[m.Installation] != nil {
-			repos = append(repos, f.inst[m.Installation].Repositories...)
+			repos = append(repos, m.Repositories...)
 		}
 		f.mu.Unlock()
 		if m == nil {
@@ -280,6 +318,63 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"total_count": len(out), "installations": out})
+	case r.Method == http.MethodGet && p == "/user":
+		f.mu.Lock()
+		login, ok := f.users[bearer(r)]
+		f.mu.Unlock()
+		if !ok {
+			msg(w, 401, "Bad credentials")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"login": login})
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/user/memberships/orgs/"):
+		org := strings.TrimPrefix(p, "/user/memberships/orgs/")
+		f.mu.Lock()
+		login, ok := f.users[bearer(r)]
+		role := ""
+		for _, in := range f.inst {
+			if in.Org && in.Account == org && contains(in.Users, login) {
+				role = "member"
+				if contains(in.Admins, login) {
+					role = "admin"
+				}
+			}
+		}
+		f.mu.Unlock()
+		if !ok {
+			msg(w, 401, "Bad credentials")
+			return
+		}
+		if role == "" {
+			msg(w, 404, "Not Found")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"state": "active", "role": role, "organization": map[string]any{"login": org}})
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/user/installations/") && strings.HasSuffix(p, "/repositories"):
+		id, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(p, "/user/installations/"), "/repositories"), 10, 64)
+		f.mu.Lock()
+		login, ok := f.users[bearer(r)]
+		in := f.inst[id]
+		var out []map[string]any
+		if ok && in != nil && contains(in.Users, login) {
+			for i, repo := range in.Repositories {
+				a := in.access(login, repo)
+				if a == "" {
+					continue
+				}
+				out = append(out, map[string]any{"id": RepoID(i), "full_name": repo, "permissions": map[string]bool{"pull": true, "push": a == "push"}})
+			}
+		}
+		f.mu.Unlock()
+		if !ok {
+			msg(w, 401, "Bad credentials")
+			return
+		}
+		if in == nil || !contains(in.Users, login) {
+			msg(w, 404, "Not Found")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"total_count": len(out), "repositories": out})
 	case r.Method == http.MethodDelete && strings.HasPrefix(p, "/applications/") && strings.HasSuffix(p, "/token"):
 		var b struct {
 			AccessToken string `json:"access_token"`
@@ -306,7 +401,8 @@ func (f *Fake) mint(w http.ResponseWriter, r *http.Request, idStr string) {
 	}
 	id, _ := strconv.ParseInt(idStr, 10, 64)
 	var body struct {
-		Permissions map[string]string `json:"permissions"`
+		Permissions   map[string]string `json:"permissions"`
+		RepositoryIDs []int64           `json:"repository_ids"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
@@ -323,8 +419,24 @@ func (f *Fake) mint(w http.ResponseWriter, r *http.Request, idStr string) {
 			return
 		}
 	}
+	repos := append([]string(nil), in.Repositories...)
+	if len(body.RepositoryIDs) > 0 {
+		if len(body.RepositoryIDs) > 500 {
+			msg(w, 422, "Too many repository_ids.")
+			return
+		}
+		repos = nil
+		for _, rid := range body.RepositoryIDs {
+			i := int(rid - 1000)
+			if i < 0 || i >= len(in.Repositories) {
+				msg(w, 422, "There is at least one repository that does not exist or is not accessible to the parent installation.")
+				return
+			}
+			repos = append(repos, in.Repositories[i])
+		}
+	}
 	f.n++
-	m := &Mint{Installation: id, Token: fmt.Sprintf("ghs_fake%04d", f.n), Permissions: body.Permissions, Expires: f.now().Add(time.Hour).UTC().Truncate(time.Second)}
+	m := &Mint{Installation: id, Token: fmt.Sprintf("ghs_fake%04d", f.n), Permissions: body.Permissions, Expires: f.now().Add(time.Hour).UTC().Truncate(time.Second), Repositories: repos}
 	f.tokens[m.Token] = m
 	f.mints = append(f.mints, *m)
 	writeJSON(w, 201, map[string]any{"token": m.Token, "expires_at": m.Expires.Format(time.RFC3339), "permissions": m.Permissions, "repository_selection": "selected"})

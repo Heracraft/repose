@@ -246,6 +246,7 @@
 	const scopeInput: Record<string, string> = {
 		aws: 'role_arn',
 		azure: 'client_id',
+		gcp: 'service_account',
 		grafana: 'service_account_id'
 	};
 </script>
@@ -345,7 +346,14 @@
 				{/if}
 				<div>
 					<dt>Tools</dt>
-					<dd>{c.tools.length > 0 ? c.tools.join(', ') : 'Listed once a machine has used it'}</dd>
+					<dd data-testid="connector-tools">
+						{#if c.mcp_off}
+							Turn on MCP in {c.title} for tools. Agents reach its API at <code>$COOLIFY_URL</code>
+							until then.
+						{:else}
+							{c.tools.length > 0 ? c.tools.join(', ') : 'Listed once a machine has used it'}
+						{/if}
+					</dd>
 				</div>
 				<div>
 					<dt>Scopes</dt>
@@ -633,7 +641,9 @@
 			{#if editing}
 				<form class="details" onsubmit={saveDetails} data-testid="details-form">
 					{#each Object.keys(draft).concat(c.scopes
-							.filter((s) => !s.ready)
+							// GCP's scopes are always ready; its optional service
+							// account per scope can still be added
+							.filter((s) => !s.ready || c?.kind === 'gcp')
 							.map((s) => `${s.name}_${scopeInput[c?.kind ?? ''] ?? 'service_account_id'}`)
 							.filter((k) => !(k in draft))) as k (k)}
 						<label class="hk-field-label" for={`d-${k}`}>{k.replaceAll('_', ' ')}</label>

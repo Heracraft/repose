@@ -30,22 +30,26 @@
 		}
 	}
 
-	async function finish(installationId: string, code: string) {
+	// A new connection needs GitHub's code and the state this browser sent,
+	// so a link from someone else cannot connect their installation to
+	// this account. Without a code (a change made on GitHub), the api only
+	// refreshes an installation this account holds already.
+	async function finish(installationId: string, code: string | null) {
 		finishing = true;
 		const sent = page.url.searchParams.get('state');
 		const kept = storedState();
 		try {
 			sessionStorage.removeItem(STATE_KEY);
 		} catch {
-			// a private window keeps no state; the code still proves the install
+			// no storage: the check below refuses a new connection
 		}
-		if (sent && kept && sent !== kept) {
-			refusal = 'This install was started somewhere else. Install the app again from this page.';
+		if (code && (!kept || sent !== kept)) {
+			refusal = 'This install was not started from this page. Install the app again from here.';
 			finishing = false;
 			return;
 		}
 		try {
-			const c = await githubSetup({ installation_id: installationId, code });
+			const c = await githubSetup({ installation_id: installationId, code: code ?? undefined });
 			await goto(resolve('/settings/connectors/[name]', { name: c.name }), { replaceState: true });
 		} catch (err) {
 			refusal = errorText(err, 'Could not connect GitHub.');
@@ -66,9 +70,7 @@
 			return;
 		}
 		const inst = page.url.searchParams.get('installation_id');
-		const code = page.url.searchParams.get('code');
-		if (inst && code) await finish(inst, code);
-		else if (inst) refusal = 'GitHub did not send the sign-in back. Install the app again from this page.';
+		if (inst) await finish(inst, page.url.searchParams.get('code'));
 	}
 	onMount(load);
 
@@ -80,7 +82,9 @@
 		try {
 			sessionStorage.setItem(STATE_KEY, state);
 		} catch {
-			// no storage: the api's check of the code still holds
+			refusal = 'This browser keeps no session storage, which connecting GitHub needs.';
+			busy = false;
+			return;
 		}
 		try {
 			const { url } = await getGitHubInstallUrl(state);

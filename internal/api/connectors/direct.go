@@ -77,7 +77,14 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 			s.setPending(ctx, g, "github_unavailable")
 			return
 		}
-		tok, err := s.GitHub.Mint(ctx, g.Inputs["installation_id"], cn.GitHubPermissions[g.Scope], cn.MaxGitHubRepositories)
+		ids := repoIDsFor(s.githubRepos(ctx, g.ConnectorID), g.Scope)
+		if len(ids) == 0 {
+			// The owner who connected it may push to none of its
+			// repositories: an editor grant has nothing to reach.
+			s.setPending(ctx, g, "no_repositories")
+			return
+		}
+		tok, err := s.GitHub.Mint(ctx, g.Inputs["installation_id"], cn.GitHubPermissions[g.Scope], ids, cn.MaxGitHubRepositories)
 		if err != nil {
 			s.directFailed(ctx, g, err)
 			return
@@ -217,7 +224,10 @@ func (s *Service) deliverDirect(ctx context.Context, d *hostdv1.ConnectorDeliver
 	}
 	d.Grant = cn.GrantLive
 	d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.TokenFile, Value: []byte(val.Token)})
-	if r.Kind == cn.KindGitHub {
+	// Only an editor grant answers git: a viewer token cannot push, and a
+	// 403 from it would stop git before it asks the user's own gh login
+	// (critic cr-cn-more P1-1).
+	if r.Kind == cn.KindGitHub && g.Scope == "editor" {
 		var b strings.Builder
 		for _, repo := range val.Repositories {
 			b.WriteString(repo)
@@ -301,10 +311,17 @@ func (s *Service) checkDirect(ctx context.Context, id uuid.UUID, kind cn.Kind, i
 		if s.GitHub == nil {
 			return nil, refuse(http.StatusServiceUnavailable, "unavailable", "Repose's GitHub app is not set up yet. Try again later.")
 		}
-		tok, err := s.GitHub.Mint(ctx, inputs["installation_id"], cn.GitHubPermissions["viewer"], 1)
+		repos, _ := ctx.Value(setupReposKey{}).([]github.Repo)
+		if repos == nil {
+			repos = s.githubRepos(ctx, id)
+		}
+		tok, err := s.GitHub.Mint(ctx, inputs["installation_id"], cn.GitHubPermissions["viewer"], repoIDsFor(repos, "viewer"), 1)
 		if err != nil {
 			if github.Gone(err) {
 				return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "GitHub refused repose's app for that installation. Install it again, with every permission it asks for.", Detail: map[string]any{"reason": cpc.CodeUpstreamAuth}}
+			}
+			if errors.Is(err, github.ErrNoRepositories) {
+				return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "This connector reaches no repository. Change repositories on its page.", Detail: map[string]any{"reason": "no_repositories"}}
 			}
 			return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
 		}
@@ -484,4 +501,43 @@ func rpcResult(body io.Reader, ctype string, id int) (json.RawMessage, error) {
 		return r.Result, nil
 	}
 	return nil, errors.New("mcp: no answer")
+}
+
+// remintGrant replaces a live minting grant's child that the provider
+// refused while the parent still works: every handle of the grant is
+// revoked, the stored child dropped, a new one minted under the next
+// name, and the machine pushed (critic cr-cn-proxy P3-B).
+func (s *Service) remintGrant(ctx context.Context, grantID uuid.UUID) {
+	gs, err := s.liveGrants(ctx, "g.id = $1", grantID)
+	if err != nil || len(gs) == 0 {
+		return
+	}
+	g := gs[0]
+	def := cn.Lookup(g.Kind)
+	if def == nil || def.Method != cn.MethodMint {
+		return
+	}
+	s.revokeHandles(ctx, g.ConnectorID, g.Kind, g.Parent, "grant_id = $1", g.ID)
+	s.dropChildren(ctx, g.ID)
+	if def.Relayed {
+		if _, err := s.Pool.Exec(ctx, "update connector_grants set sealed_child = null, sealed_child_exp = null where id = $1", g.ID); err != nil {
+			return
+		}
+		_, _ = s.Pool.Exec(ctx, "update connector_seals set revoked_at = now() where grant_id = $1 and revoked_at is null", g.ID)
+		g.SealedChild, g.ChildExp = nil, nil
+	}
+	s.log().Info("connector child minted again after a refusal", "event", "connector_remint", "grant_id", g.ID.String(), "connector_id", g.ConnectorID.String(), "kind", string(g.Kind))
+	s.makeCredential(ctx, g)
+	s.push(ctx, g.ProjectID)
+}
+
+type checkResultKey struct{}
+
+// checkResult is what a connect check found beyond pass or fail: whether
+// the provider's MCP server answered (owner ruling 2026-11-30).
+type checkResult struct{ mcpOff bool }
+
+func withCheckResult(ctx context.Context) (context.Context, *checkResult) {
+	r := &checkResult{}
+	return context.WithValue(ctx, checkResultKey{}, r), r
 }
