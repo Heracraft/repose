@@ -134,10 +134,10 @@ func TestConnectorRoutesAndGrantQuestions(t *testing.T) {
 	if grantOf(set, "coolify") != cn.GrantLive {
 		t.Fatalf("after the grant: %v", set)
 	}
-	if err := a.h.Questions.Once(a.h.Ctx); err != nil {
-		t.Fatal(err)
-	}
+	// The close goes out two seconds after the grant, so the set is at
+	// the machine first; the worker's passes are driven by hand here.
 	a.h.WaitFor("the answer at the guest", func() bool {
+		_ = a.h.Questions.Once(a.h.Ctx)
 		aq := a.h.Fake.Answer(q1.String())
 		return aq != nil && aq.Status == "answered" && aq.Answer == "granted"
 	})
