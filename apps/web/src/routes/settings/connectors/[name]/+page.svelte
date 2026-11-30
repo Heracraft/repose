@@ -677,9 +677,6 @@
 						<p class="hk-field-error" role="alert" data-testid="tokens-left">
 							{tokensLeft.message}
 						</p>
-						<ul class="left">
-							{#each tokensLeft.tokens as t (t)}<li class="mono">{t}</li>{/each}
-						</ul>
 					{/if}
 					<div class="hk-confirm-actions">
 						{#if tokensLeft}
@@ -802,12 +799,6 @@
 		gap: 0.375rem;
 		max-width: 32rem;
 		margin-top: 0.75rem;
-	}
-	.left {
-		margin: 0.5rem 0 0.75rem;
-		padding-left: 1.25rem;
-		font-size: 0.8125rem;
-		overflow-wrap: anywhere;
 	}
 	.danger {
 		color: var(--hk-err, inherit);

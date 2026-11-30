@@ -478,7 +478,11 @@ func (f *Fake) deleteConnector(w http.ResponseWriter, r *http.Request) *apiError
 	f.endGrants(func(g *FakeGrant) bool { return g.ConnectorID == c.ID }, cn.EndDisconnected)
 	if left := f.cstate().tokensLive[c.ID]; len(left) > 0 && r.URL.Query().Get("anyway") != "1" {
 		d := cn.Lookup(cn.Kind(c.Kind))
-		return errf("connector_tokens_live", "Its grants have ended, but %d tokens it made at %s could not be revoked: %s. Replace its token and disconnect again, or disconnect anyway and delete those tokens in %s.", len(left), d.Title, strings.Join(left, ", "), d.Title).withDetail(map[string]any{"tokens": left})
+		word := "tokens"
+		if len(left) == 1 {
+			word = "token"
+		}
+		return errf("connector_tokens_live", "Its grants have ended, but %d %s it made at %s could not be revoked: %s. Replace its token and disconnect again, or disconnect anyway and delete those tokens in %s.", len(left), word, d.Title, strings.Join(left, ", "), d.Title).withDetail(map[string]any{"tokens": left})
 	}
 	list := f.cstate().byUser[u.ID]
 	for i, x := range list {
