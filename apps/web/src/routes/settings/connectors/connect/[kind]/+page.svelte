@@ -10,10 +10,10 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { createConnector, listConnectorKinds, listConnectors } from '$lib/api/client';
-	import { errorText } from '$lib/api/errors';
+	import { ApiError, errorText } from '$lib/api/errors';
 	import { title } from '$lib/title';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
-	import type { ConnectorKind } from '$lib/api/types';
+	import type { Connector, ConnectorKind } from '$lib/api/types';
 
 	let kind = $state<ConnectorKind | undefined>(undefined);
 	let loadError = $state<string | undefined>(undefined);
@@ -22,6 +22,22 @@
 	let inputs = $state<Record<string, string>>({});
 	let saving = $state(false);
 	let refusal = $state<string | undefined>(undefined);
+	/** Connectors are off for the account (customer review rv-web P3-2). */
+	let gated = $state(false);
+	let existing = $state<Connector[]>([]);
+	/** Another connector of this kind at the same address (rv-web P3-9). */
+	let sameAddress = $derived(
+		existing.find(
+			(c) =>
+				c.kind === kind?.kind &&
+				!!inputs.url &&
+				c.inputs.url === inputs.url.trim().replace(/\/$/, '')
+		)
+	);
+	/** Per-scope inputs of a kind with a token: fill one or more. */
+	let scopeInputs = $derived(
+		(kind?.inputs ?? []).filter((x) => x.scope && kind?.method !== 'federate')
+	);
 
 	async function load() {
 		try {
@@ -31,12 +47,17 @@
 				loadError = 'Repose cannot connect that provider.';
 				return;
 			}
+			existing = list;
 			const taken = new Set(list.map((c) => c.name));
 			let n = kind.kind;
 			for (let i = 2; taken.has(n); i++) n = `${kind.kind}-${i}`;
 			name = n;
 			for (const i of kind.inputs) inputs[i.name] = i.default ?? '';
 		} catch (err) {
+			if (err instanceof ApiError && err.code === 'connectors_not_enabled') {
+				gated = true;
+				return;
+			}
 			loadError = loadErrorText(err, 'Could not load the form.');
 		}
 	}
@@ -66,8 +87,15 @@
 
 <svelte:head><title>{title(`Connect ${kind?.title ?? ''} · Settings`)}</title></svelte:head>
 
+{#if gated}
+	<section class="hk-section">
+		<div class="hk-empty-row" data-testid="connectors-gated">
+			<h3 class="hk-empty-title">Connectors are not on for this account yet.</h3>
+		</div>
+	</section>
+{/if}
 <LoadState
-	status={kind ? 'ready' : loadError ? 'failed' : 'loading'}
+	status={kind || gated ? 'ready' : loadError ? 'failed' : 'loading'}
 	error={loadError}
 	onretry={load}
 >
@@ -97,7 +125,7 @@
 				{#each kind.inputs.filter((x) => kind?.method !== 'federate' || !x.scope) as i (i.name)}
 					<div class="field">
 						<label for={`cn-${i.name}`} class="hk-field-label"
-							>{i.label}{i.required ? '' : ' (optional)'}</label
+							>{i.label}{i.required || i.scope ? '' : ' (optional)'}</label
 						>
 						<input
 							id={`cn-${i.name}`}
@@ -113,8 +141,20 @@
 							autocomplete="off"
 							spellcheck="false"
 						/>
+						{#if i.name === 'url' && sameAddress}
+							<p class="hint" data-testid="same-address">
+								{sameAddress.name} already connects this address. A second connector of it is for a second
+								token.
+							</p>
+						{/if}
 					</div>
 				{/each}
+				{#if scopeInputs.length > 1}
+					<p class="hint" data-testid="scope-hint">
+						Fill in at least one of {scopeInputs.map((x) => x.label.toLowerCase()).join(' and ')}: a
+						scope without one cannot be granted.
+					</p>
+				{/if}
 				{#if kind.kind === 'azure' || kind.kind === 'gcp'}
 					<p class="hint" data-testid="connect-next">
 						{#if kind.kind === 'azure'}
@@ -162,6 +202,9 @@
 		color: var(--hk-text-2);
 		max-width: 40rem;
 	}
+	.steps li {
+		overflow-wrap: anywhere;
+	}
 	.steps li + li {
 		margin-top: 0.375rem;
 	}
@@ -178,6 +221,7 @@
 		font-family: var(--hk-font-mono);
 	}
 	.hint {
+		overflow-wrap: anywhere;
 		margin: 0;
 		font-size: 0.8125rem;
 		color: var(--hk-text-3);

@@ -324,7 +324,7 @@ func TestStopEndsGrantsAndStandingGrantAtStart(t *testing.T) {
 		t.Fatalf("grants %+v", gs)
 	}
 	t.Logf("after stop: grant %s ended %s; revoked sids %v", gs[0].ID, gs[0].EndReason, st.RevokedSID)
-	if _, err := e.svc.SetStanding(e.ctx, e.user, "coolify", []connectors.Standing{{ProjectID: e.proj, Scope: "token", MaxDurationS: 8 * 3600}}); err != nil {
+	if _, err := e.svc.SetStanding(e.ctx, e.user, "coolify", []connectors.Standing{{ProjectID: e.proj, Scope: "full", MaxDurationS: 8 * 3600}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.svc.OnStart(e.ctx, e.proj); err != nil {

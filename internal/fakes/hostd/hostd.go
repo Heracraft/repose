@@ -120,14 +120,14 @@ type Options struct {
 	// fake then answers RestartHost invalid_argument, as hostd does there.
 	// NotParked are the guest ids its restart cannot park: the answer
 	// names them, and without force it does not restart.
-	Restart   bool
+	Restart bool
 	// NoConnectors leaves `connectors` and `connector_forward` out of
 	// Hello's features, as a hostd before I-1860 does, and answers
 	// UpdateConnectors invalid_argument as it would. NoForward leaves out
 	// only `connector_forward`, as hostd on a Mac does (I-1844).
 	NoConnectors bool
 	NoForward    bool
-	NotParked []string
+	NotParked    []string
 	// NotParkedReason is the park's reason for each of NotParked;
 	// "" is "started with nobody logged in".
 	NotParkedReason string

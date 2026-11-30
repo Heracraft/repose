@@ -15,8 +15,8 @@ func init() {
 		HasParent: true,
 		Inputs: []Input{
 			{Name: "url", Label: "Grafana address", Required: true, Kind: "url"},
-			{Name: "viewer_service_account_id", Label: "Viewer service account id", Kind: "id", Scope: "viewer"},
-			{Name: "editor_service_account_id", Label: "Editor service account id", Kind: "id", Scope: "editor"},
+			{Name: "viewer_service_account_id", Label: "Viewer service account id", Kind: "id", Scope: "viewer", Clean: digits("The viewer service account id")},
+			{Name: "editor_service_account_id", Label: "Editor service account id", Kind: "id", Scope: "editor", Clean: digits("The editor service account id")},
 		},
 		Scopes: []Scope{
 			{Name: "viewer", Description: "Read dashboards, alerts and data sources"},

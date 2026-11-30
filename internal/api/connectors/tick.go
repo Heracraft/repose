@@ -18,6 +18,11 @@ import (
 // only what is due; a push carries the stored children as they are.
 func (s *Service) Tick(ctx context.Context) error {
 	now := s.now()
+	// Standing grants of running machines are renewed before they end,
+	// first, so the expiry below never leaves a gap (rv-cli P1-1).
+	if err := s.renewStanding(ctx); err != nil {
+		return err
+	}
 	if err := s.endGrants(ctx, cn.EndExpired, "g.expires_at <= $1", now); err != nil {
 		return err
 	}
@@ -189,4 +194,32 @@ func (s *Service) mintInFlight(ctx context.Context, connectorID uuid.UUID, name 
 	err = s.Pool.QueryRow(ctx, `select exists (select 1 from connector_grants where id = $1 and connector_id = $2 and ended_at is null
 		and mint_count = $3 and minted_at > now() - $4::interval)`, gid, connectorID, n, fmt.Sprintf("%d seconds", int(mintFresh.Seconds()))).Scan(&fresh)
 	return err == nil && fresh
+}
+
+// renewStanding keeps every standing grant live on a running machine: one
+// within standingRenewBefore of its end, or gone, is issued again. A
+// resting machine counts as running: its memory is there and its next
+// wake should find the grant.
+func (s *Service) renewStanding(ctx context.Context) error {
+	rows, err := s.Pool.Query(ctx, `select distinct p.id, p.user_id, p.guest_id from connector_standing st join projects p on p.id = st.project_id
+		join users u on u.id = p.user_id
+		where p.state = 'running' and p.guest_id is not null and p.destroyed_at is null and (u.connectors_enabled or not $1)`, s.Gate)
+	if err != nil {
+		return err
+	}
+	type proj struct{ id, user, guest uuid.UUID }
+	var ps []proj
+	for rows.Next() {
+		var p proj
+		if rows.Scan(&p.id, &p.user, &p.guest) == nil {
+			ps = append(ps, p)
+		}
+	}
+	rows.Close()
+	for _, p := range ps {
+		if err := s.issueStanding(ctx, p.user, p.id, p.guest, standingRenewBefore); err != nil {
+			return err
+		}
+	}
+	return nil
 }

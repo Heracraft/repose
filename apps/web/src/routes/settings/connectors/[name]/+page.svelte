@@ -15,6 +15,7 @@
 		getConnector,
 		getConnectorSetup,
 		listConnectorGrants,
+		listConnectorKinds,
 		patchConnector,
 		putConnectorProjects,
 		putConnectorStanding,
@@ -27,7 +28,8 @@
 	import { projectsStore } from '$lib/projects.svelte';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import CodeBlock from '$lib/hk/CodeBlock.svelte';
-	import type { Connector, ConnectorGrant, ConnectorSetup } from '$lib/api/types';
+	import { stateWord } from '$lib/connectorState';
+	import type { Connector, ConnectorGrant, ConnectorKind, ConnectorSetup } from '$lib/api/types';
 
 	let c = $state<Connector | undefined>(undefined);
 	let grants = $state<ConnectorGrant[]>([]);
@@ -57,10 +59,17 @@
 	let standingError = $state<string | undefined>(undefined);
 
 	const name = $derived(page.params.name ?? '');
+	/** The kind's input labels, so a key is shown by its name, not its key. */
+	let kind = $state<ConnectorKind | undefined>(undefined);
+	const labelOf = (k: string) =>
+		kind?.inputs.find((i) => i.name === k)?.label ?? k.replaceAll('_', ' ');
+	/** The connector is gone (a link to a disconnected one) or connectors are off. */
+	let gone = $state<string | undefined>(undefined);
 
 	async function load() {
 		try {
 			c = await getConnector(name);
+			kind = (await listConnectorKinds()).kinds.find((k) => k.kind === c?.kind);
 			grants = await listConnectorGrants(name);
 			if (c.method === 'federate') setup = await getConnectorSetup(name);
 			narrow = c.projects.length > 0;
@@ -68,6 +77,16 @@
 			standingScope = c.scopes.find((s) => s.ready)?.name ?? '';
 			loadError = undefined;
 		} catch (err) {
+			if (
+				err instanceof ApiError &&
+				(err.code === 'not_found' || err.code === 'connectors_not_enabled')
+			) {
+				gone =
+					err.code === 'not_found'
+						? `You have no connector named ${name}.`
+						: 'Connectors are not on for this account yet.';
+				return;
+			}
 			loadError = loadErrorText(err, 'Could not load the connector.');
 		}
 	}
@@ -148,9 +167,32 @@
 		}
 	}
 
-	async function saveProjects() {
+	/** What narrowing ends, shown before it is saved (customer review rv-web P2-1). */
+	let narrowing = $state<{ grants: string[]; standing: string[] } | undefined>(undefined);
+
+	function saveProjects() {
 		if (!c) return;
 		projectsError = undefined;
+		if (narrow && chosen.length === 0) {
+			projectsError =
+				"Tick at least one project, or untick 'Only some projects may use it' to let every project use it.";
+			return;
+		}
+		const keep = (id: string) => !narrow || chosen.includes(id);
+		const ending = live.filter((g) => !keep(g.project_id)).map((g) => projectName(g.project_id));
+		const pausing = c.standing
+			.filter((s) => !s.paused && !keep(s.project_id))
+			.map((s) => projectName(s.project_id));
+		if (ending.length > 0 || pausing.length > 0) {
+			narrowing = { grants: ending, standing: pausing };
+			return;
+		}
+		void commitProjects();
+	}
+
+	async function commitProjects() {
+		if (!c) return;
+		narrowing = undefined;
 		try {
 			c = await putConnectorProjects(c.name, narrow ? chosen : []);
 			grants = await listConnectorGrants(c.name);
@@ -253,7 +295,19 @@
 
 <svelte:head><title>{title(`${name} · Connectors · Settings`)}</title></svelte:head>
 
-<LoadState status={c ? 'ready' : loadError ? 'failed' : 'loading'} error={loadError} onretry={load}>
+{#if gone}
+	<section class="hk-section" data-testid="connector-gone">
+		<div class="hk-empty-row">
+			<h3 class="hk-empty-title">{gone}</h3>
+			<a class="hk-link" href={resolve('/settings/connectors')}>All connectors</a>
+		</div>
+	</section>
+{/if}
+<LoadState
+	status={c ? 'ready' : loadError ? 'failed' : gone ? 'ready' : 'loading'}
+	error={loadError}
+	onretry={load}
+>
 	{#if c}
 		<section class="hk-section" aria-labelledby="cn-h">
 			<div class="hk-section-head">
@@ -324,8 +378,9 @@
 						<span
 							class="hk-badge"
 							class:hk-badge--ok={c.status === 'ok'}
-							class:hk-badge--err={c.status === 'broken'}
-							>{c.status === 'ok' ? 'Working' : c.status === 'broken' ? 'Broken' : 'Expiring'}</span
+							class:hk-badge--err={c.status === 'broken' && c.status_reason !== 'setup'}
+							class:hk-badge--info={c.status_reason === 'setup'}
+							>{stateWord(c.status, c.status_reason, c.method)}</span
 						>
 						{#if c.checked_at}<span class="muted">checked {dateTime(c.checked_at)}</span>{/if}
 						{#if c.status !== 'broken'}
@@ -340,7 +395,7 @@
 				</div>
 				{#each Object.entries(c.inputs) as [k, v] (k)}
 					<div>
-						<dt>{k.replaceAll('_', ' ')}</dt>
+						<dt>{labelOf(k)}</dt>
 						<dd class="mono">{v}</dd>
 					</div>
 				{/each}
@@ -361,6 +416,18 @@
 						{/if}
 					</dd>
 				</div>
+				{#if c.repositories && c.repositories.length > 0}
+					<div>
+						<dt>Repositories</dt>
+						<dd data-testid="connector-repos">
+							{#each c.repositories as rp (rp.name)}
+								<span class="scope"
+									><span class="mono">{rp.name}</span>{rp.push ? '' : ' (read only)'}</span
+								>
+							{/each}
+						</dd>
+					</div>
+				{/if}
 				<div>
 					<dt>Scopes</dt>
 					<dd>
@@ -424,6 +491,15 @@
 						<a class="hk-link" href={setup.console_url} target="_blank" rel="noopener noreferrer"
 							>CloudFormation console</a
 						>. Then paste the role ARNs it prints under Manage, Change details, and check again.
+					</p>
+					<p class="dl">
+						<a
+							class="hk-btn-secondary hk-btn-sm"
+							data-testid="template-download"
+							download={`repose-${c.name}.yaml`}
+							href={`data:application/x-yaml;charset=utf-8,${encodeURIComponent(setup.template)}`}
+							>Download the template</a
+						>
 					</p>
 					<CodeBlock
 						code={setup.template}
@@ -537,21 +613,50 @@
 				</ul>
 			{/if}
 			{#if projectsError}<p class="hk-field-error" role="alert">{projectsError}</p>{/if}
-			<div class="row-actions">
-				<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={saveProjects}
-					>Save projects</button
-				>
-			</div>
+			{#if narrowing}
+				<div class="hk-confirm" data-testid="confirm-narrow">
+					<p>
+						{#if narrowing.grants.length > 0}Live grants end now on {narrowing.grants.join(
+								', '
+							)}.{/if}
+						{#if narrowing.standing.length > 0}Standing grants pause for {narrowing.standing.join(
+								', '
+							)} until you tick the project back.{/if}
+					</p>
+					<div class="hk-confirm-actions">
+						<button type="button" class="hk-btn-danger hk-btn-sm" onclick={() => commitProjects()}
+							>Save projects</button
+						>
+						<button
+							type="button"
+							class="hk-btn-ghost hk-btn-sm"
+							onclick={() => (narrowing = undefined)}>Keep them</button
+						>
+					</div>
+				</div>
+			{:else}
+				<div class="row-actions">
+					<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={saveProjects}
+						>Save projects</button
+					>
+				</div>
+			{/if}
 
 			<h3 class="hk-h4 sub-h">Standing grants</h3>
-			<p class="lede">Given at every start of the project, without asking.</p>
+			<p class="lede">
+				Live while the project's machine runs, without asking: given at every start and renewed
+				before it ends.
+			</p>
 			{#if c.standing.length > 0}
 				<ul class="history" data-testid="standing">
 					{#each c.standing as s (s.project_id)}
 						<li>
 							<span>{projectName(s.project_id)}</span>
 							<span class="mono">{s.scope}</span>
-							<span class="muted">for {hours(s.max_duration_s)}</span>
+							<span class="muted">renewed every {hours(s.max_duration_s)}</span>
+							{#if s.paused}<span class="muted" data-testid="standing-paused"
+									>paused: the project is off the list above</span
+								>{/if}
 							<button
 								type="button"
 								class="hk-btn-ghost hk-btn-sm"
@@ -590,15 +695,21 @@
 			<div class="hk-section-head">
 				<h2 id="manage-h" class="hk-h2-app">Manage</h2>
 			</div>
-			<label class="hk-check">
-				<input
-					type="checkbox"
-					checked={c.env_default}
-					onchange={(e) => setEnvDefault(e.currentTarget.checked)}
-					data-testid="env-default"
-				/>
-				<span>Default {c.title} connector for command-line tools</span>
-			</label>
+			{#if c.has_env}
+				<label class="hk-check">
+					<input
+						type="checkbox"
+						checked={c.env_default}
+						onchange={(e) => setEnvDefault(e.currentTarget.checked)}
+						data-testid="env-default"
+					/>
+					<span>Default {c.title} connector for command-line tools</span>
+				</label>
+				<p class="hint">
+					Its settings go in every shell on the machine. Unticked, another {c.title} connector of yours
+					takes over, if there is one.
+				</p>
+			{/if}
 			<div class="row-actions">
 				<button
 					type="button"
@@ -652,7 +763,7 @@
 							.filter((s) => !s.ready || c?.kind === 'gcp')
 							.map((s) => `${s.name}_${scopeInput[c?.kind ?? ''] ?? 'service_account_id'}`)
 							.filter((k) => !(k in draft))) as k (k)}
-						<label class="hk-field-label" for={`d-${k}`}>{k.replaceAll('_', ' ')}</label>
+						<label class="hk-field-label" for={`d-${k}`}>{labelOf(k)}</label>
 						<input
 							id={`d-${k}`}
 							class="hk-input mono"
@@ -815,6 +926,14 @@
 		gap: 0.375rem;
 		max-width: 32rem;
 		margin-top: 0.75rem;
+	}
+	.hint {
+		margin: 0.25rem 0 0;
+		font-size: 0.8125rem;
+		color: var(--hk-text-3);
+	}
+	.dl {
+		margin: 0 0 0.75rem;
 	}
 	.danger {
 		color: var(--hk-err, inherit);

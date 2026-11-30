@@ -10,6 +10,7 @@
 	import { title } from '$lib/title';
 	import { dateTime } from '$lib/format';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
+	import { stateWord } from '$lib/connectorState';
 	import type { Connector, ConnectorKind } from '$lib/api/types';
 
 	let connectors = $state<Connector[] | undefined>(undefined);
@@ -34,15 +35,7 @@
 	}
 	onMount(load);
 
-	function statusText(c: Connector): string {
-		if (c.status === 'broken') {
-			if (c.status_reason === 'setup') return 'Not set up yet';
-			if (c.method === 'federate') return 'Roles refused';
-			return c.status_reason === 'check_failed' ? 'Check failed' : 'Token stopped working';
-		}
-		if (c.status === 'expiring') return 'Token expiring';
-		return 'Working';
-	}
+	const statusText = (c: Connector) => stateWord(c.status, c.status_reason, c.method);
 </script>
 
 <svelte:head><title>{title('Connectors · Settings')}</title></svelte:head>

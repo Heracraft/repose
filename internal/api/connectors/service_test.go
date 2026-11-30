@@ -29,19 +29,19 @@ import (
 func TestMain(m *testing.M) { os.Exit(testdb.Run(m)) }
 
 type env struct {
-	t      *testing.T
-	ctx    context.Context
-	pool   *db.Pool
-	proxy  *connproxy.Fake
-	svc    *connectors.Service
-	logs   *bytes.Buffer
-	user   uuid.UUID
-	proj   uuid.UUID
-	guest  uuid.UUID
-	host   uuid.UUID
-	clock  time.Time
-	mu     sync.Mutex
-	pushes map[uuid.UUID]int
+	t       *testing.T
+	ctx     context.Context
+	pool    *db.Pool
+	proxy   *connproxy.Fake
+	svc     *connectors.Service
+	logs    *bytes.Buffer
+	user    uuid.UUID
+	proj    uuid.UUID
+	guest   uuid.UUID
+	host    uuid.UUID
+	clock   time.Time
+	mu      sync.Mutex
+	pushes  map[uuid.UUID]int
 	issuer  *httptest.Server
 	sts     *sts.Fake
 	svcLogs *syncBuf

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	cn "github.com/heracraft/repose/internal/connectors"
 	"io"
 	"math"
 	"net"
@@ -955,6 +956,8 @@ func (f *Fake) SetStopSnapshotFailure(projectID, message string) {
 // endStop stops p for op o, applying a stop outcome set for it. Under
 // f.mu.
 func (f *Fake) endStop(p *project, o *op, snapshot bool) {
+	// Grants end at a stop, as the api ends them (I-1852).
+	f.endGrants(func(g *FakeGrant) bool { return g.ProjectID == p.ID }, cn.EndStopped)
 	out, ok := f.stopOutcome[p.ID]
 	delete(f.stopOutcome, p.ID)
 	switch {

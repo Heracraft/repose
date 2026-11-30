@@ -77,6 +77,9 @@ type IssueInput struct {
 	Via         string // cn.Via*
 	QuestionID  *uuid.UUID
 	Actor       string // audit actor
+	// Replaces: the grant it ends is replaced (a standing grant renewed),
+	// not revoked.
+	Replaces bool
 }
 
 // GrantView is a grant as the api answers it.
@@ -213,8 +216,12 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 		if _, err := tx.Exec(ctx, "select 1 from connectors where id = $1 for update", r.ID); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, `update connector_grants set ended_at = now(), end_reason = 'revoked', sealed_child = null, sealed_child_exp = null, pending_reason = null, next_try_at = null
-			where connector_id = $1 and guest_id = $2 and ended_at is null returning id`, r.ID, guestID)
+		endReason := cn.EndRevoked
+		if in.Replaces {
+			endReason = cn.EndReplaced
+		}
+		rows, err := tx.Query(ctx, `update connector_grants set ended_at = now(), end_reason = $3, sealed_child = null, sealed_child_exp = null, pending_reason = null, next_try_at = null
+			where connector_id = $1 and guest_id = $2 and ended_at is null returning id`, r.ID, guestID, endReason)
 		if err != nil {
 			return err
 		}
@@ -231,7 +238,7 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 			if _, err := tx.Exec(ctx, "update connector_seals set revoked_at = now() where grant_id = $1 and revoked_at is null", gid); err != nil {
 				return err
 			}
-			if _, err := store.Audit(ctx, tx, "system", "connector_grant_end", gid.String(), map[string]any{"connector_id": r.ID.String(), "project_id": in.ProjectID.String(), "reason": cn.EndRevoked}); err != nil {
+			if _, err := store.Audit(ctx, tx, "system", "connector_grant_end", gid.String(), map[string]any{"connector_id": r.ID.String(), "project_id": in.ProjectID.String(), "reason": endReason}); err != nil {
 				return err
 			}
 		}
@@ -540,9 +547,25 @@ func (s *Service) OnStart(ctx context.Context, projectID uuid.UUID) error {
 	if on, err := s.Enabled(ctx, userID); err != nil || !on {
 		return err
 	}
+	return s.issueStanding(ctx, userID, projectID, *gid, 0)
+}
+
+// standingRenewBefore is how long before a standing grant ends the tick
+// issues the next one, so a machine that runs for days keeps it (customer
+// review rv-cli P1-1).
+const standingRenewBefore = 15 * time.Minute
+
+// issueStanding issues each standing grant of the project whose machine
+// (guest gid) has no live grant of that connector lasting past now +
+// renewBefore. A standing grant of a project the connector's list leaves
+// out is paused and issues nothing.
+func (s *Service) issueStanding(ctx context.Context, userID, projectID, gid uuid.UUID, renewBefore time.Duration) error {
 	rows, err := s.Pool.Query(ctx, `select st.connector_id, st.scope, st.max_duration_s from connector_standing st join connectors c on c.id = st.connector_id
 		where st.project_id = $1 and c.status <> 'broken'
-		and not exists (select 1 from connector_grants g where g.connector_id = st.connector_id and g.guest_id = $2 and g.ended_at is null)`, projectID, *gid)
+		and (not exists (select 1 from connector_projects cp where cp.connector_id = c.id)
+		     or exists (select 1 from connector_projects cp where cp.connector_id = c.id and cp.project_id = $1))
+		and not exists (select 1 from connector_grants g where g.connector_id = st.connector_id and g.guest_id = $2 and g.ended_at is null and g.expires_at > $3)`,
+		projectID, gid, s.now().Add(renewBefore))
 	if err != nil {
 		return err
 	}
@@ -560,7 +583,7 @@ func (s *Service) OnStart(ctx context.Context, projectID uuid.UUID) error {
 	}
 	rows.Close()
 	for _, x := range sts {
-		if _, err := s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: x.id, ProjectID: projectID, Scope: x.scope, DurationS: x.dur, Via: cn.ViaStanding, Actor: "system"}); err != nil {
+		if _, err := s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: x.id, ProjectID: projectID, Scope: x.scope, DurationS: x.dur, Via: cn.ViaStanding, Actor: "system", Replaces: renewBefore > 0}); err != nil {
 			s.log().Warn("standing grant not issued", "event", "connector_grant_issue", "connector_id", x.id.String(), "project_id", projectID.String(), "err", err.Error())
 		}
 	}
@@ -620,7 +643,9 @@ func brokenRefusal(def *cn.Definition, r *row) string {
 	case r.StatusReason != nil && *r.StatusReason == ReasonSetup:
 		return "The " + r.Name + " connector is not set up yet. Finish its setup in " + def.Title + " first."
 	case def.Method == cn.MethodFederate:
-		return def.Title + " refused the " + r.Name + " connector's roles. Check them first."
+		return def.Title + " refused the " + r.Name + " connector's roles. Check them, then check again at " + cn.SettingsURL + "/" + r.Name + "."
+	case !def.HasParent:
+		return "The " + r.Name + " connector stopped working. Connect it again at " + cn.SettingsURL + "."
 	}
-	return "The " + r.Name + " connector's token stopped working. Replace it first."
+	return "The " + r.Name + " connector's token stopped working. Replace it at " + cn.SettingsURL + "/" + r.Name + "."
 }

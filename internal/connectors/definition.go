@@ -181,7 +181,16 @@ func (e *ErrInput) Error() string { return e.Message }
 // and unknown keys dropped. A url input must pass CheckURL. Every scope
 // with a scope input must have it, unless allowPartial is set (the
 // dashboard may connect AWS with only the viewer role).
+//
+// A problem names the input by its key as well as its label, since the CLI
+// takes keys (--input region=...), and a key the kind does not take is
+// refused, naming the ones it does (customer review rv-cli P2-4).
 func (d *Definition) Normalize(in map[string]string) (map[string]string, error) {
+	for k := range in {
+		if !d.HasInput(k) {
+			return nil, &ErrInput{Input: k, Message: d.Title + " connectors take no " + k + ". They take: " + strings.Join(d.InputNames(), ", ") + "."}
+		}
+	}
 	out := map[string]string{}
 	for _, inp := range d.Inputs {
 		v := strings.TrimSpace(in[inp.Name])
@@ -190,7 +199,7 @@ func (d *Definition) Normalize(in map[string]string) (map[string]string, error) 
 		}
 		if v == "" {
 			if inp.Required {
-				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " is required."}
+				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " (" + inp.Name + ") is required."}
 			}
 			continue
 		}
@@ -198,26 +207,26 @@ func (d *Definition) Normalize(in map[string]string) (map[string]string, error) 
 		case "url":
 			u, err := CheckURL(v)
 			if err != nil {
-				return nil, &ErrInput{Input: inp.Name, Message: err.Error()}
+				return nil, &ErrInput{Input: inp.Name, Message: withKey(err.Error(), inp.Name)}
 			}
 			v = u
 		case "arn":
 			if !strings.HasPrefix(v, "arn:aws") || strings.Count(v, ":") < 5 || !strings.Contains(v, ":role/") {
-				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " must be a role ARN, like arn:aws:iam::123456789012:role/repose-viewer."}
+				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " (" + inp.Name + ") must be a role ARN, like arn:aws:iam::123456789012:role/repose-viewer."}
 			}
 		case "id":
 			if len(v) > 128 || strings.ContainsAny(v, " \t\r\n/?#") {
-				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " is not a valid id."}
+				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " (" + inp.Name + ") is not a valid id."}
 			}
 		default:
 			if len(v) > 256 || strings.ContainsAny(v, "\r\n") {
-				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " is too long."}
+				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " (" + inp.Name + ") is too long."}
 			}
 		}
 		if inp.Clean != nil {
 			c, err := inp.Clean(v)
 			if err != nil {
-				return nil, &ErrInput{Input: inp.Name, Message: err.Error()}
+				return nil, &ErrInput{Input: inp.Name, Message: withKey(err.Error(), inp.Name)}
 			}
 			v = c
 		}
@@ -233,9 +242,43 @@ func (d *Definition) Normalize(in map[string]string) (map[string]string, error) 
 	// A federated connector may be saved before any role exists: its
 	// roles trust its id, which it has only once it is saved.
 	if !usable && d.Method != MethodFederate {
-		return nil, &ErrInput{Message: "Fill in at least one scope."}
+		var need []string
+		for _, inp := range d.Inputs {
+			if inp.Scope != "" {
+				need = append(need, inp.Name)
+			}
+		}
+		return nil, &ErrInput{Message: "Fill in at least one of " + strings.Join(need, ", ") + "."}
 	}
 	return out, nil
+}
+
+// HasInput reports whether d takes the input key.
+func (d *Definition) HasInput(key string) bool {
+	for _, inp := range d.Inputs {
+		if inp.Name == key {
+			return true
+		}
+	}
+	return false
+}
+
+// InputNames are d's input keys, in order.
+func (d *Definition) InputNames() []string {
+	out := make([]string, len(d.Inputs))
+	for i, inp := range d.Inputs {
+		out[i] = inp.Name
+	}
+	return out
+}
+
+// withKey adds the input's key to a problem's sentence, before its full
+// stop: "The address must start with https:// (url)."
+func withKey(msg, key string) string {
+	if strings.Contains(msg, "("+key+")") {
+		return msg
+	}
+	return strings.TrimSuffix(msg, ".") + " (" + key + ")."
 }
 
 // ScopeUsable reports whether scope s has what it needs in inputs: its

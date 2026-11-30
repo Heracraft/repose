@@ -53,9 +53,9 @@ const (
 // A grant question's two options (DECISIONS I-1852) and the answer text
 // the guest gets for a grant.
 const (
-	GrantYes     = "Grant"
-	GrantNo      = "Deny"
-	GrantAnswer  = "granted"
+	GrantYes    = "Grant"
+	GrantNo     = "Deny"
+	GrantAnswer = "granted"
 	// grantDenied is the answer text a Deny stores on its cancelled row:
 	// the cool-off counts these and nothing else (a Dismiss, a machine
 	// stop, a failed grant are not a deny).
