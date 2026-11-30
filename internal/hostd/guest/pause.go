@@ -275,7 +275,7 @@ func (m *Manager) pause(ctx context.Context, commandID string, c *hostdv1.PauseG
 	// guest-side sample; the other order costs a guest nothing would
 	// ever wake and a `repose start` that cold-boots it (I-824).
 	at := m.d.Now()
-	mark := &state.Resting{Since: at, Reason: pauseReason(reason), NextTimer: next}
+	mark := &state.Resting{Since: at, Reason: pauseReason(reason), NextTimer: next, StayPaused: c.StayPaused}
 	if err := m.setResting(g, mark, reason); err != nil {
 		m.countPause(reason, "failed")
 		m.log(g).Error("resting mark not written; guest keeps running", "event", "guest_resting", "err", err.Error())
@@ -472,6 +472,17 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 			m.loseRest(ctx, g)
 			m.Warn("guest_wake_failed", "guest "+id+": its saved memory could not be read back")
 			return nil, errf(CodeGuestUnresponsive, "%s", ReasonRestSaveLost)
+		}
+		if fromSave {
+			// The thaw failed and the save is kept for the next wake
+			// (restfreeze.go): said as the thaw it was, not a resume.
+			m.countWakeFailed("thaw")
+			m.Warn("guest_wake_failed", "guest "+id+": the frozen machine did not thaw")
+			m.log(g).Error("wake failed", "event", "guest_resting", "phase", "thaw", "err", err.Error())
+			if errors.Is(err, errNoKey) {
+				return nil, errf(CodeGuestUnresponsive, "%v", errNoKey)
+			}
+			return nil, errf(CodeGuestUnresponsive, "thaw: %v", err)
 		}
 		m.countWakeFailed("resume")
 		m.Warn("guest_wake_failed", "guest "+id+": the hypervisor did not resume")

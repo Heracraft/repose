@@ -169,6 +169,12 @@ func (j *Job) sweepNix(ctx context.Context) ([]uuid.UUID, string, error) {
 		if err != nil {
 			continue
 		}
+		if p.RestingSince != nil {
+			// A resting machine is not woken for a base bump (DECISIONS
+			// I-1818): a frozen one would thaw for it, every one of them
+			// at once. It gets the base at the first sweep after it wakes.
+			continue
+		}
 		cur, err := store.GetRevision(ctx, j.pool, *p.ConfigRevisionID)
 		if err != nil {
 			continue

@@ -304,7 +304,7 @@ copy-paste version):
 | Restore a snapshot | `repose-admin projects restore <id> --snapshot <sid> [--to host-NN]` |
 | Revoke all certs for a user | `repose-admin certs revoke --user <handle>` |
 | Rotate a host's mTLS cert | `repose-admin hosts rotate-cert host-NN` (the old certificate works until the new one connects; refused for a `lost` or `retired` host, I-432) |
-| Rotate the Key Vault wrapping key | `az keyvault key rotate` then `repose-admin secrets rewrap` |
+| Rotate the Key Vault wrapping key | `az keyvault key rotate` then `repose-admin secrets rewrap`. Never disable or delete an old version of the park's key (`repose-frz-*`) while any host has a `frz-rst-` volume (`lvs vg-guests \| grep frz-rst-`): each frozen machine's save is wrapped by the version current when it froze, and a version Key Vault refuses stops that machine at its next wake with `its saved memory could not be read back` (I-1818) |
 | Know when the name-only secret read path can go (I-433 step 3) | `secrets_name_only_none` in the api log of a release with I-474 (both apps, after a deploy); until it appears, `secrets_reseal` and `secrets_reseal_fail` show each pass; `secrets_reseal_incomplete` names how many rows Key Vault would not unwrap, which have to be repaired or deleted first (I-474) |
 | Query audit log | `repose-admin audit --user <handle> --since 24h` |
 | See the seats and the waitlist | `repose-admin seats` (total, held, free, waiting, source, and for a derived total the memory and core ceilings), `repose-admin waitlist list` (position, handle, joined, invited, hold, converted, expired, by) |

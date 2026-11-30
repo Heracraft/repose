@@ -307,7 +307,11 @@ message ResizeVolume { string guest_id = 1; uint64 new_bytes = 2; }
 // lower_snake word for the logs (`idle`, `operator`). hostd answers
 // `ok` with a PauseResult that says whether it paused and, when it did
 // not, why: a guest with work in flight is a refusal, not a failure.
-message PauseGuest { string guest_id = 1; string reason = 2; }
+// stay_paused (DECISIONS I-1818): the rest stays paused and is never
+// frozen, for a machine with a webhook URL, whose sender waits at most
+// a few seconds for an answer. False from an api older than I-1818,
+// whose hostd freezes nothing.
+message PauseGuest { string guest_id = 1; string reason = 2; bool stay_paused = 3; }
 // WakeGuest resumes a paused guest and sets its clock. It is idempotent:
 // a guest that is already running is answered `ok` with was_resting
 // false, so the api may ask for a wake it does not know it needs

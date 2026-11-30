@@ -223,3 +223,17 @@ func GenerateFileKey(path string) error {
 	}
 	return os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
 }
+
+// KeyGone reports whether an Unwrap error means the wrapped key can never
+// be unwrapped: Key Vault refused the key version or the identity (400,
+// 403, 404), or a file key that is not the one that wrapped it
+// (rsa.ErrDecryption). Anything else (the network, a 5xx, a timeout) may
+// pass, and a frozen machine's save is kept for the next try (DECISIONS
+// I-1818).
+func KeyGone(err error) bool {
+	var re *azcore.ResponseError
+	if errors.As(err, &re) {
+		return re.StatusCode == 400 || re.StatusCode == 403 || re.StatusCode == 404
+	}
+	return errors.Is(err, rsa.ErrDecryption)
+}

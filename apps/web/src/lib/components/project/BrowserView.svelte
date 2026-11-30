@@ -302,7 +302,11 @@
 		{#if phase !== 'watching'}
 			<div class="over">
 				<p class="line" role="status">
-					{phase === 'connecting' ? (waking ? `Waking ${project.slug}…` : 'Connecting…') : note}
+					{phase === 'connecting'
+						? waking
+							? `${restTier(project) === 'frozen' ? 'Thawing' : 'Waking'} ${project.slug}…`
+							: 'Connecting…'
+						: note}
 				</p>
 				{#if phase === 'stopped'}
 					<button type="button" class="resume" onclick={() => void connect()}>Resume view</button>

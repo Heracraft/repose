@@ -82,7 +82,7 @@ Anything else has its body dropped, with `Repose-Body-Dropped: type` on the repl
 
 ## Paused, frozen and stopped machines
 
-A [paused or frozen](/docs/lifecycle#paused-and-frozen-machines) machine wakes and takes the delivery.
+A machine with a webhook URL [rests](/docs/lifecycle#paused-and-frozen-machines) paused and is never frozen, so a delivery wakes it in a second or two and it takes the delivery. One that was frozen before its first URL was added stays frozen until something wakes it, and the first delivery to it can answer `503 wake_failed`; the delivery after that finds it awake.
 
 A stopped one answers 503 with `Retry-After: 3600`. Most providers retry for hours or days and the delivery lands when you start the machine again. `--start` lets a delivery start the machine instead, at most once every 10 minutes; that delivery still gets a 503, and the provider's retry finds the machine running.
 
@@ -125,7 +125,7 @@ The status column of `repose webhooks` is what the provider saw.
 | `502 no_listener` | Nothing is listening on that port inside the machine. |
 | `504 timeout` | The app took longer than 30 seconds. |
 | `503 stopped` | The machine is stopped. |
-| `503 wake_failed` | The machine is paused or frozen and did not wake. |
+| `503 wake_failed` | The machine is paused or frozen and did not wake in time. |
 | `503 start_refused` | `--start` fired and the start was refused, usually for plan memory. |
 | `429 rate_limited` | Past a rate above. |
 | `200 body_dropped` | The app answered with a type a route may not pass back. |

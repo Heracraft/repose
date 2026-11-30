@@ -638,3 +638,31 @@ func TestRestingSaysItsTier(t *testing.T) {
 		t.Fatalf("frozen sample in this rest: tier %v, want frozen", got)
 	}
 }
+
+// cr-idle P1-3: a machine with a webhook URL rests paused and is never
+// frozen (DECISIONS I-1818): the rule says stay_paused for it, because a
+// sender waits a few seconds for an answer and a thaw can take longer.
+func TestRestRuleKeepsAMachineWithAWebhookPaused(t *testing.T) {
+	r := newRestingEnv(t, "hooked")
+	ctx := r.e.h.Ctx
+	r.upFor(t, time.Hour)
+	r.quietStretch(t, quiet)
+	stay := func() bool {
+		t.Helper()
+		cs, err := r.e.h.Resting.Candidates(ctx, time.Now())
+		if err != nil || len(cs) != 1 {
+			t.Fatalf("candidates %+v %v", cs, err)
+		}
+		return cs[0].StayPaused
+	}
+	if stay() {
+		t.Fatal("a machine with no webhook URL kept paused")
+	}
+	if _, err := r.e.h.Pool.Exec(ctx, `insert into webhook_routes (id, project_id, name, port, path, token_sha256, ciphertext, dek_wrapped, kv_key_version) values ($1, $2, 'gh', 8080, '/', $3, '\x00', '\x00', 'v1')`,
+		store.NewID(), r.p.ID, []byte("0123456789abcdef0123456789abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	if !stay() {
+		t.Fatal("a machine with a webhook URL may be frozen")
+	}
+}

@@ -165,6 +165,9 @@ type Resting struct {
 	Since     time.Time `json:"since"`
 	Reason    string    `json:"reason,omitempty"`
 	NextTimer time.Time `json:"next_timer,omitempty"`
+	// StayPaused keeps this rest paused: it is never frozen (a machine
+	// with a webhook URL, DECISIONS I-1818).
+	StayPaused bool `json:"stay_paused,omitempty"`
 }
 
 // BaseImage is one erofs base bundle in the host's image cache

@@ -1950,10 +1950,15 @@ func (x *ResizeVolume) GetNewBytes() uint64 {
 // lower_snake word for the logs (`idle`, `operator`). hostd answers
 // `ok` with a PauseResult that says whether it paused and, when it did
 // not, why: a guest with work in flight is a refusal, not a failure.
+// stay_paused (DECISIONS I-1818): the rest stays paused and is never
+// frozen, for a machine with a webhook URL, whose sender waits at most
+// a few seconds for an answer. False from an api older than I-1818,
+// whose hostd freezes nothing.
 type PauseGuest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	GuestId       string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
 	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	StayPaused    bool                   `protobuf:"varint,3,opt,name=stay_paused,json=stayPaused,proto3" json:"stay_paused,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2000,6 +2005,13 @@ func (x *PauseGuest) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *PauseGuest) GetStayPaused() bool {
+	if x != nil {
+		return x.StayPaused
+	}
+	return false
 }
 
 // WakeGuest resumes a paused guest and sets its clock. It is idempotent:
@@ -7321,11 +7333,13 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"keepVolume\"F\n" +
 	"\fResizeVolume\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x1b\n" +
-	"\tnew_bytes\x18\x02 \x01(\x04R\bnewBytes\"?\n" +
+	"\tnew_bytes\x18\x02 \x01(\x04R\bnewBytes\"`\n" +
 	"\n" +
 	"PauseGuest\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\">\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x1f\n" +
+	"\vstay_paused\x18\x03 \x01(\bR\n" +
+	"stayPaused\">\n" +
 	"\tWakeGuest\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\"?\n" +

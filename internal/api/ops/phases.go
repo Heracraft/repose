@@ -149,6 +149,13 @@ func PlanDestroy(p *store.Project) []string {
 	if p.State == "stopped" {
 		return []string{PhaseSnapshot, PhaseDestroyGuest}
 	}
+	if p.State == "running" && p.RestingSince != nil {
+		// A resting machine is not woken only to be destroyed (DECISIONS
+		// I-1818): hostd snapshots a frozen one's volume as it is and
+		// wakes a paused one for the fsfreeze itself, and DestroyGuest
+		// drops a frozen one's save and takes the machine down.
+		return []string{PhaseSnapshot, PhaseDestroyGuest}
+	}
 	return []string{PhaseWake, PhaseStopGuest, PhaseSnapshot, PhaseDestroyGuest}
 }
 

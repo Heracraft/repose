@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -1064,5 +1065,20 @@ func TestRestoreAsNewGoesWhereTheSnapshotIs(t *testing.T) {
 	}
 	if got := restoreInto("maccopy", sid); got.HostID == nil || *got.HostID != mac {
 		t.Fatalf("a snapshot on the Mac's disk was restored on %v, want the Mac %s", got.HostID, mac)
+	}
+}
+
+// A resting machine is not woken to be destroyed (DECISIONS I-1818,
+// cr-idle P3-1): the final snapshot and DestroyGuest reach it as it is.
+func TestPlanDestroyDoesNotWakeARestingMachine(t *testing.T) {
+	gid, hid := uuid.New(), uuid.New()
+	since := time.Now()
+	p := &store.Project{State: "running", GuestID: &gid, HostID: &hid, RestingSince: &since}
+	if got := ops.PlanDestroy(p); !slices.Equal(got, []string{ops.PhaseSnapshot, ops.PhaseDestroyGuest}) {
+		t.Fatalf("resting: %v", got)
+	}
+	p.RestingSince = nil
+	if got := ops.PlanDestroy(p); got[0] != ops.PhaseWake {
+		t.Fatalf("awake: %v", got)
 	}
 }

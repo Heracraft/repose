@@ -49,19 +49,46 @@ func restImageName(id string) string { return restImagePrefix + id }
 const restImagePrefix = "rst-"
 
 // restRecords is where a Linux rest save's records live (one per guest).
-func (m *Manager) restRecords() park.Store { return park.Store{Dir: m.cfg.Park.RestRecordDir} }
+func (m *Manager) restRecords() park.Store { return park.Store{Dir: m.restRecordDir()} }
+
+// restRecordDir is ParkConfig.RestRecordDir, or, when the wiring left it
+// empty, "rest" beside the park's records: a Linux hostd finds the saves
+// an earlier one made whatever its own switches say (cr-idle P1-1).
+func (m *Manager) restRecordDir() string {
+	if d := m.cfg.Park.RestRecordDir; d != "" {
+		return d
+	}
+	if m.encryptedRests() && m.cfg.Park.RecordDir != "" {
+		return filepath.Join(filepath.Dir(m.cfg.Park.RecordDir), "rest")
+	}
+	return ""
+}
+
+// encryptedRests reports whether this host's rest saves are Linux's
+// encrypted volumes (restfreeze.go): set explicitly (RestEncrypted), or
+// any host that does not rest by save as a Mac does (RestBySave with
+// RestEncrypted off), so a save is read and settled by every hostd that
+// could have made it, whatever the freeze switch (DECISIONS I-1818).
+func (m *Manager) encryptedRests() bool {
+	return m.d.RestEncrypted || (m.d.RestBySave == nil && !m.d.FileVolumes)
+}
 
 // restSaved reports whether a guest rests as a save file, with no
 // hypervisor running: reconcile and the unit monitor read it as resting,
 // not as a hypervisor that died. It is the frozen tier of a rest
 // (DECISIONS I-1818).
 func (m *Manager) restSaved(g *state.Guest) bool {
-	if m.d.RestBySave == nil || g.Resting == nil {
+	if g.Resting == nil {
 		return false
 	}
-	if m.d.RestEncrypted {
+	if m.encryptedRests() {
+		// Read whatever the freeze switch says: a save made before is
+		// a frozen machine now (DECISIONS I-1818).
 		r, err := m.restRecords().Get(g.GuestID)
 		return err == nil && r != nil && r.State == park.StateComplete
+	}
+	if m.d.RestBySave == nil {
+		return false
 	}
 	_, err := os.Stat(filepath.Join(m.restDir(g.GuestID), "repose-vm.json"))
 	return err == nil
@@ -110,7 +137,7 @@ func (m *Manager) restPause(ctx context.Context, g *state.Guest, sock string) er
 // giving its memory back. A save that fails leaves it paused, which is a
 // rest as before; it reports whether the guest now rests as a save.
 func (m *Manager) saveRest(ctx context.Context, g *state.Guest, sock string) bool {
-	if m.d.RestEncrypted {
+	if m.encryptedRests() {
 		return m.freezeRest(ctx, g, sock)
 	}
 	fz, ok := m.d.CH.(ch.Parker)
@@ -177,7 +204,7 @@ func (m *Manager) restoreRest(ctx context.Context, g *state.Guest, sock string) 
 	if !m.restoreRoom(g, 0) {
 		return 0, ErrNoRoomToRestore
 	}
-	if m.d.RestEncrypted {
+	if m.encryptedRests() {
 		return m.thawRest(ctx, g, sock)
 	}
 	t0 := m.d.Now()
@@ -207,7 +234,13 @@ func (m *Manager) restoreRest(ctx context.Context, g *state.Guest, sock string) 
 				m.wakeAtUnlock.Store(g.GuestID, true)
 				return 0, ErrLockedRestore
 			}
-			return 0, errors.New("the hypervisor exited during the restore of the rest save")
+			// The session could read it and the VM still ended: the save
+			// is unusable, and with no age limit on it (DECISIONS
+			// I-1818) nothing else would ever clear it. It goes, and the
+			// wake stops the machine with ReasonRestSaveLost.
+			_ = os.RemoveAll(m.restDir(g.GuestID))
+			m.log(g).Error("rest save lost", "event", "guest_resting", "reason", "the hypervisor exited during the restore")
+			return 0, ErrRestSaveLost
 		}
 		select {
 		case <-rctx.Done():
@@ -317,7 +350,7 @@ func (m *Manager) saveRests(ctx context.Context, force bool) int {
 	tight := force || (m.d.MemoryTight != nil && m.d.MemoryTight()) || m.CommitFull()
 	n := 0
 	for _, g := range gs {
-		if g.Resting == nil || g.State != StateRunning || m.restSaved(g) || !m.d.RestBySave(ctx, g.GuestID) {
+		if g.Resting == nil || g.Resting.StayPaused || g.State != StateRunning || m.restSaved(g) || !m.d.RestBySave(ctx, g.GuestID) {
 			continue
 		}
 		if !tight && m.d.RestSaveAfter > 0 && m.d.Now().Sub(g.Resting.Since) < m.d.RestSaveAfter {

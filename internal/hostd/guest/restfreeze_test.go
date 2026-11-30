@@ -2,8 +2,12 @@ package guest
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,8 +21,14 @@ import (
 // encrypted volume under the park's key.
 func newFreezeHarness(t *testing.T) *parkHarness {
 	t.Helper()
-	recDir := t.TempDir()
-	fh := newParkHarness(t, func(c *ParkConfig) { c.RestRecordDir = recDir })
+	// The records sit where a host keeps them, beside the park's
+	// (<state>/rest next to <state>/freeze), and host-02's measured write
+	// rate (nix/hosts/host-02.nix) makes every class's save fit
+	// maxFreezeSnapshot.
+	fh := newParkHarness(t, func(c *ParkConfig) {
+		c.RestRecordDir = filepath.Join(filepath.Dir(c.RecordDir), "rest")
+		c.WriteRate = 400_000_000
+	})
 	fh.m.d.RestBySave = func(context.Context, string) bool { return true }
 	fh.m.d.RestSaveAfter = time.Hour
 	fh.m.d.RestEncrypted = true
@@ -115,7 +125,7 @@ func TestFreezePastTheLineThenThaw(t *testing.T) {
 	if !fh.unitActive(gid1) {
 		t.Fatal("not running after the thaw")
 	}
-	if argv := strings.Join(fh.unitArgv(gid1), " "); !strings.Contains(argv, "--restore source_url=file://"+fh.m.restDir(gid1)) {
+	if argv := strings.Join(fh.unitArgv(gid1), " "); !strings.Contains(argv, "--restore source_url=file://"+fh.m.restSnapDir(gid1)) {
 		t.Fatalf("thawed with %q, want a restore of the rest save", argv)
 	}
 	if fh.img.has(name) || fh.restRecord(gid1) != nil {
@@ -328,5 +338,298 @@ func TestNoKeyNoFreeze(t *testing.T) {
 	}
 	if tier := fh.m.restTier(fh.guest(gid1)); tier != TierPaused {
 		t.Fatalf("tier %q", tier)
+	}
+}
+
+// freezeOff is what freezeSetup leaves on a Linux host whose freeze is
+// off (--freeze-after 0, the idle pause rolled back): saves are read,
+// none are made. noKey also drops the park's key (Key Vault not reachable
+// at the start).
+func (fh *parkHarness) freezeOff(noKey bool) {
+	fh.m.d.RestBySave = nil
+	fh.m.d.RestSaveAfter = 0
+	if noKey {
+		fh.m.d.Park.Sealer = nil
+	}
+}
+
+// cr-idle P1-1: a hostd that starts with the freeze off keeps every
+// frozen machine frozen, its save on disk, and thaws it when asked; with
+// no key on the host the wake fails plainly and the save is kept; and
+// the switch only stops new freezes.
+func TestFreezeOffAtRestartKeepsFrozen(t *testing.T) {
+	for _, noKey := range []bool{false, true} {
+		fh := newFreezeHarness(t)
+		fh.create(gid1)
+		fh.create(gid2)
+		fh.pauseOK(gid1)
+		fh.pastFreezeLine(gid1)
+		if n := fh.m.SaveRests(context.Background()); n != 1 {
+			t.Fatalf("froze %d", n)
+		}
+		fh.freezeOff(noKey)
+		fh.nextStart("boot-a")
+		if err := fh.m.Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		g := fh.guest(gid1)
+		if g.State != StateRunning || !fh.m.restSaved(g) || !fh.img.has(restImageName(gid1)) {
+			t.Fatalf("noKey %v: after a restart with the freeze off: %s (%q) saved %v", noKey, g.State, g.Reason, fh.m.restSaved(g))
+		}
+		if tier := fh.sampleOf(gid1).GetRestingTier(); tier != TierFrozen {
+			t.Fatalf("noKey %v: tier %q", noKey, tier)
+		}
+		// No new freeze with the switch off.
+		fh.pauseOK(gid2)
+		fh.pastFreezeLine(gid2)
+		if n := fh.m.SaveRests(context.Background()); n != 0 {
+			t.Fatalf("noKey %v: froze %d with the freeze off", noKey, n)
+		}
+		r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"}))
+		if noKey {
+			if r.GetOk() || !strings.Contains(r.GetError().GetMessage(), "waits for its server's key") {
+				t.Fatalf("wake with no key: %+v", r)
+			}
+			if !fh.m.restSaved(fh.guest(gid1)) {
+				t.Fatal("the save went with a wake that had no key")
+			}
+			continue
+		}
+		if !r.GetOk() || !r.GetWake().GetWasResting() || !fh.unitActive(gid1) || fh.img.has(restImageName(gid1)) {
+			t.Fatalf("thaw with the freeze off: %+v", r)
+		}
+	}
+}
+
+// heldOnceCH holds only the first snapshot asked of it, so a freeze's
+// snapshot is in flight while a park's snapshots go through.
+type heldOnceCH struct {
+	parkCH
+	in      chan string
+	release chan struct{}
+	once    *sync.Once
+}
+
+func (c heldOnceCH) Snapshot(ctx context.Context, sock, dir string) error {
+	held := false
+	c.once.Do(func() { held = true })
+	if held {
+		c.in <- sock
+		<-c.release
+	}
+	return c.Fake.Snapshot(ctx, sock, dir)
+}
+
+// cr-idle P1-2: a host restart that lands during a freeze parks every
+// other running machine (the freeze holds no park lock through its
+// snapshot) and leaves the one being saved to its freeze.
+func TestParkDuringAFreezeParksTheOthers(t *testing.T) {
+	recDir := t.TempDir()
+	fh := newParkHarness(t, func(c *ParkConfig) {
+		c.RestRecordDir = recDir
+		c.WriteRate = 400_000_000
+		c.Deadline = time.Minute
+		c.StopGrace = 10 * time.Second
+	})
+	fh.m.d.RestBySave = func(context.Context, string) bool { return true }
+	fh.m.d.RestSaveAfter = time.Hour
+	fh.m.d.RestEncrypted = true
+	fh.create(gid1)
+	fh.create(gid2)
+	fh.pauseOK(gid1)
+	fh.pastFreezeLine(gid1)
+	hc := heldOnceCH{parkCH: fh.m.d.CH.(parkCH), in: make(chan string, 1), release: make(chan struct{}), once: &sync.Once{}}
+	fh.m.d.CH = hc
+	frozeDone := make(chan int, 1)
+	go func() { frozeDone <- fh.m.SaveRests(context.Background()) }()
+	<-hc.in // the freeze's snapshot is in flight
+	res := fh.m.ParkAll(context.Background(), ParkShutdown)
+	close(hc.release)
+	if n := <-frozeDone; n != 1 {
+		t.Fatalf("the freeze did not finish: %d", n)
+	}
+	parked := false
+	for _, r := range res {
+		if r.GuestID == gid1 {
+			t.Fatalf("the park took the guest being frozen: %+v", r)
+		}
+		if r.GuestID == gid2 && r.OK {
+			parked = true
+		}
+	}
+	if !parked {
+		t.Fatalf("the running machine was not parked during a freeze: %+v", res)
+	}
+	if !fh.m.restSaved(fh.guest(gid1)) {
+		t.Fatal("the guest being frozen is not frozen")
+	}
+}
+
+// cr-idle P2-1: the nightly snapshot takes a frozen machine's volume as
+// it is: no key unwrapped, no thaw, the machine still frozen.
+func TestSnapshotOfAFrozenMachineDoesNotThaw(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.create(gid1)
+	fh.pauseOK(gid1)
+	fh.pastFreezeLine(gid1)
+	fh.m.SaveRests(context.Background())
+	before := fh.sealer.unwraps
+	fh.mustOK(cmd(&hostdv1.Snapshot{GuestId: gid1, Reason: "scheduled"}))
+	if fh.sealer.unwraps != before || fh.unitActive(gid1) || !fh.m.restSaved(fh.guest(gid1)) {
+		t.Fatalf("the snapshot thawed the machine: unwraps %d active %v", fh.sealer.unwraps-before, fh.unitActive(gid1))
+	}
+}
+
+// cr-idle P2-2: the thaw makes the park's checks. A hypervisor that
+// changed version since the freeze, or a guest volume that changed, loses
+// the save and stops the machine rather than restoring old memory.
+func TestThawRefusesAStaleSave(t *testing.T) {
+	for _, change := range []string{"hypervisor", "volume"} {
+		fh := newFreezeHarness(t)
+		fh.create(gid1)
+		fh.pauseOK(gid1)
+		fh.pastFreezeLine(gid1)
+		fh.m.SaveRests(context.Background())
+		if fh.restRecord(gid1).Fingerprint == "" {
+			t.Fatal("no volume fingerprint recorded at the freeze")
+		}
+		switch change {
+		case "hypervisor":
+			fh.chc.Ver = "cloud-hypervisor v54.0.0"
+		case "volume":
+			fh.setFingerprint(gid1, "sb-2")
+		}
+		if r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"})); r.GetOk() {
+			t.Fatalf("%s changed: the thaw went ahead", change)
+		}
+		if g := fh.guest(gid1); g.State != StateStopped || g.Reason != ReasonRestSaveLost {
+			t.Fatalf("%s changed: %s %q", change, g.State, g.Reason)
+		}
+	}
+}
+
+// cr-idle P2-6: a key that can never unwrap (a disabled key version, the
+// wrong key file) loses the save at once with the reason; one Key Vault
+// cannot unwrap now is kept (TestThawKeepsTheSaveWhenTheKeyIsNotUnwrapped).
+func TestThawWithAKeyThatIsGoneStopsTheMachine(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.create(gid1)
+	fh.pauseOK(gid1)
+	fh.pastFreezeLine(gid1)
+	fh.m.SaveRests(context.Background())
+	fh.sealer.unwrapErr = rsa.ErrDecryption
+	if r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"})); r.GetOk() {
+		t.Fatal("wake answered ok with a key that is gone")
+	}
+	if g := fh.guest(gid1); g.State != StateStopped || g.Reason != ReasonRestSaveLost || fh.img.has(restImageName(gid1)) {
+		t.Fatalf("state %s %q, volume left %v", g.State, g.Reason, fh.img.has(restImageName(gid1)))
+	}
+}
+
+// cr-idle P2-3: hostd gone during vm.snapshot. The VM was snapshotted and
+// must not be resumed (I-652): at the next start the freeze is finished
+// into the still-mounted volume, or, where that cannot be done, the
+// machine stops.
+func TestSettleFinishesAFreezeCutShort(t *testing.T) {
+	for _, mounted := range []bool{true, false} {
+		fh := newFreezeHarness(t)
+		fh.create(gid1)
+		fh.pauseOK(gid1)
+		rec := &park.Record{GuestID: gid1, State: restSnapshotting, Class: fh.guest(gid1).Class,
+			Closure: fh.guest(gid1).SystemClosure, VolumeBytes: fh.guest(gid1).VolumeBytes, CHVersion: fh.chc.Ver,
+			KeyID: "v1", WrappedKey: []byte{1}, KeyCheck: "x"}
+		if err := fh.m.restRecords().Put(rec); err != nil {
+			t.Fatal(err)
+		}
+		if mounted {
+			if err := os.MkdirAll(fh.m.restSnapDir(gid1), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := strings.Count(fh.chCalls(), "resume ")
+		if err := fh.m.Reconcile(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(fh.chCalls(), "resume ") != before {
+			t.Fatalf("mounted %v: a snapshotted VM was resumed", mounted)
+		}
+		g := fh.guest(gid1)
+		if mounted && (!fh.m.restSaved(g) || fh.unitActive(gid1) || g.State != StateRunning) {
+			t.Fatalf("finished freeze: state %s saved %v active %v", g.State, fh.m.restSaved(g), fh.unitActive(gid1))
+		}
+		if !mounted && (g.State != StateStopped || g.Reason != ReasonFreezeFailed) {
+			t.Fatalf("unfinishable freeze: state %s %q", g.State, g.Reason)
+		}
+	}
+}
+
+// A freeze that wrote its complete record and died before ending the
+// hypervisor: the next start ends it (never resumes it) and the guest
+// rests frozen.
+func TestSettleEndsAHypervisorThatOutlivedItsFreeze(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.create(gid1)
+	fh.pauseOK(gid1)
+	rec := &park.Record{GuestID: gid1, State: park.StateComplete, KeyID: "v1"}
+	if err := fh.m.restRecords().Put(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := fh.m.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fh.unitActive(gid1) || !fh.m.restSaved(fh.guest(gid1)) {
+		t.Fatalf("active %v saved %v", fh.unitActive(gid1), fh.m.restSaved(fh.guest(gid1)))
+	}
+}
+
+// cr-idle P1-3: a machine paused with stay_paused (it has a webhook URL)
+// is never frozen.
+func TestStayPausedIsNeverFrozen(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.create(gid1)
+	if r := fh.mustOK(cmd(&hostdv1.PauseGuest{GuestId: gid1, Reason: PauseReasonIdle, StayPaused: true})); !r.GetPause().GetPaused() {
+		t.Fatalf("pause %+v", r)
+	}
+	fh.pastFreezeLine(gid1)
+	if n := fh.m.SaveRests(context.Background()); n != 0 || !fh.unitActive(gid1) {
+		t.Fatalf("froze %d a machine that stays paused", n)
+	}
+}
+
+// A guest whose save would take over a minute to write at the park's
+// rate stays paused (a wake during the freeze waits for it).
+func TestFreezeTooLargeStaysPaused(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.m.cfg.Park.WriteRate = 1 << 20 // 1 MB/s: any class takes minutes
+	fh.create(gid1)
+	fh.pauseOK(gid1)
+	fh.pastFreezeLine(gid1)
+	if n := fh.m.SaveRests(context.Background()); n != 0 || fh.freezeCount("too_large") != 1 {
+		t.Fatalf("froze %d; too_large %v", n, fh.freezeCount("too_large"))
+	}
+}
+
+// cr-idle P3-2: a freeze sends no `stopping` sample: the machine stays
+// running.
+func TestFreezeSendsNoStoppingSample(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.create(gid1)
+	fh.pauseOK(gid1)
+	fh.pastFreezeLine(gid1)
+	fh.net.Stats[fh.guest(gid1).Tap] = [2]uint64{4096, 8192} // traffic since the last tick
+	fh.rec.mu.Lock()
+	fh.rec.samples = nil
+	fh.rec.mu.Unlock()
+	if n := fh.m.SaveRests(context.Background()); n != 1 {
+		t.Fatalf("froze %d", n)
+	}
+	fh.rec.mu.Lock()
+	defer fh.rec.mu.Unlock()
+	for _, s := range fh.rec.samples {
+		for _, gs := range s.Guests {
+			if gs.GuestId == gid1 && gs.State == StateStopping {
+				t.Fatalf("a freeze sent a stopping sample: %+v", gs)
+			}
+		}
 	}
 }

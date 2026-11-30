@@ -328,6 +328,12 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 		if !m.unitRunning(ctx, g) {
 			continue
 		}
+		if m.restSaveUnderway(g.GuestID) {
+			// A freeze is writing its memory to disk now (DECISIONS
+			// I-1818): it is parked as far as this park goes, and its
+			// own save finishes it.
+			continue
+		}
 		run = append(run, g)
 	}
 	if err := m.d.Park.Sealer.Ready(); err != nil {
@@ -1565,38 +1571,12 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 		// Anything that ran on the guest since (stop, start, destroy,
 		// restore) went through a state that is not running.
 		return discard("guest state changed since the park")
-	case rec.Closure != g.SystemClosure:
-		return discard("closure changed since the park")
-	case rec.BaseVersion != g.BaseVersion:
-		return discard("base changed since the park")
-	case isErofs(g) && (m.d.Images == nil || !m.d.Images.Has(g.BaseVersion)):
-		// The hypervisor's image names the bundle's files; without them
-		// the restore cannot open its disks (I-1480).
-		return discard("base image missing since the park")
-	case rec.Class != g.Class:
-		return discard("class changed since the park")
-	case rec.VolumeBytes != g.VolumeBytes:
-		return discard("volume resized since the park")
 	case rec.Fingerprint == "":
 		return discard("no volume fingerprint")
 	}
-	if chv, _ := m.d.CH.Version(ctx); chv != rec.CHVersion {
-		return discard("hypervisor version changed since the park")
+	if why := m.imageStale(ctx, g, rec, phase); why != "" {
+		return discard(why)
 	}
-	if ok, err := m.d.LVM.VolumeExists(ctx, VolumeName(id)); err != nil || !ok {
-		return discard("guest volume unavailable")
-	}
-	if err := m.d.LVM.Activate(ctx, VolumeName(id)); err != nil {
-		return discard("guest volume unavailable")
-	}
-	phase("activate")
-	if m.d.Park.Fingerprint == nil {
-		return discard("no volume fingerprint")
-	}
-	if fp, err := m.d.Park.Fingerprint(m.d.LVM.DevPath(VolumeName(id))); err != nil || fp != rec.Fingerprint {
-		return discard("guest volume changed since the park")
-	}
-	phase("fingerprint")
 	if _, ok := m.d.CH.(ch.Parker); !ok {
 		return discard("hypervisor client cannot restore")
 	}
@@ -1611,6 +1591,55 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 	}
 	phase("unwrap")
 	return &unparkPrep{g: g, rec: rec, key: key, start: start, phases: phases}, ParkResult{}
+}
+
+// imageStale is the check a memory image passes before it is restored
+// into a guest, shared by the park's restore and a frozen guest's thaw
+// (DECISIONS I-1818): the guest's closure, base, base image, class and
+// volume size are what they were when the image was written, the
+// hypervisor is the same version, and the guest's volume is there with
+// the fingerprint the image recorded (an empty one is not checked; the
+// park refuses that before). It returns why the image cannot be used, or
+// "". phase, when not nil, is told "activate" and "fingerprint".
+func (m *Manager) imageStale(ctx context.Context, g *state.Guest, rec *park.Record, phase func(string)) string {
+	if phase == nil {
+		phase = func(string) {}
+	}
+	id := g.GuestID
+	switch {
+	case rec.Closure != g.SystemClosure:
+		return "closure changed since the park"
+	case rec.BaseVersion != g.BaseVersion:
+		return "base changed since the park"
+	case isErofs(g) && (m.d.Images == nil || !m.d.Images.Has(g.BaseVersion)):
+		// The hypervisor's image names the bundle's files; without them
+		// the restore cannot open its disks (I-1480).
+		return "base image missing since the park"
+	case rec.Class != g.Class:
+		return "class changed since the park"
+	case rec.VolumeBytes != g.VolumeBytes:
+		return "volume resized since the park"
+	}
+	if chv, _ := m.d.CH.Version(ctx); chv != rec.CHVersion {
+		return "hypervisor version changed since the park"
+	}
+	if ok, err := m.d.LVM.VolumeExists(ctx, VolumeName(id)); err != nil || !ok {
+		return "guest volume unavailable"
+	}
+	if err := m.d.LVM.Activate(ctx, VolumeName(id)); err != nil {
+		return "guest volume unavailable"
+	}
+	phase("activate")
+	if rec.Fingerprint != "" {
+		if m.d.Park.Fingerprint == nil {
+			return "no volume fingerprint"
+		}
+		if fp, err := m.d.Park.Fingerprint(m.d.LVM.DevPath(VolumeName(id))); err != nil || fp != rec.Fingerprint {
+			return "guest volume changed since the park"
+		}
+		phase("fingerprint")
+	}
+	return ""
 }
 
 // reparkPaused finishes the park of a guest whose hypervisor outlived

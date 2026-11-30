@@ -260,6 +260,11 @@ type Candidate struct {
 	// it is counted, and that count is the only way to know what the rule
 	// would do to a fleet before it does it (DECISIONS I-844).
 	HostPauses bool
+	// StayPaused is whether the machine has a webhook URL: its rest
+	// stays paused and is never frozen, because a sender waits at most a
+	// few seconds for an answer and a thaw can take longer (DECISIONS
+	// I-1818).
+	StayPaused bool
 }
 
 // quietSQL is one sample that counts toward a rest: nobody and no agent
@@ -282,7 +287,8 @@ const quietSQL = `(not ` + idle.UsedSQL + ` and cpu_ns < $5 and net_rx + net_tx 
 // agent is in `needs_input`, which the rule otherwise lets rest, so this
 // term is what makes that safe.
 const candidatesSQL = `with cand as (
-	select p.id, p.host_id, p.guest_id, coalesce($3 = any(h.features), false) as pauses
+	select p.id, p.host_id, p.guest_id, coalesce($3 = any(h.features), false) as pauses,
+	       exists (select 1 from webhook_routes w where w.project_id = p.id) as stay_paused
 	  from projects p join hosts h on h.id = p.host_id
 	 where p.state = 'running' and p.destroyed_at is null and not p.host_unreachable
 	   and not p.keep_awake and p.resting_since is null and p.guest_id is not null
@@ -297,8 +303,8 @@ const candidatesSQL = `with cand as (
 	       row_number() over (partition by c.id order by m.ts desc) as rn
 	  from cand c join meter_samples m on m.project_id = c.id and m.ts >= $7 and m.ts <= $1
 )
-select c.id, c.host_id, c.guest_id, c.pauses from cand c join last l on l.id = c.id and l.rn <= $8::bigint
- group by c.id, c.host_id, c.guest_id, c.pauses
+select c.id, c.host_id, c.guest_id, c.pauses, c.stay_paused from cand c join last l on l.id = c.id and l.rn <= $8::bigint
+ group by c.id, c.host_id, c.guest_id, c.pauses, c.stay_paused
 having count(*) = $8::bigint and min(l.ts) >= $9 and max(l.ts) >= $10
    and count(*) filter (where l.quiet) = $8::bigint`
 
@@ -332,7 +338,7 @@ func (s *Service) Candidates(ctx context.Context, now time.Time) ([]Candidate, e
 	var out []Candidate
 	for rows.Next() {
 		var c Candidate
-		if err := rows.Scan(&c.ProjectID, &c.HostID, &c.GuestID, &c.HostPauses); err != nil {
+		if err := rows.Scan(&c.ProjectID, &c.HostID, &c.GuestID, &c.HostPauses, &c.StayPaused); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -402,7 +408,7 @@ func (s *Service) sendPause(ctx context.Context, c Candidate, now time.Time) err
 	s.pauses[cmdID] = pauseRec{project: c.ProjectID, at: now, host: c.HostID}
 	s.mu.Unlock()
 	cmd := &hostdv1.Command{CommandId: cmdID.String(), Cmd: &hostdv1.Command_PauseGuest{
-		PauseGuest: &hostdv1.PauseGuest{GuestId: c.GuestID.String(), Reason: ReasonIdle}}}
+		PauseGuest: &hostdv1.PauseGuest{GuestId: c.GuestID.String(), Reason: ReasonIdle, StayPaused: c.StayPaused}}}
 	if err := s.send.Send(ctx, c.HostID, cmd); err != nil {
 		s.mu.Lock()
 		delete(s.pauses, cmdID)
