@@ -2,12 +2,12 @@ package connfwd
 
 import (
 	"bufio"
-	"errors"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"

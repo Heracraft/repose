@@ -1,9 +1,9 @@
 package connproxy
 
 import (
-	"encoding/json"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"testing"
 	"time"
 

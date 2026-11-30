@@ -188,7 +188,7 @@ func (f *Forwarder) Start(guestID, dir string) error {
 		// client that asks for keep-alive anyway (critic P2-3).
 		IdleTimeout:    30 * time.Second,
 		MaxHeaderBytes: 64 << 10,
-		ErrorLog:          slog.NewLogLogger(f.log.Handler(), slog.LevelDebug),
+		ErrorLog:       slog.NewLogLogger(f.log.Handler(), slog.LevelDebug),
 	}
 	g.srv.SetKeepAlivesEnabled(false)
 	f.guests[guestID] = g
