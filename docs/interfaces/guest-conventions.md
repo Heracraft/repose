@@ -910,9 +910,19 @@ delivery's env and the definition's, started as soon as the grant is live
 `notifications/tools/list_changed` when its tools differ from what the
 agent has. It reads `mcp.json` every second: a grant that arrives lets the
 next call through with no restart, one that ends closes the session and
-answers the calls in flight. A local server's own error about its credential
+answers the calls in flight. A connector this project no longer has (disconnected, narrowed away)
+answers `This project can no longer use the NAME connector.`, never the
+command to ask. The shim reads `mcp.json` again when a call finds no
+usable grant, so a grant pushed a moment ago is used at once, and when an
+entry appears or its `cache` changes it answers from the new list and
+sends `notifications/tools/list_changed`. A local server's tool error that
+follows a failure guestd recorded for the connector since the call left
+(`<name>/last-failure`, `{code, at}`, written by 9228 on a refusal, a
+proxy code, a 403 or a 5xx and removed by the next request that works)
+reads as that code's text: mcp-grafana prints a Go struct in place of
+guestd's answer. A local server's own error about its credential
 (a quoted guestd answer, `Unable to locate credentials`,
-`InvalidIdentityToken`, a 401) is replaced by the code's text; a remote
+`InvalidIdentityToken`, a 401, and mcp-proxy-for-aws 1.8.0's measured texts for an STS refusal, a 5xx and a lost connection) is replaced by the code's text; a remote
 server's tool error passes as it came. A federated kind's server starts
 without the agent's `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 `AWS_SESSION_TOKEN`, `AWS_PROFILE` and the container credential
@@ -920,11 +930,12 @@ variables, so botocore signs as the grant's role. A remote session the
 server forgot (404 to its `Mcp-Session-Id`) is opened again and the call
 sent once more. guestd's
 or the proxy's `{"error", "message"}` reads as the code's text, the
-proxy's `forbidden` (the credential works, the request is refused) as
-`The NAME connector refused this request. Your access works; this action
-is not allowed.`, and an unknown code as its message when that is one
-plain line, else `The NAME connector could not do this. Try again in a
-minute.`, never a raw body. The server's stderr is discarded.
+proxy's `forbidden` as `The NAME connector refused this request: it is
+not allowed, or the connector's token was just replaced or removed.` (the
+proxy may answer it for two minutes after a revocation), a 5xx as `HOST
+answered with an error. Try again later.`, and an unknown code as its
+message when that is one plain line, else `The NAME connector could not do
+this. Try again in a minute.`, never a raw body. The server's stderr is discarded.
 
 `repose-mcp git-credential CONNECTOR get` is git's credential helper for
 a connector's repositories: for `https` on the connector's host

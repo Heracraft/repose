@@ -45,7 +45,9 @@ func init() {
 		case "tools/list":
 			res = map[string]any{"tools": []any{map[string]any{"name": "search", "inputSchema": map[string]any{"type": "object"}}}}
 		case "tools/call":
-			if m.Params.Arguments["fail"] == true {
+			if say, ok := m.Params.Arguments["say"].(string); ok {
+				res = map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": say}}}
+			} else if m.Params.Arguments["fail"] == true {
 				res = map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "botocore.exceptions.NoCredentialsError: Unable to locate credentials"}}}
 			} else if m.Params.Arguments["tool_error"] == true {
 				res = map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "dashboard Fleet not found"}}}
@@ -385,7 +387,7 @@ func TestConnectorShimPlainRefusals(t *testing.T) {
 	a.next()
 	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
-	if l := a.next(); !strings.Contains(l, "The coolify connector refused this request. Your access works; this action is not allowed.") || strings.Contains(l, "rule 7") {
+	if l := a.next(); !strings.Contains(l, "The coolify connector refused this request: it is not allowed") || strings.Contains(l, "rule 7") {
 		t.Fatalf("forbidden: %s", l)
 	}
 	answer.Store(`{"error":"something_new","message":"{\"raw\": \"<html>\"}"}`)
@@ -420,5 +422,135 @@ func TestConnectorShimLocalListsToolsBeforeAnyGrant(t *testing.T) {
 		if l := a.next(); !strings.Contains(l, "repose-ask --grant "+kind) {
 			t.Fatalf("%s: %s", kind, l)
 		}
+	}
+}
+
+// TestConnectorShimLocalFailuresReadPlainly (rv-agent P1-1): what an agent
+// behind a local server reads for each failure. AWS: the texts
+// mcp-proxy-for-aws 1.8.0 returned against a fake STS and endpoint
+// (/mnt/nixstore/sharing/cn-guest/f18/aws-slow.txt, aws-errors.txt).
+// Grafana: mcp-grafana prints a Go struct and drops guestd's answer, so
+// the code guestd recorded for the connector (last-failure) is the text.
+func TestConnectorShimLocalFailuresReadPlainly(t *testing.T) {
+	fastConn(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REPOSE_FAKE_MCP", "1")
+	old := localFor
+	localFor = func(k connectors.Kind) *connectors.Local {
+		return &connectors.Local{Command: exe, Args: []string{"-test.run=^$"}}
+	}
+	t.Cleanup(func() { localFor = old })
+	run := func(kind string, cases []struct{ say, record, want string }) {
+		p := testPaths(t)
+		dir := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(dir, kind), 0o755)
+		_ = os.WriteFile(filepath.Join(dir, kind, "token"), []byte("jwt"), 0o400)
+		connFile(t, dir, map[string]connectors.GuestEntry{kind: {ID: "x", Kind: connectors.Kind(kind), Transport: "local", Grant: "live",
+			GrantExpires: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), State: "ok"}})
+		a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), "http://127.0.0.1:1", kind)
+		a.send(initLine)
+		a.next()
+		a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+		for i, c := range cases {
+			lf := filepath.Join(dir, kind, "last-failure")
+			_ = os.Remove(lf)
+			if c.record != "" {
+				// guestd records it while the server's request is in flight.
+				_ = os.WriteFile(lf, []byte(fmt.Sprintf(`{"code":%q,"at":%d}`, c.record, time.Now().Add(50*time.Millisecond).UnixMilli())), 0o644)
+			}
+			args, _ := json.Marshal(map[string]any{"say": c.say})
+			a.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"x","arguments":%s}}`, 100+i, args))
+			var l string
+			for l = a.next(); !strings.Contains(l, fmt.Sprintf(`"id":%d`, 100+i)); l = a.next() {
+			}
+			t.Logf("%s, server said: %q\n    agent reads: %s", kind, c.say, l)
+			if !strings.Contains(l, c.want) || (c.want != c.say && strings.Contains(l, c.say)) {
+				t.Errorf("%s: %q read as %s, want %q", kind, c.say, l, c.want)
+			}
+		}
+	}
+	run("aws", []struct{ say, record, want string }{
+		{"Tool call 'aws___list_regions' failed: Error calling tool 'aws___list_regions': Server error '500 Internal Server Error' for url 'https://aws-mcp.us-east-1.api.aws/mcp'", "", "AWS answered with an error"},
+		{"Tool call 'aws___list_regions' failed due to expired or invalid AWS credentials. Please refresh your credentials and retry.", "", "AWS refused this request"},
+		{"Tool call 'aws___list_regions' failed: An error occurred (ExpiredTokenException) when calling the AssumeRoleWithWebIdentity operation: Token is expired. Please retry.", "", "being set up"},
+		{"Tool call 'aws___list_regions' failed: An error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: Not authorized to perform sts:AssumeRoleWithWebIdentity. Please retry.", "", "token stopped working"},
+		{"Tool call 'aws___list_regions' failed: Error calling tool 'aws___list_regions': Server disconnected without sending a response.. Please retry.", "", "did not answer"},
+		{"The region mars-1 does not exist.", "", "The region mars-1 does not exist."},
+	})
+	run("grafana", []struct{ say, record, want string }{
+		{"search dashboards for &{GrafanaHTTPAPI:0xc000123} : [GET /search] search (status 502): {}", "proxy_unreachable", "The connector proxy did not answer."},
+		{"invalid character '<' looking for beginning of value", "upstream_error", "answered with an error"},
+		{"[GET /search] search (status 403): {}", "forbidden", "refused this request"},
+		{"[GET /search] search (status 502): {}", "connector_broken", "token stopped working"},
+		{"dashboard Fleet not found", "", "dashboard Fleet not found"},
+	})
+}
+
+// TestConnectorShimEntryArrivesLater (rv-agent P2-1, P3-1, P3-4, P3-5): a
+// shim started before its connector is in the file lists its tools once
+// the entry arrives and sends list_changed, again when a push carries a
+// new cache; a call to a connector the project no longer has says so; a
+// grant written a moment ago is used without waiting for the poll.
+func TestConnectorShimEntryArrivesLater(t *testing.T) {
+	old := connPoll.get()
+	connPoll.set(200 * time.Millisecond)
+	t.Cleanup(func() { connPoll.set(old) })
+	p := testPaths(t)
+	dir := t.TempDir()
+	connFile(t, dir, map[string]connectors.GuestEntry{})
+	var hits atomic.Int64
+	guestd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		if len(m.ID) == 0 {
+			w.WriteHeader(202)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","content":[{"type":"text","text":"done"}]}}`, m.ID)
+	}))
+	t.Cleanup(guestd.Close)
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), guestd.URL, "coolify")
+	a.send(initLine)
+	a.next()
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, "This project can no longer use the coolify connector.") {
+		t.Fatalf("absent: %s", l)
+	}
+	cache := func(names ...string) *connectors.MCPCache {
+		c := &connectors.MCPCache{ProtocolVersion: "2025-06-18"}
+		for _, n := range names {
+			c.Tools = append(c.Tools, tool(n))
+		}
+		return c
+	}
+	e := connectors.GuestEntry{ID: "c1", Kind: "coolify", Transport: "relay", Grant: "none", State: "ok", Cache: cache("deploy")}
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": e})
+	if l := a.next(); !strings.Contains(l, "notifications/tools/list_changed") {
+		t.Fatalf("entry arrived: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	if l := a.next(); !strings.Contains(l, `"deploy"`) {
+		t.Fatalf("tools/list: %s", l)
+	}
+	e.Cache = cache("deploy", "restart")
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": e})
+	if l := a.next(); !strings.Contains(l, "notifications/tools/list_changed") {
+		t.Fatalf("new cache: %s", l)
+	}
+	// A grant written now and a call at once: no wait for the poll.
+	e.Grant, e.GrantExpires = "live", time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": e})
+	a.send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, `"done"`) {
+		t.Fatalf("a call right after the grant: %s", l)
 	}
 }

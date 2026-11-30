@@ -84,6 +84,8 @@ type cshim struct {
 	starting    bool
 	held        [][]byte
 	pending     map[string]string
+	sentAt      map[string]time.Time // when each pending call left, for the last-failure match
+	lastSig     string               // cacheSig when the cache was last loaded
 	seq         int
 	failText    string       // why the last start failed, for the calls it held
 	title       atomic.Value // the kind's title, a string
@@ -105,10 +107,11 @@ func ServeConnector(name string, stdin io.Reader, stdout, stderr io.Writer) int 
 
 func serveConnector(p mcpreg.Paths, file, base, name string, stdin io.Reader, stdout, stderr io.Writer) int {
 	s := &cshim{name: name, paths: p, file: file, dir: filepath.Dir(file), base: base, stderr: stderr, out: stdout,
-		pending: map[string]string{}, quit: make(chan struct{}), wake: make(chan struct{}, 1)}
+		pending: map[string]string{}, sentAt: map[string]time.Time{}, quit: make(chan struct{}), wake: make(chan struct{}, 1)}
 	s.reload()
 	s.mu.Lock()
 	s.loadCache()
+	s.lastSig = s.cacheSig()
 	s.mu.Unlock()
 	watched := make(chan struct{})
 	go func() {
@@ -155,6 +158,7 @@ var localFor = func(k connectors.Kind) *connectors.Local {
 // delivery's cache for a remote server, the last answers seen for a
 // local one. Called with mu held.
 func (s *cshim) loadCache() {
+	s.cacheInit, s.cacheVer, s.tools = nil, "", nil
 	if l := s.local(); l != nil {
 		// What the server answered when it last ran here, else the list
 		// shipped for its pin (internal/mcpshim/localcache), so its tools
@@ -170,6 +174,16 @@ func (s *cshim) loadCache() {
 	if s.tools == nil {
 		s.tools = []json.RawMessage{}
 	}
+}
+
+// cacheSig names what loadCache reads from the entry: whether it exists,
+// its kind and transport, and its cache. Called with mu held.
+func (s *cshim) cacheSig() string {
+	if !s.have {
+		return ""
+	}
+	b, _ := json.Marshal(s.entry.Cache)
+	return string(s.entry.Kind) + "|" + string(s.entry.Transport) + "|" + string(b)
 }
 
 // reload reads the connector's entry from the file.
@@ -199,7 +213,8 @@ func (s *cshim) usableLocked() string {
 	e := s.entry
 	switch {
 	case !s.have:
-		return connectors.ErrNoGrant
+		// Never asked about, or taken away: a grant cannot be asked for.
+		return errUnavailable
 	case e.State == connectors.StateNotOnThisHost && (e.Transport == connectors.TransportRelay || relayedKind(e.Kind)):
 		return connectors.ErrNotOnThisHost
 	case e.State == connectors.StateBroken:
@@ -232,7 +247,15 @@ func relayedKind(k connectors.Kind) bool {
 func (s *cshim) text(code string) string {
 	switch code {
 	case errForbidden:
-		return "The " + s.name + " connector refused this request. Your access works; this action is not allowed."
+		// Right after the owner replaces or removes the token, the proxy
+		// may answer this for up to two minutes before it knows.
+		return "The " + s.name + " connector refused this request: it is not allowed, or the connector's token was just replaced or removed."
+	case errUpstreamError:
+		return s.upstreamHost() + " answered with an error. Try again later."
+	case errUnavailable:
+		return "This project can no longer use the " + s.name + " connector."
+	case errAWSDenied:
+		return "AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed."
 	case connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrConnectorBroken, connectors.ErrGrantEnded,
 		connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost:
 		return connectors.Message(code, s.name, s.upstreamHost())
@@ -244,12 +267,21 @@ func (s *cshim) text(code string) string {
 // works, that request is not allowed.
 const errForbidden = "forbidden"
 
+// The shim's own codes: a provider that answered with a server error, a
+// connector this project no longer has (disconnected, or narrowed to
+// other projects), and AWS refusing the grant's role.
+const (
+	errUpstreamError = "upstream_error"
+	errUnavailable   = "unavailable"
+	errAWSDenied     = "aws_denied"
+)
+
 // plain is the text an agent reads for guestd's or the proxy's answer:
 // ours for a code we know, the answer's own message only when it is one
 // plain line, else a line of ours, never the raw body.
 func (s *cshim) plain(ge *guestError) string {
 	switch ge.code {
-	case errForbidden, connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrConnectorBroken, connectors.ErrGrantEnded,
+	case errForbidden, errUpstreamError, connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrConnectorBroken, connectors.ErrGrantEnded,
 		connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost:
 		return s.text(ge.code)
 	}
@@ -306,6 +338,7 @@ func (s *cshim) fromAgent(line []byte) {
 	if sess := s.sess; sess != nil {
 		if m.request() {
 			s.pending[string(m.ID)] = m.Method
+			s.sentAt[string(m.ID)] = time.Now()
 		}
 		s.mu.Unlock()
 		if err := sess.send(line); err != nil {
@@ -322,6 +355,18 @@ func (s *cshim) fromAgent(line []byte) {
 		s.held = append(s.held, append([]byte{}, line...))
 		s.mu.Unlock()
 		return
+	}
+	if s.usableLocked() != "" {
+		// A grant pushed in the last second: read the file now rather than
+		// at the next poll.
+		s.mu.Unlock()
+		s.reload()
+		s.mu.Lock()
+		if s.sess != nil || s.starting {
+			s.mu.Unlock()
+			s.fromAgent(line)
+			return
+		}
 	}
 	if code := s.usableLocked(); code != "" {
 		s.mu.Unlock()
@@ -432,6 +477,16 @@ func (s *cshim) watch() {
 		}
 		s.reload()
 		s.mu.Lock()
+		// The entry appeared after this shim started, or a push carried a
+		// new cache (the daily check found new tools): answer from it, and
+		// tell an agent that already listed.
+		changed := false
+		if sig := s.cacheSig(); sig != s.lastSig && s.sess == nil {
+			s.lastSig = sig
+			before := s.tools
+			s.loadCache()
+			changed = s.initialized && !sameJSON(before, s.tools)
+		}
 		code := s.usableLocked()
 		sess := s.sess
 		startLocal := code == "" && sess == nil && !s.starting && s.initialized && s.local() != nil
@@ -439,6 +494,9 @@ func (s *cshim) watch() {
 			s.starting = true
 		}
 		s.mu.Unlock()
+		if changed {
+			s.toAgent(notification("notifications/tools/list_changed"))
+		}
 		switch {
 		case code != "" && sess != nil:
 			s.down(sess, s.text(code))
@@ -492,6 +550,7 @@ func (s *cshim) start() {
 	for _, line := range held {
 		if m, ok := parse(line); ok && m.request() {
 			s.pending[string(m.ID)] = m.Method
+			s.sentAt[string(m.ID)] = time.Now()
 		}
 	}
 	s.mu.Unlock()
@@ -548,7 +607,9 @@ func (s *cshim) fromServer(line []byte) {
 	if m.response() {
 		s.mu.Lock()
 		method, pending := s.pending[string(m.ID)]
+		sent := s.sentAt[string(m.ID)]
 		delete(s.pending, string(m.ID))
+		delete(s.sentAt, string(m.ID))
 		if pending && method == "tools/list" {
 			var tl struct {
 				Tools []json.RawMessage `json:"tools"`
@@ -562,7 +623,7 @@ func (s *cshim) fromServer(line []byte) {
 			return
 		}
 		if method == "tools/call" {
-			if text, replace := s.replacement(m); replace {
+			if text, replace := s.replacement(m, sent); replace {
 				s.toAgent(toolError(m.ID, text))
 				return
 			}
@@ -579,10 +640,43 @@ var credentialSigns = []string{
 	"invalid API key", "invalid token",
 }
 
+// localSigns are what the pinned local servers say for a failure that is
+// the connector's, not the tool's, measured with mcp-proxy-for-aws 1.8.0
+// against a fake STS and endpoint (2026-11-30), first match wins.
+var localSigns = []struct{ sign, code string }{
+	{"ExpiredTokenException", connectors.ErrGrantPending},
+	{"AssumeRoleWithWebIdentity operation: Not authorized", connectors.ErrConnectorBroken},
+	{"AccessDenied) when calling the AssumeRoleWithWebIdentity", connectors.ErrConnectorBroken},
+	{"InvalidIdentityToken", connectors.ErrConnectorBroken},
+	{"expired or invalid AWS credentials", errAWSDenied},
+	{"Server error '5", errUpstreamError},
+	{"Server disconnected without sending a response", connectors.ErrUpstreamUnreachable},
+	{"All connection attempts failed", connectors.ErrUpstreamUnreachable},
+	{"ConnectError", connectors.ErrUpstreamUnreachable},
+	{"ConnectTimeout", connectors.ErrUpstreamUnreachable},
+}
+
+// lastFailure is the code guestd recorded for this connector at or after
+// sent, or "".
+func (s *cshim) lastFailure(sent time.Time) string {
+	b, err := os.ReadFile(filepath.Join(s.dir, s.name, "last-failure"))
+	if err != nil {
+		return ""
+	}
+	var lf struct {
+		Code string `json:"code"`
+		At   int64  `json:"at"`
+	}
+	if json.Unmarshal(b, &lf) != nil || lf.Code == "" || sent.IsZero() || lf.At < sent.Add(-time.Second).UnixMilli() {
+		return ""
+	}
+	return lf.Code
+}
+
 // replacement reads a tools/call answer from the server and returns the
 // §8.3 text to answer instead, when the server's error is a connector's
 // failure rather than the tool's own.
-func (s *cshim) replacement(m msg) (string, bool) {
+func (s *cshim) replacement(m msg, sent time.Time) (string, bool) {
 	var body string
 	if len(m.Error) > 0 {
 		body = string(m.Error)
@@ -609,6 +703,25 @@ func (s *cshim) replacement(m msg) (string, bool) {
 		// A remote server's tool error is the tool's: guestd and the proxy
 		// already turned a dead credential into a code.
 		return "", false
+	}
+	// A local server that reached its provider through guestd (Grafana)
+	// drops guestd's answer and prints its own; guestd recorded what went
+	// wrong for this connector since the call left.
+	if code := s.lastFailure(sent); code != "" {
+		return s.text(code), true
+	}
+	for _, sg := range localSigns {
+		if strings.Contains(body, sg.sign) {
+			code := sg.code
+			if code == connectors.ErrConnectorBroken || code == connectors.ErrGrantPending {
+				s.mu.Lock()
+				if c := s.usableLocked(); c != "" {
+					code = c
+				}
+				s.mu.Unlock()
+			}
+			return s.text(code), true
+		}
 	}
 	for _, sign := range credentialSigns {
 		if strings.Contains(body, sign) {
@@ -731,7 +844,10 @@ func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
 	// The server's environment: the agent's own, the delivery's stable
 	// values, then the definition's (DECISIONS I-1860).
 	envList := os.Environ()
-	if d := connectors.Lookup(s.entry.Kind); d != nil && d.Method == connectors.MethodFederate {
+	s.mu.Lock()
+	kind := s.entry.Kind
+	s.mu.Unlock()
+	if d := connectors.Lookup(kind); d != nil && d.Method == connectors.MethodFederate {
 		// The grant's role, never the agent's own keys: botocore reads
 		// AWS_ACCESS_KEY_ID and a profile before web identity.
 		envList = withoutEnv(envList, "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",

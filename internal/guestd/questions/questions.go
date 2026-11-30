@@ -108,6 +108,9 @@ var (
 	ErrNotFound = errors.New("questions: no such question")
 	ErrTooMany  = errors.New("questions: too many open questions")
 	ErrInvalid  = errors.New("questions: invalid question")
+	// ErrGrantOpen: a grant question for the connector at another scope is
+	// open; the returned question is that one.
+	ErrGrantOpen = errors.New("questions: a grant question for this connector is open")
 )
 
 // secretName is what a named secret may be called, the api's rule
@@ -301,6 +304,10 @@ func (s *Store) OpenAsk(q Question, timeout time.Duration) (Question, bool, erro
 		// One open grant question per connector (proposal §9): a second
 		// ask waits on the first one's answer.
 		if held, ok := s.openGrant(q.Grant); ok {
+			if held.GrantScope != q.GrantScope {
+				// A wider ask must not ride on a narrower question.
+				return held, false, ErrGrantOpen
+			}
 			return held, true, nil
 		}
 	}

@@ -21,6 +21,7 @@ import (
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/guestd/authshare"
 	"github.com/heracraft/repose/internal/guestd/config"
+	gconnectors "github.com/heracraft/repose/internal/guestd/connectors"
 	"github.com/heracraft/repose/internal/guestd/exec"
 	"github.com/heracraft/repose/internal/guestd/freeze"
 	"github.com/heracraft/repose/internal/guestd/fs"
@@ -29,7 +30,6 @@ import (
 	"github.com/heracraft/repose/internal/guestd/questions"
 	"github.com/heracraft/repose/internal/guestd/relay"
 	"github.com/heracraft/repose/internal/guestd/sample"
-	gconnectors "github.com/heracraft/repose/internal/guestd/connectors"
 	"github.com/heracraft/repose/internal/guestd/secrets"
 	"github.com/heracraft/repose/internal/guestd/ssh"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
@@ -158,7 +158,7 @@ type Server struct {
 	secrets *secrets.Handler
 	// conns is the connectors' set and the 9228 listener (DECISIONS
 	// I-1844, I-1860).
-	conns *gconnectors.Handler
+	conns   *gconnectors.Handler
 	ssh     *ssh.Handler
 	project *project.Handler
 	sampler *sample.Handler
