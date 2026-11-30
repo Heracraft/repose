@@ -770,11 +770,6 @@ func (f *Fake) ownGate(u *userRec, p *project) *apiError {
 	return f.standingGate(u)
 }
 
-// ownTrialRunning is billing.OwnTrial.Running.
-func (f *Fake) ownTrialRunning() bool {
-	return f.bill.ownTrialEnds != nil && f.now().Before(*f.bill.ownTrialEnds)
-}
-
 // ownTrialEnded is billing.OwnTrial.Ended.
 func (f *Fake) ownTrialEnded() bool {
 	return f.bill.ownTrialEnds != nil && !f.now().Before(*f.bill.ownTrialEnds)
