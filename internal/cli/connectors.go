@@ -147,9 +147,11 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			"it is never an argument. --url is the provider's address; --input sets any\n" +
 			"other value the kind takes, such as an AWS role ARN.",
 		Example: "  repose connectors add coolify --url https://coolify.example.com\n" +
-			"  op read op://ops/grafana/token | repose connectors add grafana --url https://grafana.example.com \\\n" +
+			"  op read op://ops/grafana/token | repose connectors add grafana \\\n" +
+			"      --url https://grafana.example.com \\\n" +
 			"      --input viewer_service_account_id=2 --input editor_service_account_id=3\n" +
-			"  repose connectors add aws --input viewer_role_arn=arn:aws:iam::123456789012:role/repose-viewer",
+			"  repose connectors add aws \\\n" +
+			"      --input viewer_role_arn=arn:aws:iam::123456789012:role/repose-viewer",
 		Args: argsN(1, 2, "KIND and an optional NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := ""
@@ -186,7 +188,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	rename := &cobra.Command{
 		Use:   "rename NAME NEW",
 		Short: "Rename a connector",
-		Long:  "Rename NAME to NEW, which is also its MCP server's name on every machine from the next push.",
+		Long:  "Rename NAME to NEW, which is also its MCP server's name on every machine\nfrom the next push.",
 		Args:  argsN(2, 2, "NAME and NEW"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := env()
@@ -225,7 +227,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	revoke := &cobra.Command{
 		Use:   "revoke NAME [PROJECT]",
 		Short: "End a project's grant of a connector",
-		Long:  "End the project's live grant of NAME. The machine's next call through it is refused.",
+		Long:  "End the project's live grant of NAME. The machine's next call through it\nis refused.",
 		Args:  argsN(1, 2, "NAME and an optional PROJECT"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			project := g.project
