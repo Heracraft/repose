@@ -893,9 +893,23 @@ export interface ProjectConnector {
 export interface ConnectorSetup {
 	issuer: string;
 	audience: string;
-	scopes: { name: string; sub: string; role_name?: string; policy?: string }[];
+	scopes: {
+		name: string;
+		sub: string;
+		role_name?: string;
+		policy?: string;
+		/** Azure: the identity whose federated credential names `sub`. */
+		client_id?: string;
+		/** Azure: that federated credential, as `az` takes it. */
+		credential?: string;
+		/** GCP: the principal the scope's roles are granted to. */
+		principal?: string;
+	}[];
 	template?: string;
 	console_url?: string;
+	/** Azure, GCP: the setup as CLI commands, titled `commands_title`. */
+	commands?: string;
+	commands_title?: string;
 }
 
 /**

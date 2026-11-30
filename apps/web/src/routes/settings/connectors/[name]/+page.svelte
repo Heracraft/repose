@@ -242,6 +242,12 @@
 		disconnected: 'disconnected',
 		replaced: 'replaced'
 	};
+	// The input each kind needs per scope, for a scope not set up yet.
+	const scopeInput: Record<string, string> = {
+		aws: 'role_arn',
+		azure: 'client_id',
+		grafana: 'service_account_id'
+	};
 </script>
 
 <svelte:head><title>{title(`${name} · Connectors · Settings`)}</title></svelte:head>
@@ -263,7 +269,12 @@
 					data-testid="connector-broken"
 				>
 					<p>
-						{#if c.status_reason === 'setup'}
+						{#if c.status_reason === 'setup' && c.kind === 'azure'}
+							Not set up yet. Add the federated credentials below to each identity, wait a few
+							minutes, and check again.
+						{:else if c.status_reason === 'setup' && c.kind === 'gcp'}
+							Not set up yet. Make the pool's provider with the commands below, and check again.
+						{:else if c.status_reason === 'setup'}
 							Not set up yet. Make the roles with the template below, paste their ARNs under Manage,
 							Change details, and check again.
 						{:else if c.method === 'federate'}
@@ -357,8 +368,16 @@
 					<h2 id="setup-h" class="hk-h2-app">Setup in {c.title}</h2>
 				</div>
 				<p class="lede">
-					Each scope's role trusts only its own subject, so a viewer grant cannot take the editor
-					role.
+					{#if c.kind === 'azure'}
+						Each scope's identity trusts only its own subject, so a viewer grant cannot act as the
+						editor identity.
+					{:else if c.kind === 'gcp'}
+						Each scope's principal is its own subject, so a viewer grant gets only the viewer's
+						roles.
+					{:else}
+						Each scope's role trusts only its own subject, so a viewer grant cannot take the editor
+						role.
+					{/if}
 				</p>
 				<dl class="hk-facts">
 					<div>
@@ -375,6 +394,9 @@
 							<dd>
 								<span class="mono sub">{s.sub}</span>
 								{#if s.role_name}<span class="muted">role {s.role_name}</span>{/if}
+								{#if s.client_id}<span class="muted">identity <span class="mono">{s.client_id}</span></span
+									>{/if}
+								{#if s.principal}<span class="mono sub">{s.principal}</span>{/if}
 							</dd>
 						</div>
 					{/each}
@@ -393,6 +415,29 @@
 						lang="text"
 						title="repose-connector.yaml"
 						copyLabel="Copy the template"
+						maxHeight="24rem"
+					/>
+				{/if}
+				{#if setup.commands}
+					<h3 class="hk-h4 tpl-h">{setup.commands_title}</h3>
+					<p class="lede">
+						{#if c.kind === 'azure'}
+							Run these where you are signed in to your tenant with <code>az login</code>, or add
+							the same values in the
+						{:else}
+							Run these where you are signed in with <code>gcloud auth login</code>, or make the same
+							in the
+						{/if}
+						<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- a cloud console URL -->
+						<a class="hk-link" href={setup.console_url} target="_blank" rel="noopener noreferrer"
+							>{c.kind === 'azure' ? 'Azure portal' : 'Google Cloud console'}</a
+						>. Then check again.
+					</p>
+					<CodeBlock
+						code={setup.commands}
+						lang="text"
+						title={c.kind === 'azure' ? 'azure-setup.sh' : 'gcp-setup.sh'}
+						copyLabel="Copy the commands"
 						maxHeight="24rem"
 					/>
 				{/if}
@@ -548,14 +593,20 @@
 						newName = c?.name ?? '';
 					}}>Rename</button
 				>
-				<button
-					type="button"
-					class="hk-btn-secondary hk-btn-sm"
-					onclick={() => {
-						editing = !editing;
-						draft = { ...(c?.inputs ?? {}) };
-					}}>Change details</button
-				>
+				{#if c.kind === 'github'}
+					<a class="hk-btn-secondary hk-btn-sm" href={resolve('/settings/connectors/connect/github')}
+						>Change repositories</a
+					>
+				{:else}
+					<button
+						type="button"
+						class="hk-btn-secondary hk-btn-sm"
+						onclick={() => {
+							editing = !editing;
+							draft = { ...(c?.inputs ?? {}) };
+						}}>Change details</button
+					>
+				{/if}
 				{#if c.has_token}
 					<button
 						type="button"
@@ -581,7 +632,7 @@
 				<form class="details" onsubmit={saveDetails} data-testid="details-form">
 					{#each Object.keys(draft).concat(c.scopes
 							.filter((s) => !s.ready)
-							.map( (s) => (c?.kind === 'aws' ? `${s.name}_role_arn` : `${s.name}_service_account_id`) )
+							.map((s) => `${s.name}_${scopeInput[c?.kind ?? ''] ?? 'service_account_id'}`)
 							.filter((k) => !(k in draft))) as k (k)}
 						<label class="hk-field-label" for={`d-${k}`}>{k.replaceAll('_', ' ')}</label>
 						<input

@@ -42,6 +42,7 @@ type Mint struct {
 	Kind, Scope, Name, Handle, GrantID string
 	SecondsToLive                      int64
 	Token                              string
+	Plaintext                          bool
 }
 
 // Fake is the fake proxy.
@@ -326,10 +327,20 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "name")
 			return
 		}
+		// As the proxy refuses (internal/connproxy manage.go): a relayed
+		// kind's token never goes back in clear, the binding must name the
+		// parent's connector and account, and a child lives at most a day
+		// and an hour.
+		if (req.Plaintext && req.Kind == string(connectors.KindGrafana)) || p.Kind != connectors.Kind(req.Kind) ||
+			req.Binding.ConnectorID != p.ConnectorID || (p.AccountID != "" && req.Binding.AccountID != p.AccountID) ||
+			req.SecondsToLive <= 0 || req.SecondsToLive > connectors.MaxGrantSeconds+3600 {
+			writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "bad mint request")
+			return
+		}
 		f.mu.Lock()
 		f.nextMint++
 		n := f.nextMint
-		m := Mint{Kind: req.Kind, Scope: req.Scope, Name: req.Name, Handle: fmt.Sprintf("fake-%d", n), GrantID: req.Binding.GrantID, SecondsToLive: req.SecondsToLive, Token: "minted-" + hex.EncodeToString([]byte(req.Name))}
+		m := Mint{Kind: req.Kind, Scope: req.Scope, Name: req.Name, Handle: fmt.Sprintf("fake-%d", n), GrantID: req.Binding.GrantID, SecondsToLive: req.SecondsToLive, Token: "minted-" + hex.EncodeToString([]byte(req.Name)), Plaintext: req.Plaintext}
 		for _, x := range f.mints {
 			if x.Name == req.Name {
 				f.mu.Unlock()
