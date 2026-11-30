@@ -19,9 +19,9 @@ const cfAcct = "0123456789abcdef0123456789abcdef"
 type cloudflareDouble struct {
 	noResources bool // the account lists no "Account Resources Read"
 	mu          sync.Mutex
-	created []map[string]any // each create's body
-	live    map[string]string
-	n       int
+	created     []map[string]any // each create's body
+	live        map[string]string
+	n           int
 }
 
 var cfGroups = []map[string]string{
