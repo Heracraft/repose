@@ -95,7 +95,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	// scope; the ARNs go in with Change details once the roles trust it.
 	await page.goto('/settings/connectors/connect/aws');
 	await expect(page.getByLabel(/Viewer role ARN/)).toHaveCount(0);
-	await expect(page.getByTestId('connect-next')).toBeVisible();
+	await expect(page.getByText('Connect here first')).toBeVisible();
 	await shots(page, 'connect-aws');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page).toHaveURL('/settings/connectors/aws');

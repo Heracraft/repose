@@ -115,12 +115,6 @@
 						/>
 					</div>
 				{/each}
-				{#if kind.method === 'federate'}
-					<p class="hint" data-testid="connect-next">
-						The next page gives a CloudFormation template that makes one role per scope. Paste the
-						role ARNs it prints there.
-					</p>
-				{/if}
 				{#if kind.has_token}
 					<div class="field">
 						<label for="cn-token" class="hk-field-label">Token</label>
