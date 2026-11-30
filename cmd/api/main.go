@@ -110,14 +110,14 @@ func probe(cfg app.Config) int {
 func checkAbuseList(in io.Reader, out io.Writer) int {
 	b, err := io.ReadAll(io.LimitReader(in, 1<<20))
 	if err != nil {
-		fmt.Fprintln(out, "check-abuse-list:", err)
+		_, _ = fmt.Fprintln(out, "check-abuse-list:", err)
 		return 2
 	}
 	l, bad := abuse.Parse(string(b))
 	n, p, w := l.Counts()
-	fmt.Fprintf(out, "%d names, %d prefixes, %d watch\n", n, p, w)
+	_, _ = fmt.Fprintf(out, "%d names, %d prefixes, %d watch\n", n, p, w)
 	if len(bad) > 0 {
-		fmt.Fprintf(out, "lines left out: %v\n", bad)
+		_, _ = fmt.Fprintf(out, "lines left out: %v\n", bad)
 		return 1
 	}
 	return 0
