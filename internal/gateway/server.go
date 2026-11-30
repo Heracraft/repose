@@ -91,11 +91,14 @@ type Config struct {
 	// the handshake, MaxAuthPerIP one source's share of those (I-435).
 	MaxConns        int
 	MaxConnsPerUser int
-	MaxPreAuth      int
-	MaxAuthPerIP    int
-	AuthTimeout     time.Duration
-	MaxAuthTries    int
-	DialTimeout     time.Duration
+	// MaxChannelsPerUser caps one user's relayed channels across all
+	// connections (DefaultMaxChannelsPerUser when zero).
+	MaxChannelsPerUser int
+	MaxPreAuth         int
+	MaxAuthPerIP       int
+	AuthTimeout        time.Duration
+	MaxAuthTries       int
+	DialTimeout        time.Duration
 	// WakeTimeout is how long the dial waits for a machine that rests to
 	// be resumed, before and on top of DialTimeout (DECISIONS I-818).
 	// Separate on purpose: a wake held inside DialTimeout would eat the
@@ -136,8 +139,10 @@ type Gateway struct {
 	conns   connCounter
 	preAuth connCounter
 	users   *keyedCounter
-	wg      sync.WaitGroup
-	log     *slog.Logger
+	// channels is each user's relayed channels (MaxChannelsPerUser).
+	channels *keyedCounter
+	wg       sync.WaitGroup
+	log      *slog.Logger
 
 	// sessions are the open relays, so a revocation can end them (I-436).
 	sessMu   sync.Mutex
@@ -164,6 +169,9 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	if cfg.MaxConnsPerUser == 0 {
 		cfg.MaxConnsPerUser = DefaultMaxConnsPerUser
+	}
+	if cfg.MaxChannelsPerUser == 0 {
+		cfg.MaxChannelsPerUser = DefaultMaxChannelsPerUser
 	}
 	if cfg.MaxPreAuth == 0 {
 		cfg.MaxPreAuth = DefaultMaxPreAuth
@@ -220,6 +228,7 @@ func New(cfg Config) (*Gateway, error) {
 		conns:    connCounter{max: cfg.MaxConns},
 		preAuth:  connCounter{max: cfg.MaxPreAuth},
 		users:    newKeyedCounter(cfg.MaxConnsPerUser),
+		channels: newKeyedCounter(cfg.MaxChannelsPerUser),
 		log:      cfg.Log,
 		sessions: map[*session]struct{}{},
 
@@ -492,6 +501,7 @@ func (g *Gateway) HandleConn(ctx context.Context, c net.Conn) {
 		handle:    rec.handle,
 		serial:    rec.serial,
 		validTo:   rec.validBefore,
+		user:      rec.user,
 		id:        newSessionID(),
 		prefix:    prefix,
 		startedAt: g.cfg.Clock(),

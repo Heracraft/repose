@@ -23,8 +23,18 @@ import (
 // the name and add a suffix (xmrig-notls, cpuminer-opt, xmr-stak-rx,
 // lolMiner). Each is long enough that no common developer tool starts
 // with it. Keep it to names any public list already carries.
-const defaultSpec = `xmrig* xmr-stak* cpuminer* minerd* ccminer* cgminer* bfgminer*
-ethminer* t-rex* nbminer* lolminer* phoenixminer*`
+const defaultSpec = `xmrig*
+xmr-stak*
+cpuminer*
+minerd*
+ccminer*
+cgminer*
+bfgminer*
+ethminer*
+t-rex*
+nbminer*
+lolminer*
+phoenixminer*`
 
 // Default is the shipped list.
 var Default = mustParse(defaultSpec)
@@ -37,70 +47,70 @@ type List struct {
 	watch    map[string]bool
 }
 
-// maxName is the longest process name /proc/<pid>/stat gives.
+// maxName is the longest process name /proc/<pid>/stat gives, in bytes.
 const maxName = 15
 
 // minPrefix keeps a prefix from matching most of a guest ("x*").
 const minPrefix = 4
 
-// Parse reads a list. Entries are separated by spaces, commas or new
-// lines, and a "#" starts a comment to the end of its line:
+// Parse reads a list, one entry a line:
 //
-//	name      a miner, matched exactly
-//	name*     a miner, matched as a prefix (at least 4 characters)
-//	watch:name  kept in a sample below the top by CPU; nothing is stopped
+//	name        a miner, matched exactly
+//	name*       a miner, matched as a prefix (at least 4 bytes)
+//	watch:name  kept in stored samples below the top by CPU; nothing is stopped
 //
-// Names are compared in lower case and are at most 15 characters, the
-// most a process name can carry.
-func Parse(spec string) (*List, error) {
-	l := &List{names: map[string]bool{}, watch: map[string]bool{}}
-	for _, line := range strings.Split(spec, "\n") {
-		line, _, _ = strings.Cut(line, "#")
-		for _, tok := range strings.FieldsFunc(line, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\r' }) {
-			if err := l.add(strings.ToLower(tok)); err != nil {
-				return nil, err
-			}
+// A name is what a process may call itself, so any bytes but NUL and a
+// new line, spaces, colons, slashes and brackets included (kworker/0:0,
+// [kthreadd]), at most 15. Space around an entry is trimmed, an empty
+// line or one starting with "#" is skipped, and names compare in lower
+// case. A line that is not an entry is left out and its number (from 1)
+// returned in bad; the rest of the list still holds, so a typo never
+// stops the api (DECISIONS I-1826).
+func Parse(spec string) (l *List, bad []int) {
+	l = &List{names: map[string]bool{}, watch: map[string]bool{}}
+	for i, line := range strings.Split(spec, "\n") {
+		line = strings.Trim(line, " \t\r")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if !l.add(strings.ToLower(line)) {
+			bad = append(bad, i+1)
 		}
 	}
 	sort.Strings(l.prefixes)
-	return l, nil
+	return l, bad
 }
 
-func (l *List) add(tok string) error {
+func (l *List) add(tok string) bool {
 	watch := false
 	if rest, ok := strings.CutPrefix(tok, "watch:"); ok {
-		watch, tok = true, rest
+		watch, tok = true, strings.TrimLeft(rest, " \t")
 	}
 	prefix := false
 	if rest, ok := strings.CutSuffix(tok, "*"); ok && !watch {
 		prefix, tok = true, rest
 	}
-	if tok == "" || len(tok) > maxName {
-		return fmt.Errorf("abuse list: %q must be 1 to %d characters", tok, maxName)
-	}
-	for _, r := range tok {
-		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && !strings.ContainsRune("-_.+", r) {
-			return fmt.Errorf("abuse list: %q may hold only letters, digits and - _ . +", tok)
-		}
+	if tok == "" || len(tok) > maxName || strings.IndexByte(tok, 0) >= 0 {
+		return false
 	}
 	switch {
 	case watch:
 		l.watch[tok] = true
 	case prefix:
 		if len(tok) < minPrefix {
-			return fmt.Errorf("abuse list: prefix %q* is shorter than %d characters", tok, minPrefix)
+			return false
 		}
 		l.prefixes = append(l.prefixes, tok)
 	default:
 		l.names[tok] = true
 	}
-	return nil
+	return true
 }
 
 func mustParse(spec string) *List {
-	l, err := Parse(spec)
-	if err != nil {
-		panic(err)
+	l, bad := Parse(spec)
+	if len(bad) > 0 {
+		panic(fmt.Sprintf("abuse: the shipped list has bad lines %v", bad))
 	}
 	return l
 }

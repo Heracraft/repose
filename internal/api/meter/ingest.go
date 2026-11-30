@@ -266,11 +266,14 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 				break
 			}
 			comm := store.CleanText(p.Comm, maxComm)
-			if comm == "" || seen[comm] || (n >= storedProcs && !i.Watched(comm)) {
+			watchedOnly := n >= storedProcs
+			if comm == "" || seen[comm] || (watchedOnly && !i.Watched(comm)) {
 				continue
 			}
 			seen[comm] = true
-			batch.Queue("insert into proc_samples (ts, project_id, comm, cpu_ns, rss) values ($1,$2,$3,$4,$5) on conflict do nothing", ts, pid, comm, int64(p.CpuNsDelta), int64(p.RssBytes))
+			// A row below the top is the abuse list's alone, and the
+			// user's samples never show it (cr-sec P2-1).
+			batch.Queue("insert into proc_samples (ts, project_id, comm, cpu_ns, rss, watched) values ($1,$2,$3,$4,$5,$6) on conflict do nothing", ts, pid, comm, int64(p.CpuNsDelta), int64(p.RssBytes), watchedOnly)
 		}
 	}
 	return i.pool.SendBatch(ctx, batch).Close()

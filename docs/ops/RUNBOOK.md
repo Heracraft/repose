@@ -1502,9 +1502,23 @@ miner (I-239): the stop op took a snapshot, the user got an
    when this was the third stop in 24 hours (starts are refused).
 2. A false positive (a tool that happens to share a miner's name) is
    `repose-admin abuse clear <project>` and a note to the user; add the
-   name out of `internal/abuse` (or make it exact-only) if it is a real tool.
+   name out of `internal/abuse` or `ABUSE_LIST` (or make it exact-only) if
+   it is a real tool.
 3. A real miner: `repose-admin users suspend <handle> --reason "mining"`.
    The api never suspends by itself.
+
+## AbuseListBadLines
+
+api-grpc left out lines of `ABUSE_LIST` that are not entries (I-1826).
+The rest of the list holds; nothing stopped.
+
+1. The start log line `event=abuse_list` lists `bad_lines` by number.
+2. Fix those lines in Coolify. One entry a line: `name`, `name*` (a
+   prefix of 4 bytes or more) or `watch:name`; at most 15 bytes.
+3. Check the new value before saving it: `printf '%s' "$VALUE" |
+   docker run --rm -i <api image> -check-abuse-list` prints the counts
+   and the bad line numbers, and exits 1 when there are any.
+4. Redeploy api-grpc; the alert clears when the gauge reads 0.
 
 ## BusyUnattended
 

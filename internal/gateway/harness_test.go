@@ -64,6 +64,7 @@ func (s *syncBuffer) String() string {
 type harnessOpts struct {
 	maxConns        int
 	maxConnsPerUser int
+	maxChannels     int
 	maxPreAuth      int
 	maxAuthPerIP    int
 	// users, when set, are the fake api's accounts by bearer token; it
@@ -135,20 +136,21 @@ func newHarness(t *testing.T, o harnessOpts) *harness {
 	_, gwKey := genKey(t)
 	h.metrics = obsmetrics.NewGatewayMetrics(obsmetrics.New(obs.ComponentGateway))
 	gw, err := New(Config{
-		API:               client,
-		HostKey:           hostSigner,
-		GatewayKey:        gwKey,
-		MaxConns:          o.maxConns,
-		MaxConnsPerUser:   o.maxConnsPerUser,
-		MaxPreAuth:        o.maxPreAuth,
-		MaxAuthPerIP:      o.maxAuthPerIP,
-		AuthTimeout:       o.authTimeout,
-		Keepalive:         o.keepalive,
-		RevocationRefresh: o.revRefresh,
-		DialTimeout:       o.dialTimeout,
-		Log:               slog.New(slog.NewJSONHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Metrics:           h.metrics,
-		Clock:             func() time.Time { return time.Now().Add(time.Duration(h.offset.Load()) * time.Second) },
+		API:                client,
+		HostKey:            hostSigner,
+		GatewayKey:         gwKey,
+		MaxConns:           o.maxConns,
+		MaxConnsPerUser:    o.maxConnsPerUser,
+		MaxChannelsPerUser: o.maxChannels,
+		MaxPreAuth:         o.maxPreAuth,
+		MaxAuthPerIP:       o.maxAuthPerIP,
+		AuthTimeout:        o.authTimeout,
+		Keepalive:          o.keepalive,
+		RevocationRefresh:  o.revRefresh,
+		DialTimeout:        o.dialTimeout,
+		Log:                slog.New(slog.NewJSONHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Metrics:            h.metrics,
+		Clock:              func() time.Time { return time.Now().Add(time.Duration(h.offset.Load()) * time.Second) },
 		Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			h.mu.Lock()
 			target, ok := h.dials[addr]

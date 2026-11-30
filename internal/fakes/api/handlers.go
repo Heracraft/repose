@@ -2007,6 +2007,11 @@ func (f *Fake) restoreSnapshot(w http.ResponseWriter, r *http.Request) *apiError
 	if e := decodeBody(r, &body, true); e != nil {
 		return e
 	}
+	// A token bound to one project makes no other, as the api refuses
+	// (DECISIONS I-1828).
+	if t := tokenFrom(r); t != nil && t.Project != nil && body.AsNewProject != "" {
+		return errf("forbidden", "this token is for one project; a copy is a new project").withDetail(map[string]any{"reason": "token_project", "project_id": t.Project.ID})
+	}
 	u := userFrom(r)
 	p, e := f.projectAny(u, r.PathValue("id"))
 	if e != nil {

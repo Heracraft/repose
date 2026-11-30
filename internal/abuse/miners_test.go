@@ -1,6 +1,7 @@
 package abuse
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -44,14 +45,15 @@ func TestMinerName(t *testing.T) {
 
 // The operator's list adds to the default without a release (I-1826).
 func TestOperatorListExtendsDefault(t *testing.T) {
-	op, err := Parse("# rented-machine malware\nfoominer*, barbaz\n watch:scanthing  # only kept in samples\n")
-	if err != nil {
-		t.Fatal(err)
+	op, bad := Parse("# rented-machine malware\nfoominer*\r\n  barbaz  \nwatch:scanthing\nkworker/0:0\n[kthreadd]\nweb content\n")
+	if len(bad) != 0 {
+		t.Fatalf("bad lines %v", bad)
 	}
 	l := Default.With(op)
 	for comm, want := range map[string]bool{
 		"FooMiner-X": true, "foominer": true, "barbaz": true, "barbaz2": false,
 		"scanthing": false, "xmrig": true, "node": false,
+		"kworker/0:0": true, "kworker/1:0": false, "[kthreadd]": true, "Web Content": true,
 	} {
 		if _, got := l.MinerName(comm); got != want {
 			t.Errorf("MinerName(%q) = %v, want %v", comm, got, want)
@@ -66,30 +68,34 @@ func TestOperatorListExtendsDefault(t *testing.T) {
 	if _, ok := Default.MinerName("foominer"); ok || Default.Watched("scanthing") {
 		t.Fatal("the default list holds an operator name")
 	}
-	if n, p, w := op.Counts(); n != 1 || p != 1 || w != 1 {
-		t.Fatalf("Counts = %d %d %d, want 1 1 1", n, p, w)
+	if n, p, w := op.Counts(); n != 4 || p != 1 || w != 1 {
+		t.Fatalf("Counts = %d %d %d, want 4 1 1", n, p, w)
 	}
 	if Default.With(nil) != Default {
 		t.Fatal("With(nil) is not the list itself")
 	}
 }
 
-func TestParseRefusesWhatCannotBeAProcessName(t *testing.T) {
-	for _, spec := range []string{
-		"abc*",              // a prefix this short takes half a guest
-		"*",                 // empty
-		"watch:",            // empty
-		"sixteen-letters-x", // longer than a process name
-		"bad/name",
-		"spaced\x00name",
-		"UPPER$",
-	} {
-		if _, err := Parse(spec); err == nil {
-			t.Errorf("Parse(%q) accepted", spec)
+// cr-sec P1-1: a bad line is left out by number and the rest still holds;
+// nothing about it is fatal, and the entry's text is not returned.
+func TestParseKeepsTheGoodLinesAndNumbersTheBad(t *testing.T) {
+	spec := "abc*\nkinsing\n*\nwatch:\nsixteen-bytes-xx\nsysrv\nnul\x00name\n"
+	l, bad := Parse(spec)
+	if want := []int{1, 3, 4, 5, 7}; fmt.Sprint(bad) != fmt.Sprint(want) {
+		t.Fatalf("bad = %v, want %v", bad, want)
+	}
+	for _, c := range []string{"kinsing", "sysrv"} {
+		if _, ok := l.MinerName(c); !ok {
+			t.Errorf("%s, a good line beside bad ones, is not on the list", c)
 		}
 	}
-	if l, err := Parse(""); err != nil || len(l.Entries()) != 0 {
-		t.Fatalf("Parse(\"\") = %v, %v", l, err)
+	if l, bad := Parse(""); len(bad) != 0 || len(l.Entries()) != 0 {
+		t.Fatalf("Parse(\"\") = %v, %v", l.Entries(), bad)
+	}
+	// The old space-separated form is one line too long, so it is
+	// numbered rather than read as something else.
+	if _, bad := Parse("kinsing sysrv xmrminer"); len(bad) != 1 {
+		t.Fatalf("a space-separated line: bad = %v", bad)
 	}
 }
 

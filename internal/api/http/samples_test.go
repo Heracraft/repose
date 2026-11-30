@@ -1,6 +1,8 @@
 package httpapi_test
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -304,5 +306,34 @@ func TestDesignTwoMacMachineDrawsAgainstItsVM(t *testing.T) {
 	pts := s.body["points"].([]any)
 	if len(pts) == 0 || pts[len(pts)-1].(map[string]any)["cpu"] != 0.25 {
 		t.Fatalf("points %v, want one of the VM's four vCPUs, 0.25", pts)
+	}
+}
+
+// cr-sec P2-1 (I-1826): a row stored only because the abuse list watches
+// it never shows in the user's samples, so a tenant cannot run candidate
+// names and read back which ones the operator watches.
+func TestSamplesLeaveOutWatchedOnlyRows(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	tok := e.signIn(t, "sub-watchprobe", "watchprobe")
+	r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "probe", "class": "small"})
+	id := r.body["id"].(string)
+	e.waitOp(t, r)
+	for _, p := range []struct {
+		comm    string
+		cpu     int64
+		watched bool
+	}{{"node", 1e9, false}, {"scanthing", 900e9, true}} {
+		if _, err := e.h.Pool.Exec(ctx, "insert into proc_samples (ts, project_id, comm, cpu_ns, rss, watched) values ($1, $2, $3, $4, 1, $5)",
+			time.Now().Add(-time.Minute), id, p.comm, p.cpu, p.watched); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r = e.do(t, tok, "GET", "/projects/"+id+"/samples", nil)
+	if r.status != 200 {
+		t.Fatalf("samples: %d %s", r.status, r.raw)
+	}
+	if strings.Contains(string(r.raw), "scanthing") || !strings.Contains(string(r.raw), `"node"`) {
+		t.Fatalf("samples: %s", r.raw)
 	}
 }

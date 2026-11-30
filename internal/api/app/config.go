@@ -76,6 +76,8 @@ type Config struct {
 	// to the shipped list (internal/abuse, DECISIONS I-1826). It lives in
 	// the deployment's environment, never in this repository.
 	AbuseList *miners.List
+	// AbuseListBad is the numbers of ABUSE_LIST's lines left out.
+	AbuseListBad []int
 	// Dev enables the in-memory Key Vault and self-issued certificates;
 	// it is refused unless REPOSE_DEV=1 and never in a container with a
 	// KEYVAULT_URL.
@@ -142,11 +144,10 @@ func FromEnv() (Config, error) {
 	}
 	c.SeatsTotal = seats
 	c.WaitlistPercentSet = os.Getenv("WAITLIST_PERCENT") != ""
-	al, err := miners.Parse(os.Getenv("ABUSE_LIST"))
-	if err != nil {
-		return c, fmt.Errorf("ABUSE_LIST: %w", err)
-	}
-	c.AbuseList = miners.Default.With(al)
+	// A bad line never stops the api (cr-sec P1-1): it is left out and
+	// its number logged and counted at start.
+	al, bad := miners.Parse(os.Getenv("ABUSE_LIST"))
+	c.AbuseList, c.AbuseListBad = miners.Default.With(al), bad
 	if c.ReplicaID == "" {
 		h, err := os.Hostname()
 		if err != nil || h == "" {

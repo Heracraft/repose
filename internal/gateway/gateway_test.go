@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
@@ -812,11 +813,70 @@ func TestOneBannerPerRefusal(t *testing.T) {
 	t.Logf("banners: %q", banners)
 }
 
-// lb-sec F1 (ENG-284): one connection relays at most maxChannels channels
-// at once. Each holds up to a 2 MiB window on the edge, so a user who
-// opened thousands and never read could hold the edge's memory for every
-// tenant. A channel closed gives its slot back.
-func TestChannelCapPerConnection(t *testing.T) {
+// lb-sec F1 (ENG-284, cr-sec P2-2): a user's connections together relay
+// at most MaxChannelsPerUser channels. Each can hold two 2 MiB windows on
+// the edge while a side does not read, so without a budget one user could
+// pin the edge's memory for every tenant. The budget spans connections, so
+// opening more connections gains nothing, and a closed channel gives its
+// slot back.
+func TestChannelBudgetPerUserAcrossConnections(t *testing.T) {
+	const budget = 6
+	h := newHarness(t, harnessOpts{maxChannels: budget})
+	echo := echoServer(t)
+	_, key := genKey(t)
+	cert := h.userCert(t, key, []string{h.project.ID}, time.Hour)
+	var clients []*ssh.Client
+	for range 2 {
+		c, _, err := h.dial(h.login, cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients = append(clients, c)
+		defer func() { _ = c.Close() }()
+	}
+	var held []net.Conn
+	defer func() {
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	}()
+	for i := 0; i < budget; i++ {
+		conn, err := clients[i%2].Dial("tcp", echo)
+		if err != nil {
+			t.Fatalf("channel %d: %v", i, err)
+		}
+		held = append(held, conn)
+	}
+	for _, c := range clients {
+		_, err := c.Dial("tcp", echo)
+		var oe *ssh.OpenChannelError
+		if !errors.As(err, &oe) || oe.Reason != ssh.ResourceShortage || !strings.Contains(oe.Message, "close some port forwards") {
+			t.Fatalf("past the budget: err = %v, want a resource shortage that says what to do", err)
+		}
+	}
+	if got := testutil.ToFloat64(h.metrics.ChannelsRefusedTotal); got != 2 {
+		t.Fatalf("channels_refused_total = %v, want 2", got)
+	}
+	_ = held[0].Close()
+	held = held[1:]
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := clients[1].Dial("tcp", echo)
+		if err == nil {
+			held = append(held, conn)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a closed channel's slot never came back: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// cr-sec P2-2: one ControlMaster connection carries shells, forwards and
+// a database pool together; with the default budget it opens well past
+// the 64 the first cap allowed.
+func TestOneConnectionCarriesAPoolOfForwards(t *testing.T) {
 	h := newHarness(t, harnessOpts{})
 	echo := echoServer(t)
 	_, key := genKey(t)
@@ -831,30 +891,11 @@ func TestChannelCapPerConnection(t *testing.T) {
 			_ = conn.Close()
 		}
 	}()
-	for i := 0; i < maxChannels; i++ {
+	for i := 0; i < 150; i++ {
 		conn, err := c.Dial("tcp", echo)
 		if err != nil {
-			t.Fatalf("channel %d: %v", i, err)
+			t.Fatalf("channel %d on one connection: %v", i, err)
 		}
 		held = append(held, conn)
-	}
-	_, err = c.Dial("tcp", echo)
-	var oe *ssh.OpenChannelError
-	if !errors.As(err, &oe) || oe.Reason != ssh.ResourceShortage {
-		t.Fatalf("channel %d: err = %v, want a resource shortage", maxChannels+1, err)
-	}
-	_ = held[0].Close()
-	held = held[1:]
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		conn, err := c.Dial("tcp", echo)
-		if err == nil {
-			held = append(held, conn)
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("a closed channel's slot never came back: %v", err)
-		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }

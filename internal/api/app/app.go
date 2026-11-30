@@ -174,10 +174,16 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	a.engine = ops.New(a.pool, a.hostMgr, a.ca, a.sec, a.logs, a.events, a.m, log, ops.Config{BaseRef: cfg.BaseRef})
 	a.abuse = abuse.New(a.pool, a.engine, a.events, a.m, log)
 	if cfg.AbuseList != nil {
-		// The operator's names reach no log, only their counts (I-1826).
+		// The operator's names reach no log, only their counts and the
+		// numbers of the lines left out (I-1826).
 		a.abuse.List, a.meterIn.Watched = cfg.AbuseList, cfg.AbuseList.Watched
 		n, p, w := cfg.AbuseList.Counts()
-		log.Info("abuse list", "event", "abuse_list", "names", n, "prefixes", p, "watch", w)
+		a.m.AbuseListBadLines.Set(float64(len(cfg.AbuseListBad)))
+		if len(cfg.AbuseListBad) > 0 {
+			log.Warn("abuse list lines left out", "event", "abuse_list", "names", n, "prefixes", p, "watch", w, "bad_lines", cfg.AbuseListBad)
+		} else {
+			log.Info("abuse list", "event", "abuse_list", "names", n, "prefixes", p, "watch", w)
+		}
 	}
 	a.questions = questions.New(a.pool, a.events, a.hostMgr, log)
 	a.questions.Metrics = a.m

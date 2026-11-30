@@ -498,14 +498,21 @@ ethminer*  t-rex*  nbminer*  lolminer*  phoenixminer*
 
 Every other name is the operator's, in the api's `ABUSE_LIST` environment
 variable on the deployment (DECISIONS I-1826), never in this repository: a
-list in the source is a list an abuser renames around. Its syntax is the
-block above plus exact names (`name`) and names only kept in samples
-(`watch:name`), separated by spaces, commas or new lines. The api refuses
-to start on an entry that cannot be a process name, and logs only how many
-entries it read. The operator's names never reach a guest, whose root could
-read them: guestd sends its top fifty by CPU, the names above, then the
-next names by CPU up to hostd's cap of 128, and the api matches the
-operator's names across all of it and stores the top fifty and the watched.
+list in the source is a list an abuser renames around. The lists this
+repository shipped before I-1826 are in its public history, so the move
+protects the names added from then on. The value holds one entry a line:
+`name` stops a guest on an exact match, `name*` on a prefix of 4 bytes or
+more, `watch:name` only keeps the name in stored samples. A name is any
+bytes but NUL and a new line, at most 15 (`kworker/0:0`, `[kthreadd]`). A
+line that is not an entry is left out: the api starts with the rest, logs
+the line's number and never its text, and the `AbuseListBadLines` alert
+fires; `api -check-abuse-list` checks a value before it is saved. The
+operator's names never reach a guest, whose root could read them: guestd
+sends its top fifty by CPU, the names above and the ones it kept before
+I-1826, then the next names by CPU up to hostd's cap of 128, and the api
+matches the operator's names across all of it. It stores the top fifty and
+the matched names, and marks the rows kept only for the list, which the
+user's own samples leave out so a tenant cannot read the list back.
 `TestWatchListMatchesSecurityDoc` checks this block against the code.
 
 The matching reads the name only, as the sample always has. The same

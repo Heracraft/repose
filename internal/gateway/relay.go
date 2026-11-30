@@ -37,8 +37,8 @@ type session struct {
 
 	startedAt time.Time
 	relays    sync.WaitGroup
-	// open counts the channels relayed now, both ways (maxChannels).
-	open     atomic.Int64
+	// user keys the user's channel budget (Gateway.channels).
+	user     string
 	guest    ssh.Conn
 	toGuest  atomic.Int64
 	toClient atomic.Int64
@@ -426,23 +426,24 @@ func (s *session) reject(nc ssh.NewChannel, reason ssh.RejectionReason, msg stri
 	}
 }
 
-// maxChannels is the most channels one connection relays at once, both
-// ways together. Each can hold a 2 MiB window on the edge while the far
-// side does not read, so without a cap one user's connection could hold
-// the edge's memory for every tenant (ENG-284). An interactive session,
-// its port forwards and a few scp runs use well under it.
-const maxChannels = 64
-
-// claim takes one of the connection's channel slots; release gives it back.
+// claim takes one of the user's channel slots, shared by all of the
+// user's connections (DefaultMaxChannelsPerUser); release gives it back.
 func (s *session) claim() bool {
-	if s.open.Add(1) > maxChannels {
-		s.open.Add(-1)
-		return false
+	if s.gw.channels.acquire(s.user) {
+		return true
 	}
-	return true
+	s.gw.cfg.Metrics.ChannelsRefusedTotal.Inc()
+	s.log.Warn("channel refused: the user's channel budget is full", "event", "channel_refused", "limit", s.gw.cfg.MaxChannelsPerUser)
+	return false
 }
 
-func (s *session) release() { s.open.Add(-1) }
+func (s *session) release() { s.gw.channels.release(s.user) }
+
+// msgChannels is the refusal OpenSSH prints as "open failed: resource
+// shortage: ..." on the client that asked.
+func (s *session) msgChannels() string {
+	return fmt.Sprintf("repose: you have %d channels open across your connections; close some port forwards and try again", s.gw.cfg.MaxChannelsPerUser)
+}
 
 // clientChannel relays a channel the client opened to the guest.
 func (s *session) clientChannel(ctx context.Context, nc ssh.NewChannel) {
@@ -451,7 +452,7 @@ func (s *session) clientChannel(ctx context.Context, nc ssh.NewChannel) {
 		return
 	}
 	if !s.claim() {
-		s.reject(nc, ssh.ResourceShortage, fmt.Sprintf("at most %d channels at once on one connection", maxChannels))
+		s.reject(nc, ssh.ResourceShortage, s.msgChannels())
 		return
 	}
 	relayed := false
@@ -493,7 +494,7 @@ func (s *session) guestChannel(ctx context.Context, nc ssh.NewChannel) {
 		return
 	}
 	if !s.claim() {
-		s.reject(nc, ssh.ResourceShortage, fmt.Sprintf("at most %d channels at once on one connection", maxChannels))
+		s.reject(nc, ssh.ResourceShortage, s.msgChannels())
 		return
 	}
 	relayed := false

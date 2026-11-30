@@ -509,4 +509,10 @@ func TestIngestStoresTheTopAndTheWatchedOnly(t *testing.T) {
 	if n != 52 || fill != 0 || watched != 2 {
 		t.Fatalf("stored %d rows, %d fill, %d watched; want 52, 0, 2", n, fill, watched)
 	}
+	// Rows kept only for the list are marked, so the user's samples
+	// leave them out (cr-sec P2-1).
+	var marked int
+	if err := pool.QueryRow(ctx, `select count(*) from proc_samples where project_id = $1 and watched`, pid).Scan(&marked); err != nil || marked != 2 {
+		t.Fatalf("%d rows marked watched (%v), want 2", marked, err)
+	}
 }

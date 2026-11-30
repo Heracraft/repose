@@ -236,7 +236,9 @@ func TestWatchListIsNotEmpty(t *testing.T) {
 		t.Fatal("Watched does not agree with the list")
 	}
 	// A miner the api stops a guest for is watched in any spelling (I-239).
-	for _, comm := range []string{"lolMiner", "xmrig-notls", "PhoenixMiner", "cpuminer-opt"} {
+	// cr-sec P3-2: and the names guestd kept before I-1826, all public
+	// already, still survive the trim.
+	for _, comm := range []string{"lolMiner", "xmrig-notls", "PhoenixMiner", "cpuminer-opt", "kinsing", "kdevtmpfsi", "SRBMiner-MULTI", "masscan", "hashcat", "tsm"} {
 		if !Watched(comm) {
 			t.Errorf("Watched(%q) = false", comm)
 		}
