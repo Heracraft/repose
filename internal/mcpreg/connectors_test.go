@@ -81,7 +81,7 @@ func TestConnectorsProjectMCPWinsForClaude(t *testing.T) {
 	home, root := t.TempDir(), t.TempDir()
 	writeFile(t, filepath.Join(home, ".repose/checkout"), "app\n")
 	writeFile(t, filepath.Join(home, "app/.mcp.json"), `{"mcpServers":{"coolify":{"command":"x"}}}`)
-	writeFile(t, filepath.Join(root, "connectors.json"), `{"version":1,"connectors":{"coolify":{"id":"c1","kind":"coolify","transport":"relay","grant":"none","state":"ok"}}}`)
+	writeFile(t, filepath.Join(root, "connectors.json"), `{"version":1,"mcpServers":{"coolify":{"command":"repose-mcp","args":["connector","coolify"]}},"connectors":{"coolify":{"id":"c1","kind":"coolify","transport":"relay","grant":"none","state":"ok"}}}`)
 	p := Paths{Home: home, Platform: filepath.Join(root, "none.json"), SecretsDir: filepath.Join(root, "s"), SocketDir: root, Etc: root, Connectors: filepath.Join(root, "connectors.json")}
 	r := Load(p)
 	claude := r.Render("claude")
@@ -114,6 +114,19 @@ func TestReservedAgreesWithConnectors(t *testing.T) {
 	for _, w := range []string{"connector", "git-credential"} {
 		if !connectors.Reserved(w) {
 			t.Errorf("repose-mcp's word %s is not a reserved connector name", w)
+		}
+	}
+}
+
+// TestConnectorWithoutMCPEntryIsNotRendered: a connector guestd wrote with
+// no mcpServers entry (a kind with no MCP server) reaches no agent.
+func TestConnectorWithoutMCPEntryIsNotRendered(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(root, "connectors.json"), `{"version":1,"mcpServers":{},"connectors":{"gcp":{"id":"c9","kind":"gcp","transport":"local","grant":"live","state":"ok"}}}`)
+	p := Paths{Home: home, Platform: filepath.Join(root, "none.json"), SecretsDir: filepath.Join(root, "s"), SocketDir: root, Etc: root, Connectors: filepath.Join(root, "connectors.json")}
+	for _, a := range Agents {
+		if v := Load(p).Render(a).User["gcp"]; v != nil {
+			t.Fatalf("%s got gcp: %v", a, v)
 		}
 	}
 }

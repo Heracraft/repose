@@ -57,6 +57,11 @@ func (r *Registry) loadConnectors(p Paths) {
 	}
 	r.Connectors = map[string]connectors.GuestEntry{}
 	for name, e := range gf.Connectors {
+		// A connector renders only with its mcpServers entry: guestd leaves
+		// that out for a kind with no MCP server (GCP until measured).
+		if _, mcp := gf.MCPServers[name]; !mcp {
+			continue
+		}
 		if connectors.ValidName(name) && !Reserved[name] {
 			r.Connectors[name] = e
 		}

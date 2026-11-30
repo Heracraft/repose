@@ -37,6 +37,10 @@ in
     # answers nothing and git prompts (I-526).
     credential."https://github.com".helper = lib.mkDefault "!gh auth git-credential";
     credential."https://gist.github.com".helper = lib.mkDefault "!gh auth git-credential";
+    # The GitHub connector's helpers (DECISIONS I-1860), written by
+    # guestd; git skips a missing file, and the file resets GitHub's
+    # helpers itself, so the sorted section order does not matter.
+    include.path = lib.mkDefault "/run/repose/connectors/gitconfig";
     # I-527. No rerere, zdiff3 or fetch.prune: those are taste.
     init.defaultBranch = lib.mkDefault "main";
     push.autoSetupRemote = lib.mkDefault true;
