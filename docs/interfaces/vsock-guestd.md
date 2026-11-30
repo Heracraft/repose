@@ -73,13 +73,19 @@ to 1 KB. Since I-1676 the payload may also carry `session_id` (the agent's
 own conversation id, `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`) and `inbox`
 (Claude Code's `CLAUDE_CODE_MESSAGING_SOCKET` path, as `repose-hook` read
 it from its own environment; never the token); an older guestd ignores
-both. Since I-1774 a windowless `prompt` from an app's own CLI (the
-process found as the nearest non-shell ancestor, Claude Desktop's
-version-named binary), not within 2 minutes of a delivery guestd made to
-that process's inbox (`Watcher.TakeDelivered`, set by `say`, I-1766), moves
-`GuestSignals.last_input_unix` to its time, as a tmux client's input
-does (I-1272). A prompt from an agent's own binary outside tmux (`claude
--p` from a script, a Remote Control session) does not. A `resume` (I-690) is a turn the agent started on its own: it marks
+both. Since I-1774 a windowless Claude `prompt` from Claude Desktop's
+CLI (the process found as the nearest non-shell ancestor, whose comm has
+Desktop's `<version>-<build>` shape and whose binary, where its exe link
+reads, is in a `ccd-cli` directory) moves `GuestSignals.last_input_unix`
+to its time, as a tmux client's input does (I-1272), unless it is a
+message guestd delivered to that process's inbox (`Watcher.TakeDelivered`,
+I-1766: armed before the post, taken back if the post fails, kept in
+`agents.json`, held while the session works and cleared by its turn
+end). A prompt from any other process outside tmux (`claude -p` from a
+script, a user's own install, the Agent SDK, a Remote Control session)
+does not. On a machine whose tmux cannot be read (herdr), a Desktop
+prompt in the last 5 minutes is sent as `last_input_unix`, and 0 ("no
+answer") otherwise, as before. A `resume` (I-690) is a turn the agent started on its own: it marks
 the window `working`, closes no question and is not relayed. A `prompt` (I-690) is not relayed: guestd closes the open questions
 asked from the caller's agent process (or, where either has none, from its
 window) with reason `terminal`, and marks the window `working`; its

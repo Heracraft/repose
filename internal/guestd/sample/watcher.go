@@ -197,9 +197,12 @@ type Watcher struct {
 	// "pid:starttime" (registry.go, DECISIONS I-1676).
 	agents map[string]*agentRecord
 	// idKey is WireID's key (registry.go).
-	idKey      []byte
-	clients    uint32
-	lastInput  int64 // unix seconds; see the refresh, and Signals
+	idKey     []byte
+	clients   uint32
+	lastInput int64 // unix seconds; see the refresh, and Signals
+	// appInput is the last Desktop prompt's time (I-1774), which stands
+	// in for the last input when tmux cannot be read.
+	appInput   int64
 	containers uint32
 	dockerUp   bool
 	tmuxUp     bool
@@ -909,6 +912,12 @@ func (w *Watcher) WindowAgent(window string) (string, bool) {
 // machine nobody has merely touched yet. Call it under w.mu.
 func (w *Watcher) lastInputUnix() uint64 {
 	if !w.tmuxUp {
+		// No tmux to read (a herdr machine): a recent Desktop prompt is
+		// still an answer; otherwise 0, and the api keeps the session
+		// counts there (cr-presence F2, I-1774).
+		if w.appInput > 0 && w.now().Unix()-w.appInput < int64(AppInputHold/time.Second) {
+			return uint64(w.appInput)
+		}
 		return 0
 	}
 	if w.lastInput > 0 {

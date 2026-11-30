@@ -101,10 +101,12 @@ type agentRecord struct {
 	announced  string
 	lastCPU    uint64
 	lastActive time.Time
-	// said is how many inbox deliveries (I-1766) have not yet been
-	// matched to a prompt hook, saidAt when the last one went in.
-	said   int
-	saidAt time.Time
+	// Said is how many inbox deliveries (I-1766) have not yet been
+	// matched to a prompt hook, SaidAt when the last one was armed. Kept
+	// in agents.json, so a guestd restart between a delivery and its
+	// prompt keeps the mark (cr-presence F3).
+	Said   int       `json:"said,omitempty"`
+	SaidAt time.Time `json:"said_at,omitempty"`
 }
 
 // AgentIDEmitter is an Emitter that also carries an agent's id with its
@@ -229,6 +231,9 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 	if typed && at.Unix() > w.lastInput {
 		w.lastInput = at.Unix()
 	}
+	if typed && at.Unix() > w.appInput {
+		w.appInput = at.Unix()
+	}
 	r := w.agents[h.Proc]
 	switch {
 	case h.Kind == KindSessionEnd:
@@ -257,11 +262,11 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 	if validInbox(h.Inbox) {
 		r.Inbox = h.Inbox
 	}
-	if h.Kind == KindCompleted && r.said > 0 && at.Sub(r.saidAt) > DeliveredSettle {
+	if h.Kind == KindCompleted && r.Said > 0 && at.Sub(r.SaidAt) > DeliveredSettle {
 		// A turn ended and the delivery's own prompt never came (a
 		// message the user's crossSessionInbound held or refused): the
 		// mark must not eat their next real prompt (cr-relay P3-9).
-		r.said = 0
+		r.Said = 0
 	}
 	r.Kind, r.At = h.Kind, at
 	if st := recordState(h.Kind); st != r.state {
