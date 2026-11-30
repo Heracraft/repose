@@ -989,3 +989,4 @@ month the line is dated in.
 2026-11-30 | agent-int ai-say-303 | ai-say | progress | ENG-303 pre-trust of /home/dev and agy screens in the say guard (I-1782) on branch ai-say-303.
 2026-11-30 | agent-int ai-say-303 | ai-say | done | ENG-232, ENG-256, ENG-303 merged and closed (I-1764, I-1766, I-1782); agy first-run screens in the say guard (ENG-308). Not done: Claude Desktop and a booted machine not proved live; NixOS guest base left as it is.
 - 2026-11-30 agent-int builder ai-relay, branch ai-relay-2: gofmt of the two relay test files; agents.md names the next host update instead of a date. Not done: nothing of this follow-up.
+2026-11-30 | agent-int ai-web | ai-web | progress | rv-web P2-1 (two windowless Claude sessions told apart), P2-3 (dialog refusal: command with copy, attach -w), P3-2, P3-3 (no-inbox Desktop not a target), P3-7 (a dropped message's reason in Messages) on branch ai-web.
