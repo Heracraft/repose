@@ -405,7 +405,16 @@ const MaxSlots = 1000
 // soon as the first ten are up.
 const MaxWaitingHosts = 10
 
+// MaxWaitingHostsUnpaid is MaxWaitingHosts for an account that pays
+// nothing: no live plan, or a plan with no price (ENG-215, I-1754). Such
+// an account costs nothing to make, so ten slots each would let a few
+// hundred of them hold every address for a day; one is enough to install
+// the host it is adding.
+const MaxWaitingHostsUnpaid = 1
+
 // ErrNoSlot is nextSlot's answer when every slot is held by a host.
+// `POST /hosts` answers it as `503 unavailable`, `detail.reason`
+// `host_address_exhausted`, never a 500 (ENG-215, I-1754).
 var ErrNoSlot = errors.New("every host address is in use")
 
 // releaseSlotsSQL frees the addresses of the rows of hosts users own

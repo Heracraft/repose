@@ -114,7 +114,7 @@ the login expired; 4 project not found;
 5 guest not running; 6 dirty remote tree (sync refused); 7 payment required
 or a plan limit, the project cap included (I-623);
 8 capacity, from the api or from a create or start op that failed with
-`insufficient_capacity` (I-623) (also `waitlisted`: a checkout refused for want of a free seat, I-269/I-290); 10 build failed (Nix error printed); 130 interrupted (Ctrl-C, at a question too).
+`insufficient_capacity` (I-623) (also `waitlisted`: a checkout refused for want of a free seat, I-269/I-290, and `host_address_exhausted`: `repose host add` when every host address is held, I-1754); 10 build failed (Nix error printed); 130 interrupted (Ctrl-C, at a question too).
 Usage covers cobra's own refusals too: an unknown command or flag, a
 wrong number of arguments, and two different projects named at once
 (DECISIONS I-155), and an unknown subcommand under a group (`repose

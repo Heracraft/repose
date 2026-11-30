@@ -141,6 +141,12 @@
 		}
 	});
 
+	/** Ends a sentence with a period when it has no final punctuation. */
+	function withPeriod(text: string): string {
+		const t = text.trim();
+		return /[.!?]$/.test(t) ? t : `${t}.`;
+	}
+
 	function reset() {
 		name = '';
 		saving = false;
@@ -183,7 +189,11 @@
 				// — was behind the thing they were looking at. The api's
 				// sentences say what the plan includes, so they are the
 				// ones shown, beside the button that was pressed.
-				addError = errorText(err, 'Could not add the host.');
+				// The api's sentences end without a period (`Repose has no
+				// room for another host right now. Try again later`,
+				// ENG-215); the dialog ends them with one. Never
+				// capitalised here: some start with the host's name.
+				addError = withPeriod(errorText(err, 'Could not add the host.'));
 			}
 		} finally {
 			saving = false;
