@@ -256,7 +256,7 @@ func TestWaitingHostsAreCapped(t *testing.T) {
 		d := detailOf(t, r)
 		msg, _ := r.body["error"].(map[string]any)["message"].(string)
 		if r.status != 409 || d["reason"] != "waiting_limit" || d["limit"] != float64(hostmgr.MaxWaitingHosts) ||
-			msg != "10 hosts have not joined yet; install repose on one, or remove one, before you add another" {
+			msg != "10 hosts have not joined yet. Finish installing one, or remove one, before you add another" {
 			t.Fatalf("%s: %d %s, want 409 waiting_limit", why, r.status, r.raw)
 		}
 	}
@@ -354,7 +354,7 @@ func TestUnpaidAccountWaitsForOneHost(t *testing.T) {
 	hosts, _ := d["hosts"].([]any)
 	if r.status != 409 || d["reason"] != "waiting_limit" || d["limit"] != float64(hostmgr.MaxWaitingHostsUnpaid) ||
 		len(hosts) != 1 || hosts[0] != "mac-mini" ||
-		msg != "mac-mini has not joined yet. Install repose on it, or remove it, before you add another" {
+		msg != "mac-mini has not joined yet. Remove it before you add another" {
 		t.Fatalf("second while one waits: %d %s, want 409 waiting_limit naming mac-mini", r.status, r.raw)
 	}
 	// It joins, and the next one may wait.
@@ -364,9 +364,23 @@ func TestUnpaidAccountWaitsForOneHost(t *testing.T) {
 	if r := e.do(t, tok, "POST", "/hosts", nil); r.status != 201 {
 		t.Fatalf("after it joined: %d %s, want 201", r.status, r.raw)
 	}
+	// Three waiting from a paid plan, and the plan gone: all three must
+	// go, and the sentence names them (cr-addr, P2).
+	e.subscribe(t, "sub-free", "solo")
+	for i := 2; i <= 3; i++ {
+		if r := e.do(t, tok, "POST", "/hosts", nil); r.status != 201 {
+			t.Fatalf("on Solo, waiting host %d: %d %s, want 201", i, r.status, r.raw)
+		}
+	}
+	e.subscribe(t, "sub-free", "")
+	r = e.do(t, tok, "POST", "/hosts", nil)
+	msg, _ = r.body["error"].(map[string]any)["message"].(string)
+	if r.status != 409 || msg != "host-1, host-2 and host-3 have not joined yet. Remove them before you add another" {
+		t.Fatalf("three waiting, limit one: %d %s", r.status, r.raw)
+	}
 	// A paid plan: ten.
 	e.subscribe(t, "sub-free", "solo")
-	for i := 2; i <= hostmgr.MaxWaitingHosts; i++ {
+	for i := 4; i <= hostmgr.MaxWaitingHosts; i++ {
 		if r := e.do(t, tok, "POST", "/hosts", nil); r.status != 201 {
 			t.Fatalf("on Solo, waiting host %d: %d %s, want 201", i, r.status, r.raw)
 		}

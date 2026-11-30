@@ -93,8 +93,24 @@ func TestHostAddRefusalsArePlain(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = HostAddCmd(ctx, e, "spare")
-	if want := "mac-mini has not joined yet.\nInstall repose on it, or remove it: repose host rm mac-mini"; err == nil || err.Error() != want || exitCodeOf(err) != ExitGeneric {
+	if want := "mac-mini has not joined yet.\nRemove it before you add another: repose host rm mac-mini"; err == nil || err.Error() != want || exitCodeOf(err) != ExitGeneric {
 		t.Fatalf("one waiting: %q exit %d, want %q", err, exitCodeOf(err), want)
+	}
+	// Three waiting with a limit of one: all three must go (cr-addr, P2).
+	fake.SetBilling(fakeapi.BillingActive)
+	for _, n := range []string{"spare", "third"} {
+		if err := HostAddCmd(ctx, e, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fake.SetBilling(fakeapi.BillingNone)
+	err = HostAddCmd(ctx, e, "fourth")
+	if want := "mac-mini, spare and third have not joined yet.\nRemove them before you add another: repose host rm NAME"; err == nil || err.Error() != want {
+		t.Fatalf("three waiting: %q, want %q", err, want)
+	}
+	// What an api from before I-1754 sends, with no names: ten.
+	if got := waitingErr(nil, 10).Error(); got != "10 hosts have not joined yet.\nFinish installing one, or remove one before you add another: repose host rm NAME" {
+		t.Fatalf("an older api: %q", got)
 	}
 }
 

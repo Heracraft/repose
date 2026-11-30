@@ -473,11 +473,20 @@ func TestFakeUnpaidAccountWaitsForOneHost(t *testing.T) {
 		Error struct{ Message string } `json:"error"`
 	}
 	r.json(t, &body)
-	if want := "mac-mini has not joined yet. Install repose on it, or remove it, before you add another"; body.Error.Message != want {
+	if want := "mac-mini has not joined yet. Remove it before you add another"; body.Error.Message != want {
 		t.Fatalf("message %q, want %q", body.Error.Message, want)
 	}
 	f.SetBilling(BillingActive)
 	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "spare"}), 201)
+	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "third"}), 201)
+	// Three waiting and the plan gone: all three must go (cr-addr, P2).
+	f.SetBilling(BillingNone)
+	r = call(t, f, "POST", "/v1/hosts", tok, nil)
+	wantErr(t, r, 409, "conflict")
+	r.json(t, &body)
+	if want := "mac-mini, spare and third have not joined yet. Remove them before you add another"; body.Error.Message != want {
+		t.Fatalf("three waiting: %q, want %q", body.Error.Message, want)
+	}
 }
 
 // TestFakeHostAddressesFull mirrors the api when every host address is

@@ -331,11 +331,7 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if len(waiting) >= limit {
-			msg := fmt.Sprintf("%s have not joined yet; install repose on one, or remove one, before you add another", plural(len(waiting), "host"))
-			if len(waiting) == 1 {
-				msg = fmt.Sprintf("%s has not joined yet. Install repose on it, or remove it, before you add another", waiting[0])
-			}
-			return withDetail(errf("conflict", "%s", msg),
+			return withDetail(errf("conflict", "%s", waitingRefusal(waiting, limit)),
 				map[string]any{"reason": "waiting_limit", "limit": limit, "hosts": waiting})
 		}
 		owner := u.ID
@@ -504,6 +500,33 @@ func (s *Server) hostsAllowed(r *http.Request, u *store.User) (int, error) {
 		return 1, nil
 	}
 	return s.d.Gate.HostsAllowed(r.Context(), s.d.Pool, u)
+}
+
+// waitingRefusal is the waiting_limit sentence, from the hosts waiting
+// (oldest first) and the account's limit: how many wait, and how many
+// must go before another may be added (ENG-215, I-1754). With a limit of
+// one, removing is the way out, because the install step is shown once,
+// at add; with ten, finishing one install is too.
+func waitingRefusal(names []string, limit int) string {
+	n := len(names)
+	drop := n - limit + 1
+	switch {
+	case n == 1:
+		return fmt.Sprintf("%s has not joined yet. Remove it before you add another", names[0])
+	case drop >= n:
+		return fmt.Sprintf("%s have not joined yet. Remove them before you add another", joinAnd(names))
+	case drop == 1:
+		return fmt.Sprintf("%d hosts have not joined yet. Finish installing one, or remove one, before you add another", n)
+	}
+	return fmt.Sprintf("%d hosts have not joined yet. Remove %d of them before you add another", n, drop)
+}
+
+// joinAnd is "a", "a and b", "a, b and c".
+func joinAnd(names []string) string {
+	if len(names) < 2 {
+		return strings.Join(names, "")
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 }
 
 // waitingAllowed is how many hosts the account may have that have not

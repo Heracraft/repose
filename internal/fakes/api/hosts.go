@@ -62,6 +62,26 @@ func (f *Fake) waitingAllowed() int {
 	return maxWaitingHostsUnpaid
 }
 
+// waitingRefusal is the api's waitingRefusal, word for word: the
+// waiting_limit sentence, from the hosts waiting
+// (oldest first) and the account's limit: how many wait, and how many
+// must go before another may be added (ENG-215, I-1754). With a limit of
+// one, removing is the way out, because the install step is shown once,
+// at add; with ten, finishing one install is too.
+func waitingRefusal(names []string, limit int) string {
+	n := len(names)
+	drop := n - limit + 1
+	switch {
+	case n == 1:
+		return fmt.Sprintf("%s has not joined yet. Remove it before you add another", names[0])
+	case drop >= n:
+		return fmt.Sprintf("%s have not joined yet. Remove them before you add another", joinAnd(names))
+	case drop == 1:
+		return fmt.Sprintf("%d hosts have not joined yet. Finish installing one, or remove one, before you add another", n)
+	}
+	return fmt.Sprintf("%d hosts have not joined yet. Remove %d of them before you add another", n, drop)
+}
+
 // SetHostAddressesFull makes every host address in the deployment held,
 // so `POST /hosts` answers as the api does then (ENG-215, I-1754).
 func (f *Fake) SetHostAddressesFull(full bool) {
@@ -518,11 +538,7 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 	// The api's per-account cap on hosts that have not joined (ENG-211),
 	// checked after the plan's as there.
 	if limit := f.waitingAllowed(); len(waiting) >= limit {
-		msg := fmt.Sprintf("%d hosts have not joined yet; install repose on one, or remove one, before you add another", len(waiting))
-		if len(waiting) == 1 {
-			msg = fmt.Sprintf("%s has not joined yet. Install repose on it, or remove it, before you add another", waiting[0])
-		}
-		return errf("conflict", "%s", msg).
+		return errf("conflict", "%s", waitingRefusal(waiting, limit)).
 			withDetail(map[string]any{"reason": "waiting_limit", "limit": limit, "hosts": waiting})
 	}
 	// Every address held: the api's answer once the plan and the waiting

@@ -430,7 +430,7 @@ test('a full address pool and a waiting host refuse in the dialog, in plain word
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
 		await expect(dialog.getByTestId('host-add-error')).toHaveText(
-			'mac-mini has not joined yet. Install repose on it, or remove it, before you add another.'
+			'mac-mini has not joined yet. Remove it before you add another.'
 		);
 	} finally {
 		await resetBilling();

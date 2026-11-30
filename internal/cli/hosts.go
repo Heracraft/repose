@@ -728,10 +728,7 @@ func hostErr(err error, name string) error {
 	case reason == "waiting_limit":
 		// One waiting host is named, so the command that clears it is
 		// whole; an api from before I-1754 sends no names.
-		if on := detailStrings(apiErr.Detail["hosts"]); len(on) == 1 {
-			return exitf(ExitGeneric, "%s has not joined yet.\nInstall repose on it, or remove it: repose host rm %s", on[0], on[0])
-		}
-		return exitf(ExitGeneric, "%s have not joined yet.\nInstall repose on one, or remove one with `repose host rm`, before you add another.", hostCount(detailInt(apiErr.Detail["limit"])))
+		return waitingErr(detailStrings(apiErr.Detail["hosts"]), detailInt(apiErr.Detail["limit"]))
 	case reason == "host_address_exhausted":
 		// Every host address in the deployment is held (ENG-215,
 		// I-1754): nothing the user did, nothing they can fix, and
@@ -760,6 +757,27 @@ func hostErr(err error, name string) error {
 		return exitf(ExitGeneric, "%s still has %s on it. `repose rm` each of them first.", name, joinNames(on))
 	}
 	return err
+}
+
+// waitingErr is waiting_limit in two lines: how many hosts wait, then
+// how many must go, with the command that removes one. With a limit of
+// one, removing is the way out: the install step is shown once, at
+// add. An api from before I-1754 sends no names and always 10.
+func waitingErr(on []string, limit int) error {
+	n := len(on)
+	if n == 0 {
+		n = limit
+	}
+	drop := n - limit + 1
+	switch {
+	case len(on) == 1:
+		return exitf(ExitGeneric, "%s has not joined yet.\nRemove it before you add another: repose host rm %s", on[0], on[0])
+	case len(on) > 1 && drop >= n:
+		return exitf(ExitGeneric, "%s have not joined yet.\nRemove them before you add another: repose host rm NAME", joinNames(on))
+	case drop <= 1:
+		return exitf(ExitGeneric, "%d hosts have not joined yet.\nFinish installing one, or remove one before you add another: repose host rm NAME", n)
+	}
+	return exitf(ExitGeneric, "%d hosts have not joined yet.\nRemove %d of them before you add another: repose host rm NAME", n, drop)
 }
 
 // hostCount is a number of hosts in words, for a refusal that quotes
