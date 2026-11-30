@@ -29,9 +29,9 @@ const InboxSubcommand = "claude-inbox"
 const InboxExitGone = 3
 
 // DeliveredWithin is how long after an inbox delivery the agent's next
-// prompt hook is taken as that message (TakeDelivered): Claude Code
-// starts the turn within a second when idle, and at its next tool round
-// when busy.
+// prompt hook is taken as that message (TakeDelivered) when the session
+// was idle: Claude Code starts the turn within a second. A busy session
+// reads it at its next tool round; see DeliveredBusyMax.
 const DeliveredWithin = 2 * time.Minute
 
 // DeliveredSettle is how long a delivery's mark survives a turn end
@@ -42,6 +42,10 @@ const DeliveredWithin = 2 * time.Minute
 // mark still armed means the prompt is not coming, unless the Stop raced
 // the delivery, which these seconds allow for.
 const DeliveredSettle = 10 * time.Second
+
+// DeliveredBusyMax bounds a delivery's mark while the session it went to
+// is working: its Stop normally clears it first.
+const DeliveredBusyMax = time.Hour
 
 // InboxRequest is what guestd hands `guestd claude-inbox` on stdin.
 type InboxRequest struct {
@@ -103,6 +107,10 @@ func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (S
 	if err != nil {
 		return SayOutcome{}, sysdep.Errf(sysdep.CodeInternal, "the message could not be encoded")
 	}
+	// The mark is armed before the post (cr-presence F1): an idle Claude
+	// starts the message's turn, and its prompt hook fires, while
+	// `claude-inbox` is still running. A post that fails takes it back.
+	w.armDelivery(to.proc, w.now())
 	res, err := w.tmux.client.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{w.selfPath(), InboxSubcommand},
 		User:      "dev",
@@ -114,20 +122,15 @@ func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (S
 	switch {
 	case err == nil && res.ExitCode == 0:
 	case err == nil && res.ExitCode == InboxExitGone:
+		w.disarmDelivery(to.proc)
 		w.log.Info("message not delivered", "event", "agent_prompted", "agent", to.agent, "agent_id", agentID, "reason", "inbox_gone")
 		return SayOutcome{}, sysdep.NotFound("%s is no longer running", to.agent)
 	default:
+		w.disarmDelivery(to.proc)
 		w.log.Warn("message not delivered", "event", "agent_prompted", "agent", to.agent, "agent_id", agentID, "reason", "inbox_failed")
 		return SayOutcome{}, sysdep.Errf(sysdep.CodeInternal, "%s's session did not take the message", to.agent)
 	}
 
-	now := w.now()
-	w.mu.Lock()
-	if rec := w.agents[to.proc]; rec != nil {
-		rec.said++
-		rec.saidAt = now
-	}
-	w.mu.Unlock()
 	w.log.Info("message delivered", "event", "agent_prompted", "agent", to.agent, "agent_id", agentID, "via", "inbox")
 	if e, ok := w.emit.(AgentEventIDEmitter); ok {
 		e.AgentEventOf(to.agent, to.agent, agentID, KindAgentPrompted, r.Sender)
@@ -135,6 +138,27 @@ func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (S
 		w.emit.AgentEvent(to.agent, to.agent, KindAgentPrompted, r.Sender)
 	}
 	return SayOutcome{State: SayDelivered, Window: to.agent}, nil
+}
+
+// armDelivery counts one delivery to proc's record, persisted.
+func (w *Watcher) armDelivery(proc string, at time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if rec := w.agents[proc]; rec != nil {
+		rec.Said++
+		rec.SaidAt = at
+		w.saveAgents()
+	}
+}
+
+// disarmDelivery takes back a delivery that did not go in.
+func (w *Watcher) disarmDelivery(proc string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if rec := w.agents[proc]; rec != nil && rec.Said > 0 {
+		rec.Said--
+		w.saveAgents()
+	}
 }
 
 // TakeDelivered reports whether a prompt hook at at from the agent
@@ -150,13 +174,25 @@ func (w *Watcher) TakeDelivered(proc string, at time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	r := w.agents[proc]
-	if r == nil || r.said == 0 {
+	if r == nil || r.Said == 0 {
 		return false
 	}
-	if at.Sub(r.saidAt) > DeliveredWithin {
-		r.said = 0
+	// A busy session reads the message at its next tool round, which may
+	// be minutes away: the mark holds while the turn works, and its Stop
+	// clears an unused one after DeliveredSettle (RecordAgentHook). An
+	// idle session takes it within a second, so there DeliveredWithin
+	// is the bound (cr-presence F4). DeliveredBusyMax caps a turn that
+	// never ends.
+	limit := DeliveredWithin
+	if r.state == StateWorking {
+		limit = DeliveredBusyMax
+	}
+	if at.Sub(r.SaidAt) > limit {
+		r.Said = 0
+		w.saveAgents()
 		return false
 	}
-	r.said--
+	r.Said--
+	w.saveAgents()
 	return true
 }

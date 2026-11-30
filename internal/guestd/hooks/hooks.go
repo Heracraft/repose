@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -399,7 +400,7 @@ func (s *Server) handleWindowless(w http.ResponseWriter, r *http.Request, p Payl
 func (s *Server) handleWindowlessIn(w http.ResponseWriter, r *http.Request, p Payload, proc string, inWindow bool) {
 	pid, _ := r.Context().Value(peerKey{}).(int)
 	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox, InWindow: inWindow,
-		AppCLI: agentProc(s.procRoot, pid, p.Agent) != proc}
+		AppCLI: p.Agent == "claude" && desktopCLI(s.procRoot, proc) && agentProc(s.procRoot, pid, p.Agent) != proc}
 	closed := 0
 	switch p.Kind {
 	case KindPrompt:
@@ -542,6 +543,36 @@ func readProcStat(root string, pid int) (comm string, ppid int, start string, ok
 
 // exeName is the basename of a process's exe link: Gemini CLI is node,
 // whose main thread's comm is MainThread.
+// desktopComm is Claude Desktop's own Claude Code as its comm shows it:
+// the binary is named for its version and build, `2.1.330-3cc8a8679c34`
+// under ~/.claude/remote/ccd-cli/, cut to 15 bytes (ENG-255). A user's
+// native install is named for its version alone (`2.1.330`), and the
+// Agent SDK runs as node, so neither matches.
+var desktopComm = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]+$`)
+
+// desktopCLI reports whether proc ("pid:starttime") is Claude Desktop's
+// CLI: its comm has Desktop's shape and, where the exe link can be read,
+// the binary sits in a directory named ccd-cli (cr-presence F5). It
+// reads stat and the exe link only.
+func desktopCLI(root, proc string) bool {
+	pidS, _, ok := strings.Cut(proc, ":")
+	if !ok {
+		return false
+	}
+	pid, err := strconv.Atoi(pidS)
+	if err != nil {
+		return false
+	}
+	comm, _, _, ok := readProcStat(root, pid)
+	if !ok || !desktopComm.MatchString(comm) {
+		return false
+	}
+	if l, err := os.Readlink(filepath.Join(root, pidS, "exe")); err == nil {
+		return filepath.Base(filepath.Dir(l)) == "ccd-cli"
+	}
+	return true
+}
+
 func exeName(root string, pid int) string {
 	l, err := os.Readlink(filepath.Join(root, strconv.Itoa(pid), "exe"))
 	if err != nil {
