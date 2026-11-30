@@ -405,7 +405,7 @@ pointer, not a summary.
 - **I-316** The user's Chrome has one page, "Lend the agents your Chrome" (`/docs/your-chrome`), under Using repose; the tutorial page it replaces is removed — 2026-09-28; L8583
 - **I-328** The build log stream reads the table on its tick, so lines another process stored arrive while the op runs — 2026-09-28; L8602
 - **I-299** A first sign-in with no GitHub identity takes its handle from the email address, the part before the `@` and before any `+tag`; `user-<sub>` is left for an address with nothing usable there — 2026-09-28; L8620
-- **I-340** repose and the recruiting app (Job Alerts) share the Logto tenant at `accounts.herakraft.co`; everything a person sees there names the app they came from, and the setup lives in `ops/logto/` — 2026-09-28; L8643
+- **I-340** repose and the recruiting app (Job Alerts) share the Logto tenant at `accounts.herakraft.co`; everything a person sees there names the app they came from, and the setup lives in `ops/logto/` — 2026-09-28; partly amended by I-1824; L8643
 - **I-344** The docs sidebar is a drawer below `lg` that keeps its state, and the docs are prerendered; the docs stay in-house — 2026-09-28; amended by I-383; amended by I-841; L8689
 - **I-345** Docs code blocks scroll; the docs are written to fit the column — 2026-09-28; amended by I-382; amended by I-383; L8726
 - **I-341** On macOS, Cmd+V with an image on the clipboard pastes it, by a watcher that gives an image-only clipboard the path of a copy — 2026-09-28; L8754
@@ -1248,4 +1248,4 @@ pointer, not a summary.
 - **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40260
 - **I-1812** The dashboard's origin and its www twin carry credentials; every other origin stays `*`, and the fake api mirrors it (sw-browser, ENG-310, 2026-11-30) — L40273
 - **I-1822** A Linux x86 box comes first and a Mac mini second wherever repose names the hardware a user may bring: `repose host` help, the dashboard's Add a host and plan card, and the public docs (owner, 2026-11-28; lb-linux, ENG-208, 2026-11-30) — L40281
-- **I-1824** The sign-in page at accounts.herakraft.co follows the visitor's dark mode and carries repose's colours and mark, set in each repose application's own sign-in experience; the tenant, which Job Alerts shares, does not change (lb-linux, ENG-53, 2026-11-30) — L40287
+- **I-1824** The sign-in page at accounts.herakraft.co follows the visitor's dark mode and carries repose's colours and mark, set in each repose application's own sign-in experience; only what Logto offers at tenant level alone is set on the tenant, and Job Alerts, which shares it, changes with it (owner, 2026-11-30; lb-linux, ENG-53) — L40287

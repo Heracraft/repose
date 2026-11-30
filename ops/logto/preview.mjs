@@ -1,8 +1,8 @@
 // Loads the live sign-in page at accounts.herakraft.co (read only: an
 // authorization request starts an interaction and nothing else) and, for
 // "after", rewrites the server-rendered sign-in experience in the page the
-// way the settings in ops/logto/README.md would, with sign-in-repose.css as the
-// app's CSS.
+// way the settings in ops/logto/README.md would, with sign-in-repose.css as the app's
+// CSS.
 // Once those settings are applied, the before rows read the same as the
 // after rows. Run from this directory:
 //   CHROME=<chromium> node preview.mjs <out-dir>
@@ -15,7 +15,7 @@ fs.mkdirSync(out, { recursive: true });
 const after = {
   color: { primaryColor: '#181817', darkPrimaryColor: '#F4F4F5', isDarkModeEnabled: true },
   branding: { logoUrl: 'https://repose.run/favicon.png', darkLogoUrl: 'https://repose.run/favicon.svg', favicon: 'https://repose.run/favicon.png' },
-  hideLogtoBranding: process.env.HIDE_LOGTO !== '0',
+  hideLogtoBranding: true,
   customCss: css,
 };
 const b = await chromium.launch({ executablePath: process.env.CHROME });

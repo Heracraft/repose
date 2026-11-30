@@ -1,12 +1,12 @@
 /*
  * Custom CSS for repose's own applications at accounts.herakraft.co (each
  * app's sign-in experience, `customCss`; DECISIONS I-1824). It is the
- * tenant's sheet (sign-in.css, the house style both products share) with
- * repose's additions: a dark theme, brand colours a console colour cannot
- * override, links in the accent, and focus rings and input edges at 3:1.
- * It holds the tenant's rules too, so the page is the same whether Logto
- * puts an app's CSS after the tenant's or in its place. Job Alerts never
- * reads this sheet.
+ * tenant's sheet (sign-in.css, the house style repose and Job Alerts
+ * share) with repose's additions: a dark theme, brand colours a console
+ * colour cannot override, links in the accent, and focus rings and input
+ * edges at 3:1. It holds the tenant's rules too, so the page is the same
+ * whether Logto puts an app's CSS after the tenant's or in its place. Job
+ * Alerts never reads it.
  *
  * Logto's class names are hashed per build except the logto_* hooks, so
  * colours go through Logto's own CSS variables and the only other selectors

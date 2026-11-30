@@ -37,22 +37,20 @@ drawing, kept for a larger PNG render.
 
 ## Sign-in experience (tenant-wide)
 
-Every setting here reaches Job Alerts too, so none of them names repose
-(I-340); repose's own look lives in its applications.
+Every setting here reaches Job Alerts too. repose's branding and styles
+live in its applications; only what Logto offers at tenant level alone is
+set here for repose, and the owner accepted its effect on Job Alerts
+(2026-11-30): its `Powered by Logto` footer goes, and an expired session
+lands on repose.run.
 
 - Sign-in: email with a verification code, or GitHub. Sign-in and
   register on one page.
 - Social: automatic account linking on.
-- Branding: brand colour `#181817`, dark mode off.
+- Branding: brand colour `#181817`, dark mode off; hide Logto branding on
+  (tenant-only).
 - Custom CSS: `ops/logto/sign-in.css`, pasted whole: the house style both
   products share.
-- Unknown-session fallback: still repose's old domain on 2026-11-30
-  (I-1156). It names repose on a shared tenant, so moving it to
-  `https://repose.run`, or to a page that names neither product, is the
-  owner's call.
-- Hide Logto branding: off. Turning it on removes the `Powered by Logto`
-  footer from both products' pages; it is a tenant field only, so it waits
-  for the owner's word.
+- Unknown-session fallback: `https://repose.run` (tenant-only).
 - MFA: passkey and TOTP offered, never prompted.
 
 ## Dark mode and repose's sheet
@@ -66,10 +64,11 @@ place.
 
 ## Applying it
 
-From this directory, through the Management API, with a token from the `repose api` app in
-`$TOKEN` (the console's Applications pages set the same fields). A PUT
-replaces the whole record and clears any field it leaves out, so each body
-is the saved record with only repose's fields changed.
+From this directory, through the Management API, with a token from the
+`repose api` app in `$TOKEN` (the console's Sign-in experience and
+Applications pages set the same fields). A PUT replaces the whole record
+and clears any field it leaves out, so each app body is the saved record
+with only repose's fields changed.
 
 ```
 L=https://accounts.herakraft.co
@@ -95,25 +94,35 @@ put() {  # app id
     termsOfUseUrl: \"https://repose.run/terms\", privacyPolicyUrl: \"https://repose.run/privacy\"}" app-$1.json \
   | curl -sf -X PUT -H "$H" -H 'Content-Type: application/json' --data @- $L/api/applications/$1/sign-in-experience >/dev/null
 }
+page() { curl -s "$L/api/.well-known/sign-in-exp?appId=$1" | jq -c "{app: \"$1\", color, dark: .branding.darkLogoUrl, hide: .hideLogtoBranding, css: (.customCss|length)}"; }
 put wc2np1n3r9z4acp2wutev
-
-# 3. Check it, and that Job Alerts did not move.
-curl -s "$L/api/.well-known/sign-in-exp?appId=wc2np1n3r9z4acp2wutev" | jq '{color, branding, css: (.customCss|length)}'
-curl -s "$L/api/.well-known/sign-in-exp?appId=$JA" | jq -S . | diff - <(jq -S . page-$JA.json) && echo "Job Alerts unchanged"
+page wc2np1n3r9z4acp2wutev; page $JA
+wc -c < ../sign-in-repose.css; wc -c < ../sign-in.css
 ```
 
-What step 3 says about the app's CSS: `css` equal to the length of
+What step 2 says about the app's CSS: its `css` equal to the length of
 `sign-in-repose.css` means the app's CSS replaces the tenant's; equal to
 the two sheets together means Logto appends it; equal to `sign-in.css`
-alone means this Logto ignores an app's CSS for first-party apps. In the
-first two cases go on with the other two apps (`put osfcu4s5rg0p6tn91lpb8;
-put jccig5bb3i4d78bq4farv`) and check each page the same way. In the
-third, roll back and stop: the dark theme then needs the tenant's sheet,
-which reaches Job Alerts, and that is the owner's call.
+alone means this Logto ignores an app's CSS for first-party apps. Job
+Alerts' `css` stays the length of `sign-in.css` and its colours its own.
+In the first two cases go on. In the third, roll back that app and stop:
+the dark theme then needs the tenant's sheet, which is the owner's call.
+
+```
+# 3. The other two apps, then the tenant-only fields.
+put osfcu4s5rg0p6tn91lpb8; put jccig5bb3i4d78bq4farv
+curl -sf -X PATCH -H "$H" -H 'Content-Type: application/json' \
+  --data '{"hideLogtoBranding": true, "unknownSessionRedirectUrl": "https://repose.run"}' $L/api/sign-in-exp >/dev/null
+
+# 4. Check every page, Job Alerts included: hide is true on all four.
+for a in $APPS $JA; do page $a; done
+```
 
 Rollback, from the backup:
 
 ```
+jq '{hideLogtoBranding, unknownSessionRedirectUrl}' tenant.json \
+  | curl -sf -X PATCH -H "$H" -H 'Content-Type: application/json' --data @- $L/api/sign-in-exp >/dev/null
 for a in $APPS; do
   jq "$KEEP" app-$a.json | curl -sf -X PUT -H "$H" -H 'Content-Type: application/json' --data @- $L/api/applications/$a/sign-in-experience >/dev/null
 done
@@ -123,12 +132,10 @@ An app whose backup was a 404 had no record of its own, and the API has no
 delete for one: put the tenant's values back for it (`jq "$KEEP"
 tenant.json`), which is what its page showed before.
 
-`node preview.mjs <dir>` loads the live page at 1440 and 390 in both
-schemes, as it is and as it will be with these settings, and prints each
-one's colours and focus rings; once applied, its before rows read like its
-after rows. It shows the page with the footer hidden; `HIDE_LOGTO=0 node
-preview.mjs <dir>` shows it with the footer, as it stays until the owner
-turns it off.
+`node preview.mjs <dir>` loads the live SPA sign-in page at 1440 and 390
+in both schemes, as it is and as it will be with these settings, and
+prints each one's colours and focus rings; once applied, its before rows
+read like its after rows.
 
 ## Emails
 
