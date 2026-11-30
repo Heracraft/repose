@@ -29,8 +29,9 @@ type StateSource interface {
 type Lists struct {
 	mu        sync.RWMutex
 	revoked   map[string]bool
-	placement map[string]string // guest id -> host id
-	fetched   time.Time         // the proxy's clock at the last good pull
+	placement map[string]string          // guest id -> host id
+	hosts     map[string]map[string]bool // host id -> its admitted certificate serials
+	fetched   time.Time                  // the proxy's clock at the last good pull
 	now       func() time.Time
 	// Every is the pull interval; zero is PullEvery. Tests shorten it.
 	Every time.Duration
@@ -54,8 +55,18 @@ func (l *Lists) Set(s cpc.State) {
 	for _, p := range s.Placements {
 		pl[p.GuestID] = p.HostID
 	}
+	hosts := make(map[string]map[string]bool, len(s.Hosts))
+	for _, h := range s.Hosts {
+		set := map[string]bool{}
+		for _, sn := range h.CertSerials {
+			if sn != "" {
+				set[sn] = true
+			}
+		}
+		hosts[h.HostID] = set
+	}
 	l.mu.Lock()
-	l.revoked, l.placement, l.fetched = rev, pl, l.now()
+	l.revoked, l.placement, l.hosts, l.fetched = rev, pl, hosts, l.now()
 	l.mu.Unlock()
 }
 
@@ -78,6 +89,15 @@ func (l *Lists) Placed(guest, host string) bool {
 	defer l.mu.RUnlock()
 	h, ok := l.placement[guest]
 	return ok && h == host
+}
+
+// HostAdmitted reports whether host is neither lost nor retired and
+// serial is its current certificate's or the one that replaced it, as
+// hostmgr's admit decides (critic cr-cn-proxy P3-5).
+func (l *Lists) HostAdmitted(host, serial string) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return serial != "" && l.hosts[host][serial]
 }
 
 // Revoked reports whether sid is on the revocation list.

@@ -163,6 +163,13 @@ func (s *Server) derive(w http.ResponseWriter, req cpc.DeriveRequest) {
 			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadSeal)
 			return
 		}
+		if minterFor(p.Kind) != nil {
+			// A minted kind's parent is a token that can make tokens
+			// (Grafana's is an org admin's): it never goes into a child.
+			// Its children come only from /v1/mint (critic P3-3).
+			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeUnsupported)
+			return
+		}
 		upstream, inj, connID, account = p.Upstream, p.Inject, p.ConnectorID, p.AccountID
 	case len(req.Child) > 0 && len(req.Parent) == 0:
 		c, err := s.Ring.OpenChild(req.Child)

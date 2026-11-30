@@ -3,6 +3,7 @@ package connproxy
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -255,7 +256,7 @@ func TestDeriveAndCheck(t *testing.T) {
 // no certificate fails the handshake.
 func TestCallersByCertificate(t *testing.T) {
 	r := newRig(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
-	r.s.Caller = nil
+	r.s.Caller, r.s.Serial = nil, nil
 	ca, err := pki.Generate("repose test ca")
 	if err != nil {
 		t.Fatal(err)
@@ -266,9 +267,19 @@ func TestCallersByCertificate(t *testing.T) {
 	ts.EnableHTTP2 = true
 	ts.StartTLS()
 	defer ts.Close()
+	hc, _ := ca.ClientTLS(hostA)
+	leaf, _ := x509.ParseCertificate(hc.Certificate[0])
+	r.extraSerials = []string{leaf.SerialNumber.String()}
+	r.setState(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
 	client := func(cn string) *http.Client {
 		cfg := &tls.Config{RootCAs: ca.Pool(), MinVersion: tls.VersionTLS13}
-		if cn != "" {
+		switch {
+		case cn == "stale:"+hostA:
+			c, _ := ca.ClientTLS(hostA)
+			cfg.Certificates = []tls.Certificate{c}
+		case cn == hostA:
+			cfg.Certificates = []tls.Certificate{hc}
+		case cn != "":
 			c, _ := ca.ClientTLS(cn)
 			cfg.Certificates = []tls.Certificate{c}
 		}
@@ -299,6 +310,9 @@ func TestCallersByCertificate(t *testing.T) {
 		{"gateway", "/r/" + conn1 + "/x", 403},
 		{"gateway", cpc.PathHealth, 403},
 		{"", cpc.PathHealth, 0},
+		// A second certificate for the same host the api does not list:
+		// replaced, or a lost host's.
+		{"stale:" + hostA, "/r/" + conn1 + "/x", 403},
 	} {
 		st, proto := get(tc.cn, tc.path, child)
 		if st != tc.want {
@@ -306,4 +320,27 @@ func TestCallersByCertificate(t *testing.T) {
 		}
 		t.Logf("client cn=%-38q %-48s -> %d %s", tc.cn, tc.path, st, proto)
 	}
+}
+
+// TestMintedKindsNeverDeriveFromTheParent (critic P3-3, P3-4): a Grafana
+// parent (a token that makes tokens) never goes into a child through
+// /v1/derive; a revoke handle naming a service account that is not the
+// connector's is refused.
+func TestMintedKindsNeverDeriveFromTheParent(t *testing.T) {
+	g := newGrafana()
+	g.tokens["9"] = map[string]string{"5": "someone-elses"}
+	r := newRig(t, g)
+	parent, _ := connectors.SealParent(r.ring.Active().Pub[:], connectors.Parent{ConnectorID: conn1, AccountID: acct, Kind: connectors.KindGrafana,
+		Upstream: r.up.URL, Inject: connectors.InjectSpec{Header: "Authorization", Fmt: "Bearer %s", Token: g.parent}, Mint: map[string]string{"viewer": "7", "editor": "8"}})
+	bind := cpc.Binding{AccountID: acct, ProjectID: proj, GuestID: guest1, ConnectorID: conn1, GrantID: grant1}
+	if st, body := r.manage(cpc.PathDerive, cpc.DeriveRequest{Parent: parent, Binding: bind}); st != 400 || !strings.Contains(string(body), cpc.CodeUnsupported) {
+		t.Fatalf("derive from a Grafana parent: %d %s", st, body)
+	}
+	_, body := r.manage(cpc.PathRevoke, cpc.RevokeRequest{Parent: parent, Kind: "grafana", Handles: []string{"9:5"}})
+	var rr cpc.RevokeResponse
+	_ = json.Unmarshal(body, &rr)
+	if len(rr.Revoked) != 0 || len(rr.Failed) != 1 || g.tokens["9"]["5"] == "" {
+		t.Fatalf("revoke of another account's token: %s, grafana %v", body, g.tokens["9"])
+	}
+	t.Logf("derive from a Grafana parent refused; revoke 9:5 -> %s", strings.TrimSpace(string(body)))
 }

@@ -2,8 +2,11 @@
 // I-1844): a listener on each running guest's vsock port 5300, the first
 // port a guest dials rather than hostd. Cloud Hypervisor delivers a
 // guest's connection to CID 2 port 5300 on that guest's own Unix socket,
-// <guest dir>/vsock.sock_5300, so the socket names the sender for certain
-// and no address can be spoofed. hostd drops any Repose-Source the guest
+// <guest dir>/vsock.sock_5300, so the socket names the sender and no
+// address can be spoofed. The socket is open to the hypervisor's group,
+// which every guest's Cloud Hypervisor shares, as vsock.sock is: a
+// hypervisor a guest escaped into could connect to another guest's
+// socket, and would still need that guest's sealed child. hostd drops any Repose-Source the guest
 // sent, adds its own, and forwards the request over HTTP/2 with mutual
 // TLS (the host's certificate) to the connector proxy, streaming the
 // answer back unbuffered. hostd sees the sealed child, which it cannot
@@ -43,6 +46,10 @@ const (
 	// MaxStreams is the most requests one guest may have open through
 	// the proxy at once; the next answers proxy_unreachable at once.
 	MaxStreams = 32
+	// MaxConns is the most connections one guest may hold open on its
+	// socket at once (critic P2-3): twice MaxStreams, so requests waiting
+	// for a stream have room; past it a connection is closed at once.
+	MaxConns = 2 * MaxStreams
 	// MaxBody caps a request body: 10 MiB, the proxy's own cap.
 	MaxBody = 10 << 20
 )
@@ -168,6 +175,7 @@ func (f *Forwarder) Start(guestID, dir string) error {
 		_ = ln.Close()
 		return fmt.Errorf("connector socket mode: %w", err)
 	}
+	ln = &capListener{Listener: ln, slots: make(chan struct{}, MaxConns)}
 	g := &guestListener{id: guestID, path: path, ln: ln, sem: make(chan struct{}, MaxStreams)}
 	g.srv = &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { f.serve(g, w, r) }),
@@ -175,9 +183,14 @@ func (f *Forwarder) Start(guestID, dir string) error {
 		// local socket and short enough that a guest cannot hold
 		// connections open half-written.
 		ReadHeaderTimeout: 10 * time.Second,
-		MaxHeaderBytes:    64 << 10,
-		ErrorLog:          slog.NewLogLogger(f.log.Handler(), slog.LevelDebug),
+		// guestd sends one request per connection, so a connection that
+		// is done is closed rather than kept idle; IdleTimeout covers a
+		// client that asks for keep-alive anyway (critic P2-3).
+		IdleTimeout:    30 * time.Second,
+		MaxHeaderBytes: 64 << 10,
+		ErrorLog:       slog.NewLogLogger(f.log.Handler(), slog.LevelDebug),
 	}
+	g.srv.SetKeepAlivesEnabled(false)
 	f.guests[guestID] = g
 	go func() { _ = g.srv.Serve(ln) }() // ends with Stop; a broken socket shows as guestd's proxy_unreachable
 	f.log.Info("connector listener bound", "event", "connector_forward", "guest_id", guestID, "outcome", "bound")
@@ -345,3 +358,38 @@ func (c *counter) Read(p []byte) (int, error) {
 }
 
 func (c *counter) Close() error { return c.r.Close() }
+
+// capListener holds a guest to MaxConns open connections: one past the
+// cap is accepted and closed at once, so a guest cannot grow hostd's
+// goroutines and descriptors without bound.
+type capListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func (l *capListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.slots <- struct{}{}:
+			return &capConn{Conn: c, release: func() { <-l.slots }}, nil
+		default:
+			_ = c.Close() // over the cap: the guest sees the connection end
+		}
+	}
+}
+
+type capConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *capConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}

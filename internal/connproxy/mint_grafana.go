@@ -66,6 +66,16 @@ func (grafanaMinter) Revoke(ctx context.Context, up Upstream, p connectors.Paren
 	if _, err := strconv.ParseUint(tok, 10, 64); err != nil {
 		return &upstreamError{code: cpc.CodeBadRequest}
 	}
+	// Only a token on one of the connector's own service accounts: a
+	// handle naming another account would delete a token repose never
+	// made (critic P3-4).
+	mine := false
+	for _, id := range p.Mint {
+		mine = mine || id == sa
+	}
+	if !mine {
+		return &upstreamError{code: cpc.CodeBadRequest}
+	}
 	st, _, _, err := up.Do(ctx, http.MethodDelete, "/api/serviceaccounts/"+sa+"/tokens/"+tok, jsonHdr, nil)
 	if err != nil {
 		return err
