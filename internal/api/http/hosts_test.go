@@ -1141,3 +1141,30 @@ func TestHostListSaysUntilWhenAHostCanJoin(t *testing.T) {
 		t.Fatalf("a registered host carries join_token_expires_at: %v", row)
 	}
 }
+
+// A name taken again after its host was removed is audited as the reuse
+// it is (I-1746): the row, and its id, are the removed host's.
+func TestReAddingARemovedHostsNameIsAuditedAsAReuse(t *testing.T) {
+	e := newEnv(t)
+	a := e.signIn(t, "sub-a", "ana")
+	e.exempt(t, "sub-a")
+	r := e.do(t, a, "POST", "/hosts", map[string]any{"name": "box-b"})
+	if r.status != 201 {
+		t.Fatalf("add: %d %s", r.status, r.raw)
+	}
+	id, _ := r.body["id"].(string)
+	if r := e.do(t, a, "DELETE", "/hosts/"+id, nil); r.status/100 != 2 {
+		t.Fatalf("remove: %d %s", r.status, r.raw)
+	}
+	if r = e.do(t, a, "POST", "/hosts", map[string]any{"name": "box-b"}); r.status != 201 || r.body["id"] != id {
+		t.Fatalf("add again: %d %s, want 201 with id %s", r.status, r.raw, id)
+	}
+	if _, ok := r.body["last_heartbeat_at"]; ok {
+		t.Fatalf("a host that has never answered carries last_heartbeat_at: %s", r.raw)
+	}
+	var first, again int
+	if err := e.h.Pool.QueryRow(e.h.Ctx, `select count(*) filter (where detail->>'reissue' = 'false'), count(*) filter (where detail->>'reissue' = 'true')
+		from audit_log where action = 'host_add' and target = 'box-b'`).Scan(&first, &again); err != nil || first != 1 || again != 1 {
+		t.Fatalf("host_add audit rows: first %d, reuse %d (%v), want 1 and 1", first, again, err)
+	}
+}

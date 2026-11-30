@@ -1164,6 +1164,9 @@ func (m *Manager) Hello() *hostdv1.Hello {
 	// (an lvs error), so an api older than pool_unavailable keeps new
 	// machines off the host too (DECISIONS I-644).
 	h := &hostdv1.Hello{HostId: m.cfg.HostID, FreeMemBytes: m.FreeMemBytes(), PoolFreeBytes: m.PoolFreeBytes(), PoolBytes: m.PoolBytes(), PoolUnavailable: m.PoolUnavailable(), Features: m.Features(), Arch: hostinfo.Arch()}
+	// What the host has now, read at this hostd's start, which the api
+	// lists in place of what it had at Register (I-1746, ENG-244).
+	h.Os, h.MemBytes, h.Vcpus, h.Cores = hostinfo.OS(), m.cfg.TotalMemBytes, hostinfo.VCPUs(), m.cfg.Cores
 	h.HostBootId, h.HostBootAt = m.hostBootInfo()
 	gs, _ := m.d.State.ListGuests() // an unreadable table yields an empty Hello; the api reconciles from later samples
 	for _, g := range gs {

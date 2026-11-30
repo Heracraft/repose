@@ -99,6 +99,14 @@ Host { id, name, state, provider?, arch?, mem_bytes, vcpus, cores,
        install?: {command, argument, url} }     -- the POST answer only
 ```
 
+`provider` is `mac` or `metal` on a host you own: what `POST /hosts` was
+told, then what the host says it runs from its registration on (`mac` for
+macOS, I-1746). `mem_bytes`, `vcpus` and `cores` are what the host had at
+its hostd's last start, not at registration (I-1746). A host added under
+the name of one you removed starts with none of the removed host's
+figures: no `last_heartbeat_at`, `mem_bytes` 0, and `created_at` the time
+of the add (I-1746).
+
 `snapshots` (I-1542, GET only) counts the live snapshots kept on the
 host's disk: a snapshot of a machine on a host of the account's own is
 written there and repose keeps no copy, so removing the host deletes

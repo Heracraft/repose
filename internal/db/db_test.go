@@ -406,3 +406,31 @@ func TestAdvisoryLock(t *testing.T) {
 	}
 	rel3()
 }
+
+// 0057 (I-1746, ENG-173): an own host minted as 'azure' reads 'metal';
+// a host repose runs keeps 'azure', and an own Mac keeps 'mac'.
+func TestOwnedHostsAreNeverAzure(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	const ownedProvider = 57 // 0057_owned_host_provider, I-1746
+	if _, err := db.MigrateTo(ctx, pool, ownedProvider-1); err != nil {
+		t.Fatal(err)
+	}
+	var uid string
+	if err := pool.QueryRow(ctx, `insert into users (id, logto_sub, email, handle) values (gen_random_uuid(), 's', 'o@example.test', 'o') returning id`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `insert into hosts (id, name, provider, owner_account_id) values
+		(gen_random_uuid(), 'box', 'azure', $1), (gen_random_uuid(), 'studio', 'mac', $1), (gen_random_uuid(), 'host-01', 'azure', null)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.MigrateUp(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"box": "metal", "studio": "mac", "host-01": "azure"} {
+		var got string
+		if err := pool.QueryRow(ctx, "select provider from hosts where name = $1", name).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s: provider %q (%v), want %q", name, got, err, want)
+		}
+	}
+}
