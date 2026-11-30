@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heracraft/repose/internal/connectors"
@@ -81,7 +82,8 @@ type cshim struct {
 	held        [][]byte
 	pending     map[string]string
 	seq         int
-	failText    string // why the last start failed, for the calls it held
+	failText    string       // why the last start failed, for the calls it held
+	title       atomic.Value // the kind's title, a string
 	quit        chan struct{}
 	wake        chan struct{}
 }
@@ -105,7 +107,11 @@ func serveConnector(p mcpreg.Paths, file, base, name string, stdin io.Reader, st
 	s.mu.Lock()
 	s.loadCache()
 	s.mu.Unlock()
-	go s.watch()
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		s.watch()
+	}()
 	lr := newLineReader(stdin)
 	for {
 		line, err := lr.next()
@@ -115,6 +121,7 @@ func serveConnector(p mcpreg.Paths, file, base, name string, stdin io.Reader, st
 		s.fromAgent(line)
 	}
 	close(s.quit)
+	<-watched
 	s.mu.Lock()
 	sess := s.sess
 	s.sess = nil
@@ -167,6 +174,9 @@ func (s *cshim) reload() {
 	}
 	s.mu.Lock()
 	s.entry, s.have = e, ok
+	if d := connectors.Lookup(e.Kind); d != nil {
+		s.title.Store(d.Title)
+	}
 	if s.usableLocked() == "" {
 		s.everLive = true
 	}
@@ -211,11 +221,11 @@ func relayedKind(k connectors.Kind) bool {
 
 func (s *cshim) text(code string) string { return connectors.Message(code, s.name, s.upstreamHost()) }
 
+// upstreamHost is the provider's name for upstream_unreachable, kept
+// apart from entry so text needs no lock.
 func (s *cshim) upstreamHost() string {
-	if d := connectors.Lookup(s.entry.Kind); d != nil {
-		return d.Title
-	}
-	return ""
+	t, _ := s.title.Load().(string)
+	return t
 }
 
 func (s *cshim) toAgent(b []byte) {

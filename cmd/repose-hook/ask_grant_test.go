@@ -69,6 +69,14 @@ func TestAskGrant(t *testing.T) {
 			t.Fatalf("exit %d stderr %q", c, errb)
 		}
 	})
+	t.Run("the api has one open already: exit 7", func(t *testing.T) {
+		done, _, errb := ask([]string{"--grant", "grafana", "why"}, make(chan os.Signal))
+		q := g.open(t)
+		_ = g.store.Answer(q.ID, questions.StateDuplicate, "")
+		if c := waitExit(t, done); c != ExitAskedNotAnswered || !strings.Contains(errb.String(), "another grant question") {
+			t.Fatalf("exit %d stderr %q", c, errb)
+		}
+	})
 	t.Run("not on this machine: exit 8, nobody asked", func(t *testing.T) {
 		n := g.distinctAsked()
 		done, _, errb := ask([]string{"--grant", "github", "why"}, make(chan os.Signal))

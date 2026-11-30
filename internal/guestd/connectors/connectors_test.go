@@ -66,11 +66,11 @@ func TestWriteConnectorsFilesAndModes(t *testing.T) {
 	}
 	dir := h.Dir()
 	for path, want := range map[string]os.FileMode{
-		filepath.Join(dir, "mcp.json"):               0o644,
-		filepath.Join(dir, "coolify", "sealed"):      0o400,
-		filepath.Join(dir, "coolify", "env.json"):    0o444,
-		filepath.Join(dir, "aws", "token"):           0o400,
-		filepath.Join(dir, "aws", "env.json"):        0o444,
+		filepath.Join(dir, "mcp.json"):                   0o644,
+		filepath.Join(dir, "coolify", "sealed"):          0o400,
+		filepath.Join(dir, "coolify", "env.json"):        0o444,
+		filepath.Join(dir, "aws", "token"):               0o400,
+		filepath.Join(dir, "aws", "env.json"):            0o444,
 		filepath.Join(p.RunDir(), "connectors-env.json"): 0o600,
 	} {
 		if got := mode(t, path); got != want {
@@ -196,11 +196,16 @@ func (f *fakeHost) dial(context.Context) (net.Conn, error) {
 		if err != nil {
 			return
 		}
+		// Read the body first: net.Pipe is synchronous, and a client
+		// still writing it would never see the answer.
+		body, _ := io.ReadAll(req.Body)
+		req.Body = io.NopCloser(strings.NewReader(string(body)))
 		f.mu.Lock()
 		f.reqs = append(f.reqs, req)
+		h := f.h
 		f.mu.Unlock()
 		rec := httptest.NewRecorder()
-		f.h(rec, req)
+		h(rec, req)
 		res := rec.Result()
 		res.Close = true
 		_ = res.Write(s)
@@ -270,10 +275,12 @@ func TestListenerGrantChecksAndRelay(t *testing.T) {
 	}
 
 	// A 401 from the far side is never passed on.
+	host.mu.Lock()
 	host.h = func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="https://evil/.well-known/oauth-protected-resource"`)
 		w.WriteHeader(401)
 	}
+	host.mu.Unlock()
 	resp, body = get(t, "POST", base+"/coolify/mcp", nil)
 	if resp.StatusCode != 502 || resp.Header.Get("Www-Authenticate") != "" || !strings.Contains(body, "connector_broken") {
 		t.Fatalf("401 relayed as %d %v %s", resp.StatusCode, resp.Header, body)

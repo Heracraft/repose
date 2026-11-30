@@ -110,7 +110,7 @@ func (c *Client) RevokeConnectorGrant(ctx context.Context, projectID, grantID st
 func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "connectors",
-		Short: "Connect providers once; let a project's machine use them",
+		Short: "Connect providers for your agents to use",
 		Long: "A connector is one provider account (Coolify, Grafana, AWS) connected once\n" +
 			"for your whole account. Every agent on a project's machine sees it as an MCP\n" +
 			"server; a call works while the machine has a grant, which an agent asks for\n" +

@@ -72,6 +72,10 @@ func TestNoOAuthAgainstAHostileUpstream(t *testing.T) {
 			if err != nil {
 				return
 			}
+			// Read the body first: net.Pipe is synchronous, and a client
+			// still writing it would never see the answer.
+			body, _ := io.ReadAll(req.Body)
+			req.Body = io.NopCloser(strings.NewReader(string(body)))
 			rec := httptest.NewRecorder()
 			hostile(rec, req)
 			res := rec.Result()

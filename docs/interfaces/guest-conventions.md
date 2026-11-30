@@ -1019,7 +1019,7 @@ repose-ask --cancel [ID | --all]
   asker then waits up to 60 s for `mcp.json` to show the grant `live`,
   prints `this machine has the CONNECTOR connector until HH:MM` on stderr
   and exits 0, or exits 1 when it does not arrive. A denial is a dismiss:
-  exit 5. A guestd that does not echo `grant` predates it, and the
+  exit 5. The api's `no_connector` close is exit 8, its `duplicate` close (another grant question for that connector is open there) exit 7. A guestd that does not echo `grant` predates it, and the
   question is withdrawn at once with exit 1.
 - guestd keys each question to the asker's agent process, `pid:starttime`
   of the nearest of the six agents among the asker's ancestors (by

@@ -617,6 +617,9 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 			}
 			_, _ = fmt.Fprintln(stderr, "repose-ask: no answer before the timeout")
 			return ExitTimeout
+		case questions.StateDuplicate:
+			_, _ = fmt.Fprintf(stderr, "repose-ask: another grant question for %s is open; its answer is the one that counts\n", o.grant)
+			return ExitAskedNotAnswered
 		case questions.StateNoConnector:
 			_, _ = fmt.Fprintf(stderr, "repose-ask: this project has no connector named %s\n", o.grant)
 			return ExitNoConnector

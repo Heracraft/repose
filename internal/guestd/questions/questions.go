@@ -83,6 +83,10 @@ const (
 	// does not know or the project may not use (DECISIONS I-1852);
 	// repose-ask --grant exits 8.
 	StateNoConnector = "no_connector"
+	// StateDuplicate closes a grant question while another for the same
+	// connector is open on the api (DECISIONS I-1852); repose-ask --grant
+	// exits 7, the other question still waits.
+	StateDuplicate = "duplicate"
 )
 
 // StatusExtended is the one AnswerQuestion status that closes nothing
@@ -450,7 +454,7 @@ func (s *Store) Wait(ctx context.Context, id string) (Question, error) {
 // question already closed is a no-op, so the api may resend.
 func (s *Store) Answer(id, status, answer string) error {
 	switch status {
-	case StateAnswered, StateCancelled, StateExpired, StateNoChannel, StateNoConnector:
+	case StateAnswered, StateCancelled, StateExpired, StateNoChannel, StateNoConnector, StateDuplicate:
 	default:
 		return fmt.Errorf("%w: unknown status %q", ErrInvalid, status)
 	}
