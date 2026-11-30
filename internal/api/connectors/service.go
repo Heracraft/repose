@@ -1,0 +1,751 @@
+// Package connectors is the api's side of connectors (DECISIONS I-1834 to
+// I-1862; docs/proposals/2026-11-30-connectors.md): the rows, connect and
+// its check, grants and the credential each one needs, the set each guest
+// gets, the proxy's internal routes, the expiry and re-derive tick, and the
+// daily sweep.
+//
+// The api never holds a relayed credential in clear past the request that
+// carried it: a token pasted on the dashboard is sealed to the connector
+// proxy's public key at once and only the sealed parent is stored
+// (I-1842). It never logs a token, a URL or a connector's name; log lines
+// carry ids, kinds, states and codes.
+package connectors
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/heracraft/repose/internal/api/oidc"
+	"github.com/heracraft/repose/internal/api/store"
+	cn "github.com/heracraft/repose/internal/connectors"
+	cpc "github.com/heracraft/repose/internal/connproxyclient"
+	"github.com/heracraft/repose/internal/db"
+)
+
+// Error is a refusal in the user's words, with the api error code and the
+// HTTP status the route answers with.
+type Error struct {
+	Status  int
+	Code    string
+	Message string
+	Detail  map[string]any
+}
+
+func (e *Error) Error() string { return e.Message }
+
+func refuse(status int, code, msg string) *Error {
+	return &Error{Status: status, Code: code, Message: msg}
+}
+
+// The refusals every route shares.
+var (
+	ErrNotEnabled = refuse(http.StatusForbidden, cn.APIErrNotEnabled, "Connectors are not on for this account yet.")
+	ErrNotFound   = refuse(http.StatusNotFound, "not_found", "No connector by that name.")
+	errNoProxy    = refuse(http.StatusServiceUnavailable, "unavailable", "The connector proxy did not answer. Try again in a minute.")
+	errNoKey      = refuse(http.StatusServiceUnavailable, "unavailable", "The connector proxy is not set up yet. Try again later.")
+)
+
+// Service is the api's connectors.
+type Service struct {
+	Pool   *db.Pool
+	Proxy  cpc.API      // nil: relayed connectors cannot connect or grant
+	Issuer *oidc.Issuer // nil: federated connectors cannot connect or grant
+	STS    STS          // the AWS connect check; nil skips it
+	Log    *slog.Logger
+	Now    func() time.Time
+	// Push queues an UpdateConnectors for a project's running machine. It
+	// is the grpc process's job; the http process reaches it through the
+	// ops queue, which both share.
+	Push func(ctx context.Context, projectID uuid.UUID) error
+	// Notify tells the account's owner once that a connector broke.
+	Notify func(ctx context.Context, userID uuid.UUID, connectorID uuid.UUID, kind string)
+	// Gate: true refuses every account whose users.connectors_enabled is
+	// false with connectors_not_enabled (DECISIONS I-1862).
+	Gate bool
+}
+
+func (s *Service) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+func (s *Service) log() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
+}
+
+// Enabled reports whether the account may use connectors.
+func (s *Service) Enabled(ctx context.Context, userID uuid.UUID) (bool, error) {
+	if !s.Gate {
+		return true, nil
+	}
+	var on bool
+	err := s.Pool.QueryRow(ctx, "select connectors_enabled from users where id = $1", userID).Scan(&on)
+	return on, err
+}
+
+func (s *Service) gate(ctx context.Context, userID uuid.UUID) error {
+	on, err := s.Enabled(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if !on {
+		return ErrNotEnabled
+	}
+	return nil
+}
+
+// row is a connectors row.
+type row struct {
+	ID           uuid.UUID
+	UserID       uuid.UUID
+	Name         string
+	Kind         cn.Kind
+	Inputs       map[string]string
+	Sealed       []byte
+	SealedKeyID  *uuid.UUID
+	MCPCache     []byte
+	EnvDefault   bool
+	Status       string
+	StatusReason *string
+	StatusAt     time.Time
+	CheckedAt    *time.Time
+	CreatedAt    time.Time
+}
+
+const rowCols = `id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at, created_at`
+
+func scanRow(r pgx.Row) (*row, error) {
+	var x row
+	var inputs []byte
+	var kind string
+	if err := r.Scan(&x.ID, &x.UserID, &x.Name, &kind, &inputs, &x.Sealed, &x.SealedKeyID, &x.MCPCache, &x.EnvDefault, &x.Status, &x.StatusReason, &x.StatusAt, &x.CheckedAt, &x.CreatedAt); err != nil {
+		return nil, err
+	}
+	x.Kind = cn.Kind(kind)
+	x.Inputs = map[string]string{}
+	_ = json.Unmarshal(inputs, &x.Inputs)
+	return &x, nil
+}
+
+func (s *Service) byName(ctx context.Context, q store.Querier, userID uuid.UUID, name string) (*row, error) {
+	r, err := scanRow(q.QueryRow(ctx, "select "+rowCols+" from connectors where user_id = $1 and name = $2", userID, name))
+	if db.IsNoRows(err) {
+		return nil, ErrNotFound
+	}
+	return r, err
+}
+
+func (s *Service) byID(ctx context.Context, q store.Querier, id uuid.UUID) (*row, error) {
+	r, err := scanRow(q.QueryRow(ctx, "select "+rowCols+" from connectors where id = $1", id))
+	if db.IsNoRows(err) {
+		return nil, ErrNotFound
+	}
+	return r, err
+}
+
+func (s *Service) list(ctx context.Context, q store.Querier, userID uuid.UUID) ([]*row, error) {
+	rows, err := q.Query(ctx, "select "+rowCols+" from connectors where user_id = $1 order by created_at", userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*row
+	for rows.Next() {
+		r, err := scanRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// activeKey is the proxy key new parents are sealed to.
+func (s *Service) activeKey(ctx context.Context, q store.Querier) (uuid.UUID, []byte, error) {
+	var id uuid.UUID
+	var pub []byte
+	err := q.QueryRow(ctx, `select id, box_public from connector_proxy_keys where active_at is not null and retired_at is null order by active_at desc, created_at desc limit 1`).Scan(&id, &pub)
+	if db.IsNoRows(err) {
+		return uuid.Nil, nil, errNoKey
+	}
+	return id, pub, err
+}
+
+// sealParent seals token for connector r (its id, kind and inputs).
+func (s *Service) sealParent(ctx context.Context, q store.Querier, id, userID uuid.UUID, kind cn.Kind, inputs map[string]string, token string) ([]byte, uuid.UUID, error) {
+	def := cn.Lookup(kind)
+	keyID, pub, err := s.activeKey(ctx, q)
+	if err != nil {
+		return nil, uuid.Nil, err
+	}
+	p := cn.Parent{ConnectorID: id.String(), AccountID: userID.String(), Kind: kind, Upstream: inputs["url"],
+		Inject: cn.InjectSpec{Header: def.Inject.Header, Fmt: def.Inject.Format, Token: token}}
+	for _, sc := range def.Scopes {
+		if in := def.ScopeInput(sc.Name, "id"); in != nil && inputs[in.Name] != "" {
+			if p.Mint == nil {
+				p.Mint = map[string]string{}
+			}
+			p.Mint[sc.Name] = inputs[in.Name]
+		}
+	}
+	sealed, err := cn.SealParent(pub, p)
+	return sealed, keyID, err
+}
+
+func checkMessage(code string, status int, def *cn.Definition) string {
+	switch code {
+	case cpc.CodeUpstreamAuth:
+		return def.Title + " refused the token. Check that it is valid and has the permissions the steps name."
+	case cpc.CodeUpstreamUnreachable:
+		return def.Title + " did not answer at that address."
+	case "aws_denied":
+		return "AWS refused the role. Check that its trust policy names https://id.repose.run and this connector's scope."
+	}
+	if status > 0 {
+		return fmt.Sprintf("%s answered %d to the check.", def.Title, status)
+	}
+	return def.Title + " did not pass the check."
+}
+
+// check runs the connect check: through the proxy for a kind with a
+// parent, and an AssumeRoleWithWebIdentity per usable scope for AWS.
+// It returns the MCP cache when the provider served one.
+func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs map[string]string, sealed []byte) ([]byte, error) {
+	def := cn.Lookup(kind)
+	switch def.Method {
+	case cn.MethodFederate:
+		if kind != cn.KindAWS || s.STS == nil {
+			return nil, nil
+		}
+		if s.Issuer == nil {
+			return nil, refuse(http.StatusServiceUnavailable, "unavailable", "Repose's identity provider is not set up yet. Try again later.")
+		}
+		for _, sc := range def.Scopes {
+			in := def.ScopeInput(sc.Name, "arn")
+			if in == nil || inputs[in.Name] == "" {
+				continue
+			}
+			tok, _, err := s.Issuer.Token(ctx, oidc.Claims{Sub: cn.FederationSub(id.String(), sc.Name), Aud: inputs["audience"]})
+			if err != nil {
+				return nil, refuse(http.StatusServiceUnavailable, "unavailable", "Repose could not sign a token. Try again in a minute.")
+			}
+			if err := s.STS.AssumeRole(ctx, inputs[in.Name], tok, "repose-connect-check"); err != nil {
+				e := &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "AWS refused the " + sc.Name + " role. Check that its trust policy names https://id.repose.run and this connector's " + sc.Name + " scope.", Detail: map[string]any{"scope": sc.Name}}
+				var se *STSError
+				if errors.As(err, &se) {
+					e.Detail["aws_code"] = se.Code
+				} else {
+					e.Message = "AWS did not answer. Try again in a minute."
+				}
+				return nil, e
+			}
+		}
+		return nil, nil
+	}
+	if s.Proxy == nil {
+		return nil, errNoProxy
+	}
+	req := cpc.CheckRequest{ConnectorID: id.String(), Kind: string(kind), Parent: sealed, MCPPath: def.MCPPath}
+	for _, c := range def.Checks {
+		req.Checks = append(req.Checks, cpc.Check{Method: c.Method, Path: c.Path})
+	}
+	res, err := s.Proxy.Check(ctx, req)
+	if errors.Is(err, cpc.ErrUnreachable) {
+		return nil, errNoProxy
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !res.OK {
+		return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: checkMessage(res.Code, res.Status, def), Detail: map[string]any{"reason": res.Code, "status": res.Status}}
+	}
+	return res.MCPCache, nil
+}
+
+// ConnectInput is POST /v1/me/connectors.
+type ConnectInput struct {
+	Kind   string            `json:"kind"`
+	Name   string            `json:"name"`
+	Inputs map[string]string `json:"inputs"`
+	Token  string            `json:"token"`
+}
+
+func (s *Service) checkName(ctx context.Context, q store.Querier, userID uuid.UUID, kind cn.Kind, name string) error {
+	if !cn.ValidName(name) {
+		return &Error{Status: http.StatusBadRequest, Code: "invalid_argument", Message: "A name is 2 to 32 lower-case letters, digits and dashes, starting with a letter."}
+	}
+	if cn.Reserved(name) {
+		return &Error{Status: http.StatusBadRequest, Code: cn.APIErrNameReserved, Message: name + " is a name repose uses. Choose another."}
+	}
+	var taken []string
+	rows, err := q.Query(ctx, "select name from connectors where user_id = $1", userID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			rows.Close()
+			return err
+		}
+		taken = append(taken, n)
+	}
+	rows.Close()
+	for _, t := range taken {
+		if t == name {
+			sug := cn.SuggestName(kind, taken)
+			return &Error{Status: http.StatusConflict, Code: cn.APIErrExists, Message: "You already have a connector named " + name + ". Choose another, like " + sug + ".", Detail: map[string]any{"suggest": sug}}
+		}
+	}
+	return nil
+}
+
+// Connect makes a connector: the inputs checked, the token sealed to the
+// proxy and checked through it, then the row. Nothing is stored when the
+// check fails.
+func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput) (*View, error) {
+	if err := s.gate(ctx, userID); err != nil {
+		return nil, err
+	}
+	kind := cn.Kind(in.Kind)
+	def := cn.Lookup(kind)
+	if def == nil {
+		return nil, refuse(http.StatusBadRequest, "invalid_argument", "Repose cannot connect "+in.Kind+" yet.")
+	}
+	if in.Name == "" {
+		in.Name = string(kind)
+	}
+	if err := s.checkName(ctx, s.Pool, userID, kind, in.Name); err != nil {
+		return nil, err
+	}
+	inputs, err := def.Normalize(in.Inputs)
+	if err != nil {
+		var ie *cn.ErrInput
+		if errors.As(err, &ie) {
+			return nil, &Error{Status: http.StatusBadRequest, Code: "invalid_argument", Message: ie.Message, Detail: map[string]any{"input": ie.Input}}
+		}
+		return nil, err
+	}
+	id := store.NewID()
+	var sealed []byte
+	var keyID *uuid.UUID
+	if def.HasParent {
+		tok := strings.TrimSpace(in.Token)
+		if tok == "" || len(tok) > 4096 || strings.ContainsAny(tok, "\r\n") {
+			return nil, refuse(http.StatusBadRequest, "invalid_argument", "Paste the token.")
+		}
+		var k uuid.UUID
+		sealed, k, err = s.sealParent(ctx, s.Pool, id, userID, kind, inputs, tok)
+		if err != nil {
+			return nil, err
+		}
+		keyID = &k
+	}
+	cache, err := s.check(ctx, id, kind, inputs, sealed)
+	if err != nil {
+		return nil, err
+	}
+	ij, _ := json.Marshal(inputs)
+	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		if err := s.checkName(ctx, tx, userID, kind, in.Name); err != nil {
+			return err
+		}
+		var others int
+		if err := tx.QueryRow(ctx, "select count(*) from connectors where user_id = $1 and kind = $2 and env_default", userID, string(kind)).Scan(&others); err != nil {
+			return err
+		}
+		now := s.now()
+		if _, err := tx.Exec(ctx, `insert into connectors (id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_at, checked_at)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'ok', $10, $10)`, id, userID, in.Name, string(kind), ij, sealed, keyID, nullJSON(cache), others == 0, now); err != nil {
+			return err
+		}
+		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_connect", id.String(), map[string]any{"kind": string(kind)})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.log().Info("connector connected", "event", "connector_connect", "connector_id", id.String(), "kind", string(kind))
+	s.pushUser(ctx, userID)
+	return s.Get(ctx, userID, in.Name)
+}
+
+func nullJSON(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
+}
+
+// Check runs the connect check again and records the result: ok clears a
+// broken status, a failure sets it.
+func (s *Service) Check(ctx context.Context, userID uuid.UUID, name string) (*View, error) {
+	if err := s.gate(ctx, userID); err != nil {
+		return nil, err
+	}
+	r, err := s.byName(ctx, s.Pool, userID, name)
+	if err != nil {
+		return nil, err
+	}
+	cache, cerr := s.check(ctx, r.ID, r.Kind, r.Inputs, r.Sealed)
+	var e *Error
+	switch {
+	case cerr == nil:
+		if _, err := s.Pool.Exec(ctx, `update connectors set status = 'ok', status_reason = null, status_at = case when status <> 'ok' then now() else status_at end, notified_at = null, checked_at = now(), mcp_cache = coalesce($2, mcp_cache) where id = $1`, r.ID, nullJSON(cache)); err != nil {
+			return nil, err
+		}
+	case errors.As(cerr, &e) && e.Code == cn.APIErrCheckFailed:
+		if err := s.markBroken(ctx, r.ID, "check_failed"); err != nil {
+			return nil, err
+		}
+		v, err := s.Get(ctx, userID, name)
+		if err != nil {
+			return nil, err
+		}
+		return v, cerr
+	default:
+		return nil, cerr
+	}
+	return s.Get(ctx, userID, name)
+}
+
+// PatchInput is PATCH /v1/me/connectors/{name}: any of a new name, the env
+// default, new inputs, a new token.
+type PatchInput struct {
+	Name       *string           `json:"name,omitempty"`
+	EnvDefault *bool             `json:"env_default,omitempty"`
+	Inputs     map[string]string `json:"inputs,omitempty"`
+	Token      *string           `json:"token,omitempty"`
+}
+
+// Patch renames, sets the env default, or replaces inputs or the token
+// (checked before it is stored). A new token re-derives every live
+// relayed grant's child from it.
+func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in PatchInput) (*View, error) {
+	if err := s.gate(ctx, userID); err != nil {
+		return nil, err
+	}
+	r, err := s.byName(ctx, s.Pool, userID, name)
+	if err != nil {
+		return nil, err
+	}
+	def := cn.Lookup(r.Kind)
+	if def == nil {
+		return nil, refuse(http.StatusBadRequest, "invalid_argument", "Repose cannot change this connector yet.")
+	}
+	inputs := r.Inputs
+	sealed, keyID := r.Sealed, r.SealedKeyID
+	recheck := false
+	if in.Inputs != nil {
+		merged := map[string]string{}
+		for k, v := range r.Inputs {
+			merged[k] = v
+		}
+		for k, v := range in.Inputs {
+			merged[k] = v
+		}
+		inputs, err = def.Normalize(merged)
+		if err != nil {
+			var ie *cn.ErrInput
+			if errors.As(err, &ie) {
+				return nil, &Error{Status: http.StatusBadRequest, Code: "invalid_argument", Message: ie.Message, Detail: map[string]any{"input": ie.Input}}
+			}
+			return nil, err
+		}
+		recheck = true
+	}
+	replaced := false
+	if in.Token != nil {
+		if !def.HasParent {
+			return nil, refuse(http.StatusBadRequest, "invalid_argument", def.Title+" connectors have no token.")
+		}
+		tok := strings.TrimSpace(*in.Token)
+		if tok == "" || len(tok) > 4096 || strings.ContainsAny(tok, "\r\n") {
+			return nil, refuse(http.StatusBadRequest, "invalid_argument", "Paste the token.")
+		}
+		var k uuid.UUID
+		sealed, k, err = s.sealParent(ctx, s.Pool, r.ID, userID, r.Kind, inputs, tok)
+		if err != nil {
+			return nil, err
+		}
+		keyID = &k
+		recheck, replaced = true, true
+	} else if in.Inputs != nil && def.HasParent && inputs["url"] != r.Inputs["url"] {
+		return nil, refuse(http.StatusBadRequest, "invalid_argument", "Paste the token again with a new address.")
+	}
+	var cache []byte
+	if recheck {
+		cache, err = s.check(ctx, r.ID, r.Kind, inputs, sealed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	newName := r.Name
+	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		if in.Name != nil && *in.Name != r.Name {
+			if err := s.checkName(ctx, tx, userID, r.Kind, *in.Name); err != nil {
+				return err
+			}
+			newName = *in.Name
+			if _, err := tx.Exec(ctx, "update connectors set name = $2 where id = $1", r.ID, newName); err != nil {
+				return err
+			}
+			if _, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_rename", r.ID.String(), map[string]any{"kind": string(r.Kind)}); err != nil {
+				return err
+			}
+		}
+		if in.EnvDefault != nil {
+			if *in.EnvDefault {
+				if _, err := tx.Exec(ctx, "update connectors set env_default = false where user_id = $1 and kind = $2 and id <> $3", userID, string(r.Kind), r.ID); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(ctx, "update connectors set env_default = $2 where id = $1", r.ID, *in.EnvDefault); err != nil {
+				return err
+			}
+		}
+		if recheck {
+			ij, _ := json.Marshal(inputs)
+			if _, err := tx.Exec(ctx, `update connectors set inputs = $2, sealed = $3, sealed_key_id = $4, mcp_cache = coalesce($5, mcp_cache), status = 'ok', status_reason = null, notified_at = null, status_at = now(), checked_at = now() where id = $1`, r.ID, ij, sealed, keyID, nullJSON(cache)); err != nil {
+				return err
+			}
+		}
+		if replaced {
+			if _, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_replace", r.ID.String(), map[string]any{"kind": string(r.Kind)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if replaced && def.Method == cn.MethodRelay {
+		// A new parent: every live grant gets a child derived from it,
+		// as UpdateSecrets pushes a changed secret (proposal §5.4).
+		gs, err := s.liveGrants(ctx, "g.connector_id = $1", r.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range gs {
+			s.makeCredential(ctx, g)
+		}
+	}
+	s.pushUser(ctx, userID)
+	return s.Get(ctx, userID, newName)
+}
+
+// Disconnect ends every grant of the connector (revoking each minted
+// handle) and removes it.
+func (s *Service) Disconnect(ctx context.Context, userID uuid.UUID, name string) error {
+	if err := s.gate(ctx, userID); err != nil {
+		return err
+	}
+	r, err := s.byName(ctx, s.Pool, userID, name)
+	if err != nil {
+		return err
+	}
+	if err := s.endGrants(ctx, cn.EndDisconnected, "g.connector_id = $1", r.ID); err != nil {
+		return err
+	}
+	// A handle the provider would not revoke stays for the sweep, which
+	// needs the parent; keep the connector until then would leave a row
+	// the owner removed, so the sweep's list of the provider's children
+	// is the backstop (proposal §5.4).
+	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		if _, err := tx.Exec(ctx, "delete from connectors where id = $1", r.ID); err != nil {
+			return err
+		}
+		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_disconnect", r.ID.String(), map[string]any{"kind": string(r.Kind)})
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	s.log().Info("connector disconnected", "event", "connector_disconnect", "connector_id", r.ID.String(), "kind", string(r.Kind))
+	s.pushUser(ctx, userID)
+	return nil
+}
+
+// SetProjects narrows the connector to projects (empty: every project).
+// A live grant on a project no longer listed ends, revoked.
+func (s *Service) SetProjects(ctx context.Context, userID uuid.UUID, name string, projects []uuid.UUID) (*View, error) {
+	if err := s.gate(ctx, userID); err != nil {
+		return nil, err
+	}
+	r, err := s.byName(ctx, s.Pool, userID, name)
+	if err != nil {
+		return nil, err
+	}
+	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		for _, p := range projects {
+			var owner uuid.UUID
+			if err := tx.QueryRow(ctx, "select user_id from projects where id = $1 and destroyed_at is null", p).Scan(&owner); err != nil || owner != userID {
+				return refuse(http.StatusBadRequest, "invalid_argument", "One of those projects is not yours.")
+			}
+		}
+		if _, err := tx.Exec(ctx, "delete from connector_projects where connector_id = $1", r.ID); err != nil {
+			return err
+		}
+		for _, p := range projects {
+			if _, err := tx.Exec(ctx, "insert into connector_projects (connector_id, project_id) values ($1, $2) on conflict do nothing", r.ID, p); err != nil {
+				return err
+			}
+		}
+		if len(projects) > 0 {
+			if _, err := tx.Exec(ctx, "delete from connector_standing where connector_id = $1 and not (project_id = any($2))", r.ID, projects); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(projects) > 0 {
+		if err := s.endGrants(ctx, cn.EndRevoked, "g.connector_id = $1 and not (g.project_id = any($2))", r.ID, projects); err != nil {
+			return nil, err
+		}
+	}
+	s.pushUser(ctx, userID)
+	return s.Get(ctx, userID, name)
+}
+
+// Standing is one standing grant: issued at every start of the project.
+type Standing struct {
+	ProjectID    uuid.UUID `json:"project_id"`
+	Scope        string    `json:"scope"`
+	MaxDurationS int       `json:"max_duration_s"`
+}
+
+// SetStanding replaces the connector's standing grants. Set only on the
+// dashboard (proposal §9).
+func (s *Service) SetStanding(ctx context.Context, userID uuid.UUID, name string, set []Standing) (*View, error) {
+	if err := s.gate(ctx, userID); err != nil {
+		return nil, err
+	}
+	r, err := s.byName(ctx, s.Pool, userID, name)
+	if err != nil {
+		return nil, err
+	}
+	def := cn.Lookup(r.Kind)
+	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		if _, err := tx.Exec(ctx, "delete from connector_standing where connector_id = $1", r.ID); err != nil {
+			return err
+		}
+		for _, st := range set {
+			if !def.ScopeUsable(st.Scope, r.Inputs) {
+				return refuse(http.StatusBadRequest, "invalid_argument", "This connector has no "+st.Scope+" scope set up.")
+			}
+			if st.MaxDurationS == 0 {
+				st.MaxDurationS = 8 * 3600
+			}
+			if st.MaxDurationS < 60 || st.MaxDurationS > cn.MaxGrantSeconds {
+				return refuse(http.StatusBadRequest, "invalid_argument", "A standing grant lasts between a minute and 24 hours.")
+			}
+			ok, err := s.allowed(ctx, tx, r.ID, st.ProjectID, userID)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return refuse(http.StatusBadRequest, "invalid_argument", "That project may not use this connector.")
+			}
+			if _, err := tx.Exec(ctx, "insert into connector_standing (connector_id, project_id, scope, max_duration_s) values ($1, $2, $3, $4)", r.ID, st.ProjectID, st.Scope, st.MaxDurationS); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, userID, name)
+}
+
+// allowed reports whether project may use connector: the project is the
+// account's and the connector has no project list or lists it.
+func (s *Service) allowed(ctx context.Context, q store.Querier, connectorID, projectID, userID uuid.UUID) (bool, error) {
+	var ok bool
+	err := q.QueryRow(ctx, `select exists (select 1 from projects p join connectors c on c.user_id = p.user_id
+		where p.id = $2 and c.id = $1 and p.user_id = $3 and p.destroyed_at is null
+		and (not exists (select 1 from connector_projects cp where cp.connector_id = c.id)
+		     or exists (select 1 from connector_projects cp where cp.connector_id = c.id and cp.project_id = p.id)))`, connectorID, projectID, userID).Scan(&ok)
+	return ok, err
+}
+
+// pushUser queues UpdateConnectors for every running machine of the
+// account. A failure to queue is logged: the next start delivers the set.
+func (s *Service) pushUser(ctx context.Context, userID uuid.UUID) {
+	if s.Push == nil {
+		return
+	}
+	rows, err := s.Pool.Query(ctx, "select id from projects where user_id = $1 and state = 'running' and guest_id is not null and destroyed_at is null", userID)
+	if err != nil {
+		s.log().Warn("connector push not queued", "event", "connector_push_failed", "user_id", userID.String(), "error", err.Error())
+		return
+	}
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		s.push(ctx, id)
+	}
+}
+
+func (s *Service) push(ctx context.Context, projectID uuid.UUID) {
+	if s.Push == nil {
+		return
+	}
+	if err := s.Push(ctx, projectID); err != nil {
+		s.log().Warn("connector push not queued", "event", "connector_push_failed", "project_id", projectID.String(), "error", err.Error())
+	}
+}
+
+// markBroken sets a connector broken and tells the owner once.
+func (s *Service) markBroken(ctx context.Context, id uuid.UUID, reason string) error {
+	var userID uuid.UUID
+	var kind string
+	var notify bool
+	err := s.Pool.QueryRow(ctx, `update connectors set status = 'broken', status_reason = $2,
+		status_at = case when status <> 'broken' then now() else status_at end,
+		notified_at = coalesce(notified_at, now()), checked_at = now()
+		where id = $1 returning user_id, kind, notified_at = now()`, id, reason).Scan(&userID, &kind, &notify)
+	if db.IsNoRows(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	s.log().Info("connector broken", "event", "connector_broken", "connector_id", id.String(), "kind", kind, "reason", reason)
+	if notify && s.Notify != nil {
+		s.Notify(ctx, userID, id, kind)
+	}
+	s.pushUser(ctx, userID)
+	return nil
+}
+
+// AuthFailed is the proxy's auth_failed event or a guest's
+// connector_auth_failed: the provider refused the credential, so the
+// connector is broken (DECISIONS I-1850).
+func (s *Service) AuthFailed(ctx context.Context, connectorID uuid.UUID) error {
+	return s.markBroken(ctx, connectorID, "auth_failed")
+}

@@ -1,0 +1,163 @@
+package connectors
+
+import (
+	"context"
+	"time"
+
+	"github.com/google/uuid"
+
+	cn "github.com/heracraft/repose/internal/connectors"
+	cpc "github.com/heracraft/repose/internal/connproxyclient"
+)
+
+// Tick runs once a minute in the grpc process: grants past their end
+// expire, pending credentials are tried again, a sealed child within 2 h
+// of its exp is derived again, and a machine with a live federated grant
+// whose token is near 30 minutes old gets a fresh one. Each step touches
+// only what is due; a push carries the stored children as they are.
+func (s *Service) Tick(ctx context.Context) error {
+	now := s.now()
+	if err := s.endGrants(ctx, cn.EndExpired, "g.expires_at <= $1", now); err != nil {
+		return err
+	}
+	push := map[uuid.UUID]bool{}
+	pend, err := s.liveGrants(ctx, "g.pending_reason is not null and (g.next_try_at is null or g.next_try_at <= $1)", now)
+	if err != nil {
+		return err
+	}
+	for _, g := range pend {
+		s.makeCredential(ctx, g)
+		if g.Pending == nil {
+			push[g.ProjectID] = true
+		}
+	}
+	due, err := s.liveGrants(ctx, "g.sealed_child is not null and g.sealed_child_exp <= $1 and g.expires_at > g.sealed_child_exp", now.Add(cn.RederiveBeforeSeconds*time.Second))
+	if err != nil {
+		return err
+	}
+	for _, g := range due {
+		s.rederive(ctx, g)
+		if g.Pending == nil {
+			push[g.ProjectID] = true
+		}
+	}
+	rows, err := s.Pool.Query(ctx, `select distinct g.project_id from connector_grants g join connectors c on c.id = g.connector_id join projects p on p.id = g.project_id
+		where g.ended_at is null and c.kind = any($1) and p.state = 'running' and p.resting_since is null
+		and (g.token_pushed_at is null or g.token_pushed_at <= $2)`, federatedKinds(), now.Add(-tokenStale))
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id uuid.UUID
+		if rows.Scan(&id) == nil {
+			push[id] = true
+		}
+	}
+	rows.Close()
+	for p := range push {
+		s.push(ctx, p)
+	}
+	return nil
+}
+
+func federatedKinds() []string {
+	var out []string
+	for _, k := range cn.Built() {
+		if cn.Lookup(k).Method == cn.MethodFederate {
+			out = append(out, string(k))
+		}
+	}
+	return out
+}
+
+// rederive makes a new child for a live grant before its exp: from the
+// parent for a static token, around the same minted token otherwise.
+func (s *Service) rederive(ctx context.Context, g *grant) {
+	if s.Proxy == nil {
+		return
+	}
+	def := cn.Lookup(g.Kind)
+	req := cpc.DeriveRequest{Binding: s.binding(g), Exp: s.childExp(g)}
+	if def.Method == cn.MethodRelay {
+		req.Parent = g.Parent
+	} else {
+		req.Child = g.SealedChild
+	}
+	res, err := s.Proxy.Derive(ctx, req)
+	if err != nil {
+		s.log().Warn("connector child not derived again", "event", "connector_rederive", "grant_id", g.ID.String(), "error", err.Error())
+		return
+	}
+	s.storeChild(ctx, g, res.Child, res.SID, res.Exp)
+	s.log().Info("connector child derived again", "event", "connector_rederive", "grant_id", g.ID.String(), "connector_id", g.ConnectorID.String())
+}
+
+// Sweep runs daily: it revokes every handle of an ended grant the
+// provider did not revoke before, and lists each minting connector's
+// repose-* children at the provider to revoke any with no live row (a
+// crash between the mint and its row, proposal §5.4).
+func (s *Service) Sweep(ctx context.Context) error {
+	if s.Proxy == nil {
+		return nil
+	}
+	rows, err := s.Pool.Query(ctx, "select id, kind, sealed from connectors where sealed is not null and kind = any($1)", mintKinds())
+	if err != nil {
+		return err
+	}
+	type c struct {
+		id     uuid.UUID
+		kind   cn.Kind
+		parent []byte
+	}
+	var cs []c
+	for rows.Next() {
+		var x c
+		var k string
+		if rows.Scan(&x.id, &k, &x.parent) == nil {
+			x.kind = cn.Kind(k)
+			cs = append(cs, x)
+		}
+	}
+	rows.Close()
+	for _, x := range cs {
+		s.revokeHandles(ctx, x.id, x.kind, x.parent, "connector_id = $1 and grant_id in (select id from connector_grants where ended_at is not null)", x.id)
+		res, err := s.Proxy.Sweep(ctx, cpc.SweepRequest{Parent: x.parent, Kind: string(x.kind), Prefix: cn.MintPrefix})
+		if err != nil {
+			s.log().Warn("connector sweep failed", "event", "connector_sweep", "connector_id", x.id.String(), "error", err.Error())
+			continue
+		}
+		var orphans []string
+		for _, ch := range res.Children {
+			var live bool
+			if err := s.Pool.QueryRow(ctx, `select exists (select 1 from connector_children cc join connector_grants g on g.id = cc.grant_id
+				where cc.connector_id = $1 and cc.handle = $2 and cc.revoked_at is null and g.ended_at is null)`, x.id, ch.Handle).Scan(&live); err != nil {
+				return err
+			}
+			if !live {
+				orphans = append(orphans, ch.Handle)
+			}
+		}
+		if len(orphans) > 0 {
+			rr, err := s.Proxy.Revoke(ctx, cpc.RevokeRequest{Parent: x.parent, Kind: string(x.kind), Handles: orphans})
+			if err != nil {
+				s.log().Warn("connector orphans not revoked", "event", "connector_sweep", "connector_id", x.id.String(), "count", len(orphans), "error", err.Error())
+				continue
+			}
+			for _, h := range rr.Revoked {
+				_, _ = s.Pool.Exec(ctx, "update connector_children set revoked_at = now() where connector_id = $1 and handle = $2 and revoked_at is null", x.id, h)
+			}
+			s.log().Info("connector orphans revoked", "event", "connector_sweep", "connector_id", x.id.String(), "count", len(rr.Revoked))
+		}
+	}
+	return nil
+}
+
+func mintKinds() []string {
+	var out []string
+	for _, k := range cn.Built() {
+		if cn.Lookup(k).Method == cn.MethodMint {
+			out = append(out, string(k))
+		}
+	}
+	return out
+}

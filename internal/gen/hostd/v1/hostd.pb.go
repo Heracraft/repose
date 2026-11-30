@@ -1263,19 +1263,26 @@ type ConnectorDelivery struct {
 	GrantExpiresUnix int64                  `protobuf:"varint,6,opt,name=grant_expires_unix,json=grantExpiresUnix,proto3" json:"grant_expires_unix,omitempty"` // 0 without a live grant
 	Sealed           []byte                 `protobuf:"bytes,7,opt,name=sealed,proto3" json:"sealed,omitempty"`                                                // the sealed child, relay only, at most 8 KiB
 	Files            []*ConnectorFile       `protobuf:"bytes,8,rep,name=files,proto3" json:"files,omitempty"`
-	Env              []*ConnectorEnv        `protobuf:"bytes,9,rep,name=env,proto3" json:"env,omitempty"`                            // only the kind's env default carries env
-	McpCache         []byte                 `protobuf:"bytes,10,opt,name=mcp_cache,json=mcpCache,proto3" json:"mcp_cache,omitempty"` // JSON {initialize, tools, fetched}; empty for a local server
-	State            string                 `protobuf:"bytes,11,opt,name=state,proto3" json:"state,omitempty"`                       // ok|broken|not_on_this_host
+	// Stable env for the connector's live grant, sent for every live grant so
+	// the shim can start the connector's local server; guestd exports to the
+	// file BASH_ENV loads only the env of the entry with env_default set.
+	Env      []*ConnectorEnv `protobuf:"bytes,9,rep,name=env,proto3" json:"env,omitempty"`
+	McpCache []byte          `protobuf:"bytes,10,opt,name=mcp_cache,json=mcpCache,proto3" json:"mcp_cache,omitempty"` // JSON {initialize, tools, fetched}; empty for a local server
+	State    string          `protobuf:"bytes,11,opt,name=state,proto3" json:"state,omitempty"`                       // ok|broken|not_on_this_host
 	// The provider's MCP URL, for adoption by URL (I-1848) and for a direct
 	// connector's dial; empty for a local server. Not a secret.
 	UpstreamMcp string `protobuf:"bytes,12,opt,name=upstream_mcp,json=upstreamMcp,proto3" json:"upstream_mcp,omitempty"`
 	// A direct connector's origin (https://host[:port]) guestd dials, and
 	// the header and format it adds the `token` file's value with
 	// (`Authorization`, `Bearer %s`). Empty for relay and local.
-	DirectOrigin  string `protobuf:"bytes,13,opt,name=direct_origin,json=directOrigin,proto3" json:"direct_origin,omitempty"`
-	DirectHeader  string `protobuf:"bytes,14,opt,name=direct_header,json=directHeader,proto3" json:"direct_header,omitempty"`
-	DirectFormat  string `protobuf:"bytes,15,opt,name=direct_format,json=directFormat,proto3" json:"direct_format,omitempty"`
-	Scope         string `protobuf:"bytes,16,opt,name=scope,proto3" json:"scope,omitempty"` // the live grant's scope; empty without one
+	DirectOrigin string `protobuf:"bytes,13,opt,name=direct_origin,json=directOrigin,proto3" json:"direct_origin,omitempty"`
+	DirectHeader string `protobuf:"bytes,14,opt,name=direct_header,json=directHeader,proto3" json:"direct_header,omitempty"`
+	DirectFormat string `protobuf:"bytes,15,opt,name=direct_format,json=directFormat,proto3" json:"direct_format,omitempty"`
+	Scope        string `protobuf:"bytes,16,opt,name=scope,proto3" json:"scope,omitempty"` // the live grant's scope; empty without one
+	// This connector is its kind's env default (DECISIONS I-1860): guestd
+	// exports its env to every shell. Absent from an api before it: guestd
+	// treats every entry's env as the default's.
+	EnvDefault    bool `protobuf:"varint,17,opt,name=env_default,json=envDefault,proto3" json:"env_default,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1420,6 +1427,13 @@ func (x *ConnectorDelivery) GetScope() string {
 		return x.Scope
 	}
 	return ""
+}
+
+func (x *ConnectorDelivery) GetEnvDefault() bool {
+	if x != nil {
+		return x.EnvDefault
+	}
+	return false
 }
 
 type Limits struct {
@@ -7723,7 +7737,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\fR\x05value\"8\n" +
 	"\fConnectorEnv\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value\"\x9a\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"\xbb\x04\n" +
 	"\x11ConnectorDelivery\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12!\n" +
 	"\fconnector_id\x18\x02 \x01(\tR\vconnectorId\x12\x12\n" +
@@ -7741,7 +7755,9 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\rdirect_origin\x18\r \x01(\tR\fdirectOrigin\x12#\n" +
 	"\rdirect_header\x18\x0e \x01(\tR\fdirectHeader\x12#\n" +
 	"\rdirect_format\x18\x0f \x01(\tR\fdirectFormat\x12\x14\n" +
-	"\x05scope\x18\x10 \x01(\tR\x05scope\"s\n" +
+	"\x05scope\x18\x10 \x01(\tR\x05scope\x12\x1f\n" +
+	"\venv_default\x18\x11 \x01(\bR\n" +
+	"envDefault\"s\n" +
 	"\x06Limits\x12\x15\n" +
 	"\x06eval_s\x18\x01 \x01(\rR\x05evalS\x12\x17\n" +
 	"\abuild_s\x18\x02 \x01(\rR\x06buildS\x12\x14\n" +
