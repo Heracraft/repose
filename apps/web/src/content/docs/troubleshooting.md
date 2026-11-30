@@ -175,6 +175,8 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 
 **`Claude Code is not logged in on todo-app.`** Claude Code's login is never copied from your laptop ([Log in](/docs/agents#log-in)). With `--no-attach` nothing opened and nothing was typed: attach, log in there, then run the prompt again.
 
+**`Antigravity CLI on todo-app stopped at a screen of its first start (sign-in or terms), so your prompt has not run.`** With `--no-attach`, Antigravity CLI and Gemini CLI wait at their first start's sign-in, terms or colour scheme with nobody to answer. Attach with the command the message gives and finish them there.
+
 **An [image you dropped or pasted](/docs/run-and-attach#drop-a-file-or-paste-an-image) didn't attach.**
 
 - Cmd+V did nothing on a Mac: you started with `REPOSE_NO_CLIPBOARD_PATH=1`, or a CLI older than v0.1.22. Ctrl+V reads the clipboard itself.

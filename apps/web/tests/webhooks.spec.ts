@@ -160,7 +160,8 @@ test('a trigger and a forwarding route share the list and the count', async ({ p
 	// The route a trigger owns is the trigger's row, not a second one.
 	await expect(section.getByRole('button', { name: 'apply', exact: true })).toHaveCount(1);
 	await expect(section.getByRole('button', { name: 'stripe', exact: true })).toHaveCount(1);
-	await expect(section.getByRole('cell', { name: /^an agent/ })).toHaveCount(1);
+	// The agent by its product name (review pass 1, rv-web P3-5).
+	await expect(section.getByRole('cell', { name: /^Claude Code/ })).toHaveCount(1);
 	await expect(section.getByRole('cell', { name: /^your app/ })).toHaveCount(1);
 	await shots(page, 'triggers-mixed');
 });

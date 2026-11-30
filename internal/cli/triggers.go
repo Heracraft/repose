@@ -224,7 +224,13 @@ func TriggersAddCmd(ctx context.Context, e *Env, projectArg, name string, o Trig
 		_, _ = fmt.Fprintf(e.ErrOut, "A fire will start %s, and it stays running until you stop it. `--stop-after` stops it when the run ends.\n", project.Slug)
 	}
 	if o.Agent != nil && *o.Agent != "" && *o.Agent != "claude" {
-		_, _ = fmt.Fprintf(e.ErrOut, "An unattended run is proven for Claude Code; %s may stop at its first permission prompt.\n", *o.Agent)
+		if *o.Agent == "agy" {
+			// The machine starts agy at always-proceed (I-1762): what
+			// stops it unattended is its first start (review pass 2).
+			_, _ = fmt.Fprintln(e.ErrOut, "Antigravity CLI runs without asking once it is set up; until its first start's sign-in and terms are done in its window, a run stops there.")
+		} else {
+			_, _ = fmt.Fprintf(e.ErrOut, "An unattended run is proven for Claude Code; %s may stop at its first permission prompt.\n", *o.Agent)
+		}
 	}
 	return nil
 }

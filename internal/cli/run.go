@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/heracraft/repose/internal/agentprompt"
 	"io"
 	"os"
 	"path/filepath"
@@ -2822,6 +2823,16 @@ func (e *Env) startAgentFor(ctx context.Context, pr *progress, target sshTarget,
 			return "", exitCausef(ExitGeneric, errPromptNotSubmitted, "%s did not take your prompt; it is in its input in the %s %s. `repose attach %s -w %s`, then press Enter.", agentDisplayName(agent), name, mux.Unit(), project.Slug, name)
 		}
 		_, _ = fmt.Fprintf(e.ErrOut, "%s did not take your prompt; it is in its input. Press Enter in the %s that opens.\n", agentDisplayName(agent), mux.Unit())
+	} else if err == nil && opts.NoAttach && prompt != "" && firstRunAgents[agent] && mux.Name() != multiplexer.Herdr {
+		// Nobody is attached to answer a first-start screen, and the
+		// prompt waits behind it: say so instead of Ready (review pass 2).
+		if _, ferr := runSSH(ctx, target, firstRunScript(project.Slug, name), nil); ferr != nil {
+			var se *sshError
+			if errors.As(ferr, &se) && se.ExitCode >= agentprompt.ExitTrustDialog && se.ExitCode <= agentprompt.ExitSetupScreen {
+				pr.Fail()
+				return "", exitf(ExitGeneric, "%s", (&agentFirstRunError{agent: agent, slug: project.Slug, window: name}).Error())
+			}
+		}
 	} else if missing := (*agentMissingError)(nil); errors.As(err, &missing) {
 		pr.Fail()
 		return "", exitf(ExitGeneric, "%s.", missing.Error())
