@@ -204,7 +204,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 			break
 		}
 		var apiErr *connproxy.APIError
-		if errors.Is(err, connproxy.ErrNoPin) || !(errors.As(err, &apiErr) || isTransient(err)) {
+		if errors.Is(err, connproxy.ErrNoPin) || (!errors.As(err, &apiErr) && !isTransient(err)) {
 			return err
 		}
 		log.Warn("key rows not read; trying again", "event", "connector_proxy_key", "outcome", "retry", "err", err.Error())

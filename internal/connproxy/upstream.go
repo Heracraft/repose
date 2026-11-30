@@ -44,8 +44,8 @@ type upstreamError struct {
 func (e *upstreamError) Error() string { return fmt.Sprintf("%s (%d)", e.code, e.status) }
 
 func codeFor(status int) string {
-	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
 		return cpc.CodeUpstreamAuth
 	default:
 		return cpc.CodeUpstreamError
