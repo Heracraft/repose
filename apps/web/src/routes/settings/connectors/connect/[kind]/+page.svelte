@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Connect one provider (DECISIONS I-1834): the owner's setup steps, the
 	// name, the non-secret inputs and the token. The api seals the token to
-	// the connector proxy and checks it before it keeps anything; a refusal
+	// the connector service and checks it before it keeps anything; a refusal
 	// shows here, under the form. An AWS connector is kept even when its
 	// check fails (its roles name its id), and opens on its own page, which
 	// shows the CloudFormation template for each scope.
@@ -94,7 +94,7 @@
 					/>
 					<p class="hint">Also its MCP server name in every agent.</p>
 				</div>
-				{#each kind.inputs as i (i.name)}
+				{#each kind.inputs.filter((x) => kind?.method !== 'federate' || !x.scope) as i (i.name)}
 					<div class="field">
 						<label for={`cn-${i.name}`} class="hk-field-label"
 							>{i.label}{i.required ? '' : ' (optional)'}</label
@@ -115,6 +115,12 @@
 						/>
 					</div>
 				{/each}
+				{#if kind.method === 'federate'}
+					<p class="hint" data-testid="connect-next">
+						The next page gives a CloudFormation template that makes one role per scope. Paste the
+						role ARNs it prints there.
+					</p>
+				{/if}
 				{#if kind.has_token}
 					<div class="field">
 						<label for="cn-token" class="hk-field-label">Token</label>

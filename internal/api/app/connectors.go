@@ -67,17 +67,16 @@ func (a *App) setupConnectors(ctx context.Context) error {
 	if a.cfg.GoogleSTSEndpoint != "" {
 		c.GoogleSTS = &connectors.HTTPGoogleSTS{Endpoint: a.cfg.GoogleSTSEndpoint}
 	}
-	c.Push = func(ctx context.Context, projectID uuid.UUID) error {
+	c.Push = func(ctx context.Context, projectID uuid.UUID) (uuid.UUID, error) {
 		pid := projectID
-		_, err := a.engine.Enqueue(ctx, a.pool, ops.NewOp{Kind: ops.KindUpdateConnectors, ProjectID: &pid, Phases: ops.PlanUpdateConnectors()}, true)
-		return err
+		return a.engine.Enqueue(ctx, a.pool, ops.NewOp{Kind: ops.KindUpdateConnectors, ProjectID: &pid, Phases: ops.PlanUpdateConnectors()}, true)
 	}
 	c.Notify = func(ctx context.Context, userID, connectorID uuid.UUID, kind string) {
 		var name string
 		if err := a.pool.QueryRow(ctx, "select name from connectors where id = $1", connectorID).Scan(&name); err != nil {
 			return
 		}
-		if _, err := events.InsertUserNotice(ctx, a.pool, userID, time.Now(), events.KindConnectorBroken, cn.Message(cn.ErrConnectorBroken, name, "")); err != nil {
+		if _, err := events.InsertUserNotice(ctx, a.pool, userID, time.Now(), events.KindConnectorBroken, connectors.BrokenNotice(cn.Kind(kind), name)); err != nil {
 			a.log.Warn("connector notice not sent", "event", "connector_broken", "connector_id", connectorID.String(), "err", err.Error())
 		}
 	}

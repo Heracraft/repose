@@ -230,7 +230,9 @@ func (d *Definition) Normalize(in map[string]string) (map[string]string, error) 
 			usable = true
 		}
 	}
-	if !usable {
+	// A federated connector may be saved before any role exists: its
+	// roles trust its id, which it has only once it is saved.
+	if !usable && d.Method != MethodFederate {
 		return nil, &ErrInput{Message: "Fill in at least one scope."}
 	}
 	return out, nil
@@ -372,9 +374,40 @@ func FederationSub(connectorID, scope string) string {
 }
 
 // MintName is the provider-side name of a grant's n-th mint
-// (DECISIONS I-1856): repose-<grant id>-<n>, unique per mint.
-func MintName(grantID string, n int) string { return "repose-" + grantID + "-" + itoa(n) }
+// (DECISIONS I-1856): repose-<connector id>-<grant id>-<n>, unique per
+// mint. The connector id is in it so that the daily sweep of one
+// connector never takes another's tokens: two connectors may share a
+// provider's service accounts (critic cr-cn-api finding 3).
+func MintName(connectorID, grantID string, n int) string {
+	return MintPrefixFor(connectorID) + grantID + "-" + itoa(n)
+}
 
-// MintPrefix is what every repose mint's name starts with; the daily
-// sweep lists a provider's children by it.
+// MintPrefix is what every repose mint's name starts with.
 const MintPrefix = "repose-"
+
+// MintPrefixFor is what every mint of one connector starts with; the
+// daily sweep lists the provider's children by it.
+func MintPrefixFor(connectorID string) string { return MintPrefix + connectorID + "-" }
+
+// ParseMintName reads a mint name of the connector back: its grant id and
+// n. ok is false for a name the connector did not make.
+func ParseMintName(connectorID, name string) (grantID string, n int, ok bool) {
+	rest, found := strings.CutPrefix(name, MintPrefixFor(connectorID))
+	if !found {
+		return "", 0, false
+	}
+	i := strings.LastIndexByte(rest, '-')
+	if i <= 0 {
+		return "", 0, false
+	}
+	for _, c := range rest[i+1:] {
+		if c < '0' || c > '9' {
+			return "", 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	if n == 0 {
+		return "", 0, false
+	}
+	return rest[:i], n, true
+}

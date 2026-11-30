@@ -79,7 +79,12 @@ func newEnv(t *testing.T) *env {
 	t.Cleanup(e.sts.Close)
 	e.svc = &connectors.Service{Pool: e.pool, Proxy: e.proxy.Client(), Issuer: iss, STS: &connectors.HTTPSTS{Endpoint: e.sts.URL()},
 		Log: slog.New(slog.NewJSONHandler(sb, nil)), Now: e.now, Gate: true,
-		Push: func(ctx context.Context, p uuid.UUID) error { e.mu.Lock(); e.pushes[p]++; e.mu.Unlock(); return nil }}
+		Push: func(ctx context.Context, p uuid.UUID) (uuid.UUID, error) {
+			e.mu.Lock()
+			e.pushes[p]++
+			e.mu.Unlock()
+			return uuid.Nil, nil
+		}}
 	t.Cleanup(func() { e.logs.Write(sb.b.Bytes()) })
 	e.svcLogs = sb
 	return e

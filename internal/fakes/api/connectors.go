@@ -322,8 +322,8 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 	}
 	c.Scopes = scopesFor(d, c.ID, inputs)
 	if d.Method == cn.MethodFederate {
-		// Saved broken until the roles trust this connector's id.
-		c.Status, c.StatusReason = cn.StatusBroken, "check_failed"
+		// In setup until the roles trust this connector's id.
+		c.Status, c.StatusReason = cn.StatusBroken, "setup"
 	}
 	c.EnvDefault = true
 	for _, o := range f.cstate().byUser[u.ID] {
@@ -395,6 +395,9 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 		if err != nil {
 			return invalid("%s", err.Error())
 		}
+		if d.Method == cn.MethodFederate && !f.cstate().checkOK[c.ID] {
+			return errf("connector_check_failed", "AWS refused the viewer role. Check that its trust policy names https://id.repose.run and this connector's viewer scope.").withDetail(map[string]any{"scope": "viewer"})
+		}
 		c.Inputs, c.Scopes, c.UpstreamMCP = in, scopesFor(d, c.ID, in), d.UpstreamMCP(in)
 	}
 	if body.Name != nil && *body.Name != c.Name {
@@ -461,7 +464,9 @@ func (f *Fake) checkConnector(w http.ResponseWriter, r *http.Request) *apiError 
 	now := time.Now().UTC()
 	c.CheckedAt = &now
 	if d.Method == cn.MethodFederate && !f.cstate().checkOK[c.ID] {
-		c.Status, c.StatusReason = cn.StatusBroken, "check_failed"
+		if c.StatusReason != "setup" {
+			c.Status, c.StatusReason = cn.StatusBroken, "check_failed"
+		}
 		return errf("connector_check_failed", "AWS refused the viewer role. Check that its trust policy names https://id.repose.run and this connector's viewer scope.").withDetail(map[string]any{"scope": "viewer"})
 	}
 	if c.Status == cn.StatusBroken && c.StatusReason == "auth_failed" && d.HasParent {
@@ -593,13 +598,14 @@ func (f *Fake) getConnectorSetup(w http.ResponseWriter, r *http.Request) *apiErr
 	if d.Method != cn.MethodFederate {
 		return invalid("Only a federated connector has a setup to make at the provider.")
 	}
-	var scopes []map[string]any
-	for _, sc := range d.Scopes {
-		scopes = append(scopes, map[string]any{"name": sc.Name, "sub": cn.FederationSub(c.ID, sc.Name), "role_name": "repose-" + c.Name + "-" + sc.Name})
+	aud := c.Inputs["audience"]
+	scopes, tpl := cn.AWSSetup("https://id.repose.run", aud, c.ID, c.Name)
+	region := c.Inputs["region"]
+	if region == "" {
+		region = "us-east-1"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"issuer": "https://id.repose.run", "audience": c.Inputs["audience"], "scopes": scopes,
-		"template":    "AWSTemplateFormatVersion: '2010-09-09'\nDescription: repose connector (fake)\n",
-		"console_url": "https://us-east-1.console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create"})
+	// The api's own setup code, so the dashboard shows what it would.
+	writeJSON(w, http.StatusOK, map[string]any{"issuer": "https://id.repose.run", "audience": aud, "scopes": scopes, "template": tpl, "console_url": cn.AWSConsoleURL(region)})
 	return nil
 }
 

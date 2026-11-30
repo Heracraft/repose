@@ -44,6 +44,10 @@ const (
 	// does not exist or that the project may not use; repose-ask exits 8
 	// (DECISIONS I-1852).
 	StateNoConnector = "no_connector"
+	// StateDuplicate closes a `repose-ask --grant` while the same
+	// machine's question for that connector is still open; repose-ask
+	// exits 7, the asked-not-answered code (critic cr-cn-api finding 6).
+	StateDuplicate = "duplicate"
 )
 
 // A grant question's two options (DECISIONS I-1852) and the answer text
@@ -52,6 +56,10 @@ const (
 	GrantYes     = "Grant"
 	GrantNo      = "Deny"
 	GrantAnswer  = "granted"
+	// grantDenied is the answer text a Deny stores on its cancelled row:
+	// the cool-off counts these and nothing else (a Dismiss, a machine
+	// stop, a failed grant are not a deny).
+	grantDenied  = "denied"
 	grantCooloff = 10 * time.Minute
 )
 
@@ -74,7 +82,9 @@ type GrantAsk struct {
 // every grant question as no_connector.
 type Grants interface {
 	ResolveAsk(ctx context.Context, projectID uuid.UUID, name, scope string, durationS int) (GrantAsk, error)
-	IssueFromQuestion(ctx context.Context, projectID, questionID, connectorID uuid.UUID, scope string, durationS int, via string) error
+	// IssueFromQuestion issues the grant and returns the UpdateConnectors
+	// op it queued (uuid.Nil when none), which the close waits for.
+	IssueFromQuestion(ctx context.Context, projectID, questionID, connectorID uuid.UUID, scope string, durationS int, via string) (uuid.UUID, error)
 }
 
 // ErrGrantConfirm: a first or wider grant answered anywhere but the
@@ -378,14 +388,20 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 				if ask.Repeat {
 					opts = []string{GrantYes, GrantNo}
 				}
-				// One open grant question per machine per connector, and
-				// ten minutes after a deny (proposal §9).
-				var busy bool
-				if err := s.pool.QueryRow(ctx, `select exists (select 1 from questions where project_id = $1 and grant_connector_id = $2
-					and ((state = 'pending' and expires_at > now()) or (state = 'cancelled' and answered_via is not null and answered_at > $3)))`, p.ID, ask.ConnectorID, s.Now().Add(-grantCooloff)).Scan(&busy); err != nil {
+				// One open grant question per machine per connector
+				// (closed duplicate, exit 7), and ten minutes after an
+				// explicit Deny (closed cancelled, exit 5) (proposal §9).
+				var open, denied bool
+				if err := s.pool.QueryRow(ctx, `select
+					exists (select 1 from questions where project_id = $1 and grant_connector_id = $2 and state = 'pending' and expires_at > now()),
+					exists (select 1 from questions where project_id = $1 and grant_connector_id = $2 and state = 'cancelled' and answer = $4 and answered_at > $3)`,
+					p.ID, ask.ConnectorID, s.Now().Add(-grantCooloff), grantDenied).Scan(&open, &denied); err != nil {
 					return err
 				}
-				if busy {
+				switch {
+				case open:
+					closeAs = StateDuplicate
+				case denied:
 					closeAs = StateCancelled
 				}
 			}
@@ -620,8 +636,8 @@ func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Questio
 		return q, ErrNotOption
 	}
 	if no {
-		tag, err := s.pool.Exec(ctx, `update questions set state = 'cancelled', answered_via = $2, answered_at = now(), deliver_next_at = now()
-			where id = $1 and state = 'pending' and expires_at > now()`, q.ID, via)
+		tag, err := s.pool.Exec(ctx, `update questions set state = 'cancelled', answer = $3, answered_via = $2, answered_at = now(), deliver_next_at = now()
+			where id = $1 and state = 'pending' and expires_at > now()`, q.ID, via, grantDenied)
 		if err != nil {
 			return nil, err
 		}
@@ -646,8 +662,9 @@ func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Questio
 	if err != nil {
 		return q, err
 	}
-	// Claim the question first, so two taps issue one grant.
-	tag, err := s.pool.Exec(ctx, `update questions set state = 'answered', answer = $2, answered_via = $3, answered_at = now(), deliver_next_at = now() + interval '2 seconds'
+	// Claim the question first, so two taps issue one grant. The close
+	// is held (deliver_next_at null) until the grant's push is queued.
+	tag, err := s.pool.Exec(ctx, `update questions set state = 'answered', answer = $2, answered_via = $3, answered_at = now(), deliver_next_at = null
 		where id = $1 and state = 'pending' and expires_at > now()`, q.ID, GrantAnswer, via)
 	if err != nil {
 		return nil, err
@@ -663,11 +680,23 @@ func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Questio
 	if via != "dashboard" && via != "cli" {
 		grantVia = "link"
 	}
-	if err := s.Grants.IssueFromQuestion(ctx, q.ProjectID, q.ID, cid, q.Grant.Scope, q.Grant.DurationS, grantVia); err != nil {
-		// No grant: the asker hears cancelled, not granted.
-		_, _ = s.pool.Exec(ctx, "update questions set state = 'cancelled', answer = null, deliver_next_at = now() where id = $1", q.ID)
+	op, err := s.Grants.IssueFromQuestion(ctx, q.ProjectID, q.ID, cid, q.Grant.Scope, q.Grant.DurationS, grantVia)
+	if err != nil {
+		// No grant: the asker hears cancelled, not granted, and it is
+		// no deny, so no cool-off starts.
+		_, _ = s.pool.Exec(ctx, "update questions set state = 'cancelled', answer = null, answered_via = null, answered_at = null, deliver_next_at = now() where id = $1", q.ID)
 		s.log.Warn("grant not issued for an answered question", "event", "agent_question", "question_id", q.ID.String(), "err", err.Error())
 		return q, err
+	}
+	// The close reaches the machine once the push carrying the grant has
+	// finished (critic cr-cn-api finding 4), as a secret answer waits for
+	// its UpdateSecrets (I-929).
+	var opArg any
+	if op != uuid.Nil {
+		opArg = op
+	}
+	if _, err := s.pool.Exec(ctx, "update questions set grant_op_id = $2, deliver_next_at = now() where id = $1", q.ID, opArg); err != nil {
+		return nil, err
 	}
 	s.log.Info("grant question granted", "event", "agent_question", "question_id", q.ID.String(), "via", via)
 	s.replyInChat(ctx, "", q.ID)
@@ -958,6 +987,7 @@ func (s *Service) Once(ctx context.Context) error {
 			from questions q join projects p on p.id = q.project_id and p.guest_id = q.guest_id
 			where q.state <> 'pending' and q.delivered_at is null and q.deliver_next_at <= $1
 			and (q.secret_op_id is null or exists (select 1 from ops o where o.id = q.secret_op_id and o.state in ('done', 'error')))
+			and (q.grant_op_id is null or exists (select 1 from ops o where o.id = q.grant_op_id and o.state in ('done', 'error')))
 			order by q.deliver_next_at limit 50 for update of q skip locked`, now)
 		if err != nil {
 			return err

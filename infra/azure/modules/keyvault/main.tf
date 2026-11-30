@@ -110,3 +110,27 @@ resource "azurerm_key_vault_key" "dek_wrap" {
     prevent_destroy = true
   }
 }
+
+# An optional signing key beside the wrapping key: repose's OIDC issuer
+# key (DECISIONS I-1854), RSA, used for RS256 by the api through Sign.
+# Its key_opts allow sign and verify only, so the api's Sign permission on
+# this vault reaches no other key (dek_wrap's opts are wrap and unwrap).
+# No automatic rotation: a new version is a new `kid` in the JWKS, which
+# the api publishes beside the old one before it signs with it.
+resource "azurerm_key_vault_key" "sign" {
+  count = var.sign_key_name == null ? 0 : 1
+
+  name         = var.sign_key_name
+  key_vault_id = azurerm_key_vault.main.id
+  key_type     = "RSA"
+  key_size     = 2048
+  key_opts     = ["sign", "verify"]
+
+  tags = local.tags
+
+  depends_on = [azurerm_key_vault_access_policy.operator]
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}

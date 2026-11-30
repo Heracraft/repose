@@ -232,7 +232,7 @@ func TestGitHubInstallMintRemintRevoke(t *testing.T) {
 	}
 	rows := e.rows("select name || ' ' || handle || ' ' || (ciphertext is not null)::text from connector_children order by created_at")
 	t.Logf("connector_children after two mints:\n%s", strings.Join(rows, "\n"))
-	if len(rows) != 2 || !strings.HasPrefix(rows[0], cn.MintName(gv.ID, 1)+" ") || !strings.HasPrefix(rows[1], cn.MintName(gv.ID, 2)+" ") {
+	if len(rows) != 2 || !strings.HasPrefix(rows[0], cn.MintName(gv.ConnectorID, gv.ID, 1)+" ") || !strings.HasPrefix(rows[1], cn.MintName(gv.ConnectorID, gv.ID, 2)+" ") {
 		t.Fatalf("children %v", rows)
 	}
 
@@ -288,7 +288,7 @@ func TestCloudflareMintOnProxyRevoke(t *testing.T) {
 		t.Fatalf("parent %+v %v", p, err)
 	}
 	checkMints := e.proxy.Mints()
-	if len(checkMints) != 1 || !checkMints[0].Plaintext || checkMints[0].SecondsToLive != 300 || !strings.HasPrefix(checkMints[0].Name, "repose-check-") {
+	if len(checkMints) != 1 || !checkMints[0].Plaintext || checkMints[0].SecondsToLive != 300 || !strings.HasPrefix(checkMints[0].Name, cn.MintPrefixFor(v.ID)+"check-") {
 		t.Fatalf("check mint %+v", checkMints)
 	}
 	if rv := e.proxy.Revoked(); len(rv) != 1 || rv[0] != checkMints[0].Handle {
@@ -301,7 +301,7 @@ func TestCloudflareMintOnProxyRevoke(t *testing.T) {
 		t.Fatalf("issue %+v %v", gv, err)
 	}
 	m := e.proxy.Mints()[1]
-	if m.Kind != "cloudflare" || m.Scope != "editor" || m.SecondsToLive != 6*3600 || !m.Plaintext || m.Name != cn.MintName(gv.ID, 1) {
+	if m.Kind != "cloudflare" || m.Scope != "editor" || m.SecondsToLive != 6*3600 || !m.Plaintext || m.Name != cn.MintName(gv.ConnectorID, gv.ID, 1) {
 		t.Fatalf("grant mint %+v", m)
 	}
 	d := e.delivery("cloudflare")

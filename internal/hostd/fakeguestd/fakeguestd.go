@@ -300,6 +300,8 @@ func kindOf(req *guestdv1.Request) string {
 		return "GrowFs"
 	case *guestdv1.Request_WriteSecrets:
 		return "WriteSecrets"
+	case *guestdv1.Request_WriteConnectors:
+		return "WriteConnectors"
 	case *guestdv1.Request_SetPrincipals:
 		return "SetPrincipals"
 	case *guestdv1.Request_SetupProject:
@@ -490,6 +492,9 @@ func (s *Server) Handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 			s.secrets[sec.Name] = sec.Value
 		}
 		s.mu.Unlock()
+	case *guestdv1.Request_WriteConnectors:
+		// Recorded in Calls; the set is state the api owns (DECISIONS
+		// I-1860), so the fake keeps nothing else of it.
 	case *guestdv1.Request_SetPrincipals:
 		s.mu.Lock()
 		s.princ = append([]string(nil), r.SetPrincipals.Principals...)

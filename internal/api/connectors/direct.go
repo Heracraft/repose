@@ -60,10 +60,10 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 		return
 	}
 	n := g.MintCount + 1
-	name := cn.MintName(g.ID.String(), n)
+	name := cn.MintName(g.ConnectorID.String(), g.ID.String(), n)
 	// Count the mint before it is made, so a crash after the provider
 	// made it never reuses the name.
-	if _, err := s.Pool.Exec(ctx, "update connector_grants set mint_count = $2 where id = $1", g.ID, n); err != nil {
+	if _, err := s.Pool.Exec(ctx, "update connector_grants set mint_count = $2, minted_at = now() where id = $1", g.ID, n); err != nil {
 		s.setPending(ctx, g, "store")
 		return
 	}
@@ -314,7 +314,7 @@ func (s *Service) checkDirect(ctx context.Context, id uuid.UUID, kind cn.Kind, i
 		if s.Proxy == nil || len(sealed) == 0 {
 			return nil, nil
 		}
-		name := cn.MintPrefix + "check-" + id.String() + "-" + fmt.Sprint(s.now().Unix())
+		name := cn.MintPrefixFor(id.String()) + "check-" + fmt.Sprint(s.now().Unix())
 		res, err := s.Proxy.Mint(ctx, cpc.MintRequest{Parent: sealed, Kind: string(kind), Scope: "viewer", Name: name, SecondsToLive: 300,
 			Binding: cpc.Binding{ConnectorID: id.String(), AccountID: checkUser(ctx)}, Exp: s.now().Unix() + 300, Plaintext: true})
 		if err != nil || res.PlaintextToken == "" {

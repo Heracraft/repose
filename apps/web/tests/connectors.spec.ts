@@ -91,20 +91,24 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page).toHaveURL('/settings/connectors/grafana');
 
-	// AWS: saved broken until the roles trust it; the setup per scope.
+	// AWS: no role fields at connect; saved in setup with the template per
+	// scope; the ARNs go in with Change details once the roles trust it.
 	await page.goto('/settings/connectors/connect/aws');
-	await page.getByLabel(/Viewer role ARN/).fill('arn:aws:iam::123456789012:role/repose-viewer');
-	await page.getByLabel(/Editor role ARN/).fill('arn:aws:iam::123456789012:role/repose-editor');
+	await expect(page.getByLabel(/Viewer role ARN/)).toHaveCount(0);
+	await expect(page.getByTestId('connect-next')).toBeVisible();
 	await shots(page, 'connect-aws');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page).toHaveURL('/settings/connectors/aws');
-	await expect(page.getByTestId('connector-broken')).toContainText('has not accepted');
+	await expect(page.getByTestId('connector-broken')).toContainText('Not set up yet');
 	const setup = page.getByTestId('connector-setup');
 	await expect(setup).toContainText('repose:connector:');
-	await expect(setup).toContainText('CloudFormation template');
-	await shots(page, 'aws-setup-broken', setup);
+	await expect(setup).toContainText('AssumeRoleWithWebIdentity');
+	await shots(page, 'aws-setup', setup);
 	await admin('/connector', { name: 'aws', check_passes: true });
-	await page.getByRole('button', { name: 'Check again' }).click();
+	await page.getByRole('button', { name: 'Change details' }).click();
+	await page.getByLabel('viewer role arn').fill('arn:aws:iam::123456789012:role/repose-viewer');
+	await page.getByLabel('editor role arn').fill('arn:aws:iam::123456789012:role/repose-editor');
+	await page.getByRole('button', { name: 'Save and check' }).click();
 	await expect(page.getByTestId('connector-broken')).toHaveCount(0);
 
 	// The list with status.

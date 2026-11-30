@@ -98,3 +98,9 @@ variable "tags" {
   description = "Tags applied to every resource in this module."
   default     = {}
 }
+
+variable "sign_key_name" {
+  type        = string
+  description = "Name of an RSA signing key to create beside the wrapping key (the OIDC issuer's, DECISIONS I-1854); null creates none."
+  default     = null
+}

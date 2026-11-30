@@ -131,7 +131,7 @@ func (s *Service) federationToken(ctx context.Context, r *row, g *grant) string 
 	if aud == "" {
 		aud = "sts.amazonaws.com"
 	}
-	tok, _, err := s.Issuer.Token(ctx, oidc.Claims{Sub: cn.FederationSub(r.ID.String(), g.Scope), Aud: aud, Project: g.ProjectID.String(), Guest: g.GuestID.String()})
+	tok, _, err := s.Issuer.Token(ctx, oidc.Claims{Sub: cn.FederationSub(r.ID.String(), g.Scope), Aud: aud, Project: g.ProjectID.String(), Guest: g.GuestID.String(), NotAfter: g.ExpiresAt})
 	if err != nil {
 		s.log().Warn("federation token not signed", "event", "connector_token_signed", "grant_id", g.ID.String(), "err", err.Error())
 		return ""

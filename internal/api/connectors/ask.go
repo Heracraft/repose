@@ -72,14 +72,17 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 }
 
 // IssueFromQuestion issues the grant an answered grant question asked for.
-func (s *Service) IssueFromQuestion(ctx context.Context, projectID, questionID, connectorID uuid.UUID, scope string, durationS int, via string) error {
+func (s *Service) IssueFromQuestion(ctx context.Context, projectID, questionID, connectorID uuid.UUID, scope string, durationS int, via string) (uuid.UUID, error) {
 	var userID uuid.UUID
 	if err := s.Pool.QueryRow(ctx, "select user_id from projects where id = $1", projectID).Scan(&userID); err != nil {
-		return err
+		return uuid.Nil, err
 	}
 	qid := questionID
-	_, err := s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: connectorID, ProjectID: projectID, Scope: scope, DurationS: durationS, Via: via, QuestionID: &qid})
-	return err
+	g, err := s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: connectorID, ProjectID: projectID, Scope: scope, DurationS: durationS, Via: via, QuestionID: &qid})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return g.pushOp, nil
 }
 
 var _ questions.Grants = (*Service)(nil)

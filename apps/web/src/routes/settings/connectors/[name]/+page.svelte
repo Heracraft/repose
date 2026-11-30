@@ -244,10 +244,19 @@
 			</div>
 
 			{#if c.status === 'broken'}
-				<div class="hk-banner hk-banner--err" role="status" data-testid="connector-broken">
+				<div
+					class="hk-banner"
+					class:hk-banner--err={c.status_reason !== 'setup'}
+					class:hk-banner--info={c.status_reason === 'setup'}
+					role="status"
+					data-testid="connector-broken"
+				>
 					<p>
-						{#if c.status_reason === 'check_failed' && c.method === 'federate'}
-							{c.title} has not accepted this connector yet. Make the setup below, then check again.
+						{#if c.status_reason === 'setup'}
+							Not set up yet. Make the roles with the template below, paste their ARNs under Manage,
+							Change details, and check again.
+						{:else if c.method === 'federate'}
+							{c.title} refused this connector's roles. Check them below, then check again.
 						{:else if c.status_reason === 'check_failed'}
 							The last check failed. Replace the token or check again.
 						{:else}

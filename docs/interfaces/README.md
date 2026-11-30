@@ -45,8 +45,10 @@ wire to a guest and `live|pending|ended` in the api; grant end reason
 `expired|revoked|stopped|destroyed|restored|disconnected|replaced`;
 `granted_via` `dashboard|link|cli|standing`; delivery state
 `ok|broken|not_on_this_host`. A connector's id is a UUIDv7, its name
-`^[a-z][a-z0-9-]{1,31}$`, a seal id (`sid`) a UUIDv7. The question state
-`no_connector` joined the question states with I-1852. The agent-facing
+`^[a-z][a-z0-9-]{1,31}$`, a seal id (`sid`) a UUIDv7. The question states
+`no_connector` and `duplicate` joined the question states with I-1852; the
+connector status reason `setup` marks a federated connector that has never
+passed its check. The agent-facing
 error codes (`no_grant`, `grant_pending`, `connector_broken`,
 `grant_ended`, `proxy_unreachable`, `upstream_unreachable`,
 `not_on_this_host`) and their texts are in `internal/connectors` and
