@@ -348,3 +348,49 @@ func TestConnectorShimNotOnThisHost(t *testing.T) {
 		t.Fatalf("%s", l)
 	}
 }
+
+// TestConnectorShimPlainRefusals: the proxy's `forbidden` (the credential
+// works, that request is refused) and a code the shim does not know read
+// as plain lines, never a raw body.
+func TestConnectorShimPlainRefusals(t *testing.T) {
+	fastConn(t)
+	p := testPaths(t)
+	dir := t.TempDir()
+	var answer atomic.Value
+	answer.Store(`{"error":"forbidden","message":"path refused by rule 7"}`)
+	guestd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		if m.Method == "initialize" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}`, m.ID)
+			return
+		}
+		if len(m.ID) == 0 {
+			w.WriteHeader(202)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(403)
+		_, _ = io.WriteString(w, answer.Load().(string))
+	}))
+	t.Cleanup(guestd.Close)
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": {ID: "c1", Kind: "coolify", Transport: "relay", Grant: "live",
+		GrantExpires: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), State: "ok"}})
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), guestd.URL, "coolify")
+	a.send(initLine)
+	a.next()
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, "The coolify connector refused this request. Your access works; this action is not allowed.") || strings.Contains(l, "rule 7") {
+		t.Fatalf("forbidden: %s", l)
+	}
+	answer.Store(`{"error":"something_new","message":"{\"raw\": \"<html>\"}"}`)
+	a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, "The coolify connector could not do this. Try again in a minute.") || strings.Contains(l, "html") {
+		t.Fatalf("unknown code: %s", l)
+	}
+}

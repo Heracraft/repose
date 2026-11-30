@@ -219,7 +219,35 @@ func relayedKind(k connectors.Kind) bool {
 	return d != nil && d.Relayed
 }
 
-func (s *cshim) text(code string) string { return connectors.Message(code, s.name, s.upstreamHost()) }
+func (s *cshim) text(code string) string {
+	switch code {
+	case errForbidden:
+		return "The " + s.name + " connector refused this request. Your access works; this action is not allowed."
+	case connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrConnectorBroken, connectors.ErrGrantEnded,
+		connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost:
+		return connectors.Message(code, s.name, s.upstreamHost())
+	}
+	return "The " + s.name + " connector could not do this. Try again in a minute."
+}
+
+// errForbidden is the proxy's answer to a path it refuses: the credential
+// works, that request is not allowed.
+const errForbidden = "forbidden"
+
+// plain is the text an agent reads for guestd's or the proxy's answer:
+// ours for a code we know, the answer's own message only when it is one
+// plain line, else a line of ours, never the raw body.
+func (s *cshim) plain(ge *guestError) string {
+	switch ge.code {
+	case errForbidden, connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrConnectorBroken, connectors.ErrGrantEnded,
+		connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost:
+		return s.text(ge.code)
+	}
+	if t := strings.TrimSpace(ge.text); t != "" && len(t) <= 300 && !strings.ContainsAny(t, "\n{}<>") {
+		return t
+	}
+	return s.text(ge.code)
+}
 
 // upstreamHost is the provider's name for upstream_unreachable, kept
 // apart from entry so text needs no lock.
@@ -558,7 +586,7 @@ func (s *cshim) replacement(m msg) (string, bool) {
 	}
 	// guestd's and the proxy's own answers, as a server quoted them.
 	for _, code := range []string{connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrConnectorBroken,
-		connectors.ErrGrantEnded, connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost} {
+		connectors.ErrGrantEnded, connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost, errForbidden} {
 		if strings.Contains(body, `"error":"`+code+`"`) || strings.Contains(body, `\"error\":\"`+code+`\"`) {
 			return s.text(code), true
 		}
@@ -957,7 +985,7 @@ func (h *httpSession) send(line []byte) error {
 		text := h.s.text(connectors.ErrUpstreamUnreachable)
 		var ge *guestError
 		if errors.As(err, &ge) {
-			text = ge.text
+			text = h.s.plain(ge)
 		}
 		h.s.mu.Lock()
 		method, pending := h.s.pending[string(m.ID)]
@@ -1000,7 +1028,7 @@ func (s *cshim) startRemote() (session, error) {
 		cancel()
 		var ge *guestError
 		if errors.As(err, &ge) {
-			return nil, ge
+			return nil, errors.New(s.plain(ge))
 		}
 		return nil, errors.New(s.text(connectors.ErrUpstreamUnreachable))
 	}
