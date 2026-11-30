@@ -72,6 +72,9 @@ func (c *Client) ListProjects(ctx context.Context) ([]Project, error) {
 	if err := c.get(ctx, "/projects", &ps); err != nil {
 		return nil, err
 	}
+	for _, x := range ps {
+		noteNames(x.Name, x.Slug)
+	}
 	return ps, nil
 }
 
@@ -105,6 +108,7 @@ func (c *Client) CreateProject(ctx context.Context, req CreateProjectRequest) (*
 	if err := c.post(ctx, "/projects", req, &p); err != nil {
 		return nil, err
 	}
+	noteNames(p.Name, p.Slug)
 	return &p, nil
 }
 
@@ -113,6 +117,7 @@ func (c *Client) GetProject(ctx context.Context, id string) (*Project, error) {
 	if err := c.get(ctx, "/projects/"+url.PathEscape(id), &p); err != nil {
 		return nil, err
 	}
+	noteNames(p.Name, p.Slug)
 	return &p, nil
 }
 
