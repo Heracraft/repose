@@ -1,0 +1,246 @@
+// Package relaymcp is `repose-mcp relay`: the platform MCP server
+// `repose-agents` (DECISIONS I-1786) that gives every agent on a repose
+// machine three tools, agents_list, agent_send and agent_wait. It speaks
+// MCP over stdio to the agent that started it and forwards each call to
+// guestd's agent relay on the hook socket, which names the caller from
+// the socket's peer credentials. It keeps nothing; the text it carries is
+// never logged.
+package relaymcp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ServerName is the server's key in /etc/repose/mcp.json.
+const ServerName = "repose-agents"
+
+// protocol is the MCP revision answered when the client asks for none.
+const protocol = "2025-06-18"
+
+// WaitCap is agent_wait's limit for a client, below that client's own
+// tool-call timeout, so a wait ends as `timeout` rather than as the
+// client's error: Codex's default tool timeout is 60 s (tool_timeout_sec),
+// Gemini CLI's 600 s (MCP_DEFAULT_TIMEOUT_MSEC). A client not measured gets
+// the shortest.
+func WaitCap(client string) time.Duration {
+	c := strings.ToLower(client)
+	switch {
+	case strings.Contains(c, "gemini"):
+		return 540 * time.Second
+	}
+	return 50 * time.Second
+}
+
+type msg struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+// Server is one stdio session.
+type Server struct {
+	// Socket is guestd's hook socket.
+	Socket string
+	// Version is reported in serverInfo.
+	Version string
+
+	out    io.Writer
+	outMu  sync.Mutex
+	client string
+	http   *http.Client
+}
+
+// Serve runs the session until stdin ends.
+func (s *Server) Serve(stdin io.Reader, stdout io.Writer) error {
+	s.out = stdout
+	s.http = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", s.Socket)
+	}}}
+	sc := bufio.NewScanner(stdin)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	var wg sync.WaitGroup
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var m msg
+		if json.Unmarshal(line, &m) != nil {
+			s.write(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "parse error"}})
+			continue
+		}
+		if len(m.ID) == 0 || string(m.ID) == "null" {
+			continue // a notification: initialized, cancelled
+		}
+		if m.Method == "tools/call" {
+			// A wait blocks; the session keeps answering meanwhile.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.reply(m.ID, s.call(m.Params))
+			}()
+			continue
+		}
+		s.handle(m)
+	}
+	wg.Wait()
+	return sc.Err()
+}
+
+func (s *Server) write(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	_, _ = s.out.Write(append(b, '\n'))
+}
+
+func (s *Server) reply(id json.RawMessage, result any) {
+	s.write(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+func (s *Server) handle(m msg) {
+	switch m.Method {
+	case "initialize":
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+			ClientInfo      struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		s.client = p.ClientInfo.Name
+		v := p.ProtocolVersion
+		if v == "" {
+			v = protocol
+		}
+		s.reply(m.ID, map[string]any{
+			"protocolVersion": v,
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": ServerName, "version": s.Version},
+		})
+	case "ping":
+		s.reply(m.ID, map[string]any{})
+	case "tools/list":
+		s.reply(m.ID, map[string]any{"tools": Tools()})
+	default:
+		s.write(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32601, "message": "method not found"}})
+	}
+}
+
+// Tools are the three tools' definitions.
+func Tools() []map[string]any {
+	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+	return []map[string]any{
+		{
+			"name":        "agents_list",
+			"description": "List the other coding agents on this machine, with their ids and whether each is working or idle.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name": "agent_send",
+			"description": "Send a message to another agent on this machine. It reaches the agent at its prompt, or when its current turn ends. " +
+				"Its answer and the end of its turn come back through agent_wait.",
+			"inputSchema": map[string]any{"type": "object", "required": []string{"to", "text"}, "properties": map[string]any{
+				"to":     str("the agent's id or name from agents_list"),
+				"text":   str("the message, at most 4 KB"),
+				"msg_id": str("optional; a resend with the same id is one message"),
+			}},
+		},
+		{
+			"name":        "agent_wait",
+			"description": "Wait for the next answer, turn end or question from an agent you sent to. Returns timeout when nothing came; call it again.",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
+				"from":      str("optional; only this agent's id"),
+				"timeout_s": map[string]any{"type": "integer", "description": "seconds to wait; capped for this client"},
+			}},
+		},
+	}
+}
+
+// call runs one tool and returns its MCP result.
+func (s *Server) call(params json.RawMessage) map[string]any {
+	var p struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if json.Unmarshal(params, &p) != nil {
+		return toolText("the call's arguments are not JSON", true)
+	}
+	if len(p.Arguments) == 0 {
+		p.Arguments = json.RawMessage("{}")
+	}
+	switch p.Name {
+	case "agents_list":
+		return s.forward(http.MethodGet, "/relay/agents", nil, 15*time.Second)
+	case "agent_send":
+		return s.forward(http.MethodPost, "/relay/send", p.Arguments, 30*time.Second)
+	case "agent_wait":
+		var w struct {
+			From     string `json:"from,omitempty"`
+			TimeoutS int    `json:"timeout_s,omitempty"`
+		}
+		_ = json.Unmarshal(p.Arguments, &w)
+		limit := WaitCap(s.client)
+		if d := time.Duration(w.TimeoutS) * time.Second; d <= 0 || d > limit {
+			w.TimeoutS = int(limit / time.Second)
+		}
+		body, _ := json.Marshal(w)
+		return s.forward(http.MethodPost, "/relay/wait", body, time.Duration(w.TimeoutS)*time.Second+15*time.Second)
+	}
+	return toolText(fmt.Sprintf("no tool %s; the tools are agents_list, agent_send and agent_wait", p.Name), true)
+}
+
+func (s *Server) forward(method, path string, body []byte, limit time.Duration) map[string]any {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, "http://guestd"+path, bytes.NewReader(body))
+	if err != nil {
+		return toolText("the agent relay could not be reached", true)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return toolText("the agent relay on this machine is not answering", true)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return toolText(string(bytes.TrimSpace(b)), false)
+	case http.StatusConflict:
+		var ref struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(b, &ref) == nil && ref.Message != "" {
+			return toolText(ref.Message, true)
+		}
+	case http.StatusBadRequest:
+		if !bytes.HasPrefix(b, []byte("unknown_agent")) {
+			break
+		}
+		// A guestd before the relay takes the POST as a hook.
+		fallthrough
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		return toolText("this machine's base is older than the agent relay; it comes with the next base update", true)
+	}
+	return toolText("the agent relay refused the call", true)
+}
+
+func toolText(text string, isError bool) map[string]any {
+	return map[string]any{"content": []map[string]any{{"type": "text", "text": text}}, "isError": isError}
+}

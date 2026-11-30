@@ -59,12 +59,14 @@ jq -n '{ hooks: {
   > /etc/repose/gemini-extension/hooks/hooks.json
 
 # --- the platform MCP servers (browser.nix): Claude Code's shape in
-# /etc/repose/mcp.json, Gemini CLI's system defaults beside it.
+# /etc/repose/mcp.json, Gemini CLI's system defaults beside it. Beside the
+# browser's two, repose-agents is the agent relay's tools (I-1786).
 cdp=http://127.0.0.1:9224
 jq -n --arg cdp "$cdp" '{
   mcpServers: {
     "chrome-devtools": {type: "stdio", command: "chrome-devtools-mcp", args: ["--browserUrl", $cdp]},
-    playwright: {type: "stdio", command: "playwright-mcp", args: ["--cdp-endpoint", $cdp]}
+    playwright: {type: "stdio", command: "playwright-mcp", args: ["--cdp-endpoint", $cdp]},
+    "repose-agents": {type: "stdio", command: "repose-mcp", args: ["relay"]}
   },
   repose_retired: {
     playwright: [{type: "stdio", command: "playwright-mcp", args: ["--headless"]}],

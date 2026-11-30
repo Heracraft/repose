@@ -10,6 +10,7 @@ import (
 
 	"github.com/heracraft/repose/internal/mcpreg"
 	"github.com/heracraft/repose/internal/mcpshim"
+	"github.com/heracraft/repose/internal/relaymcp"
 )
 
 // Run as repose-mcp (or `repose-hook mcp`), this binary is the guest's MCP
@@ -19,6 +20,7 @@ const mcpUsage = `usage: repose-mcp sync [AGENT...]
        repose-mcp run NAME [CHECKOUT]
        repose-mcp status --json
        repose-mcp hold [--wait|--remove] NAME...
+       repose-mcp relay
        repose-mcp NAME
 
 sync renders ~/.repose/mcp into each AGENT's config (all five by default)
@@ -28,7 +30,8 @@ one is missing; with CHECKOUT, that checkout's server NAME comes first. status p
 are the two ends of repose mcp forward: hold serves the laptop's servers on /run/repose/mcp/NAME.sock for
 as long as its stdin lasts, and NAME is the stdio server agents start.
 hold --wait takes NAME only while no other hold serves it (an attach's
-forward); hold --remove takes NAME off every agent.
+forward); hold --remove takes NAME off every agent. relay is the platform
+server repose-agents: the agent relay's tools over stdio.
 `
 
 // isMCP reports whether this binary runs as repose-mcp, from its name or
@@ -115,6 +118,15 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	case "hold":
 		return mcpshim.Hold(args[1:], stdin, stdout, stderr)
+	case "relay":
+		// The agent relay's tools (DECISIONS I-1786), for the agent
+		// that started this process.
+		srv := &relaymcp.Server{Socket: socketDefault(), Version: "1"}
+		if err := srv.Serve(stdin, stdout); err != nil {
+			_, _ = fmt.Fprintln(stderr, "repose-mcp relay: stdin ended with an error")
+			return 1
+		}
+		return 0
 	}
 	if mcpreg.ValidName(args[0]) && len(args) == 1 {
 		return mcpshim.Serve(args[0], stdin, stdout, stderr)
