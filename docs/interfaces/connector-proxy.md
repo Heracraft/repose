@@ -142,7 +142,9 @@ The proxy checks, in order, and answers the first failure:
 6. `guest_id` equals the source guest (`wrong_guest`), `connector_id`
    equals the path's, `exp` is in the future (`expired`), `sid` is not
    revoked (`revoked`).
-7. The upstream is the child's `upstream`; the guest never names a host.
+7. The upstream is the child's `upstream`, a base URL (`https://host[:port][/path]`,
+   the connector's address as the owner entered it); the request's path is
+   appended to it. The guest never names a host.
 8. The dial goes through `internal/api/notify/egress.go`'s public-only
    dialer (I-444, I-1858), unchanged; no redirect is followed (a 3xx goes
    back as it came); TLS against the public CAs.
@@ -178,7 +180,7 @@ bodies are capped at 10 MiB.
 |---|---|
 | `GET /internal/connector-proxy/state` | `{at, revoked_sids: [...], placements: [{guest_id, host_id}]}` (`connproxyclient.State`). Revoked `sid`s whose child has expired are left out. Read from Postgres at every call, so an api restart serves it at once. The proxy pulls it every 5 s |
 | `GET /internal/connector-proxy/keys` | `{keys: [KeyRow]}`, newest first (`connproxyclient.KeyRow`: id, box_public, wrapped_seed, chain_mac, kv_key_version, created_at, active_at, retired_at) |
-| `POST /internal/connector-proxy/keys` | a `KeyRow`: stored as given (the api cannot open it); `409` when the id exists. A row with `active_at` set makes it the key the api seals new parents to |
+| `POST /internal/connector-proxy/keys` | a `KeyRow`: a new id is stored as given (the api cannot open it). For an id that exists, only `active_at` and `retired_at` change, and a retired row loses `wrapped_seed`; another `box_public` under the same id is `409`. The newest row with `active_at` set and no `retired_at` is the key the api seals new parents to |
 | `POST /internal/connector-proxy/events` | `{kind: auth_failed, connector_id, guest_id?, sid?, at}`: the api marks the connector `broken` and tells the owner once |
 
 ## Fake
