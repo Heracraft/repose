@@ -14,15 +14,16 @@
   and a notification's link lands here.
 -->
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { listEventsPage, listSays, sayToAgent } from '$lib/api/client';
 	import { PollFailure, type PollGroup } from '$lib/api/toast';
 	import { errorText } from '$lib/api/errors';
 	import { pollWhileVisible } from '$lib/poll';
 	import { agentStateLabel, clockTime, dateTime } from '$lib/format';
 	import { agentTone } from '$lib/components/projects/agentTone';
-	import { failedProblem, sayRefusal, TEXT_CAP, type SayProblem } from '$lib/say';
-	import { agentName, namesById } from '$lib/agentNames';
+	import { failedProblem, sayRefusal, shortProblem, TEXT_CAP, type SayProblem } from '$lib/say';
+	import { agentName, historyNames, withFallback, type KnownAgent } from '$lib/agentNames';
+	import { SvelteMap } from 'svelte/reactivity';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
 	import {
 		AGENT_KINDS,
@@ -104,22 +105,78 @@
 	 * agent with no terminal by its agent's name, with when it started
 	 * when another has that name too (I-1784, rv-web P2-1).
 	 */
-	let targetName = $derived(targetAgent ? agentName(targetAgent, agents) : target);
-	/** Each agent with no terminal's name by agent_id, for the thread's items. */
-	let names = $derived(namesById(agents));
+
+	// The agents with no terminal this page has seen run, by agent_id, so
+	// an ended session's turns keep its own name (rv-web pass 2 P3-1).
+	// Kept in this browser only, a convenience: a page that never saw the
+	// session names it "claude (ended)" where a running one is "claude".
+	// svelte-ignore state_referenced_locally
+	const knownKey = `repose.agents.${project.id}`;
+	const known = new SvelteMap<string, KnownAgent>(readKnown());
+	function readKnown(): [string, KnownAgent][] {
+		try {
+			const v = JSON.parse(localStorage.getItem(knownKey) ?? '[]');
+			return Array.isArray(v) ? v : [];
+		} catch {
+			return [];
+		}
+	}
+	$effect(() => {
+		let changed = false;
+		for (const a of agents) {
+			if (!noTerminal(a) || !a.agent_id) continue;
+			if (untrack(() => known.get(a.agent_id!)?.started_at) === a.started_at) continue;
+			known.set(a.agent_id, { agent: a.agent, started_at: a.started_at });
+			changed = true;
+		}
+		if (!changed) return;
+		untrack(() => {
+			for (const id of [...known.keys()].slice(0, Math.max(0, known.size - 50))) known.delete(id);
+			try {
+				localStorage.setItem(knownKey, JSON.stringify([...known]));
+			} catch {
+				// A browser that keeps nothing names ended sessions by their agent.
+			}
+		});
+	});
+	/** The agents to name against, and each agent with no terminal's name by agent_id. */
+	let named = $derived.by(() => {
+		const ids: string[] = [];
+		const extra: [string, KnownAgent][] = [];
+		for (const it of thread) {
+			if (!it.agentId) continue;
+			ids.push(it.agentId);
+			extra.push([it.agentId, { agent: it.from === 'agent' ? it.who : it.window }]);
+		}
+		return historyNames(agents, withFallback(known, extra), ids);
+	});
+	let names = $derived(named.names);
+	let targetName = $derived(targetAgent ? agentName(targetAgent, named.list) : target);
 	$effect(() => {
 		attachWindow = targetAgent && !noTerminal(targetAgent) ? targetAgent.window : undefined;
 	});
 
-	/** How the box names an agent: its window, or "claude · no terminal". */
+	/**
+	 * How the box names an agent: its window, "claude · no terminal", or
+	 * "claude (started 10:40)", which says it already and fits a phone's
+	 * To (rv-web pass 2 P3-3).
+	 */
 	function toLabel(a: AgentSignal): string {
-		const name = agentName(a, agents);
-		return noTerminal(a) ? `${name} · no terminal` : name;
+		const name = agentName(a, named.list);
+		return noTerminal(a) && name === a.agent ? `${name} · no terminal` : name;
 	}
 
 	let draft = $state('');
 	let sending = $state(false);
 	let error = $state<SayProblem | undefined>(undefined);
+	/** The agent the refusal under the box was about. */
+	let errorFor = $state<string | undefined>(undefined);
+	// A refusal is about the agent it came from: picking another clears
+	// it, and the text stays in the field, in view, for the user to send
+	// or not (rv-web pass 2 P3-4).
+	$effect(() => {
+		if (error && target !== errorFor) error = undefined;
+	});
 	let field = $state<HTMLTextAreaElement | undefined>();
 
 	async function read() {
@@ -193,6 +250,7 @@
 			// The text comes back to the field, so nothing typed is lost.
 			draft = text;
 			void grow();
+			errorFor = target;
 			error = sayRefusal(err) ?? { text: errorText(err, 'Could not send the message.') };
 			// The refused message is stored failed; the thread lists it now.
 			void read();
@@ -249,11 +307,21 @@
 	 * The newest message, when it failed and the box shows its refusal: its
 	 * why is said once, under the box, where the text went back.
 	 */
-	let refusedId = $derived.by(() => {
-		if (!error) return undefined;
-		const last = thread.findLast((it) => it.from === 'you');
-		return last && last.from === 'you' && last.state === 'failed' ? last.id : undefined;
-	});
+	let lastYou = $derived(thread.findLast((it) => it.from === 'you'));
+	let refusedId = $derived(
+		error && lastYou?.from === 'you' && lastYou.state === 'failed' ? lastYou.id : undefined
+	);
+
+	/**
+	 * Why a failed message failed: in full, with the command, for the
+	 * latest message only; an older one says what was in the way, once
+	 * (rv-web pass 2 P3-5).
+	 */
+	function whyFailed(it: Extract<ThreadItem, { from: 'you' }>): SayProblem | undefined {
+		if (it.state !== 'failed' || it.id === refusedId) return undefined;
+		const p = failedProblem(it);
+		return p && it.id !== lastYou?.id ? shortProblem(p) : p;
+	}
 </script>
 
 <!-- Nothing to read and nobody to write to: a machine that never ran an
@@ -289,8 +357,7 @@
 						</div>
 						<p class="text">{it.text}</p>
 						{#if it.from === 'you'}
-							{@const why =
-								it.state === 'failed' && it.id !== refusedId ? failedProblem(it) : undefined}
+							{@const why = whyFailed(it)}
 							<p class="state" data-state={it.state}>
 								{sayLine({ state: it.state, window: toName(it) })}{#if why}: {why.text}{/if}
 							</p>
@@ -502,12 +569,18 @@
 	.field::placeholder {
 		color: var(--hk-text-3);
 	}
+	/* A To too long for the row puts Send on a line of its own, so the
+	   agent's state is never cut (rv-web pass 2 P3-3). */
 	.bar {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: 0.75rem;
 		padding: 0.25rem 0.5rem 0.5rem 0.75rem;
+	}
+	.bar > button {
+		margin-left: auto;
 	}
 	.to {
 		min-width: 0;
@@ -534,8 +607,11 @@
 		.field {
 			font-size: 1rem;
 		}
+		/* The sans face is narrower than the mono, so a phone's To shows its
+		   whole label (rv-web pass 2 P3-3). */
 		.to-select {
 			min-height: 2.75rem;
+			font-family: inherit;
 		}
 	}
 </style>

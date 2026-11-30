@@ -52,3 +52,55 @@ export function namesById(agents: AgentSignal[], now = new Date()): Map<string, 
 		if (noTerminal(a) && a.agent_id) out.set(a.agent_id, agentName(a, agents, now));
 	return out;
 }
+
+/** What the page remembers of an agent with no terminal it has seen run. */
+export interface KnownAgent {
+	agent: string;
+	started_at?: string;
+}
+
+/**
+ * Names for the thread's items by agent_id (rv-web pass 2 P3-1): the
+ * running agents with no terminal, and those the thread names that have
+ * ended, by their own start where the page saw it, so an ended session's
+ * turns keep their name and never take a survivor's. An ended one whose
+ * start the page never saw is "claude (ended)" where a running agent is
+ * plainly "claude", and plain otherwise.
+ */
+export function historyNames(
+	agents: AgentSignal[],
+	known: ReadonlyMap<string, KnownAgent>,
+	referenced: Iterable<string>,
+	now = new Date()
+): { list: AgentSignal[]; names: Map<string, string> } {
+	const running = new Set(agents.map((a) => a.agent_id).filter(Boolean));
+	const ended: AgentSignal[] = [];
+	const unknown: string[] = [];
+	for (const id of new Set(referenced)) {
+		if (running.has(id)) continue;
+		const k = known.get(id);
+		if (k?.started_at) {
+			ended.push({ agent: k.agent, window: '', state: '', agent_id: id, started_at: k.started_at });
+		} else {
+			unknown.push(id);
+		}
+	}
+	const list = [...agents, ...ended];
+	const names = namesById(list, now);
+	const plain = new Set(agents.map((a) => agentName(a, list, now)));
+	for (const id of unknown) {
+		const agent = known.get(id)?.agent;
+		if (agent) names.set(id, plain.has(agent) ? `${agent} (ended)` : agent);
+	}
+	return { list, names };
+}
+
+/** `known` with `extra` for the ids it lacks. */
+export function withFallback(
+	known: ReadonlyMap<string, KnownAgent>,
+	extra: Iterable<[string, KnownAgent]>
+): Map<string, KnownAgent> {
+	const out = new Map(known);
+	for (const [id, k] of extra) if (!out.has(id)) out.set(id, k);
+	return out;
+}

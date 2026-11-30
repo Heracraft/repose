@@ -96,8 +96,8 @@ test('two Desktop sessions are told apart by when they started', async ({ page }
 	const to = convo(page).getByLabel('To');
 	await expect(to.locator('option')).toHaveText([
 		'claude · idle',
-		'claude (started 09:12) · no terminal · idle',
-		'claude (started 10:40) · no terminal · idle'
+		'claude (started 09:12) · idle',
+		'claude (started 10:40) · idle'
 	]);
 	await expect(page.getByTestId('agents-card').getByTestId('agent-no-terminal')).toHaveText([
 		'no terminal · started 09:12',
@@ -218,4 +218,115 @@ test('replies from two Desktop sessions are named apart in the thread', async ({
 	await expect(items.filter({ hasText: 'second session done' })).toContainText(
 		'claude (started 10:40)'
 	);
+});
+
+// rv-web pass 2 P3-1: the 10:40 session ends; its turns keep its name,
+// and the survivor does not take it. A browser that never saw it run
+// calls it "claude (ended)".
+test('an ended Desktop session keeps its own name in the thread', async ({ page }) => {
+	const p = await project('mn-ended', [tmux, d1, d2]);
+	await setSay({ agents: ['claude'], reply: 'Reviewed the diff.', replyMs: 300 });
+	await page.goto(`/projects/${p.id}`);
+	await convo(page).getByLabel('To').selectOption(d2.agent_id);
+	const field = convo(page).locator('textarea');
+	await field.fill('review the diff');
+	await field.press('Enter');
+	const reply = convo(page)
+		.locator('[data-from="agent"]')
+		.filter({ hasText: 'Reviewed the diff.' });
+	await expect(reply).toContainText('claude (started 10:40)', { timeout: 15_000 });
+
+	await setAgents(p.id, [tmux, d1]);
+	await page.reload();
+	await expect(mine(page)).toContainText('Delivered to claude (started 10:40)');
+	await expect(reply).toContainText('claude (started 10:40)');
+	await expect(convo(page).getByLabel('To').locator('option')).toHaveText([
+		'claude · idle',
+		'claude (started 09:12) · idle'
+	]);
+	await shoot(page, 'ended', convo(page));
+
+	await page.evaluate((key) => localStorage.removeItem(key), `repose.agents.${p.id}`);
+	await page.reload();
+	await expect(mine(page)).toContainText('Delivered to claude (ended)');
+	await expect(reply).toContainText('claude (ended)');
+	await setSay({ agents: ['claude'] });
+});
+
+// rv-web pass 2 P3-3: at 390 the To select shows all of its words; Send
+// goes under it when the row is too narrow.
+test('the To select is not cut at 390', async ({ page }) => {
+	const p = await project('mn-narrow', [tmux, d1, { ...d2, state: 'needs_input' }]);
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.goto(`/projects/${p.id}`);
+	const to = convo(page).getByLabel('To');
+	await to.selectOption(d2.agent_id);
+	const cut = await to.evaluate((el: HTMLSelectElement) => {
+		const cs = getComputedStyle(el);
+		const ctx = document.createElement('canvas').getContext('2d')!;
+		ctx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+		const text = el.options[el.selectedIndex].text;
+		const room = el.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 20;
+		return { text, need: ctx.measureText(text).width, room };
+	});
+	expect(cut.text).toBe('claude (started 10:40) · needs input');
+	expect(cut.need, JSON.stringify(cut)).toBeLessThanOrEqual(cut.room);
+	await shoot(page, 'narrow-to', convo(page));
+});
+
+// rv-web pass 2 P3-4: a refusal is about the agent it came from; picking
+// another clears it, and the text stays in view, unsent.
+test('a refusal clears when To changes, and nothing is sent', async ({ page }) => {
+	const p = await project('mn-switch', [
+		{ agent: 'claude', window: 'claude', state: 'idle' },
+		{ agent: 'codex', window: 'codex', state: 'idle' }
+	]);
+	await setSay({ agents: ['claude', 'codex'], dialog: 'trust' });
+	await page.goto(`/projects/${p.id}`);
+	const to = convo(page).getByLabel('To');
+	await to.selectOption('claude');
+	const field = convo(page).locator('textarea');
+	await field.fill('run the tests');
+	await field.press('Enter');
+	await expect(convo(page).getByTestId('convo-error')).toContainText('claude is asking');
+	const before = (await says()).filter((s) => s.project_id === p.id).length;
+	await to.selectOption('codex');
+	await expect(convo(page).getByTestId('convo-error')).toHaveCount(0);
+	await expect(field).toHaveValue('run the tests');
+	await expect(field).toHaveAttribute('placeholder', 'Message codex');
+	expect((await says()).filter((s) => s.project_id === p.id)).toHaveLength(before);
+	await shoot(page, 'switch', convo(page));
+	await setSay({ agents: ['claude'] });
+});
+
+// rv-web pass 2 P3-5: only the latest refusal keeps its instruction and
+// copy block; older ones say what was in the way.
+test('older refusals say what was in the way, the latest keeps the command', async ({ page }) => {
+	const p = await project('mn-many', [{ agent: 'claude', window: 'claude', state: 'idle' }]);
+	await page.goto(`/projects/${p.id}`);
+	const field = convo(page).locator('textarea');
+	for (const d of ['trust', 'mcp', 'question'] as const) {
+		await setSay({ agents: ['claude'], dialog: d });
+		await field.fill(`message at ${d}`);
+		await field.press('Enter');
+		await expect(convo(page).getByTestId('convo-error')).toBeVisible();
+	}
+	await page.reload();
+	const items = mine(page);
+	await expect(items).toHaveCount(3);
+	await expect(items.nth(0)).toHaveText(
+		/Not delivered: claude is asking whether you trust the folder it started in\.\s*$/
+	);
+	await expect(items.nth(1)).toHaveText(
+		/Not delivered: claude is asking whether to use an MCP server from the checkout's \.mcp\.json\.\s*$/
+	);
+	await expect(items.nth(2)).toContainText('Answer it with the command below');
+	await expect(
+		convo(page).getByRole('button', { name: 'Copy the repose attach command' })
+	).toHaveCount(1);
+	await expect(
+		items.nth(2).getByRole('button', { name: 'Copy the repose attach command' })
+	).toHaveCount(1);
+	await shoot(page, 'many-refusals', convo(page));
+	await setSay({ agents: ['claude'] });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { agentName, namesById, startedTag, startedWords } from './agentNames';
+import { agentName, historyNames, namesById, startedTag, startedWords } from './agentNames';
 import type { AgentSignal } from '$lib/api/types';
 
 // Local times, so the clock words read the same in any test zone.
@@ -65,5 +65,35 @@ describe('agentName (I-1784, rv-web P2-1)', () => {
 
 	it('words a start on another day as dayLabel does', () => {
 		expect(startedWords(at(8, 0, 0, 27), now)).toBe('started Fri 27 Nov 08:00');
+	});
+});
+
+// rv-web pass 2 P3-1: the 10:40 session ends; its turns keep its name,
+// and the survivor keeps its own.
+describe('historyNames', () => {
+	it('names an ended session by its own start, and the survivor by its own', () => {
+		const known = new Map([
+			[d1.agent_id!, { agent: 'claude', started_at: d1.started_at }],
+			[d2.agent_id!, { agent: 'claude', started_at: d2.started_at }]
+		]);
+		const { list, names } = historyNames([tmux, d1], known, [d1.agent_id!, d2.agent_id!], now);
+		expect(names.get(d2.agent_id!)).toBe('claude (started 10:40)');
+		expect(names.get(d1.agent_id!)).toBe('claude (started 09:12)');
+		expect(agentName(d1, list, now)).toBe('claude (started 09:12)');
+	});
+
+	it('marks an ended session whose start it never saw, only where a running one has its name', () => {
+		const known = new Map([['a0000000000000009', { agent: 'claude' }]]);
+		expect(
+			historyNames([d1], known, ['a0000000000000009'], now).names.get('a0000000000000009')
+		).toBe('claude (ended)');
+		expect(historyNames([], known, ['a0000000000000009'], now).names.get('a0000000000000009')).toBe(
+			'claude'
+		);
+	});
+
+	it('changes nothing while every session runs', () => {
+		const { names } = historyNames([tmux, d1, d2], new Map(), [d2.agent_id!], now);
+		expect(names.get(d2.agent_id!)).toBe('claude (started 10:40)');
 	});
 });

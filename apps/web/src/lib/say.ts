@@ -108,3 +108,13 @@ export function machineProblem(m: string | undefined): SayProblem | undefined {
 	t = t.replaceAll('`', '');
 	return command ? { text: t + '.', command } : { text: t + '.' };
 }
+
+/**
+ * A failed message's why, short, for one that is not the latest
+ * (rv-web pass 2 P3-5): what was in the way, without the instruction
+ * and the command, which only the latest refusal keeps.
+ */
+export function shortProblem(p: SayProblem): SayProblem {
+	const i = p.text.indexOf(', so your message was not typed');
+	return { text: i > 0 ? p.text.slice(0, i) + '.' : p.text };
+}
