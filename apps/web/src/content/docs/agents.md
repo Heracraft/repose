@@ -145,6 +145,23 @@ An agent showing a dialog in its terminal isn't typed into, because the Enter th
 
 A delivered message is an event, so `repose events` and the project page show that the agent got one and who sent it. The message itself is never in an event, a log line or a notification.
 
+## Agents that talk to each other
+
+Every agent on the machine has three tools from repose's `repose-agents` server: `agents_list` lists the other agents on the machine with their ids, `agent_send` sends one a message, and `agent_wait` waits for its answer, the end of its turn, or a question it asks you. Ask one agent to hand work to the others, whatever their brand: "give the tests to codex in w2, the docs to opencode in w3, and tell me when both are done." Messages stay on the machine.
+
+A message goes the way a [`repose say`](#send-it-a-message) does, named for the agent that sent it: `[from claude w1 (a1b2c3d4e)] run the tests`, then a line saying how to answer. An agent at its prompt gets it at once, one in the middle of a turn when the turn ends, and one showing a dialog doesn't get it. When the sender is idle, the answer and the end of the other agent's turn are typed into its terminal as one message from `the agent relay`; a sender waiting in `agent_wait` gets them there instead.
+
+- A message is at most 4 KB less a line. One waits per agent: while another agent's message waits on one, a second is refused until the first goes in. Your own `repose say` still replaces any waiting message.
+- A chain of messages, each sent from a turn the one before started, ends at 6. A prompt you type starts a new chain. The end of an agent's turn reaching the sender is not part of a chain.
+- Two agents can send each other 30 messages an hour, and one agent 30 a minute.
+- A [trigger's run](/docs/triggers) gets messages and can't send them, because it reads text from outside.
+- Codex runs its sessions in one shared background process, and so does an opencode you start without a prompt. While two of either kind run, repose can't tell which one is sending, so their sends are refused; whoever sent to them still hears when their turns end.
+- A Claude Code with [no terminal](#agent-states), Claude Desktop's for one, gets messages through its inbox, as a `repose say` does; any other agent with no terminal can't take one.
+
+Each delivery is an event naming who sent it, as a `repose say` is. The message itself is never in an event, a log line or a notification.
+
+It's on for every machine on the Ubuntu base. [`repose relay off`](/docs/cli#repose-relay-project), or unticking **Let the agents on this machine message each other** on the project's **Config** tab, turns it off from the machine's next start; both show how many messages the agents sent each other in the last 24 hours. Off, the tools stay and answer that the relay is off.
+
 ## Log in
 
 Logins are kept on the machine's disk, except Claude Code's. They survive stops and are in snapshots.
@@ -201,7 +218,7 @@ Work on the conversation in both places and the machine's copy is the one that c
 
 ## MCP servers
 
-Every agent on the machine has the [browser tools](/docs/machine#browser) `playwright` and `chrome-devtools`. In place of Claude in Chrome, `repose browser bridge` lends those tools [your laptop's Chrome](/docs/your-chrome), logins included.
+Every agent on the machine has the [browser tools](/docs/machine#browser) `playwright` and `chrome-devtools`, and the tools of [agents that talk to each other](#agents-that-talk-to-each-other), `repose-agents`. In place of Claude in Chrome, `repose browser bridge` lends those tools [your laptop's Chrome](/docs/your-chrome), logins included.
 
 `run` and `attach` copy the MCP servers in your laptop's Claude Code config, `~/.claude.json`: the ones at user scope and the ones you added for this checkout. They reach every agent on the machine, except that Antigravity CLI gets no remote server with a token in its address or headers: it sends `${NAME}` as written. A server you added to another agent on your laptop stays there. `repose secrets choose --off mcp` stops the copy.
 

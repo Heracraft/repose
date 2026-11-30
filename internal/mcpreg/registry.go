@@ -50,7 +50,7 @@ func ValidName(name string) bool { return nameRe.MatchString(name) }
 
 // Reserved are repose-mcp's own command words; a server of that name could
 // not be started as `repose-mcp NAME`.
-var Reserved = map[string]bool{"sync": true, "run": true, "status": true, "hold": true, "help": true}
+var Reserved = map[string]bool{"sync": true, "run": true, "status": true, "hold": true, "help": true, "relay": true}
 
 // Server is a Claude Code `mcpServers` value: {type?, command, args, env}
 // or {type: http|sse|ws, url, headers, oauth}.

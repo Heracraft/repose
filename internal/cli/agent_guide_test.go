@@ -109,6 +109,10 @@ var notCommands = map[string]string{
 	"away":                 "a word repose-presence prints",
 	"env_vars":             "a Codex config key",
 	"bearer_token_env_var": "a Codex config key",
+	"repose-agents":        "an MCP server name, the agent relay's (I-1786)",
+	"agents_list":          "an MCP tool of repose-agents",
+	"agent_send":           "an MCP tool of repose-agents",
+	"agent_wait":           "an MCP tool of repose-agents",
 }
 
 type guideLine struct {

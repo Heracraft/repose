@@ -16,6 +16,8 @@
 		listRevisions,
 		applyRevision,
 		patchProject,
+		getRelay,
+		putRelay,
 		opLogUrl,
 		getOp,
 		startProject,
@@ -47,6 +49,11 @@
 	let holdSaving = $state(false);
 	let personalSaving = $state(false);
 	let keepAwakeSaving = $state(false);
+	// The agent relay (I-1786): whether this machine's agents may message
+	// each other, read from its own route; undefined until it answers, and
+	// on an api without the route the row stays hidden.
+	let relay = $state<{ on: boolean; messages_24h: number } | undefined>(undefined);
+	let relaySaving = $state(false);
 
 	// The newest revisions show; the rest wait behind one toggle.
 	const REVISIONS_SHOWN = 8;
@@ -137,6 +144,7 @@
 
 	onMount(() => {
 		void load().then(resumeOp);
+		void loadRelay();
 		// The Apply bar holds the page's primary: the header's Start draws
 		// secondary while this tab is open.
 		ctx.holdPrimary = true;
@@ -277,6 +285,30 @@
 		}
 	}
 
+	async function loadRelay() {
+		try {
+			relay = await getRelay(id);
+		} catch {
+			relay = undefined;
+		}
+	}
+
+	// From the machine's next start: the switch rides in project.json,
+	// which a start writes (I-1786).
+	async function toggleRelay(box: HTMLInputElement) {
+		if (!relay) return;
+		const next = box.checked;
+		relaySaving = true;
+		try {
+			relay = await putRelay(id, next);
+		} catch (err) {
+			box.checked = relay.on;
+			toastApiError(err, 'Could not change whether the agents on this machine can message each other.');
+		} finally {
+			relaySaving = false;
+		}
+	}
+
 	// Restart for a pending base (I-1490): a running machine is stopped,
 	// with no snapshot, and started; a stopped one is started. Asked
 	// first, since the machine's processes end.
@@ -396,6 +428,23 @@
 				Never freeze this machine
 			</label>
 		</div>
+		{#if erofs && relay}
+			<div class="cfact-row">
+				<label class="hk-check">
+					<input
+						type="checkbox"
+						data-testid="relay-switch"
+						checked={relay.on}
+						disabled={relaySaving}
+						onchange={(e) => void toggleRelay(e.currentTarget)}
+					/>
+					Let the agents on this machine message each other
+				</label>
+				<span class="cfact" data-testid="relay-count"
+					>{relay.messages_24h} messages in the last 24 hours. A change applies from the next start.</span
+				>
+			</div>
+		{/if}
 		{#if erofs && oldMenu.length}
 			<!-- An earlier menu's entries (I-1698): installed again at every
 			     base update, so the reader sees what comes back; nothing to

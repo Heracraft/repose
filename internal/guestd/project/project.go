@@ -55,6 +55,10 @@ type Info struct {
 	// Multiplexer is tmux or herdr (I-502); absent or any other value
 	// means tmux (multiplexer.Normalize).
 	Multiplexer string `json:"multiplexer,omitempty"`
+	// AgentRelay is the machine switch of the agent relay (DECISIONS
+	// I-1786): false turns it off; absent is on, which is how a file
+	// from an older api is read.
+	AgentRelay *bool `json:"agent_relay,omitempty"`
 }
 
 // Handler sets projects up and remembers the current slug for the sampler.
@@ -109,6 +113,14 @@ func (h *Handler) Slug() string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.slug
+}
+
+// RelayOn reads the agent relay's switch from project.json at each call,
+// so a SetupProject that changes it takes effect at the next tool call
+// (DECISIONS I-1786). No file, or no key, is on.
+func (h *Handler) RelayOn() bool {
+	info, err := h.load()
+	return err != nil || info.AgentRelay == nil || *info.AgentRelay
 }
 
 func (h *Handler) load() (Info, error) {

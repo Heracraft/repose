@@ -179,6 +179,34 @@ once (`429 too_many_questions`); guestd expires an open question at its
 timeout (default 30 minutes, at most 24 hours). The hook POST to `/` is
 unchanged.
 
+**The agent relay (I-1786).** The same socket serves the tools of the
+platform MCP server `repose-agents` (`repose-mcp relay`, an agent's own
+child): `GET /relay/agents` → `{agents: [{id, agent, name, terminal,
+state, reach (typed|inbox|none), can_send, self?}]}`; `POST /relay/send
+{to, text, msg_id?}` → `{msg_id, to, state: delivered|waiting}`; `POST
+/relay/wait {from?, timeout_s?}` → one event `{kind: message|turn_ended|
+needs_input|error|question|not_delivered|timeout, from, from_name,
+msg_id?, reply_to?, text?, summary?, message?}`, at most 600 s. A refusal
+is `409 {code, message}`: `relay_off` (`project.json` `agent_relay:
+false`), `no_sender`, `trigger_run`, `self`, `hop_budget`, `pair_budget`,
+`rate`, `busy`, `no_reach`, `at_dialog`, `replaced` (a second wait from
+the same agent), `not_found`, `invalid_argument`. The caller is never
+named by the body: guestd takes its pid from `SO_PEERCRED` and walks its
+`/proc` ancestors (stat, comm, the exe link; the `cmdline` of a Codex or
+opencode process only, to tell its shared `app-server` daemon or
+`serve --service` from a session's own process) to the first agent
+process it lists, a window's or a registry record's; `TMUX_PANE` is not
+read. A send is `SayToAgent`'s delivery inside the guest (`Watcher.Say`,
+`from_owner` false, the sender's name as `sender`, `say_id`
+`relay-<msg_id>`), so it is typed or posted as a say is, emits the same
+`agent_prompted` with the sender's name, and is refused `busy` when
+another sender's message waits on the window. msg_ids and their answers,
+never the text, are kept in `/run/repose/relay-ids.json` (root 0600, the
+last 1000). Mailboxes and waiting relay messages are memory only. A
+guestd before this answers the GET 405 and the POSTs `400 unknown_agent`
+(the hook catch-all), which `repose-mcp relay` reports as a base without
+the relay.
+
 ## Failure behaviour
 
 - If hostd loses the connection, it retries every 2 s; after 60 s the guest is

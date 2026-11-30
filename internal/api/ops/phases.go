@@ -397,7 +397,9 @@ func (e *Engine) delivery(ctx context.Context, p *store.Project, u *store.User) 
 	pj, err := json.Marshal(map[string]any{"project_id": p.ID.String(), "slug": p.Slug, "name": p.Name, "remote_url": remote, "user_handle": u.Handle, "class": p.Class, "tz": tz,
 		// What the guest's start runs (I-502, I-503); an older guestd
 		// ignores the key and starts tmux.
-		"multiplexer": multiplexer.Normalize(p.Multiplexer)})
+		"multiplexer": multiplexer.Normalize(p.Multiplexer),
+		// The agent relay's switch (I-1786); an older guestd ignores it.
+		"agent_relay": p.AgentRelay})
 	if err != nil {
 		return nil, err
 	}

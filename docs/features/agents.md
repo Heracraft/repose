@@ -530,6 +530,19 @@ automation, filesystem servers pointed at laptop paths) stay there; the
 carry names them once, and `repose mcp forward` (below) runs one on the
 laptop for the machine's agents while the laptop is open.
 
+On the Ubuntu base the same layers carry a third platform server,
+`repose-agents` (`repose-mcp relay`), the agent relay (DECISIONS I-1786,
+`docs/proposals/2026-11-30-agent-relay.md`): `agents_list`, `agent_send`
+and `agent_wait`, served by guestd behind the hook socket. A send is a
+`repose say` whose sender is the calling agent, named by guestd from the
+caller's process tree, never from what it says; the answer and the
+target's turn end come back to the sender's `agent_wait`, or are typed
+into the idle sender as one message from `the agent relay`. Limits: a
+chain of 6 `agent_send`s (a woken turn end is not one), 30 messages an
+hour between two agents, 30 a minute from one; trigger runs receive
+only; a Codex daemon or opencode service shared by two windows cannot
+send.
+
 ### One list per machine, rendered per agent (DECISIONS I-555)
 
 The guest keeps one MCP list in `~/.repose/mcp/`: the platform servers

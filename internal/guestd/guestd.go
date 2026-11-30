@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd/hooks"
 	"github.com/heracraft/repose/internal/guestd/project"
 	"github.com/heracraft/repose/internal/guestd/questions"
+	"github.com/heracraft/repose/internal/guestd/relay"
 	"github.com/heracraft/repose/internal/guestd/sample"
 	"github.com/heracraft/repose/internal/guestd/secrets"
 	"github.com/heracraft/repose/internal/guestd/ssh"
@@ -149,6 +151,8 @@ type Server struct {
 	warn      *warn.Checker
 	hooks     *hooks.Server
 	asks      *questions.Store
+	// relay is the agent relay (DECISIONS I-1786).
+	relay *relay.Relay
 	// menu is ApplyMenu's, on an erofs guest (DECISIONS I-1460, I-1476).
 	menu *config.Handler
 	// triggers is the machine's half of a trigger (DECISIONS I-1248):
@@ -255,6 +259,11 @@ func New(cfg Config) (*Server, error) {
 	// out of the windows the watcher reports, and the registry is what
 	// says which of them hold a trigger's own run (DECISIONS I-1356).
 	s.watcher.SetRunWindows(s.triggers.RunWindows)
+	// The agent relay delivers through say, so it reads the watcher, and
+	// its switch is project.json's (DECISIONS I-1786).
+	s.relay = relay.New(relay.Config{Source: s.watcher, ProcRoot: paths.Proc(),
+		IDsFile: filepath.Join(paths.RunDir(), "relay-ids.json"), Enabled: s.project.RelayOn, Now: cfg.Now, Log: log})
+	s.hooks.SetRelay(s.relay)
 	return s, nil
 }
 
@@ -308,6 +317,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	go s.watcher.Run(ctx)
 	go s.asks.Run(ctx)
+	go s.relay.Run(ctx)
 	go s.authShare.Loop(ctx)
 	// The trigger receiver and the runs' supervisor (DECISIONS I-1250,
 	// I-1256). The set comes off the volume and the reconcile runs
@@ -536,6 +546,7 @@ func (s *Server) emitQuestion(q questions.Question) {
 	state := q.State
 	if state == questions.StateOpen {
 		state = ""
+		s.relay.ObserveQuestion(q.ID, q.Window, q.AgentProc, q.Text)
 	}
 	s.enqueue(&guestdv1.Notify{N: &guestdv1.Notify_Question{Question: &guestdv1.Question{
 		QuestionId: q.ID, Agent: q.Agent, TmuxWindow: q.Window, Text: q.Text,
@@ -557,6 +568,9 @@ func (s *Server) Questions() *questions.Store { return s.asks }
 // window working. A SessionStart only marks the window's agent at its
 // prompt (I-1764).
 func (s *Server) onHook(agent, window, kind, summary string) {
+	if window != "" {
+		defer s.relay.Observe(window, "", kind, summary)
+	}
 	if kind == hooks.KindPrompt || kind == hooks.KindResume || kind == hooks.KindSessionStart {
 		if window != "" {
 			s.watcher.RecordHook(window, kind, s.now())
@@ -578,6 +592,7 @@ func (s *Server) onHook(agent, window, kind, summary string) {
 func (s *Server) onAgentHook(h hooks.AgentHook) {
 	s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox,
 		InWindow: h.InWindow, AppCLI: h.AppCLI}, s.now())
+	s.relay.Observe("", h.Proc, h.Kind, h.Summary)
 	switch h.Kind {
 	case sample.KindCompleted, sample.KindNeedsInput, sample.KindError:
 		s.agentEventOf(h.Agent, h.Agent, s.watcher.WireID(h.Proc), h.Kind, h.Summary)
