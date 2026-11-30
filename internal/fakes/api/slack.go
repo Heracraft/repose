@@ -106,3 +106,13 @@ func (f *Fake) setSlack(u *userRec, slackRaw, channelRaw json.RawMessage) *apiEr
 	}
 	return invalid("Slack has no channel by that name that repose can post in")
 }
+
+func (f *Fake) slackOAuth(w http.ResponseWriter, r *http.Request) *apiError {
+	http.Redirect(w, r, "https://repose.run/settings/notifications?slack=unavailable", http.StatusFound)
+	return nil
+}
+
+func (f *Fake) slackUnconfigured(w http.ResponseWriter, r *http.Request) *apiError {
+	http.Error(w, "", http.StatusServiceUnavailable)
+	return nil
+}

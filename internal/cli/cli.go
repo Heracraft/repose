@@ -2206,8 +2206,8 @@ func newNotifyCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "notify",
 		Short: "Show or change where agent notifications go",
-		Long: "Show where notifications go: email, ntfy, Google Chat and Slack. Agents on a machine\n" +
-			"send their own with repose-notify and repose-ask.",
+		Long: "Show where notifications go: email, ntfy, Google Chat and Slack. Agents on\n" +
+			"a machine send their own with repose-notify and repose-ask.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			g.json = showJSON

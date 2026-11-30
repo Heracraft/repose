@@ -112,7 +112,7 @@ func slackLine(s *SlackChannel) string {
 	case s == nil:
 		return "off"
 	case s.BrokenAt != nil:
-		return "broken since " + s.BrokenAt.Local().Format("2006-01-02") + " (Slack refused repose; repose notify set --slack on adds it again)"
+		return "broken since " + s.BrokenAt.Local().Format("2006-01-02") + " (Slack refused repose)"
 	case s.Channel != nil:
 		return "on, workspace " + s.Workspace + ", #" + s.Channel.Name
 	}
