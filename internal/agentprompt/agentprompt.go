@@ -168,7 +168,11 @@ const GuardTail = 14
 // and "Press Enter to continue…" after a login; its transcript is
 // indented by two spaces or starts with a marker, so a quoted footer does
 // not match (cr-say P2-3).
-const dialogFooters = `^ ?(Enter to (select|confirm)|Press Enter to continue)`
+//
+// Antigravity CLI 1.5.20 draws "  ↑/↓ Navigate · enter Confirm" (or
+// "enter Toggle") under its first-run screens and folder trust (ai-agy's
+// captures, internal/agentwindow/testdata/agy-screens, I-1762).
+const dialogFooters = `^ ?(Enter to (select|confirm)|Press Enter to continue)|^ *↑/↓ Navigate · enter (Confirm|Toggle)`
 
 // trustLines are lines that, beside a footer, make the dialog a folder
 // trust dialog: Claude Code's option and its earlier wordings.
@@ -206,6 +210,9 @@ var setupScreens = []string{
 	"Select login method:",
 	"Detected a custom API key in your environment",
 	"Do you want to use this API key?",
+	// Antigravity CLI 1.5.20's colour scheme picker (I-1762); repose never
+	// answers agy's first-run screens for the user (ENG-308).
+	"Choose your color scheme:",
 }
 
 // decorated is the start of a dialog's own line: spaces, a border, a
@@ -235,15 +242,16 @@ func Guard(sh Shell) string {
 	return fmt.Sprintf(`repose_gs=$(%[1]s 2>/dev/null) || repose_gs=
 repose_gt=$(printf '%%s\n' "$repose_gs" | grep -v '^[[:space:]]*$' | tail -n %[2]d)
 repose_gm() { printf '%%s\n' "$repose_gt" | grep -qE "$1"; }
+repose_gsetup() { printf '%%s\n' "$repose_gs" | grep -qE %[11]s || repose_gm %[13]s; }
 if repose_gm %[3]s; then
   repose_gm %[4]s && exit %[5]d
   repose_gm %[6]s && exit %[7]d
+  repose_gsetup && exit %[12]d
   exit %[8]d
 fi
 repose_gm %[9]s && exit %[7]d
 repose_gm %[10]s && exit %[8]d
-repose_gm %[13]s && exit %[12]d
-printf '%%s\n' "$repose_gs" | grep -qE %[11]s && exit %[12]d
+repose_gsetup && exit %[12]d
 `, sh.Capture, GuardTail,
 		Quote(dialogFooters),
 		Quote(regexpQuote(MCPDialog)), ExitMCPDialog,

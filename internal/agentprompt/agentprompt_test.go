@@ -64,6 +64,11 @@ func TestGuardRefusesClaudeCodesScreens(t *testing.T) {
 		{"claude-2.1.330-theme.txt", ExitSetupScreen},
 		{"claude-2.1.330-login.txt", ExitSetupScreen},
 		{"claude-2.1.330-prompt.txt", 0},
+		// ENG-308, I-1782: agy 1.5.20's first-run screens, which repose
+		// never answers for the user (ai-agy's captures, I-1762).
+		{"../../agentwindow/testdata/agy-screens/colour-scheme.txt", ExitSetupScreen},
+		{"../../agentwindow/testdata/agy-screens/consent.txt", ExitSetupScreen},
+		{"../../agentwindow/testdata/agy-screens/folder-trust.txt", ExitTrustDialog},
 	} {
 		if got := runGuard(t, fixture(t, tc.file), true); got != tc.want {
 			t.Errorf("%s: exit %d, want %d", tc.file, got, tc.want)

@@ -147,6 +147,12 @@ setup_claude() {
   elif [ -r "$platform_mcp" ]; then
     with_claude_lock merge_platform_mcp
   fi
+  # The user's home is trusted for Claude Code once (I-1782, ENG-303):
+  # its trust is inherited by subfolders and git worktrees, so the
+  # folder trust dialog, whose default is "No, exit", does not show in a
+  # project a user opens by hand under it. Only added: the user's own
+  # answer for the home, false included, stays.
+  with_claude_lock trust_home
   # The shared login (I-278) is signed in already; without this, the
   # first interactive start still shows the theme and login-method
   # screens. /login stays available.
@@ -168,6 +174,21 @@ setup_claude() {
     fi
   fi
   remote_control_startup
+}
+
+# trust_home: set ~/.claude.json's projects["<home, symlinks resolved>"]
+# .hasTrustDialogAccepted to true unless that key is there already (any
+# value). A file that is not JSON is left alone. Called through
+# with_claude_lock.
+# shellcheck disable=SC2329
+trust_home() {
+  local userjson="$HOME/.claude.json" home
+  home=$(cd "$HOME" 2>/dev/null && pwd -P) || return 0
+  if [ ! -s "$userjson" ]; then
+    jq -n --arg p "$home" '{projects: {($p): {hasTrustDialogAccepted: true}}}' | write_atomic "$userjson" 0600
+  elif jq -e --arg p "$home" '((.projects // {})[$p] // {}) | has("hasTrustDialogAccepted") | not' "$userjson" >/dev/null 2>&1; then
+    jq --arg p "$home" '.projects[$p] = (((.projects // {})[$p] // {}) + {hasTrustDialogAccepted: true})' "$userjson" | write_atomic "$userjson" 0600
+  fi
 }
 
 # userjson_default <key>: set ~/.claude.json's <key> to true unless the
