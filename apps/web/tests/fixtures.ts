@@ -181,7 +181,13 @@ export async function startAll(): Promise<void> {
 		// Each fixture is started as the leader of a process group of its own
 		// (detached), so stopAll and signal handlers can terminate the whole group.
 		const fakeapi = trackChild(
-			spawn('go', ['run', './cmd/fakeapi'], { cwd: REPO_ROOT, detached: true })
+			// -dashboard-url: CORS names only the dashboard's own origins with
+			// credentials, as the real api does (ENG-310), so a page served
+			// from an origin the api would answer `*` fails here too.
+			spawn('go', ['run', './cmd/fakeapi', '-dashboard-url', BASE_URL], {
+				cwd: REPO_ROOT,
+				detached: true
+			})
 		);
 		const fakeapiLines = await readLines(fakeapi, ['FAKEAPI_URL=', 'FAKEAPI_ADMIN_URL=']);
 		const fakeApiURL = fakeapiLines['FAKEAPI_URL='];

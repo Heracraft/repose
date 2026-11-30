@@ -135,7 +135,8 @@ type Deps struct {
 	// https://repose.run, the same fallback billing.Config has.
 	DashboardURL string
 	// ViewOrigins are the browser origins the view's stream route accepts
-	// an upgrade from (the dashboard's own, DASHBOARD_URL). The ticket is
+	// an upgrade from and CORS names with credentials (DashboardOrigins of
+	// DASHBOARD_URL: its origin and the www twin). The ticket is
 	// a cookie, so it is ambient; empty switches the check off, which is
 	// what a test api gets.
 	ViewOrigins []string
@@ -476,7 +477,8 @@ func (s *Server) wrap(mux *http.ServeMux, component string) http.Handler {
 			// (I-1156). /internal is never called from a browser and
 			// gets no CORS headers at all.
 			//
-			// The exception is the dashboard's own origin, because the
+			// The exception is the dashboard's own origins (its URL and
+			// that name's www twin, DashboardOrigins), because the
 			// browser view's mint sets the view cookie (I-1216): a browser
 			// drops a `Set-Cookie` on a cross-origin fetch unless the
 			// request was credentialed, and refuses a credentialed answer

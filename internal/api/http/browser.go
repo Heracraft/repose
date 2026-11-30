@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -307,7 +308,8 @@ func (s *Server) browserStream(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// viewOriginAllowed is the dashboard's own origin, and nothing else. With
+// viewOriginAllowed is one of the dashboard's origins (DashboardOrigins),
+// and nothing else. With
 // none configured the check is off, which is what a test api and a
 // development api without DASHBOARD_URL get.
 func (s *Server) viewOriginAllowed(origin string) bool {
@@ -545,4 +547,42 @@ func (v *viewStream) flush(ctx context.Context, n int64) (int64, error) {
 	}
 	v.flushed += n
 	return spent, nil
+}
+
+// DashboardOrigins is the browser origins the dashboard is served from,
+// given DASHBOARD_URL: its own origin and its www twin (ENG-310). They are
+// the origins the view's stream route accepts an upgrade from -- the
+// ticket rides a cookie, so it is ambient, and the Origin check is what
+// stops another site from opening a stream with it (DECISIONS I-1216) --
+// and the origins CORS names with Allow-Credentials, without which a
+// browser refuses the mint's credentialed fetch.
+//
+// The twin is here because both names serve the same dashboard: a page
+// on www.repose.run sent its mint with credentials, got `*` back, and the
+// browser blocked it, which the page can only read as the api being
+// unreachable. It is the same site as the dashboard, so the view's
+// SameSite=Strict cookie reaches the stream from it as well. An old
+// domain on another site is not added: the cookie never reaches the
+// stream from there, so the redirect to DASHBOARD_URL is its answer.
+//
+// An unparsable or empty DASHBOARD_URL gives no origins and leaves the
+// check off, which is the behaviour of an api configured without a
+// dashboard.
+func DashboardOrigins(dashboardURL string) []string {
+	u, err := url.Parse(dashboardURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil
+	}
+	own := u.Scheme + "://" + u.Host
+	host := strings.ToLower(u.Host)
+	var twin string
+	if rest, ok := strings.CutPrefix(host, "www."); ok {
+		twin = rest
+	} else if net.ParseIP(u.Hostname()) == nil && strings.Contains(u.Hostname(), ".") {
+		twin = "www." + host
+	}
+	if twin == "" {
+		return []string{own}
+	}
+	return []string{own, u.Scheme + "://" + twin}
 }

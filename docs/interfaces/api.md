@@ -629,7 +629,14 @@ not credentialed, and refuses a credentialed answer that says `*`. The
 rule is read off the request's `Origin` and not off the route, so every
 route answers the dashboard's own origin by name with
 `Access-Control-Allow-Credentials: true`, and every other origin gets the
-wildcard as before. Only `DASHBOARD_URL`'s own origin is ever echoed.
+wildcard as before. The origins echoed are `DASHBOARD_URL`'s own and that
+name's `www.` twin (`https://repose.run` and `https://www.repose.run`),
+because both serve the dashboard and a credentialed mint answered `*` is
+blocked by the browser, which the page can only read as the api being
+unreachable (ENG-310). The same two are the stream's allowed `Origin`s.
+An origin on another site, such as the old `repose.herakraft.co`, is not
+echoed: the view cookie is `SameSite=Strict` and never reaches the stream
+from there, so that name redirects to `DASHBOARD_URL` instead (I-1156).
 
 ## Triggers (DECISIONS I-1248..I-1262)
 
