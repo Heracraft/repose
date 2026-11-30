@@ -1,8 +1,10 @@
 /*
  * The Mac figures of the landing's "03 Your hardware" band (DECISIONS I-1674).
- * Nothing in MacFigures.svelte is typed in: a bar's length, its value, the
- * screen reader's sentence and the notes all come from here, so a better
- * measurement is one edit to one number.
+ * Nothing in MacFigures.svelte is typed in: a bar's length, its value and the
+ * screen reader's sentence all come from here, so a better measurement is one
+ * edit to one number. The page shows each chart's title and bars only, no
+ * notes (owner, 2026-11-30); the conditions on a figure live in its comment
+ * here and in own-hardware.md.
  *
  * `own` is design 2: each sandbox its own Virtualization.framework VM on
  * macOS, hostd native (branch design2). `nested` is repose 0.1.66 on the
@@ -12,8 +14,8 @@
  *
  * Rules for an update: a figure is measured, never estimated; it keeps its
  * range (lo..hi) and n; its comment names who measured it, when (UTC) and
- * where the raw data is. Compare like with like, or say what differs in the
- * chart's `note`. When a number moves, change it here and in its comment;
+ * where the raw data is. Compare like with like, or say in the comment what
+ * differs. When a number moves, change it here and in its comment;
  * the axis (`max`) only when a bar would overrun it (mac-figures.test.ts
  * fails then, and when a title's claim stops being true of the numbers).
  */
@@ -41,8 +43,6 @@ export interface Chart {
 	max: number;
 	step: number;
 	rows: Row[];
-	/** What differs between the two runs, or a condition, said on the page. */
-	note?: string;
 }
 
 /**
@@ -139,50 +139,38 @@ export const SNAPSHOT: Chart = {
 			// is to the 500 MB file reading back over ssh).
 			nested: { lo: 66.0, hi: 80.9, n: 3 }
 		}
-	],
-	note: 'Each own-VM snapshot stored 0.9 GB of a sandbox using 2.0 GB; each one inside the Linux VM stored 1.5 GB.'
+	]
+	// Each own-VM snapshot stored 0.9 GB of a sandbox using 2.0 GB; each one
+	// inside the Linux VM stored 1.5 GB.
 };
 
-/** 3.3 Memory: what a stopped sandbox, and an idle one, do with the Mac's memory. */
-export const REST = {
-	// An idle sandbox rests in two steps (I-1682 amended, shipped in
-	// hostd-2026.11.28.2): paused first, its memory held; after 30 minutes
-	// of rest, and only while the Mac's screen is unlocked, saved to disk
-	// with its memory given back to macOS. A Mac left alone locks itself
-	// about 20 minutes after its last use, before that save (review pass 2,
-	// P1-1), so the copy says the condition and no "memory held while
-	// resting" row is drawn.
-	// pauseWake: the first touch of a machine resting by pause on the
-	// shipped build: ssh 0.92, 1.13 s; exec 1.10, 1.19 s, n=4 (review-cli,
-	// 2026-11-27 11:42-11:59Z, docs/reports/2026-11-27-design2-review.md).
-	pauseWake: { lo: 0.92, hi: 1.19, n: 4 } satisfies Range,
-	// wake: the first touch of a machine rested by save after two Go
-	// builds, 46 min after its last use: plain ssh 2.34, 2.83, 2.34 s and
-	// `repose exec` 3.00, 3.19, 3.04 s, n=6, memory kept (review pass 2,
-	// 18:42-20:31Z, hostd restore_ms 1154-1826). The shipped report's
-	// 19.4-37.6 s and failing ssh were before PR #238's wake wait and
-	// read-ahead.
-	wake: { lo: 2.3, hi: 3.2, n: 6 } satisfies Range,
-	chart: {
-		unit: 'GB',
-		max: 20,
-		step: 5,
-		rows: [
-			{
-				label: 'Memory held once stopped',
-				// own: 0, each VM process ends at its stop: three machines
-				// stopped, no VZ process 3 s later (d2-lab, shipped build,
-				// 2026-11-27 10:34:24Z; shipped report "Landing figures").
-				own: { lo: 0, hi: 0, n: 1 },
-				// nested: design 1's appliance (the whole Linux VM) held 7.63 GB 4 min
-				// after every machine was stopped (14:50-14:54Z), and its whole
-				// 18 GB after builds (13:19Z), never returned while it runs
-				// (d2-lab, report section 8 and finding 3, mac.csv).
-				nested: { lo: 7.63, hi: 7.63, n: 1 }
-			}
-		],
-		note: 'For the Linux VM, 4 minutes after every sandbox in it stopped; it gives nothing back while it runs.'
-	} as Chart
+/** 3.3 Memory: what a stopped sandbox does with the Mac's memory. */
+// An idle sandbox rests in two steps (I-1682 amended, shipped in
+// hostd-2026.11.28.2): paused first, its memory held; after 30 minutes of
+// rest, and only while the Mac's screen is unlocked, saved to disk with its
+// memory given back to macOS. A Mac left alone locks itself about 20 minutes
+// after its last use, before that save (review pass 2, P1-1), so no "memory
+// held while resting" row is drawn, and the title speaks of stopped
+// sandboxes only. The wake times (0.9-1.2 s from a pause, 2.3-3.2 s from a
+// save) are in own-hardware.md, not on the landing.
+export const REST: Chart = {
+	unit: 'GB',
+	max: 20,
+	step: 5,
+	rows: [
+		{
+			label: 'Memory held once stopped',
+			// own: 0, each VM process ends at its stop: three machines
+			// stopped, no VZ process 3 s later (d2-lab, shipped build,
+			// 2026-11-27 10:34:24Z; shipped report "Landing figures").
+			own: { lo: 0, hi: 0, n: 1 },
+			// nested: design 1's appliance (the whole Linux VM) held 7.63 GB 4 min
+			// after every machine was stopped (14:50-14:54Z), and its whole
+			// 18 GB after builds (13:19Z), never returned while it runs
+			// (d2-lab, report section 8 and finding 3, mac.csv).
+			nested: { lo: 7.63, hi: 7.63, n: 1 }
+		}
+	]
 };
 
 /** 3.4 Restart: a Mac restart, from the command to the sandboxes back. */
@@ -208,13 +196,15 @@ export const RESTART: Chart = {
 			nested: { lo: 51, hi: 72, n: 2 },
 			nestedSays: 'memory lost'
 		}
-	],
+	]
 	// I-1662: a restart repose does not start (Apple menu, a macOS update, a
 	// power loss) ends every VZ VM at its first signal, so memory is lost
 	// there in design 2 too (shipped build: shutdown -r, 0 of 3 kept).
 	// Parked sandboxes are restored once the user's session is unlocked;
-	// the restarts above ran with automatic login.
-	note: 'A restart from the Apple menu, a macOS update or a power cut still loses memory. Timed to every sandbox answering ssh, with automatic login.'
+	// the restarts above ran with automatic login. On a locked Mac,
+	// `repose host restart` refuses and nothing restarts. The title
+	// "Restart and keep memory" is a restart through repose; own-hardware.md
+	// says which restarts lose memory.
 };
 
 function num(v: number, unit: Chart['unit']): string {

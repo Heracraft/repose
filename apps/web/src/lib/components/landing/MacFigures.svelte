@@ -2,9 +2,10 @@
   The Mac part of 03 Your hardware (DECISIONS I-1674), drawn only while
   MAC_DESIGN2_LIVE is true: four measured comparisons of the two ways
   repose has run sandboxes on one Mac, each sandbox its own VM (accent) and
-  every sandbox inside one Linux VM (grey). Every length, value and sentence
-  comes from lib/data/mac-figures.ts; nothing here is typed in. Static: no
-  motion, so nothing to pause (docs/LANDING.md "Motion").
+  every sandbox inside one Linux VM (grey). Each item is a title and its
+  bars, nothing more (owner, 2026-11-30: show, don't tell). Every length and
+  value comes from lib/data/mac-figures.ts; nothing here is typed in.
+  Static: no motion, so nothing to pause (docs/LANDING.md "Motion").
 -->
 <script lang="ts">
 	import {
@@ -16,7 +17,6 @@
 		START,
 		bar,
 		figure,
-		seconds,
 		ticks,
 		type Chart,
 		type Range
@@ -77,7 +77,6 @@
 			{/each}
 		</span>
 	</div>
-	{#if c.note}<p class="mf-note">{c.note}</p>{/if}
 {/snippet}
 
 <div class="mf-head" data-testid="mac-figures">
@@ -92,8 +91,7 @@
 			</li>
 		</ul>
 		<p class="mf-where">
-			Measured on {MEASURED.machine}, {MEASURED.date}. A bar runs from the fastest run to the
-			slowest.
+			Measured on {MEASURED.machine}, {MEASURED.date}.
 		</p>
 	</div>
 </div>
@@ -116,22 +114,13 @@
 		<div class="mf-copy">
 			<p class="label num"><span class="n">2.3 </span>Memory</p>
 			<h4 class="item-title">Stopped sandboxes give memory back</h4>
-			<p class="copy">
-				An idle one rests with its memory held, and your next command wakes it in
-				{seconds(REST.pauseWake)}. After 30 minutes, while the Mac's screen is unlocked, its memory
-				goes to disk and back to macOS; the next command then wakes it in {seconds(REST.wake)}.
-			</p>
 		</div>
-		<div class="mf-fig">{@render chart(REST.chart)}</div>
+		<div class="mf-fig">{@render chart(REST)}</div>
 	</li>
 	<li>
 		<div class="mf-copy">
 			<p class="label num"><span class="n">2.4 </span>Restart</p>
 			<h4 class="item-title">Restart and keep memory</h4>
-			<p class="copy">
-				<code>repose host restart</code> saves each sandbox's memory to disk, then restarts the Mac; they
-				are back once you log in. It needs the Mac's screen unlocked.
-			</p>
 		</div>
 		<div class="mf-fig">{@render chart(RESTART)}</div>
 	</li>
@@ -311,16 +300,9 @@
 		left: auto;
 		right: 0;
 	}
-	.mf-note {
-		margin: 0.875rem 0 0;
-		font-size: 0.75rem;
-		line-height: 1.125rem;
-		color: var(--hk-text-3);
-		text-wrap: pretty;
-	}
 	/* The four charts: one column, two from 1024px, four from 1280px; the
 	   cells of a row share their rows (subgrid), so the charts start on
-	   one line whatever the copy's length. */
+	   one line whatever a title's length. */
 	.mf {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
@@ -343,9 +325,6 @@
 	}
 	.mf-copy > :global(.item-title) {
 		text-wrap: balance;
-	}
-	.mf-copy > :global(.copy) {
-		margin-top: 0.25rem;
 	}
 	.mf-fig {
 		padding: 1rem 0 0;
