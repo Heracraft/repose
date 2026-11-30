@@ -23,7 +23,9 @@ message Secret { string name = 1; bytes value = 2; }
 // not (DECISIONS I-929): "question_secret", AgentQuestion.secret. guestd
 // takes a `repose-ask --secret` only after a hostd has said so, because
 // an older hostd would drop the name and pass the question on as one the
-// owner answers in text.
+// owner answers in text. "connectors" (DECISIONS I-1852): this hostd
+// relays AgentQuestion.grant_* and WriteConnectors; guestd refuses
+// `repose-ask --grant` until a hostd has said so.
 message Ping { repeated string features = 1; }
 message Freeze {}
 message Thaw {}
@@ -38,6 +40,14 @@ message Switch { string system_closure = 1; bool force_reboot = 2; bytes registr
 message RegisterPaths { bytes registration = 1; }
 message GrowFs {}
 message WriteSecrets { repeated Secret secrets = 1; }
+// WriteConnectors carries the guest's whole connector set (DECISIONS
+// I-1860), as WriteSecrets carries the whole named set: guestd writes
+// /run/repose/connectors/ (mcp.json, <name>/sealed 0400 root, <name>/<file>
+// 0400 dev), regenerates the env file, sets the git helper and runs
+// `repose-mcp sync`. A connector absent from the set is removed.
+// Validation is per request: one bad entry rejects the batch and writes
+// nothing.
+message WriteConnectors { repeated repose.hostd.v1.ConnectorDelivery connectors = 1; }
 message SetPrincipals { repeated string principals = 1; }
 message SetupProject { string project_slug = 1; string remote_url = 2; string tz = 3; string lang = 4; bytes project_json = 5; }
 message Sample {}
@@ -163,6 +173,7 @@ message Request {
     RunTrigger run_trigger = 16;
     WriteTriggerPrompt write_trigger_prompt = 17;
     ApplyMenu apply_menu = 18;  // DECISIONS I-1460
+    WriteConnectors write_connectors = 19;  // DECISIONS I-1860
   }
 }
 
@@ -268,7 +279,18 @@ message Question {
   // The asking agent's id, as AgentProc.agent_id (DECISIONS I-1768); empty
   // for an ask from no agent process and from older guests.
   string agent_id = 12;
+  // A `repose-ask --grant CONNECTOR [--scope S] [--for D]` (DECISIONS
+  // I-1852): the connector's name ([a-z][a-z0-9-]{1,31}), the scope
+  // (empty is the kind's default) and the duration in seconds (0 is the
+  // default). The AnswerQuestion that closes it carries no value.
+  string grant_connector = 13;
+  string grant_scope = 14;
+  uint32 grant_duration_s = 15;
 }
+// ConnectorAuthFailed: a direct connector's provider answered 401 to the
+// token guestd added (DECISIONS I-1850). hostd relays it as the event of
+// the same name. Ids only.
+message ConnectorAuthFailed { string connector_id = 1; }
 
 // TriggerRun is a run's state as the runner changes it (DECISIONS
 // I-1256). A run a webhook delivery started is announced here with state
@@ -313,5 +335,6 @@ message Notify {
     // A progress line of the ApplyMenu named by the Envelope's request_id
     // (DECISIONS I-1460).
     ApplyMenuProgress apply_menu_progress = 7;
+    ConnectorAuthFailed connector_auth_failed = 8;  // DECISIONS I-1850
   }
 }

@@ -15,6 +15,7 @@ doc in the same commit and keeps the old shape accepted for one release.
 | [guest-conventions.md](guest-conventions.md) | guest image ⇄ cli, guestd, hooks | |
 | [host-conventions.md](host-conventions.md) | host image ⇄ hostd, infra | |
 | [nix-build-contract.md](nix-build-contract.md) | hostd ⇄ the platform flake in `nix/` | |
+| [connector-proxy.md](connector-proxy.md) | api, hostd ⇄ connector proxy | `internal/fakes/connproxy` (httptest proxy with a real key and a fake provider) |
 
 Naming rules across all of them: ids are UUIDv7 strings; timestamps are RFC
 3339 UTC; sizes are bytes as integers; durations are seconds as integers;

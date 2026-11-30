@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1215 entries.
+1231 entries.
 
 ## Scope
 
@@ -54,7 +54,7 @@ pointer, not a summary.
 
 - **R2-7** Logto (already self-hosted) with the GitHub connector is the identity provider — L160
 - **R5-10** CLI login is authorization code with PKCE and a loopback redirect, device code as the headless fallback — L163
-- **R2-8** Tool logins sync from the laptop (gh, Codex, opencode, git identity); Claude never; named secrets are held centrally with envelope encryption — amended; amended by I-422; L166
+- **R2-8** Tool logins sync from the laptop (gh, Codex, opencode, git identity); Claude never; named secrets are held centrally with envelope encryption — amended; amended by I-422; amended by I-1834; L166
 - **R2-15** Claude logs in inside the guest by default; a setup token stored as a named secret is the headless fallback — L174
 - **R3-10** Named secrets: envelope encryption in Postgres, DEKs wrapped by a Key Vault key. Disks rely on Azure managed-disk encryption — L178
 - **R2-10** Egress is unrestricted but shaped; abuse control is card on file plus GitHub-linked identity plus recorded process samples — L184
@@ -278,7 +278,7 @@ pointer, not a summary.
 - **I-176** A gateway session is a relay, not a certificate: `/internal/sessions` carries `session_id` — 2026-09-23; L4266
 - **I-177** The bootstrap key can be retired per host once the Host CA is there, and a key file in root's home is never read — 2026-09-23; L4296
 - **I-195..I-205** laptop parity, settled with the owner on 2026-09-23 before any code — 2026-09-23; L4335
-- **I-195** `run` and `attach` carry the laptop's git config, minus a denylist — amended by I-525; L4343
+- **I-195** `run` and `attach` carry the laptop's git config, minus a denylist — amended by I-525; partly amended by I-1860; L4343
 - **I-196** `run` and `attach` carry the laptop's Claude Code config, and merge `settings.json` — amended by I-556; amended by I-499; partly amended by I-1346; L4370
 - **I-197** Gitignored `.env` files travel over SSH at `run` — amended by I-422; L4394
 - **I-198** The guest's timezone follows the laptop on every `run` and `attach`, — L4408
@@ -529,7 +529,7 @@ pointer, not a summary.
 - **I-467** The bridge keeps credentials and traffic bodies in the laptop's Chrome, not only cookies — 2026-10-03; L11937
 - **I-468** A dropped path is judged by the file it reads, and key files are never a drop — 2026-10-03; L11980
 - **I-477** The landing leads with replicating your laptop's dev environment, for solo founders — 2026-10-04; amended by I-667; amended by I-772; partly amended by I-1167; L12010
-- **I-475** Each bash command loads the current secrets through BASH_ENV, without replacing a value the process set itself — 2026-10-04; amended by I-508; L12032
+- **I-475** Each bash command loads the current secrets through BASH_ENV, without replacing a value the process set itself — 2026-10-04; amended by I-508; amended by I-1860; L12032
 - **I-476** Removed secrets leave running processes, and WriteSecrets updates the tmux environment through stdin — 2026-10-04; amended by I-508; L12166
 - **I-474** Named secrets are written bound to their project, and the api rebinds older rows at start — 2026-10-04; L12192
 - **I-469** A dropped attach attaches again, and `repose open` reconnects — 2026-10-04; amended by I-509; L12259
@@ -561,12 +561,12 @@ pointer, not a summary.
 - **I-546** Codex starts without approvals, with full access and no update check — 2026-10-06; L13220
 - **I-547** An interactive Codex in another dev environment runs without the shared daemon — 2026-10-06; L13241
 - **I-548** The guide and docs say which Playwright browsers a guest has — 2026-10-06; L13268
-- **I-553** Platform MCP servers reach every agent through the agent's own layer beneath the user's file — 2026-10-06; amended by I-1148; L13284
+- **I-553** Platform MCP servers reach every agent through the agent's own layer beneath the user's file — 2026-10-06; amended by I-1148; amended by I-1846; L13284
 - **I-554** pi moves to 1.0.4 for built-in MCP — 2026-10-06; L13355
-- **I-555** repose keeps one MCP list per machine and renders it into each agent's own config — 2026-10-06; amended by I-558; L13385
-- **I-556** `run` and `attach` carry the laptop's Claude Code MCP servers, with credentials replaced by secret references — 2026-10-06; L13520
-- **I-557** `repose mcp forward` runs laptop-bound MCP servers through a guest shim that answers for an absent laptop — 2026-10-06; L13633
-- **I-558** `repose mcp list` shows each MCP server on a machine, where it came from and which agents have it — 2026-10-06; L13749
+- **I-555** repose keeps one MCP list per machine and renders it into each agent's own config — 2026-10-06; amended by I-558; amended by I-1846; L13385
+- **I-556** `run` and `attach` carry the laptop's Claude Code MCP servers, with credentials replaced by secret references — 2026-10-06; amended by I-1848; L13520
+- **I-557** `repose mcp forward` runs laptop-bound MCP servers through a guest shim that answers for an absent laptop — 2026-10-06; amended by I-1846; L13633
+- **I-558** `repose mcp list` shows each MCP server on a machine, where it came from and which agents have it — 2026-10-06; amended by I-1848; L13749
 - **I-497** Solo costs $20 a month with 100 GB of egress for its first three months, then $29 with 250 GB, on an account's first subscription — 2026-10-05; amended by I-604; amended by I-663; superseded by I-672; L13790
 - **I-498** The landing drops the headline's bar and the star, and links Feedback in the top bar — 2026-10-05; L13861
 - **I-520** pnpm 11's global bin dir is on PATH, and yarn is corepack's — 2026-10-05; L13872
@@ -754,7 +754,7 @@ pointer, not a summary.
 - **I-695** What the notify-revamp branch leaves for later (notify-revamp, 2026-10-12) — L21132
 - **I-710** `repose stop` returns once the stop is under way; `--wait` waits; a stop that fails notifies (stop-background, 2026-10-13). Amends I-570, I-614, I-634 — amended by I-730; amended by I-740; L21138
 - **I-711** New machines stay `large` by default on every plan, Solo included (stop-background, 2026-10-13) — L21154
-- **I-697** Account secrets: a named secret set once for every project, with the project's own winning (account-secrets, 2026-10-13) — L21162
+- **I-697** Account secrets: a named secret set once for every project, with the project's own winning (account-secrets, 2026-10-13) — amended by I-1834; amended by I-1860; L21162
 - **I-698** The dashboard shows account secrets on Settings and on each project's Secrets page (account-secrets, 2026-10-13) — L21238
 - **I-704** Free page reporting stays on: it is not what made the 55 s boot (boot-fast, 2026-10-13) — L21257
 - **I-705** RegisterPaths and SetupProject get 3 minutes, not 30 s (boot-fast, 2026-10-13) — amended by I-1408; L21294
@@ -887,7 +887,7 @@ pointer, not a summary.
 - **I-936** The furrow is a crease, not a taper: the mark's lobes come together — 2026-11-01; L27274
 - **I-938** The SVG favicon never parsed, so the tab has always shown the PNG — 2026-11-01; L27315
 - **I-940** Ctrl+V with text on the clipboard pastes the text, because in a machine's terminal nothing else can — 2026-11-01; L27333
-- **I-929** An agent asks for a named secret with `repose-ask --secret`, and the owner pastes the value into a dialog that stores it as that secret — 2026-10-31; L27396
+- **I-929** An agent asks for a named secret with `repose-ask --secret`, and the owner pastes the value into a dialog that stores it as that secret — 2026-10-31; partly amended by I-1852; L27396
 - **I-931** An agent attaches the page to open with `--link URL --label TEXT`, and every channel draws it as a button that names its host — 2026-11-01; L27415
 - **I-952** The edge lets peers reach Prometheus's remote-write receiver, so the api's series can be pushed instead of scraped — 2026-11-01; L27430
 - **I-954** Main's CI has been red since 2026-10-17 and nine releases shipped over it. The two faults standing tonight are fixed, and the lesson is that the conductor must read the run, not the merge — 2026-11-01; L27469
@@ -1058,7 +1058,7 @@ pointer, not a summary.
 - **I-1372** Snapshots of an owned host's machines stay on that host's own disk, and the docs say a dead disk loses them (mac-mini 19c, 2026-11-19) — amended by I-1636; L36390
 - **I-1364** The Own hardware plan: $10 a month for one host the user owns, and it sells none of repose's compute (19d, 2026-11-19) — partly amended by I-1582; partly amended by I-1594; amended by I-1704; L36426
 - **I-1368** The hub, the gateway and the api treat a host as hostile: a host reaches no other host, from a host only the api's gRPC, Loki's push and the hub's own echo and hook ingest, the gateway routes a project on an owned host to its owner alone, and every host report is bound to the host whose stream carried it (mac-mini 19b, 2026-11-19) — L36531
-- **I-1382** The one path a host is forwarded through the hub: the api's gRPC at the control plane's WireGuard address, 10.255.255.1:8443, from the host range alone (mac-mini 19b, 2026-11-19) — L36650
+- **I-1382** The one path a host is forwarded through the hub: the api's gRPC at the control plane's WireGuard address, 10.255.255.1:8443, from the host range alone (mac-mini 19b, 2026-11-19) — partly amended by I-1836; L36650
 - **I-1366** A host has an owning account: placement puts only that account's projects on it, and the seat count, the waitlist and the host gauges leave it out (19a mac-mini-ownership, 2026-11-19) — partly amended by I-1390; partly amended by I-1586; amended by I-1704; partly amended by I-1736; amended by I-1746; L36691
 - **I-1374** The flake has `aarch64-linux` outputs: the guest base, the runner, the host system and the installer, with the kernel pin and the console per architecture and the closure limit on both (mac-mini-aarch64, 2026-11-19) — partly amended by I-1470; L36800
 - **I-1376** The Mac mini appliance: one raw EFI image of the aarch64 host with provider `mac`, one disk whose third partition is `vg-guests`, the fleet's host reserve inside a VM given three quarters of the Mac, the join and the hub material from a file the launcher shares in, and a kernel that is a product constraint (mac-mini 19f, 2026-11-19) — amended by I-1564; amended by I-1626; amended by I-1684; L36912
@@ -1247,3 +1247,19 @@ pointer, not a summary.
 - **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40252
 - **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40260
 - **I-1812** The dashboard's origin and its www twin carry credentials; every other origin stays `*`, and the fake api mirrors it (sw-browser, ENG-310, 2026-11-30) — L40273
+- **I-1834** Connectors: an account-level provider connection, used by a project's machine under a grant; one name, "connector", and the CLI noun `repose connectors` (owner, 2026-11-30; ENG-287) — L40282
+- **I-1836** The connector proxy runs on the control plane as its own container with its own app registration, told apart from hosts by certificate common name; the edge holds no credential and only routes an owned host's mTLS on 8446 (owner, 2026-11-30) — L40288
+- **I-1838** Sealed tokens: a NaCl sealed box to the proxy's X25519 key, JSON inside, an HMAC on children under a seed-derived key, parent and child classes, a binding to account, project and guest, `exp` and `sid`, a revocation list, failing closed after 30 s without the api (owner ruling 3, 2026-11-30) — L40292
+- **I-1840** Proxy key management: one seed, HKDF to the box key and the MAC key, wrapped by `connector-wrap` in its own Key Vault, stored wrapped in Postgres, read through the api, rows chained by the proxy to a pinned root, rotation with a previous key (2026-11-30) — L40296
+- **I-1842** Where connector credentials live: still three homes, read, not excepted (2026-11-30) — L40300
+- **I-1844** The guest path: guestd on `127.0.0.1:9228`, the first guest-initiated vsock port (5300), hostd's attestation in `Repose-Source`, mTLS to the proxy; a guest start never waits on the proxy; owned Macs show `not on this host` (2026-11-30) — L40305
+- **I-1846** Each connector is its own MCP entry, the stdio shim `repose-mcp connector NAME`, answering the list methods from a cache, present with or without a grant, `from: repose`, rendered by `sync` into every agent's user file (owner ruling 4, 2026-11-30) — L40309
+- **I-1848** Collisions: the user's entry of the same name wins and `repose mcp ls` says so; two accounts at one provider take distinct names; a laptop server of the connector's upstream URL is adopted under its own name (owner ruling 6, 2026-11-30) — L40313
+- **I-1850** No OAuth reaches an agent: agents see only the shim; 404 on OAuth discovery paths in guestd and the proxy; no provider 401 or `WWW-Authenticate` passed through; the plain errors of proposal §8.3; the per-agent test at every agent bump (owner ruling 7, 2026-11-30) — L40315
+- **I-1852** Grants: `repose-ask --grant`, the `grant` question kind and exit 8; one tap for a repeat and a dashboard confirm for a first or wider grant; grants end at `repose stop`; standing grants per project and scope; account-wide by default with a project list (owner rulings 9, 2026-11-30, built as the recommended default) — L40319
+- **I-1854** repose is an OIDC issuer at `https://id.repose.run`: RS256 with a Key Vault key, signing in the api; `sub = repose:connector:<id>:scope:<scope>`, one role, credential or principal per scope; tokens of 1 h pushed every 30 min (2026-11-30, critic F1) — L40321
+- **I-1856** Minting: once per grant and before expiry only, each mint uniquely named (`repose-<grant id>-<n>`) and recorded by handle, stored and re-pushed, every handle revoked at the grant's end, swept daily; Grafana and Cloudflare mint on the proxy from a sealed parent; GitHub mints in the api with repose's App key (2026-11-30, critic F4) — L40325
+- **I-1858** Static tokens are relayed sealed (Coolify); self-hosted URLs follow the old proposal's §8.3; the proxy dials through `notify/egress.go`'s public-only dialer and follows no redirect (2026-11-30) — L40327
+- **I-1860** `UpdateConnectors` and `WriteConnectors` deliver the whole set; connector env carries stable values only and joins the file `BASH_ENV` loads, a named secret of the same name winning; one env default per kind; GitHub sets no `GH_TOKEN` and answers git through a helper scoped to its installation (2026-11-30, critic F14) — L40329
+- **I-1862** The seven connectors, the slices that build them, and the per-account gate `connectors_not_enabled` until slice D closes (owner ruling 8, 2026-11-30) — L40331
+- **I-1864** Connector logs and metrics carry ids only; relayed bytes count toward the project's egress; the privacy page says the proxy sees an agent's connector requests in memory and keeps none (2026-11-30) — L40335
