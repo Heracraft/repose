@@ -193,6 +193,12 @@ type ProjectConnector struct {
 	Scope     string     `json:"scope,omitempty"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 	Scopes    []string   `json:"scopes"`
+	// StatusReason says why a broken connector is broken: setup (a
+	// federated one not set up yet), auth_failed, check_failed. The
+	// dashboard words it by this and the method (customer review rv-web
+	// P2-3).
+	StatusReason string `json:"status_reason,omitempty"`
+	Method       string `json:"method"`
 }
 
 // ProjectConnectors is GET /v1/projects/{id}/connectors: every connector
@@ -229,7 +235,11 @@ func (s *Service) ProjectConnectors(ctx context.Context, userID, projectID uuid.
 			if r.Status == cn.StatusBroken {
 				st = cn.StateBroken
 			}
-			out = append(out, ProjectConnector{Name: r.Name, Kind: string(r.Kind), Title: def.Title, State: st, Grant: cn.GrantNone, Scopes: readyScopes(def, r.Inputs)})
+			pc := ProjectConnector{Name: r.Name, Kind: string(r.Kind), Title: def.Title, State: st, Grant: cn.GrantNone, Scopes: readyScopes(def, r.Inputs), Method: string(def.Method)}
+			if r.StatusReason != nil {
+				pc.StatusReason = *r.StatusReason
+			}
+			out = append(out, pc)
 		}
 		return out, nil
 	}
@@ -244,9 +254,12 @@ func (s *Service) ProjectConnectors(ctx context.Context, userID, projectID uuid.
 	for _, d := range ds {
 		pc := ProjectConnector{Name: d.Name, Kind: d.Kind, State: d.State, Grant: d.Grant, Scope: d.Scope}
 		if def := cn.Lookup(cn.Kind(d.Kind)); def != nil {
-			pc.Title = def.Title
+			pc.Title, pc.Method = def.Title, string(def.Method)
 			if r := byName[d.Name]; r != nil {
 				pc.Scopes = readyScopes(def, r.Inputs)
+				if r.StatusReason != nil {
+					pc.StatusReason = *r.StatusReason
+				}
 			}
 		}
 		if d.GrantExpiresUnix > 0 {

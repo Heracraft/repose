@@ -30,7 +30,7 @@ A connector belongs to the account. Every project can ask for a grant of it unle
 3. Under **Keys & Tokens**, **API Tokens**, make a token with the permissions agents should have.
 4. Paste the address and the token.
 
-Agents get Coolify's own MCP server, at `https://<your Coolify>/mcp`. The token's permissions are the grant's scope: for a read-only grant and a deploy grant, connect two tokens as two connectors, such as `coolify-read` and `coolify`. A token with write permission can deploy host bind mounts.
+Agents get Coolify's own MCP server, at `https://<your Coolify>/mcp`. Its one scope is `full`, everything the token allows: for a read-only grant and a deploy grant, connect two tokens as two connectors, such as `coolify-read` and `coolify`. A token with write permission can deploy host bind mounts.
 
 A Coolify without MCP on still works: the connector's page says "Turn on MCP in Coolify for tools", agents get no `coolify` MCP server, and a machine with a grant reaches Coolify's API at `$COOLIFY_URL/api/v1/...`, which adds the token on the way. The next check after you turn MCP on adds the server.
 
@@ -46,8 +46,9 @@ The scopes are `viewer` and `editor`.
 
 ### AWS
 
-1. Open the CloudFormation link on the connector's page in your AWS account. The stack makes an identity provider for `https://id.repose.run` and one IAM role per scope, each trusting only its own scope.
-2. Paste the role ARNs the stack prints.
+1. Connect AWS first, with no roles: the roles trust the connector's id, which it gets now. Until step 3 it shows **Not set up yet**.
+2. On the connector's page, download the CloudFormation template and create a stack from it in your AWS account. The stack makes an identity provider for `https://id.repose.run` and one IAM role per scope, each trusting only its own scope.
+3. Paste the role ARNs the stack prints under **Change details** (or `--input viewer_role_arn=...`). A new role is sometimes refused for a few seconds: the ARNs are kept, and **Check again** tries them.
 
 Nothing secret is stored. While a grant lives, the machine gets a token from repose's identity provider every 30 minutes, and AWS exchanges it for the scope's role, whose own maximum session sets how long its credentials last. A `viewer` token can't assume the `editor` role.
 
@@ -80,7 +81,7 @@ $ repose connectors grant grafana --scope viewer --for 8h
 todo-app may use grafana (viewer) until 18:00.
 ```
 
-A grant ends when its time ends, when you revoke it (`repose connectors revoke grafana`), at `repose stop`, and when the project is restored or removed or the connector is disconnected. A **standing grant**, set on the connector's dashboard page for one project and one scope, is given again at every start without asking, so an agent a trigger starts at 3 a.m. has it.
+A grant ends when its time ends, when you revoke it (`repose connectors revoke grafana`), at `repose stop`, and when the project is restored or removed or the connector is disconnected. A **standing grant**, set on the connector's dashboard page for one project and one scope, is given at every start and renewed before it ends while the machine runs, without asking, so an agent a trigger starts at 3 a.m. has it. Leaving the project off the connector's project list pauses its standing grant until you tick it back.
 
 A live grant lets any process on the machine use the connector, within its scope, until it ends, and never widen the scope. A Coolify or Grafana grant never puts the token on the machine. A GitHub or Cloudflare grant does: a token made for that grant, which ends with it (GitHub's within the hour), and which a process could copy until then.
 

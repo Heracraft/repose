@@ -41,7 +41,7 @@ export function closedLine(q: Question): ClosedLine {
 			tone: 'answered'
 		};
 	}
-	if (q.grant && q.state === 'cancelled' && via && via !== 'agent') {
+	if (q.grant && q.state === 'cancelled' && q.answer === 'denied') {
 		return { text: `Denied ${q.grant.connector}`, tone: 'closed' };
 	}
 	if (q.state === 'answered') {
@@ -128,12 +128,14 @@ export function layoutQuestions(questions: Question[]): ProjectQuestions[] {
 		}
 		g.pending++;
 		g.oldest = Math.min(g.oldest, time(q.created_at));
-		const first = lead.get(windowKey(q));
+		// A grant question is never folded, nor folds another: it asks for
+		// something else than the agent's other questions (rv-web P3-8).
+		const first = q.grant ? undefined : lead.get(windowKey(q));
 		if (first) {
 			first.folded.push(q);
 		} else {
 			const row = { question: q, folded: [] };
-			lead.set(windowKey(q), row);
+			if (!q.grant) lead.set(windowKey(q), row);
 			g.rows.push(row);
 		}
 	}

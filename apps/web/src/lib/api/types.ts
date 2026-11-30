@@ -834,6 +834,8 @@ export interface ConnectorStanding {
 	project_id: string;
 	scope: string;
 	max_duration_s: number;
+	/** The project is off the connector's list: not given until ticked back. */
+	paused?: boolean;
 }
 
 /** A connector of the account (GET /me/connectors). It carries no token. */
@@ -857,6 +859,12 @@ export interface Connector {
 	upstream_mcp?: string;
 	tools: string[];
 	live_grants: number;
+	/** The kind sets environment variables, so the env default means something. */
+	has_env?: boolean;
+	/** What to do next when it is not working, in a sentence. */
+	next?: string;
+	/** A GitHub connector's repositories; push false is read only. */
+	repositories?: { name: string; push: boolean }[];
 	created_at: string;
 	/** The provider's MCP server did not answer at the last check (a Coolify with MCP off): machines get no MCP entry for it. */
 	mcp_off?: boolean;
@@ -889,6 +897,8 @@ export interface ProjectConnector {
 	scope?: string;
 	expires_at?: string;
 	scopes: string[];
+	status_reason?: string;
+	method?: string;
 }
 
 /** A federated connector's setup at the provider (GET /me/connectors/:name/setup). */

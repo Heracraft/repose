@@ -62,6 +62,11 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 		remote_url: 'github.com/heracraft/connectors-app'
 	});
 	created.push(p.id);
+	const p2 = await createProject(apiURLFromEnv(), {
+		name: 'connectors-other',
+		remote_url: 'github.com/heracraft/connectors-other'
+	});
+	created.push(p2.id);
 
 	await page.goto('/settings/connectors');
 	await expect(page.getByRole('heading', { name: 'Connectors', exact: true })).toBeVisible();
@@ -104,6 +109,10 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(setup).toContainText('repose:connector:');
 	await expect(setup).toContainText('AssumeRoleWithWebIdentity');
 	await shots(page, 'aws-setup', setup);
+	await expect(page.getByTestId('template-download')).toHaveAttribute(
+		'download',
+		'repose-aws.yaml'
+	);
 	await admin('/connector', { name: 'aws', check_passes: true });
 	await page.getByRole('button', { name: 'Change details' }).click();
 	await page.getByLabel('viewer role arn').fill('arn:aws:iam::123456789012:role/repose-viewer');
@@ -148,6 +157,21 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await page.getByRole('button', { name: 'Add', exact: true }).click();
 	await expect(page.getByTestId('standing')).toContainText(p.name);
 	await shots(page, 'manage');
+	// Narrowing to no project is refused; leaving the project off asks
+	// first, naming the standing grant it pauses (customer review rv-web
+	// P2-1, P2-2).
+	await page.getByTestId('project-list').getByLabel(p.name).uncheck();
+	await page.getByRole('button', { name: 'Save projects' }).click();
+	await expect(page.getByText('Tick at least one project')).toBeVisible();
+	await page.getByTestId('project-list').getByLabel(p2.name).check();
+	await page.getByRole('button', { name: 'Save projects' }).click();
+	await expect(page.getByTestId('confirm-narrow')).toContainText(
+		`Standing grants pause for ${p.name}`
+	);
+	await shots(page, 'narrow-confirm', page.getByTestId('confirm-narrow'));
+	await page.getByRole('button', { name: 'Keep them' }).click();
+	await page.getByTestId('project-list').getByLabel(p2.name).uncheck();
+	await page.getByTestId('project-list').getByLabel(p.name).check();
 
 	// The project page: grant unasked, then revoke.
 	await page.goto(`/projects/${p.id}`);

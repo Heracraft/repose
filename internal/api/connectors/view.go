@@ -31,6 +31,16 @@ type View struct {
 	UpstreamMCP  string            `json:"upstream_mcp,omitempty"`
 	Tools        []string          `json:"tools"`
 	LiveGrants   int               `json:"live_grants"`
+	// Repositories are a GitHub connector's repositories, as its
+	// installation reaches them (customer review rv-web P3-7).
+	Repositories []RepoView `json:"repositories,omitempty"`
+	// HasEnv: the kind sets environment variables for command-line tools,
+	// so the env default means something (customer review rv-web P3-1).
+	HasEnv bool `json:"has_env"`
+	// Next is what the owner does next when the connector is not working
+	// yet, in a sentence; empty when it works (customer review rv-cli
+	// P2-3).
+	Next string `json:"next,omitempty"`
 	// MCPOff: the provider's MCP server did not answer at the last check
 	// (a Coolify with MCP off); machines get no MCP entry for it.
 	MCPOff    bool      `json:"mcp_off,omitempty"`
@@ -90,19 +100,31 @@ func (s *Service) view(ctx context.Context, r *row) (*View, error) {
 		v.Projects = append(v.Projects, p.String())
 	}
 	rows.Close()
-	rows, err = s.Pool.Query(ctx, "select project_id, scope, max_duration_s from connector_standing where connector_id = $1 order by project_id", r.ID)
+	rows, err = s.Pool.Query(ctx, `select st.project_id, st.scope, st.max_duration_s,
+		exists (select 1 from connector_projects cp where cp.connector_id = st.connector_id)
+		and not exists (select 1 from connector_projects cp where cp.connector_id = st.connector_id and cp.project_id = st.project_id)
+		from connector_standing st where st.connector_id = $1 order by st.project_id`, r.ID)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var st Standing
-		if err := rows.Scan(&st.ProjectID, &st.Scope, &st.MaxDurationS); err != nil {
+		if err := rows.Scan(&st.ProjectID, &st.Scope, &st.MaxDurationS, &st.Paused); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		v.Standing = append(v.Standing, st)
 	}
 	rows.Close()
+	if def != nil {
+		v.HasEnv = len(def.Env) > 0
+		v.Next = nextStep(def, r)
+	}
+	if r.Kind == cn.KindGitHub {
+		for _, rp := range s.githubRepos(ctx, r.ID) {
+			v.Repositories = append(v.Repositories, RepoView{Name: rp.Name, Push: rp.Push})
+		}
+	}
 	if err := s.Pool.QueryRow(ctx, "select count(*) from connector_grants where connector_id = $1 and ended_at is null", r.ID).Scan(&v.LiveGrants); err != nil {
 		return nil, err
 	}
@@ -178,4 +200,33 @@ type InputView struct {
 	Kind     string `json:"kind"`
 	Scope    string `json:"scope,omitempty"`
 	Default  string `json:"default,omitempty"`
+}
+
+// nextStep is the one thing to do for a connector that is not working, in
+// the owner's words, naming where; "" for one that works.
+func nextStep(def *cn.Definition, r *row) string {
+	if r.Status != cn.StatusBroken {
+		return ""
+	}
+	page := cn.SettingsURL + "/" + r.Name
+	reason := ""
+	if r.StatusReason != nil {
+		reason = *r.StatusReason
+	}
+	switch {
+	case reason == ReasonSetup:
+		return "Not set up yet. Make the setup in " + def.Title + " from " + page + ", add what it gives you there (or with --input), and check again."
+	case def.Method == cn.MethodFederate:
+		return def.Title + " refused its roles. Check them at " + page + ", then check again."
+	case def.HasParent:
+		return def.Title + " refused its token. Replace it at " + page + ", or check again."
+	}
+	return "It stopped working. Connect it again at " + cn.SettingsURL + "."
+}
+
+// RepoView is one repository a GitHub connector reaches; Push says the
+// installation may push to it.
+type RepoView struct {
+	Name string `json:"name"`
+	Push bool   `json:"push"`
 }

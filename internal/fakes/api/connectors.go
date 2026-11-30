@@ -40,6 +40,9 @@ type FakeConnector struct {
 	UpstreamMCP  string            `json:"upstream_mcp,omitempty"`
 	Tools        []string          `json:"tools"`
 	LiveGrants   int               `json:"live_grants"`
+	HasEnv       bool              `json:"has_env"`
+	Repositories []FakeRepo        `json:"repositories,omitempty"`
+	Next         string            `json:"next,omitempty"`
 	CreatedAt    time.Time         `json:"created_at"`
 	MCPOff       bool              `json:"mcp_off,omitempty"`
 	owner        string
@@ -50,6 +53,7 @@ type FakeStanding struct {
 	ProjectID    string `json:"project_id"`
 	Scope        string `json:"scope"`
 	MaxDurationS int    `json:"max_duration_s"`
+	Paused       bool   `json:"paused,omitempty"`
 }
 
 // FakeScope is one scope of a connector.
@@ -249,8 +253,23 @@ func (f *Fake) connectorView(c *FakeConnector) FakeConnector {
 	if v.Projects == nil {
 		v.Projects = []string{}
 	}
-	if v.Standing == nil {
-		v.Standing = []FakeStanding{}
+	v.Standing = []FakeStanding{}
+	for _, st := range c.Standing {
+		st.Paused = !f.allowedFor(c, st.ProjectID)
+		v.Standing = append(v.Standing, st)
+	}
+	if d := cn.Lookup(cn.Kind(c.Kind)); d != nil {
+		v.HasEnv = len(d.Env) > 0
+		if c.Status == cn.StatusBroken {
+			switch {
+			case c.StatusReason == "setup":
+				v.Next = "Not set up yet. Make the setup in " + d.Title + " from " + cn.SettingsURL + "/" + c.Name + ", add what it gives you there (or with --input), and check again."
+			case d.Method == cn.MethodFederate:
+				v.Next = d.Title + " refused its roles. Check them at " + cn.SettingsURL + "/" + c.Name + ", then check again."
+			case d.HasParent:
+				v.Next = d.Title + " refused its token. Replace it at " + cn.SettingsURL + "/" + c.Name + ", or check again."
+			}
+		}
 	}
 	if v.Tools == nil {
 		v.Tools = []string{}
@@ -284,7 +303,7 @@ func (f *Fake) checkName(u *userRec, kind cn.Kind, name string) *apiError {
 	}
 	for _, t := range taken {
 		if t == name {
-			sug := cn.SuggestName(kind, taken)
+			sug := cn.SuggestFrom(name, taken)
 			return errf("connector_exists", "You already have a connector named %s. Choose another, like %s.", name, sug).withDetail(map[string]any{"suggest": sug})
 		}
 	}
@@ -372,7 +391,7 @@ func (f *Fake) ownConnector(r *http.Request) (*userRec, *FakeConnector, *apiErro
 	}
 	c := f.connectorByName(u.ID, r.PathValue("name"))
 	if c == nil {
-		return nil, nil, notFound("connector")
+		return nil, nil, errf("not_found", "No connector by that name.")
 	}
 	return u, c, nil
 }
@@ -433,6 +452,11 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 			}
 		}
 		if d.Method == cn.MethodFederate && !f.cstate().checkOK[c.ID] {
+			// As the api: the new values are kept, not working yet.
+			c.Inputs, c.Scopes, c.UpstreamMCP = in, scopesFor(d, c.ID, in), d.UpstreamMCP(in)
+			if c.StatusReason != "setup" {
+				c.Status, c.StatusReason = cn.StatusBroken, "check_failed"
+			}
 			return errf("connector_check_failed", "%s", federatedRefusal(d.Kind)).withDetail(map[string]any{"scope": "viewer"})
 		}
 		c.Inputs, c.Scopes, c.UpstreamMCP = in, scopesFor(d, c.ID, in), d.UpstreamMCP(in)
@@ -457,6 +481,14 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 			}
 		}
 		c.EnvDefault = *body.EnvDefault
+		if !c.EnvDefault {
+			for _, o := range f.cstate().byUser[u.ID] {
+				if o != c && o.Kind == c.Kind {
+					o.EnvDefault = true
+					break
+				}
+			}
+		}
 	}
 	if body.Token != nil || body.Inputs != nil {
 		now := time.Now().UTC()
@@ -489,6 +521,7 @@ func (f *Fake) deleteConnector(w http.ResponseWriter, r *http.Request) *apiError
 		}
 		return errf("connector_tokens_live", "Its grants have ended, but %d %s it made at %s could not be revoked: %s. Replace its token and disconnect again, or disconnect anyway and delete those tokens in %s.", len(left), word, d.Title, strings.Join(left, ", "), d.Title).withDetail(map[string]any{"tokens": left})
 	}
+	f.closeGrantQuestions(c.ID, func(string) bool { return true })
 	list := f.cstate().byUser[u.ID]
 	for i, x := range list {
 		if x == c {
@@ -508,6 +541,14 @@ func (f *Fake) checkConnector(w http.ResponseWriter, r *http.Request) *apiError 
 	d := cn.Lookup(cn.Kind(c.Kind))
 	now := time.Now().UTC()
 	c.CheckedAt = &now
+	if d.Kind == cn.KindGCP {
+		// As the api: a provider another connector uses never checks.
+		for _, o := range f.cstate().byUser[c.owner] {
+			if o != c && o.Kind == string(cn.KindGCP) && o.Inputs["audience"] == c.Inputs["audience"] {
+				return errf("connector_check_failed", "Another connector uses that provider. Each Google Cloud connector needs a provider of its own in the pool.").withDetail(map[string]any{"reason": "provider_shared"})
+			}
+		}
+	}
 	if d.Method == cn.MethodFederate && !f.cstate().checkOK[c.ID] {
 		if c.StatusReason != "setup" {
 			c.Status, c.StatusReason = cn.StatusBroken, "check_failed"
@@ -545,13 +586,7 @@ func (f *Fake) putConnectorProjects(w http.ResponseWriter, r *http.Request) *api
 		for _, p := range body.Projects {
 			keep[p] = true
 		}
-		var st []FakeStanding
-		for _, s := range c.Standing {
-			if keep[s.ProjectID] {
-				st = append(st, s)
-			}
-		}
-		c.Standing = st
+		f.closeGrantQuestions(c.ID, func(projectID string) bool { return !keep[projectID] })
 		f.endGrants(func(g *FakeGrant) bool { return g.ConnectorID == c.ID && !keep[g.ProjectID] }, cn.EndRevoked)
 	}
 	writeJSON(w, http.StatusOK, f.connectorView(c))
@@ -691,7 +726,7 @@ func (f *Fake) createProjectGrant(w http.ResponseWriter, r *http.Request) *apiEr
 	}
 	c := f.connectorByName(u.ID, body.Connector)
 	if c == nil {
-		return notFound("connector")
+		return errf("not_found", "No connector by that name.")
 	}
 	d := cn.Lookup(cn.Kind(c.Kind))
 	if body.Scope == "" {
@@ -807,4 +842,22 @@ func (f *Fake) listProjectConnectors(w http.ResponseWriter, r *http.Request) *ap
 	}
 	writeJSON(w, http.StatusOK, out)
 	return nil
+}
+
+// closeGrantQuestions closes the open grant questions for connector id of
+// the projects match picks as no_connector, as the api does at a
+// disconnect or when a project is left off the connector's list.
+func (f *Fake) closeGrantQuestions(connectorID string, match func(projectID string) bool) {
+	now := f.now()
+	for _, q := range f.questions {
+		if q.Grant != nil && q.Grant.ConnectorID == connectorID && q.State == "pending" && match(q.ProjectID) {
+			q.State, q.AnsweredAt = "no_connector", &now
+		}
+	}
+}
+
+// FakeRepo is one repository of a GitHub connector.
+type FakeRepo struct {
+	Name string `json:"name"`
+	Push bool   `json:"push"`
 }

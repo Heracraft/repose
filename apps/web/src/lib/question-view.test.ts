@@ -209,3 +209,36 @@ describe('answeredRows', () => {
 		expect(r.when).toBe('10:30');
 	});
 });
+
+describe('grant questions (customer review rv-web P3-8, P3-9)', () => {
+	const grant = {
+		connector_id: 'c',
+		connector: 'aws',
+		kind: 'aws',
+		scope: 'viewer',
+		duration_s: 3600,
+		repeat: false,
+		recent_grants: 0
+	};
+	it('a Dismiss is a dismissal, a Deny is a denial', () => {
+		expect(
+			closedLine(q({ id: 'a', grant, state: 'cancelled', answered_via: 'dashboard' })).text
+		).toBe('Dismissed');
+		expect(
+			closedLine(
+				q({ id: 'b', grant, state: 'cancelled', answered_via: 'dashboard', answer: 'denied' })
+			).text
+		).toBe('Denied aws');
+		expect(closedLine(q({ id: 'c', state: 'cancelled', answered_via: 'token' })).text).toBe(
+			'Dismissed with an API token'
+		);
+	});
+	it("never folds a grant question under the agent's other question", () => {
+		const rows = layoutQuestions([
+			q({ id: 'a', created_at: ago(2) }),
+			q({ id: 'b', created_at: ago(1), grant })
+		])[0].rows;
+		expect(rows.map((r) => r.question.id)).toEqual(['b', 'a']);
+		expect(rows.every((r) => r.folded.length === 0)).toBe(true);
+	});
+});
