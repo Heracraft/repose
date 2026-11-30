@@ -273,7 +273,7 @@ func TestAWaitingSayThatMetADialogEnds(t *testing.T) {
 	if err := a.h.Pool.QueryRow(a.h.Ctx, "select coalesce(error, ''), coalesce(refusal, '') from says where id = $1", r.body["id"]).Scan(&code, &refusal); err != nil {
 		t.Fatal(err)
 	}
-	if code != "at_dialog" || refusal != why {
+	if code != "not_prompted" || refusal != why {
 		t.Fatalf("row error %q refusal %q", code, refusal)
 	}
 	var n int

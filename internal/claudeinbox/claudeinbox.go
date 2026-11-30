@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -59,6 +60,29 @@ type Message struct {
 	From string
 	// Text is the message.
 	Text string
+}
+
+// From is the sender address for one message, named after its id:
+// "uds:/run/repose/say-<id>.sock". Claude Code drops a message
+// "identical to the previous message from this sender", by sender and
+// text, not by msg_id, so a fixed sender would swallow an owner's second
+// "continue" and repose would call it delivered (cr-say second pass P1,
+// measured on 2.1.332). One sender per message keeps two messages two,
+// and a resend of the same id keeps its sender, so Claude Code still
+// drops the repeat. Nothing listens on the address: Claude Code shows it
+// in a held message's dialog, and it names repose. The id is cut to the
+// characters a path takes plainly, at most 64.
+func From(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		if b.Len() >= 64 {
+			break
+		}
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	return "uds:/run/repose/say-" + b.String() + ".sock"
 }
 
 // keyFile is the JSON of <pid>.<hash>.key; only the token is read.

@@ -223,7 +223,8 @@ type Fake struct {
 	sayAgentsSet bool
 	sayState     string
 	sayReplaced  bool
-	sayDialog    string // SetSayDialog: "trust", "mcp" or ""
+	sayDialog    string          // SetSayDialog: "trust", "mcp" or ""
+	sayNoInbox   map[string]bool // SetSayNoInbox: windowless agent ids with no inbox
 	// sayReply is the agent's answer SetSayReply makes up for a
 	// preview, and sayReplyAfter how long the agent takes to give it.
 	sayReply      string

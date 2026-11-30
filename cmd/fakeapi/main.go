@@ -101,7 +101,7 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 the watching state and its clipboard panel; "copy" is handed to the page as the
 //	                 machine's own cut-text. GET /desktop -> f.DesktopPastes, what Send sent (I-1216)
 //	POST /say        {"agents": ["claude","codex-2"], "state": delivered|waiting, "replaced": bool,
-//	                 "reply": "text", "reply_ms": 1500, "dialog": trust|mcp|question}
+//	                 "reply": "text", "reply_ms": 1500, "dialog": trust|mcp|question, "no_inbox": ["a3e8..."]}
 //	                 -> f.SetSayAgents, f.SetSayState, f.SetSayReply and f.SetSayDialog: which agents
 //	                 the machines run, what a `repose say` is answered with (I-1144), the turn-ended
 //	                 event a delivered message gets back after reply_ms (I-1604; empty reply: none),
@@ -578,6 +578,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			ReplyMS int    `json:"reply_ms"`
 			// Dialog is the dialog the agent's screen shows (I-1764).
 			Dialog string `json:"dialog"`
+			// NoInbox are windowless agent ids whose hooks gave no
+			// inbox socket (cr-say second pass P3-d).
+			NoInbox []string `json:"no_inbox"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -589,6 +592,7 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		f.SetSayState(body.State, body.Replaced)
 		f.SetSayReply(body.Reply, time.Duration(body.ReplyMS)*time.Millisecond)
 		f.SetSayDialog(body.Dialog)
+		f.SetSayNoInbox(body.NoInbox...)
 		w.WriteHeader(http.StatusNoContent)
 	})
 
