@@ -40,6 +40,15 @@ const InboxExitGone = 3
 // when busy.
 const DeliveredWithin = 2 * time.Minute
 
+// DeliveredSettle is how long a delivery's mark survives a turn end
+// (KindCompleted) that comes after it. Measured on Claude Code 2.1.330
+// and 2.1.332 (cr-relay P3-9): a message delivered mid-turn fires its own
+// UserPromptSubmit at the next tool round, before that turn's Stop, and
+// one delivered to an idle session fires it at once. So a Stop with the
+// mark still armed means the prompt is not coming, unless the Stop raced
+// the delivery, which these seconds allow for.
+const DeliveredSettle = 10 * time.Second
+
 // InboxRequest is what guestd hands `guestd claude-inbox` on stdin.
 type InboxRequest struct {
 	Socket string `json:"socket"`

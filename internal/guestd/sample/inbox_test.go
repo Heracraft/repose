@@ -177,3 +177,34 @@ func TestSayLeavesARemoteControlSessionToItsWindow(t *testing.T) {
 		t.Fatalf("by id: %v, %d posted", err, len(inboxCalls(run)))
 	}
 }
+
+// cr-relay P3-9: the delivery's own prompt hook fires before the turn's
+// Stop, idle or mid-turn (measured on 2.1.330 and 2.1.332). A Stop that
+// finds the mark still armed, past DeliveredSettle, clears it, so a
+// message the session held never eats the user's next real prompt; a Stop
+// that races the delivery keeps it.
+func TestATurnEndClearsAnUnusedDeliveryMark(t *testing.T) {
+	w, _, _, clk, _ := newWatcherFixture(t, desktop)
+	hook := func(kind string, at time.Time) {
+		w.RecordAgentHook(AgentHook{Agent: "claude", Kind: kind, Proc: desktopID, Inbox: desktopInbox}, at)
+	}
+	hook(KindSessionStart, clk.now())
+	if _, err := w.Say(context.Background(), SayRequest{ID: "s1", Text: "hello", FromOwner: true}); err != nil {
+		t.Fatal(err)
+	}
+	hook(KindCompleted, clk.now().Add(2*time.Second)) // races the delivery
+	hook(KindCompleted, clk.now().Add(DeliveredSettle+time.Second))
+	if w.TakeDelivered(desktopID, clk.now().Add(DeliveredSettle+2*time.Second)) {
+		t.Fatal("the user's next prompt after a turn end is taken as the delivery")
+	}
+
+	w2, _, _, clk2, _ := newWatcherFixture(t, desktop)
+	w2.RecordAgentHook(AgentHook{Agent: "claude", Kind: KindSessionStart, Proc: desktopID, Inbox: desktopInbox}, clk2.now())
+	if _, err := w2.Say(context.Background(), SayRequest{ID: "s1", Text: "hello", FromOwner: true}); err != nil {
+		t.Fatal(err)
+	}
+	w2.RecordAgentHook(AgentHook{Agent: "claude", Kind: KindCompleted, Proc: desktopID}, clk2.now().Add(2*time.Second))
+	if !w2.TakeDelivered(desktopID, clk2.now().Add(3*time.Second)) {
+		t.Fatal("a Stop that raced the delivery cleared its mark")
+	}
+}

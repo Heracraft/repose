@@ -246,6 +246,12 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 	if validInbox(h.Inbox) {
 		r.Inbox = h.Inbox
 	}
+	if h.Kind == KindCompleted && r.said > 0 && at.Sub(r.saidAt) > DeliveredSettle {
+		// A turn ended and the delivery's own prompt never came (a
+		// message the user's crossSessionInbound held or refused): the
+		// mark must not eat their next real prompt (cr-relay P3-9).
+		r.said = 0
+	}
 	r.Kind, r.At = h.Kind, at
 	if st := recordState(h.Kind); st != r.state {
 		r.state, r.stateSince = st, at
