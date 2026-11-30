@@ -203,6 +203,12 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 			}
 			break
 		}
+		if tlsRefusal(err) {
+			// Retrying cannot fix a certificate: say which listener it is
+			// (critic P1-1: pointed at the gateway's /internal on 8444, the
+			// api refuses the proxy's certificate on every try).
+			return fmt.Errorf("the api at %s and the proxy refused each other's certificate: CONNECTOR_PROXY_API_URL must be api-grpc's API_CONNECTOR_PROXY_LISTEN, and the proxy's client certificate must be named connector-proxy: %w", cfg.APIURL, err)
+		}
 		var apiErr *connproxy.APIError
 		if errors.Is(err, connproxy.ErrNoPin) || (!errors.As(err, &apiErr) && !isTransient(err)) {
 			return err
@@ -248,6 +254,20 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	defer cancel()
 	_ = hsrv.Shutdown(sctx)
 	return hs.Shutdown(sctx)
+}
+
+// tlsRefusal: a handshake that failed on a certificate, either side's.
+func tlsRefusal(err error) bool {
+	var alert tls.AlertError
+	var verify *tls.CertificateVerificationError
+	var unknown x509.UnknownAuthorityError
+	var host x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	if errors.As(err, &alert) || errors.As(err, &verify) || errors.As(err, &unknown) || errors.As(err, &host) || errors.As(err, &invalid) {
+		return true
+	}
+	m := err.Error()
+	return strings.Contains(m, "tls: ") && (strings.Contains(m, "certificate") || strings.Contains(m, "bad record"))
 }
 
 // isTransient: the api is not up yet, or its answer was lost.

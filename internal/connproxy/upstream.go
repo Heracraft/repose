@@ -21,13 +21,26 @@ import (
 // notify.PublicClient's, imported and not changed (I-444, I-1858), so the
 // proxy refuses every address that file refuses -- private ranges,
 // loopback, link-local (the metadata service), CGNAT (tailnets), Azure's
-// wireserver -- checked on the address actually dialled. A transport
-// follows no redirect by itself, so a 3xx goes back as it came. Its
-// client's timeout is zero: a relayed MCP stream may stay open for as
-// long as the agent's session, so only the dial (10 s) and the TLS
-// handshake (10 s) are bounded here, and the caller's context ends the
-// rest.
-func PublicTransport() http.RoundTripper { return notify.PublicClient(0).Transport }
+// wireserver -- checked on the address actually dialled. It is a clone of
+// that transport, with the same dialer, plus a bound on the wait for a
+// provider's response headers. A transport follows no redirect by
+// itself, so a 3xx goes back as it came. There is no overall timeout: a
+// relayed MCP stream may stay open for the agent's whole session once
+// its headers have come.
+func PublicTransport() http.RoundTripper {
+	t := notify.PublicClient(0).Transport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = ResponseHeaderTimeout
+	return t
+}
+
+// ResponseHeaderTimeout bounds the wait for a provider's response
+// headers after the request is sent (critic P3-7): an MCP server that
+// streams sends its event-stream headers at once, and a plain JSON answer
+// to a tool call (a Coolify deploy is queued, not awaited) comes in
+// seconds. Two minutes leaves a slow tool call room and stops a provider
+// that accepts and never answers from holding the request forever. The
+// dial (10 s) and the TLS handshake (10 s) are bounded by the dialer.
+const ResponseHeaderTimeout = 2 * time.Minute
 
 // manageTimeout bounds one management call's whole upstream work: a
 // connect check (a few GETs and the two MCP list calls), a mint, a revoke

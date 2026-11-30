@@ -54,6 +54,8 @@ repose-postgres").
   image's `HEALTHCHECK` (`api -healthcheck`) drives the rolling deploy (the
   image is distroless, so Coolify's curl-based check cannot run in it).
 - `api-grpc`: no domain; port mappings `8443:8443`, `8444:8444`,
+  `10.255.255.1:8448:8448` (the connector proxy's pulls,
+  `API_CONNECTOR_PROXY_LISTEN`, WireGuard address only),
   `10.255.255.1:9104:9103` (Configuration -> Network, "Ports Mappings"; a
   Dockerfile application publishes nothing until they are set); Coolify's
   health check **off** (same reason). The control NSG never opens
@@ -111,6 +113,14 @@ memory, never the api's.
   nothing.
 - **Coolify's health check off**; the image's `HEALTHCHECK` probes the
   loopback health listener, which answers once the key is unwrapped.
+- **The api side**: `api-grpc` sets `API_CONNECTOR_PROXY_LISTEN=:8448`
+  and maps `10.255.255.1:8448:8448`; the proxy's
+  `CONNECTOR_PROXY_API_URL` is `https://10.255.255.1:8448`. That listener
+  takes the proxy's certificate (CN `connector-proxy`) and nothing else;
+  the gateway's `/internal` on 8444 refuses it, and a proxy pointed there
+  stops at start naming the URL. Both `api` and `api-grpc` set
+  `CONNECTOR_PROXY_URL=https://10.200.3.4:8446` and the `OIDC_*`,
+  `CONNECTORS_GATE` and `AWS_STS_ENDPOINT` lines of their env files.
 - **Deploy order**: after `api-grpc`, whose `/internal/connector-proxy/*`
   routes the proxy reads its key rows and lists from. Until they answer,
   the proxy retries every 5 s and serves nothing.
@@ -120,10 +130,14 @@ memory, never the api's.
   `pin CONNECTOR_PROXY_ROOT_KEY=sha256:...`. Set that value and redeploy.
   A start with key rows and no pin refuses and prints the fingerprint to
   pin, so the api can never hand the proxy a key of its own.
-- **Rotation**: `POST /v1/rotate` from the api makes a chained key. Add
-  its fingerprint to `CONNECTOR_PROXY_ROOT_KEY` (comma-separated) before
-  the old row is retired: a retired row keeps no seed, so the link to the
-  new key can only be trusted through the pin (DECISIONS I-1840).
+- **Rotation**: `POST /v1/rotate` from the api makes a chained key; the
+  api reseals every parent and derives new children within 12 h. Then
+  append the new fingerprint to `CONNECTOR_PROXY_ROOT_KEY`
+  (comma-separated, oldest first) and redeploy, and only then retire the
+  old row. The newest pin is the anchor: from then on the old key opens
+  nothing, and hiding or retiring the new row cannot roll the proxy back
+  to the old one (DECISIONS I-1840). Until the new pin is set, a rollback
+  to the old key is possible, so set it as soon as the reseal is done.
 
 ## The api's metrics
 

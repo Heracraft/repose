@@ -42,6 +42,8 @@ type Server struct {
 	// from the verified TLS chain (production). A test of the routes
 	// alone may set it.
 	Caller func(r *http.Request) string
+
+	auth authTracker
 }
 
 // MaxBody caps a relayed request's body and a management request's JSON

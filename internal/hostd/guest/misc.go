@@ -357,6 +357,10 @@ func (m *Manager) updateConnectors(ctx context.Context, c *hostdv1.UpdateConnect
 
 // cacheConnectors records the set a create, start, restore or
 // UpdateConnectors carried; an empty set removes the guest's entry.
+// Unlike cacheSecrets after I-26, a start that carries no set drops what
+// hostd held: the set is the api's whole word on every start (an api
+// before connectors sends none and has none to send), and a stale set
+// would hand a guest sealed children for grants that a stop ended.
 func (m *Manager) cacheConnectors(guestID string, set []*hostdv1.ConnectorDelivery) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

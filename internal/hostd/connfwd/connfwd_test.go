@@ -2,6 +2,7 @@ package connfwd
 
 import (
 	"bufio"
+	"errors"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -309,4 +310,46 @@ func TestHopLatency(t *testing.T) {
 	}
 	slices.Sort(d)
 	t.Logf("guest socket -> hostd -> proxy stand-in, warm, n=%d: p50 %v p90 %v max %v", len(d), d[len(d)/2], d[len(d)*9/10], d[len(d)-1])
+}
+
+// TestConnectionsPerGuestCapped (critic P2-3): a guest that opens more
+// than MaxConns connections and leaves them half-written gets the ones
+// past the cap closed at once.
+func TestConnectionsPerGuestCapped(t *testing.T) {
+	f, err := New(Config{ProxyURL: "https://127.0.0.1:1", SocketGID: -1, Transport: okRT{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	dir := shortDir(t)
+	if err := f.Start(gidA, dir); err != nil {
+		t.Fatal(err)
+	}
+	var conns []net.Conn
+	defer func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}()
+	closed := 0
+	for i := 0; i < MaxConns+20; i++ {
+		c, err := net.Dial("unix", filepath.Join(dir, SocketName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+		_, _ = c.Write([]byte("GET /r/x/y HTTP/1.1\r\n")) // half a request, never finished
+	}
+	for _, c := range conns {
+		_ = c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		_, err := c.Read(make([]byte, 1))
+		var ne net.Error
+		if err != nil && !(errors.As(err, &ne) && ne.Timeout()) {
+			closed++ // EOF, or a reset: the half-written request was never read
+		}
+	}
+	t.Logf("%d half-written connections, %d closed at once (cap %d)", len(conns), closed, MaxConns)
+	if closed != 20 {
+		t.Fatalf("closed %d, want 20", closed)
+	}
 }

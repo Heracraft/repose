@@ -139,7 +139,7 @@ func TestBaseURLPath(t *testing.T) {
 	}
 	t.Logf("base %s/grafana/ + /api/search -> provider path %s", r.up.URL, got)
 	got = ""
-	if w := r.do("GET", "/r/"+conn1+"/api/%2e%2e/%2e%2e/admin", d.Child, nil); w.Code != 403 || got != "" {
+	if w := r.do("GET", "/r/"+conn1+"/api/%2e%2e/%2e%2e/admin", d.Child, nil); w.Code != 400 || got != "" {
 		t.Fatalf("dot segments: %d, provider saw %q", w.Code, got)
 	}
 	if _, err := r.ring.MakeChild(cpc.Binding{AccountID: acct, ProjectID: proj, GuestID: guest1, ConnectorID: conn1, GrantID: grant1}, 0,

@@ -307,3 +307,26 @@ func TestCallersByCertificate(t *testing.T) {
 		t.Logf("client cn=%-38q %-48s -> %d %s", tc.cn, tc.path, st, proto)
 	}
 }
+
+// TestMintedKindsNeverDeriveFromTheParent (critic P3-3, P3-4): a Grafana
+// parent (a token that makes tokens) never goes into a child through
+// /v1/derive; a revoke handle naming a service account that is not the
+// connector's is refused.
+func TestMintedKindsNeverDeriveFromTheParent(t *testing.T) {
+	g := newGrafana()
+	g.tokens["9"] = map[string]string{"5": "someone-elses"}
+	r := newRig(t, g)
+	parent, _ := connectors.SealParent(r.ring.Active().Pub[:], connectors.Parent{ConnectorID: conn1, AccountID: acct, Kind: connectors.KindGrafana,
+		Upstream: r.up.URL, Inject: connectors.InjectSpec{Header: "Authorization", Fmt: "Bearer %s", Token: g.parent}, Mint: map[string]string{"viewer": "7", "editor": "8"}})
+	bind := cpc.Binding{AccountID: acct, ProjectID: proj, GuestID: guest1, ConnectorID: conn1, GrantID: grant1}
+	if st, body := r.manage(cpc.PathDerive, cpc.DeriveRequest{Parent: parent, Binding: bind}); st != 400 || !strings.Contains(string(body), cpc.CodeUnsupported) {
+		t.Fatalf("derive from a Grafana parent: %d %s", st, body)
+	}
+	_, body := r.manage(cpc.PathRevoke, cpc.RevokeRequest{Parent: parent, Kind: "grafana", Handles: []string{"9:5"}})
+	var rr cpc.RevokeResponse
+	_ = json.Unmarshal(body, &rr)
+	if len(rr.Revoked) != 0 || len(rr.Failed) != 1 || g.tokens["9"]["5"] == "" {
+		t.Fatalf("revoke of another account's token: %s, grafana %v", body, g.tokens["9"])
+	}
+	t.Logf("derive from a Grafana parent refused; revoke 9:5 -> %s", strings.TrimSpace(string(body)))
+}
