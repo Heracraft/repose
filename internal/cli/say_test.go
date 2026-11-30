@@ -144,9 +144,9 @@ func TestSayToAClaudeWithNoTerminal(t *testing.T) {
 func TestSayRefusalKeepsTheWindowName(t *testing.T) {
 	for in, want := range map[string]string{
 		"claude-2 is asking you a question in its terminal": "claude-2 is asking you a question in its terminal",
-		"agy has not finished starting":                      "agy has not finished starting",
-		"t-nightly is asking whether you trust the folder":   "t-nightly is asking whether you trust the folder",
-		"no agent is running on this machine":                "No agent is running on this machine",
+		"agy has not finished starting":                     "agy has not finished starting",
+		"t-nightly is asking whether you trust the folder":  "t-nightly is asking whether you trust the folder",
+		"no agent is running on this machine":               "No agent is running on this machine",
 	} {
 		if got := sayRefusalLine(in); got != want {
 			t.Errorf("sayRefusalLine(%q) = %q, want %q", in, got, want)
