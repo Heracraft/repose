@@ -765,7 +765,7 @@
 						     the api composed it or this page did (review-dash-2 P2 2:
 						     the live api sends the command, and the line was gone). -->
 						<p class="hdlg-facts hdlg-first" data-testid="host-mac-cli">
-							The Mac needs the repose CLI and <code>repose login</code> first:
+							The Mac needs the repose CLI first:
 							<a class="hk-link" href={resolve('/docs/[slug]', { slug: 'cli' })}>Install</a>.
 						</p>
 					{/if}

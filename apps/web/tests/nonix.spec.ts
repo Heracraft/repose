@@ -5,7 +5,14 @@
 // nav lists machine.nix only for an account with a Nix project; the add
 // host dialog shows the x86 installer beside the Mac's step.
 import { test, expect, type Page, type Locator } from '@playwright/test';
-import { signIn, apiURLFromEnv, pruneProjects, ownedHost, cleanSlate, removeOwnedHosts } from './helpers';
+import {
+	signIn,
+	apiURLFromEnv,
+	pruneProjects,
+	ownedHost,
+	cleanSlate,
+	removeOwnedHosts
+} from './helpers';
 
 cleanSlate();
 
@@ -88,7 +95,11 @@ test("an erofs project lists an earlier menu's entries, read-only", async ({ pag
 		method: 'PUT',
 		headers: auth,
 		body: JSON.stringify({
-			menu: [{ id: 'postgresql', options: { version: '16' } }, { id: 'redis' }, { package: 'ffmpeg' }]
+			menu: [
+				{ id: 'postgresql', options: { version: '16' } },
+				{ id: 'redis' },
+				{ package: 'ffmpeg' }
+			]
 		})
 	});
 	expect(put.status).toBe(202);
@@ -169,7 +180,9 @@ test('settings lists machine.nix only for an account with a Nix project', async 
 
 // review-dash-2 P2 2: the live api sends the Mac step as an install
 // command, and the CLI-first line showed only when it did not.
-test('the Mac step says the CLI comes first when the api composes the command', async ({ page }) => {
+test('the Mac step says the CLI comes first when the api composes the command', async ({
+	page
+}) => {
 	await ownedHost({ limit: 1, set_install: true, install_line: 'repose host add --join %s' });
 	try {
 		await page.goto('/settings/hosts');
@@ -179,7 +192,7 @@ test('the Mac step says the CLI comes first when the api composes the command', 
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
 		await expect(dialog.getByTestId('host-install')).toContainText('repose host add --join ');
 		await expect(dialog.getByTestId('host-mac-cli')).toHaveText(
-			'The Mac needs the repose CLI and repose login first: Install.'
+			'The Mac needs the repose CLI first: Install.'
 		);
 	} finally {
 		await removeOwnedHosts(apiURLFromEnv());
@@ -198,7 +211,7 @@ test('adding a host shows the Mac step with its size and the x86 installer', asy
 		await expect(dialog.getByRole('heading', { name: 'On a Mac', exact: true })).toBeVisible();
 		// The step is a repose command, so the CLI comes first (review-dash P2 #3).
 		await expect(dialog.getByTestId('host-mac-cli')).toHaveText(
-			'The Mac needs the repose CLI and repose login first: Install.'
+			'The Mac needs the repose CLI first: Install.'
 		);
 		// Escape keeps the one view of the step (review-dash P3 #6).
 		await page.keyboard.press('Escape');
@@ -371,4 +384,3 @@ test('a waiting base shows on the Overview and the project list', async ({ page 
 	const row = page.getByRole('row').filter({ hasText: p.slug });
 	await expect(row).toContainText('new base at next restart');
 });
-

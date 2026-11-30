@@ -171,7 +171,9 @@ func TestHostAddListRm(t *testing.T) {
 	// A plan that sells no host at all is 0; a figure below 0 puts the
 	// fake's default plan back, which sells any number (I-1390's knob).
 	fake.SetHostLimit(0)
-	if err := HostAddCmd(ctx, e, "spare"); err == nil || !strings.Contains(err.Error(), "Hardware of your own needs a plan") {
+	// The api's own sentence, the one the dashboard shows (cr-customer
+	// P3-2), with the billing page's address off a terminal.
+	if err := HostAddCmd(ctx, e, "spare"); err == nil || !strings.HasPrefix(err.Error(), "A host of your own needs a plan. Own hardware is $10 a month") || !strings.HasSuffix(err.Error(), "/billing.") {
 		t.Fatalf("no plan: %v", err)
 	}
 	fake.SetHostLimit(2)

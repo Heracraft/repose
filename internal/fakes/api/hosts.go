@@ -938,7 +938,31 @@ func (f *Fake) ownHostWhy(h *ownedHostRec, class string, short bool) string {
 	if short {
 		return "is full"
 	}
+	if f.guestsOn(h) == 0 {
+		// The api's ownMemoryNoMachinesWhy: no machine to stop there.
+		free, need := f.room(h, class)
+		if h.oldHostd {
+			return "has " + gbText(free) + " free and " + aClass(class) + " machine needs " + gbText(need) + ". Choose a smaller size, or free memory on it"
+		}
+		return "has " + gbText(free) + " free and a machine needs " + gbText(need) + ". Free memory on it"
+	}
 	return "is full. Stop a machine there"
+}
+
+// guestsOn is the api's host_reservations.guests for h: the machines on
+// it in a state that holds a place there.
+func (f *Fake) guestsOn(h *ownedHostRec) int {
+	n := 0
+	for _, p := range f.projects {
+		if p.destroyed || p.HostID != h.ID {
+			continue
+		}
+		switch p.State {
+		case "creating", "building", "starting", "running", "stopping", "restoring":
+			n++
+		}
+	}
+	return n
 }
 
 // ownedStartFreeBytes is scheduler.OwnedStartFreeBytes, the free memory

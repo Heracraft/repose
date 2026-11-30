@@ -319,6 +319,23 @@ test('a long message shows two lines and Show all opens the rest', async ({ page
 	const lineHeight = await text.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight));
 	const folded = await text.evaluate((el) => el.getBoundingClientRect().height);
 	expect(folded).toBeLessThanOrEqual(lineHeight * 2 + 1);
+	// No ellipsis after the second line's full stop (cr-customer P3-8):
+	// the clamp cuts whole lines and draws nothing of its own.
+	expect(await text.evaluate((el) => getComputedStyle(el).webkitLineClamp)).toBe('none');
+	const dir = process.env.REPOSE_SHOTS_DIR;
+	if (dir) {
+		await longItem.scrollIntoViewIfNeeded();
+		for (const width of [1440, 390]) {
+			for (const scheme of ['light', 'dark'] as const) {
+				await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+				await page.emulateMedia({ colorScheme: scheme });
+				await longItem.scrollIntoViewIfNeeded();
+				await page.screenshot({ path: `${dir}/messages-clamp-${width}-${scheme}.png` });
+			}
+		}
+		await page.setViewportSize({ width: 1280, height: 720 });
+		await page.emulateMedia({ colorScheme: null });
+	}
 	const more = longItem.getByRole('button', { name: 'Show all' });
 	await expect(more).toHaveAttribute('aria-expanded', 'false');
 	await more.click();

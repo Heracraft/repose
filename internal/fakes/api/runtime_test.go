@@ -70,6 +70,33 @@ func TestNoRuntimeHostFake(t *testing.T) {
 	want(t, call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "nixy", "class": "large"}), http.StatusCreated)
 }
 
+// no_runtime_host's hosted_allowed is the plan's, as ops/place.go sends
+// t.Fleet: false on the Own hardware plan chosen with SetPlan, which has
+// no host limit to go by (cr-customer P2-2), true on a cloud plan.
+func TestNoRuntimeHostHostedAllowedFollowsThePlan(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	f.SetNoRuntimeHost("nix")
+	f.SetBilling("active")
+	for _, tc := range []struct {
+		plan string
+		want bool
+	}{{"own", false}, {"solo", true}} {
+		f.SetPlan(tc.plan)
+		r := call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "nixy", "class": "large"})
+		wantErr(t, r, http.StatusServiceUnavailable, "capacity")
+		var body struct {
+			Error struct {
+				Detail map[string]any `json:"detail"`
+			} `json:"error"`
+		}
+		r.json(t, &body)
+		if body.Error.Detail["reason"] != "no_runtime_host" || body.Error.Detail["hosted_allowed"] != tc.want {
+			t.Fatalf("%s plan: detail %+v, want hosted_allowed %v", tc.plan, body.Error.Detail, tc.want)
+		}
+	}
+}
+
 // An erofs menu PUT validates apt names and logs ApplyMenu's lines.
 func TestErofsMenuFake(t *testing.T) {
 	f := New(Options{})

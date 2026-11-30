@@ -735,6 +735,7 @@
 			named={page.url.searchParams.get('name') ?? undefined}
 			room={planRoom(billingStore.mode, billingStore.info, projects)}
 			machines={projects ?? []}
+			hostedAllowed={me?.billing.plan !== 'own'}
 			onstop={(id) => {
 				const p = (projects ?? []).find((x) => x.id === id);
 				if (p) pressed(p, 'stop');
@@ -824,7 +825,9 @@
 							{/if}
 						</span>
 					</div>
-				{:else if banner === 'own-no-host'}
+				{:else if banner === 'own-no-host' && !formOpen}
+					<!-- While New project is open it says this, with the same
+					     way in, above. -->
 					<div class="hk-empty-row" data-testid="own-no-host">
 						<span>Own hardware runs your machines on a host of your own.</span>
 						<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"

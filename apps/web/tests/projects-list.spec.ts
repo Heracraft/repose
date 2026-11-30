@@ -730,6 +730,16 @@ test('the empty list of an Own hardware account with no host offers host add', a
 	);
 	await page.route(/\/v1\/projects\/destroyed/, (route) => route.fulfill({ json: [] }));
 	await page.goto('/projects');
+	// New project opens on an empty list and says it first, with the same
+	// one way in, and the row below gives way to it (cr-customer P3-3).
+	const note = page.getByTestId('nm-no-host');
+	await expect(note).toHaveText(/You have no host of your own yet\.\s*Add a Linux box or Mac mini/);
+	await expect(note.getByRole('link', { name: 'Add a Linux box or Mac mini' })).toHaveAttribute(
+		'href',
+		'/settings/hosts'
+	);
+	await expect(page.getByTestId('own-no-host')).toHaveCount(0);
+	await page.getByTestId('new-machine-form').getByRole('button', { name: 'Cancel' }).click();
 	const row = page.getByTestId('own-no-host');
 	await expect(row).toContainText('Own hardware runs your machines on a host of your own.');
 	await expect(row.getByRole('link', { name: 'Add a Linux box or Mac mini' })).toHaveAttribute(

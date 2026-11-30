@@ -35,6 +35,7 @@
 	import { defaultClass, fits, freeGB, type PlanRoom } from '$lib/planRoom';
 	import type { OwnedHost, Placement, Project } from '$lib/api/types';
 	import { capacityRefusalText } from '$lib/components/project/host';
+	import { FEEDBACK_URL } from '$lib/links';
 
 	let {
 		taken = [],
@@ -42,6 +43,7 @@
 		named,
 		room,
 		machines = [],
+		hostedAllowed = true,
 		onstop,
 		onsaved,
 		oncancel
@@ -56,6 +58,10 @@
 		/** The account's machines, so a full host of its own names the ones
 		 * running there, with a Stop each (I-1654). */
 		machines?: Pick<Project, 'id' | 'name' | 'state' | 'host_id' | 'agent_default'>[];
+		/** Whether the plan runs machines on repose's servers (the api's
+		 * hosted_allowed): false on the Own hardware plan, where they are
+		 * never offered, as the CLI offers them only when the api says so. */
+		hostedAllowed?: boolean;
 		/** Stops a machine that holds the plan's memory, as its row's Stop does. */
 		onstop?: (id: string) => void;
 		onsaved: (p: Project) => void;
@@ -96,12 +102,17 @@
 	/** 0 keeps the machine; anything else makes it temporary. */
 	let life = $state(0);
 	let hosts = $state<OwnedHost[]>([]);
+	/** /hosts has answered, so an empty list means no host. */
+	let hostsRead = $state(false);
 	/** `own` is the api's default; `hosted` is repose's servers; a host's id names that host (I-1584). */
 	let runsOn = $state<string>('own');
 	let options = $state(false);
 	let saving = $state(false);
 	let error = $state<string | undefined>(undefined);
 	let billingRefusal = $state(false);
+	/** The refusal leaves nothing to do but tell us (no_runtime_host
+	 * with no other place to try): the feedback board, as the CLI says. */
+	let feedbackRefusal = $state(false);
 	/** The account's own host refused the create, or the create waits
 	 * for it to install, and the plan runs machines on repose's servers:
 	 * the form offers them instead (I-1740). */
@@ -136,7 +147,10 @@
 	$effect(() => {
 		void runningKey;
 		listHosts({ passive: true })
-			.then((all) => (hosts = all.filter((h) => h.state !== 'retired' && h.state !== 'lost')))
+			.then((all) => {
+				hosts = all.filter((h) => h.state !== 'retired' && h.state !== 'lost');
+				hostsRead = true;
+			})
 			.catch(() => (hosts = []));
 	});
 
@@ -155,7 +169,11 @@
 	/** It goes to a host of the account's own, where a machine has no
 	 * size and shares the host's memory (I-1630, I-1632): no Size field,
 	 * no size in the summary, and the plan's memory does not apply. */
-	let onOwnHost = $derived(hosts.length > 0 && runsOn !== 'hosted');
+	let onOwnHost = $derived(!hostedAllowed || (hosts.length > 0 && runsOn !== 'hosted'));
+	/** A plan with no place but a host of its own, and no host yet: the
+	 * form says so before Create, with the one way to add one, and asks
+	 * no size (cr-customer P3-3). */
+	let noHost = $derived(!hostedAllowed && hostsRead && hosts.length === 0);
 	/** The plan would refuse this size now (I-1612). */
 	let tooBig = $derived(!!room && !onOwnHost && !fits(room, cls));
 
@@ -196,6 +214,24 @@
 	let hostRunning = $derived(
 		target ? machines.filter((m) => m.host_id === target.id && m.state === 'running') : []
 	);
+	/** The host-full note in full: with machines running there, stop one
+	 * (or, where the plan runs machines on repose's servers, make this one
+	 * there); with none, stopping frees nothing, so what it has free, what
+	 * a machine needs, and to free memory on it (cr-customer P3-4). */
+	let hostFullNote = $derived.by(() => {
+		const h = target;
+		if (!h || !hostFull) return '';
+		if (hostRunning.length === 0) {
+			const mac = h.room_bytes !== undefined && h.room_bytes < 2 * 1024 * 1024 * 1024;
+			const have = mac ? h.room_bytes : h.free_mem_bytes;
+			const need = mac ? 2 * 1024 * 1024 * 1024 : START_FREE;
+			if (have !== undefined)
+				return `${h.name} has ${bytes(have)} free and a machine needs ${bytes(need)}. Free memory on it.`;
+		}
+		return hostedAllowed
+			? `${hostFull} Stop a machine there, or make this one on repose's servers.`
+			: `${hostFull} Stop a machine there.`;
+	});
 
 	/** Where it runs, in the summary's words; '' for an account with no host. */
 	let whereWords = $derived.by(() => {
@@ -262,7 +298,7 @@
 	async function create(conflictRetries = 0) {
 		// The host would refuse it (I-1654): Create waits until there is
 		// room, or until Runs on is repose's servers (pass2-dash N2).
-		if (saving || hostFull) return;
+		if (saving || hostFull || noHost) return;
 		const n = name.trim();
 		if (n === '') {
 			error = 'Name is required.';
@@ -270,6 +306,7 @@
 		}
 		error = undefined;
 		billingRefusal = false;
+		feedbackRefusal = false;
 		offerHosted = false;
 		saving = true;
 		try {
@@ -316,7 +353,21 @@
 				// (I-1742): it sends "your Mac mac-mini has not answered
 				// for 14m", lower case and with no full stop.
 				error = sentence(billingRefusal ? withoutBillingURL(text) : text);
-				if (err.detail?.reason === 'no_own_host') {
+				if (err.code === 'capacity' && err.detail?.reason === 'no_runtime_host') {
+					// Repose's servers are offered only when a host of the
+					// account's own is what refused and the plan runs machines
+					// there; otherwise the one thing left is to tell us.
+					offerHosted =
+						err.detail?.hosted_allowed === true && hosts.length > 0 && runsOn !== 'hosted';
+					feedbackRefusal = !offerHosted;
+				}
+				if (err.detail?.reason === 'no_own_host' && hosts.length === 0) {
+					// No host yet: the note above says so with the way to add
+					// one, so the api's sentence, which names a command, is
+					// not shown as well.
+					hostsRead = true;
+					error = undefined;
+				} else if (err.detail?.reason === 'no_own_host') {
 					// Its own host refused it (I-1740): repose's servers
 					// instead, where the plan runs machines there and Runs on
 					// did not name the host; else the host's one action.
@@ -382,7 +433,7 @@
 				<button
 					type="submit"
 					class={tooBig ? 'hk-btn-secondary' : 'hk-btn'}
-					aria-disabled={saving || hostFull ? 'true' : undefined}
+					aria-disabled={saving || hostFull || noHost ? 'true' : undefined}
 					>{saving ? 'Creating…' : 'Create'}</button
 				>
 				<button type="button" class="hk-btn-ghost" onclick={oncancel}>Cancel</button>
@@ -435,22 +486,36 @@
 			<!-- The host would refuse it (I-1654): said before Create, with
 			     both ways out beside it. -->
 			<div class="nmroom" data-testid="nm-host-full">
-				<p>{hostFull} Stop a machine there, or make this one on repose's servers.</p>
-				<div class="nmstops">
-					{#if onstop}
-						{#each hostRunning as m (m.id)}
-							<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={() => onstop(m.id)}
-								>Stop {m.name}</button
+				<p>{hostFullNote}</p>
+				{#if (onstop && hostRunning.length > 0) || hostedAllowed}
+					<div class="nmstops">
+						{#if onstop}
+							{#each hostRunning as m (m.id)}
+								<button
+									type="button"
+									class="hk-btn-secondary hk-btn-sm"
+									onclick={() => onstop(m.id)}>Stop {m.name}</button
+								>
+							{/each}
+						{/if}
+						{#if hostedAllowed}
+							<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={useHosted}
+								>Make it on repose's servers</button
 							>
-						{/each}
-					{/if}
-					<button
-						type="button"
-						class="hk-btn-secondary hk-btn-sm"
-						onclick={() => {
-							runsOn = 'hosted';
-							options = true;
-						}}>Use repose's servers</button
+						{/if}
+					</div>
+				{/if}
+			</div>
+		{/if}
+
+		{#if noHost}
+			<!-- Nothing can be made until a host joins: said before Create,
+			     with the dashboard's one way to add one. -->
+			<div class="nmroom" data-testid="nm-no-host">
+				<p>You have no host of your own yet.</p>
+				<div class="nmstops">
+					<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"
+						>Add a Linux box or Mac mini</a
 					>
 				</div>
 			</div>
@@ -460,6 +525,10 @@
 			<p id="nm-error" class="hk-field-error" data-testid="new-machine-error">
 				{error}
 				{#if billingRefusal}<a href={resolve('/billing')}>See your plan</a>{/if}
+				{#if feedbackRefusal}
+					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- the feedback board is off-site -->
+					<a href={FEEDBACK_URL}>Tell us on the feedback board</a>
+				{/if}
 			</p>
 			{#if offerHosted}
 				<div class="nmstops" data-testid="nm-offer-hosted">
@@ -525,7 +594,7 @@
 						{/each}
 					</select>
 				</div>
-				{#if hosts.length > 0}
+				{#if hosts.length > 1 || (hosts.length === 1 && hostedAllowed)}
 					<div class="nmfield">
 						<label for="nm-host" class="hk-field-label">Runs on</label>
 						<select id="nm-host" class="hk-select" bind:value={runsOn}>
@@ -537,7 +606,7 @@
 									<option value={h.id}>{hostLabel(h)}</option>
 								{/each}
 							{/if}
-							<option value="hosted">repose's servers</option>
+							{#if hostedAllowed}<option value="hosted">repose's servers</option>{/if}
 						</select>
 					</div>
 				{/if}
