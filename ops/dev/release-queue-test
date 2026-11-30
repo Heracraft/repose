@@ -1267,8 +1267,8 @@ t_pr_record_title_rule() {
 # PR 275 (2026-11-30) went up with its own Why, In depth and For agents
 # and then a second, empty copy of each: render appended the whole
 # template to a body that lacked only the Record, and check read the
-# first copy and passed. render now adds only the missing parts, and
-# check refuses a part that appears twice.
+# first copy and passed. Upstream fixed it on 2026-11-27 (agent-release-
+# queue e0f450d) and this copy missed it; this test keeps the two equal.
 t_pr_record_render_adds_only_missing_parts() {
   local rec=$repo/ops/dev/pr-record o rc=0
   printf 'What changes.\n\n**Why.** Because.\n\n<details>\n<summary>In depth</summary>\n\nMore.\n\n</details>\n\n<details>\n<summary>For agents</summary>\n\nFiles.\n\n</details>\n' > "$root/nr.md"
@@ -1280,7 +1280,7 @@ t_pr_record_render_adds_only_missing_parts() {
   cat "$root/nr2.md" "$root/nr2.md" > "$root/dup.md"
   o=$("$rec" check "$root/dup.md" 2>&1) || rc=$?
   assert_eq "check refuses a doubled body" "$rc" "1" || return 1
-  assert_has "and names the part" "$o" "the In depth part appears 2 times" || return 1
+  assert_has "and names the part" "$o" "more than one <details><summary>In depth</summary> part" || return 1
   printf 'One line.\n' | "$rec" render --branch b --commit abc > "$root/bare.md"
   assert_eq "a bare body still gets every part" "$(grep -c '<summary>' "$root/bare.md")" "3" || return 1
 }
