@@ -85,7 +85,7 @@ func (s *Service) rederive(ctx context.Context, g *grant) {
 	}
 	res, err := s.Proxy.Derive(ctx, req)
 	if err != nil {
-		s.log().Warn("connector child not derived again", "event", "connector_rederive", "grant_id", g.ID.String(), "error", err.Error())
+		s.log().Warn("connector child not derived again", "event", "connector_rederive", "grant_id", g.ID.String(), "err", err.Error())
 		return
 	}
 	s.storeChild(ctx, g, res.Child, res.SID, res.Exp)
@@ -123,7 +123,7 @@ func (s *Service) Sweep(ctx context.Context) error {
 		s.revokeHandles(ctx, x.id, x.kind, x.parent, "connector_id = $1 and grant_id in (select id from connector_grants where ended_at is not null)", x.id)
 		res, err := s.Proxy.Sweep(ctx, cpc.SweepRequest{Parent: x.parent, Kind: string(x.kind), Prefix: cn.MintPrefix})
 		if err != nil {
-			s.log().Warn("connector sweep failed", "event", "connector_sweep", "connector_id", x.id.String(), "error", err.Error())
+			s.log().Warn("connector sweep failed", "event", "connector_sweep", "connector_id", x.id.String(), "err", err.Error())
 			continue
 		}
 		var orphans []string
@@ -140,7 +140,7 @@ func (s *Service) Sweep(ctx context.Context) error {
 		if len(orphans) > 0 {
 			rr, err := s.Proxy.Revoke(ctx, cpc.RevokeRequest{Parent: x.parent, Kind: string(x.kind), Handles: orphans})
 			if err != nil {
-				s.log().Warn("connector orphans not revoked", "event", "connector_sweep", "connector_id", x.id.String(), "count", len(orphans), "error", err.Error())
+				s.log().Warn("connector orphans not revoked", "event", "connector_sweep", "connector_id", x.id.String(), "count", len(orphans), "err", err.Error())
 				continue
 			}
 			for _, h := range rr.Revoked {

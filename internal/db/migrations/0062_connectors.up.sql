@@ -128,7 +128,21 @@ create table connector_seals (
 );
 create index connector_seals_revoked on connector_seals(expires_at) where revoked_at is not null;
 
--- A grant question (I-1852): `repose-ask --grant CONNECTOR`.
+-- Relayed bytes per project per minute, from the proxy (I-1864): bytes_out
+-- is what the proxy sent the provider, bytes_in what it answered.
+create table connector_egress (
+  project_id uuid not null references projects(id) on delete cascade,
+  minute     timestamptz not null,
+  bytes_in   bigint not null default 0,
+  bytes_out  bigint not null default 0,
+  primary key (project_id, minute)
+);
+
+-- A grant question (I-1852): `repose-ask --grant CONNECTOR`. A question for a
+-- connector that does not exist or that the project may not use closes at
+-- once as no_connector, which repose-ask exits 8 on.
 alter table questions add column if not exists grant_connector_id uuid;
+alter table questions drop constraint if exists questions_state;
+alter table questions add constraint questions_state check (state in ('pending','answered','cancelled','expired','no_channel','no_connector'));
 alter table questions add column if not exists grant_scope text;
 alter table questions add column if not exists grant_duration_s integer;

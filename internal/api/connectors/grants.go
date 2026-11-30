@@ -148,19 +148,19 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 	}
 	def := cn.Lookup(r.Kind)
 	if def == nil {
-		return nil, refuse(http.StatusBadRequest, "invalid_argument", "Repose cannot grant this connector yet.")
+		return nil, refuse(http.StatusBadRequest, "invalid", "Repose cannot grant this connector yet.")
 	}
 	if in.Scope == "" {
 		in.Scope = firstReadyScope(def, r.Inputs)
 	}
 	if !def.ScopeUsable(in.Scope, r.Inputs) {
-		return nil, refuse(http.StatusBadRequest, "invalid_argument", "The "+r.Name+" connector has no "+in.Scope+" scope set up.")
+		return nil, refuse(http.StatusBadRequest, "invalid", "The "+r.Name+" connector has no "+in.Scope+" scope set up.")
 	}
 	if in.DurationS == 0 {
 		in.DurationS = cn.DefaultGrantSeconds
 	}
 	if in.DurationS < 60 || in.DurationS > cn.MaxGrantSeconds {
-		return nil, refuse(http.StatusBadRequest, "invalid_argument", "A grant lasts between a minute and 24 hours.")
+		return nil, refuse(http.StatusBadRequest, "invalid", "A grant lasts between a minute and 24 hours.")
 	}
 	if r.Status == cn.StatusBroken {
 		return nil, refuse(http.StatusConflict, "connector_broken", "The "+r.Name+" connector's token stopped working. Replace it first.")
@@ -244,7 +244,7 @@ func (s *Service) childExp(g *grant) int64 {
 func (s *Service) setPending(ctx context.Context, g *grant, reason string) {
 	next := s.now().Add(30 * time.Second)
 	if _, err := s.Pool.Exec(ctx, "update connector_grants set pending_reason = $2, next_try_at = $3 where id = $1", g.ID, reason, next); err != nil {
-		s.log().Warn("connector grant not updated", "event", "connector_grant_pending", "grant_id", g.ID.String(), "error", err.Error())
+		s.log().Warn("connector grant not updated", "event", "connector_grant_pending", "grant_id", g.ID.String(), "err", err.Error())
 	}
 	reasonCopy := reason
 	g.Pending = &reasonCopy
@@ -268,7 +268,7 @@ func (s *Service) makeCredential(ctx context.Context, g *grant) {
 			return
 		}
 		if _, err := s.Pool.Exec(ctx, "update connector_grants set pending_reason = null, next_try_at = null where id = $1", g.ID); err != nil {
-			s.log().Warn("connector grant not updated", "event", "connector_grant_ready", "grant_id", g.ID.String(), "error", err.Error())
+			s.log().Warn("connector grant not updated", "event", "connector_grant_ready", "grant_id", g.ID.String(), "err", err.Error())
 		}
 		g.Pending = nil
 	case cn.MethodRelay:
@@ -328,7 +328,7 @@ func (s *Service) makeCredential(ctx context.Context, g *grant) {
 			return err
 		})
 		if err != nil {
-			s.log().Error("connector mint not recorded", "event", "connector_mint", "grant_id", g.ID.String(), "error", err.Error())
+			s.log().Error("connector mint not recorded", "event", "connector_mint", "grant_id", g.ID.String(), "err", err.Error())
 			s.setPending(ctx, g, "store")
 			return
 		}
@@ -348,7 +348,7 @@ func (s *Service) credFailed(ctx context.Context, g *grant, err error) {
 		_ = s.markBroken(ctx, g.ConnectorID, "auth_failed")
 	default:
 		s.setPending(ctx, g, "proxy_error")
-		s.log().Warn("connector credential not made", "event", "connector_grant_pending", "grant_id", g.ID.String(), "error", err.Error())
+		s.log().Warn("connector credential not made", "event", "connector_grant_pending", "grant_id", g.ID.String(), "err", err.Error())
 	}
 }
 
@@ -435,7 +435,7 @@ func (s *Service) revokeHandles(ctx context.Context, connectorID uuid.UUID, kind
 	}
 	res, err := s.Proxy.Revoke(ctx, cpc.RevokeRequest{Parent: parent, Kind: string(kind), Handles: handles})
 	if err != nil {
-		s.log().Warn("connector children not revoked", "event", "connector_child_revoke", "connector_id", connectorID.String(), "count", len(handles), "error", err.Error())
+		s.log().Warn("connector children not revoked", "event", "connector_child_revoke", "connector_id", connectorID.String(), "count", len(handles), "err", err.Error())
 		return
 	}
 	for _, h := range res.Revoked {
@@ -505,7 +505,7 @@ func (s *Service) OnStart(ctx context.Context, projectID uuid.UUID) error {
 	rows.Close()
 	for _, x := range sts {
 		if _, err := s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: x.id, ProjectID: projectID, Scope: x.scope, DurationS: x.dur, Via: cn.ViaStanding, Actor: "system"}); err != nil {
-			s.log().Warn("standing grant not issued", "event", "connector_grant_issue", "connector_id", x.id.String(), "project_id", projectID.String(), "error", err.Error())
+			s.log().Warn("standing grant not issued", "event", "connector_grant_issue", "connector_id", x.id.String(), "project_id", projectID.String(), "err", err.Error())
 		}
 	}
 	return nil

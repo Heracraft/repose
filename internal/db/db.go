@@ -99,6 +99,11 @@ const (
 	// hub address (hostmgr.nextSlot, ENG-211): two host adds at once must
 	// not both take the same free slot.
 	LockHostAddress int64 = 1018
+	// LockConnectors is the connectors' minute tick and daily sweep
+	// (DECISIONS I-1856): one replica derives, mints and revokes at a
+	// time. 1834 after the decision, away from the run of numbers other
+	// branches add to.
+	LockConnectors int64 = 1834
 )
 
 // TryLock takes a session-level advisory lock on a dedicated connection
