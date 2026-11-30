@@ -284,10 +284,14 @@ test('02 Your hardware says what ships for a box you own, and the Mac figures on
 	await expect(hw.locator('.yh-list strong')).toHaveText([
 		'Your hardware is already fast enough.',
 		'Reach it from anywhere.',
-		'Real physical cores.'
+		'Your cores, not a slice.'
 	]);
 	// The Own hardware plan's price, as billing.md has it until ENG-283 ships a free host.
 	await expect(hw.locator('.yh-list')).toContainText('$10 a month for any number');
+	// No chart without a measurement behind it: the build-speed bars came out
+	// on 2026-11-30 because nothing in docs/reports measured them.
+	await expect(hw.locator('.yh-bars')).toHaveCount(0);
+	await expect(hw.locator('.yh')).not.toContainText(/cloud sandbox|throttled|fastest/i);
 	for (const cut of [/one command/, /every new sandbox/, /1 GB is free/, /hands? back/, /free/i])
 		expect((await hw.locator('.yh').textContent())!).not.toMatch(cut);
 	// Design 2 is not shipped: with the switch off nothing of it is on the page.
