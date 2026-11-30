@@ -254,6 +254,8 @@ type Watcher struct {
 	sayObs SayObserver
 	// panesRead is set after the first good read of tmux (windowState.born).
 	panesRead bool
+	// refreshMu serialises Refresh; never taken under mu.
+	refreshMu sync.Mutex
 	// sessionsBody is what sessionsFile last got, so a refresh writes it
 	// only when it changes; sessionsWritten is whether it was written.
 	sessionsBody    string
@@ -355,6 +357,10 @@ func (w *Watcher) Run(ctx context.Context) {
 
 // Refresh does one pass. It is exported so tests drive it without a ticker.
 func (w *Watcher) Refresh(ctx context.Context) {
+	// One refresh at a time: Say reads the machine again for a window
+	// opened since the last one (rv-guest pass 2 P3-6), beside Run's.
+	w.refreshMu.Lock()
+	defer w.refreshMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, Interval)
 	defer cancel()
 

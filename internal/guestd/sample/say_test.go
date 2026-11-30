@@ -525,3 +525,38 @@ func TestARepeatedSayIdSurvivesARestart(t *testing.T) {
 		t.Fatalf("%d submit scripts, want 1: the resend was typed again", n)
 	}
 }
+
+// rv-guest pass 2 P3-5: a resent say id answers the message's current
+// state: one that waited and went in at the turn's end is delivered.
+func TestAResentSayIdAnswersTheCurrentState(t *testing.T) {
+	w, run, _, clk := sayFixture(t)
+	ctx := context.Background()
+	w.RecordHook("claude", KindPrompt, clk.now())
+	if out, _ := w.Say(ctx, SayRequest{ID: "s1", Text: "and squash", FromOwner: true}); out.State != SayWaiting {
+		t.Fatalf("first: %+v", out)
+	}
+	w.RecordHook("claude", KindCompleted, clk.now())
+	clk.advance(Interval)
+	w.Refresh(ctx)
+	out, err := w.Say(ctx, SayRequest{ID: "s1", Text: "and squash", FromOwner: true})
+	if err != nil || out.State != SayDelivered || len(submitted(run)) != 1 {
+		t.Fatalf("resent after it went in: %+v %v, %d scripts", out, err, len(submitted(run)))
+	}
+}
+
+// rv-guest pass 2 P3-6: a window opened since the last refresh is read
+// again before say refuses it as "no agent in window ...".
+func TestSayReadsAWindowOpenedSinceTheLastRefresh(t *testing.T) {
+	procs := []fakeProc{{pid: 100, ppid: 1, comm: "bash"}, {pid: 101, ppid: 100, comm: "opencode", ticks: 50}}
+	w, run, _, _, _ := newWatcherFixture(t, procs)
+	ctx := context.Background()
+	w.Refresh(ctx) // no window yet
+	run.Match["list-windows"] = tmuxOutput([4]string{"opencode", "101", "opencode", "0"})
+	out, err := w.Say(ctx, SayRequest{ID: "s1", Window: "opencode", Text: "hello", FromOwner: true})
+	if err != nil || out.Window != "opencode" {
+		t.Fatalf("a window opened a moment ago: %+v %v", out, err)
+	}
+	if _, err := w.Say(ctx, SayRequest{ID: "s2", Window: "nope", Text: "hello", FromOwner: true}); sysdep.CodeOf(err) != sysdep.CodeNotFound {
+		t.Fatalf("a window that is not there: %v", err)
+	}
+}

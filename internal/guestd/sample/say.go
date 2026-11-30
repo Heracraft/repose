@@ -125,6 +125,15 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 		return out, nil
 	}
 	window, inbox, err := w.sayWindow(r.Window, runs)
+	if sysdep.CodeOf(err) == sysdep.CodeNotFound {
+		// A window opened since the last refresh (every Interval) is not
+		// in the list yet: read the machine again once before refusing
+		// (rv-guest pass 2 P3-6).
+		w.mu.Unlock()
+		w.Refresh(ctx)
+		w.mu.Lock()
+		window, inbox, err = w.sayWindow(r.Window, runs)
+	}
 	if err != nil {
 		w.mu.Unlock()
 		return SayOutcome{}, err
@@ -549,6 +558,13 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 	}
 	if ok {
 		delete(w.pending, window)
+		if out, seen := w.saidAlready[p.id]; seen && p.id != "" && out.State != SayDelivered {
+			// A resend of this id answers what became of it (rv-guest
+			// pass 2 P3-5).
+			out.State = SayDelivered
+			w.saidAlready[p.id] = out
+			w.saveSaid()
+		}
 		w.mu.Unlock()
 		w.log.Info("message delivered", "event", "agent_prompted", "agent", agent, "window", window)
 		w.emit.AgentEvent(agent, window, KindAgentPrompted, sender)
