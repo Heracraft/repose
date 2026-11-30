@@ -171,6 +171,8 @@ case $tv in
   "tmux "[0-2].* | "tmux 3."[0-4] | "tmux 3."[0-4][a-z])
     echo "the base's tmux is ${tv#tmux }; it must be 3.5 or later (DECISIONS I-1792)" >&2; exit 1 ;;
 esac
+# Built with systemd: a pane is a scope of its own (I-494, I-697).
+ldd "$(command -v tmux)" | grep -q libsystemd || { echo "the base's tmux is built without systemd; each pane must be a tmux-spawn scope (DECISIONS I-1792)" >&2; exit 1; }
 rc=0
 tmux -L conf-check -f /dev/null new-session -d \; source-file /etc/tmux.conf || rc=$?
 tmux -L conf-check kill-server 2>/dev/null || true

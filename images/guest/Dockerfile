@@ -20,18 +20,23 @@ ARG UBUNTU=ubuntu:24.04
 # sha256 (DECISIONS I-1792). noble's 3.4 crashes when a grouped session is
 # destroyed on detach, which every attach makes (I-1067, I-1166), and it
 # has neither extended-keys-format nor COLORTERM's RGB. configure.sh
-# refuses a tmux before 3.5.
+# refuses a tmux before 3.5. The nix guest's flags: --enable-systemd puts
+# each pane in a tmux-spawn-*.scope, which I-494's CPUWeight, the OOM
+# policy (I-697) and guestd's stray-browser reaper read; utf8proc for
+# wide characters; utempter for utmp entries.
 FROM ${UBUNTU} AS tmux-build
 ARG TMUX_VERSION=3.7c
 ARG TMUX_SHA256=7c60cae9a0e25288e2e24750aafc9e8800fc7fd4555e447e1b29ee4201cfb3bf
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && \
     apt-get install -y --no-install-recommends build-essential pkg-config bison \
-      libevent-dev libncurses-dev curl ca-certificates && \
+      libevent-dev libncurses-dev libsystemd-dev libutf8proc-dev libutempter-dev \
+      curl ca-certificates && \
     curl -fsSL -o /tmp/tmux.tar.gz "https://github.com/tmux/tmux/releases/download/${TMUX_VERSION}/tmux-${TMUX_VERSION}.tar.gz" && \
     echo "${TMUX_SHA256}  /tmp/tmux.tar.gz" | sha256sum -c - && \
     tar -C /tmp -xzf /tmp/tmux.tar.gz && cd "/tmp/tmux-${TMUX_VERSION}" && \
-    ./configure --prefix=/usr/local --sysconfdir=/etc && make -j"$(nproc)" && \
+    ./configure --prefix=/usr/local --sysconfdir=/etc \
+      --enable-systemd --enable-utf8proc --enable-utempter && make -j"$(nproc)" && \
     make install DESTDIR=/out && /out/usr/local/bin/tmux -V
 
 FROM ${UBUNTU} AS base
@@ -64,7 +69,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=apt-${TARGETARCH}
       openssh-server sudo nftables iproute2 iputils-ping ca-certificates locales \
       util-linux e2fsprogs kmod procps psmisc less man-db file lsof \
       curl wget gnupg jq ripgrep fd-find bat fzf tree unzip zip zstd xz-utils htop \
-      git git-lfs just libevent-core-2.1-7t64 eza zoxide direnv neovim bash-completion \
+      git git-lfs just libevent-core-2.1-7t64 libutf8proc3 libutempter0 eza zoxide direnv neovim bash-completion \
       build-essential pkg-config cmake \
       dnsutils sqlite3 postgresql-client openssl pinentry-curses \
       python3 python3-venv python3-pip python3-dev rustup \
