@@ -79,6 +79,7 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 		d := &hostdv1.ConnectorDelivery{Name: r.Name, ConnectorId: r.ID.String(), Kind: string(r.Kind), Transport: string(def.Transport),
 			Grant: cn.GrantNone, State: cn.StateOK, UpstreamMcp: def.UpstreamMCP(r.Inputs), McpCache: r.MCPCache, EnvDefault: r.EnvDefault}
 		directFields(d, def, r)
+		d.McpOff = r.MCPOff
 		if r.Status == cn.StatusBroken {
 			d.State = cn.StateBroken
 		}
@@ -158,6 +159,7 @@ func envFor(def *cn.Definition, r *row, g *grant, token string) []*hostdv1.Conne
 		}
 		v = strings.ReplaceAll(v, "{file}", path.Join(cn.GuestDir, r.Name, cn.TokenFile))
 		v = strings.ReplaceAll(v, "{dir}", path.Join(cn.GuestDir, r.Name))
+		v = strings.ReplaceAll(v, "{name}", r.Name)
 		if in := def.ScopeInput(g.Scope, "id"); in != nil {
 			v = strings.ReplaceAll(v, "{scope_id}", r.Inputs[in.Name])
 		}

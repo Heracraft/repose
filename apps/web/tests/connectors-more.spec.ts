@@ -33,7 +33,7 @@ async function api(path: string, init: RequestInit = {}): Promise<Response> {
 }
 
 test.afterAll(async () => {
-	for (const name of ['github', 'cloudflare', 'azure', 'gcp']) {
+	for (const name of ['github', 'cloudflare', 'azure', 'gcp', 'coolify-nomcp']) {
 		await api(`/me/connectors/${name}`, { method: 'DELETE' });
 	}
 });
@@ -161,4 +161,16 @@ test('GCP shows each scope its principal', async ({ page }) => {
 	// A scope's service account can be added after connect.
 	await page.getByRole('button', { name: 'Change details' }).click();
 	await expect(page.getByLabel('editor service account')).toBeVisible();
+});
+
+test('Coolify connects with MCP off and says how to get tools', async ({ page }) => {
+	await page.goto('/settings/connectors/connect/coolify');
+	await page.getByLabel('Name').fill('coolify-nomcp');
+	await page.getByLabel('Coolify address').fill('https://nomcp.example.com');
+	await page.getByLabel('Token').fill('cool-tok-2');
+	await page.getByRole('button', { name: 'Connect' }).click();
+	await expect(page).toHaveURL('/settings/connectors/coolify-nomcp');
+	await expect(page.getByTestId('connector-tools')).toContainText('Turn on MCP in Coolify for tools.');
+	await shots(page, 'coolify-nomcp');
+	await api('/me/connectors/coolify-nomcp', { method: 'DELETE' });
 });

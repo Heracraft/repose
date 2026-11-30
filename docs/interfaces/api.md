@@ -606,7 +606,10 @@ has_token, status: ok|expiring|broken, status_reason?: auth_failed|check_failed,
 status_at, checked_at?, env_default, projects: [project id] (empty: every
 project), standing: [{project_id, scope, max_duration_s}], scopes: [{name,
 description, ready, sub?}], upstream_mcp?, tools: [name], live_grants,
-created_at}`. `sub` is a federated scope's subject, which the provider's
+created_at, mcp_off?}`. `mcp_off` is a connector whose provider answered
+its REST check but not its MCP server (a Coolify with MCP off): it works
+through the relay, with no MCP entry on machines, until a check finds the
+MCP server. `sub` is a federated scope's subject, which the provider's
 trust names (I-1854).
 
 `Grant = {id, connector, connector_id, kind, project_id, guest_id, scope,

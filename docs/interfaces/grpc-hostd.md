@@ -744,7 +744,11 @@ ConnectorDelivery {
   direct_header, direct_format, scope,
   env_default (bool, field 17: this entry is its kind's env default; guestd
     exports only its env to the file BASH_ENV loads. Absent from an older
-    api, guestd treats every entry's env as the default's) }
+    api, guestd treats every entry's env as the default's),
+  mcp_off (bool, field 18: the provider's MCP server did not answer at the
+    connector's last check, a Coolify with MCP off; guestd renders no MCP
+    entry for it and the agent reaches the REST API through the relay.
+    Absent from an older api: false, the entry as before) }
 ```
 
 - `sealed` is opaque to hostd and guestd; only the proxy opens it

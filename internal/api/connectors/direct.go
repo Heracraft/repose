@@ -530,3 +530,14 @@ func (s *Service) remintGrant(ctx context.Context, grantID uuid.UUID) {
 	s.makeCredential(ctx, g)
 	s.push(ctx, g.ProjectID)
 }
+
+type checkResultKey struct{}
+
+// checkResult is what a connect check found beyond pass or fail: whether
+// the provider's MCP server answered (owner ruling 2026-11-30).
+type checkResult struct{ mcpOff bool }
+
+func withCheckResult(ctx context.Context) (context.Context, *checkResult) {
+	r := &checkResult{}
+	return context.WithValue(ctx, checkResultKey{}, r), r
+}

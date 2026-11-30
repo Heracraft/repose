@@ -346,7 +346,14 @@
 				{/if}
 				<div>
 					<dt>Tools</dt>
-					<dd>{c.tools.length > 0 ? c.tools.join(', ') : 'Listed once a machine has used it'}</dd>
+					<dd data-testid="connector-tools">
+						{#if c.mcp_off}
+							Turn on MCP in {c.title} for tools. Agents reach its API at <code>$COOLIFY_URL</code>
+							until then.
+						{:else}
+							{c.tools.length > 0 ? c.tools.join(', ') : 'Listed once a machine has used it'}
+						{/if}
+					</dd>
 				</div>
 				<div>
 					<dt>Scopes</dt>

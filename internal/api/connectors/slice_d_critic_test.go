@@ -237,3 +237,52 @@ func TestCriticRefusedChildIsMintedAgain(t *testing.T) {
 	}
 	t.Logf("proxy mint name suffixes: %v; proxy revoked %v; GitHub revoked %d", ns, e.proxy.Revoked(), len(e.gh.Revoked()))
 }
+
+// Owner ruling 2026-11-30: a Coolify connector works with MCP off. The
+// check finds the REST API but no MCP server, the connector is ok with
+// mcp_off, machines get no MCP entry (mcp_off on the delivery) and
+// COOLIFY_URL at the relay's base with no token; a later check that finds
+// MCP on clears it and pushes.
+func TestCoolifyWithoutMCP(t *testing.T) {
+	e := newDEnv(t)
+	e.proxy.SetMCPOff(true)
+	v := e.connectCoolify("coolify")
+	if v.Status != "ok" || !v.MCPOff {
+		t.Fatalf("connect with MCP off: %+v", v)
+	}
+	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "coolify", ProjectID: e.proj, Via: cn.ViaDashboard}); err != nil {
+		t.Fatal(err)
+	}
+	d := e.delivery("coolify")
+	ev := envOf(d)
+	if !d.McpOff || d.Grant != "live" || ev["COOLIFY_URL"] != "http://127.0.0.1:9228/coolify" || len(d.Sealed) == 0 {
+		t.Fatalf("delivery %+v env %v", d, ev)
+	}
+	for k, val := range ev {
+		if strings.Contains(val, coolifyToken) {
+			t.Fatalf("env %s carries the token", k)
+		}
+	}
+	e.mu.Lock()
+	before := e.pushes[e.proj]
+	e.mu.Unlock()
+	e.proxy.SetMCPOff(false)
+	v, err := e.svc.Check(e.ctx, e.user, "coolify")
+	if err != nil || v.MCPOff || len(v.Tools) == 0 {
+		t.Fatalf("check with MCP on: %+v %v", v, err)
+	}
+	if d := e.delivery("coolify"); d.McpOff {
+		t.Fatal("delivery keeps mcp_off after MCP came on")
+	}
+	e.mu.Lock()
+	after := e.pushes[e.proj]
+	e.mu.Unlock()
+	if after <= before {
+		t.Fatal("MCP coming on pushed nothing")
+	}
+	// And off again.
+	e.proxy.SetMCPOff(true)
+	if v, err := e.svc.Check(e.ctx, e.user, "coolify"); err != nil || !v.MCPOff || v.Status != "ok" {
+		t.Fatalf("check with MCP off again: %+v %v", v, err)
+	}
+}

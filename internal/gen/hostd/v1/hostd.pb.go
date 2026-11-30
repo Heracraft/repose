@@ -1284,7 +1284,12 @@ type ConnectorDelivery struct {
 	// This connector is its kind's env default (DECISIONS I-1860): guestd
 	// exports its env to every shell. Absent from an api before it: guestd
 	// treats every entry's env as the default's.
-	EnvDefault    bool `protobuf:"varint,17,opt,name=env_default,json=envDefault,proto3" json:"env_default,omitempty"`
+	EnvDefault bool `protobuf:"varint,17,opt,name=env_default,json=envDefault,proto3" json:"env_default,omitempty"`
+	// The provider's MCP server is not answering for this connector (a
+	// Coolify with MCP off, owner ruling 2026-11-30): guestd renders no MCP
+	// entry for it, and the agent reaches its REST API through the relay.
+	// False (and absent from an older api) keeps the entry.
+	McpOff        bool `protobuf:"varint,18,opt,name=mcp_off,json=mcpOff,proto3" json:"mcp_off,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1434,6 +1439,13 @@ func (x *ConnectorDelivery) GetScope() string {
 func (x *ConnectorDelivery) GetEnvDefault() bool {
 	if x != nil {
 		return x.EnvDefault
+	}
+	return false
+}
+
+func (x *ConnectorDelivery) GetMcpOff() bool {
+	if x != nil {
+		return x.McpOff
 	}
 	return false
 }
@@ -7739,7 +7751,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\fR\x05value\"8\n" +
 	"\fConnectorEnv\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value\"\xbb\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"\xd4\x04\n" +
 	"\x11ConnectorDelivery\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12!\n" +
 	"\fconnector_id\x18\x02 \x01(\tR\vconnectorId\x12\x12\n" +
@@ -7759,7 +7771,8 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\rdirect_format\x18\x0f \x01(\tR\fdirectFormat\x12\x14\n" +
 	"\x05scope\x18\x10 \x01(\tR\x05scope\x12\x1f\n" +
 	"\venv_default\x18\x11 \x01(\bR\n" +
-	"envDefault\"s\n" +
+	"envDefault\x12\x17\n" +
+	"\amcp_off\x18\x12 \x01(\bR\x06mcpOff\"s\n" +
 	"\x06Limits\x12\x15\n" +
 	"\x06eval_s\x18\x01 \x01(\rR\x05evalS\x12\x17\n" +
 	"\abuild_s\x18\x02 \x01(\rR\x06buildS\x12\x14\n" +

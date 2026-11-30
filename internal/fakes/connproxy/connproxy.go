@@ -67,6 +67,10 @@ type Fake struct {
 	// the provider (the child exists, the answer is lost): the crash
 	// between mint and insert that the daily sweep catches.
 	FailMintAfter int
+	// MCPOff: the provider's MCP server does not answer (a Coolify with
+	// MCP off): a check with mcp_path fails at that path after every REST
+	// check passed, as the proxy answers it.
+	MCPOff bool
 }
 
 // New starts a fake proxy. Close it with Close.
@@ -120,6 +124,9 @@ func (f *Fake) SetDown(down bool) {
 }
 
 // SetNow replaces the fake's clock.
+// SetMCPOff turns the provider's MCP server off or on.
+func (f *Fake) SetMCPOff(off bool) { f.mu.Lock(); f.MCPOff = off; f.mu.Unlock() }
+
 func (f *Fake) SetNow(now func() time.Time) {
 	f.mu.Lock()
 	f.now = now
@@ -278,6 +285,13 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp := cpc.CheckResponse{OK: true}
+		f.mu.Lock()
+		off := f.MCPOff
+		f.mu.Unlock()
+		if req.MCPPath != "" && off {
+			writeJSON(w, cpc.CheckResponse{OK: false, Code: cpc.CodeUpstreamError, Status: 404, Failed: req.MCPPath})
+			return
+		}
 		if req.MCPPath != "" {
 			resp.MCPCache = f.Cache
 		}
