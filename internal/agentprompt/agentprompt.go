@@ -172,7 +172,17 @@ const GuardTail = 14
 // Antigravity CLI 1.5.20 draws "  ↑/↓ Navigate · enter Confirm" (or
 // "enter Toggle") under its first-run screens and folder trust (ai-agy's
 // captures, internal/agentwindow/testdata/agy-screens, I-1762).
-const dialogFooters = `^ ?(Enter to (select|confirm)|Press Enter to continue)|^ *↑/↓ Navigate · enter (Confirm|Toggle)`
+//
+// Gemini CLI 0.70 writes "(Use Enter to select)" inside its dialog box.
+const dialogFooters = `^ ?(Enter to (select|confirm)|Press Enter to continue)|^ *↑/↓ Navigate · enter (Confirm|Toggle)|^[[:space:]│]*\(Use Enter to select\)`
+
+// lastFooter is a footer drawn as the last line of the screen, indented
+// by up to two spaces: Claude Code 2.1.330's API key question ("  Enter
+// to confirm · Esc to cancel") and Codex 0.171's sign-in ("  Press enter
+// to continue"). Two spaces would match a transcript line elsewhere, but
+// an agent at its prompt draws its input box and status line last
+// (review pass 1, rv-guest P1-3, P2-1).
+const lastFooter = `^ {0,2}(Enter to (select|confirm)|Press [Ee]nter to continue)`
 
 // trustLines are lines that, beside a footer, make the dialog a folder
 // trust dialog: Claude Code's option and its earlier wordings.
@@ -198,7 +208,13 @@ var trustLines = []string{
 var (
 	bareTrust    = []string{"Trust this folder? Codex", "Trust parent folder (", "Do you trust the contents of this project?"}
 	bareQuestion = []string{"Trust all and continue"}
-	bareSetup    = []string{"Yes, I agree to help improve Antigravity CLI"}
+	bareSetup    = []string{
+		"Yes, I agree to help improve Antigravity CLI",
+		// Codex 0.171's sign-in and Gemini CLI 0.70's auth choice (review
+		// pass 1, captured in the built Ubuntu root).
+		"Choose how you want to use Codex.",
+		"How would you like to authenticate for this project?",
+	}
 )
 
 // setupScreens are lines of an agent's screens before its session
@@ -242,11 +258,12 @@ func Guard(sh Shell) string {
 	return fmt.Sprintf(`repose_gs=$(%[1]s 2>/dev/null) || repose_gs=
 repose_gt=$(printf '%%s\n' "$repose_gs" | grep -v '^[[:space:]]*$' | tail -n %[2]d)
 repose_gm() { printf '%%s\n' "$repose_gt" | grep -qE "$1"; }
-repose_gsetup() { printf '%%s\n' "$repose_gs" | grep -qE %[11]s || repose_gm %[13]s; }
-if repose_gm %[3]s; then
+repose_gsetup() { printf '%%s\n' "$repose_gs" | grep -qE -e %[11]s -e %[13]s; }
+repose_gl=$(printf '%%s\n' "$repose_gt" | tail -n 2)
+if repose_gm %[3]s || printf '%%s\n' "$repose_gl" | grep -qE %[14]s; then
   repose_gm %[4]s && exit %[5]d
   repose_gm %[6]s && exit %[7]d
-  repose_gsetup && exit %[12]d
+  { repose_gsetup || repose_gm %[15]s; } && exit %[12]d
   exit %[8]d
 fi
 repose_gm %[9]s && exit %[7]d
@@ -260,7 +277,9 @@ repose_gsetup && exit %[12]d
 		Quote(decorated+alt(bareTrust)),
 		Quote(decorated+alt(bareQuestion)),
 		Quote(`^ ?`+alt(setupScreens)), ExitSetupScreen,
-		Quote(decorated+`(\[[ x]\] )?`+alt(bareSetup)))
+		Quote(decorated+`(\[[ x]\] )?`+alt(bareSetup)),
+		Quote(lastFooter),
+		Quote(`^ {0,2}`+alt(setupScreens)))
 }
 
 // regexpQuote escapes s for grep -E.

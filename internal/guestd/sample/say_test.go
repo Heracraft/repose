@@ -478,3 +478,50 @@ func TestADrainedRefusalEndsTheMessage(t *testing.T) {
 		}
 	}
 }
+
+// Review pass 1, rv-guest P1-1, P2-2: a fresh Gemini CLI, agy, opencode
+// or pi reads `running` until its first prompt hook, which only a typed
+// prompt brings, so a say that waited for "the end of the turn" waited
+// for ever. An agent window with no hook record at all goes through the
+// guard at once: typed at its prompt, refused at a first-run screen.
+func TestSayReachesAFreshAgentWithNoHookYet(t *testing.T) {
+	procs := []fakeProc{{pid: 100, ppid: 1, comm: "bash"}, {pid: 101, ppid: 100, comm: "pi", ticks: 50}}
+	w, run, rec, _, _ := newWatcherFixture(t, procs)
+	run.Match["list-windows"] = tmuxOutput([4]string{"pi", "101", "pi", "0"})
+	ctx := context.Background()
+	w.Refresh(ctx)
+	out, err := w.Say(ctx, SayRequest{ID: "s1", Text: "run the tests", Sender: "heracraft", FromOwner: true})
+	if err != nil || out.State != SayDelivered || len(submitted(run)) != 1 {
+		t.Fatalf("a fresh pi: %+v %v, %d scripts, want delivered now", out, err, len(submitted(run)))
+	}
+	if _, events, _ := rec.snapshot(); len(events) != 1 || events[0] != "pi/pi=agent_prompted:heracraft" {
+		t.Fatalf("events = %v", events)
+	}
+	// At a first-run screen the guard refuses with the attach sentence.
+	run.Match["repose_pp="] = sysdep.RunResult{ExitCode: agentprompt.ExitSetupScreen}
+	if _, err := w.Say(ctx, SayRequest{ID: "s2", Text: "again", FromOwner: true}); sysdep.CodeOf(err) != CodeAtDialog {
+		t.Fatalf("at a first-run screen: %v, want at_dialog", err)
+	}
+}
+
+// Review pass 1, rv-guest P2-4: a say id answered before a guestd
+// restart is answered from the record after it, not typed a second time.
+func TestARepeatedSayIdSurvivesARestart(t *testing.T) {
+	procs := []fakeProc{{pid: 100, ppid: 1, comm: "bash"}, {pid: 101, ppid: 100, comm: "claude", ticks: 50}}
+	w, run, _, clk, paths := newWatcherFixture(t, procs)
+	run.Match["list-windows"] = tmuxOutput([4]string{"claude", "101", "claude", "0"})
+	w.Refresh(context.Background())
+	if out, err := w.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", FromOwner: true}); err != nil || out.State != SayDelivered {
+		t.Fatalf("say: %+v %v", out, err)
+	}
+	// guestd restarts: a new watcher over the same run directory.
+	w2 := NewWatcher(paths, run, &sysdep.FakeDocker{Up: true}, fixedSlug("todo-app"), &recorder{}, quietLog(), clk.now)
+	w2.Refresh(context.Background())
+	out, err := w2.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", FromOwner: true})
+	if err != nil || out.State != SayDelivered || out.Window != "claude" {
+		t.Fatalf("resent after a restart: %+v %v", out, err)
+	}
+	if n := len(submitted(run)); n != 1 {
+		t.Fatalf("%d submit scripts, want 1: the resend was typed again", n)
+	}
+}

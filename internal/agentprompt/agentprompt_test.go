@@ -69,6 +69,15 @@ func TestGuardRefusesClaudeCodesScreens(t *testing.T) {
 		{"../../agentwindow/testdata/agy-screens/colour-scheme.txt", ExitSetupScreen},
 		{"../../agentwindow/testdata/agy-screens/consent.txt", ExitSetupScreen},
 		{"../../agentwindow/testdata/agy-screens/folder-trust.txt", ExitTrustDialog},
+		// Review pass 1 (rv-guest P1-3, P2-1, P2-2), captured in the built
+		// Ubuntu root from a2d593d2: Claude Code 2.1.330's API key question,
+		// whose default "No" saves the key as rejected; Codex 0.171's sign-in,
+		// whose Enter starts a ChatGPT sign-in; Gemini CLI 0.70's auth choice.
+		{"claude-2.1.330-apikey.txt", ExitSetupScreen},
+		{"codex-0.171-signin.txt", ExitSetupScreen},
+		{"gemini-0.70-auth.txt", ExitSetupScreen},
+		{"opencode-2.3.2-prompt.txt", 0},
+		{"pi-1.6.0-prompt.txt", 0},
 	} {
 		if got := runGuard(t, fixture(t, tc.file), true); got != tc.want {
 			t.Errorf("%s: exit %d, want %d", tc.file, got, tc.want)

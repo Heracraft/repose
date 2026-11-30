@@ -1566,11 +1566,15 @@ old way.
 `~/.claude.json` when `~/.claude/.credentials.json` is a mount point and
 the key is absent, since Claude Code's first-run onboarding asks for a
 login method even when the shared file holds one. On the Ubuntu base it
-also sets `projects["/home/dev"].hasTrustDialogAccepted: true` there when
-that key is absent (I-1782), under Claude Code's lock, so the folder
-trust dialog does not show under the home: Claude Code inherits trust in
-subfolders and git worktrees. The user's own value, false included, is
-kept.
+also sets `projects["<dir>"].hasTrustDialogAccepted: true` there when
+that key is absent (I-1782), under Claude Code's lock, for the home and
+for the checkout (`repose-checkout`); `repose-agent-setup claude-trust
+DIR`, which `repose-tmux-session` runs once the checkout exists, does the
+same for DIR. `<dir>` is the root of the git repository the folder is
+in, else the folder: Claude Code walks up for trust only as far as a git
+root, so the home's trust covers its plain subfolders and not a
+repository under it (measured on 2.1.330). The user's own value, false
+included, is kept.
 
 
 ## The erofs guest (DECISIONS I-1466, I-1468, I-1470)
