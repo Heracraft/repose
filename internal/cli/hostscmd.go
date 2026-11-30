@@ -66,6 +66,13 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 					return err
 				}
 			}
+			// A Mac that cannot be a host says so before a login makes
+			// an account for it (I-1750).
+			if onAppleSilicon() {
+				if err := macHostCanInstall(e); err != nil {
+					return err
+				}
+			}
 			// A new user's first command may be this one, on the box
 			// that becomes the host (I-1750).
 			if again, err := loginFirst(cmd.Context(), e); err != nil {

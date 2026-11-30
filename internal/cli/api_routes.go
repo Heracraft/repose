@@ -555,6 +555,8 @@ type BillingPlan struct {
 	Name       string `json:"name"`
 	PriceCents int64  `json:"price_cents"`
 	TrialDays  int    `json:"trial_days"`
+	// Available is whether the plan's seats are free for this user now.
+	Available bool `json:"available"`
 }
 
 // BillingSubscription is GET /billing's subscription, as the CLI reads it.

@@ -25,16 +25,17 @@ func sellOwn(t *testing.T, fake *fakeapi.Fake) {
 }
 
 // firstRunStubs makes the first-run question answerable in a test: a
-// person at the terminal, fast polls, no browser, and the answer given.
-func firstRunStubs(t *testing.T, answer string) (asked *[]string, opened *[]string) {
+// person at the terminal, fast polls, no browser, a desktop that cannot
+// be a host, and the answers given in turn, then the end of input.
+func firstRunStubs(t *testing.T, answers ...string) (asked *[]string, opened *[]string) {
 	t.Helper()
-	oldW, oldP, oldO, oldA, oldH, oldL, oldX, oldS := planWaitable, planPoll, openForPlan, firstRunAsk, hostPoll, macIsLaptop, onLinuxX86, onAppleSilicon
+	oldW, oldP, oldO, oldA, oldH, oldL, oldX, oldS := planWaitable, planPoll, openForPlan, firstRunAsk, hostPoll, thisIsLaptop, onLinuxX86, onAppleSilicon
 	t.Cleanup(func() {
-		planWaitable, planPoll, openForPlan, firstRunAsk, hostPoll, macIsLaptop, onLinuxX86, onAppleSilicon = oldW, oldP, oldO, oldA, oldH, oldL, oldX, oldS
+		planWaitable, planPoll, openForPlan, firstRunAsk, hostPoll, thisIsLaptop, onLinuxX86, onAppleSilicon = oldW, oldP, oldO, oldA, oldH, oldL, oldX, oldS
 	})
 	planWaitable = func(*Env) bool { return true }
 	planPoll, hostPoll = 10*time.Millisecond, 10*time.Millisecond
-	macIsLaptop = func() bool { return false }
+	thisIsLaptop = func() bool { return false }
 	onLinuxX86 = func() bool { return false }
 	onAppleSilicon = func() bool { return false }
 	t.Setenv(envNoBrowser, "")
@@ -42,16 +43,34 @@ func firstRunStubs(t *testing.T, answer string) (asked *[]string, opened *[]stri
 	t.Setenv(envInGuest, "")
 	var a, o []string
 	openForPlan = func(u string) error { o = append(o, u); return nil }
-	firstRunAsk = func(_ context.Context, _ *Env, prompt string) (string, error) {
+	firstRunAsk = func(_ context.Context, e *Env, prompt string) (string, bool, error) {
 		a = append(a, prompt)
-		return answer, nil
+		_, _ = io.WriteString(e.ErrOut, prompt)
+		if len(answers) == 0 {
+			return "", true, nil
+		}
+		next := answers[0]
+		answers = answers[1:]
+		_, _ = io.WriteString(e.ErrOut, next+"\n")
+		return next, false, nil
 	}
 	return &a, &o
 }
 
+// The question as today's api makes it: no Free plan, so the second
+// choice says what a host of your own costs, from the api's plan table.
+const firstRunQuestionToday = "Where should todo-app run?\n" +
+	"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
+	"  2. Your own hardware: $10/month after a 7-day trial\n" +
+	"     on a Linux box or Mac mini you leave on\n"
+
+// The second choice's step, today.
+const firstRunOwnStep = "Choose Own hardware at https://repose.run/billing. Then, on your Linux box or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n"
+
 // ENG-289, I-1750: the first run of an account with no plan and no host
 // asks where the machine runs, cloud first, and choice 1 waits for the
-// checkout as I-634 did, then creates.
+// checkout as I-634 did, then creates. A wrong answer says so and asks
+// again; Enter alone asks again.
 func TestFirstRunPromptOffersCloudAndOwnHardware(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
@@ -60,7 +79,7 @@ func TestFirstRunPromptOffersCloudAndOwnHardware(t *testing.T) {
 	e := newLifecycleEnv(t, fake)
 	var errOut strings.Builder
 	e.ErrOut = &errOut
-	asked, opened := firstRunStubs(t, "1")
+	_, opened := firstRunStubs(t, "3", "", "1")
 
 	go func() {
 		time.Sleep(40 * time.Millisecond)
@@ -73,17 +92,12 @@ func TestFirstRunPromptOffersCloudAndOwnHardware(t *testing.T) {
 	if p.Slug != "todo-app" {
 		t.Fatalf("created %q", p.Slug)
 	}
-	// Today, with no Free plan, the second choice says what a host of
-	// your own costs, from the api's plan table.
-	want := "Where should todo-app run?\n" +
-		"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
-		"  2. Your own hardware: $10/month after a 7-day trial\n" +
-		"     on a Linux box or Mac mini you leave on\n" +
-		"Choose 1 or 2: "
-	if len(*asked) != 1 || (*asked)[0] != want {
-		t.Fatalf("asked %q, want %q", *asked, want)
-	}
-	if want := "Waiting for a plan at " + billingURL + "...\n"; errOut.String() != want {
+	want := firstRunQuestionToday +
+		"Choose 1 or 2: 3\nType 1 or 2.\n" +
+		"Choose 1 or 2: \n" +
+		"Choose 1 or 2: 1\n" +
+		"Waiting for a plan at " + billingURL + "...\n"
+	if errOut.String() != want {
 		t.Fatalf("stderr %q, want %q", errOut.String(), want)
 	}
 	if len(*opened) != 1 || (*opened)[0] != billingURL {
@@ -91,19 +105,60 @@ func TestFirstRunPromptOffersCloudAndOwnHardware(t *testing.T) {
 	}
 }
 
-// Choice 2 names the step for the always-on box and waits until a host
-// joins, then creates there. Without the Free plan the step starts at
-// the Own hardware checkout. It never suggests this computer unless it
-// can be a host, and on a MacBook it says what the lid does.
+// The cloud's choice, then Own hardware bought on the billing page: Own
+// hardware runs nothing on repose's servers (the api refuses the create
+// with "no host of your own yet"), so the run goes on as the second
+// choice does and creates once a host joins.
+func TestFirstRunCloudChoiceThenOwnHardwareWaitsForTheHost(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	fake.SetBilling(fakeapi.BillingNone)
+	sellOwn(t, fake)
+	e := newLifecycleEnv(t, fake)
+	var errOut strings.Builder
+	e.ErrOut = &errOut
+	firstRunStubs(t, "1")
+
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		fake.SetBilling(fakeapi.BillingTrial)
+		fake.SetPlan("own")
+		time.Sleep(60 * time.Millisecond)
+		fake.AddOwnedHost("box-1")
+	}()
+	p, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil)
+	if err != nil {
+		t.Fatalf("%v (%s)", err, errOut.String())
+	}
+	if p.HostName != "box-1" {
+		t.Fatalf("created on %q, want box-1", p.HostName)
+	}
+	want := firstRunQuestionToday + "Choose 1 or 2: 1\n" +
+		"Waiting for a plan at " + billingURL + "...\n" +
+		"Own hardware runs machines on a host of your own. On your Linux box or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n" +
+		"Waiting for a host to join your account...\n"
+	if errOut.String() != want {
+		t.Fatalf("stderr %q, want %q", errOut.String(), want)
+	}
+}
+
+// Choice 2 names the step for the always-on box, the install first, and
+// waits until a host joins, then creates there. Without the Free plan the
+// step starts at the Own hardware checkout. It offers this computer only
+// where it can be a host, and on a laptop it says what the lid does; an
+// Intel Mac is never offered.
 func TestFirstRunOwnHardwareWaitsForTheHost(t *testing.T) {
 	for _, c := range []struct {
-		name          string
-		laptop, linux bool
-		extra         string
+		name                 string
+		laptop, linux, apple bool
+		extra                string
 	}{
-		{"elsewhere", false, false, ""},
-		{"linux box", false, true, "To use this computer instead, run repose host add here.\n"},
-		{"macbook", true, false, "To use this MacBook instead, run repose host add here; closing its lid puts its machines to sleep.\n"},
+		{"elsewhere", false, false, false, ""},
+		{"linux box", false, true, false, "To use this computer instead, run repose host add here.\n"},
+		{"linux laptop", true, true, false, "To use this laptop instead, run repose host add here; closing its lid puts its machines to sleep.\n"},
+		{"mac mini", false, false, true, "To use this computer instead, run repose host add here.\n"},
+		{"macbook", true, false, true, "To use this MacBook instead, run repose host add here; closing its lid puts its machines to sleep.\n"},
+		{"intel macbook", true, false, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fake := fakeapi.New(fakeapi.Options{})
@@ -114,8 +169,9 @@ func TestFirstRunOwnHardwareWaitsForTheHost(t *testing.T) {
 			var errOut strings.Builder
 			e.ErrOut = &errOut
 			_, opened := firstRunStubs(t, "2")
-			macIsLaptop = func() bool { return c.laptop }
+			thisIsLaptop = func() bool { return c.laptop }
 			onLinuxX86 = func() bool { return c.linux }
+			onAppleSilicon = func() bool { return c.apple }
 
 			go func() {
 				time.Sleep(40 * time.Millisecond)
@@ -127,12 +183,11 @@ func TestFirstRunOwnHardwareWaitsForTheHost(t *testing.T) {
 			if err != nil {
 				t.Fatalf("after the host joined: %v (%s)", err, errOut.String())
 			}
-			if p.Slug != "todo-app" {
-				t.Fatalf("created %q", p.Slug)
+			if p.HostName != "box-1" {
+				t.Fatalf("created on %q, want box-1", p.HostName)
 			}
-			want := "Choose Own hardware at " + billingURL + ", then run repose host add on your Linux box or Mac mini.\n" +
-				c.extra +
-				"Waiting for your host to finish installing...\n"
+			want := firstRunQuestionToday + "Choose 1 or 2: 2\n" + firstRunOwnStep + c.extra +
+				"Waiting for a host to join your account...\n"
 			if errOut.String() != want {
 				t.Fatalf("stderr %q, want %q", errOut.String(), want)
 			}
@@ -143,24 +198,51 @@ func TestFirstRunOwnHardwareWaitsForTheHost(t *testing.T) {
 	}
 }
 
-// Off a terminal, or with --json, the first run exits 7 at once in two
-// plain lines naming both ways in (I-1724's shape), and so does a person
-// who answers nothing.
+// Choice 2, then a cloud plan bought on the billing page it opened: the
+// wait reads the plan too, and the machine is created on repose's servers
+// at once instead of waiting for a host that is not coming.
+func TestFirstRunOwnHardwareChoiceThenCloudPlanCreatesNow(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	fake.SetBilling(fakeapi.BillingNone)
+	sellOwn(t, fake)
+	e := newLifecycleEnv(t, fake)
+	var errOut strings.Builder
+	e.ErrOut = &errOut
+	firstRunStubs(t, "2")
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		fake.SetBilling(fakeapi.BillingTrial)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p, err := createProjectForRun(ctx, e, "", RunOptions{Name: "todo-app"}, nil)
+	if err != nil {
+		t.Fatalf("%v (%s)", err, errOut.String())
+	}
+	if p.HostName != "" {
+		t.Fatalf("created on %q, want repose's servers", p.HostName)
+	}
+}
+
+// Off a terminal the first run exits 7 at once in two plain lines naming
+// both ways in (I-1724's shape), and so does a person whose input ends
+// without an answer.
 func TestNonTTYFirstRunWithNoPlanAndNoHostExits7Plainly(t *testing.T) {
 	want := "Could not start todo-app: no cloud plan and no host of your own.\n" +
 		"Choose Repose cloud or Own hardware at " + billingURL + ".\n"
 	for _, c := range []struct {
 		name     string
 		waitable bool
-		answer   string
-	}{{"no terminal", false, ""}, {"no answer", true, ""}} {
+	}{{"no terminal", false}, {"input ends", true}} {
 		t.Run(c.name, func(t *testing.T) {
 			fake := fakeapi.New(fakeapi.Options{})
 			defer fake.Close()
 			fake.SetBilling(fakeapi.BillingNone)
 			sellOwn(t, fake)
 			e := newLifecycleEnv(t, fake)
-			asked, opened := firstRunStubs(t, c.answer)
+			e.ErrOut = io.Discard
+			asked, opened := firstRunStubs(t)
 			planWaitable = func(*Env) bool { return c.waitable }
 			_, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil)
 			var out strings.Builder
@@ -179,6 +261,7 @@ func TestNonTTYFirstRunWithNoPlanAndNoHostExits7Plainly(t *testing.T) {
 
 // An account that has a host already, or a plan, is not a first run: a
 // no-plan refusal there waits for a plan as I-634 does, with no question.
+// A removed host is not a host.
 func TestFirstRunAsksOnlyWithNoPlanAndNoHost(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
@@ -201,18 +284,24 @@ func TestFirstRunAsksOnlyWithNoPlanAndNoHost(t *testing.T) {
 	if want := "Waiting for a plan at " + billingURL + "...\n"; errOut.String() != want {
 		t.Fatalf("stderr %q, want %q", errOut.String(), want)
 	}
+	if n := liveHosts([]Host{{State: "retired"}, {State: "lost"}}); n != 0 {
+		t.Fatalf("removed hosts counted: %d", n)
+	}
+	if n := liveHosts([]Host{{State: "registering"}, {State: "ready"}}); n != 2 {
+		t.Fatalf("live hosts: %d", n)
+	}
 }
 
 // Once the Free plan ships (ENG-283), /me's limits.hosts is above 0 on an
 // account with no plan, and the same code offers the host for free; the
-// cloud's trial and the Own hardware price come from GET /billing.
+// cloud's trial and the Own hardware price come from GET /billing, and a
+// cloud with no free seat says so.
 func TestFirstRunWordsFollowTheApi(t *testing.T) {
-	free := firstRun{freeHosts: 1, cloudTrialDays: 7, ownCents: 1000, ownTrialDays: 7}
+	free := firstRun{freeHosts: 1, cloudOpen: true, cloudTrialDays: 7, ownCents: 1000, ownTrialDays: 7}
 	if got, want := free.question("todo-app"), "Where should todo-app run?\n"+
 		"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n"+
 		"  2. Your own hardware: free for 1 host\n"+
-		"     on a Linux box or Mac mini you leave on\n"+
-		"Choose 1 or 2: "; got != want {
+		"     on a Linux box or Mac mini you leave on\n"; got != want {
 		t.Errorf("free question %q, want %q", got, want)
 	}
 	var out strings.Builder
@@ -228,13 +317,17 @@ func TestFirstRunWordsFollowTheApi(t *testing.T) {
 		{firstRun{freeHosts: 2}, "free for 2 hosts"},
 		{firstRun{freeHosts: unlimitedHosts}, "free"},
 		{firstRun{ownCents: 1000}, "$10/month"},
+		{firstRun{ownCents: 1050, ownTrialDays: 7}, "$10.50/month after a 7-day trial"},
 	} {
 		if got := c.f.ownTerms(); got != c.want {
 			t.Errorf("%+v: %q, want %q", c.f, got, c.want)
 		}
 	}
-	if got := (firstRun{}).cloudTrial(); got != "free trial" {
+	if got := (firstRun{cloudOpen: true}).cloudTerms(); got != "free trial; runs while your laptop is closed" {
 		t.Errorf("no trial figure: %q", got)
+	}
+	if got := (firstRun{cloudTrialDays: 7}).cloudTerms(); got != "full now; the billing page has the waitlist" {
+		t.Errorf("no seat: %q", got)
 	}
 	for n, want := range map[int]string{1: "Free (1 host of your own)", 2: "Free (2 hosts of your own)", unlimitedHosts: "Free (any number of hosts of your own)"} {
 		if got := freePlanLine(n); got != want {
@@ -361,5 +454,45 @@ func TestFirstRunWithHostReposeIsNotAsked(t *testing.T) {
 	}
 	if len(*asked) != 0 {
 		t.Fatalf("asked with --host repose: %q", *asked)
+	}
+}
+
+// `repose host add` on an account with no plan, at a terminal, opens the
+// billing page and adds the host once a plan is chosen, as `repose run`'s
+// second choice does, rather than refusing after the login that made the
+// account (I-1750). Off a terminal it refuses with exit 7, as before.
+func TestHostAddWithNoPlanWaitsForOne(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	fake.SetBilling(fakeapi.BillingNone)
+	sellOwn(t, fake)
+	e := newLifecycleEnv(t, fake)
+	var out, errOut strings.Builder
+	e.Out, e.ErrOut = &out, &errOut
+	_, opened := firstRunStubs(t)
+
+	planWaitable = func(*Env) bool { return false }
+	var refusal strings.Builder
+	if code := exitCodeFor(HostAddCmd(context.Background(), e, "box-1"), &refusal); code != ExitPaymentRequired {
+		t.Fatalf("off a terminal: exit %d (%s)", code, refusal.String())
+	}
+
+	planWaitable = func(*Env) bool { return true }
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		fake.SetBilling(fakeapi.BillingTrial)
+		fake.SetPlan("own")
+	}()
+	if err := HostAddCmd(context.Background(), e, "box-1"); err != nil {
+		t.Fatalf("after the plan: %v (%s)", err, errOut.String())
+	}
+	if want := "A host of your own needs Own hardware, or any cloud plan.\nWaiting for a plan at " + billingURL + "...\n"; !strings.HasPrefix(errOut.String(), want) {
+		t.Fatalf("stderr %q, want it to start %q", errOut.String(), want)
+	}
+	if strings.TrimSpace(out.String()) == "" {
+		t.Fatalf("no install step printed")
+	}
+	if len(*opened) != 1 || (*opened)[0] != billingURL {
+		t.Fatalf("opened %v", *opened)
 	}
 }

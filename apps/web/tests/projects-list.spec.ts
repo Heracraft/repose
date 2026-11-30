@@ -718,6 +718,33 @@ test('the empty list offers a free host when the account may add one', async ({ 
 	);
 });
 
+// I-1750: an Own hardware account with no host runs nothing until one
+// joins, so its empty list says how to add one, command included.
+test('the empty list of an Own hardware account with no host offers host add', async ({ page }) => {
+	await setBilling({ mode: 'active', plan: 'own', own_for_sale: true });
+	await page.route(/\/v1\/hosts$/, (route) =>
+		route.request().method() === 'GET' ? route.fulfill({ json: [] }) : route.fallback()
+	);
+	await page.route(/\/v1\/projects$/, (route) =>
+		route.request().method() === 'GET' ? route.fulfill({ json: [] }) : route.fallback()
+	);
+	await page.route(/\/v1\/projects\/destroyed/, (route) => route.fulfill({ json: [] }));
+	await page.goto('/projects');
+	const row = page.getByTestId('own-no-host');
+	await expect(row).toContainText('Own hardware runs your machines on a host of your own.');
+	await expect(row.getByRole('link', { name: 'Add a Linux box or Mac mini' })).toHaveAttribute(
+		'href',
+		'/settings/hosts'
+	);
+	await expect(page.getByRole('list', { name: 'Commands' }).locator('code')).toHaveText([
+		/install\.sh \| sh$/,
+		/repose login$/,
+		/repose host add$/,
+		/repose run$/
+	]);
+	await expect(page.getByTestId('no-plan')).toHaveCount(0);
+});
+
 // ENG-24, from the customer review: at 1440 the Disk cell read "15...."
 // and the Agents cell dropped ", idle" — clientWidth 61 against
 // scrollWidth 66. Disk is a billed limit, so a customer has to be able

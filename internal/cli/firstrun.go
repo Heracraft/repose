@@ -3,7 +3,9 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -20,30 +22,56 @@ import (
 // (ENG-283) it is 0 and the second choice goes through the Own hardware
 // plan's checkout; once it ships the same code offers the host for free.
 
-// firstRunAsk asks the question and returns the answer, "" for no answer
-// (EOF); tests replace it.
-var firstRunAsk = func(ctx context.Context, e *Env, prompt string) (string, error) {
-	return askLine(ctx, prompt)
+// firstRunAsk asks prompt and returns the answer; eof is true when the
+// input ended before any answer. Tests replace it.
+var firstRunAsk = func(ctx context.Context, e *Env, prompt string) (answer string, eof bool, err error) {
+	return readAnswer(ctx, os.Stdin, os.Stderr, prompt)
 }
 
-// hostPoll is how often the wait for a first host reads the account;
-// hostWaitMax is how long it waits. A Linux box's install takes minutes,
-// a download included, so the wait is longer than the plan's.
-var (
-	hostPoll    = 3 * time.Second
-	hostWaitMax = 60 * time.Minute
-)
+// hostPoll is how often the wait for a first host reads the account. The
+// wait has no end of its own: it lasts while the person keeps the
+// terminal open, and Ctrl-C ends it, because a Linux box's install takes
+// as long as its download and its owner's walk to it.
+var hostPoll = 3 * time.Second
 
-// macIsLaptop is whether this computer is a Mac with a built-in battery:
-// a MacBook, whose machines sleep when its lid closes. Apple silicon
-// MacBooks report `Mac14,2` and the like as their model, so the battery
-// is what tells. Tests replace it.
-var macIsLaptop = func() bool {
-	if goos() != "darwin" {
-		return false
+// cliInstallLine is the one step that puts the CLI on a computer, as the
+// docs' install page gives it.
+const cliInstallLine = "curl -fsSL https://repose.run/install.sh | sh"
+
+// thisIsLaptop is whether this computer has a built-in battery: a laptop,
+// whose machines sleep when its lid closes. On a Mac pmset lists the
+// battery (Apple silicon MacBooks report `Mac14,2` and the like as their
+// model, so the model name does not tell); on Linux the kernel lists it
+// under /sys/class/power_supply. Tests replace it.
+var thisIsLaptop = func() bool {
+	switch goos() {
+	case "darwin":
+		out, err := exec.Command("pmset", "-g", "batt").Output()
+		return err == nil && strings.Contains(string(out), "InternalBattery")
+	case "linux":
+		types, _ := filepath.Glob("/sys/class/power_supply/*/type")
+		for _, t := range types {
+			if b, err := os.ReadFile(t); err == nil && strings.TrimSpace(string(b)) == "Battery" {
+				return true
+			}
+		}
 	}
-	out, err := exec.Command("pmset", "-g", "batt").Output()
-	return err == nil && strings.Contains(string(out), "InternalBattery")
+	return false
+}
+
+// thisComputerLine is the line that offers this computer as the host, or
+// "": only where it can be a host (a Mac with Apple silicon, a Linux
+// x86_64 box), and on a laptop with what its lid does.
+func thisComputerLine() string {
+	switch {
+	case onAppleSilicon() && thisIsLaptop():
+		return "To use this MacBook instead, run repose host add here; closing its lid puts its machines to sleep."
+	case onLinuxX86() && thisIsLaptop():
+		return "To use this laptop instead, run repose host add here; closing its lid puts its machines to sleep."
+	case onAppleSilicon() || onLinuxX86():
+		return "To use this computer instead, run repose host add here."
+	}
+	return ""
 }
 
 // firstRun is what an account with no plan and no host knows about its
@@ -52,13 +80,27 @@ type firstRun struct {
 	// freeHosts is /me's limits.hosts on an account with no plan: more
 	// than 0 is the Free plan (ENG-283).
 	freeHosts int
-	// cloudTrialDays is the hosted plans' trial; 0 when the api did not
-	// say.
+	// cloudOpen is whether a hosted plan has a seat for this user now
+	// (plans[].available); cloudTrialDays is that plan's trial, 0 when
+	// the api did not say.
+	cloudOpen      bool
 	cloudTrialDays int
 	// ownCents and ownTrialDays are the Own hardware plan's price and
 	// trial; ownCents 0 when the deployment does not sell it.
 	ownCents     int64
 	ownTrialDays int
+}
+
+// liveHosts is the hosts an account still has: a removed or lost host is
+// not one (the api's placement does not count them either).
+func liveHosts(hosts []Host) int {
+	n := 0
+	for _, h := range hosts {
+		if h.State != "retired" && h.State != "lost" {
+			n++
+		}
+	}
+	return n
 }
 
 // firstRunOf reads the account for the question. ok is false when this is
@@ -72,7 +114,7 @@ func firstRunOf(ctx context.Context, e *Env) (firstRun, bool) {
 		return firstRun{}, false
 	}
 	hosts, err := e.Client.ListHosts(ctx)
-	if err != nil || len(hosts) > 0 {
+	if err != nil || liveHosts(hosts) > 0 {
 		return firstRun{}, false
 	}
 	f := firstRun{freeHosts: me.Limits.Hosts}
@@ -81,8 +123,8 @@ func firstRunOf(ctx context.Context, e *Env) (firstRun, bool) {
 			switch {
 			case p.ID == "own":
 				f.ownCents, f.ownTrialDays = p.PriceCents, p.TrialDays
-			case f.cloudTrialDays == 0:
-				f.cloudTrialDays = p.TrialDays
+			case p.Available && !f.cloudOpen:
+				f.cloudOpen, f.cloudTrialDays = true, p.TrialDays
 			}
 		}
 	}
@@ -92,11 +134,16 @@ func firstRunOf(ctx context.Context, e *Env) (firstRun, bool) {
 	return f, true
 }
 
-func (f firstRun) cloudTrial() string {
-	if f.cloudTrialDays > 0 {
-		return fmt.Sprintf("%d-day free trial", f.cloudTrialDays)
+// cloudTerms is the first choice's terms: the trial while a seat is free,
+// and the waitlist while none is.
+func (f firstRun) cloudTerms() string {
+	switch {
+	case !f.cloudOpen:
+		return "full now; the billing page has the waitlist"
+	case f.cloudTrialDays > 0:
+		return fmt.Sprintf("%d-day free trial; runs while your laptop is closed", f.cloudTrialDays)
 	}
-	return "free trial"
+	return "free trial; runs while your laptop is closed"
 }
 
 // ownTerms is what a host of your own costs, as the second choice says it.
@@ -114,14 +161,16 @@ func (f firstRun) ownTerms() string {
 	return dollars(f.ownCents) + "/month"
 }
 
-// question is the prompt, numbered choices and all.
+// question is the question and its two choices; the prompt is asked
+// after it, and again after an answer that is neither.
 func (f firstRun) question(slug string) string {
 	return "Where should " + slug + " run?\n" +
-		"  1. Repose cloud: " + f.cloudTrial() + "; runs while your laptop is closed\n" +
+		"  1. Repose cloud: " + f.cloudTerms() + "\n" +
 		"  2. Your own hardware: " + f.ownTerms() + "\n" +
-		"     on a Linux box or Mac mini you leave on\n" +
-		"Choose 1 or 2: "
+		"     on a Linux box or Mac mini you leave on\n"
 }
+
+const firstRunPrompt = "Choose 1 or 2: "
 
 // refusal is the run's exit 7 when nobody can answer the question: two
 // plain lines naming both ways in (I-1724's shape), short enough for the
@@ -144,9 +193,9 @@ const unlimitedHosts = 2147483647
 
 // firstRunPlace is the question and what the answer starts. On a first
 // run it ends in one of two ways: true, the create should be sent again
-// (a plan was bought, or a host joined), or an error, the exit 7 that
-// names both ways in. false, nil is not a first run, and the caller goes
-// on as before (waitForPlan).
+// (a cloud plan was bought, or a host joined), or an error, the exit 7
+// that names both ways in. false, nil is not a first run, and the caller
+// goes on as before (waitForPlan).
 func firstRunPlace(ctx context.Context, e *Env, slug string, pr *progress) (bool, error) {
 	f, ok := firstRunOf(ctx, e)
 	if !ok {
@@ -158,10 +207,14 @@ func firstRunPlace(ctx context.Context, e *Env, slug string, pr *progress) (bool
 	if pr != nil {
 		pr.Fail()
 	}
+	_, _ = fmt.Fprint(e.ErrOut, f.question(slug))
 	for {
-		answer, err := firstRunAsk(ctx, e, f.question(slug))
+		answer, eof, err := firstRunAsk(ctx, e, firstRunPrompt)
 		if err != nil {
 			return false, err
+		}
+		if eof {
+			return false, f.refusal(slug)
 		}
 		switch strings.TrimSpace(answer) {
 		case "1":
@@ -172,46 +225,64 @@ func firstRunPlace(ctx context.Context, e *Env, slug string, pr *progress) (bool
 			if !ok {
 				return false, f.refusal(slug)
 			}
-			return true, nil
+			if !ownPlanOnly(ctx, e) {
+				return true, nil
+			}
+			// Own hardware bought from the cloud's choice: it runs
+			// nothing on repose's servers, so the run goes on as the
+			// second choice does (the api refuses the create with "no
+			// host of your own yet" until a host joins).
+			f.freeHosts = 1
+			return waitForFirstHost(ctx, e, f, true, pr)
 		case "2":
-			return waitForFirstHost(ctx, e, f, slug, pr)
+			return waitForFirstHost(ctx, e, f, false, pr)
 		case "":
-			// EOF, or Enter alone: nobody chose.
-			return false, f.refusal(slug)
+			// Enter alone: ask again.
+		default:
+			_, _ = fmt.Fprintln(e.ErrOut, "Type 1 or 2.")
 		}
 	}
+}
+
+// ownPlanOnly is whether the account's plan is Own hardware, which sells
+// no memory on repose's servers.
+func ownPlanOnly(ctx context.Context, e *Env) bool {
+	me, err := e.Client.GetMe(ctx)
+	return err == nil && me.Billing.Plan != nil && *me.Billing.Plan == "own"
 }
 
 // waitForFirstHost is the second choice: the step to take on the Linux
 // box or Mac mini, and a wait until a host of the account's appears, so
 // the run goes on there (I-1700 waits from then on for it to finish
 // installing). Without the Free plan the step starts at the Own hardware
-// checkout, which the billing page opens for.
-func waitForFirstHost(ctx context.Context, e *Env, f firstRun, slug string, pr *progress) (bool, error) {
-	if f.freeHosts == 0 {
+// checkout, which the billing page opens for. The wait reads the plan
+// too: a cloud plan bought on that page instead runs the machine there
+// at once. planned is true when Own hardware is already the account's.
+func waitForFirstHost(ctx context.Context, e *Env, f firstRun, planned bool, pr *progress) (bool, error) {
+	step := "install repose (" + cliInstallLine + "), then run repose host add."
+	switch {
+	case planned:
+		_, _ = fmt.Fprintln(e.ErrOut, "Own hardware runs machines on a host of your own. On your Linux box or Mac mini, "+step)
+	case f.freeHosts == 0:
 		opts := loginOptsFromEnv(false, false)
 		if browserAvailable(opts.NoBrowser, opts.GuestEnv, opts.Display, opts.GOOS) {
 			_ = openForPlan(billingURL)
 		}
-		_, _ = fmt.Fprintf(e.ErrOut, "Choose Own hardware at %s, then run repose host add on your Linux box or Mac mini.\n", billingURL)
-	} else {
-		_, _ = fmt.Fprintln(e.ErrOut, "Run repose host add on your Linux box or Mac mini.")
+		_, _ = fmt.Fprintf(e.ErrOut, "Choose Own hardware at %s. Then, on your Linux box or Mac mini, %s\n", billingURL, step)
+	default:
+		_, _ = fmt.Fprintln(e.ErrOut, "On your Linux box or Mac mini, "+step)
 	}
-	switch {
-	case macIsLaptop():
-		_, _ = fmt.Fprintln(e.ErrOut, "To use this MacBook instead, run repose host add here; closing its lid puts its machines to sleep.")
-	case onAppleSilicon() || onLinuxX86():
-		_, _ = fmt.Fprintln(e.ErrOut, "To use this computer instead, run repose host add here.")
+	if l := thisComputerLine(); l != "" {
+		_, _ = fmt.Fprintln(e.ErrOut, l)
 	}
-	const waiting = "Waiting for your host to finish installing"
+	const waiting = "Waiting for a host to join your account"
 	if pr == nil {
 		_, _ = fmt.Fprintln(e.ErrOut, waiting+"...")
 	} else {
 		pr.Phase(waiting, "")
 		defer pr.End()
 	}
-	deadline := time.Now().Add(hostWaitMax)
-	for time.Now().Before(deadline) {
+	for {
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
@@ -224,9 +295,26 @@ func waitForFirstHost(ctx context.Context, e *Env, f firstRun, slug string, pr *
 			}
 			return false, err
 		}
-		if len(hosts) > 0 {
+		if liveHosts(hosts) > 0 {
 			return true, nil
 		}
+		if planned {
+			continue
+		}
+		me, err := e.Client.GetMe(ctx)
+		if err != nil {
+			if transientAPIError(err) {
+				continue
+			}
+			return false, err
+		}
+		if hasPlan(me) {
+			if me.Billing.Plan == nil || *me.Billing.Plan != "own" {
+				// A cloud plan, bought on the page this opened: the
+				// machine runs there now.
+				return true, nil
+			}
+			planned = true
+		}
 	}
-	return false, exitf(ExitPaymentRequired, "No host joined your account in time for %s. Run repose run again once one has.", slug)
 }
