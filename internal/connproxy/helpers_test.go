@@ -219,3 +219,11 @@ func (r *rig) lastOutcome() string {
 	}
 	return ""
 }
+
+func httptestRequest(method, path, body string) *http.Request {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.ContentLength = int64(len(body))
+	return r
+}
+
+func newRecorder() *httptest.ResponseRecorder { return httptest.NewRecorder() }

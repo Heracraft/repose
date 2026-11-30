@@ -32,9 +32,12 @@ type Server struct {
 	// redirect; tests put a transport that reaches their double.
 	Upstream http.RoundTripper
 	Events   EventSink
-	Log      *slog.Logger
-	Metrics  *Metrics
-	Now      func() time.Time
+	// Egress sums each project's relayed bytes per minute for the api
+	// (DECISIONS I-1864); nil counts nothing.
+	Egress  *Egress
+	Log     *slog.Logger
+	Metrics *Metrics
+	Now     func() time.Time
 	// Caller names the client certificate's common name; nil reads it
 	// from the verified TLS chain (production). A test of the routes
 	// alone may set it.

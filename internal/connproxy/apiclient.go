@@ -112,3 +112,8 @@ func (c *APIClient) PostKey(ctx context.Context, row cpc.KeyRow) error {
 func (c *APIClient) Event(ctx context.Context, ev cpc.Event) error {
 	return c.do(ctx, http.MethodPost, cpc.APIPathEvents, ev, nil)
 }
+
+// Events posts a batch of events in one call (the minute's egress).
+func (c *APIClient) Events(ctx context.Context, evs []cpc.Event) error {
+	return c.do(ctx, http.MethodPost, cpc.APIPathEvents, cpc.EventsRequest{Events: evs}, nil)
+}

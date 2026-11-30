@@ -380,11 +380,11 @@ outcomes, sizes and durations, never the request.
 
 | Line (`event`) | Where | Fields |
 |---|---|---|
-| `connector_proxy_request` | proxy, every relayed request | `outcome`, `status`, `host_id`, `guest_id`, `connector_id`, `project_id`, `grant_id`, `sid`, `bytes_in`, `bytes_out`, `duration_ms` |
+| `connector_proxy_request` | proxy, every relayed request | `outcome`, `status`, `host_id`, `guest_id`, `connector_id`, `project_id`, `grant_id`, `sid`, `bytes_out` (sent to the provider), `bytes_in` (its answer), `duration_ms` |
 | `connector_proxy_manage` | proxy, every management call from the api | `route` (`/v1/check`, `/v1/mint`, ...), `outcome` (`ok` or the error code) |
 | `connector_proxy_key` | proxy, start and rotation | `outcome` (`created`, `unwrapped`, `rotated`, `retry`, `rotate_failed`), `key_id`, `cert_fingerprint` (the public key's) |
 | `connector_proxy_state` | proxy, the 5 s pull of the api's lists | `outcome` (`pull_failed` once when it starts failing, `fresh` when it recovers) |
-| `connector_proxy_event` | proxy, an `auth_failed` it could not post | `connector_id` |
+| `connector_proxy_event` | proxy, an `auth_failed` or a minute's egress it could not post | `outcome` (`post_failed`, `egress_post_failed`, `egress_posted`), `connector_id` |
 | `connector_forward` | hostd, per guest | `guest_id`, `outcome` (`bound`, `closed`, `relayed`, `proxy_unreachable`, `busy`, `bad_request`, `bind_failed`), `status`, bytes, `duration_ms` |
 | `connector_auth_failed` | hostd | `connector_id`: a direct connector's provider refused guestd's token |
 
@@ -397,6 +397,8 @@ their own), `expired`, `revoked`, `discovery` (an OAuth path, answered
 marks it broken), `upstream_error` (the provider did not answer, or its
 address is not public), `bad_request`, `forbidden` (a certificate that
 may not use the route).
+
+Each project's relayed bytes go to the api once a minute as `egress` events and count toward its egress (I-1864).
 
 **Never in these lines:** the request's path or query (a path can name a
 tenant's resources), any header, the body, the connector's name (the

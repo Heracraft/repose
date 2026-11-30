@@ -147,3 +147,63 @@ func TestBaseURLPath(t *testing.T) {
 		t.Fatal("a base URL with a query was taken")
 	}
 }
+
+type poster struct {
+	mu   sync.Mutex
+	fail bool
+	got  [][]cpc.Event
+}
+
+func (p *poster) Events(_ context.Context, evs []cpc.Event) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fail {
+		return io.ErrUnexpectedEOF
+	}
+	p.got = append(p.got, evs)
+	return nil
+}
+
+// TestEgressPerProjectMinute (I-1864): each allowed request's bytes are
+// summed per project per minute, out what the guest sent the provider and
+// in what it answered; finished minutes post in one batch; a batch the api
+// did not take is posted with the next; refused requests count nothing.
+func TestEgressPerProjectMinute(t *testing.T) {
+	r := newRig(t, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		_, _ = io.WriteString(w, strings.Repeat("a", 1000))
+	}))
+	p := &poster{}
+	r.s.Egress = NewEgress(p, r.s.Log)
+	child := r.child(nil)
+	post := func(body string) {
+		req := httptestRequest("POST", "/r/"+conn1+"/mcp", body)
+		req.Header.Set(connectors.HeaderSource, "guest="+guest1)
+		req.Header.Set(connectors.HeaderSealed, string(child))
+		w := newRecorder()
+		r.s.ServeHTTP(w, req)
+	}
+	post(strings.Repeat("b", 100))
+	post(strings.Repeat("b", 50))
+	r.do("GET", "/r/"+conn1+"/x", []byte("not a box"), nil) // refused: counts nothing
+	minute1 := r.clock().Unix() - r.clock().Unix()%60
+	p.fail = true
+	if err := r.s.Egress.Flush(context.Background(), r.clock().Add(time.Minute)); err == nil {
+		t.Fatal("a failed post reported success")
+	}
+	r.advance(time.Minute)
+	r.lists.Set(cpc.State{Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}}})
+	post(strings.Repeat("b", 10))
+	p.fail = false
+	if err := r.s.Egress.Flush(context.Background(), r.clock().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.got) != 1 || len(p.got[0]) != 2 {
+		t.Fatalf("batches %v", p.got)
+	}
+	e0, e1 := p.got[0][0], p.got[0][1]
+	if e0.Kind != cpc.EventEgress || e0.ProjectID != proj || e0.At != minute1 || e0.BytesOut != 150 || e0.BytesIn != 2000 || e1.At != minute1+60 || e1.BytesOut != 10 || e1.BytesIn != 1000 {
+		t.Fatalf("events %+v %+v", e0, e1)
+	}
+	t.Logf("one batch after a failed post: %+v | %+v", e0, e1)
+}

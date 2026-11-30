@@ -215,7 +215,9 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 		}
 	}
 
-	srv := &connproxy.Server{Ring: ring, Lists: lists, Upstream: connproxy.PublicTransport(), Events: api, Log: log, Metrics: metrics}
+	egress := connproxy.NewEgress(api, log)
+	go egress.Run(ctx)
+	srv := &connproxy.Server{Ring: ring, Lists: lists, Upstream: connproxy.PublicTransport(), Events: api, Egress: egress, Log: log, Metrics: metrics}
 	hs := &http.Server{
 		Addr: cfg.Listen, Handler: srv, TLSConfig: connproxy.TLSConfig(srvCert, pool),
 		// Headers within 10 s; no write timeout, since a relayed MCP

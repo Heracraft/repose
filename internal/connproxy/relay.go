@@ -69,15 +69,20 @@ type relayed struct {
 	host, guest, connector, project, grant, sid string
 	outcome                                     string
 	status                                      int
-	bytesIn, bytesOut                           int64
-	start                                       time.Time
+	// toProvider is the request body sent upstream, fromProvider the
+	// answer: bytes_out and bytes_in, as the egress event counts them.
+	toProvider, fromProvider int64
+	start                    time.Time
 }
 
 func (s *Server) finish(rl *relayed) {
-	s.Metrics.relayed(rl.outcome, rl.bytesIn, rl.bytesOut)
+	s.Metrics.relayed(rl.outcome, rl.fromProvider, rl.toProvider)
+	if rl.project != "" && rl.outcome == OutcomeAllowed {
+		s.Egress.Add(rl.project, rl.fromProvider, rl.toProvider, s.now())
+	}
 	s.log().Info("relayed request", "event", "connector_proxy_request", "outcome", rl.outcome, "status", rl.status,
 		"host_id", rl.host, "guest_id", rl.guest, "connector_id", rl.connector, "project_id", rl.project,
-		"grant_id", rl.grant, "sid", rl.sid, "bytes_in", rl.bytesIn, "bytes_out", rl.bytesOut,
+		"grant_id", rl.grant, "sid", rl.sid, "bytes_in", rl.fromProvider, "bytes_out", rl.toProvider,
 		"duration_ms", s.now().Sub(rl.start).Milliseconds())
 }
 
@@ -226,7 +231,7 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	// 8. The dial: public addresses only, no redirect followed.
 	resp, err := s.Upstream.RoundTrip(out)
 	if counted != nil {
-		rl.bytesIn = counted.n
+		rl.toProvider = counted.n
 	}
 	if err != nil {
 		var mbe *http.MaxBytesError
@@ -255,7 +260,7 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	w.WriteHeader(resp.StatusCode)
 	rl.status = resp.StatusCode
 	rl.outcome = OutcomeAllowed
-	rl.bytesOut, _ = streamCopy(w, resp.Body) // a reset from either side ends the copy; the bytes so far are counted
+	rl.fromProvider, _ = streamCopy(w, resp.Body) // a reset from either side ends the copy; the bytes so far are counted
 	s.finish(rl)
 }
 

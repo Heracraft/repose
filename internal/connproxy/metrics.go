@@ -33,7 +33,7 @@ func NewMetrics(age func() float64) *Metrics {
 	m.requests = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "repose_connector_proxy_requests_total",
 		Help: "Relayed requests by outcome (allowed, stale, bad_seal, bad_mac, revoked, expired, wrong_guest, upstream_401, ...)."}, []string{"result"})
 	m.bytes = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "repose_connector_proxy_bytes_total",
-		Help: "Relayed bytes: in is what guests sent upstream, out what came back."}, []string{"direction"})
+		Help: "Relayed bytes: out is what guests sent to providers, in what providers answered."}, []string{"direction"})
 	m.discover = prometheus.NewCounter(prometheus.CounterOpts{Name: "repose_connector_proxy_discovery_total",
 		Help: "Requests to an OAuth discovery or registration path, answered 404 here (DECISIONS I-1850)."})
 	m.refused = prometheus.NewCounter(prometheus.CounterOpts{Name: "repose_connector_proxy_forbidden_total",
@@ -54,7 +54,7 @@ func NewMetrics(age func() float64) *Metrics {
 // Handler serves /metrics.
 func (m *Metrics) Handler() http.Handler { return m.reg.Handler() }
 
-func (m *Metrics) relayed(outcome string, in, out int64) {
+func (m *Metrics) relayed(outcome string, in, out int64) { // in: from the provider; out: to it
 	if m == nil {
 		return
 	}
