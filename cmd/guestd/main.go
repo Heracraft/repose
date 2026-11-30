@@ -16,6 +16,9 @@ import (
 	"syscall"
 
 	"github.com/heracraft/repose/internal/guestd"
+	"github.com/heracraft/repose/internal/guestd/authshare"
+	"github.com/heracraft/repose/internal/guestd/sample"
+	"github.com/heracraft/repose/internal/guestd/sysdep"
 	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/vsockrpc"
 )
@@ -37,6 +40,20 @@ func run() error {
 			return nil
 		case "call":
 			return runCall(os.Args[2:])
+		case "auth-rebind":
+			// hostd's rebind of the Claude login file after a restore on
+			// a Mac (DECISIONS I-1666, I-1780): the same swap the keeper
+			// makes, a fresh bind beneath the old one, never a moment
+			// with the login path unmounted.
+			if err := authshare.Swap(sysdep.Paths{}); errors.Is(err, authshare.ErrUnreadable) {
+				fmt.Fprintln(os.Stderr, "guestd:", err)
+				os.Exit(3) // hostd's script binds the old way
+			} else if err != nil {
+				return err
+			}
+			return nil
+		case sample.InboxSubcommand:
+			os.Exit(runClaudeInbox(os.Stdin))
 		}
 	}
 

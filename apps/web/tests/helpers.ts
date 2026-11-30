@@ -285,7 +285,7 @@ export async function setSay(
 		reply?: string;
 		replyMs?: number;
 		/** A dialog on the agent's screen that refuses the message (I-1764). */
-		dialog?: 'trust' | 'mcp';
+		dialog?: 'trust' | 'mcp' | 'question';
 	} = {}
 ): Promise<void> {
 	const res = await fetch(`${adminURL()}/say`, {

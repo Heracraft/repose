@@ -101,7 +101,7 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 the watching state and its clipboard panel; "copy" is handed to the page as the
 //	                 machine's own cut-text. GET /desktop -> f.DesktopPastes, what Send sent (I-1216)
 //	POST /say        {"agents": ["claude","codex-2"], "state": delivered|waiting, "replaced": bool,
-//	                 "reply": "text", "reply_ms": 1500, "dialog": trust|mcp}
+//	                 "reply": "text", "reply_ms": 1500, "dialog": trust|mcp|question}
 //	                 -> f.SetSayAgents, f.SetSayState, f.SetSayReply and f.SetSayDialog: which agents
 //	                 the machines run, what a `repose say` is answered with (I-1144), the turn-ended
 //	                 event a delivered message gets back after reply_ms (I-1604; empty reply: none),

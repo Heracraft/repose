@@ -429,7 +429,9 @@ says         (id pk, project_id fk, user_id fk,   -- `repose say` (0039, I-1144)
                                    -- and waits on it, the grpc one claims it (sending),
                                    -- delivers it and writes the machine's answer back.
                                    -- A waiting row becomes delivered on the machine's
-                                   -- agent_prompted event
+                                   -- agent_prompted event, and failed (error at_dialog,
+                                   -- refusal the machine's sentence) on its
+                                   -- agent_not_prompted event (I-1764)
               replaced bool,       -- a message was still waiting in that window (0040)
               error text null,     -- a few words on failed, never the machine's message
               refusal text null,   -- the machine's own sentence naming the agent windows,

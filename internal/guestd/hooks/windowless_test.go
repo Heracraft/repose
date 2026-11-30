@@ -118,16 +118,19 @@ func TestWindowlessHooksGoToTheAgentSink(t *testing.T) {
 	}
 }
 
-// TestWindowedSessionHooksChangeNothing: a session hook with a window is
-// answered and goes nowhere, and a window's completion is unchanged.
-func TestWindowedSessionHooksChangeNothing(t *testing.T) {
+// TestWindowedSessionHooks: a window's SessionStart reaches the sink
+// with no summary, since it is what marks a Claude Code at its prompt
+// (cr-say P2-2, I-1764); its SessionEnd goes nowhere; a window's
+// completion is unchanged; neither reaches the agent registry.
+func TestWindowedSessionHooks(t *testing.T) {
 	s, rec, c := newHookServer(t, nil)
 	s.SetProcRoot(desktopProc(t))
 	ar := &agentRecorder{}
 	s.SetAgentSink(ar.sink)
 	post(t, c, `{"agent":"claude","kind":"session_start","window":"claude"}`)
+	post(t, c, `{"agent":"claude","kind":"session_end","window":"claude"}`)
 	post(t, c, `{"agent":"claude","kind":"completed","summary":"done","window":"claude"}`)
-	if got := rec.all(); len(got) != 1 || got[0] != "claude|claude|completed|done" {
+	if got := rec.all(); len(got) != 2 || got[0] != "claude|claude|session_start|" || got[1] != "claude|claude|completed|done" {
 		t.Fatalf("old sink = %v", got)
 	}
 	if got := ar.all(); len(got) != 0 {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ProjectEvent, Say } from '$lib/api/types';
-import { agentVerb, mergeThread, pickWindow, sayLine } from './thread';
+import { agentVerb, mergeThread, pickWindow, sayKey, sayLine, sayable } from './thread';
 
 const say = (id: string, at: string, s: Partial<Say> = {}): Say => ({
 	id,
@@ -92,5 +92,44 @@ describe('pickWindow', () => {
 			[ev('e1', '2026-11-24T10:00:00Z', { agent: 'codex', window: 'codex-2' })]
 		);
 		expect(pickWindow(agents, t)).toBe('codex-2');
+	});
+});
+
+// I-1766: a Claude Code with no terminal takes a message through its
+// inbox, addressed by its agent_id; any other agent outside a terminal
+// takes none.
+describe('a windowless agent', () => {
+	const tmux = {
+		agent: 'claude',
+		window: 'claude',
+		state: 'idle',
+		agent_id: 'a5f0c2e19b7d4a630',
+		terminal: 'tmux:claude'
+	};
+	const desktop = {
+		agent: 'claude',
+		window: '',
+		state: 'idle',
+		agent_id: 'a3e81b07c4d29f560',
+		terminal: ''
+	};
+	it('is addressed by its agent_id', () => {
+		expect(sayKey(desktop)).toBe('a3e81b07c4d29f560');
+		expect(sayKey(tmux)).toBe('claude');
+		expect(sayKey({ agent: 'claude', window: '', state: 'idle' })).toBe('claude');
+	});
+	it('takes a message only when it is Claude Code', () => {
+		expect(sayable(desktop)).toBe(true);
+		expect(sayable({ ...desktop, agent: 'codex' })).toBe(false);
+		expect(sayable(tmux)).toBe(true);
+	});
+	it('is the pick when it spoke last, and a window of that name wins', () => {
+		const t = mergeThread(
+			[],
+			[ev('e1', '2026-11-24T10:00:00Z', { agent: 'claude', window: 'claude' })]
+		);
+		expect(pickWindow([desktop], t)).toBe('a3e81b07c4d29f560');
+		expect(pickWindow([desktop, tmux], t)).toBe('claude');
+		expect(pickWindow([desktop, tmux], [], 'a3e81b07c4d29f560')).toBe('a3e81b07c4d29f560');
 	});
 });

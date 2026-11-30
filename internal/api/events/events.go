@@ -74,6 +74,13 @@ var notifyKinds = map[string]bool{
 // agent's terminal (DECISIONS I-1144).
 const KindAgentPrompted = "agent_prompted"
 
+// KindAgentNotPrompted is the machine saying a `repose say` that waited
+// for a turn's end was dropped without going in (DECISIONS I-1764): a
+// dialog was on the screen, the window closed, or tmux kept refusing.
+// It ends the waiting message with its summary, the sentence the sender
+// reads, and is not stored as an event.
+const KindAgentNotPrompted = "agent_not_prompted"
+
 // agent_prompted (DECISIONS I-1144) is here too: the machine is the only
 // one that knows when a `repose say` actually went into the terminal,
 // because a message sent mid-turn waits for the end of the turn. It
@@ -199,11 +206,13 @@ type Ingest struct {
 	triggerDone func(ctx context.Context, runID uuid.UUID)
 }
 
-// SayHandler is internal/api/say's Delivered: the machine typed a
-// `repose say` into an agent's terminal (DECISIONS I-1144), which is
-// what closes a says row that was stored waiting. nil does nothing.
+// SayHandler is internal/api/say's Delivered and NotDelivered: the
+// machine typed a `repose say` into an agent's terminal (DECISIONS
+// I-1144), or dropped one that waited (I-1764), which is what closes a
+// says row that was stored waiting. nil does nothing.
 type SayHandler interface {
 	Delivered(ctx context.Context, projectID uuid.UUID, window string)
+	NotDelivered(ctx context.Context, projectID uuid.UUID, window, why string)
 }
 
 // SetQuestions installs the question store (before serving).
@@ -582,6 +591,12 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 			return true
 		}
 		kind := e.AgentEvent.Kind
+		if kind == KindAgentNotPrompted {
+			if i.says != nil {
+				i.says.NotDelivered(ctx, p.ID, store.CleanText(e.AgentEvent.TmuxWindow, MaxWindow), store.CleanText(e.AgentEvent.Summary, MaxSummary))
+			}
+			return true
+		}
 		if !GuestKinds[kind] {
 			kind = "error"
 		}

@@ -114,10 +114,23 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 		w.mu.Unlock()
 		return out, nil
 	}
-	window, err := w.sayWindow(r.Window, runs)
+	window, inbox, err := w.sayWindow(r.Window, runs)
 	if err != nil {
 		w.mu.Unlock()
 		return SayOutcome{}, err
+	}
+	if inbox != nil {
+		// A Claude Code with no terminal: posted to its own inbox, at
+		// once, whatever its state, since Claude Code queues it itself
+		// (DECISIONS I-1766).
+		to := inboxTarget{proc: inbox.ID, agent: inbox.Agent, socket: inbox.Inbox, pid: inbox.pid}
+		w.mu.Unlock()
+		out, err := w.sayInbox(ctx, r, to)
+		if err != nil {
+			return SayOutcome{}, err
+		}
+		w.rememberSay(r.ID, out)
+		return out, nil
 	}
 	ws := w.windows[window]
 	if ws.source == multiplexer.Herdr {
@@ -125,6 +138,14 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 		// herdr's panes are written through herdr's own socket, not
 		// tmux, and guestd only reads from it today.
 		return SayOutcome{}, sysdep.Invalid("%s runs under herdr, which repose say does not reach yet", window)
+	}
+	if _, hooked := w.hooks[keyFor(ws)]; ws.born && ws.agent == "claude" && !hooked {
+		// A Claude Code this guestd saw start has sent no SessionStart:
+		// it is at its trust dialog or its setup screens, which an Enter
+		// answers (cr-say P2-2, I-1764). Refused, as a dialog is.
+		slug := w.slugs.Slug()
+		w.mu.Unlock()
+		return SayOutcome{}, atDialog(slug, window, agentprompt.ExitSetupScreen)
 	}
 	prev := w.pending[window]
 	replaced := prev != nil && prev.id != r.ID
@@ -138,13 +159,13 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 
 	out := SayOutcome{State: SayWaiting, Window: window, Replaced: replaced}
 	if ready {
-		switch d := w.deliverSay(ctx, slug, window); {
+		switch d := w.deliverSay(ctx, slug, window, false); {
 		case d.ok:
 			out.State = SayDelivered
 		case d.dialog != 0:
 			// Not remembered: a resent command reads the screen again,
 			// and the user may have answered the dialog by then.
-			return SayOutcome{}, atDialog(window, d.dialog)
+			return SayOutcome{}, atDialog(slug, window, d.dialog)
 		}
 	}
 	w.rememberSay(r.ID, out)
@@ -152,21 +173,31 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 }
 
 // atDialog is the refusal for a message the submit script did not type
-// because the window's screen showed a dialog (agentprompt.Guard): the
-// Enter would have answered it, and Claude Code's folder trust dialog
-// answers "No, exit" (ENG-232, DECISIONS I-1764).
-func atDialog(window string, exit int) error {
-	what := "whether you trust the folder it started in"
-	if exit == agentprompt.ExitMCPDialog {
-		what = "whether to use an MCP server from the checkout's .mcp.json"
+// because the window's screen showed a dialog an Enter would answer
+// (agentprompt.Guard), or because its Claude Code has not reached its
+// prompt yet: Claude Code's folder trust dialog answers "No, exit", and
+// AskUserQuestion takes option 1 for the user (ENG-232, cr-say, DECISIONS
+// I-1764). It names the dialog and the command that reaches it.
+func atDialog(slug, window string, exit int) error {
+	attach := "`repose attach " + slug + " -w " + window + "`"
+	switch exit {
+	case agentprompt.ExitMCPDialog:
+		return sysdep.Errf(CodeAtDialog, "%s is asking whether to use an MCP server from the checkout's .mcp.json, so your message was not typed. Answer it with %s, then send the message again", window, attach)
+	case agentprompt.ExitQuestionDialog:
+		return sysdep.Errf(CodeAtDialog, "%s is asking you a question in its terminal, so your message was not typed. Answer it with %s, then send the message again", window, attach)
+	case agentprompt.ExitSetupScreen:
+		return sysdep.Errf(CodeAtDialog, "%s has not finished starting, so your message was not typed. Finish its setup with %s, then send the message again", window, attach)
 	}
-	return sysdep.Errf(CodeAtDialog, "%s is asking %s, so your message was not typed. Answer it in its terminal, then send the message again", window, what)
+	return sysdep.Errf(CodeAtDialog, "%s is asking whether you trust the folder it started in, so your message was not typed. Answer it with %s, then send the message again", window, attach)
 }
 
 // saySendable reports whether a message may be typed into an agent in
-// this state. idle is the agent at its prompt; needs_input is the agent
-// at a permission dialog, where typing is how the owner answers. Every
-// other state (working, running, unknown) waits.
+// this state: idle, the agent at its prompt, or needs_input, the agent
+// waiting on the owner. Every other state (working, running, unknown)
+// waits. At needs_input the screen decides: a dialog an Enter answers,
+// which is every one of Claude Code's (AskUserQuestion, plan approval,
+// permission prompts), is refused by the guard (cr-say P1-1); an agent
+// that takes a typed answer gets the text.
 func saySendable(state string) bool {
 	return state == StateIdle || state == StateNeedsInput
 }
@@ -197,7 +228,8 @@ func (w *Watcher) triggerRuns() map[string]bool {
 
 // sayWindow resolves the window a message is for, out of the windows the
 // agents list shows (Signals) and runs, the ones the trigger registry
-// says hold its own runs. The caller holds the lock.
+// says hold its own runs, or the Claude Code with no terminal whose inbox
+// it goes to (inbox, DECISIONS I-1766). The caller holds the lock.
 //
 // An empty name means the machine's one agent, whatever its window is
 // called: with several the refusal names them, so the sender picks with
@@ -206,8 +238,11 @@ func (w *Watcher) triggerRuns() map[string]bool {
 // user has an agent of their own: a 03:00 sweep must not turn an ordinary
 // `repose say` into `several_agents` (I-1256). It is still the one agent
 // running when it is the only one, and `--agent t-apply` reaches a run
-// either way.
-func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, error) {
+// either way. A Claude Code outside any terminal with an inbox is one of
+// the user's agents and is named by its agent_id, as `repose ps` shows
+// it, or by "claude" when no window has that name and it is the only
+// such Claude.
+func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, *agentRecord, error) {
 	var all, mine []string
 	for name := range w.windows {
 		all = append(all, name)
@@ -217,27 +252,73 @@ func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, error) {
 	}
 	sort.Strings(all)
 	sort.Strings(mine)
+	inboxes := w.inboxRecords(false)
 	if want != "" {
-		if _, ok := w.windows[want]; !ok {
-			if len(all) == 0 {
-				return "", w.noAgentToType()
-			}
-			return "", sysdep.NotFound("no agent in window %s; the agents here are %s", want, strings.Join(all, ", "))
+		if _, ok := w.windows[want]; ok {
+			return want, nil, nil
 		}
-		return want, nil
+		for _, r := range w.inboxRecords(true) {
+			if w.WireID(r.ID) == want {
+				return "", r, nil
+			}
+		}
+		var named []*agentRecord
+		for _, r := range inboxes {
+			if r.Agent == want {
+				named = append(named, r)
+			}
+		}
+		switch {
+		case len(named) == 1:
+			return "", named[0], nil
+		case len(named) > 1:
+			return "", nil, sysdep.Invalid("%d agents are running: %s. Name one with --agent", len(named), strings.Join(w.inboxNames(named), ", "))
+		case len(all) == 0 && len(inboxes) == 0:
+			return "", nil, w.noAgentToType()
+		}
+		return "", nil, sysdep.NotFound("no agent in window %s; the agents here are %s", want, strings.Join(append(all, w.inboxNames(inboxes)...), ", "))
 	}
 	names := mine
-	if len(names) == 0 {
+	if len(names) == 0 && len(inboxes) == 0 {
 		names = all
 	}
-	switch len(names) {
-	case 0:
-		return "", w.noAgentToType()
-	case 1:
-		return names[0], nil
-	default:
-		return "", sysdep.Invalid("%d agents are running: %s. Name one with --agent", len(names), strings.Join(names, ", "))
+	switch {
+	case len(names)+len(inboxes) == 0:
+		return "", nil, w.noAgentToType()
+	case len(names) == 1 && len(inboxes) == 0:
+		return names[0], nil, nil
+	case len(names) == 0 && len(inboxes) == 1:
+		return "", inboxes[0], nil
 	}
+	list := append(names, w.inboxNames(inboxes)...)
+	return "", nil, sysdep.Invalid("%d agents are running: %s. Name one with --agent", len(list), strings.Join(list, ", "))
+}
+
+// inboxRecords are the registry's Claude Code records that have an
+// inbox, oldest process first; called with mu held. A session under a
+// window's own claude (Remote Control's, I-1772) is left out unless
+// inWindow: the window is how the user names that agent, so it neither
+// joins the unnamed pick nor answers to "claude", and its agent_id
+// still reaches it.
+func (w *Watcher) inboxRecords(inWindow bool) []*agentRecord {
+	var out []*agentRecord
+	for _, r := range w.agents {
+		if r.Agent == "claude" && r.Inbox != "" && (inWindow || !r.InWindow) {
+			out = append(out, r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+// inboxNames are the names a refusal lists inbox records by: the agent_id
+// `--agent` takes, with what it is.
+func (w *Watcher) inboxNames(recs []*agentRecord) []string {
+	out := make([]string, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, w.WireID(r.ID)+" ("+r.Agent+", no terminal)")
+	}
+	return out
 }
 
 // noAgentToType is the refusal when no window has an agent: an agent
@@ -287,13 +368,14 @@ func (w *Watcher) rememberSay(id string, out SayOutcome) {
 // refresh delivers on this refresh.
 func (w *Watcher) drainSays(ctx context.Context, slug string) {
 	w.mu.Lock()
-	var ready []string
+	var ready, gone []string
 	for window := range w.pending {
 		ws, ok := w.windows[window]
 		if !ok {
 			// The window closed with the message still waiting.
 			delete(w.pending, window)
 			w.log.Info("message dropped", "event", "agent_prompted", "window", window, "reason", "window_gone")
+			gone = append(gone, window)
 			continue
 		}
 		if saySendable(ws.state) {
@@ -303,14 +385,18 @@ func (w *Watcher) drainSays(ctx context.Context, slug string) {
 	sort.Strings(ready)
 	w.mu.Unlock()
 
+	for _, window := range gone {
+		w.emit.AgentEvent(AgentOf(window), window, KindAgentNotPrompted,
+			window+" closed before your message went in")
+	}
 	for _, window := range ready {
-		w.deliverSay(ctx, slug, window)
+		w.deliverSay(ctx, slug, window, true)
 	}
 }
 
 // delivery is what deliverSay did: ok when the message went in; dialog
-// is agentprompt's ExitTrustDialog or ExitMCPDialog when the window
-// showed that dialog, nothing was typed and the message is dropped.
+// is agentprompt.Guard's exit when the window showed a dialog, nothing
+// was typed and the message is dropped.
 type delivery struct {
 	ok     bool
 	dialog int
@@ -321,8 +407,10 @@ type delivery struct {
 // (agentprompt.Guard), so a dialog on it is never typed into. On success it emits the agent_prompted
 // event, which records the delivery, its sender and its window, and
 // never the text. A failure is retried at the next refresh, SayTries
-// times, and then dropped with a log line.
-func (w *Watcher) deliverSay(ctx context.Context, slug, window string) delivery {
+// times, and then dropped with a log line and the agent_not_prompted
+// event, which ends the message's row; drained says a refresh delivers
+// it, not Say, whose own refusal reaches the sender.
+func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained bool) delivery {
 	w.mu.Lock()
 	p := w.pending[window]
 	ws := w.windows[window]
@@ -366,14 +454,19 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string) delivery 
 		w.emit.AgentEvent(agent, window, KindAgentPrompted, sender)
 		return delivery{ok: true}
 	}
-	if err == nil && (res.ExitCode == agentprompt.ExitTrustDialog || res.ExitCode == agentprompt.ExitMCPDialog) {
+	if err == nil && guardExit(res.ExitCode) {
 		// Nothing was typed. The message is dropped, not retried: the
 		// dialog waits for the user, and a message typed after they
-		// answer it would land in a session they have moved on in.
+		// answer it would land in a session they have moved on in. Say
+		// tells the sender itself; a message that waited for the turn's
+		// end is ended through the event.
 		delete(w.pending, window)
 		w.mu.Unlock()
 		w.log.Warn("message not delivered", "event", "agent_prompted", "agent", agent, "window", window,
 			"reason", CodeAtDialog, "dropped", true)
+		if drained {
+			w.emit.AgentEvent(agent, window, KindAgentNotPrompted, atDialog(slug, window, res.ExitCode).Error())
+		}
 		return delivery{dialog: res.ExitCode}
 	}
 	// A failure is retried at the next refresh, SayTries times, unless
@@ -398,7 +491,24 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string) delivery 
 	}
 	level("message not delivered", "event", "agent_prompted", "agent", agent, "window", window,
 		"reason", reason, "tries", tries, "dropped", give)
+	if give {
+		why := window + " did not take your message"
+		if notSubmitted {
+			why = "your message is typed into " + window + " but was not sent; press Enter in its terminal"
+		}
+		w.emit.AgentEvent(agent, window, KindAgentNotPrompted, why)
+	}
 	return delivery{}
+}
+
+// guardExit reports whether a submit script's exit is agentprompt.Guard
+// refusing a dialog.
+func guardExit(code int) bool {
+	switch code {
+	case agentprompt.ExitTrustDialog, agentprompt.ExitMCPDialog, agentprompt.ExitQuestionDialog, agentprompt.ExitSetupScreen:
+		return true
+	}
+	return false
 }
 
 // sayTarget is the tmux target of one agent window, named exactly so a

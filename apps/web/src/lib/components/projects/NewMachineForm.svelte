@@ -164,7 +164,7 @@
 	let hostFull = $derived.by(() => {
 		const h = target;
 		if (!h || h.state !== 'ready') return '';
-		// A Mac without the appliance starts a machine against the room its
+		// A Mac host starts a machine against the room its
 		// running machines leave, down to 2 GB (I-1666, review-dash-2 P3 8).
 		if (h.room_bytes !== undefined && h.room_bytes < 2 * 1024 * 1024 * 1024)
 			return `${h.name}'s running machines hold the memory it gives its machines.`;

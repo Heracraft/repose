@@ -60,8 +60,13 @@ agents     claude (no terminal) working
 ```
 
 It counts for the stop question and the rest rule as a window's agent
-does, and its process is OOM-protected. `repose say` and `attach -w`
-refuse it with a sentence that says where it runs. The model and its
+does, and its process is OOM-protected. `attach -w` refuses it with a
+sentence that says where it runs. `repose say` posts to it through Claude
+Code's own per-session inbox when it is a Claude Code whose hooks gave the
+socket, named by its `agent_id` or by `claude`, and refuses any other with
+that sentence (DECISIONS I-1766); the machines set `crossSessionInbound:
+"accept"` where the user's settings say nothing, so the message is not
+held. The model and its
 later stages are in `docs/proposals/2026-11-26-agent-model.md`.
 
 ## The five agents
@@ -439,6 +444,10 @@ window's contents: nothing here reads the window.
   message waits per window and a second replaces it. A delivery is an
   `agent_prompted` event that notifies nobody and carries the sender and
   the window, never the text. `notifications.md` has the whole rule.
+  The screen is read first, and a window that shows a dialog the Enter
+  would answer (Claude Code's folder trust, whose default quits it) is
+  refused in one sentence and typed nothing (I-1764). A Claude Code with
+  no terminal gets it at once through its inbox (I-1766).
 - On the dashboard (DECISIONS I-1604, amending I-1220) the same message
   is written under **Messages** on a project's Overview: one thread of
   the owner's messages (`GET /projects/:id/says`, newest 30) and the

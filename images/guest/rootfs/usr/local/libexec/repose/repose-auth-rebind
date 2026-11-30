@@ -1,0 +1,4 @@
+#!/bin/sh
+# Binds the Claude login file again, beneath the old bind (DECISIONS I-1780);
+# hostd runs it after a restore on a Mac (I-1666).
+exec /usr/local/bin/guestd auth-rebind

@@ -57,7 +57,10 @@ const (
 // agent_prompted is the record that a `repose say` reached the agent's
 // terminal (DECISIONS I-1144): it notifies nobody and its summary is the
 // sender's name, never the message.
-var guestAgentKinds = map[string]bool{"completed": true, "needs_input": true, "error": true, "agent_message": true, "agent_done": true, "agent_prompted": true}
+// agent_not_prompted is a `repose say` that waited for a turn's end and
+// was dropped without going in (DECISIONS I-1764); its summary is the
+// sentence the sender reads.
+var guestAgentKinds = map[string]bool{"completed": true, "needs_input": true, "error": true, "agent_message": true, "agent_done": true, "agent_prompted": true, "agent_not_prompted": true}
 
 // guestWarningKinds are the Warning kinds guestd sends
 // (docs/interfaces/vsock-guestd.md). Any other becomes guestOtherWarning.

@@ -77,7 +77,7 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
 | `/home/dev/.config/herdr/herdr.sock` | herdr's API socket, dev's, made by `herdr server`; guestd connects to it (see "herdr") |
 | `/etc/repose/env` | `TZ=` and `REPOSE_PROJECT=` lines written by guestd at SetupProject, sourced by every shell; the CLI replaces the `TZ=` line (through `sudo`, root 0644, by rename) on `run` and `attach` when the laptop's zone differs (I-198) |
 | `/etc/repose/base-version` | the platform base version string (same as `nixos-version`'s label) |
-| `/etc/repose/claude-settings.json` | the platform hooks (`Notification`, `Stop`, `UserPromptSubmit`, `SessionStart`, `SessionEnd` → `repose-hook`; the last two since I-1676) the Claude wrapper merges into `~/.claude/settings.json`, and the default `permissions.defaultMode: "bypassPermissions"` with `skipDangerousModePermissionPrompt: true` it adds where the user's file has no `defaultMode` (I-250), and `tui: "fullscreen"` it adds where the user's file has no `tui` (I-425). `remoteControlAtStartup: true` is not in this file: `repose-agent-setup claude` adds it to `~/.claude/settings.json` by the same rule, and only while `~/.repose/remote-control` holds `on` (I-1132) |
+| `/etc/repose/claude-settings.json` | the platform hooks (`Notification`, `Stop`, `UserPromptSubmit`, `SessionStart`, `SessionEnd` → `repose-hook`; the last two since I-1676) the Claude wrapper merges into `~/.claude/settings.json`, and the default `permissions.defaultMode: "bypassPermissions"` with `skipDangerousModePermissionPrompt: true` it adds where the user's file has no `defaultMode` (I-250), and `tui: "fullscreen"` it adds where the user's file has no `tui` (I-425), and, on the Ubuntu base, `crossSessionInbound: "accept"` it adds where the user's file has no `crossSessionInbound` (I-1766), so a message `repose say` posts to a Claude Code session's inbox is delivered rather than held. `remoteControlAtStartup: true` is not in this file: `repose-agent-setup claude` adds it to `~/.claude/settings.json` by the same rule, and only while `~/.repose/remote-control` holds `on` (I-1132) |
 | `/etc/repose/mcp.json` | the platform MCP servers (`playwright --cdp-endpoint http://127.0.0.1:9224`, `chrome-devtools --browserUrl http://127.0.0.1:9224`, DECISIONS I-246; on the Ubuntu base also `repose-agents`, `repose-mcp relay`, the agent relay's tools, I-1786) the Claude wrapper merges into `~/.claude.json` `mcpServers`, and `repose_retired`: the entries earlier bases registered (both `--headless`), which the merge replaces when a user's entry is exactly one of them; the source for Claude Code and Codex (through `repose-mcp sync`, or `repose-agent-setup` on a base without it) and for the VM tests. The other agents get the same servers in their own system layer, rows below (DECISIONS I-553) |
 | `/etc/opencode/opencode.json` | `instructions` naming the guide, and no MCP servers: opencode 2 reads this file above the user's, so the platform servers go in `~/.config/opencode/opencode.json` through `repose-mcp sync`, where the user's `disabled: true` on an entry turns it off (I-553, I-1050; a base before I-1050 wrote `mcp.NAME` here, which opencode 2 ignores) |
 | `/etc/gemini-cli/system-defaults.json` | Gemini CLI's system defaults: `mcpServers` with the platform servers (`command` and `args` only), `context.fileName: ["AGENTS.md", "GEMINI.md"]` on the Ubuntu base (I-1758; a user's own `context.fileName` wins) and `security.folderTrust.enabled: false`, since Gemini disables every MCP server in a folder it was not told to trust (I-553). A copied file, root 0644, in a root 0755 directory: Gemini skips a system file whose resolved directory is not root-owned or is group-writable, which a store symlink is |
@@ -1542,9 +1542,16 @@ unit's script is `/usr/local/libexec/repose/repose-claude-auth`) compares
 the two every 15 s with `stat`, never opening either (DECISIONS I-1780):
 when `~/.claude/.credentials.json` is on the share's filesystem but is
 another inode than the share's file, or a deleted one (the share's file
-was replaced by rename), it drops the bind with `umount -l` and runs the
-unit's script again, logged `auth_share` "login file bound again". A
-failed rebind waits 10 minutes before the next try.
+was replaced by rename), it mounts the share's file beneath the stale
+bind (`open_tree` and `move_mount` beneath, Linux 6.5) and then detaches
+the stale one, under `/run/repose/claude-auth-rebind.lock`, so the login
+path is never unmounted; logged `auth_share` "login file bound again" with
+`reason` `replaced` or `deleted`. A failed or still-stale swap waits 10
+minutes before the next try; a kernel without mount-beneath is logged
+once and left for the next restart. `/usr/local/libexec/repose/
+repose-auth-rebind` (`guestd auth-rebind`) makes the same swap for
+hostd's rebind after a restore on a Mac (I-1666); it exits 3 when the
+login path does not resolve at all, and hostd then binds the old way.
 
 `repose-agent-setup claude` sets `hasCompletedOnboarding: true` in
 `~/.claude.json` when `~/.claude/.credentials.json` is a mount point and

@@ -648,6 +648,19 @@ func (s *Service) Delivered(ctx context.Context, projectID uuid.UUID, window str
 	}
 }
 
+// NotDelivered ends the message still waiting for window: the machine
+// dropped it without typing it in (DECISIONS I-1764), and why is the
+// machine's sentence, which names the window and the dialog, never the
+// message. The row goes to `failed` with the reason at_dialog, as a
+// refusal at the send does, so no row stays `waiting` for ever.
+func (s *Service) NotDelivered(ctx context.Context, projectID uuid.UUID, window, why string) {
+	if _, err := s.pool.Exec(ctx,
+		"update says set state = $1, error = $2, refusal = nullif($3, '') where project_id = $4 and tmux_window = $5 and state = $6",
+		StateFailed, codeAtDialog, why, projectID, window, StateWaiting); err != nil {
+		s.log.Warn("message failure not recorded", "event", "agent_prompted", "project_id", projectID.String())
+	}
+}
+
 // fail records why a message never reached the agent. reason is a few
 // words, never a message from the machine, which could carry the text.
 func (s *Service) fail(ctx context.Context, id uuid.UUID, reason string) {
