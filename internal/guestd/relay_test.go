@@ -37,7 +37,7 @@ func writeProc(t *testing.T, h *harness, pid, ppid int, comm string) {
 // through say's script under codex's name, the claude window's turn
 // starts and ends through its hooks, and codex's agent_wait gets that
 // turn's end with the message's id.
-func TestTheRelaySendsThroughSayAndHearsTheTurnEnd(t *testing.T) {
+func TestRelayThroughSay(t *testing.T) {
 	h := newHarness(t, func(h *harness) {
 		h.runner.Match["list-windows"] = sysdep.RunResult{Stdout: []byte("claude\t101\tclaude\t0\ncodex\t201\tcodex\t0\n")}
 	})
@@ -110,7 +110,7 @@ func TestTheRelaySendsThroughSayAndHearsTheTurnEnd(t *testing.T) {
 // the sender's prefix in the posted text; the delivery sets say's mark,
 // so the prompt it starts is not presence (ENG-257); and its turn's end
 // comes back to the sender.
-func TestTheRelayReachesAClaudeWithNoTerminalThroughItsInbox(t *testing.T) {
+func TestRelayToAnInbox(t *testing.T) {
 	h := newHarness(t, func(h *harness) {
 		h.runner.Match["list-windows"] = sysdep.RunResult{Stdout: []byte("codex\t201\tcodex\t0\n")}
 	})
