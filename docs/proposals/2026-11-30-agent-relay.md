@@ -184,13 +184,16 @@ trigger may allow it later with its own setting; not in v1 (owner question 2).
 
 ## 6. Loops (P1-4)
 
-- **Hops.** Every delivery carries a hop count. A turn started by a person (a
-  typed prompt, or an owner's say) is hop 0; a turn a relay delivery started
-  is that delivery's hop; a send is its sender's current hop plus one. A send
-  past hop 6 is refused "this chain of agent messages is 6 long; a person has
-  to start the next one". A woken event counts as a send from its source.
-  guestd knows which turn started from a relay delivery by the same mark
-  presence uses (below).
+- **Hops count `agent_send` chains only** (cr-relay pass 2, ruling). A turn
+  started by a person (a typed prompt, or an owner's say) is hop 0; a turn an
+  `agent_send` delivery started is that delivery's hop; an `agent_send` is its
+  sender's current hop plus one. A send past hop 6 is refused "this chain of
+  agent messages is 6 long; a person has to start the next one". A woken
+  turn-end, needs-input or question event is not a hop and does not change
+  the sender's hop, so an orchestrator that hands out a task, is woken by its
+  end and hands out the next stays at hop 1 however many tasks it runs; the
+  pair budget below is what bounds orchestration. guestd knows which turn an
+  `agent_send` started by a delivery mark (§7).
 - **Budget per pair.** 30 deliveries an hour from one session to another, in
   either direction counted together; then refused "w1 and w2 have sent each
   other 30 messages this hour".
@@ -309,5 +312,5 @@ ENG-246's question 6.
    approval in that session.
 2. **May a trigger run's agent send to other agents?** Recommended: no in v1
    (it reads outside text); a per-trigger setting later.
-3. **The default loop budget.** Recommended: hop 6, 30 a pair an hour, 30 a
+3. **The default loop budget.** Recommended: a chain of 6 `agent_send`s (wakes do not count), 30 a pair an hour, 30 a
    minute per sender.
