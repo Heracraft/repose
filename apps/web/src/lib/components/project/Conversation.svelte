@@ -30,6 +30,8 @@
 		agentVerb,
 		mergeThread,
 		pickWindow,
+		sayable,
+		sayKey,
 		sayLine,
 		type ThreadItem
 	} from '$lib/thread';
@@ -81,12 +83,20 @@
 
 	let running = $derived(project.state === 'running');
 	let agents = $derived<AgentSignal[]>(running ? (project.signals?.agents ?? []) : []);
-	// A message is typed into a terminal; an agent outside one (Claude
-	// Desktop's, I-1676) is listed above and cannot take it.
-	let typable = $derived(agents.filter((a) => !noTerminal(a)));
+	// A message is typed into a terminal, or posted to the inbox of a
+	// Claude Code outside one (Claude Desktop's, I-1766); any other agent
+	// outside a terminal (I-1676) is listed above and cannot take it.
+	let typable = $derived(agents.filter(sayable));
 	let chosen = $state<string | undefined>(undefined);
 	let target = $derived(pickWindow(typable, thread, chosen));
-	let targetAgent = $derived(typable.find((a) => (a.window || a.agent) === target));
+	let targetAgent = $derived(typable.find((a) => sayKey(a) === target));
+	/** The target as the thread and the field name it: an agent with no terminal by its agent's name. */
+	let targetName = $derived(targetAgent && noTerminal(targetAgent) ? targetAgent.agent : target);
+
+	/** How the box names an agent: its window, or "claude · no terminal". */
+	function toLabel(a: AgentSignal): string {
+		return noTerminal(a) ? `${a.agent} · no terminal` : a.window || a.agent;
+	}
 
 	let draft = $state('');
 	let sending = $state(false);
@@ -141,7 +151,12 @@
 		if (!text || sending || !target) return;
 		sending = true;
 		error = undefined;
-		pending = { id: `pending-${Date.now()}`, text, window: target, at: new Date().toISOString() };
+		pending = {
+			id: `pending-${Date.now()}`,
+			text,
+			window: targetName ?? target,
+			at: new Date().toISOString()
+		};
 		draft = '';
 		void grow();
 		try {
@@ -247,7 +262,8 @@
 
 		{#if targetAgent && targetAgent.state === 'working' && thread.at(-1)?.from === 'you'}
 			<p class="working" aria-live="polite">
-				<span class="hk-dot hk-dot--{agentTone('working')}" aria-hidden="true"></span>{target} is working
+				<span class="hk-dot hk-dot--{agentTone('working')}" aria-hidden="true"></span>{targetName} is
+				working
 			</p>
 		{/if}
 
@@ -259,13 +275,13 @@
 				void send();
 			}}
 		>
-			<label class="hk-sr" for="convo-field">Message{target ? ` for ${target}` : ''}</label>
+			<label class="hk-sr" for="convo-field">Message{targetName ? ` for ${targetName}` : ''}</label>
 			<textarea
 				id="convo-field"
 				class="field"
 				rows="1"
 				maxlength={TEXT_CAP}
-				placeholder={off ?? `Message ${target}`}
+				placeholder={off ?? `Message ${targetName}`}
 				disabled={!!off}
 				aria-invalid={error ? 'true' : undefined}
 				aria-describedby={error ? 'convo-error' : undefined}
@@ -279,9 +295,9 @@
 					{#if typable.length > 1}
 						<label for="convo-to" class="hk-sr">To</label>
 						<select id="convo-to" class="to-select" bind:value={() => target, (v) => (chosen = v)}>
-							{#each typable as a (a.window || a.agent)}
-								<option value={a.window || a.agent}
-									>{a.window || a.agent}{agentStateLabel(a.state)
+							{#each typable as a (sayKey(a))}
+								<option value={sayKey(a)}
+									>{toLabel(a)}{agentStateLabel(a.state)
 										? ` · ${agentStateLabel(a.state)}`
 										: ''}</option
 								>
@@ -290,7 +306,7 @@
 					{:else if targetAgent}
 						<span class="to-one">
 							<span class="hk-dot hk-dot--{agentTone(targetAgent.state)}" aria-hidden="true"
-							></span>{target}{agentStateLabel(targetAgent.state)
+							></span>{toLabel(targetAgent)}{agentStateLabel(targetAgent.state)
 								? ` · ${agentStateLabel(targetAgent.state)}`
 								: ''}
 						</span>

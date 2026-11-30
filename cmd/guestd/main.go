@@ -18,6 +18,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd"
 	"github.com/heracraft/repose/internal/guestd/authshare"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
+	"github.com/heracraft/repose/internal/guestd/sample"
 	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/vsockrpc"
 )
@@ -51,6 +52,8 @@ func run() error {
 				return err
 			}
 			return nil
+		case sample.InboxSubcommand:
+			os.Exit(runClaudeInbox(os.Stdin))
 		}
 	}
 

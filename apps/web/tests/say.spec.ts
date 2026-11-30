@@ -198,21 +198,27 @@ test("a refusal is said in the dashboard's words and the text comes back", async
 		'That agent is no longer running on this machine.'
 	);
 	await expect(page.locator('body')).not.toContainText('--agent');
-	// Nothing typed is lost, and nothing claims to have been sent.
+	// Nothing typed is lost, and nothing claims to have been sent: the
+	// api keeps the refused message, and the next poll lists it as not
+	// delivered (cr-say P3-6).
 	await expect(field).toHaveValue('are you there');
-	await expect(thread(page)).toHaveCount(0);
+	await expect(thread(page).locator('[data-from="you"]')).toContainText('Not delivered', {
+		timeout: 15_000
+	});
 });
 
-// ENG-232, I-1764: a Claude Code at its folder trust dialog reads idle,
-// and the Enter a message ends with would answer "No, exit". The machine
-// types nothing and the box says so in the dashboard's words.
+// ENG-232, I-1764, cr-say P3-5: a Claude Code at a dialog an Enter
+// answers (its folder trust, AskUserQuestion) is not typed into. The box
+// shows the machine's sentence, which names the dialog and the command
+// that reaches it, and keeps the text; the thread lists the message as
+// not delivered.
 test('an agent at a dialog in its terminal is not typed into, and the text comes back', async ({
 	page
 }) => {
 	const p = await withAgents('say-at-dialog', [
-		{ agent: 'claude', window: 'claude', state: 'idle' }
+		{ agent: 'claude', window: 'claude', state: 'needs_input' }
 	]);
-	await setSay({ agents: ['claude'], dialog: 'trust' });
+	await setSay({ agents: ['claude'], dialog: 'question' });
 	await page.goto(`/projects/${p.id}`);
 
 	const field = convo(page).getByLabel('Message for claude');
@@ -220,11 +226,16 @@ test('an agent at a dialog in its terminal is not typed into, and the text comes
 	await field.press('Enter');
 
 	await expect(convo(page).getByTestId('convo-error')).toHaveText(
-		'The agent is waiting on a dialog in its terminal, so the message was not typed. Answer it there, then send the message again.'
+		new RegExp(
+			'^Claude is asking you a question in its terminal, so your message was not typed\\. Answer it with repose attach say-at-dialog\\S* -w claude, then send the message again\\.$'
+		)
 	);
 	await expect(field).toHaveValue('run the tests');
-	await expect(thread(page)).toHaveCount(0);
-	expect((await says()).filter((s) => s.project_id === p.id)).toHaveLength(0);
+	const sent = (await says()).filter((s) => s.project_id === p.id);
+	expect(sent.map((s) => s.state)).toEqual(['failed']);
+	await expect(thread(page).locator('[data-from="you"]')).toContainText('Not delivered', {
+		timeout: 15_000
+	});
 });
 
 test('a failed send says so once, under the field, and keeps the text', async ({ page }) => {

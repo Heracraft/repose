@@ -98,6 +98,10 @@ type agentRecord struct {
 	announced  string
 	lastCPU    uint64
 	lastActive time.Time
+	// said is how many inbox deliveries (I-1766) have not yet been
+	// matched to a prompt hook, saidAt when the last one went in.
+	said   int
+	saidAt time.Time
 }
 
 // AgentIDEmitter is an Emitter that also carries an agent's id with its
@@ -241,6 +245,12 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 	}
 	if validInbox(h.Inbox) {
 		r.Inbox = h.Inbox
+	}
+	if h.Kind == KindCompleted && r.said > 0 && at.Sub(r.saidAt) > DeliveredSettle {
+		// A turn ended and the delivery's own prompt never came (a
+		// message the user's crossSessionInbound held or refused): the
+		// mark must not eat their next real prompt (cr-relay P3-9).
+		r.said = 0
 	}
 	r.Kind, r.At = h.Kind, at
 	if st := recordState(h.Kind); st != r.state {

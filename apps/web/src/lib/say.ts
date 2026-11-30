@@ -34,8 +34,22 @@ export function sayRefusal(err: unknown): string | undefined {
 		case 'several_agents':
 			return 'The machine runs more than one agent now. Reload the page.';
 		case 'at_dialog':
-			return 'The agent is waiting on a dialog in its terminal, so the message was not typed. Answer it there, then send the message again.';
+			// The machine's sentence names the dialog and the one command
+			// that reaches it, `repose attach NAME -w WINDOW`, and no flag
+			// of say's (internal/guestd/sample/say.go atDialog, I-1764):
+			// the dashboard has no terminal to answer a dialog in.
+			return (
+				machineSentence(err.message) ??
+				'The agent is waiting on a dialog in its terminal, so the message was not typed.'
+			);
 		default:
 			return undefined;
 	}
+}
+
+/** The machine's sentence as the page shows it: capitalised, no backticks, one full stop. */
+function machineSentence(m: string | undefined): string | undefined {
+	const t = (m ?? '').replaceAll('`', '').trim().replace(/\.+$/, '');
+	if (!t) return undefined;
+	return t[0].toUpperCase() + t.slice(1) + '.';
 }

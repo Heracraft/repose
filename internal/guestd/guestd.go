@@ -507,6 +507,13 @@ func (s *Server) AgentEvent(agent, window, kind, summary string) {
 	s.agentEventOf(agent, window, "", kind, summary)
 }
 
+// AgentEventOf is AgentEvent with the agent's id (the
+// sample.AgentEventIDEmitter interface): a say posted to a windowless
+// Claude Code's inbox (DECISIONS I-1766).
+func (s *Server) AgentEventOf(agent, window, agentID, kind, summary string) {
+	s.agentEventOf(agent, window, agentID, kind, summary)
+}
+
 func (s *Server) agentEventOf(agent, window, agentID, kind, summary string) {
 	s.triggers.OnAgentEvent(window, kind, summary, "", "")
 	s.enqueue(&guestdv1.Notify{N: &guestdv1.Notify_AgentEvent{
@@ -547,9 +554,10 @@ func (s *Server) Questions() *questions.Store { return s.asks }
 // the tmux window named "claude" is not the Claude in a herdr pane.
 //
 // A prompt (I-690) or a resume never leaves the guest: it only marks the
-// window working.
+// window working. A SessionStart only marks the window's agent at its
+// prompt (I-1764).
 func (s *Server) onHook(agent, window, kind, summary string) {
-	if kind == hooks.KindPrompt || kind == hooks.KindResume {
+	if kind == hooks.KindPrompt || kind == hooks.KindResume || kind == hooks.KindSessionStart {
 		if window != "" {
 			s.watcher.RecordHook(window, kind, s.now())
 		}

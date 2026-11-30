@@ -367,21 +367,26 @@ func TestAWaitingMessageGoesWithItsWindow(t *testing.T) {
 	}
 }
 
-// ENG-232, I-1764: a Claude Code at its folder trust dialog has sent no
-// hook, so it reads idle, and the Enter a message ends with picks the
-// dialog's default, "No, exit". The submit script reads the screen
-// first and exits ExitTrustDialog (agentprompt.Guard); say refuses in
-// one sentence, keeps nothing waiting and records no delivery. The MCP
-// dialog is refused the same way, in its own words.
+// ENG-232, I-1764, cr-say P1-1: a Claude Code at a dialog an Enter
+// answers reads idle (trust: no hook yet) or needs_input (AskUserQuestion,
+// plan approval, a permission prompt: Notification permission_prompt).
+// The submit script reads the screen first (agentprompt.Guard) and exits
+// with the dialog's code; say refuses in one sentence that names the
+// dialog and the command that reaches it, keeps nothing waiting and
+// records no delivery.
 func TestSayRefusesAnAgentAtItsDialog(t *testing.T) {
 	for _, tc := range []struct {
-		exit int
-		want string
+		exit  int
+		state string
+		want  string
 	}{
-		{agentprompt.ExitTrustDialog, "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it in its terminal, then send the message again"},
-		{agentprompt.ExitMCPDialog, "claude is asking whether to use an MCP server from the checkout's .mcp.json, so your message was not typed. Answer it in its terminal, then send the message again"},
+		{agentprompt.ExitTrustDialog, KindCompleted, "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"},
+		{agentprompt.ExitMCPDialog, KindCompleted, "claude is asking whether to use an MCP server from the checkout's .mcp.json, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"},
+		{agentprompt.ExitQuestionDialog, KindNeedsInput, "claude is asking you a question in its terminal, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"},
+		{agentprompt.ExitSetupScreen, KindCompleted, "claude has not finished starting, so your message was not typed. Finish its setup with `repose attach todo-app -w claude`, then send the message again"},
 	} {
-		w, run, rec, _ := sayFixture(t)
+		w, run, rec, clk := sayFixture(t)
+		w.RecordHook("claude", tc.state, clk.now())
 		run.Match["repose_pp="] = sysdep.RunResult{ExitCode: tc.exit}
 		out, err := w.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", Sender: "heracraft", FromOwner: true})
 		if err == nil {
@@ -406,6 +411,64 @@ func TestSayRefusesAnAgentAtItsDialog(t *testing.T) {
 		// A resent command is refused again, not answered "delivered".
 		if _, err := w.Say(context.Background(), SayRequest{ID: "s1", Text: "run the tests", FromOwner: true}); sysdep.CodeOf(err) != CodeAtDialog {
 			t.Fatalf("resent: %v, want the refusal again", err)
+		}
+	}
+}
+
+// cr-say P2-2: a Claude Code this guestd saw start has sent no
+// SessionStart until it reaches its prompt: before that it shows its
+// trust dialog or its setup screens (theme, login), which an Enter
+// answers. say refuses it without typing; once SessionStart comes, the
+// message goes in.
+func TestSayRefusesAClaudeThatHasNotStarted(t *testing.T) {
+	procs := []fakeProc{{pid: 100, ppid: 1, comm: "bash"}, {pid: 101, ppid: 100, comm: "claude", ticks: 50}}
+	w, run, _, clk, _ := newWatcherFixture(t, procs)
+	ctx := context.Background()
+	w.Refresh(ctx) // the first read of tmux: no window yet
+	run.Match["list-windows"] = tmuxOutput([4]string{"claude", "101", "claude", "0"})
+	clk.advance(Interval)
+	w.Refresh(ctx)
+
+	_, err := w.Say(ctx, SayRequest{ID: "s1", Text: "run the tests", FromOwner: true})
+	want := "claude has not finished starting, so your message was not typed. Finish its setup with `repose attach todo-app -w claude`, then send the message again"
+	if err == nil || err.Error() != want || sysdep.CodeOf(err) != CodeAtDialog {
+		t.Fatalf("before SessionStart: %v, want %q", err, want)
+	}
+	if n := len(submitted(run)); n != 0 {
+		t.Fatalf("%d submit scripts before SessionStart, want none", n)
+	}
+	w.RecordHook("claude", "session_start", clk.now())
+	out, err := w.Say(ctx, SayRequest{ID: "s2", Text: "run the tests", FromOwner: true})
+	if err != nil || out.State != SayDelivered || len(submitted(run)) != 1 {
+		t.Fatalf("after SessionStart: %+v %v, %d scripts", out, err, len(submitted(run)))
+	}
+}
+
+// cr-say P2-3: a message that waited for the end of a turn and met a
+// dialog is not dropped in silence: the agent_not_prompted event carries
+// the sentence, which ends the message's row in the api.
+func TestADrainedRefusalEndsTheMessage(t *testing.T) {
+	w, run, rec, clk := sayFixture(t)
+	ctx := context.Background()
+	w.RecordHook("claude", KindPrompt, clk.now())
+	if out, err := w.Say(ctx, SayRequest{ID: "s1", Text: "and squash the fixups", Sender: "heracraft", FromOwner: true}); err != nil || out.State != SayWaiting {
+		t.Fatalf("say: %+v %v", out, err)
+	}
+	run.Match["repose_pp="] = sysdep.RunResult{ExitCode: agentprompt.ExitQuestionDialog}
+	w.RecordHook("claude", KindNeedsInput, clk.now())
+	clk.advance(Interval)
+	w.Refresh(ctx)
+	_, events, _ := rec.snapshot()
+	want := "claude/claude=agent_not_prompted:claude is asking you a question in its terminal, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again"
+	if len(events) != 1 || events[0] != want {
+		t.Fatalf("events = %q, want %q", events, want)
+	}
+	if n := w.PendingSays(); n != 0 {
+		t.Fatalf("%d messages still waiting", n)
+	}
+	for _, e := range events {
+		if strings.Contains(e, "squash") {
+			t.Fatalf("the message is in an event: %q", e)
 		}
 	}
 }
