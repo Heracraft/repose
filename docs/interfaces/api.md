@@ -206,8 +206,9 @@ Project { id, name, slug, remote_url, class, state, host_id?, host_name?, guest_
           agent_default, hold_base_updates, base_version, config_revision_id,
           volume_bytes, disk_used_bytes?, created_at, started_at?,
           root_used_bytes?, root_size_bytes?,          -- the guest's root filesystem (I-567)
-          signals?: {ssh_sessions, tmux_clients, agents: [{agent, window, state, agent_id, terminal}],
-                     guestd_ok},                   -- agent_id, terminal: I-1676 (below)
+          signals?: {ssh_sessions, tmux_clients, agents: [{agent, window, state, agent_id, terminal,
+                     started_at?, inbox?}],        -- agent_id, terminal: I-1676; started_at, inbox: I-1784 (below)
+                     guestd_ok},
           cost_today_cents, cost_month_cents,          -- 0 since I-289, kept one release
           running_seconds_today, running_seconds_month, -- what `repose status` shows (I-289)
           last_snapshot_at?, last_error?, host_unreachable, tz,
@@ -436,6 +437,16 @@ process number; a tmux agent has `terminal` `tmux:<window>`, a herdr one
 `herdr:<key>`. A machine on a base older than I-1676 sends neither, and
 the api fills both with `tmux:<window>` for one release, so a client can
 key every agent by `agent_id`.
+
+`signals.agents[].started_at` and `inbox` (DECISIONS I-1784), on an agent
+with no terminal only: `started_at` is when its process started (RFC
+3339, from the machine's clock, never later than its host's), absent from
+a machine older than I-1784; `inbox` is whether the machine holds that
+session's Claude Code inbox socket, so `POST /projects/:id/say` can post
+to it (I-1766), and false for any other agent with no terminal and from a
+machine older than I-1784. A client names two agents with no terminal and
+one `agent` apart by `started_at`, and does not offer a message to one
+whose `inbox` is false. A client that ignores both sees what it saw before.
 
 `placement` (DECISIONS I-1366) is where the machine goes when it is
 placed: `own`, the default, is a host this account owns when it owns any
@@ -695,7 +706,7 @@ and once across a restart (I-1252).
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `/projects/:id/events?since=&before=&after=&kind=&limit=` | `[{id, ts, kind, agent?, window?, summary, link?: {url, label?}, source, delivered}]` (`link` is an agent's `--link`, I-931), newest first, where `delivered` is `{<channel>: <RFC 3339 send time> \| "held" \| "dropped: resolved" \| "error: <why>" \| "failed: <why>"}`, empty when nothing was queued (`held` and `dropped: resolved` since I-689; `<why>` is a few words such as `the server answered 403`, never a URL, since I-691), `limit` (1..200, default 50) of them. `before=<event id>` (DECISIONS I-414) gives the events older than that one, ordered by `(ts, id)`, and ignores `since`; an id that is not one of the project's events gives `[]`. `after=<event id>` (I-662) gives the `limit` events newer than that one and nearest to it, still newest first, ordered by `(ts, id)`, and ignores `since`; an id that is not one of the project's events gives `[]`. `kind=<k>[,<k>...]` (I-662) keeps only those kinds; each must match `^[a-z_.]{1,64}$` (dotted kinds such as `snapshot.created` since I-682). Every answer carries the header `Repose-Event-Count: <n>`, the number of the project's events that match `kind`, whatever `since`, `before`, `after` and `limit` say; the api lists it in `Access-Control-Expose-Headers`. A bad `limit`, `before`, `after` or `kind`, or `before` and `after` together, is `400 invalid`, and so is a `since` that is not RFC 3339 (I-609; before, the api read it as no limit). A client pages back by passing the last id of each page until a page is shorter than `limit`, and forward by passing the first id as `after`; an api older than I-414 ignores `before` and `limit` and answers with its newest 50, and one older than I-662 sends no count header and ignores `after` and `kind` |
+| GET | `/projects/:id/events?since=&before=&after=&kind=&limit=` | `[{id, ts, kind, agent?, window?, agent_id?, summary, link?: {url, label?}, source, delivered}]` (`link` is an agent's `--link`, I-931; `agent_id` is the agent with no terminal the event came from, I-1784, absent otherwise and before it), newest first, where `delivered` is `{<channel>: <RFC 3339 send time> \| "held" \| "dropped: resolved" \| "error: <why>" \| "failed: <why>"}`, empty when nothing was queued (`held` and `dropped: resolved` since I-689; `<why>` is a few words such as `the server answered 403`, never a URL, since I-691), `limit` (1..200, default 50) of them. `before=<event id>` (DECISIONS I-414) gives the events older than that one, ordered by `(ts, id)`, and ignores `since`; an id that is not one of the project's events gives `[]`. `after=<event id>` (I-662) gives the `limit` events newer than that one and nearest to it, still newest first, ordered by `(ts, id)`, and ignores `since`; an id that is not one of the project's events gives `[]`. `kind=<k>[,<k>...]` (I-662) keeps only those kinds; each must match `^[a-z_.]{1,64}$` (dotted kinds such as `snapshot.created` since I-682). Every answer carries the header `Repose-Event-Count: <n>`, the number of the project's events that match `kind`, whatever `since`, `before`, `after` and `limit` say; the api lists it in `Access-Control-Expose-Headers`. A bad `limit`, `before`, `after` or `kind`, or `before` and `after` together, is `400 invalid`, and so is a `since` that is not RFC 3339 (I-609; before, the api read it as no limit). A client pages back by passing the last id of each page until a page is shorter than `limit`, and forward by passing the first id as `after`; an api older than I-414 ignores `before` and `limit` and answers with its newest 50, and one older than I-662 sends no count header and ignores `after` and `kind` |
 | GET | `/projects/:id/logs?since=&kind=console\|build\|ops` | last 10k lines, JSON lines. Every line has `ts` and `kind`; a `build` line also has `op_id`, `seq` and `line` (`ts` and `kind` on build lines since I-322; a client must accept a build line without them, which an older api sends). `since` (RFC 3339, fractional seconds allowed; any other value is `400 invalid` since I-609) keeps the lines after it: for `build`, lines that reached the api after it (since I-322; before, `since` was ignored for `build`), for `ops`, ops created at or after it, for `console`, lines of ops finished after it. A `console` line (I-592) is one line of what a boot that never reached Ready printed, from the project's last 20 ops, oldest first, each with its op's finish time, `op_id` and `kind: "console"`; an op from before I-592 gives its error's sentence as one line with the op's kind, as every console line was before. A machine that booted cleanly has none. An `ops` line is one op, oldest first: `{ts (its creation), op_id, kind (the op's kind), state, finished_at, duration_ms?, error?: {code, message}}`, with no `line` |
 
 Event kinds are those of `features/notifications.md`; `agent_message`
@@ -751,7 +762,17 @@ forms) are Nix's, not part of this contract, and may change with Nix.
 
 A message is what the owner typed with `repose say`: `Say = {id,
 project_id, window, text, sender, state:
-delivered|waiting|replaced|failed, replaced?: bool, created_at}`. `text`
+delivered|waiting|replaced|failed, replaced?: bool, agent_id?, reason?,
+detail?, created_at}`. `agent_id` (DECISIONS I-1784) is the `agent_id` a
+message to a Claude Code with no terminal was sent to, whose `window` is
+the agent's name, so two such sessions stay apart. `reason` and `detail`
+(I-1784, amending I-1604) are set on a `failed` message only: `reason` is
+`no_agent`, `several_agents`, `at_dialog` or `machine_unreachable`, as
+`POST /say` answers in `detail.reason`, or `not_prompted` for a message
+dropped at the end of a turn; `detail` is the machine's sentence where it
+was kept (it names the windows, the dialog or what took the message's
+place, never the message), absent otherwise. An api older than I-1784
+sends none of the three. `text`
 is tenant content (at most 4 KB): shown to the owner, typed into the
 agent's terminal, never logged. `window` is the agent window the machine
 resolved the message to, as `repose ps` names it. `sender` is the
@@ -774,7 +795,7 @@ message the machine refused at the send is kept `failed` too, and listed.
 | Method | Path | Body / result |
 |---|---|---|
 | POST | `/projects/:id/say` | `{text, agent?}` → `Say`. `agent` names the window (`claude`, `codex-2`, `t-apply`), or the `agent_id` of a Claude Code with no terminal, which the machine posts to through that session's inbox and answers `delivered` with `window` the agent's name (DECISIONS I-1766); without it the machine uses its one agent window, whatever it is named, and leaves a trigger's run out of that pick while the user has an agent of their own (I-1356). `400 invalid` for an empty message, for one over 4 KB (`detail.reason = text_too_long`) and when several agents run and none was named (`detail.reason = several_agents`; the message names the windows). `409 conflict` when the machine is not running (`detail.reason = not_running`), when no agent is running there (`detail.reason = no_agent`), when the agent's terminal shows a dialog the message's Enter would answer, such as Claude Code's folder trust, so nothing was typed (`detail.reason = at_dialog`, DECISIONS I-1764; the message is the machine's sentence, naming the window and the dialog), and when the machine did not take the message within 20 seconds or its host is not connected (`detail.reason = machine_unreachable`). A delivery the machine made records an `agent_prompted` event, which notifies nobody and carries the sender and the window, never the message |
-| GET | `/projects/:id/says?limit=` | `{says: [Say]}`, the project's messages newest first, `limit` 1..100 (default 100; anything else is `400 invalid`), DECISIONS I-1604. A message still being handed to the machine (the `pending` and `sending` hand-off of I-1162) is not listed; a `failed` one is, without the machine's reason. The dashboard draws these with the agents' own events as one conversation. A client older than I-1604 never calls it |
+| GET | `/projects/:id/says?limit=` | `{says: [Say]}`, the project's messages newest first, `limit` 1..100 (default 100; anything else is `400 invalid`), DECISIONS I-1604. A message still being handed to the machine (the `pending` and `sending` hand-off of I-1162) is not listed; a `failed` one is, with its `reason` and `detail` (I-1784; before it, without them). The dashboard draws these with the agents' own events as one conversation. A client older than I-1604 never calls it |
 
 ## Questions (DECISIONS I-244, I-245)
 

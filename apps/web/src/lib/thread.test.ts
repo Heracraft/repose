@@ -132,4 +132,30 @@ describe('a windowless agent', () => {
 		expect(pickWindow([desktop, tmux], t)).toBe('claude');
 		expect(pickWindow([desktop, tmux], [], 'a3e81b07c4d29f560')).toBe('a3e81b07c4d29f560');
 	});
+	// rv-web P3-3, I-1784: one whose machine has no inbox for it is not a target.
+	it('is not offered when the machine has no inbox for it', () => {
+		expect(sayable({ ...desktop, inbox: false })).toBe(false);
+		expect(sayable({ ...desktop, inbox: true })).toBe(true);
+	});
+	// rv-web P2-1, I-1764: two sessions of one name; the one the thread
+	// last spoke with, by agent_id, is the pick.
+	it('is picked by the agent_id the thread names', () => {
+		const other = { ...desktop, agent_id: 'a7c00b07c4d29f111' };
+		const t = mergeThread(
+			[
+				{
+					id: 's1',
+					project_id: 'p',
+					window: 'claude',
+					text: 'hi',
+					state: 'delivered',
+					agent_id: 'a7c00b07c4d29f111',
+					created_at: '2026-11-24T10:00:00Z'
+				}
+			],
+			[]
+		);
+		expect(pickWindow([desktop, other], t)).toBe('a7c00b07c4d29f111');
+		expect(t[0]).toMatchObject({ from: 'you', agentId: 'a7c00b07c4d29f111' });
+	});
 });

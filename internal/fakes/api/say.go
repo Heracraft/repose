@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -18,13 +19,20 @@ import (
 // Say is a says row as docs/interfaces/api.md "Messages for an agent"
 // shows it.
 type Say struct {
-	ID        string    `json:"id"`
-	ProjectID string    `json:"project_id"`
-	Window    string    `json:"window,omitempty"`
-	Text      string    `json:"text"`
-	Sender    string    `json:"sender,omitempty"`
-	State     string    `json:"state"`
-	Replaced  bool      `json:"replaced,omitempty"`
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	Window    string `json:"window,omitempty"`
+	Text      string `json:"text"`
+	Sender    string `json:"sender,omitempty"`
+	State     string `json:"state"`
+	Replaced  bool   `json:"replaced,omitempty"`
+	// AgentID, Reason and Detail as the api answers them (I-1784): the
+	// agent_id a message to an agent with no terminal went to; on a
+	// failed row, why (POST /say's detail.reason, or not_prompted) and
+	// the machine's sentence where it names the window or the dialog.
+	AgentID   string    `json:"agent_id,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	Detail    string    `json:"detail,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -59,15 +67,41 @@ func (f *Fake) SetSayDialog(dialog string) {
 }
 
 // SetSayNoInbox marks the windowless agents, by agent_id, whose hooks
-// gave guestd no inbox socket: a message to one is refused as guestd
-// refuses it, "claude runs outside a terminal repose can type into"
-// (cr-say second pass P3-d). None clears it.
+// gave guestd no inbox socket: the project's signals say inbox false for
+// them (I-1784), and a message to one is refused as guestd refuses it,
+// "claude runs outside a terminal repose can type into" (cr-say second
+// pass P3-d). None clears it.
 func (f *Fake) SetSayNoInbox(agentIDs ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sayNoInbox = map[string]bool{}
 	for _, id := range agentIDs {
 		f.sayNoInbox[id] = true
+	}
+	for _, p := range f.projects {
+		if p.Signals == nil {
+			continue
+		}
+		for i := range p.Signals.Agents {
+			if a := &p.Signals.Agents[i]; a.Window == "" && a.Agent == "claude" {
+				a.Inbox = nil
+			}
+		}
+		f.fillInbox(p.Signals)
+	}
+}
+
+// DropWaitingSay ends the message still waiting for window the way the
+// api does on the machine's agent_not_prompted event (I-1764, I-1784):
+// the row goes to failed with the reason not_prompted and the machine's
+// sentence, which names the window and the dialog.
+func (f *Fake) DropWaitingSay(projectID, window, why string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.says {
+		if s := &f.says[i]; s.ProjectID == projectID && s.Window == window && s.State == "waiting" {
+			s.State, s.Reason, s.Detail = "failed", "not_prompted", why
+		}
 	}
 }
 
@@ -106,10 +140,22 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	// From here the real api has stored the row (internal/api/say Send),
 	// so a refusal from the machine leaves it `failed`, and GET /says
 	// lists it (cr-say P3-6).
+	agentID := ""
+	if agentIDShape.MatchString(body.Agent) {
+		agentID = body.Agent
+	}
 	refuse := func(e *apiError) *apiError {
+		// The list says why after a reload (I-1784): the machine's
+		// sentence for a refusal that names the windows or the dialog.
+		reason, _ := e.Detail["reason"].(string)
+		detail := ""
+		if reason == "no_agent" || reason == "several_agents" || reason == "at_dialog" {
+			detail = e.Message
+		}
 		f.says = append(f.says, Say{
 			ID: f.nextID(), ProjectID: p.ID, Window: body.Agent, Text: text,
-			Sender: userFrom(r).Handle, State: "failed", CreatedAt: f.now().UTC(),
+			Sender: userFrom(r).Handle, State: "failed", AgentID: agentID,
+			Reason: reason, Detail: detail, CreatedAt: f.now().UTC(),
 		})
 		return e
 	}
@@ -129,7 +175,7 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 			if a.Window != "" || a.AgentID != window {
 				continue
 			}
-			if a.Agent != "claude" || f.sayNoInbox[a.AgentID] {
+			if a.Agent != "claude" || f.sayNoInbox[a.AgentID] || (a.Inbox != nil && !*a.Inbox) {
 				return refuse(errf("conflict", "%s runs outside a terminal repose can type into", a.Agent).withDetail(map[string]any{"reason": "no_agent"}))
 			}
 			windows, window, inbox = []string{a.Agent}, a.Agent, true
@@ -171,7 +217,7 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	s := Say{
 		ID: f.nextID(), ProjectID: p.ID, Window: window, Text: text,
 		Sender: userFrom(r).Handle, State: state, Replaced: f.sayReplaced,
-		CreatedAt: f.now().UTC(),
+		AgentID: agentID, CreatedAt: f.now().UTC(),
 	}
 	if s.Replaced {
 		// The row it took the place of moves out of waiting, as the
@@ -185,7 +231,7 @@ func (f *Fake) sayToAgent(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	f.says = append(f.says, s)
 	if f.sayReply != "" && state == "delivered" {
-		f.replyLater(p.ID, window, f.sayReply, f.sayReplyAfter)
+		f.replyLater(p.ID, window, agentID, f.sayReply, f.sayReplyAfter)
 	}
 	writeJSON(w, http.StatusOK, s)
 	return nil
@@ -229,13 +275,23 @@ func (f *Fake) SetSayReply(text string, after time.Duration) {
 }
 
 // replyLater adds the reply SetSayReply asked for. Called under f.mu.
-func (f *Fake) replyLater(projectID, window, text string, after time.Duration) {
+// A reply from an agent with no terminal carries its agent_id, as the api
+// stores it (I-1784).
+func (f *Fake) replyLater(projectID, window, agentID, text string, after time.Duration) {
 	go func() {
 		time.Sleep(after)
 		agent := window
 		if i := strings.IndexByte(agent, '-'); i > 0 {
 			agent = agent[:i]
 		}
+		if agentID != "" {
+			f.AddAgentEvent(projectID, f.now(), "completed", agent, agentID, text)
+			return
+		}
 		f.AddEventAs(projectID, f.now(), "completed", agent, window, text)
 	}()
 }
+
+// agentIDShape is an agent_id as guestd makes it for an agent with no
+// terminal (sample.WireID).
+var agentIDShape = regexp.MustCompile(`^a[0-9a-f]{16}$`)

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -140,8 +141,35 @@ type Say struct {
 	State     string    `json:"state"`
 	// Replaced is set when this message took the place of one that was
 	// still waiting in the same window.
-	Replaced  bool      `json:"replaced,omitempty"`
+	Replaced bool `json:"replaced,omitempty"`
+	// AgentID is the agent_id of the agent with no terminal the message
+	// was sent to (DECISIONS I-1784); empty for a window.
+	AgentID string `json:"agent_id,omitempty"`
+	// Reason and Detail say why a failed message failed (I-1784, amending
+	// I-1604): Reason as POST /say's detail.reason names it, Detail the
+	// machine's sentence where one was kept. Empty on any other state.
+	Reason    string    `json:"reason,omitempty"`
+	Detail    string    `json:"detail,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// agentIDShape is an agent_id as guestd makes it (sample.WireID): what
+// POST /say's agent names for an agent with no terminal.
+var agentIDShape = regexp.MustCompile(`^a[0-9a-f]{16}$`)
+
+// listReason is a failed row's stored reason as the list names it: the
+// codes POST /say answers in detail.reason, and not_prompted for a
+// message the machine dropped at the end of a turn.
+func listReason(code string) string {
+	switch code {
+	case codeNoAgent:
+		return "no_agent"
+	case codeSeveral:
+		return "several_agents"
+	case codeAtDialog, codeNotPrompted:
+		return code
+	}
+	return "machine_unreachable"
 }
 
 // Service stores messages and carries them to the machine.
@@ -235,10 +263,17 @@ func (s *Service) Send(ctx context.Context, r Request) (*Say, error) {
 	}
 
 	id, cmdID := store.NewID(), store.NewID()
+	// A message to an agent with no terminal keeps the agent_id it was
+	// sent to (I-1784): the machine answers with the agent's name, which
+	// two Claude Desktop sessions share.
+	var agentID *string
+	if agentIDShape.MatchString(window) {
+		agentID = &window
+	}
 	if _, err := s.pool.Exec(ctx,
-		`insert into says (id, project_id, user_id, tmux_window, text, sender, from_owner, state, command_id, created_at)
-		 values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		id, r.ProjectID, r.UserID, window, text, r.Sender, r.FromOwner, StatePending, cmdID, s.Now().UTC()); err != nil {
+		`insert into says (id, project_id, user_id, tmux_window, text, sender, from_owner, state, command_id, created_at, agent_id)
+		 values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		id, r.ProjectID, r.UserID, window, text, r.Sender, r.FromOwner, StatePending, cmdID, s.Now().UTC(), agentID); err != nil {
 		return nil, err
 	}
 	s.Kick(ctx)
@@ -268,6 +303,7 @@ type row struct {
 	replaced  bool
 	reason    string
 	refusal   string
+	agentID   string
 	createdAt time.Time
 }
 
@@ -275,9 +311,9 @@ func (s *Service) read(ctx context.Context, id uuid.UUID) (*row, error) {
 	var w row
 	w.id = id
 	err := s.pool.QueryRow(ctx,
-		`select project_id, tmux_window, text, sender, state, replaced, coalesce(error, ''), coalesce(refusal, ''), created_at
+		`select project_id, tmux_window, text, sender, state, replaced, coalesce(error, ''), coalesce(refusal, ''), coalesce(agent_id, ''), created_at
 		 from says where id = $1`, id).
-		Scan(&w.projectID, &w.window, &w.text, &w.sender, &w.state, &w.replaced, &w.reason, &w.refusal, &w.createdAt)
+		Scan(&w.projectID, &w.window, &w.text, &w.sender, &w.state, &w.replaced, &w.reason, &w.refusal, &w.agentID, &w.createdAt)
 	if err != nil {
 		return nil, err
 	}
@@ -342,7 +378,7 @@ func (s *Service) List(ctx context.Context, projectID uuid.UUID, limit int) ([]S
 		limit = ListCap
 	}
 	rows, err := s.pool.Query(ctx,
-		`select id, project_id, tmux_window, text, sender, state, replaced, created_at
+		`select id, project_id, tmux_window, text, sender, state, replaced, coalesce(agent_id, ''), coalesce(error, ''), coalesce(refusal, ''), created_at
 		 from says where project_id = $1 and state not in ($2, $3)
 		 order by created_at desc, id desc limit $4`,
 		projectID, StatePending, StateSending, limit)
@@ -353,8 +389,15 @@ func (s *Service) List(ctx context.Context, projectID uuid.UUID, limit int) ([]S
 	out := []Say{}
 	for rows.Next() {
 		var m Say
-		if err := rows.Scan(&m.ID, &m.ProjectID, &m.Window, &m.Text, &m.Sender, &m.State, &m.Replaced, &m.CreatedAt); err != nil {
+		var code, refusal string
+		if err := rows.Scan(&m.ID, &m.ProjectID, &m.Window, &m.Text, &m.Sender, &m.State, &m.Replaced, &m.AgentID, &code, &refusal, &m.CreatedAt); err != nil {
 			return nil, err
+		}
+		if m.State == StateFailed {
+			// Why, after a reload too (I-1784): refuse and NotDelivered
+			// keep the machine's sentence only where it names the window
+			// or the dialog, never the message.
+			m.Reason, m.Detail = listReason(code), refusal
 		}
 		out = append(out, m)
 	}
@@ -368,7 +411,7 @@ func answer(w *row) (*Say, error) {
 	}
 	return &Say{
 		ID: w.id, ProjectID: w.projectID, Window: w.window, Text: w.text,
-		Sender: w.sender, State: w.state, Replaced: w.replaced, CreatedAt: w.createdAt,
+		Sender: w.sender, State: w.state, Replaced: w.replaced, AgentID: w.agentID, CreatedAt: w.createdAt,
 	}, nil
 }
 

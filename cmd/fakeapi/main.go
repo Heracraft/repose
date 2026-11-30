@@ -88,7 +88,7 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 or f.AddSecretQuestion with "secret" (I-929)
 //	POST /question/close {"question_id","state","reason"} -> f.CloseQuestion: the guest closes it;
 //	                 reason terminal answers it in the terminal, withdrawn withdraws it (I-690)
-//	POST /events     {"project_id","count","kinds","agents","windows","summaries","spacing_minutes","delivered"}: count events
+//	POST /events     {"project_id","count","kinds","agents","windows","agent_ids","summaries","spacing_minutes","delivered"}: count events
 //	                 spacing_minutes apart (default 1) ending now, oldest first. kinds, agents, windows and
 //	                 summaries are cycled when given; by default every event is an agent_message with no
 //	                 agent and the summaries are e000.., oldest first (I-414, I-662). The project's creation
@@ -106,8 +106,10 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 the machines run, what a `repose say` is answered with (I-1144), the turn-ended
 //	                 event a delivered message gets back after reply_ms (I-1604; empty reply: none),
 //	                 and a dialog on the agent's screen that refuses it (I-1764; empty: none)
-//	POST /agents     {"project_id","agents": [{agent, window, state, agent_id?, terminal?}],"ssh_sessions","tmux_clients"}
-//	                 -> f.SetAgents, and f.SetSessions when either count is given
+//	POST /say/drop   {"project_id","window","why"} -> f.DropWaitingSay: the message waiting for window
+//	                 is dropped at the end of a turn, as the machine's agent_not_prompted ends it (I-1784)
+//	POST /agents     {"project_id","agents": [{agent, window, state, agent_id?, terminal?, started_at?, inbox?}],
+//	                 "ssh_sessions","tmux_clients"} -> f.SetAgents, and f.SetSessions when either count is given
 //
 // Every answer carries permissive CORS headers, so a Playwright test can
 // call the switch from the page itself.
@@ -457,11 +459,14 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 	// first; the lists are cycled (see the routes above).
 	mux.HandleFunc("POST /events", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			ProjectID      string   `json:"project_id"`
-			Count          int      `json:"count"`
-			Kinds          []string `json:"kinds"`
-			Agents         []string `json:"agents"`
-			Windows        []string `json:"windows"`
+			ProjectID string   `json:"project_id"`
+			Count     int      `json:"count"`
+			Kinds     []string `json:"kinds"`
+			Agents    []string `json:"agents"`
+			Windows   []string `json:"windows"`
+			// AgentIDs name agents with no terminal (I-1784); an event
+			// given one has its agent as its window, as guestd sends it.
+			AgentIDs       []string `json:"agent_ids"`
 			Summaries      []string `json:"summaries"`
 			SpacingMinutes int      `json:"spacing_minutes"`
 			// Link and LinkLabel go on the newest of them (I-931), and
@@ -484,6 +489,12 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		now := time.Now()
 		f.BackdateCreation(body.ProjectID, now.Add(time.Duration(-body.Count-1)*spacing).Truncate(time.Second))
 		for i := 0; i < body.Count; i++ {
+			if id := pick(body.AgentIDs, i, ""); id != "" {
+				f.AddAgentEvent(body.ProjectID, now.Add(time.Duration(i-body.Count)*spacing),
+					pick(body.Kinds, i, "agent_message"), pick(body.Agents, i, ""), id,
+					pick(body.Summaries, i, fmt.Sprintf("e%03d", i)))
+				continue
+			}
 			f.AddEventAs(body.ProjectID, now.Add(time.Duration(i-body.Count)*spacing),
 				pick(body.Kinds, i, "agent_message"), pick(body.Agents, i, ""), pick(body.Windows, i, ""),
 				pick(body.Summaries, i, fmt.Sprintf("e%03d", i)))
@@ -596,6 +607,19 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	mux.HandleFunc("POST /say/drop", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ProjectID string `json:"project_id"`
+			Window    string `json:"window"`
+			Why       string `json:"why"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.DropWaitingSay(body.ProjectID, body.Window, body.Why)
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /agents", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ProjectID   string            `json:"project_id"`

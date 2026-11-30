@@ -53,7 +53,8 @@ allocated and used, the number of open SSH sessions and attached tmux
 clients, the time at which somebody last typed into one of those tmux
 clients, the number of Docker containers running, and which agents are
 running in which tmux windows and whether they are working, idle, or
-waiting for input. The time somebody last typed is a clock time and
+waiting for input, and, for an agent running outside a terminal, when it
+started. The time somebody last typed is a clock time and
 nothing else: we do not record what was typed, and the keystroke is
 never read. We use it to decide whether you are at the machine, so that
 a report from an agent is not pushed to your phone while you are

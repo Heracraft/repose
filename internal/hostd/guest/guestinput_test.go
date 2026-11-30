@@ -458,3 +458,26 @@ func TestCleanSignalsKeepsTheAgentID(t *testing.T) {
 		t.Fatalf("a malformed id or terminal passed: %+v", a[4])
 	}
 }
+
+// TestCleanSignalsCarriesAWindowlessAgentsStartAndInbox (I-1784): the
+// start time and the inbox flag of an agent with no terminal reach the
+// api; a start in the future is the guest's to make up, so the host's
+// clock is its ceiling, and a window's agent carries neither.
+func TestCleanSignalsCarriesAWindowlessAgentsStartAndInbox(t *testing.T) {
+	now := time.Unix(1764500000, 0)
+	out := cleanSignals(&hostdv1.GuestSignals{Agents: []*hostdv1.AgentProc{
+		{Agent: "claude", State: "idle", AgentId: "a0123456789abcdef", StartedUnix: 1764400000, Inbox: true},
+		{Agent: "claude", State: "idle", AgentId: "a0123456789abcdee", StartedUnix: 1764600000},
+		{Agent: "claude", TmuxWindow: "claude", State: "idle", AgentId: "afedcba9876543210", Terminal: "tmux:claude", StartedUnix: 1764400000, Inbox: true},
+	}}, now)
+	a := out.GetAgents()
+	if a[0].GetStartedUnix() != 1764400000 || !a[0].GetInbox() {
+		t.Errorf("windowless = %+v, want its start and inbox", a[0])
+	}
+	if a[1].GetStartedUnix() != 1764500000 || a[1].GetInbox() {
+		t.Errorf("future start = %+v, want the host's now and no inbox", a[1])
+	}
+	if a[2].GetStartedUnix() != 0 || a[2].GetInbox() {
+		t.Errorf("window = %+v, want neither", a[2])
+	}
+}

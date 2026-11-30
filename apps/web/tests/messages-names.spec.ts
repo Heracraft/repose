@@ -1,0 +1,220 @@
+// The Messages box and the Agents card with two Claude Desktop sessions,
+// and a message that did not go in (DECISIONS I-1784; rv-web P2-1, P2-3,
+// P3-7). Two agents with no terminal and one name are told apart by when
+// each started, in To, the Agents card, the field and the thread; a
+// failed message says why under it after a reload, with the command that
+// reaches a dialog as code with a Copy button; the Connect card's attach
+// opens on the agent Messages writes to. AR_SHOTS=<dir> writes the
+// captures at 1x, 1440 and 390, light and dark.
+import { test, expect, type Locator, type Page } from '@playwright/test';
+import {
+	addEvents,
+	apiURLFromEnv,
+	cleanSlate,
+	createProject,
+	dropWaitingSay,
+	says,
+	setAgents,
+	setSay,
+	signIn
+} from './helpers';
+
+cleanSlate();
+
+test.beforeEach(async ({ page }) => {
+	await signIn(page);
+});
+
+// Today, in the browser's (and this process's) zone, so the clock words
+// are known.
+const today = (h: number, m: number) => {
+	const d = new Date();
+	d.setHours(h, m, 0, 0);
+	return d.toISOString();
+};
+const d1 = {
+	agent: 'claude',
+	window: '',
+	state: 'idle',
+	agent_id: 'a3e81b07c4d29f560',
+	terminal: '',
+	started_at: today(9, 12)
+};
+const d2 = {
+	agent: 'claude',
+	window: '',
+	state: 'idle',
+	agent_id: 'a7c00b07c4d29f111',
+	terminal: '',
+	started_at: today(10, 40)
+};
+const tmux = {
+	agent: 'claude',
+	window: 'claude',
+	state: 'idle',
+	agent_id: 'a1110b07c4d29f000',
+	terminal: 'tmux:claude'
+};
+
+async function project(name: string, agents: Parameters<typeof setAgents>[1]) {
+	const p = await createProject(apiURLFromEnv(), {
+		name,
+		remote_url: `github.com/heracraft/${name}`
+	});
+	await setAgents(p.id, agents);
+	return p;
+}
+
+const convo = (page: Page) => page.getByTestId('conversation');
+const mine = (page: Page) =>
+	convo(page).getByRole('list', { name: 'Messages' }).locator('[data-from="you"]');
+
+async function shoot(page: Page, name: string, target: Locator) {
+	const dir = process.env.AR_SHOTS;
+	if (!dir) return;
+	for (const scheme of ['light', 'dark'] as const) {
+		for (const width of [1440, 390]) {
+			await page.emulateMedia({ colorScheme: scheme });
+			await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+			await target.scrollIntoViewIfNeeded();
+			const over = await page.evaluate(
+				() => document.documentElement.scrollWidth - window.innerWidth
+			);
+			expect(over, `${name} ${width} ${scheme} scrolls sideways`).toBeLessThanOrEqual(0);
+			await page.screenshot({ path: `${dir}/${name}-${width}-${scheme}.png` });
+		}
+	}
+	await page.emulateMedia({ colorScheme: 'light' });
+	await page.setViewportSize({ width: 1280, height: 720 });
+}
+
+test('two Desktop sessions are told apart by when they started', async ({ page }) => {
+	const p = await project('mn-two-desk', [tmux, d1, d2]);
+	await setSay({ agents: ['claude'], reply: 'Reviewed the diff.', replyMs: 300 });
+	await page.goto(`/projects/${p.id}`);
+
+	const to = convo(page).getByLabel('To');
+	await expect(to.locator('option')).toHaveText([
+		'claude · idle',
+		'claude (started 09:12) · no terminal · idle',
+		'claude (started 10:40) · no terminal · idle'
+	]);
+	await expect(page.getByTestId('agents-card').getByTestId('agent-no-terminal')).toHaveText([
+		'no terminal · started 09:12',
+		'no terminal · started 10:40'
+	]);
+
+	await to.selectOption(d2.agent_id);
+	const field = convo(page).locator('textarea');
+	await expect(field).toHaveAttribute('placeholder', 'Message claude (started 10:40)');
+	await field.fill('review the diff');
+	await field.press('Enter');
+	await expect(mine(page)).toContainText('Delivered to claude (started 10:40)');
+	// The reply comes from that session, by its agent_id.
+	await expect(
+		convo(page).locator('[data-from="agent"]').filter({ hasText: 'Reviewed the diff.' })
+	).toContainText('claude (started 10:40)', { timeout: 15_000 });
+	const sent = (await says()).filter((s) => s.project_id === p.id);
+	expect(sent.map((s) => [s.window, s.agent_id])).toEqual([['claude', d2.agent_id]]);
+	await expect(page.locator('body')).not.toContainText(d2.agent_id);
+	// After a reload the box goes back to the session the thread last spoke with.
+	await page.reload();
+	await expect(convo(page).getByLabel('To')).toHaveValue(d2.agent_id);
+	await shoot(page, 'two-desk', convo(page));
+	await setSay({ agents: ['claude'] });
+});
+
+test('a lone Desktop session is just claude', async ({ page }) => {
+	const p = await project('mn-one-desk', [tmux, d1]);
+	await page.goto(`/projects/${p.id}`);
+	await expect(convo(page).getByLabel('To').locator('option')).toHaveText([
+		'claude · idle',
+		'claude · no terminal · idle'
+	]);
+	await expect(page.getByTestId('agents-card').getByTestId('agent-no-terminal')).toHaveText(
+		'no terminal'
+	);
+});
+
+test('a dialog refusal gives the command as code, and Connect attaches to that window', async ({
+	page
+}) => {
+	const p = await project('mn-dialog', [{ agent: 'agy', window: 'agy', state: 'idle' }]);
+	await setSay({ agents: ['agy'], dialog: 'trust' });
+	await page.goto(`/projects/${p.id}`);
+	const connect = page.getByRole('region', { name: 'Connect' });
+	await expect(connect).toContainText(`repose attach ${p.slug} -w agy`);
+
+	const field = convo(page).getByLabel('Message for agy');
+	await field.fill('hello');
+	await field.press('Enter');
+	await expect(convo(page).getByTestId('convo-error')).toHaveText(
+		'agy is asking whether you trust the folder it started in, so your message was not typed. Answer it with the command below, then send the message again.'
+	);
+	const copy = convo(page).getByRole('button', { name: 'Copy the repose attach command' });
+	await expect(copy).toHaveCount(1);
+	await expect(convo(page).locator('.code-copy pre')).toHaveText(`repose attach ${p.slug} -w agy`);
+	await expect(field).toHaveValue('hello');
+	await shoot(page, 'dialog-refusal', convo(page));
+
+	// After a reload the thread says why under the message, once.
+	await page.reload();
+	await expect(mine(page)).toContainText(
+		'Not delivered. agy is asking whether you trust the folder it started in, so your message was not typed. Answer it with the command below, then send the message again.'
+	);
+	await expect(
+		convo(page).getByRole('button', { name: 'Copy the repose attach command' })
+	).toHaveCount(1);
+	await setSay({ agents: ['claude'] });
+});
+
+test('a waiting message dropped at the end of a turn says why in Messages', async ({ page }) => {
+	const p = await project('mn-dropped', [{ agent: 'claude', window: 'claude', state: 'working' }]);
+	await setSay({ agents: ['claude'], state: 'waiting' });
+	await page.goto(`/projects/${p.id}`);
+	const field = convo(page).getByLabel('Message for claude');
+	await field.fill('then run the tests');
+	await field.press('Enter');
+	await expect(mine(page)).toContainText('Waiting for claude to finish its turn');
+	await dropWaitingSay(
+		p.id,
+		'claude',
+		`claude is asking you a question in its terminal, so your message was not typed. Answer it with \`repose attach ${p.slug} -w claude\`, then send the message again`
+	);
+	await expect(mine(page)).toContainText(
+		'Not delivered. claude is asking you a question in its terminal, so your message was not typed. Answer it with the command below, then send the message again.',
+		{ timeout: 15_000 }
+	);
+	await expect(mine(page).locator('.code-copy pre')).toHaveText(
+		`repose attach ${p.slug} -w claude`
+	);
+	await shoot(page, 'dropped', convo(page));
+
+	await setSay({ agents: ['claude'], state: 'waiting' });
+	await field.fill('second');
+	await field.press('Enter');
+	await dropWaitingSay(p.id, 'claude', 'claude closed before your message went in');
+	await expect(mine(page).last()).toContainText(
+		'Not delivered. claude closed before your message went in.',
+		{ timeout: 15_000 }
+	);
+	await setSay({ agents: ['claude'] });
+});
+
+test('replies from two Desktop sessions are named apart in the thread', async ({ page }) => {
+	const p = await project('mn-replies', [d1, d2]);
+	await addEvents(p.id, 2, {
+		kinds: ['completed'],
+		agents: ['claude'],
+		agentIds: [d1.agent_id, d2.agent_id],
+		summaries: ['first session done', 'second session done']
+	});
+	await page.goto(`/projects/${p.id}`);
+	const items = convo(page).locator('[data-from="agent"]');
+	await expect(items.filter({ hasText: 'first session done' })).toContainText(
+		'claude (started 09:12)'
+	);
+	await expect(items.filter({ hasText: 'second session done' })).toContainText(
+		'claude (started 10:40)'
+	);
+});

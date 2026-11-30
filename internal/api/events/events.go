@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"regexp"
 	"strings"
 	"time"
 
@@ -238,6 +239,10 @@ func New(pool *db.Pool, m *metrics.M, log *slog.Logger) *Ingest {
 	return &Ingest{pool: pool, m: m, log: log.With("component", "api"), now: time.Now}
 }
 
+// agentIDShape is an agent_id as guestd makes it for an agent with no
+// terminal (sample.WireID, DECISIONS I-1676).
+var agentIDShape = regexp.MustCompile(`^a[0-9a-f]{16}$`)
+
 // Incoming describes an event to insert.
 type Incoming struct {
 	// ID, when set, is the event's id; a repeat insert with it is a
@@ -255,6 +260,10 @@ type Incoming struct {
 	// Insert checks them again and drops a link that fails.
 	LinkURL   string
 	LinkLabel string
+	// AgentID is the agent_id of an agent with no terminal the event came
+	// from (DECISIONS I-1784), whose events carry its name as the window;
+	// Insert keeps it only in guestd's shape.
+	AgentID string
 	// NoNotify writes the row and queues nothing, for an event whose
 	// kind notifies but whose own source says not to: a trigger with
 	// `--no-notify` (DECISIONS I-1256). The kind stays the fact, so
@@ -334,8 +343,12 @@ func (i *Ingest) Insert(ctx context.Context, n Incoming) (id uuid.UUID, inserted
 		if id == uuid.Nil {
 			id = store.NewID()
 		}
-		tag, err := tx.Exec(ctx, `insert into events (id, project_id, ts, ts_second, kind, agent, tmux_window, summary, source, skew_seconds, host_event_id, link_url, link_label) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) on conflict do nothing`,
-			id, n.ProjectID, ts, ts.Unix(), n.Kind, agent, window, n.Summary, n.Source, skew, hostEventID, linkURL, linkLabel)
+		var agentID *string
+		if agentIDShape.MatchString(n.AgentID) {
+			agentID = &n.AgentID
+		}
+		tag, err := tx.Exec(ctx, `insert into events (id, project_id, ts, ts_second, kind, agent, tmux_window, summary, source, skew_seconds, host_event_id, link_url, link_label, agent_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) on conflict do nothing`,
+			id, n.ProjectID, ts, ts.Unix(), n.Kind, agent, window, n.Summary, n.Source, skew, hostEventID, linkURL, linkLabel, agentID)
 		if err != nil {
 			return err
 		}
@@ -607,7 +620,7 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 			return true
 		}
 		_, _, err = i.Insert(ctx, Incoming{ProjectID: p.ID, TS: ts, Kind: kind, Agent: GuestAgent(store.CleanText(e.AgentEvent.Agent, MaxAgent)), Window: e.AgentEvent.TmuxWindow, Summary: e.AgentEvent.Summary, Source: "host", HostEventID: ev.EventId,
-			LinkURL: e.AgentEvent.GetLinkUrl(), LinkLabel: e.AgentEvent.GetLinkLabel()})
+			LinkURL: e.AgentEvent.GetLinkUrl(), LinkLabel: e.AgentEvent.GetLinkLabel(), AgentID: e.AgentEvent.GetAgentId()})
 		if err != nil {
 			i.log.Error("agent event insert", "event", "agent_event", "err", err.Error())
 			return false

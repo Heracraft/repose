@@ -231,12 +231,22 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			// place of a size.
 			out["mem_used_bytes"] = x.latest.MemUsed
 		}
-		agents := []map[string]string{}
+		agents := []map[string]any{}
 		for _, a := range x.latest.Agents {
 			// agent_id and terminal (I-1676); a row from an older guestd
 			// gets them derived from its window.
 			a = meter.AgentRow(a)
-			agents = append(agents, map[string]string{"agent": a["agent"], "window": a["window"], "state": a["state"], "agent_id": a["agent_id"], "terminal": a["terminal"]})
+			row := map[string]any{"agent": a["agent"], "window": a["window"], "state": a["state"], "agent_id": a["agent_id"], "terminal": a["terminal"]}
+			if a["window"] == "" && a["agent_id"] != "" {
+				// An agent with no terminal: when it started, and whether
+				// its machine can post to its inbox (I-1784), which a
+				// guestd from before I-1766 never can.
+				if a["started_at"] != "" {
+					row["started_at"] = a["started_at"]
+				}
+				row["inbox"] = a["inbox"] == "true"
+			}
+			agents = append(agents, row)
 		}
 		var guestdOK any = x.latest.GuestdOK
 		if sampleBeforeStart(p, x.latest) {

@@ -453,12 +453,46 @@ func (w *Watcher) windowProc(name string, ws *windowState) *hostdv1.AgentProc {
 }
 
 // registryProcs is the registry's part of Signals; called with mu held.
+// Each record carries when its process started and whether guestd holds
+// its inbox socket (DECISIONS I-1784): two Claude Desktop sessions are
+// otherwise the same "claude" to the person picking one.
 func (w *Watcher) registryProcs() []*hostdv1.AgentProc {
 	out := make([]*hostdv1.AgentProc, 0, len(w.agents))
+	boot := w.bootTime()
 	for id, r := range w.agents {
-		out = append(out, &hostdv1.AgentProc{Agent: r.Agent, State: r.state, AgentId: w.WireID(id)})
+		out = append(out, &hostdv1.AgentProc{Agent: r.Agent, State: r.state, AgentId: w.WireID(id),
+			StartedUnix: startedUnix(boot, r.start), Inbox: r.Inbox != ""})
 	}
 	return out
+}
+
+// bootTime is the guest's boot time in Unix seconds, the btime line of
+// /proc/stat, or 0 when it cannot be read. Read each time, not kept: the
+// kernel adjusts it when the clock is set, as it is after a restore.
+func (w *Watcher) bootTime() uint64 {
+	b, err := os.ReadFile(filepath.Join(w.paths.Proc(), "stat"))
+	if err != nil {
+		return 0
+	}
+	for line := range bytes.SplitSeq(b, []byte("\n")) {
+		if v, ok := bytes.CutPrefix(line, []byte("btime ")); ok {
+			n, err := strconv.ParseUint(string(bytes.TrimSpace(v)), 10, 64)
+			if err == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// startedUnix is when a process started, from the boot time and its
+// start time in clock ticks since boot; 0 when either is unknown.
+func startedUnix(boot uint64, start string) uint64 {
+	ticks, err := strconv.ParseUint(start, 10, 64)
+	if boot == 0 || err != nil {
+		return 0
+	}
+	return boot + ticks/clockTicks
 }
 
 // AgentSession is the conversation id the registry holds for an agent

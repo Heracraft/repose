@@ -66,7 +66,9 @@ Code's own per-session inbox when it is a Claude Code whose hooks gave the
 socket, named by its `agent_id` or by `claude`, and refuses any other with
 that sentence (DECISIONS I-1766); the machines set `crossSessionInbound:
 "accept"` where the user's settings say nothing, so the message is not
-held. The model and its
+held. On the dashboard two such agents of one name read with when each
+process started, `claude (started 09:12)`, and one whose machine holds no
+inbox for it is not offered in **To** (DECISIONS I-1784). The model and its
 later stages are in `docs/proposals/2026-11-26-agent-model.md`.
 
 ## The five agents
