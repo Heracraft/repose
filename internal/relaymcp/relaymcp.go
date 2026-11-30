@@ -122,6 +122,13 @@ func (s *Server) Serve(stdin io.Reader, stdout io.Writer) error {
 		}
 		s.handle(m)
 	}
+	// The client is gone: nothing will read an answer, so every call in
+	// flight ends now, and guestd keeps what reached a wait (pass 4).
+	s.callsMu.Lock()
+	for _, c := range s.calls {
+		c()
+	}
+	s.callsMu.Unlock()
 	wg.Wait()
 	return sc.Err()
 }

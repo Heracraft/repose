@@ -161,7 +161,7 @@ A message goes the way a [`repose say`](#send-it-a-message) does, named for the 
 
 Each delivery is an event naming who sent it, as a `repose say` is. The message itself is never in an event, a log line or a notification.
 
-It's on for every machine on the Ubuntu base; a machine on the NixOS base has no relay. [`repose relay off`](/docs/cli#repose-relay-project), or unticking **Let the agents on this machine message each other** on the project's **Config** tab, turns it off at once on a running machine; both show how many messages the agents sent each other in the last 24 hours. Off, the tools stay and answer that the relay is off.
+It's on for every machine on the Ubuntu base; a machine on the NixOS base has no relay. [`repose relay off`](/docs/cli#repose-relay-project), or unticking **Let the agents on this machine message each other** on the project's **Config** tab, turns it off at once on a running machine whose host runs a release from 2026-11-30 on, and on any other at its next start; both show how many messages the agents sent each other in the last 24 hours. Off, the tools stay and answer that the relay is off.
 
 ## Log in
 

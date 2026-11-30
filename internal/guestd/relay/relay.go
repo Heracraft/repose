@@ -208,6 +208,8 @@ type arm struct {
 	sub, msgID string
 	hop        int
 	at         time.Time
+	// sayID is the say that is typing it, so a drop takes it back.
+	sayID string
 }
 
 // sub is a sender waiting for a target's turn to end.
@@ -595,6 +597,9 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err != nil {
+		if p, ok := r.pends[sayID]; ok {
+			r.disarmLocked(sayID, p)
+		}
 		delete(r.pends, sayID)
 		switch sysdep.CodeOf(err) {
 		case CodeAtDialog:
@@ -610,6 +615,9 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 		return res, err
 	}
 	res.State = out.State
+	if out.State == sample.SayDelivered {
+		delete(r.pends, sayID)
+	}
 	r.rememberLocked(idKey, req.MsgID, to.ID, out.State, nil)
 	return res, nil
 }
@@ -627,26 +635,63 @@ func (r *Relay) emit(to sample.RelayAgent, sender string) {
 	r.cfg.Emit(to.Agent, window, to.ID, sender)
 }
 
-// SayTyped is say telling the relay a message went in. A relay message
-// arms its target, so the turn its prompt starts is the one reported; a
-// wake marks its events offered, to be taken by the sender's prompt.
-func (r *Relay) SayTyped(sayID string) {
+// SayTyping is say telling the relay a message is going in now: its
+// target's prompt hook may fire before the typing returns (cr-relay pass
+// 4, the order presence measured), so the arm is set here, before, and
+// only here, so a person's prompt typed before it takes nothing. A wake
+// marks its events offered for the same reason.
+func (r *Relay) SayTyping(sayID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
 	if p, ok := r.pends[sayID]; ok {
-		delete(r.pends, sayID)
-		r.arms[p.to] = append(r.arms[p.to], arm{sub: p.from, msgID: p.msgID, hop: p.hop, at: now})
+		r.arms[p.to] = append(r.arms[p.to], arm{sub: p.from, msgID: p.msgID, hop: p.hop, at: now, sayID: sayID})
 		return
 	}
 	if k, ok := r.wakes[sayID]; ok {
-		delete(r.wakes, sayID)
 		for _, e := range r.mail[k] {
 			if e.wake == sayID {
 				e.offered = now
 			}
 		}
 	}
+}
+
+// SayTyped is say telling the relay the message went in: the arm
+// SayTyping set stands, and its msg_id answers delivered.
+func (r *Relay) SayTyped(sayID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p, ok := r.pends[sayID]; ok {
+		delete(r.pends, sayID)
+		if rec, seen := r.ids[p.idKey]; seen && rec.Code == "" {
+			rec.State = sample.SayDelivered
+			r.ids[p.idKey] = rec
+			r.saveIDsLocked()
+		}
+		return
+	}
+	delete(r.wakes, sayID)
+}
+
+// disarmLocked takes back what SayTyping set for a say that did not go
+// in: its arm, or, when a prompt hook already took the arm, the
+// subscription it made.
+func (r *Relay) disarmLocked(sayID string, p pend) {
+	arms := r.arms[p.to][:0]
+	for _, a := range r.arms[p.to] {
+		if a.sayID != sayID {
+			arms = append(arms, a)
+		}
+	}
+	r.arms[p.to] = arms
+	subs := r.subs[p.to][:0]
+	for _, x := range r.subs[p.to] {
+		if x.key != p.from || x.msgID != p.msgID {
+			subs = append(subs, x)
+		}
+	}
+	r.subs[p.to] = subs
 }
 
 // SayDropped is say telling the relay a waiting message never went in.
@@ -657,6 +702,7 @@ func (r *Relay) SayDropped(sayID, why string) {
 	defer r.mu.Unlock()
 	if p, ok := r.pends[sayID]; ok {
 		delete(r.pends, sayID)
+		r.disarmLocked(sayID, p)
 		r.postLocked(p.from, &Event{Kind: KindNotDelivered, From: p.toID, FromName: r.names[p.to][0], ReplyTo: p.msgID, Message: why, at: r.now()})
 		if rec, seen := r.ids[p.idKey]; seen {
 			rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
@@ -669,7 +715,7 @@ func (r *Relay) SayDropped(sayID, why string) {
 		delete(r.wakes, sayID)
 		for _, e := range r.mail[k] {
 			if e.wake == sayID {
-				e.wake = ""
+				e.wake, e.offered = "", time.Time{}
 			}
 		}
 	}
@@ -711,7 +757,9 @@ func (r *Relay) loadIDs() {
 		return // version 1 keyed ids machine-wide; it is dropped
 	}
 	for _, rec := range f.IDs {
-		if rec.Key == "" {
+		if rec.Key == "" || (rec.Code == "" && rec.State == sample.SayWaiting) {
+			// A message still waiting when guestd stopped was dropped with
+			// it; its id is unknown again, so a resend goes (pass 4 P3-3).
 			continue
 		}
 		if _, seen := r.ids[rec.Key]; !seen {

@@ -208,7 +208,7 @@ name, and is refused `busy` when another sender's message waits on the
 window, unless it answers an agent waiting to hear from this one, which
 then gets it in its mailbox. A message handed straight to an open wait,
 or brought by a wake, emits `agent_prompted` itself. The target's
-turn is reported from the moment say types the message (its SayTyped),
+turn is reported from the moment say starts typing the message (its SayTyping),
 not from when it was queued. msg_ids are the sender's own: their answers,
 never the text, are kept by sender and id in `/run/repose/relay-ids.json`
 (root 0600, `version` 2, the last 1000; a version-1 file is dropped).
