@@ -256,8 +256,11 @@ func (k *Keeper) Check(ctx context.Context) bool {
 	}
 	done := make(chan bool, 1)
 	go func() {
-		defer k.busy.Store(false)
-		done <- k.check()
+		// Free before the answer: the caller's next Check must find the
+		// keeper free once this one has returned.
+		ok := k.check()
+		k.busy.Store(false)
+		done <- ok
 	}()
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()

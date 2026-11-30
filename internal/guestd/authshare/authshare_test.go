@@ -225,3 +225,21 @@ func TestSwapWithNoLoginPathIsForTheBootScript(t *testing.T) {
 		t.Fatalf("swap with no login path = %v, want ErrNoLoginPath", err)
 	}
 }
+
+// TestCheckIsFreeAgainWhenItReturns (ai-relay saw TestKeeperSwapsOnceAndBacksOff
+// fail once under load, "swaps = 1, want 2"): when Check returns, the next
+// Check must run. Before, the look's goroutine handed back its answer
+// and only then marked the keeper free, so a Check right after could
+// find it still busy and do nothing.
+func TestCheckIsFreeAgainWhenItReturns(t *testing.T) {
+	p, _, _ := fixture(t)
+	swaps := 0
+	k, _, _ := keeper(p, ReasonReplaced, func(sysdep.Paths) error { swaps++; return nil })
+	const n = 5000
+	for i := 0; i < n; i++ {
+		k.Check(context.Background())
+	}
+	if swaps != n {
+		t.Fatalf("%d back-to-back checks of a stale bind swapped %d times", n, swaps)
+	}
+}
