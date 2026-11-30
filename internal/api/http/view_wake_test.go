@@ -105,7 +105,7 @@ func TestViewOnAFrozenMachineWhoseHostIsAwaySaysSo(t *testing.T) {
 	if er["code"] != "unavailable" || er["detail"].(map[string]any)["reason"] != "wake_failed" {
 		t.Fatalf("refusal %s", r.raw)
 	}
-	if msg := er["message"].(string); !strings.Contains(msg, "frozen") || !strings.Contains(msg, "host is not connected") {
+	if msg := er["message"].(string); !strings.Contains(msg, "did not wake") || !strings.Contains(msg, "host is not connected") {
 		t.Fatalf("message %q does not say what happened", msg)
 	}
 }
