@@ -92,10 +92,10 @@ func TestConnectLifecycleCoolifyAndGrafana(t *testing.T) {
 	if code(err) != cn.APIErrExists || !errorsAs(err, &ce) || ce.Detail["suggest"] != "grafana-2" {
 		t.Fatalf("taken: %v %+v", err, ce)
 	}
-	if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "coolify", Name: "Bad_Name", Inputs: map[string]string{"url": "https://x.example.com"}, Token: "t"}); code(err) != "invalid_argument" {
+	if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "coolify", Name: "Bad_Name", Inputs: map[string]string{"url": "https://x.example.com"}, Token: "t"}); code(err) != "invalid" {
 		t.Fatalf("malformed: %v", err)
 	}
-	if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "coolify", Name: "lan", Inputs: map[string]string{"url": "https://10.0.0.5"}, Token: "t"}); code(err) != "invalid_argument" {
+	if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "coolify", Name: "lan", Inputs: map[string]string{"url": "https://10.0.0.5"}, Token: "t"}); code(err) != "invalid" {
 		t.Fatalf("private url: %v", err)
 	}
 
@@ -397,18 +397,20 @@ func TestF1ScopeInSubIsEnforced(t *testing.T) {
 	// The connector's id is fixed only after connect; trust is set with
 	// the sub the dashboard shows, so add roles after.
 	viewer, editor := "arn:aws:iam::123456789012:role/repose-viewer", "arn:aws:iam::123456789012:role/repose-editor"
-	// Before the roles trust repose, connect is refused by the check.
-	if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Inputs: map[string]string{"viewer_role_arn": viewer, "editor_role_arn": editor}}); code(err) != cn.APIErrCheckFailed {
-		t.Fatalf("untrusted: %v", err)
-	}
-	// Connect with the check off to learn the id, then set the trusts and
-	// run the check.
-	e.svc.STS = nil
+	// Before the roles trust repose, the connector is saved broken: its
+	// trust names its id, which exists only once it is saved.
 	v, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Inputs: map[string]string{"viewer_role_arn": viewer, "editor_role_arn": editor}})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || v.Status != "broken" || v.StatusReason != "check_failed" {
+		t.Fatalf("untrusted: %+v %v", v, err)
 	}
-	e.svc.STS = &connectors.HTTPSTS{Endpoint: e.sts.URL()}
+	if _, err := e.svc.Check(e.ctx, e.user, "aws"); code(err) != cn.APIErrCheckFailed {
+		t.Fatalf("check before trust: %v", err)
+	}
+	setup, err := e.svc.SetupFor(e.ctx, e.user, "aws")
+	if err != nil || len(setup.Scopes) != 2 || setup.Scopes[1].Sub != v.Scopes[1].Sub || !strings.Contains(setup.Template, "'"+strings.TrimPrefix(e.issuer.URL, "https://")+":sub': "+v.Scopes[1].Sub) {
+		t.Fatalf("setup %+v %v", setup, err)
+	}
+	t.Logf("CloudFormation template for the scopes:\n%s", setup.Template)
 	e.sts.AddRole(viewer, sts.Trust{Issuer: e.issuer.URL, Aud: "sts.amazonaws.com", Sub: v.Scopes[0].Sub})
 	e.sts.AddRole(editor, sts.Trust{Issuer: e.issuer.URL, Aud: "sts.amazonaws.com", Sub: v.Scopes[1].Sub})
 	if _, err := e.svc.Check(e.ctx, e.user, "aws"); err != nil {
@@ -534,3 +536,28 @@ func TestAuthFailedMarksBrokenOnce(t *testing.T) {
 }
 
 type ctxT = context.Context
+
+// Every live federated delivery carries its env (its shim needs it); only
+// the kind's env default is marked env_default.
+func TestEnvOnEveryLiveGrantDefaultMarked(t *testing.T) {
+	e := newEnv(t)
+	e.svc.STS = nil
+	for _, n := range []string{"aws", "aws-2"} {
+		if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Name: n, Inputs: map[string]string{"viewer_role_arn": "arn:aws:iam::123456789012:role/" + n}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: n, ProjectID: e.proj, Via: cn.ViaCLI}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set, err := e.svc.ForGuest(e.ctx, e.proj)
+	if err != nil || len(set) != 2 {
+		t.Fatal(err)
+	}
+	for _, d := range set {
+		if len(d.Env) != 4 || d.EnvDefault != (d.Name == "aws") {
+			t.Fatalf("%s env %d default %v", d.Name, len(d.Env), d.EnvDefault)
+		}
+		t.Logf("%s: env %d names, env_default %v, AWS_ROLE_ARN %s", d.Name, len(d.Env), d.EnvDefault, d.Env[0].Value)
+	}
+}

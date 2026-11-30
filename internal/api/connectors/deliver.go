@@ -71,7 +71,7 @@ func (s *Service) ForGuest(ctx context.Context, projectID uuid.UUID) ([]*hostdv1
 			continue
 		}
 		d := &hostdv1.ConnectorDelivery{Name: r.Name, ConnectorId: r.ID.String(), Kind: string(r.Kind), Transport: string(def.Transport),
-			Grant: cn.GrantNone, State: cn.StateOK, UpstreamMcp: def.UpstreamMCP(r.Inputs), McpCache: r.MCPCache}
+			Grant: cn.GrantNone, State: cn.StateOK, UpstreamMcp: def.UpstreamMCP(r.Inputs), McpCache: r.MCPCache, EnvDefault: r.EnvDefault}
 		if r.Status == cn.StatusBroken {
 			d.State = cn.StateBroken
 		}
@@ -95,7 +95,7 @@ func (s *Service) ForGuest(ctx context.Context, projectID uuid.UUID) ([]*hostdv1
 					d.Sealed = g.SealedChild
 				}
 			}
-			if d.Grant == cn.GrantLive && r.EnvDefault {
+			if d.Grant == cn.GrantLive {
 				d.Env = envFor(def, r, g)
 			}
 		}
@@ -114,11 +114,11 @@ func (s *Service) federationToken(ctx context.Context, r *row, g *grant) string 
 	}
 	tok, _, err := s.Issuer.Token(ctx, oidc.Claims{Sub: cn.FederationSub(r.ID.String(), g.Scope), Aud: aud, Project: g.ProjectID.String(), Guest: g.GuestID.String()})
 	if err != nil {
-		s.log().Warn("federation token not signed", "event", "connector_token_signed", "grant_id", g.ID.String(), "error", err.Error())
+		s.log().Warn("federation token not signed", "event", "connector_token_signed", "grant_id", g.ID.String(), "err", err.Error())
 		return ""
 	}
 	if _, err := s.Pool.Exec(ctx, "update connector_grants set token_pushed_at = $2 where id = $1", g.ID, s.now()); err != nil {
-		s.log().Warn("connector grant not updated", "event", "connector_token_signed", "grant_id", g.ID.String(), "error", err.Error())
+		s.log().Warn("connector grant not updated", "event", "connector_token_signed", "grant_id", g.ID.String(), "err", err.Error())
 	}
 	return tok
 }
