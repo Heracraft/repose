@@ -391,13 +391,19 @@ func (m *Manager) prepareDirectAuthShare(g *state.Guest, dir string) error {
 	return os.Rename(tmp, p)
 }
 
-// rebindAuthScript binds the login file again inside the guest without
-// naming it: every bind whose source is a file inside the claude-auth
-// share (findmnt shows it as claude-auth[/<file>]) is dropped with a lazy
-// unmount, and the guest's own script makes its bind afresh, as at boot
-// (it does nothing without a share). hostd never names or opens what is in
+// rebindAuthScript binds the login file again inside the guest. A base
+// with repose-auth-rebind (DECISIONS I-1780) swaps a fresh bind in beneath
+// the old one and then detaches the old one, so the login path is never
+// unmounted: in that gap Claude Code's rename would land on the guest
+// volume, missing the share and leaving a copy of the login in the
+// machine's snapshots. An older base, and a login path that no longer
+// resolves at all (exit 3: the bind went bad across a VZ restore, where
+// nothing can go beneath it), keep the old way: every bind whose
+// source is a file inside the claude-auth share (findmnt shows it as
+// claude-auth[/<file>]) is dropped with a lazy unmount, and the guest's
+// own script makes its bind afresh. hostd never names or opens what is in
 // the share (I-278).
-const rebindAuthScript = `findmnt -rn -t virtiofs -o TARGET,SOURCE | awk '$2 ~ /^claude-auth\[\// {print $1}' | while read -r t; do umount -l "$t"; done; exec /usr/local/libexec/repose/repose-claude-auth`
+const rebindAuthScript = `r=/usr/local/libexec/repose/repose-auth-rebind; if [ -x "$r" ]; then "$r"; rc=$?; [ "$rc" -eq 3 ] || exit "$rc"; fi; findmnt -rn -t virtiofs -o TARGET,SOURCE | awk '$2 ~ /^claude-auth\[\// {print $1}' | while read -r t; do umount -l "$t"; done; exec /usr/local/libexec/repose/repose-claude-auth`
 
 // rebindAuthShare runs after a restore of a guest with the login share on
 // a host whose hypervisor shares the directory itself (a Mac): there the

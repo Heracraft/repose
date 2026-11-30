@@ -2,94 +2,295 @@
 // I-1780). The guest binds the share's one file over
 // ~/.claude/.credentials.json. A bind pins the file it was made from, so
 // when anything replaces the share's file by rename (a writer without the
-// bind; seen on a Mac, ENG-260), the bind keeps serving the old, deleted
-// file until the machine restarts. Every Interval the keeper compares the
-// two with stat, and when the bind no longer is the share's file it runs
-// the guest's own rebind. It never opens either file.
+// bind; seen on a Mac, ENG-260, and not known on Linux), the bind keeps
+// serving the old, deleted file until the machine restarts. Every Interval
+// the keeper compares the two with stat, and when the bind no longer is
+// the share's file it swaps in a fresh bind beneath the stale one before
+// taking the stale one away, so the login path is never left unmounted.
+// It never opens either file: open_tree returns a mount, not an open file.
 package authshare
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
-// Interval is how often the keeper looks: two stats.
-const Interval = 15 * time.Second
+// Interval is how often the keeper looks: two stats. guestd reads it
+// when it builds the keeper (tests shorten it).
+var Interval = 15 * time.Second
 
 // RetryAfter is how long a failed rebind waits before the next try.
 const RetryAfter = 10 * time.Minute
 
-// Script is the Ubuntu base's unit script that makes the bind; a guest
-// without it (the NixOS base) is left alone.
+// Timeout bounds one look and one swap: a share that hangs (virtiofsd
+// gone) must not wedge the keeper.
+const Timeout = 20 * time.Second
+
+// Script is the Ubuntu base's unit script that makes the bind at boot; a
+// guest without it (the NixOS base) is left alone.
 const Script = "/usr/local/libexec/repose/repose-claude-auth"
 
-// Rebind drops every bind whose source is a file inside the claude-auth
-// share (findmnt shows it as claude-auth[/<file>]) and makes it afresh
-// with the guest's own script, as hostd does after a restore on a Mac
-// (internal/hostd/guest rebindAuthScript, I-1666).
-const Rebind = `findmnt -rn -t virtiofs -o TARGET,SOURCE | awk '$2 ~ /^claude-auth\[\// {print $1}' | while read -r t; do umount -l "$t"; done; exec ` + Script
+// lockFile serialises swaps: the keeper's and hostd's after a restore
+// (`guestd auth-rebind`), so two never stack two binds.
+const lockFile = "claude-auth-rebind.lock"
+
+// moveMountBeneath is MOVE_MOUNT_BENEATH (Linux 6.5): the moved mount goes
+// beneath the top mount at the target instead of over it.
+const moveMountBeneath = 0x200
+
+// ErrOldKernel is a kernel without MOVE_MOUNT_BENEATH. The swap is not
+// done the old way (unmount, then bind): in that window Claude Code's
+// rename lands on the guest volume, which misses the share and leaves a
+// copy of the login in the machine's snapshots.
+var ErrOldKernel = errors.New("the kernel cannot mount beneath (Linux 6.5)")
+
+// ErrUnreadable is a login path the kernel cannot stat at all (ESTALE,
+// EIO: the bind went bad across a VZ restore, I-1666). Nothing can be
+// mounted beneath a path that does not resolve, so hostd's rebind falls
+// back to the old unmount-then-bind for this case only; the file is not
+// readable by Claude Code either, so the gap risks nothing more.
+var ErrUnreadable = errors.New("the login path cannot be read")
+
+// ErrStillStale is a swap that returned but left the bind stale.
+var ErrStillStale = errors.New("the login file is still not the share's after the swap")
+
+// Reasons a bind is stale, for the log line.
+const (
+	ReasonReplaced = "replaced" // the share's file is another inode now
+	ReasonDeleted  = "deleted"  // the bound file has no links left
+)
+
+// Paths of the two files.
+func sharePath(p sysdep.Paths) string {
+	return filepath.Join(p.RunDir(), "claude-auth", ".credentials.json")
+}
+func targetPath(p sysdep.Paths) string {
+	return filepath.Join(p.Home(), ".claude", ".credentials.json")
+}
+
+// Stale says why the bind over ~/.claude/.credentials.json is on the
+// share's filesystem but no longer the share's file, or "" when it is
+// current, when there is no share, when the login file is the guest's own
+// (another filesystem), or when either is missing or a symlink.
+func Stale(p sysdep.Paths) string {
+	var s, t, l syscall.Stat_t
+	if syscall.Stat(sharePath(p), &s) != nil || syscall.Lstat(targetPath(p), &l) != nil ||
+		l.Mode&syscall.S_IFMT != syscall.S_IFREG || syscall.Stat(targetPath(p), &t) != nil {
+		return ""
+	}
+	switch {
+	case s.Dev != t.Dev:
+		return ""
+	case t.Nlink == 0:
+		return ReasonDeleted
+	case s.Ino != t.Ino:
+		return ReasonReplaced
+	}
+	return ""
+}
+
+// Swap binds the share's file at the login path again, beneath the bind
+// there, then detaches the old one, under lockFile. A login path that is
+// not a mount point (no bind at all) gets a plain bind. It re-checks after
+// and returns ErrStillStale if the swap did not take.
+func Swap(p sysdep.Paths) error {
+	unlock, err := lock(p)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	share, target := sharePath(p), targetPath(p)
+	var l syscall.Stat_t
+	if err := syscall.Lstat(target, &l); err != nil && !errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("%w: %w", ErrUnreadable, err)
+	} else if err != nil || l.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return fmt.Errorf("login path is not a file: %w", errOr(err, syscall.EINVAL))
+	}
+	var sh syscall.Stat_t
+	if err := syscall.Stat(share, &sh); err != nil {
+		return fmt.Errorf("no share: %w", err)
+	}
+	mounted, err := isMountPoint(target)
+	if err != nil {
+		return err
+	}
+	fd, err := unix.OpenTree(unix.AT_FDCWD, share, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+	if err != nil {
+		return fmt.Errorf("open_tree: %w", err)
+	}
+	defer unix.Close(fd) //nolint:errcheck // a detached tree goes with its fd
+	flags := unix.MOVE_MOUNT_F_EMPTY_PATH
+	if mounted {
+		flags |= moveMountBeneath
+	}
+	if err := unix.MoveMount(fd, "", unix.AT_FDCWD, target, flags); err != nil {
+		if mounted && errors.Is(err, unix.EINVAL) {
+			return ErrOldKernel
+		}
+		return fmt.Errorf("move_mount: %w", err)
+	}
+	if mounted {
+		if err := unix.Unmount(target, unix.MNT_DETACH); err != nil {
+			return fmt.Errorf("detach the old bind: %w", err)
+		}
+	}
+	if Stale(p) != "" {
+		return ErrStillStale
+	}
+	return nil
+}
+
+func errOr(err, def error) error {
+	if err != nil {
+		return err
+	}
+	return def
+}
+
+// isMountPoint reports whether path is the root of a mount: its device
+// differs from its directory's, or the kernel says so through statx.
+func isMountPoint(path string) (bool, error) {
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS, &st); err != nil {
+		return false, err
+	}
+	if st.Attributes_mask&unix.STATX_ATTR_MOUNT_ROOT != 0 {
+		return st.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0, nil
+	}
+	var d unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, filepath.Dir(path), 0, unix.STATX_BASIC_STATS, &d); err != nil {
+		return false, err
+	}
+	return st.Dev_major != d.Dev_major || st.Dev_minor != d.Dev_minor, nil
+}
+
+// lock takes lockFile in the run directory, waiting up to Timeout.
+func lock(p sysdep.Paths) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(p.RunDir(), lockFile), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(Timeout)
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return func() { _ = f.Close() }, nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(deadline) {
+			_ = f.Close()
+			return nil, fmt.Errorf("rebind lock: %w", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
 
 // Keeper watches one guest's login bind.
 type Keeper struct {
 	Paths sysdep.Paths
-	Run   sysdep.Runner
 	Log   *slog.Logger
 	Now   func() time.Time
+	// Every is how often Loop looks; zero is Interval.
+	Every time.Duration
+	// Swap and Stale are the package's; tests replace them.
+	Swap  func(sysdep.Paths) error
+	Stale func(sysdep.Paths) string
 
 	failedAt time.Time
+	oldKern  bool
+	busy     atomic.Bool
+	// Checks counts the looks, for the test that guestd runs the keeper.
+	Checks atomic.Int64
 }
 
-func (k *Keeper) share() string {
-	return filepath.Join(k.Paths.RunDir(), "claude-auth", ".credentials.json")
-}
-func (k *Keeper) target() string {
-	return filepath.Join(k.Paths.Home(), ".claude", ".credentials.json")
-}
-
-// Stale reports whether the bind over ~/.claude/.credentials.json is on the
-// share's filesystem but is no longer the share's file: another inode, or
-// one that has been deleted. No share, no bind (the file is the guest's
-// own, on another filesystem) or either file missing is not stale.
-func (k *Keeper) Stale() bool {
-	var s, t syscall.Stat_t
-	if syscall.Stat(k.share(), &s) != nil || syscall.Stat(k.target(), &t) != nil {
-		return false
-	}
-	if s.Dev != t.Dev {
-		return false
-	}
-	return s.Ino != t.Ino || t.Nlink == 0
-}
-
-// Check binds the file again when it is stale, and reports whether it did.
+// Check swaps the bind when it is stale, and reports whether it did. One
+// look at a time; a look that outlasts Timeout is left to finish alone.
 func (k *Keeper) Check(ctx context.Context) bool {
+	if !k.busy.CompareAndSwap(false, true) {
+		return false
+	}
+	done := make(chan bool, 1)
+	go func() {
+		defer k.busy.Store(false)
+		done <- k.check()
+	}()
+	ctx, cancel := context.WithTimeout(ctx, Timeout)
+	defer cancel()
+	select {
+	case ok := <-done:
+		return ok
+	case <-ctx.Done():
+		k.Log.Warn("login file check did not finish", "event", "auth_share", "reason", "timeout")
+		return false
+	}
+}
+
+func (k *Keeper) check() bool {
+	k.Checks.Add(1)
 	now := k.now()
-	if !k.failedAt.IsZero() && now.Sub(k.failedAt) < RetryAfter {
+	if k.oldKern || (!k.failedAt.IsZero() && now.Sub(k.failedAt) < RetryAfter) {
 		return false
 	}
-	if _, err := os.Stat(filepath.Join(k.Paths.Root, Script)); err != nil || !k.Stale() {
+	if _, err := os.Stat(filepath.Join(k.Paths.Root, Script)); err != nil {
 		return false
 	}
-	res, err := k.Run.Run(ctx, sysdep.RunSpec{Argv: []string{"/bin/sh", "-c", Rebind}, Env: sysdep.DevEnv(k.Paths, "root"), MaxOutput: 4 << 10})
-	if err != nil || res.ExitCode != 0 {
+	stale, swap := k.Stale, k.Swap
+	if stale == nil {
+		stale = Stale
+	}
+	if swap == nil {
+		swap = Swap
+	}
+	reason := stale(k.Paths)
+	if reason == "" {
+		return false
+	}
+	// The reason names the case, so the writer that replaced the share's
+	// file shows in the log when it ever happens on Linux (none is known).
+	if err := swap(k.Paths); err != nil {
+		if errors.Is(err, ErrOldKernel) {
+			k.oldKern = true
+			k.Log.Warn("login file is stale and this kernel cannot bind it again safely; the next restart binds it", "event", "auth_share", "reason", reason)
+			return false
+		}
 		k.failedAt = now
-		k.Log.Warn("login file could not be bound again", "event", "auth_share", "error_code", sysdep.CodeOf(err))
+		k.Log.Warn("login file could not be bound again", "event", "auth_share", "reason", reason, "error_code", errCode(err))
 		return false
 	}
 	k.failedAt = time.Time{}
-	k.Log.Info("login file bound again: the share's file was replaced", "event", "auth_share")
+	k.Log.Info("login file bound again", "event", "auth_share", "reason", reason)
 	return true
+}
+
+// errCode is the errno's name, or a fixed word: never a path.
+func errCode(err error) string {
+	var en syscall.Errno
+	switch {
+	case errors.As(err, &en):
+		return unix.ErrnoName(en)
+	case errors.Is(err, ErrStillStale):
+		return "still_stale"
+	}
+	return "other"
 }
 
 // Loop checks every Interval until ctx ends.
 func (k *Keeper) Loop(ctx context.Context) {
-	t := time.NewTicker(Interval)
+	every := k.Every
+	if every <= 0 {
+		every = Interval
+	}
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {

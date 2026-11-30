@@ -1541,9 +1541,16 @@ unit's script is `/usr/local/libexec/repose/repose-claude-auth`) compares
 the two every 15 s with `stat`, never opening either (DECISIONS I-1780):
 when `~/.claude/.credentials.json` is on the share's filesystem but is
 another inode than the share's file, or a deleted one (the share's file
-was replaced by rename), it drops the bind with `umount -l` and runs the
-unit's script again, logged `auth_share` "login file bound again". A
-failed rebind waits 10 minutes before the next try.
+was replaced by rename), it mounts the share's file beneath the stale
+bind (`open_tree` and `move_mount` beneath, Linux 6.5) and then detaches
+the stale one, under `/run/repose/claude-auth-rebind.lock`, so the login
+path is never unmounted; logged `auth_share` "login file bound again" with
+`reason` `replaced` or `deleted`. A failed or still-stale swap waits 10
+minutes before the next try; a kernel without mount-beneath is logged
+once and left for the next restart. `/usr/local/libexec/repose/
+repose-auth-rebind` (`guestd auth-rebind`) makes the same swap for
+hostd's rebind after a restore on a Mac (I-1666); it exits 3 when the
+login path does not resolve at all, and hostd then binds the old way.
 
 `repose-agent-setup claude` sets `hasCompletedOnboarding: true` in
 `~/.claude.json` when `~/.claude/.credentials.json` is a mount point and

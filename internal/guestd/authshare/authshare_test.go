@@ -1,8 +1,9 @@
 package authshare
 
 import (
+	"bytes"
 	"context"
-	"io"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,11 +14,12 @@ import (
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
-func fixture(t *testing.T) (*Keeper, *sysdep.FakeRunner, string, string) {
+// fixture is a guest root with the share's file and the login path as one
+// inode (a hard link stands in for the bind), and the base's script.
+func fixture(t *testing.T) (sysdep.Paths, string, string) {
 	t.Helper()
 	p := sysdep.Paths{Root: t.TempDir()}
-	share := filepath.Join(p.RunDir(), "claude-auth", ".credentials.json")
-	target := filepath.Join(p.Home(), ".claude", ".credentials.json")
+	share, target := sharePath(p), targetPath(p)
 	for _, f := range []string{share, target, filepath.Join(p.Root, Script)} {
 		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
 			t.Fatal(err)
@@ -29,35 +31,14 @@ func fixture(t *testing.T) (*Keeper, *sysdep.FakeRunner, string, string) {
 	if err := os.WriteFile(share, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// The bind, as the same inode: a hard link stands in for it.
 	if err := os.Link(share, target); err != nil {
 		t.Fatal(err)
 	}
-	run := sysdep.NewFakeRunner()
-	clk := time.Date(2026, 11, 29, 22, 0, 0, 0, time.UTC)
-	return &Keeper{Paths: p, Run: run, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return clk }}, run, share, target
+	return p, share, target
 }
 
-func rebinds(run *sysdep.FakeRunner) int {
-	n := 0
-	for _, c := range run.Calls() {
-		if strings.Contains(strings.Join(c.Argv, " "), Script) {
-			n++
-		}
-	}
-	return n
-}
-
-// TestReplacedShareFileIsBoundAgain (ENG-260, I-1780): while the bind is
-// the share's file, nothing runs; once the share's file is replaced by
-// rename (the bind now pins another inode), the keeper runs the guest's
-// rebind once; a failed rebind waits RetryAfter.
-func TestReplacedShareFileIsBoundAgain(t *testing.T) {
-	k, run, share, _ := fixture(t)
-	ctx := context.Background()
-	if k.Stale() || k.Check(ctx) || rebinds(run) != 0 {
-		t.Fatalf("a current bind was bound again: %d", rebinds(run))
-	}
+func replace(t *testing.T, share string) {
+	t.Helper()
 	tmp := share + ".new"
 	if err := os.WriteFile(tmp, []byte("y"), 0o600); err != nil {
 		t.Fatal(err)
@@ -65,45 +46,136 @@ func TestReplacedShareFileIsBoundAgain(t *testing.T) {
 	if err := os.Rename(tmp, share); err != nil {
 		t.Fatal(err)
 	}
-	if !k.Stale() {
-		t.Fatal("a bind of the replaced file is not seen as stale")
-	}
-	if !k.Check(ctx) || rebinds(run) != 1 {
-		t.Fatalf("rebinds = %d, want 1", rebinds(run))
-	}
-	run.Match[Script] = sysdep.RunResult{ExitCode: 1}
-	k.Check(ctx)
-	k.Check(ctx)
-	if n := rebinds(run); n != 2 {
-		t.Fatalf("after a failed rebind, tries = %d, want one more and then a wait", n)
-	}
 }
 
-// TestNoShareNoBindNoScriptIsLeftAlone: a guest without the share, a
-// login file of the guest's own, or a base without the script, runs
-// nothing.
-func TestNoShareNoBindNoScriptIsLeftAlone(t *testing.T) {
-	k, run, share, target := fixture(t)
-	ctx := context.Background()
-	if err := os.Remove(share); err != nil {
-		t.Fatal(err)
+// TestStaleSaysWhy (ENG-260, I-1780): a current bind is not stale; a
+// replaced share's file is "replaced"; no share, a symlinked login path,
+// or a login file on another filesystem (the guest's own) is not stale.
+// The deleted case (link count 0) needs a real bind and is measured in a
+// container (I-1780).
+func TestStaleSaysWhy(t *testing.T) {
+	p, share, target := fixture(t)
+	if got := Stale(p); got != "" {
+		t.Fatalf("current bind = %q", got)
 	}
-	if k.Check(ctx) {
-		t.Fatal("no share, yet a rebind ran")
+	replace(t, share)
+	if got := Stale(p); got != ReasonReplaced {
+		t.Fatalf("after a rename in the share = %q, want %q", got, ReasonReplaced)
 	}
-	if err := os.WriteFile(share, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(k.Paths.Root, Script)); err != nil {
-		t.Fatal(err)
-	}
-	if k.Check(ctx) {
-		t.Fatal("a base without the script ran a rebind")
-	}
+
+	// A symlink at the login path is left alone (I-278).
 	if err := os.Remove(target); err != nil {
 		t.Fatal(err)
 	}
-	if k.Check(ctx) || rebinds(run) != 0 {
-		t.Fatalf("rebinds = %d", rebinds(run))
+	if err := os.Symlink(share, target); err != nil {
+		t.Fatal(err)
+	}
+	if got := Stale(p); got != "" {
+		t.Fatalf("a symlinked login path = %q", got)
+	}
+
+	// The login file is the guest's own, on another filesystem than
+	// the share: the share's directory moves to /dev/shm.
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("own"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shm, err := os.MkdirTemp("/dev/shm", "authshare-")
+	if err != nil {
+		t.Skip("no /dev/shm")
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shm) })
+	if err := os.WriteFile(filepath.Join(shm, ".credentials.json"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(share)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(shm, dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := Stale(p); got != "" {
+		t.Fatalf("a login file on another filesystem = %q", got)
+	}
+
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got := Stale(p); got != "" {
+		t.Fatalf("no share = %q", got)
+	}
+}
+
+type logBuf struct{ bytes.Buffer }
+
+func keeper(p sysdep.Paths, stale string, swap func(sysdep.Paths) error) (*Keeper, *logBuf, *time.Time) {
+	buf := &logBuf{}
+	now := time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC)
+	k := &Keeper{Paths: p, Log: slog.New(slog.NewTextHandler(buf, nil)), Now: func() time.Time { return now },
+		Stale: func(sysdep.Paths) string { return stale }, Swap: swap}
+	return k, buf, &now
+}
+
+// TestKeeperSwapsOnceAndBacksOff: a stale bind is swapped and logged with
+// its reason; a failed swap, a swap that leaves it still stale, waits
+// RetryAfter; a kernel that cannot mount beneath stops the keeper, which
+// never falls back to unmount-then-bind.
+func TestKeeperSwapsOnceAndBacksOff(t *testing.T) {
+	p, _, _ := fixture(t)
+	ctx := context.Background()
+	swaps := 0
+	k, buf, _ := keeper(p, ReasonReplaced, func(sysdep.Paths) error { swaps++; return nil })
+	if !k.Check(ctx) || swaps != 1 || !strings.Contains(buf.String(), "reason=replaced") {
+		t.Fatalf("swaps = %d, log %q", swaps, buf.String())
+	}
+
+	k, buf, now := keeper(p, ReasonDeleted, func(sysdep.Paths) error { swaps++; return ErrStillStale })
+	swaps = 0
+	k.Check(ctx)
+	k.Check(ctx)
+	if swaps != 1 || !strings.Contains(buf.String(), "error_code=still_stale") || !strings.Contains(buf.String(), "reason=deleted") {
+		t.Fatalf("after a still-stale swap: swaps = %d, log %q", swaps, buf.String())
+	}
+	*now = now.Add(RetryAfter + time.Second)
+	k.Check(ctx)
+	if swaps != 2 {
+		t.Fatalf("after RetryAfter: swaps = %d, want 2", swaps)
+	}
+
+	k, buf, now = keeper(p, ReasonReplaced, func(sysdep.Paths) error { swaps++; return ErrOldKernel })
+	swaps = 0
+	k.Check(ctx)
+	*now = now.Add(24 * time.Hour)
+	k.Check(ctx)
+	if swaps != 1 || !strings.Contains(buf.String(), "cannot bind it again safely") {
+		t.Fatalf("an old kernel: swaps = %d, log %q", swaps, buf.String())
+	}
+
+	// No script (the NixOS base): nothing is looked at.
+	if err := os.Remove(filepath.Join(p.Root, Script)); err != nil {
+		t.Fatal(err)
+	}
+	k, _, _ = keeper(p, ReasonReplaced, func(sysdep.Paths) error { swaps++; return nil })
+	swaps = 0
+	if k.Check(ctx) || swaps != 0 {
+		t.Fatalf("a base without the script swapped %d", swaps)
+	}
+}
+
+// TestSwapRefusesASymlink: the login path must be a file; the swap never
+// mounts over a symlink (and, unprivileged, never reaches a mount call).
+func TestSwapRefusesASymlink(t *testing.T) {
+	p, share, target := fixture(t)
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(share, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := Swap(p); err == nil || errors.Is(err, ErrOldKernel) {
+		t.Fatalf("swap over a symlink = %v", err)
 	}
 }
