@@ -86,11 +86,13 @@ The scope each route needs. `:id` is a project's id, which `GET /projects` lists
 | `GET /projects/:id/questions`                    | `read`                                                                        |
 | `GET /questions`                                 | `read`                                                                        |
 | `GET /projects/:id/route`                        | `read`                                                                        |
+| `GET /projects/:id/relay`                        | `read`                                                                        |
 | `GET /catalog`                                   | `read`                                                                        |
 | `GET /hosts`                                     | `read` (the hosts you own)                                                    |
 | `GET /hosts/:id/ops/:op_id`                      | `read` (a restart of a host you own)                                          |
 | `POST /projects`                                 | `projects`                                                                    |
 | `PATCH /projects/:id`                            | `projects`                                                                    |
+| `PUT /projects/:id/relay`                        | `projects`                                                                    |
 | `DELETE /projects/:id`                           | `projects`                                                                    |
 | `POST /projects/:id/start`                       | `projects`                                                                    |
 | `POST /projects/:id/stop`                        | `projects`                                                                    |
