@@ -989,3 +989,4 @@ month the line is dated in.
 2026-11-30 | agent-int ai-say-303 | ai-say | progress | ENG-303 pre-trust of /home/dev and agy screens in the say guard (I-1782) on branch ai-say-303.
 2026-11-30 | agent-int ai-say-303 | ai-say | done | ENG-232, ENG-256, ENG-303 merged and closed (I-1764, I-1766, I-1782); agy first-run screens in the say guard (ENG-308). Not done: Claude Desktop and a booted machine not proved live; NixOS guest base left as it is.
 - 2026-11-30 agent-int builder ai-relay, branch ai-relay-2: gofmt of the two relay test files; agents.md names the next host update instead of a date. Not done: nothing of this follow-up.
+- 2026-11-30 ai-design1 rv-cli P3-8 on branch ai-design1-rv: hidden `repose host run` exits at once off a Mac, prints all of I-1776's removal steps, help without "design 1"; READY. Not done: nothing of P3-8.

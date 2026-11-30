@@ -76,12 +76,16 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	// release after the rest of design 1 went (I-1776).
 	run := &cobra.Command{
 		Use:    "run",
-		Short:  "What design 1's appliance job ran; it no longer runs anything",
+		Short:  "What the Mac appliance an earlier repose installed ran; it no longer runs anything",
 		Hidden: true,
 		Args:   cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), d1LeftLine)
-			<-cmd.Context().Done()
+			// Only launchd's job on a Mac needs the wait; anywhere else
+			// nothing will send the signal (rv-cli P3-8).
+			if onAppleSilicon() {
+				<-cmd.Context().Done()
+			}
 			return nil
 		},
 	}
@@ -207,4 +211,7 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 
 // d1LeftLine is what design 1's leftover launchd job prints (I-1776):
 // the appliance does not run, and the CLI no longer removes it.
-const d1LeftLine = "The appliance an earlier repose installed on this Mac no longer runs. To remove it, with its machines and snapshots: launchctl bootout gui/$(id -u)/run.repose.appliance, then delete ~/Library/LaunchAgents/run.repose.appliance.plist and ~/Library/Application Support/repose."
+const d1LeftLine = "The appliance an earlier repose installed on this Mac no longer runs. To remove it, with its machines and snapshots, run:\n" +
+	"  launchctl bootout gui/$(id -u)/run.repose.appliance; sudo launchctl bootout system/run.repose.appliance; pkill -x vfkit\n" +
+	"  sudo rm -f /Library/LaunchDaemons/run.repose.appliance.plist; rm -f ~/Library/LaunchAgents/run.repose.appliance.plist\n" +
+	"  rm -rf ~/Library/Application\\ Support/repose ~/Library/Logs/repose"
