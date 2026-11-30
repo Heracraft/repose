@@ -111,6 +111,7 @@ func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (S
 	// starts the message's turn, and its prompt hook fires, while
 	// `claude-inbox` is still running. A post that fails takes it back.
 	w.armDelivery(to.proc, w.now())
+	w.sayTyping(id)
 	res, err := w.tmux.client.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{w.selfPath(), InboxSubcommand},
 		User:      "dev",

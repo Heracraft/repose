@@ -20,9 +20,13 @@ import (
 type fakeSource struct {
 	mu      sync.Mutex
 	obs     interface {
+		SayTyping(string)
 		SayTyped(string)
 		SayDropped(string, string)
 	}
+	// onTyping runs between SayTyping and SayTyped, where the target's
+	// prompt hook fires in the real order (cr-relay pass 4).
+	onTyping func()
 	waitingIDs map[string]string // window -> say id waiting
 	agents  []sample.RelayAgent
 	said    []sample.SayRequest
@@ -64,7 +68,13 @@ func (f *fakeSource) Say(_ context.Context, r sample.SayRequest) (sample.SayOutc
 	}
 	f.mu.Unlock()
 	if st == sample.SayDelivered && obs != nil {
-		obs.SayTyped(r.ID) // the watcher reports a message it typed at once
+		// The watcher reports a message it types at once: going in, the
+		// target's prompt hook, then typed.
+		obs.SayTyping(r.ID)
+		if f.onTyping != nil {
+			f.onTyping()
+		}
+		obs.SayTyped(r.ID)
 	}
 	f.mu.Lock()
 	return sample.SayOutcome{State: st, Window: r.Window}, nil
@@ -79,6 +89,10 @@ func (f *fakeSource) typeWaiting(window string) {
 	obs := f.obs
 	f.mu.Unlock()
 	if obs != nil && id != "" {
+		obs.SayTyping(id)
+		if f.onTyping != nil {
+			f.onTyping()
+		}
 		obs.SayTyped(id)
 	}
 }

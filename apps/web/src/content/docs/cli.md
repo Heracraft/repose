@@ -443,7 +443,7 @@ $ repose relay
 on: 12 messages between agents in the last 24 hours
 ```
 
-A running machine takes the change at once. Off, the `repose-agents` tools stay in each agent's list and answer that the relay is off. A machine on the NixOS base has no relay: each form exits 1 and says so. Name a project called `on` or `off` with `--project`: `repose relay --project on`. The project's **Config** tab on the dashboard has the same switch.
+A running machine takes the change as [Agents that talk to each other](/docs/agents#agents-that-talk-to-each-other) says. Off, the `repose-agents` tools stay in each agent's list and answer that the relay is off. A machine on the NixOS base has no relay: each form exits 1 and says so. Name a project called `on` or `off` with `--project`: `repose relay --project on`. The project's **Config** tab on the dashboard has the same switch.
 
 ## Snapshots
 

@@ -200,3 +200,40 @@ func TestAMsgIDNamesOneTarget(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// cr-relay pass 4: the target's prompt hook fires while say is still
+// typing, before SayTyped; the turn it starts is still the message's.
+func TestThePromptBeforeTypedIsTheMessagesTurn(t *testing.T) {
+	r, src, _ := machine(t)
+	src.onTyping = func() { r.Observe("w2", "", sample.KindPrompt, "") }
+	res, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.onTyping = nil
+	r.Observe("w2", "", sample.KindCompleted, "went")
+	ev, _ := r.Wait(context.Background(), 101, WaitRequest{TimeoutS: 1})
+	if ev.Kind != KindTurnEnded || ev.ReplyTo != res.MsgID {
+		t.Fatalf("wait = %+v", ev)
+	}
+}
+
+// pass 4 P3-3: a msg_id whose message was still waiting when guestd
+// stopped is unknown after the restart, so a resend goes.
+func TestAWaitingMsgIDIsForgottenAtARestart(t *testing.T) {
+	r, src, c := machine(t)
+	src.setState("w2", sample.StateWorking)
+	src.state = sample.SayWaiting
+	if _, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "x", MsgID: "m-w"}); err != nil {
+		t.Fatal(err)
+	}
+	again := New(Config{Source: src, ProcRoot: r.cfg.ProcRoot, IDsFile: r.cfg.IDsFile, Now: c.now})
+	src.obs = again
+	src.state = sample.SayDelivered
+	if _, err := again.Send(context.Background(), 101, SendRequest{To: "w2", Text: "x", MsgID: "m-w"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(src.saidTo("w2")); n != 2 {
+		t.Fatalf("said %d times, want the resend to go", n)
+	}
+}

@@ -158,6 +158,9 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 	}
 	prev := w.pending[window]
 	replaced := prev != nil && prev.id != r.ID
+	// A message being typed right now is not dropped by its replacement:
+	// its own delivery reports what became of it (cr-relay pass 4 P3-1).
+	typing := replaced && w.delivering[window]
 	if w.pending == nil {
 		w.pending = map[string]*pendingSay{}
 	}
@@ -165,7 +168,7 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 	ready := saySendable(ws.state)
 	slug := w.slugs.Slug()
 	w.mu.Unlock()
-	if replaced {
+	if replaced && !typing {
 		w.sayDropped(prev.id, "a newer message to "+window+" took the place of yours before it went in")
 	}
 
@@ -444,6 +447,10 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 
 	sh := agentprompt.TmuxShell(sayTarget(slug, window))
 	script := agentprompt.Guard(sh) + agentprompt.For(sh, text)
+	// Before the script: the agent's prompt hook fires while it still
+	// runs (it waits after the Enter), so whoever reads that hook must
+	// know the message is going in now (cr-relay pass 4).
+	w.sayTyping(p.id)
 	res, err := w.tmux.client.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"sh", "-c", script},
 		User:      "dev",
@@ -461,6 +468,8 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 		w.mu.Unlock()
 		if ok {
 			w.sayTyped(p.id)
+		} else {
+			w.sayDropped(p.id, "a newer message to "+window+" took the place of yours before it went in")
 		}
 		return delivery{ok: ok}
 	}

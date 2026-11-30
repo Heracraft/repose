@@ -190,3 +190,29 @@ func TestAWaitThroughARestartSaysSo(t *testing.T) {
 		t.Fatalf("= %q %v", out, isErr)
 	}
 }
+
+// pass 4 P3-2: stdin's end (the client went away) ends a wait in flight.
+func TestTheClientsEndEndsAWait(t *testing.T) {
+	gone := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		<-r.Context().Done()
+		close(gone)
+	})
+	sock := guestd(t, mux)
+	inR, inW := io.Pipe()
+	s := &Server{Socket: sock, Version: "test"}
+	served := make(chan struct{})
+	go func() { _ = s.Serve(inR, io.Discard); close(served) }()
+	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "agent_wait", "arguments": map[string]any{"timeout_s": 30}}})
+	_, _ = inW.Write(append(b, '\n'))
+	time.Sleep(100 * time.Millisecond)
+	_ = inW.Close()
+	select {
+	case <-gone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the wait outlived the client")
+	}
+	<-served
+}

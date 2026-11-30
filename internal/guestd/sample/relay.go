@@ -108,6 +108,9 @@ func (w *Watcher) PendingSayFrom(window string) (string, bool) {
 // closed, tmux kept refusing, or a newer message took its place).
 // Neither is called under the watcher's lock.
 type SayObserver interface {
+	// SayTyping is called just before the message is typed or posted:
+	// the agent's prompt hook can fire before the typing returns.
+	SayTyping(sayID string)
 	SayTyped(sayID string)
 	SayDropped(sayID, why string)
 }
@@ -123,6 +126,12 @@ func (w *Watcher) observer() SayObserver {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.sayObs
+}
+
+func (w *Watcher) sayTyping(id string) {
+	if o := w.observer(); o != nil && id != "" {
+		o.SayTyping(id)
+	}
 }
 
 func (w *Watcher) sayTyped(id string) {

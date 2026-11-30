@@ -230,3 +230,50 @@ func TestTheSwitchReachesARunningMachine(t *testing.T) {
 		t.Fatalf("project.json lost its other keys: %s", b)
 	}
 }
+// cr-relay pass 4 (kept as a test): the target's prompt hook fires while say's
+// submit script is still running (it sleeps after the Enter), which is
+// before say reports the message typed. The relay must still report
+// the turn that message started.
+func TestRelayPromptBeforeTyped(t *testing.T) {
+	h := newHarness(t, func(h *harness) {
+		h.runner.Match["list-windows"] = sysdep.RunResult{Stdout: []byte("claude\t101\tclaude\t0\ncodex\t201\tcodex\t0\n")}
+	})
+	writeProc(t, h, 100, 1, "bash")
+	writeProc(t, h, 101, 100, "claude")
+	writeProc(t, h, 201, 1, "codex")
+	writeProc(t, h, os.Getpid(), 201, "repose-hook")
+	if err := h.srv.project.Setup(t.Context(), &guestdv1.SetupProject{ProjectSlug: "todo-app"}); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.watcher.Refresh(t.Context())
+	c := hookClient(h.srv.HookSocketPath())
+	post := func(path, body string) (int, map[string]any) {
+		resp, err := c.Post("http://guestd"+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Error(err)
+			return 0, nil
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		return resp.StatusCode, m
+	}
+	fired := false
+	h.runner.Hook = func(spec sysdep.RunSpec) {
+		if !fired && len(spec.Argv) == 3 && spec.Argv[0] == "sh" && strings.Contains(spec.Argv[2], "repose_pp=") {
+			fired = true
+			// Claude Code's UserPromptSubmit, during the script's sleep.
+			post("/", `{"agent":"claude","kind":"prompt","window":"claude"}`)
+		}
+	}
+	code, sent := post("/relay/send", `{"to":"claude","text":"run the tests"}`)
+	if code != http.StatusOK || sent["state"] != "delivered" || !fired {
+		t.Fatalf("send: %d %v fired=%v", code, sent, fired)
+	}
+	post("/", `{"agent":"claude","kind":"completed","summary":"3 passed","window":"claude"}`)
+	code, ev := post("/relay/wait", `{"timeout_s":2}`)
+	if code != http.StatusOK || ev["kind"] != "turn_ended" || ev["reply_to"] != sent["msg_id"] {
+		t.Fatalf("wait after the message's turn: %d %v; want turn_ended reply_to %v", code, ev, sent["msg_id"])
+	}
+}
