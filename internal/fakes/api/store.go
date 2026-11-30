@@ -500,6 +500,9 @@ type project struct {
 	snapshots      []*Snapshot
 	events         []*Event
 	eventKeys      map[string]bool // (agent, kind, ts second) dedupe for /internal/events
+	// relayOff is the agent relay's machine switch turned off (I-1786);
+	// the api's column defaults to on.
+	relayOff bool
 }
 
 type op struct {

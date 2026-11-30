@@ -115,6 +115,7 @@ projects     (id pk, user_id fk, name text, slug text, remote_url text,
                 -- and cleared by any state but running (store.SetProjectState)
               keep_awake bool not null default false,  -- kept out of the rest rule (0030, I-820);
                 -- effective at once, since the api decides what rests
+              agent_relay bool not null default true,  -- the agent relay's machine switch, in project_json (0059, I-1786)
               disk_held_bytes bigint null, disk_held_at timestamptz null,
                 -- what the volume holds, which the plan's disk counts (0019, I-585):
                 -- the newest sample's thin volume allocated blocks, or, with

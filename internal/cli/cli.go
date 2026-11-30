@@ -240,6 +240,7 @@ func newRootCmd(version string) *cobra.Command {
 		newQuestionsCmd(envJSON, env, g),
 		newReplyCmd(envJSON, g),
 		newSayCmd(envJSON, env, g),
+		newRelayCmd(env, g),
 		newNotifyCmd(env, g),
 		newResizeCmd(env, g),
 		newVersionCmd(version),

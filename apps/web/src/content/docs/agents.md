@@ -160,6 +160,8 @@ A message goes the way a [`repose say`](#send-it-a-message) does, named for the 
 
 Each delivery is an event naming who sent it, as a `repose say` is. The message itself is never in an event, a log line or a notification.
 
+It's on for every machine on the Ubuntu base. [`repose relay off`](/docs/cli#repose-relay-project), or unticking **Let the agents on this machine message each other** on the project's **Config** tab, turns it off from the machine's next start; both show how many messages the agents sent each other in the last 24 hours. Off, the tools stay and answer that the relay is off.
+
 ## Log in
 
 Logins are kept on the machine's disk, except Claude Code's. They survive stops and are in snapshots.

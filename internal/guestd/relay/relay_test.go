@@ -133,7 +133,7 @@ func machine(t *testing.T) (*Relay, *fakeSource, *clock) {
 		{Proc: pk(120), ID: "a1200000000000001", Agent: "opencode", Window: "w3", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
 	}}
 	root := procTree(t, map[int]proc{
-		50: {comm: "tmux: server", ppid: 1},
+		50:  {comm: "tmux: server", ppid: 1},
 		100: {comm: "claude", ppid: 50}, 101: {comm: "repose-hook", ppid: 100},
 		110: {comm: "codex", ppid: 50}, 111: {comm: "repose-hook", ppid: 110},
 		120: {comm: "opencode", ppid: 50}, 121: {comm: "repose-hook", ppid: 120},
