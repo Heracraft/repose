@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -276,4 +277,36 @@ func TestSSEStreamsThroughHostdAndProxy(t *testing.T) {
 	if at[0] > gap || at[1]-at[0] < gap/2 || at[2]-at[1] < gap/2 {
 		t.Fatalf("events were held: %v", at)
 	}
+}
+
+// TestHopLatency measures what hostd's forward adds on this box: a small
+// request from a guest's socket through hostd to a proxy stand-in over
+// mutual TLS (one HTTP/2 connection, reused), 200 times. Logged, not
+// asserted: this box is not a host (CLAUDE.md), so it is an order of
+// magnitude for proposal §22.1's "vsock hop", not a host figure.
+func TestHopLatency(t *testing.T) {
+	ca, srvCert, cliCert := pkiPair(t)
+	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{}") }))
+	proxy.TLS = connproxy.TLSConfig(srvCert, ca.Pool())
+	proxy.EnableHTTP2 = true
+	proxy.StartTLS()
+	defer proxy.Close()
+	f, _ := New(Config{ProxyURL: proxy.URL, RootCAs: ca.Pool(), ClientCert: func() (*tls.Certificate, error) { return &cliCert, nil }, SocketGID: -1})
+	defer f.Close()
+	dir := shortDir(t)
+	if err := f.Start(gidA, dir); err != nil {
+		t.Fatal(err)
+	}
+	var d []time.Duration
+	for i := 0; i < 201; i++ {
+		req, _ := http.NewRequest("POST", "http://guest/r/"+connID+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		start := time.Now()
+		resp := guestDial(t, dir, req)
+		_, _ = io.ReadAll(resp.Body)
+		if i > 0 { // the first pays the TLS handshake
+			d = append(d, time.Since(start))
+		}
+	}
+	slices.Sort(d)
+	t.Logf("guest socket -> hostd -> proxy stand-in, warm, n=%d: p50 %v p90 %v max %v", len(d), d[len(d)/2], d[len(d)*9/10], d[len(d)-1])
 }
