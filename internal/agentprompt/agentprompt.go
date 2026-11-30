@@ -185,9 +185,13 @@ var trustLines = []string{
 // (images/guest/versions.json, checked 2026-11-29): Codex 0.171's folder
 // trust title and its hooks review ("Hooks need review"), whose default
 // trusts every hook; Gemini CLI 0.70's folder trust option.
+// Antigravity CLI 1.5.20 (agy) draws its folder trust as "Do you trust
+// the contents of this project?" over "> Yes, I trust this folder", and a
+// data consent toggle on first run, measured by cr-agy2 (2026-11-30).
 var (
-	bareTrust    = []string{"Trust this folder? Codex", "Trust parent folder ("}
+	bareTrust    = []string{"Trust this folder? Codex", "Trust parent folder (", "Do you trust the contents of this project?", "Yes, I trust this folder"}
 	bareQuestion = []string{"Trust all and continue"}
+	bareSetup    = []string{"Yes, I agree to help improve Antigravity CLI"}
 )
 
 // setupScreens are lines of an agent's screens before its session
@@ -235,6 +239,7 @@ if repose_gm %[3]s; then
 fi
 repose_gm %[9]s && exit %[7]d
 repose_gm %[10]s && exit %[8]d
+repose_gm %[13]s && exit %[12]d
 printf '%%s\n' "$repose_gs" | grep -qE %[11]s && exit %[12]d
 `, sh.Capture, GuardTail,
 		Quote(dialogFooters),
@@ -243,7 +248,8 @@ printf '%%s\n' "$repose_gs" | grep -qE %[11]s && exit %[12]d
 		ExitQuestionDialog,
 		Quote(decorated+alt(bareTrust)),
 		Quote(decorated+alt(bareQuestion)),
-		Quote(`^ ?`+alt(setupScreens)), ExitSetupScreen)
+		Quote(`^ ?`+alt(setupScreens)), ExitSetupScreen,
+		Quote(decorated+`(\[[ x]\] )?`+alt(bareSetup)))
 }
 
 // regexpQuote escapes s for grep -E.

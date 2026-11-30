@@ -156,3 +156,47 @@ func TestAnswerQuestionExtendedRelaysTheDeadline(t *testing.T) {
 	h2.create(gid1)
 	h2.mustFail(cmd(a), CodeInvalidArgument)
 }
+
+// TestQuestionKeepsItsAgentID (I-1768): a question's agent_id is passed
+// on in the opaque form or as a terminal, and a process number is dropped.
+func TestQuestionKeepsItsAgentID(t *testing.T) {
+	h := newHarness(t, nil)
+	h.create(gid1)
+	ids := map[string]string{
+		"0199aaaa-0000-7000-8000-0000000000a1": "a0123456789abcdef",
+		"0199aaaa-0000-7000-8000-0000000000a2": "501:4100",
+		"0199aaaa-0000-7000-8000-0000000000a3": "",
+	}
+	for qid, aid := range ids {
+		q := &guestdv1.Question{QuestionId: qid, Agent: "claude", Text: "q?", AgentId: aid}
+		if err := h.guestd(gid1).Notify(&guestdv1.Notify{N: &guestdv1.Notify_Question{Question: q}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := map[string]string{
+		"0199aaaa-0000-7000-8000-0000000000a1": "a0123456789abcdef",
+		"0199aaaa-0000-7000-8000-0000000000a2": "",
+		"0199aaaa-0000-7000-8000-0000000000a3": "",
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got := map[string]string{}
+		h.rec.mu.Lock()
+		for _, e := range h.rec.events {
+			if a := e.GetAgentQuestion(); a != nil {
+				got[a.QuestionId] = a.AgentId
+			}
+		}
+		h.rec.mu.Unlock()
+		if len(got) == len(want) {
+			for k, v := range want {
+				if got[k] != v {
+					t.Fatalf("question %s agent_id = %q, want %q", k, got[k], v)
+				}
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the questions were not forwarded")
+}

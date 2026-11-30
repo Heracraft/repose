@@ -18,6 +18,7 @@ import (
 	"time"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	"github.com/heracraft/repose/internal/guestd/authshare"
 	"github.com/heracraft/repose/internal/guestd/config"
 	"github.com/heracraft/repose/internal/guestd/exec"
 	"github.com/heracraft/repose/internal/guestd/freeze"
@@ -141,10 +142,13 @@ type Server struct {
 	project *project.Handler
 	sampler *sample.Handler
 	watcher *sample.Watcher
-	exec    *exec.Handler
-	warn    *warn.Checker
-	hooks   *hooks.Server
-	asks    *questions.Store
+	// authShare keeps the Claude login file bound to the share's file
+	// (DECISIONS I-1780).
+	authShare *authshare.Keeper
+	exec      *exec.Handler
+	warn      *warn.Checker
+	hooks     *hooks.Server
+	asks      *questions.Store
 	// menu is ApplyMenu's, on an erofs guest (DECISIONS I-1460, I-1476).
 	menu *config.Handler
 	// triggers is the machine's half of a trigger (DECISIONS I-1248):
@@ -217,6 +221,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.sampler = sample.NewHandler(paths, s.watcher, log, cfg.Now)
 	s.exec = exec.New(paths, runner, log)
+	s.authShare = &authshare.Keeper{Paths: paths, Run: runner, Log: log, Now: cfg.Now}
 	s.menu = config.New(paths, runner, cfg.MenuPortWait, log)
 	s.warn = warn.New(paths, s.Warn, log, cfg.Now)
 
@@ -228,6 +233,9 @@ func New(cfg Config) (*Server, error) {
 	s.hooks = hooks.NewServer(hookPath, devGID, s.onHook, s.sampler.WindowOfPane, log)
 	s.hooks.SetHerdrResolver(s.watcher.ResolveHerdr)
 	s.hooks.SetAgentSink(s.onAgentHook)
+	s.hooks.SetAgentLookup(s.watcher.RegistryAgent)
+	s.hooks.SetWindowProc(s.watcher.WindowAgentProc)
+	s.hooks.SetSessionSink(s.watcher.RecordSession)
 	s.hooks.SetProcRoot(paths.Proc())
 	s.asks = questions.New(paths.QuestionsDir(), s.emitQuestion, log, cfg.Now)
 	s.hooks.EnableAsk(s.asks, s.AgentEvent)
@@ -300,6 +308,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	go s.watcher.Run(ctx)
 	go s.asks.Run(ctx)
+	go s.authShare.Loop(ctx)
 	// The trigger receiver and the runs' supervisor (DECISIONS I-1250,
 	// I-1256). The set comes off the volume and the reconcile runs
 	// first, so a delivery that lands a second after a guestd restart
@@ -531,7 +540,7 @@ func (s *Server) emitQuestion(q questions.Question) {
 	s.enqueue(&guestdv1.Notify{N: &guestdv1.Notify_Question{Question: &guestdv1.Question{
 		QuestionId: q.ID, Agent: q.Agent, TmuxWindow: q.Window, Text: q.Text,
 		Options: q.Options, TimeoutS: q.TimeoutS, State: state, Reason: q.Reason, Secret: q.Secret,
-		LinkUrl: q.LinkURL, LinkLabel: q.LinkLabel,
+		LinkUrl: q.LinkURL, LinkLabel: q.LinkLabel, AgentId: s.watcher.WireID(q.AgentProc),
 	}}})
 }
 
@@ -567,7 +576,8 @@ func (s *Server) onHook(agent, window, kind, summary string) {
 // completion, a needs_input or an error is relayed as before, under the
 // agent's name, now with the agent's id.
 func (s *Server) onAgentHook(h hooks.AgentHook) {
-	s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox}, s.now())
+	s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox,
+		InWindow: h.InWindow}, s.now())
 	switch h.Kind {
 	case sample.KindCompleted, sample.KindNeedsInput, sample.KindError:
 		s.agentEventOf(h.Agent, h.Agent, s.watcher.WireID(h.Proc), h.Kind, h.Summary)

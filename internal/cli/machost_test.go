@@ -28,8 +28,7 @@ import (
 
 // The Mac's install of design 2 (DECISIONS I-1684), the part a Linux box
 // can hold: the order of the checks, the files and their owners, the
-// launchd jobs, the wait for the join, the removal, and what a Mac that
-// still holds design 1's appliance reads. The fake sudo applies each step
+// launchd jobs, the wait for the join and the removal. The fake sudo applies each step
 // to a directory standing in for the Mac's /, so the reads that follow
 // (the record, the jobs) see what the install wrote. The Mac itself holds
 // the rest (docs/reports/, ENG-268's evidence).
@@ -314,11 +313,6 @@ func TestMacHostAddRefusesBeforeTheMint(t *testing.T) {
 		setup func(*Env, *d2Mac)
 		want  string
 	}{
-		{"design 1's appliance is still here", func(e *Env, _ *d2Mac) {
-			d := applianceFor(e.HomeDir).Dir
-			_ = os.MkdirAll(d, 0o755)
-			_ = os.WriteFile(filepath.Join(d, "disk.raw"), []byte("x"), 0o644)
-		}, "`repose host rm --local` removes it"},
 		{"repose is here already", func(_ *Env, m *d2Mac) {
 			_ = os.MkdirAll(m.mapped(machost.Root), 0o755)
 			_ = os.WriteFile(m.mapped(macHostPaths.Record()), []byte(`{"host":"mac-old"}`), 0o644)
@@ -466,21 +460,6 @@ func TestMacHostRmOfAnotherHostKeepsThisMac(t *testing.T) {
 	}
 	if !strings.Contains(errOut.String(), "This Mac runs mac-other, not mac-mini; repose stays on it.") {
 		t.Errorf("said: %s", errOut)
-	}
-}
-
-func TestHostRunOnAD1MacSaysWhatToDo(t *testing.T) {
-	var out bytes.Buffer
-	cmd := newHostCmd(func() (*Env, error) { return &Env{}, nil }, &globalFlags{})
-	cmd.SetErr(&out)
-	cmd.SetArgs([]string{"run"})
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // launchd's SIGTERM, already sent
-	if err := cmd.ExecuteContext(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "`repose host rm --local` removes it") {
-		t.Errorf("host run said %q", out.String())
 	}
 }
 

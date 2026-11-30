@@ -573,7 +573,7 @@ func newRunCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			return runRun(cmd.Context(), e, opts, false)
 		},
 	}
-	cmd.Flags().StringVar(&opts.Agent, "agent", "", "the agent `NAME` -p starts: claude, opencode, codex, gemini or pi (default: the project's agent, set at creation from config.toml's default_agent); without -p, NAME becomes the project's agent")
+	cmd.Flags().StringVar(&opts.Agent, "agent", "", "the agent `NAME` -p starts: claude, opencode, codex, gemini, agy or pi (default: the project's agent, set at creation from config.toml's default_agent); without -p, NAME becomes the project's agent")
 	cmd.Flags().StringVar(&opts.Size, "size", "", "`SIZE` of a new or stopped machine: tiny, small, large or xl (default: config.toml's default_size, else large)")
 	cmd.Flags().StringVar(&opts.Host, "host", "", "where a new machine is made: one of your hosts by `NAME`, or repose for repose's servers (default: your host when you have one, else repose)")
 	_ = cmd.RegisterFlagCompletionFunc("host", completeHostTarget(env))

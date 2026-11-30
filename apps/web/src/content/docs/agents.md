@@ -1,19 +1,20 @@
 ---
 title: Agents
-description: The five agents on every machine, how each logs in, and how to let them run without asking.
+description: The agents on every machine, how each logs in, and how to let them run without asking.
 section: Using repose
 order: 15
 ---
 
-Every machine has five coding agents installed, unmodified:
+Every machine has six coding agents installed, unmodified:
 
-| Agent       | `--agent`  | Login                                      | States                     |
-| ----------- | ---------- | ------------------------------------------ | -------------------------- |
-| Claude Code | `claude`   | Log in once, or a setup token              | working, needs input, idle |
-| Codex CLI   | `codex`    | Copied from your laptop                    | working, idle              |
-| opencode    | `opencode` | Copied from your laptop                    | working, needs input, idle |
-| Gemini CLI  | `gemini`   | `GEMINI_API_KEY` secret, or on the machine | working, idle              |
-| pi          | `pi`       | A provider's API key as a secret           | working, idle              |
+| Agent           | `--agent`  | Login                                      | States                     |
+| --------------- | ---------- | ------------------------------------------ | -------------------------- |
+| Claude Code     | `claude`   | Log in once, or a setup token              | working, needs input, idle |
+| Codex CLI       | `codex`    | Copied from your laptop                    | working, idle              |
+| opencode        | `opencode` | Copied from your laptop                    | working, needs input, idle |
+| Gemini CLI      | `gemini`   | `GEMINI_API_KEY` secret, or on the machine | working, idle              |
+| Antigravity CLI | `agy`      | On the machine                             | working, idle              |
+| pi              | `pi`       | A provider's API key as a secret           | working, idle              |
 
 `repose run -p "prompt"` uses Claude Code. To use another agent for one prompt:
 
@@ -21,7 +22,7 @@ Every machine has five coding agents installed, unmodified:
 repose run --agent codex -p "port the build scripts to bun"
 ```
 
-All five get new versions with platform updates.
+All six get new versions with platform updates. Antigravity CLI is on machines that run the Ubuntu base; an [older machine](/docs/machine#older-machines) has the other five.
 
 To change the default for projects you create from now on, set `default_agent = "codex"` in `~/.config/repose/config.toml`. `repose run --agent codex`, without `-p`, changes it for this project. An agent gets the checkout's [dev environment](/docs/machine#the-projects-dev-environment) however it was started.
 
@@ -51,17 +52,20 @@ Claude Code also starts with its fullscreen renderer, which fills the tmux windo
 
 Codex CLI also starts without asking: `approval_policy = "never"` and `sandbox_mode = "danger-full-access"`, from the machine's system config. To start it otherwise, set those keys in `~/.codex/config.toml` on the machine. That file wins over the system config one key at a time, so setting only `approval_policy` leaves the sandbox as the machine set it. The file belongs to that one machine; your other machines keep what they had, and a machine restored from its snapshot gets a copy.
 
+Antigravity CLI also starts without asking: the machine sets `"toolPermission": "always-proceed"` in `~/.gemini/antigravity-cli/settings.json` when that file has no `toolPermission`. Set your own value there to change it; yours is kept.
+
 opencode, Gemini CLI and pi keep their own permission prompts unless you configure them. An agent waiting on a permission prompt sends a "needs input" notification (Claude Code and opencode) or waits until you attach.
 
 ## Web search
 
-| Agent       | Web search                                           |
-| ----------- | ---------------------------------------------------- |
-| Claude Code | Built in.                                            |
-| Codex CLI   | Built in, live (below).                              |
-| Gemini CLI  | Built in (Google Search).                            |
-| opencode    | With a search provider's API key, below.             |
-| pi          | None built in. It can still fetch pages with `curl`. |
+| Agent           | Web search                                           |
+| --------------- | ---------------------------------------------------- |
+| Claude Code     | Built in.                                            |
+| Codex CLI       | Built in, live (below).                              |
+| Gemini CLI      | Built in (Google Search).                            |
+| Antigravity CLI | Built in.                                            |
+| opencode        | With a search provider's API key, below.             |
+| pi              | None built in. It can still fetch pages with `curl`. |
 
 **Codex** searches live, since it runs in `danger-full-access` on the machine. Set `web_search = "cached"` in `~/.codex/config.toml` to search a cache of pages instead, or `"disabled"` to turn it off.
 
@@ -86,9 +90,9 @@ If you installed version 2 yourself while the machine's `opencode` was version 1
 - `working`: from your prompt to the end of the turn, including a pause while a background task it started runs. After 2 minutes with no output in its window it shows `idle`, which is also how a turn you interrupted ends.
 - `needs input`: waiting for your permission (Claude Code and opencode).
 - `idle`: at its prompt.
-- `running`: the agent's process is alive and no hook says more. Gemini CLI, pi and opencode show it until their first prompt, and Gemini CLI and pi throughout if you replaced the machine's extension for them.
+- `running`: the agent's process is alive and no hook says more. Gemini CLI, Antigravity CLI, pi and opencode show it until their first prompt, and Gemini CLI, Antigravity CLI and pi throughout if you replaced or turned off the machine's extension or plugin for them.
 
-Gemini CLI and pi report through the machine's extension for them, `repose-machine-guide`.
+Gemini CLI and pi report through the machine's extension for them, `repose-machine-guide`; Antigravity CLI through the machine's plugin `repose`.
 
 A hookless agent's turn ends in `repose events` as `finished` with the summary `gemini went idle`, once its window has printed nothing for about 90 seconds. On a [herdr project](/docs/run-and-attach#herdr-instead-of-tmux) herdr reports the turn end and the state instead, and a permission prompt it reports sets `needs input` with no notification.
 
@@ -109,7 +113,7 @@ remote_control = false
 
 With it on, and once you've [logged in](#log-in) with a claude.ai subscription, the next `run` or `attach` sets it up. Each agent window registers itself, and a `remote-control` window on the machine runs `claude remote-control`, which is what lets you start a new session on the machine from the app. The first time, that window holds Claude Code's own `Enable Remote Control?` question; attach and answer it. Sessions you start from the app each get their own git worktree, so they don't write in the checkout an agent is already working in; `git fetch repose` brings their branches to your laptop.
 
-The `remote-control` window shows in `repose ps` as a `claude` agent, because that's what runs in it. While you drive a session from the app it reads `working`, like a prompt you typed.
+The `remote-control` window shows in `repose ps` as a `claude` agent, because that's what runs in it. While you drive a session from the app it reads `working`, like a prompt you typed. From the machine's next [base update](/docs/machine#base-updates), a session that Claude Code runs as its own process shows as its own `claude` with `no terminal`; otherwise it reports under the `remote-control` window.
 
 A session from the app runs with the machine's [permission mode](#permissions), which is `bypassPermissions` unless you set another one. Your claude.ai login is then a second way to run commands on the machine as `dev`, alongside your repose login and its SSH certificate. Turn on **Require trusted devices** in your Claude settings if you want phone access bound to an enrolled device.
 
@@ -135,7 +139,7 @@ An agent at its prompt gets the message at once. An agent in the middle of a tur
 
 A Claude Code with [no terminal](#agent-states), such as Claude Desktop's, gets the message through its own inbox, the one Claude Code sessions message each other on. It goes in at once and Claude Code queues it: an idle session starts a turn on it, a working one reads it between steps. Claude Code shows it as a message from another session, not as your own prompt, so it can't approve a permission prompt for you. The machines set Claude Code's `crossSessionInbound` setting to `accept` in `~/.claude/settings.json`, unless you set it yourself. With your own `hold`, each message waits in that session for you to approve it, and with `refuse` it is turned away; `repose say` still says it was sent, because Claude Code doesn't tell the sender. In the dashboard's **To** it reads `claude · no terminal`. Any other agent with no terminal can't take a message: `repose say` refuses with `codex runs outside a terminal repose can type into`, and the dashboard's box says the same. Write to it where it runs.
 
-An agent showing a dialog in its terminal isn't typed into, because the Enter that sends the message would answer the dialog: Claude Code's "Is this a project you trust?" answers "No, exit" and quits, and a question it asks you, a plan to approve or a permission prompt would take its first option. Claude Code that hasn't finished starting (its first-run and login screens) is refused the same way. `repose say` exits 1 with a line that names the dialog and how to reach it, `claude is asking you a question in its terminal, so your message was not typed. Answer it with repose attach todo-app -w claude, then send the message again.`, and the dashboard's box says the same. The trust dialog shows when you start Claude Code yourself in a folder it hasn't seen; repose trusts the folders it starts agents in. Claude Code's dialog for a server in the checkout's `.mcp.json`, and Codex's and Gemini CLI's folder trust, are refused the same way. A message that was waiting for the end of a turn and met a dialog is not sent, and **Messages** shows it as not delivered.
+An agent showing a dialog in its terminal isn't typed into, because the Enter that sends the message would answer the dialog: Claude Code's "Is this a project you trust?" answers "No, exit" and quits, and a question it asks you, a plan to approve or a permission prompt would take its first option. Claude Code that hasn't finished starting (its first-run and login screens) is refused the same way. `repose say` exits 1 with a line that names the dialog and how to reach it, `claude is asking you a question in its terminal, so your message was not typed. Answer it with repose attach todo-app -w claude, then send the message again.`, and the dashboard's box says the same. The trust dialog shows when you start Claude Code yourself in a folder it hasn't seen; repose trusts the folders it starts agents in. Claude Code's dialog for a server in the checkout's `.mcp.json`, and Codex's, Gemini CLI's and Antigravity CLI's folder trust, are refused the same way. A message that was waiting for the end of a turn and met a dialog is not sent, and **Messages** shows it as not delivered.
 
 `--agent WINDOW` picks the agent when the machine runs more than one; without it, a machine with several names their windows and sends nothing. A [trigger's run](/docs/triggers) takes a message only when you name its window or it is the machine's only agent. The dashboard sends to the agent named under the box. Full options are under [`repose say`](/docs/cli#repose-say-project-message).
 
@@ -160,11 +164,13 @@ An API key works the same way: `repose secrets set ANTHROPIC_API_KEY`.
 
 **Gemini CLI.** Store `GEMINI_API_KEY` as a secret, or run `gemini` on the machine and log in there.
 
+**Antigravity CLI.** Run `agy` on the machine and sign in there.
+
 **pi.** Store your model provider's key, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`.
 
 ## Your agent setup comes along
 
-`run` and `attach` copy from your laptop's `~/.claude/`: `CLAUDE.md`, `settings.json`, `skills/`, `agents/`, `commands/`, `output-styles/`, `keybindings.json`, and scripts your hooks or status line run. Plugins you enabled are installed on the machine in the background. The other four get your MCP servers, and Codex and opencode your login; nothing from their own config directories.
+`run` and `attach` copy from your laptop's `~/.claude/`: `CLAUDE.md`, `settings.json`, `skills/`, `agents/`, `commands/`, `output-styles/`, `keybindings.json`, and scripts your hooks or status line run. Plugins you enabled are installed on the machine in the background. Codex, opencode, Gemini CLI and pi get your MCP servers, and Codex and opencode your login; nothing from their own config directories.
 
 Your `settings.json` is merged into the machine's: your keys win, and permission lists are combined, so answers you gave on the machine are kept. Keys that hold a credential or run one (`env`, `apiKeyHelper` and the cloud auth helpers) are removed first. Hooks are combined per event, so a hook set up on the machine, such as herdr's `SessionStart` hook, stays next to yours, and a hook you delete on your laptop stays on the machine; one that calls a command the machine doesn't have, such as macOS's `afplay`, is left out with a note.
 
@@ -197,7 +203,7 @@ Work on the conversation in both places and the machine's copy is the one that c
 
 Every agent on the machine has the [browser tools](/docs/machine#browser) `playwright` and `chrome-devtools`. In place of Claude in Chrome, `repose browser bridge` lends those tools [your laptop's Chrome](/docs/your-chrome), logins included.
 
-`run` and `attach` copy the MCP servers in your laptop's Claude Code config, `~/.claude.json`: the ones at user scope and the ones you added for this checkout. They reach all five agents on the machine. A server you added to another agent on your laptop stays there. `repose secrets choose --off mcp` stops the copy.
+`run` and `attach` copy the MCP servers in your laptop's Claude Code config, `~/.claude.json`: the ones at user scope and the ones you added for this checkout. They reach every agent on the machine but Antigravity CLI, which has only the browser tools. A server you added to another agent on your laptop stays there. `repose secrets choose --off mcp` stops the copy.
 
 Tokens stay on your laptop. Each becomes `${NAME}`, and `run` names the secrets the machine lacks. `repose secrets import --mcp` sets them from your laptop's values, or `repose secrets set NAME` sets one. A secret set with `--global` reaches [every project](/docs/secrets#secrets-for-every-project), so `repose secrets import --global --mcp` sets the tokens of your user-scope servers once for all of them. [`repose mcp list`](/docs/cli#repose-mcp-list-project) shows `needs NAME` for a server still waiting on one. A server that starts with a command reads its secrets each time an agent starts it; one that reaches a URL is left out of every agent until its secrets are set. An agent that's already running sees a new server, or a secret you just set, after you restart it. An opencode that `repose run -p` or a trigger started runs its own server and is restarted the same way; any other opencode uses the machine's background service, which holds the servers and is restarted for you.
 
@@ -211,8 +217,10 @@ Gemini CLI on the machine doesn't ask whether you trust a folder. Turning `secur
 
 ## What agents are told about the machine
 
-repose gives every agent on the machine a short guide to it: that the machine is its own Ubuntu machine and can't reach your laptop, how to install a missing tool with `apt-get` or `mise` and what a base update keeps, where your secrets are and never to print them, and how to reach you. It also points the agent at [/llms.txt](https://repose.run/llms.txt), these docs as plain markdown, so a `repose` command it suggests to you is checked against them. Your own `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` are never changed, and what they say comes on top of the guide, which changes only with a platform update. To read the guide, on the machine:
+repose gives every agent on the machine a short guide to it: that the machine is its own Ubuntu machine and can't reach your laptop, how to install a missing tool with `apt-get` or `mise` and what a base update keeps, where your secrets are and never to print them, and how to reach you. It also points the agent at [/llms.txt](https://repose.run/llms.txt), these docs as plain markdown, so a `repose` command it suggests to you is checked against them. Your own `CLAUDE.md`, `AGENTS.md` and `GEMINI.md` are never changed, and what they say comes on top of the guide, which changes only with a platform update. On the Ubuntu base every agent reads a project's `AGENTS.md`, except Claude Code where the project also has a `CLAUDE.md`; a project with only a `CLAUDE.md` is read by all but Gemini CLI and Antigravity CLI. To read the guide, on the machine:
 
 ```
 cat /etc/claude-code/CLAUDE.md
 ```
+
+On the Ubuntu base, Antigravity CLI (`agy`) gets the guide, the browser tools and its turn reports from the machine's plugin named `repose`, which `agy plugin list` shows.

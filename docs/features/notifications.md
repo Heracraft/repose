@@ -254,7 +254,9 @@ Agents can message you and ask questions (DECISIONS I-244, I-245):
   that asked closes its open questions; all five agents report the prompt
   through a hook (gemini and pi through the platform's extensions). The
   guest matches the agent process, not the window, and never reads the
-  prompt. `repose-ask --cancel` withdraws the agent's own open questions
+  prompt. An agent outside any terminal (Claude Desktop) is matched by the
+  process its own hooks name, found through the agent registry (I-1768).
+  `repose-ask --cancel` withdraws the agent's own open questions
   (`--cancel ID` one, `--cancel --all` every one on the machine), and a
   question whose asker was killed closes after 90 seconds without a poll.
   Each close reaches the api with its reason and is re-sent on hostd

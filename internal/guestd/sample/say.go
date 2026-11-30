@@ -252,16 +252,18 @@ func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, *agentRe
 	}
 	sort.Strings(all)
 	sort.Strings(mine)
-	inboxes := w.inboxRecords()
+	inboxes := w.inboxRecords(false)
 	if want != "" {
 		if _, ok := w.windows[want]; ok {
 			return want, nil, nil
 		}
-		var named []*agentRecord
-		for _, r := range inboxes {
+		for _, r := range w.inboxRecords(true) {
 			if w.WireID(r.ID) == want {
 				return "", r, nil
 			}
+		}
+		var named []*agentRecord
+		for _, r := range inboxes {
 			if r.Agent == want {
 				named = append(named, r)
 			}
@@ -293,11 +295,15 @@ func (w *Watcher) sayWindow(want string, runs map[string]bool) (string, *agentRe
 }
 
 // inboxRecords are the registry's Claude Code records that have an
-// inbox, oldest process first; called with mu held.
-func (w *Watcher) inboxRecords() []*agentRecord {
+// inbox, oldest process first; called with mu held. A session under a
+// window's own claude (Remote Control's, I-1772) is left out unless
+// inWindow: the window is how the user names that agent, so it neither
+// joins the unnamed pick nor answers to "claude", and its agent_id
+// still reaches it.
+func (w *Watcher) inboxRecords(inWindow bool) []*agentRecord {
 	var out []*agentRecord
 	for _, r := range w.agents {
-		if r.Agent == "claude" && r.Inbox != "" {
+		if r.Agent == "claude" && r.Inbox != "" && (inWindow || !r.InWindow) {
 			out = append(out, r)
 		}
 	}

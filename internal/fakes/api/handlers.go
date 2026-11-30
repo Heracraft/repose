@@ -696,12 +696,12 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 }
 
 // fakeAgents are the agents a machine ships (the api's startableAgents).
-var fakeAgents = []string{"claude", "opencode", "codex", "gemini", "pi"}
+var fakeAgents = []string{"claude", "opencode", "codex", "gemini", "agy", "pi"}
 
 // checkAgentChoice is the api's agentChoice refusals (I-1702).
 func checkAgentChoice(agent string, remoteControl bool) *apiError {
 	if !slices.Contains(fakeAgents, agent) {
-		return invalid("agent must be one of claude, opencode, codex, gemini, pi").withDetail(map[string]any{"reason": "agent"})
+		return invalid("agent must be one of claude, opencode, codex, gemini, agy, pi").withDetail(map[string]any{"reason": "agent"})
 	}
 	if remoteControl && agent != "claude" {
 		return invalid("remote_control is Claude Code's; it needs agent claude").withDetail(map[string]any{"reason": "remote_control"})

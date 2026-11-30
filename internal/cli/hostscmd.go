@@ -2,7 +2,6 @@ package cli
 
 import (
 	"errors"
-	"fmt"
 	"os"
 
 	"github.com/spf13/cobra"
@@ -67,22 +66,6 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	add.Flags().BoolVar(&g.json, "json", false, "print the host as JSON; the join argument goes to a file, never to the output")
 	add.Flags().StringVar(&join, "join", "", "install on this Mac with the `argument` that repose host add printed elsewhere; `-` reads it from standard input")
 	add.Flags().StringVar(&joinFile, "join-file", "", "install on this Mac with the argument in `PATH`, which keeps it off the command line")
-
-	// `host run` was what design 1's launchd job ran (I-1376). A Mac that
-	// still has that job runs this binary at every boot; it says what to
-	// do once, in the job's log, and waits, rather than fail and be
-	// started again every ten seconds (I-1684).
-	run := &cobra.Command{
-		Use:    "run",
-		Short:  "What design 1's appliance job ran; it no longer runs anything",
-		Hidden: true,
-		Args:   cobra.ArbitraryArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), d1LeftLine)
-			<-cmd.Context().Done()
-			return nil
-		},
-	}
 
 	var listQuiet bool
 	list := &cobra.Command{
@@ -198,7 +181,7 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	restart.Flags().BoolVarP(&restartYes, "yes", "y", false, "skip the confirmation")
 	restart.Flags().BoolVar(&restartForce, "force", false, "restart even if a machine could not be parked; it starts fresh")
 
-	root.AddCommand(add, run, list, rm, restart)
+	root.AddCommand(add, list, rm, restart)
 	bareRuns(root, list)
 	return root
 }

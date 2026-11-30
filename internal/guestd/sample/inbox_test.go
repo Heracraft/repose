@@ -154,3 +154,26 @@ func TestTakeDeliveredMarksTheSaysPrompt(t *testing.T) {
 		t.Fatal("a prompt long after the delivery is marked")
 	}
 }
+
+// A Remote Control session under a window's own claude (I-1772) has an
+// inbox too, but the window is how the user names that agent: an unnamed
+// say goes to the window, not a two-agent refusal, and the session's
+// agent_id still reaches its inbox.
+func TestSayLeavesARemoteControlSessionToItsWindow(t *testing.T) {
+	procs := append([]fakeProc{
+		{pid: 100, ppid: 1, comm: "bash"},
+		{pid: 101, ppid: 100, comm: "claude", ticks: 50},
+	}, desktop...)
+	w, run, _, clk, _ := newWatcherFixture(t, procs)
+	run.Match["list-windows"] = tmuxOutput([4]string{"claude", "101", "claude", "0"})
+	w.Refresh(context.Background())
+	w.RecordAgentHook(AgentHook{Agent: "claude", Kind: KindSessionStart, Proc: desktopID, Inbox: desktopInbox, InWindow: true}, clk.now())
+
+	out, err := w.Say(context.Background(), SayRequest{Text: "hello", FromOwner: true})
+	if err != nil || out.Window != "claude" || len(submitted(run)) != 1 || len(inboxCalls(run)) != 0 {
+		t.Fatalf("unnamed: %+v %v, %d typed, %d posted", out, err, len(submitted(run)), len(inboxCalls(run)))
+	}
+	if _, err := w.Say(context.Background(), SayRequest{Window: w.WireID(desktopID), Text: "hello", FromOwner: true}); err != nil || len(inboxCalls(run)) != 1 {
+		t.Fatalf("by id: %v, %d posted", err, len(inboxCalls(run)))
+	}
+}

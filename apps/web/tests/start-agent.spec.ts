@@ -93,6 +93,11 @@ test('a running machine with no agent has Start agent, and a second start says i
 	await under.getByRole('button', { name: 'Start agent' }).click();
 	await expect(page.getByTestId('agents-card')).toContainText('pi');
 	await shots(page, 'start-agent-two');
+	// Antigravity CLI is one of the six (I-1762).
+	await under.getByLabel('Agent').selectOption('agy');
+	await expect(under.getByLabel('Agent').locator('option:checked')).toHaveText('Antigravity CLI');
+	await under.getByRole('button', { name: 'Start agent' }).click();
+	await expect(page.getByTestId('agents-card')).toContainText('agy');
 });
 
 test('a stopped machine offers no Start agent', async ({ page }) => {

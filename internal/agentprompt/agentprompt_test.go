@@ -123,6 +123,9 @@ func TestGuardReadsEveryDialog(t *testing.T) {
 		{"│ ● 1. Trust folder (todo-app)        │\n│   2. Trust parent folder (dev)      │\n│   3. Don't trust                    │\n", ExitTrustDialog},
 		{" Detected a custom API key in your environment\n ❯ 1. Yes\n   2. No (recommended)\n", ExitSetupScreen},
 		{"● The guard knows Codex says Trust all and continue there.\n", 0},
+		// Antigravity CLI 1.5.20, as cr-agy2 measured it.
+		{" Do you trust the contents of this project?\n > Yes, I trust this folder\n   No, exit\n", ExitTrustDialog},
+		{" [x] Yes, I agree to help improve Antigravity CLI by allowing Google to collect and use my Interactions data\n enter Toggle\n", ExitSetupScreen},
 	} {
 		if got := runGuard(t, tc.screen, true); got != tc.want {
 			t.Errorf("exit %d on %q, want %d", got, tc.screen, tc.want)

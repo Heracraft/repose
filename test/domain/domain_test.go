@@ -63,7 +63,6 @@ var allowed = []struct {
 	{"ops/coolify/README.md", "pass `apiServerName =", "hosts pin that internal name"},
 	{"nix/hosts/default.nix", `default = "api.repose.herakraft.co:443"`, "hostd's gRPC address"},
 	{"nix/hosts/platform.nix", "apiServerName =", "the production host pins it"},
-	{"images/appliance-arm64/mac/etc/repose/hostd.env", "--api-server-name api.repose.herakraft.co", "the Debian Mac appliance pins the same name as platform.nix (I-1494)"},
 	{"ops/install-host-x86.sh", "API_SERVER_NAME=api.repose.herakraft.co", "an x86 host pins the same name as platform.nix (I-1498)"},
 	{"internal/machost/machost.go", `ServerName: "api.repose.herakraft.co"`, "a Mac's hostd pins the same unmoved gRPC name as an x86 host (I-1684)"},
 	{"nix/hosts/prod.nix", "# api.repose.herakraft.co and this address", "the comment that says why"},

@@ -75,6 +75,10 @@ type AgentHook struct {
 	// environment (CLAUDE_CODE_MESSAGING_SOCKET), or "". Kept for `say`
 	// (proposal item 7); never sent off the guest.
 	Inbox string
+	// InWindow is the hook socket's: a claude under a window's own
+	// claude, a Remote Control session (DECISIONS I-1772). Its record is
+	// kept although its process sits in the window's pane.
+	InWindow bool
 }
 
 type agentRecord struct {
@@ -84,6 +88,8 @@ type agentRecord struct {
 	Inbox     string    `json:"inbox,omitempty"`
 	Kind      string    `json:"kind"`
 	At        time.Time `json:"at"`
+	// InWindow: a session under a window's own agent (I-1772).
+	InWindow bool `json:"in_window,omitempty"`
 
 	pid        int
 	start      string
@@ -189,9 +195,9 @@ func (w *Watcher) saveAgents() {
 	}
 }
 
-// agentNames are the five agents a hook may name (the hook socket checks
+// agentNames are the six agents a hook may name (the hook socket checks
 // it first; this is the registry's own guard for the file it reads).
-var agentNames = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "pi": true}
+var agentNames = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "agy": true, "pi": true}
 
 // recordState is the state a registry record's last hook leaves.
 func recordState(kind string) string {
@@ -231,7 +237,7 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 			w.log.Warn("too many agents with no terminal; this one is not listed", "event", "agent_state", "agent", h.Agent)
 			return
 		}
-		r = &agentRecord{ID: h.Proc, Agent: h.Agent, pid: pid, start: start, stateSince: at, lastActive: at}
+		r = &agentRecord{ID: h.Proc, Agent: h.Agent, InWindow: h.InWindow, pid: pid, start: start, stateSince: at, lastActive: at}
 		w.agents[h.Proc] = r
 	}
 	if sessionShape.MatchString(h.SessionID) {
@@ -270,7 +276,8 @@ func (w *Watcher) announce(agent, id, state string) {
 // refreshAgents is the registry's part of a refresh: a record whose
 // process is gone, or whose pid now runs another process, is removed; a
 // record whose process sits in an agent window's pane is dropped, since
-// the window lists it; a working record whose process tree has been
+// the window lists it, unless it is a session under the window's agent
+// (I-1772); a working record whose process tree has been
 // still for WindowlessQuietAfter goes idle. It reads stat files only.
 func (w *Watcher) refreshAgents() {
 	w.mu.Lock()
@@ -279,6 +286,16 @@ func (w *Watcher) refreshAgents() {
 		return
 	}
 	panes := w.agentPanes
+	// The windows' own agent processes: a record that is one of them is
+	// listed by its window. A record whose process only sits under one
+	// is too (a hook whose pane lookup failed), except a session Remote
+	// Control's server spawned, which is its own (ENG-259).
+	windowAgents := map[string]bool{}
+	for _, ws := range w.windows {
+		if ws.agentID != "" {
+			windowAgents[ws.agentID] = true
+		}
+	}
 	w.mu.Unlock()
 
 	children, _ := w.procs.childIndex()
@@ -297,7 +314,7 @@ func (w *Watcher) refreshAgents() {
 			}
 			continue
 		}
-		if w.inAgentPane(r.pid, panes) {
+		if windowAgents[id] || (!r.InWindow && w.inAgentPane(r.pid, panes)) {
 			// The window lists it, under its window name.
 			delete(w.agents, id)
 			changed = true
@@ -429,6 +446,18 @@ func (w *Watcher) AgentSession(id string) string {
 	defer w.mu.Unlock()
 	if r := w.agents[id]; r != nil {
 		return r.SessionID
+	}
+	return ""
+}
+
+// RegistryAgent is the agent of the registry record for a process
+// ("pid:starttime"), or "": how a repose-ask from Desktop's shell finds
+// the agent it runs under (ENG-258).
+func (w *Watcher) RegistryAgent(proc string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if r := w.agents[proc]; r != nil {
+		return r.Agent
 	}
 	return ""
 }

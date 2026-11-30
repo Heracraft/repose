@@ -16,11 +16,11 @@ import (
 	"time"
 )
 
-// The downloads and the join argument a Mac's install shares with design
-// 1's (DECISIONS I-1380, I-1414): a 2 GB fetch that outlives the api's
-// deadline, gives up on a stall, and continues from what it has.
+// The downloads and the join argument of a Mac's install (DECISIONS
+// I-1380, I-1414, I-1684): a fetch that outlives the api's deadline,
+// gives up on a stall, and continues from what it has.
 
-func TestApplianceJoinBundle(t *testing.T) {
+func TestMacJoinBundle(t *testing.T) {
 	arg := encodeTokenBundle("rjt_abc")
 	b, err := decodeJoinBundle(arg)
 	if err != nil || b.Token != "rjt_abc" || b.Version != 1 {
@@ -57,19 +57,19 @@ func slowBody(b []byte, each time.Duration) http.HandlerFunc {
 	}
 }
 
-func TestApplianceDownloadOutlivesTheApiTimeout(t *testing.T) {
-	body := []byte("an appliance image, byte by byte")
+func TestMacDownloadOutlivesTheApiTimeout(t *testing.T) {
+	body := []byte("a bundle, byte by byte")
 	srv := httptest.NewServer(slowBody(body, 10*time.Millisecond))
 	defer srv.Close()
 	// The production Env: the api's 30 s client, through both wrappers,
 	// which return the client they were given (timing.go, verbose.go).
 	e := &Env{httpClient: withVerbose(withTiming(&http.Client{Timeout: 320 * time.Millisecond}), srv.URL)}
-	c := e.applianceHTTP()
+	c := e.downloadHTTP()
 	if c.Transport == nil {
 		t.Error("the download lost the Env's transport, so -v and --timing log nothing")
 	}
 	sum := sha256.Sum256(body)
-	dest := filepath.Join(t.TempDir(), "image.raw.gz")
+	dest := filepath.Join(t.TempDir(), "bundle.tar.gz")
 	if _, err := fetchTo(context.Background(), c, nil, srv.URL, dest, hex.EncodeToString(sum[:])); err != nil {
 		t.Fatalf("a download longer than the api's own timeout failed: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestApplianceDownloadOutlivesTheApiTimeout(t *testing.T) {
 	}
 }
 
-func TestApplianceDownloadGivesUpWhenItStalls(t *testing.T) {
+func TestMacDownloadGivesUpWhenItStalls(t *testing.T) {
 	// No whole-request deadline means a connection that dies mid-body
 	// would otherwise be held until TCP gives up, a quarter of an hour.
 	hold := make(chan struct{})
@@ -90,10 +90,10 @@ func TestApplianceDownloadGivesUpWhenItStalls(t *testing.T) {
 		<-hold
 	}))
 	defer func() { close(hold); srv.Close() }()
-	defer func(d time.Duration) { applianceStallWindow = d }(applianceStallWindow)
-	applianceStallWindow = 150 * time.Millisecond
+	defer func(d time.Duration) { downloadStallWindow = d }(downloadStallWindow)
+	downloadStallWindow = 150 * time.Millisecond
 
-	dest := filepath.Join(t.TempDir(), "image.raw.gz")
+	dest := filepath.Join(t.TempDir(), "bundle.tar.gz")
 	done := make(chan error, 1)
 	go func() {
 		_, err := fetchTo(context.Background(), &http.Client{}, nil, srv.URL, dest, "")
@@ -112,8 +112,8 @@ func TestApplianceDownloadGivesUpWhenItStalls(t *testing.T) {
 	}
 }
 
-func TestApplianceDownloadRetryContinuesFromDisk(t *testing.T) {
-	body := []byte(strings.Repeat("repose appliance ", 64))
+func TestMacDownloadRetryContinuesFromDisk(t *testing.T) {
+	body := []byte(strings.Repeat("repose bundle ", 64))
 	const cut = 200
 	var ranges []string
 	first := true
@@ -127,12 +127,12 @@ func TestApplianceDownloadRetryContinuesFromDisk(t *testing.T) {
 			w.(http.Flusher).Flush()
 			return
 		}
-		http.ServeContent(w, r, "image.raw.gz", time.Time{}, bytes.NewReader(body))
+		http.ServeContent(w, r, "bundle.tar.gz", time.Time{}, bytes.NewReader(body))
 	}))
 	defer srv.Close()
 
 	sum := sha256.Sum256(body)
-	dest := filepath.Join(t.TempDir(), "image.raw.gz")
+	dest := filepath.Join(t.TempDir(), "bundle.tar.gz")
 	got, err := fetchTo(context.Background(), &http.Client{}, nil, srv.URL, dest, hex.EncodeToString(sum[:]))
 	if err != nil {
 		t.Fatalf("a download that died part way was not retried: %v", err)
@@ -149,7 +149,7 @@ func TestApplianceDownloadRetryContinuesFromDisk(t *testing.T) {
 	}
 }
 
-func TestApplianceStalePartIsNotADeadEnd(t *testing.T) {
+func TestMacStalePartIsNotADeadEnd(t *testing.T) {
 	// An install the customer gave up on leaves a part file behind. If
 	// the CLI is upgraded meanwhile, the image behind the URL is a
 	// different one and continuing from that part cannot match the
@@ -157,10 +157,10 @@ func TestApplianceStalePartIsNotADeadEnd(t *testing.T) {
 	// refusing for good.
 	body := []byte(strings.Repeat("the image this CLI wants ", 32))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.ServeContent(w, r, "image.raw.gz", time.Time{}, bytes.NewReader(body))
+		http.ServeContent(w, r, "bundle.tar.gz", time.Time{}, bytes.NewReader(body))
 	}))
 	defer srv.Close()
-	dest := filepath.Join(t.TempDir(), "image.raw.gz")
+	dest := filepath.Join(t.TempDir(), "bundle.tar.gz")
 	if err := os.WriteFile(dest+".part", []byte("an older image's first bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}

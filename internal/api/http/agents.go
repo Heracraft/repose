@@ -11,7 +11,7 @@ import (
 
 // startableAgents are the agents a machine ships and the dashboard may
 // start (docs/features/agents.md), hostd's guest.StartAgentAgents.
-var startableAgents = []string{"claude", "opencode", "codex", "gemini", "pi"}
+var startableAgents = []string{"claude", "opencode", "codex", "gemini", "agy", "pi"}
 
 // agentChoice reads `agent` and `remote_control` off a body: the agent
 // asked for, else def; remote control only for Claude Code, whose

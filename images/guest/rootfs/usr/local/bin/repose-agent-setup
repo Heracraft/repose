@@ -266,12 +266,23 @@ codex_mcp() {
 }
 
 # link_owned <link> <target>: the link is ours by name; point it at the
-# target unless something that is not a symlink sits there.
+# target unless the user put something there. A link is repointed only
+# when it is dangling or points into /etc/repose or /nix/store (a base's
+# own, I-1762); a link of the user's to anywhere else is theirs.
 link_owned() {
-  local link="$1" target="$2"
+  local link="$1" target="$2" was
   [ -e "$target" ] || return 0
   if [ -L "$link" ]; then
-    [ "$(readlink "$link")" = "$target" ] || ln -sfn "$target" "$link"
+    was=$(readlink "$link")
+    [ "$was" = "$target" ] && return 0
+    case "$was" in
+      /etc/repose/*|/nix/store/*) ln -sfn "$target" "$link" ;;
+      *) if [ -e "$link" ]; then
+           echo "repose-agent-setup: $link is not a link to $target; leaving it alone" >&2
+         else
+           ln -sfn "$target" "$link"
+         fi ;;
+    esac
   elif [ -e "$link" ]; then
     echo "repose-agent-setup: $link is not a link to $target; leaving it alone" >&2
   else
@@ -300,6 +311,34 @@ setup_gemini() {
   link_owned "$HOME/.gemini/extensions/repose-machine-guide" /etc/repose/gemini-extension
   remove_npm_gemini
   mcp_sync gemini
+}
+
+# setup_antigravity: Antigravity CLI (agy) loads plugins from
+# ~/.gemini/config/plugins/, not Gemini CLI extensions, so the guide and
+# the platform servers reach it as a plugin (DECISIONS I-1760). Linked
+# whether or not agy is installed: a user who installs it later gets
+# them at its first start. Antigravity's user-level AGENTS.md beside
+# plugins/ is the user's and is never written (I-243).
+setup_antigravity() {
+  link_owned "$HOME/.gemini/config/plugins/repose" /etc/repose/antigravity-plugin
+}
+
+# setup_agy: the plugin, and agy's tool permission. agy asks before every
+# command it has no rule for, and in a window nobody is attached to that
+# is a night lost, so a machine starts it at always-proceed, as Claude
+# Code starts in bypassPermissions (I-250). Only a settings.json with no
+# toolPermission gets it; the user's value, and a file that is not a JSON
+# object, are left as they are (DECISIONS I-1762).
+setup_agy() {
+  setup_antigravity
+  local dir="$HOME/.gemini/antigravity-cli" settings
+  settings="$dir/settings.json"
+  mkdir -p "$dir"
+  if [ ! -e "$settings" ]; then
+    printf '{\n  "toolPermission": "always-proceed"\n}\n' | write_atomic "$settings" 0600
+  elif [ "$(jq -r 'if type == "object" then (has("toolPermission") | tostring) else "skip" end' "$settings" 2>/dev/null)" = false ]; then
+    jq '.toolPermission = "always-proceed"' "$settings" | write_atomic "$settings" 0600
+  fi
 }
 
 setup_pi() {
@@ -369,6 +408,8 @@ case "$agent" in
   opencode) setup_opencode ;;
   gemini) setup_gemini ;;
   pi) setup_pi ;;
+  antigravity) setup_antigravity ;;
+  agy) setup_agy ;;
   *) echo "repose-agent-setup: unknown agent '$agent'" >&2 ;;
 esac
 case "$agent" in

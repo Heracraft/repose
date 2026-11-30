@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1190 entries.
+1198 entries.
 
 ## Scope
 
@@ -325,7 +325,7 @@ pointer, not a summary.
 - **I-239** A known cryptocurrency miner stops its guest automatically; three stops in 24 hours hold the project until an operator clears it; the pool ports are blocked; full CPU with nobody there for six hours is an alert — 2026-09-24; L5784
 - **I-240** New outbound flows are rate-limited per guest, far above what development does; flows over the limit are dropped and counted, open ones are never cut — 2026-09-24; L5865
 - **I-242** A feature without user docs is not done, and a test says so — 2026-09-24; L5908
-- **I-243** Every agent in the guest is told what the machine offers, from one source, without a word written into the user's files — 2026-09-24; L5946
+- **I-243** Every agent in the guest is told what the machine offers, from one source, without a word written into the user's files — 2026-09-24; amended by I-1758; L5946
 - **I-247** The laptop's ssh-agent is never forwarded; GitHub pushes go over HTTPS with the carried gh login — 2026-09-24; L5990
 - **I-248** `repose run` with nothing new on the laptop attaches without syncing instead of refusing a guest that changed — 2026-09-24; amended by I-573; amended by I-618; amended by I-753; L6029
 - **I-249** The command-not-found hint is the plain bash line plus two aligned commands — 2026-09-24; L6061
@@ -361,7 +361,7 @@ pointer, not a summary.
 - **I-281** Every ssh to `<project>.repose` first runs `repose ssh-prepare`, so plain ssh, scp, rsync, git and editors reach every project — 2026-09-26; L7220
 - **I-282** `repose code [PROJECT]` opens the checkout in VS Code, Cursor or Zed over that host — 2026-09-26; partly amended by I-1606; L7283
 - **I-280** `run` and `attach` proxy the terminal, so a dropped file or a Ctrl+V image reaches the agent in the guest — 2026-09-26; amended by I-468; amended by I-509; partly superseded by I-940; L7302
-- **I-278** One Claude login per user: the login share — 2026-09-26; amended by I-464; amended by I-556; L7401
+- **I-278** One Claude login per user: the login share — 2026-09-26; amended by I-464; amended by I-556; amended by I-1780; L7401
 - **I-283** No auto-mode offer on a machine in bypass mode — 2026-09-27; L7490
 - **I-284** The nothing-new check trusts the commits the last sync recorded, not the guest's ref tips — 2026-09-27; L7518
 - **I-286** The repository is `Heracraft/repose` — 2026-09-27; L7550
@@ -685,7 +685,7 @@ pointer, not a summary.
 - **I-633** The second cli-devx follow-up: the fake says the gate's words, a project word after a group, run's phase says what it does, a second machine gets its own remote, the stash flags say machine (cli-devx, 2026-10-09) — amended by I-894; L17937
 - **I-634** The first run waits for a plan, links open on the laptop, and the CLI says what it does not know (cli-devx, 2026-10-09) — amended by I-637; amended by I-638; amended by I-710; amended by I-740; amended by I-1108; L18035
 - **I-635** Help topics, flag suggestions, and the project's agent from the CLI (cli-devx, 2026-10-09) — L18098
-- **I-636** A stop records the tmux agent windows and the next start opens them on their conversations (cli-devx, 2026-10-09) — amended by I-640; amended by I-646; amended by I-757; L18130
+- **I-636** A stop records the tmux agent windows and the next start opens them on their conversations (cli-devx, 2026-10-09) — amended by I-640; amended by I-646; amended by I-757; amended by I-1772; L18130
 - **I-637** A start the plan's memory refuses asks to stop what is in the way (cli-devx, 2026-10-09) — L18172
 - **I-638** stop fetches and status counts in every laptop folder of the machine (cli-devx, 2026-10-09) — amended by I-641; L18195
 - **I-639** `run -w WINDOW -p TEXT` types into an agent's window, `stop -w WINDOW` closes one (cli-devx, 2026-10-09) — L18216
@@ -746,7 +746,7 @@ pointer, not a summary.
 - **I-696** The launch gates only the owner can close live in `CHECKLIST.md`, not in a handoff file — 2026-10-12; L21019
 - **I-688** A finished turn notifies nobody; an agent says it is done with `repose-notify --done` (notify-revamp, 2026-10-12). Amends I-244, I-49, I-504 — L21046
 - **I-689** Nothing reaches the phone while the owner is at the machine (notify-revamp, 2026-10-12) — amended by I-1242; amended by I-1272; amended by I-1274; amended by I-1276; amended by I-1278; L21059
-- **I-690** A question closes when the owner answers in the terminal, and an agent can take one back (notify-revamp, 2026-10-12). Amends I-244, I-245, I-445 — amended by I-729; L21069
+- **I-690** A question closes when the owner answers in the terminal, and an agent can take one back (notify-revamp, 2026-10-12). Amends I-244, I-245, I-445 — amended by I-729; amended by I-1768; L21069
 - **I-691** Notification delivery repairs: the hourly cap counts sends, one slow endpoint no longer holds every user, and a failure never stores a URL (notify-revamp, 2026-10-12). Amends I-445 and workstream 13 §5.6 — L21085
 - **I-692** Google Chat is a third channel (notify-revamp, 2026-10-12). Amends I-444 — amended by I-731; L21099
 - **I-693** Questions on the dashboard: one row, answered where you see it (notify-revamp, 2026-10-12). Amends I-664, I-680 — amended by I-837; amended by I-841; L21112
@@ -1010,7 +1010,7 @@ pointer, not a summary.
 - **I-1236** `repose config --global add` puts the package list in when machine.nix has none — 2026-11-16; L34537
 - **I-1238** `repose browser` tells one machine's viewer from another's — 2026-11-16; L34559
 - **I-1240** `repose stop` and `repose rm` fetch nothing first — 2026-11-16; L34588
-- **I-1242** A question is never held, and a question being answered does not expire — 2026-11-16; amended by I-1276; L34623
+- **I-1242** A question is never held, and a question being answered does not expire — 2026-11-16; amended by I-1276; partly amended by I-1770; L34623
 - **I-1244** SnapshotStale counts from the later of the newest snapshot and the machine's start, and the gauge refreshes hourly — 2026-11-16; L34670
 - **I-1248** Triggers: an event or a time starts an agent session on the project's machine. The trigger is a row in the api; its prompt and every payload are files in the machine, and the api holds neither — 2026-11-17; L34702
 - **I-1250** The event door is the webhook route that exists, pointed at a receiver guestd owns on `127.0.0.1:9227`; what the edge refuses becomes a skipped run — 2026-11-17; L34749
@@ -1195,7 +1195,7 @@ pointer, not a summary.
 - **I-1678** The lists say `no terminal` where a window name goes for an agent outside any terminal, and the two commands that need a terminal say where it runs instead of failing as if it were gone (agent-registry, 2026-11-26) — L39750
 - **I-1680** On a Mac without the appliance, a start sized below what a machine gets with the host to itself says so (hostd reports the size its VM got, the api keeps it, `repose start`, `run`, `ls` and `status` print one line), and a start or create the host refuses for room leaves the machine as it was: a refused start leaves it stopped, every host (d2-core, design 2 build, 2026-11-27) — L39756
 - **I-1682** On a Mac without the appliance an idle machine rests as a save file whenever the user's session is unlocked, giving all its memory back; the moment the screen locks hostd restores every machine resting as a save, which then rests by pause through the lock, and a minute into the unlock saves it again; nothing is saved while the screen is locked; and what a machine's saved memory waits for is said on the api (d2-core, design 2 build, 2026-11-27) — partly amended by I-1712; partly amended by I-1726; L39761
-- **I-1684** `repose host add` on a Mac installs design 2: one bundle from the release `hostd-<version>` (hostd, repose-vm, the updater, e2fsprogs and zstd), checked against the release key, copied by one sudo step into `/Library/Application Support/repose` as root's, and run by a root LaunchDaemon `run.repose.hostd` that registers with the join bundle over its own WireGuard; the command returns when hostd says it has joined, and `repose host rm` takes all of it off; design 1's appliance is not installed, run or migrated (d2-install, design 2 build, 2026-11-27) — L39769
+- **I-1684** `repose host add` on a Mac installs design 2: one bundle from the release `hostd-<version>` (hostd, repose-vm, the updater, e2fsprogs and zstd), checked against the release key, copied by one sudo step into `/Library/Application Support/repose` as root's, and run by a root LaunchDaemon `run.repose.hostd` that registers with the join bundle over its own WireGuard; the command returns when hostd says it has joined, and `repose host rm` takes all of it off; design 1's appliance is not installed, run or migrated (d2-install, design 2 build, 2026-11-27) — partly amended by I-1776; L39769
 - **I-1686** A Mac stays current through `repose-hostd-update`, a Go program in the bundle that launchd runs every 30 minutes as root: it takes the newest `hostd-<version>` release with a `manifest-darwin.json` signed by the release key, unpacks the bundle beside the running one, makes it current with one rename of a symlink, restarts hostd and rolls back if the new hostd does not answer in 60 s; the bundle is built on a GitHub macOS runner, twice, to the same bytes, and the Linux `manifest.json` is unchanged (d2-install, design 2 build, 2026-11-27) — L39780
 - **I-1690** A Mac without the appliance restarts from the dashboard as `repose host restart` restarts it on the Mac: a host op through the api, hostd's `RestartHost`, every machine parked before the Mac goes down (d2-surface, design 2 build, 2026-11-27) — L39788
 - **I-1688** hostd's darwin paths are tested against vzfake, a stand-in for the Mac's launcher that answers Cloud Hypervisor's API with repose-vm's bodies and refuses what Virtualization.framework refuses, through hostd's real client; a restore VZ refuses because the session cannot restore at that moment holds the machine for the unlock instead of throwing its image away; and a macOS CI job runs the darwin Go tests and builds the launcher (d2-int, design 2 build, 2026-11-27) — L39796
@@ -1220,5 +1220,13 @@ pointer, not a summary.
 - **I-1736** What an owner and an operator are told about an owned host: one whose install never finished is `expired`, not `waiting` for ever; `host ls` and Settings → Hosts show what an online host has free; `repose-admin` finds an owned host by name and hands an owner's host the join bundle; and `hosts mark-lost` promises a restore only where a snapshot survives (sweep-cli, board sweep 3, 2026-11-29) — L39942
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
-- **I-1764** `repose say` and the dashboard's Messages box read the agent's screen before they type, and refuse in one sentence when it shows a dialog the message's Enter would answer; checkouts are not pre-trusted at boot (ai-say, agent integration batch, 2026-11-29) — L39971
-- **I-1766** `repose say` and the dashboard's Messages box reach a Claude Code with no terminal through its own inbox socket, and the machines set `crossSessionInbound: "accept"` where the user chose nothing (ai-say, agent integration batch, 2026-11-29) — L39982
+- **I-1768** A `repose-ask` from an agent outside every terminal is recorded under the process that agent's hooks name, so a prompt typed in Claude Desktop closes the question, and questions carry the asking agent's `agent_id` on the wire (agent-int ai-registry, stage 2 item 5 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39971
+- **I-1770** A hold taken on the dashboard reaches the machine through the question's row: the http process marks it, and the questions worker in the process that holds the host streams sends the new deadline (agent-int ai-registry, 2026-11-29) — L39979
+- **I-1772** A session Remote Control's server spawns is its own agent in the registry, and the restart reopen takes each window's conversation id from guestd's record of the window's hooks rather than from the tmux pane option (agent-int ai-registry, stage 2 item 8 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L39986
+- **I-1758** On the Ubuntu base the machine guide is one file, `/etc/repose/AGENTS.md`, and every agent's instructions name it or a link to it (ai-guide, agent integration batch, 2026-11-29) — L39993
+- **I-1760** Antigravity CLI gets the machine guide and the platform MCP servers as a plugin, `/etc/repose/antigravity-plugin`, linked into dev's home whether or not agy is installed (ai-guide, agent integration batch, 2026-11-29) — amended by I-1762; L40019
+- **I-1764** `repose say` and the dashboard's Messages box read the agent's screen before they type, and refuse in one sentence when it shows a dialog the message's Enter would answer; checkouts are not pre-trusted at boot (ai-say, agent integration batch, 2026-11-29) — L40029
+- **I-1766** `repose say` and the dashboard's Messages box reach a Claude Code with no terminal through its own inbox socket, and the machines set `crossSessionInbound: "accept"` where the user chose nothing (ai-say, agent integration batch, 2026-11-29) — L40040
+- **I-1776** Design 1, the Mac appliance, is removed from the tree: its NixOS and Debian images, its CI, its CLI code and its leftover handling; its published releases stay up for the CLIs that pin them (ai-design1, agent integration batch, 2026-11-29) — L40053
+- **I-1762** Antigravity CLI (`agy`) is the sixth agent on the Ubuntu base, beside Gemini CLI: installed at its pin, started at always-proceed, reporting its turns through the plugin's hooks, resumed by its conversation id (ai-agy, agent integration batch, 2026-11-29) — L40062
+- **I-1780** guestd binds the Claude login file again when the share's file has been replaced by rename, comparing the two with `stat` every 15 s and never opening either (agent-int ai-registry, 2026-11-29) — L40073

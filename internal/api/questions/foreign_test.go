@@ -69,6 +69,9 @@ func TestAnAnswerResultFromAnotherHostIsDropped(t *testing.T) {
 	if _, err := svc.Hold(h.Ctx, u.ID, qid); err != nil {
 		t.Fatal(err)
 	}
+	if err := svc.Once(h.Ctx); err != nil { // the worker sends it (I-1770)
+		t.Fatal(err)
+	}
 	hold := snd.last(t)
 	if svc.OnResult(h.Ctx, other, &hostdv1.Result{CommandId: hold.CommandId, Ok: true}) != true {
 		t.Fatal("a stranger's hold result was not consumed")

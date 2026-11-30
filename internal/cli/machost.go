@@ -102,7 +102,7 @@ func checkMacForHost(f macFacts) error {
 
 // macHostCanInstall is every refusal that needs no host, run before one
 // is minted (the mint is not free to undo, I-1422).
-func macHostCanInstall(e *Env) error {
+func macHostCanInstall() error {
 	if os.Geteuid() == 0 {
 		return exitf(ExitUsage, "Run `repose host add` as yourself, not as root; it asks sudo for the one step that needs it.")
 	}
@@ -112,9 +112,6 @@ func macHostCanInstall(e *Env) error {
 	}
 	if err := checkMacForHost(facts); err != nil {
 		return err
-	}
-	if appliancePresent(e) {
-		return exitf(ExitGeneric, "%s", d1LeftLine)
 	}
 	if r := macRecord(); r != nil {
 		return exitf(ExitGeneric, "This Mac is %s already; `repose host rm %s` takes it off first.", r.Host, r.Host)
@@ -128,11 +125,6 @@ func macHostCanInstall(e *Env) error {
 // macHostMinFreeGB is the bundle (about 50 MB), the guest base a first
 // machine fetches (about 3 GB) and that machine's first writes.
 const macHostMinFreeGB = 10
-
-// d1LeftLine is what a Mac still holding design 1's appliance reads
-// (DECISIONS I-1684): there is no move across; the appliance goes,
-// machines and snapshots with it, and repose is installed again.
-const d1LeftLine = "This Mac still has the appliance an earlier repose installed. `repose host rm --local` removes it, with its machines and snapshots, and then `repose host add` installs repose here."
 
 // macJoin is the install argument split as hostd reads it: the one-shot
 // token and the bundle's place on the hub (hub.json).
@@ -175,7 +167,7 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 	}
 	if hostName == "" {
 		// The --join path has had no checks yet.
-		if err := macHostCanInstall(e); err != nil {
+		if err := macHostCanInstall(); err != nil {
 			return err
 		}
 	}
@@ -205,7 +197,7 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 	}
 	_, _ = fmt.Fprintf(e.ErrOut, "fetching repose %s for this Mac\n", m.Version)
 	bundle := filepath.Join(stage, machost.Bundle)
-	if _, err := fetchTo(ctx, e.applianceHTTP(), e.ErrOut, m.Darwin.ARM64.URL, bundle, m.Darwin.ARM64.SHA256); err != nil {
+	if _, err := fetchTo(ctx, e.downloadHTTP(), e.ErrOut, m.Darwin.ARM64.URL, bundle, m.Darwin.ARM64.SHA256); err != nil {
 		return failed("Repose for this Mac", err)
 	}
 	unpacked := filepath.Join(stage, m.Version)
@@ -307,7 +299,7 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 			}
 		}
 	}
-	applianceFileVaultLine(e)
+	macFileVaultLine(e)
 
 	who := hostName
 	if who == "" {
@@ -354,7 +346,7 @@ func macHostManifest(ctx context.Context, e *Env) (machost.Manifest, error) {
 		}
 		pub = string(b)
 	}
-	body, err := fetchText(ctx, e.applianceHTTP(), url)
+	body, err := fetchText(ctx, e.downloadHTTP(), url)
 	if err != nil {
 		return machost.Manifest{}, err
 	}
