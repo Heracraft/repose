@@ -12,6 +12,7 @@ import (
 	"github.com/heracraft/repose/internal/api/connectors/github"
 	"github.com/heracraft/repose/internal/api/store"
 	cn "github.com/heracraft/repose/internal/connectors"
+	cpc "github.com/heracraft/repose/internal/connproxyclient"
 	fakegh "github.com/heracraft/repose/internal/fakes/github"
 )
 
@@ -166,4 +167,73 @@ func TestCriticSetupWithoutCode(t *testing.T) {
 	if v, err := e.svc.GitHubSetup(e.ctx, e.user, connectors.GitHubSetupInput{InstallationID: "4242"}); err != nil || v.Name != "github" {
 		t.Fatalf("refresh without a code: %+v %v", v, err)
 	}
+}
+
+// cr-cn-proxy P3-B: a refusal of one grant's minted child, while the
+// parent (or the App) still works, re-mints that grant's child under the
+// next name and revokes the dead handle; the connector stays ok. Grafana
+// through the proxy's auth_failed event (by seal id), Cloudflare and
+// GitHub through the guest's report; an event naming no child re-mints
+// nothing.
+func TestCriticRefusedChildIsMintedAgain(t *testing.T) {
+	e := newDEnv(t)
+	e.connectGrafana()
+	if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "cloudflare", Inputs: map[string]string{"account_id": "0123456789abcdef0123456789abcdef"}, Token: "cf-parent"}); err != nil {
+		t.Fatal(err)
+	}
+	e.gh.AddInstallation(fakegh.Installation{ID: 4242, Account: "owner", Repositories: []string{"owner/web"}, Permissions: ghAllPerms, Users: []string{"owner"}})
+	e.gh.AddCode("c", "owner")
+	if _, err := e.svc.GitHubSetup(e.ctx, e.user, connectors.GitHubSetupInput{InstallationID: "4242", Code: "c"}); err != nil {
+		t.Fatal(err)
+	}
+	grants := map[string]*connectors.GrantView{}
+	for _, n := range []string{"grafana", "cloudflare", "github"} {
+		gv, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: n, ProjectID: e.proj, Scope: "viewer", Via: cn.ViaDashboard})
+		if err != nil || gv.State != "live" {
+			t.Fatalf("%s: %+v %v", n, gv, err)
+		}
+		grants[n] = gv
+	}
+	handles := func(n string) []string {
+		return e.rows("select handle || ' ' || coalesce(revoked_at::text, 'live') from connector_children where grant_id = $1 order by created_at", mustUUID(t, grants[n].ID))
+	}
+	// An event with no seal id: checked, nothing minted again.
+	g0 := handles("grafana")
+	if err := e.svc.Event(e.ctx, cpc.Event{Kind: cpc.EventAuthFailed, ConnectorID: grants["grafana"].ConnectorID, At: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := handles("grafana"); len(got) != len(g0) {
+		t.Fatalf("an event without a child re-minted: %v", got)
+	}
+	// Grafana, by the failed child's seal id.
+	var sid string
+	if err := e.pool.QueryRow(e.ctx, "select sid::text from connector_seals where grant_id = $1 and revoked_at is null", mustUUID(t, grants["grafana"].ID)).Scan(&sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.svc.Event(e.ctx, cpc.Event{Kind: cpc.EventAuthFailed, ConnectorID: grants["grafana"].ConnectorID, SID: sid, At: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Cloudflare and GitHub, from the machine.
+	for _, n := range []string{"cloudflare", "github"} {
+		e.svc.GuestAuthFailed(e.ctx, e.proj, mustUUID(t, grants[n].ConnectorID))
+	}
+	for _, n := range []string{"grafana", "cloudflare", "github"} {
+		hs := handles(n)
+		t.Logf("%s children after the refusal: %v", n, hs)
+		if len(hs) != 2 || strings.HasSuffix(hs[0], " live") || !strings.HasSuffix(hs[1], " live") {
+			t.Fatalf("%s: want the dead child revoked and a new live one, got %v", n, hs)
+		}
+		if v, _ := e.svc.Get(e.ctx, e.user, n); v.Status != "ok" {
+			t.Fatalf("%s broke: %s", n, v.Status)
+		}
+		d := e.delivery(n)
+		if d.Grant != "live" {
+			t.Fatalf("%s delivery after re-mint: %s", n, d.Grant)
+		}
+	}
+	var ns []string
+	for _, m := range e.proxy.Mints() {
+		ns = append(ns, m.Name[len(m.Name)-2:])
+	}
+	t.Logf("proxy mint name suffixes: %v; proxy revoked %v; GitHub revoked %d", ns, e.proxy.Revoked(), len(e.gh.Revoked()))
 }

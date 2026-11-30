@@ -852,6 +852,15 @@ func (s *Service) markBroken(ctx context.Context, id uuid.UUID, reason string) e
 // (critic cr-cn-proxy P2-4). An inconclusive check (the proxy or the
 // provider did not answer) marks nothing; the next refusal asks again.
 func (s *Service) AuthFailed(ctx context.Context, connectorID uuid.UUID) error {
+	return s.authFailed(ctx, connectorID, nil)
+}
+
+// authFailed is AuthFailed naming, when known, the grant whose child the
+// provider refused: when the connector's check passes, that grant's
+// minted child is dead on its own (deleted at the provider, or past its
+// time), so it is revoked and minted again (slice D, critic cr-cn-proxy
+// P3-B).
+func (s *Service) authFailed(ctx context.Context, connectorID uuid.UUID, grantID *uuid.UUID) error {
 	r, err := s.byID(ctx, s.Pool, connectorID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -872,8 +881,13 @@ func (s *Service) AuthFailed(ctx context.Context, connectorID uuid.UUID) error {
 	switch {
 	case cerr == nil:
 		s.log().Info("connector refusal not confirmed by its check", "event", "connector_auth_check", "connector_id", connectorID.String(), "kind", string(r.Kind), "outcome", "ok")
-		_, err := s.Pool.Exec(ctx, "update connectors set checked_at = now() where id = $1", connectorID)
-		return err
+		if _, err := s.Pool.Exec(ctx, "update connectors set checked_at = now() where id = $1", connectorID); err != nil {
+			return err
+		}
+		if grantID != nil && def.Method == cn.MethodMint {
+			s.remintGrant(ctx, *grantID)
+		}
+		return nil
 	case errors.As(cerr, &ce) && ce.Code == cn.APIErrCheckFailed && ce.Detail["reason"] == cpc.CodeUpstreamAuth:
 		return s.markBroken(ctx, connectorID, "auth_failed")
 	default:

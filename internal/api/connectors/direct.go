@@ -502,3 +502,31 @@ func rpcResult(body io.Reader, ctype string, id int) (json.RawMessage, error) {
 	}
 	return nil, errors.New("mcp: no answer")
 }
+
+// remintGrant replaces a live minting grant's child that the provider
+// refused while the parent still works: every handle of the grant is
+// revoked, the stored child dropped, a new one minted under the next
+// name, and the machine pushed (critic cr-cn-proxy P3-B).
+func (s *Service) remintGrant(ctx context.Context, grantID uuid.UUID) {
+	gs, err := s.liveGrants(ctx, "g.id = $1", grantID)
+	if err != nil || len(gs) == 0 {
+		return
+	}
+	g := gs[0]
+	def := cn.Lookup(g.Kind)
+	if def == nil || def.Method != cn.MethodMint {
+		return
+	}
+	s.revokeHandles(ctx, g.ConnectorID, g.Kind, g.Parent, "grant_id = $1", g.ID)
+	s.dropChildren(ctx, g.ID)
+	if def.Relayed {
+		if _, err := s.Pool.Exec(ctx, "update connector_grants set sealed_child = null, sealed_child_exp = null where id = $1", g.ID); err != nil {
+			return
+		}
+		_, _ = s.Pool.Exec(ctx, "update connector_seals set revoked_at = now() where grant_id = $1 and revoked_at is null", g.ID)
+		g.SealedChild, g.ChildExp = nil, nil
+	}
+	s.log().Info("connector child minted again after a refusal", "event", "connector_remint", "grant_id", g.ID.String(), "connector_id", g.ConnectorID.String(), "kind", string(g.Kind))
+	s.makeCredential(ctx, g)
+	s.push(ctx, g.ProjectID)
+}
