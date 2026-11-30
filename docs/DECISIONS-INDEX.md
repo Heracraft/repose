@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1197 entries.
+1198 entries.
 
 ## Scope
 
@@ -962,7 +962,7 @@ pointer, not a summary.
 - **I-1116** A webhook route may answer a provider and may not serve a page, which is why it does not reopen the preview question — 2026-11-11; L31552
 - **I-1118** A webhook delivery's log line and record carry ids and counts, and never the URL — 2026-11-11; amended by I-1216; L31608
 - **I-1120** A webhook reply's bytes are the project's egress, counted at the edge and banked by the hour — 2026-11-11; L31630
-- **I-1126** Burst cores: a guest boots at its class ceiling and a controller in hostd raises its `cpu.max` while the host stays under a gate. Shipped off on every host — 2026-11-11; partly amended by I-1168; partly amended by I-1326; L31664
+- **I-1126** Burst cores: a guest boots at its class ceiling and a controller in hostd raises its `cpu.max` while the host stays under a gate. Shipped off on every host — 2026-11-11; partly amended by I-1168; partly amended by I-1326; partly superseded by I-1798; L31664
 - **I-1128** Burst is metered, and a plan includes some of it; past the allowance a machine runs on its base cores. No overage, no charge — 2026-11-11; L31762
 - **I-1122** The agents' browser stops after 10 minutes with no DevTools command and nobody watching once every agent is idle, keeps 30 minutes while one works, and comes back with its tabs — 2026-11-11; L31842
 - **I-1124** guestd stops a headless browser whose launcher has exited, that nobody is connected to, on a machine that has been quiet for ten minutes. This amends I-200 — 2026-11-11; L31928
@@ -1041,7 +1041,7 @@ pointer, not a summary.
 - **I-1320** A token expires, 30 days unless asked and a year at most; an account holds 20; a revoked row is listed 30 days (api-tokens, 2026-11-18) — L35696
 - **I-1322** Settings gets a fifth tab, API tokens, and the dialog shows the token once (api-tokens, 2026-11-18). Amends I-841 — L35715
 - **I-1324** `REPOSE_TOKEN` makes the CLI a token's caller, and `/docs/api` is the page a token's holder reads (api-tokens, 2026-11-18) — L35735
-- **I-1326** Burst cores are on for host-02 at a gate of 0.75 (the owner, 2026-11-18). Amends I-1126's "off on every host" — L35755
+- **I-1326** Burst cores are on for host-02 at a gate of 0.75 (the owner, 2026-11-18). Amends I-1126's "off on every host" — amended by I-1798; L35755
 - **I-1336** The queue's host comparison covers every production host in the flake, not one named host (conductor, 2026-11-18). Amends I-759's narrowing of `host` — L35790
 - **I-1338** The first `repose run` asks what the machines use for GitHub (github-first-run, 2026-11-18) — L35809
 - **I-1340** The account can refuse the gh copy; it can never ask for one (github-first-run, 2026-11-18). Amends I-422 — L35877
@@ -1229,3 +1229,4 @@ pointer, not a summary.
 - **I-1794** On a guest whose tmux is before 3.5, the CLI attaches to the project's session itself, not through a grouped session destroyed on detach (ENG-301, 2026-11-29) — L40027
 - **I-1750** A new user's first `repose run` asks where the machine runs, cloud first and a Linux box or Mac mini second, instead of opening the billing page; `repose host add` logs in inline as `repose run` does and, with no plan, waits for one; `repose login` names no plan (owner, 2026-11-28; sw-firstrun, board sweep 2026-11-29) — L40033
 - **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40046
+- **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40054

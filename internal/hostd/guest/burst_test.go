@@ -21,14 +21,15 @@ import (
 // usage figure per cgroup that a test advances by hand, and the cpu.max
 // the controller wrote.
 type fakeCgroups struct {
-	mu    sync.Mutex
-	usage map[string]uint64 // cgroup -> cumulative usage_usec
-	max   map[string]uint64 // cgroup -> millicores
-	fail  map[string]bool
+	mu     sync.Mutex
+	usage  map[string]uint64 // cgroup -> cumulative usage_usec
+	max    map[string]uint64 // cgroup -> millicores, 0 for "max"
+	writes map[string]int    // cgroup -> cpu.max writes
+	fail   map[string]bool
 }
 
 func newFakeCgroups() *fakeCgroups {
-	return &fakeCgroups{usage: map[string]uint64{}, max: map[string]uint64{}, fail: map[string]bool{}}
+	return &fakeCgroups{usage: map[string]uint64{}, max: map[string]uint64{}, writes: map[string]int{}, fail: map[string]bool{}}
 }
 
 func (f *fakeCgroups) read(cg string) (uint64, error) {
@@ -44,7 +45,38 @@ func (f *fakeCgroups) write(cg string, milli uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.max[cg] = milli
+	f.writes[cg]++
 	return nil
+}
+
+// readMax is cpu.max read back, as hostinfo.CgroupCPUMax reads it. A
+// cgroup nobody wrote reads as the unit's own CPUQuota would leave it,
+// which a test sets with set.
+func (f *fakeCgroups) readMax(cg string) (uint64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail[cg] {
+		return 0, errors.New("no such cgroup")
+	}
+	v, ok := f.max[cg]
+	if !ok {
+		return 0, errors.New("cpu.max unset in the fake")
+	}
+	return v, nil
+}
+
+// set changes cpu.max behind hostd's back, the way a daemon reload
+// re-asserting the unit's CPUQuota does.
+func (f *fakeCgroups) set(cg string, milli uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.max[cg] = milli
+}
+
+func (f *fakeCgroups) written(guestID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.writes[GuestCgroup(guestID)] > 0
 }
 
 // burn adds cores x seconds of CPU time to a cgroup and to the host's
@@ -58,7 +90,8 @@ func (f *fakeCgroups) burn(cg string, cores float64, d time.Duration) {
 }
 
 // burnHostOnly adds CPU time that belongs to no guest: host builds,
-// virtiofsd, hostd itself.
+// virtiofsd, hostd itself. Since I-1798 nothing reads it; the tests that
+// call it prove that host load moves no cap.
 func (f *fakeCgroups) burnHostOnly(cores float64, d time.Duration) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -104,6 +137,7 @@ func newBurstRig(t *testing.T, cores uint32, mut func(*Config)) *burstRig {
 		Now:             func() time.Time { r.mu.Lock(); defer r.mu.Unlock(); return r.now },
 		CgroupCPUUsage:  r.cg.read,
 		SetCgroupCPUMax: r.cg.write,
+		CgroupCPUMax:    r.cg.readMax,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -148,53 +182,45 @@ func (r *burstRig) settle(n int, ids ...string) {
 	}
 }
 
-// TestBurstRaisesAGuestToItsCeilingOnAQuietHost is the feature working:
-// a large on a 32-core host with nothing else running reaches 6 cores,
-// one core a tick, and stops there.
-func TestBurstRaisesAGuestToItsCeilingOnAQuietHost(t *testing.T) {
+// TestBurstLeavesAGuestUncapped is the feature since I-1798: a guest
+// allowed to burst has no cpu.max at all from the first tick, so its six
+// vCPUs never freeze on a quota, and it reports its ceiling as the most
+// it may use.
+func TestBurstLeavesAGuestUncapped(t *testing.T) {
 	r := newBurstRig(t, 32, nil)
 	r.guest("g-a", "large")
-	r.tick(time.Second) // baseline
-	r.settle(1, "g-a")
-	if got := r.m.BurstCapMillicores("g-a"); got != 3000 {
-		t.Fatalf("after one raising tick cap = %d millicores; want 3000 (2 base + the 1-core rise)", got)
+	r.tick(time.Second)
+	if !r.cg.written("g-a") || r.cg.capOf("g-a") != capUnlimited {
+		t.Fatalf("cpu.max = %d (written %v); want max", r.cg.capOf("g-a"), r.cg.written("g-a"))
 	}
-	r.settle(10, "g-a")
 	if got := r.m.BurstCapMillicores("g-a"); got != 6000 {
-		t.Fatalf("cap = %d millicores; want the large ceiling, 6000", got)
+		t.Fatalf("reported cap = %d millicores; want the large ceiling, 6000", got)
 	}
-	if got := r.cg.capOf("g-a"); got != 6000 {
-		t.Fatalf("cpu.max written = %d millicores; want 6000", got)
+	// Ten busy seconds write nothing more: there is nothing to move.
+	n := r.cg.writes[GuestCgroup("g-a")]
+	r.settle(10, "g-a")
+	if got := r.cg.writes[GuestCgroup("g-a")]; got != n {
+		t.Fatalf("a running guest's cpu.max was written %d more times; want none", got-n)
 	}
 }
 
-// TestBurstGateHoldsTheHostUnderTheLine is the gate: with the host's own
-// work above 0.75 of its cores, every cap is back at its base in one
-// tick, and nothing is below the base the class sells.
-func TestBurstGateHoldsTheHostUnderTheLine(t *testing.T) {
-	r := newBurstRig(t, 8, nil) // the gate is 0.75 x 8 = 6 cores
+// TestBurstHostLoadMovesNoCap is the gate's removal: however busy the
+// host is, no guest gets a cap for it. The guests' cgroup weights divide
+// a busy host by class (I-737), which keeps every base whole because
+// placement never commits more base cores than the host has (I-734);
+// a cap would only add freezes.
+func TestBurstHostLoadMovesNoCap(t *testing.T) {
+	r := newBurstRig(t, 8, nil)
 	r.guest("g-a", "large")
 	r.guest("g-b", "small")
 	r.tick(time.Second)
-	r.settle(8, "g-a", "g-b")
-	if r.m.BurstCapMillicores("g-a") <= 2000 || r.m.BurstCapMillicores("g-b") <= 1000 {
-		t.Fatalf("the quiet host gave no burst: a=%d b=%d", r.m.BurstCapMillicores("g-a"), r.m.BurstCapMillicores("g-b"))
-	}
-	// Two host builds start: 7 cores of the host's own work, over the
-	// 6-core gate on its own.
-	r.cg.burnHostOnly(7, time.Second)
-	r.tick(time.Second)
-	if got := r.m.BurstCapMillicores("g-a"); got != 2000 {
-		t.Fatalf("over the gate, large cap = %d; want its base, 2000", got)
-	}
-	if got := r.m.BurstCapMillicores("g-b"); got != 1000 {
-		t.Fatalf("over the gate, small cap = %d; want its base, 1000", got)
-	}
-	// And it never goes under: the base is what the class sold.
+	r.settle(4, "g-a", "g-b")
 	r.cg.burnHostOnly(30, time.Second)
 	r.tick(time.Second)
-	if got := r.cg.capOf("g-a"); got != 2000 {
-		t.Fatalf("far over the gate, large cpu.max = %d; want its base, 2000", got)
+	for _, id := range []string{"g-a", "g-b"} {
+		if got := r.cg.capOf(id); got != capUnlimited {
+			t.Fatalf("on a busy host %s got cpu.max = %d; want max", id, got)
+		}
 	}
 }
 
@@ -250,7 +276,7 @@ func TestBurstMetersTimeAboveTheBase(t *testing.T) {
 	r := newBurstRig(t, 64, nil)
 	r.guest("g-a", "large")
 	r.tick(time.Second)
-	r.settle(6, "g-a") // climb to the ceiling
+	r.settle(6, "g-a") // a build running before the measured window
 	_ = r.m.BurstNSDelta("g-a")
 	for i := 0; i < 10; i++ {
 		r.cg.burn(GuestCgroup("g-a"), 6, time.Second)
@@ -341,65 +367,88 @@ func TestBurstStopsForAGuestPastItsAllowance(t *testing.T) {
 	}
 }
 
-// TestBurstResetAtStartDropsAStaleCap is the restart rule: hostd writes
-// every running guest's base before its first tick, so a hostd that died
-// with caps raised does not leave the host oversubscribed.
-func TestBurstResetAtStartDropsAStaleCap(t *testing.T) {
+// TestBurstResetAtStartSetsEveryGuest is the restart rule: hostd puts
+// every running guest where it belongs before its first tick, so a cap
+// I-1126's controller left behind is lifted and a denied guest's base is
+// written even if a previous hostd died before writing it.
+func TestBurstResetAtStartSetsEveryGuest(t *testing.T) {
 	r := newBurstRig(t, 64, nil)
 	r.guest("g-a", "xl")
 	r.guest("g-b", "small")
-	// A previous hostd left both at their ceiling.
-	_ = r.cg.write(GuestCgroup("g-a"), 8000)
-	_ = r.cg.write(GuestCgroup("g-b"), 4000)
+	if err := r.st.SetBurstAllowed("g-b", false); err != nil {
+		t.Fatal(err)
+	}
+	// The old controller left the xl at its base and the small raised.
+	r.cg.set(GuestCgroup("g-a"), 4000)
+	r.cg.set(GuestCgroup("g-b"), 4000)
 	r.m.BurstResetAll(context.Background())
-	if got := r.cg.capOf("g-a"); got != 4000 {
-		t.Fatalf("xl cap after the reset = %d; want its base, 4000", got)
+	if got := r.cg.capOf("g-a"); got != capUnlimited {
+		t.Fatalf("xl cpu.max after the reset = %d; want max", got)
 	}
 	if got := r.cg.capOf("g-b"); got != 1000 {
-		t.Fatalf("small cap after the reset = %d; want its base, 1000", got)
+		t.Fatalf("denied small cpu.max after the reset = %d; want its base, 1000", got)
 	}
 }
 
-// TestBurstHeadroomGoesByClassWeight is the council's priority, which is
-// free: when two guests both want cores and there are not enough for
-// both ceilings, the xl's burst outranks the small's in the same ratio
-// as their I-737 weights.
-func TestBurstHeadroomGoesByClassWeight(t *testing.T) {
-	// 8 cores: the gate is 6, the two bases take 5, so one core of
-	// headroom is shared.
-	r := newBurstRig(t, 8, nil)
-	r.guest("g-xl", "xl")
-	r.guest("g-sm", "small")
-	r.tick(time.Second)
-	r.settle(4, "g-xl", "g-sm")
-	xl, sm := r.m.BurstCapMillicores("g-xl"), r.m.BurstCapMillicores("g-sm")
-	if xl <= 4000 {
-		t.Fatalf("the xl got no burst: %d", xl)
-	}
-	if xl-4000 <= sm-1000 {
-		t.Fatalf("the xl's burst (%d) did not outrank the small's (%d)", xl-4000, sm-1000)
-	}
-	if sm < 1000 || xl < 4000 {
-		t.Fatalf("a base was taken away: xl=%d sm=%d", xl, sm)
-	}
-}
-
-// TestBurstUnreadableHostCgroupCutsToBase: a controller that cannot see
-// the host's own CPU time must hand out nothing.
-func TestBurstUnreadableHostCgroupCutsToBase(t *testing.T) {
+// TestBurstUndoesADaemonReload: a daemon reload re-asserts the unit's
+// CPUQuota, the base, behind hostd's back. The controller reads cpu.max
+// back every tick and lifts it; and a denied guest someone uncapped by
+// hand goes back to its base.
+func TestBurstUndoesADaemonReload(t *testing.T) {
 	r := newBurstRig(t, 64, nil)
 	r.guest("g-a", "large")
+	r.guest("g-b", "large")
+	r.m.SetBurstAllowed("g-b", false)
 	r.tick(time.Second)
-	r.settle(8, "g-a")
-	if r.m.BurstCapMillicores("g-a") != 6000 {
-		t.Fatalf("setup: cap = %d", r.m.BurstCapMillicores("g-a"))
+	if r.cg.capOf("g-a") != capUnlimited || r.cg.capOf("g-b") != 2000 {
+		t.Fatalf("setup: a=%d b=%d", r.cg.capOf("g-a"), r.cg.capOf("g-b"))
 	}
-	r.cg.mu.Lock()
-	r.cg.fail["/"] = true
-	r.cg.mu.Unlock()
+	r.cg.set(GuestCgroup("g-a"), 2000)
+	r.cg.set(GuestCgroup("g-b"), capUnlimited)
 	r.tick(time.Second)
-	if got := r.cg.capOf("g-a"); got != 2000 {
-		t.Fatalf("with the host's cpu.stat unreadable the cap is %d; want the base", got)
+	if got := r.cg.capOf("g-a"); got != capUnlimited {
+		t.Fatalf("after a reload the allowed guest is at %d; want max again", got)
+	}
+	if got := r.cg.capOf("g-b"); got != 2000 {
+		t.Fatalf("the denied guest is at %d; want its base again", got)
+	}
+}
+
+// TestBurstHoldsARestingGuestAtItsBase: a resting guest (I-818) is held
+// at its base by name, and lifted again when it wakes.
+func TestBurstHoldsARestingGuestAtItsBase(t *testing.T) {
+	r := newBurstRig(t, 64, nil)
+	r.guest("g-a", "xl")
+	r.tick(time.Second)
+	r.m.restMu.Lock()
+	r.m.restingNow["g-a"] = &state.Resting{}
+	r.m.restMu.Unlock()
+	r.tick(time.Second)
+	if got := r.cg.capOf("g-a"); got != 4000 {
+		t.Fatalf("a resting xl is at %d; want its base, 4000", got)
+	}
+	r.m.restMu.Lock()
+	delete(r.m.restingNow, "g-a")
+	r.m.restMu.Unlock()
+	r.tick(time.Second)
+	if got := r.cg.capOf("g-a"); got != capUnlimited {
+		t.Fatalf("a woken xl is at %d; want max", got)
+	}
+}
+
+// TestBurstWeightsAreTheClassShare pins what keeps a base whole on a busy
+// host now that nothing caps it: each class's cgroup weight is in the
+// same ratio as the cores it sells (I-737, I-1168), so the kernel splits
+// a contended host the way the classes were sold.
+func TestBurstWeightsAreTheClassShare(t *testing.T) {
+	for class, want := range map[string]uint32{"tiny": 25, "small": 50, "large": 100, "xl": 200} {
+		c := Classes[class]
+		if got := c.MilliVCPUs * CPUWeightPerVCPU / 1000; got != want {
+			t.Errorf("%s weight = %d; want %d", class, got, want)
+		}
+		if got := c.MilliVCPUs * CPUWeightPerVCPU / 1000 * 1000 / c.MilliVCPUs; got != CPUWeightPerVCPU {
+			t.Errorf("%s weight per core = %d; want %d for every class", class, got, CPUWeightPerVCPU)
+		}
 	}
 }
 
@@ -487,33 +536,22 @@ func TestBurstDenialSurvivesAHostdRestart(t *testing.T) {
 	}
 }
 
-// TestBurstKeepsACapBetweenTwoBursts: a guest that goes quiet for a tick
-// keeps the cap it holds rather than being cut to its base, so a build
-// that pauses for a second does not have to climb again. A guest the api
-// has denied is cut, quiet or not.
-//
-// The probe that proves this test would fail without its fix: with
-// `mayBurst` left out of the burstGuest literal (so it reads false for
-// every guest), the first assertion below reads "a quiet guest was cut
-// to 2000" -- which is also what a denied guest must read, so without
-// both halves the bug is invisible.
-func TestBurstKeepsACapBetweenTwoBursts(t *testing.T) {
+// TestBurstQuietGuestStaysUncappedAndADeniedOneIsHeld: a guest that goes
+// quiet keeps running uncapped, so a build that pauses for a second gets
+// its cores straight back; a guest the api has denied is held at its base,
+// quiet or not.
+func TestBurstQuietGuestStaysUncappedAndADeniedOneIsHeld(t *testing.T) {
 	r := newBurstRig(t, 64, nil)
 	r.guest("g-a", "large")
 	r.tick(time.Second)
 	r.settle(8, "g-a")
-	if got := r.m.BurstCapMillicores("g-a"); got != 6000 {
-		t.Fatalf("setup: cap = %d; want the ceiling", got)
-	}
-	// Two ticks using almost nothing: the guest is between two builds.
 	for i := 0; i < 2; i++ {
 		r.cg.burn(GuestCgroup("g-a"), 0.05, time.Second)
 		r.tick(time.Second)
 	}
-	if got := r.m.BurstCapMillicores("g-a"); got != 6000 {
-		t.Fatalf("a quiet guest was cut to %d; want it to keep its 6000", got)
+	if got := r.cg.capOf("g-a"); got != capUnlimited {
+		t.Fatalf("a quiet guest got cpu.max = %d; want max", got)
 	}
-	// The same guest, denied: quiet or not, it goes to its base.
 	r.m.SetBurstAllowed("g-a", false)
 	r.cg.burn(GuestCgroup("g-a"), 0.05, time.Second)
 	r.tick(time.Second)

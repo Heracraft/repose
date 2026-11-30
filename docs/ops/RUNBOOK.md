@@ -53,6 +53,7 @@ Where a row names two sections, the first is the common cause.
 | **A host** | |
 | Kernel `Oops`, `BUG:` or a taint | "KernelOops" — read its first two steps before searching anything |
 | Memory or CPU pressure | "HostMemory80", "HostCPUSaturated" |
+| Commands in machines stall at random while the host is mostly idle | "Guests throttled on a quiet host" |
 | The thin pool is full, inactive or unmonitored | "PoolUnavailable", then "PoolFull" |
 | The Nix store is filling | "StoreFull" |
 | It will not boot | "Host does not boot" (needs the console password: "Console access (host and edge)") |
@@ -380,6 +381,32 @@ Reserved memory on a host is above 80 percent.
    ("Waitlist growing"); memory at 80 percent on one host says nothing
    about seats, which count the whole fleet and on an `ls`-line host are
    as likely to be bound by its cores as by its memory.
+
+## Guests throttled on a quiet host
+
+Every command in a machine, `cat` included, now and then waits tens of
+milliseconds, on a host whose CPU is mostly idle. On a burst host
+(`--burst` in hostd's ExecStart) this was I-1126's cap: a guest held at
+its base froze for the rest of each 100 ms period once its vCPUs spent
+the quota together. Since I-1798 a guest allowed to burst has no cap and
+a busy host is shared by class weight (`docs/research/cpu-share-2026-11-30.md`).
+
+1. On the host, for the guest's unit: `cat
+   /sys/fs/cgroup/guests.slice/guest@<id>.service/cpu.max` and
+   `grep nr_throttled .../cpu.stat` twice, 10 s apart. `max 100000` with
+   `nr_throttled` not moving is not the limiter: look at the nested
+   virtualisation and virtiofs costs in the research note instead.
+2. A number instead of `max` is right for a guest whose account is past
+   its period's burst allowance (the api's hourly job sent SetBurst
+   allowed=false; hostd keeps it in bbolt and reports `burst_denied` in
+   Hello) and for a resting guest; `cpu.max.burst` then equals the quota, so the
+   guest does not freeze on a spike. On any other guest, hostd's loop is
+   not running: `journalctl -u hostd | grep 'burst caps set'` shows its
+   start, and `systemctl restart hostd` restarts it with the guests left
+   running. The loop also undoes a daemon reload within a second.
+3. To go back to I-1126's controller, switch the host to its previous
+   generation ("Switch a host to main", with the earlier closure); that
+   hostd puts every guest at its base at its start.
 
 ## HostCPUSaturated
 

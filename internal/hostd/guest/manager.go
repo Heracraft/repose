@@ -320,18 +320,16 @@ type Config struct {
 	// *snapshotted* VM must not be resumed at all, its virtio-fs stops
 	// answering -- so a host opts in the way it opts into the park.
 	PauseIdle bool
-	// Burst boots each guest at its class ceiling and runs the cpu.max
-	// controller, and is what puts `burst` in Hello.features (DECISIONS
-	// I-1126). Off by default: the latency curve that sets the gate
-	// (proposal §6.2) has not been measured on any host, so a host opts
-	// in the way it opts into the pause and the park.
+	// Burst boots each guest at its class ceiling, lets it use those
+	// cores whenever the host has them, meters the time above its base,
+	// and is what puts `burst` in Hello.features (DECISIONS I-1126,
+	// I-1798). Off by default; a host opts in the way it opts into the
+	// pause and the park.
 	Burst bool
-	// BurstGate is the share of this host's physical cores that may be
-	// busy before burst stops; 0 takes BurstGateDefault (0.75).
+	// BurstGate is accepted and unused since I-1798, which replaced the
+	// gate with the guests' cgroup weights; hostd logs it once when set.
 	BurstGate float64
-	// Cores is the host's physical cores, the denominator the gate is in
-	// (hostinfo.PhysicalCores, I-735). 0 leaves the gate shut, so a host
-	// that cannot read its own topology hands out no burst.
+	// Cores is the host's physical cores (hostinfo.PhysicalCores, I-735).
 	Cores uint32
 	// Owned is a host the user owns, a Mac appliance or an x86 machine
 	// set up by ops/install-host-x86.sh, which says so with --owned-host
@@ -518,12 +516,15 @@ type Deps struct {
 	// names it. Nil leaves the host CPU wait at zero (tests).
 	CgroupCPUPressure func(cgroup string) (uint64, error)
 	// CgroupCPUUsage returns a cgroup's cpu.stat usage_usec, and
-	// SetCgroupCPUMax writes its cap in thousandths of a core. The burst
-	// controller is the only caller; nil in either leaves it doing
-	// nothing, which is the state of a host without the feature
-	// (DECISIONS I-1126).
+	// SetCgroupCPUMax writes its cap in thousandths of a core, 0 for no
+	// cap. The burst controller is the only caller; nil in either leaves
+	// it doing nothing, which is the state of a host without the feature
+	// (DECISIONS I-1126). CgroupCPUMax reads the cap back, 0 for none, so
+	// a cap a daemon reload restored is noticed (I-1798); nil trusts the
+	// controller's memory.
 	CgroupCPUUsage  func(cgroup string) (uint64, error)
 	SetCgroupCPUMax func(cgroup string, millicores uint64) error
+	CgroupCPUMax    func(cgroup string) (uint64, error)
 	// StoreStat returns the host store filesystem's size and used bytes.
 	StoreStat func() (total, used uint64, err error)
 	// ConsoleStart begins console capture for a guest dir; the returned

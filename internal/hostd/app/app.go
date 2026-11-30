@@ -96,10 +96,11 @@ type Options struct {
 	// is what puts `pause` in Hello.features, so an api asks this host
 	// for no pause and no wake without it.
 	PauseIdle bool
-	// Burst boots guests at their class ceiling and runs the cpu.max
+	// Burst boots guests at their class ceiling and runs the burst
 	// controller, and is what puts `burst` in Hello.features (DECISIONS
-	// I-1126). BurstGate is the share of physical cores that may be busy
-	// before burst stops; 0 takes guest.BurstGateDefault.
+	// I-1126, I-1798). BurstGate is accepted and unused since I-1798,
+	// which shares the CPU by the guests' cgroup weights instead of a
+	// gate; hostd logs it once when set.
 	Burst     bool
 	BurstGate float64
 	// ReadyTimeout is how long a starting guest has to say Ready over
@@ -486,7 +487,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		State: st, LVM: l, Mount: &mount.Real{R: r}, View: view, Net: hnet.NewReal(r), Systemd: sdr, CH: &ch.HTTP{}, Guestd: dialer, Nix: nix,
 		Roots: gcRoots, Images: images, Blob: blob, Stream: &snapshot.Pipeline{R: r, Sandbox: true, ReplayJournal: true}, Emit: d.strm, Metrics: m, Log: log,
 		MemInfo: hostinfo.MemInfo, Load1: hostinfo.Load1, CgroupCPUPressure: hostinfo.CgroupCPUPressure, StoreStat: hostinfo.StoreStat, ConsoleStart: consoles.start,
-		CgroupCPUUsage: hostinfo.CgroupCPUUsage, SetCgroupCPUMax: hostinfo.SetCgroupCPUMax,
+		CgroupCPUUsage: hostinfo.CgroupCPUUsage, SetCgroupCPUMax: hostinfo.SetCgroupCPUMax, CgroupCPUMax: hostinfo.CgroupCPUMax,
 		SystemStopping: systemStopping(r),
 		BootID:         hostinfo.BootID, BootTime: hostinfo.BootTime,
 		Park:                fdeps,
@@ -550,6 +551,9 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		// Only on a host with the feature: without it nothing writes a
 		// cpu.max and every guest stays on the base quota its unit
 		// started with (DECISIONS I-1126).
+		if o.BurstGate != 0 {
+			log.Info("burst gate is no longer used; guests share the CPU by weight", "event", "burst", "burst_gate", o.BurstGate)
+		}
 		run("burst", func() { mgr.BurstLoop(ctx) })
 	}
 	if images != nil {

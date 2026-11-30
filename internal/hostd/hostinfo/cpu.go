@@ -2,15 +2,18 @@ package hostinfo
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
 
-// The burst controller's three cgroup operations (DECISIONS I-1126): the
-// host's own CPU time, one guest unit's CPU time, and the cap it may use.
+// The burst controller's cgroup operations (DECISIONS I-1126, I-1798):
+// the host's own CPU time, one guest unit's CPU time, and the cap it may
+// use, written and read back.
 // They are here rather than in internal/hostd/guest because every other
 // read of /sys and /proc hostd does is here, and because a controller that
 // takes them as function fields can be tested against a directory tree
@@ -60,18 +63,22 @@ func cpuStatUsage(data []byte) (uint64, error) {
 
 // SetCgroupCPUMax writes a cgroup's cpu.max: the CPU time, in
 // microseconds, its tasks may use in each CPUPeriodUSec. millicores is
-// thousandths of one core, so 2000 is two cores.
+// thousandths of one core, so 2000 is two cores; 0 writes "max", no cap
+// at all, which is how a guest allowed to burst runs (DECISIONS I-1798).
+//
+// A cap also gets cpu.max.burst equal to its quota, so a guest that used
+// less than its share in one period may spend the rest in the next
+// instead of freezing for the remainder of a 100 ms period the moment its
+// vCPUs run together. The long-run average stays at the quota; the
+// kernel enforces that. cpu.max.burst is cleared before the cap is
+// lowered, because the kernel refuses a quota smaller than the burst
+// already set, and a kernel without the file (before 5.14) still gets
+// the cap.
 //
 // The cap is written straight to the cgroup rather than set as a runtime
-// CPUQuota over systemd's D-Bus, and the reason is which way each fails.
-// A direct write is undone by a daemon reload, which re-asserts the unit's
-// own CPUQuota and puts the guest back at the base its class sold: the
-// failure is a guest that loses its burst. A runtime property that systemd
-// keeps fails the other way -- a hostd that dies with a cap raised leaves
-// the host oversubscribed until something notices -- and the thing this
-// design must never do is leave the host above the gate. hostd writes
-// every running guest's base at its start, before the first tick, so a
-// crash costs at most that gap (DECISIONS I-1126).
+// CPUQuota over systemd's D-Bus. A daemon reload re-asserts the unit's own
+// CPUQuota, the base, and hostd's controller reads cpu.max back every
+// tick and puts the guest where it belongs (DECISIONS I-1798).
 func SetCgroupCPUMax(cgroup string, millicores uint64) error {
 	return setCgroupCPUMaxIn(cgroupRoot, cgroup, millicores)
 }
@@ -81,9 +88,68 @@ func setCgroupCPUMaxIn(root, cgroup string, millicores uint64) error {
 	if err != nil {
 		return err
 	}
+	if millicores == 0 {
+		return os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(fmt.Sprintf("max %d", CPUPeriodUSec)), 0o644)
+	}
 	quota := millicores * CPUPeriodUSec / 1000
-	v := fmt.Sprintf("%d %d", quota, CPUPeriodUSec)
-	return os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(v), 0o644)
+	burst := filepath.Join(dir, "cpu.max.burst")
+	_, serr := os.Stat(burst)
+	hasBurst := serr == nil
+	if serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+		return serr
+	}
+	if hasBurst {
+		if err := os.WriteFile(burst, []byte("0"), 0o644); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(fmt.Sprintf("%d %d", quota, CPUPeriodUSec)), 0o644); err != nil {
+		return err
+	}
+	if hasBurst {
+		return os.WriteFile(burst, []byte(strconv.FormatUint(quota, 10)), 0o644)
+	}
+	return nil
+}
+
+// CgroupCPUMax reads a cgroup's cpu.max back as thousandths of a core,
+// 0 for "max". The controller compares it with what the guest should
+// have, so a cap a daemon reload put back is noticed at the next tick
+// rather than trusted from hostd's own memory.
+func CgroupCPUMax(cgroup string) (uint64, error) {
+	return cgroupCPUMaxFrom(cgroupRoot, cgroup)
+}
+
+func cgroupCPUMaxFrom(root, cgroup string) (uint64, error) {
+	dir, err := cgroupDir(root, cgroup)
+	if err != nil {
+		return 0, err
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "cpu.max"))
+	if err != nil {
+		return 0, err
+	}
+	return parseCPUMax(b)
+}
+
+// parseCPUMax turns "200000 100000" into 2000 and "max 100000" into 0.
+func parseCPUMax(b []byte) (uint64, error) {
+	f := bytes.Fields(b)
+	if len(f) != 2 {
+		return 0, fmt.Errorf("hostinfo: cpu.max %q is not two fields", strings.TrimSpace(string(b)))
+	}
+	if string(f[0]) == "max" {
+		return 0, nil
+	}
+	quota, err := strconv.ParseUint(string(f[0]), 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	period, err := strconv.ParseUint(string(f[1]), 10, 64)
+	if err != nil || period == 0 {
+		return 0, fmt.Errorf("hostinfo: cpu.max period %q", f[1])
+	}
+	return quota * 1000 / period, nil
 }
 
 // cgroupDir joins a cgroup path under the hierarchy root, refusing
