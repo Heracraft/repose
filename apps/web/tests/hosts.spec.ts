@@ -330,6 +330,43 @@ test('a host that has registered shows its size, its machines and when it last a
 	await page.getByTestId('confirm-remove-host').getByRole('button', { name: 'Keep it' }).click();
 });
 
+// DECISIONS I-1740: when a host this page saw installing comes online,
+// the page says once where new projects go, as `repose host add` ends,
+// in the Add a host dialog and under the host's row.
+test('a host that comes online says new projects run on it', async ({ page }) => {
+	await clearHosts(page);
+	await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
+	const dialog = page.getByTestId('host-dialog');
+	await dialog.getByLabel('Name').fill('mac-mini');
+	await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+	await expect(dialog.getByTestId('host-install')).toBeVisible();
+	await expect(dialog.getByTestId('host-dialog-online')).toHaveCount(0);
+
+	await ownedHost({ state_host: 'mac-mini', state: 'ready' });
+	await expect(dialog.getByTestId('host-dialog-online')).toHaveText(
+		'New projects run on mac-mini.',
+		{ timeout: 15_000 }
+	);
+	await shots(page, 'hosts-dialog-online');
+	await dialog.getByRole('button', { name: 'Done' }).click();
+	await expect(page.getByTestId('host-online')).toHaveText('New projects run on mac-mini.');
+	await shots(page, 'hosts-online');
+
+	// A second host: a new project goes to the one with the most room
+	// (I-1584), and the line says so rather than naming the new one.
+	await ownedHost({ name: 'box-b' });
+	await ownedHost({ state_host: 'box-b', state: 'registering' });
+	await page.reload();
+	const rowB = page.getByTestId('own-hosts').locator('tr', { hasText: 'box-b' });
+	// The page sees it installing first, then it joins.
+	await expect(rowB.first()).toContainText('waiting');
+	await ownedHost({ state_host: 'box-b', state: 'ready' });
+	await expect(rowB.first()).toContainText('online', { timeout: 15_000 });
+	await expect(page.getByTestId('host-online')).toHaveText(
+		'New projects run on whichever of your hosts has the most room.'
+	);
+});
+
 // An install that never finished is not "waiting" for ever (ENG-60):
 // once its join token runs out the row says expired, and one line says
 // how to start over, as `repose host ls` does.

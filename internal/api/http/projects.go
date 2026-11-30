@@ -162,7 +162,15 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			 where o.project_id = $1 and o.kind = $4 and o.state in ('pending', 'running') and h.owner_account_id = $2
 			   and o.params ? $3 order by o.created_at limit 1`, p.ID, u.ID, ops.ParamWaitHost, ops.KindCreate).Scan(&name, &provider)
 		if err == nil {
-			out["waiting_for_host"] = map[string]any{"name": name, "provider": provider}
+			// Whether the wait may offer repose's servers instead
+			// (I-1740): the plan runs machines there.
+			hosted := true
+			if s.d.Gate != nil {
+				if hosted, err = s.d.Gate.FleetAllowed(ctx, s.d.Pool, u.ID); err != nil {
+					return nil, err
+				}
+			}
+			out["waiting_for_host"] = map[string]any{"name": name, "provider": provider, "hosted_allowed": hosted}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}

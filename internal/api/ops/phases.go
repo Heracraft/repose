@@ -1968,7 +1968,10 @@ func (e *Engine) ownHostRefusalDetail(ctx context.Context, p *store.Project, pin
 	if err != nil {
 		e.log.Warn("own host room lookup", "event", "schedule_fail", "project_id", p.ID.String(), "err", err.Error())
 	}
-	detail["host"], detail["host_state"] = live[0].Name, live[0].State
+	// host_count says whether host and host_state are the whole story:
+	// with one host, its state picks the one action a client names
+	// (I-1742); with several, the sentence names each.
+	detail["host"], detail["host_state"], detail["host_count"] = live[0].Name, live[0].State, len(live)
 	if len(live) == 1 {
 		h := live[0]
 		return ownLabel(h.Name, h.Arch) + " " + e.ownHostWhy(h, p.Class, false, rooms), detail

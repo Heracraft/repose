@@ -649,8 +649,8 @@ func TestCreateRefusedBeforeTheRowIsWritten(t *testing.T) {
 	for attempt := 1; attempt <= 2; attempt++ {
 		r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "todo-app", "class": "small"})
 		d := detailOf(t, r)
-		if r.status != 503 || d["reason"] != "no_own_host" || d["host"] != "mac-mini" || d["host_state"] != "registering" || d["hosted_allowed"] != true {
-			t.Fatalf("attempt %d while the host waits: %d %s, want 503 capacity no_own_host for mac-mini", attempt, r.status, r.raw)
+		if r.status != 503 || d["reason"] != "no_own_host" || d["host"] != "mac-mini" || d["host_state"] != "registering" || d["host_count"] != float64(1) || d["hosted_allowed"] != true {
+			t.Fatalf("attempt %d while the host waits: %d %s, want 503 capacity no_own_host for mac-mini, its one host (I-1742)", attempt, r.status, r.raw)
 		}
 		if msg, _ := r.body["error"].(map[string]any)["message"].(string); msg != "your host mac-mini never finished installing. Remove it and add it again: repose host rm mac-mini, then repose host add" {
 			t.Fatalf("attempt %d: message %q does not name the host and its state", attempt, msg)
@@ -1030,8 +1030,10 @@ func TestCreateWaitsForAnInstallingHost(t *testing.T) {
 	if r.status != 201 || r.body["state"] != "creating" || r.body["host_id"] != nil {
 		t.Fatalf("create while mac-mini installs: %d %s, want 201 creating with no host", r.status, r.raw)
 	}
-	if w, _ := r.body["waiting_for_host"].(map[string]any); w["name"] != "mac-mini" || w["provider"] != "mac" {
-		t.Fatalf("waiting_for_host %v, want mac-mini, mac", r.body["waiting_for_host"])
+	if w, _ := r.body["waiting_for_host"].(map[string]any); w["name"] != "mac-mini" || w["provider"] != "mac" || w["hosted_allowed"] != true {
+		// hosted_allowed: the plan runs machines on repose's servers, so
+		// the wait may offer them (I-1742).
+		t.Fatalf("waiting_for_host %v, want mac-mini, mac, hosted_allowed", r.body["waiting_for_host"])
 	}
 	pid := r.body["id"].(string)
 	opID := uuid.MustParse(r.body["op_id"].(string))

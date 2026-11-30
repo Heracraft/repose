@@ -332,7 +332,7 @@ func TestFakeCreateWaitsForAnInstallingHost(t *testing.T) {
 		want(t, r, 201)
 		var p created
 		r.json(t, &p)
-		if p.State != "creating" || p.HostID != "" || p.WaitingForHost == nil || *p.WaitingForHost != (WaitingForHost{Name: "mac-mini", Provider: "mac"}) {
+		if p.State != "creating" || p.HostID != "" || p.WaitingForHost == nil || *p.WaitingForHost != (WaitingForHost{Name: "mac-mini", Provider: "mac", HostedAllowed: true}) {
 			t.Fatalf("create while mac-mini installs: %+v", p.Project)
 		}
 		var o Op
@@ -520,5 +520,46 @@ func TestFakeHostedPlanRunsOwnHostPastItsMemory(t *testing.T) {
 	wantErr(t, r, 402, "payment_required")
 	if detailOf(t, r)["reason"] != "plan_limit" {
 		t.Fatalf("detail %v, want plan_limit", detailOf(t, r))
+	}
+}
+
+// TestFakeOwnPlanAllowsNoHostedOffer: on the Own hardware plan the fake
+// answers hosted_allowed false, as billing.Gate.FleetAllowed does from
+// the plan's memory (I-1742), whether the plan came from SetPlan("own")
+// or a host limit; a hosted plan, billing off and an exempt account
+// answer true. A fake that said true here offered a button the api
+// refuses.
+func TestFakeOwnPlanAllowsNoHostedOffer(t *testing.T) {
+	for _, c := range []struct {
+		mode, plan string
+		allowed    bool
+	}{
+		{BillingActive, "own", false},
+		{BillingTrial, "own", false},
+		{BillingActive, "solo", true},
+		{BillingOff, "", true},
+		{BillingExempt, "own", true},
+	} {
+		t.Run(c.mode+"/"+c.plan, func(t *testing.T) {
+			f := New(Options{})
+			defer f.Close()
+			f.SetBilling(c.mode)
+			if c.plan != "" {
+				f.SetPlan(c.plan)
+			}
+			f.AddOwnedHost("mac-mini")
+			f.SetOwnedHostState("mac-mini", "unreachable")
+			r := call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "one", "class": "small"})
+			wantErr(t, r, 503, "capacity")
+			if d := detailOf(t, r); d["hosted_allowed"] != c.allowed || d["host_count"] != float64(1) {
+				t.Fatalf("detail %v, want hosted_allowed %v and host_count 1", d, c.allowed)
+			}
+			r = call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "two", "class": "small", "placement": "hosted"})
+			if c.allowed {
+				want(t, r, 201)
+			} else {
+				wantErr(t, r, 402, "payment_required")
+			}
+		})
 	}
 }
