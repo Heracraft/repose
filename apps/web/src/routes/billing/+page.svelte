@@ -577,8 +577,8 @@
 		{:else}
 			<div class="hk-banner trial" role="status" data-testid="own-trial">
 				<p>
-					Your Own hardware trial ended on {@render day(t.ends_at)}. Your machines are stopped
-					and kept; choose Own hardware to start them again.
+					Your Own hardware trial ended on {@render day(t.ends_at)}. Your machines are stopped and
+					kept; choose Own hardware to start them again.
 				</p>
 			</div>
 		{/if}

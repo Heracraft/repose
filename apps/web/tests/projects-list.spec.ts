@@ -692,7 +692,9 @@ test('the empty list names the cloud trial and Own hardware', async ({ page }) =
 
 // With the Own hardware trial to start (I-1814), /me allows hosts with no
 // plan and the same row offers the host 14 days free beside the cloud trial.
-test('the empty list offers the Own hardware trial when the account may start it', async ({ page }) => {
+test('the empty list offers the Own hardware trial when the account may start it', async ({
+	page
+}) => {
 	await setBilling({ mode: 'none', own_for_sale: true, own_trial_ends_at: '' });
 	await page.route(/\/v1\/projects$/, (route) =>
 		route.request().method() === 'GET' ? route.fulfill({ json: [] }) : route.fallback()
