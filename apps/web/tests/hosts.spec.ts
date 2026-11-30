@@ -493,7 +493,7 @@ test('the Own hardware trial starts with the first host, Billing says when it en
 		const dialog = page.getByTestId('host-dialog');
 		await dialog.getByLabel('Name', { exact: true }).fill('box');
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-		await expect(dialog.getByRole('heading', { name: 'box' })).toBeVisible();
+		await expect(dialog.getByRole('heading', { name: 'box', exact: true })).toBeVisible();
 		await dialog.getByRole('button', { name: 'Done' }).click();
 
 		await page.goto('/billing');
