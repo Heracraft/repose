@@ -257,10 +257,17 @@ func TestOwnHardwareUsageAndLimits(t *testing.T) {
 	if n, ml := hosts(ex), billing.LimitsFor(user(t, pool, ex), nil).Hosts; n != billing.ExemptHosts || ml != billing.ExemptHosts {
 		t.Fatalf("an exempt account: the route allows %d, /me says %d", n, ml)
 	}
-	// An account with no plan is on Free: one host of its own (I-1814).
+	// An account with no plan may start the Own hardware trial, which is
+	// Own hardware's any number (I-1814); once it has ended, none.
 	none := seedAccount(t, pool, "", "none", "", "")
-	if n, ml := hosts(none), billing.LimitsFor(user(t, pool, none), nil).Hosts; n != billing.FreeOwnHosts || ml != n {
-		t.Fatalf("an account with no plan: the route allows %d, /me says %d, want 1", n, ml)
+	if n, ml := hosts(none), billing.LimitsFor(user(t, pool, none), nil).Hosts; n != billing.UnlimitedHosts || ml != n {
+		t.Fatalf("an account with no plan and its trial to come: the route allows %d, /me says %d", n, ml)
+	}
+	if _, err := pool.Exec(ctx, "update users set own_trial_ends_at = now() - interval '1 hour' where id = $1", none.UserID); err != nil {
+		t.Fatal(err)
+	}
+	if n, ml := hosts(none), billing.LimitsFor(user(t, pool, none), nil).Hosts; n != 0 || ml != 0 {
+		t.Fatalf("an account with no plan whose trial ended: the route allows %d, /me says %d", n, ml)
 	}
 }
 
@@ -322,8 +329,8 @@ func TestOwnPlanIsSoldOnlyWhereItsProductIs(t *testing.T) {
 	if body["discount_id"] != nil {
 		t.Fatalf("the own-hardware checkout carries a discount: %v", body["discount_id"])
 	}
-	// No trial either (I-1814), whatever the product in Polar's
-	// catalogue still carries: the checkout turns it off.
+	// No Polar trial either (I-1814): the trial is repose's, before the
+	// checkout, whatever the product in Polar's catalogue carries.
 	if body["allow_trial"] != false {
 		t.Fatalf("the own-hardware checkout allows the product's trial: %v", body["allow_trial"])
 	}

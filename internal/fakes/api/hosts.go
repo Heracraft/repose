@@ -394,8 +394,8 @@ func (f *Fake) hostsAllowed() int {
 	}
 	// The api's answer, in the fake's terms (billing.Gate.HostsAllowed):
 	// a billing-exempt account and an api with billing off get any
-	// number, an account with no live subscription gets Free's one
-	// (I-1814), and
+	// number, an account with no live subscription Own hardware's any
+	// number while its trial may start or runs (I-1814), and
 	// otherwise the plan's own figure decides -- any number on Own
 	// hardware (I-1594), none on the plans that sell memory on repose's
 	// fleet.
@@ -412,9 +412,10 @@ func (f *Fake) hostsAllowed() int {
 	}
 	plan := f.currentPlan()
 	if plan == nil {
-		// No live plan: the Free plan's one host (I-1814).
-		if f.bill.mode == BillingNone {
-			return freeOwnHosts
+		// No live plan: Own hardware's any number while the trial may
+		// start or runs (I-1814), none once it has ended.
+		if f.bill.mode == BillingNone && !f.ownTrialEnded() {
+			return OwnPlan.Hosts
 		}
 		return 0
 	}
@@ -532,9 +533,6 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 			revive = h
 		}
 	}
-	if have >= allowed && f.bill.mode == BillingNone && f.hostLimit == nil {
-		return f.freeHostLimit(u)
-	}
 	if have >= allowed {
 		word := "hosts"
 		if allowed == 1 {
@@ -594,6 +592,12 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 		*revive = *h
 	} else {
 		f.ownedHosts = append(f.ownedHosts, h)
+	}
+	// The first host of an account with no plan starts its Own hardware
+	// trial, once (the api's Gate.StartOwnTrial, I-1814).
+	if f.bill.mode == BillingNone && f.bill.ownTrialEnds == nil && f.hostLimit == nil {
+		ends := f.now().Add(ownTrialDays * 24 * time.Hour).UTC()
+		f.bill.ownTrialEnds = &ends
 	}
 	writeJSON(w, 201, h.OwnedHost)
 	return nil
@@ -873,9 +877,9 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 // hostedAllowed is the api's FleetAllowed (billing SellsFleetMemory):
 // false on the Own hardware plan, which sells no memory on repose's
 // servers (I-1364), whether a test chose it with SetPlan("own") or
-// with a host limit above zero, and with no plan (Free, I-1814); true on
-// the hosted plans and with billing off, as the api answers an exempt
-// account.
+// with a host limit above zero, and in the Own hardware trial (I-1814);
+// true on the hosted plans, with no plan otherwise and with billing off,
+// as the api answers an exempt account.
 func (f *Fake) hostedAllowed() bool {
 	if f.hostLimit != nil && *f.hostLimit > 0 {
 		return false
@@ -885,9 +889,9 @@ func (f *Fake) hostedAllowed() bool {
 		// Billing off, an exempt account: the api allows.
 		return true
 	case BillingNone:
-		// No live plan is the Free plan (I-1814): its machines run on
-		// its own host only.
-		return false
+		// No live plan: in the Own hardware trial its machines run on its
+		// own hosts only (I-1814); otherwise the gate refuses first.
+		return !f.ownTrialRunning()
 	}
 	if p := planByID(f.bill.plan); p != nil && !hostedPlan(p) {
 		return false

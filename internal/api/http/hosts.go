@@ -304,23 +304,6 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if have >= allowed {
-			// On the Free plan the way past the limit is a plan, so the
-			// refusal is payment_required and names the hosts the account
-			// has (I-1814). A plan's own finite figure keeps 409.
-			if free, err := s.onFree(r, tx, u); err != nil {
-				return err
-			} else if free {
-				hosts, err := billing.LiveOwnHosts(r.Context(), tx, u.ID)
-				if err != nil {
-					return err
-				}
-				names := make([]string, 0, len(hosts))
-				for _, h := range hosts {
-					names = append(names, h.Name)
-				}
-				return withDetail(errf("payment_required", "%s", billing.FreeHostLimitMessage(names, s.billingURL())),
-					map[string]any{"reason": billing.ReasonHostLimit, "limit": allowed, "hosts": names})
-			}
 			return withDetail(errf("conflict", "your plan includes %s; remove one before you add another", plural(allowed, "host")),
 				map[string]any{"reason": "host_limit", "limit": allowed})
 		}
@@ -361,8 +344,12 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 		// A machine of the user's has no route to the api's VNet address,
 		// so it gets its place on the hub now and reaches the api over
 		// WireGuard from its first boot (DECISIONS I-1380).
-		hub, err = hostmgr.PrepareHub(r.Context(), tx, hostID)
-		return err
+		if hub, err = hostmgr.PrepareHub(r.Context(), tx, hostID); err != nil {
+			return err
+		}
+		// The first host of an account with no plan starts its Own
+		// hardware trial, in the transaction that adds it (I-1814).
+		return s.startOwnTrial(r, tx, u)
 	})
 	if errors.Is(err, hostmgr.ErrNoSlot) {
 		// Every host address in the deployment is held. It is no fault
@@ -520,12 +507,13 @@ func (s *Server) hostsAllowed(r *http.Request, u *store.User) (int, error) {
 	return s.d.Gate.HostsAllowed(r.Context(), s.d.Pool, u)
 }
 
-// onFree is Gate.OnFree: the account is on the Free plan (I-1814).
-func (s *Server) onFree(r *http.Request, q store.Querier, u *store.User) (bool, error) {
+// startOwnTrial is Gate.StartOwnTrial: an account with no plan adding a
+// host starts its Own hardware trial, once (I-1814).
+func (s *Server) startOwnTrial(r *http.Request, q store.Querier, u *store.User) error {
 	if s.d.Gate == nil {
-		return false, nil
+		return nil
 	}
-	return s.d.Gate.OnFree(r.Context(), q, u)
+	return s.d.Gate.StartOwnTrial(r.Context(), q, u)
 }
 
 // waitingRefusal is the waiting_limit sentence, from the hosts waiting

@@ -193,20 +193,26 @@ func TestFakeProjectPlacement(t *testing.T) {
 // reviewer reports "nothing stopped me" against a contract that does
 // stop them (ENG-36).
 func TestFakeHostFollowsTheBillingMode(t *testing.T) {
+	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	for _, c := range []struct {
 		name  string
 		mode  string
 		plan  string
+		trial string // own_trial_ends_at
 		sells bool
+		hosts int // hosts added before /me is read
 	}{
-		{"billing off is the exempt account", BillingOff, "", true},
-		{"a billing-exempt account", BillingExempt, "", true},
-		// No plan is Free (I-1814): one host, then host_limit.
-		{"no plan at all", BillingNone, "", false},
-		{"a hosted plan includes hosts (I-1704)", BillingActive, "solo", true},
-		{"Pro includes hosts too", BillingActive, "pro", true},
-		{"the Own hardware plan", BillingActive, "own", true},
-		{"on trial on Own hardware", BillingTrial, "own", true},
+		{"billing off is the exempt account", BillingOff, "", "", true, 3},
+		{"a billing-exempt account", BillingExempt, "", "", true, 3},
+		// No plan: the first host starts the Own hardware trial, which
+		// is Own hardware's any number (I-1814); the cap on hosts that
+		// have not joined is one for an account that pays nothing.
+		{"no plan, the trial to come", BillingNone, "", "", true, 1},
+		{"no plan, the trial ended", BillingNone, "", past, false, 0},
+		{"a hosted plan includes hosts (I-1704)", BillingActive, "solo", "", true, 3},
+		{"Pro includes hosts too", BillingActive, "pro", "", true, 3},
+		{"the Own hardware plan", BillingActive, "own", "", true, 3},
+		{"on trial on Own hardware", BillingTrial, "own", "", true, 3},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := New(Options{})
@@ -216,20 +222,21 @@ func TestFakeHostFollowsTheBillingMode(t *testing.T) {
 				on := true
 				state.Plan, state.OwnForSale = &c.plan, &on
 			}
+			if c.trial != "" {
+				state.OwnTrialEndsAt = &c.trial
+			}
 			if err := f.SetBillingState(state); err != nil {
 				t.Fatal(err)
 			}
 			if !c.sells {
-				want(t, call(t, f, "POST", "/v1/hosts", tok, nil), 201)
 				r := call(t, f, "POST", "/v1/hosts", tok, nil)
 				wantErr(t, r, 402, "payment_required")
-				if detailOf(t, r)["reason"] != "host_limit" {
+				if detailOf(t, r)["reason"] != "own_hardware_plan_required" {
 					t.Fatalf("mode %s plan %q: detail %v", c.mode, c.plan, detailOf(t, r))
 				}
 				return
 			}
-			// A second and a third host go in: no plan sold limits them.
-			for i := 1; i <= 3; i++ {
+			for i := 1; i <= c.hosts; i++ {
 				if r := call(t, f, "POST", "/v1/hosts", tok, nil); r.status != 201 {
 					t.Fatalf("mode %s plan %q: host %d: %d %s, want a host", c.mode, c.plan, i, r.status, r.body)
 				}

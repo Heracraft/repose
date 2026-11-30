@@ -69,9 +69,8 @@ stop at any step that fails, telling me what it printed:
 2. Run `repose login --status`. If I am not logged in, run
    `repose login` in the background, show me the address and the
    code it prints, and wait for me to say I have signed in. Then run
-   `repose login --status` again. If it says Free and I want my
-   machines on repose's servers, give me https://repose.run/billing
-   and wait for me.
+   `repose login --status` again. If it says I have no plan, give me
+   https://repose.run/billing and wait for me.
 3. Only if I asked for repose to run my machines on this computer (a
    Mac with an M3 chip or newer, or a Linux x86_64 box with 16 GB of
    memory): run `repose host add` here and do what it prints. If

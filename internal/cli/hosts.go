@@ -767,10 +767,6 @@ func hostErr(err error, name string) error {
 		return exitf(ExitGeneric, "You have no host named %s.", name)
 	case reason == "name_taken" && name != "":
 		return exitf(ExitGeneric, "You already have a host named %s.", name)
-	case reason == "host_limit" && apiErr.Code == "payment_required" && strings.TrimSpace(apiErr.Message) != "":
-		// The Free plan's one host (I-1814): a plan is the way past it,
-		// so it is exit 7, in the api's two sentences on two lines.
-		return exitf(ExitPaymentRequired, "%s", twoLines(apiErr.Message))
 	case reason == "host_limit":
 		return exitf(ExitGeneric, "Your plan takes %s. `repose host ls` lists what you have.", hostCount(detailInt(apiErr.Detail["limit"])))
 	case reason == "waiting_limit":

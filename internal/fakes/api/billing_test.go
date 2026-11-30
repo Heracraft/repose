@@ -83,7 +83,7 @@ func TestBillingNoSubscription(t *testing.T) {
 	}
 	// The GET /me projection.
 	r = call(t, f, "GET", "/v1/me", tok, nil)
-	if !strings.Contains(string(r.body), `"status":"none"`) || !strings.Contains(string(r.body), `"limits":{"projects":0,"xl":0,"memory_gb":0,"disk_gb":0,"egress_gb":0,"hosts":1}`) {
+	if !strings.Contains(string(r.body), `"status":"none"`) || !strings.Contains(string(r.body), `"limits":{"projects":0,"xl":0,"memory_gb":0,"disk_gb":0,"egress_gb":0,"hosts":2147483647}`) {
 		t.Fatalf("me: %s", r.body)
 	}
 }

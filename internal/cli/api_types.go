@@ -27,6 +27,13 @@ type Me struct {
 		CancelAt         *time.Time `json:"cancel_at"`
 		TrialCreditCents int64      `json:"trial_credit_cents"`
 		HasCard          bool       `json:"has_card"`
+		// OwnTrial is the Own hardware trial (I-1814): its length, and
+		// when it ends, nil until the account's first host starts it.
+		// An api from before I-1814 sends none.
+		OwnTrial *struct {
+			Days   int        `json:"days"`
+			EndsAt *time.Time `json:"ends_at"`
+		} `json:"own_trial"`
 	} `json:"billing"`
 	Limits struct {
 		Projects int `json:"projects"`
@@ -35,8 +42,8 @@ type Me struct {
 		DiskGB   int `json:"disk_gb"`
 		EgressGB int `json:"egress_gb"`
 		// Hosts is how many hosts of their own the account may add
-		// (I-1364): more than 0 on an account with no plan is the Free
-		// plan (I-1750).
+		// (I-1364): more than 0 on an account with no plan is one whose
+		// Own hardware trial may start or runs (I-1814).
 		Hosts int `json:"hosts"`
 	} `json:"limits"`
 	Notify struct {

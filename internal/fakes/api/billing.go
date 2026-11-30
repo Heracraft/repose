@@ -77,13 +77,13 @@ var Plans = []PlanDef{
 // month for any number of hosts the user owns (I-1594). It sells no
 // memory, disk or egress of ours, so those are 0 and no gate of theirs
 // refuses anything; the hosts' own memory and disk are the limits.
-// No trial since I-1814: the first host is Free (freeOwnHosts).
+// No Polar trial since I-1814: its trial is repose's (ownTrialDays).
 var OwnPlan = PlanDef{ID: "own", Name: "Own hardware", PriceCents: 1000, Currency: "USD", TrialDays: 0, Hosts: unlimitedHosts, ProjectLimit: ProjectCap}
 
-// freeOwnHosts is billing.FreeOwnHosts: the Free plan's hosts of the
-// user's own, for an account with no plan (DECISIONS I-1814).
-// TestFreeOwnHostsIsTheApis holds the two equal.
-const freeOwnHosts = 1
+// ownTrialDays is billing.OwnTrialDays: the Own hardware trial, 14 days
+// with no card, kept in repose, started by an account's first host with
+// no plan (DECISIONS I-1814). TestOwnTrialIsTheApis holds the two equal.
+const ownTrialDays = 14
 
 // unlimitedHosts is billing.UnlimitedHosts: the hosts figure of a plan
 // that sells any number (I-1594), a finite number so every comparison
@@ -230,9 +230,13 @@ type BillingState struct {
 	// price's places left (DECISIONS I-672); negative answers null, no
 	// offer.
 	FoundingLeft *int `json:"founding_left,omitempty"`
+	// OwnTrialEndsAt sets when the account's Own hardware trial ends
+	// (I-1814); RFC 3339, or "" for a trial not started.
+	OwnTrialEndsAt *string `json:"own_trial_ends_at,omitempty"`
 }
 
 type billingState struct {
+	ownTrialEnds  *time.Time // the Own hardware trial's end, nil until a host starts it (I-1814)
 	mode          string
 	plan          string
 	scheduledPlan string
@@ -289,6 +293,10 @@ func (f *Fake) setMode(mode string) {
 		panic("fakes/api: unknown billing mode " + mode) // test fixture; a typo in a test is a bug in the test
 	}
 	f.bill.mode = mode
+	if mode == BillingOff {
+		// The fake's reset: a later test starts from no trial.
+		f.bill.ownTrialEnds = nil
+	}
 	if f.hasSubscription() {
 		if f.bill.plan == "" {
 			f.bill.plan = "solo"
@@ -435,6 +443,17 @@ func (f *Fake) SetBillingState(s BillingState) error {
 	}
 	if s.FoundingLeft != nil {
 		f.bill.foundingLeft = *s.FoundingLeft
+	}
+	if s.OwnTrialEndsAt != nil {
+		if *s.OwnTrialEndsAt == "" {
+			f.bill.ownTrialEnds = nil
+		} else {
+			t, err := time.Parse(time.RFC3339, *s.OwnTrialEndsAt)
+			if err != nil {
+				return fmt.Errorf("own_trial_ends_at: %w", err)
+			}
+			f.bill.ownTrialEnds = &t
+		}
 	}
 	if s.DiskHeldGB != nil {
 		if *s.DiskHeldGB < 0 {
@@ -719,70 +738,46 @@ func (f *Fake) gate(u *userRec, class string, disk *diskAsk, exclude *project) *
 }
 
 // ownGate is the gate for a machine on a host the account owns: p, or a
-// new one placement puts there (nil). With no plan it is the Free plan's
-// (I-1814); otherwise the account's standing alone.
+// new one placement puts there (nil). With no plan it is the Own hardware
+// trial's (I-1814): through while it runs, the api's sentence naming Own
+// hardware's price once it has ended or before it started.
 func (f *Fake) ownGate(u *userRec, p *project) *apiError {
 	if f.bill.mode == BillingNone {
 		if f.hostLimit != nil && *f.hostLimit == 0 {
-			// SetHostLimit(0): an api from before I-1814, with no Free
-			// plan, refused a machine anywhere without a plan.
+			// SetHostLimit(0): an api from before I-1814, with no trial,
+			// refused a machine anywhere without a plan.
 			return f.standingGate(u)
 		}
-		return f.freeGate(u, p)
+		if f.ownTrialRunning() {
+			return nil
+		}
+		return errf("payment_required", "%s", f.ownNeedsPlan()).withDetail(map[string]any{"reason": "subscription_required", "waitlist": nil})
 	}
 	return f.standingGate(u)
 }
 
-// liveOwnHosts is billing.LiveOwnHosts: the account's hosts that are not
-// removed or lost, oldest first.
-func (f *Fake) liveOwnHosts(u *userRec) []*ownedHostRec {
-	var out []*ownedHostRec
-	for _, h := range f.ownedHosts {
-		if h.owner == u.ID && h.State != "retired" && h.State != "lost" {
-			out = append(out, h)
-		}
-	}
-	return out
+// ownTrialRunning is billing.OwnTrial.Running.
+func (f *Fake) ownTrialRunning() bool {
+	return f.bill.ownTrialEnds != nil && f.now().Before(*f.bill.ownTrialEnds)
 }
 
-// freeGate is the api's Gate.freeCheck (I-1814): a machine on the oldest
-// freeOwnHosts hosts runs; while the account holds more, a new machine
-// or one on another host is refused, naming the hosts past the limit.
-func (f *Fake) freeGate(u *userRec, p *project) *apiError {
-	hosts := f.liveOwnHosts(u)
-	if len(hosts) <= freeOwnHosts {
-		return nil
-	}
-	if p != nil {
-		for _, h := range hosts[:freeOwnHosts] {
-			if h.ID == p.HostID {
-				return nil
-			}
-		}
-	}
-	var past []string
-	for _, h := range hosts[freeOwnHosts:] {
-		past = append(past, h.Name)
-	}
-	verb, them := "is", "it"
-	if len(past) > 1 {
-		verb, them = "are", "them"
-	}
-	return errf("payment_required", "Free includes %s of your own, and %s %s past it. Remove %s, or choose a plan at %s/billing",
-		hostsPhrase(freeOwnHosts), joinAnd(past), verb, them, FakeDashboard).
-		withDetail(map[string]any{"reason": "host_limit", "limit": freeOwnHosts, "hosts": past})
+// ownTrialEnded is billing.OwnTrial.Ended.
+func (f *Fake) ownTrialEnded() bool {
+	return f.bill.ownTrialEnds != nil && !f.now().Before(*f.bill.ownTrialEnds)
 }
 
-// freeHostLimit is billing.FreeHostLimitMessage's refusal of a host past
-// Free's at `POST /hosts`.
-func (f *Fake) freeHostLimit(u *userRec) *apiError {
-	var have []string
-	for _, h := range f.liveOwnHosts(u) {
-		have = append(have, h.Name)
+// ownNeedsPlan is billing.OwnNeedsPlanMessage, word for word.
+func (f *Fake) ownNeedsPlan() string {
+	what := "Machines on your own hosts need a plan."
+	if f.ownTrialEnded() {
+		what = "Your Own hardware trial ended on " + f.bill.ownTrialEnds.UTC().Format("2 January") + "."
 	}
-	return errf("payment_required", "Free includes %s of your own, and you have %s. %s adds more for %s a month: %s/billing",
-		hostsPhrase(freeOwnHosts), joinAnd(have), OwnPlan.Name, dollars(OwnPlan.PriceCents), FakeDashboard).
-		withDetail(map[string]any{"reason": "host_limit", "limit": freeOwnHosts, "hosts": have})
+	return fmt.Sprintf("%s %s is %s a month: choose it at %s/billing to start your machines again.", what, OwnPlan.Name, dollars(OwnPlan.PriceCents), FakeDashboard)
+}
+
+// ownTrialJSON is /me's and GET /billing's own_trial.
+func (f *Fake) ownTrialJSON() map[string]any {
+	return map[string]any{"days": ownTrialDays, "ends_at": f.bill.ownTrialEnds}
 }
 
 // standingGate is the part of every gate that a machine on a host the
@@ -792,13 +787,9 @@ func (f *Fake) standingGate(u *userRec) *apiError {
 	case BillingOff, BillingExempt:
 		return nil
 	case BillingNone:
-		// The api's words (billing/gate.go): with no host of the account's
-		// own, both ways in; with one, the servers need a plan (I-1814).
+		// The api's words (billing/gate.go).
 		detail := map[string]any{"reason": "subscription_required", "waitlist": nil}
-		msg := "Machines on repose's servers need a cloud plan. Choose one at https://repose.run/billing."
-		if len(f.liveOwnHosts(u)) == 0 {
-			msg = "Choose a cloud plan at https://repose.run/billing, or add a Linux box or Mac mini of your own for free."
-		}
+		msg := "Choose a plan at https://repose.run/billing first."
 		if w := f.bill.waitlist; w != nil {
 			detail["waitlist"] = map[string]any{"position": w.Position, "joined_at": w.JoinedAt}
 			// The api's gate says the same while the user waits (billing/gate.go).
@@ -913,8 +904,8 @@ type billingResp struct {
 	IntroEligible bool              `json:"intro_eligible"`
 	Seats         Seats             `json:"seats"`
 	Waitlist      *WaitlistPlace    `json:"waitlist"`
-	// FreeHosts is the Free plan's hosts of the user's own (I-1814).
-	FreeHosts int `json:"free_hosts"`
+	// OwnTrial is the Own hardware trial (I-1814).
+	OwnTrial map[string]any `json:"own_trial"`
 }
 
 func (f *Fake) subscriptionOf() *subscriptionView {
@@ -985,7 +976,7 @@ func (f *Fake) billingStatus() string {
 }
 
 func (f *Fake) meBilling() billingView {
-	v := billingView{Status: f.billingStatus(), HasCard: f.hasSubscription()}
+	v := billingView{Status: f.billingStatus(), HasCard: f.hasSubscription(), OwnTrial: f.ownTrialJSON()}
 	if sub := f.subscriptionOf(); sub != nil {
 		plan := sub.Plan
 		v.Plan = &plan
@@ -1010,7 +1001,8 @@ func (f *Fake) meLimits() limitsView {
 	}
 	plan := f.currentPlan()
 	if plan == nil {
-		// No plan: the Free plan's hosts (I-1814), as /me's limits.hosts.
+		// No plan: the Own hardware trial's hosts (I-1814), as /me's
+		// limits.hosts.
 		return limitsView{Hosts: f.hostsAllowed()}
 	}
 	// An xl fits any plan that holds 16 GB of memory for running machines
@@ -1048,7 +1040,7 @@ func (f *Fake) getBilling(w http.ResponseWriter, r *http.Request) *apiError {
 	out.Usage = f.usageOf(u)
 	out.Seats = f.seatsOf()
 	out.Waitlist = f.bill.waitlist
-	out.FreeHosts = freeOwnHosts
+	out.OwnTrial = f.ownTrialJSON()
 	out.IntroEligible = !f.hasSubscription() && !f.bill.introUsed
 	for _, p := range f.plansForSale() {
 		available := f.seatsFor() >= p.Seats

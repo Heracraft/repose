@@ -94,6 +94,8 @@ type billingView struct {
 	CancelAt         *time.Time `json:"cancel_at"`
 	HasCard          bool       `json:"has_card"`
 	TrialCreditCents int64      `json:"trial_credit_cents"`
+	// OwnTrial is the Own hardware trial, {days, ends_at} (I-1814).
+	OwnTrial map[string]any `json:"own_trial"`
 }
 
 type limitsView struct {

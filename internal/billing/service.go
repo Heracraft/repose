@@ -196,10 +196,9 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 		"intro_eligible": intro,
 		"seats":          map[string]any{"total": count.Total, "held": count.Held, "free": count.Free, "waiting": count.Waiting},
 		"waitlist":       place.JSON(),
-		// The Free plan (I-1814): hosts of their own an account with no
-		// plan may have. Not a plan row: it has no product, no checkout
-		// and no seat.
-		"free_hosts": FreeOwnHosts,
+		// The Own hardware trial (I-1814): 14 days, no card, once per
+		// account. Not a plan row: it has no product and no checkout.
+		"own_trial": OwnTrialOf(u).JSON(),
 	}
 	return out, nil
 }

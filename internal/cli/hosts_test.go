@@ -616,39 +616,3 @@ func TestHostLsSaysHowMuchRoomIsLeft(t *testing.T) {
 		t.Fatalf("host ls:\n%s", got)
 	}
 }
-
-// TestFreeSecondHostIsExit7InTwoLines: on the Free plan (no plan,
-// DECISIONS I-1814) the first host goes in and the second is refused
-// with exit 7, the api's two sentences on two lines, naming the host
-// the account has and the plan that adds more.
-func TestFreeSecondHostIsExit7InTwoLines(t *testing.T) {
-	fake := fakeapi.New(fakeapi.Options{})
-	defer fake.Close()
-	e, _ := newRoundtripEnv(t, fake)
-	ctx := context.Background()
-	e.Out, e.ErrOut = &discardWriter{}, &discardWriter{}
-	onLinuxX86 = func() bool { return false }
-	t.Cleanup(func() { onLinuxX86 = func() bool { return runtime.GOOS == "linux" && runtime.GOARCH == "amd64" } })
-
-	fake.SetBilling(fakeapi.BillingNone)
-	if err := HostAddCmd(ctx, e, "box"); err != nil {
-		t.Fatalf("Free's first host: %v", err)
-	}
-	err := HostAddCmd(ctx, e, "mac-mini")
-	want := "Free includes one host of your own, and you have box.\nOwn hardware adds more for $10 a month: https://repose.run/billing"
-	if err == nil || err.Error() != want || exitCodeOf(err) != ExitPaymentRequired {
-		t.Fatalf("Free's second host: %q exit %d, want %q exit 7", err, exitCodeOf(err), want)
-	}
-}
-
-// TestFreeOverLimitStartIsTwoLines: a start refused because the account
-// holds more hosts than Free includes prints the api's two sentences on
-// two lines (I-1814, I-1724).
-func TestFreeOverLimitStartIsTwoLines(t *testing.T) {
-	got := paymentRequiredMessage(&APIError{Status: 402, Code: "payment_required",
-		Message: "Free includes one host of your own, and box-2 is past it. Remove it, or choose a plan at https://repose.run/billing",
-		Detail:  map[string]any{"reason": "host_limit", "limit": float64(1), "hosts": []any{"box-2"}}})
-	if want := "Free includes one host of your own, and box-2 is past it.\nRemove it, or choose a plan at https://repose.run/billing"; got != want {
-		t.Fatalf("%q, want %q", got, want)
-	}
-}

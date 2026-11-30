@@ -18,9 +18,10 @@ import (
 // the one thing repose is for (DESIGN.md §1).
 //
 // Whether the account may add a host without a plan is the api's answer,
-// /me's limits.hosts, and not a figure here: until the Free plan ships
-// (ENG-283) it is 0 and the second choice goes through the Own hardware
-// plan's checkout; once it ships the same code offers the host for free.
+// /me's limits.hosts, and not a figure here: above 0 the Own hardware trial
+// (I-1814) may start or runs and the second choice adds a host with
+// nothing to buy; at 0 (an api from before it, or a trial that ended) it
+// goes through the Own hardware plan's checkout.
 
 // firstRunAsk asks prompt and returns the answer; eof is true when the
 // input ended before any answer. Tests replace it.
@@ -77,16 +78,21 @@ func thisComputerLine() string {
 // firstRun is what an account with no plan and no host knows about its
 // two ways in: the cloud plans' trial, and what a host of its own costs.
 type firstRun struct {
-	// freeHosts is /me's limits.hosts on an account with no plan: more
-	// than 0 is the Free plan (ENG-283).
-	freeHosts int
+	// hostsNow is /me's limits.hosts on an account with no plan: more
+	// than 0 is an account that may add a host without paying now, in
+	// or before its Own hardware trial (I-1814).
+	hostsNow int
+	// trialDays is the Own hardware trial's length while the account may
+	// still start it (/me's billing.own_trial with no ends_at), else 0.
+	trialDays int
 	// cloudOpen is whether a hosted plan has a seat for this user now
 	// (plans[].available); cloudTrialDays is that plan's trial, 0 when
 	// the api did not say.
 	cloudOpen      bool
 	cloudTrialDays int
 	// ownCents and ownTrialDays are the Own hardware plan's price and
-	// trial; ownCents 0 when the deployment does not sell it.
+	// Polar trial (0 since I-1814; an older api's 7); ownCents 0 when the
+	// deployment does not sell it.
 	ownCents     int64
 	ownTrialDays int
 }
@@ -105,8 +111,8 @@ func liveHosts(hosts []Host) int {
 
 // firstRunOf reads the account for the question. ok is false when this is
 // not a first run (a plan, a host already, an exempt account), when the
-// account could not be read, or when there is no second way in (no Free
-// plan, and a deployment that does not sell Own hardware), and the
+// account could not be read, or when there is no second way in (no trial
+// to start, and a deployment that does not sell Own hardware), and the
 // caller goes on as before.
 func firstRunOf(ctx context.Context, e *Env) (firstRun, bool) {
 	me, err := e.Client.GetMe(ctx)
@@ -117,7 +123,10 @@ func firstRunOf(ctx context.Context, e *Env) (firstRun, bool) {
 	if err != nil || liveHosts(hosts) > 0 {
 		return firstRun{}, false
 	}
-	f := firstRun{freeHosts: me.Limits.Hosts}
+	f := firstRun{hostsNow: me.Limits.Hosts}
+	if t := me.Billing.OwnTrial; t != nil && t.EndsAt == nil && me.Limits.Hosts > 0 {
+		f.trialDays = t.Days
+	}
 	if b, err := e.Client.GetBilling(ctx); err == nil {
 		for _, p := range b.Plans {
 			switch {
@@ -128,7 +137,7 @@ func firstRunOf(ctx context.Context, e *Env) (firstRun, bool) {
 			}
 		}
 	}
-	if f.freeHosts == 0 && f.ownCents == 0 {
+	if f.hostsNow == 0 && f.ownCents == 0 {
 		return firstRun{}, false
 	}
 	return f, true
@@ -149,12 +158,13 @@ func (f firstRun) cloudTerms() string {
 // ownTerms is what a host of your own costs, as the second choice says it.
 func (f firstRun) ownTerms() string {
 	switch {
-	case f.freeHosts == 1:
-		return "free for 1 host"
-	case f.freeHosts > 1 && f.freeHosts < unlimitedHosts:
-		return fmt.Sprintf("free for %d hosts", f.freeHosts)
-	case f.freeHosts > 1:
-		return "free"
+	case f.trialDays > 0 && f.ownCents > 0:
+		return fmt.Sprintf("%d days free, then %s/month", f.trialDays, dollars(f.ownCents))
+	case f.trialDays > 0:
+		return fmt.Sprintf("%d days free", f.trialDays)
+	case f.hostsNow > 0:
+		// The trial runs already (its hosts were all removed).
+		return "in your free trial"
 	case f.ownTrialDays > 0:
 		return fmt.Sprintf("%s/month after a %d-day trial", dollars(f.ownCents), f.ownTrialDays)
 	}
@@ -177,12 +187,10 @@ const firstRunPrompt = "Choose 1 or 2: "
 // docs' code column.
 func (f firstRun) refusal(slug string) error {
 	second := "Choose Repose cloud or Own hardware at " + billingURL + "."
-	if f.freeHosts > 0 {
-		cloud := "a cloud trial"
-		if f.cloudTrialDays > 0 {
-			cloud = fmt.Sprintf("a %d-day cloud trial", f.cloudTrialDays)
-		}
-		second = "Start " + cloud + " at " + billingURL + ", or add a Linux box or Mac mini for free: repose host add"
+	if f.hostsNow > 0 {
+		// A host of the account's own needs nothing bought first (the
+		// trial, I-1814). At most 70 columns, as the docs quote it.
+		second = "Try repose cloud at " + billingURL + ", or run repose host add"
 	}
 	return exitf(ExitPaymentRequired, "Could not start %s: no cloud plan and no host of your own.\n%s", slug, second)
 }
@@ -232,7 +240,7 @@ func firstRunPlace(ctx context.Context, e *Env, slug string, pr *progress) (bool
 			// nothing on repose's servers, so the run goes on as the
 			// second choice does (the api refuses the create with "no
 			// host of your own yet" until a host joins).
-			f.freeHosts = 1
+			f.hostsNow = 1
 			return waitForFirstHost(ctx, e, f, true, pr)
 		case "2":
 			return waitForFirstHost(ctx, e, f, false, pr)
@@ -254,8 +262,10 @@ func ownPlanOnly(ctx context.Context, e *Env) bool {
 // waitForFirstHost is the second choice: the step to take on the Linux
 // box or Mac mini, and a wait until a host of the account's appears, so
 // the run goes on there (I-1700 waits from then on for it to finish
-// installing). Without the Free plan the step starts at the Own hardware
-// checkout, which the billing page opens for. The wait reads the plan
+// installing). With the Own hardware trial to start or running there is
+// nothing to buy first; without it (an api from before I-1814, or a trial
+// that ended) the step starts at the Own hardware checkout, which the
+// billing page opens for. The wait reads the plan
 // too: a cloud plan bought on that page instead runs the machine there
 // at once. planned is true when Own hardware is already the account's.
 func waitForFirstHost(ctx context.Context, e *Env, f firstRun, planned bool, pr *progress) (bool, error) {
@@ -263,7 +273,7 @@ func waitForFirstHost(ctx context.Context, e *Env, f firstRun, planned bool, pr 
 	switch {
 	case planned:
 		_, _ = fmt.Fprintln(e.ErrOut, "Own hardware runs machines on a host of your own. On your Linux box or Mac mini, "+step)
-	case f.freeHosts == 0:
+	case f.hostsNow == 0:
 		opts := loginOptsFromEnv(false, false)
 		if browserAvailable(opts.NoBrowser, opts.GuestEnv, opts.Display, opts.GOOS) {
 			_ = openForPlan(billingURL)

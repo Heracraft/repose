@@ -10,19 +10,17 @@ rules are in [`../PRICING.md`](../PRICING.md); the implementation is
 ## Choosing a plan
 
 ```
-$ repose run --host repose
-Machines on repose's servers need a cloud plan. Choose one at https://repose.run/billing.
+$ repose run
+Choose a plan at https://repose.run/billing first.
 ```
 
 The CLI prints the api's sentence for every `payment_required` and exits
 7 (`internal/cli/payment.go`). A new account has no plan
-(`billing.status = none`) and is on Free (DECISIONS I-1814): one host of
-its own, on which everything runs. A machine on repose's servers, by
-`repose run`, `repose start`, creating or restoring, answers
-`payment_required` with `detail.reason = subscription_required` until a
-plan is chosen; with no host of its own the sentence is `Choose a cloud
-plan at https://repose.run/billing, or add a Linux box or Mac mini of
-your own for free.`, and a first `repose run` asks which (I-1750).
+(`billing.status = none`): `repose run`, `repose start`, creating,
+and restoring a project all answer `payment_required` with
+`detail.reason = subscription_required` until one is chosen. Since
+I-1814 the exception is a machine on a host the account owns during its
+Own hardware trial: 14 days, no card, started by its first host.
 
 The dashboard's billing page shows the plans the api lists, Solo at $49 (shown as
 $39 "for 12 months, then $49" to an account that never had a

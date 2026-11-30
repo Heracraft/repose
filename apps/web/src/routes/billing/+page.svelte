@@ -35,7 +35,6 @@
 		HOLD_HOURS,
 		fromApi,
 		holdsMemory,
-		hostsPhrase,
 		isOwnHardware,
 		ordinal,
 		type PlanFigures
@@ -557,18 +556,32 @@
 	</div>
 {/snippet}
 
-<!-- The Free plan (I-1814): an account with no plan has one host of its
-     own. Not a card: it has no price, no checkout and no seat. -->
-{#snippet freePlan()}
-	{#if billing?.free_hosts}
-		<section class="current free" data-testid="plan-free" aria-labelledby="free-h">
-			<p class="hk-label">Current plan</p>
-			<h2 id="free-h" class="hk-h2 plan-name">Free</h2>
-			<p class="free-what">
-				{hostsPhrase(billing.free_hosts)} of your own, at no charge. Machines on repose's servers need
-				a plan below; more hosts need Own hardware.
-			</p>
-		</section>
+<!-- The Own hardware trial (I-1814): 14 days with no card, kept in repose,
+     started by the account's first host. Not a card: it has no checkout. -->
+{#snippet ownTrial()}
+	{@const t = billing?.own_trial}
+	{#if t && own}
+		{#if !t.ends_at}
+			<div class="hk-banner hk-banner--info trial" role="status" data-testid="own-trial">
+				<p>
+					Own hardware is {t.days} days free, with no card: your first host starts it.
+				</p>
+				<a href={resolve('/settings/hosts')} class="hk-banner-action">Add a host</a>
+			</div>
+		{:else if new Date(t.ends_at).getTime() > Date.now()}
+			<div class="hk-banner hk-banner--ok trial" role="status" data-testid="own-trial">
+				<p>
+					Own hardware trial until {@render day(t.ends_at)}, then {price(own.priceCents)} a month.
+				</p>
+			</div>
+		{:else}
+			<div class="hk-banner trial" role="status" data-testid="own-trial">
+				<p>
+					Your Own hardware trial ended on {@render day(t.ends_at)}. Your machines are stopped
+					and kept; choose Own hardware to start them again.
+				</p>
+			</div>
+		{/if}
 	{/if}
 {/snippet}
 
@@ -716,7 +729,7 @@
 			</div>
 			{@render thisMonth()}
 		{:else if holdActive || anyAvailable}
-			{@render freePlan()}
+			{@render ownTrial()}
 			{#if holdActive && billing.waitlist?.hold_until}
 				<div class="hk-banner hk-banner--ok" role="status" data-testid="seat-held">
 					<p>
@@ -730,7 +743,7 @@
 			{#if own}<OwnHardwarePlan plan={own} action={chooseAction} />{/if}
 			{@render pricesNote()}
 		{:else}
-			{@render freePlan()}
+			{@render ownTrial()}
 			{#if billing.waitlist}
 				<div class="place" data-testid="waitlist-place">
 					<div class="hk-banner hk-banner--info" role="status">
@@ -1158,13 +1171,8 @@
 	.plan-name {
 		margin: 0.25rem 0 0;
 	}
-	.free {
+	.trial {
 		margin-bottom: 1.5rem;
-	}
-	.free-what {
-		margin: 0.5rem 0 0;
-		color: var(--hk-text-2);
-		text-wrap: pretty;
 	}
 	.facts {
 		margin-top: 1.25rem;

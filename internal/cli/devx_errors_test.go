@@ -287,8 +287,7 @@ func TestLoginStatus(t *testing.T) {
 	if err := loginStatus(context.Background(), e); err != nil {
 		t.Fatal(err)
 	}
-	// No plan is Free since I-1814: /me's limits.hosts is 1.
-	if got := out.String(); !strings.HasSuffix(got, ", Free (1 host of your own)\n") {
+	if got := out.String(); !strings.HasSuffix(got, ", no plan\n") {
 		t.Errorf("status with no plan %q", got)
 	}
 	fake.SetBilling(fakeapi.BillingActive)

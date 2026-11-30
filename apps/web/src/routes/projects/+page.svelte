@@ -152,15 +152,13 @@
 	let ownHosts = $state(new Map<string, OwnedHost>());
 
 	/**
-	 * How many hosts an Own hardware or Free account has, read once while
-	 * its list is empty: such an account runs nothing until a host joins,
-	 * so the empty list says how to add one (I-1750), and a Free account
-	 * that has its host is not told to add one (I-1814). Undefined until read.
+	 * How many hosts an Own hardware account has, read once while its list
+	 * is empty: that plan runs nothing until a host joins, so the empty
+	 * list says how to add one (I-1750). Undefined until read.
 	 */
 	let ownPlanHosts = $state<number | undefined>(undefined);
-	let onFree = $derived(me?.billing.status === 'none' && (me?.limits.hosts ?? 0) > 0);
 	$effect(() => {
-		if (projects?.length !== 0 || (me?.billing.plan !== 'own' && !onFree) || ownPlanHosts !== undefined) return;
+		if (projects?.length !== 0 || me?.billing.plan !== 'own' || ownPlanHosts !== undefined) return;
 		listHosts({ passive: true })
 			.then(
 				(hs) =>
@@ -778,7 +776,7 @@
 					? 'held'
 					: me?.waitlist
 						? 'waitlist'
-						: me?.billing.status === 'none' && !(onFree && (ownPlanHosts ?? 0) > 0)
+						: me?.billing.status === 'none'
 							? 'none'
 							: me?.billing.plan === 'own' && ownPlanHosts === 0
 								? 'own-no-host'
@@ -800,17 +798,20 @@
 					</div>
 				{:else if banner === 'none'}
 					<!-- The two ways in, cloud first, as `repose run` asks them
-					     (I-1750). A host without a plan is the Free plan's, when
-					     /me allows one; until then it is the Own hardware plan's,
-					     where the deployment sells it. -->
+					     (I-1750). A host without a plan is the Own hardware
+					     trial's while /me allows one (I-1814); after it, the Own
+					     hardware plan's, where the deployment sells it. -->
 					{@const freeHosts = me?.limits.hosts ?? 0}
+					{@const trialDays = me?.billing.own_trial?.ends_at ? 0 : (me?.billing.own_trial?.days ?? 0)}
 					{@const cloudTrial = billingStore.info?.plans.find((p) => p.id !== 'own')?.trial_days}
 					{@const own = billingStore.info?.plans.find((p) => p.id === 'own')}
 					<div class="hk-empty-row" data-testid="no-plan">
 						<span
 							>{#if freeHosts > 0}Your first machine runs on Repose cloud, {cloudTrial
 									? `${cloudTrial} days free`
-									: 'free at first'}, or on a Linux box or Mac mini you leave on, free.{:else if own}Your
+									: 'free at first'}, or on a Linux box or Mac mini you leave on, {trialDays
+									? `${trialDays} days free`
+									: 'in your trial'}.{:else if own}Your
 								first machine needs a plan: Repose cloud, {cloudTrial
 									? `${cloudTrial} days free`
 									: 'free at first'}, or Own hardware at {price(own.price_cents)} a month for a Linux

@@ -67,9 +67,14 @@ type User struct {
 	DeletedAt         *time.Time `db:"deleted_at"`
 	CreatedAt         time.Time  `db:"created_at"`
 	UpdatedAt         time.Time  `db:"updated_at"`
+	// OwnTrialEndsAt is the end of the account's Own hardware trial, set
+	// once by its first host added with no plan (0062, I-1814); nil when it
+	// has not started. OwnTrialClosedAt is when its end was acted on.
+	OwnTrialEndsAt   *time.Time `db:"own_trial_ends_at"`
+	OwnTrialClosedAt *time.Time `db:"own_trial_closed_at"`
 }
 
-const userCols = `id, logto_sub, handle, email, github_login, tz, notify_email, ntfy_url, gchat_url, gchat_broken_at, notify_hold_seconds, gh_login_copy, gh_token_expires_at, billing_customer_id, billing_anchor, past_due_since, billing_status, has_card, trial_credit_cents, project_limit, xl_limit, suspended_at, suspended_reason, cancelled_at, deleted_at, created_at, updated_at`
+const userCols = `id, logto_sub, handle, email, github_login, tz, notify_email, ntfy_url, gchat_url, gchat_broken_at, notify_hold_seconds, gh_login_copy, gh_token_expires_at, billing_customer_id, billing_anchor, past_due_since, billing_status, has_card, trial_credit_cents, project_limit, xl_limit, suspended_at, suspended_reason, cancelled_at, deleted_at, created_at, updated_at, own_trial_ends_at, own_trial_closed_at`
 
 // Project is a projects row.
 type Project struct {

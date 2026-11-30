@@ -475,14 +475,19 @@ test('a full address pool and a waiting host refuse in the dialog, in plain word
 	}
 });
 
-test('Free adds one host, refuses a second in two lines, and Billing says Free', async ({
+test('the Own hardware trial starts with the first host, Billing says when it ends, and after it a host is refused', async ({
 	page
 }) => {
-	// DECISIONS I-1814: an account with no plan is on Free, one host of its
-	// own; the second is the api's payment_required host_limit.
+	// DECISIONS I-1814: an account with no plan starts its 14-day trial,
+	// with no card, by adding a host; once it has ended a host needs the
+	// plan, in the api's words naming its price.
 	await clearHosts(page);
-	await setBilling({ mode: 'none' });
+	await setBilling({ mode: 'none', own_for_sale: true, own_trial_ends_at: '' });
 	try {
+		await page.goto('/billing');
+		await expect(page.getByTestId('own-trial')).toHaveText(
+			'Own hardware is 14 days free, with no card: your first host starts it. Add a host'
+		);
 		await page.goto('/settings/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		const dialog = page.getByTestId('host-dialog');
@@ -490,26 +495,26 @@ test('Free adds one host, refuses a second in two lines, and Billing says Free',
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
 		await expect(dialog.getByRole('heading', { name: 'box' })).toBeVisible();
 		await dialog.getByRole('button', { name: 'Done' }).click();
-		await expect(dialog).not.toBeVisible();
+
+		await page.goto('/billing');
+		const banner = page.getByTestId('own-trial');
+		await expect(banner).toContainText('Own hardware trial until ');
+		await expect(banner).toContainText(', then $10 a month.');
+		await shots(page, 'billing-own-trial');
+
+		await setBilling({ own_trial_ends_at: '2026-01-02T09:00:00Z' });
+		await page.goto('/billing');
+		await expect(banner).toHaveText(
+			'Your Own hardware trial ended on 2026-01-02. Your machines are stopped and kept; choose Own hardware to start them again.'
+		);
+		await shots(page, 'billing-own-trial-ended');
+		await page.goto('/settings/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		await dialog.getByLabel('Name', { exact: true }).fill('mac-mini');
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-		const refusal = dialog.getByTestId('host-add-error');
-		await expect(refusal).toHaveText(
-			'Free includes one host of your own, and you have box. Own hardware adds more for $10 a month: https://repose.run/billing'
+		await expect(dialog.getByTestId('host-add-error')).toContainText(
+			'Own hardware is $10 a month for any number of hosts'
 		);
-		// Two lines, as the CLI prints them, with no period after the address.
-		expect(await refusal.evaluate((el) => (el.textContent ?? '').trim())).toBe(
-			'Free includes one host of your own, and you have box.\nOwn hardware adds more for $10 a month: https://repose.run/billing'
-		);
-		await shots(page, 'hosts-free-limit');
-		await dialog.getByRole('button', { name: 'Cancel' }).click();
-
-		await page.goto('/billing');
-		const free = page.getByTestId('plan-free');
-		await expect(free.getByRole('heading', { name: 'Free' })).toBeVisible();
-		await expect(free).toContainText('One host of your own, at no charge.');
-		await shots(page, 'billing-free');
 	} finally {
 		await resetBilling();
 	}

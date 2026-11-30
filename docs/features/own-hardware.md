@@ -418,10 +418,10 @@ The routes (I-1366):
   when the caller does not, and refuses a name the account already has.
   Names are unique per account: `TestHostNames`, `TestHostAddListRemove`.
 - `POST /hosts` past the plan's figure is `host_limit` with
-  `detail.limit`; an account with no plan is on Free since I-1814, one
-  host, and its second is `402 payment_required` `host_limit` naming Own
-  hardware's price (`TestFreeAccountDoesEverythingOnItsOwnHost`). Before
-  I-1814 an account with no plan got `own_hardware_plan_required`, and that
+  `detail.limit`; from an account with no plan whose Own hardware trial
+  has ended (a first host with no plan starts it, I-1814;
+  `TestOwnTrialDoesEverythingOnItsOwnHost`) it is
+  `own_hardware_plan_required`, and that
   sentence names the plan, its price and its host count, read from the
   plan table (`billing.OwnHardwareRequiredMessage`): "A host of your own
   needs a plan. Own hardware is $10 a month for any number of hosts, and

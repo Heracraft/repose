@@ -560,8 +560,8 @@ func TestHostWithMachinesIsNotRemoved(t *testing.T) {
 
 // TestEveryPlanIncludesHosts: since I-1704 the hosted plans include
 // hosts of the user's own at no extra price, so a Plus subscriber adds
-// one, and an account with no plan is on Free and refused a second
-// (I-1814). The refusal names
+// one. An account with no plan adds hosts in its Own hardware trial
+// (I-1814) and is refused once that has ended. The refusal names
 // the price from the plan table, because it is one of the few places
 // the product tells a buyer what a host costs (ENG-39); a literal here
 // would be a second price.
@@ -571,16 +571,16 @@ func TestEveryPlanIncludesHosts(t *testing.T) {
 	if r := e.do(t, tok, "POST", "/hosts", nil); r.status != 201 {
 		t.Fatalf("a Plus subscriber: %d %s, want a host", r.status, r.raw)
 	}
-	// With no plan the account is on Free (I-1814): the host it has is
-	// its one, so a second is refused naming it and Own hardware's price
-	// from the plan table.
 	e.subscribe(t, "sub-plus", "")
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update users set own_trial_ends_at = now() - interval '1 day' where logto_sub = 'sub-plus'"); err != nil {
+		t.Fatal(err)
+	}
 	r := e.do(t, tok, "POST", "/hosts", nil)
-	if r.status != 402 || detailOf(t, r)["reason"] != "host_limit" || detailOf(t, r)["limit"] != float64(1) {
-		t.Fatalf("no plan: %d %s, want payment_required host_limit, limit 1", r.status, r.raw)
+	if r.status != 402 || detailOf(t, r)["reason"] != "own_hardware_plan_required" || detailOf(t, r)["limit"] != float64(0) {
+		t.Fatalf("no plan, trial over: %d %s, want payment_required own_hardware_plan_required, limit 0", r.status, r.raw)
 	}
 	msg, _ := r.body["error"].(map[string]any)["message"].(string)
-	if want := "Own hardware adds more for " + billing.Dollars(billing.Own.PriceCents) + " a month"; !strings.Contains(msg, want) {
+	if want := billing.Dollars(billing.Own.PriceCents) + " a month for any number of hosts, and Solo, Plus and Pro include them"; !strings.Contains(msg, want) {
 		t.Fatalf("the refusal %q does not say %q", msg, want)
 	}
 }

@@ -392,9 +392,7 @@ func (w *Webhooks) subscription(ctx context.Context, ev *Event) error {
 		}
 	}
 	if status == StatusCanceled && (prev == nil || prev.Status != StatusCanceled) && w.Stop != nil {
-		// The account is on Free now (I-1814): machines on the hosts
-		// Free includes keep running.
-		if _, err := stopMachinesPastFree(ctx, w.pool, w.Stop, w.m, w.log, u.ID); err != nil {
+		if _, err := stopUserMachines(ctx, w.pool, w.Stop, w.m, w.log, u.ID, StopReasonEnded); err != nil {
 			return err
 		}
 	}

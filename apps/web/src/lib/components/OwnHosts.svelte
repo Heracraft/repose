@@ -179,15 +179,6 @@
 				nameError = `You already have a host called ${n}.`;
 			} else if (err instanceof ApiError && err.detail?.reason === 'name') {
 				nameError = err.message;
-			} else if (
-				err instanceof ApiError &&
-				err.code === 'payment_required' &&
-				err.detail?.reason === 'host_limit'
-			) {
-				// Free's one host (I-1814): the api's two sentences on two
-				// lines, as the CLI prints them; the second ends in the
-				// billing page's address, so no period goes after it.
-				addError = err.message.replace('. ', '.\n');
 			} else {
 				// In the dialog, never behind it (ENG-29's sibling,
 				// ENG-25). A native dialog opened with showModal() sits
@@ -988,8 +979,6 @@
 		padding: 0 1.25rem 0.25rem;
 		line-height: 1.25rem;
 		text-wrap: pretty;
-		white-space: pre-line;
-		overflow-wrap: anywhere;
 	}
 	.hdlg-where {
 		margin: 1rem 0 0.375rem;
