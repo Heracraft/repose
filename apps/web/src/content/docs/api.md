@@ -56,69 +56,84 @@ $ repose triggers add nightly --every "daily 02:00" -p "Run the tests"
 
 The scope each route needs. `:id` is a project's id, which `GET /projects` lists.
 
-| Route                                            | Scope                                                                         |
-| ------------------------------------------------ | ----------------------------------------------------------------------------- |
-| `GET /me`                                        | any; with a token it adds `token`, the row `repose tokens list --json` prints |
-| `GET /projects`                                  | `read`                                                                        |
-| `GET /projects/:id`                              | `read`                                                                        |
-| `GET /projects/destroyed`                        | `read`                                                                        |
-| `GET /projects/:id/events`                       | `read`                                                                        |
-| `GET /projects/:id/logs`                         | `read`                                                                        |
-| `GET /projects/:id/says`                         | `read` (the messages you sent its agents)                                     |
-| `GET /projects/:id/samples`                      | `read`                                                                        |
-| `GET /projects/:id/ops/:op_id`                   | `read`                                                                        |
-| `GET /projects/:id/ops/:op_id/log`               | `read`                                                                        |
-| `GET /projects/:id/config`                       | `read`                                                                        |
-| `GET /projects/:id/config/revisions`             | `read`                                                                        |
-| `GET /me/config`                                 | `read`                                                                        |
-| `GET /me/config/revisions`                       | `read`                                                                        |
-| `GET /projects/:id/secrets`                      | `read` (names, never values)                                                  |
-| `GET /me/secrets`                                | `read` (names, never values)                                                  |
-| `GET /projects/:id/webhooks`                     | `read`                                                                        |
-| `GET /projects/:id/webhooks/:name`               | `read`                                                                        |
-| `GET /projects/:id/triggers`                     | `read`                                                                        |
-| `GET /projects/:id/triggers/:name`               | `read`                                                                        |
-| `GET /projects/:id/trigger-runs`                 | `read`                                                                        |
-| `GET /projects/:id/trigger-runs/:run_id`         | `read`                                                                        |
-| `GET /trigger-runs`                              | `read`                                                                        |
-| `GET /projects/:id/snapshots`                    | `read`                                                                        |
-| `GET /snapshots`                                 | `read`                                                                        |
-| `GET /projects/:id/questions`                    | `read`                                                                        |
-| `GET /questions`                                 | `read`                                                                        |
-| `GET /projects/:id/route`                        | `read`                                                                        |
-| `GET /projects/:id/relay`                        | `read`                                                                        |
-| `GET /catalog`                                   | `read`                                                                        |
-| `GET /hosts`                                     | `read` (the hosts you own)                                                    |
-| `GET /hosts/:id/ops/:op_id`                      | `read` (a restart of a host you own)                                          |
-| `POST /projects`                                 | `projects`                                                                    |
-| `PATCH /projects/:id`                            | `projects`                                                                    |
-| `PUT /projects/:id/relay`                        | `projects`                                                                    |
-| `DELETE /projects/:id`                           | `projects`                                                                    |
-| `POST /projects/:id/start`                       | `projects`                                                                    |
-| `POST /projects/:id/stop`                        | `projects`                                                                    |
-| `POST /projects/:id/wake`                        | `projects`                                                                    |
-| `POST /projects/:id/agents`                      | `projects` (start an agent: `agent`, `remote_control`)                        |
-| `POST /projects/:id/resize`                      | `projects`                                                                    |
-| `POST /projects/restore`                         | `projects`                                                                    |
-| `POST /projects/:id/snapshots`                   | `projects`                                                                    |
-| `POST /projects/:id/snapshots/:sid/restore`      | `projects`                                                                    |
-| `PUT /projects/:id/config`                       | `config`                                                                      |
-| `POST /projects/:id/config/revisions/:rev/apply` | `config`                                                                      |
-| `PUT /me/config`                                 | `config`                                                                      |
-| `PUT /projects/:id/secrets/:name`                | `secrets`                                                                     |
-| `DELETE /projects/:id/secrets/:name`             | `secrets`                                                                     |
-| `PUT /me/secrets/:name`                          | `secrets`                                                                     |
-| `DELETE /me/secrets/:name`                       | `secrets`                                                                     |
-| `POST /projects/:id/triggers`                    | `triggers`                                                                    |
-| `DELETE /projects/:id/triggers/:name`            | `triggers`                                                                    |
-| `POST /projects/:id/triggers/:name/fire`         | `triggers`                                                                    |
-| `POST /projects/:id/webhooks`                    | `triggers`                                                                    |
-| `DELETE /projects/:id/webhooks/:name`            | `triggers`                                                                    |
-| `POST /projects/:id/webhooks/:name/rotate`       | `triggers`                                                                    |
-| `POST /projects/:id/say`                         | `agents`                                                                      |
-| `POST /projects/:id/questions/:qid/answer`       | `agents`                                                                      |
-| `POST /projects/:id/questions/:qid/cancel`       | `agents`                                                                      |
-| `POST /projects/:id/questions/:qid/hold`         | `agents`                                                                      |
+| Route                                             | Scope                                                                         |
+| ------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `GET /me`                                         | any; with a token it adds `token`, the row `repose tokens list --json` prints |
+| `GET /projects`                                   | `read`                                                                        |
+| `GET /projects/:id`                               | `read`                                                                        |
+| `GET /projects/destroyed`                         | `read`                                                                        |
+| `GET /projects/:id/events`                        | `read`                                                                        |
+| `GET /projects/:id/logs`                          | `read`                                                                        |
+| `GET /projects/:id/says`                          | `read` (the messages you sent its agents)                                     |
+| `GET /projects/:id/samples`                       | `read`                                                                        |
+| `GET /projects/:id/ops/:op_id`                    | `read`                                                                        |
+| `GET /projects/:id/ops/:op_id/log`                | `read`                                                                        |
+| `GET /projects/:id/config`                        | `read`                                                                        |
+| `GET /projects/:id/config/revisions`              | `read`                                                                        |
+| `GET /me/config`                                  | `read`                                                                        |
+| `GET /me/config/revisions`                        | `read`                                                                        |
+| `GET /projects/:id/secrets`                       | `read` (names, never values)                                                  |
+| `GET /me/secrets`                                 | `read` (names, never values)                                                  |
+| `GET /projects/:id/webhooks`                      | `read`                                                                        |
+| `GET /projects/:id/webhooks/:name`                | `read`                                                                        |
+| `GET /projects/:id/triggers`                      | `read`                                                                        |
+| `GET /projects/:id/triggers/:name`                | `read`                                                                        |
+| `GET /projects/:id/trigger-runs`                  | `read`                                                                        |
+| `GET /projects/:id/trigger-runs/:run_id`          | `read`                                                                        |
+| `GET /trigger-runs`                               | `read`                                                                        |
+| `GET /projects/:id/snapshots`                     | `read`                                                                        |
+| `GET /snapshots`                                  | `read`                                                                        |
+| `GET /projects/:id/questions`                     | `read`                                                                        |
+| `GET /questions`                                  | `read`                                                                        |
+| `GET /projects/:id/route`                         | `read`                                                                        |
+| `GET /projects/:id/relay`                         | `read`                                                                        |
+| `GET /catalog`                                    | `read`                                                                        |
+| `GET /hosts`                                      | `read` (the hosts you own)                                                    |
+| `GET /hosts/:id/ops/:op_id`                       | `read` (a restart of a host you own)                                          |
+| `GET /connectors/kinds`                           | `read` (the providers you can connect)                                        |
+| `GET /me/connectors`                              | `read` (never a token)                                                        |
+| `GET /me/connectors/:name`                        | `read`                                                                        |
+| `GET /me/connectors/:name/grants`                 | `read`                                                                        |
+| `GET /me/connectors/:name/setup`                  | `read`                                                                        |
+| `GET /projects/:id/connectors`                    | `read`                                                                        |
+| `GET /projects/:id/connector-grants`              | `read`                                                                        |
+| `POST /me/connectors`                             | none: log in (a token never connects, changes or grants a connector)          |
+| `PATCH /me/connectors/:name`                      | none: log in                                                                  |
+| `DELETE /me/connectors/:name`                     | none: log in                                                                  |
+| `POST /me/connectors/:name/check`                 | none: log in                                                                  |
+| `PUT /me/connectors/:name/projects`               | none: log in                                                                  |
+| `PUT /me/connectors/:name/standing`               | none: log in                                                                  |
+| `POST /projects/:id/connector-grants`             | none: log in                                                                  |
+| `DELETE /projects/:id/connector-grants/:grant_id` | none: log in                                                                  |
+| `POST /projects`                                  | `projects`                                                                    |
+| `PATCH /projects/:id`                             | `projects`                                                                    |
+| `PUT /projects/:id/relay`                         | `projects`                                                                    |
+| `DELETE /projects/:id`                            | `projects`                                                                    |
+| `POST /projects/:id/start`                        | `projects`                                                                    |
+| `POST /projects/:id/stop`                         | `projects`                                                                    |
+| `POST /projects/:id/wake`                         | `projects`                                                                    |
+| `POST /projects/:id/agents`                       | `projects` (start an agent: `agent`, `remote_control`)                        |
+| `POST /projects/:id/resize`                       | `projects`                                                                    |
+| `POST /projects/restore`                          | `projects`                                                                    |
+| `POST /projects/:id/snapshots`                    | `projects`                                                                    |
+| `POST /projects/:id/snapshots/:sid/restore`       | `projects`                                                                    |
+| `PUT /projects/:id/config`                        | `config`                                                                      |
+| `POST /projects/:id/config/revisions/:rev/apply`  | `config`                                                                      |
+| `PUT /me/config`                                  | `config`                                                                      |
+| `PUT /projects/:id/secrets/:name`                 | `secrets`                                                                     |
+| `DELETE /projects/:id/secrets/:name`              | `secrets`                                                                     |
+| `PUT /me/secrets/:name`                           | `secrets`                                                                     |
+| `DELETE /me/secrets/:name`                        | `secrets`                                                                     |
+| `POST /projects/:id/triggers`                     | `triggers`                                                                    |
+| `DELETE /projects/:id/triggers/:name`             | `triggers`                                                                    |
+| `POST /projects/:id/triggers/:name/fire`          | `triggers`                                                                    |
+| `POST /projects/:id/webhooks`                     | `triggers`                                                                    |
+| `DELETE /projects/:id/webhooks/:name`             | `triggers`                                                                    |
+| `POST /projects/:id/webhooks/:name/rotate`        | `triggers`                                                                    |
+| `POST /projects/:id/say`                          | `agents`                                                                      |
+| `POST /projects/:id/questions/:qid/answer`        | `agents`                                                                      |
+| `POST /projects/:id/questions/:qid/cancel`        | `agents`                                                                      |
+| `POST /projects/:id/questions/:qid/hold`          | `agents`                                                                      |
 
 Request and answer bodies are not listed here. They are what the CLI sends and reads: `--json` on the matching command prints the answer, and `-v` prints each request it makes, with its status.
 

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	cn "github.com/heracraft/repose/internal/connectors"
 	cpc "github.com/heracraft/repose/internal/connproxyclient"
 	"github.com/heracraft/repose/internal/db"
+	"github.com/heracraft/repose/internal/obs"
 )
 
 // Error is a refusal in the user's words, with the api error code and the
@@ -84,7 +86,7 @@ func (s *Service) log() *slog.Logger {
 	if s.Log != nil {
 		return s.Log
 	}
-	return slog.New(slog.DiscardHandler)
+	return obs.NewLogger(obs.LogOptions{Component: obs.ComponentAPI, Writer: io.Discard})
 }
 
 // Enabled reports whether the account may use connectors.
