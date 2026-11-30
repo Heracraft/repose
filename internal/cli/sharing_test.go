@@ -370,14 +370,14 @@ func TestLockedMacSaysWhatTheMachineWaitsFor(t *testing.T) {
 	if err := ProjectsCmd(ctx, e); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.Contains(got, "todo-app: resting; it wakes once you unlock mac-mini, and its memory is kept.\n") {
+	if got := out.buf.String(); !strings.Contains(got, "todo-app: frozen; it wakes once you unlock mac-mini, and its memory is kept.\n") {
 		t.Fatalf("repose ls:\n%s", got)
 	}
 	out.buf.Reset()
 	if err := StatusCmd(ctx, e, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.Contains(got, "  resting; it wakes once you unlock mac-mini") {
+	if got := out.buf.String(); !strings.Contains(got, "  frozen; it wakes once you unlock mac-mini") {
 		t.Fatalf("repose status:\n%s", got)
 	}
 	_ = fake.SetResting(p.ID, nil)

@@ -158,9 +158,9 @@ func waitsSentence(ctx context.Context, s *Server, p *store.Project, waits strin
 		}
 	}
 	if waits == "login" {
-		return p.Slug + " is resting and wakes once you log in to " + where + "; its memory is kept"
+		return p.Slug + " is frozen and wakes once you log in to " + where + "; its memory is kept"
 	}
-	return p.Slug + " is resting and wakes once you unlock " + where + "; its memory is kept"
+	return p.Slug + " is frozen and wakes once you unlock " + where + "; its memory is kept"
 }
 
 // lowerSnake accepts the reason words a client may send: up to 32

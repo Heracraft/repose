@@ -1341,9 +1341,12 @@ const attachTTYGuard = `[ -t 0 ] || { echo 'Attaching needs a terminal, and this
 
 // The gateway's banners the CLI acts on (internal/gateway/server.go).
 const (
-	gatewayResting  = " is resting and wakes once you "
-	gatewayOffline  = " is on a host the control plane cannot reach right now"
-	gatewayNotReady = " is not accepting connections yet"
+	gatewayResting = " is frozen and wakes once you "
+	// gatewayRestingOld is the same banner from an api before I-1820,
+	// accepted for one release.
+	gatewayRestingOld = " is resting and wakes once you "
+	gatewayOffline    = " is on a host the control plane cannot reach right now"
+	gatewayNotReady   = " is not accepting connections yet"
 )
 
 // errHostOffline is an ssh the gateway refused because the machine's host
@@ -1415,6 +1418,9 @@ func waitForSSH(ctx context.Context, t sshTarget, wait time.Duration, slow func(
 			// out the minute changed nothing and then said "did not
 			// answer ssh", which was false (review pass 2, P1-2).
 			if line := gatewayFinal(se.Stderr, gatewayResting); line != "" {
+				return exitf(ExitGeneric, "%s.", line)
+			}
+			if line := gatewayFinal(se.Stderr, gatewayRestingOld); line != "" {
 				return exitf(ExitGeneric, "%s.", line)
 			}
 			if gatewayFinal(se.Stderr, gatewayOffline) != "" {

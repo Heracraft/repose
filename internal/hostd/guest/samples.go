@@ -556,6 +556,9 @@ type Status struct {
 	// stopped and its memory is resident. Its state stays `running`.
 	Resting   bool       `json:"resting"`
 	RestingAt *time.Time `json:"resting_at,omitempty"`
+	// RestingTier is paused or frozen (DECISIONS I-1818), the operator's
+	// word for the rest as the user's.
+	RestingTier string `json:"resting_tier,omitempty"`
 	// Store is what the guest's virtiofsd shares: "view" (its own
 	// closure, I-463) or "whole-store" (started before I-463; restart the
 	// guest), empty when it is not running.
@@ -584,6 +587,7 @@ func (m *Manager) Guests(ctx context.Context) ([]Status, error) {
 		if g.Resting != nil {
 			at := g.Resting.Since
 			st.Resting, st.RestingAt = true, &at
+			st.RestingTier = m.restTier(g)
 		}
 		if a, _ := m.d.Systemd.IsActive(ctx, GuestUnit(g.GuestID)); a {
 			st.Unit = "active"

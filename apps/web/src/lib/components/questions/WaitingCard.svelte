@@ -41,7 +41,7 @@
 	import SecretDialog from '$lib/components/SecretDialog.svelte';
 	import { toast } from 'svelte-sonner';
 	import StateDot from '$lib/components/StateDot.svelte';
-	import { frozenSince } from '$lib/frozen';
+	import { frozenSince, pausedSince } from '$lib/frozen';
 	import type { Project, Question } from '$lib/api/types';
 
 	let {
@@ -503,7 +503,11 @@
 							{/if}
 							{#if p}
 								<span class="waiting-project-state"
-									><StateDot state={p.state} frozen={!!frozenSince(p)} /></span
+									><StateDot
+										state={p.state}
+										frozen={!!frozenSince(p)}
+										paused={!!pausedSince(p)}
+									/></span
 								>
 							{/if}
 						</p>

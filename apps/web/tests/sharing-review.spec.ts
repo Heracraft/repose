@@ -366,7 +366,7 @@ test('a Mac machine says what it holds, and a locked rest says what wakes it', a
 		await page.goto(`/projects/${p.id}`);
 		await expect(page.getByTestId('project-used')).toHaveText('0 B held');
 		await expect(page.getByTestId('card-resting-waits')).toHaveText(
-			'Resting: wakes once you unlock mac-mini; its memory is kept'
+			'Frozen: wakes once you unlock mac-mini; its memory is kept'
 		);
 		await shots(page, 'held-resting-locked');
 	} finally {

@@ -30,7 +30,7 @@
 	import { band, orderProjects } from '$lib/projectList';
 	import { planMemoryGB } from '$lib/format';
 	import { holdsMemory } from '$lib/plans';
-	import { frozenSince } from '$lib/frozen';
+	import { frozenSince, pausedSince } from '$lib/frozen';
 	import { notAnsweringSince, parkedText } from '$lib/answering';
 	import type { GuestState, Project } from '$lib/api/types';
 	import Snowflake from './Snowflake.svelte';
@@ -119,15 +119,17 @@
 		const asks = pendingQuestions.waiting(p.id);
 		const state = frozenSince(p)
 			? 'frozen'
-			: parkedText(p)
-				? p.parked?.waits_for === 'unlock'
-					? 'parked, waiting for you to unlock'
-					: p.parked?.waits_for === 'restart'
-						? 'parked, its host restarting'
-						: 'parked, waiting for your login'
-				: notAnsweringSince(p)
-					? 'running, not answering'
-					: p.state;
+			: pausedSince(p)
+				? 'paused'
+				: parkedText(p)
+					? p.parked?.waits_for === 'unlock'
+						? 'parked, waiting for you to unlock'
+						: p.parked?.waits_for === 'restart'
+							? 'parked, its host restarting'
+							: 'parked, waiting for your login'
+					: notAnsweringSince(p)
+						? 'running, not answering'
+						: p.state;
 		return `${p.name}, ${state}${asks ? ', waiting on you' : ''}`;
 	}
 
@@ -285,6 +287,9 @@
 										<span class="hk-dot hk-dot--warn" data-tone="warn"></span>
 									{:else if frozenSince(p)}
 										<Snowflake size={12} />
+									{:else if pausedSince(p)}
+										<!-- Paused (I-1818): the muted filled dot, no snowflake. -->
+										<span class="hk-dot paused-dot" data-tone="on" data-paused=""></span>
 									{:else if notAnsweringSince(p)}
 										<!-- Not answering (I-1652): red, not the healthy dot. -->
 										<span class="hk-dot hk-dot--err" data-tone="err"></span>
@@ -697,5 +702,9 @@
 			text-decoration-thickness: 2px;
 			text-underline-offset: 0.35em;
 		}
+	}
+	/* Paused (I-1818): filled, as running is, in the muted ink. */
+	.paused-dot {
+		background: var(--hk-text-3);
 	}
 </style>

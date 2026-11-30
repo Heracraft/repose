@@ -452,9 +452,9 @@ func (e *Engine) ownHostFullRefusal(ctx context.Context, hostID, projectID uuid.
 	// there and named nothing to stop (review pass 2, P1-2).
 	if len(resting) > 0 && len(resting) == len(slugs) {
 		if len(resting) == 1 {
-			return ownLabel(name, arch) + " is full: " + resting[0] + " is resting there and holds its memory. Stop it", true
+			return ownLabel(name, arch) + " is full: " + resting[0] + " is paused there and holds its memory. Stop it", true
 		}
-		return ownLabel(name, arch) + " is full: " + andWords(resting) + " are resting there and hold its memory. Stop one of them", true
+		return ownLabel(name, arch) + " is full: " + andWords(resting) + " are paused there and hold its memory. Stop one of them", true
 	}
 	return ownLabel(name, arch) + " is full. " + stopWhich(slugs), true
 }

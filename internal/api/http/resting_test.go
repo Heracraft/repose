@@ -597,7 +597,7 @@ func TestWakeRouteSaysWhatAHeldMachineWaitsFor(t *testing.T) {
 	if res.status != 409 || detailOf(t, res)["reason"] != "waits_for_unlock" {
 		t.Fatalf("held wake: %d %s", res.status, res.raw)
 	}
-	if msg, _ := res.body["error"].(map[string]any)["message"].(string); msg != r.p.Slug+" is resting and wakes once you unlock its Mac; its memory is kept" {
+	if msg, _ := res.body["error"].(map[string]any)["message"].(string); msg != r.p.Slug+" is frozen and wakes once you unlock its Mac; its memory is kept" {
 		t.Fatalf("message %q", msg)
 	}
 	if p := r.e.h.Project(r.p.ID); p.RestingSince == nil {

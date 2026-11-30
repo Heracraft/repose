@@ -177,7 +177,7 @@ func TestMacFullOfRestingMachinesSaysSo(t *testing.T) {
 	p := h.NewProject(u, "e2e-p2d", "small")
 	pid := p.ID
 	op := h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindCreate, ProjectID: &pid, Phases: ops.PlanCreate()}))
-	want := "your Mac e2e-d2lab is full: alpha and beta are resting there and hold its memory. Stop one of them, or run it on repose's servers: repose run --host repose"
+	want := "your Mac e2e-d2lab is full: alpha and beta are paused there and hold its memory. Stop one of them, or run it on repose's servers: repose run --host repose"
 	if op.Error["message"] != want {
 		t.Fatalf("Mac full of resting machines: %+v\nwant message %q", op.Error, want)
 	}

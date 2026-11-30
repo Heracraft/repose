@@ -118,9 +118,9 @@ func restingLockedLine(p *Project) string {
 	}
 	switch p.Resting.WaitsFor {
 	case "unlock":
-		return fmt.Sprintf("resting; it wakes once you unlock %s, and its memory is kept.", where)
+		return fmt.Sprintf("frozen; it wakes once you unlock %s, and its memory is kept.", where)
 	case "login":
-		return fmt.Sprintf("resting; it wakes once you log in to %s, and its memory is kept.", where)
+		return fmt.Sprintf("frozen; it wakes once you log in to %s, and its memory is kept.", where)
 	}
 	return ""
 }
