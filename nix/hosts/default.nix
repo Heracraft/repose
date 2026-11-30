@@ -37,6 +37,24 @@ in
       description = "Machine hostname. The host id used everywhere else comes from registration, not from this.";
     };
 
+    connectorProxy = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      example = "10.200.3.4:8446";
+      description = ''
+        The connector proxy's address on the control plane (hostd
+        --connector-proxy, DECISIONS I-1836, I-1844): the VNet address on
+        a fleet host, `10.255.255.1:8446` through the edge's hub on a host
+        the customer owns. Set, hostd binds each running guest's vsock
+        port 5300, forwards its connector requests there over mutual TLS
+        with the host's certificate (verified against the api's CA, the
+        same `apiCA`/`apiCAFile`), and names `connector_forward` in Hello.
+        Empty, the default, binds nothing, and the api sends this host's
+        guests their relayed connectors as `not on this host`. Turning it
+        on is a host switch (proposal §17 item 5).
+      '';
+    };
+
     pauseIdle = lib.mkOption {
       type = lib.types.bool;
       default = true;

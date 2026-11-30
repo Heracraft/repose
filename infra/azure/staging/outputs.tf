@@ -47,3 +47,13 @@ output "park_keyvault" {
   description = "The guest park's vault URI and key name (DECISIONS I-653)."
   value       = module.environment.park_keyvault
 }
+
+output "connectors_keyvault" {
+  description = "The connector proxy's vault URI and key name (DECISIONS I-1840)."
+  value       = module.environment.connectors_keyvault
+}
+
+output "oidc_sign_key_id" {
+  description = "The OIDC issuer's signing key id (DECISIONS I-1854)."
+  value       = module.environment.oidc_sign_key_id
+}

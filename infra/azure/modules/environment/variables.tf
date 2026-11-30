@@ -370,6 +370,34 @@ variable "park_keyvault_name" {
   default     = null
 }
 
+variable "connectors_keyvault_name" {
+  type        = string
+  description = <<-EOT
+    Key Vault for the connector proxy's seed-wrapping key, connector-wrap
+    (DECISIONS I-1840), a vault of its own: the proxy's app registration
+    gets Get and UnwrapKey here, and the api and the hosts get nothing.
+    Null creates nothing; the proxy then cannot start.
+  EOT
+  default     = null
+}
+
+variable "connector_proxy_object_id" {
+  type        = string
+  description = <<-EOT
+    Object id of the connector proxy's service principal (its own app
+    registration with a client secret, made by hand as the api's is,
+    docs/ops/AZURE-SETUP.md). Null until it exists: the vault is created
+    and the proxy cannot unwrap yet.
+  EOT
+  default     = null
+}
+
+variable "oidc_sign_key_name" {
+  type        = string
+  description = "Name of the OIDC issuer's RSA signing key in the api's vault (DECISIONS I-1854); set, the api gets Sign there. Null creates none."
+  default     = null
+}
+
 # --- DNS -------------------------------------------------------------------
 
 variable "manage_dns" {

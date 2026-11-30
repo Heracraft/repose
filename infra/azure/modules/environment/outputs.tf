@@ -61,6 +61,19 @@ output "park_keyvault" {
   }
 }
 
+output "connectors_keyvault" {
+  description = "The connector proxy's vault URI and key name for CONNECTOR_PROXY_KEYVAULT_URL and CONNECTOR_PROXY_WRAP_KEY (DECISIONS I-1840); null when not created."
+  value = length(module.connectors_keyvault) == 0 ? null : {
+    vault_uri = module.connectors_keyvault[0].vault_uri
+    key_name  = "connector-wrap"
+  }
+}
+
+output "oidc_sign_key_id" {
+  description = "The OIDC issuer's signing key id in the api's vault (DECISIONS I-1854); null when not created."
+  value       = module.keyvault.sign_key_id
+}
+
 output "fqdns" {
   description = "DNS names created, empty when manage_dns is false."
   value       = var.manage_dns ? module.dns[0].fqdns : {}
