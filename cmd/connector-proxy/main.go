@@ -21,8 +21,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-
 	"github.com/heracraft/repose/internal/connproxy"
 	"github.com/heracraft/repose/internal/hostd/park"
 	"github.com/heracraft/repose/internal/obs"
@@ -232,7 +230,7 @@ func run(ctx context.Context, cfg config, log *slog.Logger) error {
 	go func() { _ = hsrv.ListenAndServe() }() // only the image's own healthcheck reads it; a failure shows there
 	if cfg.MetricsListen != "" {
 		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{}))
+		mux.Handle("/metrics", metrics.Handler())
 		msrv := &http.Server{Addr: cfg.MetricsListen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go func() { _ = msrv.ListenAndServe() }() // Prometheus's target going down is the alert
 	}
