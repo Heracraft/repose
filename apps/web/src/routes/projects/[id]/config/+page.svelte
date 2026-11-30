@@ -445,6 +445,7 @@
 				>
 				<!-- When an untick applies depends on the host's release (I-1786),
 				     which the page cannot tell: the docs say it once. -->
+				<!-- eslint-disable svelte/no-navigation-without-resolve -- resolve() with a fragment appended -->
 				<a
 					class="hk-link"
 					data-testid="relay-when"
