@@ -5,6 +5,8 @@ import (
 	"net/http"
 
 	"github.com/google/uuid"
+	"github.com/heracraft/repose/internal/api/store"
+	"github.com/heracraft/repose/internal/api/triggers"
 	"github.com/heracraft/repose/internal/obs"
 )
 
@@ -12,9 +14,15 @@ import (
 // machine's agents may message each other, and how many messages they
 // sent in the last 24 hours. The switch is the project's agent_relay
 // column (0059), which reaches the machine in project.json at its next
-// start. The count is of the machine's agent_prompted events whose
+// start, and to a running one at once with its trigger set. The count is of the machine's agent_prompted events whose
 // sender is an agent: the relay names one as "AGENT [NAME ](aHEX)", a
 // shape no account handle has.
+
+// noRelay is the answer for a machine on the NixOS base, which has no
+// relay (CLI review P2-1): no switch to show or move.
+func noRelay(slug string) error {
+	return withDetail(errf("conflict", "%s runs the NixOS base, which has no agent relay", slug), map[string]any{"reason": "no_relay"})
+}
 
 // relaySenderSQL matches an agent_prompted summary the relay wrote.
 const relaySenderSQL = `^(claude|codex|opencode|gemini|agy|pi) (.+ )?\(a[0-9a-f]{6,16}\)$`
@@ -35,6 +43,9 @@ func (s *Server) getRelay(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	if store.NormalizeRuntime(p.GuestRuntime) != store.RuntimeErofs {
+		return noRelay(p.Slug)
+	}
 	out, err := s.relayState(r.Context(), p.ID, p.AgentRelay)
 	if err != nil {
 		return err
@@ -48,6 +59,9 @@ func (s *Server) putRelay(w http.ResponseWriter, r *http.Request) error {
 	p, err := s.userProject(r)
 	if err != nil {
 		return err
+	}
+	if store.NormalizeRuntime(p.GuestRuntime) != store.RuntimeErofs {
+		return noRelay(p.Slug)
 	}
 	var body struct {
 		On *bool `json:"on"`
@@ -63,6 +77,13 @@ func (s *Server) putRelay(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	obs.Logger(ctx, s.d.Log).Info("agent relay switched", "event", "agent_relay_set", "project_id", p.ID.String(), "on", *body.On)
+	// A running machine gets the switch at once, with its trigger set
+	// (I-1786): from this process when it holds the host's stream, and
+	// through the grpc process's NOTIFY otherwise (I-1162).
+	s.pushTriggers(r, p)
+	if _, err := s.d.Pool.Exec(ctx, "select pg_notify($1, $2)", triggers.SetChannel, p.ID.String()); err != nil {
+		obs.Logger(ctx, s.d.Log).Warn("agent relay switch not pushed", "event", "agent_relay_set", "project_id", p.ID.String())
+	}
 	out, err := s.relayState(ctx, p.ID, *body.On)
 	if err != nil {
 		return err

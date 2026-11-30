@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,16 @@ func TestAgentRelaySwitchAndCount(t *testing.T) {
 	pid := r.body["id"].(string)
 	if op := e.waitOp(t, r); op.State != "done" {
 		t.Fatalf("create: %+v", op.Error)
+	}
+	// A machine on the NixOS base has no relay: both routes say so.
+	if g := e.do(t, tok, "GET", "/projects/"+pid+"/relay", nil); g.status != 409 || errCode(g) != "conflict" || !strings.Contains(string(g.raw), "runs the NixOS base, which has no agent relay") {
+		t.Fatalf("nix get: %d %s", g.status, g.raw)
+	}
+	if g := e.do(t, tok, "PUT", "/projects/"+pid+"/relay", map[string]any{"on": false}); g.status != 409 {
+		t.Fatalf("nix put: %d %s", g.status, g.raw)
+	}
+	if _, err := e.h.Pool.Exec(ctx, "update projects set guest_runtime = 'erofs' where id = $1", pid); err != nil {
+		t.Fatal(err)
 	}
 	if pj := e.lastProjectJSON(t, pid); pj["agent_relay"] != true {
 		t.Fatalf("create project_json: %v", pj)
@@ -64,7 +75,11 @@ func TestAgentRelaySwitchAndCount(t *testing.T) {
 	if x := e.do(t, other, "GET", "/projects/"+pid+"/relay", nil); x.status != 404 {
 		t.Fatalf("another account: %d %s", x.status, x.raw)
 	}
-	// The next start carries the switch.
+	// The next start carries the switch in project_json too (the start
+	// path is the Nix one here; the erofs start writes the same file).
+	if _, err := e.h.Pool.Exec(ctx, "update projects set guest_runtime = 'nix' where id = $1", pid); err != nil {
+		t.Fatal(err)
+	}
 	if s := e.do(t, tok, "POST", "/projects/"+pid+"/stop", nil); s.status != 202 && s.status != 200 {
 		t.Fatalf("stop: %d %s", s.status, s.raw)
 	} else if op := e.waitOp(t, s); op.State != "done" {

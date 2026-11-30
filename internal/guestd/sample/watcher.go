@@ -250,6 +250,8 @@ type Watcher struct {
 	runWindows func() map[string]bool
 	// self is the guestd binary `claude-inbox` runs from (SetSelf).
 	self string
+	// sayObs hears each say's fate (SetSayObserver, I-1786).
+	sayObs SayObserver
 	// panesRead is set after the first good read of tmux (windowState.born).
 	panesRead bool
 	// sessionsBody is what sessionsFile last got, so a refresh writes it

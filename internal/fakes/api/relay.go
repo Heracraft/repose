@@ -24,10 +24,19 @@ func (f *Fake) relayState(p *project) map[string]any {
 	return map[string]any{"on": !p.relayOff, "messages_24h": n}
 }
 
+// noRelay is the api's refusal for a machine on the NixOS base, which
+// has no relay.
+func noRelay(p *project) *apiError {
+	return errf("conflict", "%s runs the NixOS base, which has no agent relay", p.Slug).withDetail(map[string]any{"reason": "no_relay"})
+}
+
 func (f *Fake) getRelay(w http.ResponseWriter, r *http.Request) *apiError {
 	p, e := f.project(userFrom(r), r.PathValue("id"))
 	if e != nil {
 		return e
+	}
+	if p.GuestRuntime != "erofs" {
+		return noRelay(p)
 	}
 	writeJSON(w, http.StatusOK, f.relayState(p))
 	return nil
@@ -37,6 +46,9 @@ func (f *Fake) putRelay(w http.ResponseWriter, r *http.Request) *apiError {
 	p, e := f.project(userFrom(r), r.PathValue("id"))
 	if e != nil {
 		return e
+	}
+	if p.GuestRuntime != "erofs" {
+		return noRelay(p)
 	}
 	var body struct {
 		On *bool `json:"on"`
@@ -62,4 +74,13 @@ func (f *Fake) AddRelayDelivery(id, sender string) {
 		return
 	}
 	p.events = append(p.events, &Event{ID: f.nextID(), TS: f.now(), Kind: "agent_prompted", Agent: "claude", Summary: sender, Source: "host"})
+}
+
+// SetGuestRuntime sets a project's runtime, nix or erofs (tests).
+func (f *Fake) SetGuestRuntime(id, runtime string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p := f.projects[id]; p != nil {
+		p.GuestRuntime = runtime
+	}
 }

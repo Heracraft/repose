@@ -1039,8 +1039,11 @@ func (x *Trigger) GetEnabled() bool {
 // SetTriggers carries the project's whole set, as WriteSecrets carries the
 // whole named set (DECISIONS I-1248). An empty list removes every trigger.
 type SetTriggers struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Triggers      []*Trigger             `protobuf:"bytes,1,rep,name=triggers,proto3" json:"triggers,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Triggers []*Trigger             `protobuf:"bytes,1,rep,name=triggers,proto3" json:"triggers,omitempty"`
+	// The agent relay's switch (DECISIONS I-1786); guestd keeps it in
+	// project.json. Absent leaves it as it is.
+	AgentRelay    *bool `protobuf:"varint,2,opt,name=agent_relay,json=agentRelay,proto3,oneof" json:"agent_relay,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1080,6 +1083,13 @@ func (x *SetTriggers) GetTriggers() []*Trigger {
 		return x.Triggers
 	}
 	return nil
+}
+
+func (x *SetTriggers) GetAgentRelay() bool {
+	if x != nil && x.AgentRelay != nil {
+		return *x.AgentRelay
+	}
+	return false
 }
 
 // WriteTriggerPrompt writes one trigger's prompt into the machine as dev
@@ -3216,9 +3226,12 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x04gate\x18\t \x01(\tR\x04gate\x12\x16\n" +
 	"\x06dedupe\x18\n" +
 	" \x01(\tR\x06dedupe\x12\x18\n" +
-	"\aenabled\x18\v \x01(\bR\aenabled\"D\n" +
+	"\aenabled\x18\v \x01(\bR\aenabled\"z\n" +
 	"\vSetTriggers\x125\n" +
-	"\btriggers\x18\x01 \x03(\v2\x19.repose.guestd.v1.TriggerR\btriggers\"}\n" +
+	"\btriggers\x18\x01 \x03(\v2\x19.repose.guestd.v1.TriggerR\btriggers\x12$\n" +
+	"\vagent_relay\x18\x02 \x01(\bH\x00R\n" +
+	"agentRelay\x88\x01\x01B\x0e\n" +
+	"\f_agent_relay\"}\n" +
 	"\x12WriteTriggerPrompt\x12\x18\n" +
 	"\atrigger\x18\x01 \x01(\tR\atrigger\x12\x18\n" +
 	"\aworkdir\x18\x02 \x01(\tR\aworkdir\x12\x1f\n" +
@@ -3504,6 +3517,7 @@ func file_repose_guestd_v1_guestd_proto_init() {
 		(*Envelope_Response)(nil),
 		(*Envelope_Notify)(nil),
 	}
+	file_repose_guestd_v1_guestd_proto_msgTypes[17].OneofWrappers = []any{}
 	file_repose_guestd_v1_guestd_proto_msgTypes[21].OneofWrappers = []any{
 		(*Request_Ping)(nil),
 		(*Request_Freeze)(nil),

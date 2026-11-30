@@ -262,7 +262,11 @@ func New(cfg Config) (*Server, error) {
 	// The agent relay delivers through say, so it reads the watcher, and
 	// its switch is project.json's (DECISIONS I-1786).
 	s.relay = relay.New(relay.Config{Source: s.watcher, ProcRoot: paths.Proc(),
-		IDsFile: filepath.Join(paths.RunDir(), "relay-ids.json"), Enabled: s.project.RelayOn, Now: cfg.Now, Log: log})
+		IDsFile: filepath.Join(paths.RunDir(), "relay-ids.json"), Enabled: s.project.RelayOn, Now: cfg.Now, Log: log,
+		Emit: func(agent, window, agentID, summary string) {
+			s.agentEventOf(agent, window, agentID, sample.KindAgentPrompted, summary)
+		}})
+	s.watcher.SetSayObserver(s.relay)
 	s.hooks.SetRelay(s.relay)
 	return s, nil
 }

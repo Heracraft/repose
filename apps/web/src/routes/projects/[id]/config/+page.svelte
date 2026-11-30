@@ -293,8 +293,8 @@
 		}
 	}
 
-	// From the machine's next start: the switch rides in project.json,
-	// which a start writes (I-1786).
+	// A running machine gets the switch at once, with its trigger set; a
+	// stopped one at its next start (I-1786).
 	async function toggleRelay(box: HTMLInputElement) {
 		if (!relay) return;
 		const next = box.checked;
@@ -441,7 +441,7 @@
 					Let the agents on this machine message each other
 				</label>
 				<span class="cfact" data-testid="relay-count"
-					>{relay.messages_24h} messages in the last 24 hours. A change applies from the next start.</span
+					>{relay.messages_24h} messages in the last 24 hours</span
 				>
 			</div>
 		{/if}

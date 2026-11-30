@@ -447,6 +447,10 @@ message Trigger {
 message SetTriggers {
   string guest_id = 1;
   repeated Trigger triggers = 2;
+  // The agent relay's machine switch (DECISIONS I-1786), which rides
+  // with the trigger set: both are project state the api pushes at every
+  // start and on change. Absent leaves the machine's switch as it is.
+  optional bool agent_relay = 3;
 }
 // WriteTriggerPrompt writes one trigger's prompt into the machine as dev
 // (DECISIONS I-1266), relayed to guestd's request of the same name. The

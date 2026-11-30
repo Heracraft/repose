@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // guestd stands in for the hook socket's relay routes.
@@ -129,5 +130,63 @@ func TestWaitCaps(t *testing.T) {
 		if got := int(WaitCap(client).Seconds()); got != want {
 			t.Errorf("WaitCap(%q) = %d, want %d", client, got, want)
 		}
+	}
+}
+
+// cr-relay pass 3 P2-1: notifications/cancelled ends the agent_wait it
+// names, so guestd's relay sees the caller go and keeps any event for the
+// next wait; the cancelled call gets no answer.
+func TestACancelledWaitEndsAtGuestd(t *testing.T) {
+	gone := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body) // guestd reads the request first, as here
+		<-r.Context().Done()
+		close(gone)
+	})
+	mux.HandleFunc("GET /relay/agents", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"agents":[]}`))
+	})
+	sock := guestd(t, mux)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	s := &Server{Socket: sock, Version: "test"}
+	go func() { _ = s.Serve(inR, outW); _ = outW.Close() }()
+	t.Cleanup(func() { _ = inW.Close() })
+	send := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = inW.Write(append(b, '\n'))
+	}
+	send(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": map[string]any{"name": "agent_wait", "arguments": map[string]any{"timeout_s": 30}}})
+	time.Sleep(100 * time.Millisecond)
+	send(map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": 7}})
+	select {
+	case <-gone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("guestd's wait was not ended by the cancel")
+	}
+	// The next answer on the wire is the next call's, not the cancelled one's.
+	send(map[string]any{"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": map[string]any{"name": "agents_list"}})
+	line, err := bufio.NewReader(outR).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(line), `"id":8`) {
+		t.Fatalf("answer = %s", line)
+	}
+}
+
+// P2-2: a wait whose connection breaks (guestd restarted) says so.
+func TestAWaitThroughARestartSaysSo(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, _ *http.Request) {
+		hj, _ := w.(http.Hijacker)
+		c, _, _ := hj.Hijack()
+		_ = c.Close() // guestd went away mid-wait
+	})
+	call := session(t, guestd(t, mux))
+	out, isErr := text(t, call(1, "tools/call", map[string]any{"name": "agent_wait", "arguments": map[string]any{"timeout_s": 5}}))
+	if !isErr || !strings.HasPrefix(out, "relay_restarted: ") {
+		t.Fatalf("= %q %v", out, isErr)
 	}
 }

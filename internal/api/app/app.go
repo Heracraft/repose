@@ -803,9 +803,10 @@ func (a *App) pushTriggers(ctx context.Context, projectID uuid.UUID) {
 	}
 	var guestID, hostID *uuid.UUID
 	var state string
+	var relay bool
 	if err := a.pool.QueryRow(ctx,
-		`select state, guest_id, host_id from projects where id = $1`, projectID).
-		Scan(&state, &guestID, &hostID); err != nil {
+		`select state, guest_id, host_id, agent_relay from projects where id = $1`, projectID).
+		Scan(&state, &guestID, &hostID, &relay); err != nil {
 		return
 	}
 	if state != "running" || guestID == nil || hostID == nil {
@@ -816,12 +817,7 @@ func (a *App) pushTriggers(ctx context.Context, projectID uuid.UUID) {
 		a.log.Error("trigger set", "event", "trigger_run", "err", err.Error())
 		return
 	}
-	cmd := &hostdv1.Command{
-		CommandId: store.NewID().String(),
-		Cmd: &hostdv1.Command_SetTriggers{SetTriggers: &hostdv1.SetTriggers{
-			GuestId: guestID.String(), Triggers: set,
-		}},
-	}
+	cmd := triggerSetCommand(*guestID, set, relay)
 	if err := a.hostMgr.Send(ctx, *hostID, cmd); err != nil {
 		// The set is state the api owns, not an event: the next start
 		// carries it, so a host that is away costs nothing but latency.
@@ -829,6 +825,18 @@ func (a *App) pushTriggers(ctx context.Context, projectID uuid.UUID) {
 		return
 	}
 	a.writeTriggerPrompts(ctx, projectID, *guestID, *hostID)
+}
+
+// triggerSetCommand is the push of a project's trigger set, which carries
+// the agent relay's switch too (I-1786): a changed switch reaches a
+// running machine with it, at once.
+func triggerSetCommand(guestID uuid.UUID, set []*hostdv1.Trigger, relay bool) *hostdv1.Command {
+	return &hostdv1.Command{
+		CommandId: store.NewID().String(),
+		Cmd: &hostdv1.Command_SetTriggers{SetTriggers: &hostdv1.SetTriggers{
+			GuestId: guestID.String(), Triggers: set, AgentRelay: &relay,
+		}},
+	}
 }
 
 // writeTriggerPrompts gives the machine every prompt a browser typed and

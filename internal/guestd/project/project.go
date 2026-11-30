@@ -251,6 +251,37 @@ func (h *Handler) writeProjectJSON(req *guestdv1.SetupProject) error {
 	return nil
 }
 
+// SetRelay writes the agent relay's switch into project.json, keeping
+// every other key as the file has it (DECISIONS I-1786): the api pushes
+// a change with the trigger set, so it reaches a running machine at
+// once, and RelayOn reads it at the next tool call. With no project.json
+// yet there is nothing to keep, and the start's own file carries it.
+func (h *Handler) SetRelay(on bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	b, err := os.ReadFile(h.paths.ProjectJSON())
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return sysdep.Errf(sysdep.CodeInternal, "project.json is not JSON")
+	}
+	if cur, ok := m["agent_relay"].(bool); (ok && cur == on) || (!ok && on) {
+		return nil
+	}
+	m["agent_relay"] = on
+	out, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return sysdep.Errf(sysdep.CodeInternal, "encode project.json: %w", err)
+	}
+	if err := sysdep.WriteFileAtomic(h.paths.ProjectJSON(), append(out, '\n'), 0o644, h.uid, h.gid); err != nil {
+		return sysdep.Errf(sysdep.CodeInternal, "write project.json: %w", err)
+	}
+	h.log.Info("agent relay switched", "event", "agent_relay_set", "on", on)
+	return nil
+}
+
 // writeEnvFile writes /etc/repose/env, sourced by /etc/profile.d/repose.sh (02).
 func (h *Handler) writeEnvFile(req *guestdv1.SetupProject) error {
 	var b strings.Builder

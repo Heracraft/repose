@@ -165,6 +165,9 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 	ready := saySendable(ws.state)
 	slug := w.slugs.Slug()
 	w.mu.Unlock()
+	if replaced {
+		w.sayDropped(prev.id, "a newer message to "+window+" took the place of yours before it went in")
+	}
 
 	out := SayOutcome{State: SayWaiting, Window: window, Replaced: replaced}
 	if ready {
@@ -377,11 +380,12 @@ func (w *Watcher) rememberSay(id string, out SayOutcome) {
 // refresh delivers on this refresh.
 func (w *Watcher) drainSays(ctx context.Context, slug string) {
 	w.mu.Lock()
-	var ready, gone []string
+	var ready, gone, goneIDs []string
 	for window := range w.pending {
 		ws, ok := w.windows[window]
 		if !ok {
 			// The window closed with the message still waiting.
+			goneIDs = append(goneIDs, w.pending[window].id)
 			delete(w.pending, window)
 			w.log.Info("message dropped", "event", "agent_prompted", "window", window, "reason", "window_gone")
 			gone = append(gone, window)
@@ -394,9 +398,10 @@ func (w *Watcher) drainSays(ctx context.Context, slug string) {
 	sort.Strings(ready)
 	w.mu.Unlock()
 
-	for _, window := range gone {
+	for i, window := range gone {
 		w.emit.AgentEvent(AgentOf(window), window, KindAgentNotPrompted,
 			window+" closed before your message went in")
+		w.sayDropped(goneIDs[i], window+" closed before your message went in")
 	}
 	for _, window := range ready {
 		w.deliverSay(ctx, slug, window, true)
@@ -454,6 +459,9 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 		// Replaced while this one was being typed; the newer message
 		// stands and this delivery's outcome is forgotten.
 		w.mu.Unlock()
+		if ok {
+			w.sayTyped(p.id)
+		}
 		return delivery{ok: ok}
 	}
 	if ok {
@@ -461,6 +469,7 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 		w.mu.Unlock()
 		w.log.Info("message delivered", "event", "agent_prompted", "agent", agent, "window", window)
 		w.emit.AgentEvent(agent, window, KindAgentPrompted, sender)
+		w.sayTyped(p.id)
 		return delivery{ok: true}
 	}
 	if err == nil && guardExit(res.ExitCode) {
@@ -475,6 +484,7 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 			"reason", CodeAtDialog, "dropped", true)
 		if drained {
 			w.emit.AgentEvent(agent, window, KindAgentNotPrompted, atDialog(slug, window, res.ExitCode).Error())
+			w.sayDropped(p.id, window+" is showing a dialog, so the message was not typed; its user has to answer it")
 		}
 		return delivery{dialog: res.ExitCode}
 	}
@@ -506,6 +516,7 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 			why = "your message is typed into " + window + " but was not sent; press Enter in its terminal"
 		}
 		w.emit.AgentEvent(agent, window, KindAgentNotPrompted, why)
+		w.sayDropped(p.id, why)
 	}
 	return delivery{}
 }

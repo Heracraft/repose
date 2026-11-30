@@ -65,7 +65,7 @@ func newRelayCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		word := map[bool]string{true: "on", false: "off"}[on]
 		root.AddCommand(&cobra.Command{
 			Use:               word + " [PROJECT]",
-			Short:             "Turn the agent relay " + word + " from the machine's next start",
+			Short:             "Turn the agent relay " + word,
 			Args:              projectArgs,
 			ValidArgsFunction: completeProject(env),
 			RunE: func(cmd *cobra.Command, args []string) error {
@@ -107,7 +107,7 @@ func RelayCmd(ctx context.Context, e *Env, projectArg string, set *bool) error {
 		return writeJSONOut(e.Out, st)
 	}
 	if set != nil {
-		_, _ = fmt.Fprintf(e.Out, "The agent relay is %s on %s from its next start.\n", onOff(st.On), project.Slug)
+		_, _ = fmt.Fprintf(e.Out, "The agent relay is now %s for %s.\n", onOff(st.On), project.Slug)
 		return nil
 	}
 	_, _ = fmt.Fprintf(e.Out, "%s: %d messages between agents in the last 24 hours\n", onOff(st.On), st.Messages24h)

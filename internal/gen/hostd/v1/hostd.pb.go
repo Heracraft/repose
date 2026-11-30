@@ -3156,9 +3156,13 @@ func (x *Trigger) GetEnabled() bool {
 // the whole named set (DECISIONS I-1248). An empty list removes every
 // trigger. hostd keeps none of it: the api re-sends it on every start.
 type SetTriggers struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	GuestId       string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
-	Triggers      []*Trigger             `protobuf:"bytes,2,rep,name=triggers,proto3" json:"triggers,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	GuestId  string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
+	Triggers []*Trigger             `protobuf:"bytes,2,rep,name=triggers,proto3" json:"triggers,omitempty"`
+	// The agent relay's machine switch (DECISIONS I-1786), which rides
+	// with the trigger set: both are project state the api pushes at every
+	// start and on change. Absent leaves the machine's switch as it is.
+	AgentRelay    *bool `protobuf:"varint,3,opt,name=agent_relay,json=agentRelay,proto3,oneof" json:"agent_relay,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3205,6 +3209,13 @@ func (x *SetTriggers) GetTriggers() []*Trigger {
 		return x.Triggers
 	}
 	return nil
+}
+
+func (x *SetTriggers) GetAgentRelay() bool {
+	if x != nil && x.AgentRelay != nil {
+		return *x.AgentRelay
+	}
+	return false
 }
 
 // WriteTriggerPrompt writes one trigger's prompt into the machine as dev
@@ -7333,10 +7344,13 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x04gate\x18\t \x01(\tR\x04gate\x12\x16\n" +
 	"\x06dedupe\x18\n" +
 	" \x01(\tR\x06dedupe\x12\x18\n" +
-	"\aenabled\x18\v \x01(\bR\aenabled\"^\n" +
+	"\aenabled\x18\v \x01(\bR\aenabled\"\x94\x01\n" +
 	"\vSetTriggers\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x124\n" +
-	"\btriggers\x18\x02 \x03(\v2\x18.repose.hostd.v1.TriggerR\btriggers\"\x98\x01\n" +
+	"\btriggers\x18\x02 \x03(\v2\x18.repose.hostd.v1.TriggerR\btriggers\x12$\n" +
+	"\vagent_relay\x18\x03 \x01(\bH\x00R\n" +
+	"agentRelay\x88\x01\x01B\x0e\n" +
+	"\f_agent_relay\"\x98\x01\n" +
 	"\x12WriteTriggerPrompt\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x18\n" +
 	"\atrigger\x18\x02 \x01(\tR\atrigger\x12\x18\n" +
@@ -7887,6 +7901,7 @@ func file_repose_hostd_v1_hostd_proto_init() {
 		(*HostMessage_Event)(nil),
 		(*HostMessage_Log)(nil),
 	}
+	file_repose_hostd_v1_hostd_proto_msgTypes[36].OneofWrappers = []any{}
 	file_repose_hostd_v1_hostd_proto_msgTypes[39].OneofWrappers = []any{
 		(*Command_CreateGuest)(nil),
 		(*Command_StartGuest)(nil),
