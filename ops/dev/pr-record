@@ -118,9 +118,14 @@ def check(text):
             faults.append("the Why part is empty")
         elif len(why_lines) > 3:
             faults.append(f"the Why part has {len(why_lines)} lines; three at most")
+    if text.count("**Why.**") > 1:
+        faults.append(f"the **Why.** line appears {text.count('**Why.**')} times; once")
     for p in PARTS:
-        if f"<summary>{p}</summary>" not in text:
+        n = text.count(f"<summary>{p}</summary>")
+        if n == 0:
             faults.append(f"no <details><summary>{p}</summary> part")
+        elif n > 1:
+            faults.append(f"the {p} part appears {n} times; once")
     rec = parse_record(text)
     if rec is None:
         faults.append("no ```record block")
@@ -211,27 +216,16 @@ def cmd_check(args):
     sys.exit(1 if faults else 0)
 
 
-TEMPLATE_TAIL = """
-**Why.**
-
-<details>
-<summary>In depth</summary>
-
-</details>
-
-<details>
-<summary>For agents</summary>
-
-</details>
-
-<details>
-<summary>Record</summary>
-
-```record
-```
-
-</details>
-"""
+# The template's parts in order, each appended by render only when the
+# body it was given lacks it: a body with its own Why, In depth and For
+# agents gets the Record alone, not a second empty copy of the rest
+# (PR 275 went up with one, 2026-11-30).
+TEMPLATE_PARTS = [
+    ("**Why.**", "\n**Why.**\n"),
+    ("<summary>In depth</summary>", "\n<details>\n<summary>In depth</summary>\n\n</details>\n"),
+    ("<summary>For agents</summary>", "\n<details>\n<summary>For agents</summary>\n\n</details>\n"),
+    ("<summary>Record</summary>", "\n<details>\n<summary>Record</summary>\n\n```record\n```\n\n</details>\n"),
+]
 
 
 def cmd_render(args):
@@ -248,10 +242,10 @@ def cmd_render(args):
         opts[k] = v
     body = sys.stdin.read() if not sys.stdin.isatty() else ""
     if parse_record(body) is None:
-        if "<summary>Record</summary>" not in body:
-            body = body.rstrip("\n") + "\n" + TEMPLATE_TAIL
-        else:
+        if "<summary>Record</summary>" in body:
             body = body.replace("<summary>Record</summary>", "<summary>Record</summary>\n\n```record\n```", 1)
+        else:
+            body = body.rstrip("\n") + "\n" + "".join(part for marker, part in TEMPLATE_PARTS if marker not in body)
     rec = parse_record(body) or {}
     for k in FIELDS:
         if k in opts:
