@@ -212,7 +212,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := h.cfg.API.WebhookWake(r.Context(), route.ProjectID); err != nil {
 			h.cfg.Log.Warn("machine did not wake for a delivery", "event", "guest_wake_fail",
 				"project_id", route.ProjectID, "route_id", route.RouteID, "err", err.Error())
-			h.refuse(w, d, http.StatusServiceUnavailable, "wake_failed", "repose: the machine is frozen and did not wake", 30)
+			h.refuse(w, d, http.StatusServiceUnavailable, "wake_failed", "repose: the machine did not wake", 30)
 			return
 		}
 		h.states.invalidate(route.ProjectID)

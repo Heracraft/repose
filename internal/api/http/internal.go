@@ -133,7 +133,7 @@ func (s *Server) internalWake(w http.ResponseWriter, r *http.Request) error {
 	}
 	res, err := s.d.Resting.Wake(r.Context(), pid, reason)
 	if err != nil {
-		// The machine is frozen and did not wake: a failure, and the one
+		// The machine is paused or frozen and did not wake: a failure, and the one
 		// thing about a pause the user is told (the brief's S6). The
 		// metric is raised inside resting.Wake, where every caller of it
 		// passes -- this route is one of four (I-822).

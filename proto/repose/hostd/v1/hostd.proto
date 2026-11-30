@@ -771,6 +771,13 @@ message GuestSample {
   // user's unlocked session (I-1662). Empty otherwise and from every other
   // hostd.
   string waits_for = 23;
+  // The tier of a resting guest's rest (DECISIONS I-1818): "paused" while
+  // its vCPUs are stopped and its memory held, so it wakes in under a
+  // second; "frozen" once its memory is saved to disk, encrypted, and the
+  // host has its RAM back, so its wake reads the save first (a thaw).
+  // Empty when the guest is not resting, and from a hostd older than
+  // I-1818, which the api reads as "paused".
+  string resting_tier = 24;
 }
 message HostSample { uint64 mem_free = 1; uint64 pool_free = 2; double load1 = 3; uint32 builds_running = 4; }
 message Samples { int64 ts = 1; repeated GuestSample guests = 2; HostSample host = 3; }

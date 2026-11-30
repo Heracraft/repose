@@ -119,9 +119,9 @@ A session from the app runs with the machine's [permission mode](#permissions), 
 
 Claude Code's own settings win over repose's: `disableRemoteControl` or `remoteControlAtStartup: false` in your laptop's `~/.claude/settings.json`, which `run` [copies to the machine](#your-agent-setup-comes-along), stops all of this whatever `remote_control` says. Remote Control needs a claude.ai subscription: a `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` secret can't use it, and repose starts nothing when either is set. On a Team or Enterprise plan an Owner has to turn Remote Control on first.
 
-A [frozen machine](/docs/lifecycle#frozen-machines) is offline in the app, and nothing you do there wakes it.
+A [paused or frozen machine](/docs/lifecycle#paused-and-frozen-machines) is offline in the app, and nothing you do there wakes it.
 
-Decisions you want to make while you're away still go through `repose-ask`: a question asked inside Claude lets the machine freeze 15 minutes later, and your answer waits until something wakes it.
+Decisions you want to make while you're away still go through `repose-ask`: a question asked inside Claude lets the machine pause 15 minutes later, and your answer waits until something wakes it.
 
 ## Let it ask you
 

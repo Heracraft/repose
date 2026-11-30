@@ -414,6 +414,6 @@ test('an Ubuntu machine lets its agents message each other, and the switch is ke
 
 	const nix = await makeProject('relay-nix', 'nix');
 	await page.goto(`/projects/${nix.id}/config`);
-	await expect(page.getByText('Never freeze this machine')).toBeVisible();
+	await expect(page.getByText('Never pause this machine')).toBeVisible();
 	await expect(page.getByTestId('relay-switch')).toHaveCount(0);
 });

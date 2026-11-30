@@ -40,6 +40,7 @@
 	import { errorText } from '$lib/api/errors';
 	import { VIEW_RETRIES, viewEnded } from '$lib/browserView';
 	import type { Project } from '$lib/api/types';
+	import { restTier } from '$lib/frozen';
 
 	/** The socket a connect opens, so a test can close one without a server. */
 	type SocketOpener = (url: string) => WebSocket;
@@ -206,7 +207,7 @@
 		}
 		if (dropped) return;
 		if (ticket.resting) {
-			stop(`${project.slug} is frozen, so its screen is off.`);
+			stop(`${project.slug} is ${restTier(project) ?? 'paused'}, so its screen is off.`);
 			return;
 		}
 		const url = viewStreamUrl(ticket.stream_path);

@@ -12,6 +12,7 @@ import (
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/ch"
+	"github.com/heracraft/repose/internal/hostd/park"
 	"github.com/heracraft/repose/internal/hostd/state"
 )
 
@@ -23,19 +24,67 @@ import (
 // about resting is unchanged: the resting mark, the api's terms, the
 // timer wake, the refusals. A host without RestBySave pauses, as always.
 
+//
+// On Linux (DECISIONS I-1818) the same two steps are the paused and
+// frozen tiers of a rest: a machine paused past the freeze line
+// (Deps.RestSaveAfter, hostd's --freeze-after) is saved the same way, but
+// Cloud Hypervisor's snapshot is the guest's memory in the clear, so with
+// Deps.RestEncrypted the save is written to an encrypted image volume of
+// its own, made as the park's is (park.Image, dm-crypt under a key the
+// park's Sealer wraps), and its record (park.Record, in
+// ParkConfig.RestRecordDir) holds the wrapped key. The save stays until
+// the machine wakes or is destroyed; the 6-hour age limit of the park's
+// image does not apply to it (the owner's ruling on ENG-290, I-1818).
+
 // restDir holds a guest's rest save: inside its directory, beside the
-// park's image.
+// park's image. On Linux it is the mount point of the save's image volume.
 func (m *Manager) restDir(id string) string { return filepath.Join(m.guestDir(id), "rest") }
+
+// restImageName is the name a rest save's image volume is made under: the
+// park.Image names derived from it are frz-rst-<id> and
+// repose-frz-rst-<id>, which a park image (frz-<id>) never is, and which
+// the park's sweep leaves alone (sweepImageVolumes).
+func restImageName(id string) string { return restImagePrefix + id }
+
+const restImagePrefix = "rst-"
+
+// restRecords is where a Linux rest save's records live (one per guest).
+func (m *Manager) restRecords() park.Store { return park.Store{Dir: m.cfg.Park.RestRecordDir} }
 
 // restSaved reports whether a guest rests as a save file, with no
 // hypervisor running: reconcile and the unit monitor read it as resting,
-// not as a hypervisor that died.
+// not as a hypervisor that died. It is the frozen tier of a rest
+// (DECISIONS I-1818).
 func (m *Manager) restSaved(g *state.Guest) bool {
 	if m.d.RestBySave == nil || g.Resting == nil {
 		return false
 	}
+	if m.d.RestEncrypted {
+		r, err := m.restRecords().Get(g.GuestID)
+		return err == nil && r != nil && r.State == park.StateComplete
+	}
 	_, err := os.Stat(filepath.Join(m.restDir(g.GuestID), "repose-vm.json"))
 	return err == nil
+}
+
+// The tiers of a rest (GuestSample.resting_tier, DECISIONS I-1818):
+// paused holds the machine's memory and wakes in under a second; frozen
+// has its memory saved to disk, encrypted, and gives the host its RAM
+// back, and takes longer to wake (a thaw).
+const (
+	TierPaused = "paused"
+	TierFrozen = "frozen"
+)
+
+// restTier is a resting guest's tier, "" for one that is not resting.
+func (m *Manager) restTier(g *state.Guest) string {
+	if g.Resting == nil && m.restingMark(g.GuestID) == nil {
+		return ""
+	}
+	if m.restSaved(g) {
+		return TierFrozen
+	}
+	return TierPaused
 }
 
 // restPause is the idle pause's hypervisor step: vm.pause, and on a host
@@ -61,6 +110,9 @@ func (m *Manager) restPause(ctx context.Context, g *state.Guest, sock string) er
 // giving its memory back. A save that fails leaves it paused, which is a
 // rest as before; it reports whether the guest now rests as a save.
 func (m *Manager) saveRest(ctx context.Context, g *state.Guest, sock string) bool {
+	if m.d.RestEncrypted {
+		return m.freezeRest(ctx, g, sock)
+	}
 	fz, ok := m.d.CH.(ch.Parker)
 	if !ok {
 		return false
@@ -124,6 +176,9 @@ func (m *Manager) restResume(ctx context.Context, g *state.Guest, sock string) e
 func (m *Manager) restoreRest(ctx context.Context, g *state.Guest, sock string) (time.Duration, error) {
 	if !m.restoreRoom(g, 0) {
 		return 0, ErrNoRoomToRestore
+	}
+	if m.d.RestEncrypted {
+		return m.thawRest(ctx, g, sock)
 	}
 	t0 := m.d.Now()
 	dir := m.guestDir(g.GuestID)
@@ -328,59 +383,6 @@ const (
 	SessionLocked   = "locked"
 	SessionNone     = "none"
 )
-
-// ReasonRestTooLong is the stop reason of a machine whose rest save
-// passed the park's age limit while the Mac could not restore it: its
-// memory is gone and its next start boots it (DECISIONS I-1682).
-const ReasonRestTooLong = "rested as a save more than 6 hours while this Mac was locked; it starts fresh"
-
-// ExpireRestSaves applies the park's age limit (6 hours, I-653) to rest
-// saves, which hold a guest's memory on disk as a park image does: one
-// that old is restored into a paused machine where the session can read
-// it, so its memory stays in memory and the file goes; where it cannot,
-// the file is removed and the machine stopped with ReasonRestTooLong.
-func (m *Manager) ExpireRestSaves(ctx context.Context) {
-	gs, err := m.d.State.ListGuests()
-	if err != nil {
-		return
-	}
-	maxAge := m.fcfg().MaxAge
-	for _, g := range gs {
-		if !m.restSaved(g) {
-			continue
-		}
-		st, err := os.Stat(filepath.Join(m.restDir(g.GuestID), "repose-vm.json"))
-		if err != nil || m.d.Now().Sub(st.ModTime()) <= maxAge {
-			continue
-		}
-		id := g.GuestID
-		l := m.wakeLock(id)
-		l.Lock()
-		cur, gerr := m.getGuest(id)
-		if gerr != nil || !m.restSaved(cur) {
-			l.Unlock()
-			continue
-		}
-		if cr := m.d.Park.CanRestore; cr == nil || cr(ctx) {
-			_, rerr := m.restoreRest(ctx, cur, ch.APISocket(m.guestDir(id)))
-			if rerr == nil {
-				m.log(cur).Info("rest save past the age limit restored; the machine rests paused", "event", "guest_resting")
-				l.Unlock()
-				continue
-			}
-			m.log(cur).Warn("rest save past the age limit not restored", "event", "guest_resting", "err", rerr.Error())
-		}
-		_ = os.RemoveAll(m.restDir(id))
-		m.teardown(ctx, cur)
-		cur.Resting = nil
-		if err := m.setState(cur, StateStopped, ReasonRestTooLong); err != nil {
-			m.log(cur).Warn("rest save past the age limit: machine not stopped", "event", "guest_resting", "err", err.Error())
-		} else {
-			m.log(cur).Warn("rest save past the age limit removed; its memory is not kept", "event", "guest_resting")
-		}
-		l.Unlock()
-	}
-}
 
 // WakeTap wakes the resting guest behind a switch port: what a Mac's
 // userspace switch calls when a connection arrives for a guest whose VM

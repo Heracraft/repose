@@ -4,8 +4,10 @@
   Colour only where the user is needed: amber for "needs you", red for
   "went wrong". Running is a filled ink dot, a step under way pulses with a
   halo (still under reduced motion), stopped is a hollow 3:1 ring. A frozen
-  machine (I-683) shows the snowflake and "frozen" in the ice ink in
-  place of the dot and "running". data-state and data-tone let
+  machine (I-683, I-1818: its memory saved to disk) shows the snowflake and
+  "frozen" in the ice ink in place of the dot and "running"; a paused one
+  (memory held, I-1818) is lighter: a muted dot and "paused", no frost.
+  data-state and data-tone let
   a stylesheet or a test read the state without this component knowing.
 -->
 <script lang="ts">
@@ -15,11 +17,14 @@
 	let {
 		state,
 		frozen = false,
+		paused = false,
 		silent = false
 	}: {
 		state: GuestState;
-		/** A running machine frozen while idle (I-683). */
+		/** A running machine frozen while idle (I-683, I-1818). */
 		frozen?: boolean;
+		/** A running machine paused while idle: its memory held (I-1818). */
+		paused?: boolean;
 		/** A running machine that has stopped answering (I-1652): red,
 		 * and the word says so, as `repose ls` does (I-1658). */
 		silent?: boolean;
@@ -58,6 +63,13 @@
 		<Snowflake size={13} />
 		<span>frozen</span>
 	</span>
+{:else if paused && state === 'running'}
+	<!-- The lighter tier (I-1818): no snowflake and no ice, since nothing
+	     is frozen; the state is the title and accessible name, as above. -->
+	<span class="state paused" data-state={state} data-paused="" title={`${state}, paused`} aria-label={`${state}, paused`}>
+		<span class="hk-dot hk-dot--idle" data-tone="idle" aria-hidden="true"></span>
+		<span>paused</span>
+	</span>
 {:else if silent && state === 'running'}
 	<span class="state" data-state={state} data-silent="">
 		<span class="hk-dot hk-dot--err" data-tone="err" aria-hidden="true"></span>
@@ -79,5 +91,8 @@
 	.frozen {
 		gap: 0.375rem;
 		color: var(--hk-ice-ink);
+	}
+	.paused {
+		color: var(--hk-text-2);
 	}
 </style>

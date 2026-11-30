@@ -226,7 +226,7 @@ export const patchProject = (
 		hold_base_updates?: boolean;
 		agent_default?: string;
 		personal_opt_out?: boolean;
-		/** Never freeze this machine while it is idle (I-818, I-826). */
+		/** Never pause (and so never freeze) this machine while it is idle (I-818, I-826, I-1818). */
 		keep_awake?: boolean;
 		/** null keeps a temporary machine, as `repose keep` does (I-347, api.md). */
 		expires_at?: null;

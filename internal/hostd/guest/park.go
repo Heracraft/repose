@@ -118,6 +118,10 @@ type ParkConfig struct {
 	// not finish (a failed snapshot, or hostd restarted mid-park) is
 	// retried until it runs again. Default 2 min.
 	ResumeWait time.Duration
+	// RestRecordDir holds one record per guest resting frozen, its save
+	// on an encrypted volume (restfreeze.go, DECISIONS I-1818):
+	// /var/lib/repose/hostd/rest on a host. Empty freezes nothing.
+	RestRecordDir string
 }
 
 func (c ParkConfig) withDefaults() ParkConfig {
@@ -1473,7 +1477,9 @@ func (m *Manager) sweepImageVolumes(ctx context.Context, ids []string) {
 		// park.LVName's prefix, which stays `frz-` on purpose (I-1002):
 		// this is the match that would silently stop finding leftovers.
 		id, ok := strings.CutPrefix(v, "frz-")
-		if !ok || have[id] {
+		if !ok || have[id] || strings.HasPrefix(id, restImagePrefix) {
+			// frz-rst-<id> is a frozen guest's rest save, which its own
+			// records claim (settleRestSaves, DECISIONS I-1818).
 			continue
 		}
 		m.discardImage(ctx, id, "no record")
@@ -1818,42 +1824,8 @@ func (m *Manager) restoreGuest(ctx context.Context, g *state.Guest, rec *park.Re
 		phases = append(phases, name+"_ms", now.Sub(t0).Milliseconds())
 		t0 = now
 	}
-	if err := m.prepareGuestDir(dir); err != nil {
+	if err := m.restoreSurroundings(ctx, g, rec.AuthShare, phase); err != nil {
 		return err
-	}
-	if err := m.d.Net.AddTap(ctx, g.Tap); err != nil {
-		return fmt.Errorf("tap: %w", err)
-	}
-	m.resetCursor(g.GuestID)
-	if err := m.d.Net.AddGuestRules(ctx, g.GuestID, g.IP, g.MAC, g.Tap); err != nil {
-		return fmt.Errorf("guest rules: %w", err)
-	}
-	m.baselineEgress(ctx, g.GuestID)
-	if err := m.d.Net.Shape(ctx, g.Tap, m.cfg.EgressMbit, m.cfg.DownloadMbit); err != nil {
-		return fmt.Errorf("shape: %w", err)
-	}
-	phase("net")
-	// An erofs guest has no store share or store view to bring back: its
-	// root is the bundle's rootfs.erofs, a disk in the image (I-1480).
-	if !isErofs(g) {
-		vcfg := virtiofs.Config{SharedDir: m.cfg.StoreExport, User: m.cfg.VirtiofsUser, Group: m.cfg.VirtiofsUser, SocketGroup: m.cfg.GuestUser, Binary: m.cfg.VirtiofsBinary}
-		if err := virtiofs.Start(ctx, m.d.Systemd, vcfg, g.GuestID, ch.VirtiofsSocket(dir)); err != nil {
-			return fmt.Errorf("virtiofsd: %w", err)
-		}
-		if err := m.waitSocket(ctx, virtiofs.Unit(g.GuestID), ch.VirtiofsSocket(dir)); err != nil {
-			return fmt.Errorf("virtiofsd: %w", err)
-		}
-		phase("virtiofsd")
-		if err := m.extendView(ctx, g.GuestID, m.viewClosures(g)); err != nil {
-			return fmt.Errorf("store view: %w", err)
-		}
-		phase("store_view")
-	}
-	if rec.AuthShare && !m.startAuthShare(ctx, g, dir) {
-		return errors.New("the login share the image has did not start")
-	}
-	for _, s := range []string{"ch.sock", "vsock.sock"} {
-		_ = os.Remove(filepath.Join(dir, s)) // the hypervisor makes them anew; a stale one fails its bind
 	}
 	props := GuestUnitProps(m.classOf(g.Class), m.cfg.GuestUser, m.cfg.GuestsDir, dir, m.d.LVM.DevPath(VolumeName(g.GuestID)), m.unitBundle(g))
 	argv := ch.RestoreArgs(dir, m.snapDir(g.GuestID))
@@ -1914,6 +1886,53 @@ func (m *Manager) restoreGuest(ctx context.Context, g *state.Guest, rec *park.Re
 		return err
 	}
 	m.rankOOM(ctx)
+	return nil
+}
+
+// restoreSurroundings brings back what a guest's hypervisor needs around
+// it before a restore, as boot makes it: the guest directory, the tap,
+// its rules and shape, the store share and view, and the login share when
+// the image has one; stale sockets go. The park's restore and a frozen
+// guest's thaw (restfreeze.go) share it.
+func (m *Manager) restoreSurroundings(ctx context.Context, g *state.Guest, authShare bool, phase func(string)) error {
+	dir := m.guestDir(g.GuestID)
+	if err := m.prepareGuestDir(dir); err != nil {
+		return err
+	}
+	if err := m.d.Net.AddTap(ctx, g.Tap); err != nil {
+		return fmt.Errorf("tap: %w", err)
+	}
+	m.resetCursor(g.GuestID)
+	if err := m.d.Net.AddGuestRules(ctx, g.GuestID, g.IP, g.MAC, g.Tap); err != nil {
+		return fmt.Errorf("guest rules: %w", err)
+	}
+	m.baselineEgress(ctx, g.GuestID)
+	if err := m.d.Net.Shape(ctx, g.Tap, m.cfg.EgressMbit, m.cfg.DownloadMbit); err != nil {
+		return fmt.Errorf("shape: %w", err)
+	}
+	phase("net")
+	// An erofs guest has no store share or store view to bring back: its
+	// root is the bundle's rootfs.erofs, a disk in the image (I-1480).
+	if !isErofs(g) {
+		vcfg := virtiofs.Config{SharedDir: m.cfg.StoreExport, User: m.cfg.VirtiofsUser, Group: m.cfg.VirtiofsUser, SocketGroup: m.cfg.GuestUser, Binary: m.cfg.VirtiofsBinary}
+		if err := virtiofs.Start(ctx, m.d.Systemd, vcfg, g.GuestID, ch.VirtiofsSocket(dir)); err != nil {
+			return fmt.Errorf("virtiofsd: %w", err)
+		}
+		if err := m.waitSocket(ctx, virtiofs.Unit(g.GuestID), ch.VirtiofsSocket(dir)); err != nil {
+			return fmt.Errorf("virtiofsd: %w", err)
+		}
+		phase("virtiofsd")
+		if err := m.extendView(ctx, g.GuestID, m.viewClosures(g)); err != nil {
+			return fmt.Errorf("store view: %w", err)
+		}
+		phase("store_view")
+	}
+	if authShare && !m.startAuthShare(ctx, g, dir) {
+		return errors.New("the login share the image has did not start")
+	}
+	for _, s := range []string{"ch.sock", "vsock.sock"} {
+		_ = os.Remove(filepath.Join(dir, s)) // the hypervisor makes them anew; a stale one fails its bind
+	}
 	return nil
 }
 

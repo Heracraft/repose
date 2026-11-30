@@ -143,14 +143,18 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}
 	})
-	// {project_id, minutes}: the project is frozen since that many minutes
-	// ago; minutes < 0 clears it (the mock of DECISIONS I-683).
+	// {project_id, minutes, tier?}: the project rests since that many
+	// minutes ago, paused, or frozen with tier "frozen" (DECISIONS
+	// I-1818); minutes < 0 clears it (the mock of DECISIONS I-683).
 	mux.HandleFunc("POST /resting", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ProjectID string `json:"project_id"`
 			Minutes   int    `json:"minutes"`
-			// Saved: resting as a save on a Mac (I-1690 amendment).
-			Saved bool `json:"saved"`
+			// Saved: resting as a save on a Mac (I-1690 amendment), which
+			// is the frozen tier; Tier "frozen" says the same for a
+			// machine on any host (DECISIONS I-1818).
+			Saved bool   `json:"saved"`
+			Tier  string `json:"tier"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -164,7 +168,7 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		if err := f.SetResting(body.ProjectID, since); err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 		}
-		f.SetRestSaved(body.ProjectID, body.Saved)
+		f.SetRestSaved(body.ProjectID, body.Saved || body.Tier == "frozen")
 	})
 	// {project_id, minutes}: the machine was parked that many minutes ago
 	// on a Mac and waits for its user to log in; minutes < 0 clears it

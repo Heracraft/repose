@@ -93,6 +93,7 @@ func options(fs *flag.FlagSet) *app.Options {
 	fs.BoolVar(&o.NoWG, "no-wg", false, "accepted for one release and ignored: hostd writes host.json only and the host renders wg0.conf from it (DECISIONS I-137)")
 	fs.StringVar(&o.Substituters, "substituters", "", "nix substituters for builds, space separated (default cache.nixos.org; the host module adds the overlay cache)")
 	fs.StringVar(&o.LogLevel, "log-level", "info", "log level: debug, info, notice, warn, error")
+	fs.DurationVar(&o.FreezeAfter, "freeze-after", time.Hour, "the freeze line: a machine resting paused this long is frozen, its memory saved to disk encrypted and its RAM given back, where the park has a key to wrap the save's key with (DECISIONS I-1818); 0 keeps every rest a pause")
 	fs.BoolVar(&o.PauseIdle, "pause-idle", false, "rest a guest nobody is using: its vCPUs stop and its memory stays resident, and anything that reaches the machine wakes it (DECISIONS I-818). Off until a host is measured: a plain vm.pause and vm.resume of a guest with two vhost-user devices has not been")
 	fs.BoolVar(&o.Burst, "burst", false, "let a guest use cores above the base its class sells whenever the host has them: guests boot at their class ceiling and run uncapped, a busy host is shared by class weight, and a guest past its account's allowance or resting is held at its base (DECISIONS I-1126, I-1798)")
 	fs.Float64Var(&o.BurstGate, "burst-gate", 0, "unused since I-1798, which shares the CPU by the guests' weights; accepted so an older host configuration still starts")

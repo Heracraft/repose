@@ -316,8 +316,8 @@ func (e *Env) ownHostsFor(ctx context.Context, projects []Project) map[string]Ho
 // `docker context ls` marks the current context (I-616).
 func writeProjectsTableHere(w io.Writer, projects []Project, here string, own map[string]Host) {
 	now := time.Now()
-	// The STATE cell carries `frozen` for a machine the api has paused
-	// (I-826); it is not a column of its own, and the UP cell keeps the
+	// The STATE cell carries `paused` or `frozen` for a machine the api
+	// rests (I-826, I-1818); it is not a column of its own, and the UP cell keeps the
 	// uptime, which a pause does not change.
 	// HOST, where the machine runs (I-1392), is a column only while a
 	// machine of the account's own hardware is listed: the host is the
@@ -753,7 +753,7 @@ func diskFullCell(p *Project) string {
 }
 
 // statusFirstLineMux is the header: the name, the state with its uptime,
-// `frozen` while the machine rests (I-826), the size, and herdr when it
+// `paused` or `frozen` while the machine rests (I-826, I-1818), the size, and herdr when it
 // runs the terminals (tmux is not named). The
 // running hours it ended with since I-289 cost nothing on a plan, so they
 // are gone (I-616); the agents have their own row.
@@ -762,10 +762,11 @@ func statusFirstLineMux(p *Project, mux string) string {
 	if up := uptime(p); up != "" {
 		state += " " + up
 	}
-	// Frozen is its own word after the uptime, which a pause does not
-	// change, so neither reads as the other's figure (I-826).
-	if frozen(p) {
-		state += "  " + frozenWord
+	// The rest's tier is its own word after the uptime, which a rest
+	// does not change, so neither reads as the other's figure (I-826,
+	// I-1818).
+	if w := restWord(p); w != "" {
+		state += "  " + w
 	}
 	if parked(p) {
 		state += "  " + parkedWord
@@ -951,10 +952,10 @@ func waitAge(p *Project, a AgentSignal, now time.Time) string {
 
 // staleMark is "?" after agent states read from a sample older than
 // signalFresh, as ps marks them (I-634): the agent may have moved on.
-// A frozen machine's processes cannot move on, so its states are never
+// A resting machine's processes cannot move on, so its states are never
 // marked, however old the sample (I-826).
 func staleMark(p *Project, now time.Time) string {
-	if frozen(p) {
+	if resting(p) {
 		return ""
 	}
 	if p.Signals != nil && p.Signals.SampledAt != nil && now.Sub(*p.Signals.SampledAt) >= signalFresh {

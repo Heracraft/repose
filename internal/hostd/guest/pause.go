@@ -464,6 +464,15 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 		stale, _ = m.session(id)
 	}
 	if err := m.restResume(ctx, g, sock); err != nil {
+		if errors.Is(err, ErrRestSaveLost) {
+			// The frozen machine's save is gone for good (DECISIONS
+			// I-1818): it is stopped, said why, and its next start boots
+			// it, rather than left resting on a save no wake can read.
+			m.countWakeFailed("save_lost")
+			m.loseRest(ctx, g)
+			m.Warn("guest_wake_failed", "guest "+id+": its saved memory could not be read back")
+			return nil, errf(CodeGuestUnresponsive, "%s", ReasonRestSaveLost)
+		}
 		m.countWakeFailed("resume")
 		m.Warn("guest_wake_failed", "guest "+id+": the hypervisor did not resume")
 		m.log(g).Error("wake failed", "event", "guest_resting", "phase", "resume", "err", err.Error())

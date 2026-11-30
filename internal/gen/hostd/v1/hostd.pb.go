@@ -5776,7 +5776,14 @@ type GuestSample struct {
 	// it is in one and nobody is logged in; VZ reads a save only in the
 	// user's unlocked session (I-1662). Empty otherwise and from every other
 	// hostd.
-	WaitsFor      string `protobuf:"bytes,23,opt,name=waits_for,json=waitsFor,proto3" json:"waits_for,omitempty"`
+	WaitsFor string `protobuf:"bytes,23,opt,name=waits_for,json=waitsFor,proto3" json:"waits_for,omitempty"`
+	// The tier of a resting guest's rest (DECISIONS I-1818): "paused" while
+	// its vCPUs are stopped and its memory held, so it wakes in under a
+	// second; "frozen" once its memory is saved to disk, encrypted, and the
+	// host has its RAM back, so its wake reads the save first (a thaw).
+	// Empty when the guest is not resting, and from a hostd older than
+	// I-1818, which the api reads as "paused".
+	RestingTier   string `protobuf:"bytes,24,opt,name=resting_tier,json=restingTier,proto3" json:"resting_tier,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5968,6 +5975,13 @@ func (x *GuestSample) GetVm() *VmSize {
 func (x *GuestSample) GetWaitsFor() string {
 	if x != nil {
 		return x.WaitsFor
+	}
+	return ""
+}
+
+func (x *GuestSample) GetRestingTier() string {
+	if x != nil {
+		return x.RestingTier
 	}
 	return ""
 }
@@ -7626,7 +7640,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x06agents\x18\x03 \x03(\v2\x1a.repose.hostd.v1.AgentProcR\x06agents\x12+\n" +
 	"\x11docker_containers\x18\x04 \x01(\rR\x10dockerContainers\x12\x1b\n" +
 	"\tguestd_ok\x18\x05 \x01(\bR\bguestdOk\x12&\n" +
-	"\x0flast_input_unix\x18\x06 \x01(\x04R\rlastInputUnix\"\xfc\a\n" +
+	"\x0flast_input_unix\x18\x06 \x01(\x04R\rlastInputUnix\"\x9f\b\n" +
 	"\vGuestSample\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x14\n" +
 	"\x05state\x18\x02 \x01(\tR\x05state\x12\x14\n" +
@@ -7652,7 +7666,8 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x14burst_cap_millicores\x18\x14 \x01(\rR\x12burstCapMillicores\x120\n" +
 	"\x14parked_waiting_since\x18\x15 \x01(\x03R\x12parkedWaitingSince\x12'\n" +
 	"\x02vm\x18\x16 \x01(\v2\x17.repose.hostd.v1.VmSizeR\x02vm\x12\x1b\n" +
-	"\twaits_for\x18\x17 \x01(\tR\bwaitsForB\x19\n" +
+	"\twaits_for\x18\x17 \x01(\tR\bwaitsFor\x12!\n" +
+	"\fresting_tier\x18\x18 \x01(\tR\vrestingTierB\x19\n" +
 	"\x17_net_egress_bytes_deltaB\x15\n" +
 	"\x13_burst_cpu_ns_delta\"\x81\x01\n" +
 	"\n" +

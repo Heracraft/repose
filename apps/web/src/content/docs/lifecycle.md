@@ -119,21 +119,23 @@ todo-app: unused for 26h; claude needs input 3h
 
 An unused machine's memory still counts against what your plan runs at once, so a start elsewhere can be refused until you stop it ([Memory](/docs/billing#what-a-plan-means)). When the machine hasn't reported for 10 minutes, or its server isn't answering, repose can't tell and says nothing.
 
-## Frozen machines
+## Paused and frozen machines
 
-A running machine nobody is using has its cores paused after about 15 minutes of quiet: no SSH session, no tmux or herdr client, every agent finished or waiting on you, and next to no CPU or network. `repose ls`, `repose status` and the dashboard mark it `frozen`.
+A running machine nobody is using rests after about 15 minutes of quiet: no SSH session, no tmux or herdr client, every agent finished or waiting on you, and next to no CPU or network. A rest has two steps. First the machine is paused: its cores stop and its memory stays where it is. After an hour paused, it is frozen: its memory is saved to its server's disk, encrypted, and the server takes that memory back. `repose ls`, `repose status` and the dashboard mark it `paused` or `frozen`.
 
-Its state is still `running`, and nothing is ended: every process, open file and socket stays as it was, and its memory is untouched, so [what it holds against your plan](#unused-machines) doesn't change. On [your own Mac](/docs/own-hardware#what-fits-on-a-mac), after 30 minutes frozen, and while the Mac's screen is unlocked, its memory is saved to an encrypted file instead, so the Mac gets that memory back, and the wake reads it back.
+Its state is still `running`, and nothing is ended: every process, open file and socket stays as it was, so [what it holds against your plan](#unused-machines) doesn't change. A frozen machine's saved memory, [secrets](/docs/secrets) included, stays on its server until the machine wakes or you destroy it. When the server's disk has no room for it, the machine stays paused. A machine on [a Linux machine of your own](/docs/own-hardware) is never frozen, because that host has no key to encrypt its memory with: it stays paused. On [your own Mac](/docs/own-hardware#what-fits-on-a-mac), a machine is frozen after 30 minutes paused, and only while the Mac's screen is unlocked; macOS encrypts the file.
 
-Anything that reaches the machine wakes it first, and that first connection takes a second or two (on [your own Mac](/docs/own-hardware#what-fits-on-a-mac), under a second for the first half hour of rest, then longer, because the machine's memory is read back from disk): `attach`, `run`, `ssh`, `code`, your editor, a forwarded port, the dashboard's **Browser** tab, a [secret](/docs/secrets) you set, a configuration change, a [webhook delivery](/docs/webhooks), a [scheduled job](/docs/machine#scheduled-jobs) on the machine coming due.
+Anything that reaches the machine wakes it first: `attach`, `run`, `ssh`, `code`, your editor, a forwarded port, the dashboard's **Browser** tab, a [secret](/docs/secrets) you set, a configuration change, a [webhook delivery](/docs/webhooks), a [scheduled job](/docs/machine#scheduled-jobs) on the machine coming due. A paused machine answers that first connection in a second or two. A frozen machine takes longer to wake, because its memory is read back from disk first; the CLI says `Thawing todo-app...` while it waits.
 
-The machine's clock keeps time while it's frozen, so nothing of yours sees it jump. What a program does see is that time passed with none of its own code running: anything whose deadline fell inside the frozen stretch runs at the wake instead, late by the time the machine was away. A [scheduled job](/docs/machine#scheduled-jobs) is the exception, because a job coming due wakes the machine for it.
+If a frozen machine's memory can't be read back, the machine stops and says so: `its saved memory could not be read back; it starts fresh`. `repose start` starts it with its disk as it was when it was paused.
 
-Connections the machine itself had open to the internet don't survive a long freeze. The server drops an outbound connection idle for 30 minutes and the far end can drop one sooner, and the program on the machine sees the connection closed when it next uses it: one that reconnects carries on, one that doesn't has to be restarted. Keep the machine from freezing for a job that has to hold a connection open.
+The machine's clock keeps time while it rests, so nothing of yours sees it jump. What a program does see is that time passed with none of its own code running: anything whose deadline fell inside the rest runs at the wake instead, late by the time the machine was away. A [scheduled job](/docs/machine#scheduled-jobs) is the exception, because a job coming due wakes the machine for it.
 
-A machine that offers its Claude Code to the [Claude app](/docs/agents#drive-it-from-the-claude-app) is offline there while frozen, and nothing you do in the app wakes it.
+Connections the machine itself had open to the internet don't survive a long rest. The server drops an outbound connection idle for 30 minutes and the far end can drop one sooner, and the program on the machine sees the connection closed when it next uses it: one that reconnects carries on, one that doesn't has to be restarted. Keep the machine awake for a job that has to hold a connection open.
 
-To keep one machine out of this, [stop it freezing](/docs/config#keeping-a-machine-from-freezing).
+A machine that offers its Claude Code to the [Claude app](/docs/agents#drive-it-from-the-claude-app) is offline there while it rests, and nothing you do in the app wakes it.
+
+To keep one machine out of this, [keep it awake](/docs/config#keeping-a-machine-awake).
 
 ## Snapshots
 
@@ -307,7 +309,7 @@ Your applications' output isn't collected; it stays on the machine.
 | ------------------------- | ------------------------------------------------------------------------------------------- |
 | `creating`, `building`    | A new project's configuration and disk are being made.                                      |
 | `starting`                | Booting.                                                                                    |
-| `running`                 | On. A running machine nobody is using may also be [frozen](#frozen-machines).                |
+| `running`                 | On. A running machine nobody is using may also be [paused or frozen](#paused-and-frozen-machines). |
 | `stopping`, `stopped`     | Shutting down, or off with the disk kept.                                                   |
 | `restoring`               | A snapshot is being written to the disk. |
 | `destroying`, `destroyed` | Being deleted, or gone ([Destroy and restore](#destroy-and-restore)).                       |

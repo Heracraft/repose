@@ -171,6 +171,12 @@ func (f *Fake) SetRestSaved(projectID string, saved bool) {
 	defer f.mu.Unlock()
 	if p := f.projects[projectID]; p != nil {
 		p.restSaved = saved
+		if p.Resting != nil {
+			p.Resting.Tier = "paused"
+			if saved {
+				p.Resting.Tier = "frozen"
+			}
+		}
 	}
 }
 
@@ -290,6 +296,9 @@ func (f *Fake) SetWaitsFor(projectID, waits string) {
 // Resting is Project.resting.
 type Resting struct {
 	Since time.Time `json:"since"`
+	// Tier is paused or frozen (DECISIONS I-1818): frozen once the
+	// machine rests as a save (SetRestSaved).
+	Tier string `json:"tier"`
 	// WaitsFor is what a machine resting as a save on a Mac waits for,
 	// unlock or login (DECISIONS I-1682); SetWaitsFor sets it.
 	WaitsFor string `json:"waits_for,omitempty"`

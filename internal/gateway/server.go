@@ -36,7 +36,7 @@ const (
 	// memory and every process still there) and did not resume
 	// (DECISIONS I-818). Not MsgNotReady: that tells a user whose
 	// machine is full of running processes that it is not ready yet.
-	MsgWakeFailed = "environment is frozen and did not wake; try again shortly"
+	MsgWakeFailed = "environment did not wake; try again shortly"
 	// MsgStoppedFmt takes the slug twice.
 	MsgStoppedFmt = "%s is stopped; run `repose start %s`"
 	// MsgNotFoundFmt takes the login name.

@@ -140,12 +140,11 @@ type Project struct {
 	// session and no agent working (DECISIONS I-262). Absent from older
 	// apis, which the CLI treats as "not idle".
 	Idle *ProjectIdle `json:"idle,omitempty"`
-	// Resting is set while the api has frozen the machine: its vCPUs
-	// are stopped after it went quiet, and every process, open file
-	// and all of its memory stay as they were (DECISIONS I-818). The
-	// state stays `running`; the word a user reads is "frozen"
-	// (I-826). Absent from older apis, which the CLI reads as "not
-	// frozen".
+	// Resting is set while the api rests the machine: its vCPUs are
+	// stopped after it went quiet, and every process and open file stay
+	// as they were (DECISIONS I-818), its memory held (tier paused) or
+	// saved to disk (tier frozen, I-1818). The state stays `running`.
+	// Absent from older apis, which the CLI reads as "not resting".
 	Resting *ProjectResting `json:"resting,omitempty"`
 	// NotAnswering is set while a running machine's guestd has not
 	// answered for about three minutes (DECISIONS I-1652): hung, its
@@ -215,11 +214,13 @@ type ProjectVM struct {
 	SizedDown    bool   `json:"sized_down"`
 }
 
-// ProjectResting is Project.resting: when the machine was frozen, and on
-// a Mac what a machine resting as a save waits for, `unlock` or `login`
-// (DECISIONS I-1682); empty everywhere else.
+// ProjectResting is Project.resting: when the rest began, its tier,
+// `paused` or `frozen` (DECISIONS I-1818; absent from an older api, read
+// as paused), and on a Mac what a machine resting as a save waits for,
+// `unlock` or `login` (DECISIONS I-1682); empty everywhere else.
 type ProjectResting struct {
 	Since    time.Time `json:"since"`
+	Tier     string    `json:"tier,omitempty"`
 	WaitsFor string    `json:"waits_for,omitempty"`
 }
 

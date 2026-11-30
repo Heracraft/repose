@@ -414,6 +414,7 @@ func (m *Manager) CollectSamples(ctx context.Context) *hostdv1.Samples {
 				// repose_host_guestd_lost gauge and the CLI's "the
 				// environment's agent is not answering".
 				gsm.Resting = true
+				gsm.RestingTier = m.restTier(g)
 				m.fillResting(g.GuestID, gsm)
 				if m.restSaved(g) {
 					// Resting as a save: its VM has ended and holds none

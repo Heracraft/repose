@@ -96,6 +96,11 @@ type Options struct {
 	// is what puts `pause` in Hello.features, so an api asks this host
 	// for no pause and no wake without it.
 	PauseIdle bool
+	// FreezeAfter is the freeze line (DECISIONS I-1818): a guest that has
+	// rested by pause this long is frozen, its memory saved to an
+	// encrypted volume and its RAM given back, where the park has a key
+	// to wrap the save's key with. 0 keeps every rest a pause.
+	FreezeAfter time.Duration
 	// Burst boots guests at their class ceiling and runs the burst
 	// controller, and is what puts `burst` in Hello.features (DECISIONS
 	// I-1126, I-1798). BurstGate is accepted and unused since I-1798,
@@ -497,6 +502,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 		SliceOOMKills:       hostinfo.SliceOOMKills,
 		SetOOMScoreAdj:      hostinfo.SetOOMScoreAdj,
 	}
+	freezing := freezeSetup(o, plat.park != nil, &cfg, &deps, log)
 	if plat.adapt != nil {
 		if err := plat.adapt(ctx, r, log, &cfg, &deps); err != nil {
 			return err
@@ -539,6 +545,9 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	run("prune", func() { d.pruneLoop(ctx) })
 	if plat.loop != nil {
 		run("platform", func() { plat.loop(ctx, mgr, log) })
+	}
+	if freezing {
+		run("freeze", func() { freezeLoop(ctx, mgr, log) })
 	}
 	run("metrics", func() { d.serveMetrics(ctx) })
 	if resetter != nil {

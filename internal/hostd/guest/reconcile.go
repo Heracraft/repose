@@ -56,6 +56,9 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	if !poolUp {
 		m.d.Log.Warn("thin pool unavailable at reconcile", "event", "pool_unavailable", "reason", pool.Reason())
 	}
+	// Frozen guests' saves are settled first, so restSaved below reads
+	// only saves that are whole (DECISIONS I-1818).
+	m.settleRestSaves(ctx)
 	known := map[string]bool{}
 	for _, g := range gs {
 		known[g.GuestID] = true

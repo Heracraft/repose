@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1215 entries.
+1217 entries.
 
 ## Scope
 
@@ -715,12 +715,12 @@ pointer, not a summary.
 - **I-654** The root password is for the serial console only, from a file placed by hand (host-pool, 2026-10-11) — L19173
 - **I-645** Running machines start again after a host reboot (host-resume, 2026-10-11) — L19192
 - **I-652** Guests are frozen across a host restart and restored where they were (guest-freeze, 2026-10-11) — amended by I-685; amended by I-686; amended by I-796; L19296
-- **I-653** A frozen guest's memory image: encrypted on a volume of its own, the key wrapped by Key Vault, removed once read (guest-freeze, 2026-10-11) — amended by I-686; L19510
+- **I-653** A frozen guest's memory image: encrypted on a volume of its own, the key wrapped by Key Vault, removed once read (guest-freeze, 2026-10-11) — amended by I-686; amended by I-1818; L19510
 - **I-646** Agent windows are recorded every minute, and a machine that ended without a stop reopens them (agent-windows, 2026-10-11) — amended by I-757; L19569
 - **I-648** Paging goes to Google Chat through calert, Azure emails its own alerts, and an Uptime Kuma push monitor watches the alerting path (host-alerts, 2026-10-11) — partly amended by I-848; L19695
 - **I-651** Integrated main is pushed to GitHub's `integrated` branch, and operators work from woker-1 when host-01 is down (host-alerts, 2026-10-11) — L19753
 - **I-682** The project page's first row ends on one line (web-polish, 2026-10-12) — L19785
-- **I-683** A frozen machine's look, mocked behind a flag (web-polish, 2026-10-12) — amended by I-837; partly superseded by I-841; amended by I-826; amended by I-856; L19803
+- **I-683** A frozen machine's look, mocked behind a flag (web-polish, 2026-10-12) — amended by I-837; partly superseded by I-841; amended by I-826; amended by I-856; amended by I-1820; L19803
 - **I-666** One motion controller for the landing's pictures: a pause button, one grid picture at a time, rebuilds on width alone; one snapshot tile (landing-foundation, 2026-10-11) — amended by I-673; amended by I-676; superseded by I-837; L19833
 - **I-669** The feature grid: one frame for four pictures, a new title, Localhost from the refused page, ComesBack on the shared tile (landing-grid, 2026-10-11) — amended by I-675; amended by I-676; superseded by I-837; L19883
 - **I-668** "Your laptop's setup": copies that never cover a chip or their source, the agent's commit coming back, the head as one sentence with the reach link, and Ready in 16s (landing-onecommand, 2026-10-11) — amended by I-675; amended by I-684; superseded by I-837; L19962
@@ -735,7 +735,7 @@ pointer, not a summary.
 - **I-678** A Polar event about a customer or product repose does not know is acknowledged, not failed — 2026-10-12; L20456
 - **I-647** Bring your own host starts as shape A: the hosted control plane with hosts the user owns (byo-host-shape-a, 2026-10-10) — L20475
 - **I-685** A frozen image is compressed, and restores run four at a time (freeze-fast-restore, 2026-10-12) — L20492
-- **I-686** The guest freeze is turned on for host-01 (freeze-on-prod, 2026-10-12) — L20601
+- **I-686** The guest freeze is turned on for host-01 (freeze-on-prod, 2026-10-12) — partly amended by I-1818; L20601
 - **I-734** The oversubscription ratio is counted against physical cores, not the vendor's vCPUs, and it is 1.5 (cpu-weight, 2026-10-15) — amended by I-784; L20670
 - **I-735** Hosts report physical cores, and the api records them (cpu-weight, 2026-10-15) — amended by I-1746; L20727
 - **I-736** Placement counts committed guest vCPUs against the host's cores and refuses past I-734's ratio (cpu-weight, 2026-10-15) — amended by I-1168; amended by I-1586; L20768
@@ -840,7 +840,7 @@ pointer, not a summary.
 - **I-820** A machine rests unless its project keeps it awake — 2026-10-20; L25148
 - **I-822** Everything that reaches a machine wakes it first — 2026-10-20; amended by I-1114; L25176
 - **I-824** The pause must never cost a machine its memory — L25219
-- **I-826** The word is "frozen", and the marker is the whole surface — 2026-10-20; amended by I-856; amended by I-896; L25253
+- **I-826** The word is "frozen", and the marker is the whole surface — 2026-10-20; amended by I-856; amended by I-896; amended by I-1820; L25253
 - **I-828** The memory half is not built, and this is what it would need — 2026-10-20; L25285
 - **I-852** Two branches numbered one migration 0029; the resting one became 0030, and the loader is what let it happen — 2026-10-22; L25304
 - **I-844** The rest rule is evaluated everywhere and obeyed only where the host says so, so a fleet can be read before it is touched — 2026-10-21; L25337
@@ -1247,3 +1247,5 @@ pointer, not a summary.
 - **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40252
 - **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40260
 - **I-1812** The dashboard's origin and its www twin carry credentials; every other origin stays `*`, and the fake api mirrors it (sw-browser, ENG-310, 2026-11-30) — L40273
+- **I-1818** A rest has two tiers: paused, then frozen past a freeze line (hostd `--freeze-after`, default 1 h), when hostd saves the guest's memory to an encrypted volume of its own and gives its RAM back; the save stays until the wake or the destroy (the owner's rulings on ENG-290, 2026-11-30; lb-idle, launch batch) — L40281
+- **I-1820** The words for a rest are its tier's: `paused` (a lighter look, no frost) and `frozen` (the frost and ice ink), and `Thawing` names the wait for a frozen machine (lb-idle, launch batch, 2026-11-30) — L40296

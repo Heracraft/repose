@@ -1,5 +1,6 @@
-// A frozen machine (DECISIONS I-683, I-818): nobody is using it, so its
-// cores are stopped and every process is held. The api sends
+// A resting machine (DECISIONS I-683, I-818, I-1818): nobody is using
+// it, so its cores are stopped and every process is held; paused while
+// its memory is held, frozen once its memory is saved to disk. The api sends
 // `resting` for real now, so the look is no longer behind a flag and this
 // suite, which runs the production build, guards that it shows.
 import { test, expect, type Locator, type Page } from '@playwright/test';
@@ -108,6 +109,37 @@ test('a frozen machine is marked in the list and on its page', async ({ page }) 
 	}
 });
 
+// The lighter tier (I-1818): a paused machine reads "paused", with a
+// muted dot and no snowflake, no frost and no ice on its memory meter.
+test('a paused machine is marked without frost in the list and on its page', async ({ page }) => {
+	const api = apiURLFromEnv();
+	const p = await createProject(api, {
+		name: 'napping-app',
+		remote_url: 'github.com/heracraft/napping-app'
+	});
+	try {
+		await setResting(p.id, 12, 'paused');
+		await page.goto('/projects');
+		const cell = stateCell(page, p.name);
+		await expect(cell).toContainText('paused');
+		await expect(cell).toContainText('for 12m');
+		await expect(cell).not.toContainText('frozen');
+		await expect(cell.locator('[data-paused]')).toHaveCount(1);
+		await expect(page.locator('[data-frozen]')).toHaveCount(0);
+		await expect(page.locator('[data-frost-on]')).toHaveCount(0);
+
+		await page.goto(`/projects/${p.id}`);
+		await expect(page.getByTestId('project-state')).toHaveText('paused');
+		await expect(page.getByTestId('frozen')).toHaveText('for 12m');
+		await expect(page.getByTestId('machine-card').locator('.hk-meter-ice')).toHaveCount(0);
+		await shots(page, 'paused-project');
+		await page.goto('/projects');
+		await shots(page, 'paused-list');
+	} finally {
+		await destroyProject(api, p.id);
+	}
+});
+
 // A frozen machine is almost always unused as well, and the row showed
 // both durations: "frozen for 2h29m unused 74h30m" in a 22.5% cell ran
 // the table into its own scrollbar, and the second figure changes
@@ -129,7 +161,7 @@ test('a frozen and unused machine shows the freeze alone at 1440 and at 390', as
 			for (const q of list) {
 				if (q.id !== p.id) continue;
 				q.state = 'running';
-				q.resting = { since: new Date(Date.now() - 42 * 60_000).toISOString() };
+				q.resting = { since: new Date(Date.now() - 42 * 60_000).toISOString(), tier: 'frozen' };
 				q.idle = { since: new Date(Date.now() - 1565 * 60_000).toISOString(), hourly_cents: 0 };
 			}
 			await route.fulfill({ response: res, json: list });
@@ -154,7 +186,7 @@ test('a frozen and unused machine shows the freeze alone at 1440 and at 390', as
 	}
 });
 
-test('Never freeze this machine patches the project and sticks', async ({ page }) => {
+test('Never pause this machine patches the project and sticks', async ({ page }) => {
 	const api = apiURLFromEnv();
 	const p = await createProject(api, {
 		name: 'keep-awake-app',
@@ -188,19 +220,19 @@ test('Never freeze this machine patches the project and sticks', async ({ page }
 		});
 
 		await page.goto(`/projects/${p.id}/config`);
-		const box = page.getByRole('checkbox', { name: 'Never freeze this machine' });
+		const box = page.getByRole('checkbox', { name: 'Never pause this machine' });
 		await expect(box).not.toBeChecked();
 		await box.check();
 		await expect(box).toBeChecked();
 		expect(patched).toEqual([true]);
 
 		await page.reload();
-		await expect(page.getByRole('checkbox', { name: 'Never freeze this machine' })).toBeChecked();
+		await expect(page.getByRole('checkbox', { name: 'Never pause this machine' })).toBeChecked();
 		await shots(page, 'keep-awake-config');
 
-		await page.getByRole('checkbox', { name: 'Never freeze this machine' }).uncheck();
+		await page.getByRole('checkbox', { name: 'Never pause this machine' }).uncheck();
 		await expect(
-			page.getByRole('checkbox', { name: 'Never freeze this machine' })
+			page.getByRole('checkbox', { name: 'Never pause this machine' })
 		).not.toBeChecked();
 		expect(patched).toEqual([true, false]);
 	} finally {

@@ -57,7 +57,7 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 
 **`Your Mac mac-mini is offline.`**, then `Wake it or turn it on; todo-app answers again once it is back.` The Mac is asleep, turned off or off the network; the machine is kept as it was.
 
-**`todo-app did not answer in 15 s.`** `repose stop` and then `repose start` restart it. A command that has just started or created the machine waits 60 s instead. If the line under it says the machine is frozen, read the frozen entry below first: a stop there ends processes that are still running.
+**`todo-app did not answer in 15 s.`** `repose stop` and then `repose start` restart it. A command that has just started or created the machine waits 60 s instead. If `repose ls` marks the machine `paused` or `frozen`, read the entry for that below first: a stop there ends processes that are still running.
 
 ## Machine state
 
@@ -93,7 +93,7 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 
 **`error while loading shared libraries: libpq.so.5: cannot open shared object file`** from a program you built on the machine. The program names a library by the version it had when you compiled it, and a [base update](/docs/machine#base-updates) brought a newer one. Build the program again on the machine.
 
-**`environment is frozen and did not wake; try again shortly`**, on a machine `repose ls` marks `frozen`. The wake failed, not the machine: it is still `running`, with its processes, open files and memory as they were. `repose attach todo-app` asks for the wake again, and so does any other command that reaches the machine. `repose stop todo-app` then `repose start todo-app` is the last resort: the stop ends every process on it ([Frozen machines](/docs/lifecycle#frozen-machines)).
+**`environment did not wake; try again shortly`**, on a machine `repose ls` marks `paused` or `frozen`. The wake failed, not the machine: it is still `running`, with its processes, open files and memory as they were. `repose attach todo-app` asks for the wake again, and so does any other command that reaches the machine. `repose stop todo-app` then `repose start todo-app` is the last resort: the stop ends every process on it ([Paused and frozen machines](/docs/lifecycle#paused-and-frozen-machines)).
 
 **``todo-app is running but repose has no address for it; run `repose stop todo-app` then `repose start todo-app` ``.** The machine is running, but repose doesn't hold the address connections go to, so nothing can reach it. The stop and the start give it one; waiting doesn't help.
 

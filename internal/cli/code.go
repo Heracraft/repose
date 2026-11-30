@@ -162,7 +162,7 @@ func connectProject(ctx context.Context, e *Env, projectArg string, start bool) 
 			return nil, sshTarget{}, err
 		}
 	}
-	if frozen(project) {
+	if resting(project) {
 		// A resting machine is woken now, beside the certificate check and
 		// the ssh handshake, rather than when the gateway's first
 		// connection reaches it (DECISIONS I-1682). The gateway still

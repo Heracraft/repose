@@ -107,6 +107,17 @@ func (m *Manager) stopGuest(ctx context.Context, g *state.Guest, timeoutS uint32
 	// below stops the guest either way.
 	if err := m.wakeIfResting(ctx, g, WakeReasonCommand); err != nil {
 		m.log(g).Warn("guest not woken before the stop", "event", "guest_resting", "code", err.Code)
+		if cur, gerr := m.getGuest(g.GuestID); gerr == nil && cur.State == StateStopped {
+			// A frozen machine whose save could not be read back was
+			// stopped by the wake (ReasonRestSaveLost): the stop is done.
+			*g = *cur
+			return nil
+		}
+		if m.restSaved(g) {
+			// Frozen, and the thaw failed: the stop goes on without its
+			// memory, as a stop of a machine that does not answer does.
+			m.dropRestSave(ctx, g)
+		}
 	}
 	if err := m.setState(g, StateStopping, ""); err != nil {
 		return errf(CodeInternal, "%v", err)
@@ -205,6 +216,9 @@ func (m *Manager) destroy(ctx context.Context, c *hostdv1.DestroyGuest) *Error {
 	if gerr != nil {
 		return gerr
 	}
+	// A frozen machine is not thawed only to be destroyed: its save goes
+	// first, and the stop below finds no hypervisor (DECISIONS I-1818).
+	m.dropRestSave(ctx, g)
 	if g.State == StateRunning || g.State == StateStarting || g.State == StateStopping {
 		if err := m.stopGuest(ctx, g, 0); err != nil {
 			return err

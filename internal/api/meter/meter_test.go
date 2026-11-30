@@ -471,3 +471,35 @@ func TestAgentRowDerivesOnlyForAWindow(t *testing.T) {
 		t.Fatalf("windowless = %v", got)
 	}
 }
+
+// resting_tier (DECISIONS I-1818) is kept on a resting minute, only as
+// one of the two words hostd sends, and never on a minute that is not
+// resting.
+func TestIngestKeepsTheRestingTier(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := meter.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	now := time.Now().UTC().Truncate(time.Second)
+	pid, gid := seed(t, pool, "large", now.Add(-time.Hour))
+	for i, c := range []struct {
+		resting bool
+		tier    string
+		want    string
+	}{
+		{true, "frozen", "frozen"},
+		{true, "paused", "paused"},
+		{true, "melted", ""},
+		{false, "frozen", ""},
+		{true, "", ""},
+	} {
+		ts := now.Add(time.Duration(i) * time.Minute)
+		ing.SetNow(func() time.Time { return ts })
+		ing.OnSamples(ctx, testHost, &hostdv1.Samples{Ts: ts.Unix(), Guests: []*hostdv1.GuestSample{
+			{GuestId: gid.String(), State: "running", Class: "large", Signals: &hostdv1.GuestSignals{GuestdOk: true}, Resting: c.resting, RestingTier: c.tier},
+		}})
+		l, ok, err := meter.LatestSample(ctx, pool, pid)
+		if err != nil || !ok || !l.TS.Equal(ts) || l.RestingTier != c.want {
+			t.Fatalf("resting %v tier %q: kept %q (%+v %v %v), want %q", c.resting, c.tier, l.RestingTier, l, ok, err, c.want)
+		}
+	}
+}

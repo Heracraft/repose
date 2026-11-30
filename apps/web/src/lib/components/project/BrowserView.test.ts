@@ -189,7 +189,7 @@ describe('BrowserView', () => {
 		mintBrowserView.mockResolvedValue({ ...ticket, resting: true });
 		await open();
 		expect(sockets).toHaveLength(0);
-		expect(line()).toBe('todo-app is frozen, so its screen is off.');
+		expect(line()).toBe('todo-app is paused, so its screen is off.');
 		expect(resume()?.textContent?.trim()).toBe('Resume view');
 	});
 

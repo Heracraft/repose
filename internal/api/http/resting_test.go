@@ -44,10 +44,14 @@ func (r *restingEnv) sample(t *testing.T, ts time.Time, s sampleRow) {
 	if err := db.EnsurePartitions(ctx, r.e.h.Pool, ts); err != nil {
 		t.Fatal(err)
 	}
+	var tier *string
+	if s.tier != "" {
+		tier = &s.tier
+	}
 	if _, err := r.e.h.Pool.Exec(ctx, `insert into meter_samples
-		(ts, project_id, host_id, state, class, cpu_ns, net_rx, net_tx, ssh_sessions, tmux_clients, agents, guestd_ok, resting)
-		values ($1, $2, $3, 'running', 'large', $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
-		ts, r.p.ID, r.p.HostID, s.cpuNs, s.netRx, s.netTx, s.ssh, s.tmux, s.agents(), s.guestdOK(), s.resting); err != nil {
+		(ts, project_id, host_id, state, class, cpu_ns, net_rx, net_tx, ssh_sessions, tmux_clients, agents, guestd_ok, resting, resting_tier)
+		values ($1, $2, $3, 'running', 'large', $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12)`,
+		ts, r.p.ID, r.p.HostID, s.cpuNs, s.netRx, s.netTx, s.ssh, s.tmux, s.agents(), s.guestdOK(), s.resting, tier); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -58,6 +62,8 @@ type sampleRow struct {
 	agent               string
 	noGuestd            bool
 	resting             bool
+	// tier is resting_tier (DECISIONS I-1818): "" for null.
+	tier string
 }
 
 func (s sampleRow) agents() string {
@@ -596,5 +602,39 @@ func TestWakeRouteSaysWhatAHeldMachineWaitsFor(t *testing.T) {
 	}
 	if p := r.e.h.Project(r.p.ID); p.RestingSince == nil {
 		t.Fatal("a held wake cleared resting")
+	}
+}
+
+// TestRestingSaysItsTier: a resting machine is `paused` until its newest
+// sample from this rest says `frozen` (DECISIONS I-1818); a frozen sample
+// from before the rest began says nothing about this one, and a hostd
+// that sends no tier reads as paused.
+func TestRestingSaysItsTier(t *testing.T) {
+	r := newRestingEnv(t, "tiers")
+	ctx := r.e.h.Ctx
+	now := time.Now().UTC().Truncate(time.Second)
+	since := now.Add(-2 * time.Hour)
+	if _, err := r.e.h.Pool.Exec(ctx, "update projects set resting_since = $2, started_at = $3 where id = $1", r.p.ID, since, now.Add(-5*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	tier := func() any {
+		t.Helper()
+		rest, ok := r.project(t)["resting"].(map[string]any)
+		if !ok {
+			t.Fatal("no resting on a resting machine")
+		}
+		return rest["tier"]
+	}
+	r.sample(t, since.Add(-time.Hour), sampleRow{agent: "idle", resting: true, tier: "frozen"})
+	if got := tier(); got != "paused" {
+		t.Fatalf("a frozen sample from an earlier rest: tier %v, want paused", got)
+	}
+	r.sample(t, now.Add(-90*time.Minute), sampleRow{agent: "idle", resting: true})
+	if got := tier(); got != "paused" {
+		t.Fatalf("a hostd that sends no tier: %v, want paused", got)
+	}
+	r.sample(t, now.Add(-time.Minute), sampleRow{agent: "idle", resting: true, tier: "frozen"})
+	if got := tier(); got != "frozen" {
+		t.Fatalf("frozen sample in this rest: tier %v, want frozen", got)
 	}
 }

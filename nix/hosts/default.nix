@@ -56,6 +56,21 @@ in
       '';
     };
 
+    freezeAfter = lib.mkOption {
+      type = lib.types.str;
+      default = "1h";
+      example = "3h";
+      description = ''
+        The freeze line (DECISIONS I-1818): a guest resting paused this
+        long is frozen, its memory saved to an encrypted volume of its own
+        under a key the park's key wraps, and its RAM given back to the
+        host; its next wake reads the save back (a thaw). A Go duration;
+        "0" keeps every rest a pause. Only with pauseIdle and the park on
+        (repose.host.park.enable with a key): a host with no key to wrap
+        the save's key with never writes a guest's memory to disk.
+      '';
+    };
+
     burst = {
       enable = lib.mkOption {
         type = lib.types.bool;

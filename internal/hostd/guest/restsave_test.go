@@ -142,37 +142,32 @@ func TestSampleSaysWhatARestSaveWaitsFor(t *testing.T) {
 	}
 }
 
-// A rest save holds a guest's memory on disk as a park image does, so the
-// park's age limit holds for it too (I-653, DECISIONS I-1682): past 6
-// hours it is restored into a paused machine where the session can read
-// it, and otherwise removed with the machine stopped and said why.
-func TestRestSavePastTheAgeLimit(t *testing.T) {
-	for _, canRestore := range []bool{true, false} {
-		fh := newParkHarness(t, nil)
-		fh.m.d.CH = saveCH{parkCH{Fake: fh.chc, h: fh.harness}}
-		fh.m.d.RestBySave = func(context.Context, string) bool { return true }
-		fh.create(gid1)
-		fh.pauseOK(gid1)
-		fh.m.ExpireRestSaves(context.Background())
-		if !fh.m.restSaved(fh.guest(gid1)) {
-			t.Fatal("a fresh rest save was expired")
-		}
-		old := fh.m.d.Now().Add(-7 * time.Hour)
-		if err := os.Chtimes(filepath.Join(fh.m.restDir(gid1), "repose-vm.json"), old, old); err != nil {
-			t.Fatal(err)
-		}
-		fh.m.d.Park.CanRestore = func(context.Context) bool { return canRestore }
-		fh.m.ExpireRestSaves(context.Background())
-		g := fh.guest(gid1)
-		if _, err := os.Stat(fh.m.restDir(gid1)); !os.IsNotExist(err) {
-			t.Fatalf("canRestore %v: the save is still on disk", canRestore)
-		}
-		if canRestore && (g.State != StateRunning || g.Resting == nil || !fh.unitActive(gid1)) {
-			t.Fatalf("unlocked: state %s resting %v active %v, want restored and paused", g.State, g.Resting, fh.unitActive(gid1))
-		}
-		if !canRestore && (g.State != StateStopped || g.Reason != ReasonRestTooLong) {
-			t.Fatalf("locked: state %s reason %q", g.State, g.Reason)
-		}
+// A rest save stays until the machine wakes or is destroyed (the owner's
+// ruling on ENG-290, DECISIONS I-1818, which ends I-1682's 6-hour age
+// limit for rest saves): a save a day old is still the machine's memory.
+func TestRestSaveHasNoAgeLimit(t *testing.T) {
+	fh := newParkHarness(t, nil)
+	fh.m.d.CH = saveCH{parkCH{Fake: fh.chc, h: fh.harness}}
+	fh.m.d.RestBySave = func(context.Context, string) bool { return true }
+	fh.create(gid1)
+	fh.pauseOK(gid1)
+	old := fh.m.d.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(filepath.Join(fh.m.restDir(gid1), "repose-vm.json"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	g := fh.guest(gid1)
+	g.Resting.Since = old
+	if err := fh.st.PutGuest(g); err != nil {
+		t.Fatal(err)
+	}
+	if err := fh.m.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if g := fh.guest(gid1); !fh.m.restSaved(g) || g.State != StateRunning || g.Resting == nil {
+		t.Fatalf("a day-old rest save was not kept: state %s resting %v", g.State, g.Resting)
+	}
+	if res := fh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "ssh"})); !res.GetWake().GetWasResting() || !fh.unitActive(gid1) {
+		t.Fatalf("wake of a day-old save: %+v", res)
 	}
 }
 

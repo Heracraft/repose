@@ -5,7 +5,7 @@
 	// keeps the state that says whether Apply reaches a running machine.
 	import type { Project } from '$lib/api/types';
 	import StateDot from '$lib/components/StateDot.svelte';
-	import { frozenSince } from '$lib/frozen';
+	import { restingSince, restTier } from '$lib/frozen';
 	import { notAnsweringSince, parkedText, restingWaitText, sizedDownShort } from '$lib/answering';
 	import { onMount } from 'svelte';
 	import { clock } from '$lib/clock.svelte';
@@ -31,8 +31,10 @@
 	let coresLabel = $derived(
 		vcpus === 0.5 ? 'half a core' : `${vcpus} ${vcpus === 1 ? 'core' : 'cores'}`
 	);
-	/** When the machine was frozen while idle, behind the flag (I-683). */
-	let frozen = $derived(frozenSince(project));
+	/** When the machine began to rest while idle, and its tier: paused or
+	 * frozen (I-683, I-1818). */
+	let frozen = $derived(restingSince(project));
+	let tier = $derived(restTier(project));
 	// "up 3m" moves with the 30-second clock, not the poll.
 	onMount(() => clock.use());
 </script>
@@ -48,11 +50,13 @@
 		<span class="status-state" data-testid="project-state"
 			><StateDot
 				state={project.state}
-				frozen={!!frozen}
+				frozen={tier === 'frozen'}
+				paused={tier === 'paused'}
 				silent={!!notAnsweringSince(project)}
 			/></span
 		>
-		<!-- Frozen reads as the list does, "frozen for 1h35m", with the size
+		<!-- A rest reads as the list does, "frozen for 1h35m" or "paused for
+	     12m", with the size
 	     facts every other state shows (review r1 dash-r1-4). Nothing says
 	     what wakes it: I-826 cut the mock's sentence about connecting as
 	     narrating what the screen implies, and a title attribute is still

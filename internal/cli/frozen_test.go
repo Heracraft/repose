@@ -12,7 +12,8 @@ import (
 	fakeapi "github.com/heracraft/repose/internal/fakes/api"
 )
 
-// A machine the api has frozen while idle (DECISIONS I-818, I-826): the
+// A machine the api has frozen while idle (DECISIONS I-818, I-826,
+// I-1818: its memory saved to disk, the second tier of a rest): the
 // state stays `running`, the marker is in the STATE cell and the status
 // header, the uptime is untouched, and nothing warns about it.
 func frozenProject(now time.Time) *Project {
@@ -22,7 +23,7 @@ func frozenProject(now time.Time) *Project {
 	ok := true
 	return &Project{
 		ID: "a", Slug: "todo-app", Class: "large", State: "running", StartedAt: &started,
-		Resting: &ProjectResting{Since: since},
+		Resting: &ProjectResting{Since: since, Tier: "frozen"},
 		Idle:    &ProjectIdle{Since: now.Add(-26 * time.Hour)},
 		Signals: &Signals{GuestdOK: &ok, SampledAt: &sampled,
 			Agents: []AgentSignal{{Agent: "claude", Window: "claude", State: "idle"}}},
@@ -168,10 +169,10 @@ func TestFrozenJSONKeepsTheFields(t *testing.T) {
 // Held awake is a setting a new project does not get, so it goes on the
 // setup line beside base updates held (I-622).
 func TestSetupLineNamesKeptAwake(t *testing.T) {
-	if l := setupLine(&Project{KeepAwake: true}, "claude"); l != "setup: never frozen" {
-		t.Errorf("never frozen %q", l)
+	if l := setupLine(&Project{KeepAwake: true}, "claude"); l != "setup: never paused" {
+		t.Errorf("never paused %q", l)
 	}
-	if l := setupLine(&Project{HoldBaseUpdates: true, KeepAwake: true}, "claude"); l != "setup: base updates held, never frozen" {
+	if l := setupLine(&Project{HoldBaseUpdates: true, KeepAwake: true}, "claude"); l != "setup: base updates held, never paused" {
 		t.Errorf("both %q", l)
 	}
 	if l := setupLine(&Project{}, "claude"); l != "" {
@@ -224,6 +225,7 @@ func TestLsReadsTheApisRestingField(t *testing.T) {
 	if err := fake.SetResting(p.ID, &since); err != nil {
 		t.Fatal(err)
 	}
+	fake.SetRestSaved(p.ID, true) // the frozen tier (I-1818)
 	var out bytes.Buffer
 	e.Out = &out
 	if err := ProjectsCmd(ctx, e); err != nil {
@@ -236,7 +238,7 @@ func TestLsReadsTheApisRestingField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !frozen(got) {
+	if !resting(got) {
 		t.Fatalf("the api said resting and the CLI read %+v", got.Resting)
 	}
 	var b strings.Builder
@@ -274,5 +276,34 @@ func TestFrozenMachineGetsTheLongSSHWait(t *testing.T) {
 	}
 	if short != sshWaitShort || long != sshWaitTimeout {
 		t.Fatalf("waits %s and %s, want %s and %s", short, long, sshWaitShort, sshWaitTimeout)
+	}
+}
+
+// The first tier of a rest is paused (DECISIONS I-1818): `running paused`
+// in the STATE cell and `paused` in the status header; an api that sends
+// no tier reads as paused, and only a frozen machine's connect says
+// Thawing.
+func TestRestTierWords(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		tier, cell, header string
+	}{
+		{"paused", "running paused", "todo-app  running 31h00m  paused  large"},
+		{"", "running paused", "todo-app  running 31h00m  paused  large"},
+		{"frozen", "running frozen", "todo-app  running 31h00m  frozen  large"},
+	} {
+		p := frozenProject(now)
+		p.Resting.Tier = c.tier
+		if got := stateWithFrozen(p); got != c.cell {
+			t.Errorf("tier %q: cell %q, want %q", c.tier, got, c.cell)
+		}
+		var b strings.Builder
+		writeStatus(&b, statusView{p: p, mux: "tmux", now: now})
+		if first := strings.SplitN(b.String(), "\n", 2)[0]; first != c.header {
+			t.Errorf("tier %q: header %q, want %q", c.tier, first, c.header)
+		}
+		if frozenTier(p) != (c.tier == "frozen") {
+			t.Errorf("tier %q: frozenTier %v", c.tier, frozenTier(p))
+		}
 	}
 }

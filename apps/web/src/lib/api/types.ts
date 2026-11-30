@@ -306,12 +306,14 @@ export interface Project {
 	/** Set while it has run a day with no SSH session and no agent working
 	 * (I-262). hourly_cents is 0 since plans (I-289) and is not shown. */
 	idle?: { since: string; hourly_cents: number };
-	/** Set while the machine is frozen: nobody is using it, so its cores
-	 * are stopped and every process is held (I-818). A marker on
-	 * `running`, never a state of its own; the word a reader sees is
-	 * "frozen" (I-683). */
+	/** Set while the machine rests: nobody is using it, so its cores are
+	 * stopped and every process is held (I-818). A marker on `running`,
+	 * never a state of its own. `tier` (I-1818) is `paused` while its
+	 * memory is held, `frozen` once its memory is saved to disk and its
+	 * RAM given back; absent from an older api, read as paused. */
 	resting?: {
 		since: string;
+		tier?: 'paused' | 'frozen';
 		/** On a Mac, a machine resting as a save that the locked Mac cannot
 		 * read: it wakes once its user unlocks it (I-1682). */
 		waits_for?: 'unlock' | 'login';
@@ -337,7 +339,7 @@ export interface Project {
 		full_mem_bytes: number;
 		sized_down: boolean;
 	} | null;
-	/** The machine is never frozen while idle (I-818, I-826); the switch
+	/** The machine never rests while idle, paused or frozen (I-818, I-826, I-1818); the switch
 	 * is on its Config page. Absent from an older api, which means off. */
 	keep_awake?: boolean;
 	/** Set while the project is temporary (`repose run --temp`, I-347): it is

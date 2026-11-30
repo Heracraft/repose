@@ -397,7 +397,7 @@ func TestSlowSSHShowsConnecting(t *testing.T) {
 	if e.sshWait() != sshWaitTimeout {
 		t.Fatalf("wait %s after a boot", e.sshWait())
 	}
-	slow, done := e.connectingPhase("todo-app")
+	slow, done := e.connectingPhase(&Project{Slug: "todo-app", State: "running"})
 	target := sshTarget{Args: []string{"-o", "ConnectTimeout=1", "-p", "1", "127.0.0.1"}}
 	err := waitForSSH(context.Background(), target, 1500*time.Millisecond, slow, nil)
 	done()
@@ -406,6 +406,14 @@ func TestSlowSSHShowsConnecting(t *testing.T) {
 	}
 	if got := errOut.String(); got != "Connecting to todo-app...\n" {
 		t.Fatalf("stderr %q", got)
+	}
+	// A frozen machine's slow connect is its thaw (DECISIONS I-1818).
+	errOut.Reset()
+	slow, done = e.connectingPhase(&Project{Slug: "todo-app", State: "running", Resting: &ProjectResting{Tier: "frozen"}})
+	_ = waitForSSH(context.Background(), target, 1500*time.Millisecond, slow, nil)
+	done()
+	if got := errOut.String(); got != "Thawing todo-app...\n" {
+		t.Fatalf("frozen stderr %q", got)
 	}
 }
 

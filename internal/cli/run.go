@@ -1007,7 +1007,7 @@ func connect(ctx context.Context, e *Env, project *Project) (sshTarget, error) {
 	// A frozen machine is woken inside the gateway's dial (I-822), which
 	// can take most of the short wait on its own.
 	e.waitFrozen(project)
-	slow, done := e.connectingPhase(project.Slug)
+	slow, done := e.connectingPhase(project)
 	defer done()
 	err = waitForSSH(ctx, target, e.sshWait(), slow, certRefusalHandler(func() error {
 		params.Force = true
@@ -1043,16 +1043,23 @@ func (e *Env) sshWait() time.Duration {
 // waitFrozen gives a machine the api reports frozen the long first-ssh
 // wait, because the gateway wakes it inside the dial.
 func (e *Env) waitFrozen(p *Project) {
-	if frozen(p) {
+	if resting(p) {
 		e.longSSHWait = true
 	}
 }
 
 // connectingPhase is the "Connecting to SLUG" phase a slow first ssh
-// shows (I-634): a spinner on a terminal, a line and the heartbeat off
+// shows (I-634), "Thawing SLUG" for a frozen machine (I-1818): a spinner on a terminal, a line and the heartbeat off
 // one. A command already in a phase (run's own) keeps it. done ends the
 // phase, if slow started one.
-func (e *Env) connectingPhase(slug string) (slow func(), done func()) {
+func (e *Env) connectingPhase(p *Project) (slow func(), done func()) {
+	slug := p.Slug
+	verb := "Connecting to "
+	if frozenTier(p) {
+		// A frozen machine's memory is read back from disk before it
+		// answers (DECISIONS I-1818).
+		verb = thawingWord + " "
+	}
 	var started *progress
 	slow = func() {
 		if e.JSON {
@@ -1065,7 +1072,7 @@ func (e *Env) connectingPhase(slug string) (slow func(), done func()) {
 		if pr.busy() {
 			return
 		}
-		pr.Phase("Connecting to "+slug, "")
+		pr.Phase(verb+slug, "")
 		started = pr
 	}
 	return slow, func() { started.End() }

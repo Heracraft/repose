@@ -80,9 +80,9 @@ A reply is for a provider, not a browser. The status passes through and so does 
 
 Anything else has its body dropped, with `Repose-Body-Dropped: type` on the reply. A redirect becomes a 502, which is what every provider would make of it anyway. `Set-Cookie` is removed.
 
-## Frozen and stopped machines
+## Paused, frozen and stopped machines
 
-A [frozen](/docs/lifecycle#frozen-machines) machine wakes and takes the delivery.
+A [paused or frozen](/docs/lifecycle#paused-and-frozen-machines) machine wakes and takes the delivery.
 
 A stopped one answers 503 with `Retry-After: 3600`. Most providers retry for hours or days and the delivery lands when you start the machine again. `--start` lets a delivery start the machine instead, at most once every 10 minutes; that delivery still gets a 503, and the provider's retry finds the machine running.
 
@@ -125,7 +125,7 @@ The status column of `repose webhooks` is what the provider saw.
 | `502 no_listener` | Nothing is listening on that port inside the machine. |
 | `504 timeout` | The app took longer than 30 seconds. |
 | `503 stopped` | The machine is stopped. |
-| `503 wake_failed` | The machine is frozen and did not wake. |
+| `503 wake_failed` | The machine is paused or frozen and did not wake. |
 | `503 start_refused` | `--start` fired and the start was refused, usually for plan memory. |
 | `429 rate_limited` | Past a rate above. |
 | `200 body_dropped` | The app answered with a type a route may not pass back. |

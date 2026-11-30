@@ -174,8 +174,12 @@ wake) or `failed`, so
 breakdown of wakes by what asked for them.
 `repose_host_guest_wake_seconds` is
 the wake hostd measured and `repose_host_guest_wake_failed_total{reason}`
-the step a wake failed at (`resume`, `guestd`, `state`), which hostd sees
-only for a wake that reached it; the event is
+the step a wake failed at (`resume`, `guestd`, `state`, and `save_lost`
+for a frozen guest whose save could not be read back, I-1818), which hostd
+sees only for a wake that reached it. `repose_host_guest_freeze_total{result}`
+counts freezes of guests resting past the freeze line (`frozen`,
+`no_room`, `failed`; I-1818), and `guest frozen` logs `save_ms`,
+`total_ms` and `image_bytes`. The event is
 `guest_resting`, and a failed wake logs at Error with the step as
 `phase`. Two things to know before
 reading anything else about a frozen guest: its sample keeps `guestd_ok`

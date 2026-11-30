@@ -27,7 +27,7 @@ let
   imagesDir = "/var/lib/repose/images";
   # The idle pause (DECISIONS I-818); nothing when it is off, and then
   # this host reports no `pause` feature and rests nothing.
-  pauseFlags = lib.optionalString cfg.pauseIdle "--pause-idle";
+  pauseFlags = lib.optionalString cfg.pauseIdle "--pause-idle --freeze-after ${lib.escapeShellArg cfg.freezeAfter}";
   # Burst cores (DECISIONS I-1126, I-1798); nothing when it is off, and
   # then this host reports no `burst` feature, boots every guest at its
   # class's base vCPUs and runs no controller. No gate since I-1798: the
