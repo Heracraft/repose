@@ -121,10 +121,18 @@ func (f *Fake) RemoveInstallation(id int64) { f.mu.Lock(); delete(f.inst, id); f
 func (f *Fake) AddCode(code, login string) { f.mu.Lock(); f.codes[code] = login; f.mu.Unlock() }
 
 // Mints are every installation token made, in order.
-func (f *Fake) Mints() []Mint { f.mu.Lock(); defer f.mu.Unlock(); return append([]Mint(nil), f.mints...) }
+func (f *Fake) Mints() []Mint {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Mint(nil), f.mints...)
+}
 
 // Revoked are the tokens revoked, in order.
-func (f *Fake) Revoked() []string { f.mu.Lock(); defer f.mu.Unlock(); return append([]string(nil), f.revoked...) }
+func (f *Fake) Revoked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.revoked...)
+}
 
 // GitRequests are the git requests seen.
 func (f *Fake) GitRequests() []GitRequest {
@@ -134,7 +142,11 @@ func (f *Fake) GitRequests() []GitRequest {
 }
 
 // MCPCalls are the MCP methods called, as "method token-prefix".
-func (f *Fake) MCPCalls() []string { f.mu.Lock(); defer f.mu.Unlock(); return append([]string(nil), f.mcpCalls...) }
+func (f *Fake) MCPCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.mcpCalls...)
+}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")

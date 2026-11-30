@@ -82,7 +82,11 @@ func (f *Fake) AddCredential(clientID string, c Credential) error {
 }
 
 // Calls are every call answered.
-func (f *Fake) Calls() []Call { f.mu.Lock(); defer f.mu.Unlock(); return append([]Call(nil), f.calls...) }
+func (f *Fake) Calls() []Call {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Call(nil), f.calls...)
+}
 
 func (f *Fake) fail(w http.ResponseWriter, c Call, code, desc string) {
 	c.AADSTS = strings.SplitN(desc, ":", 2)[0]

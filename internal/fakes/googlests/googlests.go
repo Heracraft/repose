@@ -61,10 +61,18 @@ func (f *Fake) URL() string { return f.srv.URL + "/v1/token" }
 func (f *Fake) Close() { f.srv.Close() }
 
 // AddProvider adds a provider by its //iam.googleapis.com/... name.
-func (f *Fake) AddProvider(name string, p Provider) { f.mu.Lock(); f.providers[name] = p; f.mu.Unlock() }
+func (f *Fake) AddProvider(name string, p Provider) {
+	f.mu.Lock()
+	f.providers[name] = p
+	f.mu.Unlock()
+}
 
 // Calls are every call answered.
-func (f *Fake) Calls() []Call { f.mu.Lock(); defer f.mu.Unlock(); return append([]Call(nil), f.calls...) }
+func (f *Fake) Calls() []Call {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]Call(nil), f.calls...)
+}
 
 func (f *Fake) fail(w http.ResponseWriter, c Call, status int, code, desc string) {
 	c.Code = code
