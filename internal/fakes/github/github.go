@@ -88,16 +88,16 @@ type Fake struct {
 	iss string
 	now func() time.Time
 
-	mu       sync.Mutex
-	inst     map[int64]*Installation
-	tokens   map[string]*Mint
-	revoked  []string
-	mints    []Mint
-	codes    map[string]string // code -> login
-	users    map[string]string // user token -> login
-	gitAuth  []GitRequest
-	mcpCalls []string
-	n        int
+	mu           sync.Mutex
+	inst         map[int64]*Installation
+	tokens       map[string]*Mint
+	revoked      []string
+	mints        []Mint
+	codes        map[string]string // code -> login
+	users        map[string]string // user token -> login
+	gitAuth      []GitRequest
+	mcpCalls     []string
+	n            int
 	memberTokens int
 	// UserTokensRevoked counts DELETE /applications/{client_id}/token.
 	UserTokensRevoked int
