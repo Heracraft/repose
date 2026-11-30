@@ -33,7 +33,7 @@ func TestProbeGuestHoldsUnboundedConnections(t *testing.T) {
 	}
 	defer f.Close()
 	dir, _ := os.MkdirTemp("", "cfp")
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	if err := f.Start(gidA, dir); err != nil {
 		t.Fatal(err)
 	}
@@ -54,11 +54,11 @@ func TestProbeGuestHoldsUnboundedConnections(t *testing.T) {
 			t.Fatalf("request %d: %v", i, err)
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 	defer func() {
 		for _, c := range conns {
-			c.Close()
+			_ = c.Close()
 		}
 	}()
 	time.Sleep(15 * time.Second) // past ReadHeaderTimeout (10 s)

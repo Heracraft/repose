@@ -346,7 +346,7 @@ func TestConnectionsPerGuestCapped(t *testing.T) {
 		_ = c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 		_, err := c.Read(make([]byte, 1))
 		var ne net.Error
-		if err != nil && !(errors.As(err, &ne) && ne.Timeout()) {
+		if err != nil && (!errors.As(err, &ne) || !ne.Timeout()) {
 			closed++ // EOF, or a reset: the half-written request was never read
 		}
 	}
