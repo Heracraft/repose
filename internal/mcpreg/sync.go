@@ -25,16 +25,31 @@ func KnownAgent(agent string) bool {
 // Sync renders the registry into each agent's config, under
 // ~/.repose/mcp/.lock. Problems are lines on stderr; nothing here fails the
 // caller, since agent-setup runs it before every agent start.
+//
+// The lock is held only while files are read and written, so a sync that
+// meets another one waits milliseconds. opencode's service restart runs
+// after the release: it starts the opencode on PATH, the agent wrapper,
+// which runs a sync of its own first, and under the lock that sync waited
+// out syncLockWait and printed the lock warning, as did every agent that
+// started in those seconds (DECISIONS I-1868).
 func Sync(p Paths, agents []string, stderr io.Writer) {
 	warn := func(s string) { _, _ = fmt.Fprintln(stderr, "repose-mcp:", s) }
+	if syncLocked(p, agents, warn) {
+		restartOpencode(warn)
+	}
+}
+
+// syncLocked is Sync's work under the lock. It reports whether opencode's
+// config changed, so that the caller restarts its service.
+func syncLocked(p Paths, agents []string, warn func(string)) (opencodeChanged bool) {
 	if err := os.MkdirAll(p.Dir(), 0o700); err != nil {
 		warn("cannot make ~/.repose/mcp: " + err.Error())
-		return
+		return false
 	}
 	unlock, err := flockFile(p.Dir()+"/.lock", syncLockWait)
 	if err != nil {
 		warn("another repose-mcp sync held ~/.repose/mcp/.lock; MCP servers not updated")
-		return
+		return false
 	}
 	defer unlock()
 
@@ -70,7 +85,7 @@ func Sync(p Paths, agents []string, stderr io.Writer) {
 			before, _, _ := readFile(opencodeConfig(p.Home))
 			rec = applyOpencode(p, want, prev, warn)
 			if after, _, _ := readFile(opencodeConfig(p.Home)); !bytes.Equal(before, after) {
-				restartOpencode(warn)
+				opencodeChanged = true
 			}
 		case "pi":
 			rec = applyPi(p, want, prev, warn)
@@ -90,4 +105,5 @@ func Sync(p Paths, agents []string, stderr io.Writer) {
 	if err := writeJSONFile(p.renderedFile(), rendered); err != nil {
 		warn("cannot write ~/.repose/mcp/rendered.json: " + err.Error())
 	}
+	return opencodeChanged
 }

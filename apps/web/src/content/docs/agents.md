@@ -111,7 +111,7 @@ remote_control = true
 remote_control = false
 ```
 
-With it on, and once you've [logged in](#log-in) with a claude.ai subscription, the next `run` or `attach` sets it up. Each agent window registers itself, and a `remote-control` window on the machine runs `claude remote-control`, which is what lets you start a new session on the machine from the app. The first time, that window holds Claude Code's own `Enable Remote Control?` question; attach and answer it. Sessions you start from the app each get their own git worktree, so they don't write in the checkout an agent is already working in; `git fetch repose` brings their branches to your laptop.
+With it on, and once you've [logged in](#log-in) with a claude.ai subscription, the next `run` or `attach` sets it up. Each agent window registers itself, and a `remote-control` window on the machine runs `claude remote-control`, which is what lets you start a new session on the machine from the app. Turning it on is your yes to Claude Code's own `Enable Remote Control?` question on that machine, so the window starts serving without asking; turning it off takes that yes back. Sessions you start from the app each get their own git worktree, so they don't write in the checkout an agent is already working in; `git fetch repose` brings their branches to your laptop.
 
 The `remote-control` window shows in `repose ps` as a `claude` agent, because that's what runs in it. While you drive a session from the app it reads `working`, like a prompt you typed. From the machine's next [base update](/docs/machine#base-updates), a session that Claude Code runs as its own process shows as its own `claude` with `no terminal`; otherwise it reports under the `remote-control` window.
 

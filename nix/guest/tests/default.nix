@@ -3602,20 +3602,26 @@ in
           guest.succeed("""cat > /home/dev/.local/bin/claude <<'STUB'
       #!/bin/sh
       printf '%s\\n' "$*" >> "$HOME/claude-argv"
+      jq -r '"\\(.remoteDialogSeen) \\(.projects[env.PWD].hasTrustDialogAccepted)"' "$HOME/.claude.json" >> "$HOME/claude-consent" 2>/dev/null || echo none >> "$HOME/claude-consent"
       sleep 3600
       STUB
       chmod 755 /home/dev/.local/bin/claude && chown dev:dev /home/dev/.local/bin/claude""")
           dev("tmux new-session -d -s todo-app -n shell -c ~/todo-app")
           assert windows() == ["shell"], windows()
 
+      def userjson(f):
+          return dev(f"jq -c {shlex.quote(f)} ~/.claude.json").strip()
+
       with subtest("off by default, and off until the login share holds a login (I-1134, I-278)"):
           dev("repose-remote-control")
           assert windows() == ["shell"], windows()
           dev("printf 'on\\n' > ~/.repose/remote-control && repose-remote-control")
           assert windows() == ["shell"], windows()
+          guest.fail("jq -e .remoteDialogSeen /home/dev/.claude.json")
           dev("printf '{}\\n' > ~/.claude/.credentials.json")
 
       with subtest("the window opens with the proposal's argv, once"):
+          dev("printf '%s\\n' '{\"hasCompletedOnboarding\":true,\"projects\":{\"/other\":{\"allowedTools\":[]}}}' > ~/.claude.json")
           dev("repose-remote-control")
           guest.wait_until_succeeds("test -s /home/dev/claude-argv", timeout=30)
           assert sorted(windows()) == ["remote-control", "shell"], windows()
@@ -3623,6 +3629,17 @@ in
           dev("repose-remote-control")
           assert sorted(windows()) == ["remote-control", "shell"], windows()
           assert len(argv()) == 1, argv()
+
+      with subtest("the user's choice answers Enable Remote Control? before claude starts (I-1868)"):
+          # The stub read ~/.claude.json at its start: the yes and the
+          # checkout's trust were there already, so the real one serves at
+          # once instead of waiting at a question nobody sees.
+          assert dev("cat ~/claude-consent").split("\n")[0] == "true true", dev("cat ~/claude-consent")
+          assert userjson(".remoteDialogSeen") == "true"
+          assert userjson(".hasCompletedOnboarding") == "true"
+          assert userjson('.projects["/other"]') == '{"allowedTools":[]}'
+          guest.succeed("test -e /home/dev/.local/state/repose/remote-dialog-seen")
+          assert dev("stat -c %a ~/.claude.json").strip() == "600"
 
       with subtest("a setup token closes it again: Remote Control refuses one"):
           dev("mkdir -p /tmp/sec && : > /tmp/sec/CLAUDE_CODE_OAUTH_TOKEN")
@@ -3641,12 +3658,23 @@ in
           dev("printf 'off\\n' > ~/.repose/remote-control && repose-remote-control")
           assert windows() == ["shell"], windows()
 
+      with subtest("off withdraws the yes repose gave, and only that one (I-1868)"):
+          assert userjson(".remoteDialogSeen") == "null", userjson(".")
+          guest.fail("test -e /home/dev/.local/state/repose/remote-dialog-seen")
+          assert userjson(".hasCompletedOnboarding") == "true"
+          # A yes the user typed themselves (no marker) stays.
+          dev("jq '.remoteDialogSeen = true' ~/.claude.json > ~/cj && mv ~/cj ~/.claude.json")
+          dev("repose-remote-control")
+          assert userjson(".remoteDialogSeen") == "true"
+          dev("jq 'del(.remoteDialogSeen)' ~/.claude.json > ~/cj && mv ~/cj ~/.claude.json")
+
       with subtest("Claude Code's own key wins over the switch (I-196)"):
           dev("printf 'on\\n' > ~/.repose/remote-control")
           dev("jq -n \"{remoteControlAtStartup:false}\" > ~/.claude/settings.json && repose-remote-control")
           assert windows() == ["shell"], windows()
           dev("jq -n \"{disableRemoteControl:true}\" > ~/.claude/settings.json && repose-remote-control")
           assert windows() == ["shell"], windows()
+          assert userjson(".remoteDialogSeen") == "null", userjson(".")
           dev("rm ~/.claude/settings.json")
 
       with subtest("a window of that name the user made is left alone"):
