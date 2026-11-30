@@ -244,6 +244,10 @@ type KeysResponse struct {
 // Event kinds the proxy posts (POST /internal/connector-proxy/events).
 const (
 	EventAuthFailed = "auth_failed" // the provider answered 401 to an injected credential
+	// EventEgress is a minute's relayed bytes for one project, which count
+	// toward its egress (DECISIONS I-1864). The proxy sends one per project
+	// per minute that had traffic.
+	EventEgress = "egress"
 )
 
 // Event is one thing the proxy tells the api. Ids only.
@@ -253,6 +257,18 @@ type Event struct {
 	GuestID     string `json:"guest_id,omitempty"`
 	SID         string `json:"sid,omitempty"`
 	At          int64  `json:"at"`
+	// egress only: the project and the minute's bytes, request bodies to
+	// the provider (out) and answers from it (in).
+	ProjectID string `json:"project_id,omitempty"`
+	BytesIn   int64  `json:"bytes_in,omitempty"`
+	BytesOut  int64  `json:"bytes_out,omitempty"`
+}
+
+// EventsRequest is POST /internal/connector-proxy/events: one event, or a
+// batch of them in Events (the minute's egress for every project).
+type EventsRequest struct {
+	Event
+	Events []Event `json:"events,omitempty"`
 }
 
 // ErrorBody is every error answer.

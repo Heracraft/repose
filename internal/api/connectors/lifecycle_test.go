@@ -561,3 +561,25 @@ func TestEnvOnEveryLiveGrantDefaultMarked(t *testing.T) {
 		t.Logf("%s: env %d names, env_default %v, AWS_ROLE_ARN %s", d.Name, len(d.Env), d.EnvDefault, d.Env[0].Value)
 	}
 }
+
+// The proxy's minute of egress per project is added up per minute.
+func TestEgressEventsAddUp(t *testing.T) {
+	e := newEnv(t)
+	at := e.clock.Unix()
+	req := cpc.EventsRequest{Events: []cpc.Event{
+		{Kind: cpc.EventEgress, ProjectID: e.proj.String(), BytesIn: 1000, BytesOut: 200, At: at},
+		{Kind: cpc.EventEgress, ProjectID: e.proj.String(), BytesIn: 500, BytesOut: 50, At: at},
+		{Kind: cpc.EventEgress, ProjectID: uuid.New().String(), BytesIn: 9, BytesOut: 9, At: at},
+	}}
+	if err := e.svc.Events(e.ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var in, out int64
+	if err := e.pool.QueryRow(e.ctx, "select bytes_in, bytes_out from connector_egress where project_id = $1", e.proj).Scan(&in, &out); err != nil || in != 1500 || out != 250 {
+		t.Fatalf("egress %d %d %v", in, out, err)
+	}
+	if err := e.svc.Events(e.ctx, cpc.EventsRequest{Event: cpc.Event{Kind: "nope"}}); code(err) != "invalid" {
+		t.Fatalf("unknown kind: %v", err)
+	}
+	t.Logf("connector_egress for the minute: in %d out %d (a destroyed project's line dropped)", in, out)
+}

@@ -81,6 +81,19 @@ type connectorState struct {
 	grants   []*FakeGrant
 	disabled map[string]bool
 	checkOK  map[string]bool // connector id -> the AWS trust is in place
+	notHere  map[string]bool // project id -> its host has no connector forward (an owned Mac)
+}
+
+// SetNotOnThisHost puts the project on a host without the connector
+// forward, as an owned Mac is today (DECISIONS I-1844): its relayed
+// connectors read not_on_this_host.
+func (f *Fake) SetNotOnThisHost(projectID string, on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cstate().notHere == nil {
+		f.cstate().notHere = map[string]bool{}
+	}
+	f.cstate().notHere[projectID] = on
 }
 
 func (f *Fake) cstate() *connectorState {
@@ -161,6 +174,7 @@ func (f *Fake) registerConnectors() {
 	f.handle("PUT /v1/me/connectors/{name}/standing", f.putConnectorStanding)
 	f.handle("GET /v1/me/connectors/{name}/grants", f.listConnectorGrants)
 	f.handle("GET /v1/me/connectors/{name}/setup", f.getConnectorSetup)
+	f.handle("GET /v1/projects/{id}/connectors", f.listProjectConnectors)
 	f.handle("GET /v1/projects/{id}/connector-grants", f.listProjectGrants)
 	f.handle("POST /v1/projects/{id}/connector-grants", f.createProjectGrant)
 	f.handle("DELETE /v1/projects/{id}/connector-grants/{grant_id}", f.deleteProjectGrant)
@@ -698,4 +712,44 @@ func (f *Fake) GrantConnector(userID, projectID, name, scope, via string, d time
 		State: cn.GrantLive, StartsAt: now, ExpiresAt: now.Add(d), GrantedVia: via}
 	f.cstate().grants = append(f.cstate().grants, g)
 	return g.ID
+}
+
+func (f *Fake) listProjectConnectors(w http.ResponseWriter, r *http.Request) *apiError {
+	u := userFrom(r)
+	if e := f.connectorsGate(u); e != nil {
+		return e
+	}
+	p, e := f.project(u, r.PathValue("id"))
+	if e != nil {
+		return e
+	}
+	out := []map[string]any{}
+	for _, c := range f.cstate().byUser[u.ID] {
+		if !f.allowedFor(c, p.ID) {
+			continue
+		}
+		d := cn.Lookup(cn.Kind(c.Kind))
+		row := map[string]any{"name": c.Name, "kind": c.Kind, "title": d.Title, "state": cn.StateOK, "grant": cn.GrantNone}
+		var scopes []string
+		for _, sc := range d.Scopes {
+			if d.ScopeUsable(sc.Name, c.Inputs) {
+				scopes = append(scopes, sc.Name)
+			}
+		}
+		row["scopes"] = scopes
+		if c.Status == cn.StatusBroken {
+			row["state"] = cn.StateBroken
+		}
+		if d.Relayed && f.cstate().notHere[p.ID] {
+			row["state"] = cn.StateNotOnThisHost
+		}
+		for _, g := range f.cstate().grants {
+			if g.ConnectorID == c.ID && g.ProjectID == p.ID && g.EndedAt == nil && g.ExpiresAt.After(time.Now()) && row["state"] == cn.StateOK && p.State == "running" {
+				row["grant"], row["scope"], row["expires_at"] = cn.GrantLive, g.Scope, g.ExpiresAt
+			}
+		}
+		out = append(out, row)
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
 }

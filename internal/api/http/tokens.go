@@ -63,6 +63,7 @@ var tokenRouteScope = map[string]string{
 	"GET /v1/me/connectors/{name}/grants":         tokens.ScopeRead,
 	"GET /v1/me/connectors/{name}/setup":          tokens.ScopeRead,
 	"GET /v1/projects/{id}/connector-grants":      tokens.ScopeRead,
+	"GET /v1/projects/{id}/connectors":            tokens.ScopeRead,
 	"GET /v1/projects/{id}/questions":             tokens.ScopeRead,
 	// Projects: their life and their disks.
 	"POST /v1/projects":                              tokens.ScopeProjects,

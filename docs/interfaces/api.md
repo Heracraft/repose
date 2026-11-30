@@ -23,7 +23,10 @@ client certificate, a host's included, fails the TLS handshake (I-431). Errors: 
 `capacity`, `waitlisted`, `rate_limited`, `billing_disabled`,
 `nix_config_retired` (409, I-1462: a Nix file sent to a machine that runs
 the Ubuntu base; see Config), `menu_stale` (409, I-1528: a config change
-from a client that read an older revision; see Config), `internal`.
+from a client that read an older revision; see Config), the connector
+codes of "Connectors" (`connector_exists`, `connector_name_reserved`,
+`connector_check_failed`, `connectors_not_enabled`,
+`connector_not_allowed`, `connector_broken`, `not_running`), `internal`.
 Three codes come with a 503 and are answers: `capacity` (no
 host can take the machine), `waitlisted` and `billing_disabled`; any other
 5xx is the api failing. This is the one list; the dashboard's outage bar
@@ -588,6 +591,66 @@ Account secrets take the same names under the same rules. A machine's set
 is its project's secrets plus the account's secrets the project has none
 of its own for; `GET /projects/:id/secrets` lists the project's alone.
 
+## Connectors (DECISIONS I-1834..I-1862)
+
+A connector is one provider account connected once for the account and
+used by a project's machine under a grant. Each one is an MCP server in
+every agent of every project that may use it. The api never returns a
+token: a pasted token is sealed to the connector proxy at once and only
+the sealed form is stored (I-1842).
+
+`Connector = {id, name, kind: coolify|grafana|aws|github|cloudflare|azure|gcp,
+title, method: relay|mint|federate, inputs: {name: value} (non-secret),
+has_token, status: ok|expiring|broken, status_reason?: auth_failed|check_failed,
+status_at, checked_at?, env_default, projects: [project id] (empty: every
+project), standing: [{project_id, scope, max_duration_s}], scopes: [{name,
+description, ready, sub?}], upstream_mcp?, tools: [name], live_grants,
+created_at}`. `sub` is a federated scope's subject, which the provider's
+trust names (I-1854).
+
+`Grant = {id, connector, connector_id, kind, project_id, guest_id, scope,
+state: live|pending|ended, starts_at, expires_at, ended_at?, end_reason?:
+expired|revoked|stopped|destroyed|restored|disconnected|replaced,
+granted_via: dashboard|link|cli|standing}`. `pending` is a grant whose
+credential the connector proxy has not made yet; the api retries every
+minute.
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/connectors/kinds` | `{kinds: [{kind, title, method, has_token, inputs: [{name, label, required, kind: url\|arn\|id\|text, scope?, default?}], scopes: [{name, description}], warning?, steps: [string]}]}`: the connect forms |
+| GET | `/me/connectors` | `[Connector]`, oldest first |
+| POST | `/me/connectors` | `{kind, name?, inputs, token?}` → `201 Connector`. `name` defaults to the kind and matches `^[a-z][a-z0-9-]{1,31}$`; a repose-mcp word or a platform server name (`playwright`, `chrome-devtools`, `repose-agents`) is `400 connector_name_reserved`; a name the account uses is `409 connector_exists` with `detail.suggest` (`<kind>-2`). A `url` input is https, a public address and not a repose domain (`400 invalid`, `detail.input`). The token is sealed and checked through the connector proxy before anything is stored; a refusal is `422 connector_check_failed` with `detail.reason` (`upstream_auth_failed`, `upstream_unreachable`, `upstream_error`) and `detail.status`, and nothing is kept. A federated connector (AWS) is kept when its check fails, with `status: broken`, `status_reason: check_failed`: its roles trust its id, which exists only once it is saved. `503 unavailable` when the connector proxy does not answer |
+| GET | `/me/connectors/:name` | `Connector` |
+| PATCH | `/me/connectors/:name` | `{name?, env_default?, inputs?, token?}` → `Connector`. A new token or new inputs are checked before they are stored (`422 connector_check_failed`, the old ones kept); a new token re-derives every live grant's credential and pushes it. A new `url` needs the token again. `env_default: true` takes it from the kind's other connector |
+| DELETE | `/me/connectors/:name` | `204`. Every grant ends (`disconnected`) and each minted token is revoked at the provider |
+| POST | `/me/connectors/:name/check` | `Connector`, the check run again: `ok` clears `broken`; a failure is `422 connector_check_failed` and the connector is `broken` |
+| PUT | `/me/connectors/:name/projects` | `{projects: [project id]}` → `Connector`. Empty: every project may use it. A live grant or standing grant of a project left off ends |
+| PUT | `/me/connectors/:name/standing` | `{standing: [{project_id, scope, max_duration_s}]}` → `Connector`. Issued at every start of the project, without asking; `max_duration_s` 60 to 86400 (default 28800). A login's route only |
+| GET | `/me/connectors/:name/grants` | `[Grant]`: live ones first, then the last 50 ended |
+| GET | `/me/connectors/:name/setup` | federated only: `{issuer, audience, scopes: [{name, sub, role_name?, policy?}], template?, console_url?}`; for AWS, a CloudFormation template that makes the identity provider and one role per scope, each trusting only its own scope's `sub` |
+| GET | `/projects/:id/connectors` | `[{name, kind, title, state: ok\|broken\|not_on_this_host, grant: none\|pending\|live, scope?, expires_at?, scopes: [ready scope]}]`: every connector the project may use and what its machine has of it now. `not_on_this_host` is a relayed connector on a host without the connector forward (an owned Mac today, I-1844) |
+| GET | `/projects/:id/connector-grants` | `[Grant]` |
+| POST | `/projects/:id/connector-grants` | `{connector, scope?, duration_s?, via?: cli\|dashboard}` → `201 Grant`: the owner grants unasked. `scope` defaults to the first ready one, `duration_s` to 14400 (60 to 86400). A live grant of the same connector on the machine ends first. `409 not_running` (the machine is not running), `409 connector_broken`, `403 connector_not_allowed` (the project is off the connector's list) |
+| DELETE | `/projects/:id/connector-grants/:grant_id` | `204`; the grant ends (`revoked`), its sealed token stops working within 5 s and minted tokens are revoked at the provider |
+
+Every connector route answers `403 connectors_not_enabled` for an account
+the per-account gate keeps them off for (I-1862). Reads take an API token
+with `read`; no token opens a write, since a token that could connect or
+grant would let an agent approve itself (I-1852). Grants end at `repose
+stop`, a destroy and a restore (I-1852).
+
+**The issuer** (I-1854), on the api's public listener at the issuer's root,
+`https://id.repose.run`: `GET /.well-known/openid-configuration` and `GET
+/jwks.json` (RS256 keys; a new key is published a day before it signs).
+Tokens carry `iss`, `sub = repose:connector:<id>:scope:<scope>`, `aud`,
+`iat`, `nbf`, `exp = iat + 1 h`, `repose_project`, `repose_guest`.
+
+**The connector proxy's routes** are on their own listener
+(`API_CONNECTOR_PROXY_LISTEN`), behind the proxy's client certificate
+(CN `connector-proxy`): `GET /internal/connector-proxy/state`, `GET` and
+`POST /internal/connector-proxy/keys`, `POST /internal/connector-proxy/events`.
+The shapes are in `connector-proxy.md`.
+
 ## Webhook routes (DECISIONS I-1110)
 
 A public URL into the project's machine, set by the CLI and the
@@ -820,7 +883,7 @@ message the machine refused at the send is kept `failed` too, and listed.
 
 A question is what an agent asked with `repose-ask` in the guest:
 `Question = {id, project_id, project (slug), agent, window, text, options:
-[string] (0 to 3), state: pending|answered|cancelled|expired|no_channel,
+[string] (0 to 3), state: pending|answered|cancelled|expired|no_channel|no_connector,
 answer: string|null, answered_via: dashboard|cli|ntfy|email|gchat|terminal|agent|null,
 created_at, expires_at, answered_at: time|null}`. `text` and `answer` are
 tenant content (at most 1 KB each): shown to the owner, never logged.
@@ -839,6 +902,19 @@ set (absent otherwise), `options` is empty, and the answer is the
 secret's value, sent as `value` and stored as the project's secret NAME
 exactly as `PUT /projects/:id/secrets/:name` stores it. Such a question
 is answered with `state: answered`, `answer: null`, never with the value.
+Since I-1852 a question can ask for a connector grant (`repose-ask
+--grant`): `grant: {connector_id, connector, kind, scope,
+scope_description?, duration_s, repeat, recent_grants}` is then set. Its
+answer is `Grant` or `Deny`. A repeat (this project had a grant of the
+connector at that scope or wider) has `options: ["Grant", "Deny"]`, so a
+notification's one-tap links answer it; a first or wider grant has no
+options and is granted only with `via: dashboard` (`403 forbidden`
+otherwise). Grant issues the grant and closes the question `answered` with
+`answer: "granted"`; Deny closes it `cancelled`, and a new grant question
+for that connector from the machine is closed at once for ten minutes. A
+question for a connector that does not exist or the project may not use
+is stored closed as `no_connector` (a new state), which `repose-ask`
+exits 8 on.
 
 | Method | Path | Body / result |
 |---|---|---|

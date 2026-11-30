@@ -193,6 +193,23 @@ func (s *Server) listProjectConnectorGrants(w http.ResponseWriter, r *http.Reque
 	return nil
 }
 
+func (s *Server) listProjectConnectors(w http.ResponseWriter, r *http.Request) error {
+	c, err := s.connectorsSvc()
+	if err != nil {
+		return err
+	}
+	p, err := s.userProject(r)
+	if err != nil {
+		return err
+	}
+	out, err := c.ProjectConnectors(r.Context(), userFrom(r.Context()).ID, p.ID)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, out)
+	return nil
+}
+
 // createProjectConnectorGrant is the owner granting unasked.
 func (s *Server) createProjectConnectorGrant(w http.ResponseWriter, r *http.Request) error {
 	c, err := s.connectorsSvc()
@@ -278,11 +295,11 @@ func (s *Server) ConnectorProxyHandler() http.Handler {
 		return nil
 	}))
 	mux.HandleFunc("POST "+cpc.APIPathEvents, s.cproxy(func(w http.ResponseWriter, r *http.Request, c *connectors.Service) error {
-		var ev cpc.Event
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&ev); err != nil {
+		var ev cpc.EventsRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20)).Decode(&ev); err != nil {
 			return errf("invalid", "malformed event")
 		}
-		if err := c.Event(r.Context(), ev); err != nil {
+		if err := c.Events(r.Context(), ev); err != nil {
 			return err
 		}
 		w.WriteHeader(http.StatusNoContent)

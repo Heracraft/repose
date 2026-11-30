@@ -28,6 +28,7 @@ import (
 	"github.com/heracraft/repose/internal/api/resting"
 	"github.com/heracraft/repose/internal/api/secrets"
 	"github.com/heracraft/repose/internal/api/store"
+	connectorkinds "github.com/heracraft/repose/internal/connectors"
 	"github.com/heracraft/repose/internal/db"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 )
@@ -206,12 +207,16 @@ type Question struct {
 
 // GrantInfo is what a grant question asks for.
 type GrantInfo struct {
-	ConnectorID string `json:"connector_id"`
-	Connector   string `json:"connector"`
-	Kind        string `json:"kind"`
-	Scope       string `json:"scope"`
-	DurationS   int    `json:"duration_s"`
-	Repeat      bool   `json:"repeat"`
+	ConnectorID      string `json:"connector_id"`
+	Connector        string `json:"connector"`
+	Kind             string `json:"kind"`
+	Scope            string `json:"scope"`
+	ScopeDescription string `json:"scope_description,omitempty"`
+	DurationS        int    `json:"duration_s"`
+	Repeat           bool   `json:"repeat"`
+	// RecentGrants is how many grants of this connector the project had
+	// in the last 30 days (the old proposal's §5.6 facts).
+	RecentGrants int `json:"recent_grants"`
 }
 
 // Service is the question store and its delivery worker.
@@ -475,7 +480,8 @@ func closedIDs(rows pgx.Rows, err error) ([]uuid.UUID, error) {
 const selectCols = `q.id, q.project_id, p.slug, q.agent, coalesce(q.tmux_window, ''), q.text, q.options, q.state, q.answer, q.answered_via, q.created_at, q.expires_at, q.answered_at, coalesce(q.secret_name, ''),
 	(select e.link_url from events e where e.id = q.event_id), (select e.link_label from events e where e.id = q.event_id),
 	q.grant_connector_id, coalesce(q.grant_scope, ''), coalesce(q.grant_duration_s, 0),
-	coalesce((select c.name from connectors c where c.id = q.grant_connector_id), ''), coalesce((select c.kind from connectors c where c.id = q.grant_connector_id), '')`
+	coalesce((select c.name from connectors c where c.id = q.grant_connector_id), ''), coalesce((select c.kind from connectors c where c.id = q.grant_connector_id), ''),
+	(select count(*) from connector_grants g where g.connector_id = q.grant_connector_id and g.project_id = q.project_id and g.created_at > now() - interval '30 days')`
 
 func scan(r interface{ Scan(...any) error }) (Question, error) {
 	var q Question
@@ -483,11 +489,18 @@ func scan(r interface{ Scan(...any) error }) (Question, error) {
 	var grantID *uuid.UUID
 	var g GrantInfo
 	err := r.Scan(&q.ID, &q.ProjectID, &q.Project, &q.Agent, &q.Window, &q.Text, &q.Options, &q.State, &q.Answer, &q.AnsweredVia, &q.CreatedAt, &q.ExpiresAt, &q.AnsweredAt, &q.Secret, &linkURL, &linkLabel,
-		&grantID, &g.Scope, &g.DurationS, &g.Connector, &g.Kind)
+		&grantID, &g.Scope, &g.DurationS, &g.Connector, &g.Kind, &g.RecentGrants)
 	q.Link = store.EventLink(linkURL, linkLabel)
 	if grantID != nil {
 		g.ConnectorID = grantID.String()
 		g.Repeat = len(q.Options) == 2 && q.Options[0] == GrantYes
+		if d := connectorkinds.Lookup(connectorkinds.Kind(g.Kind)); d != nil {
+			for _, sc := range d.Scopes {
+				if sc.Name == g.Scope {
+					g.ScopeDescription = sc.Description
+				}
+			}
+		}
 		q.Grant = &g
 	}
 	if q.Options == nil {

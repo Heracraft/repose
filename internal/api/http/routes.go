@@ -34,6 +34,7 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "PUT /v1/me/connectors/{name}/standing", a(s.putConnectorStanding))
 	s.route(m, "GET /v1/me/connectors/{name}/grants", a(s.listConnectorGrants))
 	s.route(m, "GET /v1/me/connectors/{name}/setup", a(s.getConnectorSetup))
+	s.route(m, "GET /v1/projects/{id}/connectors", a(s.listProjectConnectors))
 	s.route(m, "GET /v1/projects/{id}/connector-grants", a(s.listProjectConnectorGrants))
 	s.route(m, "POST /v1/projects/{id}/connector-grants", a(s.createProjectConnectorGrant))
 	s.route(m, "DELETE /v1/projects/{id}/connector-grants/{grant_id}", a(s.deleteProjectConnectorGrant))
