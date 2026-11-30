@@ -58,7 +58,15 @@ export type ErrorCode =
 	| 'view_busy'
 	| 'view_budget'
 	| 'view_capacity'
-	| 'unavailable';
+	| 'unavailable'
+	// Connectors' refusals (DECISIONS I-1834, I-1852, I-1862, api.md).
+	| 'connector_exists'
+	| 'connector_name_reserved'
+	| 'connector_check_failed'
+	| 'connectors_not_enabled'
+	| 'connector_not_allowed'
+	| 'connector_broken'
+	| 'not_running';
 
 export interface ApiErrorBody {
 	code: ErrorCode;
@@ -766,6 +774,119 @@ export interface Question {
 	secret?: string;
 	/** The agent's `--link URL --label TEXT` (I-931). */
 	link?: AgentLink;
+	/**
+	 * A `repose-ask --grant` (I-1852): the connector, scope and duration the
+	 * agent asks for. Its answer is Grant or Deny; a first grant (repeat
+	 * false) is granted only here, on the dashboard.
+	 */
+	grant?: QuestionGrant;
+}
+
+/** What a grant question asks for (docs/interfaces/api.md "Questions"). */
+export interface QuestionGrant {
+	connector_id: string;
+	connector: string;
+	kind: string;
+	scope: string;
+	scope_description?: string;
+	duration_s: number;
+	repeat: boolean;
+	recent_grants: number;
+}
+
+/** A connector kind's connect form (GET /connectors/kinds, I-1834). */
+export interface ConnectorKind {
+	kind: string;
+	title: string;
+	method: 'relay' | 'mint' | 'federate';
+	has_token: boolean;
+	inputs: {
+		name: string;
+		label: string;
+		required: boolean;
+		kind: 'url' | 'arn' | 'id' | 'text';
+		scope?: string;
+		default?: string;
+	}[];
+	scopes: ConnectorScope[];
+	warning?: string;
+	steps: string[];
+}
+
+export interface ConnectorScope {
+	name: string;
+	description: string;
+	ready: boolean;
+	/** A federated scope's `sub`, which the provider's trust names (I-1854). */
+	sub?: string;
+}
+
+export interface ConnectorStanding {
+	project_id: string;
+	scope: string;
+	max_duration_s: number;
+}
+
+/** A connector of the account (GET /me/connectors). It carries no token. */
+export interface Connector {
+	id: string;
+	name: string;
+	kind: string;
+	title: string;
+	method: 'relay' | 'mint' | 'federate';
+	inputs: Record<string, string>;
+	has_token: boolean;
+	status: 'ok' | 'expiring' | 'broken';
+	status_reason?: string;
+	status_at: string;
+	checked_at?: string;
+	env_default: boolean;
+	/** Empty: every project may use it. */
+	projects: string[];
+	standing: ConnectorStanding[];
+	scopes: ConnectorScope[];
+	upstream_mcp?: string;
+	tools: string[];
+	live_grants: number;
+	created_at: string;
+}
+
+/** A grant of a connector to a project's machine. */
+export interface ConnectorGrant {
+	id: string;
+	connector: string;
+	connector_id: string;
+	kind: string;
+	project_id: string;
+	guest_id: string;
+	scope: string;
+	state: 'live' | 'pending' | 'ended';
+	starts_at: string;
+	expires_at: string;
+	ended_at?: string;
+	end_reason?: string;
+	granted_via: 'dashboard' | 'link' | 'cli' | 'standing';
+}
+
+/** A connector as a project's machine has it (GET /projects/:id/connectors). */
+export interface ProjectConnector {
+	name: string;
+	kind: string;
+	title: string;
+	state: 'ok' | 'broken' | 'not_on_this_host';
+	grant: 'none' | 'pending' | 'live';
+	scope?: string;
+	expires_at?: string;
+	scopes: string[];
+}
+
+/** A federated connector's setup at the provider (GET /me/connectors/:name/setup). */
+export interface ConnectorSetup {
+	issuer: string;
+	audience: string;
+	scopes: { name: string; sub: string; role_name?: string; policy?: string }[];
+	template?: string;
+	console_url?: string;
 }
 
 /**

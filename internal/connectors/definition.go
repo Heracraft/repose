@@ -1,7 +1,6 @@
 package connectors
 
 import (
-	"errors"
 	"net"
 	"net/url"
 	"sort"
@@ -259,32 +258,35 @@ var reposeDomains = []string{"repose.run"}
 func CheckURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
-		return "", errors.New("Enter the full address, like https://coolify.example.com.")
+		return "", urlErr("Enter the full address, like https://coolify.example.com.")
 	}
 	if u.Scheme != "https" {
-		return "", errors.New("The address must start with https://.")
+		return "", urlErr("The address must start with https://.")
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("Enter the address without a user name, query or fragment.")
+		return "", urlErr("Enter the address without a user name, query or fragment.")
 	}
 	host := strings.ToLower(u.Hostname())
 	if ip := net.ParseIP(host); ip != nil {
 		if !PublicIP(ip) {
-			return "", errors.New("The address must be reachable from the internet, not a private one.")
+			return "", urlErr("The address must be reachable from the internet, not a private one.")
 		}
 	} else {
 		if !strings.Contains(host, ".") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || host == "localhost" || strings.HasSuffix(host, ".localhost") {
-			return "", errors.New("The address must be reachable from the internet, not a private one.")
+			return "", urlErr("The address must be reachable from the internet, not a private one.")
 		}
 		for _, d := range reposeDomains {
 			if host == d || strings.HasSuffix(host, "."+d) {
-				return "", errors.New("The address cannot be a repose address.")
+				return "", urlErr("The address cannot be a repose address.")
 			}
 		}
 	}
 	out := u.Scheme + "://" + u.Host + strings.TrimSuffix(u.EscapedPath(), "/")
 	return out, nil
 }
+
+// urlErr is a url input's problem, in the user's words.
+func urlErr(msg string) error { return &ErrInput{Input: "url", Message: msg} }
 
 // PublicIP reports whether ip is a public unicast address: not private,
 // loopback, link-local, CGNAT (100.64.0.0/10), Azure's 168.63.129.16,

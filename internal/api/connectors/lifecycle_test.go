@@ -272,6 +272,15 @@ func TestF4StoredChildrenRepushedNotRemade(t *testing.T) {
 		t.Fatalf("children rows %d (one per recorded mint)", rows)
 	}
 	t.Logf("mint names: %v", keys(names))
+	// Every connector table after connecting, granting, minting and
+	// revoking: no token, parent or minted, in any row.
+	dump := e.dumpTables()
+	for _, secret := range []string{coolifyToken, grafanaToken, "minted-"} {
+		if strings.Contains(dump, secret) {
+			t.Fatalf("%q in the rows", secret)
+		}
+	}
+	t.Logf("select over every connector table after grants (no token):\n%s", dump)
 }
 
 func keys(m map[string]bool) []string {
