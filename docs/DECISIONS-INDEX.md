@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1199 entries.
+1200 entries.
 
 ## Scope
 
@@ -1144,7 +1144,7 @@ pointer, not a summary.
 - **I-1548** A destroy on a host that is lost or retired finishes without the host: a destroy command waiting on such a host is dropped and the plan goes on, a destroy that failed `host_unreachable` is run again by the engine, and a snapshot the account's own host kept is marked `gone_with_host` (nonix-contracts-4, 2026-11-22) — L39275
 - **I-1554** The erofs guest's `/usr/local/bin` scripts are source and tracked in git, and the image build fails when a systemd unit names a `/usr/local` path the root does not have, or one that is not executable (guest-bin-fix, 2026-11-22) — L39282
 - **I-1556** The erofs guest image is built with erofs-utils 1.9.4 or later: CI builds 1.9.4 from a sha256-pinned source tarball instead of Ubuntu's apt package, build.sh refuses an older mkfs.erofs, fsck.erofs or dump.erofs, and every build reads its rootfs.erofs back with `fsck.erofs --extract` and a gate that checks each inode against what the guest kernel accepts (guest-ci-erofs, 2026-11-22) — L39288
-- **I-1562** `repose run -p` and a trigger start opencode with `--standalone`: the TUI runs its own server as its child, not the machine's background service, so a busy machine slows the prompt down and no longer loses it (mac-opencode, 2026-11-23) — L39294
+- **I-1562** `repose run -p` and a trigger start opencode with `--standalone`: the TUI runs its own server as its child, not the machine's background service, so a busy machine slows the prompt down and no longer loses it (mac-opencode, 2026-11-23) — partly amended by I-1778; L39294
 - **I-1558** A menu apply on an erofs machine is bounded by guestd's silence, not by wall clock: guestd sends an empty `apply_menu_progress` line at once and every 30 s while an ApplyMenu runs, hostd gives up after 2 minutes with no frame once one has arrived (`guest_unresponsive`, "the machine stopped answering while it applied the menu: nothing from it for 2 minutes"), and the outer bounds sit past guestd's own: hostd's ApplyMenu 65 minutes (was 20), the api's erofs `apply_config` phase 70 minutes (was the default 10) (mac-apply, 2026-11-23) — L39304
 - **I-1560** guestd runs a menu's `apt-get` (update, install, remove) below the agents: in a transient scope under `repose_menu.slice`, a slice of the root that the erofs base gives CPUWeight=20 and IOWeight=20 against user.slice's 100, at nice 10 and best-effort I/O priority 7. A menu apply restarts nothing of the agent's (mac-apply, 2026-11-23) — L39311
 - **I-1564** The Mac appliance's launchd job is a LaunchDaemon that runs as the user, so a Mac that restarts with nobody logged in brings the appliance and its machines back; `repose host add` installs it with sudo once, falls back to the login agent with a line that says so when sudo refuses, and `repose host boot` moves an existing appliance to it (mac-host, 2026-11-23) — amended by I-1684; L39317
@@ -1231,3 +1231,4 @@ pointer, not a summary.
 - **I-1762** Antigravity CLI (`agy`) is the sixth agent on the Ubuntu base, beside Gemini CLI: installed at its pin, started at always-proceed, reporting its turns through the plugin's hooks, resumed by its conversation id (ai-agy, agent integration batch, 2026-11-29) — L40061
 - **I-1780** guestd binds the Claude login file again when the share's file has been replaced by rename, comparing the two with `stat` every 15 s, and swaps the new bind in beneath the old one so the login path is never unmounted; hostd's rebind after a restore on a Mac makes the same swap (agent-int ai-registry, 2026-11-29) — L40081
 - **I-1774** A prompt typed in Claude Desktop is having typed for the notification hold; a prompt `say`, a trigger or the relay delivered is not (agent-int ai-registry, stage 2 item 6 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L40096
+- **I-1778** ENG-194's fix arrives with opencode 2.4.2, which PR #274 (branch sw-deps) pins: its server no longer answers the model list 503 while a folder's plugins activate, so the TUI's three asks get answers and a `run -p` prompt is sent on a loaded machine; repose adds nothing, and ENG-194 closes when #274 is on main (ai-opencode, agent integration batch, 2026-11-30) — L40105
