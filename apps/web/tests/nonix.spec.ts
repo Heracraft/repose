@@ -384,7 +384,7 @@ test('an Ubuntu machine lets its agents message each other, and the switch is ke
 	const relay = page.getByRole('checkbox', { name: 'Let the agents on this machine message each other' });
 	await expect(relay).toBeChecked();
 	await expect(page.getByTestId('relay-count')).toHaveText(
-		'0 in the last 24 hours. A change applies from the next start.'
+		'0 messages in the last 24 hours. A change applies from the next start.'
 	);
 	await relay.uncheck();
 	await expect(relay).not.toBeChecked();
