@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/heracraft/repose/internal/agentprompt"
 )
 
 // runScript runs a trust script with HOME set to home and CODEX_HOME
@@ -243,5 +246,48 @@ func TestAgentWindowCommandLooksForAgyFirst(t *testing.T) {
 	}
 	if got := agentNotOnBase("gemini", &Project{Slug: "todo-app", GuestRuntime: "nix"}); got != "" {
 		t.Fatalf("gemini %q", got)
+	}
+}
+
+// TestFirstRunScriptStopsAtASetupScreen runs firstRunScript against a
+// tmux stand-in showing each captured screen (review pass 2): agy's
+// sign-in, colour scheme and terms and Gemini CLI's authentication choice
+// end it with ExitSetupScreen at once; a ready prompt ends it with 0.
+func TestFirstRunScriptStopsAtASetupScreen(t *testing.T) {
+	for _, c := range []struct {
+		screen string
+		exit   int
+	}{
+		{"../agentwindow/testdata/agy-screens/sign-in.txt", agentprompt.ExitSetupScreen},
+		{"../agentwindow/testdata/agy-screens/colour-scheme.txt", agentprompt.ExitSetupScreen},
+		{"../agentwindow/testdata/agy-screens/consent.txt", agentprompt.ExitSetupScreen},
+		{"../agentprompt/testdata/gemini-0.70-auth.txt", agentprompt.ExitSetupScreen},
+		{"testdata/gemini-0.70-ready.txt", 0},
+	} {
+		bin := t.TempDir()
+		screen, err := filepath.Abs(c.screen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stub := "#!/bin/sh\ncase \"$1\" in capture-pane) cat " + screen + " ;; esac\n"
+		if err := os.WriteFile(filepath.Join(bin, "tmux"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("/bin/sh", "-c", firstRunScript("todo-app", "agy"))
+		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
+		start := time.Now()
+		err = cmd.Run()
+		code := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if code != c.exit || time.Since(start) > 3*time.Second {
+			t.Errorf("%s: exit %d after %s, want %d at once", c.screen, code, time.Since(start), c.exit)
+		}
+	}
+	if got := (&agentFirstRunError{agent: "agy", slug: "todo-app", window: "agy"}).Error(); got != "Antigravity CLI on todo-app stopped at a screen of its first start (sign-in or terms), so your prompt has not run. Finish it with `repose attach todo-app -w agy`." {
+		t.Errorf("message %q", got)
 	}
 }

@@ -1,0 +1,8 @@
+                                                                                                              
+────────────────────────────────────�
+ Shift+Tab to accept edits                                                                                    
+▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄�
+ >   Type your message or @path/to/file
+▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀�
+ workspace (/directory)                                                            sandbox                    
+ ~/proj                                                                            no sandbox                 

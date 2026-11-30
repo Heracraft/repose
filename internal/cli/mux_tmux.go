@@ -564,6 +564,47 @@ func agentNotOnBase(agent string, p *Project) string {
 	return "Antigravity CLI is only on the Ubuntu base, and " + p.Slug + " runs the older NixOS base."
 }
 
+// firstRunAgents are the agents whose first start shows screens of
+// their own before the session (a sign-in, terms, a colour scheme) where
+// repose has no file to look at first: Claude Code's login is a file
+// (needsClaudeLogin). Gemini CLI 0.70 asks how to authenticate, and agy
+// 1.5.20 to sign in, then for its colour scheme and terms (captured in
+// the built Ubuntu root, review pass 2).
+var firstRunAgents = map[string]bool{"agy": true, "gemini": true}
+
+// firstRunReady are lines of those agents' own prompt, once a session is
+// up: the check stops looking for a setup screen when one shows.
+var firstRunReady = []string{"? for shortcuts", "Type your message or @path/to/file"}
+
+// firstRunWait is how long the check looks for either: the setup screens
+// were up within 2 s in the built root, a ready prompt within 2 s.
+const firstRunWait = 20
+
+// firstRunScript polls the window until the agent shows its own prompt
+// (exit 0), a screen a typed prompt would answer (agentprompt.Guard's
+// exit, ExitSetupScreen for the first-run ones), or firstRunWait seconds
+// pass (exit 0: nothing to say).
+func firstRunScript(slug, window string) string {
+	sh := agentprompt.TmuxShell(shQuote(tmuxWindowTarget(slug, window)))
+	return fmt.Sprintf(`i=0
+while [ "$i" -lt %d ]; do
+  ( %s
+  exit 0 ) || exit $?
+  %s 2>/dev/null | grep -qF -e %s -e %s && exit 0
+  i=$((i + 1)); sleep 1
+done
+exit 0
+`, firstRunWait, agentprompt.Guard(sh), sh.Capture, shQuote(firstRunReady[0]), shQuote(firstRunReady[1]))
+}
+
+// agentFirstRunError is an agent whose window opened on a screen of its
+// first start, so a prompt it was given never ran (review pass 2).
+type agentFirstRunError struct{ agent, slug, window string }
+
+func (e *agentFirstRunError) Error() string {
+	return fmt.Sprintf("%s on %s stopped at a screen of its first start (sign-in or terms), so your prompt has not run. Finish it with `repose attach %s -w %s`.", agentDisplayName(e.agent), e.slug, e.slug, e.window)
+}
+
 // agentFlagError is the one wording of an --agent that is not an agent,
 // for run and triggers add alike (review pass 1).
 func agentFlagError(name string) string {
