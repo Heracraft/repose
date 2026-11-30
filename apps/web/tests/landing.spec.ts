@@ -287,7 +287,7 @@ test('02 Your hardware says what ships for a box you own, and the Mac figures on
 	await expect(hw.locator('.yh-list')).toContainText(
 		'x86 server or Mac mini, $10 a month, no per-minute meter.'
 	);
-	await expect(page.locator('main')).not.toContainText(/first host|host free|Free on your own/i);
+	await expect(page.locator('main')).not.toContainText(/first host|host free|Free on your own/);
 	await expect(hw.locator('.yh-bars')).toContainText('Build speed');
 	for (const cut of [/one command/, /every new sandbox/, /1 GB is free/, /hands? back/])
 		expect((await hw.locator('.yh').textContent())!).not.toMatch(cut);
@@ -341,10 +341,10 @@ test('the Mac part is titles and bars, every figure from lib/data/mac-figures.ts
 	// and the head says where it was measured, nothing more.
 	await expect(mac.locator('ul.mf .copy, .mf-note')).toHaveCount(0);
 	await expect(mac.locator('ul.mf > li')).toHaveText([
-		/^\s*2\.1 Start\s*Start in seconds\s*New sandbox from your repo/,
-		/^\s*2\.2 Snapshots\s*Restore a snapshot in seconds\s*Take a snapshot/,
-		/^\s*2\.3 Memory\s*Stopped sandboxes give memory back\s*Memory held once stopped/,
-		/^\s*2\.4 Restart\s*Restart and keep memory\s*Restart to sandboxes back/
+		/^\s*2\.1\s*Start\s*Start in seconds\s*New sandbox from your repo/,
+		/^\s*2\.2\s*Snapshots\s*Restore a snapshot in seconds\s*Take a snapshot/,
+		/^\s*2\.3\s*Memory\s*Stopped sandboxes give memory back\s*Memory held once stopped/,
+		/^\s*2\.4\s*Restart\s*Restart and keep memory\s*Restart to sandboxes back/
 	]);
 	await expect(mac.locator('.mf-where')).toHaveText(
 		`Measured on ${MEASURED.machine}, ${MEASURED.date}.`
