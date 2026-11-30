@@ -311,7 +311,7 @@ export interface Project {
 	 * three minutes (I-1652): hung, its memory full or its kernel stuck.
 	 * A Start restarts it, which loses what is in its memory. */
 	not_answering?: { since: string } | null;
-	/** Set while a machine on a Mac without the appliance is parked and
+	/** Set while a machine on a Mac host is parked and
 	 * waits for the Mac's user to log in: its memory is kept and it runs
 	 * again at the login (I-1672). Never with not_answering. */
 	parked?: { since: string; waits_for: string } | null;
@@ -391,7 +391,7 @@ export interface OwnedHost {
 	/** A Mac that parks its machines before a restart, so Restart keeps
 	 * their memory (I-1690). */
 	can_restart?: boolean;
-	/** On a Mac without the appliance, what its running machines leave of
+	/** On a Mac host, what its running machines leave of
 	 * the memory it gives its machines (I-1690 amendment). */
 	room_bytes?: number;
 	/** Set between a restart through repose and the return of its

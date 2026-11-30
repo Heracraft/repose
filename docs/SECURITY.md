@@ -332,8 +332,9 @@ proves each:
   and `repose host rm` then `host add` replaces a lost bundle with a new
   key and kills the old one. Nothing logs it, by test: the api's
   `TestHostAddPeersTheHubBeforeRegistration` reads its own log for the
-  argument and the key; the join unit an x86 host shares with design 1's
-  appliance logs events, never values. What this does not stop: a user who
+  argument and the key; the join unit an x86 host runs logs events,
+  never the token or the key (`TestLauncherJoinLogsNoSecret`,
+  images/appliance-arm64). What this does not stop: a user who
   pastes the line somewhere public before running it, who has handed
   out the right to add a machine to their account, and takes it back
   with `repose host rm`.
