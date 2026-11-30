@@ -3,7 +3,15 @@
 // (the dashboard parity rule). The join token reaches the DOM once, in
 // the dialog, and never in the list.
 import { test, expect, type Page } from '@playwright/test';
-import { signIn, createProject, apiURLFromEnv, ownedHost, cleanSlate } from './helpers';
+import {
+	signIn,
+	createProject,
+	apiURLFromEnv,
+	ownedHost,
+	cleanSlate,
+	setBilling,
+	resetBilling
+} from './helpers';
 
 cleanSlate();
 
@@ -423,6 +431,48 @@ test('an account with no plan is told a host needs one', async ({ page }) => {
 	await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 	await page.getByTestId('host-dialog').getByRole('button', { name: 'Add', exact: true }).click();
 	await expect(page.getByText(/A host of your own needs a plan/)).toBeVisible();
+});
+
+test('a full address pool and a waiting host refuse in the dialog, in plain words', async ({
+	page
+}) => {
+	// ENG-215, I-1754: every host address held is a refusal, not an
+	// outage; an account that pays nothing waits for one host at a time.
+	await clearHosts(page);
+	await ownedHost({ addresses_full: true });
+	try {
+		await page.goto('/settings/hosts');
+		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
+		const dialog = page.getByTestId('host-dialog');
+		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+		await expect(dialog.getByTestId('host-add-error')).toHaveText(
+			'Repose has no room for another host right now. Try again later.'
+		);
+		await expect(dialog.getByTestId('host-install')).toHaveCount(0);
+	} finally {
+		await ownedHost({ addresses_full: false });
+	}
+
+	await setBilling({ mode: 'none' });
+	await ownedHost({ limit: 5 });
+	try {
+		await page.goto('/settings/hosts');
+		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
+		const dialog = page.getByTestId('host-dialog');
+		await dialog.getByLabel('Name', { exact: true }).fill('mac-mini');
+		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+		await expect(dialog.getByRole('heading', { name: 'mac-mini' })).toBeVisible();
+		await dialog.getByRole('button', { name: 'Done' }).click();
+		await expect(dialog).not.toBeVisible();
+		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
+		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+		await expect(dialog.getByTestId('host-add-error')).toHaveText(
+			'mac-mini has not joined yet. Remove it before you add another.'
+		);
+	} finally {
+		await resetBilling();
+		await ownedHost({ limit: -1 });
+	}
 });
 
 test('the Hosts tab is reachable from Settings at both widths', async ({ page }) => {

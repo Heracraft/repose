@@ -756,7 +756,8 @@ func allDestroying(ctx context.Context, e *Env, slugs []string) bool {
 // hostErr turns the api's answers on the host routes into the line the
 // user reads: an api from before these routes, a name that is taken, a
 // host that is not theirs, a plan's host limit (none is sold since
-// I-1594; an api from before it answers one), and an account with no
+// I-1594; an api from before it answers one), hosts still waiting to
+// join, a deployment with no host address left, and an account with no
 // plan.
 // needsHostPlan is `POST /hosts` refused for having no plan.
 func needsHostPlan(err error) bool {
@@ -784,7 +785,14 @@ func hostErr(err error, name string) error {
 	case reason == "host_limit":
 		return exitf(ExitGeneric, "Your plan takes %s. `repose host ls` lists what you have.", hostCount(detailInt(apiErr.Detail["limit"])))
 	case reason == "waiting_limit":
-		return exitf(ExitGeneric, "%s have not joined yet. Install repose on one, or `repose host rm` one, before you add another.", hostCount(detailInt(apiErr.Detail["limit"])))
+		// One waiting host is named, so the command that clears it is
+		// whole; an api from before I-1754 sends no names.
+		return waitingErr(detailStrings(apiErr.Detail["hosts"]), detailInt(apiErr.Detail["limit"]))
+	case reason == "host_address_exhausted":
+		// Every host address in the deployment is held (ENG-215,
+		// I-1754): nothing the user did, nothing they can fix, and
+		// exit 8, as a script that retries on capacity should retry it.
+		return exitf(ExitCapacity, "Repose has no room for another host right now.\nTry again later.")
 	case reason == "own_hardware_plan_required":
 		// Every plan includes hosts since I-1704, so this is an account
 		// with no plan; an older api also says it to a hosted plan.
@@ -808,6 +816,27 @@ func hostErr(err error, name string) error {
 		return exitf(ExitGeneric, "%s still has %s on it. `repose rm` each of them first.", name, joinNames(on))
 	}
 	return err
+}
+
+// waitingErr is waiting_limit in two lines: how many hosts wait, then
+// how many must go, with the command that removes one. With a limit of
+// one, removing is the way out: the install step is shown once, at
+// add. An api from before I-1754 sends no names and always 10.
+func waitingErr(on []string, limit int) error {
+	n := len(on)
+	if n == 0 {
+		n = limit
+	}
+	drop := n - limit + 1
+	switch {
+	case len(on) == 1:
+		return exitf(ExitGeneric, "%s has not joined yet.\nRemove it before you add another: repose host rm %s", on[0], on[0])
+	case len(on) > 1 && drop >= n:
+		return exitf(ExitGeneric, "%s have not joined yet.\nRemove them before you add another: repose host rm NAME", joinNames(on))
+	case drop <= 1:
+		return exitf(ExitGeneric, "%d hosts have not joined yet.\nFinish installing one, or remove one before you add another: repose host rm NAME", n)
+	}
+	return exitf(ExitGeneric, "%d hosts have not joined yet.\nRemove %d of them before you add another: repose host rm NAME", n, drop)
 }
 
 // hostCount is a number of hosts in words, for a refusal that quotes
