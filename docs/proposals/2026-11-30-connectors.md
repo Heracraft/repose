@@ -727,6 +727,7 @@ with `{"error": code, "message": text}`.
 | `proxy_unreachable` | `The connector proxy did not answer. Try again in a minute.` |
 | `upstream_unreachable` | `dash.example.com did not answer.` |
 | `not_on_this_host` | `The coolify connector does not work on machines on this host yet.` |
+| `forbidden` | `dash.example.com refused this request.` (HTTP 403: the provider answered 401 to one path moments after the same grant's credential worked, so the path refused it, not the token; nothing is marked broken. Added in slice B, critic cr-cn-proxy P2-4, P3-C) |
 
 ### 8.4 OAuth where a provider needs it (stage 2)
 

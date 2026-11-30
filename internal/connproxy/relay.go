@@ -285,7 +285,7 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	// that stopped working, which only the owner can fix.
 	if resp.StatusCode == http.StatusUnauthorized {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) // drained for the connection's reuse; its content is the provider's
-		if s.auth.recentOK(c.ConnectorID, s.now()) {
+		if s.auth.recentOK(credKey(c), s.now()) {
 			// The same credential worked moments ago: this 401 is the
 			// path's own (Grafana's data source proxy passes a data
 			// source's 401 through), not the connector's token (critic
@@ -295,14 +295,14 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 			s.finish(rl)
 			return
 		}
-		if s.auth.mayReport(c.ConnectorID, s.now()) {
+		if s.auth.mayReport(credKey(c), s.now()) {
 			s.authFailed(c, guest)
 		}
 		s.fail(w, rl, OutcomeUpstream401, connectors.ErrConnectorBroken, name, host)
 		return
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		s.auth.ok(c.ConnectorID, s.now())
+		s.auth.ok(credKey(c), s.now())
 	}
 	for k, vs := range resp.Header {
 		if dropResponseHeader(k) {
@@ -324,7 +324,19 @@ func (s *Server) badRequest(w http.ResponseWriter, rl *relayed) {
 	s.finish(rl)
 }
 
-// authTracker remembers, per connector, when its credential last got a
+// credKey names one credential: the grant a child serves. A minted kind
+// gives each grant its own provider token, so one grant's success says
+// nothing of another's (critic cr-cn-proxy P3-B); a relayed static token
+// is one credential for every grant, which a per-grant key only makes
+// more cautious. A re-derived child keeps its grant, and so its key.
+func credKey(c connectors.Child) string {
+	if c.GrantID != "" {
+		return c.ConnectorID + "/" + c.GrantID
+	}
+	return c.ConnectorID
+}
+
+// authTracker remembers, per credential (credKey), when its credential last got a
 // 2xx and when the proxy last told the api it failed.
 type authTracker struct {
 	mu       sync.Mutex
@@ -334,7 +346,7 @@ type authTracker struct {
 
 // RecentOKWindow: a 401 within this long of a 2xx with the same
 // connector's credential is the path's refusal, not the token's.
-// ReportEvery: at most one auth_failed per connector per this long.
+// ReportEvery: at most one auth_failed per credential (one grant) per this long.
 const (
 	RecentOKWindow = 2 * time.Minute
 	ReportEvery    = time.Minute

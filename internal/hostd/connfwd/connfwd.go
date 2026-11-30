@@ -14,6 +14,7 @@
 package connfwd
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -81,8 +82,11 @@ type Config struct {
 type Forwarder struct {
 	cfg   Config
 	proxy *url.URL
-	rt    http.RoundTripper
 	log   *slog.Logger
+
+	tmu    sync.Mutex
+	cur    *http.Transport // the transport for the current certificate
+	curDER []byte
 
 	mu     sync.Mutex
 	guests map[string]*guestListener
@@ -106,35 +110,60 @@ func New(cfg Config) (*Forwarder, error) {
 	if f.log == nil {
 		f.log = obs.Nop(obs.ComponentHostd)
 	}
-	f.rt = cfg.Transport
-	if f.rt == nil {
-		f.rt = &http.Transport{
-			Proxy: nil,
-			DialContext: (&net.Dialer{
-				// The dial to the proxy, inside the region or over the
-				// WireGuard hub: 5 s is many times a regional round trip
-				// and short enough that guestd's own 10 s of retries see
-				// an answer.
-				Timeout: 5 * time.Second, KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS13,
-				RootCAs:    cfg.RootCAs,
-				ServerName: cfg.ServerName,
-				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-					return cfg.ClientCert()
-				},
-			},
-			ForceAttemptHTTP2:   true,
-			TLSHandshakeTimeout: 10 * time.Second,
-			IdleConnTimeout:     90 * time.Second,
-			MaxIdleConnsPerHost: 4,
-			// No ResponseHeaderTimeout: the proxy answers when the
-			// provider does, and an MCP stream's headers can follow a
-			// slow tool call.
+	return f, nil
+}
+
+// newTransport is an HTTP/2 transport to the proxy presenting cert.
+func (f *Forwarder) newTransport(cert *tls.Certificate) *http.Transport {
+	return &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			// The dial to the proxy, inside the region or over the
+			// WireGuard hub: 5 s is many times a regional round trip and
+			// short enough that guestd's own 10 s of retries see an answer.
+			Timeout: 5 * time.Second, KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSClientConfig: &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			RootCAs:      f.cfg.RootCAs,
+			ServerName:   f.cfg.ServerName,
+			Certificates: []tls.Certificate{*cert},
+		},
+		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConnsPerHost: 4,
+		// No ResponseHeaderTimeout: the proxy answers when the provider
+		// does, and an MCP stream's headers can follow a slow tool call.
+	}
+}
+
+// transport is the transport for the next request. hostd rotates its
+// certificate and the api stops admitting the old serial at the host's
+// first use of the new one, while an HTTP/2 connection keeps the
+// certificate it was opened with (critic cr-cn-proxy P1-A). So the
+// current certificate is read for each request, and when it changed, a
+// new transport presents it: requests from then on dial anew, and streams
+// already open finish on the old connection, whose idle ones are closed.
+func (f *Forwarder) transport() (http.RoundTripper, error) {
+	if f.cfg.Transport != nil {
+		return f.cfg.Transport, nil
+	}
+	cert, err := f.cfg.ClientCert()
+	if err != nil || cert == nil || len(cert.Certificate) == 0 {
+		return nil, errors.New("no host certificate")
+	}
+	f.tmu.Lock()
+	defer f.tmu.Unlock()
+	if f.cur == nil || !bytes.Equal(f.curDER, cert.Certificate[0]) {
+		old := f.cur
+		f.cur, f.curDER = f.newTransport(cert), cert.Certificate[0]
+		if old != nil {
+			old.CloseIdleConnections()
+			f.log.Info("host certificate changed; new connections to the proxy", "event", "connector_forward", "outcome", "cert_rotated")
 		}
 	}
-	return f, nil
+	return f.cur, nil
 }
 
 // Start binds the guest's vsock.sock_5300 in dir and serves it. A stale
@@ -300,7 +329,11 @@ func (f *Forwarder) serve(g *guestListener, w http.ResponseWriter, r *http.Reque
 	// hostd's attestation: the socket the request came in on names the
 	// guest; whatever the guest wrote here was dropped above.
 	req.Header.Set(connectors.HeaderSource, "guest="+g.id)
-	resp, err := f.rt.RoundTrip(req)
+	rt, err := f.transport()
+	var resp *http.Response
+	if err == nil {
+		resp, err = rt.RoundTrip(req)
+	}
 	if err != nil {
 		outcome, status = "proxy_unreachable", http.StatusBadGateway
 		writeError(w, status, connectors.ErrProxyUnreachable)

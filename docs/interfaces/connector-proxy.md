@@ -168,7 +168,12 @@ line carries the check's outcome name (`allowed`, `stale`, `bad_seal`,
   `/.well-known/openid-configuration`, and to `/register`, `/authorize`
   and `/token` at the connector's root (`connectors.OAuthPath`).
 - An upstream `401` becomes `502 connector_broken`, and the proxy posts
-  `auth_failed` to the api. No `WWW-Authenticate` header ever goes back.
+  `auth_failed` to the api (with the child's `sid`, which names the grant
+  through `connector_seals`), at most once a minute per grant. A `401`
+  within 2 minutes of a `2xx` with the same grant's credential is that
+  path's own refusal (a Grafana data source's): `403 forbidden`,
+  `{"error": "forbidden", "message": "<host> refused this request."}`,
+  and no event. No `WWW-Authenticate` header ever goes back.
 
 Responses carry the provider's status, headers (less `WWW-Authenticate`,
 `Set-Cookie`) and body. Server-sent events stream unbuffered. Request
