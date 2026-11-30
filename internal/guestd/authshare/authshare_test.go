@@ -179,3 +179,49 @@ func TestSwapRefusesASymlink(t *testing.T) {
 		t.Fatalf("swap over a symlink = %v", err)
 	}
 }
+
+// TestStaleReasonNamesARename (cr-login pass 2, P3-1): a rename over the
+// share's file leaves the bound file on another inode with no links; it
+// is "replaced". "deleted" is the same inode with no links.
+func TestStaleReasonNamesARename(t *testing.T) {
+	for _, c := range []struct {
+		sDev, sIno, tDev, tIno, nlink uint64
+		want                          string
+	}{
+		{1, 10, 1, 9, 0, ReasonReplaced},
+		{1, 10, 1, 9, 1, ReasonReplaced},
+		{1, 10, 1, 10, 0, ReasonDeleted},
+		{1, 10, 1, 10, 1, ""},
+		{1, 10, 2, 9, 0, ""},
+	} {
+		if got := staleReason(c.sDev, c.sIno, c.tDev, c.tIno, c.nlink); got != c.want {
+			t.Errorf("staleReason(%+v) = %q, want %q", c, got, c.want)
+		}
+	}
+}
+
+// TestKernelBeneathFromTheRelease (P3-3): mount-beneath is decided from
+// the kernel's version, not from an EINVAL.
+func TestKernelBeneathFromTheRelease(t *testing.T) {
+	for rel, want := range map[string]bool{
+		"6.8.0-49-generic": true, "6.18.57": true, "7.0.0-1014-azure": true, "6.5.0": true,
+		"6.4.16": false, "5.15.0-1-generic": false, "": true, "x": true,
+	} {
+		if got := kernelBeneath(rel); got != want {
+			t.Errorf("kernelBeneath(%q) = %v, want %v", rel, got, want)
+		}
+	}
+}
+
+// TestSwapWithNoLoginPathIsForTheBootScript (P3-2): no login path at all
+// is ErrNoLoginPath, which `guestd auth-rebind` turns into exit 3 so
+// hostd's script creates the file and binds it the boot's way.
+func TestSwapWithNoLoginPathIsForTheBootScript(t *testing.T) {
+	p, _, target := fixture(t)
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := Swap(p); !errors.Is(err, ErrNoLoginPath) {
+		t.Fatalf("swap with no login path = %v, want ErrNoLoginPath", err)
+	}
+}

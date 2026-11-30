@@ -396,9 +396,10 @@ func (m *Manager) prepareDirectAuthShare(g *state.Guest, dir string) error {
 // the old one and then detaches the old one, so the login path is never
 // unmounted: in that gap Claude Code's rename would land on the guest
 // volume, missing the share and leaving a copy of the login in the
-// machine's snapshots. An older base, and a login path that no longer
+// machine's snapshots. An older base, a login path that no longer
 // resolves at all (exit 3: the bind went bad across a VZ restore, where
-// nothing can go beneath it), keep the old way: every bind whose
+// nothing can go beneath it), and a guest with no login path yet (exit 3
+// too: nothing is bound, so there is no gap), keep the old way: every bind whose
 // source is a file inside the claude-auth share (findmnt shows it as
 // claude-auth[/<file>]) is dropped with a lazy unmount, and the guest's
 // own script makes its bind afresh. hostd never names or opens what is in

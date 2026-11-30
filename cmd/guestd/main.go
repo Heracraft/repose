@@ -44,7 +44,7 @@ func run() error {
 			// a Mac (DECISIONS I-1666, I-1780): the same swap the keeper
 			// makes, a fresh bind beneath the old one, never a moment
 			// with the login path unmounted.
-			if err := authshare.Swap(sysdep.Paths{}); errors.Is(err, authshare.ErrUnreadable) {
+			if err := authshare.Swap(sysdep.Paths{}); errors.Is(err, authshare.ErrUnreadable) || errors.Is(err, authshare.ErrNoLoginPath) {
 				fmt.Fprintln(os.Stderr, "guestd:", err)
 				os.Exit(3) // hostd's script binds the old way
 			} else if err != nil {

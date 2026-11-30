@@ -62,6 +62,9 @@ var ErrOldKernel = errors.New("the kernel cannot mount beneath (Linux 6.5)")
 // readable by Claude Code either, so the gap risks nothing more.
 var ErrUnreadable = errors.New("the login path cannot be read")
 
+// ErrNoLoginPath is a guest with no ~/.claude/.credentials.json at all.
+var ErrNoLoginPath = errors.New("there is no login path")
+
 // ErrStillStale is a swap that returned but left the bind stale.
 var ErrStillStale = errors.New("the login file is still not the share's after the swap")
 
@@ -89,13 +92,21 @@ func Stale(p sysdep.Paths) string {
 		l.Mode&syscall.S_IFMT != syscall.S_IFREG || syscall.Stat(targetPath(p), &t) != nil {
 		return ""
 	}
+	return staleReason(s.Dev, s.Ino, t.Dev, t.Ino, uint64(t.Nlink))
+}
+
+// staleReason orders the checks: another inode first, since a rename
+// over the share's file also leaves the bound one with no links (it is
+// "replaced", what the log is meant to catch); "deleted" is the bound
+// file unlinked while the share's path still names it.
+func staleReason(sDev, sIno, tDev, tIno, tNlink uint64) string {
 	switch {
-	case s.Dev != t.Dev:
+	case sDev != tDev:
 		return ""
-	case t.Nlink == 0:
-		return ReasonDeleted
-	case s.Ino != t.Ino:
+	case sIno != tIno:
 		return ReasonReplaced
+	case tNlink == 0:
+		return ReasonDeleted
 	}
 	return ""
 }
@@ -105,6 +116,9 @@ func Stale(p sysdep.Paths) string {
 // not a mount point (no bind at all) gets a plain bind. It re-checks after
 // and returns ErrStillStale if the swap did not take.
 func Swap(p sysdep.Paths) error {
+	if !kernelBeneath(release()) {
+		return ErrOldKernel
+	}
 	unlock, err := lock(p)
 	if err != nil {
 		return err
@@ -114,8 +128,13 @@ func Swap(p sysdep.Paths) error {
 	var l syscall.Stat_t
 	if err := syscall.Lstat(target, &l); err != nil && !errors.Is(err, syscall.ENOENT) {
 		return fmt.Errorf("%w: %w", ErrUnreadable, err)
-	} else if err != nil || l.Mode&syscall.S_IFMT != syscall.S_IFREG {
-		return fmt.Errorf("login path is not a file: %w", errOr(err, syscall.EINVAL))
+	} else if err != nil {
+		// No login path at all: nothing is bound, so there is no gap to
+		// avoid, and hostd's script makes the file and binds it the
+		// boot's way (I-1666).
+		return fmt.Errorf("%w: %w", ErrNoLoginPath, err)
+	} else if l.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return fmt.Errorf("login path is not a file: %w", syscall.EINVAL)
 	}
 	var sh syscall.Stat_t
 	if err := syscall.Stat(share, &sh); err != nil {
@@ -135,9 +154,8 @@ func Swap(p sysdep.Paths) error {
 		flags |= moveMountBeneath
 	}
 	if err := unix.MoveMount(fd, "", unix.AT_FDCWD, target, flags); err != nil {
-		if mounted && errors.Is(err, unix.EINVAL) {
-			return ErrOldKernel
-		}
+		// The kernel was checked above: an EINVAL here is this mount's
+		// (a propagation case), retried after RetryAfter like any other.
 		return fmt.Errorf("move_mount: %w", err)
 	}
 	if mounted {
@@ -151,11 +169,25 @@ func Swap(p sysdep.Paths) error {
 	return nil
 }
 
-func errOr(err, def error) error {
-	if err != nil {
-		return err
+// release is the running kernel's release string (uname -r).
+func release() string {
+	var u unix.Utsname
+	if unix.Uname(&u) != nil {
+		return ""
 	}
-	return def
+	return unix.ByteSliceToString(u.Release[:])
+}
+
+// kernelBeneath reports whether a kernel release has MOVE_MOUNT_BENEATH
+// (Linux 6.5), read from its version and not guessed from an error: an
+// EINVAL from move_mount has other causes. An unreadable release is taken
+// as new enough, so the swap is tried and its error logged.
+func kernelBeneath(rel string) bool {
+	var major, minor int
+	if _, err := fmt.Sscanf(rel, "%d.%d", &major, &minor); err != nil {
+		return true
+	}
+	return major > 6 || (major == 6 && minor >= 5)
 }
 
 // isMountPoint reports whether path is the root of a mount: its device
