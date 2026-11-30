@@ -151,6 +151,20 @@ in
       '';
     };
 
+    controlConnectorProxyPort = lib.mkOption {
+      type = lib.types.port;
+      default = 8446;
+      description = ''
+        The connector proxy's port at the control plane's hub address
+        (DECISIONS I-1836): the second path a host peer is forwarded
+        through this hub, for a host the customer owns, whose hostd
+        reaches the proxy over WireGuard. The hub routes that mutual TLS
+        and cannot read it. Only from a host's own address: a guest's
+        packet (the guest range) is dropped, so guests get no route to
+        the control plane (I-1844). Azure hosts dial the VNet address.
+      '';
+    };
+
     wgPort = lib.mkOption {
       type = lib.types.port;
       default = 51820;
@@ -428,6 +442,10 @@ in
           # host the operator does not own has no VNet to reach the api
           # by; this is how it registers, streams and is commanded.
           iifname "wg0" oifname "wg0" ip saddr ${cfg.hostCIDR} ip daddr ${cfg.controlWgAddress} tcp dport ${toString cfg.controlGrpcPort} accept
+          # And the connector proxy (DECISIONS I-1836, I-1844): an owned
+          # host's hostd relays its guests' connector requests there over
+          # mutual TLS. From the host's address only, never a guest's.
+          iifname "wg0" oifname "wg0" ip saddr ${cfg.hostCIDR} ip daddr ${cfg.controlWgAddress} tcp dport ${toString cfg.controlConnectorProxyPort} accept
           # A host, or a guest behind one, reaches no other peer
           # (DECISIONS I-1368): not another host's wg address or guests,
           # not the control plane on any other port, not the monitoring
