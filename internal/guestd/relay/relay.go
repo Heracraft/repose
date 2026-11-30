@@ -687,7 +687,7 @@ func (r *Relay) disarmLocked(sayID string, p pend) {
 	r.arms[p.to] = arms
 	subs := r.subs[p.to][:0]
 	for _, x := range r.subs[p.to] {
-		if !(x.key == p.from && x.msgID == p.msgID) {
+		if x.key != p.from || x.msgID != p.msgID {
 			subs = append(subs, x)
 		}
 	}
