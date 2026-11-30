@@ -83,6 +83,8 @@
 	let events = $state<ProjectEvent[] | undefined>(undefined);
 	/** The conversation's two halves, read with the rest (I-1604). */
 	let thread = $state<{ says: Say[]; events: ProjectEvent[] }>({ says: [], events: [] });
+	/** The window Messages writes to, for the Connect card's attach (rv-web P2-3). */
+	let attachWindow = $state<string | undefined>();
 	const cache = keep(id);
 	let revisions = $state<Revision[]>(cache.revisions ?? []);
 	let samples = $state<Samples | undefined>(cache.samples);
@@ -382,7 +384,7 @@
 	<WaitingCard projectId={id} pollFailures={ctx.pollFailures} bind:questions />
 
 	<!-- Then the agents' conversation: what was said, and the next message. -->
-	<Conversation {project} initial={thread} pollFailures={ctx.pollFailures} />
+	<Conversation {project} initial={thread} pollFailures={ctx.pollFailures} bind:attachWindow />
 
 	<section class="hk-section" aria-labelledby="connect-title">
 		<div class="hk-section-head">
@@ -396,7 +398,12 @@
 				// One command for every machine, temporary or not, from any
 				// folder: attach, which starts a stopped one. run is for
 				// making a machine, not reaching one (DECISIONS I-1350).
-				{ command: `repose attach ${project.slug}`, what: 'the repose attach command' },
+				// It opens on the agent Messages writes to, where a dialog
+				// that refused a message is answered (rv-web P2-3).
+				{
+					command: `repose attach ${project.slug}${attachWindow ? ` -w ${attachWindow}` : ''}`,
+					what: 'the repose attach command'
+				},
 				// A plain ssh never starts a stopped machine; repose ssh does
 				// (ssh-and-editors.md, review r1 dash-r1-5).
 				project.state === 'running'
@@ -419,6 +426,7 @@
 						<StartAgent
 							projectId={id}
 							defaultAgent={project.agent_default}
+							runtime={project.guest_runtime}
 							heading={false}
 							onstarted={() => void ctx.refresh()}
 						/>
@@ -428,6 +436,7 @@
 				<StartAgent
 					projectId={id}
 					defaultAgent={project.agent_default}
+					runtime={project.guest_runtime}
 					heading={true}
 					onstarted={() => void ctx.refresh()}
 				/>

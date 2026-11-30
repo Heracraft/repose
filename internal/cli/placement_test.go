@@ -325,9 +325,11 @@ func TestRunHostPicksOneOfSeveral(t *testing.T) {
 		t.Fatalf("create output does not name the host:\n%s", out)
 	}
 
+	// Named, so nothing else is offered: its state and its one action
+	// (I-1742).
 	fake.SetOwnedHostOffline(a, 14*time.Minute)
 	err := runRun(ctx, e, RunOptions{Name: "api", Host: "box-a", NoSync: true, NoAttach: true}, false)
-	if exitCodeOf(err) != ExitCapacity || err.Error() != "Your host box-a has not answered for 14m." {
+	if exitCodeOf(err) != ExitCapacity || err.Error() != "Your host box-a has not answered for 14m.\nSwitch it on, or wake it from sleep." {
 		t.Fatalf("--host on an offline host: %v, want exit 8 naming box-a alone", err)
 	}
 	if bySlug(listed(t, e), "api") != nil {

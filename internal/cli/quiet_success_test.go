@@ -32,8 +32,6 @@ var quietAllowed = map[string]string{
 	"hosts.go:hostExpiredLine:never finished installing. Remove it and":           "a failure: the host's install died and it can no longer join, and starting over is the only way back (ENG-60)",
 	"hosts.go:hostExpiredLine:, then repose host add":                             "the same failure line's second half (ENG-60)",
 	"run.go:ensureRunningFrom:. `repose stop ":                                    "cut from a failed stop's reason, never printed (I-730)",
-	"run.go:createRefusal:`repose run --host ":                                    "a refusal: exit 8, the user's own host cannot take the machine, and this is the one way out (I-1390)",
-	"run.go:createRefusal:run it on repose's servers: repose run -":               "a refusal: exit 8, the user's own host cannot take the machine, and this is the one way out (I-1390)",
 	"hosts.go:HostRmLocalCmd:%s is still on your account, with %s. Re":            "unblocks: the removal leaves a host holding machines that have nowhere to run, and until it goes the machines cannot be destroyed and no replacement can be added (I-1440)",
 	"status.go:diskFullLine:%s; `repose resize %s %dG` grows it":                  "a full disk fails writes, a loss the user cannot undo (I-567)",
 	"lifecycle.go:destroyOne:`repose rm %s` tries again.":                         "the failed destroy's next step, passed to opFailed",
@@ -63,6 +61,11 @@ var quietAllowed = map[string]string{
 	"carry_mcp.go:mcpLines: Set them from your laptop's values with":              "unblocks: carried servers lack their secrets (I-556)",
 	"carry_mcp.go:mcpLines: Set each with repose secrets set NAME.":               "unblocks: carried servers lack their secrets (I-556)",
 	"carry_mcp.go:mcpLines: from your laptop's values with repose s":              "unblocks: carried servers lack their secrets (I-556)",
+	"firstrun.go:refusal:, or add a Linux box or Mac mini for fre":                "a refusal: exit 7, no plan and no host, and this names the two ways in (I-1750)",
+	"firstrun.go:waitForFirstHost:), then run repose host add.":                   "unblocks: the step the user just chose, which the run waits on (I-1750)",
+	"firstrun.go:thisComputerLine:To use this MacBook instead, run repose ":       "unblocks: the same step on this computer, with the lid's cost (I-1750)",
+	"firstrun.go:thisComputerLine:To use this laptop instead, run repose h":       "unblocks: the same step on this computer, with the lid's cost (I-1750)",
+	"firstrun.go:thisComputerLine:To use this computer instead, run repose":       "unblocks: the same step on this computer (I-1750)",
 }
 
 // quietFailureCalls are the calls whose string arguments are a failure or

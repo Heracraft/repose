@@ -196,10 +196,7 @@ func TestPlanLineAndWarnings(t *testing.T) {
 	if got := planLine(b); got != "Solo: 8 of 8 GB running, 41.3 of 100 GB disk, 212 of 250 GB egress this month" {
 		t.Errorf("plan line %q", got)
 	}
-	b.Plans = append(b.Plans, struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	}{"solo", "Solo"})
+	b.Plans = append(b.Plans, BillingPlan{ID: "solo", Name: "Solo"})
 	if got := planWarnings(b); len(got) != 0 {
 		t.Errorf("warnings within the plan: %q", got)
 	}
@@ -223,10 +220,7 @@ func TestPlanLineIsEmptyOnOwnHardware(t *testing.T) {
 	held := 612.5
 	b := &Billing{}
 	b.Subscription = &BillingSubscription{Plan: "own", Status: "active"}
-	b.Plans = append(b.Plans, struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	}{"own", "Own hardware"})
+	b.Plans = append(b.Plans, BillingPlan{ID: "own", Name: "Own hardware"})
 	// What the account holds on its own machine, against a plan whose
 	// every figure is zero.
 	b.Usage.RunningGB, b.Usage.MemoryGB, b.Usage.DiskHeldGB, b.Usage.DiskGB = 48, 0, &held, 0

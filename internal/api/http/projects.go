@@ -162,7 +162,15 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			 where o.project_id = $1 and o.kind = $4 and o.state in ('pending', 'running') and h.owner_account_id = $2
 			   and o.params ? $3 order by o.created_at limit 1`, p.ID, u.ID, ops.ParamWaitHost, ops.KindCreate).Scan(&name, &provider)
 		if err == nil {
-			out["waiting_for_host"] = map[string]any{"name": name, "provider": provider}
+			// Whether the wait may offer repose's servers instead
+			// (I-1740): the plan runs machines there.
+			hosted := true
+			if s.d.Gate != nil {
+				if hosted, err = s.d.Gate.FleetAllowed(ctx, s.d.Pool, u.ID); err != nil {
+					return nil, err
+				}
+			}
+			out["waiting_for_host"] = map[string]any{"name": name, "provider": provider, "hosted_allowed": hosted}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
@@ -231,12 +239,22 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			// place of a size.
 			out["mem_used_bytes"] = x.latest.MemUsed
 		}
-		agents := []map[string]string{}
+		agents := []map[string]any{}
 		for _, a := range x.latest.Agents {
 			// agent_id and terminal (I-1676); a row from an older guestd
 			// gets them derived from its window.
 			a = meter.AgentRow(a)
-			agents = append(agents, map[string]string{"agent": a["agent"], "window": a["window"], "state": a["state"], "agent_id": a["agent_id"], "terminal": a["terminal"]})
+			row := map[string]any{"agent": a["agent"], "window": a["window"], "state": a["state"], "agent_id": a["agent_id"], "terminal": a["terminal"]}
+			if a["window"] == "" && a["agent_id"] != "" {
+				// An agent with no terminal: when it started, and whether
+				// its machine can post to its inbox (I-1784), which a
+				// guestd from before I-1766 never can.
+				if a["started_at"] != "" {
+					row["started_at"] = a["started_at"]
+				}
+				row["inbox"] = a["inbox"] == "true"
+			}
+			agents = append(agents, row)
 		}
 		var guestdOK any = x.latest.GuestdOK
 		if sampleBeforeStart(p, x.latest) {
@@ -575,6 +593,11 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 	if body.Agent != nil {
 		agent = *body.Agent
 	}
+	// agent_default is stored whether or not it starts now, so an agent
+	// the new machine's base lacks is refused either way (review pass 1).
+	if err := agentOnNewRuntime(agent, runtime); err != nil {
+		return err
+	}
 	if body.StartAgent {
 		// Only an agent the machine can start is started.
 		if agent, err = agentChoice(&agent, "claude", body.RemoteControl); err != nil {
@@ -832,6 +855,13 @@ func (s *Server) patchProject(w http.ResponseWriter, r *http.Request) error {
 	ctx := r.Context()
 	if body.Checkout != nil && !checkoutname.Valid(*body.Checkout) {
 		return errf("invalid", "checkout must be a folder name of letters, digits, '.', '_' and '-', at most 100 characters, or empty")
+	}
+	// Checked before any field is written (review pass 1): an agent this
+	// machine's base does not ship is not its default.
+	if body.Agent != nil {
+		if err := agentOnRuntime(*body.Agent, p.GuestRuntime); err != nil {
+			return err
+		}
 	}
 	if body.Multiplexer != nil {
 		// Checked before any field is written, so a refusal here

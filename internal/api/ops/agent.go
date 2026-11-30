@@ -13,11 +13,20 @@ import (
 // hostd with the release; a host of the user's own updates itself.
 const AgentOldHostMessage = "the host this machine runs on has a repose from before starting agents from the dashboard; it can once that host updates"
 
+// AgentUnknownToHostMessage is a start_agent for an agent a hostd from
+// before it does not list (agy, DECISIONS I-1762): that hostd answers
+// invalid_argument "agent must be one of claude, ...".
+const AgentUnknownToHostMessage = "the host this machine runs on has a repose from before this agent; it can start it once that host updates"
+
 // agentFailure is the sentence a failed start_agent ends with: hostd's,
-// or AgentOldHostMessage for a hostd that does not know the command.
+// or AgentOldHostMessage for a hostd that does not know the command, or
+// AgentUnknownToHostMessage for one that does not know the agent.
 func agentFailure(code, msg string) string {
 	if code == "invalid_argument" && strings.Contains(msg, "unknown command") {
 		return AgentOldHostMessage
+	}
+	if code == "invalid_argument" && strings.HasPrefix(msg, "agent must be one of ") {
+		return AgentUnknownToHostMessage
 	}
 	return firstLineOf(msg)
 }

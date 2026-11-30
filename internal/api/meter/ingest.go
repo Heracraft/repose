@@ -162,6 +162,14 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 			row["agent_id"] = id
 			row["terminal"] = store.CleanText(a.Terminal, maxAgentID)
 		}
+		// An agent with no terminal: when it started and whether its
+		// machine can post to its inbox (I-1784).
+		if a.TmuxWindow == "" && a.StartedUnix > 0 && a.StartedUnix < 1<<40 {
+			row["started_at"] = time.Unix(int64(a.StartedUnix), 0).UTC().Format(time.RFC3339)
+		}
+		if a.TmuxWindow == "" && a.Inbox {
+			row["inbox"] = "true"
+		}
 		agents = append(agents, AgentRow(row))
 	}
 	aj, _ := json.Marshal(agents)

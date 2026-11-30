@@ -588,9 +588,13 @@ func (s *Service) AnswerSecret(ctx context.Context, userID uuid.UUID, id uuid.UU
 // question, so the page's every-60-s hold sends the guest at most one
 // command per 30 s. A question no longer pending is ErrClosed with the
 // question as it stands, as Answer is. A hold that took is carried to
-// the guest at once as AnswerQuestion status extended, so repose-ask's
-// own deadline moves too; that delivery is best effort, logged by reason
-// and never retried, since the next hold carries the newer deadline.
+// the guest as AnswerQuestion status extended, so repose-ask's own
+// deadline moves too. The hold arrives on the http process, which holds
+// no host's stream (I-1162), so it is handed over in the row
+// (hold_pending, DECISIONS I-1770) and the worker's next pass, in the
+// process that holds the streams, sends it; that delivery is best
+// effort, logged by reason and never retried, since the next hold
+// carries the newer deadline.
 func (s *Service) Hold(ctx context.Context, userID uuid.UUID, id uuid.UUID) (*Question, error) {
 	q, err := s.Get(ctx, &userID, id)
 	if err != nil {
@@ -607,7 +611,7 @@ func (s *Service) Hold(ctx context.Context, userID uuid.UUID, id uuid.UUID) (*Qu
 	if capAt := q.CreatedAt.Add(HoldCap); until.After(capAt) {
 		until = capAt
 	}
-	tag, err := s.pool.Exec(ctx, `update questions set expires_at = $2 where id = $1 and state = 'pending' and expires_at > $3 and expires_at <= $4`,
+	tag, err := s.pool.Exec(ctx, `update questions set expires_at = $2, hold_pending = true where id = $1 and state = 'pending' and expires_at > $3 and expires_at <= $4`,
 		id, until, now, until.Add(-HoldEvery))
 	if err != nil {
 		return nil, err
@@ -627,7 +631,6 @@ func (s *Service) Hold(ctx context.Context, userID uuid.UUID, id uuid.UUID) (*Qu
 		return q, nil
 	}
 	s.log.Info("question held", "event", "agent_question", "question_id", id.String())
-	s.tellGuest(ctx, id, until)
 	return s.Get(ctx, &userID, id)
 }
 
@@ -800,6 +803,43 @@ func (s *Service) Once(ctx context.Context) error {
 	}
 	for _, d := range due {
 		s.deliver(ctx, now, d)
+	}
+	return s.sendHolds(ctx, now)
+}
+
+// sendHolds tells the guests the deadlines the holds since the last pass
+// set (DECISIONS I-1770). The flag is cleared before the send: a hold is
+// best effort and the owner's next one, a minute later, carries a newer
+// deadline. A question no longer pending has nothing to extend.
+func (s *Service) sendHolds(ctx context.Context, now time.Time) error {
+	rows, err := s.pool.Query(ctx, `with h as (select id from questions where hold_pending order by id limit 50 for update skip locked)
+		update questions q set hold_pending = false from h where q.id = h.id
+		returning q.id, q.state = 'pending' and q.expires_at > $1, q.expires_at`, now)
+	if err != nil {
+		return err
+	}
+	type hold struct {
+		id    uuid.UUID
+		open  bool
+		until time.Time
+	}
+	var holds []hold
+	for rows.Next() {
+		var h hold
+		if err := rows.Scan(&h.id, &h.open, &h.until); err != nil {
+			rows.Close()
+			return err
+		}
+		holds = append(holds, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, h := range holds {
+		if h.open {
+			s.tellGuest(ctx, h.id, h.until)
+		}
 	}
 	return nil
 }

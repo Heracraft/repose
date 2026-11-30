@@ -77,6 +77,15 @@ var promptArgs = map[string]func(prompt string) ([]string, bool){
 	// arguments now default to interactive mode" line into the user's
 	// pane, so the flag is used. NOT verified live: no Gemini auth here.
 	"gemini": func(p string) ([]string, bool) { return []string{"--prompt-interactive=" + p}, true },
+	// Antigravity CLI: `--prompt-interactive`, "Run an initial prompt
+	// interactively and continue the session" (`agy --help`, 1.5.20).
+	// Joined with `=` so a leading `-` stays the prompt's. Seen live on
+	// the dev box (I-1762): in a tmux window, `agy
+	// '--prompt-interactive=-dash first prompt'` against a stand-in
+	// model API ran the turn (the plugin's PreInvocation hook carried
+	// lastUserInput "-dash first prompt") while the first-run colour
+	// scheme screen was still up, and the TUI stayed open.
+	"agy": func(p string) ([]string, bool) { return []string{"--prompt-interactive=" + p}, true },
 	// opencode: the TUI's `--prompt`, "prompt to use" (`opencode --help`).
 	// Joined with `=`: `opencode --prompt '-lead'` falls out of yargs into
 	// the help banner, `--prompt=-lead` starts the TUI. The positional is
@@ -212,6 +221,22 @@ func CodexTrustScript(dir string) string {
 `, dir)
 }
 
+// AgyTrustScript adds dir, symlinks resolved, to `trustedWorkspaces` in
+// Antigravity CLI's ~/.gemini/antigravity-cli/settings.json, the list agy
+// itself appends to when the user answers "Yes, I trust this folder"
+// (agy 1.5.20, DECISIONS I-1762). A file that is a symlink or is not a
+// JSON object is left alone, and every other key is kept.
+func AgyTrustScript(dir string) string {
+	return fmt.Sprintf(`{ repose_tp=$(cd %s 2>/dev/null && pwd -P) && repose_ad="$HOME/.gemini/antigravity-cli" && repose_as="$repose_ad/settings.json" && [ ! -L "$repose_as" ] && mkdir -p "$repose_ad" && {
+  if [ ! -s "$repose_as" ]; then repose_aj='{}'; else repose_aj=$(cat "$repose_as"); fi
+  if printf '%%s' "$repose_aj" | jq -e --arg d "$repose_tp" 'type == "object" and ((.trustedWorkspaces // []) | index($d) | not)' >/dev/null; then
+    repose_at=$(mktemp "$repose_as.XXXXXX") && printf '%%s' "$repose_aj" | jq --arg d "$repose_tp" '.trustedWorkspaces = ((.trustedWorkspaces // []) + [$d])' > "$repose_at" && chmod 600 "$repose_at" && mv -f "$repose_at" "$repose_as"
+  fi
+  [ -z "${repose_at:-}" ] || rm -f "$repose_at"
+}; } >/dev/null 2>&1 || true
+`, dir)
+}
+
 // TrustScript is the shell that marks dir trusted for the agent
 // binary starts, or "" for an agent without a folder trust dialog
 // (opencode, pi) or with it off machine-wide (Gemini CLI, I-553).
@@ -221,6 +246,8 @@ func TrustScript(binary, dir, approvalsJSON string) string {
 		return ClaudeTrustScript(dir, approvalsJSON)
 	case "codex":
 		return CodexTrustScript(dir)
+	case "agy":
+		return AgyTrustScript(dir)
 	}
 	return ""
 }

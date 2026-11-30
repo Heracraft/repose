@@ -394,6 +394,21 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 			return
 		}
 	}
+	// A permission prompt notifies nobody (DECISIONS I-1744). A row an api
+	// from before it queued goes without a word on the event, as a
+	// disabled channel's does below: "it was over by then" would not be
+	// true, and a prompt now carries no delivery line at all. A retry's
+	// "error: <why>" from before the upgrade is cleared with it.
+	if r.kind == "needs_input" {
+		_ = db.InTx(ctx, o.pool, func(tx db.Tx) error { // best effort; it is re-picked and dropped again otherwise
+			if _, err := tx.Exec(ctx, "update events set delivered = delivered - $2::text where id = $1", r.eventID, r.channel); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, "delete from events_outbox where event_id = $1 and channel = $2", r.eventID, r.channel)
+			return err
+		})
+		return
+	}
 	slackOff := false
 	if r.channel == events.ChannelSlack {
 		// Slack stops at an install that is gone or broken (I-1800).
@@ -571,13 +586,12 @@ func (o *Outbox) markBroken(ctx context.Context, userID uuid.UUID, gchatURL stri
 // agentKinds are what an agent reports to its owner (DECISIONS I-689): a
 // row of one of them is dropped when its news is over by the time it
 // would go. Platform and account kinds are never dropped or held.
-var agentKinds = map[string]bool{"agent_question": true, "agent_done": true, "agent_message": true, "needs_input": true, "error": true}
+var agentKinds = map[string]bool{"agent_question": true, "agent_done": true, "agent_message": true, "error": true}
 
 // heldKinds are the agent kinds held while the owner is at the machine.
-// A question is not one of them (DECISIONS I-1242, amending I-689), and
-// since I-1276 neither is a `needs_input`: both are an agent stopped
-// until the owner acts, and the hold stopped it for as long as it ran.
-// What is left is the two reports, which can wait.
+// A question is not one of them (DECISIONS I-1242, amending I-689): an
+// agent stopped until the owner acts, and the hold stopped it for as long
+// as it ran. What is left is the reports, which can wait.
 var heldKinds = map[string]bool{"agent_done": true, "agent_message": true, "error": true}
 
 // The hold (DECISIONS I-689, shortened by I-1274): a row of a held kind
@@ -630,16 +644,13 @@ func (o *Outbox) present(ctx context.Context, projectID uuid.UUID, now time.Time
 }
 
 // resolved says what a row reports is over: its question is no longer
-// pending (answered anywhere, withdrawn, expired), or a needs_input was
-// followed by the end of that agent's turn. It reads the question's
-// state now, not at pick time: a row can wait on its lane behind slow
-// sends, and the question may close meanwhile (I-689).
+// pending (answered anywhere, withdrawn, expired). It reads the
+// question's state now, not at pick time: a row can wait on its lane
+// behind slow sends, and the question may close meanwhile (I-689).
 //
-// I-1278 narrowed the needs_input case from any later event in the
-// window to the two that end the turn. A later `needs_input` means the
-// agent is blocked again, not that the owner is free of it, and an
-// `agent_question` from the same window is its own notification; on 30
-// days of prod both dropped a report of an agent still waiting.
+// A permission prompt (`needs_input`) notifies nobody since I-1744,
+// which supersedes I-1278's rule for it; pass removes a row an older api
+// queued for one before it gets here.
 func (o *Outbox) resolved(ctx context.Context, r row) (bool, error) {
 	switch r.kind {
 	case "agent_question":
@@ -652,12 +663,6 @@ func (o *Outbox) resolved(ctx context.Context, r row) (bool, error) {
 			return r.qState != nil && *r.qState != "pending", nil
 		}
 		return err == nil && state != "pending", err
-	case "needs_input":
-		var later bool
-		err := o.pool.QueryRow(ctx, `select exists (select 1 from events l join events e on e.id = $1
-			where l.project_id = e.project_id and coalesce(l.agent, '') = coalesce(e.agent, '') and coalesce(l.tmux_window, '') = coalesce(e.tmux_window, '')
-			and l.ts > e.ts and l.id <> e.id and l.kind in ('completed', 'agent_done'))`, r.eventID).Scan(&later)
-		return later, err
 	}
 	return false, nil
 }
@@ -965,12 +970,12 @@ func (n *Ntfy) Send(ctx context.Context, m Message) error {
 	return nil
 }
 
-// ntfyPriority is 5 for what waits on the owner, 4 for a done report, a
+// ntfyPriority is 5 for a question, which waits on the owner, 4 for a done report, a
 // failure or a host restart (which may have left machines stopped,
 // I-645), 3 for the rest (a message, a platform notice).
 func ntfyPriority(kind string) string {
 	switch kind {
-	case "needs_input", "agent_question":
+	case "agent_question":
 		return "5"
 	case "agent_done", "error", "snapshot_failed", "base_update_failed", "billing_stopped", "destroy_failed", "stop_failed", "abuse_stopped", "oom_stopped", "personal_failed", "boot_failed", "machines_restarted", "trigger_failed":
 		return "4"

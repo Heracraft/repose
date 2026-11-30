@@ -240,6 +240,7 @@ func newRootCmd(version string) *cobra.Command {
 		newQuestionsCmd(envJSON, env, g),
 		newReplyCmd(envJSON, g),
 		newSayCmd(envJSON, env, g),
+		newRelayCmd(env, g),
 		newNotifyCmd(env, g),
 		newResizeCmd(env, g),
 		newVersionCmd(version),
@@ -461,22 +462,30 @@ func loginOptsFromEnv(browser, noBrowser bool) loginOptions {
 	}
 }
 
-// loginFirst logs in before a `repose run` on a laptop that has never
-// logged in, when a person is at the terminal (DECISIONS I-627): the run
-// would only refuse with exit 3 and send them to `repose login`. It
-// returns true when it logged in, so the caller builds its Env again.
+// loginFirst logs in before a `repose run`, or a `repose host add` that
+// is not finishing an install with --join, on a computer that has never
+// logged in, when a person is at the terminal (DECISIONS I-627, I-1750):
+// the command would only refuse with exit 3 and send them to `repose
+// login`. Either is how a new user's account is made. It returns true
+// when it logged in, so the caller builds its Env again.
 func loginFirst(ctx context.Context, e *Env) (bool, error) {
-	if _, ok := e.Client.Tokens.(notLoggedInSource); !ok || e.JSON || !canPrompt(os.Stdin) || !isatty(os.Stderr) {
+	if _, ok := e.Client.Tokens.(notLoggedInSource); !ok || e.JSON || !loginFirstAtTerminal() {
 		return false, nil
 	}
 	opts := loginOptsFromEnv(false, false)
 	opts.Stdout = os.Stderr
-	opts.ForRun = true
-	if err := runLogin(ctx, e.Dir, e.Cfg, e.httpClient, opts); err != nil {
+	if err := loginFirstLogin(ctx, e.Dir, e.Cfg, e.httpClient, opts); err != nil {
 		return false, err
 	}
 	return true, nil
 }
+
+// loginFirstAtTerminal and loginFirstLogin are loginFirst's terminal
+// check and login; tests replace them.
+var (
+	loginFirstAtTerminal = func() bool { return canPrompt(os.Stdin) && isatty(os.Stderr) }
+	loginFirstLogin      = runLogin
+)
 
 func newLogoutCmd(env func() (*Env, error)) *cobra.Command {
 	var purge bool
@@ -536,7 +545,7 @@ func newRunCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				opts.ProjectArg = g.project
 			}
 			if opts.Agent != "" && !isAgent(opts.Agent) {
-				return cobraUsageError{fmt.Errorf("--agent must be one of %s, got %q", strings.Join(agentNames, ", "), opts.Agent)}
+				return cobraUsageError{errors.New(agentFlagError(opts.Agent))}
 			}
 			if err := checkSizeFlag(opts.Size); err != nil {
 				return err
@@ -573,7 +582,7 @@ func newRunCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			return runRun(cmd.Context(), e, opts, false)
 		},
 	}
-	cmd.Flags().StringVar(&opts.Agent, "agent", "", "the agent `NAME` -p starts: claude, opencode, codex, gemini or pi (default: the project's agent, set at creation from config.toml's default_agent); without -p, NAME becomes the project's agent")
+	cmd.Flags().StringVar(&opts.Agent, "agent", "", "the agent `NAME` -p starts: claude, opencode, codex, gemini, agy or pi (default: the project's agent, set at creation from config.toml's default_agent); without -p, NAME becomes the project's agent")
 	cmd.Flags().StringVar(&opts.Size, "size", "", "`SIZE` of a new or stopped machine: tiny, small, large or xl (default: config.toml's default_size, else large)")
 	cmd.Flags().StringVar(&opts.Host, "host", "", "where a new machine is made: one of your hosts by `NAME`, or repose for repose's servers (default: your host when you have one, else repose)")
 	_ = cmd.RegisterFlagCompletionFunc("host", completeHostTarget(env))
@@ -2096,8 +2105,10 @@ func newSayCmd(envJSON func(*cobra.Command) (*Env, error), env func() (*Env, err
 			"the agent's own terminal, so the agent reads it as if you had typed it there.\n" +
 			"An agent at its prompt gets it at once; one in the middle of a turn gets it\n" +
 			"when the turn ends, and a second message replaces the one still waiting.\n" +
-			"The message is one quoted argument. --agent WINDOW picks one agent when the\n" +
-			"machine runs more than one.",
+			"A Claude Code with no terminal, such as Claude Desktop's, gets it at once\n" +
+			"through its own inbox. The message is one quoted argument. --agent WINDOW\n" +
+			"picks one agent when the machine runs more than one; a Claude Code with no\n" +
+			"terminal is named by the AGENT_ID repose ps --json shows.",
 		Example: "  repose say \"run the tests before you commit\"\n  repose say todo-app \"use the staging database\"\n  repose say --agent codex-2 \"leave the migration alone\"",
 		Args: func(cmd *cobra.Command, args []string) error {
 			switch len(args) {
@@ -2126,7 +2137,7 @@ func newSayCmd(envJSON func(*cobra.Command) (*Env, error), env func() (*Env, err
 		},
 	}
 	cmd.Flags().Bool("json", false, "print the message as JSON")
-	cmd.Flags().StringVar(&agent, "agent", "", "the agent `WINDOW` to speak to, as repose ps names it")
+	cmd.Flags().StringVar(&agent, "agent", "", "the agent `WINDOW` to speak to, as repose ps names it, or the agent_id of a Claude Code with no terminal")
 	return cmd
 }
 

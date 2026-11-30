@@ -100,6 +100,10 @@ type LinkSink func(agent, window, kind, text string, link msglink.Link)
 // notify goes to the plain sink and the link is dropped.
 func (s *Server) SetLinkSink(sink LinkSink) { s.linkSink = sink }
 
+// SetAgentLookup gives the ask routes the agent registry: lookup names
+// the agent of a process the registry holds, "" for none (ENG-258).
+func (s *Server) SetAgentLookup(lookup func(proc string) string) { s.agentLookup = lookup }
+
 func (s *Server) EnableAsk(q *questions.Store, msg Sink) {
 	s.questions = q
 	s.msgSink = msg
@@ -117,7 +121,7 @@ func (s *Server) EnableAsk(q *questions.Store, msg Sink) {
 func (s *Server) SetSecretRelay(relays func() bool) { s.secretRelay = relays }
 
 // callerAgent is the agent a notify or an ask is attributed to: the one the
-// client named if it is one of the five, else "shell".
+// client named if it is one of the six, else "shell".
 func callerAgent(name string) string {
 	if agents[name] {
 		return name
@@ -180,7 +184,7 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		s.reject(w, r, http.StatusBadRequest, "malformed_json")
 		return
 	}
-	agent := callerAgent(p.Agent)
+	agent, proc := s.asker(r, p.Agent, p.Window)
 	window := s.callerWindow(r, p.Window, agent)
 	link, err := msglink.Check(p.Link, p.LinkLabel)
 	if err != nil {
@@ -197,7 +201,7 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	q, repeat, err := s.questions.OpenAsk(questions.Question{Agent: agent, Window: window, AgentProc: s.agentProcOf(r, agent), Text: p.Text, Options: p.Options,
+	q, repeat, err := s.questions.OpenAsk(questions.Question{Agent: agent, Window: window, AgentProc: proc, Text: p.Text, Options: p.Options,
 		Secret: p.Secret, LinkURL: link.URL, LinkLabel: link.Label, RequestID: questions.Clean(p.RequestID, RequestIDCap)}, time.Duration(p.TimeoutS)*time.Second)
 	switch {
 	case errors.Is(err, questions.ErrTooMany):
@@ -299,10 +303,57 @@ func (s *Server) callerMatch(r *http.Request) (func(questions.Question) bool, bo
 	default:
 		return nil, false
 	}
-	agent := callerAgent(r.URL.Query().Get("agent"))
+	agent, proc := s.asker(r, r.URL.Query().Get("agent"), r.URL.Query().Get("window"))
 	// The window as POST /ask stored it, the agent's name when the caller
 	// is in no window, so a script outside tmux finds its own questions.
-	return askedFrom(s.agentProcOf(r, agent), s.callerWindow(r, r.URL.Query().Get("window"), agent)), true
+	return askedFrom(proc, s.callerWindow(r, r.URL.Query().Get("window"), agent)), true
+}
+
+// asker is the agent an ask is attributed to and the agent process it is
+// recorded under. In a window it is the binary walk, as before (I-690).
+// Outside every window it is the process the windowless hooks name
+// (ENG-258): the nearest ancestor the agent registry holds, whose agent
+// then names an ask that could not name its own (Desktop's shell has no
+// REPOSE_HOOK_AGENT and no "claude" among its parents); else
+// agentOrAncestor, the walk those hooks make.
+func (s *Server) asker(r *http.Request, name, window string) (agent, proc string) {
+	agent = callerAgent(name)
+	pid, _ := r.Context().Value(peerKey{}).(int)
+	if s.windowOf(r, window) != "" {
+		return agent, agentProc(s.procRoot, pid, agent)
+	}
+	if s.agentLookup != nil {
+		if a, p := s.registryAncestor(pid); p != "" && (agent == Shell || agent == a) {
+			return a, p
+		}
+	}
+	return agent, agentOrAncestor(s.procRoot, pid, agent)
+}
+
+// registryAncestor walks up from pid's parent to the nearest process the
+// agent registry holds, stopping where agentOrAncestor stops. It reads
+// stat only.
+func (s *Server) registryAncestor(pid int) (agent, proc string) {
+	if pid <= 1 {
+		return "", ""
+	}
+	_, ppid, _, ok := readProcStat(s.procRoot, pid)
+	if !ok {
+		return "", ""
+	}
+	pid = ppid
+	for i := 0; i < 32 && pid > 1; i++ {
+		comm, ppid, start, ok := readProcStat(s.procRoot, pid)
+		if !ok || stopAt[comm] {
+			return "", ""
+		}
+		key := strconv.Itoa(pid) + ":" + start
+		if a := s.agentLookup(key); a != "" {
+			return a, key
+		}
+		pid = ppid
+	}
+	return "", ""
 }
 
 // handleAskList is GET /ask: the open questions in scope, oldest first.

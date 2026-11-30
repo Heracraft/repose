@@ -45,7 +45,7 @@ bad=$(jq -r '
   | map(select(
       (.v | type) != "string"
       or (.k == "version" and (.v | test("^[0-9][0-9A-Za-z.+-]{0,63}$") | not))
-      or (.k == "url" and (.v | test("^https://(downloads\\.claude\\.ai|github\\.com|registry\\.npmjs\\.org)/[A-Za-z0-9._~/@+-]+$") | not))
+      or (.k == "url" and (.v | test("^https://(downloads\\.claude\\.ai|github\\.com|registry\\.npmjs\\.org|storage\\.googleapis\\.com/antigravity-public)/[A-Za-z0-9._~/@+-]+$") | not))
       or (.k == "hash" and (.v | test("^sha256-[A-Za-z0-9+/]{43}=$") | not))
       or ((.k | IN("version", "url", "hash")) | not)
     ))

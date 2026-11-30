@@ -29,6 +29,28 @@ func (f *Fake) SetDefaultGuestRuntime(runtime string) {
 	f.defaultRuntime = runtime
 }
 
+// SetNoRuntimeHost makes no host run the guest runtime (nix or erofs,
+// "" clears it): a create of a machine of that runtime is refused with
+// the api's answer (internal/api/ops/place.go, I-1464), 503 capacity,
+// detail.reason no_runtime_host, since no stopping machine frees that.
+func (f *Fake) SetNoRuntimeHost(runtime string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noRuntimeHost = runtime
+}
+
+// refuseNoRuntimeHost is the api's no_runtime_host refusal for a create
+// of runtime, nil when some host runs it. Called under f.mu.
+func (f *Fake) refuseNoRuntimeHost(runtime string) *apiError {
+	if f.noRuntimeHost == "" || f.noRuntimeHost != runtime {
+		return nil
+	}
+	// The plan's FleetAllowed, as ops/place.go sends t.Fleet: false on
+	// the Own hardware plan however a test chose it.
+	hostedAllowed := f.hostedAllowed()
+	return errf("capacity", "no host with capacity").withDetail(map[string]any{"reason": "no_runtime_host", "hosted_allowed": hostedAllowed})
+}
+
 // SetPendingBase sets a project's pending_base_version, as the base bump
 // does for an erofs project; "" clears it. The next start boots it.
 func (f *Fake) SetPendingBase(projectID, version string) error {

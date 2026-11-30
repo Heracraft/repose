@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -360,10 +359,11 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		Seats:   a.seats,
 		Resting: a.resting,
 		// The browser view's relay on the edge (DECISIONS I-1216); nil
-		// makes the view's mint route answer `unavailable`. The dashboard
-		// is the one origin its stream route accepts an upgrade from.
+		// makes the view's mint route answer `unavailable`. The dashboard's
+		// origins are the ones its stream route accepts an upgrade from and
+		// the ones CORS names with credentials.
 		ViewRelay:    viewRelay,
-		ViewOrigins:  viewOrigins(cfg.DashboardURL),
+		ViewOrigins:  httpapi.DashboardOrigins(cfg.DashboardURL),
 		DashboardURL: cfg.DashboardURL,
 		// The webhook routes the edge serves (DECISIONS I-1110); the
 		// token's envelope is the secrets store's, so it takes it.
@@ -386,20 +386,6 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		},
 	})
 	return a, nil
-}
-
-// viewOrigins is the browser origin of the dashboard URL, which is the
-// one origin the view's stream route accepts an upgrade from: the ticket
-// rides a cookie, so it is ambient, and the Origin check is what stops
-// another site from opening a stream with it (DECISIONS I-1216). An
-// unparsable or empty DASHBOARD_URL leaves the list empty and the check
-// off, which is the behaviour of an api configured without a dashboard.
-func viewOrigins(dashboardURL string) []string {
-	u, err := url.Parse(dashboardURL)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil
-	}
-	return []string{u.Scheme + "://" + u.Host}
 }
 
 // initCA creates the platform CA on the first start against an empty
@@ -812,9 +798,10 @@ func (a *App) pushTriggers(ctx context.Context, projectID uuid.UUID) {
 	}
 	var guestID, hostID *uuid.UUID
 	var state string
+	var relay bool
 	if err := a.pool.QueryRow(ctx,
-		`select state, guest_id, host_id from projects where id = $1`, projectID).
-		Scan(&state, &guestID, &hostID); err != nil {
+		`select state, guest_id, host_id, agent_relay from projects where id = $1`, projectID).
+		Scan(&state, &guestID, &hostID, &relay); err != nil {
 		return
 	}
 	if state != "running" || guestID == nil || hostID == nil {
@@ -825,12 +812,7 @@ func (a *App) pushTriggers(ctx context.Context, projectID uuid.UUID) {
 		a.log.Error("trigger set", "event", "trigger_run", "err", err.Error())
 		return
 	}
-	cmd := &hostdv1.Command{
-		CommandId: store.NewID().String(),
-		Cmd: &hostdv1.Command_SetTriggers{SetTriggers: &hostdv1.SetTriggers{
-			GuestId: guestID.String(), Triggers: set,
-		}},
-	}
+	cmd := triggerSetCommand(*guestID, set, relay)
 	if err := a.hostMgr.Send(ctx, *hostID, cmd); err != nil {
 		// The set is state the api owns, not an event: the next start
 		// carries it, so a host that is away costs nothing but latency.
@@ -838,6 +820,18 @@ func (a *App) pushTriggers(ctx context.Context, projectID uuid.UUID) {
 		return
 	}
 	a.writeTriggerPrompts(ctx, projectID, *guestID, *hostID)
+}
+
+// triggerSetCommand is the push of a project's trigger set, which carries
+// the agent relay's switch too (I-1786): a changed switch reaches a
+// running machine with it, at once.
+func triggerSetCommand(guestID uuid.UUID, set []*hostdv1.Trigger, relay bool) *hostdv1.Command {
+	return &hostdv1.Command{
+		CommandId: store.NewID().String(),
+		Cmd: &hostdv1.Command_SetTriggers{SetTriggers: &hostdv1.SetTriggers{
+			GuestId: guestID.String(), Triggers: set, AgentRelay: &relay,
+		}},
+	}
 }
 
 // writeTriggerPrompts gives the machine every prompt a browser typed and

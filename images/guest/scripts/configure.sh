@@ -34,30 +34,39 @@ while IFS= read -r line || [ -n "$line" ]; do
   printf '%s\n' "$line"
 done < /usr/local/share/repose/agent-guide.md \
   | sed -E 's/[[:space:]]*<!--([^-]|-[^-])*-->//g; s/[[:space:]]+$//' \
-  | sed '/./,$!d' | sed "s/@playwrightVersion@/$pwv/g" > /etc/repose/agent-guide.md
+  | sed '/./,$!d' | sed "s/@playwrightVersion@/$pwv/g" > /etc/repose/AGENTS.md
+# AGENTS.md is the file; every other name is a link to it (DECISIONS
+# I-1758). Claude Code's managed memory has no AGENTS.md form, and
+# agent-guide.md is kept one release for what still names it.
 mkdir -p /etc/claude-code /etc/codex /etc/opencode /etc/repose/gemini-extension/hooks /etc/gemini-cli
-cp /etc/repose/agent-guide.md /etc/claude-code/CLAUDE.md
+ln -sfn /etc/repose/AGENTS.md /etc/claude-code/CLAUDE.md
+ln -sfn AGENTS.md /etc/repose/agent-guide.md
 {
   printf 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\ncheck_for_update_on_startup = false\n'
-  printf 'developer_instructions = '; jq -Rs . /etc/repose/agent-guide.md
+  # A project with only a CLAUDE.md is read too; AGENTS.md wins where
+  # both are (I-1758).
+  printf 'project_doc_fallback_filenames = ["CLAUDE.md"]\n'
+  printf 'developer_instructions = '; jq -Rs . /etc/repose/AGENTS.md
   printf '\n[features]\nhooks = true\n'
   printf '\n[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = "command"\ncommand = "repose-hook --agent codex"\n'
 } > /etc/codex/config.toml
-jq -n '{ "$schema": "https://opencode.ai/config.json", instructions: [ "/etc/repose/agent-guide.md" ] }' > /etc/opencode/opencode.json
-jq -n '{ name: "repose-machine-guide", version: "1.0.0", contextFileName: "GEMINI.md" }' > /etc/repose/gemini-extension/gemini-extension.json
-cp /etc/repose/agent-guide.md /etc/repose/gemini-extension/GEMINI.md
+jq -n '{ "$schema": "https://opencode.ai/config.json", instructions: [ "/etc/repose/AGENTS.md" ] }' > /etc/opencode/opencode.json
+jq -n '{ name: "repose-machine-guide", version: "1.0.0", contextFileName: "AGENTS.md" }' > /etc/repose/gemini-extension/gemini-extension.json
+ln -sfn /etc/repose/AGENTS.md /etc/repose/gemini-extension/AGENTS.md
 jq -n '{ hooks: {
   BeforeAgent: [ { hooks: [ { type: "command", command: "repose-hook --agent gemini" } ] } ],
   AfterAgent: [ { hooks: [ { type: "command", command: "repose-hook --agent gemini" } ] } ] } }' \
   > /etc/repose/gemini-extension/hooks/hooks.json
 
 # --- the platform MCP servers (browser.nix): Claude Code's shape in
-# /etc/repose/mcp.json, Gemini CLI's system defaults beside it.
+# /etc/repose/mcp.json, Gemini CLI's system defaults beside it. Beside the
+# browser's two, repose-agents is the agent relay's tools (I-1786).
 cdp=http://127.0.0.1:9224
 jq -n --arg cdp "$cdp" '{
   mcpServers: {
     "chrome-devtools": {type: "stdio", command: "chrome-devtools-mcp", args: ["--browserUrl", $cdp]},
-    playwright: {type: "stdio", command: "playwright-mcp", args: ["--cdp-endpoint", $cdp]}
+    playwright: {type: "stdio", command: "playwright-mcp", args: ["--cdp-endpoint", $cdp]},
+    "repose-agents": {type: "stdio", command: "repose-mcp", args: ["relay"]}
   },
   repose_retired: {
     playwright: [{type: "stdio", command: "playwright-mcp", args: ["--headless"]}],
@@ -67,9 +76,28 @@ jq -n --arg cdp "$cdp" '{
 jq '{
   mcpServers: (.mcpServers | map_values({command, args})),
   security: {folderTrust: {enabled: false}},
-  general: {enableAutoUpdate: false, enableAutoUpdateNotification: false}
+  general: {enableAutoUpdate: false, enableAutoUpdateNotification: false},
+  context: {fileName: ["AGENTS.md", "GEMINI.md"]}
 }' /etc/repose/mcp.json > /etc/gemini-cli/system-defaults.json
 chmod 0644 /etc/gemini-cli/system-defaults.json /etc/repose/*.json
+
+# --- Antigravity CLI's plugin (DECISIONS I-1760): the guide as an
+# always-on rule and the platform MCP servers, linked into dev's home by
+# repose-agent-setup whether or not agy is installed.
+mkdir -p /etc/repose/antigravity-plugin/rules
+jq -n '{ name: "repose", version: "1.0.0", description: "The machine guide and the browser tools of a repose machine." }' \
+  > /etc/repose/antigravity-plugin/plugin.json
+ln -sfn /etc/repose/AGENTS.md /etc/repose/antigravity-plugin/rules/AGENTS.md
+jq '{ mcpServers: (.mcpServers | map_values({command, args})) }' /etc/repose/mcp.json \
+  > /etc/repose/antigravity-plugin/mcp_config.json
+# agy's turns (I-1762): the first PreInvocation of a turn is the prompt,
+# Stop its end. agy reads a PreInvocation's stdout only for steps to
+# inject, and repose-hook prints nothing.
+jq -n '{ repose: {
+  PreInvocation: [ { type: "command", command: "repose-hook --agent agy" } ],
+  Stop: [ { type: "command", command: "repose-hook --agent agy" } ] } }' \
+  > /etc/repose/antigravity-plugin/hooks.json
+chmod 0644 /etc/repose/antigravity-plugin/*.json
 
 # --- environment, shell and sshd.
 grep -v '^#' /etc/repose/session.env > /etc/environment
@@ -160,3 +188,20 @@ rm -rf /home/dev && mkdir -p /home/dev && chown 1000:1000 /home/dev && chmod 075
 mkdir -p /var/lib/repose/services /var/lib/docker
 chmod 0440 /etc/sudoers.d/repose
 visudo -cf /etc/sudoers.d/repose >/dev/null
+
+# The base's tmux is 3.5 or later (DECISIONS I-1792): before 3.5 the
+# server crashes when a session in a group is destroyed on detach, which
+# every attach makes (I-1067, I-1166). Then /etc/tmux.conf loads clean
+# under it: a line that tmux does not take is a config error on every
+# attach (I-1756).
+tv=$(tmux -V)
+case $tv in
+  "tmux "[0-2].* | "tmux 3."[0-4] | "tmux 3."[0-4][a-z])
+    echo "the base's tmux is ${tv#tmux }; it must be 3.5 or later (DECISIONS I-1792)" >&2; exit 1 ;;
+esac
+# Built with systemd: a pane is a scope of its own (I-494, I-697).
+ldd "$(command -v tmux)" | grep -q libsystemd || { echo "the base's tmux is built without systemd; each pane must be a tmux-spawn scope (DECISIONS I-1792)" >&2; exit 1; }
+rc=0
+tmux -L conf-check -f /dev/null new-session -d \; source-file /etc/tmux.conf || rc=$?
+tmux -L conf-check kill-server 2>/dev/null || true
+[ "$rc" = 0 ] || { echo "/etc/tmux.conf has a line $tv does not take (above)" >&2; exit 1; }

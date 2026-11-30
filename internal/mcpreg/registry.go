@@ -29,8 +29,8 @@ import (
 	"strings"
 )
 
-// Agents are the five agents sync renders for, in display order.
-var Agents = []string{"claude", "codex", "gemini", "opencode", "pi"}
+// Agents are the six agents sync renders for, in display order.
+var Agents = []string{"claude", "codex", "gemini", "agy", "opencode", "pi"}
 
 // Where a server comes from, as `repose-mcp status --json` reports it.
 const (
@@ -50,7 +50,7 @@ func ValidName(name string) bool { return nameRe.MatchString(name) }
 
 // Reserved are repose-mcp's own command words; a server of that name could
 // not be started as `repose-mcp NAME`.
-var Reserved = map[string]bool{"sync": true, "run": true, "status": true, "hold": true, "help": true}
+var Reserved = map[string]bool{"sync": true, "run": true, "status": true, "hold": true, "help": true, "relay": true}
 
 // Server is a Claude Code `mcpServers` value: {type?, command, args, env}
 // or {type: http|sse|ws, url, headers, oauth}.

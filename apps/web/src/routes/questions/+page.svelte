@@ -2,9 +2,13 @@
 	// /questions (DECISIONS I-841): every question an agent waits on, under
 	// its project's name, count and state, answered in place; then the last
 	// 7 days' closed ones, each with its outcome and where it came from.
+	// Under "Waiting on you", after the questions, the agents waiting at a
+	// prompt in their own terminal, as `repose questions` names them: a
+	// permission prompt notifies nobody (DECISIONS I-1744).
 	// The pending list is the rail's own (lib/questions.svelte.ts): this
 	// page's 10s poll hands it each answer, so the rail reads nothing more.
 	import { onMount } from 'svelte';
+	import { resolve } from '$app/paths';
 	import { listQuestions } from '$lib/api/client';
 	import { PollFailure } from '$lib/api/toast';
 	import { pollWhileVisible } from '$lib/poll';
@@ -50,7 +54,7 @@
 			const [list] = await Promise.all([
 				listQuestions('pending'),
 				first ? readAll() : undefined,
-				first ? projectsStore.refresh(30_000) : undefined
+				projectsStore.refresh(first ? 30_000 : 10_000)
 			]);
 			questions = list;
 			pendingQuestions.set(list);
@@ -83,6 +87,8 @@
 	const live = (id: string) => !projectsStore.list || !!projectOf(id);
 
 	let rows = $derived(answeredRows(all, clock.now));
+	/** Agents at a terminal prompt with no question of theirs pending (I-1744). */
+	let atPrompt = $derived(pendingQuestions.prompts);
 	let shown = $derived(showAll ? rows : rows.slice(0, ANSWERED_SHOWN));
 </script>
 
@@ -100,7 +106,37 @@
 			{projectOf}
 			empty="No questions waiting."
 			onclosed={() => void readAll()}
-		/>
+			promptCount={atPrompt.length}
+		>
+			{#snippet prompts()}
+				<div data-testid="at-prompt">
+					<p class="prompt-head">At a prompt in their terminal</p>
+					<ul class="prompt-list">
+						{#each atPrompt as w (w.project.id + ' ' + w.to)}
+							<li class="prompt-row">
+								<span
+									><span class="prompt-agent">{w.name}</span>{w.outside ? ' (no terminal)' : ''} on {w
+										.project.name}</span
+								>
+								{#if w.reachable}
+									<!-- eslint-disable svelte/no-navigation-without-resolve -- resolve()'s path with the box's agent and the section's hash -->
+									<a
+										class="hk-link"
+										href={resolve('/projects/[id]', { id: w.project.id }) +
+											'?to=' +
+											encodeURIComponent(w.to) +
+											'#messages'}>Answer in Messages</a
+									>
+									<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								{:else}
+									<span class="prompt-where">Answer it where it runs.</span>
+								{/if}
+							</li>
+						{/each}
+					</ul>
+				</div>
+			{/snippet}
+		</WaitingCard>
 
 		{#if rows.length > 0}
 			<section class="hk-section answered" aria-labelledby="answered-title">
@@ -129,6 +165,34 @@
 </PageShell>
 
 <style>
+	.prompt-list {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+	.prompt-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 0.25rem 1rem;
+		padding: 0.75rem 0;
+		border-top: 1px solid var(--hk-hairline);
+		font-size: 0.875rem;
+		color: var(--hk-text-2);
+	}
+	.prompt-head {
+		margin: 1rem 0 0;
+		font-size: 0.8125rem;
+		color: var(--hk-text-3);
+	}
+	.prompt-where {
+		color: var(--hk-text-3);
+	}
+	.prompt-agent {
+		font-family: var(--hk-font-mono);
+		color: var(--hk-text);
+	}
 	.answered-list {
 		margin: 0;
 		padding: 0;

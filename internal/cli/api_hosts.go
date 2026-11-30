@@ -20,13 +20,14 @@ type Host struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
 	State  string `json:"state"`
-	// Provider is where it runs (`mac`, `metal`); Arch its machine
-	// architecture (`aarch64`, `x86_64`). Both are what the host said at
-	// registration, and both are empty until then.
+	// Provider is where it runs (`mac`, `metal`): what `repose host add`
+	// said, then what the host says it runs once it registers (I-1746).
+	// Arch is its machine architecture (`aarch64`, `x86_64`), empty until
+	// it registers.
 	Provider string `json:"provider,omitempty"`
 	Arch     string `json:"arch,omitempty"`
-	// MemBytes, VCPUs and Cores are the hardware as it registered; 0
-	// before that.
+	// MemBytes, VCPUs and Cores are the hardware as of the host's last
+	// hostd start (I-1746); 0 before it registers.
 	MemBytes int64 `json:"mem_bytes"`
 	// FreeMemBytes is what an online host that shares its memory has
 	// free, the figure placement uses (I-1630, I-1654); absent on others

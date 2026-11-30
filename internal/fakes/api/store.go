@@ -102,6 +102,9 @@ type Project struct {
 type WaitingForHost struct {
 	Name     string `json:"name"`
 	Provider string `json:"provider"`
+	// HostedAllowed is the api's: the plan runs machines on repose's
+	// servers, so the wait offers them (I-1740).
+	HostedAllowed bool `json:"hosted_allowed"`
 }
 
 // fakeMemUsed is the memory every running fake machine reports in use,
@@ -125,7 +128,7 @@ func (f *Fake) out(p *project) Project {
 	if p.waitHost != "" && o.State == "creating" {
 		for _, h := range f.ownedHosts {
 			if h.ID == p.waitHost {
-				o.WaitingForHost = &WaitingForHost{Name: h.Name, Provider: h.Provider}
+				o.WaitingForHost = &WaitingForHost{Name: h.Name, Provider: h.Provider, HostedAllowed: f.hostedAllowed()}
 			}
 		}
 	}
@@ -327,6 +330,13 @@ type AgentSignal struct {
 	// agent outside any terminal has an id, no window and no terminal.
 	AgentID  string `json:"agent_id,omitempty"`
 	Terminal string `json:"terminal,omitempty"`
+	// StartedAt and Inbox, for an agent with no terminal only (DECISIONS
+	// I-1784): when its process started (RFC 3339), and whether its
+	// machine can post to its inbox. SetAgents gives a windowless Claude
+	// Code an inbox unless SetSayNoInbox names it, as guestd does once its
+	// hooks gave one; any other windowless agent has none.
+	StartedAt string `json:"started_at,omitempty"`
+	Inbox     *bool  `json:"inbox,omitempty"`
 }
 
 // Snapshot is one row of GET /projects/:id/snapshots.
@@ -352,6 +362,8 @@ type Event struct {
 	Agent   string    `json:"agent,omitempty"`
 	Window  string    `json:"window,omitempty"`
 	Summary string    `json:"summary"`
+	// AgentID is the agent with no terminal the event came from (I-1784).
+	AgentID string `json:"agent_id,omitempty"`
 	// Source is api for repose's own notices, host for a machine's.
 	Source string `json:"source,omitempty"`
 	// Link is an agent's `--link` (DECISIONS I-931): {url, label}.
@@ -505,6 +517,9 @@ type project struct {
 	snapshots      []*Snapshot
 	events         []*Event
 	eventKeys      map[string]bool // (agent, kind, ts second) dedupe for /internal/events
+	// relayOff is the agent relay's machine switch turned off (I-1786);
+	// the api's column defaults to on.
+	relayOff bool
 }
 
 type op struct {

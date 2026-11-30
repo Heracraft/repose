@@ -487,6 +487,11 @@ func TestQuestionHold(t *testing.T) {
 	if !first.After(before) {
 		t.Fatalf("hold did not move expires_at: %v -> %v", before, first)
 	}
+	// The worker's pass sends it, in the process that holds the host's
+	// stream (I-1770).
+	if err := a.h.Questions.Once(a.h.Ctx); err != nil {
+		t.Fatal(err)
+	}
 	a.h.WaitFor("the guest's new deadline", func() bool {
 		h := a.h.Fake.Held(qid.String())
 		return h != nil && h.Status == "extended" && h.ExpiresUnix == first.Unix()
@@ -508,6 +513,9 @@ func TestQuestionHold(t *testing.T) {
 	}
 	if again, _ := time.Parse(time.RFC3339Nano, r.body["expires_at"].(string)); !again.Equal(first) {
 		t.Fatalf("a hold inside 30 s moved expires_at: %v -> %v", first, again)
+	}
+	if err := a.h.Questions.Once(a.h.Ctx); err != nil {
+		t.Fatal(err)
 	}
 	time.Sleep(100 * time.Millisecond)
 	for _, c := range a.h.Fake.Commands() {

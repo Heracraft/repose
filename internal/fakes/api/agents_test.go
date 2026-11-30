@@ -31,6 +31,19 @@ func TestFakeStartsAgentsAsTheApi(t *testing.T) {
 	if detailOf(t, r)["reason"] != "remote_control" {
 		t.Fatalf("detail %v", detailOf(t, r))
 	}
+	// agy as a NixOS machine's default, at create and PATCH (review pass 1).
+	r = call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "dash-agy", "class": "small", "agent_default": "agy"})
+	wantErr(t, r, 400, "invalid")
+	r = call(t, f, "PATCH", "/v1/projects/"+p.ID, tok, map[string]any{"agent_default": "agy"})
+	wantErr(t, r, 400, "invalid")
+	// agy is on the Ubuntu base only, as the api refuses it (I-1762).
+	r = call(t, f, "POST", "/v1/projects/"+p.ID+"/agents", tok, map[string]any{"agent": "agy"})
+	wantErr(t, r, 400, "invalid")
+	if detailOf(t, r)["reason"] != "agent_not_on_base" {
+		t.Fatalf("agy on NixOS: %v", detailOf(t, r))
+	}
+	r = call(t, f, "POST", "/v1/projects/"+p.ID+"/triggers", tok, map[string]any{"name": "nightly", "kind": "schedule", "spec": "daily 03:00", "prompt_path": "p.md", "agent": "agy"})
+	wantErr(t, r, 400, "invalid")
 	want(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/stop", tok, nil), 202)
 	r = call(t, f, "POST", "/v1/projects/"+p.ID+"/agents", tok, nil)
 	wantErr(t, r, 409, "conflict")

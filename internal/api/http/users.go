@@ -34,12 +34,19 @@ func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
+	// What a create without guest_runtime makes, so the dashboard's New
+	// project form offers only the agents such a machine has (I-1762).
+	def, err := store.DefaultGuestRuntime(ctx, s.d.Pool)
+	if err != nil {
+		return nil, err
+	}
 	sl, err := s.slackJSON(ctx, u)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
-		"id": u.ID, "handle": u.Handle, "email": u.Email, "github_login": u.GithubLogin, "tz": u.TZ, "created_at": u.CreatedAt,
+		"new_machine_runtime": store.NormalizeRuntime(def),
+		"id":                  u.ID, "handle": u.Handle, "email": u.Email, "github_login": u.GithubLogin, "tz": u.TZ, "created_at": u.CreatedAt,
 		"billing":  b,
 		"limits":   billing.LimitsFor(u, sub).JSON(),
 		"notify":   map[string]any{"email": u.NotifyEmail, "ntfy_url": u.NtfyURL, "gchat": gchatJSON(u), "slack": sl, "hold_seconds": u.NotifyHoldSeconds},

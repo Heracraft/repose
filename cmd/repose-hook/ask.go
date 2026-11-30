@@ -283,7 +283,7 @@ func callerAgentName() string {
 	return hooks.Shell
 }
 
-var knownAgents = map[string]bool{"claude": true, "codex": true, "opencode": true, "gemini": true, "pi": true}
+var knownAgents = map[string]bool{"claude": true, "codex": true, "opencode": true, "gemini": true, "agy": true, "pi": true}
 
 // agentInAncestry walks the parent chain from pid reading each process's
 // comm (a process name, never its arguments). Nix wrappers show up as

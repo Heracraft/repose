@@ -256,7 +256,7 @@ func TestWaitingHostsAreCapped(t *testing.T) {
 		d := detailOf(t, r)
 		msg, _ := r.body["error"].(map[string]any)["message"].(string)
 		if r.status != 409 || d["reason"] != "waiting_limit" || d["limit"] != float64(hostmgr.MaxWaitingHosts) ||
-			msg != "10 hosts have not joined yet; install repose on one, or remove one, before you add another" {
+			msg != "10 hosts have not joined yet. Finish installing one, or remove one, before you add another" {
 			t.Fatalf("%s: %d %s, want 409 waiting_limit", why, r.status, r.raw)
 		}
 	}
@@ -278,6 +278,115 @@ func TestWaitingHostsAreCapped(t *testing.T) {
 			t.Fatalf("after %s: %d %s, want 201", c.why, r.status, r.raw)
 		}
 		refused("after " + c.why + " and one more")
+	}
+}
+
+// TestHostAddWhenAddressesRunOut is ENG-215's first half: with every
+// host address in the deployment held, `POST /hosts` is a plain refusal,
+// 503 unavailable with host_address_exhausted, never a 500, and nothing
+// is added. One address freed and the next add takes it (I-1754).
+func TestHostAddWhenAddressesRunOut(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.h.Ctx
+	tok := e.signIn(t, "sub-full", "full")
+	uid := e.exempt(t, "sub-full")
+	for k, v := range map[string]string{
+		hostmgr.SettingEdgeWGPubkey:   "dyP2l2byrPpr9ehOwYga0Ya9/qkUChpSCR0vJVRa0f8=",
+		hostmgr.SettingEdgeWGEndpoint: "edge.example:51820",
+	} {
+		if err := store.SetSetting(ctx, e.h.Pool, k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Repose's own hosts hold every slot, by the guest range allocate
+	// gives slot n, and the sequence stands at the last one.
+	if _, err := e.h.Pool.Exec(ctx, `insert into hosts (id, name, state, guest_cidr)
+		select gen_random_uuid(), 'fill-' || n, 'ready', set_masklen('10.64.0.0'::inet + (n - 1) * 1024, 22)::cidr
+		from generate_series(1, $1::int) n`, hostmgr.MaxSlots); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.h.Pool.Exec(ctx, "select setval('host_seq', $1)", hostmgr.MaxSlots); err != nil {
+		t.Fatal(err)
+	}
+	r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "mac-mini"})
+	msg, _ := r.body["error"].(map[string]any)["message"].(string)
+	if r.status != 503 || r.body["error"].(map[string]any)["code"] != "unavailable" || detailOf(t, r)["reason"] != "host_address_exhausted" ||
+		msg != "Repose has no room for another host right now. Try again later" {
+		t.Fatalf("full pool: %d %s, want 503 unavailable host_address_exhausted", r.status, r.raw)
+	}
+	var n int
+	if err := e.h.Pool.QueryRow(ctx, "select count(*) from hosts where owner_account_id = $1", uid).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("a refused add left %d rows (%v)", n, err)
+	}
+	if !strings.Contains(e.logs.String(), `"error_code":"host_address_exhausted"`) {
+		t.Fatalf("no error line for the operator: %s", e.logs.String())
+	}
+	if _, err := e.h.Pool.Exec(ctx, "delete from hosts where name = 'fill-7'"); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "mac-mini"}); r.status != 201 {
+		t.Fatalf("one address free: %d %s, want 201", r.status, r.raw)
+	}
+}
+
+// TestUnpaidAccountWaitsForOneHost is ENG-215's second half: an account
+// that pays nothing (no live plan; billing enforcement off is how one
+// reaches POST /hosts today) may have one host that has not joined, and
+// the refusal names it. A paid plan keeps ten (I-1754).
+func TestUnpaidAccountWaitsForOneHost(t *testing.T) {
+	e := newEnvWith(t, &httpapi.RateLimits{General: 10000, Certs: 10000, Config: 10000}, func(d *httpapi.Deps) { d.BillingEnforce = false })
+	ctx := e.h.Ctx
+	tok := e.signIn(t, "sub-free", "free")
+	e.subscribe(t, "sub-free", "") // signIn gives every account Plus
+	var uid string
+	if err := e.h.Pool.QueryRow(ctx, "select id from users where logto_sub = 'sub-free'").Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.do(t, tok, "POST", "/hosts", map[string]any{"name": "mac-mini"}); r.status != 201 {
+		t.Fatalf("first: %d %s, want 201", r.status, r.raw)
+	}
+	r := e.do(t, tok, "POST", "/hosts", nil)
+	if r.status != 409 {
+		t.Fatalf("second while one waits: %d %s, want 409", r.status, r.raw)
+	}
+	d := detailOf(t, r)
+	msg, _ := r.body["error"].(map[string]any)["message"].(string)
+	hosts, _ := d["hosts"].([]any)
+	if r.status != 409 || d["reason"] != "waiting_limit" || d["limit"] != float64(hostmgr.MaxWaitingHostsUnpaid) ||
+		len(hosts) != 1 || hosts[0] != "mac-mini" ||
+		msg != "mac-mini has not joined yet. Remove it before you add another" {
+		t.Fatalf("second while one waits: %d %s, want 409 waiting_limit naming mac-mini", r.status, r.raw)
+	}
+	// It joins, and the next one may wait.
+	if _, err := e.h.Pool.Exec(ctx, "update hosts set registered_at = now(), state = 'ready', join_token_hash = null where owner_account_id = $1", uid); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.do(t, tok, "POST", "/hosts", nil); r.status != 201 {
+		t.Fatalf("after it joined: %d %s, want 201", r.status, r.raw)
+	}
+	// Three waiting from a paid plan, and the plan gone: all three must
+	// go, and the sentence names them (cr-addr, P2).
+	e.subscribe(t, "sub-free", "solo")
+	for i := 2; i <= 3; i++ {
+		if r := e.do(t, tok, "POST", "/hosts", nil); r.status != 201 {
+			t.Fatalf("on Solo, waiting host %d: %d %s, want 201", i, r.status, r.raw)
+		}
+	}
+	e.subscribe(t, "sub-free", "")
+	r = e.do(t, tok, "POST", "/hosts", nil)
+	msg, _ = r.body["error"].(map[string]any)["message"].(string)
+	if r.status != 409 || msg != "host-1, host-2 and host-3 have not joined yet. Remove them before you add another" {
+		t.Fatalf("three waiting, limit one: %d %s", r.status, r.raw)
+	}
+	// A paid plan: ten.
+	e.subscribe(t, "sub-free", "solo")
+	for i := 4; i <= hostmgr.MaxWaitingHosts; i++ {
+		if r := e.do(t, tok, "POST", "/hosts", nil); r.status != 201 {
+			t.Fatalf("on Solo, waiting host %d: %d %s, want 201", i, r.status, r.raw)
+		}
+	}
+	if r := e.do(t, tok, "POST", "/hosts", nil); r.status != 409 || detailOf(t, r)["limit"] != float64(hostmgr.MaxWaitingHosts) {
+		t.Fatalf("on Solo, an eleventh: %d %s, want 409 limit 10", r.status, r.raw)
 	}
 }
 
@@ -649,8 +758,8 @@ func TestCreateRefusedBeforeTheRowIsWritten(t *testing.T) {
 	for attempt := 1; attempt <= 2; attempt++ {
 		r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "todo-app", "class": "small"})
 		d := detailOf(t, r)
-		if r.status != 503 || d["reason"] != "no_own_host" || d["host"] != "mac-mini" || d["host_state"] != "registering" || d["hosted_allowed"] != true {
-			t.Fatalf("attempt %d while the host waits: %d %s, want 503 capacity no_own_host for mac-mini", attempt, r.status, r.raw)
+		if r.status != 503 || d["reason"] != "no_own_host" || d["host"] != "mac-mini" || d["host_state"] != "registering" || d["host_count"] != float64(1) || d["hosted_allowed"] != true {
+			t.Fatalf("attempt %d while the host waits: %d %s, want 503 capacity no_own_host for mac-mini, its one host (I-1742)", attempt, r.status, r.raw)
 		}
 		if msg, _ := r.body["error"].(map[string]any)["message"].(string); msg != "your host mac-mini never finished installing. Remove it and add it again: repose host rm mac-mini, then repose host add" {
 			t.Fatalf("attempt %d: message %q does not name the host and its state", attempt, msg)
@@ -1030,8 +1139,10 @@ func TestCreateWaitsForAnInstallingHost(t *testing.T) {
 	if r.status != 201 || r.body["state"] != "creating" || r.body["host_id"] != nil {
 		t.Fatalf("create while mac-mini installs: %d %s, want 201 creating with no host", r.status, r.raw)
 	}
-	if w, _ := r.body["waiting_for_host"].(map[string]any); w["name"] != "mac-mini" || w["provider"] != "mac" {
-		t.Fatalf("waiting_for_host %v, want mac-mini, mac", r.body["waiting_for_host"])
+	if w, _ := r.body["waiting_for_host"].(map[string]any); w["name"] != "mac-mini" || w["provider"] != "mac" || w["hosted_allowed"] != true {
+		// hosted_allowed: the plan runs machines on repose's servers, so
+		// the wait may offer them (I-1742).
+		t.Fatalf("waiting_for_host %v, want mac-mini, mac, hosted_allowed", r.body["waiting_for_host"])
 	}
 	pid := r.body["id"].(string)
 	opID := uuid.MustParse(r.body["op_id"].(string))
@@ -1137,5 +1248,32 @@ func TestHostListSaysUntilWhenAHostCanJoin(t *testing.T) {
 	r = e.do(t, tok, "GET", "/hosts", nil)
 	if row := r.list[0].(map[string]any); row["join_token_expires_at"] != nil {
 		t.Fatalf("a registered host carries join_token_expires_at: %v", row)
+	}
+}
+
+// A name taken again after its host was removed is audited as the reuse
+// it is (I-1746): the row, and its id, are the removed host's.
+func TestReAddingARemovedHostsNameIsAuditedAsAReuse(t *testing.T) {
+	e := newEnv(t)
+	a := e.signIn(t, "sub-a", "ana")
+	e.exempt(t, "sub-a")
+	r := e.do(t, a, "POST", "/hosts", map[string]any{"name": "box-b"})
+	if r.status != 201 {
+		t.Fatalf("add: %d %s", r.status, r.raw)
+	}
+	id, _ := r.body["id"].(string)
+	if r := e.do(t, a, "DELETE", "/hosts/"+id, nil); r.status/100 != 2 {
+		t.Fatalf("remove: %d %s", r.status, r.raw)
+	}
+	if r = e.do(t, a, "POST", "/hosts", map[string]any{"name": "box-b"}); r.status != 201 || r.body["id"] != id {
+		t.Fatalf("add again: %d %s, want 201 with id %s", r.status, r.raw, id)
+	}
+	if _, ok := r.body["last_heartbeat_at"]; ok {
+		t.Fatalf("a host that has never answered carries last_heartbeat_at: %s", r.raw)
+	}
+	var first, again int
+	if err := e.h.Pool.QueryRow(e.h.Ctx, `select count(*) filter (where detail->>'reissue' = 'false'), count(*) filter (where detail->>'reissue' = 'true')
+		from audit_log where action = 'host_add' and target = 'box-b'`).Scan(&first, &again); err != nil || first != 1 || again != 1 {
+		t.Fatalf("host_add audit rows: first %d, reuse %d (%v), want 1 and 1", first, again, err)
 	}
 }

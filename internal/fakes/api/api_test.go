@@ -881,3 +881,27 @@ func TestDestroyDelay(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// I-1786: the agent relay's switch answers as the api's does, and the
+// count takes only the deliveries an agent sent.
+func TestRelaySwitch(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	p := mkProject(t, f, tok, "relay-app", "github.com/heracraft/relay-app")
+	path := "/v1/projects/" + p.ID + "/relay"
+	wantErr(t, call(t, f, "GET", path, tok, nil), 409, "conflict") // the NixOS base has none
+	f.SetGuestRuntime(p.ID, "erofs")
+	r := call(t, f, "GET", path, tok, nil)
+	want(t, r, 200)
+	if string(bytes.TrimSpace(r.body)) != `{"messages_24h":0,"on":true}` {
+		t.Fatalf("get: %s", r.body)
+	}
+	f.AddRelayDelivery(p.ID, "codex w2 (a1b2c3d4e)")
+	f.AddRelayDelivery(p.ID, "heracraft")
+	wantErr(t, call(t, f, "PUT", path, tok, map[string]any{}), 400, "invalid")
+	r = call(t, f, "PUT", path, tok, map[string]any{"on": false})
+	want(t, r, 200)
+	if string(bytes.TrimSpace(r.body)) != `{"messages_24h":1,"on":false}` {
+		t.Fatalf("put: %s", r.body)
+	}
+}

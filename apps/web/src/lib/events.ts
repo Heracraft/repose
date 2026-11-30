@@ -133,6 +133,25 @@ const LABELS: Record<string, { label: string; tone: EventTone }> = {
 	notifications_paused: { label: 'paused', tone: 'neutral' }
 };
 
+// A relay delivery's summary is the sending agent as the machine names it
+// (I-1786): "AGENT [NAME ](aHEX)", the id cut to 9 characters.
+const RELAY_SENDER = /^(claude|codex|opencode|gemini|agy|pi) (?:(.+) )?\(a[0-9a-f]{6,16}\)$/;
+
+/**
+ * The words an event row shows for its summary. A delivered message
+ * (agent_prompted) says who it came from: the owner's handle for a
+ * `repose say`, or the agent and its window for one an agent sent through
+ * the relay, without the opaque id, and without the agent's name twice
+ * when the window is named after it.
+ */
+export function eventSummary(kind: string, summary: string): string {
+	if (kind !== 'agent_prompted' || !summary) return summary;
+	const m = RELAY_SENDER.exec(summary);
+	if (!m) return `from ${summary}`;
+	const [, agent, name] = m;
+	return name && name !== agent ? `from ${agent} in ${name}` : `from ${agent}`;
+}
+
 /** The label, tone and group of an event's kind. */
 export function eventKind(kind: string, agent?: string): EventKindInfo {
 	if (kind === 'oom_stopped') {

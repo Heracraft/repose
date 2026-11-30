@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	"github.com/heracraft/repose/internal/guestd/authshare"
 	"github.com/heracraft/repose/internal/guestd/config"
 	"github.com/heracraft/repose/internal/guestd/exec"
 	"github.com/heracraft/repose/internal/guestd/freeze"
@@ -25,6 +27,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd/hooks"
 	"github.com/heracraft/repose/internal/guestd/project"
 	"github.com/heracraft/repose/internal/guestd/questions"
+	"github.com/heracraft/repose/internal/guestd/relay"
 	"github.com/heracraft/repose/internal/guestd/sample"
 	"github.com/heracraft/repose/internal/guestd/secrets"
 	"github.com/heracraft/repose/internal/guestd/ssh"
@@ -141,10 +144,15 @@ type Server struct {
 	project *project.Handler
 	sampler *sample.Handler
 	watcher *sample.Watcher
-	exec    *exec.Handler
-	warn    *warn.Checker
-	hooks   *hooks.Server
-	asks    *questions.Store
+	// authShare keeps the Claude login file bound to the share's file
+	// (DECISIONS I-1780).
+	authShare *authshare.Keeper
+	exec      *exec.Handler
+	warn      *warn.Checker
+	hooks     *hooks.Server
+	asks      *questions.Store
+	// relay is the agent relay (DECISIONS I-1786).
+	relay *relay.Relay
 	// menu is ApplyMenu's, on an erofs guest (DECISIONS I-1460, I-1476).
 	menu *config.Handler
 	// triggers is the machine's half of a trigger (DECISIONS I-1248):
@@ -217,6 +225,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.sampler = sample.NewHandler(paths, s.watcher, log, cfg.Now)
 	s.exec = exec.New(paths, runner, log)
+	s.authShare = &authshare.Keeper{Paths: paths, Log: log, Now: cfg.Now, Every: authshare.Interval}
 	s.menu = config.New(paths, runner, cfg.MenuPortWait, log)
 	s.warn = warn.New(paths, s.Warn, log, cfg.Now)
 
@@ -228,6 +237,9 @@ func New(cfg Config) (*Server, error) {
 	s.hooks = hooks.NewServer(hookPath, devGID, s.onHook, s.sampler.WindowOfPane, log)
 	s.hooks.SetHerdrResolver(s.watcher.ResolveHerdr)
 	s.hooks.SetAgentSink(s.onAgentHook)
+	s.hooks.SetAgentLookup(s.watcher.RegistryAgent)
+	s.hooks.SetWindowProc(s.watcher.WindowAgentProc)
+	s.hooks.SetSessionSink(s.watcher.RecordSession)
 	s.hooks.SetProcRoot(paths.Proc())
 	s.asks = questions.New(paths.QuestionsDir(), s.emitQuestion, log, cfg.Now)
 	s.hooks.EnableAsk(s.asks, s.AgentEvent)
@@ -247,6 +259,15 @@ func New(cfg Config) (*Server, error) {
 	// out of the windows the watcher reports, and the registry is what
 	// says which of them hold a trigger's own run (DECISIONS I-1356).
 	s.watcher.SetRunWindows(s.triggers.RunWindows)
+	// The agent relay delivers through say, so it reads the watcher, and
+	// its switch is project.json's (DECISIONS I-1786).
+	s.relay = relay.New(relay.Config{Source: s.watcher, ProcRoot: paths.Proc(),
+		IDsFile: filepath.Join(paths.RunDir(), "relay-ids.json"), Enabled: s.project.RelayOn, Now: cfg.Now, Log: log,
+		Emit: func(agent, window, agentID, summary string) {
+			s.agentEventOf(agent, window, agentID, sample.KindAgentPrompted, summary)
+		}})
+	s.watcher.SetSayObserver(s.relay)
+	s.hooks.SetRelay(s.relay)
 	return s, nil
 }
 
@@ -300,6 +321,8 @@ func (s *Server) Run(ctx context.Context) error {
 
 	go s.watcher.Run(ctx)
 	go s.asks.Run(ctx)
+	go s.relay.Run(ctx)
+	go s.authShare.Loop(ctx)
 	// The trigger receiver and the runs' supervisor (DECISIONS I-1250,
 	// I-1256). The set comes off the volume and the reconcile runs
 	// first, so a delivery that lands a second after a guestd restart
@@ -498,6 +521,13 @@ func (s *Server) AgentEvent(agent, window, kind, summary string) {
 	s.agentEventOf(agent, window, "", kind, summary)
 }
 
+// AgentEventOf is AgentEvent with the agent's id (the
+// sample.AgentEventIDEmitter interface): a say posted to a windowless
+// Claude Code's inbox (DECISIONS I-1766).
+func (s *Server) AgentEventOf(agent, window, agentID, kind, summary string) {
+	s.agentEventOf(agent, window, agentID, kind, summary)
+}
+
 func (s *Server) agentEventOf(agent, window, agentID, kind, summary string) {
 	s.triggers.OnAgentEvent(window, kind, summary, "", "")
 	s.enqueue(&guestdv1.Notify{N: &guestdv1.Notify_AgentEvent{
@@ -520,11 +550,12 @@ func (s *Server) emitQuestion(q questions.Question) {
 	state := q.State
 	if state == questions.StateOpen {
 		state = ""
+		s.relay.ObserveQuestion(q.ID, q.Window, q.AgentProc, q.Text)
 	}
 	s.enqueue(&guestdv1.Notify{N: &guestdv1.Notify_Question{Question: &guestdv1.Question{
 		QuestionId: q.ID, Agent: q.Agent, TmuxWindow: q.Window, Text: q.Text,
 		Options: q.Options, TimeoutS: q.TimeoutS, State: state, Reason: q.Reason, Secret: q.Secret,
-		LinkUrl: q.LinkURL, LinkLabel: q.LinkLabel,
+		LinkUrl: q.LinkURL, LinkLabel: q.LinkLabel, AgentId: s.watcher.WireID(q.AgentProc),
 	}}})
 }
 
@@ -538,9 +569,13 @@ func (s *Server) Questions() *questions.Store { return s.asks }
 // the tmux window named "claude" is not the Claude in a herdr pane.
 //
 // A prompt (I-690) or a resume never leaves the guest: it only marks the
-// window working.
+// window working. A SessionStart only marks the window's agent at its
+// prompt (I-1764).
 func (s *Server) onHook(agent, window, kind, summary string) {
-	if kind == hooks.KindPrompt || kind == hooks.KindResume {
+	if window != "" {
+		defer s.relay.Observe(window, "", kind, summary)
+	}
+	if kind == hooks.KindPrompt || kind == hooks.KindResume || kind == hooks.KindSessionStart {
 		if window != "" {
 			s.watcher.RecordHook(window, kind, s.now())
 		}
@@ -559,7 +594,9 @@ func (s *Server) onHook(agent, window, kind, summary string) {
 // completion, a needs_input or an error is relayed as before, under the
 // agent's name, now with the agent's id.
 func (s *Server) onAgentHook(h hooks.AgentHook) {
-	s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox}, s.now())
+	s.watcher.RecordAgentHook(sample.AgentHook{Agent: h.Agent, Kind: h.Kind, Proc: h.Proc, SessionID: h.SessionID, Inbox: h.Inbox,
+		InWindow: h.InWindow, AppCLI: h.AppCLI}, s.now())
+	s.relay.Observe("", h.Proc, h.Kind, h.Summary)
 	switch h.Kind {
 	case sample.KindCompleted, sample.KindNeedsInput, sample.KindError:
 		s.agentEventOf(h.Agent, h.Agent, s.watcher.WireID(h.Proc), h.Kind, h.Summary)

@@ -1,6 +1,16 @@
 {
   "version": 1,
   "agents": {
+    "agy": {
+      "user": {
+        "apple-notes": {
+          "args": [
+            "apple-notes"
+          ],
+          "command": "repose-mcp"
+        }
+      }
+    },
     "claude": {
       "user": {
         "apple-notes": {

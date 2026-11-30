@@ -87,7 +87,7 @@ repose attach todo-app
 
 It syncs nothing, so attaching from a second computer whose copy is older is safe. A stopped machine starts first, as with `run`. A machine [frozen](/docs/lifecycle#frozen-machines) while you were away takes a second or two to answer the first connection.
 
-Several terminals can be attached at once, from one computer or several. They share the windows, and each terminal picks its own: switching windows in one leaves the others where they are. A window takes the size of the terminal showing it. When two terminals show the same window, it takes the size of the one you typed in last, and the other shows the rest of its screen as dots. The next attach opens the window chosen last.
+Several terminals can be attached at once, from one computer or several. They share the windows, and each terminal picks its own: switching windows in one leaves the others where they are. A window takes the size of the terminal showing it. When two terminals show the same window, it takes the size of the one you typed in last, and the other shows the rest of its screen as dots. The next attach opens the window chosen last. On an Ubuntu machine still on an older base (`repose ls` says a newer one is ready), every terminal shows the same window until its next start (`repose stop`, then `repose start`): that base's tmux could lose the session on a detach.
 
 ## tmux keys
 
@@ -218,11 +218,11 @@ mosh doesn't work: it needs a UDP connection straight to the machine, and the on
 
 ## When the machine stops
 
-A stop ends every process, agents included. At the next start each agent's window opens again under its name and in its folder, with the agent continuing the conversation it was in: Claude Code and Codex by the conversation's id, opencode, pi and Gemini CLI with their newest one in that folder. `repose ps` and `repose attach -w claude-2` find them as before. A window whose agent had already exited comes back as a shell, under a line saying so. Other windows and processes don't come back; the session starts with its `shell` window beside the agents.
+A stop ends every process, agents included. At the next start each agent's window opens again under its name and in its folder, with the agent continuing the conversation it was in: Claude Code, Codex and Antigravity CLI by the conversation's id, opencode, pi and Gemini CLI with their newest one in that folder. `repose ps` and `repose attach -w claude-2` find them as before. A window whose agent had already exited comes back as a shell, under a line saying so. Other windows and processes don't come back; the session starts with its `shell` window beside the agents.
 
 An agent that can't resume (a conversation that's gone, or one cut mid-line) exits non-zero within 15 seconds, and its window keeps a login shell under `claude could not continue its conversation (exit N).`
 
-On a herdr project herdr puts its workspaces and tabs back and resumes each agent whose integration recorded a conversation: Claude Code, Codex, opencode and pi. Gemini CLI has no herdr integration, and a tab that was running anything else comes back as a shell in its folder.
+On a herdr project herdr puts its workspaces and tabs back and resumes each agent whose integration recorded a conversation: Claude Code, Codex, opencode and pi. Gemini CLI and Antigravity CLI have no herdr integration, and a tab that was running anything else comes back as a shell in its folder.
 
 ### When the machine ends without a stop
 

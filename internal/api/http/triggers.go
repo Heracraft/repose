@@ -243,6 +243,11 @@ func (s *Server) putTrigger(w http.ResponseWriter, r *http.Request) error {
 	if zone == "" && p.TZ != nil {
 		zone = *p.TZ
 	}
+	if body.Agent != nil {
+		if err := agentOnRuntime(*body.Agent, p.GuestRuntime); err != nil {
+			return err
+		}
+	}
 	in := triggers.Input{
 		Name: body.Name, Kind: body.Kind, Route: body.Route, Spec: body.Spec, Zone: zone,
 		PromptPath: body.PromptPath, Prompt: body.Prompt, Workdir: body.Workdir, Agent: body.Agent,

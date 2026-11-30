@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -96,6 +97,12 @@ type Options struct {
 	// NoProjectOpID makes GET /projects/:id leave out op_id, as the api
 	// before I-722 did.
 	NoProjectOpID bool
+	// ViewOrigins, when set, are the only origins answered by name with
+	// Allow-Credentials, every other origin gets `*`, as the real api does
+	// with httpapi.DashboardOrigins(DASHBOARD_URL) (I-1812). Nil keeps
+	// the old answer: any Origin echoed, for a harness that serves the
+	// dashboard from wherever it likes.
+	ViewOrigins []string
 }
 
 // OpWaitMax caps ?wait on the op read, as the api does (I-236).
@@ -192,9 +199,15 @@ type Fake struct {
 	hostInstall    string
 	hostInstallSet bool
 	hostLimit      *int
+	// hostAddressesFull is SetHostAddressesFull: every host address in
+	// the deployment is held (ENG-215).
+	hostAddressesFull bool
 	// defaultRuntime is settings.default_guest_runtime (I-1462); "" is nix.
 	defaultRuntime string
-	gatewayCerts   int // POST /internal/gateway-certs calls, for cache tests
+	// noRuntimeHost is a guest runtime no host runs (SetNoRuntimeHost):
+	// a create of it is refused as the api's placement refuses it.
+	noRuntimeHost string
+	gatewayCerts  int // POST /internal/gateway-certs calls, for cache tests
 	// wakeFails makes POST /internal/wake answer an error, so a gateway
 	// test can see what a failed wake does to a dial (DECISIONS I-818).
 	wakeFails bool
@@ -223,6 +236,8 @@ type Fake struct {
 	sayAgentsSet bool
 	sayState     string
 	sayReplaced  bool
+	sayDialog    string          // SetSayDialog: "trust", "mcp" or ""
+	sayNoInbox   map[string]bool // SetSayNoInbox: windowless agent ids with no inbox
 	// sayReply is the agent's answer SetSayReply makes up for a
 	// preview, and sayReplyAfter how long the agent takes to give it.
 	sayReply      string
@@ -318,6 +333,16 @@ func (f *Fake) AddEventAs(projectID string, ts time.Time, kind, agent, window, s
 	defer f.mu.Unlock()
 	if p, ok := f.projects[projectID]; ok {
 		p.events = append(p.events, &Event{ID: f.nextID(), TS: ts, Kind: kind, Agent: agent, Window: window, Summary: summary})
+	}
+}
+
+// AddAgentEvent records an event from an agent with no terminal, with its
+// agent_id and its agent's name as the window, as guestd relays it (I-1784).
+func (f *Fake) AddAgentEvent(projectID string, ts time.Time, kind, agent, agentID, summary string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p, ok := f.projects[projectID]; ok {
+		p.events = append(p.events, &Event{ID: f.nextID(), TS: ts, Kind: kind, Agent: agent, Window: agent, AgentID: agentID, Summary: summary, Source: "host"})
 	}
 }
 
@@ -492,6 +517,10 @@ var statusOf = map[string]int{
 	"rate_limited":     http.StatusTooManyRequests,
 	"internal":         http.StatusInternalServerError,
 	"billing_disabled": http.StatusServiceUnavailable,
+	// The api's 503 for a thing it has none of now: a view relay, a
+	// wake, a host address (ENG-215). Missing here, the fake answered
+	// 500 where the api answers 503.
+	"unavailable": http.StatusServiceUnavailable,
 	// A Nix file sent to an erofs machine (I-1462).
 	"nix_config_retired": http.StatusConflict,
 	// A config PUT from a client that read an older revision (I-1528).
@@ -597,10 +626,10 @@ func (f *Fake) handle(pattern string, h handler) {
 // (I-1216): the browser view's mint answers with a `Set-Cookie`, which a
 // browser drops from an uncredentialed cross-origin fetch and refuses
 // from a credentialed answer that says `*`. The real api echoes only the
-// origins on its view list; this fixture serves one dashboard and has no
-// list.
+// origins on its view list; with Options.ViewOrigins this fixture does the
+// same, and without it echoes any origin.
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if origin := r.Header.Get("Origin"); origin != "" {
+	if origin := r.Header.Get("Origin"); origin != "" && (f.opts.ViewOrigins == nil || slices.Contains(f.opts.ViewOrigins, origin)) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Access-Control-Allow-Credentials", "true")
 		w.Header().Add("Vary", "Origin")
@@ -793,6 +822,8 @@ func (f *Fake) register() {
 	f.handle(logPattern, f.opLog)
 	f.handle("POST /v1/projects/{id}/resize", f.resizeProject)
 	f.handle("GET /v1/projects/{id}/route", f.projectRoute)
+	f.handle("GET /v1/projects/{id}/relay", f.getRelay)
+	f.handle("PUT /v1/projects/{id}/relay", f.putRelay)
 	f.handle("GET /v1/projects/{id}/samples", f.projectSamples)
 	// Config.
 	f.handle("GET /v1/projects/{id}/config", f.getConfig)

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"regexp"
 	"strings"
 	"time"
 
@@ -29,9 +30,11 @@ import (
 // is done on purpose with agent_done (DECISIONS I-688). base_updated is
 // an event and notifies nobody either: a base that reached the machine
 // asks nothing of the owner (DECISIONS I-1094); base_update_failed, which
-// leaves the machine on its old base, still does.
+// leaves the machine on its old base, still does. A permission prompt
+// (needs_input) is an event, sets the agent's state and is in Messages,
+// and notifies nobody (DECISIONS I-1744).
 var notifyKinds = map[string]bool{
-	"needs_input": true, "error": true,
+	"error":           true,
 	"billing_stopped": true, "base_update_failed": true, "snapshot_failed": true, "host_moved": true,
 	"destroy_failed": true,
 	// A stop that failed; the CLI returned when it began (I-710).
@@ -74,6 +77,13 @@ var notifyKinds = map[string]bool{
 // agent's terminal (DECISIONS I-1144).
 const KindAgentPrompted = "agent_prompted"
 
+// KindAgentNotPrompted is the machine saying a `repose say` that waited
+// for a turn's end was dropped without going in (DECISIONS I-1764): a
+// dialog was on the screen, the window closed, or tmux kept refusing.
+// It ends the waiting message with its summary, the sentence the sender
+// reads, and is not stored as an event.
+const KindAgentNotPrompted = "agent_not_prompted"
+
 // agent_prompted (DECISIONS I-1144) is here too: the machine is the only
 // one that knows when a `repose say` actually went into the terminal,
 // because a message sent mid-turn waits for the end of the turn. It
@@ -81,9 +91,9 @@ const KindAgentPrompted = "agent_prompted"
 var GuestKinds = map[string]bool{"completed": true, "needs_input": true, "error": true, "agent_message": true, "agent_done": true, KindAgentPrompted: true}
 
 // guestAgents are the agent names a guest may attribute an event to:
-// guestd's five and "shell" for repose-notify and repose-ask run from a
+// guestd's six and "shell" for repose-notify and repose-ask run from a
 // shell. The name reaches the notification's title and subject.
-var guestAgents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "pi": true, "shell": true}
+var guestAgents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "agy": true, "pi": true, "shell": true}
 
 // GuestAgent is the agent name to store for a guest-sourced event: the
 // name itself when it is one guestd sends, else "".
@@ -136,10 +146,11 @@ const GuestEventsPerHour = 600
 var noDedupe = map[string]bool{"agent_message": true, "agent_question": true, "agent_done": true}
 
 // dedupes says a kind collapses a repeat within DedupeWindow: the
-// notifying kinds a person did not send on purpose, and a turn end, which
-// notifies nobody but is still one event per burst.
+// notifying kinds a person did not send on purpose, and a turn end and a
+// permission prompt, which notify nobody but are still one event per
+// burst (DECISIONS I-1744).
 func dedupes(kind string) bool {
-	return (notifyKinds[kind] || kind == "completed") && kind != "notifications_paused" && !noDedupe[kind]
+	return (notifyKinds[kind] || kind == "completed" || kind == "needs_input") && kind != "notifications_paused" && !noDedupe[kind]
 }
 
 // QuestionHandler is the question store (internal/api/questions), which
@@ -199,11 +210,13 @@ type Ingest struct {
 	triggerDone func(ctx context.Context, runID uuid.UUID)
 }
 
-// SayHandler is internal/api/say's Delivered: the machine typed a
-// `repose say` into an agent's terminal (DECISIONS I-1144), which is
-// what closes a says row that was stored waiting. nil does nothing.
+// SayHandler is internal/api/say's Delivered and NotDelivered: the
+// machine typed a `repose say` into an agent's terminal (DECISIONS
+// I-1144), or dropped one that waited (I-1764), which is what closes a
+// says row that was stored waiting. nil does nothing.
 type SayHandler interface {
 	Delivered(ctx context.Context, projectID uuid.UUID, window string)
+	NotDelivered(ctx context.Context, projectID uuid.UUID, window, why string)
 }
 
 // SetQuestions installs the question store (before serving).
@@ -229,6 +242,10 @@ func New(pool *db.Pool, m *metrics.M, log *slog.Logger) *Ingest {
 	return &Ingest{pool: pool, m: m, log: log.With("component", "api"), now: time.Now}
 }
 
+// agentIDShape is an agent_id as guestd makes it for an agent with no
+// terminal (sample.WireID, DECISIONS I-1676).
+var agentIDShape = regexp.MustCompile(`^a[0-9a-f]{16}$`)
+
 // Incoming describes an event to insert.
 type Incoming struct {
 	// ID, when set, is the event's id; a repeat insert with it is a
@@ -246,6 +263,10 @@ type Incoming struct {
 	// Insert checks them again and drops a link that fails.
 	LinkURL   string
 	LinkLabel string
+	// AgentID is the agent_id of an agent with no terminal the event came
+	// from (DECISIONS I-1784), whose events carry its name as the window;
+	// Insert keeps it only in guestd's shape.
+	AgentID string
 	// NoNotify writes the row and queues nothing, for an event whose
 	// kind notifies but whose own source says not to: a trigger with
 	// `--no-notify` (DECISIONS I-1256). The kind stays the fact, so
@@ -325,8 +346,12 @@ func (i *Ingest) Insert(ctx context.Context, n Incoming) (id uuid.UUID, inserted
 		if id == uuid.Nil {
 			id = store.NewID()
 		}
-		tag, err := tx.Exec(ctx, `insert into events (id, project_id, ts, ts_second, kind, agent, tmux_window, summary, source, skew_seconds, host_event_id, link_url, link_label) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) on conflict do nothing`,
-			id, n.ProjectID, ts, ts.Unix(), n.Kind, agent, window, n.Summary, n.Source, skew, hostEventID, linkURL, linkLabel)
+		var agentID *string
+		if agentIDShape.MatchString(n.AgentID) {
+			agentID = &n.AgentID
+		}
+		tag, err := tx.Exec(ctx, `insert into events (id, project_id, ts, ts_second, kind, agent, tmux_window, summary, source, skew_seconds, host_event_id, link_url, link_label, agent_id) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) on conflict do nothing`,
+			id, n.ProjectID, ts, ts.Unix(), n.Kind, agent, window, n.Summary, n.Source, skew, hostEventID, linkURL, linkLabel, agentID)
 		if err != nil {
 			return err
 		}
@@ -582,6 +607,12 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 			return true
 		}
 		kind := e.AgentEvent.Kind
+		if kind == KindAgentNotPrompted {
+			if i.says != nil {
+				i.says.NotDelivered(ctx, p.ID, store.CleanText(e.AgentEvent.TmuxWindow, MaxWindow), store.CleanText(e.AgentEvent.Summary, MaxSummary))
+			}
+			return true
+		}
 		if !GuestKinds[kind] {
 			kind = "error"
 		}
@@ -592,7 +623,7 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 			return true
 		}
 		_, _, err = i.Insert(ctx, Incoming{ProjectID: p.ID, TS: ts, Kind: kind, Agent: GuestAgent(store.CleanText(e.AgentEvent.Agent, MaxAgent)), Window: e.AgentEvent.TmuxWindow, Summary: e.AgentEvent.Summary, Source: "host", HostEventID: ev.EventId,
-			LinkURL: e.AgentEvent.GetLinkUrl(), LinkLabel: e.AgentEvent.GetLinkLabel()})
+			LinkURL: e.AgentEvent.GetLinkUrl(), LinkLabel: e.AgentEvent.GetLinkLabel(), AgentID: e.AgentEvent.GetAgentId()})
 		if err != nil {
 			i.log.Error("agent event insert", "event", "agent_event", "err", err.Error())
 			return false

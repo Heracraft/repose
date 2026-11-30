@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	fakeapi "github.com/heracraft/repose/internal/fakes/api"
 	"github.com/heracraft/repose/internal/machost"
@@ -28,8 +29,7 @@ import (
 
 // The Mac's install of design 2 (DECISIONS I-1684), the part a Linux box
 // can hold: the order of the checks, the files and their owners, the
-// launchd jobs, the wait for the join, the removal, and what a Mac that
-// still holds design 1's appliance reads. The fake sudo applies each step
+// launchd jobs, the wait for the join and the removal. The fake sudo applies each step
 // to a directory standing in for the Mac's /, so the reads that follow
 // (the record, the jobs) see what the install wrote. The Mac itself holds
 // the rest (docs/reports/, ENG-268's evidence).
@@ -92,6 +92,12 @@ func newD2Mac(t *testing.T) (*Env, *bytes.Buffer, *d2Mac) {
 		return nil, nil
 	}
 	macSudo = m.doSudo
+	// The lock as a Mac at its defaults has it, and nobody at a
+	// terminal (I-1738); maclock_test.go answers otherwise.
+	oldLock, oldCan := macScreenLockState, macCanAsk
+	t.Cleanup(func() { macScreenLockState, macCanAsk = oldLock, oldCan })
+	macScreenLockState = func(string) macLock { return macLockOn }
+	macCanAsk = func() bool { return false }
 	macWaitJoined = func(context.Context, string) (string, error) {
 		if m.joinErr != nil {
 			return "", m.joinErr
@@ -296,7 +302,7 @@ func TestMacHostAddInstallsDesign2(t *testing.T) {
 		t.Errorf("the binaries are not root's: %v", m.sudo)
 	}
 	said := errOut.String()
-	for _, w := range []string{"mac-mini: installing repose on this Mac.", "fetching repose " + d2TestVersion, "waiting for mac-mini to join your account", "mac-mini joined your account in", "While this Mac's screen is locked, resting machines keep their memory"} {
+	for _, w := range []string{"mac-mini: installing repose on this Mac.", "fetching repose " + d2TestVersion, "waiting for mac-mini to join your account", "mac-mini joined your account in", macLockNotice + "\nNew projects run on mac-mini.\n"} {
 		if !strings.Contains(said, w) {
 			t.Errorf("progress does not say %q:\n%s", w, said)
 		}
@@ -314,11 +320,6 @@ func TestMacHostAddRefusesBeforeTheMint(t *testing.T) {
 		setup func(*Env, *d2Mac)
 		want  string
 	}{
-		{"design 1's appliance is still here", func(e *Env, _ *d2Mac) {
-			d := applianceFor(e.HomeDir).Dir
-			_ = os.MkdirAll(d, 0o755)
-			_ = os.WriteFile(filepath.Join(d, "disk.raw"), []byte("x"), 0o644)
-		}, "`repose host rm --local` removes it"},
 		{"repose is here already", func(_ *Env, m *d2Mac) {
 			_ = os.MkdirAll(m.mapped(machost.Root), 0o755)
 			_ = os.WriteFile(m.mapped(macHostPaths.Record()), []byte(`{"host":"mac-old"}`), 0o644)
@@ -469,18 +470,69 @@ func TestMacHostRmOfAnotherHostKeepsThisMac(t *testing.T) {
 	}
 }
 
-func TestHostRunOnAD1MacSaysWhatToDo(t *testing.T) {
+// hostRunSteps is I-1776's removal of the appliance, step by step; the
+// line `host run` prints must carry every one of them.
+var hostRunSteps = []string{
+	"launchctl bootout gui/$(id -u)/run.repose.appliance",
+	"sudo launchctl bootout system/run.repose.appliance",
+	"pkill -x vfkit",
+	"sudo rm -f /Library/LaunchDaemons/run.repose.appliance.plist",
+	"rm -f ~/Library/LaunchAgents/run.repose.appliance.plist",
+	"rm -rf ~/Library/Application\\ Support/repose ~/Library/Logs/repose",
+}
+
+func runHostRun(t *testing.T, ctx context.Context) (string, error) {
+	t.Helper()
 	var out bytes.Buffer
 	cmd := newHostCmd(func() (*Env, error) { return &Env{}, nil }, &globalFlags{})
 	cmd.SetErr(&out)
 	cmd.SetArgs([]string{"run"})
+	err := cmd.ExecuteContext(ctx)
+	return out.String(), err
+}
+
+func TestHostRunOnAD1MacSaysHowToRemoveIt(t *testing.T) {
+	old := onAppleSilicon
+	t.Cleanup(func() { onAppleSilicon = old })
+	onAppleSilicon = func() bool { return true }
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // launchd's SIGTERM, already sent
-	if err := cmd.ExecuteContext(ctx); err != nil {
+	said, err := runHostRun(t, ctx)
+	if err != nil {
+		t.Fatalf("host run exited with %v; launchd would start it again every ten seconds", err)
+	}
+	for _, step := range hostRunSteps {
+		if !strings.Contains(said, step) {
+			t.Errorf("host run does not say %q:\n%s", step, said)
+		}
+	}
+}
+
+// Off a Mac there is no launchd job to wait for: `host run` says its
+// line and exits at once (rv-cli P3-8: it waited forever on Linux).
+func TestHostRunOffAMacExitsAtOnce(t *testing.T) {
+	old := onAppleSilicon
+	t.Cleanup(func() { onAppleSilicon = old })
+	onAppleSilicon = func() bool { return false }
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	said, _ := runHostRun(t, ctx)
+	if ctx.Err() != nil {
+		t.Fatal("host run off a Mac waited for a signal that never comes")
+	}
+	if !strings.Contains(said, "no longer runs") {
+		t.Errorf("host run said %q", said)
+	}
+}
+
+func TestHostRunHelpNamesNoInternalNoun(t *testing.T) {
+	cmd := newHostCmd(func() (*Env, error) { return &Env{}, nil }, &globalFlags{})
+	run, _, err := cmd.Find([]string{"run"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "`repose host rm --local` removes it") {
-		t.Errorf("host run said %q", out.String())
+	if strings.Contains(run.Short, "design 1") || !strings.Contains(run.Short, "the Mac appliance an earlier repose installed") {
+		t.Errorf("host run's help says %q", run.Short)
 	}
 }
 

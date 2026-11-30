@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	httpapi "github.com/heracraft/repose/internal/api/http"
 	"github.com/heracraft/repose/internal/fakes/api"
 )
 
@@ -32,6 +33,7 @@ func main() {
 	gatewayHost := flag.String("gateway-host", "", "the gateway POST /certs names (default 127.0.0.1, at a port nothing listens on)")
 	listen := flag.String("listen", "", "the address the api listens on (default 127.0.0.1 on a random port)")
 	gatewayPort := flag.Int("gateway-port", 0, "the gateway port POST /certs names (default api.FakeGatewayPort)")
+	dashboardURL := flag.String("dashboard-url", "", "answer CORS with credentials only for this dashboard URL's origins (httpapi.DashboardOrigins), as the real api does with DASHBOARD_URL; empty echoes any origin")
 	flag.Parse()
 	if *defaultRuntime != "nix" && *defaultRuntime != "erofs" {
 		fmt.Fprintln(os.Stderr, "fakeapi: -default-runtime is nix or erofs")
@@ -39,7 +41,7 @@ func main() {
 	}
 
 	f := api.New(api.Options{Listen: *listen, Billing: *billing, CLILatest: *cliLatest, CLIOldest: *cliOldest, ConfigDelay: *configDelay,
-		GatewayHost: *gatewayHost, GatewayPort: *gatewayPort})
+		GatewayHost: *gatewayHost, GatewayPort: *gatewayPort, ViewOrigins: httpapi.DashboardOrigins(*dashboardURL)})
 	f.SetDefaultGuestRuntime(*defaultRuntime)
 	defer f.Close()
 
@@ -88,25 +90,30 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 or f.AddSecretQuestion with "secret" (I-929)
 //	POST /question/close {"question_id","state","reason"} -> f.CloseQuestion: the guest closes it;
 //	                 reason terminal answers it in the terminal, withdrawn withdraws it (I-690)
-//	POST /events     {"project_id","count","kinds","agents","windows","summaries","spacing_minutes","delivered"}: count events
+//	POST /events     {"project_id","count","kinds","agents","windows","agent_ids","summaries","spacing_minutes","delivered"}: count events
 //	                 spacing_minutes apart (default 1) ending now, oldest first. kinds, agents, windows and
 //	                 summaries are cycled when given; by default every event is an agent_message with no
 //	                 agent and the summaries are e000.., oldest first (I-414, I-662). The project's creation
 //	                 moves to before the first of them (f.BackdateCreation), so it stays the oldest event
 //	GET  /say        -> f.Says: the messages the fake has taken, for a test to assert what was sent
 //	POST /runtime    {"default": nix|erofs} -> f.SetDefaultGuestRuntime: the runtime every new machine gets (I-1462)
+//	POST /no-runtime-host {"runtime": nix|erofs|""} -> f.SetNoRuntimeHost: no host runs that runtime, so a
+//	                 create of it is 503 capacity, detail.reason no_runtime_host; "" clears it (I-1464)
 //	POST /pending-base {"project_id","version"} -> f.SetPendingBase: the base the next start boots; "" clears it (I-1464)
 //	POST /desktop    {"on": bool, "copy": "text"} -> f.SetDesktop: the browser view's stream route
 //	                 serves a static grey screen over RFB instead of refusing, so a test can reach
 //	                 the watching state and its clipboard panel; "copy" is handed to the page as the
 //	                 machine's own cut-text. GET /desktop -> f.DesktopPastes, what Send sent (I-1216)
 //	POST /say        {"agents": ["claude","codex-2"], "state": delivered|waiting, "replaced": bool,
-//	                 "reply": "text", "reply_ms": 1500}
-//	                 -> f.SetSayAgents, f.SetSayState and f.SetSayReply: which agents the machines run,
-//	                 what a `repose say` is answered with (I-1144), and the turn-ended event a
-//	                 delivered message gets back after reply_ms (I-1604; empty reply: none)
-//	POST /agents     {"project_id","agents": [{agent, window, state, agent_id?, terminal?}],"ssh_sessions","tmux_clients"}
-//	                 -> f.SetAgents, and f.SetSessions when either count is given
+//	                 "reply": "text", "reply_ms": 1500, "dialog": trust|mcp|question|setup, "no_inbox": ["a3e8..."]}
+//	                 -> f.SetSayAgents, f.SetSayState, f.SetSayReply and f.SetSayDialog: which agents
+//	                 the machines run, what a `repose say` is answered with (I-1144), the turn-ended
+//	                 event a delivered message gets back after reply_ms (I-1604; empty reply: none),
+//	                 and a dialog on the agent's screen that refuses it (I-1764; empty: none)
+//	POST /say/drop   {"project_id","window","why"} -> f.DropWaitingSay: the message waiting for window
+//	                 is dropped at the end of a turn, as the machine's agent_not_prompted ends it (I-1784)
+//	POST /agents     {"project_id","agents": [{agent, window, state, agent_id?, terminal?, started_at?, inbox?}],
+//	                 "ssh_sessions","tmux_clients"} -> f.SetAgents, and f.SetSessions when either count is given
 //
 // Every answer carries permissive CORS headers, so a Playwright test can
 // call the switch from the page itself.
@@ -227,7 +234,8 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 	// {project_id, host_id} places a machine on it;
 	// {state_host, state} moves the host of that name to a state, which
 	// is how a test gets one that is still `registering` (waiting);
-	// {limit} is the plan's host count, -1 to let it be the default.
+	// {limit} is the plan's host count, -1 to let it be the default;
+	// {addresses_full} holds every host address, or frees them.
 	mux.HandleFunc("POST /owned-host", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Name         string `json:"name"`
@@ -264,6 +272,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			// ExpireToken, with state_host: its join token runs out now,
 			// as 24 hours after `repose host add` (ENG-60, I-1700).
 			ExpireToken bool `json:"expire_token"`
+			// AddressesFull: every host address in the deployment is
+			// held, or free again with false (ENG-215, I-1754).
+			AddressesFull *bool `json:"addresses_full"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -271,6 +282,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		}
 		if body.Limit != nil {
 			f.SetHostLimit(*body.Limit)
+		}
+		if body.AddressesFull != nil {
+			f.SetHostAddressesFull(*body.AddressesFull)
 		}
 		if body.SetInstall {
 			f.SetHostInstall(body.InstallLine)
@@ -357,6 +371,22 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 	})
 	// {default}: the guest runtime a new machine gets, nix or erofs, for
 	// every account (settings.default_guest_runtime, I-1462).
+	// {runtime}: no host runs it, so its creates are refused for
+	// no_runtime_host; "" clears it.
+	mux.HandleFunc("POST /no-runtime-host", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Runtime string `json:"runtime"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if body.Runtime != "" && body.Runtime != "nix" && body.Runtime != "erofs" {
+			http.Error(w, "runtime is nix, erofs or empty", http.StatusBadRequest)
+			return
+		}
+		f.SetNoRuntimeHost(body.Runtime)
+	})
 	mux.HandleFunc("POST /runtime", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Default string `json:"default"`
@@ -456,11 +486,14 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 	// first; the lists are cycled (see the routes above).
 	mux.HandleFunc("POST /events", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			ProjectID      string   `json:"project_id"`
-			Count          int      `json:"count"`
-			Kinds          []string `json:"kinds"`
-			Agents         []string `json:"agents"`
-			Windows        []string `json:"windows"`
+			ProjectID string   `json:"project_id"`
+			Count     int      `json:"count"`
+			Kinds     []string `json:"kinds"`
+			Agents    []string `json:"agents"`
+			Windows   []string `json:"windows"`
+			// AgentIDs name agents with no terminal (I-1784); an event
+			// given one has its agent as its window, as guestd sends it.
+			AgentIDs       []string `json:"agent_ids"`
 			Summaries      []string `json:"summaries"`
 			SpacingMinutes int      `json:"spacing_minutes"`
 			// Link and LinkLabel go on the newest of them (I-931), and
@@ -483,6 +516,12 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		now := time.Now()
 		f.BackdateCreation(body.ProjectID, now.Add(time.Duration(-body.Count-1)*spacing).Truncate(time.Second))
 		for i := 0; i < body.Count; i++ {
+			if id := pick(body.AgentIDs, i, ""); id != "" {
+				f.AddAgentEvent(body.ProjectID, now.Add(time.Duration(i-body.Count)*spacing),
+					pick(body.Kinds, i, "agent_message"), pick(body.Agents, i, ""), id,
+					pick(body.Summaries, i, fmt.Sprintf("e%03d", i)))
+				continue
+			}
 			f.AddEventAs(body.ProjectID, now.Add(time.Duration(i-body.Count)*spacing),
 				pick(body.Kinds, i, "agent_message"), pick(body.Agents, i, ""), pick(body.Windows, i, ""),
 				pick(body.Summaries, i, fmt.Sprintf("e%03d", i)))
@@ -575,6 +614,11 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			// agent (I-1604). Empty turns it off.
 			Reply   string `json:"reply"`
 			ReplyMS int    `json:"reply_ms"`
+			// Dialog is the dialog the agent's screen shows (I-1764).
+			Dialog string `json:"dialog"`
+			// NoInbox are windowless agent ids whose hooks gave no
+			// inbox socket (cr-say second pass P3-d).
+			NoInbox []string `json:"no_inbox"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -585,9 +629,24 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		}
 		f.SetSayState(body.State, body.Replaced)
 		f.SetSayReply(body.Reply, time.Duration(body.ReplyMS)*time.Millisecond)
+		f.SetSayDialog(body.Dialog)
+		f.SetSayNoInbox(body.NoInbox...)
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	mux.HandleFunc("POST /say/drop", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ProjectID string `json:"project_id"`
+			Window    string `json:"window"`
+			Why       string `json:"why"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.DropWaitingSay(body.ProjectID, body.Window, body.Why)
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /agents", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ProjectID   string            `json:"project_id"`

@@ -134,6 +134,9 @@ type Project struct {
 	// KeepAwake keeps this machine out of the rest rule (DECISIONS
 	// I-820). The api decides what rests, so it takes effect at once.
 	KeepAwake bool `db:"keep_awake"`
+	// AgentRelay is the agent relay's machine switch (0059, DECISIONS
+	// I-1786), carried to the guest in project.json.
+	AgentRelay bool `db:"agent_relay"`
 	// Checkout is the checkout's name under /home/dev as the CLI last
 	// found it on the machine (0053, DECISIONS I-1610): "" for none,
 	// nil until a CLI has said.
@@ -169,7 +172,7 @@ func (p *Project) HeldBytes() int64 {
 	return p.VolumeBytes
 }
 
-const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, keep_awake, guest_runtime, pending_base_version, checkout, vm_size`
+const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, keep_awake, guest_runtime, pending_base_version, checkout, vm_size, agent_relay`
 
 // Host is a hosts row. Cores is the host's physical cores, which
 // placement counts committed guest vCPUs against (0027, DECISIONS I-735,
@@ -368,9 +371,12 @@ type Event struct {
 	// LinkURL and LinkLabel are an agent's `--link` (DECISIONS I-931).
 	LinkURL   *string `db:"link_url"`
 	LinkLabel *string `db:"link_label"`
+	// AgentID is the agent_id of the agent with no terminal the event
+	// came from (0060, DECISIONS I-1784); nil for a window's agent.
+	AgentID *string `db:"agent_id"`
 }
 
-const eventCols = `id, project_id, ts, ts_second, kind, agent, tmux_window, summary, source, skew_seconds, host_event_id, delivered, created_at, link_url, link_label`
+const eventCols = `id, project_id, ts, ts_second, kind, agent, tmux_window, summary, source, skew_seconds, host_event_id, delivered, created_at, link_url, link_label, agent_id`
 
 // EventLink is an event's link as the routes show it: {url, label}, nil
 // when it has none (DECISIONS I-931).

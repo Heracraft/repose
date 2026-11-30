@@ -12,7 +12,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import StateDot from '$lib/components/StateDot.svelte';
-	import { eventKind, notSent, toneDot as dotFor } from '$lib/events';
+	import { eventKind, eventSummary, notSent, toneDot as dotFor } from '$lib/events';
 	import { clockTime, dateTime } from '$lib/format';
 	import { agentLink } from '$lib/agent-link';
 	import { splitTicks } from './ticks';
@@ -76,7 +76,7 @@
 	     wrote them (pass2-dash N5, I-1658). -->
 	{#snippet words()}{#if event.source === 'api'}{#each splitTicks(event.summary) as part, i (i)}{#if part.code}<code
 						>{part.text}</code
-					>{:else}{part.text}{/if}{/each}{:else}{event.summary}{/if}{/snippet}
+					>{:else}{part.text}{/if}{/each}{:else}{eventSummary(event.kind, event.summary)}{/if}{/snippet}
 	<span class="summary">
 		{#if machineState}
 			<StateDot state={machineState} />

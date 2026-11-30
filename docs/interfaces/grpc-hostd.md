@@ -18,7 +18,7 @@ RegisterResponse { string host_id; bytes client_cert; bytes client_key;
                    string loki_url; string host_ca_pub; }
 HostInfo { string hostname; string sku; uint64 mem_bytes; uint32 vcpus;
            uint32 cores; string nixos_system; string ch_version;
-           uint64 pool_bytes; string arch; }
+           uint64 pool_bytes; string arch; string os; }
 ```
 
 `repose-admin hosts add` mints the join token, and it reaches the host's
@@ -30,7 +30,7 @@ by `repose-admin hosts add --owner <handle>` (DECISIONS I-1366). Nothing
 on this wire changes: the token already names one host row, and that row
 now carries `owner_account_id`, so the host binds to its owner by
 registering at all. `Register` and `Rotate` neither read nor report it,
-`HostInfo` gains no field, and a host cannot say whose it is. What
+and a host cannot say whose it is. What
 changes is on the api's side of the row: placement puts only that
 account's projects there, and the seat count and the host gauges leave
 it out. Not through cloud-init:
@@ -59,6 +59,15 @@ an already-registered host populates `hosts.arch` on its first reconnect
 after upgrading hostd without re-registering. The api accepts only a
 plain identifier (`[a-z0-9_]{1,32}`); a hostd older than I-1448 sends `""`
 and keeps whatever `hosts.arch` holds.
+
+`os` (field 10 of `HostInfo` and field 11 of `Hello`, DECISIONS I-1746)
+is the operating system hostd runs on, Go's `GOOS` (`linux`, `darwin`).
+It decides `hosts.provider` for a host an account owns, at `Register`,
+`Rotate` and every `Hello`: `darwin` is `mac`; `linux` is `metal` unless
+the row already says `mac`.
+A host repose runs keeps the provider the operator recorded. A hostd
+older than I-1746 sends `""`, which keeps the row's provider; that
+shape stays accepted.
 
 `Rotate` and `Session` admit a certificate only when its serial is the
 host's `cert_serial`, or the serial the last rotate replaced until the host
@@ -107,6 +116,15 @@ volumes (inactive after a reboot, its VG missing, or its health `failed` or
 `metadata_read_only`). While it is set both pool byte fields are 0, so an
 api older than the field also places nothing there. Absent from a hostd
 older than I-644, which reads as false.
+
+`Hello.os`, `mem_bytes`, `vcpus` and `cores` (fields 11-14, DECISIONS
+I-1746) are `HostInfo`'s figures as they are at this hostd's start, and
+the api records each non-empty one over what `Register` wrote: `Register`
+runs once per host, so a host given more memory or CPUs since (an
+appliance grown from 12 to 18 GiB, a resized VM) was listed with what it
+had when it joined (ENG-244). 0 and `""` from an older hostd keep the
+recorded values; that shape stays accepted. `Rotate` records `mem_bytes`
+and `os` the same way.
 
 `GuestStatus.ip` (field 3) and `vsock_cid` (field 4) are the address the
 host allocated the guest, held in bbolt across a stop. The api records
@@ -352,9 +370,9 @@ command_id returns the stored result) and one of:
 | `Exec` | guest_id, argv, timeout_s, audit_id (required, I-26; operator use only, audited: hostd logs `{audit_id, guest_id, argv}` at notice) | exit_code, stdout, stderr (each capped 64 KB) |
 | `Drain` | (host) | |
 | `AnswerQuestion` | guest_id, question_id, status (`answered\|cancelled\|expired\|no_channel\|extended`), answer, expires_unix (field 5, I-1242) | none. Relayed to guestd's request of the same name (DECISIONS I-244). `not_found` when the guest is not running or guestd does not know the question, which the api takes as final; any other error is retried by the api with a new command_id. Status `extended` (DECISIONS I-1242) closes nothing: the owner is answering on the dashboard, and `expires_unix` (unix seconds) is the question's new deadline, which only moves it later. hostd wakes a resting guest for it as for an answer. A guestd from before the status answers `invalid_argument`, which hostd passes on and the api logs; the api sends a hold once and never retries it. The answer is tenant text and is never logged |
-| `SayToAgent` | guest_id, say_id, window, text, sender, from_owner | `SayResult {state, window, replaced}` (DECISIONS I-1144). Relayed to guestd's request of the same name, which types the message into the agent's own tmux window. `state` is `delivered` (it is in the terminal now) or `waiting` (the agent is mid-turn and it goes in at the end of the turn); `window` is the window guestd resolved it to; `replaced` is true when a message was still waiting there. `window` empty means the guest's single agent window. hostd wakes a resting guest first, as it does for `AnswerQuestion`. `not_found`: the guest is not running, or no agent is in that window. `invalid_argument`: no text, a text over 4 KB, more than one agent and no window named (the message names them), or an agent under herdr, which this does not reach. The text is tenant content and is never logged |
-| `StartAgent` | guest_id, agent, slug, remote_control | `StartAgentResult {window, existed}` (DECISIONS I-1702). Opens a window named `agent` in the guest's tmux session `slug`, in its checkout (`repose-checkout`), with the agent's folder trust first, as `repose run` does over SSH (`internal/agentwindow`). Waits up to 60 s for the session a guest that has just booted is still making. `remote_control` (only with `agent` `claude`) writes `on` to `~/.repose/remote-control` first. A window of that name already open is left alone and answered `existed: true`, so a resent command opens nothing twice; with `remote_control` it also runs `repose-remote-control`. One of hostd's own Execs, through guestd's `Exec` as `dev`: no guest change, so it reaches running machines, and neither the script nor its output is logged (the log line carries the agent, `existed` and `remote_control`). hostd wakes a resting guest first. Error codes: `invalid_argument` (an agent not one of the five, no slug, `remote_control` with another agent, a guest that is not running), `no_terminal` (a herdr guest, or no tmux session within 60 s), `guest_unresponsive`, `internal`. A hostd before it answers `invalid_argument` (unknown command) |
-| `SetTriggers` | guest_id, triggers (the project's whole set: name, kind, prompt_path, workdir, agent, timeout_s, concurrency, gate, dedupe, enabled) | none (DECISIONS I-1248, I-1250). The set a guest's receiver and runner work from, sent at create, start, restore and on every change, as `UpdateSecrets` sends the whole named set. An empty list removes every trigger. **A state the api owns, not an event**: hostd forwards it and keeps none of it, and the api re-sends it on every start, so a guest that lost it comes back with it. The prompt's text is not in it: a trigger carries a path (I-1248) |
+| `SayToAgent` | guest_id, say_id, window, text, sender, from_owner | `SayResult {state, window, replaced}` (DECISIONS I-1144). Relayed to guestd's request of the same name, which types the message into the agent's own tmux window. `state` is `delivered` (it is in the terminal now) or `waiting` (the agent is mid-turn and it goes in at the end of the turn); `window` is the window guestd resolved it to; `replaced` is true when a message was still waiting there. `window` empty means the guest's single agent window; it may also be the `agent_id` of a Claude Code with no terminal, which guestd posts to through its inbox (DECISIONS I-1766), and hostd passes it through as it is. hostd wakes a resting guest first, as it does for `AnswerQuestion`. `not_found`: the guest is not running, or no agent is in that window. `invalid_argument`: no text, a text over 4 KB, more than one agent and no window named (the message names them), or an agent under herdr, which this does not reach. `at_dialog` (DECISIONS I-1764): the agent's screen shows a dialog the message's Enter would answer, and nothing was typed. These three carry guestd's own sentence, with nothing in front of it (before I-1764 it read `guestd SayToAgent: ...`); a hostd before I-1764 answers `at_dialog` as `internal`. The text is tenant content and is never logged |
+| `StartAgent` | guest_id, agent, slug, remote_control | `StartAgentResult {window, existed}` (DECISIONS I-1702). Opens a window named `agent` in the guest's tmux session `slug`, in its checkout (`repose-checkout`), with the agent's folder trust first, as `repose run` does over SSH (`internal/agentwindow`). Waits up to 60 s for the session a guest that has just booted is still making. `remote_control` (only with `agent` `claude`) writes `on` to `~/.repose/remote-control` first. A window of that name already open is left alone and answered `existed: true`, so a resent command opens nothing twice; with `remote_control` it also runs `repose-remote-control`. One of hostd's own Execs, through guestd's `Exec` as `dev`: no guest change, so it reaches running machines, and neither the script nor its output is logged (the log line carries the agent, `existed` and `remote_control`). hostd wakes a resting guest first. Error codes: `invalid_argument` (an agent not one of the six, no slug, `remote_control` with another agent, a guest that is not running; `agy` on a guest whose base has no `agy`, before any window opens, I-1762), `no_terminal` (a herdr guest, or no tmux session within 60 s), `guest_unresponsive`, `internal`. A hostd before it answers `invalid_argument` (unknown command) |
+| `SetTriggers` | guest_id, triggers (the project's whole set: name, kind, prompt_path, workdir, agent, timeout_s, concurrency, gate, dedupe, enabled), agent_relay (field 3, optional: the agent relay's machine switch, DECISIONS I-1786) | none (DECISIONS I-1248, I-1250). hostd passes `agent_relay` to guestd's `SetTriggers` as it is; the api sends it on every push, so `PUT /projects/:id/relay` reaches a running machine at once. A hostd before I-1786 drops it, and the switch then reaches the machine at its next start in `project_json`. The set a guest's receiver and runner work from, sent at create, start, restore and on every change, as `UpdateSecrets` sends the whole named set. An empty list removes every trigger. **A state the api owns, not an event**: hostd forwards it and keeps none of it, and the api re-sends it on every start, so a guest that lost it comes back with it. The prompt's text is not in it: a trigger carries a path (I-1248) |
 | `RunTrigger` | guest_id, trigger, run_id, source (`clock\|hand`), payload_run (optional: replay the payload of an earlier run), payload_path (optional: the file `fire --payload` wrote, always under the trigger's own folder), dry_run (bool) | `TriggerRunResult {state, window, reason}` (I-1252, I-1256). Relayed to guestd's request of the same name. `state` is `working` (the window is open and the agent has its prompt), `skipped` (admission refused it; `reason` is the bounded enum) or `failed` (the prompt file is gone, no agent is installed). The api sends it with the run's id as the `command_id`, so a re-send after a reconnect returns the stored result and never starts a second agent. `not_found` when the guest does not know the trigger, which is an api that has not re-sent `SetTriggers` since a restart |
 | `WriteTriggerPrompt` | guest_id, trigger, workdir, prompt_path, text (bytes, at most 64 KB) | none (DECISIONS I-1266). Relayed to guestd's request of the same name, which writes the file as `dev` under the trigger's working directory. `repose triggers add -p` writes that file over SSH; the dashboard has none, so the api carries the text and stores none of it. The text is the user's prompt and the trigger's name is the user's word, so neither is a log field: the line carries the size. `not_found` when the guest is not running, which the api answers by leaving the prompt on its hand-off row for the next pass |
 | `PauseGuest` | guest_id, reason (lower_snake, `idle\|operator`) | `PauseResult {paused, why_not, at}` (DECISIONS I-818; only to a host whose Hello names `pause`). Stops the guest's vCPUs and leaves its memory resident: the hypervisor, virtiofsd, the tap and vsock stay up and nothing is written anywhere. Before it pauses, hostd asks the guest to `sync` (and to drop its page cache when the guest has the balloon) and reads the next elapse of a systemd timer inside it, in the system manager and in `dev`'s. `paused=false` with a `why_not` is a **refusal, not a failure**, and is answered `ok`: `not_running`, `already_resting`, `command_in_flight` (the api has a command for this guest in flight or queued), `host_stopping`, `parked` (the guest has a park record; `frozen` until I-1002, and the api only logs this word, so both read the same to it), `timer_due` (a user timer elapses within 15 minutes), `in_use` (a session or tmux client appeared between the api's newest sample and this pause) or `guest_unreachable`. Every refusal is decided before hostd does anything to the guest, so a guest refused at every tick is never asked to sync or drop its cache. `at` is when it paused, unix seconds. Error codes: `not_found`, `invalid_argument`, `internal` (the hypervisor refused `vm.pause`; the guest keeps running) |
@@ -470,7 +488,8 @@ GuestSignals { uint32 ssh_sessions; uint32 tmux_clients; repeated AgentProc agen
                uint32 docker_containers; bool guestd_ok;
                uint64 last_input_unix; }                             // I-1272
 AgentProc { string agent; string tmux_window; string state;      // state: working|idle|needs_input|running|unknown (running: I-694)
-            string agent_id; string terminal; }                   // I-1676
+            string agent_id; string terminal;                     // I-1676
+            uint64 started_unix; bool inbox; }                    // I-1784
 // tmux_window: a tmux window name or a herdr agent key, at most 64 bytes (I-504); empty
 // for an agent outside any terminal repose can see (Claude Desktop's session, I-1676)
 // agent_id (I-1676): opaque, "a" and 16 hex digits, guestd's keyed hash of the agent's
@@ -479,10 +498,14 @@ AgentProc { string agent; string tmux_window; string state;      // state: worki
 // form and keeps them as one line of at most 72 bytes. A guestd older than I-1676
 // sends neither, and the api reads such an agent as agent_id = terminal = "tmux:<window>"
 // for one release (a herdr key from such a guestd reads as a tmux window).
+// started_unix, inbox (I-1784): on an agent with no terminal only, when its process started
+// (Unix seconds, the guest's btime plus the process's start ticks) and whether guestd holds its
+// Claude Code inbox socket (I-1766). hostd keeps both only with an empty tmux_window and holds
+// started_unix to its own clock; a guestd older than I-1784 sends neither.
 // tmux_clients: tmux attach clients only; 0 on a herdr machine, whose clients count in ssh_sessions (I-511)
 // last_input_unix (I-1272): the newest `client_activity` of a tmux client of the project's
-// session, which tmux moves on when a client sends input: when somebody last typed in the
-// machine. It is a time and never what was typed. guestd reports when the watcher started
+// session, which tmux moves on when a client sends input, or the last prompt typed in Claude
+// Desktop on the machine (I-1774; vsock-guestd.md): when somebody last typed in the machine. It is a time and never what was typed. guestd reports when the watcher started
 // while nobody has typed yet, so 0 means only "no answer" -- tmux has never been readable,
 // or this is a guestd from before I-1272 -- and the api's notification hold then reads the
 // two session counts instead (I-689's rule). It only ever moves forward: tmux forgets a
@@ -498,17 +521,22 @@ ProcSample { string comm; uint64 cpu_ns_delta; uint64 rss_bytes; }  // comm only
 // not from the minute's average, which undercounts a guest that bursts in spurts.
 // hostd bounds it at (ceiling - base) x 66 s and the api clamps it again. Absent from
 // a hostd older than I-1126 and from every host without the `burst` feature, which
-// billing reads as no burst. burst_cap_millicores is the cap the controller has the
-// guest at now, in thousandths of a core; 0 on a host that runs no controller.
+// billing reads as no burst. burst_cap_millicores is the most CPU the guest may use now,
+// in thousandths of a core: its class ceiling while it runs uncapped, its base while
+// its account is past the allowance or it is resting (I-1798); 0 on a host that runs
+// no controller.
 HostSample { uint64 mem_free; uint64 pool_free; double load1; uint32 builds_running; }
 ```
 
 **Event** (host-originated, at most once each, api acks by `event_id`):
 `guest_state_changed {guest_id, state, reason}`, `agent_event {guest_id,
-agent, kind (completed|needs_input|error|agent_message|agent_done|agent_prompted;
+agent, kind (completed|needs_input|error|agent_message|agent_done|agent_prompted|agent_not_prompted;
 agent_done from `repose-notify --done`, I-688; agent_prompted is a
 `repose say` that reached the agent's terminal, whose summary is the
-sender's name and never the message, I-1144), summary (capped 1 KB),
+sender's name and never the message, I-1144; agent_not_prompted is a
+`repose say` that waited for a turn's end and was dropped without going
+in, whose summary is the sentence the sender reads and never the
+message, I-1764; a hostd before I-1764 drops it), summary (capped 1 KB),
 tmux_window (the window guestd resolved for the hook, empty when unknown;
 I-121; a tmux window name or a herdr agent key since I-504), link_url and
 link_label (fields 6 and 7, I-931: a `repose-notify --link`, which hostd
@@ -531,7 +559,10 @@ plain cancel; `secret` (field 10, I-929) is the named secret a `repose-ask
 --secret` asks for, `[A-Z][A-Z0-9_]{0,63}`, with no options beside it;
 hostd drops a question whose name breaks that rule or that has both;
 `link_url` and `link_label` (fields 11 and 12, I-931) are the ask's
-`--link`, checked as on `agent_event`),
+`--link`, checked as on `agent_event`; `agent_id` (field 13, I-1768) is
+the asking agent's AgentProc.agent_id, kept by hostd only in the forms
+`agent_event`'s is and empty from an ask under no agent process and from
+an older guestd; the api does not store it yet),
 `guest_resting {guest_id, resting, at, reason}` (DECISIONS I-818: the guest
 was paused or woken, so the api shows the marker within seconds rather than
 at the next minute's sample. It is **not** a `guest_state_changed`: the

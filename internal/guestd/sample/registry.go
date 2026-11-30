@@ -75,6 +75,13 @@ type AgentHook struct {
 	// environment (CLAUDE_CODE_MESSAGING_SOCKET), or "". Kept for `say`
 	// (proposal item 7); never sent off the guest.
 	Inbox string
+	// InWindow is the hook socket's: a claude under a window's own
+	// claude, a Remote Control session (DECISIONS I-1772). Its record is
+	// kept although its process sits in the window's pane.
+	// AppCLI is the hook socket's (hooks.AgentHook): a prompt counts as
+	// having typed (I-1272) only from an app's own CLI (DECISIONS I-1774).
+	AppCLI   bool
+	InWindow bool
 }
 
 type agentRecord struct {
@@ -84,6 +91,8 @@ type agentRecord struct {
 	Inbox     string    `json:"inbox,omitempty"`
 	Kind      string    `json:"kind"`
 	At        time.Time `json:"at"`
+	// InWindow: a session under a window's own agent (I-1772).
+	InWindow bool `json:"in_window,omitempty"`
 
 	pid        int
 	start      string
@@ -92,6 +101,12 @@ type agentRecord struct {
 	announced  string
 	lastCPU    uint64
 	lastActive time.Time
+	// Said is how many inbox deliveries (I-1766) have not yet been
+	// matched to a prompt hook, SaidAt when the last one was armed. Kept
+	// in agents.json, so a guestd restart between a delivery and its
+	// prompt keeps the mark (cr-presence F3).
+	Said   int       `json:"said,omitempty"`
+	SaidAt time.Time `json:"said_at,omitempty"`
 }
 
 // AgentIDEmitter is an Emitter that also carries an agent's id with its
@@ -185,9 +200,9 @@ func (w *Watcher) saveAgents() {
 	}
 }
 
-// agentNames are the five agents a hook may name (the hook socket checks
+// agentNames are the six agents a hook may name (the hook socket checks
 // it first; this is the registry's own guard for the file it reads).
-var agentNames = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "pi": true}
+var agentNames = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "agy": true, "pi": true}
 
 // recordState is the state a registry record's last hook leaves.
 func recordState(kind string) string {
@@ -206,8 +221,19 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 	if !ok || !agentNames[h.Agent] {
 		return
 	}
+	// A prompt typed in Claude Desktop is the owner at the machine, as
+	// typing in tmux is (DECISIONS I-1774), unless repose delivered it:
+	// one call, so every delivery path (say, the relay) feeds the same
+	// mark. It takes the lock itself, so it runs before it is held here.
+	typed := h.Kind == KindPrompt && h.AppCLI && !w.TakeDelivered(h.Proc, at)
 	var gone *agentRecord
 	w.mu.Lock()
+	if typed && at.Unix() > w.lastInput {
+		w.lastInput = at.Unix()
+	}
+	if typed && at.Unix() > w.appInput {
+		w.appInput = at.Unix()
+	}
 	r := w.agents[h.Proc]
 	switch {
 	case h.Kind == KindSessionEnd:
@@ -227,7 +253,7 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 			w.log.Warn("too many agents with no terminal; this one is not listed", "event", "agent_state", "agent", h.Agent)
 			return
 		}
-		r = &agentRecord{ID: h.Proc, Agent: h.Agent, pid: pid, start: start, stateSince: at, lastActive: at}
+		r = &agentRecord{ID: h.Proc, Agent: h.Agent, InWindow: h.InWindow, pid: pid, start: start, stateSince: at, lastActive: at}
 		w.agents[h.Proc] = r
 	}
 	if sessionShape.MatchString(h.SessionID) {
@@ -235,6 +261,12 @@ func (w *Watcher) RecordAgentHook(h AgentHook, at time.Time) {
 	}
 	if validInbox(h.Inbox) {
 		r.Inbox = h.Inbox
+	}
+	if h.Kind == KindCompleted && r.Said > 0 && at.Sub(r.SaidAt) > DeliveredSettle {
+		// A turn ended and the delivery's own prompt never came (a
+		// message the user's crossSessionInbound held or refused): the
+		// mark must not eat their next real prompt (cr-relay P3-9).
+		r.Said = 0
 	}
 	r.Kind, r.At = h.Kind, at
 	if st := recordState(h.Kind); st != r.state {
@@ -266,7 +298,8 @@ func (w *Watcher) announce(agent, id, state string) {
 // refreshAgents is the registry's part of a refresh: a record whose
 // process is gone, or whose pid now runs another process, is removed; a
 // record whose process sits in an agent window's pane is dropped, since
-// the window lists it; a working record whose process tree has been
+// the window lists it, unless it is a session under the window's agent
+// (I-1772); a working record whose process tree has been
 // still for WindowlessQuietAfter goes idle. It reads stat files only.
 func (w *Watcher) refreshAgents() {
 	w.mu.Lock()
@@ -275,6 +308,16 @@ func (w *Watcher) refreshAgents() {
 		return
 	}
 	panes := w.agentPanes
+	// The windows' own agent processes: a record that is one of them is
+	// listed by its window. A record whose process only sits under one
+	// is too (a hook whose pane lookup failed), except a session Remote
+	// Control's server spawned, which is its own (ENG-259).
+	windowAgents := map[string]bool{}
+	for _, ws := range w.windows {
+		if ws.agentID != "" {
+			windowAgents[ws.agentID] = true
+		}
+	}
 	w.mu.Unlock()
 
 	children, _ := w.procs.childIndex()
@@ -293,7 +336,7 @@ func (w *Watcher) refreshAgents() {
 			}
 			continue
 		}
-		if w.inAgentPane(r.pid, panes) {
+		if windowAgents[id] || (!r.InWindow && w.inAgentPane(r.pid, panes)) {
 			// The window lists it, under its window name.
 			delete(w.agents, id)
 			changed = true
@@ -410,12 +453,46 @@ func (w *Watcher) windowProc(name string, ws *windowState) *hostdv1.AgentProc {
 }
 
 // registryProcs is the registry's part of Signals; called with mu held.
+// Each record carries when its process started and whether guestd holds
+// its inbox socket (DECISIONS I-1784): two Claude Desktop sessions are
+// otherwise the same "claude" to the person picking one.
 func (w *Watcher) registryProcs() []*hostdv1.AgentProc {
 	out := make([]*hostdv1.AgentProc, 0, len(w.agents))
+	boot := w.bootTime()
 	for id, r := range w.agents {
-		out = append(out, &hostdv1.AgentProc{Agent: r.Agent, State: r.state, AgentId: w.WireID(id)})
+		out = append(out, &hostdv1.AgentProc{Agent: r.Agent, State: r.state, AgentId: w.WireID(id),
+			StartedUnix: startedUnix(boot, r.start), Inbox: r.Inbox != ""})
 	}
 	return out
+}
+
+// bootTime is the guest's boot time in Unix seconds, the btime line of
+// /proc/stat, or 0 when it cannot be read. Read each time, not kept: the
+// kernel adjusts it when the clock is set, as it is after a restore.
+func (w *Watcher) bootTime() uint64 {
+	b, err := os.ReadFile(filepath.Join(w.paths.Proc(), "stat"))
+	if err != nil {
+		return 0
+	}
+	for line := range bytes.SplitSeq(b, []byte("\n")) {
+		if v, ok := bytes.CutPrefix(line, []byte("btime ")); ok {
+			n, err := strconv.ParseUint(string(bytes.TrimSpace(v)), 10, 64)
+			if err == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// startedUnix is when a process started, from the boot time and its
+// start time in clock ticks since boot; 0 when either is unknown.
+func startedUnix(boot uint64, start string) uint64 {
+	ticks, err := strconv.ParseUint(start, 10, 64)
+	if boot == 0 || err != nil {
+		return 0
+	}
+	return boot + ticks/clockTicks
 }
 
 // AgentSession is the conversation id the registry holds for an agent
@@ -425,6 +502,18 @@ func (w *Watcher) AgentSession(id string) string {
 	defer w.mu.Unlock()
 	if r := w.agents[id]; r != nil {
 		return r.SessionID
+	}
+	return ""
+}
+
+// RegistryAgent is the agent of the registry record for a process
+// ("pid:starttime"), or "": how a repose-ask from Desktop's shell finds
+// the agent it runs under (ENG-258).
+func (w *Watcher) RegistryAgent(proc string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if r := w.agents[proc]; r != nil {
+		return r.Agent
 	}
 	return ""
 }

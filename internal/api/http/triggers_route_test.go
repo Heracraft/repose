@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	httpapi "github.com/heracraft/repose/internal/api/http"
 	"strings"
 	"testing"
 
@@ -96,6 +97,33 @@ func TestTriggerRunListings(t *testing.T) {
 // it is refused for the same reasons `repose triggers add -p` refuses
 // it: a machine that is not running has nothing to write to, and a
 // prompt over the cap is one the runner would not read.
+// TestTriggerAgyNeedsTheUbuntuBase: a trigger that starts agy is refused
+// on a NixOS machine, in the sentence StartAgent uses (DECISIONS I-1762).
+func TestTriggerAgyNeedsTheUbuntuBase(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-agy", "agy")
+	var uid uuid.UUID
+	if err := e.h.Pool.QueryRow(e.h.Ctx, "select id from users where logto_sub = $1", "sub-agy").Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	u, err := store.GetUser(e.h.Ctx, e.h.Pool, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.h.CreateRunning(u, "agy-nix")
+	body := map[string]any{"name": "nightly", "kind": "schedule", "spec": "daily 03:00", "prompt_path": "p.md", "agent": "agy"}
+	r := e.do(t, tok, "POST", "/projects/"+p.ID.String()+"/triggers", body)
+	if r.status != 400 || detailOf(t, r)["reason"] != "agent_not_on_base" || errMessage(r) != httpapi.MsgNoAgyOnNix {
+		t.Fatalf("agy on NixOS: %d %s", r.status, r.raw)
+	}
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update projects set guest_runtime = 'erofs' where id = $1", p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.do(t, tok, "POST", "/projects/"+p.ID.String()+"/triggers", body); r.status != 201 {
+		t.Fatalf("agy on the Ubuntu base: %d %s", r.status, r.raw)
+	}
+}
+
 func TestAPromptOnPostTriggers(t *testing.T) {
 	e := newEnv(t)
 	tok := e.signIn(t, "sub-prompt", "prompter")

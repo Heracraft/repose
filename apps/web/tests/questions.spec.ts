@@ -376,6 +376,22 @@ test('a short question with options answers on its own line at 1440', async ({ p
 
 /** Narrows the account's pending list to these questions; the suite shares one account. */
 async function onlyPending(page: Page, ids: string[]) {
+	// Agents at a terminal prompt count with the questions (I-1744); other
+	// files' machines may have some, so the list shows none here.
+	await page.route(/\/v1\/projects(\?[^/]*)?$/, async (route) => {
+		if (page.isClosed() || route.request().method() !== 'GET') return route.fallback();
+		try {
+			const res = await route.fetch();
+			const body = await res.json();
+			const list = Array.isArray(body) ? body : body.projects;
+			for (const pr of list ?? [])
+				for (const a of pr.signals?.agents ?? []) if (a.state === 'needs_input') a.state = 'idle';
+			await route.fulfill({ response: res, json: body });
+		} catch (err) {
+			if (page.isClosed()) return;
+			throw err;
+		}
+	});
 	await page.route(/\/questions\?state=pending$/, async (route) => {
 		// The handler outlives the assertions. A pending-list request still
 		// in flight as the test ends arrives here after the page has closed,
@@ -663,4 +679,104 @@ test('long questions on /questions wrap and expand on mobile and desktop without
 			await page.emulateMedia({ colorScheme: null });
 		}
 	}
+});
+
+// I-1744: a permission prompt notifies nobody, so /questions lists the
+// agents waiting at a prompt in their terminal under "Waiting on you",
+// as `repose questions` does, each with a way to the project's Messages;
+// the rail's count and the page title count them too.
+test('agents at a terminal prompt wait on you on /questions, in the count and the title', async ({
+	page
+}) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'prompt-app',
+		remote_url: 'github.com/heracraft/prompt-app'
+	});
+	// The suite shares one account: other files may leave questions or
+	// prompts, so the count is read before and compared after.
+	await page.goto('/questions');
+	await expect(page.getByTestId('questions')).toBeVisible();
+	const before = Number(/^\((\d+)\)/.exec(await page.title())?.[1] ?? 0);
+	await setAgents(p.id, [
+		{ agent: 'claude', window: 'claude-2', state: 'needs_input' },
+		{ agent: 'codex', window: 'codex', state: 'working' }
+	]);
+	await page.reload();
+	const card = page.getByTestId('questions');
+	await expect(card.getByRole('heading', { name: 'Waiting on you' })).toBeVisible();
+	await expect(card.getByTestId('questions-empty')).toHaveCount(0);
+	const section = card.getByTestId('at-prompt');
+	await expect(section).toContainText('At a prompt in their terminal');
+	const row = section.getByRole('listitem').filter({ hasText: 'on prompt-app' });
+	await expect(row).toHaveCount(1);
+	await expect(row).toContainText('claude-2 on prompt-app');
+	await expect(row.getByRole('link', { name: 'Answer in Messages' })).toHaveAttribute(
+		'href',
+		`/projects/${p.id}?to=claude-2#messages`
+	);
+	await expect(
+		page.getByRole('link', { name: `Questions, ${before + 1} waiting` }).first()
+	).toBeVisible();
+	await expect(page).toHaveTitle(new RegExp(`^\\(${before + 1}\\) Questions`));
+	await setAgents(p.id, [{ agent: 'claude', window: 'claude-2', state: 'idle' }]);
+	await page.reload();
+	await expect(page.getByTestId('questions')).toBeVisible();
+	await expect(row).toHaveCount(0);
+	await expect(page).toHaveTitle(
+		before > 0 ? new RegExp(`^\\(${before}\\) Questions`) : /^Questions/
+	);
+});
+
+// Review F4 (ENG-259, I-1766, I-1784): an agent at a prompt outside any
+// terminal is answered in Messages only when a message can reach it (a
+// Claude Code with an inbox), and the link opens the box on that agent;
+// one a message cannot reach says where to answer instead.
+test('an agent outside any terminal at a prompt is answered where a message reaches it', async ({
+	page
+}) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'prompt-desk',
+		remote_url: 'github.com/heracraft/prompt-desk'
+	});
+	await setAgents(p.id, [
+		// A window's agent first, so the box would pick it unless told; a
+		// window named claude at a prompt too, which once shared the
+		// windowless claude's row key and failed the page.
+		{ agent: 'codex', window: 'codex', state: 'idle' },
+		{ agent: 'claude', window: 'claude', state: 'needs_input' },
+		{
+			agent: 'claude',
+			window: '',
+			agent_id: 'a5d1e2f3a4b5c6d7e',
+			inbox: true,
+			state: 'needs_input',
+			started_at: '2026-11-30T08:00:00Z'
+		},
+		{
+			agent: 'gemini',
+			window: '',
+			agent_id: 'a6e2f3a4b5c6d7e8f',
+			state: 'needs_input',
+			started_at: '2026-11-30T08:01:00Z'
+		}
+	]);
+	await page.goto('/questions');
+	const section = page.getByTestId('questions').getByTestId('at-prompt');
+	const desk = section
+		.getByRole('listitem')
+		.filter({ hasText: 'claude (no terminal) on prompt-desk' });
+	await expect(desk.getByRole('link', { name: 'Answer in Messages' })).toHaveAttribute(
+		'href',
+		`/projects/${p.id}?to=a5d1e2f3a4b5c6d7e#messages`
+	);
+	const gem = section
+		.getByRole('listitem')
+		.filter({ hasText: 'gemini (no terminal) on prompt-desk' });
+	await expect(gem.getByRole('link')).toHaveCount(0);
+	await expect(gem).toContainText('Answer it where it runs.');
+
+	await desk.getByRole('link', { name: 'Answer in Messages' }).click();
+	await expect(page).toHaveURL(new RegExp(`/projects/${p.id}\\?to=a5d1e2f3a4b5c6d7e#messages$`));
+	await expect(page.locator('#convo-to')).toHaveValue('a5d1e2f3a4b5c6d7e');
+	await setAgents(p.id, []);
 });

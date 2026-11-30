@@ -114,6 +114,24 @@ func TestSayToAgentRefusalKeepsItsCode(t *testing.T) {
 	}
 }
 
+// TestSayToAgentRefusalIsTheGuestsSentence (DECISIONS I-1764): the
+// sentence a refusal carries is shown to the sender as it is, so hostd
+// passes guestd's words through without a prefix of its own, and
+// at_dialog (the agent's terminal shows a dialog, ENG-232) keeps its
+// code too.
+func TestSayToAgentRefusalIsTheGuestsSentence(t *testing.T) {
+	for _, code := range []string{"not_found", "invalid_argument", "at_dialog"} {
+		h := newHarness(t, nil)
+		msg := "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it in its terminal, then send the message again"
+		h.gopts.Fail = map[string]*guestdv1.Error{"SayToAgent": {Code: code, Message: msg}}
+		h.create(gid1)
+		res := h.mustFail(cmd(&hostdv1.SayToAgent{GuestId: gid1, SayId: "s", Text: "hi"}), code)
+		if got := res.GetError().GetMessage(); got != msg {
+			t.Fatalf("%s: message %q, want guestd's %q", code, got, msg)
+		}
+	}
+}
+
 // TestAnswerQuestionExtendedRelaysTheDeadline (DECISIONS I-1242): a hold
 // reaches guestd as the same request with status extended and its
 // expires_unix, and a guestd from before it, which answers
@@ -137,4 +155,67 @@ func TestAnswerQuestionExtendedRelaysTheDeadline(t *testing.T) {
 	h2.gopts.Fail = map[string]*guestdv1.Error{"AnswerQuestion": {Code: "invalid_argument", Message: "unknown status \"extended\""}}
 	h2.create(gid1)
 	h2.mustFail(cmd(a), CodeInvalidArgument)
+}
+
+// TestQuestionKeepsItsAgentID (I-1768): a question's agent_id is passed
+// on in the opaque form or as a terminal, and a process number is dropped.
+func TestQuestionKeepsItsAgentID(t *testing.T) {
+	h := newHarness(t, nil)
+	h.create(gid1)
+	ids := map[string]string{
+		"0199aaaa-0000-7000-8000-0000000000a1": "a0123456789abcdef",
+		"0199aaaa-0000-7000-8000-0000000000a2": "501:4100",
+		"0199aaaa-0000-7000-8000-0000000000a3": "",
+	}
+	for qid, aid := range ids {
+		q := &guestdv1.Question{QuestionId: qid, Agent: "claude", Text: "q?", AgentId: aid}
+		if err := h.guestd(gid1).Notify(&guestdv1.Notify{N: &guestdv1.Notify_Question{Question: q}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := map[string]string{
+		"0199aaaa-0000-7000-8000-0000000000a1": "a0123456789abcdef",
+		"0199aaaa-0000-7000-8000-0000000000a2": "",
+		"0199aaaa-0000-7000-8000-0000000000a3": "",
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		got := map[string]string{}
+		h.rec.mu.Lock()
+		for _, e := range h.rec.events {
+			if a := e.GetAgentQuestion(); a != nil {
+				got[a.QuestionId] = a.AgentId
+			}
+		}
+		h.rec.mu.Unlock()
+		if len(got) == len(want) {
+			for k, v := range want {
+				if got[k] != v {
+					t.Fatalf("question %s agent_id = %q, want %q", k, got[k], v)
+				}
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the questions were not forwarded")
+}
+
+// I-1786: the agent relay's switch rides with the trigger set to guestd,
+// and a set without it carries none.
+func TestSetTriggersCarriesTheRelaySwitch(t *testing.T) {
+	h := newHarness(t, nil)
+	h.create(gid1)
+	off := false
+	h.mustOK(cmd(&hostdv1.SetTriggers{GuestId: gid1, AgentRelay: &off}))
+	h.mustOK(cmd(&hostdv1.SetTriggers{GuestId: gid1}))
+	var got []*guestdv1.SetTriggers
+	for _, c := range h.guestd(gid1).Calls() {
+		if r := c.Req.GetSetTriggers(); r != nil {
+			got = append(got, r)
+		}
+	}
+	if len(got) != 2 || got[0].AgentRelay == nil || *got[0].AgentRelay || got[1].AgentRelay != nil {
+		t.Fatalf("guestd got %+v", got)
+	}
 }

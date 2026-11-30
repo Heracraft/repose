@@ -36,7 +36,10 @@ users        (id pk, logto_sub text unique, handle text unique, email text,
               -- record is sum(credit_ledger.cents) (09 §5.3)
 
 hosts        (id pk, name text, hostname text, sku text, provider text, region text,
+                                    -- provider: an owned host's from hostd's os at Register/Rotate/Hello;
+                                    -- an owned row is never 'azure' (0057, I-1746)
               mem_bytes bigint, vcpus int, pool_bytes bigint, guest_cidr cidr,  -- pool_bytes: registered, then the newest heartbeat's (I-586)
+                                    -- mem_bytes, vcpus, cores: registered, then every Hello's when above 0 (I-1746)
               cores int not null default 0,  -- physical cores, what placement counts committed guest vCPUs
                                              -- against; vcpus is SMT threads. 0 is unknown (0027, I-735)
               wg_pubkey text, wg_ip inet, state text,  -- registering|ready|draining|unreachable|retired|lost
@@ -115,6 +118,7 @@ projects     (id pk, user_id fk, name text, slug text, remote_url text,
                 -- and cleared by any state but running (store.SetProjectState)
               keep_awake bool not null default false,  -- kept out of the rest rule (0030, I-820);
                 -- effective at once, since the api decides what rests
+              agent_relay bool not null default true,  -- the agent relay's machine switch, in project_json (0059, I-1786)
               disk_held_bytes bigint null, disk_held_at timestamptz null,
                 -- what the volume holds, which the plan's disk counts (0019, I-585):
                 -- the newest sample's thin volume allocated blocks, or, with
@@ -239,6 +243,8 @@ events       (id pk, project_id fk null, user_id fk null,  -- one of them is set
               tmux_window text null, summary text, source text,  -- host|http|api
               skew_seconds int null, host_event_id text unique,
               link_url text null, link_label text null,  -- an agent's --link (0033, I-931); tenant content
+              agent_id text null,  -- the opaque id of an agent with no terminal the event came from
+                                   -- (0060, I-1784); null for a window's agent and older rows
               delivered jsonb)  -- {email: ts|"held"|"dropped: resolved"|"error: <why>"|"failed: <why>", ntfy: ..., gchat: ...}; <why> is a few words, never a URL (I-689, I-691, I-692)
               -- unique (project_id, agent, kind, ts_second) for kinds completed|needs_input|error
 
@@ -367,8 +373,10 @@ questions    (id pk,               -- chosen by guestd (UUIDv7); a re-announceme
               deliver_command_id uuid null, deliver_attempts int, deliver_next_at null,
               secret_name text null,   -- the named secret the question asks for (0032, I-929);
                                        -- its value goes to `secrets`, never to `answer`
-              secret_op_id uuid null)  -- the UpdateSecrets op the answer queued; the close is
+              secret_op_id uuid null,  -- the UpdateSecrets op the answer queued; the close is
                                        -- delivered once that op is done or error
+              hold_pending bool not null default false)  -- a dashboard hold the worker has yet to
+                                       -- send the guest (0058, I-1770)
               -- repose-ask (0006, I-244/I-245); text and answer are tenant content stored
               -- like events.summary: plain, shown to the owner, never logged
 
@@ -441,12 +449,16 @@ says         (id pk, project_id fk, user_id fk,   -- `repose say` (0039, I-1144)
                                    -- and waits on it, the grpc one claims it (sending),
                                    -- delivers it and writes the machine's answer back.
                                    -- A waiting row becomes delivered on the machine's
-                                   -- agent_prompted event
+                                   -- agent_prompted event, and failed (error not_prompted,
+                                   -- refusal the machine's sentence) on its
+                                   -- agent_not_prompted event (I-1764)
               replaced bool,       -- a message was still waiting in that window (0040)
               error text null,     -- a few words on failed, never the machine's message
               refusal text null,   -- the machine's own sentence naming the agent windows,
                                    -- on not_found and invalid_argument only (0040)
               command_id uuid,     -- the SayToAgent command (idempotency)
+              agent_id text null,  -- the agent_id a message to an agent with no terminal was sent to
+                                   -- (0060, I-1784); null for a window and older rows
               created_at, updated_at)
 
 triggers     (id pk, project_id fk, name text,     -- `repose triggers` (0043, I-1248)
@@ -524,7 +536,7 @@ desc)`, `certificates(user_id) where revoked_at is null`, `usage_hours(hour)`,
 `usage_hours(project_id, period_start)`, `abuse_events(project_id, ts desc)`,
 `questions(project_id, created_at desc)`, `questions(expires_at) where state
 = 'pending'`, `questions(deliver_next_at) where state <> 'pending' and
-delivered_at is null`, `questions(deliver_command_id)`, `says(project_id, created_at desc)`,
+delivered_at is null`, `questions(deliver_command_id)`, `questions(id) where hold_pending` (0058), `says(project_id, created_at desc)`,
 `says(project_id, tmux_window) where state = 'waiting'` (0039),
 `says(created_at) where state in ('pending', 'sending')` (0040),
 `triggers(next_at) where enabled and next_at is not null`,

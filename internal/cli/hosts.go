@@ -83,8 +83,12 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 	// host minted and then refused is a record the retry collides with
 	// and a token nobody kept (I-1422).
 	if onAppleSilicon() {
-		if err := macHostCanInstall(e); err != nil {
+		if err := macHostCanInstall(); err != nil {
 			return err
+		}
+		if thisIsLaptop() {
+			// A host is a computer left on (I-1750).
+			_, _ = fmt.Fprintln(e.ErrOut, "Closing this MacBook's lid puts its machines to sleep.")
 		}
 	}
 	req := CreateHostRequest{Name: name}
@@ -92,6 +96,20 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 		req.Provider = "mac" // the host is this Mac (I-1700)
 	}
 	h, err := e.Client.CreateHost(ctx, req)
+	if needsHostPlan(err) && planWaitable(e) {
+		// No plan yet, at a terminal: the billing page opens and the
+		// host is added once a plan is chosen, as `repose run`'s second
+		// choice does (I-1750), instead of a refusal after the login
+		// that made the account.
+		_, _ = fmt.Fprintln(e.ErrOut, hostPlanSentence(err, false))
+		ok, werr := waitForPlan(ctx, e, nil)
+		if werr != nil {
+			return werr
+		}
+		if ok {
+			h, err = e.Client.CreateHost(ctx, req)
+		}
+	}
 	if err != nil {
 		return hostErr(err, name)
 	}
@@ -114,6 +132,7 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 			}
 			_, _ = fmt.Fprintln(e.Out, hostInstallX86FromFile(path))
 			_, _ = fmt.Fprintln(e.ErrOut, hostJoinFileLine(h, path))
+			_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(ctx, e, h.Name, ""))
 			return nil
 		}
 	}
@@ -132,8 +151,38 @@ func HostAddCmd(ctx context.Context, e *Env, name string) error {
 		return exitf(ExitGeneric, "%s was added, but this repose api sent nothing to install it with.", h.Name)
 	}
 	_, _ = fmt.Fprintln(e.ErrOut, hostAddedLine(h, installed))
+	_, _ = fmt.Fprintln(e.ErrOut, newProjectsLine(ctx, e, h.Name, ""))
 	return nil
 }
+
+// newProjectsLine is the last line of `repose host add` (DECISIONS
+// I-1740): from now on a project made without --host goes to this host,
+// and the user is told so once instead of asked. orElse names the host
+// when the name is not known here (the --join path on a Mac). With
+// another live host on the account a new project goes to the one with
+// the most room (I-1584), so the line says that instead (I-1742).
+func newProjectsLine(ctx context.Context, e *Env, name, orElse string) string {
+	if name == "" {
+		name = orElse
+	}
+	if e.Client != nil {
+		if hosts, err := e.Client.ListHosts(ctx); err == nil {
+			live := 0
+			for _, h := range hosts {
+				if h.State != "retired" && h.State != "lost" {
+					live++
+				}
+			}
+			if live > 1 {
+				return newProjectsSeveral
+			}
+		}
+	}
+	return "New projects run on " + name + "."
+}
+
+// newProjectsSeveral is that line for an account with more than one host.
+const newProjectsSeveral = "New projects run on whichever of your hosts has the most room."
 
 // hostInstallHere installs repose on this Mac for h, the host just
 // made. The argument goes into a file first, so a failed install names
@@ -344,11 +393,6 @@ func HostLsCmd(ctx context.Context, e *Env) error {
 			_, _ = fmt.Fprintf(e.Out, "%s: %s\n", h.Name, macLockedLine)
 		}
 	}
-	// On a Mac still holding design 1's appliance, which no longer runs
-	// (I-1684): the table shows its host not answering, and this is why.
-	if appliancePresent(e) {
-		_, _ = fmt.Fprintln(e.ErrOut, d1LeftLine)
-	}
 	return nil
 }
 
@@ -436,19 +480,6 @@ func HostRmCmd(ctx context.Context, e *Env, name string, yes bool, confirm func(
 			_, _ = fmt.Fprintln(e.ErrOut, "This Mac's repose was added with --join and stays.")
 		}
 	}
-	// Design 1's appliance, which no longer runs (I-1684).
-	switch local, installed := localAppliance(e); {
-	case !installed && appliancePresent(e):
-		if err := applianceRemove(e); err != nil {
-			return exitf(ExitGeneric, "%s is off your account, but the unfinished install on this Mac could not be removed: %v", h.Name, err)
-		}
-		_, _ = fmt.Fprintln(e.ErrOut, "An unfinished install on this Mac went with it.")
-	case !installed:
-	case local == h.Name:
-		if err := applianceRemove(e); err != nil {
-			return exitf(ExitGeneric, "%s is off your account, but the appliance on this Mac could not be removed: %v", h.Name, err)
-		}
-	}
 	// An x86 box keeps hostd, the guest pool and its disk until its
 	// installer takes them off; nothing here can reach the box to do it
 	// (ENG-204, DECISIONS I-1590).
@@ -458,12 +489,12 @@ func HostRmCmd(ctx context.Context, e *Env, name string, yes bool, confirm func(
 	return nil
 }
 
-// HostRmLocalCmd implements `repose host rm --local`: the appliance on
-// this Mac, and nothing on the account.
+// HostRmLocalCmd implements `repose host rm --local`: repose on this
+// Mac, and nothing on the account.
 func HostRmLocalCmd(ctx context.Context, e *Env, yes bool, confirm func(prompt string) (bool, error)) error {
-	// Off a Mac there is no appliance. An x86 box made a host by the
-	// installer is taken off by the installer, as root, which this
-	// command does not do for the user (ENG-204, DECISIONS I-1590).
+	// An x86 box made a host by the installer is taken off by the
+	// installer, as root, which this command does not do for the user
+	// (ENG-204, DECISIONS I-1590).
 	if !onAppleSilicon() {
 		if x86HostHere() {
 			return exitf(ExitGeneric, "Repose comes off this machine with its installer, run here as root:\n  %s", hostUninstallX86)
@@ -472,44 +503,26 @@ func HostRmLocalCmd(ctx context.Context, e *Env, yes bool, confirm func(prompt s
 			return exitf(ExitGeneric, "There is no repose host on this machine.")
 		}
 	}
-	d2 := macHostPresent()
-	name, installed := localAppliance(e)
-	if d2 {
-		name = ""
-		if r := macRecord(); r != nil {
-			name = r.Host
-		}
-	}
-	// Present, not installed: an install that stopped before its config.
-	// It still holds the bytes, so it is still what this command is for
-	// (ENG-118).
-	if !d2 && !installed && !appliancePresent(e) {
+	if !macHostPresent() {
 		return exitf(ExitGeneric, "There is no repose host on this Mac.")
 	}
-	what := "the appliance on this Mac"
-	if d2 {
-		what = "repose on this Mac"
+	name := ""
+	if r := macRecord(); r != nil {
+		name = r.Host
 	}
 	h, unread := localHostOnAccount(ctx, e, name)
 	if !yes {
 		if confirm == nil {
-			return exitf(ExitUsage, "Removing %s needs a confirmation; pass --yes to skip it.", what)
+			return exitf(ExitUsage, "Removing repose on this Mac needs a confirmation; pass --yes to skip it.")
 		}
-		if err := confirmOr(confirm, localRemovePrompt(name, h, unread, d2), "Nothing removed."); err != nil {
+		if err := confirmOr(confirm, localRemovePrompt(name, h, unread), "Nothing removed."); err != nil {
 			return err
 		}
 	}
-	if d2 {
-		if err := macHostRemove(e); err != nil {
-			return exitf(ExitGeneric, "%v", err)
-		}
+	if err := macHostRemove(e); err != nil {
+		return exitf(ExitGeneric, "%v", err)
 	}
-	if !d2 || appliancePresent(e) {
-		if err := applianceRemove(e); err != nil {
-			return err
-		}
-	}
-	// Where both of 2026-11-20's wedges happened: the appliance gone, the
+	// Where both of 2026-11-20's wedges happened: repose gone, the
 	// host still on the account holding a machine whose destroy needs the
 	// host that just went, and the plan's slot still held so no
 	// replacement could be added. I-1420 is the way out and this is the
@@ -536,7 +549,7 @@ func HostRmLocalCmd(ctx context.Context, e *Env, yes bool, confirm func(prompt s
 // The answer is advisory, and deliberately so. `--local` is the command
 // that works when nothing else does: on 2026-11-20 an expired login
 // refused `repose rm` and `repose host rm NAME` while `--local` ran and
-// took the appliance, which is correct -- the appliance is on this Mac
+// took the host off the Mac, which is correct -- repose is on this Mac
 // and removing it needs nobody's permission -- and is also how a user
 // with no session reached the wedge. So a login that cannot answer makes
 // this say less, never refuse. unread is true when the account could not
@@ -564,18 +577,13 @@ func localHostOnAccount(ctx context.Context, e *Env, name string) (h *Host, unre
 }
 
 // localRemovePrompt is the question `host rm --local` asks. It says how
-// many machines go with the appliance whenever the account can be read,
+// many machines go with repose whenever the account can be read,
 // because "every machine on its disk" was true and told a customer with
 // three machines the same thing it told one with none (ENG-141).
-func localRemovePrompt(name string, h *Host, unread, d2 bool) string {
-	what := "the appliance on this Mac"
-	switch {
-	case d2 && name != "":
+func localRemovePrompt(name string, h *Host, unread bool) string {
+	what := "repose from this Mac"
+	if name != "" {
 		what = name + " from this Mac"
-	case d2:
-		what = "repose from this Mac"
-	case name != "":
-		what = name + "'s appliance on this Mac"
 	}
 	switch {
 	case h != nil && h.Projects > 0:
@@ -704,10 +712,47 @@ func allDestroying(ctx context.Context, e *Env, slugs []string) bool {
 	return true
 }
 
+// needsHostPlan is `POST /hosts` refused for having no plan.
+func needsHostPlan(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	reason, _ := apiErr.Detail["reason"].(string)
+	return reason == "own_hardware_plan_required"
+}
+
+// hostPlanSentence is `POST /hosts`'s own_hardware_plan_required in the
+// api's words, which the dashboard's Add a host shows too: one sentence
+// for "a host needs a plan" wherever it is read, with the plans and the
+// price from the plan table (billing.OwnHardwareRequiredMessage). At a
+// terminal the billing page's address is said by the wait line that
+// follows, so withURL false drops it from the sentence. An api that
+// sends no sentence gets this command's own.
+func hostPlanSentence(err error, withURL bool) string {
+	var apiErr *APIError
+	msg := ""
+	if errors.As(err, &apiErr) {
+		msg = strings.TrimSpace(apiErr.Message)
+	}
+	if msg == "" {
+		msg = "A host of your own needs a plan: Own hardware, or any cloud plan. Choose one at " + billingURL + "."
+	}
+	if !withURL {
+		msg = choosePlanAt.ReplaceAllString(msg, ".")
+	}
+	return msg
+}
+
+// choosePlanAt is the clause that names the billing page at the end of
+// the api's sentence: ": choose one at URL." or ". Choose one at URL.".
+var choosePlanAt = regexp.MustCompile(`[:.] [Cc]hoose (?:one|it) at \S+?\.?$`)
+
 // hostErr turns the api's answers on the host routes into the line the
 // user reads: an api from before these routes, a name that is taken, a
 // host that is not theirs, a plan's host limit (none is sold since
-// I-1594; an api from before it answers one), and an account with no
+// I-1594; an api from before it answers one), hosts still waiting to
+// join, a deployment with no host address left, and an account with no
 // plan.
 func hostErr(err error, name string) error {
 	var apiErr *APIError
@@ -725,11 +770,18 @@ func hostErr(err error, name string) error {
 	case reason == "host_limit":
 		return exitf(ExitGeneric, "Your plan takes %s. `repose host ls` lists what you have.", hostCount(detailInt(apiErr.Detail["limit"])))
 	case reason == "waiting_limit":
-		return exitf(ExitGeneric, "%s have not joined yet. Install repose on one, or `repose host rm` one, before you add another.", hostCount(detailInt(apiErr.Detail["limit"])))
+		// One waiting host is named, so the command that clears it is
+		// whole; an api from before I-1754 sends no names.
+		return waitingErr(detailStrings(apiErr.Detail["hosts"]), detailInt(apiErr.Detail["limit"]))
+	case reason == "host_address_exhausted":
+		// Every host address in the deployment is held (ENG-215,
+		// I-1754): nothing the user did, nothing they can fix, and
+		// exit 8, as a script that retries on capacity should retry it.
+		return exitf(ExitCapacity, "Repose has no room for another host right now.\nTry again later.")
 	case reason == "own_hardware_plan_required":
 		// Every plan includes hosts since I-1704, so this is an account
 		// with no plan; an older api also says it to a hosted plan.
-		return exitf(ExitPaymentRequired, "Hardware of your own needs a plan: Own hardware, or any hosted plan. Choose one at https://repose.run/billing")
+		return exitf(ExitPaymentRequired, "%s", hostPlanSentence(err, true))
 	case reason == "host_has_projects":
 		// A machine moves host only by restore (DESIGN §3), so the api
 		// refuses rather than leave them with nowhere to run. It names
@@ -749,6 +801,27 @@ func hostErr(err error, name string) error {
 		return exitf(ExitGeneric, "%s still has %s on it. `repose rm` each of them first.", name, joinNames(on))
 	}
 	return err
+}
+
+// waitingErr is waiting_limit in two lines: how many hosts wait, then
+// how many must go, with the command that removes one. With a limit of
+// one, removing is the way out: the install step is shown once, at
+// add. An api from before I-1754 sends no names and always 10.
+func waitingErr(on []string, limit int) error {
+	n := len(on)
+	if n == 0 {
+		n = limit
+	}
+	drop := n - limit + 1
+	switch {
+	case len(on) == 1:
+		return exitf(ExitGeneric, "%s has not joined yet.\nRemove it before you add another: repose host rm %s", on[0], on[0])
+	case len(on) > 1 && drop >= n:
+		return exitf(ExitGeneric, "%s have not joined yet.\nRemove them before you add another: repose host rm NAME", joinNames(on))
+	case drop <= 1:
+		return exitf(ExitGeneric, "%d hosts have not joined yet.\nFinish installing one, or remove one before you add another: repose host rm NAME", n)
+	}
+	return exitf(ExitGeneric, "%d hosts have not joined yet.\nRemove %d of them before you add another: repose host rm NAME", n, drop)
 }
 
 // hostCount is a number of hosts in words, for a refusal that quotes

@@ -21,7 +21,8 @@ const SessionOption = "@repose-session"
 var sessionIDShape = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 // sessionIDOf is the conversation id in an agent's hook payload: Claude
-// Code's session_id, Codex's thread-id. "" when the payload has none.
+// Code's session_id, Codex's thread-id, agy's conversationId. "" when the
+// payload has none.
 func sessionIDOf(agent string, payload []byte) string {
 	var m map[string]any
 	if json.Unmarshal(payload, &m) != nil {
@@ -33,6 +34,8 @@ func sessionIDOf(agent string, payload []byte) string {
 		id, _ = m["session_id"].(string)
 	case "codex":
 		id, _ = m["thread-id"].(string)
+	case "agy":
+		id, _ = m["conversationId"].(string)
 	}
 	if !sessionIDShape.MatchString(id) {
 		return ""

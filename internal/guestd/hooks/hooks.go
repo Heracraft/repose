@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -72,7 +73,7 @@ var kinds = map[string]bool{"completed": true, "needs_input": true, "error": tru
 
 // agents that may report. A wrapper for an agent not in this list is a
 // packaging mistake, and saying so is more useful than accepting it.
-var agents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "pi": true}
+var agents = map[string]bool{"claude": true, "opencode": true, "codex": true, "gemini": true, "agy": true, "pi": true}
 
 // Payload is what a wrapper POSTs. session_id and inbox are what
 // repose-hook read from the agent's own payload and environment
@@ -92,6 +93,15 @@ type Payload struct {
 // empty for the rest.
 type AgentHook struct {
 	Agent, Kind, Summary, Proc, SessionID, Inbox string
+	// AppCLI is set when Proc was found as the nearest ancestor that is
+	// no shell, not as the agent's own binary: Claude Desktop's
+	// version-named CLI (ENG-255). Its prompts are a person typing in
+	// the app (I-1774); a `claude -p` a script runs, or a Remote
+	// Control session, is the agent's binary and is not.
+	AppCLI bool
+	// InWindow is set for a claude under a tmux window's own claude: a
+	// session Remote Control's server spawned (DECISIONS I-1772).
+	InWindow bool
 }
 
 // AgentSink takes a hook from an agent with no terminal.
@@ -129,6 +139,15 @@ type Server struct {
 	secretRelay func() bool
 	// linkSink takes a notify with a link (I-931).
 	linkSink LinkSink
+	// agentLookup names the registry's agent for a "pid:starttime", ""
+	// for none (ENG-258).
+	agentLookup func(proc string) string
+	// windowProc is a tmux window's agent process ("pid:starttime"), ""
+	// before the watcher found it (ENG-259).
+	windowProc func(window string) string
+	// sessionSink keeps a window's conversation id with the agent
+	// process it came from (ENG-259).
+	sessionSink func(window, proc, sessionID string)
 	// procRoot is where the caller's process tree is read, /proc on a
 	// guest.
 	procRoot string
@@ -142,6 +161,15 @@ type Server struct {
 
 // SetAgentSink routes the hooks of agents with no terminal to f.
 func (s *Server) SetAgentSink(f AgentSink) { s.agentSink = f }
+
+// SetWindowProc gives the hook path each tmux window's agent process, so
+// a hook from a second agent process under it (a Remote Control session)
+// goes to the registry (ENG-259).
+func (s *Server) SetWindowProc(f func(window string) string) { s.windowProc = f }
+
+// SetSessionSink receives a window's conversation id from its hooks, with
+// the agent process the hook came from (ENG-259).
+func (s *Server) SetSessionSink(f func(window, proc, sessionID string)) { s.sessionSink = f }
 
 // NewServer builds the hook server. gid owns the socket's group, so the dev
 // user can write to it and nothing else can.
@@ -271,13 +299,52 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		if p.Window = s.windowOfCaller(r); p.Window == "" {
 			pid, _ := r.Context().Value(peerKey{}).(int)
 			if proc := agentOrAncestor(s.procRoot, pid, p.Agent); proc != "" {
-				s.handleWindowless(w, p, proc)
+				s.handleWindowless(w, r, p, proc)
 				return
 			}
 		}
 	}
-	if p.Kind == KindSessionStart || p.Kind == KindSessionEnd {
-		// A window's agent is its window; a session hook changes nothing.
+	if p.Agent == "claude" && s.agentSink != nil && s.windowProc != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
+		// A second claude process under a window's claude: a session
+		// Remote Control's server spawned, which inherits the server's
+		// TMUX_PANE (ENG-259). It is its own agent, so it goes to the
+		// registry under its own process, and the window keeps the
+		// server's state. Claude only: Gemini CLI relaunches itself as
+		// a child node and Codex runs its turns in an app-server, so a
+		// second process of theirs is the same agent.
+		pid, _ := r.Context().Value(peerKey{}).(int)
+		if proc := agentProc(s.procRoot, pid, p.Agent); proc != "" {
+			if wp := s.windowProc(p.Window); wp != "" && wp != proc {
+				s.handleWindowlessIn(w, r, p, proc, true)
+				return
+			}
+		}
+	}
+	if p.SessionID != "" && s.sessionSink != nil && p.Window != "" && !strings.HasPrefix(p.Window, multiplexer.HerdrWindowPrefix) {
+		// The window's conversation id, kept by guestd for the restart
+		// reopen (ENG-259); herdr resumes its own agents. With Claude's
+		// process, so a new claude in a window of that name resumes
+		// nothing; Codex's hooks run in its app-server, never the
+		// window's own process, so its id is kept with the window alone
+		// (cr-registry F2).
+		proc := ""
+		if p.Agent == "claude" {
+			pid, _ := r.Context().Value(peerKey{}).(int)
+			proc = agentProc(s.procRoot, pid, p.Agent)
+		}
+		s.sessionSink(p.Window, proc, p.SessionID)
+	}
+	if p.Kind == KindSessionEnd {
+		// A window's agent is its window; its end changes nothing.
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if p.Kind == KindSessionStart {
+		// A window's agent has reached its prompt: Claude Code sends
+		// SessionStart after its trust dialog and setup screens, never
+		// before (cr-say P2-2, DECISIONS I-1764). It marks the window
+		// and never leaves the guest.
+		s.sink(p.Agent, s.windowOf(r, p.Window), KindSessionStart, "")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -324,8 +391,16 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, p Payload)
 // closes the questions asked from its process, and the hook goes to the
 // agent sink. The prompt's text is dropped unread, as handlePrompt drops
 // it.
-func (s *Server) handleWindowless(w http.ResponseWriter, p Payload, proc string) {
-	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox}
+func (s *Server) handleWindowless(w http.ResponseWriter, r *http.Request, p Payload, proc string) {
+	s.handleWindowlessIn(w, r, p, proc, false)
+}
+
+// handleWindowlessIn is handleWindowless; inWindow marks a session under
+// a window's own agent (I-1772).
+func (s *Server) handleWindowlessIn(w http.ResponseWriter, r *http.Request, p Payload, proc string, inWindow bool) {
+	pid, _ := r.Context().Value(peerKey{}).(int)
+	h := AgentHook{Agent: p.Agent, Kind: p.Kind, Proc: proc, SessionID: p.SessionID, Inbox: p.Inbox, InWindow: inWindow,
+		AppCLI: p.Agent == "claude" && desktopCLI(s.procRoot, proc) && agentProc(s.procRoot, pid, p.Agent) != proc}
 	closed := 0
 	switch p.Kind {
 	case KindPrompt:
@@ -363,7 +438,7 @@ func (s *Server) agentProcOf(r *http.Request, agent string) string {
 
 // agentProc walks from pid up its parents to the nearest process that is
 // agent's program and returns it as "pid:starttime", so a reused pid
-// never matches; "" when there is none or agent is not one of the five.
+// never matches; "" when there is none or agent is not one of the six.
 // It reads stat and comm only: a process name, never arguments or
 // environment.
 func agentProc(root string, pid int, agent string) string {
@@ -468,6 +543,36 @@ func readProcStat(root string, pid int) (comm string, ppid int, start string, ok
 
 // exeName is the basename of a process's exe link: Gemini CLI is node,
 // whose main thread's comm is MainThread.
+// desktopComm is Claude Desktop's own Claude Code as its comm shows it:
+// the binary is named for its version and build, `2.1.330-3cc8a8679c34`
+// under ~/.claude/remote/ccd-cli/, cut to 15 bytes (ENG-255). A user's
+// native install is named for its version alone (`2.1.330`), and the
+// Agent SDK runs as node, so neither matches.
+var desktopComm = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]+$`)
+
+// desktopCLI reports whether proc ("pid:starttime") is Claude Desktop's
+// CLI: its comm has Desktop's shape and, where the exe link can be read,
+// the binary sits in a directory named ccd-cli (cr-presence F5). It
+// reads stat and the exe link only.
+func desktopCLI(root, proc string) bool {
+	pidS, _, ok := strings.Cut(proc, ":")
+	if !ok {
+		return false
+	}
+	pid, err := strconv.Atoi(pidS)
+	if err != nil {
+		return false
+	}
+	comm, _, _, ok := readProcStat(root, pid)
+	if !ok || !desktopComm.MatchString(comm) {
+		return false
+	}
+	if l, err := os.Readlink(filepath.Join(root, pidS, "exe")); err == nil {
+		return filepath.Base(filepath.Dir(l)) == "ccd-cli"
+	}
+	return true
+}
+
 func exeName(root string, pid int) string {
 	l, err := os.Readlink(filepath.Join(root, strconv.Itoa(pid), "exe"))
 	if err != nil {

@@ -3,7 +3,8 @@
   I-1144, I-1220): what the owner sent (`GET /projects/:id/says`) and what
   the agents said back (their turn-ended, notify, question, permission
   and error events), oldest first, with the field to write the next
-  message under it. A message goes into the agent's own terminal as
+  message under it. Each text shows two lines and "Show all" opens a
+  longer one (ENG-280). A message goes into the agent's own terminal as
   `repose say` sends it, so the session the owner attaches to has it;
   the line under it says what became of it. A reply is the agent's last
   message as its own hook reported it, which is the first 200 characters
@@ -14,14 +15,18 @@
   and a notification's link lands here.
 -->
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { listEventsPage, listSays, sayToAgent } from '$lib/api/client';
 	import { PollFailure, type PollGroup } from '$lib/api/toast';
 	import { errorText } from '$lib/api/errors';
 	import { pollWhileVisible } from '$lib/poll';
 	import { agentStateLabel, clockTime, dateTime } from '$lib/format';
 	import { agentTone } from '$lib/components/projects/agentTone';
-	import { sayRefusal, TEXT_CAP } from '$lib/say';
+	import ThreadText from './ThreadText.svelte';
+	import { failedProblem, sayRefusal, shortProblem, TEXT_CAP, type SayProblem } from '$lib/say';
+	import { agentName, historyNames, withFallback, type KnownAgent } from '$lib/agentNames';
+	import { SvelteMap } from 'svelte/reactivity';
+	import CodeCopy from '$lib/components/CodeCopy.svelte';
 	import {
 		AGENT_KINDS,
 		THREAD_READ,
@@ -30,6 +35,8 @@
 		agentVerb,
 		mergeThread,
 		pickWindow,
+		sayable,
+		sayKey,
 		sayLine,
 		type ThreadItem
 	} from '$lib/thread';
@@ -44,12 +51,19 @@
 	let {
 		project,
 		initial,
-		pollFailures
+		pollFailures,
+		attachWindow = $bindable()
 	}: {
 		project: Project;
 		/** The Overview's first load reads both halves, so the section paints with the rest. */
 		initial: { says: Say[]; events: ProjectEvent[] };
 		pollFailures?: PollGroup;
+		/**
+		 * The window of the agent the box writes to, when it has one: the
+		 * Connect card's attach opens on it (`-w`, rv-web P2-3), which is
+		 * where a dialog that refused a message is answered.
+		 */
+		attachWindow?: string;
 	} = $props();
 
 	// svelte-ignore state_referenced_locally
@@ -81,16 +95,90 @@
 
 	let running = $derived(project.state === 'running');
 	let agents = $derived<AgentSignal[]>(running ? (project.signals?.agents ?? []) : []);
-	// A message is typed into a terminal; an agent outside one (Claude
-	// Desktop's, I-1676) is listed above and cannot take it.
-	let typable = $derived(agents.filter((a) => !noTerminal(a)));
+	// A message is typed into a terminal, or posted to the inbox of a
+	// Claude Code outside one (Claude Desktop's, I-1766); any other agent
+	// outside a terminal (I-1676) is listed above and cannot take it.
+	let typable = $derived(agents.filter(sayable));
 	let chosen = $state<string | undefined>(undefined);
 	let target = $derived(pickWindow(typable, thread, chosen));
-	let targetAgent = $derived(typable.find((a) => (a.window || a.agent) === target));
+	let targetAgent = $derived(typable.find((a) => sayKey(a) === target));
+	/**
+	 * The target as the thread and the field name it: its window, or an
+	 * agent with no terminal by its agent's name, with when it started
+	 * when another has that name too (I-1784, rv-web P2-1).
+	 */
+
+	// The agents with no terminal this page has seen run, by agent_id, so
+	// an ended session's turns keep its own name (rv-web pass 2 P3-1).
+	// Kept in this browser only, a convenience: a page that never saw the
+	// session names it "claude (ended)" where a running one is "claude".
+	// svelte-ignore state_referenced_locally
+	const knownKey = `repose.agents.${project.id}`;
+	const known = new SvelteMap<string, KnownAgent>(readKnown());
+	function readKnown(): [string, KnownAgent][] {
+		try {
+			const v = JSON.parse(localStorage.getItem(knownKey) ?? '[]');
+			return Array.isArray(v) ? v : [];
+		} catch {
+			return [];
+		}
+	}
+	$effect(() => {
+		let changed = false;
+		for (const a of agents) {
+			if (!noTerminal(a) || !a.agent_id) continue;
+			if (untrack(() => known.get(a.agent_id!)?.started_at) === a.started_at) continue;
+			known.set(a.agent_id, { agent: a.agent, started_at: a.started_at });
+			changed = true;
+		}
+		if (!changed) return;
+		untrack(() => {
+			for (const id of [...known.keys()].slice(0, Math.max(0, known.size - 50))) known.delete(id);
+			try {
+				localStorage.setItem(knownKey, JSON.stringify([...known]));
+			} catch {
+				// A browser that keeps nothing names ended sessions by their agent.
+			}
+		});
+	});
+	/** The agents to name against, and each agent with no terminal's name by agent_id. */
+	let named = $derived.by(() => {
+		const ids: string[] = [];
+		const extra: [string, KnownAgent][] = [];
+		for (const it of thread) {
+			if (!it.agentId) continue;
+			ids.push(it.agentId);
+			extra.push([it.agentId, { agent: it.from === 'agent' ? it.who : it.window }]);
+		}
+		return historyNames(agents, withFallback(known, extra), ids);
+	});
+	let names = $derived(named.names);
+	let targetName = $derived(targetAgent ? agentName(targetAgent, named.list) : target);
+	$effect(() => {
+		attachWindow = targetAgent && !noTerminal(targetAgent) ? targetAgent.window : undefined;
+	});
+
+	/**
+	 * How the box names an agent: its window, "claude · no terminal", or
+	 * "claude (started 10:40)", which says it already and fits a phone's
+	 * To (rv-web pass 2 P3-3).
+	 */
+	function toLabel(a: AgentSignal): string {
+		const name = agentName(a, named.list);
+		return noTerminal(a) && name === a.agent ? `${name} · no terminal` : name;
+	}
 
 	let draft = $state('');
 	let sending = $state(false);
-	let error = $state<string | undefined>(undefined);
+	let error = $state<SayProblem | undefined>(undefined);
+	/** The agent the refusal under the box was about. */
+	let errorFor = $state<string | undefined>(undefined);
+	// A refusal is about the agent it came from: picking another clears
+	// it, and the text stays in the field, in view, for the user to send
+	// or not (rv-web pass 2 P3-4).
+	$effect(() => {
+		if (error && target !== errorFor) error = undefined;
+	});
 	let field = $state<HTMLTextAreaElement | undefined>();
 
 	async function read() {
@@ -121,6 +209,11 @@
 	}
 
 	onMount(() => {
+		// A link that names the agent (the Questions page's "Answer in
+		// Messages", review F4) opens the box on it: `?to=` is its key,
+		// as sayKey makes it; one that no longer runs is ignored.
+		const to = new URLSearchParams(location.search).get('to');
+		if (to) chosen = to;
 		// The first load already has them; the poll's first tick waits its turn.
 		let first = true;
 		const stop = pollWhileVisible(() => {
@@ -141,7 +234,12 @@
 		if (!text || sending || !target) return;
 		sending = true;
 		error = undefined;
-		pending = { id: `pending-${Date.now()}`, text, window: target, at: new Date().toISOString() };
+		pending = {
+			id: `pending-${Date.now()}`,
+			text,
+			window: targetName ?? target,
+			at: new Date().toISOString()
+		};
 		draft = '';
 		void grow();
 		try {
@@ -159,7 +257,10 @@
 			// The text comes back to the field, so nothing typed is lost.
 			draft = text;
 			void grow();
-			error = sayRefusal(err) ?? errorText(err, 'Could not send the message.');
+			errorFor = target;
+			error = sayRefusal(err) ?? { text: errorText(err, 'Could not send the message.') };
+			// The refused message is stored failed; the thread lists it now.
+			void read();
 		} finally {
 			pending = undefined;
 			sending = false;
@@ -199,7 +300,34 @@
 
 	/** The agent named on an item, with its window when that differs. */
 	function whoLabel(it: Extract<ThreadItem, { from: 'agent' }>): string {
+		const named = it.agentId ? names.get(it.agentId) : undefined;
+		if (named) return named;
 		return it.window && it.window !== it.who ? `${it.who} · ${it.window}` : it.who;
+	}
+
+	/** Where a message of the owner's went, as the thread names it. */
+	function toName(it: Extract<ThreadItem, { from: 'you' }>): string {
+		return (it.agentId ? names.get(it.agentId) : undefined) ?? it.window;
+	}
+
+	/**
+	 * The newest message, when it failed and the box shows its refusal: its
+	 * why is said once, under the box, where the text went back.
+	 */
+	let lastYou = $derived(thread.findLast((it) => it.from === 'you'));
+	let refusedId = $derived(
+		error && lastYou?.from === 'you' && lastYou.state === 'failed' ? lastYou.id : undefined
+	);
+
+	/**
+	 * Why a failed message failed: in full, with the command, for the
+	 * latest message only; an older one says what was in the way, once
+	 * (rv-web pass 2 P3-5).
+	 */
+	function whyFailed(it: Extract<ThreadItem, { from: 'you' }>): SayProblem | undefined {
+		if (it.state !== 'failed' || it.id === refusedId) return undefined;
+		const p = failedProblem(it);
+		return p && it.id !== lastYou?.id ? shortProblem(p) : p;
 	}
 </script>
 
@@ -234,9 +362,17 @@
 							{/if}
 							<time datetime={it.at} title={dateTime(it.at)}>{clockTime(it.at)}</time>
 						</div>
-						<p class="text">{it.text}</p>
+						<ThreadText id={it.id} text={it.text} you={it.from === 'you'} />
 						{#if it.from === 'you'}
-							<p class="state" data-state={it.state}>{sayLine(it)}</p>
+							{@const why = whyFailed(it)}
+							<p class="state" data-state={it.state}>
+								{sayLine({ state: it.state, window: toName(it) })}{#if why}: {why.text}{/if}
+							</p>
+							{#if why?.command}
+								<div class="fix">
+									<CodeCopy command={why.command} what="the repose attach command" />
+								</div>
+							{/if}
 						{:else if it.kind === 'agent_question'}
 							<a class="state hk-link" href="#questions">Answer above</a>
 						{/if}
@@ -247,7 +383,8 @@
 
 		{#if targetAgent && targetAgent.state === 'working' && thread.at(-1)?.from === 'you'}
 			<p class="working" aria-live="polite">
-				<span class="hk-dot hk-dot--{agentTone('working')}" aria-hidden="true"></span>{target} is working
+				<span class="hk-dot hk-dot--{agentTone('working')}" aria-hidden="true"></span>{targetName} is
+				working
 			</p>
 		{/if}
 
@@ -259,13 +396,13 @@
 				void send();
 			}}
 		>
-			<label class="hk-sr" for="convo-field">Message{target ? ` for ${target}` : ''}</label>
+			<label class="hk-sr" for="convo-field">Message{targetName ? ` for ${targetName}` : ''}</label>
 			<textarea
 				id="convo-field"
 				class="field"
 				rows="1"
 				maxlength={TEXT_CAP}
-				placeholder={off ?? `Message ${target}`}
+				placeholder={off ?? `Message ${targetName}`}
 				disabled={!!off}
 				aria-invalid={error ? 'true' : undefined}
 				aria-describedby={error ? 'convo-error' : undefined}
@@ -279,9 +416,9 @@
 					{#if typable.length > 1}
 						<label for="convo-to" class="hk-sr">To</label>
 						<select id="convo-to" class="to-select" bind:value={() => target, (v) => (chosen = v)}>
-							{#each typable as a (a.window || a.agent)}
-								<option value={a.window || a.agent}
-									>{a.window || a.agent}{agentStateLabel(a.state)
+							{#each typable as a (sayKey(a))}
+								<option value={sayKey(a)}
+									>{toLabel(a)}{agentStateLabel(a.state)
 										? ` · ${agentStateLabel(a.state)}`
 										: ''}</option
 								>
@@ -290,7 +427,7 @@
 					{:else if targetAgent}
 						<span class="to-one">
 							<span class="hk-dot hk-dot--{agentTone(targetAgent.state)}" aria-hidden="true"
-							></span>{target}{agentStateLabel(targetAgent.state)
+							></span>{toLabel(targetAgent)}{agentStateLabel(targetAgent.state)
 								? ` · ${agentStateLabel(targetAgent.state)}`
 								: ''}
 						</span>
@@ -307,7 +444,12 @@
 			</div>
 		</form>
 		{#if error}
-			<p id="convo-error" class="hk-field-error" role="alert" data-testid="convo-error">{error}</p>
+			<p id="convo-error" class="hk-field-error" role="alert" data-testid="convo-error">
+				{error.text}
+			</p>
+			{#if error.command}
+				<div class="fix"><CodeCopy command={error.command} what="the repose attach command" /></div>
+			{/if}
 		{/if}
 	</section>
 {/if}
@@ -358,31 +500,18 @@
 		color: var(--hk-text-3);
 		font-variant-numeric: tabular-nums;
 	}
-	.text {
-		margin: 0.25rem 0 0;
-		max-width: 44rem;
-		font-size: 0.9375rem;
-		line-height: 1.5;
-		color: var(--hk-text);
-		white-space: pre-wrap;
-		overflow-wrap: anywhere;
-	}
-	/* The owner's own words sit on the surface the field has, so the two
-	   voices read apart without bubbles. */
-	.item--you .text {
-		display: inline-block;
-		padding: 0.5rem 0.75rem;
-		border-radius: var(--hk-radius-sm);
-		background: var(--hk-surface-2);
-	}
 	.state {
 		display: block;
+		max-width: 44rem;
 		margin: 0.25rem 0 0;
 		font-size: 0.75rem;
 		color: var(--hk-text-3);
 	}
 	.state[data-state='failed'] {
 		color: var(--hk-err);
+	}
+	.fix {
+		margin-top: 0.5rem;
 	}
 	.working {
 		display: flex;
@@ -430,12 +559,18 @@
 	.field::placeholder {
 		color: var(--hk-text-3);
 	}
+	/* A To too long for the row puts Send on a line of its own, so the
+	   agent's state is never cut (rv-web pass 2 P3-3). */
 	.bar {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		justify-content: space-between;
 		gap: 0.75rem;
 		padding: 0.25rem 0.5rem 0.5rem 0.75rem;
+	}
+	.bar > button {
+		margin-left: auto;
 	}
 	.to {
 		min-width: 0;
@@ -462,8 +597,11 @@
 		.field {
 			font-size: 1rem;
 		}
+		/* The sans face is narrower than the mono, so a phone's To shows its
+		   whole label (rv-web pass 2 P3-3). */
 		.to-select {
 			min-height: 2.75rem;
+			font-family: inherit;
 		}
 	}
 </style>

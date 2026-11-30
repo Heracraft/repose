@@ -1,9 +1,9 @@
 #!/bin/bash
 # ops/install-host-x86.sh carries the host's files inside itself, because
 # it is fetched alone (curl ... | sudo bash). This writes them into it
-# between its GENERATED HOST FILES markers, from the files the Mac
-# appliance is built from (host/) and the x86 machine's own (x86/), so
-# the two hosts cannot drift apart (DECISIONS I-1498).
+# between its GENERATED HOST FILES markers, from the host files (host/,
+# once shared with design 1's Mac appliance, gone with I-1776) and the
+# x86 machine's own (x86/) (DECISIONS I-1498).
 #
 #   embed.sh           rewrite the installer
 #   embed.sh --check   exit 1 when the installer is not what embed.sh writes
@@ -29,8 +29,6 @@ body() {
   echo "# Do not edit by hand: the sources are under images/appliance-arm64/."
   echo "write_host_files() {"
   for f in "$here"/host/bin/* "$here"/x86/bin/*; do
-    # The Mac's disk is the one that grows under the appliance.
-    [ "$(basename "$f")" = repose-mac-grow ] && continue
     emit "$f" "/usr/local/lib/repose/$(basename "$f")" 0755
   done
   (cd "$here/host/systemd" && find . -type f | LC_ALL=C sort) | while read -r f; do

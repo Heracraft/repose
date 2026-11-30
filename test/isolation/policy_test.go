@@ -59,7 +59,11 @@ func TestProcSampleCarriesOnlyNameCPUAndMemory(t *testing.T) {
 	// other form, TestCleanSignalsKeepsTheAgentID) and the window name
 	// tmux_window already carries, with its multiplexer. SECURITY.md
 	// says so; the policy's metering paragraph needs no change.
-	assertFields(t, (&hostdv1.AgentProc{}).ProtoReflect(), "agent", "tmux_window", "state", "agent_id", "terminal")
+	// started_unix and inbox (I-1784): when an agent with no terminal
+	// started, a clock time the metering paragraph names, and whether
+	// guestd holds its inbox socket, a flag; neither names a process, a
+	// path or anything typed. SECURITY.md says so.
+	assertFields(t, (&hostdv1.AgentProc{}).ProtoReflect(), "agent", "tmux_window", "state", "agent_id", "terminal", "started_unix", "inbox")
 }
 
 func readDoc(t *testing.T, rel string) string {

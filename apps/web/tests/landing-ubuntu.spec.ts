@@ -10,6 +10,6 @@ test('the landing page makes no Nix claim and shows no spec label in the hero', 
 	page
 }) => {
 	await page.goto('/');
-	await expect(page.locator('.hero .hv')).not.toContainText('Ubuntu 24.04');
+	await expect(page.locator('.hero')).not.toContainText('Ubuntu 24.04');
 	await expect(page.locator('main')).not.toContainText(/\bNix\b/);
 });

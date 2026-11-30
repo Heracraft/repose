@@ -8,10 +8,15 @@
 # release and the newest hostd-<version> manifest (I-1500, I-1496). gh reads the release
 # list with the job's token; every asset is fetched anonymously.
 #
-# A red run is the signal; it reaches whoever GitHub notifies of a failed
-# scheduled workflow. On 2026-11-19 the appliance image was missing for 47
-# minutes and releases/latest pointed at the wrong release for 26, with no
-# release in progress for either; this is what would have said so.
+# A red run is the signal here, and it reaches only whoever GitHub
+# notifies. The cron asks for every six hours; GitHub runs it about every
+# 12 (median gap 12.1 h over 20 runs, 2026-11-20..29), so it is a backstop,
+# not the alarm. What catches a break is the release procedure's own
+# ops/dev/release-assets runs and, between releases, the owner's external
+# monitors on the asset URLs (DECISIONS I-1748). On 2026-11-19 the
+# appliance image was missing for 47 minutes and releases/latest pointed at
+# the wrong release for 26, with no release in progress for either.
+# A manual run with `mac` set to an unpublished version shows it red.
 # Actions are pinned by commit (DECISIONS I-429).
 
 name: release-assets
@@ -20,6 +25,11 @@ on:
   schedule:
     - cron: "41 */6 * * *"
   workflow_dispatch:
+    inputs:
+      mac:
+        description: "a Mac bundle version to check instead of the pinned one (an unpublished one forces a red run)"
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -33,12 +43,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: ops/dev/release-assets
+          MAC: ${{ inputs.mac }}
+        run: ops/dev/release-assets ${MAC:+--mac "$MAC"}
 
   released:
     name: what the latest CLI release pins
@@ -66,7 +77,7 @@ jobs:
         with:
           ref: ${{ steps.tag.outputs.tag }}
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - env:

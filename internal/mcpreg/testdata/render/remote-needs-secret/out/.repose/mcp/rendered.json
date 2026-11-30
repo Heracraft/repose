@@ -1,6 +1,17 @@
 {
   "version": 1,
   "agents": {
+    "agy": {
+      "user": {
+        "linear": {
+          "args": [
+            "run",
+            "linear"
+          ],
+          "command": "repose-mcp"
+        }
+      }
+    },
     "claude": {
       "user": {
         "linear": {

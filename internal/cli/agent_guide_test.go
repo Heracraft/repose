@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -14,8 +13,8 @@ import (
 
 // The machine guide agents in the guest read (DECISIONS I-243) is
 // images/guest/agent-guide.md, the Ubuntu base's (I-1492), which
-// images/guest/scripts/configure.sh renders into /etc/claude-code/CLAUDE.md
-// and the other agents' instruction files. These tests keep it in step
+// images/guest/scripts/configure.sh renders into /etc/repose/AGENTS.md,
+// the file every agent's instructions name (I-1758). These tests keep it in step
 // with the user docs and the guest: every section of the machine, agents
 // and limits pages is summarised by a guide line (or listed below with why
 // not), every reference names a real page and heading, and every command
@@ -26,10 +25,6 @@ const (
 	guidePath         = "../../images/guest/agent-guide.md"
 	guideCommandsPath = "testdata/agent-guide.commands"
 	docsDir           = "../../apps/web/src/content/docs"
-	// guideCopyPath is PR 2's guide at f99e9726 (ws/nonix-guest-image),
-	// read only while images/guest is not on this branch; delete it once
-	// it is.
-	guideCopyPath = "testdata/agent-guide.md"
 	// imageDir holds what the guest is built from; a guestCommands source
 	// under it is checked only when it is here.
 	imageDir = "../../images/guest"
@@ -95,6 +90,7 @@ var guestCommands = map[string]string{
 	"codex":       "images/guest/scripts/install-agents.sh:codex",
 	"opencode":    "images/guest/scripts/install-agents.sh:opencode",
 	"gemini":      "images/guest/scripts/install-agents.sh:gemini",
+	"agy":         "images/guest/scripts/install-agents.sh:agy",
 	"pi":          "images/guest/scripts/install-agents.sh:pi",
 }
 
@@ -113,6 +109,10 @@ var notCommands = map[string]string{
 	"away":                 "a word repose-presence prints",
 	"env_vars":             "a Codex config key",
 	"bearer_token_env_var": "a Codex config key",
+	"repose-agents":        "an MCP server name, the agent relay's (I-1786)",
+	"agents_list":          "an MCP tool of repose-agents",
+	"agent_send":           "an MCP tool of repose-agents",
+	"agent_wait":           "an MCP tool of repose-agents",
 }
 
 type guideLine struct {
@@ -134,10 +134,6 @@ var (
 func readGuide(t *testing.T) []guideLine {
 	t.Helper()
 	b, err := os.ReadFile(guidePath)
-	if errors.Is(err, os.ErrNotExist) {
-		t.Logf("%s is not on this branch; reading the copy in %s", guidePath, guideCopyPath)
-		b, err = os.ReadFile(guideCopyPath)
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,5 +352,73 @@ func TestAgentGuideCommandsExist(t *testing.T) {
 	got, err := os.ReadFile(guideCommandsPath)
 	if err != nil || string(got) != want {
 		t.Errorf("%s is stale; run go test ./internal/cli -run AgentGuide -update-agent-guide", guideCommandsPath)
+	}
+}
+
+// TestAgentGuideReachesEveryAgent checks that configure.sh renders the
+// guide once, as /etc/repose/AGENTS.md, and that every agent's
+// instructions name that file or a link to it (I-1758): no agent reads a
+// copy that can fall out of step.
+func TestAgentGuideReachesEveryAgent(t *testing.T) {
+	read := func(p string) string {
+		b, err := os.ReadFile(filepath.Join(imageDir, p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	conf := read("scripts/configure.sh")
+	pi := read("rootfs/etc/repose/pi-extension.js")
+	setup := read("rootfs/usr/local/bin/repose-agent-setup")
+	hooks := read("rootfs/etc/systemd/user/repose-agent-hooks.service")
+	install := read("scripts/install-agents.sh")
+	const guide = "/etc/repose/AGENTS.md"
+	for _, c := range []struct{ what, in, want string }{
+		{"the guide rendered to " + guide, conf, `"s/@playwrightVersion@/$pwv/g" > ` + guide + "\n"},
+		{"Claude Code's managed memory a link to it", conf, "ln -sfn " + guide + " /etc/claude-code/CLAUDE.md\n"},
+		{"agent-guide.md a link to it for one release", conf, "ln -sfn AGENTS.md /etc/repose/agent-guide.md\n"},
+		{"Codex developer_instructions rendered from it", conf, "printf 'developer_instructions = '; jq -Rs . " + guide + "\n"},
+		{"opencode instructions naming it", conf, `instructions: [ "` + guide + `" ]`},
+		{"the Gemini extension's context file AGENTS.md", conf, `contextFileName: "AGENTS.md"`},
+		{"the Gemini extension's AGENTS.md a link to it", conf, "ln -sfn " + guide + " /etc/repose/gemini-extension/AGENTS.md\n"},
+		{"the pi extension reading it", pi, `readFileSync("` + guide + `"`},
+		// A project's own file: Gemini CLI reads AGENTS.md as well as
+		// GEMINI.md, Codex falls back to CLAUDE.md (I-1758).
+		{"Gemini CLI reading a project's AGENTS.md", conf, `context: {fileName: ["AGENTS.md", "GEMINI.md"]}`},
+		{"Codex falling back to a project's CLAUDE.md", conf, `project_doc_fallback_filenames = ["CLAUDE.md"]`},
+		// Antigravity CLI loads plugins, not Gemini CLI extensions (I-1760).
+		{"the Antigravity plugin named repose", conf, `name: "repose"`},
+		{"the Antigravity plugin's always-on rule a link to it", conf, "ln -sfn " + guide + " /etc/repose/antigravity-plugin/rules/AGENTS.md\n"},
+		{"the Antigravity plugin's MCP servers", conf, "> /etc/repose/antigravity-plugin/mcp_config.json\n"},
+		{"the Antigravity plugin linked into the home", setup, `link_owned "$HOME/.gemini/config/plugins/repose" /etc/repose/antigravity-plugin`},
+		{"repose-agent-setup taking antigravity", setup, "  antigravity) setup_antigravity ;;\n"},
+		{"the link made at login", hooks, "ExecStart=/usr/local/bin/repose-agent-setup antigravity\n"},
+		// agy is installed and reports its turns (I-1762).
+		{"agy installed", install, `wrap agy "$lib/agy"`},
+		{"agy's self-update off", install, "export AGY_CLI_DISABLE_AUTO_UPDATE=true\n"},
+		{"agy's wrapper setup", setup, "  agy) setup_agy ;;\n"},
+		{"agy's prompt hook", conf, `PreInvocation: [ { type: "command", command: "repose-hook --agent agy" } ]`},
+		{"agy's end-of-turn hook", conf, `Stop: [ { type: "command", command: "repose-hook --agent agy" } ]`},
+		{"agy's hooks in the plugin", conf, "> /etc/repose/antigravity-plugin/hooks.json\n"},
+	} {
+		if !strings.Contains(c.in, c.want) {
+			t.Errorf("%s: no %q", c.what, c.want)
+		}
+	}
+	// Antigravity's user-level instructions are the user's, never written
+	// (I-243): ~/.gemini/config/{AGENTS,GEMINI}.md, ~/.gemini/{AGENTS,
+	// GEMINI}.md and ~/.gemini/config/rules/*.md.
+	userFiles := regexp.MustCompile(`\.gemini/(config/)?(AGENTS|GEMINI)\.md|\.gemini/config/rules/`)
+	for name, src := range map[string]string{"configure.sh": conf, "repose-agent-setup": setup, "install-agents.sh": install} {
+		if m := userFiles.FindString(src); m != "" {
+			t.Errorf("%s names %q, a file of the user's Antigravity setup", name, m)
+		}
+	}
+	// A copy is a second file to keep in step: every name but AGENTS.md
+	// is a link, and nothing writes into one.
+	for _, re := range []string{`\bcp [^\n]*(AGENTS|CLAUDE|GEMINI|agent-guide)\.md`, `> */etc/(claude-code/CLAUDE|repose/agent-guide|repose/gemini-extension/[A-Z]+|repose/antigravity-plugin/rules/[^ \n]+)\.md`, `gemini-extension/GEMINI\.md`} {
+		if m := regexp.MustCompile(re).FindString(conf); m != "" {
+			t.Errorf("configure.sh writes a copy of the guide: %q", m)
+		}
 	}
 }

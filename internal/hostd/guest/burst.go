@@ -2,8 +2,6 @@ package guest
 
 import (
 	"context"
-	"math"
-	"sort"
 	"sync"
 	"time"
 
@@ -11,19 +9,34 @@ import (
 	"github.com/heracraft/repose/internal/hostd/state"
 )
 
-// Burst cores (DECISIONS I-1126). A guest of each class boots with more
-// vCPUs than the class sells -- small 4, large 6, xl 8 -- and its cgroup
-// still starts at the base quota its class bought. This controller is the
-// only thing that raises the quota, and it raises it only while the whole
-// host's CPU stays under a gate. The cores a tenant pays for are never
-// taken away: no cap this file writes is ever below the base.
+// Burst cores (DECISIONS I-1126, reworked by I-1798). A guest of each
+// class boots with more vCPUs than the class sells -- tiny 2, small 4,
+// large 6, xl 8 -- and may use all of them whenever the host has the CPU.
+// What keeps a guest's base whole on a busy host is not a cap: it is the
+// guest's cgroup weight, which is proportional to the cores its class
+// sells (I-737), and the placement rule that never commits more base
+// cores than the host has (I-734). When the host has more demand than
+// CPU, the kernel divides it by weight every few milliseconds, so every
+// guest keeps at least its base and the rest goes by class; when it does
+// not, nobody waits. The cores a tenant pays for are never taken away.
 //
-// The gate is what keeps typing smooth. I-738 measured 0.5 busy guest
-// vCPUs per physical core at 2.7 ms p50 and 1.2 per core at 42 ms p90 on
-// host-01, and nothing between. BurstGateDefault sits at 0.75 of physical
-// cores, inside that unmeasured stretch, which is why the feature ships
-// off: the curve that sets this number is proposal §6.2 and has not been
-// run (staging is down, 2026-11-11).
+// I-1126 did this with a moving cpu.max instead: every guest held at its
+// base and raised once a second while the whole host stayed under a gate.
+// A cap is enforced per 100 ms period, so a large whose six vCPUs ran
+// together spent its 200 ms in 33 and froze for the other 67, on a host
+// that was two-thirds idle; every command in every guest paid it
+// (2026-11-30, docs/research/cpu-share-2026-11-30.md).
+//
+// A cap is still written where a guest must not burst: an account past
+// its period's allowance (SetBurst, I-1128) and a resting guest (I-818).
+// It carries cpu.max.burst equal to its quota, so the guest's average is
+// held to its base without freezing it on a spike (hostinfo.SetCgroupCPUMax).
+//
+// The loop reads every running guest's CPU time once a second, which is
+// what meters burst for billing (I-1128), and reconciles each guest's
+// cpu.max with what it should be, reading it back where it can: a daemon
+// reload re-asserts the unit's own CPUQuota, the base, and the next tick
+// lifts it again.
 
 // FeatureBurst is the Hello feature that says this host boots guests at
 // their class ceiling and runs the controller. An api sends no SetBurst
@@ -31,38 +44,22 @@ import (
 // its base, exactly as before.
 const FeatureBurst = "burst"
 
-// BurstGateDefault is the share of a host's physical cores that may be
-// busy before burst stops: the proposal's starting number, UNMEASURED.
-// Above the gate every cap goes to its base in one tick.
-const BurstGateDefault = 0.75
-
-// BurstTick is how often the controller reads the host and writes caps.
-// One second bounds how long the host stays above the gate after base use
-// rises, which is the failure that matters; the raise is slow on purpose.
+// BurstTick is how often the controller reads the guests' CPU time and
+// reconciles their caps.
 const BurstTick = time.Second
 
-// BurstRiseMillicores is the most one guest's cap may rise in one tick.
-// Cut at once, raise slowly: a host over the line is bounded at about a
-// second, and a guest that starts a build reaches its ceiling in a few.
-const BurstRiseMillicores = 1000
-
-// burstHungryNum/Den is the share of its current cap a guest must have
-// used in the last tick to be offered more: 90 percent. A guest under it
-// is not asking for cores, and giving it headroom takes them from one
-// that is.
-const burstHungryNum, burstHungryDen = 9, 10
+// capUnlimited is the millicores value that means "no cap": cpu.max is
+// "max". hostinfo.SetCgroupCPUMax and CgroupCPUMax both speak it.
+const capUnlimited = 0
 
 // burstState is the controller's memory between ticks.
 type burstState struct {
 	mu sync.Mutex
 	// capMilli is each running guest's cap as the controller last wrote
-	// it, in thousandths of a core.
+	// it, in thousandths of a core; capUnlimited for none.
 	capMilli map[string]uint64
-	// usedUsec is each guest's last cpu.stat usage_usec, and hostUsec the
-	// root cgroup's.
+	// usedUsec is each guest's last cpu.stat usage_usec.
 	usedUsec map[string]uint64
-	hostUsec uint64
-	hostSeen bool
 	// allowed is the api's per-guest burst permission (SetBurst): false
 	// once an account has used its period's allowance with overage off.
 	// A guest absent from the map is allowed, which is the state a host
@@ -121,10 +118,8 @@ func (m *Manager) SetBurstAllowed(guestID string, allowed bool) {
 	m.burst.mu.Lock()
 	m.burst.allowed[guestID] = allowed
 	m.burst.mu.Unlock()
-	if !allowed {
-		if g, err := m.d.State.GetGuest(guestID); err == nil && g != nil && g.State == StateRunning {
-			m.writeBurstCap(guestID, uint64(Classes[g.Class].VCPUs)*1000)
-		}
+	if g, err := m.d.State.GetGuest(guestID); err == nil && g != nil && g.State == StateRunning {
+		m.writeBurstCap(guestID, m.burstCapFor(g))
 	}
 }
 
@@ -142,15 +137,28 @@ func (m *Manager) BurstNSDelta(guestID string) uint64 {
 	return v
 }
 
-// BurstCapMillicores is the cap the controller last wrote for a guest, in
-// thousandths of a core; 0 when it has written none.
+// BurstCapMillicores is the most CPU the guest may use now, in
+// thousandths of a core: its class ceiling when it runs uncapped, its base
+// when it is held there, 0 when the controller has written nothing for it.
+// It is GuestSample.burst_cap_millicores.
 func (m *Manager) BurstCapMillicores(guestID string) uint64 {
 	if m.burst == nil {
 		return 0
 	}
 	m.burst.mu.Lock()
-	defer m.burst.mu.Unlock()
-	return m.burst.capMilli[guestID]
+	v, ok := m.burst.capMilli[guestID]
+	m.burst.mu.Unlock()
+	if !ok {
+		return 0
+	}
+	if v != capUnlimited {
+		return v
+	}
+	g, err := m.d.State.GetGuest(guestID)
+	if err != nil || g == nil {
+		return 0
+	}
+	return uint64(Classes[g.Class].CeilingVCPUs) * 1000
 }
 
 // forgetBurst drops a gone guest's controller state, so a destroyed id
@@ -167,10 +175,10 @@ func (m *Manager) forgetBurst(guestID string) {
 	m.burst.mu.Unlock()
 }
 
-// BurstResetAll puts every running guest at its base cap. hostd calls it
-// once at start, before the first tick: a hostd that died with caps raised
-// left them raised, and the host must not stay oversubscribed across a
-// restart that is meant to be invisible.
+// BurstResetAll puts every running guest where it belongs at hostd's
+// start, before the first tick: uncapped when it may burst, at its base
+// when its account is past the allowance or it is resting. A hostd that
+// died between a SetBurst and its write leaves nothing behind this.
 func (m *Manager) BurstResetAll(ctx context.Context) {
 	if m.burst == nil {
 		return
@@ -185,11 +193,11 @@ func (m *Manager) BurstResetAll(ctx context.Context) {
 		if g.State != StateRunning {
 			continue
 		}
-		if m.writeBurstCap(g.GuestID, uint64(Classes[g.Class].VCPUs)*1000) {
+		if m.writeBurstCap(g.GuestID, m.burstCapFor(g)) {
 			n++
 		}
 	}
-	m.d.Log.Info("burst caps reset to base", "event", "burst", "count", n)
+	m.d.Log.Info("burst caps set", "event", "burst", "count", n)
 }
 
 // BurstLoop runs the controller until ctx ends. Nothing runs on a host
@@ -208,22 +216,24 @@ func (m *Manager) BurstLoop(ctx context.Context) {
 	}
 }
 
-// burstGuest is one running guest as a tick sees it.
-type burstGuest struct {
-	id       string
-	class    string
-	base     uint64 // millicores the class sells
-	ceiling  uint64 // millicores the class may reach
-	weight   uint64 // the class's cgroup weight (I-737), which ranks who gets headroom
-	cap      uint64 // the cap in force now
-	used     uint64 // millicores used over the last tick
-	mayBurst bool   // the api allows it and it is not resting
-	eligible bool   // mayBurst, and it used 90 percent of its cap
+// burstCapFor is the cap a running guest should have: none while it may
+// burst, its base while its account is past the allowance (I-1128) or it
+// is resting (I-818), and its base on a class with no ceiling above it.
+func (m *Manager) burstCapFor(g *state.Guest) uint64 {
+	class := Classes[g.Class]
+	base := uint64(class.MilliVCPUs)
+	if class.CeilingVCPUs*1000 <= class.MilliVCPUs {
+		return base
+	}
+	if !m.BurstAllowed(g.GuestID) || m.restingMark(g.GuestID) != nil {
+		return base
+	}
+	return capUnlimited
 }
 
-// BurstTickOnce is one pass of the controller: read the host and every
-// running guest's CPU time, count the burst each used, and write the caps
-// the gate allows. Exported so a test can drive it tick by tick.
+// BurstTickOnce is one pass of the controller: count the CPU time each
+// running guest used above its base (I-1128) and put each guest's cap
+// where burstCapFor says. Exported so a test can drive it tick by tick.
 func (m *Manager) BurstTickOnce(ctx context.Context) {
 	if m.burst == nil || m.d.CgroupCPUUsage == nil || m.d.SetCgroupCPUMax == nil {
 		return
@@ -234,187 +244,64 @@ func (m *Manager) BurstTickOnce(ctx context.Context) {
 		m.d.Log.Error("burst: state read failed", "event", "burst", "err", err.Error())
 		return
 	}
-	hostUsec, herr := m.d.CgroupCPUUsage("/")
-	if herr != nil {
-		// Without the host's own figure there is no gate, and a
-		// controller that cannot see the host must not hand out cores.
-		m.d.Log.Warn("burst: host cpu.stat unread", "event", "burst", "err", herr.Error())
-		m.burstAllToBase(gs)
-		return
-	}
-
 	m.burst.mu.Lock()
 	dt := time.Duration(0)
 	if !m.burst.last.IsZero() {
 		dt = now.Sub(m.burst.last)
 	}
-	hostDelta := uint64(0)
-	if m.burst.hostSeen {
-		hostDelta = counterDelta(m.burst.hostUsec, hostUsec)
-	}
-	m.burst.hostUsec, m.burst.hostSeen = hostUsec, true
 	m.burst.last = now
-	first := dt <= 0
 	m.burst.mu.Unlock()
-
-	// The first tick after a start has no interval to divide by, so it
-	// only takes the baselines.
-	if first {
-		for _, g := range gs {
-			if g.State != StateRunning {
-				continue
-			}
-			if v, err := m.d.CgroupCPUUsage(GuestCgroup(g.GuestID)); err == nil {
-				m.burst.mu.Lock()
-				m.burst.usedUsec[g.GuestID] = v
-				m.burst.mu.Unlock()
-			}
-		}
-		return
-	}
 	dtUsec := uint64(dt.Microseconds())
-	if dtUsec == 0 {
-		return
-	}
 
-	var list []burstGuest
-	var sumBurstMilli uint64
 	for _, g := range gs {
 		if g.State != StateRunning {
 			m.forgetBurstUsage(g.GuestID)
 			continue
 		}
-		class := Classes[g.Class]
-		base := uint64(class.MilliVCPUs)
-		ceiling := uint64(class.CeilingVCPUs) * 1000
-		if ceiling < base {
-			ceiling = base
-		}
+		m.reconcileBurstCap(g.GuestID, m.burstCapFor(g))
+
 		v, err := m.d.CgroupCPUUsage(GuestCgroup(g.GuestID))
 		if err != nil {
-			// A guest whose cgroup cannot be read is left at its base:
-			// its own time is invisible, so it is also missing from the
-			// host figure's correction below, and guessing either way
-			// hands out cores against an unknown.
-			m.writeBurstCap(g.GuestID, base)
 			continue
 		}
+		base := uint64(Classes[g.Class].MilliVCPUs)
 		m.burst.mu.Lock()
 		prev, seen := m.burst.usedUsec[g.GuestID]
 		m.burst.usedUsec[g.GuestID] = v
-		capMilli, capSeen := m.burst.capMilli[g.GuestID]
-		allowed, allowedSeen := m.burst.allowed[g.GuestID]
-		if !allowedSeen {
-			// The api's standing answer, from bbolt: a hostd restart
-			// must not hand an account past its allowance its cores
-			// back before the api's next hourly tick (I-1128).
-			allowed = !g.BurstDenied
-			m.burst.allowed[g.GuestID] = allowed
-		}
-		var usedMilli uint64
-		if seen {
-			d := counterDelta(prev, v)
-			usedMilli = d * 1000 / dtUsec
-			if d*1000 > base*dtUsec {
-				// Burst is time above the base share, counted each tick
-				// rather than from a minute's average: a guest that uses
-				// three cores for thirty seconds and none for thirty
-				// averages 1.5, which bills a small for half what it
-				// used (proposal §8, DECISIONS I-1128).
+		if seen && dtUsec > 0 {
+			// Burst is time above the base share, counted each tick
+			// rather than from a minute's average: a guest that uses
+			// three cores for thirty seconds and none for thirty
+			// averages 1.5, which bills a small for half what it used
+			// (proposal §8, DECISIONS I-1128).
+			if d := counterDelta(prev, v); d*1000 > base*dtUsec {
 				m.burst.burstNS[g.GuestID] += d*1000 - base*dtUsec
 			}
 		}
 		m.burst.mu.Unlock()
-		if !capSeen {
-			capMilli = base
-		}
-		if usedMilli > base {
-			sumBurstMilli += usedMilli - base
-		}
-		mayBurst := allowed && m.restingMark(g.GuestID) == nil
-		list = append(list, burstGuest{
-			id: g.GuestID, class: g.Class, base: base, ceiling: ceiling,
-			weight: uint64(class.MilliVCPUs) * CPUWeightPerVCPU / 1000,
-			cap:    capMilli, used: usedMilli, mayBurst: mayBurst,
-			eligible: mayBurst && ceiling > base && usedMilli*burstHungryDen >= capMilli*burstHungryNum,
-		})
-	}
-
-	// The host's busy cores over the tick, and the headroom the gate
-	// leaves once the burst already running is given back: burst is what
-	// may be taken away, so it does not count against the gate when
-	// deciding how much there is.
-	hostMilli := hostDelta * 1000 / dtUsec
-	targetMilli := uint64(math.Round(m.burstGate() * float64(m.cfg.Cores) * 1000))
-	baseMilli := uint64(0)
-	if hostMilli > sumBurstMilli {
-		baseMilli = hostMilli - sumBurstMilli
-	}
-	headroom := uint64(0)
-	if targetMilli > baseMilli {
-		headroom = targetMilli - baseMilli
-	}
-
-	if headroom == 0 {
-		for _, g := range list {
-			m.writeBurstCap(g.id, g.base)
-		}
-		m.gateMetric(false)
-		return
 	}
 	m.gateMetric(true)
-
-	// Hungry guests share the headroom in proportion to their class
-	// weight, so on a busy host a Pro guest's burst ranks above a Plus
-	// guest's and a Plus above a Solo's, which is free: the weights are
-	// I-737's and the base share never loses to another guest's burst.
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].weight != list[j].weight {
-			return list[i].weight > list[j].weight
-		}
-		return list[i].id < list[j].id
-	})
-	var totalWeight uint64
-	for _, g := range list {
-		if g.eligible {
-			totalWeight += g.weight
-		}
-	}
-	for _, g := range list {
-		want := g.base
-		if g.eligible && totalWeight > 0 {
-			want = g.base + headroom*g.weight/totalWeight
-		} else if g.eligible {
-			want = g.base
-		} else if g.cap > g.base {
-			// Not hungry, and not forbidden: keep what it holds rather
-			// than take cores from a guest between two bursts. A guest
-			// that is forbidden or resting is cut to its base.
-			want = g.cap
-			if g.ceiling <= g.base || !g.mayBurst {
-				want = g.base
-			}
-		}
-		if want > g.cap+BurstRiseMillicores {
-			want = g.cap + BurstRiseMillicores
-		}
-		if want > g.ceiling {
-			want = g.ceiling
-		}
-		if want < g.base {
-			want = g.base
-		}
-		m.writeBurstCap(g.id, want)
-	}
 }
 
-// burstGate is the share of physical cores that may be busy before burst
-// stops.
-func (m *Manager) burstGate() float64 {
-	if m.cfg.BurstGate > 0 {
-		return m.cfg.BurstGate
+// reconcileBurstCap writes want when the guest's cpu.max is not already
+// it: read back from the cgroup where hostd can, so a daemon reload that
+// put the unit's base back is undone, and from the controller's memory
+// where it cannot.
+func (m *Manager) reconcileBurstCap(guestID string, want uint64) {
+	if m.d.CgroupCPUMax != nil {
+		if cur, err := m.d.CgroupCPUMax(GuestCgroup(guestID)); err == nil {
+			m.burst.mu.Lock()
+			last, seen := m.burst.capMilli[guestID]
+			m.burst.mu.Unlock()
+			if cur == want && seen && last == want {
+				return
+			}
+			if cur != want {
+				m.forgetBurstCap(guestID)
+			}
+		}
 	}
-	return BurstGateDefault
+	m.writeBurstCap(guestID, want)
 }
 
 func (m *Manager) gateMetric(open bool) {
@@ -428,17 +315,6 @@ func (m *Manager) gateMetric(open bool) {
 	m.d.Metrics.BurstGateOpen.Set(v)
 }
 
-// burstAllToBase cuts every running guest to its base, the state the
-// controller falls back to whenever it cannot see what it needs.
-func (m *Manager) burstAllToBase(gs []*state.Guest) {
-	for _, g := range gs {
-		if g.State == StateRunning {
-			m.writeBurstCap(g.GuestID, uint64(Classes[g.Class].VCPUs)*1000)
-		}
-	}
-	m.gateMetric(false)
-}
-
 func (m *Manager) forgetBurstUsage(guestID string) {
 	m.burst.mu.Lock()
 	delete(m.burst.usedUsec, guestID)
@@ -446,8 +322,15 @@ func (m *Manager) forgetBurstUsage(guestID string) {
 	m.burst.mu.Unlock()
 }
 
-// writeBurstCap writes a guest's cpu.max when it differs from the cap in
-// force, and records it. It reports whether it wrote.
+func (m *Manager) forgetBurstCap(guestID string) {
+	m.burst.mu.Lock()
+	delete(m.burst.capMilli, guestID)
+	m.burst.mu.Unlock()
+}
+
+// writeBurstCap writes a guest's cpu.max when it differs from the cap the
+// controller last wrote, and records it; milli is capUnlimited for none.
+// It reports whether it wrote.
 func (m *Manager) writeBurstCap(guestID string, milli uint64) bool {
 	if m.burst == nil || m.d.SetCgroupCPUMax == nil {
 		return false

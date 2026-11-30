@@ -6,12 +6,13 @@ import (
 	"strings"
 
 	"github.com/heracraft/repose/internal/api/ops"
+	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/multiplexer"
 )
 
 // startableAgents are the agents a machine ships and the dashboard may
 // start (docs/features/agents.md), hostd's guest.StartAgentAgents.
-var startableAgents = []string{"claude", "opencode", "codex", "gemini", "pi"}
+var startableAgents = []string{"claude", "opencode", "codex", "gemini", "agy", "pi"}
 
 // agentChoice reads `agent` and `remote_control` off a body: the agent
 // asked for, else def; remote control only for Claude Code, whose
@@ -31,6 +32,33 @@ func agentChoice(asked *string, def string, remoteControl bool) (string, error) 
 		return "", withDetail(errf("invalid", "remote_control is Claude Code's; it needs agent claude"), map[string]any{"reason": "remote_control"})
 	}
 	return agent, nil
+}
+
+// MsgNoAgyOnNix is the refusal of agy on a machine that runs the NixOS
+// base, which never ships it (DECISIONS I-1762): only a machine on the
+// Ubuntu base has it.
+const MsgNoAgyOnNix = "Antigravity CLI is only on the Ubuntu base, and this machine runs the older NixOS base."
+
+// MsgNoAgyForNewNix is the same refusal for a machine not made yet, on
+// an account whose new machines run the NixOS base (review pass 1).
+const MsgNoAgyForNewNix = "Antigravity CLI is only on the Ubuntu base, and new machines here run the older NixOS base. Choose another agent."
+
+// agentOnRuntime refuses an agent the machine's runtime does not ship:
+// agy on a nix (NixOS) machine. runtime is the project's guest_runtime.
+func agentOnRuntime(agent, runtime string) error {
+	if agent == "agy" && store.NormalizeRuntime(runtime) != store.RuntimeErofs {
+		return withDetail(errf("invalid", MsgNoAgyOnNix), map[string]any{"reason": "agent_not_on_base"})
+	}
+	return nil
+}
+
+// agentOnNewRuntime is agentOnRuntime for a create, worded for a machine
+// that does not exist yet.
+func agentOnNewRuntime(agent, runtime string) error {
+	if agent == "agy" && store.NormalizeRuntime(runtime) != store.RuntimeErofs {
+		return withDetail(errf("invalid", MsgNoAgyForNewNix), map[string]any{"reason": "agent_not_on_base"})
+	}
+	return nil
 }
 
 // startAgent is POST /projects/{id}/agents (DECISIONS I-1702): start an
@@ -56,6 +84,9 @@ func (s *Server) startAgent(w http.ResponseWriter, r *http.Request) error {
 	}
 	agent, err := agentChoice(body.Agent, p.AgentDefault, body.RemoteControl)
 	if err != nil {
+		return err
+	}
+	if err := agentOnRuntime(agent, p.GuestRuntime); err != nil {
 		return err
 	}
 	if multiplexer.Normalize(p.Multiplexer) == multiplexer.Herdr {

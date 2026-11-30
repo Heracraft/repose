@@ -53,6 +53,7 @@ Where a row names two sections, the first is the common cause.
 | **A host** | |
 | Kernel `Oops`, `BUG:` or a taint | "KernelOops" — read its first two steps before searching anything |
 | Memory or CPU pressure | "HostMemory80", "HostCPUSaturated" |
+| Commands in machines stall at random while the host is mostly idle | "Guests throttled on a quiet host" |
 | The thin pool is full, inactive or unmonitored | "PoolUnavailable", then "PoolFull" |
 | The Nix store is filling | "StoreFull" |
 | It will not boot | "Host does not boot" (needs the console password: "Console access (host and edge)") |
@@ -62,7 +63,6 @@ Where a row names two sections, the first is the common cause.
 | A user says their account is suspended | the section titled `api: user reports "account suspended"` |
 | A customer disputes a charge | "Customer disputes a charge" |
 | **A release** | |
-| `repose host add` printed `fetching the appliance image` and then `the server answered 404` | "The Mac appliance image and install line" — the image the CLI pins is not published; `ops/dev/release-assets` names it |
 | `install.sh` downloads `repose_appliance-…` or any name without a `v`, or `repose version update` refuses the latest release | "Only a CLI release is latest" in `RELEASE.md` — `gh release edit <newest v0.1.N> --latest` |
 | **Infrastructure** | |
 | An apply hangs on the state lock | "OpenTofu state lock stuck" |
@@ -239,62 +239,16 @@ See `../workstreams/11-infra-opentofu.md` §5 "Adding a host". Then
 `repose-admin hosts list` shows `ready`, and `repose-admin hosts smoke
 <host>` creates, starts, snapshots and destroys a throwaway guest.
 
-### The Mac appliance image and install line (DECISIONS I-1376, I-1380)
+### The Mac install line (DECISIONS I-1380, I-1684)
 
-Once per appliance release, so `repose host add` prints a line that
-works:
-
-1. Build the image on an aarch64 builder with KVM (the Mac's appliance
-   VM, `docs/ops/DEV-BOX.md` "aarch64 builds"), from main's head in a
-   clean checkout, never from a branch, since the image carries hostd:
-   `nix build ./nix#packages.aarch64-linux.mac-appliance-image`; the
-   result is `repose-appliance.raw.gz`. The builder VM needs memory
-   beyond its own: disko boots a qemu VM of `disko.memSize` (4 GiB for
-   this image) inside it, and a 6 GiB builder had that inner qemu
-   OOM-killed (2026-11-19), which reads as a build error; 18 GiB built
-   it. `/dev/kvm` in the builder resets to 0660 at every boot; `chmod
-   666 /dev/kvm` first, or the inner VM falls back to TCG silently and
-   the build takes an hour. Keep the result rooted (`nix build -o`) and
-   copy it off the builder before any garbage collection: the only
-   production image was collected on 2026-11-19 and rebuilt while a
-   release waited.
-2. Publish it with its checksum where `repose host add` fetches it: a
-   GitHub release of this repository, tag `appliance-<version>`, assets
-   `repose-appliance-aarch64.raw.gz` and `repose-appliance-aarch64.raw.gz.sha256`
-   (`sha256sum repose-appliance.raw.gz | sed 's/ .*//'`), **with
-   `--latest=false`**:
-
-   ```
-   gh release create appliance-<version> --latest=false --title appliance-<version> \
-     --notes "The Mac appliance image <version> (docs/ops/RUNBOOK.md)." \
-     repose-appliance-aarch64.raw.gz repose-appliance-aarch64.raw.gz.sha256
-   ```
-
-   `https://repose.run/install.sh` and `repose version update` resolve
-   `latest` by following GitHub's `releases/latest` redirect and build
-   the CLI archive name from that tag; an appliance release that becomes
-   "latest" sends every install on every platform to a tag with no CLI
-   archives, and they 404 (appliance-2026.11.19 did this for 26 minutes
-   on 2026-11-19 until `gh release edit v0.1.51 --latest` moved it
-   back). Another home is a CLI release with `applianceURL` changed in
-   `internal/cli/appliance.go`, or `REPOSE_APPLIANCE_URL` on the Mac.
-3. `ops/dev/release-assets --appliance <version>` prints `200` for the
-   image and its checksum, fetched with no credentials as a customer's
-   Mac fetches them, for everything else the CLI fetches, and that
-   `releases/latest` still points at the CLI tag. It exits 1 naming what
-   does not answer; nothing below happens until it is green (DECISIONS
-   I-1398: v0.1.51 shipped pinning a version this step would have
-   refused).
-4. Bump `applianceVersion` in `internal/cli/appliance.go` to that
-   version; it ships with the next CLI release. Run the same check on
-   the branch before opening its PR (`ops/dev/release-assets --cli none
-   --install none --guest none --hostd none`); `release.yml` refuses a
-   version that is not published.
-5. Record the line once, if it is not recorded:
-   `repose-admin hosts install-command 'repose host add --join %s'`.
-   The hub settings `repose-admin edge init` recorded are what let
-   `POST /hosts` mint the machine's place on the hub; without them the
-   bundle is the token alone and a Mac cannot register.
+The Mac's bundle is published by an `appliance-<version>` tag
+(`docs/ops/RELEASE.md`). Design 1's appliance image is no longer built
+or published (I-1776); its releases stay up for the CLIs that pin them.
+Record the install line once, if it is not recorded:
+`repose-admin hosts install-command 'repose host add --join %s'`. The hub
+settings `repose-admin edge init` recorded are what let `POST /hosts`
+mint the machine's place on the hub; without them the bundle is the token
+alone and a Mac cannot register.
 
 ### Observability
 
@@ -380,6 +334,32 @@ Reserved memory on a host is above 80 percent.
    ("Waitlist growing"); memory at 80 percent on one host says nothing
    about seats, which count the whole fleet and on an `ls`-line host are
    as likely to be bound by its cores as by its memory.
+
+## Guests throttled on a quiet host
+
+Every command in a machine, `cat` included, now and then waits tens of
+milliseconds, on a host whose CPU is mostly idle. On a burst host
+(`--burst` in hostd's ExecStart) this was I-1126's cap: a guest held at
+its base froze for the rest of each 100 ms period once its vCPUs spent
+the quota together. Since I-1798 a guest allowed to burst has no cap and
+a busy host is shared by class weight (`docs/research/cpu-share-2026-11-30.md`).
+
+1. On the host, for the guest's unit: `cat
+   /sys/fs/cgroup/guests.slice/guest@<id>.service/cpu.max` and
+   `grep nr_throttled .../cpu.stat` twice, 10 s apart. `max 100000` with
+   `nr_throttled` not moving is not the limiter: look at the nested
+   virtualisation and virtiofs costs in the research note instead.
+2. A number instead of `max` is right for a guest whose account is past
+   its period's burst allowance (the api's hourly job sent SetBurst
+   allowed=false; hostd keeps it in bbolt and reports `burst_denied` in
+   Hello) and for a resting guest; `cpu.max.burst` then equals the quota, so the
+   guest does not freeze on a spike. On any other guest, hostd's loop is
+   not running: `journalctl -u hostd | grep 'burst caps set'` shows its
+   start, and `systemctl restart hostd` restarts it with the guests left
+   running. The loop also undoes a daemon reload within a second.
+3. To go back to I-1126's controller, switch the host to its previous
+   generation ("Switch a host to main", with the earlier closure); that
+   hostd puts every guest at its base at its start.
 
 ## HostCPUSaturated
 

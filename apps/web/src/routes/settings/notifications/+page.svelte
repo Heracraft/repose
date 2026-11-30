@@ -395,7 +395,7 @@
 						<option value={String(h.value)}>{h.label}</option>
 					{/each}
 				</select>
-				<p class="field-note">A question or a stopped agent is never held.</p>
+				<p class="field-note">A question is never held.</p>
 			</div>
 		</section>
 

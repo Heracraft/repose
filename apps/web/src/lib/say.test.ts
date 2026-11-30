@@ -2,20 +2,21 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '$lib/api/errors';
-import { TEXT_CAP, sayRefusal } from './say';
+import { TEXT_CAP, failedProblem, machineProblem, sayRefusal, shortProblem } from './say';
 
 const repo = join(__dirname, '..', '..', '..', '..');
 const guestSource = readFileSync(join(repo, 'internal', 'guestd', 'sample', 'say.go'), 'utf8');
 const apiSource = readFileSync(join(repo, 'internal', 'api', 'http', 'say.go'), 'utf8');
 const serviceSource = readFileSync(join(repo, 'internal', 'api', 'say', 'say.go'), 'utf8');
 
-/** The five refusal reasons internal/api/http/say.go's sayErr can send. */
+/** The six refusal reasons internal/api/http/say.go's sayErr can send. */
 const REASONS = [
 	'text_too_long',
 	'not_running',
 	'machine_unreachable',
 	'no_agent',
-	'several_agents'
+	'several_agents',
+	'at_dialog'
 ] as const;
 
 function refusal(reason: string, code = 'conflict'): ApiError {
@@ -31,8 +32,9 @@ describe('sayRefusal', () => {
 		for (const reason of REASONS) {
 			const text = sayRefusal(
 				refusal(reason, reason === 'several_agents' ? 'invalid' : 'conflict')
-			);
+			)?.text;
 			expect(text, reason).toBeTruthy();
+			if (reason === 'at_dialog') continue;
 			expect(text, reason).not.toContain('the api said something else');
 		}
 	});
@@ -42,8 +44,46 @@ describe('sayRefusal', () => {
 	// browser may carry one.
 	it('never shows a command-line flag', () => {
 		for (const reason of REASONS) {
-			expect(sayRefusal(refusal(reason, 'invalid'))).not.toContain('--');
+			expect(sayRefusal(refusal(reason, 'invalid'))?.text).not.toContain('--');
 		}
+	});
+
+	// cr-say P3-5, I-1764: the machine's sentence names the dialog and the
+	// command that reaches it; the dashboard has no terminal of its own.
+	// rv-web P2-3, P3-2: the command is lifted out to be shown as code with
+	// a Copy button, and the window's name keeps its lower case.
+	it('passes the machine sentence for a dialog through, its command apart', () => {
+		const err = new ApiError(
+			{
+				code: 'conflict',
+				message:
+					'claude is asking you a question in its terminal, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again',
+				detail: { reason: 'at_dialog' }
+			},
+			409,
+			null
+		);
+		expect(sayRefusal(err)).toEqual({
+			text: 'claude is asking you a question in its terminal, so your message was not typed. Answer it with the command below, then send the message again.',
+			command: 'repose attach todo-app -w claude'
+		});
+	});
+
+	// cr-say second pass P3-d: a windowless Claude with no inbox is refused
+	// in the machine's words, not as an agent that stopped.
+	it('says a windowless agent with no inbox runs outside a terminal', () => {
+		const err = new ApiError(
+			{
+				code: 'conflict',
+				message: 'claude runs outside a terminal repose can type into',
+				detail: { reason: 'no_agent' }
+			},
+			409,
+			null
+		);
+		expect(sayRefusal(err)).toEqual({
+			text: 'claude runs outside a terminal repose can type into.'
+		});
 	});
 
 	it('leaves anything it does not know to the caller', () => {
@@ -75,6 +115,87 @@ describe('sayRefusal', () => {
 	it('is load-bearing: the api still passes a sentence naming --agent through', () => {
 		expect(guestSource).toContain('Name one with --agent');
 		expect(apiSource).toContain('agentErr.Detail');
+	});
+});
+
+// rv-web P3-2: "Agy is asking…" read as a name; every agent's name is its
+// binary's, in lower case, at the start of a sentence too.
+describe('machineProblem', () => {
+	it('keeps an agent name in lower case and ends with one full stop', () => {
+		expect(machineProblem('agy has not finished starting...')).toEqual({
+			text: 'agy has not finished starting.'
+		});
+		expect(machineProblem('')).toBeUndefined();
+	});
+
+	// Pinned to the machine's words (internal/guestd/sample/say.go
+	// atDialog): each dialog sentence carries the attach command in
+	// backticks, which is what is lifted out.
+	it('finds the command in every dialog sentence the machine sends', () => {
+		const lines = [...guestSource.matchAll(/Errf\(CodeAtDialog, "([^"]+)"/g)].map((m) => m[1]);
+		expect(lines.length).toBeGreaterThanOrEqual(4);
+		expect(guestSource).toContain('attach := "`repose attach " + slug + " -w " + window + "`"');
+		for (const l of lines) {
+			const p = machineProblem(
+				l.replace('%s', 'agy').replace('%s', '`repose attach todo-app -w agy`')
+			);
+			expect(p?.command, l).toBe('repose attach todo-app -w agy');
+			expect(p?.text, l).toMatch(/^agy .*the command below, then send the message again\.$/);
+		}
+	});
+});
+
+// rv-web P3-7, I-1784: a failed message says why after a reload, from
+// GET /says's reason and detail.
+describe('failedProblem', () => {
+	it('says why a message was dropped at the end of a turn', () => {
+		expect(
+			failedProblem({
+				reason: 'not_prompted',
+				detail:
+					'claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again'
+			})
+		).toEqual({
+			text: 'claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with the command below, then send the message again.',
+			command: 'repose attach todo-app -w claude'
+		});
+		expect(
+			failedProblem({ reason: 'not_prompted', detail: 'claude closed before your message went in' })
+		).toEqual({ text: 'claude closed before your message went in.' });
+	});
+
+	it('has words for every reason the list sends, and none with a flag', () => {
+		// internal/api/say/say.go listReason.
+		const fn = serviceSource.slice(serviceSource.indexOf('func listReason'));
+		const body = fn.slice(0, fn.indexOf('\n}\n'));
+		const reasons = [...body.matchAll(/return "(\w+)"/g)].map((m) => m[1]);
+		expect(reasons.sort()).toEqual(['machine_unreachable', 'no_agent', 'several_agents']);
+		for (const reason of [...reasons, 'at_dialog']) {
+			const p = failedProblem({
+				reason,
+				detail: '2 agents are running: claude, codex. Name one with --agent'
+			});
+			if (reason === 'at_dialog') continue;
+			expect(p?.text, reason).toBeTruthy();
+			expect(p?.text, reason).not.toContain('--');
+		}
+		expect(failedProblem({})).toBeUndefined();
+	});
+});
+
+// rv-web pass 2 P3-5: an older failed message keeps what was in the way
+// and drops the instruction and the command.
+describe('shortProblem', () => {
+	it('keeps what was in the way, without the instruction or the command', () => {
+		expect(
+			shortProblem({
+				text: 'claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with the command below, then send the message again.',
+				command: 'repose attach todo-app -w claude'
+			})
+		).toEqual({ text: 'claude is asking whether you trust the folder it started in.' });
+		expect(shortProblem({ text: 'claude closed before your message went in.' })).toEqual({
+			text: 'claude closed before your message went in.'
+		});
 	});
 });
 

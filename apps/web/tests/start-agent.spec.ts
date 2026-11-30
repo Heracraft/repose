@@ -51,6 +51,9 @@ test('with no machine to go by, New project asks which agent and the machine sta
 	await expect(form).toBeVisible();
 	const agent = form.getByLabel('Agent');
 	await expect(agent).toHaveValue('claude');
+	// New machines here run the NixOS base, which has no Antigravity CLI
+	// (review pass 1, rv-web P2-2).
+	await expect(agent.locator('option[value="agy"]')).toHaveCount(0);
 	await shots(page, 'new-project-asks-agent');
 	await agent.selectOption('codex');
 	await expect(form.getByTestId('nm-summary')).toContainText('starts Codex');
@@ -93,6 +96,26 @@ test('a running machine with no agent has Start agent, and a second start says i
 	await under.getByRole('button', { name: 'Start agent' }).click();
 	await expect(page.getByTestId('agents-card')).toContainText('pi');
 	await shots(page, 'start-agent-two');
+	// A NixOS machine has no Antigravity CLI to offer (I-1762).
+	await expect(under.getByLabel('Agent').locator('option[value="agy"]')).toHaveCount(0);
+});
+
+test('a machine on the Ubuntu base starts Antigravity CLI', async ({ page }) => {
+	const suffix = Math.random().toString(36).slice(2, 8);
+	const res = await fetch(`${apiURLFromEnv()}/projects`, {
+		method: 'POST',
+		headers: { Authorization: 'Bearer playwright', 'Content-Type': 'application/json' },
+		body: JSON.stringify({ name: `agy-${suffix}`, class: 'large', guest_runtime: 'erofs' })
+	});
+	expect(res.ok).toBe(true);
+	const p = await res.json();
+	litter.push(p.id);
+	await page.goto(`/projects/${p.id}`);
+	const start = page.getByTestId('start-agent');
+	await start.getByLabel('Agent').selectOption('agy');
+	await expect(start.getByLabel('Agent').locator('option:checked')).toHaveText('Antigravity CLI');
+	await start.getByRole('button', { name: 'Start agent' }).click();
+	await expect(page.getByTestId('agents-card')).toContainText('agy');
 });
 
 test('a stopped machine offers no Start agent', async ({ page }) => {

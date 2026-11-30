@@ -35,7 +35,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: the launcher builds, signed with the virtualization entitlement
@@ -70,7 +70,10 @@ jobs:
       - name: go test internal/cli, the laptop side
         if: ${{ !cancelled() }}
         run: |
-          files="appliance cert certrefusal config configerofs configmenu devx_errors docs exitcode_login host_add_json hostrestart hosts login machost repoconfig version versionupdate"
+          files="macshared cert certrefusal config configerofs configmenu devx_errors docs exitcode_login host_add_json hostrestart hosts login machost repoconfig version versionupdate"
+          # A stem whose file is gone fails here, rather than drop its tests
+          # without a word (appliance_test.go became macshared_test.go, I-1776).
+          for f in $files; do [ -f "internal/cli/${f}_test.go" ] || { echo "::error::internal/cli/${f}_test.go does not exist"; exit 1; }; done
           tests=$(for f in $files; do grep -hoE '^func Test[A-Za-z0-9_]+' "internal/cli/${f}_test.go"; done | awk '{print $2}' | paste -sd'|' -)
           echo "$(echo "$tests" | tr '|' '\n' | wc -l) tests"
           go test -p 2 -timeout 20m -run "^($tests)\$" ./internal/cli ./cmd/repose

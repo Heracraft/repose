@@ -72,17 +72,19 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
 | `/home/dev/.repose/remote-control` | one line, `on` or `off`: `config.toml`'s `remote_control` for this project, written by the carry (DECISIONS I-1136). Absent is off (I-1134). `repose-remote-control` and `repose-agent-setup claude` read it |
 | `/home/dev/.local/state/repose/remote-control-startup` | present while `remoteControlAtStartup: true` in `~/.claude/settings.json` is one `repose-agent-setup claude` wrote, so that turning the switch off removes that one and never a value the user set (I-1132) |
 | `/home/dev/.repose/mcp/` | the MCP registry, `laptop.json`, `forward/NAME.json`, `agents/<agent>.json`, `rendered.json` (DECISIONS I-555); see "MCP registry" |
-| `/home/dev/.repose/project.json` | `{project_id, slug, name, remote_url, user_handle, class, tz, multiplexer}` written by guestd at SetupProject. `multiplexer` (`tmux` or `herdr`, DECISIONS I-502) is added by the api from migration 0017 on; an absent key, or any value other than `herdr`, means tmux to guestd, both session units and the CLI, which is how a file from an older api is read |
+| `/home/dev/.repose/project.json` | `{project_id, slug, name, remote_url, user_handle, class, tz, multiplexer}` written by guestd at SetupProject. `multiplexer` (`tmux` or `herdr`, DECISIONS I-502) is added by the api from migration 0017 on; an absent key, or any value other than `herdr`, means tmux to guestd, both session units and the CLI, which is how a file from an older api is read. `agent_relay` (DECISIONS I-1786): `false` turns the agent relay off, read at each tool call; absent is on; guestd also rewrites this one key when a `SetTriggers` carries `agent_relay`, keeping the rest of the file |
 | `/home/dev/.config/herdr/config.toml` | herdr's config, seeded by the base when absent (see "herdr"); the user's from then on |
 | `/home/dev/.config/herdr/herdr.sock` | herdr's API socket, dev's, made by `herdr server`; guestd connects to it (see "herdr") |
 | `/etc/repose/env` | `TZ=` and `REPOSE_PROJECT=` lines written by guestd at SetupProject, sourced by every shell; the CLI replaces the `TZ=` line (through `sudo`, root 0644, by rename) on `run` and `attach` when the laptop's zone differs (I-198) |
 | `/etc/repose/base-version` | the platform base version string (same as `nixos-version`'s label) |
-| `/etc/repose/claude-settings.json` | the platform hooks (`Notification`, `Stop`, `UserPromptSubmit`, `SessionStart`, `SessionEnd` → `repose-hook`; the last two since I-1676) the Claude wrapper merges into `~/.claude/settings.json`, and the default `permissions.defaultMode: "bypassPermissions"` with `skipDangerousModePermissionPrompt: true` it adds where the user's file has no `defaultMode` (I-250), and `tui: "fullscreen"` it adds where the user's file has no `tui` (I-425). `remoteControlAtStartup: true` is not in this file: `repose-agent-setup claude` adds it to `~/.claude/settings.json` by the same rule, and only while `~/.repose/remote-control` holds `on` (I-1132) |
-| `/etc/repose/mcp.json` | the platform MCP servers (`playwright --cdp-endpoint http://127.0.0.1:9224`, `chrome-devtools --browserUrl http://127.0.0.1:9224`, DECISIONS I-246) the Claude wrapper merges into `~/.claude.json` `mcpServers`, and `repose_retired`: the entries earlier bases registered (both `--headless`), which the merge replaces when a user's entry is exactly one of them; the source for Claude Code and Codex (through `repose-mcp sync`, or `repose-agent-setup` on a base without it) and for the VM tests. The other agents get the same servers in their own system layer, rows below (DECISIONS I-553) |
+| `/etc/repose/claude-settings.json` | the platform hooks (`Notification`, `Stop`, `UserPromptSubmit`, `SessionStart`, `SessionEnd` → `repose-hook`; the last two since I-1676) the Claude wrapper merges into `~/.claude/settings.json`, and the default `permissions.defaultMode: "bypassPermissions"` with `skipDangerousModePermissionPrompt: true` it adds where the user's file has no `defaultMode` (I-250), and `tui: "fullscreen"` it adds where the user's file has no `tui` (I-425), and, on the Ubuntu base, `crossSessionInbound: "accept"` it adds where the user's file has no `crossSessionInbound` (I-1766), so a message `repose say` posts to a Claude Code session's inbox is delivered rather than held. `remoteControlAtStartup: true` is not in this file: `repose-agent-setup claude` adds it to `~/.claude/settings.json` by the same rule, and only while `~/.repose/remote-control` holds `on` (I-1132) |
+| `/etc/repose/mcp.json` | the platform MCP servers (`playwright --cdp-endpoint http://127.0.0.1:9224`, `chrome-devtools --browserUrl http://127.0.0.1:9224`, DECISIONS I-246; on the Ubuntu base also `repose-agents`, `repose-mcp relay`, the agent relay's tools, I-1786) the Claude wrapper merges into `~/.claude.json` `mcpServers`, and `repose_retired`: the entries earlier bases registered (both `--headless`), which the merge replaces when a user's entry is exactly one of them; the source for Claude Code and Codex (through `repose-mcp sync`, or `repose-agent-setup` on a base without it) and for the VM tests. The other agents get the same servers in their own system layer, rows below (DECISIONS I-553) |
 | `/etc/opencode/opencode.json` | `instructions` naming the guide, and no MCP servers: opencode 2 reads this file above the user's, so the platform servers go in `~/.config/opencode/opencode.json` through `repose-mcp sync`, where the user's `disabled: true` on an entry turns it off (I-553, I-1050; a base before I-1050 wrote `mcp.NAME` here, which opencode 2 ignores) |
-| `/etc/gemini-cli/system-defaults.json` | Gemini CLI's system defaults: `mcpServers` with the platform servers (`command` and `args` only) and `security.folderTrust.enabled: false`, since Gemini disables every MCP server in a folder it was not told to trust (I-553). A copied file, root 0644, in a root 0755 directory: Gemini skips a system file whose resolved directory is not root-owned or is group-writable, which a store symlink is |
+| `/etc/gemini-cli/system-defaults.json` | Gemini CLI's system defaults: `mcpServers` with the platform servers (`command` and `args` only), `context.fileName: ["AGENTS.md", "GEMINI.md"]` on the Ubuntu base (I-1758; a user's own `context.fileName` wins) and `security.folderTrust.enabled: false`, since Gemini disables every MCP server in a folder it was not told to trust (I-553). A copied file, root 0644, in a root 0755 directory: Gemini skips a system file whose resolved directory is not root-owned or is group-writable, which a store symlink is |
+| `/etc/repose/antigravity-plugin/` | on the Ubuntu base, Antigravity CLI's plugin `repose` (DECISIONS I-1760): `plugin.json`, `rules/AGENTS.md` a link to `/etc/repose/AGENTS.md` (an always-on rule), `mcp_config.json` with the platform servers (`command` and `args`; agy names them `repose_<server>`), and `hooks.json` with `PreInvocation` and `Stop` running `repose-hook --agent agy` (I-1762). `repose-agent-setup antigravity`, run by `repose-agent-hooks` at login, links `~/.gemini/config/plugins/repose` to it whether or not agy is installed; a link there is repointed only when it is dangling or points into `/etc/repose` or `/nix/store`, and anything else at the path is left alone (I-1762). `~/.gemini/config/AGENTS.md` is the user's and never written |
 | `/etc/repose/pi-extension.js` | pi's machine guide extension (I-243), which also calls `pi.registerMcpServer` for each server in `/etc/repose/mcp.json` and, once present, `~/.repose/mcp/agents/pi.json`, each call guarded on its own (I-554) |
-| `/etc/repose/agent-guide.md` | the machine guide agents read, rendered from `nix/guest/base/agent-guide.md` (DECISIONS I-243); the same text is `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory), `developer_instructions` in `/etc/codex/config.toml` (whose top-level keys before it are `approval_policy = "never"`, `sandbox_mode = "danger-full-access"` and `check_for_update_on_startup = false`, I-546; a key in `~/.codex/config.toml` wins), the file named by `instructions` in `/etc/opencode/opencode.json`, and `GEMINI.md` in `/etc/repose/gemini-extension/`; `/etc/repose/pi-extension.js` reads it at each pi run |
+| `/etc/repose/AGENTS.md` | the Ubuntu base's machine guide, every agent's instructions naming it or a link to it (DECISIONS I-1758; "What differs from the NixOS guest" below) |
+| `/etc/repose/agent-guide.md` | on a NixOS guest, the machine guide agents read, rendered from `nix/guest/base/agent-guide.md` (DECISIONS I-243); on the Ubuntu base a link to `AGENTS.md`, kept for one release (I-1758). On a NixOS guest the same text is `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory), `developer_instructions` in `/etc/codex/config.toml` (whose top-level keys before it are `approval_policy = "never"`, `sandbox_mode = "danger-full-access"` and `check_for_update_on_startup = false`, I-546; a key in `~/.codex/config.toml` wins), the file named by `instructions` in `/etc/opencode/opencode.json`, and `GEMINI.md` in `/etc/repose/gemini-extension/`; `/etc/repose/pi-extension.js` reads it at each pi run |
 | `/etc/repose/agents.json` | `{<agent>: {binary, version, hook}}` for every shipped agent, for `repose status --verbose` |
 | `/etc/profile.d/repose.sh` | sources `/etc/repose/env`, then the named secrets through `/etc/repose/bash-env.sh` (or `/run/repose/secrets.env` when no `secrets.refresh` exists yet), exports `DISPLAY=:99` while the X display `:99` is up (the agents' browser or the desktop viewer runs), prepends the user bin dirs to `PATH` |
 | `/etc/ssh/principals/dev` | the accepted certificate principals (the project id), written by guestd `SetPrincipals` |
@@ -95,8 +97,10 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
 | `/run/repose/secrets.state` | JSON `{"gen", "current": {NAME: base64}, "earlier": {NAME: [base64, ...]}}`: the current generation and values, and per name the values exported before, distinct, oldest first, at most 16; root 0600; guestd reads it back after a restart (I-475) |
 | `/etc/repose/bash-env.sh` | `BASH_ENV` of every bash, and sourced by `/etc/profile.d/repose.sh`: sources `/run/repose/secrets.refresh` when its first line names another generation than the process's `REPOSE_ENV_GEN`; POSIX sh, silent, runs no other program, keeps `$?`, `$_`, the positional parameters and the shell options, leaves the unexported `__repose_bash_env_u`, a no-op when the file is missing or unreadable (I-475); in a `bash -c` string (`BASH_EXECUTION_STRING` set) it also defines `command_not_found_handle` (`repose-command-not-found`, exit 127) unless one is defined, which runs a program only when a command is missing (I-219, I-516) |
 | `/run/repose/hooks.sock` | hook ingest, HTTP over unix, 0660 root:dev, created by guestd |
+| `/run/repose/relay-ids.json` | the agent relay's last 1000 msg_ids and their answers, by sender, `{version: 2, ids: [{key, id, to, state?, code?, message?}]}` (`key` the sender's session and the id), root 0600, never a message's text (DECISIONS I-1786) |
 | `/run/repose/agent-id.key` | 32 random bytes, root 0600: the key of the opaque `agent_id` guestd sends for an agent process (DECISIONS I-1676); never leaves the guest |
-| `/run/repose/agents.json` | the agent registry (DECISIONS I-1676): `[{id, agent, session_id?, inbox?, kind, at}]`, the agents outside any terminal, keyed `pid:starttime`; root 0600, written by guestd on every change and read back at its start (`vsock-guestd.md`, "The agent registry") |
+| `/run/repose/agents.json` | the agent registry (DECISIONS I-1676): `[{id, agent, session_id?, inbox?, kind, at, in_window?}]`, the agents outside any terminal, keyed `pid:starttime`, and the sessions under a window's own claude (`in_window`, I-1772); root 0600, written by guestd on every change and read back at its start (`vsock-guestd.md`, "The agent registry") |
+| `/run/repose/agent-sessions` | each tmux agent window's conversation id (DECISIONS I-1772): `name\037id` lines; root 0644, written by guestd when it changes, read by `repose-tmux-save` ("tmux") |
 | `/run/repose/guestd.sock` | dev-only stand-in for vsock (absent in real guests) |
 | `/run/repose/project-set-up` | written by guestd once `SetupProject` has started the session unit; the mark, in a boot record, that the project was set up (DECISIONS I-706) |
 | `/run/repose/paths-registered` | written by guestd after the first `RegisterPaths`; `repose-paths.service` waits for it (up to 180 s) and `home-manager-dev.service` runs after that (DECISIONS I-67) |
@@ -166,8 +170,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   synced with its folder), then runs `repose-tmux-save` as dev (5 s at
   most) before `systemctl poweroff`. It writes `~/.repose/agent-windows`,
   one line per window whose name is an agent's (`claude`, `claude-2`,
-  `<checkout>/codex`): name, agent, the pane's folder and the pane option
-  `@repose-session`, separated by `\037`, after a first line `#project
+  `<checkout>/codex`): name, agent, the pane's folder and the agent's
+  conversation id, separated by `\037`, after a first line `#project
   <project id>` (from project.json; a restore from before I-646 skips it,
   having no folder), and removes `agent-windows.live`. No such window, or
   a tmux that does not answer (its agents ended with it), removes both
@@ -177,10 +181,17 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   opens the window as the shell it held (DECISIONS I-757, which amends
   I-636: until then such a row was left out and the window was lost). A
   restore from before I-757 reads the first four fields of that row and
-  resumes the agent in the window instead. `repose-hook` sets
-  `@repose-session` on its `$TMUX_PANE` to the agent's conversation id
-  from every hook payload: Claude Code's `session_id`, Codex's
-  `thread-id`.
+  resumes the agent in the window instead. The conversation id is
+  guestd's record (I-1772): `/run/repose/agent-sessions` (root, 0644),
+  one `name\037id` line per tmux agent window, from the `session_id` its
+  hooks carry, kept with the agent process that sent it and listed only
+  while the window runs that process, so a new agent in a window of the
+  same name resumes nothing (Codex: kept with the window alone, since its
+  hooks run in its app-server). A window with no line there falls back to
+  the pane option `@repose-session` for one release. `repose-hook` still
+  sets `@repose-session` on its `$TMUX_PANE` to the agent's conversation
+  id from every hook payload (Claude Code's `session_id`, Codex's
+  `thread-id`), which `repose sync --session` reads.
 - `repose-tmux-save.timer` (system, `OnBootSec=60`, `OnUnitActiveSec=60`)
   runs `repose-tmux-save --periodic` as dev at nice 10 and idle I/O,
   skipped by `repose-multiplexer-is tmux`. It writes
@@ -206,7 +217,8 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   journal says which record it used. Each window opens under its name in
   its folder with the agent's resume form (`claude --resume ID` or
   `claude --continue`, `codex resume ID` or `codex resume --last`,
-  `opencode --continue`, `pi --continue`, `gemini --resume latest`), as
+  `opencode --continue`, `pi --continue`, `gemini --resume latest`,
+  `agy --conversation ID` or `agy --continue`, I-1762), as
   its own process group so tmux names the agent as the pane's command.
   The window closes when the agent exits, except after an agent that
   exits non-zero within 15 s (it could not resume): the window then keeps
@@ -226,7 +238,7 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   second crash before the timer's first run reopens them again. A tmux
   server that exits later in the boot starts with `shell` alone.
 - Agent windows are named after the agent: `claude`, `opencode`, `codex`,
-  `gemini`, `pi`. Further instances get the lowest free `claude-N`, N >= 2,
+  `gemini`, `agy` (Ubuntu base, I-1762), `pi`. Further instances get the lowest free `claude-N`, N >= 2,
   with no upper limit (DECISIONS I-253); anything reading window names
   accepts any number of digits (guestd's `sample.AgentOf` always did).
   A window with any other name counts as an agent window while an agent's
@@ -292,6 +304,9 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
   symlink is left alone). A pane that settles on Codex's trust dialog
   gets no prompt, and the message names the agent. For `gemini`, `run`
   waits for a pane whose `pane_current_command` is `node`.
+- Both guests run tmux 3.7c: nixpkgs' on the nix guest, a pinned build on
+  the erofs guest (DECISIONS I-1792). An attach to a guest whose tmux is
+  before 3.5 attaches to the project's session itself (I-1794).
 - `/etc/tmux.conf`: `set -g set-clipboard on`, `set -g mouse off` (DECISIONS I-364;
   `~/.tmux.conf` may turn it on), `set -g
   history-limit 50000`, `set -g default-terminal tmux-256color`, `set -as
@@ -500,7 +515,7 @@ project whose `project.json` names herdr runs its server.
   a tmux window and a herdr agent drops its recorded hook; a herdr
   agent whose key changes keeps its hook (I-561).
   At most 64 bytes, cut on a rune boundary. Only agents whose `agent` is
-  one of the five are reported.
+  one of the six are reported.
 - **Agent wrappers** export `HERDR_AGENT=<binary>` beside
   `REPOSE_HOOK_AGENT` (see "Agent wrappers"), so herdr detects the agent
   whatever its argv0. `repose-agent-setup <agent>` runs `herdr
@@ -559,7 +574,8 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
      servers itself, with the same rule. Every write agent-setup makes to
      `~/.claude.json` holds Claude Code's lock `~/.claude.json.lock`.
    - `codex`: `~/.codex/config.toml` gains `notify = ["repose-hook"]`
-     unless a `notify` key exists, under `flock ~/.repose/mcp/.lock`.
+     unless a `notify` key exists or the file does not parse as TOML,
+     under `flock ~/.repose/mcp/.lock`.
      The prompt hook is not in the user's file: the base's
      `/etc/codex/config.toml` sets `[features] hooks = true` and a
      `[[hooks.UserPromptSubmit]]` running `repose-hook --agent codex`
@@ -596,7 +612,19 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
      `@google/gemini-cli` package in `${NPM_CONFIG_PREFIX:-~/.npm-global}`
      and its `bin/gemini` link are removed: an earlier base's Gemini CLI
      updated itself there, ahead of this wrapper on PATH (I-543). The
-     `repose-agent-hooks` user unit runs `gemini` setup at login too.
+     `repose-agent-hooks` user unit runs `gemini` setup at login too, and
+     `antigravity` setup, which only links the Antigravity plugin (Ubuntu
+     base, I-1760).
+   - `agy` (Ubuntu base, I-1762): `antigravity` setup, then, when
+     `~/.gemini/antigravity-cli/settings.json` is missing or a JSON object
+     with no `toolPermission`, `"toolPermission": "always-proceed"` is
+     written into it (mode 0600); any other file is left alone. The
+     wrapper runs `/opt/repose/agy/agy` with
+     `AGY_CLI_DISABLE_AUTO_UPDATE=true` (`1` still updates). A link setup owns by name is
+     repointed only when it is dangling or points into `/etc/repose` or
+     `/nix/store`; a link of the user's to anywhere else is left alone
+     (for every agent), and said once per path
+     (`~/.local/state/repose/left-alone` lists the paths said).
    - every agent: last, `repose-mcp sync <agent>` where `repose-mcp`
      exists (DECISIONS I-555, "MCP registry").
 2. Set `TERM=tmux-256color` (when inside tmux), `COLORTERM=truecolor`,
@@ -648,7 +676,12 @@ from `REPOSE_HOOK_SOCKET`, `REPOSE_HOOKS_SOCKET` or `--socket`, defaulting to
 `argv[1]`, which is how Codex's `notify` passes it), maps it to `{agent, kind,
 summary, window?}`, POSTs it to the socket, and exits 0 always so a hook
 failure
-never blocks an agent. Mapping:
+never blocks an agent. A post that fails prints nothing, since agents show
+a hook's stderr to their user (Gemini as "Hook system message"): a socket
+that is missing or refuses (a guestd restart) is tried every 200 ms for 2 s,
+then the event is dropped (customer review 2026-11-30). guestd runs its own
+tmux calls with `LC_ALL=C.UTF-8` (`sysdep.TmuxEnv`), so its reads do not
+depend on the guest's `LANG`. Mapping:
 
 | Agent | Payload | kind | summary |
 |---|---|---|---|
@@ -661,6 +694,8 @@ never blocks an agent. Mapping:
 | codex | `hook_event_name=UserPromptSubmit` (stdin, from `/etc/codex/config.toml`, I-690) | `prompt` | none |
 | gemini | `hook_event_name=BeforeAgent` (I-690) | `prompt` | none |
 | gemini | `hook_event_name=AfterAgent` | `completed` | `prompt_response`, else `gemini finished` |
+| agy | `hookEventName=PreInvocation` with `invocationNum` 0, from the plugin's `hooks.json` (I-1762; a later call of the same execution is no event) | `prompt`, or `resume` when the transcript's step `initialNumSteps - 1` is not `USER_INPUT` (the execution a finished background task starts) | none; `lastUserInput` and step contents are never decoded |
+| agy | `hookEventName=Stop` with `fullyIdle` true | `completed` | the last `PLANNER_RESPONSE` text in the tail of `transcriptPath`, else `agy finished`. `fullyIdle` false (a background task still runs) is no event. Every agy payload also sends `conversationId` as `session_id` |
 | pi | the extension's `{agent, kind, summary}`: `input` → `prompt`, `agent_end` → `completed` (summary: the last assistant text, else `pi finished`) | | |
 | opencode | plugin runs `repose-hook --agent opencode` with `{agent, kind, summary}` already mapped. Version 2, the machine's (I-1050): `session.execution.started` → `prompt`, `session.execution.succeeded` → `completed` (summary: the turn's last text), `session.execution.failed` → `error`, `permission.asked` → `needs_input`. Version 1, for a reader who kept one (I-481): `chat.message` → `prompt` (I-690; checked with 1.18.34), `session.idle` → `completed`, `session.error` → `error`, `permission.updated` or `permission.asked` → `needs_input` | | |
 | any | a payload that already has `agent` and `kind` | passed through | |
@@ -707,8 +742,8 @@ Claude Code a project server is kept per checkout under
 forwards, as its local scope does on the laptop; the other agents have no
 per-folder scope and get project servers at user level, the user scope
 and then the first checkout in path order keeping a name. Names outside
-`^[A-Za-z0-9_-]{1,64}$`, and `sync`, `run`, `status`, `hold`, `help`, are
-skipped.
+`^[A-Za-z0-9_-]{1,64}$`, and `sync`, `run`, `status`, `hold`, `help`,
+`relay`, are skipped.
 
 Per agent, `sync` writes:
 
@@ -768,7 +803,7 @@ nothing is rendered for it.
 
 | Command | What it does | Exit |
 |---|---|---|
-| `repose-mcp sync [AGENT...]` | the rendering above, for each AGENT (all five when none); warnings on stderr, `repose-mcp: ` first | 0 always |
+| `repose-mcp sync [AGENT...]` | the rendering above, for each AGENT (all six when none; `agy` writes the plugin `~/.gemini/config/plugins/repose-mcp`, `plugin.json` and `mcp_config.json`: a stdio server as `repose-mcp run NAME`, a Streamable HTTP one as `serverUrl` and `headers` only when neither holds a `${NAME}`, I-1762); warnings on stderr, `repose-mcp: ` first | 0 always |
 | `repose-mcp run NAME [CHECKOUT]` | starts the carried stdio server NAME (CHECKOUT's own, when given and it has one; else the user scope's, else the first checkout's in path order): each `${X}` and `${X:-default}` in its command, arguments and env filled from `/run/repose/secrets/X` (`REPOSE_SECRETS_DIR` moves it, for tests), else the environment; a `${X}` without a default that neither holds (or holds empty) stops it before the start; then execs it with the caller's environment plus the server's env | 127 with `repose-mcp: NAME is not in ~/.repose/mcp/laptop.json`, or when the command is missing; 1 for a remote server, or with ``repose-mcp: NAME needs the secret X; set it with `repose secrets set X` on your laptop, then restart the agent.`` (several: ``the secrets X, Y; set each with `repose secrets set NAME` ``); else the server's |
 | `repose-mcp status --json` | what each agent has, read from the files; starts no server | 0 (a registry file that does not parse is a `problems` line) |
 | `repose-mcp NAME` | the forward's shim for NAME, the stdio server every agent's config starts (`internal/mcpshim`): answers `initialize` and `tools/list` from `forward/NAME.json`; after the agent's `notifications/initialized` connects to `/run/repose/mcp/NAME.sock`, replays the agent's initialize, and passes lines both ways, lines the server sent before the link was up first; while a connect is in progress it holds every request but the list methods and `ping` (answered from the cache) and sends them once the link is up; pings with `$/repose/ping` every 5 s, during a connect's replay as well, and after 20 s with no answer, or a connect that fails, answers each `tools/call` with `isError` and `NAME runs on the user's laptop, which isn't connected. Ask them to run repose mcp forward NAME there.`; reconnects at once after a closed socket and every 5 s after missed pings or a failed connect, and sends `notifications/tools/list_changed` when the tools differ | 0 when the agent closes stdin |
@@ -837,7 +872,7 @@ repose-ask --cancel [ID | --all]
 ```
 
 - The agent is `--agent`, else `REPOSE_HOOK_AGENT` (the wrappers export it,
-  so every shell an agent starts inherits it), else the first of the five
+  so every shell an agent starts inherits it), else the first of the six
   agents found by process name (`/proc/<pid>/comm`, never arguments) among
   the caller's ancestors, else `shell`. The window is
   `REPOSE_AGENT_WINDOW`, else guestd's `$TMUX_PANE` lookup, else
@@ -906,7 +941,7 @@ repose-ask --cancel [ID | --all]
   `secret` from `POST /ask` predates it, and the question is withdrawn at
   once with exit 1.
 - guestd keys each question to the asker's agent process, `pid:starttime`
-  of the nearest of the five agents among the asker's ancestors (by
+  of the nearest of the six agents among the asker's ancestors (by
   `/proc/<pid>/stat` comm, or the exe link's name for Gemini CLI's
   `node`), read through SO_PEERCRED; the key never leaves the guest. A
   `prompt` hook closes every open question with the hook's own key, or,
@@ -1181,7 +1216,7 @@ window's agent process (the shallowest process in the window's tree whose
 name or executable is the agent's binary), -800 for the herdr server (the
 process named `herdr` in `repose-herdr-server.service` whose parent is
 dev's `systemd --user`) and for each process in its tree whose name or
-executable is one of the five agents' binaries, the shallowest per
+executable is one of the six agents' binaries, the shallowest per
 branch (I-505; `node` is left out there, and Gemini CLI runs as `node`
 (I-46), so under herdr it gets no -800 until herdr reports a pane's
 root pid, I-535), -800 for the keystroke path (I-576: `dev`'s
@@ -1512,10 +1547,37 @@ share on this host" and exits 0, and the file stays the guest's own. A
 symlink at `~/.claude/.credentials.json` is left alone and not shared.
 Re-running the unit changes nothing.
 
+A bind pins the file it was made from. guestd (Ubuntu base, where the
+unit's script is `/usr/local/libexec/repose/repose-claude-auth`) compares
+the two every 15 s with `stat`, never opening either (DECISIONS I-1780):
+when `~/.claude/.credentials.json` is on the share's filesystem but is
+another inode than the share's file, or a deleted one (the share's file
+was replaced by rename), it mounts the share's file beneath the stale
+bind (`open_tree` and `move_mount` beneath, Linux 6.5) and then detaches
+the stale one, under `/run/repose/claude-auth-rebind.lock`, so the login
+path is never unmounted; logged `auth_share` "login file bound again" with
+`reason` `replaced` (another inode) or `deleted` (the same inode, no
+links). A failed or still-stale swap waits 10 minutes before the next
+try; a kernel older than 6.5 (by its release) is logged once and left
+for the next restart. `/usr/local/libexec/repose/
+repose-auth-rebind` (`guestd auth-rebind`) makes the same swap for
+hostd's rebind after a restore on a Mac (I-1666); it exits 3 when the
+login path does not resolve or does not exist, and hostd then binds the
+old way.
+
 `repose-agent-setup claude` sets `hasCompletedOnboarding: true` in
 `~/.claude.json` when `~/.claude/.credentials.json` is a mount point and
 the key is absent, since Claude Code's first-run onboarding asks for a
-login method even when the shared file holds one.
+login method even when the shared file holds one. On the Ubuntu base it
+also sets `projects["<dir>"].hasTrustDialogAccepted: true` there when
+that key is absent (I-1782), under Claude Code's lock, for the home and
+for the checkout (`repose-checkout`); `repose-agent-setup claude-trust
+DIR`, which `repose-tmux-session` runs once the checkout exists, does the
+same for DIR. `<dir>` is the root of the git repository the folder is
+in, else the folder: Claude Code walks up for trust only as far as a git
+root, so the home's trust covers its plain subfolders and not a
+repository under it (measured on 2.1.330). The user's own value, false
+included, is kept.
 
 
 ## The erofs guest (DECISIONS I-1466, I-1468, I-1470)
@@ -1624,5 +1686,14 @@ it. `fstrim.timer` (daily) and `repose-trim-on-stop.service` trim
   `repose-paths.service`, no home-manager, no `repose-store-gc`; a
   flake's dev shell is not loaded (`.envrc` is). A missing command names
   its apt package (Ubuntu's command-not-found).
-- `/etc/repose/agent-guide.md` (and `/etc/claude-code/CLAUDE.md`) is
-  rendered from `images/guest/agent-guide.md`.
+- The machine guide is `/etc/repose/AGENTS.md`, rendered from
+  `images/guest/agent-guide.md` (DECISIONS I-1758). Every other name is a
+  link to it: `/etc/claude-code/CLAUDE.md` (Claude Code's managed memory,
+  which has no AGENTS.md form), `/etc/repose/gemini-extension/AGENTS.md`
+  (the extension's `contextFileName` is `AGENTS.md`; there is no
+  `GEMINI.md`), and `/etc/repose/agent-guide.md` (for one release, for what
+  still names it). `/etc/opencode/opencode.json` `instructions` and
+  `/etc/repose/pi-extension.js` read `/etc/repose/AGENTS.md`, as does
+  the Antigravity plugin's `rules/AGENTS.md` link (I-1760); Codex's
+  `developer_instructions` is rendered from it, since that layer takes a
+  string.

@@ -87,7 +87,7 @@ _repose_devshell() {
     errf=$(/usr/bin/mktemp) || errf=
   fi
   if [ -n "${TMUX_PANE:-}" ]; then
-    /usr/bin/tmux set-option -p -t "$TMUX_PANE" @repose-devshell loading 2>/dev/null || true
+    /usr/local/bin/tmux set-option -p -t "$TMUX_PANE" @repose-devshell loading 2>/dev/null || true
   fi
   # direnv export prints nothing when this process already has the
   # current environment of $dir, and a diff otherwise.
@@ -109,7 +109,7 @@ _repose_devshell() {
     [ -n "$quiet" ] || sleep 3
   fi
   if [ -n "${TMUX_PANE:-}" ]; then
-    /usr/bin/tmux set-option -p -u -t "$TMUX_PANE" @repose-devshell 2>/dev/null || true
+    /usr/local/bin/tmux set-option -p -u -t "$TMUX_PANE" @repose-devshell 2>/dev/null || true
   fi
   return 0
 }

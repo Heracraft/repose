@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ProjectEvent, Say } from '$lib/api/types';
-import { agentVerb, mergeThread, pickWindow, sayLine } from './thread';
+import { agentVerb, mergeThread, pickWindow, sayKey, sayLine, sayable } from './thread';
 
 const say = (id: string, at: string, s: Partial<Say> = {}): Say => ({
 	id,
@@ -92,5 +92,70 @@ describe('pickWindow', () => {
 			[ev('e1', '2026-11-24T10:00:00Z', { agent: 'codex', window: 'codex-2' })]
 		);
 		expect(pickWindow(agents, t)).toBe('codex-2');
+	});
+});
+
+// I-1766: a Claude Code with no terminal takes a message through its
+// inbox, addressed by its agent_id; any other agent outside a terminal
+// takes none.
+describe('a windowless agent', () => {
+	const tmux = {
+		agent: 'claude',
+		window: 'claude',
+		state: 'idle',
+		agent_id: 'a5f0c2e19b7d4a630',
+		terminal: 'tmux:claude'
+	};
+	const desktop = {
+		agent: 'claude',
+		window: '',
+		state: 'idle',
+		agent_id: 'a3e81b07c4d29f560',
+		terminal: ''
+	};
+	it('is addressed by its agent_id', () => {
+		expect(sayKey(desktop)).toBe('a3e81b07c4d29f560');
+		expect(sayKey(tmux)).toBe('claude');
+		expect(sayKey({ agent: 'claude', window: '', state: 'idle' })).toBe('claude');
+	});
+	it('takes a message only when it is Claude Code', () => {
+		expect(sayable(desktop)).toBe(true);
+		expect(sayable({ ...desktop, agent: 'codex' })).toBe(false);
+		expect(sayable(tmux)).toBe(true);
+	});
+	it('is the pick when it spoke last, and a window of that name wins', () => {
+		const t = mergeThread(
+			[],
+			[ev('e1', '2026-11-24T10:00:00Z', { agent: 'claude', window: 'claude' })]
+		);
+		expect(pickWindow([desktop], t)).toBe('a3e81b07c4d29f560');
+		expect(pickWindow([desktop, tmux], t)).toBe('claude');
+		expect(pickWindow([desktop, tmux], [], 'a3e81b07c4d29f560')).toBe('a3e81b07c4d29f560');
+	});
+	// rv-web P3-3, I-1784: one whose machine has no inbox for it is not a target.
+	it('is not offered when the machine has no inbox for it', () => {
+		expect(sayable({ ...desktop, inbox: false })).toBe(false);
+		expect(sayable({ ...desktop, inbox: true })).toBe(true);
+	});
+	// rv-web P2-1, I-1764: two sessions of one name; the one the thread
+	// last spoke with, by agent_id, is the pick.
+	it('is picked by the agent_id the thread names', () => {
+		const other = { ...desktop, agent_id: 'a7c00b07c4d29f111' };
+		const t = mergeThread(
+			[
+				{
+					id: 's1',
+					project_id: 'p',
+					window: 'claude',
+					text: 'hi',
+					state: 'delivered',
+					agent_id: 'a7c00b07c4d29f111',
+					created_at: '2026-11-24T10:00:00Z'
+				}
+			],
+			[]
+		);
+		expect(pickWindow([desktop, other], t)).toBe('a7c00b07c4d29f111');
+		expect(t[0]).toMatchObject({ from: 'you', agentId: 'a7c00b07c4d29f111' });
 	});
 });

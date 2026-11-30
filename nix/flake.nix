@@ -77,7 +77,7 @@
 
       # The two architectures a repose host runs on (DECISIONS I-1374):
       # x86_64 for the Azure hosts and any x86 box a user brings, aarch64
-      # for the Mac mini appliance (docs/workstreams/19-mac-mini.md). Every
+      # for an arm64 Linux host (it was design 1's Mac appliance). Every
       # per-architecture value below is a function of the system, built
       # once per entry here, so a guest base, a runner, a host system and
       # an installer exist for both and nothing is spelled twice. The
@@ -112,10 +112,9 @@
         # the same for both, so the 6.18.57 assertion in nix/hosts/kernel.nix
         # holds on aarch64 as on x86 (I-1374).
         #
-        # Before moving this pin, read nix/hosts/kernel.nix's note on
-        # aarch64: nested guests on an Apple silicon appliance run on
-        # 6.18.57 and hang on 7.0.0-43 (gate 0 step 3, 2026-11-19), so a
-        # bump is proven on the Mac with ops/dev/macmini-l2-try.sh first.
+        # nix/hosts/kernel.nix's note on aarch64 is design 1's: nested
+        # guests on its Apple silicon appliance hung on 7.0.0-43. The
+        # appliance is gone (I-1776), so the note no longer holds the pin.
         hostKernelPackages = (import nixpkgs-host-kernel { inherit system; }).linuxPackages;
 
         hostModules = [
@@ -321,23 +320,12 @@
       nixosConfigurations.host-stg-01 = mkHost { hostName = "host-stg-01"; modules = [ ./hosts/host-stg-01.nix ]; };
 
       # The generic host on aarch64 (DECISIONS I-1374): the same modules
-      # as `host`, with no provider, because the one aarch64 machine so far
-      # is the Mac mini appliance (19f's `mac` provider builds on this) and
-      # Azure has no aarch64 size a repose host may run on (DESIGN §4).
+      # as `host`, with no provider, because Azure has no aarch64 size a
+      # repose host may run on (DESIGN §4). Design 1's Mac appliance, the
+      # one aarch64 host built on this, is gone (I-1776).
       # `nix build ./nix#nixosConfigurations.host-aarch64.config.system.build.toplevel`
       # on an aarch64 builder is the host half of the item's evidence.
       nixosConfigurations.host-aarch64 = aarch64.mkHost { hostName = "repose-host"; provider = "none"; };
-
-      # The Mac mini appliance (DECISIONS I-1376, nix/hosts/mac.nix): the
-      # aarch64 host with provider `mac`, built into one raw EFI image
-      # (`packages.aarch64-linux.mac-appliance-image`, disko's image
-      # builder; needs KVM on an aarch64 builder) that `repose host add`
-      # on a Mac boots under vfkit (I-1380). `mac-x86` is the same
-      # modules on x86: nobody installs it, it is what the dev box can
-      # build and boot (the `host-mac` VM test, and the image builder's
-      # own proof) before a Mac day.
-      nixosConfigurations.mac = aarch64.mkHost { hostName = "repose-mac"; provider = "mac"; };
-      nixosConfigurations.mac-x86 = mkHost { hostName = "repose-mac"; provider = "mac"; };
 
       # The kexec installer every machine above is installed through
       # (`nix/installer`), and the edge with them; one per architecture
@@ -396,11 +384,7 @@
       guestSystems = lib.genAttrs systems (system: (perSystem system).guestSystem);
       guestSystem = self.guestSystems.x86_64-linux;
 
-      packages = lib.recursiveUpdate (forAllSystems (s: s.packages)) {
-        # repose-appliance.raw.gz: the one disk the Mac launcher boots.
-        aarch64-linux.mac-appliance-image = self.nixosConfigurations.mac.config.system.build.diskoImages;
-        x86_64-linux.mac-appliance-image = self.nixosConfigurations.mac-x86.config.system.build.diskoImages;
-      };
+      packages = forAllSystems (s: s.packages);
 
       # NixOS VM tests for the host (nix/hosts/tests) and the guest
       # (nix/guest/tests). They need KVM on the builder: `system-features =
@@ -1070,10 +1054,6 @@
         guest-runner-builds = self.packages.aarch64-linux.guest-runner;
         host-aarch64-builds = self.nixosConfigurations.host-aarch64.config.system.build.toplevel;
         installer-aarch64-builds = self.packages.aarch64-linux.kexec-installer;
-        # The appliance system and its image (I-1376); the image needs KVM
-        # on the builder, which the Mac's appliance VM has.
-        mac-builds = self.nixosConfigurations.mac.config.system.build.toplevel;
-        mac-appliance-image = self.packages.aarch64-linux.mac-appliance-image;
       };
 
       devShells = forAllSystems (s: s.devShells);

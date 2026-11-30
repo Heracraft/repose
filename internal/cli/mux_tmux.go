@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/heracraft/repose/internal/agentprompt"
 	"github.com/heracraft/repose/internal/agentwindow"
 	"github.com/heracraft/repose/internal/multiplexer"
 )
@@ -105,8 +106,8 @@ func (tmuxMux) SessionEnded(ctx context.Context, t sshTarget, slug string) (bool
 	return false, err
 }
 
-// agentNames are the five agents every guest ships (docs/features/agents.md).
-var agentNames = []string{"claude", "opencode", "codex", "gemini", "pi"}
+// agentNames are the six agents every guest ships (docs/features/agents.md).
+var agentNames = []string{"claude", "opencode", "codex", "gemini", "agy", "pi"}
 
 func isAgent(name string) bool {
 	return slices.Contains(agentNames, name)
@@ -164,6 +165,15 @@ var agentPromptArgs = map[string]func(prompt string) ([]string, bool){
 	// arguments now default to interactive mode" line into the user's
 	// pane, so the flag is used. NOT verified live: no Gemini auth here.
 	"gemini": func(p string) ([]string, bool) { return []string{"--prompt-interactive=" + p}, true },
+	// Antigravity CLI: `--prompt-interactive`, "Run an initial prompt
+	// interactively and continue the session" (`agy --help`, 1.5.20).
+	// Joined with `=` so a leading `-` stays the prompt's. Seen live on
+	// the dev box (I-1762): in a tmux window, `agy
+	// '--prompt-interactive=-dash first prompt'` against a stand-in
+	// model API ran the turn (the plugin's PreInvocation hook carried
+	// lastUserInput "-dash first prompt") while the first-run colour
+	// scheme screen was still up, and the TUI stayed open.
+	"agy": func(p string) ([]string, bool) { return []string{"--prompt-interactive=" + p}, true },
 	// opencode: the TUI's `--prompt`, "prompt to use" (`opencode --help`).
 	// Joined with `=`: `opencode --prompt '-lead'` falls out of yargs into
 	// the help banner, `--prompt=-lead` starts the TUI. The positional is
@@ -402,6 +412,10 @@ func startAgentWindow(ctx context.Context, t sshTarget, slug, windowName, dir, b
 	}
 	_, carried := agentPromptArgv(binary, argv)
 	if _, err := runSSH(ctx, t, agentWindowCommand(slug, t.Checkout, windowName, dir, binary, argv, resume, appr), nil); err != nil {
+		var se *sshError
+		if errors.As(err, &se) && se.ExitCode == typeExitNoAgent {
+			return &agentMissingError{agent: binary}
+		}
 		return err
 	}
 	if attachOnly {
@@ -454,6 +468,11 @@ func agentWindowCommand(slug, extra, windowName, dir, binary, prompt, resume str
 		prefix, cdir = checkoutVar(slug, extra), `"$repose_co"`
 	}
 	prefix += agentTrustScript(binary, cdir, appr)
+	if newAgents[binary] {
+		// An earlier base has no agy: say so instead of opening a window
+		// on "command not found" (DECISIONS I-1762).
+		prefix += fmt.Sprintf("command -v %s >/dev/null 2>&1 || exit %d\n", binary, typeExitNoAgent)
+	}
 	line := prefix + fmt.Sprintf("tmux new-window -t %s -n %s -c %s -d %s", slug, windowName, cdir, agentStartCommand(binary, prompt, resume))
 	if resume == "" {
 		return line
@@ -493,24 +512,14 @@ func claudeTrustScript(dir string, appr mcpApprovals) string {
 
 func codexTrustScript(dir string) string { return agentwindow.CodexTrustScript(dir) }
 
-// agentDialogs are lines an agent's dialog shows that a typed prompt
-// must not answer: Claude Code's folder trust dialog, in the wording of
-// 2.1.283 and of earlier releases, and Codex's (0.157). Matching them only
-// stops the CLI from typing; it never presses a key in the dialog (I-486,
-// I-544, I-283's rejected answer).
-var agentDialogs = []string{
-	"Yes, I trust this folder",
-	"Is this a project you created or one you trust",
-	"Do you trust the files in this folder?",
-	"Trust this folder? Codex",
-	mcpjsonDialog,
-}
+// agentDialogs are internal/agentprompt's Dialogs, the lines of a dialog
+// a typed prompt must not answer, which guestd's `repose say` reads too
+// (I-486, I-544, I-1764). Matching them only stops the CLI from typing;
+// it never presses a key in the dialog.
+var agentDialogs = agentprompt.Dialogs
 
-// mcpjsonDialog is the line of Claude Code's dialog for a server in the
-// checkout's .mcp.json it has no answer for, shown outside
-// bypassPermissions (2.1.283). Its default leaves the server off, so a
-// typed Enter would answer it (I-556).
-const mcpjsonDialog = "New MCP server found in this project"
+// mcpjsonDialog is Claude Code's .mcp.json dialog line (I-556).
+const mcpjsonDialog = agentprompt.MCPDialog
 
 // agentDisplayNames are the names the CLI's messages give the agents
 // (docs/features/agents.md).
@@ -519,6 +528,7 @@ var agentDisplayNames = map[string]string{
 	"codex":    "Codex",
 	"opencode": "opencode",
 	"gemini":   "Gemini CLI",
+	"agy":      "Antigravity CLI",
 	"pi":       "pi",
 }
 
@@ -529,6 +539,76 @@ func agentDisplayName(binary string) string {
 		return n
 	}
 	return binary
+}
+
+// newAgents are agents an earlier base lacks, so the window's ssh looks
+// for the command first (agy, DECISIONS I-1762).
+var newAgents = map[string]bool{"agy": true}
+
+// agentMissingError is an agent an Ubuntu machine's base does not have
+// yet: one from before agy (a NixOS machine is refused before the ssh,
+// agentNotOnBase).
+type agentMissingError struct{ agent string }
+
+func (e *agentMissingError) Error() string {
+	return agentDisplayName(e.agent) + " is not on this machine yet; it comes with the machine's next base update"
+}
+
+// agentNotOnBase is the one sentence for an agent the project's base
+// never ships (agy on the NixOS base, I-1762), "" when it may run there.
+// The api refuses the same in the same words.
+func agentNotOnBase(agent string, p *Project) string {
+	if agent != "agy" || p == nil || p.GuestRuntime == "erofs" {
+		return ""
+	}
+	return "Antigravity CLI is only on the Ubuntu base, and " + p.Slug + " runs the older NixOS base."
+}
+
+// firstRunAgents are the agents whose first start shows screens of
+// their own before the session (a sign-in, terms, a colour scheme) where
+// repose has no file to look at first: Claude Code's login is a file
+// (needsClaudeLogin). Gemini CLI 0.70 asks how to authenticate, and agy
+// 1.5.20 to sign in, then for its colour scheme and terms (captured in
+// the built Ubuntu root, review pass 2).
+var firstRunAgents = map[string]bool{"agy": true, "gemini": true}
+
+// firstRunReady are lines of those agents' own prompt, once a session is
+// up: the check stops looking for a setup screen when one shows.
+var firstRunReady = []string{"? for shortcuts", "Type your message or @path/to/file"}
+
+// firstRunWait is how long the check looks for either: the setup screens
+// were up within 2 s in the built root, a ready prompt within 2 s.
+const firstRunWait = 20
+
+// firstRunScript polls the window until the agent shows its own prompt
+// (exit 0), a screen a typed prompt would answer (agentprompt.Guard's
+// exit, ExitSetupScreen for the first-run ones), or firstRunWait seconds
+// pass (exit 0: nothing to say).
+func firstRunScript(slug, window string) string {
+	sh := agentprompt.TmuxShell(shQuote(tmuxWindowTarget(slug, window)))
+	return fmt.Sprintf(`i=0
+while [ "$i" -lt %d ]; do
+  ( %s
+  exit 0 ) || exit $?
+  %s 2>/dev/null | grep -qF -e %s -e %s && exit 0
+  i=$((i + 1)); sleep 1
+done
+exit 0
+`, firstRunWait, agentprompt.Guard(sh), sh.Capture, shQuote(firstRunReady[0]), shQuote(firstRunReady[1]))
+}
+
+// agentFirstRunError is an agent whose window opened on a screen of its
+// first start, so a prompt it was given never ran (review pass 2).
+type agentFirstRunError struct{ agent, slug, window string }
+
+func (e *agentFirstRunError) Error() string {
+	return fmt.Sprintf("%s on %s stopped at a screen of its first start (sign-in or terms), so your prompt has not run. Finish it with `repose attach %s -w %s`.", agentDisplayName(e.agent), e.slug, e.slug, e.window)
+}
+
+// agentFlagError is the one wording of an --agent that is not an agent,
+// for run and triggers add alike (review pass 1).
+func agentFlagError(name string) string {
+	return fmt.Sprintf("--agent must be one of %s, got %q", strings.Join(agentNames, ", "), name)
 }
 
 // agentDialogError says the agent's pane settled on a dialog, so the

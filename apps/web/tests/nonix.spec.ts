@@ -5,7 +5,14 @@
 // nav lists machine.nix only for an account with a Nix project; the add
 // host dialog shows the x86 installer beside the Mac's step.
 import { test, expect, type Page, type Locator } from '@playwright/test';
-import { signIn, apiURLFromEnv, pruneProjects, ownedHost, cleanSlate, removeOwnedHosts } from './helpers';
+import {
+	signIn,
+	apiURLFromEnv,
+	pruneProjects,
+	ownedHost,
+	cleanSlate,
+	removeOwnedHosts
+} from './helpers';
 
 cleanSlate();
 
@@ -88,7 +95,11 @@ test("an erofs project lists an earlier menu's entries, read-only", async ({ pag
 		method: 'PUT',
 		headers: auth,
 		body: JSON.stringify({
-			menu: [{ id: 'postgresql', options: { version: '16' } }, { id: 'redis' }, { package: 'ffmpeg' }]
+			menu: [
+				{ id: 'postgresql', options: { version: '16' } },
+				{ id: 'redis' },
+				{ package: 'ffmpeg' }
+			]
 		})
 	});
 	expect(put.status).toBe(202);
@@ -169,7 +180,9 @@ test('settings lists machine.nix only for an account with a Nix project', async 
 
 // review-dash-2 P2 2: the live api sends the Mac step as an install
 // command, and the CLI-first line showed only when it did not.
-test('the Mac step says the CLI comes first when the api composes the command', async ({ page }) => {
+test('the Mac step says the CLI comes first when the api composes the command', async ({
+	page
+}) => {
 	await ownedHost({ limit: 1, set_install: true, install_line: 'repose host add --join %s' });
 	try {
 		await page.goto('/settings/hosts');
@@ -179,7 +192,7 @@ test('the Mac step says the CLI comes first when the api composes the command', 
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
 		await expect(dialog.getByTestId('host-install')).toContainText('repose host add --join ');
 		await expect(dialog.getByTestId('host-mac-cli')).toHaveText(
-			'The Mac needs the repose CLI and repose login first: Install.'
+			'The Mac needs the repose CLI first: Install.'
 		);
 	} finally {
 		await removeOwnedHosts(apiURLFromEnv());
@@ -198,7 +211,7 @@ test('adding a host shows the Mac step with its size and the x86 installer', asy
 		await expect(dialog.getByRole('heading', { name: 'On a Mac', exact: true })).toBeVisible();
 		// The step is a repose command, so the CLI comes first (review-dash P2 #3).
 		await expect(dialog.getByTestId('host-mac-cli')).toHaveText(
-			'The Mac needs the repose CLI and repose login first: Install.'
+			'The Mac needs the repose CLI first: Install.'
 		);
 		// Escape keeps the one view of the step (review-dash P3 #6).
 		await page.keyboard.press('Escape');
@@ -372,3 +385,35 @@ test('a waiting base shows on the Overview and the project list', async ({ page 
 	await expect(row).toContainText('new base at next restart');
 });
 
+// The agent relay's switch (I-1786) on an Ubuntu machine's Config: on by
+// default, with the last day's count; unticking it is kept by the api
+// and is still off after a reload. A Nix machine has no row.
+test('an Ubuntu machine lets its agents message each other, and the switch is kept', async ({
+	page
+}) => {
+	const p = await makeProject('relay-app', 'erofs');
+	await page.goto(`/projects/${p.id}/config`);
+	const relay = page.getByRole('checkbox', {
+		name: 'Let the agents on this machine message each other'
+	});
+	await expect(relay).toBeChecked();
+	await expect(page.getByTestId('relay-count')).toHaveText('0 messages in the last 24 hours');
+	await expect(page.getByTestId('relay-when')).toHaveAttribute(
+		'href',
+		/\/docs\/agents#agents-that-talk-to-each-other$/
+	);
+	await relay.uncheck();
+	await expect(relay).not.toBeChecked();
+	await page.reload();
+	await expect(
+		page.getByRole('checkbox', { name: 'Let the agents on this machine message each other' })
+	).not.toBeChecked();
+	await shots(page, 'config-relay', page.getByTestId('relay-count'));
+	const res = await fetch(`${apiURLFromEnv()}/projects/${p.id}/relay`, { headers: auth });
+	expect(await res.json()).toEqual({ on: false, messages_24h: 0 });
+
+	const nix = await makeProject('relay-nix', 'nix');
+	await page.goto(`/projects/${nix.id}/config`);
+	await expect(page.getByText('Never freeze this machine')).toBeVisible();
+	await expect(page.getByTestId('relay-switch')).toHaveCount(0);
+});

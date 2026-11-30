@@ -332,7 +332,7 @@ func TestFakeCreateWaitsForAnInstallingHost(t *testing.T) {
 		want(t, r, 201)
 		var p created
 		r.json(t, &p)
-		if p.State != "creating" || p.HostID != "" || p.WaitingForHost == nil || *p.WaitingForHost != (WaitingForHost{Name: "mac-mini", Provider: "mac"}) {
+		if p.State != "creating" || p.HostID != "" || p.WaitingForHost == nil || *p.WaitingForHost != (WaitingForHost{Name: "mac-mini", Provider: "mac", HostedAllowed: true}) {
 			t.Fatalf("create while mac-mini installs: %+v", p.Project)
 		}
 		var o Op
@@ -452,6 +452,64 @@ func TestFakeCapsWaitingHosts(t *testing.T) {
 	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "box-11"}), 201)
 }
 
+// TestFakeUnpaidAccountWaitsForOneHost mirrors the api's cap for an
+// account that pays nothing (ENG-215, I-1754): with billing off and no
+// plan (and a host limit, as billing enforcement off gives the api), the
+// second waiting host is refused naming the first; on a paid plan the
+// cap is ten again.
+func TestFakeUnpaidAccountWaitsForOneHost(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	f.SetBilling(BillingNone)
+	f.SetHostLimit(5)
+	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "mac-mini"}), 201)
+	r := call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "spare"})
+	wantErr(t, r, 409, "conflict")
+	d := detailOf(t, r)
+	if hosts, _ := d["hosts"].([]any); d["reason"] != "waiting_limit" || d["limit"] != float64(maxWaitingHostsUnpaid) || len(hosts) != 1 || hosts[0] != "mac-mini" {
+		t.Fatalf("second waiting host while unpaid: %v", d)
+	}
+	var body struct {
+		Error struct{ Message string } `json:"error"`
+	}
+	r.json(t, &body)
+	if want := "mac-mini has not joined yet. Remove it before you add another"; body.Error.Message != want {
+		t.Fatalf("message %q, want %q", body.Error.Message, want)
+	}
+	f.SetBilling(BillingActive)
+	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "spare"}), 201)
+	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "third"}), 201)
+	// Three waiting and the plan gone: all three must go (cr-addr, P2).
+	f.SetBilling(BillingNone)
+	r = call(t, f, "POST", "/v1/hosts", tok, nil)
+	wantErr(t, r, 409, "conflict")
+	r.json(t, &body)
+	if want := "mac-mini, spare and third have not joined yet. Remove them before you add another"; body.Error.Message != want {
+		t.Fatalf("three waiting: %q, want %q", body.Error.Message, want)
+	}
+}
+
+// TestFakeHostAddressesFull mirrors the api when every host address is
+// held (ENG-215, I-1754): 503 unavailable, host_address_exhausted, and
+// nothing added.
+func TestFakeHostAddressesFull(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	f.SetHostAddressesFull(true)
+	r := call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "mac-mini"})
+	wantErr(t, r, 503, "unavailable")
+	if d := detailOf(t, r); d["reason"] != "host_address_exhausted" {
+		t.Fatalf("full pool: %v", d)
+	}
+	var hosts []map[string]any
+	call(t, f, "GET", "/v1/hosts", tok, nil).json(t, &hosts)
+	if len(hosts) != 0 {
+		t.Fatalf("a refused add left %d hosts", len(hosts))
+	}
+	f.SetHostAddressesFull(false)
+	want(t, call(t, f, "POST", "/v1/hosts", tok, map[string]any{"name": "mac-mini"}), 201)
+}
+
 // TestFakeOldHostdPlacesByClass: as the api, an owned host whose hostd
 // does not share keeps the class arithmetic and its machines keep their
 // size (I-1630): the fake's 24 GiB Mac takes 21 GiB of classes.
@@ -520,5 +578,46 @@ func TestFakeHostedPlanRunsOwnHostPastItsMemory(t *testing.T) {
 	wantErr(t, r, 402, "payment_required")
 	if detailOf(t, r)["reason"] != "plan_limit" {
 		t.Fatalf("detail %v, want plan_limit", detailOf(t, r))
+	}
+}
+
+// TestFakeOwnPlanAllowsNoHostedOffer: on the Own hardware plan the fake
+// answers hosted_allowed false, as billing.Gate.FleetAllowed does from
+// the plan's memory (I-1742), whether the plan came from SetPlan("own")
+// or a host limit; a hosted plan, billing off and an exempt account
+// answer true. A fake that said true here offered a button the api
+// refuses.
+func TestFakeOwnPlanAllowsNoHostedOffer(t *testing.T) {
+	for _, c := range []struct {
+		mode, plan string
+		allowed    bool
+	}{
+		{BillingActive, "own", false},
+		{BillingTrial, "own", false},
+		{BillingActive, "solo", true},
+		{BillingOff, "", true},
+		{BillingExempt, "own", true},
+	} {
+		t.Run(c.mode+"/"+c.plan, func(t *testing.T) {
+			f := New(Options{})
+			defer f.Close()
+			f.SetBilling(c.mode)
+			if c.plan != "" {
+				f.SetPlan(c.plan)
+			}
+			f.AddOwnedHost("mac-mini")
+			f.SetOwnedHostState("mac-mini", "unreachable")
+			r := call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "one", "class": "small"})
+			wantErr(t, r, 503, "capacity")
+			if d := detailOf(t, r); d["hosted_allowed"] != c.allowed || d["host_count"] != float64(1) {
+				t.Fatalf("detail %v, want hosted_allowed %v and host_count 1", d, c.allowed)
+			}
+			r = call(t, f, "POST", "/v1/projects", tok, map[string]any{"name": "two", "class": "small", "placement": "hosted"})
+			if c.allowed {
+				want(t, r, 201)
+			} else {
+				wantErr(t, r, 402, "payment_required")
+			}
+		})
 	}
 }

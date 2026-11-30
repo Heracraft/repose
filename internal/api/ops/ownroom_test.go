@@ -3,7 +3,6 @@ package ops_test
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -42,7 +41,9 @@ func TestOwnRefusalReadsTheRoomAgain(t *testing.T) {
 	for _, pin := range []uuid.UUID{uuid.Nil, h.HostID} {
 		_, err := place(pin)
 		var refused *ops.PlacementRefusal
-		if !errors.As(err, &refused) || !strings.HasPrefix(refused.Message, "your host e2e-x86-a is full") {
+		// No machine on it, so not "stop one": what it has and what a
+		// machine needs (cr-customer P3-4).
+		if !errors.As(err, &refused) || refused.Message != "your host e2e-x86-a has 0 GB free and a small machine needs 4 GB. Choose a smaller size, or free memory on it" {
 			t.Fatalf("pin %v, full host: %v, want the figure", pin, err)
 		}
 	}

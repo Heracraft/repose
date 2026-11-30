@@ -35,6 +35,11 @@ message HostInfo {
   // from nixos_system, which is the /nix/store/... closure path
   // (DECISIONS I-1448).
   string arch = 9;
+  // The operating system hostd runs on, Go's GOOS ("linux", "darwin"),
+  // so the api records an own host that is a Mac as provider "mac"
+  // whatever the caller said at POST /hosts (DECISIONS I-1746). Empty
+  // from an older hostd, which keeps the row's provider.
+  string os = 10;
 }
 
 message WireguardPeer {
@@ -162,6 +167,15 @@ message Hello {
   // upgrading hostd without re-registering (DECISIONS I-1448). Empty from
   // a hostd older than this, which keeps whatever hosts.arch already holds.
   string arch = 10;
+  // HostInfo's os, mem_bytes, vcpus and cores as they are at this hostd's
+  // start, so a host whose memory or CPUs changed after it registered
+  // (an appliance given more memory, a resized VM) is listed with what it
+  // has now, not what it had at Register (DECISIONS I-1746, ENG-244).
+  // Empty and 0 from an older hostd, which keeps the recorded values.
+  string os = 11;
+  uint64 mem_bytes = 12;
+  uint32 vcpus = 13;
+  uint32 cores = 14;
 }
 
 message Heartbeat {
@@ -447,6 +461,10 @@ message Trigger {
 message SetTriggers {
   string guest_id = 1;
   repeated Trigger triggers = 2;
+  // The agent relay's machine switch (DECISIONS I-1786), which rides
+  // with the trigger set: both are project state the api pushes at every
+  // start and on change. Absent leaves the machine's switch as it is.
+  optional bool agent_relay = 3;
 }
 // WriteTriggerPrompt writes one trigger's prompt into the machine as dev
 // (DECISIONS I-1266), relayed to guestd's request of the same name. The
@@ -645,12 +663,19 @@ message BuildLog { string command_id = 1; uint64 seq = 2; string line = 3; }
 // derives "tmux:<tmux_window>". tmux_window is the tmux window name or
 // herdr agent key, empty for an agent with no terminal. terminal is
 // "tmux:<window>", "herdr:<key>" or empty.
+// started_unix and inbox are set for an agent with no terminal only
+// (DECISIONS I-1784): when its process started, in Unix seconds from the
+// guest's clock, so two of the same agent can be told apart by a person;
+// and whether guestd holds its Claude Code inbox socket, so a message can
+// be posted to it (I-1766). An older guestd sends neither.
 message AgentProc {
   string agent = 1;
   string tmux_window = 2;
   string state = 3;
   string agent_id = 4;
   string terminal = 5;
+  uint64 started_unix = 6;
+  bool inbox = 7;
 }
 message ProcSample { string comm = 1; uint64 cpu_ns_delta = 2; uint64 rss_bytes = 3; }
 message GuestSignals {
@@ -790,6 +815,9 @@ message AgentQuestion {
   // The `--link URL --label TEXT` of the ask (DECISIONS I-931).
   string link_url = 11;
   string link_label = 12;
+  // The asking agent, as AgentProc.agent_id (DECISIONS I-1768); empty for
+  // an ask from no agent process and from older guests.
+  string agent_id = 13;
 }
 // GuestResting is a guest paused or woken (DECISIONS I-818), so the api
 // shows the marker within seconds rather than at the next minute's

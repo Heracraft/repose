@@ -128,6 +128,14 @@ latest() {
     chrome-devtools-mcp)
       local v; v=$(curl -fsSL https://registry.npmjs.org/chrome-devtools-mcp/latest | jq -r .version)
       echo "$v https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-$v.tgz" ;;
+    antigravity-cli)
+      # The erofs guest's only (DECISIONS I-1762): Google's own updater
+      # manifest, the one its install.sh reads; amd64 and arm64 by Go's
+      # names. The tarball holds one binary, `antigravity`.
+      local goarch=amd64 m
+      [ "$sys" = aarch64-linux ] && goarch=arm64
+      m=$(curl -fsSL "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_$goarch.json")
+      jq -r '"\(.version) \(.url)"' <<<"$m" ;;
     playwright-mcp)
       # The erofs guest's only (DECISIONS I-1470); the NixOS guest's comes
       # from nixpkgs.
@@ -152,6 +160,7 @@ binary() {
   case "$1" in
     claude-code) echo claude ;;
     gemini-cli) echo gemini ;;
+    antigravity-cli) echo agy ;;
     pi-coding-agent) echo pi ;;
     *) echo "$1" ;;
   esac
@@ -253,7 +262,7 @@ for c in "${changed[@]}"; do
   case "$a" in
     chrome-devtools-mcp) attr="chrome-devtools-mcp"; b="chrome-devtools-mcp" ;;
     herdr) attr="herdr"; b="herdr" ;;
-    playwright-mcp) continue ;; # the erofs guest's; images/guest/build.sh checks it
+    playwright-mcp|antigravity-cli) continue ;; # the erofs guest's; images/guest/build.sh checks it
     *) attr="$a.unwrapped"; b=$(binary "$a") ;;
   esac
   # git+file, like ci.yml's builds: a bare absolute path is a path flake,

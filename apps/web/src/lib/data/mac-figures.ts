@@ -6,7 +6,7 @@
  *
  * `own` is design 2: each sandbox its own Virtualization.framework VM on
  * macOS, hostd native (branch design2). `nested` is repose 0.1.66 on the
- * same Mac: every sandbox inside one Linux VM (the appliance), Cloud
+ * same Mac: every sandbox inside one Linux VM (design 1's appliance, removed by I-1776), Cloud
  * Hypervisor nested in it. Both were driven through the production api from
  * woker-1 as a customer would, with the CLI of their branch.
  *
@@ -91,7 +91,7 @@ export const START: Chart = {
 			// median 10.3 (d2-lab, shipped build, 2026-11-27 08:28-08:30Z;
 			// shipped report "Landing figures", create.csv).
 			own: { lo: 8.5, hi: 13.6, n: 5 },
-			// nested: warm create, a further machine on a running appliance,
+			// nested: warm create, a further machine on a running design 1 appliance,
 			// `run -d` to the first `ssh SLUG.repose true`: 19.9, 20.9, 23.1 s
 			// (d2-lab, 12:57Z and 15:13Z; report section 2, create.csv).
 			nested: { lo: 19.9, hi: 23.1, n: 3 }
@@ -174,7 +174,7 @@ export const REST = {
 				// stopped, no VZ process 3 s later (d2-lab, shipped build,
 				// 2026-11-27 10:34:24Z; shipped report "Landing figures").
 				own: { lo: 0, hi: 0, n: 1 },
-				// nested: the appliance (the whole Linux VM) held 7.63 GB 4 min
+				// nested: design 1's appliance (the whole Linux VM) held 7.63 GB 4 min
 				// after every machine was stopped (14:50-14:54Z), and its whole
 				// 18 GB after builds (13:19Z), never returned while it runs
 				// (d2-lab, report section 8 and finding 3, mac.csv).

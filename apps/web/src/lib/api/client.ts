@@ -247,6 +247,11 @@ export const patchProject = (
 		expires_in_s?: number;
 	}
 ) => request<Project>(`/projects/${id}`, { method: 'PATCH', body });
+/** The agent relay's machine switch and the last day's count (I-1786, api.md). */
+export type RelayState = { on: boolean; messages_24h: number };
+export const getRelay = (id: string) => request<RelayState>(`/projects/${id}/relay`);
+export const putRelay = (id: string, on: boolean) =>
+	request<RelayState>(`/projects/${id}/relay`, { method: 'PUT', body: { on } });
 export const destroyProject = (id: string) =>
 	request<{ op_id: string; state: string }>(`/projects/${id}`, { method: 'DELETE' });
 /** The newest 100 destroyed projects, or with `before` (a project id) the `limit` before it (I-420). */

@@ -18,8 +18,8 @@ A core is a physical core, not a hyperthread. **Cores** is what a size
 always has. **Up to** is what it may use while the server has idle cores:
 a machine started since 18 November 2026 boots with that many, `nproc`
 says that number, and a build takes them when they are free. When the
-server is busy the machine drops back to its cores within a second, and
-never below them. A machine started before that date keeps the count it
+server is busy, machines share it in proportion to their sizes, and each
+keeps at least its cores. A machine started before that date keeps the count it
 started with until its next stop. A `tiny` gets half a core
 and `nproc` says 1.
 
@@ -34,7 +34,7 @@ and shows what it uses instead.
 
 ## What's installed
 
-- **Agents:** [Claude Code, Codex CLI, opencode, Gemini CLI and pi](/docs/agents).
+- **Agents:** [Claude Code, Codex CLI, opencode, Gemini CLI, Antigravity CLI and pi](/docs/agents).
 - **Languages:** Node.js 24 with npm, pnpm and yarn (through corepack), Python 3.12 with uv, Go, and rustup, which comes with no toolchain: run `rustup default stable` once.
 - **Build tools:** gcc, g++, make, cmake and pkg-config, so cgo, node-gyp, Python extensions and Rust crates like `openssl-sys` build. pkg-config finds OpenSSL, zlib, SQLite, libffi, libyaml, libpq, libxml2, libxslt and the MySQL client, with `pg_config` and `mysql_config` on `PATH`, so native gems like `pg`, `mysql2` and `nokogiri` build too.
 - **Containers:** Docker with `docker compose`; neither needs `sudo`. Images, containers and volumes stay through a [base update](#base-updates).

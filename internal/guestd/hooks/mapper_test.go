@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -174,6 +175,66 @@ func TestMapGemini(t *testing.T) {
 	p, err = Map("gemini", fixture(t, "gemini/heuristic.json"))
 	if err != nil || p.Kind != "completed" {
 		t.Fatalf("native shape: %+v %v", p, err)
+	}
+}
+
+// agy 1.5.20's plugin hooks (I-1762), captured from the real binary
+// against a stand-in Gemini API (testdata/agy/README.md): the first
+// PreInvocation of a turn is the prompt, a later one (after a tool call)
+// is not, and Stop with fullyIdle is the end of the turn, summarised from
+// the transcript's last answer.
+func TestMapAgy(t *testing.T) {
+	p, err := Map("agy", fixture(t, "agy/pre-invocation.json"))
+	if err != nil || p.Kind != KindPrompt || p.Summary != "" {
+		t.Fatalf("PreInvocation 0 = %+v %v", p, err)
+	}
+	if p, err := Map("agy", fixture(t, "agy/pre-invocation-second-call.json")); !errors.Is(err, ErrNoEvent) {
+		t.Fatalf("PreInvocation 1 = %+v %v, want no event", p, err)
+	}
+	for _, f := range []string{"agy/session-start.json", "agy/post-invocation.json", "agy/post-tool-use.json"} {
+		if p, err := Map("agy", fixture(t, f)); !errors.Is(err, ErrNoEvent) {
+			t.Fatalf("%s = %+v %v, want no event", f, p, err)
+		}
+	}
+	// The execution a finished background task starts is a resume; a
+	// user's next turn in the same conversation is a prompt. Each fixture
+	// is the payload and the transcript as they were at that hook.
+	for _, c := range []struct{ payload, transcript, kind string }{
+		{"agy/pre-invocation-after-background.json", "agy/transcript_background.jsonl", KindResume},
+		{"agy/pre-invocation-second-turn.json", "agy/transcript_second_turn.jsonl", KindPrompt},
+	} {
+		var m map[string]any
+		if err := json.Unmarshal(fixture(t, c.payload), &m); err != nil {
+			t.Fatal(err)
+		}
+		m["transcriptPath"] = filepath.Join("testdata", c.transcript)
+		b, _ := json.Marshal(m)
+		if p, err := Map("agy", b); err != nil || p.Kind != c.kind {
+			t.Fatalf("%s = %+v %v, want %s", c.payload, p, err, c.kind)
+		}
+	}
+	if p, err := Map("agy", fixture(t, "agy/stop-background-running.json")); !errors.Is(err, ErrNoEvent) {
+		t.Fatalf("captured Stop with fullyIdle false = %+v %v, want no event", p, err)
+	}
+	var stop map[string]any
+	if err := json.Unmarshal(fixture(t, "agy/stop.json"), &stop); err != nil {
+		t.Fatal(err)
+	}
+	stop["transcriptPath"] = filepath.Join("testdata", "agy", "transcript_full.jsonl")
+	b, _ := json.Marshal(stop)
+	p, err = Map("agy", b)
+	if err != nil || p.Kind != "completed" || p.Summary != "PROBE-ANSWER done." {
+		t.Fatalf("Stop = %+v %v", p, err)
+	}
+	// The captured path is in a home that is not here: the fallback.
+	p, err = Map("agy", fixture(t, "agy/stop.json"))
+	if err != nil || p.Kind != "completed" || p.Summary != "agy finished" {
+		t.Fatalf("Stop, no transcript = %+v %v", p, err)
+	}
+	stop["fullyIdle"] = false
+	b, _ = json.Marshal(stop)
+	if p, err := Map("agy", b); !errors.Is(err, ErrNoEvent) {
+		t.Fatalf("Stop with a background task = %+v %v, want no event", p, err)
 	}
 }
 
