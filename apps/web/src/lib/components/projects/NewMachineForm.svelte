@@ -30,7 +30,7 @@
 	import { hostStateWord } from '$lib/offlinehost';
 	import { withoutBillingURL } from '$lib/refusal';
 	import { repoName, wordName } from '$lib/machineName';
-	import { AGENTS, agentName } from '$lib/agents';
+	import { agentsFor, agentName } from '$lib/agents';
 	import { defaultClass, fits, freeGB, type PlanRoom } from '$lib/planRoom';
 	import type { OwnedHost, Placement, Project } from '$lib/api/types';
 
@@ -40,6 +40,7 @@
 		named,
 		room,
 		machines = [],
+		runtime,
 		onstop,
 		onsaved,
 		oncancel
@@ -54,6 +55,8 @@
 		/** The account's machines, so a full host of its own names the ones
 		 * running there, with a Stop each (I-1654). */
 		machines?: Pick<Project, 'id' | 'name' | 'state' | 'host_id' | 'agent_default'>[];
+		/** What a new machine runs (GET /me): agy is offered on erofs only (I-1762). */
+		runtime?: string;
 		/** Stops a machine that holds the plan's memory, as its row's Stop does. */
 		onstop?: (id: string) => void;
 		onsaved: (p: Project) => void;
@@ -99,13 +102,18 @@
 	let options = $state(false);
 	let saving = $state(false);
 	let error = $state<string | undefined>(undefined);
+	/** The refusal is about the agent, not the name: the Name field is not marked. */
+	let agentRefused = $state(false);
 	let billingRefusal = $state(false);
 	/** The agent the machine starts (I-1702): the one the account's
 	 * machines already use, or, with none to go by, the form asks. '' is
 	 * none. */
 	let knownAgent = $derived(machines.find((m) => m.agent_default)?.agent_default);
 	let agentChosen = $state<string | undefined>(undefined);
-	let agent = $derived(agentChosen ?? knownAgent ?? 'claude');
+	let agents = $derived(agentsFor(runtime));
+	let agent = $derived(
+		agentChosen ?? (agents.some((a) => a.id === knownAgent) ? knownAgent : undefined) ?? 'claude'
+	);
 	let remoteControl = $state(false);
 	let nameField = $state<HTMLInputElement | undefined>();
 
@@ -233,6 +241,7 @@
 			return;
 		}
 		error = undefined;
+		agentRefused = false;
 		billingRefusal = false;
 		saving = true;
 		try {
@@ -258,6 +267,7 @@
 		} catch (err) {
 			if (err instanceof ApiError && err.code !== 'internal') {
 				billingRefusal = err.code === 'payment_required';
+				agentRefused = err.detail?.reason === 'agent_not_on_base';
 				const text = errorText(err, 'Could not create the machine.');
 				error = billingRefusal ? withoutBillingURL(text) : text;
 				// Size, place and lifetime are what most refusals are about,
@@ -282,7 +292,7 @@
 
 {#snippet agentSelect()}
 	<select id="nm-agent" class="hk-select" bind:value={() => agent, (v) => (agentChosen = v)}>
-		{#each AGENTS as a (a.id)}
+		{#each agents as a (a.id)}
 			<option value={a.id}>{a.name}</option>
 		{/each}
 		<option value="">No agent</option>
@@ -300,7 +310,7 @@
 				class="hk-input nmname"
 				autocomplete="off"
 				spellcheck="false"
-				aria-invalid={error ? 'true' : undefined}
+				aria-invalid={error && !agentRefused ? 'true' : undefined}
 				aria-describedby={error ? 'nm-error' : 'nm-summary'}
 				bind:this={nameField}
 				bind:value={name}

@@ -247,8 +247,8 @@ test('the list shows each door, its last run and the next fire', async ({ page }
 	await expect(
 		section.getByRole('cell', { name: 'webhook recruiting', exact: true })
 	).toBeVisible();
-	// Who answers it, beside the door.
-	await expect(section.getByRole('cell', { name: /^an agent/ }).first()).toBeVisible();
+	// Who answers it, beside the door: the agent by its product name.
+	await expect(section.getByRole('cell', { name: /^Claude Code/ }).first()).toBeVisible();
 	// The schedule's cell carries its zone beside the spec, so this is
 	// anchored rather than exact; the name cell's copy reads
 	// "triage weekdays 07:00…" and does not match.

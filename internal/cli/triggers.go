@@ -111,7 +111,7 @@ func TriggersAddCmd(ctx context.Context, e *Env, projectArg, name string, o Trig
 		return exitf(ExitUsage, "--workdir takes checkout, worktree-N, ~/PATH or /PATH, got %q", *o.Workdir)
 	}
 	if o.Agent != nil && *o.Agent != "" && !slices.Contains(agentNames, *o.Agent) {
-		return exitf(ExitUsage, "--agent takes one of claude, codex, opencode, gemini, agy, pi; got %q", *o.Agent)
+		return exitf(ExitUsage, "%s", agentFlagError(*o.Agent))
 	}
 	// pi reads a prompt that begins with @ as a file to include, so the
 	// one prompt form it refuses is caught here rather than at 03:00
@@ -133,6 +133,13 @@ func TriggersAddCmd(ctx context.Context, e *Env, projectArg, name string, o Trig
 	project, err := requireProject(ctx, e, projectArg)
 	if err != nil {
 		return err
+	}
+	// Before anything is written, the prompt file included: the api
+	// refuses agy off the Ubuntu base (review pass 1).
+	if o.Agent != nil {
+		if msg := agentNotOnBase(*o.Agent, project); msg != "" {
+			return exitf(ExitGeneric, "%s", msg)
+		}
 	}
 
 	// Before anything is written: a route that already answers with

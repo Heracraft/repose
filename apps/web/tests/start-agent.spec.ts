@@ -51,6 +51,9 @@ test('with no machine to go by, New project asks which agent and the machine sta
 	await expect(form).toBeVisible();
 	const agent = form.getByLabel('Agent');
 	await expect(agent).toHaveValue('claude');
+	// New machines here run the NixOS base, which has no Antigravity CLI
+	// (review pass 1, rv-web P2-2).
+	await expect(agent.locator('option[value="agy"]')).toHaveCount(0);
 	await shots(page, 'new-project-asks-agent');
 	await agent.selectOption('codex');
 	await expect(form.getByTestId('nm-summary')).toContainText('starts Codex');

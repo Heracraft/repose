@@ -39,11 +39,24 @@ func agentChoice(asked *string, def string, remoteControl bool) (string, error) 
 // Ubuntu base has it.
 const MsgNoAgyOnNix = "Antigravity CLI is only on the Ubuntu base, and this machine runs the older NixOS base."
 
+// MsgNoAgyForNewNix is the same refusal for a machine not made yet, on
+// an account whose new machines run the NixOS base (review pass 1).
+const MsgNoAgyForNewNix = "Antigravity CLI is only on the Ubuntu base, and new machines here run the older NixOS base. Choose another agent."
+
 // agentOnRuntime refuses an agent the machine's runtime does not ship:
 // agy on a nix (NixOS) machine. runtime is the project's guest_runtime.
 func agentOnRuntime(agent, runtime string) error {
 	if agent == "agy" && store.NormalizeRuntime(runtime) != store.RuntimeErofs {
 		return withDetail(errf("invalid", MsgNoAgyOnNix), map[string]any{"reason": "agent_not_on_base"})
+	}
+	return nil
+}
+
+// agentOnNewRuntime is agentOnRuntime for a create, worded for a machine
+// that does not exist yet.
+func agentOnNewRuntime(agent, runtime string) error {
+	if agent == "agy" && store.NormalizeRuntime(runtime) != store.RuntimeErofs {
+		return withDetail(errf("invalid", MsgNoAgyForNewNix), map[string]any{"reason": "agent_not_on_base"})
 	}
 	return nil
 }
