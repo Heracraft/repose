@@ -153,6 +153,11 @@ setup_claude() {
   # project a user opens by hand under it. Only added: the user's own
   # answer for the home, false included, stays.
   with_claude_lock trust_home
+  # And the checkout repose made, a git repository the home's trust does
+  # not reach (I-1782, review pass 1).
+  if command -v repose-checkout >/dev/null 2>&1; then
+    with_claude_lock trust_dir "$(repose-checkout)"
+  fi
   # The shared login (I-278) is signed in already; without this, the
   # first interactive start still shows the theme and login-method
   # screens. /login stays available.
@@ -181,13 +186,22 @@ setup_claude() {
 # value). A file that is not JSON is left alone. Called through
 # with_claude_lock.
 # shellcheck disable=SC2329
-trust_home() {
-  local userjson="$HOME/.claude.json" home
-  home=$(cd "$HOME" 2>/dev/null && pwd -P) || return 0
+trust_home() { trust_dir "$HOME"; }
+
+# trust_dir DIR: the same for DIR's project as Claude Code keys it: the
+# root of the git repository DIR is in, else DIR itself. Claude Code
+# 2.1.330 walks up for trust only as far as a git root, so a trusted home
+# does not cover a repository under it (measured, review pass 1, rv-guest
+# P2-3). Called through with_claude_lock.
+# shellcheck disable=SC2329
+trust_dir() {
+  local userjson="$HOME/.claude.json" dir root
+  dir=$(cd "$1" 2>/dev/null && pwd -P) || return 0
+  root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && dir=$(cd "$root" && pwd -P)
   if [ ! -s "$userjson" ]; then
-    jq -n --arg p "$home" '{projects: {($p): {hasTrustDialogAccepted: true}}}' | write_atomic "$userjson" 0600
-  elif jq -e --arg p "$home" '((.projects // {})[$p] // {}) | has("hasTrustDialogAccepted") | not' "$userjson" >/dev/null 2>&1; then
-    jq --arg p "$home" '.projects[$p] = (((.projects // {})[$p] // {}) + {hasTrustDialogAccepted: true})' "$userjson" | write_atomic "$userjson" 0600
+    jq -n --arg p "$dir" '{projects: {($p): {hasTrustDialogAccepted: true}}}' | write_atomic "$userjson" 0600
+  elif jq -e --arg p "$dir" '((.projects // {})[$p] // {}) | has("hasTrustDialogAccepted") | not' "$userjson" >/dev/null 2>&1; then
+    jq --arg p "$dir" '.projects[$p] = (((.projects // {})[$p] // {}) + {hasTrustDialogAccepted: true})' "$userjson" | write_atomic "$userjson" 0600
   fi
 }
 
@@ -426,6 +440,9 @@ setup_herdr() {
 
 case "$agent" in
   claude) setup_claude ;;
+  # claude-trust DIR: trust DIR's project for Claude Code (I-1782), as
+  # repose-tmux-session does for the checkout once it exists.
+  claude-trust) [ -n "${2:-}" ] && with_claude_lock trust_dir "$2" ;;
   codex) setup_codex ;;
   opencode) setup_opencode ;;
   gemini) setup_gemini ;;

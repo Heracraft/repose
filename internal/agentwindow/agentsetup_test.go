@@ -12,7 +12,7 @@ import (
 // runAgentSetup runs the Ubuntu base's repose-agent-setup for claude with
 // a throwaway HOME, the image's own platform settings, and nothing on
 // PATH but the system's (jq included), and returns ~/.claude.json.
-func runAgentSetup(t *testing.T, home, userjson string) map[string]any {
+func runAgentSetup(t *testing.T, home, userjson string, args ...string) map[string]any {
 	t.Helper()
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq is not on PATH")
@@ -34,8 +34,17 @@ func runAgentSetup(t *testing.T, home, userjson string) map[string]any {
 		}
 	}
 	jq, _ := exec.LookPath("jq")
-	cmd := exec.Command("bash", path, "claude")
-	cmd.Env = []string{"HOME=" + home, "PATH=" + filepath.Dir(jq) + ":/usr/bin:/bin"}
+	if len(args) == 0 {
+		args = []string{"claude"}
+	}
+	git, _ := exec.LookPath("git")
+	bin := filepath.Join(t.TempDir(), "bin")
+	_ = os.MkdirAll(bin, 0o755)
+	if co := os.Getenv("TEST_CHECKOUT"); co != "" {
+		_ = os.WriteFile(filepath.Join(bin, "repose-checkout"), []byte("#!/bin/sh\necho "+co+"\n"), 0o755)
+	}
+	cmd := exec.Command("bash", append([]string{path}, args...)...)
+	cmd.Env = []string{"HOME=" + home, "PATH=" + bin + ":" + filepath.Dir(jq) + ":" + filepath.Dir(git) + ":/usr/bin:/bin"}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("repose-agent-setup: %v\n%s", err, out)
 	}
@@ -82,5 +91,42 @@ func TestAgentSetupTrustsTheHomeOnce(t *testing.T) {
 	home3 := t.TempDir()
 	if m := runAgentSetup(t, home3, "{not json"); m["raw"] != "{not json" {
 		t.Fatalf("a file that is not JSON was rewritten: %v", m)
+	}
+}
+
+// Review pass 1, rv-guest P2-3: Claude Code 2.1.330 walks up for trust
+// only as far as a git root (measured: a trusted home, a repository under
+// it, the dialog), so the checkout repose makes is trusted at its root:
+// by setup when repose-checkout names it, and by `claude-trust DIR`,
+// which repose-tmux-session runs once the checkout exists.
+func TestAgentSetupTrustsTheCheckoutAtItsGitRoot(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not on PATH")
+	}
+	home := t.TempDir()
+	real, _ := filepath.EvalSymlinks(home)
+	repo := filepath.Join(real, "todo-app")
+	if out, err := exec.Command("git", "init", "-q", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	_ = os.MkdirAll(filepath.Join(repo, "web"), 0o755)
+	m := runAgentSetup(t, home, "", "claude-trust", filepath.Join(repo, "web"))
+	if v, ok := trusted(m, repo); !ok || v != true {
+		t.Fatalf("claude-trust of a folder in the checkout: %v", m)
+	}
+
+	home2 := t.TempDir()
+	real2, _ := filepath.EvalSymlinks(home2)
+	repo2 := filepath.Join(real2, "todo-app")
+	if out, err := exec.Command("git", "init", "-q", repo2).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	t.Setenv("TEST_CHECKOUT", repo2)
+	m = runAgentSetup(t, home2, "")
+	if v, ok := trusted(m, repo2); !ok || v != true {
+		t.Fatalf("setup with a checkout: %v", m)
+	}
+	if v, ok := trusted(m, real2); !ok || v != true {
+		t.Fatalf("setup no longer trusts the home: %v", m)
 	}
 }

@@ -19,6 +19,9 @@ if [ -z "$slug" ]; then
   exit 1
 fi
 dir=$(repose-checkout)
+# The checkout is a git repository the home's trust does not reach in
+# Claude Code (I-1782): trusted here, once it exists. Best effort.
+repose-agent-setup claude-trust "$dir" >/dev/null 2>&1 || true
 created=""
 if ! tmux has-session -t "=$slug" 2>/dev/null; then
   # -d: detached. A server this starts runs in the unit's cgroup.
