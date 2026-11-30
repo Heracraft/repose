@@ -41,8 +41,9 @@ framing; hostd picks by flag.
 The one port a guest dials: CID 2 (the host), port 5300, for a relayed
 connector request. guestd opens one connection per request and speaks
 HTTP/1.1 on it: `<METHOD> /r/<connector id>/<path>`, with
-`Repose-Sealed: <child>` from `/run/repose/connectors/<name>/sealed` and
-none of the caller's `Authorization`, `Cookie`, `Proxy-*` or `Repose-*`
+`Repose-Sealed: <child>` from `/run/repose/connectors/<name>/sealed`,
+`Repose-Connector: <name>` (the connector's name, which the proxy's errors
+name and which it drops before the upstream and never logs) and none of the caller's `Authorization`, `Cookie`, `Proxy-*` or `Repose-*`
 headers. hostd receives it on that guest's own socket
 (`<guest dir>/vsock.sock_5300`), adds `Repose-Source: guest=<guest_id>` and
 forwards it to the connector proxy (`docs/interfaces/connector-proxy.md`).

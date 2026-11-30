@@ -1523,7 +1523,8 @@ only: `/<name>/<path>` for each connector in the pushed set. A path with
 `not_on_this_host`; 502 `connector_broken`) and sends nothing. A relayed
 connector (a `relay` transport, or a local server of a relayed kind:
 Grafana) goes to hostd over vsock CID 2 port 5300 as `/r/<connector
-id>/<path>` with `Repose-Sealed` from `<name>/sealed`, one request per
+id>/<path>` with `Repose-Sealed` from `<name>/sealed` and
+`Repose-Connector: <name>`, one request per
 connection, retried once a second for 10 s, then 502 `proxy_unreachable`.
 A direct connector goes from the guest's own egress to `direct_origin`
 with `direct_header: direct_format % token`, following no redirect. The

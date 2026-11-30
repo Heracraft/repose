@@ -22,6 +22,10 @@ import (
 	"github.com/heracraft/repose/internal/vsockrpc"
 )
 
+// HeaderConnector carries the connector's name on the relayed path
+// (vsock-guestd.md "Guest-initiated vsock").
+const HeaderConnector = "Repose-Connector"
+
 // netConn is a connection to hostd.
 type netConn = net.Conn
 
@@ -235,6 +239,9 @@ func (h *Handler) relay(w http.ResponseWriter, r *http.Request, e Entry, rest st
 	out.ContentLength = r.ContentLength
 	copyRequestHeaders(out.Header, r.Header)
 	out.Header.Set(connectors.HeaderSealed, strings.TrimSpace(string(sealed)))
+	// The connector's name, so the proxy's plain errors name it; the proxy
+	// drops it before the upstream and never logs it.
+	out.Header.Set(HeaderConnector, e.Name)
 	tr := &http.Transport{
 		DialContext:        func(ctx context.Context, _, _ string) (net.Conn, error) { return h.dialRetry(ctx) },
 		DisableKeepAlives:  true, // one request per connection

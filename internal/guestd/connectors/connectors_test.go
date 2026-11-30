@@ -265,7 +265,7 @@ func TestListenerGrantChecksAndRelay(t *testing.T) {
 		t.Fatalf("path %s", r.URL.RequestURI())
 	}
 	if r.Header.Get("Repose-Sealed") != "U0VBTEVELUNISUxE" || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" ||
-		r.Header.Get("Repose-Source") != "" || r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Mcp-Session-Id") != "s1" {
+		r.Header.Get("Repose-Source") != "" || r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Mcp-Session-Id") != "s1" || r.Header.Get("Repose-Connector") != "coolify" {
 		t.Fatalf("headers %v", r.Header)
 	}
 
