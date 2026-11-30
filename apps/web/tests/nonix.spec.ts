@@ -386,6 +386,10 @@ test('an Ubuntu machine lets its agents message each other, and the switch is ke
 	await expect(page.getByTestId('relay-count')).toHaveText(
 		'0 messages in the last 24 hours'
 	);
+	await expect(page.getByTestId('relay-when')).toHaveAttribute(
+		'href',
+		/\/docs\/agents#agents-that-talk-to-each-other$/
+	);
 	await relay.uncheck();
 	await expect(relay).not.toBeChecked();
 	await page.reload();
