@@ -1,6 +1,7 @@
 // Package authshare keeps the Claude login share bound (DECISIONS I-278,
 // I-1780). The guest binds the share's one file over
-// ~/.claude/.credentials.json. A bind pins the file it was made from, so
+// ~/.claude/.credentials.json, which this package never opens (I-278:
+// stat, lstat and mount calls only). A bind pins the file it was made from, so
 // when anything replaces the share's file by rename (a writer without the
 // bind; seen on a Mac, ENG-260, and not known on Linux), the bind keeps
 // serving the old, deleted file until the machine restarts. Every Interval
@@ -62,7 +63,8 @@ var ErrOldKernel = errors.New("the kernel cannot mount beneath (Linux 6.5)")
 // readable by Claude Code either, so the gap risks nothing more.
 var ErrUnreadable = errors.New("the login path cannot be read")
 
-// ErrNoLoginPath is a guest with no ~/.claude/.credentials.json at all.
+// ErrNoLoginPath is a guest with no ~/.claude/.credentials.json at all
+// (an lstat answer; the file is never opened).
 var ErrNoLoginPath = errors.New("there is no login path")
 
 // ErrStillStale is a swap that returned but left the bind stale.
@@ -82,10 +84,11 @@ func targetPath(p sysdep.Paths) string {
 	return filepath.Join(p.Home(), ".claude", ".credentials.json")
 }
 
-// Stale says why the bind over ~/.claude/.credentials.json is on the
-// share's filesystem but no longer the share's file, or "" when it is
-// current, when there is no share, when the login file is the guest's own
-// (another filesystem), or when either is missing or a symlink.
+// Stale says why the bind over ~/.claude/.credentials.json (stat only,
+// never opened) is on the share's filesystem but no longer the share's
+// file, or "" when it is current, when there is no share, when the login
+// file is the guest's own (another filesystem), or when either is missing
+// or a symlink.
 func Stale(p sysdep.Paths) string {
 	var s, t, l syscall.Stat_t
 	if syscall.Stat(sharePath(p), &s) != nil || syscall.Lstat(targetPath(p), &l) != nil ||
