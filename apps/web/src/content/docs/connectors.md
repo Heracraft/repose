@@ -1,6 +1,6 @@
 ---
 title: Connectors
-description: Connect Coolify, Grafana or AWS once for your account, and let a project's agents use it under a grant, without the machine ever holding the token.
+description: Connect a provider once for your account, and let a project's agents use it under a grant, without the machine ever holding the token.
 section: Using repose
 order: 14.2
 ---
@@ -32,6 +32,8 @@ A connector belongs to the account. Every project can ask for a grant of it unle
 
 Agents get Coolify's own MCP server, at `https://<your Coolify>/mcp`. The token's permissions are the grant's scope: for a read-only grant and a deploy grant, connect two tokens as two connectors, such as `coolify-read` and `coolify`. A token with write permission can deploy host bind mounts.
 
+A Coolify without MCP on still works: the connector's page says "Turn on MCP in Coolify for tools", agents get no `coolify` MCP server, and a machine with a grant reaches Coolify's API at `$COOLIFY_URL/api/v1/...`, which adds the token on the way. The next check after you turn MCP on adds the server.
+
 ### Grafana
 
 1. In Grafana, make two service accounts: one with the Viewer role, one with the Editor role.
@@ -52,6 +54,13 @@ Nothing secret is stored. While a grant lives, the machine gets a token from rep
 On the machine, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_SESSION_NAME` and `AWS_REGION` are set, so the AWS SDKs and the `aws` CLI use the grant. The `aws` CLI isn't installed: run it with `uvx --from awscli aws`, or install it with `uv tool install awscli`. Agents get the [AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.md) through AWS's signing proxy, which starts on the machine at the agent's first call.
 
 The scopes are `viewer` and `editor`. When the account has two AWS connectors, only the one marked **env default** on the dashboard sets the environment; the other works through its MCP server.
+
+### Other providers
+
+- [GitHub](/docs/connectors-github)
+- [Cloudflare](/docs/connectors-cloudflare)
+- [Azure](/docs/connectors-azure)
+- [Google Cloud](/docs/connectors-gcp)
 
 ## Grants
 

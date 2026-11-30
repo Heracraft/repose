@@ -515,7 +515,7 @@ A name matches `[a-z0-9][a-z0-9-]{0,31}`; anything else exits 2, as does a scope
 | Command                                  | What it does |
 | ---------------------------------------- | ------------ |
 | `repose connectors list`                 | Your [connectors](/docs/connectors) with their kind, status and live grants. Alias `ls`, and `repose connectors` alone. `--json` for JSON. |
-| `repose connectors add KIND [NAME]`      | Connect a provider: `coolify`, `grafana` or `aws`, as NAME, the kind unless given. A kind with a token asks for it, or reads it from a pipe; it is never an argument. `--url URL` is the provider's address; `--input KEY=VALUE` (repeatable) sets any other value the kind takes, such as `viewer_role_arn`. `--json` prints the connector. |
+| `repose connectors add KIND [NAME]`      | Connect a provider: `coolify`, `grafana`, `aws`, `cloudflare`, `azure` or `gcp`, as NAME, the kind unless given; GitHub connects from the dashboard, through its install. A kind with a token asks for it, or reads it from a pipe; it is never an argument. `--url URL` is the provider's address; `--input KEY=VALUE` (repeatable) sets any other value the kind takes, such as `viewer_role_arn`. `--json` prints the connector. |
 | `repose connectors rm NAME`              | Disconnect NAME: its grants end and its token is deleted from repose. Alias `remove`. Asks first; `-y`/`--yes` doesn't. |
 | `repose connectors rename NAME NEW`      | Rename it, which renames its MCP server on every machine from the next push. |
 | `repose connectors grant NAME [PROJECT]` | Let the project's machine use NAME, unasked. `--scope SCOPE` picks one of its scopes, the first unless given; `--for DURATION` is how long, 4h unless given, 24h at most. `--json` prints the grant. |

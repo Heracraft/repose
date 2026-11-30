@@ -142,10 +142,11 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	add := &cobra.Command{
 		Use:   "add KIND [NAME]",
 		Short: "Connect a provider",
-		Long: "Connect a provider of KIND (" + strings.Join(kindNames(), ", ") + ") as NAME, the\n" +
-			"kind unless given. A kind with a token asks for it, or reads it from a pipe;\n" +
-			"it is never an argument. --url is the provider's address; --input sets any\n" +
-			"other value the kind takes, such as an AWS role ARN.",
+		Long: "Connect a provider of KIND as NAME, the kind unless given. KIND is one of\n" +
+			"  " + strings.Join(kindNames(), ", ") + "\n" +
+			"GitHub connects from the dashboard. A kind with a token asks for it, or\n" +
+			"reads it from a pipe; it is never an argument. --url is the provider's\n" +
+			"address; --input sets any other value the kind takes, such as an AWS role ARN.",
 		Example: "  repose connectors add coolify --url https://coolify.example.com\n" +
 			"  op read op://ops/grafana/token | repose connectors add grafana \\\n" +
 			"      --url https://grafana.example.com \\\n" +

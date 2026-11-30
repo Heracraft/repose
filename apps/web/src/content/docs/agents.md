@@ -227,7 +227,7 @@ Tokens stay on your laptop. Each becomes `${NAME}`, and `run` names the secrets 
 
 A server that signs in with OAuth needs a sign-in from `/mcp` in Claude Code on the machine while you're attached, since the sign-in page returns to a port on the machine that the attach carries to your laptop. The sign-in is kept with your Claude Code login, so agents on your machines on the same host can use it.
 
-A provider you [connect](/docs/connectors) once for your account (Coolify, Grafana, AWS) is an MCP server in every agent of every project that may use it, and works while the machine has a grant. A server copied from your laptop with a connector's address runs through the connector.
+A provider you [connect](/docs/connectors) once for your account (Coolify, Grafana, AWS, GitHub, Cloudflare, Azure, Google Cloud) is an MCP server in every agent of every project that may use it, and works while the machine has a grant. A server copied from your laptop with a connector's address runs through the connector.
 
 Servers that need your laptop stay there, and `run` names them once: Apple apps, a program or files on your laptop, a server on `localhost` or your own network. While your laptop is open, [`repose mcp forward NAME`](/docs/cli#repose-mcp-forward-name) lends the agents on the machine one of them, running on your laptop until `Ctrl-C`. To forward a server whenever you're attached, add it to `[mcp] forward` in [config.toml](/docs/cli#config-toml).
 

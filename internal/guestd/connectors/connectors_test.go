@@ -383,6 +383,17 @@ func TestListenerDirect(t *testing.T) {
 			t.Fatalf("401: %d %v %s", resp.StatusCode, resp.Header, body)
 		}
 	}
+	// A 401 off the MCP path is answered but not reported (critic
+	// cr-cn-more P2-A); the MCP path's is, once per token value.
+	if len(reported) != 0 {
+		t.Fatalf("a 401 off the MCP path was reported %d times", len(reported))
+	}
+	for i := 0; i < 2; i++ {
+		resp, body = get(t, "POST", base+"/github/mcp/deny", nil)
+		if resp.StatusCode != 502 || !strings.Contains(body, "connector_broken") {
+			t.Fatalf("mcp 401: %d %s", resp.StatusCode, body)
+		}
+	}
 	if len(reported) != 1 {
 		t.Fatalf("ConnectorAuthFailed sent %d times", len(reported))
 	}

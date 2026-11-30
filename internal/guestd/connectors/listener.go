@@ -328,7 +328,12 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest s
 	defer resp.Body.Close() //nolint:errcheck // read to the end below
 	if resp.StatusCode == http.StatusUnauthorized {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		h.reportAuthFailed(e.ID, tok)
+		// Only the MCP path's 401 says the token is dead: a script's call
+		// elsewhere may lack a permission the token never had, and each
+		// report costs the api a check (critic cr-cn-more P2-A).
+		if rest == "/mcp" || strings.HasPrefix(rest, "/mcp/") {
+			h.reportAuthFailed(e.ID, tok)
+		}
 		answer(w, connectors.ErrConnectorBroken, e.Name, "")
 		return "upstream_401", 502
 	}

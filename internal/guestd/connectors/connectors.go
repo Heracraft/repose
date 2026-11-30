@@ -264,7 +264,12 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 			return err
 		}
 		next[e.Name] = e
-		gf.MCPServers[e.Name] = connectors.ShimServer(e.Name)
+		// A kind with no MCP server (GCP), or a provider whose MCP server
+		// did not answer (a Coolify with MCP off), is not rendered into
+		// agents.
+		if d := connectors.Lookup(connectors.Kind(e.Kind)); (d == nil || d.HasMCP()) && !c.GetMcpOff() {
+			gf.MCPServers[e.Name] = connectors.ShimServer(e.Name)
+		}
 		ge := connectors.GuestEntry{ID: e.ID, Kind: connectors.Kind(e.Kind), Transport: connectors.Transport(e.Transport),
 			UpstreamMCP: e.UpstreamMCP, Grant: e.Grant, Scope: e.Scope, State: e.State}
 		if e.GrantExpires > 0 {
@@ -300,6 +305,9 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 	// dev reads it (sync, the shim, repose-mcp status); it holds no secret.
 	if err := sysdep.WriteFileAtomic(filepath.Join(dir, "mcp.json"), append(b, '\n'), 0o644, 0, 0); err != nil {
 		return sysdep.Errf(sysdep.CodeInternal, "write connectors file: %w", err)
+	}
+	if err := h.writeGitConfig(list); err != nil {
+		return err
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
 	rb, _ := json.Marshal(rows)
