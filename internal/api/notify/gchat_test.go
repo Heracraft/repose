@@ -261,7 +261,7 @@ func TestGChatPacesPerSpace(t *testing.T) {
 func gchatFixtures() map[string]notify.Message {
 	fx := fixtures()
 	out := map[string]notify.Message{}
-	for _, k := range []string{"agent_message", "needs_input", "error", "snapshot_failed", "billing_stopped", "notifications_paused", "machines_restarted"} {
+	for _, k := range []string{"agent_message", "error", "snapshot_failed", "billing_stopped", "notifications_paused", "machines_restarted"} {
 		m := fx[k]
 		m.EventID = uuid.MustParse("01a0c14a-0000-7000-8000-0000000000aa")
 		out[k] = m
@@ -326,12 +326,12 @@ func TestGChatGolden(t *testing.T) {
 
 // TestGChatCardsOnlyLeadToAnAct (DECISIONS I-1096): a card carries a way
 // into the dashboard only where the dashboard has something for the
-// owner to do. A done report, a message, a permission prompt, a failure
+// owner to do. A done report, a message, a failure
 // and the rest carry no button at all; a failed payment leads to the
 // plan; a question leads to where it is answered.
 func TestGChatCardsOnlyLeadToAnAct(t *testing.T) {
 	for _, kind := range []string{
-		"completed", "needs_input", "error", "agent_message", "agent_done",
+		"completed", "error", "agent_message", "agent_done",
 		"idle_running", "temp_expiring", "temp_destroyed", "machines_restarted",
 		"host_moved", "base_updated", "base_update_failed", "snapshot_failed",
 		"destroy_failed", "stop_failed", "personal_failed", "boot_failed",

@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1189 entries.
+1190 entries.
 
 ## Scope
 
@@ -745,9 +745,9 @@ pointer, not a summary.
 - **I-739** The seat count is the smaller of a host's memory and its CPU ceiling, per host and then summed (cpu-weight, 2026-10-15) — amended by I-784; amended by I-1168; L20946
 - **I-696** The launch gates only the owner can close live in `CHECKLIST.md`, not in a handoff file — 2026-10-12; L21019
 - **I-688** A finished turn notifies nobody; an agent says it is done with `repose-notify --done` (notify-revamp, 2026-10-12). Amends I-244, I-49, I-504 — L21046
-- **I-689** Nothing reaches the phone while the owner is at the machine (notify-revamp, 2026-10-12) — amended by I-1242; amended by I-1272; amended by I-1274; amended by I-1276; amended by I-1278; L21059
+- **I-689** Nothing reaches the phone while the owner is at the machine (notify-revamp, 2026-10-12) — amended by I-1242; amended by I-1272; amended by I-1274; amended by I-1276; amended by I-1278; amended by I-1744; L21059
 - **I-690** A question closes when the owner answers in the terminal, and an agent can take one back (notify-revamp, 2026-10-12). Amends I-244, I-245, I-445 — amended by I-729; L21069
-- **I-691** Notification delivery repairs: the hourly cap counts sends, one slow endpoint no longer holds every user, and a failure never stores a URL (notify-revamp, 2026-10-12). Amends I-445 and workstream 13 §5.6 — L21085
+- **I-691** Notification delivery repairs: the hourly cap counts sends, one slow endpoint no longer holds every user, and a failure never stores a URL (notify-revamp, 2026-10-12). Amends I-445 and workstream 13 §5.6 — amended by I-1744; L21085
 - **I-692** Google Chat is a third channel (notify-revamp, 2026-10-12). Amends I-444 — amended by I-731; L21099
 - **I-693** Questions on the dashboard: one row, answered where you see it (notify-revamp, 2026-10-12). Amends I-664, I-680 — amended by I-837; amended by I-841; L21112
 - **I-694** The agent column reports only what a hook proves (notify-revamp, 2026-10-12). Amends I-49, I-504, I-614 — amended by I-1676; L21123
@@ -1027,8 +1027,8 @@ pointer, not a summary.
 - **I-1270** The Triggers tab makes and changes a trigger in a form, and the row grows a fourth button (triggers-dashboard, 2026-11-17) — L35283
 - **I-1272** Being at the machine is having typed, not having a session open (notify-hold, 2026-11-17). Amends I-689 — L35327
 - **I-1274** The hold is 2 minutes, a step at a time of 30 seconds (notify-hold, 2026-11-17). Amends I-689 — L35374
-- **I-1276** A stopped agent is never held (notify-hold, 2026-11-17). Amends I-689 and I-1242 — L35387
-- **I-1278** Only the end of a turn resolves a permission prompt (notify-hold, 2026-11-17). Amends I-689 — L35398
+- **I-1276** A stopped agent is never held (notify-hold, 2026-11-17). Amends I-689 and I-1242 — superseded by I-1744; L35387
+- **I-1278** Only the end of a turn resolves a permission prompt (notify-hold, 2026-11-17). Amends I-689 — superseded by I-1744; L35398
 - **I-1280** An event says why its notification went nowhere, and only then (notify-hold, 2026-11-17) — L35419
 - **I-1282** The hold is the user's, in the CLI and on the dashboard (notify-hold, 2026-11-17) — L35433
 - **I-1328** One Claude Code conversation comes over when the user names it, and `claude --resume` is what opens it (session-import, 2026-11-18) — L35450
@@ -1221,3 +1221,4 @@ pointer, not a summary.
 - **I-1738** A Mac's automatic lock is the user's to turn off, asked once at `repose host add` with the reason said plainly (owner, 2026-11-29) — L39950
 - **I-1740** An account's own host says once that new projects run there, and a create it cannot take offers repose's servers (owner, 2026-11-29) — L39965
 - **I-1748** A broken download between releases is caught by monitors outside GitHub, not by a chat post from release-assets.yml (conductor ruling on ENG-99, 2026-11-29) — superseded by I-942 and I-944; L39971
+- **I-1744** A permission prompt notifies nobody; it stays where questions are seen (owner, 2026-11-28; sw-notify, 2026-11-29) — L39977

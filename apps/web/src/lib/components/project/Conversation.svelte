@@ -3,7 +3,8 @@
   I-1144, I-1220): what the owner sent (`GET /projects/:id/says`) and what
   the agents said back (their turn-ended, notify, question, permission
   and error events), oldest first, with the field to write the next
-  message under it. A message goes into the agent's own terminal as
+  message under it. Each text shows two lines and "Show all" opens a
+  longer one (ENG-280). A message goes into the agent's own terminal as
   `repose say` sends it, so the session the owner attaches to has it;
   the line under it says what became of it. A reply is the agent's last
   message as its own hook reported it, which is the first 200 characters
@@ -21,6 +22,7 @@
 	import { pollWhileVisible } from '$lib/poll';
 	import { agentStateLabel, clockTime, dateTime } from '$lib/format';
 	import { agentTone } from '$lib/components/projects/agentTone';
+	import ThreadText from './ThreadText.svelte';
 	import { sayRefusal, TEXT_CAP } from '$lib/say';
 	import {
 		AGENT_KINDS,
@@ -234,7 +236,7 @@
 							{/if}
 							<time datetime={it.at} title={dateTime(it.at)}>{clockTime(it.at)}</time>
 						</div>
-						<p class="text">{it.text}</p>
+						<ThreadText id={it.id} text={it.text} you={it.from === 'you'} />
 						{#if it.from === 'you'}
 							<p class="state" data-state={it.state}>{sayLine(it)}</p>
 						{:else if it.kind === 'agent_question'}
@@ -357,23 +359,6 @@
 		margin-left: auto;
 		color: var(--hk-text-3);
 		font-variant-numeric: tabular-nums;
-	}
-	.text {
-		margin: 0.25rem 0 0;
-		max-width: 44rem;
-		font-size: 0.9375rem;
-		line-height: 1.5;
-		color: var(--hk-text);
-		white-space: pre-wrap;
-		overflow-wrap: anywhere;
-	}
-	/* The owner's own words sit on the surface the field has, so the two
-	   voices read apart without bubbles. */
-	.item--you .text {
-		display: inline-block;
-		padding: 0.5rem 0.75rem;
-		border-radius: var(--hk-radius-sm);
-		background: var(--hk-surface-2);
 	}
 	.state {
 		display: block;

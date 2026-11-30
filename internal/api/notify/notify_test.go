@@ -145,7 +145,7 @@ func TestPermanentFailureIsNotRetried(t *testing.T) {
 	ing := events.New(pool, m, log)
 	ntfy := &recorder{fails: 1, perm: true}
 	ob := notify.New(pool, map[string]notify.Sender{"ntfy": ntfy, "email": &recorder{}}, m, log)
-	id, _, err := ing.Insert(ctx, events.Incoming{ProjectID: mustUUID(pid), TS: time.Now(), Kind: "needs_input", Agent: "codex", Summary: "?"})
+	id, _, err := ing.Insert(ctx, events.Incoming{ProjectID: mustUUID(pid), TS: time.Now(), Kind: "error", Agent: "codex", Summary: "?"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,10 +183,10 @@ func TestNtfyAndEmailSenders(t *testing.T) {
 	}))
 	defer srv.Close()
 	n := &notify.Ntfy{HTTP: srv.Client()} // loopback test server; the default client refuses it
-	if err := n.Send(context.Background(), notify.Message{Kind: "needs_input", Agent: "claude", Project: "todo", Summary: "?", NtfyURL: srv.URL + "/topic", Dashboard: "https://d"}); err != nil {
+	if err := n.Send(context.Background(), notify.Message{Kind: "agent_question", Agent: "claude", Project: "todo", Summary: "?", NtfyURL: srv.URL + "/topic", Dashboard: "https://d"}); err != nil {
 		t.Fatal(err)
 	}
-	if gotTitle != "todo: claude needs input" || gotPrio != "5" || gotTags != "" {
+	if gotTitle != "todo: claude asks" || gotPrio != "5" || gotTags != "" {
 		t.Fatalf("headers %q %q %q", gotTitle, gotPrio, gotTags)
 	}
 	// Priority is the urgency and no kind carries a tag (DECISIONS I-691).
