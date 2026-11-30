@@ -1,0 +1,12 @@
+# A base change sets the old upper.prev aside under tmp-old (I-1866); it is
+# deleted at once, not a minute after the boot, so the menu replay that
+# starts at Ready has the disk it held.
+[Unit]
+Description=repose: delete a set-aside upper.prev at once
+
+[Path]
+PathExistsGlob=/run/repose/rw/tmp-old/*/upper.prev
+Unit=repose-tmp-purge.service
+
+[Install]
+WantedBy=paths.target

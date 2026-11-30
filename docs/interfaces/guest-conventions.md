@@ -1633,6 +1633,7 @@ one run the same code:
 | Path on `/dev/vdb` | What |
 |---|---|
 | `/.base-version` | the base version the volume last booted, written by the initramfs before it hands over |
+| `/.base-rotating` | the base a rotation of the upper is for, present from before the upper moves until the new upper exists; a boot that finds it finishes that rotation instead of starting one |
 | `/.base-upgraded` | `<old> <new>`: written when the initramfs rotated the upper for a new base; guestd removes it once it has replayed the project's configuration |
 | `/apt-manual.list` | written in the guest, see "What differs from the NixOS guest" |
 | `/home-dev/` | `/home/dev`, a bind mount; seeded from the base's `/etc/skel` (uid 1000) the first time |
@@ -1641,18 +1642,24 @@ one run the same code:
 | `/etc-persist/machine-id` | `/etc/machine-id`, a file bind mount; 32 hex digits made once from `/proc/sys/kernel/random/uuid` |
 | `/overlay/upper/`, `/overlay/work/` | the overlayfs over the erofs that is `/`: what `apt-get` installs and every other change outside the four paths above |
 | `/overlay/upper.prev/` | the upper before the last base change, kept until the next one replaces it |
-| `/tmp-old/` | what a boot set aside, one `<uuid>/` directory a boot: the last boot's `/tmp` (`upper-tmp`), and on a base change the old `upper.prev`; `repose-tmp-purge.timer` empties it a minute after the boot |
+| `/tmp-old/` | what a boot set aside, one `<uuid>/` directory a boot: the last boot's `/tmp` (`upper-tmp`), and on a base change the old `upper.prev`; `repose-tmp-purge.timer` empties it a minute after the boot, and `repose-tmp-purge.path` at once when it holds an `upper.prev` |
 
 When `/.base-version` exists and differs from the erofs's
-`/etc/repose/base-version`, the initramfs renames `overlay/upper.prev`
-into `tmp-old`, renames `overlay/upper` to `overlay/upper.prev`, makes `overlay/upper` and `overlay/work`
-empty and writes `/.base-upgraded`, before the overlay is mounted. The
-four bind-mounted paths are never touched by it. At every boot it then
-renames `overlay/upper/tmp` and `overlay/upper.prev/tmp` (and the
-`var/lib/repose/tmp-old` of bases before I-1866) into `tmp-old`, so `/tmp`
-starts empty without a boot waiting on its size: each is one rename on the
-volume, where the same rename inside the booted root crosses the overlay
-and becomes a copy (DECISIONS I-417, I-1866).
+`/etc/repose/base-version`, the initramfs writes `/.base-rotating`,
+renames `overlay/upper.prev` into `tmp-old`, renames `overlay/upper` to
+`overlay/upper.prev`, writes `/.base-upgraded` and `/.base-version`,
+makes `overlay/upper` and `overlay/work` empty and removes
+`/.base-rotating`, before the overlay is mounted. A boot that ends
+anywhere in that sequence is finished by the next one: with
+`/.base-rotating` naming this base, a missing `overlay/upper` means it
+already moved. The four bind-mounted paths are never touched by it. At
+every boot it then renames `overlay/upper/tmp` and `overlay/upper.prev/tmp`
+(and the `var/lib/repose/tmp-old` of bases before I-1866) into `tmp-old`
+(mode 0700), so `/tmp` starts empty without a boot waiting on its size:
+each is one rename on the volume, where the same rename inside the booted
+root crosses the overlay and becomes a copy. `/.base-version` is written
+only when it changes, so a boot of the same base on a full volume writes
+nothing and still starts (DECISIONS I-417, I-1866).
 
 ### Mounts in the guest
 

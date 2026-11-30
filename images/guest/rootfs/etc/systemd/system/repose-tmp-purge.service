@@ -1,5 +1,6 @@
 # The initramfs sets the last boot's /tmp aside under the volume's tmp-old
-# (tmp.nix, DECISIONS I-417, I-1866); this deletes it a minute after the boot.
+# (tmp.nix, DECISIONS I-417, I-1866); this deletes it a minute after the boot,
+# or at once when it holds an upper.prev (repose-tmp-purge.path).
 [Unit]
 Description=repose: delete the last boot's /tmp
 ConditionDirectoryNotEmpty=/run/repose/rw/tmp-old

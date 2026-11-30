@@ -252,6 +252,7 @@ func TestReleaseIsSignedBeforePublishing(t *testing.T) {
 // I-970, I-1000).
 var ALWAYS_RUN = map[string]string{
 	"ci.yml fast-checks the docs-ahead-of-cli reader still finds a command path":          "must not be hidden by a decisions-index failure above it (I-1456)",
+	"ci.yml fast-checks the erofs initramfs layout survives a crash at each step":         "the only check of the initramfs's base rotation; must run even if an earlier fast check fails (I-1866)",
 	"ci.yml fast-checks cross-compile cli for darwin (arm64, amd64)":                      "replaces per-PR GoReleaser/macOS builds; must run even if an earlier fast check fails (I-1456)",
 	"ci.yml fast-checks domain, supplychain, dev harnesses, and cli docs/copy guards":     "unconditional PR gate for domain, supplychain, harnesses and cli docs (I-1456)",
 	"ci.yml go repose-admin db migrate --down 1 on a seeded database":                     "the only proof a migration can roll back; skipped 2026-10-17..2026-11-02",

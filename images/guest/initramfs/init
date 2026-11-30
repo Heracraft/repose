@@ -74,13 +74,17 @@ base=$(cat "$ro/etc/repose/base-version" 2>/dev/null)
 
 # 3. The volume's layout. An empty ext4 (hostd's mkfs, the first boot)
 # gets it here; every directory is created only when missing, so this is
-# a no-op on every later boot.
+# a no-op on every later boot. Between "layout begin" and "layout end"
+# the section runs alone in images/guest/initramfs/layout_test.sh, with a
+# crash at each step: keep it to rw, ro, base, say and fail.
+# layout begin
 first=""
 [ -e "$rw/.base-version" ] || first=1
+was=$(cat "$rw/.base-version" 2>/dev/null)
 # The volume's root stays root's, readable by all and writable by root
 # alone: guestd reads it, dev never writes there.
 chown 0:0 "$rw" && chmod 0755 "$rw"
-for d in overlay/upper overlay/work docker services etc-persist; do
+for d in overlay docker services etc-persist; do
   mkdir -p "$rw/$d" || fail "cannot create $d on the volume"
 done
 if [ ! -d "$rw/home-dev" ]; then
@@ -100,35 +104,59 @@ fi
 # What a boot never waits for (DECISIONS I-417, I-1866): aside renames a
 # directory into tmp-old/<uuid>/ on the volume, outside the overlay, and
 # repose-tmp-purge deletes tmp-old a minute after the boot, at idle
-# priority. Each is one rename on the volume's ext4, whatever it holds.
-# Inside the booted root it would not be: /tmp is on the overlay, the
-# erofs has a /tmp too, and overlayfs refuses to rename a directory the
-# lower layer has (EXDEV), so mv copied the tree file by file. A
-# 74,516-file /tmp held a start past hostd's one-minute limit (ENG-329).
+# priority (at once when it holds an upper.prev). Each is one rename on
+# the volume's ext4, whatever it holds. Inside the booted root it would
+# not be: /tmp is on the overlay, the erofs has a /tmp too, and overlayfs
+# refuses to rename a directory the lower layer has (EXDEV), so mv copied
+# the tree file by file. A 74,516-file /tmp held a start past hostd's
+# one-minute limit (ENG-329).
 trash="$rw/tmp-old/$(cat /proc/sys/kernel/random/uuid)"
+mkdir0700() { [ -d "$1" ] || mkdir -m 0700 "$1"; }
 aside() { # DIR NAME
   [ -d "$1" ] && [ ! -L "$1" ] || return 0
-  if ! { mkdir -p "$trash" && mv "$1" "$trash/$2"; }; then
+  if ! { mkdir0700 "$rw/tmp-old" && mkdir0700 "$trash" && mv "$1" "$trash/$2"; }; then
     say "cannot set $1 aside"
   fi
+}
+stamp() {
+  echo "$base" > "$rw/.base-version.new" || fail "cannot stamp the base version"
+  mv "$rw/.base-version.new" "$rw/.base-version" || fail "cannot stamp the base version"
 }
 
 # A new base under an old upper: the old upper (packages installed with
 # apt, /etc edits) is moved to upper.prev, replacing the one an earlier
 # bump kept, and the new base boots clean. guestd replays the project's
 # configuration and removes .base-upgraded (proposal §2.3 #4).
-if [ -z "$first" ]; then
-  was=$(cat "$rw/.base-version" 2>/dev/null)
-  if [ "$was" != "$base" ]; then
-    say "base $was -> $base: rotating overlay/upper to overlay/upper.prev"
+# .base-rotating names the base a rotation is for, from before the
+# upper moves until the new upper exists, so a boot that ends anywhere in
+# between is finished by the next one and never takes the moved upper for
+# an old upper.prev (I-1866). The stamp comes before the new upper: a
+# missing upper with the marker means the move happened.
+rot=$(cat "$rw/.base-rotating" 2>/dev/null)
+if [ -z "$first" ] && [ "$was" != "$base" ] && [ "$rot" != "$base" ]; then
+  say "base $was -> $base: rotating overlay/upper to overlay/upper.prev"
+  if ! { echo "$base" > "$rw/.base-rotating.new" && mv "$rw/.base-rotating.new" "$rw/.base-rotating"; }; then
+    fail "cannot start the base rotation"
+  fi
+  rot=$base
+fi
+if [ "$rot" = "$base" ]; then
+  if [ "$was" != "$base" ] && [ -d "$rw/overlay/upper" ]; then
     aside "$rw/overlay/upper.prev" upper.prev
     rm -rf "$rw/overlay/upper.prev"
     mv "$rw/overlay/upper" "$rw/overlay/upper.prev" || fail "cannot rotate overlay/upper"
-    rm -rf "$rw/overlay/work"
-    mkdir -p "$rw/overlay/upper" "$rw/overlay/work" || fail "cannot recreate overlay/upper"
-    printf '%s %s\n' "$was" "$base" > "$rw/.base-upgraded"
   fi
+  if [ "$was" != "$base" ]; then
+    printf '%s %s\n' "$was" "$base" > "$rw/.base-upgraded" || fail "cannot write .base-upgraded"
+    stamp
+    was=$base
+  fi
+  rm -rf "$rw/overlay/work"
+  mkdir -p "$rw/overlay/upper" || fail "cannot recreate overlay/upper"
+  rm -f "$rw/.base-rotating" || fail "cannot end the base rotation"
 fi
+mkdir -p "$rw/overlay/upper" "$rw/overlay/work" || fail "cannot create the overlay on the volume"
+
 # The last boot's /tmp, so every boot starts with an empty one (the
 # erofs's, 1777), and what the in-root rotate of base 2026.11.27.1 and
 # earlier left: its tmp-old, and the partial copies its failed starts
@@ -137,8 +165,10 @@ for u in upper upper.prev; do
   aside "$rw/overlay/$u/tmp" "$u-tmp"
   aside "$rw/overlay/$u/var/lib/repose/tmp-old" "$u-var-tmp-old"
 done
-echo "$base" > "$rw/.base-version.new" || fail "cannot stamp the base version"
-mv "$rw/.base-version.new" "$rw/.base-version" || fail "cannot stamp the base version"
+# Written only when it changed: a same-base boot writes nothing to the
+# volume, so a full one still boots and the user can free space (I-1866).
+[ "$was" = "$base" ] || stamp
+# layout end
 
 # 4. The root.
 mount -t overlay -o "lowerdir=$ro,upperdir=$rw/overlay/upper,workdir=$rw/overlay/work" overlay "$root" \
