@@ -184,7 +184,14 @@ Events (see agents.md for how each agent produces them):
   superseding I-1276 and I-1278 for it). It is an event, deduped like a
   notifying kind, sets the agent's state, and is listed in Messages, in
   `repose questions` and on the dashboard's Questions page under
-  "Waiting at a prompt in their terminal".
+  "Waiting at a prompt in their terminal". Each row's "Answer in
+  Messages" opens the project's Messages box on that agent (`?to=` its
+  window, or a windowless agent's id), and an agent outside any terminal
+  reads "claude (no terminal)"; one that
+  a message cannot reach (no inbox: not a Claude Code, or one whose hooks
+  gave no inbox, I-1766, I-1784) has no link and reads "Answer it where
+  it runs." (agent-int review F4, after I-1772 made Remote Control
+  sessions such agents).
 - Delivery runs on up to 8 workers. Each user's rows on one channel go in
   order on one lane, so a hanging ntfy server delays its owner's rows
   only (I-691). Resend gets `Idempotency-Key: <event id>/email`, so a

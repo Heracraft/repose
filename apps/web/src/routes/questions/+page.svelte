@@ -112,16 +112,25 @@
 				<div data-testid="at-prompt">
 					<p class="prompt-head">At a prompt in their terminal</p>
 					<ul class="prompt-list">
-						{#each atPrompt as w (w.project.id + w.name)}
+						{#each atPrompt as w (w.project.id + ' ' + w.to)}
 							<li class="prompt-row">
-								<span><span class="prompt-agent">{w.name}</span> on {w.project.name}</span>
-								<!-- eslint-disable svelte/no-navigation-without-resolve -- resolve()'s path with the section's hash -->
-								<a
-									class="hk-link"
-									href={resolve('/projects/[id]', { id: w.project.id }) + '#messages'}
-									>Answer in Messages</a
+								<span
+									><span class="prompt-agent">{w.name}</span>{w.outside ? ' (no terminal)' : ''} on {w
+										.project.name}</span
 								>
-								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								{#if w.reachable}
+									<!-- eslint-disable svelte/no-navigation-without-resolve -- resolve()'s path with the box's agent and the section's hash -->
+									<a
+										class="hk-link"
+										href={resolve('/projects/[id]', { id: w.project.id }) +
+											'?to=' +
+											encodeURIComponent(w.to) +
+											'#messages'}>Answer in Messages</a
+									>
+									<!-- eslint-enable svelte/no-navigation-without-resolve -->
+								{:else}
+									<span class="prompt-where">Answer it where it runs.</span>
+								{/if}
 							</li>
 						{/each}
 					</ul>
@@ -175,6 +184,9 @@
 	.prompt-head {
 		margin: 1rem 0 0;
 		font-size: 0.8125rem;
+		color: var(--hk-text-3);
+	}
+	.prompt-where {
 		color: var(--hk-text-3);
 	}
 	.prompt-agent {
