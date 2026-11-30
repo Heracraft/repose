@@ -18,21 +18,21 @@ import (
 // fakeSource is the watcher: a fixed list of agents and a record of what
 // was said.
 type fakeSource struct {
-	mu      sync.Mutex
-	obs     interface {
+	mu  sync.Mutex
+	obs interface {
 		SayTyping(string)
 		SayTyped(string)
 		SayDropped(string, string)
 	}
 	// onTyping runs between SayTyping and SayTyped, where the target's
 	// prompt hook fires in the real order (cr-relay pass 4).
-	onTyping func()
+	onTyping   func()
 	waitingIDs map[string]string // window -> say id waiting
-	agents  []sample.RelayAgent
-	said    []sample.SayRequest
-	pending map[string]string
-	sayErr  error
-	state   string
+	agents     []sample.RelayAgent
+	said       []sample.SayRequest
+	pending    map[string]string
+	sayErr     error
+	state      string
 }
 
 func (f *fakeSource) RelayAgents() []sample.RelayAgent {
