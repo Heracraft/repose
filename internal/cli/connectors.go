@@ -142,14 +142,16 @@ func connArgs(min, max int, takes string) cobra.PositionalArgs {
 		if len(args) >= min && len(args) <= max {
 			return nil
 		}
-		n := "no words"
-		if len(args) == 1 {
-			n = "1 word"
-		} else if len(args) > 1 {
-			n = fmt.Sprintf("%d words", len(args))
+		// The words are shown, as every command shows them, except an extra
+		// word for a command that reads a token: that is where one gets
+		// pasted.
+		got := gotArgs(args)
+		tokenCmd := cmd.Name() == "add" || cmd.Name() == "replace"
+		if tokenCmd && len(args) > max {
+			got = fmt.Sprintf("%d arguments", len(args))
 		}
-		msg := fmt.Sprintf("%s takes %s, got %s.", cmd.CommandPath(), takes, n)
-		if cmd.Name() == "add" && len(args) > max {
+		msg := fmt.Sprintf("%s takes %s, got %s.", cmd.CommandPath(), takes, got)
+		if tokenCmd && len(args) > max {
 			msg += " A token is never an argument: it is asked for, or read from a pipe."
 		}
 		return cobraUsageError{errors.New(msg)}
@@ -165,9 +167,10 @@ func kindHelp() string {
 	for _, k := range connectors.Built() {
 		d := connectors.Lookup(k)
 		if d.SetupOnly {
-			fmt.Fprintf(&b, "  %-10s connect on the dashboard: %s/connect/%s\n", k, connectors.SettingsURL, k)
+			fmt.Fprintf(&b, "  %s: connect on the dashboard,\n    %s/connect/%s\n", k, connectors.SettingsURL, k)
 			continue
 		}
+		fmt.Fprintf(&b, "  %s:", k)
 		var parts []string
 		for _, in := range d.Inputs {
 			key := "--input " + in.Name
@@ -185,7 +188,10 @@ func kindHelp() string {
 		if d.HasParent {
 			parts = append(parts, "a token")
 		}
-		fmt.Fprintf(&b, "  %-10s %s\n", k, strings.Join(parts, ", "))
+		b.WriteString("\n")
+		for _, p := range parts {
+			fmt.Fprintf(&b, "    %s\n", p)
+		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -206,12 +212,12 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "connectors",
 		Short: "Connect providers for your agents to use",
-		Long: "A connector is one provider account (" + strings.Join(kindNames(), ", ") + ")\n" +
-			"connected once for your whole account. Every agent on a project's machine\n" +
-			"sees it as an MCP server; a call works while the machine has a grant, which\n" +
-			"an agent asks for with repose-ask --grant, or you give with repose connectors\n" +
-			"grant. The machine never holds a relayed connector's own token. Alone, list\n" +
-			"them.",
+		Long: "A connector is one provider account (" + strings.Join(kindNames()[:4], ", ") + ",\n" +
+			strings.Join(kindNames()[4:], ", ") + ") connected once for your whole account.\n" +
+			"Every agent on a project's machine sees it as an MCP server; a call works\n" +
+			"while the machine has a grant, which an agent asks for with repose-ask\n" +
+			"--grant, or you give with repose connectors grant. The machine never holds\n" +
+			"a relayed connector's own token. Alone, list them.",
 		Example: "  repose connectors add coolify --url https://coolify.example.com\n" +
 			"  repose connectors grant coolify --for 2h\n" +
 			"  repose connectors grants",
@@ -243,7 +249,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			"  op read op://ops/grafana/token | repose connectors add grafana \\\n" +
 			"      --url https://grafana.example.com \\\n" +
 			"      --input viewer_service_account_id=2 --input editor_service_account_id=3\n" +
-			"  repose connectors add azure --input tenant_id=00000000-0000-0000-0000-000000000000",
+			"  repose connectors add azure --input tenant_id=\"$AZURE_TENANT_ID\"",
 		Args: connArgs(1, 2, "KIND and an optional NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := ""
