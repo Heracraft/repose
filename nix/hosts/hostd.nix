@@ -28,11 +28,11 @@ let
   # The idle pause (DECISIONS I-818); nothing when it is off, and then
   # this host reports no `pause` feature and rests nothing.
   pauseFlags = lib.optionalString cfg.pauseIdle "--pause-idle";
-  # Burst cores (DECISIONS I-1126); nothing when it is off, and then this
-  # host reports no `burst` feature, boots every guest at its class's base
-  # vCPUs and runs no controller.
-  burstFlags = lib.optionalString cfg.burst.enable
-    "--burst --burst-gate ${toString cfg.burst.gate}";
+  # Burst cores (DECISIONS I-1126, I-1798); nothing when it is off, and
+  # then this host reports no `burst` feature, boots every guest at its
+  # class's base vCPUs and runs no controller. No gate since I-1798: the
+  # guests share a busy host by their cgroup weights.
+  burstFlags = lib.optionalString cfg.burst.enable "--burst";
   # The ready window (DECISIONS I-1376); nothing when unset, and hostd's
   # 60 s then applies.
   readyFlags = lib.optionalString (cfg.guestReadyTimeout != "") "--ready-timeout ${lib.escapeShellArg cfg.guestReadyTimeout}";
@@ -144,7 +144,13 @@ in
   systemd.slices.guests = {
     description = "Tenant guests (Cloud Hypervisor and virtiofsd transient units)";
     sliceConfig = {
-      CPUWeight = 100;
+      # Ten times system.slice's and user.slice's default 100, so a busy
+      # host service (a build, a switch, the journal) takes at most about
+      # a twelfth of the CPU the guests want and every guest's base, which
+      # its own weight protects inside this slice, stays whole (DECISIONS
+      # I-1798). hostd, sshd and WireGuard still get their share: a weight
+      # divides contention, it never starves.
+      CPUWeight = 1000;
       MemoryAccounting = true;
       CPUAccounting = true;
       IOAccounting = true;

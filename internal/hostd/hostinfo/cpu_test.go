@@ -70,3 +70,65 @@ func TestSetCgroupCPUMaxWritesQuotaAndPeriod(t *testing.T) {
 		t.Error("a relative cgroup path was accepted")
 	}
 }
+
+// A guest allowed to burst has no cap; a capped one carries its quota as
+// cpu.max.burst, so a spike spends what it saved instead of freezing the
+// guest for the rest of the period (DECISIONS I-1798).
+func TestSetCgroupCPUMaxUncapsAndCarriesOver(t *testing.T) {
+	root := t.TempDir()
+	cg := "/guests.slice/guest@g-abc.service"
+	dir := filepath.Join(root, cg)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) string {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// A kernel without cpu.max.burst: the cap is still written, and no
+	// burst file is invented.
+	if err := setCgroupCPUMaxIn(root, cg, 2000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "cpu.max.burst")); err == nil {
+		t.Fatal("a cpu.max.burst file was created where the kernel has none")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cpu.max.burst"), []byte("0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := setCgroupCPUMaxIn(root, cg, 2000); err != nil {
+		t.Fatal(err)
+	}
+	if got := read("cpu.max"); got != "200000 100000" {
+		t.Errorf("cpu.max = %q; want 200000 100000", got)
+	}
+	if got := read("cpu.max.burst"); got != "200000" {
+		t.Errorf("cpu.max.burst = %q; want the quota, 200000", got)
+	}
+	if err := setCgroupCPUMaxIn(root, cg, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := read("cpu.max"); got != "max 100000" {
+		t.Errorf("an uncapped guest wrote %q; want max 100000", got)
+	}
+	for _, tc := range []struct {
+		in   string
+		want uint64
+	}{{"max 100000\n", 0}, {"200000 100000\n", 2000}, {"50000 100000", 500}, {"600000 100000", 6000}} {
+		got, err := parseCPUMax([]byte(tc.in))
+		if err != nil || got != tc.want {
+			t.Errorf("parseCPUMax(%q) = %d, %v; want %d", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "max", "abc 100000", "100000 0"} {
+		if _, err := parseCPUMax([]byte(bad)); err == nil {
+			t.Errorf("parseCPUMax(%q) parsed", bad)
+		}
+	}
+	if got, err := cgroupCPUMaxFrom(root, cg); err != nil || got != 0 {
+		t.Errorf("read back %d, %v; want 0 (max)", got, err)
+	}
+}
