@@ -100,21 +100,21 @@
 <ul class="mf" aria-labelledby="mac-h">
 	<li>
 		<div class="mf-copy">
-			<p class="label num"><span class="n">3.4 </span>Start</p>
+			<p class="label num"><span class="n">2.1 </span>Start</p>
 			<h4 class="item-title">Start in seconds</h4>
 		</div>
 		<div class="mf-fig">{@render chart(START)}</div>
 	</li>
 	<li>
 		<div class="mf-copy">
-			<p class="label num"><span class="n">3.5 </span>Snapshots</p>
+			<p class="label num"><span class="n">2.2 </span>Snapshots</p>
 			<h4 class="item-title">Restore a snapshot in seconds</h4>
 		</div>
 		<div class="mf-fig">{@render chart(SNAPSHOT)}</div>
 	</li>
 	<li>
 		<div class="mf-copy">
-			<p class="label num"><span class="n">3.6 </span>Memory</p>
+			<p class="label num"><span class="n">2.3 </span>Memory</p>
 			<h4 class="item-title">Stopped sandboxes give memory back</h4>
 			<p class="copy">
 				An idle one rests with its memory held, and your next command wakes it in
@@ -126,7 +126,7 @@
 	</li>
 	<li>
 		<div class="mf-copy">
-			<p class="label num"><span class="n">3.7 </span>Restart</p>
+			<p class="label num"><span class="n">2.4 </span>Restart</p>
 			<h4 class="item-title">Restart and keep memory</h4>
 			<p class="copy">
 				<code>repose host restart</code> saves each sandbox's memory to disk, then restarts the Mac; they

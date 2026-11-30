@@ -284,11 +284,14 @@
 			utils.set(q('.trail-m'), { strokeDashoffset: 1 });
 			utils.set(q('.tile'), { opacity: 0, x: 0, y: 0, clipPath: 'inset(0px 0px 0px 0px)' });
 			utils.set(q('.tile.t-n-full'), { opacity: 1 });
-			// The snapshot mark keeps the angle the last loop left it at,
-			// folded into 0 to 360, so it never cuts to another angle (I-401).
-			const cam = q('.rail .cam');
-			const deg = cam.length ? Number(utils.get(cam[0], 'rotate', false)) || 0 : 0;
-			utils.set(cam, { rotate: ((deg % 360) + 360) % 360 });
+			// Taking a snapshot turns the panel's mark alone; restoring turns
+			// only the restored tile's mark. Each keeps the angle the last loop
+			// left it at, folded into 0 to 360, so it never cuts to another
+			// angle (I-401).
+			for (const cam of q('.rail .cam')) {
+				const deg = Number(utils.get(cam, 'rotate', false)) || 0;
+				utils.set(cam, { rotate: ((deg % 360) + 360) % 360 });
+			}
 			fire = false;
 			ask = false;
 			restored = false;
@@ -542,7 +545,7 @@
 			// the machine and its copy lands on the rail above the nightly one.
 			t.call(() => (ask = true), T.ask)
 				.call(() => (ask = false), T.ask + 520)
-				.add(q('.rail .cam'), { rotate: '+=90', duration: 420, ease: 'outQuad' }, T.shot)
+				.add(q('.rail .cam-head'), { rotate: '+=90', duration: 420, ease: 'outQuad' }, T.shot)
 				.add(q('.lw .shutter'), { opacity: [0, 0.9, 0], duration: 460, ease: 'outQuad' }, T.shot);
 			light(t, '.w-snap .lit', T.shot + 100, 900, 'start');
 			land(T.shot, 1, '.tile.t-n-full', '.tile.t-n-stub', '.tile.t-u-full');
@@ -614,7 +617,7 @@
 				.call(() => pic.classList.add('stopped'), T.stop)
 				.add(q('.lw .crew, .lw .mode'), { opacity: 0.35, duration: 400, ease: 'inQuad' }, T.stop)
 				// A stop snapshots first, wreck and all: a stop tile lands.
-				.add(q('.rail .cam'), { rotate: '+=90', duration: 420, ease: 'outQuad' }, T.stopshot)
+				.add(q('.rail .cam-head'), { rotate: '+=90', duration: 420, ease: 'outQuad' }, T.stopshot)
 				.add(
 					q('.lw .shutter'),
 					{ opacity: [0, 0.9, 0], duration: 460, ease: 'outQuad' },
@@ -622,8 +625,8 @@
 				);
 			light(t, '.w-snap .lit', T.stopshot + 100, 900, 'start');
 			land(T.stopshot, 2, '.tile.t-u-full', '.tile.t-u-stub', '.tile.t-s-full');
-			// Restored from 21:25: its tile lights, the mark rewinds a full
-			// turn, and the snapshot grows back into the machine from the
+			// Restored from 21:25: its tile lights, its own mark (and no
+			// other) rewinds a full turn, and the snapshot grows back into the machine from the
 			// wire's end (drawn only inside the machine's walls).
 			t.call(() => (restored = true), T.restore).add(
 				q('.wallhit, .stopper, .skill-in, .trail'),
@@ -633,7 +636,7 @@
 			light(t, '.w-snap .lit', T.restore, 900, 'end');
 			const k = stubU.w / W.w;
 			t.add(
-				q('.rail .cam'),
+				q('.tile.t-u-stub .cam'),
 				{ rotate: '-=360', duration: 1000, ease: 'inOutCubic' },
 				T.restore + 50
 			)
@@ -809,7 +812,7 @@
 	</svg>
 {/snippet}
 
-{#snippet snapMark()}{@render camIcon(16, 'cam')}{/snippet}
+{#snippet snapMark()}{@render camIcon(16, 'cam cam-head')}{/snippet}
 
 {#snippet stopIcon()}
 	<svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true">
@@ -976,7 +979,7 @@
 
 		<div class="side right" aria-hidden="true">
 			<i class="link w-snap"
-				><b class="lit"></b>{#if restored}<span class="snap-restore">← restore 21:25</span>{/if}</i
+				><b class="lit"></b>{#if restored}<span class="snap-restore">restore 21:25</span>{/if}</i
 			>
 			<div class="rail win">
 				<WinHead who="snapshots" mark={snapMark} />
@@ -2083,6 +2086,12 @@
 		.w-snap::after {
 			left: auto;
 			right: -2.5px;
+		}
+		/* The arrowhead: 10px tall, centred on the wire's 1.5px line (the
+		   rule above sets the wire ends' dots, not this). */
+		.w-snap::before {
+			top: -5.75px;
+			left: -1px;
 		}
 		.link .lit {
 			left: 0;
