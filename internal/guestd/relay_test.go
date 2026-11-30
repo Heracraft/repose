@@ -230,6 +230,7 @@ func TestTheSwitchReachesARunningMachine(t *testing.T) {
 		t.Fatalf("project.json lost its other keys: %s", b)
 	}
 }
+
 // cr-relay pass 4 (kept as a test): the target's prompt hook fires while say's
 // submit script is still running (it sleeps after the Enter), which is
 // before say reports the message typed. The relay must still report
