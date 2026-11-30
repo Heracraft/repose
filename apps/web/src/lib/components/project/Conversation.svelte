@@ -292,7 +292,7 @@
 							{@const why =
 								it.state === 'failed' && it.id !== refusedId ? failedProblem(it) : undefined}
 							<p class="state" data-state={it.state}>
-								{sayLine({ state: it.state, window: toName(it) })}{#if why}. {why.text}{/if}
+								{sayLine({ state: it.state, window: toName(it) })}{#if why}: {why.text}{/if}
 							</p>
 							{#if why?.command}
 								<div class="fix">
@@ -445,6 +445,7 @@
 	}
 	.state {
 		display: block;
+		max-width: 44rem;
 		margin: 0.25rem 0 0;
 		font-size: 0.75rem;
 		color: var(--hk-text-3);

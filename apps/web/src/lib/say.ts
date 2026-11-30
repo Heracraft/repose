@@ -66,7 +66,7 @@ export function sayRefusal(err: unknown): SayProblem | undefined {
 /**
  * Why a message in the thread failed, from GET /says's `reason` and
  * `detail` (I-1784, amending I-1604), in the past, as history reads; the
- * line under it says "Not delivered" before this. undefined when the api
+ * line under it says "Not delivered:" before this. undefined when the api
  * said nothing (an older api) or nothing more is worth saying.
  */
 export function failedProblem(s: { reason?: string; detail?: string }): SayProblem | undefined {

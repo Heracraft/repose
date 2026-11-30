@@ -99,14 +99,18 @@ test('a Claude Code with no inbox is refused in the machine words', async ({ pag
 	const p = await project('nt-noinbox', [desktop]);
 	await page.goto(`/projects/${p.id}`);
 	const field = page.getByTestId('conversation').getByLabel('Message for claude');
+	await expect(field).toBeEnabled();
 	// The machine lost its inbox after the page read the agents.
 	await setSay({ agents: ['claude'], noInbox: [desktop.agent_id] });
-	await field.fill('run the tests');
-	await field.press('Enter');
-	await expect(page.getByTestId('conversation').getByTestId('convo-error')).toHaveText(
-		'claude runs outside a terminal repose can type into.'
-	);
-	await setSay({ agents: ['claude'] });
+	try {
+		await field.fill('run the tests');
+		await field.press('Enter');
+		await expect(page.getByTestId('conversation').getByTestId('convo-error')).toHaveText(
+			'claude runs outside a terminal repose can type into.'
+		);
+	} finally {
+		await setSay({ agents: ['claude'] });
+	}
 });
 
 // rv-web P3-3, I-1784: the machine says it has no inbox for that session,

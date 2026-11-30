@@ -121,6 +121,7 @@ test('two Desktop sessions are told apart by when they started', async ({ page }
 	await page.reload();
 	await expect(convo(page).getByLabel('To')).toHaveValue(d2.agent_id);
 	await shoot(page, 'two-desk', convo(page));
+	await shoot(page, 'two-desk-card', page.getByTestId('agents-card'));
 	await setSay({ agents: ['claude'] });
 });
 
@@ -160,7 +161,7 @@ test('a dialog refusal gives the command as code, and Connect attaches to that w
 	// After a reload the thread says why under the message, once.
 	await page.reload();
 	await expect(mine(page)).toContainText(
-		'Not delivered. agy is asking whether you trust the folder it started in, so your message was not typed. Answer it with the command below, then send the message again.'
+		'Not delivered: agy is asking whether you trust the folder it started in, so your message was not typed. Answer it with the command below, then send the message again.'
 	);
 	await expect(
 		convo(page).getByRole('button', { name: 'Copy the repose attach command' })
@@ -182,7 +183,7 @@ test('a waiting message dropped at the end of a turn says why in Messages', asyn
 		`claude is asking you a question in its terminal, so your message was not typed. Answer it with \`repose attach ${p.slug} -w claude\`, then send the message again`
 	);
 	await expect(mine(page)).toContainText(
-		'Not delivered. claude is asking you a question in its terminal, so your message was not typed. Answer it with the command below, then send the message again.',
+		'Not delivered: claude is asking you a question in its terminal, so your message was not typed. Answer it with the command below, then send the message again.',
 		{ timeout: 15_000 }
 	);
 	await expect(mine(page).locator('.code-copy pre')).toHaveText(
@@ -195,7 +196,7 @@ test('a waiting message dropped at the end of a turn says why in Messages', asyn
 	await field.press('Enter');
 	await dropWaitingSay(p.id, 'claude', 'claude closed before your message went in');
 	await expect(mine(page).last()).toContainText(
-		'Not delivered. claude closed before your message went in.',
+		'Not delivered: claude closed before your message went in.',
 		{ timeout: 15_000 }
 	);
 	await setSay({ agents: ['claude'] });
