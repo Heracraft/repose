@@ -762,7 +762,7 @@
 					{#if x86Step}
 						<!-- Linux first, the Mac second (owner 2026-11-28, ENG-208,
 						     DECISIONS I-1822). -->
-						<h3 class="hdlg-where">On a Linux x86 box (Ubuntu 24.04 or Debian 12+)</h3>
+						<h3 class="hdlg-where">On a Linux x86 box (Ubuntu 24.04 or Debian 13)</h3>
 						<div data-testid="host-install-x86">
 							<CodeCopy command={x86Step} what="the x86 install step" wrap />
 						</div>

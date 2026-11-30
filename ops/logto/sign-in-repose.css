@@ -1,0 +1,120 @@
+/*
+ * Custom CSS for repose's own applications at accounts.herakraft.co (each
+ * app's sign-in experience, `customCss`; DECISIONS I-1824). It is the
+ * tenant's sheet (sign-in.css, the house style both products share) with
+ * repose's additions: a dark theme, brand colours a console colour cannot
+ * override, links in the accent, and focus rings and input edges at 3:1.
+ * It holds the tenant's rules too, so the page is the same whether Logto
+ * puts an app's CSS after the tenant's or in its place. Job Alerts never
+ * reads this sheet.
+ *
+ * Logto's class names are hashed per build except the logto_* hooks, so
+ * colours go through Logto's own CSS variables and the only other selectors
+ * are the hooks and [class*="_headline"] / [class*="_title"] /
+ * [class*="_primary"], which match the readable part of the hashed name. A
+ * Logto upgrade can rename those; the page then falls back to Logto's
+ * defaults in the same colours.
+ *
+ * Dark: Logto sets data-theme="dark" on <html> when the sign-in experience
+ * has dark mode on and the visitor's system asks for dark (DECISIONS I-1824).
+ * The dark values are the dashboard's (apps/web/src/lib/hk/tokens.css) and
+ * the favicon's accent, so the page a dark-mode visitor signs in on matches
+ * the one they land on.
+ *
+ * The brand colours carry !important: Logto writes the console's primary
+ * colour inline on body, and an inline value beats a sheet without it.
+ */
+@import url('https://fonts.googleapis.com/css2?family=Noto+Serif:wght@600&display=swap');
+
+/* Logto sets its variables on a hashed class on body, so this selector has
+   to outrank a class on body. */
+html body[class] {
+	--color-bg-body-base: #fbfbfa;
+	--color-bg-float-base: #fbfbfa;
+	--color-bg-body: #ffffff;
+	--color-bg-float: #ffffff;
+	--color-bg-layer-1: #ffffff;
+	--color-bg-layer-2: #f4f4f2;
+	--color-bg-light: #f4f4f2;
+	--color-type-primary: #181817;
+	--color-type-secondary: #767671;
+	/* The one accent: links only, as on the sites. */
+	--color-type-link: #2f4b86;
+	/* Input edges at 3:1 on the card (WCAG 1.4.11), as the dashboard's. */
+	--color-line-border: #8b8b94;
+	--color-line-divider: #e6e6e3;
+	--color-brand-default: #181817 !important;
+	--color-brand-hover: #2c2c2a !important;
+	--color-brand-pressed: #000000 !important;
+	--color-brand-loading: #767671 !important;
+	/* Focus rings (Logto uses these two for outlines only): the accent
+	   itself, 8.5:1 on the card. */
+	--color-overlay-brand-focused: #2f4b86 !important;
+	--color-overlay-neutral-focused: #2f4b86;
+	--color-overlay-brand-hover: rgba(24, 24, 23, 0.06) !important;
+	--color-overlay-brand-pressed: rgba(24, 24, 23, 0.1) !important;
+	--color-shadow-1: none;
+	--color-shadow-2: none;
+	--radius: 3px;
+}
+
+html[data-theme='dark'] body[class] {
+	--color-bg-body-base: #09090b;
+	--color-bg-float-base: #09090b;
+	--color-bg-body: #111113;
+	--color-bg-body-overlay: #18181b;
+	--color-bg-float: #111113;
+	--color-bg-float-overlay: #18181b;
+	--color-bg-layer-1: #111113;
+	--color-bg-layer-2: #18181b;
+	--color-bg-light: #18181b;
+	--color-type-primary: #f4f4f5;
+	--color-type-secondary: #a1a1aa;
+	--color-type-link: #8aa4d8;
+	--color-line-border: #71717a;
+	--color-line-divider: #27272a;
+	/* The primary button inverts, as the dashboard's does in the dark. */
+	--color-brand-default: #f4f4f5 !important;
+	--color-brand-hover: #d4d4d8 !important;
+	--color-brand-pressed: #ffffff !important;
+	--color-brand-loading: #a1a1aa !important;
+	--color-overlay-brand-focused: #8aa4d8 !important;
+	--color-overlay-neutral-focused: #8aa4d8;
+	--color-overlay-brand-hover: rgba(244, 244, 245, 0.06) !important;
+	--color-overlay-brand-pressed: rgba(244, 244, 245, 0.1) !important;
+}
+
+/* Logto writes white on the primary button; on the light fill above it
+   would vanish. */
+html[data-theme='dark'] button[class*='_primary'] {
+	color: #09090b !important;
+}
+
+/* Logto colours its links with the brand colour, which is the ink here; a
+   link takes the accent, as on the sites. */
+.logto_main-content a[class*='_primary'] {
+	color: var(--color-type-link) !important;
+}
+
+/* A hairline frame on the paper instead of a floating card. */
+.logto_main-content {
+	border: 1px solid var(--color-line-divider) !important;
+	border-radius: 4px !important;
+	box-shadow: none !important;
+}
+
+/* repose's logo is its mark alone, the favicon's drawing, at 36px. */
+.logto_branding-header img {
+	height: 36px !important;
+	width: auto !important;
+	max-width: 100% !important;
+}
+
+.logto_main-content [class*='_headline'],
+.logto_main-content [class*='_title'] {
+	font-family: 'Noto Serif', Georgia, 'Times New Roman', serif !important;
+	font-weight: 600 !important;
+	font-size: 22px !important;
+	line-height: 30px !important;
+	letter-spacing: -0.01em !important;
+}

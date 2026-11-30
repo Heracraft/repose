@@ -213,14 +213,14 @@ test('adding a host shows the x86 installer first and the Mac step with its size
 		await dialog.getByLabel('Name', { exact: true }).fill('box');
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
 		const linuxH = dialog.getByRole('heading', {
-			name: 'On a Linux x86 box (Ubuntu 24.04 or Debian 12+)',
+			name: 'On a Linux x86 box (Ubuntu 24.04 or Debian 13)',
 			exact: true
 		});
 		const macH = dialog.getByRole('heading', { name: 'On a Mac mini', exact: true });
 		await expect(linuxH).toBeVisible();
 		await expect(macH).toBeVisible();
 		const headings = await dialog.locator('h3').allTextContents();
-		expect(headings).toEqual(['On a Linux x86 box (Ubuntu 24.04 or Debian 12+)', 'On a Mac mini']);
+		expect(headings).toEqual(['On a Linux x86 box (Ubuntu 24.04 or Debian 13)', 'On a Mac mini']);
 		const x86Top = (await dialog.getByTestId('host-install-x86').boundingBox())!.y;
 		const macTop = (await dialog.getByTestId('host-install').boundingBox())!.y;
 		expect(x86Top, 'the x86 installer sits above the Mac step').toBeLessThan(macTop);

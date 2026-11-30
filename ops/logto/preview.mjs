@@ -1,20 +1,21 @@
 // Loads the live sign-in page at accounts.herakraft.co (read only: an
 // authorization request starts an interaction and nothing else) and, for
 // "after", rewrites the server-rendered sign-in experience in the page the
-// way the settings in ops/logto/README.md would, with ops/logto/sign-in.css.
+// way the settings in ops/logto/README.md would, with sign-in-repose.css as the
+// app's CSS.
 // Once those settings are applied, the before rows read the same as the
 // after rows. Run from this directory:
 //   CHROME=<chromium> node preview.mjs <out-dir>
 import { chromium } from '../../apps/web/node_modules/@playwright/test/index.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-const css = fs.readFileSync(new URL('./sign-in.css', import.meta.url), 'utf8');
+const css = fs.readFileSync(new URL('./sign-in-repose.css', import.meta.url), 'utf8');
 const out = process.argv[2] || 'shots';
 fs.mkdirSync(out, { recursive: true });
 const after = {
   color: { primaryColor: '#181817', darkPrimaryColor: '#F4F4F5', isDarkModeEnabled: true },
   branding: { logoUrl: 'https://repose.run/favicon.png', darkLogoUrl: 'https://repose.run/favicon.svg', favicon: 'https://repose.run/favicon.png' },
-  hideLogtoBranding: true,
+  hideLogtoBranding: process.env.HIDE_LOGTO !== '0',
   customCss: css,
 };
 const b = await chromium.launch({ executablePath: process.env.CHROME });
@@ -61,6 +62,17 @@ for (const mode of ['before', 'after']) for (const scheme of ['light', 'dark']) 
       scrollX: document.documentElement.scrollWidth > innerWidth,
     };
   });
+  await p.click('input[name=identifier]');
+  // The focus ring of each control a keyboard reaches after the email field.
+  m.focus = [];
+  for (let i = 0; i < 3; i++) {
+    await p.keyboard.press('Tab');
+    m.focus.push(await p.evaluate(() => {
+      const el = document.activeElement; const cs = getComputedStyle(el);
+      return `${el.tagName.toLowerCase()}${el.type ? '[' + el.type + ']' : ''} outline ${cs.outlineStyle} ${cs.outlineWidth} ${cs.outlineColor}`;
+    }));
+  }
+  m.inputBorder = await p.evaluate(() => getComputedStyle(document.querySelector('fieldset[class*="_border"]') || document.querySelector('input[name=identifier]')).borderColor);
   const file = `${out}/${mode}-${scheme}-${width}.png`;
   await p.screenshot({ path: file });
   rows.push({ mode, scheme, width, ...m });
