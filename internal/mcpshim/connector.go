@@ -844,7 +844,10 @@ func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
 	// The server's environment: the agent's own, the delivery's stable
 	// values, then the definition's (DECISIONS I-1860).
 	envList := os.Environ()
-	if d := connectors.Lookup(s.entry.Kind); d != nil && d.Method == connectors.MethodFederate {
+	s.mu.Lock()
+	kind := s.entry.Kind
+	s.mu.Unlock()
+	if d := connectors.Lookup(kind); d != nil && d.Method == connectors.MethodFederate {
 		// The grant's role, never the agent's own keys: botocore reads
 		// AWS_ACCESS_KEY_ID and a profile before web identity.
 		envList = withoutEnv(envList, "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
