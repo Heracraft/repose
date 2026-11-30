@@ -92,7 +92,8 @@ func (s *Server) deleteConnector(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := c.Disconnect(r.Context(), userFrom(r.Context()).ID, r.PathValue("name")); err != nil {
+	anyway := r.URL.Query().Get("anyway") == "1"
+	if err := c.Disconnect(r.Context(), userFrom(r.Context()).ID, r.PathValue("name"), anyway); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)

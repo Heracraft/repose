@@ -26,7 +26,8 @@ the Ubuntu base; see Config), `menu_stale` (409, I-1528: a config change
 from a client that read an older revision; see Config), the connector
 codes of "Connectors" (`connector_exists`, `connector_name_reserved`,
 `connector_check_failed`, `connectors_not_enabled`,
-`connector_not_allowed`, `connector_broken`, `not_running`), `internal`.
+`connector_not_allowed`, `connector_broken`, `not_running`,
+`connector_tokens_live`), `internal`.
 Three codes come with a 503 and are answers: `capacity` (no
 host can take the machine), `waitlisted` and `billing_disabled`; any other
 5xx is the api failing. This is the one list; the dashboard's outage bar
@@ -622,7 +623,7 @@ minute.
 | POST | `/me/connectors` | `{kind, name?, inputs, token?}` → `201 Connector`. `name` defaults to the kind and matches `^[a-z][a-z0-9-]{1,31}$`; a repose-mcp word or a platform server name (`playwright`, `chrome-devtools`, `repose-agents`) is `400 connector_name_reserved`; a name the account uses is `409 connector_exists` with `detail.suggest` (`<kind>-2`). A `url` input is https, a public address and not a repose domain (`400 invalid`, `detail.input`). The token is sealed and checked through the connector proxy before anything is stored; a refusal is `422 connector_check_failed` with `detail.reason` (`upstream_auth_failed`, `upstream_unreachable`, `upstream_error`) and `detail.status`, and nothing is kept. A federated connector (AWS) may be connected with no role ARN and is kept when its check fails, with `status: broken`, `status_reason: setup`: its roles trust its id, which exists only once it is saved. A connector in `setup` stays there through failed checks and the owner gets no broken notice for it; once a check passes, a later failure is `check_failed` (or `auth_failed`) and notifies once. `503 unavailable` when the connector proxy does not answer |
 | GET | `/me/connectors/:name` | `Connector` |
 | PATCH | `/me/connectors/:name` | `{name?, env_default?, inputs?, token?}` → `Connector`. A new token or new inputs are checked before they are stored (`422 connector_check_failed`, the old ones kept); a new token re-derives every live grant's credential and pushes it. A new `url` needs the token again. `env_default: true` takes it from the kind's other connector |
-| DELETE | `/me/connectors/:name` | `204`. Every grant ends (`disconnected`) and each minted token is revoked at the provider. When a minted token could not be revoked (the provider or the connector service did not answer), the grants stay ended, the connector stays, and the answer is `503 unavailable` naming how many: the connector holds what revoking them needs. Send it again |
+| DELETE | `/me/connectors/:name` | `204`. Every grant ends (`disconnected`) and each minted token is revoked at the provider. When a minted token could not be revoked (the provider refused, as after its parent token was deleted there, or did not answer), the grants stay ended, the connector stays, and the answer is `409 connector_tokens_live` with `detail.tokens` naming them: replace the token and send it again, or send `?anyway=1`, which disconnects and leaves those tokens for the owner to delete at the provider |
 | POST | `/me/connectors/:name/check` | `Connector`, the check run again: `ok` clears `broken`; a failure is `422 connector_check_failed` and the connector is `broken` |
 | PUT | `/me/connectors/:name/projects` | `{projects: [project id]}` → `Connector`. Empty: every project may use it. A live grant or standing grant of a project left off ends |
 | PUT | `/me/connectors/:name/standing` | `{standing: [{project_id, scope, max_duration_s}]}` → `Connector`. Issued at every start of the project, without asking; `max_duration_s` 60 to 86400 (default 28800). A login's route only |
@@ -887,7 +888,7 @@ message the machine refused at the send is kept `failed` too, and listed.
 A question is what an agent asked with `repose-ask` in the guest:
 `Question = {id, project_id, project (slug), agent, window, text, options:
 [string] (0 to 3), state: pending|answered|cancelled|expired|no_channel|no_connector|duplicate,
-answer: string|null, answered_via: dashboard|cli|ntfy|email|gchat|terminal|agent|null,
+answer: string|null, answered_via: dashboard|cli|ntfy|email|gchat|terminal|agent|token|null,
 created_at, expires_at, answered_at: time|null}`. `text` and `answer` are
 tenant content (at most 1 KB each): shown to the owner, never logged.
 Since I-690 a guest's close carries a reason: `terminal` (the owner

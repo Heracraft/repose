@@ -82,6 +82,24 @@ type connectorState struct {
 	disabled map[string]bool
 	checkOK  map[string]bool // connector id -> the AWS trust is in place
 	notHere  map[string]bool // project id -> its host has no connector forward (an owned Mac)
+	// tokensLive are the minted token names a connector's provider would
+	// not revoke (its parent deleted there), by connector id.
+	tokensLive map[string][]string
+}
+
+// SetConnectorTokensLive makes the account's connector name hold minted
+// tokens its provider will not revoke, as after the owner deleted its
+// parent token there: a disconnect is refused connector_tokens_live
+// naming them, unless sent with anyway=1 (critic cr-cn-api N2).
+func (f *Fake) SetConnectorTokensLive(userID, name string, tokens []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c := f.connectorByName(userID, name); c != nil {
+		if f.cstate().tokensLive == nil {
+			f.cstate().tokensLive = map[string][]string{}
+		}
+		f.cstate().tokensLive[c.ID] = tokens
+	}
 }
 
 // SetNotOnThisHost puts the project on a host without the connector
@@ -160,6 +178,7 @@ func init() {
 	statusOf["connector_not_allowed"] = http.StatusForbidden
 	statusOf["connector_broken"] = http.StatusConflict
 	statusOf["not_running"] = http.StatusConflict
+	statusOf["connector_tokens_live"] = http.StatusConflict
 }
 
 func (f *Fake) registerConnectors() {
@@ -444,6 +463,10 @@ func (f *Fake) deleteConnector(w http.ResponseWriter, r *http.Request) *apiError
 		return e
 	}
 	f.endGrants(func(g *FakeGrant) bool { return g.ConnectorID == c.ID }, cn.EndDisconnected)
+	if left := f.cstate().tokensLive[c.ID]; len(left) > 0 && r.URL.Query().Get("anyway") != "1" {
+		d := cn.Lookup(cn.Kind(c.Kind))
+		return errf("connector_tokens_live", "Its grants have ended, but %d tokens it made at %s could not be revoked: %s. Replace its token and disconnect again, or disconnect anyway and delete those tokens in %s.", len(left), d.Title, strings.Join(left, ", "), d.Title).withDetail(map[string]any{"tokens": left})
+	}
 	list := f.cstate().byUser[u.ID]
 	for i, x := range list {
 		if x == c {

@@ -59,6 +59,9 @@ type Fake struct {
 	now      func() time.Time
 	// Cache is the MCP cache /v1/check returns for a check with mcp_path.
 	Cache json.RawMessage
+	// RevokeRefused makes the provider refuse every revoke, as it does
+	// once the owner deleted the parent token there.
+	RevokeRefused bool
 	// FailMintAfter, when > 0, makes the n-th mint fail after it reached
 	// the provider (the child exists, the answer is lost): the crash
 	// between mint and insert that the daily sweep catches.
@@ -368,6 +371,15 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.mu.Lock()
+		if f.RevokeRefused {
+			f.mu.Unlock()
+			var failed []cpc.RevokeFailed
+			for _, h := range req.Handles {
+				failed = append(failed, cpc.RevokeFailed{Handle: h, Code: cpc.CodeUpstreamAuth})
+			}
+			writeJSON(w, cpc.RevokeResponse{Revoked: []string{}, Failed: failed})
+			return
+		}
 		f.revoked = append(f.revoked, req.Handles...)
 		for _, h := range req.Handles {
 			delete(f.live, h)

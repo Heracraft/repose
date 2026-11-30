@@ -455,6 +455,9 @@ func (f *Fake) cancelQuestion(w http.ResponseWriter, r *http.Request) *apiError 
 	if body.Via == "cli" {
 		via = "cli"
 	}
+	if tokenFrom(r) != nil {
+		via = "token" // how the request authenticated, as the api records it
+	}
 	q.State, q.AnsweredVia, q.AnsweredAt = "cancelled", &via, &now
 	writeJSON(w, http.StatusOK, *q)
 	return nil

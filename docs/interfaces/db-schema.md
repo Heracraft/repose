@@ -354,7 +354,7 @@ questions    (id pk,               -- chosen by guestd (UUIDv7); a re-announceme
               project_id fk, guest_id uuid, event_id uuid,  -- the agent_question event that notified the owner
               agent text, tmux_window text null, text text, options text[],  -- 0..3
               state text,          -- pending|answered|cancelled|expired|no_channel|no_connector|duplicate (0062, I-1852)
-              answer text null, answered_via text null,  -- dashboard|cli|ntfy|email|gchat|terminal|agent (I-690, I-692)
+              answer text null, answered_via text null,  -- dashboard|cli|ntfy|email|gchat|terminal|agent|token (I-690, I-692; token: a dismissal with an API token, I-1852)
               expires_at, answered_at null,
               delivered_at null, delivery text null,  -- ok|gone|given_up|guest: the close reached the guest, or why not
               deliver_command_id uuid null, deliver_attempts int, deliver_next_at null,

@@ -242,7 +242,12 @@ func (s *Server) cancelQuestion(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 	}
-	q, err := s.d.Questions.Cancel(r.Context(), userFrom(r.Context()).ID, qid, body.Via)
+	via := body.Via
+	if tokenFrom(r.Context()) != nil {
+		// How the request authenticated, not what it says it is.
+		via = questions.ViaToken
+	}
+	q, err := s.d.Questions.Cancel(r.Context(), userFrom(r.Context()).ID, qid, via)
 	if err != nil {
 		return questionErr(q, err)
 	}

@@ -577,7 +577,12 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 
 // Disconnect ends every grant of the connector (revoking each minted
 // handle) and removes it.
-func (s *Service) Disconnect(ctx context.Context, userID uuid.UUID, name string) error {
+//
+// When a token it minted cannot be revoked (the usual case is a parent the
+// owner already deleted at the provider), it refuses with
+// connector_tokens_live naming them, unless anyway is set: then it goes,
+// and the owner deletes those tokens at the provider (critic cr-cn-api N2).
+func (s *Service) Disconnect(ctx context.Context, userID uuid.UUID, name string, anyway bool) error {
 	if err := s.gate(ctx, userID); err != nil {
 		return err
 	}
@@ -593,18 +598,33 @@ func (s *Service) Disconnect(ctx context.Context, userID uuid.UUID, name string)
 	// holds the parent, and without it nothing could ever revoke them
 	// (critic cr-cn-api finding 8). The grants have ended either way.
 	s.revokeHandles(ctx, r.ID, r.Kind, r.Sealed, "connector_id = $1", r.ID)
-	var live int
-	if err := s.Pool.QueryRow(ctx, "select count(*) from connector_children where connector_id = $1 and revoked_at is null and expires_at > now()", r.ID).Scan(&live); err != nil {
+	var left []string
+	rows, err := s.Pool.Query(ctx, "select name from connector_children where connector_id = $1 and revoked_at is null and expires_at > now() order by name", r.ID)
+	if err != nil {
 		return err
 	}
-	if live > 0 {
-		return refuse(http.StatusServiceUnavailable, "unavailable", fmt.Sprintf("Its grants have ended, but %d of its tokens at %s could not be revoked yet. Try again in a minute.", live, cn.Lookup(r.Kind).Title))
+	for rows.Next() {
+		var n string
+		if rows.Scan(&n) == nil {
+			left = append(left, n)
+		}
+	}
+	rows.Close()
+	title := cn.Lookup(r.Kind).Title
+	if len(left) > 0 && !anyway {
+		msg := fmt.Sprintf("Its grants have ended, but %d %s it made at %s could not be revoked: %s. ", len(left), plural(len(left), "token", "tokens"), title, strings.Join(left, ", "))
+		if r.Status == cn.StatusBroken {
+			msg += "Replace its token and disconnect again, or disconnect anyway and delete those tokens in " + title + "."
+		} else {
+			msg += title + " did not answer. Disconnect again, or disconnect anyway and delete those tokens in " + title + "."
+		}
+		return &Error{Status: http.StatusConflict, Code: "connector_tokens_live", Message: msg, Detail: map[string]any{"tokens": left}}
 	}
 	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
 		if _, err := tx.Exec(ctx, "delete from connectors where id = $1", r.ID); err != nil {
 			return err
 		}
-		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_disconnect", r.ID.String(), map[string]any{"kind": string(r.Kind)})
+		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_disconnect", r.ID.String(), map[string]any{"kind": string(r.Kind), "tokens_left": left})
 		return err
 	})
 	if err != nil {
@@ -829,4 +849,11 @@ func BrokenNotice(kind cn.Kind, name string) string {
 		return "The " + name + " connector stopped working: " + def.Title + " refused its roles. Check them at " + cn.SettingsURL + "."
 	}
 	return cn.Message(cn.ErrConnectorBroken, name, "")
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }

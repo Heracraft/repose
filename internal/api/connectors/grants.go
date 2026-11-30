@@ -157,6 +157,9 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 	if def == nil {
 		return nil, refuse(http.StatusBadRequest, "invalid", "Repose cannot grant this connector yet.")
 	}
+	if r.Status == cn.StatusBroken {
+		return nil, refuse(http.StatusConflict, "connector_broken", brokenRefusal(def, r))
+	}
 	if in.Scope == "" {
 		in.Scope = firstReadyScope(def, r.Inputs)
 	}
@@ -169,9 +172,7 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 	if in.DurationS < 60 || in.DurationS > cn.MaxGrantSeconds {
 		return nil, refuse(http.StatusBadRequest, "invalid", "A grant lasts between a minute and 24 hours.")
 	}
-	if r.Status == cn.StatusBroken {
-		return nil, refuse(http.StatusConflict, "connector_broken", "The "+r.Name+" connector's token stopped working. Replace it first.")
-	}
+
 	var guestID uuid.UUID
 	var gid *uuid.UUID
 	var state string
@@ -232,7 +233,7 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 			}
 		}
 		if _, err := tx.Exec(ctx, `insert into connector_grants (id, connector_id, project_id, guest_id, scope, starts_at, expires_at, question_id, granted_via, pending_reason, next_try_at)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, id, r.ID, in.ProjectID, guestID, in.Scope, now, exp, in.QuestionID, in.Via, PendingCreating, now.Add(30*time.Second)); err != nil {
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, id, r.ID, in.ProjectID, guestID, in.Scope, now, exp, in.QuestionID, in.Via, PendingCreating, now.Add(creatingLease)); err != nil {
 			return err
 		}
 		_, err = store.Audit(ctx, tx, in.Actor, "connector_grant_issue", id.String(), map[string]any{"connector_id": r.ID.String(), "project_id": in.ProjectID.String(), "scope": in.Scope, "duration_s": in.DurationS, "via": in.Via})
@@ -590,4 +591,21 @@ func (s *Service) grantList(ctx context.Context, where string, args ...any) ([]G
 		out = append(out, ended[i])
 	}
 	return out, nil
+}
+
+// creatingLease is how long a new grant's maker has before the tick takes
+// the grant over: three times the proxy client's 30 s timeout, so a slow
+// mint is not made twice (critic cr-cn-api N4).
+const creatingLease = 90 * time.Second
+
+// brokenRefusal is why a broken connector cannot be granted, in the kind's
+// words (critic cr-cn-api N3).
+func brokenRefusal(def *cn.Definition, r *row) string {
+	switch {
+	case r.StatusReason != nil && *r.StatusReason == ReasonSetup:
+		return "The " + r.Name + " connector is not set up yet. Finish its setup in " + def.Title + " first."
+	case def.Method == cn.MethodFederate:
+		return def.Title + " refused the " + r.Name + " connector's roles. Check them first."
+	}
+	return "The " + r.Name + " connector's token stopped working. Replace it first."
 }

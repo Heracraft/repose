@@ -200,12 +200,17 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await row.getByTestId('question-grant-yes').click();
 	await expect(page.getByText('Granted grafana').first()).toBeVisible();
 
-	// Disconnect with its confirm.
+	// Disconnect with its confirm; tokens the provider would not revoke are
+	// named, and Disconnect anyway goes.
+	await admin('/connector', { name: 'grafana', tokens_live: ['repose-c-g-1'] });
 	await page.goto('/settings/connectors/grafana');
 	await page.getByRole('button', { name: 'Disconnect…' }).click();
 	await expect(page.getByTestId('confirm-disconnect')).toBeVisible();
 	await shots(page, 'disconnect-confirm', page.getByTestId('confirm-disconnect'));
 	await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
+	await expect(page.getByTestId('tokens-left')).toContainText('repose-c-g-1');
+	await shots(page, 'disconnect-tokens-left', page.getByTestId('confirm-disconnect'));
+	await page.getByRole('button', { name: 'Disconnect anyway' }).click();
 	await expect(page).toHaveURL('/settings/connectors');
 	await expect(page.getByTestId('connectors')).not.toContainText('grafana');
 });

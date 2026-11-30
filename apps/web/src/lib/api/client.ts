@@ -382,7 +382,8 @@ export const patchConnector = (
 	name: string,
 	body: { name?: string; env_default?: boolean; inputs?: Record<string, string>; token?: string }
 ) => request<Connector>(cname(name), { method: 'PATCH', body });
-export const deleteConnector = (name: string) => request<void>(cname(name), { method: 'DELETE' });
+export const deleteConnector = (name: string, anyway = false) =>
+	request<void>(`${cname(name)}${anyway ? '?anyway=1' : ''}`, { method: 'DELETE' });
 export const checkConnector = (name: string) =>
 	request<Connector>(`${cname(name)}/check`, { method: 'POST' });
 export const putConnectorProjects = (name: string, projects: string[]) =>

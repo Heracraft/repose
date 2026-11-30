@@ -20,7 +20,7 @@
 		putConnectorStanding,
 		revokeProjectGrant
 	} from '$lib/api/client';
-	import { errorText } from '$lib/api/errors';
+	import { ApiError, errorText } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
 	import { dateTime } from '$lib/format';
 	import { title } from '$lib/title';
@@ -197,15 +197,26 @@
 		}
 	}
 
-	async function disconnect() {
+	/** Minted tokens the provider would not revoke: the disconnect anyway confirm lists them. */
+	let tokensLeft = $state<{ message: string; tokens: string[] } | undefined>(undefined);
+
+	async function disconnect(anyway = false) {
 		if (!c || disconnecting) return;
 		disconnecting = true;
 		try {
-			await deleteConnector(c.name);
+			await deleteConnector(c.name, anyway);
 			toast.success(`Disconnected ${c.name}.`);
 			await goto(resolve('/settings/connectors'));
 		} catch (err) {
-			toastApiError(err, 'Could not disconnect it.');
+			if (err instanceof ApiError && err.code === 'connector_tokens_live') {
+				tokensLeft = {
+					message: err.message,
+					tokens: (err.detail?.tokens as string[] | undefined) ?? []
+				};
+				grants = await listConnectorGrants(c.name).catch(() => grants);
+			} else {
+				toastApiError(err, 'Could not disconnect it.');
+			}
 		} finally {
 			disconnecting = false;
 		}
@@ -609,13 +620,32 @@
 						Disconnect <code>{c.name}</code>? Every grant ends now and agents lose its MCP server at
 						their next start.
 					</p>
+					{#if tokensLeft}
+						<p class="hk-field-error" role="alert" data-testid="tokens-left">
+							{tokensLeft.message}
+						</p>
+						<ul class="left">
+							{#each tokensLeft.tokens as t (t)}<li class="mono">{t}</li>{/each}
+						</ul>
+					{/if}
 					<div class="hk-confirm-actions">
-						<button
-							type="button"
-							class="hk-btn-danger hk-btn-sm"
-							aria-disabled={disconnecting ? 'true' : undefined}
-							onclick={disconnect}>{disconnecting ? 'Disconnecting…' : 'Disconnect'}</button
-						>
+						{#if tokensLeft}
+							<button
+								type="button"
+								class="hk-btn-danger hk-btn-sm"
+								aria-disabled={disconnecting ? 'true' : undefined}
+								onclick={() => disconnect(true)}
+								>{disconnecting ? 'Disconnecting…' : 'Disconnect anyway'}</button
+							>
+						{:else}
+							<button
+								type="button"
+								class="hk-btn-danger hk-btn-sm"
+								aria-disabled={disconnecting ? 'true' : undefined}
+								onclick={() => disconnect()}
+								>{disconnecting ? 'Disconnecting…' : 'Disconnect'}</button
+							>
+						{/if}
 						<button
 							type="button"
 							class="hk-btn-ghost hk-btn-sm"
@@ -719,6 +749,12 @@
 		gap: 0.375rem;
 		max-width: 32rem;
 		margin-top: 0.75rem;
+	}
+	.left {
+		margin: 0.5rem 0 0.75rem;
+		padding-left: 1.25rem;
+		font-size: 0.8125rem;
+		overflow-wrap: anywhere;
 	}
 	.danger {
 		color: var(--hk-err, inherit);

@@ -66,7 +66,8 @@ export type ErrorCode =
 	| 'connectors_not_enabled'
 	| 'connector_not_allowed'
 	| 'connector_broken'
-	| 'not_running';
+	| 'not_running'
+	| 'connector_tokens_live';
 
 export interface ApiErrorBody {
 	code: ErrorCode;
@@ -746,7 +747,15 @@ export interface EventsPage {
 /** A repose-ask question (docs/interfaces/api.md "Questions", I-245). */
 export type QuestionState = 'pending' | 'answered' | 'cancelled' | 'expired' | 'no_channel';
 
-export type QuestionVia = 'dashboard' | 'cli' | 'ntfy' | 'email' | 'gchat' | 'terminal' | 'agent';
+export type QuestionVia =
+	| 'dashboard'
+	| 'cli'
+	| 'ntfy'
+	| 'email'
+	| 'gchat'
+	| 'terminal'
+	| 'agent'
+	| 'token';
 
 export interface Question {
 	id: string;

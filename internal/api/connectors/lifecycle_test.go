@@ -99,7 +99,7 @@ func TestConnectLifecycleCoolifyAndGrafana(t *testing.T) {
 		t.Fatalf("private url: %v", err)
 	}
 
-	if err := e.svc.Disconnect(e.ctx, e.user, newName); err != nil {
+	if err := e.svc.Disconnect(e.ctx, e.user, newName, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.svc.Get(e.ctx, e.user, newName); code(err) != "not_found" {
