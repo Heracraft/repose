@@ -55,9 +55,7 @@ test.beforeEach(async ({ page }) => {
 	await signIn(page);
 });
 
-test('connect, manage and disconnect connectors, grants and the project card', async ({
-	page
-}) => {
+test('connect, manage and disconnect connectors, grants and the project card', async ({ page }) => {
 	test.setTimeout(240_000);
 	const p = await createProject(apiURLFromEnv(), {
 		name: 'connectors-app',
@@ -168,10 +166,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await page.reload();
 	await expect(page.getByTestId('connector-broken')).toContainText('refused the token');
 	await shots(page, 'broken');
-	await page
-		.getByTestId('connector-broken')
-		.getByRole('button', { name: 'Replace token' })
-		.click();
+	await page.getByTestId('connector-broken').getByRole('button', { name: 'Replace token' }).click();
 	await page.getByLabel('New token').fill('cool-tok-3');
 	await page.getByRole('button', { name: 'Replace', exact: true }).click();
 	await expect(page.getByTestId('connector-broken')).toHaveCount(0);
@@ -199,7 +194,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(row.getByTestId('question-grant')).toContainText('First grant');
 	await shots(page, 'grant-question', row);
 	await row.getByTestId('question-grant-yes').click();
-	await expect(row).toHaveAttribute('data-state', 'answered');
+	await expect(page.getByText('Granted grafana').first()).toBeVisible();
 
 	// Disconnect with its confirm.
 	await page.goto('/settings/connectors/grafana');

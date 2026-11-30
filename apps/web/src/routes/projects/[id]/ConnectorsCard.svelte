@@ -181,6 +181,9 @@
 	.pc-act {
 		margin-left: auto;
 	}
+	.pc-form .hk-select {
+		width: auto;
+	}
 	.pc-form {
 		display: flex;
 		flex-wrap: wrap;

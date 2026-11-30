@@ -698,6 +698,10 @@
 		margin-top: 0.75rem;
 		align-items: center;
 	}
+	.inline-form .hk-select {
+		width: auto;
+		max-width: 16rem;
+	}
 	.inline-form .hk-input {
 		max-width: 20rem;
 	}
