@@ -12,12 +12,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -59,6 +61,12 @@ type Server struct {
 	outMu  sync.Mutex
 	client string
 	http   *http.Client
+
+	// calls are the tools/call requests in flight by id, so a
+	// notifications/cancelled ends the one it names (an agent_wait the
+	// client gave up on must not take the next event, cr-relay P2-1).
+	callsMu sync.Mutex
+	calls   map[string]context.CancelFunc
 }
 
 // Serve runs the session until stdin ends.
@@ -82,14 +90,33 @@ func (s *Server) Serve(stdin io.Reader, stdout io.Writer) error {
 			continue
 		}
 		if len(m.ID) == 0 || string(m.ID) == "null" {
+			if m.Method == "notifications/cancelled" {
+				s.cancel(m.Params)
+			}
 			continue // a notification: initialized, cancelled
 		}
 		if m.Method == "tools/call" {
 			// A wait blocks; the session keeps answering meanwhile.
+			ctx, cancel := context.WithCancel(context.Background())
+			id := string(m.ID)
+			s.callsMu.Lock()
+			if s.calls == nil {
+				s.calls = map[string]context.CancelFunc{}
+			}
+			s.calls[id] = cancel
+			s.callsMu.Unlock()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				s.reply(m.ID, s.call(m.Params))
+				res := s.call(ctx, m.Params)
+				s.callsMu.Lock()
+				delete(s.calls, id)
+				s.callsMu.Unlock()
+				cancelled := ctx.Err() != nil
+				cancel()
+				if !cancelled {
+					s.reply(m.ID, res) // a cancelled request gets no answer (MCP)
+				}
 			}()
 			continue
 		}
@@ -97,6 +124,23 @@ func (s *Server) Serve(stdin io.Reader, stdout io.Writer) error {
 	}
 	wg.Wait()
 	return sc.Err()
+}
+
+// cancel ends the call notifications/cancelled names; guestd's relay
+// then keeps any event that reached the wait for the next one.
+func (s *Server) cancel(params json.RawMessage) {
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if json.Unmarshal(params, &p) != nil {
+		return
+	}
+	s.callsMu.Lock()
+	c := s.calls[string(p.RequestID)]
+	s.callsMu.Unlock()
+	if c != nil {
+		c()
+	}
 }
 
 func (s *Server) write(v any) {
@@ -173,7 +217,7 @@ func Tools() []map[string]any {
 }
 
 // call runs one tool and returns its MCP result.
-func (s *Server) call(params json.RawMessage) map[string]any {
+func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]any {
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
@@ -186,9 +230,9 @@ func (s *Server) call(params json.RawMessage) map[string]any {
 	}
 	switch p.Name {
 	case "agents_list":
-		return s.forward(http.MethodGet, "/relay/agents", nil, 15*time.Second)
+		return s.forward(ctx, http.MethodGet, "/relay/agents", nil, 15*time.Second)
 	case "agent_send":
-		return s.forward(http.MethodPost, "/relay/send", p.Arguments, 30*time.Second)
+		return s.forward(ctx, http.MethodPost, "/relay/send", p.Arguments, 30*time.Second)
 	case "agent_wait":
 		var w struct {
 			From     string `json:"from,omitempty"`
@@ -200,13 +244,19 @@ func (s *Server) call(params json.RawMessage) map[string]any {
 			w.TimeoutS = int(limit / time.Second)
 		}
 		body, _ := json.Marshal(w)
-		return s.forward(http.MethodPost, "/relay/wait", body, time.Duration(w.TimeoutS)*time.Second+15*time.Second)
+		res := s.forward(ctx, http.MethodPost, "/relay/wait", body, time.Duration(w.TimeoutS)*time.Second+15*time.Second)
+		if res["restarted"] == true {
+			// The connection broke under a wait: guestd restarted, and its
+			// mailboxes and waiting messages went with it.
+			return toolText("relay_restarted: the machine's relay restarted, and what was waiting for this agent was dropped; call agent_wait again", true)
+		}
+		return res
 	}
 	return toolText(fmt.Sprintf("no tool %s; the tools are agents_list, agent_send and agent_wait", p.Name), true)
 }
 
-func (s *Server) forward(method, path string, body []byte, limit time.Duration) map[string]any {
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+func (s *Server) forward(parent context.Context, method, path string, body []byte, limit time.Duration) map[string]any {
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, "http://guestd"+path, bytes.NewReader(body))
 	if err != nil {
@@ -215,6 +265,9 @@ func (s *Server) forward(method, path string, body []byte, limit time.Duration) 
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.http.Do(req)
 	if err != nil {
+		if parent.Err() == nil && ctx.Err() == nil && path == "/relay/wait" && !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, syscall.ENOENT) {
+			return map[string]any{"restarted": true}
+		}
 		return toolText("the agent relay on this machine is not answering", true)
 	}
 	defer func() { _ = resp.Body.Close() }()

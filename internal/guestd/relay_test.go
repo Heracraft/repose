@@ -185,3 +185,48 @@ func TestRelayToAnInbox(t *testing.T) {
 		t.Fatalf("wait = %v", ev)
 	}
 }
+
+// I-1786, cr-relay pass 3 P2-4: the switch reaches a running machine at
+// once, with the trigger set: off, every tool says so; on again, they
+// answer; a set without the field leaves it as it is.
+func TestTheSwitchReachesARunningMachine(t *testing.T) {
+	h := newHarness(t)
+	writeProc(t, h, os.Getpid(), 1, "repose-hook")
+	if err := h.srv.project.Setup(t.Context(), &guestdv1.SetupProject{ProjectSlug: "todo-app", ProjectJson: []byte(`{"slug":"todo-app","agent_relay":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+	c := hookClient(h.srv.HookSocketPath())
+	list := func() int {
+		resp, err := c.Get("http://guestd/relay/agents")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	set := func(on *bool) {
+		if resp := h.do(t, &guestdv1.Request{Req: &guestdv1.Request_SetTriggers{SetTriggers: &guestdv1.SetTriggers{AgentRelay: on}}}); !resp.GetOk() {
+			t.Fatalf("SetTriggers: %+v", resp.GetError())
+		}
+	}
+	if code := list(); code != http.StatusOK {
+		t.Fatalf("on: %d", code)
+	}
+	off, on := false, true
+	set(&off)
+	if code := list(); code != http.StatusConflict {
+		t.Fatalf("after off: %d, want the relay_off refusal", code)
+	}
+	set(nil)
+	if code := list(); code != http.StatusConflict {
+		t.Fatalf("a set without the field turned it back on: %d", code)
+	}
+	set(&on)
+	if code := list(); code != http.StatusOK {
+		t.Fatalf("after on: %d", code)
+	}
+	b, _ := os.ReadFile(h.paths.ProjectJSON())
+	if !strings.Contains(string(b), `"slug": "todo-app"`) {
+		t.Fatalf("project.json lost its other keys: %s", b)
+	}
+}

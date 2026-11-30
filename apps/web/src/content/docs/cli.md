@@ -435,15 +435,15 @@ A delivered message is an event, so `repose events` and the project page show th
 | Command | What it does |
 | ------- | ------------ |
 | `repose relay [PROJECT]` | Show whether the agents on the machine can [message each other](/docs/agents#agents-that-talk-to-each-other), and how many messages they sent in the last 24 hours. `--json` prints `on` and `messages_24h`. |
-| `repose relay on [PROJECT]` | Turn it on from the machine's next start. |
-| `repose relay off [PROJECT]` | Turn it off from the machine's next start. |
+| `repose relay on [PROJECT]` | Turn it on. |
+| `repose relay off [PROJECT]` | Turn it off. |
 
 ```text
 $ repose relay
 on: 12 messages between agents in the last 24 hours
 ```
 
-A running machine keeps the setting it started with until its next start. Off, the `repose-agents` tools stay in each agent's list and answer that the relay is off. The project's **Config** tab on the dashboard has the same switch.
+A running machine takes the change at once. Off, the `repose-agents` tools stay in each agent's list and answer that the relay is off. A machine on the NixOS base has no relay: each form exits 1 and says so. Name a project called `on` or `off` with `--project`: `repose relay --project on`. The project's **Config** tab on the dashboard has the same switch.
 
 ## Snapshots
 

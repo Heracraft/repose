@@ -200,3 +200,22 @@ func TestQuestionKeepsItsAgentID(t *testing.T) {
 	}
 	t.Fatal("the questions were not forwarded")
 }
+
+// I-1786: the agent relay's switch rides with the trigger set to guestd,
+// and a set without it carries none.
+func TestSetTriggersCarriesTheRelaySwitch(t *testing.T) {
+	h := newHarness(t, nil)
+	h.create(gid1)
+	off := false
+	h.mustOK(cmd(&hostdv1.SetTriggers{GuestId: gid1, AgentRelay: &off}))
+	h.mustOK(cmd(&hostdv1.SetTriggers{GuestId: gid1}))
+	var got []*guestdv1.SetTriggers
+	for _, c := range h.guestd(gid1).Calls() {
+		if r := c.Req.GetSetTriggers(); r != nil {
+			got = append(got, r)
+		}
+	}
+	if len(got) != 2 || got[0].AgentRelay == nil || *got[0].AgentRelay || got[1].AgentRelay != nil {
+		t.Fatalf("guestd got %+v", got)
+	}
+}

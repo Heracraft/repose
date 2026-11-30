@@ -3,6 +3,7 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"time"
 
@@ -45,6 +46,9 @@ func (s *Server) SetRelay(rl Relay) {
 			s.reject(w, r, http.StatusBadRequest, "malformed_json")
 			return
 		}
+		// Read to the end, so the server notices a caller that goes away
+		// (a cancelled agent_wait) and the relay keeps its event.
+		_, _ = io.Copy(io.Discard, r.Body)
 		// The server's write timeout is shorter than a wait.
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(relay.MaxWait + 10*time.Second))
 		out, err := rl.Wait(r.Context(), peerOf(r), req)

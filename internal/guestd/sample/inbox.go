@@ -137,6 +137,7 @@ func (w *Watcher) sayInbox(ctx context.Context, r SayRequest, to inboxTarget) (S
 	} else {
 		w.emit.AgentEvent(to.agent, to.agent, KindAgentPrompted, r.Sender)
 	}
+	w.sayTyped(id)
 	return SayOutcome{State: SayDelivered, Window: to.agent}, nil
 }
 

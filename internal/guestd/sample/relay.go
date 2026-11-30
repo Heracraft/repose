@@ -100,3 +100,39 @@ func (w *Watcher) PendingSayFrom(window string) (string, bool) {
 	}
 	return p.sender, true
 }
+
+// SayObserver hears what became of each say by its id (the agent relay,
+// I-1786): Typed when the message went into the agent's terminal or
+// inbox, at once or at a turn's end; Dropped, with the sentence a sender
+// reads, when a waiting message never went in (a dialog, its window
+// closed, tmux kept refusing, or a newer message took its place).
+// Neither is called under the watcher's lock.
+type SayObserver interface {
+	SayTyped(sayID string)
+	SayDropped(sayID, why string)
+}
+
+// SetSayObserver sets the observer; nil is none.
+func (w *Watcher) SetSayObserver(o SayObserver) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sayObs = o
+}
+
+func (w *Watcher) observer() SayObserver {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sayObs
+}
+
+func (w *Watcher) sayTyped(id string) {
+	if o := w.observer(); o != nil && id != "" {
+		o.SayTyped(id)
+	}
+}
+
+func (w *Watcher) sayDropped(id, why string) {
+	if o := w.observer(); o != nil && id != "" {
+		o.SayDropped(id, why)
+	}
+}

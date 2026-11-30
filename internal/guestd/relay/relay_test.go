@@ -19,6 +19,11 @@ import (
 // was said.
 type fakeSource struct {
 	mu      sync.Mutex
+	obs     interface {
+		SayTyped(string)
+		SayDropped(string, string)
+	}
+	waitingIDs map[string]string // window -> say id waiting
 	agents  []sample.RelayAgent
 	said    []sample.SayRequest
 	pending map[string]string
@@ -50,7 +55,44 @@ func (f *fakeSource) Say(_ context.Context, r sample.SayRequest) (sample.SayOutc
 	if st == "" {
 		st = sample.SayDelivered
 	}
+	obs := f.obs
+	if st == sample.SayWaiting {
+		if f.waitingIDs == nil {
+			f.waitingIDs = map[string]string{}
+		}
+		f.waitingIDs[r.Window] = r.ID
+	}
+	f.mu.Unlock()
+	if st == sample.SayDelivered && obs != nil {
+		obs.SayTyped(r.ID) // the watcher reports a message it typed at once
+	}
+	f.mu.Lock()
 	return sample.SayOutcome{State: st, Window: r.Window}, nil
+}
+
+// typeWaiting is the watcher's drain typing the message waiting on window
+// at its turn's end.
+func (f *fakeSource) typeWaiting(window string) {
+	f.mu.Lock()
+	id := f.waitingIDs[window]
+	delete(f.waitingIDs, window)
+	obs := f.obs
+	f.mu.Unlock()
+	if obs != nil && id != "" {
+		obs.SayTyped(id)
+	}
+}
+
+// dropWaiting is the watcher dropping the message waiting on window.
+func (f *fakeSource) dropWaiting(window, why string) {
+	f.mu.Lock()
+	id := f.waitingIDs[window]
+	delete(f.waitingIDs, window)
+	obs := f.obs
+	f.mu.Unlock()
+	if obs != nil && id != "" {
+		obs.SayDropped(id, why)
+	}
 }
 
 func (f *fakeSource) setState(window, state string) {
@@ -141,6 +183,7 @@ func machine(t *testing.T) (*Relay, *fakeSource, *clock) {
 	})
 	c := &clock{t: time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC)}
 	r := New(Config{Source: src, ProcRoot: root, IDsFile: filepath.Join(t.TempDir(), "relay-ids.json"), Now: c.now})
+	src.obs = r
 	return r, src, c
 }
 
@@ -158,7 +201,7 @@ func TestSendGoesThroughSayWithTheAgentAsSender(t *testing.T) {
 		t.Fatalf("said = %+v", src.said)
 	}
 	got := said[0]
-	if got.FromOwner || got.ID != "relay-"+res.MsgID {
+	if got.FromOwner || !strings.HasPrefix(got.ID, "relay-") || got.ID == "relay-"+res.MsgID {
 		t.Fatalf("say = %+v", got)
 	}
 	if want := "claude w1 (a10000000)"; got.Sender != want {
@@ -233,10 +276,11 @@ func TestTheTurnEndReportedIsTheOneTheMessageStarted(t *testing.T) {
 	}
 	// The turn w2 was in ends: not the message's.
 	r.Observe("w2", "", sample.KindCompleted, "earlier work")
-	if n := len(r.mail[pk(100)]); n != 0 {
+	if n := len(r.mail["w:w1"]); n != 0 {
 		t.Fatalf("mailbox has %d events after the earlier turn", n)
 	}
 	// The message is typed, its turn starts and ends.
+	src.typeWaiting("w2")
 	r.Observe("w2", "", sample.KindPrompt, "")
 	r.Observe("w2", "", sample.KindCompleted, "tests pass")
 	ev, err := r.Wait(context.Background(), 101, WaitRequest{TimeoutS: 1})
@@ -258,7 +302,7 @@ func TestAWorkersReplyGoesToTheOpenWaitNotTheTerminal(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		r.mu.Lock()
-		w := r.waiters[pk(100)]
+		w := r.waiters["w:w1"]
 		r.mu.Unlock()
 		if w != nil || time.Now().After(deadline) {
 			break
@@ -370,6 +414,7 @@ func TestAMsgIDIsAnsweredFromTheRecordAfterARestart(t *testing.T) {
 		t.Fatalf("the ids file holds the text: %s", b)
 	}
 	again := New(Config{Source: src, ProcRoot: r.cfg.ProcRoot, IDsFile: r.cfg.IDsFile, Now: c.now})
+	src.obs = again
 	res2, err := again.Send(context.Background(), 101, SendRequest{To: "w2", Text: "once", MsgID: "m-1"})
 	if err != nil || res2.State != sample.SayDelivered {
 		t.Fatalf("resend = %+v, %v", res2, err)

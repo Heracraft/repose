@@ -175,7 +175,7 @@ func (m *Manager) setTriggers(ctx context.Context, c *hostdv1.SetTriggers) *Erro
 			Dedupe: t.GetDedupe(), Enabled: t.GetEnabled(),
 		})
 	}
-	if err := sess.SetTriggers(ctx, &guestdv1.SetTriggers{Triggers: set}); err != nil {
+	if err := sess.SetTriggers(ctx, &guestdv1.SetTriggers{Triggers: set, AgentRelay: c.AgentRelay}); err != nil {
 		if re, ok := vsockclient.IsRemote(err); ok {
 			return errf(CodeInternal, "guestd SetTriggers: %s: %s", re.Code, re.Message)
 		}

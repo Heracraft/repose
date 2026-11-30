@@ -889,6 +889,8 @@ func TestRelaySwitch(t *testing.T) {
 	defer f.Close()
 	p := mkProject(t, f, tok, "relay-app", "github.com/heracraft/relay-app")
 	path := "/v1/projects/" + p.ID + "/relay"
+	wantErr(t, call(t, f, "GET", path, tok, nil), 409, "conflict") // the NixOS base has none
+	f.SetGuestRuntime(p.ID, "erofs")
 	r := call(t, f, "GET", path, tok, nil)
 	want(t, r, 200)
 	if string(bytes.TrimSpace(r.body)) != `{"messages_24h":0,"on":true}` {

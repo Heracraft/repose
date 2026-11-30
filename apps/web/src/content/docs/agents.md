@@ -151,7 +151,8 @@ Every agent on the machine has three tools from repose's `repose-agents` server:
 
 A message goes the way a [`repose say`](#send-it-a-message) does, named for the agent that sent it: `[from claude w1 (a1b2c3d4e)] run the tests`, then a line saying how to answer. An agent at its prompt gets it at once, one in the middle of a turn when the turn ends, and one showing a dialog doesn't get it. When the sender is idle, the answer and the end of the other agent's turn are typed into its terminal as one message from `the agent relay`; a sender waiting in `agent_wait` gets them there instead.
 
-- A message is at most 4 KB less a line. One waits per agent: while another agent's message waits on one, a second is refused until the first goes in. Your own `repose say` still replaces any waiting message.
+- A message is at most 3,840 bytes. One waits per agent: while another agent's message waits on one, a second is refused until the first goes in, unless it answers that agent, which then gets it with the next message from the agent relay. Your own `repose say` still replaces any waiting message.
+- A message that never goes in (the agent showed a dialog, its window closed, your own `repose say` took its place) comes back to the sender as `not_delivered`, with why.
 - A chain of messages, each sent from a turn the one before started, ends at 6. A prompt you type starts a new chain. The end of an agent's turn reaching the sender is not part of a chain.
 - Two agents can send each other 30 messages an hour, and one agent 30 a minute.
 - A [trigger's run](/docs/triggers) gets messages and can't send them, because it reads text from outside.
@@ -160,7 +161,7 @@ A message goes the way a [`repose say`](#send-it-a-message) does, named for the 
 
 Each delivery is an event naming who sent it, as a `repose say` is. The message itself is never in an event, a log line or a notification.
 
-It's on for every machine on the Ubuntu base. [`repose relay off`](/docs/cli#repose-relay-project), or unticking **Let the agents on this machine message each other** on the project's **Config** tab, turns it off from the machine's next start; both show how many messages the agents sent each other in the last 24 hours. Off, the tools stay and answer that the relay is off.
+It's on for every machine on the Ubuntu base; a machine on the NixOS base has no relay. [`repose relay off`](/docs/cli#repose-relay-project), or unticking **Let the agents on this machine message each other** on the project's **Config** tab, turns it off at once on a running machine; both show how many messages the agents sent each other in the last 24 hours. Off, the tools stay and answer that the relay is off.
 
 ## Log in
 
