@@ -672,3 +672,41 @@ func TestOOMStopIsNamedOnAnOwnedHost(t *testing.T) {
 		t.Fatalf("oom_stopped events %d, outbox rows %d; want 1 and at least 1", n, outbox)
 	}
 }
+
+// TestAgentEventKeepsAWindowlessAgentsID (I-1784, rv-web P2-1): an event
+// from an agent with no terminal keeps its agent_id, so the dashboard's
+// thread can tell two Claude Desktop sessions' replies apart (guestd
+// sends such an event with the agent's name as its window, and a window
+// agent's with no id); an id in any other shape is not kept.
+func TestAgentEventKeepsAWindowlessAgentsID(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := events.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	pid, gid, host := seedOn(t, pool)
+	now := time.Now()
+	for i, e := range []*hostdv1.AgentEvent{
+		{GuestId: gid.String(), Agent: "claude", Kind: "agent_message", Summary: "desk", AgentId: "a0000000000000001"},
+		{GuestId: gid.String(), Agent: "claude", TmuxWindow: "claude", Kind: "agent_message", Summary: "desk2", AgentId: "a0000000000000002"},
+		{GuestId: gid.String(), Agent: "claude", TmuxWindow: "claude", Kind: "agent_message", Summary: "win"},
+		{GuestId: gid.String(), Agent: "claude", Kind: "agent_message", Summary: "odd", AgentId: "501:4100"},
+	} {
+		if !ing.OnEvent(ctx, host, &hostdv1.Event{EventId: fmt.Sprint("aid-", i), Ts: now.Unix(), Ev: &hostdv1.Event_AgentEvent{AgentEvent: e}}) {
+			t.Fatal("not acked")
+		}
+	}
+	evs, err := store.ListEvents(ctx, pool, pid, time.Time{}, 10, "agent_message")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range evs {
+		if e.AgentID != nil {
+			got[e.Summary] = *e.AgentID
+		} else {
+			got[e.Summary] = ""
+		}
+	}
+	if got["desk"] != "a0000000000000001" || got["desk2"] != "a0000000000000002" || got["win"] != "" || got["odd"] != "" {
+		t.Fatalf("agent ids = %v, want desk's kept and no other", got)
+	}
+}

@@ -312,8 +312,15 @@ func cleanSignals(in *hostdv1.GuestSignals, now time.Time) *hostdv1.GuestSignals
 		if !agentStates[st] {
 			st = "unknown"
 		}
-		out.Agents = append(out.Agents, &hostdv1.AgentProc{Agent: cleanToken(a.Agent, capAgent), TmuxWindow: cleanLine(a.TmuxWindow, capWindow), State: st,
-			AgentId: cleanAgentID(a.AgentId), Terminal: cleanTerminal(a.Terminal)})
+		p := &hostdv1.AgentProc{Agent: cleanToken(a.Agent, capAgent), TmuxWindow: cleanLine(a.TmuxWindow, capWindow), State: st,
+			AgentId: cleanAgentID(a.AgentId), Terminal: cleanTerminal(a.Terminal)}
+		// An agent with no terminal carries when it started and whether
+		// guestd holds its inbox (I-1784). The start is the guest's
+		// clock, so the host's is its ceiling, as for last_input_unix.
+		if p.TmuxWindow == "" {
+			p.StartedUnix, p.Inbox = min(a.GetStartedUnix(), uint64(now.Unix())), a.GetInbox()
+		}
+		out.Agents = append(out.Agents, p)
 	}
 	return out
 }

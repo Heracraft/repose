@@ -625,7 +625,8 @@ func (f *Fake) Samples() *hostdv1.Samples {
 			gs.RootUsedBytes, gs.RootSizeBytes = 4<<30, 39<<30
 			gs.Signals = &hostdv1.GuestSignals{SshSessions: 1, TmuxClients: 1, GuestdOk: !g.GuestdDead, Agents: []*hostdv1.AgentProc{{Agent: "claude", TmuxWindow: "claude", State: "working", AgentId: fakeTmuxAgentID, Terminal: "tmux:claude"}}}
 			if g.DesktopAgent {
-				gs.Signals.Agents = append(gs.Signals.Agents, &hostdv1.AgentProc{Agent: "claude", State: "working", AgentId: FakeDesktopAgentID})
+				// Started an hour before the sample, its inbox held (I-1784).
+				gs.Signals.Agents = append(gs.Signals.Agents, &hostdv1.AgentProc{Agent: "claude", State: "working", AgentId: FakeDesktopAgentID, StartedUnix: uint64(time.Now().Add(-time.Hour).Unix()), Inbox: true})
 			}
 			gs.Procs = []*hostdv1.ProcSample{{Comm: "claude", CpuNsDelta: 25e9, RssBytes: 1 << 30}, {Comm: "node", CpuNsDelta: 5e9, RssBytes: 300 << 20}}
 		}

@@ -41,6 +41,11 @@ export type ThreadItem =
 			window: string;
 			/** The say's state, or `sending` while the POST is out. */
 			state: SayState;
+			/** The agent with no terminal it went to (I-1784). */
+			agentId?: string;
+			/** Why a failed one failed (GET /says, I-1784). */
+			reason?: string;
+			detail?: string;
 	  }
 	| {
 			from: 'agent';
@@ -51,6 +56,8 @@ export type ThreadItem =
 			window: string;
 			kind: string;
 			text: string;
+			/** The agent with no terminal it came from (I-1784). */
+			agentId?: string;
 	  };
 
 /**
@@ -71,7 +78,10 @@ export function mergeThread(
 				at: s.created_at,
 				text: s.text,
 				window: s.window,
-				state: s.state
+				state: s.state,
+				agentId: s.agent_id,
+				reason: s.reason,
+				detail: s.detail
 			})
 		),
 		...events
@@ -84,7 +94,8 @@ export function mergeThread(
 					who: e.agent || e.window || 'agent',
 					window: e.window ?? '',
 					kind: e.kind,
-					text: e.summary
+					text: e.summary,
+					agentId: e.agent_id
 				})
 			)
 	];
@@ -141,7 +152,10 @@ export function sayKey(a: AgentSignal): string {
  * a terminal (I-1676) cannot take a message.
  */
 export function sayable(a: AgentSignal): boolean {
-	return !!a.window || !a.agent_id || a.agent === 'claude';
+	// A Claude Code whose hooks gave the machine no inbox socket (`inbox`
+	// false, I-1784) cannot take one either, so it is not offered
+	// (rv-web P3-3); an api older than that says nothing, and it is.
+	return !!a.window || !a.agent_id || (a.agent === 'claude' && a.inbox !== false);
 }
 
 /**
@@ -167,6 +181,9 @@ export function pickWindow(
 	};
 	for (let i = thread.length - 1; i >= 0; i--) {
 		const it = thread[i];
+		// An item from or to an agent with no terminal names it exactly
+		// (I-1784), where its name may be another session's too.
+		if (it.agentId && keys.includes(it.agentId)) return it.agentId;
 		const w = it.from === 'agent' ? it.window || it.who : it.window;
 		const k = w ? byName(w) : undefined;
 		if (k) return k;

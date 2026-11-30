@@ -241,6 +241,13 @@ export interface AgentSignal {
 	agent_id?: string;
 	/** `tmux:<window>`, `herdr:<key>`, or empty for no terminal. */
 	terminal?: string;
+	/**
+	 * For an agent with no terminal only (I-1784): when its process
+	 * started, from the machine's clock, and whether the machine can post
+	 * a message to its inbox (I-1766). An older api sends neither.
+	 */
+	started_at?: string;
+	inbox?: boolean;
 }
 
 /** Whether an agent runs outside any terminal repose can see (I-1676). */
@@ -706,6 +713,8 @@ export interface ProjectEvent {
 	agent?: string;
 	/** The tmux window the agent ran in, when the event names one. */
 	window?: string;
+	/** The agent with no terminal it came from (I-1784). */
+	agent_id?: string;
 	summary: string;
 	/** Who raised it: `api` for repose's own notices, `host` or `http`
 	 * for a machine's (api.md's events route). */
@@ -778,6 +787,16 @@ export interface Say {
 	sender?: string;
 	state: 'delivered' | 'waiting' | 'replaced' | 'failed';
 	replaced?: boolean;
+	/** The agent with no terminal it was sent to (I-1784). */
+	agent_id?: string;
+	/**
+	 * On a failed message (I-1784): why, as POST /say's detail.reason
+	 * names it or `not_prompted` for one dropped at the end of a turn,
+	 * and the machine's sentence where it names the window or the dialog.
+	 * An older api sends neither.
+	 */
+	reason?: string;
+	detail?: string;
 	created_at: string;
 }
 

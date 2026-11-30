@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1202 entries.
+1203 entries.
 
 ## Scope
 
@@ -1164,7 +1164,7 @@ pointer, not a summary.
 - **I-1608** `repose-hook` names the agent from the hook payload when no `--agent` and no `REPOSE_HOOK_AGENT` does, so an agent that an app runs over SSH outside repose's wrappers, Claude Desktop's own Claude Code, reports its turns (open-in-claude, 2026-11-24) — amended by I-1676; partly amended by I-1678; L39444
 - **I-1610** The api stores the name of a project's checkout under `/home/dev` as the CLI last found it, `projects.checkout` (migration 0053), served as `Project.checkout` and set by `PATCH /projects/:id {checkout}` (open-in-claude, 2026-11-24) — L39452
 - **I-1602** New project on the dashboard is one field and one action: the name is offered and selected, Enter makes the machine with the defaults `repose run` gets, and the other choices sit behind a line that shows them (dashboard-create, 2026-11-24) — amended by I-1612; L39458
-- **I-1604** Say on the dashboard is a conversation: the project's Overview shows what the owner sent and what the agents said back as one thread, with the box for the next message under it; `GET /projects/:id/says` is the owner's half (dashboard-create, 2026-11-24) — L39466
+- **I-1604** Say on the dashboard is a conversation: the project's Overview shows what the owner sent and what the agents said back as one thread, with the box for the next message under it; `GET /projects/:id/says` is the owner's half (dashboard-create, 2026-11-24) — amended by I-1784; L39466
 - **I-1612** New project starts on a size the plan has room for, and says before Enter when nothing fits; the button keeps the name "New project" (dashboard-create, 2026-11-24) — partly amended by I-1632; L39477
 - **I-1614** `repose host add --json` never prints the join token or the install argument: on a Mac it installs as it does without `--json` and prints the host; elsewhere it writes the argument to a 0600 file in the config directory and prints that file's path as `install.join_file` (agent-setup, ENG-102, 2026-11-25) — L39486
 - **I-1616** The join argument passes through no agent's context when repose is set up on the machine being added: on a Mac `repose host add` consumes it in process (as before), and on a Linux x86 machine it writes it to `~/.config/repose/join-NAME` (0600) and prints an installer line that names the file; the argument is printed only where a person carries it, by the dashboard's Add a host and by `repose host add` on a machine that cannot be a host (agent-setup, ENG-42, 2026-11-25) — L39494
@@ -1234,3 +1234,4 @@ pointer, not a summary.
 - **I-1774** A prompt typed in Claude Desktop is having typed for the notification hold; a prompt `say`, a trigger or the relay delivered is not (agent-int ai-registry, stage 2 item 6 of docs/proposals/2026-11-26-agent-model.md, 2026-11-29) — L40126
 - **I-1778** ENG-194's fix arrives with opencode 2.4.2, which PR #274 (branch sw-deps) pins: its server no longer answers the model list 503 while a folder's plugins activate, so the TUI's three asks get answers and a `run -p` prompt is sent on a loaded machine; repose adds nothing, and ENG-194 closes when #274 is on main (ai-opencode, agent integration batch, 2026-11-30) — L40136
 - **I-1782** The Ubuntu base trusts the user's home for Claude Code once, and say's guard refuses agy's first-run screens (ai-say, agent integration batch, 2026-11-30) — L40155
+- **I-1784** The dashboard tells two agents with no terminal apart by when each started, keeps the agent a message went to and an event came from, says why a message failed under it, shows the command that reaches a dialog as code, and leaves out a Claude Code the machine holds no inbox for (ai-web, agent integration batch, 2026-11-30) — L40161

@@ -5401,6 +5401,11 @@ func (x *BuildLog) GetLine() string {
 // derives "tmux:<tmux_window>". tmux_window is the tmux window name or
 // herdr agent key, empty for an agent with no terminal. terminal is
 // "tmux:<window>", "herdr:<key>" or empty.
+// started_unix and inbox are set for an agent with no terminal only
+// (DECISIONS I-1784): when its process started, in Unix seconds from the
+// guest's clock, so two of the same agent can be told apart by a person;
+// and whether guestd holds its Claude Code inbox socket, so a message can
+// be posted to it (I-1766). An older guestd sends neither.
 type AgentProc struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Agent         string                 `protobuf:"bytes,1,opt,name=agent,proto3" json:"agent,omitempty"`
@@ -5408,6 +5413,8 @@ type AgentProc struct {
 	State         string                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
 	AgentId       string                 `protobuf:"bytes,4,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	Terminal      string                 `protobuf:"bytes,5,opt,name=terminal,proto3" json:"terminal,omitempty"`
+	StartedUnix   uint64                 `protobuf:"varint,6,opt,name=started_unix,json=startedUnix,proto3" json:"started_unix,omitempty"`
+	Inbox         bool                   `protobuf:"varint,7,opt,name=inbox,proto3" json:"inbox,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5475,6 +5482,20 @@ func (x *AgentProc) GetTerminal() string {
 		return x.Terminal
 	}
 	return ""
+}
+
+func (x *AgentProc) GetStartedUnix() uint64 {
+	if x != nil {
+		return x.StartedUnix
+	}
+	return 0
+}
+
+func (x *AgentProc) GetInbox() bool {
+	if x != nil {
+		return x.Inbox
+	}
+	return false
 }
 
 type ProcSample struct {
@@ -7528,14 +7549,16 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\n" +
 	"command_id\x18\x01 \x01(\tR\tcommandId\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12\x12\n" +
-	"\x04line\x18\x03 \x01(\tR\x04line\"\x8f\x01\n" +
+	"\x04line\x18\x03 \x01(\tR\x04line\"\xc8\x01\n" +
 	"\tAgentProc\x12\x14\n" +
 	"\x05agent\x18\x01 \x01(\tR\x05agent\x12\x1f\n" +
 	"\vtmux_window\x18\x02 \x01(\tR\n" +
 	"tmuxWindow\x12\x14\n" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12\x19\n" +
 	"\bagent_id\x18\x04 \x01(\tR\aagentId\x12\x1a\n" +
-	"\bterminal\x18\x05 \x01(\tR\bterminal\"_\n" +
+	"\bterminal\x18\x05 \x01(\tR\bterminal\x12!\n" +
+	"\fstarted_unix\x18\x06 \x01(\x04R\vstartedUnix\x12\x14\n" +
+	"\x05inbox\x18\a \x01(\bR\x05inbox\"_\n" +
 	"\n" +
 	"ProcSample\x12\x12\n" +
 	"\x04comm\x18\x01 \x01(\tR\x04comm\x12 \n" +

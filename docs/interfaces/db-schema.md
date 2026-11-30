@@ -225,6 +225,8 @@ events       (id pk, project_id fk null, user_id fk null,  -- one of them is set
               tmux_window text null, summary text, source text,  -- host|http|api
               skew_seconds int null, host_event_id text unique,
               link_url text null, link_label text null,  -- an agent's --link (0033, I-931); tenant content
+              agent_id text null,  -- the opaque id of an agent with no terminal the event came from
+                                   -- (0060, I-1784); null for a window's agent and older rows
               delivered jsonb)  -- {email: ts|"held"|"dropped: resolved"|"error: <why>"|"failed: <why>", ntfy: ..., gchat: ...}; <why> is a few words, never a URL (I-689, I-691, I-692)
               -- unique (project_id, agent, kind, ts_second) for kinds completed|needs_input|error
 
@@ -437,6 +439,8 @@ says         (id pk, project_id fk, user_id fk,   -- `repose say` (0039, I-1144)
               refusal text null,   -- the machine's own sentence naming the agent windows,
                                    -- on not_found and invalid_argument only (0040)
               command_id uuid,     -- the SayToAgent command (idempotency)
+              agent_id text null,  -- the agent_id a message to an agent with no terminal was sent to
+                                   -- (0060, I-1784); null for a window and older rows
               created_at, updated_at)
 
 triggers     (id pk, project_id fk, name text,     -- `repose triggers` (0043, I-1248)

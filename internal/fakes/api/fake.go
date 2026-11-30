@@ -323,6 +323,16 @@ func (f *Fake) AddEventAs(projectID string, ts time.Time, kind, agent, window, s
 	}
 }
 
+// AddAgentEvent records an event from an agent with no terminal, with its
+// agent_id and its agent's name as the window, as guestd relays it (I-1784).
+func (f *Fake) AddAgentEvent(projectID string, ts time.Time, kind, agent, agentID, summary string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p, ok := f.projects[projectID]; ok {
+		p.events = append(p.events, &Event{ID: f.nextID(), TS: ts, Kind: kind, Agent: agent, Window: agent, AgentID: agentID, Summary: summary, Source: "host"})
+	}
+}
+
 // DeliveredLast sets `delivered` on the project's newest event, which is
 // how a test reaches the hold's outcomes (I-1280).
 func (f *Fake) DeliveredLast(projectID string, delivered map[string]string) {

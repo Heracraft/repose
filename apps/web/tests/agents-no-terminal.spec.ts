@@ -94,18 +94,60 @@ test('a Desktop session shows on the Agents card with its state and no terminal'
 
 // cr-say second pass P3-d: a Claude Code outside a terminal whose hooks
 // gave no inbox socket is refused in the machine's words, not as an agent
-// that stopped.
+// that stopped; the name keeps its lower case (rv-web P3-2).
 test('a Claude Code with no inbox is refused in the machine words', async ({ page }) => {
 	const p = await project('nt-noinbox', [desktop]);
-	await setSay({ agents: ['claude'], noInbox: [desktop.agent_id] });
 	await page.goto(`/projects/${p.id}`);
 	const field = page.getByTestId('conversation').getByLabel('Message for claude');
-	await field.fill('run the tests');
-	await field.press('Enter');
-	await expect(page.getByTestId('conversation').getByTestId('convo-error')).toHaveText(
-		'Claude runs outside a terminal repose can type into.'
+	await expect(field).toBeEnabled();
+	// The machine lost its inbox after the page read the agents.
+	await setSay({ agents: ['claude'], noInbox: [desktop.agent_id] });
+	try {
+		await field.fill('run the tests');
+		await field.press('Enter');
+		await expect(page.getByTestId('conversation').getByTestId('convo-error')).toHaveText(
+			'claude runs outside a terminal repose can type into.'
+		);
+	} finally {
+		await setSay({ agents: ['claude'] });
+	}
+});
+
+// rv-web P3-3, I-1784: the machine says it has no inbox for that session,
+// so the box does not offer it; with no other agent the box is off and
+// says why.
+test('a Claude Code whose machine has no inbox for it is not offered', async ({ page }) => {
+	const p = await project('nt-noinbox-off', [
+		{
+			agent: 'claude',
+			window: 'claude',
+			state: 'idle',
+			agent_id: 'a5f0c2e19b7d4a630',
+			terminal: 'tmux:claude'
+		},
+		{ ...desktop, inbox: false }
+	]);
+	await page.goto(`/projects/${p.id}`);
+	const convo = page.getByTestId('conversation');
+	await expect(convo.getByLabel('To')).toHaveCount(0);
+	await expect(convo.getByLabel('Message for claude')).toBeEnabled();
+	await expect(page.getByTestId('agents-card').locator('li')).toHaveCount(2);
+	await setAgents(p.id, [{ ...desktop, inbox: false }]);
+	// With nothing in the thread and nobody to write to, Messages is not
+	// drawn; one turn makes it draw, with its box off.
+	await addEvents(p.id, 1, {
+		kinds: ['completed'],
+		agents: ['claude'],
+		windows: ['claude'],
+		summaries: ['Done.']
+	});
+	await page.reload();
+	const field = convo.locator('textarea');
+	await expect(field).toBeDisabled();
+	await expect(field).toHaveAttribute(
+		'placeholder',
+		'claude runs outside a terminal repose can type into.'
 	);
-	await setSay({ agents: ['claude'] });
 });
 
 test('an agent other than Claude Code outside a terminal cannot take a message', async ({

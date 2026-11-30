@@ -649,12 +649,19 @@ message BuildLog { string command_id = 1; uint64 seq = 2; string line = 3; }
 // derives "tmux:<tmux_window>". tmux_window is the tmux window name or
 // herdr agent key, empty for an agent with no terminal. terminal is
 // "tmux:<window>", "herdr:<key>" or empty.
+// started_unix and inbox are set for an agent with no terminal only
+// (DECISIONS I-1784): when its process started, in Unix seconds from the
+// guest's clock, so two of the same agent can be told apart by a person;
+// and whether guestd holds its Claude Code inbox socket, so a message can
+// be posted to it (I-1766). An older guestd sends neither.
 message AgentProc {
   string agent = 1;
   string tmux_window = 2;
   string state = 3;
   string agent_id = 4;
   string terminal = 5;
+  uint64 started_unix = 6;
+  bool inbox = 7;
 }
 message ProcSample { string comm = 1; uint64 cpu_ns_delta = 2; uint64 rss_bytes = 3; }
 message GuestSignals {

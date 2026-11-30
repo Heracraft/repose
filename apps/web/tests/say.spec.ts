@@ -225,10 +225,16 @@ test('an agent at a dialog in its terminal is not typed into, and the text comes
 	await field.fill('run the tests');
 	await field.press('Enter');
 
+	// The window's name in lower case (rv-web P3-2), and the command as
+	// code with its own Copy (rv-web P2-3).
 	await expect(convo(page).getByTestId('convo-error')).toHaveText(
-		new RegExp(
-			'^Claude is asking you a question in its terminal, so your message was not typed\\. Answer it with repose attach say-at-dialog\\S* -w claude, then send the message again\\.$'
-		)
+		'claude is asking you a question in its terminal, so your message was not typed. Answer it with the command below, then send the message again.'
+	);
+	await expect(
+		convo(page).getByRole('button', { name: 'Copy the repose attach command' })
+	).toBeVisible();
+	await expect(convo(page).locator('.code-copy pre')).toHaveText(
+		`repose attach ${p.slug} -w claude`
 	);
 	await expect(field).toHaveValue('run the tests');
 	const sent = (await says()).filter((s) => s.project_id === p.id);

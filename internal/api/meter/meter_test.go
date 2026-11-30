@@ -433,7 +433,7 @@ func TestAgentsKeepTheirIDAndOldGuestsGetOne(t *testing.T) {
 		GuestId: gid.String(), State: "running", Class: "large",
 		Signals: &hostdv1.GuestSignals{GuestdOk: true, Agents: []*hostdv1.AgentProc{
 			{Agent: "claude", TmuxWindow: "claude", State: "idle"},
-			{Agent: "claude", State: "working", AgentId: "a3e81b07c4d29f560"},
+			{Agent: "claude", State: "working", AgentId: "a3e81b07c4d29f560", StartedUnix: 1764500041, Inbox: true},
 		}},
 	}}})
 	latest, ok, err := meter.LatestSample(ctx, pool, pid)
@@ -446,6 +446,14 @@ func TestAgentsKeepTheirIDAndOldGuestsGetOne(t *testing.T) {
 	}
 	if windowless["agent_id"] != "a3e81b07c4d29f560" || windowless["window"] != "" || windowless["terminal"] != "" || windowless["state"] != "working" {
 		t.Fatalf("windowless agent = %v", windowless)
+	}
+	// When it started and whether its inbox is held (I-1784); a window's
+	// agent has neither.
+	if windowless["started_at"] != "2025-11-30T10:54:01Z" || windowless["inbox"] != "true" {
+		t.Fatalf("windowless agent's start and inbox = %q %q, want 2025-11-30T10:54:01Z true", windowless["started_at"], windowless["inbox"])
+	}
+	if old["started_at"] != "" || old["inbox"] != "" {
+		t.Fatalf("window agent carries a start or an inbox: %v", old)
 	}
 	// The rest rule's agent term counts it (idle.UsedSQL reads this list).
 	var working bool

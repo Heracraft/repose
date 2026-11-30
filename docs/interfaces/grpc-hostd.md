@@ -470,7 +470,8 @@ GuestSignals { uint32 ssh_sessions; uint32 tmux_clients; repeated AgentProc agen
                uint32 docker_containers; bool guestd_ok;
                uint64 last_input_unix; }                             // I-1272
 AgentProc { string agent; string tmux_window; string state;      // state: working|idle|needs_input|running|unknown (running: I-694)
-            string agent_id; string terminal; }                   // I-1676
+            string agent_id; string terminal;                     // I-1676
+            uint64 started_unix; bool inbox; }                    // I-1784
 // tmux_window: a tmux window name or a herdr agent key, at most 64 bytes (I-504); empty
 // for an agent outside any terminal repose can see (Claude Desktop's session, I-1676)
 // agent_id (I-1676): opaque, "a" and 16 hex digits, guestd's keyed hash of the agent's
@@ -479,6 +480,10 @@ AgentProc { string agent; string tmux_window; string state;      // state: worki
 // form and keeps them as one line of at most 72 bytes. A guestd older than I-1676
 // sends neither, and the api reads such an agent as agent_id = terminal = "tmux:<window>"
 // for one release (a herdr key from such a guestd reads as a tmux window).
+// started_unix, inbox (I-1784): on an agent with no terminal only, when its process started
+// (Unix seconds, the guest's btime plus the process's start ticks) and whether guestd holds its
+// Claude Code inbox socket (I-1766). hostd keeps both only with an empty tmux_window and holds
+// started_unix to its own clock; a guestd older than I-1784 sends neither.
 // tmux_clients: tmux attach clients only; 0 on a herdr machine, whose clients count in ssh_sessions (I-511)
 // last_input_unix (I-1272): the newest `client_activity` of a tmux client of the project's
 // session, which tmux moves on when a client sends input, or the last prompt typed in Claude

@@ -338,3 +338,46 @@ func TestListSaysIsTheOwnersHalfOfTheThread(t *testing.T) {
 		t.Fatalf("a stranger's list: %d, want 404", r.status)
 	}
 }
+
+// TestListSaysGivesAFailedMessagesReasonAndItsAgent (I-1784, amending
+// I-1604; rv-web P3-7, P2-1): a failed message is listed with why, as
+// POST /say's detail.reason names it, and the machine's sentence where
+// one was kept (a dialog, a message dropped at the end of a turn), so
+// the dashboard can say it under the message after a reload; a message
+// to an agent with no terminal keeps the agent_id it went to, so two
+// sessions both named "claude" stay apart in the thread.
+func TestListSaysGivesAFailedMessagesReasonAndItsAgent(t *testing.T) {
+	a := newAskEnv(t, "sayreason")
+	path := "/projects/" + a.p.ID.String() + "/says"
+	ins := func(text, window, state, errCode, refusal, agentID string, ago int) {
+		t.Helper()
+		if _, err := a.h.Pool.Exec(a.h.Ctx,
+			`insert into says (id, project_id, user_id, tmux_window, text, state, error, refusal, agent_id, command_id, created_at)
+			 values ($1, $2, $3, $4, $5, $6, nullif($7, ''), nullif($8, ''), nullif($9, ''), $10, now() - make_interval(secs => $11))`,
+			uuid.Must(uuid.NewV7()), a.p.ID, a.u.ID, window, text, state, errCode, refusal, agentID, uuid.Must(uuid.NewV7()), ago); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dropped := "claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with `repose attach sayreason -w claude`, then send the message again"
+	ins("dropped", "claude", "failed", "not_prompted", dropped, "", 40)
+	ins("timed out", "claude", "failed", "the machine did not answer", "", "", 30)
+	ins("to desktop", "claude", "delivered", "", "", "a0000000000000002", 20)
+	r := a.do(t, a.tok, "GET", path, nil)
+	if r.status != 200 {
+		t.Fatalf("list: %d %s", r.status, r.raw)
+	}
+	got, _ := r.body["says"].([]any)
+	if len(got) != 3 {
+		t.Fatalf("says: %s", r.raw)
+	}
+	desk, timedOut, drop := got[0].(map[string]any), got[1].(map[string]any), got[2].(map[string]any)
+	if drop["reason"] != "not_prompted" || drop["detail"] != dropped {
+		t.Errorf("dropped = %v, want reason not_prompted and the machine's sentence", drop)
+	}
+	if timedOut["reason"] != "machine_unreachable" || timedOut["detail"] != nil {
+		t.Errorf("timed out = %v, want reason machine_unreachable and no detail", timedOut)
+	}
+	if desk["agent_id"] != "a0000000000000002" || desk["reason"] != nil {
+		t.Errorf("desktop = %v, want agent_id and no reason", desk)
+	}
+}

@@ -240,6 +240,8 @@ export async function addEvents(
 		kinds?: string[];
 		agents?: string[];
 		windows?: string[];
+		/** Agents with no terminal the events come from (I-1784). */
+		agentIds?: string[];
 		summaries?: string[];
 		spacingMinutes?: number;
 		/** The newest event's `--link` (I-931). */
@@ -258,6 +260,7 @@ export async function addEvents(
 			kinds: opts.kinds,
 			agents: opts.agents,
 			windows: opts.windows,
+			agent_ids: opts.agentIds,
 			summaries: opts.summaries,
 			spacing_minutes: opts.spacingMinutes,
 			link: opts.link,
@@ -308,7 +311,7 @@ export async function setSay(
 
 /** The messages the fake took, oldest first (cmd/fakeapi GET /say). */
 export async function says(): Promise<
-	{ project_id: string; window: string; text: string; state: string }[]
+	{ project_id: string; window: string; text: string; state: string; agent_id?: string }[]
 > {
 	const res = await fetch(`${adminURL()}/say`);
 	if (!res.ok) throw new Error(`GET /say: ${res.status}`);
@@ -318,7 +321,16 @@ export async function says(): Promise<
 /** Sets the agents a running project's signals report, and its sessions (cmd/fakeapi POST /agents). */
 export async function setAgents(
 	projectId: string,
-	agents: { agent: string; window: string; state: string; agent_id?: string; terminal?: string }[],
+	agents: {
+		agent: string;
+		window: string;
+		state: string;
+		agent_id?: string;
+		terminal?: string;
+		/** For an agent with no terminal (I-1784): when it started, and whether its inbox is held. */
+		started_at?: string;
+		inbox?: boolean;
+	}[],
 	sessions: { ssh_sessions?: number; tmux_clients?: number } = {}
 ): Promise<void> {
 	const res = await fetch(`${adminURL()}/agents`, {
@@ -327,6 +339,24 @@ export async function setAgents(
 		body: JSON.stringify({ project_id: projectId, agents, ...sessions })
 	});
 	if (!res.ok) throw new Error(`/agents: ${res.status} ${await res.text()}`);
+}
+
+/**
+ * The fake machine drops the message waiting for `window` at the end of a
+ * turn, with the machine's sentence `why`, as the api ends it on an
+ * agent_not_prompted event (I-1764, I-1784).
+ */
+export async function dropWaitingSay(
+	projectId: string,
+	window: string,
+	why: string
+): Promise<void> {
+	const res = await fetch(`${adminURL()}/say/drop`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ project_id: projectId, window, why })
+	});
+	if (!res.ok) throw new Error(`/say/drop: ${res.status} ${await res.text()}`);
 }
 
 /**

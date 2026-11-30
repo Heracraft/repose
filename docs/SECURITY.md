@@ -413,7 +413,16 @@ Rules that hold regardless of convenience. Each names its failure.
   learns a process number; for a herdr pane it is the terminal.
   `terminal` is `tmux:` or `herdr:` before the window name `tmux_window`
   already carries. hostd drops an `agent_id` or `terminal` in any other
-  form. The pid, the start time, an agent's conversation id and its
+  form. `AgentProc.started_unix` and `inbox` (I-1784), on an agent with
+  no terminal only, are when its process started, as a wall-clock second
+  (the guest's `btime` from `/proc/stat` plus the start ticks of the
+  process's own stat), and whether guestd holds its inbox socket; the
+  dashboard tells two Claude Desktop sessions apart by the first and
+  offers a message only where the second is true. Neither names a
+  process, a path or anything typed; the privacy policy's metering
+  paragraph says the start time is recorded. hostd keeps them only on an
+  agent with no window and holds the time to its own clock. The pid, the
+  start ticks, an agent's conversation id, its working folder and its
   inbox path stay in the guest (`/run/repose/agents.json`, root 0600). guestd reads `/proc/<pid>/stat` and
   `/proc/<pid>/status` and nothing else of a process: it never opens
   `/proc/<pid>/cmdline` and never opens `/proc/<pid>/environ`, with the single

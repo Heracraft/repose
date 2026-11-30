@@ -371,9 +371,12 @@ type Event struct {
 	// LinkURL and LinkLabel are an agent's `--link` (DECISIONS I-931).
 	LinkURL   *string `db:"link_url"`
 	LinkLabel *string `db:"link_label"`
+	// AgentID is the agent_id of the agent with no terminal the event
+	// came from (0060, DECISIONS I-1784); nil for a window's agent.
+	AgentID *string `db:"agent_id"`
 }
 
-const eventCols = `id, project_id, ts, ts_second, kind, agent, tmux_window, summary, source, skew_seconds, host_event_id, delivered, created_at, link_url, link_label`
+const eventCols = `id, project_id, ts, ts_second, kind, agent, tmux_window, summary, source, skew_seconds, host_event_id, delivered, created_at, link_url, link_label, agent_id`
 
 // EventLink is an event's link as the routes show it: {url, label}, nil
 // when it has none (DECISIONS I-931).

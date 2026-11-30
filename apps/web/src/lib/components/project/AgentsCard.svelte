@@ -1,7 +1,8 @@
 <!--
   The agents running on the machine, from the newest signals (I-157,
   I-837): one hairline row each, its name, its tmux window (or "no
-  terminal" for an agent outside one, Claude Desktop's, I-1676) and its state
+  terminal" for an agent outside one, Claude Desktop's, I-1676, with when it
+  started when two of one name have none, I-1784) and its state
   as a dot and a word (working, needs input or idle from an agent's
   hooks, running for one without hooks, I-694, any other word as the api
   sends it). An agent that needs input and has a question waiting links
@@ -14,6 +15,7 @@
 	import { agentStateLabel, relativeTime } from '$lib/format';
 	import { agentTone } from '$lib/components/projects/agentTone';
 	import { noTerminal, type Question, type Signals } from '$lib/api/types';
+	import { startedTag } from '$lib/agentNames';
 
 	let {
 		signals,
@@ -46,7 +48,11 @@
 					<span class="who">
 						<span class="name">{a.agent}</span>
 						{#if noTerminal(a)}
-							<span class="where" data-testid="agent-no-terminal">no terminal</span>
+							{@const tag = startedTag(a, agents)}
+							<!-- Two with no terminal and one name: when each started (I-1784). -->
+							<span class="where" data-testid="agent-no-terminal"
+								>no terminal{tag ? ` · ${tag}` : ''}</span
+							>
 						{:else if a.window && a.window !== a.agent}
 							<span class="window">{a.window}</span>
 						{/if}

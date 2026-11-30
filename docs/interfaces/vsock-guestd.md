@@ -132,7 +132,9 @@ drops a record whose `/proc/<pid>/stat` start time no longer matches
 pane or is a window's own agent process (the window lists it), unless it
 is `in_window` (I-1772), and turns a `working` record `idle` after 10
 minutes with no hook and no CPU in its process tree. `Sample` lists the
-records after the windows, with `agent_id` and no window. No process
+records after the windows, with `agent_id` and no window, and, since
+I-1784, `started_unix` (the `btime` of `/proc/stat` plus the record's start
+ticks over USER_HZ) and `inbox` (the record holds an inbox socket). No process
 number leaves the guest: every `agent_id` guestd sends (in `Sample`,
 `AgentEvent`, `AgentState`) is `a` and the first 16 hex digits of
 HMAC-SHA256(`pid:starttime`) under a random 32-byte key in
