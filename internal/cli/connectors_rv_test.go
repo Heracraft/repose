@@ -93,7 +93,7 @@ func TestRVAddGuidance(t *testing.T) {
 	if err := ConnectorsAddCmd(ctx, e, "azure", "", "", []string{"tenant_id=00000000-0000-0000-0000-000000000001"}, tokenOf("")); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.Contains(got, "Make its setup in Azure, shown at https://repose.run/settings/connectors/azure, then run `repose connectors check azure`.") {
+	if got := out.buf.String(); !strings.Contains(got, "https://repose.run/settings/connectors/azure") || !strings.Contains(got, "`repose connectors check azure`.") {
 		t.Fatalf("azure add said %q", got)
 	}
 	for _, c := range []struct {
@@ -103,9 +103,9 @@ func TestRVAddGuidance(t *testing.T) {
 	}{
 		{"unknown key", ConnectorsAddCmd(ctx, e, "aws", "aws-2", "", []string{"bogus=1"}, tokenOf("")), "AWS takes no --input bogus; its keys are viewer_role_arn, editor_role_arn, audience, region"},
 		{"--url on aws", ConnectorsAddCmd(ctx, e, "aws", "aws-3", "https://x.example.com", nil, tokenOf("")), "AWS takes no --url"},
-		{"bad region", ConnectorsAddCmd(ctx, e, "aws", "aws-4", "", []string{"region=mars-1"}, tokenOf("")), "--input region:"},
-		{"gcp key named", ConnectorsAddCmd(ctx, e, "gcp", "", "", nil, tokenOf("")), "--input audience: Workload identity provider is required."},
-		{"coolify url named", ConnectorsAddCmd(ctx, e, "coolify", "", "", nil, tokenOf("t")), "--url: Coolify address is required."},
+		{"bad region", ConnectorsAddCmd(ctx, e, "aws", "aws-4", "", []string{"region=mars-1"}, tokenOf("")), "like us-east-1 or eu-central-1 (--input region)"},
+		{"gcp key named", ConnectorsAddCmd(ctx, e, "gcp", "", "", nil, tokenOf("")), "Workload identity provider (--input audience) is required."},
+		{"coolify url named", ConnectorsAddCmd(ctx, e, "coolify", "", "", nil, tokenOf("t")), "Coolify address (--url) is required."},
 		{"github", ConnectorsAddCmd(ctx, e, "github", "", "", nil, tokenOf("")), "Connect GitHub on the dashboard, through its install: https://repose.run/settings/connectors/connect/github"},
 	} {
 		if c.err == nil || !strings.Contains(c.err.Error(), c.want) {
@@ -181,7 +181,7 @@ func TestRVManageMessages(t *testing.T) {
 	if got := out.buf.String(); !strings.Contains(got, " "+zone+".") {
 		t.Fatalf("grant time without a zone: %q", got)
 	}
-	if err := ConnectorsGrantCmd(ctx, e, "coolify", p.Slug, "editor", "2h"); err == nil || !strings.Contains(err.Error(), "--scope is one of token for coolify") {
+	if err := ConnectorsGrantCmd(ctx, e, "coolify", p.Slug, "editor", "2h"); err == nil || !strings.Contains(err.Error(), "--scope is one of full for coolify") {
 		t.Fatalf("bad scope: %v", err)
 	}
 	out.buf.Reset()

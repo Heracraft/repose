@@ -41,6 +41,11 @@ type Connector struct {
 	// MCPOff: the provider answered its REST check but not its MCP server
 	// (a Coolify with MCP off); machines get no MCP entry for it.
 	MCPOff bool `json:"mcp_off,omitempty"`
+	// HasEnv: the kind sets environment variables, so the env default
+	// means something.
+	HasEnv bool `json:"has_env"`
+	// Next is the api's next step for a connector not working yet.
+	Next string `json:"next,omitempty"`
 }
 
 // ConnectorGrant is one grant as the api answers it.
@@ -474,8 +479,11 @@ func ConnectorsListCmd(ctx context.Context, e *Env) error {
 	_, _ = fmt.Fprintln(tw, "NAME\tKIND\tSTATUS\tENV\tGRANTS")
 	for _, c := range list {
 		envDefault := "-"
-		if c.EnvDefault {
+		switch {
+		case c.HasEnv && c.EnvDefault:
 			envDefault = "default"
+		case c.HasEnv:
+			envDefault = "no"
 		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n", terminalText(c.Name), terminalText(c.Kind), statusText(c), envDefault, c.LiveGrants)
 	}
@@ -555,7 +563,14 @@ func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, in
 	if err != nil {
 		var ie *connectors.ErrInput
 		if errors.As(err, &ie) && ie.Input != "" {
-			msg := inputFlag(ie.Input) + ": " + ie.Message
+			// The api's words name the key, as "(region)": the CLI names
+			// the flag that sets it.
+			msg := ie.Message
+			if k := "(" + ie.Input + ")"; strings.Contains(msg, k) {
+				msg = strings.Replace(msg, k, "("+inputFlag(ie.Input)+")", 1)
+			} else {
+				msg = inputFlag(ie.Input) + ": " + msg
+			}
 			if inputs[ie.Input] == "" && len(def.Steps) > 0 {
 				msg += "\nTo connect " + def.Title + ":\n  " + strings.Join(def.Steps, "\n  ")
 			}
@@ -587,9 +602,9 @@ func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, in
 		return writeJSONOut(e.Out, c)
 	}
 	_, _ = fmt.Fprintf(e.Out, "Connected %s (%s).\n", c.Name, def.Title)
-	if def.Method == connectors.MethodFederate && c.Status == connectors.StatusBroken {
-		// rv-cli P2-3: the setup at the provider comes next.
-		_, _ = fmt.Fprintf(e.Out, "Make its setup in %s, shown at %s, then run `repose connectors check %s`.\n", def.Title, connectorPage(c.Name), c.Name)
+	if c.Next != "" {
+		// rv-cli P2-3: the api's next step, with the command that checks.
+		_, _ = fmt.Fprintln(e.Out, nextLine(c))
 	}
 	if c.MCPOff {
 		_, _ = fmt.Fprintf(e.Out, "Turn on MCP in %s for tools; until then agents reach its API through the connector.\n", def.Title)
@@ -597,10 +612,22 @@ func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, in
 	return nil
 }
 
+// nextLine is the api's next step with the CLI's command for the check.
+func nextLine(c *Connector) string {
+	check := "`repose connectors check " + c.Name + "`"
+	if n, ok := strings.CutSuffix(c.Next, "check again."); ok {
+		return n + "check again with " + check + "."
+	}
+	return c.Next + " Then run " + check + "."
+}
+
 // ConnectorsCheckCmd implements `repose connectors check NAME`.
 func ConnectorsCheckCmd(ctx context.Context, e *Env, name string) error {
 	c, err := e.Client.CheckConnector(ctx, name)
 	if err != nil {
+		if got, gerr := e.Client.GetConnector(ctx, name); gerr == nil && got.Next != "" {
+			_, _ = fmt.Fprintln(e.ErrOut, nextLine(got))
+		}
 		return connectorErr(err, name)
 	}
 	if e.JSON {
