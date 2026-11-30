@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/heracraft/repose/internal/connectors"
@@ -72,10 +73,14 @@ type relayed struct {
 	// toProvider is the request body sent upstream, fromProvider the
 	// answer: bytes_out and bytes_in, as the egress event counts them.
 	toProvider, fromProvider int64
+	counted                  *countReader
 	start                    time.Time
 }
 
 func (s *Server) finish(rl *relayed) {
+	if rl.counted != nil {
+		rl.toProvider = rl.counted.n.Load()
+	}
 	s.Metrics.relayed(rl.outcome, rl.fromProvider, rl.toProvider)
 	if rl.project != "" && rl.outcome == OutcomeAllowed {
 		s.Egress.Add(rl.project, rl.fromProvider, rl.toProvider, s.now())
@@ -230,9 +235,8 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	out.Header.Set(c.Inject.Header, injectValue(c.Inject))
 	// 8. The dial: public addresses only, no redirect followed.
 	resp, err := s.Upstream.RoundTrip(out)
-	if counted != nil {
-		rl.toProvider = counted.n
-	}
+	// Read again in finish: the body may still be going out.
+	rl.counted = counted
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
@@ -306,14 +310,17 @@ func streamCopy(w http.ResponseWriter, r io.Reader) (int64, error) {
 	}
 }
 
+// countReader counts a request body as the transport reads it, which an
+// HTTP/2 transport does on its own goroutine, possibly after RoundTrip
+// returns: atomic, and read once the answer is done.
 type countReader struct {
 	r io.ReadCloser
-	n int64
+	n atomic.Int64
 }
 
 func (c *countReader) Read(p []byte) (int, error) {
 	k, err := c.r.Read(p)
-	c.n += int64(k)
+	c.n.Add(int64(k))
 	return k, err
 }
 

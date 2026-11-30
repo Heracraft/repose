@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heracraft/repose/internal/connectors"
@@ -240,7 +241,11 @@ func (f *Forwarder) serve(g *guestListener, w http.ResponseWriter, r *http.Reque
 	start := time.Now()
 	outcome, status := "", 0
 	var in, out int64
+	var cnt *counter
 	defer func() {
+		if cnt != nil {
+			in = cnt.n.Load()
+		}
 		f.log.Info("connector request", "event", "connector_forward", "guest_id", g.id, "outcome", outcome, "status", status,
 			"bytes_in", in, "bytes_out", out, "duration_ms", time.Since(start).Milliseconds())
 	}()
@@ -260,7 +265,6 @@ func (f *Forwarder) serve(g *guestListener, w http.ResponseWriter, r *http.Reque
 	target := *f.proxy
 	target.Path, target.RawPath, target.RawQuery = r.URL.Path, r.URL.RawPath, r.URL.RawQuery
 	var body io.Reader
-	var cnt *counter
 	if r.ContentLength != 0 {
 		cnt = &counter{r: http.MaxBytesReader(w, r.Body, MaxBody)}
 		body = cnt
@@ -284,9 +288,6 @@ func (f *Forwarder) serve(g *guestListener, w http.ResponseWriter, r *http.Reque
 	// guest; whatever the guest wrote here was dropped above.
 	req.Header.Set(connectors.HeaderSource, "guest="+g.id)
 	resp, err := f.rt.RoundTrip(req)
-	if cnt != nil {
-		in = cnt.n
-	}
 	if err != nil {
 		outcome, status = "proxy_unreachable", http.StatusBadGateway
 		writeError(w, status, connectors.ErrProxyUnreachable)
@@ -329,14 +330,17 @@ func streamCopy(w http.ResponseWriter, r io.Reader) (int64, error) {
 	}
 }
 
+// counter counts a request body as the transport reads it. The HTTP/2
+// transport reads it on its own goroutine, possibly after RoundTrip
+// returns, so the count is atomic and read when the answer is done.
 type counter struct {
 	r io.ReadCloser
-	n int64
+	n atomic.Int64
 }
 
 func (c *counter) Read(p []byte) (int, error) {
 	k, err := c.r.Read(p)
-	c.n += int64(k)
+	c.n.Add(int64(k))
 	return k, err
 }
 
