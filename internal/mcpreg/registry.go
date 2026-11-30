@@ -29,8 +29,8 @@ import (
 	"strings"
 )
 
-// Agents are the five agents sync renders for, in display order.
-var Agents = []string{"claude", "codex", "gemini", "opencode", "pi"}
+// Agents are the six agents sync renders for, in display order.
+var Agents = []string{"claude", "codex", "gemini", "agy", "opencode", "pi"}
 
 // Where a server comes from, as `repose-mcp status --json` reports it.
 const (

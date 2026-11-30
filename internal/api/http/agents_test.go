@@ -3,6 +3,8 @@ package httpapi_test
 import (
 	"testing"
 
+	httpapi "github.com/heracraft/repose/internal/api/http"
+
 	"github.com/heracraft/repose/internal/api/ops"
 )
 
@@ -47,10 +49,29 @@ func TestStartAgentRoute(t *testing.T) {
 	}{
 		{map[string]any{"agent": "vim"}, 400, "agent"},
 		{map[string]any{"agent": "codex", "remote_control": true}, 400, "remote_control"},
+		// agy is on the Ubuntu base only, and this machine runs NixOS (I-1762).
+		{map[string]any{"agent": "agy"}, 400, "agent_not_on_base"},
 	} {
 		if r := e.do(t, tok, "POST", "/projects/"+id+"/agents", c.body); r.status != c.status || detailOf(t, r)["reason"] != c.reason {
 			t.Fatalf("%v: %d %s, want %d %s", c.body, r.status, r.raw, c.status, c.reason)
 		}
+	}
+	if r := e.do(t, tok, "POST", "/projects/"+id+"/agents", map[string]any{"agent": "agy"}); errMessage(r) != httpapi.MsgNoAgyOnNix {
+		t.Fatalf("agy on NixOS: %d %s", r.status, r.raw)
+	}
+	// On the Ubuntu base agy starts as any other; a hostd from before agy
+	// says so plainly rather than listing the agents it knows.
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update projects set guest_runtime = 'erofs' where id = $1", id); err != nil {
+		t.Fatal(err)
+	}
+	r = e.do(t, tok, "POST", "/projects/"+id+"/agents", map[string]any{"agent": "agy"})
+	if op := e.waitOp(t, r); op.State != "done" || op.Result["agent"] != "agy" {
+		t.Fatalf("agy on the Ubuntu base: %s %+v %v", op.State, op.Error, op.Result)
+	}
+	e.h.Fake.SetStartAgentFailure("invalid_argument", "agent must be one of claude, opencode, codex, gemini, pi")
+	r = e.do(t, tok, "POST", "/projects/"+id+"/agents", map[string]any{"agent": "agy"})
+	if op := e.waitOp(t, r); op.State != "error" || op.Error["message"] != ops.AgentUnknownToHostMessage {
+		t.Fatalf("a hostd from before agy: %s %+v", op.State, op.Error)
 	}
 	// A hostd from before StartAgent says so in words a user can act on.
 	e.h.Fake.SetStartAgentFailure("invalid_argument", "unknown command")

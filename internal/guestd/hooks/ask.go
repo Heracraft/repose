@@ -121,7 +121,7 @@ func (s *Server) EnableAsk(q *questions.Store, msg Sink) {
 func (s *Server) SetSecretRelay(relays func() bool) { s.secretRelay = relays }
 
 // callerAgent is the agent a notify or an ask is attributed to: the one the
-// client named if it is one of the five, else "shell".
+// client named if it is one of the six, else "shell".
 func callerAgent(name string) string {
 	if agents[name] {
 		return name

@@ -85,11 +85,11 @@ func TestStatus(t *testing.T) {
 		}
 	}
 	check("playwright/repose", []string{"claude", "gemini", "opencode", "pi"}, "")
-	check("linear/laptop", []string{"claude", "codex", "gemini", "opencode", "pi"}, "needs LINEAR_TOKEN_T")
-	check("sentry/laptop", []string{"claude", "gemini", "opencode", "pi"}, "codex: an SSE server, which Codex does not take")
-	check("gone/laptop", []string{"claude", "codex", "gemini", "opencode", "pi"}, "no-such-command-repose missing")
+	check("linear/laptop", []string{"claude", "codex", "gemini", "agy", "opencode", "pi"}, "needs LINEAR_TOKEN_T")
+	check("sentry/laptop", []string{"claude", "gemini", "opencode", "pi"}, "codex: an SSE server, which Codex does not take; agy: an SSE or WebSocket server, which Antigravity CLI does not take")
+	check("gone/laptop", []string{"claude", "codex", "gemini", "agy", "opencode", "pi"}, "no-such-command-repose missing")
 	check("xcode/laptop", []string{}, "an Apple app")
-	check("apple-notes/forward", []string{"claude", "codex", "gemini", "opencode", "pi"}, "laptop not connected")
+	check("apple-notes/forward", []string{"claude", "codex", "gemini", "agy", "opencode", "pi"}, "laptop not connected")
 	check("mine/machine", []string{"claude"}, "")
 	check("notes-db/project", []string{"claude"}, "")
 	if got["notes-db/project"].Checkout != co {
@@ -108,7 +108,7 @@ func TestStatus(t *testing.T) {
 	for _, s := range st.Servers {
 		got[s.Name+"/"+s.From] = s
 	}
-	check("apple-notes/forward", []string{"claude", "codex", "gemini", "opencode", "pi"}, "")
+	check("apple-notes/forward", []string{"claude", "codex", "gemini", "agy", "opencode", "pi"}, "")
 	check("xcode/forward", []string{}, "laptop not connected")
 	if _, ok := got["xcode/laptop"]; ok {
 		t.Errorf("xcode kept its carry row beside the forward: %+v", got["xcode/laptop"])
@@ -268,7 +268,9 @@ func TestRemoteNeedsSecret(t *testing.T) {
 	writeFile(t, filepath.Join(p.SecretsDir, "NOTION_T"), "x")
 	Sync(p, Agents, &stderr)
 	st, _ = ReadStatus(p)
-	if len(st.Servers) != 1 || st.Servers[0].State != "" || !reflect.DeepEqual(st.Servers[0].Agents, Agents) {
+	// agy sends a header's ${X} as written, so a remote server with a
+	// secret reaches every agent but agy (I-1762).
+	if len(st.Servers) != 1 || st.Servers[0].State != "agy: a remote server with a secret, which Antigravity CLI would send unfilled" || !reflect.DeepEqual(st.Servers[0].Agents, []string{"claude", "codex", "gemini", "opencode", "pi"}) {
 		t.Errorf("status after the secret %+v", st.Servers)
 	}
 }

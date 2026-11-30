@@ -391,7 +391,7 @@ func TestAgentGuideReachesEveryAgent(t *testing.T) {
 		{"the link made at login", hooks, "ExecStart=/usr/local/bin/repose-agent-setup antigravity\n"},
 		// agy is installed and reports its turns (I-1762).
 		{"agy installed", install, `wrap agy "$lib/agy"`},
-		{"agy's self-update off", install, "export AGY_CLI_DISABLE_AUTO_UPDATE=1\n"},
+		{"agy's self-update off", install, "export AGY_CLI_DISABLE_AUTO_UPDATE=true\n"},
 		{"agy's wrapper setup", setup, "  agy) setup_agy ;;\n"},
 		{"agy's prompt hook", conf, `PreInvocation: [ { type: "command", command: "repose-hook --agent agy" } ]`},
 		{"agy's end-of-turn hook", conf, `Stop: [ { type: "command", command: "repose-hook --agent agy" } ]`},

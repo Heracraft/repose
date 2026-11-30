@@ -111,7 +111,7 @@ func TriggersAddCmd(ctx context.Context, e *Env, projectArg, name string, o Trig
 		return exitf(ExitUsage, "--workdir takes checkout, worktree-N, ~/PATH or /PATH, got %q", *o.Workdir)
 	}
 	if o.Agent != nil && *o.Agent != "" && !slices.Contains(agentNames, *o.Agent) {
-		return exitf(ExitUsage, "--agent takes one of claude, codex, opencode, gemini, pi; got %q", *o.Agent)
+		return exitf(ExitUsage, "--agent takes one of claude, codex, opencode, gemini, agy, pi; got %q", *o.Agent)
 	}
 	// pi reads a prompt that begins with @ as a file to include, so the
 	// one prompt form it refuses is caught here rather than at 03:00

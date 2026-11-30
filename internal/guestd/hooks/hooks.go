@@ -429,7 +429,7 @@ func (s *Server) agentProcOf(r *http.Request, agent string) string {
 
 // agentProc walks from pid up its parents to the nearest process that is
 // agent's program and returns it as "pid:starttime", so a reused pid
-// never matches; "" when there is none or agent is not one of the five.
+// never matches; "" when there is none or agent is not one of the six.
 // It reads stat and comm only: a process name, never arguments or
 // environment.
 func agentProc(root string, pid int, agent string) string {

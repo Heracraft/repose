@@ -1,6 +1,13 @@
 {
   "version": 1,
   "agents": {
+    "agy": {
+      "user": {
+        "linear": {
+          "serverUrl": "https://mcp.linear.app/mcp"
+        }
+      }
+    },
     "claude": {
       "user": {
         "linear": {

@@ -1,6 +1,13 @@
 {
   "version": 1,
   "agents": {
+    "agy": {
+      "user": {
+        "keep": {
+          "serverUrl": "https://keep.example/mcp"
+        }
+      }
+    },
     "claude": {
       "user": {
         "keep": {

@@ -419,6 +419,7 @@
 						<StartAgent
 							projectId={id}
 							defaultAgent={project.agent_default}
+							runtime={project.guest_runtime}
 							heading={false}
 							onstarted={() => void ctx.refresh()}
 						/>
@@ -428,6 +429,7 @@
 				<StartAgent
 					projectId={id}
 					defaultAgent={project.agent_default}
+					runtime={project.guest_runtime}
 					heading={true}
 					onstarted={() => void ctx.refresh()}
 				/>

@@ -511,7 +511,7 @@ project whose `project.json` names herdr runs its server.
   a tmux window and a herdr agent drops its recorded hook; a herdr
   agent whose key changes keeps its hook (I-561).
   At most 64 bytes, cut on a rune boundary. Only agents whose `agent` is
-  one of the five are reported.
+  one of the six are reported.
 - **Agent wrappers** export `HERDR_AGENT=<binary>` beside
   `REPOSE_HOOK_AGENT` (see "Agent wrappers"), so herdr detects the agent
   whatever its argv0. `repose-agent-setup <agent>` runs `herdr
@@ -615,7 +615,7 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
      with no `toolPermission`, `"toolPermission": "always-proceed"` is
      written into it (mode 0600); any other file is left alone. The
      wrapper runs `/opt/repose/agy/agy` with
-     `AGY_CLI_DISABLE_AUTO_UPDATE=1`. A link setup owns by name is
+     `AGY_CLI_DISABLE_AUTO_UPDATE=true` (`1` still updates). A link setup owns by name is
      repointed only when it is dangling or points into `/etc/repose` or
      `/nix/store`; a link of the user's to anywhere else is left alone
      (for every agent).
@@ -683,7 +683,7 @@ never blocks an agent. Mapping:
 | codex | `hook_event_name=UserPromptSubmit` (stdin, from `/etc/codex/config.toml`, I-690) | `prompt` | none |
 | gemini | `hook_event_name=BeforeAgent` (I-690) | `prompt` | none |
 | gemini | `hook_event_name=AfterAgent` | `completed` | `prompt_response`, else `gemini finished` |
-| agy | `hookEventName=PreInvocation` with `invocationNum` 0, from the plugin's `hooks.json` (I-1762; a later call of the same turn is no event) | `prompt` | none; `lastUserInput` is never decoded |
+| agy | `hookEventName=PreInvocation` with `invocationNum` 0, from the plugin's `hooks.json` (I-1762; a later call of the same execution is no event) | `prompt`, or `resume` when the transcript's step `initialNumSteps - 1` is not `USER_INPUT` (the execution a finished background task starts) | none; `lastUserInput` and step contents are never decoded |
 | agy | `hookEventName=Stop` with `fullyIdle` true | `completed` | the last `PLANNER_RESPONSE` text in the tail of `transcriptPath`, else `agy finished`. `fullyIdle` false (a background task still runs) is no event. Every agy payload also sends `conversationId` as `session_id` |
 | pi | the extension's `{agent, kind, summary}`: `input` → `prompt`, `agent_end` → `completed` (summary: the last assistant text, else `pi finished`) | | |
 | opencode | plugin runs `repose-hook --agent opencode` with `{agent, kind, summary}` already mapped. Version 2, the machine's (I-1050): `session.execution.started` → `prompt`, `session.execution.succeeded` → `completed` (summary: the turn's last text), `session.execution.failed` → `error`, `permission.asked` → `needs_input`. Version 1, for a reader who kept one (I-481): `chat.message` → `prompt` (I-690; checked with 1.18.34), `session.idle` → `completed`, `session.error` → `error`, `permission.updated` or `permission.asked` → `needs_input` | | |
@@ -792,7 +792,7 @@ nothing is rendered for it.
 
 | Command | What it does | Exit |
 |---|---|---|
-| `repose-mcp sync [AGENT...]` | the rendering above, for each AGENT (all five when none); warnings on stderr, `repose-mcp: ` first | 0 always |
+| `repose-mcp sync [AGENT...]` | the rendering above, for each AGENT (all six when none; `agy` writes the plugin `~/.gemini/config/plugins/repose-mcp`, `plugin.json` and `mcp_config.json`: a stdio server as `repose-mcp run NAME`, a Streamable HTTP one as `serverUrl` and `headers` only when neither holds a `${NAME}`, I-1762); warnings on stderr, `repose-mcp: ` first | 0 always |
 | `repose-mcp run NAME [CHECKOUT]` | starts the carried stdio server NAME (CHECKOUT's own, when given and it has one; else the user scope's, else the first checkout's in path order): each `${X}` and `${X:-default}` in its command, arguments and env filled from `/run/repose/secrets/X` (`REPOSE_SECRETS_DIR` moves it, for tests), else the environment; a `${X}` without a default that neither holds (or holds empty) stops it before the start; then execs it with the caller's environment plus the server's env | 127 with `repose-mcp: NAME is not in ~/.repose/mcp/laptop.json`, or when the command is missing; 1 for a remote server, or with ``repose-mcp: NAME needs the secret X; set it with `repose secrets set X` on your laptop, then restart the agent.`` (several: ``the secrets X, Y; set each with `repose secrets set NAME` ``); else the server's |
 | `repose-mcp status --json` | what each agent has, read from the files; starts no server | 0 (a registry file that does not parse is a `problems` line) |
 | `repose-mcp NAME` | the forward's shim for NAME, the stdio server every agent's config starts (`internal/mcpshim`): answers `initialize` and `tools/list` from `forward/NAME.json`; after the agent's `notifications/initialized` connects to `/run/repose/mcp/NAME.sock`, replays the agent's initialize, and passes lines both ways, lines the server sent before the link was up first; while a connect is in progress it holds every request but the list methods and `ping` (answered from the cache) and sends them once the link is up; pings with `$/repose/ping` every 5 s, during a connect's replay as well, and after 20 s with no answer, or a connect that fails, answers each `tools/call` with `isError` and `NAME runs on the user's laptop, which isn't connected. Ask them to run repose mcp forward NAME there.`; reconnects at once after a closed socket and every 5 s after missed pings or a failed connect, and sends `notifications/tools/list_changed` when the tools differ | 0 when the agent closes stdin |
@@ -861,7 +861,7 @@ repose-ask --cancel [ID | --all]
 ```
 
 - The agent is `--agent`, else `REPOSE_HOOK_AGENT` (the wrappers export it,
-  so every shell an agent starts inherits it), else the first of the five
+  so every shell an agent starts inherits it), else the first of the six
   agents found by process name (`/proc/<pid>/comm`, never arguments) among
   the caller's ancestors, else `shell`. The window is
   `REPOSE_AGENT_WINDOW`, else guestd's `$TMUX_PANE` lookup, else
@@ -930,7 +930,7 @@ repose-ask --cancel [ID | --all]
   `secret` from `POST /ask` predates it, and the question is withdrawn at
   once with exit 1.
 - guestd keys each question to the asker's agent process, `pid:starttime`
-  of the nearest of the five agents among the asker's ancestors (by
+  of the nearest of the six agents among the asker's ancestors (by
   `/proc/<pid>/stat` comm, or the exe link's name for Gemini CLI's
   `node`), read through SO_PEERCRED; the key never leaves the guest. A
   `prompt` hook closes every open question with the hook's own key, or,
@@ -1205,7 +1205,7 @@ window's agent process (the shallowest process in the window's tree whose
 name or executable is the agent's binary), -800 for the herdr server (the
 process named `herdr` in `repose-herdr-server.service` whose parent is
 dev's `systemd --user`) and for each process in its tree whose name or
-executable is one of the five agents' binaries, the shallowest per
+executable is one of the six agents' binaries, the shallowest per
 branch (I-505; `node` is left out there, and Gemini CLI runs as `node`
 (I-46), so under herdr it gets no -800 until herdr reports a pane's
 root pid, I-535), -800 for the keystroke path (I-576: `dev`'s
