@@ -525,12 +525,27 @@ func TestNotOnThisHost(t *testing.T) {
 	}
 }
 
-// The proxy's events mark a connector broken once; a passing check clears it.
-func TestAuthFailedMarksBrokenOnce(t *testing.T) {
+// The proxy's auth_failed is checked first (critic cr-cn-proxy P2-4): with a
+// token the provider still takes, nothing is marked; with one it refuses,
+// the connector is broken and the owner told once; a passing check clears it.
+func TestAuthFailedIsCheckedBeforeBroken(t *testing.T) {
 	e := newEnv(t)
 	v := e.connectCoolify("coolify")
 	var notes int
 	e.svc.Notify = func(_ ctxT, _ uuid.UUID, _ uuid.UUID, _ string) { notes++ }
+	checks := e.proxy.Calls(cpc.PathCheck)
+	if err := e.svc.Event(e.ctx, cpc.Event{Kind: cpc.EventAuthFailed, ConnectorID: v.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := e.svc.Get(e.ctx, e.user, "coolify"); got.Status != "ok" || notes != 0 || e.proxy.Calls(cpc.PathCheck) != checks+1 {
+		t.Fatalf("a refusal the check does not confirm: %s notes %d", got.Status, notes)
+	}
+	// The token dies at the provider.
+	bad, err := cn.SealParent(e.proxy.PublicKey(), cn.Parent{ConnectorID: v.ID, AccountID: e.user.String(), Kind: cn.KindCoolify, Upstream: "https://dash.example.com", Inject: cn.InjectSpec{Header: "Authorization", Fmt: "Bearer %s", Token: "bad-dead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.exec("update connectors set sealed = $2 where id = $1", uuid.MustParse(v.ID), bad)
 	for i := 0; i < 3; i++ {
 		if err := e.svc.Event(e.ctx, cpc.Event{Kind: cpc.EventAuthFailed, ConnectorID: v.ID}); err != nil {
 			t.Fatal(err)
@@ -544,13 +559,38 @@ func TestAuthFailedMarksBrokenOnce(t *testing.T) {
 	if set[0].State != cn.StateBroken {
 		t.Fatalf("delivery state %s", set[0].State)
 	}
-	if _, err := e.svc.Check(e.ctx, e.user, "coolify"); err != nil {
+	// The proxy down: inconclusive, nothing changes.
+	e.exec("update connectors set status = 'ok', status_reason = null, notified_at = null where id = $1", uuid.MustParse(v.ID))
+	e.proxy.SetDown(true)
+	if err := e.svc.Event(e.ctx, cpc.Event{Kind: cpc.EventAuthFailed, ConnectorID: v.ID}); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = e.svc.Get(e.ctx, e.user, "coolify")
-	if got.Status != "ok" {
-		t.Fatal("check did not clear broken")
+	e.proxy.SetDown(false)
+	if got, _ := e.svc.Get(e.ctx, e.user, "coolify"); got.Status != "ok" {
+		t.Fatalf("an inconclusive check marked it %s", got.Status)
 	}
+}
+
+// The proxy's state names each live host's certificate serials, current
+// and previous, and lists placements on those hosts only (critic
+// cr-cn-proxy P3-5).
+func TestStateNamesHostSerials(t *testing.T) {
+	e := newEnv(t)
+	lost := uuid.New()
+	e.exec("insert into hosts (id, name, state, cert_serial) values ($1, 'host-lost', 'lost', '77')", lost)
+	e.exec("insert into projects (id, user_id, name, slug, class, state, volume_bytes, host_id, guest_id) values ($1, $2, 'gone', 'gone', 'small', 'running', 1, $3, $4)", uuid.New(), e.user, lost, uuid.New())
+	st, err := e.svc.State(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Hosts) != 1 || st.Hosts[0].HostID != e.host.String() || strings.Join(st.Hosts[0].CertSerials, ",") != "1001,1000" {
+		t.Fatalf("hosts %+v", st.Hosts)
+	}
+	if len(st.Placements) != 1 || st.Placements[0].HostID != e.host.String() {
+		t.Fatalf("placements %+v", st.Placements)
+	}
+	b, _ := json.Marshal(st)
+	t.Logf("state: %s", b)
 }
 
 type ctxT = context.Context

@@ -787,10 +787,37 @@ func (s *Service) markBroken(ctx context.Context, id uuid.UUID, reason string) e
 }
 
 // AuthFailed is the proxy's auth_failed event or a guest's
-// connector_auth_failed: the provider refused the credential, so the
-// connector is broken (DECISIONS I-1850).
+// connector_auth_failed: the provider refused the credential (DECISIONS
+// I-1850). A connector with a sealed parent is checked first, through the
+// proxy, and is marked broken only when the check fails too: a 401 on one
+// path (a route the token's permissions do not open) is not a dead token
+// (critic cr-cn-proxy P2-4). An inconclusive check (the proxy or the
+// provider did not answer) marks nothing; the next refusal asks again.
 func (s *Service) AuthFailed(ctx context.Context, connectorID uuid.UUID) error {
-	return s.markBroken(ctx, connectorID, "auth_failed")
+	r, err := s.byID(ctx, s.Pool, connectorID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	def := cn.Lookup(r.Kind)
+	if def == nil || !def.HasParent || len(r.Sealed) == 0 || s.Proxy == nil {
+		return s.markBroken(ctx, connectorID, "auth_failed")
+	}
+	_, cerr := s.check(ctx, r.ID, r.Kind, r.Inputs, r.Sealed)
+	var ce *Error
+	switch {
+	case cerr == nil:
+		s.log().Info("connector refusal not confirmed by its check", "event", "connector_auth_check", "connector_id", connectorID.String(), "kind", string(r.Kind), "outcome", "ok")
+		_, err := s.Pool.Exec(ctx, "update connectors set checked_at = now() where id = $1", connectorID)
+		return err
+	case errors.As(cerr, &ce) && ce.Code == cn.APIErrCheckFailed && ce.Detail["reason"] == cpc.CodeUpstreamAuth:
+		return s.markBroken(ctx, connectorID, "auth_failed")
+	default:
+		s.log().Info("connector refusal check inconclusive", "event", "connector_auth_check", "connector_id", connectorID.String(), "kind", string(r.Kind), "outcome", "inconclusive")
+		return nil
+	}
 }
 
 // BrokenNotice is the owner's one notice that a connector broke, in the
