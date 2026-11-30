@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1215 entries.
+1216 entries.
 
 ## Scope
 
@@ -478,7 +478,7 @@ pointer, not a summary.
 - **I-422** The laptop chooses which logins `run` copies: `repose secrets choose` and `[logins] skip` in config.toml — 2026-10-03; amended by I-1340; L10663
 - **I-416** Work happens in worktrees and reaches main through a release queue — 2026-10-03; amended by I-651; partly amended by I-758; partly amended by I-759; amended by I-760; amended by I-1352; L10728
 - **I-415** The feedback board is Fider's hosted `repose.fider.io`, and you sign in there with your repose account through Logto — 2026-10-01; L10762
-- **I-417** A boot sets the old /tmp aside in one rename and deletes it after the boot — 2026-10-02; L10791
+- **I-417** A boot sets the old /tmp aside in one rename and deletes it after the boot — 2026-10-02; amended by I-1866; L10791
 - **I-410** The command-not-found hint survives a command only one package has — 2026-10-03; L10835
 - **I-411** `repose exec` takes the command with or without `--` — 2026-10-03; partly amended by I-745; amended by I-1352; L10847
 - **I-412** The docs as markdown at /llms.txt, and the laptop's CLI version on the machine — 2026-10-03; L10864
@@ -1247,3 +1247,4 @@ pointer, not a summary.
 - **I-1754** A full host address pool is a plain refusal, `503 unavailable` with `host_address_exhausted`, never a 500; and an account that pays nothing may have one host that has not joined, not ten (sw-addr, board sweep, 2026-11-29) — L40252
 - **I-1798** Guests share a busy host by their class weights, not a moving cap: a guest allowed to burst has no `cpu.max`, and one past its allowance or resting is held at its base with carry-over (owner, 2026-11-30) — L40260
 - **I-1812** The dashboard's origin and its www twin carry credentials; every other origin stays `*`, and the fake api mirrors it (sw-browser, ENG-310, 2026-11-30) — L40273
+- **I-1866** On the erofs guest the initramfs sets the last boot's /tmp aside, one rename on the volume before the overlay is mounted; the in-root rotate unit is gone (lb-tmp, ENG-329, 2026-11-30) — L40281
