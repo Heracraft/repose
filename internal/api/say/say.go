@@ -70,13 +70,13 @@ const (
 // Short reasons stored on a failed row, which the waiting process reads
 // back as the error the sender gets.
 const (
-	reasonNoAnswer  = "the machine did not answer"
-	reasonNoHost    = "the machine's host is not connected"
-	reasonNoWake    = "the machine could not be woken"
-	reasonNotSent   = "the message could not be sent"
-	codeNoAgent     = "not_found"
-	codeSeveral     = "invalid_argument"
-	codeAtDialog    = "at_dialog"
+	reasonNoAnswer = "the machine did not answer"
+	reasonNoHost   = "the machine's host is not connected"
+	reasonNoWake   = "the machine could not be woken"
+	reasonNotSent  = "the message could not be sent"
+	codeNoAgent    = "not_found"
+	codeSeveral    = "invalid_argument"
+	codeAtDialog   = "at_dialog"
 	// codeNotPrompted is a waiting message the machine dropped at the
 	// end of a turn: a dialog, a closed window or tmux refusing; the
 	// refusal column holds the machine's sentence, which says which.
