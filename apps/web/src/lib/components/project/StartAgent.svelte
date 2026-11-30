@@ -11,23 +11,27 @@
 	import { getOp, startAgent } from '$lib/api/client';
 	import { ApiError, errorText } from '$lib/api/errors';
 	import { pollUntilDone } from '$lib/poll';
-	import { AGENTS, agentName } from '$lib/agents';
+	import { agentsFor, agentName } from '$lib/agents';
 
 	let {
 		projectId,
 		defaultAgent,
+		runtime,
 		heading,
 		onstarted
 	}: {
 		projectId: string;
 		defaultAgent: string;
+		/** The machine's guest_runtime: agy is offered on erofs only. */
+		runtime?: string;
 		/** No agent runs, so this is the Agents section itself. */
 		heading: boolean;
 		onstarted: () => void;
 	} = $props();
 
+	const agents = $derived(agentsFor(runtime));
 	// svelte-ignore state_referenced_locally
-	let agent = $state(AGENTS.some((a) => a.id === defaultAgent) ? defaultAgent : 'claude');
+	let agent = $state(agentsFor(runtime).some((a) => a.id === defaultAgent) ? defaultAgent : 'claude');
 	let remoteControl = $state(false);
 	let busy = $state(false);
 	let line = $state('');
@@ -87,7 +91,7 @@
 	<form class="sa-form" {onsubmit}>
 		<label class="hk-sr" for="sa-agent">Agent</label>
 		<select id="sa-agent" class="hk-select" bind:value={agent} disabled={busy}>
-			{#each AGENTS as a (a.id)}
+			{#each agents as a (a.id)}
 				<option value={a.id}>{a.name}</option>
 			{/each}
 		</select>

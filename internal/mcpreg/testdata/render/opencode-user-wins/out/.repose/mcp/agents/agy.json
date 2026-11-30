@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "bar": {
+      "serverUrl": "https://bar.example/mcp"
+    },
+    "baz": {
+      "serverUrl": "https://baz.example/mcp"
+    }
+  },
+  "skipped": [
+    {
+      "name": "foo",
+      "reason": "a remote server with a secret, which Antigravity CLI would send unfilled"
+    }
+  ]
+}

@@ -21,7 +21,7 @@ const mcpUsage = `usage: repose-mcp sync [AGENT...]
        repose-mcp hold [--wait|--remove] NAME...
        repose-mcp NAME
 
-sync renders ~/.repose/mcp into each AGENT's config (all five by default)
+sync renders ~/.repose/mcp into each AGENT's config (all six by default)
 and always exits 0. run starts the carried stdio server NAME with its
 ${NAME} references filled from the machine's secrets, and refuses when
 one is missing; with CHECKOUT, that checkout's server NAME comes first. status prints what each agent has as JSON. hold and NAME

@@ -424,7 +424,7 @@ $ repose say todo-app "and squash the fixup commits"
 claude is working. Your message goes in at the end of the turn.
 ```
 
-The message is one quoted argument; several words unquoted exit 2. An agent at its prompt, or waiting at a permission prompt, gets it at once. An agent in the middle of a turn gets it when the turn ends, because the five agents do not all take input typed mid-turn. One message waits per agent: a second while one waits replaces it, and the line says so.
+The message is one quoted argument; several words unquoted exit 2. An agent at its prompt, or waiting at a permission prompt, gets it at once. An agent in the middle of a turn gets it when the turn ends, because the six agents do not all take input typed mid-turn. One message waits per agent: a second while one waits replaces it, and the line says so.
 
 `--agent WINDOW` picks the agent when the machine runs more than one; without it, a machine with several agents exits 1 and names their windows, as `repose ps` does. A [trigger's run](/docs/triggers) is left out of that pick while an agent of your own is running, so a 03:00 run can't take a message meant for your session; on a machine whose only agent is a run, that run gets the message, and `--agent t-apply` reaches one either way. A machine that is not running, or that runs no agent, exits 1, and so does an agent whose terminal shows a dialog the message's Enter would answer, such as Claude Code's folder trust ([why](/docs/agents#send-it-a-message)). `--json` prints the message with the window it went to and its state, `delivered` or `waiting`.
 

@@ -428,6 +428,31 @@ func agentEntries(p Paths, agent string, checkouts []string, fromOf func(string,
 			delete(final, n)
 		}
 		out = appendFound(out, final)
+	case "agy":
+		// The platform plugin's servers, then the registry's plugin, then
+		// any other plugin's and the user's own mcp_config.json
+		// (DECISIONS I-1760, I-1762).
+		final := map[string]found{}
+		for n := range jsonServers(p.etc("etc/repose/antigravity-plugin/mcp_config.json"), "mcpServers") {
+			final[n] = found{n, FromRepose, ""}
+		}
+		plugins, _ := os.ReadDir(filepath.Join(home, ".gemini", "config", "plugins"))
+		for _, e := range plugins {
+			if e.Name() == "repose" {
+				continue // the platform plugin's link, read above
+			}
+			for n, v := range jsonServers(filepath.Join(home, ".gemini", "config", "plugins", e.Name(), "mcp_config.json"), "mcpServers") {
+				if e.Name() == AgyPlugin {
+					final[n] = found{n, fromOf(n, v, ""), ""}
+				} else {
+					final[n] = found{n, FromMachine, ""}
+				}
+			}
+		}
+		for n := range jsonServers(filepath.Join(home, ".gemini", "config", "mcp_config.json"), "mcpServers") {
+			final[n] = found{n, FromMachine, ""}
+		}
+		out = appendFound(out, final)
 	case "opencode":
 		final := map[string]found{}
 		off := map[string]bool{}

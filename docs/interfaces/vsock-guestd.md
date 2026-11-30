@@ -67,7 +67,7 @@ list, process list and process names are capped and cleaned (I-446).
 Agents (via their wrappers) POST JSON to the Unix socket
 `/run/repose/hooks.sock` (HTTP over unix, group `dev`):
 `{"agent":"claude","kind":"completed","summary":"...","window":"claude"}`.
-guestd relays as `AgentEvent`. `agent` must be one of the five the platform
+guestd relays as `AgentEvent`. `agent` must be one of the six the platform
 ships, `kind` one of `completed|needs_input|error|prompt|resume|session_start|session_end`, and `summary` is truncated
 to 1 KB. Since I-1676 the payload may also carry `session_id` (the agent's
 own conversation id, `[A-Za-z0-9][A-Za-z0-9_-]{0,127}`) and `inbox`
@@ -79,7 +79,7 @@ asked from the caller's agent process (or, where either has none, from its
 window) with reason `terminal`, and marks the window `working`; its
 `summary`, if any, is dropped unread. The api treats a guest's `AgentEvent` as guest-sourced whatever it
 says (DECISIONS I-441): a kind outside `completed|needs_input|error|agent_message`
-is stored as `error`, and an agent outside the five and `shell` as no agent. `window` is optional: without it guestd resolves the calling process's
+is stored as `error`, and an agent outside the six and `shell` as no agent. `window` is optional: without it guestd resolves the calling process's
 `$TMUX_PANE` through `SO_PEERCRED`, and failing that relays the event under the
 agent name and changes no tmux window's agent state (a herdr pane is not the
 tmux window named after its agent). A `window` that starts `herdr:` names a
@@ -159,7 +159,7 @@ question_closed` when it is closed already; `GET /ask?scope=mine|all&agent=&wind
 → `{questions: [{id, state, text, expires_at}]}`, the open ones, the
 caller's own by default (asked from its agent process, else its window);
 `DELETE /ask?scope=mine|all&agent=&window=&reason=withdrawn` → `{closed: N}`. An agent not
-among the five is recorded as `shell`. At most 16 questions may be open at
+among the six is recorded as `shell`. At most 16 questions may be open at
 once (`429 too_many_questions`); guestd expires an open question at its
 timeout (default 30 minutes, at most 24 hours). The hook POST to `/` is
 unchanged.

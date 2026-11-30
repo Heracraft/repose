@@ -163,6 +163,11 @@ func (f *Fake) putTrigger(w http.ResponseWriter, r *http.Request) *apiError {
 	if !triggerNameRe.MatchString(body.Name) {
 		return invalid("name: a trigger name matches [a-z0-9-]{1,32}")
 	}
+	if body.Agent != nil {
+		if e := fakeAgentOnRuntime(*body.Agent, p.GuestRuntime); e != nil {
+			return e
+		}
+	}
 	if body.Prompt != nil && len(*body.Prompt) > maxFakePrompt {
 		return invalid("a prompt is at most %d bytes", maxFakePrompt).
 			withDetail(map[string]any{"reason": "prompt_too_large"})

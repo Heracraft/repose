@@ -145,7 +145,7 @@ tar -xzf "$dl/agy.tgz" -C "$dl" antigravity
 install -m 0755 "$dl/antigravity" "$d/agy"
 cat > "$lib/agy" <<'EOF'
 #!/bin/sh
-export AGY_CLI_DISABLE_AUTO_UPDATE=1
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
 exec /opt/repose/agy/agy "$@"
 EOF
 

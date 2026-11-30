@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "linear": {
+      "args": [
+        "run",
+        "linear"
+      ],
+      "command": "repose-mcp"
+    }
+  },
+  "skipped": [
+    {
+      "name": "both",
+      "reason": "needs the secrets BOTH_KEY, BOTH_ORG"
+    },
+    {
+      "name": "notion",
+      "reason": "needs the secret NOTION_TOKEN"
+    },
+    {
+      "name": "sentry",
+      "reason": "a remote server with a secret, which Antigravity CLI would send unfilled"
+    }
+  ]
+}

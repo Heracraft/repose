@@ -541,6 +541,12 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 	if e != nil {
 		return e
 	}
+	if body.StartAgent {
+		agent := body.AgentDefault
+		if e := fakeAgentOnRuntime(agent, runtime); e != nil {
+			return e
+		}
+	}
 	if body.Multiplexer != nil {
 		if e := checkMultiplexer(*body.Multiplexer); e != nil {
 			return e
@@ -698,6 +704,15 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 // fakeAgents are the agents a machine ships (the api's startableAgents).
 var fakeAgents = []string{"claude", "opencode", "codex", "gemini", "agy", "pi"}
 
+// fakeAgentOnRuntime is the api's agentOnRuntime: agy on a machine that
+// is not on the Ubuntu base (I-1762), in the api's sentence.
+func fakeAgentOnRuntime(agent, runtime string) *apiError {
+	if agent == "agy" && runtime != "erofs" {
+		return invalid("Antigravity CLI is only on the Ubuntu base, and this machine runs the older NixOS base.").withDetail(map[string]any{"reason": "agent_not_on_base"})
+	}
+	return nil
+}
+
 // checkAgentChoice is the api's agentChoice refusals (I-1702).
 func checkAgentChoice(agent string, remoteControl bool) *apiError {
 	if !slices.Contains(fakeAgents, agent) {
@@ -752,6 +767,9 @@ func (f *Fake) startAgent(w http.ResponseWriter, r *http.Request) *apiError {
 		agent = "claude"
 	}
 	if e := checkAgentChoice(agent, body.RemoteControl); e != nil {
+		return e
+	}
+	if e := fakeAgentOnRuntime(agent, p.GuestRuntime); e != nil {
 		return e
 	}
 	if p.Multiplexer == multiplexer.Herdr {

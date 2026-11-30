@@ -68,6 +68,9 @@ type muxer interface {
 const (
 	typeExitNoWindow     = 3
 	typeExitNotSubmitted = 5
+	// typeExitNoAgent is agentWindowCommand's when the machine has no
+	// such agent (an earlier base without agy, I-1762).
+	typeExitNoAgent = 6
 )
 
 // agentStart is one `repose run -p PROMPT` agent.

@@ -52,7 +52,7 @@ Claude Code also starts with its fullscreen renderer, which fills the tmux windo
 
 Codex CLI also starts without asking: `approval_policy = "never"` and `sandbox_mode = "danger-full-access"`, from the machine's system config. To start it otherwise, set those keys in `~/.codex/config.toml` on the machine. That file wins over the system config one key at a time, so setting only `approval_policy` leaves the sandbox as the machine set it. The file belongs to that one machine; your other machines keep what they had, and a machine restored from its snapshot gets a copy.
 
-Antigravity CLI also starts without asking: the machine sets `"toolPermission": "always-proceed"` in `~/.gemini/antigravity-cli/settings.json` when that file has no `toolPermission`. Set your own value there to change it; yours is kept.
+Antigravity CLI also starts without asking: the machine sets `"toolPermission": "always-proceed"` in `~/.gemini/antigravity-cli/settings.json` when that file has no `toolPermission`. Your own `ask` and `deny` rules there still apply, and a business or enterprise account keeps its own permission system. Set your own `toolPermission` to change it; yours is kept. A machine on the older NixOS base has no Antigravity CLI.
 
 opencode, Gemini CLI and pi keep their own permission prompts unless you configure them. An agent waiting on a permission prompt sends a "needs input" notification (Claude Code and opencode) or waits until you attach.
 
@@ -135,7 +135,7 @@ Any agent can message you or ask you a question from the machine with `repose-no
 
 On the dashboard, **Messages** on a project's Overview is the same conversation, on a laptop or a phone. It lists what you sent, with what became of each message, and what the agents said back: the end of each turn with the first 200 characters of the agent's last message, its [`repose-notify`](#let-it-ask-you) messages, its questions and its permission prompts. It shows the latest 3; **Earlier messages** adds ten more at a time. The terminal has the full text. Write the next message in the box under it and press Enter; Shift+Enter starts a new line. The box goes to the machine's agent; with more than one, pick it in **To**, which starts on the agent that spoke last.
 
-An agent at its prompt, or waiting for your permission, gets the message at once. An agent in the middle of a turn gets it when the turn ends: the five agents don't all take input typed mid-turn, and a message half-swallowed is worse than one that lands five seconds later. One message waits per agent, so a second while one waits replaces it.
+An agent at its prompt, or waiting for your permission, gets the message at once. An agent in the middle of a turn gets it when the turn ends: the six agents don't all take input typed mid-turn, and a message half-swallowed is worse than one that lands five seconds later. One message waits per agent, so a second while one waits replaces it.
 
 An agent with [no terminal](#agent-states) can't take a message: `repose say` refuses with `claude runs outside a terminal repose can type into`, and the dashboard's box says the same. Write to it where it runs.
 
@@ -164,13 +164,13 @@ An API key works the same way: `repose secrets set ANTHROPIC_API_KEY`.
 
 **Gemini CLI.** Store `GEMINI_API_KEY` as a secret, or run `gemini` on the machine and log in there.
 
-**Antigravity CLI.** Run `agy` on the machine and sign in there.
+**Antigravity CLI.** Run `agy` on the machine and sign in there. Its first start also asks you to pick a colour scheme and to accept Google's terms, once, in its window.
 
 **pi.** Store your model provider's key, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`.
 
 ## Your agent setup comes along
 
-`run` and `attach` copy from your laptop's `~/.claude/`: `CLAUDE.md`, `settings.json`, `skills/`, `agents/`, `commands/`, `output-styles/`, `keybindings.json`, and scripts your hooks or status line run. Plugins you enabled are installed on the machine in the background. Codex, opencode, Gemini CLI and pi get your MCP servers, and Codex and opencode your login; nothing from their own config directories.
+`run` and `attach` copy from your laptop's `~/.claude/`: `CLAUDE.md`, `settings.json`, `skills/`, `agents/`, `commands/`, `output-styles/`, `keybindings.json`, and scripts your hooks or status line run. Plugins you enabled are installed on the machine in the background. Codex, opencode, Gemini CLI, Antigravity CLI and pi get your MCP servers, and Codex and opencode your login; nothing from their own config directories.
 
 Your `settings.json` is merged into the machine's: your keys win, and permission lists are combined, so answers you gave on the machine are kept. Keys that hold a credential or run one (`env`, `apiKeyHelper` and the cloud auth helpers) are removed first. Hooks are combined per event, so a hook set up on the machine, such as herdr's `SessionStart` hook, stays next to yours, and a hook you delete on your laptop stays on the machine; one that calls a command the machine doesn't have, such as macOS's `afplay`, is left out with a note.
 
@@ -203,7 +203,7 @@ Work on the conversation in both places and the machine's copy is the one that c
 
 Every agent on the machine has the [browser tools](/docs/machine#browser) `playwright` and `chrome-devtools`. In place of Claude in Chrome, `repose browser bridge` lends those tools [your laptop's Chrome](/docs/your-chrome), logins included.
 
-`run` and `attach` copy the MCP servers in your laptop's Claude Code config, `~/.claude.json`: the ones at user scope and the ones you added for this checkout. They reach every agent on the machine but Antigravity CLI, which has only the browser tools. A server you added to another agent on your laptop stays there. `repose secrets choose --off mcp` stops the copy.
+`run` and `attach` copy the MCP servers in your laptop's Claude Code config, `~/.claude.json`: the ones at user scope and the ones you added for this checkout. They reach every agent on the machine, except that Antigravity CLI gets no remote server with a token in its address or headers: it sends `${NAME}` as written. A server you added to another agent on your laptop stays there. `repose secrets choose --off mcp` stops the copy.
 
 Tokens stay on your laptop. Each becomes `${NAME}`, and `run` names the secrets the machine lacks. `repose secrets import --mcp` sets them from your laptop's values, or `repose secrets set NAME` sets one. A secret set with `--global` reaches [every project](/docs/secrets#secrets-for-every-project), so `repose secrets import --global --mcp` sets the tokens of your user-scope servers once for all of them. [`repose mcp list`](/docs/cli#repose-mcp-list-project) shows `needs NAME` for a server still waiting on one. A server that starts with a command reads its secrets each time an agent starts it; one that reaches a URL is left out of every agent until its secrets are set. An agent that's already running sees a new server, or a secret you just set, after you restart it. An opencode that `repose run -p` or a trigger started runs its own server and is restarted the same way; any other opencode uses the machine's background service, which holds the servers and is restarted for you.
 

@@ -14,7 +14,13 @@ platform plugin (`/etc/repose/antigravity-plugin`, linked to
   maps to `completed`; the summary is the last `PLANNER_RESPONSE` step with
   text in `transcriptPath` (`transcript_full.jsonl` is that file from the
   same run), else "agy finished". `fullyIdle` false (a background task
-  still runs) is no event; that case was not captured.
+  still runs) is no event (`stop-background-running.json`).
+- When a background command agy started ends, agy starts another
+  execution by itself, its `PreInvocation` again at `invocationNum` 0
+  (`pre-invocation-after-background.json`). At that hook the transcript's
+  newest step is agy's own (`transcript_background.jsonl`), where a
+  user's next turn has its `USER_INPUT` (`pre-invocation-second-turn.json`
+  with `transcript_second_turn.jsonl`), so the first maps to `resume`.
 
 `session-start.json`, `post-invocation.json` and `post-tool-use.json` are
 the other events of the same runs; repose reports none of them.
