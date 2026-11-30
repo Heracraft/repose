@@ -488,3 +488,69 @@ func TestConnectorShimLocalFailuresReadPlainly(t *testing.T) {
 		{"dashboard Fleet not found", "", "dashboard Fleet not found"},
 	})
 }
+
+// TestConnectorShimEntryArrivesLater (rv-agent P2-1, P3-1, P3-4, P3-5): a
+// shim started before its connector is in the file lists its tools once
+// the entry arrives and sends list_changed, again when a push carries a
+// new cache; a call to a connector the project no longer has says so; a
+// grant written a moment ago is used without waiting for the poll.
+func TestConnectorShimEntryArrivesLater(t *testing.T) {
+	old := connPoll.get()
+	connPoll.set(200 * time.Millisecond)
+	t.Cleanup(func() { connPoll.set(old) })
+	p := testPaths(t)
+	dir := t.TempDir()
+	connFile(t, dir, map[string]connectors.GuestEntry{})
+	var hits atomic.Int64
+	guestd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		if len(m.ID) == 0 {
+			w.WriteHeader(202)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","content":[{"type":"text","text":"done"}]}}`, m.ID)
+	}))
+	t.Cleanup(guestd.Close)
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), guestd.URL, "coolify")
+	a.send(initLine)
+	a.next()
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, "This project can no longer use the coolify connector.") {
+		t.Fatalf("absent: %s", l)
+	}
+	cache := func(names ...string) *connectors.MCPCache {
+		c := &connectors.MCPCache{ProtocolVersion: "2025-06-18"}
+		for _, n := range names {
+			c.Tools = append(c.Tools, tool(n))
+		}
+		return c
+	}
+	e := connectors.GuestEntry{ID: "c1", Kind: "coolify", Transport: "relay", Grant: "none", State: "ok", Cache: cache("deploy")}
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": e})
+	if l := a.next(); !strings.Contains(l, "notifications/tools/list_changed") {
+		t.Fatalf("entry arrived: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
+	if l := a.next(); !strings.Contains(l, `"deploy"`) {
+		t.Fatalf("tools/list: %s", l)
+	}
+	e.Cache = cache("deploy", "restart")
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": e})
+	if l := a.next(); !strings.Contains(l, "notifications/tools/list_changed") {
+		t.Fatalf("new cache: %s", l)
+	}
+	// A grant written now and a call at once: no wait for the poll.
+	e.Grant, e.GrantExpires = "live", time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	connFile(t, dir, map[string]connectors.GuestEntry{"coolify": e})
+	a.send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
+	if l := a.next(); !strings.Contains(l, `"done"`) {
+		t.Fatalf("a call right after the grant: %s", l)
+	}
+}

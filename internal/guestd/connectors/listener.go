@@ -175,12 +175,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	outcome, status := h.route(w, r, e, ended, rest)
-	switch {
-	case outcome == "upstream_401":
-		h.record(e.Name, connectors.ErrConnectorBroken, status)
-	case failureCodes[outcome]:
-		h.record(e.Name, outcome, status)
-	default:
+	if status > 0 && status < 400 {
 		h.record(e.Name, "", status)
 	}
 	h.log.Info("connector request", "event", "connector_request", "connector_id", e.ID, "kind", e.Kind,
@@ -190,6 +185,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // route answers the grant checks locally and sends the rest on.
 func (h *Handler) route(w http.ResponseWriter, r *http.Request, e Entry, ended bool, rest string) (string, int) {
 	refuse := func(code string) (string, int) {
+		h.recordFor(e.Name, code)
 		answer(w, code, e.Name, "")
 		return code, connectors.HTTPStatus(code)
 	}
@@ -265,7 +261,7 @@ func copyRequestHeaders(dst, src http.Header) {
 // MCP replies are server-sent events. It returns the failure it passed:
 // the proxy's code from an {"error"} body, forbidden for another 403,
 // upstream_error for a 5xx, "" for anything else.
-func passResponse(w http.ResponseWriter, resp *http.Response) string {
+func passResponse(w http.ResponseWriter, resp *http.Response, before func(code string)) string {
 	code := ""
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -284,6 +280,9 @@ func passResponse(w http.ResponseWriter, resp *http.Response) string {
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(b))
 	}
+	// Recorded before the answer leaves: the local server that reads it
+	// returns to the shim at once, and the shim reads the record then.
+	before(code)
 	for k, vs := range resp.Header {
 		ck := http.CanonicalHeaderKey(k)
 		if ck == "Www-Authenticate" || ck == "Connection" || ck == "Keep-Alive" || ck == "Transfer-Encoding" || ck == "Content-Length" {
@@ -350,6 +349,14 @@ func (h *Handler) record(name, code string, status int) {
 	}
 }
 
+// recordFor keeps code as the connector's last failure, when it is one;
+// called before the answer is written.
+func (h *Handler) recordFor(name, code string) {
+	if failureCodes[code] {
+		h.record(name, code, 0)
+	}
+}
+
 // failureCodes are the outcomes record keeps.
 var failureCodes = map[string]bool{
 	connectors.ErrNoGrant: true, connectors.ErrGrantPending: true, connectors.ErrConnectorBroken: true,
@@ -364,6 +371,7 @@ var failureCodes = map[string]bool{
 func (h *Handler) relay(w http.ResponseWriter, r *http.Request, e Entry, rest string) (string, int) {
 	sealed, err := os.ReadFile(filepath.Join(h.Dir(), e.Name, connectors.SealedFile))
 	if err != nil || len(sealed) == 0 {
+		h.recordFor(e.Name, connectors.ErrNoGrant)
 		answer(w, connectors.ErrNoGrant, e.Name, "")
 		return connectors.ErrNoGrant, 403
 	}
@@ -373,6 +381,7 @@ func (h *Handler) relay(w http.ResponseWriter, r *http.Request, e Entry, rest st
 	}
 	out, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
 	if err != nil {
+		h.recordFor(e.Name, connectors.ErrProxyUnreachable)
 		answer(w, connectors.ErrProxyUnreachable, e.Name, "")
 		return connectors.ErrProxyUnreachable, 502
 	}
@@ -390,16 +399,18 @@ func (h *Handler) relay(w http.ResponseWriter, r *http.Request, e Entry, rest st
 	defer tr.CloseIdleConnections()
 	resp, err := tr.RoundTrip(out)
 	if err != nil {
+		h.recordFor(e.Name, connectors.ErrProxyUnreachable)
 		answer(w, connectors.ErrProxyUnreachable, e.Name, "")
 		return connectors.ErrProxyUnreachable, 502
 	}
 	defer resp.Body.Close() //nolint:errcheck // read to the end below
 	if resp.StatusCode == http.StatusUnauthorized {
 		// The proxy rewrites a provider 401 itself; this is the backstop.
+		h.recordFor(e.Name, connectors.ErrConnectorBroken)
 		answer(w, connectors.ErrConnectorBroken, e.Name, "")
 		return connectors.ErrConnectorBroken, 502
 	}
-	if code := passResponse(w, resp); code != "" {
+	if code := passResponse(w, resp, func(code string) { h.recordFor(e.Name, code) }); code != "" {
 		return code, resp.StatusCode
 	}
 	return "relayed", resp.StatusCode
@@ -447,6 +458,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest s
 	token, err := os.ReadFile(filepath.Join(h.Dir(), e.Name, connectors.TokenFile))
 	tok := strings.TrimSpace(string(token))
 	if err != nil || tok == "" {
+		h.recordFor(e.Name, connectors.ErrGrantPending)
 		answer(w, connectors.ErrGrantPending, e.Name, "")
 		return connectors.ErrGrantPending, 403
 	}
@@ -456,6 +468,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest s
 	}
 	out, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
 	if err != nil {
+		h.recordFor(e.Name, connectors.ErrUpstreamUnreachable)
 		answer(w, connectors.ErrUpstreamUnreachable, e.Name, hostOf(e.DirectOrigin))
 		return connectors.ErrUpstreamUnreachable, 502
 	}
@@ -464,6 +477,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest s
 	out.Header.Set(e.DirectHeader, fmt.Sprintf(e.DirectFormat, tok))
 	resp, err := directClient.Do(out)
 	if err != nil {
+		h.recordFor(e.Name, connectors.ErrUpstreamUnreachable)
 		answer(w, connectors.ErrUpstreamUnreachable, e.Name, hostOf(e.DirectOrigin))
 		return connectors.ErrUpstreamUnreachable, 502
 	}
@@ -476,10 +490,11 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest s
 		if rest == "/mcp" || strings.HasPrefix(rest, "/mcp/") {
 			h.reportAuthFailed(e.ID, tok)
 		}
+		h.recordFor(e.Name, connectors.ErrConnectorBroken)
 		answer(w, connectors.ErrConnectorBroken, e.Name, "")
 		return "upstream_401", 502
 	}
-	if code := passResponse(w, resp); code != "" {
+	if code := passResponse(w, resp, func(code string) { h.recordFor(e.Name, code) }); code != "" {
 		return code, resp.StatusCode
 	}
 	return "direct", resp.StatusCode
