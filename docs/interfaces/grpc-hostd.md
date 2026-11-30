@@ -366,6 +366,7 @@ command_id returns the stored result) and one of:
 | `Snapshot` | guest_id, reason (`scheduled|stop|manual`) | snapshot_id, blob_path, bytes, sha256 (I-462: hex SHA-256 of the bytes uploaded; hostd checks the store holds `bytes` before answering) |
 | `Restore` | project_id, guest_id (new), blob_path or clone (I-701; see below), class, volume_bytes, system_closure (I-26; empty means the api rebuilds before StartGuest) or base_image (I-1458, an erofs guest; both is `invalid_argument`), sha256 (I-462; see below), plus every CreateGuest field (secrets, env, ssh_ca_pub, principals, hooks_config, host_key, host_cert, user_id, project_slug, remote_url, project_json) | as CreateGuest; the guest ends `stopped`. A failure removes the new volume (I-461) |
 | `UpdateSecrets` | guest_id, secrets | none. `secrets` is the guest's whole named set; an empty list removes every named secret. The sshd material from the last create, start or restore stays (I-732) |
+| `UpdateConnectors` | guest_id, connectors (the guest's whole set of `ConnectorDelivery`, "Connectors" below) | none (DECISIONS I-1860). Relayed to guestd's `WriteConnectors`. An empty list removes every connector. **A state the api owns**: hostd keeps none of it in bbolt or on disk, as it keeps secrets (I-26), and the api re-sends it on every start, restore, Hello reconcile and change, and with every 30-minute federation token. A hostd before I-1860 answers `invalid_argument`; the api sends it only to a host whose Hello names `connector_forward` or whose guests' connectors carry no relay ("Connectors")
 | `SetPrincipals` | guest_id, principals | |
 | `Exec` | guest_id, argv, timeout_s, audit_id (required, I-26; operator use only, audited: hostd logs `{audit_id, guest_id, argv}` at notice) | exit_code, stdout, stderr (each capped 64 KB) |
 | `Drain` | (host) | |
@@ -719,6 +720,39 @@ honest: the api's unused notice (which reads `not guestd_ok` as use),
 `repose start` and the dashboard's Start (which would otherwise reboot a
 frozen machine and lose every process), the `repose_host_guestd_lost`
 gauge, and the CLI's "the environment's agent is not answering".
+
+### Connectors (DECISIONS I-1834, I-1844, I-1860)
+
+`CreateGuest` (field 20), `StartGuest` (field 14) and `Restore` (field 22)
+carry `connectors`, the guest's whole set, as `UpdateConnectors` does.
+Absent from an older api: no connectors. Each entry:
+
+```
+ConnectorDelivery {
+  name, connector_id, kind (coolify|grafana|aws|github|cloudflare|azure|gcp),
+  transport (relay|direct|local), grant (none|pending|live), grant_expires_unix,
+  sealed (bytes: the child sealed to the connector proxy, relay only, <= 8 KiB),
+  files [{name, value}]   -- a minted child or a federation token, `token`, <= 16 KiB
+  env [{name, value}]     -- stable values only; only the kind's env default carries env
+  mcp_cache (bytes: JSON {protocolVersion, initialize, tools, fetched}),
+  state (ok|broken|not_on_this_host), upstream_mcp, direct_origin,
+  direct_header, direct_format, scope }
+```
+
+- `sealed` is opaque to hostd and guestd; only the proxy opens it
+  (`docs/interfaces/connector-proxy.md`).
+- A start never waits on the proxy: the api pushes the sealed children
+  it stored, and a grant whose derive or mint has not succeeded yet
+  rides as `grant: pending` until it does (I-1844).
+- To a host whose Hello does not name `connector_forward` (an owned Mac
+  today), the api sends a relayed connector with `state:
+  not_on_this_host` and no `sealed`. Federated and direct connectors
+  are unchanged there.
+- `AgentQuestion` gains `grant_connector` (14), `grant_scope` (15) and
+  `grant_duration_s` (16), a `repose-ask --grant` (I-1852).
+- Event `connector_auth_failed {guest_id, connector_id, at}` (field 18):
+  a direct connector's provider answered 401 to the token guestd added;
+  the api marks the connector `broken` and tells the owner once (I-1850).
 
 ## Idempotency and ordering
 

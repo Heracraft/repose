@@ -159,6 +159,9 @@ message Hello {
   // (DECISIONS I-1458). The api places an erofs project only on a host
   // that names "erofs", and a Nix project only on a host that names
   // "nix" or names neither, which is every hostd older than I-1458.
+  // "connector_forward": hostd listens on each guest's vsock port 5300 and
+  // can reach the connector proxy (DECISIONS I-1844); a host without it
+  // gets relayed connectors with state not_on_this_host.
   // Absent from an older hostd, which answers a command it does not
   // know `invalid_argument`.
   repeated string features = 9;
@@ -195,6 +198,45 @@ message Heartbeat {
 }
 
 message Secret { string name = 1; bytes value = 2; }
+
+// ConnectorFile is one file guestd writes under
+// /run/repose/connectors/<name>/ (DECISIONS I-1860): a minted child or a
+// federation token (`token`), 0400 dev on tmpfs. name is
+// [a-z0-9_.-]{1,64}; value at most 16 KiB.
+message ConnectorFile { string name = 1; bytes value = 2; }
+// ConnectorEnv is one stable environment value a connector sets (a file's
+// path, a role ARN, an account id), never a rotating credential
+// (DECISIONS I-1860). name is [A-Z][A-Z0-9_]{0,63}.
+message ConnectorEnv { string name = 1; string value = 2; }
+// ConnectorDelivery is one connector as one guest gets it (DECISIONS
+// I-1834, I-1846, I-1860; docs/interfaces/grpc-hostd.md "Connectors").
+// It carries no plaintext of a relayed credential: `sealed` is a child
+// sealed to the connector proxy, which neither hostd nor guestd can open.
+// A minted child or a federation token rides in `files`, which hostd
+// keeps in memory only, as it keeps secrets (I-26).
+message ConnectorDelivery {
+  string name = 1;                // the connector's name, also its MCP server name
+  string connector_id = 2;        // uuid
+  string kind = 3;                // coolify|grafana|aws|github|cloudflare|azure|gcp
+  string transport = 4;           // relay|direct|local
+  string grant = 5;               // none|pending|live
+  int64 grant_expires_unix = 6;   // 0 without a live grant
+  bytes sealed = 7;               // the sealed child, relay only, at most 8 KiB
+  repeated ConnectorFile files = 8;
+  repeated ConnectorEnv env = 9;  // only the kind's env default carries env
+  bytes mcp_cache = 10;           // JSON {initialize, tools, fetched}; empty for a local server
+  string state = 11;              // ok|broken|not_on_this_host
+  // The provider's MCP URL, for adoption by URL (I-1848) and for a direct
+  // connector's dial; empty for a local server. Not a secret.
+  string upstream_mcp = 12;
+  // A direct connector's origin (https://host[:port]) guestd dials, and
+  // the header and format it adds the `token` file's value with
+  // (`Authorization`, `Bearer %s`). Empty for relay and local.
+  string direct_origin = 13;
+  string direct_header = 14;
+  string direct_format = 15;
+  string scope = 16;              // the live grant's scope; empty without one
+}
 
 message Limits {
   uint32 eval_s = 1;
@@ -267,6 +309,9 @@ message CreateGuest {
   // The menu the first boot applies (erofs guests only; ignored beside
   // system_closure).
   MenuSpec menu = 19;
+  // The guest's whole connector set (DECISIONS I-1860), as UpdateConnectors
+  // carries it. Absent from an older api: no connectors.
+  repeated ConnectorDelivery connectors = 20;
 }
 // StartGuest carries the same delivery fields as CreateGuest (DECISIONS
 // I-26) so a host that restarted, and holds nothing on disk, can deliver
@@ -297,6 +342,10 @@ message StartGuest {
   // The project's menu, replayed after the boot when the base changed or
   // the spec differs from the one the guest last applied (erofs only).
   MenuSpec menu = 13;
+  // The guest's whole connector set (DECISIONS I-1860): the stored sealed
+  // children are re-pushed as they are, so a start never waits on the
+  // connector proxy (I-1844).
+  repeated ConnectorDelivery connectors = 14;
 }
 message StopGuest { string guest_id = 1; bool snapshot_first = 2; uint32 timeout_s = 3; }
 message DestroyGuest { string guest_id = 1; bool keep_volume = 2; }
@@ -377,6 +426,10 @@ message Restore {
   // I-1458), recorded and fetched ahead; system_closure empty. Both set
   // is invalid_argument.
   BaseImage base_image = 21;
+  // The guest's whole connector set (DECISIONS I-1860). A restore ends the
+  // old guest's grants, so this carries only standing grants and entries
+  // with grant none.
+  repeated ConnectorDelivery connectors = 22;
 }
 // RestoreClone names the volume a Restore copies on the host itself.
 // point_id (32 hex digits) names the moment: the first Restore of a fork
@@ -390,6 +443,11 @@ message RestoreClone {
   repeated string sibling_guest_ids = 3;
 }
 message UpdateSecrets { string guest_id = 1; repeated Secret secrets = 2; }
+// UpdateConnectors carries the guest's whole connector set, as
+// UpdateSecrets carries the whole named set (DECISIONS I-1860). An empty
+// list removes every connector. hostd relays it to guestd's
+// WriteConnectors and keeps none of it on disk.
+message UpdateConnectors { string guest_id = 1; repeated ConnectorDelivery connectors = 2; }
 message SetPrincipals { string guest_id = 1; repeated string principals = 2; }
 message Exec { string guest_id = 1; repeated string argv = 2; uint32 timeout_s = 3; string audit_id = 4; }  // audit_id required (I-26)
 message Drain {}
@@ -516,6 +574,7 @@ message Command {
     DeleteSnapshot delete_snapshot = 31; // DECISIONS I-1636
     RestartHost restart_host = 32; // DECISIONS I-1690
     StartAgent start_agent = 33;   // DECISIONS I-1702
+    UpdateConnectors update_connectors = 34; // DECISIONS I-1860
   }
 }
 
@@ -818,6 +877,13 @@ message AgentQuestion {
   // The asking agent, as AgentProc.agent_id (DECISIONS I-1768); empty for
   // an ask from no agent process and from older guests.
   string agent_id = 13;
+  // A `repose-ask --grant CONNECTOR [--scope S] [--for D]` (DECISIONS
+  // I-1852): the connector's name, the scope (empty is the kind's default)
+  // and the duration asked for in seconds (0 is the default). Empty for
+  // every other question.
+  string grant_connector = 14;
+  string grant_scope = 15;
+  uint32 grant_duration_s = 16;
 }
 // GuestResting is a guest paused or woken (DECISIONS I-818), so the api
 // shows the marker within seconds rather than at the next minute's
@@ -826,6 +892,10 @@ message AgentQuestion {
 message GuestResting { string guest_id = 1; bool resting = 2; int64 at = 3; string reason = 4; }
 message SnapshotDone { string guest_id = 1; string snapshot_id = 2; string blob_path = 3; uint64 bytes = 4; string sha256 = 5; string base_version = 6; }  // base_version as StopResult's (I-1458)
 message HostWarning { string kind = 1; string detail = 2; }
+// ConnectorAuthFailed is a direct connector's provider answering 401 to
+// the token guestd added (DECISIONS I-1850): the api marks the connector
+// broken and tells the owner once. Ids only.
+message ConnectorAuthFailed { string guest_id = 1; string connector_id = 2; int64 at = 3; }
 // An operator's SSH login to the host, from the PAM hook that runs
 // `hostd audit-login`: what the api turns into the audit_log row 14 §5
 // requires (DECISIONS I-140). Carries the certificate's key id and serial
@@ -876,5 +946,6 @@ message Event {
     AgentQuestion agent_question = 15;
     GuestResting guest_resting = 16;
     TriggerRunEvent trigger_run = 17;  // DECISIONS I-1256
+    ConnectorAuthFailed connector_auth_failed = 18; // DECISIONS I-1850
   }
 }

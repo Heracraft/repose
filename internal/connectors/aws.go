@@ -1,0 +1,42 @@
+package connectors
+
+// AWS: federated (proposal §11.3). The account's IAM trusts repose's
+// issuer, https://id.repose.run, with one role per scope pinned to that
+// scope's `sub` (DECISIONS I-1854). Nothing secret is stored. The guest
+// gets a federation token file and stable env; the shim starts AWS's
+// SigV4 proxy for the managed AWS MCP Server, signing with the federated
+// credentials. No connector proxy.
+func init() {
+	register(&Definition{
+		Kind:      KindAWS,
+		Title:     "AWS",
+		Method:    MethodFederate,
+		Transport: TransportLocal,
+		Inputs: []Input{
+			{Name: "viewer_role_arn", Label: "Viewer role ARN", Kind: "arn", Scope: "viewer"},
+			{Name: "editor_role_arn", Label: "Editor role ARN", Kind: "arn", Scope: "editor"},
+			{Name: "audience", Label: "Audience", Kind: "text", Default: "sts.amazonaws.com"},
+			{Name: "region", Label: "Region", Kind: "text", Default: "us-east-1"},
+		},
+		Scopes: []Scope{
+			{Name: "viewer", Description: "The viewer role's permissions"},
+			{Name: "editor", Description: "The editor role's permissions"},
+		},
+		Env: []EnvVar{
+			{Name: "AWS_ROLE_ARN", Value: "{role_arn}"},
+			{Name: "AWS_WEB_IDENTITY_TOKEN_FILE", Value: "{file}"},
+			{Name: "AWS_ROLE_SESSION_NAME", Value: "{session}"},
+			{Name: "AWS_REGION", Value: "{input:region}"},
+		},
+		Local: &Local{
+			// Package name and version are slice C's first measurement
+			// (F18).
+			Command: "uvx",
+			Args:    []string{"mcp-proxy-for-aws@1.1.0", "https://aws-mcp.{region}.api.aws/mcp"},
+		},
+		Steps: []string{
+			"Open the CloudFormation link for your AWS account. It makes an identity provider for https://id.repose.run and one role per scope, each trusting only its own scope.",
+			"Paste the role ARNs the stack prints here.",
+		},
+	})
+}

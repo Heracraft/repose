@@ -40278,3 +40278,58 @@ The owner's Browser tab showed "Cannot reach the API. Retrying…" and never dre
 - The www twin is the same site as `api.repose.run`, so the view's `SameSite=Strict` cookie reaches the stream from it. An origin on another site, such as the old domain I-1156 moved from, is not added: the cookie never reaches the stream from there. Its answer is the redirect I-1156 assigns to Coolify, which is not live (both names answer the dashboard with 200 on 2026-11-30) and is carried on its own card.
 - The fake api takes `-dashboard-url` and then echoes only `DashboardOrigins` of it, as the api does; without the flag it echoes any origin, as before. The Playwright fixture passes the dashboard's URL, so a page served from an origin the api would answer `*` fails in the suite too. The old fake said yes where the api said no, which is why the suite never saw this.
 - *Evidence.* `internal/api/http/browser_cors_test.go`: red with the single origin (`https://www.repose.run 204: ACAO "*" ACAC "", want "https://www.repose.run" and true`), green with the twin; Playwright `browser-view.spec.ts` passes against the mirroring fake.
+
+**I-1834. Connectors: an account-level provider connection, used by a project's machine under a grant; one name, "connector", and the CLI noun `repose connectors` (owner, 2026-11-30; ENG-287).** *Made during implementation; stub written by slice A's contracts commit, refined by slice A. Amends R2-8 and I-697 (a second kind of account-level credential) and supersedes the 2026-11-26 integrations proposal where they differ.*
+
+- A connector is one provider account (`coolify`, `grafana`, `aws`, `github`, `cloudflare`, `azure`, `gcp`) connected once to a repose account. Each project's machine uses it under a grant. "Integration" is retired for this feature; no synonym.
+- A connector's name is its MCP server name: `^[a-z][a-z0-9-]{1,31}$`, none of `mcpreg.Reserved` nor a platform server name (`playwright`, `chrome-devtools`, `repose-agents`), refused as `connector_name_reserved`. Two accounts at one provider take distinct names (`github`, `github-2`).
+- Design: `docs/proposals/2026-11-30-connectors.md`. Contracts: `docs/interfaces/connector-proxy.md`, `grpc-hostd.md` "Connectors", `vsock-guestd.md`.
+
+**I-1836. The connector proxy runs on the control plane as its own container with its own app registration, told apart from hosts by certificate common name; the edge holds no credential and only routes an owned host's mTLS on 8446 (owner, 2026-11-30).** *Made during implementation; stub, refined by slice B. Amends I-1382's forward list.*
+
+- Proposal §4.3. `connector-api` may call only the management routes; a host certificate (CN the host id) only the request path.
+
+**I-1838. Sealed tokens: a NaCl sealed box to the proxy's X25519 key, JSON inside, an HMAC on children under a seed-derived key, parent and child classes, a binding to account, project and guest, `exp` and `sid`, a revocation list, failing closed after 30 s without the api (owner ruling 3, 2026-11-30).** *Made during implementation; stub, refined by slice B.*
+
+- Asymmetric sealing is kept (critic F16 rejected): the api seals a parent it cannot open. What is taken from and changed against the Fly.io Tokenizer is proposal §5.2. Payload and checks: `docs/interfaces/connector-proxy.md`.
+
+**I-1840. Proxy key management: one seed, HKDF to the box key and the MAC key, wrapped by `connector-wrap` in its own Key Vault, stored wrapped in Postgres, read through the api, rows chained by the proxy to a pinned root, rotation with a previous key (2026-11-30).** *Made during implementation; stub, refined by slice B. Follows I-653's custodian pattern, by analogy.*
+
+- Proposal §6.1; `connector_proxy_keys` in db-schema.md.
+
+**I-1842. Where connector credentials live: still three homes, read, not excepted (2026-11-30).** *Made during implementation; stub, refined by slice A. Reads CLAUDE.md "Secrets have three homes" and features/secrets.md; adds no exception.*
+
+- Ciphertext in Postgres: sealed parents and sealed children (under the proxy's key, which the api cannot open) and minted children (AES-GCM under the account's data key). Files on the guest's tmpfs: sealed children, minted children and federation tokens under `/run/repose/connectors/`. The proxy keeps a plaintext credential only while it forwards one request; it is not a home. hostd and the edge hold nothing. Federation stores nothing.
+- What a compromised api reaches is proposal §6.2: every connector, as it reaches every named secret today.
+
+**I-1844. The guest path: guestd on `127.0.0.1:9228`, the first guest-initiated vsock port (5300), hostd's attestation in `Repose-Source`, mTLS to the proxy; a guest start never waits on the proxy; owned Macs show `not on this host` (2026-11-30).** *Made during implementation; stub, refined by slices B and C. Amends vsock-guestd.md's "no network listener" and guest-conventions.md "Ports".*
+
+- Proposal §4.1, §4.2, §4.5, §4.6. `Hello.features` names `connector_forward`.
+
+**I-1846. Each connector is its own MCP entry, the stdio shim `repose-mcp connector NAME`, answering the list methods from a cache, present with or without a grant, `from: repose`, rendered by `sync` into every agent's user file (owner ruling 4, 2026-11-30).** *Made during implementation; stub, refined by slice C. Amends I-553, I-555, I-557.*
+
+- `/etc/repose/mcp.json` is built into the image and cannot hold per-account servers (F24). A running agent restarts to see a new connector. The context cost of always present is proposal §3.2.
+
+**I-1848. Collisions: the user's entry of the same name wins and `repose mcp ls` says so; two accounts at one provider take distinct names; a laptop server of the connector's upstream URL is adopted under its own name (owner ruling 6, 2026-11-30).** *Made during implementation; stub, refined by slice C. Amends I-556, I-558.*
+
+**I-1850. No OAuth reaches an agent: agents see only the shim; 404 on OAuth discovery paths in guestd and the proxy; no provider 401 or `WWW-Authenticate` passed through; the plain errors of proposal §8.3; the per-agent test at every agent bump (owner ruling 7, 2026-11-30).** *Made during implementation; stub, refined by slice C.*
+
+- The error codes and texts live in `internal/connectors` (`Message`, `OAuthPath`).
+
+**I-1852. Grants: `repose-ask --grant`, the `grant` question kind and exit 8; one tap for a repeat and a dashboard confirm for a first or wider grant; grants end at `repose stop`; standing grants per project and scope; account-wide by default with a project list (owner rulings 9, 2026-11-30, built as the recommended default).** *Made during implementation; stub, refined by slice A. Amends I-929's "no notification answers", for grants only: a grant carries no value.*
+
+**I-1854. repose is an OIDC issuer at `https://id.repose.run`: RS256 with a Key Vault key, signing in the api; `sub = repose:connector:<id>:scope:<scope>`, one role, credential or principal per scope; tokens of 1 h pushed every 30 min (2026-11-30, critic F1).** *Made during implementation; stub, refined by slice A.*
+
+- The scope is in the `sub` because AWS cannot condition a trust policy on a custom claim: a scope anywhere else would let a `viewer` token assume the `editor` role.
+
+**I-1856. Minting: once per grant and before expiry only, each mint uniquely named (`repose-<grant id>-<n>`) and recorded by handle, stored and re-pushed, every handle revoked at the grant's end, swept daily; Grafana and Cloudflare mint on the proxy from a sealed parent; GitHub mints in the api with repose's App key (2026-11-30, critic F4).** *Made during implementation; stub, refined by slices A (Grafana, the store and the sweep) and D (GitHub, Cloudflare).*
+
+**I-1858. Static tokens are relayed sealed (Coolify); self-hosted URLs follow the old proposal's §8.3; the proxy dials through `notify/egress.go`'s public-only dialer and follows no redirect (2026-11-30).** *Made during implementation; stub, refined by slice B. Reuses I-444's dialer, unchanged.*
+
+**I-1860. `UpdateConnectors` and `WriteConnectors` deliver the whole set; connector env carries stable values only and joins the file `BASH_ENV` loads, a named secret of the same name winning; one env default per kind; GitHub sets no `GH_TOKEN` and answers git through a helper scoped to its installation (2026-11-30, critic F14).** *Made during implementation; stub, refined by slices C and D. Amends I-475, I-697, I-195's gh carry.*
+
+**I-1862. The seven connectors, the slices that build them, and the per-account gate `connectors_not_enabled` until slice D closes (owner ruling 8, 2026-11-30).** *Made during implementation; stub, refined by slice A.*
+
+- Slices A, B, C: Coolify (static, relayed sealed), Grafana (mint, relayed sealed), AWS (federate). Slice D: GitHub, Cloudflare, Azure, GCP.
+
+**I-1864. Connector logs and metrics carry ids only; relayed bytes count toward the project's egress; the privacy page says the proxy sees an agent's connector requests in memory and keeps none (2026-11-30).** *Made during implementation; stub, refined by slice B. Amends docs/ops/OBSERVABILITY.md.*

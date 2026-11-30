@@ -1,0 +1,333 @@
+package connectors
+
+import (
+	"errors"
+	"net"
+	"net/url"
+	"sort"
+	"strings"
+)
+
+// Definition is one kind, shaped like data so a template format can come
+// later without a rewrite (proposal §11; old §7.3's fields).
+type Definition struct {
+	Kind  Kind
+	Title string // what the dashboard calls the provider
+	// Method is how a grant's credential is made.
+	Method Method
+	// Transport is how the guest's shim reaches the MCP server.
+	Transport Transport
+	// Relayed: the guest's requests go through the proxy with a sealed
+	// child (Coolify, Grafana). False for federate and direct kinds.
+	Relayed bool
+	// HasParent: the connector stores a sealed parent credential.
+	HasParent bool
+	// Inputs are the non-secret values asked at connect, in order.
+	Inputs []Input
+	// Scopes are the named presets, the first the default.
+	Scopes []Scope
+	// Inject is how the proxy (relay) or guestd (direct) adds the
+	// credential to a request.
+	Inject Inject
+	// Checks are the requests the connect check makes, through the proxy
+	// for a relayed kind; each must answer 2xx.
+	Checks []Check
+	// MCPPath is the provider's MCP endpoint, appended to the url input,
+	// for a relayed or direct kind with a remote server ("" for none).
+	MCPPath string
+	// MCPURL is a fixed remote MCP URL (a direct kind such as Cloudflare).
+	MCPURL string
+	// Local is the server the shim starts in the guest, for TransportLocal.
+	Local *Local
+	// Env are the env names the kind's env default sets, value templates
+	// over the inputs and the grant: {file} is the token file's path,
+	// {role_arn} the scope's role, {session} SessionName, {input:NAME}.
+	Env []EnvVar
+	// Warning is one line the connect page shows under the token field.
+	Warning string
+	// Steps are the owner's setup steps on the connect page, one each.
+	Steps []string
+}
+
+// Input is one non-secret value asked at connect.
+type Input struct {
+	Name     string // key in connectors.inputs
+	Label    string
+	Required bool
+	// Kind: "url" (old §8.3's rules), "arn", "id", "text".
+	Kind string
+	// Scope names the scope this input belongs to (a role ARN per scope),
+	// or "" for the connector.
+	Scope   string
+	Default string
+}
+
+// Scope is a named preset mapped to the provider's own permissions; the
+// provider enforces it (proposal §2.1).
+type Scope struct {
+	Name        string
+	Description string
+}
+
+// Inject is how a credential goes on a request: header and format, the
+// Tokenizer's inject processor (proposal §5.2).
+type Inject struct {
+	Header string // "Authorization"
+	Format string // "Bearer %s"
+}
+
+// Check is one request of the connect check.
+type Check struct {
+	Method string
+	Path   string // appended to the url input
+}
+
+// Local is the pinned server the shim starts for a TransportLocal kind,
+// through uvx (proposal §11.2, §11.3). Args may use {region}. Env values
+// may use {file}, {url}, {input:NAME}; the shim fills them from the
+// delivery. The pins are set by slice C's measurement (F18, F19).
+type Local struct {
+	Command string
+	Args    []string
+	Env     []EnvVar
+}
+
+// EnvVar is one name and its value template.
+type EnvVar struct {
+	Name  string
+	Value string
+}
+
+var defs = map[Kind]*Definition{}
+
+func register(d *Definition) {
+	if _, ok := defs[d.Kind]; ok {
+		panic("connectors: kind registered twice: " + string(d.Kind))
+	}
+	defs[d.Kind] = d
+}
+
+// Lookup returns the definition of kind, or nil when the kind is not built.
+func Lookup(kind Kind) *Definition { return defs[kind] }
+
+// Built returns the kinds with a definition, in AllKinds order.
+func Built() []Kind {
+	var out []Kind
+	for _, k := range AllKinds {
+		if defs[k] != nil {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// DefaultScope is the first scope.
+func (d *Definition) DefaultScope() string { return d.Scopes[0].Name }
+
+// HasScope reports whether s is one of d's scopes.
+func (d *Definition) HasScope(s string) bool {
+	for _, x := range d.Scopes {
+		if x.Name == s {
+			return true
+		}
+	}
+	return false
+}
+
+// ScopeNames lists d's scopes in order.
+func (d *Definition) ScopeNames() []string {
+	out := make([]string, len(d.Scopes))
+	for i, s := range d.Scopes {
+		out[i] = s.Name
+	}
+	return out
+}
+
+// ScopeInput returns the input of scope s whose Kind is kind ("arn",
+// "id"), or nil.
+func (d *Definition) ScopeInput(s, kind string) *Input {
+	for i := range d.Inputs {
+		if d.Inputs[i].Scope == s && d.Inputs[i].Kind == kind {
+			return &d.Inputs[i]
+		}
+	}
+	return nil
+}
+
+// ErrInput is a connect form's problem with one input, in the user's words.
+type ErrInput struct {
+	Input   string
+	Message string
+}
+
+func (e *ErrInput) Error() string { return e.Message }
+
+// Normalize checks inputs against d and returns them with defaults filled
+// and unknown keys dropped. A url input must pass CheckURL. Every scope
+// with a scope input must have it, unless allowPartial is set (the
+// dashboard may connect AWS with only the viewer role).
+func (d *Definition) Normalize(in map[string]string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, inp := range d.Inputs {
+		v := strings.TrimSpace(in[inp.Name])
+		if v == "" {
+			v = inp.Default
+		}
+		if v == "" {
+			if inp.Required {
+				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " is required."}
+			}
+			continue
+		}
+		switch inp.Kind {
+		case "url":
+			u, err := CheckURL(v)
+			if err != nil {
+				return nil, &ErrInput{Input: inp.Name, Message: err.Error()}
+			}
+			v = u
+		case "arn":
+			if !strings.HasPrefix(v, "arn:aws") || strings.Count(v, ":") < 5 || !strings.Contains(v, ":role/") {
+				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " must be a role ARN, like arn:aws:iam::123456789012:role/repose-viewer."}
+			}
+		case "id":
+			if len(v) > 128 || strings.ContainsAny(v, " \t\r\n/?#") {
+				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " is not a valid id."}
+			}
+		default:
+			if len(v) > 256 || strings.ContainsAny(v, "\r\n") {
+				return nil, &ErrInput{Input: inp.Name, Message: inp.Label + " is too long."}
+			}
+		}
+		out[inp.Name] = v
+	}
+	// At least one scope must be usable.
+	usable := false
+	for _, s := range d.Scopes {
+		if d.ScopeUsable(s.Name, out) {
+			usable = true
+		}
+	}
+	if !usable {
+		return nil, &ErrInput{Message: "Fill in at least one scope."}
+	}
+	return out, nil
+}
+
+// ScopeUsable reports whether scope s has what it needs in inputs: its
+// role ARN or service account id, when the kind has one per scope.
+func (d *Definition) ScopeUsable(s string, inputs map[string]string) bool {
+	if !d.HasScope(s) {
+		return false
+	}
+	for _, inp := range d.Inputs {
+		if inp.Scope == s && inputs[inp.Name] == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// UpstreamOrigin is the origin (scheme://host[:port]) of the url input.
+func UpstreamOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// UpstreamMCP is the provider MCP URL for a connector of d with inputs.
+func (d *Definition) UpstreamMCP(inputs map[string]string) string {
+	if d.MCPURL != "" {
+		return d.MCPURL
+	}
+	if d.MCPPath == "" {
+		return ""
+	}
+	return strings.TrimSuffix(inputs["url"], "/") + d.MCPPath
+}
+
+// repose's own domain, which a self-hosted URL may not name (old §8.3).
+var reposeDomains = []string{"repose.run"}
+
+// CheckURL applies old §8.3's rules to a self-hosted URL: https, a host
+// name or public address, not a repose domain, no user info, no query or
+// fragment. It returns the URL without a trailing slash. Whether the name
+// resolves to a public address is checked again at every dial by the
+// proxy's public-only dialer (I-1858); this is the form's early answer.
+func CheckURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "", errors.New("Enter the full address, like https://coolify.example.com.")
+	}
+	if u.Scheme != "https" {
+		return "", errors.New("The address must start with https://.")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("Enter the address without a user name, query or fragment.")
+	}
+	host := strings.ToLower(u.Hostname())
+	if ip := net.ParseIP(host); ip != nil {
+		if !PublicIP(ip) {
+			return "", errors.New("The address must be reachable from the internet, not a private one.")
+		}
+	} else {
+		if !strings.Contains(host, ".") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+			return "", errors.New("The address must be reachable from the internet, not a private one.")
+		}
+		for _, d := range reposeDomains {
+			if host == d || strings.HasSuffix(host, "."+d) {
+				return "", errors.New("The address cannot be a repose address.")
+			}
+		}
+	}
+	out := u.Scheme + "://" + u.Host + strings.TrimSuffix(u.EscapedPath(), "/")
+	return out, nil
+}
+
+// PublicIP reports whether ip is a public unicast address: not private,
+// loopback, link-local, CGNAT (100.64.0.0/10), Azure's 168.63.129.16,
+// multicast or unspecified.
+func PublicIP(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 100 && v4[1]&0xc0 == 64 {
+			return false
+		}
+		if v4.Equal(net.IPv4(168, 63, 129, 16)) || v4[0] == 0 || v4[0] >= 240 {
+			return false
+		}
+		if v4[0] == 192 && v4[1] == 0 && v4[2] == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// SortedInputNames returns the keys of inputs sorted, for stable output.
+func SortedInputNames(inputs map[string]string) []string {
+	out := make([]string, 0, len(inputs))
+	for k := range inputs {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// FederationSub is the `sub` of a federation token for a connector and
+// scope (DECISIONS I-1854): repose:connector:<id>:scope:<scope>. Ids only:
+// CloudTrail logs it.
+func FederationSub(connectorID, scope string) string {
+	return "repose:connector:" + connectorID + ":scope:" + scope
+}
+
+// MintName is the provider-side name of a grant's n-th mint
+// (DECISIONS I-1856): repose-<grant id>-<n>, unique per mint.
+func MintName(grantID string, n int) string { return "repose-" + grantID + "-" + itoa(n) }
+
+// MintPrefix is what every repose mint's name starts with; the daily
+// sweep lists a provider's children by it.
+const MintPrefix = "repose-"
