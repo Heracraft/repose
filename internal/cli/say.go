@@ -39,6 +39,14 @@ func sayRefusalLine(s string) string {
 // with an optional -N, or a trigger's run, t-NAME.
 var sayWindowName = regexp.MustCompile(`^((claude|codex|gemini|opencode|pi|agy)(-[0-9]+)?|t-[a-z0-9][a-z0-9-]*)$`)
 
+// sayTooLong is the refusal of a message over sayTextCap, a sentence the
+// sender reads as it is (review pass 1, rv-cli P3-6).
+type sayTooLong int
+
+func (n sayTooLong) Error() string {
+	return fmt.Sprintf("A message is at most 4 KB; this one is %d bytes.", int(n))
+}
+
 // sayTextCap is internal/api/say's TextCap: the longest message, in
 // bytes, which the CLI refuses itself (review pass 1, rv-cli P3-6).
 const sayTextCap = 4 << 10
@@ -74,7 +82,7 @@ func SayCmd(ctx context.Context, e *Env, projectArg, agent, text string) error {
 		return cobraUsageError{fmt.Errorf("repose say takes the message: repose say [PROJECT] \"<message>\"")}
 	}
 	if n := len(strings.TrimSpace(text)); n > sayTextCap {
-		return cobraUsageError{fmt.Errorf("A message is at most 4 KB; this one is %d bytes.", n)}
+		return cobraUsageError{sayTooLong(n)}
 	}
 	p, err := requireRunningProject(ctx, e, projectArg)
 	if err != nil {
