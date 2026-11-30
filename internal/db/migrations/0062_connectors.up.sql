@@ -128,7 +128,11 @@ create table connector_seals (
 );
 create index connector_seals_revoked on connector_seals(expires_at) where revoked_at is not null;
 
--- A grant question (I-1852): `repose-ask --grant CONNECTOR`.
+-- A grant question (I-1852): `repose-ask --grant CONNECTOR`. A question for a
+-- connector that does not exist or that the project may not use closes at
+-- once as no_connector, which repose-ask exits 8 on.
 alter table questions add column if not exists grant_connector_id uuid;
+alter table questions drop constraint if exists questions_state;
+alter table questions add constraint questions_state check (state in ('pending','answered','cancelled','expired','no_channel','no_connector'));
 alter table questions add column if not exists grant_scope text;
 alter table questions add column if not exists grant_duration_s integer;

@@ -248,7 +248,7 @@ const (
 	APIErrNameReserved = "connector_name_reserved"
 	APIErrCheckFailed  = "connector_check_failed"
 	APIErrNotEnabled   = "connectors_not_enabled"
-	APIErrUnknownKind  = "invalid_argument"
+	APIErrUnknownKind  = "invalid"
 	APIErrNoSuchGrant  = "not_found"
 	APIErrNotFound     = "not_found"
 	APIErrNotAllowed   = "connector_not_allowed"

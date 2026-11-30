@@ -86,7 +86,7 @@ func unixOrNil(v int64) any {
 func (s *Service) PostKey(ctx context.Context, k cpc.KeyRow) error {
 	id, err := uuid.Parse(k.ID)
 	if err != nil || len(k.BoxPublic) != 32 || k.CreatedAt == 0 {
-		return refuse(http.StatusBadRequest, "invalid_argument", "A key row needs an id, a 32-byte public key and a creation time.")
+		return refuse(http.StatusBadRequest, "invalid", "A key row needs an id, a 32-byte public key and a creation time.")
 	}
 	return db.InTx(ctx, s.Pool, func(tx db.Tx) error {
 		var pub []byte
@@ -114,11 +114,11 @@ func (s *Service) PostKey(ctx context.Context, k cpc.KeyRow) error {
 // Event is POST /internal/connector-proxy/events.
 func (s *Service) Event(ctx context.Context, ev cpc.Event) error {
 	if ev.Kind != cpc.EventAuthFailed {
-		return refuse(http.StatusBadRequest, "invalid_argument", "Unknown event.")
+		return refuse(http.StatusBadRequest, "invalid", "Unknown event.")
 	}
 	id, err := uuid.Parse(ev.ConnectorID)
 	if err != nil {
-		return refuse(http.StatusBadRequest, "invalid_argument", "Unknown connector.")
+		return refuse(http.StatusBadRequest, "invalid", "Unknown connector.")
 	}
 	return s.AuthFailed(ctx, id)
 }

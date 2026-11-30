@@ -208,6 +208,9 @@ type Ingest struct {
 	says        SayHandler
 	triggers    TriggerHandler
 	triggerDone func(ctx context.Context, runID uuid.UUID)
+	// connectorAuth hears a guest's connector_auth_failed (DECISIONS
+	// I-1850); nil drops it.
+	connectorAuth func(ctx context.Context, projectID, connectorID uuid.UUID)
 }
 
 // SayHandler is internal/api/say's Delivered and NotDelivered: the
@@ -236,6 +239,14 @@ func (i *Ingest) SetTriggers(t TriggerHandler) { i.triggers = t }
 // SetTriggerDone sets what runs when a trigger's run ends: the app's
 // --stop-after path (DECISIONS I-1252). nil does nothing.
 func (i *Ingest) SetTriggerDone(f func(ctx context.Context, runID uuid.UUID)) { i.triggerDone = f }
+
+// SetConnectorAuth sets what runs when a guest reports that a direct
+// connector's provider refused its token (DECISIONS I-1850): the
+// connectors service checks the connector is the project's account's and
+// marks it broken. nil drops the event.
+func (i *Ingest) SetConnectorAuth(f func(ctx context.Context, projectID, connectorID uuid.UUID)) {
+	i.connectorAuth = f
+}
 
 // New builds an ingest.
 func New(pool *db.Pool, m *metrics.M, log *slog.Logger) *Ingest {
@@ -709,6 +720,20 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 			i.log.Error("snapshot event insert", "event", "snapshot_done", "err", err.Error())
 			return false
 		}
+		return true
+	case *hostdv1.Event_ConnectorAuthFailed:
+		if i.connectorAuth == nil {
+			return true
+		}
+		p, err := i.projectOnHost(ctx, hostID, e.ConnectorAuthFailed.GuestId)
+		if err != nil {
+			return true
+		}
+		cid, err := uuid.Parse(e.ConnectorAuthFailed.ConnectorId)
+		if err != nil {
+			return true
+		}
+		i.connectorAuth(ctx, p.ID, cid)
 		return true
 	case *hostdv1.Event_HostWarning:
 		kind := e.HostWarning.Kind

@@ -92,6 +92,10 @@ func questionErr(q *questions.Question, err error) error {
 	switch {
 	case errors.Is(err, questions.ErrClosed):
 		return withDetail(errf("conflict", "%s", questions.Describe(q)), map[string]any{"question": q})
+	case errors.Is(err, questions.ErrGrantConfirm):
+		return errf("forbidden", "Confirm a first grant on the dashboard: https://repose.run/questions")
+	case errors.Is(err, questions.ErrNotOption) && q != nil && q.Grant != nil:
+		return withDetail(errf("invalid", "Answer Grant or Deny."), map[string]any{"options": []string{questions.GrantYes, questions.GrantNo}})
 	case errors.Is(err, questions.ErrNotOption):
 		return withDetail(errf("invalid", "the answer must be one of the options"), map[string]any{"options": q.Options})
 	case errors.Is(err, questions.ErrEmpty):

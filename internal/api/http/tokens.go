@@ -57,6 +57,12 @@ var tokenRouteScope = map[string]string{
 	"GET /v1/projects/{id}/logs":                  tokens.ScopeRead,
 	"GET /v1/projects/{id}/says":                  tokens.ScopeRead,
 	"GET /v1/questions":                           tokens.ScopeRead,
+	"GET /v1/connectors/kinds":                    tokens.ScopeRead,
+	"GET /v1/me/connectors":                       tokens.ScopeRead,
+	"GET /v1/me/connectors/{name}":                tokens.ScopeRead,
+	"GET /v1/me/connectors/{name}/grants":         tokens.ScopeRead,
+	"GET /v1/me/connectors/{name}/setup":          tokens.ScopeRead,
+	"GET /v1/projects/{id}/connector-grants":      tokens.ScopeRead,
 	"GET /v1/projects/{id}/questions":             tokens.ScopeRead,
 	// Projects: their life and their disks.
 	"POST /v1/projects":                              tokens.ScopeProjects,
@@ -117,11 +123,22 @@ var tokenNever = map[string]string{
 	"GET /v1/billing/invoices":            "billing",
 	"POST /v1/billing/waitlist":           "billing",
 	"POST /v1/hosts":                      "your hosts",
-	"DELETE /v1/hosts/{id}":               "your hosts",
-	"POST /v1/hosts/{id}/restart":         "your hosts",
-	"GET /v1/me/tokens":                   "API tokens",
-	"POST /v1/me/tokens":                  "API tokens",
-	"DELETE /v1/me/tokens/{name}":         "API tokens",
+	// A connector is a credential to the owner's providers, and a grant
+	// is the owner's approval: a token that could make either would let
+	// an agent approve itself (DECISIONS I-1852).
+	"POST /v1/me/connectors":                               "connectors",
+	"PATCH /v1/me/connectors/{name}":                       "connectors",
+	"DELETE /v1/me/connectors/{name}":                      "connectors",
+	"POST /v1/me/connectors/{name}/check":                  "connectors",
+	"PUT /v1/me/connectors/{name}/projects":                "connectors",
+	"PUT /v1/me/connectors/{name}/standing":                "connectors",
+	"POST /v1/projects/{id}/connector-grants":              "connector grants",
+	"DELETE /v1/projects/{id}/connector-grants/{grant_id}": "connector grants",
+	"DELETE /v1/hosts/{id}":                                "your hosts",
+	"POST /v1/hosts/{id}/restart":                          "your hosts",
+	"GET /v1/me/tokens":                                    "API tokens",
+	"POST /v1/me/tokens":                                   "API tokens",
+	"DELETE /v1/me/tokens/{name}":                          "API tokens",
 }
 
 // tokenAccountWide lists the routes a project-bound token may still
