@@ -285,7 +285,7 @@ export async function setSay(
 		reply?: string;
 		replyMs?: number;
 		/** A dialog on the agent's screen that refuses the message (I-1764). */
-		dialog?: 'trust' | 'mcp' | 'question';
+		dialog?: 'trust' | 'mcp' | 'question' | 'setup';
 		/** Windowless agent ids whose hooks gave no inbox socket. */
 		noInbox?: string[];
 	} = {}
