@@ -1,339 +1,313 @@
 # Proposal: the agent relay, one agent talking to another on the same machine
 
-**Status:** proposal, then decision I-1786 (agent integration batch, phase 4;
-ENG-295). Builder ai-relay, 2026-11-30. Starting point: ENG-293's report
-(`docs/research/2026-11-29-cross-agent-messaging.md` on `kanali/agent-messaging`,
-§6). Code references are to `agent-int` at `c8959ee1`, plus ENG-256's inbox
-client on branch `ai-say` (`8eae5b34`..`9219fbaa`), which this design reuses.
-Evidence marks as in the report: **[measured]** run here today, **[read]** read
-in a binary, source or doc, **[to measure]** a fact the build checks first.
+**Status:** proposal and decision I-1786 (agent integration batch, phase 4;
+ENG-295). Builder ai-relay, 2026-11-30; revised the same day after critic
+cr-relay (4 P1, 5 P2, 12 P3) and the mini-conductor's rulings. Starting point:
+ENG-293's report (`docs/research/2026-11-29-cross-agent-messaging.md` on
+`kanali/agent-messaging`, §6). Code references are to `agent-int` at
+`c8959ee1`, plus ENG-256 on branch `ai-say` (`8eae5b34`..`9219fbaa`), which
+this design reuses. Marks: **[measured]** run here today, **[read]** read in a
+binary, source or doc, **[to measure]** checked first in the build.
 
 ## Headline
 
 - **What the user gets.** An agent on a repose machine can list the other
-  agents on that machine, send one of them a message, and wait for its answer
-  or the end of its turn. The owner's case: Neon in Antigravity as the
-  orchestrator, Claude Code, opencode and agy as workers, the channel kept open.
-- **Where it lives.** In guestd, as a relay behind the hook socket
-  (`/run/repose/hooks.sock`). Agents reach it through one new platform MCP
-  server, `agents` (`repose-mcp relay`), listed in `/etc/repose/mcp.json`, so
-  every agent gets it through the wiring it already has (I-246, I-553, I-555,
-  I-1760). Three tools: `agents_list`, `agent_send`, `agent_wait`.
-- **Addressing.** By the registry's `agent_id` (I-1676, I-1768, I-1772): the
-  same opaque id `repose ps --json` prints, for a tmux window's agent and a
-  windowless one alike.
-- **One door per CLI, the native one first.** Claude Code: its inbox socket,
-  through ENG-256's `internal/claudeinbox` and `guestd claude-inbox`, not a second
-  client. opencode: its server's HTTP API. agy: its plugin's `PreInvocation` hook
-  while a turn runs, and typing into its tmux window when it is idle, the one
-  place with no native door (report §6.2). Codex, Gemini CLI and pi have no
-  outside door: typing into their window, as `repose say` does.
-- **Same machine, same user, nothing new to trust.** Every agent runs as `dev`.
-  Any `dev` process can already type into tmux and read Claude's key files, so
-  the relay adds no permission; it adds a sender that guestd names from the
-  caller's process, not from what the caller claims.
-- **No CLI or dashboard surface.** The user does not send these messages; their
-  agents do. What the user sees: the docs, the machine guide, and a relay
-  delivery in the agent's Messages thread (an `agent_prompted` event naming the
-  sending agent), as a `say` shows today.
+  agents on that machine, send one a message, and hear back: the answer, or
+  the end of the other agent's turn. The owner's case is Neon in Antigravity
+  as the orchestrator, with Claude Code, opencode and agy as workers.
+- **One delivery path: say's.** A relay message is a `repose say` whose sender
+  is an agent: `Watcher.Say` with `Sender` set and `FromOwner` false, so it
+  gets say's one prefix (`[from SENDER] text`), its inbox door for Claude
+  (I-1766), its dialog guard (I-1764), its wait for the turn's end, and its
+  idempotence by id (I-1144). No second queue, no second prefix, no second
+  Claude client.
+- **What is new.** A mailbox per sender in guestd, a waker that pushes the
+  mailbox into an idle sender through the same say path, a hop budget, a
+  machine switch, and one platform MCP server, `repose-agents`, with three
+  tools: `agents_list`, `agent_send`, `agent_wait`.
+- **Addressing** by the registry's `agent_id` (I-1676, I-1768, I-1772).
+- **The sender is a session, named from the kernel's view of the caller.**
+  guestd reads the caller's pid from the socket and walks its process tree to
+  the agent process that started it. A process that serves several sessions
+  (Codex's shared app-server daemon, opencode's background service) cannot be
+  named, and guestd refuses its send rather than guess.
+- **On by default, with one switch per machine** on the CLI and the dashboard,
+  and a count of messages the user can see. Whether the relay is also one of
+  ENG-246's opt-in opinions is that proposal's question 6, not this one.
 
-## 1. What exists today
+## 1. What exists
 
-| Piece | Where | What the relay takes from it |
+| Piece | Where | Used for |
 |---|---|---|
-| Agent registry: windowless agents by `pid:starttime`, `agent_id` on the wire | `internal/guestd/sample/registry.go` (I-1676) | the address book |
-| A tmux window's agent process and `agent_id` | `windowState.agentID`, `AgentProc.agent_id` (`registry.go` `windowProc`; `tmux:<window>` before its process is found) | the same ids for windows |
-| Remote Control sessions as their own records | I-1772 | each is addressable |
-| Claude's inbox path per record (`Inbox`, from `CLAUDE_CODE_MESSAGING_SOCKET`) | `agentRecord.Inbox` | Claude's door |
-| Posting one message into a Claude session as `dev` | `internal/claudeinbox`, `guestd claude-inbox` (I-1766, branch ai-say) | reused as is; only `From` differs |
-| The delivery marker presence reads | `(*Watcher).TakeDelivered` (I-1766, ruled 2026-11-29 20:46Z) | every relay delivery to a record sets it |
-| Typing into a window, guarded against dialogs | `agentprompt.Guard`, say's submit script (I-1144, I-1764) | the tmux fallback |
-| Turn ends with a summary (`completed`, `needs_input`, `error` hooks) | `hooks.go`, every agent's hook | what `agent_wait` returns |
-| Caller to agent: SO_PEERCRED, then the pane or the registry walk | `hooks.go` `windowOfCaller`, `agentOrAncestor`; the ask path (I-1768) | the sender's id |
-| Platform MCP servers in every agent's config | `/etc/repose/mcp.json`; `repose-mcp sync`; Gemini system defaults; agy plugin `mcp_config.json`; pi extension | the tools reach all six agents |
+| Agent registry, `agent_id` | `internal/guestd/sample/registry.go` (I-1676); a window's id in `windowProc` | the address book |
+| Remote Control sessions as records | I-1772 | each is addressable |
+| `Watcher.Say`: window or inbox target, `[from X]` prefix, guard, wait for the turn's end, `saidAlready` | `internal/guestd/sample/say.go`, `inbox.go` (I-1144, I-1764, I-1766) | every delivery |
+| The inbox client, run as `dev` | `internal/claudeinbox`, `guestd claude-inbox` (I-1766) | Claude's door, through Say |
+| The delivery mark presence reads | `(*Watcher).TakeDelivered` (I-1766; ruled 2026-11-29 20:46Z) | relay deliveries are not presence |
+| Turn ends with a summary | `completed`, `needs_input`, `error` hooks; `repose-ask` | what a sender hears back |
+| SO_PEERCRED on the hook socket, process walks | `hooks.go` (`GetsockoptUcred`, `agentOrAncestor`), the ask path (I-1768) | the sender |
+| Platform MCP servers in every agent's config | `/etc/repose/mcp.json` and the agents' system layers (I-246, I-553, I-555, I-1760) | the tools reach all six agents |
 
-## 2. The doors, per CLI
+## 2. Delivery: say's path, per agent
 
-### 2.1 Claude Code (2.1.330, 2.1.332)
+`agent_send(to, text)` calls `Watcher.Say{ID: msg_id, Window: to, Text: text,
+Sender: <the sender's name>, FromOwner: false}`. What Say does with it, per
+agent, is what say does today:
 
-- **Send.** `claudeinbox.Send` into the record's `Inbox`, run as `dev` by
-  `guestd claude-inbox` with the request on stdin (I-1766). The relay passes
-  `From: "uds:/run/user/<dev uid>/cc-socks/<16 hex>.sock"`, the 16 hex digits of
-  the sender's `agent_id`, instead of say's `uds:/run/repose/say.sock`.
-  `priority: "next"`: an idle session starts a turn; a busy one reads it at its
-  next tool round **[read, report §2.2]**. A tmux window's Claude is reached the
-  same way when its hooks gave an inbox: the inbox types nothing, so no dialog can
-  take the Enter (ENG-232). The relay keeps the inbox of windowed Claudes too
-  (the hook socket already reads `CLAUDE_CODE_MESSAGING_SOCKET` for every hook;
-  only records keep it today).
-- **The gate.** Machines set `crossSessionInbound: "accept"` (I-1766, owner
-  decision 1), so a relay message is delivered, not held. A user's own `hold` or
-  `refuse`, carried from the laptop, wins; then the message waits for their
-  approval in that session or is refused, and Claude Code tells the sender
-  nothing (I-1766 measured). The relay states no permission class it does not
-  have.
-- **Replies.** The session's model may answer with its own `SendMessage` to the
-  `from` address. Claude Code 2.1.332 sends a reply only to a socket in its own
-  socket's directory, or, with the `reply_across_default_dirs` peer feature, to
-  `<1-16 hex>.sock` (or `<pid>.sock`) in a default directory
-  (`/run/user/<uid>/cc-socks`, `/tmp/cc-socks[-<uid>]`) whose uid is the peer's
-  **[read: `u8l`, `kv` and `N2` in the 2.1.332 binary]**. So guestd binds the
-  sender's reply socket at `/run/user/<dev uid>/cc-socks/<16 hex>.sock` (dev
-  0600), accepts a connection only from dev's uid (SO_PEERCRED), reads at most
-  64 KB, and puts the reply in the sender's mailbox (§4). The report tested this
-  path from Python on 2.1.330 **[read: report §2.4]**; the build tests it on
-  2.1.332 **[to measure]**.
-- **Protocol check.** The relay reads `peerProtocol` and `peerFeatures` from the
-  session's `~/.claude/sessions/<pid>.json`. `peerProtocol` other than 1: no send,
-  code `unsupported_version`, "claude X.Y.Z speaks a message protocol repose does
-  not know yet". No `reply_across_default_dirs`: the send goes, `agents_list`
-  marks the agent `replies: false`, and the waiter still gets the turn's end.
+| Target | Door | Idle | Mid-turn | At a dialog | Gone |
+|---|---|---|---|---|---|
+| Claude Code, no terminal or with an inbox | inbox socket (I-1766) | new turn at once | read at its next tool round (`priority: next`) | nothing is typed, so no dialog is answered | `not_found` |
+| Claude Code in a window, no inbox yet | typed | typed, guarded | `waiting`, typed at the turn's end | refused `at_dialog` | `not_found` |
+| opencode, Codex, Gemini CLI, pi, agy in a window | typed | typed, guarded | `waiting` | refused `at_dialog` | `not_found` |
+| any agent with no terminal and no inbox | none | refused | refused | | |
+| herdr pane | none (say does not write to herdr) | refused | | | |
 
-### 2.2 opencode (2.3.2 pinned; 2.4.2 upstream)
-
-- **Send.** `POST /api/session/{id}/prompt` on the server that holds the session,
-  `delivery: "steer"` when the session is busy (read at its next step) and a plain
-  prompt when it is idle **[read: report §4]**. HTTP basic auth, user `opencode`,
-  the server's password: measured on 2.3.2 here, `opencode serve` with
-  `OPENCODE_SERVER_PASSWORD` answered `/api/session` 200 to `-u opencode:PW` and
-  401 without **[measured]**. The prompt body's exact shape is **[to measure]**:
-  `{"parts":[{"type":"text","text":...}]}` answered `Missing key at ["text"]`
-  **[measured]**.
-- **Which server.** A repose machine has two kinds (I-1562): the background
-  service on `127.0.0.1:49374` (an opencode typed in a shell, a window started
-  with no prompt, the restore's `--continue`), and a `--standalone` server per
-  TUI started with a prompt (`repose run -p`, triggers), on a port of its own.
-  The relay learns which server and session from opencode's hooks: the repose
-  plugin (`opencode-plugin.js`) adds `session_id` (the event's `sessionID`) to
-  every hook it sends, which it does not today. The server's address and
-  password: the service's from `~/.local/state/opencode/service.json`
-  **[to measure]**; a standalone server's from its process (its listening socket
-  in `/proc/<pid>/net/tcp`, the password its TUI gave it) **[to measure]**.
-- **Fallback, if a standalone server's password cannot be had without reading a
-  process environment.** The plugin is in every server's own process, and its V2
-  context has `session.prompt`, `session.synthetic`, `session.wait`,
-  `event.subscribe` and `rpc.register` **[measured: the keys of `setup(ctx)` on
-  2.3.2]**. The plugin then listens on `/run/user/<uid>/repose-oc/<pid>.sock`
-  (dev 0600) and calls `ctx.session.prompt` itself. That is a second shape; if the
-  build takes it, it is recorded as I-1788.
-- **Done.** The plugin's existing `completed` / `error` / `needs_input` hooks,
-  now with the session id. The SSE stream (`/api/event`) is not needed for v1:
-  the hooks already carry turn ends to guestd, and the stream keeps nothing across
-  a reconnect **[read: report §4]**.
-- **2.4.2.** ENG-194 moves the pin. The build is against 2.3.2; 2.4.2 must
-  re-check the prompt body, `delivery`, basic auth, `service.json` and the plugin
-  context keys, each a test against the captured shape.
-- **One service, many sessions.** The service is one process for every
-  opencode session of the user, and its MCP servers are its children, so a
-  message sent from an opencode session on the service has no session to name:
-  its sender is the service record, and a reply goes to the session that last
-  sent through the relay from that service **[to measure: whether opencode passes
-  the calling session to an MCP server in any form]**.
-
-### 2.3 Antigravity CLI (`agy` 1.5.20, I-1760, I-1762)
-
-- **While a turn runs.** The plugin's `PreInvocation` hook (`repose-hook --agent
-  agy`) asks guestd for messages waiting for its process and prints them as
-  `injectSteps` with a `userMessage`; agy puts them in front of the model at its
-  next call **[read: agy hooks docs, report §3.2]**. Today `repose-hook` prints
-  nothing there (I-1762). The output shape is **[to measure]** against the real
-  1.5.20.
-- **At its prompt.** No outside door: an idle agy TUI starts no model call, so
-  no hook runs (report §6.2). The relay types the message into its tmux window
-  with say's submit script, behind `agentprompt.Guard` (I-1764).
-- **`agy acp`, not in v1.** ACP is a door only into an agy that the relay starts
-  itself, as a child with no terminal the user can attach to. That is a new kind
-  of agent (a worker repose owns), not a door to the user's agents; it is owner
-  question 3.
-
-### 2.4 Codex, Gemini CLI, pi
-
-No door into a running TUI from outside (report §5: Codex's app-server owns its
-sessions; Gemini and pi have none). The relay types into their window, behind
-the guard, when their hook state is `idle` or `needs_input`, and otherwise waits
-for the turn's end, as say does. A windowless one is listed with `door: "none"`
-and refuses a send.
+- **opencode's HTTP door is not in v1** (ruling on P2-2). Its server answers
+  401 without its password (`opencode serve` with `OPENCODE_SERVER_PASSWORD`:
+  200 with `-u opencode:PW`, 401 without **[measured, 2.3.2]**), and with no
+  password set it makes a random one that guestd must not read (cr-relay). The
+  tmux door reaches every opencode window. The plugin door (the plugin runs in
+  each opencode server's own process, and its 2.3.2 context has
+  `session.prompt`, `session.synthetic`, `session.wait` **[measured]**) is the
+  later shape for a windowless opencode, recorded as I-1788 when built.
+- **agy's `injectSteps` mid-turn door is not in v1.** A message for a busy agy
+  waits for its turn's end, as for every typed agent. One path first; the hook
+  door is a later card.
+- **Claude Code's own `SendMessage` reply** to the message's `from` address is
+  not wired in v1 either: say's `from` is `uds:/run/repose/say.sock`, which
+  nothing serves. Claude Code 2.1.330 and 2.1.332 send a reply only to a socket
+  in the sender's own directory or, with the `reply_across_default_dirs` peer
+  feature, to `<1-16 hex>.sock` in `/run/user/<uid>/cc-socks` of the peer's uid
+  **[read in both binaries: the same rule in 2.1.330's `pIl`/`vv` as in 2.1.332's `u8l`/`kv`; re-measured by cr-relay]**, so a reply socket is
+  possible later. In v1 a Claude answers like every other agent: with
+  `agent_send`, which the prefix tells it to use.
+- **The prefix.** Say's `[from SENDER] ` with SENDER `codex w2 a1b2c3d4…, answer
+  with agent_send`. guestd writes it; an agent cannot choose it (§4). It is the
+  only text repose adds.
+- **One message waits per window** (say's rule). A relay message for a busy
+  window replaces a waiting relay message from the same sender, and is refused
+  `busy` "w2 already has a message waiting from claude w1" when one from someone
+  else waits, so a user's say is never replaced by an agent's and two agents do
+  not overwrite each other. Say itself still replaces any waiting message, as
+  today.
+- **The refusal sentences are for the sender agent.** Say's at-dialog sentence
+  tells a person to answer the dialog. To an agent the relay says what
+  happened, not what to do in another terminal: "w2 is showing a dialog, so the
+  message was not typed; its user has to answer it."
 
 ## 3. The tools
 
-Served by `repose-mcp relay` over stdio (the MCP server process is a child of
-the agent that calls it), which forwards each call to guestd on the hook socket.
+Served by `repose-mcp relay` over stdio (its process is the calling agent's
+child), forwarding each call to guestd on the hook socket. The tool shape
+follows herdr's `agent wait --until done` and mcp_agent_mail's
+send-then-fetch (ENG-293 report §5).
 
 | Tool | Arguments | Answer |
 |---|---|---|
-| `agents_list` | none | each agent on the machine: `id` (`agent_id`), `agent` (`claude`, `opencode`, `agy`, `codex`, `gemini`, `pi`), `name` (the window, or Claude's session name), `terminal` (`tmux`, `none`), `state` (`working`, `idle`, `needs_input`, `running`, `unknown`), `door` (`inbox`, `http`, `hook`, `typed`, `none`), `replies` (bool), `self` (the caller) |
-| `agent_send` | `to` (an id, or a name `agents_list` gave once), `text` (4 KB, as say), `msg_id` (optional) | `state`: `delivered` (the door took it), `waiting` (typed agent mid-turn; goes in at its turn's end); or a refusal sentence (§5) |
-| `agent_wait` | `from` (optional id), `timeout_s` (default 120, at most 600) | the first event for the caller: a `message` (`from`, `text`), a `turn_ended` (`from`, `summary`), `needs_input` (`from`, `summary`), `question` (`from`, the `repose-ask` text), `not_delivered` (`from`, sentence); or `timeout` |
+| `agents_list` | none | each agent: `id`, `agent`, `name` (window or Claude session name; a repeat gets `-2`), `terminal` (`tmux`, `none`), `state`, `reach` (`inbox`, `typed`, `none`), `self` |
+| `agent_send` | `to` (id or listed name), `text` (4 KB), `msg_id` (optional) | `msg_id` and `state` (`delivered`, `waiting`), or a refusal sentence |
+| `agent_wait` | `from` (optional id), `timeout_s` | the first event for the caller: `message` (`from`, `msg_id`, `text`), `turn_ended` / `needs_input` / `question` (`from`, `reply_to` = the msg_id that started that turn, `summary`), `not_delivered` (`from`, `reply_to`, sentence); or `timeout` |
 
-Each tool's description is two lines. Measured cost of the three schemas is a
-build item (owner question 1 depends on it).
+**The wait limit is per client, below its own tool timeout** (P1-3). The MCP
+`initialize` names the client. Codex's tool timeout is 60 s by default
+(`tool_timeout_sec`) **[read: Codex docs; cr-relay]**, Gemini CLI's 600 s
+(`MCP_DEFAULT_TIMEOUT_MSEC` in 0.70.0) **[read: cr-relay]**. The cap is 50 s
+for Codex and any client not measured, 540 s for Gemini CLI, and for Claude
+Code, opencode, pi and agy what the build measures, 50 s until then
+**[to measure]**. A `timeout_s` above the cap is cut to it; a timed-out wait
+returns `timeout` with nothing lost.
 
-## 4. How a reply comes back
+## 4. The sender: what guestd verifies, and what it cannot
 
-Three ways, all into the sender's **mailbox**: in guestd's memory, keyed by the
-sender's `agent_id`, at most 64 events, each kept 30 minutes.
+- **Verified by the kernel.** The hook socket's peer credentials (SO_PEERCRED)
+  give the pid and uid of `repose-mcp relay`. Its ancestors in `/proc` cannot
+  be forged by a process of the same uid: a process cannot reparent itself.
+  guestd walks up to the nearest agent process (the binary walk, I-690) and
+  takes that process's window (the window whose agent process it is, I-1772)
+  or registry record. `TMUX_PANE` is not used: any process can set it (P2-1).
+- **Each CLI's session, named.**
 
-1. **The worker sends back.** Every agent has the same tools, so a worker
-   answers with `agent_send(to: <sender>)`. Every relay message starts with one
-   line naming the sender and its id, so the model knows whom to answer:
-   `[message from codex (window w2, id a1b2...); answer with agent_send]`. For a
-   Claude target that line is not added: Claude Code wraps the message and names
-   the `from` socket itself.
-2. **Claude's own `SendMessage`** to the `from` socket (§2.1).
-3. **The turn's end.** After a delivery, the sender is subscribed to the target
-   until the target's next `completed`, `needs_input` or `error` hook, or an
-   open `repose-ask` from it. That event goes into the sender's mailbox with the
-   hook's summary (the agent's last reply, up to 1000 bytes, as the hooks already
-   carry). This is the "done or needs input" event every design that works has
-   (report §5).
+  | CLI | Its MCP servers' parent | Session name |
+  |---|---|---|
+  | Claude Code | the `claude` process, one per session (a Remote Control session is its own process and record, I-1772) | that process's record or window; its `session_id` from hooks |
+  | Gemini CLI | its relaunched `node` under the window's `gemini` | the window (I-1772's Gemini rule) |
+  | pi | the `pi` process | the window |
+  | agy | the `agy` process | the window; `conversationId` from hooks (I-1762) |
+  | Codex | the shared app-server daemon, unless started with `--no-daemon` (I-547) | the daemon serves every Codex of that environment: named only when one Codex window uses it **[to measure: which TUIs a daemon serves]**, else refused |
+  | opencode | the background service for a window started with no prompt; the TUI's own `--standalone` server otherwise (I-1562) | standalone: the window; the service serves every opencode session: named only when one opencode window uses it, else refused |
 
-`agent_wait` returns the first event in the caller's mailbox, filtered by `from`
-when given. An orchestrator keeps the channel open by ending its turn inside
-`agent_wait` (report §6.2 option 1): a long tool call, not tokens.
+  Refused: "repose cannot tell which codex session is asking, since one
+  process serves them all; send from a codex started on its own." A caller
+  under no agent at all (a shell) is refused too: it has no turns to hear back
+  in, and naming it by process would be a guess.
+- **Not verifiable.** Any `dev` process can type into tmux, read Claude's key
+  files, or start a program under an agent's own shell tool. Inside one uid the
+  relay names who asked; it does not make a hostile process of the same user
+  unable to pretend. That is the trust boundary repose already has (every agent
+  runs as `dev`, I-250).
+- **What the target is told.** The prefix comes from guestd, after the walk;
+  text an agent sends cannot change it, and a `[from ...]` inside the text is
+  text. The machine guide tells agents that a `[from AGENT ...]` message is a
+  teammate's request, to weigh as such, not the owner's word. Claude Code adds
+  its own framing to an inbox message ("Treat it as a teammate's request",
+  I-1766).
 
-## 5. Rules
+### Trigger runs and prompt injection (P2-1)
 
-### Who may send to whom
+A trigger run's agent reads text from outside (a webhook body, I-1248). So a
+trigger run's agent (a `t-` window, I-1356) **may receive and may not send**:
+its `agent_send` is refused "a trigger run cannot message other agents". A
+trigger may allow it later with its own setting; not in v1 (owner question 2).
 
-- **Same machine only.** The relay is in guestd. Two machines, even of one
-  account, do not reach each other in v1 (owner question 4).
-- **Any `dev` process may send.** The hook socket is `0660 root:dev`. The trust
-  boundary is the `dev` user, as it already is for tmux and Claude's key files.
-- **The sender is named by guestd.** SO_PEERCRED gives the caller's pid; guestd
-  walks up as the ask path does (I-1768): the pane's agent through `TMUX_PANE`,
-  else the nearest registry record, else `agentOrAncestor`. A caller under no
-  agent is `shell`, with its own process as its mailbox key, and gets no
-  `turn_ended` (it has no turns).
-- **Any listed agent may be a target,** trigger runs included (`t-` windows,
-  I-1356), except the caller itself (a message to oneself is refused, so no agent
-  loops on itself).
+## 5. Hearing back: the mailbox and the waker
 
-### Presence (ENG-257, I-1272)
+- **The mailbox.** guestd memory, per sender session, keyed by its process
+  key (`pid:starttime`), not its `agent_id`, so a window whose agent process is
+  found later keeps its mailbox (P3-4). At most 64 events, each kept 30
+  minutes.
+- **Subscribed when the door takes it** (P1-2). A sender is subscribed to the
+  target's next `completed`, `needs_input`, `error` or open question only once
+  Say reports `delivered`, at that moment; a `waiting` message subscribes when
+  the watcher types it at the turn's end. So the turn reported is the one the
+  message started, or for an inbox delivery mid-turn, the turn that read it.
+  Each event carries `reply_to`.
+- **A worker answers with `agent_send`** to the sender; that is a `message`
+  event in the sender's mailbox and a delivery like any other.
+- **The waker** (P1-3). An event goes to the sender's open `agent_wait` if
+  there is one. Otherwise, after 15 s, if the sender is idle, guestd delivers it
+  through Say as a message from the agent it came from (`[from claude w1 a…,
+  answer with agent_send] finished: <summary>`), and it leaves the mailbox; a
+  busy sender gets it at its turn's end, as any say. So an orchestrator that
+  ended its turn is woken, and one inside `agent_wait` pays no turn for it.
+- **One waiter per sender.** A second `agent_wait` from the same session ends
+  the first with `replaced` (P3-1).
 
-A relay delivery is not the user at the machine.
+## 6. Loops (P1-4)
 
-- Into a registry record (no terminal, or a Remote Control session): the relay
-  sets the record's delivery mark, so `TakeDelivered(proc, at)` answers true once
-  for the prompt hook it starts (I-1766's marker, one definition, ruled
-  2026-11-29 20:46Z). An opencode or agy record is marked the same way.
-- Into a tmux window, typed or through the inbox: presence is tmux's
-  `client_activity` (I-1272), which `send-keys` and a socket do not move; a
-  window's prompt hook is not presence. Nothing to mark.
-- agy's `injectSteps` lands inside a running turn: no prompt hook
-  (`invocationNum` above 0, I-1762).
+- **Hops.** Every delivery carries a hop count. A turn started by a person (a
+  typed prompt, or an owner's say) is hop 0; a turn a relay delivery started
+  is that delivery's hop; a send is its sender's current hop plus one. A send
+  past hop 6 is refused "this chain of agent messages is 6 long; a person has
+  to start the next one". A woken event counts as a send from its source.
+  guestd knows which turn started from a relay delivery by the same mark
+  presence uses (below).
+- **Budget per pair.** 30 deliveries an hour from one session to another, in
+  either direction counted together; then refused "w1 and w2 have sent each
+  other 30 messages this hour".
+- **Rate per sender.** 30 sends a minute.
+- **The machine switch** (§8) stops all of it at once.
 
-### What is logged
+## 7. Presence (ENG-257, I-1272)
 
-One line per send and per wait end: `event` (`relay_send`, `relay_wait`),
-`from_id`, `to_id`, `agent`, `door`, `outcome` (`delivered`, `waiting`, a refusal
-code), `bytes`, `duration_ms`. Never the text, the summary, a reply, a session
-name, a folder or a token (CLAUDE.md "Never log what a tenant typed";
-`docs/ops/OBSERVABILITY.md`). The mailbox is memory only; nothing goes to disk.
+- A delivery into a registry record (no terminal, a Remote Control session)
+  sets I-1766's mark **only when the target was idle** (so the delivery starts
+  a turn and its prompt hook will come). An inbox message read mid-turn fires
+  no prompt hook, and a mark left by it would take the next prompt the user
+  types in Desktop (cr-relay P3-9). This is a change to say's own marking,
+  which has the same gap; it ships in the build with a test.
+- A delivery into a window needs no mark: presence there is tmux's
+  `client_activity`, which `send-keys` and a socket do not move.
+- Note for the merge: `ai-registry-257` (`d3ea1bac`) still has
+  `MarkDelivered`, against the 20:46Z ruling; that branch's merge takes
+  `TakeDelivered`.
 
-### The target is mid-turn, at a dialog, or gone
+## 8. What the user sees, and the switch (P2-5)
 
-| Target | Claude (inbox) | opencode (http) | agy | Codex, Gemini, pi (typed) |
-|---|---|---|---|---|
-| idle | new turn at once | prompt | typed, guarded | typed, guarded |
-| mid-turn | read at its next tool round (`priority: next`) | `delivery: steer` | `injectSteps` at its next model call | `waiting`: typed at the turn's end |
-| at a dialog | nothing is typed, so no dialog is answered; Claude reads it after the user answers | the dialog is opencode's own (`permission.asked`); the prompt queues | idle: refused `at_dialog` (the guard) | refused `at_dialog`; a waiting message that meets one is dropped and the sender gets `not_delivered` with the guard's sentence (I-1764) |
-| gone | `not_found` "claude is no longer running" | `not_found` | `not_found` | `not_found`; a waiting message whose window closes: `not_delivered` |
+- **The switch.** One per machine, on by default: `repose relay on|off
+  [PROJECT]` (`repose relay` alone prints `on` or `off` and the count; `repose
+  config set` exits 2 for project settings, so the relay gets its own command,
+  as `notify` has) and the project's Settings on the dashboard, the same
+  setting, kept by the api and carried to the machine in `project.json`
+  (`agent_relay: false`; an absent key is on). Off: every tool answers "the
+  agent relay is off for this machine" and nothing is delivered. How a change
+  reaches a running machine (SetupProject again, or its own command) is the
+  build's first check **[to measure]**; the contract change goes in
+  `docs/interfaces/` with it, old shape accepted.
+- **The count.** Each delivery emits say's existing `agent_prompted` event,
+  whose summary is the sender's name (`codex w2`), never the text, so each one
+  is a line in the agent's Messages thread. The Settings row shows "Agents on
+  this machine sent each other N messages in the last 24 hours", counted from
+  those events.
+- **Docs.** `apps/web/src/content/docs/agents.md` "Agents that talk to each
+  other": the tools, that it stays on the machine, which agents are reached at
+  their prompt and which only between turns, the trigger rule, the limits, the
+  switch. `cli.md` for `repose relay`. The machine guide gets four lines on the
+  tools and the `[from ...]` rule.
+- **The server name** is `repose-agents`, not `agents`, so a user's own server
+  named `agents` keeps its name (P3-10).
 
-Refusal sentences are plain and short, in the user's words, as say's are: "w2
-is asking whether you trust the folder it started in, so the message was not
-typed. Answer it in its terminal, then send again."
+## 9. Limits and restarts
 
-### Limits
+- 4 KB a message (say's cap); one waiting per window (§2); the hop, pair and
+  rate limits of §6; 4 KB per summary in an event.
+- **msg_id is persisted** (P2-3): guestd keeps the last 1000 msg_ids and their
+  answers (ids, states and codes, no text) in `/run/repose/relay-ids.json`
+  (root 0600), so a resend after a guestd restart is answered from the record.
+  There is no repeat check by text: an identical text is sent again (Claude
+  Code drops its own repeats), and nothing is ever answered `delivered` that
+  was not delivered.
+- **A guestd restart** empties the mailboxes and drops waiting relay messages,
+  which are tenant text and are not written to disk; an open `agent_wait`
+  answers `relay_restarted`.
 
-- Text 4 KB (say's `SayTextCap`).
-- Per target, 8 messages waiting at once; a ninth is refused `busy` "w2 has 8
-  messages waiting; wait for it". Typed messages queue in order, apart from say's
-  one-per-window slot, which a user's `say` keeps.
-- Per sender, 30 sends a minute; per pair, an identical text within 10 minutes is
-  answered from the first send, not sent again (Claude Code drops repeats too).
-- `msg_id` makes a resend one message (say's `saidAlready` rule): the second
-  call gets the first one's answer.
-- `agent_wait` at most 600 s a call; at most 4 waiters per sender.
-- A guestd restart empties every mailbox and waiting relay message; a waiter
-  gets `relay_restarted` and calls again. Undelivered messages are not kept on
-  disk: they are tenant text.
+## 10. The contract
 
-## 6. The contract
-
-- **Hook socket** (`guest-conventions.md`, `vsock-guestd.md`'s hook socket
-  section): `GET /relay/agents`, `POST /relay/send`, `POST /relay/wait`, JSON,
-  HTTP over the unix socket. New routes; an older guestd answers 404, which
+- **Hook socket** (`guest-conventions.md`): `GET /relay/agents`, `POST
+  /relay/send`, `POST /relay/wait`. A guestd before this answers 404, which
   `repose-mcp relay` reports as "this machine's base is older than the agent
   relay; it comes with the next base update".
-- **Nothing new on vsock or gRPC.** A delivery emits the existing
-  `agent_prompted` AgentEvent with the target's `agent_id` and, as summary, the
-  sender's name (`codex (w2)`), never the text, so the dashboard's Messages
-  thread shows it as it shows a say. Whether the api's say ingest needs a change
-  for a prompt it has no `says` row for is **[to measure]** at build; if it does,
-  the api change and `api.md` ship with it.
-- **`/etc/repose/mcp.json`** gains `agents: {type: stdio, command: repose-mcp,
-  args: [relay]}`; `relay` joins the names `repose-mcp` reserves (`sync`, `run`,
-  `status`, `hold`, `help`).
-- **opencode plugin:** hooks gain `session_id`; the plugin's sha256 joins the
-  list of earlier copies it replaces (I-481).
-- **repose-hook for agy:** prints `injectSteps` on `PreInvocation` when guestd
-  has a message for its process.
-- **Ubuntu base only.** The NixOS base is left as it is (brief); its machines
-  get no `agents` server and `agents_list` is never offered there.
+- **vsock and gRPC:** nothing new for delivery (`agent_prompted` as say has it,
+  with the target's `agent_id`). The switch rides in `project_json`.
+- **api:** `projects.agent_relay` (a migration, claimed in
+  `~/briefs/sweep-2026-11-29.log` first), the settings route, the count;
+  `api.md`, `db-schema.md`.
+- **`/etc/repose/mcp.json`:** `repose-agents: {type: stdio, command:
+  repose-mcp, args: [relay]}`; `relay` joins `repose-mcp`'s reserved names.
+- **Ubuntu base only.** The NixOS base is left as it is.
 
-## 7. The user's docs
-
-- `apps/web/src/content/docs/agents.md`: a section "Agents that talk to each
-  other": what the tools do, that it stays on the machine, the doors per agent,
-  what an idle agy, Codex, Gemini or pi does with a message (typed at its
-  prompt), and how to turn the server off for an agent (its own MCP config).
-- The machine guide (`images/guest/agent-guide.md`, I-1758): four lines naming
-  the three tools and when to use them. It costs every agent those tokens, on
-  every request.
-- `docs/features/agents.md`, the interface docs above.
-
-## 8. Work items
+## 11. Work items
 
 | # | Item | Days |
 |---|---|---|
-| 1 | guestd relay: address book from windows and records, mailbox, subscriptions, limits, the three hook-socket routes; unit tests per row of §5's table | 1.5 |
-| 2 | Claude door: windowed Claudes' inbox kept, reply socket in `cc-socks`, `peerProtocol` check; live test on 2.1.332 in `tmux -L` | 1 |
-| 3 | opencode door: plugin sends `session_id`, server discovery, prompt and steer; measured on 2.3.2; I-1788 if the plugin fallback is taken | 1.5 |
-| 4 | agy door: `injectSteps` from `repose-hook`; typed at idle; measured on 1.5.20 in the built root | 1 |
-| 5 | `repose-mcp relay` (MCP over stdio), `mcp.json`, the reserved name; the tools reach each agent in the built root | 1 |
-| 6 | Docs (public, guide, features, interfaces), DECISIONS evidence | 0.5 |
-| | **Total** | **6.5** |
+| 1 | guestd: sender walk and refusals, mailbox, subscriptions on delivery, the waker, hops, pair and rate limits, msg_id record; the three routes; Say gains the relay's sender and busy rule; the idle-only mark | 1.5 |
+| 2 | `repose-mcp relay`: MCP over stdio, per-client wait cap; `mcp.json`; reach each of the six agents in the built root; measure the caps and the RSS on small | 1 |
+| 3 | The switch: api column and route, `repose relay`, dashboard Settings row with the count, `project.json`, reaching a running machine | 1 |
+| 4 | Docs, DECISIONS evidence, live checks in `tmux -L` (Claude inbox, a typed agent, a refused daemon Codex) | 0.5 |
+| | **Total** | **4** |
 
-## 9. Counter-evidence and what would make us remove it
+## 12. Counter-evidence, and the other P3s
 
-- **Claude's socket protocol is not public.** `peerProtocol` 1 today. A change
-  breaks Claude sends until repose follows it; the check in §2.1 makes that a
-  sentence, not silence.
-- **Typing is the fragile door.** It is what Gas Town and NTM do and what the
-  report calls fragile. The guard (I-1764) removes the worst failure (an Enter
-  answering a dialog); a dialog drawn between the read and the Enter is still
-  possible, as for say.
-- **Agents answering each other forever.** Rate and repeat limits bound it;
-  the relay does not carry Claude's `hop-chain`. A loop is visible in the logs
-  as a burst of `relay_send` between one pair.
-- **Tokens.** Three tool schemas in every agent's every request, and the guide's
-  lines, for users who never orchestrate. Remove or make opt-in if the measured
-  cost is a visible share of a small machine's requests, or if, a month after
-  launch, `relay_send` lines show almost no machine using it.
-- **Someone else ships it.** Claude Code's agent teams, agy's `/swarm` and
-  opencode's own sessions solve this within one brand. The relay's case is
-  across brands on one machine, the owner's Neon-and-workers plan.
+- **Typing is the fragile door.** It is what most of the report's survey does.
+  The guard (I-1764) stops an Enter from answering a dialog; a dialog drawn
+  between the read and the Enter is still possible, as for say. agy's first
+  start shows a colour-scheme screen (I-1762) the guard does not know yet
+  (P3-8): the build captures it from 1.5.20 and adds it.
+- **Claude's socket protocol is not public** (`peerProtocol` 1). The relay
+  uses only what say already uses (ENG-256's client), so a change breaks say
+  and the relay together, and one fix mends both.
+- **Two Claudes in one folder** have the same session name; the list adds `-2`
+  and the id is always unique (P3-10).
+- **Memory.** One `repose-mcp relay` per agent session, a Go process; its RSS
+  on a small machine is measured in item 2 (P3-11). If it is over 10 MB, the
+  server moves into guestd behind the socket with a tiny stdio shim.
+- **The guest pins Claude Code 2.1.330** (`images/guest/versions.json`); the
+  reply rule was read in 2.1.330 and 2.1.332 alike (P3-12).
+- **What would make us remove it.** Fewer than one machine in twenty sending a
+  relay message a month after launch, or vendors shipping messaging across
+  brands (ACP is the candidate).
 
-## 10. Questions for the owner
+## 13. Questions for the owner
 
-1. **On by default, or one of ENG-246's opt-in opinions?** Recommendation: on
-   by default on the Ubuntu base, as the browser tools are, with the measured
-   token cost in the docs; opt-in only if that cost turns out visible.
-2. **Typing into an idle agy, Codex, Gemini or pi window.** Recommendation:
-   yes, behind the guard, because without it those agents can be sent to only
-   mid-turn (agy) or never (the others).
-3. **Workers repose starts headless (`agy acp`, opencode sessions with no
-   TUI).** Not in v1. They would be agents with no terminal to attach to and
-   their own lifecycle. Say if you want them; it is its own card.
-4. **Across machines of one account.** Not in v1: the relay is one machine's.
-   A message between machines would go through the api and needs its own design.
+Built with the recommended defaults; the questions are on the board (ENG-307) in Needs
+you and do not block the build. Whether the relay is an opt-in opinion is
+ENG-246's question 6.
+
+1. **Does decision 1 (`crossSessionInbound: "accept"`) cover messages from
+   other agents, not only say?** It removes Claude Code's own approval for
+   both. Recommended: yes; the machine switch and the trigger rule are the
+   limits. If no, the relay posts Claude messages only after the user's
+   approval in that session.
+2. **May a trigger run's agent send to other agents?** Recommended: no in v1
+   (it reads outside text); a per-trigger setting later.
+3. **The default loop budget.** Recommended: hop 6, 30 a pair an hour, 30 a
+   minute per sender.
