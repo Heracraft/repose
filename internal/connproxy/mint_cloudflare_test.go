@@ -52,7 +52,7 @@ func (c *cloudflareDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && r.URL.Path == base+"/permission_groups":
 		var gs []map[string]string
 		for _, g := range cfGroups {
-			if !(c.noResources && g["name"] == "Account Resources Read") {
+			if !c.noResources || g["name"] != "Account Resources Read" {
 				gs = append(gs, g)
 			}
 		}

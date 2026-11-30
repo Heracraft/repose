@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -59,9 +60,12 @@ func (a *askEnv) ask(t *testing.T, text string, options []string, timeoutS uint3
 func (a *askEnv) outboxMessage(t *testing.T, channel string, eventID uuid.UUID) notify.Message {
 	t.Helper()
 	var got []notify.Message
+	var mu sync.Mutex // the outbox sends each channel's lane at once
 	sender := notify.SenderFunc(func(_ context.Context, m notify.Message) error {
 		if m.EventID == eventID {
+			mu.Lock()
 			got = append(got, m)
+			mu.Unlock()
 		}
 		return nil
 	})
