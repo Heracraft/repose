@@ -112,6 +112,11 @@ func (g *Gate) StartOwnTrialIfDue(ctx context.Context, q store.Querier, u *store
 	if u.BillingStatus == "exempt" || !g.Enforce || !t.Available() {
 		return t, nil
 	}
+	if g.Enabled {
+		if sub, err := LiveSubscription(ctx, q, u.ID); err != nil || sub != nil {
+			return t, err
+		}
+	}
 	var joined bool
 	if err := q.QueryRow(ctx, `select exists (select 1 from hosts where owner_account_id = $1 and registered_at is not null
 		and state not in ('retired', 'lost'))`, u.ID).Scan(&joined); err != nil || !joined {
