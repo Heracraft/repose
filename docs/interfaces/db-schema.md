@@ -177,14 +177,14 @@ slack_installs (user_id pk fk on delete cascade, team_id text, team_name text, a
                                                     -- their presses and answers count
               channel_id text, channel_name text,   -- null: a DM to the installer
               ciphertext bytea, dek_wrapped bytea, kv_key_version text,  -- the bot token
-              broken_at timestamptz)                -- 0064, DECISIONS I-1800
+              broken_at timestamptz)                -- 0065, DECISIONS I-1800
               -- the Slack app, one per account. The bot token is a credential under the
               -- secrets envelope (bound to "slack-install:<user id>"), as a webhook
               -- route's token is; broken_at is set once when Slack refuses the token or
               -- the channel or the app is uninstalled, and nothing goes to Slack while set
 
 slack_messages (question_id pk fk on delete cascade, user_id fk, channel text, ts text)
-              -- 0064, I-1800: where a question's Slack message is, so its close updates
+              -- 0065, I-1800: where a question's Slack message is, so its close updates
               -- it in place (chat.update)
 
 webhook_tombstones (token_sha256 bytea pk, project_id uuid, at timestamptz)
