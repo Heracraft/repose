@@ -357,8 +357,16 @@
 					<h2 id="setup-h" class="hk-h2-app">Setup in {c.title}</h2>
 				</div>
 				<p class="lede">
-					Each scope's role trusts only its own subject, so a viewer grant cannot take the editor
-					role.
+					{#if c.kind === 'azure'}
+						Each scope's identity trusts only its own subject, so a viewer grant cannot act as the
+						editor identity.
+					{:else if c.kind === 'gcp'}
+						Each scope's principal is its own subject, so a viewer grant gets only the viewer's
+						roles.
+					{:else}
+						Each scope's role trusts only its own subject, so a viewer grant cannot take the editor
+						role.
+					{/if}
 				</p>
 				<dl class="hk-facts">
 					<div>
