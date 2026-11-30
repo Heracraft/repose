@@ -4,11 +4,18 @@
   Right: 3-bar visual showing both your Mac mini and repose Cloud finishing
   well ahead of a typical throttled cloud sandbox.
 -->
+<script lang="ts">
+	import { price } from '$lib/format';
+	import { OWN_HARDWARE } from '$lib/plans';
+</script>
+
 <div class="yh" data-testid="your-hardware">
 	<ul class="yh-list">
 		<li>
 			<strong>Your own hardware is already fast enough.</strong>
-			<span>x86 server or Mac mini, first host free, no per-minute meter.</span>
+			<span
+				>x86 server or Mac mini, {price(OWN_HARDWARE.priceCents)} a month, no per-minute meter.</span
+			>
 		</li>
 		<li>
 			<strong>Reach it from anywhere.</strong>

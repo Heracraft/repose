@@ -72,7 +72,11 @@ test('the pricing section offers a Mac mini or Linux server as a flush row under
 	const pricing = page.locator('#pricing');
 	const own = pricing.getByTestId('plan-own');
 	await expect(own.getByRole('heading', { level: 3, name: 'Your machine' })).toBeVisible();
-	await expect(own.locator('.hw-price .n')).toHaveText('Free');
+	// Own hardware (owner, 2026-11-30): no free tier, $10 a month for any
+	// number of hosts, 14 days free with no card.
+	await expect(own.locator('.hw-price')).toHaveText('$10 a month, any number of hosts');
+	await expect(own.locator('.hw-what')).toContainText('14 days free, no card.');
+	await expect(own).not.toContainText(/first host|unlimited/i);
 	await expect(own).toContainText(
 		'Bring your own x86 server or Mac mini: run as many sandboxes as its memory and disk hold.'
 	);
@@ -234,7 +238,7 @@ test('the hero and own-hardware copy uphold the product rules and stay honest', 
 	await expect(page.locator('.hero .hk-lead')).toContainText('x86 server or Mac mini');
 	await expect(page.locator('.hero .hk-lead')).toContainText('full permissions');
 	await expect(page.locator('.hero .hero-meta')).toContainText('7 days free on cloud');
-	await expect(page.locator('.hero .hero-meta')).toContainText('Free on your own host');
+	await expect(page.locator('.hero .hero-meta')).toContainText('14 days free on your own host');
 	await expect(page.locator('.hero .hero-meta')).toContainText('Apache 2.0');
 	// No start time or Mac memory-sizing claims on own hardware (ENG-70, ENG-91).
 	const ownNote = (await page.locator('#parts').textContent())!;
@@ -280,7 +284,10 @@ test('02 Your hardware says what ships for a box you own, and the Mac figures on
 		'Reach it from anywhere.',
 		'Real physical cores.'
 	]);
-	await expect(hw.locator('.yh-list')).toContainText('first host free, no per-minute meter');
+	await expect(hw.locator('.yh-list')).toContainText(
+		'x86 server or Mac mini, $10 a month, no per-minute meter.'
+	);
+	await expect(page.locator('main')).not.toContainText(/first host|host free|Free on your own/i);
 	await expect(hw.locator('.yh-bars')).toContainText('Build speed');
 	for (const cut of [/one command/, /every new sandbox/, /1 GB is free/, /hands? back/])
 		expect((await hw.locator('.yh').textContent())!).not.toMatch(cut);
