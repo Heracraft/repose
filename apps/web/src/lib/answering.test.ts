@@ -64,10 +64,10 @@ describe('dashboardWords (pass2-dash N2)', () => {
 		const { dashboardWords } = await import('./refusal');
 		expect(
 			dashboardWords(
-				"your host mac-mini runs as many machines at once as its cores allow, and a and b are running there. Stopping one of them frees room, or `repose run --host repose` makes this one on repose's servers"
+				"your Mac mac-mini is running as many machines as it can. Stop a or b there, or run it on repose's servers: repose run --host repose"
 			)
 		).toBe(
-			"your host mac-mini runs as many machines at once as its cores allow, and a and b are running there. Stopping one of them frees room, or New project can make it on repose's servers"
+			"your Mac mac-mini is running as many machines as it can. Stop a or b there, or make it on repose's servers with New project"
 		);
 	});
 });
@@ -154,6 +154,8 @@ describe('held on a Mac (I-1712)', () => {
 		const { heldText, sizeText } = await import('./format');
 		expect(heldText(3.8 * 1024 ** 3)).toBe('3.8 GB held');
 		expect(heldText(0)).toBe('0 B held');
+		// No reading is not 0 (review pass 2, P2-2).
+		expect(sizeText({ class: 'large', sized: false, state: 'running', vm: { vcpus: 5 } })).toBe('');
 		const vm = { vcpus: 5 };
 		expect(
 			sizeText({ class: 'large', sized: false, state: 'running', mem_used_bytes: 0, vm })

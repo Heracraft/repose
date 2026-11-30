@@ -610,7 +610,7 @@ test('a full host of your own names itself and the memory it has', async ({ page
 		await form(page).getByLabel('Name').fill(name);
 		// The form says so before Create, and Create waits (I-1654, I-1658).
 		await expect(form(page).getByTestId('nm-host-full')).toContainText(
-			'mac-full has 819 MB of memory free, and a machine starts there at 1 GB.'
+			'mac-full is full.'
 		);
 		await form(page).getByRole('button', { name: 'Create' }).click({ force: true });
 		expect(await fromApi(name)).toBeUndefined();
@@ -672,7 +672,7 @@ test('a machine on your own host shows what it uses, not a size', async ({ page 
 // sentence, the list has no row for it, and the name works again.
 test('a create the host refuses says why and leaves no row', async ({ page }) => {
 	const why =
-		'the host has as many machines running as its cores allow; stopping a running machine frees room';
+		'its host is running as many machines as it can. Stop a machine there';
 	await openForm(page);
 	const name = unique('refused');
 	await form(page).getByLabel('Name').fill(name);
@@ -714,7 +714,7 @@ test('New project on a full Mac says so before Create, with both ways out', asyn
 		await expect(form(page).getByTestId('nm-summary')).toContainText('3 of 3 running');
 		const full = form(page).getByTestId('nm-host-full');
 		await expect(full).toContainText(
-			"mac-mini runs as many machines at once as its cores allow. Stop one of its machines, or make this one on repose's servers."
+			"mac-mini is running as many machines as it can. Stop a machine there, or make this one on repose's servers."
 		);
 		await expect(full.getByRole('button', { name: /^Stop alpha-/ })).toBeVisible();
 		// Create waits for room: Enter and the button make nothing, so no
@@ -732,6 +732,59 @@ test('New project on a full Mac says so before Create, with both ways out', asyn
 		await expect(create).not.toHaveAttribute('aria-disabled', 'true');
 	} finally {
 		for (const id of made) await destroyProject(api, id);
+		await removeOwnedHosts(api).catch(() => {});
+	}
+});
+
+// A Mac without the appliance starts a machine against the room its
+// running machines leave, not macOS's free memory: the summary says the
+// room, and a full Mac holds Create (review-dash-2 P3 8, I-1690 amendment).
+test('on a Mac the form counts the room its running machines leave', async ({ page }) => {
+	const api = apiURLFromEnv();
+	await removeOwnedHosts(api);
+	await ownedHost({ limit: -1 });
+	const hostID = await ownedHost({ name: 'mac-mini' });
+	await ownedHost({ state_host: 'mac-mini', restart: true });
+	const G = 1024 * 1024 * 1024;
+	const made: string[] = [];
+	const vm = async (id: string, mem: number) => {
+		const res = await fetch(`${process.env.FAKEAPI_ADMIN_URL}/vm`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				project_id: id,
+				vcpus: 5,
+				mem_bytes: mem,
+				full_vcpus: 5,
+				full_mem_bytes: mem
+			})
+		});
+		if (!res.ok) throw new Error(`/vm: ${res.status}`);
+	};
+	try {
+		const a = await createProjectAs(api, unique('room-a'), 'large');
+		made.push(a.id);
+		await ownedHost({ project_id: a.id, host_id: hostID });
+		await vm(a.id, 8 * G);
+		await openForm(page);
+		const summary = form(page).getByTestId('nm-summary');
+		// 24 GB less macOS's 4 less the 8 GB machine.
+		await expect(summary).toContainText('12 GB room · 1 running');
+		await shots(page, 'new-project-mac-room');
+		const b = await createProjectAs(api, unique('room-b'), 'large');
+		made.push(b.id);
+		await ownedHost({ project_id: b.id, host_id: hostID });
+		await vm(b.id, 8 * G);
+		const c = await createProjectAs(api, unique('room-c'), 'large');
+		made.push(c.id);
+		await ownedHost({ project_id: c.id, host_id: hostID });
+		await vm(c.id, 4 * G);
+		await openForm(page);
+		await expect(form(page)).toContainText(
+			"mac-mini's running machines hold the memory it gives its machines."
+		);
+	} finally {
+		while (made.length) await destroyProject(api, made.pop()!);
 		await removeOwnedHosts(api).catch(() => {});
 	}
 });

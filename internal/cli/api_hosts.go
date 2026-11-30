@@ -13,9 +13,13 @@ import (
 
 // Host is a row of GET /hosts.
 type Host struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	State string `json:"state"`
+	// Locked is set while the host is a Mac logged in with its screen
+	// locked: resting machines keep their memory until the unlock
+	// (DECISIONS I-1726). Absent from older apis and other hosts.
+	Locked bool   `json:"locked,omitempty"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	State  string `json:"state"`
 	// Provider is where it runs (`mac`, `metal`); Arch its machine
 	// architecture (`aarch64`, `x86_64`). Both are what the host said at
 	// registration, and both are empty until then.
@@ -24,8 +28,12 @@ type Host struct {
 	// MemBytes, VCPUs and Cores are the hardware as it registered; 0
 	// before that.
 	MemBytes int64 `json:"mem_bytes"`
-	VCPUs    int   `json:"vcpus"`
-	Cores    int   `json:"cores"`
+	// FreeMemBytes is what an online host that shares its memory has
+	// free, the figure placement uses (I-1630, I-1654); absent on others
+	// and from an older api.
+	FreeMemBytes *int64 `json:"free_mem_bytes,omitempty"`
+	VCPUs        int    `json:"vcpus"`
+	Cores        int    `json:"cores"`
 	// Projects is how many of the account's live machines are placed on
 	// it; RunningProjects how many of those hold memory right now.
 	Projects        int `json:"projects"`

@@ -16,7 +16,9 @@
 	import CopyButton from '$lib/hk/CopyButton.svelte';
 	// import HeroVisual from '$lib/components/landing/HeroVisual.svelte';
 	import UseCasesStack from '$lib/components/landing/UseCasesStack.svelte';
+	import MacFigures from '$lib/components/landing/MacFigures.svelte';
 	import YourHardware from '$lib/components/landing/YourHardware.svelte';
+	import { MAC_DESIGN2_LIVE } from '$lib/data/mac-figures';
 	import IdleTiers from '$lib/components/landing/IdleTiers.svelte';
 	import AttachHub from '$lib/components/landing/AttachHub.svelte';
 	// import { loadHero } from '$lib/components/landing/heroes';
@@ -204,6 +206,7 @@
 			</div>
 		</div>
 		<YourHardware />
+		{#if MAC_DESIGN2_LIVE}<MacFigures />{/if}
 	</section>
 
 	<section class="band" id="idle" aria-labelledby="idle-h">

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/user"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -59,12 +61,15 @@ func platformFor(o Options) platform {
 		loop: func(ctx context.Context, mgr *guest.Manager, log *slog.Logger) {
 			macMgr.Store(mgr)
 			if o.SnapshotDir != "" {
-				// A destroyed machine's kept clones go at once, not at
-				// the next ten-minute sweep (I-1712).
+				// A destroyed machine's kept clones go once its grace has
+				// passed (an in-place restore makes its new guest within
+				// it), not at the next ten-minute sweep (I-1712, I-1726).
 				mgr.SetOnDestroyed(func() {
-					if live := mgr.LiveProjects(); live != nil {
-						mgr.SweepKeptClones(context.WithoutCancel(ctx), keptClonesWanted(o.SnapshotDir, live))
-					}
+					time.AfterFunc(guest.GoneGrace+5*time.Second, func() {
+						if live := mgr.LiveProjects(); live != nil {
+							mgr.SweepKeptClones(context.WithoutCancel(ctx), keptClonesWanted(o.SnapshotDir, live))
+						}
+					})
 				})
 			}
 			// The control socket is the user's, so `repose host restart`
@@ -345,8 +350,7 @@ func adaptMac(ctx context.Context, o Options, m MacOptions, u macUser, r shell.R
 		// Two steps (I-1682): a pause first, the save after
 		// --mac-rest-save-after, or at once when macOS is short.
 		d.RestSaveAfter = m.RestSaveAfter
-		memInfo := d.MemInfo
-		d.MemoryTight = func() bool { return memoryTight(memInfo) }
+		d.MemoryTight = func() bool { return memoryTight(pressureLevel) }
 	}
 	d.SessionState = func(ctx context.Context) string {
 		switch s := session(ctx); {
@@ -595,17 +599,23 @@ func unreachable(path string, uid, gid int) string {
 	}
 }
 
-// memoryTight reports whether macOS has under a quarter of its memory free
-// (free, inactive, speculative and purgeable pages): then a resting
-// machine is saved at once rather than after --mac-rest-save-after. An
-// unreadable figure is not tight: the save waits for its time.
-func memoryTight(memInfo func() (uint64, uint64, error)) bool {
-	if memInfo == nil {
-		return false
+// memoryTight reports whether macOS says its memory is under pressure:
+// kern.memorystatus_vm_pressure_level 2 (warn) or 4 (critical). A free
+// figure is not that signal: macOS counts a paused VM's pages and the
+// file cache as reclaimable, and memory_pressure read 91-93 percent free
+// with 13.6 GB held by resting machines (review-mac-2, 2026-11-27;
+// DECISIONS I-1726). The commit being full is the other signal, which the
+// guest manager reads itself (CommitFull).
+func memoryTight(level func() (int, error)) bool {
+	n, err := level()
+	return err == nil && n >= 2
+}
+
+// pressureLevel reads kern.memorystatus_vm_pressure_level.
+func pressureLevel() (int, error) {
+	out, err := exec.Command("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level").Output()
+	if err != nil {
+		return 0, err
 	}
-	total, avail, err := memInfo()
-	if err != nil || total == 0 {
-		return false
-	}
-	return avail < total/4
+	return strconv.Atoi(strings.TrimSpace(string(out)))
 }

@@ -41,6 +41,18 @@ const HeartbeatWindow = 90 * time.Second
 // LockPlacement is the advisory lock serialising placements.
 const LockPlacement int64 = 1100
 
+// GuestOverheadBytes is what a guest's unit may hold beyond its RAM,
+// hostd's guest.OverheadMiB: hostd on a host repose runs admits a guest
+// only with the class's memory and this free, so placement there asks
+// for both, or it places a machine the host then refuses (ENG-191,
+// council M8, I-1566). A host an account owns admits by its own rule
+// (OwnedStartFreeBytes, I-1630), so it is asked as before.
+const GuestOverheadBytes int64 = 512 << 20
+
+// classAskSQL is $3, the class memory, as a host h is asked for it: with
+// GuestOverheadBytes on a host repose runs.
+var classAskSQL = `($3::bigint + case when h.owner_account_id is null then ` + strconv.FormatInt(GuestOverheadBytes, 10) + ` else 0 end)`
+
 // ClassRAM is the memory a class reserves (DESIGN.md §5).
 func ClassRAM(class string) int64 {
 	switch class {
@@ -212,7 +224,7 @@ const freeSQL = `(case when ` + sharesSQL + ` then h.free_mem_bytes else ` + fle
 // class's memory under its reserve, as it always has.
 var memSQL = `(case when ` + sharesSQL + `
 		        then h.free_mem_bytes >= ` + strconv.FormatInt(OwnedStartFreeBytes, 10) + `
-		        else ` + fleetFreeSQL + ` >= $3 end)`
+		        else ` + fleetFreeSQL + ` >= ` + classAskSQL + ` end)`
 
 // Target is who a placement is for (DECISIONS I-1366). A host a user
 // owns takes only that user's projects, and a user whose plan sells no
@@ -489,7 +501,7 @@ func Freeing(ctx context.Context, q interface {
 		   and `+runtimeSQL+`
 		   and `+pinSQL+`
 		   and (`+sharesSQL+`
-		        or least(h.free_mem_bytes + g.going, h.mem_bytes - `+hostReserveSQL+` - coalesce(r.reserved_bytes, 0) + g.stopping) >= $3))`,
+		        or least(h.free_mem_bytes + g.going, h.mem_bytes - `+hostReserveSQL+` - coalesce(r.reserved_bytes, 0) + g.stopping) >= `+classAskSQL+`))`,
 		t.args(now, class, holdBytes, volumeBytes)...).Scan(&ok)
 	return ok, err
 }

@@ -117,8 +117,9 @@
 			<p class="label num"><span class="n">3.6 </span>Memory</p>
 			<h4 class="item-title">Stopped sandboxes give memory back</h4>
 			<p class="copy">
-				An idle one is paused and keeps its memory; your next command wakes it in
-				{seconds(REST.wake)}.
+				An idle one rests with its memory held, and your next command wakes it in
+				{seconds(REST.pauseWake)}. After 30 minutes, while the Mac's screen is unlocked, its memory
+				goes to disk and back to macOS; the next command then wakes it in {seconds(REST.wake)}.
 			</p>
 		</div>
 		<div class="mf-fig">{@render chart(REST.chart)}</div>
@@ -126,10 +127,10 @@
 	<li>
 		<div class="mf-copy">
 			<p class="label num"><span class="n">3.7 </span>Restart</p>
-			<h4 class="item-title">Restart and keep memory, when there is room</h4>
+			<h4 class="item-title">Restart and keep memory</h4>
 			<p class="copy">
-				<code>repose host restart</code> saves each sandbox's memory to disk, or refuses when the disk
-				has no room for it; they are back once you log in.
+				<code>repose host restart</code> saves each sandbox's memory to disk, then restarts the Mac; they
+				are back once you log in. It needs the Mac's screen unlocked.
 			</p>
 		</div>
 		<div class="mf-fig">{@render chart(RESTART)}</div>

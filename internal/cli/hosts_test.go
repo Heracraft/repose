@@ -162,6 +162,20 @@ func TestHostAddListRm(t *testing.T) {
 		t.Fatalf("memory and last seen are unknown before it joins:\n%s", got)
 	}
 
+	// An install that never finished is not "waiting" for ever (ENG-60):
+	// once its join token has expired the host is `expired`, and one line
+	// says what that means and how to start over.
+	fake.ExpireJoinToken("spare")
+	out.buf.Reset()
+	if err := HostLsCmd(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	got = out.buf.String()
+	if !strings.Contains(got, "mac-mini  waiting") || !strings.Contains(got, "spare     expired") ||
+		!strings.Contains(got, "spare: never finished installing. Remove it and add it again: repose host rm spare, then repose host add\n") {
+		t.Fatalf("an expired install:\n%s", got)
+	}
+
 	e.Quiet = true
 	out.buf.Reset()
 	if err := HostLsCmd(ctx, e); err != nil {
@@ -528,5 +542,26 @@ func TestHostRmLocalOnLinux(t *testing.T) {
 	err = HostRmLocalCmd(context.Background(), e, true, nil)
 	if err == nil || !strings.Contains(err.Error(), hostUninstallX86) || strings.Contains(err.Error(), "Mac") {
 		t.Fatalf("an x86 install: %v", err)
+	}
+}
+
+// TestHostLsSaysHowMuchRoomIsLeft is ENG-217: with two boxes a customer
+// had to guess which had room; the only place the free figure appeared
+// was a create's refusal. `repose host ls` now says what an online host
+// that shares its memory has free, the figure placement uses (I-1630).
+func TestHostLsSaysHowMuchRoomIsLeft(t *testing.T) {
+	ctx := context.Background()
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	e, _ := newRoundtripEnv(t, fake)
+	out := &discardWriter{}
+	e.Out = out
+	fake.AddOwnedHost("e2e-x86-b")
+	fake.SetOwnedHostFree("e2e-x86-b", 750<<20)
+	if err := HostLsCmd(ctx, e); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.buf.String(); !strings.Contains(got, "24 GB, 0.7 GB free") {
+		t.Fatalf("host ls:\n%s", got)
 	}
 }

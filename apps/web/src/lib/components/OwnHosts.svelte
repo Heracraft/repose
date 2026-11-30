@@ -282,7 +282,20 @@
 	 * (I-1690 amendment, review-dash P2 #2). */
 	function hostWord(h: OwnedHost): string {
 		if (h.state === 'ready' && h.restarting_since) return 'restarting';
+		if (expired(h)) return 'expired';
 		return stateWord(h.state);
+	}
+
+	/** A host whose install never finished: it has not joined and its join
+	 * token has run out, so it can no longer join (ENG-60). `repose host ls`
+	 * says `expired` too. */
+	function expired(h: OwnedHost): boolean {
+		return (
+			h.state === 'registering' &&
+			!h.registered_at &&
+			!!h.join_token_expires_at &&
+			Date.parse(h.join_token_expires_at) < Date.now()
+		);
 	}
 
 	function tone(s: HostState): 'on' | 'busy' | 'idle' {
@@ -295,7 +308,15 @@
 	function size(h: OwnedHost): string {
 		if (!h.mem_bytes) return '—';
 		const cores = h.cores || h.vcpus;
-		return cores ? `${gb(h.mem_bytes)} · ${cores} cores` : gb(h.mem_bytes);
+		const total = cores ? `${gb(h.mem_bytes)} · ${cores} cores` : gb(h.mem_bytes);
+		// What is left for machines, the figure placement uses, so the
+		// box with room is plain before a create is refused (ENG-217).
+		return h.free_mem_bytes === undefined ? total : `${total} · ${freeGB(h.free_mem_bytes)} free`;
+	}
+
+	/** Free memory as the api's refusal says it: one decimal, no ".0". */
+	function freeGB(b: number): string {
+		return `${(Math.max(b, 0) / 2 ** 30).toFixed(1).replace(/\.0$/, '')} GB`;
 	}
 
 	function machines(h: OwnedHost): string {
@@ -457,7 +478,7 @@
 								     a separator (review-dash 9, I-1654). -->
 								<span class="phone-meta">
 									<span class="pm-line"
-										><span class="dot" data-tone={tone(h.state)}></span>{hostWord(
+										><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(
 											h
 										)}{#if h.last_heartbeat_at}<span class="nw">&nbsp;· heard {heard(h)}</span
 											>{/if}</span
@@ -467,7 +488,7 @@
 								</span>
 							</td>
 							<td class="c-state"
-								><span class="dot" data-tone={tone(h.state)}></span>{hostWord(h)}</td
+								><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(h)}</td
 							>
 							<td class="c-size">{size(h)}</td>
 							<td class="c-machines">{machines(h)}</td>
@@ -496,6 +517,15 @@
 								{/if}
 							</td>
 						</tr>
+						{#if expired(h) && confirming !== h.id}
+							<tr class="confirm-row">
+								<td colspan="6">
+									<p class="restarted" data-testid="host-expired">
+										{h.name} never finished installing. Remove it and add it again.
+									</p>
+								</td>
+							</tr>
+						{/if}
 						{#if restarted[h.id] && restartFor !== h.id}
 							<tr class="confirm-row">
 								<td colspan="6">
@@ -661,8 +691,10 @@
 						Run this on the machine you are adding. It is not shown again, and it works once.
 					</p>
 					{#if x86Step}<h3 class="hdlg-where">On a Mac</h3>{/if}
-					{#if !made?.install?.command}
-						<!-- The step is a repose command (review-dash P2 #3). -->
+					{#if step.startsWith('repose ')}
+						<!-- The step is a repose command (review-dash P2 #3), whether
+						     the api composed it or this page did (review-dash-2 P2 2:
+						     the live api sends the command, and the line was gone). -->
 						<p class="hdlg-facts hdlg-first" data-testid="host-mac-cli">
 							The Mac needs the repose CLI and <code>repose login</code> first:
 							<a class="hk-link" href={resolve('/docs/[slug]', { slug: 'cli' })}>Install</a>.

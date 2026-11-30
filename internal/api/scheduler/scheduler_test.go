@@ -16,6 +16,7 @@ import (
 	"github.com/heracraft/repose/internal/api/scheduler"
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/db/testdb"
+	"github.com/heracraft/repose/internal/hostd/guest"
 )
 
 func TestMain(m *testing.M) { os.Exit(testdb.Run(m)) }
@@ -132,8 +133,9 @@ func TestPickTable(t *testing.T) {
 func TestConcurrentPlacementsReserveExactly(t *testing.T) {
 	pool := testdb.Open(t)
 	ctx := context.Background()
-	// 256 GB host: reserve 16 GB, 240 GB free for 30 large (8 GB) guests.
-	hid := addHost(t, pool, host{"big", "ready", false, 256 << 30, 256 << 30, 1 << 40, time.Now()})
+	// 256.5 GB host: reserve 16 GB, 240.5 GB free for 30 large (8 GB)
+	// guests, the last asked with hostd's 512 MiB on top (ENG-191).
+	hid := addHost(t, pool, host{"big", "ready", false, 256<<30 + 512<<20, 256<<30 + 512<<20, 1 << 40, time.Now()})
 	uid := uuid.Must(uuid.NewV7())
 	if _, err := pool.Exec(ctx, "insert into users (id, handle) values ($1, 'u')", uid); err != nil {
 		t.Fatal(err)
@@ -922,9 +924,11 @@ func TestFleetPlacementIsUnchangedBySharing(t *testing.T) {
 	for i := range 3 {
 		commit(t, pool, fleet, "xl", fmt.Sprintf("f%d", i))
 	}
-	p, err := pick(t, pool, "large", 1<<30, 40<<30)
+	// A small, not a large: a host repose runs is asked for the class and
+	// hostd's 512 MiB (ENG-191), and 8 GiB of room is not 8.5.
+	p, err := pick(t, pool, "small", 1<<30, 40<<30)
 	if err != nil || p.Name != "fleet-01" || p.FreeBytes != 8<<30 {
-		t.Fatalf("a large into the fleet's last 8 GiB: %+v %v, want fleet-01 with 8 GiB", p, err)
+		t.Fatalf("a small into the fleet's last 8 GiB: %+v %v, want fleet-01 with 8 GiB", p, err)
 	}
 	if p, err := pick(t, pool, "xl", 1<<30, 40<<30); !errors.Is(err, scheduler.ErrNoCapacity) || errors.Is(err, scheduler.ErrNoOwnHost) {
 		t.Fatalf("an xl past the fleet's class room with 60 GiB reported free: %+v %v, want ErrNoCapacity", p, err)
@@ -944,8 +948,13 @@ func TestFleetPlacementIsUnchangedBySharing(t *testing.T) {
 	if p, err := pick(t, pool, "large", 1<<30, 40<<30); !errors.Is(err, scheduler.ErrNoCapacity) {
 		t.Fatalf("a large on a fleet host reporting 4 GiB: %+v %v, want ErrNoCapacity", p, err)
 	}
-	if p, err := pick(t, pool, "small", 1<<30, 40<<30); err != nil || p.FreeBytes != 4<<30 {
-		t.Fatalf("a small on a fleet host reporting 4 GiB: %+v %v, want placed with 4 GiB", p, err)
+	// 4 GiB reported is a tiny's 2 and hostd's 512 MiB, not a small's 4
+	// and the 512 (ENG-191).
+	if p, err := pick(t, pool, "small", 1<<30, 40<<30); !errors.Is(err, scheduler.ErrNoCapacity) {
+		t.Fatalf("a small on a fleet host reporting 4 GiB: %+v %v, want ErrNoCapacity", p, err)
+	}
+	if p, err := pick(t, pool, "tiny", 1<<30, 40<<30); err != nil || p.FreeBytes != 4<<30 {
+		t.Fatalf("a tiny on a fleet host reporting 4 GiB: %+v %v, want placed with 4 GiB", p, err)
 	}
 	// Freeing on the fleet still counts the stopping class.
 	if _, err := pool.Exec(ctx, "update projects set state = 'stopping' where slug = 'f0'"); err != nil {
@@ -968,5 +977,38 @@ func share(t *testing.T, pool *db.Pool, hostID uuid.UUID) {
 	t.Helper()
 	if _, err := pool.Exec(context.Background(), "update hosts set features = array_append(features, $2) where id = $1", hostID, scheduler.SharedFeature); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestFleetAsksForWhatHostdAdmits is ENG-191 (council M8, I-1566): hostd
+// admits a guest when it has the class's memory plus OverheadMiB (512 MiB)
+// free, so a placement that asked for the class alone put a machine on a
+// host that then refused it, and the project landed in error. At exactly
+// the class's memory the api now refuses too; with the overhead on top it
+// places.
+func TestFleetAsksForWhatHostdAdmits(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		free int64
+		want bool
+	}{
+		{"the class alone", 8 << 30, false},
+		{"the class and the overhead", 8<<30 + 512<<20, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool := testdb.Open(t)
+			addHost(t, pool, host{"a", "ready", false, 64 << 30, c.free, 1 << 40, time.Now()})
+			p, err := pick(t, pool, "large", 1<<30, 40<<30)
+			if c.want != (err == nil) {
+				t.Fatalf("free %d: %+v %v, want placed %v", c.free, p, err, c.want)
+			}
+		})
+	}
+}
+
+// The overhead placement adds is hostd's own (ENG-191).
+func TestGuestOverheadIsHostds(t *testing.T) {
+	if scheduler.GuestOverheadBytes != int64(guest.OverheadMiB)<<20 {
+		t.Fatalf("scheduler.GuestOverheadBytes %d, hostd's guest.OverheadMiB is %d MiB", scheduler.GuestOverheadBytes, guest.OverheadMiB)
 	}
 }

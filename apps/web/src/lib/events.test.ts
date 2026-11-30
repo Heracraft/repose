@@ -62,7 +62,7 @@ describe('eventKind', () => {
 		expect(eventKind('snapshot.created').label).toBe('snapshot');
 		expect(eventKind('project.created').label).toBe('created');
 		expect(eventKind('host_restarted')).toEqual({
-			label: 'server restart',
+			label: 'restarted',
 			tone: 'attention',
 			group: 'machine'
 		});

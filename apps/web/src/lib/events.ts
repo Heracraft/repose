@@ -123,9 +123,10 @@ const LABELS: Record<string, { label: string; tone: EventTone }> = {
 	host_moved: { label: 'moved', tone: 'neutral' },
 	billing_stopped: { label: 'stopped', tone: 'error' },
 	'project.created': { label: 'created', tone: 'neutral' },
-	// A server restart stopped the machine (I-645); the summary says when
-	// the server was back.
-	host_restarted: { label: 'server restart', tone: 'attention' },
+	// A restart of the machine's server, or of the customer's own host,
+	// stopped it (I-645); the summary names which and when it was back.
+	// "server restart" read as repose's on a Mac (review-dash-2 P3 12).
+	host_restarted: { label: 'restarted', tone: 'attention' },
 	// A running machine that has not answered for about three minutes
 	// (I-1652): the summary says how long and what `repose start` costs.
 	not_answering: { label: 'not answering', tone: 'attention' },

@@ -419,3 +419,21 @@ func TestMacMemoryCellIsWhatTheMacHolds(t *testing.T) {
 		t.Fatalf("x86 cell %q", got)
 	}
 }
+
+// DECISIONS I-1726: `repose host ls` says when a Mac is locked, so resting
+// machines keep their memory until the unlock.
+func TestHostListSaysAMacIsLocked(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	e, _ := newRoundtripEnv(t, fake)
+	out := &discardWriter{}
+	e.Out, e.ErrOut = out, &discardWriter{}
+	id := fake.AddOwnedHost("mac-mini")
+	fake.SetHostLocked(id, true)
+	if err := HostLsCmd(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.buf.String(); !strings.Contains(got, "mac-mini: locked: resting machines keep their memory until you unlock it.\n") {
+		t.Fatalf("host ls:\n%s", got)
+	}
+}

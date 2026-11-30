@@ -726,6 +726,9 @@ type Manager struct {
 	commitMu sync.Mutex
 	resMu    sync.Mutex
 	reserved map[string]reservation
+	// gone is when each project's guest was last destroyed (GoneGrace).
+	goneMu sync.Mutex
+	gone   map[string]time.Time
 	// onDestroyed is SetOnDestroyed's hook (Deps.OnDestroyed wins).
 	onDestroyed atomic.Pointer[func()]
 
@@ -1204,6 +1207,9 @@ func (m *Manager) hostBootInfo() (string, int64) {
 // Heartbeat builds the periodic heartbeat.
 func (m *Manager) Heartbeat() *hostdv1.Heartbeat {
 	hb := &hostdv1.Heartbeat{FreeMemBytes: m.FreeMemBytes(), PoolFreeBytes: m.PoolFreeBytes(), PoolBytes: m.PoolBytes(), Draining: m.Draining(), PoolUnavailable: m.PoolUnavailable()}
+	if ss := m.d.SessionState; ss != nil {
+		hb.SessionLocked = ss(context.Background()) == SessionLocked
+	}
 	if m.d.Load1 != nil {
 		hb.Load1 = m.d.Load1()
 	}

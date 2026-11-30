@@ -91,6 +91,8 @@ var hostNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 // is taken by the row of GET /internal/hosts, which is the edge's view
 // of the fleet and a different thing entirely.
 type OwnedHost struct {
+	// Locked: a Mac logged in with its screen locked (I-1726); SetHostLocked.
+	Locked          bool   `json:"locked,omitempty"`
 	ID              string `json:"id"`
 	Name            string `json:"name"`
 	State           string `json:"state"`
@@ -115,6 +117,9 @@ type OwnedHost struct {
 	// RestartingSince is set while the host restarts through repose
 	// (I-1690 amendment).
 	RestartingSince *time.Time `json:"restarting_since,omitempty"`
+	// RoomBytes is a Mac's room: its memory less 4 GiB less the VM size of
+	// each running machine there not resting as a save (I-1690 amendment).
+	RoomBytes       *int64     `json:"room_bytes,omitempty"`
 	LastHeartbeatAt *time.Time `json:"last_heartbeat_at,omitempty"`
 	RegisteredAt    *time.Time `json:"registered_at,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
@@ -369,6 +374,10 @@ func (f *Fake) listHosts(w http.ResponseWriter, r *http.Request) *apiError {
 		}
 		row := h.OwnedHost
 		row.JoinToken, row.JoinTokenExpiresAt, row.Install = "", nil, nil
+		if h.State == "registering" && h.RegisteredAt == nil {
+			// Until when it can join, as the api says it (ENG-60).
+			row.JoinTokenExpiresAt = h.JoinTokenExpiresAt
+		}
 		row.Projects, row.RunningProjects = f.machinesOn(h.ID)
 		row.Snapshots = f.snapshotsOn(h.ID)
 		if h.State == "ready" && !h.oldHostd {
@@ -376,11 +385,22 @@ func (f *Fake) listHosts(w http.ResponseWriter, r *http.Request) *apiError {
 			// I-1640 bound on a Mac.
 			free := h.reportedFree()
 			row.FreeMemBytes = &free
-			if row.Arch == "aarch64" && row.VCPUs > 0 {
+			// None on a Mac without the appliance (I-1692).
+			if row.Arch == "aarch64" && row.VCPUs > 0 && !h.restarts {
 				row.RunningLimit = max((row.VCPUs-2)/2, 1)
 			}
 		}
 		row.CanRestart = h.restarts
+		if h.restarts && h.State == "ready" && !h.oldHostd && h.MemBytes > 0 {
+			room := h.MemBytes - 4<<30
+			for _, p := range f.projects {
+				if p.HostID == h.ID && !p.destroyed && p.State == "running" && p.VM != nil && (p.Resting == nil || !p.restSaved) {
+					room -= p.VM.MemBytes
+				}
+			}
+			room = max(room, 0)
+			row.RoomBytes = &room
+		}
 		out = append(out, &row)
 	}
 	writeJSON(w, 200, out)
@@ -598,6 +618,18 @@ func (f *Fake) nextHostName(owner string) string {
 // ever makes a `registering` one, because in the real api a host
 // becomes `ready` by running hostd, which nothing here does; a test
 // about what a working host looks like starts from this.
+// SetHostLocked marks an owned host a Mac logged in with its screen
+// locked, as its hostd's heartbeat says (DECISIONS I-1726).
+func (f *Fake) SetHostLocked(id string, locked bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, h := range f.ownedHosts {
+		if h.ID == id {
+			h.Locked = locked
+		}
+	}
+}
+
 func (f *Fake) AddOwnedHost(name string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -747,16 +779,16 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 			return "", h, nil
 		}
 	}
-	msg := "your host " + own[0].Name + " " + f.ownHostWhy(own[0], class, false)
+	msg := ownLabel(own[0].Name, own[0].Arch) + " " + f.ownHostWhy(own[0], class, false)
 	if len(own) > 1 {
 		why := make([]string, len(own))
 		for i, h := range own {
 			why[i] = h.Name + " " + f.ownHostWhy(h, class, true)
 		}
-		msg = "none of your hosts can start a machine: " + strings.Join(why, "; ")
+		msg = "none of your hosts has room: " + strings.Join(why, "; ")
 		for _, h := range own {
 			if h.oldHostd {
-				msg = "none of your hosts can take " + aClass(class) + " machine (" + gbText(int64(classGB[class])<<30) + "): " + strings.Join(why, "; ")
+				msg = "none of your hosts has room for " + aClass(class) + " machine (" + gbText(int64(classGB[class])<<30) + "): " + strings.Join(why, "; ")
 				break
 			}
 		}
@@ -785,8 +817,17 @@ func (f *Fake) hostPin(u *userRec, host *string, placement string) (*ownedHostRe
 	return nil, invalid("you have no host called %s", want).withDetail(map[string]any{"reason": "host", "host": want})
 }
 
+// ownLabel is the api's ops.ownLabel: "your Mac NAME" for an arm64
+// host of the user's own, else "your host NAME" (I-1724).
+func ownLabel(name, arch string) string {
+	if arch == "aarch64" || arch == "arm64" {
+		return "your Mac " + name
+	}
+	return "your host " + name
+}
+
 // ownHostWhy is the api's ops.Engine.ownHostWhy: why one host took no
-// placement, as the words after its name.
+// placement, as the words after its name (I-1724's words).
 func (f *Fake) ownHostWhy(h *ownedHostRec, class string, short bool) string {
 	switch h.State {
 	case "registering":
@@ -795,9 +836,9 @@ func (f *Fake) ownHostWhy(h *ownedHostRec, class string, short bool) string {
 			if short {
 				return "never finished installing"
 			}
-			return "never finished installing, and its join token has expired; `repose host rm " + h.Name + "` and `repose host add` start over"
+			return "never finished installing. Remove it and add it again: repose host rm " + h.Name + ", then repose host add"
 		}
-		return "has not registered yet"
+		return "has not joined your account yet"
 	case "unreachable":
 		quiet := "90s"
 		if h.LastHeartbeatAt != nil {
@@ -805,33 +846,14 @@ func (f *Fake) ownHostWhy(h *ownedHostRec, class string, short bool) string {
 		}
 		return "has not answered for " + quiet
 	case "draining":
-		if short {
-			return "is being removed"
-		}
-		return "is being removed, so nothing can be placed on it"
+		return "is being removed"
 	}
-	// The api names the figure that refused (I-1586); the fake has no
-	// disk, so memory is the only one it can. Since I-1630 that is what
-	// the host reports free against a gigabyte, with no class.
-	free, need := f.room(h, class)
-	if free >= need {
-		if short {
-			return "has no room"
-		}
-		if h.oldHostd {
-			return "has no room for " + aClass(class) + " machine"
-		}
-		return "has no room for a machine"
-	}
+	// The fake has no disk, so memory is the only figure it can refuse
+	// by; either way the host is full.
 	if short {
-		return "has " + gbText(free) + " free"
+		return "is full"
 	}
-	if h.oldHostd {
-		return "has " + gbText(free) + " of memory free for machines, and " + aClass(class) + " machine needs " + gbText(need) +
-			". A machine holds its memory while it runs, so stopping one frees room for it"
-	}
-	return "has " + gbText(max(free, 0)) + " of memory free, and a machine starts there when it has at least " + gbText(ownedStartFreeBytes) +
-		" free. Stopping a machine frees the memory it uses"
+	return "is full. Stop a machine there"
 }
 
 // ownedStartFreeBytes is scheduler.OwnedStartFreeBytes, the free memory

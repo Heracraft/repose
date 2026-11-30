@@ -33,7 +33,7 @@ import (
 // macHostVersion is the hostd-<version> release `repose host add` installs
 // on a Mac. The release must be published before a CLI that pins it
 // (TestReleaseAssetsAnswerAnonymously checks it answers).
-const macHostVersion = "2026.11.28.2"
+const macHostVersion = "2026.11.29.2"
 
 // The Mac's lab knobs: a manifest to install from and the key it is
 // signed with, for the Mac days before a release exists. No Mac owner
@@ -324,8 +324,21 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 		_ = os.Remove(argumentPath)
 	}
 	_, _ = fmt.Fprintf(e.ErrOut, "%s joined your account in %ds.\n", who, int(time.Since(t0).Seconds()+0.5))
+	// Said once, here: what decides whether resting machines give their
+	// memory back on this Mac (DECISIONS I-1726).
+	_, _ = fmt.Fprintln(e.ErrOut, macLockNotice)
 	return nil
 }
+
+// macLockNotice is the one line `repose host add` prints on a Mac about
+// its screen lock (I-1726): macOS cannot save a machine's memory while
+// the screen is locked, and a Mac left at its settings locks about 20
+// minutes after its last use.
+const macLockNotice = "While this Mac's screen is locked, resting machines keep their memory; it locks by itself about 20 minutes after you leave it. To have them give it back while you are away, turn the lock off in System Settings > Lock Screen."
+
+// macLockedLine is `repose host ls`'s line for a Mac logged in with its
+// screen locked (I-1726).
+const macLockedLine = "locked: resting machines keep their memory until you unlock it."
 
 // macHostManifest is the pinned release's manifest, checked against the
 // release key, or the lab's from envMacHostManifestURL with its key.

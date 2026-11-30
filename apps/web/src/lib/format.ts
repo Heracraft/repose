@@ -268,8 +268,11 @@ export function sizeText(p: {
 }): string {
 	if (p.state === 'running' && p.vm) {
 		// A Mac (I-1712): what macOS gives up for the machine, 0 while it
-		// rests as a save, in the CLI's word.
-		return heldText(p.mem_used_bytes ?? 0);
+		// rests as a save, in the CLI's word; nothing while the api has no
+		// reading, which is not 0 (review pass 2, P2-2).
+		return p.mem_used_bytes === undefined || p.mem_used_bytes === null
+			? ''
+			: heldText(p.mem_used_bytes);
 	}
 	if (unsized(p)) {
 		return p.state === 'running' && p.mem_used_bytes ? `${bytes(p.mem_used_bytes)} used` : '';

@@ -97,3 +97,24 @@ func TestDestroyRunsTheHook(t *testing.T) {
 		t.Fatal("the destroy hook did not run")
 	}
 }
+
+// DECISIONS I-1726: an in-place restore destroys the old guest before it
+// makes the new one, so a project whose guest just went stays live for
+// GoneGrace and keeps its kept snapshot clones: the sweep at that destroy
+// took the clone the restore was about to read, and every in-place
+// restore read the stream instead (10-27 s, lab Mac 2026-11-27).
+func TestProjectStaysLiveForTheGraceAfterItsGuestGoes(t *testing.T) {
+	h := newHarness(t, nil)
+	now := time.Now()
+	h.m.d.Now = func() time.Time { return now }
+	h.create(gid1)
+	pid := h.guest(gid1).ProjectID
+	h.mustOK(cmd(&hostdv1.DestroyGuest{GuestId: gid1}))
+	if !h.m.LiveProjects()[pid] {
+		t.Fatal("the project left the live set at its guest's destroy")
+	}
+	now = now.Add(GoneGrace + time.Second)
+	if h.m.LiveProjects()[pid] {
+		t.Fatal("the project is still live past the grace")
+	}
+}

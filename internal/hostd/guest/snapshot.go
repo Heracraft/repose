@@ -602,7 +602,36 @@ func (m *Manager) LiveProjects() map[string]bool {
 	for _, g := range gs {
 		out[g.ProjectID] = true
 	}
+	// A project whose guest went in the last GoneGrace is still live: an
+	// in-place restore destroys the old guest before the new one is
+	// made, and the sweep at that destroy took the clone the restore was
+	// about to read, so every restore read the stream (10-27 s instead of
+	// the clone's instant, lab Mac 2026-11-27; DECISIONS I-1726).
+	now := m.d.Now()
+	m.goneMu.Lock()
+	for pid, at := range m.gone {
+		if now.Sub(at) < GoneGrace {
+			out[pid] = true
+		} else {
+			delete(m.gone, pid)
+		}
+	}
+	m.goneMu.Unlock()
 	return out
+}
+
+// GoneGrace is how long a project whose guest was destroyed keeps its
+// kept snapshot clones (I-1726).
+const GoneGrace = 5 * time.Minute
+
+// noteGone records that a project's guest was destroyed now.
+func (m *Manager) noteGone(projectID string) {
+	m.goneMu.Lock()
+	defer m.goneMu.Unlock()
+	if m.gone == nil {
+		m.gone = map[string]time.Time{}
+	}
+	m.gone[projectID] = m.d.Now()
 }
 
 // SweepKeptClones removes every kept clone whose snapshot is not among
