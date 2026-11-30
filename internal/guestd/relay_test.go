@@ -150,6 +150,25 @@ func TestRelayToAnInbox(t *testing.T) {
 	if !strings.HasPrefix(text, "[from codex (a") || !strings.Contains(text, "] review the diff\n\n(reply with agent_send to a") {
 		t.Fatalf("posted text = %q", text)
 	}
+	// cr-say pass 2 P1: Claude Code drops a message identical to the last
+	// one from the same sender, so each relay message has its own from.
+	resp, err = c.Post("http://guestd/relay/send", "application/json", strings.NewReader(`{"to":"`+id+`","text":"review the diff"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	var froms []string
+	for _, call := range h.runner.Calls() {
+		if len(call.Argv) == 2 && call.Argv[1] == "claude-inbox" {
+			var req map[string]any
+			_ = json.Unmarshal(call.Stdin, &req)
+			f, _ := req["from"].(string)
+			froms = append(froms, f)
+		}
+	}
+	if len(froms) != 2 || froms[0] == froms[1] || !strings.HasPrefix(froms[0], "uds:/run/repose/say-") {
+		t.Fatalf("froms = %q, want two distinct per-message addresses", froms)
+	}
 	if !h.srv.watcher.TakeDelivered(desktop, h.srv.now()) {
 		t.Fatal("the relay's delivery did not set say's mark, so its prompt would count as presence")
 	}
