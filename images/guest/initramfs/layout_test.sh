@@ -92,7 +92,7 @@ used "$v"
 before=$(stat -c %i "$v/.base-version")
 boot "$v" A 0 > /dev/null || bad "same base: the boot failed"
 want "same base: base-version not rewritten" "$before" "$(stat -c %i "$v/.base-version")"
-want "same base: /tmp set aside" "" "$(ls -A "$v/overlay/upper/tmp" 2>&1 | grep -v 'No such')"
+[ -e "$v/overlay/upper/tmp" ] && bad "same base: /tmp not set aside"
 find "$v/tmp-old" -path '*/upper-var-tmp-old/x/tmp/p' | grep -q . || bad "same base: the old design's tmp-old is not in tmp-old"
 want "same base: the upper kept" user "$(cat "$v/overlay/upper/etc/apt-state")"
 
