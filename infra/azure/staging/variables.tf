@@ -187,6 +187,24 @@ variable "park_keyvault_name" {
   default     = null
 }
 
+variable "connectors_keyvault_name" {
+  type        = string
+  description = "Key Vault for the connector proxy's connector-wrap key (DECISIONS I-1840); null creates none."
+  default     = null
+}
+
+variable "connector_proxy_object_id" {
+  type        = string
+  description = "Object id of the connector proxy's service principal; null until its app registration exists (docs/ops/AZURE-SETUP.md)."
+  default     = null
+}
+
+variable "oidc_sign_key_name" {
+  type        = string
+  description = "The OIDC issuer's signing key in the api's vault (DECISIONS I-1854); null creates none."
+  default     = null
+}
+
 variable "manage_dns" {
   type        = bool
   description = <<-EOT

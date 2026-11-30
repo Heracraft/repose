@@ -65,6 +65,20 @@ a day.
    the fresh Ubuntu VM as `azureuser` with your key. The key on this box
    or your laptop is fine; its public key goes into the OpenTofu variables.
 
+10. **The connector proxy's app registration** (DECISIONS I-1836,
+    I-1840), when connectors go live (proposal 2026-11-30 §17 item 1):
+    Entra ID, App registrations, new, `repose-connector-proxy`, single
+    tenant, no redirect URI; under Certificates & secrets make a client
+    secret. Put its tenant id, client id and secret in the
+    `connector-proxy` Coolify application's env
+    (`ops/coolify/connector-proxy.env.example`), and its service
+    principal's object id in tofu as `connector_proxy_object_id` with
+    `connectors_keyvault_name` set: the apply makes the vault and the
+    `connector-wrap` key and gives this principal Get and UnwrapKey on
+    that vault, nothing else, and gives the api nothing there.
+    `oidc_sign_key_name` makes the OIDC issuer's signing key in the api's
+    own vault and gives the api Sign.
+
 ## Outside Azure
 
 10. **Postgres backups.** Nothing here, by design: Coolify runs

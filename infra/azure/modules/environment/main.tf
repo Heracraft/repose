@@ -284,6 +284,34 @@ module "keyvault" {
 
   operator_object_id     = coalesce(var.operator_object_id, data.azurerm_client_config.current.object_id)
   api_identity_object_id = var.api_identity_object_id
+  # The OIDC issuer's key (DECISIONS I-1854) lives here, with the api's
+  # other key, and the api gets Sign; the key's own opts keep Sign off the
+  # DEK-wrapping key.
+  sign_key_name       = var.oidc_sign_key_name
+  api_key_permissions = var.oidc_sign_key_name == null ? ["Get", "WrapKey", "UnwrapKey"] : ["Get", "WrapKey", "UnwrapKey", "Sign"]
+
+  tags = local.tags
+}
+
+# The connector proxy's seed-wrapping key (DECISIONS I-1840): RSA,
+# `connector-wrap`, in a vault of its own because access policies are
+# vault-wide: the proxy's app registration gets Get and UnwrapKey here,
+# and neither the api nor any host gets anything. The proxy wraps a new
+# seed with the public half (Get) and unwraps at each start; Key Vault's
+# audit log records each unwrap.
+module "connectors_keyvault" {
+  source = "../keyvault"
+  count  = var.connectors_keyvault_name == null ? 0 : 1
+
+  name                = var.connectors_keyvault_name
+  resource_group_name = data.azurerm_resource_group.main.name
+  location            = local.location
+  tenant_id           = data.azurerm_client_config.current.tenant_id
+
+  operator_object_id     = coalesce(var.operator_object_id, data.azurerm_client_config.current.object_id)
+  api_identity_object_id = var.connector_proxy_object_id
+  api_key_permissions    = ["Get", "UnwrapKey"]
+  key_name               = "connector-wrap"
 
   tags = local.tags
 }
