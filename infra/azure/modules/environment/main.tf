@@ -286,9 +286,9 @@ module "keyvault" {
   api_identity_object_id = var.api_identity_object_id
   # The OIDC issuer's key (DECISIONS I-1854) lives here, with the api's
   # other key, and the api gets Sign; the key's own opts keep Sign off the
-  # DEK-wrapping key.
+  # DEK-wrapping key. List: the JWKS reads every version of the signing key.
   sign_key_name       = var.oidc_sign_key_name
-  api_key_permissions = var.oidc_sign_key_name == null ? ["Get", "WrapKey", "UnwrapKey"] : ["Get", "WrapKey", "UnwrapKey", "Sign"]
+  api_key_permissions = var.oidc_sign_key_name == null ? ["Get", "WrapKey", "UnwrapKey"] : ["Get", "List", "WrapKey", "UnwrapKey", "Sign"]
 
   tags = local.tags
 }
