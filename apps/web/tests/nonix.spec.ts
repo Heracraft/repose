@@ -200,7 +200,11 @@ test('the Mac step says the CLI comes first when the api composes the command', 
 	}
 });
 
-test('adding a host shows the Mac step with its size and the x86 installer', async ({ page }) => {
+// ENG-208 (DECISIONS I-1822): the Linux x86 installer comes first, the Mac
+// second, in the dialog as everywhere else.
+test('adding a host shows the x86 installer first and the Mac step with its size second', async ({
+	page
+}) => {
 	await ownedHost({ limit: 1, set_install: true, install_line: '' });
 	try {
 		await page.goto('/settings/hosts');
@@ -208,7 +212,19 @@ test('adding a host shows the Mac step with its size and the x86 installer', asy
 		const dialog = page.getByTestId('host-dialog');
 		await dialog.getByLabel('Name', { exact: true }).fill('box');
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-		await expect(dialog.getByRole('heading', { name: 'On a Mac', exact: true })).toBeVisible();
+		const linuxH = dialog.getByRole('heading', {
+			name: 'On a Linux x86 box (Ubuntu 24.04 or Debian 13)',
+			exact: true
+		});
+		const macH = dialog.getByRole('heading', { name: 'On a Mac mini', exact: true });
+		await expect(linuxH).toBeVisible();
+		await expect(macH).toBeVisible();
+		const headings = await dialog.locator('h3').allTextContents();
+		expect(headings).toEqual(['On a Linux x86 box (Ubuntu 24.04 or Debian 13)', 'On a Mac mini']);
+		const x86Top = (await dialog.getByTestId('host-install-x86').boundingBox())!.y;
+		const macTop = (await dialog.getByTestId('host-install').boundingBox())!.y;
+		expect(x86Top, 'the x86 installer sits above the Mac step').toBeLessThan(macTop);
+		await expect(dialog.getByLabel('Name', { exact: true })).toHaveCount(0);
 		// The step is a repose command, so the CLI comes first (review-dash P2 #3).
 		await expect(dialog.getByTestId('host-mac-cli')).toHaveText(
 			'The Mac needs the repose CLI first: Install.'

@@ -72,8 +72,8 @@ stop at any step that fails, telling me what it printed:
    `repose login --status` again. If it says I have no plan, give me
    https://repose.run/billing and wait for me.
 3. Only if I asked for repose to run my machines on this computer (a
-   Mac with an M3 chip or newer, or a Linux x86_64 box with 16 GB of
-   memory): run `repose host add` here and do what it prints. If
+   Linux x86_64 box with 16 GB of memory, or a Mac with an M3 chip or
+   newer): run `repose host add` here and do what it prints. If
    sudo asks for my password, give me the command to run in my own
    terminal. Never use `--join`, never print or read the files named
    `join-*` under ~/.config/repose, and never ask me to paste an
@@ -95,7 +95,7 @@ Signing in is yours: the agent shows you an address and a code, and you approve 
 
 ### What stays out of the conversation
 
-Nothing the agent reads holds a key. `repose login` keeps your login in `~/.config/repose`, and the agent only ever sees the code you approve. On a Mac, `repose host add` hands the host's key to the install inside the same process. On an x86 box it writes the key to `~/.config/repose/join-NAME`, readable by you alone, and prints an install line that names the file; [Your own hardware](/docs/own-hardware#adding-it) has the rest.
+Nothing the agent reads holds a key. `repose login` keeps your login in `~/.config/repose`, and the agent only ever sees the code you approve. On a Linux x86 box, `repose host add` writes the host's key to `~/.config/repose/join-NAME`, readable by you alone, and prints an install line that names the file. On a Mac it hands the key to the install inside the same process; [Your own hardware](/docs/own-hardware#adding-it) has the rest.
 
 The install line the dashboard's **Add a host** shows carries the key itself. Paste it into a terminal, not into an agent.
 

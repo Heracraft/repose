@@ -15,13 +15,13 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "host",
 		Short: "Add hardware of your own, list it or take it off",
-		Long: "A Mac mini or an x86 box of yours joins your account as a host, and from\n" +
-			"then on your projects run on it instead of repose's servers. One host per\n" +
-			"account. Alone, list it.\n\n" +
+		Long: "A Linux x86 box or a Mac mini of yours joins your account as a host, and\n" +
+			"from then on your projects run on it instead of repose's servers. Alone,\n" +
+			"list them.\n\n" +
 			"Snapshots of the machines on it stay on its disk, so a dead disk loses them.",
 		Example: "  repose host add\n" +
 			"  repose host ls\n" +
-			"  repose host rm mac-mini",
+			"  repose host rm box",
 		SuggestFor: []string{"hosts", "hardware", "machine"},
 	}
 
@@ -29,17 +29,18 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	add := &cobra.Command{
 		Use:   "add [NAME]",
 		Short: "Add a machine of your own",
-		Long: "Add a machine of yours. On a Mac with Apple silicon this installs repose\n" +
-			"here and waits for the Mac to join your account: hostd, which starts when\n" +
-			"the Mac boots, before anyone logs in, and runs each machine as a virtual\n" +
-			"machine of its own; sudo asks for your password once to install it.\n" +
-			"Anywhere else it prints, on stdout alone so it pipes, the one step to\n" +
-			"run on the machine being added, which carries a token that works once.\n" +
-			"Without NAME, repose names it.\n\n" +
+		Long: "Add a machine of yours. On a Linux x86 box it prints, on stdout alone so\n" +
+			"it pipes, the installer to run there as root; the token it needs, which\n" +
+			"works once, goes in a file only you can read. On a Mac with Apple silicon\n" +
+			"it installs repose here and waits for the Mac to join your account: hostd,\n" +
+			"which starts when the Mac boots, before anyone logs in, and runs each\n" +
+			"machine as a virtual machine of its own; sudo asks for your password once\n" +
+			"to install it. Anywhere else it prints the one step to run on the machine\n" +
+			"being added. Without NAME, repose names it.\n\n" +
 			"https://repose.run/docs/own-hardware has what the machine needs first.",
-		Example: "  repose host add\n" +
-			"  repose host add mac-mini\n" +
-			"  repose host add --join-file ~/join.txt   # on the Mac\n" +
+		Example: "  repose host add                          # on the box or Mac being added\n" +
+			"  repose host add box\n" +
+			"  repose host add --join-file ~/join.txt   # on a Mac, step made elsewhere\n" +
 			"  pbpaste | repose host add --join -       # the same, from the clipboard",
 		Args: argsN(0, 1, "at most one NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -144,8 +145,10 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			"snapshots are kept on it: removing the host deletes them, and repose has\n" +
 			"no copy. A host that is answering and still holds machines is refused;\n" +
 			"`repose rm` them first. One that has stopped answering is removed with\n" +
-			"its machines. On the Mac that is NAME, repose is removed from it too.\n" +
-			"--local removes repose from this Mac and nothing on your account.",
+			"its machines. For a Linux box it prints the line that takes repose off\n" +
+			"the box; on the Mac that is NAME, repose is removed from it too. --local\n" +
+			"touches nothing on your account: it prints that line on a Linux box and\n" +
+			"removes repose from this Mac.",
 		Args: argsN(0, 1, "one NAME, or --local"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := env()
@@ -186,7 +189,7 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		},
 	}
 	rm.Flags().BoolVarP(&yes, "yes", "y", false, "skip the confirmation")
-	rm.Flags().BoolVar(&local, "local", false, "remove repose from this Mac, every machine's disk included, and nothing on your account; on a Linux host, print the installer's uninstall line")
+	rm.Flags().BoolVar(&local, "local", false, "nothing on your account: on a Linux host, print the installer's uninstall line; on a Mac, remove repose from it, every machine's disk included")
 
 	var restartYes, restartForce bool
 	restart := &cobra.Command{

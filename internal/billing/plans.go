@@ -75,7 +75,7 @@ var (
 	Solo = Plan{ID: "solo", Name: "Solo", PriceCents: 4900, Currency: "USD", TrialDays: 7, Seats: 1, MemoryGB: 8, DiskGB: 100, EgressGB: 250, Hosts: UnlimitedHosts, BurstCoreHours: 20, IntroCents: 3900, IntroMonths: 12, IntroLimit: 30}
 	Plus = Plan{ID: "plus", Name: "Plus", PriceCents: 8900, Currency: "USD", TrialDays: 7, Seats: 2, MemoryGB: 16, DiskGB: 250, EgressGB: 500, Hosts: UnlimitedHosts, BurstCoreHours: 50}
 	Pro  = Plan{ID: "pro", Name: "Pro", PriceCents: 16900, Currency: "USD", TrialDays: 7, Seats: 4, MemoryGB: 32, DiskGB: 500, EgressGB: 1000, Hosts: UnlimitedHosts, BurstCoreHours: 120}
-	// Own is the Mac minis or x86 boxes the user owns: as many hosts as
+	// Own is the Linux x86 boxes or Mac minis the user owns: as many hosts as
 	// they add (DECISIONS I-1594), no seat on the fleet, and no memory,
 	// disk or egress of ours to sell, because the machines are theirs.
 	// The hosted plans are untouched by it.
