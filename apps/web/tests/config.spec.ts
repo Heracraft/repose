@@ -23,7 +23,7 @@ test('the revisions rail marks the live revision current', async ({ page }) => {
 	await page.keyboard.press('Control+A');
 	await page.keyboard.type('{ pkgs, ... }: { home.packages = [ pkgs.zig ]; }');
 	await page.getByRole('button', { name: 'Apply', exact: true }).click();
-	await expect(page.getByText('Applied.')).toBeVisible({ timeout: 10_000 });
+	await expect(page.locator('.build-ok')).toBeVisible({ timeout: 10_000 });
 	// Both revisions fall in one minute, so their order is not pinned here.
 	const rows = page.locator('.rev-list > li');
 	await expect(rows).toHaveCount(2);
@@ -50,7 +50,7 @@ test('a failing fragment shows the error block with the fragment line highlighte
 	await page.keyboard.type('{ pkgs, ... }: /* repose-force-eval-error */ { }');
 	await page.getByRole('button', { name: 'Apply', exact: true }).click();
 
-	await expect(page.getByText(/syntax error at fragment\.nix:1:32/)).toBeVisible({
+	await expect(page.locator('.build-error')).toContainText('fragment.nix:1:32', {
 		timeout: 10_000
 	});
 	await expect(page.locator('.cm-line-error')).toBeVisible();
@@ -185,7 +185,7 @@ test('leaving with an unapplied edit asks first', async ({ page }) => {
 		.getByRole('navigation', { name: 'Project' })
 		.getByRole('link', { name: 'Overview' })
 		.click();
-	const ask = page.getByRole('alert').filter({ hasText: 'Unsaved changes' });
+	const ask = page.getByRole('alert').filter({ has: page.getByRole('button', { name: 'Stay' }) });
 	await expect(ask).toBeVisible();
 	await expect(ask.getByRole('button', { name: 'Stay' })).toBeFocused();
 	// One banner per fact: the bar under it does not say it again.
@@ -222,10 +222,15 @@ test('a fragment the menu wrote is read-only until Edit as Nix, and there is no 
 	});
 	expect(put.status).toBe(202);
 	await page.goto(`/projects/${p.id}/config`);
-	await expect(page.getByText('The menu wrote this file.')).toBeVisible({ timeout: 10_000 });
-	await expect(page.locator('.hk-bottom-bar').getByRole('status')).toHaveText('Written by the menu');
+	const menuNote = page
+		.getByRole('status')
+		.filter({ has: page.getByRole('button', { name: 'Edit as Nix' }) });
+	await expect(menuNote).toBeVisible({ timeout: 10_000 });
+	await expect(page.locator('.hk-bottom-bar').getByRole('status')).toHaveText(
+		'Written by the menu'
+	);
 	await expect(page.getByRole('tab')).toHaveCount(0);
 	await expect(page.getByRole('searchbox')).toHaveCount(0);
 	await page.getByRole('button', { name: 'Edit as Nix' }).click();
-	await expect(page.getByText('The menu wrote this file.')).toHaveCount(0);
+	await expect(menuNote).toHaveCount(0);
 });

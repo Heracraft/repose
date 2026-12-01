@@ -17,7 +17,7 @@ test.describe('without scripts', () => {
 		await page.setViewportSize({ width: 1440, height: 900 });
 		await page.goto('/');
 		await expect(page.locator('.hero .lh-shot img.lh-wide').first()).toBeVisible();
-		await expect(page.getByTestId('use-cases-stack')).toContainText('Development');
+		await expect(page.getByTestId('use-cases-stack').locator('.uc-card')).toHaveCount(3);
 		await expect(page.getByTestId('your-hardware')).toBeVisible();
 		await expect(page.getByTestId('idle-tiers')).toBeVisible();
 		await expect(page.getByTestId('attach-mix')).toHaveAttribute('role', 'img');

@@ -129,7 +129,7 @@
 						{/if}
 					</span>
 					{#if personal?.created_at}
-						<span class="when">
+						<span class="when" data-source={personal.source}>
 							{dateTime(personal.created_at)}
 							{personal.source === 'cli' ? 'from your laptop' : 'on the dashboard'}
 						</span>

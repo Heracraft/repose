@@ -521,7 +521,7 @@
 										{@render row(f, !projectId && !grouped)}
 									{/each}
 								{:else}
-									<li class="waiting-fold">
+									<li class="waiting-fold" data-testid="question-fold">
 										<span
 											>{r.folded.length} earlier {plural(r.folded.length)} from
 											<span class="waiting-fold-agent">{r.question.agent}</span

@@ -82,7 +82,10 @@
 			>
 		</div>
 	{:else if samples.points.length === 0}
-		<div class="hk-empty-row">
+		<div
+			class="hk-empty-row"
+			data-testid={ctx.project?.state === 'running' ? 'usage-none-yet' : 'usage-not-running'}
+		>
 			<span
 				>{ctx.project?.state === 'running'
 					? 'No usage reported in this window yet.'

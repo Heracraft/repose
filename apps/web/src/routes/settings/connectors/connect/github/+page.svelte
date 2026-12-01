@@ -106,7 +106,7 @@
 		try {
 			sessionStorage.setItem(STATE_KEY, state);
 		} catch {
-			refusal = 'This browser keeps no session storage, which connecting GitHub needs.';
+			refusal = 'Allow site storage in this browser to connect GitHub.';
 			busy = false;
 			return;
 		}
@@ -148,8 +148,7 @@
 					{/each}
 				</ol>
 				<p class="lede">
-					Agents reach those repositories through the <code>github</code> MCP server and git. Every
-					other repository keeps using your own <code>gh</code> login.
+					Other repositories keep using your own <code>gh</code> login.
 				</p>
 				<div class="actions">
 					<button
