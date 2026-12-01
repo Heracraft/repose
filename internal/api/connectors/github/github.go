@@ -1,14 +1,15 @@
 // Package github is the api's client for repose's GitHub App (proposal
-// §11.4, DECISIONS I-1856): the App JWT, installation tokens minted per
-// grant with the scope's permissions, the repositories a token reaches,
-// revoking a token, and proving at connect that the signed-in GitHub user
-// owns the installation they came back with.
+// §11.4, DECISIONS I-1856, I-1874): the install's code exchanged for the
+// user's token and its refresh token, the installation's repositories
+// that user reaches, a child token per grant narrowed to repositories and
+// permissions, and revoking a token. Every token acts as the user who
+// signed in, never as the App's bot.
 //
-// The App's private key is repose's own, a platform credential in the
-// api's environment like the Polar and Resend keys (I-1842). A minted
-// installation token leaves this package only to be stored as ciphertext
-// and pushed to the granted machine. Nothing here logs a token, a code, an
-// account name or a repository name.
+// The App's private key and client secret are repose's own, platform
+// credentials in the api's environment like the Polar and Resend keys
+// (I-1842). A user token leaves this package only to be stored as
+// ciphertext; a child only to be stored and pushed to the granted machine.
+// Nothing here logs a token, a code, an account name or a repository name.
 package github
 
 import (
@@ -21,7 +22,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -226,173 +226,148 @@ func (a *App) Installation(ctx context.Context, id string) (*Installation, error
 		RepositorySelection: out.RepositorySelection, Suspended: out.SuspendedAt != nil}, nil
 }
 
-// Token is one installation token and the repositories it reaches.
+// UserToken is a GitHub App user access token and its refresh token
+// (DECISIONS I-1874): the App acting as the user who signed in.
+type UserToken struct {
+	Access     string    `json:"access"`
+	AccessExp  time.Time `json:"access_exp"`
+	Refresh    string    `json:"refresh"`
+	RefreshExp time.Time `json:"refresh_exp,omitzero"`
+}
+
+// Token is one child token made from a user token for a grant.
 type Token struct {
-	Token        string
-	ExpiresAt    time.Time
-	Repositories []string // owner/repo, sorted
+	Token     string
+	ExpiresAt time.Time
 }
 
 // MaxRepositoryIDs is GitHub's limit on repository_ids in one token.
 const MaxRepositoryIDs = 500
 
-// Mint makes an installation token with perms (a scope's
-// connectors.GitHubPermissions) for repoIDs only (at most
-// MaxRepositoryIDs; never empty: a token without them would reach every
-// repository of the installation), and lists the repositories it reaches,
-// at most max of them.
-func (a *App) Mint(ctx context.Context, installationID string, perms map[string]string, repoIDs []int64, max int) (*Token, error) {
-	if len(repoIDs) == 0 || len(repoIDs) > MaxRepositoryIDs {
-		return nil, ErrNoRepositories
-	}
-	auth, err := a.appAuth()
-	if err != nil {
-		return nil, err
-	}
-	var out struct {
-		Token     string    `json:"token"`
-		ExpiresAt time.Time `json:"expires_at"`
-	}
-	if _, err := a.do(ctx, "mint", http.MethodPost, a.api()+"/app/installations/"+url.PathEscape(installationID)+"/access_tokens", auth,
-		map[string]any{"permissions": perms, "repository_ids": repoIDs}, &out); err != nil {
-		return nil, err
-	}
-	if out.Token == "" {
-		return nil, errors.New("github mint: no token in the answer")
-	}
-	t := &Token{Token: out.Token, ExpiresAt: out.ExpiresAt}
-	if t.ExpiresAt.IsZero() {
-		t.ExpiresAt = a.now().Add(time.Hour)
-	}
-	repos, err := a.Repositories(ctx, out.Token, max)
-	if err != nil {
-		// A token nobody can use for git still serves MCP; revoke it
-		// rather than keep a token whose reach is unknown.
-		_ = a.Revoke(ctx, out.Token)
-		return nil, err
-	}
-	t.Repositories = repos
-	return t, nil
-}
-
-// Repositories lists the repositories token reaches, at most max.
-func (a *App) Repositories(ctx context.Context, token string, max int) ([]string, error) {
-	var repos []string
-	for page := 1; len(repos) < max; page++ {
-		var out struct {
-			TotalCount   int `json:"total_count"`
-			Repositories []struct {
-				FullName string `json:"full_name"`
-			} `json:"repositories"`
-		}
-		u := a.api() + "/installation/repositories?per_page=100&page=" + strconv.Itoa(page)
-		if _, err := a.do(ctx, "repositories", http.MethodGet, u, "Bearer "+token, nil, &out); err != nil {
-			return nil, err
-		}
-		for _, r := range out.Repositories {
-			if r.FullName != "" && len(repos) < max {
-				repos = append(repos, r.FullName)
-			}
-		}
-		if len(out.Repositories) < 100 || len(repos) >= out.TotalCount {
-			break
-		}
-	}
-	sort.Strings(repos)
-	return repos, nil
-}
-
-// Revoke ends an installation token with the token itself. A token GitHub
-// no longer knows (401) is revoked.
-func (a *App) Revoke(ctx context.Context, token string) error {
-	_, err := a.do(ctx, "revoke", http.MethodDelete, a.api()+"/installation/token", "Bearer "+token, nil, nil)
-	var e *Error
-	if errors.As(err, &e) && e.Status == http.StatusUnauthorized {
-		return nil
-	}
-	return err
-}
-
-// ErrNoRepositories is a mint with no repository the connecting owner
-// may reach for that scope.
+// ErrNoRepositories is a mint with no repository for that scope.
 var ErrNoRepositories = errors.New("github: no repository for this scope")
 
-// ErrNeedsMembers is GitHub refusing the organisation membership read:
-// the App lacks Organization "Members: read", or the organisation has not
-// approved it yet.
-var ErrNeedsMembers = errors.New("github: the app may not read the organisation's members")
+// ErrNotYours is the signed-in GitHub user not reaching the installation.
+var ErrNotYours = errors.New("github: the signed-in GitHub user cannot see that installation")
 
-// ErrNotYours is the signed-in GitHub user not owning the installation:
-// not the user it is installed on, nor an owner of the organisation.
-var ErrNotYours = errors.New("github: the signed-in GitHub user does not own that installation")
+// ErrSignInNeeded is GitHub refusing the stored refresh token: it expired
+// (six months), or the user revoked the App's authorization.
+var ErrSignInNeeded = errors.New("github: the user must sign in again")
 
-// Repo is one repository the owner reaches in the installation.
+// Repo is one repository of the installation the user reaches.
 type Repo struct {
 	ID   int64  `json:"id"`
 	Name string `json:"name"`
 	Push bool   `json:"push"`
 }
 
-// Owner proves that the GitHub user who finished the install owns ins:
-// it exchanges code for that user's token; the user must see the
-// installation, and be the user it is installed on or an owner (role
-// admin, active) of its organisation. It returns the user's login and the
-// repositories of the installation the user reaches, with push or not
-// (GET /user/installations/{id}/repositories), at most MaxRepositoryIDs.
-// The user token is used for nothing else, kept nowhere, and deleted.
-func (a *App) Owner(ctx context.Context, code string, ins *Installation) (string, []Repo, error) {
+// Auth is what a finished install gives: the user, the installation's
+// repositories they reach, and their token.
+type Auth struct {
+	Login string
+	Repos []Repo
+	Token UserToken
+}
+
+// oauth posts to GitHub's token endpoint with the App's client id and
+// secret: a code exchange or a refresh.
+func (a *App) oauth(ctx context.Context, form url.Values) (*UserToken, error) {
 	if a.ClientID == "" || a.ClientSecret == "" {
-		return "", nil, errors.New("github: the app's client id and secret are not set")
+		return nil, errors.New("github: the app's client id and secret are not set")
 	}
-	form := url.Values{"client_id": {a.ClientID}, "client_secret": {a.ClientSecret}, "code": {code}}
+	form.Set("client_id", a.ClientID)
+	form.Set("client_secret", a.ClientSecret)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.web()+"/login/oauth/access_token", strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := a.hc().Do(req)
 	if err != nil {
-		return "", nil, errors.New("github code exchange: unreachable")
-	}
-	var tok struct {
-		AccessToken string `json:"access_token"`
+		return nil, errors.New("github token exchange: unreachable")
 	}
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &tok) != nil || tok.AccessToken == "" {
-		return "", nil, &Error{Status: http.StatusUnauthorized, Op: "code exchange"}
+	var out struct {
+		AccessToken           string `json:"access_token"`
+		ExpiresIn             int64  `json:"expires_in"`
+		RefreshToken          string `json:"refresh_token"`
+		RefreshTokenExpiresIn int64  `json:"refresh_token_expires_in"`
+		Error                 string `json:"error"`
 	}
-	defer a.revokeUser(tok.AccessToken)
-	auth := "Bearer " + tok.AccessToken
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		return nil, &Error{Status: resp.StatusCode, Op: "token exchange", RateLimited: resp.StatusCode == http.StatusTooManyRequests}
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &out) != nil || out.AccessToken == "" {
+		// GitHub answers a bad code or refresh token with 200 and an
+		// error field (bad_verification_code, bad_refresh_token).
+		return nil, &Error{Status: http.StatusUnauthorized, Op: "token exchange"}
+	}
+	now := a.now()
+	t := &UserToken{Access: out.AccessToken, Refresh: out.RefreshToken, AccessExp: now.Add(8 * time.Hour)}
+	if out.ExpiresIn > 0 {
+		t.AccessExp = now.Add(time.Duration(out.ExpiresIn) * time.Second)
+	}
+	if out.RefreshTokenExpiresIn > 0 {
+		t.RefreshExp = now.Add(time.Duration(out.RefreshTokenExpiresIn) * time.Second)
+	}
+	return t, nil
+}
+
+// Connect finishes an install: it exchanges code for the installing
+// user's token and reads the installation's repositories that user
+// reaches. The user must see the installation; owning it is not needed,
+// since every token acts as them and reaches only what they do. The
+// token needs a refresh token (the App's expiring user tokens): without
+// one the connector would stop in eight hours.
+func (a *App) Connect(ctx context.Context, code string, ins *Installation) (*Auth, error) {
+	tok, err := a.oauth(ctx, url.Values{"code": {code}})
+	if err != nil {
+		return nil, err
+	}
+	if tok.Refresh == "" {
+		return nil, errors.New("github: the app's user tokens do not expire, so no refresh token came back")
+	}
+	login, err := a.User(ctx, tok.Access)
+	if err != nil {
+		_ = a.Revoke(context.WithoutCancel(ctx), tok.Access)
+		return nil, err
+	}
+	repos, err := a.UserRepos(ctx, tok.Access, ins.ID)
+	if err != nil {
+		_ = a.Revoke(context.WithoutCancel(ctx), tok.Access)
+		return nil, err
+	}
+	return &Auth{Login: login, Repos: repos, Token: *tok}, nil
+}
+
+// Refresh trades a refresh token for a new pair. GitHub ends the old
+// pair; a refusal is ErrSignInNeeded.
+func (a *App) Refresh(ctx context.Context, refresh string) (*UserToken, error) {
+	t, err := a.oauth(ctx, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}})
+	var e *Error
+	if errors.As(err, &e) && e.Status == http.StatusUnauthorized {
+		return nil, ErrSignInNeeded
+	}
+	return t, err
+}
+
+// User is the login a user token acts as.
+func (a *App) User(ctx context.Context, access string) (string, error) {
 	var me struct {
 		Login string `json:"login"`
 	}
-	if _, err := a.do(ctx, "user", http.MethodGet, a.api()+"/user", auth, nil, &me); err != nil {
-		return "", nil, err
+	if _, err := a.do(ctx, "user", http.MethodGet, a.api()+"/user", "Bearer "+access, nil, &me); err != nil {
+		return "", err
 	}
-	if ins.Org {
-		var m struct {
-			State string `json:"state"`
-			Role  string `json:"role"`
-		}
-		_, err := a.do(ctx, "membership", http.MethodGet, a.api()+"/user/memberships/orgs/"+url.PathEscape(ins.Account), auth, nil, &m)
-		var e *Error
-		if errors.As(err, &e) && e.Status == http.StatusNotFound {
-			return me.Login, nil, ErrNotYours
-		}
-		if errors.As(err, &e) && e.Status == http.StatusForbidden && !e.RateLimited {
-			return me.Login, nil, ErrNeedsMembers
-		}
-		if err != nil {
-			return me.Login, nil, err
-		}
-		if m.State != "active" || m.Role != "admin" {
-			return me.Login, nil, ErrNotYours
-		}
-	} else if !strings.EqualFold(me.Login, ins.Account) {
-		return me.Login, nil, ErrNotYours
-	}
+	return me.Login, nil
+}
+
+// UserRepos lists the installation's repositories the user reaches, with
+// push or not (GET /user/installations/{id}/repositories), at most
+// MaxRepositoryIDs. A 404 is ErrNotYours.
+func (a *App) UserRepos(ctx context.Context, access, installationID string) ([]Repo, error) {
 	var repos []Repo
 	for page := 1; page <= 10 && len(repos) < MaxRepositoryIDs; page++ {
 		var out struct {
@@ -404,14 +379,14 @@ func (a *App) Owner(ctx context.Context, code string, ins *Installation) (string
 				} `json:"permissions"`
 			} `json:"repositories"`
 		}
-		u := a.api() + "/user/installations/" + url.PathEscape(ins.ID) + "/repositories?per_page=100&page=" + strconv.Itoa(page)
-		_, err := a.do(ctx, "user repositories", http.MethodGet, u, auth, nil, &out)
+		u := a.api() + "/user/installations/" + url.PathEscape(installationID) + "/repositories?per_page=100&page=" + strconv.Itoa(page)
+		_, err := a.do(ctx, "user repositories", http.MethodGet, u, "Bearer "+access, nil, &out)
 		var e *Error
 		if errors.As(err, &e) && e.Status == http.StatusNotFound {
-			return me.Login, nil, ErrNotYours
+			return nil, ErrNotYours
 		}
 		if err != nil {
-			return me.Login, nil, err
+			return nil, err
 		}
 		for _, r := range out.Repositories {
 			if len(repos) < MaxRepositoryIDs {
@@ -422,63 +397,83 @@ func (a *App) Owner(ctx context.Context, code string, ins *Installation) (string
 			break
 		}
 	}
-	return me.Login, repos, nil
+	return repos, nil
 }
 
-// OrgAdmin reports whether login is still an active owner (role admin)
-// of the organisation org the installation is on. It asks with a token of
-// its own carrying Organization "Members: read" only (GET
-// /orgs/{org}/memberships/{username}), revoked at once, so no agent's
-// token ever reads the members. A 404 is no member at all.
-func (a *App) OrgAdmin(ctx context.Context, installationID, org, login string) (bool, error) {
-	auth, err := a.appAuth()
+// clientAuth runs an /applications/{client_id} call with basic auth.
+func (a *App) clientAuth(ctx context.Context, op, method, path string, body, out any) error {
+	if a.ClientID == "" || a.ClientSecret == "" {
+		return errors.New("github: the app's client id and secret are not set")
+	}
+	b, err := json.Marshal(body)
 	if err != nil {
-		return false, err
+		return err
 	}
-	var tok struct {
-		Token string `json:"token"`
-	}
-	_, err = a.do(ctx, "members token", http.MethodPost, a.api()+"/app/installations/"+url.PathEscape(installationID)+"/access_tokens", auth,
-		map[string]any{"permissions": map[string]string{"members": "read"}}, &tok)
-	var e *Error
-	if errors.As(err, &e) && e.Status == http.StatusUnprocessableEntity {
-		return false, ErrNeedsMembers
-	}
+	req, err := http.NewRequestWithContext(ctx, method, a.api()+"/applications/"+url.PathEscape(a.ClientID)+path, bytes.NewReader(b))
 	if err != nil {
-		return false, err
-	}
-	defer func() { _ = a.Revoke(context.WithoutCancel(ctx), tok.Token) }()
-	var m struct {
-		State string `json:"state"`
-		Role  string `json:"role"`
-	}
-	_, err = a.do(ctx, "org membership", http.MethodGet, a.api()+"/orgs/"+url.PathEscape(org)+"/memberships/"+url.PathEscape(login), "Bearer "+tok.Token, nil, &m)
-	switch {
-	case errors.As(err, &e) && e.Status == http.StatusNotFound:
-		return false, nil
-	case errors.As(err, &e) && e.Status == http.StatusForbidden && !e.RateLimited:
-		return false, ErrNeedsMembers
-	case err != nil:
-		return false, err
-	}
-	return m.State == "active" && m.Role == "admin", nil
-}
-
-// revokeUser deletes the user token Confirm made (DELETE
-// /applications/{client_id}/token, basic auth with the App's client id
-// and secret). Best effort: it expires on its own.
-func (a *App) revokeUser(token string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	b, _ := json.Marshal(map[string]string{"access_token": token})
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, a.api()+"/applications/"+url.PathEscape(a.ClientID)+"/token", bytes.NewReader(b))
-	if err != nil {
-		return
+		return err
 	}
 	req.SetBasicAuth(a.ClientID, a.ClientSecret)
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "repose")
 	req.Header.Set("Content-Type", "application/json")
-	if resp, err := a.hc().Do(req); err == nil {
-		_ = resp.Body.Close()
+	resp, err := a.hc().Do(req)
+	if err != nil {
+		return fmt.Errorf("github %s: unreachable", op)
 	}
+	defer func() { _ = resp.Body.Close() }()
+	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		rl := (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests) &&
+			(resp.Header.Get("X-Ratelimit-Remaining") == "0" || resp.Header.Get("Retry-After") != "")
+		return &Error{Status: resp.StatusCode, Op: op, RateLimited: rl}
+	}
+	if out != nil && len(rb) > 0 {
+		if err := json.Unmarshal(rb, out); err != nil {
+			return fmt.Errorf("github %s: unreadable answer", op)
+		}
+	}
+	return nil
+}
+
+// Scoped makes a child of the user token access for one grant (POST
+// /applications/{client_id}/token/scoped): target is the installation's
+// account, repoIDs the repositories (at most MaxRepositoryIDs, never
+// empty: without them the child reaches all the user's), perms the
+// scope's permissions. The child acts as the user, like its parent.
+func (a *App) Scoped(ctx context.Context, access, target string, perms map[string]string, repoIDs []int64) (*Token, error) {
+	if len(repoIDs) == 0 || len(repoIDs) > MaxRepositoryIDs {
+		return nil, ErrNoRepositories
+	}
+	var out struct {
+		Token     string    `json:"token"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := a.clientAuth(ctx, "scoped token", http.MethodPost, "/token/scoped",
+		map[string]any{"access_token": access, "target": target, "repository_ids": repoIDs, "permissions": perms}, &out); err != nil {
+		return nil, err
+	}
+	if out.Token == "" {
+		return nil, errors.New("github scoped token: no token in the answer")
+	}
+	t := &Token{Token: out.Token, ExpiresAt: out.ExpiresAt}
+	if t.ExpiresAt.IsZero() {
+		// GitHub does not document a child's life; an hour is the
+		// shortest it could be, and the tick makes another before then.
+		t.ExpiresAt = a.now().Add(time.Hour)
+	}
+	return t, nil
+}
+
+// Revoke ends one user or child token (DELETE
+// /applications/{client_id}/token). A token GitHub no longer knows (404,
+// 422) is revoked.
+func (a *App) Revoke(ctx context.Context, token string) error {
+	err := a.clientAuth(ctx, "revoke", http.MethodDelete, "/token", map[string]string{"access_token": token}, nil)
+	var e *Error
+	if errors.As(err, &e) && (e.Status == http.StatusNotFound || e.Status == http.StatusUnprocessableEntity) {
+		return nil
+	}
+	return err
 }

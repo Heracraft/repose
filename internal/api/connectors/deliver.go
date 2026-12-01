@@ -121,7 +121,44 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 		}
 		out = append(out, d)
 	}
+	if sign {
+		markGhUser(out, rows, byConn)
+	}
 	return out, nil
+}
+
+// markGhUser picks the one GitHub delivery gh on the machine uses, in App
+// mode the only mode with GitHub grants (DECISIONS I-1872): the one
+// narrowed to the project's repository, else the env default, else the
+// first by name. It carries the login gh's hosts.yml names.
+func markGhUser(out []*hostdv1.ConnectorDelivery, rows []*row, byConn map[uuid.UUID]*grant) {
+	byName := map[string]*row{}
+	for _, r := range rows {
+		byName[r.Name] = r
+	}
+	var pick *hostdv1.ConnectorDelivery
+	rank := func(d *hostdv1.ConnectorDelivery) int {
+		r := byName[d.GetName()]
+		if g := byConn[r.ID]; g != nil && g.GitHubRepo != "" {
+			return 0
+		}
+		if d.GetEnvDefault() {
+			return 1
+		}
+		return 2
+	}
+	for _, d := range out {
+		r := byName[d.GetName()]
+		if r == nil || r.Kind != cn.KindGitHub || d.GetGrant() != cn.GrantLive || fileValue(d, cn.TokenFile) == "" || r.Inputs["owner"] == "" {
+			continue
+		}
+		if pick == nil || rank(d) < rank(pick) || rank(d) == rank(pick) && d.GetName() < pick.GetName() {
+			pick = d
+		}
+	}
+	if pick != nil {
+		pick.Files = append(pick.Files, &hostdv1.ConnectorFile{Name: cn.GitHubGhUserFile, Value: []byte(byName[pick.GetName()].Inputs["owner"])})
+	}
 }
 
 func (s *Service) federationToken(ctx context.Context, r *row, g *grant) string {

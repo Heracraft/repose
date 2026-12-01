@@ -27,44 +27,7 @@ func (e *dEnv) secondAccount(handle string) (uuid.UUID, uuid.UUID) {
 	return other, proj
 }
 
-// P0-1: an organisation member who merely sees an installation (read on
-// one repository) cannot connect it, on a fresh installation or on one
-// another repose account holds; only the organisation's owner can, and
-// only one repose account holds an installation.
-func TestCriticOrgMemberCannotConnectInstallation(t *testing.T) {
-	e := newDEnv(t)
-	e.gh.AddInstallation(fakegh.Installation{ID: 77, Account: "acme", Org: true, Admins: []string{"acme-admin"}, Repositories: []string{"acme/payroll", "acme/web"},
-		Permissions: ghAllPerms, Users: []string{"acme-admin", "intern"}, Access: map[string]map[string]string{"intern": {"acme/web": "pull"}}})
-	other, proj2 := e.secondAccount("intern")
-
-	// The member first, on the fresh installation: refused, they do not
-	// own it.
-	e.gh.AddCode("c-intern-1", "intern")
-	if _, err := e.svc.GitHubSetup(e.ctx, other, connectors.GitHubSetupInput{InstallationID: "77", Code: "c-intern-1"}); code(err) != "forbidden" {
-		t.Fatalf("member on a fresh installation: %v", err)
-	}
-	// The owner connects it.
-	e.gh.AddCode("c-admin", "acme-admin")
-	if _, err := e.svc.GitHubSetup(e.ctx, e.user, connectors.GitHubSetupInput{InstallationID: "77", Code: "c-admin"}); err != nil {
-		t.Fatal(err)
-	}
-	// Then the member again, and even the owner from a second repose
-	// account: one installation, one repose account.
-	e.gh.AddCode("c-intern-2", "intern")
-	if _, err := e.svc.GitHubSetup(e.ctx, other, connectors.GitHubSetupInput{InstallationID: "77", Code: "c-intern-2"}); code(err) != "installation_taken" {
-		t.Fatalf("member on a held installation: %v", err)
-	}
-	e.gh.AddCode("c-admin-2", "acme-admin")
-	if _, err := e.svc.GitHubSetup(e.ctx, other, connectors.GitHubSetupInput{InstallationID: "77", Code: "c-admin-2"}); code(err) != "installation_taken" {
-		t.Fatalf("owner on a second account: %v", err)
-	}
-	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: other, Name: "github", ProjectID: proj2, Scope: "editor", Via: cn.ViaDashboard}); code(err) != "not_found" {
-		t.Fatalf("the second account has a github connector: %v", err)
-	}
-	t.Logf("fake GitHub mints (the owner's check only): %d", len(e.gh.Mints()))
-}
-
-// P0-1: every token is minted for the repositories the connecting owner
+// P0-1: every token is minted for the repositories the connecting user
 // reaches; editor only for those they can push to.
 func TestCriticTokensLimitedToOwnersRepositories(t *testing.T) {
 	e := newDEnv(t)

@@ -51,6 +51,11 @@ var GitHubPermissions = map[string]map[string]string{
 // git keeps using the user's own gh login (critic cr-cn-more P1-1).
 const GitHubRepositoriesFile = "repositories"
 
+// GitHubGhUserFile, in the one GitHub delivery gh on the machine uses,
+// is the GitHub login gh's hosts.yml names beside the token (DECISIONS
+// I-1872).
+const GitHubGhUserFile = "gh-user"
+
 // MaxGitHubRepositories caps the repositories a token is minted for:
 // GitHub's limit on repository_ids.
 const MaxGitHubRepositories = 500

@@ -45,6 +45,10 @@ type User struct {
 	// login into its machines (0047, I-1340). A refusal only: a laptop
 	// that has turned the copy off keeps it off whatever this says.
 	GhLoginCopy bool `db:"gh_login_copy"`
+	// GitHubMode is what the machines use for GitHub (0067, I-1872):
+	// login (the laptop's gh login copied), app (repose's GitHub App
+	// acting as the user) or none. GhLoginCopy is no longer read.
+	GitHubMode string `db:"github_mode"`
 	// GhTokenExpiresAt is what GitHub said about the account's GH_TOKEN
 	// when it was stored (0047, I-1342), or nil when it said nothing.
 	GhTokenExpiresAt *time.Time `db:"gh_token_expires_at"`
@@ -74,7 +78,7 @@ type User struct {
 	OwnTrialClosedAt *time.Time `db:"own_trial_closed_at"`
 }
 
-const userCols = `id, logto_sub, handle, email, github_login, tz, notify_email, ntfy_url, gchat_url, gchat_broken_at, notify_hold_seconds, gh_login_copy, gh_token_expires_at, billing_customer_id, billing_anchor, past_due_since, billing_status, has_card, trial_credit_cents, project_limit, xl_limit, suspended_at, suspended_reason, cancelled_at, deleted_at, created_at, updated_at, own_trial_ends_at, own_trial_closed_at`
+const userCols = `id, logto_sub, handle, email, github_login, tz, notify_email, ntfy_url, gchat_url, gchat_broken_at, notify_hold_seconds, gh_login_copy, github_mode, gh_token_expires_at, billing_customer_id, billing_anchor, past_due_since, billing_status, has_card, trial_credit_cents, project_limit, xl_limit, suspended_at, suspended_reason, cancelled_at, deleted_at, created_at, updated_at, own_trial_ends_at, own_trial_closed_at`
 
 // Project is a projects row.
 type Project struct {

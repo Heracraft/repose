@@ -1,14 +1,18 @@
 // Package github is a fake GitHub for the GitHub connector's tests (slice
-// D, DECISIONS I-1856): the App endpoints repose calls (installation
-// tokens, the installation, its repositories, revoking a token), the
-// install's code exchange and the user's installations, a remote MCP
-// server that takes an installation token as Bearer, and git's smart HTTP
-// info/refs, which records whose credential each git request carried.
+// D, DECISIONS I-1856, I-1874): the App endpoints repose calls (the
+// installation; the install's code exchanged for a user token and its
+// refresh token; a refresh; a scoped child of a user token; revoking a
+// token; the user's installations and their repositories), installation
+// tokens (kept for older tests), a remote MCP server that takes a live
+// token as Bearer, and git's smart HTTP info/refs, which records whose
+// credential each git request carried.
 //
 // It refuses what GitHub refuses: an App JWT not signed by the App's key
 // or past 10 minutes, an unknown installation, a permission the
-// installation was not granted (422), a revoked or expired token, a code
-// used twice.
+// installation was not granted (422), a repository the user cannot reach
+// (422), a revoked or expired token, a code or refresh token used twice.
+// GitHub does not document whether a child outlives its parent's refresh;
+// KillChildrenOnRefresh makes the fake end them.
 package github
 
 import (
@@ -78,7 +82,18 @@ type Mint struct {
 	// Repositories the token reaches: the requested repository_ids, or
 	// every repository of the installation when none was asked.
 	Repositories []string
-	membersOnly  bool
+	// User is the login a child of a user token acts as; "" for an
+	// installation token.
+	User        string
+	parent      string
+	membersOnly bool
+}
+
+// user is one user access token.
+type user struct {
+	login   string
+	expires time.Time
+	refresh string
 }
 
 // Fake is the fake GitHub.
@@ -94,11 +109,21 @@ type Fake struct {
 	revoked      []string
 	mints        []Mint
 	codes        map[string]string // code -> login
-	users        map[string]string // user token -> login
-	gitAuth      []GitRequest
-	mcpCalls     []string
-	n            int
-	memberTokens int
+	users        map[string]*user  // user token -> its user
+	refreshes    map[string]string // refresh token -> user token
+	clientID     string
+	clientSecret string
+	refreshCount int
+	// NoRefresh makes the code exchange answer as an App whose user
+	// tokens never expire: no refresh token.
+	NoRefresh bool
+	// KillChildrenOnRefresh ends every child of a user token when it is
+	// refreshed.
+	KillChildrenOnRefresh bool
+	gitAuth               []GitRequest
+	mcpCalls              []string
+	n                     int
+	memberTokens          int
 	// UserTokensRevoked counts DELETE /applications/{client_id}/token.
 	UserTokensRevoked int
 }
@@ -114,7 +139,7 @@ type GitRequest struct {
 
 // New starts a fake that trusts JWTs signed by the App's key pub with iss.
 func New(pub *rsa.PublicKey, iss string) *Fake {
-	f := &Fake{pub: pub, iss: iss, now: time.Now, inst: map[int64]*Installation{}, tokens: map[string]*Mint{}, codes: map[string]string{}, users: map[string]string{}}
+	f := &Fake{pub: pub, iss: iss, now: time.Now, inst: map[int64]*Installation{}, tokens: map[string]*Mint{}, codes: map[string]string{}, users: map[string]*user{}, refreshes: map[string]string{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	return f
 }
@@ -122,7 +147,7 @@ func New(pub *rsa.PublicKey, iss string) *Fake {
 // NewTLS starts the fake behind TLS (for git, whose credential helpers
 // answer only for https); Client trusts it.
 func NewTLS(pub *rsa.PublicKey, iss string) *Fake {
-	f := &Fake{pub: pub, iss: iss, now: time.Now, inst: map[int64]*Installation{}, tokens: map[string]*Mint{}, codes: map[string]string{}, users: map[string]string{}}
+	f := &Fake{pub: pub, iss: iss, now: time.Now, inst: map[int64]*Installation{}, tokens: map[string]*Mint{}, codes: map[string]string{}, users: map[string]*user{}, refreshes: map[string]string{}}
 	f.srv = httptest.NewTLSServer(http.HandlerFunc(f.serve))
 	return f
 }
@@ -155,6 +180,66 @@ func (f *Fake) RemoveInstallation(id int64) { f.mu.Lock(); delete(f.inst, id); f
 
 // AddCode makes code an install's code for login.
 func (f *Fake) AddCode(code, login string) { f.mu.Lock(); f.codes[code] = login; f.mu.Unlock() }
+
+// SetClient makes the fake require the App's client id and secret on
+// /applications/{client_id} calls.
+func (f *Fake) SetClient(id, secret string) {
+	f.mu.Lock()
+	f.clientID, f.clientSecret = id, secret
+	f.mu.Unlock()
+}
+
+// Refreshes counts refresh-token exchanges.
+func (f *Fake) Refreshes() int { f.mu.Lock(); defer f.mu.Unlock(); return f.refreshCount }
+
+// RevokeAuthorization ends every user token, refresh token and child of
+// login, as a user revoking the App on GitHub does.
+func (f *Fake) RevokeAuthorization(login string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for t, u := range f.users {
+		if u.login == login {
+			delete(f.refreshes, u.refresh)
+			delete(f.users, t)
+		}
+	}
+	for t, m := range f.tokens {
+		if m.User == login {
+			delete(f.tokens, t)
+		}
+	}
+}
+
+// userOf is the live user token's login; f.mu is held.
+func (f *Fake) userOf(tok string) (string, bool) {
+	u := f.users[tok]
+	if u == nil || !f.now().Before(u.expires) {
+		return "", false
+	}
+	return u.login, true
+}
+
+// newUser makes a user token and refresh token for login; f.mu is held.
+func (f *Fake) newUser(login string) (string, string) {
+	f.n++
+	tok := fmt.Sprintf("ghu_fake%d", f.n)
+	ref := fmt.Sprintf("ghr_fake%d", f.n)
+	f.users[tok] = &user{login: login, expires: f.now().Add(8 * time.Hour), refresh: ref}
+	if !f.NoRefresh {
+		f.refreshes[ref] = tok
+	}
+	return tok, ref
+}
+
+// clientOK checks an /applications/{client_id} call's basic auth; f.mu
+// is held.
+func (f *Fake) clientOK(r *http.Request) bool {
+	if f.clientID == "" {
+		return true
+	}
+	id, sec, ok := r.BasicAuth()
+	return ok && id == f.clientID && sec == f.clientSecret && strings.HasPrefix(r.URL.Path, "/applications/"+f.clientID+"/")
+}
 
 // Mints are every installation token made, in order.
 func (f *Fake) Mints() []Mint {
@@ -294,23 +379,50 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && p == "/login/oauth/access_token":
 		_ = r.ParseForm()
 		f.mu.Lock()
-		login, ok := f.codes[r.Form.Get("code")]
-		delete(f.codes, r.Form.Get("code"))
-		tok := ""
-		if ok {
-			f.n++
-			tok = fmt.Sprintf("ghu_fake%d", f.n)
-			f.users[tok] = login
+		var login string
+		var ok bool
+		if r.Form.Get("grant_type") == "refresh_token" {
+			old, found := f.refreshes[r.Form.Get("refresh_token")]
+			delete(f.refreshes, r.Form.Get("refresh_token"))
+			if found && f.users[old] != nil {
+				login, ok = f.users[old].login, true
+				delete(f.users, old)
+				f.refreshCount++
+				if f.KillChildrenOnRefresh {
+					for t, m := range f.tokens {
+						if m.parent == old {
+							delete(f.tokens, t)
+						}
+					}
+				}
+			}
+			if !ok {
+				f.mu.Unlock()
+				writeJSON(w, 200, map[string]string{"error": "bad_refresh_token"})
+				return
+			}
+		} else {
+			login, ok = f.codes[r.Form.Get("code")]
+			delete(f.codes, r.Form.Get("code"))
+			if !ok {
+				f.mu.Unlock()
+				writeJSON(w, 200, map[string]string{"error": "bad_verification_code"})
+				return
+			}
 		}
+		tok, ref := f.newUser(login)
+		noRefresh := f.NoRefresh
 		f.mu.Unlock()
-		if !ok {
-			writeJSON(w, 200, map[string]string{"error": "bad_verification_code"})
-			return
+		out := map[string]any{"access_token": tok, "token_type": "bearer", "expires_in": 28800}
+		if !noRefresh {
+			out["refresh_token"], out["refresh_token_expires_in"] = ref, 15897600
 		}
-		writeJSON(w, 200, map[string]string{"access_token": tok, "token_type": "bearer"})
+		writeJSON(w, 200, out)
+	case r.Method == http.MethodPost && strings.HasPrefix(p, "/applications/") && strings.HasSuffix(p, "/token/scoped"):
+		f.scoped(w, r)
 	case r.Method == http.MethodGet && p == "/user/installations":
 		f.mu.Lock()
-		login, ok := f.users[bearer(r)]
+		login, ok := f.userOf(bearer(r))
 		var out []map[string]any
 		for _, in := range f.inst {
 			for _, u := range in.Users {
@@ -327,7 +439,12 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"total_count": len(out), "installations": out})
 	case r.Method == http.MethodGet && p == "/user":
 		f.mu.Lock()
-		login, ok := f.users[bearer(r)]
+		login, ok := f.userOf(bearer(r))
+		if !ok {
+			if m := f.liveToken(r); m != nil && m.User != "" {
+				login, ok = m.User, true
+			}
+		}
 		f.mu.Unlock()
 		if !ok {
 			msg(w, 401, "Bad credentials")
@@ -337,7 +454,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/user/memberships/orgs/"):
 		org := strings.TrimPrefix(p, "/user/memberships/orgs/")
 		f.mu.Lock()
-		login, ok := f.users[bearer(r)]
+		login, ok := f.userOf(bearer(r))
 		role, perm := "", false
 		for _, in := range f.inst {
 			if in.Org && in.Account == org {
@@ -395,7 +512,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/user/installations/") && strings.HasSuffix(p, "/repositories"):
 		id, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(p, "/user/installations/"), "/repositories"), 10, 64)
 		f.mu.Lock()
-		login, ok := f.users[bearer(r)]
+		login, ok := f.userOf(bearer(r))
 		in := f.inst[id]
 		var out []map[string]any
 		if ok && in != nil && contains(in.Users, login) {
@@ -423,9 +540,27 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&b)
 		f.mu.Lock()
-		delete(f.users, b.AccessToken)
-		f.UserTokensRevoked++
+		if !f.clientOK(r) {
+			f.mu.Unlock()
+			msg(w, 404, "Not Found")
+			return
+		}
+		found := false
+		if m := f.tokens[b.AccessToken]; m != nil && m.User != "" {
+			delete(f.tokens, b.AccessToken)
+			f.revoked = append(f.revoked, b.AccessToken)
+			found = true
+		}
+		if u := f.users[b.AccessToken]; u != nil {
+			delete(f.users, b.AccessToken)
+			f.UserTokensRevoked++
+			found = true
+		}
 		f.mu.Unlock()
+		if !found {
+			msg(w, 404, "Not Found")
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case strings.HasPrefix(p, "/mcp"):
 		f.mcp(w, r)
@@ -491,6 +626,64 @@ func (f *Fake) mint(w http.ResponseWriter, r *http.Request, idStr string) {
 	writeJSON(w, 201, map[string]any{"token": m.Token, "expires_at": m.Expires.Format(time.RFC3339), "permissions": m.Permissions, "repository_selection": "selected"})
 }
 
+// scoped makes a child of a live user token (POST
+// /applications/{client_id}/token/scoped): the target account's
+// installation the user can see, the repositories by id, each one the user
+// reaches, and permissions the installation was granted. The child acts
+// as the user and expires with its parent.
+func (f *Fake) scoped(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		AccessToken   string            `json:"access_token"`
+		Target        string            `json:"target"`
+		RepositoryIDs []int64           `json:"repository_ids"`
+		Permissions   map[string]string `json:"permissions"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.clientOK(r) {
+		msg(w, 404, "Not Found")
+		return
+	}
+	login, ok := f.userOf(body.AccessToken)
+	if !ok {
+		msg(w, 404, "Not Found")
+		return
+	}
+	var in *Installation
+	for _, x := range f.inst {
+		if strings.EqualFold(x.Account, body.Target) && contains(x.Users, login) {
+			in = x
+		}
+	}
+	if in == nil {
+		msg(w, 422, "The target is not accessible.")
+		return
+	}
+	for k, v := range body.Permissions {
+		g := in.Permissions[k]
+		if g == "" || (v == "write" && g != "write") {
+			msg(w, 422, "The permissions requested are not granted to this installation.")
+			return
+		}
+	}
+	var repos []string
+	for _, rid := range body.RepositoryIDs {
+		i := int(rid - 1000)
+		if i < 0 || i >= len(in.Repositories) || in.access(login, in.Repositories[i]) == "" {
+			msg(w, 422, "There is at least one repository that does not exist or is not accessible.")
+			return
+		}
+		repos = append(repos, in.Repositories[i])
+	}
+	f.n++
+	m := &Mint{Installation: in.ID, Token: fmt.Sprintf("ghu_child%04d", f.n), Permissions: body.Permissions,
+		Expires: f.users[body.AccessToken].expires.UTC().Truncate(time.Second), Repositories: repos, User: login, parent: body.AccessToken}
+	f.tokens[m.Token] = m
+	f.mints = append(f.mints, *m)
+	writeJSON(w, 201, map[string]any{"token": m.Token, "expires_at": m.Expires.Format(time.RFC3339), "permissions": m.Permissions})
+}
+
 // mcp answers initialize, notifications/initialized and tools/list for a
 // live installation token, and 401 with WWW-Authenticate otherwise, as
 // GitHub's remote server answers an anonymous client.
@@ -502,6 +695,9 @@ func (f *Fake) mcp(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&m)
 	f.mu.Lock()
 	t := f.liveToken(r)
+	if _, ok := f.userOf(bearer(r)); ok && t == nil {
+		t = &Mint{Token: bearer(r)}
+	}
 	pre := bearer(r)
 	if len(pre) > 8 {
 		pre = pre[:8]

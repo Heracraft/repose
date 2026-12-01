@@ -77,30 +77,20 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 			s.setPending(ctx, g, "github_unavailable")
 			return
 		}
-		ids := repoIDsFor(s.githubRepos(ctx, g.ConnectorID), g.Scope)
+		repos := s.githubRepos(ctx, g.ConnectorID)
+		ids := repoIDsFor(repos, g.Scope, g.GitHubRepo)
 		if len(ids) == 0 {
-			// The owner who connected it may push to none of its
+			// The user who connected it may push to none of its
 			// repositories: an editor grant has nothing to reach.
 			s.setPending(ctx, g, "no_repositories")
 			return
 		}
-		// An organisation's installation mints only while the account that
-		// connected it is still an owner there (critic cr-cn-more P1-B).
-		if err := s.githubOwnerStill(ctx, g.ConnectorID, g.Inputs); err != nil {
-			if errors.Is(err, github.ErrNotYours) || errors.Is(err, github.ErrNeedsMembers) {
-				s.setPending(ctx, g, cn.ErrConnectorBroken)
-			} else {
-				// The installation gone breaks it; anything else waits.
-				s.directFailed(ctx, g, err)
-			}
-			return
-		}
-		tok, err := s.GitHub.Mint(ctx, g.Inputs["installation_id"], cn.GitHubPermissions[g.Scope], ids, cn.MaxGitHubRepositories)
+		tok, err := s.githubScoped(ctx, g.ConnectorID, g.Inputs["account"], cn.GitHubPermissions[g.Scope], ids)
 		if err != nil {
 			s.directFailed(ctx, g, err)
 			return
 		}
-		val = childValue{Token: tok.Token, Repositories: tok.Repositories}
+		val = childValue{Token: tok.Token, Repositories: repoNames(repos, ids)}
 		handle, expires = githubHandle(tok.Token, tok.ExpiresAt), tok.ExpiresAt
 	case cn.KindCloudflare:
 		if s.Proxy == nil {
@@ -150,10 +140,15 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 	s.log().Info("connector child minted", "event", "connector_mint", "grant_id", g.ID.String(), "connector_id", g.ConnectorID.String(), "kind", string(g.Kind), "n", n)
 }
 
-// directFailed handles a GitHub mint failure: the installation gone or
-// short of the scope's permissions breaks the connector; anything else
-// waits for the tick.
+// directFailed handles a GitHub mint failure: a sign-in GitHub no longer
+// takes (githubParent has broken the connector), or the installation gone
+// or short of the scope's permissions, breaks it; anything else waits for
+// the tick.
 func (s *Service) directFailed(ctx context.Context, g *grant, err error) {
+	if errors.Is(err, github.ErrSignInNeeded) {
+		s.setPending(ctx, g, cn.ErrConnectorBroken)
+		return
+	}
 	if github.Gone(err) {
 		s.setPending(ctx, g, cn.ErrConnectorBroken)
 		_ = s.markBroken(ctx, g.ConnectorID, "auth_failed")
@@ -276,8 +271,11 @@ func (s *Service) dropChildren(ctx context.Context, grantID uuid.UUID) {
 // they have expired anyway.
 func (s *Service) tickDirect(ctx context.Context, push map[uuid.UUID]bool) {
 	now := s.now()
+	// A child made before its parent user token last rotated is due too:
+	// GitHub may end children with their parent (DECISIONS I-1874).
 	due, err := s.liveGrants(ctx, `c.kind = 'github' and g.pending_reason is null and g.expires_at > $1
-		and not exists (select 1 from connector_children cc where cc.grant_id = g.id and cc.revoked_at is null and cc.expires_at > $2)`,
+		and not exists (select 1 from connector_children cc where cc.grant_id = g.id and cc.revoked_at is null and cc.expires_at > $2
+			and cc.created_at >= coalesce(c.github_refreshed_at, '-infinity'::timestamptz))`,
 		now, now.Add(cn.RemintBeforeSeconds*time.Second))
 	if err != nil {
 		s.log().Warn("connector tick", "event", "connector_tick_fail", "err", err.Error())
@@ -322,32 +320,35 @@ func (s *Service) checkDirect(ctx context.Context, id uuid.UUID, kind cn.Kind, i
 		if s.GitHub == nil {
 			return nil, refuse(http.StatusServiceUnavailable, "unavailable", "Repose's GitHub app is not set up yet. Try again later.")
 		}
-		repos, _ := ctx.Value(setupReposKey{}).([]github.Repo)
-		if repos == nil {
-			repos = s.githubRepos(ctx, id)
-			// A check of a stored connector also checks its owner.
-			if err := s.githubOwnerStill(ctx, id, inputs); err != nil {
-				if github.Gone(err) && !errors.Is(err, github.ErrNotYours) && !errors.Is(err, github.ErrNeedsMembers) {
-					return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "GitHub refused repose's app for that installation. Install it again, with every permission it asks for.", Detail: map[string]any{"reason": cpc.CodeUpstreamAuth}}
-				}
-				if errors.Is(err, github.ErrNotYours) || errors.Is(err, github.ErrNeedsMembers) {
-					return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "The GitHub account that connected this is no longer an owner of " + inputs["account"] + ". Another owner can connect it again.", Detail: map[string]any{"reason": cpc.CodeUpstreamAuth}}
-				}
+		// A connect checks the sign-in it was just given; a stored
+		// connector its own, refreshed when due, and reads its
+		// repositories again. The MCP cache is fetched with the user
+		// token itself, which never leaves the api.
+		var access string
+		if auth, ok := ctx.Value(setupAuthKey{}).(*github.Auth); ok {
+			access = auth.Token.Access
+		} else {
+			parent, err := s.githubParent(ctx, id, false)
+			if errors.Is(err, github.ErrSignInNeeded) {
+				return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "Sign in to GitHub again: connect GitHub from its page.", Detail: map[string]any{"reason": cpc.CodeUpstreamAuth}}
+			}
+			if err != nil {
 				return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
 			}
-		}
-		tok, err := s.GitHub.Mint(ctx, inputs["installation_id"], cn.GitHubPermissions["viewer"], repoIDsFor(repos, "viewer"), 1)
-		if err != nil {
-			if github.Gone(err) {
+			repos, err := s.GitHub.UserRepos(ctx, parent, inputs["installation_id"])
+			switch {
+			case errors.Is(err, github.ErrNotYours) || github.Gone(err):
 				return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "GitHub refused repose's app for that installation. Install it again, with every permission it asks for.", Detail: map[string]any{"reason": cpc.CodeUpstreamAuth}}
-			}
-			if errors.Is(err, github.ErrNoRepositories) {
+			case err != nil:
+				return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
+			case len(repos) == 0:
 				return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "This connector reaches no repository. Change repositories on its page.", Detail: map[string]any{"reason": "no_repositories"}}
 			}
-			return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
+			rj, _ := json.Marshal(repos)
+			_, _ = s.Pool.Exec(ctx, "update connectors set github_repos = $2 where id = $1", id, rj)
+			access = parent
 		}
-		defer func() { _ = s.GitHub.Revoke(context.WithoutCancel(ctx), tok.Token) }()
-		return s.mcpCache(ctx, def, tok.Token), nil
+		return s.mcpCache(ctx, def, access), nil
 	case cn.KindCloudflare:
 		if s.Proxy == nil || len(sealed) == 0 {
 			return nil, nil
@@ -579,11 +580,11 @@ func withCheckResult(ctx context.Context, prev bool) (context.Context, *checkRes
 // scopeReachable refuses a GitHub grant whose scope reaches no repository:
 // an editor grant for an owner who can push to none of the installation's
 // repositories would wait for nothing (critic cr-cn-more P3-a).
-func (s *Service) scopeReachable(ctx context.Context, connectorID uuid.UUID, kind cn.Kind, scope string) error {
+func (s *Service) scopeReachable(ctx context.Context, connectorID uuid.UUID, kind cn.Kind, scope, repo string) error {
 	if kind != cn.KindGitHub {
 		return nil
 	}
-	if len(repoIDsFor(s.githubRepos(ctx, connectorID), scope)) == 0 {
+	if len(repoIDsFor(s.githubRepos(ctx, connectorID), scope, repo)) == 0 {
 		if scope == "editor" {
 			return refuse(http.StatusConflict, "invalid", "You can push to none of this installation's repositories, so an editor grant would reach nothing. Grant viewer, or change repositories on GitHub.")
 		}
