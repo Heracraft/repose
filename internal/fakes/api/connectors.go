@@ -235,6 +235,9 @@ func (f *Fake) listConnectorKinds(w http.ResponseWriter, r *http.Request) *apiEr
 			if in.Default != "" {
 				m["default"] = in.Default
 			}
+			if in.Auto {
+				m["auto"] = true
+			}
 			fk.Inputs = append(fk.Inputs, m)
 		}
 		for _, sc := range d.Scopes {
@@ -347,7 +350,7 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 		return invalid("Repose cannot connect %s yet.", body.Kind)
 	}
 	if d.SetupOnly {
-		return invalid("Connect %s from its page under Settings, Connectors.", d.Title)
+		return invalid("Connect %s from its page under Connectors.", d.Title)
 	}
 	if body.Name == "" {
 		body.Name = body.Kind

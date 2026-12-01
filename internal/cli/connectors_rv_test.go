@@ -103,7 +103,7 @@ func TestRVAddGuidance(t *testing.T) {
 	if err := ConnectorsAddCmd(ctx, e, "azure", "", "", []string{"tenant_id=00000000-0000-0000-0000-000000000001"}, tokenOf("")); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.buf.String(); !strings.Contains(got, "https://repose.run/settings/connectors/azure") || !strings.Contains(got, "`repose connectors check azure`.") {
+	if got := out.buf.String(); !strings.Contains(got, "https://repose.run/connectors/azure") || !strings.Contains(got, "`repose connectors check azure`.") {
 		t.Fatalf("azure add said %q", got)
 	}
 	for _, c := range []struct {
@@ -116,7 +116,7 @@ func TestRVAddGuidance(t *testing.T) {
 		{"bad region", ConnectorsAddCmd(ctx, e, "aws", "aws-4", "", []string{"region=mars-1"}, tokenOf("")), "like us-east-1 or eu-central-1 (--input region)"},
 		{"gcp key named", ConnectorsAddCmd(ctx, e, "gcp", "", "", nil, tokenOf("")), "Workload identity provider (--input audience) is required."},
 		{"coolify url named", ConnectorsAddCmd(ctx, e, "coolify", "", "", nil, tokenOf("t")), "Coolify address (--url) is required."},
-		{"github", ConnectorsAddCmd(ctx, e, "github", "", "", nil, tokenOf("")), "Connect GitHub on the dashboard, through its install: https://repose.run/settings/connectors/connect/github"},
+		{"github", ConnectorsAddCmd(ctx, e, "github", "", "", nil, tokenOf("")), "Connect GitHub on the dashboard, through its install: https://repose.run/connectors/connect/github"},
 	} {
 		if c.err == nil || !strings.Contains(c.err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", c.what, c.err, c.want)
@@ -206,7 +206,7 @@ func TestRVManageMessages(t *testing.T) {
 		t.Fatalf("rename collision: %v", err)
 	}
 	fake.SetConnectorBroken(fakeapi.CannedUser.ID, "coolify")
-	if err := ConnectorsGrantCmd(ctx, e, "coolify", p.Slug, "", ""); err == nil || !strings.Contains(err.Error(), "repose connectors replace coolify") || !strings.Contains(err.Error(), "https://repose.run/settings/connectors/coolify") {
+	if err := ConnectorsGrantCmd(ctx, e, "coolify", p.Slug, "", ""); err == nil || !strings.Contains(err.Error(), "repose connectors replace coolify") || !strings.Contains(err.Error(), "https://repose.run/connectors/coolify") {
 		t.Fatalf("broken: %v", err)
 	}
 	out.buf.Reset()

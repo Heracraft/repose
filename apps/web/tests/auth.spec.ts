@@ -319,9 +319,9 @@ test('a signed-out visitor on a dashboard page is told, and comes back to it', a
 
 	// Signing in from here comes back to it rather than to /projects by
 	// luck: /settings is a page the sign-in link itself may not name.
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	await expect(
-		page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: '/settings/hosts' })
+		page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: '/hosts' })
 	).toBeVisible();
 	await page
 		.getByRole('navigation', { name: 'Site' })

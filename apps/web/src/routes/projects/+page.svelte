@@ -831,7 +831,7 @@
 								>{freeHosts > 0 ? 'Start a cloud trial' : 'Choose a plan'}</a
 							>
 							{#if freeHosts > 0}
-								<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"
+								<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
 									>Add a Linux box or Mac mini</a
 								>
 							{/if}
@@ -842,7 +842,7 @@
 					     way in, above. -->
 					<div class="hk-empty-row" data-testid="own-no-host">
 						<span>Own hardware runs your machines on a host of your own.</span>
-						<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"
+						<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
 							>Add a Linux box or Mac mini</a
 						>
 					</div>
@@ -1373,6 +1373,7 @@
 	   the action (review r1 dash-r1-3). */
 	.pname:focus-visible::after {
 		inset: 0 calc(-1 * var(--hk-row-bleed));
+		border-radius: var(--hk-radius-sm);
 		outline: 2px solid var(--hk-accent);
 		outline-offset: -2px;
 	}
@@ -1541,6 +1542,7 @@
 		position: absolute;
 		inset: 0 calc(-1 * var(--hk-row-bleed));
 		z-index: -1;
+		border-radius: var(--hk-radius-sm);
 		pointer-events: none;
 	}
 	@media (hover: hover) and (pointer: fine) {

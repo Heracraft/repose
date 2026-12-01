@@ -524,7 +524,7 @@
 			<div class="nmroom" data-testid="nm-no-host">
 				<p>You have no host of your own yet.</p>
 				<div class="nmstops">
-					<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"
+					<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
 						>Add a Linux box or Mac mini</a
 					>
 				</div>

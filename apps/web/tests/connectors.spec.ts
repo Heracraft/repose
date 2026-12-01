@@ -68,7 +68,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	});
 	created.push(p2.id);
 
-	await page.goto('/settings/connectors');
+	await page.goto('/connectors');
 	await expect(page.getByRole('heading', { name: 'Connectors', exact: true })).toBeVisible();
 	await expect(page.getByTestId('connectors')).toHaveCount(0);
 
@@ -79,32 +79,32 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await page.getByLabel('Token').fill('bad-token');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page.getByTestId('connect-error')).toBeVisible();
-	await expect(page).toHaveURL('/settings/connectors/connect/coolify');
+	await expect(page).toHaveURL('/connectors/connect/coolify');
 	await shots(page, 'connect-coolify-refused');
 	await page.getByLabel('Token').fill('cool-tok-1');
 	await page.getByRole('button', { name: 'Connect' }).click();
-	await expect(page).toHaveURL('/settings/connectors/coolify');
+	await expect(page).toHaveURL('/connectors/coolify');
 	await expect(page.getByRole('heading', { name: 'coolify', exact: true })).toBeVisible();
 	expect(await page.content()).not.toContain('cool-tok-1');
 
 	// Grafana, with both service accounts.
-	await page.goto('/settings/connectors/connect/grafana');
+	await page.goto('/connectors/connect/grafana');
 	await page.getByLabel('Grafana address').fill('https://grafana.example.com');
 	await page.getByLabel(/Viewer service account id/).fill('7');
 	await page.getByLabel(/Editor service account id/).fill('8');
 	await page.getByLabel('Token').fill('graf-tok');
 	await shots(page, 'connect-grafana');
 	await page.getByRole('button', { name: 'Connect' }).click();
-	await expect(page).toHaveURL('/settings/connectors/grafana');
+	await expect(page).toHaveURL('/connectors/grafana');
 
 	// AWS: no role fields at connect; saved in setup with the template per
 	// scope.
-	await page.goto('/settings/connectors/connect/aws');
+	await page.goto('/connectors/connect/aws');
 	await expect(page.getByLabel(/Viewer role ARN/)).toHaveCount(0);
 	await expect(page.getByRole('listitem').first()).toBeVisible();
 	await shots(page, 'connect-aws');
 	await page.getByRole('button', { name: 'Connect' }).click();
-	await expect(page).toHaveURL('/settings/connectors/aws');
+	await expect(page).toHaveURL('/connectors/aws');
 	await expect(page.getByTestId('connector-broken')).toContainText('Not set up yet');
 	const setup = page.getByTestId('connector-setup');
 	await expect(setup).toContainText('repose:connector:');
@@ -129,7 +129,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(page.getByTestId('arns-ok')).toBeVisible();
 
 	// The list with status.
-	await page.goto('/settings/connectors');
+	await page.goto('/connectors');
 	await expect(page.getByTestId('connectors')).toContainText('coolify');
 	await expect(page.getByTestId('connectors')).toContainText('grafana');
 	await shots(page, 'list');
@@ -139,7 +139,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await page.getByRole('button', { name: 'Rename' }).click();
 	await page.getByLabel('New name').fill('coolify-prod');
 	await page.getByRole('button', { name: 'Save', exact: true }).click();
-	await expect(page).toHaveURL('/settings/connectors/coolify-prod');
+	await expect(page).toHaveURL('/connectors/coolify-prod');
 	await page
 		.getByRole('region', { name: 'Manage' })
 		.getByRole('button', { name: 'Replace token' })
@@ -202,7 +202,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await shots(page, 'project-card', card);
 
 	// Live grants on the connector's page, revoke there, the history.
-	await page.goto('/settings/connectors/coolify-prod');
+	await page.goto('/connectors/coolify-prod');
 	await expect(page.getByTestId('live-grants')).toContainText(p.name);
 	await shots(page, 'live-grants', page.getByTestId('live-grants'));
 	await page.getByTestId('live-grants').getByRole('button', { name: 'Revoke' }).click();
@@ -248,7 +248,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	// Disconnect with its confirm; tokens the provider would not revoke are
 	// named, and Disconnect anyway goes.
 	await admin('/connector', { name: 'grafana', tokens_live: ['repose-c-g-1'] });
-	await page.goto('/settings/connectors/grafana');
+	await page.goto('/connectors/grafana');
 	await page.getByRole('button', { name: 'Disconnect…' }).click();
 	await expect(page.getByTestId('confirm-disconnect')).toBeVisible();
 	await shots(page, 'disconnect-confirm', page.getByTestId('confirm-disconnect'));
@@ -256,6 +256,6 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(page.getByTestId('tokens-left')).toContainText('repose-c-g-1');
 	await shots(page, 'disconnect-tokens-left', page.getByTestId('confirm-disconnect'));
 	await page.getByRole('button', { name: 'Disconnect anyway' }).click();
-	await expect(page).toHaveURL('/settings/connectors');
+	await expect(page).toHaveURL('/connectors');
 	await expect(page.getByTestId('connectors')).not.toContainText('grafana');
 });

@@ -60,7 +60,7 @@ proxy halves are slices A and B of the proposal, §16.
 ## 3. States on a row
 
 `no grant`, `grant pending`, `grant ends HH:MM UTC`, `broken: replace it
-at https://repose.run/settings/connectors`, `not on this host`,
+at https://repose.run/connectors`, `not on this host`,
 `yours wins: laptop` (or the checkout's `.mcp.json`, or an agent's own
 config), and on an adopted laptop row `through connector NAME`.
 

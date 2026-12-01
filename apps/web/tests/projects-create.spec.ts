@@ -846,7 +846,7 @@ test("on the Own hardware plan New project never offers repose's servers", async
 		await openForm(page);
 		const none = form(page).getByTestId('nm-no-host');
 		await expect(none).toBeVisible();
-		await expect(none.getByRole('link')).toHaveAttribute('href', '/settings/hosts');
+		await expect(none.getByRole('link')).toHaveAttribute('href', '/hosts');
 		await expect(form(page).getByRole('button', { name: 'Create' })).toHaveAttribute(
 			'aria-disabled',
 			'true'

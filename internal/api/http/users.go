@@ -107,7 +107,7 @@ func (s *Server) setGitHubMode(ctx context.Context, userID uuid.UUID, mode strin
 		_, err := s.d.Pool.Exec(ctx, "update users set github_mode = $2 where id = $1", userID, mode)
 		return err
 	case "app":
-		return errf("github_not_connected", "Connect GitHub first, in Settings, Connectors.")
+		return errf("github_not_connected", "Connect GitHub first, on the Connectors page.")
 	}
 	return errf("invalid", "mode is login, app or none")
 }

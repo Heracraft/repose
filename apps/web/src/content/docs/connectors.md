@@ -11,7 +11,7 @@ Your long-lived keys never reach the machine. A Coolify or Grafana token stays s
 
 ## Connect a provider
 
-On the dashboard, open **Settings**, **Connectors**, and pick the provider. The page lists the steps and checks the connection before it saves it. From your laptop:
+On the dashboard, open **Connectors** and pick the provider. The page lists the steps and checks the connection before it saves it. From your laptop:
 
 ```
 $ repose connectors add coolify --url https://coolify.example
@@ -99,7 +99,7 @@ Your own MCP server of the same name wins: one in a checkout's `.mcp.json`, one 
 | `no grant` | Calls answer how to ask for one |
 | `grant pending` | The grant is being set up |
 | `grant ends 18:00 UTC` | Calls work until then |
-| `broken: replace it at https://repose.run/settings/connectors` | The provider refused the token |
+| `broken: replace it at https://repose.run/connectors` | The provider refused the token |
 | `yours wins: laptop` | Your server of the same name is used instead; also `the checkout's .mcp.json` or `claude's own config` |
 | `through connector github` | On your own server's row: it was adopted |
 | `not on this host` | The machine's host can't reach the connector proxy |
@@ -122,7 +122,7 @@ An agent reads one of these in place of the provider's own error. On the HTTP pa
 |---|---|
 | `no_grant` | This machine has no grant for the coolify connector. Ask for one: repose-ask --grant coolify "<why>" |
 | `grant_pending` | The grant for the coolify connector is being set up. Try again in a minute. |
-| `connector_broken` | The coolify connector's token stopped working. The account owner can replace it at https://repose.run/settings/connectors. |
+| `connector_broken` | The coolify connector's token stopped working. The account owner can replace it at https://repose.run/connectors. |
 | `grant_ended` | The grant for the coolify connector ended. Ask again: repose-ask --grant coolify "<why>" |
 | `proxy_unreachable` | The connector proxy did not answer. Try again in a minute. |
 | `upstream_unreachable` | dash.example.com did not answer. |

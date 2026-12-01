@@ -71,7 +71,7 @@ func (s *Service) SetGitHubMode(ctx context.Context, userID uuid.UUID, mode stri
 				return err
 			}
 			if !ok {
-				return refuse(http.StatusConflict, "github_not_connected", "Connect GitHub first, in Settings, Connectors.")
+				return refuse(http.StatusConflict, "github_not_connected", "Connect GitHub first, on the Connectors page.")
 			}
 		}
 		if _, err := tx.Exec(ctx, "update users set github_mode = $2 where id = $1", userID, mode); err != nil {

@@ -871,7 +871,7 @@ agents, as the stdio shim `repose-mcp connector NAME` (opencode:
 URL, so no agent can start OAuth against a connector. Its row has `from:
 repose` and `connector: NAME`, and `state` is one of `no grant`, `grant
 pending`, `grant ends HH:MM UTC`, `broken: replace it at
-https://repose.run/settings/connectors` and `not on this host` (a relayed
+https://repose.run/connectors` and `not on this host` (a relayed
 connector on a host without `connector_forward`).
 
 - **The user's entry of the same name wins** (I-1848): a laptop server, a

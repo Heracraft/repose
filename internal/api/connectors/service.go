@@ -388,7 +388,7 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 		return nil, refuse(http.StatusBadRequest, "invalid", "Repose cannot connect "+in.Kind+" yet.")
 	}
 	if def.SetupOnly {
-		return nil, refuse(http.StatusBadRequest, "invalid", "Connect "+def.Title+" from its page under Settings, Connectors.")
+		return nil, refuse(http.StatusBadRequest, "invalid", "Connect "+def.Title+" from its page under Connectors.")
 	}
 	if in.Name == "" {
 		in.Name = string(kind)

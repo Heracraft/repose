@@ -95,7 +95,7 @@ func TestNarrowingPausesStandingGrants(t *testing.T) {
 func TestReviewInputsAndDefaults(t *testing.T) {
 	e := newEnv(t)
 	v, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws"})
-	if err != nil || !strings.Contains(v.Next, "Not set up yet") || !strings.Contains(v.Next, "/settings/connectors/aws") {
+	if err != nil || !strings.Contains(v.Next, "Not set up yet") || !strings.Contains(v.Next, "/connectors/aws") {
 		t.Fatalf("setup next: %+v %v", v, err)
 	}
 	role := "arn:aws:iam::123456789012:role/repose-viewer"

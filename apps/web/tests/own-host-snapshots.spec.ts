@@ -43,7 +43,7 @@ test('removing an own host says it deletes its snapshots, and they show as gone'
 	await ownedHost({ project_id: p.id, host_id: hostID });
 	await fetch(`${api}/projects/${p.id}`, { method: 'DELETE', headers: auth });
 
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	await page.getByRole('button', { name: 'Remove mac-mini…' }).click();
 	const confirm = page.getByTestId('confirm-remove-host');
 	await expect(confirm).toContainText('1 snapshot');

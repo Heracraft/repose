@@ -11,7 +11,7 @@ The Google Cloud connector stores nothing secret. A workload identity pool in yo
 ## Connect
 
 1. In your Google Cloud project, make a workload identity pool.
-2. On the dashboard, open **Settings**, **Connectors**, **Google Cloud**, and paste the name its provider will have, such as `projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose`. A scope can also act as a service account: paste its email.
+2. On the dashboard, open **Connectors**, **Google Cloud**, and paste the name its provider will have, such as `projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose`. A scope can also act as a service account: paste its email.
 3. The connector's page shows the `gcloud` commands that make the pool's OIDC provider for `https://id.repose.run` and grant each scope's principal its roles. Run them, or make the same in the Google Cloud console.
 
 Every repose account's tokens come from the same identity provider, so the provider carries an attribute condition that lets in only this connector's tokens. Each connector therefore needs a provider of its own; repose refuses a second connector on the same provider. Grant roles to each scope's principal, `principal://…/subject/repose:connector:<id>:scope:<scope>`, and never to the pool's `principalSet`. A `viewer` grant then gets only the roles you gave the viewer principal.

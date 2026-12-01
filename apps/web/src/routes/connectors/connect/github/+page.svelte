@@ -17,6 +17,8 @@
 	import { errorText } from '$lib/api/errors';
 	import { title } from '$lib/title';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
+	import PageShell from '$lib/components/PageShell.svelte';
+	import { HOW } from '$lib/connectorCopy';
 	import type { ConnectorKind } from '$lib/api/types';
 
 	const STATE_KEY = 'repose.github.install.state';
@@ -59,7 +61,7 @@
 				)
 				.catch(() => undefined);
 			if (done) {
-				await goto(resolve('/settings/connectors/[name]', { name: done.name }), {
+				await goto(resolve('/connectors/[name]', { name: done.name }), {
 					replaceState: true
 				});
 				return;
@@ -70,7 +72,7 @@
 		}
 		try {
 			const c = await githubSetup({ installation_id: installationId, code: code ?? undefined });
-			await goto(resolve('/settings/connectors/[name]', { name: c.name }), { replaceState: true });
+			await goto(resolve('/connectors/[name]', { name: c.name }), { replaceState: true });
 		} catch (err) {
 			refusal = errorText(err, 'Could not connect GitHub.');
 			finishing = false;
@@ -120,53 +122,57 @@
 	}
 </script>
 
-<svelte:head><title>{title('Connect GitHub · Settings')}</title></svelte:head>
+<svelte:head><title>{title('Connect GitHub · Connectors')}</title></svelte:head>
 
-<LoadState
-	status={kind ? 'ready' : loadError ? 'failed' : 'loading'}
-	error={loadError}
-	onretry={load}
+<PageShell
+	title="Connect GitHub"
+	crumbs={[{ label: 'Connectors', href: resolve('/connectors') }]}
+	lede={HOW.github}
 >
-	{#if kind}
-		<section class="hk-section" aria-labelledby="connect-h">
-			<div class="hk-section-head">
-				<h2 id="connect-h" class="hk-h2-app">Connect GitHub</h2>
-				<a class="hk-btn-ghost hk-btn-sm" href={resolve('/settings/connectors')}>Back</a>
-			</div>
-			{#if requested}
-				<p class="lede" role="status" data-testid="github-requested">
-					Your request went to the organisation's owners on GitHub. Once one of them approves it,
-					install again from here.
-				</p>
-			{/if}
-			{#if finishing}
-				<p class="lede" role="status" data-testid="github-finishing">Checking the installation…</p>
-			{:else}
-				<ol class="steps">
-					{#each kind.steps as s, i (i)}
-						<li>{s}</li>
-					{/each}
-				</ol>
-				<p class="lede">
-					Once connected, machines use the app for GitHub, acting as you, instead of your
-					<code>gh</code> login.
-				</p>
-				<div class="actions">
-					<button
-						type="button"
-						class="hk-btn"
-						aria-disabled={busy ? 'true' : undefined}
-						onclick={install}
-						data-testid="github-install">{busy ? 'Opening GitHub…' : 'Install on GitHub'}</button
-					>
-				</div>
-			{/if}
-			{#if refusal}
-				<p class="hk-field-error" role="alert" data-testid="connect-error">{refusal}</p>
-			{/if}
-		</section>
-	{/if}
-</LoadState>
+	<LoadState
+		status={kind ? 'ready' : loadError ? 'failed' : 'loading'}
+		error={loadError}
+		onretry={load}
+	>
+		{#if kind}
+			<section class="hk-section" aria-label="Install">
+				{#if requested}
+					<p class="lede" role="status" data-testid="github-requested">
+						Your request went to the organisation's owners on GitHub. Once one of them approves it,
+						install again from here.
+					</p>
+				{/if}
+				{#if finishing}
+					<p class="lede" role="status" data-testid="github-finishing">
+						Checking the installation…
+					</p>
+				{:else}
+					<ol class="steps">
+						{#each kind.steps as s, i (i)}
+							<li>{s}</li>
+						{/each}
+					</ol>
+					<p class="lede">
+						Once connected, machines use the app for GitHub, acting as you, instead of your
+						<code>gh</code> login.
+					</p>
+					<div class="actions">
+						<button
+							type="button"
+							class="hk-btn"
+							aria-disabled={busy ? 'true' : undefined}
+							onclick={install}
+							data-testid="github-install">{busy ? 'Opening GitHub…' : 'Install on GitHub'}</button
+						>
+					</div>
+				{/if}
+				{#if refusal}
+					<p class="hk-field-error" role="alert" data-testid="connect-error">{refusal}</p>
+				{/if}
+			</section>
+		{/if}
+	</LoadState>
+</PageShell>
 
 <style>
 	.steps {

@@ -96,7 +96,7 @@
 	<section class="hk-section" aria-labelledby="pc-h" data-testid="project-connectors">
 		<div class="hk-section-head">
 			<h2 id="pc-h" class="hk-h2-app">Connectors</h2>
-			<a class="hk-btn-ghost hk-btn-sm" href={resolve('/settings/connectors')}>Manage</a>
+			<a class="hk-btn-ghost hk-btn-sm" href={resolve('/connectors')}>Manage</a>
 		</div>
 		<ul class="pc">
 			{#each rows as r (r.name)}

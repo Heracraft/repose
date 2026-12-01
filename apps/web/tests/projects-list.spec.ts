@@ -703,7 +703,7 @@ test('the empty list offers the Own hardware trial when the account may start it
 	await expect(plan).toContainText('7 days');
 	await expect(plan).toContainText('14 days');
 	await expect(plan.locator('a[href="/billing"]')).toBeVisible();
-	await expect(plan.locator('a[href="/settings/hosts"]')).toBeVisible();
+	await expect(plan.locator('a[href="/hosts"]')).toBeVisible();
 });
 
 // I-1750: an Own hardware account with no host runs nothing until one
@@ -722,12 +722,12 @@ test('the empty list of an Own hardware account with no host offers host add', a
 	// one way in, and the row below gives way to it (cr-customer P3-3).
 	const note = page.getByTestId('nm-no-host');
 	await expect(note).toBeVisible();
-	await expect(note.getByRole('link')).toHaveAttribute('href', '/settings/hosts');
+	await expect(note.getByRole('link')).toHaveAttribute('href', '/hosts');
 	await expect(page.getByTestId('own-no-host')).toHaveCount(0);
 	await page.getByTestId('new-machine-form').getByRole('button', { name: 'Cancel' }).click();
 	const row = page.getByTestId('own-no-host');
 	await expect(row).toBeVisible();
-	await expect(row.getByRole('link')).toHaveAttribute('href', '/settings/hosts');
+	await expect(row.getByRole('link')).toHaveAttribute('href', '/hosts');
 	await expect(page.getByRole('list', { name: 'Commands' }).locator('code')).toHaveText([
 		/install\.sh \| sh$/,
 		/repose login$/,

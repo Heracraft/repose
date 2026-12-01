@@ -11,7 +11,7 @@ The Azure connector stores nothing secret. Each scope is an identity in your ten
 ## Connect
 
 1. For each scope you want, make an app registration or a user-assigned managed identity, and give it the role assignments the scope means.
-2. On the dashboard, open **Settings**, **Connectors**, **Azure**, and paste your tenant id.
+2. On the dashboard, open **Connectors**, **Azure**, and paste your tenant id.
 3. The connector's page shows each scope's federated credential, and the `az` commands that add them. Run them, or add the same values in the Azure portal.
 4. Under **Manage**, **Change details**, paste each identity's client id, and select **Check now**.
 

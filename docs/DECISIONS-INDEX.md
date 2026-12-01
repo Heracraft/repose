@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1249 entries.
+1250 entries.
 
 ## Scope
 
@@ -826,7 +826,7 @@ pointer, not a summary.
 - **I-796** The freeze deadline and write rate come from the disk the images are written to, a freeze admits snapshots against all of them at once, and a guest that loses its memory at either end alerts (freeze-limits, 2026-10-18) — L23989
 - **I-798** A release's notes are written before its tag, and `release.yml` refuses to publish without them; the notes read as Simplified Technical English — 2026-10-18; L24220
 - **I-837** The web app moves to Herakraft UI: Inter, Geist Mono and Noto Serif 400 on zinc with one blue, hairline sections in place of cards, near-black code panes, a System, Light and Dark switch, and a landing led by a terminal of a real `repose run` — 2026-10-20; amended by I-841; amended by I-843; amended by I-961; L24252
-- **I-841** The dashboard gets a rail: Projects, Questions, Billing and Settings, your projects by name, and the plan; a Questions page; project and Settings pages split into tabs; every old URL keeps working — 2026-10-21; amended by I-896; amended by I-1216; amended by I-1322; L24379
+- **I-841** The dashboard gets a rail: Projects, Questions, Billing and Settings, your projects by name, and the plan; a Questions page; project and Settings pages split into tabs; every old URL keeps working — 2026-10-21; amended by I-896; amended by I-1216; amended by I-1322; amended by I-1880; L24379
 - **I-843** The landing gets main's drawn pictures back, in Herakraft UI — 2026-10-21; amended by I-1452; L24728
 - **I-800** Seven alert rules on counters that already incremented, the rollup's lag gauge rises on its own, and `ops/check.sh` checks that a rule's runbook anchor resolves — 2026-10-19; L24791
 - **I-802** The api publishes what the fleet earns: `repose_api_subscriptions{plan,status}` and `repose_api_mrr_cents{status}`, and a gate refusal carries the plan it was refused on — 2026-10-19; L24846
@@ -1039,7 +1039,7 @@ pointer, not a summary.
 - **I-1316** A token's scopes are six areas, and every user route is placed in one, in a "never" list, or refused (api-tokens, 2026-11-18) — L35655
 - **I-1318** A token may be bound to one project, and then sees that project alone (api-tokens, 2026-11-18) — L35681
 - **I-1320** A token expires, 30 days unless asked and a year at most; an account holds 20; a revoked row is listed 30 days (api-tokens, 2026-11-18) — L35696
-- **I-1322** Settings gets a fifth tab, API tokens, and the dialog shows the token once (api-tokens, 2026-11-18). Amends I-841 — L35715
+- **I-1322** Settings gets a fifth tab, API tokens, and the dialog shows the token once (api-tokens, 2026-11-18). Amends I-841 — amended by I-1880; L35715
 - **I-1324** `REPOSE_TOKEN` makes the CLI a token's caller, and `/docs/api` is the page a token's holder reads (api-tokens, 2026-11-18) — L35735
 - **I-1326** Burst cores are on for host-02 at a gate of 0.75 (the owner, 2026-11-18). Amends I-1126's "off on every host" — amended by I-1798; L35755
 - **I-1336** The queue's host comparison covers every production host in the flake, not one named host (conductor, 2026-11-18). Amends I-759's narrowing of `host` — L35790
@@ -1281,3 +1281,4 @@ pointer, not a summary.
 - **I-1874** The GitHub connector acts as the user who connected it: a GitHub App user access token, narrowed per grant with GitHub's scoped-token endpoint; a machine in App mode pushes to its own project's repository without asking; any member of an organisation may connect its installation as themselves (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — L40558
 - **I-1876** Every grant is one tap, Grant or Deny, in every channel, and opens with repose's facts; only a scope its connector marks Confirm is approved on the dashboard (the owner's ruling, option C, 2026-12-01, ENG-287 comment) — L40569
 - **I-1878** A Grafana connector takes one Admin token; repose makes its own Viewer and Editor service accounts (the owner, 2026-12-01) — L40576
+- **I-1880** Connectors and Hosts are places of the dashboard of their own; GitHub access is a section of Connectors; Settings keeps what is set once; a row's hover fill hangs 10px past its text, under a mouse only (the owner, 2026-12-01) — L40581

@@ -1,5 +1,5 @@
 <!--
-  Settings → Hosts (DECISIONS I-1366): the machines of your own that run
+  The Hosts page (DECISIONS I-1366): the machines of your own that run
   your projects. Add, list, remove, which is the whole of it and the same
   three `repose host` has (the dashboard parity rule).
 

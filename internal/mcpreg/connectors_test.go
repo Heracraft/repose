@@ -62,7 +62,7 @@ func TestConnectorState(t *testing.T) {
 		"no grant":             {Kind: "coolify", Transport: "relay", Grant: "none", State: "ok"},
 		"grant pending":        {Kind: "coolify", Transport: "relay", Grant: "pending", State: "ok"},
 		"grant ends 18:00 UTC": {Kind: "coolify", Transport: "relay", Grant: "live", GrantExpires: "2026-11-30T18:00:00Z", State: "ok"},
-		"broken: replace it at https://repose.run/settings/connectors": {Kind: "coolify", Transport: "relay", Grant: "live", State: "broken"},
+		"broken: replace it at https://repose.run/connectors": {Kind: "coolify", Transport: "relay", Grant: "live", State: "broken"},
 		"not on this host": {Kind: "grafana", Transport: "local", Grant: "none", State: "not_on_this_host"},
 	} {
 		if got := ConnectorState(e); got != want {

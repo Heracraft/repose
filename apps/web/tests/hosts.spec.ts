@@ -1,4 +1,4 @@
-// Settings → Hosts (DECISIONS I-1366): the machines of your own that run
+// The Hosts page (DECISIONS I-1366): the machines of your own that run
 // your projects, with the same add, list and remove `repose host` has
 // (the dashboard parity rule). The join token reaches the DOM once, in
 // the dialog, and never in the list.
@@ -81,7 +81,7 @@ async function clearHosts(page: import('@playwright/test').Page) {
 		});
 		if (!gone.ok) throw new Error(`clearHosts: ${h.id}: ${gone.status} ${await gone.text()}`);
 	}
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 }
 
 test('Settings adds, lists and removes a host of your own', async ({ page }) => {
@@ -262,7 +262,7 @@ test('with no install line recorded the dialog shows the join step, never the to
 	// cannot act on, and the dialog is one-shot so remove-and-add handed
 	// out the same wrong value again (ENG-29).
 	await ownedHost({ set_install: true, install_line: '' });
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 	const dialog = page.getByTestId('host-dialog');
 	await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -297,7 +297,7 @@ test('a host that has registered shows its size, its machines and when it last a
 	created.push(p.id);
 	await ownedHost({ project_id: p.id, host_id: hostId });
 
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	const row = page.getByTestId('own-hosts').getByRole('row').filter({ hasText: 'mac-mini' });
 	await expect(row).toContainText('online');
 	await expect(row).toContainText('24 GB');
@@ -396,7 +396,7 @@ test('a host whose install never finished reads expired, with the way to start o
 	await clearHosts(page);
 	await ownedHost({ name: 'mac-mini' });
 	await ownedHost({ state_host: 'mac-mini', state: 'registering' });
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	const row = page.getByTestId('own-hosts').getByRole('row').filter({ hasText: 'mac-mini' });
 	await expect(row.first()).toContainText('waiting');
 	await expect(page.getByTestId('host-expired')).toHaveCount(0);
@@ -429,7 +429,7 @@ test('the page reads /hosts once, with no hosts and with one', async ({ page }) 
 	// And with a host on it, where the row's own fields are read.
 	reads = 0;
 	await ownedHost({ name: 'mac-mini' });
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	await expect(page.getByTestId('own-hosts')).toBeVisible();
 	await page.waitForTimeout(2000);
 	expect(reads).toBeLessThanOrEqual(3);
@@ -438,7 +438,7 @@ test('the page reads /hosts once, with no hosts and with one', async ({ page }) 
 test('an account with no plan is told a host needs one', async ({ page }) => {
 	await clearHosts(page);
 	await ownedHost({ limit: 0 });
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 	await page.getByTestId('host-dialog').getByRole('button', { name: 'Add', exact: true }).click();
 	await expect(page.getByTestId('host-add-error')).toBeVisible();
@@ -453,7 +453,7 @@ test('a full address pool and a waiting host refuse in the dialog, in plain word
 	await clearHosts(page);
 	await ownedHost({ addresses_full: true });
 	try {
-		await page.goto('/settings/hosts');
+		await page.goto('/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		const dialog = page.getByTestId('host-dialog');
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -466,7 +466,7 @@ test('a full address pool and a waiting host refuse in the dialog, in plain word
 	await setBilling({ mode: 'none' });
 	await ownedHost({ limit: 5 });
 	try {
-		await page.goto('/settings/hosts');
+		await page.goto('/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		const dialog = page.getByTestId('host-dialog');
 		await dialog.getByLabel('Name', { exact: true }).fill('mac-mini');
@@ -499,11 +499,8 @@ test('Billing says the Own hardware trial before, during and after it, and after
 		// The offer: the trial's length and a way to the Hosts tab.
 		const offer = page.getByTestId('own-trial');
 		await expect(offer).toContainText('14');
-		await expect(offer.getByRole('link', { name: 'Add a host' })).toHaveAttribute(
-			'href',
-			'/settings/hosts'
-		);
-		await page.goto('/settings/hosts');
+		await expect(offer.getByRole('link', { name: 'Add a host' })).toHaveAttribute('href', '/hosts');
+		await page.goto('/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		const dialog = page.getByTestId('host-dialog');
 		await dialog.getByLabel('Name', { exact: true }).fill('box');
@@ -528,7 +525,7 @@ test('Billing says the Own hardware trial before, during and after it, and after
 		await expect(banner).toContainText('2 January');
 		await expect(banner).not.toHaveClass(/hk-banner--(ok|info)/);
 		await shots(page, 'billing-own-trial-ended');
-		await page.goto('/settings/hosts');
+		await page.goto('/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		await dialog.getByLabel('Name', { exact: true }).fill('mac-mini');
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -538,21 +535,17 @@ test('Billing says the Own hardware trial before, during and after it, and after
 	}
 });
 
-test('the Hosts tab is reachable from Settings at both widths', async ({ page }) => {
+test('Hosts is reachable from the dashboard menu at both widths', async ({ page }) => {
 	for (const width of [1440, 390]) {
 		await page.setViewportSize({ width, height: 900 });
 		await page.goto('/settings');
-		const tab = page.getByRole('navigation', { name: 'Settings' }).getByRole('link', {
+		const place = page.getByRole('navigation', { name: 'Dashboard' }).getByRole('link', {
 			name: 'Hosts'
 		});
-		await expect(tab).toBeVisible();
-		// Every tab stays on the screen: a row that scrolls sideways hides
-		// the last one, which is what I-1322 fixed for five tabs and this
-		// is the sixth.
-		const box = (await tab.boundingBox())!;
-		expect(box.x).toBeGreaterThanOrEqual(0);
-		expect(box.x + box.width).toBeLessThanOrEqual(width);
-		await tab.click();
+		// Below 1024px the places are a strip that scrolls sideways.
+		await place.scrollIntoViewIfNeeded();
+		await place.click();
+		await expect(page).toHaveURL('/hosts');
 		await expect(page.locator('#hosts')).toBeVisible();
 	}
 });
@@ -567,7 +560,7 @@ test('a host row with a long name and unbroken arch fits 390px with Remove click
 		name: 'a-very-long-hostname-up-to-32chr',
 		arch: '/nix/store/b9khbvcckcvs6mmjrb77kp0yhznh41s1'
 	});
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	const table = page.getByTestId('own-hosts');
 	await expect(table).toBeVisible();
 
@@ -605,7 +598,7 @@ test('a Mac that parks its machines restarts from the Hosts page', async ({ page
 	created.push(p.id);
 	await ownedHost({ project_id: p.id, host_id: hostId });
 
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	const row = page.getByTestId('own-hosts').getByRole('row').filter({ hasText: 'mac-mini' });
 	await expect(row).toContainText('online');
 	await expect(row.getByRole('button', { name: 'Restart mac-mini…' })).toHaveCount(0);
@@ -664,7 +657,7 @@ test('a Mac that parks its machines restarts from the Hosts page', async ({ page
 
 	// Remove on a Mac names its machine and says repose stays on the Mac
 	// until `repose host rm --local` there (review-dash P2 #5).
-	await page.goto('/settings/hosts');
+	await page.goto('/hosts');
 	await row.getByRole('button', { name: 'Remove mac-mini…' }).click();
 	// The question names the machine still on it.
 	await expect(page.getByTestId('confirm-remove-host')).toContainText(p.name);

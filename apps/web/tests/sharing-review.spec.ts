@@ -340,7 +340,7 @@ test('a Mac machine says what it holds, and a locked rest says what wakes it', a
 		await expect(page.getByTestId('memory-held')).toContainText('Memory held');
 		await expect(page.getByTestId('memory-held')).toContainText('3.8 GB of 8 GB');
 		await shots(page, 'held-card');
-		await page.goto('/settings/hosts');
+		await page.goto('/hosts');
 		await expect(
 			page.getByTestId('own-hosts').getByRole('row').filter({ hasText: 'mac-mini' })
 		).toContainText('3.8 GB held');
