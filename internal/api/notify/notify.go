@@ -25,6 +25,7 @@ import (
 	"github.com/heracraft/repose/internal/api/metrics"
 	"github.com/heracraft/repose/internal/api/slack"
 	"github.com/heracraft/repose/internal/api/store"
+	"github.com/heracraft/repose/internal/connectors"
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/eventverbs"
 	"github.com/heracraft/repose/internal/msglink"
@@ -77,10 +78,17 @@ type QuestionLinks struct {
 	// question has no reply links: its answer is a value, which only the
 	// dashboard's form and `repose reply` take.
 	Secret string
+	// ConfirmURL is the dashboard's row for a grant whose scope is
+	// approved only there (DECISIONS I-1876): every channel shows it as
+	// a button after Deny.
+	ConfirmURL string
 	// Text is the question, set only on a question_closed for Slack,
 	// whose update keeps it (I-1800).
 	Text string
 }
+
+// ConfirmLabel is the button to a grant approved on the dashboard.
+const ConfirmLabel = "Approve on the dashboard"
 
 // AnswerURL is where the owner answers a question: the dashboard's
 // Questions page, which lists every waiting one and answers it in place
@@ -261,6 +269,8 @@ type row struct {
 	options     []string
 	expires     *time.Time
 	secret      *string // the named secret a question asks for (I-929)
+	grantScope  *string // a grant question's scope and connector kind (I-1876)
+	grantKind   *string
 	linkURL     *string // the agent's --link (I-931)
 	linkLabel   *string
 	delivered   *string // this channel's delivered value, if any
@@ -292,7 +302,7 @@ func (o *Outbox) pass(ctx context.Context) (int, error) {
 	var rows []row
 	err := db.InTx(ctx, o.pool, func(tx db.Tx) error {
 		// An event names its project, or (0007, I-269) only its user.
-		rs, err := tx.Query(ctx, `select o.event_id, o.channel, o.attempts, e.kind, e.agent, e.tmux_window, e.summary, e.ts, coalesce(p.slug, ''), u.id, u.email, u.ntfy_url, u.gchat_url, u.gchat_broken_at, u.notify_email, u.notify_hold_seconds, coalesce(p.id, '00000000-0000-0000-0000-000000000000'::uuid), q.id, q.state, q.options, q.expires_at, q.secret_name, e.link_url, e.link_label, e.delivered ->> o.channel, u.tz
+		rs, err := tx.Query(ctx, `select o.event_id, o.channel, o.attempts, e.kind, e.agent, e.tmux_window, e.summary, e.ts, coalesce(p.slug, ''), u.id, u.email, u.ntfy_url, u.gchat_url, u.gchat_broken_at, u.notify_email, u.notify_hold_seconds, coalesce(p.id, '00000000-0000-0000-0000-000000000000'::uuid), q.id, q.state, q.options, q.expires_at, q.secret_name, e.link_url, e.link_label, e.delivered ->> o.channel, u.tz, q.grant_scope, (select c.kind from connectors c where c.id = q.grant_connector_id)
 			from events_outbox o join events e on e.id = o.event_id left join projects p on p.id = e.project_id join users u on u.id = coalesce(p.user_id, e.user_id)
 			left join questions q on q.event_id = e.id
 			where o.next_at <= $1 and not (o.event_id::text || '/' || o.channel = any($2::text[]))
@@ -303,7 +313,7 @@ func (o *Outbox) pass(ctx context.Context) (int, error) {
 		defer rs.Close()
 		for rs.Next() {
 			var r row
-			if err := rs.Scan(&r.eventID, &r.channel, &r.attempts, &r.kind, &r.agent, &r.window, &r.summary, &r.eventTS, &r.slug, &r.userID, &r.email, &r.ntfy, &r.gchat, &r.gchatBroken, &r.notifyEmail, &r.holdSecs, &r.projectID, &r.questionID, &r.qState, &r.options, &r.expires, &r.secret, &r.linkURL, &r.linkLabel, &r.delivered, &r.tz); err != nil {
+			if err := rs.Scan(&r.eventID, &r.channel, &r.attempts, &r.kind, &r.agent, &r.window, &r.summary, &r.eventTS, &r.slug, &r.userID, &r.email, &r.ntfy, &r.gchat, &r.gchatBroken, &r.notifyEmail, &r.holdSecs, &r.projectID, &r.questionID, &r.qState, &r.options, &r.expires, &r.secret, &r.linkURL, &r.linkLabel, &r.delivered, &r.tz, &r.grantScope, &r.grantKind); err != nil {
 				return err
 			}
 			rows = append(rows, r)
@@ -472,6 +482,11 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 		q := &QuestionLinks{ID: *r.questionID, Options: r.options, Expires: *r.expires}
 		if r.secret != nil {
 			q.Secret = *r.secret
+		}
+		if r.grantScope != nil && r.grantKind != nil {
+			if d := connectors.Lookup(connectors.Kind(*r.grantKind)); d != nil && d.Confirms(*r.grantScope) {
+				q.ConfirmURL = strings.TrimRight(o.Dashboard, "/") + "/questions#q-" + q.ID.String()
+			}
 		}
 		if o.Unsub != nil {
 			for i := range r.options {
@@ -1011,6 +1026,9 @@ func ntfyActions(m Message) string {
 	case len(q.Options) > 0 && len(q.Replies) == len(q.Options):
 		for i, o := range q.Options {
 			acts = append(acts, ntfyAction{Action: "http", Label: o, URL: q.Replies[i], Method: "POST", Clear: true})
+		}
+		if q.ConfirmURL != "" {
+			acts = append(acts, ntfyAction{Action: "view", Label: ConfirmLabel, URL: q.ConfirmURL})
 		}
 	default:
 		label := "Answer"

@@ -169,6 +169,9 @@ func slackButtons(m Message) []any {
 			for i, o := range q.Options {
 				bs = append(bs, slackButton(o, SlackActionOption+"_"+itoa(i), q.ID.String()+":"+itoa(i), ""))
 			}
+			if q.ConfirmURL != "" {
+				bs = append(bs, slackButton(ConfirmLabel, SlackActionLink+"_confirm", "", q.ConfirmURL))
+			}
 		default:
 			bs = append(bs, slackButton("Answer", SlackActionWrite, q.ID.String(), ""))
 		}

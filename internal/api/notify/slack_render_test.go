@@ -64,3 +64,23 @@ func TestSlackCloseLine(t *testing.T) {
 		}
 	}
 }
+
+// A grant whose scope is approved on the dashboard (DECISIONS I-1876):
+// every channel shows Deny and a button to the dashboard's row.
+func TestGrantConfirmButtonInEveryChannel(t *testing.T) {
+	q := fixtures()["agent_question"]
+	url := "https://repose.run/questions#q-" + q.Question.ID.String()
+	q.Question = &notify.QuestionLinks{ID: q.Question.ID, Options: []string{"Deny"}, Replies: []string{"https://api.repose.run/v1/questions/reply?token=x"},
+		Expires: q.Question.Expires, ConfirmURL: url}
+	slack, _ := json.Marshal(notify.RenderSlack(q))
+	gchat, _ := json.Marshal(notify.RenderGChat(q))
+	email, err := notify.Render(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, s := range map[string]string{"slack": string(slack), "gchat": string(gchat), "email": email.HTML} {
+		if !strings.Contains(s, url) || !strings.Contains(s, notify.ConfirmLabel) {
+			t.Errorf("%s has no dashboard button: %s", name, s)
+		}
+	}
+}

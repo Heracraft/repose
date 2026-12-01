@@ -27,7 +27,8 @@ func init() {
 		},
 		Scopes: []Scope{
 			{Name: "viewer", Description: "What the viewer identity's roles allow"},
-			{Name: "editor", Description: "What the editor identity's roles allow"},
+			// Typically Contributor on a subscription: creates, deletes and spends.
+			{Name: "editor", Description: "What the editor identity's roles allow", Confirm: true},
 		},
 		Env: []EnvVar{
 			{Name: "AZURE_CLIENT_ID", Value: "{scope_id}"},

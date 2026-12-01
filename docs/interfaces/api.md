@@ -932,12 +932,15 @@ exactly as `PUT /projects/:id/secrets/:name` stores it. Such a question
 is answered with `state: answered`, `answer: null`, never with the value.
 Since I-1852 a question can ask for a connector grant (`repose-ask
 --grant`): `grant: {connector_id, connector, kind, scope,
-scope_description?, duration_s, repeat, recent_grants}` is then set. Its
-answer is `Grant` or `Deny`. A repeat (this project had a grant of the
-connector at that scope or wider) has `options: ["Grant", "Deny"]`, so a
-notification's one-tap links answer it; a first or wider grant has no
-options and is granted only from a login with `via: dashboard` (`403
-forbidden` otherwise). **No API token answers a grant question**, either
+scope_description?, duration_s, confirm, repeat, recent_grants}` is then
+set. Its answer is `Grant` or `Deny`. Since I-1876 every grant question has
+`options: ["Grant", "Deny"]`, so a notification's one-tap links answer it,
+except a scope its connector marks confirm (AWS, Azure and Google Cloud
+`editor`): `confirm: true`, `options: ["Deny"]`, and Grant only from a
+login with `via: dashboard` (`403 forbidden` otherwise, its message naming
+the dashboard's row `/questions#q-ID`). `repeat` is `!confirm`, kept one
+release. Every channel's notification opens with the facts (connector,
+scope, project, duration) before the agent's text. **No API token answers a grant question**, either
 way (`403 forbidden`, `detail.reason: token_never`): a grant is the owner's
 approval. Grant issues the grant and closes the question `answered` with
 `answer: "granted"`; the close reaches the machine once the push carrying

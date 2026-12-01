@@ -82,6 +82,20 @@ type Input struct {
 type Scope struct {
 	Name        string
 	Description string
+	// Confirm: a grant of this scope is approved only on the dashboard,
+	// never with one tap in a channel (DECISIONS I-1876). Set where the
+	// scope can spend money or delete across a whole cloud account.
+	Confirm bool
+}
+
+// Confirms says whether a grant of scope takes the dashboard's confirm.
+func (d *Definition) Confirms(scope string) bool {
+	for _, s := range d.Scopes {
+		if s.Name == scope {
+			return s.Confirm
+		}
+	}
+	return false
 }
 
 // Inject is how a credential goes on a request: header and format, the

@@ -3,6 +3,8 @@ package api
 import (
 	"strings"
 	"testing"
+
+	cn "github.com/heracraft/repose/internal/connectors"
 )
 
 // The fake refuses what the api refuses, in the api's codes and statuses
@@ -57,29 +59,46 @@ func TestFakeConnectorRefusalsMirrorTheAPI(t *testing.T) {
 	}
 }
 
-func TestFakeFirstGrantOnlyOnTheDashboard(t *testing.T) {
+func TestFakeGrantOneTapUnlessConfirm(t *testing.T) {
 	f := New(Options{})
 	defer f.Close()
 	p, _ := f.CreateProject("cn-q", "large")
 	want(t, call(t, f, "POST", "/v1/me/connectors", tok, map[string]any{"kind": "grafana", "inputs": map[string]string{"url": "https://g.example.com", "viewer_service_account_id": "1"}, "token": "t"}), 201)
+	// As the api (I-1876): a first grant is one tap, Grant and Deny.
 	q, err := f.AddGrantQuestion(p.ID, "claude", "grafana", "", 0, "look at the alert", 0)
-	if err != nil || q.Grant == nil || q.Grant.Repeat || len(q.Options) != 0 {
+	if err != nil || q.Grant == nil || q.Grant.Confirm || len(q.Options) != 2 {
 		t.Fatalf("first: %+v %v", q, err)
 	}
 	f.mu.Lock()
 	e := f.answer(f.questions[len(f.questions)-1], "Grant", "ntfy")
 	f.mu.Unlock()
-	if e == nil || e.Code != "forbidden" {
+	if e != nil {
 		t.Fatalf("a first grant by link: %v", e)
 	}
-	r := call(t, f, "POST", "/v1/projects/"+p.ID+"/questions/"+q.ID+"/answer", tok, map[string]any{"answer": "Grant"})
+	// A scope marked Confirm: Deny alone, Grant only on the dashboard.
+	d := cn.Lookup("grafana")
+	for i := range d.Scopes {
+		d.Scopes[i].Confirm = true
+	}
+	defer func() {
+		for i := range d.Scopes {
+			d.Scopes[i].Confirm = false
+		}
+	}()
+	q2, err := f.AddGrantQuestion(p.ID, "claude", "grafana", "", 0, "again", 0)
+	if err != nil || q2.Grant == nil || !q2.Grant.Confirm || len(q2.Options) != 1 {
+		t.Fatalf("confirm %+v", q2)
+	}
+	f.mu.Lock()
+	e = f.answer(f.questions[len(f.questions)-1], "Grant", "ntfy")
+	f.mu.Unlock()
+	if e == nil || e.Code != "forbidden" {
+		t.Fatalf("a confirm grant by link: %v", e)
+	}
+	r := call(t, f, "POST", "/v1/projects/"+p.ID+"/questions/"+q2.ID+"/answer", tok, map[string]any{"answer": "Grant"})
 	want(t, r, 200)
 	if !strings.Contains(string(r.body), `"answer":"granted"`) {
 		t.Fatalf("%s", r.body)
-	}
-	q2, _ := f.AddGrantQuestion(p.ID, "claude", "grafana", "", 0, "again", 0)
-	if !q2.Grant.Repeat || len(q2.Options) != 2 {
-		t.Fatalf("repeat %+v", q2)
 	}
 }
 

@@ -419,7 +419,7 @@ todo-app  claude-2 asked 12m ago, expires in 18m  (id 7f3a1c2d)
   options: yes|no
 ```
 
-The window is the one `repose attach` takes, or the agent's name where the window has none; the id is the question's last 8 characters. A [connector grant](/docs/connectors) question says what it asks for: `asks for the grafana connector, scope viewer, for 4h; a repeat: reply Grant or Deny`. A first or wider grant is confirmed on the dashboard, at https://repose.run/questions; `repose reply` refuses it. `--json` has the question's `grant`. With no PROJECT it covers every project on your account. Only PROJECT or `--project` narrows that, not the checkout and not `REPOSE_PROJECT`.
+The window is the one `repose attach` takes, or the agent's name where the window has none; the id is the question's last 8 characters. A [connector grant](/docs/connectors) question says what it asks for: `asks for the grafana connector, scope viewer, for 4h; reply Grant or Deny`. AWS, Azure and Google Cloud's `editor` scope is approved on the dashboard, at https://repose.run/questions; `repose reply` refuses Grant for it and takes Deny. `--json` has the question's `grant`. With no PROJECT it covers every project on your account. Only PROJECT or `--project` narrows that, not the checkout and not `REPOSE_PROJECT`.
 
 Agents waiting at a prompt in their own terminal, such as a permission prompt, come after the questions, by window and project. `repose reply` can't answer those; `repose run PROJECT -w WINDOW -p TEXT` types into the window instead.
 

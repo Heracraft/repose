@@ -106,7 +106,8 @@ func TestConnectorRoutesAndGrantQuestions(t *testing.T) {
 		t.Fatalf("after connect: %d pushes, %v", n, set)
 	}
 
-	// A first grant question: no one-tap buttons, one view button.
+	// A first grant question (I-1876): one tap, Grant and Deny, and the
+	// message leads with repose's facts, the agent's sentence after.
 	q1 := uuid.Must(uuid.NewV7())
 	a.h.Fake.Ask(&hostdv1.AgentQuestion{GuestId: guest, QuestionId: q1.String(), Agent: "claude", Text: "deploy the fix", TimeoutS: 600, GrantConnector: "coolify"})
 	a.h.WaitFor("the grant question", func() bool {
@@ -116,17 +117,15 @@ func TestConnectorRoutesAndGrantQuestions(t *testing.T) {
 	})
 	m := a.outboxMessage(t, "ntfy", a.eventOf(t, q1))
 	acts := ntfyActionsOf(t, m)
-	for _, x := range acts {
-		if x["action"] == "http" {
-			t.Fatalf("a first grant has a one-tap button: %v", acts)
-		}
+	if len(acts) != 2 || acts[0]["action"] != "http" || acts[0]["label"] != questions.GrantYes || m.Question.ConfirmURL != "" {
+		t.Fatalf("first grant buttons: %v %q", acts, m.Question.ConfirmURL)
+	}
+	if facts := questions.GrantFacts("coolify", "full", a.p.Slug, cn.DefaultGrantSeconds); !strings.HasPrefix(m.Summary, facts) || !strings.Contains(m.Summary, "deploy the fix") {
+		t.Fatalf("summary %q does not lead with %q", m.Summary, facts)
 	}
 	r = a.do(t, a.tok, "GET", "/projects/"+pid+"/questions", nil)
-	if !strings.Contains(string(r.raw), `"grant":{"connector_id"`) || !strings.Contains(string(r.raw), `"repeat":false`) {
+	if !strings.Contains(string(r.raw), `"grant":{"connector_id"`) || !strings.Contains(string(r.raw), `"confirm":false`) {
 		t.Fatalf("question view: %s", r.raw)
-	}
-	if _, err := a.h.Questions.Answer(a.h.Ctx, nil, q1, "Grant", "email"); err != questions.ErrGrantConfirm {
-		t.Fatalf("a first grant by email: %v", err)
 	}
 	r = a.do(t, a.tok, "POST", "/projects/"+pid+"/questions/"+q1.String()+"/answer", map[string]any{"answer": "Grant"})
 	if r.status != 200 || r.body["answer"] != "granted" {
@@ -183,6 +182,33 @@ func TestConnectorRoutesAndGrantQuestions(t *testing.T) {
 	if g := r.list[0].(map[string]any); g["state"] != "live" || g["granted_via"] != "link" {
 		t.Fatalf("one-tap grant %v", g)
 	}
+
+	// A scope marked Confirm: Deny in the channel, the dashboard's row as
+	// a button, and a Grant from a channel refused with that link.
+	d := cn.Lookup("coolify")
+	d.Scopes[0].Confirm = true
+	t.Cleanup(func() { d.Scopes[0].Confirm = false })
+	q4 := uuid.Must(uuid.NewV7())
+	a.h.Fake.Ask(&hostdv1.AgentQuestion{GuestId: guest, QuestionId: q4.String(), Agent: "claude", Text: "deploy once more", TimeoutS: 600, GrantConnector: "coolify"})
+	a.h.WaitFor("the confirm question", func() bool {
+		var n int
+		_ = a.h.Pool.QueryRow(a.h.Ctx, "select count(*) from questions q join events e on e.id = q.event_id where q.id = $1", q4).Scan(&n)
+		return n == 1
+	})
+	m = a.outboxMessage(t, "ntfy", a.eventOf(t, q4))
+	acts = ntfyActionsOf(t, m)
+	if len(acts) != 2 || acts[0]["label"] != questions.GrantNo || acts[1]["action"] != "view" || !strings.HasSuffix(m.Question.ConfirmURL, "/questions#q-"+q4.String()) {
+		t.Fatalf("confirm buttons: %v %q", acts, m.Question.ConfirmURL)
+	}
+	if _, err := a.h.Questions.Answer(a.h.Ctx, nil, q4, questions.GrantYes, "slack"); err != questions.ErrGrantConfirm {
+		t.Fatalf("a confirm grant from slack: %v", err)
+	}
+	r = a.do(t, a.tok, "POST", "/projects/"+pid+"/questions/"+q4.String()+"/answer", map[string]any{"answer": questions.GrantYes})
+	if r.status != 200 || r.body["answer"] != "granted" {
+		t.Fatalf("dashboard confirm: %d %s", r.status, r.raw)
+	}
+	d.Scopes[0].Confirm = false
+	a.h.WaitIdle(a.p.ID)
 
 	// A connector that does not exist closes no_connector.
 	q3 := uuid.Must(uuid.NewV7())

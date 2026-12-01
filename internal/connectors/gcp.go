@@ -31,7 +31,8 @@ func init() {
 		},
 		Scopes: []Scope{
 			{Name: "viewer", Description: "What the viewer's roles allow"},
-			{Name: "editor", Description: "What the editor's roles allow"},
+			// Typically roles/editor on a project: creates, deletes and spends.
+			{Name: "editor", Description: "What the editor's roles allow", Confirm: true},
 		},
 		Env: []EnvVar{
 			{Name: "GOOGLE_APPLICATION_CREDENTIALS", Value: "{dir}/" + GCPCredentialsFile},

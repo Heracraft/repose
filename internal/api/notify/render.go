@@ -401,6 +401,9 @@ func Render(m Message) (Rendered, error) {
 		for i, o := range q.Options {
 			c.Buttons = append(c.Buttons, link{Label: o, URL: q.Replies[i]})
 		}
+		if q.ConfirmURL != "" {
+			c.Buttons = append(c.Buttons, link{Label: ConfirmLabel, URL: q.ConfirmURL})
+		}
 	}
 	if len(c.Buttons) == 0 {
 		c.ButtonsLabel = ""

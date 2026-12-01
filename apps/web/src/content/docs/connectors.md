@@ -72,7 +72,7 @@ $ repose-ask --grant coolify "deploy the fix for issue 812"
 repose-ask: this machine has the coolify connector until 18:00
 ```
 
-`--scope` picks one of the connector's scopes (the first unless given) and `--for` how long: 4 hours unless given, 24 hours at most. You get the question on your channels. A repeat of a grant you allowed before, at the same scope or a narrower one, has an **Allow** button; a first or wider grant opens the dashboard to confirm. `repose-ask` returns once the machine has the grant, and the connector's tools work from the agent's next call, with no restart. It exits 8 when the project has no connector of that name; its other exit codes are a [question's](/docs/notifications#agents-can-message-you-and-ask-questions).
+`--scope` picks one of the connector's scopes (the first unless given) and `--for` how long: 4 hours unless given, 24 hours at most. You get the question on your channels. It opens with what is asked: the connector, the scope, the project and for how long; the agent's reason follows. **Grant** and **Deny** answer it with one tap. AWS, Azure and Google Cloud's `editor` scopes can spend money and delete across the whole account, so they show **Deny** and **Approve on the dashboard**, which opens that question on the dashboard. `repose-ask` returns once the machine has the grant, and the connector's tools work from the agent's next call, with no restart. It exits 8 when the project has no connector of that name; its other exit codes are a [question's](/docs/notifications#agents-can-message-you-and-ask-questions).
 
 You can grant unasked, on the project's page or from your laptop:
 
