@@ -60,7 +60,7 @@ test('Start with no plan shows the refusal with a Choose a plan link and the but
 	await startBtn.click();
 	const refusal = page.getByTestId('refusal');
 	await expect(refusal).toHaveAttribute('data-reason', 'subscription_required');
-	await expect(refusal).toContainText('Choose a plan before a machine can start.');
+	await expect(refusal).toContainText('Choose a plan first.');
 	await expect(refusal.getByRole('link', { name: 'Choose a plan' })).toHaveAttribute(
 		'href',
 		'/billing'

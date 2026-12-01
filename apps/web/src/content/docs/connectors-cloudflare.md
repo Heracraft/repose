@@ -2,6 +2,7 @@
 title: Cloudflare connector
 description: Let a project's agents use Cloudflare's MCP server and wrangler with a token repose makes for each grant and deletes when the grant ends.
 section: Using repose
+parent: connectors
 order: 14.22
 ---
 

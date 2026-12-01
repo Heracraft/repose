@@ -28,6 +28,11 @@ export interface Doc {
 	description: string;
 	section: string;
 	order: number;
+	/**
+	 * frontmatter `parent: <slug>`: the sidebar lists the page under that
+	 * page, and only on either of them, so the list still fits 1440x900.
+	 */
+	parent?: string;
 	/** frontmatter `status: experimental`: the page says the feature may change or break. */
 	experimental: boolean;
 	body: string;
@@ -287,6 +292,7 @@ export const DOCS: Doc[] = Object.entries(files)
 			description: meta.description ?? '',
 			section: meta.section ?? 'Reference',
 			order: Number(meta.order ?? 99),
+			parent: meta.parent || undefined,
 			experimental: meta.status === 'experimental',
 			body,
 			html,

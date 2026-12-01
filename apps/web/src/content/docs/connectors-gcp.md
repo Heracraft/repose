@@ -2,6 +2,7 @@
 title: Google Cloud connector
 description: Let a project's agents use Google Cloud with roles you grant, through workload identity federation, with no Google key stored anywhere.
 section: Using repose
+parent: connectors
 order: 14.24
 ---
 

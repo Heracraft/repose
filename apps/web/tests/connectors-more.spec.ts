@@ -84,7 +84,7 @@ test('GitHub connects through the App install', async ({ page }) => {
 	await page.goto('/settings/connectors/connect/github?installation_id=4242&code=c2&state=s1&setup_action=install');
 	await expect(page).toHaveURL('/settings/connectors/github');
 	await expect(page.getByRole('heading', { name: 'github', exact: true })).toBeVisible();
-	await expect(page.getByText('acme')).toBeVisible();
+	await expect(page.getByText('acme', { exact: true })).toBeVisible();
 	await expect(page.getByRole('link', { name: 'Change repositories' })).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Change details' })).toHaveCount(0);
 	await shots(page, 'github');
