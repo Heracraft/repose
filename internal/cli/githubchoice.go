@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,28 +13,32 @@ import (
 	"time"
 
 	"golang.org/x/term"
+
+	"github.com/heracraft/repose/internal/connectors"
 )
 
-// The GitHub choice (DECISIONS I-1338). Until now a laptop with a gh
-// login copied it into every machine unless the user found `repose
-// secrets choose` or `repose github setup` (I-422, I-1064), so the
-// broadest credential a developer owns was the default and the narrow one
-// was the thing you had to go looking for. The first `repose run` on a
-// laptop that has a gh login and has chosen nothing asks, once.
+// The GitHub choice (DECISIONS I-1338, I-1872). Until then a laptop with
+// a gh login copied it into every machine unless the user found `repose
+// secrets choose` (I-422), so the broadest credential a developer owns
+// was the default and the narrow one was the thing you had to go looking
+// for. The first `repose run` on a laptop that has a gh login, of an
+// account still in `login` mode, asks, once.
 //
-// The answer lives where I-422 put it: `[logins] skip` in the laptop's
-// config.toml. An explicit list is the record that a choice was made, so
-// "copy it" writes an empty one rather than leaving the table out, and
-// `repose secrets choose --reset` means "ask me again".
+// The laptop's answer lives where I-422 put it: `[logins] skip` in the
+// laptop's config.toml. An explicit list is the record that a choice was
+// made, so "copy it" writes an empty one rather than leaving the table
+// out, and `repose secrets choose --reset` means "ask me again". The
+// account's mode is the api's: `a` sets nothing there, since the mode
+// becomes `app` only when the App is connected on the dashboard.
 
 // githubChoice is what the user pressed.
 type githubChoice byte
 
 const (
-	githubChoiceNone  githubChoice = 0   // Enter, q, Esc, EOF: ask again next time
-	githubChoiceCopy  githubChoice = 'c' // copy the gh login, as before
-	githubChoiceToken githubChoice = 't' // a token for the repositories they pick
-	githubChoiceNo    githubChoice = 'n' // neither
+	githubChoiceNone githubChoice = 0   // Enter, q, Esc, EOF: ask again next time
+	githubChoiceCopy githubChoice = 'c' // copy the gh login, as before
+	githubChoiceApp  githubChoice = 'a' // repose's GitHub App, acting as the user
+	githubChoiceNo   githubChoice = 'n' // neither
 )
 
 // githubChoiceLines is the question and its three answers. It names what
@@ -45,9 +48,9 @@ const (
 const githubChoiceLines = "This laptop has a GitHub CLI login.\n" +
 	"What should your machines use for GitHub?\n" +
 	"  c  copy this laptop's gh login: every repo, kept on disk\n" +
-	"  t  a token for the repos you pick, made on github.com\n" +
+	"  a  repose's GitHub app: acts as you, this repo only\n" +
 	"  n  neither: nothing on the machine can push to GitHub\n" +
-	"Choose c, t or n, or Enter to copy it now and be asked again: "
+	"Choose c, a or n, or Enter to copy it now and be asked again: "
 
 // githubChoiceMenu prints the question on w and reads one key from r,
 // which the caller has put in raw mode. Every line ends CR LF, as the
@@ -64,7 +67,7 @@ func githubChoiceMenu(r io.Reader, w io.Writer) (githubChoice, error) {
 			return githubChoiceNone, nil
 		}
 		switch c {
-		case 'c', 'C', 't', 'T', 'n', 'N':
+		case 'c', 'C', 'a', 'A', 'n', 'N':
 			_, _ = fmt.Fprintf(w, "%c\r\n", c)
 			return githubChoice(c | 0x20), nil
 		case 0x1b:
@@ -105,19 +108,25 @@ var askGithubChoiceTTY = func(w io.Writer) (githubChoice, error) {
 // replace it.
 var canAskGithubChoice = func() bool { return canPrompt(os.Stdin) && isatty(os.Stderr) }
 
+// githubConnectURL is the dashboard's page that connects repose's GitHub
+// App; the account's mode becomes `app` when the connect finishes there
+// (I-1872). The CLI never connects it: only GitHub's install shows the
+// installation is the user's.
+const githubConnectURL = connectors.SettingsURL + "/connect/github"
+
 // askGithubChoice is the first-run question (I-1338), asked before any
 // login is copied and only when there is something to ask about: a
-// laptop with a gh login, an account that has not turned the copy off,
-// no choice in config.toml, and a terminal. It never fails a run: a
-// question that cannot be asked or answered leaves everything as it was.
+// laptop with a gh login, an account in `login` mode, no choice in
+// config.toml, and a terminal. It never fails a run: a question that
+// cannot be asked or answered leaves everything as it was.
 func (e *Env) askGithubChoice(ctx context.Context) error {
 	if e.JSON || !e.ghChoiceWanted() || !canAskGithubChoice() {
 		return nil
 	}
-	// An account that has turned the copy off has answered for every
-	// laptop (I-1340): offering `c` here would print "copied" for a login
-	// that is not, which is the wrong line for a credential.
-	if !e.accountGhLoginCopy(ctx) {
+	// An account in `app` or `none` mode has answered for every laptop
+	// (I-1340, I-1872): offering `c` here would print "copied" for a
+	// login that is not, which is the wrong line for a credential.
+	if e.accountGithubMode(ctx) != githubModeLogin {
 		return nil
 	}
 	ch, err := askGithubChoiceTTY(e.ErrOut)
@@ -135,19 +144,18 @@ func (e *Env) askGithubChoice(ctx context.Context) error {
 		}
 	case githubChoiceNo:
 		err = e.saveLoginSkip(loginsScope{}, []string{"gh"})
-	case githubChoiceToken:
-		// setup stores the token and turns the gh row off itself, for
-		// the account and never for one project: the choice is the
-		// laptop's, and $REPOSE_PROJECT must not narrow it.
-		if err = GithubSetupCmd(ctx, e, githubSetupOpts{Global: true}); err != nil {
-			// A paste nobody made, or a server that refused it, is not a
-			// reason to end the run: nothing was changed, and the
-			// question comes back next time.
-			if errors.Is(err, errPromptInterrupted) {
-				return err
+	case githubChoiceApp:
+		// The laptop stops copying, for every project, as `n` does; the
+		// account's mode is left to the connect, which sets it (I-1872),
+		// so an answer here that is never followed through leaves the
+		// account as it was. saveLoginSkip's next line is about the
+		// login it turned off, and this answer has its own.
+		if err = writeLoginsTable(e.Dir, loginsScope{}, []string{"gh"}, false); err == nil {
+			_, _ = fmt.Fprintln(e.Out, "Saved: gh stays on your laptop, for every project.")
+			_, _ = fmt.Fprintf(e.Out, "Your machines use the app once it is connected at\n%s\n", githubConnectURL)
+			if laptopOpensURLs() {
+				_ = openBrowser(githubConnectURL)
 			}
-			e.warn("%s", oneLine(err.Error()))
-			return nil
 		}
 	default:
 		return nil
@@ -220,9 +228,24 @@ type accountCache struct {
 	// GhLoginCopy is the account's switch (I-1340); a cache that has
 	// never been written says nothing, and nothing means yes.
 	GhLoginCopy *bool `json:"gh_login_copy,omitempty"`
+	// GhMode is the account's mode (I-1872). A cache written before it
+	// has none, and GhLoginCopy then stands for `login` or `none`.
+	GhMode string `json:"gh_mode,omitempty"`
 	// GhTokenExpiresAt is what GitHub said about the account's GH_TOKEN.
 	GhTokenExpiresAt *time.Time `json:"gh_token_expires_at,omitempty"`
 	ReadAt           time.Time  `json:"read_at"`
+}
+
+// mode is the cached mode: GhMode, else what GhLoginCopy said, else
+// `login`, the answer when nothing is known.
+func (a accountCache) mode() string {
+	if m := githubModeOf(a.GhMode); m != "" {
+		return m
+	}
+	if a.GhLoginCopy != nil && !*a.GhLoginCopy {
+		return githubModeNone
+	}
+	return githubModeLogin
 }
 
 // fresh reports whether the cache is this server's and young enough to
@@ -262,6 +285,7 @@ func (e *Env) rememberAccount(me *Me) {
 	}
 	copyOK := me.ghLoginCopy()
 	a.GhLoginCopy = &copyOK
+	a.GhMode = me.githubMode()
 	if me.GitHub != nil {
 		a.GhTokenExpiresAt = me.GitHub.TokenExpiresAt
 	}
@@ -271,27 +295,33 @@ func (e *Env) rememberAccount(me *Me) {
 }
 
 // accountGhLoginCopy is whether the account lets this laptop copy its gh
-// login, read from the cache and refreshed when the cache is older than
-// accountTTL. Every failure answers yes: the switch subtracts from what
-// the laptop would do, and a laptop that cannot reach the api must not
-// start behaving differently because of it.
+// login: only in `login` mode (I-1340, I-1872).
 func (e *Env) accountGhLoginCopy(ctx context.Context) bool {
+	return e.accountGithubMode(ctx) == githubModeLogin
+}
+
+// accountGithubMode is the account's GitHub mode (I-1872), read from the
+// cache and refreshed when the cache is older than accountTTL. Every
+// failure answers `login`: the mode subtracts from what the laptop would
+// do, and a laptop that cannot reach the api must not start behaving
+// differently because of it.
+func (e *Env) accountGithubMode(ctx context.Context) string {
 	a := loadAccountCache(e.Dir)
 	if a.fresh(e.Cfg.APIURL, time.Now()) {
-		return *a.GhLoginCopy
+		return a.mode()
 	}
 	if e.Client == nil {
-		return true // no account to ask: copy, as before
+		return githubModeLogin // no account to ask: copy, as before
 	}
 	me, err := e.Client.GetMe(ctx)
 	if err != nil {
 		if a.GhLoginCopy != nil && a.API == e.Cfg.APIURL {
-			return *a.GhLoginCopy // the last answer, however old
+			return a.mode() // the last answer, however old
 		}
-		return true
+		return githubModeLogin
 	}
 	e.rememberAccount(me)
-	return me.ghLoginCopy()
+	return me.githubMode()
 }
 
 // forgetAccount removes the cached answer, which `login` and `logout`

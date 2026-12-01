@@ -57,8 +57,9 @@ type Me struct {
 		// machine (I-1282); 0 is off.
 		HoldSeconds int `json:"hold_seconds"`
 	} `json:"notify"`
-	// GitHub is what the account says about GitHub (I-1340, I-1342):
-	// whether a laptop may copy its GitHub CLI login, and what GitHub
+	// GitHub is what the account says about GitHub (I-1340, I-1342,
+	// I-1872): its mode, whether a laptop may copy its GitHub CLI
+	// login, and what GitHub
 	// said about the GH_TOKEN it holds. A pointer because a server from
 	// before I-1340 sends no `github` at all, which must read as "copy
 	// as before" and not as the zero value's refusal.
@@ -67,15 +68,53 @@ type Me struct {
 
 // GitHubState is GET /me's github.
 type GitHubState struct {
+	// Mode is what the account's machines use for GitHub (I-1872): one
+	// of the githubMode values. An api from before I-1872 sends none.
+	Mode           string     `json:"mode,omitempty"`
 	LoginCopy      bool       `json:"login_copy"`
 	TokenExpiresAt *time.Time `json:"token_expires_at"`
 }
 
+// The account's GitHub modes (DECISIONS I-1872), as the api spells them:
+// the laptop's copied gh login, repose's GitHub App acting as the user,
+// or neither. One per account, never two.
+const (
+	githubModeLogin = "login"
+	githubModeApp   = "app"
+	githubModeNone  = "none"
+)
+
+// githubModeOf reads a mode the api sent, "" for anything else.
+func githubModeOf(s string) string {
+	switch s {
+	case githubModeLogin, githubModeApp, githubModeNone:
+		return s
+	}
+	return ""
+}
+
+// githubMode is the account's GitHub mode. An api from before I-1872
+// sends only login_copy, which is `login` when true and `none` when
+// false; an account the CLI has not read, and a server that sends no
+// `github`, are `login`: copy as before, since the mode can only ever
+// subtract from what the laptop would do.
+func (m *Me) githubMode() string {
+	if m == nil || m.GitHub == nil {
+		return githubModeLogin
+	}
+	if mode := githubModeOf(m.GitHub.Mode); mode != "" {
+		return mode
+	}
+	if m.GitHub.LoginCopy {
+		return githubModeLogin
+	}
+	return githubModeNone
+}
+
 // ghLoginCopy is whether the account lets a laptop copy its GitHub CLI
-// login (I-1340). An account the CLI has not read, and a server that
-// does not answer, both mean yes: this field can only ever subtract.
+// login (I-1340): only in `login` mode (I-1872).
 func (m *Me) ghLoginCopy() bool {
-	return m == nil || m.GitHub == nil || m.GitHub.LoginCopy
+	return m.githubMode() == githubModeLogin
 }
 
 type Project struct {

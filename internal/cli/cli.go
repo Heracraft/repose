@@ -2145,16 +2145,16 @@ func newSayCmd(envJSON func(*cobra.Command) (*Env, error), env func() (*Env, err
 func newGithubCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "github",
-		Short: "Give the machines a GitHub token for only some repositories",
-		Long: "Give the machines a GitHub token of your own, for the repositories you pick,\n" +
-			"in place of the gh login repose copies, which reaches every repository you\n" +
-			"can.",
-		Example: "  repose github status\n  repose github setup\n  repose github setup --owner acme",
+		Short: "Show what your machines reach GitHub with",
 	}
 	var owner string
+	// Hidden since I-1872: the GitHub App replaces the token, and setup
+	// is kept working for one release so a token someone stored can be
+	// renewed. It is not offered anywhere.
 	setup := &cobra.Command{
-		Use:   "setup",
-		Short: "Store a GitHub token for the machines, and stop copying your gh login",
+		Use:    "setup",
+		Hidden: true,
+		Short:  "Store a GitHub token for the machines, and stop copying your gh login",
 		Long: "Open GitHub's fine-grained token form, prefilled with everything but the\n" +
 			"repository list, and store what you paste as the GH_TOKEN secret of your\n" +
 			"account, or with --project of one project. git and gh on the machine then\n" +
@@ -2183,10 +2183,10 @@ func newGithubCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	status := &cobra.Command{
 		Use:   "status",
 		Short: "Show what your machines reach GitHub with",
-		Long: "Show what the machines use for GitHub: the GH_TOKEN secret, the gh login this\n" +
-			"laptop copies, or nothing. One row for your account and one for each project\n" +
-			"whose answer differs, with the token's expiry when GitHub gave one, and a\n" +
-			"warning in the week before it.",
+		Long: "Show your account's GitHub mode (login, app or none) and what the machines\n" +
+			"use for GitHub: the gh login this laptop copies, repose's GitHub app, or\n" +
+			"nothing. One row for your account and one for each project whose answer\n" +
+			"differs.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := env()

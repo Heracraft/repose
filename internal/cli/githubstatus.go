@@ -11,11 +11,11 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// `repose github status` (DECISIONS I-1344), which secrets.md deferred:
-// what the machines actually reach GitHub with. Three answers, and the
-// user has until now had to read two places to work out which they had —
-// `repose secrets choose` for the login and `repose secrets list` for the
-// token, in each scope.
+// `repose github status` (DECISIONS I-1344, I-1872), which secrets.md
+// deferred: the account's GitHub mode, and what the machines actually
+// reach GitHub with, which the user would otherwise read in three places:
+// `repose secrets choose` for the login, `repose secrets list` for a
+// token, and the dashboard for the App.
 
 // githubReach is what one scope's machines use for GitHub.
 type githubReach int
@@ -26,10 +26,13 @@ const (
 	githubNothing githubReach = iota
 	githubLogin               // this laptop's gh login, copied at each run
 	githubToken               // the GH_TOKEN secret
+	githubApp                 // repose's GitHub App, acting as the user (I-1872)
 )
 
 func (r githubReach) String() string {
 	switch r {
+	case githubApp:
+		return "repose's GitHub app"
 	case githubToken:
 		return "GH_TOKEN"
 	case githubLogin:
@@ -41,6 +44,9 @@ func (r githubReach) String() string {
 // githubRow is one line of the table: the account's default, or a project
 // whose answer differs from it.
 type githubRow struct {
+	// Mode is the account's GitHub mode (I-1872), on the account's row
+	// only: it is one answer for every project.
+	Mode  string      `json:"mode,omitempty"`
 	Scope string      `json:"project"`
 	Reach githubReach `json:"-"`
 	What  string      `json:"reaches_github_with"`
@@ -59,12 +65,28 @@ func GithubStatusCmd(ctx context.Context, e *Env) error {
 	if e.JSON {
 		return writeJSONOut(e.Out, rows)
 	}
+	_, _ = fmt.Fprintf(e.Out, "Mode: %s\n", rows[0].Mode)
+	// EXPIRES is a token's, so it is a column only while a row reaches
+	// GitHub with one: the gh login and the App have nothing in it a
+	// user can act on.
+	tokens := false
+	for _, r := range rows {
+		tokens = tokens || r.Reach == githubToken
+	}
 	tw := tabwriter.NewWriter(e.Out, 0, 0, 2, ' ', 0)
 	// PROJECT, not SCOPE: on anything GitHub, "scope" is `repo` and
 	// `read:org`, and these rows are projects (council, 2026-11-18).
-	_, _ = fmt.Fprintln(tw, "PROJECT\tREACHES GITHUB WITH\tEXPIRES")
+	if tokens {
+		_, _ = fmt.Fprintln(tw, "PROJECT\tREACHES GITHUB WITH\tEXPIRES")
+	} else {
+		_, _ = fmt.Fprintln(tw, "PROJECT\tREACHES GITHUB WITH")
+	}
 	for _, r := range rows {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", r.Scope, r.What, githubExpiresCell(r.Expires, time.Now()))
+		if tokens {
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\n", r.Scope, r.What, githubExpiresCell(r.Expires, time.Now()))
+		} else {
+			_, _ = fmt.Fprintf(tw, "%s\t%s\n", r.Scope, r.What)
+		}
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -110,7 +132,7 @@ func (e *Env) githubRows(ctx context.Context) ([]githubRow, error) {
 		expires = me.GitHub.TokenExpiresAt
 	}
 	accountToken := hasSecretNamed(account, githubTokenSecret)
-	base := githubRow{Scope: "every project", Reach: e.reachFor("", accountToken, me)}
+	base := githubRow{Mode: me.githubMode(), Scope: "every project", Reach: e.reachFor("", accountToken, me)}
 	if base.Reach == githubToken {
 		base.Expires = expires
 	}
@@ -163,15 +185,22 @@ func (e *Env) githubRows(ctx context.Context) ([]githubRow, error) {
 	return rows, nil
 }
 
-// reachFor is what one scope's machines use: the token when one reaches
-// them, else the copied login when this laptop has one and nothing turns
-// the copy off, else nothing.
+// reachFor is what one scope's machines use: a token when one reaches
+// them, since gh and git's helper read GH_TOKEN before anything else;
+// else the App in `app` mode; else, in `login` mode, the copied login
+// when this laptop has one and its list does not leave it; else nothing.
 func (e *Env) reachFor(slug string, token bool, me *Me) githubReach {
 	if token {
 		return githubToken
 	}
+	switch me.githubMode() {
+	case githubModeApp:
+		return githubApp
+	case githubModeNone:
+		return githubNothing
+	}
 	skip, _, _ := e.Cfg.loginSkip(slug)
-	if skip["gh"] || !e.hasGhLogin() || !me.ghLoginCopy() {
+	if skip["gh"] || !e.hasGhLogin() {
 		return githubNothing
 	}
 	return githubLogin
