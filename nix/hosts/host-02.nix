@@ -33,4 +33,10 @@
   # is shared by the guests' class weights (I-1798). Placement, seats and
   # weights still count the base, so this sells nothing new.
   repose.host.burst.enable = true;
+
+  # The connector forward ON (DECISIONS I-1844, connectors proposal §17
+  # item 5): hostd forwards each guest's relayed connector requests
+  # (Coolify, Grafana) to the connector proxy on the control VM's VNet
+  # address, whose certificate names it.
+  repose.host.connectorProxy = "10.200.3.4:8446";
 }
