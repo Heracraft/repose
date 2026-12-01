@@ -22,10 +22,20 @@ import (
 // The fake local server: this test binary, run with REPOSE_FAKE_MCP=1,
 // speaks MCP on stdio with one tool, "search". A call with
 // {"fail": true} answers botocore's credential error as an isError.
+// With REPOSE_FAKE_STS naming a file that says "denied", it acts as
+// mcp-proxy-for-aws 1.8.0 when STS refuses the role (ENG-334): at start
+// it logs the refusal and answers initialize with a bare error; at a call
+// it logs it and answers nothing again.
 func init() {
 	if os.Getenv("REPOSE_FAKE_MCP") != "1" {
 		return
 	}
+	denied := func() bool {
+		b, _ := os.ReadFile(os.Getenv("REPOSE_FAKE_STS"))
+		return strings.TrimSpace(string(b)) == "denied"
+	}
+	const stsLog = "botocore.exceptions.ClientError: An error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: Not authorized to perform sts:AssumeRoleWithWebIdentity"
+	wedged := false
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
 		var m struct {
@@ -36,6 +46,20 @@ func init() {
 			} `json:"params"`
 		}
 		if json.Unmarshal(in.Bytes(), &m) != nil || len(m.ID) == 0 {
+			continue
+		}
+		if wedged {
+			continue
+		}
+		if denied() && (m.Method == "initialize" || m.Method == "tools/call") {
+			fmt.Fprintln(os.Stderr, "WARNING | botocore.credentials | Refreshing temporary credentials failed during mandatory refresh period.")
+			fmt.Fprintln(os.Stderr, stsLog)
+			if m.Method == "tools/call" {
+				wedged = true
+				continue
+			}
+			b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32602, "message": "Invalid request parameters", "data": ""}})
+			fmt.Println(string(b))
 			continue
 		}
 		var res any
@@ -476,7 +500,7 @@ func TestConnectorShimLocalFailuresReadPlainly(t *testing.T) {
 		{"Tool call 'aws___list_regions' failed: Error calling tool 'aws___list_regions': Server error '500 Internal Server Error' for url 'https://aws-mcp.us-east-1.api.aws/mcp'", "", "AWS answered with an error"},
 		{"Tool call 'aws___list_regions' failed due to expired or invalid AWS credentials. Please refresh your credentials and retry.", "", "AWS refused this request"},
 		{"Tool call 'aws___list_regions' failed: An error occurred (ExpiredTokenException) when calling the AssumeRoleWithWebIdentity operation: Token is expired. Please retry.", "", "being set up"},
-		{"Tool call 'aws___list_regions' failed: An error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: Not authorized to perform sts:AssumeRoleWithWebIdentity. Please retry.", "", "token stopped working"},
+		{"Tool call 'aws___list_regions' failed: An error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: Not authorized to perform sts:AssumeRoleWithWebIdentity. Please retry.", "", (&cshim{name: "aws"}).text(errAWSTrust)},
 		{"Tool call 'aws___list_regions' failed: Error calling tool 'aws___list_regions': Server disconnected without sending a response.. Please retry.", "", "did not answer"},
 		{"The region mars-1 does not exist.", "", "The region mars-1 does not exist."},
 	})
@@ -552,5 +576,74 @@ func TestConnectorShimEntryArrivesLater(t *testing.T) {
 	a.send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"deploy","arguments":{}}}`)
 	if l := a.next(); !strings.Contains(l, `"done"`) {
 		t.Fatalf("a call right after the grant: %s", l)
+	}
+}
+
+// TestConnectorShimAWSRoleRefused (ENG-334): STS refusing the grant's
+// role, at a credential refresh or at start, answers the trust policy's
+// text at once instead of hanging; the call after the trust is fixed
+// works, with no restart of the agent.
+func TestConnectorShimAWSRoleRefused(t *testing.T) {
+	fastConn(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sts := filepath.Join(dir, "sts")
+	setSTS := func(v string) {
+		if err := os.WriteFile(sts, []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setSTS("ok")
+	t.Setenv("REPOSE_FAKE_MCP", "1")
+	t.Setenv("REPOSE_FAKE_STS", sts)
+	old := localFor
+	localFor = func(k connectors.Kind) *connectors.Local {
+		return &connectors.Local{Command: exe, Args: []string{"-test.run=^$"}}
+	}
+	t.Cleanup(func() { localFor = old })
+	p := testPaths(t)
+	_ = os.MkdirAll(filepath.Join(dir, "aws"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "aws", "token"), []byte("jwt"), 0o400)
+	connFile(t, dir, map[string]connectors.GuestEntry{"aws": {ID: "x", Kind: "aws", Transport: "local", Grant: "live", Scope: "viewer",
+		GrantExpires: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), State: "ok"}})
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), "http://127.0.0.1:1", "aws")
+	a.send(initLine)
+	a.next()
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	viewer := &cshim{name: "aws"}
+	viewer.scope.Store("viewer")
+	want := viewer.text(errAWSTrust)
+	call := func(id int) (string, time.Duration) {
+		t0 := time.Now()
+		a.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"search","arguments":{}}}`, id))
+		for {
+			l := a.next()
+			if strings.Contains(l, fmt.Sprintf(`"id":%d`, id)) {
+				return l, time.Since(t0)
+			}
+		}
+	}
+	if l, _ := call(10); !strings.Contains(l, "found Fleet") {
+		t.Fatalf("first call: %s", l)
+	}
+	// The role's trust is broken: the server's refresh is refused.
+	setSTS("denied")
+	l, took := call(11)
+	if !strings.Contains(l, `"isError":true`) || !strings.Contains(l, want) || took > 3*time.Second {
+		t.Fatalf("refused refresh, after %s: %s", took, l)
+	}
+	// Still broken: the next call starts the server again and reads the
+	// same text, not "did not answer".
+	l, took = call(12)
+	if !strings.Contains(l, want) || took > 3*time.Second {
+		t.Fatalf("refused start, after %s: %s", took, l)
+	}
+	// The owner fixes the trust policy: the next call works.
+	setSTS("ok")
+	if l, _ := call(13); !strings.Contains(l, "found Fleet") {
+		t.Fatalf("after the trust was fixed: %s", l)
 	}
 }

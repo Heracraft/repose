@@ -55,6 +55,9 @@
 	let narrow = $state(false);
 	let chosen = $state<string[]>([]);
 	let projectsError = $state<string | undefined>(undefined);
+	/** The project list shows only while it is being changed. */
+	let changingProjects = $state(false);
+	let projectFilter = $state('');
 	let standingProject = $state('');
 	let standingScope = $state('');
 	let standingHours = $state(8);
@@ -74,6 +77,11 @@
 			kind = (await listConnectorKinds()).kinds.find((k) => k.kind === c?.kind);
 			grants = await listConnectorGrants(name);
 			if (c.method === 'federate') setup = await getConnectorSetup(name);
+			arns = Object.fromEntries(
+				(kind?.inputs ?? [])
+					.filter((i) => i.kind === 'arn')
+					.map((i) => [i.name, c?.inputs[i.name] ?? ''])
+			);
 			narrow = c.projects.length > 0;
 			chosen = [...c.projects];
 			standingScope = c.scopes.find((s) => s.ready)?.name ?? '';
@@ -107,6 +115,7 @@
 		checkNote = undefined;
 		try {
 			c = await checkConnector(c.name);
+			editError = undefined;
 			toast.success(`${c.name} works.`);
 		} catch (err) {
 			checkNote = errorText(err, 'The check failed.');
@@ -145,6 +154,32 @@
 		}
 	}
 
+	/** AWS's role ARNs, pasted in step 4 of the setup. */
+	let arns = $state<Record<string, string>>({});
+	let arnsError = $state<string | undefined>(undefined);
+	let arnsSaved = $state(false);
+	let savingArns = $state(false);
+	const arnInputs = $derived(kind?.inputs.filter((i) => i.kind === 'arn') ?? []);
+
+	async function saveArns(e: SubmitEvent) {
+		e.preventDefault();
+		if (!c || savingArns) return;
+		savingArns = true;
+		arnsError = undefined;
+		arnsSaved = false;
+		try {
+			c = await patchConnector(c.name, { inputs: { ...c.inputs, ...arns } });
+			checkNote = undefined;
+			editError = undefined;
+			arnsSaved = true;
+		} catch (err) {
+			arnsError = errorText(err, 'Could not save the roles.');
+			c = await getConnector(name).catch(() => c);
+		} finally {
+			savingArns = false;
+		}
+	}
+
 	async function saveDetails(e: SubmitEvent) {
 		e.preventDefault();
 		if (!c) return;
@@ -152,6 +187,7 @@
 		try {
 			c = await patchConnector(c.name, { inputs: draft });
 			editing = false;
+			checkNote = undefined;
 			if (c.method === 'federate') setup = await getConnectorSetup(c.name);
 			toast.success('Saved and checked.');
 		} catch (err) {
@@ -197,6 +233,7 @@
 		try {
 			c = await putConnectorProjects(c.name, narrow ? chosen : []);
 			grants = await listConnectorGrants(c.name);
+			changingProjects = false;
 			toast.success('Saved.');
 		} catch (err) {
 			projectsError = errorText(err, 'Could not save the list.');
@@ -335,8 +372,7 @@
 						{:else if c.status_reason === 'setup' && c.kind === 'gcp'}
 							Not set up yet. Run the commands below, then check again.
 						{:else if c.status_reason === 'setup'}
-							Not set up yet. Create the roles with the template below, then paste their ARNs under
-							Change details.
+							Not set up yet. Follow the steps below.
 						{:else if c.status_reason === 'signin_needed'}
 							GitHub needs you to sign in again.
 							<a href={resolve('/settings/connectors/connect/github')} data-testid="github-signin"
@@ -488,30 +524,79 @@
 					{/each}
 				</dl>
 				{#if setup.template}
-					<h3 class="hk-h4 tpl-h">CloudFormation template</h3>
-					<p class="lede">
-						Create a stack from it in the
-						<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- an AWS console URL -->
-						<a class="hk-link" href={setup.console_url} target="_blank" rel="noopener noreferrer"
-							>CloudFormation console</a
-						>, then paste the role ARNs under Change details.
-					</p>
-					<p class="dl">
-						<a
-							class="hk-btn-secondary hk-btn-sm"
-							data-testid="template-download"
-							download={`repose-${c.name}.yaml`}
-							href={`data:application/x-yaml;charset=utf-8,${encodeURIComponent(setup.template)}`}
-							>Download the template</a
-						>
-					</p>
-					<CodeBlock
-						code={setup.template}
-						lang="text"
-						title="repose-connector.yaml"
-						copyLabel="Copy the template"
-						maxHeight="24rem"
-					/>
+					<ol class="steps" data-testid="aws-steps">
+						<li>
+							<span>
+								<a
+									class="hk-btn-secondary hk-btn-sm"
+									data-testid="template-download"
+									download={`repose-${c.name}.yaml`}
+									href={`data:application/x-yaml;charset=utf-8,${encodeURIComponent(setup.template)}`}
+									>Download the template</a
+								>
+							</span>
+						</li>
+						<li>
+							<span>
+								Open the
+								<!-- eslint-disable svelte/no-navigation-without-resolve -- an AWS console URL -->
+								<a
+									class="hk-link"
+									href={setup.console_url}
+									target="_blank"
+									rel="noopener noreferrer">CloudFormation console</a
+								>, choose <b>Upload a template file</b>, pick the file, and create the stack.
+								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							</span>
+						</li>
+						<li>
+							<span
+								>When the stack is complete, open its <b>Outputs</b> tab and copy the two role ARNs.</span
+							>
+						</li>
+						<li>
+							<form class="arns" onsubmit={saveArns} data-testid="arns-form">
+								<span>Paste them here.</span>
+								{#each arnInputs as i (i.name)}
+									<label class="hk-field-label" for={`arn-${i.name}`}>{i.label}</label>
+									<input
+										id={`arn-${i.name}`}
+										class="hk-input mono"
+										bind:value={arns[i.name]}
+										placeholder="arn:aws:iam::123456789012:role/…"
+										autocomplete="off"
+										spellcheck="false"
+									/>
+								{/each}
+								<div>
+									<button
+										type="submit"
+										class="hk-btn hk-btn-sm"
+										aria-disabled={savingArns ? 'true' : undefined}
+										>{savingArns ? 'Checking…' : 'Save and check'}</button
+									>
+								</div>
+								{#if arnsError}<p class="hk-field-error" role="alert">{arnsError}</p>{/if}
+								{#if arnsSaved && c.status !== 'broken'}<p
+										class="ok"
+										role="status"
+										data-testid="arns-ok"
+									>
+										AWS accepted the roles. Machines can use this connector now.
+									</p>{/if}
+							</form>
+						</li>
+					</ol>
+					<details class="tpl">
+						<summary>Show the template</summary>
+						<CodeBlock
+							code={setup.template}
+							lang="text"
+							title="repose-connector.yaml"
+							copyLabel="Copy the template"
+							maxHeight="24rem"
+						/>
+					</details>
 				{/if}
 				{#if setup.commands}
 					<h3 class="hk-h4 tpl-h">{setup.commands_title}</h3>
@@ -591,57 +676,97 @@
 			<div class="hk-section-head">
 				<h2 id="projects-h" class="hk-h2-app">Projects</h2>
 			</div>
-			<label class="hk-check">
-				<input type="checkbox" bind:checked={narrow} />
-				<span>Only some projects may use it</span>
-			</label>
-			{#if narrow}
-				<ul class="pick" data-testid="project-list">
-					{#each projectsStore.list ?? [] as p (p.id)}
-						<li>
-							<label class="hk-check">
-								<input
-									type="checkbox"
-									checked={chosen.includes(p.id)}
-									onchange={(e) =>
-										(chosen = e.currentTarget.checked
-											? [...chosen, p.id]
-											: chosen.filter((x) => x !== p.id))}
-								/>
-								<span>{p.name}</span>
-							</label>
-						</li>
-					{/each}
-				</ul>
-			{/if}
-			{#if projectsError}<p class="hk-field-error" role="alert">{projectsError}</p>{/if}
-			{#if narrowing}
-				<div class="hk-confirm" data-testid="confirm-narrow">
-					<p>
-						{#if narrowing.grants.length > 0}Live grants end now on {narrowing.grants.join(
-								', '
-							)}.{/if}
-						{#if narrowing.standing.length > 0}Standing grants pause for {narrowing.standing.join(
-								', '
-							)} until you tick the project back.{/if}
-					</p>
-					<div class="hk-confirm-actions">
-						<button type="button" class="hk-btn-danger hk-btn-sm" onclick={() => commitProjects()}
+			{#if !changingProjects}
+				<div class="row-actions" data-testid="projects-summary">
+					<span>
+						{c.projects.length === 0 ? 'All projects' : c.projects.map(projectName).join(', ')}
+					</span>
+					<button
+						type="button"
+						class="hk-btn-secondary hk-btn-sm"
+						onclick={() => {
+							narrow = c?.projects.length !== 0;
+							chosen = [...(c?.projects ?? [])];
+							projectFilter = '';
+							projectsError = undefined;
+							changingProjects = true;
+						}}>Change</button
+					>
+				</div>
+			{:else}
+				<label class="hk-check">
+					<input type="checkbox" bind:checked={narrow} />
+					<span>Only some projects may use it</span>
+				</label>
+				{#if narrow}
+					{#if (projectsStore.list?.length ?? 0) > 8}
+						<label class="hk-sr" for="project-filter">Filter projects</label>
+						<input
+							id="project-filter"
+							class="hk-input filter"
+							placeholder="Filter projects"
+							bind:value={projectFilter}
+							autocomplete="off"
+						/>
+					{/if}
+					<ul class="pick" data-testid="project-list">
+						{#each (projectsStore.list ?? []).filter((p) => p.name
+								.toLowerCase()
+								.includes(projectFilter.trim().toLowerCase())) as p (p.id)}
+							<li>
+								<label class="hk-check">
+									<input
+										type="checkbox"
+										checked={chosen.includes(p.id)}
+										onchange={(e) =>
+											(chosen = e.currentTarget.checked
+												? [...chosen, p.id]
+												: chosen.filter((x) => x !== p.id))}
+									/>
+									<span>{p.name}</span>
+								</label>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+				{#if projectsError}<p class="hk-field-error" role="alert">{projectsError}</p>{/if}
+				{#if narrowing}
+					<div class="hk-confirm" data-testid="confirm-narrow">
+						<p>
+							{#if narrowing.grants.length > 0}Live grants end now on {narrowing.grants.join(
+									', '
+								)}.{/if}
+							{#if narrowing.standing.length > 0}Standing grants pause for {narrowing.standing.join(
+									', '
+								)} until you tick the project back.{/if}
+						</p>
+						<div class="hk-confirm-actions">
+							<button type="button" class="hk-btn-danger hk-btn-sm" onclick={() => commitProjects()}
+								>Save projects</button
+							>
+							<button
+								type="button"
+								class="hk-btn-ghost hk-btn-sm"
+								onclick={() => (narrowing = undefined)}>Keep them</button
+							>
+						</div>
+					</div>
+				{:else}
+					<div class="row-actions">
+						<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={saveProjects}
 							>Save projects</button
 						>
 						<button
 							type="button"
 							class="hk-btn-ghost hk-btn-sm"
-							onclick={() => (narrowing = undefined)}>Keep them</button
+							onclick={() => {
+								changingProjects = false;
+								narrowing = undefined;
+								projectsError = undefined;
+							}}>Cancel</button
 						>
 					</div>
-				</div>
-			{:else}
-				<div class="row-actions">
-					<button type="button" class="hk-btn-secondary hk-btn-sm" onclick={saveProjects}
-						>Save projects</button
-					>
-				</div>
+				{/if}
 			{/if}
 
 			<h3 class="hk-h4 sub-h">Standing grants</h3>
@@ -944,6 +1069,60 @@
 		font-size: 0.8125rem;
 		color: var(--hk-text-3);
 	}
+	.steps {
+		counter-reset: step;
+		display: grid;
+		gap: 0.875rem;
+		margin: 1.5rem 0 1rem;
+		padding: 0;
+		max-width: 40rem;
+		list-style: none;
+		font-size: 0.875rem;
+		line-height: 1.375rem;
+	}
+	.steps li {
+		counter-increment: step;
+		display: grid;
+		grid-template-columns: 1.5rem 1fr;
+		gap: 0.5rem;
+		overflow-wrap: anywhere;
+	}
+	.steps li::before {
+		content: counter(step);
+		display: grid;
+		place-items: center;
+		width: 1.375rem;
+		height: 1.375rem;
+		border: 1px solid var(--hk-hairline);
+		border-radius: var(--hk-radius-xs);
+		font-family: var(--hk-font-mono);
+		font-size: 0.75rem;
+	}
+	.filter {
+		max-width: 20rem;
+		margin: 0.5rem 0;
+	}
+	.arns {
+		display: grid;
+		gap: 0.375rem;
+	}
+	.arns .hk-input {
+		width: 100%;
+	}
+	.ok {
+		margin: 0.25rem 0 0;
+		font-size: 0.8125rem;
+		color: var(--hk-ok, var(--hk-text));
+	}
+	.tpl summary {
+		cursor: pointer;
+		font-size: 0.875rem;
+		color: var(--hk-text-2);
+		margin-bottom: 0.5rem;
+	}
+	[data-testid='check-note'] {
+		margin: 0.75rem 0 0;
+	}
 	.lede {
 		margin: -0.25rem 0 1rem;
 		font-size: 0.875rem;
@@ -1027,9 +1206,6 @@
 		margin: 0.25rem 0 0;
 		font-size: 0.8125rem;
 		color: var(--hk-text-3);
-	}
-	.dl {
-		margin: 0 0 0.75rem;
 	}
 	.danger {
 		color: var(--hk-err, inherit);

@@ -87,8 +87,9 @@ type cshim struct {
 	sentAt      map[string]time.Time // when each pending call left, for the last-failure match
 	lastSig     string               // cacheSig when the cache was last loaded
 	seq         int
-	failText    string       // why the last start failed, for the calls it held
+	failText    string       // why the last start or session failed; "" lets the poll start the server
 	title       atomic.Value // the kind's title, a string
+	scope       atomic.Value // the grant's scope, a string
 	quit        chan struct{}
 	wake        chan struct{}
 }
@@ -196,6 +197,7 @@ func (s *cshim) reload() {
 	}
 	s.mu.Lock()
 	s.entry, s.have = e, ok
+	s.scope.Store(e.Scope)
 	if u, err := url.Parse(e.UpstreamMCP); err == nil && u.Hostname() != "" {
 		s.title.Store(u.Hostname())
 	} else if d := connectors.Lookup(e.Kind); d != nil {
@@ -254,6 +256,17 @@ func (s *cshim) text(code string) string {
 		return s.upstreamHost() + " answered with an error. Try again later."
 	case errUnavailable:
 		return "This project can no longer use the " + s.name + " connector."
+	case errAWSTrust:
+		role := "the grant's role"
+		sc, _ := s.scope.Load().(string)
+		if sc != "" {
+			role = "the " + sc + " role"
+		}
+		what := "this connector's scope"
+		if sc != "" {
+			what = "this connector's " + sc + " scope"
+		}
+		return "AWS refused " + role + ". Check that its trust policy names https://id.repose.run and " + what + "."
 	case errAWSDenied:
 		return "AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed."
 	case connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrConnectorBroken, connectors.ErrGrantEnded,
@@ -274,6 +287,9 @@ const (
 	errUpstreamError = "upstream_error"
 	errUnavailable   = "unavailable"
 	errAWSDenied     = "aws_denied"
+	// errAWSTrust: STS refused AssumeRoleWithWebIdentity, the role's
+	// trust policy does not name this connector's issuer and scope.
+	errAWSTrust = "aws_trust"
 )
 
 // plain is the text an agent reads for guestd's or the proxy's answer:
@@ -489,7 +505,9 @@ func (s *cshim) watch() {
 		}
 		code := s.usableLocked()
 		sess := s.sess
-		startLocal := code == "" && sess == nil && !s.starting && s.initialized && s.local() != nil
+		// After a failed start the next call starts it again, not the
+		// poll: a refused role would otherwise call STS every second.
+		startLocal := code == "" && sess == nil && !s.starting && s.initialized && s.local() != nil && s.failText == ""
 		if startLocal {
 			s.starting = true
 		}
@@ -645,8 +663,8 @@ var credentialSigns = []string{
 // against a fake STS and endpoint (2026-11-30), first match wins.
 var localSigns = []struct{ sign, code string }{
 	{"ExpiredTokenException", connectors.ErrGrantPending},
-	{"AssumeRoleWithWebIdentity operation: Not authorized", connectors.ErrConnectorBroken},
-	{"AccessDenied) when calling the AssumeRoleWithWebIdentity", connectors.ErrConnectorBroken},
+	{"AssumeRoleWithWebIdentity operation: Not authorized", errAWSTrust},
+	{"AccessDenied) when calling the AssumeRoleWithWebIdentity", errAWSTrust},
 	{"InvalidIdentityToken", connectors.ErrConnectorBroken},
 	{"expired or invalid AWS credentials", errAWSDenied},
 	{"Server error '5", errUpstreamError},
@@ -750,6 +768,67 @@ type localSession struct {
 	up     bool
 	upMu   sync.Mutex
 	early  [][]byte
+	// refused is closed when the server's log shows STS refusing the role.
+	refused     chan struct{}
+	refusedOnce sync.Once
+}
+
+// stsSigns are the log lines mcp-proxy-for-aws 1.8.0 writes when STS
+// refuses the grant's role, at start or at a credential refresh. After a
+// refused refresh it answers no call again (measured 2026-12-01 against
+// a fake STS, ENG-334), so the shim ends the server on the line itself.
+var stsSigns = []string{
+	"AccessDenied) when calling the AssumeRoleWithWebIdentity",
+	"AssumeRoleWithWebIdentity operation: Not authorized",
+}
+
+// signWatch reads a local server's stderr for stsSigns and calls found
+// once. It keeps at most one partial line.
+type signWatch struct {
+	mu    sync.Mutex
+	part  []byte
+	done  bool
+	found func()
+}
+
+func (w *signWatch) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	if w.done {
+		w.mu.Unlock()
+		return len(b), nil
+	}
+	w.part = append(w.part, b...)
+	hit := false
+	for {
+		i := bytes.IndexByte(w.part, '\n')
+		if i < 0 {
+			break
+		}
+		hit = hit || hasSign(string(w.part[:i]))
+		w.part = w.part[i+1:]
+	}
+	if len(w.part) > 8192 {
+		hit = hit || hasSign(string(w.part))
+		w.part = w.part[:0]
+	}
+	if hit {
+		w.done = true
+		w.part = nil
+	}
+	w.mu.Unlock()
+	if hit {
+		w.found()
+	}
+	return len(b), nil
+}
+
+func hasSign(line string) bool {
+	for _, sg := range stsSigns {
+		if strings.Contains(line, sg) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *localSession) send(line []byte) error {
@@ -861,7 +940,17 @@ func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
 		envList = append(envList, e.Name+"="+expandLocal(e.Value, s.name, s.dir, env))
 	}
 	cmd.Env = envList
-	cmd.Stderr = io.Discard // a server's log may quote a request
+	// A server's log may quote a request: it is read for stsSigns only,
+	// never kept or written anywhere.
+	l := &localSession{done: make(chan struct{}), waits: map[string]chan msg{}, refused: make(chan struct{})}
+	cmd.Stderr = &signWatch{found: func() {
+		l.refusedOnce.Do(func() { close(l.refused) })
+		text := s.text(errAWSTrust)
+		s.down(l, text)
+		s.mu.Lock()
+		s.failText = text
+		s.mu.Unlock()
+	}}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, errors.New(s.text(connectors.ErrUpstreamUnreachable))
@@ -873,7 +962,7 @@ func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, &guestError{code: connectors.ErrUpstreamUnreachable, text: "The " + s.name + " connector's server (" + spec.Command + ") is not on this machine."}
 	}
-	l := &localSession{cmd: cmd, stdin: stdin, done: make(chan struct{}), waits: map[string]chan msg{}}
+	l.cmd, l.stdin = cmd, stdin
 	go func() {
 		lr := newLineReader(stdout)
 		for {
@@ -910,7 +999,19 @@ func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
 		l.close()
 	}()
 	fail := func() (session, error) {
+		// The server's own answer to a refused role is a bare
+		// initialize error; its log line may land a moment after.
+		select {
+		case <-l.refused:
+		case <-l.done:
+		case <-time.After(time.Second):
+		}
 		l.close()
+		select {
+		case <-l.refused:
+			return nil, errors.New(s.text(errAWSTrust))
+		default:
+		}
 		return nil, errors.New(s.text(connectors.ErrUpstreamUnreachable))
 	}
 	s.mu.Lock()

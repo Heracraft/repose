@@ -47,8 +47,8 @@ The scopes are `viewer` and `editor`.
 ### AWS
 
 1. Connect AWS first, with no roles: the roles trust the connector's id, which it gets now. Until step 3 it shows **Not set up yet**.
-2. On the connector's page, download the CloudFormation template and create a stack from it in your AWS account. The stack makes an identity provider for `https://id.repose.run` and one IAM role per scope, each trusting only its own scope.
-3. Paste the role ARNs the stack prints under **Change details** (or `--input viewer_role_arn=...`). A new role is sometimes refused for a few seconds: the ARNs are kept, and **Check again** tries them.
+2. On the connector's page, download the CloudFormation template and create a stack from it in your AWS account (**Upload a template file**). The stack makes an identity provider for `https://id.repose.run` and one IAM role per scope, each trusting only its own scope.
+3. When the stack is complete, open its **Outputs** tab, copy the two role ARNs, and paste them in step 4 on the connector's page (or `--input viewer_role_arn=...`). A new role is sometimes refused for a few seconds: the ARNs are kept, and **Check again** tries them.
 
 Nothing secret is stored. While a grant lives, the machine gets a token from repose's identity provider every 30 minutes, and AWS exchanges it for the scope's role, whose own maximum session sets how long its credentials last. A `viewer` token can't assume the `editor` role.
 
@@ -129,7 +129,8 @@ An agent reads one of these in place of the provider's own error. On the HTTP pa
 | `forbidden` | The coolify connector refused this request: it is not allowed, or the connector's token was just replaced or removed. |
 | `upstream_error` | dash.example.com answered with an error. Try again later. |
 | (no longer available) | This project can no longer use the coolify connector. |
-| (AWS refused the role) | AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed. |
+| (AWS refused the role's trust) | AWS refused the viewer role. Check that its trust policy names https://id.repose.run and this connector's viewer scope. |
+| (AWS refused the request) | AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed. |
 
 An agent behind Grafana's or AWS's server on the machine reads the same lines in place of the server's own. Any other failure reads `The coolify connector could not do this. Try again in a minute.`
 
