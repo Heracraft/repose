@@ -22,10 +22,18 @@ import (
 const (
 	DefaultMaxConns        = 200
 	DefaultMaxConnsPerUser = 32
-	DefaultMaxPreAuth      = 512
-	DefaultMaxAuthPerIP    = 4
-	DefaultAuthTimeout     = 10 * time.Second
-	DefaultMaxAuthTries    = 3
+	// DefaultMaxChannelsPerUser is the channels one user's connections
+	// relay at once, both ways, across all of them (DECISIONS I-1828).
+	// Each relayed channel can hold two 2 MiB windows on the edge while a
+	// side does not read (x/crypto/ssh's fixed window), so a user can pin
+	// at most 1 GiB of the edge's 8 GiB. A ControlMaster connection
+	// carries shells, git, port forwards, a SOCKS forward's sockets and a
+	// database pool together, which a per-connection cap would break.
+	DefaultMaxChannelsPerUser = 256
+	DefaultMaxPreAuth         = 512
+	DefaultMaxAuthPerIP       = 4
+	DefaultAuthTimeout        = 10 * time.Second
+	DefaultMaxAuthTries       = 3
 	// A source with banFailures failures inside banWindow is refused for
 	// banDuration.
 	banFailures = 20

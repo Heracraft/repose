@@ -131,6 +131,9 @@ type M struct {
 	// AbuseHeldProjects is the projects whose start is refused until an
 	// operator runs `repose-admin abuse clear`.
 	AbuseHeldProjects prometheus.Gauge
+	// AbuseListBadLines is how many ABUSE_LIST lines the api left out at
+	// start (I-1826); AbuseListBadLines alerts on any.
+	AbuseListBadLines prometheus.Gauge
 	// AbuseBusyUnattendedProjects is the BusyUnattended alert's input:
 	// projects at full CPU on every vCPU for six hours with no session, no
 	// tmux client and no agent (I-239), recomputed from meter_samples.
@@ -238,6 +241,7 @@ func New(reg prometheus.Registerer) *M {
 		BillingGapMinutes:            prometheus.NewCounter(prometheus.CounterOpts{Name: "repose_api_billing_gap_minutes_total", Help: "Minutes a running project had no sample."}),
 		KeyVaultErrorsTotal:          prometheus.NewCounter(prometheus.CounterOpts{Name: "repose_api_keyvault_errors_total", Help: "Key Vault failures."}),
 		AbuseStopsTotal:              prometheus.NewCounterVec(prometheus.CounterOpts{Name: "repose_api_abuse_stops_total", Help: "Guests the api stopped for abuse, by kind."}, []string{"kind"}),
+		AbuseListBadLines:            prometheus.NewGauge(prometheus.GaugeOpts{Name: "repose_api_abuse_list_bad_lines", Help: "ABUSE_LIST lines left out at start because they are not an entry."}),
 		AbuseHeldProjects:            prometheus.NewGauge(prometheus.GaugeOpts{Name: "repose_api_abuse_held_projects", Help: "Projects whose start is refused until repose-admin abuse clear."}),
 		AbuseBusyUnattendedProjects:  prometheus.NewGauge(prometheus.GaugeOpts{Name: "repose_api_abuse_busy_unattended_projects", Help: "Projects at full CPU on every vCPU for 6 h with no session, tmux client or agent."}),
 		SeatsTotal:                   prometheus.NewGauge(prometheus.GaugeOpts{Name: "repose_api_seats_total", Help: "Seats on the fleet: per ready host the smaller of its 8 GB memory blocks and what its cores can serve, or SEATS_TOTAL."}),
@@ -268,7 +272,7 @@ func New(reg prometheus.Registerer) *M {
 	for _, o := range BrowserViewOutcomes {
 		m.BrowserViewsTotal.WithLabelValues(o)
 	}
-	reg.MustRegister(m.RequestsTotal, m.RequestDuration, m.Hosts, m.HostState, m.Projects, m.ScheduleTotal, m.CertsIssuedTotal, m.CertsRevokedTotal,
+	reg.MustRegister(m.AbuseListBadLines, m.RequestsTotal, m.RequestDuration, m.Hosts, m.HostState, m.Projects, m.ScheduleTotal, m.CertsIssuedTotal, m.CertsRevokedTotal,
 		m.RollupLagSeconds, m.RollupDuration, m.NotifyTotal, m.NotifyDeliveryLatencySeconds, m.OutboxDepth, m.OutboxLagSeconds, m.TriggerRuns, m.TriggerRunSeconds, m.BillingWebhookTotal, m.BillingOverageChargesTotal, m.BillingGateRefusedTotal, m.BillingSubscriptions, m.Subscriptions, m.MRRCents, m.BillingStopsTotal, m.SnapshotAgeSeconds,
 		m.SnapshotExpiryFailTotal, m.BlobConfigured,
 		m.GRPCStreams, m.OpsTotal, m.OpsOpen, m.BuildDuration, m.SecretsOpsTotal, m.CommandsTotal, m.SamplesTotal, m.EventsTotal,

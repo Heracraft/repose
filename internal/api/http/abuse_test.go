@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	miners "github.com/heracraft/repose/internal/abuse"
 	"github.com/heracraft/repose/internal/admin"
 	"github.com/heracraft/repose/internal/api/abuse"
 	"github.com/heracraft/repose/internal/api/scheduler"
@@ -226,5 +227,42 @@ func TestBusyUnattendedGauge(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(e.h.Metrics.EgressAlertProjects); got != 0 {
 		t.Fatalf("repose_api_egress_alert_projects = %v", got)
+	}
+}
+
+// cr-sec P3-3 (I-1826): a name only the operator's ABUSE_LIST holds stops
+// a guest through the guard, as a shipped name does; a guard on the
+// shipped list alone leaves it running.
+func TestAnOperatorNameStopsAGuest(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.h.Ctx
+	tok := e.signIn(t, "sub-opminer", "opminer")
+	r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "rented", "class": "small"})
+	if r.status/100 != 2 {
+		t.Fatalf("create: %d %s", r.status, r.raw)
+	}
+	pid := uuid.MustParse(r.body["id"].(string))
+	e.h.WaitFor("created", func() bool { return e.h.Project(pid).State == "running" })
+	e.h.WaitIdle(pid)
+	sample := func() *hostdv1.Samples {
+		p := e.h.Project(pid)
+		return &hostdv1.Samples{Ts: time.Now().Unix(), Guests: []*hostdv1.GuestSample{{GuestId: p.GuestID.String(), State: "running", Class: "small",
+			Procs: []*hostdv1.ProcSample{{Comm: "node", CpuNsDelta: 1e9}, {Comm: "kworker/0:9", CpuNsDelta: 59e9}}}}}
+	}
+	g := abuse.New(e.h.Pool, e.h.Engine, e.h.Events, e.h.Metrics, e.h.Log)
+	g.OnSamples(ctx, e.h.HostID, sample())
+	if e.h.Project(pid).State != "running" {
+		t.Fatal("the shipped list alone stopped a guest for an operator's name")
+	}
+	op, bad := miners.Parse("kworker/0:9")
+	if len(bad) != 0 {
+		t.Fatal(bad)
+	}
+	g.List = miners.Default.With(op)
+	g.OnSamples(ctx, e.h.HostID, sample())
+	e.h.WaitFor("stopped by the operator's name", func() bool { return e.h.Project(pid).State == "stopped" })
+	var n int
+	if err := e.h.Pool.QueryRow(ctx, "select count(*) from abuse_events where project_id = $1", pid).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("%d abuse_events rows (%v), want 1", n, err)
 	}
 }

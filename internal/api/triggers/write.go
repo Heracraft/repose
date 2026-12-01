@@ -1000,10 +1000,20 @@ func (s *Store) Apply(ctx context.Context, rep Report) (Run, bool, error) {
 	// the api has is that row's ending; a skip of a run the machine
 	// started itself has no row yet and folds into its hour's.
 	var was string
-	errWas := tx.QueryRow(ctx, `select state from trigger_runs where id = $1 for update`, rep.RunID).Scan(&was)
+	var owner uuid.UUID
+	errWas := tx.QueryRow(ctx, `select state, project_id from trigger_runs where id = $1 for update`, rep.RunID).Scan(&was, &owner)
 	known := errWas == nil
 	if !known && !errors.Is(errWas, pgx.ErrNoRows) {
 		return Run{}, false, errWas
+	}
+	// A run is reported only by its own project's guest (I-1368): any
+	// guest's root can name another project's run id, and would end it,
+	// write its summary and link, and stop its machine (ENG-284).
+	if known && owner != rep.ProjectID {
+		if s.m != nil {
+			s.m.HostReportsRefused.WithLabelValues("foreign_command").Inc()
+		}
+		return Run{}, false, nil
 	}
 
 	// A skip the guest reported for a run it started coalesces exactly
@@ -1071,10 +1081,10 @@ func (s *Store) Apply(ctx context.Context, rep Report) (Run, bool, error) {
 				started_machine = started_machine or $10,
 				started_at = coalesce(started_at, $11),
 				finished_at = coalesce($12, finished_at)
-			where id = $1`,
+			where id = $1 and project_id = $13`,
 			rep.RunID, rep.State, rep.Reason, rep.Summary, rep.LinkURL, rep.LinkLabel,
 			rep.Window, rep.DedupeKey, rep.PayloadBytes, rep.StartedMachine,
-			rep.StartedAt, rep.FinishedAt); err != nil {
+			rep.StartedAt, rep.FinishedAt, rep.ProjectID); err != nil {
 			return Run{}, false, err
 		}
 	}

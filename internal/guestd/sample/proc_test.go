@@ -127,8 +127,8 @@ func TestProcReaderReportsDeltas(t *testing.T) {
 
 func TestProcReaderKeepsWatchedNamesBelowTheTop(t *testing.T) {
 	procs := []fakeProc{}
-	for i := 0; i < TopProcs+20; i++ {
-		procs = append(procs, fakeProc{pid: 100 + i, ppid: 1, comm: fmt.Sprintf("busy%02d", i), ticks: uint64(1000 - i)})
+	for i := 0; i < SendProcs+20; i++ {
+		procs = append(procs, fakeProc{pid: 100 + i, ppid: 1, comm: fmt.Sprintf("busy%03d", i), ticks: uint64(1000 - i)})
 	}
 	// A miner that throttles itself to the bottom of the list.
 	procs = append(procs, fakeProc{pid: 9999, ppid: 1, comm: "xmrig", ticks: 0})
@@ -143,17 +143,28 @@ func TestProcReaderKeepsWatchedNamesBelowTheTop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
-	found := false
-	for _, s := range out {
-		if s.GetComm() == "xmrig" {
-			found = true
+	if len(out) != SendProcs {
+		t.Fatalf("returned %d samples, want %d (hostd's cap)", len(out), SendProcs)
+	}
+	// The top slice comes first, in CPU order, so the api stores it; the
+	// watched miner follows it, ahead of the fill (DECISIONS I-1826).
+	for i := 0; i < TopProcs; i++ {
+		if want := fmt.Sprintf("busy%03d", i); out[i].GetComm() != want {
+			t.Fatalf("out[%d] = %q, want %q", i, out[i].GetComm(), want)
 		}
 	}
-	if !found {
-		t.Fatalf("a watched name was trimmed away; %d samples returned", len(out))
+	if out[TopProcs].GetComm() != "xmrig" {
+		t.Fatalf("out[%d] = %q, want the watched miner right after the top", TopProcs, out[TopProcs].GetComm())
 	}
-	if len(out) > TopProcs+5 {
-		t.Fatalf("returned %d samples, want about %d", len(out), TopProcs)
+	if got, want := out[SendProcs-1].GetComm(), fmt.Sprintf("busy%03d", SendProcs-2); got != want {
+		t.Fatalf("last = %q, want %q: the fill is by CPU", got, want)
+	}
+}
+
+func TestTrimLeavesASmallListWhole(t *testing.T) {
+	in := []*hostdv1.ProcSample{{Comm: "a"}, {Comm: "b"}}
+	if out := trim(in); len(out) != 2 {
+		t.Fatalf("trim = %d", len(out))
 	}
 }
 
@@ -225,7 +236,9 @@ func TestWatchListIsNotEmpty(t *testing.T) {
 		t.Fatal("Watched does not agree with the list")
 	}
 	// A miner the api stops a guest for is watched in any spelling (I-239).
-	for _, comm := range []string{"lolMiner", "xmrig-notls", "SRBMiner-MULTI", "nanominer"} {
+	// cr-sec P3-2: and the names guestd kept before I-1826, all public
+	// already, still survive the trim.
+	for _, comm := range []string{"lolMiner", "xmrig-notls", "PhoenixMiner", "cpuminer-opt", "kinsing", "kdevtmpfsi", "SRBMiner-MULTI", "masscan", "hashcat", "tsm"} {
 		if !Watched(comm) {
 			t.Errorf("Watched(%q) = false", comm)
 		}

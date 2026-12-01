@@ -37,10 +37,12 @@ type session struct {
 
 	startedAt time.Time
 	relays    sync.WaitGroup
-	guest     ssh.Conn
-	toGuest   atomic.Int64
-	toClient  atomic.Int64
-	log       *slog.Logger
+	// user keys the user's channel budget (Gateway.channels).
+	user     string
+	guest    ssh.Conn
+	toGuest  atomic.Int64
+	toClient atomic.Int64
+	log      *slog.Logger
 
 	// cancel ends the relay; endReason says why, for the close log line.
 	cancel    context.CancelFunc
@@ -424,12 +426,41 @@ func (s *session) reject(nc ssh.NewChannel, reason ssh.RejectionReason, msg stri
 	}
 }
 
+// claim takes one of the user's channel slots, shared by all of the
+// user's connections (DefaultMaxChannelsPerUser); release gives it back.
+func (s *session) claim() bool {
+	if s.gw.channels.acquire(s.user) {
+		return true
+	}
+	s.gw.cfg.Metrics.ChannelsRefusedTotal.Inc()
+	s.log.Warn("channel refused: the user's channel budget is full", "event", "channel_refused", "limit", s.gw.cfg.MaxChannelsPerUser)
+	return false
+}
+
+func (s *session) release() { s.gw.channels.release(s.user) }
+
+// msgChannels is the refusal OpenSSH prints as "open failed: resource
+// shortage: ..." on the client that asked.
+func (s *session) msgChannels() string {
+	return fmt.Sprintf("repose: you have %d channels open across your connections; close some port forwards and try again", s.gw.cfg.MaxChannelsPerUser)
+}
+
 // clientChannel relays a channel the client opened to the guest.
 func (s *session) clientChannel(ctx context.Context, nc ssh.NewChannel) {
 	if !clientChannelTypes[nc.ChannelType()] {
 		s.reject(nc, ssh.UnknownChannelType, "channel type not relayed by the gateway")
 		return
 	}
+	if !s.claim() {
+		s.reject(nc, ssh.ResourceShortage, s.msgChannels())
+		return
+	}
+	relayed := false
+	defer func() {
+		if !relayed {
+			s.release()
+		}
+	}()
 	gch, greqs, err := s.guest.OpenChannel(nc.ChannelType(), nc.ExtraData())
 	if err != nil {
 		var oe *ssh.OpenChannelError
@@ -446,9 +477,11 @@ func (s *session) clientChannel(ctx context.Context, nc ssh.NewChannel) {
 		return
 	}
 	isSession := nc.ChannelType() == "session"
+	relayed = true
 	s.relays.Add(1)
 	go func() {
 		defer s.relays.Done()
+		defer s.release()
 		s.pipe(cch, creqs, gch, greqs, isSession)
 	}()
 }
@@ -460,6 +493,16 @@ func (s *session) guestChannel(ctx context.Context, nc ssh.NewChannel) {
 		s.reject(nc, ssh.Prohibited, "channel type not relayed by the gateway")
 		return
 	}
+	if !s.claim() {
+		s.reject(nc, ssh.ResourceShortage, s.msgChannels())
+		return
+	}
+	relayed := false
+	defer func() {
+		if !relayed {
+			s.release()
+		}
+	}()
 	cch, creqs, err := s.conn.OpenChannel(nc.ChannelType(), nc.ExtraData())
 	if err != nil {
 		var oe *ssh.OpenChannelError
@@ -475,9 +518,11 @@ func (s *session) guestChannel(ctx context.Context, nc ssh.NewChannel) {
 		_ = cch.Close() // the guest withdrew; drop the client half
 		return
 	}
+	relayed = true
 	s.relays.Add(1)
 	go func() {
 		defer s.relays.Done()
+		defer s.release()
 		s.pipe(cch, creqs, gch, greqs, false)
 	}()
 }

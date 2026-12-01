@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -231,15 +232,45 @@ func parsePath(p string) (projectID, name, token, rest string, ok bool) {
 	}
 	if len(parts) == 4 {
 		rest = "/" + parts[3]
+		if !cleanRest(parts[3]) {
+			return "", "", "", "", false
+		}
 	}
 	return parts[0], parts[1], parts[2], rest, true
 }
 
-// hopByHop are the fields RFC 9110 §7.6.1 requires a proxy to drop.
+// cleanRest reports whether the path after the token stays under the
+// route's own path: no segment is "." or "..", plain or percent-encoded,
+// and no encoded slash or backslash hides one. An app server that
+// normalises paths would otherwise serve /api/hook/../../admin as /admin
+// (ENG-284).
+func cleanRest(rest string) bool {
+	low := strings.ToLower(rest)
+	if strings.Contains(low, "%2f") || strings.Contains(low, "%5c") || strings.Contains(rest, "\\") {
+		return false
+	}
+	for _, seg := range strings.Split(rest, "/") {
+		if dec, err := url.PathUnescape(seg); err != nil || dec == "." || dec == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// hopByHop are the fields RFC 9110 §7.6.1 requires a proxy to drop, and
+// Expect: the edge already holds the whole body, and an app that answered
+// 100 Continue had that interim reply read as its answer (ENG-284).
 var hopByHop = map[string]bool{
 	"connection": true, "keep-alive": true, "te": true, "trailer": true,
 	"transfer-encoding": true, "upgrade": true, "proxy-authenticate": true,
-	"proxy-authorization": true, "proxy-connection": true,
+	"proxy-authorization": true, "proxy-connection": true, "expect": true,
+}
+
+// forwarding are the fields that say who the client was; the edge writes
+// its own.
+var forwarding = map[string]bool{
+	"x-forwarded-for": true, "x-forwarded-host": true, "x-forwarded-proto": true,
+	"x-forwarded-port": true, "forwarded": true, "x-real-ip": true,
 }
 
 // replyTypes are the reply bodies the edge passes back: enough for

@@ -139,6 +139,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.refuse(w, d, http.StatusNotFound, "not_found", "repose: no such webhook route", 0)
 		return
 	}
+	// A table past StaleAfter would keep serving routes the user removed
+	// or rotated for as long as the refresh fails (ENG-284).
+	if h.cfg.Table.Stale() {
+		h.refuse(w, d, http.StatusServiceUnavailable, "unavailable", "repose: webhooks are unavailable for a moment; retry", 60)
+		return
+	}
 	route, found := h.cfg.Table.Lookup(HashToken(token))
 	switch {
 	case found == Gone:
@@ -354,7 +360,10 @@ func (h *Handler) requestHead(r *http.Request, route Route, rest string, length 
 	keys := make([]string, 0, len(r.Header))
 	for k := range r.Header {
 		lk := strings.ToLower(k)
-		if hopByHop[lk] || lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "repose-") {
+		// The forwarding fields are the edge's alone: a sender's own
+		// X-Forwarded-For would arrive first and be read as the client's
+		// address by an app's provider allowlist (ENG-284).
+		if hopByHop[lk] || forwarding[lk] || lk == "host" || lk == "content-length" || strings.HasPrefix(lk, "repose-") {
 			continue
 		}
 		keys = append(keys, k)

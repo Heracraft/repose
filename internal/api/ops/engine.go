@@ -1011,6 +1011,37 @@ func (e *Engine) OnHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello
 // open inside, and CI found it. A start passes its own op, because the
 // address it carries is that op's result and the op is still running
 // when the result is applied.
+// guestAddrOnHost reports whether ip is one of the host's guest addresses:
+// inside the range the api gave it, and neither the range's first address
+// nor the host's own (the next). A host reports its guests' addresses, so
+// a hostile owned host could otherwise claim another host's (ENG-284,
+// I-1368): the unique index would then refuse that host's own guest, and
+// hooks from that address would be credited to the wrong project.
+func (e *Engine) guestAddrOnHost(ctx context.Context, hostID *uuid.UUID, ip netip.Addr) bool {
+	if hostID == nil {
+		return false
+	}
+	h, err := store.GetHost(ctx, e.pool, *hostID)
+	if err != nil || h.GuestCIDR == nil {
+		return false
+	}
+	pfx := h.GuestCIDR.Masked()
+	return pfx.Contains(ip) && ip != pfx.Addr() && ip != pfx.Addr().Next()
+}
+
+// refuseGuestAddress counts and logs an address outside the host's range;
+// the address stays out of the line (docs/ops/OBSERVABILITY.md §5).
+func (e *Engine) refuseGuestAddress(p *store.Project, src string) {
+	if e.m != nil {
+		e.m.HostReportsRefused.WithLabelValues("foreign_guest").Inc()
+	}
+	host := ""
+	if p.HostID != nil {
+		host = p.HostID.String()
+	}
+	e.log.Warn("host reports an address outside its guest range", "event", "foreign_guest", "from", src, "host_id", host, "project_id", p.ID.String())
+}
+
 func (e *Engine) recordGuestAddress(ctx context.Context, p *store.Project, ipStr string, cidRaw uint32, src string, exceptOp *uuid.UUID) {
 	if p.GuestID == nil {
 		return
@@ -1022,6 +1053,10 @@ func (e *Engine) recordGuestAddress(ctx context.Context, p *store.Project, ipStr
 	var cid *int32
 	if c := int32(cidRaw); c != 0 {
 		cid = &c
+	}
+	if !e.guestAddrOnHost(ctx, p.HostID, ip) {
+		e.refuseGuestAddress(p, src)
+		return
 	}
 	haveIP := p.GuestIP != nil && *p.GuestIP == ip
 	haveCID := cid == nil || (p.VsockCID != nil && *p.VsockCID == *cid)

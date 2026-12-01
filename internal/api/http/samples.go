@@ -127,7 +127,7 @@ func (s *Server) projectSamples(w http.ResponseWriter, r *http.Request) error {
 	prows, err := s.d.Pool.Query(ctx, `
 		select comm, sum(cpu_ns)::float8 / 1e9, max(rss)
 		from proc_samples
-		where project_id = $1 and ts > $2
+		where project_id = $1 and ts > $2 and not watched
 		group by comm order by 2 desc, comm limit $3`, p.ID, since, sampleProcs)
 	if err != nil {
 		return err

@@ -905,3 +905,26 @@ func TestRelaySwitch(t *testing.T) {
 		t.Fatalf("put: %s", r.body)
 	}
 }
+
+// The fake refuses a bound token's copy restore as the api does
+// (DECISIONS I-1828; cr-sec P3-1: fakes mirror refusals).
+func TestBoundTokenCannotRestoreAsNewProject(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	p := mkProject(t, f, tok, "bound", "")
+	opID(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/snapshots", tok, nil))
+	r := call(t, f, "GET", "/v1/projects/"+p.ID+"/snapshots", tok, nil)
+	var snaps []Snapshot
+	r.json(t, &snaps)
+	r = call(t, f, "POST", "/v1/me/tokens", tok, map[string]any{"name": "one", "scopes": []string{"projects"}, "project_id": p.ID})
+	want(t, r, http.StatusCreated)
+	var minted struct {
+		Token string `json:"token"`
+	}
+	r.json(t, &minted)
+	r = call(t, f, "POST", "/v1/projects/"+p.ID+"/snapshots/"+snaps[0].ID+"/restore", minted.Token, map[string]any{"as_new_project": "copy"})
+	wantErr(t, r, http.StatusForbidden, "forbidden")
+	if !strings.Contains(string(r.body), "token_project") {
+		t.Fatalf("refusal: %s", r.body)
+	}
+}

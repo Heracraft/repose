@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -75,7 +76,12 @@ type Guest struct {
 
 // Options tune the fake.
 type Options struct {
-	HostID         string
+	HostID string
+	// GuestCIDR is the range Register gave this host. Guests get its
+	// third address onwards, as hostd's ipForIndex gives them, and the
+	// api refuses an address outside it (ENG-284). Empty is
+	// 10.64.4.0/22, the range of the second host registered.
+	GuestCIDR      string
 	SampleInterval time.Duration
 	Heartbeat      time.Duration
 	BuildDelay     time.Duration
@@ -239,6 +245,23 @@ func (f *Fake) SetBadClosure(closure, console string) {
 }
 
 // New returns a fake with defaults.
+// guestIP is the address of the guest numbered f.nextIP (from 1): the
+// range's base plus 1 plus it, so the first is the third address.
+func (f *Fake) guestIP() string {
+	cidr := f.opts.GuestCIDR
+	if cidr == "" {
+		cidr = "10.64.4.0/22"
+	}
+	pfx, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return ""
+	}
+	a := pfx.Masked().Addr().As4()
+	n := uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3])
+	n += 1 + uint32(f.nextIP)
+	return netip.AddrFrom4([4]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}).String()
+}
+
 func New(opts Options) *Fake {
 	if opts.HostID == "" {
 		opts.HostID = "fake-host"
@@ -779,7 +802,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 		}
 		f.nextIP++
 		g := &Guest{GuestID: c.CreateGuest.GuestId, ProjectID: c.CreateGuest.ProjectId, Class: c.CreateGuest.Class, State: "creating",
-			IP: fmt.Sprintf("10.64.4.%d", 1+f.nextIP), CID: uint32(1000 + f.nextIP), Closure: c.CreateGuest.SystemClosure, Secrets: map[string][]byte{},
+			IP: f.guestIP(), CID: uint32(1000 + f.nextIP), Closure: c.CreateGuest.SystemClosure, Secrets: map[string][]byte{},
 			ProjectJSON: c.CreateGuest.ProjectJson}
 		var menuErr *hostdv1.Error
 		if bi := c.CreateGuest.GetBaseImage(); bi != nil {
@@ -1062,7 +1085,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 			from = cl.SourceGuestId
 		}
 		f.nextIP++
-		g := &Guest{GuestID: c.Restore.GuestId, ProjectID: c.Restore.ProjectId, Class: c.Restore.Class, State: "restoring", IP: fmt.Sprintf("10.64.4.%d", 1+f.nextIP), CID: uint32(1000 + f.nextIP), Closure: c.Restore.SystemClosure, ProjectJSON: c.Restore.ProjectJson, ClonedFrom: from}
+		g := &Guest{GuestID: c.Restore.GuestId, ProjectID: c.Restore.ProjectId, Class: c.Restore.Class, State: "restoring", IP: f.guestIP(), CID: uint32(1000 + f.nextIP), Closure: c.Restore.SystemClosure, ProjectJSON: c.Restore.ProjectJson, ClonedFrom: from}
 		if bi := c.Restore.GetBaseImage(); bi != nil {
 			g.BaseImage, g.BaseVersion = bi, bi.Version
 		}

@@ -262,7 +262,7 @@ func (h *Harness) StopEngine() {
 
 // register mints a join token for name and registers a fake host with it,
 // returning the new host id and the client certificate it must use.
-func (h *Harness) register(t *testing.T, name string) (uuid.UUID, tls.Certificate) {
+func (h *Harness) register(t *testing.T, name string) (uuid.UUID, tls.Certificate, string) {
 	t.Helper()
 	token, err := hostmgr.MintJoinToken(h.Ctx, h.Pool, name, "fake", "fake", "local", false)
 	if err != nil {
@@ -278,16 +278,19 @@ func (h *Harness) register(t *testing.T, name string) (uuid.UUID, tls.Certificat
 	if err != nil {
 		t.Fatal(err)
 	}
-	return uuid.MustParse(resp.HostId), cert
+	return uuid.MustParse(resp.HostId), cert, resp.GuestCidr
 }
 
 // ConnectHost registers a fake host and connects its stream. It replaces
 // the harness's primary host; for a second host alongside it, use AddHost.
 func (h *Harness) ConnectHost(t *testing.T, name string, fo fakehostd.Options) {
 	t.Helper()
-	id, cert := h.register(t, name)
+	id, cert, cidr := h.register(t, name)
 	h.HostID, h.hostCert = id, cert
 	fo.HostID = id.String()
+	if fo.GuestCIDR == "" {
+		fo.GuestCIDR = cidr
+	}
 	h.Fake = fakehostd.New(fo)
 	h.ReconnectHost(t)
 }
@@ -298,8 +301,11 @@ func (h *Harness) ConnectHost(t *testing.T, name string, fo fakehostd.Options) {
 // guest's current host and leave the move waiting on a dead stream.
 func (h *Harness) AddHost(t *testing.T, name string, fo fakehostd.Options) (uuid.UUID, *fakehostd.Fake) {
 	t.Helper()
-	id, cert := h.register(t, name)
+	id, cert, cidr := h.register(t, name)
 	fo.HostID = id.String()
+	if fo.GuestCIDR == "" {
+		fo.GuestCIDR = cidr
+	}
 	fake := fakehostd.New(fo)
 	fctx, fcancel := context.WithCancel(h.Ctx)
 	t.Cleanup(fcancel)

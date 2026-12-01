@@ -90,6 +90,10 @@ Two CAs, both ed25519, private keys in the api's secret store:
    certificate that signed); without one, each session the client opens
    gets `gateway busy` or `too many open connections for your account;
    close some and try again` on stderr and exit status 255.
+   The user's connections together relay at most 256 channels at once,
+   both ways (I-1828); past that, a channel open is refused
+   `ResourceShortage` with a message that says to close some port
+   forwards, and `repose_gateway_channels_refused_total` counts it.
 4. Terminate the client's SSH session at the gateway, then open a second
    SSH session to `guest_ip:22` over WireGuard and relay channels between
    the two (session, `direct-tcpip` for `-L`, `forwarded-tcpip` for `-R`,

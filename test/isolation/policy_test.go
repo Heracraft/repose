@@ -98,7 +98,7 @@ func TestPolicyTextContainsTheRequiredPassages(t *testing.T) {
 	}
 }
 
-// The abuse watch list in docs/SECURITY.md and internal/guestd/sample/watch.go
+// The abuse watch list in docs/SECURITY.md and the shipped list in internal/abuse
 // are the same set.
 func TestWatchListMatchesSecurityDoc(t *testing.T) {
 	doc := readDoc(t, "docs/SECURITY.md")

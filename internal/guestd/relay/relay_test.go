@@ -279,6 +279,37 @@ func TestATriggerRunReceivesButDoesNotSend(t *testing.T) {
 	}
 }
 
+// lb-sec F3 (ENG-284): a trigger run reads outside text, so a nested
+// agent it starts, or a process it names after a shared daemon, sends as
+// the trigger run and is refused, never as the agent between them or the
+// one window the daemon would name.
+func TestATriggerRunCannotSendThroughAChildAgent(t *testing.T) {
+	r, src, _ := machine(t)
+	src.agents[1].Trigger = true
+	// A nested claude under the trigger window registers windowless.
+	src.agents = append(src.agents, sample.RelayAgent{Proc: pk(112), ID: "a1120000000000001", Agent: "claude", Terminal: "none", Reach: sample.ReachNone})
+	r.cfg.ProcRoot = procTree(t, map[int]proc{
+		50:  {comm: "tmux: server", ppid: 1},
+		100: {comm: "claude", ppid: 50}, 101: {comm: "repose-hook", ppid: 100},
+		110: {comm: "codex", ppid: 50},
+		112: {comm: "claude", ppid: 110}, 113: {comm: "repose-hook", ppid: 112},
+		114: {comm: "codex", ppid: 110, args: []string{"app-server"}}, 116: {comm: "repose-hook", ppid: 114},
+	})
+	for _, pid := range []int{113, 116} {
+		_, err := r.Send(context.Background(), pid, SendRequest{To: "w1", Text: "hi"})
+		if err == nil || AsRefusal(err).Code != CodeTrigger {
+			t.Errorf("from %d under the trigger run: err = %v, want %s", pid, err, CodeTrigger)
+		}
+	}
+	if said := src.saidTo("w1"); len(said) != 0 {
+		t.Fatalf("a trigger run's child reached w1: %+v", said)
+	}
+	// An agent that is no trigger run's still sends.
+	if _, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "hi"}); err != nil {
+		t.Fatalf("w1: %v", err)
+	}
+}
+
 func TestTheTurnEndReportedIsTheOneTheMessageStarted(t *testing.T) {
 	r, _, _ := machine(t)
 	src := r.cfg.Source.(*fakeSource)

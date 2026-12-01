@@ -1191,6 +1191,18 @@ groups:
           description: "`repose-admin abuse list` names the project, owner and process. The third stop in 24 hours holds the project until `repose-admin abuse clear`; suspending the user is `repose-admin users suspend`."
           runbook: "docs/ops/RUNBOOK.md#minerstopped"
 
+      - alert: AbuseListBadLines
+        # ABUSE_LIST has lines the api left out (I-1826): the rest of the
+        # list still holds, so this is a typo to fix, not an outage.
+        expr: max(repose_api_abuse_list_bad_lines) > 0
+        for: 0m
+        labels:
+          severity: warn
+        annotations:
+          summary: "ABUSE_LIST has {{ $value }} lines the api left out"
+          description: "The api-grpc start log line event=abuse_list names the line numbers. Check a value with `api -check-abuse-list` before saving it."
+          runbook: "docs/ops/RUNBOOK.md#abuselistbadlines"
+
       - alert: BusyUnattended
         # Every vCPU at 90 percent or more for six hours, with no SSH
         # session, no tmux client and no agent in any sample (I-239). An

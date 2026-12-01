@@ -326,7 +326,8 @@ func cleanSignals(in *hostdv1.GuestSignals, now time.Time) *hostdv1.GuestSignals
 }
 
 // cleanProcs caps the process list and cleans each name. guestd sends its
-// top 50 by CPU plus the watched names below them.
+// top 50 by CPU, the watched names below them, then the next by CPU up to
+// this cap (DECISIONS I-1826).
 func cleanProcs(in []*hostdv1.ProcSample) []*hostdv1.ProcSample {
 	out := make([]*hostdv1.ProcSample, 0, min(len(in), capProcs))
 	for _, p := range in {

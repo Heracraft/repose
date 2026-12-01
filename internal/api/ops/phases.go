@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -1390,6 +1391,12 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 		c := res.GetCreate()
 		if c == nil {
 			return errors.New("create result without payload")
+		}
+		// The address must be one of the host's (ENG-284): a hostile owned
+		// host's claim on another host's address fails its own op.
+		if ip, err := netip.ParseAddr(c.GuestIp); err != nil || !e.guestAddrOnHost(ctx, p.HostID, ip) {
+			e.refuseGuestAddress(p, phase)
+			return errors.New("the host reported an address outside its guest range")
 		}
 		if _, err := e.pool.Exec(ctx, "update projects set guest_ip = $2, vsock_cid = $3, host_unreachable = false, last_error = null where id = $1", p.ID, c.GuestIp, int32(c.VsockCid)); err != nil {
 			return err

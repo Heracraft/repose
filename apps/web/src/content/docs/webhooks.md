@@ -58,7 +58,7 @@ The method, the query string and the body arrive as the provider sent them, byte
 | `Repose-Delivery` | A new id for this delivery. |
 | `Repose-Webhook-URL` | The full public URL, query included. |
 
-A `Repose-*` header a sender set is replaced.
+A `Repose-*` header a sender set is replaced, and so are `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded` and `X-Real-IP`, so the first value your app reads is repose's. `Expect` is dropped: repose has the whole body before it sends anything.
 
 Twilio signs the full URL rather than the body, and its helpers take that URL as an argument. Use `Repose-Webhook-URL`:
 

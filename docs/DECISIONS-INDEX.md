@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1223 entries.
+1225 entries.
 
 ## Scope
 
@@ -322,7 +322,7 @@ pointer, not a summary.
 - **I-237** The first ssh to a guest that was just started goes out the moment its op finishes, and it is the sync's probe — 2026-09-24; L5648
 - **I-241** Gaps the user docs found, closed in code rather than documented as broken — 2026-09-23; amended by I-475; L5693
 - **I-238** Guests cannot send mail straight to port 25; submission ports stay open, and blocked attempts are counted per guest — 2026-09-24; L5745
-- **I-239** A known cryptocurrency miner stops its guest automatically; three stops in 24 hours hold the project until an operator clears it; the pool ports are blocked; full CPU with nobody there for six hours is an alert — 2026-09-24; L5784
+- **I-239** A known cryptocurrency miner stops its guest automatically; three stops in 24 hours hold the project until an operator clears it; the pool ports are blocked; full CPU with nobody there for six hours is an alert — 2026-09-24; amended by I-1826; L5784
 - **I-240** New outbound flows are rate-limited per guest, far above what development does; flows over the limit are dropped and counted, open ones are never cut — 2026-09-24; L5865
 - **I-242** A feature without user docs is not done, and a test says so — 2026-09-24; L5908
 - **I-243** Every agent in the guest is told what the machine offers, from one source, without a word written into the user's files — 2026-09-24; amended by I-1758; L5946
@@ -956,7 +956,7 @@ pointer, not a summary.
 - **I-1063** Egress is what a guest sends the internet, counted by nft, not by its tap — 2026-11-10; amended by I-1120; L31161
 - **I-1065** A folder that is not a git repository is offered one — 2026-11-10; L31241
 - **I-1067** Each attach is its own tmux session, grouped with the project's — 2026-11-10; amended by I-1794; L31302
-- **I-1110** Webhooks: a project's named routes on one public hostname, routed by path, owned by the api — 2026-11-11; partly amended by I-1260; partly amended by I-1360; L31348
+- **I-1110** Webhooks: a project's named routes on one public hostname, routed by path, owned by the api — 2026-11-11; partly amended by I-1260; partly amended by I-1360; amended by I-1828; L31348
 - **I-1112** The edge's :443 serves the webhook hostname with an autocert certificate from TLS-ALPN-01, beside the preview stub — 2026-11-11; L31434
 - **I-1114** A delivery wakes a frozen machine, gets 503 from a stopped one, and 410 from a URL that is gone — 2026-11-11; L31498
 - **I-1116** A webhook route may answer a provider and may not serve a page, which is why it does not reopen the preview question — 2026-11-11; L31552
@@ -1255,3 +1255,5 @@ pointer, not a summary.
 - **I-1820** The words for a rest are its tier's: `paused` (a lighter look, no frost) and `frozen` (the frost and ice ink), and `Thawing` names the wait for a frozen machine (lb-idle, launch batch, 2026-11-30) — L40353
 - **I-1814** Own hardware is $10 a month for any number of hosts, after a 14-day trial with no card that repose keeps: it starts when a host of an account with no plan has joined, once per account, and for 14 days the account is on Own hardware with up to three hosts; there is no free tier, the hosted plans are unchanged, and running the whole stack yourself stays free and experimental (owner, 2026-11-30; lb-free, ENG-283, launch batch 2026-11-30; critic cr-free) — L40360
 - **I-1816** When the Own hardware trial ends with no plan, or a plan ends, nothing is deleted: running machines are snapshotted and stopped, creates and starts are refused naming $10 a month, and choosing a plan starts them where they were; a lapsed account's host that has not answered for 30 days and holds no machine gives its address back (owner, 2026-11-30; lb-free, ENG-283; critic cr-free) — L40375
+- **I-1826** The source ships only the best-known miners; every other abuse name is the operator's `ABUSE_LIST` on api-grpc, which a bad line never stops and which neither a guest nor a tenant can read (lb-sec, ENG-284, 2026-11-30) — L40383
+- **I-1828** The pre-public adversarial pass: eleven fixes across the gateway, the api's host checks, token scope and the agent relay; govulncheck and CodeQL in CI; the reachable vulnerable modules bumped (lb-sec, ENG-284, 2026-11-30) — L40395

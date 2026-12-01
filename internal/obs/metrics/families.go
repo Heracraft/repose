@@ -40,17 +40,20 @@ var AuthFailReasons = []string{
 
 // GatewayMetrics is the gateway's family.
 type GatewayMetrics struct {
-	Sessions           prometheus.Gauge
-	SessionsTotal      prometheus.Counter
-	AuthFailTotal      *prometheus.CounterVec // reason
-	DialFailTotal      prometheus.Counter
-	RouteDuration      prometheus.Histogram
-	RelayBytesTotal    *prometheus.CounterVec // direction: client_to_guest, guest_to_client
-	SessionSeconds     prometheus.Histogram
-	RevocationCacheAge prometheus.Gauge
-	WGSyncPeers        prometheus.Gauge
-	WGSyncErrorsTotal  prometheus.Counter
-	HookEventsTotal    *prometheus.CounterVec // result: forwarded, rejected, rate_limited, api_error, not_found
+	Sessions      prometheus.Gauge
+	SessionsTotal prometheus.Counter
+	AuthFailTotal *prometheus.CounterVec // reason
+	DialFailTotal prometheus.Counter
+	// ChannelsRefusedTotal counts channels refused because the user's
+	// channel budget was full (DECISIONS I-1828).
+	ChannelsRefusedTotal prometheus.Counter
+	RouteDuration        prometheus.Histogram
+	RelayBytesTotal      *prometheus.CounterVec // direction: client_to_guest, guest_to_client
+	SessionSeconds       prometheus.Histogram
+	RevocationCacheAge   prometheus.Gauge
+	WGSyncPeers          prometheus.Gauge
+	WGSyncErrorsTotal    prometheus.Counter
+	HookEventsTotal      *prometheus.CounterVec // result: forwarded, rejected, rate_limited, api_error, not_found
 	// Webhook deliveries on the public :443 (DECISIONS I-1110).
 	WebhookRequestsTotal *prometheus.CounterVec // result: the delivery's outcome word
 	WebhookWakeSeconds   prometheus.Histogram
@@ -80,17 +83,18 @@ var WebhookOutcomes = []string{"delivered", "woke", "stopped", "started", "start
 func NewGatewayMetrics(m *Metrics) *GatewayMetrics {
 	f := factory{m, "gateway"}
 	g := &GatewayMetrics{
-		Sessions:           f.gauge("sessions", "SSH sessions relayed right now."),
-		SessionsTotal:      f.counter("sessions_total", "SSH sessions relayed."),
-		AuthFailTotal:      f.counterVec("auth_fail_total", "Authentication failures by reason.", "reason"),
-		DialFailTotal:      f.counter("dial_fail_total", "Failures dialling a guest's sshd."),
-		RouteDuration:      f.histogram("route_duration_seconds", "Time to resolve a login name to a guest address.", gatewayRouteBuckets),
-		RelayBytesTotal:    f.counterVec("relay_bytes_total", "Bytes relayed, by direction.", "direction"),
-		SessionSeconds:     f.histogram("session_seconds", "Relay duration from accept to close.", gatewaySessionBuckets),
-		RevocationCacheAge: f.gauge("revocation_cache_age_seconds", "Seconds since the revocation list last refreshed."),
-		WGSyncPeers:        f.gauge("wgsync_peers", "WireGuard peers wgsync last applied."),
-		WGSyncErrorsTotal:  f.counter("wgsync_errors_total", "wgsync cycles that failed."),
-		HookEventsTotal:    f.counterVec("hook_events_total", "Hook events received on the ingest port, by result.", "result"),
+		Sessions:             f.gauge("sessions", "SSH sessions relayed right now."),
+		SessionsTotal:        f.counter("sessions_total", "SSH sessions relayed."),
+		AuthFailTotal:        f.counterVec("auth_fail_total", "Authentication failures by reason.", "reason"),
+		DialFailTotal:        f.counter("dial_fail_total", "Failures dialling a guest's sshd."),
+		ChannelsRefusedTotal: f.counter("channels_refused_total", "SSH channels refused because the user had DefaultMaxChannelsPerUser open."),
+		RouteDuration:        f.histogram("route_duration_seconds", "Time to resolve a login name to a guest address.", gatewayRouteBuckets),
+		RelayBytesTotal:      f.counterVec("relay_bytes_total", "Bytes relayed, by direction.", "direction"),
+		SessionSeconds:       f.histogram("session_seconds", "Relay duration from accept to close.", gatewaySessionBuckets),
+		RevocationCacheAge:   f.gauge("revocation_cache_age_seconds", "Seconds since the revocation list last refreshed."),
+		WGSyncPeers:          f.gauge("wgsync_peers", "WireGuard peers wgsync last applied."),
+		WGSyncErrorsTotal:    f.counter("wgsync_errors_total", "wgsync cycles that failed."),
+		HookEventsTotal:      f.counterVec("hook_events_total", "Hook events received on the ingest port, by result.", "result"),
 
 		WebhookRequestsTotal: f.counterVec("webhook_requests_total", "Webhook deliveries, by outcome.", "result"),
 		WebhookWakeSeconds:   f.histogram("webhook_wake_seconds", "Time to wake a frozen machine for a delivery.", gatewayRouteBuckets),
