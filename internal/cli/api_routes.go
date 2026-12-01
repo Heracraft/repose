@@ -49,6 +49,27 @@ type NotifyPatch struct {
 	GChatURL **string `json:"gchat_url,omitempty"`
 	// HoldSeconds is the presence hold in seconds, 0 off (I-1282).
 	HoldSeconds *int `json:"hold_seconds,omitempty"`
+	// Slack points at nil to remove the Slack app (I-1800); there is no
+	// other value. SlackChannel is a channel's id or name, or "" for a DM.
+	Slack        *SlackRemove `json:"slack,omitempty"`
+	SlackChannel *string      `json:"slack_channel,omitempty"`
+}
+
+// SlackRemove marshals to JSON null: PATCH /me's way to remove Slack.
+type SlackRemove struct{}
+
+// MarshalJSON implements json.Marshaler.
+func (SlackRemove) MarshalJSON() ([]byte, error) { return []byte("null"), nil }
+
+// SlackInstall is POST /me/slack/install: Slack's page that adds the app.
+func (c *Client) SlackInstall(ctx context.Context) (string, error) {
+	var r struct {
+		URL string `json:"url"`
+	}
+	if err := c.post(ctx, "/me/slack/install", nil, &r); err != nil {
+		return "", err
+	}
+	return r.URL, nil
 }
 
 func (c *Client) PatchMe(ctx context.Context, req PatchMeRequest) (*Me, error) {

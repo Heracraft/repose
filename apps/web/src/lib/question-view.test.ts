@@ -44,6 +44,7 @@ describe('closedLine', () => {
 		expect(a('email').text).toBe('Answered yes by email');
 		expect(a('ntfy').text).toBe('Answered yes in ntfy');
 		expect(a('gchat').text).toBe('Answered yes in Google Chat');
+		expect(a('slack').text).toBe('Answered yes in Slack');
 	});
 	it('says answered in the terminal, with no answer to name', () => {
 		expect(closedLine(q({ id: 'a', state: 'answered', answered_via: 'terminal' }))).toEqual({

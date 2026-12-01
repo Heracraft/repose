@@ -23,6 +23,7 @@ import (
 
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/metrics"
+	"github.com/heracraft/repose/internal/api/slack"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/eventverbs"
@@ -43,7 +44,10 @@ type Message struct {
 	Email   string
 	NtfyURL string
 	// GChatURL is the user's Google Chat webhook (I-692), a credential.
-	GChatURL  string
+	GChatURL string
+	// UserID is whose channels these are: Slack's sender finds the
+	// install by it (I-1800).
+	UserID    uuid.UUID
 	Dashboard string
 	// TZ is the user's IANA zone, for times a message states; "" is UTC.
 	TZ string
@@ -73,6 +77,9 @@ type QuestionLinks struct {
 	// question has no reply links: its answer is a value, which only the
 	// dashboard's form and `repose reply` take.
 	Secret string
+	// Text is the question, set only on a question_closed for Slack,
+	// whose update keeps it (I-1800).
+	Text string
 }
 
 // AnswerURL is where the owner answers a question: the dashboard's
@@ -402,11 +409,19 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 		})
 		return
 	}
+	slackOff := false
+	if r.channel == events.ChannelSlack {
+		// Slack stops at an install that is gone or broken (I-1800).
+		if err := o.pool.QueryRow(ctx, "select not exists (select 1 from slack_installs where user_id = $1 and broken_at is null)", r.userID).Scan(&slackOff); err != nil {
+			o.mark(ctx, r, errors.New("user lookup failed"), false)
+			return
+		}
+	}
 	// A channel disabled since the row was queued is dropped. Account
 	// mail is transactional and ignores notify_email (I-269, I-291).
 	if (r.channel == "email" && ((!r.notifyEmail && !transactional(r.kind)) || r.email == nil || *r.email == "")) || (r.channel == "ntfy" && (r.ntfy == nil || *r.ntfy == "")) ||
 		// Google Chat stops at a webhook Google refused (I-692).
-		(r.channel == "gchat" && (r.gchat == nil || *r.gchat == "" || r.gchatBroken != nil)) {
+		(r.channel == "gchat" && (r.gchat == nil || *r.gchat == "" || r.gchatBroken != nil)) || slackOff {
 		_, _ = o.pool.Exec(ctx, "delete from events_outbox where event_id = $1 and channel = $2", r.eventID, r.channel) // best effort; it is re-picked and dropped again otherwise
 		return
 	}
@@ -444,7 +459,7 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 		o.mark(ctx, r, ErrNotConfigured, true)
 		return
 	}
-	m := Message{EventID: r.eventID, Kind: r.kind, Project: r.slug, Summary: r.summary, Dashboard: o.Dashboard, ProjectID: r.projectID, At: r.eventTS}
+	m := Message{EventID: r.eventID, Kind: r.kind, Project: r.slug, Summary: r.summary, Dashboard: o.Dashboard, ProjectID: r.projectID, At: r.eventTS, UserID: r.userID}
 	if r.tz != nil && *r.tz != "" {
 		if l, err := time.LoadLocation(*r.tz); err == nil {
 			m.Loc = l
@@ -501,6 +516,26 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 		}
 		m.Summary = c.Text
 		m.Question = &QuestionLinks{ID: c.QuestionID}
+		if r.channel == events.ChannelSlack {
+			// The Slack message is replaced, so the update says again
+			// who asked what (I-1800).
+			var secret *string
+			var opts int
+			if err := o.pool.QueryRow(ctx, `select p.slug, q.agent, q.text, q.secret_name, coalesce(array_length(q.options, 1), 0) from questions q join projects p on p.id = q.project_id where q.id = $1`, c.QuestionID).
+				Scan(&m.Project, &m.Agent, &m.Question.Text, &secret, &opts); err != nil && !db.IsNoRows(err) {
+				o.mark(ctx, r, errors.New("question lookup failed"), false)
+				return
+			}
+			if secret != nil {
+				m.Question.Secret = *secret
+			}
+			if opts == 0 && secret == nil {
+				// A written answer is never posted where others may read
+				// it (I-1800): the line says where it came from, not what
+				// it was. Chat's thread reply keeps I-692's words.
+				m.Summary = SlackCloseLine(m.Summary)
+			}
+		}
 	}
 	if r.channel == "email" && o.Unsub != nil && !transactional(r.kind) {
 		// The link's expiry runs from the event, not the clock, so a
@@ -521,7 +556,7 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 	}
 	var perm Permanent
 	o.mark(ctx, r, err, errors.As(err, &perm))
-	if err == nil && r.channel == "gchat" && r.questionID != nil && r.kind != events.QuestionClosedKind && o.QuestionCardPosted != nil {
+	if err == nil && (r.channel == "gchat" || r.channel == events.ChannelSlack) && r.questionID != nil && r.kind != events.QuestionClosedKind && o.QuestionCardPosted != nil {
 		o.QuestionCardPosted(ctx, *r.questionID)
 	}
 }
@@ -808,6 +843,9 @@ var platformSubjects = map[string]string{
 // Subject is the email subject line: Title for agent events, the
 // documented wording for platform events.
 func Subject(m Message) string {
+	if m.Kind == events.KindChannelBroken && strings.Contains(m.Summary, `"channel":"slack"`) {
+		return "Slack notifications stopped" // I-1800; the payload names the channel
+	}
 	if s, ok := platformSubjects[m.Kind]; ok {
 		return s
 	}
@@ -1061,6 +1099,18 @@ func (o *Outbox) Test(ctx context.Context, u *store.User) map[string]string {
 			o.markBroken(ctx, u.ID, m.GChatURL)
 		}
 	}
+	// Slack is tried when the app is installed, broken or not: a test
+	// that gets through clears the mark (I-1800).
+	if sl, ok := o.senders[events.ChannelSlack].(*Slack); ok && sl.Svc.Enabled() {
+		if _, err := sl.Svc.Get(ctx, u.ID); err == nil {
+			sm := m
+			sm.UserID = u.ID
+			var why string
+			if out["slack"], why = o.try(ctx, events.ChannelSlack, sm); why != "" {
+				out["slack_error"] = why
+			}
+		}
+	}
 	return out
 }
 
@@ -1102,6 +1152,7 @@ func sendFailure(err error) string {
 	var status *statusError
 	var dns *net.DNSError
 	var broken *ErrChannelBroken
+	var slackErr *slack.APIError
 	switch {
 	case errors.Is(err, ErrNotConfigured):
 		return "not configured on this server"
@@ -1109,6 +1160,10 @@ func sendFailure(err error) string {
 		return "the message did not render"
 	case errors.As(err, &broken):
 		return fmt.Sprintf("the server answered %d: the webhook was deleted, or its space removed it", broken.Code)
+	case errors.As(err, &slackErr):
+		return "Slack answered " + slackErr.Code
+	case errors.Is(err, slack.ErrNotConnected):
+		return "Slack is not connected"
 	case errors.As(err, &status):
 		return fmt.Sprintf("the server answered %d", status.code)
 	case errors.Is(err, ErrNonPublicAddress):

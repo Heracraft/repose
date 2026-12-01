@@ -14,8 +14,10 @@ func SetHerdrMinBase(v string) (restore func()) {
 // tokenRouteScope nor tokenNever names (DECISIONS I-1316).
 func (s *Server) TokenPolicyGaps() []string {
 	// Registered without authed: a signed link, a cookie ticket, the
-	// public count, Polar's webhook, and the internal mTLS routes.
+	// public count, Polar's webhook, Slack's signed calls (I-1800), and
+	// the internal mTLS routes.
 	open := map[string]bool{"GET /v1/browser/stream": true, "GET /v1/public/seats": true, "POST /v1/billing/webhook": true,
+		"GET /v1/slack/oauth": true, "POST /v1/slack/interactivity": true, "POST /v1/slack/events": true,
 		"GET /v1/notify/unsubscribe": true, "POST /v1/notify/unsubscribe": true, "GET /v1/questions/reply": true, "POST /v1/questions/reply": true}
 	var gaps []string
 	for _, p := range s.routes {

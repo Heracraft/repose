@@ -114,6 +114,7 @@ type notifyView struct {
 	Email   bool       `json:"email"`
 	NtfyURL *string    `json:"ntfy_url"`
 	GChat   *gchatView `json:"gchat"`
+	Slack   *slackView `json:"slack"`
 	// HoldSeconds is the presence hold, 0 off (I-1282).
 	HoldSeconds int `json:"hold_seconds"`
 }
@@ -149,6 +150,16 @@ func (f *Fake) meOf(u *userRec) meView {
 	if _, space, err := notify.CanonicalGChatURL(u.GChatURL); err == nil {
 		v.Notify.GChat = &gchatView{Space: space, BrokenAt: u.GChatBrokenAt}
 	}
+	if u.SlackPending {
+		u.Slack, u.SlackPending = &fakeSlack{Workspace: "Repose", TeamID: "T0FAKE"}, false
+	}
+	if s := u.Slack; s != nil {
+		v.Notify.Slack = &slackView{Workspace: s.Workspace, TeamID: s.TeamID, BrokenAt: s.BrokenAt}
+		if s.Channel != nil {
+			c := *s.Channel
+			v.Notify.Slack.Channel = &c
+		}
+	}
 	return v
 }
 
@@ -170,10 +181,12 @@ func (f *Fake) patchMe(w http.ResponseWriter, r *http.Request) *apiError {
 	var body struct {
 		TZ     *string `json:"tz"`
 		Notify *struct {
-			Email       *bool           `json:"email"`
-			NtfyURL     json.RawMessage `json:"ntfy_url"`
-			GChatURL    json.RawMessage `json:"gchat_url"`
-			HoldSeconds *int            `json:"hold_seconds"`
+			Email        *bool           `json:"email"`
+			NtfyURL      json.RawMessage `json:"ntfy_url"`
+			GChatURL     json.RawMessage `json:"gchat_url"`
+			HoldSeconds  *int            `json:"hold_seconds"`
+			Slack        json.RawMessage `json:"slack"`
+			SlackChannel json.RawMessage `json:"slack_channel"`
 		} `json:"notify"`
 		GitHub *struct {
 			LoginCopy      *bool           `json:"login_copy"`
@@ -212,6 +225,9 @@ func (f *Fake) patchMe(w http.ResponseWriter, r *http.Request) *apiError {
 			} else {
 				u.NtfyURL = *url
 			}
+		}
+		if e := f.setSlack(u, body.Notify.Slack, body.Notify.SlackChannel); e != nil {
+			return e
 		}
 		if len(body.Notify.GChatURL) > 0 {
 			var url *string
@@ -309,6 +325,13 @@ func (f *Fake) notifyTest(w http.ResponseWriter, r *http.Request) *apiError {
 			}
 		} else {
 			u.GChatBrokenAt = nil
+		}
+	}
+	// Slack's test goes through unless the install is broken (I-1800).
+	if s := u.Slack; s != nil {
+		res["slack"] = "ok"
+		if s.BrokenAt != nil {
+			res["slack"], res["slack_error"] = "error", "Slack answered token_revoked"
 		}
 	}
 	writeJSON(w, http.StatusOK, res)

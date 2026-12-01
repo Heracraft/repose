@@ -51,6 +51,8 @@ type Me struct {
 		NtfyURL *string `json:"ntfy_url"`
 		// GChat is the Google Chat channel, never its URL (I-692).
 		GChat *GChatChannel `json:"gchat"`
+		// Slack is the Slack app, never its token (I-1800).
+		Slack *SlackChannel `json:"slack"`
 		// HoldSeconds is how long a report waits while you are at the
 		// machine (I-1282); 0 is off.
 		HoldSeconds int `json:"hold_seconds"`
@@ -441,6 +443,20 @@ type NotifyTestResult struct {
 	NtfyError  string `json:"ntfy_error"`
 	GChat      string `json:"gchat"`
 	GChatError string `json:"gchat_error"`
+	Slack      string `json:"slack"`
+	SlackError string `json:"slack_error"`
+}
+
+// SlackChannel is GET /me's notify.slack: the workspace, the channel (nil
+// for a DM to whoever added the app), and when Slack refused it (I-1800).
+type SlackChannel struct {
+	Workspace string `json:"workspace"`
+	TeamID    string `json:"team_id"`
+	Channel   *struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"channel"`
+	BrokenAt *time.Time `json:"broken_at"`
 }
 
 // GChatChannel is GET /me's notify.gchat: the webhook's space, and when

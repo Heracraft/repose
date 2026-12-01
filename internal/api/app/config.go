@@ -9,6 +9,7 @@ import (
 	"fmt"
 	miners "github.com/heracraft/repose/internal/abuse"
 	"github.com/heracraft/repose/internal/api/secrets"
+	"github.com/heracraft/repose/internal/api/slack"
 	"github.com/heracraft/repose/internal/api/webhooks"
 	"github.com/heracraft/repose/internal/billing"
 	"os"
@@ -85,6 +86,10 @@ type Config struct {
 	WebhookHost  string
 	GatewayPort  int
 	ResendAPIKey string
+	// Slack is the Slack app's credentials (DECISIONS I-1800):
+	// SLACK_CLIENT_ID, SLACK_CLIENT_SECRET and SLACK_SIGNING_SECRET. With
+	// any of them unset the Slack channel is off.
+	Slack        slack.Config
 	NotifyFrom   string
 	DashboardURL string
 	BaseRef      string
@@ -159,12 +164,16 @@ func FromEnv() (Config, error) {
 		ViewRelayAddr:   os.Getenv("VIEW_RELAY_ADDR"),
 		WebhookHost:     env("WEBHOOK_HOST", webhooks.DefaultHostname),
 		ResendAPIKey:    os.Getenv("RESEND_API_KEY"),
-		NotifyFrom:      env("NOTIFY_FROM", "repose <notify@mailing.repose.run>"),
-		DashboardURL:    env("DASHBOARD_URL", billing.DefaultDashboardURL),
-		BaseRef:         os.Getenv("BASE_REF"),
-		CLIReleasesURL:  os.Getenv("CLI_RELEASES_URL"),
-		ReplicaID:       env("REPLICA_ID", ""),
-		Dev:             os.Getenv("REPOSE_DEV") == "1",
+		Slack: slack.Config{ClientID: os.Getenv("SLACK_CLIENT_ID"), ClientSecret: os.Getenv("SLACK_CLIENT_SECRET"), SigningSecret: os.Getenv("SLACK_SIGNING_SECRET"),
+			// The api's public origin, which Slack's OAuth redirect must
+			// name exactly as the app's manifest does (ops/slack).
+			APIBase: env("API_PUBLIC_URL", "https://api.repose.run")},
+		NotifyFrom:     env("NOTIFY_FROM", "repose <notify@mailing.repose.run>"),
+		DashboardURL:   env("DASHBOARD_URL", billing.DefaultDashboardURL),
+		BaseRef:        os.Getenv("BASE_REF"),
+		CLIReleasesURL: os.Getenv("CLI_RELEASES_URL"),
+		ReplicaID:      env("REPLICA_ID", ""),
+		Dev:            os.Getenv("REPOSE_DEV") == "1",
 		// On by default: a Coolify pre-deployment command runs in the
 		// previous container and is skipped when there is none, so the
 		// process that serves the new schema is the one that has to apply

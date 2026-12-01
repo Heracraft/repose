@@ -10,6 +10,9 @@ describe('testReport', () => {
 		expect(testReport({ email: 'ok', ntfy: 'ok', gchat: 'ok' }).text).toBe(
 			'Test notification sent by email, ntfy and Google Chat.'
 		);
+		expect(testReport({ email: 'ok', slack: 'ok' }).text).toBe(
+			'Test notification sent by email and Slack.'
+		);
 	});
 	it('says which channel refused it and why, once', () => {
 		expect(testReport({ email: 'ok', ntfy: 'error', ntfy_error: '404 Not Found.' })).toEqual({
@@ -21,6 +24,10 @@ describe('testReport', () => {
 		expect(testReport({ email: 'error', gchat: 'error', gchat_error: 'webhook deleted' })).toEqual({
 			tone: 'failed',
 			text: 'Test notification not sent by email or Google Chat (webhook deleted).'
+		});
+		expect(testReport({ slack: 'error', slack_error: 'channel_not_found.' })).toEqual({
+			tone: 'failed',
+			text: 'Test notification not sent by Slack (channel_not_found).'
 		});
 		expect(testReport({}).text).toBe('No channel is on.');
 	});

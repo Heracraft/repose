@@ -1,6 +1,6 @@
 ---
 title: Notifications
-description: Get told by email, on your phone or in Google Chat when an agent is done or asks you something, and answer from there.
+description: Get told by email, on your phone, in Google Chat or in Slack when an agent is done or asks you something, and answer from there.
 section: Using repose
 order: 16
 ---
@@ -27,6 +27,7 @@ repose notify test
 email: sent
 ntfy: sent
 gchat: off
+slack: off
 ```
 
 A self-hosted ntfy works the same, as long as it answers on the public internet. repose refuses a URL on `localhost` or a private address when you save it, never sends to a name that resolves to one, and follows no redirect. For a server behind a login, put the login in the URL (`https://user:password@ntfy.example.com/topic`). `repose notify set --ntfy off` stops it.
@@ -49,6 +50,33 @@ The URL lets anyone who has it post to the space, so repose treats it like a pas
 Each notification starts its own thread, so it alerts like a new message. When a question closes, a reply in its thread says how, such as `Answered yes from the dashboard`.
 
 Google refuses a webhook that was deleted, or whose space removed it. repose then stops sending and emails you once; nothing goes to Chat until you save a new URL or a test gets through. `repose notify set --gchat off` stops it.
+
+## Slack
+
+Slack gets each notification as a direct message from the Repose app, or in a channel you choose, and you answer questions there.
+
+```
+repose notify set --slack on
+```
+
+Slack opens in your browser to add the app to a workspace; the CLI prints the link too and waits until you've added it. In the dashboard, **Settings** → **Notifications** → **Add to Slack** does the same.
+
+Messages go to you as a direct message. To use a channel instead:
+
+```
+repose notify set --slack '#agents'
+repose notify set --slack dm
+```
+
+A public channel works as it is. For a private one, invite the app first: `/invite @Repose` in that channel. `repose notify` shows where messages go: `slack: on, workspace Acme, #agents`.
+
+A question's options are buttons, and pressing one answers it. A question without options has an **Answer** button that opens a box for your answer, which isn't posted in the channel. When a question closes, wherever it was answered, its message changes to say how, such as `Answered yes from the dashboard`, and its buttons go. A written answer's text isn't repeated there. Only you can answer: anyone else in the channel who presses a button is told so, and nothing is answered.
+
+A question for a secret has one button, **Enter NAME**, which opens the dashboard. A secret's value never goes through Slack.
+
+Slack stops accepting messages when someone removes the app from the workspace, revokes its access or deletes its channel. repose then stops sending and emails you once; add it again with `repose notify set --slack on`, or choose another channel. `repose notify set --slack off` removes the app from the workspace.
+
+repose keeps the app's token encrypted, and never shows it.
 
 ## What you'll get
 
@@ -93,7 +121,7 @@ On ntfy, questions come at urgent priority, done reports, failures and server re
 
 Every email comes as HTML with a plain-text version. There are no images and no tracking in any of them. Times in emails, and in the paused notice, are in the timezone on the **Settings** page, or UTC when none is set.
 
-The body is what the agent said at that moment, never your prompt and never your terminal. It does pass through ntfy.sh, Google or your email provider, so run your own ntfy server if that matters.
+The body is what the agent said at that moment, never your prompt and never your terminal. It does pass through ntfy.sh, Google, Slack or your email provider, so run your own ntfy server if that matters.
 
 An agent finishing its turn sends you nothing. The turn lands in `repose events` as `finished`. An agent waiting at a permission prompt sends you nothing; it shows as `needs input` in `repose ls`, `repose questions` and the project's **Messages**, and on the dashboard it is listed under **Waiting on you** on the **Questions** page, with a link to answer it in **Messages** where a message can reach it, and counted with the questions beside **Questions** and in the tab's title. A [platform update](/docs/config#revisions-and-base-updates) that reached the machine sends you nothing either; it lands there as `base updated`, and says whether it's running or waits for a stop and start, which a kernel change needs. A machine that has [not answered](/docs/troubleshooting#machine-state) for about three minutes sends you nothing; it lands there as `not answering`, and `repose ls` and the dashboard say so.
 
@@ -121,6 +149,7 @@ Account emails are email only, they're sent even with notification emails off, a
 | `Your machines were stopped: egress limit`      | The month's egress passed four times the plan's allowance ([Egress](/docs/limits#egress)).                      |
 | `Your projects hold more than your plan's disk` | Once a month while your projects hold more than the plan's disk ([Projects](/docs/limits#projects)).            |
 | `Google Chat notifications stopped`             | Google refused your Chat webhook.                                                                               |
+| `Slack notifications stopped`                   | Slack stopped accepting messages from repose.                                                                   |
 
 ## Agents can message you and ask questions
 
@@ -137,19 +166,20 @@ repose-ask --secret STRIPE_KEY "Stripe, Developers > API keys"
 
 `repose-notify` sends the message and returns at once; with `--done` it says the work you asked for is finished. `repose-ask` sends the question and waits for your answer, then prints it. Run them yourself too, for example at the end of a long script.
 
-`--link URL` gives a message or a question a button that opens URL, an `http` or `https` address. `--label TEXT` names it, up to 40 characters, and the button always names the address's host as well: **PR 12 · github.com**, **Compare resumes · localhost:8742**. A message without `--link` has no link button, even with an address in its text. Google Chat and email show the button, ntfy shows it as an action (not on a question with three options, which fill ntfy's three), and the dashboard shows the link under the message or the question. An international host name shows in its ASCII form, such as `xn--bcher-kva.example`, so a name that only looks like another one doesn't hide. A `localhost` address opens on your laptop while you're attached, or after [`repose open PORT`](/docs/machine#ports). An address with a user name or password in it is refused.
+`--link URL` gives a message or a question a button that opens URL, an `http` or `https` address. `--label TEXT` names it, up to 40 characters, and the button always names the address's host as well: **PR 12 · github.com**, **Compare resumes · localhost:8742**. A message without `--link` has no link button, even with an address in its text. Google Chat, Slack and email show the button, ntfy shows it as an action (not on a question with three options, which fill ntfy's three), and the dashboard shows the link under the message or the question. An international host name shows in its ASCII form, such as `xn--bcher-kva.example`, so a name that only looks like another one doesn't hide. A `localhost` address opens on your laptop while you're attached, or after [`repose open PORT`](/docs/machine#ports). An address with a user name or password in it is refused.
 
-A question can be answered in five places:
+A question can be answered in six places:
 
 - **ntfy:** if the question has options, the notification has a button for each. Tapping one answers it. No login is needed.
 - **Google Chat:** the card has a button for each option. It opens a page with the question and a button; pressing it answers.
+- **Slack:** a button for each option answers in Slack; **Answer** opens a box for a written answer.
 - **Email:** the email has a link for each option, which opens the same page. Replying to the email doesn't work.
 - **The dashboard:** waiting questions are on the dashboard's **Questions** page, which also lists the agents waiting at a prompt in their terminal and the last week's answers, and on the project's page, with a button per option or a text box. The Projects page shows the first one. In the text box, Enter sends and Shift+Enter starts a new line.
 - **Your laptop:** `repose questions` lists the waiting ones, `repose reply` answers and `repose reply --dismiss` dismisses.
 
 ### When an agent asks for a secret
 
-`repose-ask --secret NAME` asks you for the value of a secret, with the agent's reason. The notification links to a page on the dashboard where you paste the value; a value can't be sent by email, ntfy or Google Chat. On the dashboard the question has an **Enter NAME** button, and on your laptop `repose reply PROJECT` asks for the value, showing a `*` for each character, or reads it from a pipe (a value of several lines has to be piped): `op read op://dev/stripe/webhook | repose reply todo-app`.
+`repose-ask --secret NAME` asks you for the value of a secret, with the agent's reason. The notification links to a page on the dashboard where you paste the value; a value can't be sent by email, ntfy, Google Chat or Slack. On the dashboard the question has an **Enter NAME** button, and on your laptop `repose reply PROJECT` asks for the value, showing a `*` for each character, or reads it from a pipe (a value of several lines has to be piped): `op read op://dev/stripe/webhook | repose reply todo-app`.
 
 The value is stored as the project's secret NAME, as [`repose secrets set NAME`](/docs/secrets#store-an-api-key) stores it, and replaces a value the project already had. The agent never sees it in the answer. Its `repose-ask` waits 2 hours unless the agent asks for less, and returns once the machine has the secret; its next command reads `$NAME`.
 
@@ -178,7 +208,7 @@ It exits with:
 | 1    | No question of yours is waiting: the machine's agent service couldn't be reached within the timeout and holds none of yours, or it refused the question. With `--secret`, also: the secret was set but didn't reach the machine. |
 | 2    | Wrong usage, such as no question, more than three options, or a `--secret` name that isn't valid.                                                 |
 | 3    | No answer before the timeout.                                                                                                                     |
-| 4    | No channel is on (email off, no ntfy topic, no working Google Chat webhook), so nobody would see the question.                                    |
+| 4    | No channel is on (email off, no ntfy topic, no working Google Chat webhook or Slack app), so nobody would see the question.                       |
 | 5    | Cancelled: you dismissed it, the agent withdrew it, the machine stopped, or it restarted.                                                         |
 | 6    | You answered the agent in its terminal. Nothing is on standard output.                                                                            |
 | 7    | Asked, still open, and `repose-ask` stopped waiting for it, because the machine's agent service stopped answering while it waited. The question's id is on standard error. You may still answer it, so this is not "no answer": the agent should ask again or withdraw it, not act as though you had said nothing. |
@@ -192,6 +222,6 @@ The other direction is [`repose say`](/docs/cli#repose-say-project-message): a m
 
 ## Limits
 
-Repeats of the same event from the same agent within 60 seconds become one event, with both summaries in it; what an agent sends with `repose-notify` or `repose-ask` never collapses. A project sends at most 30 notifications in any hour; past that, one message says when they resume, and its events still show in `repose events`. Google Chat takes one message a second per space, so a burst arrives a second apart.
+Repeats of the same event from the same agent within 60 seconds become one event, with both summaries in it; what an agent sends with `repose-notify` or `repose-ask` never collapses. A project sends at most 30 notifications in any hour; past that, one message says when they resume, and its events still show in `repose events`. Google Chat takes one message a second per space, and Slack one a second per channel, so a burst arrives a second apart.
 
 Each machine can raise 30 agent events, messages and questions at once, then one every 2 seconds. Anything over that rate is dropped before it becomes an event, so it never shows in `repose events`, and a question dropped this way ends with exit code 3 at its timeout. A question's first close is free of that rate, so a question never sits open because the machine was too noisy. A project's event history keeps at most 600 of these an hour. An agent's name is cut to 32 bytes and a window's to 64.

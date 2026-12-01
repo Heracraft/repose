@@ -116,6 +116,13 @@ export interface Me {
 		 * Google refused it. The webhook URL itself is never sent back. */
 		gchat?: { space: string; broken_at: string | null } | null;
 		/**
+		 * The Slack app (ENG-291): the workspace it was added to, the
+		 * channel messages go to (null: a direct message to the Slack user
+		 * who added it) and when Slack stopped accepting them. The bot
+		 * token is never sent back. Absent from an api before it.
+		 */
+		slack?: SlackConnection | null;
+		/**
 		 * How long a report waits while you are typing in the machine,
 		 * in seconds; 0 is off (I-1282). Absent from an api before it.
 		 */
@@ -766,9 +773,25 @@ export type QuestionVia =
 	| 'ntfy'
 	| 'email'
 	| 'gchat'
+	| 'slack'
 	| 'terminal'
 	| 'agent'
 	| 'token';
+
+/** The Slack app on an account (GET /me notify.slack). */
+export interface SlackConnection {
+	workspace: string;
+	team_id: string;
+	channel: { id: string; name: string } | null;
+	broken_at: string | null;
+}
+
+/** A channel the Slack app can post to (GET /me/slack/channels). */
+export interface SlackChannel {
+	id: string;
+	name: string;
+	private: boolean;
+}
 
 export interface Question {
 	id: string;
@@ -783,7 +806,8 @@ export interface Question {
 	/**
 	 * Where it was answered or closed: `terminal` is an answer typed to the
 	 * agent itself (state answered, answer null), `agent` a withdrawal by
-	 * the agent (state cancelled), I-690; `gchat` is Google Chat, I-692.
+	 * the agent (state cancelled), I-690; `gchat` is Google Chat, I-692;
+	 * `slack` is a button in Slack.
 	 */
 	answered_via: QuestionVia | null;
 	created_at: string;

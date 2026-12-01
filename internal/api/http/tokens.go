@@ -111,6 +111,8 @@ var tokenNever = map[string]string{
 	"PATCH /v1/me":                        "your account's settings",
 	"DELETE /v1/me":                       "your account",
 	"POST /v1/me/notify-test":             "your notification channels",
+	"POST /v1/me/slack/install":           "your notification channels",
+	"GET /v1/me/slack/channels":           "your notification channels",
 	"POST /v1/certs":                      "SSH",
 	"POST /v1/certs/revoke":               "SSH",
 	"POST /v1/projects/{id}/browser/view": "the browser view",

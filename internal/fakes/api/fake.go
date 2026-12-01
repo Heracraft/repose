@@ -681,11 +681,12 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, errf(code, "forced by the test's error switch"))
 		return
 	}
-	// The unsubscribe and reply links carry their own signed token; the
+	// The unsubscribe and reply links carry their own signed token, and
+	// Slack's calls its signature (I-1800); the
 	// public seats count (I-290) has none.
 	// The view's stream route is authenticated by its cookie ticket and
 	// not by a bearer token (I-1216), like the signed-token links above.
-	if !strings.HasPrefix(r.URL.Path, "/v1/internal/") && !strings.HasPrefix(r.URL.Path, "/v1/public/") && r.URL.Path != "/v1/notify/unsubscribe" && r.URL.Path != "/v1/questions/reply" && r.URL.Path != "/v1/browser/stream" {
+	if !strings.HasPrefix(r.URL.Path, "/v1/internal/") && !strings.HasPrefix(r.URL.Path, "/v1/public/") && r.URL.Path != "/v1/notify/unsubscribe" && r.URL.Path != "/v1/questions/reply" && r.URL.Path != "/v1/browser/stream" && !strings.HasPrefix(r.URL.Path, "/v1/slack/") {
 		u, tok, ok := f.authenticate(r, pattern)
 		if bearer := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")); strings.HasPrefix(bearer, "rpt_") {
 			// The api's own bearer (I-1314): the row says who, the policy
@@ -799,6 +800,14 @@ func (f *Fake) register() {
 	f.handle("PATCH /v1/me", f.patchMe)
 	f.handle("DELETE /v1/me", f.deleteMe)
 	f.handle("POST /v1/me/notify-test", f.notifyTest)
+	f.handle("POST /v1/me/slack/install", f.slackInstall)
+	f.handle("GET /v1/me/slack/channels", f.slackChannels)
+	// Slack's own routes, as the real api answers them with no Slack app
+	// configured (this fake has none): the OAuth return goes back to the
+	// settings with slack=unavailable, and Slack's calls are a bare 503.
+	f.handle("GET /v1/slack/oauth", f.slackOAuth)
+	f.handle("POST /v1/slack/interactivity", f.slackUnconfigured)
+	f.handle("POST /v1/slack/events", f.slackUnconfigured)
 	f.handle("GET /v1/me/config", f.getPersonal)
 	f.handle("PUT /v1/me/config", f.putPersonal)
 	f.handle("GET /v1/me/config/revisions", f.listPersonal)

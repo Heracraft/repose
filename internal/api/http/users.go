@@ -43,12 +43,16 @@ func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
+	sl, err := s.slackJSON(ctx, u)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"new_machine_runtime": store.NormalizeRuntime(def),
 		"id":                  u.ID, "handle": u.Handle, "email": u.Email, "github_login": u.GithubLogin, "tz": u.TZ, "created_at": u.CreatedAt,
 		"billing":  b,
 		"limits":   billing.LimitsAt(u, sub, s.now()).JSON(),
-		"notify":   map[string]any{"email": u.NotifyEmail, "ntfy_url": u.NtfyURL, "gchat": gchatJSON(u), "hold_seconds": u.NotifyHoldSeconds},
+		"notify":   map[string]any{"email": u.NotifyEmail, "ntfy_url": u.NtfyURL, "gchat": gchatJSON(u), "slack": sl, "hold_seconds": u.NotifyHoldSeconds},
 		"github":   githubJSON(u),
 		"waitlist": place.JSON(),
 	}, nil
@@ -110,6 +114,11 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 			NtfyURL json.RawMessage `json:"ntfy_url"`
 			// GChatURL is a Google Chat webhook (I-692), null or "" to clear.
 			GChatURL json.RawMessage `json:"gchat_url"`
+			// Slack is null to remove the app (I-1800); it is added
+			// with POST /me/slack/install. SlackChannel is a channel id
+			// or name, or "" or "dm" (or null) for a DM.
+			Slack        json.RawMessage `json:"slack"`
+			SlackChannel json.RawMessage `json:"slack_channel"`
 			// HoldSeconds is the presence hold (I-1282): 0 off, at most
 			// an hour. Absent leaves it alone.
 			HoldSeconds *int `json:"hold_seconds"`
@@ -173,6 +182,11 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 		}
 		if len(body.Notify.GChatURL) > 0 {
 			if err := s.setGChat(r.Context(), u, body.Notify.GChatURL); err != nil {
+				return err
+			}
+		}
+		if len(body.Notify.Slack) > 0 || len(body.Notify.SlackChannel) > 0 {
+			if err := s.setSlack(r.Context(), u, body.Notify.Slack, body.Notify.SlackChannel); err != nil {
 				return err
 			}
 		}

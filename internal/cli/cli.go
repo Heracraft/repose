@@ -2207,8 +2207,8 @@ func newNotifyCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "notify",
 		Short: "Show or change where agent notifications go",
-		Long: "Show where notifications go: email, ntfy and Google Chat. Agents on a machine\n" +
-			"send their own with repose-notify and repose-ask.",
+		Long: "Show where notifications go: email, ntfy, Google Chat and Slack. Agents on\n" +
+			"a machine send their own with repose-notify and repose-ask.",
 		Args: noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			g.json = showJSON
@@ -2220,7 +2220,7 @@ func newNotifyCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		},
 	}
 	root.Flags().BoolVar(&showJSON, "json", false, "print the settings as JSON")
-	var emailFlag, ntfyFlag, gchatFlag, holdFlag string
+	var emailFlag, ntfyFlag, gchatFlag, slackFlag, holdFlag string
 	set := &cobra.Command{
 		Use:   "set",
 		Short: "Change where notifications go",
@@ -2246,19 +2246,23 @@ func newNotifyCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				b := emailFlag == "on"
 				email = &b
 			}
-			var ntfy, gchat *string
+			var ntfy, gchat, slack *string
+			if slackFlag != "" {
+				slack = &slackFlag
+			}
 			if ntfyFlag != "" {
 				ntfy = &ntfyFlag
 			}
 			if gchatFlag != "" {
 				gchat = &gchatFlag
 			}
-			return NotifySetCmd(cmd.Context(), e, email, ntfy, gchat, hold)
+			return NotifySetCmd(cmd.Context(), e, email, ntfy, gchat, slack, hold)
 		},
 	}
 	set.Flags().StringVar(&emailFlag, "email", "", "`on|off`: notify by email, to your account's address")
 	set.Flags().StringVar(&ntfyFlag, "ntfy", "", "`URL|off`: notify on this ntfy topic")
 	set.Flags().StringVar(&gchatFlag, "gchat", "", "`URL|off`: notify in the Google Chat space of this webhook")
+	set.Flags().StringVar(&slackFlag, "slack", "", "`on|off|dm|CHANNEL`: on adds Slack in the browser; dm or a channel picks where messages go")
 	set.Flags().StringVar(&holdFlag, "hold", "", "`off|DURATION`: how long a report waits while you are typing in the machine")
 	_ = set.RegisterFlagCompletionFunc("email", cobra.FixedCompletions([]string{"on", "off"}, cobra.ShellCompDirectiveNoFileComp))
 	test := &cobra.Command{

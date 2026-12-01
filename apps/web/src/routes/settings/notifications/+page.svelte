@@ -1,15 +1,18 @@
 <script lang="ts">
 	// Settings → Notifications (DECISIONS I-332, I-691, I-692, I-841,
-	// I-1282): the three channels, the hold, and Send test. The email
-	// toggle and the hold save the moment they change; the ntfy URL and
-	// the Google Chat webhook are typed, so each has its own Save, and a
-	// link followed while one is unsaved asks first.
+	// I-1282, ENG-291): the channels, the hold, and Send test. The email
+	// toggle, the hold and the Slack channel save the moment they change;
+	// the ntfy URL and the Google Chat webhook are typed, so each has its
+	// own Save, and a link followed while one is unsaved asks first. Slack
+	// is added on Slack's own page, which sends the browser back here with
+	// ?slack=<result>.
 	import { onMount, tick } from 'svelte';
-	import { beforeNavigate } from '$app/navigation';
+	import { beforeNavigate, replaceState } from '$app/navigation';
+	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
 	import { toast } from 'svelte-sonner';
 	import { leaveAnyway, leavingAnyway } from '$lib/leave';
-	import { getMe, patchMe, notifyTest } from '$lib/api/client';
+	import { getMe, patchMe, notifyTest, slackInstall, slackChannels } from '$lib/api/client';
 	import { ApiError } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
 	import { billingStore } from '$lib/billing.svelte';
@@ -17,7 +20,8 @@
 	import { title } from '$lib/title';
 	import { testReport, type TestReport } from '$lib/notifyTest';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
-	import type { Me } from '$lib/api/types';
+	import { focusAfterRender, focusOnMount } from '$lib/focus';
+	import type { Me, SlackChannel } from '$lib/api/types';
 
 	let me = $state<Me | undefined>(undefined);
 	let loadError = $state<string | undefined>(undefined);
@@ -32,6 +36,14 @@
 	// it back, so the field starts empty and holds only a new URL.
 	let gchatUrl = $state('');
 	let savingGChat = $state(false);
+	// Slack (ENG-291): the channels the app can post to, read once the
+	// section shows a working install; the bot token never reaches here.
+	let slackChannelList = $state<SlackChannel[] | undefined>(undefined);
+	let loadingChannels = $state(false);
+	let savingSlack = $state(false);
+	let confirmingSlackRemove = $state(false);
+	/** What Slack's page answered when it sent the browser back, other than connected. */
+	let slackReturn = $state<{ text: string; tone: 'err' | 'plain' } | undefined>(undefined);
 	let testAvailable = $state(true);
 	let testing = $state(false);
 	/** The last test's outcome, under Send test until the next one. */
@@ -47,6 +59,51 @@
 	let ntfyDirty = $derived(ntfyUrl.trim() !== savedNtfyUrl);
 	let gchatDirty = $derived(gchatUrl.trim() !== '');
 	let gchat = $derived(me?.notify?.gchat ?? null);
+	let slack = $derived(me?.notify?.slack ?? null);
+	/** The select's choices: the list once it is read, and the current channel before then. */
+	let slackOptions = $derived.by(() => {
+		const list = slackChannelList ?? [];
+		const current = slack?.channel;
+		if (current && !list.some((c) => c.id === current.id)) {
+			return [{ id: current.id, name: current.name, private: false }, ...list];
+		}
+		return list;
+	});
+
+	$effect(() => {
+		if (slack && !slack.broken_at && slackChannelList === undefined && !loadingChannels) {
+			void loadSlackChannels();
+		}
+	});
+
+	async function loadSlackChannels() {
+		loadingChannels = true;
+		try {
+			slackChannelList = await slackChannels();
+		} catch (err) {
+			slackChannelList = [];
+			toastApiError(err, 'Could not list the Slack channels.');
+		} finally {
+			loadingChannels = false;
+		}
+	}
+
+	const SLACK_RETURNS: Record<string, { text: string; tone: 'err' | 'plain' }> = {
+		cancelled: { text: 'Slack was not added.', tone: 'plain' },
+		expired: { text: 'The Add to Slack link expired. Try again.', tone: 'err' },
+		failed: { text: 'Slack refused the install. Try again.', tone: 'err' },
+		unavailable: { text: 'Slack is not set up on this server.', tone: 'err' }
+	};
+
+	/** Reads ?slack= once and drops it, so a reload does not say it again. */
+	function returnedFromSlack() {
+		const result = new URL(location.href).searchParams.get('slack');
+		if (result === null) return;
+		// The page takes no other query.
+		replaceState(resolve('/settings/notifications'), page.state);
+		if (result === 'connected') toast.success('Slack connected.');
+		else slackReturn = SLACK_RETURNS[result] ?? SLACK_RETURNS.failed;
+	}
 
 	async function load() {
 		try {
@@ -63,7 +120,10 @@
 		}
 	}
 
-	onMount(load);
+	onMount(() => {
+		returnedFromSlack();
+		void load();
+	});
 
 	beforeNavigate(({ cancel, type, to }) => {
 		if ((!ntfyDirty && !gchatDirty) || leavingAnyway()) return;
@@ -183,15 +243,67 @@
 		}
 	}
 
+	async function addSlack() {
+		savingSlack = true;
+		slackReturn = undefined;
+		try {
+			const { url } = await slackInstall();
+			window.location.href = url;
+		} catch (err) {
+			savingSlack = false;
+			toastApiError(err, 'Could not open Add to Slack.');
+		}
+	}
+
+	async function saveSlackChannel(e: Event) {
+		const select = e.currentTarget as HTMLSelectElement;
+		const next = select.value;
+		const previous = slack?.channel?.id ?? '';
+		savingSlack = true;
+		try {
+			me = await patchMe({ notify: { slack_channel: next } });
+			const name = me.notify?.slack?.channel?.name;
+			toast.success(
+				name ? `Slack messages go to #${name}.` : 'Slack messages go to a direct message.'
+			);
+		} catch (err) {
+			select.value = previous;
+			toastApiError(err, 'Could not change the Slack channel.');
+		} finally {
+			savingSlack = false;
+		}
+	}
+
+	function keepSlack() {
+		confirmingSlackRemove = false;
+		void focusAfterRender('slack-remove');
+	}
+
+	async function removeSlack() {
+		if (savingSlack) return;
+		savingSlack = true;
+		try {
+			me = await patchMe({ notify: { slack: null } });
+			confirmingSlackRemove = false;
+			slackChannelList = undefined;
+			toast.success('Slack removed.');
+			void focusAfterRender('slack-add');
+		} catch (err) {
+			toastApiError(err, 'Could not remove Slack.');
+		} finally {
+			savingSlack = false;
+		}
+	}
+
 	async function sendTest() {
 		testing = true;
 		report = undefined;
 		try {
 			const result = await notifyTest();
 			report = testReport(result);
-			// A test that got through to Google Chat clears its broken mark,
-			// and one Google refused sets it.
-			if (result.gchat) me = await getMe();
+			// A test that got through to Google Chat or Slack clears its
+			// broken mark, and one they refused sets it.
+			if (result.gchat || result.slack) me = await getMe();
 		} catch (err) {
 			if (err instanceof ApiError && err.code === 'not_found') testAvailable = false;
 			else toastApiError(err, 'Could not send a test notification.');
@@ -204,6 +316,32 @@
 <svelte:head>
 	<title>{title('Notifications · Settings')}</title>
 </svelte:head>
+
+{#snippet addButton(label: string)}
+	<!-- Slack's own page opens in this tab and sends the browser back here. -->
+	<button
+		type="button"
+		id="slack-add"
+		class="hk-btn-secondary hk-btn-sm add-slack"
+		aria-disabled={savingSlack ? 'true' : undefined}
+		onclick={() => !savingSlack && addSlack()}
+	>
+		{savingSlack ? 'Opening Slack…' : label}
+		<svg
+			class="leave"
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="1.4"
+			stroke-linecap="round"
+			stroke-linejoin="round"
+			aria-hidden="true"
+		>
+			<path d="M6 3.5h6.5V10" />
+			<path d="M12.5 3.5 4 12" />
+		</svg>
+	</button>
+{/snippet}
 
 {#snippet ask(what: string)}
 	<div class="hk-banner ask" role="alert">
@@ -361,6 +499,106 @@
 			</form>
 		</section>
 
+		<section class="set-row" id="slack">
+			<div class="set-head">
+				<h2 id="slack-h" class="hk-h2-app">Slack</h2>
+				{#if slack}
+					<p class="set-note">Workspace <span class="workspace">{slack.workspace}</span></p>
+				{:else}
+					<p class="set-note">
+						<!-- eslint-disable svelte/no-navigation-without-resolve -- resolve() with a fragment appended -->
+						<a
+							class="hk-link hk-tap"
+							href={resolve('/docs/[slug]', { slug: 'notifications' }) + '#slack'}>How it works</a
+						>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
+					</p>
+				{/if}
+			</div>
+			<div class="set-body">
+				{#if slack}
+					<div class="label-row">
+						{#if slack.broken_at}
+							<span class="hk-field-label">Connection</span>
+						{:else}
+							<label for="slack-channel" class="hk-field-label">Messages go to</label>
+						{/if}
+						{#if slack.broken_at}
+							<span class="hk-badge hk-badge--warn">broken since {dateOnly(slack.broken_at)}</span>
+						{/if}
+						{#if !confirmingSlackRemove}
+							<button
+								type="button"
+								id="slack-remove"
+								class="hk-btn-ghost hk-btn-sm remove"
+								onclick={() => (confirmingSlackRemove = true)}>Remove…</button
+							>
+						{/if}
+					</div>
+					{#if slack.broken_at}
+						<p class="slack-what">
+							Slack refused repose: the app was removed, or its channel is gone. Add it again to
+							resume.
+						</p>
+						{@render addButton('Add to Slack again')}
+					{:else}
+						<select
+							id="slack-channel"
+							class="hk-input channel-select"
+							value={slack.channel?.id ?? ''}
+							aria-disabled={savingSlack ? 'true' : undefined}
+							aria-busy={loadingChannels ? 'true' : undefined}
+							onchange={saveSlackChannel}
+						>
+							<option value="">Direct message</option>
+							{#each slackOptions as c (c.id)}
+								<option value={c.id}>#{c.name}</option>
+							{/each}
+						</select>
+						{#if slack.channel}
+							<p class="field-note">Only you can answer the questions posted there.</p>
+						{/if}
+					{/if}
+				{:else}
+					<p class="slack-what">
+						A direct message, or a channel you choose, for each notification. Questions are answered
+						with their buttons.
+					</p>
+					{@render addButton('Add to Slack')}
+				{/if}
+				{#if slack && confirmingSlackRemove}
+					<div class="hk-confirm slack-confirm" data-testid="confirm-remove-slack">
+						<p>Remove Slack? The Repose app is uninstalled from {slack.workspace}.</p>
+						<div class="hk-confirm-actions">
+							<button
+								type="button"
+								class="hk-btn-danger hk-btn-sm"
+								aria-disabled={savingSlack ? 'true' : undefined}
+								onclick={removeSlack}>{savingSlack ? 'Removing…' : 'Remove'}</button
+							>
+							<button
+								type="button"
+								class="hk-btn-ghost hk-btn-sm"
+								use:focusOnMount
+								onclick={keepSlack}>Keep it</button
+							>
+						</div>
+					</div>
+				{/if}
+				{#if slackReturn}
+					<div
+						class="hk-banner slack-return"
+						class:hk-banner--err={slackReturn.tone === 'err'}
+						class:plain={slackReturn.tone === 'plain'}
+						role="status"
+						data-testid="slack-return"
+					>
+						<p>{slackReturn.text}</p>
+					</div>
+				{/if}
+			</div>
+		</section>
+
 		<section class="set-row" id="test">
 			<div class="set-head">
 				<h2 id="test-h" class="hk-h2-app">Test</h2>
@@ -446,6 +684,40 @@
 	   width instead of running the card's whole span. */
 	.hold-select {
 		max-width: 16rem;
+	}
+	/* The Slack channel is one choice too, a little wider for a long
+	   channel name. */
+	.channel-select {
+		max-width: 20rem;
+	}
+	.slack-what {
+		margin: 0 0 0.75rem;
+		font-size: 0.875rem;
+		color: var(--hk-text-2);
+	}
+	.workspace {
+		color: var(--hk-text);
+		font-weight: 500;
+	}
+	/* Add to Slack leaves the dashboard for Slack's page: the arrow says
+	   so, at the rail icons' stroke. */
+	.add-slack {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.375rem;
+	}
+	.add-slack .leave {
+		width: 0.875rem;
+		height: 0.875rem;
+		flex: none;
+	}
+	.slack-confirm,
+	.slack-return {
+		margin: 0.75rem 0 0;
+	}
+	.slack-return.plain {
+		background: var(--hk-surface-2);
+		color: var(--hk-text-2);
 	}
 	.ask {
 		margin: 0.75rem 0 0;

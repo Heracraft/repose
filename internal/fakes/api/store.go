@@ -475,6 +475,11 @@ type userRec struct {
 	// GChatURL and GChatBrokenAt are the Google Chat channel (I-692).
 	GChatURL      string
 	GChatBrokenAt *time.Time
+	// Slack is the Slack app (I-1800); nil when it is not added. A POST
+	// /me/slack/install adds it at the next GET /me, as a browser that
+	// finished Slack's page would.
+	Slack        *fakeSlack
+	SlackPending bool
 	// GhLoginCopy is whether a laptop may copy this account's GitHub CLI
 	// login (I-1340); true for a new account. GhTokenExpiresAt is what
 	// GitHub said about its GH_TOKEN (I-1342).

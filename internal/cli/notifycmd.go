@@ -3,6 +3,9 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
+	"runtime"
+	"strings"
 	"time"
 )
 
@@ -36,10 +39,27 @@ func ParseHold(v string) (int, error) {
 }
 
 // NotifySetCmd implements `repose notify set --email on|off --ntfy
-// <url>|off --gchat <url>|off --hold off|<duration>` (I-8, I-692,
-// I-1282). Each is nil when that flag was not given.
-func NotifySetCmd(ctx context.Context, e *Env, email *bool, ntfy, gchat *string, hold *int) error {
+// <url>|off --gchat <url>|off --slack on|off|dm|CHANNEL --hold
+// off|<duration>` (I-8, I-692, I-1282, I-1802). Each is nil when that flag
+// was not given.
+func NotifySetCmd(ctx context.Context, e *Env, email *bool, ntfy, gchat, slack *string, hold *int) error {
 	patch := PatchMeRequest{Notify: &NotifyPatch{}}
+	if slack != nil {
+		switch v := strings.TrimSpace(*slack); v {
+		case "on":
+			if email != nil || ntfy != nil || gchat != nil || hold != nil {
+				return exitf(ExitUsage, "--slack on opens Slack in the browser; give the other flags in a command of their own.")
+			}
+			return slackAdd(ctx, e)
+		case "off":
+			patch.Notify.Slack = &SlackRemove{}
+		case "dm":
+			dm := ""
+			patch.Notify.SlackChannel = &dm
+		default:
+			patch.Notify.SlackChannel = &v
+		}
+	}
 	if email != nil {
 		patch.Notify.Email = email
 	}
@@ -82,7 +102,69 @@ func writeNotifySettings(e *Env, me *Me) {
 	if me.Notify.NtfyURL != nil {
 		ntfyURL = *me.Notify.NtfyURL
 	}
-	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\nhold: %s\n", email, ntfyURL, gchatLine(me.Notify.GChat), holdLine(me.Notify.HoldSeconds))
+	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\nslack: %s\nhold: %s\n", email, ntfyURL, gchatLine(me.Notify.GChat), slackLine(me.Notify.Slack), holdLine(me.Notify.HoldSeconds))
+}
+
+// slackLine is the Slack channel in a few words: the workspace and where
+// messages go, never the token (I-1800).
+func slackLine(s *SlackChannel) string {
+	switch {
+	case s == nil:
+		return "off"
+	case s.BrokenAt != nil:
+		return "broken since " + s.BrokenAt.Local().Format("2006-01-02") + " (Slack refused repose)"
+	case s.Channel != nil:
+		return "on, workspace " + s.Workspace + ", #" + s.Channel.Name
+	}
+	return "on, workspace " + s.Workspace + ", DM"
+}
+
+// slackPoll is how often `--slack on` asks whether the install is done,
+// and slackWait how long it waits: the install link's own lifetime.
+var (
+	slackPoll = 2 * time.Second
+	slackWait = 15 * time.Minute
+)
+
+// slackAdd is `repose notify set --slack on` (I-1802): it opens Slack's
+// page that adds the app, prints the link for a machine with no browser,
+// and waits until the install shows up or the link expires.
+func slackAdd(ctx context.Context, e *Env) error {
+	before, err := e.Client.GetMe(ctx)
+	if err != nil {
+		return err
+	}
+	link, err := e.Client.SlackInstall(ctx)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(e.ErrOut, "Add Repose to Slack in the browser:\n  %s\n", link)
+	if browserAvailable(false, os.Getenv("REPOSE_PROJECT") != "", os.Getenv("DISPLAY"), runtime.GOOS) {
+		_ = openBrowser(link)
+	}
+	deadline := time.Now().Add(slackWait)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(slackPoll):
+		}
+		me, err := e.Client.GetMe(ctx)
+		if err != nil {
+			continue
+		}
+		if s := me.Notify.Slack; s != nil && s.BrokenAt == nil && !sameSlack(before.Notify.Slack, s) {
+			writeNotifySettings(e, me)
+			return nil
+		}
+	}
+	return exitf(ExitGeneric, "Slack was not added within 15 minutes. Run repose notify set --slack on again.")
+}
+
+// sameSlack says an install is the one that was there before: a new one
+// replaces a broken or another workspace's.
+func sameSlack(a, b *SlackChannel) bool {
+	return a != nil && b != nil && a.BrokenAt == nil && a.TeamID == b.TeamID
 }
 
 // holdLine is the presence hold in a word: how long a report waits while
@@ -120,8 +202,8 @@ func NotifyTestCmd(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
-	if res.Email == "" && res.Ntfy == "" && res.GChat == "" {
-		return exitf(ExitGeneric, "Every channel is off; nothing was sent. `repose notify set --email on`, `--ntfy URL` or `--gchat 'URL'` turns one on.")
+	if res.Email == "" && res.Ntfy == "" && res.GChat == "" && res.Slack == "" {
+		return exitf(ExitGeneric, "Every channel is off; nothing was sent. `repose notify set --email on`, `--ntfy URL`, `--gchat 'URL'` or `--slack on` turns one on.")
 	}
 	failed := false
 	word := func(result, why string) string {
@@ -137,7 +219,7 @@ func NotifyTestCmd(ctx context.Context, e *Env) error {
 		}
 		return "failed"
 	}
-	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\n", word(res.Email, ""), word(res.Ntfy, res.NtfyError), word(res.GChat, res.GChatError))
+	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\nslack: %s\n", word(res.Email, ""), word(res.Ntfy, res.NtfyError), word(res.GChat, res.GChatError), word(res.Slack, res.SlackError))
 	if failed {
 		return silent(ExitGeneric)
 	}

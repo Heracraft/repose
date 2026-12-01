@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/heracraft/repose/internal/api/store"
+	"github.com/heracraft/repose/internal/db"
 )
 
 // AccountKinds are the events that name a user and no project (0007,
@@ -154,11 +156,12 @@ func InsertProjectQuiet(ctx context.Context, q store.Querier, projectID uuid.UUI
 	return err
 }
 
-// QuestionClosedKind is the Google Chat reply that says how a question
-// closed, posted in the question's thread (DECISIONS I-692): Chat cannot
-// edit the card that asked it. It is a user-only event, so no project's
-// events list shows it, and its one outbox row is gchat's. The summary is
-// a QuestionClosed object.
+// QuestionClosedKind says how a question closed, to the channels whose
+// message asked it: a reply in its Google Chat thread, since Chat cannot
+// edit the card that asked it (DECISIONS I-692), and the Slack message
+// updated in place (I-1800). It is a user-only event, so no project's
+// events list shows it, and its outbox rows are those channels' only. The
+// summary is a QuestionClosed object.
 const QuestionClosedKind = "question_closed"
 
 // QuestionClosed is a question_closed event's summary.
@@ -167,37 +170,60 @@ type QuestionClosed struct {
 	Text       string    `json:"text"`
 }
 
-// InsertQuestionClosed queues the Google Chat reply saying how a question
-// closed, when the user's Google Chat channel is on. It writes nothing
-// otherwise and reports whether it queued one.
-func InsertQuestionClosed(ctx context.Context, q store.Querier, userID uuid.UUID, ts time.Time, c QuestionClosed) (bool, error) {
+// closeChannels are the channels a question's close is said on.
+var closeChannels = map[string]bool{ChannelGChat: true, ChannelSlack: true}
+
+// InsertQuestionClosed queues the close of a question on each of
+// channels (gchat, slack) that is still on for the user. There is one
+// question_closed event per question: a later call adds the rows of a
+// channel the first one did not name (a Slack message that posted after
+// the close was first said in Chat) and never a second row for a channel
+// that already has one or was already sent. It reports whether it queued
+// anything.
+func InsertQuestionClosed(ctx context.Context, q store.Querier, userID uuid.UUID, ts time.Time, c QuestionClosed, channels ...string) (bool, error) {
+	if len(channels) == 0 {
+		channels = []string{ChannelGChat} // the shape before I-1800
+	}
 	chans, err := Channels(ctx, q, userID)
 	if err != nil {
 		return false, err
 	}
-	on := false
+	var on []string
 	for _, ch := range chans {
-		on = on || ch == ChannelGChat
+		if closeChannels[ch] && slices.Contains(channels, ch) {
+			on = append(on, ch)
+		}
 	}
-	if !on {
+	if len(on) == 0 {
 		return false, nil
 	}
 	b, err := json.Marshal(c)
 	if err != nil {
 		return false, err
 	}
-	id := store.NewID()
-	// One reply per question: a close and the outbox's late call
-	// (questions.ReplyIfClosed) may both try.
-	tag, err := q.Exec(ctx, `insert into events (id, project_id, user_id, ts, ts_second, kind, summary, source)
-		select $1, null, $2, $3, $4, $5, $6, 'api'
-		where not exists (select 1 from events where user_id = $2 and kind = $5 and summary::jsonb->>'question_id' = $7)`,
-		id, userID, ts, ts.Unix(), QuestionClosedKind, string(b), c.QuestionID.String())
-	if err != nil || tag.RowsAffected() == 0 {
+	var id uuid.UUID
+	err = q.QueryRow(ctx, `select id from events where user_id = $1 and kind = $2 and summary::jsonb->>'question_id' = $3`, userID, QuestionClosedKind, c.QuestionID.String()).Scan(&id)
+	switch {
+	case db.IsNoRows(err):
+		id = store.NewID()
+		tag, err := q.Exec(ctx, `insert into events (id, project_id, user_id, ts, ts_second, kind, summary, source)
+			select $1, null, $2, $3, $4, $5, $6, 'api'
+			where not exists (select 1 from events where user_id = $2 and kind = $5 and summary::jsonb->>'question_id' = $7)`,
+			id, userID, ts, ts.Unix(), QuestionClosedKind, string(b), c.QuestionID.String())
+		if err != nil || tag.RowsAffected() == 0 {
+			return false, err
+		}
+	case err != nil:
 		return false, err
 	}
-	if _, err := q.Exec(ctx, "insert into events_outbox (event_id, channel) values ($1, $2)", id, ChannelGChat); err != nil {
-		return false, err
+	queued := false
+	for _, ch := range on {
+		tag, err := q.Exec(ctx, `insert into events_outbox (event_id, channel) select $1, $2
+			where not exists (select 1 from events where id = $1 and delivered ? $2) on conflict do nothing`, id, ch)
+		if err != nil {
+			return false, err
+		}
+		queued = queued || tag.RowsAffected() > 0
 	}
-	return true, nil
+	return queued, nil
 }

@@ -1,9 +1,11 @@
-{{/* Google refused the user's Chat webhook (DECISIONS I-692): sent once, when the channel is marked broken. */}}
-{{define "heading"}}Google Chat notifications stopped{{end}}
-{{define "body"}}Google refused the webhook{{if .P.Has "space"}} of space {{.P.Str "space"}}{{end}}{{if .P.Has "since"}} on {{.P.Date "since"}}{{end}}. It was deleted, or the space removed it.
+{{/* A chat channel refused repose (DECISIONS I-692 Google Chat, I-1800 Slack): sent once, when the channel is marked broken. */}}
+{{define "heading"}}{{if eq (.P.Str "channel") "slack"}}Slack notifications stopped{{else}}Google Chat notifications stopped{{end}}{{end}}
+{{define "body"}}{{if eq (.P.Str "channel") "slack"}}Slack refused repose{{if .P.Has "space"}} in the workspace {{.P.Str "space"}}{{end}}{{if .P.Has "since"}} on {{.P.Date "since"}}{{end}}. The app was removed, its access was revoked, or the channel it posts in is gone.
 
-repose sends nothing to Google Chat until you save a new webhook URL or a test message gets through.{{end}}
-{{define "command_label"}}Save a new webhook{{end}}
-{{define "command"}}repose notify set --gchat 'URL'{{end}}
+repose sends nothing to Slack until you add it again or choose another channel.{{else}}Google refused the webhook{{if .P.Has "space"}} of space {{.P.Str "space"}}{{end}}{{if .P.Has "since"}} on {{.P.Date "since"}}{{end}}. It was deleted, or the space removed it.
+
+repose sends nothing to Google Chat until you save a new webhook URL or a test message gets through.{{end}}{{end}}
+{{define "command_label"}}{{if eq (.P.Str "channel") "slack"}}Add Slack again{{else}}Save a new webhook{{end}}{{end}}
+{{define "command"}}{{if eq (.P.Str "channel") "slack"}}repose notify set --slack on{{else}}repose notify set --gchat 'URL'{{end}}{{end}}
 {{define "link_label"}}Notification settings{{end}}
 {{define "link_url"}}{{.Dashboard}}/settings/notifications{{end}}

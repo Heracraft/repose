@@ -41,7 +41,7 @@ func TestNotifySetHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := NotifySetCmd(ctx, e, nil, nil, nil, &five); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, nil, nil, &five); err != nil {
 		t.Fatal(err)
 	}
 	if got := out.buf.String(); !strings.HasSuffix(got, "hold: 5m0s\n") {
@@ -52,7 +52,7 @@ func TestNotifySetHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := NotifySetCmd(ctx, e, nil, nil, nil, &zero); err != nil {
+	if err := NotifySetCmd(ctx, e, nil, nil, nil, nil, &zero); err != nil {
 		t.Fatal(err)
 	}
 	if got := out.buf.String(); !strings.HasSuffix(got, "hold: off\n") {

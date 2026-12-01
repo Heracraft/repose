@@ -1211,6 +1211,7 @@ var viaWords = map[string]string{
 	"email":     "by email",
 	"ntfy":      "in ntfy",
 	"gchat":     "in Google Chat",
+	"slack":     "in Slack",
 }
 
 // CloseLine says how a closed question closed, in the words of the reply
@@ -1260,8 +1261,9 @@ func CloseLine(q *Question) string {
 }
 
 // ReplyIfClosed is notify.Outbox.QuestionCardPosted: a question that
-// closed while its Google Chat card was still queued or in flight got no
-// close reply then, because the card had not posted; it gets it now.
+// closed while its Google Chat card or Slack message was still queued or
+// in flight got no close then, because the message had not posted; it
+// gets it now.
 // InsertQuestionClosed sends one reply per question, so a close racing
 // this call sends no second one.
 func (s *Service) ReplyIfClosed(ctx context.Context, id uuid.UUID) {
@@ -1278,17 +1280,18 @@ func (s *Service) ReplyIfClosed(ctx context.Context, id uuid.UUID) {
 	s.replyInChat(ctx, how, id)
 }
 
-// replyInChat queues, for each question that reached Google Chat, the
-// reply in its thread that says how it closed (a webhook cannot edit the
-// card that asked it). how overrides CloseLine. Best effort: a failure is
-// logged and the close stands.
+// replyInChat queues, for each question whose message reached Google
+// Chat or Slack, the close on those channels: a reply in its Chat thread
+// (a webhook cannot edit the card that asked it) and the Slack message
+// updated in place (I-1800). how overrides CloseLine. Best effort: a
+// failure is logged and the close stands.
 func (s *Service) replyInChat(ctx context.Context, how string, ids ...uuid.UUID) {
 	for _, id := range ids {
 		var userID uuid.UUID
-		var posted bool
-		err := s.pool.QueryRow(ctx, `select p.user_id, coalesce(e.delivered->>'gchat', '') ~ '^[0-9]{4}-' from questions q
-			join projects p on p.id = q.project_id join events e on e.id = q.event_id where q.id = $1`, id).Scan(&userID, &posted)
-		if db.IsNoRows(err) || (err == nil && !posted) {
+		var gchat, slack bool
+		err := s.pool.QueryRow(ctx, `select p.user_id, coalesce(e.delivered->>'gchat', '') ~ '^[0-9]{4}-', coalesce(e.delivered->>'slack', '') ~ '^[0-9]{4}-'
+			from questions q join projects p on p.id = q.project_id join events e on e.id = q.event_id where q.id = $1`, id).Scan(&userID, &gchat, &slack)
+		if db.IsNoRows(err) || (err == nil && !gchat && !slack) {
 			continue
 		}
 		line := how
@@ -1299,7 +1302,14 @@ func (s *Service) replyInChat(ctx context.Context, how string, ids ...uuid.UUID)
 			}
 		}
 		if err == nil {
-			_, err = events.InsertQuestionClosed(ctx, s.pool, userID, s.Now(), events.QuestionClosed{QuestionID: id, Text: line})
+			var chans []string
+			if gchat {
+				chans = append(chans, events.ChannelGChat)
+			}
+			if slack {
+				chans = append(chans, events.ChannelSlack)
+			}
+			_, err = events.InsertQuestionClosed(ctx, s.pool, userID, s.Now(), events.QuestionClosed{QuestionID: id, Text: line}, chans...)
 		}
 		if err != nil {
 			s.log.Error("question close reply", "event", "agent_question", "question_id", id.String(), "err", err.Error())
