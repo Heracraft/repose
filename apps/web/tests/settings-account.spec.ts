@@ -7,6 +7,32 @@ import { apiURLFromEnv, BASE_URL, fail, failNext, signIn, unfail, cleanSlate } f
 
 cleanSlate();
 
+/** machine.nix is a Settings tab only for an account with a Nix project
+ *  (I-1490), so the tests that count the tabs make one rather than rely on
+ *  a project another spec left behind (alone, they had none). */
+const nixProjects: string[] = [];
+async function withNixProject(): Promise<void> {
+	const res = await fetch(`${apiURLFromEnv()}/projects`, {
+		method: 'POST',
+		headers: { Authorization: 'Bearer playwright', 'Content-Type': 'application/json' },
+		body: JSON.stringify({
+			name: `tabs-nix-${Math.random().toString(36).slice(2, 8)}`,
+			class: 'large',
+			guest_runtime: 'nix'
+		})
+	});
+	if (!res.ok) throw new Error(`create: ${res.status} ${await res.text()}`);
+	nixProjects.push((await res.json()).id);
+}
+test.afterAll(async () => {
+	for (const id of nixProjects) {
+		await fetch(`${apiURLFromEnv()}/projects/${id}`, {
+			method: 'DELETE',
+			headers: { Authorization: 'Bearer playwright' }
+		});
+	}
+});
+
 /**
  * The viewport at 1440 and 390 in both schemes, at 1x, for the review
  * CLAUDE.md asks for ("Judge visuals at real size"). Written only with
@@ -328,6 +354,7 @@ test('/settings shows a failed first load and Retry loads it', async ({ page }) 
 // DECISIONS I-578, I-841: the account is the first section of General,
 // under the tabs, and each tab holds its own sections once.
 test('each Settings tab holds its own sections, the account first', async ({ page }) => {
+	await withNixProject();
 	await page.goto('/settings');
 	const account = page.locator('#account');
 	await expect(account.getByRole('heading', { level: 2, name: 'Account' })).toBeVisible();
@@ -378,6 +405,7 @@ test('each Settings tab holds its own sections, the account first', async ({ pag
 // wraps (I-1322); every tab stays on the screen, which is what this
 // asserts, and the last one is the one that would fall off.
 test('the Settings tabs fit a phone and hold still between tabs', async ({ page }) => {
+	await withNixProject();
 	for (const width of [360, 390]) {
 		await page.setViewportSize({ width, height: 800 });
 		await page.goto('/settings');
