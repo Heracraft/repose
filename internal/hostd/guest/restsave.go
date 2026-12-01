@@ -35,6 +35,11 @@ import (
 // ParkConfig.RestRecordDir) holds the wrapped key. The save stays until
 // the machine wakes or is destroyed; the 6-hour age limit of the park's
 // image does not apply to it (the owner's ruling on ENG-290, I-1818).
+//
+// A Mac's rest save is kept the same way, until the wake or the destroy,
+// however old (the owner's ruling, DECISIONS I-1870); a save that cannot
+// be read back is lost (ReasonRestSaveLost), and nothing is saved while
+// the screen is locked (I-1682).
 
 // restDir holds a guest's rest save: inside its directory, beside the
 // park's image. On Linux it is the mount point of the save's image volume.
@@ -416,65 +421,6 @@ const (
 	SessionLocked   = "locked"
 	SessionNone     = "none"
 )
-
-// ReasonRestTooLong is the stop reason of a machine whose rest save
-// passed the park's age limit while the Mac could not restore it: its
-// memory is gone and its next start boots it (DECISIONS I-1682).
-const ReasonRestTooLong = "rested as a save more than 6 hours while this Mac was locked; it starts fresh"
-
-// ExpireRestSaves applies the park's age limit (6 hours, I-653) to rest
-// saves, which hold a guest's memory on disk as a park image does: one
-// that old is restored into a paused machine where the session can read
-// it, so its memory stays in memory and the file goes; where it cannot,
-// the file is removed and the machine stopped with ReasonRestTooLong.
-func (m *Manager) ExpireRestSaves(ctx context.Context) {
-	if m.encryptedRests() {
-		// A Linux frozen machine's save is kept until it wakes or is
-		// destroyed (DECISIONS I-1818); the age limit is a Mac's alone,
-		// until the owner rules on it.
-		return
-	}
-	gs, err := m.d.State.ListGuests()
-	if err != nil {
-		return
-	}
-	maxAge := m.fcfg().MaxAge
-	for _, g := range gs {
-		if !m.restSaved(g) {
-			continue
-		}
-		st, err := os.Stat(filepath.Join(m.restDir(g.GuestID), "repose-vm.json"))
-		if err != nil || m.d.Now().Sub(st.ModTime()) <= maxAge {
-			continue
-		}
-		id := g.GuestID
-		l := m.wakeLock(id)
-		l.Lock()
-		cur, gerr := m.getGuest(id)
-		if gerr != nil || !m.restSaved(cur) {
-			l.Unlock()
-			continue
-		}
-		if cr := m.d.Park.CanRestore; cr == nil || cr(ctx) {
-			_, rerr := m.restoreRest(ctx, cur, ch.APISocket(m.guestDir(id)))
-			if rerr == nil {
-				m.log(cur).Info("rest save past the age limit restored; the machine rests paused", "event", "guest_resting")
-				l.Unlock()
-				continue
-			}
-			m.log(cur).Warn("rest save past the age limit not restored", "event", "guest_resting", "err", rerr.Error())
-		}
-		_ = os.RemoveAll(m.restDir(id))
-		m.teardown(ctx, cur)
-		cur.Resting = nil
-		if err := m.setState(cur, StateStopped, ReasonRestTooLong); err != nil {
-			m.log(cur).Warn("rest save past the age limit: machine not stopped", "event", "guest_resting", "err", err.Error())
-		} else {
-			m.log(cur).Warn("rest save past the age limit removed; its memory is not kept", "event", "guest_resting")
-		}
-		l.Unlock()
-	}
-}
 
 // WakeTap wakes the resting guest behind a switch port: what a Mac's
 // userspace switch calls when a connection arrives for a guest whose VM
