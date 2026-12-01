@@ -301,8 +301,8 @@ trigger may allow it later with its own setting; not in v1 (owner question 2).
 
 ## 13. Questions for the owner
 
-Built with the recommended defaults; the questions are on the board (ENG-307) in Needs
-you and do not block the build. Whether the relay is an opt-in opinion is
+Built with the recommended defaults. The owner kept all three on 2026-11-30
+(ENG-307, DECISIONS I-1830). Whether the relay is an opt-in opinion is
 ENG-246's question 6.
 
 1. **Does decision 1 (`crossSessionInbound: "accept"`) cover messages from
