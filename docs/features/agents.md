@@ -377,9 +377,13 @@ Two parts, both off unless the user asked for them:
   that is no git repository gets `--spawn same-dir`, which is all Claude
   Code 2.1.283 serves there. It runs at the claude wrapper's start, at
   the end of `repose-tmux-session` (so a boot brings it back) and at the
-  carry, and it is a window and not a user unit because Claude Code asks
-  its one-time `Enable Remote Control?` on a terminal and repose must not
-  answer it for the user, the same reason `/login` is theirs (I-278).
+  carry. The user turning Remote Control on (the switch, the dashboard's
+  **Remote Control**, the api's `remote_control` on an agent start) is the
+  answer to Claude Code's one-time `Enable Remote Control?`: before the
+  window opens, `~/.claude.json` gets `remoteDialogSeen: true` and the
+  checkout's folder trust, so the window serves at once on a machine
+  nobody is attached to; turning it off removes the `remoteDialogSeen`
+  repose wrote, never one Claude Code wrote (I-1868, amending I-1132).
 
 **The switch.** `remote_control` in `config.toml`, global or under
 `[projects.NAME]`, carried to `~/.repose/remote-control` as `on` or `off`

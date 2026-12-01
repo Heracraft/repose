@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1243 entries.
+1244 entries.
 
 ## Scope
 
@@ -966,7 +966,7 @@ pointer, not a summary.
 - **I-1128** Burst is metered, and a plan includes some of it; past the allowance a machine runs on its base cores. No overage, no charge — 2026-11-11; L31762
 - **I-1122** The agents' browser stops after 10 minutes with no DevTools command and nobody watching once every agent is idle, keeps 30 minutes while one works, and comes back with its tabs — 2026-11-11; L31842
 - **I-1124** guestd stops a headless browser whose launcher has exited, that nobody is connected to, on a machine that has been quiet for ten minutes. This amends I-200 — 2026-11-11; L31928
-- **I-1132** repose starts Claude Code Remote Control on a machine: the `remoteControlAtStartup` setting and a `remote-control` tmux window — 2026-11-11; L32030
+- **I-1132** repose starts Claude Code Remote Control on a machine: the `remoteControlAtStartup` setting and a `remote-control` tmux window — 2026-11-11; partly amended by I-1868; L32030
 - **I-1134** Remote Control is off until the user asks for it, because its idle cost could not be measured — 2026-11-11; L32120
 - **I-1136** The switch is `remote_control` in `config.toml`, global and per project, and Claude Code's own keys win over it — 2026-11-11; L32158
 - **I-1138** Cursor's self-hosted worker is not built — 2026-11-11; L32194
@@ -1275,3 +1275,4 @@ pointer, not a summary.
 - **I-1860** `UpdateConnectors` and `WriteConnectors` deliver the whole set; connector env carries stable values only and joins the file `BASH_ENV` loads, a named secret of the same name winning; one env default per kind; GitHub sets no `GH_TOKEN` and answers git through a helper scoped to its installation (2026-11-30, critic F14) — L40513
 - **I-1862** The seven connectors, the slices that build them, and the per-account gate `connectors_not_enabled` until slice D closes (owner ruling 8, 2026-11-30) — L40518
 - **I-1864** Connector logs and metrics carry ids only; relayed bytes count toward the project's egress; the privacy page says the proxy sees an agent's connector requests in memory and keeps none (2026-11-30) — L40523
+- **I-1868** Turning Remote Control on answers Claude Code's `Enable Remote Control?` for the user, and a repose-mcp sync never holds its lock across opencode's restart (lb-rc, ENG-330, 2026-11-30) — L40527

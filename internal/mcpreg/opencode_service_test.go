@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // The tests never reach a real opencode: a box running them may have one on
@@ -80,5 +81,36 @@ func TestOpencodeDisabledEntryStays(t *testing.T) {
 				t.Fatalf("chrome-devtools lost opencode: %+v", s)
 			}
 		}
+	}
+}
+
+// TestOpencodeRestartOutsideTheLock: the restart runs the opencode on
+// PATH, which on a machine is the agent wrapper, and the wrapper runs
+// `repose-mcp sync opencode` before opencode itself (agent-setup). Under
+// the lock that nested sync waited the whole syncLockWait and printed the
+// lock warning, and every agent starting meanwhile did too (ENG-330). The
+// restart now runs after the lock is released: the nested sync takes the
+// lock at once and says nothing.
+func TestOpencodeRestartOutsideTheLock(t *testing.T) {
+	home := t.TempDir()
+	p := testPaths(t, filepath.Join("testdata", "render", "platform-only"), home)
+	oldWait := syncLockWait
+	syncLockWait = 200 * time.Millisecond
+	defer func() { syncLockWait = oldWait }()
+	var nested bytes.Buffer
+	calls := 0
+	old := restartOpencode
+	restartOpencode = func(func(string)) {
+		calls++
+		Sync(p, []string{"opencode"}, &nested) // what the wrapper runs
+	}
+	defer func() { restartOpencode = old }()
+	var b bytes.Buffer
+	Sync(p, []string{"opencode"}, &b)
+	if calls != 1 {
+		t.Fatalf("%d restarts, want 1", calls)
+	}
+	if b.Len() != 0 || nested.Len() != 0 {
+		t.Fatalf("stderr %q, nested sync's stderr %q", b.String(), nested.String())
 	}
 }
