@@ -30,6 +30,7 @@
 	import CodeBlock from '$lib/hk/CodeBlock.svelte';
 	import ProviderIcon from '$lib/components/ProviderIcon.svelte';
 	import PageShell from '$lib/components/PageShell.svelte';
+	import FactList from '$lib/components/FactList.svelte';
 	import { HOW } from '$lib/connectorCopy';
 	import { stateWord } from '$lib/connectorState';
 	import type { Connector, ConnectorGrant, ConnectorKind, ConnectorSetup } from '$lib/api/types';
@@ -330,6 +331,12 @@
 		gcp: 'service_account',
 		grafana: 'service_account_id'
 	};
+	/** "112 repositories, 3 read only". */
+	function repoSummary(repos: { push: boolean }[]): string {
+		const ro = repos.filter((r) => !r.push).length;
+		const n = `${repos.length} ${repos.length === 1 ? 'repository' : 'repositories'}`;
+		return ro > 0 ? `${n}, ${ro} read only` : n;
+	}
 </script>
 
 <svelte:head><title>{title(`${name} · Connectors`)}</title></svelte:head>
@@ -467,8 +474,10 @@
 								Turn on MCP in {c.title} for tools. Agents reach its API at
 								<code>$COOLIFY_URL</code>
 								until then.
+							{:else if c.tools.length > 0}
+								<FactList items={c.tools.map((name) => ({ name }))} noun="tools" mono />
 							{:else}
-								{c.tools.length > 0 ? c.tools.join(', ') : 'Shown after first use'}
+								Shown after first use
 							{/if}
 						</dd>
 					</div>
@@ -476,11 +485,15 @@
 						<div>
 							<dt>Repositories</dt>
 							<dd data-testid="connector-repos">
-								{#each c.repositories as rp (rp.name)}
-									<span class="scope"
-										><span class="mono">{rp.name}</span>{rp.push ? '' : ' (read only)'}</span
-									>
-								{/each}
+								<FactList
+									items={c.repositories.map((rp) => ({
+										name: rp.name,
+										note: rp.push ? undefined : 'read only'
+									}))}
+									noun="repositories"
+									summary={repoSummary(c.repositories)}
+									mono
+								/>
 							</dd>
 						</div>
 					{/if}
