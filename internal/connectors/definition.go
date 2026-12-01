@@ -113,6 +113,23 @@ type Inject struct {
 type Check struct {
 	Method string
 	Path   string // appended to the url input
+	// Need: keys the JSON object answered must have (Grafana's
+	// permissions map: the actions the token may take). NeedAuto: more,
+	// needed only while an Auto input is empty, so repose makes what it
+	// names (DECISIONS I-1878).
+	Need     []string
+	NeedAuto []string
+}
+
+// CheckNeed is what check c needs the answer to list, given inputs.
+func (d *Definition) CheckNeed(c Check, inputs map[string]string) []string {
+	need := append([]string(nil), c.Need...)
+	for _, in := range d.Inputs {
+		if in.Auto && inputs[in.Name] == "" {
+			return append(need, c.NeedAuto...)
+		}
+	}
+	return need
 }
 
 // Local is the pinned server the shim starts for a TransportLocal kind,

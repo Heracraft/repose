@@ -365,6 +365,9 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 	if d.HasParent && strings.HasPrefix(body.Token, "bad") {
 		return errf("connector_check_failed", "%s refused the token. Check that it is valid and has the permissions the steps name.", d.Title).withDetail(map[string]any{"reason": "upstream_auth_failed", "status": 401})
 	}
+	if e := lesserToken(d, inputs, body.Token); e != nil {
+		return e
+	}
 	now := time.Now().UTC()
 	c := &FakeConnector{ID: f.nextUUID(), Name: body.Name, Kind: body.Kind, Title: d.Title, Method: string(d.Method), Inputs: inputs, HasToken: d.HasParent,
 		Status: cn.StatusOK, StatusAt: now, CheckedAt: &now, UpstreamMCP: d.UpstreamMCP(inputs), CreatedAt: now, owner: u.ID}
@@ -435,6 +438,9 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 		}
 		if strings.HasPrefix(*body.Token, "bad") {
 			return errf("connector_check_failed", "%s refused the token. Check that it is valid and has the permissions the steps name.", d.Title).withDetail(map[string]any{"reason": "upstream_auth_failed", "status": 401})
+		}
+		if e := lesserToken(d, c.Inputs, *body.Token); e != nil {
+			return e
 		}
 	}
 	if body.Inputs != nil && d.SetupOnly {
@@ -890,4 +896,18 @@ func (f *Fake) closeGrantQuestions(connectorID string, match func(projectID stri
 type FakeRepo struct {
 	Name string `json:"name"`
 	Push bool   `json:"push"`
+}
+
+// lesserToken mirrors the proxy's permission check: a token starting
+// "lesser" holds none of the permissions a check needs (I-1878).
+func lesserToken(d *cn.Definition, inputs map[string]string, token string) *apiError {
+	if !strings.HasPrefix(token, "lesser") {
+		return nil
+	}
+	for _, c := range d.Checks {
+		if need := d.CheckNeed(c, inputs); len(need) > 0 {
+			return errf("connector_check_failed", "%s accepted the token, but it lacks %s. Make the token on a service account with the Admin role.", d.Title, need[0]).withDetail(map[string]any{"reason": "missing_permission", "status": 200})
+		}
+	}
+	return nil
 }

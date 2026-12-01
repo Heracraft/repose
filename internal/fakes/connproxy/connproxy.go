@@ -287,6 +287,16 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, cpc.CheckResponse{OK: false, Code: cpc.CodeUpstreamUnreachable})
 			return
 		}
+		// A "lesser" token answers no permissions, as the real proxy
+		// finds when a check's Need is missing (I-1878).
+		if strings.HasPrefix(p.Inject.Token, "lesser") {
+			for _, c := range req.Checks {
+				if len(c.Need) > 0 {
+					writeJSON(w, cpc.CheckResponse{OK: false, Code: cpc.CodeMissingPermission, Status: 200, Failed: c.Path, Missing: c.Need[0]})
+					return
+				}
+			}
+		}
 		resp := cpc.CheckResponse{OK: true}
 		f.mu.Lock()
 		off, st := f.MCPOff, f.MCPStatus

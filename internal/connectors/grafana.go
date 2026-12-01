@@ -25,7 +25,14 @@ func init() {
 		Inject: Inject{Header: "Authorization", Format: "Bearer %s"},
 		// The parent can list service accounts (it must create tokens on
 		// them), so this proves both the address and the token.
-		Checks: []Check{{Method: "GET", Path: "/api/serviceaccounts/search?perpage=1"}},
+		Checks: []Check{
+			{Method: "GET", Path: "/api/serviceaccounts/search?perpage=1"},
+			// The token must make tokens, and service accounts when repose
+			// makes its own; a lesser token would connect and fail at the
+			// first grant (I-1878).
+			{Method: "GET", Path: "/api/access-control/user/permissions",
+				Need: []string{"serviceaccounts:write"}, NeedAuto: []string{"serviceaccounts:create"}},
+		},
 		Local: &Local{
 			// Pinned by slice C's measurement (F19, 2026-11-30): 2.2.0
 			// (2026-11-02) takes an http:// GRAFANA_URL with a path and

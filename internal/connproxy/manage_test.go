@@ -27,11 +27,13 @@ type grafanaDouble struct {
 	keys   map[string]string            // token value -> "sa:id"
 	parent string
 	named  map[string][2]string // service account name -> {id, role}
+	perms  string               // the parent token's permissions map
 	made   int                  // service accounts created
 }
 
 func newGrafana() *grafanaDouble {
-	return &grafanaDouble{tokens: map[string]map[string]string{"7": {}, "8": {}}, keys: map[string]string{}, parent: "glsa_parent"}
+	return &grafanaDouble{tokens: map[string]map[string]string{"7": {}, "8": {}}, keys: map[string]string{}, parent: "glsa_parent",
+		perms: `{"serviceaccounts:read":[],"serviceaccounts:write":[],"serviceaccounts:create":[]}`}
 }
 
 func (g *grafanaDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +48,10 @@ func (g *grafanaDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = io.WriteString(w, `{"dashboards":[]}`)
+		return
+	}
+	if r.URL.Path == "/api/access-control/user/permissions" {
+		_, _ = io.WriteString(w, g.perms)
 		return
 	}
 	if len(parts) == 2 && r.Method == "POST" {
@@ -238,6 +244,43 @@ func TestGrafanaAutoAccounts(t *testing.T) {
 	g.named["repose-editor"] = [2]string{g.named["repose-editor"][0], "Admin"}
 	if st, _ := r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "grafana", Scope: "editor", Name: connectors.MintName(conn1, grant1, 9), SecondsToLive: 60, Binding: bind}); st == 200 {
 		t.Fatal("minted on a repose-editor with another role")
+	}
+}
+
+// TestGrafanaCheckNeedsPermissions: the connect check passes for a token
+// that may make service accounts and tokens, and names the first missing
+// permission for one that may not (I-1878).
+func TestGrafanaCheckNeedsPermissions(t *testing.T) {
+	g := newGrafana()
+	r := newRig(t, g)
+	parent, _ := connectors.SealParent(r.ring.Active().Pub[:], connectors.Parent{ConnectorID: conn1, AccountID: acct, Kind: connectors.KindGrafana,
+		Upstream: r.up.URL, Inject: connectors.InjectSpec{Header: "Authorization", Fmt: "Bearer %s", Token: g.parent}})
+	d := connectors.Lookup(connectors.KindGrafana)
+	check := func() cpc.CheckResponse {
+		req := cpc.CheckRequest{ConnectorID: conn1, Kind: "grafana", Parent: parent}
+		for _, c := range d.Checks {
+			req.Checks = append(req.Checks, cpc.Check{Method: c.Method, Path: c.Path, Need: d.CheckNeed(c, map[string]string{})})
+		}
+		_, body := r.manage(cpc.PathCheck, req)
+		var cr cpc.CheckResponse
+		_ = json.Unmarshal(body, &cr)
+		return cr
+	}
+	if cr := check(); !cr.OK {
+		t.Fatalf("admin token: %+v", cr)
+	}
+	g.perms = `{"serviceaccounts:read":[],"serviceaccounts:write":[]}`
+	if cr := check(); cr.OK || cr.Code != cpc.CodeMissingPermission || cr.Missing != "serviceaccounts:create" {
+		t.Fatalf("token without create: %+v", cr)
+	}
+	// With both ids given, create is not needed.
+	in := map[string]string{"viewer_service_account_id": "7", "editor_service_account_id": "8"}
+	for _, c := range d.Checks {
+		for _, k := range d.CheckNeed(c, in) {
+			if k == "serviceaccounts:create" {
+				t.Fatal("create needed though both ids are given")
+			}
+		}
 	}
 }
 
