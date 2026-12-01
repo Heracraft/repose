@@ -36,10 +36,13 @@ type grant struct {
 	Parent      []byte
 	Inputs      map[string]string
 	Name        string
+	// GitHubRepo narrows a GitHub grant to one repository (owner/repo):
+	// App mode's default grant (DECISIONS I-1874). "" is every one.
+	GitHubRepo string
 }
 
 const grantCols = `g.id, g.connector_id, g.project_id, g.guest_id, c.user_id, c.kind, g.scope, g.starts_at, g.expires_at, g.ended_at, g.end_reason,
-	g.granted_via, g.sealed_child, g.sealed_child_exp, g.mint_count, g.pending_reason, c.sealed, c.inputs, c.name`
+	g.granted_via, g.sealed_child, g.sealed_child_exp, g.mint_count, g.pending_reason, c.sealed, c.inputs, c.name, coalesce(g.github_repo, '')`
 
 func (s *Service) grants(ctx context.Context, q store.Querier, where string, args ...any) ([]*grant, error) {
 	rows, err := q.Query(ctx, "select "+grantCols+" from connector_grants g join connectors c on c.id = g.connector_id where "+where+" order by g.created_at", args...)
@@ -53,7 +56,7 @@ func (s *Service) grants(ctx context.Context, q store.Querier, where string, arg
 		var kind string
 		var inputs map[string]string
 		if err := rows.Scan(&g.ID, &g.ConnectorID, &g.ProjectID, &g.GuestID, &g.UserID, &kind, &g.Scope, &g.StartsAt, &g.ExpiresAt, &g.EndedAt, &g.EndReason,
-			&g.Via, &g.SealedChild, &g.ChildExp, &g.MintCount, &g.Pending, &g.Parent, &inputs, &g.Name); err != nil {
+			&g.Via, &g.SealedChild, &g.ChildExp, &g.MintCount, &g.Pending, &g.Parent, &inputs, &g.Name, &g.GitHubRepo); err != nil {
 			return nil, err
 		}
 		g.Kind, g.Inputs = cn.Kind(kind), inputs
@@ -80,6 +83,8 @@ type IssueInput struct {
 	// Replaces: the grant it ends is replaced (a standing grant renewed),
 	// not revoked.
 	Replaces bool
+	// GitHubRepo narrows a GitHub grant to one repository (I-1874).
+	GitHubRepo string
 }
 
 // GrantView is a grant as the api answers it.
@@ -160,7 +165,12 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 	if def == nil {
 		return nil, refuse(http.StatusBadRequest, "invalid", "Repose cannot grant this connector yet.")
 	}
-	if err := s.scopeReachable(ctx, r.ID, r.Kind, in.Scope); err != nil {
+	if r.Kind == cn.KindGitHub {
+		if err := s.githubModeOn(ctx, in.UserID); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.scopeReachable(ctx, r.ID, r.Kind, in.Scope, in.GitHubRepo); err != nil {
 		return nil, err
 	}
 	if r.Status == cn.StatusBroken {
@@ -242,8 +252,8 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 				return err
 			}
 		}
-		if _, err := tx.Exec(ctx, `insert into connector_grants (id, connector_id, project_id, guest_id, scope, starts_at, expires_at, question_id, granted_via, pending_reason, next_try_at)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, id, r.ID, in.ProjectID, guestID, in.Scope, now, exp, in.QuestionID, in.Via, PendingCreating, now.Add(creatingLease)); err != nil {
+		if _, err := tx.Exec(ctx, `insert into connector_grants (id, connector_id, project_id, guest_id, scope, starts_at, expires_at, question_id, granted_via, pending_reason, next_try_at, github_repo)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nullif($12, ''))`, id, r.ID, in.ProjectID, guestID, in.Scope, now, exp, in.QuestionID, in.Via, PendingCreating, now.Add(creatingLease), in.GitHubRepo); err != nil {
 			return err
 		}
 		_, err = store.Audit(ctx, tx, in.Actor, "connector_grant_issue", id.String(), map[string]any{"connector_id": r.ID.String(), "project_id": in.ProjectID.String(), "scope": in.Scope, "duration_s": in.DurationS, "via": in.Via})
@@ -586,6 +596,9 @@ func (s *Service) issueStanding(ctx context.Context, userID, projectID, gid uuid
 		if _, err := s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: x.id, ProjectID: projectID, Scope: x.scope, DurationS: x.dur, Via: cn.ViaStanding, Actor: "system", Replaces: renewBefore > 0}); err != nil {
 			s.log().Warn("standing grant not issued", "event", "connector_grant_issue", "connector_id", x.id.String(), "project_id", projectID.String(), "err", err.Error())
 		}
+	}
+	if err := s.issueGitHubDefault(ctx, userID, projectID, gid, renewBefore); err != nil {
+		s.log().Warn("github default grant not issued", "event", "connector_grant_issue", "project_id", projectID.String(), "err", err.Error())
 	}
 	return nil
 }

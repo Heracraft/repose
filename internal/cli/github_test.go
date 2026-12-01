@@ -322,3 +322,18 @@ func TestGithubSetupProjectKeepsTheSharedRows(t *testing.T) {
 		t.Fatalf("the project's own list dropped a shared row: %v", skip)
 	}
 }
+
+// `repose github setup` keeps working but is not offered (I-1872): it is
+// out of `--help`, and the docs test holds it out of cli.md.
+func TestGithubSetupIsHidden(t *testing.T) {
+	setup, _, err := docsRoot().Find([]string{"github", "setup"})
+	if err != nil || setup.Name() != "setup" {
+		t.Fatalf("repose github setup: %v", err)
+	}
+	if !setup.Hidden {
+		t.Error("repose github setup is listed in --help")
+	}
+	if _, ok := hiddenCommands["repose github setup"]; !ok {
+		t.Error("repose github setup is not in hiddenCommands")
+	}
+}

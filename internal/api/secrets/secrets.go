@@ -387,8 +387,25 @@ func (s *Store) DecryptForGuest(ctx context.Context, projectID string) ([]NamedV
 		out = append(out, acct...)
 		sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	}
+	// An account on repose's GitHub App keeps a GH_TOKEN it stored off the
+	// machine: gh and git read GH_TOKEN before the App's login, and the
+	// modes never mix (DECISIONS I-1872).
+	var mode string
+	if err := s.pool.QueryRow(ctx, "select u.github_mode from projects p join users u on u.id = p.user_id where p.id = $1", projectID).Scan(&mode); err == nil && mode == "app" {
+		kept := out[:0]
+		for _, v := range out {
+			if v.Name != GitHubTokenName {
+				kept = append(kept, v)
+			}
+		}
+		out = kept
+	}
 	return out, nil
 }
+
+// GitHubTokenName is the secret gh reads before its own login, which
+// `repose github setup` stores (I-1064).
+const GitHubTokenName = "GH_TOKEN"
 
 // ErrPlatformKey is a row outside the platform pseudo-project under the
 // platform's data key: platform material copied into a project.

@@ -25,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/heracraft/repose/internal/api/connectors/github"
 	"github.com/heracraft/repose/internal/api/oidc"
 	"github.com/heracraft/repose/internal/api/secrets"
 	"github.com/heracraft/repose/internal/api/store"
@@ -707,6 +708,10 @@ func (s *Service) Disconnect(ctx context.Context, userID uuid.UUID, name string,
 		}
 		return &Error{Status: http.StatusConflict, Code: "connector_tokens_live", Message: msg, Detail: map[string]any{"tokens": left}}
 	}
+	var userTok *github.UserToken
+	if r.Kind == cn.KindGitHub {
+		userTok, _ = s.openGitHubUser(ctx, s.Pool, r.ID, false)
+	}
 	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
 		// An open grant question for it closes as no_connector (repose-ask
 		// exits 8): there is nothing left to grant (customer review rv-web
@@ -718,11 +723,23 @@ func (s *Service) Disconnect(ctx context.Context, userID uuid.UUID, name string,
 		if _, err := tx.Exec(ctx, "delete from connectors where id = $1", r.ID); err != nil {
 			return err
 		}
+		// The last GitHub connector gone leaves App mode for none, never
+		// for the gh login: a broad login is never turned on by a side
+		// effect (DECISIONS I-1872).
+		if r.Kind == cn.KindGitHub {
+			if _, err := tx.Exec(ctx, `update users set github_mode = 'none' where id = $1 and github_mode = 'app'
+				and not exists (select 1 from connectors where user_id = $1 and kind = 'github')`, userID); err != nil {
+				return err
+			}
+		}
 		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_disconnect", r.ID.String(), map[string]any{"kind": string(r.Kind), "tokens_left": left})
 		return err
 	})
 	if err != nil {
 		return err
+	}
+	if userTok != nil && s.GitHub != nil {
+		_ = s.GitHub.Revoke(context.WithoutCancel(ctx), userTok.Access)
 	}
 	s.log().Info("connector disconnected", "event", "connector_disconnect", "connector_id", r.ID.String(), "kind", string(r.Kind))
 	s.pushUser(ctx, userID)
@@ -796,6 +813,11 @@ func (s *Service) SetStanding(ctx context.Context, userID uuid.UUID, name string
 	r, err := s.byName(ctx, s.Pool, userID, name)
 	if err != nil {
 		return nil, err
+	}
+	if r.Kind == cn.KindGitHub && len(set) > 0 {
+		if err := s.githubModeOn(ctx, userID); err != nil {
+			return nil, err
+		}
 	}
 	def := cn.Lookup(r.Kind)
 	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {

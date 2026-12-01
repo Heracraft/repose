@@ -56,6 +56,10 @@ var hiddenCommands = map[string]string{
 	// work on a Nix machine, whose base names them.
 	"repose config add":    "refused on Ubuntu machines since I-1698; Nix machines only",
 	"repose config remove": "refused on Ubuntu machines since I-1698 but for an older menu's items",
+	// The GH_TOKEN path (I-1064), not offered since I-1872: the GitHub
+	// App replaced it. Kept working for one release, for a token someone
+	// stored.
+	"repose github setup": "stores GH_TOKEN; not offered since I-1872, kept one release",
 }
 
 // undocumentedFlags is "<command path> --<flag>" for any flag that is

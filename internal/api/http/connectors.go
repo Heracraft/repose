@@ -96,6 +96,11 @@ func (s *Server) deleteConnector(w http.ResponseWriter, r *http.Request) error {
 	if err := c.Disconnect(r.Context(), userFrom(r.Context()).ID, r.PathValue("name"), anyway); err != nil {
 		return err
 	}
+	// The last GitHub connector gone leaves App mode, which brings a
+	// stored GH_TOKEN back.
+	if err := s.pushGitHubToken(r.Context(), userFrom(r.Context()).ID); err != nil {
+		return err
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

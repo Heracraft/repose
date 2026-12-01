@@ -343,7 +343,7 @@ func (e *Env) saveLoginSkip(scope loginsScope, off []string) error {
 	_, _ = fmt.Fprintf(e.Out, "Saved: %s %s on your laptop, for %s.\n", strings.Join(off, ", "), verb, where)
 	for _, n := range off {
 		if n == "gh" && !before["gh"] {
-			_, _ = fmt.Fprintln(e.Out, "Without gh, git on the machine needs a token: `repose github setup` stores one for the repositories you pick (see /docs/secrets).")
+			_, _ = fmt.Fprintf(e.Out, "Without gh, git on the machine needs repose's GitHub app, connected at %s\n", githubConnectURL)
 		}
 	}
 	return nil

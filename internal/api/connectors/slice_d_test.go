@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -99,6 +100,7 @@ func newDEnv(t *testing.T) *dEnv {
 	t.Cleanup(e.gsts.Close)
 	cf := cloudflareMCP(t, &e.cfSeen)
 	e.svc.Secrets = secrets.New(e.pool, kv.New())
+	e.gh.SetClient("Iv1.fakeclient", "client-SECRET")
 	e.svc.GitHub = &github.App{ID: "Iv1.fakeclient", Slug: "repose-test", ClientID: "Iv1.fakeclient", ClientSecret: "client-SECRET", Key: k,
 		API: e.gh.URL(), Web: e.gh.URL(), Now: e.now}
 	e.svc.Entra = &connectors.HTTPEntra{Authority: e.entra.URL()}
@@ -121,6 +123,12 @@ func (e *dEnv) delivery(name string) *hostdv1.ConnectorDelivery {
 	}
 	e.t.Fatalf("no delivery %s", name)
 	return nil
+}
+
+func sortedCopy(xs []string) []string {
+	out := append([]string(nil), xs...)
+	sort.Strings(out)
+	return out
 }
 
 func file(d *hostdv1.ConnectorDelivery, name string) string {
@@ -170,11 +178,11 @@ func TestGitHubInstallMintRemintRevoke(t *testing.T) {
 	if v.Name != "github" || v.Inputs["account"] != "acme" || v.Status != "ok" || len(v.Tools) != 2 {
 		t.Fatalf("view %+v", v)
 	}
-	if e.gh.UserTokensRevoked != 2 {
-		t.Fatalf("user tokens revoked %d, want 2 (one per code)", e.gh.UserTokensRevoked)
+	if e.gh.UserTokensRevoked != 1 {
+		t.Fatalf("user tokens revoked %d, want 1 (the refused code's)", e.gh.UserTokensRevoked)
 	}
-	// The check's token was revoked; its MCP calls made the cache.
-	if len(e.gh.Mints()) != 1 || len(e.gh.Revoked()) != 1 {
+	// The check made no child: the MCP cache came from the user token.
+	if len(e.gh.Mints()) != 0 || len(e.gh.Revoked()) != 0 {
 		t.Fatalf("check mints %d revoked %d", len(e.gh.Mints()), len(e.gh.Revoked()))
 	}
 	t.Logf("check: MCP calls %v", e.gh.MCPCalls())
@@ -188,12 +196,15 @@ func TestGitHubInstallMintRemintRevoke(t *testing.T) {
 		t.Fatalf("delivery before a grant %+v", d)
 	}
 
-	gv, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "github", ProjectID: e.proj, Scope: "editor", DurationS: 3 * 3600, Via: cn.ViaDashboard})
+	gv, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "github", ProjectID: e.proj, Scope: "editor", DurationS: 12 * 3600, Via: cn.ViaDashboard})
 	if err != nil || gv.State != "live" {
 		t.Fatalf("issue %+v %v", gv, err)
 	}
 	mints := e.gh.Mints()
 	first := mints[len(mints)-1]
+	if first.User != "owner" {
+		t.Fatalf("the child acts as %q, not the user", first.User)
+	}
 	if first.Permissions["contents"] != "write" || first.Permissions["pull_requests"] != "write" || first.Permissions["workflows"] != "write" {
 		t.Fatalf("editor permissions %v", first.Permissions)
 	}
@@ -210,25 +221,27 @@ func TestGitHubInstallMintRemintRevoke(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		_ = e.delivery("github")
 	}
-	if n := len(e.gh.Mints()); n != 2 {
+	if n := len(e.gh.Mints()); n != 1 {
 		t.Fatalf("pushes minted: %d", n)
 	}
-	// 49 minutes on: not due. 51: minted again, a new name and row.
-	e.advance(49 * time.Minute)
+	// The child lives as long as the user token (8 hours). 11 minutes
+	// before then: not due. 9: the user token is refreshed and the child
+	// made again from the new one.
+	e.advance(8*time.Hour - 11*time.Minute)
 	if err := e.svc.Tick(e.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(e.gh.Mints()); n != 2 {
+	if n := len(e.gh.Mints()); n != 1 {
 		t.Fatalf("minted early: %d", n)
 	}
 	e.advance(2 * time.Minute)
 	if err := e.svc.Tick(e.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(e.gh.Mints()); n != 3 {
-		t.Fatalf("not minted again before the hour: %d", n)
+	if n, r := len(e.gh.Mints()), e.gh.Refreshes(); n != 2 || r != 1 {
+		t.Fatalf("not minted again before the end: %d mints, %d refreshes", n, r)
 	}
-	second := e.gh.Mints()[2]
+	second := e.gh.Mints()[1]
 	if got := file(e.delivery("github"), "token"); got != second.Token {
 		t.Fatalf("push after remint carries %q", got)
 	}
@@ -242,8 +255,8 @@ func TestGitHubInstallMintRemintRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	rev := e.gh.Revoked()
-	if len(rev) != 3 || rev[1] != first.Token || rev[2] != second.Token {
-		t.Fatalf("revoked %v, want the check's, then %s and %s", rev, first.Token, second.Token)
+	if got := strings.Join(sortedCopy(rev), ","); got != strings.Join(sortedCopy([]string{first.Token, second.Token}), ",") {
+		t.Fatalf("revoked %v, want %s and %s", rev, first.Token, second.Token)
 	}
 	if n := e.count("select count(*) from connector_children where ciphertext is not null or revoked_at is null"); n != 0 {
 		t.Fatalf("%d children keep a value or are unrevoked", n)

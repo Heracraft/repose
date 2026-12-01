@@ -83,7 +83,7 @@ todo-app may use grafana (viewer) until 18:00.
 
 A grant ends when its time ends, when you revoke it (`repose connectors revoke grafana`), at `repose stop`, and when the project is restored or removed or the connector is disconnected. A **standing grant**, set on the connector's dashboard page for one project and one scope, is given at every start and renewed before it ends while the machine runs, without asking, so an agent a trigger starts at 3 a.m. has it. Leaving the project off the connector's project list pauses its standing grant until you tick it back.
 
-A live grant lets any process on the machine use the connector, within its scope, until it ends, and never widen the scope. A Coolify or Grafana grant never puts the token on the machine. A GitHub or Cloudflare grant does: a token made for that grant, which ends with it (GitHub's within the hour), and which a process could copy until then.
+A live grant lets any process on the machine use the connector, within its scope, until it ends, and never widen the scope. A Coolify or Grafana grant never puts the token on the machine. A GitHub or Cloudflare grant does: a token made for that grant, which ends with it, and which a process could copy until then.
 
 ## What the agents see
 
@@ -138,7 +138,7 @@ When a provider refuses a token, the connector shows as broken on the dashboard 
 ## Limits
 
 - A grant lasts 4 hours unless asked otherwise, 24 hours at most. A machine has one open grant question per connector: a second ask waits on the first one's answer, and one asked while you already have an open question for that connector from this project exits 7.
-- If your git config stores credentials (`credential.helper store`), git on the machine also saves a GitHub connector's token in `~/.git-credentials`. It stops working within the hour.
+- If your git config stores credentials (`credential.helper store`), git on the machine also saves a GitHub connector's token in `~/.git-credentials`. It stops working when its grant ends.
 - Coolify and Grafana connectors don't work on machines on a Mac you own yet: they show `not on this host`. AWS works there.
 - Your Coolify or Grafana address must be `https://`, reachable from the internet, and not a private address.
 - Where each token is kept is in [Secrets and security](/docs/secrets#connectors).

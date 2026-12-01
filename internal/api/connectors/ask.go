@@ -39,6 +39,14 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 	if def == nil {
 		return unknown, nil
 	}
+	// Outside App mode the machines do not use the GitHub connector: an
+	// agent's ask for it is one for a connector that is not there
+	// (repose-ask exits 8; DECISIONS I-1872).
+	if r.Kind == cn.KindGitHub {
+		if m, err := githubMode(ctx, s.Pool, userID); err != nil || m != GitHubModeApp {
+			return unknown, err
+		}
+	}
 	if scope == "" {
 		scope = firstReadyScope(def, r.Inputs)
 	}

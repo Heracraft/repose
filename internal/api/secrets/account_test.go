@@ -3,6 +3,7 @@ package secrets_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -196,5 +197,46 @@ func TestAccountSecretsShareTheDataKeyAndRewrap(t *testing.T) {
 	vals, err := s2.DecryptForGuest(ctx, pid)
 	if err != nil || len(vals) != 2 || string(vals[0].Value) != "account" || string(vals[1].Value) != "project" {
 		t.Fatalf("after rewrap %+v %v", vals, err)
+	}
+}
+
+// An account on repose's GitHub App keeps GH_TOKEN, its own or a
+// project's, off the machine; other modes deliver it (DECISIONS I-1872).
+func TestGitHubAppModeWithholdsGHToken(t *testing.T) {
+	pool := testdb.Open(t)
+	s := secrets.New(pool, kv.New())
+	ctx := context.Background()
+	uid, pid := newProject(t, s, pool)
+	if err := s.PutAccount(ctx, uid, "GH_TOKEN", []byte("github_pat_x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, uid, pid, "OTHER", []byte("o")); err != nil {
+		t.Fatal(err)
+	}
+	names := func() string {
+		t.Helper()
+		vals, err := s.DecryptForGuest(ctx, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, v := range vals {
+			out = append(out, v.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	for _, c := range []struct{ mode, want string }{{"login", "GH_TOKEN,OTHER"}, {"none", "GH_TOKEN,OTHER"}, {"app", "OTHER"}} {
+		if _, err := pool.Exec(ctx, "update users set github_mode = $2 where id = $1", uid, c.mode); err != nil {
+			t.Fatal(err)
+		}
+		if got := names(); got != c.want {
+			t.Fatalf("%s mode delivers %s, want %s", c.mode, got, c.want)
+		}
+	}
+	if err := s.Put(ctx, uid, pid, "GH_TOKEN", []byte("github_pat_project")); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(); got != "OTHER" {
+		t.Fatalf("a project's own GH_TOKEN in app mode: %s", got)
 	}
 }

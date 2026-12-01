@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,47 +21,157 @@ import (
 )
 
 // GitHubApp is what the api needs of repose's GitHub App (*github.App;
-// tests use a fake GitHub behind the same client).
+// tests use a fake GitHub behind the same client). Every token it makes
+// acts as the user who connected (DECISIONS I-1874).
 type GitHubApp interface {
 	InstallURL(state string) string
-	Owner(ctx context.Context, code string, ins *github.Installation) (string, []github.Repo, error)
 	Installation(ctx context.Context, id string) (*github.Installation, error)
-	Mint(ctx context.Context, installationID string, perms map[string]string, repoIDs []int64, max int) (*github.Token, error)
+	Connect(ctx context.Context, code string, ins *github.Installation) (*github.Auth, error)
+	Refresh(ctx context.Context, refresh string) (*github.UserToken, error)
+	UserRepos(ctx context.Context, access, installationID string) ([]github.Repo, error)
+	Scoped(ctx context.Context, access, target string, perms map[string]string, repoIDs []int64) (*github.Token, error)
 	Revoke(ctx context.Context, token string) error
-	OrgAdmin(ctx context.Context, installationID, org, login string) (bool, error)
 }
 
-// Status reasons of a GitHub connector the api breaks itself.
-const (
-	// ReasonOwnerLeft: the GitHub account that connected an organisation's
-	// installation is no longer an active owner of it (critic cr-cn-more
-	// P1-B). Another owner may connect it again.
-	ReasonOwnerLeft = "owner_left"
-	// ReasonNeedsMembers: GitHub refused the organisation membership read
-	// (the App's Organization "Members: read" not approved).
-	ReasonNeedsMembers = "needs_members"
-)
+// ReasonSignInNeeded is a GitHub connector whose user token can no longer
+// be refreshed (the refresh token's six months passed, or the user
+// revoked the App on GitHub), or one connected before user tokens were
+// kept. Connecting again through GitHub fixes it.
+const ReasonSignInNeeded = "signin_needed"
 
-// githubOwnerStill checks, for an organisation's installation, that the
-// GitHub account that connected it is still an active owner. It breaks
-// the connector (owner_left or needs_members) and returns an error when
-// not; a transient failure returns an error and breaks nothing.
-func (s *Service) githubOwnerStill(ctx context.Context, connectorID uuid.UUID, inputs map[string]string) error {
-	if inputs["org"] != "true" {
+// githubParentRefreshBefore is how long before the user token's eight
+// hours end it is refreshed: longer than the tick's re-mint window, so a
+// child is never made from a parent about to go.
+const githubParentRefreshBefore = 30 * time.Minute
+
+// githubSealName and githubSealScope bind a connector's sealed user token
+// to it, as a secret is bound to its project and name (I-433).
+const githubSealName = "github-user"
+
+func githubSealScope(connectorID uuid.UUID) string { return "connector:" + connectorID.String() }
+
+// sealGitHubUser stores a connector's user token pair.
+func (s *Service) sealGitHubUser(ctx context.Context, tx db.Tx, userID, connectorID uuid.UUID, t *github.UserToken, refreshed bool) error {
+	if s.Secrets == nil {
+		return refuse(http.StatusServiceUnavailable, "unavailable", "Repose cannot store the GitHub sign-in right now. Try again later.")
+	}
+	plain, _ := json.Marshal(t)
+	ct, wrapped, ver, err := s.Secrets.SealValue(ctx, tx, userID.String(), githubSealScope(connectorID), githubSealName, plain)
+	if err != nil {
+		return err
+	}
+	q := "update connectors set github_ciphertext = $2, github_dek_wrapped = $3, github_kv_key_version = $4 where id = $1"
+	if refreshed {
+		q = "update connectors set github_ciphertext = $2, github_dek_wrapped = $3, github_kv_key_version = $4, github_refreshed_at = now() where id = $1"
+	}
+	_, err = tx.Exec(ctx, q, connectorID, ct, wrapped, ver)
+	return err
+}
+
+// openGitHubUser reads a connector's user token pair; q may hold the row
+// locked.
+func (s *Service) openGitHubUser(ctx context.Context, q store.Querier, connectorID uuid.UUID, lock bool) (*github.UserToken, error) {
+	if s.Secrets == nil {
+		return nil, errors.New("no secrets store")
+	}
+	sql := "select github_ciphertext, github_dek_wrapped, coalesce(github_kv_key_version, '') from connectors where id = $1"
+	if lock {
+		sql += " for update"
+	}
+	var ct, wrapped []byte
+	var ver string
+	if err := q.QueryRow(ctx, sql, connectorID).Scan(&ct, &wrapped, &ver); err != nil {
+		return nil, err
+	}
+	if len(ct) == 0 {
+		return nil, github.ErrSignInNeeded
+	}
+	plain, err := s.Secrets.OpenValue(ctx, wrapped, ver, githubSealScope(connectorID), githubSealName, ct)
+	if err != nil {
+		return nil, err
+	}
+	var t github.UserToken
+	if err := json.Unmarshal(plain, &t); err != nil || t.Access == "" {
+		return nil, errors.New("github user token unreadable")
+	}
+	return &t, nil
+}
+
+// githubParent is a connector's user token with at least
+// githubParentRefreshBefore left, refreshed (and the rotated pair stored)
+// when it has less, or always when force: GitHub refused it. Two callers
+// never refresh at once: the second waits on the row and reads the pair
+// the first stored. A refusal of the refresh token breaks the connector
+// with ReasonSignInNeeded.
+func (s *Service) githubParent(ctx context.Context, connectorID uuid.UUID, force bool) (string, error) {
+	t, err := s.openGitHubUser(ctx, s.Pool, connectorID, false)
+	if errors.Is(err, github.ErrSignInNeeded) {
+		_ = s.markBroken(ctx, connectorID, ReasonSignInNeeded)
+		return "", err
+	}
+	if err != nil {
+		return "", err
+	}
+	if !force && t.AccessExp.Sub(s.now()) > githubParentRefreshBefore {
+		return t.Access, nil
+	}
+	stale := t.Access
+	var access string
+	var signIn bool
+	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		var userID uuid.UUID
+		if err := tx.QueryRow(ctx, "select user_id from connectors where id = $1", connectorID).Scan(&userID); err != nil {
+			return err
+		}
+		cur, err := s.openGitHubUser(ctx, tx, connectorID, true)
+		if err != nil {
+			return err
+		}
+		if cur.Access != stale && cur.AccessExp.Sub(s.now()) > githubParentRefreshBefore {
+			access = cur.Access // another caller refreshed it meanwhile
+			return nil
+		}
+		nt, err := s.GitHub.Refresh(ctx, cur.Refresh)
+		if errors.Is(err, github.ErrSignInNeeded) {
+			signIn = true
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.sealGitHubUser(ctx, tx, userID, connectorID, nt, true); err != nil {
+			return err
+		}
+		access = nt.Access
 		return nil
+	})
+	if signIn {
+		_ = s.markBroken(ctx, connectorID, ReasonSignInNeeded)
+		return "", github.ErrSignInNeeded
 	}
-	ok, err := s.GitHub.OrgAdmin(ctx, inputs["installation_id"], inputs["account"], inputs["owner"])
-	switch {
-	case errors.Is(err, github.ErrNeedsMembers):
-		_ = s.markBroken(ctx, connectorID, ReasonNeedsMembers)
-		return err
-	case err != nil:
-		return err
-	case !ok || inputs["owner"] == "":
-		_ = s.markBroken(ctx, connectorID, ReasonOwnerLeft)
-		return github.ErrNotYours
+	if err != nil {
+		return "", err
 	}
-	return nil
+	s.log().Info("github user token refreshed", "event", "connector_github_refresh", "connector_id", connectorID.String())
+	return access, nil
+}
+
+// githubScoped makes a grant's child from the connector's user token,
+// refreshing the parent once when GitHub no longer takes it.
+func (s *Service) githubScoped(ctx context.Context, connectorID uuid.UUID, target string, perms map[string]string, ids []int64) (*github.Token, error) {
+	parent, err := s.githubParent(ctx, connectorID, false)
+	if err != nil {
+		return nil, err
+	}
+	tok, err := s.GitHub.Scoped(ctx, parent, target, perms, ids)
+	var e *github.Error
+	if errors.As(err, &e) && !e.RateLimited && (e.Status == http.StatusNotFound || e.Status == http.StatusUnauthorized) {
+		if parent, err = s.githubParent(ctx, connectorID, true); err != nil {
+			return nil, err
+		}
+		tok, err = s.GitHub.Scoped(ctx, parent, target, perms, ids)
+	}
+	return tok, err
 }
 
 // githubHandle is an installation token's handle: tokens cannot be named,
@@ -170,13 +281,17 @@ func (s *Service) githubRepos(ctx context.Context, connectorID uuid.UUID) []gith
 	return out
 }
 
-// repoIDsFor is the repositories a scope's token is minted for: every one
-// the connecting owner reaches for viewer, those they can push to for
-// editor (critic cr-cn-more P0-1).
-func repoIDsFor(repos []github.Repo, scope string) []int64 {
+// repoIDsFor is the repositories a scope's child is made for: every one
+// the connecting user reaches for viewer, those they can push to for
+// editor (critic cr-cn-more P0-1); only repo when it is set (App mode's
+// default grant, DECISIONS I-1874).
+func repoIDsFor(repos []github.Repo, scope, repo string) []int64 {
 	var out []int64
 	for _, r := range repos {
 		if scope == "editor" && !r.Push {
+			continue
+		}
+		if repo != "" && !strings.EqualFold(r.Name, repo) {
 			continue
 		}
 		out = append(out, r.ID)
@@ -184,17 +299,35 @@ func repoIDsFor(repos []github.Repo, scope string) []int64 {
 	return out
 }
 
-type setupReposKey struct{}
+// repoNames is the names of ids, in repos' order, for the git helper's
+// file.
+func repoNames(repos []github.Repo, ids []int64) []string {
+	want := map[int64]bool{}
+	for _, id := range ids {
+		want[id] = true
+	}
+	var out []string
+	for _, r := range repos {
+		if want[r.ID] {
+			out = append(out, r.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+type setupAuthKey struct{}
 
 // GitHubSetup connects, or refreshes, the account's GitHub connector for
-// an installation (DECISIONS I-1856). GitHub's setup URL warns that
-// installation_id can be spoofed, and seeing an installation proves
-// nothing (an organisation's member sees it), so the code GitHub sent is
-// exchanged for the installing user's token, and that user must own the
-// installation: be the user it is installed on, or an owner of its
-// organisation. The repositories they reach, with push or not, are kept;
-// every token is minted for those only. One installation belongs to one
-// repose account. The user token is used for nothing else.
+// an installation (DECISIONS I-1856, I-1874). GitHub's setup URL warns
+// that installation_id can be spoofed, so the code GitHub sent is
+// exchanged for the installing user's token, and that user must see the
+// installation. Owning it is not needed: every token acts as that user
+// and reaches only what they do, so any member of an organisation may
+// connect its installation, once per repose account. The user's token and
+// refresh token are kept sealed; the repositories they reach, with push or
+// not, are kept too, and read again at each check. Connecting sets the
+// account's GitHub mode to the App (I-1872).
 func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSetupInput) (*View, error) {
 	if err := s.gate(ctx, userID); err != nil {
 		return nil, err
@@ -206,24 +339,12 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 	if inst == "" || strings.Trim(inst, "0123456789") != "" || len(inst) > 20 || len(in.Code) > 256 {
 		return nil, refuse(http.StatusBadRequest, "invalid", "GitHub did not send the installation back. Install the app again from this page.")
 	}
-	var holder uuid.UUID
 	var existing string
-	err := s.Pool.QueryRow(ctx, "select user_id, name from connectors where kind = 'github' and inputs->>'installation_id' = $1", inst).Scan(&holder, &existing)
+	err := s.Pool.QueryRow(ctx, "select name from connectors where kind = 'github' and user_id = $1 and inputs->>'installation_id' = $2", userID, inst).Scan(&existing)
 	if err != nil && !db.IsNoRows(err) {
 		return nil, err
 	}
-	mine := err == nil && holder == userID
-	takeover := false
-	if err == nil && !mine {
-		// An installation whose connecting owner left the organisation may
-		// be taken over by another owner (critic cr-cn-more P1-B).
-		var reason *string
-		if s.Pool.QueryRow(ctx, "select status_reason from connectors where user_id = $1 and name = $2", holder, existing).Scan(&reason) != nil ||
-			reason == nil || *reason != ReasonOwnerLeft || in.Code == "" {
-			return nil, refuse(http.StatusConflict, "installation_taken", "Another repose account has connected that installation. Disconnect it there first.")
-		}
-		takeover = true
-	}
+	mine := err == nil
 	ins, err := s.GitHub.Installation(ctx, inst)
 	if err != nil {
 		if github.Gone(err) {
@@ -235,17 +356,10 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 	if ins.Org {
 		inputs["org"] = "true"
 	}
-	if mine {
-		// A refresh without a code keeps the owner who connected it.
-		if r, err := s.byName(ctx, s.Pool, userID, existing); err == nil {
-			inputs["owner"] = r.Inputs["owner"]
-		}
-	}
-	ij, _ := json.Marshal(inputs)
 	if in.Code == "" {
 		// A change of repositories made on GitHub, back without a code:
-		// only an installation this account owns already is refreshed,
-		// and its repositories stay as the owner's last sign-in read them.
+		// only an installation this account has connected is refreshed,
+		// its repositories read again with the stored sign-in.
 		if !mine {
 			return nil, refuse(http.StatusBadRequest, "invalid", "GitHub did not send the sign-in back. Install the app again from this page.")
 		}
@@ -253,6 +367,16 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		if err != nil {
 			return nil, err
 		}
+		inputs["owner"] = r.Inputs["owner"]
+		if _, err := s.githubRefreshRepos(ctx, r.ID); err != nil {
+			if errors.Is(err, github.ErrSignInNeeded) {
+				// Broken signin_needed already: the page shows how to
+				// mend it, which needs a code.
+				return s.Get(ctx, userID, existing)
+			}
+			return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
+		}
+		ij, _ := json.Marshal(inputs)
 		cache, cerr := s.check(withCheckUser(ctx, userID), r.ID, cn.KindGitHub, inputs, nil)
 		if cerr != nil {
 			return nil, cerr
@@ -264,43 +388,52 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		s.pushUser(ctx, userID)
 		return s.Get(ctx, userID, existing)
 	}
-	login, repos, err := s.GitHub.Owner(ctx, in.Code, ins)
+	auth, err := s.GitHub.Connect(ctx, in.Code, ins)
 	switch {
 	case errors.Is(err, github.ErrNotYours):
-		return nil, refuse(http.StatusForbidden, "forbidden", "Only the GitHub account the app is installed on, or an owner of that organisation, can connect it.")
-	case errors.Is(err, github.ErrNeedsMembers):
-		return nil, refuse(http.StatusBadRequest, "invalid", "Repose's GitHub app may not read "+ins.Account+"'s members yet. An owner approves its new permissions in the organisation's settings on GitHub, under GitHub Apps; then connect again.")
+		return nil, refuse(http.StatusForbidden, "forbidden", "Your GitHub account cannot see that installation. Ask an owner of "+ins.Account+" to give you access to it on GitHub.")
 	case err != nil:
 		var ge *github.Error
 		if errors.As(err, &ge) && ge.Status == http.StatusUnauthorized {
 			return nil, refuse(http.StatusBadRequest, "invalid", "GitHub did not accept the sign-in. Install the app again from this page.")
 		}
-		return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
-	case len(repos) == 0:
-		return nil, refuse(http.StatusBadRequest, "invalid", "That installation has no repository. Pick at least one on GitHub.")
-	}
-	inputs["owner"] = login
-	ij, _ = json.Marshal(inputs)
-	rj, _ := json.Marshal(repos)
-	ctx = context.WithValue(ctx, setupReposKey{}, repos)
-	if takeover {
-		if err := s.Disconnect(ctx, holder, existing, false); err != nil {
-			return nil, err
+		if ge == nil {
+			s.log().Error("github connect failed", "event", "connector_connect", "kind", "github", "err", err.Error())
 		}
-		s.log().Info("github installation taken over by another owner", "event", "connector_disconnect", "kind", "github")
+		return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
+	case len(auth.Repos) == 0:
+		_ = s.GitHub.Revoke(context.WithoutCancel(ctx), auth.Token.Access)
+		return nil, refuse(http.StatusBadRequest, "invalid", "You reach no repository in that installation. Pick at least one on GitHub.")
 	}
+	inputs["owner"] = auth.Login
+	ij, _ := json.Marshal(inputs)
+	rj, _ := json.Marshal(auth.Repos)
+	ctx = context.WithValue(ctx, setupAuthKey{}, auth)
 	if mine {
 		r, err := s.byName(ctx, s.Pool, userID, existing)
 		if err != nil {
 			return nil, err
 		}
+		old, _ := s.openGitHubUser(ctx, s.Pool, r.ID, false)
 		cache, cerr := s.check(withCheckUser(ctx, userID), r.ID, cn.KindGitHub, inputs, nil)
 		if cerr != nil {
 			return nil, cerr
 		}
-		if _, err := s.Pool.Exec(ctx, `update connectors set inputs = $2, github_repos = $4, mcp_cache = coalesce($3, mcp_cache), status = 'ok', status_reason = null,
-			notified_at = null, status_at = case when status <> 'ok' then now() else status_at end, checked_at = now() where id = $1`, r.ID, ij, nullJSON(cache), rj); err != nil {
+		err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+			if _, err := tx.Exec(ctx, `update connectors set inputs = $2, github_repos = $4, mcp_cache = coalesce($3, mcp_cache), status = 'ok', status_reason = null,
+				notified_at = null, status_at = case when status <> 'ok' then now() else status_at end, checked_at = now() where id = $1`, r.ID, ij, nullJSON(cache), rj); err != nil {
+				return err
+			}
+			if err := s.sealGitHubUser(ctx, tx, userID, r.ID, &auth.Token, true); err != nil {
+				return err
+			}
+			return setGitHubApp(ctx, tx, userID)
+		})
+		if err != nil {
 			return nil, err
+		}
+		if old != nil {
+			_ = s.GitHub.Revoke(context.WithoutCancel(ctx), old.Access)
 		}
 		s.pushUser(ctx, userID)
 		return s.Get(ctx, userID, existing)
@@ -330,17 +463,17 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		return nil, err
 	}
 	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
-		// One installation, one repose account, even when two connect it
-		// at once.
-		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock(hashtext('repose-github-installation:' || $1))", inst); err != nil {
+		// One installation once per repose account, even when two tabs
+		// connect it at once.
+		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock(hashtext('repose-github-installation:' || $1 || ':' || $2))", userID.String(), inst); err != nil {
 			return err
 		}
 		var taken bool
-		if err := tx.QueryRow(ctx, "select exists (select 1 from connectors where kind = 'github' and inputs->>'installation_id' = $1)", inst).Scan(&taken); err != nil {
+		if err := tx.QueryRow(ctx, "select exists (select 1 from connectors where kind = 'github' and user_id = $1 and inputs->>'installation_id' = $2)", userID, inst).Scan(&taken); err != nil {
 			return err
 		}
 		if taken {
-			return refuse(http.StatusConflict, "installation_taken", "Another repose account has connected that installation. Disconnect it there first.")
+			return refuse(http.StatusConflict, "installation_taken", "You have connected that installation already.")
 		}
 		if err := s.checkName(ctx, tx, userID, cn.KindGitHub, name); err != nil {
 			return err
@@ -354,13 +487,42 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 			values ($1, $2, $3, 'github', $4, $5, $6, $7, 'ok', $8, $8)`, id, userID, name, ij, rj, nullJSON(cache), others == 0, now); err != nil {
 			return err
 		}
+		if err := s.sealGitHubUser(ctx, tx, userID, id, &auth.Token, false); err != nil {
+			return err
+		}
+		if err := setGitHubApp(ctx, tx, userID); err != nil {
+			return err
+		}
 		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_connect", id.String(), map[string]any{"kind": "github"})
 		return err
 	})
 	if err != nil {
+		_ = s.GitHub.Revoke(context.WithoutCancel(ctx), auth.Token.Access)
 		return nil, err
 	}
 	s.log().Info("connector connected", "event", "connector_connect", "connector_id", id.String(), "kind", "github")
 	s.pushUser(ctx, userID)
 	return s.Get(ctx, userID, name)
+}
+
+// githubRefreshRepos reads the installation's repositories the connecting
+// user reaches again, with their stored sign-in, and keeps them.
+func (s *Service) githubRefreshRepos(ctx context.Context, connectorID uuid.UUID) ([]github.Repo, error) {
+	var inst string
+	if err := s.Pool.QueryRow(ctx, "select inputs->>'installation_id' from connectors where id = $1", connectorID).Scan(&inst); err != nil {
+		return nil, err
+	}
+	parent, err := s.githubParent(ctx, connectorID, false)
+	if err != nil {
+		return nil, err
+	}
+	repos, err := s.GitHub.UserRepos(ctx, parent, inst)
+	if err != nil {
+		return nil, err
+	}
+	rj, _ := json.Marshal(repos)
+	if _, err := s.Pool.Exec(ctx, "update connectors set github_repos = $2 where id = $1", connectorID, rj); err != nil {
+		return nil, err
+	}
+	return repos, nil
 }

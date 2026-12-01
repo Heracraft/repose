@@ -135,12 +135,17 @@ func (f *Fake) SetConnectorsEnabled(userID string, on bool) {
 }
 
 // SetConnectorBroken marks the account's connector broken, as the api
-// does when the provider refuses its token.
+// does when the provider refuses its token: auth_failed, or for GitHub
+// signin_needed, a user token GitHub would not refresh (I-1874).
 func (f *Fake) SetConnectorBroken(userID, name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if c := f.connectorByName(userID, name); c != nil {
-		c.Status, c.StatusReason, c.StatusAt = cn.StatusBroken, "auth_failed", time.Now().UTC()
+		reason := "auth_failed"
+		if c.Kind == string(cn.KindGitHub) {
+			reason = reasonSigninNeeded
+		}
+		c.Status, c.StatusReason, c.StatusAt = cn.StatusBroken, reason, time.Now().UTC()
 	}
 }
 
@@ -183,7 +188,6 @@ func init() {
 	statusOf["connector_not_allowed"] = http.StatusForbidden
 	statusOf["connector_broken"] = http.StatusConflict
 	statusOf["not_running"] = http.StatusConflict
-	statusOf["installation_taken"] = http.StatusConflict
 	statusOf["connector_tokens_live"] = http.StatusConflict
 }
 
@@ -262,6 +266,8 @@ func (f *Fake) connectorView(c *FakeConnector) FakeConnector {
 		v.HasEnv = len(d.Env) > 0
 		if c.Status == cn.StatusBroken {
 			switch {
+			case c.StatusReason == reasonSigninNeeded:
+				v.Next = d.Title + " needs you to sign in again. Open " + cn.SettingsURL + "/" + c.Name + " and select Sign in to GitHub."
 			case c.StatusReason == "setup":
 				v.Next = "Not set up yet. Make the setup in " + d.Title + " from " + cn.SettingsURL + "/" + c.Name + ", add what it gives you there (or with --input), and check again."
 			case d.Method == cn.MethodFederate:
@@ -529,6 +535,19 @@ func (f *Fake) deleteConnector(w http.ResponseWriter, r *http.Request) *apiError
 			break
 		}
 	}
+	// The last GitHub connector gone takes app mode to none, never to
+	// login: a side effect never turns the broad login on (I-1872).
+	if c.Kind == string(cn.KindGitHub) && u.GhMode == ghModeApp {
+		last := true
+		for _, o := range f.cstate().byUser[u.ID] {
+			if o.Kind == string(cn.KindGitHub) {
+				last = false
+			}
+		}
+		if last {
+			u.GhMode = ghModeNone
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -554,6 +573,9 @@ func (f *Fake) checkConnector(w http.ResponseWriter, r *http.Request) *apiError 
 			c.Status, c.StatusReason = cn.StatusBroken, "check_failed"
 		}
 		return errf("connector_check_failed", "%s", federatedRefusal(d.Kind)).withDetail(map[string]any{"scope": "viewer"})
+	}
+	if c.Status == cn.StatusBroken && c.StatusReason == reasonSigninNeeded {
+		return errf("connector_check_failed", "GitHub needs you to sign in again.").withDetail(map[string]any{"reason": reasonSigninNeeded})
 	}
 	if c.Status == cn.StatusBroken && c.StatusReason == "auth_failed" && d.HasParent {
 		return errf("connector_check_failed", "%s refused the token. Check that it is valid and has the permissions the steps name.", d.Title).withDetail(map[string]any{"reason": "upstream_auth_failed", "status": 401})
@@ -615,6 +637,11 @@ func (f *Fake) putConnectorStanding(w http.ResponseWriter, r *http.Request) *api
 	}
 	if e := decodeBody(r, &body, false); e != nil {
 		return e
+	}
+	if len(body.Standing) > 0 {
+		if e := f.ghModeOff(c); e != nil {
+			return e
+		}
 	}
 	d := cn.Lookup(cn.Kind(c.Kind))
 	for i := range body.Standing {
@@ -745,6 +772,9 @@ func (f *Fake) createProjectGrant(w http.ResponseWriter, r *http.Request) *apiEr
 	}
 	if body.DurationS < 60 || body.DurationS > cn.MaxGrantSeconds {
 		return invalid("A grant lasts between a minute and 24 hours.")
+	}
+	if e := f.ghModeOff(c); e != nil {
+		return e
 	}
 	if c.Status == cn.StatusBroken {
 		return errf("connector_broken", "The %s connector's token stopped working. Replace it first.", c.Name)

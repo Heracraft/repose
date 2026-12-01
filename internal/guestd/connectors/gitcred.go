@@ -21,9 +21,12 @@ import (
 // helpers in order: `repose-mcp git-credential NAME` answers only for a
 // repository its installation reaches (the `repositories` file), with the
 // token read from the `token` file at each call, and prints nothing for
-// any other, so git asks the next helper, `gh` with the user's own login.
-// useHttpPath gives the helper the repository's path. No GH_TOKEN is set,
-// so gh keeps the carried login.
+// any other, so git asks the next helper, `gh`. useHttpPath gives the
+// helper the repository's path. No GH_TOKEN is set. In `login` mode gh
+// answers with the login carried from the laptop; in App mode (DECISIONS
+// I-1872) nothing is carried, and gh answers with the token of the
+// delivery that carries `gh-user`, whose hosts.yml dev's
+// ~/.config/gh/hosts.yml links to (ghhosts.go).
 
 // GitConfigName is the file under the connectors directory the base's
 // /etc/gitconfig includes.

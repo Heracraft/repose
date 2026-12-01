@@ -38,6 +38,10 @@ func (s *Server) postGitHubSetup(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	// Connecting sets App mode, which keeps a GH_TOKEN off the machines.
+	if err := s.pushGitHubToken(r.Context(), userFrom(r.Context()).ID); err != nil {
+		return err
+	}
 	writeJSON(w, http.StatusOK, v)
 	return nil
 }

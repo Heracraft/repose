@@ -72,12 +72,14 @@ func (f *Fake) githubInstallURL(w http.ResponseWriter, r *http.Request) *apiErro
 	return nil
 }
 
-// githubSetup connects the installation GitHub sent back. As the api
-// refuses: a malformed id is invalid; a code starting "other" is a GitHub
-// user who does not own the installation (forbidden); an installation
-// another account holds is installation_taken; without a code only an
-// installation this account holds is refreshed. A second setup of the
-// same installation refreshes the connector.
+// githubSetup connects the installation GitHub sent back, acting as the
+// user who connects it (I-1874). As the api refuses: a malformed id is
+// invalid; a code starting "other" is a GitHub user who cannot reach the
+// installation (forbidden); without a code only an installation this
+// account holds is refreshed, and one broken signin_needed stays broken.
+// Another repose account may hold the same installation. A second setup
+// of the same installation refreshes the connector. A setup with a code
+// sets the account's GitHub mode to app (I-1872).
 func (f *Fake) githubSetup(w http.ResponseWriter, r *http.Request) *apiError {
 	u := userFrom(r)
 	if e := f.connectorsGate(u); e != nil {
@@ -94,13 +96,6 @@ func (f *Fake) githubSetup(w http.ResponseWriter, r *http.Request) *apiError {
 	if body.InstallationID == "" || strings.Trim(body.InstallationID, "0123456789") != "" {
 		return invalid("GitHub did not send the installation back. Install the app again from this page.")
 	}
-	for owner, cs := range f.cstate().byUser {
-		for _, c := range cs {
-			if owner != u.ID && c.Kind == string(cn.KindGitHub) && c.Inputs["installation_id"] == body.InstallationID {
-				return errf("installation_taken", "Another repose account has connected that installation. Disconnect it there first.")
-			}
-		}
-	}
 	mine := false
 	for _, c := range f.cstate().byUser[u.ID] {
 		if c.Kind == string(cn.KindGitHub) && c.Inputs["installation_id"] == body.InstallationID {
@@ -111,15 +106,24 @@ func (f *Fake) githubSetup(w http.ResponseWriter, r *http.Request) *apiError {
 		return invalid("GitHub did not send the sign-in back. Install the app again from this page.")
 	}
 	if strings.HasPrefix(body.Code, "other") {
-		return errf("forbidden", "Only the GitHub account the app is installed on, or an owner of that organisation, can connect it.")
+		return errf("forbidden", "Your GitHub account can't reach that installation.")
+	}
+	// Connecting with GitHub's code makes the app what the machines use.
+	connected := func(c *FakeConnector) *apiError {
+		if body.Code != "" {
+			f.setGhMode(u, ghModeApp)
+		}
+		writeJSON(w, http.StatusOK, f.connectorView(c))
+		return nil
 	}
 	d := cn.Lookup(cn.KindGitHub)
 	now := time.Now().UTC()
 	for _, c := range f.cstate().byUser[u.ID] {
 		if c.Kind == string(cn.KindGitHub) && c.Inputs["installation_id"] == body.InstallationID {
-			c.Status, c.StatusReason, c.StatusAt, c.CheckedAt = cn.StatusOK, "", now, &now
-			writeJSON(w, http.StatusOK, f.connectorView(c))
-			return nil
+			if body.Code != "" || c.StatusReason != reasonSigninNeeded {
+				c.Status, c.StatusReason, c.StatusAt, c.CheckedAt = cn.StatusOK, "", now, &now
+			}
+			return connected(c)
 		}
 	}
 	var taken []string
@@ -146,6 +150,5 @@ func (f *Fake) githubSetup(w http.ResponseWriter, r *http.Request) *apiError {
 		}
 	}
 	f.cstate().byUser[u.ID] = append(f.cstate().byUser[u.ID], c)
-	writeJSON(w, http.StatusOK, f.connectorView(c))
-	return nil
+	return connected(c)
 }

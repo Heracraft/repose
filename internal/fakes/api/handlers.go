@@ -119,10 +119,12 @@ type notifyView struct {
 	HoldSeconds int `json:"hold_seconds"`
 }
 
-// githubView is GET /me's github (I-1340, I-1342): whether a laptop may
-// copy the account's GitHub CLI login, and what GitHub said about its
-// GH_TOKEN. Never the token.
+// githubView is GET /me's github (I-1340, I-1342, I-1872): how the
+// machines reach GitHub, whether a laptop may copy the account's GitHub
+// CLI login (login_copy, kept for one release as mode == "login"), and
+// what GitHub said about its GH_TOKEN. Never the token.
 type githubView struct {
+	Mode           string     `json:"mode"`
 	LoginCopy      bool       `json:"login_copy"`
 	TokenExpiresAt *time.Time `json:"token_expires_at"`
 }
@@ -138,7 +140,7 @@ func (f *Fake) meOf(u *userRec) meView {
 		Billing:  f.meBilling(),
 		Limits:   f.meLimits(),
 		Notify:   notifyView{Email: u.NotifyEmail, HoldSeconds: u.NotifyHoldSeconds},
-		GitHub:   githubView{LoginCopy: u.GhLoginCopy, TokenExpiresAt: u.GhTokenExpiresAt},
+		GitHub:   githubView{Mode: u.GhMode, LoginCopy: u.GhMode == ghModeLogin, TokenExpiresAt: u.GhTokenExpiresAt},
 		Waitlist: f.bill.waitlist, NewMachineRuntime: "nix"}
 	if f.defaultRuntime == "erofs" {
 		v.NewMachineRuntime = "erofs"
@@ -189,6 +191,7 @@ func (f *Fake) patchMe(w http.ResponseWriter, r *http.Request) *apiError {
 			SlackChannel json.RawMessage `json:"slack_channel"`
 		} `json:"notify"`
 		GitHub *struct {
+			Mode           *string         `json:"mode"`
 			LoginCopy      *bool           `json:"login_copy"`
 			TokenExpiresAt json.RawMessage `json:"token_expires_at"`
 		} `json:"github"`
@@ -247,18 +250,32 @@ func (f *Fake) patchMe(w http.ResponseWriter, r *http.Request) *apiError {
 		}
 	}
 	if body.GitHub != nil {
-		if body.GitHub.LoginCopy != nil {
-			u.GhLoginCopy = *body.GitHub.LoginCopy
-		}
+		var expires *time.Time
 		if len(body.GitHub.TokenExpiresAt) > 0 {
-			var t *time.Time
-			if err := json.Unmarshal(body.GitHub.TokenExpiresAt, &t); err != nil {
+			if err := json.Unmarshal(body.GitHub.TokenExpiresAt, &expires); err != nil {
 				return invalid("token_expires_at must be a time or null")
 			}
-			if t != nil && (t.Before(time.Now().Add(-24*time.Hour)) || t.After(time.Now().AddDate(10, 0, 0))) {
+			if expires != nil && (expires.Before(time.Now().Add(-24*time.Hour)) || expires.After(time.Now().AddDate(10, 0, 0))) {
 				return invalid("token_expires_at is not a plausible expiry")
 			}
-			u.GhTokenExpiresAt = t
+		}
+		// The mode is checked before anything is written, so a refused
+		// PATCH changes nothing.
+		mode := u.GhMode
+		switch {
+		case body.GitHub.Mode != nil:
+			mode = *body.GitHub.Mode
+		case body.GitHub.LoginCopy != nil && *body.GitHub.LoginCopy:
+			mode = ghModeLogin
+		case body.GitHub.LoginCopy != nil && u.GhMode != ghModeApp:
+			mode = ghModeNone
+		}
+		if e := f.checkGhMode(u, mode); e != nil {
+			return e
+		}
+		f.setGhMode(u, mode)
+		if len(body.GitHub.TokenExpiresAt) > 0 {
+			u.GhTokenExpiresAt = expires
 		}
 	}
 	writeJSON(w, http.StatusOK, f.meOf(u))

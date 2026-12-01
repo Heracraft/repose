@@ -67,13 +67,19 @@ export type ErrorCode =
 	| 'connector_not_allowed'
 	| 'connector_broken'
 	| 'not_running'
-	| 'connector_tokens_live';
+	| 'connector_tokens_live'
+	// The account's GitHub mode (DECISIONS I-1872).
+	| 'github_not_connected'
+	| 'github_mode_off';
 
 export interface ApiErrorBody {
 	code: ErrorCode;
 	message: string;
 	detail?: Record<string, unknown>;
 }
+
+/** How machines reach GitHub (DECISIONS I-1872): one per account. */
+export type GitHubMode = 'login' | 'app' | 'none';
 
 export interface Me {
 	/** What a new machine runs (I-1762): its agents follow it. */
@@ -129,13 +135,16 @@ export interface Me {
 		hold_seconds?: number;
 	};
 	/**
-	 * The account's GitHub answer (I-1340, I-1342). Absent from an api
-	 * before it, which means the laptops copy the gh login as they
-	 * always have.
+	 * The account's GitHub answer (I-1340, I-1342, I-1872). Absent from
+	 * an api before it, which means the laptops copy the gh login as
+	 * they always have.
 	 */
 	github?: {
-		/** Whether a laptop may copy this account's GitHub CLI login
-		 * into its machines. It can only subtract: a laptop that has
+		/** How machines reach GitHub: the laptop's gh login, repose's
+		 * GitHub App acting as the user, or neither. Absent from an api
+		 * before I-1872; login_copy then decides. */
+		mode?: GitHubMode;
+		/** mode === 'login', kept for one release. A laptop that has
 		 * turned the copy off stays off whatever this says. */
 		login_copy: boolean;
 		/** What GitHub said about the account's GH_TOKEN when it was

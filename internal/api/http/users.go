@@ -9,9 +9,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/notify"
 	"github.com/heracraft/repose/internal/api/ops"
+	"github.com/heracraft/repose/internal/api/secrets"
 	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/billing"
 	"github.com/heracraft/repose/internal/db"
@@ -71,16 +74,70 @@ func gchatJSON(u *store.User) any {
 	return map[string]any{"space": notify.GChatSpace(*u.GChatURL), "broken_at": broken}
 }
 
-// githubJSON is GET /me's github (DECISIONS I-1340, I-1342): whether a
-// laptop may copy this account's GitHub CLI login, and what GitHub said
-// about the GH_TOKEN the account stored. Never the token, which is a
-// secret and is only ever written.
+// githubJSON is GET /me's github (DECISIONS I-1340, I-1342, I-1872): the
+// mode the machines use for GitHub; login_copy, kept for one release for
+// a CLI that reads only it, is whether a laptop may copy the gh login;
+// and what GitHub said about the GH_TOKEN the account stored. Never the
+// token, which is a secret and is only ever written.
 func githubJSON(u *store.User) any {
 	var expires any
 	if u.GhTokenExpiresAt != nil {
 		expires = u.GhTokenExpiresAt.UTC()
 	}
-	return map[string]any{"login_copy": u.GhLoginCopy, "token_expires_at": expires}
+	mode := u.GitHubMode
+	if mode == "" {
+		mode = "login"
+	}
+	return map[string]any{"mode": mode, "login_copy": mode == "login", "token_expires_at": expires}
+}
+
+// setGitHubMode is PATCH /me's github mode (DECISIONS I-1872). The App
+// mode needs the connectors service, which checks for a working GitHub
+// connector and ends or issues grants; without it only login and none
+// are taken.
+func (s *Server) setGitHubMode(ctx context.Context, userID uuid.UUID, mode string) error {
+	if s.d.Connectors != nil {
+		if err := s.d.Connectors.SetGitHubMode(ctx, userID, mode); err != nil {
+			return err
+		}
+		return s.pushGitHubToken(ctx, userID)
+	}
+	switch mode {
+	case "login", "none":
+		_, err := s.d.Pool.Exec(ctx, "update users set github_mode = $2 where id = $1", userID, mode)
+		return err
+	case "app":
+		return errf("github_not_connected", "Connect GitHub first, in Settings, Connectors.")
+	}
+	return errf("invalid", "mode is login, app or none")
+}
+
+// pushGitHubToken queues UpdateSecrets for each running project of the
+// account that has a GH_TOKEN, its own or the account's, after the GitHub
+// mode may have changed: App mode keeps that secret off the machine
+// (DECISIONS I-1872).
+func (s *Server) pushGitHubToken(ctx context.Context, userID uuid.UUID) error {
+	rows, err := s.d.Pool.Query(ctx, `select p.id from projects p where p.user_id = $1 and p.state = 'running' and p.destroyed_at is null
+		and (exists (select 1 from secrets x where x.project_id = p.id and x.name = $2)
+		     or exists (select 1 from account_secrets a where a.user_id = p.user_id and a.name = $2))`, userID, secrets.GitHubTokenName)
+	if err != nil {
+		return err
+	}
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		pid := id
+		if _, err := s.enqueue(ctx, ops.NewOp{Kind: ops.KindUpdateSecrets, ProjectID: &pid, Phases: ops.PlanUpdateSecrets()}, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) getMe(w http.ResponseWriter, r *http.Request) error {
@@ -124,8 +181,13 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 			HoldSeconds *int `json:"hold_seconds"`
 		} `json:"notify"`
 		// GitHub is the account's answer to what its machines use for
-		// GitHub (I-1340, I-1342). Absent keys are left alone.
+		// GitHub (I-1340, I-1342, I-1872). Absent keys are left alone.
 		GitHub *struct {
+			// Mode is login, app or none; app needs a working GitHub
+			// connector.
+			Mode *string `json:"mode"`
+			// LoginCopy is the older switch: true is login, false none
+			// (an account on the App stays there).
 			LoginCopy *bool `json:"login_copy"`
 			// TokenExpiresAt is what GitHub said about the GH_TOKEN the
 			// client has just stored; null clears it. Only `repose
@@ -210,8 +272,17 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	if body.GitHub != nil {
-		if body.GitHub.LoginCopy != nil {
-			if _, err := s.d.Pool.Exec(r.Context(), "update users set gh_login_copy = $2 where id = $1", u.ID, *body.GitHub.LoginCopy); err != nil {
+		mode := ""
+		switch {
+		case body.GitHub.Mode != nil:
+			mode = *body.GitHub.Mode
+		case body.GitHub.LoginCopy != nil && *body.GitHub.LoginCopy:
+			mode = "login"
+		case body.GitHub.LoginCopy != nil && u.GitHubMode != "app":
+			mode = "none"
+		}
+		if mode != "" {
+			if err := s.setGitHubMode(r.Context(), u.ID, mode); err != nil {
 				return err
 			}
 		}
