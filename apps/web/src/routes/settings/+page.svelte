@@ -297,8 +297,7 @@
 							{/if}
 						</p>
 						<p class="field-note">
-							Repositories you pick, with tokens that last an hour. Works with the login copy on or
-							off.
+							Reaches the repositories you pick, with the login copy on or off.
 						</p>
 					</div>
 				</div>

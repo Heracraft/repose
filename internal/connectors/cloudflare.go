@@ -39,7 +39,7 @@ func init() {
 			{Name: "CLOUDFLARE_API_TOKEN", Value: "{token}"},
 			{Name: "CLOUDFLARE_ACCOUNT_ID", Value: "{input:account_id}"},
 		},
-		Warning: "This token can make tokens with any permission. Repose keeps it sealed and gives machines only narrower ones.",
+		Warning: "Machines never get this token, only narrower ones made from it.",
 		Steps: []string{
 			"In Cloudflare, Manage Account, Account API Tokens: create a token with Account API Tokens Edit and no IP filter.",
 		},

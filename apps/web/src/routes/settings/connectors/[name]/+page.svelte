@@ -177,7 +177,7 @@
 		projectsError = undefined;
 		if (narrow && chosen.length === 0) {
 			projectsError =
-				"Tick at least one project, or untick 'Only some projects may use it' to let every project use it.";
+				"Tick at least one project.";
 			return;
 		}
 		const keep = (id: string) => !narrow || chosen.includes(id);
@@ -331,25 +331,24 @@
 				>
 					<p>
 						{#if c.status_reason === 'setup' && c.kind === 'azure'}
-							Not set up yet. Add the federated credentials below to each identity, wait a few
-							minutes, and check again.
+							Not set up yet. Add the credentials below to each identity, then check again in a few
+							minutes.
 						{:else if c.status_reason === 'setup' && c.kind === 'gcp'}
-							Not set up yet. Make the pool's provider with the commands below, and check again.
+							Not set up yet. Run the commands below, then check again.
 						{:else if c.status_reason === 'setup'}
-							Not set up yet. Make the roles with the template below, paste their ARNs under Manage,
-							Change details, and check again.
+							Not set up yet. Create the roles with the template below, then paste their ARNs under
+							Change details.
 						{:else if c.status_reason === 'owner_left'}
-							The GitHub account that connected this is no longer an owner of {c.inputs.account}.
-							Another owner can connect it again.
+							Whoever connected this is no longer an owner of {c.inputs.account}. Another owner needs to
+							connect it again.
 						{:else if c.status_reason === 'needs_members'}
-							GitHub does not let repose's app read {c.inputs.account}'s owners yet. An owner
-							approves its new permissions on GitHub, then check again.
+							An owner of {c.inputs.account} needs to approve the app's new permissions on GitHub.
 						{:else if c.method === 'federate'}
-							{c.title} refused this connector's roles. Check them below, then check again.
+							{c.title} refused the roles. Check them below.
 						{:else if c.status_reason === 'check_failed'}
 							The last check failed. Replace the token or check again.
 						{:else}
-							{c.title} refused the token. Machines cannot use this connector until you replace it.
+							{c.title} refused the token. Replace it to keep using this connector.
 						{/if}
 					</p>
 					<div class="banner-actions">
@@ -428,7 +427,7 @@
 							Turn on MCP in {c.title} for tools. Agents reach its API at <code>$COOLIFY_URL</code>
 							until then.
 						{:else}
-							{c.tools.length > 0 ? c.tools.join(', ') : 'Listed once a machine has used it'}
+							{c.tools.length > 0 ? c.tools.join(', ') : 'Shown after first use'}
 						{/if}
 					</dd>
 				</div>
@@ -464,18 +463,6 @@
 				<div class="hk-section-head">
 					<h2 id="setup-h" class="hk-h2-app">Setup in {c.title}</h2>
 				</div>
-				<p class="lede">
-					{#if c.kind === 'azure'}
-						Each scope's identity trusts only its own subject, so a viewer grant cannot act as the
-						editor identity.
-					{:else if c.kind === 'gcp'}
-						Each scope's principal is its own subject, so a viewer grant gets only the viewer's
-						roles.
-					{:else}
-						Each scope's role trusts only its own subject, so a viewer grant cannot take the editor
-						role.
-					{/if}
-				</p>
 				<dl class="hk-facts">
 					<div>
 						<dt>Identity provider</dt>
@@ -502,11 +489,11 @@
 				{#if setup.template}
 					<h3 class="hk-h4 tpl-h">CloudFormation template</h3>
 					<p class="lede">
-						Save it as a file and create a stack from it in the
+						Create a stack from it in the
 						<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- an AWS console URL -->
 						<a class="hk-link" href={setup.console_url} target="_blank" rel="noopener noreferrer"
 							>CloudFormation console</a
-						>. Then paste the role ARNs it prints under Manage, Change details, and check again.
+						>, then paste the role ARNs under Change details.
 					</p>
 					<p class="dl">
 						<a
@@ -529,16 +516,14 @@
 					<h3 class="hk-h4 tpl-h">{setup.commands_title}</h3>
 					<p class="lede">
 						{#if c.kind === 'azure'}
-							Run these where you are signed in to your tenant with <code>az login</code>, or add
-							the same values in the
+							Run these after <code>az login</code>, or do the same in the
 						{:else}
-							Run these where you are signed in with <code>gcloud auth login</code>, or make the
-							same in the
+							Run these after <code>gcloud auth login</code>, or do the same in the
 						{/if}
 						<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- a cloud console URL -->
 						<a class="hk-link" href={setup.console_url} target="_blank" rel="noopener noreferrer"
 							>{c.kind === 'azure' ? 'Azure portal' : 'Google Cloud console'}</a
-						>. Then check again.
+						>.
 					</p>
 					<CodeBlock
 						code={setup.commands}
@@ -556,7 +541,7 @@
 				<h2 id="grants-h" class="hk-h2-app">Grants</h2>
 			</div>
 			{#if live.length === 0}
-				<div class="hk-empty-row"><h3 class="hk-empty-title">No live grants.</h3></div>
+				<div class="hk-empty-row"><h3 class="hk-empty-title">None right now.</h3></div>
 			{:else}
 				<table class="hk-table list" data-testid="live-grants" aria-label="Live grants">
 					<thead>
@@ -660,7 +645,7 @@
 
 			<h3 class="hk-h4 sub-h">Standing grants</h3>
 			<p class="lede">
-				Given to the project's machine at every start, without asking, and renewed while it runs.
+				Allowed at every start, without asking.
 			</p>
 			{#if c.standing.length > 0}
 				<ul class="standing" data-testid="standing">
@@ -736,11 +721,10 @@
 						onchange={(e) => setEnvDefault(e.currentTarget.checked)}
 						data-testid="env-default"
 					/>
-					<span>Default {c.title} connector for command-line tools</span>
+					<span>Default for command-line tools</span>
 				</label>
 				<p class="hint">
-					Its settings go in every shell on the machine. Unticked, another {c.title} connector of yours
-					takes over, if there is one.
+					When you have more than one {c.title} connector, tools on machines use this one.
 				</p>
 			{/if}
 			<div class="row-actions">
@@ -830,8 +814,7 @@
 			{#if confirmDisconnect}
 				<div class="hk-confirm" data-testid="confirm-disconnect">
 					<p>
-						Disconnect <code>{c.name}</code>? Every grant ends now and agents lose its MCP server at
-						their next start.
+						Disconnect <code>{c.name}</code>? Machines lose access now.
 					</p>
 					{#if tokensLeft}
 						<p class="hk-field-error" role="alert" data-testid="tokens-left">

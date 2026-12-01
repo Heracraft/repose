@@ -30,8 +30,8 @@ func init() {
 			{Name: "editor_service_account", Label: "Editor service account", Kind: "text", Clean: gcpServiceAccount},
 		},
 		Scopes: []Scope{
-			{Name: "viewer", Description: "The roles granted to the viewer principal"},
-			{Name: "editor", Description: "The roles granted to the editor principal"},
+			{Name: "viewer", Description: "What the viewer's roles allow"},
+			{Name: "editor", Description: "What the editor's roles allow"},
 		},
 		Env: []EnvVar{
 			{Name: "GOOGLE_APPLICATION_CREDENTIALS", Value: "{dir}/" + GCPCredentialsFile},

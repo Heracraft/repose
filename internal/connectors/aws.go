@@ -21,8 +21,8 @@ func init() {
 			{Name: "region", Label: "Region", Kind: "text", Default: "us-east-1", Clean: awsRegion},
 		},
 		Scopes: []Scope{
-			{Name: "viewer", Description: "The viewer role's permissions"},
-			{Name: "editor", Description: "The editor role's permissions"},
+			{Name: "viewer", Description: "What the viewer role allows"},
+			{Name: "editor", Description: "What the editor role allows"},
 		},
 		Env: []EnvVar{
 			{Name: "AWS_ROLE_ARN", Value: "{role_arn}"},
@@ -40,9 +40,9 @@ func init() {
 			Args:    []string{"mcp-proxy-for-aws==1.8.0", "https://aws-mcp.{region}.api.aws/mcp", "--disable-telemetry"},
 		},
 		Steps: []string{
-			"Connect here. Repose gives this connector an id for AWS to trust.",
-			"On the next page, create the CloudFormation stack. It makes one role per scope.",
-			"Paste the role ARNs the stack prints, and check.",
+			"Connect here first.",
+			"On the next page, create the CloudFormation stack.",
+			"Paste the role ARNs it prints.",
 		},
 	})
 }

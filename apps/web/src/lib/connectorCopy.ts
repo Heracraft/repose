@@ -5,16 +5,13 @@
 
 /** How a machine gets access, one line per kind (ENG-338). */
 export const HOW: Record<string, string> = {
-	aws: 'Nothing stored. Your AWS account trusts repose and gives each machine credentials that last an hour.',
-	azure:
-		'Nothing stored. Your Azure tenant trusts repose and gives each machine credentials that last an hour.',
-	gcp: 'Nothing stored. Your Google Cloud project trusts repose and gives each machine credentials that last an hour.',
-	github: "Each machine gets an hour-long token for the repositories you pick, from repose's GitHub App.",
-	cloudflare:
-		'Each machine gets its own token, limited to its grant and deleted when the grant ends.',
-	grafana:
-		'Each machine gets its own token, used through repose and deleted when the grant ends.',
-	coolify: 'Machines use your token through repose and never see it.'
+	aws: 'No keys stored. Machines get credentials that last an hour.',
+	azure: 'No keys stored. Machines get credentials that last an hour.',
+	gcp: 'No keys stored. Machines get credentials that last an hour.',
+	github: 'Machines get hour-long tokens for the repositories you pick.',
+	cloudflare: 'Each machine gets its own token, deleted when it is done.',
+	grafana: 'Each machine gets its own token, deleted when it is done.',
+	coolify: 'Machines never see your token.'
 };
 
 /** Where to find each value, keyed `kind.input` (and `kind.token`). */
@@ -22,24 +19,20 @@ export const HINT: Record<string, string> = {
 	'coolify.url': 'The address you open Coolify at.',
 	'coolify.token': 'Agents can do what this token allows.',
 	'grafana.url': 'The address you open Grafana at.',
-	'grafana.viewer_service_account_id':
-		'The number at the end of the service account’s address in Grafana.',
-	'grafana.editor_service_account_id':
-		'The number at the end of the service account’s address in Grafana.',
+	'grafana.viewer_service_account_id': 'The number at the end of its URL in Grafana.',
+	'grafana.editor_service_account_id': 'The number at the end of its URL in Grafana.',
 	'grafana.token': 'From a service account with the Admin role.',
-	'cloudflare.account_id': 'On the account’s home page in Cloudflare, under Account ID.',
-	'cloudflare.token': 'With Account API Tokens Edit and no IP filter.',
+	'cloudflare.account_id': 'On your Cloudflare account’s home page.',
 	'azure.tenant_id': 'Microsoft Entra ID, Overview, Tenant ID.',
 	'gcp.audience':
 		'projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER',
-	'gcp.viewer_service_account': 'A service account the viewer scope acts as.',
-	'gcp.editor_service_account': 'A service account the editor scope acts as.',
-	'aws.region': 'Where AWS tools on the machine work by default.',
-	'aws.audience': 'Change only if your identity provider uses another.',
-	'azure.audience': 'Change only if your federated credentials use another.',
+	'gcp.viewer_service_account': 'Machines with viewer access act as this account.',
+	'gcp.editor_service_account': 'Machines with editor access act as this account.',
+	'aws.region': 'Default region for AWS tools on machines.',
+	'aws.audience': 'Leave as is unless your setup uses another.',
+	'azure.audience': 'Leave as is unless your setup uses another.',
 	name: 'Agents see this name.'
 };
-
 /** The provider's console, where a fixed one exists. */
 export const CONSOLE: Record<string, { label: string; href: string }> = {
 	aws: { label: 'AWS console', href: 'https://console.aws.amazon.com/' },

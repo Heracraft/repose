@@ -22,8 +22,8 @@ func init() {
 			{Name: "account", Label: "Account", Kind: "text"},
 		},
 		Scopes: []Scope{
-			{Name: "viewer", Description: "Read code, issues and pull requests, through the MCP server"},
-			{Name: "editor", Description: "Push code and workflows with git, and open and change issues and pull requests"},
+			{Name: "viewer", Description: "Read code, issues and pull requests"},
+			{Name: "editor", Description: "Push code, and open and change issues and pull requests"},
 		},
 		Inject: Inject{Header: "Authorization", Format: "Bearer %s"},
 		MCPURL: GitHubMCPURL,

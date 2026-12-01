@@ -58,8 +58,7 @@
 		</h2>
 	</div>
 	<p class="lede">
-		Connect a provider once, for every project. A machine uses it only under a grant you give, and
-		never holds your long-lived keys.
+		Connect a service once. Agents ask you before they use it.
 	</p>
 	<LoadState
 		status={connectors !== undefined ? 'ready' : loadError ? 'failed' : 'loading'}
