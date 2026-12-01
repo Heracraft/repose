@@ -21,8 +21,10 @@ const RepositoriesFile = "repositories"
 // git runs as a credential helper. For `get` with a host and path the
 // connector reaches, it prints the connector's current token, read from
 // its file at each call so a rotation never touches env. For anything
-// else it prints nothing, and git asks its next helper (the user's own
-// login). It always exits 0, as git expects of a helper with no answer.
+// else it prints nothing, and git asks its next helper: gh, with the
+// login carried from the laptop, or in App mode the token of the delivery
+// that carries `gh-user` (DECISIONS I-1872). It always exits 0, as git
+// expects of a helper with no answer.
 func gitCredential(args []string, stdin io.Reader, stdout io.Writer) int {
 	if len(args) != 2 || !connectors.ValidName(args[0]) {
 		return 0

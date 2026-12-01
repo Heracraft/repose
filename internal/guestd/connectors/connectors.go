@@ -207,7 +207,7 @@ func Validate(list []*hostdv1.ConnectorDelivery) error {
 		files := map[string]bool{}
 		for _, f := range c.GetFiles() {
 			fn := f.GetName()
-			if !fileNameRe.MatchString(fn) || fn == "." || fn == ".." || fn == connectors.SealedFile || fn == envFile || fn == directFile || strings.HasPrefix(fn, ".") {
+			if !fileNameRe.MatchString(fn) || fn == "." || fn == ".." || fn == connectors.SealedFile || fn == envFile || fn == directFile || fn == ghHostsFile || strings.HasPrefix(fn, ".") {
 				return sysdep.Invalid("write connectors: %s has a file with a name outside [a-z0-9_.-]{1,64}", name)
 			}
 			if files[fn] {
@@ -264,8 +264,13 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 	for _, c := range list {
 		anyDefault = anyDefault || c.GetEnvDefault()
 	}
+	ghName, ghHosts := h.ghHostsFor(list)
 	for _, c := range list {
-		e, err := h.writeOne(c)
+		var hosts []byte
+		if c.GetName() == ghName {
+			hosts = ghHosts
+		}
+		e, err := h.writeOne(c, hosts)
 		if err != nil {
 			return err
 		}
@@ -309,6 +314,7 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 	if err := h.writeGitConfig(list); err != nil {
 		return err
 	}
+	h.linkGhHosts(ghName)
 	b, err := json.MarshalIndent(gf, "", "  ")
 	if err != nil {
 		return sysdep.Errf(sysdep.CodeInternal, "encode connectors file: %w", err)
@@ -359,8 +365,9 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 }
 
 // writeOne writes one connector's directory: the sealed child 0400 root,
-// each file and env.json 0400 dev, direct.json 0644 root, and removes files that left.
-func (h *Handler) writeOne(c *hostdv1.ConnectorDelivery) (*Entry, error) {
+// each file, env.json and gh's hosts.yml (when ghHosts is set) 0400 dev,
+// direct.json 0644 root, and removes files that left.
+func (h *Handler) writeOne(c *hostdv1.ConnectorDelivery, ghHosts []byte) (*Entry, error) {
 	d := filepath.Join(h.Dir(), c.GetName())
 	if err := os.MkdirAll(d, 0o755); err != nil {
 		return nil, sysdep.Errf(sysdep.CodeInternal, "create connector directory: %w", err)
@@ -384,6 +391,12 @@ func (h *Handler) writeOne(c *hostdv1.ConnectorDelivery) (*Entry, error) {
 			return nil, sysdep.Errf(sysdep.CodeInternal, "write connector file: %w", err)
 		}
 		keep[f.GetName()] = true
+	}
+	if ghHosts != nil {
+		if err := sysdep.WriteFileAtomic(filepath.Join(d, ghHostsFile), ghHosts, 0o400, h.uid, h.gid); err != nil {
+			return nil, sysdep.Errf(sysdep.CodeInternal, "write gh login: %w", err)
+		}
+		keep[ghHostsFile] = true
 	}
 	env := map[string]string{}
 	for _, e := range c.GetEnv() {
@@ -435,8 +448,12 @@ func (h *Handler) removeAbsent(next map[string]*Entry) (int, error) {
 }
 
 // Restore reads the set back after a guestd restart (proposal §4.6): the
-// files are on the tmpfs, so the listener answers as before.
+// files are on the tmpfs, so the listener answers as before, and dev's
+// link to gh's hosts.yml still resolves. After a boot the tmpfs is empty,
+// so a link into it dangles until the next push; it is removed here, and
+// that push links it again if a delivery still carries `gh-user`.
 func (h *Handler) Restore() {
+	h.unlinkGhHosts(filepath.Join(h.ghConfigDir(), ghHostsFile), true)
 	b, err := os.ReadFile(filepath.Join(h.Dir(), "mcp.json"))
 	if err != nil {
 		return
