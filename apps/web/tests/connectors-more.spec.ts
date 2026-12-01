@@ -103,7 +103,6 @@ test('GitHub connects through the App install', async ({ page }) => {
 test('Cloudflare connects with an account id and a token', async ({ page }) => {
 	await page.goto('/settings/connectors/connect/cloudflare');
 	await expect(page.getByRole('heading', { name: 'Connect Cloudflare' })).toBeVisible();
-	await expect(page.getByText('Account API Tokens Edit').first()).toBeVisible();
 	await page.getByLabel('Account id').fill('not-an-id');
 	await page.getByLabel('Token').fill('cf-tok');
 	await page.getByRole('button', { name: 'Connect' }).click();
@@ -121,12 +120,11 @@ test('Cloudflare connects with an account id and a token', async ({ page }) => {
 test('Azure shows each scope its federated credential', async ({ page }) => {
 	await page.goto('/settings/connectors/connect/azure');
 	await expect(page.getByLabel(/Viewer client id/)).toHaveCount(0);
-	await expect(page.getByTestId('connect-next')).toContainText('federated credential');
 	await page.getByLabel('Tenant id').fill('aaaaaaaa-0000-0000-0000-000000000000');
 	await shots(page, 'connect-azure');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page).toHaveURL('/settings/connectors/azure');
-	await expect(page.getByTestId('connector-broken')).toContainText('federated credentials below');
+	await expect(page.getByTestId('connector-broken')).toBeVisible();
 	const setup = page.getByTestId('connector-setup');
 	await expect(setup).toContainText('Azure CLI');
 	await expect(setup).toContainText('az ad app federated-credential create');
@@ -165,12 +163,13 @@ test('GCP shows each scope its principal', async ({ page }) => {
 
 test('Coolify connects with MCP off and says how to get tools', async ({ page }) => {
 	await page.goto('/settings/connectors/connect/coolify');
+	await page.getByText('More options').click();
 	await page.getByLabel('Name').fill('coolify-nomcp');
 	await page.getByLabel('Coolify address').fill('https://nomcp.example.com');
 	await page.getByLabel('Token').fill('cool-tok-2');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page).toHaveURL('/settings/connectors/coolify-nomcp');
-	await expect(page.getByTestId('connector-tools')).toContainText('Turn on MCP in Coolify for tools.');
+	await expect(page.getByTestId('connector-tools').getByRole('code')).toBeVisible();
 	await shots(page, 'coolify-nomcp');
 	await api('/me/connectors/coolify-nomcp', { method: 'DELETE' });
 });

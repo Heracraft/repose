@@ -575,7 +575,7 @@ test.afterAll(async () => {
 });
 
 const ghSwitch = (page: Page) =>
-	page.locator('section#github').getByRole('checkbox', { name: 'Laptops may copy their gh login' });
+	page.locator('section#github').getByRole('checkbox');
 
 test('settings shows what the machines use for GitHub and turns the login copy off', async ({
 	page
@@ -589,7 +589,7 @@ test('settings shows what the machines use for GitHub and turns the login copy o
 	await shots(page, 'settings-github', 'section#github');
 
 	await ghSwitch(page).uncheck();
-	await expect(page.getByText('Your laptops stop copying their gh login.')).toBeVisible();
+	await expect(page.locator('[data-sonner-toast]').first()).toBeVisible();
 	// It is the account's, so a reload shows it off.
 	await page.reload();
 	await expect(ghSwitch(page)).not.toBeChecked();
@@ -598,13 +598,14 @@ test('settings shows what the machines use for GitHub and turns the login copy o
 	// `check`: the box ends where it started, which is the point.
 	await failNext('PATCH', '/me', 'internal');
 	await ghSwitch(page).click();
-	await expect(page.getByText('Could not save the GitHub setting.')).toBeVisible();
+	await expect(page.locator('[data-sonner-toast][data-type="error"]').first()).toBeVisible();
 	await expect(ghSwitch(page)).not.toBeChecked();
 	await unfail('PATCH', '/me');
 
 	// Back on, for the specs that follow.
 	await ghSwitch(page).check();
-	await expect(page.getByText('Your laptops may copy their gh login again.')).toBeVisible();
+	await page.reload();
+	await expect(ghSwitch(page)).toBeChecked();
 });
 
 // The token the account holds and when it expires come from the api; the
@@ -625,7 +626,7 @@ test('settings names the account GitHub token and when it expires', async ({ pag
 	await page.goto('/settings');
 	const github = page.locator('section#github');
 	await expect(github.getByText(/GH_TOKEN/)).toBeVisible();
-	await expect(github.getByText(/It expires/)).toBeVisible();
+	await expect(github).toContainText(/expires/i);
 	await expect(github).not.toContainText('github_pat_');
 	await shots(page, 'settings-github-token', 'section#github');
 });

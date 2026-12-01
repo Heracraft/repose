@@ -34,6 +34,6 @@ Every scope also gets **Account Resources : Read** when your account lists it, s
 - An MCP server named `cloudflare`, which is Cloudflare's own [MCP server](https://github.com/cloudflare/mcp), reached from the machine with the grant's token.
 - `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in every shell, so `wrangler` uses the grant. The token changes only when a new grant starts.
 
-When the account has two Cloudflare connectors, only the one marked **env default** sets those variables; the other works through its MCP server.
+When the account has two Cloudflare connectors, only the one marked **Default for command-line tools** on its dashboard page sets those variables; the other works through its MCP server.
 
 If Cloudflare refuses the token you gave, the connector shows as broken; replace the token on its page.

@@ -28,4 +28,4 @@ Every repose account's tokens come from the same identity provider, so the provi
 - `GOOGLE_APPLICATION_CREDENTIALS` in every shell, pointing at a credential file the Google Cloud libraries read, and `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` at the same file for `gcloud`. The `gcloud` CLI isn't installed.
 - No MCP server yet. Google's MCP servers are one per service, and repose adds them once they are shown to take these tokens.
 
-When the account has two Google Cloud connectors, only the one marked **env default** sets those variables.
+When the account has two Google Cloud connectors, only the one marked **Default for command-line tools** on its dashboard page sets those variables.

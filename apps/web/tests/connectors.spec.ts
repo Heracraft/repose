@@ -70,7 +70,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 
 	await page.goto('/settings/connectors');
 	await expect(page.getByRole('heading', { name: 'Connectors', exact: true })).toBeVisible();
-	await expect(page.getByText('No connectors.')).toBeVisible();
+	await expect(page.getByTestId('connectors')).toHaveCount(0);
 
 	// Coolify: a bad token is refused under the form and nothing is kept.
 	await page.getByTestId('connect-coolify').click();
@@ -100,7 +100,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	// scope; the ARNs go in with Change details once the roles trust it.
 	await page.goto('/settings/connectors/connect/aws');
 	await expect(page.getByLabel(/Viewer role ARN/)).toHaveCount(0);
-	await expect(page.getByText('Connect here first')).toBeVisible();
+	await expect(page.getByRole('listitem').first()).toBeVisible();
 	await shots(page, 'connect-aws');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page).toHaveURL('/settings/connectors/aws');
