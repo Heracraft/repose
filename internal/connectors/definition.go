@@ -71,6 +71,10 @@ type Input struct {
 	// or "" for the connector.
 	Scope   string
 	Default string
+	// Auto: a scope input repose fills itself when it is left empty (the
+	// Grafana service account, made by the proxy; DECISIONS I-1878). The
+	// scope is usable without it.
+	Auto bool
 	// Clean, when set, checks and rewrites a value after the Kind rule
 	// (a GCP provider name in any of its three spellings; slice D). Its
 	// error is the form's message.
@@ -302,7 +306,7 @@ func (d *Definition) ScopeUsable(s string, inputs map[string]string) bool {
 		return false
 	}
 	for _, inp := range d.Inputs {
-		if inp.Scope == s && inputs[inp.Name] == "" {
+		if inp.Scope == s && !inp.Auto && inputs[inp.Name] == "" {
 			return false
 		}
 	}

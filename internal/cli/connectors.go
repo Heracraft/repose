@@ -247,8 +247,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			"kind takes:\n" + kindHelp(),
 		Example: "  repose connectors add coolify --url https://coolify.example.com\n" +
 			"  op read op://ops/grafana/token | repose connectors add grafana \\\n" +
-			"      --url https://grafana.example.com \\\n" +
-			"      --input viewer_service_account_id=2 --input editor_service_account_id=3\n" +
+			"      --url https://grafana.example.com\n" +
 			"  repose connectors add azure --input tenant_id=\"$AZURE_TENANT_ID\"",
 		Args: connArgs(1, 2, "KIND and an optional NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {

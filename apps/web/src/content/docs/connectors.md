@@ -36,9 +36,10 @@ A Coolify without MCP on still works: the connector's page says "Turn on MCP in 
 
 ### Grafana
 
-1. In Grafana, make two service accounts: one with the Viewer role, one with the Editor role.
-2. Make a token on a service account that may create tokens for those two (Admin, or `serviceaccounts:write`).
-3. Paste the address, the two service accounts' ids and that token.
+1. In Grafana, under **Administration**, **Service accounts**, make a service account with the Admin role and add a token to it.
+2. Paste the address and that token.
+
+On the first grant of each scope, repose makes a service account for it in your Grafana: `repose-viewer` with the Viewer role, `repose-editor` with the Editor role; if one by that name exists with that role, repose uses it. To use service accounts you already have, put their ids under **More options**.
 
 Your Grafana must be on a public `https://` address with a certificate from a public authority. For each grant, repose makes a token on the scope's service account that lasts as long as the grant, and deletes it when the grant ends. Agents get [`mcp-grafana`](https://github.com/grafana/mcp-grafana): its tools are listed before any grant, and it starts on the machine when a grant arrives (a 17 MB download the first time), sending every Grafana request through the connector proxy.
 

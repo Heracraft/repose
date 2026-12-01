@@ -899,9 +899,9 @@
 			{#if editing}
 				<form class="details" onsubmit={saveDetails} data-testid="details-form">
 					{#each Object.keys(draft).concat(c.scopes
-							// GCP's scopes are always ready; its optional service
-							// account per scope can still be added
-							.filter((s) => !s.ready || c?.kind === 'gcp')
+							// GCP's and Grafana's scopes are always ready; their
+							// optional service account per scope can still be added
+							.filter((s) => !s.ready || c?.kind === 'gcp' || c?.kind === 'grafana')
 							.map((s) => `${s.name}_${scopeInput[c?.kind ?? ''] ?? 'service_account_id'}`)
 							.filter((k) => !(k in draft))) as k (k)}
 						<label class="hk-field-label" for={`d-${k}`}>{labelOf(k)}</label>

@@ -26,6 +26,8 @@ type grafanaDouble struct {
 	tokens map[string]map[string]string // sa -> token id -> name
 	keys   map[string]string            // token value -> "sa:id"
 	parent string
+	named  map[string][2]string // service account name -> {id, role}
+	made   int                  // service accounts created
 }
 
 func newGrafana() *grafanaDouble {
@@ -44,6 +46,33 @@ func (g *grafanaDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = io.WriteString(w, `{"dashboards":[]}`)
+		return
+	}
+	if len(parts) == 2 && r.Method == "POST" {
+		var in struct{ Name, Role string }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if _, ok := g.named[in.Name]; ok {
+			w.WriteHeader(400)
+			return
+		}
+		g.made++
+		id := fmt.Sprint(100 + g.made)
+		if g.named == nil {
+			g.named = map[string][2]string{}
+		}
+		g.named[in.Name] = [2]string{id, in.Role}
+		g.tokens[id] = map[string]string{}
+		_, _ = fmt.Fprintf(w, `{"id":%s,"name":%q,"role":%q}`, id, in.Name, in.Role)
+		return
+	}
+	if len(parts) == 3 && parts[2] == "search" {
+		var out []map[string]any
+		for n, a := range g.named {
+			if strings.Contains(n, r.URL.Query().Get("query")) {
+				out = append(out, map[string]any{"id": json.Number(a[0]), "name": n, "role": a[1]})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"serviceAccounts": out})
 		return
 	}
 	if len(parts) < 4 || parts[0] != "api" || parts[1] != "serviceaccounts" || parts[3] != "tokens" {
@@ -162,6 +191,53 @@ func TestGrafanaMintRevokeSweep(t *testing.T) {
 	}
 	if strings.Contains(r.logs.String(), "glsa_") {
 		t.Fatal("a Grafana token reached the log")
+	}
+}
+
+// TestGrafanaAutoAccounts: a connector that names no service accounts
+// mints on repose's own, made once per scope with the scope's role and
+// found again after; sweep and revoke reach them; one with another role
+// is refused (DECISIONS I-1878).
+func TestGrafanaAutoAccounts(t *testing.T) {
+	g := newGrafana()
+	r := newRig(t, g)
+	parent, _ := connectors.SealParent(r.ring.Active().Pub[:], connectors.Parent{ConnectorID: conn1, AccountID: acct, Kind: connectors.KindGrafana,
+		Upstream: r.up.URL, Inject: connectors.InjectSpec{Header: "Authorization", Fmt: "Bearer %s", Token: g.parent}})
+	bind := cpc.Binding{AccountID: acct, ProjectID: proj, GuestID: guest1, ConnectorID: conn1, GrantID: grant1}
+	var handles []string
+	for i, scope := range []string{"viewer", "viewer", "editor"} {
+		st, body := r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "grafana", Scope: scope, Name: connectors.MintName(conn1, grant1, i+1), SecondsToLive: 60, Binding: bind})
+		var mr cpc.MintResponse
+		_ = json.Unmarshal(body, &mr)
+		if st != 200 || mr.Handle == "" {
+			t.Fatalf("mint %s: %d %s", scope, st, body)
+		}
+		handles = append(handles, mr.Handle)
+	}
+	if g.made != 2 || g.named["repose-viewer"][1] != "Viewer" || g.named["repose-editor"][1] != "Editor" {
+		t.Fatalf("accounts made %d: %v", g.made, g.named)
+	}
+	st, body := r.manage(cpc.PathSweep, cpc.SweepRequest{Parent: parent, Kind: "grafana", Prefix: connectors.MintPrefixFor(conn1)})
+	var sr cpc.SweepResponse
+	_ = json.Unmarshal(body, &sr)
+	if st != 200 || len(sr.Children) != 3 {
+		t.Fatalf("sweep: %d %s", st, body)
+	}
+	st, body = r.manage(cpc.PathRevoke, cpc.RevokeRequest{Parent: parent, Kind: "grafana", Handles: handles})
+	var rr cpc.RevokeResponse
+	_ = json.Unmarshal(body, &rr)
+	if st != 200 || len(rr.Revoked) != 3 {
+		t.Fatalf("revoke: %d %s", st, body)
+	}
+	// Not repose's account: refused.
+	g.tokens["7"]["1"] = "owner-made"
+	_, _ = r.manage(cpc.PathRevoke, cpc.RevokeRequest{Parent: parent, Kind: "grafana", Handles: []string{"7:1"}})
+	if g.tokens["7"]["1"] != "owner-made" {
+		t.Fatal("revoked on an account repose does not use")
+	}
+	g.named["repose-editor"] = [2]string{g.named["repose-editor"][0], "Admin"}
+	if st, _ := r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "grafana", Scope: "editor", Name: connectors.MintName(conn1, grant1, 9), SecondsToLive: 60, Binding: bind}); st == 200 {
+		t.Fatal("minted on a repose-editor with another role")
 	}
 }
 

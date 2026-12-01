@@ -149,14 +149,16 @@ func TestDefinitions(t *testing.T) {
 		t.Fatalf("built %v", got)
 	}
 	g := connectors.Lookup(connectors.KindGrafana)
-	if _, err := g.Normalize(map[string]string{"url": "https://grafana.example.com"}); err == nil {
-		t.Fatal("grafana with no service account accepted")
+	// No service account ids: repose makes its own (I-1878).
+	in, err := g.Normalize(map[string]string{"url": "https://grafana.example.com"})
+	if err != nil || !g.ScopeUsable("viewer", in) || !g.ScopeUsable("editor", in) {
+		t.Fatalf("grafana with no ids: %v %v", in, err)
 	}
-	in, err := g.Normalize(map[string]string{"url": "https://grafana.example.com/", "viewer_service_account_id": "7"})
+	in, err = g.Normalize(map[string]string{"url": "https://grafana.example.com/", "viewer_service_account_id": "7"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !g.ScopeUsable("viewer", in) || g.ScopeUsable("editor", in) {
+	if !g.ScopeUsable("viewer", in) || !g.ScopeUsable("editor", in) {
 		t.Fatalf("scopes %v", in)
 	}
 	a := connectors.Lookup(connectors.KindAWS)
