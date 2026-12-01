@@ -695,10 +695,9 @@ func TestFreezeSendsNoStoppingSample(t *testing.T) {
 	}
 }
 
-// The Mac's 6-hour age limit on a rest save (I-1682) stays a Mac's: a
-// Linux frozen machine's save is kept until it wakes or is destroyed
-// (DECISIONS I-1818), however old.
-func TestExpireRestSavesLeavesALinuxFrozenSave(t *testing.T) {
+// A Linux frozen machine's save is kept until it wakes or is destroyed
+// (DECISIONS I-1818), however old: a reconcile leaves a day-old one.
+func TestReconcileKeepsADayOldLinuxFrozenSave(t *testing.T) {
 	fh := newFreezeHarness(t)
 	fh.create(gid1)
 	fh.pauseOK(gid1)
@@ -709,7 +708,9 @@ func TestExpireRestSavesLeavesALinuxFrozenSave(t *testing.T) {
 	if err := fh.m.restRecords().Put(rec); err != nil {
 		t.Fatal(err)
 	}
-	fh.m.ExpireRestSaves(context.Background())
+	if err := fh.m.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if g := fh.guest(gid1); g.State != StateRunning || !fh.m.restSaved(g) {
 		t.Fatalf("a day-old Linux save was expired: %s %q", g.State, g.Reason)
 	}

@@ -65,8 +65,8 @@ type MacOptions struct {
 	VCPUCommit uint
 	// RestBySave lets an idle machine rest as a save file, giving its
 	// memory back, instead of by pause (DECISIONS I-1682). On by default
-	// (the owner's ruling, ENG-273): the save is encrypted by VZ, removed
-	// once read and after 6 hours, as the restart image is.
+	// (the owner's ruling, ENG-273): the save is encrypted by VZ and kept
+	// until the wake or the destroy (DECISIONS I-1870).
 	RestBySave bool
 	// RestSaveAfter is how long a machine rests by pause before it is
 	// saved (DECISIONS I-1682); 0 saves at the pause.

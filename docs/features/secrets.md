@@ -469,7 +469,10 @@ restart's is (dm-crypt under a fresh key, wrapped by Key Vault or the
 launcher's key, never leaving the host), kept until the machine wakes or
 is destroyed, with no six-hour limit. A host with no wrapping key, an x86
 host of the account's own, never freezes a machine: its rests stay paused,
-and nothing is written.
+and nothing is written. A Mac without the appliance freezes a machine as
+VZ's save file, which macOS encrypts with a key only the user's unlocked
+session can use; it too is kept until the machine wakes or is destroyed,
+with no six-hour limit (the owner's ruling, DECISIONS I-1870).
 
 ## Depends on
 

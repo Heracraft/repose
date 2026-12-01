@@ -123,7 +123,6 @@ func platformFor(o Options) platform {
 						mgr.SweepKeptClones(ctx, keptClonesWanted(o.SnapshotDir, live))
 					}
 				}
-				mgr.ExpireRestSaves(ctx)
 				if _, err := mgr.RestoreHeld(ctx); err != nil {
 					log.Warn("held parked machines not restored", "event", "guest_unpark", "err", err.Error())
 				}
