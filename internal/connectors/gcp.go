@@ -39,7 +39,7 @@ func init() {
 		},
 		Steps: []string{
 			"In your Google Cloud project, make a workload identity pool.",
-			"Paste the name its repose provider will have here, like projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose.",
+			"Name its provider below. The next page gives the commands that make it.",
 		},
 	})
 }

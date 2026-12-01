@@ -28,7 +28,7 @@ func init() {
 		Inject: Inject{Header: "Authorization", Format: "Bearer %s"},
 		MCPURL: GitHubMCPURL,
 		Steps: []string{
-			"Install the repose app on your GitHub account, or on an organisation you own, and pick the repositories agents may reach.",
+			"Install the repose app on your GitHub account or organisation, and pick the repositories.",
 			"An organisation on Copilot Business or Enterprise must allow MCP servers in Copilot.",
 		},
 	})

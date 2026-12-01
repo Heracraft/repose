@@ -28,6 +28,8 @@
 	import { projectsStore } from '$lib/projects.svelte';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import CodeBlock from '$lib/hk/CodeBlock.svelte';
+	import ProviderIcon from '$lib/components/ProviderIcon.svelte';
+	import { HOW } from '$lib/connectorCopy';
 	import { stateWord } from '$lib/connectorState';
 	import type { Connector, ConnectorGrant, ConnectorKind, ConnectorSetup } from '$lib/api/types';
 
@@ -311,9 +313,13 @@
 	{#if c}
 		<section class="hk-section" aria-labelledby="cn-h">
 			<div class="hk-section-head">
-				<h2 id="cn-h" class="hk-h2-app mono">{c.name}</h2>
+				<div class="title">
+					<span class="icon"><ProviderIcon kind={c.kind} size={28} /></span>
+					<h2 id="cn-h" class="hk-h2-app mono">{c.name}</h2>
+				</div>
 				<a class="hk-btn-ghost hk-btn-sm" href={resolve('/settings/connectors')}>All connectors</a>
 			</div>
+			{#if HOW[c.kind]}<p class="how">{HOW[c.kind]}</p>{/if}
 
 			{#if c.status === 'broken'}
 				<div
@@ -371,6 +377,16 @@
 				<div>
 					<dt>Provider</dt>
 					<dd>{c.title}</dd>
+				</div>
+				<div>
+					<dt>Projects</dt>
+					<dd data-testid="connector-reach">
+						{#if c.projects.length === 0}
+							Every project
+						{:else}
+							{c.projects.map(projectName).join(', ')}
+						{/if}
+					</dd>
 				</div>
 				<div>
 					<dt>Status</dt>
@@ -644,19 +660,23 @@
 
 			<h3 class="hk-h4 sub-h">Standing grants</h3>
 			<p class="lede">
-				Live while the project's machine runs, without asking: given at every start and renewed
-				before it ends.
+				Given to the project's machine at every start, without asking, and renewed while it runs.
 			</p>
 			{#if c.standing.length > 0}
-				<ul class="history" data-testid="standing">
+				<ul class="standing" data-testid="standing">
 					{#each c.standing as s (s.project_id)}
 						<li>
-							<span>{projectName(s.project_id)}</span>
-							<span class="mono">{s.scope}</span>
-							<span class="muted">renewed every {hours(s.max_duration_s)}</span>
-							{#if s.paused}<span class="muted" data-testid="standing-paused"
-									>paused: the project is off the list above</span
-								>{/if}
+							<span class="st-what">
+								<span class="st-project">{projectName(s.project_id)}</span>
+								<span class="muted"
+									><span class="mono">{s.scope}</span>, renewed every {hours(
+										s.max_duration_s
+									)}</span
+								>
+								{#if s.paused}<span class="muted" data-testid="standing-paused"
+										>Paused: the project is off the list above</span
+									>{/if}
+							</span>
 							<button
 								type="button"
 								class="hk-btn-ghost hk-btn-sm"
@@ -666,27 +686,40 @@
 					{/each}
 				</ul>
 			{/if}
-			<form class="inline-form" onsubmit={addStanding}>
-				<label class="hk-sr" for="st-project">Project</label>
-				<select id="st-project" class="hk-select" bind:value={standingProject}>
-					<option value="">Project…</option>
-					{#each (projectsStore.list ?? []).filter((p) => !narrow || chosen.includes(p.id)) as p (p.id)}
-						<option value={p.id}>{p.name}</option>
-					{/each}
-				</select>
-				<label class="hk-sr" for="st-scope">Scope</label>
-				<select id="st-scope" class="hk-select" bind:value={standingScope}>
-					{#each c.scopes.filter((s) => s.ready) as s (s.name)}
-						<option value={s.name}>{s.name}</option>
-					{/each}
-				</select>
-				<label class="hk-sr" for="st-hours">Hours</label>
-				<select id="st-hours" class="hk-select" bind:value={standingHours}>
-					{#each [1, 4, 8, 12, 24] as h (h)}
-						<option value={h}>{h === 1 ? '1 hour' : `${h} hours`}</option>
-					{/each}
-				</select>
-				<button type="submit" class="hk-btn-secondary hk-btn-sm">Add</button>
+			<form class="standing-form" onsubmit={addStanding}>
+				<div class="sf-field">
+					<label class="hk-field-label" for="st-project">Project</label>
+					<select id="st-project" class="hk-select" bind:value={standingProject}>
+						<option value="">Choose…</option>
+						{#each (projectsStore.list ?? []).filter((p) => !narrow || chosen.includes(p.id)) as p (p.id)}
+							<option value={p.id}>{p.name}</option>
+						{/each}
+					</select>
+				</div>
+				<div class="sf-field">
+					<label class="hk-field-label" for="st-scope">Scope</label>
+					<select
+						id="st-scope"
+						class="hk-select"
+						bind:value={standingScope}
+						disabled={c.scopes.every((s) => !s.ready)}
+					>
+						{#each c.scopes.filter((s) => s.ready) as s (s.name)}
+							<option value={s.name}>{s.name}</option>
+						{:else}
+							<option value="">None set up</option>
+						{/each}
+					</select>
+				</div>
+				<div class="sf-field">
+					<label class="hk-field-label" for="st-hours">Renewed every</label>
+					<select id="st-hours" class="hk-select" bind:value={standingHours}>
+						{#each [1, 4, 8, 12, 24] as h (h)}
+							<option value={h}>{h === 1 ? '1 hour' : `${h} hours`}</option>
+						{/each}
+					</select>
+				</div>
+				<button type="submit" class="hk-btn-secondary sf-add">Add</button>
 			</form>
 			{#if standingError}<p class="hk-field-error" role="alert">{standingError}</p>{/if}
 		</section>
@@ -836,6 +869,91 @@
 </LoadState>
 
 <style>
+	.hk-section-head:has(.title) {
+		align-items: center;
+	}
+	.title {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+		min-width: 0;
+	}
+	.title h2 {
+		overflow-wrap: anywhere;
+	}
+	.icon {
+		display: grid;
+		place-items: center;
+		width: 2.75rem;
+		height: 2.75rem;
+		flex: none;
+		border: 1px solid var(--hk-hairline);
+		border-radius: var(--hk-radius-xs);
+		background: var(--hk-surface);
+		color: var(--hk-text);
+	}
+	.how {
+		margin: -0.25rem 0 1.25rem;
+		max-width: 40rem;
+		font-size: 0.9375rem;
+		line-height: 1.5rem;
+		color: var(--hk-text-2);
+		text-wrap: pretty;
+	}
+	.standing {
+		margin: 0 0 1rem;
+		padding: 0;
+		list-style: none;
+	}
+	.standing li {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem;
+		padding: 0.625rem 0;
+		border-top: 1px solid var(--hk-hairline);
+		font-size: 0.875rem;
+	}
+	.standing li:last-child {
+		border-bottom: 1px solid var(--hk-hairline);
+	}
+	.st-what {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0.125rem 0.75rem;
+		min-width: 0;
+	}
+	.st-what .muted {
+		margin-left: 0;
+	}
+	.st-project {
+		font-weight: 500;
+	}
+	.standing-form {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 11rem)) auto;
+		align-items: end;
+		gap: 0.75rem;
+		margin-top: 0.75rem;
+	}
+	.sf-field {
+		display: grid;
+		gap: 0.375rem;
+		min-width: 0;
+	}
+	@media (max-width: 639.98px) {
+		.standing-form {
+			grid-template-columns: 1fr 1fr;
+		}
+		.sf-field:first-child {
+			grid-column: 1 / -1;
+		}
+		.sf-add {
+			grid-column: 1 / -1;
+			justify-self: start;
+		}
+	}
 	.mono {
 		font-family: var(--hk-font-mono);
 	}

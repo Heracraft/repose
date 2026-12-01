@@ -40,9 +40,8 @@ func init() {
 			},
 		},
 		Steps: []string{
-			"In Grafana, make two service accounts: one with the Viewer role, one with the Editor role.",
-			"Make a token on a service account that may create tokens for those two (Admin, or serviceaccounts:write).",
-			"Paste the address, the two service account ids and that token here.",
+			"In Grafana, Administration, Service accounts: make one with the Viewer role and one with the Editor role.",
+			"Make a token on a service account with the Admin role.",
 		},
 	})
 }

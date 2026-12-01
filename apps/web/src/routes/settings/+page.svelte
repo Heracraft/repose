@@ -4,7 +4,15 @@
 	// Notifications, Secrets and machine.nix are the other tabs.
 	import { onMount, tick } from 'svelte';
 	import { toast } from 'svelte-sonner';
-	import { getMe, patchMe, deleteMe, revokeAllCerts, listAccountSecrets } from '$lib/api/client';
+	import {
+		getMe,
+		patchMe,
+		deleteMe,
+		revokeAllCerts,
+		listAccountSecrets,
+		listConnectors
+	} from '$lib/api/client';
+	import { resolve } from '$app/paths';
 	import { toastApiError } from '$lib/api/toast';
 	import { signOut } from '$lib/auth.svelte';
 	import { billingStore } from '$lib/billing.svelte';
@@ -38,6 +46,15 @@
 	// off -- so the note says where it lands and when.
 	let ghToken = $state<'yes' | 'no' | 'unknown'>('unknown');
 	let loginCopy = $state(true);
+	/** The account's GitHub connectors, by name; undefined until read or when unreadable. */
+	let ghConnectors = $state<string[] | undefined>(undefined);
+	async function readGhConnectors() {
+		try {
+			ghConnectors = (await listConnectors()).filter((c) => c.kind === 'github').map((c) => c.name);
+		} catch {
+			ghConnectors = undefined;
+		}
+	}
 	let savingCopy = $state(false);
 	// A week before the expiry, and after it, the line names what to do
 	// (I-1342); the CLI's `repose github status` says the same.
@@ -87,7 +104,7 @@
 
 	async function load() {
 		try {
-			const [fresh] = await Promise.all([getMe(), readGhToken()]);
+			const [fresh] = await Promise.all([getMe(), readGhToken(), readGhConnectors()]);
 			me = fresh;
 			billingStore.setMe(me);
 			loadError = undefined;
@@ -140,8 +157,8 @@
 			billingStore.setMe(me);
 			toast.success(
 				next
-					? 'Your laptops may copy their gh login again.'
-					: 'Your laptops stop copying their gh login.'
+					? 'Machines get your gh login again at the next repose run.'
+					: 'Machines lose your gh login within an hour.'
 			);
 		} catch (err) {
 			loginCopy = !next;
@@ -240,41 +257,74 @@
 		<section class="set-row" id="github">
 			<div class="set-head">
 				<h2 id="github-h" class="hk-h2-app">GitHub</h2>
-				<p class="set-note">For every laptop on this account</p>
+				<p class="set-note">How machines reach GitHub</p>
 			</div>
-			<div class="set-body">
-				{#if ghToken === 'yes'}
-					<p class="consequence">
-						A token of yours, the <code>GH_TOKEN</code> secret, for the repositories you picked.
+			<div class="set-body gh">
+				<div class="gh-row">
+					<label class="hk-check">
+						<input
+							type="checkbox"
+							bind:checked={loginCopy}
+							onchange={saveLoginCopy}
+							disabled={savingCopy}
+						/>
+						Copy my laptop's <code>gh</code> login to machines
+					</label>
+					<p class="field-note">
+						{#if loginCopy}
+							Machines reach every repository your <code>gh</code> login reaches.
+						{:else if ghConnectors && ghConnectors.length > 0}
+							Off. Machines reach only the repositories in the GitHub connector.
+						{:else}
+							Off. Machines can't reach your private repositories until you connect GitHub.
+						{/if}
 					</p>
-					{#if me.github?.token_expires_at}
+				</div>
+				<div class="gh-row">
+					<div>
 						<p class="consequence">
-							{ghEnds(me.github.token_expires_at)}.
-							{#if ghExpiresSoon}
-								<code>repose github setup</code> on a laptop stores a new one.
+							{#if ghConnectors && ghConnectors.length > 0}
+								GitHub connector:
+								{#each ghConnectors as n, i (n)}{i > 0 ? ', ' : ''}<a
+										class="hk-link mono"
+										href={resolve('/settings/connectors/[name]', { name: n })}>{n}</a
+									>{/each}
+							{:else}
+								No GitHub connector.
+								<a class="hk-link" href={resolve('/settings/connectors/connect/github')}
+									>Connect GitHub</a
+								>
 							{/if}
 						</p>
-					{/if}
-				{:else if ghToken === 'no'}
+						<p class="field-note">
+							Repositories you pick, with tokens that last an hour. Works with the login copy on or
+							off.
+						</p>
+					</div>
+				</div>
+				<div class="gh-row">
 					<p class="consequence">
-						No token. <code>repose github setup</code> on a laptop makes one for the repositories you
-						pick.
+						{#if ghToken === 'yes'}
+							<code>GH_TOKEN</code> secret: set{#if me.github?.token_expires_at}, {ghEnds(
+									me.github.token_expires_at
+								).toLowerCase()}{/if}.
+						{:else if ghToken === 'no'}
+							No <code>GH_TOKEN</code> secret.
+						{:else}
+							Could not read whether your account holds a <code>GH_TOKEN</code>.
+						{/if}
 					</p>
-				{:else}
-					<p class="consequence">Could not read whether your account holds a token.</p>
-				{/if}
-				<label class="hk-check after">
-					<input
-						type="checkbox"
-						bind:checked={loginCopy}
-						onchange={saveLoginCopy}
-						disabled={savingCopy}
-					/>
-					Laptops may copy their gh login
-				</label>
-				<p class="field-note">
-					Turned off, your machines lose the copied gh login within an hour.
-				</p>
+					<p class="field-note">
+						{#if ghToken === 'yes' && ghExpiresSoon}
+							<code>repose github setup</code> on a laptop stores a new one.
+						{:else if ghToken === 'yes'}
+							Made by <code>repose github setup</code>. While set, <code>gh</code> on machines uses
+							it instead of your login.
+						{:else}
+							<code>repose github setup</code> on a laptop makes one for the repositories you pick.
+						{/if}
+					</p>
+				</div>
 			</div>
 		</section>
 	{/if}
@@ -379,6 +429,13 @@
 	}
 	.tz {
 		max-width: 20rem;
+	}
+	.gh {
+		display: grid;
+		gap: 1.25rem;
+	}
+	.mono {
+		font-family: var(--hk-font-mono);
 	}
 	.consequence {
 		margin: 0;

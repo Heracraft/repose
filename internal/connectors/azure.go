@@ -48,8 +48,9 @@ func init() {
 			},
 		},
 		Steps: []string{
-			"For each scope, make an app registration or a user-assigned managed identity and give it the role assignments that scope means.",
-			"Paste your tenant id here.",
+			"Connect with your tenant id.",
+			"On the next page, add the federated credential shown for each scope to an app registration or managed identity, with the roles that scope should have.",
+			"Paste each identity's client id, and check.",
 		},
 	})
 }
