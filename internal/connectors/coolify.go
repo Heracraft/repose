@@ -19,7 +19,7 @@ func init() {
 		// The token's own permissions are the scope. An owner who wants a
 		// read-only and a deploy grant connects two tokens as two
 		// connectors.
-		Scopes:  []Scope{{Name: "full", Description: "Everything the token you pasted allows"}},
+		Scopes:  []Scope{{Name: "full", Description: "What your token allows"}},
 		Inject:  Inject{Header: "Authorization", Format: "Bearer %s"},
 		Checks:  []Check{{Method: "GET", Path: "/api/v1/teams/current"}},
 		MCPPath: "/mcp",
@@ -27,12 +27,10 @@ func init() {
 		// relay's base on the machine; the sealed token goes on at the
 		// proxy, so env holds no credential (owner ruling 2026-11-30).
 		Env:     []EnvVar{{Name: "COOLIFY_URL", Value: "http://127.0.0.1:9228/{name}"}},
-		Warning: "A token with write permission can deploy host bind mounts.",
+		Warning: "A token that can write lets agents reach files on your Coolify servers.",
 		Steps: []string{
-			"In Coolify, under Settings, Advanced, turn on API access and \"API and MCP\".",
-			"Check that MCP is on for your team.",
-			"Under Keys & Tokens, API Tokens, make a token with the permissions agents should have.",
-			"Paste the address and the token here.",
+			"In Coolify, Settings, Advanced: turn on API access and \"API and MCP\", and check MCP is on for your team.",
+			"In Keys & Tokens, API Tokens: make a token.",
 		},
 	})
 }

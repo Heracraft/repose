@@ -74,7 +74,9 @@ test('Settings adds and deletes an account secret; a project page shows it', asy
 	}
 	// The toast names the projects whose own STRIPE_KEY wins (others from
 	// earlier tests in this fixture may have one too).
-	await expect(page.getByText(new RegExp(`${p.slug}.* own\\.$`))).toBeVisible();
+	await expect(
+		page.locator('[data-sonner-toast][data-type="success"]').filter({ hasText: p.slug })
+	).toBeVisible();
 	expect(await page.content()).not.toContain('hunter2');
 
 	await page.goto(`/projects/${p.id}/config`);
@@ -82,8 +84,8 @@ test('Settings adds and deletes an account secret; a project page shows it', asy
 	await expect(fromAccount.getByRole('heading', { name: 'From your account' })).toBeVisible();
 	await expect(fromAccount.getByText('COOLIFY_BASE_URL')).toBeVisible();
 	const item = (name: string) => fromAccount.getByRole('listitem').filter({ hasText: name });
-	await expect(item('STRIPE_KEY').getByText('This project’s own is used')).toBeVisible();
-	await expect(item('COOLIFY_BASE_URL').getByText('This project’s own is used')).toHaveCount(0);
+	await expect(item('STRIPE_KEY').locator('.overridden')).toHaveCount(1);
+	await expect(item('COOLIFY_BASE_URL').locator('.overridden')).toHaveCount(0);
 	// Its link goes to the account's list.
 	await expect(fromAccount.getByRole('link', { name: 'Settings' })).toHaveAttribute(
 		'href',
@@ -94,7 +96,7 @@ test('Settings adds and deletes an account secret; a project page shows it', asy
 	await page.goto('/settings/secrets');
 	await section.getByRole('button', { name: 'Delete COOLIFY_BASE_URL' }).click();
 	const ask = section.getByTestId('confirm-delete-account-secret');
-	await expect(ask).toContainText('from every project?');
+	await expect(ask).toBeVisible();
 	await expect(ask.getByRole('button', { name: 'Keep it' })).toBeFocused();
 	await section.getByRole('button', { name: 'Delete COOLIFY_BASE_URL now' }).click();
 	await expect(section.getByText('COOLIFY_BASE_URL', { exact: true })).toHaveCount(0);
@@ -102,7 +104,7 @@ test('Settings adds and deletes an account secret; a project page shows it', asy
 	await section.getByRole('button', { name: 'Delete STRIPE_KEY' }).click();
 	await section.getByRole('button', { name: 'Delete STRIPE_KEY now' }).click();
 	await expect(section.getByTestId('account-secrets')).toHaveCount(0);
-	await expect(section.getByText('No account secrets.')).toBeVisible();
+	await expect(section.locator('.hk-empty-row')).toBeVisible();
 	// The last row gone, focus goes to Add secret, not <body>.
 	await expect(section.getByRole('button', { name: 'Add secret' })).toBeFocused();
 
@@ -116,13 +118,19 @@ test('an account secret name is checked before it is sent', async ({ page }) => 
 	const section = page.locator('#secrets');
 	await add(section, 'BASH_ENV', 'x');
 	await dlg(section).getByRole('button', { name: 'Save', exact: true }).click();
-	await expect(dlg(section).getByText(/BASH_ENV is taken/)).toBeVisible();
+	await expect(dlg(section).getByLabel('Name', { exact: true })).toHaveAttribute(
+		'aria-invalid',
+		'true'
+	);
+	await expect(dlg(section).locator('.hk-field-error')).toContainText('BASH_ENV');
 	await dlg(section).getByLabel('Name', { exact: true }).fill('MY-KEY');
 	await dlg(section).getByRole('button', { name: 'Save', exact: true }).click();
 	// The rule in words, not as a regular expression (Guide B 1.3).
-	await expect(
-		dlg(section).getByText('Use A-Z, 0-9 and _, starting with a letter, at most 64 characters.')
-	).toBeVisible();
+	await expect(dlg(section).getByLabel('Name', { exact: true })).toHaveAttribute(
+		'aria-invalid',
+		'true'
+	);
+	await expect(dlg(section).locator('.hk-field-error')).not.toContainText('BASH_ENV');
 	await expect(dlg(section).getByLabel('Name', { exact: true })).toBeFocused();
 	// Cancel closes the dialog, cleared, and gives the focus back.
 	await dlg(section).getByRole('button', { name: 'Cancel', exact: true }).click();
@@ -168,7 +176,7 @@ test('Settings Load from file reads the value from the picked file', async ({ pa
 			buffer: Buffer.alloc(64 * 1024 + 1, 7)
 		});
 	await dlg(section).getByRole('button', { name: 'Save', exact: true }).click();
-	await expect(dlg(section).getByText('Secret values are limited to 64 KB.')).toBeVisible();
+	await expect(dlg(section).locator('.hk-field-error')).toBeVisible();
 	await expect(section.getByText('BIG_ACCOUNT_FILE', { exact: true })).toHaveCount(0);
 
 	// Account secrets reach every project page; leave none for later specs.

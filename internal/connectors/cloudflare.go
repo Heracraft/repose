@@ -39,10 +39,9 @@ func init() {
 			{Name: "CLOUDFLARE_API_TOKEN", Value: "{token}"},
 			{Name: "CLOUDFLARE_ACCOUNT_ID", Value: "{input:account_id}"},
 		},
-		Warning: "The token needs Account API Tokens Edit, which lets it make tokens with any permission in the account. Repose keeps it sealed, makes a token with the grant's scope from it for each grant, and deletes that token when the grant ends.",
+		Warning: "Machines never get this token, only narrower ones made from it.",
 		Steps: []string{
-			"In the Cloudflare dashboard, under Manage Account, Account API Tokens, create a token with the Account API Tokens Edit permission and no client IP filter.",
-			"Paste your account id and that token here.",
+			"In Cloudflare, Manage Account, Account API Tokens: create a token with Account API Tokens Edit and no IP filter.",
 		},
 	})
 }

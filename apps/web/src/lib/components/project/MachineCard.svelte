@@ -177,7 +177,13 @@
 		{#if restingWaitText(project)}
 			<!-- Resting as a save its locked Mac cannot read (I-1682, I-1712):
 			     a connection is answered with this sentence. -->
-			<p class="sized-down" data-testid="card-resting-waits">{restingWaitText(project)}</p>
+			<p
+				class="sized-down"
+				data-testid="card-resting-waits"
+				data-waits={project.resting?.waits_for}
+			>
+				{restingWaitText(project)}
+			</p>
 		{/if}
 
 		{#if sizedDownText(project)}

@@ -26,8 +26,8 @@ func init() {
 			{Name: "audience", Label: "Audience", Kind: "text", Default: AzureAudience},
 		},
 		Scopes: []Scope{
-			{Name: "viewer", Description: "The viewer identity's role assignments"},
-			{Name: "editor", Description: "The editor identity's role assignments"},
+			{Name: "viewer", Description: "What the viewer identity's roles allow"},
+			{Name: "editor", Description: "What the editor identity's roles allow"},
 		},
 		Env: []EnvVar{
 			{Name: "AZURE_CLIENT_ID", Value: "{scope_id}"},
@@ -48,8 +48,9 @@ func init() {
 			},
 		},
 		Steps: []string{
-			"For each scope, make an app registration or a user-assigned managed identity and give it the role assignments that scope means.",
-			"Paste your tenant id here.",
+			"Connect with your tenant id.",
+			"On the next page, add the credentials shown to an app registration or managed identity, and give it roles.",
+			"Paste its client id.",
 		},
 	})
 }

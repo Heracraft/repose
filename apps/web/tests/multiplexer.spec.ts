@@ -55,7 +55,8 @@ for (const { m, state, label } of cases) {
 		await page.goto(`/projects/${p.id}`);
 		await expect(page.getByTestId('project-state')).toContainText(state);
 		if (state === 'running') {
-			await expect(page.getByTestId('agents-card')).toContainText('1 SSH session, 0 tmux clients');
+			await expect(page.getByTestId('agents-card')).toContainText('1 SSH session');
+			await expect(page.getByTestId('agents-card')).toContainText('0 tmux clients');
 			await expect(page.getByTestId('agents-card')).toContainText('working');
 		} else {
 			await expect(page.getByTestId('agents-card')).toHaveCount(0);

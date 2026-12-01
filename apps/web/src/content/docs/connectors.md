@@ -1,13 +1,13 @@
 ---
 title: Connectors
-description: Connect a provider once for your account, and let a project's agents use it under a grant, without the machine ever holding the token.
+description: Connect a service once for your account, and let agents use it when you allow, without your long-lived keys on the machine.
 section: Using repose
 order: 14.2
 ---
 
-A connector is one provider account, connected once for your whole repose account. Every agent on a project's machine sees it as an MCP server of the same name. A call through it works while that machine has a **grant**: permission for one project's machine to use one connector, at one scope, until a time. An agent asks for a grant with `repose-ask --grant`; you can also give one yourself.
+A connector is one provider account, connected once for your whole repose account. Agents on a project's machine use it through an MCP server of the same name, command-line tools, or both. It works while that machine has a **grant**: permission for one project's machine to use one connector, at one scope, until a time. An agent asks for a grant with `repose-ask --grant`; you can also give one yourself.
 
-The machine never holds a Coolify or Grafana token. It holds a sealed copy that only repose's connector proxy can open, and the proxy adds the token to each request on its way to your provider. An AWS connector stores nothing secret at all: AWS trusts repose as an identity provider, and the machine gets a token that lasts an hour.
+Your long-lived keys never reach the machine. A Coolify or Grafana token stays sealed: the machine holds a copy only repose's connector proxy can open, and the proxy adds it to each request. GitHub and Cloudflare give each machine its own short-lived token. AWS, Azure and Google Cloud store nothing: your cloud trusts repose as an identity provider, and the machine gets credentials that last an hour.
 
 ## Connect a provider
 
@@ -30,7 +30,7 @@ A connector belongs to the account. Every project can ask for a grant of it unle
 3. Under **Keys & Tokens**, **API Tokens**, make a token with the permissions agents should have.
 4. Paste the address and the token.
 
-Agents get Coolify's own MCP server, at `https://<your Coolify>/mcp`. Its one scope is `full`, everything the token allows: for a read-only grant and a deploy grant, connect two tokens as two connectors, such as `coolify-read` and `coolify`. A token with write permission can deploy host bind mounts.
+Agents get Coolify's own MCP server, at `https://<your Coolify>/mcp`. Its one scope is `full`, everything the token allows: for a read-only grant and a deploy grant, connect two tokens as two connectors, such as `coolify-read` and `coolify`. A token that can write lets agents reach files on your Coolify servers, through host bind mounts.
 
 A Coolify without MCP on still works: the connector's page says "Turn on MCP in Coolify for tools", agents get no `coolify` MCP server, and a machine with a grant reaches Coolify's API at `$COOLIFY_URL/api/v1/...`, which adds the token on the way. The next check after you turn MCP on adds the server.
 
@@ -54,7 +54,7 @@ Nothing secret is stored. While a grant lives, the machine gets a token from rep
 
 On the machine, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_SESSION_NAME` and `AWS_REGION` are set, so the AWS SDKs and the `aws` CLI use the grant. The `aws` CLI isn't installed: run it with `uvx --from awscli aws`, or install it with `uv tool install awscli`. Agents get the [AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.md) through AWS's signing proxy, which starts on the machine when a grant arrives and signs as the grant's role, never with AWS keys of your own. In a shell, a secret named `AWS_ACCESS_KEY_ID` comes before the grant, as it does for any AWS tool.
 
-The scopes are `viewer` and `editor`. When the account has two AWS connectors, only the one marked **env default** on the dashboard sets the environment; the other works through its MCP server.
+The scopes are `viewer` and `editor`. When the account has two AWS connectors, only the one marked **Default for command-line tools** on its dashboard page sets the environment; the other works through its MCP server.
 
 ### Other providers
 

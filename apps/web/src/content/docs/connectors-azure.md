@@ -31,4 +31,4 @@ Each federated credential names one scope's subject, `repose:connector:<id>:scop
 - `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE` in every shell, which the Azure SDKs read. For the `az` CLI, run `az login --service-principal -u "$AZURE_CLIENT_ID" -t "$AZURE_TENANT_ID" --federated-token "$(cat "$AZURE_FEDERATED_TOKEN_FILE")"`. The `az` CLI isn't installed: `uv tool install azure-cli` installs it.
 - An MCP server named `azure`, which is Microsoft's [Azure MCP Server](https://github.com/microsoft/mcp), started on the machine at the agent's first call (about 200 MB the first time).
 
-When the account has two Azure connectors, only the one marked **env default** sets those variables; the other works through its MCP server.
+When the account has two Azure connectors, only the one marked **Default for command-line tools** on its dashboard page sets those variables; the other works through its MCP server.

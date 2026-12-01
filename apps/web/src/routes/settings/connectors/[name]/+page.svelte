@@ -28,6 +28,8 @@
 	import { projectsStore } from '$lib/projects.svelte';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import CodeBlock from '$lib/hk/CodeBlock.svelte';
+	import ProviderIcon from '$lib/components/ProviderIcon.svelte';
+	import { HOW } from '$lib/connectorCopy';
 	import { stateWord } from '$lib/connectorState';
 	import type { Connector, ConnectorGrant, ConnectorKind, ConnectorSetup } from '$lib/api/types';
 
@@ -174,8 +176,7 @@
 		if (!c) return;
 		projectsError = undefined;
 		if (narrow && chosen.length === 0) {
-			projectsError =
-				"Tick at least one project, or untick 'Only some projects may use it' to let every project use it.";
+			projectsError = 'Tick at least one project.';
 			return;
 		}
 		const keep = (id: string) => !narrow || chosen.includes(id);
@@ -311,9 +312,13 @@
 	{#if c}
 		<section class="hk-section" aria-labelledby="cn-h">
 			<div class="hk-section-head">
-				<h2 id="cn-h" class="hk-h2-app mono">{c.name}</h2>
+				<div class="title">
+					<span class="icon"><ProviderIcon kind={c.kind} size={28} /></span>
+					<h2 id="cn-h" class="hk-h2-app mono">{c.name}</h2>
+				</div>
 				<a class="hk-btn-ghost hk-btn-sm" href={resolve('/settings/connectors')}>All connectors</a>
 			</div>
+			{#if HOW[c.kind]}<p class="how">{HOW[c.kind]}</p>{/if}
 
 			{#if c.status === 'broken'}
 				<div
@@ -325,25 +330,24 @@
 				>
 					<p>
 						{#if c.status_reason === 'setup' && c.kind === 'azure'}
-							Not set up yet. Add the federated credentials below to each identity, wait a few
-							minutes, and check again.
+							Not set up yet. Add the credentials below to each identity, then check again in a few
+							minutes.
 						{:else if c.status_reason === 'setup' && c.kind === 'gcp'}
-							Not set up yet. Make the pool's provider with the commands below, and check again.
+							Not set up yet. Run the commands below, then check again.
 						{:else if c.status_reason === 'setup'}
-							Not set up yet. Make the roles with the template below, paste their ARNs under Manage,
-							Change details, and check again.
+							Not set up yet. Create the roles with the template below, then paste their ARNs under
+							Change details.
 						{:else if c.status_reason === 'owner_left'}
-							The GitHub account that connected this is no longer an owner of {c.inputs.account}.
-							Another owner can connect it again.
+							Whoever connected this is no longer an owner of {c.inputs.account}. Another owner
+							needs to connect it again.
 						{:else if c.status_reason === 'needs_members'}
-							GitHub does not let repose's app read {c.inputs.account}'s owners yet. An owner
-							approves its new permissions on GitHub, then check again.
+							An owner of {c.inputs.account} needs to approve the app's new permissions on GitHub.
 						{:else if c.method === 'federate'}
-							{c.title} refused this connector's roles. Check them below, then check again.
+							{c.title} refused the roles. Check them below.
 						{:else if c.status_reason === 'check_failed'}
 							The last check failed. Replace the token or check again.
 						{:else}
-							{c.title} refused the token. Machines cannot use this connector until you replace it.
+							{c.title} refused the token. Replace it to keep using this connector.
 						{/if}
 					</p>
 					<div class="banner-actions">
@@ -371,6 +375,16 @@
 				<div>
 					<dt>Provider</dt>
 					<dd>{c.title}</dd>
+				</div>
+				<div>
+					<dt>Projects</dt>
+					<dd data-testid="connector-reach">
+						{#if c.projects.length === 0}
+							Every project
+						{:else}
+							{c.projects.map(projectName).join(', ')}
+						{/if}
+					</dd>
 				</div>
 				<div>
 					<dt>Status</dt>
@@ -412,7 +426,7 @@
 							Turn on MCP in {c.title} for tools. Agents reach its API at <code>$COOLIFY_URL</code>
 							until then.
 						{:else}
-							{c.tools.length > 0 ? c.tools.join(', ') : 'Listed once a machine has used it'}
+							{c.tools.length > 0 ? c.tools.join(', ') : 'Shown after first use'}
 						{/if}
 					</dd>
 				</div>
@@ -448,18 +462,6 @@
 				<div class="hk-section-head">
 					<h2 id="setup-h" class="hk-h2-app">Setup in {c.title}</h2>
 				</div>
-				<p class="lede">
-					{#if c.kind === 'azure'}
-						Each scope's identity trusts only its own subject, so a viewer grant cannot act as the
-						editor identity.
-					{:else if c.kind === 'gcp'}
-						Each scope's principal is its own subject, so a viewer grant gets only the viewer's
-						roles.
-					{:else}
-						Each scope's role trusts only its own subject, so a viewer grant cannot take the editor
-						role.
-					{/if}
-				</p>
 				<dl class="hk-facts">
 					<div>
 						<dt>Identity provider</dt>
@@ -486,11 +488,11 @@
 				{#if setup.template}
 					<h3 class="hk-h4 tpl-h">CloudFormation template</h3>
 					<p class="lede">
-						Save it as a file and create a stack from it in the
+						Create a stack from it in the
 						<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- an AWS console URL -->
 						<a class="hk-link" href={setup.console_url} target="_blank" rel="noopener noreferrer"
 							>CloudFormation console</a
-						>. Then paste the role ARNs it prints under Manage, Change details, and check again.
+						>, then paste the role ARNs under Change details.
 					</p>
 					<p class="dl">
 						<a
@@ -513,16 +515,14 @@
 					<h3 class="hk-h4 tpl-h">{setup.commands_title}</h3>
 					<p class="lede">
 						{#if c.kind === 'azure'}
-							Run these where you are signed in to your tenant with <code>az login</code>, or add
-							the same values in the
+							Run these after <code>az login</code>, or do the same in the
 						{:else}
-							Run these where you are signed in with <code>gcloud auth login</code>, or make the
-							same in the
+							Run these after <code>gcloud auth login</code>, or do the same in the
 						{/if}
 						<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- a cloud console URL -->
 						<a class="hk-link" href={setup.console_url} target="_blank" rel="noopener noreferrer"
 							>{c.kind === 'azure' ? 'Azure portal' : 'Google Cloud console'}</a
-						>. Then check again.
+						>.
 					</p>
 					<CodeBlock
 						code={setup.commands}
@@ -540,7 +540,7 @@
 				<h2 id="grants-h" class="hk-h2-app">Grants</h2>
 			</div>
 			{#if live.length === 0}
-				<div class="hk-empty-row"><h3 class="hk-empty-title">No live grants.</h3></div>
+				<div class="hk-empty-row"><h3 class="hk-empty-title">None right now.</h3></div>
 			{:else}
 				<table class="hk-table list" data-testid="live-grants" aria-label="Live grants">
 					<thead>
@@ -643,20 +643,22 @@
 			{/if}
 
 			<h3 class="hk-h4 sub-h">Standing grants</h3>
-			<p class="lede">
-				Live while the project's machine runs, without asking: given at every start and renewed
-				before it ends.
-			</p>
+			<p class="lede">Allowed at every start, without asking.</p>
 			{#if c.standing.length > 0}
-				<ul class="history" data-testid="standing">
+				<ul class="standing" data-testid="standing">
 					{#each c.standing as s (s.project_id)}
 						<li>
-							<span>{projectName(s.project_id)}</span>
-							<span class="mono">{s.scope}</span>
-							<span class="muted">renewed every {hours(s.max_duration_s)}</span>
-							{#if s.paused}<span class="muted" data-testid="standing-paused"
-									>paused: the project is off the list above</span
-								>{/if}
+							<span class="st-what">
+								<span class="st-project">{projectName(s.project_id)}</span>
+								<span class="muted"
+									><span class="mono">{s.scope}</span>, renewed every {hours(
+										s.max_duration_s
+									)}</span
+								>
+								{#if s.paused}<span class="muted" data-testid="standing-paused"
+										>Paused: the project is off the list above</span
+									>{/if}
+							</span>
 							<button
 								type="button"
 								class="hk-btn-ghost hk-btn-sm"
@@ -666,27 +668,40 @@
 					{/each}
 				</ul>
 			{/if}
-			<form class="inline-form" onsubmit={addStanding}>
-				<label class="hk-sr" for="st-project">Project</label>
-				<select id="st-project" class="hk-select" bind:value={standingProject}>
-					<option value="">Project…</option>
-					{#each (projectsStore.list ?? []).filter((p) => !narrow || chosen.includes(p.id)) as p (p.id)}
-						<option value={p.id}>{p.name}</option>
-					{/each}
-				</select>
-				<label class="hk-sr" for="st-scope">Scope</label>
-				<select id="st-scope" class="hk-select" bind:value={standingScope}>
-					{#each c.scopes.filter((s) => s.ready) as s (s.name)}
-						<option value={s.name}>{s.name}</option>
-					{/each}
-				</select>
-				<label class="hk-sr" for="st-hours">Hours</label>
-				<select id="st-hours" class="hk-select" bind:value={standingHours}>
-					{#each [1, 4, 8, 12, 24] as h (h)}
-						<option value={h}>{h === 1 ? '1 hour' : `${h} hours`}</option>
-					{/each}
-				</select>
-				<button type="submit" class="hk-btn-secondary hk-btn-sm">Add</button>
+			<form class="standing-form" onsubmit={addStanding}>
+				<div class="sf-field">
+					<label class="hk-field-label" for="st-project">Project</label>
+					<select id="st-project" class="hk-select" bind:value={standingProject}>
+						<option value="">Choose…</option>
+						{#each (projectsStore.list ?? []).filter((p) => !narrow || chosen.includes(p.id)) as p (p.id)}
+							<option value={p.id}>{p.name}</option>
+						{/each}
+					</select>
+				</div>
+				<div class="sf-field">
+					<label class="hk-field-label" for="st-scope">Scope</label>
+					<select
+						id="st-scope"
+						class="hk-select"
+						bind:value={standingScope}
+						disabled={c.scopes.every((s) => !s.ready)}
+					>
+						{#each c.scopes.filter((s) => s.ready) as s (s.name)}
+							<option value={s.name}>{s.name}</option>
+						{:else}
+							<option value="">None set up</option>
+						{/each}
+					</select>
+				</div>
+				<div class="sf-field">
+					<label class="hk-field-label" for="st-hours">Renewed every</label>
+					<select id="st-hours" class="hk-select" bind:value={standingHours}>
+						{#each [1, 4, 8, 12, 24] as h (h)}
+							<option value={h}>{h === 1 ? '1 hour' : `${h} hours`}</option>
+						{/each}
+					</select>
+				</div>
+				<button type="submit" class="hk-btn-secondary sf-add">Add</button>
 			</form>
 			{#if standingError}<p class="hk-field-error" role="alert">{standingError}</p>{/if}
 		</section>
@@ -703,11 +718,10 @@
 						onchange={(e) => setEnvDefault(e.currentTarget.checked)}
 						data-testid="env-default"
 					/>
-					<span>Default {c.title} connector for command-line tools</span>
+					<span>Default for command-line tools</span>
 				</label>
 				<p class="hint">
-					Its settings go in every shell on the machine. Unticked, another {c.title} connector of yours
-					takes over, if there is one.
+					When you have more than one {c.title} connector, tools on machines use this one.
 				</p>
 			{/if}
 			<div class="row-actions">
@@ -797,8 +811,7 @@
 			{#if confirmDisconnect}
 				<div class="hk-confirm" data-testid="confirm-disconnect">
 					<p>
-						Disconnect <code>{c.name}</code>? Every grant ends now and agents lose its MCP server at
-						their next start.
+						Disconnect <code>{c.name}</code>? Machines lose access now.
 					</p>
 					{#if tokensLeft}
 						<p class="hk-field-error" role="alert" data-testid="tokens-left">
@@ -836,6 +849,91 @@
 </LoadState>
 
 <style>
+	.hk-section-head:has(.title) {
+		align-items: center;
+	}
+	.title {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+		min-width: 0;
+	}
+	.title h2 {
+		overflow-wrap: anywhere;
+	}
+	.icon {
+		display: grid;
+		place-items: center;
+		width: 2.75rem;
+		height: 2.75rem;
+		flex: none;
+		border: 1px solid var(--hk-hairline);
+		border-radius: var(--hk-radius-xs);
+		background: var(--hk-surface);
+		color: var(--hk-text);
+	}
+	.how {
+		margin: -0.25rem 0 1.25rem;
+		max-width: 40rem;
+		font-size: 0.9375rem;
+		line-height: 1.5rem;
+		color: var(--hk-text-2);
+		text-wrap: pretty;
+	}
+	.standing {
+		margin: 0 0 1rem;
+		padding: 0;
+		list-style: none;
+	}
+	.standing li {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.75rem;
+		padding: 0.625rem 0;
+		border-top: 1px solid var(--hk-hairline);
+		font-size: 0.875rem;
+	}
+	.standing li:last-child {
+		border-bottom: 1px solid var(--hk-hairline);
+	}
+	.st-what {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		gap: 0.125rem 0.75rem;
+		min-width: 0;
+	}
+	.st-what .muted {
+		margin-left: 0;
+	}
+	.st-project {
+		font-weight: 500;
+	}
+	.standing-form {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 11rem)) auto;
+		align-items: end;
+		gap: 0.75rem;
+		margin-top: 0.75rem;
+	}
+	.sf-field {
+		display: grid;
+		gap: 0.375rem;
+		min-width: 0;
+	}
+	@media (max-width: 639.98px) {
+		.standing-form {
+			grid-template-columns: 1fr 1fr;
+		}
+		.sf-field:first-child {
+			grid-column: 1 / -1;
+		}
+		.sf-add {
+			grid-column: 1 / -1;
+			justify-self: start;
+		}
+	}
 	.mono {
 		font-family: var(--hk-font-mono);
 	}
@@ -913,10 +1011,6 @@
 		gap: 0.5rem;
 		margin-top: 0.75rem;
 		align-items: center;
-	}
-	.inline-form .hk-select {
-		width: auto;
-		max-width: 16rem;
 	}
 	.inline-form .hk-input {
 		max-width: 20rem;

@@ -71,7 +71,7 @@
 		{/if}
 		{#if parkedText(project)}
 			<!-- Parked on a Mac, waiting for its user to log in (I-1672). -->
-			<span data-testid="parked">{parkedText(project)}</span>
+			<span data-testid="parked" data-waits={project.parked?.waits_for}>{parkedText(project)}</span>
 		{/if}
 		<span class="status-facts">
 			{#if unsized(project)}

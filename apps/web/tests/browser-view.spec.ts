@@ -88,7 +88,9 @@ test('the tab connects, retries three times, then offers Resume view', async ({ 
 	await expect(page.getByRole('button', { name: 'Resume view' })).toBeVisible({
 		timeout: 30_000
 	});
-	await expect(page.getByText('The view could not be reached.')).toBeVisible();
+	const line = page.locator('.over').getByRole('status');
+	await expect(line).toBeVisible();
+	await expect(line).not.toHaveText('Connecting…');
 	expect(mints).toBe(4);
 	await shots(page, 'browser-stopped');
 

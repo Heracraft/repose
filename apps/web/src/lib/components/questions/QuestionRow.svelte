@@ -276,7 +276,10 @@
 					>{/if}<span aria-hidden="true">&nbsp;·&nbsp;</span><time
 					datetime={q.created_at}
 					title={dateTime(q.created_at)}>{asked}</time
-				>{#if expiry}<span class="qrow-expiry" title={dateTime(q.expires_at)}
+				>{#if expiry}<span
+						class="qrow-expiry"
+						data-testid="question-expiry"
+						title={dateTime(q.expires_at)}
 						><span aria-hidden="true">&nbsp;·&nbsp;</span>{expiry}</span
 					>{/if}
 			</p>

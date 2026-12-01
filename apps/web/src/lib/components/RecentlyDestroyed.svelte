@@ -215,7 +215,7 @@
 					onclick={showMore}
 					>{loadingMore ? 'Loading…' : hasMore ? 'Show more' : `Show ${more} more`}</button
 				>
-				<span
+				<span data-testid="destroyed-count"
 					>{hasMore
 						? `${visible.length} shown`
 						: `${visible.length} of ${destroyed.length} shown`}</span

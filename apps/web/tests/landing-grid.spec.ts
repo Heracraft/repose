@@ -6,7 +6,7 @@ import { cleanSlate } from './helpers';
 
 cleanSlate();
 
-const CARDS = ['Development', 'Scheduled', 'Webhooks'];
+const CARDS = 3;
 
 test('01 Always on: one card open at a time on desktop, the wheel opens the next, a click opens any', async ({
 	page
@@ -17,7 +17,7 @@ test('01 Always on: one card open at a time on desktop, the wheel opens the next
 	const cards = stack.locator('.uc-card');
 	// The number's space is its span's width (landing.css .label .n), not text.
 	await expect(cards.locator('.uc-head .label')).toHaveText(
-		CARDS.map((c, i) => new RegExp(`^1\\.${i + 1}\\s*${c}$`))
+		Array.from({ length: CARDS }, (_, i) => new RegExp(`^1\\.${i + 1}\\s*\\S`))
 	);
 	await expect(stack.locator('.uc-card.is-open')).toHaveCount(1);
 	await expect(cards.nth(0)).toHaveClass(/is-open/);

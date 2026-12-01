@@ -514,7 +514,7 @@
 					</form>
 				{/if}
 				{#if largerSizes.length === 0}
-					<p class="resize-note resize-disk">
+					<p class="resize-note resize-disk" data-testid="disk-largest">
 						{DISK_SIZES_GB[DISK_SIZES_GB.length - 1]} GB is the largest size.
 					</p>
 				{:else}

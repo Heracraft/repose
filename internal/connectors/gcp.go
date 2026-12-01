@@ -30,8 +30,8 @@ func init() {
 			{Name: "editor_service_account", Label: "Editor service account", Kind: "text", Clean: gcpServiceAccount},
 		},
 		Scopes: []Scope{
-			{Name: "viewer", Description: "The roles granted to the viewer principal"},
-			{Name: "editor", Description: "The roles granted to the editor principal"},
+			{Name: "viewer", Description: "What the viewer's roles allow"},
+			{Name: "editor", Description: "What the editor's roles allow"},
 		},
 		Env: []EnvVar{
 			{Name: "GOOGLE_APPLICATION_CREDENTIALS", Value: "{dir}/" + GCPCredentialsFile},
@@ -39,7 +39,7 @@ func init() {
 		},
 		Steps: []string{
 			"In your Google Cloud project, make a workload identity pool.",
-			"Paste the name its repose provider will have here, like projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose.",
+			"Name its provider below. The next page gives the commands that make it.",
 		},
 	})
 }

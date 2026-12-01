@@ -185,7 +185,7 @@
 		{#if !reachability.ok}
 			<!-- A full-bleed strip above the header: the page's edge, not a box
 			     in the column, so square and borderless. -->
-			<div class="outage">
+			<div class="outage" data-reason={reachability.reason}>
 				<p class="frame">
 					{reachability.reason === 'network'
 						? 'Cannot reach the API. Retrying…'

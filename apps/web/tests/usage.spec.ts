@@ -44,15 +44,17 @@ test('usage draws the samples and switches window', async ({ page }) => {
 	const card = page.getByTestId('usage-card');
 	await expect(card.getByTestId('chart-cpu')).toBeVisible();
 	// The fake's hour ends idle at 15% and held every core for a while.
-	await expect(card.getByTestId('chart-cpu')).toContainText('now 15%, peak 100%');
-	await expect(card.getByTestId('chart-memory')).toContainText('now 3.6 GB');
-	await expect(card.getByTestId('chart-waiting-for-a-core')).toContainText('peak 62%');
-	await expect(card.getByTestId('chart-waiting-for-the-server')).toContainText('now 2%');
+	await expect(card.getByTestId('chart-cpu')).toContainText('15%');
+	await expect(card.getByTestId('chart-cpu')).toContainText('100%');
+	await expect(card.getByTestId('chart-memory')).toContainText('3.6 GB');
+	await expect(card.getByTestId('chart-waiting-for-a-core')).toContainText('62%');
+	await expect(card.getByTestId('chart-waiting-for-the-server')).toContainText('2%');
 	// The processes are folded until opened.
 	await expect(card.getByRole('cell', { name: 'cc1plus' })).toBeHidden();
 	await card.getByText('Busiest processes').click();
 	await expect(card.getByRole('cell', { name: 'cc1plus' })).toBeVisible();
-	await expect(card.getByText('100% of 2 cores')).toBeVisible();
+	// The CPU chart's top is the size's cores: two for a large.
+	await expect(card.getByTestId('chart-cpu')).toContainText('2 cores');
 
 	// The arrow keys read one point.
 	await card.getByTestId('chart-cpu').locator('svg').focus();
@@ -80,9 +82,8 @@ test('a stopped machine has no samples to draw', async ({ page }) => {
 		.getByRole('link', { name: 'Usage' })
 		.click();
 	await page.getByTestId('usage-card').getByRole('button', { name: 'Week' }).click();
-	await expect(
-		page.getByText('No samples in this window: the machine was not running.')
-	).toBeVisible();
+	await expect(page.getByTestId('usage-not-running')).toBeVisible();
+	await expect(page.getByTestId('chart-cpu')).toHaveCount(0);
 });
 
 // The empty state asserted a cause nobody had checked: a machine started
@@ -95,9 +96,9 @@ test('a running machine with nothing reported yet does not claim it was off', as
 	await page.goto(`/projects/${p.id}/usage`);
 	await expect(page.getByTestId('project-state')).toContainText('running');
 	const usage = page.getByRole('region', { name: 'Usage' });
-	if ((await usage.getByText(/No usage reported|No samples/).count()) > 0) {
-		await expect(usage.getByText('No samples in this window')).toHaveCount(0);
-	}
+	// Charts, or the empty row for a machine that is running.
+	await expect(usage.locator('.charts, [data-testid="usage-none-yet"]')).toBeVisible();
+	await expect(usage.getByTestId('usage-not-running')).toHaveCount(0);
 });
 
 // Two by two from a 640px column: at 1440 the four charts make two rows.

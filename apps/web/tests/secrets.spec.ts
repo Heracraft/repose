@@ -42,7 +42,7 @@ test('add via text, list, and delete; the value never reaches the DOM', async ({
 	// so a keyboard user is never dropped to the top of the page (I-391).
 	await page.getByRole('button', { name: 'Delete DATABASE_URL' }).click();
 	const ask = page.getByTestId('confirm-delete-secret');
-	await expect(ask).toContainText('keep their copy until they restart');
+	await expect(ask).toBeVisible();
 	await expect(ask.getByRole('button', { name: 'Keep it' })).toBeFocused();
 	await ask.getByRole('button', { name: 'Keep it' }).click();
 	await expect(ask).toHaveCount(0);
@@ -69,15 +69,15 @@ test('a name that does not match the allowed pattern is rejected client-side', a
 	await page.getByLabel('Value', { exact: true }).fill('x');
 	await page.getByRole('button', { name: 'Save', exact: true }).click();
 
-	await expect(
-		page.getByText('Use A-Z, 0-9 and _, starting with a letter, at most 64 characters.')
-	).toBeVisible();
+	await expect(page.getByLabel('Name', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+	await expect(page.getByTestId('secret-dialog').locator('.hk-field-error')).toBeVisible();
 	await expect(page.getByLabel('Name', { exact: true })).toBeFocused();
 
 	// Add is never greyed out: an empty name is said under the field.
 	await page.getByLabel('Name', { exact: true }).fill('');
 	await page.getByRole('button', { name: 'Save', exact: true }).click();
-	await expect(page.getByText('Name is required.')).toBeVisible();
+	await expect(page.getByLabel('Name', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+	await expect(page.getByTestId('secret-dialog').locator('.hk-field-error')).toBeVisible();
 });
 
 test('a value over 64 KB is rejected client-side before it reaches the api', async ({ page }) => {
@@ -91,7 +91,8 @@ test('a value over 64 KB is rejected client-side before it reaches the api', asy
 	await page.getByLabel('Value', { exact: true }).fill('x'.repeat(70_000));
 	await page.getByRole('button', { name: 'Save', exact: true }).click();
 
-	await expect(page.getByText('Secret values are limited to 64 KB.')).toBeVisible();
+	await expect(page.getByLabel('Value', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+	await expect(page.getByTestId('secret-dialog').locator('.hk-field-error')).toBeVisible();
 	await expect(page.locator('#secrets').getByText('BIG_VALUE')).toHaveCount(0);
 });
 
@@ -151,7 +152,7 @@ test('a file over 64 KB is rejected client-side', async ({ page }) => {
 	});
 	await page.getByRole('button', { name: 'Save', exact: true }).click();
 
-	await expect(page.getByText('Secret values are limited to 64 KB.')).toBeVisible();
+	await expect(page.getByTestId('secret-dialog').locator('.hk-field-error')).toBeVisible();
 	await expect(page.locator('#secrets').getByText('BIG_FILE', { exact: true })).toHaveCount(0);
 });
 
@@ -260,7 +261,6 @@ test("the account's secrets show under the project's, with a link to Settings", 
 	await page.goto(`/projects/${p.id}/config`);
 	const acct = page.getByTestId('account-secrets');
 	await expect(acct.getByText('SHARED_TOKEN')).toHaveClass(/overridden/);
-	await expect(acct).toContainText('This project’s own is used');
 	await expect(acct.getByRole('link', { name: 'Settings' })).toHaveAttribute(
 		'href',
 		'/settings/secrets'

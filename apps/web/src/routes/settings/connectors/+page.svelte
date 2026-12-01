@@ -11,6 +11,8 @@
 	import { dateTime } from '$lib/format';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import { stateWord } from '$lib/connectorState';
+	import ProviderIcon from '$lib/components/ProviderIcon.svelte';
+	import { HOW, ORDER } from '$lib/connectorCopy';
 	import type { Connector, ConnectorKind } from '$lib/api/types';
 
 	let connectors = $state<Connector[] | undefined>(undefined);
@@ -35,6 +37,11 @@
 	}
 	onMount(load);
 
+	let ordered = $derived(
+		[...kinds].sort((a, b) => (ORDER.indexOf(a.kind) + 1 || 99) - (ORDER.indexOf(b.kind) + 1 || 99))
+	);
+	const connectedCount = (kind: string) => (connectors ?? []).filter((c) => c.kind === kind).length;
+
 	const statusText = (c: Connector) => stateWord(c.status, c.status_reason, c.method);
 </script>
 
@@ -48,10 +55,7 @@
 				: 'Connectors'}
 		</h2>
 	</div>
-	<p class="lede">
-		Connect a provider once. Each project's agents see it as an MCP server, and a machine uses it
-		under a grant you give.
-	</p>
+	<p class="lede">Connect a service once. Agents ask you before they use it.</p>
 	<LoadState
 		status={connectors !== undefined ? 'ready' : loadError ? 'failed' : 'loading'}
 		error={loadError}
@@ -80,11 +84,14 @@
 					{#each connectors as c (c.id)}
 						<tr>
 							<td class="c-name">
-								<a
-									class="hk-link"
-									href={resolve('/settings/connectors/[name]', { name: c.name })}
-									data-testid={`connector-${c.name}`}>{c.name}</a
-								>
+								<span class="name-cell">
+									<ProviderIcon kind={c.kind} size={18} />
+									<a
+										class="hk-link"
+										href={resolve('/settings/connectors/[name]', { name: c.name })}
+										data-testid={`connector-${c.name}`}>{c.name}</a
+									>
+								</span>
 								<span class="when-phone">{c.title}</span>
 							</td>
 							<td class="c-kind">{c.title}</td>
@@ -111,16 +118,23 @@
 {#if !gated && kinds.length > 0}
 	<section class="hk-section" aria-labelledby="connect-h">
 		<div class="hk-section-head">
-			<h2 id="connect-h" class="hk-h2-app">Connect a provider</h2>
+			<h2 id="connect-h" class="hk-h2-app">Add a connector</h2>
 		</div>
-		<ul class="kinds">
-			{#each kinds as k (k.kind)}
+		<ul class="tiles">
+			{#each ordered as k (k.kind)}
 				<li>
 					<a
-						class="hk-btn-secondary hk-btn-sm"
+						class="tile"
 						href={resolve('/settings/connectors/connect/[kind]', { kind: k.kind })}
-						data-testid={`connect-${k.kind}`}>{k.title}</a
+						data-testid={`connect-${k.kind}`}
 					>
+						<span class="tile-head">
+							<span class="tile-icon"><ProviderIcon kind={k.kind} size={24} /></span>
+							<span class="tile-title">{k.title}</span>
+							{#if connectedCount(k.kind) > 0}<span class="tile-on">Connected</span>{/if}
+						</span>
+						{#if HOW[k.kind]}<span class="tile-how">{HOW[k.kind]}</span>{/if}
+					</a>
 				</li>
 			{/each}
 		</ul>
@@ -149,13 +163,70 @@
 		text-align: right;
 		font-variant-numeric: tabular-nums;
 	}
-	.kinds {
-		display: flex;
-		flex-wrap: wrap;
+	.name-cell {
+		display: inline-flex;
+		align-items: center;
 		gap: 0.5rem;
+		color: var(--hk-text-2);
+	}
+	.tiles {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+		gap: 0.75rem;
 		margin: 0;
 		padding: 0;
 		list-style: none;
+	}
+	.tiles li {
+		display: grid;
+	}
+	.tile {
+		display: grid;
+		align-content: start;
+		gap: 0.625rem;
+		padding: 1rem;
+		border: 1px solid var(--hk-hairline);
+		border-radius: var(--hk-radius-xs);
+		background: var(--hk-surface);
+		color: var(--hk-text);
+		text-decoration: none;
+		transition: border-color 120ms;
+	}
+	.tile:hover {
+		border-color: var(--hk-text-4);
+	}
+	.tile:focus-visible {
+		outline: 2px solid var(--hk-accent, currentColor);
+		outline-offset: 2px;
+	}
+	.tile-head {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+	}
+	.tile-icon {
+		display: grid;
+		place-items: center;
+		width: 2.5rem;
+		height: 2.5rem;
+		flex: none;
+		border: 1px solid var(--hk-hairline);
+		border-radius: var(--hk-radius-xs);
+	}
+	.tile-title {
+		font-weight: 600;
+		font-size: 0.9375rem;
+	}
+	.tile-on {
+		margin-left: auto;
+		font-size: 0.75rem;
+		color: var(--hk-text-3);
+	}
+	.tile-how {
+		font-size: 0.8125rem;
+		line-height: 1.25rem;
+		color: var(--hk-text-3);
+		text-wrap: pretty;
 	}
 	.when-phone {
 		display: none;

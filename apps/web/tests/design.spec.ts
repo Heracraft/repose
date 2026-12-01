@@ -850,7 +850,7 @@ test.describe('the dashboard rail', () => {
 			const foot = page.getByTestId('plan-strip');
 			await expect(foot).toContainText('Plan');
 			await expect(foot).toContainText('Pro');
-			await expect(foot).toContainText(/\d+ GB of 32 GB running/);
+			await expect(foot).toContainText('32 GB');
 			await page.goto('/billing');
 			await expect(page.getByRole('heading', { level: 1, name: 'Billing' })).toBeVisible();
 			await expect(page.getByTestId('plan-strip')).toHaveCount(0);

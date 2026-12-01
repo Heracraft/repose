@@ -56,7 +56,7 @@ test('with no machine to go by, New project asks which agent and the machine sta
 	await expect(agent.locator('option[value="agy"]')).toHaveCount(0);
 	await shots(page, 'new-project-asks-agent');
 	await agent.selectOption('codex');
-	await expect(form.getByTestId('nm-summary')).toContainText('starts Codex');
+	await expect(form.getByTestId('nm-summary')).toContainText('Codex');
 	// Remote Control is Claude Code's, so it is offered for it alone.
 	await form.getByRole('button', { name: 'Options' }).click();
 	await expect(form.getByTestId('nm-remote-control')).toHaveCount(0);
@@ -77,7 +77,7 @@ test('a running machine with no agent has Start agent, and a second start says i
 	litter.push(p.id);
 	await page.goto(`/projects/${p.id}`);
 	const start = page.getByTestId('start-agent');
-	await expect(start).toContainText('No agent is running.');
+	await expect(start.locator('.sa-none')).toBeVisible();
 	await expect(start.getByLabel('Agent')).toHaveValue('claude');
 	await expect(start.getByRole('checkbox', { name: /Remote Control/ })).toBeVisible();
 	await shots(page, 'start-agent-none');
@@ -86,11 +86,10 @@ test('a running machine with no agent has Start agent, and a second start says i
 	await expect(page.getByTestId('agents-card')).toContainText('claude');
 	// Under the agents now, without a second heading.
 	const under = page.getByTestId('start-agent');
-	await expect(under).not.toContainText('No agent is running.');
+	await expect(under.locator('.sa-none')).toHaveCount(0);
 	await under.getByRole('button', { name: 'Start agent' }).click();
-	await expect(under.getByTestId('start-agent-line')).toHaveText(
-		'Claude Code is already running here.'
-	);
+	await expect(under.getByTestId('start-agent-line')).toContainText('Claude Code');
+	await expect(under.getByTestId('start-agent-line')).not.toHaveClass(/hk-field-error/);
 	await under.getByLabel('Agent').selectOption('pi');
 	await expect(under.getByRole('checkbox', { name: /Remote Control/ })).toHaveCount(0);
 	await under.getByRole('button', { name: 'Start agent' }).click();

@@ -106,6 +106,7 @@
 						<span
 							class="pc-state"
 							class:pc-off={r.state !== 'ok'}
+							data-state={r.state}
 							data-testid={`project-connector-${r.name}`}>{stateText(r)}</span
 						>
 						<span class="pc-act">
