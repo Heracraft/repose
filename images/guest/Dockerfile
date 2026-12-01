@@ -13,6 +13,7 @@
 # Named build contexts build.sh passes:
 #   bin     guestd and repose-hook, CGO_ENABLED=0, for TARGETARCH
 #   viewer  nix/guest/base/desktop/viewer (the desktop viewer page)
+#   nixbase nix/guest/base, for the scripts both bases share
 
 ARG UBUNTU=ubuntu:24.04
 
@@ -133,6 +134,7 @@ RUN for n in repose-notify repose-ask repose-mcp repose-presence; do ln -s repos
 COPY --from=viewer . /usr/local/share/repose/desktop-viewer/
 RUN cp -r /usr/share/novnc/core /usr/share/novnc/vendor /usr/local/share/repose/desktop-viewer/
 
+COPY --from=nixbase --chmod=0644 remote-control.sh /usr/local/libexec/repose/remote-control.sh
 COPY rootfs/ /
 COPY agent-guide.md /usr/local/share/repose/agent-guide.md
 COPY scripts/configure.sh /tmp/configure.sh

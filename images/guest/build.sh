@@ -98,6 +98,7 @@ for arch in "${archs[@]}"; do
     --platform "linux/$arch"
     --build-context "bin=$work/bin"
     --build-context "viewer=$repo/nix/guest/base/desktop/viewer"
+    --build-context "nixbase=$repo/nix/guest/base"
     --build-arg "BASE_VERSION=$version"
     --build-arg "GIT_SHA=$sha"
     --file "$here/Dockerfile"
