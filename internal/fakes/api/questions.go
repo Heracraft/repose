@@ -65,6 +65,10 @@ func (f *Fake) AddGrantQuestion(projectID, agent, connector, scope string, durat
 		f.mu.Unlock()
 		return Question{}, fmt.Errorf("no connector %s", connector)
 	}
+	if e := f.ghModeOff(c); e != nil {
+		f.mu.Unlock()
+		return Question{}, fmt.Errorf("%s: %s", e.Code, e.Message)
+	}
 	d := cn.Lookup(cn.Kind(c.Kind))
 	if scope == "" {
 		for _, sc := range d.Scopes {
@@ -547,6 +551,9 @@ func (f *Fake) answerGrant(q *Question, answer, via string) *apiError {
 	}
 	if conn == nil {
 		return errf("not_found", "No connector by that name.")
+	}
+	if e := f.ghModeOff(conn); e != nil {
+		return e
 	}
 	if conn.Status == cn.StatusBroken {
 		return errf("connector_broken", "The %s connector is not working. Fix it at %s/%s first.", conn.Name, cn.SettingsURL, conn.Name)

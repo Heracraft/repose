@@ -8,7 +8,7 @@ export const HOW: Record<string, string> = {
 	aws: 'No keys stored. Machines get credentials that last an hour.',
 	azure: 'No keys stored. Machines get credentials that last an hour.',
 	gcp: 'No keys stored. Machines get credentials that last an hour.',
-	github: 'Machines get hour-long tokens for the repositories you pick.',
+	github: 'Machines act as you, on their own repository. More on request.',
 	cloudflare: 'Each machine gets its own token, deleted when it is done.',
 	grafana: 'Each machine gets its own token, deleted when it is done.',
 	coolify: 'Machines never see your token.'

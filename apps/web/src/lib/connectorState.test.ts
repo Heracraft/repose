@@ -7,6 +7,6 @@ describe('stateWord', () => {
 		expect(stateWord('broken', 'setup', 'federate')).toBe('Not set up yet');
 		expect(stateWord('broken', 'check_failed', 'federate')).toBe('Roles refused');
 		expect(stateWord('broken', 'auth_failed', 'relay')).toBe('Token stopped working');
-		expect(stateWord('broken', 'owner_left', 'mint')).toBe('Owner needed');
+		expect(stateWord('broken', 'signin_needed', 'mint')).toBe('Sign-in needed');
 	});
 });

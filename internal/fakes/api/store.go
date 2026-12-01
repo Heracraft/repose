@@ -480,10 +480,11 @@ type userRec struct {
 	// finished Slack's page would.
 	Slack        *fakeSlack
 	SlackPending bool
-	// GhLoginCopy is whether a laptop may copy this account's GitHub CLI
-	// login (I-1340); true for a new account. GhTokenExpiresAt is what
-	// GitHub said about its GH_TOKEN (I-1342).
-	GhLoginCopy      bool
+	// GhMode is how the account's machines reach GitHub (I-1872):
+	// "login", "app" or "none"; "login" for a new account. A laptop may
+	// copy the gh login only in "login". GhTokenExpiresAt is what GitHub
+	// said about its GH_TOKEN (I-1342).
+	GhMode           string
 	GhTokenExpiresAt *time.Time
 	Cancelling       bool
 	// personal is the account's machine.nix saves, oldest first (I-490).
