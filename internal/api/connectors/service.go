@@ -814,6 +814,11 @@ func (s *Service) SetStanding(ctx context.Context, userID uuid.UUID, name string
 	if err != nil {
 		return nil, err
 	}
+	if r.Kind == cn.KindGitHub && len(set) > 0 {
+		if err := s.githubModeOn(ctx, userID); err != nil {
+			return nil, err
+		}
+	}
 	def := cn.Lookup(r.Kind)
 	err = db.InTx(ctx, s.Pool, func(tx db.Tx) error {
 		if _, err := tx.Exec(ctx, "delete from connector_standing where connector_id = $1", r.ID); err != nil {

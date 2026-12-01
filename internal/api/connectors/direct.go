@@ -330,7 +330,7 @@ func (s *Service) checkDirect(ctx context.Context, id uuid.UUID, kind cn.Kind, i
 		} else {
 			parent, err := s.githubParent(ctx, id, false)
 			if errors.Is(err, github.ErrSignInNeeded) {
-				return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "Sign in to GitHub again: connect GitHub from its page.", Detail: map[string]any{"reason": cpc.CodeUpstreamAuth}}
+				return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: "Sign in to GitHub again: connect GitHub from its page.", Detail: map[string]any{"reason": ReasonSignInNeeded}}
 			}
 			if err != nil {
 				return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")

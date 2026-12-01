@@ -370,7 +370,9 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 		inputs["owner"] = r.Inputs["owner"]
 		if _, err := s.githubRefreshRepos(ctx, r.ID); err != nil {
 			if errors.Is(err, github.ErrSignInNeeded) {
-				return nil, refuse(http.StatusBadRequest, "invalid", "Sign in to GitHub again: connect GitHub from its page.")
+				// Broken signin_needed already: the page shows how to
+				// mend it, which needs a code.
+				return s.Get(ctx, userID, existing)
 			}
 			return nil, refuse(http.StatusServiceUnavailable, "unavailable", "GitHub did not answer. Try again in a minute.")
 		}

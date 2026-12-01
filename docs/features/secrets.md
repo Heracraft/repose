@@ -18,16 +18,6 @@ $ repose secrets rm GEMINI_API_KEY
 Removed GEMINI_API_KEY
 ```
 
-```
-$ repose github setup
-Make a token at
-https://github.com/settings/personal-access-tokens/new?...
-Pick the repositories; it needs Contents and Pull requests write.
-Paste the token: ********
-Set GH_TOKEN for every project; 1 running machine has it now.
-Your gh login stays on your laptop, for every project.
-```
-
 On a stopped guest `set` prints `Set NAME (will be delivered at next
 start)`. `--from-file PATH` and `--from-env` read the value without a
 prompt. `list` prints name and last update, tab-separated, no header.
@@ -169,6 +159,24 @@ line says so, in `repose github status` and in `repose run`, which reads
 it from `account.json` and costs no api call for it. Only the account's
 token has a recorded expiry; a project's own shows `-`. `repose github`
 alone runs status. The dashboard's Settings → General shows the same.
+
+**One mode per account (I-1872, I-1874).** The three ways above stacked
+badly: all three put a credential inside the machine, `gh` used the copied
+login whatever else was there, and a `gh auth login` on the machine took a
+connector out of git. `users.github_mode` (0067) is now `login`, `app` or
+`none`, never two at once. `app` is the GitHub connector acting as the
+user: the api keeps the user's GitHub App token and refresh token sealed
+(the `connector_children` envelope, so the account's data key, which is
+kind 3's home), mints a child narrowed to the grant's repositories, and
+the machine gets that child in the connector's tmpfs directory, which
+`git`, `gh` (dev's `hosts.yml` is a link to it) and the `github` MCP server
+all use. A `GH_TOKEN` secret is held back from the machine in `app` mode.
+Nothing is copied from the laptop: `login_copy` is `mode = login`. The
+first-run question's `t` became `a`, which keeps the login home and opens
+the dashboard's connect page; `repose github setup` still works but is no
+longer offered. Each running machine in `app` mode gets a default grant,
+push to its project's own repository (every repository for one with no
+remote), and an agent asks for more.
 
 `repose github setup` (I-1064) is how a user gives the machines less than
 the gh login's reach: it names GitHub's fine-grained token form with
