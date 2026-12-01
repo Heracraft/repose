@@ -1276,4 +1276,4 @@ pointer, not a summary.
 - **I-1862** The seven connectors, the slices that build them, and the per-account gate `connectors_not_enabled` until slice D closes (owner ruling 8, 2026-11-30) — L40518
 - **I-1864** Connector logs and metrics carry ids only; relayed bytes count toward the project's egress; the privacy page says the proxy sees an agent's connector requests in memory and keeps none (2026-11-30) — L40523
 - **I-1868** Turning Remote Control on answers Claude Code's `Enable Remote Control?` for the user, and a repose-mcp sync never holds its lock across opencode's restart (lb-rc, ENG-330, 2026-11-30) — L40527
-- **I-1870** On a Mac a machine resting as a save keeps its save until it wakes or is destroyed, with no 6-hour limit, as a Linux frozen machine does (the owner's ruling, 2026-12-01; mac-nolimit, launch batch) — L40536
+- **I-1870** On a Mac a machine resting as a save keeps its save until it wakes or is destroyed, with no 6-hour limit, as a Linux frozen machine does (the owner's ruling, 2026-12-01; mac-nolimit, launch batch) — L40538
