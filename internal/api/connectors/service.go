@@ -232,8 +232,10 @@ func (s *Service) sealParent(ctx context.Context, q store.Querier, id, userID uu
 	return sealed, keyID, err
 }
 
-func checkMessage(code string, status int, def *cn.Definition) string {
+func checkMessage(code string, status int, def *cn.Definition, missing string) string {
 	switch code {
+	case cpc.CodeMissingPermission:
+		return def.Title + " accepted the token, but it lacks " + missing + ". Make the token on a service account with the Admin role."
 	case cpc.CodeUpstreamAuth:
 		return def.Title + " refused the token. Check that it is valid and has the permissions the steps name."
 	case cpc.CodeUpstreamUnreachable:
@@ -302,7 +304,7 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 	}
 	req := cpc.CheckRequest{ConnectorID: id.String(), Kind: string(kind), Parent: sealed, MCPPath: def.MCPPath}
 	for _, c := range def.Checks {
-		req.Checks = append(req.Checks, cpc.Check{Method: c.Method, Path: cn.CheckPath(c.Path, inputs)})
+		req.Checks = append(req.Checks, cpc.Check{Method: c.Method, Path: cn.CheckPath(c.Path, inputs), Need: def.CheckNeed(c, inputs)})
 	}
 	res, err := s.Proxy.Check(ctx, req)
 	if errors.Is(err, cpc.ErrUnreachable) {
@@ -327,7 +329,7 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 		cr.mcpOff = false
 	}
 	if !res.OK {
-		return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: checkMessage(res.Code, res.Status, def), Detail: map[string]any{"reason": res.Code, "status": res.Status}}
+		return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: checkMessage(res.Code, res.Status, def, res.Missing), Detail: map[string]any{"reason": res.Code, "status": res.Status}}
 	}
 	if def.Transport == cn.TransportDirect {
 		return s.checkDirect(ctx, id, kind, inputs, sealed)

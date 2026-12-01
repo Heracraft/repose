@@ -38,7 +38,7 @@
 	);
 	/** Per-scope inputs of a kind with a token: fill one or more. */
 	let scopeInputs = $derived(
-		(kind?.inputs ?? []).filter((x) => x.scope && kind?.method !== 'federate')
+		(kind?.inputs ?? []).filter((x) => x.scope && !x.auto && kind?.method !== 'federate')
 	);
 
 	/** Fields up front: required ones, and optional ones nobody fills in by default. */
@@ -47,7 +47,7 @@
 	);
 	/** Fields with a default most people keep, behind More options. */
 	let moreInputs = $derived(
-		(kind?.inputs ?? []).filter((x) => !x.scope && x.default && !x.required)
+		(kind?.inputs ?? []).filter((x) => (!x.scope && x.default && !x.required) || x.auto)
 	);
 	const hint = (field: string) => (kind ? HINT[`${kind.kind}.${field}`] : undefined);
 

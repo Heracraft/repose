@@ -170,7 +170,7 @@ func Kinds() []KindView {
 		d := cn.Lookup(k)
 		kv := KindView{Kind: string(k), Title: d.Title, Method: string(d.Method), HasToken: d.HasParent, Warning: d.Warning, Steps: d.Steps}
 		for _, in := range d.Inputs {
-			kv.Inputs = append(kv.Inputs, InputView{Name: in.Name, Label: in.Label, Required: in.Required, Kind: in.Kind, Scope: in.Scope, Default: in.Default})
+			kv.Inputs = append(kv.Inputs, InputView{Name: in.Name, Label: in.Label, Required: in.Required, Kind: in.Kind, Scope: in.Scope, Default: in.Default, Auto: in.Auto})
 		}
 		for _, sc := range d.Scopes {
 			kv.Scopes = append(kv.Scopes, ScopeView{Name: sc.Name, Description: sc.Description})
@@ -200,6 +200,7 @@ type InputView struct {
 	Kind     string `json:"kind"`
 	Scope    string `json:"scope,omitempty"`
 	Default  string `json:"default,omitempty"`
+	Auto     bool   `json:"auto,omitempty"`
 }
 
 // nextStep is the one thing to do for a connector that is not working, in

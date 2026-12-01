@@ -864,6 +864,7 @@ export interface ConnectorKind {
 		kind: 'url' | 'arn' | 'id' | 'text';
 		scope?: string;
 		default?: string;
+		auto?: boolean;
 	}[];
 	scopes: ConnectorScope[];
 	warning?: string;

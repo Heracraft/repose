@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1248 entries.
+1249 entries.
 
 ## Scope
 
@@ -1280,3 +1280,4 @@ pointer, not a summary.
 - **I-1872** GitHub on the machines is one mode per account: the laptop's `gh` login, repose's GitHub App acting as the user, or neither; never two at once (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — L40547
 - **I-1874** The GitHub connector acts as the user who connected it: a GitHub App user access token, narrowed per grant with GitHub's scoped-token endpoint; a machine in App mode pushes to its own project's repository without asking; any member of an organisation may connect its installation as themselves (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — L40558
 - **I-1876** Every grant is one tap, Grant or Deny, in every channel, and opens with repose's facts; only a scope its connector marks Confirm is approved on the dashboard (the owner's ruling, option C, 2026-12-01, ENG-287 comment) — L40569
+- **I-1878** A Grafana connector takes one Admin token; repose makes its own Viewer and Editor service accounts (the owner, 2026-12-01) — L40576

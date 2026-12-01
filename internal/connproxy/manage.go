@@ -126,9 +126,20 @@ func (s *Server) check(ctx context.Context, w http.ResponseWriter, req cpc.Check
 			s.mgmtFail(w, cpc.PathCheck, http.StatusBadRequest, cpc.CodeBadRequest)
 			return
 		}
-		st, _, _, err := s.call(ctx, p.Upstream, p.Inject, m, c.Path, http.Header{"Accept": {"application/json"}}, nil)
+		st, _, b, err := s.call(ctx, p.Upstream, p.Inject, m, c.Path, http.Header{"Accept": {"application/json"}}, nil)
 		if err == nil && (st < 200 || st >= 300) {
 			err = &upstreamError{code: codeFor(st), status: st}
+		}
+		if err == nil && len(c.Need) > 0 {
+			var have map[string]json.RawMessage
+			_ = json.Unmarshal(b, &have)
+			for _, k := range c.Need {
+				if _, ok := have[k]; !ok {
+					s.mgmtDone(cpc.PathCheck, cpc.CodeMissingPermission)
+					writeJSON(w, cpc.CheckResponse{OK: false, Code: cpc.CodeMissingPermission, Status: st, Failed: c.Path, Missing: k})
+					return
+				}
+			}
 		}
 		if err != nil {
 			code, status := asUpstream(err)

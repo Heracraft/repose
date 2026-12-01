@@ -52,6 +52,7 @@ const (
 	CodeUpstreamError       = "upstream_error"       // any other non-2xx
 	CodeUnsupported         = "unsupported"          // the kind has no such operation
 	CodeKeysUnavailable     = "keys_unavailable"     // the proxy has no unwrapped key yet
+	CodeMissingPermission   = "missing_permission"   // a check's answer lacked a Need key
 )
 
 // Binding is who a child is for (proposal §5.3).
@@ -78,6 +79,9 @@ type CheckRequest struct {
 type Check struct {
 	Method string `json:"method"`
 	Path   string `json:"path"`
+	// Need: keys the JSON object answered must have; the first missing
+	// one is CheckResponse.Missing, code missing_permission.
+	Need []string `json:"need,omitempty"`
 }
 
 // CheckResponse: OK, or the failing check's code and the upstream status.
@@ -85,7 +89,8 @@ type CheckResponse struct {
 	OK       bool            `json:"ok"`
 	Code     string          `json:"code,omitempty"`
 	Status   int             `json:"status,omitempty"`
-	Failed   string          `json:"failed,omitempty"` // the path that failed
+	Failed   string          `json:"failed,omitempty"`  // the path that failed
+	Missing  string          `json:"missing,omitempty"` // the Need key the answer lacked
 	MCPCache json.RawMessage `json:"mcp_cache,omitempty"`
 }
 

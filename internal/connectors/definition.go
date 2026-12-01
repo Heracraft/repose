@@ -71,6 +71,10 @@ type Input struct {
 	// or "" for the connector.
 	Scope   string
 	Default string
+	// Auto: a scope input repose fills itself when it is left empty (the
+	// Grafana service account, made by the proxy; DECISIONS I-1878). The
+	// scope is usable without it.
+	Auto bool
 	// Clean, when set, checks and rewrites a value after the Kind rule
 	// (a GCP provider name in any of its three spellings; slice D). Its
 	// error is the form's message.
@@ -109,6 +113,23 @@ type Inject struct {
 type Check struct {
 	Method string
 	Path   string // appended to the url input
+	// Need: keys the JSON object answered must have (Grafana's
+	// permissions map: the actions the token may take). NeedAuto: more,
+	// needed only while an Auto input is empty, so repose makes what it
+	// names (DECISIONS I-1878).
+	Need     []string
+	NeedAuto []string
+}
+
+// CheckNeed is what check c needs the answer to list, given inputs.
+func (d *Definition) CheckNeed(c Check, inputs map[string]string) []string {
+	need := append([]string(nil), c.Need...)
+	for _, in := range d.Inputs {
+		if in.Auto && inputs[in.Name] == "" {
+			return append(need, c.NeedAuto...)
+		}
+	}
+	return need
 }
 
 // Local is the pinned server the shim starts for a TransportLocal kind,
@@ -302,7 +323,7 @@ func (d *Definition) ScopeUsable(s string, inputs map[string]string) bool {
 		return false
 	}
 	for _, inp := range d.Inputs {
-		if inp.Scope == s && inputs[inp.Name] == "" {
+		if inp.Scope == s && !inp.Auto && inputs[inp.Name] == "" {
 			return false
 		}
 	}
