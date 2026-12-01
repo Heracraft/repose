@@ -1373,6 +1373,7 @@
 	   the action (review r1 dash-r1-3). */
 	.pname:focus-visible::after {
 		inset: 0 calc(-1 * var(--hk-row-bleed));
+		border-radius: var(--hk-radius-sm);
 		outline: 2px solid var(--hk-accent);
 		outline-offset: -2px;
 	}
@@ -1541,6 +1542,7 @@
 		position: absolute;
 		inset: 0 calc(-1 * var(--hk-row-bleed));
 		z-index: -1;
+		border-radius: var(--hk-radius-sm);
 		pointer-events: none;
 	}
 	@media (hover: hover) and (pointer: fine) {
