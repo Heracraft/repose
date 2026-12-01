@@ -33,6 +33,17 @@ export interface ClosedLine {
 /** The one line a closed question collapses to: what ended it, and where. */
 export function closedLine(q: Question): ClosedLine {
 	const via = q.answered_via ?? undefined;
+	if (q.grant && q.state === 'answered' && q.answer === 'granted') {
+		// A grant question (I-1852): the answer is the grant, not a word.
+		const from = via ? FROM[via] : undefined;
+		return {
+			text: from ? `Granted ${q.grant.connector} ${from}` : `Granted ${q.grant.connector}`,
+			tone: 'answered'
+		};
+	}
+	if (q.grant && q.state === 'cancelled' && q.answer === 'denied') {
+		return { text: `Denied ${q.grant.connector}`, tone: 'closed' };
+	}
 	if (q.state === 'answered') {
 		if (q.secret && via !== 'terminal') {
 			const from = via ? FROM[via] : undefined;
@@ -54,6 +65,7 @@ export function closedLine(q: Question): ClosedLine {
 		// --dismiss`); a close with no source (asker_gone,
 		// interrupted, a machine stop) is not the owner's doing.
 		if (via === 'dashboard' || via === 'cli') return { text: 'Dismissed', tone: 'closed' };
+		if (via === 'token') return { text: 'Dismissed with an API token', tone: 'closed' };
 		return { text: 'The agent stopped waiting', tone: 'closed' };
 	}
 	if (q.state === 'expired') return { text: 'Expired', tone: 'closed' };
@@ -116,12 +128,14 @@ export function layoutQuestions(questions: Question[]): ProjectQuestions[] {
 		}
 		g.pending++;
 		g.oldest = Math.min(g.oldest, time(q.created_at));
-		const first = lead.get(windowKey(q));
+		// A grant question is never folded, nor folds another: it asks for
+		// something else than the agent's other questions (rv-web P3-8).
+		const first = q.grant ? undefined : lead.get(windowKey(q));
 		if (first) {
 			first.folded.push(q);
 		} else {
 			const row = { question: q, folded: [] };
-			lead.set(windowKey(q), row);
+			if (!q.grant) lead.set(windowKey(q), row);
 			g.rows.push(row);
 		}
 	}

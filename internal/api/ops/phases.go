@@ -52,6 +52,10 @@ const (
 	// tmux session (DECISIONS I-1702): the agent op's, and the last phase
 	// of a create the dashboard asked to start one.
 	PhaseStartAgent = "start_agent"
+	// PhaseUpdateConnectors pushes the guest's whole connector set
+	// (DECISIONS I-1860), to a running machine only, and wakes nothing: a
+	// resting machine gets the set at its next push after the wake.
+	PhaseUpdateConnectors = "update_connectors"
 )
 
 // Op kinds.
@@ -80,6 +84,8 @@ const (
 	// KindAgent starts an agent on a running machine (DECISIONS I-1702):
 	// the dashboard's Start agent, POST /projects/{id}/agents.
 	KindAgent = "agent"
+	// KindUpdateConnectors pushes the connector set (DECISIONS I-1860).
+	KindUpdateConnectors = "update_connectors"
 )
 
 // PlanCreate is build then create, for a Nix project.
@@ -281,6 +287,11 @@ func PlanApply() []string { return []string{PhaseWake, PhaseApplyConfig} }
 // seconds (I-818).
 func PlanUpdateSecrets() []string { return []string{PhaseWake, PhaseUpdateSecrets} }
 
+// PlanUpdateConnectors pushes the connector set to a running machine
+// (DECISIONS I-1860). It does not wake one that rests: the 30-minute
+// federation push skips a resting machine and reaches it after the wake.
+func PlanUpdateConnectors() []string { return []string{PhaseUpdateConnectors} }
+
 // PlanExec runs one audited command, woken first (I-818): an operator's
 // exec that answers guest_unresponsive on a resting machine is a false
 // incident.
@@ -333,6 +344,9 @@ type delivery struct {
 	// do: hostd keeps none of it, so a guest that lost it — a stop and
 	// start, a reboot, a move to another host — comes back with it.
 	triggers []*hostdv1.Trigger
+	// connectors is the guest's whole connector set (DECISIONS I-1860),
+	// sent only to a host whose Hello names `connectors`.
+	connectors []*hostdv1.ConnectorDelivery
 	// values is every user secret's plaintext, for build-log redaction and
 	// the fragment scan; it never leaves this package.
 	values []string
@@ -419,7 +433,29 @@ func (e *Engine) delivery(ctx context.Context, p *store.Project, u *store.User) 
 		}
 		d.triggers = set
 	}
+	if e.connectors != nil && p.HostID != nil && e.hostHas(ctx, *p.HostID, FeatureConnectors) {
+		set, err := e.connectors.ForGuest(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		d.connectors = set
+	}
 	return d, nil
+}
+
+// FeatureConnectors is the Hello.features word of a hostd that relays the
+// connector set (UpdateConnectors and the connectors fields of a create,
+// start and restore) to guestd (DECISIONS I-1860). An older hostd would
+// answer UpdateConnectors invalid_argument, so the api sends none to it.
+const FeatureConnectors = "connectors"
+
+// hostHas reports whether the host's last Hello named feature.
+func (e *Engine) hostHas(ctx context.Context, hostID uuid.UUID, feature string) bool {
+	var ok bool
+	if err := e.pool.QueryRow(ctx, "select $2 = any(features) from hosts where id = $1", hostID, feature).Scan(&ok); err != nil {
+		return false
+	}
+	return ok
 }
 
 // resignHostCert re-signs the guest's host certificate once its address
@@ -643,6 +679,15 @@ func (e *Engine) buildCommand(ctx context.Context, op *store.Op, phase string) (
 			return nil, uuid.Nil, false, err
 		}
 		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_UpdateSecrets{UpdateSecrets: &hostdv1.UpdateSecrets{GuestId: p.GuestID.String(), Secrets: d.secrets}}}, *p.HostID, false, nil
+	case PhaseUpdateConnectors:
+		if p.GuestID == nil || p.HostID == nil || p.State != "running" || e.connectors == nil || !e.hostHas(ctx, *p.HostID, FeatureConnectors) {
+			return nil, uuid.Nil, true, nil
+		}
+		set, err := e.connectors.ForGuest(ctx, p.ID)
+		if err != nil {
+			return nil, uuid.Nil, false, err
+		}
+		return &hostdv1.Command{CommandId: newCommandID(), Cmd: &hostdv1.Command_UpdateConnectors{UpdateConnectors: &hostdv1.UpdateConnectors{GuestId: p.GuestID.String(), Connectors: set}}}, *p.HostID, false, nil
 	case PhaseStartAgent:
 		if p.GuestID == nil || p.HostID == nil {
 			return nil, uuid.Nil, false, &opError{code: "invalid", msg: "project has no guest"}
@@ -994,7 +1039,7 @@ func (e *Engine) buildCreate(ctx context.Context, op *store.Op, p *store.Project
 	cg := &hostdv1.CreateGuest{
 		ProjectId: p.ID.String(), GuestId: p.GuestID.String(), Class: p.Class, VolumeBytes: uint64(p.VolumeBytes),
 		Secrets: d.secrets, Env: d.env, SshCaPub: e.ca.UserCAPub(), Principals: d.principals, HostKey: d.hostKey, HostCert: d.hostCert,
-		UserId: p.UserID.String(), ProjectSlug: p.Slug, RemoteUrl: remote, ProjectJson: d.project, Triggers: d.triggers,
+		UserId: p.UserID.String(), ProjectSlug: p.Slug, RemoteUrl: remote, ProjectJson: d.project, Triggers: d.triggers, Connectors: d.connectors,
 	}
 	if bi != nil {
 		cg.BaseImage, cg.Menu = bi, MenuSpecOf(rev)
@@ -1015,7 +1060,7 @@ func (e *Engine) buildStart(ctx context.Context, op *store.Op, p *store.Project,
 	sg := &hostdv1.StartGuest{
 		GuestId: p.GuestID.String(), Secrets: d.secrets, Env: d.env, SshCaPub: e.ca.UserCAPub(), Principals: d.principals, HostKey: d.hostKey, HostCert: d.hostCert, ProjectJson: d.project,
 		Class:    p.Class, // I-260: a class changed while stopped applies at this start
-		Triggers: d.triggers,
+		Triggers: d.triggers, Connectors: d.connectors,
 	}
 	if isErofs(p) {
 		// The base the project should boot (its pending one, I-1464) and
@@ -1173,7 +1218,7 @@ func (e *Engine) buildRestore(ctx context.Context, op *store.Op, p *store.Projec
 	r := &hostdv1.Restore{
 		ProjectId: p.ID.String(), GuestId: gidStr, Class: p.Class, VolumeBytes: uint64(p.VolumeBytes), SystemClosure: closure,
 		Secrets: d.secrets, Env: d.env, SshCaPub: e.ca.UserCAPub(), Principals: d.principals, HostKey: d.hostKey, HostCert: d.hostCert,
-		UserId: p.UserID.String(), ProjectSlug: p.Slug, RemoteUrl: remote, ProjectJson: d.project, Triggers: d.triggers,
+		UserId: p.UserID.String(), ProjectSlug: p.Slug, RemoteUrl: remote, ProjectJson: d.project, Triggers: d.triggers, Connectors: d.connectors,
 	}
 	r.BlobPath, r.Sha256 = snap.BlobPath, sha256Of(snap)
 	if isErofs(p) {
@@ -1587,7 +1632,7 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 		}
 		e.log.Info("configuration applied", "event", "switch_done", "project_id", p.ID.String(), "rebooted", a != nil && a.Rebooted)
 		return nil
-	case PhaseUpdateSecrets:
+	case PhaseUpdateSecrets, PhaseUpdateConnectors:
 		return nil
 	case PhaseWake:
 		// The machine is awake, whether this phase woke it or found it

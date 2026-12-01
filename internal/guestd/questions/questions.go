@@ -79,6 +79,14 @@ const (
 	StateCancelled = "cancelled"
 	StateExpired   = "expired"
 	StateNoChannel = "no_channel"
+	// StateNoConnector closes a grant question whose connector the api
+	// does not know or the project may not use (DECISIONS I-1852);
+	// repose-ask --grant exits 8.
+	StateNoConnector = "no_connector"
+	// StateDuplicate closes a grant question while another for the same
+	// connector is open on the api (DECISIONS I-1852); repose-ask --grant
+	// exits 7, the other question still waits.
+	StateDuplicate = "duplicate"
 )
 
 // StatusExtended is the one AnswerQuestion status that closes nothing
@@ -100,6 +108,9 @@ var (
 	ErrNotFound = errors.New("questions: no such question")
 	ErrTooMany  = errors.New("questions: too many open questions")
 	ErrInvalid  = errors.New("questions: invalid question")
+	// ErrGrantOpen: a grant question for the connector at another scope is
+	// open; the returned question is that one.
+	ErrGrantOpen = errors.New("questions: a grant question for this connector is open")
 )
 
 // secretName is what a named secret may be called, the api's rule
@@ -151,6 +162,32 @@ type Question struct {
 	// question to the owner a second time (DECISIONS I-1404). "" from an
 	// asker that sends none.
 	RequestID string `json:"request_id,omitempty"`
+	// Grant is the connector a `repose-ask --grant` asks for (DECISIONS
+	// I-1852), with the scope (empty is the kind's default) and the
+	// duration in seconds (0 is the default). The answer that closes it
+	// carries no value: the grant reaches the machine as a connector push.
+	Grant          string `json:"grant,omitempty"`
+	GrantScope     string `json:"grant_scope,omitempty"`
+	GrantDurationS uint32 `json:"grant_duration_s,omitempty"`
+}
+
+// GrantTimeout is how long `repose-ask --grant` waits without --timeout:
+// a first grant is confirmed on the dashboard.
+const GrantTimeout = 2 * time.Hour
+
+// MaxGrantDuration is the longest grant an ask may name: 24 h.
+const MaxGrantDuration = 24 * time.Hour
+
+// grantName is a connector's name (internal/connectors.ValidName).
+var grantName = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
+
+// grantScope is a scope preset's name.
+var grantScope = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+// ValidGrant reports whether a `repose-ask --grant` names a connector and
+// scope in the right shape.
+func ValidGrant(name, scope string) bool {
+	return grantName.MatchString(name) && (scope == "" || grantScope.MatchString(scope))
 }
 
 // Open reports whether the question is still waiting.
@@ -257,12 +294,41 @@ func (s *Store) OpenAsk(q Question, timeout time.Duration) (Question, bool, erro
 			timeout = SecretTimeout
 		}
 	}
+	if q.Grant != "" {
+		if len(q.Options) > 0 || q.Secret != "" || !ValidGrant(q.Grant, q.GrantScope) || time.Duration(q.GrantDurationS)*time.Second > MaxGrantDuration {
+			return Question{}, false, fmt.Errorf("%w: a grant names a connector, an optional scope and at most 24h, with no options", ErrInvalid)
+		}
+		if timeout <= 0 {
+			timeout = GrantTimeout
+		}
+		// One open grant question per connector (proposal §9): a second
+		// ask waits on the first one's answer.
+		if held, ok := s.openGrant(q.Grant); ok {
+			if held.GrantScope != q.GrantScope {
+				// A wider ask must not ride on a narrower question.
+				return held, false, ErrGrantOpen
+			}
+			return held, true, nil
+		}
+	}
 	if q.RequestID != "" {
 		if held, ok := s.opened(q.RequestID); ok {
 			return held, true, nil
 		}
 	}
 	return s.open(q, timeout)
+}
+
+// openGrant is the open grant question for connector, if there is one.
+func (s *Store) openGrant(connector string) (Question, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.qs {
+		if e.q.Open() && e.q.Grant == connector {
+			return e.q, true
+		}
+	}
+	return Question{}, false
 }
 
 // opened is the question an earlier open with this request id made, if
@@ -325,7 +391,7 @@ func (s *Store) open(in Question, timeout time.Duration) (Question, bool, error)
 		ID: uuid.Must(uuid.NewV7()).String(), Agent: agent, Window: window, Text: text, Options: opts,
 		TimeoutS: uint32(timeout / time.Second), Created: now, Expires: now.Add(timeout), State: StateOpen,
 		AgentProc: proc, Secret: secret, LinkURL: in.LinkURL, LinkLabel: in.LinkLabel,
-		RequestID: in.RequestID,
+		RequestID: in.RequestID, Grant: in.Grant, GrantScope: in.GrantScope, GrantDurationS: in.GrantDurationS,
 	}
 	s.mu.Lock()
 	open := 0
@@ -395,7 +461,7 @@ func (s *Store) Wait(ctx context.Context, id string) (Question, error) {
 // question already closed is a no-op, so the api may resend.
 func (s *Store) Answer(id, status, answer string) error {
 	switch status {
-	case StateAnswered, StateCancelled, StateExpired, StateNoChannel:
+	case StateAnswered, StateCancelled, StateExpired, StateNoChannel, StateNoConnector, StateDuplicate:
 	default:
 		return fmt.Errorf("%w: unknown status %q", ErrInvalid, status)
 	}

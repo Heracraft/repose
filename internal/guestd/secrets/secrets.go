@@ -23,6 +23,7 @@ import (
 	"time"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	gconnectors "github.com/heracraft/repose/internal/guestd/connectors"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 )
 
@@ -165,12 +166,53 @@ func (h *Handler) Restore(ctx context.Context) error {
 	if _, err := os.Stat(h.paths.SecretsRefresh()); err == nil || !os.IsNotExist(err) {
 		return nil
 	}
+	list, err := h.readSecretFiles()
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 && len(gconnectors.ReadEnvRows(h.paths)) == 0 {
+		return nil
+	}
+	env, err := h.writeEnv(list)
+	if err != nil {
+		return err
+	}
+	h.pushTmux(ctx, env)
+	h.log.Info("secrets refresh rebuilt", "event", "write_secrets", "count", len(list))
+	return nil
+}
+
+// RefreshEnv rewrites the env files from the secret files on the tmpfs and
+// the connectors' env rows, and mirrors them into tmux. WriteConnectors
+// calls it after a push changes the connectors' env (DECISIONS I-1860): a
+// connector's value joins the file BASH_ENV loads, and a named secret of
+// the same name wins. While the values stay the same the generation does
+// too, so a token refresh, which changes a file and no env value, leaves
+// every shell as it is.
+func (h *Handler) RefreshEnv(ctx context.Context) error {
+	if err := h.ensureDirs(); err != nil {
+		return err
+	}
+	list, err := h.readSecretFiles()
+	if err != nil {
+		return err
+	}
+	env, err := h.writeEnv(list)
+	if err != nil {
+		return err
+	}
+	h.pushTmux(ctx, env)
+	return nil
+}
+
+// readSecretFiles reads the named secrets back from the tmpfs.
+func (h *Handler) readSecretFiles() ([]*guestdv1.Secret, error) {
 	entries, err := os.ReadDir(h.paths.SecretsDir())
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return nil, nil
 		}
-		return sysdep.Errf(sysdep.CodeInternal, "list secrets directory: %w", err)
+		return nil, sysdep.Errf(sysdep.CodeInternal, "list secrets directory: %w", err)
 	}
 	var list []*guestdv1.Secret
 	for _, e := range entries {
@@ -187,16 +229,7 @@ func (h *Handler) Restore(ctx context.Context) error {
 		}
 		list = append(list, &guestdv1.Secret{Name: name, Value: v})
 	}
-	if len(list) == 0 {
-		return nil
-	}
-	env, err := h.writeEnv(list)
-	if err != nil {
-		return err
-	}
-	h.pushTmux(ctx, env)
-	h.log.Info("secrets refresh rebuilt", "event", "write_secrets", "count", len(list))
-	return nil
+	return list, nil
 }
 
 func (h *Handler) ensureDirs() error {
@@ -303,6 +336,16 @@ func (h *Handler) writeEnv(list []*guestdv1.Secret) (envFile, error) {
 		}
 		out.rows = append(out.rows, envRow{s.GetName(), string(s.GetValue())})
 		current[s.GetName()] = s.GetValue()
+	}
+	// The connectors' stable values join the set; a named secret of the
+	// same name wins, as a project secret wins over an account secret
+	// (DECISIONS I-1860, I-697).
+	for _, r := range gconnectors.ReadEnvRows(h.paths) {
+		if _, taken := current[r.Name]; taken || !exported(r.Name) {
+			continue
+		}
+		out.rows = append(out.rows, envRow{r.Name, r.Value})
+		current[r.Name] = []byte(r.Value)
 	}
 	sort.Slice(out.rows, func(i, j int) bool { return out.rows[i].name < out.rows[j].name })
 

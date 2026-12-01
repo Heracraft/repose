@@ -82,8 +82,10 @@ var guestCommands = map[string]string{
 	"npx":       "images/guest/Dockerfile:nodejs",
 	"go":        "images/guest/Dockerfile:go",
 	"uv":        "images/guest/Dockerfile:uv",
-	"rustup":    "images/guest/Dockerfile:rustup",
-	"docker":    "images/guest/Dockerfile:docker-ce",
+	// uv's installer puts uvx beside uv (nixpkgs' uv has both).
+	"uvx":    "images/guest/Dockerfile:uv",
+	"rustup": "images/guest/Dockerfile:rustup",
+	"docker": "images/guest/Dockerfile:docker-ce",
 	// The quick tunnel for an owner who is away (I-1246).
 	"cloudflared": "images/guest/Dockerfile:cloudflared",
 	"claude":      "images/guest/scripts/install-agents.sh:claude",

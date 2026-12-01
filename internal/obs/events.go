@@ -145,6 +145,9 @@ var RequiredEvents = map[Component][]string{
 	ComponentAdmin:   {EventAdminAction},
 	ComponentHostdev: {},
 	ComponentHook:    {},
+	// The connector proxy's events are its own (docs/ops/OBSERVABILITY.md
+	// "Connector proxy"); none of §5's lists names it.
+	ComponentConnectorProxy: {},
 }
 
 // PendingEvents are events in §5 whose producer does not exist yet, with the

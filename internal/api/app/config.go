@@ -22,8 +22,36 @@ type Config struct {
 	Listen         string
 	GRPCListen     string
 	InternalListen string
-	MetricsListen  string
-	Migrate        bool
+	// Connectors (DECISIONS I-1834..I-1862). ConnectorProxyURL is the
+	// proxy's management address (https://10.200.3.4:8446); empty leaves
+	// relayed connectors unable to connect or grant.
+	// ConnectorProxyListen is the listener the proxy pulls the api's
+	// state and keys from, behind its client certificate; empty is off.
+	// ConnectorsGate keeps connectors off for every account whose
+	// users.connectors_enabled is false (I-1862). OIDCIssuer is the
+	// issuer URL; OIDCKeyVaultURL and OIDCKeyName the Key Vault RSA key
+	// that signs (I-1854). STSEndpoint is AWS STS for the connect check.
+	ConnectorProxyURL    string
+	ConnectorProxyListen string
+	ConnectorsGate       bool
+	OIDCIssuer           string
+	OIDCKeyVaultURL      string
+	OIDCKeyName          string
+	STSEndpoint          string
+	// Slice D. The GitHub App (proposal §11.4): its client id or app id,
+	// slug, OAuth client id and secret (the install's code exchange) and
+	// PEM private key, a platform credential like the Polar key; no key
+	// leaves GitHub off. EntraAuthority and GoogleSTSEndpoint are the Azure
+	// and GCP connect checks' token endpoints.
+	GitHubAppID           string
+	GitHubAppSlug         string
+	GitHubAppClientID     string
+	GitHubAppClientSecret string
+	GitHubAppKey          string
+	EntraAuthority        string
+	GoogleSTSEndpoint     string
+	MetricsListen         string
+	Migrate               bool
 	// KeyVault, when set, replaces the Azure Key Vault (or the in-memory
 	// dev vault); tests use it to share one vault across processes.
 	KeyVault secrets.KeyVault
@@ -94,15 +122,29 @@ func env(name, def string) string {
 // FromEnv reads the configuration.
 func FromEnv() (Config, error) {
 	c := Config{
-		Mode:           env("API_MODE", "all"),
-		Listen:         env("API_LISTEN", ":8080"),
-		GRPCListen:     env("API_GRPC_LISTEN", ":8443"),
-		InternalListen: env("API_INTERNAL_LISTEN", ":8444"),
-		MetricsListen:  env("API_METRICS_LISTEN", ":9103"),
-		DatabaseURL:    os.Getenv("DATABASE_URL"),
-		LogtoIssuer:    strings.TrimRight(os.Getenv("LOGTO_ISSUER"), "/"),
-		LogtoM2MID:     os.Getenv("LOGTO_M2M_CLIENT_ID"),
-		LogtoM2MSecret: os.Getenv("LOGTO_M2M_CLIENT_SECRET"),
+		Mode:                  env("API_MODE", "all"),
+		Listen:                env("API_LISTEN", ":8080"),
+		GRPCListen:            env("API_GRPC_LISTEN", ":8443"),
+		InternalListen:        env("API_INTERNAL_LISTEN", ":8444"),
+		ConnectorProxyURL:     os.Getenv("CONNECTOR_PROXY_URL"),
+		ConnectorProxyListen:  os.Getenv("API_CONNECTOR_PROXY_LISTEN"),
+		ConnectorsGate:        os.Getenv("CONNECTORS_GATE") != "off",
+		OIDCIssuer:            env("OIDC_ISSUER", "https://id.repose.run"),
+		OIDCKeyVaultURL:       os.Getenv("OIDC_KEYVAULT_URL"),
+		OIDCKeyName:           env("OIDC_KEY_NAME", "repose-oidc-signing"),
+		STSEndpoint:           env("AWS_STS_ENDPOINT", "https://sts.amazonaws.com/"),
+		GitHubAppID:           os.Getenv("GITHUB_APP_ID"),
+		GitHubAppSlug:         os.Getenv("GITHUB_APP_SLUG"),
+		GitHubAppClientID:     os.Getenv("GITHUB_APP_CLIENT_ID"),
+		GitHubAppClientSecret: os.Getenv("GITHUB_APP_CLIENT_SECRET"),
+		GitHubAppKey:          os.Getenv("GITHUB_APP_PRIVATE_KEY"),
+		EntraAuthority:        env("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com"),
+		GoogleSTSEndpoint:     env("GOOGLE_STS_ENDPOINT", "https://sts.googleapis.com/v1/token"),
+		MetricsListen:         env("API_METRICS_LISTEN", ":9103"),
+		DatabaseURL:           os.Getenv("DATABASE_URL"),
+		LogtoIssuer:           strings.TrimRight(os.Getenv("LOGTO_ISSUER"), "/"),
+		LogtoM2MID:            os.Getenv("LOGTO_M2M_CLIENT_ID"),
+		LogtoM2MSecret:        os.Getenv("LOGTO_M2M_CLIENT_SECRET"),
 		// API_RESOURCE keeps the old name after the move to repose.run: it
 		// is the opaque audience Logto issues tokens for, not an address,
 		// and every installed CLI asks for it (DECISIONS I-1156).

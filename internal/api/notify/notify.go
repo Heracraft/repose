@@ -801,6 +801,7 @@ var platformSubjects = map[string]string{
 	"egress_stopped":         "Your machines were stopped: egress limit",
 	"disk_over_plan":         "Your projects hold more than your plan's disk",
 	"machines_restarted":     "The server running your machines restarted",
+	"connector_broken":       "A connector stopped working",
 	"notify_channel_broken":  "Google Chat notifications stopped",
 }
 
@@ -941,7 +942,7 @@ func ntfyPriority(kind string) string {
 	switch kind {
 	case "agent_question":
 		return "5"
-	case "agent_done", "error", "snapshot_failed", "base_update_failed", "billing_stopped", "destroy_failed", "stop_failed", "abuse_stopped", "oom_stopped", "personal_failed", "boot_failed", "machines_restarted", "trigger_failed":
+	case "agent_done", "error", "snapshot_failed", "base_update_failed", "billing_stopped", "destroy_failed", "stop_failed", "abuse_stopped", "oom_stopped", "personal_failed", "boot_failed", "machines_restarted", "trigger_failed", "connector_broken":
 		return "4"
 	}
 	return "3"

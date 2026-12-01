@@ -28,7 +28,9 @@ users        (id pk, logto_sub text unique, handle text unique, email text,
               billing_status text,  -- none|trial|active|past_due|suspended|exempt (I-16, I-289): a
                                     -- projection of subscriptions.status; 'none' is no plan yet
               has_card bool, trial_credit_cents bigint, project_limit int, xl_limit int,
-              suspended_at, suspended_reason text, cancelled_at, deleted_at)
+              suspended_at, suspended_reason text, cancelled_at, deleted_at,
+              connectors_enabled bool not null default false)  -- 0062, I-1862: the per-account
+                                    -- gate; connectors_not_enabled while false and CONNECTORS_GATE is on
               -- project_limit raises the account's project cap above 100 and
               -- never lowers it (I-569)
               -- trial_credit_cents is a projection of credit_ledger maintained by a
@@ -355,8 +357,8 @@ abuse_events (id pk, project_id fk, user_id fk, ts, kind text,  -- miner
 questions    (id pk,               -- chosen by guestd (UUIDv7); a re-announcement inserts nothing
               project_id fk, guest_id uuid, event_id uuid,  -- the agent_question event that notified the owner
               agent text, tmux_window text null, text text, options text[],  -- 0..3
-              state text,          -- pending|answered|cancelled|expired|no_channel
-              answer text null, answered_via text null,  -- dashboard|cli|ntfy|email|gchat|terminal|agent (I-690, I-692)
+              state text,          -- pending|answered|cancelled|expired|no_channel|no_connector|duplicate (0062, I-1852)
+              answer text null, answered_via text null,  -- dashboard|cli|ntfy|email|gchat|terminal|agent|token (I-690, I-692; token: a dismissal with an API token, I-1852)
               expires_at, answered_at null,
               delivered_at null, delivery text null,  -- ok|gone|given_up|guest: the close reached the guest, or why not
               deliver_command_id uuid null, deliver_attempts int, deliver_next_at null,
@@ -364,10 +366,67 @@ questions    (id pk,               -- chosen by guestd (UUIDv7); a re-announceme
                                        -- its value goes to `secrets`, never to `answer`
               secret_op_id uuid null,  -- the UpdateSecrets op the answer queued; the close is
                                        -- delivered once that op is done or error
-              hold_pending bool not null default false)  -- a dashboard hold the worker has yet to
+              hold_pending bool not null default false,  -- a dashboard hold the worker has yet to
                                        -- send the guest (0058, I-1770)
+              grant_connector_id uuid null, grant_scope text null, grant_duration_s int null,
+              grant_op_id uuid null)   -- the UpdateConnectors a grant answer queued; the close waits for it
+                                       -- a `repose-ask --grant` (0062, I-1852); its answer is
+                                       -- "granted" or the question closes cancelled
               -- repose-ask (0006, I-244/I-245); text and answer are tenant content stored
               -- like events.summary: plain, shown to the owner, never logged
+
+connector_proxy_keys (id pk, box_public bytea,   -- 32 bytes, X25519 (0062, I-1840)
+              wrapped_seed bytea null,         -- wrapped by Key Vault's connector-wrap; null once retired
+              chain_mac bytea null,            -- by the previous active seed; null for the pinned first
+              kv_key_version text, created_at, active_at null, retired_at null)
+              -- the connector proxy's keys, which the api stores and cannot open; new
+              -- parents are sealed to the newest row with active_at set and no retired_at
+
+connectors   (id pk, user_id fk, name text,     -- unique (user_id, name), ^[a-z][a-z0-9-]{1,31}$ (0062, I-1834)
+              kind text,                         -- coolify|grafana|aws|github|cloudflare|azure|gcp
+              inputs jsonb,                      -- non-secret: url, role ARNs and service account ids per scope, audience, region
+              sealed bytea null,                 -- the parent sealed to the proxy; null for federate
+              sealed_key_id uuid null fk,        -- connector_proxy_keys.id it is sealed to
+              mcp_cache jsonb null,              -- initialize and tools/list, from connect and each check
+              env_default bool,                  -- unique per (user_id, kind) where true
+              status text, status_reason text null, status_at,  -- ok|expiring|broken; auth_failed|check_failed|setup
+              notified_at null,                  -- the owner was told it broke; cleared when it works again
+              checked_at null, created_at, updated_at,
+              github_repos jsonb null)           -- 0063, GitHub only: [{id, name, push}], the installation's
+                                                 -- repositories the connecting owner reaches; every token is
+                                                 -- minted for these ids only (editor: those with push)
+
+connector_projects (connector_id fk, project_id fk)   -- no rows: every project may use it (0062, I-1852)
+
+connector_standing (connector_id fk, project_id fk, scope text, max_duration_s int, created_at)
+              -- pk (connector_id, project_id): a grant issued at every start (0062, I-1852)
+
+connector_grants (id pk, connector_id fk, project_id fk, guest_id uuid, scope text,
+              starts_at, expires_at, ended_at null,
+              end_reason text null,              -- expired|revoked|stopped|destroyed|restored|disconnected|replaced
+              question_id uuid null,
+              granted_via text,                  -- dashboard|link|cli|standing
+              sealed_child bytea null, sealed_child_exp null,  -- relayed: the child sealed by the proxy
+              mint_count int,                    -- n of the last repose-<connector id>-<grant id>-<n>, counted before the mint
+              minted_at null,                    -- when mint_count moved: the sweep leaves that mint ten minutes
+              pending_reason text null, next_try_at null,  -- the credential is not made yet, and why
+                                                 -- ('creating' from the insert, so a crash is retried)
+              token_pushed_at null,              -- federate: when the last token went to the machine
+              created_at, updated_at)
+              -- one live grant per (connector_id, guest_id) (0062, I-1852, I-1856)
+
+connector_children (id pk, grant_id fk, connector_id fk,
+              name text unique,                  -- repose-<connector id>-<grant id>-<n>
+              handle text,                       -- the provider's id, never the value; unique per connector
+              ciphertext bytea null, dek_wrapped bytea null, kv_key_version text null,
+                                                 -- a minted child the guest needs in clear (slice D), under
+                                                 -- the account's data key; null for one only the proxy holds
+              expires_at, revoked_at null, created_at)
+              -- every mint, recorded before anything else uses it (0062, I-1856)
+
+connector_seals (sid pk, grant_id fk, guest_id uuid, expires_at, revoked_at null)
+              -- every child's seal id; revoked ones not yet expired are the proxy's
+              -- revocation list (0062, I-1838)
 
 waitlist     (user_id pk fk, joined_at, invited_at null, hold_until null,
               invited_by text null,    -- auto | the operator's audit actor
@@ -582,6 +641,11 @@ Rules:
   to `internal/db.partitionedTables` and left out of `DropExpiredPartitions`
   grows for ever and nothing else breaks, which is what
   `TestPartitions` now reads for all three.
+- No connector column holds a plaintext credential (I-1842): `connectors.sealed`
+  and `connector_grants.sealed_child` are sealed to the connector proxy, which
+  the api cannot open; `connector_children.ciphertext` is the secrets envelope.
+  `audit_log.detail` of a connector action carries ids, the kind, the scope and
+  handles, never a token.
 - Secrets values never appear in `audit_log.detail` or anywhere but
   `secrets.ciphertext` and `webhook_routes.ciphertext`. A webhook row's
   `audit_log.detail` carries the route's name and never its token.

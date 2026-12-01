@@ -23,6 +23,7 @@ import (
 
 	"github.com/heracraft/repose/internal/api/buildlog"
 	"github.com/heracraft/repose/internal/api/ca"
+	"github.com/heracraft/repose/internal/api/connectors"
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/hostmgr"
 	"github.com/heracraft/repose/internal/api/meter"
@@ -37,6 +38,7 @@ import (
 	"github.com/heracraft/repose/internal/api/webhooks"
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/db/testdb"
+	"github.com/heracraft/repose/internal/fakes/connproxy"
 	fakehostd "github.com/heracraft/repose/internal/fakes/hostd"
 	"github.com/heracraft/repose/internal/fakes/kv"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
@@ -71,6 +73,11 @@ type Harness struct {
 	// Triggers owns a project's triggers and their runs (I-1248). Its
 	// clock does not tick unless a test drives it.
 	Triggers *triggers.Store
+	// Connectors is the account's connectors (DECISIONS I-1834), on the
+	// fake proxy ConnProxy, ungated. Its tick does not run unless a test
+	// drives it (Connectors.Tick).
+	Connectors *connectors.Service
+	ConnProxy  *connproxy.Fake
 
 	engine       atomic.Pointer[ops.Engine]
 	saysCancel   context.CancelFunc
@@ -135,6 +142,22 @@ func New(t *testing.T, o Options) *Harness {
 	// itself, as it drives Questions.Once and Resting.Once.
 	h.Triggers = triggers.New(pool, webhooks.New(pool, h.Secrets, "hooks.test"))
 	h.Events.SetTriggers(h.Triggers)
+	h.ConnProxy = connproxy.New()
+	t.Cleanup(h.ConnProxy.Close)
+	if _, err := pool.Exec(ctx, "insert into connector_proxy_keys (id, box_public, kv_key_version, active_at) values ($1, $2, 'test', now())", store.NewID(), h.ConnProxy.PublicKey()); err != nil {
+		t.Fatal(err)
+	}
+	h.Connectors = &connectors.Service{Pool: pool, Proxy: h.ConnProxy.Client(), Log: log,
+		Push: func(ctx context.Context, projectID uuid.UUID) (uuid.UUID, error) {
+			pid := projectID
+			e := h.engine.Load()
+			if e == nil {
+				return uuid.Nil, nil
+			}
+			return e.Enqueue(ctx, pool, ops.NewOp{Kind: ops.KindUpdateConnectors, ProjectID: &pid, Phases: ops.PlanUpdateConnectors()}, true)
+		}}
+	h.Questions.Grants = h.Connectors
+	h.Events.SetConnectorAuth(h.Connectors.GuestAuthFailed)
 	h.HostMgr.SetHandlers(hostmgr.Handlers{
 		Hello: func(ctx context.Context, hostID uuid.UUID, hl *hostdv1.Hello) error {
 			if f := h.helloHook.Load(); f != nil {
@@ -146,6 +169,7 @@ func New(t *testing.T, o Options) *Harness {
 				e.OnHello(ctx, hostID, hl)
 			}
 			h.Resting.OnHello(ctx, hostID, hl)
+			h.Connectors.OnHello(ctx, hostID)
 			return nil
 		},
 		Result: func(ctx context.Context, hostID uuid.UUID, r *hostdv1.Result) {
@@ -217,6 +241,9 @@ func (h *Harness) StartEngine(cfg ops.Config) *ops.Engine {
 	ectx, ecancel := context.WithCancel(h.Ctx)
 	h.engineCancel = ecancel
 	e := ops.New(h.Pool, h.HostMgr, h.CA, h.Secrets, h.Logs, h.Events, h.Metrics, h.Log, cfg)
+	if h.Connectors != nil {
+		e.SetConnectors(h.Connectors)
+	}
 	h.engine.Store(e)
 	h.Engine = e
 	go e.Run(ectx)

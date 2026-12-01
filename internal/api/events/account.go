@@ -103,7 +103,13 @@ func (i *Ingest) Account(ctx context.Context, userID uuid.UUID, kind string, pay
 // server under the user's machines restarting (DECISIONS I-645).
 var UserNoticeKinds = map[string]bool{
 	"machines_restarted": true,
+	// A connector's provider refused its token (DECISIONS I-1850): told
+	// once, until the owner replaces it or the check passes again.
+	KindConnectorBroken: true,
 }
+
+// KindConnectorBroken is the notice a broken connector sends once.
+const KindConnectorBroken = "connector_broken"
 
 // ErrNotUserNoticeKind is InsertUserNotice's answer to another kind.
 var ErrNotUserNoticeKind = errors.New("events: not a user notice kind")

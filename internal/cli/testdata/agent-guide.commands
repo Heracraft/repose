@@ -39,3 +39,4 @@ ss
 sudo
 systemctl
 uv
+uvx

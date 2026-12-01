@@ -137,6 +137,11 @@ type Server struct {
 	// secretRelay says whether the connected hostd relays a secret
 	// question's name (I-929); nil, or false, refuses `--secret`.
 	secretRelay func() bool
+	// grantRelay says whether the connected hostd relays a grant
+	// question (I-1852); grantCheck says whether this machine has the
+	// connector and scope it names.
+	grantRelay func() bool
+	grantCheck func(connector, scope string) string
 	// linkSink takes a notify with a link (I-931).
 	linkSink LinkSink
 	// agentLookup names the registry's agent for a "pid:starttime", ""

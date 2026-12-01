@@ -8,6 +8,9 @@
 //	forward   ~/.repose/mcp/forward/NAME.json, written by repose-mcp hold
 //	laptop    ~/.repose/mcp/laptop.json "user", written by the CLI's carry
 //	laptop    ~/.repose/mcp/laptop.json "projects", Claude Code local scope
+//	repose    /run/repose/connectors/mcp.json, the account's connectors
+//	          (I-1846), each the shim `repose-mcp connector NAME`; a
+//	          laptop http server of a connector's URL is adopted (I-1848)
 //
 // A name already claimed is skipped for the later source. An entry in an
 // agent's file belongs to repose only while its value equals what repose
@@ -27,6 +30,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/heracraft/repose/internal/connectors"
 )
 
 // Agents are the six agents sync renders for, in display order.
@@ -97,6 +102,15 @@ type Registry struct {
 	// SecretsDir is /run/repose/secrets: a carried remote server whose
 	// secret is missing there and in the environment is left out.
 	SecretsDir string
+	// Connectors are the connectors the project may use (I-1846), from
+	// /run/repose/connectors/mcp.json.
+	Connectors map[string]connectors.GuestEntry
+	// NoMCP are connectors with no MCP server here (a kind without one, a
+	// Coolify with MCP off): no agent gets them, status still lists them.
+	NoMCP map[string]connectors.GuestEntry
+	// ProjectNames are the server names of the checkouts' .mcp.json,
+	// which win over a connector of the same name in Claude Code.
+	ProjectNames map[string]bool
 }
 
 // Paths are the files the registry reads and writes. Tests point them at a
@@ -107,6 +121,7 @@ type Paths struct {
 	SecretsDir string // /run/repose/secrets
 	SocketDir  string // /run/repose/mcp, where a forward's socket lives
 	Etc        string // root of the agents' system layers, "/" in a guest
+	Connectors string // /run/repose/connectors/mcp.json; "" reads none
 }
 
 // DefaultPaths are the guest's paths for home. REPOSE_SECRETS_DIR moves the
@@ -119,6 +134,7 @@ func DefaultPaths(home string) Paths {
 		SecretsDir: "/run/repose/secrets",
 		SocketDir:  "/run/repose/mcp",
 		Etc:        "/",
+		Connectors: ConnectorsFile(),
 	}
 	if d := os.Getenv("REPOSE_SECRETS_DIR"); d != "" {
 		p.SecretsDir = d
@@ -190,6 +206,8 @@ func Load(p Paths) *Registry {
 			r.Forward[name] = &f
 		}
 	}
+	r.loadConnectors(p)
+	r.loadProjectNames(p)
 	return r
 }
 
@@ -214,6 +232,9 @@ type logical struct {
 	From    string
 	Project string // checkout path, for a laptop local-scope server
 	Server  Server
+	// Connector is the connector this server renders as: its own name for
+	// fromConnector, the adopting connector for an adopted laptop server.
+	Connector string
 }
 
 // list is the merged list, each name once, in claim order: machine,
@@ -224,6 +245,8 @@ type logical struct {
 // taken lists the names skipped because an earlier source holds them.
 func (r *Registry) list(perProject bool) (out []logical, taken []Skip) {
 	seen := map[string]bool{}
+	claimedBy := map[string]string{}
+	adopted := map[string]bool{}
 	add := func(l logical) {
 		if !ValidName(l.Name) || Reserved[l.Name] {
 			taken = append(taken, Skip{l.Name, "a name repose cannot give a server"})
@@ -234,6 +257,10 @@ func (r *Registry) list(perProject bool) (out []logical, taken []Skip) {
 			return
 		}
 		seen[l.Name] = true
+		claimedBy[l.Name] = l.From
+		if l.Connector != "" && l.From == FromLaptop {
+			adopted[l.Connector] = true
+		}
 		out = append(out, l)
 	}
 	for _, n := range sortedKeys(r.Platform.MCPServers) {
@@ -252,7 +279,7 @@ func (r *Registry) list(perProject bool) (out []logical, taken []Skip) {
 		}
 	}
 	for _, n := range sortedKeys(r.Laptop.User) {
-		add(logical{Name: n, From: FromLaptop, Server: r.Laptop.User[n]})
+		add(logical{Name: n, From: FromLaptop, Server: r.Laptop.User[n], Connector: r.adopter(r.Laptop.User[n])})
 	}
 	if !perProject {
 		for k := range seen {
@@ -262,7 +289,7 @@ func (r *Registry) list(perProject bool) (out []logical, taken []Skip) {
 	projSeen := map[string]bool{}
 	for _, path := range sortedKeys(r.Laptop.Projects) {
 		for _, n := range sortedKeys(r.Laptop.Projects[path]) {
-			l := logical{Name: n, From: FromLaptop, Project: path, Server: r.Laptop.Projects[path][n]}
+			l := logical{Name: n, From: FromLaptop, Project: path, Server: r.Laptop.Projects[path][n], Connector: r.adopter(r.Laptop.Projects[path][n])}
 			if !ValidName(n) || Reserved[n] {
 				taken = append(taken, Skip{n, "a name repose cannot give a server"})
 				continue
@@ -273,10 +300,44 @@ func (r *Registry) list(perProject bool) (out []logical, taken []Skip) {
 			}
 			projSeen[n] = true
 			seen[n] = true
+			if _, ok := claimedBy[n]; !ok {
+				claimedBy[n] = FromLaptop
+			}
+			if l.Connector != "" {
+				adopted[l.Connector] = true
+			}
 			out = append(out, l)
 		}
 	}
+	// Connectors claim a name last: the user's entry of the same name
+	// wins (I-1848), and an adopted connector is not rendered twice.
+	for _, n := range sortedKeys(r.Connectors) {
+		if adopted[n] {
+			continue
+		}
+		if seen[n] {
+			taken = append(taken, Skip{n, YoursWins(claimedBy[n])})
+			continue
+		}
+		seen[n] = true
+		out = append(out, logical{Name: n, From: fromConnector, Connector: n})
+	}
 	return out, taken
+}
+
+// YoursWinsPrefix starts the state of a connector whose name the user's
+// own entry holds.
+const YoursWinsPrefix = "yours wins: "
+
+// YoursWins is that state for an entry from source from.
+func YoursWins(from string) string {
+	switch from {
+	case FromProject:
+		return YoursWinsPrefix + "the checkout's .mcp.json"
+	case FromForward, FromLaptop:
+		return YoursWinsPrefix + "laptop"
+	}
+	return YoursWinsPrefix + from
 }
 
 // LaptopServerIn is the carried server `repose-mcp run NAME CHECKOUT`

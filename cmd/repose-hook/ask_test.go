@@ -76,6 +76,16 @@ func (g *guestSide) start(t *testing.T) {
 	srv := hooks.NewServer(g.socket, -1, func(string, string, string, string) {}, nil, log)
 	srv.SetHerdrResolver(g.herdr)
 	srv.SetSecretRelay(func() bool { return !g.noRelay })
+	srv.SetGrantRelay(func() bool { return !g.noRelay })
+	srv.SetGrantCheck(func(connector, scope string) string {
+		switch {
+		case connector != "coolify" && connector != "grafana":
+			return "no_such_connector"
+		case scope != "" && scope != "viewer" && scope != "editor":
+			return "invalid_scope"
+		}
+		return ""
+	})
 	srv.SetPresence(func(context.Context) bool {
 		g.mu.Lock()
 		defer g.mu.Unlock()

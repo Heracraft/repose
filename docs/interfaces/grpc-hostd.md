@@ -204,7 +204,12 @@ beyond the commands every hostd takes: `local_clone`, a `Restore` with
 `SetBurst`, and with it a host that boots guests at their class ceiling
 and runs the `cpu.max` controller; `nix` and `erofs` (I-1458), which
 guests the host can run, below; `restart` (I-1690), `RestartHost`, named
-only by hostd on a Mac without the appliance. The api keeps it
+only by hostd on a Mac without the appliance; `connectors` (I-1860),
+`UpdateConnectors` and the `connectors` fields of a create, start and
+restore, relayed to guestd; `connector_forward` (I-1844), besides, a
+listener on each guest's vsock port 5300 and a route to the connector
+proxy (a host with `connectors` and without it gets relayed connectors as
+`not_on_this_host`). The api keeps it
 in `hosts.features` and sends a shape only to a host that names it, so a
 host without `pause` is never asked to rest a machine and a host without
 `burst` is never sent a `SetBurst`. A hostd older than
@@ -385,10 +390,11 @@ command_id returns the stored result) and one of:
 | `Snapshot` | guest_id, reason (`scheduled|stop|manual`) | snapshot_id, blob_path, bytes, sha256 (I-462: hex SHA-256 of the bytes uploaded; hostd checks the store holds `bytes` before answering) |
 | `Restore` | project_id, guest_id (new), blob_path or clone (I-701; see below), class, volume_bytes, system_closure (I-26; empty means the api rebuilds before StartGuest) or base_image (I-1458, an erofs guest; both is `invalid_argument`), sha256 (I-462; see below), plus every CreateGuest field (secrets, env, ssh_ca_pub, principals, hooks_config, host_key, host_cert, user_id, project_slug, remote_url, project_json) | as CreateGuest; the guest ends `stopped`. A failure removes the new volume (I-461) |
 | `UpdateSecrets` | guest_id, secrets | none. `secrets` is the guest's whole named set; an empty list removes every named secret. The sshd material from the last create, start or restore stays (I-732) |
+| `UpdateConnectors` | guest_id, connectors (the guest's whole set of `ConnectorDelivery`, "Connectors" below) | none (DECISIONS I-1860). Relayed to guestd's `WriteConnectors`. An empty list removes every connector. **A state the api owns**: hostd keeps none of it in bbolt or on disk, as it keeps secrets (I-26), and the api re-sends it on every start, restore, Hello reconcile and change, and with every 30-minute federation token. A hostd before I-1860 answers `invalid_argument`; the api sends it only to a host whose Hello names `connector_forward` or whose guests' connectors carry no relay ("Connectors")
 | `SetPrincipals` | guest_id, principals | |
 | `Exec` | guest_id, argv, timeout_s, audit_id (required, I-26; operator use only, audited: hostd logs `{audit_id, guest_id, argv}` at notice) | exit_code, stdout, stderr (each capped 64 KB) |
 | `Drain` | (host) | |
-| `AnswerQuestion` | guest_id, question_id, status (`answered\|cancelled\|expired\|no_channel\|extended`), answer, expires_unix (field 5, I-1242) | none. Relayed to guestd's request of the same name (DECISIONS I-244). `not_found` when the guest is not running or guestd does not know the question, which the api takes as final; any other error is retried by the api with a new command_id. Status `extended` (DECISIONS I-1242) closes nothing: the owner is answering on the dashboard, and `expires_unix` (unix seconds) is the question's new deadline, which only moves it later. hostd wakes a resting guest for it as for an answer. A guestd from before the status answers `invalid_argument`, which hostd passes on and the api logs; the api sends a hold once and never retries it. The answer is tenant text and is never logged |
+| `AnswerQuestion` | guest_id, question_id, status (`answered\|cancelled\|expired\|no_channel\|no_connector\|duplicate\|extended`; `no_connector`, I-1852: a grant question for a connector that does not exist or that the project may not use; a granted grant question is `answered` with answer `granted`, sent once the grant's UpdateConnectors finished, a denied one `cancelled`; `duplicate`, a second grant question while one for that connector is open, exit 7), answer, expires_unix (field 5, I-1242) | none. Relayed to guestd's request of the same name (DECISIONS I-244). `not_found` when the guest is not running or guestd does not know the question, which the api takes as final; any other error is retried by the api with a new command_id. Status `extended` (DECISIONS I-1242) closes nothing: the owner is answering on the dashboard, and `expires_unix` (unix seconds) is the question's new deadline, which only moves it later. hostd wakes a resting guest for it as for an answer. A guestd from before the status answers `invalid_argument`, which hostd passes on and the api logs; the api sends a hold once and never retries it. The answer is tenant text and is never logged |
 | `SayToAgent` | guest_id, say_id, window, text, sender, from_owner | `SayResult {state, window, replaced}` (DECISIONS I-1144). Relayed to guestd's request of the same name, which types the message into the agent's own tmux window. `state` is `delivered` (it is in the terminal now) or `waiting` (the agent is mid-turn and it goes in at the end of the turn); `window` is the window guestd resolved it to; `replaced` is true when a message was still waiting there. `window` empty means the guest's single agent window; it may also be the `agent_id` of a Claude Code with no terminal, which guestd posts to through its inbox (DECISIONS I-1766), and hostd passes it through as it is. hostd wakes a resting guest first, as it does for `AnswerQuestion`. `not_found`: the guest is not running, or no agent is in that window. `invalid_argument`: no text, a text over 4 KB, more than one agent and no window named (the message names them), or an agent under herdr, which this does not reach. `at_dialog` (DECISIONS I-1764): the agent's screen shows a dialog the message's Enter would answer, and nothing was typed. These three carry guestd's own sentence, with nothing in front of it (before I-1764 it read `guestd SayToAgent: ...`); a hostd before I-1764 answers `at_dialog` as `internal`. The text is tenant content and is never logged |
 | `StartAgent` | guest_id, agent, slug, remote_control | `StartAgentResult {window, existed}` (DECISIONS I-1702). Opens a window named `agent` in the guest's tmux session `slug`, in its checkout (`repose-checkout`), with the agent's folder trust first, as `repose run` does over SSH (`internal/agentwindow`). Waits up to 60 s for the session a guest that has just booted is still making. `remote_control` (only with `agent` `claude`) writes `on` to `~/.repose/remote-control` first. A window of that name already open is left alone and answered `existed: true`, so a resent command opens nothing twice; with `remote_control` it also runs `repose-remote-control`. One of hostd's own Execs, through guestd's `Exec` as `dev`: no guest change, so it reaches running machines, and neither the script nor its output is logged (the log line carries the agent, `existed` and `remote_control`). hostd wakes a resting guest first. Error codes: `invalid_argument` (an agent not one of the six, no slug, `remote_control` with another agent, a guest that is not running; `agy` on a guest whose base has no `agy`, before any window opens, I-1762), `no_terminal` (a herdr guest, or no tmux session within 60 s), `guest_unresponsive`, `internal`. A hostd before it answers `invalid_argument` (unknown command) |
 | `SetTriggers` | guest_id, triggers (the project's whole set: name, kind, prompt_path, workdir, agent, timeout_s, concurrency, gate, dedupe, enabled), agent_relay (field 3, optional: the agent relay's machine switch, DECISIONS I-1786) | none (DECISIONS I-1248, I-1250). hostd passes `agent_relay` to guestd's `SetTriggers` as it is; the api sends it on every push, so `PUT /projects/:id/relay` reaches a running machine at once. A hostd before I-1786 drops it, and the switch then reaches the machine at its next start in `project_json`. The set a guest's receiver and runner work from, sent at create, start, restore and on every change, as `UpdateSecrets` sends the whole named set. An empty list removes every trigger. **A state the api owns, not an event**: hostd forwards it and keeps none of it, and the api re-sends it on every start, so a guest that lost it comes back with it. The prompt's text is not in it: a trigger carries a path (I-1248) |
@@ -744,6 +750,46 @@ honest: the api's unused notice (which reads `not guestd_ok` as use),
 `repose start` and the dashboard's Start (which would otherwise reboot a
 frozen machine and lose every process), the `repose_host_guestd_lost`
 gauge, and the CLI's "the environment's agent is not answering".
+
+### Connectors (DECISIONS I-1834, I-1844, I-1860)
+
+`CreateGuest` (field 20), `StartGuest` (field 14) and `Restore` (field 22)
+carry `connectors`, the guest's whole set, as `UpdateConnectors` does.
+Absent from an older api: no connectors. Each entry:
+
+```
+ConnectorDelivery {
+  name, connector_id, kind (coolify|grafana|aws|github|cloudflare|azure|gcp),
+  transport (relay|direct|local), grant (none|pending|live), grant_expires_unix,
+  sealed (bytes: the child sealed to the connector proxy, relay only, <= 8 KiB),
+  files [{name, value}]   -- a minted child or a federation token, `token`, <= 16 KiB
+  env [{name, value}]     -- stable values only, on every live grant (the shim starts a local server with them)
+  mcp_cache (bytes: JSON {protocolVersion, initialize, tools, fetched}),
+  state (ok|broken|not_on_this_host), upstream_mcp, direct_origin,
+  direct_header, direct_format, scope,
+  env_default (bool, field 17: this entry is its kind's env default; guestd
+    exports only its env to the file BASH_ENV loads. Absent from an older
+    api, guestd treats every entry's env as the default's),
+  mcp_off (bool, field 18: the provider's MCP server did not answer at the
+    connector's last check, a Coolify with MCP off; guestd renders no MCP
+    entry for it and the agent reaches the REST API through the relay.
+    Absent from an older api: false, the entry as before) }
+```
+
+- `sealed` is opaque to hostd and guestd; only the proxy opens it
+  (`docs/interfaces/connector-proxy.md`).
+- A start never waits on the proxy: the api pushes the sealed children
+  it stored, and a grant whose derive or mint has not succeeded yet
+  rides as `grant: pending` until it does (I-1844).
+- To a host whose Hello does not name `connector_forward` (an owned Mac
+  today), the api sends a relayed connector with `state:
+  not_on_this_host` and no `sealed`. Federated and direct connectors
+  are unchanged there.
+- `AgentQuestion` gains `grant_connector` (14), `grant_scope` (15) and
+  `grant_duration_s` (16), a `repose-ask --grant` (I-1852).
+- Event `connector_auth_failed {guest_id, connector_id, at}` (field 18):
+  a direct connector's provider answered 401 to the token guestd added;
+  the api marks the connector `broken` and tells the owner once (I-1850).
 
 ## Idempotency and ordering
 

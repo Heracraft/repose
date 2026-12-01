@@ -84,6 +84,7 @@ func (s *Server) handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 	switch r := req.GetReq().(type) {
 	case *guestdv1.Request_Ping:
 		s.relaysSecret.Store(slices.Contains(r.Ping.GetFeatures(), FeatureQuestionSecret))
+		s.relaysConnectors.Store(slices.Contains(r.Ping.GetFeatures(), FeatureConnectors))
 		return ok(&guestdv1.Response_Ping{Ping: &guestdv1.PingResult{
 			Version: ProtocolVersion,
 			UptimeS: s.uptimeSeconds(),
@@ -120,6 +121,9 @@ func (s *Server) handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 
 	case *guestdv1.Request_WriteSecrets:
 		return empty(s.secrets.Write(ctx, r.WriteSecrets.GetSecrets()))
+
+	case *guestdv1.Request_WriteConnectors:
+		return empty(s.conns.Write(ctx, r.WriteConnectors.GetConnectors()))
 
 	case *guestdv1.Request_SetPrincipals:
 		return empty(s.ssh.Set(ctx, r.SetPrincipals.GetPrincipals()))

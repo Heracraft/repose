@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/heracraft/repose/internal/connectors"
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/baseimg"
@@ -615,11 +616,23 @@ type Deps struct {
 	// a held park waits for (waitsFor, DECISIONS I-1682). Nil on every
 	// host but a Mac.
 	SessionState func(ctx context.Context) string
+	// ConnFwd binds each running guest's vsock port 5300 and forwards
+	// its connector requests to the connector proxy (connfwd, DECISIONS
+	// I-1844); set, Hello names connector_forward. Nil on a host without
+	// --connector-proxy, and on a Mac, whose substrate has no listener
+	// for a guest's connect (proposal §4.5).
+	ConnFwd ConnForwarder
 	// AfterHypervisorExit is called once a guest's hypervisor is gone
 	// (teardown). On the Mac appliance it resets the host's CPUs, which a
 	// powered-off guest leaves busy in macOS (package cpureset, DECISIONS
 	// I-1578). It must not block. Nil does nothing.
 	AfterHypervisorExit func()
+}
+
+// ConnForwarder is connfwd.Forwarder as the Manager uses it.
+type ConnForwarder interface {
+	Start(guestID, dir string) error
+	Stop(guestID string)
 }
 
 type job struct {
@@ -671,7 +684,12 @@ type Manager struct {
 	// delivered it (DECISIONS I-1248). In memory only, as the secrets
 	// are: hostd keeps none of it on disk.
 	triggers map[string][]*guestdv1.Trigger
-	monitors map[string]*monitor
+	// connectors is each guest's connector set, as the last create,
+	// start, restore or UpdateConnectors delivered it (DECISIONS I-1860).
+	// In memory only, as the secrets are: it carries sealed children and
+	// minted tokens, and hostd keeps none of it on disk.
+	connectors map[string][]*hostdv1.ConnectorDelivery
+	monitors   map[string]*monitor
 	// held are parked guests whose restore waits for Park.CanRestore
 	// (park.go); guarded by mu.
 	held map[string]bool
@@ -1055,6 +1073,8 @@ func (m *Manager) newEvent(ev any) *hostdv1.Event {
 		e.Ev = v
 	case *hostdv1.Event_TriggerRun:
 		e.Ev = v
+	case *hostdv1.Event_ConnectorAuthFailed:
+		e.Ev = v
 	default:
 		// An event kind nobody added here is an event with no payload,
 		// which the api reads as nothing and nobody sees. That is how
@@ -1175,6 +1195,13 @@ func (m *Manager) Hello() *hostdv1.Hello {
 	// lists in place of what it had at Register (I-1746, ENG-244).
 	h.Os, h.MemBytes, h.Vcpus, h.Cores = hostinfo.OS(), m.cfg.TotalMemBytes, hostinfo.VCPUs(), m.cfg.Cores
 	h.HostBootId, h.HostBootAt = m.hostBootInfo()
+	// "connectors": this hostd relays UpdateConnectors and the connector
+	// fields; "connector_forward": it also binds vsock 5300 and reaches
+	// the proxy (DECISIONS I-1844, I-1860).
+	h.Features = append(h.Features, connectors.FeatureGuest)
+	if m.d.ConnFwd != nil {
+		h.Features = append(h.Features, connectors.FeatureForward)
+	}
 	gs, _ := m.d.State.ListGuests() // an unreadable table yields an empty Hello; the api reconciles from later samples
 	for _, g := range gs {
 		gst := &hostdv1.GuestStatus{GuestId: g.GuestID, State: g.State, Ip: g.IP, VsockCid: g.CID, SystemClosure: g.SystemClosure, BaseVersion: g.BaseVersion}
@@ -1357,6 +1384,7 @@ func (m *Manager) cachedHostKey(guestID string) bool {
 func (m *Manager) forgetSecrets(guestID string) {
 	m.mu.Lock()
 	delete(m.secrets, guestID)
+	delete(m.connectors, guestID)
 	m.mu.Unlock()
 }
 
@@ -1395,6 +1423,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "AnswerQuestion"
 	case *hostdv1.Command_SayToAgent:
 		return "SayToAgent"
+	case *hostdv1.Command_UpdateConnectors:
+		return "UpdateConnectors"
 	case *hostdv1.Command_SetTriggers:
 		return "SetTriggers"
 	case *hostdv1.Command_RunTrigger:
@@ -1448,6 +1478,8 @@ func Target(cmd *hostdv1.Command) string {
 		return c.SayToAgent.GuestId
 	case *hostdv1.Command_StartAgent:
 		return c.StartAgent.GuestId
+	case *hostdv1.Command_UpdateConnectors:
+		return c.UpdateConnectors.GuestId
 	case *hostdv1.Command_SetTriggers:
 		return c.SetTriggers.GuestId
 	case *hostdv1.Command_RunTrigger:
@@ -1793,6 +1825,8 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 	case *hostdv1.Command_RestartHost:
 		r, err := m.restartHost(ctx, c.RestartHost)
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Restart{Restart: r} })
+	case *hostdv1.Command_UpdateConnectors:
+		return payloadOrErr(id, m.updateConnectors(ctx, c.UpdateConnectors), nil)
 	case *hostdv1.Command_SetTriggers:
 		return payloadOrErr(id, m.setTriggers(ctx, c.SetTriggers), nil)
 	case *hostdv1.Command_RunTrigger:

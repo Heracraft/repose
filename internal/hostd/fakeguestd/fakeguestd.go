@@ -15,6 +15,7 @@ import (
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	gconnectors "github.com/heracraft/repose/internal/guestd/connectors"
 	"github.com/heracraft/repose/internal/hostd/vsockrpc"
 	"google.golang.org/protobuf/proto"
 )
@@ -90,6 +91,10 @@ type Server struct {
 	dropped map[string]bool
 	secrets map[string][]byte
 	princ   []string
+	// connectors is the last set WriteConnectors carried (DECISIONS
+	// I-1860), and connectorWrites how many it took.
+	connectors      []*hostdv1.ConnectorDelivery
+	connectorWrites int
 	// triggers is the last set SetTriggers carried (DECISIONS I-1248).
 	triggers []*guestdv1.Trigger
 	// prompts is what WriteTriggerPrompt wrote, by trigger name, which
@@ -249,6 +254,20 @@ func (s *Server) Secrets() map[string][]byte {
 	return out
 }
 
+// Connectors returns the last set WriteConnectors delivered.
+func (s *Server) Connectors() []*hostdv1.ConnectorDelivery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*hostdv1.ConnectorDelivery(nil), s.connectors...)
+}
+
+// ConnectorWrites is how many WriteConnectors the fake took.
+func (s *Server) ConnectorWrites() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.connectorWrites
+}
+
 // Principals returns what SetPrincipals delivered.
 func (s *Server) Principals() []string {
 	s.mu.Lock()
@@ -300,6 +319,8 @@ func kindOf(req *guestdv1.Request) string {
 		return "GrowFs"
 	case *guestdv1.Request_WriteSecrets:
 		return "WriteSecrets"
+	case *guestdv1.Request_WriteConnectors:
+		return "WriteConnectors"
 	case *guestdv1.Request_SetPrincipals:
 		return "SetPrincipals"
 	case *guestdv1.Request_SetupProject:
@@ -489,6 +510,16 @@ func (s *Server) Handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 		for _, sec := range r.WriteSecrets.Secrets {
 			s.secrets[sec.Name] = sec.Value
 		}
+		s.mu.Unlock()
+	case *guestdv1.Request_WriteConnectors:
+		// The whole set, validated as guestd validates it: one bad entry
+		// rejects the batch and keeps the last one (fakes mirror refusals).
+		if err := gconnectors.Validate(r.WriteConnectors.GetConnectors()); err != nil {
+			return fail("invalid_argument", err.Error())
+		}
+		s.mu.Lock()
+		s.connectors = append([]*hostdv1.ConnectorDelivery(nil), r.WriteConnectors.GetConnectors()...)
+		s.connectorWrites++
 		s.mu.Unlock()
 	case *guestdv1.Request_SetPrincipals:
 		s.mu.Lock()

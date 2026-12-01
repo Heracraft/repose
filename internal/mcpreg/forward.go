@@ -109,3 +109,27 @@ func SyncRendered(p Paths, stderr io.Writer) {
 		Sync(p, agents, stderr)
 	}
 }
+
+// LoadForwardFile reads a cache file of the forward's shape at path (a
+// connector's ~/.repose/mcp/connector/NAME.json); ok is false when it is
+// absent.
+func LoadForwardFile(path string) (f *Forward, ok bool, err error) {
+	b, ok, err := readFile(path)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	f = &Forward{}
+	if err := json.Unmarshal(b, f); err != nil {
+		return nil, true, err
+	}
+	return f, true, nil
+}
+
+// WriteForwardFile replaces the cache file at path, mode 0600, by rename.
+func WriteForwardFile(path string, f *Forward) error {
+	b, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(path, append(b, '\n'), 0o600)
+}

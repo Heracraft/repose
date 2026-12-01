@@ -248,11 +248,11 @@ apple-notes  forward  claude codex gemini opencode pi
 my-db        machine  claude
 ```
 
-FROM is `repose` for the [browser tools](/docs/machine#browser), `laptop` for a server copied from your laptop's Claude Code or kept there (AGENTS `none`, the reason in STATE), `project` for a checkout's `.mcp.json` (Claude Code only), `forward` for [`repose mcp forward`](#repose-mcp-forward-name), and `machine` for one you added on the machine. STATE is empty when the server needs nothing. It starts with the checkout for a server that belongs to one (`~/todo-app`), reads `laptop not connected` for a forwarded server whose laptop is away, and names each agent that lacks the server with why (`codex: ~/.codex/config.toml is a link, which repose does not write`). A file repose had to leave out, such as a `laptop.json` that doesn't parse, is named on stderr after the rows. Piped, each server is one tab-separated `NAME FROM AGENTS STATE` line with no header.
+FROM is `repose` for the [browser tools](/docs/machine#browser) and your [connectors](/docs/connectors#what-the-agents-see), `laptop` for a server copied from your laptop's Claude Code or kept there (AGENTS `none`, the reason in STATE), `project` for a checkout's `.mcp.json` (Claude Code only), `forward` for [`repose mcp forward`](#repose-mcp-forward-name), and `machine` for one you added on the machine. STATE is empty when the server needs nothing. It starts with the checkout for a server that belongs to one (`~/todo-app`), reads `laptop not connected` for a forwarded server whose laptop is away, gives a connector's grant (`no grant`, `grant ends 18:00 UTC`) or why your own server of its name wins (`yours wins: laptop`), and names each agent that lacks the server with why (`codex: ~/.codex/config.toml is a link, which repose does not write`). A file repose had to leave out, such as a `laptop.json` that doesn't parse, is named on stderr after the rows. Piped, each server is one tab-separated `NAME FROM AGENTS STATE` line with no header.
 
 | Flag     | What it does                                                                                                                                                                                           |
 | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--json` | The machine's answer as it sent it: a `servers` array with `name`, `from`, `agents` and `state`, the `checkout`, `needs`, `missing` and `skipped` behind STATE, and `problems` for the files left out. |
+| `--json` | The machine's answer as it sent it: a `servers` array with `name`, `from`, `agents` and `state`, the `checkout`, `needs`, `missing` and `skipped` behind STATE, `connector` on a connector's row or one it adopted, and `problems` for the files left out. |
 
 ### `repose cp SRC... DST`
 
@@ -419,7 +419,7 @@ todo-app  claude-2 asked 12m ago, expires in 18m  (id 7f3a1c2d)
   options: yes|no
 ```
 
-The window is the one `repose attach` takes, or the agent's name where the window has none; the id is the question's last 8 characters. With no PROJECT it covers every project on your account. Only PROJECT or `--project` narrows that, not the checkout and not `REPOSE_PROJECT`.
+The window is the one `repose attach` takes, or the agent's name where the window has none; the id is the question's last 8 characters. A [connector grant](/docs/connectors) question says what it asks for: `asks for the grafana connector, scope viewer, for 4h; a repeat: reply Grant or Deny`. A first or wider grant is confirmed on the dashboard, at https://repose.run/questions; `repose reply` refuses it. `--json` has the question's `grant`. With no PROJECT it covers every project on your account. Only PROJECT or `--project` narrows that, not the checkout and not `REPOSE_PROJECT`.
 
 Agents waiting at a prompt in their own terminal, such as a permission prompt, come after the questions, by window and project. `repose reply` can't answer those; `repose run PROJECT -w WINDOW -p TEXT` types into the window instead.
 
@@ -427,7 +427,7 @@ Agents waiting at a prompt in their own terminal, such as a permission prompt, c
 
 ### `repose reply [PROJECT] [--] [ANSWER...]`
 
-Answer a [waiting question](/docs/notifications#agents-can-message-you-and-ask-questions): `repose reply todo-app yes`. The first word is the project when it names one of your projects; otherwise every word is the answer. Put `--` before an answer that starts with a project's name: `repose reply -- todo-app is fine`. A project with no waiting question exits 1. With several waiting it lists them and exits 2; name the project, or pass `--question ID`, a whole id or its last characters as `repose questions` shows them. With no answer it asks for one in the terminal, and off a terminal exits 2. The answer to a question with options has to be one of them. A question that [asks for a secret](/docs/notifications#when-an-agent-asks-for-a-secret) takes its value at a prompt that shows a `*` for each character, or from standard input, which a value of several lines needs (`op read op://dev/stripe/key | repose reply todo-app`), and stores it as the project's secret; a value given as words exits 2, since it would stay in your shell history. A question answered or closed before your answer lands exits 1 and says how: `Not sent: answered in the terminal.` `--json` prints the answered question.
+Answer a [waiting question](/docs/notifications#agents-can-message-you-and-ask-questions): `repose reply todo-app yes`. The first word is the project when it names one of your projects; otherwise every word is the answer. Put `--` before an answer that starts with a project's name: `repose reply -- todo-app is fine`. A project with no waiting question exits 1. With several waiting it lists them and exits 2; name the project, or pass `--question ID`, a whole id or its last characters as `repose questions` shows them. With no answer it asks for one in the terminal, and off a terminal exits 2. The answer to a question with options has to be one of them. A question that [asks for a secret](/docs/notifications#when-an-agent-asks-for-a-secret) takes its value at a prompt that shows a `*` for each character, or from standard input, which a value of several lines needs (`op read op://dev/stripe/key | repose reply todo-app`), and stores it as the project's secret; a value given as words exits 2, since it would stay in your shell history. A question answered or closed before your answer lands exits 1 and says how: `Not sent: answered in the terminal.` A grant question's answer says what was granted: `Granted todo-app the grafana connector (viewer) for 4h.` `--json` prints the answered question.
 
 `repose reply --dismiss [PROJECT]` cancels the waiting question without an answer, chosen the same way. With no question waiting it exits 1, as `reply` does. One that closed before the dismiss landed exits 1 with `Not dismissed: answered in the terminal.`
 
@@ -509,6 +509,24 @@ A name matches `[a-z0-9][a-z0-9-]{0,31}`; anything else exits 2, as does a targe
 | `repose tokens rm NAME...`       | Revoke tokens. Alias `remove`. A call with one is refused from that moment. |
 
 A name matches `[a-z0-9][a-z0-9-]{0,31}`; anything else exits 2, as does a scope that is not one of the six. An account holds 20 live tokens. These three commands take a login, not `REPOSE_TOKEN`. A revoked token stays in the list for 30 days.
+
+## Connectors
+
+| Command                                  | What it does |
+| ---------------------------------------- | ------------ |
+| `repose connectors`                      | The same as `repose connectors list`, with its `--json` and `-q`/`--quiet`. |
+| `repose connectors list`                 | Your [connectors](/docs/connectors) with their kind, status, whether it is its kind's env default (`-` for a kind that sets no environment variables), and live grants. A status of `ok, no MCP` is a Coolify with MCP off; `not set up` is an AWS, Azure or GCP connector waiting for its setup at the provider. Alias `ls`, and `repose connectors` alone. `--json` for JSON; `-q`/`--quiet` prints only the names. |
+| `repose connectors add KIND [NAME]`      | Connect a provider: `coolify`, `grafana`, `aws`, `cloudflare`, `azure` or `gcp`, as NAME, the kind unless given; GitHub connects from the dashboard, through its install. A kind with a token asks for it, or reads it from a pipe; it is never an argument. `--url URL` is the provider's address; `--input KEY=VALUE` (repeatable) sets any other value the kind takes; `--help` lists each kind's keys, and an unknown key is refused. A connector that does not work yet (an AWS, Azure or GCP one before its setup at the provider) is saved, and the command prints its next step. `--json` prints the connector. |
+| `repose connectors check NAME`           | Run its check again: after its setup at the provider, or to see whether a broken one works again. `--json` prints the connector. |
+| `repose connectors replace NAME`         | Replace its token, asked for or read from a pipe, and checked before it is kept. |
+| `repose connectors default NAME`         | Make it the connector whose environment variables machines get, when you have two of its kind. |
+| `repose connectors rm NAME`              | Disconnect NAME: its grants end and its token is deleted from repose. Alias `remove`. Asks first; `-y`/`--yes` doesn't. When a token it minted at the provider could not be revoked it stays and says so; `--anyway` disconnects it all the same. |
+| `repose connectors rename NAME NEW`      | Rename it, which renames its MCP server on every machine from the next push. |
+| `repose connectors grant NAME [PROJECT]` | Let the project's machine use NAME, unasked. `--scope SCOPE` picks one of its scopes, the first unless given; `--for DURATION` is how long, 4h unless given, 24h at most. `--json` prints the grant. |
+| `repose connectors revoke NAME [PROJECT]`| End the project's live grant of NAME. With none live it says so and exits 0. |
+| `repose connectors grants [NAME]`        | The project's grants, live ones first, or with NAME every grant of that connector. `--all` adds ended ones; `--json` for JSON. |
+
+A name is 2 to 32 lower-case letters, digits and dashes, starting with a letter; anything else exits 2. A name repose uses (`playwright`, `sync`, ...) is refused.
 
 ## Your own hardware
 

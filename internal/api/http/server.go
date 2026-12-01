@@ -30,6 +30,7 @@ import (
 	"github.com/heracraft/repose/internal/api/buildlog"
 	"github.com/heracraft/repose/internal/api/ca"
 	"github.com/heracraft/repose/internal/api/config"
+	"github.com/heracraft/repose/internal/api/connectors"
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/metrics"
 	"github.com/heracraft/repose/internal/api/notify"
@@ -79,6 +80,9 @@ type Deps struct {
 	// I-1248); nil answers every trigger route `internal`. TriggerPush,
 	// when set, tells the machine the set changed: it is the grpc
 	// process's job, so the http one calls it through the app.
+	// Connectors is the account's provider connections and their grants
+	// (DECISIONS I-1834); nil answers every connector route `unavailable`.
+	Connectors  *connectors.Service
 	Triggers    *triggers.Store
 	TriggerPush func(ctx context.Context, projectID uuid.UUID)
 	// Tokens is the api's own bearers (DECISIONS I-1314); nil refuses
@@ -372,6 +376,12 @@ func statusOf(code string) int {
 
 func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var e *Error
+	var ce *connectors.Error
+	if errors.As(err, &ce) {
+		// A connectors refusal carries its own status (DECISIONS I-1834).
+		writeJSON(w, ce.Status, map[string]any{"error": &Error{Code: ce.Code, Message: ce.Message, Detail: ce.Detail}})
+		return
+	}
 	switch {
 	case errors.As(err, &e):
 	case errors.Is(err, db.ErrNotFound):

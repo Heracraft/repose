@@ -35,6 +35,52 @@ type Question struct {
 	Secret string `json:"secret,omitempty"`
 	// Link is the agent's `--link URL --label TEXT` (DECISIONS I-931).
 	Link *EventLink `json:"link,omitempty"`
+	// Grant is a connector grant question's request (DECISIONS I-1852).
+	Grant *QuestionGrant `json:"grant,omitempty"`
+}
+
+// QuestionGrant is what a grant question asks for: the connector, its
+// scope and how long; Repeat says the project had such a grant before,
+// so a reply can grant it, while a first or wider one is confirmed on the
+// dashboard.
+type QuestionGrant struct {
+	ConnectorID      string `json:"connector_id"`
+	Connector        string `json:"connector"`
+	Kind             string `json:"kind"`
+	Scope            string `json:"scope"`
+	ScopeDescription string `json:"scope_description,omitempty"`
+	DurationS        int    `json:"duration_s"`
+	Repeat           bool   `json:"repeat"`
+	RecentGrants     int    `json:"recent_grants"`
+}
+
+// questionsURL is the dashboard's questions page, where a first grant is
+// confirmed.
+const questionsURL = "https://repose.run/questions"
+
+// grantDuration is a grant's length as --for takes it: 4h, 90m, 1h30m.
+func grantDuration(secs int) string {
+	d := time.Duration(secs) * time.Second
+	switch {
+	case d%time.Hour == 0:
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	}
+	return fmt.Sprintf("%dh%dm", int(d/time.Hour), int(d%time.Hour/time.Minute))
+}
+
+// grantLine says what a grant question asks for (rv-cli P1-2).
+func grantLine(g *QuestionGrant) string {
+	scope := g.Scope
+	if g.ScopeDescription != "" {
+		scope += " (" + g.ScopeDescription + ")"
+	}
+	line := fmt.Sprintf("asks for the %s connector, scope %s, for %s", g.Connector, scope, grantDuration(g.DurationS))
+	if g.Repeat {
+		return line + "; a repeat: reply Grant or Deny"
+	}
+	return line + "; a first or wider grant: confirm it at " + questionsURL
 }
 
 type questionList struct {
@@ -119,6 +165,9 @@ func printQuestion(w io.Writer, q Question, now time.Time) {
 	}
 	if q.Secret != "" {
 		_, _ = fmt.Fprintf(w, "  asks for the secret %s\n", q.Secret)
+	}
+	if q.Grant != nil {
+		_, _ = fmt.Fprintf(w, "  %s\n", grantLine(q.Grant))
 	}
 	if q.Link != nil && q.Link.URL != "" {
 		_, _ = fmt.Fprintf(w, "  link: %s\n", q.Link.URL)
@@ -386,6 +435,10 @@ func answerQuestion(ctx context.Context, e *Env, q Question, args []string, in i
 	if q.Secret != "" {
 		return answerSecret(ctx, e, q, args, in, interactive)
 	}
+	if q.Grant != nil && !q.Grant.Repeat {
+		// The api grants a first or wider grant only on the dashboard.
+		return exitf(ExitUsage, "A first or wider grant of %s is confirmed on the dashboard: %s", q.Grant.Connector, questionsURL)
+	}
 	answer := strings.TrimSpace(strings.Join(args, " "))
 	if answer == "" {
 		if !interactive {
@@ -427,6 +480,14 @@ func answerQuestion(ctx context.Context, e *Env, q Question, args []string, in i
 	ans := answer
 	if got.Answer != nil {
 		ans = *got.Answer
+	}
+	if g := q.Grant; g != nil {
+		if ans == "granted" {
+			_, _ = fmt.Fprintf(e.Out, "Granted %s the %s connector (%s) for %s.\n", q.Project, g.Connector, g.Scope, grantDuration(g.DurationS))
+		} else {
+			_, _ = fmt.Fprintf(e.Out, "Denied %s the %s connector.\n", q.Project, g.Connector)
+		}
+		return nil
 	}
 	_, _ = fmt.Fprintf(e.Out, "Answered %s in %s: %s\n", questionAsker(q), q.Project, ans)
 	return nil

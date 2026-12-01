@@ -100,6 +100,10 @@ The process-sample boundary above is the important one. Beyond it:
 - Named secrets you store with `repose secrets set` are encrypted before
   they reach our database, with a key we cannot export. We never show a
   secret's value back to you or to anyone; our API only lists names.
+- A connector's token is sealed so that only our connector proxy can open
+  it, and our database stores it only sealed. The connector proxy sees the
+  requests an agent makes through a connector, in memory, and keeps none
+  of them.
 - Our logs and metrics never carry the contents of a terminal, an agent's
   prompts or output, command-line arguments, environment variables, file
   paths inside your environment, secret values, tokens, or your email

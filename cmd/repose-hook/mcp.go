@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/heracraft/repose/internal/connectors"
 	"github.com/heracraft/repose/internal/mcpreg"
 	"github.com/heracraft/repose/internal/mcpshim"
 	"github.com/heracraft/repose/internal/relaymcp"
@@ -21,6 +22,8 @@ const mcpUsage = `usage: repose-mcp sync [AGENT...]
        repose-mcp status --json
        repose-mcp hold [--wait|--remove] NAME...
        repose-mcp relay
+       repose-mcp connector NAME
+       repose-mcp git-credential CONNECTOR get
        repose-mcp NAME
 
 sync renders ~/.repose/mcp into each AGENT's config (all six by default)
@@ -31,7 +34,12 @@ are the two ends of repose mcp forward: hold serves the laptop's servers on /run
 as long as its stdin lasts, and NAME is the stdio server agents start.
 hold --wait takes NAME only while no other hold serves it (an attach's
 forward); hold --remove takes NAME off every agent. relay is the platform
-server repose-agents: the agent relay's tools over stdio.
+server repose-agents: the agent relay's tools over stdio. connector NAME is
+the stdio server agents start for the connector NAME: it answers from a
+cache, and passes calls on while the machine has a grant. git-credential is
+git's credential helper for a connector's repositories: it answers
+with the connector's token for a repository the connector lists, and
+with nothing for any other, so git asks its next helper.
 `
 
 // isMCP reports whether this binary runs as repose-mcp, from its name or
@@ -118,6 +126,14 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	case "hold":
 		return mcpshim.Hold(args[1:], stdin, stdout, stderr)
+	case "connector":
+		if len(args) != 2 || !connectors.ValidName(args[1]) {
+			_, _ = fmt.Fprint(stderr, mcpUsage)
+			return 2
+		}
+		return mcpshim.ServeConnector(args[1], stdin, stdout, stderr)
+	case "git-credential":
+		return gitCredential(args[1:], stdin, stdout)
 	case "relay":
 		// The agent relay's tools (DECISIONS I-1786), for the agent
 		// that started this process.

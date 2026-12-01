@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/heracraft/repose/internal/connectors"
 	"github.com/heracraft/repose/internal/guestd/hooks"
 	"github.com/heracraft/repose/internal/guestd/questions"
 	"github.com/heracraft/repose/internal/msglink"
@@ -54,7 +55,10 @@ const (
 	// question of the caller's is waiting for an answer, 7 says one is.
 	// An agent must not read 7 as "the owner said nothing".
 	ExitAskedNotAnswered = 7
-	ExitInterrupted      = 130
+	// ExitNoConnector: --grant names a connector this project does not
+	// have, or may not use (DECISIONS I-1852).
+	ExitNoConnector = 8
+	ExitInterrupted = 130
 )
 
 // outcome is how the question ended: a state guestd reported, or a code
@@ -103,6 +107,7 @@ in the message.
 
 const askUsage = `usage: repose-ask [--options A,B,C] [--timeout 30m] [--link URL [--label TEXT]] [--agent NAME] QUESTION...
        repose-ask --secret NAME [--timeout 2h] [--link URL [--label TEXT]] [--agent NAME] REASON...
+       repose-ask --grant CONNECTOR [--scope S] [--for 4h] [--timeout 2h] [--agent NAME] REASON...
        repose-ask --cancel [ID | --all]
 
 Sends QUESTION to the project owner's channels and waits for the reply,
@@ -120,6 +125,14 @@ machine has it: the next command reads $NAME and
 /run/repose/secrets/NAME. Nothing is printed on stdout. It waits 2 hours
 without --timeout.
 
+--grant CONNECTOR asks the owner to let this machine use the connector
+CONNECTOR, with REASON saying what for. --scope picks one of the
+connector's scopes (the first by default) and --for how long (4h by
+default, at most 24h). The owner allows a repeat with one tap and a first
+or wider grant on the dashboard. repose-ask returns once the machine has
+the grant; the connector's MCP server works from the next call. Nothing is
+printed on stdout. It waits 2 hours without --timeout.
+
 --link URL [--label TEXT] gives the question a button to what it is about,
 as repose-notify --link does.
 
@@ -130,8 +143,13 @@ machine, and prints how many.
 exit status: 0 answered, 1 the question was never asked, 2 usage, 3 timed
 out, 4 no notification channel is on, 5 cancelled (dismissed, withdrawn,
 the machine stopped, or lost), 6 the user answered in the terminal, 7
-asked and still open with nothing waiting for it, 130 interrupted
+asked and still open with nothing waiting for it, 8 no connector of that
+name for this project, 130 interrupted
 `
+
+// askHint is the line after a usage error: the usage is 40 lines, and an
+// agent that got one flag wrong needs the one line that says so.
+const askHint = "repose-ask --help shows the usage.\n"
 
 // isSub reports whether this binary is running as notify, ask or
 // presence, from its name or its first argument, and returns the
@@ -155,6 +173,9 @@ type subOpts struct {
 	link    string
 	label   string
 	secret  string
+	grant   string
+	scope   string
+	forDur  time.Duration
 	agent   string
 	socket  string
 	window  string
@@ -216,6 +237,23 @@ func parseSub(args []string, ask bool) (subOpts, error) {
 				return o, fmt.Errorf("unknown flag %s", a)
 			}
 			o.secret, err = take()
+		case "grant", "scope":
+			if !ask {
+				return o, fmt.Errorf("unknown flag %s", a)
+			}
+			if name == "grant" {
+				o.grant, err = take()
+			} else {
+				o.scope, err = take()
+			}
+		case "for":
+			if !ask {
+				return o, fmt.Errorf("unknown flag %s", a)
+			}
+			var v string
+			if v, err = take(); err == nil {
+				o.forDur, err = parseFor(v)
+			}
 		case "link":
 			o.link, err = take()
 		case "label":
@@ -253,6 +291,22 @@ func parseSub(args []string, ask bool) (subOpts, error) {
 		}
 	}
 	return o, nil
+}
+
+// parseFor is --for: a duration like 4h or 30m, or seconds, at most 24h.
+func parseFor(v string) (time.Duration, error) {
+	s := v
+	if n, err := strconv.Atoi(v); err == nil {
+		s = strconv.Itoa(n) + "s"
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("--for %q is not a duration like 4h or 30m", v)
+	}
+	if d > questions.MaxGrantDuration {
+		return 0, errors.New("--for is at most 24h")
+	}
+	return d, nil
 }
 
 // parseTimeout takes a Go duration (30m, 2h, 90s) or plain seconds.
@@ -418,7 +472,7 @@ func runNotify(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-chan os.Signal) int {
 	o, err := parseSub(args, true)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "repose-ask: %v\n\n%s", err, askUsage)
+		_, _ = fmt.Fprintf(stderr, "repose-ask: %v\n%s", err, askHint)
 		return ExitUsage
 	}
 	if o.help {
@@ -428,9 +482,14 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 	if o.cancel || o.all {
 		return runCancel(o, stdout, stderr)
 	}
+	if (o.grant != "" || o.secret != "") && len(o.rest) == 0 {
+		// An agent's tool may hold stdin open: never wait on it here.
+		_, _ = fmt.Fprintf(stderr, "repose-ask: say what it is for after the name, like repose-ask --grant coolify \"deploy the fix\"\n%s", askHint)
+		return ExitUsage
+	}
 	text, err := words(o.rest, stdin)
 	if err != nil || strings.TrimSpace(text) == "" {
-		_, _ = fmt.Fprintf(stderr, "repose-ask: no question\n\n%s", askUsage)
+		_, _ = fmt.Fprintf(stderr, "repose-ask: no question\n%s", askHint)
 		return ExitUsage
 	}
 	if len(o.options) > 3 {
@@ -444,7 +503,7 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 	}
 	if o.secret != "" {
 		if len(o.options) > 0 {
-			_, _ = fmt.Fprintf(stderr, "repose-ask: --secret takes no --options\n\n%s", askUsage)
+			_, _ = fmt.Fprintf(stderr, "repose-ask: --secret takes no --options\n%s", askHint)
 			return ExitUsage
 		}
 		if !questions.ValidSecretName(o.secret) {
@@ -452,10 +511,34 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 			return ExitUsage
 		}
 	}
+	if o.grant == "" && (o.scope != "" || o.forDur != 0) {
+		_, _ = fmt.Fprintf(stderr, "repose-ask: --scope and --for go with --grant\n%s", askHint)
+		return ExitUsage
+	}
+	if o.grant != "" {
+		switch {
+		case len(o.options) > 0 || o.secret != "":
+			_, _ = fmt.Fprintf(stderr, "repose-ask: --grant takes no --options or --secret\n%s", askHint)
+			return ExitUsage
+		case !questions.ValidGrant(o.grant, o.scope):
+			_, _ = fmt.Fprintf(stderr, "repose-ask: %q is not a connector name: use lower-case letters, digits and -, starting with a letter\n", o.grant)
+			return ExitUsage
+		case o.forDur > questions.MaxGrantDuration:
+			_, _ = fmt.Fprintln(stderr, "repose-ask: --for is at most 24h")
+			return ExitUsage
+		}
+	}
+	if o.grant != "" {
+		if e, ok := liveGrant(o.grant); ok && (o.scope == "" || o.scope == e.Scope) {
+			_, _ = fmt.Fprintf(stderr, "repose-ask: this machine has the %s connector%s already\n", o.grant, grantLine(e))
+			return ExitOK
+		}
+	}
 	short := socketClient(o.socket, Timeout)
 	asked := time.Now()
 	st, bad := openAsk(o, hooks.AskPayload{Agent: o.agent, Window: o.window, Text: text, Options: o.options,
-		TimeoutS: uint32(o.timeout / time.Second), Secret: o.secret, Link: link.URL, LinkLabel: link.Label}, sigs)
+		TimeoutS: uint32(o.timeout / time.Second), Secret: o.secret, Link: link.URL, LinkLabel: link.Label,
+		Grant: o.grant, GrantScope: o.scope, GrantDurationS: uint32(o.forDur / time.Second)}, sigs)
 	if bad != nil {
 		_, _ = fmt.Fprintf(stderr, "repose-ask: %s\n", bad.msg)
 		return bad.code
@@ -540,6 +623,9 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 		}
 		switch out.st.State {
 		case "answered":
+			if o.grant != "" {
+				return grantArrived(o.grant, o.scope, stderr)
+			}
 			if o.secret != "" {
 				if out.st.Answer == questions.PushFailed {
 					_, _ = fmt.Fprintf(stderr, "repose-ask: the owner set %s, but the push to this machine failed; ask them to run `repose secrets set %s` again\n", o.secret, o.secret)
@@ -559,10 +645,20 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 			}
 			_, _ = fmt.Fprintln(stderr, "repose-ask: no answer before the timeout")
 			return ExitTimeout
+		case questions.StateDuplicate:
+			_, _ = fmt.Fprintf(stderr, "repose-ask: another grant question for %s is open; its answer is the one that counts\n", o.grant)
+			return ExitAskedNotAnswered
+		case questions.StateNoConnector:
+			_, _ = fmt.Fprintf(stderr, "repose-ask: this project has no connector named %s\n", o.grant)
+			return ExitNoConnector
 		case "no_channel":
 			_, _ = fmt.Fprintln(stderr, "repose-ask: no notification channel is on; the owner can turn one on with `repose notify set`")
 			return ExitNoChannel
 		default:
+			if o.grant != "" && out.st.State == questions.StateCancelled {
+				_, _ = fmt.Fprintf(stderr, "repose-ask: the owner did not grant %s\n", o.grant)
+				return ExitCancelled
+			}
 			_, _ = fmt.Fprintln(stderr, "repose-ask: the question was cancelled")
 			return ExitCancelled
 		}
@@ -681,6 +777,18 @@ func opened(code int, body []byte, o subOpts, c *http.Client) (hooks.AskState, *
 		case code == http.StatusConflict && strings.Contains(string(body), "secret_not_relayed"):
 			return hooks.AskState{}, &outcome{code: ExitError,
 				msg: fmt.Sprintf("this machine's host cannot carry a secret question yet; ask the owner to run `repose secrets set %s`", o.secret)}
+		case code == http.StatusConflict && strings.Contains(string(body), "grant_question_open"):
+			return hooks.AskState{}, &outcome{code: ExitAskedNotAnswered,
+				msg: fmt.Sprintf("a grant question for %s with another scope is open; ask again once it is answered", o.grant)}
+		case code == http.StatusConflict && strings.Contains(string(body), "grant_not_relayed"):
+			return hooks.AskState{}, &outcome{code: ExitError,
+				msg: fmt.Sprintf("this machine's host cannot carry a grant question yet; ask the owner to grant %s on the dashboard", o.grant)}
+		case code == http.StatusNotFound && strings.Contains(string(body), "no_such_connector"):
+			return hooks.AskState{}, &outcome{code: ExitNoConnector,
+				msg: fmt.Sprintf("this project has no connector named %s", o.grant)}
+		case code == http.StatusNotFound && strings.Contains(string(body), "invalid_scope"):
+			return hooks.AskState{}, &outcome{code: ExitUsage,
+				msg: fmt.Sprintf("the %s connector has no scope %s", o.grant, o.scope)}
 		case code == http.StatusBadRequest:
 			return hooks.AskState{}, &outcome{code: ExitUsage, msg: "guestd refused the question: " + strings.TrimSpace(string(body))}
 		default:
@@ -690,6 +798,14 @@ func opened(code int, body []byte, o subOpts, c *http.Client) (hooks.AskState, *
 	var st hooks.AskState
 	if json.Unmarshal(body, &st) != nil || st.ID == "" {
 		return hooks.AskState{}, &outcome{code: ExitError, msg: "guestd answered something unexpected"}
+	}
+	if o.grant != "" && st.Grant != o.grant {
+		// A guestd from before --grant took it as a plain question.
+		cctx, ccancel := context.WithTimeout(context.Background(), Timeout)
+		_, _, _ = call(cctx, c, http.MethodDelete, "/ask/"+st.ID+"?reason=withdrawn", nil)
+		ccancel()
+		return hooks.AskState{}, &outcome{code: ExitError,
+			msg: "this machine's guestd does not take --grant; ask the owner to grant " + o.grant + " on the dashboard"}
 	}
 	if o.secret != "" && st.Secret != o.secret {
 		// A guestd from before --secret took it as a question with a
@@ -724,7 +840,7 @@ func ourOpenQuestion(c *http.Client, o subOpts, p hooks.AskPayload) (hooks.AskSt
 	want := questions.Clean(p.Text, questions.TextCap)
 	for i := len(list.Questions) - 1; i >= 0; i-- {
 		st := list.Questions[i]
-		if st.ID != "" && st.State == questions.StateOpen && st.Text == want && st.Secret == p.Secret {
+		if st.ID != "" && st.State == questions.StateOpen && st.Text == want && st.Secret == p.Secret && st.Grant == p.Grant {
 			return st, true
 		}
 	}
@@ -738,6 +854,71 @@ func secretsDir() string {
 		return d
 	}
 	return "/run/repose/secrets"
+}
+
+// connectorsFile is guestd's /run/repose/connectors/mcp.json;
+// REPOSE_CONNECTORS_DIR moves its directory (tests).
+func connectorsFile() string {
+	d := os.Getenv("REPOSE_CONNECTORS_DIR")
+	if d == "" {
+		d = connectors.GuestDir
+	}
+	return filepath.Join(d, "mcp.json")
+}
+
+// grantWait bounds the wait for the push that carries an answered grant.
+var grantWait = 60 * time.Second
+
+// grantArrived is the end of an answered --grant ask (DECISIONS I-1852):
+// the owner allowed it, and the api pushes the grant; it waits for the
+// connector's grant to be live on this machine.
+func grantArrived(name, scope string, stderr io.Writer) int {
+	deadline := time.Now().Add(grantWait)
+	for {
+		if e, ok := liveGrant(name); ok {
+			if scope != "" && e.Scope != "" && e.Scope != scope {
+				_, _ = fmt.Fprintf(stderr, "repose-ask: the owner granted %s%s, not %s\n", name, grantLine(e), scope)
+				return ExitError
+			}
+			_, _ = fmt.Fprintf(stderr, "repose-ask: this machine has the %s connector%s\n", name, grantLine(e))
+			return ExitOK
+		}
+		if time.Now().After(deadline) {
+			_, _ = fmt.Fprintf(stderr, "repose-ask: the owner allowed %s, but the grant has not reached this machine; try again in a minute\n", name)
+			return ExitError
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// liveGrant is connector's entry in mcp.json when its grant is live and
+// unexpired.
+func liveGrant(name string) (connectors.GuestEntry, bool) {
+	var gf connectors.GuestFile
+	b, err := os.ReadFile(connectorsFile())
+	if err != nil || json.Unmarshal(b, &gf) != nil {
+		return connectors.GuestEntry{}, false
+	}
+	e, ok := gf.Connectors[name]
+	if !ok || e.Grant != connectors.GrantLive {
+		return connectors.GuestEntry{}, false
+	}
+	if t, err := time.Parse(time.RFC3339, e.GrantExpires); err == nil && !time.Now().Before(t) {
+		return connectors.GuestEntry{}, false
+	}
+	return e, true
+}
+
+// grantLine is " (SCOPE) until HH:MM UTC" for a live grant.
+func grantLine(e connectors.GuestEntry) string {
+	out := ""
+	if e.Scope != "" {
+		out = " (" + e.Scope + ")"
+	}
+	if t, err := time.Parse(time.RFC3339, e.GrantExpires); err == nil {
+		out += " until " + t.UTC().Format("Jan 2 15:04") + " UTC"
+	}
+	return out
 }
 
 // secretArrived is the end of an answered --secret ask (DECISIONS I-929).
@@ -762,14 +943,14 @@ func secretWrittenSince(name string, t time.Time) bool {
 // (reason withdrawn) and print how many.
 func runCancel(o subOpts, stdout, stderr io.Writer) int {
 	usage := func(msg string) int {
-		_, _ = fmt.Fprintf(stderr, "repose-ask: %s\n\n%s", msg, askUsage)
+		_, _ = fmt.Fprintf(stderr, "repose-ask: %s\n%s", msg, askHint)
 		return ExitUsage
 	}
 	switch {
 	case !o.cancel:
 		return usage("--all goes with --cancel")
-	case len(o.options) > 0 || o.timeout != 0 || o.secret != "" || o.link != "" || o.label != "":
-		return usage("--cancel takes no --options, --secret, --link or --timeout")
+	case len(o.options) > 0 || o.timeout != 0 || o.secret != "" || o.grant != "" || o.link != "" || o.label != "":
+		return usage("--cancel takes no --options, --secret, --grant, --link or --timeout")
 	case len(o.rest) > 1, o.all && len(o.rest) == 1:
 		return usage("--cancel takes one question ID, or --all")
 	}

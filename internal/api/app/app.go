@@ -22,6 +22,7 @@ import (
 	"github.com/heracraft/repose/internal/api/ca"
 	"github.com/heracraft/repose/internal/api/clirelease"
 	"github.com/heracraft/repose/internal/api/config"
+	"github.com/heracraft/repose/internal/api/connectors"
 	"github.com/heracraft/repose/internal/api/edge"
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/hostmgr"
@@ -46,6 +47,7 @@ import (
 	"github.com/heracraft/repose/internal/api/waitlist"
 	"github.com/heracraft/repose/internal/api/webhooks"
 	"github.com/heracraft/repose/internal/billing"
+	"github.com/heracraft/repose/internal/connproxyclient"
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/fakes/kv"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
@@ -78,6 +80,7 @@ type App struct {
 	routes       *webhooks.Store
 	triggers     *triggers.Store
 	triggerClock *triggers.Clock
+	connectors   *connectors.Service
 	resting      *resting.Service
 	resume       *resume.Resumer
 	outbox       *notify.Outbox
@@ -206,6 +209,12 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	// makes a guest that lost it come back with it (I-1248).
 	a.engine.SetTriggers(a.triggers)
 	a.events.SetTriggerDone(a.StopAfterRun)
+	// Connectors (DECISIONS I-1834..I-1862): the set every create, start
+	// and restore carries, the grants an op's end changes, a guest's
+	// auth failure, and grant questions.
+	if err := a.setupConnectors(ctx); err != nil {
+		return nil, err
+	}
 	// The rest rule and the wake (DECISIONS I-818). It sends straight to
 	// the host, outside the op engine: the op that needs a machine awake
 	// is itself that project's one open op.
@@ -247,6 +256,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			// project whose state the Hello just settled reads the same
 			// row (I-818).
 			a.resting.OnHello(ctx, hostID, h)
+			// hostd keeps no connector set; the reconcile re-pushes it.
+			a.connectors.OnHello(ctx, hostID)
 			return nil
 		},
 		Result: func(ctx context.Context, hostID uuid.UUID, r *hostdv1.Result) {
@@ -373,6 +384,7 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		// token's envelope is the secrets store's, so it takes it.
 		WebhookRoutes: a.routes,
 		Triggers:      a.triggers,
+		Connectors:    a.connectors,
 		Tokens:        tokens.NewStore(a.pool),
 		// The http process cannot send a command (I-1162), so a changed
 		// set is pushed by the grpc one, which the store's own NOTIFY
@@ -502,6 +514,20 @@ func (a *App) Run(ctx context.Context) error {
 				errCh <- fmt.Errorf("internal: %w", err)
 			}
 		}()
+		// The connector proxy's pulls (DECISIONS I-1840): its own listener,
+		// behind its own client certificate, so neither the gateway's nor
+		// a host's opens it.
+		if a.cfg.ConnectorProxyListen != "" {
+			ptls := pki.RequireClientName(tlsCfg, connproxyclient.CNProxy)
+			cpSrv := &http.Server{Addr: a.cfg.ConnectorProxyListen, Handler: a.server.ConnectorProxyHandler(), TLSConfig: ptls, ReadHeaderTimeout: 10 * time.Second}
+			go func() {
+				a.log.Info("connector proxy listener", "event", "listen", "addr", a.cfg.ConnectorProxyListen)
+				if err := cpSrv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
+					errCh <- fmt.Errorf("connector proxy listener: %w", err)
+				}
+			}()
+			defer func() { _ = cpSrv.Close() }()
+		}
 		go a.engine.Run(bg)
 		go a.outbox.Run(bg)
 		go a.questions.Run(bg)
@@ -622,6 +648,9 @@ func (a *App) loops(ctx context.Context) {
 	// The trigger clock: it claims the schedules that are due and sends
 	// every pending run, on the replica that holds its own lock (I-1252).
 	go a.triggerClock.Run(ctx)
+	// Connectors: the minute's expiry, retries, re-derives and federation
+	// pushes, and the day's sweep, each on one replica at a time.
+	go a.connectorLoop(ctx)
 	// The abuse gauges (BusyUnattended, EgressHigh, held projects) are
 	// read-only aggregates; every replica exports them and the alerts take
 	// the max (DECISIONS I-239).

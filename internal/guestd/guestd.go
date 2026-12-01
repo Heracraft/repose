@@ -21,6 +21,7 @@ import (
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/guestd/authshare"
 	"github.com/heracraft/repose/internal/guestd/config"
+	gconnectors "github.com/heracraft/repose/internal/guestd/connectors"
 	"github.com/heracraft/repose/internal/guestd/exec"
 	"github.com/heracraft/repose/internal/guestd/freeze"
 	"github.com/heracraft/repose/internal/guestd/fs"
@@ -118,6 +119,14 @@ type Config struct {
 	// progress line (tests). Zero is config.KeepaliveInterval.
 	MenuKeepalive time.Duration
 
+	// ConnectorListener serves the connectors' HTTP path in place of
+	// 127.0.0.1:9228 (tests). Nil binds 9228, except in --dev-socket
+	// mode, where no listener is bound unless one is given.
+	ConnectorListener net.Listener
+	// ConnectorDial opens a connection to hostd's port 5300 in place of
+	// the vsock dial (tests). Nil is vsock CID 2 port 5300.
+	ConnectorDial func(ctx context.Context) (net.Conn, error)
+
 	// SkipReadyProbe makes Ready fire immediately instead of waiting for
 	// sshd. Tests set it; a guest never does.
 	SkipReadyProbe bool
@@ -128,6 +137,10 @@ type Config struct {
 // secret question's name (DECISIONS I-929).
 const FeatureQuestionSecret = "question_secret"
 
+// FeatureConnectors is the Ping feature of a hostd that relays
+// AgentQuestion.grant_* and WriteConnectors (DECISIONS I-1852).
+const FeatureConnectors = "connectors"
+
 type Server struct {
 	cfg   Config
 	paths sysdep.Paths
@@ -135,11 +148,17 @@ type Server struct {
 	now   func() time.Time
 	// relaysSecret: the hostd that last pinged relays AgentQuestion.secret.
 	relaysSecret atomic.Bool
+	// relaysConnectors: the hostd that last pinged relays grant questions
+	// and WriteConnectors.
+	relaysConnectors atomic.Bool
 
 	freeze  *freeze.Handler
 	system  *system.Handler
 	fs      *fs.Handler
 	secrets *secrets.Handler
+	// conns is the connectors' set and the 9228 listener (DECISIONS
+	// I-1844, I-1860).
+	conns   *gconnectors.Handler
 	ssh     *ssh.Handler
 	project *project.Handler
 	sampler *sample.Handler
@@ -217,6 +236,12 @@ func New(cfg Config) (*Server, error) {
 	s.system = system.New(paths, runner, cfg.SwitchTimeout, log)
 	s.fs = fs.New(paths, runner, 0, log)
 	s.secrets = secrets.New(paths, runner, log)
+	s.conns = gconnectors.New(paths, runner, log, cfg.Now)
+	s.conns.RefreshEnv = s.secrets.RefreshEnv
+	s.conns.DialHost = cfg.ConnectorDial
+	s.conns.AuthFailed = func(id string) {
+		s.enqueue(&guestdv1.Notify{N: &guestdv1.Notify_ConnectorAuthFailed{ConnectorAuthFailed: &guestdv1.ConnectorAuthFailed{ConnectorId: id}}})
+	}
 	s.ssh = ssh.New(paths, runner, log)
 	s.project = project.New(paths, runner, log)
 	s.watcher = sample.NewWatcher(paths, runner, docker, s.project, s, log, cfg.Now)
@@ -244,6 +269,8 @@ func New(cfg Config) (*Server, error) {
 	s.asks = questions.New(paths.QuestionsDir(), s.emitQuestion, log, cfg.Now)
 	s.hooks.EnableAsk(s.asks, s.AgentEvent)
 	s.hooks.SetSecretRelay(s.relaysSecret.Load)
+	s.hooks.SetGrantRelay(s.relaysConnectors.Load)
+	s.hooks.SetGrantCheck(s.conns.CheckGrantAsk)
 	s.hooks.SetLinkSink(s.AgentEventLinked)
 	// repose-presence reads the owner's presence off the same signals
 	// the hold uses (DECISIONS I-689, I-1098).
@@ -291,6 +318,9 @@ func (s *Server) Run(ctx context.Context) error {
 	if err := s.secrets.Restore(ctx); err != nil {
 		s.log.Warn("could not rebuild the secrets refresh file", "event", "write_secrets", "error_code", sysdep.CodeOf(err))
 	}
+	// The connectors' set comes back off the tmpfs, so a guestd restart
+	// answers on 9228 as before (proposal §4.6).
+	s.conns.Restore()
 	if err := s.hooks.Listen(); err != nil {
 		return err
 	}
@@ -337,6 +367,19 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 	go s.triggers.Supervise(ctx)
+	if ln := s.cfg.ConnectorListener; ln != nil {
+		go func() {
+			if err := s.conns.ServeListener(ctx, ln); err != nil {
+				s.log.Error("the connector listener stopped serving", "event", "listen", "listener", "connectors")
+			}
+		}()
+	} else if s.cfg.DevSocket == "" {
+		go func() {
+			if err := s.conns.Serve(ctx); err != nil {
+				s.log.Error("the connector listener stopped serving", "event", "listen", "listener", "connectors")
+			}
+		}()
+	}
 	go s.warn.Run(ctx)
 	go s.readyProbe(ctx)
 	// The roots of the shared store's paths (DECISIONS I-588) are brought
@@ -556,8 +599,12 @@ func (s *Server) emitQuestion(q questions.Question) {
 		QuestionId: q.ID, Agent: q.Agent, TmuxWindow: q.Window, Text: q.Text,
 		Options: q.Options, TimeoutS: q.TimeoutS, State: state, Reason: q.Reason, Secret: q.Secret,
 		LinkUrl: q.LinkURL, LinkLabel: q.LinkLabel, AgentId: s.watcher.WireID(q.AgentProc),
+		GrantConnector: q.Grant, GrantScope: q.GrantScope, GrantDurationS: q.GrantDurationS,
 	}}})
 }
+
+// Connectors is the connectors' handler (tests).
+func (s *Server) Connectors() *gconnectors.Handler { return s.conns }
 
 // Questions is the ask store (tests).
 func (s *Server) Questions() *questions.Store { return s.asks }

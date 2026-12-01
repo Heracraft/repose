@@ -22,3 +22,8 @@ output "api_policy_configured" {
   description = "False when api_identity_object_id was not supplied, so the api cannot wrap or unwrap yet."
   value       = var.api_identity_object_id != null
 }
+
+output "sign_key_id" {
+  description = "Versioned id of the signing key; null when sign_key_name is null."
+  value       = length(azurerm_key_vault_key.sign) == 0 ? null : azurerm_key_vault_key.sign[0].id
+}
