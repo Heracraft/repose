@@ -137,8 +137,10 @@ your hardware."). It replaces no band.
   returns part of it after five minutes). The figures are diagrams of
   shipped rules and carry no number.
 - **The Mac part, behind one switch.** `MAC_DESIGN2_LIVE` in
-  `apps/web/src/lib/data/mac-figures.ts`. Off (today), the band ends on
-  the three cells. On, it adds `MacFigures.svelte` under an inner rule: an
+  `apps/web/src/lib/data/mac-figures.ts`. Off (today: on from 29 November,
+  hidden by the owner on 30 November as too much text to decipher), the
+  band ends on the three cells. A cut version, each item its title and its
+  bars and nothing else, waits on the remote branch `landing-macband-cut`. On, it adds `MacFigures.svelte` under an inner rule: an
   h3 "And on a Mac, each sandbox is its own VM" with the legend (the accent
   swatch "Each sandbox its own VM", the grey one "Every sandbox inside one
   Linux VM (repose 0.1.66)") and where and when it was measured, then four

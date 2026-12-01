@@ -46,12 +46,13 @@ export interface Chart {
 }
 
 /**
- * The switch. Design 2 shipped (main 8e695642, 27 November 2026, bundle
- * hostd-2026.11.28.1 and later), its public docs (own-hardware.md) say what
- * these figures say, so the band "03 Your hardware" shows "And on a Mac,
- * each sandbox is its own VM" with the four charts.
+ * The switch. Design 2 shipped (main 8e695642, 27 November 2026) and the
+ * block was on from 29 November; the owner hid it on 30 November: too much
+ * text to decipher. A cut version (titles and bars only) waits on the
+ * remote branch landing-macband-cut. Off, the band "03 Your hardware" ends
+ * on its three cells.
  */
-export const MAC_DESIGN2_LIVE = true;
+export const MAC_DESIGN2_LIVE = false;
 
 /** Where and when every figure below was measured. */
 export const MEASURED = {

@@ -132,7 +132,7 @@
 					<p class="hero-meta">
 						<span class="nw">{solo.trialDays} days free on cloud</span>
 						<span class="sep" aria-hidden="true">·</span>
-						<a class="meta-link nw" href="#pricing">Free on your own host</a>
+						<a class="meta-link nw" href="#pricing">14 days free on your own host</a>
 						<span class="sep" aria-hidden="true">·</span>
 						<span class="nw">Apache 2.0</span>
 					</p>
@@ -252,13 +252,12 @@
 		<div class="hw" id="parts" data-testid="plan-own">
 			<h3 class="hw-name">Your machine</h3>
 			<p class="hw-price">
-				<span class="n">Free</span>
-				<span class="per">for your first host</span>
+				<span class="n">{price(OWN_HARDWARE.priceCents)}</span>
+				<span class="per">a month, any number of hosts</span>
 			</p>
 			<p class="hw-what">
 				Bring your own x86 server or Mac mini: run as many sandboxes as its memory and disk hold.
-				Add unlimited hosts for {price(OWN_HARDWARE.priceCents)}/mo, or included with any cloud
-				plan.
+				14&nbsp;days free, no card. Included with any cloud plan.
 			</p>
 		</div>
 	</section>

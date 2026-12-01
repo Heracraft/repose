@@ -68,7 +68,7 @@ describe('mac-figures', () => {
 		expect(REST.pauseWake.hi).toBeLessThan(REST.wake.lo);
 	});
 
-	it('is on the page: design 2 shipped', () => {
-		expect(MAC_DESIGN2_LIVE).toBe(true);
+	it('is off the page: the owner hid it (2026-11-30); the cut version waits on landing-macband-cut', () => {
+		expect(MAC_DESIGN2_LIVE).toBe(false);
 	});
 });
