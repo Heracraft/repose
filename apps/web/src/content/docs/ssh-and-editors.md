@@ -50,7 +50,7 @@ If your shell has no `code`, run **Shell Command: Install 'code' command in PATH
 
 ## Claude Desktop
 
-On the project's page, **Open in Claude** opens a new session in Claude Desktop's Code tab, on the machine, in its checkout. Desktop asks you to confirm the connection. A stopped machine starts first. A frozen one wakes when Desktop connects.
+On the project's page, **Open in Claude** opens a new session in Claude Desktop's Code tab, on the machine, in its checkout. Desktop asks you to confirm the connection. A stopped machine starts first. A paused or frozen one wakes when Desktop connects.
 
 Desktop connects with the `ssh` of the computer it runs on, so that computer needs the repose CLI and `repose login`, once ([Install](/docs/install)). Without them, Desktop can't find `todo-app.repose`.
 

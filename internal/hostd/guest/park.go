@@ -118,6 +118,10 @@ type ParkConfig struct {
 	// not finish (a failed snapshot, or hostd restarted mid-park) is
 	// retried until it runs again. Default 2 min.
 	ResumeWait time.Duration
+	// RestRecordDir holds one record per guest resting frozen, its save
+	// on an encrypted volume (restfreeze.go, DECISIONS I-1818):
+	// /var/lib/repose/hostd/rest on a host. Empty freezes nothing.
+	RestRecordDir string
 }
 
 func (c ParkConfig) withDefaults() ParkConfig {
@@ -317,6 +321,7 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 		return nil
 	}
 	var run []*state.Guest
+	var freezing []string
 	for _, g := range gs {
 		if g.State != StateRunning {
 			continue
@@ -324,8 +329,17 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 		if !m.unitRunning(ctx, g) {
 			continue
 		}
+		if m.restSaveUnderway(g.GuestID) {
+			// A freeze is writing its memory to disk now (DECISIONS
+			// I-1818): its own save parks it. The park waits for it
+			// below, after the others, so the shutdown that follows
+			// never stops (or resumes, I-652) a VM mid-snapshot.
+			freezing = append(freezing, g.GuestID)
+			continue
+		}
 		run = append(run, g)
 	}
+	defer m.waitFreezes(freezing, wall)
 	if err := m.d.Park.Sealer.Ready(); err != nil {
 		m.d.Log.Error("park skipped: no image key", "event", "guest_park", "reason", reason, "err", err.Error())
 		m.countSkipped(ctx, reason, "no_key", run)
@@ -517,6 +531,23 @@ func (m *Manager) ParkAll(ctx context.Context, reason string) []ParkResult {
 	m.d.Log.Info("guests parked", "event", "guest_park", "reason", reason, "parked", n, "guests", len(run),
 		"skipped", left, "duration_ms", m.d.Now().Sub(start).Milliseconds())
 	return results
+}
+
+// waitFreezes waits, until the park's wall at most, for the freezes that
+// were under way when the park began to finish (their records complete,
+// or gone after a failure): the shutdown after a park must not stop a VM
+// mid-snapshot. A freeze is capped at an estimated minute of writing
+// (maxFreezeSnapshot), well inside the park's deadline.
+func (m *Manager) waitFreezes(ids []string, wall time.Time) {
+	for _, id := range ids {
+		for m.restSaveUnderway(id) {
+			if !m.d.Now().Before(wall) {
+				m.d.Log.Error("park done with a freeze still writing; that machine may lose its memory", "event", "guest_park", "guest_id", id)
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
 }
 
 // touchedBytes is, for each guest of run on a host whose park image is
@@ -1473,7 +1504,9 @@ func (m *Manager) sweepImageVolumes(ctx context.Context, ids []string) {
 		// park.LVName's prefix, which stays `frz-` on purpose (I-1002):
 		// this is the match that would silently stop finding leftovers.
 		id, ok := strings.CutPrefix(v, "frz-")
-		if !ok || have[id] {
+		if !ok || have[id] || strings.HasPrefix(id, restImagePrefix) {
+			// frz-rst-<id> is a frozen guest's rest save, which its own
+			// records claim (settleRestSaves, DECISIONS I-1818).
 			continue
 		}
 		m.discardImage(ctx, id, "no record")
@@ -1559,38 +1592,12 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 		// Anything that ran on the guest since (stop, start, destroy,
 		// restore) went through a state that is not running.
 		return discard("guest state changed since the park")
-	case rec.Closure != g.SystemClosure:
-		return discard("closure changed since the park")
-	case rec.BaseVersion != g.BaseVersion:
-		return discard("base changed since the park")
-	case isErofs(g) && (m.d.Images == nil || !m.d.Images.Has(g.BaseVersion)):
-		// The hypervisor's image names the bundle's files; without them
-		// the restore cannot open its disks (I-1480).
-		return discard("base image missing since the park")
-	case rec.Class != g.Class:
-		return discard("class changed since the park")
-	case rec.VolumeBytes != g.VolumeBytes:
-		return discard("volume resized since the park")
 	case rec.Fingerprint == "":
 		return discard("no volume fingerprint")
 	}
-	if chv, _ := m.d.CH.Version(ctx); chv != rec.CHVersion {
-		return discard("hypervisor version changed since the park")
+	if why := m.imageStale(ctx, g, rec, phase); why != "" {
+		return discard(why)
 	}
-	if ok, err := m.d.LVM.VolumeExists(ctx, VolumeName(id)); err != nil || !ok {
-		return discard("guest volume unavailable")
-	}
-	if err := m.d.LVM.Activate(ctx, VolumeName(id)); err != nil {
-		return discard("guest volume unavailable")
-	}
-	phase("activate")
-	if m.d.Park.Fingerprint == nil {
-		return discard("no volume fingerprint")
-	}
-	if fp, err := m.d.Park.Fingerprint(m.d.LVM.DevPath(VolumeName(id))); err != nil || fp != rec.Fingerprint {
-		return discard("guest volume changed since the park")
-	}
-	phase("fingerprint")
 	if _, ok := m.d.CH.(ch.Parker); !ok {
 		return discard("hypervisor client cannot restore")
 	}
@@ -1605,6 +1612,55 @@ func (m *Manager) prepareUnpark(ctx, uctx context.Context, id string) (*unparkPr
 	}
 	phase("unwrap")
 	return &unparkPrep{g: g, rec: rec, key: key, start: start, phases: phases}, ParkResult{}
+}
+
+// imageStale is the check a memory image passes before it is restored
+// into a guest, shared by the park's restore and a frozen guest's thaw
+// (DECISIONS I-1818): the guest's closure, base, base image, class and
+// volume size are what they were when the image was written, the
+// hypervisor is the same version, and the guest's volume is there with
+// the fingerprint the image recorded (an empty one is not checked; the
+// park refuses that before). It returns why the image cannot be used, or
+// "". phase, when not nil, is told "activate" and "fingerprint".
+func (m *Manager) imageStale(ctx context.Context, g *state.Guest, rec *park.Record, phase func(string)) string {
+	if phase == nil {
+		phase = func(string) {}
+	}
+	id := g.GuestID
+	switch {
+	case rec.Closure != g.SystemClosure:
+		return "closure changed since the park"
+	case rec.BaseVersion != g.BaseVersion:
+		return "base changed since the park"
+	case isErofs(g) && (m.d.Images == nil || !m.d.Images.Has(g.BaseVersion)):
+		// The hypervisor's image names the bundle's files; without them
+		// the restore cannot open its disks (I-1480).
+		return "base image missing since the park"
+	case rec.Class != g.Class:
+		return "class changed since the park"
+	case rec.VolumeBytes != g.VolumeBytes:
+		return "volume resized since the park"
+	}
+	if chv, _ := m.d.CH.Version(ctx); chv != rec.CHVersion {
+		return "hypervisor version changed since the park"
+	}
+	if ok, err := m.d.LVM.VolumeExists(ctx, VolumeName(id)); err != nil || !ok {
+		return "guest volume unavailable"
+	}
+	if err := m.d.LVM.Activate(ctx, VolumeName(id)); err != nil {
+		return "guest volume unavailable"
+	}
+	phase("activate")
+	if rec.Fingerprint != "" {
+		if m.d.Park.Fingerprint == nil {
+			return "no volume fingerprint"
+		}
+		if fp, err := m.d.Park.Fingerprint(m.d.LVM.DevPath(VolumeName(id))); err != nil || fp != rec.Fingerprint {
+			return "guest volume changed since the park"
+		}
+		phase("fingerprint")
+	}
+	return ""
 }
 
 // reparkPaused finishes the park of a guest whose hypervisor outlived
@@ -1818,42 +1874,8 @@ func (m *Manager) restoreGuest(ctx context.Context, g *state.Guest, rec *park.Re
 		phases = append(phases, name+"_ms", now.Sub(t0).Milliseconds())
 		t0 = now
 	}
-	if err := m.prepareGuestDir(dir); err != nil {
+	if err := m.restoreSurroundings(ctx, g, rec.AuthShare, phase); err != nil {
 		return err
-	}
-	if err := m.d.Net.AddTap(ctx, g.Tap); err != nil {
-		return fmt.Errorf("tap: %w", err)
-	}
-	m.resetCursor(g.GuestID)
-	if err := m.d.Net.AddGuestRules(ctx, g.GuestID, g.IP, g.MAC, g.Tap); err != nil {
-		return fmt.Errorf("guest rules: %w", err)
-	}
-	m.baselineEgress(ctx, g.GuestID)
-	if err := m.d.Net.Shape(ctx, g.Tap, m.cfg.EgressMbit, m.cfg.DownloadMbit); err != nil {
-		return fmt.Errorf("shape: %w", err)
-	}
-	phase("net")
-	// An erofs guest has no store share or store view to bring back: its
-	// root is the bundle's rootfs.erofs, a disk in the image (I-1480).
-	if !isErofs(g) {
-		vcfg := virtiofs.Config{SharedDir: m.cfg.StoreExport, User: m.cfg.VirtiofsUser, Group: m.cfg.VirtiofsUser, SocketGroup: m.cfg.GuestUser, Binary: m.cfg.VirtiofsBinary}
-		if err := virtiofs.Start(ctx, m.d.Systemd, vcfg, g.GuestID, ch.VirtiofsSocket(dir)); err != nil {
-			return fmt.Errorf("virtiofsd: %w", err)
-		}
-		if err := m.waitSocket(ctx, virtiofs.Unit(g.GuestID), ch.VirtiofsSocket(dir)); err != nil {
-			return fmt.Errorf("virtiofsd: %w", err)
-		}
-		phase("virtiofsd")
-		if err := m.extendView(ctx, g.GuestID, m.viewClosures(g)); err != nil {
-			return fmt.Errorf("store view: %w", err)
-		}
-		phase("store_view")
-	}
-	if rec.AuthShare && !m.startAuthShare(ctx, g, dir) {
-		return errors.New("the login share the image has did not start")
-	}
-	for _, s := range []string{"ch.sock", "vsock.sock"} {
-		_ = os.Remove(filepath.Join(dir, s)) // the hypervisor makes them anew; a stale one fails its bind
 	}
 	props := GuestUnitProps(m.classOf(g.Class), m.cfg.GuestUser, m.cfg.GuestsDir, dir, m.d.LVM.DevPath(VolumeName(g.GuestID)), m.unitBundle(g))
 	argv := ch.RestoreArgs(dir, m.snapDir(g.GuestID))
@@ -1914,6 +1936,53 @@ func (m *Manager) restoreGuest(ctx context.Context, g *state.Guest, rec *park.Re
 		return err
 	}
 	m.rankOOM(ctx)
+	return nil
+}
+
+// restoreSurroundings brings back what a guest's hypervisor needs around
+// it before a restore, as boot makes it: the guest directory, the tap,
+// its rules and shape, the store share and view, and the login share when
+// the image has one; stale sockets go. The park's restore and a frozen
+// guest's thaw (restfreeze.go) share it.
+func (m *Manager) restoreSurroundings(ctx context.Context, g *state.Guest, authShare bool, phase func(string)) error {
+	dir := m.guestDir(g.GuestID)
+	if err := m.prepareGuestDir(dir); err != nil {
+		return err
+	}
+	if err := m.d.Net.AddTap(ctx, g.Tap); err != nil {
+		return fmt.Errorf("tap: %w", err)
+	}
+	m.resetCursor(g.GuestID)
+	if err := m.d.Net.AddGuestRules(ctx, g.GuestID, g.IP, g.MAC, g.Tap); err != nil {
+		return fmt.Errorf("guest rules: %w", err)
+	}
+	m.baselineEgress(ctx, g.GuestID)
+	if err := m.d.Net.Shape(ctx, g.Tap, m.cfg.EgressMbit, m.cfg.DownloadMbit); err != nil {
+		return fmt.Errorf("shape: %w", err)
+	}
+	phase("net")
+	// An erofs guest has no store share or store view to bring back: its
+	// root is the bundle's rootfs.erofs, a disk in the image (I-1480).
+	if !isErofs(g) {
+		vcfg := virtiofs.Config{SharedDir: m.cfg.StoreExport, User: m.cfg.VirtiofsUser, Group: m.cfg.VirtiofsUser, SocketGroup: m.cfg.GuestUser, Binary: m.cfg.VirtiofsBinary}
+		if err := virtiofs.Start(ctx, m.d.Systemd, vcfg, g.GuestID, ch.VirtiofsSocket(dir)); err != nil {
+			return fmt.Errorf("virtiofsd: %w", err)
+		}
+		if err := m.waitSocket(ctx, virtiofs.Unit(g.GuestID), ch.VirtiofsSocket(dir)); err != nil {
+			return fmt.Errorf("virtiofsd: %w", err)
+		}
+		phase("virtiofsd")
+		if err := m.extendView(ctx, g.GuestID, m.viewClosures(g)); err != nil {
+			return fmt.Errorf("store view: %w", err)
+		}
+		phase("store_view")
+	}
+	if authShare && !m.startAuthShare(ctx, g, dir) {
+		return errors.New("the login share the image has did not start")
+	}
+	for _, s := range []string{"ch.sock", "vsock.sock"} {
+		_ = os.Remove(filepath.Join(dir, s)) // the hypervisor makes them anew; a stale one fails its bind
+	}
 	return nil
 }
 

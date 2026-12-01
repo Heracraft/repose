@@ -105,7 +105,7 @@ Two CAs, both ed25519, private keys in the api's secret store:
    is in flight however many connections ask at once, and a successful
    wake drops that login's cached route. A wake that fails is a dial
    failure with reason `wake_failed`, and the client is told
-   `environment is frozen and did not wake; try again shortly` on stderr
+   `environment did not wake; try again shortly` on stderr (`environment is frozen and did not wake; try again shortly` before I-1818, which made a rest paused or frozen)
    with exit status 255 -- not "not accepting connections yet", which
    would be false of a machine full of running processes. It is not a
    certificate refusal, so the CLI keeps retrying within its own budget.

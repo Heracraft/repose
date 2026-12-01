@@ -26,7 +26,10 @@ state (DECISIONS I-818): it is a marker on a guest that is still
 (`GuestStatus.resting_at`, `GuestSample.resting`), on the row
 (`projects.resting_since`) and in hostd's bbolt record, because the
 guest's vCPUs are stopped but its memory, its processes and the minute it
-bills are all still there. The guest runtime enum is `nix|erofs`
+bills are all still there. Its tier, `paused|frozen` (DECISIONS I-1818),
+is carried beside it the same way (`GuestSample.resting_tier`,
+`meter_samples.resting_tier`, the api's `resting.tier`): frozen is a rest
+whose memory is saved to disk, encrypted, and is still not a state. The guest runtime enum is `nix|erofs`
 (DECISIONS I-1462): what a project's machine boots, a Nix closure or the
 Ubuntu erofs base image, on the row (`projects.guest_runtime`), in the
 api's `Project` and as the host feature names in `Hello.features`. The

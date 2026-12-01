@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -222,4 +223,23 @@ func GenerateFileKey(path string) error {
 		return err
 	}
 	return os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600)
+}
+
+// KeyGone reports whether an Unwrap error means the wrapped key can never
+// be unwrapped again: Key Vault no longer has the key or that version of
+// it (404), or the version is disabled. Everything else is kept and tried
+// again, a 403 or 400 included: those also mean a missing access policy
+// or role for the host's identity, which an operator can put back, and a
+// frozen machine's save must not be thrown away for it (DECISIONS I-1818,
+// cr-idle pass 2). A file key that is not the one that wrapped it is the
+// same kind of slip, and is kept too.
+func KeyGone(err error) bool {
+	var re *azcore.ResponseError
+	if !errors.As(err, &re) {
+		return false
+	}
+	if re.StatusCode == 404 {
+		return true
+	}
+	return re.StatusCode == 403 && strings.Contains(strings.ToLower(err.Error()), "disabled")
 }

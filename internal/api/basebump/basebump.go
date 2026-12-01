@@ -169,6 +169,14 @@ func (j *Job) sweepNix(ctx context.Context) ([]uuid.UUID, string, error) {
 		if err != nil {
 			continue
 		}
+		if frozenNow(ctx, j.pool, p) {
+			// A frozen machine is not thawed for a base bump (DECISIONS
+			// I-1818): every frozen machine would thaw at once. It gets
+			// the base at the first sweep after it wakes. A paused one is
+			// woken in milliseconds, as before, so a machine that rests
+			// every night still gets its bases, security ones included.
+			continue
+		}
 		cur, err := store.GetRevision(ctx, j.pool, *p.ConfigRevisionID)
 		if err != nil {
 			continue
@@ -251,4 +259,20 @@ func (j *Job) OnOpFinished(ctx context.Context, op *store.Op) {
 // never booted (its error is boot_failed's, DECISIONS I-590).
 func revisionBootFailed(rev *store.Revision) bool {
 	return rev.Error != nil && strings.HasPrefix(*rev.Error, "boot_failed: ")
+}
+
+// frozenNow reports whether a running project rests frozen now: its rest
+// has begun and the newest sample of this rest says `frozen`
+// (meter_samples.resting_tier, DECISIONS I-1818). An unreadable sample
+// reads as not frozen, which wakes the machine, the old behaviour.
+func frozenNow(ctx context.Context, pool *db.Pool, p *store.Project) bool {
+	if p.State != "running" || p.RestingSince == nil {
+		return false
+	}
+	var tier string
+	if err := pool.QueryRow(ctx, `select coalesce(resting_tier, '') from meter_samples
+		where project_id = $1 and ts >= $2 order by ts desc limit 1`, p.ID, *p.RestingSince).Scan(&tier); err != nil {
+		return false
+	}
+	return tier == "frozen"
 }

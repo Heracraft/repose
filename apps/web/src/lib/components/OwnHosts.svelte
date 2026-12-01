@@ -29,6 +29,7 @@
 	import type { OwnedHost, HostState } from '$lib/api/types';
 	import { projectsStore } from '$lib/projects.svelte';
 	import { notAnsweringSince } from '$lib/answering';
+	import { restTier } from '$lib/frozen';
 	import { pollUntilDone } from '$lib/poll';
 
 	const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -379,11 +380,12 @@
 		const silent = (projectsStore.list ?? []).filter(
 			(p) => p.host_id === h.id && !!notAnsweringSince(p)
 		).length;
-		// Frozen ones are named too: on a Mac they rest with their memory
-		// saved and given back (review-dash P2 #4).
-		const frozen = (projectsStore.list ?? []).filter(
-			(p) => p.host_id === h.id && p.state === 'running' && !!p.resting
-		).length;
+		// Resting ones are named too, by tier (I-1818): paused ones hold
+		// their memory, frozen ones have it saved and given back
+		// (review-dash P2 #4).
+		const mine = (projectsStore.list ?? []).filter((p) => p.host_id === h.id);
+		const paused = mine.filter((p) => restTier(p) === 'paused').length;
+		const frozen = mine.filter((p) => restTier(p) === 'frozen').length;
 		// On a Mac, what macOS gives up for its machines together, in the
 		// CLI's word (I-1712).
 		const mac = (projectsStore.list ?? []).filter(
@@ -392,7 +394,7 @@
 		const held = mac.length
 			? `, ${heldText(mac.reduce((n, p) => n + (p.mem_used_bytes ?? 0), 0))}`
 			: '';
-		return `${h.projects} ${word}, ${h.running_projects} running${frozen ? `, ${frozen} frozen` : ''}${silent ? `, ${silent} not answering` : ''}${held}`;
+		return `${h.projects} ${word}, ${h.running_projects} running${paused ? `, ${paused} paused` : ''}${frozen ? `, ${frozen} frozen` : ''}${silent ? `, ${silent} not answering` : ''}${held}`;
 	}
 
 	// What the confirmation says. A host that is answering cannot be

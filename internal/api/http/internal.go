@@ -133,7 +133,7 @@ func (s *Server) internalWake(w http.ResponseWriter, r *http.Request) error {
 	}
 	res, err := s.d.Resting.Wake(r.Context(), pid, reason)
 	if err != nil {
-		// The machine is frozen and did not wake: a failure, and the one
+		// The machine is paused or frozen and did not wake: a failure, and the one
 		// thing about a pause the user is told (the brief's S6). The
 		// metric is raised inside resting.Wake, where every caller of it
 		// passes -- this route is one of four (I-822).
@@ -158,9 +158,9 @@ func waitsSentence(ctx context.Context, s *Server, p *store.Project, waits strin
 		}
 	}
 	if waits == "login" {
-		return p.Slug + " is resting and wakes once you log in to " + where + "; its memory is kept"
+		return p.Slug + " is frozen and wakes once you log in to " + where + "; its memory is kept"
 	}
-	return p.Slug + " is resting and wakes once you unlock " + where + "; its memory is kept"
+	return p.Slug + " is frozen and wakes once you unlock " + where + "; its memory is kept"
 }
 
 // lowerSnake accepts the reason words a client may send: up to 32

@@ -189,15 +189,28 @@ describe('BrowserView', () => {
 		mintBrowserView.mockResolvedValue({ ...ticket, resting: true });
 		await open();
 		expect(sockets).toHaveLength(0);
-		expect(line()).toBe('todo-app is frozen, so its screen is off.');
+		expect(line()).toBe('todo-app is paused, so its screen is off.');
 		expect(resume()?.textContent?.trim()).toBe('Resume view');
 	});
 
-	it('says it is waking a frozen machine, then shows its screen', async () => {
+	it('says it is waking a paused machine, then shows its screen', async () => {
 		let answer!: (t: ViewTicket) => void;
 		mintBrowserView.mockReturnValue(new Promise((r) => (answer = r)));
 		await open({ ...project, resting: { since: new Date().toISOString() } });
 		expect(line()).toBe('Waking todo-app…');
+		answer({ ...ticket });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(line()).toBe('Connecting…');
+		views[0].dispatchEvent(new CustomEvent('connect', { detail: {} }));
+		flushSync();
+		expect(target.querySelector('.over')).toBeNull();
+	});
+
+	it('says it is thawing a frozen machine, then shows its screen', async () => {
+		let answer!: (t: ViewTicket) => void;
+		mintBrowserView.mockReturnValue(new Promise((r) => (answer = r)));
+		await open({ ...project, resting: { since: new Date().toISOString(), tier: 'frozen' } });
+		expect(line()).toBe('Thawing todo-app…');
 		answer({ ...ticket });
 		await vi.advanceTimersByTimeAsync(0);
 		expect(line()).toBe('Connecting…');

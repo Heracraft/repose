@@ -267,6 +267,10 @@ meter_samples (ts timestamptz, project_id, host_id, state text, class text,
               waits_for text,  -- 0055, I-1682: what a machine's memory, in a save file on a Mac,
                 -- waits for: 'unlock' (logged in, screen locked) or 'login'; null otherwise,
                 -- and from a fleet host
+              resting_tier text,  -- 0061, I-1818: the tier of a resting machine's rest:
+                -- 'paused' (memory held) or 'frozen' (memory saved to disk, encrypted, RAM
+                -- given back); null when not resting and from a hostd older than I-1818,
+                -- which reads as 'paused'
               primary key (project_id, ts))  -- partitioned by month, 90-day retention
 
 proc_samples (ts, project_id, comm text, cpu_ns bigint, rss bigint,

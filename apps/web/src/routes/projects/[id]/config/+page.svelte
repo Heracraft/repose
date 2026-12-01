@@ -263,14 +263,15 @@
 		}
 	}
 
-	// Effective at once: a machine already frozen is woken by the api, and
-	// one that is running is not frozen again while this is ticked
+	// Effective at once: a machine already resting is woken by the api,
+	// and one that is running is not paused again while this is ticked
 	// (I-818). The checkbox follows the project, as the two above it do.
 	//
-	// The label says freeze, not awake: "frozen" is the word a user
-	// reads for this everywhere else (I-683), and "awake" asked them to
-	// hold a second model of the same mechanism (I-898). The wire field
-	// stays keep_awake.
+	// The label says pause, not awake: "paused" is the first tier of a
+	// rest, the word a user reads for it everywhere else, and a machine
+	// never paused is never frozen either (I-683, I-1818); "awake" asked
+	// them to hold a second model of the same mechanism (I-898). The
+	// wire field stays keep_awake.
 	async function toggleKeepAwake(box: HTMLInputElement) {
 		if (!project) return;
 		const next = box.checked;
@@ -279,7 +280,7 @@
 			project = await patchProject(id, { keep_awake: next });
 		} catch (err) {
 			box.checked = !!project.keep_awake;
-			toastApiError(err, 'Could not change whether this machine is kept from freezing.');
+			toastApiError(err, 'Could not change whether this machine is kept from pausing.');
 		} finally {
 			keepAwakeSaving = false;
 		}
@@ -425,7 +426,7 @@
 					disabled={keepAwakeSaving}
 					onchange={(e) => void toggleKeepAwake(e.currentTarget)}
 				/>
-				Never freeze this machine
+				Never pause this machine
 			</label>
 		</div>
 		{#if erofs && relay}

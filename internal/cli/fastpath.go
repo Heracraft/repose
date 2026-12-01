@@ -167,7 +167,7 @@ func connectFast(ctx context.Context, e *Env, project *Project) (target sshTarge
 	// this path has no api call of its own to learn it from, so it takes
 	// what the caller already read (I-822).
 	e.waitFrozen(project)
-	slow, done := e.connectingPhase(project.Slug)
+	slow, done := e.connectingPhase(project)
 	defer done()
 	err = waitForSSH(ctx, target, e.sshWait(), slow, certRefusalHandler(func() error {
 		// A refusal of the certificate on disk (revoked, a rotated CA):

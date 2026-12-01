@@ -33,6 +33,11 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	// Parked guests come back first, so the units listed below include
 	// them and the Hello after this says they run (I-652).
 	m.UnparkAll(ctx)
+	// Frozen guests' saves are settled next, before the units and the
+	// guests are listed: settling ends hypervisors and may stop a guest,
+	// and restSaved below then reads only saves that are whole
+	// (DECISIONS I-1818).
+	m.settleRestSaves(ctx)
 	units, err := m.d.Systemd.ListUnits(ctx, "guest@*")
 	if err != nil {
 		return err

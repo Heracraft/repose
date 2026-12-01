@@ -200,3 +200,56 @@ func (d *Daemon) PauseOne(ctx context.Context, guestID, reason string) (*hostdv1
 func (d *Daemon) WakeOne(ctx context.Context, guestID, reason string) (*hostdv1.WakeResult, error) {
 	return d.mgr.WakeGuest(ctx, guestID, reason)
 }
+
+// freezeSetup sets up the frozen tier of a rest on a Linux host
+// (DECISIONS I-1818). Reading saves and making them are set apart: every
+// Linux hostd reads, thaws and settles the saves under
+// <state>/rest (RestEncrypted, RestRecordDir), so a start with the
+// freeze off (--freeze-after 0, the idle pause rolled back, Key Vault not
+// reachable) keeps every frozen machine frozen; a thaw with no key on
+// the host fails its wake with a plain message and keeps the save. New
+// freezes need the idle pause, a freeze line and the park's key to wrap
+// each save's key with: a host with no such key (an x86 host of the
+// account's own) keeps every rest a pause, and a guest's memory is never
+// written to disk in the clear. A Mac's own rest by save (macPark) is
+// untouched. It reports whether the freeze loop should run.
+func freezeSetup(o Options, mac bool, cfg *guest.Config, d *guest.Deps, log *slog.Logger) bool {
+	if mac || d.Park.Image == nil {
+		return false
+	}
+	cfg.Park.RestRecordDir = filepath.Join(o.StateDir, "rest")
+	d.RestEncrypted = true
+	if !o.PauseIdle || o.FreezeAfter <= 0 {
+		return false
+	}
+	if !cfg.Park.Enabled || d.Park.Sealer == nil {
+		log.Info("freeze off: no key to encrypt a resting machine's memory with; resting machines stay paused", "event", "guest_resting")
+		return false
+	}
+	d.RestBySave = func(context.Context, string) bool { return true }
+	d.RestSaveAfter = o.FreezeAfter
+	log.Info("freeze on", "event", "guest_resting", "freeze_after_s", int64(o.FreezeAfter.Seconds()))
+	return true
+}
+
+// freezer is what freezeLoop drives (guest.Manager).
+type freezer interface {
+	SaveRests(ctx context.Context) int
+}
+
+// freezeLoop freezes, every 30 s, the guests that have rested by pause
+// past the freeze line (DECISIONS I-1818).
+func freezeLoop(ctx context.Context, m freezer, log *slog.Logger) {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if n := m.SaveRests(ctx); n > 0 {
+			log.Info("resting machines frozen", "event", "guest_resting", "guests", n)
+		}
+	}
+}

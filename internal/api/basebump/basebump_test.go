@@ -10,6 +10,7 @@ import (
 	"github.com/heracraft/repose/internal/api/basebump"
 	"github.com/heracraft/repose/internal/api/ops"
 	"github.com/heracraft/repose/internal/api/store"
+	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/db/testdb"
 )
 
@@ -270,5 +271,41 @@ func TestSecurityDueSurvivesRestart(t *testing.T) {
 	}
 	if basebump.SecurityDue(nil, time.Time{}) {
 		t.Fatal("no base, no sweep")
+	}
+}
+
+// cr-idle pass 2, P1-A: the sweep wakes a paused machine for its base, as
+// it always has, and leaves only a frozen one, which would thaw for it
+// (DECISIONS I-1818); that one gets the base at the first sweep after it
+// wakes. A machine resting every night must still get its bases.
+func TestSweepUpdatesPausedSkipsFrozen(t *testing.T) {
+	h := apitest.New(t, apitest.Options{})
+	u := h.NewUser("rest")
+	paused := h.CreateRunning(u, "napping")
+	frozen := h.CreateRunning(u, "iced")
+	ctx := h.Ctx
+	since := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+	if err := db.EnsurePartitions(ctx, h.Pool, since); err != nil {
+		t.Fatal(err)
+	}
+	for p, tier := range map[*store.Project]string{paused: "paused", frozen: "frozen"} {
+		if _, err := h.Pool.Exec(ctx, "update projects set resting_since = $2 where id = $1", p.ID, since); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Pool.Exec(ctx, `insert into meter_samples (ts, project_id, host_id, state, class, cpu_ns, net_rx, net_tx, ssh_sessions, tmux_clients, agents, guestd_ok, resting, resting_tier)
+			values ($1, $2, $3, 'running', 'large', 0, 0, 0, 0, 0, '[]'::jsonb, true, true, $4)`, since.Add(time.Hour), p.ID, p.HostID, tier); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := h.Pool.Exec(ctx, "insert into base_versions (version, nix_rev, changelog) values ('2026.12.01', 'def456', 'security')"); err != nil {
+		t.Fatal(err)
+	}
+	job := basebump.New(h.Pool, h.Engine, h.Events, h.Log)
+	touched, err := job.Sweep(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(touched) != 1 || touched[0] != paused.ID {
+		t.Fatalf("touched %v, want only the paused machine %s (frozen %s)", touched, paused.ID, frozen.ID)
 	}
 }

@@ -5,38 +5,62 @@ import (
 	"time"
 )
 
-// The idle pause (DECISIONS I-818, I-826). The api freezes a running
-// machine nobody has touched for fifteen minutes: the host stops its
-// vCPUs and keeps its memory, so every process, open file and socket
-// stays as it was and the first keystroke wakes it. The state stays
-// `running` and `started_at` does not move, so the uptime is still
-// true; the marker is the whole surface (I-484, I-485), in the `ls`
-// STATE cell and the `status` header, and nothing else is said about it.
+// The idle rest (DECISIONS I-818, I-826, I-1818). The api rests a
+// running machine nobody has touched for fifteen minutes, in two tiers:
+// paused, its vCPUs stopped and its memory held, so the first keystroke
+// wakes it in under a second; and frozen, once it has rested past its
+// host's freeze line, its memory saved to disk, encrypted, and its RAM
+// given back, so the first keystroke thaws it, which takes longer. The
+// state stays `running` and `started_at` does not move, so the uptime is
+// still true; the tier word is the whole surface (I-484, I-485), in the
+// `ls` STATE cell and the `status` header, and "Thawing" names the
+// connect that waits for a frozen machine.
 //
-// The field is `resting` on the wire and the word a user reads is
-// "frozen", the owner's (I-683). The word is also the host-restart
-// freeze's in code comments (I-652); these two are different mechanisms
-// and only this one is ever shown to a user.
+// The field is `resting` on the wire with its `tier`; until I-1818 every
+// rest read "frozen" (I-683), and an api that sends no tier is read as
+// paused, the tier that holds memory.
 
-// frozenWord is what a user reads for a machine the api has frozen: the
-// one place the word is spelled (I-683, "Names are fixed").
-const frozenWord = "frozen"
+// The words a user reads for a rest's tiers and a frozen machine's wake:
+// the one place each is spelled (I-1818, "Names are fixed").
+const (
+	pausedWord  = "paused"
+	frozenWord  = "frozen"
+	thawingWord = "Thawing"
+)
 
-// frozen reports whether the api says the machine is frozen: the one
-// predicate the CLI reads the field through, as the dashboard reads
-// frozenSince (apps/web/src/lib/frozen.ts). False for an api that does
-// not say, and for a machine that is not running.
-func frozen(p *Project) bool {
+// resting reports whether the api says the machine rests, in either
+// tier: the one predicate the CLI reads the field through, as the
+// dashboard reads restingSince (apps/web/src/lib/frozen.ts). False for an
+// api that does not say, and for a machine that is not running.
+func resting(p *Project) bool {
 	return p != nil && p.State == "running" && p.Resting != nil
 }
 
+// frozenTier reports whether a resting machine is frozen: its memory is
+// on disk and its wake is a thaw (DECISIONS I-1818).
+func frozenTier(p *Project) bool {
+	return resting(p) && p.Resting.Tier == frozenWord
+}
+
+// restWord is the word for a resting machine's tier, "" for one that
+// does not rest.
+func restWord(p *Project) string {
+	switch {
+	case frozenTier(p):
+		return frozenWord
+	case resting(p):
+		return pausedWord
+	}
+	return ""
+}
+
 // stateWithFrozen is the STATE cell of `repose ls` and the state the
-// `status` header names: the project's state, `running frozen` while it
-// rests. "frozen" is never a state of its own (the ten states are
-// fixed), so `--wait` and `--json` are untouched.
+// `status` header names: the project's state, `running paused` or
+// `running frozen` while it rests. The tier is never a state of its own
+// (the ten states are fixed), so `--wait` and `--json` are untouched.
 func stateWithFrozen(p *Project) string {
-	if frozen(p) {
-		return p.State + " " + frozenWord
+	if w := restWord(p); w != "" {
+		return p.State + " " + w
 	}
 	if parked(p) {
 		return p.State + " " + parkedWord
@@ -85,7 +109,7 @@ func parkedLine(p *Project) string {
 // nobody is logged in; "" for any other machine. A wake that comes
 // meanwhile is refused, and the machine wakes at the unlock.
 func restingLockedLine(p *Project) string {
-	if !frozen(p) || p.Resting == nil {
+	if !resting(p) {
 		return ""
 	}
 	where := "its Mac"
@@ -94,22 +118,22 @@ func restingLockedLine(p *Project) string {
 	}
 	switch p.Resting.WaitsFor {
 	case "unlock":
-		return fmt.Sprintf("resting; it wakes once you unlock %s, and its memory is kept.", where)
+		return fmt.Sprintf("frozen; it wakes once you unlock %s, and its memory is kept.", where)
 	case "login":
-		return fmt.Sprintf("resting; it wakes once you log in to %s, and its memory is kept.", where)
+		return fmt.Sprintf("frozen; it wakes once you log in to %s, and its memory is kept.", where)
 	}
 	return ""
 }
 
 // notAnsweringWord is what a user reads for a running machine whose
 // guestd has not answered for about three minutes (DECISIONS I-1652).
-// Like frozen it follows the state and is never one of its own.
+// Like a rest's tier it follows the state and is never one of its own.
 const notAnsweringWord = "not answering"
 
 // notAnswering reports whether the api says the machine has stopped
-// answering. A frozen machine never is: its guestd is paused on purpose.
+// answering. A resting machine never is: its guestd is stopped on purpose.
 func notAnswering(p *Project) bool {
-	return p != nil && p.State == "running" && p.NotAnswering != nil && !frozen(p) && !parked(p)
+	return p != nil && p.State == "running" && p.NotAnswering != nil && !resting(p) && !parked(p)
 }
 
 // notAnsweringLine is the line under `ls` and `status` for such a

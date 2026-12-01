@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"testing"
 	"time"
+
+	"github.com/heracraft/repose/internal/hostd/guest"
+	"github.com/heracraft/repose/internal/hostd/park"
 )
 
 // hangingSealer is a vault that never answers.
@@ -38,5 +41,38 @@ func TestKeyFetchAtStartDoesNotBlock(t *testing.T) {
 	case <-s.refreshed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the fetch never ended after hostd's context did")
+	}
+}
+
+// cr-idle P1-1: reading saves and making them are switched apart. Every
+// Linux hostd reads and settles the saves under <state>/rest; only the
+// idle pause, a freeze line and the park's key make new ones.
+func TestFreezeSetupReadsSavesWhateverTheSwitch(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	key := &hangingSealer{refreshed: make(chan struct{})}
+	for _, c := range []struct {
+		name               string
+		pause, park, mac   bool
+		after              time.Duration
+		sealer             bool
+		wantLoop, wantRead bool
+	}{
+		{"on", true, true, false, time.Hour, true, true, true},
+		{"freeze-after 0", true, true, false, 0, true, false, true},
+		{"pause rolled back", false, true, false, time.Hour, true, false, true},
+		{"no key", true, false, false, time.Hour, false, false, true},
+		{"mac", true, true, true, time.Hour, true, false, false},
+	} {
+		o := Options{StateDir: "/var/lib/repose/hostd", PauseIdle: c.pause, FreezeAfter: c.after}
+		cfg := guest.Config{Park: guest.ParkConfig{Enabled: c.park}}
+		d := guest.Deps{Park: guest.ParkDeps{Image: &park.Image{}}}
+		if c.sealer {
+			d.Park.Sealer = key
+		}
+		loop := freezeSetup(o, c.mac, &cfg, &d, log)
+		read := d.RestEncrypted && cfg.Park.RestRecordDir == "/var/lib/repose/hostd/rest"
+		if loop != c.wantLoop || read != c.wantRead || (d.RestBySave != nil) != c.wantLoop {
+			t.Errorf("%s: loop %v read %v freezes %v; want loop %v read %v", c.name, loop, read, d.RestBySave != nil, c.wantLoop, c.wantRead)
+		}
 	}
 }

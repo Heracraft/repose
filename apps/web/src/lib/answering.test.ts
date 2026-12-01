@@ -121,7 +121,7 @@ describe('waits for the unlock (I-1682)', () => {
 				host_name: 'mac-mini',
 				resting: { since: '2026-11-27T03:00:00Z', waits_for: 'unlock' }
 			})
-		).toBe('Resting: wakes once you unlock mac-mini; its memory is kept');
+		).toBe('Frozen: wakes once you unlock mac-mini; its memory is kept');
 		expect(restingWaitText({ state: 'running', resting: { since: '2026-11-27T03:00:00Z' } })).toBe(
 			''
 		);

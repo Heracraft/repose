@@ -99,6 +99,12 @@ type M struct {
 	GuestPause       *prometheus.CounterVec
 	GuestWakeSeconds prometheus.Histogram
 	GuestWakeFailed  *prometheus.CounterVec
+	// GuestFreeze counts each freeze of a guest resting past the freeze
+	// line by what came of it: frozen (its memory saved, encrypted, and
+	// its RAM given back), no_room (the thin pool past its cap; it rests
+	// paused), too_large (its save would take over a minute) or failed
+	// (DECISIONS I-1818).
+	GuestFreeze *prometheus.CounterVec
 	// Burst cores (DECISIONS I-1126, I-1798). BurstGateOpen is 1 on a
 	// host that bursts: I-1798 removed the gate, and the gauge goes with
 	// the next release. BurstCapMillicores is the cap the controller last
@@ -200,7 +206,11 @@ var PauseResults = []string{"paused", "refused", "failed"}
 // repose_host_guest_wake_failed_total: `resume` (vm.resume never left the
 // VM Running), `guestd` (the guest did not answer after the resume),
 // `state` (the guest is no longer one that can be woken).
-var WakeFailReasons = []string{"resume", "guestd", "state"}
+var WakeFailReasons = []string{"resume", "guestd", "state", "save_lost", "thaw"}
+
+// FreezeResults are the result label values of guest_freeze_total
+// (DECISIONS I-1818).
+var FreezeResults = []string{"frozen", "no_room", "too_large", "failed"}
 
 // New registers every instrument on a fresh registry.
 func New() *M { return NewVersion("dev") }
@@ -249,6 +259,7 @@ func NewVersion(version string) *M {
 		GuestPause:            f.counterVec("guest_pause_total", "PauseGuest commands by the reason asked for and the result: paused, refused (a why_not, not a failure), failed (I-818).", "reason", "result"),
 		GuestWakeSeconds:      f.hist("guest_wake_seconds", "Wake of a resting guest, from vm.resume to guestd's answer (I-818).", []float64{.05, .1, .25, .5, 1, 2, 5, 10, 30}),
 		GuestWakeFailed:       f.counterVec("guest_wake_failed_total", "Wakes that did not bring a resting guest back, by reason: resume, guestd, state (I-818).", "reason"),
+		GuestFreeze:           f.counterVec("guest_freeze_total", "Freezes of guests resting past the freeze line, by result: frozen, no_room (the pool past its cap), too_large (its save would take over a minute to write), failed (I-1818).", "result"),
 		BurstGateOpen:         f.gauge("burst_gate_open", "1 on a host that bursts; I-1798 removed the gate, and this goes with the next release (I-1126)."),
 		BurstCapMillicores:    f.gauge("burst_cap_millicores", "The CPU cap the burst controller last wrote, in thousandths of a core; 0 for none (I-1126, I-1798)."),
 		BurstCPUSecondsTotal:  f.counterVec("burst_cpu_seconds_total", "Guest CPU time above the base cores the class sells, summed by class (I-1126).", "class"),
@@ -290,6 +301,9 @@ func NewVersion(version string) *M {
 	}
 	for _, r := range WakeFailReasons {
 		m.GuestWakeFailed.WithLabelValues(r)
+	}
+	for _, r := range FreezeResults {
+		m.GuestFreeze.WithLabelValues(r)
 	}
 	// The kernel's latched verdict is read at scrape time, not Set by any
 	// loop, so it is a Collector and not a field of M (I-1010).

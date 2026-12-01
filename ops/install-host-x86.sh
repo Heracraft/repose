@@ -355,6 +355,10 @@ case "$(systemctl is-system-running 2>/dev/null || true)" in
 esac
 [ -n "${MAINPID:-}" ] || exit 0
 sock=/var/lib/repose/guests/$id/ch.sock
+# A guest whose memory a freeze is saving, or has saved, is never
+# resumed: a snapshotted VM's virtio-fs stops answering (I-652, I-1818).
+# Its hypervisor ends as it is, and the save holds its memory.
+[ -e "/var/lib/repose/hostd/rest/$id.json" ] && exit 0
 # A guest the idle pause left resting cannot service the ACPI event
 # (I-818, I-824): resume it first; on a running VM this is refused and
 # harmless.

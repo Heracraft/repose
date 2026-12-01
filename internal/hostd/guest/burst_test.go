@@ -13,6 +13,7 @@ import (
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 	"github.com/heracraft/repose/internal/hostd/metrics"
+	"github.com/heracraft/repose/internal/hostd/park"
 	"github.com/heracraft/repose/internal/hostd/state"
 	"github.com/heracraft/repose/internal/obs"
 )
@@ -557,5 +558,34 @@ func TestBurstQuietGuestStaysUncappedAndADeniedOneIsHeld(t *testing.T) {
 	r.tick(time.Second)
 	if got := r.m.BurstCapMillicores("g-a"); got != 2000 {
 		t.Fatalf("a denied quiet guest is at %d; want its base, 2000", got)
+	}
+}
+
+// A frozen guest (DECISIONS I-1818) has no hypervisor unit, so no cgroup:
+// the controller writes nothing for it, rather than failing and logging
+// a warning every second for as long as it rests.
+func TestBurstLeavesAFrozenGuestAlone(t *testing.T) {
+	r := newBurstRig(t, 16, func(c *Config) { c.Park.RestRecordDir = t.TempDir() })
+	r.m.d.RestBySave = func(context.Context, string) bool { return true }
+	r.m.d.RestEncrypted = true
+	r.guest(gid1, "large")
+	g, err := r.st.GetGuest(gid1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Resting = &state.Resting{Since: r.now}
+	if err := r.st.PutGuest(g); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.m.restRecords().Put(&park.Record{GuestID: gid1, State: park.StateComplete}); err != nil {
+		t.Fatal(err)
+	}
+	r.tick(time.Second)
+	r.tick(time.Second)
+	if r.cg.written(gid1) {
+		t.Fatal("cpu.max written for a frozen guest")
+	}
+	if strings.Contains(r.logs.String(), "cpu.max not written") {
+		t.Fatalf("warned about a frozen guest's cgroup:\n%s", r.logs.String())
 	}
 }

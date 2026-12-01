@@ -3,7 +3,7 @@
 # test (no third level of virtualisation), so what is checked is the part
 # that lives in systemd and the daemon:
 #   - hostd starts with --park and an RSA key file, and says when it can
-#     park;
+#     park; with the idle pause on, its freeze line is on too (I-1818);
 #   - the drop-in orders every guest@ and virtiofsd@ unit, transient and
 #     already running, before repose-guest-park.service;
 #   - a restart of the park unit (what a switch does) parks nothing;
@@ -46,6 +46,10 @@ pkgs.testers.runNixOSTest {
         cmdline = host.succeed("systemctl show hostd -p ExecStart --value")
         assert "--park " in cmdline and "--park-key-file /run/repose-park/key.pem" in cmdline, cmdline
         assert "--free-page-reporting" in cmdline, cmdline
+        # The freeze line (DECISIONS I-1818) reaches hostd with the idle
+        # pause, and with the park's key the frozen tier is on.
+        assert "--pause-idle --freeze-after 1h" in cmdline, cmdline
+        host.wait_until_succeeds("journalctl -u hostd -o cat | grep -q 'freeze on'", timeout=60)
         # The deadline and the write rate reach hostd, and the park
         # unit's stop timeout moves with the deadline: systemd would
         # otherwise cut the ExecStop before the deadline it was given

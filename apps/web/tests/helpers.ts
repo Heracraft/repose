@@ -384,11 +384,17 @@ export async function holdClock(page: Page): Promise<void> {
 
 /** Freezes a project `minutes` ago, or clears it with a negative number
  * (cmd/fakeapi POST /resting: the mock of DECISIONS I-683). */
-export async function setResting(projectID: string, minutes: number): Promise<void> {
+export async function setResting(
+	projectID: string,
+	minutes: number,
+	tier: 'paused' | 'frozen' = 'frozen'
+): Promise<void> {
+	// The tier of the rest (I-1818): frozen by default, the look these
+	// suites were written for; paused is the lighter one.
 	const res = await fetch(`${adminURL()}/resting`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ project_id: projectID, minutes })
+		body: JSON.stringify({ project_id: projectID, minutes, tier })
 	});
 	if (!res.ok) throw new Error(`setResting: ${res.status}`);
 }

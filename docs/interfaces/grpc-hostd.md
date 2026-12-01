@@ -168,6 +168,25 @@ The idle pause (DECISIONS I-818), additive:
   api restart carries it again, and the api wakes such a guest before
   anything that needs the machine. 0 means not resting, which is also
   what a hostd older than I-818 sends.
+- `GuestSample.resting_tier` (field 24, DECISIONS I-1818) is the rest's
+  tier: `paused` while the vCPUs are stopped and the memory held, `frozen`
+  once hostd has saved the guest's memory to an encrypted volume of its
+  own and ended its hypervisor, which a guest resting by pause past
+  hostd's `--freeze-after` (default 1 h) is, where the park has a key to
+  wrap the save's key with. A frozen guest's `WakeGuest` is a thaw: hostd
+  unwraps the key, restores the VM from the save and removes the save
+  before the resume. A thaw whose save cannot be read back answers
+  `guest_unresponsive` and leaves the guest `stopped` with the reason
+  `its saved memory could not be read back; it starts fresh`. Empty when
+  the guest is not resting and from a hostd older than I-1818, which the
+  api reads as `paused`. A save is kept until the wake or the destroy; the
+  park image's 6-hour age limit does not apply to it. A thaw that cannot
+  run now (no key on the host, Key Vault not answering) answers
+  `guest_unresponsive` with `thaw: ...` or `its saved memory waits for its
+  server's key` and keeps the save; a key vault that refuses with 403 or 400
+  keeps it too, and only a 404 or a disabled key version loses it. A `Snapshot` of a frozen guest takes
+  its volume as it is, with no thaw; a `DestroyGuest` drops the save with
+  no thaw.
 
 Burst cores (DECISIONS I-1126, I-1128), additive:
 
@@ -375,7 +394,7 @@ command_id returns the stored result) and one of:
 | `SetTriggers` | guest_id, triggers (the project's whole set: name, kind, prompt_path, workdir, agent, timeout_s, concurrency, gate, dedupe, enabled), agent_relay (field 3, optional: the agent relay's machine switch, DECISIONS I-1786) | none (DECISIONS I-1248, I-1250). hostd passes `agent_relay` to guestd's `SetTriggers` as it is; the api sends it on every push, so `PUT /projects/:id/relay` reaches a running machine at once. A hostd before I-1786 drops it, and the switch then reaches the machine at its next start in `project_json`. The set a guest's receiver and runner work from, sent at create, start, restore and on every change, as `UpdateSecrets` sends the whole named set. An empty list removes every trigger. **A state the api owns, not an event**: hostd forwards it and keeps none of it, and the api re-sends it on every start, so a guest that lost it comes back with it. The prompt's text is not in it: a trigger carries a path (I-1248) |
 | `RunTrigger` | guest_id, trigger, run_id, source (`clock\|hand`), payload_run (optional: replay the payload of an earlier run), payload_path (optional: the file `fire --payload` wrote, always under the trigger's own folder), dry_run (bool) | `TriggerRunResult {state, window, reason}` (I-1252, I-1256). Relayed to guestd's request of the same name. `state` is `working` (the window is open and the agent has its prompt), `skipped` (admission refused it; `reason` is the bounded enum) or `failed` (the prompt file is gone, no agent is installed). The api sends it with the run's id as the `command_id`, so a re-send after a reconnect returns the stored result and never starts a second agent. `not_found` when the guest does not know the trigger, which is an api that has not re-sent `SetTriggers` since a restart |
 | `WriteTriggerPrompt` | guest_id, trigger, workdir, prompt_path, text (bytes, at most 64 KB) | none (DECISIONS I-1266). Relayed to guestd's request of the same name, which writes the file as `dev` under the trigger's working directory. `repose triggers add -p` writes that file over SSH; the dashboard has none, so the api carries the text and stores none of it. The text is the user's prompt and the trigger's name is the user's word, so neither is a log field: the line carries the size. `not_found` when the guest is not running, which the api answers by leaving the prompt on its hand-off row for the next pass |
-| `PauseGuest` | guest_id, reason (lower_snake, `idle\|operator`) | `PauseResult {paused, why_not, at}` (DECISIONS I-818; only to a host whose Hello names `pause`). Stops the guest's vCPUs and leaves its memory resident: the hypervisor, virtiofsd, the tap and vsock stay up and nothing is written anywhere. Before it pauses, hostd asks the guest to `sync` (and to drop its page cache when the guest has the balloon) and reads the next elapse of a systemd timer inside it, in the system manager and in `dev`'s. `paused=false` with a `why_not` is a **refusal, not a failure**, and is answered `ok`: `not_running`, `already_resting`, `command_in_flight` (the api has a command for this guest in flight or queued), `host_stopping`, `parked` (the guest has a park record; `frozen` until I-1002, and the api only logs this word, so both read the same to it), `timer_due` (a user timer elapses within 15 minutes), `in_use` (a session or tmux client appeared between the api's newest sample and this pause) or `guest_unreachable`. Every refusal is decided before hostd does anything to the guest, so a guest refused at every tick is never asked to sync or drop its cache. `at` is when it paused, unix seconds. Error codes: `not_found`, `invalid_argument`, `internal` (the hypervisor refused `vm.pause`; the guest keeps running) |
+| `PauseGuest` | guest_id, reason (lower_snake, `idle\|operator`) | `PauseResult {paused, why_not, at}` (DECISIONS I-818; only to a host whose Hello names `pause`). Stops the guest's vCPUs and leaves its memory resident: the hypervisor, virtiofsd, the tap and vsock stay up and nothing is written anywhere. Past `--freeze-after` hostd itself freezes such a guest (`GuestSample.resting_tier`, DECISIONS I-1818); no command asks for it. Before it pauses, hostd asks the guest to `sync` (and to drop its page cache when the guest has the balloon) and reads the next elapse of a systemd timer inside it, in the system manager and in `dev`'s. `paused=false` with a `why_not` is a **refusal, not a failure**, and is answered `ok`: `not_running`, `already_resting`, `command_in_flight` (the api has a command for this guest in flight or queued), `host_stopping`, `parked` (the guest has a park record; `frozen` until I-1002, and the api only logs this word, so both read the same to it), `timer_due` (a user timer elapses within 15 minutes), `in_use` (a session or tmux client appeared between the api's newest sample and this pause) or `guest_unreachable`. Every refusal is decided before hostd does anything to the guest, so a guest refused at every tick is never asked to sync or drop its cache. `at` is when it paused, unix seconds. `stay_paused` (field 3, DECISIONS I-1818) keeps this rest paused: hostd never freezes it (the api sets it for a machine with a webhook URL); false from an older api. Error codes: `not_found`, `invalid_argument`, `internal` (the hypervisor refused `vm.pause`; the guest keeps running) |
 | `SetBurst` | guest_id, allowed (bool) | no payload (DECISIONS I-1128; only to a host whose Hello names `burst`). Says whether this guest may use cores above the base its class sells. It is a **state the api owns, not an event**: the api sends `allowed=false` when the account has used the period's burst core-hours with overage off, and `allowed=true` at the next period. The same value twice changes nothing, so a resend is harmless, and a guest hostd has heard nothing about may burst. `allowed=false` puts the guest at its base in that call, not at the next controller tick. hostd stores it and reports it as `GuestStatus.burst_denied`. Error codes: `not_found`, `invalid_argument` (no guest_id, or this host does not burst) |
 | `WakeGuest` | guest_id, reason (lower_snake) | `WakeResult {was_resting, wake_ms}` (DECISIONS I-818). Resumes a resting guest, sets its clock to the host's and waits for guestd to answer. **Idempotent**: a guest with no resting marker is answered `ok` with `was_resting=false`, whatever its state, so the api may ask for a wake it does not know it needs. `wake_ms` is from `vm.resume` to guestd's answer. A wake takes no op slot and runs on the guest's own queue, so it never waits behind the host's builds. Error codes: `not_found`, `invalid_argument` (the guest is not running), `guest_unresponsive` (the hypervisor did not resume, or the guest did not answer after it: the one part of this feature a user sees fail, and hostd raises `guest_wake_failed` with it) |
 
@@ -483,7 +502,8 @@ GuestSample { string guest_id; string state; string class; uint64 cpu_ns_delta;
               uint32 burst_cap_millicores;                         // I-1126
               int64 parked_waiting_since;                          // I-1672
               VmSize vm;                                           // I-1680
-              string waits_for; }                                  // I-1682
+              string waits_for;                                    // I-1682
+              string resting_tier; }                               // I-1818
 GuestSignals { uint32 ssh_sessions; uint32 tmux_clients; repeated AgentProc agents;
                uint32 docker_containers; bool guestd_ok;
                uint64 last_input_unix; }                             // I-1272
@@ -709,8 +729,8 @@ keeps it only from a host an account owns.
 Resting (DECISIONS I-818). A resting guest's sample keeps `guestd_ok`
 **true** and repeats the last guest-written figures (`signals`,
 `guest_mem_used_bytes`, `root_used_bytes`, `root_size_bytes`), with
-`resting` set and `state` still `running`. A guest resting as a save on a
-Mac (its VM ended) sends `guest_mem_used_bytes` 0 instead: it holds none of
+`resting` set and `state` still `running`. A frozen guest (I-1818), and a
+guest resting as a save on a Mac (its VM ended), sends `guest_mem_used_bytes` 0 instead: it holds none of
 the Mac's memory, and the api then sends no `mem_used_bytes` (I-1690
 amendment). hostd asks a paused guest for
 nothing: a `Sample` into it would wait out its own 10 s, in series,

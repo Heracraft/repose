@@ -2,6 +2,7 @@ package guest
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -330,5 +331,52 @@ func TestStartSavesRestingMachinesForRoom(t *testing.T) {
 	}
 	if !fh.m.restSaved(fh.guest(gid1)) && !fh.m.restSaved(fh.guest(gid2)) {
 		t.Fatal("no resting machine was saved to make room")
+	}
+}
+
+// cr-idle P2-7: with no age limit on a rest save (DECISIONS I-1818), a save
+// the unlocked Mac cannot restore (its VM ends during the read) is
+// removed and the machine stopped with the reason, rather than failing
+// every wake until someone stops it.
+func TestRestSaveThatCannotBeRestoredIsLost(t *testing.T) {
+	fh := newParkHarness(t, nil)
+	fh.m.d.CH = saveCH{parkCH{Fake: fh.chc, h: fh.harness}}
+	fh.m.d.RestBySave = func(context.Context, string) bool { return true }
+	fh.m.d.Park.CanRestore = func(context.Context) bool { return true }
+	fh.create(gid1)
+	fh.pauseOK(gid1)
+	if !fh.m.restSaved(fh.guest(gid1)) {
+		t.Fatal("not saved")
+	}
+	prev := fh.sd.OnRun
+	fh.sd.OnRun = func(unit string, argv []string) error {
+		if prev != nil {
+			if err := prev(unit, argv); err != nil {
+				return err
+			}
+		}
+		if strings.Contains(strings.Join(argv, " "), "--restore") {
+			go func() {
+				for i := 0; i < 200; i++ {
+					if a, _ := fh.sd.IsActive(context.Background(), unit); a {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				fh.sd.Exit(unit, 1)
+			}()
+		}
+		return nil
+	}
+	fh.chc.Fail = map[string]error{"info": errors.New("connection refused")}
+	if r := fh.run(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"})); r.GetOk() {
+		t.Fatal("wake answered ok for a save that cannot be restored")
+	}
+	g := fh.guest(gid1)
+	if g.State != StateStopped || g.Reason != ReasonRestSaveLost {
+		t.Fatalf("state %s %q", g.State, g.Reason)
+	}
+	if _, err := os.Stat(fh.m.restDir(gid1)); !os.IsNotExist(err) {
+		t.Fatal("the unrestorable save was kept")
 	}
 }

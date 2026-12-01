@@ -72,7 +72,7 @@
 		type Filter
 	} from '$lib/projectList';
 	import type { DestroyedProject, OwnedHost, Project, Question } from '$lib/api/types';
-	import { frozenSince } from '$lib/frozen';
+	import { frozenSince, restingSince, restTier } from '$lib/frozen';
 	import {
 		notAnsweringSince,
 		notAnsweringText,
@@ -577,8 +577,14 @@
 <!-- The state cell: the dot and its word, then one 12px line of what the
      state means right now. -->
 {#snippet stateCell(p: Project)}
-	{@const frozen = frozenSince(p)}
-	<StateDot state={p.state} frozen={!!frozen} silent={!!notAnsweringSince(p)} />
+	{@const frozen = restingSince(p)}
+	{@const tier = restTier(p)}
+	<StateDot
+		state={p.state}
+		frozen={tier === 'frozen'}
+		paused={tier === 'paused'}
+		silent={!!notAnsweringSince(p)}
+	/>
 	{#if frozen}
 		<span class="sub">{sinceLabel(frozen, 'for', clock.now)}</span>
 	{:else if p.state === 'running' && !p.idle}
@@ -1052,7 +1058,9 @@
 							>
 								{#each g.rows as p, i (p.id)}
 									{@const agents = p.signals?.agents ?? []}
-									{@const frozen = frozenSince(p)}
+									{@const frozen = restingSince(p)}
+									{@const frost = frozenSince(p)}
+									{@const tier = restTier(p)}
 									{@const d = disk(p)}
 									{@const h = showHost ? hostCell(p, ownHosts) : ''}
 									{@const facts = [
@@ -1066,7 +1074,7 @@
 										agents.map((a) => a.agent).join(', '),
 										d ? (d.pct >= DISK_FULL_PERCENT ? `${d.pct}% full` : d.used) : ''
 									].filter(Boolean)}
-									<li class="mrow" data-frost-on={frozen ? 'row' : undefined}>
+									<li class="mrow" data-frost-on={frost ? 'row' : undefined}>
 										<div class="mrow-line">
 											<span class="mrow-name">
 												<a href={resolve('/projects/[id]', { id: p.id })} class="pname">{p.name}</a>
@@ -1080,7 +1088,12 @@
 											<span class="premote">{normalizeRemoteDisplay(p.remote_url)}</span>
 										{/if}
 										<div class="mrow-meta">
-											<StateDot state={p.state} frozen={!!frozen} silent={!!notAnsweringSince(p)} />
+											<StateDot
+												state={p.state}
+												frozen={tier === 'frozen'}
+												paused={tier === 'paused'}
+												silent={!!notAnsweringSince(p)}
+											/>
 											{#if h}
 												<span aria-hidden="true">·</span><span
 													class={h === '-' ? '' : 'hk-mono'}
@@ -1120,7 +1133,7 @@
 												{@render confirmStop(p)}
 											</div>
 										{/if}
-										{#if frozen}<Frost kind="row" since={frozen} n={i} />{/if}
+										{#if frost}<Frost kind="row" since={frost} n={i} />{/if}
 									</li>
 								{/each}
 							</ul>

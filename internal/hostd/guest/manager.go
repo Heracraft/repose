@@ -594,6 +594,12 @@ type Deps struct {
 	// rest); 0 saves at the pause. MemoryTight, when it says true, saves
 	// at once whatever the time.
 	RestSaveAfter time.Duration
+	// RestEncrypted writes a rest save to an encrypted image volume of
+	// its own (park.Image, under a key Park.Sealer wraps) rather than a
+	// plain directory: a Linux host, where Cloud Hypervisor's snapshot is
+	// the guest's memory in the clear (restfreeze.go, DECISIONS I-1818).
+	// False on a Mac, whose save VZ encrypts.
+	RestEncrypted bool
 	// OnDestroyed runs after a guest is destroyed, in the background: a
 	// Mac sweeps the destroyed machine's kept snapshot clones then
 	// (DECISIONS I-1712). Nil does nothing.

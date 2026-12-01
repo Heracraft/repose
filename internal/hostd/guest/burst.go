@@ -254,7 +254,10 @@ func (m *Manager) BurstTickOnce(ctx context.Context) {
 	dtUsec := uint64(dt.Microseconds())
 
 	for _, g := range gs {
-		if g.State != StateRunning {
+		if g.State != StateRunning || m.restSaved(g) {
+			// A frozen guest has no hypervisor and no cgroup to cap
+			// (DECISIONS I-1818); its thaw starts a unit at the base and
+			// the next tick sets it.
 			m.forgetBurstUsage(g.GuestID)
 			continue
 		}

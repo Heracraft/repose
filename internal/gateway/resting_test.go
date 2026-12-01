@@ -172,7 +172,7 @@ func TestDialOfAMachineThatWaitsForTheUnlock(t *testing.T) {
 	if err := h.api.SetResting(h.project.ID, &since); err != nil {
 		t.Fatal(err)
 	}
-	const sentence = "todo-app is resting and wakes once you unlock mac-mini; its memory is kept"
+	const sentence = "todo-app is frozen and wakes once you unlock mac-mini; its memory is kept"
 	h.api.SetWakeWaits(sentence)
 	c, banner, err := h.dial(h.login, cert)
 	if err != nil {

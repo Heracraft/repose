@@ -25,13 +25,19 @@ func fakeSSHSaying(t *testing.T, line string) {
 // to be unlocked spun for a minute and then said "did not answer ssh",
 // while ssh had the answer in 0.23 s. The gateway's sentence is final.
 func TestASavedMachineOnALockedMacAnswersAtOnce(t *testing.T) {
-	fakeSSHSaying(t, "e2e-p2b is resting and wakes once you unlock e2e-d2lab; its memory is kept")
+	for _, word := range []string{"frozen", "resting"} { // resting: an api before I-1820
+		t.Run(word, func(t *testing.T) { savedOnALockedMac(t, word) })
+	}
+}
+
+func savedOnALockedMac(t *testing.T, word string) {
+	fakeSSHSaying(t, "e2e-p2b is "+word+" and wakes once you unlock e2e-d2lab; its memory is kept")
 	t0 := time.Now()
 	err := waitForSSH(context.Background(), sshTarget{Args: []string{"e2e-p2b.repose"}}, 20*time.Second, nil, nil)
 	if took := time.Since(t0); took > 5*time.Second {
 		t.Errorf("waited %s for an answer the gateway gave at once", took)
 	}
-	if err == nil || err.Error() != "e2e-p2b is resting and wakes once you unlock e2e-d2lab; its memory is kept." {
+	if err == nil || err.Error() != "e2e-p2b is "+word+" and wakes once you unlock e2e-d2lab; its memory is kept." {
 		t.Errorf("err = %v", err)
 	}
 }

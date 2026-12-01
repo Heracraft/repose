@@ -187,7 +187,7 @@ func wakeFailed(slug string, err error) error {
 	var we *ops.WakeError
 	switch {
 	case errors.Is(err, ops.ErrWakeNoHost):
-		return withDetail(errf("unavailable", "%s is frozen and cannot be woken now: its host is not connected", slug), map[string]any{"reason": "wake_failed"})
+		return withDetail(errf("unavailable", "%s did not wake: its host is not connected", slug), map[string]any{"reason": "wake_failed"})
 	case errors.Is(err, ops.ErrWakeTimeout):
 		return withDetail(errf("unavailable", "%s did not wake within %d seconds", slug, int(ops.WakeWait.Seconds())), map[string]any{"reason": "wake_failed"})
 	case errors.As(err, &we):

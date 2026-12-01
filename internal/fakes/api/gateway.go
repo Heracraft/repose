@@ -99,7 +99,7 @@ func (f *Fake) SetResting(projectID string, since *time.Time) error {
 		p.Resting = nil
 		return nil
 	}
-	p.Resting = &Resting{Since: *since}
+	p.Resting = &Resting{Since: *since, Tier: "paused"}
 	return nil
 }
 

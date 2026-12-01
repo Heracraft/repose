@@ -90,7 +90,7 @@ func guestdDead(p *Project) bool {
 	// true while it rests, and reading a false one as dead would have
 	// `repose start` reboot a machine whose memory is intact and lose
 	// every process (I-824).
-	if frozen(p) || parked(p) {
+	if resting(p) || parked(p) {
 		return false
 	}
 	// A sample from before the guest's current run (taken while it was

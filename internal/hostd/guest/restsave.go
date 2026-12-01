@@ -12,6 +12,7 @@ import (
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/ch"
+	"github.com/heracraft/repose/internal/hostd/park"
 	"github.com/heracraft/repose/internal/hostd/state"
 )
 
@@ -23,19 +24,94 @@ import (
 // about resting is unchanged: the resting mark, the api's terms, the
 // timer wake, the refusals. A host without RestBySave pauses, as always.
 
+//
+// On Linux (DECISIONS I-1818) the same two steps are the paused and
+// frozen tiers of a rest: a machine paused past the freeze line
+// (Deps.RestSaveAfter, hostd's --freeze-after) is saved the same way, but
+// Cloud Hypervisor's snapshot is the guest's memory in the clear, so with
+// Deps.RestEncrypted the save is written to an encrypted image volume of
+// its own, made as the park's is (park.Image, dm-crypt under a key the
+// park's Sealer wraps), and its record (park.Record, in
+// ParkConfig.RestRecordDir) holds the wrapped key. The save stays until
+// the machine wakes or is destroyed; the 6-hour age limit of the park's
+// image does not apply to it (the owner's ruling on ENG-290, I-1818).
+
 // restDir holds a guest's rest save: inside its directory, beside the
-// park's image.
+// park's image. On Linux it is the mount point of the save's image volume.
 func (m *Manager) restDir(id string) string { return filepath.Join(m.guestDir(id), "rest") }
+
+// restImageName is the name a rest save's image volume is made under: the
+// park.Image names derived from it are frz-rst-<id> and
+// repose-frz-rst-<id>, which a park image (frz-<id>) never is, and which
+// the park's sweep leaves alone (sweepImageVolumes).
+func restImageName(id string) string { return restImagePrefix + id }
+
+const restImagePrefix = "rst-"
+
+// restRecords is where a Linux rest save's records live (one per guest).
+func (m *Manager) restRecords() park.Store { return park.Store{Dir: m.restRecordDir()} }
+
+// restRecordDir is ParkConfig.RestRecordDir, or, when the wiring left it
+// empty, "rest" beside the park's records: a Linux hostd finds the saves
+// an earlier one made whatever its own switches say (cr-idle P1-1).
+func (m *Manager) restRecordDir() string {
+	if d := m.cfg.Park.RestRecordDir; d != "" {
+		return d
+	}
+	if m.encryptedRests() && m.cfg.Park.RecordDir != "" {
+		return filepath.Join(filepath.Dir(m.cfg.Park.RecordDir), "rest")
+	}
+	return ""
+}
+
+// encryptedRests reports whether this host's rest saves are Linux's
+// encrypted volumes (restfreeze.go): set explicitly (RestEncrypted), or
+// any host that does not rest by save as a Mac does (RestBySave with
+// RestEncrypted off), so a save is read and settled by every hostd that
+// could have made it, whatever the freeze switch (DECISIONS I-1818).
+func (m *Manager) encryptedRests() bool {
+	return m.d.RestEncrypted || (m.d.RestBySave == nil && !m.d.FileVolumes)
+}
 
 // restSaved reports whether a guest rests as a save file, with no
 // hypervisor running: reconcile and the unit monitor read it as resting,
-// not as a hypervisor that died.
+// not as a hypervisor that died. It is the frozen tier of a rest
+// (DECISIONS I-1818).
 func (m *Manager) restSaved(g *state.Guest) bool {
-	if m.d.RestBySave == nil || g.Resting == nil {
+	if g.Resting == nil {
+		return false
+	}
+	if m.encryptedRests() {
+		// Read whatever the freeze switch says: a save made before is
+		// a frozen machine now (DECISIONS I-1818).
+		r, err := m.restRecords().Get(g.GuestID)
+		return err == nil && r != nil && r.State == park.StateComplete
+	}
+	if m.d.RestBySave == nil {
 		return false
 	}
 	_, err := os.Stat(filepath.Join(m.restDir(g.GuestID), "repose-vm.json"))
 	return err == nil
+}
+
+// The tiers of a rest (GuestSample.resting_tier, DECISIONS I-1818):
+// paused holds the machine's memory and wakes in under a second; frozen
+// has its memory saved to disk, encrypted, and gives the host its RAM
+// back, and takes longer to wake (a thaw).
+const (
+	TierPaused = "paused"
+	TierFrozen = "frozen"
+)
+
+// restTier is a resting guest's tier, "" for one that is not resting.
+func (m *Manager) restTier(g *state.Guest) string {
+	if g.Resting == nil && m.restingMark(g.GuestID) == nil {
+		return ""
+	}
+	if m.restSaved(g) {
+		return TierFrozen
+	}
+	return TierPaused
 }
 
 // restPause is the idle pause's hypervisor step: vm.pause, and on a host
@@ -61,6 +137,9 @@ func (m *Manager) restPause(ctx context.Context, g *state.Guest, sock string) er
 // giving its memory back. A save that fails leaves it paused, which is a
 // rest as before; it reports whether the guest now rests as a save.
 func (m *Manager) saveRest(ctx context.Context, g *state.Guest, sock string) bool {
+	if m.encryptedRests() {
+		return m.freezeRest(ctx, g, sock)
+	}
 	fz, ok := m.d.CH.(ch.Parker)
 	if !ok {
 		return false
@@ -125,6 +204,9 @@ func (m *Manager) restoreRest(ctx context.Context, g *state.Guest, sock string) 
 	if !m.restoreRoom(g, 0) {
 		return 0, ErrNoRoomToRestore
 	}
+	if m.encryptedRests() {
+		return m.thawRest(ctx, g, sock)
+	}
 	t0 := m.d.Now()
 	dir := m.guestDir(g.GuestID)
 	for _, s := range []string{"ch.sock", "vsock.sock"} {
@@ -152,7 +234,13 @@ func (m *Manager) restoreRest(ctx context.Context, g *state.Guest, sock string) 
 				m.wakeAtUnlock.Store(g.GuestID, true)
 				return 0, ErrLockedRestore
 			}
-			return 0, errors.New("the hypervisor exited during the restore of the rest save")
+			// The session could read it and the VM still ended: the save
+			// is unusable, and with no age limit on it (DECISIONS
+			// I-1818) nothing else would ever clear it. It goes, and the
+			// wake stops the machine with ReasonRestSaveLost.
+			_ = os.RemoveAll(m.restDir(g.GuestID))
+			m.log(g).Error("rest save lost", "event", "guest_resting", "reason", "the hypervisor exited during the restore")
+			return 0, ErrRestSaveLost
 		}
 		select {
 		case <-rctx.Done():
@@ -262,7 +350,7 @@ func (m *Manager) saveRests(ctx context.Context, force bool) int {
 	tight := force || (m.d.MemoryTight != nil && m.d.MemoryTight()) || m.CommitFull()
 	n := 0
 	for _, g := range gs {
-		if g.Resting == nil || g.State != StateRunning || m.restSaved(g) || !m.d.RestBySave(ctx, g.GuestID) {
+		if g.Resting == nil || g.Resting.StayPaused || g.State != StateRunning || m.restSaved(g) || !m.d.RestBySave(ctx, g.GuestID) {
 			continue
 		}
 		if !tight && m.d.RestSaveAfter > 0 && m.d.Now().Sub(g.Resting.Since) < m.d.RestSaveAfter {
@@ -340,6 +428,12 @@ const ReasonRestTooLong = "rested as a save more than 6 hours while this Mac was
 // it, so its memory stays in memory and the file goes; where it cannot,
 // the file is removed and the machine stopped with ReasonRestTooLong.
 func (m *Manager) ExpireRestSaves(ctx context.Context) {
+	if m.encryptedRests() {
+		// A Linux frozen machine's save is kept until it wakes or is
+		// destroyed (DECISIONS I-1818); the age limit is a Mac's alone,
+		// until the owner rules on it.
+		return
+	}
 	gs, err := m.d.State.ListGuests()
 	if err != nil {
 		return

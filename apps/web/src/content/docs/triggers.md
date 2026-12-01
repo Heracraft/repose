@@ -129,7 +129,7 @@ A fire will start todo-app, and it stays running until you
 stop it. `--stop-after` stops it when the run ends.
 ```
 
-`--stop-after` stops the machine again when the run ends, and only if that fire started it, a machine you started yourself is never stopped under you. It holds for a run repose itself ends (a fire its machine never took, a run whose report never came), so a fire cannot leave a machine running behind it. A machine that was frozen wakes for a fire and needs neither flag.
+`--stop-after` stops the machine again when the run ends, and only if that fire started it, a machine you started yourself is never stopped under you. It holds for a run repose itself ends (a fire its machine never took, a run whose report never came), so a fire cannot leave a machine running behind it. A machine that was paused or frozen wakes for a fire and needs neither flag.
 
 A fire that is late because the machine was stopped, its host was away or repose was down is skipped. `--catch-up` runs one missed fire when the machine comes back, if it is less than an hour late: a 07:00 standup summary at 08:00 is late, and at 15:00 it is wrong.
 

@@ -222,7 +222,7 @@ Project { id, name, slug, remote_url, class, state, host_id?, host_name?, guest_
           running_seconds_today, running_seconds_month, -- what `repose status` shows (I-289)
           last_snapshot_at?, last_error?, host_unreachable, tz,
           idle?: {since, hourly_cents, memory_gb},     -- hourly_cents 0 since I-289, kept one release
-          resting?: {since, waits_for?},               -- frozen while idle, state still running (I-818); waits_for: I-1682
+          resting?: {since, tier, waits_for?},         -- resting while idle, state still running (I-818); tier paused|frozen: I-1818; waits_for: I-1682
           keep_awake,                                  -- kept out of the rest rule (I-820)
           expires_at?,                                 -- set while temporary (I-347)
           personal_opt_out,                            -- machine.nix kept off (I-490)
@@ -391,22 +391,26 @@ safe, and is never logged. The dashboard's Open in Claude link opens
 older than I-1610 ignores it.
 
 `resting` (DECISIONS I-818) is present only on a `running` project whose
-machine is frozen: its vCPUs are stopped and its memory is resident on
-its host, so every process, socket and open file survives, and the first
-thing that reaches it -- an SSH connection, a port forward, a secret, an
-answer to a question -- wakes it. `since` is when the current rest began.
-The state stays `running`: resting is a marker, never an eleventh state,
-and a frozen machine bills and holds its plan memory exactly as a running
-one does. There is no 24-hour gate like `idle`'s, because a machine rests
-about fifteen minutes after it goes quiet. `idle` and `resting` say
-different things and both may be set: a machine nobody has used for a day
-is holding plan memory whether or not it is frozen. Absent means "not
-frozen", which is what an api older than I-818 says to every client. The
-word for it in the CLI, the dashboard and the docs is "frozen" (I-683);
-`resting` is the name on the wire, the row and the sample. The
-dashboard's look for it was built behind `FROZEN_LOOK` while only the
-fake api sent the field (I-683); the flag goes with this field, which is
-real.
+machine rests: its vCPUs are stopped, so every process, socket and open
+file survives, and the first thing that reaches it -- an SSH connection,
+a port forward, a secret, an answer to a question -- wakes it. `since` is
+when the current rest began. `tier` (DECISIONS I-1818) is `paused` while
+its memory is resident on its host, and `frozen` once the newest sample
+of this rest says its memory is saved to disk, encrypted, and its RAM
+given back to the host (`meter_samples.resting_tier`): a frozen machine's
+wake is a thaw, which takes longer, and the clients say `thawing` while
+they wait for one. An api older than I-1818 sends no `tier`, which a
+client reads as `paused`. The state stays `running`: resting is a marker,
+never an eleventh state, and a resting machine bills and holds its plan
+memory exactly as a running one does. There is no 24-hour gate like
+`idle`'s, because a machine rests about fifteen minutes after it goes
+quiet. `idle` and `resting` say different things and both may be set: a
+machine nobody has used for a day is holding plan memory whether or not
+it rests. Absent means "not resting", which is what an api older than
+I-818 says to every client. The words for it in the CLI, the dashboard and
+the docs are the tier's, `paused` or `frozen` (I-1818; every rest read
+"frozen" before it, I-683); `resting` is the name on the wire, the row and
+the sample.
 
 `keep_awake` (DECISIONS I-820) is false by default and keeps a machine out
 of the rest rule, for the jobs the rule gets wrong: a bot waiting on an
@@ -642,7 +646,7 @@ Refusals, beside the usual envelope codes:
 | `view_budget` | 409 | The ticket has carried its 2 GiB. The page mints another |
 | `view_capacity` | 503 | This api or the edge's relay is at its concurrent-view cap |
 | `unavailable` | 503 | No view relay is configured on this api, or the edge did not answer |
-| `unavailable` | 503 | `detail.reason = wake_failed`: the machine is frozen and this mint's wake did not reach it. The message says why in words: its host is not connected, the host refused (with the host's reason), or no answer within 30 s. The machine is left as it was; before I-1642 this was `500 internal` |
+| `unavailable` | 503 | `detail.reason = wake_failed`: the machine is paused or frozen and this mint's wake did not reach it (`SLUG did not wake: its host is not connected`; `SLUG is frozen and cannot be woken now` before I-1820). The message says why in words: its host is not connected, the host refused (with the host's reason), or no answer within 30 s. The machine is left as it was; before I-1642 this was `500 internal` |
 | `conflict` | 409 | The machine is not running (`detail.state`), has no address, or its desktop did not answer (`detail.reason` is the relay's code) |
 | `rate_limited` | 429 | The 11th mint in an hour, or too many connects from one source prefix at once |
 | `forbidden` | 403 | An `Origin` that is not the dashboard's, or a source prefix refused for 10 minutes after 20 refused tickets |

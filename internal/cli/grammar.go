@@ -83,7 +83,7 @@ func displayConfigTOML() string {
 // setupLine is `repose status`'s line for the settings a flag or the
 // dashboard made that differ from a new project's (DECISIONS I-622): the
 // agent `run -p` starts, machine.nix kept off, base updates held, the
-// machine never frozen. ""
+// machine never paused. ""
 // when every one is the default.
 func setupLine(p *Project, defaultAgent string) string {
 	var parts []string
@@ -102,12 +102,13 @@ func setupLine(p *Project, defaultAgent string) string {
 	if p.HoldBaseUpdates {
 		parts = append(parts, "base updates held")
 	}
-	// Held awake: the api never freezes it while idle (I-820). Set on
-	// the Config page, as base updates are.
+	// Held awake: the api never rests it while idle (I-820). Set on the
+	// Config page, as base updates are.
 	if p.KeepAwake {
-		// "never frozen", not "kept awake": frozen is the word for this
-		// everywhere a user reads it (I-683, I-898).
-		parts = append(parts, "never frozen")
+		// "never paused", not "kept awake": paused is a rest's first
+		// tier, and a machine never paused is never frozen either (I-683,
+		// I-898, I-1818).
+		parts = append(parts, "never paused")
 	}
 	if len(parts) == 0 {
 		return ""

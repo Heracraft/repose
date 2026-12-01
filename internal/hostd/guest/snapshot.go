@@ -124,6 +124,17 @@ func (m *Manager) takeSnapshotAs(ctx context.Context, g *state.Guest, reason, lv
 			return failed(errf(CodeGuestUnresponsive, "the machine's disk is gone; there is nothing to snapshot"))
 		}
 	}
+	if frozen, snapErr := m.snapshotFrozen(ctx, g, vol, t.lv); frozen {
+		// A frozen guest's volume is snapshotted as it is, with no thaw
+		// (DECISIONS I-1818): its disk was synced at the pause and no VM
+		// writes to it, so the snapshot is consistent without guestd's
+		// fsfreeze, and the nightly snapshot does not wake every frozen
+		// machine on the host at once.
+		if snapErr != nil {
+			return failed(lvmErr("lvcreate -s", snapErr))
+		}
+		return t, nil
+	}
 	if g.State == StateRunning {
 		// The fsfreeze needs guestd, so a resting guest is woken first:
 		// without this every resting guest produced one failed snapshot
@@ -654,4 +665,21 @@ func (m *Manager) SweepKeptClones(ctx context.Context, present []string) {
 			}
 		}
 	}
+}
+
+// snapshotFrozen takes the LVM snapshot of a frozen guest's volume under
+// its wake lock, so no thaw starts the VM while it is taken. It reports
+// whether the guest was frozen (and so whether it did anything).
+func (m *Manager) snapshotFrozen(ctx context.Context, g *state.Guest, vol, lv string) (bool, error) {
+	if g.State != StateRunning || !m.restSaved(g) {
+		return false, nil
+	}
+	l := m.wakeLock(g.GuestID)
+	l.Lock()
+	defer l.Unlock()
+	cur, err := m.getGuest(g.GuestID)
+	if err != nil || !m.restSaved(cur) {
+		return false, nil
+	}
+	return true, m.d.LVM.Snapshot(ctx, vol, lv)
 }

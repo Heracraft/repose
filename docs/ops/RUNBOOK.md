@@ -291,6 +291,8 @@ copy-paste version):
 | Add a host | `repose-admin hosts add --name host-NN` (prints a join token), then `make -C infra apply ENV=prod` (`infra/README.md` "Adding a host") |
 | Add a host for a user who owns it | `repose-admin hosts add --name <name> --owner <handle>` (I-1366); the user's own way is the dashboard's Hosts page or `repose host add` |
 | Record the install line a user pastes | `repose-admin hosts install-command '<line with %s where the token goes>'`; no line recorded means `POST /hosts` answers an empty `install.command` and the user is shown the token and the docs page |
+| Update Cloud Hypervisor on a host with frozen machines | A switch that changes the `cloud-hypervisor` version drops every frozen machine's memory on that host: its next wake refuses the save (`hypervisor version changed since the park`) and stops it with `its saved memory could not be read back; it starts fresh` (I-1818). Before such a switch, list them (`lvs vg-guests \| grep frz-rst-`) and wake each (`hostd wake <guest-id>`), or accept the loss and say so to their owners |
+| Key Vault answers 403 to a thaw | `the save's key was not unwrapped; the save is kept` in hostd's log, and the user reads `its saved memory waits for its server's key`: the host's identity lost its `unwrapKey` permission on the park's key. Put the access policy or role back; the next wake thaws. Only a 404 or a disabled key version loses saves (I-1818) |
 | Drain a host (no new placements) | `repose-admin hosts drain host-NN` |
 | Retire a host (after all projects moved) | `repose-admin hosts retire host-NN`; refused while it holds any project, stopped ones included ("Retiring a host once its projects are moved") |
 | Move a project to another host | `repose-admin projects move <id> --to host-NN` (stop, snapshot, restore, start) |
@@ -304,7 +306,7 @@ copy-paste version):
 | Restore a snapshot | `repose-admin projects restore <id> --snapshot <sid> [--to host-NN]` |
 | Revoke all certs for a user | `repose-admin certs revoke --user <handle>` |
 | Rotate a host's mTLS cert | `repose-admin hosts rotate-cert host-NN` (the old certificate works until the new one connects; refused for a `lost` or `retired` host, I-432) |
-| Rotate the Key Vault wrapping key | `az keyvault key rotate` then `repose-admin secrets rewrap` |
+| Rotate the Key Vault wrapping key | `az keyvault key rotate` then `repose-admin secrets rewrap`. Never disable or delete an old version of the park's key (`repose-frz-*`) while any host has a `frz-rst-` volume (`lvs vg-guests \| grep frz-rst-`): each frozen machine's save is wrapped by the version current when it froze, and a version Key Vault refuses stops that machine at its next wake with `its saved memory could not be read back` (I-1818) |
 | Know when the name-only secret read path can go (I-433 step 3) | `secrets_name_only_none` in the api log of a release with I-474 (both apps, after a deploy); until it appears, `secrets_reseal` and `secrets_reseal_fail` show each pass; `secrets_reseal_incomplete` names how many rows Key Vault would not unwrap, which have to be repaired or deleted first (I-474) |
 | Query audit log | `repose-admin audit --user <handle> --since 24h` |
 | See the seats and the waitlist | `repose-admin seats` (total, held, free, waiting, source, and for a derived total the memory and core ceilings), `repose-admin waitlist list` (position, handle, joined, invited, hold, converted, expired, by) |
@@ -1387,7 +1389,7 @@ A machine nobody was using had its vCPUs paused (DECISIONS I-818) and
 would not resume. Nothing is lost yet: the guest's memory, its processes
 and its open files are where they were, and the project still reads
 `running`. What the owner sees is the gateway's own refusal --
-``environment is frozen and did not wake; try again shortly`` -- usually
+``environment did not wake; try again shortly`` (``environment is frozen and did not wake`` before I-1818) -- usually
 under the CLI's ``todo-app is running but did not answer ssh in 15 s``,
 which is what wraps it. Treat it as a tenant blocked, not as an idle
 machine.

@@ -462,6 +462,15 @@ for six hours leaves the image past its age at the next start, and it is
 discarded unread. The docs say "log in again within 6 hours" in the same
 breath as the power-cut case.
 
+A second exception, the owner's (DECISIONS I-1818): a machine that has
+rested paused past its host's freeze line (1 h by default) is frozen, its
+memory, secrets included, saved to an image of its own made exactly as a
+restart's is (dm-crypt under a fresh key, wrapped by Key Vault or the
+launcher's key, never leaving the host), kept until the machine wakes or
+is destroyed, with no six-hour limit. A host with no wrapping key, an x86
+host of the account's own, never freezes a machine: its rests stay paused,
+and nothing is written.
+
 ## Depends on
 
 Workstreams 05 (secrets routes, envelope encryption, Key Vault), 03

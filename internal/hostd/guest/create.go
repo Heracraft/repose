@@ -649,8 +649,20 @@ func (m *Manager) teardown(ctx context.Context, g *state.Guest) {
 	if mon := m.removeMonitor(g.GuestID); mon != nil {
 		mon.stop()
 	}
+	m.teardownHypervisor(ctx, g, true)
+}
+
+// teardownHypervisor is teardown without the monitor: what a frozen
+// guest's freeze removes, its monitor kept to read the ended unit as a
+// frozen guest (restfreeze.go, DECISIONS I-1818). final sends the stop's
+// final sample (finalSample); a freeze or a thaw does not, since the
+// machine stays running and a `stopping` row would read as one that
+// went down.
+func (m *Manager) teardownHypervisor(ctx context.Context, g *state.Guest, final bool) {
 	_ = m.d.Systemd.Stop(ctx, GuestUnit(g.GuestID)) // best effort in reverse order; each step's absence is fine
-	m.finalSample(g)
+	if final {
+		m.finalSample(g)
+	}
 	_ = virtiofs.Stop(ctx, m.d.Systemd, g.GuestID)                // same
 	_ = virtiofs.StopAuth(ctx, m.d.Systemd, g.GuestID)            // same
 	_ = m.d.Net.Unshape(ctx, g.Tap)                               // same

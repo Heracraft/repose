@@ -230,12 +230,19 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 	if w := g.GetWaitsFor(); w == "unlock" || w == "login" {
 		waits = &w
 	}
-	batch.Queue(`insert into meter_samples (ts, project_id, host_id, state, class, cpu_ns, mem_rss, net_tx, net_rx, disk_alloc, disk_used, ssh_sessions, tmux_clients, agents, docker_containers, guestd_ok, cpu_pressure_us, host_cpu_wait_us, mem_used, root_used, root_size, resting, net_egress, burst_cpu_ns, last_input_at, parked_waiting_since, waits_for)
+	// resting_tier (DECISIONS I-1818): paused or frozen, only on a
+	// resting minute and only the two words hostd sends; null otherwise
+	// and from a hostd older than it, which reads as paused.
+	var tier *string
+	if t := g.GetRestingTier(); g.Resting && (t == "paused" || t == "frozen") {
+		tier = &t
+	}
+	batch.Queue(`insert into meter_samples (ts, project_id, host_id, state, class, cpu_ns, mem_rss, net_tx, net_rx, disk_alloc, disk_used, ssh_sessions, tmux_clients, agents, docker_containers, guestd_ok, cpu_pressure_us, host_cpu_wait_us, mem_used, root_used, root_size, resting, net_egress, burst_cpu_ns, last_input_at, parked_waiting_since, waits_for, resting_tier)
 			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,
 				(select $26::timestamptz from hosts where id = $3 and owner_account_id is not null),
-				(select $27::text from hosts where id = $3 and owner_account_id is not null)) on conflict do nothing`,
+				(select $27::text from hosts where id = $3 and owner_account_id is not null), $28) on conflict do nothing`,
 		ts, pid, hostID, g.State, g.Class, int64(g.CpuNsDelta), int64(g.MemRssBytes), int64(g.NetTxBytesDelta), int64(g.NetRxBytesDelta), int64(g.DiskAllocBytes), int64(g.DiskUsedBytes),
-		int32(sig.SshSessions), int32(sig.TmuxClients), aj, int32(sig.DockerContainers), sig.GuestdOk, pressure, int64(min(g.HostCpuWaitUsDelta, maxPressureUs)), memUsed, rootUsed, rootSize, g.Resting, egress, burst, lastInput, parked, waits)
+		int32(sig.SshSessions), int32(sig.TmuxClients), aj, int32(sig.DockerContainers), sig.GuestdOk, pressure, int64(min(g.HostCpuWaitUsDelta, maxPressureUs)), memUsed, rootUsed, rootSize, g.Resting, egress, burst, lastInput, parked, waits, tier)
 	if held, ok := heldBytes(g); ok {
 		// The plan's disk counts this figure (DECISIONS I-585); a sample
 		// older than the one already recorded leaves it.
@@ -319,14 +326,18 @@ type Latest struct {
 	// WaitsFor is what the machine's memory, in a save file on a Mac,
 	// waits for: "unlock" or "login" (I-1682); "" when nothing.
 	WaitsFor string
+	// RestingTier is the tier of a resting machine's rest: "paused" or
+	// "frozen" (DECISIONS I-1818); "" when not resting or from a hostd
+	// older than it.
+	RestingTier string
 }
 
 // LatestSample reads the newest sample; ok=false when there is none.
 func LatestSample(ctx context.Context, q store.Querier, projectID uuid.UUID) (*Latest, bool, error) {
 	var l Latest
 	var agents []byte
-	err := q.QueryRow(ctx, "select ts, state, ssh_sessions, tmux_clients, agents, docker_containers, disk_used, guestd_ok, root_used, root_size, resting, mem_used, parked_waiting_since, coalesce(waits_for, ''), mem_rss from meter_samples where project_id = $1 order by ts desc limit 1", projectID).
-		Scan(&l.TS, &l.State, &l.SSHSessions, &l.TmuxClients, &agents, &l.DockerContainers, &l.DiskUsed, &l.GuestdOK, &l.RootUsed, &l.RootSize, &l.Resting, &l.MemUsed, &l.ParkedWaitingSince, &l.WaitsFor, &l.MemRss)
+	err := q.QueryRow(ctx, "select ts, state, ssh_sessions, tmux_clients, agents, docker_containers, disk_used, guestd_ok, root_used, root_size, resting, mem_used, parked_waiting_since, coalesce(waits_for, ''), mem_rss, coalesce(resting_tier, '') from meter_samples where project_id = $1 order by ts desc limit 1", projectID).
+		Scan(&l.TS, &l.State, &l.SSHSessions, &l.TmuxClients, &agents, &l.DockerContainers, &l.DiskUsed, &l.GuestdOK, &l.RootUsed, &l.RootSize, &l.Resting, &l.MemUsed, &l.ParkedWaitingSince, &l.WaitsFor, &l.MemRss, &l.RestingTier)
 	if err != nil {
 		if db.IsNoRows(err) {
 			return nil, false, nil
