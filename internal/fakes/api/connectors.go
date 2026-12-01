@@ -350,7 +350,7 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 		return invalid("Repose cannot connect %s yet.", body.Kind)
 	}
 	if d.SetupOnly {
-		return invalid("Connect %s from its page under Settings, Connectors.", d.Title)
+		return invalid("Connect %s from its page under Connectors.", d.Title)
 	}
 	if body.Name == "" {
 		body.Name = body.Kind

@@ -263,7 +263,7 @@ const (
 )
 
 // SettingsURL is where the owner fixes a connector.
-const SettingsURL = "https://repose.run/settings/connectors"
+const SettingsURL = "https://repose.run/connectors"
 
 // HTTPStatus is the HTTP status an agent-facing code answers with on the
 // guest's HTTP path: 403 for a grant problem, 502 for a path problem.

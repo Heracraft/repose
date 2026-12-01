@@ -110,7 +110,7 @@ Choose c, a or n, or Enter to copy it now and be asked again:
 
 The answer is saved on your laptop, in the same list `repose secrets choose` writes, so it is asked once; `repose secrets choose --reset` has it asked again. `a` also opens the dashboard's page that connects the app; connecting it sets `app` mode. Off a terminal nothing is asked and the login is copied.
 
-**Settings** → **General** on the dashboard picks the mode for the account: **Your gh login**, **Repose GitHub app** or **Neither**. Each laptop follows within an hour. Picking the app before GitHub is connected opens the page that connects it. `repose secrets choose --off gh` keeps the login on one laptop only.
+**GitHub access**, on the dashboard's **Connectors** page, picks the mode for the account: **Your gh login**, **Repose GitHub app** or **Neither**. Each laptop follows within an hour. Picking the app before GitHub is connected opens the page that connects it. `repose secrets choose --off gh` keeps the login on one laptop only.
 
 `repose github status` names the mode and what the machines reach GitHub with:
 

@@ -11,7 +11,7 @@ You give repose one Cloudflare token that may create tokens. Such a token can ma
 ## Connect
 
 1. In the Cloudflare dashboard, under **Manage Account**, **Account API Tokens**, create a token with the **Account API Tokens Edit** permission. Don't add a client IP filter: Cloudflare's MCP server refuses filtered tokens.
-2. On the dashboard, open **Settings**, **Connectors**, **Cloudflare**, and paste your account id and that token.
+2. On the dashboard, open **Connectors**, **Cloudflare**, and paste your account id and that token.
 
 From your laptop:
 

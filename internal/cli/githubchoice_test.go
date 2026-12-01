@@ -460,7 +460,7 @@ func TestGithubChoiceAppSetsNothingOnTheAPI(t *testing.T) {
 	if !strings.Contains(out.String(), githubConnectURL) {
 		t.Errorf("a did not name the connect page: %q", out.String())
 	}
-	if !strings.HasSuffix(githubConnectURL, "/settings/connectors/connect/github") {
+	if !strings.HasSuffix(githubConnectURL, "/connectors/connect/github") {
 		t.Errorf("githubConnectURL = %q", githubConnectURL)
 	}
 	me, err := e.Client.GetMe(ctx)

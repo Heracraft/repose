@@ -8,11 +8,11 @@ order: 14.21
 
 With repose's GitHub App, your machines use GitHub as you. Commits, pull requests and comments are yours, marked with the app's badge. Nothing is copied from your laptop.
 
-Your account uses one way to reach GitHub at a time: your laptop's `gh` login, this app, or neither ([what the machines use for GitHub](/docs/secrets#what-the-machines-use-for-github)). Connecting the app switches your account to it. Pick another in **Settings** → **General**.
+Your account uses one way to reach GitHub at a time: your laptop's `gh` login, this app, or neither ([what the machines use for GitHub](/docs/secrets#what-the-machines-use-for-github)). Connecting the app switches your account to it. Pick another under **GitHub access** on **Connectors**.
 
 ## Connect
 
-1. On the dashboard, open **Settings**, **Connectors**, **GitHub**, and select **Install on GitHub**.
+1. On the dashboard, open **Connectors**, **GitHub**, and select **Install on GitHub**.
 2. On GitHub, pick the account or organisation and the repositories, and approve.
 
 GitHub sends you back to the dashboard, signed in. Your GitHub account must see the installation. For an organisation, an owner installs the app once; then every member can connect it on their own repose account. Each member's machines reach only what that member can reach.
@@ -57,4 +57,4 @@ The connector shows as broken, and machines lose GitHub, when:
 - GitHub's sign-in ends: after 6 months, or when you revoke the app in your GitHub settings. Select **Sign in to GitHub** on the connector's page.
 - You uninstall the app, or remove a permission it needs. Install it again from the connector's page.
 
-Disconnecting your last GitHub connector leaves your account on neither. Pick **Your gh login** in **Settings** → **General** to copy it again.
+Disconnecting your last GitHub connector leaves your account on neither. Pick **Your gh login** under **GitHub access** on **Connectors** to copy it again.

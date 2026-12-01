@@ -11,7 +11,7 @@ Your long-lived keys never reach the machine. A Coolify or Grafana token stays s
 
 ## Connect a provider
 
-On the dashboard, open **Settings**, **Connectors**, and pick the provider. The page lists the steps and checks the connection before it saves it. From your laptop:
+On the dashboard, open **Connectors** and pick the provider. The page lists the steps and checks the connection before it saves it. From your laptop:
 
 ```
 $ repose connectors add coolify --url https://coolify.example

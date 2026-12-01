@@ -159,7 +159,7 @@ test('settings lists machine.nix only for an account with a Nix project', async 
 	await makeProject('only-ubuntu', 'erofs');
 	await page.goto('/settings');
 	const nav = page.getByRole('navigation', { name: 'Settings' });
-	await expect(nav.getByRole('link', { name: 'Hosts' })).toBeVisible();
+	await expect(nav.getByRole('link', { name: 'Notifications' })).toBeVisible();
 	await expect(nav.getByRole('link', { name: 'machine.nix' })).toHaveCount(0);
 	await shots(page, 'settings-nav-erofs');
 

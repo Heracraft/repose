@@ -315,10 +315,6 @@ test('/settings shows a failed first load and Retry loads it', async ({ page }) 
 	}
 	const failed = page.getByRole('alert');
 	await expect(page.getByText('Loading…')).toHaveCount(0);
-	// Install does not read /v1/me, so it stays.
-	for (const heading of ['Install']) {
-		await expect(page.getByRole('heading', { level: 2, name: heading, exact: true })).toBeVisible();
-	}
 	await expect(page.getByRole('heading', { level: 2, name: 'Account', exact: true })).toHaveCount(
 		0
 	);
@@ -340,29 +336,20 @@ test('each Settings tab holds its own sections, the account first', async ({ pag
 	await expect(account.getByText('GitHub')).toBeVisible();
 	await expect(page.getByRole('heading', { level: 2, name: 'Delete account' })).toBeVisible();
 	const h2 = () => page.locator('main h2').allInnerTexts();
-	expect(await h2()).toEqual([
-		'Account',
-		'Timezone',
-		'GitHub',
-		'Install',
-		'Revoke certificates',
-		'Delete account'
-	]);
+	expect(await h2()).toEqual(['Account', 'Timezone', 'Revoke certificates', 'Delete account']);
 	const tabs = page.getByRole('navigation', { name: 'Settings' }).getByRole('link');
 	await expect(tabs).toHaveText([
 		'General',
 		'Notifications',
 		'Secrets',
 		'API tokens',
-		'Connectors',
-		'machine.nix',
-		'Hosts'
+		'machine.nix'
 	]);
 	await expect(tab(page, 'General')).toHaveAttribute('aria-current', 'page');
 
 	// Secrets' head is its count ("2 secrets") and API tokens' likewise;
-	// machine.nix has no head under its own tab (review IA). Six tabs
-	// since I-1366, which adds Hosts to I-1322's five.
+	// machine.nix has no head under its own tab (review IA). Connectors
+	// and Hosts are places of the dashboard of their own (I-1880).
 	for (const [name, url, headings] of [
 		[
 			'Notifications',
@@ -375,11 +362,7 @@ test('each Settings tab holds its own sections, the account first', async ({ pag
 		// API tokens' head is its count too ("3 tokens"), and "API tokens"
 		// while the account has none (I-1322).
 		['API tokens', '/settings/tokens', [/^(API tokens|\d+ tokens?)$/]],
-		['machine.nix', '/settings/machine-nix', []],
-		// Hosts' head is its count too ("1 host"), and "Your own
-		// hardware" while the account owns none, which is every account
-		// until one adds a machine (I-1366).
-		['Hosts', '/hosts', [/^(Your own hardware|\d+ hosts?)$/]]
+		['machine.nix', '/settings/machine-nix', []]
 	] as const) {
 		await tab(page, name).click();
 		await expect(page).toHaveURL(url);
@@ -400,7 +383,6 @@ test('the Settings tabs fit a phone and hold still between tabs', async ({ page 
 		await page.goto('/settings');
 		const nav = page.getByRole('navigation', { name: 'Settings' });
 		await expect(nav.getByRole('link', { name: 'machine.nix' })).toBeInViewport({ ratio: 1 });
-		await expect(nav.getByRole('link', { name: 'Hosts' })).toBeInViewport({ ratio: 1 });
 		expect(await nav.evaluate((n) => n.scrollWidth <= n.clientWidth)).toBe(true);
 	}
 	await page.setViewportSize({ width: 1440, height: 900 });
@@ -410,8 +392,7 @@ test('the Settings tabs fit a phone and hold still between tabs', async ({ page 
 		'/settings/notifications',
 		'/settings/secrets',
 		'/settings/tokens',
-		'/settings/machine-nix',
-		'/hosts'
+		'/settings/machine-nix'
 	]) {
 		await page.goto(url);
 		const nav = page.getByRole('navigation', { name: 'Settings' });
@@ -502,7 +483,7 @@ test('settings rows share one control column', async ({ page }) => {
 	await page.goto('/settings');
 	const facts = page.locator('#account dl');
 	await expect(facts).toBeVisible();
-	const install = page.locator('#install .set-body');
+	const install = page.locator('#revoke-certs .set-body');
 	const f = (await facts.boundingBox())!;
 	const line = (await install.boundingBox())!;
 	expect(Math.abs(line.x - f.x)).toBeLessThan(1);
@@ -589,7 +570,7 @@ const ghMode = (page: Page, mode: 'login' | 'app' | 'none') =>
 test('settings shows what the machines use for GitHub and leaves the gh login', async ({
 	page
 }) => {
-	await page.goto('/settings');
+	await page.goto('/connectors');
 	const github = ghSection(page);
 	await expect(github.getByRole('heading', { name: 'GitHub' })).toBeVisible();
 	// No token on the account: the token path is not offered (owner, 2026-12-01).
@@ -630,7 +611,7 @@ test('settings switches GitHub between the gh login, the app and neither', async
 	expect(refused.status).toBe(409);
 	expect((await refused.json()).error.code).toBe('github_not_connected');
 
-	await page.goto('/settings');
+	await page.goto('/connectors');
 	await expect(ghMode(page, 'login')).toBeChecked();
 	await expect(ghSection(page).getByTestId('gh-connectors')).toHaveCount(0);
 	await ghMode(page, 'app').click();
@@ -643,7 +624,7 @@ test('settings switches GitHub between the gh login, the app and neither', async
 		body: JSON.stringify({ installation_id: '5151', code: 'c-mode' })
 	});
 	expect(setup.ok).toBe(true);
-	await page.goto('/settings');
+	await page.goto('/connectors');
 	await expect(ghMode(page, 'app')).toBeChecked();
 	await expect(ghSection(page).getByTestId('gh-connectors').getByRole('link')).toHaveAttribute(
 		'href',
@@ -700,7 +681,7 @@ test('settings names the account GitHub token and when it expires', async ({ pag
 	});
 	expect(patch.ok).toBe(true);
 
-	await page.goto('/settings');
+	await page.goto('/connectors');
 	const github = page.locator('section#github');
 	await expect(github.getByTestId('gh-token')).toBeVisible();
 	await expect(github).toContainText(/expires/i);

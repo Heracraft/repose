@@ -1,4 +1,4 @@
-// Settings → Hosts (DECISIONS I-1366): the machines of your own that run
+// The Hosts page (DECISIONS I-1366): the machines of your own that run
 // your projects, with the same add, list and remove `repose host` has
 // (the dashboard parity rule). The join token reaches the DOM once, in
 // the dialog, and never in the list.
@@ -499,10 +499,7 @@ test('Billing says the Own hardware trial before, during and after it, and after
 		// The offer: the trial's length and a way to the Hosts tab.
 		const offer = page.getByTestId('own-trial');
 		await expect(offer).toContainText('14');
-		await expect(offer.getByRole('link', { name: 'Add a host' })).toHaveAttribute(
-			'href',
-			'/hosts'
-		);
+		await expect(offer.getByRole('link', { name: 'Add a host' })).toHaveAttribute('href', '/hosts');
 		await page.goto('/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		const dialog = page.getByTestId('host-dialog');
@@ -538,21 +535,17 @@ test('Billing says the Own hardware trial before, during and after it, and after
 	}
 });
 
-test('the Hosts tab is reachable from Settings at both widths', async ({ page }) => {
+test('Hosts is reachable from the dashboard menu at both widths', async ({ page }) => {
 	for (const width of [1440, 390]) {
 		await page.setViewportSize({ width, height: 900 });
 		await page.goto('/settings');
-		const tab = page.getByRole('navigation', { name: 'Settings' }).getByRole('link', {
+		const place = page.getByRole('navigation', { name: 'Dashboard' }).getByRole('link', {
 			name: 'Hosts'
 		});
-		await expect(tab).toBeVisible();
-		// Every tab stays on the screen: a row that scrolls sideways hides
-		// the last one, which is what I-1322 fixed for five tabs and this
-		// is the sixth.
-		const box = (await tab.boundingBox())!;
-		expect(box.x).toBeGreaterThanOrEqual(0);
-		expect(box.x + box.width).toBeLessThanOrEqual(width);
-		await tab.click();
+		// Below 1024px the places are a strip that scrolls sideways.
+		await place.scrollIntoViewIfNeeded();
+		await place.click();
+		await expect(page).toHaveURL('/hosts');
 		await expect(page.locator('#hosts')).toBeVisible();
 	}
 });
