@@ -79,6 +79,15 @@ jobs:
       - name: the docs-ahead-of-cli reader still finds a command path
         if: ${{ !cancelled() }}
         run: python3 ops/dev/docs-ahead-of-cli --selftest
+      # The erofs guest's initramfs lays out the volume and rotates the
+      # upper at a base change; a crash at any step must not cost the
+      # user's upper (DECISIONS I-1866). It runs under BusyBox sh, as in
+      # the initramfs.
+      - name: the erofs initramfs layout survives a crash at each step
+        if: ${{ !cancelled() }}
+        run: |
+          command -v busybox >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q busybox; }
+          images/guest/initramfs/layout_test.sh
       - name: cross-compile cli for darwin (arm64, amd64)
         if: ${{ !cancelled() }}
         run: |

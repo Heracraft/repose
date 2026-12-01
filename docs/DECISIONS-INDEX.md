@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1218 entries.
+1219 entries.
 
 ## Scope
 
@@ -478,7 +478,7 @@ pointer, not a summary.
 - **I-422** The laptop chooses which logins `run` copies: `repose secrets choose` and `[logins] skip` in config.toml — 2026-10-03; amended by I-1340; L10663
 - **I-416** Work happens in worktrees and reaches main through a release queue — 2026-10-03; amended by I-651; partly amended by I-758; partly amended by I-759; amended by I-760; amended by I-1352; L10728
 - **I-415** The feedback board is Fider's hosted `repose.fider.io`, and you sign in there with your repose account through Logto — 2026-10-01; L10762
-- **I-417** A boot sets the old /tmp aside in one rename and deletes it after the boot — 2026-10-02; L10791
+- **I-417** A boot sets the old /tmp aside in one rename and deletes it after the boot — 2026-10-02; amended by I-1866; L10791
 - **I-410** The command-not-found hint survives a command only one package has — 2026-10-03; L10835
 - **I-411** `repose exec` takes the command with or without `--` — 2026-10-03; partly amended by I-745; amended by I-1352; L10847
 - **I-412** The docs as markdown at /llms.txt, and the laptop's CLI version on the machine — 2026-10-03; L10864
@@ -1250,3 +1250,4 @@ pointer, not a summary.
 - **I-1830** The owner keeps the agent relay's three recommended defaults: decision 1 covers other agents' messages, a trigger run's agent does not send in v1, and the loop budget is a chain of 6 with 30 a pair an hour and 30 a minute per sender (lb-fixes, launch batch, 2026-11-30) — L40282
 - **I-1822** A Linux x86 box comes first and a Mac mini second wherever repose names the hardware a user may bring: `repose host` help, the dashboard's Add a host and plan card, and the public docs (owner, 2026-11-28; lb-linux, ENG-208, 2026-11-30) — L40288
 - **I-1824** The sign-in page at accounts.herakraft.co follows the visitor's dark mode and carries repose's colours and mark, set in each repose application's own sign-in experience; only what Logto offers at tenant level alone is set on the tenant, and Job Alerts, which shares it, changes with it (owner, 2026-11-30; lb-linux, ENG-53) — L40294
+- **I-1866** On the erofs guest the initramfs sets the last boot's /tmp aside, one rename on the volume before the overlay is mounted; the in-root rotate unit is gone (lb-tmp, ENG-329, 2026-11-30) — L40304

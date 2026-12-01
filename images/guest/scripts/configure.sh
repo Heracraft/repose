@@ -126,8 +126,8 @@ systemctl enable \
   repose-claude-auth.service \
   repose-zram-swap.service \
   repose-trim-on-stop.service \
-  repose-tmp-rotate.service \
   repose-tmp-purge.timer \
+  repose-tmp-purge.path \
   repose-tmux-save.timer \
   repose-browser.socket \
   repose-novnc.socket \
