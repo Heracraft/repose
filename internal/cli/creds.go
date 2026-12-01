@@ -76,7 +76,7 @@ type credSyncOptions struct {
 func skippedCredNotice(label string) string {
 	n := "Removed the " + label + " login an earlier repose run copied to the machine: repose secrets choose has it off."
 	if label == "gh" {
-		n += " Git on the machine needs a GH_TOKEN secret, or a gh auth login made there."
+		n += " Git on the machine needs the GitHub app connected on the dashboard, or a gh auth login made there."
 	}
 	return n
 }
@@ -235,11 +235,11 @@ func buildCredentialsAndCarry(homeDir, repoDir string, opts credSyncOptions, co 
 		// rewrite is set by value, so a second run, or another insteadOf
 		// the user added under the same key, is left as it is.
 		//
-		// They go when the login is left at home too (I-1064): the
-		// machine then pushes with the GH_TOKEN secret `repose github
-		// setup` stored, which gh answers with through this same helper
-		// even with no login of its own, and an SSH remote has to be
-		// rewritten to reach it. With neither a login nor a token, git
+		// They go when the login is left at home too (I-1064, I-1872):
+		// the machine then pushes with the GitHub App's token, which
+		// guestd links in as gh's hosts.yml, or a GH_TOKEN secret stored
+		// earlier, and gh answers with either through this same helper;
+		// an SSH remote has to be rewritten to reach them. With neither a login nor a token, git
 		// asks for a username and fails saying so, where before it
 		// failed on a key it never had.
 		lines = append(lines,

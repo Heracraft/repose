@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,8 +16,9 @@ import (
 	fakeapi "github.com/heracraft/repose/internal/fakes/api"
 )
 
-// The first-run question (DECISIONS I-1338): one key, three answers, and
-// each answer writes the record that stops it being asked again.
+// The first-run question (DECISIONS I-1338, I-1872): one key, three
+// answers, and each answer writes the record that stops it being asked
+// again.
 func TestGithubChoiceMenuKeys(t *testing.T) {
 	for _, c := range []struct {
 		in   string
@@ -24,7 +26,9 @@ func TestGithubChoiceMenuKeys(t *testing.T) {
 	}{
 		{"c", githubChoiceCopy},
 		{"C", githubChoiceCopy},
-		{"t", githubChoiceToken},
+		{"a", githubChoiceApp},
+		{"A", githubChoiceApp},
+		{"t", githubChoiceNone}, // the token's key before I-1872 is no answer
 		{"n", githubChoiceNo},
 		{"\r", githubChoiceNone},
 		{"q", githubChoiceNone},
@@ -33,10 +37,10 @@ func TestGithubChoiceMenuKeys(t *testing.T) {
 		{"zx c", githubChoiceCopy}, // anything else is ignored
 		// A key that sends an escape sequence is ignored whole, never read
 		// as Esc (ENG-192): up arrow, Insert, F5, an SS3 arrow.
-		{"\x1b[At", githubChoiceToken},
+		{"\x1b[Aa", githubChoiceApp},
 		{"\x1b[2~n", githubChoiceNo},
 		{"\x1b[15~c", githubChoiceCopy},
-		{"\x1bOBt", githubChoiceToken},
+		{"\x1bOBa", githubChoiceApp},
 	} {
 		var out bytes.Buffer
 		got, err := githubChoiceMenu(strings.NewReader(c.in), &out)
@@ -111,7 +115,9 @@ func TestGithubChoiceAnswersAreRecorded(t *testing.T) {
 	}{
 		{githubChoiceCopy, "[]"},
 		{githubChoiceNo, `["gh"]`},
+		{githubChoiceApp, `["gh"]`},
 	} {
+		t.Setenv("REPOSE_NO_BROWSER", "1")
 		e := githubChoiceEnv(t, true)
 		restore := stubGithubChoice(t, true, c.key)
 		defer restore()
@@ -414,5 +420,225 @@ func TestGithubChoiceAppliesToThisRun(t *testing.T) {
 	}
 	if skip, chosen := e.loginSkip(""); !skip["gh"] || !chosen {
 		t.Fatalf("after answering no, this run still copies the login: skip=%v chosen=%v", skip, chosen)
+	}
+}
+
+// The menu is what the public docs show, so every line fits their code
+// block's 62 columns, and each key it offers is one the menu reads.
+func TestGithubChoiceMenuFitsTheDocs(t *testing.T) {
+	for _, l := range strings.Split(githubChoiceLines, "\n") {
+		if n := len([]rune(strings.TrimRight(l, " "))); n > 62 {
+			t.Errorf("%d columns: %q", n, l)
+		}
+	}
+	for _, key := range []string{"c", "a", "n"} {
+		if got, _ := githubChoiceMenu(strings.NewReader(key), io.Discard); string(rune(got)) != key {
+			t.Errorf("key %q = %q", key, got)
+		}
+	}
+}
+
+// `a` leaves the gh login at home, sets nothing on the api, and names
+// the dashboard's connect page, which is where the mode becomes `app`
+// (I-1872).
+func TestGithubChoiceAppSetsNothingOnTheAPI(t *testing.T) {
+	t.Setenv("REPOSE_NO_BROWSER", "1")
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	e := newLifecycleEnv(t, fake)
+	ghHome(t, e)
+	var out bytes.Buffer
+	e.Out = &out
+	defer stubGithubChoice(t, true, githubChoiceApp)()
+	ctx := context.Background()
+	if err := e.askGithubChoice(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if skip, chosen := e.loginSkip(""); !skip["gh"] || !chosen {
+		t.Errorf("after a, the gh row is not off for every project: skip=%v chosen=%v", skip, chosen)
+	}
+	if !strings.Contains(out.String(), githubConnectURL) {
+		t.Errorf("a did not name the connect page: %q", out.String())
+	}
+	if !strings.HasSuffix(githubConnectURL, "/settings/connectors/connect/github") {
+		t.Errorf("githubConnectURL = %q", githubConnectURL)
+	}
+	me, err := e.Client.GetMe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if me.GitHub == nil || !me.GitHub.LoginCopy {
+		t.Errorf("a changed the account: %+v", me.GitHub)
+	}
+}
+
+// writeAccountCache writes account.json as a read of GET /me would.
+func writeAccountCache(t *testing.T, e *Env, a accountCache) {
+	t.Helper()
+	a.API, a.ReadAt = e.Cfg.APIURL, time.Now()
+	b, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(accountCachePath(e.Dir), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An account in `app` or `none` mode has answered for every laptop, so
+// the question is not asked (I-1872); in `login` mode it is. A cache
+// from before I-1872, with only gh_login_copy, still counts.
+func TestGithubChoiceAskedOnlyInLoginMode(t *testing.T) {
+	no, yes := false, true
+	for _, c := range []struct {
+		name  string
+		cache accountCache
+		ask   bool
+	}{
+		{"login", accountCache{GhMode: githubModeLogin, GhLoginCopy: &yes}, true},
+		{"app", accountCache{GhMode: githubModeApp, GhLoginCopy: &no}, false},
+		{"none", accountCache{GhMode: githubModeNone, GhLoginCopy: &no}, false},
+		{"older cache, copy off", accountCache{GhLoginCopy: &no}, false},
+		{"older cache, copy on", accountCache{GhLoginCopy: &yes}, true},
+	} {
+		e := githubChoiceEnv(t, true)
+		writeAccountCache(t, e, c.cache)
+		asked := false
+		oldCan, oldAsk := canAskGithubChoice, askGithubChoiceTTY
+		canAskGithubChoice = func() bool { return true }
+		askGithubChoiceTTY = func(io.Writer) (githubChoice, error) { asked = true; return githubChoiceNone, nil }
+		err := e.askGithubChoice(context.Background())
+		canAskGithubChoice, askGithubChoiceTTY = oldCan, oldAsk
+		if err != nil || asked != c.ask {
+			t.Errorf("%s: asked = %v, err = %v; want asked = %v", c.name, asked, err, c.ask)
+		}
+	}
+}
+
+// The mode an api answers is cached in account.json beside gh_login_copy
+// and read back without another call.
+func TestAccountCacheKeepsTheMode(t *testing.T) {
+	e := githubChoiceEnv(t, true)
+	e.rememberAccount(&Me{ID: "usr_1", GitHub: &GitHubState{Mode: githubModeApp}})
+	b, err := os.ReadFile(accountCachePath(e.Dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["gh_mode"] != githubModeApp || raw["gh_login_copy"] != false {
+		t.Errorf("account.json = %s", b)
+	}
+	// No Client: an answer that needed the api would be `login`.
+	if got := e.accountGithubMode(context.Background()); got != githubModeApp {
+		t.Errorf("accountGithubMode = %q, want app", got)
+	}
+	if e.accountGhLoginCopy(context.Background()) {
+		t.Error("app mode must not copy the gh login")
+	}
+}
+
+// An api from before I-1872 sends no mode: login_copy then stands for
+// `login` or `none`, and no github at all is `login`.
+func TestGithubModeFromAnOlderAPI(t *testing.T) {
+	for _, c := range []struct {
+		me   *Me
+		want string
+	}{
+		{nil, githubModeLogin},
+		{&Me{}, githubModeLogin},
+		{&Me{GitHub: &GitHubState{LoginCopy: true}}, githubModeLogin},
+		{&Me{GitHub: &GitHubState{LoginCopy: false}}, githubModeNone},
+		{&Me{GitHub: &GitHubState{Mode: "app"}}, githubModeApp},
+		{&Me{GitHub: &GitHubState{Mode: "none", LoginCopy: false}}, githubModeNone},
+		{&Me{GitHub: &GitHubState{Mode: "login", LoginCopy: true}}, githubModeLogin},
+		// A mode this CLI does not know falls back to login_copy.
+		{&Me{GitHub: &GitHubState{Mode: "later", LoginCopy: false}}, githubModeNone},
+	} {
+		if got := c.me.githubMode(); got != c.want {
+			t.Errorf("githubMode(%+v) = %q, want %q", c.me, got, c.want)
+		}
+		if c.me.ghLoginCopy() != (c.want == githubModeLogin) {
+			t.Errorf("ghLoginCopy(%+v) disagrees with the mode %q", c.me, c.want)
+		}
+	}
+}
+
+// withGithubMode serves the fake api with GET /me's github.mode set, as an
+// api from I-1872 answers; every other call is the fake's own.
+func withGithubMode(t *testing.T, fake *fakeapi.Fake, mode string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/me") {
+			fake.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		fake.ServeHTTP(rec, r)
+		var m map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		gh, _ := m["github"].(map[string]any)
+		if gh == nil {
+			gh = map[string]any{}
+		}
+		gh["mode"], gh["login_copy"] = mode, mode == githubModeLogin
+		m["github"] = gh
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(m)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// `repose github status` names the account's mode (I-1872). In `app`
+// mode the account's row is the App and the laptop's gh login is not
+// copied whatever this laptop's list says; in `none` mode nothing is.
+// EXPIRES is a column only while a row has a token.
+func TestGithubStatusNamesTheMode(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		mode string
+		want githubReach
+	}{
+		{githubModeApp, githubApp},
+		{githubModeNone, githubNothing},
+		{githubModeLogin, githubLogin},
+	} {
+		fake := fakeapi.New(fakeapi.Options{})
+		e, _ := newRoundtripEnv(t, fake)
+		e.Client = newClient(withGithubMode(t, fake, c.mode)+"/v1", staticToken("tok"))
+		ghHome(t, e)
+		rows, err := e.githubRows(ctx)
+		if err != nil {
+			fake.Close()
+			t.Fatal(err)
+		}
+		if len(rows) != 1 || rows[0].Mode != c.mode || rows[0].Reach != c.want {
+			t.Errorf("%s: rows = %+v", c.mode, rows)
+		}
+		var out bytes.Buffer
+		e.Out = &out
+		if err := GithubStatusCmd(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		if len(lines) != 3 || !strings.HasSuffix(lines[0], " "+c.mode) || strings.Contains(lines[1], "EXPIRES") {
+			t.Errorf("%s: printed\n%s", c.mode, out.String())
+		}
+		e.JSON = true
+		out.Reset()
+		if err := GithubStatusCmd(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+		var js []map[string]any
+		if err := json.Unmarshal(out.Bytes(), &js); err != nil || len(js) != 1 || js[0]["mode"] != c.mode {
+			t.Errorf("%s: --json = %s (%v)", c.mode, out.String(), err)
+		}
+		fake.Close()
 	}
 }
