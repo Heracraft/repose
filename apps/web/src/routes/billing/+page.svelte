@@ -95,6 +95,9 @@
 	);
 	let ownApi = $derived<Plan | undefined>(billing?.plans.find(isOwnHardware));
 	let own = $derived<PlanFigures | undefined>(ownApi ? fromApi(ownApi) : undefined);
+	/** The trial's last day as every client names it: "14 December", UTC. */
+	const trialDay = (iso: string) =>
+		new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', timeZone: 'UTC' });
 	/** The account is on the Own hardware plan: a product question, which
 	 *  decides whether a plan change is offered at all (the api refuses
 	 *  one across the kinds). */
@@ -556,6 +559,37 @@
 	</div>
 {/snippet}
 
+<!-- The Own hardware trial (I-1814): 14 days with no card, kept in repose,
+     started when the account's first host joins. Not a card: it has no
+     checkout. The day is the UTC date, as the api, the email and the CLI
+     name it (cr-free P3-3). -->
+{#snippet ownTrial()}
+	{@const t = billing?.own_trial}
+	{#if t && own}
+		{#if !t.ends_at}
+			<div class="hk-banner hk-banner--info trial" role="status" data-testid="own-trial">
+				<p>
+					Own hardware is {t.days} days free, with no card, from when your first host joins.
+				</p>
+				<a href={resolve('/settings/hosts')} class="hk-banner-action">Add a host</a>
+			</div>
+		{:else if new Date(t.ends_at).getTime() > Date.now()}
+			<div class="hk-banner hk-banner--ok trial" role="status" data-testid="own-trial">
+				<p>
+					Own hardware trial until {trialDay(t.ends_at)}, then {price(own.priceCents)} a month.
+				</p>
+			</div>
+		{:else}
+			<div class="hk-banner trial" role="status" data-testid="own-trial">
+				<p>
+					Your Own hardware trial ended on {trialDay(t.ends_at)}. Choose Own hardware to run machines on
+					your hosts again.
+				</p>
+			</div>
+		{/if}
+	{/if}
+{/snippet}
+
 {#snippet pricesNote()}
 	<p class="terms">
 		Prices in USD, before tax. <a href={resolve('/refunds')} class="hk-link">Refunds</a>
@@ -700,6 +734,7 @@
 			</div>
 			{@render thisMonth()}
 		{:else if holdActive || anyAvailable}
+			{@render ownTrial()}
 			{#if holdActive && billing.waitlist?.hold_until}
 				<div class="hk-banner hk-banner--ok" role="status" data-testid="seat-held">
 					<p>
@@ -713,6 +748,7 @@
 			{#if own}<OwnHardwarePlan plan={own} action={chooseAction} />{/if}
 			{@render pricesNote()}
 		{:else}
+			{@render ownTrial()}
 			{#if billing.waitlist}
 				<div class="place" data-testid="waitlist-place">
 					<div class="hk-banner hk-banner--info" role="status">
@@ -1139,6 +1175,9 @@
 	}
 	.plan-name {
 		margin: 0.25rem 0 0;
+	}
+	.trial {
+		margin-bottom: 1.5rem;
 	}
 	.facts {
 		margin-top: 1.25rem;

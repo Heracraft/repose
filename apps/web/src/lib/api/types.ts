@@ -87,6 +87,8 @@ export interface Me {
 		has_card: boolean;
 		/** Always 0 since I-289; kept one release. */
 		trial_credit_cents: number;
+		/** The Own hardware trial (I-1814); absent from an older api. */
+		own_trial?: OwnTrial;
 	};
 	limits: {
 		projects: number;
@@ -222,6 +224,15 @@ export interface Billing {
 	intro_eligible?: boolean;
 	seats: Seats;
 	waitlist: WaitlistPlace | null;
+	/** The Own hardware trial (I-1814); absent from an older api. */
+	own_trial?: OwnTrial;
+}
+
+/** The Own hardware trial (I-1814): 14 days with no card, once per
+ *  account; ends_at is null until the account's first host starts it. */
+export interface OwnTrial {
+	days: number;
+	ends_at: string | null;
 }
 
 /** POST /billing/checkout's answer: Polar's hosted checkout, where the browser goes (I-604). */

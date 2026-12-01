@@ -133,7 +133,13 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 
 **`Repose has no room for another host right now.`**, then `Try again later.` Repose has given out every address it has for hosts, across all accounts, and nothing was added. Your other hosts and machines are not affected. `repose host add` exits 8.
 
-**`A host of your own needs a plan`**. Your account has no plan. Every plan includes hosts of your own: [Own hardware](/docs/billing#own-hardware) is $10 a month for any number of them, and Solo, Plus and Pro include them at no extra price.
+**`A host of your own needs a plan`**. Your account has no plan and its [14 days free](/docs/billing#the-14-days-free) are over. Every plan includes hosts of your own: [Own hardware](/docs/billing#own-hardware) is $10 a month for any number of them, and Solo, Plus and Pro include them at no extra price.
+
+**`Your Own hardware trial ended on 14 December.`** Your machines were stopped with a snapshot and nothing was deleted. Choose Own hardware at https://repose.run/billing, then `repose start` them.
+
+**`Your trial includes 3 hosts of your own`**. The 14 days free take up to three hosts. Remove one with `repose host rm`, or choose Own hardware for any number. `repose host add` exits 7.
+
+**`Your own hosts need a plan.`** Your plan ended and your 14 days free were used. Choose a plan, then `repose start` your machines.
 
 ## Sync
 

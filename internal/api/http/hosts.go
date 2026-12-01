@@ -304,6 +304,23 @@ func (s *Server) createHost(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		if have >= allowed {
+			// The trial's three hosts: a plan is the way past them, so
+			// it is payment_required and names the hosts and the price
+			// (I-1814). A plan's own finite figure keeps 409.
+			if trial, err := s.inOwnTrial(r, tx, u); err != nil {
+				return err
+			} else if trial {
+				hosts, err := billing.LiveOwnHosts(r.Context(), tx, u.ID)
+				if err != nil {
+					return err
+				}
+				names := make([]string, 0, len(hosts))
+				for _, h := range hosts {
+					names = append(names, h.Name)
+				}
+				return withDetail(errf("payment_required", "%s", billing.TrialHostLimitMessage(names, s.billingURL())),
+					map[string]any{"reason": billing.ReasonHostLimit, "limit": allowed, "hosts": names})
+			}
 			return withDetail(errf("conflict", "your plan includes %s; remove one before you add another", plural(allowed, "host")),
 				map[string]any{"reason": "host_limit", "limit": allowed})
 		}
@@ -501,6 +518,23 @@ func (s *Server) hostsAllowed(r *http.Request, u *store.User) (int, error) {
 		return 1, nil
 	}
 	return s.d.Gate.HostsAllowed(r.Context(), s.d.Pool, u)
+}
+
+// inOwnTrial is whether u has no live plan and its Own hardware trial is
+// to come or running, which is what caps its hosts at
+// billing.OwnTrialHosts (I-1814).
+func (s *Server) inOwnTrial(r *http.Request, q store.Querier, u *store.User) (bool, error) {
+	if s.d.Gate == nil {
+		return false, nil
+	}
+	if u.BillingStatus == "exempt" || !s.d.Gate.Enforce {
+		return false, nil
+	}
+	sub, err := billing.LiveSubscription(r.Context(), q, u.ID)
+	if err != nil || (sub != nil && s.d.Gate.Enabled) {
+		return false, err
+	}
+	return !billing.OwnTrialOf(u).Ended(s.d.Gate.Now()), nil
 }
 
 // waitingRefusal is the waiting_limit sentence, from the hosts waiting

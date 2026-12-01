@@ -18,7 +18,9 @@ The CLI prints the api's sentence for every `payment_required` and exits
 7 (`internal/cli/payment.go`). A new account has no plan
 (`billing.status = none`): `repose run`, `repose start`, creating,
 and restoring a project all answer `payment_required` with
-`detail.reason = subscription_required` until one is chosen.
+`detail.reason = subscription_required` until one is chosen. Since
+I-1814 the exception is a machine on a host the account owns during its
+Own hardware trial: 14 days, no card, started by its first host.
 
 The dashboard's billing page shows the plans the api lists, Solo at $49 (shown as
 $39 "for 12 months, then $49" to an account that never had a

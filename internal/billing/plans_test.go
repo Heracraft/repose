@@ -62,8 +62,15 @@ func TestPlansMatchPricingDoc(t *testing.T) {
 	if own.MemoryGB != 0 || own.DiskGB != 0 || own.EgressGB != 0 || own.Seats != 0 || own.BurstCoreHours != 0 || own.HasIntro() {
 		t.Errorf("the own-hardware plan sells none of repose's compute and has no founding price: %+v", own)
 	}
-	if own.TrialDays != billing.Solo.TrialDays {
-		t.Errorf("Own hardware's trial is %d days; every plan has %d", own.TrialDays, billing.Solo.TrialDays)
+	// No Polar trial on Own hardware since I-1814: its trial is repose's,
+	// OwnTrialDays with no card, stated in PRICING.md in one sentence.
+	if own.TrialDays != 0 {
+		t.Errorf("Own hardware's Polar trial is %d days; it has none (I-1814)", own.TrialDays)
+	}
+	if m := regexp.MustCompile(`\*\*Own hardware starts with a (\d+)-day trial, with no card\.\*\*`).FindStringSubmatch(doc); m == nil {
+		t.Errorf("PRICING.md no longer states the Own hardware trial in one sentence")
+	} else if n, _ := strconv.Atoi(m[1]); n != billing.OwnTrialDays {
+		t.Errorf("PRICING.md's Own hardware trial is %s days; plans.go has %d", m[1], billing.OwnTrialDays)
 	}
 	if own.EgressMetered() || own.EgressHardStopBytes() != 0 || !own.AllowsXL() {
 		t.Errorf("the own-hardware plan meters no egress, stops at nothing and allows every class: %+v", own)

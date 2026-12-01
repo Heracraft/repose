@@ -1,5 +1,7 @@
 # Own hardware free tier and paid multi-host line: plan, failure modes, and verification
 
+**Superseded in part on 2026-11-30.** The owner withdrew the Free tier before it shipped: Own hardware is $10 a month for any number of hosts after a 14-day trial with no card, and when a trial or plan ends nothing is deleted and the machines stop (DECISIONS I-1814, I-1816). §1.2, §1.1's `FreeOwnHosts`, §2.1's Free gate and host limit, §2.2's "free tier is the trial", §2.5's free wording and §3.4's oldest-hosts rule do not apply; the gate's leak and wedge tests of §3.2 and the first-run work of §3.3 do.
+
 Ticket and engineering plan, high priority, next up (owner, 2026-11-27; expanded 2026-11-27 with pricing-line options, product invariants, stability guards, and failure-mode checks). Not built.
 
 Related documents and board items:

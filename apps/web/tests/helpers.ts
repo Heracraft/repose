@@ -161,6 +161,8 @@ export interface BillingState {
 	 *  POLAR_PRODUCT_OWN being set (I-1364). Off by default, as production
 	 *  is, so the plan is listed and offered only where a test turns it on. */
 	own_for_sale?: boolean;
+	/** The Own hardware trial's end (I-1814), RFC 3339; '' for none started. */
+	own_trial_ends_at?: string;
 }
 
 function adminURL(): string {

@@ -149,6 +149,30 @@ with 300 GB of egress pays $49 plus $2.50. Two `large` machines at once need Plu
 
 ## Own hardware
 
+**Own hardware starts with a 14-day trial, with no card.** (owner,
+2026-11-30; DECISIONS I-1814.) The trial is kept in repose, not Polar:
+it starts when a host of an account with no plan has joined, once, and
+for 14 days the account is on Own hardware in all but the charge, with up
+to three hosts (`OwnTrialHosts`: the deployment's 1,000 host addresses
+are shared, and the trial needs no card), every machine on them, and
+nothing on repose's servers. Polar's card-less trial exists only from its
+API version 2027-01, and repose pins 2026-10. Two emails warn of the end,
+three days and one day before. Choosing Own hardware during the trial
+keeps the days left: its checkout carries them as a trial, so the card
+is taken then and the first charge falls on the trial's end. After the
+trial the checkout charges at once (`allow_trial: false`).
+
+When the trial ends with no plan, or a plan ends (owner, 2026-11-30;
+I-1816): nothing is deleted. Running machines are snapshotted and
+stopped, as on day 3 of a failed payment, with one email, and a create
+or a start is refused with `subscription_required`, in words that name
+Own hardware's $10 a month. Choosing a plan lifts it, and every host,
+project and snapshot is where it was. A plan that ends during a running
+trial stops only the machines on repose's servers. A host of an account
+with no plan and no trial left that has not answered for 30 days and
+holds no machine is marked removed, which frees its address; its name
+takes it back.
+
 **Own hardware is $10 a month for any number of hosts.** A host is the user's own
 machine: a Mac mini running the repose appliance, or an x86 box running
 the host system (`workstreams/19-mac-mini.md`, DECISIONS I-1364, which
@@ -180,8 +204,7 @@ The plan sells none of repose's compute, so it caps none of it:
   selling a plan to themselves.
 - **Projects.** The same 100 abuse bound as every account.
 
-What does not change: the week free is the same seven days; the
-founding price is Solo's alone; prices are in USD and exclude tax, which
+What does not change: the founding price is Solo's alone; prices are in USD and exclude tax, which
 Polar adds as merchant of record; a failed payment runs the same course,
 and on day 3 the machines on the user's own host are snapshotted and
 stopped like any others.
@@ -211,8 +234,9 @@ decides whether $10 holds.
 
 ## The trial
 
-Seven days free on any plan, card at checkout, first charge on day eight
-unless cancelled. The seven-day trial on each plan's Polar product does
+Seven days free on Solo, Plus and Pro, card at checkout, first charge on
+day eight unless cancelled. Own hardware's trial is the 14 days above,
+with no card. The seven-day trial on each plan's Polar product does
 this, and Polar's trial abuse prevention gives an email or card one trial
 only; the
 account is `trial` until the first payment and `active` after. Nothing
@@ -221,7 +245,8 @@ credit balance and no per-hour arithmetic any more; the trial is the same
 plan, with the first charge a week out. Cancelling during the trial ends
 the plan at the trial's end: machines stop then, snapshots stay 30 days.
 
-The trial is the only free thing. No launch account gets a free plan
+The trials are the only free things on repose.run, and running the
+whole stack yourself, which is free and experimental. No launch account gets a free plan
 (owner, 2026-09-27: "I actually don't have enough money"); a discount code
 made in Polar's dashboard is how a promotion works, and none is required
 by the code. The checkout turns codes off today (I-604), so a promotion

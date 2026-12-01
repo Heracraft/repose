@@ -643,7 +643,8 @@ test('past due and suspended each put one banner over the list', async ({ page }
 // An account with no project yet: the plan to choose first, then one line
 // and the three commands that make a project, each with its own Copy.
 test('the empty list offers a plan, then the install, login and run commands', async ({ page }) => {
-	await setBilling({ mode: 'none' });
+	// An account whose Own hardware trial ended (I-1814): a plan is the way in.
+	await setBilling({ mode: 'none', own_trial_ends_at: '2026-01-02T09:00:00Z' });
 	await page.route(/\/v1\/projects$/, (route) =>
 		route.request().method() === 'GET' ? route.fulfill({ json: [] }) : route.fallback()
 	);
@@ -672,7 +673,7 @@ test('the empty list offers a plan, then the install, login and run commands', a
 // I-1750 (ENG-289): where the deployment sells Own hardware, the empty
 // list names both ways in, cloud first, with the price the api lists.
 test('the empty list names the cloud trial and Own hardware', async ({ page }) => {
-	await setBilling({ mode: 'none', own_for_sale: true });
+	await setBilling({ mode: 'none', own_for_sale: true, own_trial_ends_at: '2026-01-02T09:00:00Z' });
 	await page.route(/\/v1\/projects$/, (route) =>
 		route.request().method() === 'GET' ? route.fulfill({ json: [] }) : route.fallback()
 	);
@@ -689,16 +690,12 @@ test('the empty list names the cloud trial and Own hardware', async ({ page }) =
 	);
 });
 
-// Once /me allows a host with no plan (the Free plan, ENG-283), the same
-// row offers the host for free beside the cloud trial.
-test('the empty list offers a free host when the account may add one', async ({ page }) => {
-	await setBilling({ mode: 'none', own_for_sale: true });
-	await page.route(/\/v1\/me$/, async (route) => {
-		const res = await route.fetch();
-		const me = await res.json();
-		me.limits.hosts = 1;
-		await route.fulfill({ response: res, json: me });
-	});
+// With the Own hardware trial to start (I-1814), /me allows hosts with no
+// plan and the same row offers the host 14 days free beside the cloud trial.
+test('the empty list offers the Own hardware trial when the account may start it', async ({
+	page
+}) => {
+	await setBilling({ mode: 'none', own_for_sale: true, own_trial_ends_at: '' });
 	await page.route(/\/v1\/projects$/, (route) =>
 		route.request().method() === 'GET' ? route.fulfill({ json: [] }) : route.fallback()
 	);
@@ -706,7 +703,7 @@ test('the empty list offers a free host when the account may add one', async ({ 
 	await page.goto('/projects');
 	const plan = page.getByTestId('no-plan');
 	await expect(plan).toContainText(
-		'Your first machine runs on Repose cloud, 7 days free, or on a Linux box or Mac mini you leave on, free.'
+		'Your first machine runs on Repose cloud, 7 days free, or on a Linux box or Mac mini you leave on, 14 days free.'
 	);
 	await expect(plan.getByRole('link', { name: 'Start a cloud trial' })).toHaveAttribute(
 		'href',

@@ -131,10 +131,20 @@ func loginStatus(ctx context.Context, e *Env) error {
 	}
 	plan := "no plan"
 	switch {
-	case (me.Billing.Plan == nil || *me.Billing.Plan == "") && me.Billing.Status != "exempt" && me.Limits.Hosts > 0:
-		// No plan, and hosts of its own allowed: the Free plan
-		// (I-1750, ENG-283).
-		plan = freePlanLine(me.Limits.Hosts)
+	case (me.Billing.Plan == nil || *me.Billing.Plan == "") && me.Billing.Status != "exempt" &&
+		me.Billing.OwnTrial != nil && me.Billing.OwnTrial.EndsAt != nil && me.Billing.OwnTrial.EndsAt.After(time.Now()):
+		// No plan, in the Own hardware trial (I-1814): when it ends, and
+		// what the plan costs after it.
+		// The UTC day, as the api's refusal, the email and the dashboard
+		// name it (cr-free P3-3).
+		plan = "Own hardware trial until " + me.Billing.OwnTrial.EndsAt.UTC().Format("2 January")
+		if b, err := e.Client.GetBilling(ctx); err == nil {
+			for _, p := range b.Plans {
+				if p.ID == "own" && p.PriceCents > 0 {
+					plan += ", then " + dollars(p.PriceCents) + "/month"
+				}
+			}
+		}
 	case me.Billing.Plan != nil && *me.Billing.Plan != "":
 		plan = planTitle(*me.Billing.Plan) + " plan"
 		charge := ""
@@ -157,17 +167,6 @@ func loginStatus(ctx context.Context, e *Env) error {
 	}
 	_, _ = fmt.Fprintf(e.Out, "%s (%s) on %s, %s\n", me.Handle, me.Email, hostOf(e.Cfg.APIURL), plan)
 	return nil
-}
-
-// freePlanLine is the Free plan as `login --status` names it.
-func freePlanLine(hosts int) string {
-	switch {
-	case hosts == 1:
-		return "Free (1 host of your own)"
-	case hosts >= unlimitedHosts:
-		return "Free (any number of hosts of your own)"
-	}
-	return fmt.Sprintf("Free (%d hosts of your own)", hosts)
 }
 
 // chargeClause is what the subscription costs next and when, from GET

@@ -159,10 +159,37 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 		return nil, err
 	}
 	if sub == nil || !g.Enabled {
-		r := &Refusal{Reason: ReasonSubscriptionRequired, Message: fmt.Sprintf("Choose a plan at %s first.", url), Detail: map[string]any{"reason": ReasonSubscriptionRequired, "waitlist": nil}}
+		// The Own hardware trial (DECISIONS I-1814): while it runs, a
+		// machine on a host the account owns runs, as on Own hardware; once
+		// it has ended, or a plan has, such a machine needs a plan, in
+		// words that name Own hardware's price. A machine on repose's
+		// servers needs a plan either way.
+		own := req.OwnHost
+		if !own {
+			if own, err = OnOwnHost(ctx, q, req.Project); err != nil {
+				return nil, err
+			}
+		}
+		trial := OwnTrialOf(u)
+		if own && !trial.Ended(g.Now()) {
+			// Before the trial starts (a host still installing, or an
+			// account that had hosts before the trial existed, cr-free
+			// P2-1) and while it runs. A joined host starts it here.
+			if _, err := g.StartOwnTrialIfDue(ctx, q, u); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+		msg := fmt.Sprintf("Choose a plan at %s first.", url)
+		if own {
+			msg = OwnNeedsPlanMessage(trial, g.Now(), url)
+		}
+		r := &Refusal{Reason: ReasonSubscriptionRequired, Message: msg, Detail: map[string]any{"reason": ReasonSubscriptionRequired, "waitlist": nil}}
 		if place, err := WaitlistPlace(ctx, q, u.ID); err != nil {
 			return nil, err
-		} else if place != nil && place.Position > 0 {
+		} else if place != nil && place.Position > 0 && !own {
+			// The waitlist is for repose's servers; Own hardware holds no
+			// seat, so its sentence stays its own.
 			r.Detail["waitlist"] = map[string]any{"position": place.Position, "joined_at": place.JoinedAt}
 			email := ""
 			if u.Email != nil {
@@ -315,14 +342,19 @@ type Limits struct {
 	EgressGB int
 	// Hosts is how many hosts of their own the account may register: the
 	// plan's (DECISIONS I-1364), any number on every plan since I-1704,
-	// and 0 without a plan. POST /hosts refuses past it (item 19a).
+	// and without a plan any number while the Own hardware trial may
+	// start or runs, else 0 (I-1814). POST /hosts refuses past it (item
+	// 19a).
 	Hosts int
 	Plan  *Plan
 }
 
 // LimitsFor computes a user's limits from their live subscription, with
 // the egress allowance of the current period (DECISIONS I-497).
-func LimitsFor(u *store.User, sub *Sub) Limits {
+func LimitsFor(u *store.User, sub *Sub) Limits { return LimitsAt(u, sub, time.Now()) }
+
+// LimitsAt is LimitsFor at now, the gate's clock (cr-free P3-7).
+func LimitsAt(u *store.User, sub *Sub, now time.Time) Limits {
 	if sub != nil && sub.Live() {
 		p := sub.PlanFor(sub.Period(time.Now()).Start)
 		xl := 0
@@ -333,7 +365,7 @@ func LimitsFor(u *store.User, sub *Sub) Limits {
 		// what "no limit from the plan" looks like here: the client reads
 		// 0 as "the plan does not cap this" and prints no figure against
 		// it (internal/cli's planLine), and hosts is the one limit it has.
-		return Limits{Projects: AccountProjectCap(u.ProjectLimit), XL: xl, MemoryGB: p.MemoryGB, DiskGB: p.DiskGB, EgressGB: p.EgressGB, Hosts: planHosts(u, sub), Plan: &p}
+		return Limits{Projects: AccountProjectCap(u.ProjectLimit), XL: xl, MemoryGB: p.MemoryGB, DiskGB: p.DiskGB, EgressGB: p.EgressGB, Hosts: planHosts(u, sub, now), Plan: &p}
 	}
 	l := Limits{Projects: AccountProjectCap(u.ProjectLimit), XL: u.XLLimit, MemoryGB: Solo.MemoryGB, DiskGB: Solo.DiskGB, EgressGB: Solo.EgressGB}
 	if u.BillingStatus == "exempt" {
@@ -344,7 +376,7 @@ func LimitsFor(u *store.User, sub *Sub) Limits {
 			l.XL = 1
 		}
 	}
-	l.Hosts = planHosts(u, sub)
+	l.Hosts = planHosts(u, sub, now)
 	return l
 }
 

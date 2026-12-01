@@ -5,7 +5,7 @@ section: Account
 order: 30
 ---
 
-Your plan buys memory for running machines, disk for what your projects hold, and egress for the month. The first week is free. If the machine is yours, [Own hardware](#own-hardware) is $10 a month instead. Every plan lets you add [hosts of your own](#hosts-of-your-own-on-a-hosted-plan).
+Your plan buys memory for running machines, disk for what your projects hold, and egress for the month. The first week is free. If the machine is yours, [Own hardware](#own-hardware) is $10 a month instead, with 14 days free and no card. Every plan lets you add [hosts of your own](#hosts-of-your-own-on-a-hosted-plan).
 
 <!-- plans: the page draws lib/plans.ts here; this table is for /docs/billing.md -->
 
@@ -25,13 +25,23 @@ Your plan's memory is how much runs at once, around the clock: the month costs t
 
 ## Own hardware
 
-If you have machines of your own, Linux x86 boxes or Mac minis, the Own hardware plan is **$10 a month** for any number of hosts you own, with [seven days free](#the-free-week) first. Your projects run on them, and everything else is included: the dashboard, the CLI, SSH through the gateway, the browser view, triggers, notifications and snapshots.
+If you have machines of your own, Linux x86 boxes or Mac minis, the Own hardware plan is **$10 a month** for any number of hosts you own, with **14 days free and no card** first. Your projects run on them, and everything else is included: the dashboard, the CLI, SSH through the gateway, the browser view, triggers, notifications and snapshots.
 
 The plan buys none of repose's compute, disk or egress, so you can't place machines on repose's servers on it and it doesn't limit your hardware. What may run at once is whatever your machines' memory holds, a project's disk is whatever its host's disk holds, and egress isn't counted, because your machines send their traffic over your own connection. A machine on your own host counts nothing under **Running** on the Billing page or in the memory running on the plan line under `repose ls`. There is no seat to wait for: you can choose it while repose is full.
 
 The card at checkout, tax and what happens after a failed payment are the same as on any plan. Solo's founding price does not apply. Your snapshots stay on your own host's disk, and repose keeps no copy, so a dead disk loses them.
 
 You can't change between Own hardware and a hosted plan: they sell different things. Cancel the one you have, and choose the other when it ends.
+
+### The 14 days free
+
+The trial starts when your first host, added with [`repose host add`](/docs/own-hardware) or the dashboard's **Add a host** on an account with no plan, has joined and runs a machine, or within the hour after it joins. For 14 days everything works on your hosts as on the plan, with up to three hosts; a fourth exits 7 with `Your trial includes 3 hosts of your own, and you have box, mac-mini and spare.` and the plan's price. Machines on repose's servers need Solo, Plus or Pro. **Billing** and `repose login --status` say when the trial ends, as a date in UTC. Each account gets it once, including an account that had hosts before the trial existed or whose plan has ended.
+
+You get an email three days and one day before the end. Choosing Own hardware during the trial keeps the days left: the card goes in now and the first charge falls on the day the trial would have ended.
+
+When it ends without a plan, nothing is deleted: your running machines are snapshotted and stopped, and you get an email. Until you choose a plan, starting or creating a machine exits 7 with `Your Own hardware trial ended on 14 December.` and the plan's price. Choose Own hardware on **Billing**, then `repose start` each machine: your hosts, projects and snapshots are where they were.
+
+A host of an account with no plan that has not answered for 30 days and holds no machine is marked removed, which gives its network address back to repose. It leaves `repose host ls`, its snapshots stay on its disk, and running `repose host add NAME` on that box with the same name takes it back.
 
 ### Hosts of your own on a hosted plan
 
@@ -45,11 +55,11 @@ Solo, Plus and Pro include any number of hosts of your own at no extra price. Ad
 
 ## The free week
 
-Seven days free on any plan, once per email and card: if either has had a free week before, the checkout has none and charges at once. Your card goes in at checkout and is first charged on day eight, unless you cancel before then. Nothing stops on day eight. Cancelling during the week ends the plan at the week's end.
+Seven days free on Solo, Plus and Pro, once per email and card: if either has had a free week before, the checkout has none and charges at once. Your card goes in at checkout and is first charged on day eight, unless you cancel before then. Nothing stops on day eight. Cancelling during the week ends the plan at the week's end.
 
 ## Changing and cancelling
 
-Upgrading to a bigger plan takes effect at once, and Polar charges the prorated difference that day. It needs the extra [seats](/docs/limits#when-repose-is-full) free and never goes on the waitlist: without them it's refused with `no seat is free for the upgrade right now; try again later`, and you keep the plan you have. Downgrading takes effect at your next renewal. It's refused while your running machines or the disk your projects hold wouldn't fit the smaller plan: stop machines, or destroy projects or delete files in them, first. Cancelling ends the plan at the end of the month you have paid for: machines run until then, stop then, and their snapshots stay 30 days. You can undo a cancellation until it takes effect.
+Upgrading to a bigger plan takes effect at once, and Polar charges the prorated difference that day. It needs the extra [seats](/docs/limits#when-repose-is-full) free and never goes on the waitlist: without them it's refused with `no seat is free for the upgrade right now; try again later`, and you keep the plan you have. Downgrading takes effect at your next renewal. It's refused while your running machines or the disk your projects hold wouldn't fit the smaller plan: stop machines, or destroy projects or delete files in them, first. Cancelling ends the plan at the end of the month you have paid for: machines run until then, stop then, and their snapshots stay 30 days. You can undo a cancellation until it takes effect. On your own hosts nothing is deleted when a plan ends: their machines stop, and choosing a plan again starts them where they were.
 
 ## If a payment fails
 

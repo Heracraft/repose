@@ -57,11 +57,12 @@ func firstRunStubs(t *testing.T, answers ...string) (asked *[]string, opened *[]
 	return &a, &o
 }
 
-// The question as today's api makes it: no Free plan, so the second
-// choice says what a host of your own costs, from the api's plan table.
+// The question as an api from before I-1814 makes it: no Free plan, so
+// the second choice says what a host of your own costs, from the api's
+// plan table. The tests that use it set the fake's host limit to 0.
 const firstRunQuestionToday = "Where should todo-app run?\n" +
 	"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
-	"  2. Your own hardware: $10/month after a 7-day trial\n" +
+	"  2. Your own hardware: $10/month\n" +
 	"     on a Linux box or Mac mini you leave on\n"
 
 // The second choice's step, today.
@@ -75,6 +76,7 @@ func TestFirstRunPromptOffersCloudAndOwnHardware(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 	sellOwn(t, fake)
 	e := newLifecycleEnv(t, fake)
 	var errOut strings.Builder
@@ -84,6 +86,7 @@ func TestFirstRunPromptOffersCloudAndOwnHardware(t *testing.T) {
 	go func() {
 		time.Sleep(40 * time.Millisecond)
 		fake.SetBilling(fakeapi.BillingTrial)
+		fake.SetHostLimit(-1)
 	}()
 	p, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil)
 	if err != nil {
@@ -113,6 +116,7 @@ func TestFirstRunCloudChoiceThenOwnHardwareWaitsForTheHost(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 	sellOwn(t, fake)
 	e := newLifecycleEnv(t, fake)
 	var errOut strings.Builder
@@ -123,6 +127,7 @@ func TestFirstRunCloudChoiceThenOwnHardwareWaitsForTheHost(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		fake.SetBilling(fakeapi.BillingTrial)
 		fake.SetPlan("own")
+		fake.SetHostLimit(-1)
 		time.Sleep(60 * time.Millisecond)
 		fake.AddOwnedHost("box-1")
 	}()
@@ -164,6 +169,7 @@ func TestFirstRunOwnHardwareWaitsForTheHost(t *testing.T) {
 			fake := fakeapi.New(fakeapi.Options{})
 			defer fake.Close()
 			fake.SetBilling(fakeapi.BillingNone)
+			fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 			sellOwn(t, fake)
 			e := newLifecycleEnv(t, fake)
 			var errOut strings.Builder
@@ -177,6 +183,7 @@ func TestFirstRunOwnHardwareWaitsForTheHost(t *testing.T) {
 				time.Sleep(40 * time.Millisecond)
 				fake.SetBilling(fakeapi.BillingTrial)
 				fake.SetPlan("own")
+				fake.SetHostLimit(-1)
 				fake.AddOwnedHost("box-1")
 			}()
 			p, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil)
@@ -239,6 +246,7 @@ func TestNonTTYFirstRunWithNoPlanAndNoHostExits7Plainly(t *testing.T) {
 			fake := fakeapi.New(fakeapi.Options{})
 			defer fake.Close()
 			fake.SetBilling(fakeapi.BillingNone)
+			fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 			sellOwn(t, fake)
 			e := newLifecycleEnv(t, fake)
 			e.ErrOut = io.Discard
@@ -266,6 +274,7 @@ func TestFirstRunAsksOnlyWithNoPlanAndNoHost(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 	fake.AddOwnedHost("box-1")
 	e := newLifecycleEnv(t, fake)
 	var errOut strings.Builder
@@ -274,6 +283,7 @@ func TestFirstRunAsksOnlyWithNoPlanAndNoHost(t *testing.T) {
 	go func() {
 		time.Sleep(40 * time.Millisecond)
 		fake.SetBilling(fakeapi.BillingTrial)
+		fake.SetHostLimit(-1)
 	}()
 	if _, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil); err != nil {
 		t.Fatalf("%v (%s)", err, errOut.String())
@@ -292,30 +302,31 @@ func TestFirstRunAsksOnlyWithNoPlanAndNoHost(t *testing.T) {
 	}
 }
 
-// Once the Free plan ships (ENG-283), /me's limits.hosts is above 0 on an
-// account with no plan, and the same code offers the host for free; the
-// cloud's trial and the Own hardware price come from GET /billing, and a
-// cloud with no free seat says so.
+// With the Own hardware trial (I-1814), /me's limits.hosts is above 0 on
+// an account with no plan and billing.own_trial has its days, and the same
+// code offers the host 14 days free; the cloud's trial and the Own
+// hardware price come from GET /billing, and a cloud with no free seat
+// says so.
 func TestFirstRunWordsFollowTheApi(t *testing.T) {
-	free := firstRun{freeHosts: 1, cloudOpen: true, cloudTrialDays: 7, ownCents: 1000, ownTrialDays: 7}
-	if got, want := free.question("todo-app"), "Where should todo-app run?\n"+
+	trial := firstRun{hostsNow: unlimitedHosts, trialDays: 14, cloudOpen: true, cloudTrialDays: 7, ownCents: 1000}
+	if got, want := trial.question("todo-app"), "Where should todo-app run?\n"+
 		"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n"+
-		"  2. Your own hardware: free for 1 host\n"+
+		"  2. Your own hardware: 14 days free, then $10/month\n"+
 		"     on a Linux box or Mac mini you leave on\n"; got != want {
-		t.Errorf("free question %q, want %q", got, want)
+		t.Errorf("trial question %q, want %q", got, want)
 	}
 	var out strings.Builder
-	exitCodeFor(free.refusal("todo-app"), &out)
+	exitCodeFor(trial.refusal("todo-app"), &out)
 	if want := "Could not start todo-app: no cloud plan and no host of your own.\n" +
-		"Start a 7-day cloud trial at " + billingURL + ", or add a Linux box or Mac mini for free: repose host add\n"; out.String() != want {
-		t.Errorf("free refusal %q, want %q", out.String(), want)
+		"Cloud at " + billingURL + ", or 14 days free: repose host add\n"; out.String() != want {
+		t.Errorf("trial refusal %q, want %q", out.String(), want)
 	}
 	for _, c := range []struct {
 		f    firstRun
 		want string
 	}{
-		{firstRun{freeHosts: 2}, "free for 2 hosts"},
-		{firstRun{freeHosts: unlimitedHosts}, "free"},
+		{firstRun{hostsNow: unlimitedHosts, trialDays: 14}, "14 days free"},
+		{firstRun{hostsNow: unlimitedHosts, ownCents: 1000}, "in your free trial"},
 		{firstRun{ownCents: 1000}, "$10/month"},
 		{firstRun{ownCents: 1050, ownTrialDays: 7}, "$10.50/month after a 7-day trial"},
 	} {
@@ -328,11 +339,6 @@ func TestFirstRunWordsFollowTheApi(t *testing.T) {
 	}
 	if got := (firstRun{cloudTrialDays: 7}).cloudTerms(); got != "full now; the billing page has the waitlist" {
 		t.Errorf("no seat: %q", got)
-	}
-	for n, want := range map[int]string{1: "Free (1 host of your own)", 2: "Free (2 hosts of your own)", unlimitedHosts: "Free (any number of hosts of your own)"} {
-		if got := freePlanLine(n); got != want {
-			t.Errorf("freePlanLine(%d) %q, want %q", n, got, want)
-		}
 	}
 }
 
@@ -420,9 +426,14 @@ func TestLoginPrintsNoBillingNagOnFreeAccount(t *testing.T) {
 // `repose login --status` on an account with no plan that may add a host
 // names the Free plan (ENG-289; the figure is /me's limits.hosts, which is
 // 0 until ENG-283 ships, when the line stays "no plan").
-func TestLoginStatusNamesTheFreePlan(t *testing.T) {
+func TestLoginStatusNamesTheOwnTrial(t *testing.T) {
+	ends := time.Now().Add(10 * 24 * time.Hour)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"id":"u","handle":"ada","email":"ada@example.com","billing":{"status":"none","plan":null},"limits":{"projects":100,"hosts":1}}`)
+		if strings.HasSuffix(r.URL.Path, "/billing") {
+			_, _ = io.WriteString(w, `{"subscription":null,"plans":[{"id":"own","price_cents":1000}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"u","handle":"ada","email":"ada@example.com","billing":{"status":"none","plan":null,"own_trial":{"days":14,"ends_at":"`+ends.UTC().Format(time.RFC3339)+`"}},"limits":{"projects":100,"hosts":2147483647}}`)
 	}))
 	defer srv.Close()
 	var out bytes.Buffer
@@ -430,8 +441,8 @@ func TestLoginStatusNamesTheFreePlan(t *testing.T) {
 	if err := loginStatus(context.Background(), e); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.String(); !strings.HasSuffix(got, ", Free (1 host of your own)\n") {
-		t.Fatalf("status %q", got)
+	if want := ", Own hardware trial until " + ends.UTC().Format("2 January") + ", then $10/month\n"; !strings.HasSuffix(out.String(), want) {
+		t.Fatalf("status %q, want it to end %q", out.String(), want)
 	}
 }
 
@@ -465,6 +476,7 @@ func TestHostAddWithNoPlanWaitsForOne(t *testing.T) {
 	fake := fakeapi.New(fakeapi.Options{})
 	defer fake.Close()
 	fake.SetBilling(fakeapi.BillingNone)
+	fake.SetHostLimit(0) // an api from before I-1814: no Free plan
 	sellOwn(t, fake)
 	e := newLifecycleEnv(t, fake)
 	var out, errOut strings.Builder
@@ -482,6 +494,7 @@ func TestHostAddWithNoPlanWaitsForOne(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		fake.SetBilling(fakeapi.BillingTrial)
 		fake.SetPlan("own")
+		fake.SetHostLimit(-1)
 	}()
 	if err := HostAddCmd(context.Background(), e, "box-1"); err != nil {
 		t.Fatalf("after the plan: %v (%s)", err, errOut.String())
@@ -495,5 +508,67 @@ func TestHostAddWithNoPlanWaitsForOne(t *testing.T) {
 	}
 	if len(*opened) != 1 || (*opened)[0] != billingURL {
 		t.Fatalf("opened %v", *opened)
+	}
+}
+
+// TestFirstRunOffersTheOwnTrial: with the Own hardware trial (I-1814) the
+// fake's /me says limits.hosts any number and own_trial 14 days with no
+// plan, as the api does, so the second choice says 14 days free, opens no
+// checkout, and the run goes on once a host joins; off a terminal the
+// refusal names the trial. I-1750's code reads it from the api.
+func TestFirstRunOffersTheOwnTrial(t *testing.T) {
+	fake := fakeapi.New(fakeapi.Options{})
+	defer fake.Close()
+	fake.SetBilling(fakeapi.BillingNone)
+	sellOwn(t, fake)
+	e := newLifecycleEnv(t, fake)
+	var errOut strings.Builder
+	e.ErrOut = &errOut
+	_, opened := firstRunStubs(t, "2")
+	thisIsLaptop = func() bool { return false }
+	onLinuxX86 = func() bool { return false }
+	onAppleSilicon = func() bool { return false }
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		fake.AddOwnedHost("box-1")
+		ends := time.Now().Add(14 * 24 * time.Hour).UTC().Format(time.RFC3339)
+		if err := fake.SetBillingState(fakeapi.BillingState{OwnTrialEndsAt: &ends}); err != nil {
+			panic(err)
+		}
+	}()
+	p, err := createProjectForRun(context.Background(), e, "", RunOptions{Name: "todo-app"}, nil)
+	if err != nil {
+		t.Fatalf("after the host joined: %v (%s)", err, errOut.String())
+	}
+	if p.HostName != "box-1" {
+		t.Fatalf("created on %q, want box-1", p.HostName)
+	}
+	want := "Where should todo-app run?\n" +
+		"  1. Repose cloud: 7-day free trial; runs while your laptop is closed\n" +
+		"  2. Your own hardware: 14 days free, then $10/month\n" +
+		"     on a Linux box or Mac mini you leave on\n" +
+		"Choose 1 or 2: 2\n" +
+		"On your Linux box or Mac mini, install repose (curl -fsSL https://repose.run/install.sh | sh), then run repose host add.\n" +
+		"Waiting for a host to join your account...\n"
+	if errOut.String() != want {
+		t.Fatalf("stderr %q, want %q", errOut.String(), want)
+	}
+	if len(*opened) != 0 {
+		t.Fatalf("the trial opened %v; there is nothing to buy first", *opened)
+	}
+
+	// Off a terminal, on a new account.
+	fake2 := fakeapi.New(fakeapi.Options{})
+	defer fake2.Close()
+	fake2.SetBilling(fakeapi.BillingNone)
+	e2 := newLifecycleEnv(t, fake2)
+	e2.ErrOut = io.Discard
+	planWaitable = func(*Env) bool { return false }
+	_, err = createProjectForRun(context.Background(), e2, "", RunOptions{Name: "todo-app"}, nil)
+	var out strings.Builder
+	wantOut := "Could not start todo-app: no cloud plan and no host of your own.\n" +
+		"Cloud at " + billingURL + ", or 14 days free: repose host add\n"
+	if code := exitCodeFor(err, &out); code != ExitPaymentRequired || out.String() != wantOut {
+		t.Fatalf("exit %d, printed %q, want 7 and %q", code, out.String(), wantOut)
 	}
 }

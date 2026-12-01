@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"time"
 
@@ -196,6 +197,9 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 		"intro_eligible": intro,
 		"seats":          map[string]any{"total": count.Total, "held": count.Held, "free": count.Free, "waiting": count.Waiting},
 		"waitlist":       place.JSON(),
+		// The Own hardware trial (I-1814): 14 days, no card, once per
+		// account. Not a plan row: it has no product and no checkout.
+		"own_trial": OwnTrialOf(u).JSON(),
 	}
 	return out, nil
 }
@@ -318,7 +322,7 @@ func (s *Service) Checkout(ctx context.Context, u *store.User, planID, customerI
 	}
 	billingURL := s.cfg.BillingURL()
 	co, err := s.polar.CreateCheckout(ctx, CheckoutRequest{ProductID: s.cfg.PlanProduct(plan.ID), UserID: u.ID, Email: *u.Email, DiscountID: discount,
-		CustomerIP: customerIP, SuccessURL: billingURL + "?checkout=done", ReturnURL: billingURL})
+		CustomerIP: customerIP, SuccessURL: billingURL + "?checkout=done", ReturnURL: billingURL, NoTrial: plan.TrialDays == 0, TrialDays: trialLeft(u, plan, time.Now())})
 	if err != nil {
 		return "", fmt.Errorf("create the checkout: %w", err)
 	}
@@ -607,4 +611,16 @@ func (s *Service) CloseAccount(ctx context.Context, userID uuid.UUID) error {
 func endedAtPolar(err error) bool {
 	var pe *PolarError
 	return errors.As(err, &pe) && (pe.Status == 404 || pe.Type == "AlreadyCanceledSubscription")
+}
+
+// trialLeft is the whole days, rounded up, left of u's Own hardware trial
+// when it checks out Own hardware during it, which the checkout carries as
+// its own trial so paying early keeps them (I-1814, cr-free P2-3); 0
+// otherwise.
+func trialLeft(u *store.User, plan Plan, now time.Time) int {
+	t := OwnTrialOf(u)
+	if !plan.OwnHardware() || !t.Running(now) {
+		return 0
+	}
+	return int(math.Ceil(t.EndsAt.Sub(now).Hours() / 24))
 }

@@ -26,7 +26,10 @@ func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
-	b := map[string]any{"status": u.BillingStatus, "plan": nil, "seats": 0, "period_end": nil, "trial_end": nil, "cancel_at": nil, "has_card": u.HasCard, "trial_credit_cents": 0}
+	b := map[string]any{"status": u.BillingStatus, "plan": nil, "seats": 0, "period_end": nil, "trial_end": nil, "cancel_at": nil, "has_card": u.HasCard, "trial_credit_cents": 0,
+		// The Own hardware trial (I-1814): {days, ends_at}, ends_at null
+		// until the account's first host starts it.
+		"own_trial": billing.OwnTrialOf(u).JSON()}
 	if sub != nil {
 		b["plan"], b["seats"], b["period_end"], b["trial_end"], b["cancel_at"] = sub.Plan, sub.Seats, sub.PeriodEnd, sub.TrialEnd, sub.CancelAt
 	}
@@ -44,7 +47,7 @@ func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, e
 		"new_machine_runtime": store.NormalizeRuntime(def),
 		"id":                  u.ID, "handle": u.Handle, "email": u.Email, "github_login": u.GithubLogin, "tz": u.TZ, "created_at": u.CreatedAt,
 		"billing":  b,
-		"limits":   billing.LimitsFor(u, sub).JSON(),
+		"limits":   billing.LimitsAt(u, sub, s.now()).JSON(),
 		"notify":   map[string]any{"email": u.NotifyEmail, "ntfy_url": u.NtfyURL, "gchat": gchatJSON(u), "hold_seconds": u.NotifyHoldSeconds},
 		"github":   githubJSON(u),
 		"waitlist": place.JSON(),
@@ -300,4 +303,13 @@ func (s *Server) notifyTest(w http.ResponseWriter, r *http.Request) error {
 	res := s.d.Outbox.Test(r.Context(), u)
 	writeJSON(w, http.StatusOK, res)
 	return nil
+}
+
+// now is the gate's clock, so /me's limits and the gate answer one figure
+// (cr-free P3-7).
+func (s *Server) now() time.Time {
+	if s.d.Gate != nil && s.d.Gate.Now != nil {
+		return s.d.Gate.Now()
+	}
+	return time.Now()
 }

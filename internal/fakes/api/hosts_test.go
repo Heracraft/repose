@@ -193,19 +193,26 @@ func TestFakeProjectPlacement(t *testing.T) {
 // reviewer reports "nothing stopped me" against a contract that does
 // stop them (ENG-36).
 func TestFakeHostFollowsTheBillingMode(t *testing.T) {
+	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	for _, c := range []struct {
 		name  string
 		mode  string
 		plan  string
+		trial string // own_trial_ends_at
 		sells bool
+		hosts int // hosts added before /me is read
 	}{
-		{"billing off is the exempt account", BillingOff, "", true},
-		{"a billing-exempt account", BillingExempt, "", true},
-		{"no plan at all", BillingNone, "", false},
-		{"a hosted plan includes hosts (I-1704)", BillingActive, "solo", true},
-		{"Pro includes hosts too", BillingActive, "pro", true},
-		{"the Own hardware plan", BillingActive, "own", true},
-		{"on trial on Own hardware", BillingTrial, "own", true},
+		{"billing off is the exempt account", BillingOff, "", "", true, 3},
+		{"a billing-exempt account", BillingExempt, "", "", true, 3},
+		// No plan: the first host starts the Own hardware trial, which
+		// is Own hardware's any number (I-1814); the cap on hosts that
+		// have not joined is one for an account that pays nothing.
+		{"no plan, the trial to come", BillingNone, "", "", true, 1},
+		{"no plan, the trial ended", BillingNone, "", past, false, 0},
+		{"a hosted plan includes hosts (I-1704)", BillingActive, "solo", "", true, 3},
+		{"Pro includes hosts too", BillingActive, "pro", "", true, 3},
+		{"the Own hardware plan", BillingActive, "own", "", true, 3},
+		{"on trial on Own hardware", BillingTrial, "own", "", true, 3},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := New(Options{})
@@ -214,6 +221,9 @@ func TestFakeHostFollowsTheBillingMode(t *testing.T) {
 			if c.plan != "" {
 				on := true
 				state.Plan, state.OwnForSale = &c.plan, &on
+			}
+			if c.trial != "" {
+				state.OwnTrialEndsAt = &c.trial
 			}
 			if err := f.SetBillingState(state); err != nil {
 				t.Fatal(err)
@@ -226,15 +236,18 @@ func TestFakeHostFollowsTheBillingMode(t *testing.T) {
 				}
 				return
 			}
-			// A second and a third host go in: no plan sold limits them.
-			for i := 1; i <= 3; i++ {
+			for i := 1; i <= c.hosts; i++ {
 				if r := call(t, f, "POST", "/v1/hosts", tok, nil); r.status != 201 {
 					t.Fatalf("mode %s plan %q: host %d: %d %s, want a host", c.mode, c.plan, i, r.status, r.body)
 				}
 			}
+			wantHosts := unlimitedHosts
+			if c.mode == BillingNone {
+				wantHosts = ownTrialHosts // the trial's three (I-1814)
+			}
 			r := call(t, f, "GET", "/v1/me", tok, nil)
-			if !strings.Contains(string(r.body), fmt.Sprintf(`"hosts":%d`, unlimitedHosts)) {
-				t.Fatalf("mode %s plan %q: /me %s, want limits.hosts %d", c.mode, c.plan, r.body, unlimitedHosts)
+			if !strings.Contains(string(r.body), fmt.Sprintf(`"hosts":%d`, wantHosts)) {
+				t.Fatalf("mode %s plan %q: /me %s, want limits.hosts %d", c.mode, c.plan, r.body, wantHosts)
 			}
 		})
 	}

@@ -394,7 +394,8 @@ func (f *Fake) hostsAllowed() int {
 	}
 	// The api's answer, in the fake's terms (billing.Gate.HostsAllowed):
 	// a billing-exempt account and an api with billing off get any
-	// number, an account with no live subscription gets none, and
+	// number, an account with no live subscription Own hardware's any
+	// number while its trial may start or runs (I-1814), and
 	// otherwise the plan's own figure decides -- any number on Own
 	// hardware (I-1594), none on the plans that sell memory on repose's
 	// fleet.
@@ -411,6 +412,11 @@ func (f *Fake) hostsAllowed() int {
 	}
 	plan := f.currentPlan()
 	if plan == nil {
+		// No live plan: the trial's ownTrialHosts while it may start or
+		// runs (I-1814), none once it has ended.
+		if f.bill.mode == BillingNone && !f.ownTrialEnded() {
+			return ownTrialHosts
+		}
 		return 0
 	}
 	return plan.Hosts
@@ -526,6 +532,18 @@ func (f *Fake) createHost(w http.ResponseWriter, r *http.Request) *apiError {
 			// it back, as the api does.
 			revive = h
 		}
+	}
+	if have >= allowed && f.bill.mode == BillingNone && f.hostLimit == nil && !f.ownTrialEnded() {
+		// The api's TrialHostLimitMessage, word for word.
+		var names []string
+		for _, h := range f.ownedHosts {
+			if h.owner == u.ID && h.State != "retired" && h.State != "lost" {
+				names = append(names, h.Name)
+			}
+		}
+		return errf("payment_required", "Your trial includes %d hosts of your own, and you have %s. %s is %s a month for any number: choose it at %s/billing.",
+			ownTrialHosts, joinAnd(names), OwnPlan.Name, dollars(OwnPlan.PriceCents), FakeDashboard).
+			withDetail(map[string]any{"reason": "host_limit", "limit": allowed, "hosts": names})
 	}
 	if have >= allowed {
 		word := "hosts"
@@ -865,16 +883,21 @@ func (f *Fake) placeNew(u *userRec, class, placement string, pin *ownedHostRec) 
 // hostedAllowed is the api's FleetAllowed (billing SellsFleetMemory):
 // false on the Own hardware plan, which sells no memory on repose's
 // servers (I-1364), whether a test chose it with SetPlan("own") or
-// with a host limit above zero; true on the hosted plans, with no plan
-// and with billing off, as the api answers an exempt account.
+// with a host limit above zero, and in the Own hardware trial (I-1814);
+// true on the hosted plans, with no plan otherwise and with billing off,
+// as the api answers an exempt account.
 func (f *Fake) hostedAllowed() bool {
 	if f.hostLimit != nil && *f.hostLimit > 0 {
 		return false
 	}
 	switch f.bill.mode {
-	case BillingOff, BillingExempt, BillingNone:
-		// Billing off, an exempt account, no live plan: the api allows.
+	case BillingOff, BillingExempt:
+		// Billing off, an exempt account: the api allows.
 		return true
+	case BillingNone:
+		// No live plan, the trial to come or running: its machines run on
+		// its own hosts only (I-1814); after it the gate refuses first.
+		return f.ownTrialEnded()
 	}
 	if p := planByID(f.bill.plan); p != nil && !hostedPlan(p) {
 		return false

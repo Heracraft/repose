@@ -64,8 +64,16 @@ func TestBootstrapIsIdempotent(t *testing.T) {
 	}
 	for i, pr := range products {
 		plan := billing.Plans[i]
-		if pr["recurring_interval"] != "month" || pr["trial_interval"] != "day" || pr["trial_interval_count"] != float64(7) || pr["metadata"].(map[string]any)["repose"] != "plan-"+plan.ID+"-"+itoa(plan.PriceCents) {
+		if pr["recurring_interval"] != "month" || pr["metadata"].(map[string]any)["repose"] != "plan-"+plan.ID+"-"+itoa(plan.PriceCents) {
 			t.Fatalf("product body: %v", pr)
+		}
+		// The hosted plans' seven-day trial; Own hardware has none since
+		// I-1814, and its product carries no trial field at all.
+		if plan.TrialDays > 0 && (pr["trial_interval"] != "day" || pr["trial_interval_count"] != float64(7)) {
+			t.Fatalf("product body: %v", pr)
+		}
+		if _, has := pr["trial_interval"]; plan.TrialDays == 0 && has {
+			t.Fatalf("%s has no trial, and its product asks for one: %v", plan.ID, pr)
 		}
 		prices := pr["prices"].([]any)
 		fixed := prices[0].(map[string]any)
