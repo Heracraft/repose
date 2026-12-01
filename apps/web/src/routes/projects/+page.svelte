@@ -613,7 +613,7 @@
 	{/if}
 	{#if p.pending_base_version}
 		<!-- A newer base waits for the machine's next restart (I-1522). -->
-		<span class="sub">new base at next restart</span>
+		<span class="sub" data-testid="row-new-base">new base at next restart</span>
 	{/if}
 	{#if sizedDownShort(p)}
 		<!-- Started smaller than its size on a Mac (I-1680, review-dash P3 #8). -->
@@ -625,7 +625,9 @@
 	{/if}
 	{#if parkedText(p)}
 		<!-- Parked on a Mac, waiting for its user to log in (I-1672). -->
-		<span class="sub" data-testid="row-parked">{parkedText(p)}</span>
+		<span class="sub" data-testid="row-parked" data-waits={p.parked?.waits_for}
+			>{parkedText(p)}</span
+		>
 	{/if}
 	{#if notAnsweringSince(p)}
 		<!-- Its guestd has been silent for about three minutes (I-1652):

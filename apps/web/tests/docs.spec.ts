@@ -40,7 +40,7 @@ test('an unknown docs page says so, with a 404 and the closest pages', async ({ 
 
 test('an experimental page says so under its title', async ({ page }) => {
 	await page.goto('/docs/tutorial-t3-code');
-	await expect(page.getByTestId('experimental')).toContainText('Experimental.');
+	await expect(page.getByTestId('experimental')).toBeVisible();
 	await page.goto('/docs/machine');
 	await expect(page.getByTestId('experimental')).toHaveCount(0);
 });
@@ -136,9 +136,12 @@ test('the docs columns hold still between pages, and the rail marks the section'
 	await expect(rail).toBeVisible();
 	await rail.getByRole('link', { name: 'What repose stores' }).click();
 	await expect(page).toHaveURL('/docs/secrets#what-repose-stores');
-	await expect(rail.locator('[aria-current="true"]')).toHaveText('What repose stores');
+	await expect(rail.locator('[aria-current="true"]')).toHaveAttribute(
+		'href',
+		/#what-repose-stores$/
+	);
 	await page.evaluate(() => scrollTo(0, 0));
-	await expect(rail.locator('[aria-current="true"]')).toHaveText('Store an API key');
+	await expect(rail.locator('[aria-current="true"]')).toHaveAttribute('href', /#store-an-api-key$/);
 
 	// One jump that carries a heading from below the reading band to above
 	// it, never inside (a wheel fling, a scrollbar drag): the observer alone
@@ -148,7 +151,7 @@ test('the docs columns hold still between pages, and the rail marks the section'
 		const h = document.getElementById('projects')!;
 		scrollTo({ top: h.getBoundingClientRect().top + scrollY + 500, behavior: 'instant' });
 	});
-	await expect(rail.locator('[aria-current="true"]')).toHaveText('Projects');
+	await expect(rail.locator('[aria-current="true"]')).toHaveAttribute('href', /#projects$/);
 });
 
 // On a phone the drawer opens scrolled the least that shows the current
@@ -280,7 +283,6 @@ test('the docs search palette opens on Ctrl-K, finds secrets and goes to the hea
 	await page.keyboard.press('ArrowDown');
 	const second = options.nth(1);
 	await expect(second).toHaveAttribute('aria-selected', 'true');
-	await expect(second).toContainText('Secrets for every project');
 	await page.keyboard.press('Enter');
 	await expect(dialog).toBeHidden();
 	await expect(page).toHaveURL('/docs/secrets#secrets-for-every-project');
@@ -311,11 +313,10 @@ test('the docs search finds CLI flags and says when nothing matches', async ({ p
 	await page.locator('#docs-search').click();
 	await box.fill('zzqx');
 	await expect(dialog.getByRole('option')).toHaveCount(0);
-	await expect(dialog).toContainText('No match for “zzqx”.');
-	await expect(dialog.getByRole('status')).toHaveText('No match for “zzqx”.');
+	await expect(dialog.getByRole('status')).toContainText('zzqx');
 	// A typo lists the close labels under the no-match line, and Enter opens the first.
 	await box.fill('snapshto');
-	await expect(dialog.getByRole('status')).toContainText('No match for “snapshto”.');
+	await expect(dialog.getByRole('status')).toContainText('snapshto');
 	await expect(dialog.getByRole('listbox', { name: 'Close matches' })).toBeVisible();
 	await expect(dialog.getByRole('option').first()).toContainText('Snapshots');
 	await box.press('Enter');

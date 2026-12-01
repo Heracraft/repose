@@ -84,7 +84,7 @@ test('a Desktop session shows on the Agents card with its state and no terminal'
 	await field.fill('run the tests');
 	await field.press('Enter');
 	const mine = convo.getByRole('list', { name: 'Messages' }).locator('[data-from="you"]');
-	await expect(mine).toContainText('Delivered to claude');
+	await expect(mine.locator('[data-state="delivered"]')).toContainText('claude');
 	const sent = (await says()).filter((s) => s.project_id === p.id);
 	expect(sent).toHaveLength(1);
 	expect(sent[0].window).toBe('claude');

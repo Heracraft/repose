@@ -71,7 +71,8 @@ test('Settings makes, lists and revokes an API token', async ({ page }) => {
 	await page.setViewportSize({ width: 1280, height: 720 });
 	// An empty name is refused in place.
 	await dialog.getByRole('button', { name: 'Create' }).click();
-	await expect(dialog.getByText('1 to 32 of a-z')).toBeVisible();
+	await expect(dialog.getByLabel('Name', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+	await expect(dialog.locator('#tdlg-name-error')).toBeVisible();
 	await dialog.getByLabel('Name', { exact: true }).fill('ci');
 	await dialog.getByRole('checkbox', { name: /^triggers / }).check();
 	await dialog.getByLabel('Project', { exact: true }).selectOption({ label: p.slug });
@@ -83,8 +84,8 @@ test('Settings makes, lists and revokes an API token', async ({ page }) => {
 	await expect(value).toBeVisible();
 	const token = (await value.textContent()) ?? '';
 	expect(token).toMatch(/^rpt_[A-Za-z0-9_-]{43}$/);
-	await expect(dialog.getByText('Copy it now. It is not shown again.')).toBeVisible();
-	await expect(dialog.getByText(`read, triggers · ${p.slug} · until`)).toBeVisible();
+	await expect(dialog).toContainText('read, triggers');
+	await expect(dialog).toContainText(p.slug);
 	await expect(dialog.getByRole('button', { name: 'Done' })).toBeFocused();
 	await dialog.getByRole('button', { name: 'Done' }).click();
 	await expect(dialog).not.toBeVisible();
@@ -104,7 +105,9 @@ test('Settings makes, lists and revokes an API token', async ({ page }) => {
 	await section.getByRole('button', { name: 'Create token' }).click();
 	await dialog.getByLabel('Name', { exact: true }).fill('ci');
 	await dialog.getByRole('button', { name: 'Create' }).click();
-	await expect(dialog.getByText('You already have a token named ci.')).toBeVisible();
+	await expect(dialog.getByLabel('Name', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+	await expect(dialog.locator('#tdlg-name-error')).toBeVisible();
+	await expect(dialog.getByTestId('token-value')).toHaveCount(0);
 	await page.keyboard.press('Escape');
 	await expect(dialog).not.toBeVisible();
 
@@ -219,7 +222,7 @@ test('Create token shows API refusals inside the modal dialog, never behind it',
 	await dialog.getByLabel('Name', { exact: true }).fill('err-check');
 	await dialog.getByRole('button', { name: 'Create' }).click();
 	const refusal = dialog.getByTestId('token-create-error');
-	await expect(refusal).toContainText('Could not make the token.');
+	await expect(refusal).toBeVisible();
 	const errOnTop = await refusal.evaluate((el) => {
 		const b = el.getBoundingClientRect();
 		const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
@@ -246,7 +249,7 @@ test('Create token shows API refusals inside the modal dialog, never behind it',
 		await section.getByRole('button', { name: 'Create token' }).click();
 		await dialog.getByLabel('Name', { exact: true }).fill('cap-21');
 		await dialog.getByRole('button', { name: 'Create' }).click();
-		await expect(refusal).toContainText('20 tokens at most');
+		await expect(refusal).toBeVisible();
 		const limitOnTop = await refusal.evaluate((el) => {
 			const b = el.getBoundingClientRect();
 			const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);

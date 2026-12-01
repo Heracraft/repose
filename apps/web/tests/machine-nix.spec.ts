@@ -29,7 +29,8 @@ test('machine.nix is edited and saved in Settings', async ({ page }) => {
 	await page.goto('/settings/machine-nix');
 	await expect(page).toHaveTitle(/^(\(\d+\) )?machine\.nix · Settings · repose$/);
 	const section = page.locator('#machine-nix');
-	await expect(section.getByText('You have none yet.')).toBeVisible();
+	await expect(section.getByRole('status')).toBeVisible();
+	await expect(section.locator('[data-source]')).toHaveCount(0);
 	// Empty, the editor shows the shape of a module as a placeholder, which
 	// is not content: nothing to save.
 	await expect(section.locator('.cm-placeholder')).toContainText('home.packages');
@@ -42,23 +43,23 @@ test('machine.nix is edited and saved in Settings', async ({ page }) => {
 	await expect(section.getByText('Unsaved changes')).toBeVisible();
 	await expect(save).not.toHaveAttribute('aria-disabled', 'true');
 	await save.click();
-	await expect(section.getByRole('status')).toContainText('Saved.');
+	await expect(section.getByRole('status')).toContainText('Saved');
 	await page.reload();
 	await expect(section.locator('.cm-content')).toContainText('pkgs.ripgrep');
-	await expect(section.getByText(/on the dashboard$/)).toBeVisible();
+	await expect(section.locator('[data-source="dashboard"]')).toBeVisible();
 });
 
 test('a copy pushed from the laptop after the page loaded is not overwritten', async ({ page }) => {
 	await putPersonal('{ }\n');
 	await page.goto('/settings/machine-nix');
 	const section = page.locator('#machine-nix');
-	await expect(section.getByText(/from your laptop$/)).toBeVisible();
+	await expect(section.locator('[data-source="cli"]')).toBeVisible();
 	await putPersonal('{ home.packages = [ ]; }\n');
 	await section.locator('.cm-content').click();
 	await page.keyboard.press('End');
 	await page.keyboard.type(' ');
 	await section.getByRole('button', { name: 'Save', exact: true }).click();
-	await expect(section.getByRole('alert')).toContainText('changed after this page loaded');
+	await expect(section.getByRole('alert')).toBeVisible();
 	await section.getByRole('button', { name: "Load the account's copy" }).click();
 	await expect(section.locator('.cm-content')).toContainText('home.packages');
 });
@@ -69,16 +70,16 @@ test("the Config page's switch keeps machine.nix off one machine", async ({ page
 		remote_url: 'github.com/heracraft/personal-app'
 	});
 	await page.goto(`/projects/${p.id}/config`);
-	const box = page.getByRole('checkbox', { name: 'Use your machine.nix on this machine' });
+	const box = page.getByRole('checkbox', { name: /machine\.nix/ });
 	await expect(box).toBeChecked();
 	await box.uncheck();
-	await expect(page.getByText('machine.nix is off for this machine')).toBeVisible();
+	await expect(page.locator('[data-sonner-toast][data-type="success"]')).toBeVisible();
 	await page.reload();
 	await expect(box).not.toBeChecked();
 	await page.goto(`/projects/${p.id}/config`);
 	await page.getByRole('link', { name: /Edit machine\.nix/ }).click();
 	await expect(page).toHaveURL('/settings/machine-nix');
-	await expect(page.locator('#machine-nix').getByText(`Off on ${p.slug}.`)).toBeVisible();
+	await expect(page.locator('#machine-nix')).toContainText(p.slug);
 	await expect(page.locator('#machine-nix')).toBeInViewport();
 });
 

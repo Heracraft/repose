@@ -729,7 +729,7 @@
 		{:else if accountStatus === 'exempt'}
 			<!-- Exempt: no plan to buy, so no cards and no buy buttons; what it
 			     holds, with no figure beside it, since nothing refuses it. -->
-			<div class="hk-banner hk-banner--ok" role="status">
+			<div class="hk-banner hk-banner--ok" role="status" data-testid="billing-exempt">
 				<p>This account is billing-exempt.</p>
 			</div>
 			{@render thisMonth()}

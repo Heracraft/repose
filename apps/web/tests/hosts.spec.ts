@@ -98,7 +98,8 @@ test('Settings adds, lists and removes a host of your own', async ({ page }) => 
 	// field looking required.
 	await section.getByRole('button', { name: 'Add a host' }).click();
 	await expect(dialog.getByLabel('Name', { exact: true })).toBeFocused();
-	await expect(dialog.getByText('Leave it empty and it is named for you.')).toBeVisible();
+	await expect(dialog.getByLabel('Name', { exact: true })).not.toHaveAttribute('required');
+	await expect(dialog.locator('.hk-field-note')).toBeVisible();
 	// No Mac first in the example name either (ENG-208, I-1822).
 	await expect(dialog.getByLabel('Name', { exact: true })).toHaveAttribute(
 		'placeholder',
@@ -106,14 +107,14 @@ test('Settings adds, lists and removes a host of your own', async ({ page }) => 
 	);
 	await dialog.getByLabel('Name', { exact: true }).fill('Mac Mini');
 	await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-	await expect(dialog.getByText(/^1 to 32 of a-z/)).toBeVisible();
+	await expect(dialog.getByLabel('Name', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+	await expect(dialog.locator('.hk-field-error')).toBeVisible();
 
 	await dialog.getByLabel('Name', { exact: true }).fill('mac-mini');
 	await dialog.getByRole('button', { name: 'Add', exact: true }).click();
 
 	// The one view of the step to run on the machine, with a copy button.
 	await expect(dialog.getByRole('heading', { name: 'mac-mini' })).toBeVisible();
-	await expect(dialog.getByText(/Run this on the machine you are adding/)).toBeVisible();
 	const install = dialog.getByTestId('host-install');
 	await expect(install).toBeVisible();
 	// The 360-char join command wraps across lines at both desktop and phone
@@ -169,7 +170,8 @@ test('Settings adds, lists and removes a host of your own', async ({ page }) => 
 	await dialog.getByLabel('Name', { exact: true }).fill('spare-3');
 	await dialog.getByRole('button', { name: 'Add', exact: true }).click();
 	const refusal = dialog.getByTestId('host-add-error');
-	await expect(refusal).toHaveText(/A host of your own needs a plan/);
+	await expect(refusal).toBeVisible();
+	await expect(dialog.getByTestId('host-install')).toHaveCount(0);
 	// Visible is not enough: a toast is "visible" while sitting under the
 	// dialog's backdrop, because a dialog opened with showModal() is in
 	// the top layer and no z-index reaches it. The customer pressed Add,
@@ -190,13 +192,14 @@ test('Settings adds, lists and removes a host of your own', async ({ page }) => 
 	await section.getByRole('button', { name: 'Add a host' }).click();
 	await dialog.getByLabel('Name', { exact: true }).fill('mac-mini');
 	await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-	await expect(dialog.getByText('You already have a host called mac-mini.')).toBeVisible();
+	await expect(dialog.getByLabel('Name', { exact: true })).toHaveAttribute('aria-invalid', 'true');
+	await expect(dialog.locator('.hk-field-error')).toContainText('mac-mini');
 	await dialog.getByRole('button', { name: 'Cancel' }).click();
 
 	// Remove is the two-step, and Keep it leaves the host alone.
 	await row.getByRole('button', { name: 'Remove mac-mini…' }).click();
 	const confirm = page.getByTestId('confirm-remove-host');
-	await expect(confirm).toContainText('it joins again only with a new install');
+	await expect(confirm).toBeVisible();
 	await shots(page, 'hosts-remove');
 	await confirm.getByRole('button', { name: 'Keep it' }).click();
 	await expect(confirm).not.toBeVisible();
@@ -274,7 +277,6 @@ test('with no install line recorded the dialog shows the join step, never the to
 	// `join_token` too, and showing it is what this test exists to stop.
 	await expect(page.locator('body')).not.toContainText(bundle.token);
 
-	await expect(dialog.getByText(/Run this on the machine you are adding/)).toBeVisible();
 	await expect(dialog.getByRole('link', { name: 'What this does' })).toHaveAttribute(
 		'href',
 		'/docs/own-hardware'
@@ -298,12 +300,14 @@ test('a host that has registered shows its size, its machines and when it last a
 	await page.goto('/settings/hosts');
 	const row = page.getByTestId('own-hosts').getByRole('row').filter({ hasText: 'mac-mini' });
 	await expect(row).toContainText('online');
-	await expect(row).toContainText('24 GB · 8 cores');
+	await expect(row).toContainText('24 GB');
+	await expect(row).toContainText('8 cores');
 	// What it has left for machines (ENG-217), as `repose host ls` says it.
 	await ownedHost({ state_host: 'mac-mini', free_bytes: 750 * 2 ** 20 });
 	await page.reload();
-	await expect(row).toContainText('24 GB · 8 cores · 0.7 GB free');
-	await expect(row).toContainText('1 machine, 1 running');
+	await expect(row).toContainText('0.7 GB');
+	await expect(row).toContainText('1 machine');
+	await expect(row).toContainText('1 running');
 	await expect(row).toContainText('Mac');
 	await expect(row).not.toContainText('aarch64');
 	await shots(page, 'hosts-list');
@@ -316,7 +320,7 @@ test('a host that has registered shows its size, its machines and when it last a
 		.getByRole('button', { name: 'Remove mac-mini now' })
 		.click();
 	await expect(
-		page.getByText(new RegExp(`mac-mini still holds 1 machine.*${p.slug}`))
+		page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: p.slug })
 	).toBeVisible();
 	// The host is still there, and the confirm stays open so the user can
 	// read the refusal and say Keep it.
@@ -337,9 +341,11 @@ test('a host that has registered shows its size, its machines and when it last a
 	// machines, so the question says so in the same words `repose host
 	// rm` uses.
 	await off.getByRole('button', { name: 'Remove mac-mini…' }).click();
-	await expect(page.getByTestId('confirm-remove-host')).toContainText(
-		'It is not answering, and the machine on it cannot be recovered'
-	);
+	// The question is the one for a host that is not answering: it is
+	// removable, and it does not ask for its machine to go first.
+	await expect(page.getByTestId('confirm-remove-host')).toBeVisible();
+	await expect(page.getByTestId('confirm-remove-host')).not.toContainText(p.name);
+	await expect(page.getByRole('button', { name: 'Remove mac-mini now' })).toBeEnabled();
 	await page.getByTestId('confirm-remove-host').getByRole('button', { name: 'Keep it' }).click();
 });
 
@@ -356,13 +362,12 @@ test('a host that comes online says new projects run on it', async ({ page }) =>
 	await expect(dialog.getByTestId('host-dialog-online')).toHaveCount(0);
 
 	await ownedHost({ state_host: 'mac-mini', state: 'ready' });
-	await expect(dialog.getByTestId('host-dialog-online')).toHaveText(
-		'New projects run on mac-mini.',
-		{ timeout: 15_000 }
-	);
+	await expect(dialog.getByTestId('host-dialog-online')).toContainText('mac-mini', {
+		timeout: 15_000
+	});
 	await shots(page, 'hosts-dialog-online');
 	await dialog.getByRole('button', { name: 'Done' }).click();
-	await expect(page.getByTestId('host-online')).toHaveText('New projects run on mac-mini.');
+	await expect(page.getByTestId('host-online')).toContainText('mac-mini');
 	await shots(page, 'hosts-online');
 
 	// A second host: a new project goes to the one with the most room
@@ -375,9 +380,11 @@ test('a host that comes online says new projects run on it', async ({ page }) =>
 	await expect(rowB.first()).toContainText('waiting');
 	await ownedHost({ state_host: 'box-b', state: 'ready' });
 	await expect(rowB.first()).toContainText('online', { timeout: 15_000 });
-	await expect(page.getByTestId('host-online')).toHaveText(
-		'New projects run on whichever of your hosts has the most room.'
-	);
+	// With two hosts the line names neither.
+	const online = page.getByTestId('host-online');
+	await expect(online.first()).toBeVisible();
+	await expect(online.first()).not.toContainText('mac-mini');
+	await expect(online.first()).not.toContainText('box-b');
 });
 
 // An install that never finished is not "waiting" for ever (ENG-60):
@@ -397,9 +404,7 @@ test('a host whose install never finished reads expired, with the way to start o
 	await ownedHost({ state_host: 'mac-mini', expire_token: true });
 	await page.reload();
 	await expect(row.first()).toContainText('expired');
-	await expect(page.getByTestId('host-expired')).toHaveText(
-		'mac-mini never finished installing. Remove it and add it again.'
-	);
+	await expect(page.getByTestId('host-expired')).toContainText('mac-mini');
 	await shots(page, 'hosts-expired');
 });
 
@@ -416,7 +421,8 @@ test('the page reads /hosts once, with no hosts and with one', async ({ page }) 
 		await route.continue();
 	});
 	await clearHosts(page);
-	await expect(page.locator('#hosts').getByText('No hosts of your own.')).toBeVisible();
+	await expect(page.locator('#hosts').getByRole('heading', { level: 3 })).toBeVisible();
+	await expect(page.getByTestId('own-hosts')).toHaveCount(0);
 	await page.waitForTimeout(2000);
 	expect(reads).toBeLessThanOrEqual(3);
 
@@ -435,7 +441,8 @@ test('an account with no plan is told a host needs one', async ({ page }) => {
 	await page.goto('/settings/hosts');
 	await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 	await page.getByTestId('host-dialog').getByRole('button', { name: 'Add', exact: true }).click();
-	await expect(page.getByText(/A host of your own needs a plan/)).toBeVisible();
+	await expect(page.getByTestId('host-add-error')).toBeVisible();
+	await expect(page.getByTestId('host-install')).toHaveCount(0);
 });
 
 test('a full address pool and a waiting host refuse in the dialog, in plain words', async ({
@@ -450,9 +457,7 @@ test('a full address pool and a waiting host refuse in the dialog, in plain word
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		const dialog = page.getByTestId('host-dialog');
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-		await expect(dialog.getByTestId('host-add-error')).toHaveText(
-			'Repose has no room for another host right now. Try again later.'
-		);
+		await expect(dialog.getByTestId('host-add-error')).toBeVisible();
 		await expect(dialog.getByTestId('host-install')).toHaveCount(0);
 	} finally {
 		await ownedHost({ addresses_full: false });
@@ -471,9 +476,8 @@ test('a full address pool and a waiting host refuse in the dialog, in plain word
 		await expect(dialog).not.toBeVisible();
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-		await expect(dialog.getByTestId('host-add-error')).toHaveText(
-			'mac-mini has not joined yet. Remove it before you add another.'
-		);
+		await expect(dialog.getByTestId('host-add-error')).toContainText('mac-mini');
+		await expect(dialog.getByTestId('host-install')).toHaveCount(0);
 	} finally {
 		await resetBilling();
 		await ownedHost({ limit: -1 });
@@ -492,8 +496,12 @@ test('Billing says the Own hardware trial before, during and after it, and after
 	await setBilling({ mode: 'none', own_for_sale: true, own_trial_ends_at: '' });
 	try {
 		await page.goto('/billing');
-		await expect(page.getByTestId('own-trial')).toHaveText(
-			'Own hardware is 14 days free, with no card, from when your first host joins. Add a host'
+		// The offer: the trial's length and a way to the Hosts tab.
+		const offer = page.getByTestId('own-trial');
+		await expect(offer).toContainText('14');
+		await expect(offer.getByRole('link', { name: 'Add a host' })).toHaveAttribute(
+			'href',
+			'/settings/hosts'
 		);
 		await page.goto('/settings/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
@@ -508,23 +516,23 @@ test('Billing says the Own hardware trial before, during and after it, and after
 		});
 		await page.goto('/billing');
 		const banner = page.getByTestId('own-trial');
-		await expect(banner).toContainText('Own hardware trial until ');
-		await expect(banner).toContainText(', then $10 a month.');
+		// Running: the price that follows it, and no way to add a host.
+		await expect(banner).toHaveClass(/hk-banner--ok/);
+		await expect(banner).toContainText('$10');
+		await expect(banner.getByRole('link')).toHaveCount(0);
 		await shots(page, 'billing-own-trial');
 
 		await setBilling({ own_trial_ends_at: '2026-01-02T09:00:00Z' });
 		await page.goto('/billing');
-		await expect(banner).toHaveText(
-			'Your Own hardware trial ended on 2 January. Choose Own hardware to run machines on your hosts again.'
-		);
+		// Ended: the day it ended, from the date set above.
+		await expect(banner).toContainText('2 January');
+		await expect(banner).not.toHaveClass(/hk-banner--(ok|info)/);
 		await shots(page, 'billing-own-trial-ended');
 		await page.goto('/settings/hosts');
 		await page.locator('#hosts').getByRole('button', { name: 'Add a host' }).click();
 		await dialog.getByLabel('Name', { exact: true }).fill('mac-mini');
 		await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-		await expect(dialog.getByTestId('host-add-error')).toContainText(
-			'Own hardware is $10 a month for any number of hosts'
-		);
+		await expect(dialog.getByTestId('host-add-error')).toContainText('$10');
 	} finally {
 		await resetBilling();
 	}
@@ -608,14 +616,13 @@ test('a Mac that parks its machines restarts from the Hosts page', async ({ page
 	await shots(page, 'hosts-restart-row');
 	await row.getByRole('button', { name: 'Restart mac-mini…' }).click();
 	const confirm = page.getByTestId('confirm-restart-host');
-	await expect(confirm).toContainText(
-		"Its running machine is parked with its memory, then the Mac restarts; the machine runs again when you log in to the Mac. Save your work in the Mac's own apps first: it may restart without waiting for them."
-	);
+	await expect(confirm).toBeVisible();
+	await expect(confirm).toContainText('mac-mini');
 	await shots(page, 'hosts-restart-confirm');
 	await confirm.getByRole('button', { name: 'Restart mac-mini now' }).click();
-	await expect(page.getByTestId('host-restarted')).toHaveText(
-		'Parked 1 machine; mac-mini is restarting.'
-	);
+	const restarted = page.getByTestId('host-restarted');
+	await expect(restarted).toContainText('1');
+	await expect(restarted).toContainText('mac-mini');
 
 	// One machine the Mac cannot park: refused with its name, nothing
 	// restarted; Restart anyway goes ahead and says it starts fresh.
@@ -626,14 +633,12 @@ test('a Mac that parks its machines restarts from the Hosts page', async ({ page
 	await page.reload();
 	await row.getByRole('button', { name: 'Restart mac-mini…' }).click();
 	await confirm.getByRole('button', { name: 'Restart mac-mini now' }).click();
-	await expect(page.getByTestId('host-restart-refused')).toContainText(
-		`1 machine could not be parked and would start fresh (${p.slug}: started with nobody logged in). Nothing restarted`
-	);
+	await expect(page.getByTestId('host-restart-refused')).toContainText(p.slug);
+	await expect(page.getByRole('button', { name: 'Restart mac-mini anyway' })).toBeVisible();
 	await shots(page, 'hosts-restart-refused');
 	await confirm.getByRole('button', { name: 'Restart mac-mini anyway' }).click();
-	await expect(page.getByTestId('host-restarted')).toHaveText(
-		`Parked 0 machines; mac-mini is restarting. ${p.slug} starts fresh.`
-	);
+	await expect(restarted).toContainText('0');
+	await expect(restarted).toContainText(p.slug);
 
 	// A locked Mac parks nothing, and the refusal says to unlock it.
 	await ownedHost({ state_host: 'mac-mini', restart: true, restarting: false });
@@ -641,9 +646,9 @@ test('a Mac that parks its machines restarts from the Hosts page', async ({ page
 	await page.reload();
 	await row.getByRole('button', { name: 'Restart mac-mini…' }).click();
 	await confirm.getByRole('button', { name: 'Restart mac-mini now' }).click();
-	await expect(page.getByTestId('host-restart-refused')).toHaveText(
-		"This Mac's screen is locked, and a locked Mac cannot save a machine's memory. Nothing restarted; unlock it and restart again."
-	);
+	// Locked is a refusal of its own, not the one naming the machine.
+	await expect(page.getByTestId('host-restart-refused')).toBeVisible();
+	await expect(page.getByTestId('host-restart-refused')).not.toContainText(p.slug);
 	await confirm.getByRole('button', { name: 'Cancel' }).click();
 
 	// While the Mac restarts through repose: the host reads restarting,
@@ -654,18 +659,15 @@ test('a Mac that parks its machines restarts from the Hosts page', async ({ page
 	await expect(row.getByRole('button', { name: 'Restart mac-mini…' })).toHaveCount(0);
 	await shots(page, 'hosts-restarting');
 	await page.goto(`/projects/${p.id}`);
-	await expect(page.getByTestId('parked')).toHaveText(
-		'Parked: mac-mini is restarting; its memory is kept'
-	);
+	await expect(page.getByTestId('parked')).toContainText('mac-mini');
 	await ownedHost({ state_host: 'mac-mini', restart: true, restarting: false });
 
 	// Remove on a Mac names its machine and says repose stays on the Mac
 	// until `repose host rm --local` there (review-dash P2 #5).
 	await page.goto('/settings/hosts');
 	await row.getByRole('button', { name: 'Remove mac-mini…' }).click();
-	await expect(page.getByTestId('confirm-remove-host')).toContainText(
-		`Remove mac-mini? It still holds ${p.name}, and a host is removed only once its machines are: remove it first.`
-	);
+	// The question names the machine still on it.
+	await expect(page.getByTestId('confirm-remove-host')).toContainText(p.name);
 	await expect(page.getByTestId('host-uninstall-mac')).toBeVisible();
 	await expect(page.getByTestId('confirm-remove-host')).toContainText('repose host rm --local');
 	await shots(page, 'hosts-remove-mac');

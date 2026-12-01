@@ -307,6 +307,19 @@ written so none of them goes unnoticed again.
       that only lists it, which is what triggers shipped as on
       2026-11-17 (DECISIONS I-1266).
 
+- [ ] Tests never pin copy (owner, 2026-12-01, ENG-339). A test asserts
+      roles, structure and behaviour: a heading, a button, a link's href,
+      a state word, a name or number the test supplied, a toast's type.
+      It never asserts a UI or explainer sentence. Exact text only where
+      the words are a contract: a CLI command line shown for copying, an
+      api error code, a CLI refusal with its exit code. Evidence: this
+      grep prints nothing new in the diff but figures (a hit is a string
+      of four or more words, or one ending in `.` or `?`):
+      `git diff main -- apps/web/tests | grep -E "^\+.*(getByText|toHaveText|toContainText)\(\s*['\"\`]([^'\"\`]*\s){3}[^'\"\`]*['\"\`]|^\+.*(getByText|toHaveText|toContainText)\(\s*['\"\`][^'\"\`]*[.?]['\"\`]"`
+      The failure this prevents is a one-word copy trim failing CI and
+      costing a test edit, which every copy pass on the dashboard did
+      until 2026-12-01.
+
 ## For every change to the web app's look
 
 `docs/DESIGN-LANGUAGE.md` is the spec (DECISIONS I-837). Run these from the

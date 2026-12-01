@@ -181,7 +181,7 @@ test('a start that is refused says why and opens nothing', async ({ page }) => {
 		await expect(page.getByTestId('project-state')).toHaveText('stopped');
 		await failNext('POST', '/projects/:id/start', 'capacity');
 		await page.getByRole('button', { name: 'Open in Claude' }).click();
-		await expect(page.getByText('No capacity right now.')).toBeVisible();
+		await expect(page.getByTestId('capacity-refusal')).toBeVisible();
 		await expect(page.getByRole('button', { name: 'Open in Claude' })).toBeEnabled();
 		await page.waitForTimeout(1500);
 		expect(seen.filter((s) => s.startsWith('open'))).toEqual([]);
@@ -223,8 +223,9 @@ test('the button comes first and says once what this computer needs', async ({ p
 		const card = page.locator('section[aria-labelledby="connect-title"]');
 		const link = card.getByRole('link', { name: 'Open in Claude' });
 		await expect(link).toBeVisible();
-		const need = card.getByText('This computer needs the repose CLI and repose login, once:');
+		const need = card.locator('.oic-need');
 		await expect(need).toHaveCount(1);
+		await expect(need.locator('code')).toHaveText('repose login');
 		await expect(card.getByRole('link', { name: 'Install' })).toHaveAttribute(
 			'href',
 			'/docs/install'
@@ -252,7 +253,7 @@ test.describe('on Windows', () => {
 			await page.goto(`/projects/${p.id}`);
 			const card = page.locator('section[aria-labelledby="connect-title"]');
 			// One sentence: no flex gap round the link (ENG-233).
-			const line = card.getByText("Claude Desktop on Windows can't reach a machine yet");
+			const line = card.locator('.oic-line');
 			await expect(line).toBeVisible();
 			expect(await line.evaluate((el) => getComputedStyle(el).display)).toBe('block');
 			await expect(card.getByRole('link', { name: 'Windows' })).toHaveAttribute(
@@ -282,7 +283,7 @@ test.describe('on a phone', () => {
 			const card = page.locator('section[aria-labelledby="connect-title"]');
 			await expect(card.getByRole('list', { name: 'Connect' })).toBeVisible();
 			await expect(page.getByTestId('open-in-claude')).toHaveCount(0);
-			await expect(card.getByText('This computer needs')).toHaveCount(0);
+			await expect(card.locator('.oic-need')).toHaveCount(0);
 		} finally {
 			await destroyProject(apiURLFromEnv(), p.id);
 		}

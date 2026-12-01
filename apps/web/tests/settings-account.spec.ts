@@ -34,6 +34,9 @@ test.beforeEach(async ({ page }) => {
 	await signIn(page);
 });
 
+/** The success toasts, newest included. */
+const ok = (page: Page) => page.locator('[data-sonner-toast][data-type="success"]');
+
 /** The Settings tabs, by name. */
 const tab = (page: import('@playwright/test').Page, name: string) =>
 	page.getByRole('navigation', { name: 'Settings' }).getByRole('link', { name, exact: true });
@@ -49,7 +52,7 @@ test('settings round-trips timezone, email toggle and ntfy URL, and the test but
 	// The account's own zone shows even when the browser's list lacks it (UTC).
 	await expect(page.getByLabel('Timezone')).not.toHaveValue('');
 	await page.getByLabel('Timezone').selectOption('Europe/Berlin');
-	await expect(page.getByText('Timezone set to Europe/Berlin.')).toBeVisible();
+	await expect(ok(page).filter({ hasText: 'Europe/Berlin' })).toBeVisible();
 
 	await tab(page, 'Notifications').click();
 	await expect(page).toHaveURL('/settings/notifications');
@@ -57,16 +60,16 @@ test('settings round-trips timezone, email toggle and ntfy URL, and the test but
 	await expect(tab(page, 'Notifications')).toHaveAttribute('aria-current', 'page');
 	const emailToggle = page.getByRole('checkbox', { name: 'Email notifications' });
 	await emailToggle.uncheck();
-	await expect(page.getByText('Email notifications off.')).toBeVisible();
+	await expect(ok(page).first()).toBeVisible();
+	await expect(emailToggle).not.toBeChecked();
 
 	const save = page
 		.locator('form', { has: page.getByLabel('ntfy URL') })
 		.getByRole('button', { name: 'Save', exact: true });
 	await expect(save).toBeDisabled();
 	await page.getByLabel('ntfy URL').fill('https://ntfy.sh/repose-test');
-	await expect(page.getByText('Not saved yet.')).toBeVisible();
+	await expect(save).toBeEnabled();
 	await save.click();
-	await expect(page.getByText('ntfy URL saved.')).toBeVisible();
 	await expect(save).toBeDisabled();
 
 	await page.reload();
@@ -74,21 +77,20 @@ test('settings round-trips timezone, email toggle and ntfy URL, and the test but
 	await expect(page.getByRole('checkbox', { name: 'Email notifications' })).not.toBeChecked();
 
 	await page.getByRole('checkbox', { name: 'Email notifications' }).check();
-	await expect(page.getByText('Email notifications on.')).toBeVisible();
+	await expect(page.getByRole('checkbox', { name: 'Email notifications' })).toBeChecked();
 
 	// The outcome stays under the button, naming each channel (I-841).
 	await page.getByRole('button', { name: 'Send test' }).click();
-	await expect(page.getByTestId('test-report')).toHaveText(
-		'Test notification sent by email and ntfy.'
-	);
+	const report = page.getByTestId('test-report');
+	await expect(report).toContainText('email');
+	await expect(report).toContainText('ntfy');
+	await expect(report).not.toContainText('403');
 	// A channel that refused it is named with the reason.
 	await page.getByLabel('ntfy URL').fill('https://ntfy.sh/repose-fail');
 	await save.click();
 	await expect(save).toBeDisabled();
 	await page.getByRole('button', { name: 'Send test' }).click();
-	await expect(page.getByTestId('test-report')).toHaveText(
-		'Test notification sent by email. Not sent by ntfy (the server answered 403).'
-	);
+	await expect(report).toContainText('403');
 
 	await tab(page, 'General').click();
 	await expect(page).toHaveURL('/settings');
@@ -98,7 +100,9 @@ test('settings round-trips timezone, email toggle and ntfy URL, and the test but
 	await tab(page, 'Notifications').click();
 	await page.getByLabel('ntfy URL').fill('');
 	await save.click();
-	await expect(page.getByText('ntfy turned off.')).toBeVisible();
+	await expect(save).toBeDisabled();
+	await page.reload();
+	await expect(page.getByLabel('ntfy URL')).toHaveValue('');
 });
 
 // I-1282: the hold is a choice on the page, not a CLI-only setting
@@ -106,23 +110,25 @@ test('settings round-trips timezone, email toggle and ntfy URL, and the test but
 // reload; a refused save puts the old choice back.
 test('the hold saves on change and comes back after a reload', async ({ page }) => {
 	await page.goto('/settings/notifications');
-	const hold = page.getByLabel('A report waits before it reaches your phone');
+	// The hold's select, by its id: its label is a sentence.
+	const hold = page.locator('select#hold-seconds');
 	await expect(hold).toHaveValue('120');
-	await expect(page.getByText('A question is never held.')).toBeVisible();
 
 	await hold.selectOption('0');
-	await expect(page.getByText('Reports are sent at once.')).toBeVisible();
+	await expect(ok(page).first()).toBeVisible();
 	await page.reload();
-	await expect(page.getByLabel('A report waits before it reaches your phone')).toHaveValue('0');
+	await expect(hold).toHaveValue('0');
 
 	await failNext('PATCH', '/me', 'internal');
-	await page.getByLabel('A report waits before it reaches your phone').selectOption('600');
+	await hold.selectOption('600');
 	await expect(page.locator('[data-sonner-toast][data-type="error"]')).toBeVisible();
-	await expect(page.getByLabel('A report waits before it reaches your phone')).toHaveValue('0');
+	await expect(hold).toHaveValue('0');
 
 	// Put the fake's account back for later specs.
-	await page.getByLabel('A report waits before it reaches your phone').selectOption('120');
-	await expect(page.getByText('Hold saved.')).toBeVisible();
+	await hold.selectOption('120');
+	await expect(ok(page).first()).toBeVisible();
+	await page.reload();
+	await expect(hold).toHaveValue('120');
 	await shots(page, 'settings-notifications');
 });
 
@@ -147,18 +153,18 @@ test('Slack is added, posts to a channel, is tested and removed', async ({ page 
 		});
 	});
 	await section.getByRole('button', { name: 'Add to Slack' }).click();
-	await expect(page.getByText('Slack connected.')).toBeVisible();
+	await expect(ok(page).first()).toBeVisible();
 	expect(asked).toHaveLength(1);
 	expect(asked[0]).toMatch(/^https:\/\/slack\.com\/oauth\/v2\/authorize\?/);
 	// The result is said once: the query is gone, so a reload is quiet.
 	await expect(page).toHaveURL('/settings/notifications');
-	await expect(section.getByText('Workspace Repose')).toBeVisible();
+	await expect(section.locator('.workspace')).toHaveText('Repose');
 
 	const channel = page.getByLabel('Messages go to');
 	await expect(channel).toHaveValue('');
 	await expect(channel.locator('option')).toHaveText(['Direct message', '#general', '#agents']);
 	await channel.selectOption('#agents');
-	await expect(page.getByText('Slack messages go to #agents.')).toBeVisible();
+	await expect(ok(page).filter({ hasText: '#agents' })).toBeVisible();
 	await page.reload();
 	await expect(page.getByLabel('Messages go to')).toHaveValue('C0AGENTS01');
 
@@ -169,13 +175,14 @@ test('Slack is added, posts to a channel, is tested and removed', async ({ page 
 	await expect(page.getByLabel('Messages go to')).toHaveValue('C0AGENTS01');
 
 	await page.getByRole('button', { name: 'Send test' }).click();
-	await expect(page.getByTestId('test-report')).toContainText(/sent by .*Slack\./);
+	await expect(page.getByTestId('test-report')).toContainText('Slack');
 	await shots(page, 'settings-slack-on', '#slack');
 
 	// Remove asks first, since it uninstalls the app from the workspace.
 	await section.getByRole('button', { name: 'Remove…' }).click();
 	const confirm = page.getByTestId('confirm-remove-slack');
-	await expect(confirm).toHaveText(/Remove Slack\? The Repose app is uninstalled from Repose\./);
+	// The question names the workspace the app leaves.
+	await expect(confirm).toContainText('Repose');
 	await expect(confirm.getByRole('button', { name: 'Keep it' })).toBeFocused();
 	await shots(page, 'settings-slack-remove', '#slack');
 	await confirm.getByRole('button', { name: 'Keep it' }).click();
@@ -183,20 +190,18 @@ test('Slack is added, posts to a channel, is tested and removed', async ({ page 
 	await expect(section.getByRole('button', { name: 'Remove…' })).toBeFocused();
 	await section.getByRole('button', { name: 'Remove…' }).click();
 	await confirm.getByRole('button', { name: 'Remove', exact: true }).click();
-	await expect(page.getByText('Slack removed.')).toBeVisible();
+	await expect(ok(page).first()).toBeVisible();
 	await expect(section.getByRole('button', { name: 'Add to Slack' })).toBeVisible();
-	await expect(section.getByText('Workspace Repose')).toBeHidden();
+	await expect(section.locator('.workspace')).toHaveCount(0);
 });
 
 test("Slack's answer when it was not added is one line, said once", async ({ page }) => {
-	for (const [result, text] of [
-		['cancelled', 'Slack was not added.'],
-		['expired', 'The Add to Slack link expired. Try again.'],
-		['failed', 'Slack refused the install. Try again.'],
-		['unavailable', 'Slack is not set up on this server.']
-	] as const) {
+	for (const result of ['cancelled', 'expired', 'failed', 'unavailable']) {
 		await page.goto(`/settings/notifications?slack=${result}`);
-		await expect(page.getByTestId('slack-return')).toHaveText(text);
+		await expect(page.getByTestId('slack-return')).toBeVisible();
+		// One line, not a toast as well.
+		await expect(page.getByTestId('slack-return')).toHaveCount(1);
+		await expect(ok(page)).toHaveCount(0);
 		await expect(page).toHaveURL('/settings/notifications');
 	}
 	await shots(page, 'settings-slack-unavailable', '#slack');
@@ -220,7 +225,7 @@ test('a Slack install that stopped working offers Add to Slack again', async ({ 
 	});
 	await page.goto('/settings/notifications');
 	const section = page.locator('#slack');
-	await expect(section.getByText(/^broken since \d{4}-\d\d-\d\d$/)).toBeVisible();
+	await expect(section.locator('.hk-badge--warn')).toContainText('2026-11-20');
 	await expect(section.getByRole('button', { name: 'Add to Slack again' })).toBeVisible();
 	await expect(section.getByRole('combobox')).toHaveCount(0);
 	await expect(section.getByRole('button', { name: 'Remove…' })).toBeVisible();
@@ -254,7 +259,7 @@ test('leaving Notifications with an unsaved ntfy URL asks first', async ({ page 
 		.getByRole('navigation', { name: 'Dashboard' })
 		.getByRole('link', { name: /^Projects\b/ });
 	await projects.click();
-	const ask = page.getByRole('alert').filter({ hasText: 'The ntfy URL is not saved.' });
+	const ask = page.getByRole('alert').filter({ has: page.getByRole('button', { name: 'Stay' }) });
 	await expect(ask).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Stay' })).toBeFocused();
 	await page.getByRole('button', { name: 'Stay' }).click();
@@ -286,7 +291,9 @@ test('leaving machine.nix unsaved for another tab asks first', async ({ page }) 
 	await expect(nix.getByText('Unsaved changes')).toBeVisible();
 
 	await tab(page, 'Secrets').click();
-	const nixAsk = nix.getByRole('alert').filter({ hasText: 'machine.nix is not saved.' });
+	const nixAsk = nix
+		.getByRole('alert')
+		.filter({ has: page.getByRole('button', { name: 'Stay', exact: true }) });
 	await expect(nixAsk).toBeVisible();
 	await expect(nixAsk.getByRole('button', { name: 'Stay', exact: true })).toBeFocused();
 	await nixAsk.getByRole('button', { name: 'Leave', exact: true }).click();
@@ -416,7 +423,8 @@ test('the Settings tabs fit a phone and hold still between tabs', async ({ page 
 
 test('account deletion requires typing the exact handle', async ({ page }) => {
 	await page.goto('/settings');
-	await expect(page.getByText('Everything, including snapshots, is deleted 30 days')).toBeVisible();
+	// How long the account is kept before it is deleted.
+	await expect(page.locator('#delete-account')).toContainText('30 days');
 
 	// The field opens in place of its button and takes the focus; Keep it
 	// closes it and gives the focus back (I-386, I-837).
@@ -445,11 +453,8 @@ test('account deletion requires typing the exact handle', async ({ page }) => {
 test('revoking certificates requires typing the exact handle', async ({ page }) => {
 	await page.goto('/settings');
 	const panel = page.locator('#revoke-certs');
-	await expect(
-		panel.getByText(
-			'The connections your certificates opened close within 30 seconds, on any device.'
-		)
-	).toBeVisible();
+	// How soon open connections close.
+	await expect(panel).toContainText('30 seconds');
 
 	const open = panel.getByRole('button', { name: 'Revoke certificates…', exact: true });
 	await open.click();
@@ -467,7 +472,7 @@ test('revoking certificates requires typing the exact handle', async ({ page }) 
 	await go.click();
 
 	// The count is the api's answer; a fresh account holds none.
-	await expect(page.getByText(/^\d+ certificates? revoked\.$/)).toBeVisible();
+	await expect(ok(page).filter({ hasText: /\d+/ })).toBeVisible();
 	await expect(open).toBeVisible();
 	await expect(page).toHaveURL('/settings');
 });
@@ -480,8 +485,9 @@ test('a failed revoke is one toast and the panel stays open', async ({ page }) =
 	await fail('POST', '/certs/revoke', 'internal');
 	try {
 		await panel.getByRole('button', { name: 'Revoke certificates', exact: true }).click();
-		await expect(page.getByText('Could not revoke the certificates.')).toBeVisible();
-		await expect(page.getByText('Could not revoke the certificates.')).toHaveCount(1);
+		const failed = page.locator('[data-sonner-toast][data-type="error"]');
+		await expect(failed).toBeVisible();
+		await expect(failed).toHaveCount(1);
 		await expect(panel.getByLabel(/to confirm/)).toBeVisible();
 	} finally {
 		await unfail('POST', '/certs/revoke');

@@ -77,7 +77,7 @@ test('a frozen machine is marked in the list and on its page', async ({ page }) 
 		await page.goto('/projects');
 		const cell = stateCell(page, p.name);
 		await expect(cell).toContainText('frozen');
-		await expect(cell).toContainText('for 30m');
+		await expect(cell).toContainText('30m');
 		await expect(page.locator('[data-frozen]')).not.toHaveCount(0);
 
 		await page.goto(`/projects/${p.id}`);
@@ -87,7 +87,7 @@ test('a frozen machine is marked in the list and on its page', async ({ page }) 
 		// How long, on the status line beside the word, not in a band of its
 		// own (I-841's status line; the band was the mock's).
 		const since = page.getByTestId('frozen');
-		await expect(since).toHaveText('for 30m');
+		await expect(since).toHaveText(/\b30m\b/);
 		const status = page.locator('.project-meta .status');
 		expect(await marks(status)).toEqual({ frozen: 1, unused: 0 });
 		// It says how long and stops: what wakes it is the docs' answer,
@@ -122,7 +122,7 @@ test('a paused machine is marked without frost in the list and on its page', asy
 		await page.goto('/projects');
 		const cell = stateCell(page, p.name);
 		await expect(cell).toContainText('paused');
-		await expect(cell).toContainText('for 12m');
+		await expect(cell).toContainText('12m');
 		await expect(cell).not.toContainText('frozen');
 		await expect(cell.locator('[data-paused]')).toHaveCount(1);
 		await expect(page.locator('[data-frozen]')).toHaveCount(0);
@@ -130,7 +130,7 @@ test('a paused machine is marked without frost in the list and on its page', asy
 
 		await page.goto(`/projects/${p.id}`);
 		await expect(page.getByTestId('project-state')).toHaveText('paused');
-		await expect(page.getByTestId('frozen')).toHaveText('for 12m');
+		await expect(page.getByTestId('frozen')).toHaveText(/\b12m\b/);
 		await expect(page.getByTestId('machine-card').locator('.hk-meter-ice')).toHaveCount(0);
 		await shots(page, 'paused-project');
 		await page.goto('/projects');
@@ -170,14 +170,14 @@ test('a frozen and unused machine shows the freeze alone at 1440 and at 390', as
 		await page.setViewportSize({ width: 1440, height: 900 });
 		await page.goto('/projects');
 		const cell = stateCell(page, p.name);
-		await expect(cell).toContainText('for 42m');
+		await expect(cell).toContainText('42m');
 		await expect(cell).not.toContainText('unused');
 		expect(await marks(cell)).toEqual({ frozen: 1, unused: 0 });
 
 		await page.setViewportSize({ width: 390, height: 844 });
 		await page.goto('/projects');
 		const stacked = stackedRow(page, p.name);
-		await expect(stacked).toContainText('for 42m');
+		await expect(stacked).toContainText('42m');
 		await expect(stacked).not.toContainText('unused');
 		expect(await marks(stacked)).toEqual({ frozen: 1, unused: 0 });
 		await shots(page, 'frozen-list');

@@ -56,7 +56,7 @@ test('no card without a pending question; an option button answers', async ({ pa
 	await expect(card.locator('.hk-badge')).toHaveCount(0);
 	const row = card.getByTestId('question');
 	await expect(row).toContainText('claude');
-	await expect(row).toContainText('asked just now');
+	await expect(row).toContainText('just now');
 	await expect(row.getByText('Drop the legacy sessions table?')).toBeVisible();
 	// Short enough for 3 lines: no Show all.
 	await expect(row.getByRole('button', { name: 'Show all' })).toHaveCount(0);
@@ -98,13 +98,13 @@ test('a free-text question takes a typed answer; Dismiss dismisses', async ({ pa
 	// Two minutes left: the row says so. Typing holds the question open
 	// (I-1242): the api moves its expiry five minutes out, and the row
 	// follows the api's answer.
-	await expect(first).toContainText(/expires in [12]m/);
+	await expect(first.getByTestId('question-expiry')).toContainText(/\b[12]m\b/);
 	// Shift+Enter breaks a line; Enter sends.
 	await field.fill('4173');
 	// Exactly 5m, on a fast machine or a slow one: the row reads the clock
 	// when the api's new deadline arrives, rather than measuring it against
 	// a tick up to 30 s old, which rounded up to "6m" (CI 44459107926).
-	await expect(first).toContainText('expires in 5m');
+	await expect(first.getByTestId('question-expiry')).toContainText(/\b5m\b/);
 	// And the deadline the row is drawing is the api's own.
 	const held = (await questionsOf(p.id)).find((x) => x.id === q1.id);
 	expect(new Date(held!.expires_at).getTime() - Date.now()).toBeGreaterThan(4 * 60_000);
@@ -119,7 +119,6 @@ test('a free-text question takes a typed answer; Dismiss dismisses', async ({ pa
 	await expect(second.getByLabel('Your answer')).toBeFocused();
 
 	const dismiss = second.getByRole('button', { name: 'Dismiss the question from pi' });
-	await expect(dismiss).toHaveAttribute('title', 'The agent stops waiting');
 	await expect(dismiss).toHaveText('Dismiss');
 	await dismiss.click();
 	await expect(second.getByTestId('question-outcome')).toHaveText('Dismissed');
@@ -153,12 +152,13 @@ test('a question answered in the terminal says so, then leaves', async ({ page }
 	await closeQuestion(q2.id, 'withdrawn');
 	// The card's poll finds both gone and asks the api how they closed.
 	await page.clock.runFor(10_500);
-	await expect(
-		card.getByTestId('question').filter({ hasText: 'terminal' }).getByTestId('question-outcome')
-	).toHaveText('Answered in the terminal');
-	await expect(
-		card.getByTestId('question').filter({ hasText: 'Withdrawn' }).getByTestId('question-outcome')
-	).toHaveText('Withdrawn by the agent');
+	const viaTerminal = card.locator(`[data-qid="${q1.id}"]`);
+	await expect(viaTerminal).toHaveAttribute('data-state', 'answered');
+	await expect(viaTerminal.getByTestId('question-outcome')).toContainText('terminal');
+	const withdrawn = card.locator(`[data-qid="${q2.id}"]`);
+	await expect(withdrawn).toHaveAttribute('data-state', 'cancelled');
+	await expect(withdrawn.getByTestId('question-outcome')).toBeVisible();
+	await expect(withdrawn.getByTestId('question-outcome')).not.toHaveText('Dismissed');
 	await page.clock.runFor(8_500);
 	await expect(page.getByTestId('questions')).toHaveCount(0);
 });
@@ -176,8 +176,10 @@ test('a question the api closed with no source does not say you dismissed it', a
 	// asker_gone, interrupted and a machine stop are a plain cancel (I-690).
 	await closeQuestion(q.id, 'asker_gone');
 	await page.clock.runFor(10_500);
-	await expect(card.getByTestId('question').getByTestId('question-outcome')).toHaveText(
-		'The agent stopped waiting'
+	await expect(card.getByTestId('question')).toHaveAttribute('data-state', 'cancelled');
+	await expect(card.getByTestId('question').getByTestId('question-outcome')).toBeVisible();
+	await expect(card.getByTestId('question').getByTestId('question-outcome')).not.toHaveText(
+		'Dismissed'
 	);
 });
 
@@ -220,8 +222,8 @@ test('a row closed elsewhere holds its place and focus until its line arrives', 
 	await expect(field).toBeFocused();
 
 	release();
-	await expect(card.locator(`[data-qid="${q2.id}"]`).getByTestId('question-outcome')).toHaveText(
-		'Answered in the terminal'
+	await expect(card.locator(`[data-qid="${q2.id}"]`).getByTestId('question-outcome')).toContainText(
+		'terminal'
 	);
 	await expect(card.locator(`[data-qid="${q1.id}"] textarea`)).toBeFocused();
 });
@@ -244,7 +246,9 @@ test('a long question is clamped with Show all; older ones from one window fold'
 	// Two waiting, one row: the older is folded under the newer.
 	await expect(card.getByRole('heading', { name: 'Waiting on you' })).toBeVisible();
 	await expect(card.getByTestId('question')).toHaveCount(1);
-	await expect(card).toContainText('1 earlier question from claude');
+	const fold = card.getByTestId('question-fold');
+	await expect(fold).toContainText('1');
+	await expect(fold).toContainText('claude');
 
 	const row = card.getByTestId('question');
 	const text = row.getByText(/^Sentence 1 /);
@@ -283,9 +287,11 @@ test('the fold names the window only where its row does', async ({ page }) => {
 	await page.goto(`/projects/${p.id}`);
 	const card = page.getByTestId('questions');
 	const row = card.getByTestId('question');
-	const fold = card.getByText(/earlier question from/);
+	const fold = card.getByTestId('question-fold');
 	await expect(row).toContainText('shell');
-	await expect(fold).toHaveText(/^1 earlier question from claude\s·\sshell$/);
+	await expect(fold).toContainText('1');
+	await expect(fold).toContainText('claude');
+	await expect(fold).toContainText('shell');
 
 	await page.setViewportSize({ width: 390, height: 844 });
 	await expect(row.getByText('shell')).toBeHidden();
@@ -301,12 +307,12 @@ test('the expiry shows only in its last 10 minutes, in its own words', async ({ 
 	await addQuestion(p.id, { agent: 'codex', text: 'Later?', timeout_s: 3600 });
 	await page.goto(`/projects/${p.id}`);
 	const card = page.getByTestId('questions');
-	await expect(card.getByTestId('question').filter({ hasText: 'Soon?' })).toContainText(
-		'expires in 9m'
-	);
-	await expect(card.getByTestId('question').filter({ hasText: 'Later?' })).not.toContainText(
-		'expires'
-	);
+	await expect(
+		card.getByTestId('question').filter({ hasText: 'Soon?' }).getByTestId('question-expiry')
+	).toContainText(/\b9m\b/);
+	await expect(
+		card.getByTestId('question').filter({ hasText: 'Later?' }).getByTestId('question-expiry')
+	).toHaveCount(0);
 });
 
 test('the Agents card shows running for a heuristic-only agent and tolerates an unknown state', async ({
@@ -497,7 +503,6 @@ test('/questions groups by project and answers in place', async ({ page }) => {
 	await row.getByRole('button', { name: 'keep', exact: true }).click();
 	await expect(row.getByTestId('question-outcome')).toHaveText('Answered keep');
 	const answered = page.getByRole('region', { name: 'Answered' });
-	await expect(answered).toContainText('Last 7 days');
 	const done = answered.locator(`[data-qid="${qb.id}"]`);
 	await expect(done.getByTestId('answered-outcome')).toHaveText('keep');
 	await expect(done).toContainText('Keep the cache dir?');
@@ -542,10 +547,15 @@ test('Answered names each outcome and where it came from', async ({ page }) => {
 		route.fulfill({ json: { questions: all } })
 	);
 	await page.goto('/questions');
-	await expect(page.getByTestId('questions-empty')).toHaveText('No questions waiting.');
+	await expect(page.getByTestId('questions-empty')).toBeVisible();
 	await expect(page).toHaveTitle('Questions · repose');
 	const outcomes = page.getByRole('region', { name: 'Answered' }).getByTestId('answered-outcome');
-	await expect(outcomes).toHaveText(['yes · by email', 'Answered in the terminal', 'Dismissed']);
+	// The 8-day-old one is past the last 7 days.
+	await expect(outcomes).toHaveCount(3);
+	await expect(outcomes.nth(0)).toContainText('yes');
+	await expect(outcomes.nth(0)).toContainText('email');
+	await expect(outcomes.nth(1)).toContainText('terminal');
+	await expect(outcomes.nth(2)).toHaveText('Dismissed');
 	// A project not in the account's list keeps its name, unlinked.
 	await expect(
 		page.getByRole('region', { name: 'Answered' }).getByRole('link', { name: 'alpha' })
@@ -714,10 +724,10 @@ test('agents at a terminal prompt wait on you on /questions, in the count and th
 	await expect(card.getByRole('heading', { name: 'Waiting on you' })).toBeVisible();
 	await expect(card.getByTestId('questions-empty')).toHaveCount(0);
 	const section = card.getByTestId('at-prompt');
-	await expect(section).toContainText('At a prompt in their terminal');
-	const row = section.getByRole('listitem').filter({ hasText: 'on prompt-app' });
+	await expect(section).toBeVisible();
+	const row = section.getByRole('listitem').filter({ hasText: 'prompt-app' });
 	await expect(row).toHaveCount(1);
-	await expect(row).toContainText('claude-2 on prompt-app');
+	await expect(row).toContainText('claude-2');
 	await expect(row.getByRole('link', { name: 'Answer in Messages' })).toHaveAttribute(
 		'href',
 		`/projects/${p.id}?to=claude-2#messages`
@@ -772,16 +782,19 @@ test('an agent outside any terminal at a prompt is answered where a message reac
 	const section = page.getByTestId('questions').getByTestId('at-prompt');
 	const desk = section
 		.getByRole('listitem')
-		.filter({ hasText: 'claude (no terminal) on prompt-desk' });
+		.filter({ has: page.locator('a[href*="to=a5d1e2f3a4b5c6d7e"]') });
+	await expect(desk).toHaveCount(1);
+	await expect(desk).toContainText('prompt-desk');
 	await expect(desk.getByRole('link', { name: 'Answer in Messages' })).toHaveAttribute(
 		'href',
 		`/projects/${p.id}?to=a5d1e2f3a4b5c6d7e#messages`
 	);
 	const gem = section
 		.getByRole('listitem')
-		.filter({ hasText: 'gemini (no terminal) on prompt-desk' });
+		.filter({ hasText: 'gemini' })
+		.filter({ hasText: 'prompt-desk' });
+	await expect(gem).toHaveCount(1);
 	await expect(gem.getByRole('link')).toHaveCount(0);
-	await expect(gem).toContainText('Answer it where it runs.');
 
 	await desk.getByRole('link', { name: 'Answer in Messages' }).click();
 	await expect(page).toHaveURL(new RegExp(`/projects/${p.id}\\?to=a5d1e2f3a4b5c6d7e#messages$`));

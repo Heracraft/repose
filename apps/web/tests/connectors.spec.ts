@@ -78,7 +78,8 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await page.getByLabel('Coolify address').fill('https://dash.example.com');
 	await page.getByLabel('Token').fill('bad-token');
 	await page.getByRole('button', { name: 'Connect' }).click();
-	await expect(page.getByTestId('connect-error')).toContainText('Coolify refused the token');
+	await expect(page.getByTestId('connect-error')).toBeVisible();
+	await expect(page).toHaveURL('/settings/connectors/connect/coolify');
 	await shots(page, 'connect-coolify-refused');
 	await page.getByLabel('Token').fill('cool-tok-1');
 	await page.getByRole('button', { name: 'Connect' }).click();
@@ -138,10 +139,11 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 		.click();
 	await page.getByLabel('New token').fill('bad-again');
 	await page.getByRole('button', { name: 'Replace', exact: true }).click();
-	await expect(page.getByText('Coolify refused the token')).toBeVisible();
+	await expect(page.getByRole('alert')).toBeVisible();
 	await page.getByLabel('New token').fill('cool-tok-2');
 	await page.getByRole('button', { name: 'Replace', exact: true }).click();
-	await expect(page.getByText('Token replaced.')).toBeVisible();
+	await expect(page.locator('[data-sonner-toast][data-type="success"]')).toBeVisible();
+	await expect(page.getByLabel('New token')).toHaveCount(0);
 	const envDefault = page.getByTestId('env-default');
 	await expect(envDefault).toBeChecked();
 	await envDefault.uncheck();
@@ -151,8 +153,12 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	// The project list and a standing grant.
 	await page.getByLabel('Only some projects may use it').check();
 	await page.getByTestId('project-list').getByLabel(p.name).check();
+	const savedProjects = page.waitForResponse(
+		(r) =>
+			r.request().method() === 'PUT' && r.url().endsWith('/me/connectors/coolify-prod/projects')
+	);
 	await page.getByRole('button', { name: 'Save projects' }).click();
-	await expect(page.getByText('Saved.')).toBeVisible();
+	expect((await savedProjects).ok()).toBe(true);
 	await page.getByLabel('Project', { exact: true }).selectOption(p.id);
 	await page.getByRole('button', { name: 'Add', exact: true }).click();
 	await expect(page.getByTestId('standing')).toContainText(p.name);
@@ -162,12 +168,11 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	// P2-1, P2-2).
 	await page.getByTestId('project-list').getByLabel(p.name).uncheck();
 	await page.getByRole('button', { name: 'Save projects' }).click();
-	await expect(page.getByText('Tick at least one project')).toBeVisible();
+	await expect(page.getByRole('alert')).toBeVisible();
+	await expect(page.getByTestId('confirm-narrow')).toHaveCount(0);
 	await page.getByTestId('project-list').getByLabel(p2.name).check();
 	await page.getByRole('button', { name: 'Save projects' }).click();
-	await expect(page.getByTestId('confirm-narrow')).toContainText(
-		`Standing grants pause for ${p.name}`
-	);
+	await expect(page.getByTestId('confirm-narrow')).toContainText(p.name);
 	await shots(page, 'narrow-confirm', page.getByTestId('confirm-narrow'));
 	await page.getByRole('button', { name: 'Keep them' }).click();
 	await page.getByTestId('project-list').getByLabel(p2.name).uncheck();
@@ -192,7 +197,9 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	// Broken, with its fix.
 	await admin('/connector', { name: 'coolify-prod', broken: true });
 	await page.reload();
-	await expect(page.getByTestId('connector-broken')).toContainText('refused the token');
+	await expect(
+		page.getByTestId('connector-broken').getByRole('button', { name: 'Replace token' })
+	).toBeVisible();
 	await shots(page, 'broken');
 	await page.getByTestId('connector-broken').getByRole('button', { name: 'Replace token' }).click();
 	await page.getByLabel('New token').fill('cool-tok-3');
@@ -202,8 +209,9 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	// Not on this host.
 	await admin('/connector', { project_id: p.id, not_on_this_host: true });
 	await page.goto(`/projects/${p.id}`);
-	await expect(card.getByTestId('project-connector-coolify-prod')).toContainText(
-		'Does not work on machines on this host yet'
+	await expect(card.getByTestId('project-connector-coolify-prod')).toHaveAttribute(
+		'data-state',
+		'not_on_this_host'
 	);
 	await shots(page, 'not-on-this-host', card);
 	await admin('/connector', { project_id: p.id, not_on_this_host: false });
@@ -219,7 +227,6 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await page.goto('/questions');
 	const row = page.locator(`[data-qid="${q.id}"]`);
 	await expect(row.getByTestId('question-grant')).toContainText('grafana');
-	await expect(row.getByTestId('question-grant')).toContainText('First grant');
 	await shots(page, 'grant-question', row);
 	await row.getByTestId('question-grant-yes').click();
 	await expect(page.getByText('Granted grafana').first()).toBeVisible();

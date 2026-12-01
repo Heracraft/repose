@@ -156,7 +156,7 @@ test('a cancelled or failed sign-in shows a toast and stays on the landing page'
 	page
 }) => {
 	await page.goto('/?error=access_denied');
-	await expect(page.getByText('Sign-in was cancelled or failed; try again.')).toBeVisible();
+	await expect(page.locator('[data-sonner-toast][data-type="error"]')).toBeVisible();
 	await expect(page).toHaveURL('/');
 });
 
@@ -282,8 +282,8 @@ test.describe('with JavaScript disabled', () => {
 		// The dashboard itself is a client-rendered SPA, so this is where a
 		// scriptless visitor stops, and the page says so rather than
 		// waiting for ever.
-		await expect(page.getByText('The dashboard needs JavaScript.')).toBeVisible();
-		await expect(page.getByText('Signing in…')).toBeHidden();
+		await expect(page.locator('.scriptless')).toBeVisible();
+		await expect(page.locator('.signing')).toBeHidden();
 
 		// One flow per cookie: /callback spends it whether or not the
 		// exchange worked, so no code can be put through it twice.
@@ -313,12 +313,16 @@ test('a signed-out visitor on a dashboard page is told, and comes back to it', a
 	).toBeVisible();
 	// And a word, naming the page they asked for, which is also how they
 	// can see it was not thrown away.
-	await expect(page.getByText('Sign in to open /projects.')).toBeVisible();
+	await expect(
+		page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: '/projects' })
+	).toBeVisible();
 
 	// Signing in from here comes back to it rather than to /projects by
 	// luck: /settings is a page the sign-in link itself may not name.
 	await page.goto('/settings/hosts');
-	await expect(page.getByText('Sign in to open /settings/hosts.')).toBeVisible();
+	await expect(
+		page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: '/settings/hosts' })
+	).toBeVisible();
 	await page
 		.getByRole('navigation', { name: 'Site' })
 		.getByRole('link', { name: 'Sign in', exact: true })
