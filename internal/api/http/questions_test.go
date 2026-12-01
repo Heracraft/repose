@@ -12,6 +12,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/heracraft/repose/internal/api/apitest"
+	httpapi "github.com/heracraft/repose/internal/api/http"
 	"github.com/heracraft/repose/internal/api/notify"
 	"github.com/heracraft/repose/internal/api/store"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
@@ -28,7 +30,12 @@ type askEnv struct {
 
 func newAskEnv(t *testing.T, login string) *askEnv {
 	t.Helper()
-	e := newEnv(t)
+	return newAskEnvOpts(t, login, apitest.Options{})
+}
+
+func newAskEnvOpts(t *testing.T, login string, o apitest.Options) *askEnv {
+	t.Helper()
+	e := newEnvOpts(t, &httpapi.RateLimits{General: 10000, Certs: 10000, Config: 10000}, nil, o)
 	tok := e.signIn(t, "sub-"+login, login)
 	var uid uuid.UUID
 	if err := e.h.Pool.QueryRow(e.h.Ctx, "select id from users where logto_sub = $1", "sub-"+login).Scan(&uid); err != nil {

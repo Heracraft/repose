@@ -6,11 +6,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/heracraft/repose/internal/api/apitest"
+	"github.com/heracraft/repose/internal/api/connectors"
 	"github.com/heracraft/repose/internal/api/notify"
 	"github.com/heracraft/repose/internal/api/oidc"
 	"github.com/heracraft/repose/internal/api/questions"
@@ -213,15 +216,20 @@ func TestConnectorRoutesAndGrantQuestions(t *testing.T) {
 // start, at every 30-minute federation token; a resent command_id gets
 // the stored result.
 func TestUpdateConnectorsPushSites(t *testing.T) {
-	a := newAskEnv(t, "cnpush")
-	pid := a.p.ID.String()
-	guest := a.p.GuestID.String()
+	// The clock and the issuer go in before the engine starts: the engine
+	// reads them from its own goroutine.
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	now := func() time.Time { return time.Unix(0, clock.Load()) }
 	signer, _ := oidc.NewLocalSigner("k")
 	iss := oidc.New("https://id.repose.test", signer)
-	a.h.Connectors.Issuer = iss
-	var clock = time.Now()
-	a.h.Connectors.Now = func() time.Time { return clock }
-	iss.Now = a.h.Connectors.Now
+	iss.Now = now
+	a := newAskEnvOpts(t, "cnpush", apitest.Options{Connectors: func(s *connectors.Service) {
+		s.Issuer = iss
+		s.Now = now
+	}})
+	pid := a.p.ID.String()
+	guest := a.p.GuestID.String()
 	r := a.do(t, a.tok, "POST", "/me/connectors", map[string]any{"kind": "aws", "inputs": map[string]string{"viewer_role_arn": "arn:aws:iam::123456789012:role/v"}})
 	if r.status != 201 {
 		t.Fatalf("aws: %d %s", r.status, r.raw)
@@ -242,7 +250,7 @@ func TestUpdateConnectorsPushSites(t *testing.T) {
 	}
 	tok1 := string(set[0].Files[0].Value)
 	// 26 minutes on, the tick pushes a fresh token; the env is unchanged.
-	clock = clock.Add(26 * time.Minute)
+	clock.Add(int64(26 * time.Minute))
 	if err := a.h.Connectors.Tick(a.h.Ctx); err != nil {
 		t.Fatal(err)
 	}

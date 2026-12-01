@@ -99,6 +99,10 @@ type Options struct {
 	FakeOpts   fakehostd.Options
 	// NoHost skips registering and connecting the fake host.
 	NoHost bool
+	// Connectors, when set, changes the connectors service before the
+	// engine starts, so a test's clock or issuer is in place before any
+	// goroutine reads them (a field set later is a data race).
+	Connectors func(*connectors.Service)
 }
 
 // New assembles a harness on a fresh database.
@@ -156,6 +160,9 @@ func New(t *testing.T, o Options) *Harness {
 			}
 			return e.Enqueue(ctx, pool, ops.NewOp{Kind: ops.KindUpdateConnectors, ProjectID: &pid, Phases: ops.PlanUpdateConnectors()}, true)
 		}}
+	if o.Connectors != nil {
+		o.Connectors(h.Connectors)
+	}
 	h.Questions.Grants = h.Connectors
 	h.Events.SetConnectorAuth(h.Connectors.GuestAuthFailed)
 	h.HostMgr.SetHandlers(hostmgr.Handlers{

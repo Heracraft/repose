@@ -375,6 +375,14 @@ test('a short question with options answers on its own line at 1440', async ({ p
 });
 
 /** Narrows the account's pending list to these questions; the suite shares one account. */
+// onlyPending's handlers outlive a test's assertions; a request in flight
+// as the context closes made route.fetch() throw before isClosed() was
+// true (CI 46555648817, main 2dd7bd369). Unrouting before teardown drops
+// those, and a route failure during a live test still fails.
+test.afterEach(async ({ page }) => {
+	await page.unrouteAll({ behavior: 'ignoreErrors' });
+});
+
 async function onlyPending(page: Page, ids: string[]) {
 	// Agents at a terminal prompt count with the questions (I-1744); other
 	// files' machines may have some, so the list shows none here.
