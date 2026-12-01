@@ -84,7 +84,13 @@ func newEnvLimits(t *testing.T, limits *httpapi.RateLimits) *env {
 // webhook handler in this way).
 func newEnvWith(t *testing.T, limits *httpapi.RateLimits, tweak func(*httpapi.Deps)) *env {
 	t.Helper()
-	h := apitest.New(t, apitest.Options{})
+	return newEnvOpts(t, limits, tweak, apitest.Options{})
+}
+
+// newEnvOpts is newEnvWith with the harness's options.
+func newEnvOpts(t *testing.T, limits *httpapi.RateLimits, tweak func(*httpapi.Deps), o apitest.Options) *env {
+	t.Helper()
+	h := apitest.New(t, o)
 	lf := logto.New(aud)
 	t.Cleanup(lf.Close)
 	logs := &bytes.Buffer{}
