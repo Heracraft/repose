@@ -98,7 +98,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(page).toHaveURL('/settings/connectors/grafana');
 
 	// AWS: no role fields at connect; saved in setup with the template per
-	// scope; the ARNs go in with Change details once the roles trust it.
+	// scope.
 	await page.goto('/settings/connectors/connect/aws');
 	await expect(page.getByLabel(/Viewer role ARN/)).toHaveCount(0);
 	await expect(page.getByRole('listitem').first()).toBeVisible();
@@ -114,12 +114,19 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 		'download',
 		'repose-aws.yaml'
 	);
+	// The steps are numbered on one screen, the ARN fields in the last; a
+	// failed check's error clears once the roles are saved and work.
+	await expect(page.getByTestId('aws-steps').getByRole('listitem')).toHaveCount(4);
+	await page.getByRole('button', { name: 'Check again' }).click();
+	await expect(page.getByTestId('check-note')).toBeVisible();
 	await admin('/connector', { name: 'aws', check_passes: true });
-	await page.getByRole('button', { name: 'Change details' }).click();
-	await page.getByLabel('viewer role arn').fill('arn:aws:iam::123456789012:role/repose-viewer');
-	await page.getByLabel('editor role arn').fill('arn:aws:iam::123456789012:role/repose-editor');
-	await page.getByRole('button', { name: 'Save and check' }).click();
+	const arns = page.getByTestId('arns-form');
+	await arns.getByLabel(/viewer role arn/i).fill('arn:aws:iam::123456789012:role/repose-viewer');
+	await arns.getByLabel(/editor role arn/i).fill('arn:aws:iam::123456789012:role/repose-editor');
+	await arns.getByRole('button').click();
 	await expect(page.getByTestId('connector-broken')).toHaveCount(0);
+	await expect(page.getByTestId('check-note')).toHaveCount(0);
+	await expect(page.getByTestId('arns-ok')).toBeVisible();
 
 	// The list with status.
 	await page.goto('/settings/connectors');
@@ -150,7 +157,11 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(envDefault).not.toBeChecked();
 	await envDefault.check();
 
-	// The project list and a standing grant.
+	// The project list and a standing grant: a summary until Change, the
+	// list only while changing, closed by Save.
+	await expect(page.getByTestId('project-list')).toHaveCount(0);
+	const projSummary = page.getByTestId('projects-summary');
+	await projSummary.getByRole('button', { name: 'Change' }).click();
 	await page.getByLabel('Only some projects may use it').check();
 	await page.getByTestId('project-list').getByLabel(p.name).check();
 	const savedProjects = page.waitForResponse(
@@ -159,6 +170,8 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	);
 	await page.getByRole('button', { name: 'Save projects' }).click();
 	expect((await savedProjects).ok()).toBe(true);
+	await expect(page.getByTestId('project-list')).toHaveCount(0);
+	await expect(projSummary).toContainText(p.name);
 	await page.getByLabel('Project', { exact: true }).selectOption(p.id);
 	await page.getByRole('button', { name: 'Add', exact: true }).click();
 	await expect(page.getByTestId('standing')).toContainText(p.name);
@@ -166,6 +179,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	// Narrowing to no project is refused; leaving the project off asks
 	// first, naming the standing grant it pauses (customer review rv-web
 	// P2-1, P2-2).
+	await projSummary.getByRole('button', { name: 'Change' }).click();
 	await page.getByTestId('project-list').getByLabel(p.name).uncheck();
 	await page.getByRole('button', { name: 'Save projects' }).click();
 	await expect(page.getByRole('alert')).toBeVisible();
