@@ -560,10 +560,6 @@
 						{/if}
 					{/if}
 				{:else}
-					<p class="slack-what">
-						A direct message, or a channel you choose, for each notification. Questions are answered
-						with their buttons.
-					</p>
 					{@render addButton('Add to Slack')}
 				{/if}
 				{#if slack && confirmingSlackRemove}

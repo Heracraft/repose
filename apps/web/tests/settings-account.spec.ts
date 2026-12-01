@@ -135,11 +135,7 @@ test('Slack is added, posts to a channel, is tested and removed', async ({ page 
 	await page.goto('/settings/notifications');
 	const section = page.locator('#slack');
 	await expect(section.getByRole('heading', { level: 2, name: 'Slack' })).toBeVisible();
-	await expect(
-		section.getByText(
-			'A direct message, or a channel you choose, for each notification. Questions are answered with their buttons.'
-		)
-	).toBeVisible();
+	await expect(section.getByRole('button', { name: 'Add to Slack' })).toBeVisible();
 	await shots(page, 'settings-slack-off', '#slack');
 
 	const asked: string[] = [];

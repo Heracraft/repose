@@ -273,8 +273,7 @@
 					Laptops may copy their gh login
 				</label>
 				<p class="field-note">
-					Turned off, each laptop stops within an hour. Turning it back on lets a laptop copy again
-					only where that laptop still has <code>gh</code> on its own list.
+					Turned off, your machines lose the copied gh login within an hour.
 				</p>
 			</div>
 		</section>
