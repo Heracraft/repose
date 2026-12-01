@@ -88,12 +88,18 @@ func (s *Server) projectQuestion(r *http.Request) (uuid.UUID, error) {
 	return qid, nil
 }
 
-func questionErr(q *questions.Question, err error) error {
+// grantConfirmURL is the dashboard's row for a grant that is approved
+// there (DECISIONS I-1876).
+func (s *Server) grantConfirmURL(q *questions.Question) string {
+	return s.dashboard() + "/questions#q-" + q.ID.String()
+}
+
+func (s *Server) questionErr(q *questions.Question, err error) error {
 	switch {
 	case errors.Is(err, questions.ErrClosed):
 		return withDetail(errf("conflict", "%s", questions.Describe(q)), map[string]any{"question": q})
 	case errors.Is(err, questions.ErrGrantConfirm):
-		return errf("forbidden", "Confirm a first grant on the dashboard: https://repose.run/questions")
+		return errf("forbidden", "Approve this grant on the dashboard: %s", s.grantConfirmURL(q))
 	case errors.Is(err, questions.ErrNotOption) && q != nil && q.Grant != nil:
 		return withDetail(errf("invalid", "Answer Grant or Deny."), map[string]any{"options": []string{questions.GrantYes, questions.GrantNo}})
 	case errors.Is(err, questions.ErrNotOption):
@@ -145,7 +151,7 @@ func (s *Server) answerQuestion(w http.ResponseWriter, r *http.Request) error {
 	}
 	q, err := s.d.Questions.Answer(r.Context(), &uid, qid, body.Answer, via)
 	if err != nil {
-		return questionErr(q, err)
+		return s.questionErr(q, err)
 	}
 	writeJSON(w, http.StatusOK, q)
 	return nil
@@ -203,7 +209,7 @@ func (s *Server) answerSecret(w http.ResponseWriter, r *http.Request, qid uuid.U
 		s.d.Engine.Kick()
 	}
 	if err != nil {
-		return questionErr(q, err)
+		return s.questionErr(q, err)
 	}
 	obs.Logger(r.Context(), s.d.Log).Info("secret stored", "event", "secret_put", "project_id", p.ID.String(), "question_id", qid.String())
 	writeJSON(w, http.StatusOK, q)
@@ -220,7 +226,7 @@ func (s *Server) holdQuestion(w http.ResponseWriter, r *http.Request) error {
 	}
 	q, err := s.d.Questions.Hold(r.Context(), userFrom(r.Context()).ID, qid)
 	if err != nil {
-		return questionErr(q, err)
+		return s.questionErr(q, err)
 	}
 	writeJSON(w, http.StatusOK, q)
 	return nil
@@ -249,7 +255,7 @@ func (s *Server) cancelQuestion(w http.ResponseWriter, r *http.Request) error {
 	}
 	q, err := s.d.Questions.Cancel(r.Context(), userFrom(r.Context()).ID, qid, via)
 	if err != nil {
-		return questionErr(q, err)
+		return s.questionErr(q, err)
 	}
 	writeJSON(w, http.StatusOK, q)
 	return nil

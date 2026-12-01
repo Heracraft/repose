@@ -831,8 +831,8 @@ export interface Question {
 	link?: AgentLink;
 	/**
 	 * A `repose-ask --grant` (I-1852): the connector, scope and duration the
-	 * agent asks for. Its answer is Grant or Deny; a first grant (repeat
-	 * false) is granted only here, on the dashboard.
+	 * agent asks for. Its answer is Grant or Deny, one tap anywhere; a
+	 * scope with confirm true is granted only here, on the dashboard (I-1876).
 	 */
 	grant?: QuestionGrant;
 }
@@ -845,6 +845,8 @@ export interface QuestionGrant {
 	scope: string;
 	scope_description?: string;
 	duration_s: number;
+	confirm?: boolean;
+	/** !confirm, kept one release. */
 	repeat: boolean;
 	recent_grants: number;
 }

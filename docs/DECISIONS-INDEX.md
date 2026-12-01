@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1247 entries.
+1248 entries.
 
 ## Scope
 
@@ -1268,7 +1268,7 @@ pointer, not a summary.
 - **I-1846** Each connector is its own MCP entry, the stdio shim `repose-mcp connector NAME`, answering the list methods from a cache, present with or without a grant, `from: repose`, rendered by `sync` into every agent's user file (owner ruling 4, 2026-11-30) — L40478
 - **I-1848** Collisions: the user's entry of the same name wins and `repose mcp ls` says so; two accounts at one provider take distinct names; a laptop server of the connector's upstream URL is adopted under its own name (owner ruling 6, 2026-11-30) — L40483
 - **I-1850** No OAuth reaches an agent: agents see only the shim; 404 on OAuth discovery paths in guestd and the proxy; no provider 401 or `WWW-Authenticate` passed through; the plain errors of proposal §8.3; the per-agent test at every agent bump (owner ruling 7, 2026-11-30) — L40487
-- **I-1852** Grants: `repose-ask --grant`, the `grant` question kind and exit 8; one tap for a repeat and a dashboard confirm for a first or wider grant; grants end at `repose stop`; standing grants per project and scope; account-wide by default with a project list (owner rulings 9, 2026-11-30, built as the recommended default) — L40492
+- **I-1852** Grants: `repose-ask --grant`, the `grant` question kind and exit 8; one tap for a repeat and a dashboard confirm for a first or wider grant; grants end at `repose stop`; standing grants per project and scope; account-wide by default with a project list (owner rulings 9, 2026-11-30, built as the recommended default) — amended by I-1876; L40492
 - **I-1854** repose is an OIDC issuer at `https://id.repose.run`: RS256 with a Key Vault key, signing in the api; `sub = repose:connector:<id>:scope:<scope>`, one role, credential or principal per scope; tokens of 1 h pushed every 30 min (2026-11-30, critic F1) — L40496
 - **I-1856** Minting: once per grant and before expiry only, each mint uniquely named (`repose-<grant id>-<n>`) and recorded by handle, stored and re-pushed, every handle revoked at the grant's end, swept daily; Grafana and Cloudflare mint on the proxy from a sealed parent; GitHub mints in the api with repose's App key (2026-11-30, critic F4) — amended by I-1874; L40503
 - **I-1858** Static tokens are relayed sealed (Coolify); self-hosted URLs follow the old proposal's §8.3; the proxy dials through `notify/egress.go`'s public-only dialer and follows no redirect (2026-11-30) — L40508
@@ -1279,3 +1279,4 @@ pointer, not a summary.
 - **I-1870** On a Mac a machine resting as a save keeps its save until it wakes or is destroyed, with no 6-hour limit, as a Linux frozen machine does (the owner's ruling, 2026-12-01; mac-nolimit, launch batch) — L40538
 - **I-1872** GitHub on the machines is one mode per account: the laptop's `gh` login, repose's GitHub App acting as the user, or neither; never two at once (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — L40547
 - **I-1874** The GitHub connector acts as the user who connected it: a GitHub App user access token, narrowed per grant with GitHub's scoped-token endpoint; a machine in App mode pushes to its own project's repository without asking; any member of an organisation may connect its installation as themselves (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — L40558
+- **I-1876** Every grant is one tap, Grant or Deny, in every channel, and opens with repose's facts; only a scope its connector marks Confirm is approved on the dashboard (the owner's ruling, option C, 2026-12-01, ENG-287 comment) — L40569

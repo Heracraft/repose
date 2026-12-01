@@ -44,6 +44,7 @@ type QuestionGrant struct {
 	ScopeDescription string `json:"scope_description,omitempty"`
 	DurationS        int    `json:"duration_s"`
 	Repeat           bool   `json:"repeat"`
+	Confirm          bool   `json:"confirm"`
 	RecentGrants     int    `json:"recent_grants"`
 }
 
@@ -87,9 +88,10 @@ func (f *Fake) AddGrantQuestion(projectID, agent, connector, scope string, durat
 			g.ScopeDescription = sc.Description
 		}
 	}
+	g.Confirm = d.Confirms(scope)
+	g.Repeat = !g.Confirm
 	for _, x := range f.cstate().grants {
 		if x.ConnectorID == c.ID && x.ProjectID == p.ID {
-			g.Repeat = true
 			if x.StartsAt.After(time.Now().Add(-30 * 24 * time.Hour)) {
 				g.RecentGrants++
 			}
@@ -109,9 +111,11 @@ func (f *Fake) AddGrantQuestion(projectID, agent, connector, scope string, durat
 		}
 	}
 	f.mu.Unlock()
-	var opts []string
-	if g.Repeat {
-		opts = []string{"Grant", "Deny"}
+	// As the api (I-1876): one tap for every grant, Deny alone for a
+	// Confirm scope.
+	opts := []string{"Grant", "Deny"}
+	if g.Confirm {
+		opts = []string{"Deny"}
 	}
 	q, err := f.AddQuestion(projectID, agent, text, opts, timeout)
 	if err != nil {
@@ -537,8 +541,8 @@ func (f *Fake) answerGrant(q *Question, answer, via string) *apiError {
 		q.State, q.Answer, q.AnsweredVia, q.AnsweredAt = "cancelled", &denied, &via, &now
 		return nil
 	}
-	if !q.Grant.Repeat && via != "dashboard" {
-		return errf("forbidden", "Confirm a first grant on the dashboard: https://repose.run/questions")
+	if q.Grant.Confirm && via != "dashboard" {
+		return errf("forbidden", "%s", "Approve this grant on the dashboard: https://repose.run/questions#q-"+q.ID)
 	}
 	// As the api: a connector gone or broken grants nothing.
 	var conn *FakeConnector

@@ -46,19 +46,29 @@ func TestRVQuestionsShowGrants(t *testing.T) {
 	if err := QuestionsCmd(ctx, e, p.Slug); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.buf.String(), "asks for the grafana connector, scope viewer (") || !strings.Contains(out.buf.String(), "for 4h; a first or wider grant: confirm it at https://repose.run/questions") {
+	if !strings.Contains(out.buf.String(), "grafana") || !strings.Contains(out.buf.String(), "viewer") || strings.Contains(out.buf.String(), questionsURL) {
 		t.Fatalf("first grant listed as:\n%s", out.buf.String())
 	}
 	t.Logf("$ repose questions\n%s", out.buf.String())
-	if err := ReplyCmd(ctx, e, []string{p.Slug, "Grant"}, "", "", strings.NewReader(""), false); err == nil || !strings.Contains(err.Error(), "confirmed on the dashboard") {
-		t.Fatalf("reply to a first grant: %v", err)
-	}
-	// A grant the project had before makes the next one a repeat.
-	if err := ConnectorsGrantCmd(ctx, e, "grafana", p.Slug, "viewer", "1h"); err != nil {
+	// A scope marked Confirm (I-1876) is refused here with where to
+	// approve it; the first one-tap question is dismissed first.
+	if err := DismissCmd(ctx, e, []string{p.Slug}, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	_ = ConnectorsRevokeCmd(ctx, e, "grafana", p.Slug)
-	_ = ReplyCmd // the first question is still open: dismiss it
+	d := connectors.Lookup("grafana")
+	for i := range d.Scopes {
+		d.Scopes[i].Confirm = true
+	}
+	if _, err := fake.AddGrantQuestion(p.ID, "claude", "grafana", "viewer", 3600, "read", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	err := ReplyCmd(ctx, e, []string{p.Slug, "Grant"}, "", "", strings.NewReader(""), false)
+	for i := range d.Scopes {
+		d.Scopes[i].Confirm = false
+	}
+	if err == nil || !strings.Contains(err.Error(), questionsURL) {
+		t.Fatalf("reply to a confirm grant: %v", err)
+	}
 	if err := DismissCmd(ctx, e, []string{p.Slug}, "", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +81,7 @@ func TestRVQuestionsShowGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	var qs []Question
-	if err := json.Unmarshal([]byte(out.buf.String()), &qs); err != nil || len(qs) != 1 || qs[0].Grant == nil || !qs[0].Grant.Repeat || qs[0].Grant.Connector != "grafana" || qs[0].Grant.DurationS != 7200 {
+	if err := json.Unmarshal([]byte(out.buf.String()), &qs); err != nil || len(qs) != 1 || qs[0].Grant == nil || qs[0].Grant.Confirm || qs[0].Grant.Connector != "grafana" || qs[0].Grant.DurationS != 7200 {
 		t.Fatalf("--json: %s %v", out.buf.String(), err)
 	}
 	e.JSON = false

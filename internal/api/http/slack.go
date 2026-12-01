@@ -440,6 +440,8 @@ func (s *Server) slackSubmit(w http.ResponseWriter, r *http.Request, p *slackPay
 		fail(capitalise(questions.Describe(q)) + ".")
 	case errors.Is(err, questions.ErrEmpty):
 		fail("Write an answer first.")
+	case errors.Is(err, questions.ErrGrantConfirm):
+		fail("Approve this grant on the dashboard: " + s.grantConfirmURL(q))
 	case errors.Is(err, questions.ErrNotOption):
 		fail("The answer must be one of: " + strings.Join(q.Options, ", "))
 	default:

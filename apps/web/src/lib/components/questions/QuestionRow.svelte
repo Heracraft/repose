@@ -207,7 +207,14 @@
 		<!-- eslint-enable svelte/no-navigation-without-resolve -->
 	</li>
 {:else}
-	<li class="qrow" data-testid="question" data-qid={q.id} data-state="pending" bind:this={rowEl}>
+	<li
+		class="qrow"
+		id={`q-${q.id}`}
+		data-testid="question"
+		data-qid={q.id}
+		data-state="pending"
+		bind:this={rowEl}
+	>
 		<div class="qrow-line" bind:this={lineEl}>
 			<p id={idFor('text')} class="qrow-text" class:qrow-text--clamped={!open} bind:this={textEl}>
 				{q.text}

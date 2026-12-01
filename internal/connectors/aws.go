@@ -22,7 +22,8 @@ func init() {
 		},
 		Scopes: []Scope{
 			{Name: "viewer", Description: "What the viewer role allows"},
-			{Name: "editor", Description: "What the editor role allows"},
+			// PowerUserAccess: every service but IAM, across the account.
+			{Name: "editor", Description: "What the editor role allows", Confirm: true},
 		},
 		Env: []EnvVar{
 			{Name: "AWS_ROLE_ARN", Value: "{role_arn}"},

@@ -87,9 +87,9 @@ type Grants interface {
 	IssueFromQuestion(ctx context.Context, projectID, questionID, connectorID uuid.UUID, scope string, durationS int, via string) (uuid.UUID, error)
 }
 
-// ErrGrantConfirm: a first or wider grant answered anywhere but the
+// ErrGrantConfirm: a grant of a Confirm scope answered anywhere but the
 // dashboard (DECISIONS I-1852).
-var ErrGrantConfirm = errors.New("questions: a first grant is confirmed on the dashboard")
+var ErrGrantConfirm = errors.New("questions: this grant is approved on the dashboard")
 
 // StatusExtended is the one AnswerQuestion status that closes nothing
 // (DECISIONS I-1242): a hold, carrying the question's new expiry to the
@@ -226,7 +226,11 @@ type GrantInfo struct {
 	Scope            string `json:"scope"`
 	ScopeDescription string `json:"scope_description,omitempty"`
 	DurationS        int    `json:"duration_s"`
-	Repeat           bool   `json:"repeat"`
+	// Confirm: the scope is approved only on the dashboard (I-1876).
+	Confirm bool `json:"confirm"`
+	// Repeat is !Confirm, kept one release for older clients: one tap
+	// answers it.
+	Repeat bool `json:"repeat"`
 	// RecentGrants is how many grants of this connector the project had
 	// in the last 30 days (the old proposal's §5.6 facts).
 	RecentGrants int `json:"recent_grants"`
@@ -368,9 +372,10 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 				opts = append(opts, o)
 			}
 		}
-		// A grant question (DECISIONS I-1852): the connector resolved for
-		// this project, Grant and Deny as the options of a repeat (one
-		// tap), none for a first or wider grant (the dashboard confirms).
+		// A grant question (DECISIONS I-1852, I-1876): the connector
+		// resolved for this project; Grant and Deny, one tap in every
+		// channel, first grant or repeat; Deny alone for a scope its
+		// definition marks Confirm, which is approved on the dashboard.
 		var grantID, grantScope, grantDur any
 		closeAs := ""
 		if n := q.GetGrantConnector(); n != "" {
@@ -388,8 +393,9 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 				closeAs = StateNoConnector
 			} else {
 				grantID, grantScope, grantDur = ask.ConnectorID, ask.Scope, ask.DurationS
-				if ask.Repeat {
-					opts = []string{GrantYes, GrantNo}
+				opts = []string{GrantYes, GrantNo}
+				if d := connectorkinds.Lookup(connectorkinds.Kind(ask.Kind)); d != nil && d.Confirms(ask.Scope) {
+					opts = []string{GrantNo}
 				}
 				// One open grant question per machine per connector
 				// (closed duplicate, exit 7), and ten minutes after an
@@ -465,8 +471,18 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		window      *string
 		created     time.Time
 	}
-	if err := s.pool.QueryRow(ctx, "select agent, tmux_window, text, created_at from questions where id = $1 and project_id = $2", id, p.ID).Scan(&row.agent, &row.window, &row.text, &row.created); err != nil {
+	var g struct {
+		connector, scope *string
+		durationS        *int
+	}
+	if err := s.pool.QueryRow(ctx, `select agent, tmux_window, text, created_at, (select c.name from connectors c where c.id = q.grant_connector_id), q.grant_scope, q.grant_duration_s
+		from questions q where id = $1 and project_id = $2`, id, p.ID).Scan(&row.agent, &row.window, &row.text, &row.created, &g.connector, &g.scope, &g.durationS); err != nil {
 		return err
+	}
+	if g.connector != nil && g.scope != nil && g.durationS != nil {
+		// Every channel leads with repose's own words for what is asked;
+		// the agent's sentence follows (DECISIONS I-1876).
+		row.text = GrantFacts(*g.connector, *g.scope, p.Slug, *g.durationS) + "\n\n" + row.text
 	}
 	w := ""
 	if row.window != nil {
@@ -475,6 +491,30 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 	_, _, err = s.events.Insert(ctx, events.Incoming{ID: eventID, ProjectID: p.ID, TS: row.created, Kind: "agent_question", Agent: row.agent, Window: w, Summary: row.text, Source: "host",
 		LinkURL: q.GetLinkUrl(), LinkLabel: q.GetLinkLabel()})
 	return err
+}
+
+// GrantFacts is the line a grant's notification opens with: connector,
+// scope, project and how long.
+func GrantFacts(connector, scope, project string, durationS int) string {
+	return "Grant " + connector + " " + scope + " to " + project + " for " + grantLength(durationS) + "?"
+}
+
+func grantLength(s int) string {
+	switch {
+	case s <= 0:
+		return "the default time"
+	case s%3600 == 0 && s >= 3600:
+		if s == 3600 {
+			return "1 hour"
+		}
+		return fmt.Sprintf("%d hours", s/3600)
+	case s%60 == 0:
+		if s == 60 {
+			return "1 minute"
+		}
+		return fmt.Sprintf("%d minutes", s/60)
+	}
+	return fmt.Sprintf("%d seconds", s)
 }
 
 // GuestStopped cancels the pending questions of a project whose guest
@@ -512,14 +552,15 @@ func scan(r interface{ Scan(...any) error }) (Question, error) {
 	q.Link = store.EventLink(linkURL, linkLabel)
 	if grantID != nil {
 		g.ConnectorID = grantID.String()
-		g.Repeat = len(q.Options) == 2 && q.Options[0] == GrantYes
 		if d := connectorkinds.Lookup(connectorkinds.Kind(g.Kind)); d != nil {
+			g.Confirm = d.Confirms(g.Scope)
 			for _, sc := range d.Scopes {
 				if sc.Name == g.Scope {
 					g.ScopeDescription = sc.Description
 				}
 			}
 		}
+		g.Repeat = !g.Confirm
 		q.Grant = &g
 	}
 	if q.Options == nil {
@@ -630,8 +671,8 @@ func (s *Service) Answer(ctx context.Context, userID *uuid.UUID, id uuid.UUID, a
 
 // answerGrant answers a grant question (DECISIONS I-1852): Grant issues
 // the grant, then closes the question answered "granted"; Deny closes it
-// cancelled, which starts the ten-minute cool-off. A first or wider grant
-// is granted only from the dashboard.
+// cancelled, which starts the ten-minute cool-off. A scope marked Confirm
+// is granted only from the dashboard (DECISIONS I-1876).
 func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Question, answer, via string) (*Question, error) {
 	yes := strings.EqualFold(strings.TrimSpace(answer), GrantYes)
 	no := strings.EqualFold(strings.TrimSpace(answer), GrantNo)
@@ -655,7 +696,7 @@ func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Questio
 		s.replyInChat(ctx, "", q.ID)
 		return s.Get(ctx, userID, q.ID)
 	}
-	if !q.Grant.Repeat && via != "dashboard" {
+	if q.Grant.Confirm && via != "dashboard" {
 		return q, ErrGrantConfirm
 	}
 	if s.Grants == nil {

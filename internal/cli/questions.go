@@ -51,6 +51,7 @@ type QuestionGrant struct {
 	ScopeDescription string `json:"scope_description,omitempty"`
 	DurationS        int    `json:"duration_s"`
 	Repeat           bool   `json:"repeat"`
+	Confirm          bool   `json:"confirm"`
 	RecentGrants     int    `json:"recent_grants"`
 }
 
@@ -77,10 +78,10 @@ func grantLine(g *QuestionGrant) string {
 		scope += " (" + g.ScopeDescription + ")"
 	}
 	line := fmt.Sprintf("asks for the %s connector, scope %s, for %s", g.Connector, scope, grantDuration(g.DurationS))
-	if g.Repeat {
-		return line + "; a repeat: reply Grant or Deny"
+	if g.Confirm {
+		return line + "; approve it on the dashboard: " + questionsURL
 	}
-	return line + "; a first or wider grant: confirm it at " + questionsURL
+	return line + "; reply Grant or Deny"
 }
 
 type questionList struct {
@@ -435,9 +436,9 @@ func answerQuestion(ctx context.Context, e *Env, q Question, args []string, in i
 	if q.Secret != "" {
 		return answerSecret(ctx, e, q, args, in, interactive)
 	}
-	if q.Grant != nil && !q.Grant.Repeat {
-		// The api grants a first or wider grant only on the dashboard.
-		return exitf(ExitUsage, "A first or wider grant of %s is confirmed on the dashboard: %s", q.Grant.Connector, questionsURL)
+	if q.Grant != nil && q.Grant.Confirm && !strings.EqualFold(strings.TrimSpace(strings.Join(args, " ")), "deny") {
+		// The api grants a Confirm scope only on the dashboard (I-1876).
+		return exitf(ExitUsage, "Approve %s %s on the dashboard: %s", q.Grant.Connector, q.Grant.Scope, questionsURL)
 	}
 	answer := strings.TrimSpace(strings.Join(args, " "))
 	if answer == "" {

@@ -449,6 +449,9 @@ func gchatAnswerButtons(m Message) []gchatButton {
 		for i, o := range m.Question.Options {
 			bs = append(bs, button(gchatPlain(o, 64), "OUTLINED", m.Question.Replies[i]))
 		}
+		if m.Question.ConfirmURL != "" {
+			bs = append(bs, button(ConfirmLabel, "OUTLINED", m.Question.ConfirmURL))
+		}
 		return bs
 	case m.Question != nil && m.Question.Secret != "":
 		return []gchatButton{button(gchatPlain("Enter "+m.Question.Secret, 64), "OUTLINED", m.AnswerURL())}
