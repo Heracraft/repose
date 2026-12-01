@@ -2,6 +2,7 @@
 title: Azure connector
 description: Let a project's agents use Azure with your own identities, through workload identity federation, with no Azure secret stored anywhere.
 section: Using repose
+parent: connectors
 order: 14.23
 ---
 

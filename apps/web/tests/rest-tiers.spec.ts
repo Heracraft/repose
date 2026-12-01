@@ -68,7 +68,10 @@ for (const tier of ['paused', 'frozen'] as const) {
 
 			// The Questions page's state beside the project.
 			await page.goto('/questions');
-			const state = page.locator('.waiting-project-state');
+			const state = page
+				.locator('.waiting-project')
+				.filter({ has: page.getByRole('link', { name: p.name, exact: true }) })
+				.locator('.waiting-project-state');
 			await expect(state).toContainText(tier);
 			await shots(page, `${tier}-questions`);
 

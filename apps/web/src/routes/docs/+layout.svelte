@@ -384,11 +384,24 @@
 		<nav aria-label="Docs">
 			{#snippet list(docs: (typeof groups)[number]['docs'])}
 				<ul class="items">
-					{#each docs as doc (doc.slug)}
+					{#each docs.filter((d) => !d.parent) as doc (doc.slug)}
+						{@const kids = docs.filter((d) => d.parent === doc.slug)}
 						<li>
 							<a href={href(doc.slug)} aria-current={current === doc.slug ? 'page' : undefined}
 								>{doc.title}</a
 							>
+							{#if kids.length && (current === doc.slug || kids.some((d) => d.slug === current))}
+								<ul class="items sub">
+									{#each kids as kid (kid.slug)}
+										<li>
+											<a
+												href={href(kid.slug)}
+												aria-current={current === kid.slug ? 'page' : undefined}>{kid.title}</a
+											>
+										</li>
+									{/each}
+								</ul>
+							{/if}
 						</li>
 					{/each}
 				</ul>
@@ -620,15 +633,22 @@
 	   24px past the window. The drawer below 768 scrolls and keeps its
 	   roomier rows; from 768 the group gaps and the rows tighten, which
 	   buys 62px: 867px of list becomes 805 against 843 of room, so the
-	   next page or two still fits. Measured, not guessed. */
+	   next page or two still fits. Measured, not guessed. The five
+	   connector pages took it to 967; the four providers now show only
+	   under Connectors on its pages (frontmatter `parent`), and rows of
+	   26px instead of 28 take /docs from 855 to 813 of 843. */
 	@media (min-width: 768px) {
 		.group-block {
 			margin-top: 0.875rem;
 		}
 		.items a {
-			padding-top: 0.25rem;
-			padding-bottom: 0.25rem;
+			padding-top: 0.1875rem;
+			padding-bottom: 0.1875rem;
 		}
+	}
+	/* A page's child pages (frontmatter `parent`), shown on either. */
+	.sub a {
+		padding-left: 1.5rem;
 	}
 	.items a:hover {
 		color: var(--hk-text);

@@ -2,6 +2,7 @@
 title: GitHub connector
 description: Let a project's agents reach the repositories you pick through repose's GitHub App, with tokens that last an hour and leave your own gh login alone.
 section: Using repose
+parent: connectors
 order: 14.21
 ---
 
