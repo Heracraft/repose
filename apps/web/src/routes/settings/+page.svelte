@@ -12,6 +12,7 @@
 		listAccountSecrets,
 		listConnectors
 	} from '$lib/api/client';
+	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { toastApiError } from '$lib/api/toast';
 	import { signOut } from '$lib/auth.svelte';
@@ -23,7 +24,8 @@
 	import { focusAfterRender } from '$lib/focus';
 	import { title } from '$lib/title';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
-	import type { Me } from '$lib/api/types';
+	import { stateWord } from '$lib/connectorState';
+	import type { Connector, GitHubMode, Me } from '$lib/api/types';
 
 	// The timezone saves the moment it changes (DECISIONS I-332).
 	// The shell's /me read, when it has one, so a visit after the first
@@ -39,23 +41,35 @@
 	let revoking = $state(false);
 	let loadError = $state<string | undefined>(undefined);
 
-	// GitHub (DECISIONS I-1340, I-1344). Two facts and one switch: whether
-	// the account holds a GH_TOKEN and when it expires, and whether a
-	// laptop may copy its gh login. The switch can only subtract -- a
-	// laptop that has turned the copy off in its own config.toml stays
-	// off -- so the note says where it lands and when.
+	// GitHub (DECISIONS I-1340, I-1344, I-1872). One mode per account:
+	// the laptop's gh login, repose's GitHub App acting as the user, or
+	// neither. Beside it, whether the account holds a GH_TOKEN and when
+	// it expires.
 	let ghToken = $state<'yes' | 'no' | 'unknown'>('unknown');
-	let loginCopy = $state(true);
-	/** The account's GitHub connectors, by name; undefined until read or when unreadable. */
-	let ghConnectors = $state<string[] | undefined>(undefined);
+	let ghMode = $state<GitHubMode>('login');
+	const GH_MODES: { value: GitHubMode; label: string; means: string }[] = [
+		{
+			value: 'login',
+			label: 'Your gh login',
+			means: "Machines reach every repository your laptop's login reaches, as you."
+		},
+		{
+			value: 'app',
+			label: 'Repose GitHub app',
+			means: 'Machines act as you on their own repository. More on request.'
+		},
+		{ value: 'none', label: 'Neither', means: 'Machines reach only public repositories.' }
+	];
+	/** The account's GitHub connectors; undefined until read or when unreadable. */
+	let ghConnectors = $state<Connector[] | undefined>(undefined);
 	async function readGhConnectors() {
 		try {
-			ghConnectors = (await listConnectors()).filter((c) => c.kind === 'github').map((c) => c.name);
+			ghConnectors = (await listConnectors()).filter((c) => c.kind === 'github');
 		} catch {
 			ghConnectors = undefined;
 		}
 	}
-	let savingCopy = $state(false);
+	let savingMode = $state(false);
 	// A week before the expiry, and after it, the line names what to do
 	// (I-1342); the CLI's `repose github status` says the same.
 	const GH_WARN_MS = 7 * 24 * 3600 * 1000;
@@ -115,7 +129,7 @@
 			loadError = loadErrorText(err, 'Could not load settings.');
 			return;
 		}
-		loginCopy = me.github?.login_copy ?? true;
+		ghMode = me.github?.mode ?? (me.github?.login_copy === false ? 'none' : 'login');
 		// The sections render only now, after the browser looked for the
 		// fragment's target and found nothing: /settings#delete-account and
 		// /account#account arrive here with one.
@@ -149,22 +163,34 @@
 		}
 	}
 
-	async function saveLoginCopy() {
-		const next = loginCopy;
-		savingCopy = true;
+	// The app with no GitHub connector is connected first; finishing the
+	// connect there makes it the mode (I-1872).
+	async function pickMode(next: GitHubMode) {
+		const was = ghMode;
+		if (next === was) return;
+		if (next === 'app' && ghConnectors?.length === 0) {
+			await goto(resolve('/settings/connectors/connect/github'));
+			return;
+		}
+		ghMode = next;
+		savingMode = true;
 		try {
-			me = await patchMe({ github: { login_copy: next } });
+			me = await patchMe({ github: { mode: next } });
 			billingStore.setMe(me);
 			toast.success(
-				next
-					? 'Machines get your gh login again at the next repose run.'
-					: 'Machines lose your gh login within an hour.'
+				next === 'login'
+					? 'Machines get your gh login at the next repose run.'
+					: next === 'app'
+						? 'Machines use the GitHub app.'
+						: was === 'login'
+							? 'Machines lose your gh login within an hour.'
+							: 'Machines no longer use the GitHub app.'
 			);
 		} catch (err) {
-			loginCopy = !next;
+			ghMode = was;
 			toastApiError(err, 'Could not save the GitHub setting.');
 		} finally {
-			savingCopy = false;
+			savingMode = false;
 		}
 	}
 
@@ -257,50 +283,42 @@
 		<section class="set-row" id="github">
 			<div class="set-head">
 				<h2 id="github-h" class="hk-h2-app">GitHub</h2>
-				<p class="set-note">How machines reach GitHub</p>
+				<p class="set-note" id="github-note">How machines reach GitHub</p>
 			</div>
 			<div class="set-body gh">
-				<div class="gh-row">
-					<label class="hk-check">
-						<input
-							type="checkbox"
-							bind:checked={loginCopy}
-							onchange={saveLoginCopy}
-							disabled={savingCopy}
-						/>
-						Copy my laptop's <code>gh</code> login to machines
-					</label>
-					<p class="field-note">
-						{#if loginCopy}
-							Machines reach every repository your <code>gh</code> login reaches.
-						{:else if ghConnectors && ghConnectors.length > 0}
-							Off. Machines reach only the repositories in the GitHub connector.
-						{:else}
-							Off. Machines can't reach your private repositories until you connect GitHub.
-						{/if}
-					</p>
-				</div>
-				<div class="gh-row">
-					<div>
-						<p class="consequence">
-							{#if ghConnectors && ghConnectors.length > 0}
-								GitHub connector:
-								{#each ghConnectors as n, i (n)}{i > 0 ? ', ' : ''}<a
-										class="hk-link mono"
-										href={resolve('/settings/connectors/[name]', { name: n })}>{n}</a
-									>{/each}
-							{:else}
-								No GitHub connector.
-								<a class="hk-link" href={resolve('/settings/connectors/connect/github')}
-									>Connect GitHub</a
+				<div class="gh-modes" role="radiogroup" aria-labelledby="github-note" data-mode={ghMode}>
+					{#each GH_MODES as m (m.value)}
+						<label class="hk-check gh-mode">
+							<input
+								type="radio"
+								name="gh-mode"
+								value={m.value}
+								checked={ghMode === m.value}
+								disabled={savingMode}
+								onchange={() => pickMode(m.value)}
+							/>
+							<span>
+								<span class="gh-mode-name">{m.label}</span>
+								<span class="field-note"
+									>{m.value === 'app' && ghConnectors?.length === 0
+										? `${m.means} Connect GitHub first.`
+										: m.means}</span
 								>
-							{/if}
-						</p>
-						<p class="field-note">
-							Reaches the repositories you pick, with the login copy on or off.
-						</p>
-					</div>
+							</span>
+						</label>
+					{/each}
 				</div>
+				{#if ghConnectors && ghConnectors.length > 0}
+					<p class="consequence" data-testid="gh-connectors">
+						GitHub connector:
+						{#each ghConnectors as c, i (c.name)}{i > 0 ? ', ' : ''}<a
+								class="hk-link mono"
+								href={resolve('/settings/connectors/[name]', { name: c.name })}>{c.name}</a
+							>{#if c.status === 'broken'}<span class="gh-broken" data-status={c.status}>
+									({stateWord(c.status, c.status_reason, c.method).toLowerCase()})</span
+								>{/if}{/each}
+					</p>
+				{/if}
 				{#if ghToken === 'yes'}
 					<div class="gh-row" data-testid="gh-token">
 						<p class="consequence">
@@ -428,6 +446,30 @@
 	}
 	.mono {
 		font-family: var(--hk-font-mono);
+	}
+	.gh-modes {
+		display: grid;
+		gap: 0.75rem;
+	}
+	/* The box sits on the name's line, as ApiTokens' scopes do. */
+	.gh-mode {
+		align-items: flex-start;
+	}
+	.gh-mode > input {
+		margin-top: calc((1.6 * 0.875rem - 1rem) / 2);
+	}
+	.gh-mode > span {
+		display: grid;
+	}
+	.gh-mode-name {
+		color: var(--hk-text);
+		line-height: 1.6;
+	}
+	.gh-mode .field-note {
+		margin-top: 0.125rem;
+	}
+	.gh-broken {
+		color: var(--hk-err);
 	}
 	.consequence {
 		margin: 0;

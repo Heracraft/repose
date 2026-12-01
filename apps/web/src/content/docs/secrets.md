@@ -115,7 +115,7 @@ todo-app       your laptop's gh login  -
 
 One row for your account, then one for each project whose answer differs. EXPIRES is what GitHub said when you pasted the token; change the token's expiry on GitHub and this column still shows the old date. Only your account's token has one; a project's own shows `-`. In the token's last week `repose github status` says so, and so does `repose run`.
 
-**Settings** → **General** shows the same on the dashboard. Its switch stops every laptop on the account copying the login: each stops within an hour. Turning it back on lets a laptop copy again only where that laptop still has `gh` on its own list; one that answered `t` or `n` is left as it is.
+**Settings** → **General** shows the same on the dashboard, and picks one of three for the whole account: **Your gh login**, **Repose GitHub app** (the [GitHub connector](/docs/connectors-github), acting as you), or **Neither**. Never two at once. Leaving **Your gh login** stops every laptop copying it within an hour. Picking it again lets a laptop copy only where that laptop still has `gh` on its own list; one that answered `t` or `n` is left as it is. Picking **Repose GitHub app** before GitHub is connected opens the connect page, and connecting makes it the choice.
 
 Never copied: SSH private keys, [Claude Code's login, Gemini's OAuth login](/docs/agents#log-in), the Vercel CLI's login.
 

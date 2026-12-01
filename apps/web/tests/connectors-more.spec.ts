@@ -36,6 +36,8 @@ test.afterAll(async () => {
 	for (const name of ['github', 'cloudflare', 'azure', 'gcp', 'coolify-nomcp']) {
 		await api(`/me/connectors/${name}`, { method: 'DELETE' });
 	}
+	// Connecting GitHub made the app the account's mode (I-1872).
+	await api('/me', { method: 'PATCH', body: JSON.stringify({ github: { mode: 'login' } }) });
 });
 
 test.beforeEach(async ({ page }) => {
@@ -95,6 +97,35 @@ test('GitHub connects through the App install', async ({ page }) => {
 	// Back from a change made on GitHub, with no code: refreshed.
 	await page.goto('/settings/connectors/connect/github?installation_id=4242&setup_action=update');
 	await expect(page).toHaveURL('/settings/connectors/github');
+	// Connecting made the app what the machines use (I-1872).
+	expect((await (await api('/me')).json()).github.mode).toBe('app');
+
+	// GitHub would not refresh the token (I-1874): the banner sends the
+	// user through GitHub again, and a check cannot mend it.
+	const broke = await fetch(`${process.env.FAKEAPI_ADMIN_URL}/connector`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ name: 'github', broken: true })
+	});
+	expect(broke.ok).toBe(true);
+	await page.reload();
+	const banner = page.getByTestId('connector-broken');
+	await expect(banner).toBeVisible();
+	await expect(banner.getByTestId('github-signin')).toHaveAttribute(
+		'href',
+		'/settings/connectors/connect/github'
+	);
+	await expect(banner.getByRole('button')).toHaveCount(0);
+	await shots(page, 'github-signin-needed', banner);
+	await banner.getByTestId('github-signin').click();
+	await expect(page).toHaveURL('/settings/connectors/connect/github');
+	// GitHub sends the sign-in back: mended.
+	await page.evaluate(() => sessionStorage.setItem('repose.github.install.state', 's2'));
+	await page.goto(
+		'/settings/connectors/connect/github?installation_id=4242&code=c3&state=s2&setup_action=update'
+	);
+	await expect(page).toHaveURL('/settings/connectors/github');
+	await expect(page.getByTestId('connector-broken')).toHaveCount(0);
 
 	// A typed installation id never connects (the api refuses it too).
 	const r = await api('/me/connectors', {

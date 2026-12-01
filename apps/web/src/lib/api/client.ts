@@ -14,6 +14,7 @@ import type {
 	DestroyedProject,
 	EventsPage,
 	Invoice,
+	GitHubMode,
 	Me,
 	OpStatus,
 	PersonalConfig,
@@ -161,10 +162,12 @@ export const patchMe = (body: {
 		/** null removes the Slack app from the account and the workspace. */
 		slack?: null;
 	};
-	/** The account's GitHub answer (I-1340): login_copy false tells every
-	 * laptop to stop copying its gh login. token_expires_at is written
-	 * by `repose github setup` alone. */
+	/** The account's GitHub answer (I-1340, I-1872): mode is how machines
+	 * reach GitHub; 'app' is refused github_not_connected without a
+	 * working GitHub connector. token_expires_at is written by
+	 * `repose github setup` alone. */
 	github?: {
+		mode?: GitHubMode;
 		login_copy?: boolean;
 		token_expires_at?: string | null;
 	};

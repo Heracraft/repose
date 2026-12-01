@@ -337,11 +337,11 @@
 						{:else if c.status_reason === 'setup'}
 							Not set up yet. Create the roles with the template below, then paste their ARNs under
 							Change details.
-						{:else if c.status_reason === 'owner_left'}
-							Whoever connected this is no longer an owner of {c.inputs.account}. Another owner
-							needs to connect it again.
-						{:else if c.status_reason === 'needs_members'}
-							An owner of {c.inputs.account} needs to approve the app's new permissions on GitHub.
+						{:else if c.status_reason === 'signin_needed'}
+							GitHub needs you to sign in again.
+							<a href={resolve('/settings/connectors/connect/github')} data-testid="github-signin"
+								>Sign in to GitHub</a
+							>
 						{:else if c.method === 'federate'}
 							{c.title} refused the roles. Check them below.
 						{:else if c.status_reason === 'check_failed'}
@@ -350,21 +350,23 @@
 							{c.title} refused the token. Replace it to keep using this connector.
 						{/if}
 					</p>
-					<div class="banner-actions">
-						{#if c.has_token}
+					{#if c.status_reason !== 'signin_needed'}
+						<div class="banner-actions">
+							{#if c.has_token}
+								<button
+									type="button"
+									class="hk-btn-secondary hk-btn-sm"
+									onclick={() => (replacing = true)}>Replace token</button
+								>
+							{/if}
 							<button
 								type="button"
 								class="hk-btn-secondary hk-btn-sm"
-								onclick={() => (replacing = true)}>Replace token</button
+								aria-disabled={checking ? 'true' : undefined}
+								onclick={runCheck}>{checking ? 'Checking…' : 'Check again'}</button
 							>
-						{/if}
-						<button
-							type="button"
-							class="hk-btn-secondary hk-btn-sm"
-							aria-disabled={checking ? 'true' : undefined}
-							onclick={runCheck}>{checking ? 'Checking…' : 'Check again'}</button
-						>
-					</div>
+						</div>
+					{/if}
 				</div>
 			{/if}
 			{#if checkNote}<p class="hk-field-error" role="alert" data-testid="check-note">

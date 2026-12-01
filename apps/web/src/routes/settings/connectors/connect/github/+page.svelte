@@ -148,7 +148,8 @@
 					{/each}
 				</ol>
 				<p class="lede">
-					Other repositories keep using your own <code>gh</code> login.
+					Once connected, machines use the app for GitHub, acting as you, instead of your
+					<code>gh</code> login.
 				</p>
 				<div class="actions">
 					<button

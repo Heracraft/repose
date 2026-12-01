@@ -559,13 +559,13 @@ test('Sign out on Settings signs out', async ({ page }) => {
 	await expect(page).not.toHaveURL('/settings');
 });
 
-// The GitHub section of Settings → General (DECISIONS I-1340, I-1344): what
-// the account holds, its expiry, and the switch that tells every laptop to
-// stop copying its gh login. The switch can only turn the copy off; a
-// laptop that chose to keep its login at home is never told to send it.
+// The GitHub section of Settings → General (DECISIONS I-1340, I-1344,
+// I-1872): one mode per account (the laptop's gh login, repose's GitHub
+// App acting as the user, or neither), and the GH_TOKEN the account holds
+// with its expiry.
 //
-// The fixture's account is shared with every spec after this one, so both
-// tests put the account back: the switch on, and no GH_TOKEN.
+// The fixture's account is shared with every spec after this one, so the
+// tests put the account back: login mode, no GitHub connector, no GH_TOKEN.
 const api = (path: string, init?: RequestInit) =>
 	fetch(apiURLFromEnv() + path, {
 		...init,
@@ -573,44 +573,116 @@ const api = (path: string, init?: RequestInit) =>
 	});
 
 test.afterAll(async () => {
+	await api('/me/connectors/github', { method: 'DELETE' });
 	await api('/me', {
 		method: 'PATCH',
-		body: JSON.stringify({ github: { login_copy: true, token_expires_at: null } })
+		body: JSON.stringify({ github: { mode: 'login', token_expires_at: null } })
 	});
 	await api('/me/secrets/GH_TOKEN', { method: 'DELETE' });
 });
 
-const ghSwitch = (page: Page) => page.locator('section#github').getByRole('checkbox');
+const ghSection = (page: Page) => page.locator('section#github');
+const ghModes = (page: Page) => ghSection(page).getByRole('radiogroup');
+const ghMode = (page: Page, mode: 'login' | 'app' | 'none') =>
+	ghModes(page).locator(`input[type="radio"][value="${mode}"]`);
 
-test('settings shows what the machines use for GitHub and turns the login copy off', async ({
+test('settings shows what the machines use for GitHub and leaves the gh login', async ({
 	page
 }) => {
 	await page.goto('/settings');
-	const github = page.locator('section#github');
+	const github = ghSection(page);
 	await expect(github.getByRole('heading', { name: 'GitHub' })).toBeVisible();
 	// No token on the account: the token path is not offered (owner, 2026-12-01).
 	await expect(github.getByTestId('gh-token')).toHaveCount(0);
-	await expect(ghSwitch(page)).toBeChecked();
+	await expect(ghModes(page).getByRole('radio')).toHaveCount(3);
+	await expect(ghMode(page, 'login')).toBeChecked();
 	await shots(page, 'settings-github', 'section#github');
 
-	await ghSwitch(page).uncheck();
+	await ghMode(page, 'none').check();
 	await expect(page.locator('[data-sonner-toast]').first()).toBeVisible();
-	// It is the account's, so a reload shows it off.
+	await expect(ghModes(page)).toHaveAttribute('data-mode', 'none');
+	// It is the account's, so a reload shows it.
 	await page.reload();
-	await expect(ghSwitch(page)).not.toBeChecked();
+	await expect(ghMode(page, 'none')).toBeChecked();
 
-	// A failed save puts the switch back and says so. `click`, not
-	// `check`: the box ends where it started, which is the point.
+	// A failed save puts the choice back and says so.
 	await failNext('PATCH', '/me', 'internal');
-	await ghSwitch(page).click();
+	await ghMode(page, 'login').click();
 	await expect(page.locator('[data-sonner-toast][data-type="error"]').first()).toBeVisible();
-	await expect(ghSwitch(page)).not.toBeChecked();
+	await expect(ghMode(page, 'none')).toBeChecked();
 	await unfail('PATCH', '/me');
 
-	// Back on, for the specs that follow.
-	await ghSwitch(page).check();
+	// Back to the login, for the specs that follow.
+	await ghMode(page, 'login').check();
 	await page.reload();
-	await expect(ghSwitch(page)).toBeChecked();
+	await expect(ghMode(page, 'login')).toBeChecked();
+});
+
+// The app needs a working GitHub connector (I-1872): with none, picking it
+// opens the connect page and saves nothing, and the api refuses the mode
+// 409 github_not_connected; with one, it is saved; disconnecting the last
+// one leaves neither, never the login.
+test('settings switches GitHub between the gh login, the app and neither', async ({ page }) => {
+	const refused = await api('/me', {
+		method: 'PATCH',
+		body: JSON.stringify({ github: { mode: 'app' } })
+	});
+	expect(refused.status).toBe(409);
+	expect((await refused.json()).error.code).toBe('github_not_connected');
+
+	await page.goto('/settings');
+	await expect(ghMode(page, 'login')).toBeChecked();
+	await expect(ghSection(page).getByTestId('gh-connectors')).toHaveCount(0);
+	await ghMode(page, 'app').click();
+	await expect(page).toHaveURL('/settings/connectors/connect/github');
+	expect((await (await api('/me')).json()).github.mode).toBe('login');
+
+	// Connecting GitHub makes the app the mode.
+	const setup = await api('/connectors/github/setup', {
+		method: 'POST',
+		body: JSON.stringify({ installation_id: '5151', code: 'c-mode' })
+	});
+	expect(setup.ok).toBe(true);
+	await page.goto('/settings');
+	await expect(ghMode(page, 'app')).toBeChecked();
+	await expect(ghSection(page).getByTestId('gh-connectors').getByRole('link')).toHaveAttribute(
+		'href',
+		'/settings/connectors/github'
+	);
+	await shots(page, 'settings-github-app', 'section#github');
+
+	// Out of the app and back, on the page.
+	await ghMode(page, 'login').check();
+	await expect(ghModes(page)).toHaveAttribute('data-mode', 'login');
+	await ghMode(page, 'app').check();
+	await expect(ghModes(page)).toHaveAttribute('data-mode', 'app');
+	await page.reload();
+	await expect(ghMode(page, 'app')).toBeChecked();
+
+	// The connector broken: the api refuses the app again, and the page
+	// puts the choice back.
+	await ghMode(page, 'none').check();
+	await expect(ghModes(page)).toHaveAttribute('data-mode', 'none');
+	await fetch(`${process.env.FAKEAPI_ADMIN_URL}/connector`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ name: 'github', broken: true })
+	});
+	await page.reload();
+	await ghMode(page, 'app').click();
+	await expect(page.locator('[data-sonner-toast][data-type="error"]').first()).toBeVisible();
+	await expect(ghMode(page, 'none')).toBeChecked();
+
+	// Mended, back in the app; then disconnecting it leaves neither.
+	await api('/connectors/github/setup', {
+		method: 'POST',
+		body: JSON.stringify({ installation_id: '5151', code: 'c-mode-2' })
+	});
+	expect((await api('/me/connectors/github', { method: 'DELETE' })).status).toBe(204);
+	await page.reload();
+	await expect(ghMode(page, 'none')).toBeChecked();
+	await ghMode(page, 'login').check();
+	await expect(ghModes(page)).toHaveAttribute('data-mode', 'login');
 });
 
 // The token the account holds and when it expires come from the api; the
