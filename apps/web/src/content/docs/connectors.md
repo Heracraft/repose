@@ -129,7 +129,8 @@ An agent reads one of these in place of the provider's own error. On the HTTP pa
 | `forbidden` | The coolify connector refused this request: it is not allowed, or the connector's token was just replaced or removed. |
 | `upstream_error` | dash.example.com answered with an error. Try again later. |
 | (no longer available) | This project can no longer use the coolify connector. |
-| (AWS refused the role) | AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed. |
+| (AWS refused the role's trust) | AWS refused the viewer role. Check that its trust policy names https://id.repose.run and this connector's viewer scope. |
+| (AWS refused the request) | AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed. |
 
 An agent behind Grafana's or AWS's server on the machine reads the same lines in place of the server's own. Any other failure reads `The coolify connector could not do this. Try again in a minute.`
 
