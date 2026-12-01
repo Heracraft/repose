@@ -571,7 +571,7 @@
 				<p>
 					Own hardware is {t.days} days free, with no card, from when your first host joins.
 				</p>
-				<a href={resolve('/settings/hosts')} class="hk-banner-action">Add a host</a>
+				<a href={resolve('/hosts')} class="hk-banner-action">Add a host</a>
 			</div>
 		{:else if new Date(t.ends_at).getTime() > Date.now()}
 			<div class="hk-banner hk-banner--ok trial" role="status" data-testid="own-trial">

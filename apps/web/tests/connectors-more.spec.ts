@@ -45,9 +45,9 @@ test.beforeEach(async ({ page }) => {
 });
 
 test('GitHub connects through the App install', async ({ page }) => {
-	await page.goto('/settings/connectors');
+	await page.goto('/connectors');
 	await page.getByTestId('connect-github').click();
-	await expect(page).toHaveURL('/settings/connectors/connect/github');
+	await expect(page).toHaveURL('/connectors/connect/github');
 	await expect(page.getByRole('heading', { name: 'Connect GitHub' })).toBeVisible();
 	await expect(page.getByLabel('Token')).toHaveCount(0);
 	await shots(page, 'connect-github');
@@ -65,7 +65,7 @@ test('GitHub connects through the App install', async ({ page }) => {
 
 	// GitHub sends another GitHub user's code: refused, nothing kept.
 	await page.goto(
-		`/settings/connectors/connect/github?installation_id=4242&code=other-user&state=${state}`
+		`/connectors/connect/github?installation_id=4242&code=other-user&state=${state}`
 	);
 	await expect(page.getByTestId('connect-error')).toBeVisible();
 	await shots(page, 'connect-github-refused');
@@ -74,29 +74,29 @@ test('GitHub connects through the App install', async ({ page }) => {
 	// A state from another tab, or none kept here (a link someone sent):
 	// refused before the api is asked.
 	await page.evaluate(() => sessionStorage.setItem('repose.github.install.state', 'mine'));
-	await page.goto('/settings/connectors/connect/github?installation_id=4242&code=c1&state=theirs');
+	await page.goto('/connectors/connect/github?installation_id=4242&code=c1&state=theirs');
 	await expect(page.getByTestId('connect-error')).toBeVisible();
 	await page.evaluate(() => sessionStorage.removeItem('repose.github.install.state'));
-	await page.goto('/settings/connectors/connect/github?installation_id=4242&code=c1&state=any');
+	await page.goto('/connectors/connect/github?installation_id=4242&code=c1&state=any');
 	await expect(page.getByTestId('connect-error')).toBeVisible();
 	// Without a code nothing new connects.
-	await page.goto('/settings/connectors/connect/github?installation_id=4242&setup_action=update');
+	await page.goto('/connectors/connect/github?installation_id=4242&setup_action=update');
 	await expect(page.getByTestId('connect-error')).toBeVisible();
 
 	// The installer's own code: connected, on its page, no token anywhere.
 	await page.evaluate(() => sessionStorage.setItem('repose.github.install.state', 's1'));
 	await page.goto(
-		'/settings/connectors/connect/github?installation_id=4242&code=c2&state=s1&setup_action=install'
+		'/connectors/connect/github?installation_id=4242&code=c2&state=s1&setup_action=install'
 	);
-	await expect(page).toHaveURL('/settings/connectors/github');
+	await expect(page).toHaveURL('/connectors/github');
 	await expect(page.getByRole('heading', { name: 'github', exact: true })).toBeVisible();
 	await expect(page.getByText('acme', { exact: true })).toBeVisible();
 	await expect(page.getByRole('link', { name: 'Change repositories' })).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Change details' })).toHaveCount(0);
 	await shots(page, 'github');
 	// Back from a change made on GitHub, with no code: refreshed.
-	await page.goto('/settings/connectors/connect/github?installation_id=4242&setup_action=update');
-	await expect(page).toHaveURL('/settings/connectors/github');
+	await page.goto('/connectors/connect/github?installation_id=4242&setup_action=update');
+	await expect(page).toHaveURL('/connectors/github');
 	// Connecting made the app what the machines use (I-1872).
 	expect((await (await api('/me')).json()).github.mode).toBe('app');
 
@@ -113,18 +113,18 @@ test('GitHub connects through the App install', async ({ page }) => {
 	await expect(banner).toBeVisible();
 	await expect(banner.getByTestId('github-signin')).toHaveAttribute(
 		'href',
-		'/settings/connectors/connect/github'
+		'/connectors/connect/github'
 	);
 	await expect(banner.getByRole('button')).toHaveCount(0);
 	await shots(page, 'github-signin-needed', banner);
 	await banner.getByTestId('github-signin').click();
-	await expect(page).toHaveURL('/settings/connectors/connect/github');
+	await expect(page).toHaveURL('/connectors/connect/github');
 	// GitHub sends the sign-in back: mended.
 	await page.evaluate(() => sessionStorage.setItem('repose.github.install.state', 's2'));
 	await page.goto(
-		'/settings/connectors/connect/github?installation_id=4242&code=c3&state=s2&setup_action=update'
+		'/connectors/connect/github?installation_id=4242&code=c3&state=s2&setup_action=update'
 	);
-	await expect(page).toHaveURL('/settings/connectors/github');
+	await expect(page).toHaveURL('/connectors/github');
 	await expect(page.getByTestId('connector-broken')).toHaveCount(0);
 
 	// A typed installation id never connects (the api refuses it too).
@@ -136,17 +136,17 @@ test('GitHub connects through the App install', async ({ page }) => {
 });
 
 test('Cloudflare connects with an account id and a token', async ({ page }) => {
-	await page.goto('/settings/connectors/connect/cloudflare');
+	await page.goto('/connectors/connect/cloudflare');
 	await expect(page.getByRole('heading', { name: 'Connect Cloudflare' })).toBeVisible();
 	await page.getByLabel('Account id').fill('not-an-id');
 	await page.getByLabel('Token').fill('cf-tok');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page.getByTestId('connect-error')).toBeVisible();
-	await expect(page).toHaveURL('/settings/connectors/connect/cloudflare');
+	await expect(page).toHaveURL('/connectors/connect/cloudflare');
 	await shots(page, 'connect-cloudflare-refused');
 	await page.getByLabel('Account id').fill('0123456789ABCDEF0123456789abcdef');
 	await page.getByRole('button', { name: 'Connect' }).click();
-	await expect(page).toHaveURL('/settings/connectors/cloudflare');
+	await expect(page).toHaveURL('/connectors/cloudflare');
 	await expect(page.getByText('0123456789abcdef0123456789abcdef')).toBeVisible();
 	await expect(page.getByText('https://mcp.cloudflare.com/mcp')).toBeVisible();
 	expect(await page.content()).not.toContain('cf-tok');
@@ -154,12 +154,12 @@ test('Cloudflare connects with an account id and a token', async ({ page }) => {
 });
 
 test('Azure shows each scope its federated credential', async ({ page }) => {
-	await page.goto('/settings/connectors/connect/azure');
+	await page.goto('/connectors/connect/azure');
 	await expect(page.getByLabel(/Viewer client id/)).toHaveCount(0);
 	await page.getByLabel('Tenant id').fill('aaaaaaaa-0000-0000-0000-000000000000');
 	await shots(page, 'connect-azure');
 	await page.getByRole('button', { name: 'Connect' }).click();
-	await expect(page).toHaveURL('/settings/connectors/azure');
+	await expect(page).toHaveURL('/connectors/azure');
 	await expect(page.getByTestId('connector-broken')).toBeVisible();
 	const setup = page.getByTestId('connector-setup');
 	await expect(setup).toContainText('az ad app federated-credential create');
@@ -172,18 +172,18 @@ test('Azure shows each scope its federated credential', async ({ page }) => {
 });
 
 test('GCP shows each scope its principal', async ({ page }) => {
-	await page.goto('/settings/connectors/connect/gcp');
+	await page.goto('/connectors/connect/gcp');
 	await expect(page.getByRole('heading', { name: 'Connect Google Cloud' })).toBeVisible();
 	await page.getByLabel('Workload identity provider').fill('projects/123/pools');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page.getByTestId('connect-error')).toBeVisible();
-	await expect(page).toHaveURL('/settings/connectors/connect/gcp');
+	await expect(page).toHaveURL('/connectors/connect/gcp');
 	await page
 		.getByLabel('Workload identity provider')
 		.fill('projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose');
 	await shots(page, 'connect-gcp');
 	await page.getByRole('button', { name: 'Connect' }).click();
-	await expect(page).toHaveURL('/settings/connectors/gcp');
+	await expect(page).toHaveURL('/connectors/gcp');
 	const setup = page.getByTestId('connector-setup');
 	await expect(setup).toContainText('gcloud');
 	await expect(setup).toContainText(
@@ -198,13 +198,13 @@ test('GCP shows each scope its principal', async ({ page }) => {
 });
 
 test('Coolify connects with MCP off and says how to get tools', async ({ page }) => {
-	await page.goto('/settings/connectors/connect/coolify');
+	await page.goto('/connectors/connect/coolify');
 	await page.getByText('More options').click();
 	await page.getByLabel('Name').fill('coolify-nomcp');
 	await page.getByLabel('Coolify address').fill('https://nomcp.example.com');
 	await page.getByLabel('Token').fill('cool-tok-2');
 	await page.getByRole('button', { name: 'Connect' }).click();
-	await expect(page).toHaveURL('/settings/connectors/coolify-nomcp');
+	await expect(page).toHaveURL('/connectors/coolify-nomcp');
 	await expect(page.getByTestId('connector-tools').getByRole('code')).toBeVisible();
 	await shots(page, 'coolify-nomcp');
 	await api('/me/connectors/coolify-nomcp', { method: 'DELETE' });

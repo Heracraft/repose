@@ -4,9 +4,9 @@
 
   From 1024px a 12.5rem rail beside the page, sticky under the header and
   as tall as the window: Projects, Questions (with the pending count),
-  Billing and Settings; under a hairline the projects by name, one dot each
+  Connectors, Hosts, Billing and Settings; under a hairline the projects by name, one dot each
   (amber while an agent waits on you); and at its foot the plan, one state
-  line per billing mode, left off /billing. Below 1024px the same four
+  line per billing mode, left off /billing. Below 1024px the same six
   places are a sticky strip under the header (57 + 44 = 101px, the docs
   sub-bar's line), and in trouble (payment failed, suspended, no plan, the
   waitlist, a held seat) one plan line under it.
@@ -39,10 +39,12 @@
 	/** Rows the group shows before "All N". */
 	const ROWS = 8;
 
-	type Place = 'projects' | 'questions' | 'billing' | 'settings';
+	type Place = 'projects' | 'questions' | 'connectors' | 'hosts' | 'billing' | 'settings';
 	const places: { id: Place; href: string; label: string }[] = [
 		{ id: 'projects', href: resolve('/projects'), label: 'Projects' },
 		{ id: 'questions', href: resolve('/questions'), label: 'Questions' },
+		{ id: 'connectors', href: resolve('/connectors'), label: 'Connectors' },
+		{ id: 'hosts', href: resolve('/hosts'), label: 'Hosts' },
 		{ id: 'billing', href: resolve('/billing'), label: 'Billing' },
 		{ id: 'settings', href: resolve('/settings'), label: 'Settings' }
 	];
@@ -245,6 +247,14 @@
 								/>
 								<path d="M6.6 5.4a1.45 1.45 0 0 1 2.8.5c0 1-1.4 1.2-1.4 2" />
 								<path d="M8 9.3v.01" />
+							{:else if place.id === 'connectors'}
+								<path d="M6 2v3M10 2v3" />
+								<path d="M4.5 5h7v2.5a3.5 3.5 0 0 1-7 0Z" />
+								<path d="M8 11v3" />
+							{:else if place.id === 'hosts'}
+								<rect x="2.5" y="2.5" width="11" height="4.5" rx="1" />
+								<rect x="2.5" y="9" width="11" height="4.5" rx="1" />
+								<path d="M5 4.75h.01M5 11.25h.01" />
 							{:else if place.id === 'billing'}
 								<rect x="1.75" y="3.5" width="12.5" height="9" rx="1.5" />
 								<path d="M1.75 6.5h12.5M4.5 10h2" />

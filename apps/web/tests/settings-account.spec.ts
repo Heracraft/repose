@@ -379,7 +379,7 @@ test('each Settings tab holds its own sections, the account first', async ({ pag
 		// Hosts' head is its count too ("1 host"), and "Your own
 		// hardware" while the account owns none, which is every account
 		// until one adds a machine (I-1366).
-		['Hosts', '/settings/hosts', [/^(Your own hardware|\d+ hosts?)$/]]
+		['Hosts', '/hosts', [/^(Your own hardware|\d+ hosts?)$/]]
 	] as const) {
 		await tab(page, name).click();
 		await expect(page).toHaveURL(url);
@@ -411,7 +411,7 @@ test('the Settings tabs fit a phone and hold still between tabs', async ({ page 
 		'/settings/secrets',
 		'/settings/tokens',
 		'/settings/machine-nix',
-		'/settings/hosts'
+		'/hosts'
 	]) {
 		await page.goto(url);
 		const nav = page.getByRole('navigation', { name: 'Settings' });
@@ -634,7 +634,7 @@ test('settings switches GitHub between the gh login, the app and neither', async
 	await expect(ghMode(page, 'login')).toBeChecked();
 	await expect(ghSection(page).getByTestId('gh-connectors')).toHaveCount(0);
 	await ghMode(page, 'app').click();
-	await expect(page).toHaveURL('/settings/connectors/connect/github');
+	await expect(page).toHaveURL('/connectors/connect/github');
 	expect((await (await api('/me')).json()).github.mode).toBe('login');
 
 	// Connecting GitHub makes the app the mode.
@@ -647,7 +647,7 @@ test('settings switches GitHub between the gh login, the app and neither', async
 	await expect(ghMode(page, 'app')).toBeChecked();
 	await expect(ghSection(page).getByTestId('gh-connectors').getByRole('link')).toHaveAttribute(
 		'href',
-		'/settings/connectors/github'
+		'/connectors/github'
 	);
 	await shots(page, 'settings-github-app', 'section#github');
 

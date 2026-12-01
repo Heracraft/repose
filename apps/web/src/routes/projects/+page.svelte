@@ -831,7 +831,7 @@
 								>{freeHosts > 0 ? 'Start a cloud trial' : 'Choose a plan'}</a
 							>
 							{#if freeHosts > 0}
-								<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"
+								<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
 									>Add a Linux box or Mac mini</a
 								>
 							{/if}
@@ -842,7 +842,7 @@
 					     way in, above. -->
 					<div class="hk-empty-row" data-testid="own-no-host">
 						<span>Own hardware runs your machines on a host of your own.</span>
-						<a href={resolve('/settings/hosts')} class="hk-btn-secondary hk-btn-sm"
+						<a href={resolve('/hosts')} class="hk-btn-secondary hk-btn-sm"
 							>Add a Linux box or Mac mini</a
 						>
 					</div>

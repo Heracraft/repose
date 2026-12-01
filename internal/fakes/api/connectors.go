@@ -235,6 +235,9 @@ func (f *Fake) listConnectorKinds(w http.ResponseWriter, r *http.Request) *apiEr
 			if in.Default != "" {
 				m["default"] = in.Default
 			}
+			if in.Auto {
+				m["auto"] = true
+			}
 			fk.Inputs = append(fk.Inputs, m)
 		}
 		for _, sc := range d.Scopes {

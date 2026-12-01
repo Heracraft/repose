@@ -183,7 +183,7 @@ test('the Mac step says the CLI comes first when the api composes the command', 
 }) => {
 	await ownedHost({ limit: 1, set_install: true, install_line: 'repose host add --join %s' });
 	try {
-		await page.goto('/settings/hosts');
+		await page.goto('/hosts');
 		await page.getByRole('button', { name: 'Add a host' }).click();
 		const dialog = page.getByTestId('host-dialog');
 		await dialog.getByLabel('Name', { exact: true }).fill('box-cmd');
@@ -206,7 +206,7 @@ test('adding a host shows the x86 installer first and the Mac step with its size
 }) => {
 	await ownedHost({ limit: 1, set_install: true, install_line: '' });
 	try {
-		await page.goto('/settings/hosts');
+		await page.goto('/hosts');
 		await page.getByRole('button', { name: 'Add a host' }).click();
 		const dialog = page.getByTestId('host-dialog');
 		await dialog.getByLabel('Name', { exact: true }).fill('box');
@@ -266,7 +266,7 @@ test('removing an x86 host shows the uninstall line', async ({ page }) => {
 	await ownedHost({ name: 'box', arch: 'x86_64' });
 	await ownedHost({ name: 'mini' });
 	try {
-		await page.goto('/settings/hosts');
+		await page.goto('/hosts');
 		await page.getByRole('button', { name: 'Remove mini…' }).click();
 		await expect(page.getByTestId('host-uninstall-x86')).toHaveCount(0);
 		await page.getByRole('button', { name: 'Keep it' }).click();

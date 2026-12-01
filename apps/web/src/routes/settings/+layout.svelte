@@ -1,6 +1,6 @@
 <script lang="ts">
-	// Settings' seven tabs (DECISIONS I-841, I-1322, I-1366, I-1834): General,
-	// Notifications, Secrets, API tokens, Connectors, machine.nix and Hosts, links on PageShell's hairline as
+	// Settings' tabs (DECISIONS I-841, I-1322): General, Notifications,
+	// Secrets, API tokens and machine.nix, links on PageShell's hairline as
 	// a project's tabs are. machine.nix is listed only for an account with a
 	// Nix project (I-1490): it reaches no other machine. Its page still
 	// opens from a direct link, and its tab shows while it is open. The layout draws the title and the tabs, so a tab switch moves
@@ -20,19 +20,14 @@
 		{ href: resolve('/settings/notifications'), label: 'Notifications' },
 		{ href: resolve('/settings/secrets'), label: 'Secrets' },
 		{ href: resolve('/settings/tokens'), label: 'API tokens' },
-		{ href: resolve('/settings/connectors'), label: 'Connectors' },
-		{ href: machineNix, label: 'machine.nix' },
-		{ href: resolve('/settings/hosts'), label: 'Hosts' }
+		{ href: machineNix, label: 'machine.nix' }
 	];
 	/** A project from before I-1462 has no guest_runtime and is a Nix one. */
 	let hasNix = $derived(!!projectsStore.list?.some((p) => (p.guest_runtime ?? 'nix') === 'nix'));
 	let tabs = $derived(
 		allTabs.filter((t) => t.href !== machineNix || hasNix || page.url.pathname === machineNix)
 	);
-	/** A tab is current on its own page and on the pages under it (a connector's). */
-	const current = (href: string) =>
-		page.url.pathname === href ||
-		(href === resolve('/settings/connectors') && page.url.pathname.startsWith(href + '/'));
+	const current = (href: string) => page.url.pathname === href;
 	onMount(() => {
 		void projectsStore.refresh(30_000);
 	});
