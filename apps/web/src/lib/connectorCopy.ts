@@ -24,8 +24,7 @@ export const HINT: Record<string, string> = {
 	'grafana.token': 'From a service account with the Admin role.',
 	'cloudflare.account_id': 'On your Cloudflare account’s home page.',
 	'azure.tenant_id': 'Microsoft Entra ID, Overview, Tenant ID.',
-	'gcp.audience':
-		'projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER',
+	'gcp.audience': 'projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER',
 	'gcp.viewer_service_account': 'Machines with viewer access act as this account.',
 	'gcp.editor_service_account': 'Machines with editor access act as this account.',
 	'aws.region': 'Default region for AWS tools on machines.',

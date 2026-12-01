@@ -176,8 +176,7 @@
 		if (!c) return;
 		projectsError = undefined;
 		if (narrow && chosen.length === 0) {
-			projectsError =
-				"Tick at least one project.";
+			projectsError = 'Tick at least one project.';
 			return;
 		}
 		const keep = (id: string) => !narrow || chosen.includes(id);
@@ -339,8 +338,8 @@
 							Not set up yet. Create the roles with the template below, then paste their ARNs under
 							Change details.
 						{:else if c.status_reason === 'owner_left'}
-							Whoever connected this is no longer an owner of {c.inputs.account}. Another owner needs to
-							connect it again.
+							Whoever connected this is no longer an owner of {c.inputs.account}. Another owner
+							needs to connect it again.
 						{:else if c.status_reason === 'needs_members'}
 							An owner of {c.inputs.account} needs to approve the app's new permissions on GitHub.
 						{:else if c.method === 'federate'}
@@ -644,9 +643,7 @@
 			{/if}
 
 			<h3 class="hk-h4 sub-h">Standing grants</h3>
-			<p class="lede">
-				Allowed at every start, without asking.
-			</p>
+			<p class="lede">Allowed at every start, without asking.</p>
 			{#if c.standing.length > 0}
 				<ul class="standing" data-testid="standing">
 					{#each c.standing as s (s.project_id)}

@@ -574,8 +574,7 @@ test.afterAll(async () => {
 	await api('/me/secrets/GH_TOKEN', { method: 'DELETE' });
 });
 
-const ghSwitch = (page: Page) =>
-	page.locator('section#github').getByRole('checkbox');
+const ghSwitch = (page: Page) => page.locator('section#github').getByRole('checkbox');
 
 test('settings shows what the machines use for GitHub and turns the login copy off', async ({
 	page

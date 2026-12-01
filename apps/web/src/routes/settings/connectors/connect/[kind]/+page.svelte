@@ -46,7 +46,9 @@
 		(kind?.inputs ?? []).filter((x) => !x.scope && !(x.default && !x.required))
 	);
 	/** Fields with a default most people keep, behind More options. */
-	let moreInputs = $derived((kind?.inputs ?? []).filter((x) => !x.scope && x.default && !x.required));
+	let moreInputs = $derived(
+		(kind?.inputs ?? []).filter((x) => !x.scope && x.default && !x.required)
+	);
 	const hint = (field: string) => (kind ? HINT[`${kind.kind}.${field}`] : undefined);
 
 	async function load() {
@@ -157,12 +159,14 @@
 			</ol>
 			{#if CONSOLE[kind.kind]}
 				<p class="console">
+					<!-- eslint-disable svelte/no-navigation-without-resolve -- a provider's console URL -->
 					<a
 						class="hk-link"
 						href={CONSOLE[kind.kind].href}
 						target="_blank"
 						rel="noopener noreferrer">Open the {CONSOLE[kind.kind].label}</a
 					>
+					<!-- eslint-enable svelte/no-navigation-without-resolve -->
 				</p>
 			{/if}
 

@@ -38,9 +38,7 @@
 	onMount(load);
 
 	let ordered = $derived(
-		[...kinds].sort(
-			(a, b) => (ORDER.indexOf(a.kind) + 1 || 99) - (ORDER.indexOf(b.kind) + 1 || 99)
-		)
+		[...kinds].sort((a, b) => (ORDER.indexOf(a.kind) + 1 || 99) - (ORDER.indexOf(b.kind) + 1 || 99))
 	);
 	const connectedCount = (kind: string) => (connectors ?? []).filter((c) => c.kind === kind).length;
 
@@ -57,9 +55,7 @@
 				: 'Connectors'}
 		</h2>
 	</div>
-	<p class="lede">
-		Connect a service once. Agents ask you before they use it.
-	</p>
+	<p class="lede">Connect a service once. Agents ask you before they use it.</p>
 	<LoadState
 		status={connectors !== undefined ? 'ready' : loadError ? 'failed' : 'loading'}
 		error={loadError}
@@ -91,8 +87,8 @@
 								<span class="name-cell">
 									<ProviderIcon kind={c.kind} size={18} />
 									<a
-									class="hk-link"
-									href={resolve('/settings/connectors/[name]', { name: c.name })}
+										class="hk-link"
+										href={resolve('/settings/connectors/[name]', { name: c.name })}
 										data-testid={`connector-${c.name}`}>{c.name}</a
 									>
 								</span>

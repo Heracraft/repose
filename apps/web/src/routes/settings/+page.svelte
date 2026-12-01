@@ -317,8 +317,8 @@
 						{#if ghToken === 'yes' && ghExpiresSoon}
 							<code>repose github setup</code> on a laptop stores a new one.
 						{:else if ghToken === 'yes'}
-							Made by <code>repose github setup</code>. While set, <code>gh</code> on machines uses
-							it instead of your login.
+							Made by <code>repose github setup</code>. While set, <code>gh</code> on machines uses it
+							instead of your login.
 						{:else}
 							<code>repose github setup</code> on a laptop makes one for the repositories you pick.
 						{/if}
