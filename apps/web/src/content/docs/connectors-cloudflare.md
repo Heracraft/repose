@@ -15,7 +15,7 @@ You give repose one Cloudflare token that may create tokens. Such a token can ma
 From your laptop:
 
 ```
-$ repose connectors add cloudflare --input account_id=0123456789abcdef0123456789abcdef
+$ repose connectors add cloudflare --input account_id=0123abcd
 Cloudflare token: ****************************************
 ```
 

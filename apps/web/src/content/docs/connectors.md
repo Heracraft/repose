@@ -14,7 +14,7 @@ The machine never holds a Coolify or Grafana token. It holds a sealed copy that 
 On the dashboard, open **Settings**, **Connectors**, and pick the provider. The page lists the steps and checks the connection before it saves it. From your laptop:
 
 ```
-$ repose connectors add coolify --url https://coolify.example.com
+$ repose connectors add coolify --url https://coolify.example
 Coolify token: ****************************************
 Connected coolify (Coolify).
 ```
