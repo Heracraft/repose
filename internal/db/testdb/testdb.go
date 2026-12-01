@@ -131,8 +131,15 @@ func makeTemplate(admin string) error {
 		return err
 	}
 	defer pool.Close()
-	_, err = db.MigrateUp(ctx, pool)
-	return err
+	if _, err = db.MigrateUp(ctx, pool); err != nil {
+		return err
+	}
+	// Last month's partitions too: tests write samples a few hours back,
+	// which early in a month fall in the month before, and MigrateUp makes
+	// only this month and the next (ENG-336: every such test failed on
+	// 2026-12-01 at 00:05Z with "no partition of relation").
+	now := time.Now().UTC()
+	return db.EnsurePartitions(ctx, pool, time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, time.UTC))
 }
 
 // Open returns a pool on a fresh, migrated database for this test. The
