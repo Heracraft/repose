@@ -301,29 +301,22 @@
 						</p>
 					</div>
 				</div>
-				<div class="gh-row">
-					<p class="consequence">
-						{#if ghToken === 'yes'}
+				{#if ghToken === 'yes'}
+					<div class="gh-row" data-testid="gh-token">
+						<p class="consequence">
 							<code>GH_TOKEN</code> secret: set{#if me.github?.token_expires_at}, {ghEnds(
 									me.github.token_expires_at
 								).toLowerCase()}{/if}.
-						{:else if ghToken === 'no'}
-							No <code>GH_TOKEN</code> secret.
-						{:else}
-							Could not read whether your account holds a <code>GH_TOKEN</code>.
-						{/if}
-					</p>
-					<p class="field-note">
-						{#if ghToken === 'yes' && ghExpiresSoon}
-							<code>repose github setup</code> on a laptop stores a new one.
-						{:else if ghToken === 'yes'}
-							Made by <code>repose github setup</code>. While set, <code>gh</code> on machines uses it
-							instead of your login.
-						{:else}
-							<code>repose github setup</code> on a laptop makes one for the repositories you pick.
-						{/if}
-					</p>
-				</div>
+						</p>
+						<p class="field-note">
+							{#if ghExpiresSoon}
+								<code>repose github setup</code> on a laptop stores a new one.
+							{:else}
+								While set, <code>gh</code> on machines uses it instead of your login.
+							{/if}
+						</p>
+					</div>
+				{/if}
 			</div>
 		</section>
 	{/if}

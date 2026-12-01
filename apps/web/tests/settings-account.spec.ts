@@ -588,8 +588,8 @@ test('settings shows what the machines use for GitHub and turns the login copy o
 	await page.goto('/settings');
 	const github = page.locator('section#github');
 	await expect(github.getByRole('heading', { name: 'GitHub' })).toBeVisible();
-	// No token on the account yet: the section says where one comes from.
-	await expect(github.getByText('repose github setup')).toBeVisible();
+	// No token on the account: the token path is not offered (owner, 2026-12-01).
+	await expect(github.getByTestId('gh-token')).toHaveCount(0);
 	await expect(ghSwitch(page)).toBeChecked();
 	await shots(page, 'settings-github', 'section#github');
 
@@ -630,7 +630,7 @@ test('settings names the account GitHub token and when it expires', async ({ pag
 
 	await page.goto('/settings');
 	const github = page.locator('section#github');
-	await expect(github.getByText(/GH_TOKEN/)).toBeVisible();
+	await expect(github.getByTestId('gh-token')).toBeVisible();
 	await expect(github).toContainText(/expires/i);
 	await expect(github).not.toContainText('github_pat_');
 	await shots(page, 'settings-github-token', 'section#github');
