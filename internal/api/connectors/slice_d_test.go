@@ -281,8 +281,9 @@ func TestGitHubInstallMintRemintRevoke(t *testing.T) {
 
 // Cloudflare: the parent sealed with api.cloudflare.com and the account
 // id, checked through the proxy; the child minted on the proxy for the
-// grant's whole life and handed back in clear, stored as ciphertext,
-// pushed as the token file and CLOUDFLARE_API_TOKEN, revoked at the end.
+// grant's whole life and kept there, sealed (DECISIONS I-1886): the
+// machine gets the sealed child, the relay address and the placeholder,
+// never a Cloudflare token; revoked at the end.
 func TestCloudflareMintOnProxyRevoke(t *testing.T) {
 	e := newDEnv(t)
 	acct := "0123456789abcdef0123456789abcdef"
@@ -316,13 +317,20 @@ func TestCloudflareMintOnProxyRevoke(t *testing.T) {
 		t.Fatalf("issue %+v %v", gv, err)
 	}
 	m := e.proxy.Mints()[1]
-	if m.Kind != "cloudflare" || m.Scope != "editor" || m.SecondsToLive != 6*3600 || !m.Plaintext || m.Name != cn.MintName(gv.ConnectorID, gv.ID, 1) {
+	if m.Kind != "cloudflare" || m.Scope != "editor" || m.SecondsToLive != 6*3600 || m.Plaintext || m.Name != cn.MintName(gv.ConnectorID, gv.ID, 1) {
 		t.Fatalf("grant mint %+v", m)
 	}
 	d := e.delivery("cloudflare")
 	ev := envOf(d)
-	if d.Grant != "live" || file(d, "token") != m.Token || ev["CLOUDFLARE_API_TOKEN"] != m.Token || ev["CLOUDFLARE_ACCOUNT_ID"] != acct || d.DirectOrigin != "https://mcp.cloudflare.com" || len(d.Sealed) != 0 {
+	if d.Grant != "live" || d.Transport != string(cn.TransportRelay) || len(d.Files) != 0 || d.DirectOrigin != "" || len(d.Sealed) == 0 ||
+		ev["CLOUDFLARE_API_TOKEN"] != cn.Placeholder || ev["CLOUDFLARE_API_BASE_URL"] != "http://127.0.0.1:9228/cloudflare/client/v4" || ev["CLOUDFLARE_ACCOUNT_ID"] != acct {
 		t.Fatalf("delivery %+v env %v", d, ev)
+	}
+	if c, err := e.proxy.OpenChild(d.Sealed); err != nil || c.Upstream != cn.CloudflareAPI || c.Inject.Token != m.Token {
+		t.Fatalf("sealed child: upstream %q, holds the minted token %v, %v", c.Upstream, c.Inject.Token == m.Token, err)
+	}
+	if strings.Contains(d.String(), m.Token) {
+		t.Fatal("the minted token is in the delivery")
 	}
 	// Re-pushes and ticks within the grant mint nothing more: the child
 	// lives as long as the grant.
@@ -346,7 +354,7 @@ func TestCloudflareMintOnProxyRevoke(t *testing.T) {
 	if n := e.count("select count(*) from connector_children where ciphertext is not null"); n != 0 {
 		t.Fatalf("%d stored values after the end", n)
 	}
-	if d := e.delivery("cloudflare"); d.Grant != "none" || len(d.Files) != 0 || len(d.Env) != 0 {
+	if d := e.delivery("cloudflare"); d.Grant != "none" || len(d.Files) != 0 || len(d.Env) != 0 || len(d.Sealed) != 0 {
 		t.Fatalf("after revoke %+v", d)
 	}
 	dump := e.dumpTables()

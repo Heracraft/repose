@@ -1,24 +1,28 @@
 package connectors
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
 
 // Cloudflare: account API tokens minted per grant on the connector proxy
 // from a sealed parent that may create tokens (proposal §11.5, DECISIONS
-// I-1856), used directly from the guest. The agent sees MCP server
-// `cloudflare`, the shim, which guestd sends to Cloudflare's own MCP
-// server with the child token; wrangler reads CLOUDFLARE_API_TOKEN and
-// CLOUDFLARE_ACCOUNT_ID. The child is minted for the grant's whole life,
-// so its env value changes once per grant (DECISIONS I-1860). No sealed
-// copy: the guest holds the plaintext for wrangler anyway (F17).
+// I-1856), relayed sealed as Grafana's are (DECISIONS I-1886): the minted
+// token stays in the proxy, so no Cloudflare token is ever on the
+// machine. The agent sees MCP server `cloudflare`, the shim, relaying
+// through the proxy to Cloudflare's own MCP server (RelayOrigin sends its
+// one path to that host); scripts reach the API at
+// http://127.0.0.1:9228/<name>/client/v4/..., and wrangler takes the same
+// base from CLOUDFLARE_API_BASE_URL with the placeholder token, which
+// guestd strips. The child is minted for the grant's whole life.
 func init() {
 	register(&Definition{
 		Kind:         KindCloudflare,
 		Title:        "Cloudflare",
 		Method:       MethodMint,
-		Transport:    TransportDirect,
+		Transport:    TransportRelay,
+		Relayed:      true,
 		HasParent:    true,
 		Upstream:     CloudflareAPI,
 		ParentInputs: []string{"account_id"},
@@ -36,7 +40,8 @@ func init() {
 		Checks: []Check{{Method: "GET", Path: "/client/v4/accounts/{input:account_id}/tokens/permission_groups"}},
 		MCPURL: CloudflareMCPURL,
 		Env: []EnvVar{
-			{Name: "CLOUDFLARE_API_TOKEN", Value: "{token}"},
+			{Name: "CLOUDFLARE_API_BASE_URL", Value: fmt.Sprintf("http://127.0.0.1:%d/{name}/client/v4", GuestPort)},
+			{Name: "CLOUDFLARE_API_TOKEN", Value: Placeholder},
 			{Name: "CLOUDFLARE_ACCOUNT_ID", Value: "{input:account_id}"},
 		},
 		Warning: "Machines never get this token, only narrower ones made from it.",
@@ -49,9 +54,27 @@ func init() {
 // CloudflareAPI is the origin a Cloudflare parent is sealed with.
 const CloudflareAPI = "https://api.cloudflare.com"
 
-// CloudflareMCPURL is Cloudflare's own MCP server (the Code Mode API
-// server), which takes an API token as Bearer.
-const CloudflareMCPURL = "https://mcp.cloudflare.com/mcp"
+// CloudflareMCPOrigin is the host of Cloudflare's own MCP server (the
+// Code Mode API server), which takes the same API token as Bearer.
+const CloudflareMCPOrigin = "https://mcp.cloudflare.com"
+
+// cloudflareMCPPath is the MCP server's path on CloudflareMCPOrigin.
+const cloudflareMCPPath = "/mcp"
+
+// CloudflareMCPURL is Cloudflare's own MCP server.
+const CloudflareMCPURL = CloudflareMCPOrigin + cloudflareMCPPath
+
+// RelayOrigin is where the proxy sends a relayed request for path sub of
+// a child sealed with upstream. Cloudflare's MCP server is on its own
+// host beside its API, so that one path goes there (DECISIONS I-1886);
+// both hosts are fixed here, and the guest names only the path. Every
+// other request goes to upstream.
+func RelayOrigin(upstream, sub string) string {
+	if upstream == CloudflareAPI && (sub == cloudflareMCPPath || strings.HasPrefix(sub, cloudflareMCPPath+"/")) {
+		return CloudflareMCPOrigin
+	}
+	return upstream
+}
 
 // CloudflarePermission is one permission a scope's child gets: the
 // permission group names Cloudflare may list it under (the dashboard's

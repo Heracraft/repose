@@ -331,7 +331,10 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 	if !res.OK {
 		return nil, &Error{Status: http.StatusUnprocessableEntity, Code: cn.APIErrCheckFailed, Message: checkMessage(res.Code, res.Status, def, res.Missing), Detail: map[string]any{"reason": res.Code, "status": res.Status}}
 	}
-	if def.Transport == cn.TransportDirect {
+	if def.Transport == cn.TransportDirect || def.MCPURL != "" {
+		// A kind whose MCP server has a fixed address (Cloudflare's,
+		// relayed since I-1886) has its tools listed by the api with a
+		// short child the proxy makes, never with the parent.
 		return s.checkDirect(ctx, id, kind, inputs, sealed)
 	}
 	return res.MCPCache, nil

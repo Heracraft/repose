@@ -366,8 +366,8 @@ func (s *Service) makeCredential(ctx context.Context, g *grant) {
 		s.storeChild(ctx, g, res.Child, res.SID, res.Exp)
 	case cn.MethodMint:
 		if !def.Relayed {
-			// GitHub and Cloudflare: a plaintext child for the guest,
-			// stored as ciphertext (direct.go).
+			// GitHub: a plaintext child for the guest, stored as
+			// ciphertext (direct.go).
 			s.mintDirect(ctx, g, def)
 			return
 		}
