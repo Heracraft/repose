@@ -334,12 +334,16 @@ type Run struct {
 	// processes (I-1162).
 	PayloadPath string
 	DryRun      bool
-	// PayloadRun is the run whose payload this one replays.
+	// PayloadRun is the run whose payload this one replays: a fire's
+	// `payload_run`, shown as `replay_of` (I-1898).
 	PayloadRun *uuid.UUID
-	CommandID  *uuid.UUID
-	StartedAt  *time.Time
-	FinishedAt *time.Time
-	CreatedAt  time.Time
+	// DuplicateOf is, on a duplicate skip, the run that first let the
+	// event in; on the hour's coalesced row, the latest one (I-1898).
+	DuplicateOf *uuid.UUID
+	CommandID   *uuid.UUID
+	StartedAt   *time.Time
+	FinishedAt  *time.Time
+	CreatedAt   time.Time
 	// ProjectSlug is set only by the cross-project listing (AllRuns),
 	// where a row has to say which machine it ran on.
 	ProjectSlug string
@@ -621,7 +625,7 @@ const runCols = `id, project_id, trigger_id, trigger_name, source, state, coales
 	coalesce(summary, ''), coalesce(link_url, ''), coalesce(link_label, ''),
 	coalesce(tmux_window, ''), coalesce(dedupe_key, ''), delivery_id,
 	payload_bytes, skips, started_machine, coalesce(payload_path, ''), dry_run, payload_run,
-	command_id, started_at, finished_at, created_at`
+	duplicate_of, command_id, started_at, finished_at, created_at`
 
 // runColsR is runCols with every column qualified to the run, for the
 // one query that joins `projects` onto `trigger_runs`. The two tables
@@ -635,7 +639,7 @@ const runColsR = `r.id, r.project_id, r.trigger_id, r.trigger_name, r.source, r.
 	coalesce(r.summary, ''), coalesce(r.link_url, ''), coalesce(r.link_label, ''),
 	coalesce(r.tmux_window, ''), coalesce(r.dedupe_key, ''), r.delivery_id,
 	r.payload_bytes, r.skips, r.started_machine, coalesce(r.payload_path, ''), r.dry_run, r.payload_run,
-	r.command_id, r.started_at, r.finished_at, r.created_at`
+	r.duplicate_of, r.command_id, r.started_at, r.finished_at, r.created_at`
 
 // RunColsForTest and RunColsRForTest are the two column lists, for the
 // test that holds them to the same columns in the same order.
@@ -647,7 +651,7 @@ func scanRunWith(rows pgx.Rows, r *Run, extra *string) error {
 	return rows.Scan(&r.ID, &r.ProjectID, &r.TriggerID, &r.TriggerName, &r.Source, &r.State,
 		&r.Reason, &r.Summary, &r.LinkURL, &r.LinkLabel, &r.Window, &r.DedupeKey, &r.DeliveryID,
 		&r.PayloadBytes, &r.Skips, &r.StartedMachine, &r.PayloadPath, &r.DryRun, &r.PayloadRun,
-		&r.CommandID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt, extra)
+		&r.DuplicateOf, &r.CommandID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt, extra)
 }
 
 func scanRun(rows pgx.Rows) (Run, error) {
@@ -655,7 +659,7 @@ func scanRun(rows pgx.Rows) (Run, error) {
 	err := rows.Scan(&r.ID, &r.ProjectID, &r.TriggerID, &r.TriggerName, &r.Source, &r.State,
 		&r.Reason, &r.Summary, &r.LinkURL, &r.LinkLabel, &r.Window, &r.DedupeKey, &r.DeliveryID,
 		&r.PayloadBytes, &r.Skips, &r.StartedMachine, &r.PayloadPath, &r.DryRun, &r.PayloadRun,
-		&r.CommandID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt)
+		&r.DuplicateOf, &r.CommandID, &r.StartedAt, &r.FinishedAt, &r.CreatedAt)
 	return r, err
 }
 

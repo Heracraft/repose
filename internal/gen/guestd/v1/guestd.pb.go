@@ -3008,7 +3008,11 @@ type TriggerRun struct {
 	PayloadBytes uint64 `protobuf:"varint,12,opt,name=payload_bytes,json=payloadBytes,proto3" json:"payload_bytes,omitempty"`
 	// The source, for a run the api did not start: route (a delivery) or,
 	// after a guestd restart, the source the run was started with.
-	Source        string `protobuf:"bytes,14,opt,name=source,proto3" json:"source,omitempty"`
+	Source string `protobuf:"bytes,14,opt,name=source,proto3" json:"source,omitempty"`
+	// On a skip with reason duplicate: the run that first let this event's
+	// dedupe key in, a run id (DECISIONS I-1898). Empty when the key was
+	// remembered by a guestd that kept no run id with it.
+	DuplicateOf   string `protobuf:"bytes,15,opt,name=duplicate_of,json=duplicateOf,proto3" json:"duplicate_of,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3130,6 +3134,13 @@ func (x *TriggerRun) GetPayloadBytes() uint64 {
 func (x *TriggerRun) GetSource() string {
 	if x != nil {
 		return x.Source
+	}
+	return ""
+}
+
+func (x *TriggerRun) GetDuplicateOf() string {
+	if x != nil {
+		return x.DuplicateOf
 	}
 	return ""
 }
@@ -3539,7 +3550,7 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"grantScope\x12(\n" +
 	"\x10grant_duration_s\x18\x0f \x01(\rR\x0egrantDurationS\"8\n" +
 	"\x13ConnectorAuthFailed\x12!\n" +
-	"\fconnector_id\x18\x01 \x01(\tR\vconnectorId\"\x81\x03\n" +
+	"\fconnector_id\x18\x01 \x01(\tR\vconnectorId\"\xa4\x03\n" +
 	"\n" +
 	"TriggerRun\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x18\n" +
@@ -3557,7 +3568,8 @@ const file_repose_guestd_v1_guestd_proto_rawDesc = "" +
 	"\n" +
 	"dedupe_key\x18\v \x01(\tR\tdedupeKey\x12#\n" +
 	"\rpayload_bytes\x18\f \x01(\x04R\fpayloadBytes\x12\x16\n" +
-	"\x06source\x18\x0e \x01(\tR\x06sourceJ\x04\b\r\x10\x0e\"\xa6\x04\n" +
+	"\x06source\x18\x0e \x01(\tR\x06source\x12!\n" +
+	"\fduplicate_of\x18\x0f \x01(\tR\vduplicateOfJ\x04\b\r\x10\x0e\"\xa6\x04\n" +
 	"\x06Notify\x12/\n" +
 	"\x05ready\x18\x01 \x01(\v2\x17.repose.guestd.v1.ReadyH\x00R\x05ready\x12?\n" +
 	"\vagent_event\x18\x02 \x01(\v2\x1c.repose.guestd.v1.AgentEventH\x00R\n" +

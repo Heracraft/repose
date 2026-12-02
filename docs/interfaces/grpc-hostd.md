@@ -633,7 +633,8 @@ a gate's line at 200 bytes under the same UTF-8 rule as `summary`,
 (empty is dropped), `window` at most 64 bytes, `dedupe_key` at most 128
 bytes (it is a provider's own event id, which is why it is on the run row
 and in no log line), `source` one of `route`, `clock` or `hand` (anything
-else becomes empty) and `payload_bytes` as sent. Each guest gets a burst of 30 such notifications and one
+else becomes empty), `duplicate_of` a run id in its canonical form or
+empty (anything else becomes empty, I-1898) and `payload_bytes` as sent. Each guest gets a burst of 30 such notifications and one
 every 2 s after it; the rest are dropped and counted in
 `repose_host_guest_notify_dropped_total{reason}`. The first close (a
 `Question` with a state) of a question hostd passed as open passes without
