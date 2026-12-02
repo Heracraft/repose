@@ -596,19 +596,17 @@ func noBuilds(p *Project) bool {
 // claudePluginsStart runs the plugin script in the background, below the
 // agents (DECISIONS I-1890): its own transient user unit, so CPUWeight
 // and MemoryHigh bound the whole install and not only its first process,
-// with Nice and an idle I/O class. The unit is named, so a second carry
-// while one runs starts nothing new; the script is replaced by a rename,
-// so the running one keeps reading its own copy. Without a user manager
+// with Nice and an idle I/O class. A carry while the unit runs starts
+// nothing new; the script is replaced by a rename, so the running one
+// keeps reading its own copy. When systemd-run fails (no user manager)
 // the script runs niced in the session instead.
-const claudePluginsStart = `rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-if XDG_RUNTIME_DIR="$rt" systemctl --user show-environment >/dev/null 2>&1; then
-  XDG_RUNTIME_DIR="$rt" systemd-run --user --quiet --collect --unit=repose-claude-plugins \
-    -p Nice=10 -p IOSchedulingClass=idle -p CPUWeight=20 -p MemoryHigh=40% \
-    --setenv=PATH="$PATH" \
-    sh "$HOME/.repose/claude-plugins.sh" >/dev/null 2>&1 || true
-else
+const claudePluginsStart = `export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+systemctl --user -q is-active repose-claude-plugins.service 2>/dev/null && exit 0
+systemd-run --user --quiet --collect --unit=repose-claude-plugins \
+  -p Nice=10 -p IOSchedulingClass=idle -p CPUWeight=20 -p MemoryHigh=40% \
+  --setenv=PATH="$PATH" \
+  sh "$HOME/.repose/claude-plugins.sh" >/dev/null 2>&1 ||
   setsid -f nice -n 10 sh "$HOME/.repose/claude-plugins.sh" </dev/null >/dev/null 2>&1
-fi
 `
 
 // claudeItemHash is the item's marker value: each file's path, mode and

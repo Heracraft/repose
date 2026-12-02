@@ -786,15 +786,19 @@ func TestClaudePluginsStartCapped(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, ".repose", "claude-plugins.sh"), []byte("nice > "+ran+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	start := func(manager bool) {
+	start := func(manager, active bool) {
 		t.Helper()
-		code := "1"
+		runCode, activeCode := "1", "3"
 		if manager {
-			code = "0"
+			runCode = "0"
 		}
+		if active {
+			activeCode = "0"
+		}
+		_ = os.Remove(argv)
 		for name, body := range map[string]string{
-			"systemctl":   "#!/bin/sh\nexit " + code + "\n",
-			"systemd-run": "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argv + "\n",
+			"systemctl":   "#!/bin/sh\nexit " + activeCode + "\n",
+			"systemd-run": "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argv + "\nexit " + runCode + "\n",
 		} {
 			if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 				t.Fatal(err)
@@ -807,7 +811,12 @@ func TestClaudePluginsStartCapped(t *testing.T) {
 		}
 	}
 
-	start(true)
+	start(true, true)
+	if fileExists(argv) || fileExists(ran) {
+		t.Fatal("a second install started while one runs")
+	}
+
+	start(true, false)
 	got, _ := os.ReadFile(argv)
 	for _, want := range []string{"--user", "--unit=repose-claude-plugins", "Nice=10", "IOSchedulingClass=idle", "CPUWeight=20", "MemoryHigh=40%"} {
 		if !bytes.Contains(got, []byte(want+"\n")) {
@@ -818,7 +827,7 @@ func TestClaudePluginsStartCapped(t *testing.T) {
 		t.Error("the script also ran outside the unit")
 	}
 
-	start(false)
+	start(false, false)
 	deadline := time.Now().Add(5 * time.Second)
 	for !fileExists(ran) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
