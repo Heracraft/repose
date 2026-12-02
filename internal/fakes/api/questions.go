@@ -579,7 +579,7 @@ func (f *Fake) answerGrant(q *Question, answer, via string) *apiError {
 		return errf("connector_broken", "The %s connector is not working. Fix it at %s/%s first.", conn.Name, cn.SettingsURL, conn.Name)
 	}
 	p := f.projects[q.ProjectID]
-	g := &FakeGrant{ID: f.nextUUID(), Connector: q.Grant.Connector, ConnectorID: q.Grant.ConnectorID, Kind: q.Grant.Kind, ProjectID: q.ProjectID, GuestID: q.ProjectID,
+	g := &FakeGrant{ID: f.nextUUID(), Connector: q.Grant.Connector, ConnectorID: q.Grant.ConnectorID, Kind: q.Grant.Kind, ProjectID: q.ProjectID, Project: p.Name, GuestID: q.ProjectID,
 		Scope: q.Grant.Scope, State: cn.GrantLive, StartsAt: now, ExpiresAt: now.Add(time.Duration(q.Grant.DurationS) * time.Second), GrantedVia: via}
 	if via != "dashboard" && via != "cli" {
 		g.GrantedVia = "link"
