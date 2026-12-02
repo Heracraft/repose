@@ -6,7 +6,7 @@ parent: connectors
 order: 14.21
 ---
 
-With repose's GitHub App, your machines use GitHub as you. Each machine gets its own short-lived token for its own repository, and more only when you approve. Nothing is copied from your laptop.
+With repose's GitHub App, your machines use GitHub as you. Each machine gets its own short-lived token for its own repository. Nothing is copied from your laptop.
 
 Connecting the app switches your account from your laptop's `gh` login to the app ([what the machines use for GitHub](/docs/secrets#what-the-machines-use-for-github)).
 
@@ -20,7 +20,8 @@ Connecting the app switches your account from your laptop's `gh` login to the ap
 ## What each machine reaches
 
 - A machine started with `repose run` in a checkout of a GitHub repository can read and push to that repository, without asking.
-- For more, an agent asks for a grant: `repose-ask --grant github`. On a machine with no GitHub repository, a grant reaches every repository the app reaches.
+- Every grant on that machine, asked or not, reaches only that repository.
+- On a machine with no GitHub repository, an agent asks for a grant (`repose-ask --grant github`). Once you approve, it reaches every repository the app reaches.
 - A machine pushes only where you can push. To add or remove repositories, use **Change repositories** on the connector's page.
 
 ## Scopes
