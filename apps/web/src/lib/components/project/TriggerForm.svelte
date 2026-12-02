@@ -2,10 +2,11 @@
   Make a trigger, or change one (DECISIONS I-1266, amending I-1258;
   I-1360). Everything `repose triggers add` takes, with its defaults and
   its refusals: the door, the prompt, the agent, the working directory,
-  the timeout, the concurrency, the gate, the dedupe key and the four
-  switches. And what `repose webhooks add` takes, because the two are
-  one door with two receivers (I-1360): "Fires on" picks the door, and
-  on a webhook "Then" picks who answers it, an agent with a prompt or
+  the timeout, the concurrency, the gate, the dedupe key, what a stopped
+  machine does, the missed-run switch and the failure notice. And what
+  `repose webhooks add` takes, because the two are one door with two
+  receivers (I-1360): "Starts on" picks the door, and on a webhook
+  "Then" picks who answers it, an agent with a prompt or
   the app listening on a port in the machine. A trigger's route is named
   after the trigger, so there is no Route field; `--route NAME` on the
   CLI is the one place a route is named by hand.
@@ -17,9 +18,11 @@
   the one that is there. The other half of the field is a path to a file
   the machine already has, which is `--prompt-file`.
 
-  The settings past the door and the prompt open on a button, because
-  they have defaults that are right and a form of eighteen fields is a
-  form nobody reads.
+  Each choice is a radio list with one line of meaning, as the GitHub
+  access choice on Settings is (I-1906). Duplicates and what a stopped
+  machine does are on the form, because a user testing a webhook meets
+  them first; the rest have right defaults and open under "More
+  options", because a form of eighteen fields is a form nobody reads.
 -->
 <script lang="ts">
 	import { agentName } from '$lib/agents';

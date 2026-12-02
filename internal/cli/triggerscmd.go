@@ -20,7 +20,7 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			"Alone, list them.\n\n" +
 			"The prompt is a file in the machine and the payload is a file in the machine.\n" +
 			"repose stores neither; the row holds a path.",
-		Example: "  repose triggers add apply --route recruiting -p 'Read $REPOSE_PAYLOAD'\n" +
+		Example: "  repose triggers add apply --route recruiting -p 'Apply if the role fits'\n" +
 			"  repose triggers add triage --every 'weekdays 07:00' --prompt-file triage.md\n" +
 			"  repose triggers runs",
 		SuggestFor: []string{"trigger", "schedule", "cron"},

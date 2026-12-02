@@ -1293,4 +1293,4 @@ pointer, not a summary.
 - **I-1900** A RunTrigger answer reaches hostd, and an answer with no state is never read as failed (the owner's report of 93 false failures a day, 2026-12-02) — L40654
 - **I-1898** A duplicate skip names the run that first let its event in, a replay names the run it replays, and every guest skip carries the event's dedupe key (the owner, 2026-12-02) — L40660
 - **I-1906** A trigger has a page of its own, its state is Active or Paused in every surface, and the add form is a set of plain choices (the owner, 2026-12-02) — L40670
-- **I-1904** A trigger's prompt reaches its agent from a file the window reads, not inside the tmux command, so every prompt up to the 64 KB cap starts (found while building I-1896, 2026-12-02) — L40679
+- **I-1904** A trigger's prompt reaches its agent from a file the window reads, not inside the tmux command, so every prompt up to the 64 KB cap starts (found while building I-1896, 2026-12-02) — L40680

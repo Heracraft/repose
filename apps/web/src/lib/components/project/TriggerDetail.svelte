@@ -44,7 +44,6 @@
 	import { pollWhileVisible } from '$lib/poll';
 	import { ageShort, bytes, dateTime } from '$lib/format';
 	import {
-		dedupeWords,
 		eventFiles,
 		eventNote,
 		lastDeliveryStatus,
@@ -58,13 +57,7 @@
 		statusWord,
 		took
 	} from '$lib/triggers';
-	import type {
-		Project,
-		Trigger,
-		TriggerRun,
-		WebhookDelivery,
-		WebhookRoute
-	} from '$lib/api/types';
+	import type { Project, Trigger, TriggerRun, WebhookDelivery, WebhookRoute } from '$lib/api/types';
 
 	let { project, name }: { project: Project; name: string } = $props();
 	const projectId = $derived(project.id);
@@ -86,7 +79,6 @@
 	/** The run whose details are open. */
 	let openRun = $state<string | undefined>(undefined);
 
-	const list = $derived(resolve('/projects/[id]/triggers', { id: projectId }));
 	const agent = $derived(agentName(t?.agent || project.agent_default || 'claude'));
 	const url = $derived(t?.route?.url ?? fwd?.url ?? '');
 
@@ -194,7 +186,7 @@
 			if (t) await deleteTrigger(projectId, name);
 			else await deleteWebhook(projectId, name);
 			toast.success(`${name} removed.`);
-			await goto(list);
+			await goto(resolve('/projects/[id]/triggers', { id: projectId }));
 		} catch (err) {
 			toastApiError(err, `Could not remove ${name}.`);
 		} finally {
@@ -262,7 +254,7 @@
 </script>
 
 <section class="hk-section" aria-labelledby="trigger-title">
-	<p class="crumbs"><a href={list}>Triggers</a></p>
+	<p class="crumbs"><a href={resolve('/projects/[id]/triggers', { id: projectId })}>Triggers</a></p>
 
 	<LoadState
 		status={t || fwd || gone ? 'ready' : loadFailed ? 'failed' : 'loading'}
@@ -273,7 +265,9 @@
 		{#if gone}
 			<div class="hk-empty-row" data-testid="trigger-gone">
 				<h3 class="hk-empty-title">There is no trigger named {name}.</h3>
-				<a class="hk-link" href={list}>All triggers</a>
+				<a class="hk-link" href={resolve('/projects/[id]/triggers', { id: projectId })}
+					>All triggers</a
+				>
 			</div>
 		{:else if editing && (t || fwd)}
 			<div class="head">
@@ -470,11 +464,15 @@
 				<h3 class="hk-h4 sub-h">Settings</h3>
 				<dl class="hk-facts hk-facts--row settings">
 					{#if t.kind === 'route'}
-						<div>
+						<div class="wide">
 							<dt>Duplicates</dt>
 							<dd>
 								{#if t.dedupe}
-									An event is skipped when {dedupeWords(t.dedupe)} repeats within 24 hours.
+									{@const [kind, field] = t.dedupe.split(':', 2)}
+									<!-- The field's name never breaks at its own hyphens. -->
+									An event is skipped when the {#if kind === 'json'}body's
+										<span class="nw">{field}</span> field{:else}<span class="nw">{field}</span>
+										header{/if} repeats within 24 hours.
 								{:else}
 									Every delivery starts a run.
 								{/if}
@@ -482,7 +480,9 @@
 						</div>
 						<div>
 							<dt>Gate</dt>
-							<dd>{#if t.gate}<span class="hk-mono">{t.gate}</span>{:else}None{/if}</dd>
+							<dd>
+								{#if t.gate}<span class="hk-mono">{t.gate}</span>{:else}None{/if}
+							</dd>
 						</div>
 					{:else}
 						<div>
@@ -595,7 +595,8 @@
 															>the run {runById(r.duplicate_of)
 																? ageShort(runById(r.duplicate_of)!.created_at)
 																: 'before it'}</button
-														>{#if r.dedupe_key}, matched on <span class="hk-mono">{r.dedupe_key}</span
+														>{#if r.dedupe_key}, matched on <span class="hk-mono"
+																>{r.dedupe_key}</span
 															>{/if}.
 													{:else if r.payload_bytes > 0}
 														{bytes(r.payload_bytes)}{r.payload_kept
@@ -646,8 +647,11 @@
 													<dt>The agent's link</dt>
 													<dd>
 														<!-- eslint-disable svelte/no-navigation-without-resolve -- the agent's own address, checked by agentLink -->
-														<a class="hk-link" href={link.href} target="_blank" rel="noopener noreferrer"
-															>{link.text}</a
+														<a
+															class="hk-link"
+															href={link.href}
+															target="_blank"
+															rel="noopener noreferrer">{link.text}</a
 														>
 														<!-- eslint-enable svelte/no-navigation-without-resolve -->
 													</dd>
@@ -715,9 +719,12 @@
 					{#each deliveries as d, i (`${d.at}-${i}`)}
 						<tr>
 							<td
-								><span class={d.status < 300 ? 'hk-dot hk-dot--ok' : 'hk-dot hk-dot--err'}></span><span
-									class="hk-mono">{d.status}</span
-								>{#if d.outcome !== 'delivered'}<span class="muted"> {d.outcome}</span>{/if}</td
+								><span class={d.status < 300 ? 'hk-dot hk-dot--ok' : 'hk-dot hk-dot--err'}
+								></span><span class="hk-mono">{d.status}</span>{#if d.outcome !== 'delivered'}<span
+										class="muted"
+									>
+										{d.outcome}</span
+									>{/if}</td
 							>
 							<td class="c-when" title={dateTime(d.at)}>{ageShort(d.at)}</td>
 							<td class="c-took">{d.duration_ms} ms</td>
@@ -790,6 +797,13 @@
 		.settings {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 		}
+		/* A sentence, not a word: it takes the row rather than a column. */
+		.settings .wide {
+			grid-column: 1 / -1;
+		}
+	}
+	.nw {
+		white-space: nowrap;
 	}
 	.muted {
 		color: var(--hk-text-3);

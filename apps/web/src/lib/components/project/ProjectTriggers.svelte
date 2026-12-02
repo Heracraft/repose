@@ -79,15 +79,11 @@
 		return pollWhileVisible(() => load(true));
 	});
 
-	function href(name: string): string {
-		return resolve('/projects/[id]/triggers/[name]', { id: projectId, name });
-	}
-
 	async function onSaved(saved: Saved) {
 		adding = false;
 		const name = saved.kind === 'trigger' ? saved.trigger.name : saved.route.name;
 		toast.success(`${name} added.`);
-		await goto(href(name));
+		await goto(resolve('/projects/[id]/triggers/[name]', { id: projectId, name }));
 	}
 
 	/** What fires it, in the list's words. */
@@ -146,17 +142,22 @@
 								{@const r = row.route}
 								<tr data-testid={`trigger-row-${row.name}`}>
 									<td class="c-name">
-										<a class="tlink" href={href(row.name)}>{row.name}</a>
+										<a
+											class="tlink"
+											href={resolve('/projects/[id]/triggers/[name]', {
+												id: projectId,
+												name: row.name
+											})}>{row.name}</a
+										>
 										<span class="sub">
-											{fires(row)}{#if zoneNote(t)}<span class="muted zone">{zoneNote(t)}</span>{/if}{#if r}<span
-													class="muted zone">to your app</span
+											{fires(row)}{#if zoneNote(t)}<span class="muted zone">{zoneNote(t)}</span
+												>{/if}{#if r}<span class="muted zone">to your app</span
 												>{/if}{#if t && !t.enabled}<span class="zone">Paused</span>{/if}
 										</span>
 									</td>
 									<td class="c-fires">
-										{fires(row)}{#if zoneNote(t)}<span class="muted zone">{zoneNote(t)}</span>{/if}{#if r}<span
-												class="muted zone">to your app</span
-											>{/if}
+										{fires(row)}{#if zoneNote(t)}<span class="muted zone">{zoneNote(t)}</span
+											>{/if}{#if r}<span class="muted zone">to your app</span>{/if}
 									</td>
 									<td class="c-status">
 										{#if t}

@@ -389,6 +389,39 @@ test('a duplicate names the run it repeats, and Run again replays that run’s e
 	await expect(page.locator(`#run-detail-${p.first}`)).toBeVisible();
 });
 
+test('Check the gate only sends a run’s event through the gate as a dry run', async ({ page }) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'trig-gate',
+		remote_url: 'github.com/heracraft/trig-gate'
+	});
+	const res = await apiPost(`/projects/${p.id}/triggers`, {
+		name: 'apply',
+		kind: 'route',
+		gate: '.repose/gate.sh'
+	});
+	expect(res.ok).toBe(true);
+	const first = await addTriggerRun({
+		project_id: p.id,
+		trigger: 'apply',
+		state: 'done',
+		source: 'route',
+		payload_bytes: 412,
+		ago_minutes: 5
+	});
+	await page.goto(`/projects/${p.id}/triggers/apply`);
+	await page.locator(`#run-${first}`).getByRole('button', { name: 'Details' }).click();
+	// For a dry run the guest runs the gate and starts no agent; the fake
+	// leaves every fire queued, so the request is what this test can see.
+	const fired = page.waitForRequest(
+		(r) => r.method() === 'POST' && r.url().endsWith('/triggers/apply/fire')
+	);
+	await page
+		.locator(`#run-detail-${first}`)
+		.getByRole('button', { name: 'Check the gate only' })
+		.click();
+	expect((await fired).postDataJSON()).toEqual({ dry_run: true, payload_run: first });
+});
+
 test('Run now on a schedule starts a run by hand, and Stop stays available', async ({ page }) => {
 	const p = await seeded('trig-run');
 	await page.goto(`/projects/${p.id}/triggers/triage`);

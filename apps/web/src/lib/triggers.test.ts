@@ -1,14 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import {
-	TRIGGER_REASONS,
-	dedupeWords,
-	eventFiles,
-	eventNote,
-	maskedURL,
-	reasonSentence
-} from './triggers';
+import { TRIGGER_REASONS, eventFiles, eventNote, maskedURL, reasonSentence } from './triggers';
 
 // vitest runs with apps/web as the root, and the Go sources are four
 // directories up: a repo-relative path, not an import URL, because this
@@ -179,30 +172,4 @@ describe('a webhook URL as the page draws it', () => {
 			}
 		});
 	}
-});
-
-// A dedupe key is `header:NAME` or `json:FIELD` (internal/api/triggers
-// ValidDedupe); the page prints it in words. What is held here is that
-// the words name the field and never print the key's own syntax.
-describe('a dedupe key in words', () => {
-	it('names the header or the body field, without the key’s syntax', () => {
-		for (const [kind, field] of [
-			['header', 'X-GitHub-Delivery'],
-			['json', 'data.id']
-		]) {
-			const words = dedupeWords(`${kind}:${field}`);
-			expect(words).toContain(field);
-			expect(words).not.toContain(`${kind}:`);
-		}
-	});
-
-	it('tells a header from a body field of the same name', () => {
-		expect(dedupeWords('header:id')).not.toBe(dedupeWords('json:id'));
-	});
-
-	it('prints a key it does not know as it came, and nothing for none', () => {
-		expect(dedupeWords('query:id')).toBe('query:id');
-		expect(dedupeWords(undefined)).toBe('');
-		expect(dedupeWords('')).toBe('');
-	});
 });
