@@ -91,6 +91,17 @@ a bare `push` here is popped by whoever pops next: on 2026-10-17 a bare
 Commit to your branch instead; if you must stash, name it (`git stash push
 -m "<branch>: <what>"`) and apply it by that name, never `pop` the top.
 
+## Every user-facing text passes stop-slop
+
+Docs, landing and dashboard copy, CLI messages, emails, release notes and
+PR titles follow the stop-slop rules (owner, 2026-12-02;
+https://github.com/hardikpandya/stop-slop, installed as the `stop-slop`
+skill). Load the skill before you write any of them and run its quick
+checks before you commit: no adverbs, active voice with a human subject,
+no "not X, it's Y", no em dashes, no throat-clearing, no pull-quote lines.
+Name the feature plainly; a reader should know what it does from the
+title alone.
+
 ## Trust the reader
 
 Every line a user reads (CLI output, docs, landing and dashboard copy,
