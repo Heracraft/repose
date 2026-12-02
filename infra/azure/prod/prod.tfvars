@@ -66,9 +66,10 @@ manage_dns = false
 # Hosts are added one at a time; see infra/README.md. Each production host
 # has its own nixosConfigurations attribute (nix/hosts/<name>.nix, DECISIONS
 # I-40); the join token goes in prod.local.tfvars.
-hosts = ["host-02"]
+hosts = ["host-02", "host-03"]
 host_flake_attrs = {
   host-02 = "host-02"
+  host-03 = "host-03"
 }
 
 # host_shapes names a host that differs from the fallback above. It is empty
@@ -87,7 +88,12 @@ host_flake_attrs = {
 # and the RUNBOOK says how; the OS disk is inline on the VM resource, has no
 # grow procedure, and changing it later is a plan against a live host. $38 a
 # month at the P15 to P20 step.
-host_shapes = {}
+host_shapes = {
+  host-03 = {
+    size  = "Standard_D32as_v7"
+    class = "azure-d32as-v7"
+  }
+}
 
 # repose-prod holds the fleet and nothing else, so the inventory check in
 # modules/environment/inventory.tf speaks on every plan here (DECISIONS
