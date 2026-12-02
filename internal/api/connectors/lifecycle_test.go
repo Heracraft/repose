@@ -438,33 +438,54 @@ func TestF1ScopeInSubIsEnforced(t *testing.T) {
 	if err != nil || g.State != "live" {
 		t.Fatalf("grant %+v %v", g, err)
 	}
-	set, _ := e.svc.ForGuest(e.ctx, e.proj)
-	var tok string
-	env := map[string]string{}
-	for _, d := range set {
-		if d.Name == "aws" {
-			if len(d.Files) != 1 || d.Files[0].Name != "token" {
-				t.Fatalf("files %+v", d.Files)
-			}
-			tok = string(d.Files[0].Value)
-			for _, x := range d.Env {
-				env[x.Name] = x.Value
+	files := func() (map[string]string, map[string]string) {
+		set, _ := e.svc.ForGuest(e.ctx, e.proj)
+		f, env := map[string]string{}, map[string]string{}
+		for _, d := range set {
+			if d.Name == "aws" {
+				for _, x := range d.Files {
+					f[x.Name] = string(x.Value)
+				}
+				for _, x := range d.Env {
+					env[x.Name] = x.Value
+				}
 			}
 		}
+		return f, env
 	}
-	if env["AWS_ROLE_ARN"] != viewer || env["AWS_WEB_IDENTITY_TOKEN_FILE"] != "/run/repose/connectors/aws/token" || !strings.HasPrefix(env["AWS_ROLE_SESSION_NAME"], "repose-") || env["AWS_REGION"] != "us-east-1" {
+	last := func() sts.Call {
+		calls := e.sts.Calls()
+		return calls[len(calls)-1]
+	}
+	// The machine gets the role's credentials and a config that reads
+	// them, never the token that could assume the role (I-1914).
+	f, env := files()
+	if _, has := f["token"]; has || len(f) != 2 || !strings.Contains(f["config"], "credential_process = cat /run/repose/connectors/aws/credentials.json") ||
+		!strings.Contains(f["credentials.json"], `"AccessKeyId":"ASIAFAKE`) {
+		t.Fatalf("files %v", f)
+	}
+	if env["AWS_CONFIG_FILE"] != "/run/repose/connectors/aws/config" || env["AWS_REGION"] != "us-east-1" || env["AWS_ROLE_ARN"] != "" || env["AWS_WEB_IDENTITY_TOKEN_FILE"] != "" {
 		t.Fatalf("env %v", env)
 	}
+	if c := last(); c.RoleArn != viewer || c.Policy != "" || c.Seconds != 3600 {
+		t.Fatalf("the viewer grant's assume: %+v", c)
+	}
+
+	// Trust stays pinned to each preset's sub.
+	signer := e.svc.Issuer
 	c := &connectors.HTTPSTS{Endpoint: e.sts.URL()}
-	err = c.AssumeRole(e.ctx, editor, tok, "test")
+	viewTok, _, err := signer.Token(e.ctx, oidc.Claims{Sub: cn.FederationSub(v.ID, "viewer"), Aud: "sts.amazonaws.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.AssumeRole(e.ctx, editor, viewTok, "test")
 	var se *connectors.STSError
 	if !asSTS(err, &se) || se.Code != "AccessDenied" {
 		t.Fatalf("viewer token on editor role: %v", err)
 	}
-	if err := c.AssumeRole(e.ctx, viewer, tok, "test"); err != nil {
+	if err := c.AssumeRole(e.ctx, viewer, viewTok, "test"); err != nil {
 		t.Fatalf("viewer on viewer: %v", err)
 	}
-	signer := e.svc.Issuer
 	edTok, _, err := signer.Token(e.ctx, oidc.Claims{Sub: cn.FederationSub(v.ID, "editor"), Aud: "sts.amazonaws.com"})
 	if err != nil {
 		t.Fatal(err)
@@ -472,9 +493,34 @@ func TestF1ScopeInSubIsEnforced(t *testing.T) {
 	if err := c.AssumeRole(e.ctx, editor, edTok, "test"); err != nil {
 		t.Fatalf("editor on editor: %v", err)
 	}
-	for _, call := range e.sts.Calls() {
-		t.Logf("sts: role=%s sub=%s ok=%v code=%s", call.RoleArn[strings.LastIndex(call.RoleArn, "/")+1:], call.Sub, call.OK, call.Code)
+
+	// A narrow grant rides on the role its parts need, with a session
+	// policy of exactly them: reads on the viewer role, an edit on the
+	// editor's (I-1914).
+	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Scope: "s3:read:my-bucket/logs", Via: cn.ViaCLI}); err != nil {
+		t.Fatal(err)
 	}
+	if f, _ = files(); f["credentials.json"] == "" {
+		t.Fatalf("narrow read files %v", f)
+	}
+	if c := last(); c.RoleArn != viewer || !strings.Contains(c.Policy, `"arn:aws:s3:::my-bucket"`) || !strings.Contains(c.Policy, `"s3:prefix":["logs*"]`) ||
+		!strings.Contains(c.Policy, `"arn:aws:s3:::my-bucket/logs*"`) || strings.Contains(c.Policy, "s3:PutObject") || strings.Contains(c.Policy, "ListAllMyBuckets") {
+		t.Fatalf("narrow read assume: role %s policy %s", c.RoleArn, c.Policy)
+	}
+	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Scope: "lambda:edit:deploy-fn", Via: cn.ViaCLI}); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ = files(); f["credentials.json"] == "" {
+		t.Fatalf("narrow edit files %v", f)
+	}
+	if c := last(); c.RoleArn != editor || !strings.Contains(c.Policy, `"lambda:UpdateFunctionCode"`) ||
+		!strings.Contains(c.Policy, `"arn:aws:lambda:us-east-1:123456789012:function:deploy-fn"`) || strings.Contains(c.Policy, "lambda:ListFunctions") {
+		t.Fatalf("narrow edit assume: role %s policy %s", c.RoleArn, c.Policy)
+	}
+	for _, call := range e.sts.Calls() {
+		t.Logf("sts: role=%s sub=%s ok=%v code=%s policy=%dB", call.RoleArn[strings.LastIndex(call.RoleArn, "/")+1:], call.Sub, call.OK, call.Code, len(call.Policy))
+	}
+	_ = g
 }
 
 func asSTS(err error, target **connectors.STSError) bool {
@@ -489,10 +535,7 @@ func asSTS(err error, target **connectors.STSError) bool {
 // token is 25 minutes old, and not before.
 func TestFederationRefreshEveryThirtyMinutes(t *testing.T) {
 	e := newEnv(t)
-	e.svc.STS = nil
-	if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Inputs: map[string]string{"viewer_role_arn": "arn:aws:iam::123456789012:role/v"}}); err != nil {
-		t.Fatal(err)
-	}
+	e.connectAWS(t, "aws")
 	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Via: cn.ViaCLI}); err != nil {
 		t.Fatal(err)
 	}
@@ -599,11 +642,8 @@ type ctxT = context.Context
 // the kind's env default is marked env_default.
 func TestEnvOnEveryLiveGrantDefaultMarked(t *testing.T) {
 	e := newEnv(t)
-	e.svc.STS = nil
 	for _, n := range []string{"aws", "aws-2"} {
-		if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Name: n, Inputs: map[string]string{"viewer_role_arn": "arn:aws:iam::123456789012:role/" + n}}); err != nil {
-			t.Fatal(err)
-		}
+		e.connectAWS(t, n)
 		if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: n, ProjectID: e.proj, Via: cn.ViaCLI}); err != nil {
 			t.Fatal(err)
 		}
@@ -613,10 +653,10 @@ func TestEnvOnEveryLiveGrantDefaultMarked(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range set {
-		if len(d.Env) != 4 || d.EnvDefault != (d.Name == "aws") {
+		if len(d.Env) != 3 || d.EnvDefault != (d.Name == "aws") {
 			t.Fatalf("%s env %d default %v", d.Name, len(d.Env), d.EnvDefault)
 		}
-		t.Logf("%s: env %d names, env_default %v, AWS_ROLE_ARN %s", d.Name, len(d.Env), d.EnvDefault, d.Env[0].Value)
+		t.Logf("%s: env %d names, env_default %v, %s=%s", d.Name, len(d.Env), d.EnvDefault, d.Env[0].Name, d.Env[0].Value)
 	}
 }
 
@@ -640,4 +680,19 @@ func TestEgressEventsAddUp(t *testing.T) {
 		t.Fatalf("unknown kind: %v", err)
 	}
 	t.Logf("connector_egress for the minute: in %d out %d (a destroyed project's line dropped)", in, out)
+}
+
+// connectAWS connects an AWS connector name whose viewer role trusts
+// repose, checked: its grants assume the role (DECISIONS I-1914).
+func (e *env) connectAWS(t *testing.T, name string) {
+	t.Helper()
+	role := "arn:aws:iam::123456789012:role/" + name
+	v, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Name: name, Inputs: map[string]string{"viewer_role_arn": role}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.sts.AddRole(role, sts.Trust{Issuer: e.issuer.URL, Aud: "sts.amazonaws.com", Sub: v.Scopes[0].Sub})
+	if _, err := e.svc.Check(e.ctx, e.user, name); err != nil {
+		t.Fatal(err)
+	}
 }

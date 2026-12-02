@@ -22,8 +22,9 @@ proxy halves are slices A and B of the proposal, §16.
 - **On the machine:** one MCP server per connector the project may use, in
   all six agents, always present. `repose-ask --grant NAME "why"` asks the
   owner; `http://127.0.0.1:9228/NAME/` reaches a relayed or direct
-  connector from a script; AWS sets `AWS_ROLE_ARN`,
-  `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_SESSION_NAME`, `AWS_REGION`.
+  connector from a script; AWS sets `AWS_CONFIG_FILE` (a config whose
+  `credential_process` prints the credentials the api assumed),
+  `AWS_SDK_LOAD_CONFIG` and `AWS_REGION` (I-1914).
 - **In the machine guide:** the "Connectors" section, every line marked
   `needs: repose-mcp` or `needs: repose-ask`.
 

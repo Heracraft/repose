@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1260 entries.
+1261 entries.
 
 ## Scope
 
@@ -1269,7 +1269,7 @@ pointer, not a summary.
 - **I-1848** Collisions: the user's entry of the same name wins and `repose mcp ls` says so; two accounts at one provider take distinct names; a laptop server of the connector's upstream URL is adopted under its own name (owner ruling 6, 2026-11-30) — L40483
 - **I-1850** No OAuth reaches an agent: agents see only the shim; 404 on OAuth discovery paths in guestd and the proxy; no provider 401 or `WWW-Authenticate` passed through; the plain errors of proposal §8.3; the per-agent test at every agent bump (owner ruling 7, 2026-11-30) — L40487
 - **I-1852** Grants: `repose-ask --grant`, the `grant` question kind and exit 8; one tap for a repeat and a dashboard confirm for a first or wider grant; grants end at `repose stop`; standing grants per project and scope; account-wide by default with a project list (owner rulings 9, 2026-11-30, built as the recommended default) — amended by I-1876; amended by I-1884; L40492
-- **I-1854** repose is an OIDC issuer at `https://id.repose.run`: RS256 with a Key Vault key, signing in the api; `sub = repose:connector:<id>:scope:<scope>`, one role, credential or principal per scope; tokens of 1 h pushed every 30 min (2026-11-30, critic F1) — L40496
+- **I-1854** repose is an OIDC issuer at `https://id.repose.run`: RS256 with a Key Vault key, signing in the api; `sub = repose:connector:<id>:scope:<scope>`, one role, credential or principal per scope; tokens of 1 h pushed every 30 min (2026-11-30, critic F1) — amended by I-1914; L40496
 - **I-1856** Minting: once per grant and before expiry only, each mint uniquely named (`repose-<grant id>-<n>`) and recorded by handle, stored and re-pushed, every handle revoked at the grant's end, swept daily; Grafana and Cloudflare mint on the proxy from a sealed parent; GitHub mints in the api with repose's App key (2026-11-30, critic F4) — amended by I-1874; amended by I-1886; amended by I-1912; L40503
 - **I-1858** Static tokens are relayed sealed (Coolify); self-hosted URLs follow the old proposal's §8.3; the proxy dials through `notify/egress.go`'s public-only dialer and follows no redirect (2026-11-30) — L40508
 - **I-1860** `UpdateConnectors` and `WriteConnectors` deliver the whole set; connector env carries stable values only and joins the file `BASH_ENV` loads, a named secret of the same name winning; one env default per kind; GitHub sets no `GH_TOKEN` and answers git through a helper scoped to its installation (2026-11-30, critic F14) — L40513
@@ -1292,3 +1292,4 @@ pointer, not a summary.
 - **I-1908** App mode's grant of a machine's own repository is recorded and shown as automatic, never as a standing grant, and each account can turn it off (the owner, 2026-12-02) — amended by I-1910; L40647
 - **I-1910** App mode's automatic GitHub grant is a machine's first hour; after it an agent's ask for its own repository is granted at once; an asked grant lasts 1 hour by default; the history shows one row per machine run (the owner, 2026-12-02) — L40656
 - **I-1912** A grant may name less than a preset: comma-joined `product:access[:resource]` parts, and a Cloudflare grant then holds only those products, DNS on the zones it names (the owner, 2026-12-02) — L40665
+- **I-1914** An AWS grant gets credentials the api assumed, never the federation token; a narrow AWS scope is a session policy on the role it rides on (the owner, 2026-12-02) — L40674
