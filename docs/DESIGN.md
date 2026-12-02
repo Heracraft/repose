@@ -68,9 +68,10 @@ one cap of 100 projects per account, running or stopped, bounds abuse
 
 ## 4. Hosts
 
-**Hardware.** Azure Intel Dsv7 family (Granite Rapids; the subscription
-cannot create v5 or v6 sizes, DECISIONS I-39), East US, created with
-`--security-type Standard`. **A fleet has one size per host, not one size.**
+**Hardware.** Azure v7 sizes, Intel Dsv7 (Granite Rapids) or AMD Dasv7
+(Turin), East US, created with `--security-type Standard` (the
+subscription cannot create v5 or v6 sizes, DECISIONS I-39). New hosts are
+AMD (DECISIONS I-1894). **A fleet has one size per host, not one size.**
 host-01 is `Standard_D16s_v7` (16 vCPU, 64 GB, about $770 a month
 on-demand), which holds 7 large or 14 small running guests with its roughly
 8 GB host reserve; stopped projects cost only disk, so 20 projects fit as
@@ -84,10 +85,16 @@ host in place is still deallocate, resize, start, with its guests stopped for
 the minutes it takes, because the guest volumes live on the managed data disk
 and not the local temp disk; that is why capacity is added as another host.
 See DECISIONS I-14. Trusted Launch and Confidential
-VMs disable nested virtualization. AMD sizes (`Da*`, `Ea*`, and the `v7` AMD
-line this repo's dev box runs on) are excluded: measured nested-KVM penalties
-on Azure AMD are 50 to 90 percent versus roughly 10 percent on Intel. ARM sizes
-do not support nested virtualization.
+VMs disable nested virtualization. AMD was excluded until 2026-12-02 on a
+2022 measurement of older Azure AMD sizes (50 to 90 percent nested-KVM
+penalty, Cloud Hypervisor issue #4827). Measured again on v7, with ten busy
+neighbour guests, an Intel `D32s_v7` guest's 10 ms sleep overran by 69 to
+96 ms at p99 and an AMD `D32as_v7` guest's by 0.23 to 0.74 ms, and the AMD
+size costs 31 percent less (`docs/reports/2026-12-02-guest-speed.md`,
+DECISIONS I-1894). Only Dasv7 and Dalsv7 are allowed: older AMD sizes are
+unmeasured, and sizes with a local disk do not pass the installer's disk
+check. Both vendors run one host configuration, which loads the KVM module
+for the CPU it finds. ARM sizes do not support nested virtualization.
 
 **OS.** NixOS, installed onto the stock Ubuntu image with `nixos-anywhere`
 from `nix/hosts/`. The host configuration declares:

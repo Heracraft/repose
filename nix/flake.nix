@@ -314,6 +314,9 @@
       # account (DECISIONS I-40).
       nixosConfigurations.host-01 = mkHost { hostName = "host-01"; modules = [ ./hosts/host-01.nix ]; };
       nixosConfigurations.host-02 = mkHost { hostName = "host-02"; modules = [ ./hosts/host-02.nix ]; };
+      # The first AMD host (DECISIONS I-1894), not yet created: the owner's
+      # apply adds it (docs/ops/RUNBOOK.md, "Adding an AMD host").
+      nixosConfigurations.host-03 = mkHost { hostName = "host-03"; modules = [ ./hosts/host-03.nix ]; };
       # The staging host (infra/README.md, "Staging"): the same configuration
       # pointed at `hostdev` instead of the api, because staging has no
       # control plane (DECISIONS I-642).

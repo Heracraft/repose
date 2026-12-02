@@ -17,8 +17,8 @@ the other way round.
 Never run a direct install of anything from `nix/` on this
 machine. Host, edge and guest configurations are built here and deployed
 there. The dev shell (`nix develop`) is the only thing meant to run locally.
-This box is an Azure AMD size; hosts must be Intel (`docs/DESIGN.md` §4), so
-nothing measured here says anything about a host.
+This box is an Azure `D8alds_v7`, not a host size (`docs/DESIGN.md` §4,
+DECISIONS I-1894), so nothing measured here says anything about a host.
 
 ## Docs are the spec, and the spec changes through DECISIONS.md
 

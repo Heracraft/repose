@@ -476,7 +476,8 @@ Rules that hold regardless of convenience. Each names its failure.
   and is borrowed by the relay for one handshake. A view that wanted a
   port on a host, or a copy of a credential somewhere a third process
   could read, would be a different feature and needs its own decision.
-- **`security_type = Standard` and Intel hosts.** Not security in itself,
+- **`security_type = Standard` and a size that nests (Intel Dsv7, AMD
+  Dasv7, I-1894).** Not security in itself,
   but a Trusted Launch host silently has no `/dev/kvm`, and a fallback to
   containers "just for now" would collapse boundary 1.
 

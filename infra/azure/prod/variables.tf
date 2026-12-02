@@ -90,7 +90,7 @@ variable "join_tokens" {
 
 variable "host_size" {
   type        = string
-  description = "Azure VM size for hosts."
+  description = "Azure VM size for hosts: an Intel Dsv7 or an AMD Dasv7 size (DECISIONS I-1894)."
   default     = "Standard_D16s_v7"
 }
 

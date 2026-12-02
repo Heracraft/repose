@@ -391,7 +391,10 @@ the apply log, because it travels as file content and never as an argument.
 A new host does not have to be the size of the ones already running: every
 size and disk value is per host, with the committed fleet value as the
 fallback. host-02, a `D64s_v7` added beside host-01's `D16s_v7`, is what that
-looks like (DECISIONS I-14).
+looks like (DECISIONS I-14). It does not have to be the same CPU vendor
+either: an Intel `Dsv7` and an AMD `Dasv7` host run the same configuration,
+and new hosts are AMD (DECISIONS I-1894; `docs/ops/RUNBOOK.md`, "Adding an
+AMD host and moving host-02's guests").
 
 Read "Watching an install" below before you start one. An install that goes
 wrong goes wrong quietly: host-02's first attempt held this environment's
@@ -495,7 +498,8 @@ Then:
 
 The apply creates the VM and its data disk, installs NixOS with
 nixos-anywhere through the edge, checks that `/dev/kvm` exists and that
-`kvm_intel` nested is `Y`, writes the token to `/run/repose/join-token` and
+nested is on in the KVM module the host loaded (`kvm_intel` `Y` on Intel,
+`kvm_amd` `1` on AMD; DECISIONS I-1894), writes the token to `/run/repose/join-token` and
 restarts `hostd`. `repose-admin hosts list` shows `ready` within about two
 minutes of the reboot; if it does not, the runbook entry is
 "Host never registered".

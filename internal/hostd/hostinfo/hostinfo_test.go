@@ -197,8 +197,8 @@ func TestTainted(t *testing.T) {
 		}
 	}
 
-	// This machine's own word, read for real: hosts are Intel and this box
-	// is Azure AMD, so the value says nothing about a host, but the read
+	// This machine's own word, read for real: this box is not a host, so
+	// the value says nothing about a host, but the read
 	// path has to work on a live /proc. A Mac has no /proc and no taint
 	// word; hostd there reads neither.
 	if runtime.GOOS != "linux" {

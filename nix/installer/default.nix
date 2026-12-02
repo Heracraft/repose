@@ -93,8 +93,8 @@
     # The VF: networkd must not touch it. Named 05 so it is read before
     # any unit that could claim it, including nixpkgs' catch-all
     # 99-ethernet-default-dhcp. mlx5_core and mlx4_core are the VF
-    # drivers on the older Azure SKUs; mana is the one the Intel v7 sizes
-    # hosts must run (docs/DESIGN.md §4) use.
+    # drivers on the older Azure SKUs; mana is the one the v7 sizes hosts
+    # run, Intel and AMD alike (docs/DESIGN.md §4), use.
     systemd.network.networks."05-vf-unmanaged" = {
       matchConfig.Driver = "mana mlx5_core mlx4_core";
       linkConfig.Unmanaged = true;

@@ -50,8 +50,8 @@ provider module for hosts is an addition, not a rewrite.
     .#<host flake attr> root@<private ip>` through the edge as a jump host,
     under a coreutils `timeout` of `install_deadline` and always with
     `--kexec`, pointing at the image this flake builds,
-    a post-install check that `/dev/kvm` exists and `kvm_intel` nested is
-    `Y`, and a final provisioner that writes the join token to
+    a post-install check that `/dev/kvm` exists and nested is on in the
+    loaded KVM module (`kvm_intel` `Y` or `kvm_amd` `1`, I-1894), and a final provisioner that writes the join token to
     `/run/repose/join-token` as file content and restarts `hostd`
     (DECISIONS I-20: cloud-init cannot deliver it, because nixos-anywhere
     replaces the system that ran cloud-init). Tag `repose:role=host`.
@@ -508,7 +508,7 @@ IOPS and throughput, which are variables and can be raised in place later.
   `nsg-hosts`; REPOSE-VM-001 and REPOSE-VM-002 fail it on any VM with Secure
   Boot or a vTPM, which is how a "hardened" host with no `/dev/kvm` gets
   caught. `make -C infra check` runs fmt, validate and these.
-- Manual once: confirm `/dev/kvm` exists and `cat /sys/module/kvm_intel/parameters/nested` is `Y` on a freshly applied host.
+- Manual once: confirm `/dev/kvm` exists and `cat /sys/module/kvm_intel/parameters/nested` is `Y` (Intel) or `cat /sys/module/kvm_amd/parameters/nested` is `1` (AMD) on a freshly applied host.
 
 ## 8. Rollback
 

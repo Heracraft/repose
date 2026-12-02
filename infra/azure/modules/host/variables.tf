@@ -32,7 +32,7 @@ variable "join_token" {
 }
 
 variable "size" {
-  description = "Azure VM size. Must be an Intel Dsv5/Dsv6 size (docs/DESIGN.md §4)."
+  description = "Azure VM size. An Intel Dsv5/Dsv6/Dsv7 size or an AMD Dasv7/Dalsv7 size (docs/DESIGN.md §4, DECISIONS I-1894)."
   type        = string
 }
 

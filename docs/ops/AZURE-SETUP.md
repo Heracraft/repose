@@ -12,11 +12,14 @@ a day.
    below goes into this subscription.
 
 2. **Check vCPU quota in East US.** Portal: Quotas → Compute → filter
-   region East US. Every VM is in the Dsv7 family (`host_shapes` and
+   region East US. Every VM is in the Dsv7 family, and new hosts in the
+   Dasv7 family (`host_shapes` and
    `host_size`, `edge_size` and `coolify_size` in
    `infra/azure/prod/prod.tfvars`):
    - `Standard Dsv7 Family vCPUs` (`StandardDsv7Family`): 350. Checked
      2026-10-25: 32 used, 96 with host-02.
+   - `Standard Dasv7 Family vCPUs`: 350. Checked 2026-12-02: 0 used; an
+     AMD host-03 (`D32as_v7`) takes 32 (DECISIONS I-1894).
    - `Total Regional vCPUs`: **350** since 2026-10-14 (raised from 65;
      `docs/ops/LAUNCH.md` §3). Checked 2026-10-25: 40 used, 104 with
      host-02. Two hosts plus the control VM and the edge are 86
@@ -54,12 +57,13 @@ a day.
    "Cost"). A forgotten `D16s_v7` burns $25 a day; a `D64s_v7`, about $100.
 
 8. **Know the two settings agents must get right, so you can check them.**
-   Hosts must be Intel Dsv7 (host-01 is a `Standard_D16s_v7`, host-02 a `D64s_v7`; each host's size is its own `host_shapes` entry, DECISIONS I-14 and I-39) with security type `Standard`. This subscription cannot create v5 or v6 sizes at all (verified 2026-09-20); the v7 families come with a 350 vCPU quota each, so no quota request is needed for them.
+   Hosts are AMD Dasv7 (or Dalsv7), or Intel Dsv7 (host-02 is a `Standard_D32s_v7`; each host's size is its own `host_shapes` entry, DECISIONS I-14, I-39, I-1894) with security type `Standard`. New hosts are AMD: on v7, beside ten busy neighbours, a guest's 10 ms sleep overran by 69-96 ms at p99 on Intel and under 1 ms on AMD, and the AMD size costs 31 percent less (`docs/reports/2026-12-02-guest-speed.md`). This subscription cannot create v5 or v6 sizes at all (verified 2026-09-20); the v7 families come with a 350 vCPU quota each, so no quota request is needed for them.
    The portal defaults to Trusted Launch, which silently disables nested
-   virtualization. AMD sizes (any `a` in the size name, like this dev box's
-   `D8alds_v7`) are excluded. If East US has no capacity for the size when a
-   host is created, the fallback is the same size in `v6`, then another
-   Intel region, never AMD.
+   virtualization. AMD sizes other than Dasv7 and Dalsv7 are refused: older
+   ones are unmeasured, and a size with a local disk (a `d` before the `s`,
+   like this dev box's `D8alds_v7`) fails the installer's disk check. If East
+   US has no capacity for the AMD size when a host is created, the fallback
+   is the same Intel size (`D32as_v7` to `D32s_v7`), then another region.
 
 9. **Have an SSH key for bootstrapping.** nixos-anywhere needs to SSH into
    the fresh Ubuntu VM as `azureuser` with your key. The key on this box
