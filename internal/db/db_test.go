@@ -434,3 +434,57 @@ func TestOwnedHostsAreNeverAzure(t *testing.T) {
 		}
 	}
 }
+
+// 0068 (I-1908): a GitHub grant recorded as standing on a project with no
+// standing grant of that connector was App mode's, and becomes automatic;
+// a real standing grant, of GitHub or any other connector, stays standing.
+func TestGitHubAutomaticRelabel(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	const automatic = 68 // 0068_github_automatic, I-1908
+	if _, err := db.MigrateTo(ctx, pool, automatic-1); err != nil {
+		t.Fatal(err)
+	}
+	var uid string
+	if err := pool.QueryRow(ctx, `insert into users (id, logto_sub, email, handle) values (gen_random_uuid(), 's', 'o@example.test', 'o') returning id`).Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`insert into projects (id, user_id, name, slug, class, state, volume_bytes) values
+			('00000000-0000-7000-8000-0000000000a1', $1, 'auto', 'auto', 'small', 'stopped', 1),
+			('00000000-0000-7000-8000-0000000000a2', $1, 'set', 'set', 'small', 'stopped', 1)`,
+		`insert into connectors (id, user_id, name, kind) values
+			('00000000-0000-7000-8000-0000000000c1', $1, 'github', 'github'),
+			('00000000-0000-7000-8000-0000000000c2', $1, 'coolify', 'coolify')`,
+		`insert into connector_standing (connector_id, project_id, scope, max_duration_s) values
+			('00000000-0000-7000-8000-0000000000c1', '00000000-0000-7000-8000-0000000000a2', 'viewer', 3600),
+			('00000000-0000-7000-8000-0000000000c2', '00000000-0000-7000-8000-0000000000a1', 'viewer', 3600)`,
+		`insert into connector_grants (id, connector_id, project_id, guest_id, scope, expires_at, granted_via) values
+			('00000000-0000-7000-8000-0000000000e1', '00000000-0000-7000-8000-0000000000c1', '00000000-0000-7000-8000-0000000000a1', gen_random_uuid(), 'editor', now(), 'standing'),
+			('00000000-0000-7000-8000-0000000000e2', '00000000-0000-7000-8000-0000000000c1', '00000000-0000-7000-8000-0000000000a2', gen_random_uuid(), 'viewer', now(), 'standing'),
+			('00000000-0000-7000-8000-0000000000e3', '00000000-0000-7000-8000-0000000000c2', '00000000-0000-7000-8000-0000000000a1', gen_random_uuid(), 'viewer', now(), 'standing'),
+			('00000000-0000-7000-8000-0000000000e4', '00000000-0000-7000-8000-0000000000c1', '00000000-0000-7000-8000-0000000000a1', gen_random_uuid(), 'editor', now(), 'dashboard')`,
+	}
+	for _, s := range stmts {
+		args := []any{}
+		if strings.Contains(s, "$1") {
+			args = append(args, uid)
+		}
+		if _, err := pool.Exec(ctx, s, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.MigrateUp(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"e1": "automatic", "e2": "standing", "e3": "standing", "e4": "dashboard"} {
+		var got string
+		if err := pool.QueryRow(ctx, "select granted_via from connector_grants where id = $1", "00000000-0000-7000-8000-0000000000"+id).Scan(&got); err != nil || got != want {
+			t.Fatalf("grant %s: granted_via %q (%v), want %q", id, got, err, want)
+		}
+	}
+	var on bool
+	if err := pool.QueryRow(ctx, "select github_automatic from users where id = $1", uid).Scan(&on); err != nil || !on {
+		t.Fatalf("github_automatic %v (%v), want on", on, err)
+	}
+}

@@ -486,7 +486,10 @@ type userRec struct {
 	// said about its GH_TOKEN (I-1342).
 	GhMode           string
 	GhTokenExpiresAt *time.Time
-	Cancelling       bool
+	// GhAutomaticOff is the account's App mode automatic grant switched
+	// off (I-1908); a new account has it on.
+	GhAutomaticOff bool
+	Cancelling     bool
 	// personal is the account's machine.nix saves, oldest first (I-490).
 	personal []*personalRev
 	// secrets is the account's secrets, for every project (I-697).
