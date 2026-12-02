@@ -322,6 +322,10 @@ message TriggerRun {
   // The source, for a run the api did not start: route (a delivery) or,
   // after a guestd restart, the source the run was started with.
   string source = 14;
+  // On a skip with reason duplicate: the run that first let this event's
+  // dedupe key in, a run id (DECISIONS I-1898). Empty when the key was
+  // remembered by a guestd that kept no run id with it.
+  string duplicate_of = 15;
 }
 
 message Notify {

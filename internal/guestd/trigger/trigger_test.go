@@ -9,11 +9,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/heracraft/repose/internal/agentwindow"
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 	"github.com/heracraft/repose/internal/guestd/trigger"
@@ -153,15 +155,16 @@ func TestADeliveryOpensOneWindowWithThePromptOnArgv(t *testing.T) {
 	if !strings.Contains(cmd, "-n t-apply") {
 		t.Errorf("the window is not named t-apply: %s", cmd)
 	}
-	// The prompt is a word on claude's own command line, not typed: the
-	// line tmux gets is the agent, `--` and the prompt, each quoted
-	// twice so the session's bash splits it back into those three words
-	// (I-780).
-	start := cmd[strings.Index(cmd, "tmux new-window"):]
-	for _, want := range []string{`'claude'`, `'--'`, "Read $REPOSE_PAYLOAD and apply if it fits"} {
-		if !strings.Contains(start, want) {
-			t.Errorf("the window's command has no %s: %s", want, start)
-		}
+	// The prompt is a word on claude's own command line, not typed
+	// (I-780): the window's shell reads the run's prompt file into that
+	// word (I-1904), so tmux starts claude, `--` and the prompt.
+	file := h.promptFile("apply", "019b2c71-0000-7000-8000-000000000001")
+	prompt, err := os.ReadFile(file)
+	if err != nil || !strings.HasPrefix(string(prompt), "Read $REPOSE_PAYLOAD and apply if it fits\n\n") {
+		t.Errorf("the run's prompt file holds %q (%v)", prompt, err)
+	}
+	if want, _ := agentwindow.StartCommandFromFile("claude", string(prompt), file); !strings.HasSuffix(cmd, want) {
+		t.Errorf("the window does not start claude on the run's prompt file:\n got %s\nwant suffix %s", cmd, want)
 	}
 	// And nothing is typed into a pane: no send-keys anywhere.
 	for _, c := range h.runner.Calls() {
@@ -950,9 +953,8 @@ func TestAPromptWrittenThroughTheApiIsTheFileTheRunReads(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	cmd := strings.Join(h.runner.Calls()[len(h.runner.Calls())-1].Argv, " ")
-	if !strings.Contains(cmd, text) {
-		t.Errorf("the agent did not start on the written prompt: %s", cmd)
+	if b, err := os.ReadFile(h.promptFile("apply", "r1")); err != nil || !strings.HasPrefix(string(b), text+"\n\n") {
+		t.Errorf("the agent did not start on the written prompt: %q (%v)", b, err)
 	}
 
 	// A worktree's prompt goes under that worktree, as the runner reads
@@ -975,6 +977,343 @@ func TestAPromptWrittenThroughTheApiIsTheFileTheRunReads(t *testing.T) {
 	} {
 		if err := h.r.WritePrompt(bad.name, bad.workdir, bad.path, bad.text); err == nil {
 			t.Errorf("%s was accepted", bad.why)
+		}
+	}
+}
+
+// windowCmd is the shell line the run's window was opened with.
+func (h *harness) windowCmd() string {
+	h.t.Helper()
+	var cmd string
+	for _, c := range h.runner.Calls() {
+		if len(c.Argv) > 2 && strings.Contains(c.Argv[2], "tmux new-window") {
+			cmd = c.Argv[2]
+		}
+	}
+	if cmd == "" {
+		h.t.Fatal("no window was opened")
+	}
+	return cmd
+}
+
+// I-1896: a run that has an event tells its agent so. The prompt is the
+// user's file, then EventNote naming the payload and headers files, on
+// every agent's own command line; the event's bytes and its headers'
+// values never are. A clock run's prompt is the file alone.
+func TestARunWithAnEventTellsTheAgentWhereItIs(t *testing.T) {
+	const text = "Pick up the first responder skill and run it on this alert"
+	const body = `{"alert":"disk_full_marker"}`
+	for _, agent := range []string{"claude", "codex", "opencode", "pi", "agy", "gemini"} {
+		t.Run(agent, func(t *testing.T) {
+			h := newHarness(t)
+			tr := basic("triage")
+			tr.Agent = agent
+			h.set(tr)
+			h.writePrompt(".repose/triggers/triage.md", text)
+			const run = "019b2c71-0000-7000-8000-0000000000a1"
+			res, err := h.r.Start(context.Background(), trigger.Request{
+				Trigger: "triage", RunID: run, Source: triggerrun.SourceRoute,
+				Payload: []byte(body), Headers: map[string]string{"X-Grafana-Signature": "sig_marker"},
+			})
+			if err != nil || res.State != triggerrun.StateWorking {
+				t.Fatalf("Start = %+v, %v", res, err)
+			}
+			dir := filepath.Join(h.root, "home/dev/.repose/triggers/triage/runs", run)
+			note := trigger.EventNote(filepath.Join(dir, "payload"), filepath.Join(dir, "headers.json"))
+			if !strings.Contains(note, filepath.Join(dir, "payload")) || !strings.Contains(note, filepath.Join(dir, "headers.json")) {
+				t.Fatalf("the note does not name both files: %q", note)
+			}
+			cmd, file := h.windowCmd(), h.promptFile("triage", run)
+			got, _ := os.ReadFile(file)
+			if string(got) != text+"\n\n"+note {
+				t.Errorf("the agent's prompt is not the file then the note:\n got %q", got)
+			}
+			if want, _ := agentwindow.StartCommandFromFile(agent, string(got), file); !strings.HasSuffix(cmd, want) {
+				t.Errorf("the window does not start %s on the run's prompt file:\n got %s\nwant suffix %s", agent, cmd, want)
+			}
+			for _, never := range []string{"disk_full_marker", "sig_marker"} {
+				if strings.Contains(cmd, never) || strings.Contains(string(got), never) {
+					t.Errorf("the window's command or prompt carries the event's own bytes (%s)", never)
+				}
+			}
+		})
+	}
+}
+
+func TestARunWithNoEventGetsThePromptAlone(t *testing.T) {
+	const text = "Summarise yesterday's merged pull requests"
+	for _, src := range []string{triggerrun.SourceClock, triggerrun.SourceHand} {
+		t.Run(src, func(t *testing.T) {
+			h := newHarness(t)
+			h.set(basic("daily"))
+			h.writePrompt(".repose/triggers/daily.md", text)
+			const run = "019b2c71-0000-7000-8000-0000000000a2"
+			if _, err := h.r.Start(context.Background(), trigger.Request{
+				Trigger: "daily", RunID: run, Source: src,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.ReadFile(h.promptFile("daily", run)); string(got) != text {
+				t.Errorf("a run with no event changed the prompt: %q", got)
+			}
+			if cmd, want := h.windowCmd(), h.startFromFile("claude", "daily", run); !strings.HasSuffix(cmd, want) {
+				t.Errorf("got %s\nwant suffix %s", cmd, want)
+			}
+		})
+	}
+}
+
+// A hand fire with --payload names the payload file, and no headers
+// file, since there was no delivery.
+func TestAHandFireWithAPayloadNamesOnlyThePayload(t *testing.T) {
+	h := newHarness(t)
+	h.set(basic("apply"))
+	h.writePrompt(".repose/triggers/apply.md", "apply")
+	const run = "019b2c71-0000-7000-8000-0000000000a3"
+	if _, err := h.r.Start(context.Background(), trigger.Request{
+		Trigger: "apply", RunID: run, Source: triggerrun.SourceHand, Payload: []byte("x"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	payload := filepath.Join(h.root, "home/dev/.repose/triggers/apply/runs", run, "payload")
+	note := trigger.EventNote(payload, "")
+	if note == "" || strings.Contains(note, "headers.json") {
+		t.Fatalf("note = %q", note)
+	}
+	if got, _ := os.ReadFile(h.promptFile("apply", run)); string(got) != "apply\n\n"+note {
+		t.Errorf("the prompt is %q", got)
+	}
+	if cmd, want := h.windowCmd(), h.startFromFile("claude", "apply", run); !strings.HasSuffix(cmd, want) {
+		t.Errorf("got %s\nwant suffix %s", cmd, want)
+	}
+	if trigger.EventNote("", "") != "" {
+		t.Error("a run with no event files has a note")
+	}
+}
+
+// I-1898: a duplicate names the run that first let its event in, and
+// carries the event's dedupe key, so a surface can say "same event as run
+// X" and replay X's payload. The link is kept with the key on the volume,
+// so it survives a guestd restart as the key does.
+func TestADuplicateNamesTheRunThatLetItIn(t *testing.T) {
+	h := newHarness(t)
+	tr := basic("apply")
+	tr.Dedupe = "header:X-GitHub-Delivery"
+	h.set(tr)
+	h.writePrompt(".repose/triggers/apply.md", "do it")
+	req := func(id, delivery string) trigger.Request {
+		return trigger.Request{Trigger: "apply", RunID: id, Source: triggerrun.SourceRoute,
+			Headers: map[string]string{"X-GitHub-Delivery": delivery}}
+	}
+	const first = "019b2c71-0000-7000-8000-0000000000d1"
+	if res, err := h.r.Start(context.Background(), req(first, "d1")); err != nil || res.State != triggerrun.StateWorking {
+		t.Fatalf("first delivery: %+v %v", res, err)
+	}
+	h.ag.state, h.ag.present = "idle", true
+	h.setWindows("t-apply")
+	h.r.SetTriggers([]trigger.Trigger{tr})
+	if res, _ := h.r.Start(context.Background(), req("019b2c71-0000-7000-8000-0000000000d2", "d1")); res.Reason != triggerrun.ReasonDuplicate {
+		t.Fatalf("the retry is %+v, want skipped/duplicate", res)
+	}
+	got := h.last()
+	if got.GetDuplicateOf() != first || got.GetDedupeKey() != "d1" {
+		t.Errorf("the duplicate reported duplicate_of %q and dedupe_key %q, want %q and d1", got.GetDuplicateOf(), got.GetDedupeKey(), first)
+	}
+
+	// A restarted guestd reads the link back off the volume.
+	var after []*guestdv1.TriggerRun
+	h2 := trigger.New(sysdep.Paths{Root: h.root}, h.runner, h.ag,
+		func() trigger.Project { return trigger.Project{Slug: "todo-app"} },
+		func(n *guestdv1.TriggerRun) { after = append(after, n) }, slog.New(slog.DiscardHandler), func() time.Time { return h.now })
+	h2.SetTriggers([]trigger.Trigger{tr})
+	if res, _ := h2.Start(context.Background(), req("019b2c71-0000-7000-8000-0000000000d3", "d1")); res.Reason != triggerrun.ReasonDuplicate {
+		t.Fatalf("after a restart the retry is %+v, want skipped/duplicate", res)
+	}
+	if len(after) == 0 || after[len(after)-1].GetDuplicateOf() != first {
+		t.Errorf("after a restart the duplicate does not name %s: %+v", first, after)
+	}
+}
+
+// A key remembered by a guestd from before I-1898 has no run with it: the
+// event is still a duplicate, and says of nothing.
+func TestASeenLineFromAnOlderGuestdStillDedupes(t *testing.T) {
+	h := newHarness(t)
+	tr := basic("apply")
+	tr.Dedupe = "header:X-GitHub-Delivery"
+	h.set(tr)
+	h.writePrompt(".repose/triggers/apply.md", "do it")
+	dir := filepath.Join(h.root, "home/dev/.repose/triggers/apply")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := strconv.FormatInt(h.now.Add(-time.Hour).Unix(), 10) + " d 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "seen"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := h.r.Start(context.Background(), trigger.Request{Trigger: "apply", RunID: "019b2c71-0000-7000-8000-0000000000d4",
+		Source: triggerrun.SourceRoute, Headers: map[string]string{"X-GitHub-Delivery": "d 1"}})
+	if res.Reason != triggerrun.ReasonDuplicate {
+		t.Fatalf("an older guestd's key is %+v, want skipped/duplicate", res)
+	}
+	if got := h.last(); got.GetDuplicateOf() != "" || got.GetDedupeKey() != "d 1" {
+		t.Errorf("reported duplicate_of %q, dedupe_key %q", got.GetDuplicateOf(), got.GetDedupeKey())
+	}
+}
+
+// A key is the provider's bytes: a JSON id holding a newline or a space
+// is still one key, and its retry is still a duplicate.
+func TestAnyKeyRoundTripsThroughTheSeenFile(t *testing.T) {
+	for _, key := range []string{"evt 1", "line\nbreak", "tab\there", `quote"d`} {
+		t.Run(strconv.Quote(key), func(t *testing.T) {
+			h := newHarness(t)
+			tr := basic("apply")
+			tr.Dedupe = "json:id"
+			h.set(tr)
+			h.writePrompt(".repose/triggers/apply.md", "do it")
+			body, _ := json.Marshal(map[string]string{"id": key})
+			const first = "019b2c71-0000-7000-8000-0000000000e1"
+			if res, _ := h.r.Start(context.Background(), trigger.Request{Trigger: "apply", RunID: first,
+				Source: triggerrun.SourceRoute, Payload: body}); res.State != triggerrun.StateWorking {
+				t.Fatalf("first: %+v", res)
+			}
+			h.ag.state, h.ag.present = "idle", true
+			h.setWindows("t-apply")
+			h.r.SetTriggers([]trigger.Trigger{tr})
+			res, _ := h.r.Start(context.Background(), trigger.Request{Trigger: "apply", RunID: "019b2c71-0000-7000-8000-0000000000e2",
+				Source: triggerrun.SourceRoute, Payload: body})
+			if res.Reason != triggerrun.ReasonDuplicate {
+				t.Fatalf("the retry is %+v, want skipped/duplicate", res)
+			}
+			if got := h.last(); got.GetDuplicateOf() != first || got.GetDedupeKey() != key {
+				t.Errorf("duplicate_of %q, dedupe_key %q", got.GetDuplicateOf(), got.GetDedupeKey())
+			}
+		})
+	}
+}
+
+// §7.5: a skip at the concurrency limit carries the dedupe key it came
+// in with, so a user can see which event was dropped.
+func TestASkipCarriesTheEventsDedupeKey(t *testing.T) {
+	h := newHarness(t)
+	tr := basic("apply")
+	tr.Dedupe = "header:X-GitHub-Delivery"
+	h.set(tr)
+	h.writePrompt(".repose/triggers/apply.md", "do it")
+	req := func(id, delivery string) trigger.Request {
+		return trigger.Request{Trigger: "apply", RunID: id, Source: triggerrun.SourceRoute,
+			Headers: map[string]string{"X-GitHub-Delivery": delivery}}
+	}
+	if res, _ := h.r.Start(context.Background(), req("019b2c71-0000-7000-8000-0000000000f1", "d1")); res.State != triggerrun.StateWorking {
+		t.Fatalf("first: %+v", res)
+	}
+	if res, _ := h.r.Start(context.Background(), req("019b2c71-0000-7000-8000-0000000000f2", "d2")); res.Reason != triggerrun.ReasonConcurrency {
+		t.Fatalf("second: %+v, want skipped/concurrency", res)
+	}
+	if got := h.last(); got.GetDedupeKey() != "d2" || got.GetDuplicateOf() != "" {
+		t.Errorf("the concurrency skip carries dedupe_key %q, duplicate_of %q; want d2 and none", got.GetDedupeKey(), got.GetDuplicateOf())
+	}
+}
+
+// promptFile is the run's own copy of what its agent was started with.
+func (h *harness) promptFile(trigger, run string) string {
+	return filepath.Join(h.root, "home/dev/.repose/triggers", trigger, "runs", run, "prompt")
+}
+
+// startFromFile is the command a run's window starts agent with.
+func (h *harness) startFromFile(agent, trigger, run string) string {
+	h.t.Helper()
+	b, err := os.ReadFile(h.promptFile(trigger, run))
+	if err != nil {
+		h.t.Fatalf("the run kept no prompt: %v", err)
+	}
+	cmd, ok := agentwindow.StartCommandFromFile(agent, string(b), h.promptFile(trigger, run))
+	if !ok {
+		h.t.Fatalf("%s has no file form for this prompt", agent)
+	}
+	return cmd
+}
+
+// I-1904: a prompt up to the 64 KB cap starts its agent. tmux takes a
+// command of at most 16 KiB, so a prompt carried in the window's command
+// failed past about 15 KB and the run ended no_agent. The run writes the
+// prompt (and I-1896's note) into its own directory, dev's and 0600, and
+// the window reads it from there: the command does not grow with it.
+func TestALongPromptStartsFromTheRunsOwnFile(t *testing.T) {
+	h := newHarness(t)
+	var mu sync.Mutex
+	owned := map[string]bool{}
+	h.r.SetChownForTest(func(name string, uid, gid int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		owned[name] = true
+		return nil
+	})
+	h.set(basic("triage"))
+	text := strings.Repeat("Read the alert, find the runbook; it's in the repo.\n", 1300)[:trigger.PromptCap-10]
+	h.writePrompt(".repose/triggers/triage.md", text)
+	const run = "019b2c71-0000-7000-8000-0000000000c1"
+	res, err := h.r.Start(context.Background(), trigger.Request{
+		Trigger: "triage", RunID: run, Source: triggerrun.SourceRoute, Payload: []byte(`{"a":1}`),
+	})
+	if err != nil || res.State != triggerrun.StateWorking {
+		t.Fatalf("Start = %+v, %v", res, err)
+	}
+	file := h.promptFile("triage", run)
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("the run kept no prompt file: %v", err)
+	}
+	dir := filepath.Dir(file)
+	if want := strings.TrimSpace(text) + "\n\n" + trigger.EventNote(filepath.Join(dir, "payload"), ""); string(b) != want {
+		t.Errorf("the prompt file holds %d bytes, want the prompt and the note (%d)", len(b), len(want))
+	}
+	if st, err := os.Stat(file); err != nil || st.Mode().Perm() != 0o600 {
+		t.Errorf("the prompt file's mode: %v %v", st, err)
+	}
+	// The file is chowned by WriteFileAtomic itself, which a test user
+	// cannot do; the directory goes through mkdirDev's hook.
+	mu.Lock()
+	gotDir := owned[dir]
+	mu.Unlock()
+	if !gotDir {
+		t.Error("the run's directory was left to root, so dev's window cannot read through it")
+	}
+	cmd := h.windowCmd()
+	if len(cmd) > 8<<10 || strings.Contains(cmd, "Read the alert") {
+		t.Errorf("the window's command carries the prompt (%d bytes)", len(cmd))
+	}
+	if !strings.Contains(cmd, file) {
+		t.Errorf("the window does not read %s:\n%s", file, cmd)
+	}
+}
+
+// A run whose prompt cannot be written starts no agent: the window would
+// have nothing to read. It fails `error`, like a payload the disk refused,
+// and opens no window.
+func TestARunWhosePromptCannotBeWrittenOpensNoWindow(t *testing.T) {
+	h := newHarness(t)
+	h.set(basic("daily"))
+	h.writePrompt(".repose/triggers/daily.md", "Summarise yesterday")
+	// A file where the run directories go: nothing can be made under it.
+	runs := filepath.Join(h.root, "home/dev/.repose/triggers/daily/runs")
+	if err := os.MkdirAll(filepath.Dir(runs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runs, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.r.Start(context.Background(), trigger.Request{
+		Trigger: "daily", RunID: "019b2c71-0000-7000-8000-0000000000c2", Source: triggerrun.SourceClock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.State != triggerrun.StateFailed || res.Reason != triggerrun.ReasonError {
+		t.Errorf("Start = %+v, want failed/error", res)
+	}
+	for _, c := range h.runner.Calls() {
+		if len(c.Argv) > 2 && strings.Contains(c.Argv[2], "tmux new-window") {
+			t.Error("a window was opened with no prompt to read")
 		}
 	}
 }

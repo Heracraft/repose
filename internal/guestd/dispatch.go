@@ -450,6 +450,10 @@ func assign(resp *guestdv1.Response, result any) {
 		resp.Result = r
 	case *guestdv1.Response_Say:
 		resp.Result = r
+	case *guestdv1.Response_TriggerRun:
+		// Missing until 2026-12-02: every RunTrigger answered ok with no
+		// result, and hostd read the empty state as failed.
+		resp.Result = r
 	case *guestdv1.Response_ApplyMenu:
 		resp.Result = r
 	}

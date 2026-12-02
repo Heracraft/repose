@@ -96,6 +96,14 @@ func runJSON(r *triggers.Run) map[string]any {
 	if r.TriggerID != nil {
 		out["trigger_id"] = r.TriggerID.String()
 	}
+	// The run whose event this one is (I-1898): the run a duplicate's
+	// event first started, and the run a replay took its payload from.
+	if r.DuplicateOf != nil {
+		out["duplicate_of"] = r.DuplicateOf.String()
+	}
+	if r.PayloadRun != nil {
+		out["replay_of"] = r.PayloadRun.String()
+	}
 	if r.Reason != "" {
 		out["reason"] = r.Reason
 	}

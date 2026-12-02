@@ -79,7 +79,11 @@ export async function desktopPastes(): Promise<string[]> {
 	return (await res.json()) as string[];
 }
 
-/** A trigger's run, through the fake's control listener (I-1256). */
+/**
+ * A trigger's run, through the fake's control listener (I-1256), and
+ * its id. A seed makes a duplicate of a run it made with `duplicate_of`,
+ * or a replay of one with `replay_of` (I-1898).
+ */
 export async function addTriggerRun(body: {
 	project_id: string;
 	trigger: string;
@@ -94,13 +98,60 @@ export async function addTriggerRun(body: {
 	took_seconds?: number;
 	link_url?: string;
 	link_label?: string;
-}) {
+	dedupe_key?: string;
+	duplicate_of?: string;
+	replay_of?: string;
+}): Promise<string> {
 	const res = await fetch(`${adminURL()}/trigger-run`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify(body)
 	});
 	if (!res.ok) throw new Error(`/trigger-run: ${res.status}`);
+	return ((await res.json()) as { run_id: string }).run_id;
+}
+
+/** What the api answers for a path, as the CLI reads it. */
+export async function apiGet<T>(path: string): Promise<T> {
+	const res = await fetch(`${apiURLFromEnv()}${path}`, {
+		headers: { Authorization: 'Bearer playwright' }
+	});
+	if (!res.ok) throw new Error(`GET ${path}: ${res.status}`);
+	return (await res.json()) as T;
+}
+
+/** A POST to the api, as the CLI sends it; the caller reads the answer. */
+export function apiPost(path: string, body: unknown): Promise<Response> {
+	return fetch(`${apiURLFromEnv()}${path}`, {
+		method: 'POST',
+		headers: { Authorization: 'Bearer playwright', 'Content-Type': 'application/json' },
+		body: JSON.stringify(body)
+	});
+}
+
+/**
+ * One answer of the trigger form's radio lists (I-1906), by its list and
+ * its value: `kind` (route, schedule), `then` (agent, forward), `dedupe`
+ * (off, header, json) and `stopped` (skip, start, start-stop). A choice is
+ * found by the form's value for it, not by the words beside it.
+ */
+export function triggerChoice(form: Locator, list: string, value: string): Locator {
+	return form.locator(`input[type="radio"][name="trigger-${list}"][value="${value}"]`);
+}
+
+/** A trigger's page (I-1906): the section with its name, its facts and its actions. */
+export function triggerPage(page: Page): Locator {
+	return page.locator('section[aria-labelledby="trigger-title"]');
+}
+
+/** A fact on a trigger's page or in a run's details: the value beside its term. */
+export function fact(scope: Locator, term: string): Locator {
+	return scope.locator(`xpath=.//dt[normalize-space(.)="${term}"]/following-sibling::dd[1]`);
+}
+
+/** A webhook URL's token: its last segment, and the only secret in it. */
+export function urlToken(url: string): string {
+	return url.slice(url.lastIndexOf('/') + 1);
 }
 
 /**

@@ -50,7 +50,9 @@ $ repose triggers add apply --route recruiting \
 ```
 :::
 
-Paste the URL it gives you into the provider's dashboard. Each delivery starts a run. The agent finds the event's body in the file `$REPOSE_PAYLOAD`, its headers in `$REPOSE_PAYLOAD_HEADERS`, and your [secrets](/docs/secrets) in its environment. To send a webhook to your own app instead, see [Webhooks](/docs/webhooks).
+Paste its URL into the provider's dashboard. You get a run for each delivery. The agent gets your prompt, then a line that points to the payload and its headers. It finds the same paths in `$REPOSE_PAYLOAD` and `$REPOSE_PAYLOAD_HEADERS`, and your [secrets](/docs/secrets) in its environment. To forward a webhook to your own app, see [Webhooks](/docs/webhooks).
+
+To send `{"test": true}` to the URL, press **Send test event** on the trigger's page, or copy and run its **Test it** command.
 
 ## Check the signature
 
@@ -76,7 +78,7 @@ sent=$(jq -r '."x-hub-signature-256" // empty' \
 
 ::: tabs
 === Dashboard
-**Projects** → your project → **Triggers** → **Add trigger** → **More settings** → **Gate**
+**Projects** → your project → **Triggers** → **Add trigger** → **More options** → **Gate**
 
 - Store `GH_HOOK_SECRET` as a [secret](/docs/secrets) first.
 === CLI
@@ -87,15 +89,17 @@ $ repose triggers add deploy --route github \
 ```
 :::
 
-**Dry run** on the trigger's row (`repose triggers fire deploy --payload ev.json --dry-run`) runs the gate and starts no agent.
+To run the gate on an event without starting an agent, press **Test the gate** in a run's details (`repose triggers fire deploy --payload ev.json --dry-run`).
 
-Providers retry, and each run costs you an agent run. `--dedupe header:X-GitHub-Delivery` (**Dedupe key** on the dashboard) skips an event you already ran in the last 24 hours.
+Providers retry, and you pay for every repeat. Set `--dedupe header:X-GitHub-Delivery` (**Duplicates** on the dashboard) to skip a repeat of an event from the last 24 hours. On a skipped run, you see which run had the event first.
+
+To run an event a second time, press **Replay this event** in a run's details (`repose triggers fire deploy --run RUN`).
 
 ## What ran
 
 ::: tabs
 === Dashboard
-**Projects** → your project → **Triggers** → open a trigger's row
+**Projects** → your project → **Triggers** → a trigger
 === CLI
 ```
 $ repose triggers runs --all
@@ -105,13 +109,26 @@ $ repose triggers runs --all
 - A failed run notifies you.
 - A failed run is not retried. Once you fix the cause, `repose triggers fire apply --run 7c0a1b94` replays it.
 
+## Pause a trigger
+
+::: tabs
+=== Dashboard
+**Projects** → your project → **Triggers** → a trigger → **Pause**
+=== CLI
+```
+$ repose triggers pause triage
+```
+:::
+
+You get a skipped run for each delivery to a paused webhook, and the provider does not retry. You get no runs from a paused schedule. Resume it and you get its next run, but none for the times it missed.
+
 ## While the machine is stopped
 
 A fire on a stopped machine is skipped unless you let it start the machine. It can stop the machine again when the run ends. A paused or frozen machine wakes by itself.
 
 ::: tabs
 === Dashboard
-**Projects** → your project → **Triggers** → **Add trigger** → **More settings** → **Let a fire start the machine while it is stopped**
+**Projects** → your project → **Triggers** → **Add trigger** → **If the machine is stopped**
 === CLI
 ```
 $ repose triggers add sweep --every 'daily 03:00' \

@@ -85,6 +85,11 @@ func Terminal(state string) bool {
 // the one sentence every surface prints for it (features/triggers.md
 // §4.1). ReasonGated is the single exception: its row carries a gate's
 // own last line of stderr, which is tenant content and never logged.
+//
+// ReasonOff is a paused trigger's skip. Its word stayed `off` when the
+// state was renamed paused (the owner, 2026-12-02): a reason is an enum
+// that rows, logs and older clients already hold, so only its sentence
+// follows the new name.
 const (
 	ReasonOff              = "off"
 	ReasonStopped          = "stopped"
@@ -115,7 +120,7 @@ const (
 
 // Sentences is every reason and the words each surface prints for it.
 var Sentences = map[string]string{
-	ReasonOff:              "the trigger is off",
+	ReasonOff:              "the trigger is paused",
 	ReasonStopped:          "the machine was stopped",
 	ReasonBusy:             "the machine was busy",
 	ReasonError:            "the machine is in error",
