@@ -87,11 +87,10 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(page.getByRole('heading', { name: 'coolify', exact: true })).toBeVisible();
 	expect(await page.content()).not.toContain('cool-tok-1');
 
-	// Grafana, with both service accounts.
+	// Grafana: the address and one token; repose finds or makes the
+	// service accounts (I-1878).
 	await page.goto('/connectors/connect/grafana');
 	await page.getByLabel('Grafana address').fill('https://grafana.example.com');
-	await page.getByLabel(/Viewer service account id/).fill('7');
-	await page.getByLabel(/Editor service account id/).fill('8');
 	await page.getByLabel('Token').fill('graf-tok');
 	await shots(page, 'connect-grafana');
 	await page.getByRole('button', { name: 'Connect' }).click();

@@ -72,13 +72,14 @@ test('GitHub connects through the App install', async ({ page }) => {
 	expect((await api('/me/connectors/github')).status).toBe(404);
 
 	// A state from another tab, or none kept here (a link someone sent):
-	// refused before the api is asked.
+	// refused before the api is asked, once no other load's setup has
+	// connected it (about 6 s, I-1882).
 	await page.evaluate(() => sessionStorage.setItem('repose.github.install.state', 'mine'));
 	await page.goto('/connectors/connect/github?installation_id=4242&code=c1&state=theirs');
-	await expect(page.getByTestId('connect-error')).toBeVisible();
+	await expect(page.getByTestId('connect-error')).toBeVisible({ timeout: 12_000 });
 	await page.evaluate(() => sessionStorage.removeItem('repose.github.install.state'));
 	await page.goto('/connectors/connect/github?installation_id=4242&code=c1&state=any');
-	await expect(page.getByTestId('connect-error')).toBeVisible();
+	await expect(page.getByTestId('connect-error')).toBeVisible({ timeout: 12_000 });
 	// Without a code nothing new connects.
 	await page.goto('/connectors/connect/github?installation_id=4242&setup_action=update');
 	await expect(page.getByTestId('connect-error')).toBeVisible();

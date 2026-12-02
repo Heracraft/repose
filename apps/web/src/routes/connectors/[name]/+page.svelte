@@ -108,6 +108,12 @@
 	});
 
 	const projectName = (id: string) => projectsStore.list?.find((p) => p.id === id)?.name ?? id;
+	/** A grant's project by the name the api keeps, a destroyed one's too (I-1884). */
+	const grantProject = (g: ConnectorGrant) => g.project || projectName(g.project_id);
+	/** The project still exists; unknown until the list loads. A destroyed
+	 * project on the connector's list names nothing, and saving drops it. */
+	const exists = (id: string) => projectsStore.list?.some((p) => p.id === id) ?? true;
+	let picked = $derived(chosen.filter(exists));
 	let live = $derived(grants.filter((g) => g.state !== 'ended'));
 	let past = $derived(grants.filter((g) => g.state === 'ended'));
 
@@ -213,12 +219,12 @@
 	function saveProjects() {
 		if (!c) return;
 		projectsError = undefined;
-		if (narrow && chosen.length === 0) {
+		if (narrow && picked.length === 0) {
 			projectsError = 'Tick at least one project.';
 			return;
 		}
-		const keep = (id: string) => !narrow || chosen.includes(id);
-		const ending = live.filter((g) => !keep(g.project_id)).map((g) => projectName(g.project_id));
+		const keep = (id: string) => !narrow || picked.includes(id);
+		const ending = live.filter((g) => !keep(g.project_id)).map(grantProject);
 		const pausing = c.standing
 			.filter((s) => !s.paused && !keep(s.project_id))
 			.map((s) => projectName(s.project_id));
@@ -233,7 +239,7 @@
 		if (!c) return;
 		narrowing = undefined;
 		try {
-			c = await putConnectorProjects(c.name, narrow ? chosen : []);
+			c = await putConnectorProjects(c.name, narrow ? picked : []);
 			grants = await listConnectorGrants(c.name);
 			changingProjects = false;
 			toast.success('Saved.');
@@ -658,7 +664,7 @@
 						<tbody>
 							{#each live as g (g.id)}
 								<tr>
-									<td>{projectName(g.project_id)}{g.state === 'pending' ? ' (setting up)' : ''}</td>
+									<td>{grantProject(g)}{g.state === 'pending' ? ' (setting up)' : ''}</td>
 									<td class="mono">{g.scope}</td>
 									<td>{dateTime(g.expires_at)}</td>
 									<td class="c-act"
@@ -676,7 +682,7 @@
 					<ul class="history" data-testid="grant-history">
 						{#each past as g (g.id)}
 							<li>
-								<span>{projectName(g.project_id)}</span>
+								<span>{grantProject(g)}</span>
 								<span class="mono">{g.scope}</span>
 								<span class="muted"
 									>{dateTime(g.starts_at)} by {VIA[g.granted_via] ?? g.granted_via}, {ENDED[
@@ -696,14 +702,16 @@
 				{#if !changingProjects}
 					<div class="row-actions" data-testid="projects-summary">
 						<span>
-							{c.projects.length === 0 ? 'All projects' : c.projects.map(projectName).join(', ')}
+							{c.projects.length === 0
+								? 'All projects'
+								: c.projects.filter(exists).map(projectName).join(', ') || 'No projects'}
 						</span>
 						<button
 							type="button"
 							class="hk-btn-secondary hk-btn-sm"
 							onclick={() => {
 								narrow = c?.projects.length !== 0;
-								chosen = [...(c?.projects ?? [])];
+								chosen = (c?.projects ?? []).filter(exists);
 								projectFilter = '';
 								projectsError = undefined;
 								changingProjects = true;

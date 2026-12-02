@@ -930,6 +930,8 @@ export interface ConnectorGrant {
 	connector_id: string;
 	kind: string;
 	project_id: string;
+	/** The project's name, kept after it is destroyed (I-1884). */
+	project: string;
 	guest_id: string;
 	scope: string;
 	state: 'live' | 'pending' | 'ended';

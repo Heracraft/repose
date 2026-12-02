@@ -14,7 +14,7 @@
 		listConnectorKinds,
 		listConnectors
 	} from '$lib/api/client';
-	import { errorText } from '$lib/api/errors';
+	import { ApiError, errorText } from '$lib/api/errors';
 	import { title } from '$lib/title';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import PageShell from '$lib/components/PageShell.svelte';
@@ -66,9 +66,11 @@
 			forgetState();
 			await goto(resolve('/connectors/[name]', { name: c.name }), { replaceState: true });
 		} catch (err) {
-			// The same code twice (a reload while the first setup ran): the
-			// first one's connector is the answer.
-			const name = code ? await connectedAs(installationId) : undefined;
+			// The same code twice (a reload while the first setup ran) is
+			// refused `invalid`: the first one's connector is the answer.
+			// Any other refusal is shown at once.
+			const reused = code && err instanceof ApiError && err.code === 'invalid';
+			const name = reused ? await connectedAs(installationId) : undefined;
 			forgetState();
 			if (name) {
 				await goto(resolve('/connectors/[name]', { name }), { replaceState: true });

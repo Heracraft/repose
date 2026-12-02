@@ -39,13 +39,15 @@ type grant struct {
 	// GitHubRepo narrows a GitHub grant to one repository (owner/repo):
 	// App mode's default grant (DECISIONS I-1874). "" is every one.
 	GitHubRepo string
+	// Project is the project's name, kept after it is destroyed.
+	Project string
 }
 
 const grantCols = `g.id, g.connector_id, g.project_id, g.guest_id, c.user_id, c.kind, g.scope, g.starts_at, g.expires_at, g.ended_at, g.end_reason,
-	g.granted_via, g.sealed_child, g.sealed_child_exp, g.mint_count, g.pending_reason, c.sealed, c.inputs, c.name, coalesce(g.github_repo, '')`
+	g.granted_via, g.sealed_child, g.sealed_child_exp, g.mint_count, g.pending_reason, c.sealed, c.inputs, c.name, coalesce(g.github_repo, ''), p.name`
 
 func (s *Service) grants(ctx context.Context, q store.Querier, where string, args ...any) ([]*grant, error) {
-	rows, err := q.Query(ctx, "select "+grantCols+" from connector_grants g join connectors c on c.id = g.connector_id where "+where+" order by g.created_at", args...)
+	rows, err := q.Query(ctx, "select "+grantCols+" from connector_grants g join connectors c on c.id = g.connector_id join projects p on p.id = g.project_id where "+where+" order by g.created_at", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +58,7 @@ func (s *Service) grants(ctx context.Context, q store.Querier, where string, arg
 		var kind string
 		var inputs map[string]string
 		if err := rows.Scan(&g.ID, &g.ConnectorID, &g.ProjectID, &g.GuestID, &g.UserID, &kind, &g.Scope, &g.StartsAt, &g.ExpiresAt, &g.EndedAt, &g.EndReason,
-			&g.Via, &g.SealedChild, &g.ChildExp, &g.MintCount, &g.Pending, &g.Parent, &inputs, &g.Name, &g.GitHubRepo); err != nil {
+			&g.Via, &g.SealedChild, &g.ChildExp, &g.MintCount, &g.Pending, &g.Parent, &inputs, &g.Name, &g.GitHubRepo, &g.Project); err != nil {
 			return nil, err
 		}
 		g.Kind, g.Inputs = cn.Kind(kind), inputs
@@ -89,19 +91,22 @@ type IssueInput struct {
 
 // GrantView is a grant as the api answers it.
 type GrantView struct {
-	ID          string     `json:"id"`
-	Connector   string     `json:"connector"`
-	ConnectorID string     `json:"connector_id"`
-	Kind        string     `json:"kind"`
-	ProjectID   string     `json:"project_id"`
-	GuestID     string     `json:"guest_id"`
-	Scope       string     `json:"scope"`
-	State       string     `json:"state"` // live|pending|ended
-	StartsAt    time.Time  `json:"starts_at"`
-	ExpiresAt   time.Time  `json:"expires_at"`
-	EndedAt     *time.Time `json:"ended_at,omitempty"`
-	EndReason   string     `json:"end_reason,omitempty"`
-	GrantedVia  string     `json:"granted_via"`
+	ID          string `json:"id"`
+	Connector   string `json:"connector"`
+	ConnectorID string `json:"connector_id"`
+	Kind        string `json:"kind"`
+	ProjectID   string `json:"project_id"`
+	// Project is the project's name, a destroyed project's included, so
+	// the history names it (DECISIONS I-1884).
+	Project    string     `json:"project"`
+	GuestID    string     `json:"guest_id"`
+	Scope      string     `json:"scope"`
+	State      string     `json:"state"` // live|pending|ended
+	StartsAt   time.Time  `json:"starts_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	EndedAt    *time.Time `json:"ended_at,omitempty"`
+	EndReason  string     `json:"end_reason,omitempty"`
+	GrantedVia string     `json:"granted_via"`
 	// pushOp is the UpdateConnectors op the grant queued, which a grant
 	// question's close waits for (critic cr-cn-api finding 4).
 	pushOp uuid.UUID
@@ -112,7 +117,7 @@ type GrantView struct {
 const PendingCreating = "creating"
 
 func (s *Service) grantView(g *grant) GrantView {
-	v := GrantView{ID: g.ID.String(), Connector: g.Name, ConnectorID: g.ConnectorID.String(), Kind: string(g.Kind), ProjectID: g.ProjectID.String(),
+	v := GrantView{ID: g.ID.String(), Connector: g.Name, ConnectorID: g.ConnectorID.String(), Kind: string(g.Kind), ProjectID: g.ProjectID.String(), Project: g.Project,
 		GuestID: g.GuestID.String(), Scope: g.Scope, StartsAt: g.StartsAt, ExpiresAt: g.ExpiresAt, EndedAt: g.EndedAt, GrantedVia: g.Via}
 	switch {
 	case g.EndedAt != nil:
