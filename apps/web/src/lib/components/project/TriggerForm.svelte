@@ -438,7 +438,7 @@
 					{:else if editing}
 						Leave it empty to keep the prompt it has.
 					{:else if kind === 'route'}
-						repose adds a line after it that names the event's file.
+						repose adds a line after it that points to the payload.
 					{/if}
 				</p>
 			{:else}

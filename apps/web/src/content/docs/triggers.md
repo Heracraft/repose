@@ -50,7 +50,7 @@ $ repose triggers add apply --route recruiting \
 ```
 :::
 
-Paste its URL into the provider's dashboard. Each delivery starts a run. The agent gets your prompt, then a line that names the files with the event's body and headers. The same paths are in `$REPOSE_PAYLOAD` and `$REPOSE_PAYLOAD_HEADERS`, and your [secrets](/docs/secrets) are in its environment. To send a webhook to your own app instead, see [Webhooks](/docs/webhooks).
+Paste its URL into the provider's dashboard. Each delivery starts a run. The agent gets your prompt, then a line that points to the payload and its headers. The same paths are in `$REPOSE_PAYLOAD` and `$REPOSE_PAYLOAD_HEADERS`, and your [secrets](/docs/secrets) are in its environment. To send a webhook to your own app instead, see [Webhooks](/docs/webhooks).
 
 To try it, press **Send test event** on the trigger's page, or copy its **Test it** command. Both send `{"test": true}` to the URL.
 
