@@ -11,8 +11,8 @@ For a value your agents read as an environment variable, such as an API key, use
 
 Your long-lived keys never enter the machine.
 
-- **API providers** (Coolify, Grafana): the token stays sealed outside the machine and is swapped into each call on the way out.
-- **Providers that make tokens** (GitHub, Cloudflare): each grant gets its own token, narrowed to the scope you approve, deleted when the grant ends.
+- **API providers** (Coolify, Grafana, Cloudflare): the token stays sealed outside the machine and is swapped into each call on the way out.
+- **Providers that make tokens** (GitHub): each grant gets its own token, narrowed to the scope you approve, deleted when the grant ends.
 - **Clouds** (AWS, Azure, Google Cloud): nothing is stored. Your cloud trusts repose, and the machine gets credentials that last an hour.
 
 ## Connect a provider
@@ -73,7 +73,7 @@ A **standing grant** is given at every start and renewed while the machine runs,
 
 Your own MCP server of the same name wins.
 
-<a id="from-a-script"></a>A script on the machine reaches a Coolify or Grafana API at `http://127.0.0.1:9228/NAME/`. repose adds the token.
+<a id="from-a-script"></a>A script on the machine reaches an API provider at `http://127.0.0.1:9228/NAME/`. repose adds the token.
 
 ## When a call fails
 
@@ -88,5 +88,5 @@ When a provider refuses a token, the connector shows as broken and you get one n
 
 ## Limits
 
-- Coolify and Grafana connectors don't work yet on machines on a Mac you own.
+- Coolify, Grafana and Cloudflare connectors don't work yet on machines on a Mac you own.
 - Coolify and Grafana must be on a public `https://` address.
