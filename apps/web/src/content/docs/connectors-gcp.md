@@ -1,31 +1,39 @@
 ---
 title: Google Cloud connector
-description: Let a project's agents use Google Cloud with roles you grant, through workload identity federation, with no Google key stored anywhere.
+description: Let agents use Google Cloud with roles you grant. No Google key is stored anywhere; the machine gets short-lived tokens.
 section: Using repose
 parent: connectors
 order: 14.24
 ---
 
-The Google Cloud connector stores nothing secret. A workload identity pool in your project trusts repose's identity provider, `https://id.repose.run`, and each scope is a principal you grant roles to. While a grant lives, the machine gets a token from repose every 30 minutes, and Google exchanges it for access as that scope's principal.
+*The connector shows **Not set up yet** until you finish step 3.*
+
+Nothing secret is stored. A workload identity pool in your project trusts repose, and each scope is a principal you grant roles to. While a grant lives, the machine gets short-lived tokens that act as that scope's principal.
 
 ## Connect
 
 1. In your Google Cloud project, make a workload identity pool.
-2. On the dashboard, open **Connectors**, **Google Cloud**, and paste the name its provider will have, such as `projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose`. A scope can also act as a service account: paste its email.
-3. The connector's page shows the `gcloud` commands that make the pool's OIDC provider for `https://id.repose.run` and grant each scope's principal its roles. Run them, or make the same in the Google Cloud console.
+2. Connect Google Cloud with the name its provider will have, such as `projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose`.
 
-Every repose account's tokens come from the same identity provider, so the provider carries an attribute condition that lets in only this connector's tokens. Each connector therefore needs a provider of its own; repose refuses a second connector on the same provider. Grant roles to each scope's principal, `principal://…/subject/repose:connector:<id>:scope:<scope>`, and never to the pool's `principalSet`. A `viewer` grant then gets only the roles you gave the viewer principal.
+   ::: tabs
+   === Dashboard
+   **Connectors** → **Add a connector** → **Google Cloud**
+   === CLI
+   ```
+   $ repose connectors add gcp --input audience=PROVIDER
+   ```
+   :::
+
+3. The connector's page shows the `gcloud` commands that make the provider and grant each scope its roles. Run them, or do the same in the Google Cloud console.
+
+Grant roles to each scope's principal, never to the whole pool, or a `viewer` grant gets the `editor`'s roles too. Each connector needs a provider of its own.
 
 ## Scopes
 
-| Scope | Acts as |
-|---|---|
-| `viewer` | The viewer principal, or the viewer service account you named |
-| `editor` | The editor principal, or the editor service account you named |
+`viewer` and `editor`, each acting as its own principal, or as a service account you name on the connector's page.
 
 ## What the agents see
 
-- `GOOGLE_APPLICATION_CREDENTIALS` in every shell, pointing at a credential file the Google Cloud libraries read, and `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` at the same file for `gcloud`. The `gcloud` CLI isn't installed.
-- No MCP server yet. Google's MCP servers are one per service, and repose adds them once they are shown to take these tokens.
+The Google Cloud libraries and `gcloud` use the grant: the Google Cloud environment variables are set on the machine.
 
-When the account has two Google Cloud connectors, only the one marked **Default for command-line tools** on its dashboard page sets those variables.
+With two Google Cloud connectors, the one marked **Default for command-line tools** sets the environment.

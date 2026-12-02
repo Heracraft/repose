@@ -1,28 +1,28 @@
 ---
 title: Cloudflare connector
-description: Let a project's agents use Cloudflare's MCP server and wrangler with a token repose makes for each grant and deletes when the grant ends.
+description: Let agents use Cloudflare with a token repose makes for each grant, narrowed to its scope and deleted when the grant ends.
 section: Using repose
 parent: connectors
 order: 14.22
 ---
 
-You give repose one Cloudflare token that may create tokens. Such a token can make tokens with any permission in the account, so treat it as an account owner's key: repose keeps it sealed and never sends it to a machine. For each grant, repose makes a new account token with the grant's scope that expires when the grant does, and deletes it when the grant ends.
+You give repose one Cloudflare token that can create tokens. That token is as strong as an account owner's key. It stays sealed outside the machine. For each grant, repose makes a new token narrowed to the grant's scope, puts it on the machine, and deletes it when the grant ends.
 
 ## Connect
 
-1. In the Cloudflare dashboard, under **Manage Account**, **Account API Tokens**, create a token with the **Account API Tokens Edit** permission. Don't add a client IP filter: Cloudflare's MCP server refuses filtered tokens.
-2. On the dashboard, open **Connectors**, **Cloudflare**, and paste your account id and that token.
+1. In Cloudflare, under **Manage Account** → **Account API Tokens**, create a token with the **Account API Tokens Edit** permission. Don't add a client IP filter.
+2. Give repose your account id and that token.
 
-From your laptop:
-
-```
-$ repose connectors add cloudflare --input account_id=0123abcd
-Cloudflare token: ****************************************
-```
+   ::: tabs
+   === Dashboard
+   **Connectors** → **Add a connector** → **Cloudflare**
+   === CLI
+   ```
+   $ repose connectors add cloudflare --input account_id=0123abcd
+   ```
+   :::
 
 ## Scopes
-
-Every scope also gets **Account Resources : Read** when your account lists it, so Cloudflare's MCP server finds the account by itself; without it, agents pass the account id, which `CLOUDFLARE_ACCOUNT_ID` holds.
 
 | Scope | The token may |
 |---|---|
@@ -31,9 +31,7 @@ Every scope also gets **Account Resources : Read** when your account lists it, s
 
 ## What the agents see
 
-- An MCP server named `cloudflare`, which is Cloudflare's own [MCP server](https://github.com/cloudflare/mcp), reached from the machine with the grant's token.
-- `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in every shell, so `wrangler` uses the grant. The token changes only when a new grant starts.
+- `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set on the machine, so `wrangler` uses the grant.
+- Cloudflare's own [MCP server](https://github.com/cloudflare/mcp), with the grant's token.
 
-When the account has two Cloudflare connectors, only the one marked **Default for command-line tools** on its dashboard page sets those variables; the other works through its MCP server.
-
-If Cloudflare refuses the token you gave, the connector shows as broken; replace the token on its page.
+With two Cloudflare connectors, the one marked **Default for command-line tools** sets the environment.
