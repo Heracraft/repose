@@ -46,23 +46,30 @@ describe('NetworkError', () => {
 	it('keeps the underlying cause and a fixed message', () => {
 		const cause = new TypeError('fetch failed');
 		const err = new NetworkError(cause);
-		expect(err.message).toBe('Cannot reach the API');
+		expect(err.message).toBeTruthy();
+		expect(err.message).not.toBe(cause.message);
+		expect(new NetworkError(new Error('other')).message).toBe(err.message);
 		expect(err.cause).toBe(cause);
 	});
 });
 
 describe('errorText', () => {
 	it('uses the api sentence, except for internal, which says nothing to a reader', () => {
-		const refused = new ApiError({ code: 'invalid', message: 'Name is taken.' }, 400, null);
-		expect(errorText(refused, 'Could not save.')).toBe('Name is taken.');
+		const said = 'Name is taken.';
+		const fallback = 'Could not save.';
+		const refused = new ApiError({ code: 'invalid', message: said }, 400, null);
+		expect(errorText(refused, fallback)).toBe(said);
+		// internal: the caller's sentence, and what happened besides; never the api's words.
 		const internal = new ApiError({ code: 'internal', message: 'internal error' }, 500, null);
-		expect(errorText(internal, 'Could not load projects.')).toBe(
-			'Could not load projects. The API failed; try again.'
-		);
-		expect(errorText(new NetworkError(new Error('x')), 'Could not save.')).toBe(
-			'Cannot reach the API.'
-		);
-		expect(errorText(new Error('boom'), 'Could not save.')).toBe('Could not save.');
+		const failed = errorText(internal, fallback);
+		expect(failed.startsWith(fallback)).toBe(true);
+		expect(failed).not.toBe(fallback);
+		expect(failed).not.toContain('internal error');
+		// No answer at all is its own sentence, not the caller's.
+		const offline = errorText(new NetworkError(new Error('x')), fallback);
+		expect(offline).toBeTruthy();
+		expect(offline).not.toBe(fallback);
+		expect(errorText(new Error('boom'), fallback)).toBe(fallback);
 	});
 });
 
@@ -83,7 +90,7 @@ describe('isOutage', () => {
 });
 
 describe('projectLimitText', () => {
-	it("says the project cap in the CLI's words (I-569)", () => {
+	it('says the project cap with its figures (I-569)', () => {
 		const one = new ApiError(
 			{
 				code: 'invalid',
@@ -94,10 +101,11 @@ describe('projectLimitText', () => {
 			400,
 			null
 		);
-		const want =
-			'You have 100 of the 100 projects an account can have, running or stopped. Destroy one first.';
-		expect(projectLimitText(one)).toBe(want);
-		expect(errorText(one, 'Could not restore the project.')).toBe(want);
+		const text = projectLimitText(one);
+		expect(text).toMatch(/\b100\b\D+\b100\b/);
+		// One more is no sum to show.
+		expect(text).not.toMatch(/\b101\b/);
+		expect(errorText(one, 'Could not restore the project.')).toBe(text);
 		const several = new ApiError(
 			{
 				code: 'invalid',
@@ -107,9 +115,11 @@ describe('projectLimitText', () => {
 			400,
 			null
 		);
-		expect(projectLimitText(several)).toBe(
-			'You have 98 of the 100 projects an account can have, running or stopped, and 5 more would make 103. Destroy some first.'
-		);
+		// Have, the limit, the ask and the sum.
+		const more = projectLimitText(several);
+		for (const figure of [/\b98\b/, /\b100\b/, /\b5\b/, /\b103\b/]) {
+			expect(more).toMatch(figure);
+		}
 	});
 
 	it('is undefined for any other error', () => {

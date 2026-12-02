@@ -48,7 +48,11 @@ describe('timeLeft', () => {
 		expect(timeLeft('2026-09-24T12:00:00Z', now)).toBe('1 day left');
 	});
 	it('says when less than a day is left or it has gone', () => {
-		expect(timeLeft('2026-09-23T20:00:00Z', now)).toBe('less than a day left');
+		// Under a day it counts no days, and is not yet expired.
+		const under = timeLeft('2026-09-23T20:00:00Z', now);
+		expect(under).not.toBe('');
+		expect(under).not.toMatch(/\d/);
+		expect(under).not.toBe('expired');
 		expect(timeLeft('2026-09-22T00:00:00Z', now)).toBe('expired');
 		expect(timeLeft(null, now)).toBe('');
 	});

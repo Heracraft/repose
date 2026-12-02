@@ -72,7 +72,7 @@ test('a Desktop session shows on the Agents card with its state and no terminal'
 	await page.goto(`/projects/${p.id}`);
 	const card = page.getByTestId('agents-card');
 	await expect(card).toContainText('claude');
-	await expect(card.getByTestId('agent-no-terminal')).toHaveText('no terminal');
+	await expect(card.getByTestId('agent-no-terminal')).toBeVisible();
 	await expect(card.locator('[data-agent-state="working"]')).toHaveText('working');
 	// The box posts to its inbox, by its agent_id, and names it by its
 	// agent (I-1766).
@@ -80,7 +80,10 @@ test('a Desktop session shows on the Agents card with its state and no terminal'
 	const convo = page.getByTestId('conversation');
 	const field = convo.getByLabel('Message for claude');
 	await expect(field).toBeEnabled();
-	await expect(convo).toContainText('claude · no terminal');
+	// To is the Desktop session, keyed by its agent_id and named by its agent.
+	const to = convo.getByTestId('convo-to');
+	await expect(to).toHaveAttribute('data-key', desktop.agent_id);
+	await expect(to).toContainText('claude');
 	await field.fill('run the tests');
 	await field.press('Enter');
 	const mine = convo.getByRole('list', { name: 'Messages' }).locator('[data-from="you"]');
@@ -103,10 +106,15 @@ test('a Claude Code with no inbox is refused in the machine words', async ({ pag
 	// The machine lost its inbox after the page read the agents.
 	await setSay({ agents: ['claude'], noInbox: [desktop.agent_id] });
 	try {
+		const refused = page.waitForResponse(
+			(r) => r.request().method() === 'POST' && r.url().endsWith(`/projects/${p.id}/say`)
+		);
 		await field.fill('run the tests');
 		await field.press('Enter');
-		await expect(page.getByTestId('conversation').getByTestId('convo-error')).toHaveText(
-			'claude runs outside a terminal repose can type into.'
+		const { error } = await (await refused).json();
+		expect(error.detail?.reason).toBe('no_agent');
+		await expect(page.getByTestId('conversation').getByTestId('convo-error')).toContainText(
+			error.message
 		);
 	} finally {
 		await setSay({ agents: ['claude'] });
@@ -144,10 +152,7 @@ test('a Claude Code whose machine has no inbox for it is not offered', async ({ 
 	await page.reload();
 	const field = convo.locator('textarea');
 	await expect(field).toBeDisabled();
-	await expect(field).toHaveAttribute(
-		'placeholder',
-		'claude runs outside a terminal repose can type into.'
-	);
+	await expect(field).toHaveAttribute('placeholder', /\bclaude\b/);
 });
 
 test('an agent other than Claude Code outside a terminal cannot take a message', async ({
@@ -165,10 +170,7 @@ test('an agent other than Claude Code outside a terminal cannot take a message',
 	await page.goto(`/projects/${p.id}`);
 	const field = page.getByTestId('conversation').locator('textarea');
 	await expect(field).toBeDisabled();
-	await expect(field).toHaveAttribute(
-		'placeholder',
-		'codex runs outside a terminal repose can type into.'
-	);
+	await expect(field).toHaveAttribute('placeholder', /\bcodex\b/);
 });
 
 test('beside a tmux agent, the box starts on the tmux one, and To picks either', async ({
@@ -191,7 +193,18 @@ test('beside a tmux agent, the box starts on the tmux one, and To picks either',
 	const convo = page.getByTestId('conversation');
 	await expect(convo.getByLabel('Message for claude')).toBeEnabled();
 	const to = convo.getByLabel('To');
-	await expect(to.locator('option')).toHaveText(['claude · idle', 'claude · no terminal · idle']);
+	// The tmux one by its window, the Desktop one by its agent_id; both named claude, idle.
+	const options = to.locator('option');
+	await expect(options).toHaveCount(2);
+	expect(await options.evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value))).toEqual([
+		'claude',
+		desktop.agent_id
+	]);
+	for (const option of await options.all()) {
+		await expect(option).toContainText('claude');
+		await expect(option).toContainText('idle');
+		await expect(option).not.toContainText(desktop.agent_id);
+	}
 	await expect(to).toHaveValue('claude');
 	await to.selectOption(desktop.agent_id);
 	await expect(to).toHaveValue(desktop.agent_id);

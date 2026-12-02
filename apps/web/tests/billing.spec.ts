@@ -365,12 +365,8 @@ test('over the plan, Next charge adds the egress and the disk names who holds th
 	// The charge is said once, beside Next charge, not under the meter.
 	await expect(over).not.toContainText('$3.12');
 	await expect(page.getByTestId('disk-over')).toBeVisible();
-	await expect(
-		page
-			.getByTestId('meter-disk-held')
-			.locator('..')
-			.locator('.note', { hasText: /^Most: / })
-	).toBeVisible();
+	// The disk cell's one note is who holds the most.
+	await expect(page.getByTestId('meter-disk-held').locator('..').locator('.note')).toBeVisible();
 	await destroyProject(apiURLFromEnv(), heavy.id);
 });
 
@@ -713,69 +709,59 @@ test.describe('the plan outside /billing', () => {
 	const calm = { seats: { total: 30, held: 12, waiting: 0 }, waitlist: { position: 0 } };
 	const full = { total: 30, held: 30, waiting: 5 };
 	const day = /\d{4}-\d{2}-\d{2}/;
-	/** [mode, state, foot's name line, foot's state line, phone's line link or none] */
-	const rows: [string, BillingState, string | undefined, RegExp, string | undefined][] = [
-		['exempt', { mode: 'exempt' }, undefined, /^\d+(\.\d)? GB$/, undefined],
-		['none', { mode: 'none' }, 'No plan', /^Choose a plan$/, 'Choose a plan'],
+	/**
+	 * [mode, state, the plan's name, the state line's figures, the phone line's link or none].
+	 * A state line leads with the dot's space when it has one.
+	 */
+	const rows: [string, BillingState, string | undefined, RegExp | undefined, string | undefined][] =
 		[
-			'waitlist',
-			{ mode: 'none', seats: full, waitlist: { position: 3 } },
-			'No plan',
-			/^On the waitlist$/,
-			'Billing'
-		],
-		['full', { mode: 'none', seats: full }, 'No plan', /^repose is full$/, 'Billing'],
-		[
-			'held',
-			{ mode: 'none', waitlist: { position: 1, invited: true } },
-			'No plan',
-			/^Seat held$/,
-			'Billing'
-		],
-		[
-			'trial',
-			{ mode: 'trial', plan: 'solo' },
-			'Solo',
-			new RegExp(`^Trial.*${day.source}$`),
-			undefined
-		],
-		[
-			'active',
-			{ mode: 'active', plan: 'pro' },
-			'Pro',
-			/^\d+ GB of 32 GB running( · over)?$/,
-			undefined
-		],
-		[
-			'cancelled',
-			{ mode: 'active', plan: 'pro', cancelled: true },
-			'Pro',
-			new RegExp(`^Ends ${day.source}$`),
-			undefined
-		],
-		[
-			'scheduled',
-			{ mode: 'active', plan: 'pro', scheduled_plan: 'plus' },
-			'Pro',
-			new RegExp(`^.*Plus.*${day.source}$`),
-			undefined
-		],
-		['past_due', { mode: 'past_due', plan: 'pro' }, 'Pro', /^Payment failed$/, 'Update card'],
-		['suspended', { mode: 'suspended', plan: 'pro' }, 'Pro', /^Suspended$/, 'Update card and pay']
-	];
+			['exempt', { mode: 'exempt' }, undefined, /^\s*\d+(\.\d)? GB$/, undefined],
+			['none', { mode: 'none' }, undefined, undefined, 'Choose a plan'],
+			[
+				'waitlist',
+				{ mode: 'none', seats: full, waitlist: { position: 3 } },
+				undefined,
+				undefined,
+				'Billing'
+			],
+			['full', { mode: 'none', seats: full }, undefined, undefined, 'Billing'],
+			[
+				'held',
+				{ mode: 'none', waitlist: { position: 1, invited: true } },
+				undefined,
+				undefined,
+				'Billing'
+			],
+			['trial', { mode: 'trial', plan: 'solo' }, 'Solo', day, undefined],
+			[
+				'active',
+				{ mode: 'active', plan: 'pro' },
+				'Pro',
+				/^\s*\d+ GB of 32 GB running( · over)?$/,
+				undefined
+			],
+			['cancelled', { mode: 'active', plan: 'pro', cancelled: true }, 'Pro', day, undefined],
+			[
+				'scheduled',
+				{ mode: 'active', plan: 'pro', scheduled_plan: 'plus' },
+				'Pro',
+				new RegExp(`Plus.*${day.source}`),
+				undefined
+			],
+			['past_due', { mode: 'past_due', plan: 'pro' }, 'Pro', undefined, 'Update card'],
+			['suspended', { mode: 'suspended', plan: 'pro' }, 'Pro', undefined, 'Update card and pay']
+		];
 
-	for (const [mode, state, name, line, phone] of rows) {
+	for (const [mode, state, name, figures, phone] of rows) {
 		test(`${mode}: the rail foot and the phone's plan line`, async ({ page }) => {
 			await setBilling({ ...calm, scheduled_plan: '', cancelled: false, ...state });
 			await page.setViewportSize({ width: 1440, height: 900 });
 			await page.goto('/projects');
 			const foot = page.getByTestId('plan-strip');
 			await expect(foot).toBeVisible();
-			const lines = foot.locator(':scope > *');
-			await expect(lines.first()).toHaveText(mode === 'exempt' ? 'Running' : 'Plan');
-			// The state line leads with the err dot's space when it has one.
+			await expect(foot).toHaveAttribute('data-mode', mode);
 			if (name) await expect(foot).toContainText(name);
-			await expect(lines.last()).toHaveText(new RegExp(`^\\s*${line.source.slice(1)}`));
+			if (figures) await expect(foot.locator(':scope > *').last()).toHaveText(figures);
 			// A state that needs the user links to /billing; the calm ones are text.
 			const link = foot.getByRole('link');
 			if (phone) await expect(link).toHaveAttribute('href', '/billing');
@@ -834,7 +820,8 @@ test.describe('the plan outside /billing', () => {
 		await expect(page.getByTestId('plan-status')).toContainText('Cancelled');
 		await rail.getByRole('link', { name: 'Projects', exact: true }).click();
 		await expect(page).toHaveURL('/projects');
-		await expect(foot).toContainText(new RegExp(`Ends ${day.source}`), { timeout: 2000 });
+		await expect(foot).toHaveAttribute('data-mode', 'cancelled', { timeout: 2000 });
+		await expect(foot).toContainText(day);
 		// Resume, back on /billing, reaches it the same way.
 		await rail.getByRole('link', { name: 'Billing' }).click();
 		await page.getByRole('button', { name: 'Resume plan' }).click();

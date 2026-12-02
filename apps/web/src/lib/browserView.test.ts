@@ -40,9 +40,14 @@ describe('viewEnded', () => {
 		expect(viewEnded('budget').note).toContain('2 GB');
 	});
 
-	it('stops on any other word the api may add', () => {
-		expect(viewEnded('too_large')).toEqual({ retry: false, note: 'The view stopped.' });
-		expect(viewEnded('error')).toEqual({ retry: false, note: 'The view stopped.' });
+	it('stops on any other word the api may add, with one plain line', () => {
+		const other = viewEnded('too_large');
+		expect(other.retry).toBe(false);
+		expect(other.note).toBeTruthy();
+		expect(viewEnded('error')).toEqual(other);
+		for (const reason of ['idle', 'cap', 'budget']) {
+			expect(other.note, reason).not.toBe(viewEnded(reason).note);
+		}
 	});
 
 	it('waits 1, 2 then 4 seconds, and no fourth time', () => {

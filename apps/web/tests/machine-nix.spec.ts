@@ -40,7 +40,7 @@ test('machine.nix is edited and saved in Settings', async ({ page }) => {
 	await expect(save).toHaveAttribute('aria-disabled', 'true');
 	await section.locator('.cm-content').click();
 	await page.keyboard.type('{ pkgs, ... }: { home.packages = [ pkgs.ripgrep ]; }');
-	await expect(section.getByText('Unsaved changes')).toBeVisible();
+	await expect(section.getByTestId('unsaved')).toBeVisible();
 	await expect(save).not.toHaveAttribute('aria-disabled', 'true');
 	await save.click();
 	await expect(section.getByRole('status')).toContainText('Saved');

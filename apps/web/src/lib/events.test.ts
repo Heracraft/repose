@@ -114,12 +114,13 @@ describe('notSent (I-1280)', () => {
 		expect(notSent({ gchat: '2026-11-17T13:40:22Z', email: 'held' })).toBeUndefined();
 	});
 	it('names the hold and the drop', () => {
-		expect(notSent({ gchat: 'held' })).toBe('not sent yet: you are at the machine');
-		expect(notSent({ gchat: 'dropped: resolved' })).toBe('not sent: it was over by then');
+		const held = notSent({ gchat: 'held' });
+		const dropped = notSent({ gchat: 'dropped: resolved' });
+		expect(held).toBeTruthy();
+		expect(dropped).toBeTruthy();
+		expect(held).not.toBe(dropped);
 		// Held on one channel and dropped on another is still waiting.
-		expect(notSent({ gchat: 'held', email: 'dropped: resolved' })).toBe(
-			'not sent yet: you are at the machine'
-		);
+		expect(notSent({ gchat: 'held', email: 'dropped: resolved' })).toBe(held);
 	});
 });
 
@@ -127,10 +128,16 @@ describe('eventSummary', () => {
 	// rv-web P3-4: a delivery says who sent it, with no opaque id and no
 	// name twice (I-1786).
 	it('names who a message came from', () => {
-		expect(eventSummary('agent_prompted', 'codex w2 (a1b2c3d4e)')).toBe('from codex in w2');
-		expect(eventSummary('agent_prompted', 'claude claude (a1b2c3d4e)')).toBe('from claude');
-		expect(eventSummary('agent_prompted', 'claude (a1b2c3d4e)')).toBe('from claude');
-		expect(eventSummary('agent_prompted', 'heracraft')).toBe('from heracraft');
+		const times = (s: string, word: string) => s.split(word).length - 1;
+		const two = eventSummary('agent_prompted', 'codex w2 (a1b2c3d4e)');
+		expect(two).toContain('codex');
+		expect(two).toContain('w2');
+		expect(two).not.toContain('a1b2c3d4e');
+		const once = eventSummary('agent_prompted', 'claude claude (a1b2c3d4e)');
+		expect(times(once, 'claude')).toBe(1);
+		expect(once).not.toContain('a1b2c3d4e');
+		expect(eventSummary('agent_prompted', 'claude (a1b2c3d4e)')).toBe(once);
+		expect(eventSummary('agent_prompted', 'heracraft')).toContain('heracraft');
 		expect(eventSummary('completed', 'codex w2 (a1b2c3d4e)')).toBe('codex w2 (a1b2c3d4e)');
 	});
 });

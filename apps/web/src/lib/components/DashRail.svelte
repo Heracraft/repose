@@ -330,7 +330,7 @@
 	</nav>
 
 	{#if !onBilling && billingStore.mode !== 'off'}
-		<section class="foot" aria-label="Plan" data-testid="plan-strip">
+		<section class="foot" aria-label="Plan" data-testid="plan-strip" data-mode={billingStore.mode}>
 			<!-- The three lines are there before billing answers, a bar in
 			     each, so the foot's height does not change when they fill. -->
 			<p class="foot-label">
