@@ -45,7 +45,7 @@ func TestCarryMCPFeedsRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mc, notes := buildMCPCarry(home, f.local, testSlug, "", nil)
+	mc, notes := buildMCPCarry(home, f.local, testSlug, "")
 	if len(notes) > 0 {
 		t.Fatalf("notes = %v", notes)
 	}

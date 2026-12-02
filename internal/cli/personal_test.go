@@ -237,57 +237,6 @@ func TestRunPushesMachineNixBeforeCreate(t *testing.T) {
 	if cfg, _ := f.env.Client.GetConfig(context.Background(), ps[0].ID); cfg.Personal != text {
 		t.Fatalf("first revision personal = %q", cfg.Personal)
 	}
-	if !f.env.personalOn {
-		t.Fatal("the tool scan was not told the account has a machine.nix")
-	}
-}
-
-// The scan's precedence (DECISIONS I-490): machine.nix on the account
-// skips the laptop's tools, repose.nix at the root skips the scripts'
-// commands, and the runtime pins still travel.
-func TestToolPrecedence(t *testing.T) {
-	_, home := fakeLaptop(t)
-	repo := t.TempDir()
-	if err := os.CopyFS(repo, os.DirFS(filepath.Join("testdata", "scan", "monorepo"))); err != nil {
-		t.Fatal(err)
-	}
-	full := buildToolsCarry(home, repo, precedenceFor(false, repo))
-	var laptop, project int
-	for _, it := range full.Wanted.Items {
-		if it.From == "laptop" {
-			laptop++
-		} else {
-			project++
-		}
-	}
-	if laptop == 0 || project == 0 {
-		t.Fatalf("fixture: %d laptop, %d project items", laptop, project)
-	}
-	noGlobals := buildToolsCarry(home, repo, precedenceFor(true, repo))
-	for _, it := range noGlobals.Wanted.Items {
-		if it.From == "laptop" {
-			t.Fatalf("machine.nix on the account still carries %s", it.Name)
-		}
-	}
-	writeFile(t, filepath.Join(repo, "repose.nix"), "{ }\n")
-	prec := precedenceFor(true, repo)
-	if !prec.SkipScripts || !prec.SkipGlobals {
-		t.Fatalf("precedence = %+v", prec)
-	}
-	both := buildToolsCarry(home, repo, prec)
-	if both != nil && len(both.Wanted.Items) != 0 {
-		t.Fatalf("both skipped, still carried: %+v", both.Wanted.Items)
-	}
-	if full.Wanted.Node != "" && (both == nil || both.Wanted.Node != full.Wanted.Node) {
-		t.Fatal("the node pin went with the scripts' commands")
-	}
-	var out bytes.Buffer
-	printScan(&out, repo, readGlobalTools(toolEnv{Home: home, GOOS: "linux", Getenv: func(string) string { return "" }, LookPath: lookPathFast}), scanProject(repo), prec, scanPersonal{Has: true, Why: "your account has a machine.nix"})
-	s := out.String()
-	if !strings.Contains(s, "  skipped: your account has a machine.nix, which describes your tools, so none of these is installed") ||
-		!strings.Contains(s, "  skipped: repose.nix at the checkout root describes this project's tools") {
-		t.Fatalf("scan output:\n%s", s)
-	}
 }
 
 // logout --purge keeps machine.nix, the user's own file, and drops the

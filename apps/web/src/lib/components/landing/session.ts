@@ -34,11 +34,11 @@ function blocks(md: string, heading: string): string[][] {
 	return out;
 }
 
-/** The Quickstart's "4. Let it loose": its command block, then its output block. */
+/** The Quickstart's "3. Hand it a task": its command block, then its output block. */
 export function parseSession(md: string): Session {
-	const [commands, output] = blocks(md, '4. Let it loose');
+	const [commands, output] = blocks(md, '3. Hand it a task');
 	if (!commands?.length || !output?.length) {
-		throw new Error('index.md "4. Let it loose" lost its command or output block');
+		throw new Error('index.md "3. Hand it a task" lost its command or output block');
 	}
 	return { commands, output };
 }

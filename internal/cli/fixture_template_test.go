@@ -327,3 +327,14 @@ func copySubRepoTemplate(t *testing.T, bare string) {
 		t.Fatal(err)
 	}
 }
+
+// writeFile writes body to p, making its directories.
+func writeFile(t *testing.T, p, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

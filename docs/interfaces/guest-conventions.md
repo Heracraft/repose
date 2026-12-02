@@ -1269,72 +1269,27 @@ state and is named once.
 | the laptop CLI's version (DECISIONS I-412) | `/home/dev/.repose/cli-version`, one line, as `repose --version` names it | marker `cli-version`; the machine guide tells agents to read it; absent until a CLI with I-412 has run or attached |
 | `~/.claude/CLAUDE.md`, `keybindings.json`, `skills/`, `agents/`, `commands/`, `output-styles/`, and the scripts under `~/.claude` that `settings.json` runs (DECISIONS I-196) | the same paths under `/home/dev/.claude/`, copied onto what is there (`cp -R`, modes kept) | one marker per file or directory (`claude-claude-md`, `claude-skills`, `claude-scripts`, ...) |
 | `~/.claude/settings.json` | `/home/dev/.claude/settings.json`, merged by `internal/cli/claude_merge.jq` with the base's `jq`: guest file as the base, laptop's on top (without `env`, `apiKeyHelper`, `aws*`/`gcp*`, `otelHeadersHelper`, `forceLoginMethod`, removed on the laptop, I-211) with its home rewritten to `/home/dev`, `permissions.allow/deny/ask` unioned, `repose-hook` entries stripped from both and `/etc/repose/claude-settings.json`'s appended, hooks and `statusLine` whose command does not resolve dropped. Written as `settings.json.tmp`, checked with `jq empty`, the old file kept as `settings.json.repose-prev`, renamed into place. An invalid guest file is left alone | marker `claude-settings` |
-| `enabledPlugins` from a marketplace | installed by `~/.repose/claude-plugins.sh` (started with `setsid -f`, reads `~/.repose/claude-plugins.json`) with `claude plugin marketplace add` / `claude plugin install`, reporting through `tmux display-message` | marker `claude-plugins`, written only when every install worked |
+| `enabledPlugins` from a marketplace; not on a `tiny` or temporary machine (DECISIONS I-1346) | installed by `~/.repose/claude-plugins.sh` (reads `~/.repose/claude-plugins.json`) with `claude plugin marketplace add` / `claude plugin install`, reporting through `tmux display-message`. Started as the transient user unit `repose-claude-plugins.service` (`systemd-run --user --collect`, `Nice=10`, `IOSchedulingClass=idle`, `CPUWeight=20`, `MemoryHigh=40%`, DECISIONS I-1890); a carry while it is active starts nothing new. When `systemd-run` fails, `setsid -f nice -n 10` (before I-1890, a bare `setsid -f`) | marker `claude-plugins`, written only when every install worked |
 | gitignored `.env` / `.env.*` files in the checkout, outside dependency directories, up to 1 MB (DECISIONS I-197; `run` only) | the same relative path under `/home/dev/<slug>/`, dev 0600, mtime kept; a guest file with a newer mtime is kept (`#kept <path>`) | written at the end of the sync's apply script, after the checkout; marker `env` |
-| the laptop's global tools and the project's commands (DECISIONS I-221, I-222; `run` only) | `/home/dev/.repose/tools-wanted.json`, then `repose-tools-install plan` (base, `nix/guest/base/tools-carry.nix`) | see "Tools carry"; marker `tools`, written by the installer when a pass over the list ends |
 | the laptop's Claude Code MCP servers: `mcpServers` of `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) and `projects["<main worktree root>"].mcpServers` (DECISIONS I-556) | `/home/dev/.repose/mcp/laptop.json` (dir 0700, file 0600, temp file and rename): `{"version":1,"user":{NAME:server},"projects":{"<checkout, symlinks resolved>":{NAME:server}},"skipped":[{"name","reason"}],"secrets":{SECRET:[NAME,...]}}`. Servers are Claude-shaped with every literal credential replaced by `${SECRET}` on the laptop and `@@REPOSE_CHECKOUT@@` replaced by the checkout's path in the guest; user scope is replaced whole, this checkout's project entry replaced and other checkouts' kept, `secrets` recomputed from every `${NAME}` without a default. No agent file is written: `repose-mcp sync` renders it at each agent start. The reply carries `#mcpleft NAME (reason)`, `#mcpsecret SECRET SERVER,... [laptop]` for a secret without `/run/repose/secrets/SECRET`, `#mcpcmd SERVER BIN`, and `#mcpold` when `repose-mcp` is missing and the laptop carries at least one server | markers `claude-mcp` and `claude-mcp-project`, suffixed `:old` on a base without `repose-mcp` (the CLI treats both as current); `logins.skip = ["mcp"]` sends empty scopes |
 | one Claude Code conversation the user named (DECISIONS I-1328; `run --session`, `attach --session`, `sync --session`) | `/home/dev/.claude/projects/<encoded machine cwd>/`: `<id>.jsonl`, and under `<id>/` the laptop's `subagents/`, `tool-results/` and `custom-title.json`; the conversation's `todos/<id>*` under `/home/dev/.claude/todos/`. All 0600. `<encoded machine cwd>` is Claude Code's own name for a directory, every character that is neither a letter nor a digit replaced by `-`. The laptop's checkout, home and encoded directory names are rewritten to the machine's inside every JSON string and in the text files beside it | marker `session-<id>`, the hash of what was written. The probe is its own ssh before the upload: it makes the conversation's folder under the checkout (where the window opens; the sync brings no folder holding nothing it tracks) and prints `#have <bytes>` for the transcript the machine holds, `#mark <hash>`, and `#window <name>` for a tmux window whose `@repose-session` option is this conversation (a resumed window records it, so no second claude starts on one transcript); an unchanged conversation is not sent, and a machine whose copy is longer keeps it. A replaced copy is kept as `<id>.jsonl.repose-prev` |
-| markers | `/home/dev/.repose/carry/<item>` | the hash of the laptop input last applied; the probe prints them as `#marker <item> <hash>`, and `#marker tools-notices waiting` while `~/.repose/tools-notices` is non-empty |
+| markers | `/home/dev/.repose/carry/<item>` | the hash of the laptop input last applied; the probe prints them as `#marker <item> <hash>` |
 | the tool logins' files (DECISIONS I-224) | `/home/dev/.repose/creds-paths`, one expanded path per line | written with marker `creds` after the logins; the probe prints `#credsmissing` when one of them is gone, and the logins are sent again |
 | the last completed sync's key (DECISIONS I-224) | `.git/repose-synced-key` in the checkout | hex sha256 of what the laptop sent; emptied before the apply touches the checkout, written at its end; the probe prints `#synckey`, `#head` and `#headref` |
 | what the last apply left, per path (DECISIONS I-573) | `.git/repose-synced-paths` in the checkout | NUL-separated: the `HEAD` the apply left, then `<hash>` and `<path>` for each path the laptop's work wrote (a blob hash, `l:<target>` for a symlink, a submodule's `<HEAD> <tree>`, `-` for none, `?` for anything else); rewritten at the end of every apply. A path whose content still matches, under the same `HEAD`, is the last sync's own: the next apply stashes it rather than treating it as the guest's work. A path whose copy the sync kept for the machine (the overlap menu's `m`, DECISIONS I-1100) is left out, so the next sync asks about it again rather than stashing the agent's work as the last sync's own. Read and written only by the sync's own scripts; a missing file means none of the guest's changes is the last sync's |
 
-### Tools carry (DECISIONS I-221, I-222)
+### Tools carry (removed, DECISIONS I-1890)
 
-`~/.repose/tools-wanted.json`, written by the CLI:
-`{"v":1, "hash":"<32 hex>", "items":[{"name", "bins":[...], "manager",
-"pkg", "version", "from":"laptop"|"project"}], "node":"<major>",
-"ruby":"<x.y>", "java":"<major>"}`.
-`manager` is `npm`, `pnpm`, `bun`, `go`, `cargo`, `uv`, `pipx` or absent
-(nixpkgs only); `pkg` is the manager's name (the Go package path for
-`go`); names, versions and commands are restricted to
-`[A-Za-z0-9@/._+-]` by the CLI. `node` is absent when the project pins no
-single major. `ruby` and `java` (DECISIONS I-265) are absent when the
-project pins none; when present they are already resolved by the CLI to
-a version in `nix/guest/base/runtime-versions.json` (the same pinned
-series or major, else the oldest newer one, else the newest), so the
-guest never picks. A base older than I-265 ignores both keys; the
-installer ignores a value that is not digits and dots.
-
-The runtimes and their attributes: `node` → `nodejs_<major>`, `ruby` →
-`ruby_<x>_<y>`, `java` → `jdk<major>_headless`. The version found on the
-login PATH is `node --version`'s major, `ruby --version`'s `x.y`, and
-the major of `java -version`'s quoted version (`1.8.0_x` is 8).
-
-`repose-tools-install plan` (dev, in the carry's ssh, milliseconds):
-prints `#installing <name> ...` for the items none of whose `bins` is on
-the login PATH and that did not fail before, plus each runtime's
-attribute when the guest's version is another and dev's nix profile
-comes first on PATH; prints `#warn ...` naming `repose config add
-<attribute>` when it does not; writes the missing commands, one per line, to
-`$XDG_RUNTIME_DIR/repose-installing`; starts the user unit
-`repose-tools-carry` (`--no-block`). A base without the command leaves
-the file in place and writes no marker, so the list is sent again after
-the base is upgraded.
-
-`repose-tools-carry.service` (user unit of dev, `Nice=10`, idle I/O, also
-wanted by `default.target` so a cut-short pass finishes at the next
-boot): runs `repose-tools-install run` in a login shell. For each missing
-item: the nixpkgs attribute with `bin/<first bin>` (`nix-locate
---minimal --no-group --type x --type s --whole-name --at-root
-/bin/<command>`, each line `<attr>.<output>`; the attribute named like the
-command first, then one outside a package set, then the shortest; without
-nix-locate, the attribute named like the command)
-via `nix profile add nixpkgs#<attr>`; else the manager, into the login
-PATH (`npm install -g` into `~/.npm-global`, `go install` with
-`GOBIN=~/.local/bin`, `cargo install --root ~/.local`, `uv tool install`
-for uv and pipx). Each command leaves `repose-installing` when its tool
-is done; the file is removed when the pass ends. Output goes to
-`~/.repose/tools-install.log` (trimmed at 1 MB); a failure appends
-`Could not install <name>: <last output line>` to `~/.repose/tools-notices`,
-which the next carry prints as `#warn` lines and deletes, and records the
-item in `~/.repose/tools/failed`, so it is not tried again until its
-entry changes. Before the items, each runtime step (node, ruby, java)
-records the attribute it added in `~/.repose/tools/<runtime>` and
-replaces it when the project asks for another version; it removes what it
-added, and writes `Could not make <runtime> <version> the guest's
-<runtime>: ...` to the notices, when a new login shell does not then
-report the version.
+The CLI no longer sends the laptop's tools, the project's script commands
+or its runtime pins, and the Ubuntu base has no `repose-tools-install`
+or `repose-tools-carry.service`. An older CLI still writes
+`~/.repose/tools-wanted.json` and runs `repose-tools-install plan` only
+when that command exists, so on a new base nothing reads the file and
+nothing is installed; its `tools` marker is never written, so it sends
+the list again on each run, a few hundred bytes. A NixOS machine keeps
+its own installer (`nix/guest/base/tools-carry.nix`) and finishes any
+list it already holds. The contract that was here is in this file's
+history before I-1890.
 
 ## Caches (DECISIONS I-202, I-208)
 
