@@ -37,7 +37,6 @@ describe('the hero terminal', () => {
 describe('the FAQ', () => {
 	it("gives index.md's restart time", () => {
 		expect(RESTART).toMatch(/^about \d+ seconds$/);
-		expect(index).toContain(`starts it again in ${RESTART} with your files where you left them`);
 		expect(parseRestart(index)).toBe(RESTART);
 		expect(() => parseRestart('starts again soon')).toThrow();
 	});

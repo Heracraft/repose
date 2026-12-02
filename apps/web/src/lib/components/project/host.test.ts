@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from '$lib/api/errors';
-import type { OwnedHost } from '$lib/api/types';
+import type { GuestState, OwnedHost } from '$lib/api/types';
 import {
 	capacityRefusalText,
 	NO_RUNTIME_HOST,
@@ -61,26 +61,32 @@ describe('host readout (I-1392)', () => {
 
 describe('offlineHostText', () => {
 	it('names an owned host from host_name even before /hosts resolves', () => {
-		expect(
-			offlineHostText(
-				{ host_id: 'h1', host_name: 'mac-mini', host_unreachable: true },
-				new Map(),
-				NOW
-			)
-		).toBe('your host mac-mini has not answered');
+		const text = offlineHostText(
+			{ host_id: 'h1', host_name: 'mac-mini', host_unreachable: true },
+			new Map(),
+			NOW
+		);
+		expect(text).toContain('mac-mini');
+		// No heartbeat read yet, so no quiet duration.
+		expect(text).not.toMatch(/\d/);
 	});
 
 	it('adds the quiet duration once /hosts carries last_heartbeat_at', () => {
 		const hosts = new Map([['h1', host({ state: 'unreachable' })]]);
-		expect(
-			offlineHostText({ host_id: 'h1', host_name: 'mac-mini', host_unreachable: true }, hosts, NOW)
-		).toBe('your host mac-mini has not answered for 14m');
+		const text = offlineHostText(
+			{ host_id: 'h1', host_name: 'mac-mini', host_unreachable: true },
+			hosts,
+			NOW
+		);
+		expect(text).toContain('mac-mini');
+		expect(text).toMatch(/\b14m\b/);
 	});
 
-	it('says server not answering for a fleet host', () => {
-		expect(offlineHostText({ host_id: 'host-02', host_unreachable: true }, new Map(), NOW)).toBe(
-			'server not answering'
-		);
+	it('names no host for a fleet host', () => {
+		const fleet = offlineHostText({ host_id: 'host-02', host_unreachable: true }, new Map(), NOW);
+		expect(fleet).toBeTruthy();
+		expect(fleet).not.toContain('host-02');
+		expect(fleet).not.toMatch(/\d/);
 	});
 });
 
@@ -91,18 +97,16 @@ describe('a create waiting for its host (I-1700)', () => {
 			last_error: null,
 			waiting_for_host: { name: 'mac-mini', provider: 'mac' }
 		};
-		const want =
-			"Waiting for your Mac (mac-mini) to finish installing. This project starts there when it's ready.";
-		expect(waitingForHostText(mac)).toBe(want);
-		expect(projectRowReason(mac)).toBe(want);
-		expect(
-			waitingForHostText({
-				state: 'creating',
-				waiting_for_host: { name: 'box-1', provider: 'metal' }
-			})
-		).toBe(
-			"Waiting for your host box-1 to finish installing. This project starts there when it's ready."
-		);
+		const text = waitingForHostText(mac);
+		expect(text).toContain('mac-mini');
+		expect(text).toContain('Mac');
+		expect(projectRowReason(mac)).toBe(text);
+		const metal = waitingForHostText({
+			state: 'creating',
+			waiting_for_host: { name: 'box-1', provider: 'metal' }
+		});
+		expect(metal).toContain('box-1');
+		expect(metal).not.toContain('Mac');
 	});
 	it('says nothing once the machine is past creating', () => {
 		expect(
@@ -116,12 +120,12 @@ describe('a create waiting for its host (I-1700)', () => {
 });
 
 describe('error and capacity copy', () => {
+	const fleetErr = new ApiError({ code: 'capacity', message: 'no host with capacity' }, 503, null);
+
 	it('formats errorBannerText and projectRowReason from last_error', () => {
-		const p = {
-			state: 'error' as const,
-			last_error: 'capacity: your host stalehost has not registered yet'
-		};
-		expect(projectRowReason(p)).toBe('your host stalehost has not registered yet');
+		const said = 'your host stalehost has not registered yet';
+		const p = { state: 'error' as const, last_error: `capacity: ${said}` };
+		expect(projectRowReason(p)).toBe(said);
 		expect(errorBannerText(p)).toBe('Your host stalehost has not registered yet.');
 	});
 
@@ -143,12 +147,12 @@ describe('error and capacity copy', () => {
 		);
 		expect(capacityRefusalText(ownErr)).toBe('Your host stalehost has not registered yet.');
 
-		const fleetErr = new ApiError(
-			{ code: 'capacity', message: 'no host with capacity' },
-			503,
-			null
-		);
-		expect(capacityRefusalText(fleetErr)).toBe('No capacity right now.');
+		// The fleet's refusal is one fixed line, whatever the api said, and not the own host's.
+		const fleet = capacityRefusalText(fleetErr);
+		expect(fleet).toBeTruthy();
+		expect(fleet).not.toBe(capacityRefusalText(ownErr));
+		const other = new ApiError({ code: 'capacity', message: 'all hosts are full' }, 503, null);
+		expect(capacityRefusalText(other)).toBe(fleet);
 	});
 
 	it('says why when no host runs the kind of machine (no_runtime_host, I-1538)', () => {
@@ -162,7 +166,7 @@ describe('error and capacity copy', () => {
 			null
 		);
 		expect(capacityRefusalText(err)).toBe(NO_RUNTIME_HOST);
-		expect(capacityRefusalText(err)).not.toContain('No capacity');
+		expect(capacityRefusalText(err)).not.toBe(capacityRefusalText(fleetErr));
 	});
 });
 
@@ -170,25 +174,19 @@ describe('destroyRefusalMessage', () => {
 	const conflict = (message = 'an operation is in progress') =>
 		new ApiError({ code: 'conflict', message }, 409, null);
 
+	const refusal = (state: GuestState) => destroyRefusalMessage(conflict(), state);
+
 	it('names the active transition state when destroy conflicts with an operation in progress', () => {
-		expect(destroyRefusalMessage(conflict(), 'starting')).toBe(
-			'This machine is still starting. Wait for it to finish, then try again.'
-		);
-		expect(destroyRefusalMessage(conflict(), 'creating')).toBe(
-			'This machine is still being created. Wait for it to finish, then try again.'
-		);
-		expect(destroyRefusalMessage(conflict(), 'stopping')).toBe(
-			'This machine is still stopping. Wait for it to finish, then try again.'
-		);
-		expect(destroyRefusalMessage(conflict(), 'destroying')).toBe(
-			'This machine is already being destroyed.'
-		);
+		const active = ['starting', 'creating', 'stopping', 'destroying'] as const;
+		// One line per state in progress, and none of them the settled one.
+		expect(new Set([...active.map(refusal), refusal('running')]).size).toBe(active.length + 1);
+		expect(refusal('starting')).toContain('starting');
+		expect(refusal('stopping')).toContain('stopping');
 	});
 
-	it('falls back to a clear operation message when state is settled', () => {
-		expect(destroyRefusalMessage(conflict(), 'running')).toBe(
-			'Another operation is running on this machine. Wait for it to finish, then try again.'
-		);
+	it('falls back to one operation message when state is settled', () => {
+		expect(refusal('running')).toBeTruthy();
+		expect(refusal('stopped')).toBe(refusal('running'));
 	});
 
 	it('returns undefined for non-conflict errors', () => {

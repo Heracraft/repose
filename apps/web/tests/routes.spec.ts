@@ -101,14 +101,14 @@ test('/billing renders', async ({ page }) => {
 
 test('/settings renders General', async ({ page }) => {
 	await page.goto('/settings');
-	await expect(page.getByText('Timezone')).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Timezone', exact: true })).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeVisible();
 	await expect(page.getByRole('heading', { name: 'Delete account', exact: true })).toBeVisible();
 });
 
 test('/settings/notifications renders', async ({ page }) => {
 	await page.goto('/settings/notifications');
-	await expect(page.getByText('Email notifications')).toBeVisible();
+	await expect(page.getByRole('checkbox', { name: 'Email notifications' })).toBeVisible();
 	await expect(page).toHaveTitle(/Notifications · Settings · repose$/);
 });
 

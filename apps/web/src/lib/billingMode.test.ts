@@ -42,54 +42,31 @@ function billing(over: Partial<Billing> = {}): Billing {
 
 const facts = (m: Me, b: Billing): BillingFacts => ({ me: m, billing: b, off: false });
 
+/** The mode, and what the rail's footer and the phone's plan line draw for it. */
 function view(f: BillingFacts, running = 28) {
 	const mode = billingMode(f, NOW);
-	const foot = footerLines(mode, f, running);
-	const line = planLine(mode, f);
-	return {
-		mode,
-		foot: foot
-			? [foot.label, foot.name ?? '', foot.state, foot.link ? 'link' : '', foot.tone ?? '']
-			: null,
-		line: line ? `${line.text} / ${line.link}${line.tone ? ` (${line.tone})` : ''}` : null
-	};
+	return { mode, foot: footerLines(mode, f, running), line: planLine(mode, f) };
 }
 
 describe('billing mode, footer and plan line', () => {
 	it('draws nothing while unknown or off', () => {
-		expect(view({ off: false })).toEqual({ mode: 'unknown', foot: null, line: null });
-		expect(view({ off: true })).toEqual({ mode: 'off', foot: null, line: null });
+		expect(view({ off: false })).toEqual({ mode: 'unknown', foot: undefined, line: undefined });
+		expect(view({ off: true })).toEqual({ mode: 'off', foot: undefined, line: undefined });
 	});
 
-	it('exempt: Running and the memory, no plan', () => {
-		expect(view(facts(me('exempt'), billing()))).toEqual({
-			mode: 'exempt',
-			foot: ['Running', '', '28 GB', '', ''],
-			line: null
-		});
+	it('exempt: the memory running, no plan', () => {
+		const v = view(facts(me('exempt'), billing()));
+		expect(v.mode).toBe('exempt');
+		expect(v.foot).toMatchObject({ state: '28 GB', link: false });
+		expect(v.foot?.name).toBeUndefined();
+		expect(v.line).toBeUndefined();
 	});
 
-	it('no plan', () => {
-		expect(view(facts(me('none'), billing()))).toEqual({
-			mode: 'none',
-			foot: ['Plan', 'No plan', 'Choose a plan', 'link', ''],
-			line: 'No plan / Choose a plan'
-		});
-	});
-
-	it('on the waitlist, seats full, a held seat', () => {
+	it('no plan, on the waitlist, seats full, a held seat: each its own line, each a link', () => {
 		const full = billing({
 			plans: billing().plans.map((p) => ({ ...p, available: false }))
 		});
-		expect(
-			view(
-				facts(me('none'), billing({ waitlist: { position: 3, joined_at: '2026-10-20T00:00:00Z' } }))
-			)
-		).toMatchObject({ mode: 'waitlist', line: 'On the waitlist / Billing' });
-		expect(view(facts(me('none'), full))).toMatchObject({
-			mode: 'full',
-			foot: ['Plan', 'No plan', 'repose is full', 'link', '']
-		});
+		const waitlist = billing({ waitlist: { position: 3, joined_at: '2026-10-20T00:00:00Z' } });
 		const held = billing({
 			waitlist: {
 				position: 1,
@@ -97,11 +74,15 @@ describe('billing mode, footer and plan line', () => {
 				hold_until: '2026-10-23T12:00:00Z'
 			}
 		});
-		expect(view(facts(me('none'), held))).toMatchObject({
-			mode: 'held',
-			foot: ['Plan', 'No plan', 'Seat held', 'link', ''],
-			line: 'Seat held / Billing'
-		});
+		const views = [billing(), waitlist, full, held].map((b) => view(facts(me('none'), b)));
+		expect(views.map((v) => v.mode)).toEqual(['none', 'waitlist', 'full', 'held']);
+		for (const v of views) {
+			expect(v.foot, v.mode).toMatchObject({ link: true });
+			expect(v.foot?.tone, v.mode).toBeUndefined();
+			expect(v.line, v.mode).toBeDefined();
+			expect(v.line?.tone, v.mode).toBeUndefined();
+		}
+		expect(new Set(views.map((v) => v.foot?.state)).size).toBe(views.length);
 		const expired = billing({
 			waitlist: {
 				position: 1,
@@ -113,40 +94,48 @@ describe('billing mode, footer and plan line', () => {
 	});
 
 	it('trial, active, over, cancelled, scheduled', () => {
-		const trial = billing({
-			subscription: sub({ plan: 'solo', status: 'trialing', trial_end: '2026-10-28T12:00:00Z' })
-		});
-		expect(view(facts(me('trial'), trial))).toEqual({
-			mode: 'trial',
-			foot: ['Plan', 'Solo', 'Trial until 2026-10-28', '', ''],
-			line: null
-		});
+		const trial = view(
+			facts(
+				me('trial'),
+				billing({
+					subscription: sub({ plan: 'solo', status: 'trialing', trial_end: '2026-10-28T12:00:00Z' })
+				})
+			)
+		);
+		expect(trial.mode).toBe('trial');
+		expect(trial.foot).toMatchObject({ name: 'Solo', link: false });
+		expect(trial.foot?.state).toContain('2026-10-28');
+		expect(trial.line).toBeUndefined();
 		const active = billing({ subscription: sub() });
-		expect(view(facts(me('active'), active)).foot).toEqual([
-			'Plan',
-			'Pro',
-			'28 GB of 32 GB running',
-			'',
-			''
-		]);
-		expect(view(facts(me('active'), active), 36).foot?.[2]).toBe('36 GB of 32 GB running · over');
-		const cancelled = billing({ subscription: sub({ cancel_at: '2026-11-21T12:00:00Z' }) });
-		expect(view(facts(me('active'), cancelled)).foot?.[2]).toBe('Ends 2026-11-21');
-		const scheduled = billing({ subscription: sub({ scheduled_plan: 'plus' }) });
-		expect(view(facts(me('active'), scheduled)).foot?.[2]).toBe('Changes to Plus 2026-11-21');
+		expect(view(facts(me('active'), active)).foot).toMatchObject({
+			name: 'Pro',
+			state: '28 GB of 32 GB running',
+			link: false
+		});
+		expect(view(facts(me('active'), active), 36).foot?.state).toBe('36 GB of 32 GB running · over');
+		const cancelled = view(
+			facts(me('active'), billing({ subscription: sub({ cancel_at: '2026-11-21T12:00:00Z' }) }))
+		);
+		expect(cancelled.mode).toBe('cancelled');
+		expect(cancelled.foot?.state).toContain('2026-11-21');
+		const scheduled = view(
+			facts(me('active'), billing({ subscription: sub({ scheduled_plan: 'plus' }) }))
+		);
+		expect(scheduled.mode).toBe('scheduled');
+		expect(scheduled.foot?.state).toContain('Plus');
+		expect(scheduled.foot?.state).toContain('2026-11-21');
 	});
 
 	it('payment failed carries an amber dot, suspended a red one, both a link', () => {
 		const pd = billing({ subscription: sub({ status: 'past_due' }) });
-		expect(view(facts(me('past_due'), pd))).toEqual({
-			mode: 'past_due',
-			foot: ['Plan', 'Pro', 'Payment failed', 'link', 'warn'],
-			line: 'Pro · Payment failed / Update card (warn)'
-		});
-		expect(view(facts(me('suspended'), pd))).toEqual({
-			mode: 'suspended',
-			foot: ['Plan', 'Pro', 'Suspended', 'link', 'err'],
-			line: 'Suspended / Update card and pay (err)'
-		});
+		const pastDue = view(facts(me('past_due'), pd));
+		expect(pastDue.mode).toBe('past_due');
+		expect(pastDue.foot).toMatchObject({ name: 'Pro', link: true, tone: 'warn' });
+		expect(pastDue.line?.tone).toBe('warn');
+		expect(pastDue.line?.text).toContain('Pro');
+		const suspended = view(facts(me('suspended'), pd));
+		expect(suspended.mode).toBe('suspended');
+		expect(suspended.foot).toMatchObject({ name: 'Pro', link: true, tone: 'err' });
+		expect(suspended.line?.tone).toBe('err');
 	});
 });

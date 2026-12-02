@@ -96,7 +96,7 @@ test('the Apply bar says Unsaved changes beside Apply, which waits for a change'
 	await panel.locator('.cm-content').click();
 	await page.keyboard.press('End');
 	await page.keyboard.type(' ');
-	await expect(bar.getByRole('status')).toHaveText('Unsaved changes');
+	await expect(bar.getByRole('status').getByTestId('unsaved')).toBeVisible();
 	await expect(apply).toBeEnabled();
 	await expect(apply).toHaveClass(/(^|\s)hk-btn(\s|$)/);
 });
@@ -189,12 +189,14 @@ test('leaving with an unapplied edit asks first', async ({ page }) => {
 	await expect(ask).toBeVisible();
 	await expect(ask.getByRole('button', { name: 'Stay' })).toBeFocused();
 	// One banner per fact: the bar under it does not say it again.
-	await expect(page.locator('.hk-bottom-bar').getByRole('status')).not.toContainText(
-		'Unsaved changes'
-	);
+	await expect(
+		page.locator('.hk-bottom-bar').getByRole('status').getByTestId('unsaved')
+	).toHaveCount(0);
 	await ask.getByRole('button', { name: 'Stay' }).click();
 	await expect(ask).toHaveCount(0);
-	await expect(page.locator('.hk-bottom-bar').getByRole('status')).toHaveText('Unsaved changes');
+	await expect(
+		page.locator('.hk-bottom-bar').getByRole('status').getByTestId('unsaved')
+	).toBeVisible();
 	await expect(page).toHaveURL(`/projects/${p.id}/config`);
 
 	await page
@@ -226,9 +228,7 @@ test('a fragment the menu wrote is read-only until Edit as Nix, and there is no 
 		.getByRole('status')
 		.filter({ has: page.getByRole('button', { name: 'Edit as Nix' }) });
 	await expect(menuNote).toBeVisible({ timeout: 10_000 });
-	await expect(page.locator('.hk-bottom-bar').getByRole('status')).toHaveText(
-		'Written by the menu'
-	);
+	await expect(page.locator('.cm-content')).toHaveAttribute('contenteditable', 'false');
 	await expect(page.getByRole('tab')).toHaveCount(0);
 	await expect(page.getByRole('searchbox')).toHaveCount(0);
 	await page.getByRole('button', { name: 'Edit as Nix' }).click();

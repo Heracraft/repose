@@ -640,7 +640,8 @@
 		<!-- A host going unreachable takes every machine on it at once.
 		     A host the user owns is named, with how long it has been
 		     quiet: they are the one who turns it back on (I-1370). -->
-		<span class="sub">{offlineHostText(p, ownHosts, clock.now)}</span>
+		<span class="sub" data-testid="row-host-offline">{offlineHostText(p, ownHosts, clock.now)}</span
+		>
 	{/if}
 	{#if p.expires_at}
 		<span class="sub">{tempLeft(p.expires_at)}</span>
@@ -1123,7 +1124,7 @@
 												{#if notAnsweringSince(p)}<span data-testid="row-not-answering"
 														>{notAnsweringText(p, clock.now)}</span
 													>{/if}
-												{#if p.host_unreachable}<span
+												{#if p.host_unreachable}<span data-testid="row-host-offline"
 														>{offlineHostText(p, ownHosts, clock.now)}</span
 													>{/if}
 												{#if p.state === 'running' && p.idle && !frozen}<span

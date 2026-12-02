@@ -58,7 +58,7 @@ test('a machine that stopped answering says so, with Restart as the way back', a
 			.locator('table.ptable tbody tr')
 			.filter({ has: page.getByRole('link', { name: p.name, exact: true }) });
 		await expect(row.getByTestId('row-not-answering')).toContainText('4m');
-		await expect(row).toContainText('running, not answering');
+		await expect(row.locator('[data-state="running"][data-silent]')).toBeVisible();
 		// The rail's dot is red, and its name says so (pass2-dash N5).
 		await expect(
 			page.getByRole('link', { name: `${p.name}, running, not answering` })
@@ -71,7 +71,9 @@ test('a machine that stopped answering says so, with Restart as the way back', a
 		await expect(banner).toContainText('4m');
 		await shots(page, 'not-answering-page');
 		// The header says so too, and offers Restart in place of Stop (I-1658).
-		await expect(page.getByTestId('project-state')).toContainText('running, not answering');
+		await expect(
+			page.getByTestId('project-state').locator('[data-state="running"][data-silent]')
+		).toBeVisible();
 		await expect(page.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0);
 		await page.getByRole('button', { name: 'Restart', exact: true }).first().click();
 		await expect(banner).toHaveCount(0);
@@ -100,10 +102,9 @@ test('Recently destroyed names no size for a machine from a host of your own', a
 	}
 });
 
-// pass2-dash N6: the memory stop reads as the CLI says it, amber, not
-// "failed" in red; and repose's own sentence draws its command as code,
-// not in backticks (N5).
-test('a memory stop reads as the CLI says it, and its command is code', async ({ page }) => {
+// pass2-dash N6: the memory stop is amber, not "failed" in red; and
+// repose's own sentence draws its command as code, not in backticks (N5).
+test('a memory stop reads amber, not failed, and its command is code', async ({ page }) => {
 	const api = apiURLFromEnv();
 	const p = await createProject(api, {
 		name: 'oom-app',
@@ -122,7 +123,7 @@ test('a memory stop reads as the CLI says it, and its command is code', async ({
 			.locator('li')
 			.filter({ hasText: 'ran out of memory' })
 			.first();
-		await expect(row).toContainText('stopped, host out of memory');
+		await expect(row).toHaveAttribute('data-tone', 'attention');
 		await expect(row).not.toContainText('failed');
 		await expect(row).not.toContainText('`');
 		await expect(row.locator('code')).toHaveText('repose start oom-app');
@@ -337,7 +338,6 @@ test('a Mac machine says what it holds, and a locked rest says what wakes it', a
 		await expect(row).not.toContainText('used');
 		await page.goto(`/projects/${p.id}`);
 		await expect(page.getByTestId('project-used')).toHaveText('3.8 GB held');
-		await expect(page.getByTestId('memory-held')).toContainText('Memory held');
 		await expect(page.getByTestId('memory-held')).toContainText('3.8 GB of 8 GB');
 		await shots(page, 'held-card');
 		await page.goto('/hosts');

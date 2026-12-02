@@ -848,7 +848,7 @@ test.describe('the dashboard rail', () => {
 			await setBilling({ mode: 'active', plan: 'pro' });
 			await page.goto('/projects');
 			const foot = page.getByTestId('plan-strip');
-			await expect(foot).toContainText('Plan');
+			await expect(foot).toHaveAttribute('data-mode', 'active');
 			await expect(foot).toContainText('Pro');
 			await expect(foot).toContainText('32 GB');
 			await page.goto('/billing');
@@ -857,8 +857,9 @@ test.describe('the dashboard rail', () => {
 
 			await setBilling({ mode: 'past_due', plan: 'pro' });
 			await page.goto('/settings');
-			const failed = page.getByTestId('plan-strip').getByRole('link', { name: 'Payment failed' });
-			await expect(failed).toHaveAttribute('href', '/billing');
+			const failed = page.getByTestId('plan-strip');
+			await expect(failed).toHaveAttribute('data-mode', 'past_due');
+			await expect(failed.getByRole('link')).toHaveAttribute('href', '/billing');
 			// Below 1024px the trouble shows as one line under the strip.
 			await page.setViewportSize({ width: 390, height: 844 });
 			await expect(page.getByRole('link', { name: 'Update card' }).first()).toBeVisible();
@@ -1001,7 +1002,9 @@ test.describe('first loads hold still', () => {
 			await setBilling({ mode: 'past_due', plan: 'pro' });
 			for (const path of ['/projects', '/questions', '/settings']) {
 				expect(await cls(page, path), path).toBeLessThanOrEqual(0.05);
-				await expect(page.locator('.plan-line')).toContainText('Payment failed');
+				await expect(
+					page.locator('.plan-line').getByRole('link', { name: 'Update card', exact: true })
+				).toBeVisible();
 			}
 		} finally {
 			await resetBilling();

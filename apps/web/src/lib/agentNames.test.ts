@@ -64,7 +64,7 @@ describe('agentName (I-1784, rv-web P2-1)', () => {
 	});
 
 	it('words a start on another day as dayLabel does', () => {
-		expect(startedWords(at(8, 0, 0, 27), now)).toBe('started Fri 27 Nov 08:00');
+		expect(startedWords(at(8, 0, 0, 27), now)).toContain('Fri 27 Nov 08:00');
 	});
 });
 

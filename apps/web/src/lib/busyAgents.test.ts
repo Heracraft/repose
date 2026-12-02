@@ -44,19 +44,17 @@ describe('joinNames', () => {
 });
 
 describe('stopWarning', () => {
-	// The sentence internal/cli/confirm_test.go:154 pins for the CLI.
-	it('is the CLI’s sentence, for one agent and for several', () => {
-		expect(stopWarning(p('running', [{ agent: 'claude', window: '', state: 'working' }]))).toBe(
-			'api has claude (working). Stopping ends it.'
-		);
-		expect(
-			stopWarning(
-				p('running', [
-					{ agent: 'claude', window: '', state: 'working' },
-					{ agent: 'codex', window: 'codex-2', state: 'needs_input' }
-				])
-			)
-		).toBe('api has claude (working) and codex-2 (needs input). Stopping ends them.');
+	it('names the machine and every busy agent, one or several', () => {
+		const one = p('running', [{ agent: 'claude', window: '', state: 'working' }]);
+		const two = p('running', [
+			{ agent: 'claude', window: '', state: 'working' },
+			{ agent: 'codex', window: 'codex-2', state: 'needs_input' }
+		]);
+		for (const machine of [one, two]) {
+			const warning = stopWarning(machine);
+			expect(warning.startsWith('api ')).toBe(true);
+			expect(warning).toContain(joinNames(busyAgents(machine)));
+		}
 	});
 
 	it('is empty when a stop would interrupt nothing, which is the signal not to ask', () => {

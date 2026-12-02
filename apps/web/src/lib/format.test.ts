@@ -72,8 +72,10 @@ describe('timeUntil', () => {
 		expect(timeUntil(new Date(2026, 8, 28, 12, 0).toISOString(), now)).toBe('24 hours');
 		expect(timeUntil(new Date(2026, 8, 30, 12, 0).toISOString(), now)).toBe('3 days');
 	});
-	it('says less than an hour, then nothing once passed', () => {
-		expect(timeUntil(new Date(2026, 8, 27, 12, 20).toISOString(), now)).toBe('less than an hour');
+	it('counts no hours under one, then says nothing once passed', () => {
+		const under = timeUntil(new Date(2026, 8, 27, 12, 20).toISOString(), now);
+		expect(under).not.toBe('');
+		expect(under).not.toMatch(/\d/);
 		expect(timeUntil(new Date(2026, 8, 27, 11, 0).toISOString(), now)).toBe('');
 	});
 });

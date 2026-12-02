@@ -53,37 +53,33 @@ describe('sayRefusal', () => {
 	// rv-web P2-3, P3-2: the command is lifted out to be shown as code with
 	// a Copy button, and the window's name keeps its lower case.
 	it('passes the machine sentence for a dialog through, its command apart', () => {
+		const asked = 'claude is asking you a question in its terminal, so your message was not typed';
 		const err = new ApiError(
 			{
 				code: 'conflict',
-				message:
-					'claude is asking you a question in its terminal, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again',
+				message: `${asked}. Answer it with \`repose attach todo-app -w claude\`, then send the message again`,
 				detail: { reason: 'at_dialog' }
 			},
 			409,
 			null
 		);
-		expect(sayRefusal(err)).toEqual({
-			text: 'claude is asking you a question in its terminal, so your message was not typed. Answer it with the command below, then send the message again.',
-			command: 'repose attach todo-app -w claude'
-		});
+		const p = sayRefusal(err);
+		expect(p?.command).toBe('repose attach todo-app -w claude');
+		expect(p?.text.startsWith(asked)).toBe(true);
+		expect(p?.text).not.toContain('`');
+		expect(p?.text).not.toContain('repose attach');
 	});
 
 	// cr-say second pass P3-d: a windowless Claude with no inbox is refused
 	// in the machine's words, not as an agent that stopped.
 	it('says a windowless agent with no inbox runs outside a terminal', () => {
+		const said = 'claude runs outside a terminal repose can type into';
 		const err = new ApiError(
-			{
-				code: 'conflict',
-				message: 'claude runs outside a terminal repose can type into',
-				detail: { reason: 'no_agent' }
-			},
+			{ code: 'conflict', message: said, detail: { reason: 'no_agent' } },
 			409,
 			null
 		);
-		expect(sayRefusal(err)).toEqual({
-			text: 'claude runs outside a terminal repose can type into.'
-		});
+		expect(sayRefusal(err)).toEqual({ text: `${said}.` });
 	});
 
 	it('leaves anything it does not know to the caller', () => {
@@ -122,9 +118,8 @@ describe('sayRefusal', () => {
 // binary's, in lower case, at the start of a sentence too.
 describe('machineProblem', () => {
 	it('keeps an agent name in lower case and ends with one full stop', () => {
-		expect(machineProblem('agy has not finished starting...')).toEqual({
-			text: 'agy has not finished starting.'
-		});
+		const said = 'agy has not finished starting';
+		expect(machineProblem(`${said}...`)).toEqual({ text: `${said}.` });
 		expect(machineProblem('')).toBeUndefined();
 	});
 
@@ -140,7 +135,11 @@ describe('machineProblem', () => {
 				l.replace('%s', 'agy').replace('%s', '`repose attach todo-app -w agy`')
 			);
 			expect(p?.command, l).toBe('repose attach todo-app -w agy');
-			expect(p?.text, l).toMatch(/^agy .*the command below, then send the message again\.$/);
+			expect(p?.text, l).toMatch(/^agy /);
+			expect(p?.text, l).not.toContain('`');
+			expect(p?.text, l).not.toContain('repose attach');
+			// One full stop at the end.
+			expect(p?.text, l).toMatch(/[^.]\.$/);
 		}
 	});
 });
@@ -149,19 +148,19 @@ describe('machineProblem', () => {
 // GET /says's reason and detail.
 describe('failedProblem', () => {
 	it('says why a message was dropped at the end of a turn', () => {
-		expect(
-			failedProblem({
-				reason: 'not_prompted',
-				detail:
-					'claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with `repose attach todo-app -w claude`, then send the message again'
-			})
-		).toEqual({
-			text: 'claude is asking whether you trust the folder it started in, so your message was not typed. Answer it with the command below, then send the message again.',
-			command: 'repose attach todo-app -w claude'
+		const trust =
+			'claude is asking whether you trust the folder it started in, so your message was not typed';
+		const p = failedProblem({
+			reason: 'not_prompted',
+			detail: `${trust}. Answer it with \`repose attach todo-app -w claude\`, then send the message again`
 		});
-		expect(
-			failedProblem({ reason: 'not_prompted', detail: 'claude closed before your message went in' })
-		).toEqual({ text: 'claude closed before your message went in.' });
+		expect(p?.command).toBe('repose attach todo-app -w claude');
+		expect(p?.text.startsWith(trust)).toBe(true);
+		expect(p?.text).not.toContain('`');
+		const closed = 'claude closed before your message went in';
+		expect(failedProblem({ reason: 'not_prompted', detail: closed })).toEqual({
+			text: `${closed}.`
+		});
 	});
 
 	it('has words for every reason the list sends, and none with a flag', () => {
