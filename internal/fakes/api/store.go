@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 )
 
@@ -94,6 +95,10 @@ type Project struct {
 	// MemUsedBytes is memory in use as the guest sees it, from the newest
 	// sample, on a running machine only (I-1632). Fake.out sets it.
 	MemUsedBytes *int64 `json:"mem_used_bytes,omitempty"`
+	// CoresUsed is the cores the machine used over its newest minute,
+	// unclamped, on a running machine that is not resting (DECISIONS
+	// I-1902). Fake.out sets it from the samples' newest point.
+	CoresUsed *float64 `json:"cores_used,omitempty"`
 }
 
 // WaitingForHost is the api's `waiting_for_host` (I-1700): the host a
@@ -151,6 +156,12 @@ func (f *Fake) out(p *project) Project {
 			m = 0
 		}
 		o.MemUsedBytes = &m
+	}
+	o.CoresUsed = nil
+	if o.State == "running" && o.Resting == nil && !o.HostUnreachable {
+		_, _, cores := f.cpuShape(p)
+		c := math.Round(cores(0)*100) / 100
+		o.CoresUsed = &c
 	}
 	return o
 }
@@ -501,6 +512,9 @@ type project struct {
 	waitHost, waitOp string
 	// memUsed is what SetMemUsed set, 0 for the default.
 	memUsed int64
+	// cores is what SetCores set: the hour's cores, a minute each,
+	// oldest first; nil for the default shape.
+	cores []float64
 	// restSaved is a Mac machine resting as a save (SetRestSaved).
 	restSaved bool
 	// goneUnsized: destroyed off a host of the account's own that

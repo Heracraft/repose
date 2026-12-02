@@ -405,6 +405,18 @@ export async function setResting(
 	if (!res.ok) throw new Error(`setResting: ${res.status}`);
 }
 
+/** Gives a project an hour of cores, a minute each, oldest first; its
+ * samples draw them and its cores_used is the newest (cmd/fakeapi POST
+ * /cores, DECISIONS I-1902). */
+export async function setCores(projectID: string, cores: number[]): Promise<void> {
+	const res = await fetch(`${adminURL()}/cores`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ project_id: projectID, cores })
+	});
+	if (!res.ok) throw new Error(`setCores: ${res.status}`);
+}
+
 /**
  * Puts a project on a host the account owns and makes that host quiet,
  * as a Mac mini that is asleep or off the network is (I-1370). Returns

@@ -218,7 +218,7 @@ the machines go first: destroy them, or restore them onto another host.
 | GET | `/projects/:id/route` | `{host_id, host_name?, host_state?, guest_ip, state, host_unreachable}` (used by CLI for `status` detail; `host_name` is what it shows, I-192) |
 | GET | `/projects/:id/relay` | `{on, messages_24h}`: the agent relay's machine switch (DECISIONS I-1786, column `agent_relay`, 0059, on by default) and how many messages the machine's agents sent each other in the last 24 hours, counted from its `agent_prompted` events whose summary is an agent's name (`AGENT [NAME ](aHEX)`), never the owner's says |
 | PUT | `/projects/:id/relay` | `{on}` → the same shape. A running machine gets it at once, with its trigger set (`SetTriggers.agent_relay`, pushed by the process that holds the host's stream, through `repose_trigger_sets` from the http one); every start carries it in `project_json` (`agent_relay`). `400 invalid` without `on`. Both routes answer `409 conflict`, `detail.reason = no_relay`, "there is no agent relay on NAME, which runs the NixOS base", for a project whose `guest_runtime` is not `erofs`. An api before I-1786 answers 404 |
-| GET | `/projects/:id/samples?window=1h\|24h\|7d` | `{window, step_s, vcpus, memory_bytes, points: [{ts, cpu, mem_used_bytes, cpu_pressure, host_cpu_wait, disk_used_bytes}], procs: [{comm, cpu_s, rss_max_bytes}]}`: the machine over the window from its minute samples while running (I-492, I-493). `window` defaults to `1h`; `step_s` is 60, 300 or 3600. `vcpus` is the cores the class sells and is fractional on `tiny` (0.5, I-1168), and on a host the account owns whose hostd names `shared` the host's vCPUs, with `memory_bytes` the host's memory (I-1632: a machine there has no size), except on a Mac without the appliance, where they are what the machine's VM got (`Project.vm`, I-1680, I-1692); `cpu` is the share of those vCPUs used, `cpu_pressure` the share of the time a task in the guest waited for a vCPU, `host_cpu_wait` the share of the time the machine waited for a host CPU (all 0 to 1). `mem_used_bytes` is memory in use as the guest sees it. `mem_used_bytes` and `cpu_pressure` are null in a bucket whose samples came from a guest older than I-493. `procs` is the eight process names with the most CPU in the window, their CPU seconds and largest RSS. Any other `window` is `invalid` |
+| GET | `/projects/:id/samples?window=1h\|24h\|7d` | `{window, step_s, vcpus, ceiling_vcpus, memory_bytes, points: [{ts, cpu, cores, mem_used_bytes, cpu_pressure, host_cpu_wait, disk_used_bytes}], procs: [{comm, cpu_s, rss_max_bytes}]}`: the machine over the window from its minute samples while running (I-492, I-493). `window` defaults to `1h`; `step_s` is 60, 300 or 3600. `vcpus` is the cores the class sells and is fractional on `tiny` (0.5, I-1168), and on a host the account owns whose hostd names `shared` the host's vCPUs, with `memory_bytes` the host's memory (I-1632: a machine there has no size), except on a Mac without the appliance, where they are what the machine's VM got (`Project.vm`, I-1680, I-1692); `cpu` is the share of those vCPUs used, clamped at 1; `cores` is the same CPU time as cores used, unclamped, so a machine using idle cores above `vcpus` reads above it, and `ceiling_vcpus` is the most it can use, the vCPUs it boots with: its class's ceiling on a host that names the `burst` feature (tiny 2, small 4, large 6, xl 8, I-1126), else `vcpus` (I-1902; both added beside `cpu`, which keeps its meaning); `cpu_pressure` the share of the time a task in the guest waited for a vCPU, `host_cpu_wait` the share of the time the machine waited for a host CPU (all 0 to 1). `mem_used_bytes` is memory in use as the guest sees it. `mem_used_bytes` and `cpu_pressure` are null in a bucket whose samples came from a guest older than I-493. `procs` is the eight process names with the most CPU in the window, their CPU seconds and largest RSS. Any other `window` is `invalid` |
 
 ```
 Project { id, name, slug, remote_url, class, state, host_id?, host_name?, guest_ip?,
@@ -243,6 +243,7 @@ Project { id, name, slug, remote_url, class, state, host_id?, host_name?, guest_
           checkout,                                    -- the checkout's name under /home/dev, "" none, null unknown (I-1610)
           sized,                                       -- false on a host the account owns: class is no size there (I-1632)
           mem_used_bytes?,                             -- running only: memory in use, newest sample (I-1632)
+          cores_used?,                                 -- running, not resting: cores used over the newest minute, unclamped (I-1902)
           not_answering?: {since},                     -- running, guestd silent ~3 minutes (I-1652)
           parked?: {since, waits_for},                 -- running, parked on a Mac until its user logs in (I-1672)
           vm?: {vcpus, mem_bytes, full_vcpus, full_mem_bytes, sized_down} }  -- running, the size its VM got (I-1680)
@@ -327,6 +328,12 @@ made `class: "large"` with a 40 GiB volume whatever was asked (I-1654;
 before it, the class's volume, so `xl` got 80 GiB). A `DestroyedProject`
 says `sized: false` when its snapshot is on a host the account owns that
 shares (I-1654; absent from an older api, read as true).
+
+`cores_used` (I-1902) is the newest sample's CPU time as cores, to two
+decimals, unclamped: above the class's `vcpus` while the machine uses
+idle cores on a host that bursts. It is present on a `running` project
+that is not resting, whose newest sample is from this run and under
+three minutes old; absent otherwise and from an older api.
 
 `not_answering` (I-1652) is set on a `running` project that is not
 frozen and whose host is answering, when its guestd has not answered for

@@ -128,6 +128,7 @@ A disk can't shrink.
 **Projects** → your project → **Usage**
 
 - Charts of CPU, memory and time spent waiting for a core, over the last hour, day or week.
+- CPU is in cores, with a line at what the size includes. Above it are [lent cores](/docs/limits#cores).
 - The busiest processes of that time, by name.
 
 ## Base updates

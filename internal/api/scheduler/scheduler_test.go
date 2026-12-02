@@ -1006,6 +1006,20 @@ func TestFleetAsksForWhatHostdAdmits(t *testing.T) {
 	}
 }
 
+// The burst ceiling the samples route draws to is the vCPU count hostd
+// boots a guest with on a host that bursts (DECISIONS I-1902): a chart
+// topped below it would clip the burst it exists to show.
+func TestClassCeilingIsHostds(t *testing.T) {
+	if scheduler.BurstFeature != guest.FeatureBurst {
+		t.Fatalf("scheduler.BurstFeature %q, hostd's guest.FeatureBurst is %q", scheduler.BurstFeature, guest.FeatureBurst)
+	}
+	for name, c := range guest.Classes {
+		if got := scheduler.ClassCeilingVCPUs(name); got != float64(c.CeilingVCPUs) {
+			t.Errorf("ClassCeilingVCPUs(%q) = %v, hostd boots %d", name, got, c.CeilingVCPUs)
+		}
+	}
+}
+
 // The overhead placement adds is hostd's own (ENG-191).
 func TestGuestOverheadIsHostds(t *testing.T) {
 	if scheduler.GuestOverheadBytes != int64(guest.OverheadMiB)<<20 {

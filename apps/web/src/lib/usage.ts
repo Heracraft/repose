@@ -84,3 +84,10 @@ export function cpuTime(s: number): string {
 	if (s >= 60) return `${Math.round(s / 60)} min`;
 	return `${Math.round(s)} s`;
 }
+
+/** Cores as "5.9 cores", "1 core" or "<0.1 cores" (I-1902). */
+export function cores(v: number): string {
+	if (v > 0 && v < 0.05) return '<0.1 cores';
+	const r = Math.round(v * 10) / 10;
+	return `${Number.isInteger(r) ? r : r.toFixed(1)} ${r === 1 ? 'core' : 'cores'}`;
+}

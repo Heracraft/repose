@@ -89,6 +89,9 @@ func TestProjectSamples(t *testing.T) {
 	if pt["disk_used_bytes"].(float64) != 2<<30 {
 		t.Errorf("disk_used_bytes %v", pt["disk_used_bytes"])
 	}
+	if pt["cores"].(float64) != 1.5 || r.body["ceiling_vcpus"].(float64) != 2 {
+		t.Errorf("cores %v, ceiling_vcpus %v; want 1.5 and the class's 2 on a host that does not burst", pt["cores"], r.body["ceiling_vcpus"])
+	}
 	procs := r.body["procs"].([]any)
 	if len(procs) != 2 {
 		t.Fatalf("procs: %v", procs)
@@ -335,5 +338,77 @@ func TestSamplesLeaveOutWatchedOnlyRows(t *testing.T) {
 	}
 	if strings.Contains(string(r.raw), "scanthing") || !strings.Contains(string(r.raw), `"node"`) {
 		t.Fatalf("samples: %s", r.raw)
+	}
+}
+
+// TestSamplesShowBurst: on a host that names `burst`, a machine using
+// idle cores above its class reads above it in `cores` while `cpu` stays
+// clamped at 1, the answer's ceiling is the class's (6 for a large), and
+// the project's cores_used is the newest minute's, absent while it rests
+// and once that minute is stale (DECISIONS I-1902).
+func TestSamplesShowBurst(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.h.Ctx
+	tok := e.signIn(t, "sub-burst", "burst")
+	e.exempt(t, "sub-burst")
+	r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "builds", "class": "large"})
+	if r.status != 201 {
+		t.Fatalf("create: %d %s", r.status, r.raw)
+	}
+	id := r.body["id"].(string)
+	if op := e.waitOp(t, r); op.State != "done" {
+		t.Fatalf("create op: %+v", op.Error)
+	}
+	if _, err := e.h.Pool.Exec(ctx, "update hosts set features = array_append(features, $2) where id = $1 and not ($2 = any(features))", e.h.HostID, scheduler.BurstFeature); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.h.Pool.Exec(ctx, "delete from meter_samples where project_id = $1", id); err != nil {
+		t.Fatal(err)
+	}
+	// A minute ahead, so a sample the fake host sends meanwhile is older.
+	ts := time.Now().UTC().Add(time.Minute)
+	sample := func(ts time.Time, cpuNs int64, resting bool) {
+		t.Helper()
+		if _, err := e.h.Pool.Exec(ctx, `insert into meter_samples (ts, project_id, state, class, cpu_ns, resting) values ($1, $2, 'running', 'large', $3, $4)`, ts, id, cpuNs, resting); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sample(ts, 354e9, false) // 5.9 cores for a minute
+
+	s := e.do(t, tok, "GET", "/projects/"+id+"/samples", nil)
+	if s.status != 200 || s.body["vcpus"] != float64(2) || s.body["ceiling_vcpus"] != scheduler.ClassCeilingVCPUs("large") {
+		t.Fatalf("samples header %s, want vcpus 2 and the large ceiling", s.raw)
+	}
+	pts := s.body["points"].([]any)
+	if len(pts) != 1 {
+		t.Fatalf("points: %s", s.raw)
+	}
+	pt := pts[0].(map[string]any)
+	if pt["cpu"] != float64(1) || pt["cores"] != 5.9 {
+		t.Fatalf("point %v, want cpu clamped at 1 and cores 5.9", pt)
+	}
+	get := func() map[string]any {
+		t.Helper()
+		g := e.do(t, tok, "GET", "/projects/"+id, nil)
+		if g.status != 200 {
+			t.Fatalf("get: %d %s", g.status, g.raw)
+		}
+		return g.body
+	}
+	if b := get(); b["cores_used"] != 5.9 {
+		t.Fatalf("cores_used %v, want 5.9", b["cores_used"])
+	}
+	sample(ts.Add(time.Second), 0, true)
+	if b := get(); b["cores_used"] != nil {
+		t.Fatalf("cores_used %v while resting, want absent", b["cores_used"])
+	}
+	if _, err := e.h.Pool.Exec(ctx, "update meter_samples set ts = ts - interval '10 minutes', resting = false where project_id = $1", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.h.Pool.Exec(ctx, "update projects set started_at = now() - interval '1 hour' where id = $1", id); err != nil {
+		t.Fatal(err)
+	}
+	if b := get(); b["cores_used"] != nil {
+		t.Fatalf("cores_used %v from a sample minutes old, want absent", b["cores_used"])
 	}
 }

@@ -31,7 +31,13 @@ When repose's servers are full, choosing Solo, Plus or Pro puts you on the waitl
 
 ## Cores
 
-A size's cores are always yours; the extra **Up to** cores are lent free while the server has them idle.
+A size's cores are always yours. The extra **Up to** cores are lent while the server has them idle:
+
+- A build or test run uses them without asking. When the server is busy, each machine still gets its own cores.
+- They are not guaranteed, and they are not billed.
+- Past your plan's share of lent cores in a billing period, machines keep to their own cores until the next period.
+
+While a machine uses more than its own cores, its page shows how many under its name.
 
 ## Network
 

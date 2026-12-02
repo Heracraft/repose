@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { segments, paths, peak, latest, nearest, pct, cpuTime } from './usage';
+import { segments, paths, peak, latest, nearest, pct, cpuTime, cores } from './usage';
 
 const m = 60_000;
 
@@ -100,5 +100,12 @@ describe('readings', () => {
 		expect(cpuTime(38.2)).toBe('38 s');
 		expect(cpuTime(2700)).toBe('45 min');
 		expect(cpuTime(7560)).toBe('2.1 h');
+	});
+	it('cores rounds to a tenth and never reads a busy machine as zero', () => {
+		expect(cores(0)).toBe('0 cores');
+		expect(cores(0.02)).toBe('<0.1 cores');
+		expect(cores(1)).toBe('1 core');
+		expect(cores(5.93)).toBe('5.9 cores');
+		expect(cores(5.97)).toBe('6 cores');
 	});
 });

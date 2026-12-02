@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
@@ -240,6 +241,13 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 			// on a host the user owns it is what the clients show in
 			// place of a size.
 			out["mem_used_bytes"] = x.latest.MemUsed
+		}
+		if p.State == "running" && !x.latest.Resting && !sampleBeforeStart(p, x.latest) && time.Since(x.latest.TS) < coresFresh {
+			// The cores the machine used over its newest minute, unclamped,
+			// so a machine using idle cores above its size reads above it
+			// (DECISIONS I-1902). Left out while it rests, and once the
+			// newest sample is too old to be "now".
+			out["cores_used"] = math.Round(float64(x.latest.CPUNs)/60e7) / 100
 		}
 		agents := []map[string]any{}
 		for _, a := range x.latest.Agents {
@@ -1215,6 +1223,10 @@ func (s *Server) guestdDead(ctx context.Context, p *store.Project) (bool, error)
 // until the host's next minute tick, and read as the new guest's word it
 // said guestd was dead right after every start, so `repose run` asked
 // for a restart and `repose status` warned (I-225).
+// coresFresh is how old the newest sample may be for its CPU to be a
+// running machine's cores_used: three of hostd's one-minute samples.
+const coresFresh = 3 * time.Minute
+
 func sampleBeforeStart(p *store.Project, l *meter.Latest) bool {
 	return p.StartedAt != nil && l.TS.Before(*p.StartedAt)
 }

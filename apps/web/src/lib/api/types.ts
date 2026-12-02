@@ -317,6 +317,10 @@ export interface Project {
 	/** Memory the running machine uses, as it sees it, from the newest
 	 * sample (I-1632); absent when it is not running or not sampled yet. */
 	mem_used_bytes?: number;
+	/** Cores the running machine used over its newest minute, unclamped,
+	 * so above its size's while it uses idle cores (I-1902); absent while
+	 * it rests, before its first sample, or from an older api. */
+	cores_used?: number;
 	guest_ip?: string;
 	agent_default: string;
 	hold_base_updates: boolean;
@@ -713,6 +717,9 @@ export interface SamplePoint {
 	ts: string;
 	/** Share of the class's vCPUs used, 0 to 1. */
 	cpu: number;
+	/** Cores used, unclamped: above `vcpus` while the machine uses idle
+	 * cores (I-1902). Absent from an api older than that. */
+	cores?: number;
 	/** Memory in use as the guest sees it; null from a guest older than I-493. */
 	mem_used_bytes: number | null;
 	/** Share of the time a task in the guest waited for a vCPU; null as above. */
@@ -728,6 +735,10 @@ export interface Samples {
 	window: SampleWindow;
 	step_s: number;
 	vcpus: number;
+	/** The most cores the machine can use: the vCPUs it boots with, above
+	 * `vcpus` on a host that lends idle cores (I-1902). Absent from an
+	 * api older than that. */
+	ceiling_vcpus?: number;
 	memory_bytes: number;
 	points: SamplePoint[];
 	procs: { comm: string; cpu_s: number; rss_max_bytes: number }[];

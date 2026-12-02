@@ -8,7 +8,7 @@
 	import { getSamples } from '$lib/api/client';
 	import { pollWhileVisible } from '$lib/poll';
 	import { bytes, gb } from '$lib/format';
-	import { pct, cpuTime, type Pt } from '$lib/usage';
+	import { pct, cpuTime, cores, type Pt } from '$lib/usage';
 	import UsageChart from '$lib/components/UsageChart.svelte';
 	import { useProject } from '$lib/components/project/context.svelte';
 	import type { Samples, SampleWindow } from '$lib/api/types';
@@ -50,13 +50,19 @@
 
 	onMount(() => pollWhileVisible(() => refresh()));
 
+	/** The cores the size includes, and the most the machine can use. */
+	let included = $derived(samples?.vcpus ?? 1);
+	let ceiling = $derived(Math.max(samples?.ceiling_vcpus ?? included, included));
+	let includedWord = $derived(included === 0.5 ? 'half a core' : String(included));
+
 	let span = $derived(WINDOWS.find(([w]) => w === samples?.window)?.[2] ?? 3600_000);
 	let series = $derived.by(() => {
 		const pts = samples?.points ?? [];
 		const at = (f: (p: (typeof pts)[number]) => number | null): Pt[] =>
 			pts.map((p) => ({ t: Date.parse(p.ts), v: f(p) }));
 		return {
-			cpu: at((p) => p.cpu),
+			// Cores, unclamped (I-1902); an older api sends only the share.
+			cpu: at((p) => p.cores ?? p.cpu * (samples?.vcpus ?? 1)),
 			mem: at((p) => p.mem_used_bytes),
 			pressure: at((p) => p.cpu_pressure),
 			wait: at((p) => p.host_cpu_wait)
@@ -97,12 +103,14 @@
 			<UsageChart
 				label="CPU"
 				points={series.cpu}
-				max={1}
+				max={ceiling}
 				stepS={samples.step_s}
 				start={samplesAt - span}
 				end={samplesAt}
-				format={pct}
-				maxLabel="100% of {samples.vcpus} {samples.vcpus === 1 ? 'core' : 'cores'}"
+				format={cores}
+				maxLabel={cores(ceiling)}
+				mark={ceiling > included ? { v: included, label: `${includedWord} included` } : undefined}
+				tip={ceiling > included ? (v) => `${cores(v)} (${includedWord} included)` : undefined}
 				live={ctx.project?.state === 'running'}
 			/>
 			<UsageChart

@@ -2,7 +2,7 @@
 // I-841): the size spelled out, and the minute samples drawn from GET
 // /projects/:id/samples.
 import { test, expect } from '@playwright/test';
-import { signIn, createProject, apiURLFromEnv, cleanSlate } from './helpers';
+import { signIn, createProject, apiURLFromEnv, cleanSlate, setCores } from './helpers';
 
 cleanSlate();
 
@@ -43,9 +43,6 @@ test('usage draws the samples and switches window', async ({ page }) => {
 	await page.goto(`/projects/${p.id}/usage`);
 	const card = page.getByTestId('usage-card');
 	await expect(card.getByTestId('chart-cpu')).toBeVisible();
-	// The fake's hour ends idle at 15% and held every core for a while.
-	await expect(card.getByTestId('chart-cpu')).toContainText('15%');
-	await expect(card.getByTestId('chart-cpu')).toContainText('100%');
 	await expect(card.getByTestId('chart-memory')).toContainText('3.6 GB');
 	await expect(card.getByTestId('chart-waiting-for-a-core')).toContainText('62%');
 	await expect(card.getByTestId('chart-waiting-for-the-server')).toContainText('2%');
@@ -53,18 +50,44 @@ test('usage draws the samples and switches window', async ({ page }) => {
 	await expect(card.getByRole('cell', { name: 'cc1plus' })).toBeHidden();
 	await card.getByText('Busiest processes').click();
 	await expect(card.getByRole('cell', { name: 'cc1plus' })).toBeVisible();
-	// The CPU chart's top is the size's cores: two for a large.
-	await expect(card.getByTestId('chart-cpu')).toContainText('2 cores');
+	// The fake's fleet lends idle cores, so the CPU chart marks the
+	// size's own under its ceiling (I-1902).
+	await expect(card.getByTestId('chart-cpu').getByTestId('chart-mark')).toHaveCount(1);
 
 	// The arrow keys read one point.
+	const cpuTip = card.getByTestId('chart-cpu').getByTestId('chart-tip');
+	await expect(cpuTip).toHaveCount(0);
 	await card.getByTestId('chart-cpu').locator('svg').focus();
 	await page.keyboard.press('ArrowLeft');
-	await expect(card.getByTestId('chart-cpu').getByText('15%', { exact: true })).toBeVisible();
+	await expect(cpuTip).toBeVisible();
 
 	await card.getByRole('button', { name: 'Day' }).click();
 	await expect(card.getByRole('button', { name: 'Day' })).toHaveAttribute('aria-pressed', 'true');
 	await expect.poll(() => asked).toContain('24h');
 	await expect(card.getByText('24 hours ago').first()).toBeVisible();
+});
+
+// A machine using idle cores above its size's says so under its name,
+// and one within them does not (DECISIONS I-1902).
+test('cores above the size show in the status line only while used', async ({ page }) => {
+	const busy = await createProject(apiURLFromEnv(), {
+		name: 'burst-app',
+		remote_url: 'github.com/heracraft/burst-app',
+		class: 'large'
+	});
+	await setCores(busy.id, [...Array(59).fill(0.3), 5.9]);
+	await page.goto(`/projects/${busy.id}`);
+	await expect(page.getByTestId('project-cores-used')).toBeVisible();
+
+	const calm = await createProject(apiURLFromEnv(), {
+		name: 'calm-app',
+		remote_url: 'github.com/heracraft/calm-app',
+		class: 'large'
+	});
+	await setCores(calm.id, Array(60).fill(1.9));
+	await page.goto(`/projects/${calm.id}`);
+	await expect(page.getByTestId('project-state')).toBeVisible();
+	await expect(page.getByTestId('project-cores-used')).toHaveCount(0);
 });
 
 test('a stopped machine has no samples to draw', async ({ page }) => {

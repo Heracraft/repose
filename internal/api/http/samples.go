@@ -83,18 +83,40 @@ func (s *Server) projectSamples(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
+	// The most cores the machine can use (DECISIONS I-1902): the vCPUs it
+	// boots with. On a host that bursts that is its class's ceiling
+	// (I-1126), above the cores the class includes; on an owned host that
+	// shares, and on every other host, it is vcpus. A machine started
+	// before its host began to burst boots at its class until its next
+	// cold start, which the api cannot tell: its chart has room above
+	// what it can reach.
+	ceiling := vcpus
+	if ownMilli == nil && p.HostID != nil {
+		var bursts bool
+		err := s.d.Pool.QueryRow(ctx, "select $2 = any(features) from hosts where id = $1", *p.HostID, scheduler.BurstFeature).Scan(&bursts)
+		switch {
+		case err == nil && bursts:
+			ceiling = max(scheduler.ClassCeilingVCPUs(p.Class), vcpus)
+		case err != nil && !errors.Is(err, pgx.ErrNoRows):
+			return err
+		}
+	}
+
 	// Each row is about a minute of the guest (I-448), so a bucket's
 	// fraction is its sum over count(*) minutes. CPU is divided by the
 	// row's own class, so a resize mid-window draws right. A row from a
 	// guest that predates I-493 has mem_used 0, and its pressure is
-	// unknown rather than zero: both come back null.
+	// unknown rather than zero: both come back null. cores is the same
+	// CPU time as cores, unclamped and owing nothing to the class, so a
+	// machine using idle cores above its class reads above it (I-1902).
 	rows, err := s.d.Pool.Query(ctx, `
 		select date_bin($3::interval, ts, timestamptz 'epoch') as t,
 		       least(sum(cpu_ns::float8 * 1000 / coalesce($4::bigint, `+scheduler.ClassMilliVCPUSQL("class")+`)) / (count(*) * 60e9), 1),
 		       avg(nullif(mem_used, 0))::bigint,
 		       case when bool_or(mem_used > 0) then least(sum(cpu_pressure_us) filter (where mem_used > 0)::float8 / (count(*) filter (where mem_used > 0) * 60e6), 1) end,
 		       least(sum(host_cpu_wait_us)::float8 / (count(*) * 60e6), 1),
-		       max(disk_used)
+		       max(disk_used),
+		       sum(cpu_ns)::float8 / (count(*) * 60e9)
 		from meter_samples
 		where project_id = $1 and ts > $2 and state = 'running'
 		group by 1 order by 1`, p.ID, since, fmt.Sprintf("%d seconds", int(win.step.Seconds())), ownMilli)
@@ -110,13 +132,15 @@ func (s *Server) projectSamples(w http.ResponseWriter, r *http.Request) error {
 			pressure *float64
 			wait     float64
 			disk     int64
+			cores    float64
 		)
-		if err := rows.Scan(&t, &cpu, &mem, &pressure, &wait, &disk); err != nil {
+		if err := rows.Scan(&t, &cpu, &mem, &pressure, &wait, &disk, &cores); err != nil {
 			rows.Close()
 			return err
 		}
 		points = append(points, map[string]any{
 			"ts": t.UTC(), "cpu": cpu, "mem_used_bytes": mem, "cpu_pressure": pressure, "host_cpu_wait": wait, "disk_used_bytes": disk,
+			"cores": cores,
 		})
 	}
 	rows.Close()
@@ -151,12 +175,13 @@ func (s *Server) projectSamples(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"window":       name,
-		"step_s":       int(win.step.Seconds()),
-		"vcpus":        vcpus,
-		"memory_bytes": memBytes,
-		"points":       points,
-		"procs":        procs,
+		"window":        name,
+		"step_s":        int(win.step.Seconds()),
+		"vcpus":         vcpus,
+		"ceiling_vcpus": ceiling,
+		"memory_bytes":  memBytes,
+		"points":        points,
+		"procs":         procs,
 	})
 	return nil
 }

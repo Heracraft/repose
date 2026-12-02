@@ -7,6 +7,10 @@
   the top and the middle of the scale, each labelled above itself. A gap
   is a time the machine was stopped or did not report.
   Hover, or focus and the arrow keys, show one bucket's time and value.
+  A mark is a solid line at one value (CPU's included cores, I-1902) in
+  place of the middle gridline; the area above it is filled in the
+  accent at full strength, so the part of the chart past it reads as
+  different without a legend.
 -->
 <script lang="ts">
 	import { segments, paths, peak, latest, nearest, type Pt } from '$lib/usage';
@@ -20,6 +24,8 @@
 		end,
 		format,
 		maxLabel,
+		mark,
+		tip,
 		live = true
 	}: {
 		label: string;
@@ -33,6 +39,11 @@
 		format: (v: number) => string;
 		/** The words at the top gridline ("100%", "8 GB"). */
 		maxLabel: string;
+		/** A line at v, labelled, in place of the middle gridline; the area
+		 * above it is drawn apart (CPU's included cores, I-1902). */
+		mark?: { v: number; label: string };
+		/** The hover readout's value; format when absent. */
+		tip?: (v: number) => string;
 		/** The machine runs, so the newest point is "now"; a stopped one's
 		 * is its "last" (pass2-dash N7, I-1658). */
 		live?: boolean;
@@ -46,6 +57,9 @@
 	const mid = (H + TOP) / 2;
 	let width = $state(0);
 	let hover = $state<number | undefined>(undefined);
+	/** The hover readout's width, so it is kept inside the plot. */
+	let tipW = $state(120);
+	const uid = $props.id();
 
 	let x = $derived((t: number) => (end > start ? ((t - start) / (end - start)) * width : 0));
 	let y = $derived((v: number) => TOP + (1 - Math.min(Math.max(v / max, 0), 1)) * (H - TOP));
@@ -59,6 +73,8 @@
 			: `${live ? 'now' : 'last'} ${format(now)}, peak ${format(top ?? now)}`
 	);
 	let hp = $derived(hover !== undefined ? reported[hover] : undefined);
+	/** The mark's y, when it is inside the scale and below its top. */
+	let markY = $derived(mark && mark.v > 0 && mark.v < max ? Math.round(y(mark.v)) + 0.5 : undefined);
 
 	function onMove(e: PointerEvent) {
 		const box = (e.currentTarget as SVGElement).getBoundingClientRect();
@@ -117,33 +133,55 @@
 			onblur={() => (hover = undefined)}
 		>
 			<line class="grid" x1="0" x2={width} y1={TOP + 0.5} y2={TOP + 0.5} />
-			<line class="grid" x1="0" x2={width} y1={mid + 0.5} y2={mid + 0.5} />
+			{#if markY === undefined}
+				<line class="grid" x1="0" x2={width} y1={mid + 0.5} y2={mid + 0.5} />
+			{/if}
 			<line class="base" x1="0" x2={width} y1={H - 0.5} y2={H - 0.5} />
-			<text class="axis" x="0" y={TOP - 3}>{maxLabel}</text>
-			<text class="axis" x="0" y={mid - 3}>{format(max / 2)}</text>
 			{#if width > 0}
+				{#if markY !== undefined}
+					<defs>
+						<clipPath id="{uid}-over"><rect x="0" y="0" {width} height={markY} /></clipPath>
+					</defs>
+				{/if}
 				{#each runs as run, i (i)}
 					{#if run.r.length === 1}
 						<circle cx={x(run.r[0].t)} cy={y(run.r[0].v)} r="2" class="pt" />
 					{:else}
 						<path d={run.area} class="area" />
-						<path d={run.line} class="line" />
+						{#if markY !== undefined}
+							<path d={run.area} class="area-over" clip-path="url(#{uid}-over)" />
+						{/if}
 					{/if}
 				{/each}
+				{#if markY !== undefined && mark}
+					<line class="mark-line" data-testid="chart-mark" x1="0" x2={width} y1={markY} y2={markY} />
+				{/if}
+				{#each runs as run, i (i)}
+					{#if run.r.length > 1}<path d={run.line} class="line" />{/if}
+				{/each}
+				{#if markY !== undefined && mark}
+					<text class="axis" x="0" y={markY - 3.5}>{mark.label}</text>
+				{/if}
 				{#if hp && hp.v !== null}
 					<line class="cursor" x1={x(hp.t)} x2={x(hp.t)} y1={TOP} y2={H} />
 					<circle class="mark" cx={x(hp.t)} cy={y(hp.v)} r="3.5" />
 				{/if}
 			{/if}
+			<text class="axis" x="0" y={TOP - 3}>{maxLabel}</text>
+			{#if markY === undefined}
+				<text class="axis" x="0" y={mid - 3}>{format(max / 2)}</text>
+			{/if}
 		</svg>
 		{#if hp && hp.v !== null}
 			<div
 				class="tip"
-				style="left: {Math.min(Math.max(x(hp.t), 60), Math.max(width - 60, 60))}px"
+				data-testid="chart-tip"
+				bind:clientWidth={tipW}
+				style="left: {Math.min(Math.max(x(hp.t), tipW / 2), Math.max(width - tipW / 2, tipW / 2))}px"
 				aria-live="polite"
 			>
 				<span class="tip-when">{when(hp.t)}</span>
-				<span class="tip-v">{format(hp.v)}</span>
+				<span class="tip-v">{(tip ?? format)(hp.v)}</span>
 			</div>
 		{/if}
 	</div>
@@ -199,13 +237,27 @@
 		stroke: var(--hk-border-strong);
 		stroke-width: 1;
 	}
+	/* Data may run under a label: the page's colour round each glyph
+	   keeps it legible. */
 	.axis {
+		paint-order: stroke;
+		stroke: var(--hk-bg);
+		stroke-width: 3px;
+		stroke-linejoin: round;
 		fill: var(--hk-text-3);
 		font-size: 11px;
 		font-variant-numeric: tabular-nums;
 	}
 	.area {
 		fill: var(--hk-accent-wash);
+	}
+	.area-over {
+		fill: var(--hk-accent);
+		fill-opacity: 0.32;
+	}
+	.mark-line {
+		stroke: var(--hk-text-3);
+		stroke-width: 1;
 	}
 	.line {
 		fill: none;
@@ -257,10 +309,12 @@
 	}
 	@media (forced-colors: active) {
 		.line,
-		.mark {
+		.mark,
+		.mark-line {
 			stroke: CanvasText;
 		}
 		.area,
+		.area-over,
 		.pt,
 		.mark {
 			fill: CanvasText;

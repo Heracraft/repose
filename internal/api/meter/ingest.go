@@ -343,14 +343,18 @@ type Latest struct {
 	// "frozen" (DECISIONS I-1818); "" when not resting or from a hostd
 	// older than it.
 	RestingTier string
+	// CPUNs is the minute's CPU time in nanoseconds, host-measured and
+	// unclamped: above the class's share while the machine uses idle
+	// cores (DECISIONS I-1902).
+	CPUNs int64
 }
 
 // LatestSample reads the newest sample; ok=false when there is none.
 func LatestSample(ctx context.Context, q store.Querier, projectID uuid.UUID) (*Latest, bool, error) {
 	var l Latest
 	var agents []byte
-	err := q.QueryRow(ctx, "select ts, state, ssh_sessions, tmux_clients, agents, docker_containers, disk_used, guestd_ok, root_used, root_size, resting, mem_used, parked_waiting_since, coalesce(waits_for, ''), mem_rss, coalesce(resting_tier, '') from meter_samples where project_id = $1 order by ts desc limit 1", projectID).
-		Scan(&l.TS, &l.State, &l.SSHSessions, &l.TmuxClients, &agents, &l.DockerContainers, &l.DiskUsed, &l.GuestdOK, &l.RootUsed, &l.RootSize, &l.Resting, &l.MemUsed, &l.ParkedWaitingSince, &l.WaitsFor, &l.MemRss, &l.RestingTier)
+	err := q.QueryRow(ctx, "select ts, state, ssh_sessions, tmux_clients, agents, docker_containers, disk_used, guestd_ok, root_used, root_size, resting, mem_used, parked_waiting_since, coalesce(waits_for, ''), mem_rss, coalesce(resting_tier, ''), cpu_ns from meter_samples where project_id = $1 order by ts desc limit 1", projectID).
+		Scan(&l.TS, &l.State, &l.SSHSessions, &l.TmuxClients, &agents, &l.DockerContainers, &l.DiskUsed, &l.GuestdOK, &l.RootUsed, &l.RootSize, &l.Resting, &l.MemUsed, &l.ParkedWaitingSince, &l.WaitsFor, &l.MemRss, &l.RestingTier, &l.CPUNs)
 	if err != nil {
 		if db.IsNoRows(err) {
 			return nil, false, nil

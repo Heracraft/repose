@@ -31,6 +31,17 @@
 	let coresLabel = $derived(
 		vcpus === 0.5 ? 'half a core' : `${vcpus} ${vcpus === 1 ? 'core' : 'cores'}`
 	);
+	/**
+	 * The cores it uses now, shown only above the size's own (I-1902):
+	 * below them "2 cores" already says what the machine has, and above
+	 * them it no longer does.
+	 */
+	let burstCores = $derived.by(() => {
+		const used = project.cores_used;
+		if (used === undefined || !vcpus || unsized(project)) return undefined;
+		const r = Math.round(used * 10) / 10;
+		return r > vcpus ? (Number.isInteger(r) ? String(r) : r.toFixed(1)) : undefined;
+	});
 	/** When the machine began to rest while idle, and its tier: paused or
 	 * frozen (I-683, I-1818). */
 	let frozen = $derived(restingSince(project));
@@ -94,7 +105,11 @@
 			{/if}
 			{#if vcpus && !unsized(project)}
 				<span aria-hidden="true">·</span>
-				<span>{coresLabel}</span>
+				<span
+					>{coresLabel}{#if burstCores},
+						<span class="status-burst" data-testid="project-cores-used">using {burstCores}</span
+						>{/if}</span
+				>
 				<span aria-hidden="true">·</span>
 				<span>{classMemoryGB(project.class)} GB</span>
 			{/if}
@@ -153,6 +168,10 @@
 	}
 	.status-facts {
 		display: contents;
+	}
+	/* Cores above the size's, measured: the line's one changing figure. */
+	.status-burst {
+		color: var(--hk-text);
 	}
 	/* "for 1h38m" is a duration like "up 14h8m": the facts' size and ink. */
 	.status-frozen {

@@ -1465,6 +1465,64 @@ func (f *Fake) projectRoute(w http.ResponseWriter, r *http.Request) *apiError {
 	return nil
 }
 
+// cpuShape is a fake machine's CPU (DECISIONS I-1902): the vCPUs its
+// `cpu` share is of, the most cores it can use, and the cores it used i
+// minutes ago (i from 0, the newest minute, to 59). The fake's fleet
+// bursts as production's hosts do, so a sized machine's ceiling is its
+// class's; on a host of the account's own that shares, it is the host's
+// vCPUs, as the real route draws it. By default a build holds every
+// included core from 25 to 10 minutes ago and the machine uses 15
+// percent of them otherwise; SetCores replaces that with an hour of its
+// own. Called with f.mu held, as out is.
+func (f *Fake) cpuShape(p *project) (vcpus, ceiling float64, cores func(i int) float64) {
+	// The real route answers from the same scheduler functions
+	// (internal/api/http/samples.go), so the fake cannot drift from the
+	// class table the way its own copy of it did before I-784.
+	vcpus = scheduler.ClassVCPUs(p.Class)
+	ceiling = max(scheduler.ClassCeilingVCPUs(p.Class), vcpus)
+	for _, h := range f.ownedHosts {
+		if h.ID == p.HostID && !h.oldHostd && h.MemBytes > 0 && h.VCPUs > 0 {
+			vcpus = float64(h.VCPUs)
+			switch {
+			case p.VM != nil && p.VM.VCPUs > 0:
+				// A Mac without the appliance: what the VM got (I-1692).
+				vcpus = float64(p.VM.VCPUs)
+			case h.Arch == "aarch64":
+				// Two vCPUs each on a Mac (I-1640, I-1654).
+				vcpus = min(vcpus, 2)
+			}
+			ceiling = vcpus
+		}
+	}
+	if hour := p.cores; len(hour) > 0 {
+		return vcpus, ceiling, func(i int) float64 {
+			j := len(hour) - 1 - i
+			if j < 0 {
+				j = 0
+			}
+			return min(hour[j], ceiling)
+		}
+	}
+	return vcpus, ceiling, func(i int) float64 {
+		if i >= 10 && i < 25 {
+			return vcpus // a build that held every core for a quarter of the window
+		}
+		return 0.15 * vcpus
+	}
+}
+
+// SetCores gives a project an hour of cores, a minute each, oldest
+// first (DECISIONS I-1902): its samples draw them and its cores_used is
+// the newest. A shorter list is padded at its oldest end; nil restores
+// the default shape.
+func (f *Fake) SetCores(projectID string, hour []float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p := f.projects[projectID]; p != nil {
+		p.cores = append([]float64(nil), hour...)
+	}
+}
+
 // projectSamples is GET /projects/:id/samples (I-492): a deterministic
 // hour of a busy machine while it runs, so the dashboard's charts have
 // something to draw against the fake; none while it does not.
@@ -1482,24 +1540,16 @@ func (f *Fake) projectSamples(w http.ResponseWriter, r *http.Request) *apiError 
 	if !ok {
 		return errf("invalid", "window must be 1h, 24h or 7d")
 	}
-	// The real route answers from the same two functions
-	// (internal/api/http/samples.go), so the fake cannot drift from the
-	// class table the way its own copy of it did before I-784.
-	vcpus := scheduler.ClassVCPUs(p.Class)
+	vcpus, ceiling, cores := f.cpuShape(p)
 	mem := scheduler.ClassRAM(p.Class)
 	used := mem * 45 / 100
 	// A machine on a host of the account's own has no size: its figures
 	// are the host's, and what it uses is the project's own (I-1632).
 	for _, h := range f.ownedHosts {
 		if h.ID == p.HostID && !h.oldHostd && h.MemBytes > 0 && h.VCPUs > 0 {
-			vcpus, mem = float64(h.VCPUs), h.MemBytes
-			switch {
-			case p.VM != nil && p.VM.VCPUs > 0:
-				// A Mac without the appliance: what the VM got (I-1692).
-				vcpus, mem = float64(p.VM.VCPUs), p.VM.MemBytes
-			case h.Arch == "aarch64":
-				// Two vCPUs each on a Mac (I-1640, I-1654).
-				vcpus = min(vcpus, 2)
+			mem = h.MemBytes
+			if p.VM != nil && p.VM.VCPUs > 0 {
+				mem = p.VM.MemBytes
 			}
 			if m := f.out(p).MemUsedBytes; m != nil {
 				used = *m
@@ -1511,16 +1561,16 @@ func (f *Fake) projectSamples(w http.ResponseWriter, r *http.Request) *apiError 
 	if p.State == "running" {
 		end := time.Now().UTC().Truncate(time.Duration(step) * time.Second)
 		for i := 59; i >= 0; i-- {
-			busy := 0.15
-			if i >= 10 && i < 25 {
-				busy = 1 // a build that held every core for a quarter of the window
-			}
+			c := cores(i)
+			// cpu stays the share of the included vCPUs, clamped at 1, as
+			// the real route's least(..., 1) does.
+			busy := min(c/vcpus, 1)
 			var pressure any = 0.01
 			if busy == 1 {
 				pressure = 0.62
 			}
 			points = append(points, map[string]any{
-				"ts": end.Add(-time.Duration(i*step) * time.Second), "cpu": busy, "mem_used_bytes": used,
+				"ts": end.Add(-time.Duration(i*step) * time.Second), "cpu": busy, "cores": c, "mem_used_bytes": used,
 				"cpu_pressure": pressure, "host_cpu_wait": 0.02, "disk_used_bytes": int64(6200) << 20,
 			})
 		}
@@ -1530,7 +1580,7 @@ func (f *Fake) projectSamples(w http.ResponseWriter, r *http.Request) *apiError 
 			{"comm": "claude", "cpu_s": 95.0, "rss_max_bytes": int64(380) << 20},
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"window": win, "step_s": step, "vcpus": vcpus, "memory_bytes": mem, "points": points, "procs": procs})
+	writeJSON(w, http.StatusOK, map[string]any{"window": win, "step_s": step, "vcpus": vcpus, "ceiling_vcpus": ceiling, "memory_bytes": mem, "points": points, "procs": procs})
 	return nil
 }
 

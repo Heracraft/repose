@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1257 entries.
+1258 entries.
 
 ## Scope
 
@@ -1289,3 +1289,4 @@ pointer, not a summary.
 - **I-1890** A new machine installs none of the laptop's tools, none of the project's script commands and no runtime pin, and `repose scan` is gone; the Claude plugin install stays, capped below the agents (the owner, 2026-12-02, ENG-347) — L40619
 - **I-1888** The public docs are a short page per task, the dashboard way beside the command, held there by a page and paragraph budget (the owner, 2026-12-02) — L40626
 - **I-1894** Hosts may be Azure AMD v7 (Dasv7 or Dalsv7), new hosts are AMD, and one host configuration loads the KVM module for the CPU it finds (owner's charge "any solution, base assumptions included", through the first-run conductor, 2026-12-02) — L40634
+- **I-1902** The samples route and the project carry the cores a machine uses, unclamped, and the dashboard draws CPU in cores up to the machine's burst ceiling, with a line at the cores its size includes (first-run mini-conductor's brief, 2026-12-02; draft for the owner to see) — L40646

@@ -98,6 +98,28 @@ func ClassVCPUs(class string) float64 {
 	return float64(ClassMilliVCPU(class)) / 1000
 }
 
+// BurstFeature is hostd's guest.FeatureBurst: the host boots each guest
+// at its class's ceiling and lends it idle cores (DECISIONS I-1126).
+const BurstFeature = "burst"
+
+// ClassCeilingVCPUs is hostd's guest.Classes[class].CeilingVCPUs: the
+// vCPUs a guest of the class boots with on a host that names
+// BurstFeature, and so the most cores it can use there (I-1126). On any
+// other host the most is ClassVCPUs. TestClassCeilingIsHostds holds the
+// two equal.
+func ClassCeilingVCPUs(class string) float64 {
+	switch class {
+	case "tiny":
+		return 2
+	case "small":
+		return 4
+	case "xl":
+		return 8
+	default:
+		return 6
+	}
+}
+
 // OwnedVolumeBytes is the disk a new machine gets on a host the user
 // owns whose hostd shares it (DECISIONS I-1654): a machine there has no
 // size, so its disk is the one `repose run` gives without --size,
