@@ -20,6 +20,11 @@ print("GS spin3s gaps n %d lost_ms %.1f max %.2f"%(len(g),sum(g),max(g) if g els
 PY
 tm() { local n=$1; shift; local a=(); for i in $(seq $n); do s=$(date +%s%N); "$@" >/dev/null 2>&1; a+=($(( ($(date +%s%N)-s)/1000 ))); done; printf '%s\n' "${a[@]}" | sort -n | awk -v name="$1" '{v[NR]=$1} END{printf "GS %s n %d min %.1f p50 %.1f max %.1f ms\n", name, NR, v[1]/1000, v[int((NR+1)/2)]/1000, v[NR]/1000}'; }
 for i in $(seq $L); do ( while :; do :; done ) & done
+grep -qw gs.hp=1 /proc/cmdline && modprobe cpuidle-haltpoll force=1 && echo "GS haltpoll $(cat /sys/devices/system/cpu/cpuidle/current_driver)"
+C=0; for a in $(cat /proc/cmdline); do case $a in gs.cpuid=*) C=${a#*=};; esac; done; for i in $(seq $C); do /usr/local/bin/cpuidloop 2000 & done
+S=0; M=0; for a in $(cat /proc/cmdline); do case $a in gs.sleepy=*) S=${a#*=};; gs.mem=*) M=${a#*=};; esac; done; for i in $(seq $S); do /usr/local/bin/nbload sleepy & done; for i in $(seq $M); do /usr/local/bin/nbload mem & done
+B=0; for a in $(cat /proc/cmdline); do case $a in gs.burst=*) B=${a#*=};; esac; done
+for i in $(seq $B); do ( while :; do for j in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do /bin/true; done; python3 -c "sum(range(200000))"; sleep 0.0$((RANDOM%9+1)); done ) & done
 sleep 2
 for r in $(seq $R); do
   echo "GS round $r"

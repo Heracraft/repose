@@ -1,0 +1,14 @@
+#!/usr/bin/python3
+# neighbour load kinds: sleepy (timer/HLT/IPI churn across threads) or mem (mmap, touch, munmap 64 MB)
+import sys,time,threading,mmap
+kind=sys.argv[1]
+if kind=='sleepy':
+    def w():
+        while True: time.sleep(0.0005)
+    for i in range(6): threading.Thread(target=w,daemon=True).start()
+    while True: time.sleep(10)
+if kind=='mem':
+    while True:
+        m=mmap.mmap(-1,64<<20)
+        for o in range(0,64<<20,4096): m[o]=1
+        m.close(); time.sleep(0.01)

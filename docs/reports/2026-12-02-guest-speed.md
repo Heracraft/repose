@@ -4,22 +4,35 @@
 the first-run mini-conductor's, from the owner's charge "We must not
 accept this is how it is."
 
-## The answer in four lines
+## The answer
 
-- The stalls are real wall-clock time and they are below host-02's own
-  kernel: host-02 (Linux/KVM, L1) believes the guest vCPU is running in
-  guest mode while the guest makes no progress for 10 to 220 ms. That
-  time is spent in Azure's Hyper-V (L0) running a nested guest.
-- They are not load and not our cgroups: they are there at 0.67 busy
-  vCPU per core with the guest's cgroup unthrottled, on an idle guest,
-  and on a guest with one online vCPU.
-- The same guest image, kernel and Cloud Hypervisor on an Azure **AMD**
-  v7 VM (the dev box, nested the same way) has none of them: 10 ms
-  sleep p99 0.13 ms against 72-142 ms, `fork`+`exec` p99 0.6-2.7 ms
-  against 20-155 ms.
-- Nothing we can set inside host-02 or inside the guest removes the
-  stall. Fewer vCPUs shortens the tail of `fork`+`exec` about tenfold
-  but leaves 110-184 ms freezes. See "Status" for what is still open.
+- The stalls are real wall-clock time, and they happen below host-02's
+  own kernel: host-02 (Linux/KVM, L1) has entered the guest and waits
+  for it while the guest makes no progress for 10 to 220 ms. The time
+  is spent in Azure's Hyper-V (L0) running nested guests.
+- **They come from the other guests on the same host, not from the
+  guest that stalls, and only on Intel.** Reproduced on a fresh
+  `Standard_D32s_v7` (host-02's size and CPU): one guest alone, or ten
+  idle or CPU-spinning neighbours, show none (10 ms sleep p99
+  0.12-0.29 ms). Ten neighbours that start processes in bursts or wake
+  many sleeping threads, with the host 46 % idle, bring host-02's
+  numbers back exactly: sleep p99 69-96 ms, max 100-146 ms,
+  `fork`+`exec` p99 126-137 ms, `node -e 0` p50 227-230 ms, in a guest
+  booted from the published base with production's Cloud Hypervisor
+  argv and full systemd.
+- The same scenario on a fresh **AMD** `Standard_D32as_v7` does not
+  stall: sleep p99 0.23-0.74 ms, `fork`+`exec` p99 2.2-2.9 ms, at
+  58-64 % idle. The same sleeping-thread load costs the Intel host 84 %
+  of its CPU and the AMD host 18 %.
+- Nothing we can set removes it on Intel. Measured and ruled out on the
+  reproducer: host `halt_poll_ns` 0 and 2 ms, host `idle=poll`,
+  `cpuidle-haltpoll` in every guest, `free_page_reporting` off, the
+  host-02 6.18.57 kernel itself, host size, guest count. Giving the
+  probed guest its own physical cores halves the tail and leaves
+  62-80 ms freezes. Fewer vCPUs per guest shortens the `fork`+`exec`
+  tail about tenfold and leaves 110-184 ms freezes.
+- Recommendation: hosts on Azure AMD v7
+  (`docs/proposals/2026-12-02-amd-hosts.md`), 31 % cheaper per hour.
 
 ## Method
 
@@ -115,6 +128,75 @@ With three guests each running 1-2 busy loops on the 8-vCPU dev box
 sleep10 p99 2-18 ms, max 9-78 ms. That is contention, and it is still
 smaller than the idle Intel guest.
 
+### 4. Clean Azure VMs (measured, 06:19-07:23 UTC)
+
+Four VMs in a throwaway group `repose-gs-20261202`, East US, Ubuntu
+24.04, kernel 7.0.0-1020-azure, `--security-type Standard`, ssh open
+to the dev box only, deleted the same day (`az group exists` false).
+Every guest is the published base `guest-2026.12.01.10` (sha256
+checked), Cloud Hypervisor v53.0 static, 6 vCPU, 8 GiB `shared=on`,
+`free_page_reporting=on`. Rows marked *prod* boot full systemd with
+guestd and production's exact argv (tap, vsock, virtiofsd `claude-auth`,
+the volume's rate limiter); the probe runs as a systemd unit. Other
+rows boot with the probe as PID 1. Each row is 3 runs; ranges are
+min-max over the runs.
+
+Neighbours are 2 GiB guests. *Bursty*: each loops 20 x `/bin/true`, a
+short python, a random 10-90 ms sleep. *Sleepy*: 6 python threads each
+sleeping 0.5 ms in a loop. *Spin*: busy loops. *cpuid* and *mem*:
+a `cpuid` loop, and a 64 MB map-touch-unmap loop.
+
+| VM | scenario | host idle | sleep10 p99 / max (ms) | spin lost / 3 s, max gap | fork+exec p50 / p99 (ms) |
+|---|---|---|---|---|---|
+| A D8s_v7 Intel | alone | 98 % | 0.13-0.22 / 0.32-0.34 | 0-2 ms, 0.6 | 1.09-1.14 / 1.3-1.6 |
+| A | 7 idle neighbours | 83 % | 0.13-0.15 / 0.17-0.26 | 0-3 ms | 1.07-1.12 / 1.6-1.7 |
+| A | 3 spin neighbours | 45 % | 0.15-0.49 / 0.47-0.55 | 3-300 ms, 4.0 | 1.13-1.24 / 4.7-8.4 |
+| A | alone, host-02's 6.18.57 kernel | 98 % | 0.17-0.22 / 0.29-0.45 | 0-1 ms | 0.97-1.12 / 1.2-1.6 |
+| B D8as_v7 AMD | alone | 98 % | 0.12-0.13 / 0.13-0.22 | 0 | 0.69-0.70 / 0.76-0.91 |
+| B | 7 idle neighbours | 99 % | 0.12-0.13 / 0.13-0.14 | 0 | 0.68-0.71 / 0.79-0.89 |
+| B | 3 spin neighbours | 45 % | 0.11 / 0.11-0.12 | 1-13 ms, 2.0 | 0.72-0.74 / 4.4-4.7 |
+| B | alone, *prod* | 98 % | 0.12-0.15 / 0.13-0.15 | 0-2 ms | 0.50-0.71 / 0.59-0.82 |
+| D D32s_v7 Intel | alone | 99 % | 0.12-0.22 / 0.28-0.65 | 0-1 ms | 1.04-1.07 / 1.1-1.4 |
+| D | alone, *prod* | 99 % | 0.19-0.21 / 0.21-0.38 | 0 | 0.91-0.92 / 1.2-1.3 |
+| D | 10 spin neighbours | 49 % | 0.16-0.29 / 0.26-3.1 | 0-7 ms | 1.13-1.16 / 1.4-1.7 |
+| D | 10 spin neighbours x2 | 24 % | 0.53-4.0 / 3.6-10.5 | 20-1275 ms, 6.2 | 1.24-1.26 / 3.9-7.1 |
+| D | 10 cpuid neighbours | 62 % | 0.12-0.35 / 0.27-0.84 | 0-3 ms | 1.17-1.22 / 2.4-4.0 |
+| D | 10 mem neighbours | 61 % | 0.63-0.69 / 0.69-3.2 | 7-14 ms, 9.7 | 1.17-1.25 / 2.6-5.3 |
+| **D** | **10 bursty neighbours** | **46 %** | **73-95 / 104-114** | **979-1123 ms, 82-104** | **2.27-2.56 / 133-157** |
+| **D** | **10 bursty, *prod*** | **46 %** | **69-96 / 100-146** | **1014-1217 ms, 96-140** | **1.41-4.28 / 126-137** |
+| D | 10 bursty x2 | 18 % | 71-87 / 77-122 | 1744-1865 ms | 4.86-6.56 / 139-159 |
+| D | 10 sleepy neighbours | 16 % | 74-81 / 86-120 | 1887-1978 ms | 7.36-7.99 / 126-142 |
+| C D32as_v7 AMD | 10 bursty | 78 % | 0.17-0.68 / 0.62-2.2 | 6-206 ms, 3.9 | 0.69-0.73 / 1.4-2.3 |
+| **C** | **10 bursty x2, *prod*** | **58-64 %** | **0.23-0.74 / 0.72-1.37** | **138-230 ms, 3.9** | **0.56-0.67 / 2.2-2.9** |
+| C | 10 bursty x2 | 64 % | 0.26-0.88 / 0.78-1.72 | 209-302 ms, 3.6 | 0.68-0.80 / 2.2-2.9 |
+| C | 10 bursty x4 | 35 % | 1.34-2.16 / 2.9-5.3 | 763-856 ms, 8.1 | 0.83-1.06 / 3.0-5.1 |
+| C | 10 sleepy neighbours | 82 % | 0.16-0.26 / 0.17-1.24 | 0 | 0.73-0.80 / 1.1-1.8 |
+
+`node -e 0` p50: D alone *prod* 22-31 ms, D bursty *prod* 227-230 ms;
+B alone *prod* 17-25 ms, C bursty x2 *prod* 22-28 ms.
+
+Knobs tried on the Intel reproducer (D, 10 bursty or sleepy
+neighbours), 3 runs each, against the 73-95 / 104-114 ms baseline:
+
+| knob | sleep10 p99 / max (ms) | fork+exec p99 (ms) | verdict |
+|---|---|---|---|
+| host `halt_poll_ns=0` (bursty, 44 % idle) | 70-116 / 109-123 | 85-131 | no effect |
+| host `halt_poll_ns=2000000` (bursty, 26 % idle) | 40-60 / 89-128 | 11-68 | partial, costs CPU |
+| `free_page_reporting` off everywhere (bursty, 45 % idle) | 73-81 / 84-112 | 96-125 | no effect |
+| probe guest on 3 exclusive physical cores (bursty, 43 % idle) | 38-46 / 62-80 | 22-42 | halves it, does not remove it |
+| `cpuidle-haltpoll` in every guest (sleepy, 17 % idle) | 65-98 / 91-120 | 128-141 | no effect |
+| host `idle=poll` (sleepy, 17 % idle) | 68-85 / 88-102 | 94-158 | no effect |
+
+What the bursty load does at the host, traced on D for 5 s (private
+tracefs instance): per second 79,000 `CPUID` exits, 30,000
+`MSR_WRITE`, 21,000 external-interrupt exits, 17,000 `HLT` exits and
+17,700 Hyper-V IPI hypercalls from host-02's kernel (`hyperv_send_ipi_one`),
+194 EPT violations, 108 Hyper-V TLB-flush hypercalls. A neighbour that
+only exits on `CPUID` (no halts) caused nothing; one that only halts
+and wakes caused the whole effect. So the trigger is the halt-and-wake
+traffic of other guests' vCPUs, which on Intel nested costs Hyper-V
+time that other guests' vCPUs lose, including guests on other cores.
+
 ## Hypotheses
 
 | # | Hypothesis | Test | Verdict |
@@ -126,64 +208,86 @@ smaller than the idle Intel guest.
 | H5 | Too many vCPUs (IPIs, TLB shootdowns) | 5 of 6 vCPUs offlined in frtemp, 3 runs each | partial: fork+exec p99 1.3-10 ms vs 11-103 ms; sleep10 p99 25-43 vs 45-61 ms; max still 110-184 ms |
 | H6 | `free_page_reporting` flush storms | nested flush hypercalls counted | killed: 1 per 10 s host-wide |
 | H7 | vCPU migrations between host CPUs | stalls vs migrations in the trace | killed: 31 of 35 stalls had none |
-| H8 | Intel nested on Hyper-V (L0) itself | AMD v7 vs Intel v7 | **strongest lead**; clean pair pending (Status) |
+| H8 | Intel nested is slow by itself | one guest on a fresh D8s_v7 and D32s_v7 | killed: sleep10 p99 0.12-0.22 ms |
+| H9 | host-02's own state: its 6.18.57 kernel, its size, guest count | that kernel on a D8s_v7 (kexec); a D32s_v7; 7-10 idle neighbours | killed: no stall in any |
+| H10 | Other guests' halt-and-wake traffic on Intel nested | 10 bursty or sleepy neighbours on a D32s_v7 | **confirmed**: reproduces host-02 at 46 % host idle, with production's argv and full systemd; spin, `cpuid`-only and memory-churn neighbours do not |
+| H11 | The same on AMD | same neighbours on a D32as_v7 | **does not happen**: p99 0.23-0.74 ms at 58-64 % idle, 1.3-2.2 ms at 35 % |
+| H12 | Host knobs fix H10 on Intel | `halt_poll_ns` 0 / 2 ms, `idle=poll`, guest haltpoll, fpr off, exclusive cores | killed: none removes it; exclusive cores and 2 ms halt-poll halve it at a CPU cost |
 
 ## Ranked options
 
 1. **Hosts on Azure AMD v7** (`docs/proposals/2026-12-02-amd-hosts.md`).
-   The only change measured to remove the stall: two orders of
-   magnitude on the tail, 31 percent cheaper per hour
-   (`D32as_v7` $1.453 against `D32s_v7` $2.117, East US retail). It
-   reverses `DESIGN.md` §4's AMD exclusion, which rests on a 2022
-   measurement. Needs the clean pair below first, then staging, then
-   the owner (a production host change).
-2. **Fewer vCPUs per guest on Intel.** Measured in frtemp with 5 of 6
+   Measured to remove the stall at host-02's size, CPU and load shape,
+   with production's guest and argv: sleep p99 0.23-0.74 ms against
+   69-96 ms, `fork`+`exec` p99 2.2-2.9 ms against 126-137 ms, and
+   31 percent cheaper per hour (`D32as_v7` $1.453 against `D32s_v7`
+   $2.117, East US retail). It reverses `DESIGN.md` §4's AMD
+   exclusion, which rests on a 2022 measurement. Next: a host install
+   on staging, then the owner (a production host change).
+2. **Halve it on Intel while option 1 is built**: give each guest its
+   own physical cores (a cpuset per guest, no sharing), or host
+   `halt_poll_ns` 2 ms. Measured on the reproducer: p99 38-46 ms and
+   40-60 ms instead of 73-95 ms, freezes of 62-128 ms left. Exclusive
+   cores end CPU oversubscription, which is a capacity and pricing
+   change (I-734); halt-poll burns host CPU. Neither is worth a PR
+   ahead of option 1, so none is opened.
+3. **Fewer vCPUs per guest on Intel.** Measured in frtemp with 5 of 6
    vCPUs offline: `fork`+`exec` p99 about ten times shorter, sleep p99
-   about 1.5 times. It does not remove the 110-184 ms freezes and it
-   changes the size classes and so pricing: owner's decision, and not
-   worth taking ahead of option 1.
-3. **Leave the nesting** (containers with gVisor or Kata, one Azure VM
-   per tenant, Hetzner/Latitude metal). Not measured here. Larger
-   change to isolation or to the provider; only worth a proposal if
-   option 1 fails on the clean pair.
+   about 1.5 times, freezes of 110-184 ms left. Changes the size
+   classes and so pricing.
+4. **Leave the nesting** (containers with gVisor or Kata, one Azure VM
+   per tenant, metal elsewhere). Not measured. Not needed if option 1
+   holds on a real host.
 
-No small win is proven on Intel, so no PR ships from this report.
-`cpuidle-haltpoll` in the guest (H4) was the one guest-side knob
-measured, and it changed nothing.
+No small win is proven, so no PR ships from this report.
 
 ## What changes in DESIGN and DECISIONS
 
-Nothing yet. If option 1 is taken: `DESIGN.md` §4 "Hardware" (Intel
-only, the AMD penalty sentence) and `RESEARCH.md` §1's AMD paragraph,
-with a decision entry citing this report; `nix/hosts/kernel.nix` loads
-`kvm-amd` beside `kvm-intel`.
+Nothing until the owner rules. If option 1 is taken: `DESIGN.md` §4
+"Hardware" (Intel only, the AMD penalty sentence) and `RESEARCH.md`
+§1's AMD paragraph, with a decision entry citing this report;
+`nix/hosts/kernel.nix` loads `kvm-amd` beside `kvm-intel`. The
+`HostCPUSaturated` alert's premise (I-738: tail latency follows busy
+vCPUs per core) holds only for CPU-bound neighbours; on Intel nested,
+halt-and-wake traffic stalls guests well below that threshold.
 
-## Status: what could not be tested, and why
+## Status: what is not proven
 
-Azure sign-in on the dev box expired; the tenant blocks device-code
-login (AADSTS530035), and staging's edge (172.206.225.242) does not
-answer on 22 or 2222, so staging cannot be started either. host-02 is
-read-only. So the confound "Intel v7 nested in general" against
-"host-02's state (11 guests, NixOS 6.18 host kernel, its load)" is
-**open**. Every test below **needs owner sign-in** (`az login` on the
-dev box) and fits the $25 cap with room to spare; each VM is
-`--security-type Standard`, East US, Ubuntu 24.04, destroyed the same
-day.
+- No hostd on the test hosts: they ran Ubuntu with Cloud Hypervisor
+  started by hand with production's argv. hostd adds the cgroup
+  weights (I-1798) and its own processes; neither touches what H10
+  measures, but a real AMD host install on staging is still the proof
+  the proposal asks for. Staging's edge (172.206.225.242) did not
+  answer on 22 or 2222 all day.
+- The neighbour loads are synthetic. They reproduce host-02's numbers;
+  that host-02's tenants' agents produce the same halt-and-wake traffic
+  is inferred from the match, not traced on host-02.
+- Hyper-V's internals are closed, so the mechanism below host-02's
+  kernel (why another guest's halt-and-wake costs this guest time on a
+  different core) is measured as an effect, not explained.
 
-| # | VM size | $/h | hours | ~$ | Question it answers |
-|---|---|---|---|---|---|
-| A | Standard_D8s_v7 (Intel Granite Rapids, as host-02) | 0.529 | 2 | 1.06 | Does an idle Intel v7 host with one guest show the stall? Yes = Intel nested on Hyper-V; no = something about host-02. Then, on the same VM, one at a time with the probe 3x before/after: host `halt_poll_ns` 0; vCPU pinning; `free_page_reporting` off; THP `always`; CH `kvm_hyperv=on`; guest `no-kvmclock` / `tsc=reliable`; host kernel 6.18 (host-02's) against Ubuntu's; 1 vs 8 guests. |
-| B | Standard_D8as_v7 (AMD Turin) | 0.363 | 2 | 0.73 | The same probe on a clean AMD v7 that is not the shared dev box: confirms option 1's numbers with no other tenants of the box. |
-| C | Standard_D32as_v7 (AMD Turin) | 1.453 | 2 | 2.91 | host-02's shape (11 guests, 6 vCPU, 8 GB, burst/weights) on AMD at host-02's size: does the AMD result hold at scale and under load like 05:21's 18 busy vCPUs? |
-| D | Standard_D32s_v7 (Intel, host-02's size), only if A shows no stall | 2.117 | 2 | 4.23 | Reproduce host-02 on a clean D32s_v7 with 11 guests, to find which of host-02's properties brings the stall. |
+### Azure spend
 
-A + B + C is about $4.70; with D about $8.90.
+Group `repose-gs-20261202`, East US, created 06:18:57, deleted 07:23:01
+UTC (`az group exists -n repose-gs-20261202` = false). Retail on-demand;
+times from create to group delete.
+
+| VM | size | hours | $/h | ~$ |
+|---|---|---|---|---|
+| gs-a-intel | Standard_D8s_v7 | 1.07 | 0.529 | 0.57 |
+| gs-b-amd | Standard_D8as_v7 | 1.07 | 0.363 | 0.39 |
+| gs-d-intel32 | Standard_D32s_v7 | 0.98 | 2.117 | 2.07 |
+| gs-c-amd32 | Standard_D32as_v7 | 0.71 | 1.453 | 1.03 |
+| 4 x 64 GB StandardSSD OS disk, 4 public IPs | | ~1 | | ~0.06 |
+| **total** | | | | **~4.12** |
 
 ## Files
 
 `2026-12-02-guest-speed-data/`: `probe-init.sh` (the probe as the
-guest's PID 1), `run.sh` (boots the published base under CH 53 with
-production's flags), `mb.c`, `spin2.py`/`spin3.py` (spin gap, plain and
-pinned), `tr.sh`/`tr2.sh` (private tracefs captures on a host),
-`rd2.sh` (vCPU schedstat sampler), `ana.py` (trace breakdown), and
-`out/` (the dev-box guests' serial logs).
+guest's PID 1, with the neighbour loads `gs.load`, `gs.burst`,
+`gs.cpuid`, `gs.sleepy`, `gs.mem`, `gs.hp`), `nbload`, `cpuidloop.c`,
+`run.sh` (a guest under CH 53), `run-prod.sh` and `gs-probe.service`
+(production's argv, full systemd, the probe as a unit), `r4.sh`,
+`r5.sh`, `rprod.sh` (neighbours plus probe), `mb.c`, `spin2.py` /
+`spin3.py`, `tr.sh` / `tr2.sh` / `tr3.sh` (private tracefs captures),
+`rd2.sh`, `ana.py`, and `out/` (the dev-box guests' serial logs).
