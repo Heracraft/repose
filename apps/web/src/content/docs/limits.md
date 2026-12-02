@@ -31,7 +31,7 @@ When repose's servers are full, choosing Solo, Plus or Pro puts you on the waitl
 
 ## Cores
 
-A size's cores are always yours; while the server has idle cores, a machine may burst up to the **Up to** column of [sizes](/docs/machine). Burst is not guaranteed and not billed. Each plan includes some burst core-hours a month, and once they are used up, machines run on their size's cores until the next billing period.
+You always have your size's cores. When the server has idle cores, you can burst up to the **Up to** column of [sizes](/docs/machine), free but not guaranteed. You get some burst core-hours a month with your plan; after that, you're back to your size's cores until the next billing period.
 
 ## Network
 

@@ -14,7 +14,7 @@ Each project gets its own virtual machine running Ubuntu 24.04, with its own ker
 | `large` | 2     | 6     | 8 GB   | 40 GB |
 | `xl`    | 4     | 8     | 16 GB  | 80 GB |
 
-- **Cores** are always yours. **Up to** is what a machine may [burst](/docs/limits#cores) to while the server has idle cores.
+- You always have your size's **Cores**; you can [burst](/docs/limits#cores) up to **Up to** when the server has idle cores.
 - `tiny` drives a browser, calls APIs and writes documents. `small` runs an agent on a codebase. `large` and `xl` are for builds, test suites and several agents at once.
 - On [your own hardware](/docs/own-hardware), there are no sizes: machines share the host's memory.
 
@@ -128,7 +128,7 @@ A disk can't shrink.
 **Projects** → your project → **Usage**
 
 - Charts of CPU, memory and time spent waiting for a core, over the last hour, day or week.
-- CPU is in cores. The line is your size's own, the hatched area above it is [burst](/docs/limits#cores), and the meter shows the burst left this month.
+- You see CPU in cores: your size's cores as a line, your [burst](/docs/limits#cores) hatched above it, and your burst core-hours left this month.
 - The busiest processes of that time, by name.
 
 ## Base updates

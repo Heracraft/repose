@@ -40,7 +40,7 @@
 	let burst = $derived.by(() => {
 		const used = project.cores_used;
 		if (used === undefined || !vcpus || unsized(project)) return undefined;
-		const extra = Math.round((used - vcpus) * 10) / 10;
+		const extra = Math.round(used - vcpus);
 		return extra > 0 ? coreCount(extra) : undefined;
 	});
 	/** When the machine began to rest while idle, and its tier: paused or

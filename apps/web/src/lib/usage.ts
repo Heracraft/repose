@@ -85,17 +85,21 @@ export function cpuTime(s: number): string {
 	return `${Math.round(s)} s`;
 }
 
-/** Cores as "5.9 cores", "1 core" or "<0.1 cores" (I-1902). */
+/**
+ * Cores in whole numbers (the owner, I-1902): "4 cores", "1 core", and
+ * "<1 core" for a figure above zero that rounds to none; a `tiny`'s size
+ * stays "half a core".
+ */
 export function cores(v: number): string {
-	if (v > 0 && v < 0.05) return '<0.1 cores';
-	const r = Math.round(v * 10) / 10;
-	return `${Number.isInteger(r) ? r : r.toFixed(1)} ${r === 1 ? 'core' : 'cores'}`;
+	if (v === 0.5) return 'half a core';
+	const r = Math.round(v);
+	if (v > 0 && r === 0) return '<1 core';
+	return `${r} ${r === 1 ? 'core' : 'cores'}`;
 }
 
-/** A count of cores without its unit: "3.9", "4", "half a core" stays a number. */
+/** A whole count of cores without its unit: "4". */
 export function coreCount(v: number): string {
-	const r = Math.round(v * 10) / 10;
-	return Number.isInteger(r) ? String(r) : r.toFixed(1);
+	return String(Math.round(v));
 }
 
 /**
@@ -105,8 +109,8 @@ export function coreCount(v: number): string {
  * burst tag share.
  */
 export function coresSplit(v: number, size: number): string {
-	const extra = Math.round((v - size) * 10) / 10;
-	return extra > 0 ? `${cores(size)} + ${coreCount(extra)} burst` : cores(v);
+	const extra = Math.round(v - size);
+	return extra > 0 ? `${cores(size)} + ${extra} burst` : cores(v);
 }
 
 /** The next size up and its cores, for a machine that bursts most of

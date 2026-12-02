@@ -683,10 +683,12 @@
 								used={billing.usage.burst_core_hours ?? 0}
 								limit={billing.usage.burst_included_core_hours ?? 0}
 								valueText="{Math.max(
-									(billing.usage.burst_included_core_hours ?? 0) -
-										(billing.usage.burst_core_hours ?? 0),
+									Math.ceil(
+										(billing.usage.burst_included_core_hours ?? 0) -
+											(billing.usage.burst_core_hours ?? 0)
+									),
 									0
-								).toFixed(0)} of {billing.usage.burst_included_core_hours} core-hours left"
+								)} of {billing.usage.burst_included_core_hours} core-hours left"
 							/>
 						</div>
 					{/if}

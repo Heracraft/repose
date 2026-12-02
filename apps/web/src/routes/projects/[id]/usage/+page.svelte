@@ -104,6 +104,15 @@
 	});
 </script>
 
+{#snippet nextUp(next: { name: string; cores: number })}
+	<p class="burst-next" data-testid="burst-next-size">
+		<a class="hk-link" href="{resolve('/projects/[id]', { id })}?resize={next.name}"
+			>Resize to {next.name}</a
+		>
+		for {cores(next.cores)}
+	</p>
+{/snippet}
+
 <section class="hk-section" data-testid="usage-card" aria-labelledby="usage-title">
 	<div class="hk-section-head uhead">
 		<!-- The tab says Usage; the heading names the region for a screen reader. -->
@@ -137,33 +146,24 @@
 			<div class="burst" data-testid="burst-allowance">
 				{#if allowance.left > 0}
 					<Meter
-						label="Burst this month"
+						testid="meter-burst"
+						label="You have {allowance.left} of {allowance.inc} burst core-hours left this month."
 						used={allowance.used}
 						limit={allowance.inc}
-						valueText="{coreCount(allowance.left)} of {allowance.inc} core-hours left"
+						valueText=""
 					/>
 				{:else}
 					<p class="burst-out" data-testid="burst-used-up">
-						<span class="hk-dot hk-dot--warn" aria-hidden="true"></span>Burst used up: back to {cores(
-							included
-						)}{allowance.until ? ` until ${day(allowance.until)}` : ''}
+						<span class="hk-dot hk-dot--warn" aria-hidden="true"></span>You've used this month's
+						burst.{allowance.until
+							? ` You're back to your own cores until ${day(allowance.until)}.`
+							: ''}
 					</p>
 				{/if}
-				{#if upsell}
-					<p class="burst-next" data-testid="burst-next-size">
-						{upsell.name} has {cores(upsell.cores)} of its own.
-						<a class="hk-link" href="{resolve('/projects/[id]', { id })}?resize={upsell.name}"
-							>Resize</a
-						>
-					</p>
-				{/if}
+				{#if upsell}{@render nextUp(upsell)}{/if}
 			</div>
 		{:else if upsell}
-			<p class="burst-next" data-testid="burst-next-size">
-				{upsell.name} has {cores(upsell.cores)} of its own.
-				<a class="hk-link" href="{resolve('/projects/[id]', { id })}?resize={upsell.name}">Resize</a
-				>
-			</p>
+			{@render nextUp(upsell)}
 		{/if}
 		<div class="charts">
 			<UsageChart
@@ -268,12 +268,12 @@
 	.burst {
 		display: grid;
 		gap: 0.5rem;
-		max-width: 26rem;
+		max-width: 36rem;
 		margin-bottom: 1.75rem;
 	}
 	.burst-out {
 		display: flex;
-		align-items: center;
+		align-items: baseline;
 		gap: 0.375rem;
 		margin: 0;
 		font-size: 0.8125rem;
