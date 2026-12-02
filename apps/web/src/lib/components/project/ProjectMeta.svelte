@@ -9,6 +9,7 @@
 	import { notAnsweringSince, parkedText, restingWaitText, sizedDownShort } from '$lib/answering';
 	import { onMount } from 'svelte';
 	import { clock } from '$lib/clock.svelte';
+	import { included } from '$lib/usage';
 	import {
 		classMemoryGB,
 		classVCPUs,
@@ -32,9 +33,9 @@
 		vcpus === 0.5 ? 'half a core' : `${vcpus} ${vcpus === 1 ? 'core' : 'cores'}`
 	);
 	/**
-	 * The cores it uses now, shown only above the size's own (I-1902):
-	 * below them "2 cores" already says what the machine has, and above
-	 * them it no longer does.
+	 * The cores it uses now, shown in place of the size's only above them
+	 * (I-1902): below them "2 cores" already says what the machine has,
+	 * and above them it no longer does.
 	 */
 	let burstCores = $derived.by(() => {
 		const used = project.cores_used;
@@ -105,11 +106,14 @@
 			{/if}
 			{#if vcpus && !unsized(project)}
 				<span aria-hidden="true">·</span>
-				<span
-					>{coresLabel}{#if burstCores},
-						<span class="status-burst" data-testid="project-cores-used">using {burstCores}</span
-						>{/if}</span
-				>
+				{#if burstCores}
+					<span
+						><span class="status-burst" data-testid="project-cores-used">{burstCores} cores</span>
+						({included(vcpus)})</span
+					>
+				{:else}
+					<span>{coresLabel}</span>
+				{/if}
 				<span aria-hidden="true">·</span>
 				<span>{classMemoryGB(project.class)} GB</span>
 			{/if}
@@ -172,6 +176,7 @@
 	/* Cores above the size's, measured: the line's one changing figure. */
 	.status-burst {
 		color: var(--hk-text);
+		font-weight: 500;
 	}
 	/* "for 1h38m" is a duration like "up 14h8m": the facts' size and ink. */
 	.status-frozen {

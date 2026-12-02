@@ -8,7 +8,7 @@
 	import { getSamples } from '$lib/api/client';
 	import { pollWhileVisible } from '$lib/poll';
 	import { bytes, gb } from '$lib/format';
-	import { pct, cpuTime, cores, type Pt } from '$lib/usage';
+	import { pct, cpuTime, cores, included as includedText, type Pt } from '$lib/usage';
 	import UsageChart from '$lib/components/UsageChart.svelte';
 	import { useProject } from '$lib/components/project/context.svelte';
 	import type { Samples, SampleWindow } from '$lib/api/types';
@@ -50,10 +50,11 @@
 
 	onMount(() => pollWhileVisible(() => refresh()));
 
+	/** A figure without its unit, for the reading's second number. */
+	const bare = (v: number) => cores(v).replace(/ cores?$/, '');
 	/** The cores the size includes, and the most the machine can use. */
 	let included = $derived(samples?.vcpus ?? 1);
 	let ceiling = $derived(Math.max(samples?.ceiling_vcpus ?? included, included));
-	let includedWord = $derived(included === 0.5 ? 'half a core' : String(included));
 
 	let span = $derived(WINDOWS.find(([w]) => w === samples?.window)?.[2] ?? 3600_000);
 	let series = $derived.by(() => {
@@ -108,9 +109,10 @@
 				start={samplesAt - span}
 				end={samplesAt}
 				format={cores}
-				maxLabel={cores(ceiling)}
-				mark={ceiling > included ? { v: included, label: `${includedWord} included` } : undefined}
-				tip={ceiling > included ? (v) => `${cores(v)} (${includedWord} included)` : undefined}
+				maxLabel={ceiling > included ? bare(ceiling) : cores(ceiling)}
+				mark={ceiling > included ? { v: included, label: includedText(included) } : undefined}
+				tip={ceiling > included ? (v) => `${cores(v)} (${includedText(included)})` : undefined}
+				read={(n, top, live) => `${cores(n)} ${live ? 'now' : 'last'}, peak ${bare(top)}`}
 				live={ctx.project?.state === 'running'}
 			/>
 			<UsageChart

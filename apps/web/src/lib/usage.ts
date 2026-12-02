@@ -91,3 +91,9 @@ export function cores(v: number): string {
 	const r = Math.round(v * 10) / 10;
 	return `${Number.isInteger(r) ? r : r.toFixed(1)} ${r === 1 ? 'core' : 'cores'}`;
 }
+
+/** The cores a size includes, in the one wording the status line, the
+ * CPU chart's line and its hover share: "2 included" (I-1902). */
+export function included(vcpus: number): string {
+	return `${vcpus === 0.5 ? 'half a core' : vcpus} included`;
+}

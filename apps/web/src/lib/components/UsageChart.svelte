@@ -26,6 +26,7 @@
 		maxLabel,
 		mark,
 		tip,
+		read,
 		live = true
 	}: {
 		label: string;
@@ -44,6 +45,8 @@
 		mark?: { v: number; label: string };
 		/** The hover readout's value; format when absent. */
 		tip?: (v: number) => string;
+		/** The caption's reading; "now 12%, peak 100%" when absent. */
+		read?: (now: number, peak: number, live: boolean) => string;
 		/** The machine runs, so the newest point is "now"; a stopped one's
 		 * is its "last" (pass2-dash N7, I-1658). */
 		live?: boolean;
@@ -70,7 +73,9 @@
 	let reading = $derived(
 		now === undefined
 			? 'no data'
-			: `${live ? 'now' : 'last'} ${format(now)}, peak ${format(top ?? now)}`
+			: read
+				? read(now, top ?? now, live)
+				: `${live ? 'now' : 'last'} ${format(now)}, peak ${format(top ?? now)}`
 	);
 	let hp = $derived(hover !== undefined ? reported[hover] : undefined);
 	/** The mark's y, when it is inside the scale and below its top. */
