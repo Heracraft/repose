@@ -159,9 +159,9 @@ test('a forwarding routeâ€™s page: its URL with the token hidden, Copy, Rotateâ€
 	await expect(page).toHaveURL(pageURL(p.id, 'stripe'));
 	const detail = triggerPage(page);
 	await expect(detail.getByRole('heading', { name: 'stripe', exact: true })).toBeVisible();
-	// A provider delivers or it does not: no Run now, no test event of
+	// A provider delivers or it does not: no Start a run, no test event of
 	// the agent's, no Pause.
-	for (const name of ['Run now', 'Send test event', 'Pause']) {
+	for (const name of ['Start a run', 'Send test event', 'Pause']) {
 		await expect(detail.getByRole('button', { name, exact: true })).toHaveCount(0);
 	}
 	await expect(detail).toContainText(':4242/');

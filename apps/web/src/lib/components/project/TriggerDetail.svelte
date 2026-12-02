@@ -150,7 +150,7 @@
 				const run = await fireTrigger(projectId, name, { payloadRun: eventRun(r), dryRun });
 				openRun = run.run_id;
 			},
-			`Could not run ${name} again.`
+			dryRun ? 'Could not test the gate.' : 'Could not replay the event.'
 		);
 
 	/**
@@ -171,7 +171,7 @@
 				headers: { 'Content-Type': 'text/plain' },
 				body: '{"test": true}'
 			});
-			toast.success('Test event sent. Its run shows under Runs.');
+			toast.success('You sent a test event. Find its run under Runs.');
 			setTimeout(() => void load(true), 1500);
 		} catch {
 			toast.error(`Could not reach ${name}'s URL.`);
@@ -202,8 +202,15 @@
 			const rotated = await rotateWebhook(projectId, routeName);
 			confirming = undefined;
 			await load();
-			await navigator.clipboard.writeText(rotated.url).catch(() => undefined);
-			toast.success('New URL copied. Paste it into the provider.');
+			const copied = await navigator.clipboard.writeText(rotated.url).then(
+				() => true,
+				() => false
+			);
+			toast.success(
+				copied
+					? 'You have the new URL on your clipboard. Paste it into the provider.'
+					: 'You have a new URL. Copy it and paste it into the provider.'
+			);
 		} catch (err) {
 			toastApiError(err, `Could not rotate ${name}'s URL.`);
 		} finally {
@@ -233,10 +240,8 @@
 	}
 
 	function whileStopped(x: { allow_start: boolean; stop_after?: boolean }, noun: string): string {
-		if (!x.allow_start) return `${noun} is skipped.`;
-		return x.stop_after
-			? `${noun} starts the machine, and it stops again after the run.`
-			: `${noun} starts the machine.`;
+		if (!x.allow_start) return `Skips the ${noun}`;
+		return x.stop_after ? 'Starts the machine and stops it after the run' : 'Starts the machine';
 	}
 
 	function minutes(s: number): string {
@@ -302,7 +307,7 @@
 							type="button"
 							class="hk-btn-secondary hk-btn-sm"
 							disabled={busy === 'run'}
-							onclick={runNow}>{busy === 'run' ? 'Starting…' : 'Run now'}</button
+							onclick={runNow}>{busy === 'run' ? 'Starting…' : 'Start a run'}</button
 						>
 					{:else if t?.kind === 'route' && url}
 						<button
@@ -332,7 +337,7 @@
 			</div>
 			<p class="lede">
 				{#if t?.kind === 'route'}
-					Starts {agent} each time its URL receives an event. The agent gets your prompt and the event.
+					Starts {agent} for each event its URL receives, with your prompt and the event.
 				{:else if t}
 					Starts {agent} on the schedule below, with your prompt.
 				{:else if fwd}
@@ -385,8 +390,8 @@
 					{#if confirming === 'rotate'}
 						<div class="hk-confirm" data-testid="confirm-rotate">
 							<p>
-								Make a new URL for <span class="hk-mono">{name}</span>? The old one stops working at
-								once and answers 410 for 30 days. The new one goes on your clipboard.
+								Make a new URL for <span class="hk-mono">{name}</span>? Providers that call the old
+								URL get 410 for the next 30 days. You get the new URL on your clipboard.
 							</p>
 							<div class="hk-confirm-actions">
 								<button
@@ -412,7 +417,7 @@
 								<span class="hk-mono">{lastDeliveryStatus(route ?? fwd)}</span>
 								<span class="muted" title={dateTime(d.at)}>{ageShort(d.at)}</span>
 							{:else}
-								None yet
+								None
 							{/if}
 						</dd>
 					</div>
@@ -470,11 +475,11 @@
 								{#if t.dedupe}
 									{@const [kind, field] = t.dedupe.split(':', 2)}
 									<!-- The field's name never breaks at its own hyphens. -->
-									An event is skipped when the {#if kind === 'json'}body's
+									Skips an event if its {#if kind === 'json'}body's
 										<span class="nw">{field}</span> field{:else}<span class="nw">{field}</span>
-										header{/if} repeats within 24 hours.
+										header{/if} repeats within 24 hours
 								{:else}
-									Every delivery starts a run.
+									Starts a run for every delivery
 								{/if}
 							</dd>
 						</div>
@@ -488,15 +493,13 @@
 						<div>
 							<dt>Missed runs</dt>
 							<dd>
-								{t.catch_up
-									? 'One missed run happens when the machine comes back.'
-									: 'Not run later.'}
+								{t.catch_up ? 'Runs one missed run when the machine comes back' : 'Skips them'}
 							</dd>
 						</div>
 					{/if}
 					<div>
 						<dt>Machine stopped</dt>
-						<dd>{whileStopped(t, t.kind === 'route' ? 'A delivery' : 'A run')}</dd>
+						<dd>{whileStopped(t, t.kind === 'route' ? 'delivery' : 'run')}</dd>
 					</div>
 					<div>
 						<dt>Time limit</dt>
@@ -508,7 +511,7 @@
 					</div>
 					<div>
 						<dt>Notifies you</dt>
-						<dd>{t.notify === 'failed' ? 'When a run fails' : 'Never'}</dd>
+						<dd>{t.notify === 'failed' ? 'When a run fails' : 'No'}</dd>
 					</div>
 				</dl>
 			{:else if fwd}
@@ -516,7 +519,7 @@
 				<dl class="hk-facts hk-facts--row settings">
 					<div>
 						<dt>Machine stopped</dt>
-						<dd>{whileStopped(fwd, 'A delivery')}</dd>
+						<dd>{whileStopped(fwd, 'delivery')}</dd>
 					</div>
 				</dl>
 			{/if}
@@ -533,11 +536,11 @@
 			<p class="muted">Loading…</p>
 		{:else if runs.length === 0}
 			<div class="hk-empty-row">
-				<h3 class="hk-empty-title">No runs yet</h3>
+				<h3 class="hk-empty-title">No runs</h3>
 				<span>
 					{t.kind === 'route'
-						? 'A run starts when the URL receives an event.'
-						: `The first runs ${nextFire(t) || 'when it is resumed'}.`}
+						? 'Send an event to its URL to start one.'
+						: `First run ${nextFire(t) || 'after you resume it'}`}
 				</span>
 			</div>
 		{:else}
@@ -601,7 +604,7 @@
 													{:else if r.payload_bytes > 0}
 														{bytes(r.payload_bytes)}{r.payload_kept
 															? ', kept in the machine'
-															: ', no longer kept'}
+															: ', not kept'}
 													{:else}
 														None
 													{/if}
@@ -626,7 +629,7 @@
 															onclick={() => (openRun = r.replay_of)}
 															>the run {runById(r.replay_of)
 																? ageShort(runById(r.replay_of)!.created_at)
-																: 'it ran again'}</button
+																: 'it replays'}</button
 														>
 													</dd>
 												</div>
@@ -660,7 +663,7 @@
 											{#if r.started_machine}
 												<div>
 													<dt>Machine</dt>
-													<dd>This run started it.</dd>
+													<dd>Started by this run</dd>
 												</div>
 											{/if}
 											<div>
@@ -674,14 +677,14 @@
 													type="button"
 													class="hk-btn-secondary hk-btn-sm"
 													disabled={busy === `replay-${r.run_id}`}
-													onclick={() => replay(r)}>Run again with this event</button
+													onclick={() => replay(r)}>Replay this event</button
 												>
 												{#if t.gate}
 													<button
 														type="button"
 														class="hk-btn-ghost hk-btn-sm"
 														disabled={busy === `dry-${r.run_id}`}
-														onclick={() => replay(r, true)}>Check the gate only</button
+														onclick={() => replay(r, true)}>Test the gate</button
 													>
 												{/if}
 											</div>

@@ -57,13 +57,13 @@ export function statusWord(t: Trigger): 'Active' | 'Paused' {
 /** What a paused trigger does with its events, in one sentence. */
 export function pausedMeans(t: Trigger): string {
 	return t.kind === 'route'
-		? 'A delivery is answered and recorded as skipped. No agent starts.'
-		: 'It does not fire. Resumed, it fires at its next time; missed times are not run.';
+		? 'You get a skipped run for each delivery, and the provider does not retry.'
+		: 'You get no runs until you resume it, and none for the times it missed.';
 }
 
 /** Who or what started a run, in words. */
 export function sourceWord(r: TriggerRun): string {
-	if (r.replay_of) return 'Run again';
+	if (r.replay_of) return 'Replay';
 	switch (r.source) {
 		case 'route':
 			return 'Webhook';
@@ -90,7 +90,7 @@ export function resultWord(state?: string): string {
 		case 'skipped':
 			return 'Skipped';
 		default:
-			return 'Never run';
+			return 'No runs';
 	}
 }
 

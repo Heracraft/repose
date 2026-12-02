@@ -1,7 +1,7 @@
 // A project's Triggers tab and a trigger's own page (DECISIONS
 // I-1248..I-1262, I-1266, I-1360, I-1896, I-1898, I-1906). The list is
 // for reading, and a row is one link to the trigger's page; the page is
-// for acting: Run now or Send test event, Pause and Resume, Edit and
+// for acting: Start a run or Send test event, Pause and Resume, Edit and
 // Remove, the URL drawn with its token hidden, and the runs with the
 // event each carried. The form that makes a trigger writes its prompt
 // into the machine (I-1266). A webhook route that forwards to the app is
@@ -257,9 +257,9 @@ test('a webhook trigger’s page draws its URL with the token hidden, and Copy t
 	// What the agent gets beside the prompt (I-1896); triggers.test.ts
 	// holds what it names.
 	await expect(detail.getByTestId('event-note')).toBeVisible();
-	// A webhook trigger has no Run now: a run with no event was the run
+	// A webhook trigger has no Start a run: a run with no event was the run
 	// nobody could make sense of. It has Send test event.
-	await expect(detail.getByRole('button', { name: 'Run now' })).toHaveCount(0);
+	await expect(detail.getByRole('button', { name: 'Start a run' })).toHaveCount(0);
 	await expect(detail.getByRole('button', { name: 'Send test event' })).toBeVisible();
 	await shots(page, 'trigger-page-webhook');
 });
@@ -353,7 +353,7 @@ test('a run’s Details show its event’s files, its window and the command tha
 	await shots(page, 'trigger-run-details');
 });
 
-test('a duplicate names the run it repeats, and Run again replays that run’s event', async ({
+test('a duplicate names the run it repeats, and Replay this event replays that run’s event', async ({
 	page
 }) => {
 	const p = await seeded('trig-dup');
@@ -372,24 +372,24 @@ test('a duplicate names the run it repeats, and Run again replays that run’s e
 	await expect(page.locator(`#run-detail-${p.first}`)).toBeVisible();
 	await expect(dupDetails).toHaveCount(0);
 
-	// Run again with this event fires with payload_run = duplicate_of,
+	// Replay this event fires with payload_run = duplicate_of,
 	// which dedupe never refuses (I-1898); the fake names it as replay_of.
 	await dup.getByRole('button', { name: 'Details' }).click();
-	await dupDetails.getByRole('button', { name: /^Run again/ }).click();
+	await dupDetails.getByRole('button', { name: 'Replay this event' }).click();
 	await expect.poll(async () => (await runs(p.id, 'apply'))[0].replay_of).toBe(p.first);
 	const [replay] = await runs(p.id, 'apply');
 	expect(replay.source).toBe('hand');
-	// The new run is the one in view: started by Run again, open on its
+	// The new run is the one in view: started by Replay, open on its
 	// details, which link to the run whose event it carried.
 	const row = page.locator(`#run-${replay.run_id}`);
-	await expect(row.getByRole('cell', { name: 'Run again', exact: true })).toBeVisible();
+	await expect(row.getByRole('cell', { name: 'Replay', exact: true })).toBeVisible();
 	const details = page.locator(`#run-detail-${replay.run_id}`);
 	await expect(details).toBeVisible();
 	await details.locator('.linkbtn').click();
 	await expect(page.locator(`#run-detail-${p.first}`)).toBeVisible();
 });
 
-test('Check the gate only sends a run’s event through the gate as a dry run', async ({ page }) => {
+test('Test the gate sends a run’s event through the gate as a dry run', async ({ page }) => {
 	const p = await createProject(apiURLFromEnv(), {
 		name: 'trig-gate',
 		remote_url: 'github.com/heracraft/trig-gate'
@@ -415,19 +415,16 @@ test('Check the gate only sends a run’s event through the gate as a dry run', 
 	const fired = page.waitForRequest(
 		(r) => r.method() === 'POST' && r.url().endsWith('/triggers/apply/fire')
 	);
-	await page
-		.locator(`#run-detail-${first}`)
-		.getByRole('button', { name: 'Check the gate only' })
-		.click();
+	await page.locator(`#run-detail-${first}`).getByRole('button', { name: 'Test the gate' }).click();
 	expect((await fired).postDataJSON()).toEqual({ dry_run: true, payload_run: first });
 });
 
-test('Run now on a schedule starts a run by hand, and Stop stays available', async ({ page }) => {
+test('Start a run on a schedule’s page starts a run by hand, and Stop stays available', async ({ page }) => {
 	const p = await seeded('trig-run');
 	await page.goto(`/projects/${p.id}/triggers/triage`);
 	const detail = triggerPage(page);
 	await expect(detail.getByRole('button', { name: 'Send test event' })).toHaveCount(0);
-	await detail.getByRole('button', { name: 'Run now' }).click();
+	await detail.getByRole('button', { name: 'Start a run' }).click();
 	await expect.poll(async () => (await runs(p.id, 'triage')).length).toBe(2);
 	const [run] = await runs(p.id, 'triage');
 	expect([run.source, run.state]).toEqual(['hand', 'queued']);
@@ -578,7 +575,7 @@ test('the form builds a schedule from the six shapes and shows the spec and zone
 	expect([t.kind, t.spec, t.zone]).toEqual(['schedule', 'weekdays 07:00', 'Europe/Berlin']);
 	expect(await triggerPrompt(p.id, 'triage')).toBe(PROMPT);
 	await expect(triggerPage(page)).toContainText('weekdays 07:00');
-	await expect(triggerPage(page).getByRole('button', { name: 'Run now' })).toBeVisible();
+	await expect(triggerPage(page).getByRole('button', { name: 'Start a run' })).toBeVisible();
 });
 
 test("a written prompt is refused while the machine is stopped, in the api's words, and a file is taken", async ({

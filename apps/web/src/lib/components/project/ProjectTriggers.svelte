@@ -118,10 +118,10 @@
 		>
 			{#if rows && rows.length === 0}
 				<div class="hk-empty-row">
-					<h3 class="hk-empty-title">No triggers yet</h3>
+					<h3 class="hk-empty-title">No triggers</h3>
 					<span
-						>A trigger starts an agent when a webhook arrives or at a time you choose, or hands the
-						webhook to your app.</span
+						>Start an agent from a webhook or at a time you choose, or forward a webhook to your
+						app.</span
 					>
 				</div>
 			{:else if rows}

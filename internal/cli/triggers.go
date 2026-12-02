@@ -762,7 +762,7 @@ func resolveRunID(ctx context.Context, e *Env, projectID, want string) (string, 
 }
 
 func errNoTriggerRun(id string) error {
-	return exitf(ExitUsage, "no run of this project has the id %s. `repose triggers runs` lists them.", id)
+	return exitf(ExitUsage, "you have no run %s in this project. List your runs with `repose triggers runs`.", id)
 }
 
 // replayedRun is the run whose event a replay of r runs: r itself, or,

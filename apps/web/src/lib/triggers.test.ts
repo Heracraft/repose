@@ -93,7 +93,7 @@ describe('the line the agent gets about its event', () => {
 	});
 
 	// guestd names the payload alone for a fire with a payload and no
-	// delivery (`--payload`, `--run`, Run again; I-1896). The page's
+	// delivery (`--payload`, `--run`, Replay; I-1896). The page's
 	// helper has no such form yet: it takes the headers' file as
 	// required and prints the word `undefined` in its place (reported
 	// with apps/web/src/lib/triggers.ts eventNote). Drop `.fails` when it

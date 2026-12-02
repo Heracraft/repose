@@ -259,7 +259,7 @@
 				aria-describedby="trigger-name-note"
 				bind:value={name}
 			/>
-			<p class="thelp" id="trigger-name-note">a-z, 0-9 and -. It is part of the URL.</p>
+			<p class="thelp" id="trigger-name-note">a-z, 0-9 and -. Part of its URL.</p>
 		</div>
 
 		<fieldset class="tgroup">
@@ -289,7 +289,7 @@
 					<input type="radio" name="trigger-then" value="agent" bind:group={then} />
 					<span
 						><span class="tchoice-name">Start an agent</span><span class="thelp"
-							>It gets your prompt and the event.</span
+							>With your prompt and the event.</span
 						></span
 					>
 				</label>
@@ -297,7 +297,7 @@
 					<input type="radio" name="trigger-then" value="forward" bind:group={then} />
 					<span
 						><span class="tchoice-name">Forward to your app</span><span class="thelp"
-							>Your app, on a port in the machine, gets the request.</span
+							>On a port in the machine.</span
 						></span
 					>
 				</label>
@@ -387,7 +387,7 @@
 				{/each}
 			</fieldset>
 		{/if}
-		{#if specLine}<p class="thelp" data-testid="trigger-spec">It runs {specLine}.</p>{/if}
+		{#if specLine}<p class="thelp" data-testid="trigger-spec">Runs {specLine}.</p>{/if}
 	{/if}
 
 	{#if forwarding}
@@ -433,8 +433,7 @@
 				></textarea>
 				<p class="thelp" id="trigger-prompt-note">
 					{#if !canWritePrompt}
-						{project.slug} is {project.state}. Start it to save a prompt, or use a file that is
-						already in the machine.
+						Start {project.slug} to save a prompt, or use a file in the machine.
 					{:else if editing}
 						Leave it empty to keep the prompt it has.
 					{:else if kind === 'route'}
@@ -467,7 +466,7 @@
 					<input type="radio" name="trigger-dedupe" value="header" bind:group={dedupeKind} />
 					<span
 						><span class="tchoice-name">Skip a repeat of the same header</span><span class="thelp"
-							>Within 24 hours. Providers retry, and each run costs an agent run.</span
+							>Within 24 hours. Providers retry, and you pay for every repeat.</span
 						></span
 					>
 				</label>
@@ -571,8 +570,8 @@
 						bind:value={gate}
 					/>
 					<p class="thelp" id="trigger-gate-note">
-						A command that gets the event on stdin. If it exits non-zero, the run is skipped. Use it
-						to check a provider's signature.
+						A command that reads the event on stdin. If it exits non-zero, you get a skipped run.
+						Use it to check a provider's signature.
 					</p>
 				</div>
 			{/if}

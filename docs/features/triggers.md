@@ -170,7 +170,7 @@ GitHub gives a workflow and Stripe gives a webhook endpoint.
 │  NAME     FIRES ON              STATUS   LAST RUN         NEXT RUN   │
 │  triage   Webhook               Active   ● Skipped 9m ago            │
 │  standup  weekdays 07:00 Berlin Active   ● Done 5h ago   07:00 tmrw  │
-│  sweep    every 15m             Paused   ● Never run                 │
+│  sweep    every 15m             Paused   ● No runs                   │
 │  stripe   Webhook to your app   Active   ● 200 2m ago                │
 └──────────────────────────────────────────────────────────────────────┘
 
@@ -188,7 +188,7 @@ GitHub gives a workflow and Stripe gives a webhook endpoint.
 │ Settings   Duplicates · Gate · Machine stopped · Time limit · …      │
 │ Runs                                                                 │
 │  RESULT                         STARTED BY  WHEN     TOOK            │
-│  ● Done  already cleared        Run again   4m ago   52s   Details   │
+│  ● Done  already cleared        Replay      4m ago   52s   Details   │
 │  ● Skipped  Same event as the run 14m ago   9m ago         Details   │
 │  ● Done  cleared 40 GB of WAL   Webhook     14m ago  2m20s Details   │
 └──────────────────────────────────────────────────────────────────────┘
@@ -207,14 +207,14 @@ GitHub gives a workflow and Stripe gives a webhook endpoint.
   provider, so the provider does not retry for a day, and records the
   delivery as skipped; a schedule does not fire, and the times it
   missed are not run when it resumes.
-- **The page's actions are in its header**: `Run now` on a schedule,
+- **The page's actions are in its header**: `Start a run` on a schedule,
   `Pause` or `Resume`, `Edit` and `Remove…`. A webhook trigger has no
-  `Run now`: a run with no event is the run the owner could not make
+  `Start a run`: a run with no event is the run the owner could not make
   sense of. It has `Send test event`, which posts `{"test": true}` to its
   own URL from the browser (`no-cors`, a plain-text body: the api never
   carries an event's bytes, I-1248, so the browser uses the door a
-  provider uses), `Test it`, the same as a `curl` to copy, and `Run
-  again with this event` on any run that carried one.
+  provider uses), `Test it`, the same as a `curl` to copy, and `Replay
+  this event` on any run that carried one.
 - **The URL is drawn with its token as dots**, and `Copy` takes the
   real one. The token is the only secret in it; the rest says which URL
   it is. `Rotate…` makes a new token and puts the new URL on the
@@ -224,21 +224,21 @@ GitHub gives a workflow and Stripe gives a webhook endpoint.
   about the event. A schedule's says `Your prompt.`
 - **Runs** is a table: the result as a dot and a word with the agent's
   summary or the reason under it, who started it (`Webhook`,
-  `Schedule`, `By hand`, `Run again`), when, how long. `Details` opens
+  `Schedule`, `By hand`, `Replay`), when, how long. `Details` opens
   the event's size and its two files in the machine, the run it
   duplicated or replays (I-1898), the window and its `repose attach`
   command, the agent's link (I-931) and the run id. A duplicate's line
-  is "Same event as the run 14m ago", and its `Run again with this
-  event` replays that run's payload, which dedupe never refuses.
-  `Check the gate only` is the dry run, shown where the trigger has a
+  is "Same event as the run 14m ago", and its `Replay this event`
+  replays that run's payload, which dedupe never refuses.
+  `Test the gate` is the dry run, shown where the trigger has a
   gate.
 - The list and the page poll on the layout's cadence, 10 s in view and
   60 s hidden (`pollWhileVisible`). A fire is not an op: it never takes
   `ctx.opBusy`, so Stop, Start and a snapshot stay available while an
   agent runs.
-- Empty: the `hk-empty-title` `No triggers yet` and one sentence, `A
-  trigger starts an agent when a webhook arrives or at a time you
-  choose, or hands the webhook to your app.`
+- Empty: the `hk-empty-title` `No triggers` and one sentence, `Start an
+  agent from a webhook or at a time you choose, or forward a webhook to
+  your app.`
 - **The form** (`Add trigger` on the list, `Edit` on a page) takes
   everything `repose triggers add` and `repose webhooks add` take, with
   the same defaults and refusals. Each choice is a radio list with one

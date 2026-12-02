@@ -161,8 +161,8 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Long: "Every run and how it ended: done with the agent's own summary, failed, timeout,\n" +
 			"or skipped with the reason. NAME keeps one trigger's runs, and --all is every\n" +
 			"project's runs in one listing.\n\n" +
-			"A duplicate names the run that had its event first, and a replay the run whose\n" +
-			"event it ran again.\n\n" +
+			"For a duplicate, you see the first run with its event; for a replay, the run\n" +
+			"whose event it replays.\n\n" +
 			"A machine that was stopped for a week shows one row an hour with the number of\n" +
 			"events it turned away, not a row for each.",
 		Args:              argsN(0, 1, "no more than one NAME"),
@@ -198,12 +198,10 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	fire := &cobra.Command{
 		Use:   "fire NAME",
 		Short: "Run a trigger now",
-		Long: "Start NAME's session now, as a delivery or its schedule would. A paused\n" +
-			"trigger still fires this way: a pause stops the webhook and the schedule, not\n" +
-			"you.\n\n" +
-			"--run replays an earlier run's event, and dedupe never skips a replay. Given a\n" +
-			"run that was skipped as a duplicate, it replays the run that had that event\n" +
-			"first.\n\n" +
+		Long: "Start NAME's session, as a delivery or its schedule would. You can fire a\n" +
+			"paused trigger.\n\n" +
+			"--run replays an earlier run's event, and dedupe lets a replay through. Given a\n" +
+			"duplicate, it replays the first run with that event.\n\n" +
 			"--dry-run takes the admission decision and runs the gate and starts no agent,\n" +
 			"which is how a gate gets written.",
 		Example: "  repose triggers fire apply\n" +
@@ -234,10 +232,10 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	pause := &cobra.Command{
 		Use:   "pause NAME",
 		Short: "Keep a trigger from firing until you resume it",
-		Long: "Pause NAME. A paused webhook trigger still answers its provider, so the\n" +
-			"provider does not retry, and each delivery is a skipped run. A paused schedule\n" +
-			"does not fire. The route, its URL and the prompt file stay as they are, and\n" +
-			"`repose triggers fire` still runs it.",
+		Long: "Pause NAME. You get a skipped run for each delivery to a paused webhook\n" +
+			"trigger, and the provider does not retry. You get no runs from a paused\n" +
+			"schedule. You keep the route, its URL and the prompt file, and you can run it\n" +
+			"with `repose triggers fire`.",
 		SuggestFor:        []string{"disable"},
 		Args:              argsN(1, 1, "one NAME"),
 		ValidArgsFunction: completeTriggerName(env, g),
@@ -251,9 +249,9 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	}
 	resume := &cobra.Command{
 		Use:   "resume NAME",
-		Short: "Let a paused trigger fire again",
-		Long: "Resume NAME, and arm its schedule from now: a schedule paused for a week fires\n" +
-			"at its next time, and the times it missed are not run.",
+		Short: "Let a paused trigger fire",
+		Long: "Resume NAME. You get its schedule's next run, and none for the times it\n" +
+			"missed.",
 		SuggestFor:        []string{"enable"},
 		Args:              argsN(1, 1, "one NAME"),
 		ValidArgsFunction: completeTriggerName(env, g),
@@ -281,7 +279,7 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				_, _ = fmt.Fprintf(e.ErrOut, "repose triggers %s is now repose triggers %s; this still works.\n", old, now)
+				_, _ = fmt.Fprintf(e.ErrOut, "repose triggers %s: use repose triggers %s.\n", old, now)
 				return TriggersPauseCmd(cmd.Context(), e, g.project, args[0], toPause)
 			},
 		}
