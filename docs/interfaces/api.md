@@ -923,7 +923,7 @@ message the machine refused at the send is kept `failed` too, and listed.
 A question is what an agent asked with `repose-ask` in the guest:
 `Question = {id, project_id, project (slug), agent, window, text, options:
 [string] (0 to 3), state: pending|answered|cancelled|expired|no_channel|no_connector|duplicate,
-answer: string|null, answered_via: dashboard|cli|ntfy|email|gchat|slack|terminal|agent|token|null,
+answer: string|null, answered_via: dashboard|cli|ntfy|email|gchat|slack|terminal|agent|token|automatic|null,
 created_at, expires_at, answered_at: time|null}`. `text` and `answer` are
 tenant content (at most 1 KB each): shown to the owner, never logged.
 Since I-690 a guest's close carries a reason: `terminal` (the owner
@@ -968,7 +968,7 @@ use is stored closed as `no_connector` (repose-ask exits 8).
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `/questions?state=pending\|all` | `{questions: [Question]}` across the user's projects, newest first, at most 50; `pending` (the default) lists only questions still waiting |
+| GET | `/questions?state=pending\|all` | `{questions: [Question]}` across the user's projects, newest first, at most 50; `pending` (the default) lists only questions still waiting; never one `answered_via: automatic` (I-1910: an agent's ask for its machine's own GitHub repository, granted at once with nobody asked) |
 | GET | `/projects/:id/questions?state=pending` | `{questions: [Question]}`, pending first, then the latest, at most 20 |
 | POST | `/projects/:id/questions/:qid/answer` | `{answer, via?: cli\|dashboard}` → `Question`. With options, `answer` must equal one of them (case does not matter; the stored answer uses the option's spelling), else `invalid` with `detail.options`. A question no longer pending (answered, expired, cancelled) is `conflict` with `detail.question`: the first answer wins. A question with `secret` takes `{value, via?}` instead (I-929): `value` is base64, 1 byte to 64 KB, stored as the project's secret, audited as `secret_put` with the question's id, and pushed to a running machine; the question closes when that push has finished. `answer` for such a question, or `value` for one without `secret`, is `invalid` (`detail.secret` names the secret). Two answers at once store one value: the second is `conflict` at once and stores nothing. Other pending questions of the project that ask for the same name close with it |
 | POST | `/projects/:id/questions/:qid/cancel` | `{via?: cli\|dashboard}` or no body → `Question` in state `cancelled`, `answered_via` the `via` sent (`dashboard` when there is no body: the dashboard's Dismiss sends none, `repose reply --dismiss` sends `cli`, I-692); the waiting `repose-ask` exits 5. `conflict` when it is no longer pending, with the `Describe` message (`answered in the terminal`, `withdrawn by the agent`, `already answered: yes`, ...) |

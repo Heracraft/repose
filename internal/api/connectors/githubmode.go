@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -153,48 +152,49 @@ func (s *Service) issueGitHubAutomaticAll(ctx context.Context, userID uuid.UUID)
 	}
 	rows.Close()
 	for _, p := range ps {
-		if err := s.issueGitHubAutomatic(ctx, userID, p.id, p.guest, 0); err != nil {
+		if err := s.issueGitHubAutomatic(ctx, userID, p.id, p.guest); err != nil {
 			s.log().Warn("github automatic grant not issued", "event", "connector_grant_issue", "project_id", p.id.String(), "err", err.Error())
 		}
 	}
 	return nil
 }
 
-// issueGitHubAutomatic is App mode's automatic grant (DECISIONS I-1874,
-// I-1908; "default grant" before): a machine may push to its own
-// project's repository without asking, while the account's
-// github_automatic is on. A machine with no GitHub remote gets nothing
-// without asking (I-1882): its agent asks, and the question says it
-// reaches every repository. It is renewed like a standing grant but
-// recorded as automatic, only when the machine has no live grant of that
-// connector lasting past renewBefore, so an agent's wider grant is never
-// cut short and the automatic one comes back when it ends. A remote no
-// GitHub connector reaches gets none.
-func (s *Service) issueGitHubAutomatic(ctx context.Context, userID, projectID, gid uuid.UUID, renewBefore time.Duration) error {
+// githubOwnRepo is the account's GitHub connector that reaches the
+// project's own repository while App mode's automatic grant is on
+// (DECISIONS I-1874, I-1908, I-1910): its id, its repositories and the
+// repository's name. only, unless uuid.Nil, is the one connector
+// considered. ok is false outside App mode, with the switch off, for a
+// project with no GitHub remote (I-1882) or one no connector reaches, and
+// for a connector with a standing grant on the project.
+func (s *Service) githubOwnRepo(ctx context.Context, userID, projectID, only uuid.UUID) (id uuid.UUID, repos []github.Repo, repo string, ok bool, err error) {
 	var mode string
 	var automatic bool
-	if err := s.Pool.QueryRow(ctx, "select github_mode, github_automatic from users where id = $1", userID).Scan(&mode, &automatic); err != nil || mode != GitHubModeApp || !automatic {
-		return err
+	if err = s.Pool.QueryRow(ctx, "select github_mode, github_automatic from users where id = $1", userID).Scan(&mode, &automatic); err != nil || mode != GitHubModeApp || !automatic {
+		return
 	}
 	var remote *string
-	if err := s.Pool.QueryRow(ctx, "select remote_url from projects where id = $1", projectID).Scan(&remote); err != nil {
-		return err
+	if err = s.Pool.QueryRow(ctx, "select remote_url from projects where id = $1", projectID).Scan(&remote); err != nil {
+		return
 	}
 	want := ""
 	if remote != nil {
 		want = cn.GitHubRemoteRepo(*remote)
 	}
 	if want == "" {
-		return nil
+		return
+	}
+	var onlyArg any
+	if only != uuid.Nil {
+		onlyArg = only
 	}
 	rows, err := s.Pool.Query(ctx, `select c.id, coalesce(c.github_repos, '[]'::jsonb) from connectors c
-		where c.user_id = $1 and c.kind = 'github' and c.status <> 'broken'
+		where c.user_id = $1 and c.kind = 'github' and c.status <> 'broken' and ($3::uuid is null or c.id = $3)
 		and (not exists (select 1 from connector_projects cp where cp.connector_id = c.id)
 		     or exists (select 1 from connector_projects cp where cp.connector_id = c.id and cp.project_id = $2))
 		and not exists (select 1 from connector_standing st where st.connector_id = c.id and st.project_id = $2)
-		order by c.env_default desc, c.name`, userID, projectID)
+		order by c.env_default desc, c.name`, userID, projectID, onlyArg)
 	if err != nil {
-		return err
+		return
 	}
 	type cand struct {
 		id    uuid.UUID
@@ -210,32 +210,39 @@ func (s *Service) issueGitHubAutomatic(ctx context.Context, userID, projectID, g
 		}
 	}
 	rows.Close()
-	var pick *cand
-	repo := ""
-	for i := range cs {
-		for _, r := range cs[i].repos {
+	for _, c := range cs {
+		for _, r := range c.repos {
 			if strings.EqualFold(r.Name, want) {
-				pick, repo = &cs[i], r.Name
-				break
+				return c.id, c.repos, r.Name, true, nil
 			}
 		}
-		if pick != nil {
-			break
-		}
 	}
-	if pick == nil {
-		return nil
+	return
+}
+
+// issueGitHubAutomatic is App mode's automatic grant at a machine's start
+// (DECISIONS I-1874, I-1908, I-1910; "default grant" before): its own
+// project's repository without asking, for the first hour. Nothing renews
+// it; after it an agent's ask for that repository is granted at once
+// (ResolveAsk's Auto). A machine with no GitHub remote gets nothing
+// without asking (I-1882): its agent asks, and the question says it
+// reaches every repository. Nothing is issued while the machine has a
+// live grant of that connector, so an agent's wider grant stands.
+func (s *Service) issueGitHubAutomatic(ctx context.Context, userID, projectID, gid uuid.UUID) error {
+	id, repos, repo, ok, err := s.githubOwnRepo(ctx, userID, projectID, uuid.Nil)
+	if err != nil || !ok {
+		return err
 	}
 	var live bool
 	if err := s.Pool.QueryRow(ctx, `select exists (select 1 from connector_grants g where g.connector_id = $1 and g.guest_id = $2 and g.ended_at is null and g.expires_at > $3)`,
-		pick.id, gid, s.now().Add(renewBefore)).Scan(&live); err != nil || live {
+		id, gid, s.now()).Scan(&live); err != nil || live {
 		return err
 	}
 	scope := "editor"
-	if len(repoIDsFor(pick.repos, "editor", repo)) == 0 {
+	if len(repoIDsFor(repos, "editor", repo)) == 0 {
 		scope = "viewer"
 	}
-	_, err = s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: pick.id, ProjectID: projectID, Scope: scope, DurationS: cn.MaxGrantSeconds,
-		Via: cn.ViaAutomatic, Actor: "system", Replaces: renewBefore > 0, GitHubRepo: repo})
+	_, err = s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: id, ProjectID: projectID, Scope: scope, DurationS: cn.AutomaticGrantSeconds,
+		Via: cn.ViaAutomatic, Actor: "system", GitHubRepo: repo})
 	return err
 }

@@ -77,6 +77,10 @@ type GrantAsk struct {
 	Repeat bool
 	// Unknown: no such connector, or the project may not use it.
 	Unknown bool
+	// Auto: granted at once, with nobody asked: an agent's ask for its
+	// machine's own GitHub repository while App mode's automatic grant
+	// is on (DECISIONS I-1910).
+	Auto bool
 }
 
 // Grants is internal/api/connectors' side of a grant question. nil closes
@@ -399,6 +403,8 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		// definition marks Confirm, which is approved on the dashboard.
 		var grantID, grantScope, grantDur any
 		closeAs := ""
+		// auto: granted at once with nobody asked (DECISIONS I-1910).
+		auto := false
 		if n := q.GetGrantConnector(); n != "" {
 			if secret != nil || len(opts) > 0 {
 				return nil
@@ -414,6 +420,7 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 				closeAs = StateNoConnector
 			} else {
 				grantID, grantScope, grantDur = ask.ConnectorID, ask.Scope, ask.DurationS
+				auto = ask.Auto
 				opts = []string{GrantYes, GrantNo}
 				if d := connectorkinds.Lookup(connectorkinds.Kind(ask.Kind)); d != nil && d.Confirms(ask.Scope) {
 					opts = []string{GrantNo}
@@ -453,7 +460,7 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		}
 		state := StatePending
 		var nextAt any
-		if len(channels) == 0 {
+		if len(channels) == 0 && !auto {
 			// Nobody would hear it: the ask fails at once with its own
 			// exit code instead of waiting out the timeout.
 			state, nextAt = StateNoChannel, now
@@ -470,9 +477,14 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		if w := store.CleanText(strings.Map(dropHidden, q.TmuxWindow), events.MaxWindow); w != "" {
 			window = &w
 		}
-		if _, err := s.pool.Exec(ctx, `insert into questions (id, project_id, guest_id, event_id, agent, tmux_window, text, options, state, expires_at, deliver_next_at, created_at, secret_name, grant_connector_id, grant_scope, grant_duration_s)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) on conflict (id) do nothing`,
-			id, p.ID, gid, eventID, agent, window, text, opts, state, ts.Add(timeout), nextAt, ts, secret, grantID, grantScope, grantDur); err != nil {
+		// An automatic one is marked at once, so a resend finds it so.
+		var autoVia any
+		if auto && state == StatePending {
+			autoVia = connectorkinds.ViaAutomatic
+		}
+		if _, err := s.pool.Exec(ctx, `insert into questions (id, project_id, guest_id, event_id, agent, tmux_window, text, options, state, expires_at, deliver_next_at, created_at, secret_name, grant_connector_id, grant_scope, grant_duration_s, answered_via)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) on conflict (id) do nothing`,
+			id, p.ID, gid, eventID, agent, window, text, opts, state, ts.Add(timeout), nextAt, ts, secret, grantID, grantScope, grantDur, autoVia); err != nil {
 			return err
 		}
 		// Whatever row won a race, its event id is the one to use; a row
@@ -484,6 +496,20 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 			return nil
 		}
 		s.log.Info("question opened", "event", "agent_question", "question_id", id.String(), "project_id", p.ID.String(), "agent", agent, "state", state, "options", len(opts), "has_secret", secret != nil, "has_grant", q.GetGrantConnector() != "", "text_bytes", len(text))
+	}
+	// An automatic grant question is answered here and makes no event: no
+	// channel hears of it (DECISIONS I-1910). A resend answers it again,
+	// which the claim makes a no-op.
+	var st string
+	var via *string
+	if err := s.pool.QueryRow(ctx, "select state, answered_via from questions where id = $1", id).Scan(&st, &via); err != nil {
+		return err
+	}
+	if via != nil && *via == connectorkinds.ViaAutomatic {
+		if st == StatePending {
+			return s.autoGrant(ctx, id)
+		}
+		return nil
 	}
 	// The event is inserted last and by a fixed id, so a failure between
 	// the two inserts is repaired by the host's resend.
@@ -613,8 +639,11 @@ func scan(r interface{ Scan(...any) error }) (Question, error) {
 // List returns a user's questions, newest first: pending ones only, or the
 // latest of every state. projectID narrows it to one project.
 func (s *Service) List(ctx context.Context, userID uuid.UUID, projectID *uuid.UUID, pendingOnly bool, limit int) ([]Question, error) {
+	// An automatic grant question asked nobody: it is the grant's, in the
+	// connector's history, not the owner's (DECISIONS I-1910).
 	sql := `select ` + selectCols + ` from questions q join projects p on p.id = q.project_id
-		where p.user_id = $1 and p.destroyed_at is null and ($2::uuid is null or q.project_id = $2)`
+		where p.user_id = $1 and p.destroyed_at is null and ($2::uuid is null or q.project_id = $2)
+		and q.answered_via is distinct from 'automatic'`
 	if pendingOnly {
 		sql += ` and q.state = 'pending' and q.expires_at > now()`
 	}
@@ -764,14 +793,19 @@ func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Questio
 		return q, ErrClosed
 	}
 	grantVia := via
-	if via != "dashboard" && via != "cli" {
+	if via != "dashboard" && via != "cli" && via != connectorkinds.ViaAutomatic {
 		grantVia = "link"
 	}
 	op, err := s.Grants.IssueFromQuestion(ctx, q.ProjectID, q.ID, cid, q.Grant.Scope, q.Grant.DurationS, grantVia)
 	if err != nil {
 		// No grant: the asker hears cancelled, not granted, and it is
 		// no deny, so no cool-off starts.
-		_, _ = s.pool.Exec(ctx, "update questions set state = 'cancelled', answer = null, answered_via = null, answered_at = null, deliver_next_at = now() where id = $1", q.ID)
+		// An automatic one stays marked, so a resend makes no event.
+		var keep any
+		if via == connectorkinds.ViaAutomatic {
+			keep = via
+		}
+		_, _ = s.pool.Exec(ctx, "update questions set state = 'cancelled', answer = null, answered_via = $2, answered_at = null, deliver_next_at = now() where id = $1", q.ID, keep)
 		s.log.Warn("grant not issued for an answered question", "event", "agent_question", "question_id", q.ID.String(), "err", err.Error())
 		return q, err
 	}
@@ -788,6 +822,24 @@ func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Questio
 	s.log.Info("grant question granted", "event", "agent_question", "question_id", q.ID.String(), "via", via)
 	s.replyInChat(ctx, "", q.ID)
 	return s.Get(ctx, userID, q.ID)
+}
+
+// autoGrant answers an automatic grant question as a Grant tap would:
+// the grant is recorded as automatic, and the close reaches the machine
+// once the grant's push has finished (DECISIONS I-1910).
+func (s *Service) autoGrant(ctx context.Context, id uuid.UUID) error {
+	q, err := s.Get(ctx, nil, id)
+	if err != nil {
+		return err
+	}
+	// A grant not issued closes the question cancelled, which the machine
+	// hears; nothing a resend would fix.
+	if _, err := s.answerGrant(ctx, nil, q, GrantYes, connectorkinds.ViaAutomatic); err != nil && !errors.Is(err, ErrClosed) {
+		s.log.Warn("automatic grant not issued", "event", "agent_question", "question_id", id.String(), "err", err.Error())
+		return nil
+	}
+	s.log.Info("grant question granted automatically", "event", "agent_question", "question_id", id.String())
+	return nil
 }
 
 // AnswerOption answers with the option a reply link names.

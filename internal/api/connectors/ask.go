@@ -42,9 +42,25 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 	// Outside App mode the machines do not use the GitHub connector: an
 	// agent's ask for it is one for a connector that is not there
 	// (repose-ask exits 8; DECISIONS I-1872).
+	// After a machine's first hour, an agent's ask for its own GitHub
+	// repository is granted at once while the account's automatic grant
+	// is on, at editor when the app may push there, as the first hour's
+	// was (DECISIONS I-1910); every other ask waits for a tap.
+	own := false
 	if r.Kind == cn.KindGitHub {
 		if m, err := githubMode(ctx, s.Pool, userID); err != nil || m != GitHubModeApp {
 			return unknown, err
+		}
+		_, repos, repo, ok, err := s.githubOwnRepo(ctx, userID, projectID, r.ID)
+		if err != nil {
+			return unknown, err
+		}
+		own = ok
+		if own && scope == "" {
+			scope = "viewer"
+			if len(repoIDsFor(repos, "editor", repo)) > 0 {
+				scope = "editor"
+			}
 		}
 	}
 	if scope == "" {
@@ -76,7 +92,7 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 	if err := s.Pool.QueryRow(ctx, "select exists (select 1 from connector_grants where connector_id = $1 and project_id = $2 and scope = any($3))", r.ID, projectID, wider).Scan(&repeat); err != nil {
 		return unknown, err
 	}
-	return questions.GrantAsk{ConnectorID: r.ID, Connector: r.Name, Kind: string(r.Kind), Scope: scope, DurationS: durationS, Repeat: repeat}, nil
+	return questions.GrantAsk{ConnectorID: r.ID, Connector: r.Name, Kind: string(r.Kind), Scope: scope, DurationS: durationS, Repeat: repeat, Auto: own}, nil
 }
 
 // IssueFromQuestion issues the grant an answered grant question asked for.

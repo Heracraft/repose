@@ -347,7 +347,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Use:   "grant NAME [PROJECT]",
 		Short: "Let a project's machine use a connector",
 		Long: "Grant the project's machine the connector NAME, unasked. --scope picks one of\n" +
-			"its scopes (the first unless given); --for is how long, 4h unless given, 24h at\n" +
+			"its scopes (the first unless given); --for is how long, 1h unless given, 24h at\n" +
 			"most. A grant ends at repose stop.",
 		Example: "  repose connectors grant grafana --scope viewer --for 8h",
 		Args:    connArgs(1, 2, "NAME and an optional PROJECT"),
