@@ -141,7 +141,7 @@ in
 
     osDevice = lib.mkOption {
       type = lib.types.str;
-      # Every size this subscription may use (Intel v7) exposes disks over
+      # Every size this subscription may use (Intel or AMD v7) exposes disks over
       # NVMe only, and which name the OS disk takes depends on how many
       # controllers the size uses, so it is resolved at install time from
       # the namespace ids like the data disk (DECISIONS I-647, amending

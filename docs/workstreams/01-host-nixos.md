@@ -23,8 +23,10 @@ tenants' guests. Every path, device and rule in
   hook resolves `/dev/disk/repose/os` and `/dev/disk/repose/data` at install
   time from the NVMe namespace ids, the OS disk being nsid 1 (DECISIONS I-41,
   I-647).
-- `nix/hosts/kernel.nix`: `boot.kernelModules = [ "kvm-intel" "vhost_vsock"
-  "vhost_net" "tun" "nf_tables" "dm_thin_pool" "overlay" ]`,
+- `nix/hosts/kernel.nix`: `boot.kernelModules = [ "vhost_vsock"
+  "vhost_net" "tun" "nf_tables" "dm_thin_pool" "overlay" ]`, and
+  `repose-kvm.service`, which loads `kvm_intel` or `kvm_amd` for the CPU it
+  finds (DECISIONS I-1894),
   `boot.kernelParams = [ "transparent_hugepage=madvise" ]`, sysctl
   `net.ipv4.ip_forward=1`, `fs.inotify.max_user_instances=8192`,
   `vm.overcommit_memory=1` (CH mmaps guest RAM and the host must not refuse

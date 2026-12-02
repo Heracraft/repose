@@ -1,0 +1,8 @@
+[Unit]
+Description=guest-speed probe (ENG-351 test only)
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'sleep 60; for k in 1 2 3; do /usr/local/bin/gs-probe; sleep 30; done > /dev/ttyS0 2>&1; systemctl poweroff'
+[Install]
+WantedBy=multi-user.target

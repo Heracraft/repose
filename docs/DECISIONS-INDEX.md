@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1256 entries.
+1257 entries.
 
 ## Scope
 
@@ -27,7 +27,7 @@ pointer, not a summary.
 - **R2-1** NixOS guests on Cloud Hypervisor via microvm.nix with the host's Nix store shared read-only over virtio-fs — amended by I-463; L50
 - **R2-2** NixOS host installed with nixos-anywhere — L58
 - **R2-3** Guest disks are host-local with snapshots to Blob; projects are pinned to a host — L61
-- **R2-17** Host SKU is Intel D64s_v5 with guest images on a Premium SSD v2 managed data disk — L66
+- **R2-17** Host SKU is Intel D64s_v5 with guest images on a Premium SSD v2 managed data disk — partly reversed by I-1894; L66
 - **R2-18** Nested virtualization is accepted, gated by a one-day benchmark before anything else is built — L73
 - **R3-2** Three size classes: small 2/4, large 4/8, xl 8/16. CPU 2:1 oversubscribed, memory never — amended by I-734; amended by I-784; amended by I-1126; amended by I-1168; L78
 - **R3-3** Config changes apply in place via switch-to-configuration; reboot only when the kernel or share layout changed — L88
@@ -99,7 +99,7 @@ pointer, not a summary.
 - **I-11** Warning kinds are enumerated — L339
 - **I-12** The M0 benchmark is deferred; the first M1 host measures itself — 2026-09-17; L344
 - **I-13** Dashboard design language is the recruiting app's, minus its non-text controls — superseded by I-369; L352
-- **I-14** Pre-launch host is `Standard_D16s_v5`; the host size is a variable, not a constant — 2026-09-17; amended by I-786; L360
+- **I-14** Pre-launch host is `Standard_D16s_v5`; the host size is a variable, not a constant — 2026-09-17; amended by I-786; amended by I-1894; L360
 - **I-36** Guests set `NPM_CONFIG_PREFIX=/home/dev/.npm-global` and put its `bin` on `PATH` — L370
 - **I-15** The product is named Repose — 2026-09-19; partly amended by I-1624; L377
 - **I-16** Stripe is not needed until milestone M4; accounts can be billing- exempt — 2026-09-19; L393
@@ -124,7 +124,7 @@ pointer, not a summary.
 - **I-35** sshd material: reserved secrets at `/run/repose/`, symlinked into `/etc/ssh/`, a throwaway key until delivery, reload re-reads — L685
 - **I-37** Two vsock RPC implementations exist for one release — 2026-09-19; L700
 - **I-38** Generated protobuf code is tracked and also regenerated in the Nix sandbox — 2026-09-19; L709
-- **I-39** Sizes are Intel v7 (Granite Rapids): host `Standard_D16s_v7`, edge `Standard_D2s_v7`, control plane `Standard_D4s_v7`, launch host `Standard_D64s_v7` — 2026-09-20; amended by I-647; amended by I-786; L716
+- **I-39** Sizes are Intel v7 (Granite Rapids): host `Standard_D16s_v7`, edge `Standard_D2s_v7`, control plane `Standard_D4s_v7`, launch host `Standard_D64s_v7` — 2026-09-20; amended by I-647; amended by I-786; amended by I-1894; partly reversed by I-1894; L716
 - **I-40** A production host is a named configuration; the api CA and the snapshot target are host module options; a host registered by `hostdev` comes up without WireGuard or a Host CA — 2026-09-20; L735
 - **I-41** The data disk is found at install time, not named in advance — 2026-09-20; L771
 - **I-42** The api's implementation shape: phased ops driven by one replica, /internal on the gRPC app, CA material in the secrets table, guest host certificates re-signed once the address is known — 2026-09-20; L789
@@ -1060,7 +1060,7 @@ pointer, not a summary.
 - **I-1368** The hub, the gateway and the api treat a host as hostile: a host reaches no other host, from a host only the api's gRPC, Loki's push and the hub's own echo and hook ingest, the gateway routes a project on an owned host to its owner alone, and every host report is bound to the host whose stream carried it (mac-mini 19b, 2026-11-19) — L36531
 - **I-1382** The one path a host is forwarded through the hub: the api's gRPC at the control plane's WireGuard address, 10.255.255.1:8443, from the host range alone (mac-mini 19b, 2026-11-19) — partly amended by I-1836; L36650
 - **I-1366** A host has an owning account: placement puts only that account's projects on it, and the seat count, the waitlist and the host gauges leave it out (19a mac-mini-ownership, 2026-11-19) — partly amended by I-1390; partly amended by I-1586; amended by I-1704; partly amended by I-1736; amended by I-1746; L36691
-- **I-1374** The flake has `aarch64-linux` outputs: the guest base, the runner, the host system and the installer, with the kernel pin and the console per architecture and the closure limit on both (mac-mini-aarch64, 2026-11-19) — partly amended by I-1470; L36800
+- **I-1374** The flake has `aarch64-linux` outputs: the guest base, the runner, the host system and the installer, with the kernel pin and the console per architecture and the closure limit on both (mac-mini-aarch64, 2026-11-19) — partly amended by I-1470; amended by I-1894; L36800
 - **I-1376** The Mac mini appliance: one raw EFI image of the aarch64 host with provider `mac`, one disk whose third partition is `vg-guests`, the fleet's host reserve inside a VM given three quarters of the Mac, the join and the hub material from a file the launcher shares in, and a kernel that is a product constraint (mac-mini 19f, 2026-11-19) — amended by I-1564; amended by I-1626; amended by I-1684; L36912
 - **I-1380** The Mac launcher is a plist over vfkit, and the install step carries the host's place on the hub, minted at `host add` and rotated at Register (mac-mini 19f, 2026-11-19) — amended by I-1422; amended by I-1424; amended by I-1432; amended by I-1564; partly amended by I-1614; amended by I-1684; L37069
 - **I-1386** On a host the customer owns, the parked image's wrapping key is held by the macOS Keychain, so a Mac restart keeps a customer's work (owner, 2026-11-19) — partly amended by I-1394; L37234
@@ -1288,3 +1288,4 @@ pointer, not a summary.
 - **I-1892** An agent's wrapper runs repose-agent-setup only when it is due: once per boot, and again after one of its inputs changed (the owner, 2026-12-02, ENG-350) — L40610
 - **I-1890** A new machine installs none of the laptop's tools, none of the project's script commands and no runtime pin, and `repose scan` is gone; the Claude plugin install stays, capped below the agents (the owner, 2026-12-02, ENG-347) — L40619
 - **I-1888** The public docs are a short page per task, the dashboard way beside the command, held there by a page and paragraph budget (the owner, 2026-12-02) — L40626
+- **I-1894** Hosts may be Azure AMD v7 (Dasv7 or Dalsv7), new hosts are AMD, and one host configuration loads the KVM module for the CPU it finds (owner's charge "any solution, base assumptions included", through the first-run conductor, 2026-12-02) — L40634

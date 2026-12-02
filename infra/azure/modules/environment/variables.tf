@@ -188,12 +188,12 @@ variable "join_tokens" {
 
 variable "host_size" {
   type        = string
-  description = "Azure VM size for hosts. Standard_D16s_v7 pre-launch, Standard_D64s_v7 at launch (DECISIONS I-14)."
+  description = "Azure VM size for hosts: Intel Dsv7 or AMD Dasv7 (DECISIONS I-14, I-1894). Each environment sets its own in its tfvars."
   default     = "Standard_D16s_v7"
 
   validation {
-    condition     = can(regex("^Standard_D[0-9]+(l|d|ld)?s_v[567]$", var.host_size))
-    error_message = "host_size must be an Intel Dsv5/Dsv6 size. AMD sizes carry an `a` (Da*, *as_v*) and have 50 to 90 percent nested-virtualization penalties; ARM sizes have none at all (docs/DESIGN.md §4)."
+    condition     = can(regex("^Standard_D[0-9]+((l|d|ld)?s_v[567]|al?s_v7)$", var.host_size))
+    error_message = "host_size must be an Intel Dsv5/Dsv6/Dsv7 size or an AMD Dasv7/Dalsv7 size. Older AMD sizes are unmeasured, AMD sizes with a local disk (a `d` before the `s`) do not install, and ARM sizes have no nested virtualization (docs/DESIGN.md §4, DECISIONS I-1894)."
   }
 }
 
@@ -260,9 +260,9 @@ variable "host_shapes" {
   validation {
     condition = alltrue([
       for shape in var.host_shapes :
-      shape.size == null || can(regex("^Standard_D[0-9]+(l|d|ld)?s_v[567]$", coalesce(shape.size, "")))
+      shape.size == null || can(regex("^Standard_D[0-9]+((l|d|ld)?s_v[567]|al?s_v7)$", coalesce(shape.size, "")))
     ])
-    error_message = "Every size in host_shapes must be an Intel Dsv5/Dsv6/Dsv7 size. AMD sizes carry an `a` (Da*, *as_v*) and have 50 to 90 percent nested-virtualization penalties; ARM sizes have no nested virtualization at all (docs/DESIGN.md §4)."
+    error_message = "Every size in host_shapes must be an Intel Dsv5/Dsv6/Dsv7 size or an AMD Dasv7/Dalsv7 size. Older AMD sizes are unmeasured, AMD sizes with a local disk (a `d` before the `s`) do not install, and ARM sizes have no nested virtualization at all (docs/DESIGN.md §4, DECISIONS I-1894)."
   }
 }
 

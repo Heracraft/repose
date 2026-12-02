@@ -203,12 +203,15 @@ in
     }
   ];
 
-  # KVM itself. On x86_64 the hosts are Intel (DESIGN §4), so it is the
-  # Intel module; on aarch64 KVM is built into the kernel (arm64's
-  # CONFIG_KVM is a bool, not a tristate), so there is nothing to load and
-  # /dev/kvm is there from boot (DECISIONS I-1374). A `kvm-intel` line on
-  # an aarch64 host would be one failed modprobe in every boot's journal.
-  boot.kernelModules = lib.optional pkgs.stdenv.hostPlatform.isx86_64 "kvm-intel" ++ [
+  # KVM itself is not in this list. An x86_64 host is Intel or AMD
+  # (DECISIONS I-1894), and the one configuration runs on both, so
+  # repose-kvm.service below loads the module for the CPU it finds. Both
+  # modules here would fail systemd-modules-load on every boot: the wrong
+  # vendor's module answers "Operation not supported" and the unit exits 1
+  # (measured on the AMD dev box, 2026-12-02). On aarch64 KVM is built into
+  # the kernel (arm64's CONFIG_KVM is a bool), so /dev/kvm is there from
+  # boot (DECISIONS I-1374).
+  boot.kernelModules = [
     "vhost_vsock"
     "vhost_net"
     "tun"
@@ -357,6 +360,44 @@ in
       # the metric to be the only witness.
       ExecStart = "${pkgs.runtimeShell} -c 'echo ${toString faultAround} > /sys/kernel/debug/fault_around_bytes'";
     };
+  };
+
+  # Nested virtualization in KVM on AMD, as kvm_intel has it on Intel by
+  # default. kvm_amd also defaults to 1; it is written out so a host does
+  # not depend on that default (DECISIONS I-1894). An option for a module
+  # that is not loaded is never read, so the line is inert on Intel.
+  boot.extraModprobeConfig = lib.mkIf pkgs.stdenv.hostPlatform.isx86_64 ''
+    options kvm_amd nested=1
+  '';
+
+  # The KVM module for this CPU: kvm_intel when the CPU has `vmx`, kvm_amd
+  # when it has `svm` (DECISIONS I-1894). Read from the CPU and not from a
+  # per-host setting, so a host's configuration cannot disagree with its
+  # Azure size, and a resize from one vendor to the other needs no switch.
+  # A CPU with neither is a VM without nested virtualization (Trusted
+  # Launch, or a size that does not nest): the unit fails and says so,
+  # instead of hostd failing on every guest with no /dev/kvm.
+  systemd.services.repose-kvm = lib.mkIf pkgs.stdenv.hostPlatform.isx86_64 {
+    description = "Load the KVM module for this CPU (I-1894)";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-modules-load.service" ];
+    before = [ "hostd.service" ];
+    path = [ pkgs.kmod pkgs.gnugrep ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      if grep -qw vmx /proc/cpuinfo; then
+        modprobe kvm_intel
+      elif grep -qw svm /proc/cpuinfo; then
+        modprobe kvm_amd
+      else
+        echo "repose-kvm: the CPU has neither vmx nor svm, so there is no KVM here: check the VM size and its security type (docs/DESIGN.md §4)" >&2
+        exit 1
+      fi
+      test -c /dev/kvm || { echo "repose-kvm: module loaded and /dev/kvm is missing" >&2; exit 1; }
+    '';
   };
 
   systemd.services.repose-kernel-check = {

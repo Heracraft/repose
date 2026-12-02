@@ -78,8 +78,9 @@ const (
 // I-735) and is bounded by memory alone, which
 // is what the derivation did before I-739; the bridge for such a host is
 // in the write path, where Register, Rotate and migration 0027 record
-// vcpus / 2 (DESIGN.md §4: every host is Intel with two threads per
-// core), so this reads one real number and the rule lives in one place.
+// vcpus / 2 (DESIGN.md §4: every host size, Intel Dsv7 or AMD Dasv7, has
+// two threads per core), so this reads one real number and the rule lives
+// in one place.
 func HostSeats(memBytes int64, cores int) int {
 	mem, cpu := hostCeilings(memBytes, cores, DutyCycle)
 	return min(mem, cpu)
@@ -143,8 +144,8 @@ func burstSeats(cores int, p float64) int {
 // `D128ls_v7` is 25 seats at a tail of 0.0344 and 26 at 0.0518), and
 // cancellation against 1 is the wrong way to spend that. n stays in the
 // low hundreds (the memory ceiling of the biggest Intel host Azure sells
-// is 184 seats), so the pmf's recurrence in float64 is exact enough and
-// nothing underflows.
+// is 184 seats; the biggest AMD one, a D160as_v7, is 78), so the pmf's
+// recurrence in float64 is exact enough and nothing underflows.
 func binomialTailAbove(n, k int, p float64) float64 {
 	if k >= n {
 		return 0

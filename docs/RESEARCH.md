@@ -55,6 +55,10 @@ verified and where. Update a section when a fact changes, and date the change.
   optimised for nested VMs on EPYC". An Azure fix was promised December 2022;
   the issue is still open. Prefer Intel SKUs and benchmark before committing.
   https://github.com/cloud-hypervisor/cloud-hypervisor/issues/4827
+  Superseded for v7 on 2026-12-02 (DECISIONS I-1894): on Azure AMD v7
+  (Turin) a nested guest beside ten busy neighbours stalls far less than
+  on Intel v7, sleep p99 0.23-0.74 ms against 69-96 ms
+  (`docs/reports/2026-12-02-guest-speed.md`).
 - Evidence it is production-viable: Microsoft's own AKS Pod Sandboxing is
   Kata plus Cloud Hypervisor nested inside Azure VMs ("any Gen2 size that
   supports nested virtualization"), GA docs updated November 2025.
@@ -89,8 +93,9 @@ Dsv6 has no local disk. Lsv3 is Ice Lake with 8x NVMe and about 50 percent
 more expensive. Spot for D64s_v5 was about $0.65/h. The design (DECISIONS
 R2-17) chose D64s_v5 with a managed data disk; D64ds_v5 is the candidate if
 hot overlay data moves to local SSD later. The dev box this repo is developed
-on is a `Standard_D8alds_v7` (AMD) in `eastus`, which is the family to avoid
-for hosts.
+on is a `Standard_D8alds_v7` (AMD) in `eastus`. AMD v7 is a host family
+since I-1894, but not this size: its local disk fails the installer's disk
+check.
 
 ### 2a. What this subscription may actually deploy in East US (2026-09-20, DECISIONS I-39)
 

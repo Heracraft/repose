@@ -1,4 +1,4 @@
-# One repose host: an Intel Dsv5 VM with no public IP, a Premium SSD v2 data
+# One repose host: an Azure Intel or AMD v7 VM with no public IP, a Premium SSD v2 data
 # disk that becomes vg-guests, and NixOS installed over the Ubuntu image.
 #
 # docs/DESIGN.md §4, docs/interfaces/host-conventions.md,
@@ -103,8 +103,8 @@ resource "azurerm_linux_virtual_machine" "main" {
       error_message = "Host ${var.name}: security_type must be Standard; Trusted Launch and Confidential VMs disable nested virtualization (docs/DESIGN.md §4)."
     }
     precondition {
-      condition     = can(regex("^Standard_D[0-9]+(l|d|ld)?s_v[567]$", var.size))
-      error_message = "Host ${var.name}: size ${var.size} is not an Intel Dsv5/v6/v7 size. AMD (Da*, *as_v*) and ARM sizes have no usable nested virtualization (docs/DESIGN.md §4, DECISIONS I-14)."
+      condition     = can(regex("^Standard_D[0-9]+((l|d|ld)?s_v[567]|al?s_v7)$", var.size))
+      error_message = "Host ${var.name}: size ${var.size} is not a host size: an Intel Dsv5/v6/v7 size, or an AMD Dasv7/Dalsv7 size. Older AMD sizes are unmeasured, AMD sizes with a local disk do not install, and ARM sizes have no usable nested virtualization (docs/DESIGN.md §4, DECISIONS I-1894)."
     }
     precondition {
       condition     = var.zone != null
@@ -192,7 +192,9 @@ module "install" {
   # host that registers and then refuses every placement.
   post_install_commands = [
     "test -e /dev/kvm || { echo 'no /dev/kvm on ${var.name}: wrong VM size or security_type (docs/DESIGN.md §4)' >&2; exit 1; }",
-    "test \"$(cat /sys/module/kvm_intel/parameters/nested)\" = Y || { echo 'nested virtualization disabled on ${var.name}' >&2; exit 1; }",
+    # kvm_intel on Intel says Y, kvm_amd on AMD says 1; only one is loaded
+    # (nix/hosts/kernel.nix, repose-kvm.service; DECISIONS I-1894).
+    "case \"$(cat /sys/module/kvm_intel/parameters/nested /sys/module/kvm_amd/parameters/nested 2>/dev/null)\" in Y|1) ;; *) echo 'nested virtualization disabled on ${var.name}' >&2; exit 1 ;; esac",
     "test -e ${var.data_disk_device} || { echo 'data disk pool ${var.data_disk_device} missing on ${var.name}' >&2; exit 1; }",
     # A join token is single use and is spent inside the api transaction that
     # records the registration, so an install that reaches the api and then
