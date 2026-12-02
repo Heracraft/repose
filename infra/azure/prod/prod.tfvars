@@ -22,15 +22,15 @@ zone                = "1"
 # throughput are billed, so raising them is the owner's call. Raising mbps is
 # also the only lever on the guest park's budget (DECISIONS I-786).
 #
-# 2026-11-27, owner: host-02 scaled down from Standard_D64s_v7 to
-# Standard_D32s_v7 for the pre-launch runway (ENG-262). Nobody is buying yet
-# and every machine was stopped, so the halved VM saves about $51 a day. It
-# still fits the owner's usual four running plus seven large. Move back to
-# D64s_v7 (and azure-d64s-v7) before launch; after either resize run
-# `repose-admin hosts add --name host-02 --reissue` and re-register so the
-# api's sku, mem_bytes and seats follow (RUNBOOK, I-1076).
-host_size           = "Standard_D32s_v7"
-host_class          = "azure-d32s-v7"
+# 2026-12-02, owner: the fleet is AMD (DECISIONS I-1894). host-03, a
+# Standard_D32as_v7, took every project from host-02, the Intel D32s_v7, and
+# host-02 was destroyed the same day, so the fallback is host-03's shape. The
+# 32-vCPU size is still the pre-launch runway (ENG-262); before launch move to
+# D64as_v7 (and azure-d64as-v7), then run `repose-admin hosts add --name
+# host-03 --reissue` and re-register so the api's sku, mem_bytes and seats
+# follow (RUNBOOK, I-1076).
+host_size           = "Standard_D32as_v7"
+host_class          = "azure-d32as-v7"
 host_data_disk_gb   = 2048
 host_os_disk_gb     = 512
 host_data_disk_iops = 16000
@@ -66,9 +66,8 @@ manage_dns = false
 # Hosts are added one at a time; see infra/README.md. Each production host
 # has its own nixosConfigurations attribute (nix/hosts/<name>.nix, DECISIONS
 # I-40); the join token goes in prod.local.tfvars.
-hosts = ["host-02", "host-03"]
+hosts = ["host-03"]
 host_flake_attrs = {
-  host-02 = "host-02"
   host-03 = "host-03"
 }
 
@@ -88,12 +87,7 @@ host_flake_attrs = {
 # and the RUNBOOK says how; the OS disk is inline on the VM resource, has no
 # grow procedure, and changing it later is a plan against a live host. $38 a
 # month at the P15 to P20 step.
-host_shapes = {
-  host-03 = {
-    size  = "Standard_D32as_v7"
-    class = "azure-d32as-v7"
-  }
-}
+host_shapes = {}
 
 # repose-prod holds the fleet and nothing else, so the inventory check in
 # modules/environment/inventory.tf speaks on every plan here (DECISIONS
