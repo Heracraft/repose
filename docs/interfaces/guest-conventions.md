@@ -1141,10 +1141,12 @@ survive a stop, a reboot and a move to another host:
 | `fire-payload` | the file `repose triggers fire --payload` writes over SSH, which the runner copies into the run's directory. The one path the api will accept as a `payload_path` |
 | `runs/<run_id>/payload` | the event's bytes, at most the 1 MiB body cap |
 | `runs/<run_id>/headers.json` | the delivery's headers, a JSON object; never `Repose-Webhook-URL`, which carries the route's token |
+| `runs/<run_id>/prompt` | the prompt the run's agent was started with: the trigger's prompt file as it was at the fire, then the event note (I-1896). The window's shell reads it into the agent's argument (I-1904), so every run that starts an agent has one, `dev`'s and `0600` |
 | `runs/<run_id>/gate.err` | the gate's last 200 bytes of stderr, when it wrote any. The run's row carries the last line only, so this is where a gate is debugged with `repose triggers fire --dry-run` |
 
 One payload is kept per run the api keeps, so 20 a trigger and 20 MiB at
-the body cap, oldest dropped first (I-1262). A snapshot holds them, so a
+the body cap, oldest dropped first (I-1262), with each run's prompt, at
+most 64 KB and the note. A snapshot holds them, so a
 restore brings a provider's old bodies and their signature headers back
 with the volume.
 
