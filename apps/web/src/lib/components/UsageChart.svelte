@@ -74,7 +74,9 @@
 	);
 	let hp = $derived(hover !== undefined ? reported[hover] : undefined);
 	/** The mark's y, when it is inside the scale and below its top. */
-	let markY = $derived(mark && mark.v > 0 && mark.v < max ? Math.round(y(mark.v)) + 0.5 : undefined);
+	let markY = $derived(
+		mark && mark.v > 0 && mark.v < max ? Math.round(y(mark.v)) + 0.5 : undefined
+	);
 
 	function onMove(e: PointerEvent) {
 		const box = (e.currentTarget as SVGElement).getBoundingClientRect();
@@ -154,7 +156,14 @@
 					{/if}
 				{/each}
 				{#if markY !== undefined && mark}
-					<line class="mark-line" data-testid="chart-mark" x1="0" x2={width} y1={markY} y2={markY} />
+					<line
+						class="mark-line"
+						data-testid="chart-mark"
+						x1="0"
+						x2={width}
+						y1={markY}
+						y2={markY}
+					/>
 				{/if}
 				{#each runs as run, i (i)}
 					{#if run.r.length > 1}<path d={run.line} class="line" />{/if}
@@ -177,7 +186,10 @@
 				class="tip"
 				data-testid="chart-tip"
 				bind:clientWidth={tipW}
-				style="left: {Math.min(Math.max(x(hp.t), tipW / 2), Math.max(width - tipW / 2, tipW / 2))}px"
+				style="left: {Math.min(
+					Math.max(x(hp.t), tipW / 2),
+					Math.max(width - tipW / 2, tipW / 2)
+				)}px"
 				aria-live="polite"
 			>
 				<span class="tip-when">{when(hp.t)}</span>
