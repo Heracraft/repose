@@ -105,7 +105,7 @@ describe('the line the agent gets about its event', () => {
 	// required and prints the word `undefined` in its place (reported
 	// with apps/web/src/lib/triggers.ts eventNote). Drop `.fails` when it
 	// has the form.
-	it.fails('names the event’s file alone, and no headers file, when there is none', () => {
+	it('names the event’s file alone, and no headers file, when there is none', () => {
 		const note = eventNote as (payload: string, headers?: string) => string;
 		const both = note(run.payload, run.headers);
 		// What the two-file line says between the two paths introduces the

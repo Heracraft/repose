@@ -233,8 +233,10 @@
 				: 'Same event as an earlier run';
 			return r.skips && r.skips > 1 ? `${base} (${r.skips} deliveries)` : base;
 		}
-		const base = r.summary || reasonSentence(r.reason);
-		const said = base ? base.charAt(0).toUpperCase() + base.slice(1) : '';
+		// The agent's summary is shown as it wrote it; only repose's own
+		// reason sentence, lower case in the shared table, is capitalised.
+		const reason = reasonSentence(r.reason);
+		const said = r.summary || (reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : '');
 		return r.skips && r.skips > 1 ? `${said} (${r.skips} events)` : said;
 	}
 
@@ -296,6 +298,8 @@
 						<span class="hk-badge" class:hk-badge--ok={t.enabled} data-testid="trigger-status"
 							>{statusWord(t)}</span
 						>
+					{:else}
+						<span class="hk-badge hk-badge--ok" data-testid="trigger-status">Active</span>
 					{/if}
 				</div>
 				<div class="actions">

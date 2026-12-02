@@ -91,7 +91,9 @@ $ repose triggers add deploy --route github \
 
 **Check the gate only** on a run's details (`repose triggers fire deploy --payload ev.json --dry-run`) runs the gate and starts no agent.
 
-Providers retry, and each run costs you an agent run. `--dedupe header:X-GitHub-Delivery` (**Duplicates** on the dashboard) skips an event you already ran in the last 24 hours. The skipped run names the run it repeats. To run the same event again on purpose, use **Run again with this event** in a run's details (`repose triggers fire deploy --run RUN`).
+Providers retry, and each run costs you an agent run. `--dedupe header:X-GitHub-Delivery` (**Duplicates** on the dashboard) skips an event you already ran in the last 24 hours. The skipped run names the run it repeats.
+
+To run the same event again on purpose, use **Run again with this event** in a run's details (`repose triggers fire deploy --run RUN`).
 
 ## What ran
 
