@@ -59,6 +59,21 @@ func (f *Fake) setGhMode(u *userRec, mode string) {
 	u.GhMode = mode
 }
 
+// setGhAutomatic sets the App mode automatic grant switch (I-1908);
+// turning it off ends the account's live automatic grants.
+func (f *Fake) setGhAutomatic(u *userRec, on bool) {
+	if !on && !u.GhAutomaticOff {
+		ids := map[string]bool{}
+		for _, c := range f.cstate().byUser[u.ID] {
+			if c.Kind == string(cn.KindGitHub) {
+				ids[c.ID] = true
+			}
+		}
+		f.endGrants(func(g *FakeGrant) bool { return ids[g.ConnectorID] && g.GrantedVia == cn.ViaAutomatic }, cn.EndRevoked)
+	}
+	u.GhAutomaticOff = !on
+}
+
 // ghModeOff refuses a grant of a GitHub connector outside app mode.
 func (f *Fake) ghModeOff(c *FakeConnector) *apiError {
 	if c.Kind != string(cn.KindGitHub) {

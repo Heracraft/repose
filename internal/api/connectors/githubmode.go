@@ -24,9 +24,17 @@ const (
 	GitHubModeNone  = "none"
 )
 
-// setGitHubApp is a connect's switch to the App.
+// setGitHubApp is a connect's switch to the App, audited as a switch in
+// Settings is (DECISIONS I-1908).
 func setGitHubApp(ctx context.Context, tx db.Tx, userID uuid.UUID) error {
-	_, err := tx.Exec(ctx, "update users set github_mode = 'app' where id = $1", userID)
+	var old string
+	if err := tx.QueryRow(ctx, "select github_mode from users where id = $1 for update", userID).Scan(&old); err != nil || old == GitHubModeApp {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "update users set github_mode = 'app' where id = $1", userID); err != nil {
+		return err
+	}
+	_, err := store.Audit(ctx, tx, "user:"+userID.String(), "github_mode", userID.String(), map[string]any{"from": old, "to": GitHubModeApp, "by": "connect"})
 	return err
 }
 
@@ -52,7 +60,7 @@ func (s *Service) githubModeOn(ctx context.Context, userID uuid.UUID) error {
 
 // SetGitHubMode is PATCH /me's github.mode. The App needs a working
 // GitHub connector. Leaving it ends every live GitHub grant; entering it
-// issues each running machine's default grant now rather than at the
+// issues each running machine's automatic grant now rather than at the
 // next tick.
 func (s *Service) SetGitHubMode(ctx context.Context, userID uuid.UUID, mode string) error {
 	switch mode {
@@ -91,42 +99,81 @@ func (s *Service) SetGitHubMode(ctx context.Context, userID uuid.UUID, mode stri
 		return s.endGrants(ctx, cn.EndRevoked, "c.user_id = $1 and c.kind = 'github'", userID)
 	}
 	if mode == GitHubModeApp {
-		if on, err := s.Enabled(ctx, userID); err != nil || !on {
+		return s.issueGitHubAutomaticAll(ctx, userID)
+	}
+	return nil
+}
+
+// SetGitHubAutomatic is PATCH /me's github.automatic (DECISIONS I-1908):
+// whether App mode gives each machine its own repository without asking.
+// Turning it off ends every live automatic grant; turning it on issues
+// them now rather than at the next tick.
+func (s *Service) SetGitHubAutomatic(ctx context.Context, userID uuid.UUID, on bool) error {
+	var old bool
+	err := db.InTx(ctx, s.Pool, func(tx db.Tx) error {
+		if err := tx.QueryRow(ctx, "select github_automatic from users where id = $1 for update", userID).Scan(&old); err != nil {
 			return err
 		}
-		rows, err := s.Pool.Query(ctx, "select id, guest_id from projects where user_id = $1 and state = 'running' and guest_id is not null and destroyed_at is null", userID)
-		if err != nil {
+		if old == on {
+			return nil
+		}
+		if _, err := tx.Exec(ctx, "update users set github_automatic = $2 where id = $1", userID, on); err != nil {
 			return err
 		}
-		type proj struct{ id, guest uuid.UUID }
-		var ps []proj
-		for rows.Next() {
-			var p proj
-			if rows.Scan(&p.id, &p.guest) == nil {
-				ps = append(ps, p)
-			}
+		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "github_automatic", userID.String(), map[string]any{"from": old, "to": on})
+		return err
+	})
+	if err != nil || old == on {
+		return err
+	}
+	s.log().Info("github automatic changed", "event", "github_automatic", "to", on)
+	if !on {
+		return s.endGrants(ctx, cn.EndRevoked, "c.user_id = $1 and c.kind = 'github' and g.granted_via = '"+cn.ViaAutomatic+"'", userID)
+	}
+	return s.issueGitHubAutomaticAll(ctx, userID)
+}
+
+// issueGitHubAutomaticAll issues the automatic grant of each running
+// machine of the account now.
+func (s *Service) issueGitHubAutomaticAll(ctx context.Context, userID uuid.UUID) error {
+	if on, err := s.Enabled(ctx, userID); err != nil || !on {
+		return err
+	}
+	rows, err := s.Pool.Query(ctx, "select id, guest_id from projects where user_id = $1 and state = 'running' and guest_id is not null and destroyed_at is null", userID)
+	if err != nil {
+		return err
+	}
+	type proj struct{ id, guest uuid.UUID }
+	var ps []proj
+	for rows.Next() {
+		var p proj
+		if rows.Scan(&p.id, &p.guest) == nil {
+			ps = append(ps, p)
 		}
-		rows.Close()
-		for _, p := range ps {
-			if err := s.issueGitHubDefault(ctx, userID, p.id, p.guest, 0); err != nil {
-				s.log().Warn("github default grant not issued", "event", "connector_grant_issue", "project_id", p.id.String(), "err", err.Error())
-			}
+	}
+	rows.Close()
+	for _, p := range ps {
+		if err := s.issueGitHubAutomatic(ctx, userID, p.id, p.guest, 0); err != nil {
+			s.log().Warn("github automatic grant not issued", "event", "connector_grant_issue", "project_id", p.id.String(), "err", err.Error())
 		}
 	}
 	return nil
 }
 
-// issueGitHubDefault is App mode's default grant (DECISIONS I-1874): a
-// machine may push to its own project's repository without asking. A
-// machine with no GitHub remote gets nothing without asking (I-1882): its
-// agent asks, and the question says it reaches every repository. It is
-// issued like a standing grant, only when the
-// machine has no live grant of that connector lasting past renewBefore,
-// so an agent's wider grant is never cut short and the default comes back
-// when it ends. A remote no GitHub connector reaches gets none.
-func (s *Service) issueGitHubDefault(ctx context.Context, userID, projectID, gid uuid.UUID, renewBefore time.Duration) error {
-	mode, err := githubMode(ctx, s.Pool, userID)
-	if err != nil || mode != GitHubModeApp {
+// issueGitHubAutomatic is App mode's automatic grant (DECISIONS I-1874,
+// I-1908; "default grant" before): a machine may push to its own
+// project's repository without asking, while the account's
+// github_automatic is on. A machine with no GitHub remote gets nothing
+// without asking (I-1882): its agent asks, and the question says it
+// reaches every repository. It is renewed like a standing grant but
+// recorded as automatic, only when the machine has no live grant of that
+// connector lasting past renewBefore, so an agent's wider grant is never
+// cut short and the automatic one comes back when it ends. A remote no
+// GitHub connector reaches gets none.
+func (s *Service) issueGitHubAutomatic(ctx context.Context, userID, projectID, gid uuid.UUID, renewBefore time.Duration) error {
+	var mode string
+	var automatic bool
+	if err := s.Pool.QueryRow(ctx, "select github_mode, github_automatic from users where id = $1", userID).Scan(&mode, &automatic); err != nil || mode != GitHubModeApp || !automatic {
 		return err
 	}
 	var remote *string
@@ -189,6 +236,6 @@ func (s *Service) issueGitHubDefault(ctx context.Context, userID, projectID, gid
 		scope = "viewer"
 	}
 	_, err = s.Issue(ctx, IssueInput{UserID: userID, ConnectorID: pick.id, ProjectID: projectID, Scope: scope, DurationS: cn.MaxGrantSeconds,
-		Via: cn.ViaStanding, Actor: "system", Replaces: renewBefore > 0, GitHubRepo: repo})
+		Via: cn.ViaAutomatic, Actor: "system", Replaces: renewBefore > 0, GitHubRepo: repo})
 	return err
 }

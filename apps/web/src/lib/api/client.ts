@@ -168,6 +168,8 @@ export const patchMe = (body: {
 	 * `repose github setup` alone. */
 	github?: {
 		mode?: GitHubMode;
+		/** App mode gives each machine its own repository without asking (I-1908). */
+		automatic?: boolean;
 		login_copy?: boolean;
 		token_expires_at?: string | null;
 	};

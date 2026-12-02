@@ -48,8 +48,8 @@ test('GitHub connects through the App install', async ({ page }) => {
 	await page.goto('/connectors');
 	await page.getByTestId('connect-github').click();
 	await expect(page).toHaveURL('/connectors/connect/github');
-	await expect(page.getByRole('heading', { name: 'Connect GitHub' })).toBeVisible();
-	await expect(page.getByLabel('Token')).toHaveCount(0);
+	// No form: the install happens on GitHub.
+	await expect(page.locator('main input')).toHaveCount(0);
 	await shots(page, 'connect-github');
 
 	// The button asks for the install URL and goes to GitHub with a state.
@@ -64,9 +64,7 @@ test('GitHub connects through the App install', async ({ page }) => {
 	expect(state).toMatch(/^[0-9a-f-]{36}$/);
 
 	// GitHub sends another GitHub user's code: refused, nothing kept.
-	await page.goto(
-		`/connectors/connect/github?installation_id=4242&code=other-user&state=${state}`
-	);
+	await page.goto(`/connectors/connect/github?installation_id=4242&code=other-user&state=${state}`);
 	await expect(page.getByTestId('connect-error')).toBeVisible();
 	await shots(page, 'connect-github-refused');
 	expect((await api('/me/connectors/github')).status).toBe(404);
@@ -92,8 +90,8 @@ test('GitHub connects through the App install', async ({ page }) => {
 	await expect(page).toHaveURL('/connectors/github');
 	await expect(page.getByRole('heading', { name: 'github', exact: true })).toBeVisible();
 	await expect(page.getByText('acme', { exact: true })).toBeVisible();
-	await expect(page.getByRole('link', { name: 'Change repositories' })).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Change details' })).toHaveCount(0);
+	await expect(page.getByTestId('change-repos')).toBeVisible();
+	await expect(page.getByTestId('change-details')).toHaveCount(0);
 	await shots(page, 'github');
 	// Back from a change made on GitHub, with no code: refreshed.
 	await page.goto('/connectors/connect/github?installation_id=4242&setup_action=update');
@@ -138,7 +136,7 @@ test('GitHub connects through the App install', async ({ page }) => {
 
 test('Cloudflare connects with an account id and a token', async ({ page }) => {
 	await page.goto('/connectors/connect/cloudflare');
-	await expect(page.getByRole('heading', { name: 'Connect Cloudflare' })).toBeVisible();
+	await expect(page.locator('main h1')).toBeVisible();
 	await page.getByLabel('Account id').fill('not-an-id');
 	await page.getByLabel('Token').fill('cf-tok');
 	await page.getByRole('button', { name: 'Connect' }).click();
@@ -167,14 +165,14 @@ test('Azure shows each scope its federated credential', async ({ page }) => {
 	await expect(setup).toContainText('api://AzureADTokenExchange');
 	await expect(setup).toContainText('repose:connector:');
 	await shots(page, 'azure-setup', setup);
-	await page.getByRole('button', { name: 'Change details' }).click();
+	await page.getByTestId('change-details').click();
 	await expect(page.getByLabel('viewer client id')).toBeVisible();
 	await expect(page.getByLabel('editor client id')).toBeVisible();
 });
 
 test('GCP shows each scope its principal', async ({ page }) => {
 	await page.goto('/connectors/connect/gcp');
-	await expect(page.getByRole('heading', { name: 'Connect Google Cloud' })).toBeVisible();
+	await expect(page.locator('main h1')).toBeVisible();
 	await page.getByLabel('Workload identity provider').fill('projects/123/pools');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page.getByTestId('connect-error')).toBeVisible();
@@ -194,13 +192,13 @@ test('GCP shows each scope its principal', async ({ page }) => {
 	await expect(setup).toContainText('--attribute-condition=');
 	await shots(page, 'gcp-setup', setup);
 	// A scope's service account can be added after connect.
-	await page.getByRole('button', { name: 'Change details' }).click();
+	await page.getByTestId('change-details').click();
 	await expect(page.getByLabel('editor service account')).toBeVisible();
 });
 
 test('Coolify connects with MCP off and says how to get tools', async ({ page }) => {
 	await page.goto('/connectors/connect/coolify');
-	await page.getByText('More options').click();
+	await page.locator('main summary').click();
 	await page.getByLabel('Name').fill('coolify-nomcp');
 	await page.getByLabel('Coolify address').fill('https://nomcp.example.com');
 	await page.getByLabel('Token').fill('cool-tok-2');

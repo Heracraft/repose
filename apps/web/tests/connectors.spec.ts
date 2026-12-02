@@ -69,12 +69,12 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	created.push(p2.id);
 
 	await page.goto('/connectors');
-	await expect(page.getByRole('heading', { name: 'Connectors', exact: true })).toBeVisible();
+	await expect(page.locator('main h1')).toBeVisible();
 	await expect(page.getByTestId('connectors')).toHaveCount(0);
 
 	// Coolify: a bad token is refused under the form and nothing is kept.
 	await page.getByTestId('connect-coolify').click();
-	await expect(page.getByRole('heading', { name: 'Connect Coolify' })).toBeVisible();
+	await expect(page).toHaveURL('/connectors/connect/coolify');
 	await page.getByLabel('Coolify address').fill('https://dash.example.com');
 	await page.getByLabel('Token').fill('bad-token');
 	await page.getByRole('button', { name: 'Connect' }).click();
@@ -104,7 +104,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await shots(page, 'connect-aws');
 	await page.getByRole('button', { name: 'Connect' }).click();
 	await expect(page).toHaveURL('/connectors/aws');
-	await expect(page.getByTestId('connector-broken')).toContainText('Not set up yet');
+	await expect(page.getByTestId('connector-broken')).toHaveAttribute('data-reason', 'setup');
 	const setup = page.getByTestId('connector-setup');
 	await expect(setup).toContainText('repose:connector:');
 	await expect(setup).toContainText('AssumeRoleWithWebIdentity');
@@ -197,7 +197,10 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(card).toContainText('coolify-prod');
 	await card.getByRole('button', { name: 'Grant…' }).first().click();
 	await card.getByRole('button', { name: 'Grant', exact: true }).click();
-	await expect(card.getByTestId('project-connector-coolify-prod')).toContainText('Granted');
+	await expect(card.getByTestId('project-connector-coolify-prod')).toHaveAttribute(
+		'data-grant',
+		'live'
+	);
 	await shots(page, 'project-card', card);
 
 	// Live grants on the connector's page, revoke there, the history.
@@ -205,7 +208,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(page.getByTestId('live-grants')).toContainText(p.name);
 	await shots(page, 'live-grants', page.getByTestId('live-grants'));
 	await page.getByTestId('live-grants').getByRole('button', { name: 'Revoke' }).click();
-	await expect(page.getByTestId('grant-history')).toContainText('revoked');
+	await expect(page.getByTestId('grant-history').locator('li[data-end="revoked"]')).toHaveCount(1);
 
 	// Broken, with its fix.
 	await admin('/connector', { name: 'coolify-prod', broken: true });
@@ -242,7 +245,7 @@ test('connect, manage and disconnect connectors, grants and the project card', a
 	await expect(row.getByTestId('question-grant')).toContainText('grafana');
 	await shots(page, 'grant-question', row);
 	await row.getByTestId('question-grant-yes').click();
-	await expect(page.getByText('Granted grafana').first()).toBeVisible();
+	await expect(page.locator(`[data-qid="${q.id}"][data-state="answered"]`).first()).toBeVisible();
 
 	// Disconnect with its confirm; tokens the provider would not revoke are
 	// named, and Disconnect anyway goes.

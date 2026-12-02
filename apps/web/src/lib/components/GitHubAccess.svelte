@@ -22,6 +22,10 @@
 	let ghToken = $state<'yes' | 'no' | 'unknown'>('unknown');
 	let ghMode = $state<GitHubMode>('login');
 	let savingMode = $state(false);
+	// App mode gives each machine its own repository without asking
+	// unless this is off (I-1908).
+	let ghAutomatic = $state(true);
+	let savingAutomatic = $state(false);
 	let ghConnectors = $derived(connectors?.filter((c) => c.kind === 'github'));
 
 	const GH_MODES: { value: GitHubMode; label: string; means: string }[] = [
@@ -54,9 +58,13 @@
 	}
 
 	const modeOf = (m: Me) => m.github?.mode ?? (m.github?.login_copy === false ? 'none' : 'login');
+	const automaticOf = (m: Me) => m.github?.automatic !== false;
 
 	onMount(async () => {
-		if (me) ghMode = modeOf(me);
+		if (me) {
+			ghMode = modeOf(me);
+			ghAutomatic = automaticOf(me);
+		}
 		// The account's secrets say whether a token is there; its value
 		// never leaves the api, and the name is all this needs.
 		const [fresh, secrets] = await Promise.allSettled([getMe(), listAccountSecrets()]);
@@ -64,6 +72,7 @@
 			me = fresh.value;
 			billingStore.setMe(me);
 			ghMode = modeOf(me);
+			ghAutomatic = automaticOf(me);
 		}
 		ghToken =
 			secrets.status === 'fulfilled'
@@ -103,6 +112,21 @@
 			savingMode = false;
 		}
 	}
+
+	async function setAutomatic(next: boolean) {
+		const was = ghAutomatic;
+		ghAutomatic = next;
+		savingAutomatic = true;
+		try {
+			me = await patchMe({ github: { automatic: next } });
+			billingStore.setMe(me);
+		} catch (err) {
+			ghAutomatic = was;
+			toastApiError(err, 'Could not save the GitHub setting.');
+		} finally {
+			savingAutomatic = false;
+		}
+	}
 </script>
 
 {#if me}
@@ -134,6 +158,19 @@
 					</label>
 				{/each}
 			</div>
+			{#if ghMode === 'app'}
+				<label class="hk-check gh-mode" data-testid="gh-automatic">
+					<input
+						type="checkbox"
+						checked={ghAutomatic}
+						disabled={savingAutomatic}
+						onchange={(e) => setAutomatic(e.currentTarget.checked)}
+					/>
+					<span class="gh-mode-name"
+						>Each machine can push to its own repository without asking</span
+					>
+				</label>
+			{/if}
 			{#if ghConnectors && ghConnectors.length > 0}
 				<p class="consequence" data-testid="gh-connectors">
 					GitHub connector:
