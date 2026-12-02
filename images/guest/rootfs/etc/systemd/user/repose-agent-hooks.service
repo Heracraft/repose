@@ -1,7 +1,10 @@
 # The opencode plugin, the Gemini extension and the Antigravity plugin at
-# login (agents.nix; Antigravity, I-1760).
+# login (agents.nix; Antigravity, I-1760), and Claude Code's setup, so its
+# first start after a boot has nothing to do (I-1892). An agent's wrapper
+# runs its setup again only when an input changed since
+# (/etc/repose/agent-setup-due.sh).
 [Unit]
-Description=repose: install the opencode plugin, the Gemini extension and the Antigravity plugin
+Description=repose: set up Claude Code, the opencode plugin, the Gemini extension and the Antigravity plugin
 ConditionUser=dev
 DefaultDependencies=no
 Conflicts=shutdown.target
@@ -9,6 +12,7 @@ Before=shutdown.target
 
 [Service]
 Type=oneshot
+ExecStart=-/usr/local/bin/repose-agent-setup claude
 ExecStart=/usr/local/bin/repose-agent-setup opencode
 ExecStart=/usr/local/bin/repose-agent-setup gemini
 ExecStart=/usr/local/bin/repose-agent-setup antigravity

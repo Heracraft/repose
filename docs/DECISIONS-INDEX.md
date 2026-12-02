@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1252 entries.
+1253 entries.
 
 ## Scope
 
@@ -335,7 +335,7 @@ pointer, not a summary.
 - **I-256** Vercel and portless stay menu entries, voice mode is not a repose feature, and a quick path to production stays deferred — 2026-09-25; L6239
 - **I-257** The terms say a machine is not for serving production traffic to others — 2026-09-25; L6261
 - **I-252** `repose paste` sends the laptop's clipboard image to the guest and pastes its path; one direction, no socket — 2026-09-25; partly superseded by I-280; L6277
-- **I-250** Claude Code in a guest starts in `bypassPermissions` unless the user set another default — 2026-09-25; amended by I-546; L6326
+- **I-250** Claude Code in a guest starts in `bypassPermissions` unless the user set another default — 2026-09-25; amended by I-546; amended by I-1892; L6326
 - **I-251** cloudflared is a menu entry in group `deploy` — 2026-09-25; partly reversed by I-1246; L6378
 - **I-253** Any number of agent windows in one guest, and `repose run --worktree` puts one in its own git worktree beside the checkout — 2026-09-25; partly superseded by I-342; amended by I-509; L6393
 - **I-254** `repose fork`: one snapshot, N new projects created in one api transaction, each its own machine — 2026-09-25; amended by I-701; superseded by I-1082; L6443
@@ -346,7 +346,7 @@ pointer, not a summary.
 - **I-263** Submodules travel with the sync, their commits bundled from the laptop like the superproject's — 2026-09-26; amended by I-712; L6648
 - **I-260** `repose resize --size` changes a project's class, and every start carries the class to the host — 2026-09-26; partly amended by I-595; L6709
 - **I-261** `repose open` reaches a server on `::1`, and `open --desktop` picks a free laptop port — 2026-09-26; L6754
-- **I-259** Agents start in the checkout's dev environment — 2026-09-26; partly amended by I-483; amended by I-488; L6780
+- **I-259** Agents start in the checkout's dev environment — 2026-09-26; partly amended by I-483; amended by I-488; amended by I-1892; L6780
 - **I-264** tmux passes modified keys, OSC 8 links and passthrough to the laptop's terminal — 2026-09-26; partly amended by I-515; L6827
 - **I-265** Ruby and Java pins are installed like the Node pin; Rails' native gem libraries are in the base — 2026-09-26; L6861
 - **I-266** mosh is not offered — 2026-09-26; L6910
@@ -563,7 +563,7 @@ pointer, not a summary.
 - **I-548** The guide and docs say which Playwright browsers a guest has — 2026-10-06; L13268
 - **I-553** Platform MCP servers reach every agent through the agent's own layer beneath the user's file — 2026-10-06; amended by I-1148; amended by I-1846; L13284
 - **I-554** pi moves to 1.0.4 for built-in MCP — 2026-10-06; L13355
-- **I-555** repose keeps one MCP list per machine and renders it into each agent's own config — 2026-10-06; amended by I-558; amended by I-1846; L13385
+- **I-555** repose keeps one MCP list per machine and renders it into each agent's own config — 2026-10-06; amended by I-558; amended by I-1846; amended by I-1892; L13385
 - **I-556** `run` and `attach` carry the laptop's Claude Code MCP servers, with credentials replaced by secret references — 2026-10-06; amended by I-1848; L13520
 - **I-557** `repose mcp forward` runs laptop-bound MCP servers through a guest shim that answers for an absent laptop — 2026-10-06; amended by I-1846; L13633
 - **I-558** `repose mcp list` shows each MCP server on a machine, where it came from and which agents have it — 2026-10-06; amended by I-1848; L13749
@@ -1284,3 +1284,4 @@ pointer, not a summary.
 - **I-1880** Connectors and Hosts are places of the dashboard of their own; GitHub access is a section of Connectors; Settings keeps what is set once; a row's hover fill hangs 10px past its text, under a mouse only (the owner, 2026-12-01) — L40581
 - **I-1882** A GitHub grant reaches the project's own repository, a machine with no GitHub remote gets nothing without asking, and one grant GitHub refuses never breaks the connector (the owner, 2026-12-02) — L40590
 - **I-1884** A destroyed project keeps its name in a connector's grant history, and its standing grant leaves the connector (the owner, 2026-12-02) — L40598
+- **I-1892** An agent's wrapper runs repose-agent-setup only when it is due: once per boot, and again after one of its inputs changed (the owner, 2026-12-02, ENG-350) — L40604

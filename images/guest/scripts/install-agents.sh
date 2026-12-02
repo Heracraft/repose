@@ -49,7 +49,7 @@ fi'
     extra=$(cat "$(dirname "$0")/codex-daemon.sh")
   fi
   cat > "$bin/$name" <<EOF
-#!/usr/bin/env bash
+#!/bin/bash
 # repose wrapper for $name (guest-conventions.md "Agent wrappers").
 if [ -n "\${TMUX:-}" ]; then
   export TERM=tmux-256color
@@ -60,7 +60,13 @@ if [ -r /etc/profile.d/repose.sh ]; then
 fi
 export REPOSE_HOOK_AGENT=$name
 export HERDR_AGENT=$name
-/usr/local/bin/repose-agent-setup $name || true
+# Setup only when it is due: not yet run this boot, or an input changed
+# since (DECISIONS I-1892, /etc/repose/agent-setup-due.sh).
+if [ ! -r /etc/repose/agent-setup-due.sh ] ||
+  { . /etc/repose/agent-setup-due.sh && _repose_setup_due $name; }; then
+  /usr/local/bin/repose-agent-setup $name || true
+fi
+unset -f _repose_setup_inputs _repose_setup_state _repose_setup_names _repose_setup_due
 $extra
 . /etc/repose/devshell.sh
 _repose_devshell $name
