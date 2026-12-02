@@ -127,8 +127,9 @@ without --timeout.
 
 --grant CONNECTOR asks the owner to let this machine use the connector
 CONNECTOR, with REASON saying what for. --scope picks one of the
-connector's scopes (the first by default) and --for how long (1h by
-default, at most 24h). The owner answers with one tap, or on the dashboard
+connector's scopes (the first by default), or names less where the
+connector allows it, like dns:edit:example.com,workers:read; --for how
+long (1h by default, at most 24h). The owner answers with one tap, or on the dashboard
 for a scope that can change a whole cloud account. An ask for this
 machine's own GitHub repository is granted at once. repose-ask returns
 once the machine has the grant; the connector's MCP server works from the
@@ -531,7 +532,7 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 		}
 	}
 	if o.grant != "" {
-		if e, ok := liveGrant(o.grant); ok && (o.scope == "" || o.scope == e.Scope) {
+		if e, ok := liveGrant(o.grant); ok && (o.scope == "" || covers(e, o.scope)) {
 			_, _ = fmt.Fprintf(stderr, "repose-ask: this machine has the %s connector%s already\n", o.grant, grantLine(e))
 			return ExitOK
 		}
@@ -878,7 +879,7 @@ func grantArrived(name, scope string, stderr io.Writer) int {
 	deadline := time.Now().Add(grantWait)
 	for {
 		if e, ok := liveGrant(name); ok {
-			if scope != "" && e.Scope != "" && e.Scope != scope {
+			if scope != "" && e.Scope != "" && !covers(e, scope) {
 				_, _ = fmt.Fprintf(stderr, "repose-ask: the owner granted %s%s, not %s\n", name, grantLine(e), scope)
 				return ExitError
 			}
@@ -891,6 +892,16 @@ func grantArrived(name, scope string, stderr io.Writer) int {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// covers reports whether a live grant reaches scope: the same one, or a
+// narrow one holding every part scope names (DECISIONS I-1912), since the
+// api stores a narrow scope canonical and adds an ask to the live grant.
+func covers(e connectors.GuestEntry, scope string) bool {
+	if d := connectors.Lookup(connectors.Kind(e.Kind)); d != nil {
+		return d.ScopeCovers(e.Scope, scope)
+	}
+	return e.Scope == scope
 }
 
 // liveGrant is connector's entry in mcp.json when its grant is live and

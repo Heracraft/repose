@@ -381,15 +381,17 @@ func (m *Manager) cachedConnectors(guestID string) []*hostdv1.ConnectorDelivery 
 }
 
 // cleanGrant keeps a `repose-ask --grant`'s fields when they have the
-// shapes the api reads (DECISIONS I-1852): a connector name, a scope
-// word, a duration no longer than the longest grant. Anything else is
-// dropped, and the question reaches the api as a plain one.
+// shapes the api reads (DECISIONS I-1852): a connector name, a scope (a
+// preset or a narrow scope's parts, I-1912), a duration no longer than
+// the longest grant. A bad name or scope drops the grant, and the
+// question reaches the api as a plain one: never a grant wider than the
+// one asked for.
 func cleanGrant(name, scope string, durationS uint32) (string, string, uint32) {
 	if name == "" || !connectors.ValidName(name) {
 		return "", "", 0
 	}
-	if scope != "" && (len(scope) > 32 || !connectors.ValidName(scope)) {
-		scope = ""
+	if scope != "" && !connectors.ValidScopeText(scope) {
+		return "", "", 0
 	}
 	if durationS > connectors.MaxGrantSeconds {
 		durationS = connectors.MaxGrantSeconds

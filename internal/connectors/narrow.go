@@ -135,5 +135,23 @@ func (d *Definition) NarrowUnion(a, b string) (string, bool) {
 	return c, ok
 }
 
+// scopeTextRe is the characters a scope may hold: a preset's name, or a
+// narrow scope's parts.
+var scopeTextRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:,/ -]{0,511}$`)
+
+// ValidScopeText reports whether s has a scope's shape, the check hostd
+// and repose-ask make before the api checks it against the connector.
+func ValidScopeText(s string) bool { return scopeTextRe.MatchString(s) }
+
+// ScopeCovers reports whether a grant at have reaches everything want
+// names: the same scope, or narrow scopes where want adds nothing.
+func (d *Definition) ScopeCovers(have, want string) bool {
+	if have == want || d.CanonicalScope(have) == d.CanonicalScope(want) {
+		return true
+	}
+	u, ok := d.NarrowUnion(have, want)
+	return ok && u == d.CanonicalScope(have)
+}
+
 // zoneRe is a DNS zone name: labels of letters, digits and hyphens.
 var zoneRe = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
