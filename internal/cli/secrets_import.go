@@ -373,7 +373,7 @@ func SecretsImportMCPCmd(ctx context.Context, e *Env, opts SecretsImportOptions)
 	if opts.Global {
 		repo = ""
 	}
-	if _, err := collectMCP(e.HomeDir, repo, nil, values); err != nil {
+	if _, err := collectMCP(e.HomeDir, repo, values); err != nil {
 		return exitf(ExitGeneric, "Could not read your Claude Code MCP servers: %s.", strings.TrimSuffix(err.Error(), "."))
 	}
 	if len(values) == 0 {

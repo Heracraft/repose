@@ -100,11 +100,9 @@ newest 50 deleted), and pastes the path into the session's active pane
 for no image, no tool, Windows or over 20 MB; 4 and 5 as for any
 project command.
 
-`repose scan [DIR] [--json]` (DECISIONS I-222): prints what the next
-`run` would ask the guest to install, the laptop's global tools and the
-checkout's commands, with where each was found and why the rest were
-left out. It reads files only: no api, no guest, no package manager.
-`DIR` defaults to the current checkout's root.
+`repose scan` (DECISIONS I-222) is removed with the tools carry
+(DECISIONS I-1890): `run` installs nothing it would list, and the
+command is unknown (exit 2).
 
 Exit codes: 0 ok; 1 generic (also the network: the api or the login
 server out of reach, I-623, and a start op that failed with

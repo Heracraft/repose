@@ -253,25 +253,6 @@ func TestMCPAssignLongNames(t *testing.T) {
 	}
 }
 
-// run passes the tools carry's bins and attach may pass others: the hash
-// is the same, and only the guest's command list leaves them out.
-func TestMCPHashIgnoresToolBins(t *testing.T) {
-	home := t.TempDir()
-	writeClaudeJSON(t, home, map[string]any{"mcpServers": map[string]any{"tf": map[string]any{"command": "terraform-mcp-server"}}})
-	a, _ := buildMCPCarry(home, "", testSlug, "", map[string]bool{"terraform-mcp-server": true})
-	b, _ := buildMCPCarry(home, "", testSlug, "", nil)
-	if a.HashUser != b.HashUser || a.HashProject != b.HashProject {
-		t.Fatal("the tools carry's bins change the MCP hash")
-	}
-	p := newGuestPayload()
-	if _, err := addMCPParts(p, a, carryOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(p.buf.Bytes(), []byte("tf terraform-mcp-server")) {
-		t.Fatal("the guest is asked to check a bin the tools carry installs")
-	}
-}
-
 func execBash(script, home string) *exec.Cmd {
 	cmd := exec.Command("bash", "-c", script)
 	cmd.Env = append(os.Environ(), "HOME="+home)
@@ -331,7 +312,7 @@ func TestTemplateMCPSecrets(t *testing.T) {
 		}
 	}
 	writeClaudeJSON(t, home, cfg("NEVER-LINEAR-1", "NEVER-SENTRY-1"))
-	mc, notes := buildMCPCarry(home, "", testSlug, "", nil)
+	mc, notes := buildMCPCarry(home, "", testSlug, "")
 	if mc == nil || len(notes) != 0 {
 		t.Fatalf("carry = %+v, notes %v", mc, notes)
 	}
@@ -353,7 +334,7 @@ func TestTemplateMCPSecrets(t *testing.T) {
 	}
 	h := mc.HashUser
 	writeClaudeJSON(t, home, cfg("NEVER-LINEAR-2", "NEVER-SENTRY-2"))
-	mc2, _ := buildMCPCarry(home, "", testSlug, "", nil)
+	mc2, _ := buildMCPCarry(home, "", testSlug, "")
 	if mc2.HashUser != h {
 		t.Errorf("a rotated token changed the hash")
 	}
@@ -367,7 +348,7 @@ func TestTemplateMCPSecrets(t *testing.T) {
 	}
 	// Only the import, which asks for them, sees the values.
 	values := map[string]string{}
-	if _, err := collectMCP(home, "", nil, values); err != nil {
+	if _, err := collectMCP(home, "", values); err != nil {
 		t.Fatal(err)
 	}
 	if values["API_TOKEN"] != "NEVER-LINEAR-2" || values["SENTRY_API_TOKEN"] != "NEVER-SENTRY-2" || len(values) != 2 {
@@ -436,7 +417,7 @@ func TestBuildMCPCarryIsFast(t *testing.T) {
 	best := time.Hour
 	for i := 0; i < 3; i++ {
 		start := time.Now()
-		mc, _ := buildMCPCarry(home, "", testSlug, "", nil)
+		mc, _ := buildMCPCarry(home, "", testSlug, "")
 		if d := time.Since(start); d < best {
 			best = d
 		}
@@ -496,7 +477,7 @@ func TestCarryMCPServers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mc, notes := buildMCPCarry(home, f.local, testSlug, "", nil)
+		mc, notes := buildMCPCarry(home, f.local, testSlug, "")
 		if len(notes) > 0 {
 			t.Fatalf("notes = %v", notes)
 		}
@@ -619,7 +600,7 @@ func TestCarryMCPNoServersOldBase(t *testing.T) {
 	hideCommand(t, "repose-mcp")
 	home := t.TempDir() // no ~/.claude.json
 	t.Setenv("REPOSE_SECRETS_DIR", t.TempDir())
-	mc, notes := buildMCPCarry(home, f.local, testSlug, "", nil)
+	mc, notes := buildMCPCarry(home, f.local, testSlug, "")
 	if mc == nil || len(notes) > 0 {
 		t.Fatalf("carry = %+v, notes %v", mc, notes)
 	}
@@ -881,7 +862,7 @@ func TestCarryMCPNewBase(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("REPOSE_SECRETS_DIR", t.TempDir())
 	writeClaudeJSON(t, home, map[string]any{"mcpServers": map[string]any{"s": map[string]any{"command": "npx", "args": []any{"-y", "s"}}}})
-	mc, _ := buildMCPCarry(home, f.local, testSlug, "", nil)
+	mc, _ := buildMCPCarry(home, f.local, testSlug, "")
 	_, o, err := syncCredentialsAndCarry(context.Background(), f.target, home, f.local, credSyncOptions{}, carryOptions{MCP: mc})
 	if err != nil {
 		t.Fatal(err)

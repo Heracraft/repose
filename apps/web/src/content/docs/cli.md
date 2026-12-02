@@ -187,10 +187,6 @@ Copy the image on your clipboard, up to 50 MB, to the machine and paste its path
 
 This laptop's [Claude Code conversations](/docs/agents#continue-a-conversation-on-the-machine) in this checkout, newest first, for `--session`. `-q`/`--quiet` prints whole ids; `--json` for JSON.
 
-### `repose scan [DIR]`
-
-List what the next `repose run` would install on the machine, and why: your laptop's global tools, and commands the project's scripts call. Installs nothing. DIR defaults to this checkout's root. `--json` for JSON.
-
 ## Projects
 
 ### `repose ls`

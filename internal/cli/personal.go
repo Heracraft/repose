@@ -149,7 +149,7 @@ func (e *Env) personalConflictLine(acct *PersonalConfig) string {
 // copy up to date with one saved on the dashboard, and refuse, with a
 // line, when both changed. It never fails the run; what it says comes
 // back as lines. hasPersonal reports whether the account has a
-// machine.nix after it, for the tool scan's precedence.
+// machine.nix after it.
 func (e *Env) personalSync(ctx context.Context) (lines []string, hasPersonal bool) {
 	v, err := e.readPersonal(ctx)
 	return e.personalApply(ctx, v, err)
@@ -686,20 +686,18 @@ func (e *Env) startPersonal(ctx context.Context) *personalStep {
 	return s
 }
 
-// finish pushes, pulls or refuses (personalSync's rules) once, prints
-// what it did, and sets e.personalOn for the tool scan. project is nil
-// before a create.
-func (s *personalStep) finish(ctx context.Context, e *Env, noPersonal bool, project *Project) {
+// finish pushes, pulls or refuses (personalSync's rules) once and prints
+// what it did.
+func (s *personalStep) finish(ctx context.Context, e *Env) {
 	if s == nil || s.done {
 		return
 	}
 	s.done = true
 	r := <-s.view
-	lines, has := e.personalApply(ctx, r.v, r.err)
+	lines, _ := e.personalApply(ctx, r.v, r.err)
 	for _, l := range lines {
 		_, _ = fmt.Fprintln(e.ErrOut, l)
 	}
-	e.personalOn = has && !noPersonal && (project == nil || !project.PersonalOptOut)
 }
 
 // optOutPersonal is --no-personal on an existing machine.

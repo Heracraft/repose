@@ -73,8 +73,6 @@ Add `-v` to any command for more detail. Its request IDs are what support looks 
 
 **Your plan counts more disk than `df` shows.** Deleted files count until the daily trim. `sudo fstrim /home/dev` does it now.
 
-**A tool from your laptop didn't arrive.** The next `repose run` names it. `repose scan` shows whether the CLI saw it.
-
 **Processes get killed, or the machine is slow.** It ran out of memory. Stop what you don't need, or [give the machine more memory](/docs/machine).
 
 **A secret isn't in a program's environment.** Programs read their environment when they start. Restart the program or the agent.

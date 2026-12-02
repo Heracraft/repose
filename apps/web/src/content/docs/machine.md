@@ -1,6 +1,6 @@
 ---
 title: The machine
-description: What's installed, installing more, your laptop's tools, ports, the browser, base updates and changing the size.
+description: What's installed, installing more, ports, the browser, base updates and changing the size.
 section: Using repose
 order: 12
 ---
@@ -42,19 +42,9 @@ uv tool install httpie
 
 What you install with `apt-get` is installed again after a [base update](#base-updates). What goes in your home directory stays as it is.
 
-## Your laptop's tools come along
-
-`repose run` installs, in the background, the tools you have globally on your laptop (npm, pnpm, bun, go, cargo, uv and pipx) and the commands your project's scripts call, at your laptop's versions. A Node, Ruby or Java version your project pins becomes the default. Only names and versions travel, never files from your laptop.
-
-A [temporary](/docs/lifecycle#temporary-machines) or `tiny` machine installs none of them. To see the list without installing anything:
-
-```
-$ repose scan
-```
-
 ## The project's dev environment
 
-Agents, `repose exec` and your own shells start in the checkout's environment: what its `.envrc` sets, and the versions pinned in `mise.toml`, `.tool-versions`, `.nvmrc` and the like. repose allows the `.envrc` the first time an agent starts there.
+Agents, `repose exec` and your own shells start in the checkout's environment: what its `.envrc` sets, and the versions pinned in `mise.toml` and `.tool-versions` once `mise install` has run there. repose allows the `.envrc` the first time an agent starts there.
 
 ## Scheduled jobs
 

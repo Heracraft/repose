@@ -250,7 +250,6 @@ func newRootCmd(version string) *cobra.Command {
 		newBrowserCmd(env, g),
 		newCpCmd(env, g),
 		newPasteCmd(env, g),
-		newScanCmd(env),
 		newSessionsCmd(env, g),
 		newSessionHelperCmd(),
 		newSSHPrepareCmd(env),
