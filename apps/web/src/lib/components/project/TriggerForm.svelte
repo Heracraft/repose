@@ -99,11 +99,19 @@
 	let timeoutMin = $state(Math.round((was?.timeout_s ?? 3600) / 60));
 	let concurrency = $state(was?.concurrency ?? 1);
 	let gate = $state(was?.gate ?? '');
-	let dedupe = $state(was?.dedupe ?? '');
-	let allowStart = $state(was?.allow_start ?? false);
-	let stopAfter = $state(was?.stop_after ?? false);
 	let catchUp = $state(was?.catch_up ?? false);
-	let noNotify = $state(was?.notify === 'never');
+
+	/** What a fire does on a stopped machine: one choice, not two boxes. */
+	let stopped = $state<'skip' | 'start' | 'start-stop'>(
+		was?.allow_start ? (was.stop_after ? 'start-stop' : 'start') : 'skip'
+	);
+	/** Duplicates: every delivery runs, or a repeat of a key is skipped. */
+	const dedupeWas = (was?.dedupe ?? '').split(':');
+	let dedupeKind = $state<'off' | 'header' | 'json'>(
+		dedupeWas[0] === 'header' || dedupeWas[0] === 'json' ? dedupeWas[0] : 'off'
+	);
+	let dedupeField = $state(dedupeWas.slice(1).join(':'));
+	let notifyFailed = $state(was?.notify !== 'never');
 
 	let more = $state(false);
 	let saving = $state(false);
@@ -156,10 +164,19 @@
 		out.timeout_s = Math.round(timeoutMin) * 60;
 		out.concurrency = concurrency;
 		out.gate = gate.trim();
-		out.dedupe = kind === 'route' ? dedupe.trim() : '';
-		out.notify = noNotify ? 'never' : 'failed';
-		out.allow_start = allowStart;
-		out.stop_after = stopAfter;
+		if (kind === 'route' && dedupeKind !== 'off' && dedupeField.trim() === '') {
+			return {
+				error:
+					dedupeKind === 'header'
+						? 'Name the header that identifies an event, such as X-GitHub-Delivery.'
+						: 'Name the body field that identifies an event, such as id.'
+			};
+		}
+		out.dedupe =
+			kind === 'route' && dedupeKind !== 'off' ? `${dedupeKind}:${dedupeField.trim()}` : '';
+		out.notify = notifyFailed ? 'failed' : 'never';
+		out.allow_start = stopped !== 'skip';
+		out.stop_after = stopped === 'start-stop';
 		out.catch_up = catchUp;
 		return out;
 	}
@@ -226,60 +243,64 @@
 </script>
 
 <form class="tform" {onsubmit} data-testid="trigger-form">
-	<div class="hk-fields tfields tfields--doors">
+	{#if !editing}
 		<div class="tfield">
 			<label for="trigger-name" class="hk-field-label">Name</label>
 			<!-- svelte-ignore a11y_autofocus -->
 			<input
 				id="trigger-name"
-				class="hk-input"
-				autofocus={!editing}
+				class="hk-input tnarrow"
+				autofocus
 				autocomplete="off"
 				spellcheck="false"
-				placeholder="triage"
-				disabled={editing}
+				aria-describedby="trigger-name-note"
 				bind:value={name}
 			/>
+			<p class="thelp" id="trigger-name-note">a-z, 0-9 and -. It is part of the URL.</p>
 		</div>
-		<div class="tfield">
-			<span class="hk-field-label" id="trigger-kind-label">Fires on</span>
-			<!-- The same height as the input beside it: the small variant is
-			     for a filter over a table, not a field in a form. -->
-			<div class="hk-seg--buttons" role="group" aria-labelledby="trigger-kind-label">
-				<button
-					type="button"
-					aria-pressed={kind === 'route'}
-					disabled={editing}
-					onclick={() => (kind = 'route')}>A webhook</button
+
+		<fieldset class="tgroup">
+			<legend class="hk-field-label">Starts on</legend>
+			<label class="hk-check tchoice">
+				<input type="radio" name="trigger-kind" value="route" bind:group={kind} />
+				<span
+					><span class="tchoice-name">A webhook</span><span class="thelp"
+						>A provider sends an event to its URL.</span
+					></span
 				>
-				<button
-					type="button"
-					aria-pressed={kind === 'schedule'}
-					disabled={editing}
-					onclick={() => (kind = 'schedule')}>A schedule</button
+			</label>
+			<label class="hk-check tchoice">
+				<input type="radio" name="trigger-kind" value="schedule" bind:group={kind} />
+				<span
+					><span class="tchoice-name">A schedule</span><span class="thelp"
+						>At the times you set.</span
+					></span
 				>
-			</div>
-		</div>
+			</label>
+		</fieldset>
+
 		{#if kind === 'route'}
-			<div class="tfield">
-				<span class="hk-field-label" id="trigger-then-label">Then</span>
-				<div class="hk-seg--buttons" role="group" aria-labelledby="trigger-then-label">
-					<button
-						type="button"
-						aria-pressed={then === 'agent'}
-						disabled={editing}
-						onclick={() => (then = 'agent')}>Start an agent</button
+			<fieldset class="tgroup">
+				<legend class="hk-field-label">Then</legend>
+				<label class="hk-check tchoice">
+					<input type="radio" name="trigger-then" value="agent" bind:group={then} />
+					<span
+						><span class="tchoice-name">Start an agent</span><span class="thelp"
+							>It gets your prompt and the event.</span
+						></span
 					>
-					<button
-						type="button"
-						aria-pressed={then === 'forward'}
-						disabled={editing}
-						onclick={() => (then = 'forward')}>Forward to your app</button
+				</label>
+				<label class="hk-check tchoice">
+					<input type="radio" name="trigger-then" value="forward" bind:group={then} />
+					<span
+						><span class="tchoice-name">Forward to your app</span><span class="thelp"
+							>Your app, on a port in the machine, gets the request.</span
+						></span
 					>
-				</div>
-			</div>
+				</label>
+			</fieldset>
 		{/if}
-	</div>
+	{/if}
 
 	{#if kind === 'schedule'}
 		<div class="hk-fields tfields tfields--when">
@@ -344,7 +365,6 @@
 					class="hk-input"
 					autocomplete="off"
 					spellcheck="false"
-					placeholder="Europe/Berlin"
 					bind:value={zone}
 				/>
 			</div>
@@ -364,100 +384,133 @@
 				{/each}
 			</fieldset>
 		{/if}
-		{#if specLine}<p class="thelp" data-testid="trigger-spec">It fires {specLine}.</p>{/if}
+		{#if specLine}<p class="thelp" data-testid="trigger-spec">It runs {specLine}.</p>{/if}
 	{/if}
 
-	<!-- The receiver's own fields sit in a slot of one height, so the
-	     buttons under it stay where they are when the prompt becomes a
-	     path or the agent becomes the app. -->
 	{#if forwarding}
-		<div class="tslot">
-			<div class="tfield">
-				<label for="trigger-target" class="hk-field-label">Port and path in the machine</label>
+		<div class="tfield">
+			<label for="trigger-target" class="hk-field-label">Port and path in the machine</label>
+			<input
+				id="trigger-target"
+				class="hk-input tnarrow"
+				autocomplete="off"
+				spellcheck="false"
+				aria-describedby="trigger-target-note"
+				bind:value={target}
+			/>
+			<p class="thelp" id="trigger-target-note">
+				Such as <code class="hk-mono">3000/api/webhooks/stripe</code>.
+			</p>
+		</div>
+		<label class="hk-check">
+			<input type="checkbox" bind:checked={forwardStart} />
+			<span>Start the machine for a delivery while it is stopped</span>
+		</label>
+	{:else}
+		<div class="tfield">
+			<div class="tlabel-row">
+				<label
+					for={promptKind === 'text' ? 'trigger-prompt' : 'trigger-prompt-path'}
+					class="hk-field-label">{promptKind === 'text' ? 'Prompt' : 'Prompt file'}</label
+				>
+				<button
+					type="button"
+					class="hk-btn-ghost hk-btn-sm tswap"
+					onclick={() => (promptKind = promptKind === 'text' ? 'file' : 'text')}
+					>{promptKind === 'text' ? 'Use a file in the machine' : 'Write it here'}</button
+				>
+			</div>
+			{#if promptKind === 'text'}
+				<textarea
+					id="trigger-prompt"
+					class="hk-textarea tprompt"
+					rows="6"
+					aria-describedby="trigger-prompt-note"
+					bind:value={promptText}
+				></textarea>
+				<p class="thelp" id="trigger-prompt-note">
+					{#if !canWritePrompt}
+						{project.slug} is {project.state}. Start it to save a prompt, or use a file that is
+						already in the machine.
+					{:else if editing}
+						Leave it empty to keep the prompt it has.
+					{:else if kind === 'route'}
+						repose adds a line after it that names the event's file.
+					{/if}
+				</p>
+			{:else}
 				<input
-					id="trigger-target"
+					id="trigger-prompt-path"
 					class="hk-input tnarrow"
 					autocomplete="off"
 					spellcheck="false"
-					placeholder="3000/api/webhooks/stripe"
-					bind:value={target}
+					aria-describedby="trigger-prompt-path-note"
+					bind:value={promptPath}
 				/>
-			</div>
-			<label class="hk-check">
-				<input type="checkbox" bind:checked={forwardStart} />
-				<span>Let a delivery start the machine while it is stopped</span>
-			</label>
-		</div>
-	{:else}
-		<div class="tfield">
-			<span class="hk-field-label" id="trigger-prompt-label">Prompt</span>
-			<div class="hk-seg--buttons" role="group" aria-labelledby="trigger-prompt-label">
-				<button
-					type="button"
-					aria-pressed={promptKind === 'text'}
-					onclick={() => (promptKind = 'text')}>Write it here</button
-				>
-				<button
-					type="button"
-					aria-pressed={promptKind === 'file'}
-					onclick={() => (promptKind = 'file')}>A file in the machine</button
-				>
-			</div>
-		</div>
-		<div class="tslot">
-			{#if promptKind === 'text'}
-				<div class="tfield">
-					<label for="trigger-prompt" class="hk-sr">The prompt the agent starts with</label>
-					<textarea
-						id="trigger-prompt"
-						class="hk-textarea tprompt"
-						rows="5"
-						spellcheck="false"
-						placeholder="Triage the new issues; tell me what needs me"
-						bind:value={promptText}
-					></textarea>
-					{#if !canWritePrompt}
-						<p class="thelp">
-							{project.slug} is {project.state}, and a prompt is written into the machine. Start it,
-							or name a file that is already there.
-						</p>
-					{:else if editing}
-						<p class="thelp">
-							It is written to <code class="hk-mono"
-								>{promptPath || `.repose/triggers/${name}.md`}</code
-							>, over the prompt that is there. Leave it empty to keep that one.
-						</p>
-					{:else}
-						<p class="thelp">
-							It is written into the machine as <code class="hk-mono"
-								>.repose/triggers/{name || 'NAME'}.md</code
-							>.
-						</p>
-					{/if}
-				</div>
-			{:else}
-				<div class="tfield">
-					<label for="trigger-prompt-path" class="hk-sr">The prompt file in the machine</label>
-					<input
-						id="trigger-prompt-path"
-						class="hk-input tnarrow"
-						autocomplete="off"
-						spellcheck="false"
-						placeholder=".repose/triggers/{name || 'NAME'}.md"
-						bind:value={promptPath}
-					/>
-					<p class="thelp">
-						Relative to the working directory. It is not read until the first fire.
-					</p>
-				</div>
+				<p class="thelp" id="trigger-prompt-path-note">
+					A path in the machine, from the working directory.
+				</p>
 			{/if}
 		</div>
+
+		{#if kind === 'route'}
+			<fieldset class="tgroup">
+				<legend class="hk-field-label">Duplicates</legend>
+				<label class="hk-check tchoice">
+					<input type="radio" name="trigger-dedupe" value="off" bind:group={dedupeKind} />
+					<span><span class="tchoice-name">Run every delivery</span></span>
+				</label>
+				<label class="hk-check tchoice">
+					<input type="radio" name="trigger-dedupe" value="header" bind:group={dedupeKind} />
+					<span
+						><span class="tchoice-name">Skip a repeat of the same header</span><span class="thelp"
+							>Within 24 hours. Providers retry, and each run costs an agent run.</span
+						></span
+					>
+				</label>
+				<label class="hk-check tchoice">
+					<input type="radio" name="trigger-dedupe" value="json" bind:group={dedupeKind} />
+					<span><span class="tchoice-name">Skip a repeat of the same body field</span></span>
+				</label>
+				{#if dedupeKind !== 'off'}
+					<div class="tfield tindent">
+						<label for="trigger-dedupe-field" class="hk-sr"
+							>{dedupeKind === 'header' ? 'Header' : 'Body field'}</label
+						>
+						<input
+							id="trigger-dedupe-field"
+							class="hk-input tnarrow"
+							autocomplete="off"
+							spellcheck="false"
+							placeholder={dedupeKind === 'header' ? 'X-GitHub-Delivery' : 'id'}
+							bind:value={dedupeField}
+						/>
+					</div>
+				{/if}
+			</fieldset>
+		{/if}
+
+		<fieldset class="tgroup">
+			<legend class="hk-field-label">If the machine is stopped</legend>
+			<label class="hk-check tchoice">
+				<input type="radio" name="trigger-stopped" value="skip" bind:group={stopped} />
+				<span><span class="tchoice-name">Skip the run</span></span>
+			</label>
+			<label class="hk-check tchoice">
+				<input type="radio" name="trigger-stopped" value="start" bind:group={stopped} />
+				<span><span class="tchoice-name">Start the machine</span></span>
+			</label>
+			<label class="hk-check tchoice">
+				<input type="radio" name="trigger-stopped" value="start-stop" bind:group={stopped} />
+				<span><span class="tchoice-name">Start it, and stop it again after the run</span></span>
+			</label>
+		</fieldset>
 
 		<button
 			type="button"
 			class="hk-btn-ghost hk-btn-sm tmore"
 			aria-expanded={more}
-			onclick={() => (more = !more)}>More settings</button
+			onclick={() => (more = !more)}>{more ? 'Fewer options' : 'More options'}</button
 		>
 		{#if more}
 			<div class="hk-fields tfields" data-testid="trigger-more">
@@ -475,12 +528,11 @@
 						class="hk-input"
 						autocomplete="off"
 						spellcheck="false"
-						placeholder="checkout"
 						bind:value={workdir}
 					/>
 				</div>
 				<div class="tfield">
-					<label for="trigger-timeout" class="hk-field-label">Timeout, minutes</label>
+					<label for="trigger-timeout" class="hk-field-label">Time limit, minutes</label>
 					<input
 						id="trigger-timeout"
 						class="hk-input"
@@ -504,54 +556,33 @@
 					/>
 				</div>
 			</div>
-			<div class="tfield">
-				<label for="trigger-gate" class="hk-field-label">Gate</label>
-				<input
-					id="trigger-gate"
-					class="hk-input"
-					autocomplete="off"
-					spellcheck="false"
-					placeholder="./verify-github.sh"
-					bind:value={gate}
-				/>
-				<p class="thelp">
-					A command, with the event on its stdin. A non-zero exit skips the run; this is where a
-					provider's signature is checked.
-				</p>
-			</div>
 			{#if kind === 'route'}
 				<div class="tfield">
-					<label for="trigger-dedupe" class="hk-field-label">Dedupe key</label>
+					<label for="trigger-gate" class="hk-field-label">Gate</label>
 					<input
-						id="trigger-dedupe"
+						id="trigger-gate"
 						class="hk-input tnarrow"
 						autocomplete="off"
 						spellcheck="false"
-						placeholder="header:X-GitHub-Delivery"
-						bind:value={dedupe}
+						aria-describedby="trigger-gate-note"
+						bind:value={gate}
 					/>
-					<p class="thelp">
-						<code class="hk-mono">header:NAME</code> or <code class="hk-mono">json:FIELD</code>: an
-						event whose key was seen in the last 24 hours is skipped.
+					<p class="thelp" id="trigger-gate-note">
+						A command that gets the event on stdin. If it exits non-zero, the run is skipped. Use it
+						to check a provider's signature.
 					</p>
 				</div>
 			{/if}
 			<div class="tswitches">
+				{#if kind === 'schedule'}
+					<label class="hk-check">
+						<input type="checkbox" bind:checked={catchUp} />
+						<span>Run one missed run when the machine comes back</span>
+					</label>
+				{/if}
 				<label class="hk-check">
-					<input type="checkbox" bind:checked={allowStart} />
-					<span>Let a fire start the machine while it is stopped</span>
-				</label>
-				<label class="hk-check">
-					<input type="checkbox" bind:checked={stopAfter} />
-					<span>Stop it again when the run ends, if this trigger started it</span>
-				</label>
-				<label class="hk-check">
-					<input type="checkbox" bind:checked={catchUp} />
-					<span>Run one missed fire when the machine comes back</span>
-				</label>
-				<label class="hk-check">
-					<input type="checkbox" bind:checked={noNotify} />
-					<span>Do not tell me when a run fails</span>
+					<input type="checkbox" bind:checked={notifyFailed} />
+					<span>Tell me when a run fails</span>
 				</label>
 			</div>
 		{/if}
@@ -575,13 +606,11 @@
 
 <style>
 	.tform {
-		margin-top: 1rem;
 		display: flex;
 		flex-direction: column;
-		gap: 0.75rem;
+		gap: 1.5rem;
+		max-width: 42rem;
 	}
-	/* The fields that sit side by side from 640, as the webhook add
-	   form's two do; below it each takes its own line. */
 	.tfields {
 		display: grid;
 		gap: 0.75rem;
@@ -589,18 +618,10 @@
 	}
 	@media (min-width: 640px) {
 		.tfields {
-			grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+			grid-template-columns: repeat(2, minmax(0, 1fr));
 		}
-		/* The first row: the name has one width whether Then is drawn or
-		   not, and each segmented control is as wide as its two words, so
-		   switching the door moves nothing and "Forward to your app" is
-		   never clipped. Below 1024 Then takes the next line. */
-		.tfields--doors {
-			grid-template-columns: 14rem max-content;
-		}
-		/* The schedule's row: four tracks, with the time zone always in
-		   the last, so a shape that adds a field (monthly's day) fills
-		   the middle instead of wrapping the zone onto a new line. */
+		/* The schedule's row: the zone always in the last track, so a
+		   shape that adds a field fills the middle. */
 		.tfields--when {
 			grid-template-columns: repeat(4, minmax(0, 1fr));
 		}
@@ -608,52 +629,66 @@
 			grid-column: 4;
 		}
 	}
-	@media (min-width: 1024px) {
-		.tfields--doors {
-			grid-template-columns: 14rem max-content max-content;
-		}
-	}
-	/* The receiver's fields: a prompt written here, a path, or a port and
-	   a switch. One minimum height for all three, the written prompt's,
-	   so what is under the slot does not move when the slot changes. */
-	.tslot {
-		display: flex;
-		flex-direction: column;
-		gap: 0.75rem;
-		min-height: 9.25rem;
-	}
-	/* At phone width the textarea is taller (touch sizes) and its help
-	   line wraps, so the written prompt's block is 11.5rem there. */
-	@media (max-width: 639.98px) {
-		.tslot {
-			min-height: 11.5rem;
-		}
-	}
 	.tfield {
 		display: flex;
 		flex-direction: column;
-		gap: 0.25rem;
+		gap: 0.375rem;
 		min-width: 0;
 	}
-	/* A pair of words each: the track is as wide as its two items, not
-	   as wide as the frame, which is how the Usage range reads. */
-	.tfield :global(.hk-seg--buttons) {
-		align-self: flex-start;
-		max-width: 100%;
+	.tgroup {
+		display: grid;
+		gap: 0.625rem;
+		margin: 0;
+		padding: 0;
+		border: 0;
+		min-width: 0;
 	}
-	/* A name, a path and a key are short: the field says so rather than
-	   running the width of the frame. */
+	.tgroup legend {
+		padding: 0;
+		margin-bottom: 0.625rem;
+	}
+	/* A choice and its one line, the box on the name's line, as the
+	   GitHub access choice on Settings reads. */
+	.tchoice {
+		align-items: flex-start;
+	}
+	.tchoice > input {
+		margin-top: calc((1.6 * 0.875rem - 1rem) / 2);
+	}
+	.tchoice > span {
+		display: grid;
+	}
+	.tchoice-name {
+		color: var(--hk-text);
+		line-height: 1.6;
+	}
+	.tindent {
+		padding-left: 1.5rem;
+	}
+	.tlabel-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 1rem;
+	}
+	.tswap {
+		margin-right: -0.625rem;
+	}
 	.tnarrow {
 		max-width: 24rem;
 	}
 	.tprompt {
-		min-height: 7rem;
+		min-height: 8rem;
 		font-family: var(--hk-font-mono);
 	}
 	.thelp {
 		margin: 0;
 		font-size: 0.8125rem;
-		color: var(--hk-muted);
+		line-height: 1.25rem;
+		color: var(--hk-text-3);
+	}
+	.thelp:empty {
+		display: none;
 	}
 	.tdays {
 		display: flex;
@@ -672,7 +707,7 @@
 	.tswitches {
 		display: flex;
 		flex-direction: column;
-		gap: 0.375rem;
+		gap: 0.5rem;
 	}
 	.tmore {
 		align-self: flex-start;

@@ -620,6 +620,10 @@ export interface TriggerRun {
 	link?: AgentLink;
 	window?: string;
 	dedupe_key?: string;
+	/** On a duplicate skip: the run that first let this event in (I-1898). */
+	duplicate_of?: string;
+	/** On a run started with an earlier run's event: that run (I-1898). */
+	replay_of?: string;
 	payload_bytes: number;
 	payload_kept: boolean;
 	/** Above 1 on a row that stands for several refusals in one hour. */

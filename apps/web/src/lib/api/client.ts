@@ -352,10 +352,19 @@ export const deleteTrigger = (id: string, name: string) =>
  * `dryRun` takes the admission decision and runs the gate and starts no
  * agent, which is how a gate is written (I-1254).
  */
-export const fireTrigger = (id: string, name: string, dryRun = false) =>
+export const fireTrigger = (
+	id: string,
+	name: string,
+	opts: { dryRun?: boolean; payloadRun?: string } = {}
+) =>
 	request<TriggerRun>(`/projects/${id}/triggers/${encodeURIComponent(name)}/fire`, {
 		method: 'POST',
-		body: dryRun ? { dry_run: true } : {}
+		body: {
+			...(opts.dryRun ? { dry_run: true } : {}),
+			// Run again with an earlier run's event: a replay, which dedupe
+			// never refuses (DECISIONS I-1898).
+			...(opts.payloadRun ? { payload_run: opts.payloadRun } : {})
+		}
 	});
 export const listTriggerRuns = (id: string, trigger?: string, limit?: number) => {
 	const q = new URLSearchParams();
