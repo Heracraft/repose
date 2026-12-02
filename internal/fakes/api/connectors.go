@@ -66,19 +66,22 @@ type FakeScope struct {
 
 // FakeGrant is a grant as the api returns it.
 type FakeGrant struct {
-	ID          string     `json:"id"`
-	Connector   string     `json:"connector"`
-	ConnectorID string     `json:"connector_id"`
-	Kind        string     `json:"kind"`
-	ProjectID   string     `json:"project_id"`
-	GuestID     string     `json:"guest_id"`
-	Scope       string     `json:"scope"`
-	State       string     `json:"state"`
-	StartsAt    time.Time  `json:"starts_at"`
-	ExpiresAt   time.Time  `json:"expires_at"`
-	EndedAt     *time.Time `json:"ended_at,omitempty"`
-	EndReason   string     `json:"end_reason,omitempty"`
-	GrantedVia  string     `json:"granted_via"`
+	ID          string `json:"id"`
+	Connector   string `json:"connector"`
+	ConnectorID string `json:"connector_id"`
+	Kind        string `json:"kind"`
+	ProjectID   string `json:"project_id"`
+	// Project is the project's name, kept after it is destroyed, as the
+	// api's (I-1884).
+	Project    string     `json:"project"`
+	GuestID    string     `json:"guest_id"`
+	Scope      string     `json:"scope"`
+	State      string     `json:"state"`
+	StartsAt   time.Time  `json:"starts_at"`
+	ExpiresAt  time.Time  `json:"expires_at"`
+	EndedAt    *time.Time `json:"ended_at,omitempty"`
+	EndReason  string     `json:"end_reason,omitempty"`
+	GrantedVia string     `json:"granted_via"`
 }
 
 type connectorState struct {
@@ -262,6 +265,11 @@ func (f *Fake) connectorView(c *FakeConnector) FakeConnector {
 	}
 	v.Standing = []FakeStanding{}
 	for _, st := range c.Standing {
+		// A destroyed project's standing grant is left out, as the api
+		// leaves it out (I-1884).
+		if p := f.projects[st.ProjectID]; p != nil && p.destroyed {
+			continue
+		}
 		st.Paused = !f.allowedFor(c, st.ProjectID)
 		v.Standing = append(v.Standing, st)
 	}
@@ -814,7 +822,7 @@ func (f *Fake) createProjectGrant(w http.ResponseWriter, r *http.Request) *apiEr
 		via = "cli"
 	}
 	now := time.Now().UTC()
-	g := &FakeGrant{ID: f.nextUUID(), Connector: c.Name, ConnectorID: c.ID, Kind: c.Kind, ProjectID: p.ID, GuestID: p.ID, Scope: body.Scope,
+	g := &FakeGrant{ID: f.nextUUID(), Connector: c.Name, ConnectorID: c.ID, Kind: c.Kind, ProjectID: p.ID, Project: p.Name, GuestID: p.ID, Scope: body.Scope,
 		State: cn.GrantLive, StartsAt: now, ExpiresAt: now.Add(time.Duration(body.DurationS) * time.Second), GrantedVia: via}
 	f.cstate().grants = append(f.cstate().grants, g)
 	writeJSON(w, http.StatusCreated, *g)
@@ -850,8 +858,12 @@ func (f *Fake) GrantConnector(userID, projectID, name, scope, via string, d time
 	if c == nil {
 		return ""
 	}
+	var pname string
+	if p := f.projects[projectID]; p != nil {
+		pname = p.Name
+	}
 	now := time.Now().UTC()
-	g := &FakeGrant{ID: f.nextUUID(), Connector: c.Name, ConnectorID: c.ID, Kind: c.Kind, ProjectID: projectID, GuestID: projectID, Scope: scope,
+	g := &FakeGrant{ID: f.nextUUID(), Connector: c.Name, ConnectorID: c.ID, Kind: c.Kind, ProjectID: projectID, Project: pname, GuestID: projectID, Scope: scope,
 		State: cn.GrantLive, StartsAt: now, ExpiresAt: now.Add(d), GrantedVia: via}
 	f.cstate().grants = append(f.cstate().grants, g)
 	return g.ID

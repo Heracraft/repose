@@ -621,7 +621,8 @@ created_at, mcp_off?, has_env, next?, repositories?: [{name, push}]}`.
 means something. `next` is, for a connector that is not working, the
 one thing to do next in a sentence naming where. `repositories` are a
 GitHub connector's repositories (`push` false: read only). A standing
-grant is `paused` while its project is off the connector's list.
+grant is `paused` while its project is off the connector's list; a
+destroyed project's is left out, and the next save drops it (I-1884).
 Input problems name the input's key (`(region)`), and a key the kind
 does not take is `400 invalid` naming the keys it does take. Coolify's
 one scope is `full`. `mcp_off` is a connector whose provider answered
@@ -630,12 +631,13 @@ through the relay, with no MCP entry on machines, until a check finds the
 MCP server. `sub` is a federated scope's subject, which the provider's
 trust names (I-1854).
 
-`Grant = {id, connector, connector_id, kind, project_id, guest_id, scope,
+`Grant = {id, connector, connector_id, kind, project_id, project, guest_id, scope,
 state: live|pending|ended, starts_at, expires_at, ended_at?, end_reason?:
 expired|revoked|stopped|destroyed|restored|disconnected|replaced,
 granted_via: dashboard|link|cli|standing}`. `pending` is a grant whose
 credential the connector proxy has not made yet; the api retries every
-minute.
+minute. `project` is the project's name, kept after the project is
+destroyed (I-1884).
 
 | Method | Path | Body / result |
 |---|---|---|

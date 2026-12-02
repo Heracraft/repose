@@ -100,10 +100,13 @@ func (s *Service) view(ctx context.Context, r *row) (*View, error) {
 		v.Projects = append(v.Projects, p.String())
 	}
 	rows.Close()
+	// A destroyed project's standing grant never applies again: it is left
+	// out, and the next save drops it (DECISIONS I-1884).
 	rows, err = s.Pool.Query(ctx, `select st.project_id, st.scope, st.max_duration_s,
 		exists (select 1 from connector_projects cp where cp.connector_id = st.connector_id)
 		and not exists (select 1 from connector_projects cp where cp.connector_id = st.connector_id and cp.project_id = st.project_id)
-		from connector_standing st where st.connector_id = $1 order by st.project_id`, r.ID)
+		from connector_standing st join projects p on p.id = st.project_id
+		where st.connector_id = $1 and p.destroyed_at is null order by st.project_id`, r.ID)
 	if err != nil {
 		return nil, err
 	}
