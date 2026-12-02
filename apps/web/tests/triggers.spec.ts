@@ -1,16 +1,29 @@
-// A project's Triggers tab (DECISIONS I-1248..I-1262, I-1266, I-1360):
-// the list with each trigger's door, who answers it, its last run and
-// the next fire; Run, Edit, On/Off and Remove in the row; the runs and
-// the dry run under it; and the form that makes a trigger, including the
-// prompt, which I-1266 let a browser write into the machine. A webhook
-// route that forwards to the app is a row here too (webhooks.spec.ts).
-import { test, expect, type Page } from '@playwright/test';
+// A project's Triggers tab and a trigger's own page (DECISIONS
+// I-1248..I-1262, I-1266, I-1360, I-1896, I-1898, I-1906). The list is
+// for reading, and a row is one link to the trigger's page; the page is
+// for acting: Start a run or Send test event, Pause and Resume, Edit and
+// Remove, the URL drawn with its token hidden, and the runs with the
+// event each carried. The form that makes a trigger writes its prompt
+// into the machine (I-1266). A webhook route that forwards to the app is
+// a row here too (webhooks.spec.ts).
+//
+// Controls are found by role and name, fields by label, choices by the
+// api's value; what is asserted is state words, test ids and what the api
+// holds. No sentence of the page's is (tests-never-pin-copy).
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import {
 	signIn,
 	createProject,
 	apiURLFromEnv,
+	apiGet,
+	apiPost,
 	addTriggerRun,
 	triggerPrompt,
+	triggerChoice,
+	triggerPage,
+	fact,
+	urlToken,
+	stopProject,
 	cleanSlate
 } from './helpers';
 
@@ -39,38 +52,93 @@ async function shots(page: Page, name: string): Promise<void> {
 	await page.emulateMedia({ colorScheme: null });
 }
 
-/** A project with three triggers and a run each, through the api. */
+/** Data the tests supply: what an agent said, a prompt, an agent's link. */
+const SUMMARY = 'Applied to Senior Go at Intel';
+const PROMPT = 'Apply to the job in the event if it fits';
+const LINK = 'https://jobs.example.com/a/1829';
+
+interface ApiTrigger {
+	name: string;
+	kind: string;
+	enabled: boolean;
+	spec?: string;
+	zone?: string;
+	timeout_s: number;
+	dedupe?: string;
+	allow_start: boolean;
+	stop_after: boolean;
+	prompt_path: string;
+	route?: { name: string; url: string };
+}
+
+interface ApiRun {
+	run_id: string;
+	source: string;
+	state: string;
+	replay_of?: string;
+}
+
+const triggers = (id: string) => apiGet<ApiTrigger[]>(`/projects/${id}/triggers`);
+const runs = (id: string, name: string) =>
+	apiGet<ApiRun[]>(`/projects/${id}/trigger-runs?trigger=${name}`);
+
+async function trigger(id: string, name: string): Promise<ApiTrigger> {
+	const t = (await triggers(id)).find((x) => x.name === name);
+	if (!t) throw new Error(`no trigger ${name}`);
+	return t;
+}
+
+/** The list's own path, or a trigger's page, as a URL to wait for. */
+const listURL = (id: string) => new RegExp(`/projects/${id}/triggers$`);
+const pageURL = (id: string, name: string) => new RegExp(`/projects/${id}/triggers/${name}$`);
+
+/**
+ * A project with a webhook trigger and two schedules, one paused. The
+ * webhook's event came twice: the first delivery ran in a window, and the
+ * second was skipped as a duplicate of it (I-1898).
+ */
 async function seeded(name: string) {
-	const api = apiURLFromEnv();
-	const p = await createProject(api, { name, remote_url: `github.com/heracraft/${name}` });
-	const put = (body: Record<string, unknown>) =>
-		fetch(`${api}/projects/${p.id}/triggers`, {
-			method: 'POST',
-			headers: { Authorization: 'Bearer playwright', 'Content-Type': 'application/json' },
-			body: JSON.stringify(body)
-		});
-	await put({ name: 'apply', kind: 'route', route: 'recruiting' });
-	await put({ name: 'triage', kind: 'schedule', spec: 'weekdays 07:00', zone: 'Europe/Berlin' });
-	await put({ name: 'sweep', kind: 'schedule', spec: 'daily 03:00', zone: 'Europe/Berlin' });
-	await put({ name: 'sweep', enabled: false });
-	await addTriggerRun({
+	const p = await createProject(apiURLFromEnv(), {
+		name,
+		remote_url: `github.com/heracraft/${name}`
+	});
+	const make = async (body: Record<string, unknown>) => {
+		const res = await apiPost(`/projects/${p.id}/triggers`, body);
+		if (!res.ok) throw new Error(`seed ${JSON.stringify(body)}: ${res.status}`);
+	};
+	// `--route recruiting`: the CLI can name a trigger's route by hand.
+	await make({ name: 'apply', kind: 'route', route: 'recruiting', dedupe: 'header:X-Request-Id' });
+	await make({ name: 'triage', kind: 'schedule', spec: 'weekdays 07:00', zone: 'Europe/Berlin' });
+	await make({ name: 'sweep', kind: 'schedule', spec: 'daily 03:00', zone: 'Europe/Berlin' });
+	await make({ name: 'sweep', enabled: false });
+	const first = await addTriggerRun({
 		project_id: p.id,
 		trigger: 'apply',
 		state: 'done',
-		summary: 'applied to Senior Go at Intel',
+		summary: SUMMARY,
 		source: 'route',
 		window: 't-apply',
 		payload_bytes: 412,
-		ago_minutes: 12,
+		dedupe_key: 'evt-1',
+		ago_minutes: 14,
 		took_seconds: 112,
-		link_url: 'https://jobs.example.com/a/1829',
+		link_url: LINK,
 		link_label: 'The application'
+	});
+	const dup = await addTriggerRun({
+		project_id: p.id,
+		trigger: 'apply',
+		state: 'skipped',
+		reason: 'duplicate',
+		source: 'route',
+		dedupe_key: 'evt-1',
+		duplicate_of: first,
+		ago_minutes: 9
 	});
 	await addTriggerRun({
 		project_id: p.id,
 		trigger: 'triage',
 		state: 'done',
-		summary: '12 issues triaged, 2 need you',
 		source: 'clock',
 		ago_minutes: 420,
 		took_seconds: 251
@@ -84,7 +152,14 @@ async function seeded(name: string) {
 		ago_minutes: 180,
 		took_seconds: 14
 	});
-	return p;
+	return { ...p, first, dup };
+}
+
+/** Opens the add form on a project's Triggers tab. */
+async function addForm(page: Page, projectId: string): Promise<Locator> {
+	await page.goto(`/projects/${projectId}/triggers`);
+	await page.locator('#triggers').getByRole('button', { name: 'Add trigger' }).click();
+	return page.locator('#triggers').getByTestId('trigger-form');
 }
 
 test('a project with no triggers offers to make one', async ({ page }) => {
@@ -96,310 +171,499 @@ test('a project with no triggers offers to make one', async ({ page }) => {
 	const section = page.locator('#triggers');
 	await expect(section.getByRole('heading', { name: 'Triggers', exact: true })).toBeVisible();
 	await expect(section.locator('.hk-empty-title')).toBeVisible();
-	// I-1266: the tab makes a trigger, so the empty state no longer
-	// sends the reader to a terminal.
+	// I-1266: the tab makes a trigger, so the empty state does not send
+	// the reader to a terminal.
 	await expect(section.getByRole('button', { name: 'Add trigger' })).toBeVisible();
-	await expect(section.getByText('repose triggers add')).toHaveCount(0);
+	await expect(section).not.toContainText('repose triggers add');
 	await shots(page, 'triggers-empty');
 });
 
-test('the form makes a route trigger and the URL is a copy away', async ({ page }) => {
+test('the list says what fires each trigger, its status, its last run and its next', async ({
+	page
+}) => {
+	const p = await seeded('trig-list');
+	await page.goto(`/projects/${p.id}/triggers`);
+	const section = page.locator('#triggers');
+	const row = (name: string) => section.getByTestId(`trigger-row-${name}`);
+	await expect(section.locator('tbody tr')).toHaveCount(3);
+	// A row is read, not acted on: its one link is its name, and it has no
+	// buttons (I-1906).
+	for (const name of ['apply', 'triage', 'sweep']) {
+		await expect(row(name).getByRole('link')).toHaveCount(1);
+		await expect(row(name).getByRole('link', { name, exact: true })).toBeVisible();
+		await expect(row(name).getByRole('button')).toHaveCount(0);
+	}
+	// A schedule fires on its spec; its next run is read in the
+	// trigger's own zone, where 07:00 is 07:00 (I-1252).
+	await expect(row('triage').getByRole('cell', { name: /^weekdays 07:00/ })).toBeVisible();
+	await expect(row('triage').getByRole('cell', { name: /^07:00 / })).toBeVisible();
+	// Status is a state word, the one every surface prints.
+	await expect(row('apply').getByRole('cell', { name: 'Active', exact: true })).toBeVisible();
+	await expect(row('sweep').getByRole('cell', { name: 'Paused', exact: true })).toBeVisible();
+	// The last run, as its state.
+	await expect(row('apply').getByRole('cell', { name: /^Skipped/ })).toBeVisible();
+	await expect(row('triage').getByRole('cell', { name: /^Done/ })).toBeVisible();
+	await expect(row('sweep').getByRole('cell', { name: /^Failed/ })).toBeVisible();
+	await shots(page, 'triggers-list');
+
+	// At phone width the columns fold under the name: a list of names
+	// alone says neither what fires each nor which one is paused.
+	await page.setViewportSize({ width: 390, height: 844 });
+	const nameCell = (name: string) => row(name).getByRole('cell').first();
+	await expect(nameCell('triage')).toContainText('weekdays 07:00', { useInnerText: true });
+	await expect(nameCell('sweep')).toContainText('Paused', { useInnerText: true });
+	await page.setViewportSize({ width: 1280, height: 720 });
+
+	// The whole row is the link: the hand anywhere on a row opens that
+	// row's page. A middle row, so a link that covered the table and not
+	// its row would open the last one.
+	const done = row('triage').getByRole('cell', { name: /^Done/ });
+	const b = (await done.boundingBox())!;
+	await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
+	await expect(page).toHaveURL(pageURL(p.id, 'triage'));
+	await expect(
+		triggerPage(page).getByRole('heading', { name: 'triage', exact: true })
+	).toBeVisible();
+	await triggerPage(page).getByRole('link', { name: 'Triggers' }).click();
+	await expect(page).toHaveURL(listURL(p.id));
+	await row('sweep').getByRole('link').click();
+	await expect(page).toHaveURL(pageURL(p.id, 'sweep'));
+});
+
+test('a webhook trigger’s page draws its URL with the token hidden, and Copy takes the real one', async ({
+	page,
+	context
+}) => {
+	await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+	const p = await seeded('trig-url');
+	const url = (await trigger(p.id, 'apply')).route!.url;
+	const token = urlToken(url);
+	await page.goto(`/projects/${p.id}/triggers/apply`);
+	const detail = triggerPage(page);
+	await expect(detail.getByRole('heading', { name: 'apply', exact: true })).toBeVisible();
+	await expect(detail.getByTestId('trigger-status')).toHaveText('Active');
+	// The URL says which URL it is; its token, the only secret in it, is
+	// never in the page (I-1906).
+	await expect(fact(detail, 'URL')).toContainText(url.slice(0, url.length - token.length));
+	expect(await page.content()).not.toContain(token);
+	await fact(detail, 'URL').getByRole('button', { name: /^Copy/ }).click();
+	expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(url);
+	// Test it is a curl to the real URL with the test event.
+	await fact(detail, 'Test it').getByRole('button', { name: /^Copy/ }).click();
+	const curl = await page.evaluate(() => navigator.clipboard.readText());
+	expect(curl).toContain(url);
+	expect(curl).toContain('{"test": true}');
+	expect(await page.content()).not.toContain(token);
+	// What the agent gets beside the prompt (I-1896); triggers.test.ts
+	// holds what it names.
+	await expect(detail.getByTestId('event-note')).toBeVisible();
+	// A webhook trigger has no Start a run: a run with no event was the run
+	// nobody could make sense of. It has Send test event.
+	await expect(detail.getByRole('button', { name: 'Start a run' })).toHaveCount(0);
+	await expect(detail.getByRole('button', { name: 'Send test event' })).toBeVisible();
+	await shots(page, 'trigger-page-webhook');
+});
+
+test('Send test event posts {"test": true} to the trigger’s own URL, once', async ({ page }) => {
+	const p = await seeded('trig-send');
+	const url = (await trigger(p.id, 'apply')).route!.url;
+	// The browser posts to the door a provider uses (I-1906): the api
+	// never carries an event's bytes (I-1248). The door is the edge's, so
+	// the test answers for it.
+	const posts: { method: string; url: string; body: string | null }[] = [];
+	await page.route('https://hooks.repose.test/**', async (route) => {
+		const r = route.request();
+		posts.push({ method: r.method(), url: r.url(), body: r.postData() });
+		await route.fulfill({ status: 202, body: '' });
+	});
+	await page.goto(`/projects/${p.id}/triggers/apply`);
+	const send = triggerPage(page).getByRole('button', { name: 'Send test event' });
+	await send.click();
+	await expect.poll(() => posts.length).toBe(1);
+	await expect(send).toBeEnabled();
+	expect(posts).toHaveLength(1);
+	expect([posts[0].method, posts[0].url]).toEqual(['POST', url]);
+	expect(JSON.parse(posts[0].body ?? '')).toEqual({ test: true });
+});
+
+test('Pause shows what paused means, the list says Paused, and Resume undoes it', async ({
+	page
+}) => {
+	const p = await seeded('trig-pause');
+	await page.goto(`/projects/${p.id}/triggers/apply`);
+	const detail = triggerPage(page);
+	const status = detail.getByTestId('trigger-status');
+	await expect(status).toHaveText('Active');
+	await expect(detail.getByTestId('trigger-paused')).toHaveCount(0);
+
+	await detail.getByRole('button', { name: 'Pause', exact: true }).click();
+	await expect(status).toHaveText('Paused');
+	// A paused trigger says what paused means for it, in a banner.
+	await expect(detail.getByTestId('trigger-paused')).toBeVisible();
+	await expect(detail.getByTestId('trigger-paused')).toHaveRole('status');
+	await expect(detail.getByRole('button', { name: 'Pause', exact: true })).toHaveCount(0);
+	expect((await trigger(p.id, 'apply')).enabled).toBe(false);
+	await shots(page, 'trigger-paused');
+
+	await detail.getByRole('link', { name: 'Triggers' }).click();
+	await expect(page).toHaveURL(listURL(p.id));
+	const row = page.locator('#triggers').getByTestId('trigger-row-apply');
+	await expect(row.getByRole('cell', { name: 'Paused', exact: true })).toBeVisible();
+
+	await row.getByRole('link').click();
+	await detail.getByRole('button', { name: 'Resume', exact: true }).click();
+	await expect(status).toHaveText('Active');
+	await expect(detail.getByTestId('trigger-paused')).toHaveCount(0);
+	expect((await trigger(p.id, 'apply')).enabled).toBe(true);
+});
+
+test('a run’s Details show its event’s files, its window and the command that attaches to it', async ({
+	page,
+	context
+}) => {
+	await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+	const p = await seeded('trig-details');
+	await page.goto(`/projects/${p.id}/triggers/apply`);
+	await expect(page.getByRole('region', { name: 'Runs' })).toBeVisible();
+	const row = page.locator(`#run-${p.first}`);
+	// The agent's own words, and the door the run came in by.
+	await expect(row).toContainText(SUMMARY);
+	await expect(row.getByRole('cell', { name: 'Webhook', exact: true })).toBeVisible();
+
+	await row.getByRole('button', { name: 'Details' }).click();
+	await expect(row.locator(`[aria-controls="run-detail-${p.first}"]`)).toHaveAttribute(
+		'aria-expanded',
+		'true'
+	);
+	const details = page.locator(`#run-detail-${p.first}`);
+	// The event's two files in the machine, under this run's id.
+	await expect(fact(details, 'Files')).toContainText(`/runs/${p.first}/payload`);
+	await expect(fact(details, 'Files')).toContainText(`/runs/${p.first}/headers.json`);
+	// The window it ran in, and the command that reaches it.
+	const attach = `repose attach ${p.slug} -w t-apply`;
+	await expect(fact(details, 'Window')).toContainText(attach);
+	await fact(details, 'Window').getByRole('button', { name: /^Copy/ }).click();
+	expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(attach);
+	// The agent's link, with its host in its name (I-931).
+	await expect(details.getByRole('link', { name: /jobs\.example\.com/ })).toHaveAttribute(
+		'href',
+		LINK
+	);
+	await expect(details).toContainText(p.first);
+	await shots(page, 'trigger-run-details');
+});
+
+test('a duplicate names the run it repeats, and Replay this event replays that run’s event', async ({
+	page
+}) => {
+	const p = await seeded('trig-dup');
+	await page.goto(`/projects/${p.id}/triggers/apply`);
+	const dup = page.locator(`#run-${p.dup}`);
+	await expect(dup.getByRole('cell', { name: /^Skipped/ })).toBeVisible();
+	await dup.getByRole('button', { name: 'Details' }).click();
+	const dupDetails = page.locator(`#run-detail-${p.dup}`);
+	// Its event is the first run's: the files are under that run's id,
+	// and the key it matched on is the event's own.
+	await expect(fact(dupDetails, 'Files')).toContainText(`/runs/${p.first}/payload`);
+	await expect(fact(dupDetails, 'Event')).toContainText('evt-1');
+	await shots(page, 'trigger-duplicate');
+	// The run it repeats is a link, and it opens that run.
+	await fact(dupDetails, 'Event').locator('.linkbtn').click();
+	await expect(page.locator(`#run-detail-${p.first}`)).toBeVisible();
+	await expect(dupDetails).toHaveCount(0);
+
+	// Replay this event fires with payload_run = duplicate_of,
+	// which dedupe never refuses (I-1898); the fake names it as replay_of.
+	await dup.getByRole('button', { name: 'Details' }).click();
+	await dupDetails.getByRole('button', { name: 'Replay this event' }).click();
+	await expect.poll(async () => (await runs(p.id, 'apply'))[0].replay_of).toBe(p.first);
+	const [replay] = await runs(p.id, 'apply');
+	expect(replay.source).toBe('hand');
+	// The new run is the one in view: started by Replay, open on its
+	// details, which link to the run whose event it carried.
+	const row = page.locator(`#run-${replay.run_id}`);
+	await expect(row.getByRole('cell', { name: 'Replay', exact: true })).toBeVisible();
+	const details = page.locator(`#run-detail-${replay.run_id}`);
+	await expect(details).toBeVisible();
+	await details.locator('.linkbtn').click();
+	await expect(page.locator(`#run-detail-${p.first}`)).toBeVisible();
+});
+
+test('Test the gate sends a run’s event through the gate as a dry run', async ({ page }) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'trig-gate',
+		remote_url: 'github.com/heracraft/trig-gate'
+	});
+	const res = await apiPost(`/projects/${p.id}/triggers`, {
+		name: 'apply',
+		kind: 'route',
+		gate: '.repose/gate.sh'
+	});
+	expect(res.ok).toBe(true);
+	const first = await addTriggerRun({
+		project_id: p.id,
+		trigger: 'apply',
+		state: 'done',
+		source: 'route',
+		payload_bytes: 412,
+		ago_minutes: 5
+	});
+	await page.goto(`/projects/${p.id}/triggers/apply`);
+	await page.locator(`#run-${first}`).getByRole('button', { name: 'Details' }).click();
+	// For a dry run the guest runs the gate and starts no agent; the fake
+	// leaves every fire queued, so the request is what this test can see.
+	const fired = page.waitForRequest(
+		(r) => r.method() === 'POST' && r.url().endsWith('/triggers/apply/fire')
+	);
+	await page.locator(`#run-detail-${first}`).getByRole('button', { name: 'Test the gate' }).click();
+	expect((await fired).postDataJSON()).toEqual({ dry_run: true, payload_run: first });
+});
+
+test('Start a run on a schedule’s page starts a run by hand, and Stop stays available', async ({ page }) => {
+	const p = await seeded('trig-run');
+	await page.goto(`/projects/${p.id}/triggers/triage`);
+	const detail = triggerPage(page);
+	await expect(detail.getByRole('button', { name: 'Send test event' })).toHaveCount(0);
+	await detail.getByRole('button', { name: 'Start a run' }).click();
+	await expect.poll(async () => (await runs(p.id, 'triage')).length).toBe(2);
+	const [run] = await runs(p.id, 'triage');
+	expect([run.source, run.state]).toEqual(['hand', 'queued']);
+	// The machine has not been asked for it yet (I-1162's hand-off), and
+	// it opens on its details, so the run just made is the one in view.
+	const row = page.locator(`#run-${run.run_id}`);
+	await expect(row.getByRole('cell', { name: /^Starting/ })).toBeVisible();
+	await expect(row.getByRole('cell', { name: 'By hand', exact: true })).toBeVisible();
+	await expect(page.locator(`#run-detail-${run.run_id}`)).toBeVisible();
+	// A fire is not an op: Stop stays available while it runs (I-1258).
+	await expect(page.getByRole('button', { name: /^Stop/ })).toBeEnabled();
+	await shots(page, 'trigger-page-schedule');
+});
+
+test('Remove asks first, then goes back to the list without it', async ({ page }) => {
+	const p = await seeded('trig-rm');
+	await page.goto(`/projects/${p.id}/triggers/sweep`);
+	const detail = triggerPage(page);
+	await expect(detail.getByTestId('trigger-paused')).toBeVisible();
+	await detail.getByRole('button', { name: 'Remove…' }).click();
+	const confirm = detail.getByTestId('confirm-remove');
+	await expect(confirm).toBeVisible();
+	await shots(page, 'trigger-remove');
+	await confirm.getByRole('button', { name: 'Keep' }).click();
+	await expect(confirm).toHaveCount(0);
+
+	await detail.getByRole('button', { name: 'Remove…' }).click();
+	await confirm.getByRole('button', { name: 'Remove', exact: true }).click();
+	await expect(page).toHaveURL(listURL(p.id));
+	const section = page.locator('#triggers');
+	await expect(section.getByTestId('trigger-row-triage')).toBeVisible();
+	await expect(section.getByTestId('trigger-row-sweep')).toHaveCount(0);
+	expect((await triggers(p.id)).map((t) => t.name).sort()).toEqual(['apply', 'triage']);
+});
+
+test('Edit opens on what the trigger is, without its name or door, and saves', async ({ page }) => {
+	const p = await seeded('trig-edit');
+	await page.goto(`/projects/${p.id}/triggers/triage`);
+	const detail = triggerPage(page);
+	await detail.getByRole('button', { name: 'Edit', exact: true }).click();
+	const form = detail.getByTestId('trigger-form');
+	// The schedule opens in the fields that made it, not as raw text.
+	await expect(form.getByLabel('When', { exact: true })).toHaveValue('weekdays');
+	await expect(form.getByLabel('At', { exact: true })).toHaveValue('07:00');
+	await expect(form.getByLabel('Time zone', { exact: true })).toHaveValue('Europe/Berlin');
+	// The name and the door do not change, so Edit shows neither.
+	await expect(form.getByLabel('Name', { exact: true })).toHaveCount(0);
+	await expect(triggerChoice(form, 'kind', 'route')).toHaveCount(0);
+	await shots(page, 'trigger-edit');
+
+	await form.getByLabel('At', { exact: true }).fill('08:30');
+	await form.getByRole('button', { name: 'More options' }).click();
+	await form.getByLabel(/^Time limit/).fill('30');
+	await form.getByRole('button', { name: 'Save', exact: true }).click();
+	await expect(form).toHaveCount(0);
+	await expect(detail).toContainText('weekdays 08:30');
+	const t = await trigger(p.id, 'triage');
+	expect([t.spec, t.zone, t.timeout_s]).toEqual(['weekdays 08:30', 'Europe/Berlin', 1800]);
+});
+
+test('the form makes a webhook trigger: the prompt reaches the machine and the browser goes to its page', async ({
+	page,
+	context
+}) => {
+	await context.grantPermissions(['clipboard-read', 'clipboard-write']);
 	const p = await createProject(apiURLFromEnv(), {
 		name: 'trig-new-route',
 		remote_url: 'github.com/heracraft/trig-new-route'
 	});
-	await page.goto(`/projects/${p.id}/triggers`);
-	const section = page.locator('#triggers');
-	await section.getByRole('button', { name: 'Add trigger' }).click();
-	const form = section.getByTestId('trigger-form');
-	await form.getByLabel('Name').fill('apply');
-	await form.getByRole('button', { name: 'A webhook' }).click();
-	// One door, two receivers (I-1360): a webhook starts an agent unless
-	// Then says the app. There is no Route field; the URL is the
-	// trigger's own.
-	await expect(form.getByRole('button', { name: 'Start an agent' })).toHaveAttribute(
-		'aria-pressed',
-		'true'
-	);
-	await expect(form.getByLabel('Route')).toHaveCount(0);
-	await form
-		.getByPlaceholder('Triage the new issues')
-		.fill('Read $REPOSE_PAYLOAD and apply if it fits');
+	const form = await addForm(page, p.id);
+	await form.getByLabel('Name', { exact: true }).fill('apply');
+	// A webhook that starts an agent is what the form opens on (I-1360).
+	await expect(triggerChoice(form, 'kind', 'route')).toBeChecked();
+	await expect(triggerChoice(form, 'then', 'agent')).toBeChecked();
+	await form.getByLabel('Prompt', { exact: true }).fill(PROMPT);
 	await shots(page, 'triggers-form');
-	await form.getByRole('button', { name: 'More settings' }).click();
+	await form.getByRole('button', { name: 'More options' }).click();
 	await expect(form.getByTestId('trigger-more')).toBeVisible();
 	await shots(page, 'triggers-form-more');
-	await form.getByRole('button', { name: 'More settings' }).click();
 	await form.getByRole('button', { name: 'Add trigger' }).click();
 
-	await expect(section.getByRole('heading', { name: '1 trigger' })).toBeVisible();
-	await expect(section.getByRole('cell', { name: 'webhook', exact: true })).toBeVisible();
-	// The route is named after the trigger, so the CLI's `repose
-	// webhooks` and this tab say the same name.
-	const routes = await fetch(`${apiURLFromEnv()}/projects/${p.id}/webhooks`, {
-		headers: { Authorization: 'Bearer playwright' }
-	}).then((r) => r.json());
-	expect(routes.map((r: { name: string; trigger?: string }) => [r.name, r.trigger])).toEqual([
-		['apply', 'apply']
-	]);
-	// The prompt reached the machine and the api kept none of it: the
-	// row holds a path, and no page ever draws the text (I-1266).
-	expect(await triggerPrompt(p.id, 'apply')).toBe('Read $REPOSE_PAYLOAD and apply if it fits');
-	const row = await fetch(`${apiURLFromEnv()}/projects/${p.id}/triggers`, {
-		headers: { Authorization: 'Bearer playwright' }
-	}).then((r) => r.json());
-	expect(row[0].prompt_path).toBe('.repose/triggers/apply.md');
-	expect(JSON.stringify(row)).not.toContain('REPOSE_PAYLOAD');
-	// The URL is on the clipboard and never on the page, as a route's is.
-	await expect(section.getByRole('button', { name: 'Copy the URL of apply' })).toBeVisible();
-	await expect(page.locator('body')).not.toContainText('hooks.repose');
+	await expect(page).toHaveURL(pageURL(p.id, 'apply'));
+	const detail = triggerPage(page);
+	await expect(detail.getByRole('heading', { name: 'apply', exact: true })).toBeVisible();
+	// The route is named after the trigger, so `repose webhooks` and this
+	// tab say the same name.
+	const routes = await apiGet<{ name: string; trigger?: string; url: string }[]>(
+		`/projects/${p.id}/webhooks`
+	);
+	expect(routes.map((r) => [r.name, r.trigger])).toEqual([['apply', 'apply']]);
+	// The prompt reached the machine and the api kept none of it: the row
+	// holds a path, and no page draws the text (I-1266).
+	expect(await triggerPrompt(p.id, 'apply')).toBe(PROMPT);
+	const rows = await triggers(p.id);
+	expect(rows[0].prompt_path).toBe('.repose/triggers/apply.md');
+	expect(JSON.stringify(rows)).not.toContain(PROMPT);
+	// Its URL is drawn with the token hidden, and Copy takes the real one.
+	await expect(fact(detail, 'URL')).toBeVisible();
+	const html = await page.content();
+	expect(html).not.toContain(PROMPT);
+	expect(html).not.toContain(urlToken(routes[0].url));
+	await fact(detail, 'URL').getByRole('button', { name: /^Copy/ }).click();
+	expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(routes[0].url);
 	await shots(page, 'triggers-new-route');
 });
 
-test('the form builds a schedule from the six shapes and says when it fires', async ({ page }) => {
+test('the form builds a schedule from the six shapes and shows the spec and zone before it is made', async ({
+	page
+}) => {
 	const p = await createProject(apiURLFromEnv(), {
 		name: 'trig-new-sched',
 		remote_url: 'github.com/heracraft/trig-new-sched'
 	});
-	await page.goto(`/projects/${p.id}/triggers`);
-	const section = page.locator('#triggers');
-	await section.getByRole('button', { name: 'Add trigger' }).click();
-	const form = section.getByTestId('trigger-form');
-	await form.getByLabel('Name').fill('triage');
-	await form.getByRole('button', { name: 'A schedule' }).click();
-	await form.getByLabel('When').selectOption('weekdays');
-	await form.getByLabel('At').fill('07:00');
-	await form.getByLabel('Time zone').fill('Europe/Berlin');
-	// The spec and the zone are shown before it is made, because 07:00
+	const form = await addForm(page, p.id);
+	await form.getByLabel('Name', { exact: true }).fill('triage');
+	await triggerChoice(form, 'kind', 'schedule').check();
+	const when = form.getByLabel('When', { exact: true });
+	await when.selectOption('daily');
+	await form.getByLabel('At', { exact: true }).fill('07:00');
+	await form.getByLabel('Time zone', { exact: true }).fill('Europe/Berlin');
+	// The spec and its zone are shown before it is made, because 07:00
 	// means nothing without the zone it is read in (I-1252).
-	await expect(form.getByTestId('trigger-spec')).toContainText('weekdays 07:00');
-	await expect(form.getByTestId('trigger-spec')).toContainText('Europe/Berlin');
-	await form.getByPlaceholder('Triage the new issues').fill('Triage the new issues');
+	const spec = form.getByTestId('trigger-spec');
+	const shapes: [string, () => Promise<unknown>, string][] = [
+		['every', () => form.getByLabel('Minutes apart', { exact: true }).fill('30'), 'every 30m'],
+		['daily', async () => {}, 'daily 07:00'],
+		['weekdays', async () => {}, 'weekdays 07:00'],
+		['weekends', async () => {}, 'weekends 07:00'],
+		[
+			'days',
+			() => form.getByRole('checkbox', { name: 'wed', exact: true }).check(),
+			'mon,wed 07:00'
+		],
+		['monthly', () => form.locator('#trigger-day').fill('15'), 'monthly 15 07:00']
+	];
+	for (const [shape, fill, text] of shapes) {
+		await when.selectOption(shape);
+		await fill();
+		await expect(spec, shape).toContainText(text);
+		await expect(spec, shape).toContainText('Europe/Berlin');
+	}
+	await when.selectOption('weekdays');
+	await form.getByLabel('Prompt', { exact: true }).fill(PROMPT);
 	await form.getByRole('button', { name: 'Add trigger' }).click();
 
-	await expect(section.getByRole('cell', { name: /^weekdays 07:00/ })).toBeVisible();
-	expect(await triggerPrompt(p.id, 'triage')).toBe('Triage the new issues');
-	await shots(page, 'triggers-new-schedule');
+	await expect(page).toHaveURL(pageURL(p.id, 'triage'));
+	const t = await trigger(p.id, 'triage');
+	expect([t.kind, t.spec, t.zone]).toEqual(['schedule', 'weekdays 07:00', 'Europe/Berlin']);
+	expect(await triggerPrompt(p.id, 'triage')).toBe(PROMPT);
+	await expect(triggerPage(page)).toContainText('weekdays 07:00');
+	await expect(triggerPage(page).getByRole('button', { name: 'Start a run' })).toBeVisible();
 });
 
-test("a prompt is refused while the machine is stopped, in the api's words", async ({ page }) => {
-	const api = apiURLFromEnv();
-	const p = await createProject(api, {
+test("a written prompt is refused while the machine is stopped, in the api's words, and a file is taken", async ({
+	page
+}) => {
+	const p = await createProject(apiURLFromEnv(), {
 		name: 'trig-stopped',
 		remote_url: 'github.com/heracraft/trig-stopped'
 	});
-	await fetch(`${api}/projects/${p.id}/stop`, {
-		method: 'POST',
-		headers: { Authorization: 'Bearer playwright' }
+	await stopProject(apiURLFromEnv(), p.id);
+	// What the api answers a written prompt for a stopped machine.
+	const probe = await apiPost(`/projects/${p.id}/triggers`, {
+		name: 'apply',
+		kind: 'route',
+		route: 'apply',
+		prompt: PROMPT
 	});
-	await page.goto(`/projects/${p.id}/triggers`);
-	const section = page.locator('#triggers');
-	await section.getByRole('button', { name: 'Add trigger' }).click();
-	const form = section.getByTestId('trigger-form');
-	await form.getByLabel('Name').fill('apply');
-	await form.getByPlaceholder('Triage the new issues').fill('do the thing');
+	expect(probe.status).toBe(409);
+	const said = ((await probe.json()) as { error: { message: string } }).error.message;
+
+	const form = await addForm(page, p.id);
+	await form.getByLabel('Name', { exact: true }).fill('apply');
+	await form.getByLabel('Prompt', { exact: true }).fill(PROMPT);
 	await form.getByRole('button', { name: 'Add trigger' }).click();
-	await expect(form.getByTestId('trigger-form-error')).toBeVisible();
+	await expect(form.getByTestId('trigger-form-error')).toHaveText(said);
+	expect(await triggers(p.id)).toEqual([]);
+
 	// The other half of the field works on a stopped machine, as
 	// `--prompt-file` does: the file is not read until the first fire.
-	await form.getByRole('button', { name: 'A file in the machine' }).click();
-	await form.getByPlaceholder('.repose/triggers/apply.md').fill('apply.md');
+	await form.locator('.tswap').click();
+	await form.getByLabel('Prompt file', { exact: true }).fill('apply.md');
 	await form.getByRole('button', { name: 'Add trigger' }).click();
-	await expect(section.getByRole('heading', { name: '1 trigger' })).toBeVisible();
+	await expect(page).toHaveURL(pageURL(p.id, 'apply'));
+	expect((await trigger(p.id, 'apply')).prompt_path).toBe('apply.md');
+	expect(await triggerPrompt(p.id, 'apply')).toBe('');
 });
 
-test('Edit opens on what the trigger is and changes the fields it names', async ({ page }) => {
-	const p = await seeded('trig-edit');
-	await page.goto(`/projects/${p.id}/triggers`);
-	const section = page.locator('#triggers');
-	await section.getByRole('button', { name: 'Change triage' }).click();
-	const form = section.getByTestId('trigger-form');
-	// The schedule opens in the fields that made it, not as raw text.
-	await expect(form.getByLabel('When')).toHaveValue('weekdays');
-	await expect(form.getByLabel('At')).toHaveValue('07:00');
-	await shots(page, 'triggers-edit');
-	await expect(form.getByLabel('Name')).toBeDisabled();
-	await form.getByLabel('At').fill('08:30');
-	await form.getByRole('button', { name: 'More settings' }).click();
-	await form.getByLabel('Timeout, minutes').fill('30');
-	await form.getByRole('button', { name: 'Save', exact: true }).click();
-	await expect(section.getByRole('cell', { name: /^weekdays 08:30/ })).toBeVisible();
-	const rows = await fetch(`${apiURLFromEnv()}/projects/${p.id}/triggers`, {
-		headers: { Authorization: 'Bearer playwright' }
-	}).then((r) => r.json());
-	expect(rows.find((t: { name: string }) => t.name === 'triage').timeout_s).toBe(1800);
-});
-
-test('the list shows each door, its last run and the next fire', async ({ page }) => {
-	const p = await seeded('trig-app');
-	await page.goto(`/projects/${p.id}/triggers`);
-	const section = page.locator('#triggers');
-	await expect(section.getByRole('heading', { name: '3 triggers' })).toBeVisible();
-
-	// The door: a webhook trigger reads `webhook`, with the route's name
-	// where the CLI gave it one of its own (`--route recruiting`); a
-	// schedule reads as its spec. It is in its own column at 1440 and
-	// under the name at phone width, so both cells carry it and the
-	// exact one is the column's.
-	await expect(
-		section.getByRole('cell', { name: 'webhook recruiting', exact: true })
-	).toBeVisible();
-	// Who answers it, beside the door: the agent by its product name.
-	await expect(section.getByRole('cell', { name: /^Claude Code/ }).first()).toBeVisible();
-	// The schedule's cell carries its zone beside the spec, so this is
-	// anchored rather than exact; the name cell's copy reads
-	// "triage weekdays 07:00…" and does not match.
-	await expect(section.getByRole('cell', { name: /^weekdays 07:00/ })).toBeVisible();
-	// The state word is the one the CLI prints.
-	await expect(section.getByRole('cell', { name: /done/ }).first()).toBeVisible();
-	await expect(section.getByRole('cell', { name: /failed/ }).first()).toBeVisible();
-	// A trigger that is off says so and offers On.
-	await expect(section.getByRole('button', { name: 'Turn sweep on' })).toBeVisible();
-	await expect(section.getByRole('button', { name: 'Turn apply off' })).toBeVisible();
-	// Every row offers the same four: Run, Edit, On/Off and Remove.
-	await expect(section.getByRole('button', { name: 'Change apply' })).toBeVisible();
-	await expect(section.getByRole('button', { name: 'Remove apply' })).toBeVisible();
-	await expect(section.getByRole('button', { name: 'Remove sweep' })).toBeVisible();
-	// At phone width the On column is not drawn, so the door moves under
-	// the name: a list of names alone does not say which trigger fires
-	// on a webhook and which on a clock.
-	await page.setViewportSize({ width: 390, height: 844 });
-	await expect(section.getByRole('cell', { name: 'apply webhook recruiting' })).toBeVisible();
-	await page.setViewportSize({ width: 1280, height: 720 });
-	// A route trigger's URL is in its expansion, on the clipboard, and
-	// never on the page.
-	await expect(page.locator('body')).not.toContainText('hooks.repose');
-	await shots(page, 'triggers-list');
-});
-
-test('a row opens into its runs, with the agent’s own words', async ({ page }) => {
-	const p = await seeded('trig-runs');
-	await page.goto(`/projects/${p.id}/triggers`);
-	const section = page.locator('#triggers');
-	await section.getByRole('button', { name: 'apply', exact: true }).click();
-	await expect(section.getByText('applied to Senior Go at Intel')).toBeVisible();
-	// The agent's own link, with the host beside the label so the words
-	// the agent chose are not the only thing saying where it leads
-	// (I-931), and the door the run came in by.
-	await expect(
-		section.getByRole('link', { name: 'The application · jobs.example.com' })
-	).toHaveAttribute('href', 'https://jobs.example.com/a/1829');
-	await expect(section.getByText('route', { exact: true })).toBeVisible();
-	// A route trigger's URL lives here, as a button and not as text, and
-	// so does the dry run that writes a gate (I-1254).
-	await expect(section.getByRole('button', { name: 'Copy the URL of apply' })).toBeVisible();
-	await expect(section.getByRole('button', { name: 'Dry run apply' })).toBeVisible();
-	await expect(page.locator('body')).not.toContainText('hooks.repose');
-	await shots(page, 'triggers-runs');
-});
-
-test('Run fires the trigger and the row says it is running', async ({ page }) => {
-	const p = await seeded('trig-fire');
-	await page.goto(`/projects/${p.id}/triggers`);
-	const section = page.locator('#triggers');
-	await section.getByRole('button', { name: 'Run apply now' }).click();
-	// The fire is a row the machine has not been asked for yet, so the
-	// run reads `queued` (I-1162's hand-off).
-	await expect(section.getByRole('cell', { name: /queued/ }).first()).toBeVisible();
-	// A fire is not an op: Stop stays available while it runs (I-1258).
-	await expect(page.getByRole('button', { name: /^Stop/ })).toBeEnabled();
-});
-
-test('Remove asks in the row and names what goes with it', async ({ page }) => {
-	const p = await seeded('trig-rm');
-	await page.goto(`/projects/${p.id}/triggers`);
-	const section = page.locator('#triggers');
-	// sweep is the one that is off, so its button offers On.
-	await section.getByRole('button', { name: 'Turn sweep on' }).waitFor();
-	await section.getByRole('button', { name: 'Remove sweep' }).click();
-	const confirm = section.getByTestId('confirm-remove-trigger');
-	await expect(confirm).toBeVisible();
-	await confirm.getByRole('button', { name: 'Remove' }).click();
-	await expect(section.getByRole('heading', { name: '2 triggers' })).toBeVisible();
-});
-
-/**
- * Where a control is, as a string, so two states compare in one expect.
- * Only the box; a hidden control is "gone".
- */
-async function at(page: Page, selector: string): Promise<string> {
-	const el = page.locator(selector).first();
-	if ((await el.count()) === 0) return 'gone';
-	const b = await el.boundingBox();
-	return b ? `${Math.round(b.x)},${Math.round(b.y)},${Math.round(b.width)}` : 'gone';
-}
-
-// The owner, 2026-11-19, on the live form: "a lot of layout shifts as
-// you do the different combinations". A control the user has just used,
-// or is about to, keeps its place: the Name input and the Fires on
-// control do not move or resize when the door changes, the time zone
-// stays in its column across the six shapes, and the buttons under the
-// receiver's fields stay put when the prompt becomes a path or the agent
-// becomes the app. What the form holds still changes; what moves is
-// only what has to.
-for (const width of [1440, 390]) {
-	test(`the form keeps its controls in place across every switch at ${width}`, async ({ page }) => {
-		const p = await createProject(apiURLFromEnv(), {
-			name: `trig-still-${width}`,
-			remote_url: `github.com/heracraft/trig-still-${width}`
-		});
-		await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
-		await page.goto(`/projects/${p.id}/triggers`);
-		const section = page.locator('#triggers');
-		await section.getByRole('button', { name: 'Add trigger' }).click();
-		const form = section.getByTestId('trigger-form');
-		await form.getByLabel('Name').fill('triage');
-		const dir = process.env.REPOSE_SHOTS_DIR;
-		const shot = async (name: string) => {
-			if (dir) await page.screenshot({ path: `${dir}/still-${name}-${width}.png` });
-		};
-		const name = '#trigger-name';
-		const fires = '[aria-labelledby="trigger-kind-label"]';
-		const submit = 'button[type=submit]';
-		const zone = '#trigger-zone';
-
-		// The prompt becomes a path and back: the buttons stay.
-		const nameAt = await at(page, name);
-		const firesAt = await at(page, fires);
-		const submitAt = await at(page, submit);
-		await shot('webhook-agent-write');
-		await form.getByRole('button', { name: 'A file in the machine' }).click();
-		await shot('webhook-agent-file');
-		expect(await at(page, submit)).toBe(submitAt);
-		await form.getByRole('button', { name: 'Write it here' }).click();
-
-		// The agent becomes the app: the first row stays. The buttons do
-		// move (the prompt block goes, 121 px live at 1440), which the
-		// design doc leaves alone: see triggers.md §3, "What a switch adds
-		// or removes still moves what is under it". More settings is gone,
-		// because a forward has none.
-		await form.getByRole('button', { name: 'Forward to your app' }).click();
-		await shot('webhook-forward');
-		expect(await at(page, name)).toBe(nameAt);
-		expect(await at(page, fires)).toBe(firesAt);
-		const moreLine = (await form.getByRole('button', { name: 'More settings' }).count()) === 0;
-		expect(moreLine).toBe(true);
-		await form.getByRole('button', { name: 'Start an agent' }).click();
-		expect(await at(page, submit)).toBe(submitAt);
-
-		// The door becomes a schedule: the name keeps its width and Fires
-		// on its place, though Then is no longer drawn.
-		await form.getByRole('button', { name: 'A schedule' }).click();
-		await shot('schedule-every');
-		expect(await at(page, name)).toBe(nameAt);
-		expect(await at(page, fires)).toBe(firesAt);
-
-		// The six shapes: the zone keeps its column at 1440.
-		const zoneAt = await at(page, zone);
-		for (const shape of ['daily', 'weekdays', 'weekends', 'days', 'monthly']) {
-			await form.getByLabel('When').selectOption(shape);
-			await shot(`schedule-${shape}`);
-			if (width === 1440) expect(await at(page, zone), shape).toBe(zoneAt);
-		}
-		await form.getByRole('button', { name: 'A webhook' }).click();
-		expect(await at(page, name)).toBe(nameAt);
-		expect(await at(page, fires)).toBe(firesAt);
-		await form.getByRole('button', { name: 'More settings' }).click();
-		await shot('webhook-more');
+test('the form’s choices are radio lists, and each answer is what the api gets', async ({
+	page
+}) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'trig-choices',
+		remote_url: 'github.com/heracraft/trig-choices'
 	});
-}
+	const form = await addForm(page, p.id);
+	const section = page.locator('#triggers');
+	// Cancel goes back to the list, with the hand on Add trigger again.
+	await form.getByRole('button', { name: 'Cancel' }).click();
+	await expect(form).toHaveCount(0);
+	await expect(section.getByRole('button', { name: 'Add trigger' })).toBeFocused();
+	await section.getByRole('button', { name: 'Add trigger' }).click();
+
+	// Four choices, each a named list of named radios, opening on the
+	// answer `repose triggers add` takes by default.
+	const list = (name: string) => form.locator(`input[type="radio"][name="trigger-${name}"]`);
+	for (const [name, count, checked] of [
+		['kind', 2, 'route'],
+		['then', 2, 'agent'],
+		['dedupe', 3, 'off'],
+		['stopped', 3, 'skip']
+	] as const) {
+		await expect(list(name), name).toHaveCount(count);
+		await expect(triggerChoice(form, name, checked), name).toBeChecked();
+		for (const radio of await list(name).all()) await expect(radio).toHaveAccessibleName(/\S/);
+		await expect(list(name).first().locator('xpath=ancestor::fieldset[1]')).toHaveAccessibleName(
+			/\S/
+		);
+	}
+	// A schedule has no Then and no Duplicates: those are a webhook's.
+	await triggerChoice(form, 'kind', 'schedule').check();
+	await expect(list('then')).toHaveCount(0);
+	await expect(list('dedupe')).toHaveCount(0);
+	await expect(list('stopped')).toHaveCount(3);
+	// Forwarding to the app has none of the agent's choices.
+	await triggerChoice(form, 'kind', 'route').check();
+	await triggerChoice(form, 'then', 'forward').check();
+	await expect(list('dedupe')).toHaveCount(0);
+	await expect(list('stopped')).toHaveCount(0);
+	await triggerChoice(form, 'then', 'agent').check();
+
+	await form.getByLabel('Name', { exact: true }).fill('github');
+	await form.getByLabel('Prompt', { exact: true }).fill(PROMPT);
+	await triggerChoice(form, 'dedupe', 'header').check();
+	await form.getByLabel('Header', { exact: true }).fill('X-GitHub-Delivery');
+	await triggerChoice(form, 'stopped', 'start-stop').check();
+	await shots(page, 'triggers-form-choices');
+	await form.getByRole('button', { name: 'Add trigger' }).click();
+	await expect(page).toHaveURL(pageURL(p.id, 'github'));
+	const t = await trigger(p.id, 'github');
+	expect([t.dedupe, t.allow_start, t.stop_after]).toEqual(['header:X-GitHub-Delivery', true, true]);
+});

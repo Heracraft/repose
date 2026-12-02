@@ -269,6 +269,30 @@ func TrustScript(binary, dir, approvalsJSON string) string {
 // (2026-11-17) — while the test that was supposed to cover it asserted
 // the environment of the client.
 func NewWindow(session, window, dir, binary, prompt, approvalsJSON string, env ...string) string {
+	return newWindow(session, window, dir, binary, approvalsJSON, StartCommand(binary, prompt), env)
+}
+
+// NewWindowFromFile is NewWindow for a prompt that waits in a file: the
+// window's shell reads promptFile when it starts and hands its text to the
+// agent as the same argv word NewWindow would (DECISIONS I-1904). tmux
+// takes a command of at most 16 KiB in one message, so a prompt carried in
+// the new-window command fails past 16,309 bytes of plain text and 12,413
+// of English with apostrophes (each `'` is five bytes quoted), measured on
+// tmux 3.7c; read from a file, the prompt is bounded by one argv word
+// (MAX_ARG_STRLEN, 128 KiB). The agent gets the file's text without its
+// trailing newlines, which `$(...)` drops, and without NUL bytes, which no
+// argv word can hold. prompt is the same text, for the refusal alone: a
+// form that refuses it (pi and a leading `@`) refuses it here too, and ok
+// is false.
+func NewWindowFromFile(session, window, dir, binary, prompt, promptFile, approvalsJSON string, env ...string) (string, bool) {
+	start, ok := StartCommandFromFile(binary, prompt, promptFile)
+	if !ok {
+		return "", false
+	}
+	return newWindow(session, window, dir, binary, approvalsJSON, start, env), true
+}
+
+func newWindow(session, window, dir, binary, approvalsJSON, start string, env []string) string {
 	line := TrustScript(binary, dir, approvalsJSON) +
 		fmt.Sprintf("tmux new-window -t %s -n %s -c %s", session, window, dir)
 	for _, kv := range env {
@@ -277,5 +301,51 @@ func NewWindow(session, window, dir, binary, prompt, approvalsJSON string, env .
 		}
 		line += " -e " + Quote(kv)
 	}
-	return line + " -d " + StartCommand(binary, prompt)
+	return line + " -d " + start
+}
+
+// promptMarker stands in for the prompt while a form is laid out, so the
+// words around it are the form's own. An argv word cannot hold a NUL, so
+// no fixed word of a form holds this.
+const promptMarker = "\x00repose-prompt\x00"
+
+// StartCommandFromFile is StartCommand for a prompt that waits in
+// promptFile: tmux's shell reads the file into a variable of its own and
+// execs the agent with the same words StartCommand gives it, the prompt's
+// word being "$repose_p", joined to a form's own prefix
+// (`--prompt-interactive=`) where the form has one. The variable is not
+// exported, so the prompt is in the agent's argv and not in its
+// environment. `exec` keeps the agent the pane's own process, as a
+// one-command line is under bash. ok is false where StartCommand would
+// carry no prompt: no form for binary, or a form that refuses prompt.
+func StartCommandFromFile(binary, prompt, promptFile string) (string, bool) {
+	if _, ok := PromptArgv(binary, prompt); !ok {
+		return "", false
+	}
+	args, ok := PromptArgv(binary, promptMarker)
+	if !ok {
+		return "", false
+	}
+	line := "repose_p=$(cat -- " + Quote(promptFile) + ") && exec " + Quote(binary)
+	carried := 0
+	for _, a := range args {
+		before, after, found := strings.Cut(a, promptMarker)
+		switch {
+		case !found:
+			line += " " + Quote(a)
+		case after != "":
+			// Only a prompt at its word's end has a file form.
+			return "", false
+		case before == "":
+			line += ` "$repose_p"`
+			carried++
+		default:
+			line += " " + Quote(before) + `"$repose_p"`
+			carried++
+		}
+	}
+	if carried != 1 {
+		return "", false
+	}
+	return Quote(line), true
 }

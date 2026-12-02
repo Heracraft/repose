@@ -207,6 +207,11 @@ func cleanTriggerRun(guestID string, t *guestdv1.TriggerRun) (*hostdv1.TriggerRu
 		FinishedUnix: t.GetFinishedUnix(),
 	}
 	ev.LinkUrl, ev.LinkLabel = cleanLink(t.GetLinkUrl(), t.GetLinkLabel())
+	// A duplicate's link to the run that let its event in (I-1898): a run
+	// id or nothing, since the api stores it as one.
+	if id, err := uuid.Parse(t.GetDuplicateOf()); err == nil && id.String() == t.GetDuplicateOf() {
+		ev.DuplicateOf = t.GetDuplicateOf()
+	}
 	if ev.Trigger == "" {
 		return nil, false
 	}

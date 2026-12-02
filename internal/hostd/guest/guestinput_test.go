@@ -481,3 +481,29 @@ func TestCleanSignalsCarriesAWindowlessAgentsStartAndInbox(t *testing.T) {
 		t.Errorf("window = %+v, want neither", a[2])
 	}
 }
+
+// TestATriggerRunsDuplicateLinkIsARunIDOrNothing (DECISIONS I-1898): a
+// duplicate's link to the run that let its event in reaches the api when
+// it is a run id, and is dropped, keeping the event, when it is anything
+// else a guest chose to send.
+func TestATriggerRunsDuplicateLinkIsARunIDOrNothing(t *testing.T) {
+	const of = "0199aaaa-0000-7000-8000-0000000000b1"
+	base := func(dup string) *guestdv1.TriggerRun {
+		return &guestdv1.TriggerRun{RunId: "0199aaaa-0000-7000-8000-0000000000b2", Trigger: "apply",
+			State: "skipped", Reason: "duplicate", DedupeKey: "d1", DuplicateOf: dup}
+	}
+	ev, ok := cleanTriggerRun(gid1, base(of))
+	if !ok || ev.GetDuplicateOf() != of || ev.GetDedupeKey() != "d1" {
+		t.Fatalf("a duplicate's link was not relayed: %+v %v", ev, ok)
+	}
+	for _, bad := range []string{"not-a-run", strings.Repeat("x", 500), of + "\nmore"} {
+		ev, ok := cleanTriggerRun(gid1, base(bad))
+		if !ok {
+			t.Errorf("a bad link %q dropped the whole event", bad)
+			continue
+		}
+		if ev.GetDuplicateOf() != "" {
+			t.Errorf("a link %q reached the api", bad)
+		}
+	}
+}

@@ -42,6 +42,8 @@ import {
 	apiURLFromEnv,
 	setBilling,
 	resetBilling,
+	apiPost,
+	addTriggerRun,
 	BASE_URL
 } from '../tests/helpers';
 import { CDP_PORT } from './cdp';
@@ -133,7 +135,8 @@ const PAGES: Target[] = [
 		name: '/projects/[id]/config',
 		signedIn: true,
 		url: () => `/projects/${projectId}/config`,
-		ready: (page) => expect(page.getByRole('heading', { level: 2, name: 'Revisions' })).toBeVisible()
+		ready: (page) =>
+			expect(page.getByRole('heading', { level: 2, name: 'Revisions' })).toBeVisible()
 	},
 	// The dashboard's other pages (I-841): Questions, a project's other
 	// tabs and Settings' tabs. A tab page's title is the project's name.
@@ -151,6 +154,23 @@ const PAGES: Target[] = [
 		signedIn: true,
 		url: () => `/projects/${projectId}/browser`,
 		ready: (page) => expect(page.getByTestId('view-screen')).toBeVisible()
+	},
+	// Triggers: the list and a trigger's own page (I-1906). The webhook
+	// trigger has runs, so the page draws its URL, settings, runs and a
+	// duplicate's line.
+	{
+		name: '/projects/[id]/triggers',
+		signedIn: true,
+		url: () => `/projects/${projectId}/triggers`,
+		ready: (page) =>
+			expect(page.getByRole('link', { name: 'a11y-hook', exact: true })).toBeVisible()
+	},
+	{
+		name: '/projects/[id]/triggers/[name]',
+		signedIn: true,
+		url: () => `/projects/${projectId}/triggers/a11y-hook`,
+		ready: (page) =>
+			expect(page.getByRole('heading', { level: 2, name: 'a11y-hook', exact: true })).toBeVisible()
 	},
 	...(['events', 'usage', 'snapshots'] as const).map(
 		(tab): Target => ({
@@ -272,6 +292,34 @@ test.beforeAll(async () => {
 		remote_url: 'github.com/heracraft/a11y-app'
 	});
 	projectId = p.id;
+	const made = await apiPost(`/projects/${p.id}/triggers`, {
+		name: 'a11y-hook',
+		kind: 'route',
+		dedupe: 'header:X-Request-Id',
+		gate: '.repose/gate.sh'
+	});
+	if (!made.ok) throw new Error(`seed trigger: ${made.status}`);
+	const first = await addTriggerRun({
+		project_id: p.id,
+		trigger: 'a11y-hook',
+		state: 'done',
+		summary: 'Triaged the alert',
+		source: 'route',
+		window: 't-a11y-hook',
+		payload_bytes: 412,
+		ago_minutes: 14,
+		took_seconds: 112
+	});
+	await addTriggerRun({
+		project_id: p.id,
+		trigger: 'a11y-hook',
+		state: 'skipped',
+		reason: 'duplicate',
+		source: 'route',
+		duplicate_of: first,
+		dedupe_key: 'evt-1',
+		ago_minutes: 9
+	});
 });
 
 /** Fails the test on a bounce, a low score or a binary audit KNOWN_FAILURES does not name. */

@@ -958,6 +958,9 @@ message TriggerRunEvent {
   // 14 was payload_kept; the api derives it (I-1262).
   reserved 14;
   string source = 15;         // route|clock|hand
+  // On a duplicate skip: the run that first let the event in, a uuid or
+  // empty (DECISIONS I-1898).
+  string duplicate_of = 16;
 }
 message Event {
   string event_id = 1;

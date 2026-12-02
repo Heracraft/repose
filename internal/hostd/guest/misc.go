@@ -258,15 +258,21 @@ func (m *Manager) runTrigger(ctx context.Context, c *hostdv1.RunTrigger) (*hostd
 		}
 		return nil, errf(CodeGuestUnresponsive, "guestd RunTrigger: %v", err)
 	}
-	if res == nil {
-		res = &guestdv1.TriggerRunResult{}
-	}
 	// The result is a guest's words: the state is bounded to what a guest
 	// may say, and the reason's own free text (a gate's last line of
 	// stderr) is tenant content, so the log line carries the enum word
 	// alone and the api gets the rest.
 	state := res.GetState()
-	if !triggerrun.GuestStates[state] {
+	switch {
+	case state == "":
+		// An ok answer with no state is a guestd from before 2026-12-02,
+		// whose dispatch dropped the result. The run's real state went up
+		// first, in the TriggerRun notify every admission path sends, so
+		// this answer only takes the run off the api's hand-off; reading
+		// it as failed ended every clock fire whose reply beat that notify
+		// (DECISIONS I-1900).
+		state = triggerrun.StateWorking
+	case !triggerrun.GuestStates[state]:
 		state = triggerrun.StateFailed
 	}
 	m.log(g).Info("trigger run", "event", "trigger_run", "run_id", c.RunId,
