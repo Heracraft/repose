@@ -78,10 +78,12 @@
 			}
 		</style>
 		<!-- The fonts are self-hosted (static/fonts, @font-face in
-		     routes/layout.css). Three cuts are fetched before the CSS that
+		     routes/layout.css). Four cuts are fetched before the CSS that
 		     names them arrives: Inter is the body text of every page, Noto
-		     Serif 400 every page title, and Geist Mono 400 the landing's
-		     install line and the dashboard's commands. -->
+		     Serif 400 every page title, Geist Mono 400 the landing's
+		     install line and the dashboard's commands, and Geist Mono 500
+		     the docs' command headings, which otherwise swap in a pixel
+		     lower after a page opens. -->
 		<link
 			rel="preload"
 			href="%sveltekit.assets%/fonts/inter-latin-opsz-normal.woff2"
@@ -99,6 +101,13 @@
 		<link
 			rel="preload"
 			href="%sveltekit.assets%/fonts/geist-mono-latin-400-normal.woff2"
+			as="font"
+			type="font/woff2"
+			crossorigin="anonymous"
+		/>
+		<link
+			rel="preload"
+			href="%sveltekit.assets%/fonts/geist-mono-latin-500-normal.woff2"
 			as="font"
 			type="font/woff2"
 			crossorigin="anonymous"

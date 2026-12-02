@@ -1,37 +1,27 @@
 ---
 title: GitHub connector
-description: Machines use GitHub as you, through repose's GitHub App. Each machine reaches its own repository, and more when you allow it.
+description: Machines use GitHub as you, through repose's GitHub App. Each machine reaches its own repository, and more when you approve.
 section: Using repose
 parent: connectors
 order: 14.21
 ---
 
-With repose's GitHub App, your machines use GitHub as you. Commits, pull requests and comments are yours, marked with the app's badge. Nothing is copied from your laptop.
+With repose's GitHub App, your machines use GitHub as you. Each machine gets its own short-lived token for its own repository, and more only when you approve. Nothing is copied from your laptop.
 
-Your account uses one way to reach GitHub at a time: your laptop's `gh` login, this app, or neither ([what the machines use for GitHub](/docs/secrets#what-the-machines-use-for-github)). Connecting the app switches your account to it. Pick another under **GitHub access** on **Connectors**.
+Connecting the app switches your account from your laptop's `gh` login to the app ([what the machines use for GitHub](/docs/secrets#what-the-machines-use-for-github)).
 
 ## Connect
 
-1. On the dashboard, open **Connectors**, **GitHub**, and select **Install on GitHub**.
-2. On GitHub, pick the account or organisation and the repositories, and approve.
+**Connectors** → **Add a connector** → **GitHub** → **Install on GitHub**
 
-GitHub sends you back to the dashboard, signed in. Your GitHub account must see the installation. For an organisation, an owner installs the app once; then every member can connect it on their own repose account. Each member's machines reach only what that member can reach.
-
-An organisation on Copilot Business or Enterprise must allow **MCP servers in Copilot** for the MCP server to answer.
-
-The connector can't be added with `repose connectors add`: only GitHub's install signs you in.
+- On GitHub, pick the account or organisation and the repositories, and approve.
+- For an organisation, an owner installs the app once. Then each member connects it on their own repose account.
 
 ## What each machine reaches
 
-| Machine | Reaches, without asking |
-|---|---|
-| From `repose run` in a checkout of a GitHub repository | That repository: read and push |
-| With no GitHub repository (made on the dashboard) | Nothing |
-| From a checkout the app doesn't reach | Nothing |
-
-An agent asks with `repose-ask --grant github`. A grant reaches the machine's own repository; on a machine with no GitHub repository it reaches every repository the app reaches, and the question says how many. When the grant ends, the machine has what it had before.
-
-A machine pushes only where you can push. To add or remove repositories, open the connector's page and select **Change repositories**.
+- A machine started with `repose run` in a checkout of a GitHub repository can read and push to that repository, without asking.
+- For more, an agent asks for a grant: `repose-ask --grant github`. On a machine with no GitHub repository, a grant reaches every repository the app reaches.
+- A machine pushes only where you can push. To add or remove repositories, use **Change repositories** on the connector's page.
 
 ## Scopes
 
@@ -42,19 +32,10 @@ A machine pushes only where you can push. To add or remove repositories, open th
 
 ## What the agents see
 
-- `git` and `gh` use the app's token. `git@github.com:` remotes go over HTTPS.
-- An MCP server named `github`: GitHub's own [remote MCP server](https://github.com/github/github-mcp-server).
-- A `GH_TOKEN` secret you stored earlier stays off the machine.
+- `git` and `gh` use the app's token, and GitHub's MCP server is there too. SSH remotes work too.
+- The token is short-lived, in memory only, never in snapshots, and revoked when the grant ends.
+- A `GH_TOKEN` secret you stored stays off the machine.
 
-The token is at `/run/repose/connectors/github/token`, in memory only, never in snapshots. `~/.config/gh/hosts.yml` links to a file beside it, and repose adds `version: "1"` to `~/.config/gh/config.yml` so `gh` reads it. Each token lasts up to 8 hours; repose makes the next one before it ends and revokes it when the grant ends.
+Don't run `gh auth login` on the machine: repose writes over it.
 
-Don't run `gh auth login` on the machine: repose writes over it with the next token.
-
-## When it stops working
-
-The connector shows as broken, and machines lose GitHub, when:
-
-- GitHub's sign-in ends: after 6 months, or when you revoke the app in your GitHub settings. Select **Sign in to GitHub** on the connector's page.
-- You uninstall the app, or remove a permission it needs. Install it again from the connector's page.
-
-Disconnecting your last GitHub connector leaves your account on neither. Pick **Your gh login** under **GitHub access** on **Connectors** to copy it again.
+GitHub ends the app's sign-in after 6 months, or when you revoke the app. The connector then shows as broken: select **Sign in to GitHub** on its page.
