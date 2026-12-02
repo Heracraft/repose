@@ -3773,6 +3773,82 @@ its steps bite if they are taken in the wrong order.
    false (`infra/README.md`, "DNS while manage_dns is false"). Two expected
    warnings, and this is the other one.
 
+## Adding an AMD host and moving host-02's guests
+
+The owner's step, because it spends money and moves tenants (DECISIONS
+I-1894). host-02 is an Intel `D32s_v7`; its guests stall for 70 to 140 ms
+whenever other guests on it are busy, and an AMD `D32as_v7` does not
+(`docs/reports/2026-12-02-guest-speed.md`). host-03 is the AMD host, the
+same 32 vCPUs, 128 GB and 11 seats, at $1.453 an hour against $2.117. Both
+bill while both exist, so move and retire on the same day.
+
+Run every command from the main checkout with the branch that added
+`nixosConfigurations.host-03` merged: nixos-anywhere installs from the
+checkout the apply runs from, not from git.
+
+0. Optional, and the cheaper proof: staging. `staging.tfvars` already
+   names `Standard_D2as_v7`, so the monthly create-register-destroy
+   exercise (`docs/workstreams/11-infra-opentofu.md` §7) installs the AMD
+   shape. It needs the staging edge, which did not answer on 2026-12-02.
+1. `repose-admin hosts add --name host-03 --provider azure` prints a join
+   token. It expires in 24 hours.
+2. In `infra/azure/prod/prod.tfvars`, change exactly this:
+
+   ```
+   hosts = ["host-02", "host-03"]
+   host_flake_attrs = {
+     host-02 = "host-02"
+     host-03 = "host-03"
+   }
+   host_shapes = {
+     host-03 = {
+       size  = "Standard_D32as_v7"
+       class = "azure-d32as-v7"
+     }
+   }
+   ```
+
+   host-03 takes everything else from the fleet values host-02 runs on:
+   zone 1, a 2048 GB data disk at 16,000 IOPS and 600 MB/s, a 512 GB OS
+   disk. The globals (`host_size = "Standard_D32s_v7"`) stay as they are
+   until host-02 is gone: changing them now plans a resize of host-02.
+3. In `infra/azure/prod/prod.local.tfvars`: `join_tokens = { host-03 =
+   "<token>" }`.
+4. `make -C infra plan ENV=prod`. Read it: host-03's VM, data disk and its
+   attachment, NIC and the install steps, the two expected warnings
+   (`dns_is_managed_or_manual`, and the inventory check), and **no change
+   to host-02**. A plan that touches host-02 is proposing to reboot it.
+   Then `make -C infra apply ENV=prod`. The install checks `/dev/kvm` and
+   that `kvm_amd` nested is `1`.
+5. Check the host: `repose-admin hosts list` shows host-03 `ready`; on it,
+   `systemctl is-active repose-kvm` says `active`, `cat
+   /sys/module/kvm_amd/parameters/nested` says `1`, and `systemctl
+   --failed` lists nothing. Then `repose-admin hosts smoke host-03`.
+6. Measure host-03's park write rate ("Guest park" step 3) and put it in
+   `nix/hosts/host-03.nix`, then switch host-03 ("Switch a host to main").
+   Until then a host restart parks only what the floor rate allows.
+7. Move the projects: "Retiring a host once its projects are moved" with
+   host-02 as the host and `--to host-03`. Every caution there holds. Three
+   more because the CPU changes:
+   - A move is a cold boot on the target. No memory crosses: a running or
+     resting machine is stopped with a disk snapshot first, and its
+     processes are gone, as on any move.
+   - A program a tenant compiled for the exact CPU (`-march=native`,
+     `target-cpu=native`) on host-02 may use instructions AMD Turin does not
+     have (AMX, AVX512-FP16) and stop with `Illegal instruction`. Rebuilding
+     it on the machine fixes it. Say so in the note to tenants.
+   - Seats do not change: both sizes are 11. Add host-03 before draining
+     host-02, or the fleet's seats drop to 0 between the two steps.
+8. Retire host-02 (that section's steps 3 to 6). In the same `prod.tfvars`
+   edit that removes host-02 from `hosts` and `host_flake_attrs`, promote
+   the globals to host-03's shape, `host_size = "Standard_D32as_v7"` and
+   `host_class = "azure-d32as-v7"`, and delete the `host-03` entry in
+   `host_shapes`. The re-plan after the destroy must show no change to
+   host-03.
+
+If host-03 misbehaves before any project moves, drain it and destroy it
+as in step 8: nothing on host-02 changed.
+
 ## Suspected cross-tenant access
 
 1. Drain every host, one at a time: `repose-admin hosts drain <name>`
