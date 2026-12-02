@@ -113,7 +113,7 @@ describe('waits for the unlock (I-1682)', () => {
 		expect(parkedFor('unlock')).not.toBe(parkedFor('login'));
 	});
 	it('a machine resting as a save says what wakes it, and nothing otherwise', () => {
-		const wakesAt = (waits_for: string) =>
+		const wakesAt = (waits_for: 'unlock' | 'login') =>
 			restingWaitText({
 				state: 'running',
 				host_name: 'mac-mini',

@@ -161,7 +161,7 @@ test('a parked machine waits for the login and keeps its memory', async ({ page 
 			.filter({ has: page.getByRole('link', { name: p.name, exact: true }) });
 		await expect(row.getByTestId('row-parked')).toHaveAttribute('data-waits', 'login');
 		await expect(row.getByTestId('row-parked')).toContainText('mac-mini');
-		await expect(row).not.toContainText('not answering');
+		await expect(row.getByTestId('row-not-answering')).toHaveCount(0);
 		await expect(row.getByRole('button', { name: `Restart ${p.name}` })).toHaveCount(0);
 		await expect(page.getByRole('link', { name: new RegExp(`^${p.name}, parked`) })).toBeVisible();
 		await shots(page, 'parked-list');

@@ -557,7 +557,7 @@ test('a machine whose host is not answering says so on its row', async ({ page }
 		await route.fulfill({ response: res, json: list });
 	});
 	await page.goto('/projects');
-	await expect(row(page, p.name)).toContainText('not answering');
+	await expect(row(page, p.name).getByTestId('row-host-offline')).toBeVisible();
 });
 
 // A machine in error was visible only as a red line inside its own row.

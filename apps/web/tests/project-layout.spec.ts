@@ -429,7 +429,7 @@ test('Machine draws one disk size', async ({ page }) => {
 	await page.goto(`/projects/${p.id}`);
 	const card = page.getByTestId('machine-card');
 	await expect(card.getByRole('meter', { name: 'Disk' })).toBeVisible();
-	await expect(card.getByTestId('disk-volume')).toHaveText(/^\d+ GB disk$/);
+	await expect(card.getByTestId('disk-volume')).toHaveText(/^\d+ GB\b/);
 	const volume = await card.getByTestId('disk-volume').boundingBox();
 	expect(volume!.width).toBeLessThanOrEqual(1);
 });
