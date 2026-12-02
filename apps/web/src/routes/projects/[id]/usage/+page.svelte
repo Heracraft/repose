@@ -150,6 +150,7 @@
 						label="You have {allowance.left} of {allowance.inc} burst core-hours left this month."
 						used={allowance.used}
 						limit={allowance.inc}
+						remaining
 						valueText=""
 					/>
 				{:else}

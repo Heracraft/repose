@@ -682,6 +682,7 @@
 								label="Burst"
 								used={billing.usage.burst_core_hours ?? 0}
 								limit={billing.usage.burst_included_core_hours ?? 0}
+								remaining
 								valueText="{Math.max(
 									Math.ceil(
 										(billing.usage.burst_included_core_hours ?? 0) -

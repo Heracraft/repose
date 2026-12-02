@@ -114,7 +114,10 @@ test('usage shows the burst left, and when it is used up', async ({ page }) => {
 	await setBilling({ mode: 'active', plan: 'plus', burst_core_hours: 19 });
 	try {
 		await page.goto(`/projects/${p.id}/usage`);
-		await expect(page.getByTestId('burst-allowance').getByRole('meter')).toBeVisible();
+		// The bar holds what is left, as its sentence says: 31 of 50.
+		const meter = page.getByTestId('burst-allowance').getByRole('meter');
+		await expect(meter).toHaveAttribute('aria-valuenow', '31');
+		await expect(meter).toHaveAttribute('aria-valuemax', '50');
 		await expect(page.getByTestId('burst-next-size').getByRole('link')).toBeVisible();
 		await expect(page.getByTestId('project-burst')).toBeVisible();
 

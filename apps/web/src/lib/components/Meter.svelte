@@ -17,7 +17,8 @@
 		unit = 'GB',
 		valueText,
 		testid,
-		stack = false
+		stack = false,
+		remaining = false
 	}: {
 		label: string;
 		used: number;
@@ -30,14 +31,20 @@
 		testid?: string;
 		/** The value under the label rather than beside it: a long value. */
 		stack?: boolean;
+		/** The bar fills to what is left, not what is used: an allowance
+		 *  read as "31 of 50 left" (I-1902). The tone still warns as it
+		 *  runs out. */
+		remaining?: boolean;
 	} = $props();
 
 	const num = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
 	let over = $derived(limit > 0 && used > limit);
-	let fill = $derived(over ? 1 : share(used, limit));
+	let fill = $derived(
+		remaining ? (over ? 0 : share(limit - used, limit)) : over ? 1 : share(used, limit)
+	);
 	let left = $derived(limit > 0 ? 1 - used / limit : 1);
 	let tone = $derived(
-		used === 0 ? 'neutral' : over || left < 0.05 ? 'err' : left < 0.2 ? 'warn' : 'ok'
+		used === 0 && !remaining ? 'neutral' : over || left < 0.05 ? 'err' : left < 0.2 ? 'warn' : 'ok'
 	);
 	let reading = $derived(
 		valueText ??
@@ -66,7 +73,7 @@
 		aria-label={label}
 		aria-valuemin={0}
 		aria-valuemax={limit}
-		aria-valuenow={Math.min(used, limit)}
+		aria-valuenow={remaining ? Math.max(limit - used, 0) : Math.min(used, limit)}
 		aria-valuetext={reading}
 	>
 		<div class="hk-meter-track">
