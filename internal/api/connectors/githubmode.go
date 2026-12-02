@@ -117,9 +117,10 @@ func (s *Service) SetGitHubMode(ctx context.Context, userID uuid.UUID, mode stri
 }
 
 // issueGitHubDefault is App mode's default grant (DECISIONS I-1874): a
-// machine may push to its own project's repository without asking, and a
-// machine with no remote (made on the dashboard) to every repository the
-// connector reaches. It is issued like a standing grant, only when the
+// machine may push to its own project's repository without asking. A
+// machine with no GitHub remote gets nothing without asking (I-1882): its
+// agent asks, and the question says it reaches every repository. It is
+// issued like a standing grant, only when the
 // machine has no live grant of that connector lasting past renewBefore,
 // so an agent's wider grant is never cut short and the default comes back
 // when it ends. A remote no GitHub connector reaches gets none.
@@ -133,11 +134,11 @@ func (s *Service) issueGitHubDefault(ctx context.Context, userID, projectID, gid
 		return err
 	}
 	want := ""
-	if remote != nil && *remote != "" {
-		var ok bool
-		if want, ok = strings.CutPrefix(*remote, "github.com/"); !ok || strings.Count(want, "/") != 1 {
-			return nil
-		}
+	if remote != nil {
+		want = cn.GitHubRemoteRepo(*remote)
+	}
+	if want == "" {
+		return nil
 	}
 	rows, err := s.Pool.Query(ctx, `select c.id, coalesce(c.github_repos, '[]'::jsonb) from connectors c
 		where c.user_id = $1 and c.kind = 'github' and c.status <> 'broken'
@@ -165,10 +166,6 @@ func (s *Service) issueGitHubDefault(ctx context.Context, userID, projectID, gid
 	var pick *cand
 	repo := ""
 	for i := range cs {
-		if want == "" {
-			pick = &cs[i]
-			break
-		}
 		for _, r := range cs[i].repos {
 			if strings.EqualFold(r.Name, want) {
 				pick, repo = &cs[i], r.Name

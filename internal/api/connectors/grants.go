@@ -170,6 +170,17 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 			return nil, err
 		}
 	}
+	if r.Kind == cn.KindGitHub && in.GitHubRepo == "" {
+		scope := in.Scope
+		if scope == "" {
+			scope = firstReadyScope(def, r.Inputs)
+		}
+		repo, err := s.projectGitHubRepo(ctx, r, in.ProjectID, scope)
+		if err != nil {
+			return nil, err
+		}
+		in.GitHubRepo = repo
+	}
 	if err := s.scopeReachable(ctx, r.ID, r.Kind, in.Scope, in.GitHubRepo); err != nil {
 		return nil, err
 	}
@@ -303,7 +314,12 @@ func (s *Service) childExp(g *grant) int64 {
 }
 
 func (s *Service) setPending(ctx context.Context, g *grant, reason string) {
-	next := s.now().Add(30 * time.Second)
+	s.setPendingFor(ctx, g, reason, 30*time.Second)
+}
+
+// setPendingFor is setPending with the wait before the tick tries again.
+func (s *Service) setPendingFor(ctx context.Context, g *grant, reason string, wait time.Duration) {
+	next := s.now().Add(wait)
 	if _, err := s.Pool.Exec(ctx, "update connector_grants set pending_reason = $2, next_try_at = $3 where id = $1", g.ID, reason, next); err != nil {
 		s.log().Warn("connector grant not updated", "event", "connector_grant_pending", "grant_id", g.ID.String(), "err", err.Error())
 	}

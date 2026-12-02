@@ -247,6 +247,19 @@
 							: ''}
 					</dd>
 				</div>
+				{#if q.grant.repo}
+					<div>
+						<dt>Repository</dt>
+						<dd class="qrow-repo" title={q.grant.repo}>
+							<span class="qrow-mono">{q.grant.repo}</span>
+						</dd>
+					</div>
+				{:else if q.grant.repos}
+					<div>
+						<dt>Repositories</dt>
+						<dd>All {q.grant.repos}</dd>
+					</div>
+				{/if}
 				<div>
 					<dt>For</dt>
 					<dd>{grantFor(q.grant.duration_s)}, or until the machine stops</dd>
@@ -374,6 +387,14 @@
 	.qrow-grant dd {
 		margin: 0;
 		overflow-wrap: anywhere;
+	}
+	/* A long owner/repo keeps to its line, cut at the end; the title has it
+	   whole (I-1882). */
+	.qrow-repo {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	.qrow-mono {
 		font-family: var(--hk-font-mono);

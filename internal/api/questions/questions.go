@@ -13,6 +13,7 @@ package questions
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -234,6 +235,26 @@ type GrantInfo struct {
 	// RecentGrants is how many grants of this connector the project had
 	// in the last 30 days (the old proposal's §5.6 facts).
 	RecentGrants int `json:"recent_grants"`
+	// Repo is the one repository a GitHub grant reaches (owner/repo), the
+	// project's own; Repos, when Repo is empty, how many it reaches
+	// (DECISIONS I-1882). Both empty for any other kind.
+	Repo  string `json:"repo,omitempty"`
+	Repos int    `json:"repos,omitempty"`
+}
+
+// grantReach is what a GitHub grant of scope reaches for a project with
+// remote, from the connector's repositories (connectors.github_repos).
+func grantReach(kind, scope, remote string, reposJSON []byte) (repo string, count int) {
+	if kind != string(connectorkinds.KindGitHub) {
+		return "", 0
+	}
+	var refs []connectorkinds.RepoRef
+	_ = json.Unmarshal(reposJSON, &refs)
+	repo, _, count = connectorkinds.GitHubReach(remote, scope, refs)
+	if repo != "" {
+		return repo, 0
+	}
+	return "", count
 }
 
 // Service is the question store and its delivery worker.
@@ -474,15 +495,26 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 	var g struct {
 		connector, scope *string
 		durationS        *int
+		kind, account    string
+		remote           string
+		repos            []byte
 	}
-	if err := s.pool.QueryRow(ctx, `select agent, tmux_window, text, created_at, (select c.name from connectors c where c.id = q.grant_connector_id), q.grant_scope, q.grant_duration_s
-		from questions q where id = $1 and project_id = $2`, id, p.ID).Scan(&row.agent, &row.window, &row.text, &row.created, &g.connector, &g.scope, &g.durationS); err != nil {
+	if err := s.pool.QueryRow(ctx, `select q.agent, q.tmux_window, q.text, q.created_at, c.name, q.grant_scope, q.grant_duration_s,
+		coalesce(c.kind, ''), coalesce(c.inputs->>'account', ''), coalesce(pr.remote_url, ''), coalesce(c.github_repos, '[]'::jsonb)
+		from questions q join projects pr on pr.id = q.project_id left join connectors c on c.id = q.grant_connector_id
+		where q.id = $1 and q.project_id = $2`, id, p.ID).Scan(&row.agent, &row.window, &row.text, &row.created, &g.connector, &g.scope, &g.durationS,
+		&g.kind, &g.account, &g.remote, &g.repos); err != nil {
 		return err
 	}
 	if g.connector != nil && g.scope != nil && g.durationS != nil {
 		// Every channel leads with repose's own words for what is asked;
-		// the agent's sentence follows (DECISIONS I-1876).
-		row.text = GrantFacts(*g.connector, *g.scope, p.Slug, *g.durationS) + "\n\n" + row.text
+		// the agent's sentence follows (DECISIONS I-1876). A GitHub grant
+		// names what it reaches, in a few words (I-1882).
+		reach := ""
+		if repo, n := grantReach(g.kind, *g.scope, g.remote, g.repos); repo != "" || n > 0 {
+			reach = connectorkinds.GitHubReachText(repo, n, g.account)
+		}
+		row.text = GrantFacts(*g.connector, *g.scope, reach, p.Slug, *g.durationS) + "\n\n" + row.text
 	}
 	w := ""
 	if row.window != nil {
@@ -494,9 +526,14 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 }
 
 // GrantFacts is the line a grant's notification opens with: connector,
-// scope, project and how long.
-func GrantFacts(connector, scope, project string, durationS int) string {
-	return "Grant " + connector + " " + scope + " to " + project + " for " + grantLength(durationS) + "?"
+// scope, what it reaches when that is known (a GitHub repository, or "all
+// 107 repositories"), project and how long.
+func GrantFacts(connector, scope, reach, project string, durationS int) string {
+	on := ""
+	if reach != "" {
+		on = " on " + reach
+	}
+	return "Grant " + connector + " " + scope + on + " to " + project + " for " + grantLength(durationS) + "?"
 }
 
 func grantLength(s int) string {
@@ -540,15 +577,18 @@ const selectCols = `q.id, q.project_id, p.slug, q.agent, coalesce(q.tmux_window,
 	(select e.link_url from events e where e.id = q.event_id), (select e.link_label from events e where e.id = q.event_id),
 	q.grant_connector_id, coalesce(q.grant_scope, ''), coalesce(q.grant_duration_s, 0),
 	coalesce((select c.name from connectors c where c.id = q.grant_connector_id), ''), coalesce((select c.kind from connectors c where c.id = q.grant_connector_id), ''),
-	(select count(*) from connector_grants g where g.connector_id = q.grant_connector_id and g.project_id = q.project_id and g.created_at > now() - interval '30 days')`
+	(select count(*) from connector_grants g where g.connector_id = q.grant_connector_id and g.project_id = q.project_id and g.created_at > now() - interval '30 days'),
+	coalesce(p.remote_url, ''), coalesce((select c.github_repos from connectors c where c.id = q.grant_connector_id), '[]'::jsonb)`
 
 func scan(r interface{ Scan(...any) error }) (Question, error) {
 	var q Question
 	var linkURL, linkLabel *string
 	var grantID *uuid.UUID
 	var g GrantInfo
+	var remote string
+	var repos []byte
 	err := r.Scan(&q.ID, &q.ProjectID, &q.Project, &q.Agent, &q.Window, &q.Text, &q.Options, &q.State, &q.Answer, &q.AnsweredVia, &q.CreatedAt, &q.ExpiresAt, &q.AnsweredAt, &q.Secret, &linkURL, &linkLabel,
-		&grantID, &g.Scope, &g.DurationS, &g.Connector, &g.Kind, &g.RecentGrants)
+		&grantID, &g.Scope, &g.DurationS, &g.Connector, &g.Kind, &g.RecentGrants, &remote, &repos)
 	q.Link = store.EventLink(linkURL, linkLabel)
 	if grantID != nil {
 		g.ConnectorID = grantID.String()
@@ -561,6 +601,7 @@ func scan(r interface{ Scan(...any) error }) (Question, error) {
 			}
 		}
 		g.Repeat = !g.Confirm
+		g.Repo, g.Repos = grantReach(g.Kind, g.Scope, remote, repos)
 		q.Grant = &g
 	}
 	if q.Options == nil {

@@ -849,6 +849,10 @@ export interface QuestionGrant {
 	/** !confirm, kept one release. */
 	repeat: boolean;
 	recent_grants: number;
+	/** The one repository a GitHub grant reaches, owner/repo (I-1882). */
+	repo?: string;
+	/** With no repo: how many repositories it reaches. */
+	repos?: number;
 }
 
 /** A connector kind's connect form (GET /connectors/kinds, I-1834). */

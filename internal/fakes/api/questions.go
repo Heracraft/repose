@@ -46,6 +46,10 @@ type QuestionGrant struct {
 	Repeat           bool   `json:"repeat"`
 	Confirm          bool   `json:"confirm"`
 	RecentGrants     int    `json:"recent_grants"`
+	// Repo and Repos: what a GitHub grant reaches, as the api says it
+	// (DECISIONS I-1882).
+	Repo  string `json:"repo,omitempty"`
+	Repos int    `json:"repos,omitempty"`
 }
 
 // AddGrantQuestion has the project's guest ask for a grant of the
@@ -90,6 +94,18 @@ func (f *Fake) AddGrantQuestion(projectID, agent, connector, scope string, durat
 	}
 	g.Confirm = d.Confirms(scope)
 	g.Repeat = !g.Confirm
+	if c.Kind == string(cn.KindGitHub) {
+		var refs []cn.RepoRef
+		for _, r := range c.Repositories {
+			refs = append(refs, cn.RepoRef{Name: r.Name, Push: r.Push})
+		}
+		repo, _, n := cn.GitHubReach(p.RemoteURL, scope, refs)
+		if repo != "" {
+			g.Repo = repo
+		} else {
+			g.Repos = n
+		}
+	}
 	for _, x := range f.cstate().grants {
 		if x.ConnectorID == c.ID && x.ProjectID == p.ID {
 			if x.StartsAt.After(time.Now().Add(-30 * 24 * time.Hour)) {
