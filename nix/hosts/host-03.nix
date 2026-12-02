@@ -13,10 +13,12 @@
 {
   imports = [ ./prod.nix ];
 
-  # No park.writeRateMBs: it is measured on this host's own data disk once
-  # it exists (RUNBOOK "Guest park" step 3), and until then park.nix's floor
-  # applies. host-02's 400 is itself unmeasured and says nothing about this
-  # disk (DECISIONS I-796).
+  # Measured on this host's pool disk on 2026-12-02 by RUNBOOK "Guest park"
+  # step 3, with six tenant guests running: a scratch thin volume written
+  # with dd oflag=direct in one stream, 373 MB/s for 2 GiB and 370 MB/s for
+  # 8 GiB, so it is sustained and not a burst; 409 MB/s reading back. The
+  # single-stream figure rounded down (DECISIONS I-796).
+  repose.host.park.writeRateMBs = 350;
 
   # Burst cores ON, as on host-02 (DECISIONS I-1326, I-1798).
   repose.host.burst.enable = true;
