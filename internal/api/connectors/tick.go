@@ -196,16 +196,15 @@ func (s *Service) mintInFlight(ctx context.Context, connectorID uuid.UUID, name 
 	return err == nil && fresh
 }
 
-// renewStanding keeps every standing grant, and App mode's automatic
-// GitHub grant (DECISIONS I-1874, I-1908), live on a running machine: one within
+// renewStanding keeps every standing grant live on a running machine (App
+// mode's automatic GitHub grant is the start's alone, DECISIONS I-1910): one within
 // standingRenewBefore of its end, or gone, is issued again. A resting
 // machine counts as running: its memory is there and its next wake should
 // find the grant.
 func (s *Service) renewStanding(ctx context.Context) error {
 	rows, err := s.Pool.Query(ctx, `select p.id, p.user_id, p.guest_id from projects p join users u on u.id = p.user_id
 		where p.state = 'running' and p.guest_id is not null and p.destroyed_at is null and (u.connectors_enabled or not $1)
-		and (exists (select 1 from connector_standing st where st.project_id = p.id)
-		     or u.github_mode = 'app' and u.github_automatic and exists (select 1 from connectors c where c.user_id = u.id and c.kind = 'github' and c.status <> 'broken'))`, s.Gate)
+		and exists (select 1 from connector_standing st where st.project_id = p.id)`, s.Gate)
 	if err != nil {
 		return err
 	}

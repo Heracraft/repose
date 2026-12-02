@@ -32,6 +32,7 @@
 	import PageShell from '$lib/components/PageShell.svelte';
 	import FactList from '$lib/components/FactList.svelte';
 	import { HOW } from '$lib/connectorCopy';
+	import { historyRows } from '$lib/grantHistory';
 	import { stateWord } from '$lib/connectorState';
 	import type { Connector, ConnectorGrant, ConnectorKind, ConnectorSetup } from '$lib/api/types';
 
@@ -683,14 +684,14 @@
 				{#if past.length > 0}
 					<h3 class="hk-h4 hist-h">History</h3>
 					<ul class="history" data-testid="grant-history">
-						{#each past as g (g.id)}
-							<li data-end={g.end_reason ?? ''}>
-								<span>{grantProject(g)}</span>
-								<span class="mono">{g.scope}</span>
+						{#each historyRows(past) as r (r.first.id)}
+							<li data-end={r.end_reason ?? ''}>
+								<span>{grantProject(r.first)}</span>
+								<span class="mono">{r.first.scope}</span>
 								<span class="muted"
-									>{dateTime(g.starts_at)}
-									{VIA[g.granted_via] ?? g.granted_via}, {ENDED[g.end_reason ?? ''] ??
-										'ended'}{g.ended_at ? ` ${dateTime(g.ended_at)}` : ''}</span
+									>{dateTime(r.starts_at)}
+									{VIA[r.first.granted_via] ?? r.first.granted_via}, {ENDED[r.end_reason ?? ''] ??
+										'ended'}{r.ended_at ? ` ${dateTime(r.ended_at)}` : ''}</span
 								>
 							</li>
 						{/each}

@@ -26,7 +26,8 @@
 	let grants = $state<ConnectorGrant[]>([]);
 	let granting = $state<string | undefined>(undefined);
 	let scope = $state('');
-	let hours = $state(4);
+	// Asked-for grants default to an hour (DECISIONS I-1910).
+	let hours = $state(1);
 	let error = $state<string | undefined>(undefined);
 	let busy = $state(false);
 

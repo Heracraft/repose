@@ -23,9 +23,11 @@ const RepositoriesFile = "repositories"
 // its file at each call so a rotation never touches env. For anything
 // else it prints nothing, and git asks its next helper: gh, with the
 // login carried from the laptop, or in App mode the token of the delivery
-// that carries `gh-user` (DECISIONS I-1872). It always exits 0, as git
-// expects of a helper with no answer.
-func gitCredential(args []string, stdin io.Reader, stdout io.Writer) int {
+// that carries `gh-user` (DECISIONS I-1872). With no token it prints the
+// delivery's ask line, if any, on stderr: in App mode with no grant, so
+// the agent learns to ask (I-1910). It always exits 0, as git expects of
+// a helper with no answer.
+func gitCredential(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) != 2 || !connectors.ValidName(args[0]) {
 		return 0
 	}
@@ -54,6 +56,14 @@ func gitCredential(args []string, stdin io.Reader, stdout io.Writer) int {
 	} else if err != nil && req["host"] != "github.com" {
 		return 0
 	}
+	tok, err := os.ReadFile(filepath.Join(dir, connectors.TokenFile))
+	t := strings.TrimSpace(string(tok))
+	if err != nil || t == "" || strings.ContainsAny(t, "\r\n") {
+		if ask, err := os.ReadFile(filepath.Join(dir, connectors.GitHubAskFile)); err == nil {
+			_, _ = stderr.Write(ask)
+		}
+		return 0
+	}
 	list, err := os.ReadFile(filepath.Join(dir, RepositoriesFile))
 	if err != nil {
 		return 0
@@ -66,11 +76,6 @@ func gitCredential(args []string, stdin io.Reader, stdout io.Writer) int {
 		}
 	}
 	if !found {
-		return 0
-	}
-	tok, err := os.ReadFile(filepath.Join(dir, connectors.TokenFile))
-	t := strings.TrimSpace(string(tok))
-	if err != nil || t == "" || strings.ContainsAny(t, "\r\n") {
 		return 0
 	}
 	_, _ = fmt.Fprintf(stdout, "username=x-access-token\npassword=%s\n", t)

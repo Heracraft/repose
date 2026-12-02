@@ -50,7 +50,7 @@ $ repose-ask --grant coolify "deploy the fix for issue 812"
 ```
 
 - You get the question on your channels: connector, scope, project, how long, and the agent's reason. **Grant** or **Deny** with one tap.
-- A grant lasts 4 hours by default, 24 hours at most.
+- A grant lasts 1 hour by default, 24 hours at most.
 - Cloud `editor` scopes can spend money and delete across the account, so they are approved on the dashboard only.
 - The agent can use the connector from its next call. No restart.
 

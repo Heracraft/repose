@@ -183,9 +183,12 @@ func TestGitCredential(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "github", "token"), []byte("ghs_abc\n"), 0o400)
 	_ = os.WriteFile(filepath.Join(dir, "github", "repositories"), []byte("acme/app\nacme/api\n"), 0o444)
 	run := func(in string, args ...string) string {
-		var out strings.Builder
-		if c := gitCredential(args, strings.NewReader(in), &out); c != 0 {
+		var out, errb strings.Builder
+		if c := gitCredential(args, strings.NewReader(in), &out, &errb); c != 0 {
 			t.Fatalf("exit %d", c)
+		}
+		if errb.Len() > 0 {
+			t.Fatalf("stderr %q with a token", errb.String())
 		}
 		return out.String()
 	}
@@ -202,6 +205,24 @@ func TestGitCredential(t *testing.T) {
 	}
 	if got := run("protocol=https\nhost=github.com\npath=acme/app\n", "nothere", "get"); got != "" {
 		t.Errorf("unknown connector answered %q", got)
+	}
+
+	// No token: nothing on stdout, so git asks gh; the delivery's ask
+	// line, when there is one (App mode, no grant; I-1910), on stderr.
+	_ = os.Remove(filepath.Join(dir, "github", "token"))
+	noToken := func() (string, string) {
+		var out, errb strings.Builder
+		if c := gitCredential([]string{"github", "get"}, strings.NewReader("protocol=https\nhost=github.com\npath=acme/app\n"), &out, &errb); c != 0 {
+			t.Fatalf("exit %d", c)
+		}
+		return out.String(), errb.String()
+	}
+	if out, errs := noToken(); out != "" || errs != "" {
+		t.Fatalf("no token, no ask line: stdout %q stderr %q", out, errs)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "github", "ask"), []byte("ask line\n"), 0o444)
+	if out, errs := noToken(); out != "" || errs != "ask line\n" {
+		t.Fatalf("no token, an ask line: stdout %q stderr %q", out, errs)
 	}
 }
 
