@@ -37,7 +37,7 @@ type grant struct {
 	Inputs      map[string]string
 	Name        string
 	// GitHubRepo narrows a GitHub grant to one repository (owner/repo):
-	// App mode's default grant (DECISIONS I-1874). "" is every one.
+	// App mode's automatic grant (DECISIONS I-1874, I-1908). "" is every one.
 	GitHubRepo string
 	// Project is the project's name, kept after it is destroyed.
 	Project string
@@ -618,8 +618,8 @@ func (s *Service) issueStanding(ctx context.Context, userID, projectID, gid uuid
 			s.log().Warn("standing grant not issued", "event", "connector_grant_issue", "connector_id", x.id.String(), "project_id", projectID.String(), "err", err.Error())
 		}
 	}
-	if err := s.issueGitHubDefault(ctx, userID, projectID, gid, renewBefore); err != nil {
-		s.log().Warn("github default grant not issued", "event", "connector_grant_issue", "project_id", projectID.String(), "err", err.Error())
+	if err := s.issueGitHubAutomatic(ctx, userID, projectID, gid, renewBefore); err != nil {
+		s.log().Warn("github automatic grant not issued", "event", "connector_grant_issue", "project_id", projectID.String(), "err", err.Error())
 	}
 	return nil
 }

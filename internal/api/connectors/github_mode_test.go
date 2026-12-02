@@ -12,8 +12,8 @@ import (
 	fakegh "github.com/heracraft/repose/internal/fakes/github"
 )
 
-// GitHub mode per account and App mode's default grant (DECISIONS I-1872,
-// I-1874).
+// GitHub mode per account and App mode's automatic grant (DECISIONS
+// I-1872, I-1874, I-1908).
 
 func (e *dEnv) githubMode() string {
 	e.t.Helper()
@@ -76,7 +76,7 @@ func TestGitHubModeSwitches(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n := e.count("select count(*) from connector_grants where ended_at is null and github_repo = 'owner/web'"); n != 1 {
-		t.Fatalf("entering app mode issued %d default grants, want 1", n)
+		t.Fatalf("entering app mode issued %d automatic grants, want 1", n)
 	}
 	if err := e.svc.Disconnect(e.ctx, e.user, "gh-owner", false); err != nil {
 		t.Fatal(err)
@@ -88,8 +88,8 @@ func TestGitHubModeSwitches(t *testing.T) {
 
 // A machine in App mode pushes to its own project's repository without
 // asking, and to nothing else; gh uses that token. An agent's grant
-// reaches the same repository, never the rest (I-1882); the default comes
-// back after it.
+// reaches the same repository, never the rest (I-1882); the automatic
+// one comes back after it.
 func TestGitHubDefaultGrantIsTheProjectsRepository(t *testing.T) {
 	e := newDEnv(t)
 	e.exec("update projects set remote_url = 'github.com/acme/web' where id = $1", e.proj)
@@ -129,13 +129,74 @@ func TestGitHubDefaultGrantIsTheProjectsRepository(t *testing.T) {
 	if n := e.count("select count(*) from connector_grants where ended_at is null"); n != 1 {
 		t.Fatalf("%d live grants under the wider one, want 1", n)
 	}
-	// It ends; the next tick gives the machine its default back.
+	// It ends; the next tick gives the machine its automatic grant back.
 	if err := e.svc.Revoke(e.ctx, e.user, e.proj, uuid.MustParse(gv.ID)); err != nil {
 		t.Fatal(err)
 	}
 	_ = e.svc.Tick(e.ctx)
 	if n := e.count("select count(*) from connector_grants where ended_at is null and github_repo = 'acme/web' and scope = 'editor'"); n != 1 {
-		t.Fatalf("the default grant did not come back: %d", n)
+		t.Fatalf("the automatic grant did not come back: %d", n)
+	}
+}
+
+// App mode's grant of a machine's own repository is recorded as
+// automatic, never standing; the account's switch turns it off and on; a
+// standing grant the owner sets is still one; the connect's switch to the
+// App is audited (I-1908).
+func TestGitHubAutomaticGrantSwitch(t *testing.T) {
+	e := newDEnv(t)
+	e.exec("update projects set remote_url = 'github.com/owner/web' where id = $1", e.proj)
+	e.connectGitHub(4242, "owner", []string{"owner/web"}, nil)
+	if n := e.count("select count(*) from audit_log where action = 'github_mode' and detail->>'to' = 'app' and detail->>'by' = 'connect'"); n != 1 {
+		t.Fatalf("the connect's switch to the App left %d audit rows, want 1", n)
+	}
+	if err := e.svc.OnStart(e.ctx, e.proj); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count("select count(*) from connector_grants where ended_at is null and granted_via = 'automatic' and github_repo = 'owner/web'"); n != 1 {
+		t.Fatalf("%d live automatic grants, want 1", n)
+	}
+	if n := e.count("select count(*) from connector_grants where granted_via = 'standing'"); n != 0 {
+		t.Fatalf("%d grants recorded as standing with no standing grant set", n)
+	}
+
+	// Off: the live one ends, and neither a start nor the tick gives it back.
+	if err := e.svc.SetGitHubAutomatic(e.ctx, e.user, false); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count("select count(*) from connector_grants where ended_at is null"); n != 0 {
+		t.Fatalf("%d grants live with the switch off", n)
+	}
+	if err := e.svc.OnStart(e.ctx, e.proj); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.svc.Tick(e.ctx)
+	if n := e.count("select count(*) from connector_grants where ended_at is null"); n != 0 {
+		t.Fatalf("%d grants came back with the switch off", n)
+	}
+	if n := e.count("select count(*) from audit_log where action = 'github_automatic' and detail->>'to' = 'false'"); n != 1 {
+		t.Fatalf("turning it off left %d audit rows, want 1", n)
+	}
+
+	// A standing grant the owner sets is recorded as one.
+	if _, err := e.svc.SetStanding(e.ctx, e.user, "gh-owner", []connectors.Standing{{ProjectID: e.proj, Scope: "viewer"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.svc.Tick(e.ctx)
+	if n := e.count("select count(*) from connector_grants where ended_at is null and granted_via = 'standing'"); n != 1 {
+		t.Fatalf("the owner's standing grant: %d live, want 1", n)
+	}
+	if _, err := e.svc.SetStanding(e.ctx, e.user, "gh-owner", nil); err != nil {
+		t.Fatal(err)
+	}
+	e.exec("update connector_grants set ended_at = now(), end_reason = 'revoked' where ended_at is null")
+
+	// On: the running machine gets it now, not at the next tick.
+	if err := e.svc.SetGitHubAutomatic(e.ctx, e.user, true); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count("select count(*) from connector_grants where ended_at is null and granted_via = 'automatic'"); n != 1 {
+		t.Fatalf("turning it on issued %d automatic grants, want 1", n)
 	}
 }
 

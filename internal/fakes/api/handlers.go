@@ -124,7 +124,10 @@ type notifyView struct {
 // CLI login (login_copy, kept for one release as mode == "login"), and
 // what GitHub said about its GH_TOKEN. Never the token.
 type githubView struct {
-	Mode           string     `json:"mode"`
+	Mode string `json:"mode"`
+	// Automatic is whether App mode gives each machine its own
+	// repository without asking (I-1908).
+	Automatic      bool       `json:"automatic"`
 	LoginCopy      bool       `json:"login_copy"`
 	TokenExpiresAt *time.Time `json:"token_expires_at"`
 }
@@ -140,7 +143,7 @@ func (f *Fake) meOf(u *userRec) meView {
 		Billing:  f.meBilling(),
 		Limits:   f.meLimits(),
 		Notify:   notifyView{Email: u.NotifyEmail, HoldSeconds: u.NotifyHoldSeconds},
-		GitHub:   githubView{Mode: u.GhMode, LoginCopy: u.GhMode == ghModeLogin, TokenExpiresAt: u.GhTokenExpiresAt},
+		GitHub:   githubView{Mode: u.GhMode, Automatic: !u.GhAutomaticOff, LoginCopy: u.GhMode == ghModeLogin, TokenExpiresAt: u.GhTokenExpiresAt},
 		Waitlist: f.bill.waitlist, NewMachineRuntime: "nix"}
 	if f.defaultRuntime == "erofs" {
 		v.NewMachineRuntime = "erofs"
@@ -192,6 +195,7 @@ func (f *Fake) patchMe(w http.ResponseWriter, r *http.Request) *apiError {
 		} `json:"notify"`
 		GitHub *struct {
 			Mode           *string         `json:"mode"`
+			Automatic      *bool           `json:"automatic"`
 			LoginCopy      *bool           `json:"login_copy"`
 			TokenExpiresAt json.RawMessage `json:"token_expires_at"`
 		} `json:"github"`
@@ -272,6 +276,9 @@ func (f *Fake) patchMe(w http.ResponseWriter, r *http.Request) *apiError {
 		}
 		if e := f.checkGhMode(u, mode); e != nil {
 			return e
+		}
+		if body.GitHub.Automatic != nil {
+			f.setGhAutomatic(u, *body.GitHub.Automatic)
 		}
 		f.setGhMode(u, mode)
 		if len(body.GitHub.TokenExpiresAt) > 0 {

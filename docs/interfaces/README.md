@@ -46,7 +46,7 @@ connector status `ok|expiring|broken`; method `relay|mint|federate`;
 transport `relay|direct|local`; grant state `none|pending|live` on the
 wire to a guest and `live|pending|ended` in the api; grant end reason
 `expired|revoked|stopped|destroyed|restored|disconnected|replaced`;
-`granted_via` `dashboard|link|cli|standing`; delivery state
+`granted_via` `dashboard|link|cli|standing|automatic`; delivery state
 `ok|broken|not_on_this_host`. A connector's id is a UUIDv7, its name
 `^[a-z][a-z0-9-]{1,31}$`, a seal id (`sid`) a UUIDv7. The question states
 `no_connector` and `duplicate` joined the question states with I-1852; the

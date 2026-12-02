@@ -109,12 +109,16 @@ const (
 // EndReasons are every end_reason, for validation and db-schema.md.
 var EndReasons = []string{EndExpired, EndRevoked, EndStopped, EndDestroyed, EndRestored, EndDisconnected, EndReplaced}
 
-// How a grant was given (connector_grants.granted_via).
+// How a grant was given (connector_grants.granted_via). ViaStanding is
+// a standing grant the owner set; ViaAutomatic is App mode's grant of a
+// machine's own GitHub repository, given without asking while the
+// account's switch is on (DECISIONS I-1874, I-1908).
 const (
 	ViaDashboard = "dashboard"
 	ViaLink      = "link"
 	ViaCLI       = "cli"
 	ViaStanding  = "standing"
+	ViaAutomatic = "automatic"
 )
 
 // Hello.features and Ping.features words.

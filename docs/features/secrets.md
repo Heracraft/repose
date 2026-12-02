@@ -174,9 +174,10 @@ all use. A `GH_TOKEN` secret is held back from the machine in `app` mode.
 Nothing is copied from the laptop: `login_copy` is `mode = login`. The
 first-run question's `t` became `a`, which keeps the login home and opens
 the dashboard's connect page; `repose github setup` still works but is no
-longer offered. Each running machine in `app` mode gets a default grant,
-push to its project's own repository (every repository for one with no
-remote), and an agent asks for more.
+longer offered. Each running machine in `app` mode gets an automatic
+grant, push to its project's own repository, unless the account turns it
+off (I-1908; none for a machine with no GitHub remote, I-1882), and an
+agent asks for more.
 
 `repose github setup` (I-1064) is how a user gives the machines less than
 the gh login's reach: it names GitHub's fine-grained token form with

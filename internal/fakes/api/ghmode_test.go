@@ -55,6 +55,31 @@ func TestFakeGitHubModeMirrorsTheAPI(t *testing.T) {
 	want(t, patch(map[string]any{"login_copy": false}), 200)
 	wantMode(ghModeApp)
 
+	// The automatic grant switch (I-1908): on for a new account, and a
+	// PATCH turns it off and on without touching the mode.
+	automatic := func() bool {
+		t.Helper()
+		var me struct {
+			GitHub struct {
+				Automatic bool `json:"automatic"`
+			} `json:"github"`
+		}
+		call(t, f, "GET", "/v1/me", tok, nil).json(t, &me)
+		return me.GitHub.Automatic
+	}
+	if !automatic() {
+		t.Fatal("a new account's automatic grant is off")
+	}
+	want(t, patch(map[string]any{"automatic": false}), 200)
+	if automatic() {
+		t.Fatal("automatic false left it on")
+	}
+	wantMode(ghModeApp)
+	want(t, patch(map[string]any{"automatic": true}), 200)
+	if !automatic() {
+		t.Fatal("automatic true left it off")
+	}
+
 	// In app a grant and a standing grant are taken.
 	want(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/connector-grants", tok, map[string]any{"connector": "github"}), 201)
 	standing := map[string]any{"standing": []map[string]any{{"project_id": p.ID, "scope": "editor"}}}

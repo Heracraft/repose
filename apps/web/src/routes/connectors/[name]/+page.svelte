@@ -316,10 +316,12 @@
 	}
 
 	const VIA: Record<string, string> = {
-		dashboard: 'the dashboard',
-		link: 'a one-tap link',
-		cli: 'the CLI',
-		standing: 'a standing grant'
+		dashboard: 'by the dashboard',
+		link: 'by a one-tap link',
+		cli: 'by the CLI',
+		standing: 'by a standing grant',
+		// App mode's grant of the machine's own repository (I-1908).
+		automatic: 'automatically for its own repository'
 	};
 	const ENDED: Record<string, string> = {
 		expired: 'expired',
@@ -380,6 +382,7 @@
 						class:hk-banner--info={c.status_reason === 'setup'}
 						role="status"
 						data-testid="connector-broken"
+						data-reason={c.status_reason}
 					>
 						<p>
 							{#if c.status_reason === 'setup' && c.kind === 'azure'}
@@ -681,13 +684,13 @@
 					<h3 class="hk-h4 hist-h">History</h3>
 					<ul class="history" data-testid="grant-history">
 						{#each past as g (g.id)}
-							<li>
+							<li data-end={g.end_reason ?? ''}>
 								<span>{grantProject(g)}</span>
 								<span class="mono">{g.scope}</span>
 								<span class="muted"
-									>{dateTime(g.starts_at)} by {VIA[g.granted_via] ?? g.granted_via}, {ENDED[
-										g.end_reason ?? ''
-									] ?? 'ended'}{g.ended_at ? ` ${dateTime(g.ended_at)}` : ''}</span
+									>{dateTime(g.starts_at)}
+									{VIA[g.granted_via] ?? g.granted_via}, {ENDED[g.end_reason ?? ''] ??
+										'ended'}{g.ended_at ? ` ${dateTime(g.ended_at)}` : ''}</span
 								>
 							</li>
 						{/each}
@@ -888,13 +891,16 @@
 						}}>Rename</button
 					>
 					{#if c.kind === 'github'}
-						<a class="hk-btn-secondary hk-btn-sm" href={resolve('/connectors/connect/github')}
-							>Change repositories</a
+						<a
+							class="hk-btn-secondary hk-btn-sm"
+							href={resolve('/connectors/connect/github')}
+							data-testid="change-repos">Change repositories</a
 						>
 					{:else}
 						<button
 							type="button"
 							class="hk-btn-secondary hk-btn-sm"
+							data-testid="change-details"
 							onclick={() => {
 								editing = !editing;
 								draft = { ...(c?.inputs ?? {}) };
