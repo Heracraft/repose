@@ -60,6 +60,10 @@ type PlanDef struct {
 	IntroPriceCents int64 `json:"intro_price_cents"`
 	IntroMonths     int   `json:"intro_months"`
 	IntroEgressGB   int   `json:"intro_egress_gb"`
+	// BurstCoreHours is billing.Plan.BurstCoreHours (I-1128): what the
+	// period's usage.burst_included_core_hours reads. Not in plans[], as
+	// the api does not list it there.
+	BurstCoreHours int `json:"-"`
 }
 
 // Plans is docs/PRICING.md's table: the hosted plans, which every seat,
@@ -68,9 +72,9 @@ type PlanDef struct {
 // (SetBillingState's own_for_sale, the fake's stand-in for the api's
 // POLAR_PRODUCT_OWN; DECISIONS I-1364).
 var Plans = []PlanDef{
-	{ID: "solo", Name: "Solo", PriceCents: 4900, Currency: "USD", TrialDays: 7, Seats: 1, MemoryGB: 8, DiskGB: 100, EgressGB: 250, Hosts: unlimitedHosts, ProjectLimit: ProjectCap, IntroPriceCents: 3900, IntroMonths: 12},
-	{ID: "plus", Name: "Plus", PriceCents: 8900, Currency: "USD", TrialDays: 7, Seats: 2, MemoryGB: 16, DiskGB: 250, EgressGB: 500, Hosts: unlimitedHosts, ProjectLimit: ProjectCap},
-	{ID: "pro", Name: "Pro", PriceCents: 16900, Currency: "USD", TrialDays: 7, Seats: 4, MemoryGB: 32, DiskGB: 500, EgressGB: 1000, Hosts: unlimitedHosts, ProjectLimit: ProjectCap},
+	{ID: "solo", Name: "Solo", PriceCents: 4900, Currency: "USD", TrialDays: 7, Seats: 1, MemoryGB: 8, DiskGB: 100, EgressGB: 250, Hosts: unlimitedHosts, ProjectLimit: ProjectCap, IntroPriceCents: 3900, IntroMonths: 12, BurstCoreHours: 20},
+	{ID: "plus", Name: "Plus", PriceCents: 8900, Currency: "USD", TrialDays: 7, Seats: 2, MemoryGB: 16, DiskGB: 250, EgressGB: 500, Hosts: unlimitedHosts, ProjectLimit: ProjectCap, BurstCoreHours: 50},
+	{ID: "pro", Name: "Pro", PriceCents: 16900, Currency: "USD", TrialDays: 7, Seats: 4, MemoryGB: 32, DiskGB: 500, EgressGB: 1000, Hosts: unlimitedHosts, ProjectLimit: ProjectCap, BurstCoreHours: 120},
 }
 
 // OwnPlan is the Own hardware plan (billing.Own, DECISIONS I-1364): $10 a
@@ -221,6 +225,10 @@ type BillingState struct {
 	} `json:"waitlist,omitempty"`
 	// EgressGB is this period's egress.
 	EgressGB *float64 `json:"egress_gb,omitempty"`
+	// BurstCoreHours is this period's burst over the account's machines
+	// (I-1128, I-1902). At the plan's allowance or past it, every machine
+	// is held at its size's cores, as the api's Allowance holds them.
+	BurstCoreHours *float64 `json:"burst_core_hours,omitempty"`
 	// DiskHeldGB sets what the projects hold in all (DECISIONS I-585), in
 	// place of the sum of their disk_used_bytes; a negative value clears
 	// it.
@@ -253,14 +261,16 @@ type billingState struct {
 	waiting       int
 	waitlist      *WaitlistPlace
 	egressGB      float64
-	diskHeldGB    *float64
-	invoices      *[]Invoice
-	introUsed     bool
-	ownForSale    bool                // the deployment sells the Own hardware plan (I-1364)
-	foundingLeft  int                 // negative: no offer, founding_left null
-	checkouts     map[string]checkout // checkout id -> plan and return origin
-	checkoutSeq   int
-	checkoutBase  string
+	// burstCoreHours is the period's burst (SetBillingState).
+	burstCoreHours float64
+	diskHeldGB     *float64
+	invoices       *[]Invoice
+	introUsed      bool
+	ownForSale     bool                // the deployment sells the Own hardware plan (I-1364)
+	foundingLeft   int                 // negative: no offer, founding_left null
+	checkouts      map[string]checkout // checkout id -> plan and return origin
+	checkoutSeq    int
+	checkoutBase   string
 }
 
 func (f *Fake) initBilling() {
@@ -441,6 +451,9 @@ func (f *Fake) SetBillingState(s BillingState) error {
 	}
 	if s.EgressGB != nil {
 		f.bill.egressGB = *s.EgressGB
+	}
+	if s.BurstCoreHours != nil {
+		f.bill.burstCoreHours = *s.BurstCoreHours
 	}
 	if s.IntroUsed != nil {
 		f.bill.introUsed = *s.IntroUsed
@@ -899,6 +912,9 @@ type usageView struct {
 	OverageCents     int64   `json:"overage_cents"`
 	Projects         int     `json:"projects"`
 	ProjectLimit     int     `json:"project_limit"`
+	// The period's burst and the plan's allowance in core-hours (I-1902).
+	BurstCoreHours         float64 `json:"burst_core_hours"`
+	BurstIncludedCoreHours int     `json:"burst_included_core_hours"`
 }
 
 type planView struct {
@@ -968,8 +984,19 @@ func (f *Fake) usageOf(u *userRec) usageView {
 	if plan := f.currentPlan(); plan != nil {
 		v.MemoryGB, v.DiskGB, v.EgressIncludedGB, v.ProjectLimit = plan.MemoryGB, plan.DiskGB, plan.EgressGB, plan.ProjectLimit
 		v.OverageCents = f.overageCents(plan)
+		v.BurstIncludedCoreHours = plan.BurstCoreHours
 	}
+	v.BurstCoreHours = f.bill.burstCoreHours
 	return v
+}
+
+// burstHeld is the api's Allowance (billing/burst.go, I-1128): a live
+// subscription whose period's burst reached its plan's allowance holds
+// every machine of the account at its size's cores. With no plan nothing
+// is held.
+func (f *Fake) burstHeld() bool {
+	plan := f.currentPlan()
+	return plan != nil && f.bill.burstCoreHours >= float64(plan.BurstCoreHours)
 }
 
 func (f *Fake) seatsOf() Seats {

@@ -8,7 +8,10 @@
 	import { getSamples } from '$lib/api/client';
 	import { pollWhileVisible } from '$lib/poll';
 	import { bytes, gb } from '$lib/format';
-	import { pct, cpuTime, cores, included as includedText, type Pt } from '$lib/usage';
+	import { pct, cpuTime, cores, coreCount, coresSplit, nextSize, type Pt } from '$lib/usage';
+	import { resolve } from '$app/paths';
+	import Meter from '$lib/components/Meter.svelte';
+	import { billingStore } from '$lib/billing.svelte';
 	import UsageChart from '$lib/components/UsageChart.svelte';
 	import { useProject } from '$lib/components/project/context.svelte';
 	import type { Samples, SampleWindow } from '$lib/api/types';
@@ -50,11 +53,41 @@
 
 	onMount(() => pollWhileVisible(() => refresh()));
 
-	/** A figure without its unit, for the reading's second number. */
-	const bare = (v: number) => cores(v).replace(/ cores?$/, '');
 	/** The cores the size includes, and the most the machine can use. */
 	let included = $derived(samples?.vcpus ?? 1);
 	let ceiling = $derived(Math.max(samples?.ceiling_vcpus ?? included, included));
+
+	/**
+	 * The account's burst this period against its plan's (I-1128,
+	 * I-1902), from GET /billing; nothing without a plan, which holds no
+	 * burst back.
+	 */
+	let allowance = $derived.by(() => {
+		const u = billingStore.info?.usage;
+		const inc = u?.burst_included_core_hours ?? 0;
+		if (!u || inc <= 0) return undefined;
+		const used = u.burst_core_hours ?? 0;
+		return {
+			used,
+			inc,
+			left: Math.max(inc - used, 0),
+			until: billingStore.info?.subscription?.period_end
+		};
+	});
+	onMount(() => {
+		void billingStore.refresh({ maxAge: 60_000 });
+	});
+
+	/** The next size up, when this machine burst most of the window. */
+	let upsell = $derived.by(() => {
+		const pts = samples?.points ?? [];
+		if (pts.length === 0 || ceiling <= included) return undefined;
+		const over = pts.filter((p) => (p.cores ?? 0) > included * 1.05).length;
+		return over / pts.length >= 0.5 ? nextSize(ctx.project?.class ?? '') : undefined;
+	});
+
+	const day = (iso: string) =>
+		new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 
 	let span = $derived(WINDOWS.find(([w]) => w === samples?.window)?.[2] ?? 3600_000);
 	let series = $derived.by(() => {
@@ -100,6 +133,38 @@
 			>
 		</div>
 	{:else}
+		{#if allowance}
+			<div class="burst" data-testid="burst-allowance">
+				{#if allowance.left > 0}
+					<Meter
+						label="Burst this month"
+						used={allowance.used}
+						limit={allowance.inc}
+						valueText="{coreCount(allowance.left)} of {allowance.inc} core-hours left"
+					/>
+				{:else}
+					<p class="burst-out" data-testid="burst-used-up">
+						<span class="hk-dot hk-dot--warn" aria-hidden="true"></span>Burst used up: back to {cores(
+							included
+						)}{allowance.until ? ` until ${day(allowance.until)}` : ''}
+					</p>
+				{/if}
+				{#if upsell}
+					<p class="burst-next" data-testid="burst-next-size">
+						{upsell.name} has {cores(upsell.cores)} of its own.
+						<a class="hk-link" href="{resolve('/projects/[id]', { id })}?resize={upsell.name}"
+							>Resize</a
+						>
+					</p>
+				{/if}
+			</div>
+		{:else if upsell}
+			<p class="burst-next" data-testid="burst-next-size">
+				{upsell.name} has {cores(upsell.cores)} of its own.
+				<a class="hk-link" href="{resolve('/projects/[id]', { id })}?resize={upsell.name}">Resize</a
+				>
+			</p>
+		{/if}
 		<div class="charts">
 			<UsageChart
 				label="CPU"
@@ -109,10 +174,14 @@
 				start={samplesAt - span}
 				end={samplesAt}
 				format={cores}
-				maxLabel={ceiling > included ? bare(ceiling) : cores(ceiling)}
-				mark={ceiling > included ? { v: included, label: includedText(included) } : undefined}
-				tip={ceiling > included ? (v) => `${cores(v)} (${includedText(included)})` : undefined}
-				read={(n, top, live) => `${cores(n)} ${live ? 'now' : 'last'}, peak ${bare(top)}`}
+				maxLabel={ceiling > included ? `${coreCount(ceiling)} with burst` : cores(ceiling)}
+				mark={ceiling > included
+					? { v: included, label: `${ctx.project?.class ?? 'size'}: ${cores(included)}` }
+					: undefined}
+				tip={(v) => coresSplit(v, included)}
+				read={(n, top, live) =>
+					`${coresSplit(n, included)} ${live ? 'now' : 'last'}` +
+					(n <= included && top > included ? `, peak ${coresSplit(top, included)}` : '')}
 				live={ctx.project?.state === 'running'}
 			/>
 			<UsageChart
@@ -195,6 +264,28 @@
 		.charts {
 			grid-template-columns: repeat(2, minmax(0, 1fr));
 		}
+	}
+	.burst {
+		display: grid;
+		gap: 0.5rem;
+		max-width: 26rem;
+		margin-bottom: 1.75rem;
+	}
+	.burst-out {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+		margin: 0;
+		font-size: 0.8125rem;
+		color: var(--hk-text);
+	}
+	.burst-next {
+		margin: 0 0 1.75rem;
+		font-size: 0.8125rem;
+		color: var(--hk-text-2);
+	}
+	.burst .burst-next {
+		margin: 0;
 	}
 	.procs {
 		margin-top: 2rem;

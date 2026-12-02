@@ -195,6 +195,11 @@ export interface Usage {
 	egress_included_gb: number;
 	overage_cents: number;
 	projects: number;
+	/** The period's burst over the account's machines, in core-hours, and
+	 * what the plan includes; 0 included with no plan (I-1128, I-1902).
+	 * Absent from an older api. */
+	burst_core_hours?: number;
+	burst_included_core_hours?: number;
 }
 
 /** One of GET /billing's plans (docs/PRICING.md). */

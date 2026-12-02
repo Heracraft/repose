@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/heracraft/repose/internal/api/scheduler"
+	"github.com/heracraft/repose/internal/billing"
 )
 
 // The fake's samples and project carry cores as the api's do (DECISIONS
@@ -42,5 +43,41 @@ func TestCoresFake(t *testing.T) {
 	got := getProject(t, f, tok, p.ID)
 	if got.CoresUsed == nil || *got.CoresUsed != 5.94 {
 		t.Fatalf("cores_used %v, want the newest point's 5.94", got.CoresUsed)
+	}
+}
+
+// The fake's burst allowance is the api's (I-1128, I-1902): each plan's
+// core-hours are billing's, GET /billing's usage carries the period's
+// burst against them, and at the allowance every machine is held at its
+// size's cores, as billing.Allowance holds them.
+func TestBurstAllowanceFake(t *testing.T) {
+	for _, d := range append(append([]PlanDef(nil), Plans...), OwnPlan) {
+		p, ok := billing.PlanByID(d.ID)
+		if !ok || p.BurstCoreHours != d.BurstCoreHours {
+			t.Errorf("plan %s: fake burst %d core-hours, api %d", d.ID, d.BurstCoreHours, p.BurstCoreHours)
+		}
+	}
+	f := New(Options{})
+	defer f.Close()
+	p := mkProject(t, f, tok, "burst", "")
+	f.SetCores(p.ID, []float64{5.9})
+	mode, plan, used := BillingActive, "plus", 19.0
+	if err := f.SetBillingState(BillingState{Mode: &mode, Plan: &plan, BurstCoreHours: &used}); err != nil {
+		t.Fatal(err)
+	}
+	b := decodeMap(t, call(t, f, "GET", "/v1/billing", tok, nil))
+	u := b["usage"].(map[string]any)
+	if u["burst_core_hours"] != 19.0 || u["burst_included_core_hours"] != float64(billing.Plus.BurstCoreHours) {
+		t.Fatalf("usage burst %v of %v, want 19 of Plus's", u["burst_core_hours"], u["burst_included_core_hours"])
+	}
+	if got := getProject(t, f, tok, p.ID); got.CoresUsed == nil || *got.CoresUsed != 5.9 {
+		t.Fatalf("within the allowance: cores_used %v, want 5.9", got.CoresUsed)
+	}
+	used = float64(billing.Plus.BurstCoreHours)
+	if err := f.SetBillingState(BillingState{BurstCoreHours: &used}); err != nil {
+		t.Fatal(err)
+	}
+	if got := getProject(t, f, tok, p.ID); got.CoresUsed == nil || *got.CoresUsed != scheduler.ClassVCPUs(p.Class) {
+		t.Fatalf("allowance used: cores_used %v, want held at the size's %v", got.CoresUsed, scheduler.ClassVCPUs(p.Class))
 	}
 }

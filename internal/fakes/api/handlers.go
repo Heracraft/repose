@@ -1494,13 +1494,19 @@ func (f *Fake) cpuShape(p *project) (vcpus, ceiling float64, cores func(i int) f
 			ceiling = vcpus
 		}
 	}
+	// Past the plan's burst allowance a machine is held at its size's
+	// cores; it still boots with the ceiling's vCPUs (I-1128).
+	most := ceiling
+	if f.burstHeld() {
+		most = vcpus
+	}
 	if hour := p.cores; len(hour) > 0 {
 		return vcpus, ceiling, func(i int) float64 {
 			j := len(hour) - 1 - i
 			if j < 0 {
 				j = 0
 			}
-			return min(hour[j], ceiling)
+			return min(hour[j], most)
 		}
 	}
 	return vcpus, ceiling, func(i int) float64 {

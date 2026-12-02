@@ -233,3 +233,17 @@ func TestBurstAllowancesAndCoreHours(t *testing.T) {
 		}
 	}
 }
+
+// GET /billing's usage carries the period's burst in core-hours beside
+// the plan's allowance, the two figures the dashboard's burst meter
+// draws (DECISIONS I-1902).
+func TestUsageJSONCarriesBurst(t *testing.T) {
+	u := billing.Usage{Plan: billing.Plus, BurstNs: 19*billing.NsPerCoreHour + billing.NsPerCoreHour/3}
+	j := u.JSON()
+	if j["burst_core_hours"] != 19.3 || j["burst_included_core_hours"] != billing.Plus.BurstCoreHours {
+		t.Fatalf("burst %v of %v, want 19.3 of %d", j["burst_core_hours"], j["burst_included_core_hours"], billing.Plus.BurstCoreHours)
+	}
+	if j := (billing.Usage{}).JSON(); j["burst_included_core_hours"] != 0 {
+		t.Fatalf("no plan: included %v, want 0", j["burst_included_core_hours"])
+	}
+}

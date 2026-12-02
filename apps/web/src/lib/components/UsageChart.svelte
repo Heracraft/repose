@@ -7,10 +7,10 @@
   the top and the middle of the scale, each labelled above itself. A gap
   is a time the machine was stopped or did not report.
   Hover, or focus and the arrow keys, show one bucket's time and value.
-  A mark is a solid line at one value (CPU's included cores, I-1902) in
-  place of the middle gridline; the area above it is filled in the
-  accent at full strength, so the part of the chart past it reads as
-  different without a legend.
+  A mark is a solid line at one value (CPU's size, I-1902) in place of
+  the middle gridline; the area above it is hatched rather than washed,
+  so what lies past it (burst) reads as a different kind of thing
+  without a legend.
 -->
 <script lang="ts">
 	import { segments, paths, peak, latest, nearest, type Pt } from '$lib/usage';
@@ -148,16 +148,31 @@
 				{#if markY !== undefined}
 					<defs>
 						<clipPath id="{uid}-over"><rect x="0" y="0" {width} height={markY} /></clipPath>
+						<clipPath id="{uid}-under"><rect x="0" y={markY} {width} height={H - markY} /></clipPath
+						>
+						<pattern
+							id="{uid}-hatch"
+							width="4"
+							height="4"
+							patternUnits="userSpaceOnUse"
+							patternTransform="rotate(45)"
+							><line class="hatch" x1="0" y1="0" x2="0" y2="4" /></pattern
+						>
 					</defs>
 				{/if}
 				{#each runs as run, i (i)}
 					{#if run.r.length === 1}
 						<circle cx={x(run.r[0].t)} cy={y(run.r[0].v)} r="2" class="pt" />
+					{:else if markY !== undefined}
+						<path d={run.area} class="area" clip-path="url(#{uid}-under)" />
+						<path
+							d={run.area}
+							class="area-over"
+							fill="url(#{uid}-hatch)"
+							clip-path="url(#{uid}-over)"
+						/>
 					{:else}
 						<path d={run.area} class="area" />
-						{#if markY !== undefined}
-							<path d={run.area} class="area-over" clip-path="url(#{uid}-over)" />
-						{/if}
 					{/if}
 				{/each}
 				{#if markY !== undefined && mark}
@@ -268,9 +283,11 @@
 	.area {
 		fill: var(--hk-accent-wash);
 	}
-	.area-over {
-		fill: var(--hk-accent);
-		fill-opacity: 0.32;
+	/* Burst, above the size's line: hatched, a different kind of thing
+	   from the size's own cores under it. */
+	.hatch {
+		stroke: var(--hk-accent);
+		stroke-width: 1.25;
 	}
 	.mark-line {
 		stroke: var(--hk-text-3);
@@ -327,11 +344,11 @@
 	@media (forced-colors: active) {
 		.line,
 		.mark,
-		.mark-line {
+		.mark-line,
+		.hatch {
 			stroke: CanvasText;
 		}
 		.area,
-		.area-over,
 		.pt,
 		.mark {
 			fill: CanvasText;

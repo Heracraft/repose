@@ -368,6 +368,10 @@ func TestBillingRoutes(t *testing.T) {
 	if usage["memory_gb"] != float64(8) || usage["egress_included_gb"] != float64(250) || usage["project_limit"] != float64(billing.ProjectCap) {
 		t.Fatalf("usage: %v", usage)
 	}
+	// The period's burst against the plan's allowance (I-1128, I-1902).
+	if usage["burst_core_hours"] != float64(0) || usage["burst_included_core_hours"] != float64(billing.Solo.BurstCoreHours) {
+		t.Fatalf("usage burst: %v", usage)
+	}
 	// Upgrade to plus, then cancel and resume, then the portal and invoices.
 	r = e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "plus"})
 	if r.status != 200 || r.body["plan"] != "plus" || r.body["scheduled_plan"] != nil {

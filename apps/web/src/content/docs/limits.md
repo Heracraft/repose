@@ -31,7 +31,7 @@ When repose's servers are full, choosing Solo, Plus or Pro puts you on the waitl
 
 ## Cores
 
-A size's cores are always yours. The extra **Up to** cores are lent while the server has them idle: not guaranteed, not billed, and held back once your plan's share for the billing period is used. While a machine uses more than its own, its page shows how many.
+A size's cores are always yours; while the server has idle cores, a machine may burst up to the **Up to** column of [sizes](/docs/machine). Burst is not guaranteed and not billed. Each plan includes some burst core-hours a month, and once they are used up, machines run on their size's cores until the next billing period.
 
 ## Network
 

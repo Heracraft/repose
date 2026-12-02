@@ -115,9 +115,7 @@
 	let seatsFree = $derived(billing ? billing.seats.free + (holdActive ? 1 : 0) : 0);
 	// The hosted plans only: Own hardware needs no seat, so counting it
 	// here would hide "repose is full" from a user who cannot buy one.
-	let anyAvailable = $derived(
-		!!billing?.plans.some((p) => !isOwnHardware(p) && p.available)
-	);
+	let anyAvailable = $derived(!!billing?.plans.some((p) => !isOwnHardware(p) && p.available));
 	let accountStatus = $derived(me?.billing.status);
 	// What the projects hold, which the plan's disk counts (I-585); an api
 	// older than that sends only disk_allocated_gb.
@@ -582,8 +580,8 @@
 		{:else}
 			<div class="hk-banner trial" role="status" data-testid="own-trial">
 				<p>
-					Your Own hardware trial ended on {trialDay(t.ends_at)}. Choose Own hardware to run machines on
-					your hosts again.
+					Your Own hardware trial ended on {trialDay(t.ends_at)}. Choose Own hardware to run
+					machines on your hosts again.
 				</p>
 			</div>
 		{/if}
@@ -632,57 +630,73 @@
 					<p class="own-note">Your host's memory and disk are the limits.</p>
 				{/if}
 			{:else}
-			<div class="month">
-				<div class="cell">
-					<MemoryMeter running={memRunning} frozen={memFrozen} limit={limits.memory}>
-						<p class="note">{runsAtOnce(limits.memory)}</p>
-					</MemoryMeter>
-				</div>
-				<div class="cell">
-					<Meter label="Disk held" used={diskHeld} limit={limits.disk} />
-					{#if heaviest.length && diskHeld >= limits.disk * 0.8}
-						<!-- Who holds it, once it nears the limit and while it is over,
+				<div class="month">
+					<div class="cell">
+						<MemoryMeter running={memRunning} frozen={memFrozen} limit={limits.memory}>
+							<p class="note">{runsAtOnce(limits.memory)}</p>
+						</MemoryMeter>
+					</div>
+					<div class="cell">
+						<Meter label="Disk held" used={diskHeld} limit={limits.disk} />
+						{#if heaviest.length && diskHeld >= limits.disk * 0.8}
+							<!-- Who holds it, once it nears the limit and while it is over,
 						     when the user picks what to shrink (review r3 B3). -->
-						<p class="note">
-							Most: {most(heaviest.map((p) => [p.name, gb(p.root_used_bytes ?? 0)]))}
-						</p>
+							<p class="note">
+								Most: {most(heaviest.map((p) => [p.name, gb(p.root_used_bytes ?? 0)]))}
+							</p>
+						{/if}
+					</div>
+					<div class="cell">
+						<Meter
+							label="Egress this period"
+							used={billing.usage.egress_gb}
+							limit={limits.egress}
+							valueText="{egressFigure(billing.usage.egress_gb)} of {egressFigure(
+								limits.egress
+							)}{billing.usage.egress_gb > limits.egress ? ' · over' : ''}"
+						/>
+						{#if billing.usage.overage_cents > 0}
+							<p class="note note--over" data-testid="egress-over">
+								<span class="hk-dot hk-dot--warn" aria-hidden="true"></span>Over by {gbs(
+									Math.round((billing.usage.egress_gb - limits.egress) * 10) / 10
+								)}{nextShown
+									? ' at $0.05 a GB.'
+									: `: ${money(overCents)} on the next invoice at $0.05 a GB.`}
+							</p>
+						{:else if egressBy.length && billing.usage.egress_gb >= limits.egress * 0.5}
+							<p class="note">
+								Most: {most(
+									egressBy.map((e) => [
+										projectName.get(e.id) ?? 'a destroyed project',
+										gbs(Math.round(e.gb * 10) / 10)
+									])
+								)}
+							</p>
+						{/if}
+					</div>
+					{#if (billing.usage.burst_included_core_hours ?? 0) > 0}
+						<!-- The plan's burst this period (I-1128, I-1902): past it,
+					     machines run on their size's cores until the period ends. -->
+						<div class="cell">
+							<Meter
+								label="Burst"
+								used={billing.usage.burst_core_hours ?? 0}
+								limit={billing.usage.burst_included_core_hours ?? 0}
+								valueText="{Math.max(
+									(billing.usage.burst_included_core_hours ?? 0) -
+										(billing.usage.burst_core_hours ?? 0),
+									0
+								).toFixed(0)} of {billing.usage.burst_included_core_hours} core-hours left"
+							/>
+						</div>
 					{/if}
 				</div>
-				<div class="cell">
-					<Meter
-						label="Egress this period"
-						used={billing.usage.egress_gb}
-						limit={limits.egress}
-						valueText="{egressFigure(billing.usage.egress_gb)} of {egressFigure(
-							limits.egress
-						)}{billing.usage.egress_gb > limits.egress ? ' · over' : ''}"
-					/>
-					{#if billing.usage.overage_cents > 0}
-						<p class="note note--over" data-testid="egress-over">
-							<span class="hk-dot hk-dot--warn" aria-hidden="true"></span>Over by {gbs(
-								Math.round((billing.usage.egress_gb - limits.egress) * 10) / 10
-							)}{nextShown
-								? ' at $0.05 a GB.'
-								: `: ${money(overCents)} on the next invoice at $0.05 a GB.`}
-						</p>
-					{:else if egressBy.length && billing.usage.egress_gb >= limits.egress * 0.5}
-						<p class="note">
-							Most: {most(
-								egressBy.map((e) => [
-									projectName.get(e.id) ?? 'a destroyed project',
-									gbs(Math.round(e.gb * 10) / 10)
-								])
-							)}
-						</p>
-					{/if}
-				</div>
-			</div>
 			{/if}
 			{#if diskOver}
 				<div class="hk-banner month-banner" role="status" data-testid="disk-over">
 					<p>
-						Creating and restoring projects, and growing a disk, are refused until your
-						projects hold less.
+						Creating and restoring projects, and growing a disk, are refused until your projects
+						hold less.
 					</p>
 				</div>
 			{/if}

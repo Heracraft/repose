@@ -36,6 +36,7 @@
 	import { onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
+	import { page } from '$app/state';
 	import { toast } from 'svelte-sonner';
 	import {
 		destroyProject,
@@ -242,6 +243,17 @@
 		// and a click that shows nothing reads as broken (pass2-dash N8).
 		void tick().then(() => resizePanel?.scrollIntoView({ block: 'nearest' }));
 	}
+
+	// ?resize=<size> (the Usage tab's next-size line, I-1902) opens the
+	// resize panel on that size once the project is read.
+	let resizeAsked = false;
+	$effect(() => {
+		const want = page.url.searchParams.get('resize');
+		if (resizeAsked || !want || !project) return;
+		resizeAsked = true;
+		toggleResize();
+		if ((CLASSES as readonly string[]).includes(want)) sizeTo = want;
+	});
 
 	// The size class, as `repose resize --size` changes it (I-1518): the
 	// api takes a new class only on a stopped machine, so a running one is

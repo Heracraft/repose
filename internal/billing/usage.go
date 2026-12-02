@@ -133,8 +133,11 @@ type Usage struct {
 	Projects         int
 	EgressBytes      int64
 	EgressIncludedGB int
-	OverageGB        int64
-	OverageCents     int64
+	// BurstNs is the period's burst CPU time over every machine of the
+	// account, as usage_hours recorded it (PeriodBurst, I-1128).
+	BurstNs      int64
+	OverageGB    int64
+	OverageCents int64
 }
 
 // LoadUsage reads one user's usage for a plan and period.
@@ -154,6 +157,9 @@ func LoadUsage(ctx context.Context, q store.Querier, userID uuid.UUID, plan Plan
 		return u, err
 	}
 	if u.EgressBytes, err = PeriodEgress(ctx, q, userID, p); err != nil {
+		return u, err
+	}
+	if u.BurstNs, err = PeriodBurst(ctx, q, userID, p); err != nil {
 		return u, err
 	}
 	u.OverageGB, u.OverageCents = OverageCents(plan, u.EgressBytes)
@@ -199,5 +205,10 @@ func (u Usage) JSON() map[string]any {
 		"egress_gb": float64(u.EgressBytes) / (1 << 30), "egress_included_gb": u.EgressIncludedGB,
 		"overage_cents": u.OverageCents, "projects": u.Projects, "project_limit": ProjectCap,
 		"period_start": u.Period.Start, "period_end": u.Period.End,
+		// The period's burst and what the plan includes, in core-hours
+		// (I-1128, I-1902). Included is 0 with no plan, where the
+		// allowance holds nothing back (Allowance reads live
+		// subscriptions only).
+		"burst_core_hours": BurstCoreHours(u.BurstNs), "burst_included_core_hours": u.Plan.BurstCoreHours,
 	}
 }

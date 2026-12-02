@@ -150,6 +150,8 @@ export interface BillingState {
 	seats?: { total: number; held: number; waiting: number };
 	waitlist?: { position: number; invited?: boolean; hold_hours?: number };
 	egress_gb?: number;
+	/** The period's burst, core-hours (I-1902). */
+	burst_core_hours?: number;
 	/** What the projects hold in all (I-585); negative clears the override. */
 	disk_held_gb?: number;
 	invoices?: unknown[];
@@ -188,6 +190,7 @@ export async function resetBilling(): Promise<void> {
 		seats: { total: 30, held: 12, waiting: 0 },
 		waitlist: { position: 0 },
 		egress_gb: 0,
+		burst_core_hours: 0,
 		disk_held_gb: -1,
 		scheduled_plan: '',
 		cancelled: false,

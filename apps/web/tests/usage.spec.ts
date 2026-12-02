@@ -2,7 +2,15 @@
 // I-841): the size spelled out, and the minute samples drawn from GET
 // /projects/:id/samples.
 import { test, expect } from '@playwright/test';
-import { signIn, createProject, apiURLFromEnv, cleanSlate, setCores } from './helpers';
+import {
+	signIn,
+	createProject,
+	apiURLFromEnv,
+	cleanSlate,
+	setCores,
+	setBilling,
+	resetBilling
+} from './helpers';
 
 cleanSlate();
 
@@ -67,9 +75,10 @@ test('usage draws the samples and switches window', async ({ page }) => {
 	await expect(card.getByText('24 hours ago').first()).toBeVisible();
 });
 
-// A machine using idle cores above its size's says so under its name,
-// and one within them does not (DECISIONS I-1902).
-test('cores above the size show in the status line only while used', async ({ page }) => {
+// A machine bursting above its size's cores carries a burst tag beside
+// its state, the size stays as it is, and one within its size has none
+// (DECISIONS I-1902).
+test('a burst tag shows only while the machine bursts', async ({ page }) => {
 	const busy = await createProject(apiURLFromEnv(), {
 		name: 'burst-app',
 		remote_url: 'github.com/heracraft/burst-app',
@@ -77,7 +86,8 @@ test('cores above the size show in the status line only while used', async ({ pa
 	});
 	await setCores(busy.id, [...Array(59).fill(0.3), 5.9]);
 	await page.goto(`/projects/${busy.id}`);
-	await expect(page.getByTestId('project-cores-used')).toBeVisible();
+	await expect(page.getByTestId('project-burst')).toBeVisible();
+	await expect(page.getByTestId('project-class')).toHaveText('large');
 
 	const calm = await createProject(apiURLFromEnv(), {
 		name: 'calm-app',
@@ -87,7 +97,34 @@ test('cores above the size show in the status line only while used', async ({ pa
 	await setCores(calm.id, Array(60).fill(1.9));
 	await page.goto(`/projects/${calm.id}`);
 	await expect(page.getByTestId('project-state')).toBeVisible();
-	await expect(page.getByTestId('project-cores-used')).toHaveCount(0);
+	await expect(page.getByTestId('project-burst')).toHaveCount(0);
+});
+
+// The plan's burst this month is a meter on Usage; used up, the meter
+// gives way to the size the machines are back on, and the tag goes, as
+// the api holds every machine at its size (I-1128, I-1902). A machine
+// that bursts most of the hour is pointed at the next size up.
+test('usage shows the burst left, and when it is used up', async ({ page }) => {
+	const p = await createProject(apiURLFromEnv(), {
+		name: 'allowance-app',
+		remote_url: 'github.com/heracraft/allowance-app',
+		class: 'large'
+	});
+	await setCores(p.id, Array(60).fill(5.9));
+	await setBilling({ mode: 'active', plan: 'plus', burst_core_hours: 19 });
+	try {
+		await page.goto(`/projects/${p.id}/usage`);
+		await expect(page.getByTestId('burst-allowance').getByRole('meter')).toBeVisible();
+		await expect(page.getByTestId('burst-next-size').getByRole('link')).toBeVisible();
+		await expect(page.getByTestId('project-burst')).toBeVisible();
+
+		await setBilling({ burst_core_hours: 50 });
+		await page.reload();
+		await expect(page.getByTestId('burst-used-up')).toBeVisible();
+		await expect(page.getByTestId('project-burst')).toHaveCount(0);
+	} finally {
+		await resetBilling();
+	}
 });
 
 test('a stopped machine has no samples to draw', async ({ page }) => {

@@ -92,8 +92,34 @@ export function cores(v: number): string {
 	return `${Number.isInteger(r) ? r : r.toFixed(1)} ${r === 1 ? 'core' : 'cores'}`;
 }
 
-/** The cores a size includes, in the one wording the status line, the
- * CPU chart's line and its hover share: "2 included" (I-1902). */
-export function included(vcpus: number): string {
-	return `${vcpus === 0.5 ? 'half a core' : vcpus} included`;
+/** A count of cores without its unit: "3.9", "4", "half a core" stays a number. */
+export function coreCount(v: number): string {
+	const r = Math.round(v * 10) / 10;
+	return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+
+/**
+ * The cores a machine used, split into its size's and burst above them
+ * (I-1902): "1.8 cores" within the size, "2 cores + 3.9 burst" above it.
+ * The one wording the chart's caption, its hover and the status line's
+ * burst tag share.
+ */
+export function coresSplit(v: number, size: number): string {
+	const extra = Math.round((v - size) * 10) / 10;
+	return extra > 0 ? `${cores(size)} + ${coreCount(extra)} burst` : cores(v);
+}
+
+/** The next size up and its cores, for a machine that bursts most of
+ * the time; undefined on the largest. */
+export function nextSize(cls: string): { name: string; cores: number } | undefined {
+	const order: [string, number][] = [
+		['tiny', 0.5],
+		['small', 1],
+		['large', 2],
+		['xl', 4]
+	];
+	const i = order.findIndex(([c]) => c === cls);
+	return i >= 0 && i < order.length - 1
+		? { name: order[i + 1][0], cores: order[i + 1][1] }
+		: undefined;
 }

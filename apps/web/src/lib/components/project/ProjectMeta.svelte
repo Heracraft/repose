@@ -9,7 +9,7 @@
 	import { notAnsweringSince, parkedText, restingWaitText, sizedDownShort } from '$lib/answering';
 	import { onMount } from 'svelte';
 	import { clock } from '$lib/clock.svelte';
-	import { included } from '$lib/usage';
+	import { coreCount } from '$lib/usage';
 	import {
 		classMemoryGB,
 		classVCPUs,
@@ -33,15 +33,15 @@
 		vcpus === 0.5 ? 'half a core' : `${vcpus} ${vcpus === 1 ? 'core' : 'cores'}`
 	);
 	/**
-	 * The cores it uses now, shown in place of the size's only above them
-	 * (I-1902): below them "2 cores" already says what the machine has,
-	 * and above them it no longer does.
+	 * The cores it uses above its size's now, as burst (I-1902): shown
+	 * only while there are some, beside the state and never in place of
+	 * the size, which stays what the machine has of its own.
 	 */
-	let burstCores = $derived.by(() => {
+	let burst = $derived.by(() => {
 		const used = project.cores_used;
 		if (used === undefined || !vcpus || unsized(project)) return undefined;
-		const r = Math.round(used * 10) / 10;
-		return r > vcpus ? (Number.isInteger(r) ? String(r) : r.toFixed(1)) : undefined;
+		const extra = Math.round((used - vcpus) * 10) / 10;
+		return extra > 0 ? coreCount(extra) : undefined;
 	});
 	/** When the machine began to rest while idle, and its tier: paused or
 	 * frozen (I-683, I-1818). */
@@ -74,6 +74,11 @@
 	     narrating what the screen implies, and a title attribute is still
 	     a line the user reads. /docs/lifecycle answers it (I-484,
 	     I-485). -->
+		{#if burst}
+			<span class="hk-badge hk-badge--info" data-testid="project-burst"
+				>bursting +{burst} {burst === '1' ? 'core' : 'cores'}</span
+			>
+		{/if}
 		{#if frozen}
 			<span class="status-frozen" data-testid="frozen">{sinceLabel(frozen, 'for', clock.now)}</span>
 		{/if}
@@ -106,14 +111,7 @@
 			{/if}
 			{#if vcpus && !unsized(project)}
 				<span aria-hidden="true">·</span>
-				{#if burstCores}
-					<span
-						><span class="status-burst" data-testid="project-cores-used">{burstCores} cores</span>
-						({included(vcpus)})</span
-					>
-				{:else}
-					<span>{coresLabel}</span>
-				{/if}
+				<span>{coresLabel}</span>
 				<span aria-hidden="true">·</span>
 				<span>{classMemoryGB(project.class)} GB</span>
 			{/if}
@@ -173,11 +171,7 @@
 	.status-facts {
 		display: contents;
 	}
-	/* Cores above the size's, measured: the line's one changing figure. */
-	.status-burst {
-		color: var(--hk-text);
-		font-weight: 500;
-	}
+
 	/* "for 1h38m" is a duration like "up 14h8m": the facts' size and ink. */
 	.status-frozen {
 		margin-left: -0.25rem;
