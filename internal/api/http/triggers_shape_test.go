@@ -57,6 +57,7 @@ func TestTheFakeApiSendsEveryRunKeyTheRealOneDoes(t *testing.T) {
 		Summary: "did it", LinkURL: "https://x", LinkLabel: "PR", Window: "t-apply",
 		DedupeKey: "d1", PayloadBytes: 10, Skips: 4, StartedMachine: true,
 		StartedAt: &now, FinishedAt: &now, CreatedAt: now, ProjectSlug: "todo-app",
+		DuplicateOf: &id, PayloadRun: &id,
 	}
 	real := runJSON(&run)
 	fake := tagKeys(fakeapi.FakeTriggerRun{})

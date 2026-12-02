@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/heracraft/repose/internal/triggerrun"
 	"github.com/heracraft/repose/internal/triggerspec"
 )
@@ -47,16 +49,21 @@ type FakeTriggerRun struct {
 	Reason    string `json:"reason,omitempty"`
 	Summary   string `json:"summary,omitempty"`
 	// Link is the agent's `--link` (I-931): {url, label}, as an event's.
-	Link           map[string]string `json:"link,omitempty"`
-	Window         string            `json:"window,omitempty"`
-	DedupeKey      string            `json:"dedupe_key,omitempty"`
-	PayloadBytes   int64             `json:"payload_bytes"`
-	PayloadKept    bool              `json:"payload_kept"`
-	Skips          int               `json:"skips,omitempty"`
-	StartedMachine bool              `json:"started_machine"`
-	StartedAt      *time.Time        `json:"started_at,omitempty"`
-	FinishedAt     *time.Time        `json:"finished_at,omitempty"`
-	CreatedAt      time.Time         `json:"created_at"`
+	Link      map[string]string `json:"link,omitempty"`
+	Window    string            `json:"window,omitempty"`
+	DedupeKey string            `json:"dedupe_key,omitempty"`
+	// DuplicateOf is, on a duplicate skip, the run that first let the
+	// event in; ReplayOf is the run a fire's payload_run replayed
+	// (DECISIONS I-1898).
+	DuplicateOf    string     `json:"duplicate_of,omitempty"`
+	ReplayOf       string     `json:"replay_of,omitempty"`
+	PayloadBytes   int64      `json:"payload_bytes"`
+	PayloadKept    bool       `json:"payload_kept"`
+	Skips          int        `json:"skips,omitempty"`
+	StartedMachine bool       `json:"started_machine"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
 }
 
 // FakeTriggerRoute is the route a route trigger fires on.
@@ -93,13 +100,14 @@ type FakeTrigger struct {
 }
 
 // AddTriggerRun records a run against a trigger, for a test that wants a
-// list with outcomes in it.
-func (f *Fake) AddTriggerRun(projectID, name string, run FakeTriggerRun) {
+// list with outcomes in it, and answers the run's id: "" when the project
+// or the trigger is not there.
+func (f *Fake) AddTriggerRun(projectID, name string, run FakeTriggerRun) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := f.projects[projectID]
 	if p == nil {
-		return
+		return ""
 	}
 	for _, t := range p.triggers {
 		if t.Name != name {
@@ -116,7 +124,9 @@ func (f *Fake) AddTriggerRun(projectID, name string, run FakeTriggerRun) {
 		}
 		p.triggerRuns = append([]FakeTriggerRun{run}, p.triggerRuns...)
 		t.Last = &run
+		return run.RunID
 	}
+	return ""
 }
 
 func (f *Fake) listTriggers(w http.ResponseWriter, r *http.Request) *apiError {
@@ -412,15 +422,37 @@ func (f *Fake) fireTrigger(w http.ResponseWriter, r *http.Request) *apiError {
 		return e
 	}
 	name := r.PathValue("name")
+	if body.PayloadRun != "" {
+		if _, err := uuid.Parse(body.PayloadRun); err != nil {
+			return invalid("payload_run is a run id")
+		}
+	}
 	for _, t := range p.triggers {
 		if t.Name != name {
 			continue
+		}
+		// A replay needs the run and its kept payload, as the real
+		// api's Fire does (DECISIONS I-1262, I-1898).
+		if body.PayloadRun != "" {
+			var from *FakeTriggerRun
+			for i := range p.triggerRuns {
+				if p.triggerRuns[i].RunID == body.PayloadRun {
+					from = &p.triggerRuns[i]
+				}
+			}
+			switch {
+			case from == nil:
+				return errf("not_found", "no run of that id")
+			case from.PayloadBytes == 0:
+				return invalid("that run's payload is no longer kept").withDetail(map[string]any{"reason": "payload_gone"})
+			}
 		}
 		now := f.now()
 		// The row is the hand-off, so a fire answers `queued`: the
 		// machine has not been asked yet (I-1162's shape).
 		run := FakeTriggerRun{RunID: f.nextID(), Trigger: name, TriggerID: t.TriggerID,
-			Source: triggerrun.SourceHand, State: triggerrun.Queued, CreatedAt: now}
+			Source: triggerrun.SourceHand, State: triggerrun.Queued, CreatedAt: now,
+			ReplayOf: body.PayloadRun}
 		p.triggerRuns = append([]FakeTriggerRun{run}, p.triggerRuns...)
 		t.Last = &run
 		writeJSON(w, http.StatusAccepted, run)

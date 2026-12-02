@@ -60,6 +60,10 @@ var hiddenCommands = map[string]string{
 	// App replaced it. Kept working for one release, for a token someone
 	// stored.
 	"repose github setup": "stores GH_TOKEN; not offered since I-1872, kept one release",
+	// The names before a trigger was active or paused (the owner,
+	// 2026-12-02): kept working for one release, each saying its new name.
+	"repose triggers on":  "old name of repose triggers resume, kept one release",
+	"repose triggers off": "old name of repose triggers pause, kept one release",
 }
 
 // undocumentedFlags is "<command path> --<flag>" for any flag that is

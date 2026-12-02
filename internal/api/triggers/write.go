@@ -666,22 +666,28 @@ func (s *Store) raise(ctx context.Context, ids ...uuid.UUID) {
 // one event a user sees for the hour. It is the whole of §10's promise
 // that a week of a stopped machine's refusals costs one row an hour, and
 // all three doors go through it: the edge's, the guest's and the api's.
+//
+// duplicateOf is a duplicate's link to the run that let its event in
+// (I-1898). The hour's row keeps the latest one sent, as it keeps the
+// latest dedupe key: a row standing for duplicates of two events names
+// the one that came last.
 func (s *Store) coalesceSkip(ctx context.Context, tx pgx.Tx, runID, projectID, triggerID uuid.UUID,
-	name, source, reason, dedupeKey string) (uuid.UUID, bool, error) {
+	name, source, reason, dedupeKey string, duplicateOf *uuid.UUID) (uuid.UUID, bool, error) {
 	hour := s.now().UTC().Truncate(time.Hour)
 	var id uuid.UUID
 	var skips int
 	err := tx.QueryRow(ctx, `insert into trigger_runs
 		(id, project_id, trigger_id, trigger_name, source, state, reason,
-		 dedupe_key, skip_hour, created_at, finished_at)
-		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
+		 dedupe_key, duplicate_of, skip_hour, created_at, finished_at)
+		values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
 		on conflict (trigger_id, reason, skip_hour) where skip_hour is not null
 		do update set skips = trigger_runs.skips + 1,
 			finished_at = excluded.finished_at,
-			dedupe_key = coalesce(excluded.dedupe_key, trigger_runs.dedupe_key)
+			dedupe_key = coalesce(excluded.dedupe_key, trigger_runs.dedupe_key),
+			duplicate_of = coalesce(excluded.duplicate_of, trigger_runs.duplicate_of)
 		returning id, skips`,
 		runID, projectID, triggerID, name, source, StateSkipped, reason,
-		nilStr(dedupeKey), hour, s.now().UTC()).Scan(&id, &skips)
+		nilStr(dedupeKey), duplicateOf, hour, s.now().UTC()).Scan(&id, &skips)
 	if err != nil {
 		return uuid.UUID{}, false, err
 	}
@@ -772,7 +778,7 @@ func (s *Store) answeredSkip(ctx context.Context, runID uuid.UUID, reason string
 	if !triggerrun.Reason(word) {
 		word = triggerrun.ReasonError
 	}
-	id, fresh, err := s.coalesceSkip(ctx, tx, runID, projectID, *triggerID, name, SourceClock, word, strVal(dedupe))
+	id, fresh, err := s.coalesceSkip(ctx, tx, runID, projectID, *triggerID, name, SourceClock, word, strVal(dedupe), nil)
 	if err != nil {
 		return err
 	}
@@ -934,16 +940,19 @@ func (s *Store) StopAfter(ctx context.Context, runID uuid.UUID) (uuid.UUID, bool
 // by run id, so a repeat on a new hostd connection is harmless, and it
 // never moves a run backwards out of a terminal state.
 type Report struct {
-	RunID          uuid.UUID
-	ProjectID      uuid.UUID
-	Trigger        string
-	State          string
-	Reason         string
-	Summary        string
-	LinkURL        string
-	LinkLabel      string
-	Window         string
-	DedupeKey      string
+	RunID     uuid.UUID
+	ProjectID uuid.UUID
+	Trigger   string
+	State     string
+	Reason    string
+	Summary   string
+	LinkURL   string
+	LinkLabel string
+	Window    string
+	DedupeKey string
+	// DuplicateOf is the run a duplicate skip's event first let in
+	// (I-1898); nil from a guest that sent none.
+	DuplicateOf    *uuid.UUID
 	Source         string
 	PayloadBytes   int64
 	StartedMachine bool
@@ -1034,7 +1043,7 @@ func (s *Store) Apply(ctx context.Context, rep Report) (Run, bool, error) {
 			reason = triggerrun.ReasonGated // a gate's line is one reason, not many
 		}
 		id, fresh, err := s.coalesceSkip(ctx, tx, rep.RunID, rep.ProjectID, *triggerID,
-			rep.Trigger, source, reason, rep.DedupeKey)
+			rep.Trigger, source, reason, rep.DedupeKey, rep.DuplicateOf)
 		if err != nil {
 			return Run{}, false, err
 		}
@@ -1053,12 +1062,12 @@ func (s *Store) Apply(ctx context.Context, rep Report) (Run, bool, error) {
 		if _, err := tx.Exec(ctx, `insert into trigger_runs
 			(id, project_id, trigger_id, trigger_name, source, state, reason, summary,
 			 link_url, link_label, tmux_window, dedupe_key, payload_bytes, started_machine,
-			 started_at, finished_at, created_at)
-			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,coalesce($15, now()))`,
+			 started_at, finished_at, created_at, duplicate_of)
+			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,coalesce($15, now()),$17)`,
 			rep.RunID, rep.ProjectID, triggerID, rep.Trigger, source, rep.State,
 			nilStr(rep.Reason), nilStr(rep.Summary), nilStr(rep.LinkURL), nilStr(rep.LinkLabel),
 			nilStr(rep.Window), nilStr(rep.DedupeKey), rep.PayloadBytes, rep.StartedMachine,
-			rep.StartedAt, rep.FinishedAt); err != nil {
+			rep.StartedAt, rep.FinishedAt, rep.DuplicateOf); err != nil {
 			return Run{}, false, err
 		}
 	case Terminal(was):
@@ -1290,6 +1299,11 @@ func (s *Store) OnRun(ctx context.Context, projectID uuid.UUID, ev *hostdv1.Trig
 		LinkURL: ev.GetLinkUrl(), LinkLabel: ev.GetLinkLabel(), Window: ev.GetWindow(),
 		DedupeKey: ev.GetDedupeKey(), Source: ev.GetSource(),
 		PayloadBytes: int64(ev.GetPayloadBytes()),
+	}
+	// A duplicate's link to the run that let its event in (I-1898); hostd
+	// passes only a run id, and anything else is no link.
+	if of, err := uuid.Parse(ev.GetDuplicateOf()); err == nil {
+		rep.DuplicateOf = &of
 	}
 	if ev.GetStartedUnix() > 0 {
 		at := time.Unix(ev.GetStartedUnix(), 0).UTC()

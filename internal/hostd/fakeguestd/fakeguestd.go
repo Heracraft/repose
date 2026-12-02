@@ -68,6 +68,10 @@ type Options struct {
 	// in /run/repose/rw/menu-applied.json across boots: a test hands the
 	// last fake's Applied to the next.
 	AppliedMenu []byte
+	// NoTriggerResult answers a RunTrigger ok with no result, as every
+	// guestd before 2026-12-02 did: its dispatch built the answer and
+	// dropped it (DECISIONS I-1900).
+	NoTriggerResult bool
 	// MenuLines are the progress lines an ApplyMenu that installs sends
 	// as Notify frames before its answer; nil sends one per item.
 	MenuLines []string
@@ -607,6 +611,9 @@ func (s *Server) Handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 		s.mu.Unlock()
 		if !known {
 			return fail("not_found", "no such trigger")
+		}
+		if s.opts.NoTriggerResult {
+			break
 		}
 		ok.Result = &guestdv1.Response_TriggerRun{TriggerRun: &guestdv1.TriggerRunResult{
 			State: "working", Window: "t-" + r.RunTrigger.GetTrigger(),

@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1258 entries.
+1263 entries.
 
 ## Scope
 
@@ -820,7 +820,7 @@ pointer, not a summary.
 - **I-779** The logo is a cell dividing, and the division plays — 2026-10-18; amended by I-936; L23547
 - **I-781** The quickstart does not promise that other projects are out of an agent's reach (launch-truth, 2026-10-18) — L23614
 - **I-782** `hostmgr.allocate` steps over 10.255.0.3, so the launch host gets .4 (launch-truth, 2026-10-18) — L23640
-- **I-780** The cold path no longer types the prompt: it is a word on the agent's own command line; amends I-752 — 2026-10-18; amended by I-1562; L23671
+- **I-780** The cold path no longer types the prompt: it is a word on the agent's own command line; amends I-752 — 2026-10-18; amended by I-1562; partly amended by I-1904; L23671
 - **I-784** The size classes go to 4 GB of memory per guest vCPU: small 1, large 2, xl 4 (class-ratio, 2026-10-18). Amends R3-2, I-734 and I-739: R3-2's class table, the arithmetic I-734 read it with, and I-739's seat derivation, and with them PRICING.md's class shapes — partly amended by I-1126; amended by I-1168; L23684
 - **I-778** The host kernel is pinned apart from `nixpkgs`, and the host refuses to build below the patched version (cve-2026-99999, 2026-10-18) — L23923
 - **I-796** The freeze deadline and write rate come from the disk the images are written to, a freeze admits snapshots against all of them at once, and a guest that loses its memory at either end alerts (freeze-limits, 2026-10-18) — L23989
@@ -1015,9 +1015,9 @@ pointer, not a summary.
 - **I-1248** Triggers: an event or a time starts an agent session on the project's machine. The trigger is a row in the api; its prompt and every payload are files in the machine, and the api holds neither — 2026-11-17; L34702
 - **I-1250** The event door is the webhook route that exists, pointed at a receiver guestd owns on `127.0.0.1:9227`; what the edge refuses becomes a skipped run — 2026-11-17; L34749
 - **I-1252** The schedule clock is the api's, a fire is a claimed row the grpc process sends, and the grammar is six shapes with a zone — 2026-11-17; L34786
-- **I-1254** Admission is ordered, every drop is a run row, and the gate is a command; repose checks no provider's signature — 2026-11-17; L34861
-- **I-1256** A run is one tmux window, started with the prompt on the agent's own command line, supervised by guestd, and reconciled from tmux; a failure notifies and a success says only what the agent said — 2026-11-17; amended by I-1356; L34920
-- **I-1258** Triggers is a project's third tab, after Browser — 2026-11-17; L34986
+- **I-1254** Admission is ordered, every drop is a run row, and the gate is a command; repose checks no provider's signature — 2026-11-17; amended by I-1898; L34861
+- **I-1256** A run is one tmux window, started with the prompt on the agent's own command line, supervised by guestd, and reconciled from tmux; a failure notifies and a success says only what the agent said — 2026-11-17; amended by I-1356; amended by I-1896; L34920
+- **I-1258** Triggers is a project's third tab, after Browser — 2026-11-17; amended by I-1906; L34986
 - **I-1260** A trigger run is use for the unused notice, counted from `trigger_runs` — 2026-11-17; L35032
 - **I-1262** A trigger's limits are per trigger, and the retention is a route's twenty — 2026-11-17; L35051
 - **I-1246** cloudflared is in every machine's base, and an agent whose owner is away opens a quick tunnel for the port and sends the link — 2026-11-17; L35113
@@ -1289,4 +1289,9 @@ pointer, not a summary.
 - **I-1890** A new machine installs none of the laptop's tools, none of the project's script commands and no runtime pin, and `repose scan` is gone; the Claude plugin install stays, capped below the agents (the owner, 2026-12-02, ENG-347) — L40619
 - **I-1888** The public docs are a short page per task, the dashboard way beside the command, held there by a page and paragraph budget (the owner, 2026-12-02) — L40626
 - **I-1894** Hosts may be Azure AMD v7 (Dasv7 or Dalsv7), new hosts are AMD, and one host configuration loads the KVM module for the CPU it finds (owner's charge "any solution, base assumptions included", through the first-run conductor, 2026-12-02) — L40634
-- **I-1908** App mode's grant of a machine's own repository is recorded and shown as automatic, never as a standing grant, and each account can turn it off (the owner, 2026-12-02) — L40647
+- **I-1896** A run with an event tells its agent where the event is: repose adds one note after the prompt naming the payload and headers files, framed as untrusted data (the owner, 2026-12-02) — L40646
+- **I-1900** A RunTrigger answer reaches hostd, and an answer with no state is never read as failed (the owner's report of 93 false failures a day, 2026-12-02) — L40654
+- **I-1898** A duplicate skip names the run that first let its event in, a replay names the run it replays, and every guest skip carries the event's dedupe key (the owner, 2026-12-02) — L40660
+- **I-1906** A trigger has a page of its own, its state is Active or Paused in every surface, and the add form is a set of plain choices (the owner, 2026-12-02) — L40670
+- **I-1904** A trigger's prompt reaches its agent from a file the window reads, not inside the tmux command, so every prompt up to the 64 KB cap starts (found while building I-1896, 2026-12-02) — L40681
+- **I-1908** App mode's grant of a machine's own repository is recorded and shown as automatic, never as a standing grant, and each account can turn it off (the owner, 2026-12-02) — L40690

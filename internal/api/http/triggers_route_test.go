@@ -200,3 +200,77 @@ func TestAPromptOnPostTriggers(t *testing.T) {
 		t.Fatalf("add with a path on a stopped machine: %d %s", ok.status, ok.raw)
 	}
 }
+
+// A run's JSON says which run it duplicates and which run's event it
+// replays (DECISIONS I-1898), on every listing a surface reads: a
+// project's runs, the cross-project runs, a trigger's last_run and the
+// fire's own answer.
+func TestARunSaysWhatItDuplicatesAndWhatItReplays(t *testing.T) {
+	e := newEnv(t)
+	tok := e.signIn(t, "sub-dup", "dup")
+	var uid uuid.UUID
+	if err := e.h.Pool.QueryRow(e.h.Ctx, "select id from users where logto_sub = $1", "sub-dup").Scan(&uid); err != nil {
+		t.Fatal(err)
+	}
+	u, err := store.GetUser(e.h.Ctx, e.h.Pool, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.h.CreateRunning(u, "dup-one")
+	base := "/projects/" + p.ID.String()
+	if r := e.do(t, tok, "POST", base+"/triggers", map[string]any{
+		"name": "apply", "kind": "schedule", "spec": "daily 03:00", "prompt_path": "p.md",
+	}); r.status != 201 {
+		t.Fatalf("add: %d %s", r.status, r.raw)
+	}
+	first := uuid.Must(uuid.NewV7())
+	if _, _, err := e.h.Triggers.Apply(e.h.Ctx, triggers.Report{RunID: first, ProjectID: p.ID, Trigger: "apply",
+		State: triggerrun.StateDone, Source: triggerrun.SourceRoute, DedupeKey: "d1", PayloadBytes: 12}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.h.Triggers.Apply(e.h.Ctx, triggers.Report{RunID: uuid.Must(uuid.NewV7()), ProjectID: p.ID, Trigger: "apply",
+		State: triggerrun.StateSkipped, Reason: triggerrun.ReasonDuplicate, Source: triggerrun.SourceRoute,
+		DedupeKey: "d1", DuplicateOf: &first}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := e.do(t, tok, "POST", base+"/triggers/apply/fire", map[string]any{"payload_run": first.String()})
+	if r.status != 202 {
+		t.Fatalf("fire with payload_run: %d %s", r.status, r.raw)
+	}
+	if r.body["replay_of"] != first.String() || r.body["duplicate_of"] != nil {
+		t.Errorf("the fire's answer: %s", r.raw)
+	}
+
+	byState := func(list []any) map[string]map[string]any {
+		out := map[string]map[string]any{}
+		for _, item := range list {
+			row := item.(map[string]any)
+			out[row["state"].(string)] = row
+		}
+		return out
+	}
+	for _, path := range []string{base + "/trigger-runs", "/trigger-runs"} {
+		r := e.do(t, tok, "GET", path, nil)
+		if r.status != 200 || len(r.list) != 3 {
+			t.Fatalf("GET %s: %d %s", path, r.status, r.raw)
+		}
+		rows := byState(r.list)
+		if dup := rows["skipped"]; dup["duplicate_of"] != first.String() || dup["dedupe_key"] != "d1" || dup["replay_of"] != nil {
+			t.Errorf("%s: the duplicate row is %v", path, dup)
+		}
+		if replay := rows["queued"]; replay["replay_of"] != first.String() || replay["duplicate_of"] != nil {
+			t.Errorf("%s: the replay is %v", path, replay)
+		}
+		if ran := rows["done"]; ran["replay_of"] != nil || ran["duplicate_of"] != nil {
+			t.Errorf("%s: the run that ran is %v", path, ran)
+		}
+	}
+	r = e.do(t, tok, "GET", base+"/triggers", nil)
+	if r.status != 200 || len(r.list) != 1 {
+		t.Fatalf("GET triggers: %d %s", r.status, r.raw)
+	}
+	if last, _ := r.list[0].(map[string]any)["last_run"].(map[string]any); last["replay_of"] != first.String() {
+		t.Errorf("last_run: %v", last)
+	}
+}
