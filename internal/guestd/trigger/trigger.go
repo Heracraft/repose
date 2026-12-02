@@ -56,7 +56,8 @@ const (
 	// body that got past it is cut here.
 	PayloadCap = 1 << 20
 	// PromptCap is the prompt file's cap: it goes on the agent's own
-	// command line (I-780), and this is far below any ARG_MAX.
+	// command line (I-780) as one word, read from the run's file when the
+	// window starts (I-1904), and a word may be 128 KiB (MAX_ARG_STRLEN).
 	PromptCap = 64 << 10
 	// GateTimeout bounds a gate.
 	GateTimeout = 10 * time.Second
@@ -558,8 +559,21 @@ func (r *Runner) Start(ctx context.Context, req Request) (Result, error) {
 	if headersFile != "" {
 		windowEnv = append(windowEnv, "REPOSE_PAYLOAD_HEADERS="+headersFile)
 	}
-	cmd := agentwindow.NewWindow(r.project().Slug, window,
-		agentwindow.Quote(dirPath(r.paths, dir)), agent, prompt, "", windowEnv...)
+	// The prompt waits in the run's own file, and the window reads it into
+	// the agent's argv when it starts: tmux takes a command of at most
+	// 16 KiB, and a prompt carried in it failed past 12 to 16 KB of the
+	// 64 KB the cap allows (DECISIONS I-1904). The file stays with the run,
+	// which is the record of what the agent was given.
+	promptFile := r.runPromptPath(t.Name, req.RunID)
+	if err := r.writeRunPrompt(t.Name, req.RunID, prompt); err != nil {
+		r.log.Warn("run prompt not written", "event", "trigger_run", "run_id", req.RunID, "reason", fileReason(err))
+		return r.fail(req, triggerrun.ReasonError), nil
+	}
+	cmd, ok := agentwindow.NewWindowFromFile(r.project().Slug, window,
+		agentwindow.Quote(dirPath(r.paths, dir)), agent, prompt, promptFile, "", windowEnv...)
+	if !ok {
+		return r.fail(req, triggerrun.ReasonNoPermissionMode), nil
+	}
 	res, err := r.run.Run(ctx, sysdep.RunSpec{
 		Argv: []string{"bash", "-lc", cmd}, User: "dev",
 		Env: sysdep.DevEnv(r.paths, "dev"), MaxOutput: 4 << 10,
@@ -790,9 +804,9 @@ func (r *Runner) prompt(t Trigger, dir string) (string, string) {
 // EventNote is what repose adds after the prompt of a run that has an
 // event: where its body and its headers are, and that they are a
 // stranger's data (DECISIONS I-1896). It names files and never inlines
-// them: the agent's whole command line must fit in one tmux message
-// (16 KiB), a body may be 1 MiB or binary, and the headers carry a
-// provider's signatures. "" when the run has neither file.
+// them: a body may be 1 MiB or binary, more than one argv word holds
+// (128 KiB), and the headers carry a provider's signatures. "" when the
+// run has neither file.
 func EventNote(payloadPath, headersPath string) string {
 	var where string
 	switch {
@@ -836,6 +850,22 @@ func (r *Runner) payloadPath(name, runID string) string {
 
 func (r *Runner) headersPath(name, runID string) string {
 	return filepath.Join(r.runDir(name, runID), "headers.json")
+}
+
+// runPromptPath is the prompt a run's agent was started with: the
+// trigger's prompt file as it was at the fire, and I-1896's note.
+func (r *Runner) runPromptPath(name, runID string) string {
+	return filepath.Join(r.runDir(name, runID), "prompt")
+}
+
+// writeRunPrompt puts that prompt in the run's directory, dev's and 0600,
+// where the window's own shell reads it (I-1904).
+func (r *Runner) writeRunPrompt(name, runID, prompt string) error {
+	if err := r.mkdirDev(r.runDir(name, runID)); err != nil {
+		return err
+	}
+	uid, gid := sysdep.DevIdentity()
+	return sysdep.WriteFileAtomic(r.runPromptPath(name, runID), []byte(prompt), 0o600, uid, gid)
 }
 
 // writePayload puts the event's bytes and headers in the run's own
@@ -1108,6 +1138,7 @@ func (r *Runner) removeMark(id string) {
 
 // gcRuns keeps the newest RunsKept run directories of a trigger, so the
 // payloads a user can replay are the runs the api still lists (I-1262).
+// Every run that starts an agent has one, for its prompt (I-1904).
 func (r *Runner) gcRuns(name string) {
 	dir := filepath.Join(r.triggerDir(name), "runs")
 	ents, err := os.ReadDir(dir)
