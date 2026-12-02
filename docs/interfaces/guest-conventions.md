@@ -79,6 +79,7 @@ prefix a herdr agent's key with its checkout (see "herdr", I-504).
 | `/etc/repose/env` | `TZ=` and `REPOSE_PROJECT=` lines written by guestd at SetupProject, sourced by every shell; the CLI replaces the `TZ=` line (through `sudo`, root 0644, by rename) on `run` and `attach` when the laptop's zone differs (I-198) |
 | `/etc/repose/base-version` | the platform base version string (same as `nixos-version`'s label) |
 | `/etc/repose/claude-settings.json` | the platform hooks (`Notification`, `Stop`, `UserPromptSubmit`, `SessionStart`, `SessionEnd` → `repose-hook`; the last two since I-1676) the Claude wrapper merges into `~/.claude/settings.json`, and the default `permissions.defaultMode: "bypassPermissions"` with `skipDangerousModePermissionPrompt: true` it adds where the user's file has no `defaultMode` (I-250), and `tui: "fullscreen"` it adds where the user's file has no `tui` (I-425), and, on the Ubuntu base, `crossSessionInbound: "accept"` it adds where the user's file has no `crossSessionInbound` (I-1766), so a message `repose say` posts to a Claude Code session's inbox is delivered rather than held. `remoteControlAtStartup: true` is not in this file: `repose-agent-setup claude` adds it to `~/.claude/settings.json` by the same rule, and only while `~/.repose/remote-control` holds `on` (I-1132) |
+| `/etc/repose/agent-setup-due.sh` | on the Ubuntu base, each agent's setup inputs and `_repose_setup_due`, sourced by the agent wrappers and `repose-agent-setup`; the record is `$XDG_RUNTIME_DIR/repose-agent-setup/<agent>/` (DECISIONS I-1892, "Agent wrappers") |
 | `/etc/repose/mcp.json` | the platform MCP servers (`playwright --cdp-endpoint http://127.0.0.1:9224`, `chrome-devtools --browserUrl http://127.0.0.1:9224`, DECISIONS I-246; on the Ubuntu base also `repose-agents`, `repose-mcp relay`, the agent relay's tools, I-1786) the Claude wrapper merges into `~/.claude.json` `mcpServers`, and `repose_retired`: the entries earlier bases registered (both `--headless`), which the merge replaces when a user's entry is exactly one of them; the source for Claude Code and Codex (through `repose-mcp sync`, or `repose-agent-setup` on a base without it) and for the VM tests. The other agents get the same servers in their own system layer, rows below (DECISIONS I-553) |
 | `/etc/opencode/opencode.json` | `instructions` naming the guide, and no MCP servers: opencode 2 reads this file above the user's, so the platform servers go in `~/.config/opencode/opencode.json` through `repose-mcp sync`, where the user's `disabled: true` on an entry turns it off (I-553, I-1050; a base before I-1050 wrote `mcp.NAME` here, which opencode 2 ignores) |
 | `/etc/gemini-cli/system-defaults.json` | Gemini CLI's system defaults: `mcpServers` with the platform servers (`command` and `args` only), `context.fileName: ["AGENTS.md", "GEMINI.md"]` on the Ubuntu base (I-1758; a user's own `context.fileName` wins) and `security.folderTrust.enabled: false`, since Gemini disables every MCP server in a folder it was not told to trust (I-553). A copied file, root 0644, in a root 0755 directory: Gemini skips a system file whose resolved directory is not root-owned or is group-writable, which a store symlink is |
@@ -561,7 +562,8 @@ tmux.
 
 Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
 
-1. Run `repose-agent-setup <agent>`, which makes the agent's hook config
+1. Run `repose-agent-setup <agent>` when it is due (see "When setup
+   runs" below), which makes the agent's hook config
    point at `repose-hook` without touching anything the user configured:
    - `claude`: `~/.claude/settings.json` gains the entries from
      `/etc/repose/claude-settings.json` under `hooks.Notification`,
@@ -630,6 +632,41 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
      (`~/.local/state/repose/left-alone` lists the paths said).
    - every agent: last, `repose-mcp sync <agent>` where `repose-mcp`
      exists (DECISIONS I-555, "MCP registry").
+   - When setup runs (Ubuntu base, DECISIONS I-1892). The wrapper sources
+     `/etc/repose/agent-setup-due.sh` and runs setup only when
+     `_repose_setup_due <agent>` is true, which it decides with bash
+     builtins alone: no run of setup for the agent has finished this boot,
+     an input changed since the last run, `~/.claude.json` is missing or
+     empty (claude), or the agent starts in a herdr pane (`HERDR_ENV=1`)
+     before herdr's integration was checked this boot. The record is
+     `$XDG_RUNTIME_DIR/repose-agent-setup/<agent>/` (else
+     `/run/user/$UID/...`), a tmpfs: `done` when a run finished, `herdr`
+     after the herdr check, and one file per input, named by its path with
+     `/` as `%`, carrying the input's mtime (absent while the input is
+     absent), for `~/.repose/remote-control` its first line, and for the
+     secrets directory the names in it. An input changed when its mtime
+     differs from the record either way, or it appeared or went; the
+     remote-control switch when its first line differs (each carry renames
+     the same word in), the secrets when a name was added or removed
+     (guestd renames every secret in again at each push). Inputs, for
+     every agent: `~/.repose/mcp/laptop.json`, the names in
+     `/run/repose/secrets` (`REPOSE_SECRETS_DIR` moves it, for tests),
+     `~/.repose/checkout`, `~/.repose/checkouts`, and `<checkout>/.mcp.json`,
+     or `~/.repose/project.json` when no checkout is named; claude adds `~/.claude/settings.json` and
+     `~/.repose/remote-control`; codex `~/.codex/config.toml`; opencode
+     `~/.config/opencode/plugins/repose.js`; gemini, antigravity and pi
+     their links; agy its plugin link and
+     `~/.gemini/antigravity-cli/settings.json`. Setup records each input
+     before it reads it and again after each of its own writes. An input
+     that changed between the two (the carry renamed a settings.json in)
+     is not replaced: the write is dropped, the run leaves no `done`, and
+     the next start merges again. The `repose-agent-hooks` user unit runs
+     claude's setup at login (a failure there does not stop the others),
+     so the first start after a boot finds it done. Nothing that writes an
+     input calls setup: a carry, a hand edit or `repose secrets set` reaches
+     the agent at its next start. Where the record cannot be written (no
+     runtime directory) setup runs at every start, as on a base before
+     I-1892, which also runs it at every start; no CLI needs a change.
 2. Set `TERM=tmux-256color` (when inside tmux), `COLORTERM=truecolor`,
    `REPOSE_HOOK_AGENT=<binary>` so `repose-hook` knows who called it, and
    `HERDR_AGENT=<binary>` (I-501), which herdr reads to detect the agent
@@ -642,7 +679,9 @@ Each agent binary is wrapped (`nix/overlay/agents/wrap.nix`) to:
    through a generated `~/.cache/repose/devshell/<hash>/.envrc` holding
    `use flake <dir>` (plus `--reference-lock-file` and `--output-lock-file`
    naming `flake.lock` in that directory when `<dir>` has no `flake.lock`,
-   so Nix never writes one into the checkout, I-483), else nothing. A failed load prints a `repose:` line
+   so Nix never writes one into the checkout, I-483), else nothing. On
+   the Ubuntu base, with no `.envrc` or `.env` in the working directory or
+   above and no `nix` on PATH, the loader runs no program (I-1892). A failed load prints a `repose:` line
    and the agent starts without it. While it loads inside tmux, the pane
    option `@repose-devshell` is `loading`; `repose run` waits (up to 30
    minutes) while it is set before typing a prompt it has to type. A prompt

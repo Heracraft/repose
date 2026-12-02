@@ -7,13 +7,89 @@ set -o pipefail
 agent="${1:-}"
 platform_claude=/etc/repose/claude-settings.json
 platform_mcp=/etc/repose/mcp.json
+due=/etc/repose/agent-setup-due.sh
 
-write_atomic() { # write_atomic <path> <mode>  (content on stdin)
+# The record of this run (DECISIONS I-1892, agent-setup-due.sh): each
+# input as it was before this run read it, so the wrapper runs setup
+# again only after one changes. state is empty where there is no record
+# (no runtime directory, claude-trust), and the wrapper then runs setup
+# at every start, as before. conflict is set when a file changed under
+# this run; the run then leaves no `done`, and the next start runs it
+# again on the new file.
+state=
+conflict=
+
+# record_inputs: write the record of every input of $agent.
+record_inputs() {
+  local e k p l
+  _repose_setup_inputs "$agent"
+  for e in "${_repose_in[@]}"; do
+    k=${e%% *} p=${e#* }
+    case $k in
+      m) record "$p" ;;
+      c)
+        l=
+        { IFS= read -r l < "$p"; } 2>/dev/null || :
+        printf '%s\n' "$l" > "$state/${p//\//%}"
+        ;;
+      l)
+        _repose_setup_names "$p"
+        printf '%s\n' "$_repose_names" > "$state/${p//\//%}"
+        ;;
+    esac
+  done
+}
+
+# record PATH: PATH's mtime as its record, or no record when PATH is
+# missing. A no-op for a path that is not an "m" input of $agent.
+record() {
+  local s e
+  [ -n "$state" ] || return 0
+  for e in "${_repose_in[@]}"; do
+    [ "$e" = "m $1" ] || continue
+    s=$state/${1//\//%}
+    if [ -e "$1" ]; then
+      touch -r "$1" "$s" 2>/dev/null || rm -f "$s"
+    else
+      rm -f "$s"
+    fi
+    return 0
+  done
+}
+
+# changed PATH: true when PATH, an "m" input, is not as recorded: someone
+# else wrote it since this run read it.
+changed() {
+  local s e
+  [ -n "$state" ] || return 1
+  for e in "${_repose_in[@]}"; do
+    [ "$e" = "m $1" ] || continue
+    s=$state/${1//\//%}
+    if [ -e "$1" ]; then
+      [ -e "$s" ] && ! [ "$1" -nt "$s" ] && ! [ "$1" -ot "$s" ] && return 1
+      return 0
+    fi
+    [ -e "$s" ]
+    return
+  done
+  return 1
+}
+
+# write_atomic <path> <mode> (content on stdin). An input that changed
+# since this run read it (the carry renamed a new settings.json in) is
+# not replaced: the write is dropped and the next start merges again.
+write_atomic() {
   local path="$1" mode="$2" tmp
   tmp=$(mktemp -p "$(dirname "$path")")
   cat > "$tmp"
   chmod "$mode" "$tmp"
+  if changed "$path"; then
+    rm -f "$tmp"
+    conflict=1
+    return 0
+  fi
   mv -f "$tmp" "$path"
+  record "$path"
 }
 
 # with_claude_lock CMD...: run CMD holding Claude Code's own lock on
@@ -245,6 +321,7 @@ setup_codex() {
         # A file that does not parse is left as it is (review pass 1).
         if toml_json < "$target" >/dev/null 2>&1; then
           printf 'notify = ["repose-hook"]\n%s\n' "$body" | write_atomic "$target" "$(stat -c %a "$target")"
+          record "$cfg"
         fi
       elif [ "$(cat "$warned" 2>/dev/null)" != "$target" ]; then
         echo "repose-agent-setup: $cfg links to a file repose cannot write; add notify = [\"repose-hook\"] to it for Codex notifications" >&2
@@ -340,6 +417,7 @@ link_owned() {
     mkdir -p "$(dirname "$link")"
     ln -s "$target" "$link"
   fi
+  record "$link"
 }
 
 # remove_npm_gemini: once per home, the Gemini CLI an earlier base let
@@ -452,8 +530,24 @@ setup_herdr() {
   if ! printf '%s\n' "$status" | grep -q "^$target: current "; then
     timeout 10 /usr/local/bin/herdr integration install "$target" >/dev/null 2>&1 || true
   fi
+  if [ -n "$state" ]; then : > "$state/herdr"; fi
 }
 
+case "$agent" in
+  claude|codex|opencode|gemini|pi|antigravity|agy)
+    if [ -r "$due" ]; then
+      # shellcheck source-path=SCRIPTDIR source=../../../etc/repose/agent-setup-due.sh
+      . "$due"
+      _repose_setup_state "$agent"
+      if mkdir -p "$_repose_state" 2>/dev/null; then
+        state=$_repose_state
+        rm -f "$state/done"
+        # A record that cannot be written costs the record, never setup.
+        record_inputs || state=
+      fi
+    fi
+    ;;
+esac
 case "$agent" in
   claude) setup_claude ;;
   # claude-trust DIR: trust DIR's project for Claude Code (I-1782), as
@@ -470,4 +564,7 @@ esac
 case "$agent" in
   claude|codex|opencode|pi) setup_herdr "$agent" ;;
 esac
+if [ -n "$state" ] && [ -z "$conflict" ]; then
+  : > "$state/done"
+fi
 exit 0

@@ -110,6 +110,12 @@ Each binary is wrapped by `nix/overlay/agents/wrap.nix` to:
    when `herdr integration status` does not list it as current, so herdr
    sees the agent's state and resumes it after a restart (DECISIONS
    I-501). herdr has no integration for gemini.
+   On the Ubuntu base it runs once per boot (at login for claude, opencode,
+   gemini and antigravity; at the first start for the others) and again
+   at the first start after a file it reads changed: the carry's
+   settings and MCP list, a secret, the checkout, the remote-control
+   switch (DECISIONS I-1892). A start with nothing changed runs no
+   setup.
 2. Export `TERM=tmux-256color` (inside tmux) and `COLORTERM=truecolor` so
    the TUIs render, `REPOSE_HOOK_AGENT` for `repose-hook`, and
    `HERDR_AGENT` with the agent's name, which herdr reads to detect the
@@ -555,7 +561,8 @@ send.
 The guest keeps one MCP list in `~/.repose/mcp/`: the platform servers
 from `/etc/repose/mcp.json`, the laptop's Claude Code servers the carry
 writes to `laptop.json`, and each forwarded server in `forward/NAME.json`.
-`repose-mcp sync AGENT`, run by `repose-agent-setup` at every agent start,
+`repose-mcp sync AGENT`, run by `repose-agent-setup` (on the Ubuntu base,
+at the first agent start after the list or a secret changed, I-1892),
 writes that list into the agent's own config: `~/.claude.json` (user scope,
 and `projects[<path>]` for a checkout's servers), `~/.codex/config.toml`,
 the Gemini CLI extension `repose-mcp`, `~/.config/opencode/opencode.json`
@@ -601,7 +608,7 @@ CHECKOUT`, since two checkouts may each have a server of that name.
 A carried HTTP, SSE or WebSocket server cannot go through the launcher:
 while a secret it references is missing, sync leaves it out of every
 agent (skip reason `needs the secret X`), since the agent would send
-`Bearer ${X}` to the service. Sync runs at each agent start, so the
+`Bearer ${X}` to the service. A secret set makes sync due, so the
 server appears at the first start after the secret is set. Codex takes
 `Bearer ${NAME}` and whole-value `${NAME}` headers as its
 `bearer_token_env_var` and `env_http_headers`; an SSE server, or a header

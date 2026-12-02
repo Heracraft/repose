@@ -33,8 +33,22 @@
 # messages are held back and shown only when the load fails, and the
 # "loading" line appears only once a load has taken 2 seconds.
 _repose_devshell() {
-  local agent=$1 status rc allowed dir label root shadow out loaded quiet= errf= timer=
+  local agent=$1 status rc allowed dir label root shadow out loaded quiet= errf= timer= up=$PWD
   [ "${REPOSE_DEVSHELL_QUIET:-}" = 1 ] && quiet=1
+
+  # No .envrc (or .env) here or above, and no Nix to load a flake with:
+  # direnv has nothing to find, so no program runs (DECISIONS I-1892).
+  # direnv status and jq cost two process starts at every agent start.
+  while :; do
+    if [ -e "$up/.envrc" ] || [ -e "$up/.env" ]; then
+      break
+    fi
+    if [ -z "$up" ]; then
+      command -v nix >/dev/null 2>&1 || return 0
+      break
+    fi
+    up=${up%/*}
+  done
 
   # Where the NixOS module puts the direnvrc that loads nix-direnv; a
   # variable of /etc/set-environment, which a tmux server started by a
