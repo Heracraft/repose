@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,9 +21,10 @@ import (
 // name the api chose. Never an IP condition: Cloudflare's MCP server
 // refuses IP-filtered tokens. Permission groups are resolved by name from
 // the account's own list at each mint, since their ids are Cloudflare's to
-// change. The handle is the token's id. The guest needs the token itself
-// for wrangler, so it goes back to the api in clear (Plaintext) and is
-// never sealed into a child.
+// change. The handle is the token's id. A grant's token is sealed into
+// its child and stays in the proxy (DECISIONS I-1886); only the api's
+// connect check asks for one in clear (Plaintext). A narrow scope mints
+// just the products it names (I-1912).
 type cloudflareMinter struct{}
 
 func init() { RegisterMinter(connectors.KindCloudflare, cloudflareMinter{}) }
@@ -85,18 +87,15 @@ func cfDo(ctx context.Context, up Upstream, method, path string, body any, out a
 	return &env, nil
 }
 
-// cfPolicies builds the scope's policies from the account's permission
-// groups: one policy for the account's permissions and one for every zone
-// in the account.
-func cfPolicies(ctx context.Context, up Upstream, acct, scope string) ([]map[string]any, error) {
-	perms, ok := connectors.CloudflarePolicies[scope]
-	if !ok {
-		return nil, &upstreamError{code: cpc.CodeBadRequest}
-	}
-	var groups []struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
-	}
+// cfGroup is a permission group the account lists.
+type cfGroup struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// cfGroupIDs is the account's permission groups by lower-case name.
+func cfGroupIDs(ctx context.Context, up Upstream, acct string) (map[string]string, error) {
+	var groups []cfGroup
 	if _, err := cfDo(ctx, up, http.MethodGet, "/client/v4/accounts/"+acct+"/tokens/permission_groups", nil, &groups); err != nil {
 		return nil, err
 	}
@@ -104,7 +103,14 @@ func cfPolicies(ctx context.Context, up Upstream, acct, scope string) ([]map[str
 	for _, g := range groups {
 		byName[strings.ToLower(g.Name)] = g.ID
 	}
-	var account, zone []map[string]string
+	return byName, nil
+}
+
+// cfIDs resolves perms by name: the first listed name of each; an
+// Optional one the account lacks is left out, and any other missing one
+// fails the mint rather than mint a token short of it.
+func cfIDs(byName map[string]string, perms []connectors.CloudflarePermission) ([]map[string]string, error) {
+	var out []map[string]string
 	for _, p := range perms {
 		id := ""
 		for _, n := range p.Names {
@@ -116,33 +122,160 @@ func cfPolicies(ctx context.Context, up Upstream, acct, scope string) ([]map[str
 			continue
 		}
 		if id == "" {
-			// The account does not list a permission the scope means:
-			// nothing is minted rather than a token short of it.
 			return nil, &upstreamError{code: cpc.CodeUpstreamError}
 		}
-		if p.Zone {
-			zone = append(zone, map[string]string{"id": id})
-		} else {
-			account = append(account, map[string]string{"id": id})
-		}
-	}
-	res := "com.cloudflare.api.account." + acct
-	var out []map[string]any
-	if len(account) > 0 {
-		out = append(out, map[string]any{"effect": "allow", "resources": map[string]any{res: "*"}, "permission_groups": account})
-	}
-	if len(zone) > 0 {
-		out = append(out, map[string]any{"effect": "allow", "resources": map[string]any{res: map[string]any{"com.cloudflare.api.account.zone.*": "*"}}, "permission_groups": zone})
+		out = append(out, map[string]string{"id": id})
 	}
 	return out, nil
 }
+
+// cfPolicies builds the scope's policies from the account's permission
+// groups. A preset: one policy for the account's permissions and one for
+// every zone in the account. A narrow scope (DECISIONS I-1912): the
+// account's permissions of the products it names, and each DNS part on
+// every zone or on the zone it names.
+func cfPolicies(ctx context.Context, up Upstream, acct, scope, name string) ([]map[string]any, error) {
+	byName, err := cfGroupIDs(ctx, up, acct)
+	if err != nil {
+		return nil, err
+	}
+	res := "com.cloudflare.api.account." + acct
+	allZones := map[string]any{res: map[string]any{"com.cloudflare.api.account.zone.*": "*"}}
+	var out []map[string]any
+	if perms, ok := connectors.CloudflarePolicies[scope]; ok {
+		var account, zone []connectors.CloudflarePermission
+		for _, p := range perms {
+			if p.Zone {
+				zone = append(zone, p)
+			} else {
+				account = append(account, p)
+			}
+		}
+		ag, err := cfIDs(byName, account)
+		if err != nil {
+			return nil, err
+		}
+		zg, err := cfIDs(byName, zone)
+		if err != nil {
+			return nil, err
+		}
+		if len(ag) > 0 {
+			out = append(out, map[string]any{"effect": "allow", "resources": map[string]any{res: "*"}, "permission_groups": ag})
+		}
+		if len(zg) > 0 {
+			out = append(out, map[string]any{"effect": "allow", "resources": allZones, "permission_groups": zg})
+		}
+		return out, nil
+	}
+	def := connectors.Lookup(connectors.KindCloudflare)
+	needs, _, ok := connectors.ParseNarrow(scope, def.Products)
+	if !ok {
+		return nil, &upstreamError{code: cpc.CodeBadRequest}
+	}
+	account := []connectors.CloudflarePermission{connectors.CloudflareAccountRead}
+	var zones []string
+	for _, n := range needs {
+		rw := connectors.CloudflareProductPerms[n.Product]
+		if !rw[0].Zone {
+			account = append(account, rw[0])
+			if n.Access == "edit" {
+				account = append(account, rw[1])
+			}
+		} else if n.Resource != "" {
+			zones = append(zones, n.Resource)
+		}
+	}
+	ag, err := cfIDs(byName, account)
+	if err != nil {
+		return nil, err
+	}
+	if len(ag) > 0 {
+		out = append(out, map[string]any{"effect": "allow", "resources": map[string]any{res: "*"}, "permission_groups": ag})
+	}
+	ids, err := cfZoneIDs(ctx, up, acct, name, byName, zones)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range needs {
+		rw := connectors.CloudflareProductPerms[n.Product]
+		if !rw[0].Zone {
+			continue
+		}
+		perms := []connectors.CloudflarePermission{rw[0]}
+		if n.Access == "edit" {
+			perms = append(perms, rw[1])
+		}
+		zg, err := cfIDs(byName, perms)
+		if err != nil {
+			return nil, err
+		}
+		resources := allZones
+		if n.Resource != "" {
+			resources = map[string]any{"com.cloudflare.api.account.zone." + ids[n.Resource]: "*"}
+		}
+		out = append(out, map[string]any{"effect": "allow", "resources": resources, "permission_groups": zg})
+	}
+	return out, nil
+}
+
+// cfZoneIDs finds named zones' ids. The parent may make tokens but not
+// read zones, so a token that may only read zones and lives five minutes
+// does the lookup, and is deleted after it (DECISIONS I-1912). A zone the
+// account does not hold fails the mint.
+func cfZoneIDs(ctx context.Context, up Upstream, acct, name string, byName map[string]string, zones []string) (map[string]string, error) {
+	ids := map[string]string{}
+	if len(zones) == 0 {
+		return ids, nil
+	}
+	tu, ok := up.(tokenUpstream)
+	zr := byName["zone read"]
+	if !ok || zr == "" {
+		return nil, &upstreamError{code: cpc.CodeUpstreamError}
+	}
+	exp := cfNow().UTC().Add(5 * time.Minute).Truncate(time.Second)
+	body := map[string]any{"name": name + "-zones", "expires_on": exp.Format(time.RFC3339), "policies": []map[string]any{{
+		"effect": "allow", "permission_groups": []map[string]string{{"id": zr}},
+		"resources": map[string]any{"com.cloudflare.api.account." + acct: map[string]any{"com.cloudflare.api.account.zone.*": "*"}},
+	}}}
+	var helper struct {
+		ID    string `json:"id"`
+		Value string `json:"value"`
+	}
+	if _, err := cfDo(ctx, up, http.MethodPost, "/client/v4/accounts/"+acct+"/tokens", body, &helper); err != nil {
+		return nil, err
+	}
+	if !cfTokenIDRe.MatchString(helper.ID) || helper.Value == "" {
+		return nil, &upstreamError{code: cpc.CodeUpstreamError}
+	}
+	defer func() {
+		_, _ = cfDo(context.WithoutCancel(ctx), up, http.MethodDelete, "/client/v4/accounts/"+acct+"/tokens/"+helper.ID, nil, nil)
+	}()
+	zup := tu.WithToken(helper.Value)
+	for _, z := range zones {
+		var found []cfGroup
+		if _, err := cfDo(ctx, zup, http.MethodGet, "/client/v4/zones?per_page=5&account.id="+acct+"&name="+url.QueryEscape(z), nil, &found); err != nil {
+			return nil, err
+		}
+		for _, f := range found {
+			if strings.EqualFold(f.Name, z) && cfZoneIDRe.MatchString(f.ID) {
+				ids[z] = f.ID
+			}
+		}
+		if ids[z] == "" {
+			return nil, &upstreamError{code: cpc.CodeBadRequest}
+		}
+	}
+	return ids, nil
+}
+
+var cfZoneIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 func (cloudflareMinter) Mint(ctx context.Context, up Upstream, p connectors.Parent, scope, name string, secondsToLive int64) (string, string, int64, error) {
 	acct, err := cfAccount(p)
 	if err != nil {
 		return "", "", 0, err
 	}
-	pols, err := cfPolicies(ctx, up, acct, scope)
+	pols, err := cfPolicies(ctx, up, acct, scope, name)
 	if err != nil {
 		return "", "", 0, err
 	}

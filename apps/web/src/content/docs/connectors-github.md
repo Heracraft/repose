@@ -19,7 +19,7 @@ Connecting the app switches your account from your laptop's `gh` login to the ap
 
 ## What each machine reaches
 
-- A machine started with `repose run` in a checkout of a GitHub repository can read and push to that repository, without asking. To turn this off: **Connectors** → **GitHub access**.
+- Start a machine with `repose run` in a checkout of a GitHub repository, and it can read and push to that repository without asking you: for its first hour, then whenever an agent asks. To turn this off: **Connectors** → **GitHub access**.
 - Every grant on that machine, asked or not, reaches only that repository.
 - On a machine with no GitHub repository, an agent asks for a grant (`repose-ask --grant github`). Once you approve, it reaches every repository the app reaches.
 - A machine pushes only where you can push. To add or remove repositories, use **Change repositories** on the connector's page.

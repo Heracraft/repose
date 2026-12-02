@@ -35,6 +35,11 @@ func init() {
 	})
 }
 
+// GitHubAskFile, in a GitHub delivery in App mode with no grant, is the
+// line git's credential helper prints: git's own failure says nothing an
+// agent can act on (DECISIONS I-1910).
+const GitHubAskFile = "ask"
+
 // GitHubMCPURL is GitHub's remote MCP server.
 const GitHubMCPURL = "https://api.githubcopilot.com/mcp/"
 

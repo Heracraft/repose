@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1263 entries.
+1265 entries.
 
 ## Scope
 
@@ -1270,7 +1270,7 @@ pointer, not a summary.
 - **I-1850** No OAuth reaches an agent: agents see only the shim; 404 on OAuth discovery paths in guestd and the proxy; no provider 401 or `WWW-Authenticate` passed through; the plain errors of proposal §8.3; the per-agent test at every agent bump (owner ruling 7, 2026-11-30) — L40487
 - **I-1852** Grants: `repose-ask --grant`, the `grant` question kind and exit 8; one tap for a repeat and a dashboard confirm for a first or wider grant; grants end at `repose stop`; standing grants per project and scope; account-wide by default with a project list (owner rulings 9, 2026-11-30, built as the recommended default) — amended by I-1876; amended by I-1884; L40492
 - **I-1854** repose is an OIDC issuer at `https://id.repose.run`: RS256 with a Key Vault key, signing in the api; `sub = repose:connector:<id>:scope:<scope>`, one role, credential or principal per scope; tokens of 1 h pushed every 30 min (2026-11-30, critic F1) — L40496
-- **I-1856** Minting: once per grant and before expiry only, each mint uniquely named (`repose-<grant id>-<n>`) and recorded by handle, stored and re-pushed, every handle revoked at the grant's end, swept daily; Grafana and Cloudflare mint on the proxy from a sealed parent; GitHub mints in the api with repose's App key (2026-11-30, critic F4) — amended by I-1874; amended by I-1886; L40503
+- **I-1856** Minting: once per grant and before expiry only, each mint uniquely named (`repose-<grant id>-<n>`) and recorded by handle, stored and re-pushed, every handle revoked at the grant's end, swept daily; Grafana and Cloudflare mint on the proxy from a sealed parent; GitHub mints in the api with repose's App key (2026-11-30, critic F4) — amended by I-1874; amended by I-1886; amended by I-1912; L40503
 - **I-1858** Static tokens are relayed sealed (Coolify); self-hosted URLs follow the old proposal's §8.3; the proxy dials through `notify/egress.go`'s public-only dialer and follows no redirect (2026-11-30) — L40508
 - **I-1860** `UpdateConnectors` and `WriteConnectors` deliver the whole set; connector env carries stable values only and joins the file `BASH_ENV` loads, a named secret of the same name winning; one env default per kind; GitHub sets no `GH_TOKEN` and answers git through a helper scoped to its installation (2026-11-30, critic F14) — L40513
 - **I-1862** The seven connectors, the slices that build them, and the per-account gate `connectors_not_enabled` until slice D closes (owner ruling 8, 2026-11-30) — L40518
@@ -1278,7 +1278,7 @@ pointer, not a summary.
 - **I-1868** Turning Remote Control on answers Claude Code's `Enable Remote Control?` for the user, and a repose-mcp sync never holds its lock across opencode's restart (lb-rc, ENG-330, 2026-11-30) — L40527
 - **I-1870** On a Mac a machine resting as a save keeps its save until it wakes or is destroyed, with no 6-hour limit, as a Linux frozen machine does (the owner's ruling, 2026-12-01; mac-nolimit, launch batch) — L40538
 - **I-1872** GitHub on the machines is one mode per account: the laptop's `gh` login, repose's GitHub App acting as the user, or neither; never two at once (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — L40547
-- **I-1874** The GitHub connector acts as the user who connected it: a GitHub App user access token, narrowed per grant with GitHub's scoped-token endpoint; a machine in App mode pushes to its own project's repository without asking; any member of an organisation may connect its installation as themselves (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — amended by I-1882; amended by I-1908; L40558
+- **I-1874** The GitHub connector acts as the user who connected it: a GitHub App user access token, narrowed per grant with GitHub's scoped-token endpoint; a machine in App mode pushes to its own project's repository without asking; any member of an organisation may connect its installation as themselves (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — amended by I-1882; amended by I-1908; amended by I-1910; L40558
 - **I-1876** Every grant is one tap, Grant or Deny, in every channel, and opens with repose's facts; only a scope its connector marks Confirm is approved on the dashboard (the owner's ruling, option C, 2026-12-01, ENG-287 comment) — L40569
 - **I-1878** A Grafana connector takes one Admin token; repose makes its own Viewer and Editor service accounts (the owner, 2026-12-01) — L40576
 - **I-1880** Connectors and Hosts are places of the dashboard of their own; GitHub access is a section of Connectors; Settings keeps what is set once; a row's hover fill hangs 10px past its text, under a mouse only (the owner, 2026-12-01) — L40581
@@ -1294,4 +1294,6 @@ pointer, not a summary.
 - **I-1898** A duplicate skip names the run that first let its event in, a replay names the run it replays, and every guest skip carries the event's dedupe key (the owner, 2026-12-02) — L40660
 - **I-1906** A trigger has a page of its own, its state is Active or Paused in every surface, and the add form is a set of plain choices (the owner, 2026-12-02) — L40670
 - **I-1904** A trigger's prompt reaches its agent from a file the window reads, not inside the tmux command, so every prompt up to the 64 KB cap starts (found while building I-1896, 2026-12-02) — L40681
-- **I-1908** App mode's grant of a machine's own repository is recorded and shown as automatic, never as a standing grant, and each account can turn it off (the owner, 2026-12-02) — L40690
+- **I-1908** App mode's grant of a machine's own repository is recorded and shown as automatic, never as a standing grant, and each account can turn it off (the owner, 2026-12-02) — amended by I-1910; L40690
+- **I-1910** App mode's automatic GitHub grant is a machine's first hour; after it an agent's ask for its own repository is granted at once; an asked grant lasts 1 hour by default; the history shows one row per machine run (the owner, 2026-12-02) — L40699
+- **I-1912** A grant may name less than a preset: comma-joined `product:access[:resource]` parts, and a Cloudflare grant then holds only those products, DNS on the zones it names (the owner, 2026-12-02) — L40708

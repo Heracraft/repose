@@ -198,6 +198,7 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 	if !def.ScopeUsable(in.Scope, r.Inputs) {
 		return nil, refuse(http.StatusBadRequest, "invalid", "The "+r.Name+" connector has no "+in.Scope+" scope set up.")
 	}
+	in.Scope = def.CanonicalScope(in.Scope)
 	if in.DurationS == 0 {
 		in.DurationS = cn.DefaultGrantSeconds
 	}
@@ -618,8 +619,12 @@ func (s *Service) issueStanding(ctx context.Context, userID, projectID, gid uuid
 			s.log().Warn("standing grant not issued", "event", "connector_grant_issue", "connector_id", x.id.String(), "project_id", projectID.String(), "err", err.Error())
 		}
 	}
-	if err := s.issueGitHubAutomatic(ctx, userID, projectID, gid, renewBefore); err != nil {
-		s.log().Warn("github automatic grant not issued", "event", "connector_grant_issue", "project_id", projectID.String(), "err", err.Error())
+	// App mode's automatic GitHub grant is the start's alone: the tick
+	// never renews it (DECISIONS I-1910).
+	if renewBefore == 0 {
+		if err := s.issueGitHubAutomatic(ctx, userID, projectID, gid); err != nil {
+			s.log().Warn("github automatic grant not issued", "event", "connector_grant_issue", "project_id", projectID.String(), "err", err.Error())
+		}
 	}
 	return nil
 }

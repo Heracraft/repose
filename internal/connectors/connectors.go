@@ -159,8 +159,13 @@ const (
 	FederationTokenSeconds = 3600
 	// FederationRefreshSeconds: the api pushes a fresh one every 30 min.
 	FederationRefreshSeconds = 1800
-	// DefaultGrantSeconds is a grant's length when the ask names none.
-	DefaultGrantSeconds = 4 * 3600
+	// DefaultGrantSeconds is a grant's length when the ask names none:
+	// 1 h (DECISIONS I-1910; 4 h before).
+	DefaultGrantSeconds = 3600
+	// AutomaticGrantSeconds is App mode's automatic GitHub grant at a
+	// machine's start: its first hour; after it an agent's ask for its
+	// own repository is granted at once (I-1910).
+	AutomaticGrantSeconds = 3600
 	// MaxGrantSeconds is the longest grant: 24 h.
 	MaxGrantSeconds = 24 * 3600
 	// MaxPayloadBytes caps a sealed payload's JSON.
