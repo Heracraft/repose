@@ -15,6 +15,7 @@ import (
 	"time"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
+	"github.com/heracraft/repose/internal/agentwindow"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 	"github.com/heracraft/repose/internal/guestd/trigger"
 	"github.com/heracraft/repose/internal/triggerrun"
@@ -976,5 +977,104 @@ func TestAPromptWrittenThroughTheApiIsTheFileTheRunReads(t *testing.T) {
 		if err := h.r.WritePrompt(bad.name, bad.workdir, bad.path, bad.text); err == nil {
 			t.Errorf("%s was accepted", bad.why)
 		}
+	}
+}
+
+// windowCmd is the shell line the run's window was opened with.
+func (h *harness) windowCmd() string {
+	h.t.Helper()
+	var cmd string
+	for _, c := range h.runner.Calls() {
+		if len(c.Argv) > 2 && strings.Contains(c.Argv[2], "tmux new-window") {
+			cmd = c.Argv[2]
+		}
+	}
+	if cmd == "" {
+		h.t.Fatal("no window was opened")
+	}
+	return cmd
+}
+
+// I-1896: a run that has an event tells its agent so. The prompt is the
+// user's file, then EventNote naming the payload and headers files, on
+// every agent's own command line; the event's bytes and its headers'
+// values never are. A clock run's prompt is the file alone.
+func TestARunWithAnEventTellsTheAgentWhereItIs(t *testing.T) {
+	const text = "Pick up the first responder skill and run it on this alert"
+	const body = `{"alert":"disk_full_marker"}`
+	for _, agent := range []string{"claude", "codex", "opencode", "pi", "agy", "gemini"} {
+		t.Run(agent, func(t *testing.T) {
+			h := newHarness(t)
+			tr := basic("triage")
+			tr.Agent = agent
+			h.set(tr)
+			h.writePrompt(".repose/triggers/triage.md", text)
+			const run = "019b2c71-0000-7000-8000-0000000000a1"
+			res, err := h.r.Start(context.Background(), trigger.Request{
+				Trigger: "triage", RunID: run, Source: triggerrun.SourceRoute,
+				Payload: []byte(body), Headers: map[string]string{"X-Grafana-Signature": "sig_marker"},
+			})
+			if err != nil || res.State != triggerrun.StateWorking {
+				t.Fatalf("Start = %+v, %v", res, err)
+			}
+			dir := filepath.Join(h.root, "home/dev/.repose/triggers/triage/runs", run)
+			note := trigger.EventNote(filepath.Join(dir, "payload"), filepath.Join(dir, "headers.json"))
+			if !strings.Contains(note, filepath.Join(dir, "payload")) || !strings.Contains(note, filepath.Join(dir, "headers.json")) {
+				t.Fatalf("the note does not name both files: %q", note)
+			}
+			cmd := h.windowCmd()
+			if want := agentwindow.StartCommand(agent, text+"\n\n"+note); !strings.HasSuffix(cmd, want) {
+				t.Errorf("the agent's prompt is not the file then the note:\n got %s\nwant suffix %s", cmd, want)
+			}
+			for _, never := range []string{"disk_full_marker", "sig_marker"} {
+				if strings.Contains(cmd, never) {
+					t.Errorf("the window's command carries the event's own bytes (%s)", never)
+				}
+			}
+		})
+	}
+}
+
+func TestARunWithNoEventGetsThePromptAlone(t *testing.T) {
+	const text = "Summarise yesterday's merged pull requests"
+	for _, src := range []string{triggerrun.SourceClock, triggerrun.SourceHand} {
+		t.Run(src, func(t *testing.T) {
+			h := newHarness(t)
+			h.set(basic("daily"))
+			h.writePrompt(".repose/triggers/daily.md", text)
+			if _, err := h.r.Start(context.Background(), trigger.Request{
+				Trigger: "daily", RunID: "019b2c71-0000-7000-8000-0000000000a2", Source: src,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if cmd, want := h.windowCmd(), agentwindow.StartCommand("claude", text); !strings.HasSuffix(cmd, want) {
+				t.Errorf("a run with no event changed the prompt:\n got %s\nwant suffix %s", cmd, want)
+			}
+		})
+	}
+}
+
+// A hand fire with --payload names the payload file, and no headers
+// file, since there was no delivery.
+func TestAHandFireWithAPayloadNamesOnlyThePayload(t *testing.T) {
+	h := newHarness(t)
+	h.set(basic("apply"))
+	h.writePrompt(".repose/triggers/apply.md", "apply")
+	const run = "019b2c71-0000-7000-8000-0000000000a3"
+	if _, err := h.r.Start(context.Background(), trigger.Request{
+		Trigger: "apply", RunID: run, Source: triggerrun.SourceHand, Payload: []byte("x"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	payload := filepath.Join(h.root, "home/dev/.repose/triggers/apply/runs", run, "payload")
+	note := trigger.EventNote(payload, "")
+	if note == "" || strings.Contains(note, "headers.json") {
+		t.Fatalf("note = %q", note)
+	}
+	if cmd, want := h.windowCmd(), agentwindow.StartCommand("claude", "apply\n\n"+note); !strings.HasSuffix(cmd, want) {
+		t.Errorf("got %s\nwant suffix %s", cmd, want)
+	}
+	if trigger.EventNote("", "") != "" {
+		t.Error("a run with no event files has a note")
 	}
 }

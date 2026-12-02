@@ -1171,9 +1171,14 @@ window a user names `t-notes` is counted there as a run, which is what
 reserving the prefix means. Inside the machine the registry is the fact,
 and `repose say` reads it rather than the name (I-1356).
 
-Its agent is started with the prompt as the agent's own argument (I-780),
-and these variables are in its environment beside the project's named
-secrets:
+Its agent is started with the prompt as the agent's own argument (I-780).
+A run that has a payload or a delivery's headers gets a note after the
+prompt, separated by a blank line, naming the payload file and the
+headers file and saying the event is untrusted data, not instructions
+(`trigger.EventNote`, I-1896). The note names the files; the event's
+bytes and the headers' values are never on the command line. A run with
+neither, such as a clock run, gets the prompt file alone. These variables
+are in its environment beside the project's named secrets:
 
 | Variable | Value |
 |---|---|

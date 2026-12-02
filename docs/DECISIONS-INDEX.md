@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1257 entries.
+1259 entries.
 
 ## Scope
 
@@ -1016,7 +1016,7 @@ pointer, not a summary.
 - **I-1250** The event door is the webhook route that exists, pointed at a receiver guestd owns on `127.0.0.1:9227`; what the edge refuses becomes a skipped run — 2026-11-17; L34749
 - **I-1252** The schedule clock is the api's, a fire is a claimed row the grpc process sends, and the grammar is six shapes with a zone — 2026-11-17; L34786
 - **I-1254** Admission is ordered, every drop is a run row, and the gate is a command; repose checks no provider's signature — 2026-11-17; L34861
-- **I-1256** A run is one tmux window, started with the prompt on the agent's own command line, supervised by guestd, and reconciled from tmux; a failure notifies and a success says only what the agent said — 2026-11-17; amended by I-1356; L34920
+- **I-1256** A run is one tmux window, started with the prompt on the agent's own command line, supervised by guestd, and reconciled from tmux; a failure notifies and a success says only what the agent said — 2026-11-17; amended by I-1356; amended by I-1896; L34920
 - **I-1258** Triggers is a project's third tab, after Browser — 2026-11-17; L34986
 - **I-1260** A trigger run is use for the unused notice, counted from `trigger_runs` — 2026-11-17; L35032
 - **I-1262** A trigger's limits are per trigger, and the retention is a route's twenty — 2026-11-17; L35051
@@ -1289,3 +1289,5 @@ pointer, not a summary.
 - **I-1890** A new machine installs none of the laptop's tools, none of the project's script commands and no runtime pin, and `repose scan` is gone; the Claude plugin install stays, capped below the agents (the owner, 2026-12-02, ENG-347) — L40619
 - **I-1888** The public docs are a short page per task, the dashboard way beside the command, held there by a page and paragraph budget (the owner, 2026-12-02) — L40626
 - **I-1894** Hosts may be Azure AMD v7 (Dasv7 or Dalsv7), new hosts are AMD, and one host configuration loads the KVM module for the CPU it finds (owner's charge "any solution, base assumptions included", through the first-run conductor, 2026-12-02) — L40634
+- **I-1896** A run with an event tells its agent where the event is: repose adds one note after the prompt naming the payload and headers files, framed as untrusted data (the owner, 2026-12-02) — L40646
+- **I-1900** A RunTrigger answer reaches hostd, and an answer with no state is never read as failed (the owner's report of 93 false failures a day, 2026-12-02) — L40654
