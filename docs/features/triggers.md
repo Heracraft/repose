@@ -560,15 +560,29 @@ within 24 hours and a schedule on it is a promise that dies.
 
 `--dedupe header:X-GitHub-Delivery` or `--dedupe json:id` reads one
 header, or one top-level field of a JSON body, and skips an event whose
-key was seen in the last 24 hours → `skipped: a duplicate of <key>`.
-GitHub, Stripe, Twilio and Linear all send an id that is stable across
-their own retries, so this is the flag that stops a provider's retry
-paying for a second agent run.
+key was seen in the last 24 hours → `skipped: a duplicate of an event
+already seen`. GitHub, Stripe, Twilio and Linear all send an id that is
+stable across their own retries, so this is the flag that stops a
+provider's retry paying for a second agent run.
+
+A duplicate is correct and still confusing, worst while testing: the
+owner re-sent the same payload after editing the prompt and read only
+"skipped" (2026-12-02). So the row says which event it was and where it
+first ran: it carries the `dedupe_key` and `duplicate_of`, the run that
+first let that key in, and a surface says "same event as run X at T,
+skipped" from it. Running the event again on purpose is a fire with
+`payload_run` set to that run, which the dashboard offers on the row and
+which is `repose triggers fire NAME --run X`: a hand fire is never a
+duplicate, since it carries no delivery to read a key from, and the new
+run's `replay_of` names X. When X's payload is no longer kept, the fire
+says so (`payload_gone`). Duplicates in one hour still fold into one row
+with a count (§10), which names the latest duplicate's event (I-1898).
 
 The keys live in the guest at
-`/home/dev/.repose/triggers/<name>/seen`, on the volume and not on a
-tmpfs, so the 24 hours survive a stop, a reboot and a move to another
-host. Without that, a provider's retry after a restart pays twice.
+`/home/dev/.repose/triggers/<name>/seen`, each with the run that let it
+in, on the volume and not on a tmpfs, so the 24 hours survive a stop, a
+reboot and a move to another host. Without that, a provider's retry
+after a restart pays twice.
 
 ### 7.4 The gate, and the signature
 
@@ -608,7 +622,9 @@ with the URL can start an agent run.
 
 At the limit the event is `skipped: a run is working`, and the row carries
 the dedupe key it came in with, so a user can see which event was
-dropped. There is no queue: §11 says why.
+dropped; every skip the guest reports carries it, a duplicate's included
+(the first draft sent it on none, I-1898). There is no queue: §11 says
+why.
 
 ### 7.6 The plan
 

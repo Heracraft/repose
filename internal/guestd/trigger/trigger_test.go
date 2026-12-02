@@ -9,13 +9,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/agentwindow"
+	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	"github.com/heracraft/repose/internal/guestd/sysdep"
 	"github.com/heracraft/repose/internal/guestd/trigger"
 	"github.com/heracraft/repose/internal/triggerrun"
@@ -1076,5 +1077,128 @@ func TestAHandFireWithAPayloadNamesOnlyThePayload(t *testing.T) {
 	}
 	if trigger.EventNote("", "") != "" {
 		t.Error("a run with no event files has a note")
+	}
+}
+
+// I-1898: a duplicate names the run that first let its event in, and
+// carries the event's dedupe key, so a surface can say "same event as run
+// X" and replay X's payload. The link is kept with the key on the volume,
+// so it survives a guestd restart as the key does.
+func TestADuplicateNamesTheRunThatLetItIn(t *testing.T) {
+	h := newHarness(t)
+	tr := basic("apply")
+	tr.Dedupe = "header:X-GitHub-Delivery"
+	h.set(tr)
+	h.writePrompt(".repose/triggers/apply.md", "do it")
+	req := func(id, delivery string) trigger.Request {
+		return trigger.Request{Trigger: "apply", RunID: id, Source: triggerrun.SourceRoute,
+			Headers: map[string]string{"X-GitHub-Delivery": delivery}}
+	}
+	const first = "019b2c71-0000-7000-8000-0000000000d1"
+	if res, err := h.r.Start(context.Background(), req(first, "d1")); err != nil || res.State != triggerrun.StateWorking {
+		t.Fatalf("first delivery: %+v %v", res, err)
+	}
+	h.ag.state, h.ag.present = "idle", true
+	h.setWindows("t-apply")
+	h.r.SetTriggers([]trigger.Trigger{tr})
+	if res, _ := h.r.Start(context.Background(), req("019b2c71-0000-7000-8000-0000000000d2", "d1")); res.Reason != triggerrun.ReasonDuplicate {
+		t.Fatalf("the retry is %+v, want skipped/duplicate", res)
+	}
+	got := h.last()
+	if got.GetDuplicateOf() != first || got.GetDedupeKey() != "d1" {
+		t.Errorf("the duplicate reported duplicate_of %q and dedupe_key %q, want %q and d1", got.GetDuplicateOf(), got.GetDedupeKey(), first)
+	}
+
+	// A restarted guestd reads the link back off the volume.
+	var after []*guestdv1.TriggerRun
+	h2 := trigger.New(sysdep.Paths{Root: h.root}, h.runner, h.ag,
+		func() trigger.Project { return trigger.Project{Slug: "todo-app"} },
+		func(n *guestdv1.TriggerRun) { after = append(after, n) }, slog.New(slog.DiscardHandler), func() time.Time { return h.now })
+	h2.SetTriggers([]trigger.Trigger{tr})
+	if res, _ := h2.Start(context.Background(), req("019b2c71-0000-7000-8000-0000000000d3", "d1")); res.Reason != triggerrun.ReasonDuplicate {
+		t.Fatalf("after a restart the retry is %+v, want skipped/duplicate", res)
+	}
+	if len(after) == 0 || after[len(after)-1].GetDuplicateOf() != first {
+		t.Errorf("after a restart the duplicate does not name %s: %+v", first, after)
+	}
+}
+
+// A key remembered by a guestd from before I-1898 has no run with it: the
+// event is still a duplicate, and says of nothing.
+func TestASeenLineFromAnOlderGuestdStillDedupes(t *testing.T) {
+	h := newHarness(t)
+	tr := basic("apply")
+	tr.Dedupe = "header:X-GitHub-Delivery"
+	h.set(tr)
+	h.writePrompt(".repose/triggers/apply.md", "do it")
+	dir := filepath.Join(h.root, "home/dev/.repose/triggers/apply")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := strconv.FormatInt(h.now.Add(-time.Hour).Unix(), 10) + " d 1\n"
+	if err := os.WriteFile(filepath.Join(dir, "seen"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := h.r.Start(context.Background(), trigger.Request{Trigger: "apply", RunID: "019b2c71-0000-7000-8000-0000000000d4",
+		Source: triggerrun.SourceRoute, Headers: map[string]string{"X-GitHub-Delivery": "d 1"}})
+	if res.Reason != triggerrun.ReasonDuplicate {
+		t.Fatalf("an older guestd's key is %+v, want skipped/duplicate", res)
+	}
+	if got := h.last(); got.GetDuplicateOf() != "" || got.GetDedupeKey() != "d 1" {
+		t.Errorf("reported duplicate_of %q, dedupe_key %q", got.GetDuplicateOf(), got.GetDedupeKey())
+	}
+}
+
+// A key is the provider's bytes: a JSON id holding a newline or a space
+// is still one key, and its retry is still a duplicate.
+func TestAnyKeyRoundTripsThroughTheSeenFile(t *testing.T) {
+	for _, key := range []string{"evt 1", "line\nbreak", "tab\there", `quote"d`} {
+		t.Run(strconv.Quote(key), func(t *testing.T) {
+			h := newHarness(t)
+			tr := basic("apply")
+			tr.Dedupe = "json:id"
+			h.set(tr)
+			h.writePrompt(".repose/triggers/apply.md", "do it")
+			body, _ := json.Marshal(map[string]string{"id": key})
+			const first = "019b2c71-0000-7000-8000-0000000000e1"
+			if res, _ := h.r.Start(context.Background(), trigger.Request{Trigger: "apply", RunID: first,
+				Source: triggerrun.SourceRoute, Payload: body}); res.State != triggerrun.StateWorking {
+				t.Fatalf("first: %+v", res)
+			}
+			h.ag.state, h.ag.present = "idle", true
+			h.setWindows("t-apply")
+			h.r.SetTriggers([]trigger.Trigger{tr})
+			res, _ := h.r.Start(context.Background(), trigger.Request{Trigger: "apply", RunID: "019b2c71-0000-7000-8000-0000000000e2",
+				Source: triggerrun.SourceRoute, Payload: body})
+			if res.Reason != triggerrun.ReasonDuplicate {
+				t.Fatalf("the retry is %+v, want skipped/duplicate", res)
+			}
+			if got := h.last(); got.GetDuplicateOf() != first || got.GetDedupeKey() != key {
+				t.Errorf("duplicate_of %q, dedupe_key %q", got.GetDuplicateOf(), got.GetDedupeKey())
+			}
+		})
+	}
+}
+
+// §7.5: a skip at the concurrency limit carries the dedupe key it came
+// in with, so a user can see which event was dropped.
+func TestASkipCarriesTheEventsDedupeKey(t *testing.T) {
+	h := newHarness(t)
+	tr := basic("apply")
+	tr.Dedupe = "header:X-GitHub-Delivery"
+	h.set(tr)
+	h.writePrompt(".repose/triggers/apply.md", "do it")
+	req := func(id, delivery string) trigger.Request {
+		return trigger.Request{Trigger: "apply", RunID: id, Source: triggerrun.SourceRoute,
+			Headers: map[string]string{"X-GitHub-Delivery": delivery}}
+	}
+	if res, _ := h.r.Start(context.Background(), req("019b2c71-0000-7000-8000-0000000000f1", "d1")); res.State != triggerrun.StateWorking {
+		t.Fatalf("first: %+v", res)
+	}
+	if res, _ := h.r.Start(context.Background(), req("019b2c71-0000-7000-8000-0000000000f2", "d2")); res.Reason != triggerrun.ReasonConcurrency {
+		t.Fatalf("second: %+v, want skipped/concurrency", res)
+	}
+	if got := h.last(); got.GetDedupeKey() != "d2" || got.GetDuplicateOf() != "" {
+		t.Errorf("the concurrency skip carries dedupe_key %q, duplicate_of %q; want d2 and none", got.GetDedupeKey(), got.GetDuplicateOf())
 	}
 }

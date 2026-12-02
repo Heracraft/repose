@@ -1137,7 +1137,7 @@ survive a stop, a reboot and a move to another host:
 
 | Path | What |
 |---|---|
-| `seen` | one line per dedupe key admitted, `<unix> <key>`, keys older than 24 h dropped on write (I-1254) |
+| `seen` | one line per dedupe key admitted, `<unix> <run_id> <key>`: the run that let the key in (`-` when it had no run id) and the key Go-quoted, since a key is a provider's bytes and may hold a space or a newline (I-1898). A line `<unix> <key>` from an older guestd is still read and names no run. Keys older than 24 h are dropped on write (I-1254) |
 | `fire-payload` | the file `repose triggers fire --payload` writes over SSH, which the runner copies into the run's directory. The one path the api will accept as a `payload_path` |
 | `runs/<run_id>/payload` | the event's bytes, at most the 1 MiB body cap |
 | `runs/<run_id>/headers.json` | the delivery's headers, a JSON object; never `Repose-Webhook-URL`, which carries the route's token |

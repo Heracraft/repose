@@ -773,8 +773,18 @@ into the machine, and forgets it (I-1266).
 
 `TriggerRun = {run_id, trigger_id?, trigger, source: route|clock|hand,
 state: queued|working|done|failed|timeout|skipped, reason?, summary?,
-link?: {url, label?}, window?, dedupe_key?, payload_bytes, payload_kept,
-skips?, started_machine, started_at?, finished_at?, created_at}`.
+link?: {url, label?}, window?, dedupe_key?, duplicate_of?: run_id,
+replay_of?: run_id, payload_bytes, payload_kept, skips?, started_machine,
+started_at?, finished_at?, created_at}`. `duplicate_of` is on a
+`skipped`/`duplicate` row: the run that first let the event's dedupe key
+in, so a surface can say "same event as run X" and offer to run X's event
+again; on the hour's coalesced row of duplicates it is the latest one,
+and it is absent on a duplicate a guest from before I-1898 reported.
+`replay_of` is on a run a fire started with `payload_run`: the run whose
+event it replays. Running an event again is a fire with
+`payload_run = duplicate_of`, and a hand fire is never a duplicate. Both
+are optional: a reader written before them reads the row as before
+(I-1898).
 `reason` is the bounded enum of `features/triggers.md` §4.1, except
 `gated`, which carries a gate's own last line of stderr; that and
 `summary` (1 KB) are tenant content, shown to the owner and never

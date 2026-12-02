@@ -602,7 +602,9 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	// A trigger's runs (DECISIONS I-1256): the dashboard's tab reads
-	// outcomes, and a test needs some without a machine.
+	// outcomes, and a test needs some without a machine. It answers the
+	// new run's id, so a seed can make a duplicate of a run it made
+	// (duplicate_of) or a replay of one (replay_of), I-1898.
 	mux.HandleFunc("POST /trigger-run", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ProjectID    string `json:"project_id"`
@@ -619,6 +621,11 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			// The agent's own `--link URL --label TEXT` (I-931).
 			LinkURL   string `json:"link_url"`
 			LinkLabel string `json:"link_label"`
+			// The event's dedupe key, and the run this one's event is
+			// (I-1898).
+			DedupeKey   string `json:"dedupe_key"`
+			DuplicateOf string `json:"duplicate_of"`
+			ReplayOf    string `json:"replay_of"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -630,6 +637,7 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			State: body.State, Reason: body.Reason, Summary: body.Summary,
 			Source: body.Source, Window: body.Window, PayloadBytes: body.PayloadBytes,
 			Skips: body.Skips, StartedAt: &started, FinishedAt: &finished, CreatedAt: started,
+			DedupeKey: body.DedupeKey, DuplicateOf: body.DuplicateOf, ReplayOf: body.ReplayOf,
 		}
 		if body.LinkURL != "" {
 			run.Link = map[string]string{"url": body.LinkURL}
@@ -637,8 +645,14 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 				run.Link["label"] = body.LinkLabel
 			}
 		}
-		f.AddTriggerRun(body.ProjectID, body.Trigger, run)
-		w.WriteHeader(http.StatusNoContent)
+		id := f.AddTriggerRun(body.ProjectID, body.Trigger, run)
+		if id == "" {
+			http.Error(w, "no such project or trigger", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]string{"run_id": id})
 	})
 	// What the machine was given as a trigger's prompt (I-1266): the
 	// api carries the text and keeps none of it, so this is the only

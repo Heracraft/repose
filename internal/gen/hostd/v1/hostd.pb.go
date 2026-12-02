@@ -7313,21 +7313,24 @@ func (x *TriggerRunResult) GetReason() string {
 // never logged. dedupe_key is a provider's own event id and is kept on
 // the run row for the same reason.
 type TriggerRunEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	GuestId       string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
-	RunId         string                 `protobuf:"bytes,2,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	Trigger       string                 `protobuf:"bytes,3,opt,name=trigger,proto3" json:"trigger,omitempty"`
-	State         string                 `protobuf:"bytes,4,opt,name=state,proto3" json:"state,omitempty"` // working|done|failed|timeout|skipped
-	Reason        string                 `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
-	Summary       string                 `protobuf:"bytes,6,opt,name=summary,proto3" json:"summary,omitempty"`
-	LinkUrl       string                 `protobuf:"bytes,7,opt,name=link_url,json=linkUrl,proto3" json:"link_url,omitempty"`
-	LinkLabel     string                 `protobuf:"bytes,8,opt,name=link_label,json=linkLabel,proto3" json:"link_label,omitempty"`
-	Window        string                 `protobuf:"bytes,9,opt,name=window,proto3" json:"window,omitempty"`
-	StartedUnix   int64                  `protobuf:"varint,10,opt,name=started_unix,json=startedUnix,proto3" json:"started_unix,omitempty"`
-	FinishedUnix  int64                  `protobuf:"varint,11,opt,name=finished_unix,json=finishedUnix,proto3" json:"finished_unix,omitempty"`
-	DedupeKey     string                 `protobuf:"bytes,12,opt,name=dedupe_key,json=dedupeKey,proto3" json:"dedupe_key,omitempty"`
-	PayloadBytes  uint64                 `protobuf:"varint,13,opt,name=payload_bytes,json=payloadBytes,proto3" json:"payload_bytes,omitempty"`
-	Source        string                 `protobuf:"bytes,15,opt,name=source,proto3" json:"source,omitempty"` // route|clock|hand
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	GuestId      string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
+	RunId        string                 `protobuf:"bytes,2,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	Trigger      string                 `protobuf:"bytes,3,opt,name=trigger,proto3" json:"trigger,omitempty"`
+	State        string                 `protobuf:"bytes,4,opt,name=state,proto3" json:"state,omitempty"` // working|done|failed|timeout|skipped
+	Reason       string                 `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
+	Summary      string                 `protobuf:"bytes,6,opt,name=summary,proto3" json:"summary,omitempty"`
+	LinkUrl      string                 `protobuf:"bytes,7,opt,name=link_url,json=linkUrl,proto3" json:"link_url,omitempty"`
+	LinkLabel    string                 `protobuf:"bytes,8,opt,name=link_label,json=linkLabel,proto3" json:"link_label,omitempty"`
+	Window       string                 `protobuf:"bytes,9,opt,name=window,proto3" json:"window,omitempty"`
+	StartedUnix  int64                  `protobuf:"varint,10,opt,name=started_unix,json=startedUnix,proto3" json:"started_unix,omitempty"`
+	FinishedUnix int64                  `protobuf:"varint,11,opt,name=finished_unix,json=finishedUnix,proto3" json:"finished_unix,omitempty"`
+	DedupeKey    string                 `protobuf:"bytes,12,opt,name=dedupe_key,json=dedupeKey,proto3" json:"dedupe_key,omitempty"`
+	PayloadBytes uint64                 `protobuf:"varint,13,opt,name=payload_bytes,json=payloadBytes,proto3" json:"payload_bytes,omitempty"`
+	Source       string                 `protobuf:"bytes,15,opt,name=source,proto3" json:"source,omitempty"` // route|clock|hand
+	// On a duplicate skip: the run that first let the event in, a uuid or
+	// empty (DECISIONS I-1898).
+	DuplicateOf   string `protobuf:"bytes,16,opt,name=duplicate_of,json=duplicateOf,proto3" json:"duplicate_of,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7456,6 +7459,13 @@ func (x *TriggerRunEvent) GetPayloadBytes() uint64 {
 func (x *TriggerRunEvent) GetSource() string {
 	if x != nil {
 		return x.Source
+	}
+	return ""
+}
+
+func (x *TriggerRunEvent) GetDuplicateOf() string {
+	if x != nil {
+		return x.DuplicateOf
 	}
 	return ""
 }
@@ -8331,7 +8341,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x10TriggerRunResult\x12\x14\n" +
 	"\x05state\x18\x01 \x01(\tR\x05state\x12\x16\n" +
 	"\x06window\x18\x02 \x01(\tR\x06window\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\"\xa1\x03\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"\xc4\x03\n" +
 	"\x0fTriggerRunEvent\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x15\n" +
 	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12\x18\n" +
@@ -8349,7 +8359,8 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\n" +
 	"dedupe_key\x18\f \x01(\tR\tdedupeKey\x12#\n" +
 	"\rpayload_bytes\x18\r \x01(\x04R\fpayloadBytes\x12\x16\n" +
-	"\x06source\x18\x0f \x01(\tR\x06sourceJ\x04\b\x0e\x10\x0f\"\xd0\x05\n" +
+	"\x06source\x18\x0f \x01(\tR\x06source\x12!\n" +
+	"\fduplicate_of\x18\x10 \x01(\tR\vduplicateOfJ\x04\b\x0e\x10\x0f\"\xd0\x05\n" +
 	"\x05Event\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x0e\n" +
 	"\x02ts\x18\x02 \x01(\x03R\x02ts\x12T\n" +

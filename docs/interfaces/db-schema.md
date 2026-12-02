@@ -585,7 +585,12 @@ trigger_runs (id pk, project_id fk,              -- one run (0043, I-1256)
                                      -- stop it again
               payload_path text null, dry_run bool, payload_run uuid null,
                                    -- what the fire asked for, on the row because the row
-                                   -- IS the hand-off between the api's two processes
+                                   -- IS the hand-off between the api's two processes;
+                                   -- payload_run is shown as replay_of (I-1898)
+              duplicate_of uuid null,  -- on a duplicate skip, the run that first let the
+                                       -- event in; the hour's coalesced row keeps the
+                                       -- latest one sent (0068, I-1898). No foreign key,
+                                       -- as payload_run has none
               command_id uuid null,   -- the RunTrigger command (idempotency)
               started_at null, finished_at null, created_at)
 
