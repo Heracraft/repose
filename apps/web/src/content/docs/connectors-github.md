@@ -26,10 +26,10 @@ The connector can't be added with `repose connectors add`: only GitHub's install
 | Machine | Reaches, without asking |
 |---|---|
 | From `repose run` in a checkout of a GitHub repository | That repository: read and push |
-| Made on the dashboard, with no repository | Every repository the app reaches |
+| With no GitHub repository (made on the dashboard) | Nothing |
 | From a checkout the app doesn't reach | Nothing |
 
-An agent that needs more asks with `repose-ask --grant github`. Once you approve, the machine reaches every repository the app reaches, until the grant ends. Then it goes back to its own repository.
+An agent asks with `repose-ask --grant github`. A grant reaches the machine's own repository; on a machine with no GitHub repository it reaches every repository the app reaches, and the question says how many. When the grant ends, the machine has what it had before.
 
 A machine pushes only where you can push. To add or remove repositories, open the connector's page and select **Change repositories**.
 

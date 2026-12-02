@@ -785,6 +785,20 @@ func (f *Fake) createProjectGrant(w http.ResponseWriter, r *http.Request) *apiEr
 	if e := f.ghModeOff(c); e != nil {
 		return e
 	}
+	// As the api: a GitHub grant reaches the project's own repository, and
+	// one the connector does not reach is refused (DECISIONS I-1882).
+	if c.Kind == string(cn.KindGitHub) {
+		var refs []cn.RepoRef
+		for _, r := range c.Repositories {
+			refs = append(refs, cn.RepoRef{Name: r.Name, Push: r.Push})
+		}
+		if repo, reached, _ := cn.GitHubReach(p.RemoteURL, body.Scope, refs); repo != "" && !reached {
+			if _, any, _ := cn.GitHubReach(p.RemoteURL, "viewer", refs); any && body.Scope == "editor" {
+				return errf("invalid", "You cannot push to %s, so an editor grant would reach nothing. Grant viewer.", repo)
+			}
+			return errf("invalid", "The %s connector does not reach %s. Add it to the app's repositories on GitHub.", c.Name, repo)
+		}
+	}
 	if c.Status == cn.StatusBroken {
 		return errf("connector_broken", "The %s connector's token stopped working. Replace it first.", c.Name)
 	}

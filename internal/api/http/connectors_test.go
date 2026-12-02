@@ -120,7 +120,7 @@ func TestConnectorRoutesAndGrantQuestions(t *testing.T) {
 	if len(acts) != 2 || acts[0]["action"] != "http" || acts[0]["label"] != questions.GrantYes || m.Question.ConfirmURL != "" {
 		t.Fatalf("first grant buttons: %v %q", acts, m.Question.ConfirmURL)
 	}
-	if facts := questions.GrantFacts("coolify", "full", a.p.Slug, cn.DefaultGrantSeconds); !strings.HasPrefix(m.Summary, facts) || !strings.Contains(m.Summary, "deploy the fix") {
+	if facts := questions.GrantFacts("coolify", "full", "", a.p.Slug, cn.DefaultGrantSeconds); !strings.HasPrefix(m.Summary, facts) || !strings.Contains(m.Summary, "deploy the fix") {
 		t.Fatalf("summary %q does not lead with %q", m.Summary, facts)
 	}
 	r = a.do(t, a.tok, "GET", "/projects/"+pid+"/questions", nil)

@@ -47,23 +47,14 @@
 		finishing = true;
 		const sent = page.url.searchParams.get('state');
 		const kept = storedState();
-		try {
-			sessionStorage.removeItem(STATE_KEY);
-		} catch {
-			// no storage: the check below refuses a new connection
-		}
 		if (code && (!kept || sent !== kept)) {
-			// A reload of the page GitHub sent back to, after it connected:
-			// the connector is there, so open it (customer review rv-web P3-7).
-			const done = await listConnectors()
-				.then((l) =>
-					l.find((c) => c.kind === 'github' && c.inputs.installation_id === installationId)
-				)
-				.catch(() => undefined);
-			if (done) {
-				await goto(resolve('/connectors/[name]', { name: done.name }), {
-					replaceState: true
-				});
+			// Another load of the page GitHub sent back to (a reload while the
+			// setup ran, a second tab) holds the state: open the connector its
+			// setup makes, and refuse only when none comes (customer review
+			// rv-web P3-7; owner, 2026-12-02).
+			const name = await connectedAs(installationId);
+			if (name) {
+				await goto(resolve('/connectors/[name]', { name }), { replaceState: true });
 				return;
 			}
 			refusal = 'This install was not started from this page. Install the app again from here.';
@@ -72,11 +63,43 @@
 		}
 		try {
 			const c = await githubSetup({ installation_id: installationId, code: code ?? undefined });
+			forgetState();
 			await goto(resolve('/connectors/[name]', { name: c.name }), { replaceState: true });
 		} catch (err) {
+			// The same code twice (a reload while the first setup ran): the
+			// first one's connector is the answer.
+			const name = code ? await connectedAs(installationId) : undefined;
+			forgetState();
+			if (name) {
+				await goto(resolve('/connectors/[name]', { name }), { replaceState: true });
+				return;
+			}
 			refusal = errorText(err, 'Could not connect GitHub.');
 			finishing = false;
 		}
+	}
+
+	function forgetState() {
+		try {
+			sessionStorage.removeItem(STATE_KEY);
+		} catch {
+			// no storage
+		}
+	}
+
+	/** The name of this installation's connector, waiting up to about 6 s
+	 *  for a setup that is still running; undefined when none comes. */
+	async function connectedAs(installationId: string): Promise<string | undefined> {
+		for (let i = 0; i < 5; i++) {
+			const done = await listConnectors()
+				.then((l) =>
+					l.find((c) => c.kind === 'github' && c.inputs.installation_id === installationId)
+				)
+				.catch(() => undefined);
+			if (done) return done.name;
+			await new Promise((r) => setTimeout(r, 1200));
+		}
+		return undefined;
 	}
 
 	async function load() {
@@ -98,7 +121,17 @@
 		const inst = page.url.searchParams.get('installation_id');
 		if (inst) await finish(inst, page.url.searchParams.get('code'));
 	}
-	onMount(load);
+	onMount(() => {
+		void load();
+		// Back from GitHub (it showed the app's settings, as it does for an
+		// app installed already), the browser restores this page as it was
+		// left: the button stuck at "Opening GitHub…" (owner, 2026-12-02).
+		const back = (e: PageTransitionEvent) => {
+			if (e.persisted) busy = false;
+		};
+		window.addEventListener('pageshow', back);
+		return () => window.removeEventListener('pageshow', back);
+	});
 
 	async function install() {
 		if (busy) return;

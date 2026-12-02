@@ -140,18 +140,23 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 	s.log().Info("connector child minted", "event", "connector_mint", "grant_id", g.ID.String(), "connector_id", g.ConnectorID.String(), "kind", string(g.Kind), "n", n)
 }
 
-// directFailed handles a GitHub mint failure: a sign-in GitHub no longer
-// takes (githubParent has broken the connector), or the installation gone
-// or short of the scope's permissions, breaks it; anything else waits for
-// the tick.
+// directFailed handles a GitHub mint failure. A sign-in GitHub no longer
+// takes has broken the connector (githubParent). A refusal of this
+// grant's token (401, 403, 404, 422) proves something about its
+// repositories and permissions, not about the installation, so it waits
+// 15 minutes and the connector's own check, at most once a minute, says
+// whether the installation is gone: one grant's refusal never takes every
+// machine's grant away (owner, 2026-12-02, I-1882). Anything else waits
+// for the tick.
 func (s *Service) directFailed(ctx context.Context, g *grant, err error) {
 	if errors.Is(err, github.ErrSignInNeeded) {
 		s.setPending(ctx, g, cn.ErrConnectorBroken)
 		return
 	}
 	if github.Gone(err) {
-		s.setPending(ctx, g, cn.ErrConnectorBroken)
-		_ = s.markBroken(ctx, g.ConnectorID, "auth_failed")
+		s.setPendingFor(ctx, g, "provider_refused", 15*time.Minute)
+		s.log().Warn("connector credential refused", "event", "connector_grant_pending", "grant_id", g.ID.String(), "connector_id", g.ConnectorID.String(), "kind", string(g.Kind), "err", err.Error())
+		_ = s.authFailed(ctx, g.ConnectorID, nil)
 		return
 	}
 	s.setPending(ctx, g, "provider_error")
@@ -580,6 +585,37 @@ func withCheckResult(ctx context.Context, prev bool) (context.Context, *checkRes
 // scopeReachable refuses a GitHub grant whose scope reaches no repository:
 // an editor grant for an owner who can push to none of the installation's
 // repositories would wait for nothing (critic cr-cn-more P3-a).
+// projectGitHubRepo is the repository a GitHub grant for a project reaches
+// (DECISIONS I-1882): the project's own when its remote is on GitHub, and
+// "" (every repository the scope can use) when it has none. A GitHub
+// remote the connector does not reach for the scope is refused.
+func (s *Service) projectGitHubRepo(ctx context.Context, r *row, projectID uuid.UUID, scope string) (string, error) {
+	var remote *string
+	if err := s.Pool.QueryRow(ctx, "select remote_url from projects where id = $1", projectID).Scan(&remote); err != nil {
+		if db.IsNoRows(err) {
+			return "", nil // the project check after it refuses
+		}
+		return "", err
+	}
+	if remote == nil {
+		return "", nil
+	}
+	var refs []cn.RepoRef
+	for _, x := range s.githubRepos(ctx, r.ID) {
+		refs = append(refs, cn.RepoRef{Name: x.Name, Push: x.Push})
+	}
+	repo, reached, _ := cn.GitHubReach(*remote, scope, refs)
+	switch {
+	case repo == "" || reached:
+		return repo, nil
+	case scope == "editor":
+		if _, any, _ := cn.GitHubReach(*remote, "viewer", refs); any {
+			return "", refuse(http.StatusConflict, "invalid", "You cannot push to "+repo+", so an editor grant would reach nothing. Grant viewer.")
+		}
+	}
+	return "", refuse(http.StatusConflict, "invalid", "The "+r.Name+" connector does not reach "+repo+". Add it to the app's repositories on GitHub.")
+}
+
 func (s *Service) scopeReachable(ctx context.Context, connectorID uuid.UUID, kind cn.Kind, scope, repo string) error {
 	if kind != cn.KindGitHub {
 		return nil

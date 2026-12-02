@@ -64,6 +64,7 @@ func TestOutsiderCannotConnectInstallation(t *testing.T) {
 // token, and connecting again fixes it.
 func TestRevokedAuthorizationNeedsSignIn(t *testing.T) {
 	e := newDEnv(t)
+	e.exec("update projects set remote_url = 'github.com/owner/web' where id = $1", e.proj)
 	e.gh.AddInstallation(fakegh.Installation{ID: 78, Account: "owner", Repositories: []string{"owner/web"}, Permissions: ghAllPerms, Users: []string{"owner"}})
 	e.gh.AddCode("c", "owner")
 	if _, err := e.svc.GitHubSetup(e.ctx, e.user, connectors.GitHubSetupInput{InstallationID: "78", Code: "c"}); err != nil {

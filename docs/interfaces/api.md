@@ -932,8 +932,10 @@ exactly as `PUT /projects/:id/secrets/:name` stores it. Such a question
 is answered with `state: answered`, `answer: null`, never with the value.
 Since I-1852 a question can ask for a connector grant (`repose-ask
 --grant`): `grant: {connector_id, connector, kind, scope,
-scope_description?, duration_s, confirm, repeat, recent_grants}` is then
-set. Its answer is `Grant` or `Deny`. Since I-1876 every grant question has
+scope_description?, duration_s, confirm, repeat, recent_grants, repo?,
+repos?}` is then set. Since I-1882 a GitHub grant names what it reaches:
+`repo`, the project's own repository (owner/repo), or, for a project with
+no GitHub remote, `repos`, how many repositories it reaches. Its answer is `Grant` or `Deny`. Since I-1876 every grant question has
 `options: ["Grant", "Deny"]`, so a notification's one-tap links answer it,
 except a scope its connector marks confirm (AWS, Azure and Google Cloud
 `editor`): `confirm: true`, `options: ["Deny"]`, and Grant only from a

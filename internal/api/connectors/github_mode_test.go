@@ -49,6 +49,7 @@ func itoa(n int64) string {
 // last connector gone leaves none, never login.
 func TestGitHubModeSwitches(t *testing.T) {
 	e := newDEnv(t)
+	e.exec("update projects set remote_url = 'github.com/owner/web' where id = $1", e.proj)
 	if m := e.githubMode(); m != "login" {
 		t.Fatalf("a new account's mode is %q", m)
 	}
@@ -74,7 +75,7 @@ func TestGitHubModeSwitches(t *testing.T) {
 	if err := e.svc.SetGitHubMode(e.ctx, e.user, "app"); err != nil {
 		t.Fatal(err)
 	}
-	if n := e.count("select count(*) from connector_grants where ended_at is null and github_repo is null"); n != 1 {
+	if n := e.count("select count(*) from connector_grants where ended_at is null and github_repo = 'owner/web'"); n != 1 {
 		t.Fatalf("entering app mode issued %d default grants, want 1", n)
 	}
 	if err := e.svc.Disconnect(e.ctx, e.user, "gh-owner", false); err != nil {
@@ -86,8 +87,9 @@ func TestGitHubModeSwitches(t *testing.T) {
 }
 
 // A machine in App mode pushes to its own project's repository without
-// asking, and to nothing else; gh uses that token. An agent's request
-// widens it for the grant's life; the default comes back after.
+// asking, and to nothing else; gh uses that token. An agent's grant
+// reaches the same repository, never the rest (I-1882); the default comes
+// back after it.
 func TestGitHubDefaultGrantIsTheProjectsRepository(t *testing.T) {
 	e := newDEnv(t)
 	e.exec("update projects set remote_url = 'github.com/acme/web' where id = $1", e.proj)
@@ -111,15 +113,14 @@ func TestGitHubDefaultGrantIsTheProjectsRepository(t *testing.T) {
 		t.Fatalf("the other installation was granted: %+v", d)
 	}
 
-	// The agent asks for more and is given it: every repository the
-	// connector reaches, for the grant's life.
+	// The agent asks and is given it: the project's own repository only.
 	gv, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "gh-acme", ProjectID: e.proj, Scope: "viewer", DurationS: 3600, Via: cn.ViaDashboard})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ms = e.gh.Mints()
-	if got := strings.Join(sortedCopy(ms[len(ms)-1].Repositories), ","); got != "acme/api,acme/payroll,acme/web" {
-		t.Fatalf("the wider grant reaches %s", got)
+	if got := strings.Join(sortedCopy(ms[len(ms)-1].Repositories), ","); got != "acme/web" {
+		t.Fatalf("the agent's grant reaches %s", got)
 	}
 	if file(e.delivery("gh-acme"), cn.GitHubGhUserFile) != "owner" {
 		t.Fatal("gh lost the token under the wider grant")
@@ -138,17 +139,16 @@ func TestGitHubDefaultGrantIsTheProjectsRepository(t *testing.T) {
 	}
 }
 
-// A project with no remote (made on the dashboard) gets every repository
-// of the env default connector; one whose remote no connector reaches,
-// or on another host, gets none.
+// A project with no remote (made on the dashboard) gets nothing without
+// asking (I-1882); one whose remote no connector reaches, or on another
+// host, gets none either.
 func TestGitHubDefaultGrantWithoutARemote(t *testing.T) {
 	e := newDEnv(t)
 	e.connectGitHub(4242, "owner", []string{"owner/web", "owner/api"}, nil)
 	if err := e.svc.OnStart(e.ctx, e.proj); err != nil {
 		t.Fatal(err)
 	}
-	ms := e.gh.Mints()
-	if len(ms) != 1 || strings.Join(sortedCopy(ms[0].Repositories), ",") != "owner/api,owner/web" {
+	if ms := e.gh.Mints(); len(ms) != 0 {
 		t.Fatalf("no remote: %+v", ms)
 	}
 	for _, remote := range []string{"github.com/someone/else", "gitlab.com/owner/web"} {
@@ -186,5 +186,25 @@ func TestGitHubChildrenMadeAgainAfterRefresh(t *testing.T) {
 	second := file(e.delivery("gh-owner"), "token")
 	if second == "" || second == first {
 		t.Fatalf("the child was not made again after the refresh: %q", second)
+	}
+}
+
+// One grant GitHub refuses (here a repository the installation lost after
+// the connector listed it) waits on its own; the connector keeps working
+// and nothing marks it broken (I-1882, the live failure of 2026-12-01).
+func TestGitHubRefusalIsTheGrants(t *testing.T) {
+	e := newDEnv(t)
+	e.connectGitHub(4242, "owner", []string{"owner/web", "owner/api"}, nil)
+	e.gh.AddInstallation(fakegh.Installation{ID: 4242, Account: "owner", Admins: []string{"owner"}, Repositories: []string{"owner/web"},
+		Permissions: ghAllPerms, Users: []string{"owner"}})
+	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "gh-owner", ProjectID: e.proj, Scope: "viewer", Via: cn.ViaDashboard}); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count("select count(*) from connector_grants where ended_at is null and pending_reason = 'provider_refused'"); n != 1 {
+		t.Fatalf("%d grants wait on GitHub's refusal, want 1", n)
+	}
+	_ = e.svc.Tick(e.ctx)
+	if v, _ := e.svc.Get(e.ctx, e.user, "gh-owner"); v.Status != "ok" {
+		t.Fatalf("one refused grant broke the connector: %s/%s", v.Status, v.StatusReason)
 	}
 }
