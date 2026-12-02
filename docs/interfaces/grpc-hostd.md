@@ -787,7 +787,9 @@ ConnectorDelivery {
   not_on_this_host` and no `sealed`. Federated and direct connectors
   are unchanged there.
 - `AgentQuestion` gains `grant_connector` (14), `grant_scope` (15) and
-  `grant_duration_s` (16), a `repose-ask --grant` (I-1852).
+  `grant_duration_s` (16), a `repose-ask --grant` (I-1852). hostd passes
+  a `grant_scope` of `connectors.ValidScopeText`'s shape, a narrow one
+  included (I-1912), and drops the whole grant for any other.
 - Event `connector_auth_failed {guest_id, connector_id, at}` (field 18):
   a direct connector's provider answered 401 to the token guestd added;
   the api marks the connector `broken` and tells the owner once (I-1850).

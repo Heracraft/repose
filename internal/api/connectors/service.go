@@ -833,6 +833,7 @@ func (s *Service) SetStanding(ctx context.Context, userID uuid.UUID, name string
 			if !def.ScopeUsable(st.Scope, r.Inputs) {
 				return refuse(http.StatusBadRequest, "invalid", "This connector has no "+st.Scope+" scope set up.")
 			}
+			st.Scope = def.CanonicalScope(st.Scope)
 			if st.MaxDurationS == 0 {
 				st.MaxDurationS = 8 * 3600
 			}

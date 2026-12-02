@@ -29,6 +29,8 @@ You give repose one Cloudflare token that can create tokens. It is as strong as 
 | `viewer` | Read Workers, Pages, KV, D1, R2 and the DNS of every zone in the account |
 | `editor` | Deploy Workers and Pages, and change KV, D1, R2 and the DNS of every zone in the account |
 
+An agent can ask for less: `read` or `edit` of one product, `workers`, `pages`, `kv`, `d1`, `r2` or `dns`, and DNS of one zone, like `dns:edit:example.com`. Several join with commas.
+
 ## What the agents see
 
 - Cloudflare's API, its own [MCP server](https://github.com/cloudflare/mcp) and `wrangler`, all with the grant's token. A script calls the API at `$CLOUDFLARE_API_BASE_URL`.

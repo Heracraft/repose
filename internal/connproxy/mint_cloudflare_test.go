@@ -22,6 +22,7 @@ type cloudflareDouble struct {
 	created     []map[string]any // each create's body
 	live        map[string]string
 	n           int
+	lookups     []string // each zone lookup's name
 }
 
 var cfGroups = []map[string]string{
@@ -33,12 +34,34 @@ var cfGroups = []map[string]string{
 	{"id": "g-d1-read", "name": "D1 Read"}, {"id": "g-d1-write", "name": "D1 Write"},
 	{"id": "g-r2-read", "name": "Workers R2 Storage Read"}, {"id": "g-r2-write", "name": "Workers R2 Storage Write"},
 	{"id": "g-dns-read", "name": "DNS Read"}, {"id": "g-dns-write", "name": "DNS Write"},
+	{"id": "g-zone-read", "name": "Zone Read"},
 }
+
+// cfZones are the account's zones the double answers a lookup with.
+var cfZones = map[string]string{"example.com": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1", "example.org": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"}
 
 func (c *cloudflareDouble) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ok := func(v any, info any) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "errors": []any{}, "result": v, "result_info": info})
+	}
+	// A zone lookup takes a live token the double made (the helper).
+	if r.Method == "GET" && r.URL.Path == "/client/v4/zones" {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer cfat_child_")
+		if _, live := c.live[tok]; !live || r.URL.Query().Get("account.id") != cfAcct {
+			w.WriteHeader(403)
+			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":9109,"message":"Unauthorized"}]}`))
+			return
+		}
+		c.lookups = append(c.lookups, r.URL.Query().Get("name"))
+		var out []map[string]string
+		if id, ok := cfZones[r.URL.Query().Get("name")]; ok {
+			out = append(out, map[string]string{"id": id, "name": r.URL.Query().Get("name")})
+		}
+		ok(out, nil)
+		return
 	}
 	if r.Header.Get("Authorization") != "Bearer cf-parent" {
 		w.WriteHeader(401)
@@ -164,5 +187,73 @@ func TestCloudflareMintRevokeSweep(t *testing.T) {
 	st, body = r.manage(cpc.PathMint, cpc.MintRequest{Parent: bad, Kind: "cloudflare", Scope: "viewer", Name: connectors.MintName(conn1, grant1, 3), SecondsToLive: 60, Binding: bind, Plaintext: true})
 	if st != 502 || !strings.Contains(string(body), cpc.CodeUpstreamAuth) {
 		t.Fatalf("bad parent: %d %s", st, body)
+	}
+}
+
+// TestCloudflareNarrowMint (DECISIONS I-1912): a narrow scope mints the
+// products it names, an edit part with its read, and DNS on the zone it
+// names, found by a five-minute token that may only read zones and is
+// deleted after; DNS with no zone is every zone and needs no lookup; a
+// zone the account lacks, or a part no product has, mints nothing.
+func TestCloudflareNarrowMint(t *testing.T) {
+	cf := &cloudflareDouble{live: map[string]string{}}
+	r := newRig(t, cf)
+	cfNow = r.clock
+	t.Cleanup(func() { cfNow = time.Now })
+	parent, _ := connectors.SealParent(r.ring.Active().Pub[:], connectors.Parent{ConnectorID: conn1, AccountID: acct, Kind: connectors.KindCloudflare,
+		Upstream: r.up.URL, Inject: connectors.InjectSpec{Header: "Authorization", Fmt: "Bearer %s", Token: "cf-parent"}, Mint: map[string]string{"account_id": cfAcct}})
+	bind := cpc.Binding{AccountID: acct, ProjectID: proj, GuestID: guest1, ConnectorID: conn1, GrantID: grant1}
+	mint := func(scope string, n int) (int, string) {
+		st, body := r.manage(cpc.PathMint, cpc.MintRequest{Parent: parent, Kind: "cloudflare", Scope: scope, Name: connectors.MintName(conn1, grant1, n), SecondsToLive: 3600, Binding: bind, Exp: r.clock().Unix() + 3600})
+		return st, string(body)
+	}
+	last := func() string {
+		js, _ := json.Marshal(cf.created[len(cf.created)-1]["policies"])
+		return string(js)
+	}
+
+	if st, body := mint("workers:edit,dns:edit:example.com", 1); st != 200 {
+		t.Fatalf("narrow mint: %d %s", st, body)
+	}
+	if len(cf.created) != 2 || !strings.HasSuffix(cf.created[0]["name"].(string), "-zones") {
+		t.Fatalf("created %d tokens, want the zone lookup and the grant's", len(cf.created))
+	}
+	helper, _ := json.Marshal(cf.created[0]["policies"])
+	if !strings.Contains(string(helper), `"g-zone-read"`) || strings.Count(string(helper), `"id"`) != 1 || len(cf.lookups) != 1 || cf.lookups[0] != "example.com" {
+		t.Fatalf("lookup token %s, lookups %v", helper, cf.lookups)
+	}
+	for id, name := range cf.live {
+		if strings.HasSuffix(name, "-zones") {
+			t.Fatalf("the lookup token %s outlived the mint", id)
+		}
+	}
+	pol := last()
+	for _, want := range []string{`"g-acct-resources-read"`, `"g-workers-read"`, `"g-workers-write"`, `"g-dns-read"`, `"g-dns-write"`, `{"com.cloudflare.api.account.zone.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1":"*"}`} {
+		if !strings.Contains(pol, want) {
+			t.Fatalf("narrow policies lack %s: %s", want, pol)
+		}
+	}
+	for _, not := range []string{"g-pages", "g-kv", "g-d1", "g-r2", "zone.*", "g-zone-read"} {
+		if strings.Contains(pol, not) {
+			t.Fatalf("narrow policies hold %s: %s", not, pol)
+		}
+	}
+	t.Logf("narrow mint policies: %s", pol)
+
+	before := len(cf.lookups)
+	if st, body := mint("dns:read", 2); st != 200 || !strings.Contains(last(), `{"com.cloudflare.api.account.zone.*":"*"}`) || strings.Contains(last(), "g-dns-write") || len(cf.lookups) != before {
+		t.Fatalf("dns:read: %d %s %s", st, body, last())
+	}
+	n := len(cf.created)
+	if st, _ := mint("dns:edit:nothere.example", 3); st == 200 || len(cf.created) != n+1 {
+		t.Fatalf("an unknown zone: %d, %d tokens made", st, len(cf.created)-n)
+	}
+	for _, name := range cf.live {
+		if strings.HasSuffix(name, "-zones") {
+			t.Fatal("a failed lookup's token outlived it")
+		}
+	}
+	if st, _ := mint("workers:admin", 4); st == 200 {
+		t.Fatal("workers:admin minted")
 	}
 }

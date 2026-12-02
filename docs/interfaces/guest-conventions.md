@@ -1070,13 +1070,14 @@ repose-ask --cancel [ID | --all]
   once with exit 1.
 - `repose-ask --grant CONNECTOR` (I-1852) asks the owner to let this
   machine use the connector CONNECTOR (`^[a-z][a-z0-9-]{1,31}$`), with
-  REASON; `--scope` (`[a-z][a-z0-9_-]{0,31}`, the kind's first unless
-  given) and `--for` (a duration, at most 24h, the api's default unless
+  REASON; `--scope` (`connectors.ValidScopeText`: a preset or a narrow
+  scope's comma-joined `product:access[:resource]` parts, I-1912; the
+  kind's first unless given) and `--for` (a duration, at most 24h, the api's default unless
   given) ride as `grant_scope` and `grant_duration_s`. Exit 2 with
   `--options` or `--secret`, a bad name or a `--for` over 24h. guestd
   refuses it with `404 no_such_connector` (exit 8) for a connector the
   pushed set lacks, `404 invalid_scope` (exit 2) for a scope its kind
-  lacks, and `409 grant_not_relayed` (exit 1) until a hostd whose `Ping`
+  lacks (a narrow one its kind's products do not parse), and `409 grant_not_relayed` (exit 1) until a hostd whose `Ping`
   names `connectors` has pinged. A second ask for a connector with an open
   grant question gets that question (one per connector). It waits 2 hours
   without `--timeout`. The close that grants it carries no value; the

@@ -63,3 +63,16 @@ type parentUpstream struct {
 func (u parentUpstream) Do(ctx context.Context, method, path string, hdr http.Header, body []byte) (int, http.Header, []byte, error) {
 	return u.s.call(ctx, u.p.Upstream, u.p.Inject, method, path, hdr, body)
 }
+
+// WithToken is the parent's upstream with another token on its calls: a
+// minter's own short-lived helper token (Cloudflare's zone lookup).
+func (u parentUpstream) WithToken(tok string) Upstream {
+	p := u.p
+	p.Inject.Token = tok
+	return parentUpstream{s: u.s, p: p}
+}
+
+// tokenUpstream is an Upstream that can call with another token.
+type tokenUpstream interface {
+	WithToken(tok string) Upstream
+}
