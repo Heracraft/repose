@@ -9,8 +9,8 @@ export const HOW: Record<string, string> = {
 	azure: 'No keys stored. Machines get credentials that last an hour.',
 	gcp: 'No keys stored. Machines get credentials that last an hour.',
 	github: 'Machines act as you, on their own repository. More on request.',
-	cloudflare: 'Each machine gets its own token, deleted when it is done.',
-	grafana: 'Each machine gets its own token, deleted when it is done.',
+	cloudflare: 'Tokens stay outside the machine. Each grant gets a narrow, short-lived one.',
+	grafana: 'Tokens stay outside the machine. Each grant gets a narrow, short-lived one.',
 	coolify: 'Machines never see your token.'
 };
 

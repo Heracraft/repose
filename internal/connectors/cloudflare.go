@@ -44,7 +44,7 @@ func init() {
 			{Name: "CLOUDFLARE_API_TOKEN", Value: Placeholder},
 			{Name: "CLOUDFLARE_ACCOUNT_ID", Value: "{input:account_id}"},
 		},
-		Warning: "Machines never get this token, only narrower ones made from it.",
+		Warning: "This token never enters a machine.",
 		Steps: []string{
 			"In Cloudflare, Manage Account, Account API Tokens: create a token with Account API Tokens Edit and no IP filter.",
 		},
