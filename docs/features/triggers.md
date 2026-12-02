@@ -156,156 +156,111 @@ delivery: the app on a port, or an agent with a prompt. So the tab has
 one list and one form, with the door in one column and the receiver in
 the next, and Config has no Webhooks section.
 
+The list is for reading and a trigger's page is for acting (I-1906,
+replacing I-1270's row of four buttons). The owner, after testing a
+webhook trigger on 2026-12-02, found the row's `Off` meaningless and
+every surface confusing in hierarchy; the layout below is the one
+GitHub gives a workflow and Stripe gives a webhook endpoint.
+
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│ todo-app                                            ● running  Stop │
-│ Overview  Browser  Triggers  Events  Usage  Snapshots  Config        │
-├──────────────────────────────────────────────────────────────────────┤
-│ 4 triggers                                                           │
-│  NAME    FIRES ON        THEN                     LAST        NEXT   │
-│  apply   webhook         an agent .repose/trig…   ● done 12m         │
-│                                            Run  Edit  Off  Remove…   │
-│  triage  weekdays 07:00  an agent .repose/trig…   ● done 7h  07:00 ↑ │
-│                                            Run  Edit  Off  Remove…   │
-│  sweep   daily 03:00     an agent .repose/trig…   ● failed 3h        │
-│  off                                       Run  Edit  On   Remove…   │
-│  stripe  webhook         your app :3000/api/web…  ● 200 2m           │
-│                                        Copy  Edit  Rotate…  Remove…  │
+│ Triggers                                             [Add trigger]  │
+│  NAME     FIRES ON              STATUS   LAST RUN         NEXT RUN   │
+│  triage   Webhook               Active   ● Skipped 9m ago            │
+│  standup  weekdays 07:00 Berlin Active   ● Done 5h ago   07:00 tmrw  │
+│  sweep    every 15m             Paused   ● Never run                 │
+│  stripe   Webhook to your app   Active   ● 200 2m ago                │
+└──────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────────────────────────────────────────────────────────┐
+│ ← Triggers                                                           │
+│ triage  [Active]                     [Pause] [Edit]  Remove…         │
+│ Starts Claude Code each time its URL receives an event. The agent    │
+│ gets your prompt and the event.                                      │
+│  URL            https://hooks.repose.run/…/triage/•••••  Copy Rotate…│
+│  Last delivery  ● 202  9m ago                                        │
+│  Test it        curl -X POST '…/triage/•••••' -H … -d '{"test":…}'   │
+│  Agent          Claude Code, in the project checkout                 │
+│  Prompt         .repose/triggers/triage.md                           │
+│  The agent gets Your prompt, then this line: "The event that ..."    │
+│ Settings   Duplicates · Gate · Machine stopped · Time limit · …      │
+│ Runs                                                                 │
+│  RESULT                         STARTED BY  WHEN     TOOK            │
+│  ● Done  already cleared        Run again   4m ago   52s   Details   │
+│  ● Skipped  Same event as the run 14m ago   9m ago         Details   │
+│  ● Done  cleared 40 GB of WAL   Webhook     14m ago  2m20s Details   │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-- **A forwarding route is a row** (I-1360). Its door is `webhook`, its
-  receiver `your app` with the port and path, its last column the last
-  delivery's status in `repose webhooks`' words, and its four buttons
-  Copy, Edit, Rotate… and Remove…, because a provider delivers to it or
-  does not and there is no run to start and nothing to turn off. Its
-  expansion says where it forwards, whether a delivery starts a stopped
-  machine, and the last delivery. Edit opens the same form on the
-  target and the start switch and keeps the token, as `webhooks add` on
-  a name that exists does. The heading counts it as a trigger, because
-  on this tab a forward is a trigger whose receiver is the app; the
-  CLI's two nouns stay, `repose webhooks` for the forward and its
-  delivery log, `repose triggers` for the agent.
-- **A webhook trigger's route is named after the trigger** (I-1360), so
-  the form has no Route field and `repose webhooks` and the tab say one
-  name. `--route NAME` on the CLI is the one place a route is named by
-  hand, and a trigger whose route has another name reads
-  `webhook recruiting` in the door column. The route a trigger owns is
-  the trigger's row and never a second one.
-
-- Four inline ghost buttons a trigger's row — Run, Edit, On/Off,
-  Remove… — the same on every trigger, and no menu (`apps/web` has none, and this is not
-  the tab to invent one on). Four short ghost buttons measure about
-  236px, and below 640 the row is a block where they have a line to
-  themselves (I-1270). A route trigger's Copy URL and its Dry run are in
-  the row's expansion, each with a line saying what it does; neither is
-  in the row itself, because the one a fifth button would push out is
-  Remove.
-- **Below 640 px the row is a block**: the name and the state on one
-  line, the door and the receiver under them, the actions on their own
-  line. Three buttons and a target side by side broke the target
-  mid-word there, in the Webhooks section this tab absorbed, which is
-  why the breakpoint.
-- A trigger that is **off** says `off` under its own name, in the muted
-  word every other state on a project's tabs uses, and its row's button
-  offers `On`. It is not a column of its own: the state that matters on
-  the row is the last run's, and a second dot beside it reads as a
-  second run. It is not a badge either — a badge on a project tab means
-  `temporary` and nothing else.
-- **The columns a width cannot hold move into the row's expansion**, in
-  the order they stop being drawn: the prompt path beside `an agent`
-  below `2xl`, `Next` and `Then` below `md`, and `Fires on` below `sm`
-  — except that the door is what a trigger *is*, so at phone width it
-  is drawn under the name instead, where a list of names alone would
-  not say which fires on a webhook and which on a clock.
-- `Run` fires it. While the run works the button's label is `Running…`
-  and it is disabled; there is no spinner, which is the house rule
-  (`hk/tokens.css`). A fire is not an op: it never takes `ctx.opBusy`, so
-  Stop, Start and a snapshot stay available while an agent runs.
-- The tab polls on the layout's own cadence, 10 s in view and 60 s
-  hidden (`pollWhileVisible`), through the same `PollGroup` every other
-  tab uses. A fire holds no faster loop of its own: a run that is working
-  changes state by itself, and the list is already the thing that polls.
-  The list draws `LoadState` for loading, empty, error and its retry, as
-  every list on these tabs does.
-- A row opens into its runs, in the `<ul>` grid the Events tab uses:
-  state, the door it came in by (the CLI's `SOURCE` word, so a hand fire
-  and a schedule's fire are not the same row), when, how long, the
-  summary the agent sent, its link as a button where there is one
-  (I-931), and the window's name. A run that is
-  working shows as working; stopping one is attaching to that window, or
-  its own timeout.
-- `Copy` puts a URL on the clipboard and draws none of it, on a
-  trigger's row and a forwarding route's alike: the URL holds the
-  route's token, a dashboard on a shared screen is a screen, and the
-  user who needs the characters copies them.
-- Empty: the `hk-empty-title` `No triggers yet` and one sentence,
-  `A trigger starts an agent when a webhook arrives or at a time you
-  choose, or hands the webhook to your app.`, beside the `Add trigger`
-  button that makes one. It names no command: the button does the
-  thing.
-- **Add trigger and Edit open the same form** (I-1270, amending this
-  section's first draft). It takes everything `repose triggers add`
-  takes, with the same defaults and the same refusals in the same
-  words, and what `repose webhooks add` takes (I-1360). The door is a
-  two-item segmented control, Fires on; a webhook then shows a second,
-  Then, between starting an agent and forwarding to the app, and the
-  forward half of the form is the port and path and the start switch.
-  Both controls take the regular height, not the small variant made for
-  a filter over a table, which beside a text input sat 14 px short. A
-  schedule is built
-  from the six shapes of §6 rather than typed, so nobody learns a
-  grammar to say "every weekday at seven", and the spec and the zone it
-  will be stored in are shown before it is made, because 07:00 means
-  nothing without the zone it is read in. The prompt is a textarea or a
-  path in the machine, the second being `--prompt-file`. The twelve
-  settings that have right defaults — agent, working directory,
-  timeout, concurrency, gate, dedupe and the four switches — are behind
-  `More settings`.
-- **A switch moves nothing the user did not change** (form-shifts,
-  2026-11-19; the owner: "a lot of layout shifts as you do the different
-  combinations"). The first row has a fixed name width and the controls
-  are as wide as their words, so dropping Then for a schedule leaves a
-  gap and moves nothing; the schedule's row is four tracks with the
-  time zone always in the last, so monthly's day field fills the middle
-  instead of wrapping the zone; and the prompt sits in a slot with one
-  minimum height, the written prompt's, so a prompt that becomes a path
-  leaves the buttons under it where they were. The cost is blank space
-  under the path, which is cheaper than a button that moves as the
-  hand reaches for it. `the form keeps its controls in place across
-  every switch` in apps/web/tests/triggers.spec.ts holds it at 1440
-  and 390.
-- **What a switch adds or removes still moves what is under it**, and
-  that is left alone. Measured live after r20261119-4 (the conductor,
-  1440): the buttons rise 121 px when the agent becomes the app,
-  because the prompt block (its switch, the textarea, the line under
-  it, More settings) is gone and the app's two fields are shorter even
-  in the slot; and they drop 112 px when a webhook becomes a schedule,
-  because the When, At and Time zone row appears. Holding the buttons
-  still through those would mean a 112 px hole under the first row of
-  the default form, and about 170 px of nothing under the app's two
-  fields, on every visit, to spare a one-time move on a switch the user
-  made with the control above it, which stays put. The first draft of
-  the bullet above said the buttons rise by the More settings line
-  alone on the app switch; the live number is 121 px, and the test
-  never asserted otherwise.
+- **A row is one link to the trigger's page**, and has no buttons. Four
+  equal buttons on every row read as four equal choices, and the one
+  that mattered most to a user testing a webhook (what did the agent
+  get?) was in none of them. A forwarding route (I-1360) is a row too,
+  `Webhook to your app`, and its page has its URL, its target, whether a
+  delivery starts the machine, and its deliveries.
+- **Status is a badge, `Active` or `Paused`**, in every surface: the CLI
+  says `pause`/`resume` and prints `active`/`paused` (I-1906, the
+  owner's "Paused everywhere"). A paused trigger's page has a banner
+  that says what paused means for it: a webhook still answers its
+  provider, so the provider does not retry for a day, and records the
+  delivery as skipped; a schedule does not fire, and the times it
+  missed are not run when it resumes.
+- **The page's actions are in its header**: `Run now` on a schedule,
+  `Pause` or `Resume`, `Edit` and `Remove…`. A webhook trigger has no
+  `Run now`: a run with no event is the run the owner could not make
+  sense of. It has `Send test event`, which posts `{"test": true}` to its
+  own URL from the browser (`no-cors`, a plain-text body: the api never
+  carries an event's bytes, I-1248, so the browser uses the door a
+  provider uses), `Test it`, the same as a `curl` to copy, and `Run
+  again with this event` on any run that carried one.
+- **The URL is drawn with its token as dots**, and `Copy` takes the
+  real one. The token is the only secret in it; the rest says which URL
+  it is. `Rotate…` makes a new token and puts the new URL on the
+  clipboard, behind a two-step confirm.
+- **`The agent gets`** prints the line I-1896 adds after the prompt, so
+  a user reads, before the first delivery, what the agent will be told
+  about the event. A schedule's says `Your prompt.`
+- **Runs** is a table: the result as a dot and a word with the agent's
+  summary or the reason under it, who started it (`Webhook`,
+  `Schedule`, `By hand`, `Run again`), when, how long. `Details` opens
+  the event's size and its two files in the machine, the run it
+  duplicated or replays (I-1898), the window and its `repose attach`
+  command, the agent's link (I-931) and the run id. A duplicate's line
+  is "Same event as the run 14m ago", and its `Run again with this
+  event` replays that run's payload, which dedupe never refuses.
+  `Check the gate only` is the dry run, shown where the trigger has a
+  gate.
+- The list and the page poll on the layout's cadence, 10 s in view and
+  60 s hidden (`pollWhileVisible`). A fire is not an op: it never takes
+  `ctx.opBusy`, so Stop, Start and a snapshot stay available while an
+  agent runs.
+- Empty: the `hk-empty-title` `No triggers yet` and one sentence, `A
+  trigger starts an agent when a webhook arrives or at a time you
+  choose, or hands the webhook to your app.`
+- **The form** (`Add trigger` on the list, `Edit` on a page) takes
+  everything `repose triggers add` and `repose webhooks add` take, with
+  the same defaults and refusals. Each choice is a radio list with one
+  line of meaning, as the GitHub access choice on Settings is: `Starts
+  on`, `Then`, `Duplicates` and `If the machine is stopped`. A schedule
+  is built from the six shapes of §6 and the spec and zone are shown
+  before it is made. The prompt is a textarea, or a path in the machine
+  (`--prompt-file`). Agent, working directory, time limit, runs at once,
+  gate, the missed-run switch and `Tell me when a run fails` are under
+  `More options`. Edit shows neither the name nor the door, which do
+  not change.
+- **The control the hand is on never moves when it is switched**
+  (form-shifts, 2026-11-19); what it adds or removes below it moves what
+  is under it, which §3 accepted then for the reason it gives: holding
+  the buttons still would leave a hole under the form on every visit.
 - **The prompt the browser types reaches the machine through the api**
-  (I-1268). The first draft of this section said a browser could not
-  write a prompt and therefore could not make a trigger; the answer is
-  that the text passes through the api without stopping: `prompt` on
-  `POST /projects/:id/triggers`, one unlogged hand-off row between the
-  api's two processes, `WriteTriggerPrompt` to the machine, and the row
-  deleted. The api stores no prompt, so the form can write one and
-  cannot show the one that is there, and it says so where the field is.
-  A machine that is not running takes `--prompt-file`'s half of the
-  field and refuses the other, in the words the CLI refuses it with.
-- `Dry run`, in the row's expansion, takes the admission decision and
-  runs the gate and starts no agent, which is how a gate is written
-  (§7.4).
-- Remove keeps its two-step confirm in the row rather than
-  `ConfirmType`: that control is for an act that cannot be undone
-  (I-680), and a trigger removed can be made again, its prompt file
-  still in the machine. `webhooks` and `secrets` ask the same way.
+  (I-1268): `prompt` on `POST /projects/:id/triggers`, one unlogged
+  hand-off row, `WriteTriggerPrompt`, and the row deleted. The api
+  stores no prompt, so the form can write one and cannot show the one
+  that is there. A machine that is not running takes a path and refuses
+  a written prompt, in the words the CLI refuses it with.
+- Remove keeps its two-step confirm rather than `ConfirmType`: a
+  trigger removed can be made again, its prompt file still in the
+  machine (I-680).
 
 ## 4. Where a trigger lives, and where its prompt does not
 

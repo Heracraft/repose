@@ -161,6 +161,33 @@
 			`Could not run ${name} again.`
 		);
 
+	/**
+	 * Sends `{"test": true}` to the trigger's own URL from the browser, the
+	 * way a provider would, so a dashboard user can test without a
+	 * terminal. The api never carries an event's bytes (I-1248), so the
+	 * browser posts to the door itself. `no-cors` with a plain-text body
+	 * needs no CORS answer from the gateway, and reads no answer either:
+	 * what the gateway said shows as the last delivery, and the run under
+	 * Runs (I-1906).
+	 */
+	async function sendTest() {
+		busy = 'test';
+		try {
+			await fetch(url, {
+				method: 'POST',
+				mode: 'no-cors',
+				headers: { 'Content-Type': 'text/plain' },
+				body: '{"test": true}'
+			});
+			toast.success('Test event sent. Its run shows under Runs.');
+			setTimeout(() => void load(true), 1500);
+		} catch {
+			toast.error(`Could not reach ${name}'s URL.`);
+		} finally {
+			busy = undefined;
+		}
+	}
+
 	async function remove() {
 		busy = 'remove';
 		try {
@@ -278,6 +305,13 @@
 							class="hk-btn-secondary hk-btn-sm"
 							disabled={busy === 'run'}
 							onclick={runNow}>{busy === 'run' ? 'Starting…' : 'Run now'}</button
+						>
+					{:else if t?.kind === 'route' && url}
+						<button
+							type="button"
+							class="hk-btn-secondary hk-btn-sm"
+							disabled={busy === 'test'}
+							onclick={sendTest}>{busy === 'test' ? 'Sending…' : 'Send test event'}</button
 						>
 					{/if}
 					{#if t}
