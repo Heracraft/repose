@@ -30,6 +30,12 @@ type TriggerRun struct {
 	Window      string     `json:"window"`
 	DedupeKey   string     `json:"dedupe_key"`
 	PayloadKept bool       `json:"payload_kept"`
+	// DuplicateOf is, on a duplicate skip, the run that first let the
+	// event in; ReplayOf is the run whose event a fire with payload_run
+	// ran again (I-1898). An api before them sends neither, and --json
+	// passes them on only where the api sent them.
+	DuplicateOf string `json:"duplicate_of,omitempty"`
+	ReplayOf    string `json:"replay_of,omitempty"`
 	// Project is set only by the cross-project listing (`runs --all`).
 	Project    string     `json:"project"`
 	Skips      int        `json:"skips"`
