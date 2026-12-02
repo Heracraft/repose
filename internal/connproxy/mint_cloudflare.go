@@ -21,9 +21,10 @@ import (
 // name the api chose. Never an IP condition: Cloudflare's MCP server
 // refuses IP-filtered tokens. Permission groups are resolved by name from
 // the account's own list at each mint, since their ids are Cloudflare's to
-// change. The handle is the token's id. The guest needs the token itself
-// for wrangler, so it goes back to the api in clear (Plaintext) and is
-// never sealed into a child.
+// change. The handle is the token's id. A grant's token is sealed into
+// its child and stays in the proxy (DECISIONS I-1886); only the api's
+// connect check asks for one in clear (Plaintext). A narrow scope mints
+// just the products it names (I-1912).
 type cloudflareMinter struct{}
 
 func init() { RegisterMinter(connectors.KindCloudflare, cloudflareMinter{}) }

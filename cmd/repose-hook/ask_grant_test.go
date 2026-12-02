@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heracraft/repose/internal/connectors"
 	"github.com/heracraft/repose/internal/guestd/questions"
 )
 
@@ -238,4 +239,21 @@ func openGrantQ(t *testing.T, g *guestSide, scope string) questions.Question {
 	}
 	t.Fatal("the grant ask never reached guestd")
 	return questions.Question{}
+}
+
+// TestCoversNarrow (DECISIONS I-1912): a live narrow grant answers an ask
+// whose parts it holds, in any order or case; one it lacks is asked for.
+func TestCoversNarrow(t *testing.T) {
+	e := connectors.GuestEntry{Kind: connectors.KindCloudflare, Scope: "dns:edit:example.com,workers:edit"}
+	for scope, want := range map[string]bool{
+		"workers:read": true, "Workers:Edit": true, "dns:read:Example.com": true, "workers:edit,dns:edit:example.com": true,
+		"r2:read": false, "dns:edit": false, "viewer": false,
+	} {
+		if got := covers(e, scope); got != want {
+			t.Errorf("%q: %v, want %v", scope, got, want)
+		}
+	}
+	if !covers(connectors.GuestEntry{Kind: connectors.KindCoolify, Scope: "full"}, "full") {
+		t.Error("a preset does not cover itself")
+	}
 }
