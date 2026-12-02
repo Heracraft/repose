@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1266 entries.
+1267 entries.
 
 ## Scope
 
@@ -1296,5 +1296,6 @@ pointer, not a summary.
 - **I-1904** A trigger's prompt reaches its agent from a file the window reads, not inside the tmux command, so every prompt up to the 64 KB cap starts (found while building I-1896, 2026-12-02) — L40681
 - **I-1908** App mode's grant of a machine's own repository is recorded and shown as automatic, never as a standing grant, and each account can turn it off (the owner, 2026-12-02) — amended by I-1910; L40690
 - **I-1910** App mode's automatic GitHub grant is a machine's first hour; after it an agent's ask for its own repository is granted at once; an asked grant lasts 1 hour by default; the history shows one row per machine run (the owner, 2026-12-02) — L40699
-- **I-1912** A grant may name less than a preset: comma-joined `product:access[:resource]` parts, and a Cloudflare grant then holds only those products, DNS on the zones it names (the owner, 2026-12-02) — L40708
+- **I-1912** A grant may name less than a preset: comma-joined `product:access[:resource]` parts, and a Cloudflare grant then holds only those products, DNS on the zones it names (the owner, 2026-12-02) — amended by I-1916; L40708
 - **I-1914** An AWS grant gets credentials the api assumed, never the federation token; a narrow AWS scope is a session policy on the role it rides on (the owner, 2026-12-02) — L40717
+- **I-1916** A narrow grant refused by its provider is checked but never minted again: the refusal is its scope's (2026-12-02) — L40724

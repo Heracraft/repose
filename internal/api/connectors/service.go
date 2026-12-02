@@ -983,6 +983,14 @@ func (s *Service) authFailed(ctx context.Context, connectorID uuid.UUID, grantID
 			return err
 		}
 		if grantID != nil && def.Method == cn.MethodMint {
+			// A narrow grant's refusal is its scope's own: a provider may
+			// answer 401 for a product the token does not hold, and the
+			// token is alive (DECISIONS I-1916).
+			var scope string
+			if s.Pool.QueryRow(ctx, "select scope from connector_grants where id = $1", *grantID).Scan(&scope) == nil && def.IsNarrow(scope) {
+				s.log().Info("narrow grant refused outside its scope", "event", "connector_auth_check", "connector_id", connectorID.String(), "kind", string(r.Kind), "outcome", "narrow")
+				return nil
+			}
 			s.remintGrant(ctx, *grantID)
 		}
 		return nil
