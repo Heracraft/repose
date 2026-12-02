@@ -144,6 +144,9 @@ export interface Me {
 		 * GitHub App acting as the user, or neither. Absent from an api
 		 * before I-1872; login_copy then decides. */
 		mode?: GitHubMode;
+		/** Whether App mode gives each machine its own repository
+		 * without asking (I-1908). Absent from an api before it: on. */
+		automatic?: boolean;
 		/** mode === 'login', kept for one release. A laptop that has
 		 * turned the copy off stays off whatever this says. */
 		login_copy: boolean;
@@ -943,7 +946,7 @@ export interface ConnectorGrant {
 	expires_at: string;
 	ended_at?: string;
 	end_reason?: string;
-	granted_via: 'dashboard' | 'link' | 'cli' | 'standing';
+	granted_via: 'dashboard' | 'link' | 'cli' | 'standing' | 'automatic';
 }
 
 /** A connector as a project's machine has it (GET /projects/:id/connectors). */

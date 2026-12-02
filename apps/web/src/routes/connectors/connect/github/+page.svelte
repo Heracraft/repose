@@ -19,6 +19,7 @@
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import PageShell from '$lib/components/PageShell.svelte';
 	import { HOW } from '$lib/connectorCopy';
+	import { billingStore } from '$lib/billing.svelte';
 	import type { ConnectorKind } from '$lib/api/types';
 
 	const STATE_KEY = 'repose.github.install.state';
@@ -189,7 +190,9 @@
 					</ol>
 					<p class="lede">
 						Once connected, machines use the app for GitHub, acting as you, instead of your
-						<code>gh</code> login.
+						<code>gh</code> login.{billingStore.me?.github?.automatic !== false
+							? ' Each machine can push to its own repository without asking.'
+							: ''}
 					</p>
 					<div class="actions">
 						<button

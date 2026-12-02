@@ -284,7 +284,7 @@ func (s *Service) githubRepos(ctx context.Context, connectorID uuid.UUID) []gith
 // repoIDsFor is the repositories a scope's child is made for: every one
 // the connecting user reaches for viewer, those they can push to for
 // editor (critic cr-cn-more P0-1); only repo when it is set (App mode's
-// default grant, DECISIONS I-1874).
+// automatic grant, DECISIONS I-1874, I-1908).
 func repoIDsFor(repos []github.Repo, scope, repo string) []int64 {
 	var out []int64
 	for _, r := range repos {

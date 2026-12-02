@@ -75,10 +75,12 @@ func gchatJSON(u *store.User) any {
 }
 
 // githubJSON is GET /me's github (DECISIONS I-1340, I-1342, I-1872): the
-// mode the machines use for GitHub; login_copy, kept for one release for
-// a CLI that reads only it, is whether a laptop may copy the gh login;
-// and what GitHub said about the GH_TOKEN the account stored. Never the
-// token, which is a secret and is only ever written.
+// mode the machines use for GitHub; automatic, whether App mode gives
+// each machine its own repository without asking (I-1908); login_copy,
+// kept for one release for a CLI that reads only it, is whether a laptop
+// may copy the gh login; and what GitHub said about the GH_TOKEN the
+// account stored. Never the token, which is a secret and is only ever
+// written.
 func githubJSON(u *store.User) any {
 	var expires any
 	if u.GhTokenExpiresAt != nil {
@@ -88,7 +90,7 @@ func githubJSON(u *store.User) any {
 	if mode == "" {
 		mode = "login"
 	}
-	return map[string]any{"mode": mode, "login_copy": mode == "login", "token_expires_at": expires}
+	return map[string]any{"mode": mode, "automatic": u.GitHubAutomatic, "login_copy": mode == "login", "token_expires_at": expires}
 }
 
 // setGitHubMode is PATCH /me's github mode (DECISIONS I-1872). The App
@@ -110,6 +112,17 @@ func (s *Server) setGitHubMode(ctx context.Context, userID uuid.UUID, mode strin
 		return errf("github_not_connected", "Connect GitHub first, on the Connectors page.")
 	}
 	return errf("invalid", "mode is login, app or none")
+}
+
+// setGitHubAutomatic is PATCH /me's github.automatic (DECISIONS I-1908);
+// the connectors service ends or issues the automatic grants, and without
+// it the switch is only stored.
+func (s *Server) setGitHubAutomatic(ctx context.Context, userID uuid.UUID, on bool) error {
+	if s.d.Connectors != nil {
+		return s.d.Connectors.SetGitHubAutomatic(ctx, userID, on)
+	}
+	_, err := s.d.Pool.Exec(ctx, "update users set github_automatic = $2 where id = $1", userID, on)
+	return err
 }
 
 // pushGitHubToken queues UpdateSecrets for each running project of the
@@ -189,6 +202,9 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 			// LoginCopy is the older switch: true is login, false none
 			// (an account on the App stays there).
 			LoginCopy *bool `json:"login_copy"`
+			// Automatic is whether App mode gives each machine its own
+			// repository without asking (I-1908).
+			Automatic *bool `json:"automatic"`
 			// TokenExpiresAt is what GitHub said about the GH_TOKEN the
 			// client has just stored; null clears it. Only `repose
 			// github setup` sends it, and nothing is refused by it.
@@ -272,6 +288,12 @@ func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	if body.GitHub != nil {
+		// Before the mode, so entering App mode with it off issues nothing.
+		if body.GitHub.Automatic != nil {
+			if err := s.setGitHubAutomatic(r.Context(), u.ID, *body.GitHub.Automatic); err != nil {
+				return err
+			}
+		}
 		mode := ""
 		switch {
 		case body.GitHub.Mode != nil:

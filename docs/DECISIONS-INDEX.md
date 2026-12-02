@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1262 entries.
+1263 entries.
 
 ## Scope
 
@@ -1278,7 +1278,7 @@ pointer, not a summary.
 - **I-1868** Turning Remote Control on answers Claude Code's `Enable Remote Control?` for the user, and a repose-mcp sync never holds its lock across opencode's restart (lb-rc, ENG-330, 2026-11-30) — L40527
 - **I-1870** On a Mac a machine resting as a save keeps its save until it wakes or is destroyed, with no 6-hour limit, as a Linux frozen machine does (the owner's ruling, 2026-12-01; mac-nolimit, launch batch) — L40538
 - **I-1872** GitHub on the machines is one mode per account: the laptop's `gh` login, repose's GitHub App acting as the user, or neither; never two at once (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — L40547
-- **I-1874** The GitHub connector acts as the user who connected it: a GitHub App user access token, narrowed per grant with GitHub's scoped-token endpoint; a machine in App mode pushes to its own project's repository without asking; any member of an organisation may connect its installation as themselves (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — amended by I-1882; L40558
+- **I-1874** The GitHub connector acts as the user who connected it: a GitHub App user access token, narrowed per grant with GitHub's scoped-token endpoint; a machine in App mode pushes to its own project's repository without asking; any member of an organisation may connect its installation as themselves (the owner's rulings, 2026-12-01; gh-mode, ENG-338 part 2) — amended by I-1882; amended by I-1908; L40558
 - **I-1876** Every grant is one tap, Grant or Deny, in every channel, and opens with repose's facts; only a scope its connector marks Confirm is approved on the dashboard (the owner's ruling, option C, 2026-12-01, ENG-287 comment) — L40569
 - **I-1878** A Grafana connector takes one Admin token; repose makes its own Viewer and Editor service accounts (the owner, 2026-12-01) — L40576
 - **I-1880** Connectors and Hosts are places of the dashboard of their own; GitHub access is a section of Connectors; Settings keeps what is set once; a row's hover fill hangs 10px past its text, under a mouse only (the owner, 2026-12-01) — L40581
@@ -1294,3 +1294,4 @@ pointer, not a summary.
 - **I-1898** A duplicate skip names the run that first let its event in, a replay names the run it replays, and every guest skip carries the event's dedupe key (the owner, 2026-12-02) — L40660
 - **I-1906** A trigger has a page of its own, its state is Active or Paused in every surface, and the add form is a set of plain choices (the owner, 2026-12-02) — L40670
 - **I-1904** A trigger's prompt reaches its agent from a file the window reads, not inside the tmux command, so every prompt up to the 64 KB cap starts (found while building I-1896, 2026-12-02) — L40681
+- **I-1908** App mode's grant of a machine's own repository is recorded and shown as automatic, never as a standing grant, and each account can turn it off (the owner, 2026-12-02) — L40690

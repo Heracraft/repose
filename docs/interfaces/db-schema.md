@@ -21,6 +21,9 @@ users        (id pk, logto_sub text unique, handle text unique, email text,
               gh_token_expires_at timestamptz,  -- 0047, I-1342: what GitHub said about the
                                            -- account's GH_TOKEN when it was stored, null when it
                                            -- said nothing; cleared when that secret goes
+              github_mode text not null default 'login',  -- 0067, I-1872: login|app|none
+              github_automatic bool not null default true,  -- 0068, I-1908: whether App mode gives
+                                           -- each machine its own repository without asking
               billing_customer_id text unique,  -- Polar's customer id; was stripe_customer_id (0008, I-289),
                                                -- then paddle_customer_id (0020, I-604)
               billing_anchor timestamptz,   -- signup; unused since I-289, the period is the subscription's
@@ -420,7 +423,7 @@ connector_grants (id pk, connector_id fk, project_id fk, guest_id uuid, scope te
               starts_at, expires_at, ended_at null,
               end_reason text null,              -- expired|revoked|stopped|destroyed|restored|disconnected|replaced
               question_id uuid null,
-              granted_via text,                  -- dashboard|link|cli|standing
+              granted_via text,                  -- dashboard|link|cli|standing|automatic (I-1908)
               sealed_child bytea null, sealed_child_exp null,  -- relayed: the child sealed by the proxy
               mint_count int,                    -- n of the last repose-<connector id>-<grant id>-<n>, counted before the mint
               minted_at null,                    -- when mint_count moved: the sweep leaves that mint ten minutes
@@ -589,7 +592,7 @@ trigger_runs (id pk, project_id fk,              -- one run (0043, I-1256)
                                    -- payload_run is shown as replay_of (I-1898)
               duplicate_of uuid null,  -- on a duplicate skip, the run that first let the
                                        -- event in; the hour's coalesced row keeps the
-                                       -- latest one sent (0068, I-1898). No foreign key,
+                                       -- latest one sent (0069, I-1898). No foreign key,
                                        -- as payload_run has none
               command_id uuid null,   -- the RunTrigger command (idempotency)
               started_at null, finished_at null, created_at)
