@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { TRIGGER_REASONS, eventFiles, eventNote, maskedURL, reasonSentence } from './triggers';
@@ -150,8 +151,13 @@ describe('a webhook URL as the page draws it', () => {
 			/\nfunc webhookURL\(projectID, name, token string\) string \{\n\s*return ([^\n]+)\n\}/
 		)?.[1]
 	};
-	// Tokens of the real length and alphabet (16 bytes, base64url).
-	const tokens = ['q0Zf3x_9-Kp2LmN8vB4wTg', 'AAAAAAAAAAAAAAAAAAAAAA', '_-_-_-_-_-_-_-_-_-_-_-'];
+	// Tokens of the real length and alphabet (16 bytes, base64url): one made
+	// from fixed bytes, so no token-shaped literal sits in the source, and
+	// two at the alphabet's edges.
+	const made = Buffer.from(Uint8Array.from({ length: 16 }, (_, i) => i * 17 + 3)).toString(
+		'base64url'
+	);
+	const tokens = [made, 'AAAAAAAAAAAAAAAAAAAAAA', '_-_-_-_-_-_-_-_-_-_-_-'];
 
 	for (const [who, expr] of Object.entries(builders)) {
 		it(`never holds the token of a URL the ${who} builds`, () => {
