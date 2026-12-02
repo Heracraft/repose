@@ -198,6 +198,7 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 	if !def.ScopeUsable(in.Scope, r.Inputs) {
 		return nil, refuse(http.StatusBadRequest, "invalid", "The "+r.Name+" connector has no "+in.Scope+" scope set up.")
 	}
+	in.Scope = def.CanonicalScope(in.Scope)
 	if in.DurationS == 0 {
 		in.DurationS = cn.DefaultGrantSeconds
 	}

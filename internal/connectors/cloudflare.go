@@ -33,7 +33,10 @@ func init() {
 			{Name: "viewer", Description: "Read Workers, Pages, KV, D1, R2 and DNS"},
 			{Name: "editor", Description: "Deploy Workers and Pages, and change KV, D1, R2 and DNS"},
 		},
-		Inject: Inject{Header: "Authorization", Format: "Bearer %s"},
+		// Narrower than a preset: one product, read or edit, and DNS on
+		// named zones (DECISIONS I-1912).
+		Products: cloudflareProducts,
+		Inject:   Inject{Header: "Authorization", Format: "Bearer %s"},
 		// Listing permission groups needs the token-creating permission
 		// the parent must have, so this proves the account id and the
 		// token together.
@@ -124,6 +127,29 @@ var CloudflarePolicies = map[string][]CloudflarePermission{
 		cfPerm(true, "DNS Write", "DNS Edit"),
 	},
 }
+
+// cloudflareProducts are what a narrow Cloudflare scope names (DECISIONS
+// I-1912). A Cloudflare token reaches a whole account for all of them but
+// DNS, which a token may hold on named zones, so only dns takes a
+// resource: dns:edit:example.com.
+var cloudflareProducts = map[string]NarrowProduct{
+	"workers": {}, "pages": {}, "kv": {}, "d1": {}, "r2": {},
+	"dns": {Resource: "zone", ResourceRe: zoneRe, Fold: true},
+}
+
+// CloudflareProductPerms are each product's read and edit permissions;
+// an edit part gets both.
+var CloudflareProductPerms = map[string][2]CloudflarePermission{
+	"workers": {cfPerm(false, "Workers Scripts Read"), cfPerm(false, "Workers Scripts Write", "Workers Scripts Edit")},
+	"pages":   {cfPerm(false, "Cloudflare Pages Read", "Pages Read"), cfPerm(false, "Pages Write", "Cloudflare Pages Edit")},
+	"kv":      {cfPerm(false, "Workers KV Storage Read"), cfPerm(false, "Workers KV Storage Write", "Workers KV Storage Edit")},
+	"d1":      {cfPerm(false, "D1 Read"), cfPerm(false, "D1 Write", "D1 Edit")},
+	"r2":      {cfPerm(false, "Workers R2 Storage Read"), cfPerm(false, "Workers R2 Storage Write", "Workers R2 Storage Edit")},
+	"dns":     {cfPerm(true, "DNS Read"), cfPerm(true, "DNS Write", "DNS Edit")},
+}
+
+// CloudflareAccountRead is the permission every Cloudflare token carries.
+var CloudflareAccountRead = cloudflareAccountRead
 
 var cfAccountRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 

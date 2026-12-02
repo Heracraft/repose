@@ -7,6 +7,7 @@ import (
 
 	"github.com/heracraft/repose/internal/api/questions"
 	cn "github.com/heracraft/repose/internal/connectors"
+	"github.com/heracraft/repose/internal/db"
 )
 
 // ResolveAsk is a `repose-ask --grant NAME [--scope S] [--for D]` from the
@@ -68,6 +69,17 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 	}
 	if !def.ScopeUsable(scope, r.Inputs) {
 		return unknown, nil
+	}
+	scope = def.CanonicalScope(scope)
+	// Asks add up: a narrow ask on a machine that holds a narrow grant of
+	// the connector asks for both (DECISIONS I-1912).
+	var live string
+	if err := s.Pool.QueryRow(ctx, `select g.scope from connector_grants g join projects p on p.id = g.project_id and p.guest_id = g.guest_id
+		where g.connector_id = $1 and g.project_id = $2 and g.ended_at is null and g.expires_at > $3`, r.ID, projectID, s.now()).Scan(&live); err != nil && !db.IsNoRows(err) {
+		return unknown, err
+	}
+	if u, ok := def.NarrowUnion(live, scope); ok {
+		scope = u
 	}
 	if durationS <= 0 {
 		durationS = cn.DefaultGrantSeconds

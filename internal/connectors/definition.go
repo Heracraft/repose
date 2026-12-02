@@ -25,6 +25,9 @@ type Definition struct {
 	Inputs []Input
 	// Scopes are the named presets, the first the default.
 	Scopes []Scope
+	// Products, for a kind whose grants can be narrower than a preset,
+	// are what a narrow scope may name (DECISIONS I-1912); nil for none.
+	Products map[string]NarrowProduct
 	// Inject is how the proxy (relay) or guestd (direct) adds the
 	// credential to a request.
 	Inject Inject
@@ -181,7 +184,7 @@ func (d *Definition) HasScope(s string) bool {
 			return true
 		}
 	}
-	return false
+	return d.IsNarrow(s)
 }
 
 // ScopeNames lists d's scopes in order.

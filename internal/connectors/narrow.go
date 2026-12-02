@@ -1,0 +1,139 @@
+package connectors
+
+import (
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Narrow scopes (DECISIONS I-1912): a scope may name what a grant reaches
+// instead of a preset (viewer, editor): comma-joined product:access
+// [:resource] parts, access read or edit, like
+// "dns:edit:example.com,workers:read". A kind lists its products, and a
+// product takes a resource only where the provider's token or policy
+// enforces it, so a grant never claims less than it gives.
+
+// Need is one part of a narrow scope.
+type Need struct {
+	Product, Access, Resource string
+}
+
+// String is the part as written: product:access[:resource].
+func (n Need) String() string {
+	if n.Resource == "" {
+		return n.Product + ":" + n.Access
+	}
+	return n.Product + ":" + n.Access + ":" + n.Resource
+}
+
+// NarrowProduct is one product a kind's narrow scope may name.
+type NarrowProduct struct {
+	// Resource names a part's third field ("zone"); "" when the product
+	// takes none, and the part then reaches all of the product.
+	Resource string
+	// ResourceRe checks a resource; ResourceNeeded makes one required.
+	ResourceRe     *regexp.Regexp
+	ResourceNeeded bool
+	// Fold lowercases the resource: a name the provider reads without case.
+	Fold bool
+}
+
+// MaxNeeds bounds a narrow scope's parts.
+const MaxNeeds = 10
+
+// covers reports whether a reaches everything b does: the same product,
+// edit or the same access, and all of it or the same resource.
+func (a Need) covers(b Need) bool {
+	return a.Product == b.Product && (a.Access == "edit" || a.Access == b.Access) && (a.Resource == "" || a.Resource == b.Resource)
+}
+
+// ParseNarrow returns scope's needs, in order and with none another one
+// covers, and their canonical scope; ok is false for anything else.
+func ParseNarrow(scope string, products map[string]NarrowProduct) (needs []Need, canonical string, ok bool) {
+	if len(products) == 0 || scope == "" || len(scope) > 1024 {
+		return nil, "", false
+	}
+	var all []Need
+	for _, part := range strings.Split(scope, ",") {
+		f := strings.Split(strings.TrimSpace(part), ":")
+		if len(f) < 2 || len(f) > 3 {
+			return nil, "", false
+		}
+		n := Need{Product: strings.ToLower(f[0]), Access: strings.ToLower(f[1])}
+		if len(f) == 3 {
+			n.Resource = f[2]
+		}
+		p, known := products[n.Product]
+		if !known || (n.Access != "read" && n.Access != "edit") {
+			return nil, "", false
+		}
+		if p.Fold {
+			n.Resource = strings.ToLower(n.Resource)
+		}
+		switch {
+		case n.Resource == "" && p.ResourceNeeded:
+			return nil, "", false
+		case n.Resource != "" && (p.Resource == "" || p.ResourceRe == nil || !p.ResourceRe.MatchString(n.Resource)):
+			return nil, "", false
+		}
+		all = append(all, n)
+	}
+	if len(all) == 0 || len(all) > MaxNeeds {
+		return nil, "", false
+	}
+	for i, n := range all {
+		covered := false
+		for j, m := range all {
+			if i != j && m.covers(n) && (!n.covers(m) || j < i) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			needs = append(needs, n)
+		}
+	}
+	sort.Slice(needs, func(i, j int) bool {
+		a, b := needs[i], needs[j]
+		if a.Product != b.Product {
+			return a.Product < b.Product
+		}
+		if a.Resource != b.Resource {
+			return a.Resource < b.Resource
+		}
+		return a.Access < b.Access
+	})
+	parts := make([]string, len(needs))
+	for i, n := range needs {
+		parts[i] = n.String()
+	}
+	return needs, strings.Join(parts, ","), true
+}
+
+// IsNarrow reports whether s is a narrow scope of d.
+func (d *Definition) IsNarrow(s string) bool {
+	_, _, ok := ParseNarrow(s, d.Products)
+	return ok
+}
+
+// CanonicalScope is s as the api stores it: a narrow scope in its
+// canonical form, anything else as it is.
+func (d *Definition) CanonicalScope(s string) string {
+	if _, c, ok := ParseNarrow(s, d.Products); ok {
+		return c
+	}
+	return s
+}
+
+// NarrowUnion is a and b's needs together, canonical, when both are
+// narrow scopes of d: asks add up on a machine (DECISIONS I-1912).
+func (d *Definition) NarrowUnion(a, b string) (string, bool) {
+	if !d.IsNarrow(a) || !d.IsNarrow(b) {
+		return "", false
+	}
+	_, c, ok := ParseNarrow(a+","+b, d.Products)
+	return c, ok
+}
+
+// zoneRe is a DNS zone name: labels of letters, digits and hyphens.
+var zoneRe = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
