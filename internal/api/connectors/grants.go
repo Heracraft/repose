@@ -494,6 +494,7 @@ func (s *Service) endGrants(ctx context.Context, reason, where string, args ...a
 		s.log().Info("connector grant ended", "event", "connector_grant_end", "grant_id", g.ID.String(), "connector_id", g.ConnectorID.String(), "project_id", g.ProjectID.String(), "reason", reason)
 		s.revokeHandles(ctx, g.ConnectorID, g.Kind, g.Parent, "grant_id = $1", g.ID)
 		s.dropChildren(ctx, g.ID)
+		awsCreds.forget(g.ID)
 		projects[g.ProjectID] = true
 	}
 	if reason == cn.EndStopped || reason == cn.EndDestroyed || reason == cn.EndRestored {

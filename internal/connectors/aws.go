@@ -4,10 +4,13 @@ import "regexp"
 
 // AWS: federated (proposal §11.3). The account's IAM trusts repose's
 // issuer, https://id.repose.run, with one role per scope pinned to that
-// scope's `sub` (DECISIONS I-1854). Nothing secret is stored. The guest
-// gets a federation token file and stable env; the shim starts AWS's
-// SigV4 proxy for the managed AWS MCP Server, signing with the federated
-// credentials. No connector proxy.
+// scope's `sub` (DECISIONS I-1854). Nothing secret is stored. The api
+// assumes the role itself, with a session policy for a narrow scope, and
+// the machine gets only those credentials, for an hour, refreshed every 30
+// minutes: a config whose credential_process reads them, never the
+// federation token that could assume the whole role (I-1914). The shim
+// starts AWS's SigV4 proxy for the managed AWS MCP Server, which reads the
+// same config. No connector proxy.
 func init() {
 	register(&Definition{
 		Kind:      KindAWS,
@@ -25,10 +28,14 @@ func init() {
 			// PowerUserAccess: every service but IAM, across the account.
 			{Name: "editor", Description: "What the editor role allows", Confirm: true},
 		},
+		// Narrower than a role: products, read or edit, on one resource
+		// or every one, as a session policy (DECISIONS I-1914).
+		Products:    awsNarrowProducts(),
+		NarrowCheck: awsFits,
+		NarrowBase:  awsBase,
 		Env: []EnvVar{
-			{Name: "AWS_ROLE_ARN", Value: "{role_arn}"},
-			{Name: "AWS_WEB_IDENTITY_TOKEN_FILE", Value: "{file}"},
-			{Name: "AWS_ROLE_SESSION_NAME", Value: "{session}"},
+			{Name: "AWS_CONFIG_FILE", Value: "{dir}/" + AWSConfigFile},
+			{Name: "AWS_SDK_LOAD_CONFIG", Value: "1"},
 			{Name: "AWS_REGION", Value: "{input:region}"},
 		},
 		Local: &Local{

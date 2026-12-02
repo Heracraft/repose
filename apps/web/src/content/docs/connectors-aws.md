@@ -28,9 +28,11 @@ order: 14.225
 
 `viewer` and `editor`. A `viewer` grant can't use the `editor` role.
 
+An agent can ask for less: `read` or `edit` of `s3`, `lambda`, `logs`, `dynamodb`, `sqs`, `ecr` or `cloudwatch`, on every resource or one, like `s3:edit:my-bucket/uploads` or `lambda:read:deploy-fn`. The grant then holds only those actions.
+
 ## What the agents see
 
-- The AWS SDKs and the `aws` CLI use the grant: the AWS environment variables are set on the machine.
+- The AWS SDKs and the `aws` CLI use the grant's credentials, which last an hour at most and renew while the grant lasts. The token that can assume your role never reaches the machine.
 - The [AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.md), signed as the grant's role.
 
 A secret named `AWS_ACCESS_KEY_ID` comes before the grant, as it does for any AWS tool. With two AWS connectors, the one marked **Default for command-line tools** sets the environment.

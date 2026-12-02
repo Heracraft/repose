@@ -15,7 +15,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 
@@ -45,6 +47,10 @@ type Call struct {
 	Sub     string
 	OK      bool
 	Code    string
+	// Policy is the session policy the call carried, "" for none;
+	// Seconds its DurationSeconds (DECISIONS I-1914).
+	Policy  string
+	Seconds int
 }
 
 // New starts a fake STS; jwksClient fetches the issuer's JWKS (nil uses
@@ -129,7 +135,11 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role, tok := r.Form.Get("RoleArn"), r.Form.Get("WebIdentityToken")
-	c := Call{RoleArn: role}
+	secs, _ := strconv.Atoi(r.Form.Get("DurationSeconds"))
+	if secs == 0 {
+		secs = 3600
+	}
+	c := Call{RoleArn: role, Policy: r.Form.Get("Policy"), Seconds: secs}
 	f.mu.Lock()
 	trust, ok := f.roles[role]
 	f.mu.Unlock()
@@ -153,7 +163,9 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	c.OK = true
 	f.mu.Lock()
 	f.calls = append(f.calls, c)
+	n := len(f.calls)
 	f.mu.Unlock()
 	w.Header().Set("Content-Type", "text/xml")
-	_, _ = fmt.Fprintf(w, `<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><SubjectFromWebIdentityToken>%s</SubjectFromWebIdentityToken><Credentials><AccessKeyId>ASIAFAKE</AccessKeyId><SecretAccessKey>fake</SecretAccessKey><SessionToken>fake</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`, sub)
+	exp := time.Now().Add(time.Duration(secs) * time.Second).UTC().Format(time.RFC3339)
+	_, _ = fmt.Fprintf(w, `<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><SubjectFromWebIdentityToken>%s</SubjectFromWebIdentityToken><Credentials><AccessKeyId>ASIAFAKE%d</AccessKeyId><SecretAccessKey>fake</SecretAccessKey><SessionToken>fake</SessionToken><Expiration>%s</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`, sub, n, exp)
 }

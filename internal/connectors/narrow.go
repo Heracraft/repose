@@ -110,19 +110,42 @@ func ParseNarrow(scope string, products map[string]NarrowProduct) (needs []Need,
 	return needs, strings.Join(parts, ","), true
 }
 
+// Narrow parses s as d's narrow scope: its needs and canonical form, ok
+// false for anything else, the kind's own check included.
+func (d *Definition) Narrow(s string) ([]Need, string, bool) {
+	needs, c, ok := ParseNarrow(s, d.Products)
+	if !ok || (d.NarrowCheck != nil && !d.NarrowCheck(needs)) {
+		return nil, "", false
+	}
+	return needs, c, true
+}
+
 // IsNarrow reports whether s is a narrow scope of d.
 func (d *Definition) IsNarrow(s string) bool {
-	_, _, ok := ParseNarrow(s, d.Products)
+	_, _, ok := d.Narrow(s)
 	return ok
 }
 
 // CanonicalScope is s as the api stores it: a narrow scope in its
 // canonical form, anything else as it is.
 func (d *Definition) CanonicalScope(s string) string {
-	if _, c, ok := ParseNarrow(s, d.Products); ok {
+	if _, c, ok := d.Narrow(s); ok {
 		return c
 	}
 	return s
+}
+
+// NarrowBaseOf is the preset narrow scope s rides on, "" when d names
+// none or s is not narrow (DECISIONS I-1914).
+func (d *Definition) NarrowBaseOf(s string) string {
+	if d.NarrowBase == nil {
+		return ""
+	}
+	needs, _, ok := d.Narrow(s)
+	if !ok {
+		return ""
+	}
+	return d.NarrowBase(needs)
 }
 
 // NarrowUnion is a and b's needs together, canonical, when both are
@@ -131,7 +154,7 @@ func (d *Definition) NarrowUnion(a, b string) (string, bool) {
 	if !d.IsNarrow(a) || !d.IsNarrow(b) {
 		return "", false
 	}
-	_, c, ok := ParseNarrow(a+","+b, d.Products)
+	_, c, ok := d.Narrow(a + "," + b)
 	return c, ok
 }
 
