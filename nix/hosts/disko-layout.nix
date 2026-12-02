@@ -103,6 +103,20 @@ let
     # it wipes the disk we resolved, never a sibling.
     disk=$(readlink -f "${osDevice}")
     echo "repose: wiping the os disk $disk before partitioning"
+    # Each old partition's own signatures first. The disk-level wipe below
+    # removes the partition table and leaves the filesystems inside it, and
+    # a new partition that starts where an old one did finds the old
+    # superblock: the format step reads a TYPE, skips mkfs, and the mount
+    # fails. The Ubuntu 24.04 image of 2026-12 does exactly that to
+    # disk-os-root (2026-12-02, an AMD test VM: "mount: /mnt: wrong fs type
+    # ... on /dev/nvme0n1p2", with no mkfs.ext4 before it; DECISIONS I-1894).
+    # lsblk and not a glob: disko runs this with globbing off.
+    lsblk -nrpo NAME,TYPE "$disk" | while read -r part kind; do
+      if [ "$kind" = part ]; then
+        echo "repose: wiping signatures on $part"
+        wipefs --all --force "$part" >/dev/null 2>&1 || true
+      fi
+    done
     sgdisk --zap-all "$disk" >/dev/null
     wipefs --all --force "$disk" >/dev/null 2>&1 || true
     partprobe "$disk" || true
