@@ -396,7 +396,9 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		resp := cpc.MintResponse{Handle: m.Handle, TokenExpires: now.Unix() + req.SecondsToLive}
-		if req.Kind == string(connectors.KindGrafana) {
+		if !req.Plaintext {
+			// As the proxy: the token sealed into a child unless the api
+			// asks for it in clear (Cloudflare's check child).
 			inj := p.Inject
 			inj.Token = m.Token
 			d := f.child(req.Binding, req.Exp, p.Upstream, inj)

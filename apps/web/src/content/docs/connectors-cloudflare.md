@@ -1,12 +1,12 @@
 ---
 title: Cloudflare connector
-description: Let agents use Cloudflare with a token repose makes for each grant, narrowed to its scope and deleted when the grant ends.
+description: Let agents use Cloudflare with a token repose makes for each grant, narrowed to its scope, kept outside the machine and deleted when the grant ends.
 section: Using repose
 parent: connectors
 order: 14.22
 ---
 
-You give repose one Cloudflare token that can create tokens. That token is as strong as an account owner's key. It stays sealed outside the machine. For each grant, repose makes a new token narrowed to the grant's scope, puts it on the machine, and deletes it when the grant ends.
+You give repose one Cloudflare token that can create tokens. It is as strong as an account owner's key. For each grant, repose makes a new token narrowed to the grant's scope and deletes it when the grant ends. Neither token enters the machine: repose adds the grant's token to each call on the way out.
 
 ## Connect
 
@@ -31,7 +31,7 @@ You give repose one Cloudflare token that can create tokens. That token is as st
 
 ## What the agents see
 
-- `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set on the machine, so `wrangler` uses the grant.
-- Cloudflare's own [MCP server](https://github.com/cloudflare/mcp), with the grant's token.
+- Cloudflare's API, its own [MCP server](https://github.com/cloudflare/mcp) and `wrangler`, all with the grant's token. A script calls the API at `$CLOUDFLARE_API_BASE_URL`.
+- `wrangler tail`, `wrangler dev --remote` and R2's S3 endpoint don't work yet.
 
 With two Cloudflare connectors, the one marked **Default for command-line tools** sets the environment.

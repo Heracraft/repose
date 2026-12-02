@@ -235,8 +235,9 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 		return
 	}
 	// 7. The upstream is the sealed base URL; the guest names only the
-	// path appended to it.
-	u, _ := url.Parse(c.Upstream) // OpenChild checked it is an https base URL
+	// path appended to it. Cloudflare's MCP path goes to its MCP server's
+	// own host, fixed in code (DECISIONS I-1886).
+	u, _ := url.Parse(connectors.RelayOrigin(c.Upstream, sub)) // OpenChild checked it is an https base URL; RelayOrigin's own is one
 	host := u.Hostname()
 	escSub := "/" + strings.TrimPrefix(strings.TrimPrefix(r.URL.EscapedPath(), cpc.RequestPathPrefix+connID), "/")
 	base := strings.TrimSuffix(u.Path, "/")

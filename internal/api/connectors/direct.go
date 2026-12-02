@@ -41,16 +41,6 @@ type childValue struct {
 	Repositories []string `json:"repositories,omitempty"`
 }
 
-// mintTTL is how long a Cloudflare child lives: the grant's whole life,
-// so its env value changes once per grant (DECISIONS I-1860).
-func (s *Service) mintTTL(g *grant) int64 {
-	ttl := int64(g.ExpiresAt.Sub(s.now()).Seconds())
-	if ttl < 60 {
-		ttl = 60
-	}
-	return ttl
-}
-
 // mintDirect makes a direct grant's child and stores it. A failure leaves
 // the grant pending for the tick; a provider refusal of the installation
 // or the parent marks the connector broken.
@@ -92,23 +82,6 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 		}
 		val = childValue{Token: tok.Token, Repositories: repoNames(repos, ids)}
 		handle, expires = githubHandle(tok.Token, tok.ExpiresAt), tok.ExpiresAt
-	case cn.KindCloudflare:
-		if s.Proxy == nil {
-			s.setPending(ctx, g, cn.ErrProxyUnreachable)
-			return
-		}
-		res, err := s.Proxy.Mint(ctx, cpc.MintRequest{Parent: g.Parent, Kind: string(g.Kind), Scope: g.Scope, Name: name,
-			SecondsToLive: s.mintTTL(g), Binding: s.binding(g), Exp: s.childExp(g), Plaintext: true})
-		if err != nil {
-			s.credFailed(ctx, g, err)
-			return
-		}
-		if res.PlaintextToken == "" || res.Handle == "" {
-			s.setPending(ctx, g, "proxy_error")
-			return
-		}
-		val = childValue{Token: res.PlaintextToken}
-		handle, expires = res.Handle, time.Unix(res.TokenExpires, 0)
 	default:
 		s.setPending(ctx, g, "proxy_error")
 		return
@@ -168,10 +141,6 @@ func (s *Service) revokeUnstored(ctx context.Context, g *grant, handle, token st
 	case cn.KindGitHub:
 		if s.GitHub != nil {
 			_ = s.GitHub.Revoke(ctx, token)
-		}
-	case cn.KindCloudflare:
-		if s.Proxy != nil {
-			_, _ = s.Proxy.Revoke(ctx, cpc.RevokeRequest{Parent: g.Parent, Kind: string(g.Kind), Handles: []string{handle}})
 		}
 	}
 }

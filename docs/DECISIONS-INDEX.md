@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1252 entries.
+1254 entries.
 
 ## Scope
 
@@ -542,7 +542,7 @@ pointer, not a summary.
 - **I-490** The personal layer: an account's machine.nix on every machine, applied without asking and never holding a machine up — 2026-10-04; amended by I-519; L12461
 - **I-480** One machine holds several checkouts: `repose run --on PROJECT` — 2026-10-04; amended by I-509; amended by I-618; L12585
 - **I-484** A command that worked says what happened and stops; the next command is for failures and refusals — 2026-10-04; amended by I-570; L12624
-- **I-485** Trust the reader: say what is true, where they look for it, once, and stop — 2026-10-04; L12689
+- **I-485** Trust the reader: say what is true, where they look for it, once, and stop — 2026-10-04; amended by I-1888; L12689
 - **I-481** One opencode plugin serves version 1 and OpenCode 2, and a base replaces only its own earlier copies — 2026-10-04; amended by I-1050; L12754
 - **I-482** herdr is documented, not packaged, and gets no boot unit — 2026-10-04; superseded by I-501; L12801
 - **I-487** The guest's Codex is a complete Codex package — 2026-10-04; amended by I-495; amended by I-547; L12826
@@ -1270,7 +1270,7 @@ pointer, not a summary.
 - **I-1850** No OAuth reaches an agent: agents see only the shim; 404 on OAuth discovery paths in guestd and the proxy; no provider 401 or `WWW-Authenticate` passed through; the plain errors of proposal §8.3; the per-agent test at every agent bump (owner ruling 7, 2026-11-30) — L40487
 - **I-1852** Grants: `repose-ask --grant`, the `grant` question kind and exit 8; one tap for a repeat and a dashboard confirm for a first or wider grant; grants end at `repose stop`; standing grants per project and scope; account-wide by default with a project list (owner rulings 9, 2026-11-30, built as the recommended default) — amended by I-1876; amended by I-1884; L40492
 - **I-1854** repose is an OIDC issuer at `https://id.repose.run`: RS256 with a Key Vault key, signing in the api; `sub = repose:connector:<id>:scope:<scope>`, one role, credential or principal per scope; tokens of 1 h pushed every 30 min (2026-11-30, critic F1) — L40496
-- **I-1856** Minting: once per grant and before expiry only, each mint uniquely named (`repose-<grant id>-<n>`) and recorded by handle, stored and re-pushed, every handle revoked at the grant's end, swept daily; Grafana and Cloudflare mint on the proxy from a sealed parent; GitHub mints in the api with repose's App key (2026-11-30, critic F4) — amended by I-1874; L40503
+- **I-1856** Minting: once per grant and before expiry only, each mint uniquely named (`repose-<grant id>-<n>`) and recorded by handle, stored and re-pushed, every handle revoked at the grant's end, swept daily; Grafana and Cloudflare mint on the proxy from a sealed parent; GitHub mints in the api with repose's App key (2026-11-30, critic F4) — amended by I-1874; amended by I-1886; L40503
 - **I-1858** Static tokens are relayed sealed (Coolify); self-hosted URLs follow the old proposal's §8.3; the proxy dials through `notify/egress.go`'s public-only dialer and follows no redirect (2026-11-30) — L40508
 - **I-1860** `UpdateConnectors` and `WriteConnectors` deliver the whole set; connector env carries stable values only and joins the file `BASH_ENV` loads, a named secret of the same name winning; one env default per kind; GitHub sets no `GH_TOKEN` and answers git through a helper scoped to its installation (2026-11-30, critic F14) — L40513
 - **I-1862** The seven connectors, the slices that build them, and the per-account gate `connectors_not_enabled` until slice D closes (owner ruling 8, 2026-11-30) — L40518
@@ -1284,4 +1284,5 @@ pointer, not a summary.
 - **I-1880** Connectors and Hosts are places of the dashboard of their own; GitHub access is a section of Connectors; Settings keeps what is set once; a row's hover fill hangs 10px past its text, under a mouse only (the owner, 2026-12-01) — L40581
 - **I-1882** A GitHub grant reaches the project's own repository, a machine with no GitHub remote gets nothing without asking, and one grant GitHub refuses never breaks the connector (the owner, 2026-12-02) — L40590
 - **I-1884** A destroyed project keeps its name in a connector's grant history, and its standing grant leaves the connector (the owner, 2026-12-02) — L40598
-- **I-1888** The public docs are a short page per task, the dashboard way beside the command (`::: tabs`), held by a 1,300-word page and 60-word paragraph budget; config folds into machine, two tutorials cut, Your own hardware moves up, Secrets follows Connectors (the owner, 2026-12-02) — L40604
+- **I-1886** A Cloudflare grant never puts a token on the machine: the minted token stays in the connector proxy, as Grafana's, and wrangler reaches the API through the relay (the owner, 2026-12-02) — L40604
+- **I-1888** The public docs are a short page per task, the dashboard way beside the command, held there by a page and paragraph budget (the owner, 2026-12-02) — L40610
