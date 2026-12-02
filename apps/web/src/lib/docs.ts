@@ -135,21 +135,30 @@ export function highlightNix(code: string): string {
 /**
  * A shell block. When some lines start with `$ `, those are commands and the
  * rest is their output: the prompt and the output are dimmed and left out of
- * the copy. Otherwise every line is a command.
+ * the copy. A command line that ends in `\` goes on to the next line, which is
+ * still the command. Otherwise every line is a command.
  */
 export function renderShell(code: string): { html: string; copy: string } {
 	const lines = code.split('\n');
 	if (!lines.some((l) => l.startsWith('$ '))) return { html: highlight(code, 'shell'), copy: code };
+	let cont = false;
+	const kinds = lines.map((l) => {
+		const command = l.startsWith('$ ') || cont;
+		cont = command && l.endsWith('\\');
+		return command;
+	});
 	const html = lines
-		.map((l) =>
+		.map((l, i) =>
 			l.startsWith('$ ')
 				? `<span class="prompt">$ </span>${highlight(l.slice(2), 'shell')}`
-				: l && `<span class="output">${escapeHTML(l)}</span>`
+				: kinds[i]
+					? highlight(l, 'shell')
+					: l && `<span class="output">${escapeHTML(l)}</span>`
 		)
 		.join('\n');
 	const copy = lines
-		.filter((l) => l.startsWith('$ '))
-		.map((l) => l.slice(2))
+		.filter((_, i) => kinds[i])
+		.map((l) => (l.startsWith('$ ') ? l.slice(2) : l))
 		.join('\n');
 	return { html, copy };
 }
@@ -236,10 +245,59 @@ function headingText(html: string): string {
 
 export { NOBREAK_MAX } from './codespan';
 
+/**
+ * Two ways to do one task, side by side: a ::: tabs block whose panes open
+ * with "=== Dashboard" and "=== CLI". Each pane is markdown. The first pane
+ * shows, so the order is the default; DocPage switches one block per click.
+ * /docs/<slug>.md keeps the block as written.
+ */
+const TABS = /^::: tabs\n([\s\S]*?)\n:::(?:\n|$)/;
+const tabsExtension = {
+	name: 'tabs',
+	level: 'block' as const,
+	start(src: string) {
+		return src.match(/^::: tabs$/m)?.index;
+	},
+	tokenizer(
+		this: { lexer: { blockTokens(src: string, tokens: Tokens.Generic[]): Tokens.Generic[] } },
+		src: string
+	) {
+		const m = TABS.exec(src);
+		if (!m) return;
+		const panes = m[1]
+			.split(/^=== /m)
+			.filter((p) => p.trim())
+			.map((p) => {
+				const nl = p.indexOf('\n');
+				const label = (nl === -1 ? p : p.slice(0, nl)).trim();
+				return { label, tokens: this.lexer.blockTokens(nl === -1 ? '' : p.slice(nl + 1), []) };
+			});
+		return { type: 'tabs', raw: m[0], panes };
+	},
+	renderer(this: { parser: { parse(t: Tokens.Generic[]): string } }, token: Tokens.Generic) {
+		const panes = token.panes as { label: string; tokens: Tokens.Generic[] }[];
+		const key = (l: string) => l.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+		const tabs = panes
+			.map(
+				(p, i) =>
+					`<button type="button" role="tab" class="tab" data-tab="${key(p.label)}" aria-selected="${i === 0}">${escapeHTML(p.label)}</button>`
+			)
+			.join('');
+		const bodies = panes
+			.map(
+				(p, i) =>
+					`<div class="tab-pane" role="tabpanel" data-pane="${key(p.label)}"${i === 0 ? '' : ' hidden'}>${this.parser.parse(p.tokens)}</div>`
+			)
+			.join('');
+		return `<div class="tabs"><div class="tab-list" role="tablist">${tabs}</div>${bodies}</div>\n`;
+	}
+};
+
 function render(body: string): { html: string; headings: DocHeading[] } {
 	const headings: DocHeading[] = [];
 	const seen = new Map<string, number>();
 	const marked = new Marked({
+		extensions: [tabsExtension],
 		renderer: {
 			heading(
 				this: { parser: { parseInline(t: Tokens.Generic[]): string } },
@@ -319,7 +377,10 @@ export function docBySlug(slug: string): Doc | undefined {
 export const MOVED: Record<string, string> = {
 	'tutorial-your-chrome': 'your-chrome', // DECISIONS I-316
 	quickstart: 'index', // the overview is the Quickstart
-	pricing: 'billing' // plans and prices are on Plans and billing
+	pricing: 'billing', // plans and prices are on Plans and billing
+	config: 'machine', // the docs trim folded Configuration into The machine
+	'tutorial-conductor': 'run-and-attach', // the swarm tutorial was cut (docs trim)
+	'tutorial-git-workflow': 'tutorial-git' // cut with it
 };
 
 export function movedDoc(slug: string): string | undefined {

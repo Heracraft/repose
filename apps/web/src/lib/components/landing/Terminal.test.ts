@@ -29,7 +29,7 @@ describe('the hero terminal', () => {
 	});
 
 	it('fails loudly when the section loses its blocks', () => {
-		expect(() => parseSession('## 4. Let it loose\n\nNo code here.\n')).toThrow();
+		expect(() => parseSession('## 3. Hand it a task\n\nNo code here.\n')).toThrow();
 		expect(() => parseSession('# Nothing\n')).toThrow();
 	});
 });

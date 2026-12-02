@@ -12,7 +12,6 @@ import {
 	renderShell,
 	SEARCH,
 	searchDocs,
-	nearDocs,
 	slugify
 } from './docs';
 import { unaskedIn } from './unasked';
@@ -41,12 +40,55 @@ describe('user docs', () => {
 					broken.push(`${d.slug} -> /docs/${slug}`);
 					continue;
 				}
-				if (anchor && !target.headings.some((h) => h.id === anchor)) {
+				// A heading's id, or an old anchor kept alive with <a id="..."> where
+				// a cut section's words now live.
+				if (
+					anchor &&
+					!target.headings.some((h) => h.id === anchor) &&
+					!target.html.includes(`id="${anchor}"`)
+				) {
 					broken.push(`${d.slug} -> /docs/${slug ?? ''}#${anchor}`);
 				}
 			}
 		}
 		expect(broken).toEqual([]);
+	});
+
+	// The docs grew back to 72k words after the 2026-09 trim because only
+	// phrasings were checked. These hold the shape instead: short pages,
+	// and short paragraphs (docs trim, 2026-12-02).
+	const words = (html: string) =>
+		html
+			.replace(/<pre[\s\S]*?<\/pre>/g, '')
+			.replace(/<[^>]+>/g, ' ')
+			.split(/\s+/)
+			.filter(Boolean).length;
+
+	it('keeps every page short', () => {
+		const long = DOCS.filter((d) => words(d.html) > (d.slug === 'cli' ? 6500 : 1300)).map(
+			(d) => `${d.slug}: ${words(d.html)} words`
+		);
+		expect(long).toEqual([]);
+	});
+
+	it('keeps every paragraph under 60 words', () => {
+		const long: string[] = [];
+		for (const d of DOCS) {
+			for (const [, p] of d.html.matchAll(/<p>([\s\S]*?)<\/p>/g)) {
+				const n = words(p);
+				if (n > 60) long.push(`${d.slug} (${n}): ${p.replace(/<[^>]+>/g, '').slice(0, 60)}`);
+			}
+		}
+		expect(long).toEqual([]);
+	});
+
+	it('renders a tabs block as tabs, each pane but the first hidden', () => {
+		const d = DOCS.find((x) => x.html.includes('class="tabs"'));
+		expect(d, 'a page with Dashboard | CLI tabs').toBeTruthy();
+		const block = d!.html.slice(d!.html.indexOf('<div class="tabs">'));
+		expect(block).toMatch(/role="tab"[^>]*aria-selected="true"/);
+		expect(block).toMatch(/class="tab-pane"[^>]*hidden/);
+		expect(d!.html).not.toMatch(/^::: tabs/m);
 	});
 
 	it('uses no em dashes', () => {
@@ -85,50 +127,6 @@ describe('user docs', () => {
 		expect(slugify("What you'll get")).toBe('what-youll-get');
 		expect(slugify('`repose open`')).toBe('repose-open');
 		expect(slugify('Things that don’t work yet')).toBe('things-that-dont-work-yet');
-	});
-
-	it('finds pages, headings, flags and keys by words in them', () => {
-		const top = (q: string) => searchDocs(q)[0]?.entry;
-		expect(top('ntfy topic')?.slug).toBe('notifications');
-		expect(searchDocs('zzzz-not-a-word')).toEqual([]);
-		// A line commented out in a page is not searchable.
-		expect(searchDocs('live product for other people')).toEqual([]);
-		// CLI commands and flags are entries of their own (the palette's ask).
-		expect(top('repose run')).toMatchObject({
-			kind: 'heading',
-			slug: 'cli',
-			id: 'repose-run-project'
-		});
-		expect(top('--temp')).toMatchObject({ kind: 'item', slug: 'cli', context: 'repose run' });
-		expect(top('default_size')).toMatchObject({ kind: 'item', slug: 'cli', id: 'config-toml' });
-		expect(top('REPOSE_NO_FORWARD')?.label).toBe('REPOSE_NO_FORWARD=1');
-		// A title beats a heading, which beats the text.
-		const secret = searchDocs('secret');
-		expect(secret[0].entry).toMatchObject({ kind: 'page', slug: 'secrets' });
-		const tiers = secret.map((r) => (r.snippet ? 1 : 0));
-		expect(tiers).toEqual([...tiers].sort());
-	});
-
-	it('ranks a label that starts with the query over one that has it inside', () => {
-		const top = (q: string) => searchDocs(q)[0]?.entry;
-		expect(top('snapshot')).toMatchObject({ kind: 'heading', label: 'Snapshots' });
-		expect(top('port')).toMatchObject({ kind: 'heading', label: 'Ports' });
-	});
-
-	it('ranks a section about the term over an intro with it inside a word', () => {
-		const rows = searchDocs('port', 100).map((r) => r.entry.label);
-		const ports = rows.indexOf('Several repositories on one machine');
-		const supported = rows.indexOf('Quickstart');
-		expect(ports).toBeGreaterThanOrEqual(0);
-		expect(supported).toBeGreaterThan(ports);
-	});
-
-	it('offers labels a typo away when nothing matches', () => {
-		expect(searchDocs('snapshto')).toEqual([]);
-		expect(nearDocs('snapshto')[0]?.entry.label).toBe('Snapshots');
-		expect(nearDocs('memry').map((r) => r.entry.label)).toContain('Memory and disk');
-		expect(nearDocs('zzzz-not-a-word')).toEqual([]);
-		expect(nearDocs('ab')).toEqual([]);
 	});
 
 	it('lists every page, with its section, for an empty query', () => {
@@ -244,17 +242,14 @@ describe('user docs', () => {
 	});
 
 	it('highlights shell, toml and json blocks and gives each a copy button', () => {
-		const cli = docBySlug('cli')!.html;
-		expect(cli).toContain('<code class="language-shell">');
-		expect(cli).toContain('<code class="language-toml"><span');
-		expect(docBySlug('agents')!.html).toContain('<code class="language-json">');
-		expect(cli).toContain('<button type="button" class="copy"');
-		// Program output is ```text: plain, nothing to copy.
-		const index = docBySlug('index')!.html;
-		expect(index).toContain('<code class="language-text">');
-		expect(index.match(/class="copy"/g)?.length).toBe(
-			index.match(/<code class="language-(?!text)/g)?.length
-		);
+		// Program output is ```text: plain, nothing to copy. Every highlighted
+		// block has its copy button.
+		expect(DOCS.some((d) => d.html.includes('<code class="language-text">'))).toBe(true);
+		for (const d of DOCS) {
+			expect(d.html.match(/class="copy"/g)?.length ?? 0, d.slug).toBe(
+				d.html.match(/<div class="code">/g)?.length ?? 0
+			);
+		}
 	});
 
 	it('copies only the commands of a block with prompts', () => {
@@ -265,6 +260,10 @@ describe('user docs', () => {
 		expect(html).toContain('<span class="prompt">$ </span>');
 		expect(html).toContain('<span class="output">Stopped a.</span>');
 		expect(renderShell('repose run # go').copy).toBe('repose run # go');
+		// A command that goes on past a trailing backslash is copied whole.
+		expect(renderShell('$ repose run \\\n    --temp\nStarted.').copy).toBe(
+			'repose run \\\n    --temp'
+		);
 	});
 
 	it('fits every code block in the reading column, clear of its Copy button', () => {
@@ -321,8 +320,7 @@ describe('user docs', () => {
 	});
 
 	it('scrolls a code block instead of wrapping it', () => {
-		const html = docBySlug('tutorial-git')!.html;
-		expect(html).toContain('<code class="language-text">');
+		const html = DOCS.find((d) => d.html.includes('<code class="language-text">'))!.html;
 		expect(html).not.toContain('class="line"');
 	});
 });

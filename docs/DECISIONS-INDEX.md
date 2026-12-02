@@ -1284,3 +1284,4 @@ pointer, not a summary.
 - **I-1880** Connectors and Hosts are places of the dashboard of their own; GitHub access is a section of Connectors; Settings keeps what is set once; a row's hover fill hangs 10px past its text, under a mouse only (the owner, 2026-12-01) — L40581
 - **I-1882** A GitHub grant reaches the project's own repository, a machine with no GitHub remote gets nothing without asking, and one grant GitHub refuses never breaks the connector (the owner, 2026-12-02) — L40590
 - **I-1884** A destroyed project keeps its name in a connector's grant history, and its standing grant leaves the connector (the owner, 2026-12-02) — L40598
+- **I-1888** The public docs are a short page per task, the dashboard way beside the command (`::: tabs`), held by a 1,300-word page and 60-word paragraph budget; config folds into machine, two tutorials cut, Your own hardware moves up, Secrets follows Connectors (the owner, 2026-12-02) — L40604

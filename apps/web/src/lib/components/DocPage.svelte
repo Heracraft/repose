@@ -54,6 +54,12 @@
 		const el = article;
 		const timers = new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>();
 		const onClick = async (e: MouseEvent) => {
+			const tab = (e.target as Element).closest<HTMLButtonElement>('button.tab');
+			if (tab) {
+				const block = tab.closest<HTMLElement>('.tabs');
+				if (block) showTab(block, tab.dataset.tab ?? '');
+				return;
+			}
 			const button = (e.target as Element).closest<HTMLButtonElement>('button.copy');
 			if (!button) return;
 			try {
@@ -78,6 +84,15 @@
 		el.addEventListener('click', onClick);
 		return () => el.removeEventListener('click', onClick);
 	});
+
+	// A tab block opens on the side written first, the one that fits its
+	// task; a click switches that block only.
+	function showTab(block: HTMLElement, key: string) {
+		for (const t of block.querySelectorAll<HTMLElement>('.tab'))
+			t.setAttribute('aria-selected', String(t.dataset.tab === key));
+		for (const p of block.querySelectorAll<HTMLElement>('.tab-pane'))
+			p.hidden = p.dataset.pane !== key;
+	}
 
 	// A code pane or table that scrolls is one a keyboard user cannot read
 	// to its end unless it takes focus (axe scrollable-region-focusable).

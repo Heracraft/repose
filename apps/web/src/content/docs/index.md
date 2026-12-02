@@ -1,31 +1,27 @@
 ---
 title: Quickstart
-description: Install the CLI, start a machine for your project and hand a task to an agent.
+description: Install the CLI, hand an agent a task on your project's own machine, and close the laptop.
 section: Start here
 order: 1
 ---
 repose gives each project a fresh Linux machine with your code, tools and logins already on it. An agent there runs for hours with full permissions, on a task you handed it and walked away from. If it fucks up, restore from a [snapshot](/docs/lifecycle#snapshots).
 
-You need Linux or macOS (on Windows, use WSL). macOS is supported but it has not been tested enough. [Feedback](https://repose.fider.io) is appreciated.
+You need Linux or macOS (on Windows, use WSL). macOS has had less testing; [feedback](https://repose.fider.io) is welcome.
 
 ## 1. Install and log in
-
-Or paste [one block](/docs/install#set-up-by-an-agent) into the coding agent on your computer, and it does this and step 4 for you.
 
 ```
 curl -fsSL https://repose.run/install.sh | sh
 repose login
 ```
 
+Or paste [one block](/docs/install#set-up-by-an-agent) into the coding agent on your computer, and it sets repose up for you.
+
 ## 2. Choose a plan
 
-Plans are at [repose.run/billing](https://repose.run/billing), first week's on us. A plan buys memory by the month, however long your machines run.
+A plan is a flat monthly price, however long your machines run. The first week is free. Plans are at [repose.run/billing](https://repose.run/billing), or run machines on [your own hardware](/docs/own-hardware).
 
-## 3. Skip permissions
-
-Claude Code on the machine starts in `bypassPermissions` mode. If your laptop's `~/.claude/settings.json` sets [another `defaultMode`](/docs/agents#permissions), the machine uses yours.
-
-## 4. Let it loose
+## 3. Hand it a task
 
 ```
 cd ~/code/your-project
@@ -40,38 +36,30 @@ Logins copied: gh, git
 Ready in 7.5s.
 ```
 
-The first `run` creates the machine and copies your folder to `/home/dev/your-project`, uncommitted changes and unpushed commits included. Then the CLI starts your default agent in a tmux window, types your prompt and attaches you. Detach with `Ctrl-b` then `d` (inside a tmux on your laptop, `Ctrl-b` `Ctrl-b` `d`) and close the laptop; the agent keeps working.
+- The first run makes the machine and copies your folder to it, uncommitted work included.
+- Claude Code skips permission prompts. The machine is isolated, so that is safe ([permissions](/docs/agents#permissions)).
+- Log Claude Code in once, on the machine. Your laptop's Codex, opencode and GitHub CLI logins come along.
 
-Claude Code you log into once, on the machine itself; its login is never copied from your laptop. The Codex, opencode and GitHub CLI [logins](/docs/agents) your laptop has are copied, unless you [opt out](/docs/secrets#choose-what-is-copied).
+To paste a screenshot, press `Cmd+V` or `Ctrl+V` in the agent's window, or drag a file onto the terminal.
 
-If you use [herdr](https://herdr.dev), add `--multiplexer herdr` to the first run.
+## 4. Close the laptop
 
-## 5. Paste in a screenshot
+Detach with `Ctrl-b` then `d`, and close the laptop. The agent keeps working, and you get an email when it is done or asks you something. [Notifications](/docs/notifications) add your phone.
 
-With a screenshot on your laptop's clipboard, press `Cmd+V` or `Ctrl+V` in the agent's window. Or drag a file onto the terminal. The file is [copied to the machine](/docs/run-and-attach#drop-a-file-or-paste-an-image) and its new path is pasted into the prompt, where Claude Code shows it as an image:
-
-```text
-❯ [Image #1] the button overlaps the footer on this screen
-```
-
-## 6. Come back and stop
-
-From any computer you're logged in on (`repose ls`):
+Come back from any computer:
 
 ```
 repose attach your-project
 ```
 
-Once the agent has committed, `git fetch repose` on your laptop brings its commits over, and you merge or rebase them from there ([Getting work back](/docs/sync#getting-work-back)). Or leave `gh` credentials shared and let the agent push straight to GitHub.
+## 5. Get the work back
 
-Stop the machine when you're done:
+`git fetch repose` on your laptop brings the agent's commits over ([getting work back](/docs/sync#getting-work-back)).
+
+When you're done, leave the machine. After about 15 minutes with nothing running it [pauses](/docs/lifecycle#paused-and-frozen-machines), and after an hour paused it freezes. It wakes when you come back. Or stop it:
 
 ```
 repose stop
 ```
 
-Run in your checkout, `repose stop` fetches the agent's commits first, as `git fetch repose` would. Stopping costs nothing; what the project holds counts toward [your plan's disk](/docs/billing#what-a-plan-means). The next `repose run` or `repose attach` starts it again in about 5 seconds with your files where you left them.
-
-## Light and dark
-
-**System**, **Light** and **Dark** at the foot of every page set the theme for this browser; **System** follows your computer's setting.
+Stopping fetches the commits first. The next `repose run` or `repose attach` starts it again in about 5 seconds with your files where you left them.

@@ -495,6 +495,46 @@
 	margin-bottom: 0;
 }
 
+/* ---------- Dashboard | CLI ---------- */
+
+/* Two ways to one task: a row of plain text tabs over a hairline, the
+   chosen one underlined in the text colour. */
+.hk .doc .tabs {
+	margin: 0 0 1.25rem;
+}
+.hk .doc .tab-list {
+	display: flex;
+	gap: 1.25rem;
+	border-bottom: 1px solid var(--hk-hairline);
+	margin-bottom: 0.75rem;
+}
+.hk .doc .tab {
+	appearance: none;
+	background: none;
+	border: 0;
+	border-bottom: 2px solid transparent;
+	margin-bottom: -1px;
+	padding: 0.25rem 0;
+	font: inherit;
+	font-size: 0.875rem;
+	color: var(--hk-text-3);
+	cursor: pointer;
+}
+.hk .doc .tab:hover {
+	color: var(--hk-text);
+}
+.hk .doc .tab[aria-selected='true'] {
+	color: var(--hk-text);
+	border-bottom-color: var(--hk-text);
+}
+.hk .doc .tab:focus-visible {
+	outline: 2px solid var(--hk-accent);
+	outline-offset: 2px;
+}
+.hk .doc .tab-pane > :last-child {
+	margin-bottom: 0;
+}
+
 /* ---------- Forced colours ---------- */
 
 @media (forced-colors: active) {
