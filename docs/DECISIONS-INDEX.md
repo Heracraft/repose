@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1253 entries.
+1254 entries.
 
 ## Scope
 
@@ -542,7 +542,7 @@ pointer, not a summary.
 - **I-490** The personal layer: an account's machine.nix on every machine, applied without asking and never holding a machine up — 2026-10-04; amended by I-519; L12461
 - **I-480** One machine holds several checkouts: `repose run --on PROJECT` — 2026-10-04; amended by I-509; amended by I-618; L12585
 - **I-484** A command that worked says what happened and stops; the next command is for failures and refusals — 2026-10-04; amended by I-570; L12624
-- **I-485** Trust the reader: say what is true, where they look for it, once, and stop — 2026-10-04; L12689
+- **I-485** Trust the reader: say what is true, where they look for it, once, and stop — 2026-10-04; amended by I-1888; L12689
 - **I-481** One opencode plugin serves version 1 and OpenCode 2, and a base replaces only its own earlier copies — 2026-10-04; amended by I-1050; L12754
 - **I-482** herdr is documented, not packaged, and gets no boot unit — 2026-10-04; superseded by I-501; L12801
 - **I-487** The guest's Codex is a complete Codex package — 2026-10-04; amended by I-495; amended by I-547; L12826
@@ -1285,3 +1285,4 @@ pointer, not a summary.
 - **I-1882** A GitHub grant reaches the project's own repository, a machine with no GitHub remote gets nothing without asking, and one grant GitHub refuses never breaks the connector (the owner, 2026-12-02) — L40590
 - **I-1884** A destroyed project keeps its name in a connector's grant history, and its standing grant leaves the connector (the owner, 2026-12-02) — L40598
 - **I-1890** A new machine installs none of the laptop's tools, none of the project's script commands and no runtime pin, and `repose scan` is gone; the Claude plugin install stays, capped below the agents (the owner, 2026-12-02, ENG-347) — L40604
+- **I-1888** The public docs are a short page per task, the dashboard way beside the command, held there by a page and paragraph budget (the owner, 2026-12-02) — L40611

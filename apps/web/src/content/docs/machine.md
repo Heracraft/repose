@@ -1,11 +1,11 @@
 ---
 title: The machine
-description: What's installed, installing more, base updates, ports, the browser, memory and disk.
+description: What's installed, installing more, ports, the browser, base updates and changing the size.
 section: Using repose
 order: 12
 ---
 
-Each project gets its own virtual machine running Ubuntu 24.04, with its own kernel, disk, memory and Docker. Its hostname is the project's name as `ssh` uses it: `todo-app` for `todo-app.repose`. A machine running since before hostnames came in keeps `repose-guest` until its next start. You log in as `dev`, which has passwordless `sudo`. [Your checkout](/docs/sync#where-the-checkout-is) is `/home/dev/<folder>`, and everything under `/home/dev` survives a stop and is in snapshots; `/tmp` starts empty at each boot.
+Each project gets its own virtual machine running Ubuntu 24.04, with its own kernel, disk, memory and Docker, isolated from your laptop and every other project, so agents can run with full permissions safely. You log in as `dev`, with `sudo` and no password. Your home directory survives a stop and is in every snapshot.
 
 | Size    | Cores | Up to | Memory | Disk  |
 | ------- | ----- | ----- | ------ | ----- |
@@ -14,248 +14,159 @@ Each project gets its own virtual machine running Ubuntu 24.04, with its own ker
 | `large` | 2     | 6     | 8 GB   | 40 GB |
 | `xl`    | 4     | 8     | 16 GB  | 80 GB |
 
-A core is a physical core, not a hyperthread. **Cores** is what a size
-always has. **Up to** is what it may use while the server has idle cores:
-a machine started since 18 November 2026 boots with that many, `nproc`
-says that number, and a build takes them when they are free. When the
-server is busy, machines share it in proportion to their sizes, and each
-keeps at least its cores. A machine started before that date keeps the count it
-started with until its next stop. A `tiny` gets half a core
-and `nproc` says 1.
-
-Sizes by what they are big enough for: `tiny` drives a browser, calls
-APIs and writes documents; `small` runs an agent on a codebase; `large`
-and `xl` are for builds, test suites and several agents at once. Agents
-run on all of them.
-
-A machine on [hardware you own](/docs/own-hardware#what-fits-on-a-mac) has
-no size: it shares the memory of that host with your other machines there,
-and shows what it uses instead.
+- **Cores** are always yours. **Up to** is what a machine may use while the server has idle cores.
+- `tiny` drives a browser, calls APIs and writes documents. `small` runs an agent on a codebase. `large` and `xl` are for builds, test suites and several agents at once.
+- On [your own hardware](/docs/own-hardware), there are no sizes: machines share the host's memory.
 
 ## What's installed
 
 - **Agents:** [Claude Code, Codex CLI, opencode, Gemini CLI, Antigravity CLI and pi](/docs/agents).
-- **Languages:** Node.js 24 with npm, pnpm and yarn (through corepack), Python 3.12 with uv, Go, and rustup, which comes with no toolchain: run `rustup default stable` once.
-- **Build tools:** gcc, g++, make, cmake and pkg-config, so cgo, node-gyp, Python extensions and Rust crates like `openssl-sys` build. pkg-config finds OpenSSL, zlib, SQLite, libffi, libyaml, libpq, libxml2, libxslt and the MySQL client, with `pg_config` and `mysql_config` on `PATH`, so native gems like `pg`, `mysql2` and `nokogiri` build too.
-- **Containers:** Docker with `docker compose`; neither needs `sudo`. Images, containers and volumes stay through a [base update](#base-updates).
-- **Browser:** Chromium, with fonts for Chinese, Japanese and Korean text and colour emoji. The [agents drive it](#browser).
-- **Everyday tools:** git with git-lfs, gh, tmux, just, curl, wget, jq, ripgrep, fd, bat, fzf, eza, zoxide, tree, htop, neovim (also as `vi` and `vim`), direnv, [mise](https://mise.jdx.dev), sqlite3, `psql`, `pg_dump` and `pg_restore` (no database server; [run one in Docker](/docs/config#databases)), openssl, gnupg, dig, lsof, killall, file, zip, unzip and zstd.
+- **Languages:** Node.js 24 with npm, pnpm and yarn, Python 3.12 with uv, Go, and rustup (run `rustup default stable` once).
+- **Build tools:** gcc, make, cmake, pkg-config and the common libraries, so native modules and gems build.
+- **Containers:** Docker with `docker compose`, without `sudo`.
+- **Browser:** Chromium, which [the agents drive](#browser).
+- **Everyday tools:** git, gh, tmux, jq, ripgrep, fzf, neovim, direnv, [mise](https://mise.jdx.dev), sqlite3, `psql`, and more.
 
-The shell is bash with the starship prompt. `man` has the pages of the installed tools. `ls` is GNU ls; `ll`, `la` and `lt` run eza. Ctrl-R searches history with fzf, and history keeps 100,000 lines.
-
-Your `~/.bashrc` is read in tmux windows, SSH shells and your editor's terminal, after the machine's own settings, so what it sets wins. Write your own `~/.bash_profile`, `~/.bash_login` or a `~/.profile` that mentions `.bashrc`, and the machine stops reading `~/.bashrc` for you: your login file decides.
-
-`host.docker.internal` isn't defined. To reach a server on the machine from a container, add `extra_hosts: ["host.docker.internal:host-gateway"]` (or `--add-host host.docker.internal:host-gateway`), and have that server listen on `0.0.0.0`; one listening only on localhost refuses the connection.
-
-gpg asks for a passphrase in the terminal; without a terminal, pass `--batch --pinentry-mode loopback --passphrase-fd 0`.
-
-Prebuilt binaries, Prisma's engines, Python wheels, esbuild and `curl | sh` installers run as on any Ubuntu machine.
-
-Python packages go in a virtual environment (`uv venv`, or `python3 -m venv .venv` and then pip); there is no system-wide pip, and Python command-line tools install with `uv tool install`. tkinter and matplotlib's TkAgg need `sudo apt-get install -y python3-tk`.
+Python packages go in a virtual environment (`uv venv`). There is no system-wide pip.
 
 ## Installing more
 
-Install with the tools any Ubuntu machine has:
+Install with the tools any Ubuntu machine has, or ask the agent to:
 
 ```
 sudo apt-get update && sudo apt-get install -y ffmpeg
 mise use -g node@20
 npm i -g tsx
-go install github.com/air-verse/air@latest
-cargo install ripgrep-all
 uv tool install httpie
 ```
 
-`mise use -g` installs a language runtime or a command-line tool at the version you name. npm, go, cargo, uv, bun, deno, gem and composer installs are on your `PATH`, as are the usual directories of yarn, dotnet, ghcup, cabal, opam, luarocks, mix, nimble, juliaup, krew and volta.
-
-Type a command the machine doesn't have and Ubuntu names the package that has it:
-
-```
-$ ffmpeg
-Command 'ffmpeg' not found, but can be installed with:
-sudo apt install ffmpeg
-```
-
-Typing `repose` gets its own answer: the CLI runs on your laptop, and this machine's commands are `repose-ask`, `repose-notify` and `repose-checkout`.
-
-What you install with `apt-get` is recorded on the machine's disk and installed again after a [base update](#base-updates). What `mise`, npm, go, cargo and uv put in `/home/dev` stays as it is.
+What you install with `apt-get` is installed again after a [base update](#base-updates). What goes in your home directory stays as it is.
 
 ## The project's dev environment
 
-Agents start in the checkout's dev environment, and so does every command they run. That holds for every window, `--worktree` ones and an agent you type in a shell included, and for `repose exec`:
-
-- With an `.envrc`, agents get what it sets. repose runs `direnv allow` on it the first time an agent starts in that checkout, and again after you edit the file. It doesn't ask, because the agent is about to run this checkout's code anyway; the window says `repose: allowed /home/dev/todo-app/.envrc (direnv allow) so claude starts in its environment`. One you ran `direnv deny` on stays out.
-- Version pins in `mise.toml` and `.tool-versions` apply in the checkout through mise once `mise install` there has installed them. `rust-toolchain.toml` applies through rustup.
-
-Your own shells get the same environment: in `repose ssh`, `ssh todo-app.repose`, an editor's terminal or a tmux window you open, bash loads the `.envrc` when you `cd` into the checkout and unloads it when you leave.
+Agents, `repose exec` and your own shells start in the checkout's environment: what its `.envrc` sets, and the versions pinned in `mise.toml` and `.tool-versions` once `mise install` has run there. repose allows the `.envrc` the first time an agent starts there.
 
 ## Scheduled jobs
 
-The machine has no cron. A systemd user timer runs a job on a schedule with nobody attached, and it survives a stop and start because the unit files live in your home directory. For a job named `backup`, write two files on the machine:
-
-```ini
-# ~/.config/systemd/user/backup.service
-[Service]
-Type=oneshot
-ExecStart=/bin/bash -lc 'cd ~/myapp && ./scripts/backup.sh'
-```
-
-```ini
-# ~/.config/systemd/user/backup.timer
-[Timer]
-OnCalendar=daily
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-A file on disk schedules nothing until systemd reads it:
-
-```
-systemctl --user daemon-reload
-systemctl --user enable --now backup.timer
-```
-
-`bash -lc` makes it a login shell, so the job gets the same `PATH`, secrets and variables you get in a terminal. `Persistent=true` catches up a run the machine was stopped for, at its next start. Nothing on the machine sends mail, so the job's output is in the journal: `journalctl --user -u backup`. `systemctl --user list-timers` shows when each job runs next. A job that comes due while the machine is [paused or frozen](/docs/lifecycle#paused-and-frozen-machines) wakes it and runs.
+The machine has no cron. To start an agent on a schedule, use a [schedule trigger](/docs/triggers#on-a-schedule). For a script, ask the agent for a systemd user timer. The timer wakes a [resting](/docs/lifecycle#paused-and-frozen-machines) machine when it fires.
 
 ## Ports
 
-As long as you're attached with `repose run` or `repose attach`, every port a program on the machine listens on appears on your laptop's `localhost` within a second or so. tmux shows each new forward:
+While you're attached, every port a program on the machine listens on appears on your laptop's `localhost` within a second. Cookies and OAuth redirects work as they do locally. If the port is taken on your laptop, the next free one is used, and tmux says which.
 
-```text
-⇄ localhost:5173 → your laptop
-```
-
-Ports that open together, such as the servers a test suite starts, get one message between them, like `⇄ localhost:3000, 3001, 3002 → your laptop`, and tmux's status bar lists every forwarded port. A herdr machine has no such list and shows the messages as [herdr notifications](/docs/run-and-attach#herdr-instead-of-tmux).
-
-Because it's `localhost`, cookies and OAuth redirects behave as they do locally. If the port is taken on your laptop, the next free one within 20 of it is used and the message says which: `⇄ :3000 → your laptop's localhost:3001 (3000 is taken there)`.
-
-A forward needs a listener on `127.0.0.1` or `0.0.0.0`, or on `::1` alone (as Vite does on some setups), on port 1024 or above. A server on another address, a Docker network say, doesn't get one; a container port published with `-p 8080:80` does. The machine keeps 5353, 5355, 5900, 6080, 6081 and 9224 to 9227 for itself. `REPOSE_NO_FORWARD=1` turns the automatic forwarding off, in both directions. [`repose status`](/docs/cli#repose-status-project) marks which listening ports a laptop reaches.
-
-To forward one port without attaching, [`repose open`](/docs/cli#repose-open-local-port) runs one forward in your terminal until `Ctrl-C` and points your browser at it:
+To forward one port without attaching:
 
 ```
-repose open 3000
+$ repose open 3000
 ```
 
-The one public path into a machine is a [webhook route](/docs/webhooks): a URL a provider can POST to, forwarded to a port inside the machine. It passes a provider's event through and will not serve a page. To show someone a running app, deploy it or use a tunnel. `cloudflared` is on every machine:
+To show a running app to someone, open a quick tunnel. Anyone with the URL reaches it:
 
 ```
 cloudflared tunnel --url http://localhost:3000
 ```
 
-This quick tunnel needs no Cloudflare account and prints a random `trycloudflare.com` URL that lasts until you stop it. Anyone with the URL reaches the server. It's for testing: at most 200 requests at a time, and no server-sent events. An agent opens one for you when you ask for a URL while you're away from the machine, and sends you the link; it stops the tunnel when you're done. A stable URL takes a named tunnel on your own domain. The tunnel is a connection the machine holds open to the internet, so a [rest](/docs/lifecycle#paused-and-frozen-machines) can end it; [keep the machine awake](/docs/config#keeping-a-machine-awake) while the URL has to work.
+A [rest](/docs/lifecycle#paused-and-frozen-machines) can end the tunnel.
+
+<a id="keeping-a-machine-awake"></a>To keep a machine awake, so it never rests: **Projects** → your project → **Config** → **Never pause this machine**.
 
 ### Your laptop's ports on the machine
 
-The other direction is off until you ask for it. List the laptop ports you want the machine to reach in `~/.config/repose/config.toml`:
+To let the machine reach a port on your laptop while you're attached, such as adb or Ollama, list it in `~/.config/repose/config.toml`:
 
 ```toml
 [forward]
 reverse = [5037, 11434]
-
-[projects.todo-app.forward]
-reverse = ["15432:5432"]
 ```
 
-`5037` is the same port on both sides: while you're attached, `localhost:5037` on the machine is your laptop's adb, so `adb devices` there lists your emulator, and `localhost:11434` is your Ollama. `"15432:5432"` puts your laptop's 5432 on the machine's 15432, listening port first, for when the machine already runs something on 5432. A `[projects.NAME.forward]` table adds to the global one for that project.
-
-tmux says what you lent:
-
-```text
-⇄ localhost:5037 on the machine → adb on your laptop
-```
-
-**Everything on the machine, agents included, reaches a lent port as a program on your laptop would.** Lend a database only with a password, and adb only with no phone plugged in: adb serves every device your laptop has, and a Postgres with `trust` on localhost gives the machine commands on your laptop.
-
-The ports live only inside the attach, on the machine's `localhost`, and go when you detach or your laptop sleeps. They must be 1024 or above, at most 16 of them, not a port the machine keeps for itself, and not 9222, 9229, 2375 or 2376: a raw pipe to Chrome's DevTools port goes round what [`repose browser bridge`](/docs/your-chrome) allows, and Node's inspector and Docker's API run code on your laptop by design. A port the machine already listens on can't be lent, and the message says to move it. Two laptops attached at once: the first to lend a port holds it. On Windows the key does nothing, and `repose run` says so.
+**Everything on the machine, agents included, reaches a lent port as a program on your laptop would.** Lend a database only with a password, and adb only with no phone plugged in.
 
 ## Browser
 
-Every agent on the machine has two browser tools registered, `playwright` and `chrome-devtools`: navigate, fill forms, take screenshots, read the console and network. Both drive the same Chromium, which starts the first time an agent uses one of them and keeps its cookies and logins between runs.
+Every agent has its own Chromium: it navigates, fills forms, takes screenshots and keeps its logins.
 
-Playwright 1.63's Chromium is installed. For another Playwright release, or for Firefox, run `npx playwright install chromium` or `npx playwright install firefox` once, without `--with-deps`. WebKit doesn't run on the machine.
+To watch it, or to use it yourself for a captcha or a passkey:
 
-To watch the browser or use it yourself (a captcha, a passkey):
-
+::: tabs
+=== CLI
 ```
 $ repose browser
-Watching todo-app's browser at http://localhost:6080/#p=5m2k8Q1p
-(the view sleeps after 30 idle minutes).
 ```
+=== Dashboard
+**Projects** → your project → **Browser**
+:::
 
-Your browser reads the password after the link's `#` and never sends it anywhere. The agent's browser tools use whatever you log into there. Text you copy on the machine lands on your clipboard, and `Ctrl+V` (`Cmd+V` on a Mac) in the page, or its paste button, pastes your clipboard on the machine. If no agent has used the browser yet, the command starts it.
-
-The dashboard shows the same browser on a project's **Browser** tab, with no forward and no password; clicks and keys go to the machine as they do here. That view stops after two minutes with a still screen, after four hours, or after 2 GB of frames, and **Resume view** starts it again. It keeps the machine from [resting](/docs/lifecycle#paused-and-frozen-machines) while the screen is moving, and its frames don't count against your [egress allowance](/docs/limits). Clipboards are not joined on that path: under the screen, **Paste into the machine** sends what you put in the field, and **Copied in the machine** shows what the machine copied, to copy out with the button beside it. Ctrl+V or Cmd+V on the screen pastes what you pasted into the machine's focused field. **Full screen**, at the screen's corner, shows the view alone; Esc leaves it. `repose browser`'s own view joins them instead, because it runs through your SSH forward and not through repose.
-
-`repose browser stop` closes the view and the forward. After the machine reboots the link's password changes: the page says so, and `repose browser` prints the new link. The agent's browser stops after 10 minutes with no browser call and nobody watching, once every agent is finished or waiting on you, or after 30 minutes while an agent is working. The next call starts it again with the same tabs and logins; each page reloads. An agent that has a browser tool open but isn't using it doesn't count: the machine watches for browser calls, not an open connection, so a browser nobody is driving stops and the machine can [rest](/docs/lifecycle#paused-and-frozen-machines) as usual.
-
-A headless browser that a script or test started is stopped when the program that started it has exited, nothing is connected to it, and the machine has been quiet for 10 minutes: no SSH session, no terminal attached, every agent finished or waiting on you. A browser whose program still runs is never stopped, and neither is one something is connected to, so to keep one alive keep its launcher alive. `journalctl -u guestd --grep 'stray browser'` lists each one that was stopped.
-
-Text on the page is drawn at your tab's size in the machine's pixels; on a Retina display that is 1x, so it is sharp but not as sharp as a native page.
-
-Commands that open a page in a browser, such as `gh browse` or `gh pr create --web`, print the URL instead: `Open in your browser: https://...`. Setting `BROWSER` yourself overrides that. While you're attached, [the link opens on your laptop](/docs/run-and-attach#links-the-machine-opens), a `localhost` one on the laptop port its forward uses.
-
-Playwright test suites (`pnpm exec playwright test` and the like) still run headless unless your config asks for headed browsers. While the agent's browser is up, new shells have `DISPLAY=:99`, so a headed browser you start yourself also appears in the view.
+The agents use whatever you log into there.
 
 ### Use your own Chrome
 
-For a job that needs your logged-in browser, [lend the agents your laptop's Chrome](/docs/your-chrome) instead.
+For a job that needs your logged-in browser, [lend the agents your laptop's Chrome](/docs/your-chrome).
 
 ## Network
 
-The machine can reach the internet over TCP and UDP, within [the network limits](/docs/limits#network). Nothing on the internet can reach the machine; the only ways in are SSH through repose, with your certificate, and its [webhook routes](/docs/webhooks).
-
-npm, pnpm, yarn v1 and Docker Hub downloads go through a cache on the server. For npm, repose adds two lines to `~/.npmrc`; delete them to go direct and they stay deleted. An `~/.npmrc` that already names a registry or holds an npmjs token is left alone.
+The machine reaches the internet within [the network limits](/docs/limits#network). Nothing on the internet reaches the machine; the only ways in are SSH through repose and [webhook routes](/docs/webhooks).
 
 ## Memory and disk
 
-On a machine out of memory, the kernel kills a process rather than let the machine stall. Your agents, the tmux or herdr server and your SSH connection are kept to the last, so the largest of the rest goes first, usually a runaway test or dev server. `sudo dmesg | grep -i killed` shows what went. The kill takes that process and nothing else: the pane it died in stays open, and the agent that started it keeps working. If it keeps happening, give the machine more memory with [`repose resize --size large`](#changing-the-size) (or `xl`).
+When the machine runs out of memory, the kernel ends the largest process, usually a runaway test or dev server. Your agents and terminals go last. If it keeps happening, [give the machine more memory](#changing-the-size).
 
-The agents' browser, and any `chromium` you start (Puppeteer's too), is held to 739 MB on `tiny`, 1.5 GB on `small`, 3 GB on `large` and 6 GB on `xl`. A tab past that crashes and the browser stays up. A browser a Playwright test launches has no ceiling of its own.
+repose warns when the disk is 90 percent full. Grow it:
 
-The machine's disk is `/home/dev`, Docker's data and the services' data together, and `df -h /home/dev` shows it. A deleted file's blocks go back to the server at the daily `fstrim`, and at once when the machine stops. Until then the file still counts toward your [plan's disk](/docs/billing#what-a-plan-means), though `df` on the machine has already forgotten it. `sudo fstrim /home/dev` closes the gap now.
+::: tabs
+=== Dashboard
+**Projects** → your project → **Machine** → **Resize…**
+=== CLI
+```
+$ repose resize 80G
+```
+:::
 
-The system itself (Ubuntu and the tools above) comes from the base image, which every machine on the server shares and which doesn't count toward your disk.
-
-`repose status`, `repose ls` and the project's page in the dashboard say when the machine's filesystem is 90 percent full or more, the point past which a build's next write can fail. Grow the disk with `repose resize 80G`, or with **Resize…** under Disk on the project's **Overview**, which offers 20, 40, 80, 160 and 320 GB. Disks can't shrink, and a bigger one raises the ceiling.
+A disk can't shrink.
 
 ## Seeing what the machine is doing
 
-The project's **Usage** tab draws four charts over the last hour, day or week:
+**Projects** → your project → **Usage**
 
-- **CPU**: the share of the machine's cores in use.
-- **Memory**: memory in use without the page cache, of the size's memory.
-- **Waiting for a core**: the time something in the machine was ready to run and had to wait. High while CPU sits at 100% means more work than cores: a build running more jobs than the size has, or several test runs at once. Run fewer jobs at a time, or [give the machine more cores](#changing-the-size).
-- **Waiting for the server**: the time the machine's cores waited for a CPU on the server. A slow minute with your own CPU low came from the server.
-
-The hour is drawn a minute to a point, the day five minutes and the week an hour, so a one-minute spike flattens in the longer windows. A stopped machine isn't sampled, and leaves a gap. A [paused](/docs/lifecycle#paused-and-frozen-machines) machine is sampled: its CPU reads about zero and its memory stays where it was. A frozen one reads no memory in use.
-
-Under the charts, folded, are the eight busiest processes of the window: name, CPU time, peak memory. repose records process names and numbers, never their arguments or anything you type ([what repose stores](/docs/secrets#what-repose-stores)). For a live view, run `htop` on the machine.
-
-Your SSH sessions and the tmux or herdr server get the CPU before the programs in your panes when every core is busy, so what you type keeps showing up at once. On an idle machine a build gets every core the size has, and the extra ones in **Up to** while the server has them idle.
+- Charts of CPU, memory and time spent waiting for a core, over the last hour, day or week.
+- The busiest processes of that time, by name.
 
 ## Base updates
 
-The platform publishes a new base (Ubuntu's updates, the agents, the tools above, the kernel) most weeks, sooner for a security fix. A machine boots a new base at its next restart, never while it runs; `repose status` and the project's **Config** tab say when one is waiting ([Revisions and base updates](/docs/config#revisions-and-base-updates)).
+<a id="revisions-and-base-updates"></a>A new base (Ubuntu updates, the agents, the tools, the kernel) comes most weeks. Your machine takes it when it restarts. The project's page shows when one is waiting. To restart now:
 
-A new base keeps:
+::: tabs
+=== Dashboard
+**Projects** → your project → **Config** → **Restart**
+=== CLI
+```
+$ repose stop --no-snapshot todo-app && repose start todo-app
+```
+:::
 
-- your home directory, `/home/dev`, with everything `mise`, npm, go, cargo and uv put there;
-- Docker's images, containers and volumes;
-- the services' data under `/var/lib/repose/services`.
+To keep a project on its base: **Projects** → your project → **Config** → **Hold base updates**. A held project misses what new bases add.
 
-The machine then installs again what you installed with `apt-get`. Everything else outside those starts clean: files under `/usr/local` and `/opt`, edits to `/etc`, and what a database server installed with `apt-get` keeps under `/var/lib` ([run one in Docker](/docs/config#databases)). Put what must stay in `/home/dev` or in Docker.
+A new base keeps your home directory and Docker's images, containers and volumes, and reinstalls what you installed with `apt-get`. Everything else starts clean.
+
+<a id="databases"></a>A database installed with `apt-get` loses its data at a base update. Run it in Docker instead:
+
+```
+docker run -d --name postgres --restart unless-stopped \
+  -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=dev \
+  -v pg:/var/lib/postgresql/data postgres:17
+```
+
+<a id="older-machines"></a>Projects made before the Ubuntu base run NixOS and keep working as before until they are migrated.
 
 ## Changing the size
 
-`repose resize --size tiny|small|large|xl` changes a project's size. A machine on hardware you own has none, so there the flag changes nothing ([What fits](/docs/own-hardware#what-fits-on-a-mac)). **Resize…** under Disk on the project's **Overview** does the same, with the same question for a running machine. Only the cores and memory change; the disk keeps its size, and everything on it stays.
+::: tabs
+=== Dashboard
+**Projects** → your project → **Machine** → **Resize…** → **Size** → **Change size**
+=== CLI
+```
+$ repose resize --size xl
+```
+:::
 
-The machine has to be stopped for the change. On a stopped project, `repose resize --size xl` changes it and the machine boots at the new size on its next start. On a running one, repose asks first, then [stops it](/docs/lifecycle#stop-and-start), changes it and starts it again, so let running work finish first. No snapshot is taken, since the change doesn't touch the disk; `repose snapshots create` first for one.
-
-While the machine runs, its size counts toward [the memory your plan runs at once](/docs/limits#your-plan).
-
-## Older machines
-
-Projects created before the Ubuntu base run NixOS and keep working as before, their `repose.nix`, machine.nix, `repose config edit` and `repose config add` included, until they are migrated.
+- A running machine is stopped, without a snapshot, and started again at the new size. Let running work finish first.
+- The disk and everything on it stay.
