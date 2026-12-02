@@ -286,7 +286,7 @@ func routeAnswersWith(route *WebhookRoute) string {
 }
 
 // triggerFlagsOnly reports whether `add` names only flags, which changes
-// a trigger that exists and is how `on`, `off` and an edit reach it.
+// a trigger that exists and is how an edit reaches it.
 func triggerFlagsOnly(o TriggerAddOptions) bool {
 	return o.Prompt != "" || o.PromptFile != "" || o.Workdir != nil || o.Agent != nil ||
 		o.Timeout != nil || o.Concurrency != nil || o.Gate != nil || o.Dedupe != nil ||
@@ -384,12 +384,23 @@ func TriggersListCmd(ctx context.Context, e *Env, projectArg string, quiet bool)
 		return nil
 	}
 	tw := tabwriter.NewWriter(e.Out, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAME\tON\tPROMPT\tON/OFF\tLAST RUN\tNEXT")
+	_, _ = fmt.Fprintln(tw, "NAME\tFIRES ON\tPROMPT\tSTATUS\tLAST RUN\tNEXT")
 	for _, t := range ts {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			t.Name, triggerDoor(t), t.PromptPath, onOff(t.Enabled), triggerLastRun(t), triggerNextCol(t))
+			t.Name, triggerDoor(t), t.PromptPath, triggerStatus(t), triggerLastRun(t), triggerNextCol(t))
 	}
 	return tw.Flush()
+}
+
+// triggerStatus is a trigger's state in the words the dashboard uses,
+// active or paused (the owner, 2026-12-02: "Paused everywhere"). `ls`,
+// `repose status` and pause and resume all print it from here; the api
+// still carries it as `enabled`.
+func triggerStatus(t Trigger) string {
+	if t.Enabled {
+		return "active"
+	}
+	return "paused"
 }
 
 // triggerDoor is what a trigger fires on: a route reads as its route and
@@ -507,7 +518,7 @@ func TriggersRunsCmd(ctx context.Context, e *Env, projectArg, name string, limit
 	_, _ = fmt.Fprintln(tw, "RUN\tTRIGGER\tSOURCE\tSTARTED\tTOOK\tSTATE\tWHY")
 	for _, r := range runs {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			shortID(r.RunID), r.Trigger, r.Source, humanAge(r.CreatedAt), triggerTook(r), r.State, triggerWhy(r))
+			shortID(r.RunID), r.Trigger, triggerSource(r), humanAge(r.CreatedAt), triggerTook(r), r.State, triggerWhy(r))
 	}
 	return tw.Flush()
 }
@@ -539,7 +550,7 @@ func triggerAllRuns(ctx context.Context, e *Env, limit int, quiet bool) error {
 	_, _ = fmt.Fprintln(tw, "RUN\tPROJECT\tTRIGGER\tSOURCE\tSTARTED\tTOOK\tSTATE\tWHY")
 	for _, r := range runs {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			shortID(r.RunID), r.Project, r.Trigger, r.Source, humanAge(r.CreatedAt),
+			shortID(r.RunID), r.Project, r.Trigger, triggerSource(r), humanAge(r.CreatedAt),
 			triggerTook(r), r.State, triggerWhy(r))
 	}
 	return tw.Flush()
@@ -560,13 +571,29 @@ func triggerTook(r TriggerRun) string {
 	}
 }
 
+// triggerSource is the SOURCE cell: the door a run came in by, and for a
+// fire that replayed an earlier run's event, that run (I-1898), in the 8
+// characters a duplicate's WHY names it by, so the two rows pair up. The
+// link is provenance, so it sits here and WHY stays the outcome.
+func triggerSource(r TriggerRun) string {
+	if r.ReplayOf != "" {
+		return "replay " + shortID(r.ReplayOf)
+	}
+	return r.Source
+}
+
 // triggerWhy is the agent's own summary where there is one, else the
 // reason in the words of features/triggers.md §4.1, with the count where
-// the row stands for several refusals.
+// the row stands for several refusals. A duplicate names the run that
+// first had its event (I-1898), which is the run `fire --run` replays; on
+// a row that stands for several duplicates it is the latest one's.
 func triggerWhy(r TriggerRun) string {
 	why := r.Summary
 	if why == "" {
 		why = triggerReasonSentence(r.Reason)
+		if r.Reason == triggerrun.ReasonDuplicate && r.DuplicateOf != "" {
+			why = "same event as run " + shortID(r.DuplicateOf)
+		}
 	}
 	if r.Skips > 1 {
 		why += fmt.Sprintf(" (%d events)", r.Skips)
@@ -682,13 +709,28 @@ func triggerRunEnded(state string) bool {
 	return false
 }
 
-// resolveRunID turns what the CLI printed back into the id the api
-// takes: the last or first characters of a run's uuid, 4 or more, when
-// one of this project's runs has them — the rule `repose snapshots
-// restore` already uses for a snapshot id.
+// resolveRunID turns what the CLI printed back into the id of the run
+// whose event `fire --run` replays: the last or first characters of a
+// run's uuid, 4 or more, when one of this project's runs has them — the
+// rule `repose snapshots restore` already uses for a snapshot id — or a
+// whole id.
+//
+// A duplicate resolves to the run that first had its event (I-1898): a
+// duplicate's own bytes are never kept, so replaying it by its own id
+// could only answer payload_gone, and its event is that run's by the
+// provider's own id. The dashboard's Run again on a duplicate fires the
+// same run.
 func resolveRunID(ctx context.Context, e *Env, projectID, want string) (string, error) {
 	if _, err := uuid.Parse(want); err == nil {
-		return want, nil
+		r, err := e.Client.GetTriggerRun(ctx, projectID, want, 0)
+		if err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && (apiErr.Code == "not_found" || apiErr.Status == 404) {
+				return "", errNoTriggerRun(want)
+			}
+			return "", err
+		}
+		return replayedRun(*r), nil
 	}
 	if len(want) < minIDPart {
 		return "", exitf(ExitUsage, "--run takes a run id, or %d or more characters of one; got %q", minIDPart, want)
@@ -706,12 +748,30 @@ func resolveRunID(ctx context.Context, e *Env, projectID, want string) (string, 
 	// are both the caller's own mistake.
 	switch hits := matchID(ids, want); len(hits) {
 	case 1:
+		for _, r := range runs {
+			if r.RunID == hits[0] {
+				return replayedRun(r), nil
+			}
+		}
 		return hits[0], nil
 	case 0:
-		return "", exitf(ExitUsage, "no run of this project has the id %s. `repose triggers runs` lists them.", want)
+		return "", errNoTriggerRun(want)
 	default:
 		return "", exitf(ExitUsage, "%s names %d runs; give more of the id.", want, len(hits))
 	}
+}
+
+func errNoTriggerRun(id string) error {
+	return exitf(ExitUsage, "no run of this project has the id %s. `repose triggers runs` lists them.", id)
+}
+
+// replayedRun is the run whose event a replay of r runs: r itself, or,
+// for a duplicate, the run that let its event in.
+func replayedRun(r TriggerRun) string {
+	if r.Reason == triggerrun.ReasonDuplicate && r.DuplicateOf != "" {
+		return r.DuplicateOf
+	}
+	return r.RunID
 }
 
 // triggerWritePayload puts a local file at the one path the api accepts
@@ -751,8 +811,10 @@ func triggerWritePayload(ctx context.Context, e *Env, project *Project, name, lo
 	return "~/.repose/triggers/" + name + "/fire-payload", nil
 }
 
-// TriggersOnOffCmd implements `repose triggers on|off NAME`.
-func TriggersOnOffCmd(ctx context.Context, e *Env, projectArg, name string, on bool) error {
+// TriggersPauseCmd implements `repose triggers pause|resume NAME`, and
+// the hidden `off|on` they replaced. The api holds the state as
+// `enabled`, and re-arms a schedule from now when it turns true (I-1252).
+func TriggersPauseCmd(ctx context.Context, e *Env, projectArg, name string, pause bool) error {
 	if err := checkTriggerName(name); err != nil {
 		return err
 	}
@@ -760,7 +822,8 @@ func TriggersOnOffCmd(ctx context.Context, e *Env, projectArg, name string, on b
 	if err != nil {
 		return err
 	}
-	t, err := e.Client.PutTrigger(ctx, project.ID, TriggerInput{Name: name, Enabled: &on})
+	enabled := !pause
+	t, err := e.Client.PutTrigger(ctx, project.ID, TriggerInput{Name: name, Enabled: &enabled})
 	if err != nil {
 		return triggerCmdErr(err, project.Slug, name)
 	}
@@ -768,13 +831,13 @@ func TriggersOnOffCmd(ctx context.Context, e *Env, projectArg, name string, on b
 		return writeJSONOut(e.Out, t)
 	}
 	// One line, as `repose notify` and `repose config` print one. A
-	// schedule says when it fires next, because `on` arms the clock from
-	// now and that is the one thing the user cannot work out.
-	if t.Enabled && t.Kind == "schedule" {
-		_, _ = fmt.Fprintf(e.Out, "%s is on, next %s\n", t.Name, triggerNext(t.NextAt, t.Zone))
+	// schedule says when it fires next, because resume arms the clock
+	// from now and that is the one thing the user cannot work out.
+	if next := triggerNextCol(*t); next != "" {
+		_, _ = fmt.Fprintf(e.Out, "%s is %s, next %s\n", t.Name, triggerStatus(*t), next)
 		return nil
 	}
-	_, _ = fmt.Fprintf(e.Out, "%s is %s\n", t.Name, onOff(t.Enabled))
+	_, _ = fmt.Fprintf(e.Out, "%s is %s\n", t.Name, triggerStatus(*t))
 	return nil
 }
 
@@ -846,7 +909,7 @@ func triggerStatusLine(ts []Trigger) string {
 	for _, t := range ts {
 		switch {
 		case !t.Enabled:
-			parts = append(parts, t.Name+" off")
+			parts = append(parts, t.Name+" "+triggerStatus(t))
 		case t.Last != nil:
 			parts = append(parts, t.Name+" "+t.Last.State+" "+humanAge(t.Last.CreatedAt))
 		case t.Kind == "schedule" && t.NextAt != nil:

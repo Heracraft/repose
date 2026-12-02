@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -160,6 +161,8 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Long: "Every run and how it ended: done with the agent's own summary, failed, timeout,\n" +
 			"or skipped with the reason. NAME keeps one trigger's runs, and --all is every\n" +
 			"project's runs in one listing.\n\n" +
+			"A duplicate names the run that had its event first, and a replay the run whose\n" +
+			"event it ran again.\n\n" +
 			"A machine that was stopped for a week shows one row an hour with the number of\n" +
 			"events it turned away, not a row for each.",
 		Args:              argsN(0, 1, "no more than one NAME"),
@@ -195,8 +198,12 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	fire := &cobra.Command{
 		Use:   "fire NAME",
 		Short: "Run a trigger now",
-		Long: "Start NAME's session now, as a delivery or its schedule would. A trigger that\n" +
-			"is off still fires this way: off shuts the doors, and this is you asking.\n\n" +
+		Long: "Start NAME's session now, as a delivery or its schedule would. A paused\n" +
+			"trigger still fires this way: a pause stops the webhook and the schedule, not\n" +
+			"you.\n\n" +
+			"--run replays an earlier run's event, and dedupe never skips a replay. Given a\n" +
+			"run that was skipped as a duplicate, it replays the run that had that event\n" +
+			"first.\n\n" +
 			"--dry-run takes the admission decision and runs the gate and starts no agent,\n" +
 			"which is how a gate gets written.",
 		Example: "  repose triggers fire apply\n" +
@@ -216,16 +223,22 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		},
 	}
 	fire.Flags().StringVar(&firePayload, "payload", "", "hand the session this `FILE` as the event (- for stdin)")
-	fire.Flags().StringVar(&fireRun, "run", "", "replay the payload of an earlier `RUN`")
+	fire.Flags().StringVar(&fireRun, "run", "", "replay the event of an earlier `RUN`")
 	fire.Flags().BoolVar(&fireWait, "wait", false, "wait for the run to end and print the outcome")
 	fire.Flags().DurationVar(&fireWaitFor, "wait-for", 5*time.Minute, "how long --wait follows the run")
 	fire.Flags().BoolVar(&fireDryRun, "dry-run", false, "run the gate alone and start no agent")
 	fire.Flags().BoolVar(&g.json, "json", false, "print every field of the run as JSON")
 
-	on := &cobra.Command{
-		Use:               "on NAME",
-		Short:             "Let a trigger fire again",
-		Long:              "Let NAME fire again, and arm its schedule from now: a trigger that was off for\na week fires at its next proper time, not at once.",
+	// A trigger is active or paused, the dashboard's words (the owner,
+	// 2026-12-02: "Paused everywhere"), so the verbs are pause and resume.
+	pause := &cobra.Command{
+		Use:   "pause NAME",
+		Short: "Keep a trigger from firing until you resume it",
+		Long: "Pause NAME. A paused webhook trigger still answers its provider, so the\n" +
+			"provider does not retry, and each delivery is a skipped run. A paused schedule\n" +
+			"does not fire. The route, its URL and the prompt file stay as they are, and\n" +
+			"`repose triggers fire` still runs it.",
+		SuggestFor:        []string{"disable"},
 		Args:              argsN(1, 1, "one NAME"),
 		ValidArgsFunction: completeTriggerName(env, g),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -233,13 +246,15 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return TriggersOnOffCmd(cmd.Context(), e, g.project, args[0], true)
+			return TriggersPauseCmd(cmd.Context(), e, g.project, args[0], true)
 		},
 	}
-	off := &cobra.Command{
-		Use:               "off NAME",
-		Short:             "Keep a trigger from firing",
-		Long:              "Keep NAME from firing. Its row, its route and its prompt file stay as they are,\nand `repose triggers fire` still runs it.",
+	resume := &cobra.Command{
+		Use:   "resume NAME",
+		Short: "Let a paused trigger fire again",
+		Long: "Resume NAME, and arm its schedule from now: a schedule paused for a week fires\n" +
+			"at its next time, and the times it missed are not run.",
+		SuggestFor:        []string{"enable"},
 		Args:              argsN(1, 1, "one NAME"),
 		ValidArgsFunction: completeTriggerName(env, g),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -247,11 +262,32 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return TriggersOnOffCmd(cmd.Context(), e, g.project, args[0], false)
+			return TriggersPauseCmd(cmd.Context(), e, g.project, args[0], false)
 		},
 	}
-	on.Flags().BoolVar(&g.json, "json", false, "print every field of the trigger as JSON")
-	off.Flags().BoolVar(&g.json, "json", false, "print every field of the trigger as JSON")
+	pause.Flags().BoolVar(&g.json, "json", false, "print every field of the trigger as JSON")
+	resume.Flags().BoolVar(&g.json, "json", false, "print every field of the trigger as JSON")
+
+	// `on` and `off` were the names until the rename to paused: hidden for
+	// one release, they do what resume and pause do, and say the new name
+	// on stderr, as `repose open --desktop` does for `repose browser`.
+	oldName := func(old, now string, toPause bool) *cobra.Command {
+		c := &cobra.Command{
+			Use:    old + " NAME",
+			Hidden: true,
+			Args:   argsN(1, 1, "one NAME"),
+			RunE: func(cmd *cobra.Command, args []string) error {
+				e, err := env()
+				if err != nil {
+					return err
+				}
+				_, _ = fmt.Fprintf(e.ErrOut, "repose triggers %s is now repose triggers %s; this still works.\n", old, now)
+				return TriggersPauseCmd(cmd.Context(), e, g.project, args[0], toPause)
+			},
+		}
+		c.Flags().BoolVar(&g.json, "json", false, "print every field of the trigger as JSON")
+		return c
+	}
 
 	url := &cobra.Command{
 		Use:   "url NAME",
@@ -289,7 +325,7 @@ func newTriggersCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		},
 	}
 
-	root.AddCommand(add, list, runs, fire, on, off, rm, url)
+	root.AddCommand(add, list, runs, fire, pause, resume, rm, url, oldName("on", "resume", false), oldName("off", "pause", true))
 	// The bare noun lists, through the same helper every other group
 	// uses: hand-rolling it made `repose triggers lsit` exit 4 "No
 	// repose project is called lsit" where every other group answers

@@ -428,12 +428,12 @@ A [trigger](/docs/triggers) starts an agent when a webhook arrives or at a time 
 | Command                            | What it does |
 | ---------------------------------- | ------------ |
 | `repose triggers add NAME`         | Add a trigger, or change one. Flags below. |
-| `repose triggers list [PROJECT]`   | Triggers, whether they're on, last run and next fire. Alias `ls`. `--json` for JSON, `-q`/`--quiet` for names. |
-| `repose triggers runs [NAME]`      | What they did, newest first. `--all` covers every project. `-n`/`--tail N` (default 20, at most 200). `--json` for JSON, `-q`/`--quiet` for run ids. |
-| `repose triggers fire NAME`        | Run it now. `--payload FILE` hands it an event (`-` for stdin); `--run RUN` replays an earlier run's event. `--wait` prints the outcome; `--wait-for DURATION` is how long (default 5m). `--dry-run` runs the gate only. `--json` for JSON. |
+| `repose triggers list [PROJECT]`   | Triggers, whether each is active or paused, last run and next fire. Alias `ls`. `--json` for JSON, `-q`/`--quiet` for names. |
+| `repose triggers runs [NAME]`      | What they did, newest first. A duplicate names the run it repeats. `--all` covers every project. `-n`/`--tail N` (default 20, at most 200). `--json` for JSON, `-q`/`--quiet` for run ids. |
+| `repose triggers fire NAME`        | Run it now, paused or not. `--payload FILE` hands it an event (`-` for stdin); `--run RUN` replays an earlier run's event, and dedupe never skips it. `--wait` prints the outcome; `--wait-for DURATION` is how long (default 5m). `--dry-run` runs the gate only. `--json` for JSON. |
 | `repose triggers url NAME`         | Print a webhook trigger's URL. |
-| `repose triggers on NAME`          | Let it fire again. `--json` for JSON. |
-| `repose triggers off NAME`         | Stop it firing. `--json` for JSON. |
+| `repose triggers pause NAME`       | Stop it firing until you resume it. A webhook still answers its provider, and each delivery is a skipped run. `--json` for JSON. |
+| `repose triggers resume NAME`      | Let it fire again. A schedule fires at its next time; the times it missed are not run. `--json` for JSON. |
 | `repose triggers rm NAME...`       | Remove them, and a route the trigger made. Alias `remove`. |
 
 A machine that runs [herdr](/docs/run-and-attach#herdr-instead-of-tmux) takes no triggers.

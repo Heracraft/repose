@@ -62,36 +62,38 @@ $ repose triggers add triage --every 'weekdays 07:00' --prompt-file triage.md
 weekdays 07:00 Europe/Berlin, next 07:00 tomorrow
 
 $ repose triggers
-NAME     ON                  PROMPT                  ON/OFF  LAST RUN         NEXT
-apply    recruiting (route)  .repose/triggers/apply  on      done 12m ago
-triage   weekdays 07:00      triage.md               on      done 7h ago      07:00 tomorrow
-deploy   github (route)      deploy.md               on      never
-sweep    daily 03:00         sweep.md                off     failed 3h ago
+NAME     FIRES ON            PROMPT                  STATUS  LAST RUN         NEXT
+apply    recruiting (route)  .repose/triggers/apply  active  done 12m ago
+triage   weekdays 07:00      triage.md               active  done 7h ago      07:00 tomorrow
+deploy   github (route)      deploy.md               active  never
+sweep    daily 03:00         sweep.md                paused  failed 3h ago
 
 $ repose triggers runs
-RUN       TRIGGER  SOURCE  STARTED     TOOK    STATE    WHY
-7c0a1b94  apply    route   12m ago     1m52s   done     applied to Senior Go at Intel
-41d8e2aa  apply    route   1h04m ago   0s      skipped  the gate refused it: exit 1
-9b3f0c17  triage   clock   7h ago      4m11s   done     12 issues triaged, 2 need you
-0ea77d31  apply    hand    2h ago      1h00m   timeout  killed at the timeout
-5512bb08  sweep    clock   3h ago      14s     failed   the agent is not logged in
-c93a4f60  triage   clock   yesterday   0s      skipped  the machine was stopped (612 events)
+RUN       TRIGGER  SOURCE           STARTED     TOOK    STATE    WHY
+e5a19d03  apply    replay 7c0a1b94  1m ago      1m40s   done     applied to Senior Go at Intel, cover letter rewritten
+2b6f80c1  apply    route            9m ago      0s      skipped  same event as run 7c0a1b94
+7c0a1b94  apply    route            12m ago     1m52s   done     applied to Senior Go at Intel
+41d8e2aa  apply    route            1h04m ago   0s      skipped  the gate refused it: exit 1
+9b3f0c17  triage   clock            7h ago      4m11s   done     12 issues triaged, 2 need you
+0ea77d31  apply    hand             2h ago      1h00m   timeout  killed at the timeout
+5512bb08  sweep    clock            3h ago      14s     failed   the agent is not logged in
+c93a4f60  triage   clock            yesterday   0s      skipped  the machine was stopped (612 events)
 
 $ repose triggers fire apply
 t-apply, run 019b2c71
 
-$ repose triggers off sweep
-sweep is off
+$ repose triggers pause sweep
+sweep is paused
 ```
 
 | Command | What it does |
 |---|---|
 | `repose triggers add NAME (--route ROUTE \| --every SPEC)` | Create it, or change the flags given on one that exists. Prints the route's URL for `--route`, and nothing else, so it pipes; prints the spec, its zone and the next fire for `--every`. `--json` prints the trigger. |
 | `repose triggers list [PROJECT]` | Alias `ls`, and `repose triggers` alone, which takes no flags of its own. `--json`, `-q`/`--quiet` for names. |
-| `repose triggers runs [NAME]` | The last runs, newest first, each with the last 8 characters of its id, which is what `fire --run` takes. `--all` is every project's runs in one listing, with the machine each ran on: "what did my agents do last night" is the question the layer exists for, and a per-project listing cannot answer it. `-n`/`--tail N` (1..200, default 20), `--json`, `-q` for whole run ids. |
+| `repose triggers runs [NAME]` | The last runs, newest first, each with the last 8 characters of its id, which is what `fire --run` takes. A duplicate's WHY names the run that first had its event (`duplicate_of`; on a row that stands for several duplicates, the latest one's), and a replay's SOURCE is `replay` and the run whose event it ran (`replay_of`), in the same 8 characters, so the two rows pair up (I-1898). The link is where the row came from, so it sits in SOURCE and WHY stays the outcome. An api or a machine from before I-1898 sends neither, and its rows read as before. `--all` is every project's runs in one listing, with the machine each ran on: "what did my agents do last night" is the question the layer exists for, and a per-project listing cannot answer it. `-n`/`--tail N` (1..200, default 20), `--json`, `-q` for whole run ids. |
 | `repose triggers url NAME` | A route trigger's URL, and nothing else, so it pipes, as `repose webhooks url` is. A schedule has none. `add` prints it once, and this is how it is read back. |
-| `repose triggers fire NAME` | Run it now; the run's `source` is `hand`. `--payload FILE` hands that file to the session (`-` for stdin), `--run RUN` replays an earlier run's payload (a whole id, or the 8 characters the table prints), `--wait` waits for the outcome and prints it, for 20 seconds at a time until the run ends or `--wait-for` runs out (default 5 minutes; a run may take an hour, and a command that hangs that long is not a wait), `--dry-run` takes the admission decision and runs the gate and starts no agent. `--json` prints the run. |
-| `repose triggers on NAME` / `off NAME` | Let it fire, or keep it from firing. `off` leaves the row, the route and the prompt file alone, which is the one other place the CLI has a two-command boolean that is not a delete (`repose config on`/`off`). `on` re-arms a schedule from now, so a trigger that was off for a week does not fire the moment it comes back. |
+| `repose triggers fire NAME` | Run it now, paused or not; the run's `source` is `hand`. `--payload FILE` hands that file to the session (`-` for stdin), `--run RUN` replays an earlier run's event (a whole id, or the 8 characters the table prints) and is never skipped as a duplicate, since a hand fire carries no delivery to read a key from. Given a duplicate, `--run` replays the run that first had its event: a duplicate's own bytes are never kept (I-1898), and the dashboard's Run again on a duplicate fires the same run. `--wait` waits for the outcome and prints it, for 20 seconds at a time until the run ends or `--wait-for` runs out (default 5 minutes; a run may take an hour, and a command that hangs that long is not a wait), `--dry-run` takes the admission decision and runs the gate and starts no agent. `--json` prints the run. |
+| `repose triggers pause NAME` / `resume NAME` | Keep it from firing, or let it fire again. A trigger is `active` or `paused`, the dashboard's words (I-1906), which `ls` prints in STATUS and `repose status` beside the trigger's name; `--json` still carries the api's `enabled`. A paused route trigger still answers its provider, so the provider does not retry, and each delivery is `skipped: the trigger is paused` (§7.2); a paused schedule does not fire. `pause` leaves the row, the route and the prompt file alone, and `fire` still runs it. `resume` re-arms a schedule from now, so a trigger paused for a week does not fire the moment it comes back, and its one line says when it fires next. `on` and `off`, the names before, are hidden and keep working for one release, each saying its new name on stderr. |
 | `repose triggers rm NAME...` | Remove them. Alias `remove`. A route the trigger made is removed with it, unless the user made that route first or another trigger uses it, and its URL then answers 410 for 30 days, so a provider's own log says the door is gone. The prompt file stays on the machine. |
 
 Flags on `add`:
@@ -345,7 +347,7 @@ times.
 
 | `reason` | The sentence | Written by |
 |---|---|---|
-| `off` | the trigger is off | the receiver |
+| `off` | the trigger is paused | the receiver |
 | `stopped` | the machine was stopped | the api (an edge `stopped` or `start_refused`, or the clock) |
 | `busy` | the machine was busy | the api (an edge `wake_failed` or `unavailable`) |
 | `error` | the machine is in error | the api (an edge `no_listener` or `timeout`), or a row whose trigger is gone |
@@ -374,6 +376,10 @@ times.
 `gated` is the one reason that carries free text: a gate's own last line
 of stderr, at most 200 bytes, which is tenant content and never logged.
 Everything else is the token and its sentence.
+
+`off` kept its word when the state was renamed paused (I-1906): a token
+is what rows, log lines and older clients already hold, so only its
+sentence follows the new name.
 
 **Every refusal coalesces, whichever door it came in by.** A machine
 stopped for a week takes 600 refusals an hour, and a run row each would
@@ -551,10 +557,11 @@ on the agent's own command line (§8.1), and 64 KB is far below any
 
 ### 7.2 The trigger and the machine
 
-`off` → `skipped: the trigger is off`, and the receiver still answers
-200, so a provider does not retry for a day. The machine's states are
-§9. A temporary machine (I-347) takes no trigger at all: it is destroyed
-within 24 hours and a schedule on it is a promise that dies.
+A paused trigger → `skipped: the trigger is paused` (the reason `off`),
+and the receiver still answers 200, so a provider does not retry for a
+day. The machine's states are §9. A temporary machine (I-347) takes no
+trigger at all: it is destroyed within 24 hours and a schedule on it is
+a promise that dies.
 
 ### 7.3 Dedupe
 
@@ -1007,7 +1014,7 @@ never "tests pass".
       while the question is pending.
 - [ ] `--dedupe` on a schedule is refused at `add`, and `webhooks add`
       and `webhooks rm` on a trigger's route are refused and name it.
-- [ ] A trigger turned `off` for a week and then `on` fires at its next
+- [ ] A trigger paused for a week and then resumed fires at its next
       proper time, not at once.
 - [x] guestd restarts mid-run: the run stays `working`, its window and
       agent untouched, and no second run starts.
@@ -1084,7 +1091,7 @@ on every add about a set that had already arrived.
 is each case nobody has put a machine through yet: a frozen machine
 woken for a fire, a prompt file deleted after `add`, a run that fails
 notifying once and a quiet one notifying nobody, `repose say` beside a
-run's window, `webhooks rm` on a trigger's route, an `off` trigger
-turned back `on` a week later, the documented HMAC gate against a real
+run's window, `webhooks rm` on a trigger's route, a paused trigger
+resumed a week later, the documented HMAC gate against a real
 signature, a prompt typed on the dashboard reaching a guest, and the
 half of the `repose status` row that is the absence of a row.
