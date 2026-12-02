@@ -322,7 +322,7 @@
 		cli: 'by the CLI',
 		standing: 'by a standing grant',
 		// App mode's grant of the machine's own repository (I-1908).
-		automatic: 'automatically for its own repository'
+		automatic: 'automatic, for its own repository'
 	};
 	const ENDED: Record<string, string> = {
 		expired: 'expired',
