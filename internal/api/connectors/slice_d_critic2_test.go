@@ -70,7 +70,9 @@ func TestRevokedAuthorizationNeedsSignIn(t *testing.T) {
 	if _, err := e.svc.GitHubSetup(e.ctx, e.user, connectors.GitHubSetupInput{InstallationID: "78", Code: "c"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "github", ProjectID: e.proj, Scope: "editor", Via: cn.ViaDashboard}); err != nil {
+	// A day's grant, live when the user token's refresh is due (a token is
+	// refreshed only for a live grant).
+	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "github", ProjectID: e.proj, Scope: "editor", DurationS: 24 * 3600, Via: cn.ViaDashboard}); err != nil {
 		t.Fatal(err)
 	}
 	e.gh.RevokeAuthorization("owner")
