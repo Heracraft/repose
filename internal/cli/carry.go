@@ -42,8 +42,7 @@ type carryOptions struct {
 	// TZ is the laptop's IANA zone; "" leaves the guest's alone.
 	TZ string
 	// NoBuilds leaves out the Claude plugin installs (I-1346): a
-	// temporary or tiny machine. The tools are left out by the caller
-	// (Tools nil), which is the same rule.
+	// temporary or tiny machine.
 	NoBuilds bool
 	// Git is the laptop's git config for the checkout (I-195); nil when
 	// the command is not run from the project's checkout, whose includeIf
@@ -51,9 +50,6 @@ type carryOptions struct {
 	Git *gitCarry
 	// Claude is the laptop's Claude Code config (I-196).
 	Claude *claudeCarry
-	// Tools is the laptop's global tools and the project's commands
-	// (I-221, I-222); `run` only.
-	Tools *toolsCarry
 	// MCP is the laptop's Claude Code MCP servers, templated (I-556).
 	MCP *mcpCarry
 	// RemoteControl is config.toml's remote_control for this project
@@ -79,9 +75,6 @@ type carryOutcome struct {
 	Dropped []string
 	// Warnings are one-line problems that did not stop anything else.
 	Warnings []string
-	// Installing names the tools the guest lacked and is installing in
-	// the background (I-221).
-	Installing []string
 	// Failed names the parts whose script failed; the previous state of
 	// that part is still in place.
 	Failed []string
@@ -112,12 +105,6 @@ func (o *carryOutcome) Lines() []string {
 	if len(o.Dropped) > 0 {
 		out = append(out, "Not carried (would not work on the machine): "+strings.Join(o.Dropped, ", ")+".")
 	}
-	if n := len(o.Installing); n > 0 {
-		// "1 of your tools", never "1 of your tool": the count is of the
-		// set, which is plural whatever the count is. Seen live on
-		// 2026-11-18.
-		out = append(out, fmt.Sprintf("Installing %d of your tools in the background: %s", n, strings.Join(o.Installing, ", ")))
-	}
 	out = append(out, o.mcpLines()...)
 	out = append(out, o.Warnings...)
 	for _, f := range o.Failed {
@@ -145,8 +132,6 @@ func (o *carryOutcome) parse(out string) {
 			o.Warnings = append(o.Warnings, rest)
 		case "#failed":
 			o.Failed = append(o.Failed, rest)
-		case "#installing":
-			o.Installing = append(o.Installing, strings.Fields(rest)...)
 		}
 	}
 }
@@ -285,11 +270,6 @@ func addCarry(p *guestPayload, opts carryOptions) ([]string, error) {
 		return nil, err
 	}
 	sent = append(sent, ms...)
-	ts, err := addToolsPart(p, opts.Tools, opts)
-	if err != nil {
-		return nil, err
-	}
-	sent = append(sent, ts...)
 	return sent, nil
 }
 
@@ -301,12 +281,8 @@ const carryEarlyLine = `[ -z "${REPOSE_CARRY_EARLY:-}" ] || : > "$REPOSE_CARRY_E
 
 // markerScript is the shell that prints the guest's markers as
 // `#marker <item> <hash>` lines.
-// A waiting ~/.repose/tools-notices (what the tools installer could not
-// install, I-221) shows as the tools-notices marker, so the carry prints
-// it once.
 func markerScript() string {
-	return `for f in ` + carryMarkerDir + `/*; do [ -f "$f" ] && printf '#marker %s %s\n' "${f##*/}" "$(cat "$f")"; done
-[ -s ~/.repose/tools-notices ] && echo '#marker tools-notices waiting'; true
+	return `for f in ` + carryMarkerDir + `/*; do [ -f "$f" ] && printf '#marker %s %s\n' "${f##*/}" "$(cat "$f")"; done; true
 `
 }
 

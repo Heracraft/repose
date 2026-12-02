@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1252 entries.
+1253 entries.
 
 ## Scope
 
@@ -305,8 +305,8 @@ pointer, not a summary.
 - **I-217** A guest's 200 Mbit/s shape limits what it sends, on its tap's ingress, and never traffic to the host; the npm front gzips package documents — amended by I-451; L4893
 - **I-218** The guest base has a C toolchain, the everyday CLIs, nix-ld, and `nixpkgs` pinned to its own nixpkgs — 2026-09-23; amended by I-531; amended by I-532; amended by I-534; L4949
 - **I-219** An unknown command in the guest names the nixpkgs package that has it — 2026-09-23; amended by I-517; L4998
-- **I-221** `run` carries the laptop's global tools; the guest installs what it lacks in the background, from nixpkgs first — 2026-09-23; amended by I-1346; L5031
-- **I-222** `run` scans the checkout for the commands its scripts run and the node major it pins; `repose scan` shows the result — 2026-09-23; amended by I-1346; L5068
+- **I-221** `run` carries the laptop's global tools; the guest installs what it lacks in the background, from nixpkgs first — 2026-09-23; amended by I-1346; superseded by I-1890; L5031
+- **I-222** `run` scans the checkout for the commands its scripts run and the node major it pins; `repose scan` shows the result — 2026-09-23; amended by I-1346; superseded by I-1890; L5068
 - **I-223** `repose run` and `attach` spend round trips only where something changed; `REPOSE_TIMING=1` shows where the time goes — amended by I-491; L5099
 - **I-224** The sync's writes are one ssh, and none when nothing changed — amended by I-713; amended by I-743; L5146
 - **I-225** Server side of a start: hostd dials a booting guest's guestd every 200 ms, guestd skips a registration it already loaded, and a sample from before a start is not the new guest's — amended by I-588; L5180
@@ -348,7 +348,7 @@ pointer, not a summary.
 - **I-261** `repose open` reaches a server on `::1`, and `open --desktop` picks a free laptop port — 2026-09-26; L6754
 - **I-259** Agents start in the checkout's dev environment — 2026-09-26; partly amended by I-483; amended by I-488; L6780
 - **I-264** tmux passes modified keys, OSC 8 links and passthrough to the laptop's terminal — 2026-09-26; partly amended by I-515; L6827
-- **I-265** Ruby and Java pins are installed like the Node pin; Rails' native gem libraries are in the base — 2026-09-26; L6861
+- **I-265** Ruby and Java pins are installed like the Node pin; Rails' native gem libraries are in the base — 2026-09-26; superseded by I-1890; L6861
 - **I-266** mosh is not offered — 2026-09-26; L6910
 - **I-268** `repose resize` takes the project as its first argument — 2026-09-26; L6938
 - **I-272** The laptop checkout gets a fetch-only `repose` git remote for the machine's checkout — 2026-09-26; amended by I-632; L6954
@@ -1047,8 +1047,8 @@ pointer, not a summary.
 - **I-1340** The account can refuse the gh copy; it can never ask for one (github-first-run, 2026-11-18). Amends I-422 — L35877
 - **I-1342** The token's expiry is what GitHub said, read once on the laptop, and only ever a warning (github-first-run, 2026-11-18) — L35927
 - **I-1344** `repose github status` is the one place that answers "what do my machines use for GitHub" (github-first-run, 2026-11-18) — L35968
-- **I-1346** A temporary or tiny machine gets the carry's state and none of its builds: no laptop tools, no runtime pins, no Claude plugins (carry-lite, 2026-11-18). Amends I-221, I-222 and I-196's plugins — L36002
-- **I-1348** The tools carry's unit is capped at 40 percent of the machine's memory (carry-lite, 2026-11-18) — L36043
+- **I-1346** A temporary or tiny machine gets the carry's state and none of its builds: no laptop tools, no runtime pins, no Claude plugins (carry-lite, 2026-11-18). Amends I-221, I-222 and I-196's plugins — amended by I-1890; L36002
+- **I-1348** The tools carry's unit is capped at 40 percent of the machine's memory (carry-lite, 2026-11-18) — superseded by I-1890; L36043
 - **I-1352** The queue is the pull requests: each branch is a PR against `integrated` in a fixed shape, stacked on the last, labelled with what it ships, carrying its decisions in a record a tool reads; the conductor merges them (the owner, 2026-11-18). Amends I-411, I-416 and I-763 — amended by I-1714; L36053
 - **I-1350** Connect is `repose attach PROJECT` for every machine; `run` is for making one (connect-attach, 2026-11-18) — L36101
 - **I-1356** `repose say` with no `--agent` picks out of the agents the machine lists, and a trigger's run is told from a window the user named by the run registry, not by the window's name (say-agent-pick, 2026-11-18) — L36121
@@ -1120,7 +1120,7 @@ pointer, not a summary.
 - **I-1504** A published bundle file is whole, or parts `<name>.part0`, `<name>.part1`, ... of at most 1900 MiB each concatenated in order; SHA256SUMS lists the parts, `<arch>-manifest.json` carries the whole file's SHA-256 and its parts, and a host fetches the parts when the whole-file URL answers 404 and checks the whole file's SHA-256 from the base row (nonix-hostd-parts, 2026-11-22) — L39139
 - **I-1508** The dashboard's Packages search adds a package by name, as `repose config add NAME` does: a valid name for the machine's runtime that is no menu id offers one Add row (nonix-config-cli-web-2, 2026-11-22) — L39148
 - **I-1510** `repose config --global add`, `edit` and `apply` refuse, exit 1, on an account whose machines all run the Ubuntu base, and on a mixed account the save names the Ubuntu machines it does not reach (nonix-config-cli-web-2, 2026-11-22) — L39153
-- **I-1512** `repose scan` and `repose run`'s tool carry read the machine's runtime: on an Ubuntu machine no .nix file takes a half over, and pins go through mise (nonix-config-cli-web-2, 2026-11-22) — L39159
+- **I-1512** `repose scan` and `repose run`'s tool carry read the machine's runtime: on an Ubuntu machine no .nix file takes a half over, and pins go through mise (nonix-config-cli-web-2, 2026-11-22) — superseded by I-1890; L39159
 - **I-1514** An install's outcome is said where it was asked for: the CLI prints "Added ..." only after the install succeeded and, on a failure, the machine's line without the `menu_failed:` code and "NAME's menu is unchanged."; the dashboard's Apply bar says `Applied` or `Not installed: <line>` (nonix-config-cli-web-2, 2026-11-22) — L39164
 - **I-1516** A reload, or back then forward, during an install shows the running operation again: the Config page keeps the op an Apply started in sessionStorage per project and resumes it while it runs (nonix-config-cli-web-2, 2026-11-22) — L39170
 - **I-1518** The Overview's Resize… changes the size class as `repose resize --size` does: a stopped machine at once, a running one after one confirmation, stopped with no snapshot, changed and started (nonix-config-cli-web-2, 2026-11-22) — L39175
@@ -1284,3 +1284,4 @@ pointer, not a summary.
 - **I-1880** Connectors and Hosts are places of the dashboard of their own; GitHub access is a section of Connectors; Settings keeps what is set once; a row's hover fill hangs 10px past its text, under a mouse only (the owner, 2026-12-01) — L40581
 - **I-1882** A GitHub grant reaches the project's own repository, a machine with no GitHub remote gets nothing without asking, and one grant GitHub refuses never breaks the connector (the owner, 2026-12-02) — L40590
 - **I-1884** A destroyed project keeps its name in a connector's grant history, and its standing grant leaves the connector (the owner, 2026-12-02) — L40598
+- **I-1890** A new machine installs none of the laptop's tools, none of the project's script commands and no runtime pin, and `repose scan` is gone; the Claude plugin install stays, capped below the agents (the owner, 2026-12-02, ENG-347) — L40604

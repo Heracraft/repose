@@ -1,9 +1,0 @@
-Your laptop's tools (0):
-  none found
-
-This project (rustproj):
-  wasm-opt             nixpkgs, looked up on the machine; from justfile wasm
-  wasm-pack            nixpkgs, looked up on the machine; from justfile wasm
-  rust 1.80.0 (rust-toolchain.toml): rustup installs it at the first cargo
-
-2 to check on the machine.

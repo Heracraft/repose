@@ -320,7 +320,7 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 				return err
 			}
 		}
-		personal.finish(ctx, e, opts.NoPersonal, nil)
+		personal.finish(ctx, e)
 		project, err = createProjectForRun(ctx, e, res.CreateRemote(), opts, pr)
 		if err != nil {
 			return err
@@ -357,7 +357,7 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 	endEnsure()
 	e.acted = project
 	if !attachOnly {
-		personal.finish(ctx, e, opts.NoPersonal, project)
+		personal.finish(ctx, e)
 		if opts.NoPersonal && !project.PersonalOptOut {
 			e.optOutPersonal(ctx, project)
 		}
@@ -540,7 +540,6 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 			gc      *gitCarry
 			gcErr   error
 			cc      *claudeCarry
-			tc      *toolsCarry
 			mc      *mcpCarry
 			mcNotes []string
 		}
@@ -549,10 +548,7 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 			var b builtCarry
 			b.gc, b.gcErr = buildGitCarry(repoRoot, e.HomeDir)
 			b.cc, _ = buildClaudeCarry(e.HomeDir)
-			if !noBuilds(project) { // I-1346
-				b.tc = buildToolsCarry(e.HomeDir, repoRoot, precedenceForProject(e.personalOn, repoRoot, project)) // I-221, I-222, I-490, I-1512
-			}
-			b.mc, b.mcNotes = buildMCPCarry(e.HomeDir, gitRepoRoot(repoRoot), project.Slug, target.Checkout, toolBinsOf(b.tc)) // I-556
+			b.mc, b.mcNotes = buildMCPCarry(e.HomeDir, gitRepoRoot(repoRoot), project.Slug, target.Checkout) // I-556
 			carryDone <- b
 		}()
 		waitEnv := func() []envFile {
@@ -605,7 +601,7 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 					Kept: func(label string) {
 						noted.warn(e, keptLoginLine(label))
 					},
-				}, carryOptions{TZ: tz, Git: gc, Claude: cc, Tools: b.tc, MCP: b.mc, NoBuilds: noBuilds(project), RemoteControl: e.Cfg.remoteControlFor(project.Slug), Markers: markers})
+				}, carryOptions{TZ: tz, Git: gc, Claude: cc, MCP: b.mc, NoBuilds: noBuilds(project), RemoteControl: e.Cfg.remoteControlFor(project.Slug), Markers: markers})
 			},
 		})
 		if err != nil {
@@ -2794,9 +2790,6 @@ func (e *Env) carryWithoutSync(ctx context.Context, t sshTarget, project *Projec
 	}
 	noted := newCarryNoter(e.Dir, project.ID) // DECISIONS I-618
 	co := carryOptions{TZ: tz, RemoteControl: e.Cfg.remoteControlFor(project.Slug), Markers: markers, NoBuilds: noBuilds(project)}
-	if !co.NoBuilds { // I-1346
-		co.Tools = buildToolsCarry(e.HomeDir, repoDir, precedenceForProject(e.personalOn, repoDir, project))
-	}
 	if repoDir != "" {
 		gc, err := buildGitCarry(repoDir, e.HomeDir)
 		if err != nil {
@@ -2815,7 +2808,7 @@ func (e *Env) carryWithoutSync(ctx context.Context, t sshTarget, project *Projec
 		}
 		co.Claude = cc
 	}
-	mc, notes := buildMCPCarry(e.HomeDir, repoDir, project.Slug, t.Checkout, toolBinsOf(co.Tools)) // I-556
+	mc, notes := buildMCPCarry(e.HomeDir, repoDir, project.Slug, t.Checkout) // I-556
 	for _, n := range notes {
 		noted.warn(e, n)
 	}

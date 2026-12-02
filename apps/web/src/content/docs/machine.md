@@ -1,6 +1,6 @@
 ---
 title: The machine
-description: What's installed, installing more, base updates, your laptop's tools, ports, the browser, memory and disk.
+description: What's installed, installing more, base updates, ports, the browser, memory and disk.
 section: Using repose
 order: 12
 ---
@@ -80,32 +80,12 @@ Typing `repose` gets its own answer: the CLI runs on your laptop, and this machi
 
 What you install with `apt-get` is recorded on the machine's disk and installed again after a [base update](#base-updates). What `mise`, npm, go, cargo and uv put in `/home/dev` stays as it is.
 
-## Your laptop's tools come along
-
-`repose run` installs the tools you have globally on your laptop (npm, pnpm, bun, `go install`, `cargo install`, uv and pipx) and the commands your project's scripts call (`package.json`, `Makefile`, `justfile`, `Procfile`, `.air.toml` and compose files). What travels is names, managers and versions: never a path off your laptop's disk, never a value out of a config file. The machine installs what it lacks in the background:
-
-```text
-Installing 2 of your tools in the background: air, portless
-```
-
-A [temporary](/docs/lifecycle#temporary-machines) or `tiny` machine installs none of them and takes no Node, Ruby or Java pin: the agent installs what it needs ([Installing more](#installing-more)).
-
-Each tool comes from the manager it came from on your laptop: npm, pnpm, bun, go, cargo, uv or pipx, at your laptop's version. A command your scripts call that no manager on your laptop installed comes from Ubuntu's archive, when it has a package by that command's name. A crate carried from your laptop gets rustup a stable default on the minimal profile first, if it has none.
-
-A Node major pinned in `.nvmrc`, `.node-version`, `.tool-versions`, `volta.node` or `engines.node` (the first found) becomes the `node` of new shells, through `mise use -g`. Ruby and Java pins work the same way, from `.tool-versions`, `.ruby-version` or the Gemfile's `ruby` line, and from `.tool-versions`, `.java-version` or `.sdkmanrc`; the first found of each wins. JRuby and TruffleRuby pins are ignored. A Go, Rust or Python version pinned in `go.mod`, `rust-toolchain.toml` or `.python-version` installs nothing: `go` and `uv` fetch their own, and `rustup` installs one at the first `cargo`.
-
-To see the list without installing anything:
-
-```
-repose scan
-```
-
 ## The project's dev environment
 
 Agents start in the checkout's dev environment, and so does every command they run. That holds for every window, `--worktree` ones and an agent you type in a shell included, and for `repose exec`:
 
 - With an `.envrc`, agents get what it sets. repose runs `direnv allow` on it the first time an agent starts in that checkout, and again after you edit the file. It doesn't ask, because the agent is about to run this checkout's code anyway; the window says `repose: allowed /home/dev/todo-app/.envrc (direnv allow) so claude starts in its environment`. One you ran `direnv deny` on stays out.
-- Version pins in `mise.toml`, `.tool-versions`, `.nvmrc`, `.python-version` and `rust-toolchain.toml` apply in the checkout through mise and rustup.
+- Version pins in `mise.toml` and `.tool-versions` apply in the checkout through mise once `mise install` there has installed them. `rust-toolchain.toml` applies through rustup.
 
 Your own shells get the same environment: in `repose ssh`, `ssh todo-app.repose`, an editor's terminal or a tmux window you open, bash loads the `.envrc` when you `cd` into the checkout and unloads it when you leave.
 

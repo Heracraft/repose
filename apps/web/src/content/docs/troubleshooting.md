@@ -161,7 +161,7 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 
 ## On the machine
 
-**A command isn't found.** Ubuntu names the package that has it, and `sudo apt-get install` adds it ([Installing more](/docs/machine#installing-more)). `air is still being installed; try again in a moment` means it's one of your laptop's tools, still arriving in the background.
+**A command isn't found.** Ubuntu names the package that has it, and `sudo apt-get install` adds it ([Installing more](/docs/machine#installing-more)).
 
 **A tool from the project's `.envrc` is missing.** The [dev environment](/docs/machine#the-projects-dev-environment) didn't load. An `.envrc` loads only once it's allowed: repose allows it for agents and `repose exec`, and in your own shell you run `direnv allow` once. A `use flake` line in it fails on the machine; set the tools up with mise instead.
 
@@ -170,8 +170,6 @@ For more detail on any command, add `-v`; its request IDs are what support looks
 **Your plan counts more disk than `df` on the machine shows.** A deleted file counts until the daily `fstrim` gives its blocks back. `sudo fstrim /home/dev` on the machine does it now.
 
 **The browser view asks for a password.** The machine runs base 2026.09.27.2 or older, whose viewer page ignores the password in the link and asks for it instead. Run `repose ssh`, then `repose-guest-profile desktop start` on the machine: it prints the password to type. The new page comes with the next base update. A CLI at v0.1.20 or older has no `repose browser` at all: [update](/docs/install#update) it.
-
-**A tool from your laptop didn't arrive.** The next `repose run` says so once, naming the tool. `~/.repose/tools-install.log` on the machine keeps every failure. A tool that failed isn't tried again until its entry on your laptop changes, its version included. `repose scan` says whether the CLI saw it at all.
 
 **A program you installed isn't on `PATH`.** Every package manager's user bin dir is [on `PATH` in every shell](/docs/machine#installing-more), so a program that doesn't resolve was installed outside them: a prefix of your own, a `make install`, or a tool that manages `PATH` from its own shell setup. Add it to `PATH` in `~/.bashrc`; shells already open keep the `PATH` they started with.
 

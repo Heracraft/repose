@@ -574,9 +574,9 @@ func addClaudeParts(p *guestPayload, cc *claudeCarry, opts carryOptions) ([]stri
 			}
 			if err := p.part("Claude plugins", `mkdir -p ~/.repose
 cp "$1/claude/plugins.json" ~/.repose/claude-plugins.json
-cp "$1/claude/plugins.sh" ~/.repose/claude-plugins.sh
-setsid -f sh ~/.repose/claude-plugins.sh </dev/null >/dev/null 2>&1
-`); err != nil {
+cp "$1/claude/plugins.sh" ~/.repose/claude-plugins.sh.new
+mv -f ~/.repose/claude-plugins.sh.new ~/.repose/claude-plugins.sh
+`+claudePluginsStart); err != nil {
 				return nil, err
 			}
 			sent = append(sent, "claude-plugins")
@@ -584,6 +584,32 @@ setsid -f sh ~/.repose/claude-plugins.sh </dev/null >/dev/null 2>&1
 	}
 	return sent, nil
 }
+
+// noBuilds says whether a machine gets the Claude plugin installs
+// (DECISIONS I-1346): a temporary machine is thrown away within a day,
+// and a tiny one has half a core and 2 GB. The agent installs what it
+// needs.
+func noBuilds(p *Project) bool {
+	return p != nil && (p.Class == "tiny" || p.ExpiresAt != nil)
+}
+
+// claudePluginsStart runs the plugin script in the background, below the
+// agents (DECISIONS I-1890): its own transient user unit, so CPUWeight
+// and MemoryHigh bound the whole install and not only its first process,
+// with Nice and an idle I/O class. The unit is named, so a second carry
+// while one runs starts nothing new; the script is replaced by a rename,
+// so the running one keeps reading its own copy. Without a user manager
+// the script runs niced in the session instead.
+const claudePluginsStart = `rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if XDG_RUNTIME_DIR="$rt" systemctl --user show-environment >/dev/null 2>&1; then
+  XDG_RUNTIME_DIR="$rt" systemd-run --user --quiet --collect --unit=repose-claude-plugins \
+    -p Nice=10 -p IOSchedulingClass=idle -p CPUWeight=20 -p MemoryHigh=40% \
+    --setenv=PATH="$PATH" \
+    sh "$HOME/.repose/claude-plugins.sh" >/dev/null 2>&1 || true
+else
+  setsid -f nice -n 10 sh "$HOME/.repose/claude-plugins.sh" </dev/null >/dev/null 2>&1
+fi
+`
 
 // claudeItemHash is the item's marker value: each file's path, mode and
 // content hash. A file that cannot be read is left out of the item; ""

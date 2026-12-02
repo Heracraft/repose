@@ -1,16 +1,10 @@
 #!/bin/sh
 # bash's command_not_found_handle (devtools.nix, DECISIONS I-219, I-517,
-# I-630): a command still being installed by the tools carry says so, the
-# commands whose package is the wrong answer here get the right one, and
-# every other name goes to Ubuntu's command-not-found, which names the apt
-# package that has it.
+# I-630): the commands whose package is the wrong answer here get the
+# right one, and every other name goes to Ubuntu's command-not-found,
+# which names the apt package that has it.
 cmd=${1:-}
 [ -n "$cmd" ] || exit 127
-installing="/run/user/$(id -u)/repose-installing"
-if [ -r "$installing" ] && grep -qxF -- "$cmd" "$installing"; then
-  printf '%s is still being installed; try again in a moment\n' "$cmd" >&2
-  exit 127
-fi
 case "$cmd" in
   pip | pip3)
     {

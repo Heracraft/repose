@@ -137,7 +137,7 @@ systemctl enable \
   repose-docker-start.service docker.socket \
   systemd-networkd.service systemd-resolved.service systemd-network-generator.service
 systemctl disable docker.service containerd.service
-systemctl --global enable repose-agent-hooks.service repose-npm-registry.service repose-tools-carry.service
+systemctl --global enable repose-agent-hooks.service repose-npm-registry.service
 # Nothing a guest needs at boot, or anything that waits for a network the
 # guest has from its first instruction (network.nix, boot.nix I-231).
 systemctl mask \

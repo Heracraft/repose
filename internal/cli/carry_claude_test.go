@@ -453,7 +453,7 @@ func TestCarryClaudeNeverCarriesSecrets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mc, _ := buildMCPCarry(home, "", testSlug, "", nil)
+		mc, _ := buildMCPCarry(home, "", testSlug, "")
 		_, o, err := syncCredentialsAndCarry(ctx, f.target, home, f.local, credSyncOptions{}, carryOptions{TZ: "UTC", Claude: cc, MCP: mc, Markers: parseMarkers(string(out))})
 		if err != nil {
 			t.Fatal(err)
@@ -572,7 +572,7 @@ func TestClaudeSettingsFailureAndDroppedHookOncePerChange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mc, _ := buildMCPCarry(home, "", testSlug, "", nil)
+		mc, _ := buildMCPCarry(home, "", testSlug, "")
 		_, o, err := syncCredentialsAndCarry(ctx, f.target, home, f.local, credSyncOptions{}, carryOptions{TZ: "UTC", Claude: cc, MCP: mc, Markers: parseMarkers(string(out))})
 		if err != nil {
 			t.Fatal(err)
@@ -769,5 +769,99 @@ exit 0
 	run("have@claude-plugins-official", "new@claude-plugins-official")
 	if b, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(b)) != "h1" {
 		t.Errorf("marker after a clean run: %q %v", b, err)
+	}
+}
+
+// The plugin installer starts below the agents (I-1890): as its own
+// capped, niced user unit when the user manager answers, and niced in the
+// session when it does not.
+func TestClaudePluginsStartCapped(t *testing.T) {
+	home := t.TempDir()
+	bin := t.TempDir()
+	argv := filepath.Join(t.TempDir(), "argv")
+	ran := filepath.Join(home, "ran")
+	if err := os.MkdirAll(filepath.Join(home, ".repose"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".repose", "claude-plugins.sh"), []byte("nice > "+ran+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := func(manager bool) {
+		t.Helper()
+		code := "1"
+		if manager {
+			code = "0"
+		}
+		for name, body := range map[string]string{
+			"systemctl":   "#!/bin/sh\nexit " + code + "\n",
+			"systemd-run": "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argv + "\n",
+		} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("sh", "-e", "-c", claudePluginsStart)
+		cmd.Env = append(filterTestEnv(os.Environ(), "HOME", "PATH"), "HOME="+home, "PATH="+bin+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("start: %v\n%s", err, out)
+		}
+	}
+
+	start(true)
+	got, _ := os.ReadFile(argv)
+	for _, want := range []string{"--user", "--unit=repose-claude-plugins", "Nice=10", "IOSchedulingClass=idle", "CPUWeight=20", "MemoryHigh=40%"} {
+		if !bytes.Contains(got, []byte(want+"\n")) {
+			t.Errorf("systemd-run lacks %s:\n%s", want, got)
+		}
+	}
+	if fileExists(ran) {
+		t.Error("the script also ran outside the unit")
+	}
+
+	start(false)
+	deadline := time.Now().Add(5 * time.Second)
+	for !fileExists(ran) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b, _ := os.ReadFile(ran); strings.TrimSpace(string(b)) != "10" {
+		t.Errorf("without a user manager the script ran at nice %q, want 10", b)
+	}
+}
+
+// A temporary or tiny machine gets no Claude plugin installs (I-1346);
+// the rest of the carry is untouched.
+func TestNoBuildsOnTempAndTiny(t *testing.T) {
+	later := time.Now().Add(time.Hour)
+	for _, c := range []struct {
+		p    *Project
+		want bool
+	}{
+		{nil, false},
+		{&Project{Class: "large"}, false},
+		{&Project{Class: "small"}, false},
+		{&Project{Class: "tiny"}, true},
+		{&Project{Class: "large", ExpiresAt: &later}, true},
+		{&Project{Class: "tiny", ExpiresAt: &later}, true},
+	} {
+		if got := noBuilds(c.p); got != c.want {
+			t.Errorf("noBuilds(%+v) = %v, want %v", c.p, got, c.want)
+		}
+	}
+	cc := &claudeCarry{Plugins: []string{"x@m"}, Marketplaces: map[string]string{"m": "org/repo"}}
+	for _, nb := range []bool{false, true} {
+		p := newGuestPayload()
+		sent, err := addClaudeParts(p, cc, carryOptions{NoBuilds: nb})
+		if err != nil {
+			t.Fatal(err)
+		}
+		has := false
+		for _, s := range sent {
+			if s == "claude-plugins" {
+				has = true
+			}
+		}
+		if has == nb {
+			t.Errorf("NoBuilds=%v: plugins part sent=%v", nb, has)
+		}
 	}
 }

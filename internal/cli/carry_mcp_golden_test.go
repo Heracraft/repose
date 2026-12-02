@@ -26,7 +26,7 @@ func TestMCPCarryGoldenPayload(t *testing.T) {
 			"notes":  map[string]any{"command": "npx", "args": []any{"-y", "mcp-server-apple-notes"}},
 		},
 	})
-	mc, notes := buildMCPCarry(home, "", "todo-app", "", nil)
+	mc, notes := buildMCPCarry(home, "", "todo-app", "")
 	if mc == nil || len(notes) > 0 {
 		t.Fatalf("carry %+v, notes %v", mc, notes)
 	}

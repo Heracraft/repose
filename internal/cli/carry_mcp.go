@@ -75,12 +75,7 @@ type mcpCarry struct {
 	// `repose secrets import --mcp` sets exactly these.
 	Templated []string
 	// Cmds is "SERVER BIN" for each bare command the guest checks.
-	// It does not depend on the tools carry, so run and attach hash the
-	// same list; ToolBins only filters what the guest is asked to check.
 	Cmds []string
-	// ToolBins are the commands the tools carry installs, which the
-	// guest does not report missing. Not hashed.
-	ToolBins map[string]bool `json:"-"`
 	// Slug and Checkout find the checkout in the guest (checkoutVar).
 	Slug, Checkout string
 	// HashUser and HashProject are the two markers' values.
@@ -303,11 +298,10 @@ func skipValue(b []byte, i int) (int, error) {
 
 // buildMCPCarry reads and classifies the laptop's servers. repoRoot is ""
 // outside a repository; checkout is the extra checkout's name (I-480) or
-// "" for the machine's own; toolBins are the commands the tools carry
-// installs, which the guest does not report missing. It returns nil only
-// when there is nothing to say: no ~/.claude.json and no repository.
-func buildMCPCarry(homeDir, repoRoot, slug, checkout string, toolBins map[string]bool) (*mcpCarry, []string) {
-	mc, err := collectMCP(homeDir, repoRoot, toolBins, nil)
+// "" for the machine's own. It returns nil only when there is nothing to
+// say: no ~/.claude.json and no repository.
+func buildMCPCarry(homeDir, repoRoot, slug, checkout string) (*mcpCarry, []string) {
+	mc, err := collectMCP(homeDir, repoRoot, nil)
 	if err != nil {
 		return nil, []string{"Could not read your Claude Code MCP servers (" + err.Error() + "); the machine keeps the ones it has."}
 	}
@@ -322,7 +316,7 @@ func buildMCPCarry(homeDir, repoRoot, slug, checkout string, toolBins map[string
 // collectMCP is buildMCPCarry without the guest's coordinates. values,
 // when not nil, receives each templated secret's laptop value: only
 // `repose secrets import --mcp` passes one, and the carry never does.
-func collectMCP(homeDir, repoRoot string, toolBins map[string]bool, values map[string]string) (*mcpCarry, error) {
+func collectMCP(homeDir, repoRoot string, values map[string]string) (*mcpCarry, error) {
 	user, project, appr, err := readClaudeMCP(homeDir, repoRoot)
 	if err != nil {
 		return nil, err
@@ -331,7 +325,7 @@ func collectMCP(homeDir, repoRoot string, toolBins map[string]bool, values map[s
 		return nil, nil
 	}
 	c := newMCPClassifier(homeDir, claudeProjectKeys(repoRoot))
-	mc := &mcpCarry{User: map[string]map[string]any{}, Approvals: appr, ToolBins: toolBins}
+	mc := &mcpCarry{User: map[string]map[string]any{}, Approvals: appr}
 	mc.User = c.scope(user, &mc.Skipped, &mc.Cmds)
 	if project != nil {
 		mc.Project = c.scope(project, &mc.Skipped, &mc.Cmds)
@@ -393,18 +387,12 @@ func addMCPParts(p *guestPayload, mc *mcpCarry, opts carryOptions) ([]string, er
 	if err != nil {
 		return nil, err
 	}
-	var cmds []string
-	for _, l := range mc.Cmds {
-		if _, bin, _ := strings.Cut(l, " "); !mc.ToolBins[bin] {
-			cmds = append(cmds, l)
-		}
-	}
 	left := mcpLeftLines(mc.Skipped)
 	files := map[string][]byte{
 		"mcp/in.json":   b,
 		"mcp/laptop.jq": mcpLaptopJQ,
 		"mcp/templated": []byte(strings.Join(mc.Templated, "\n") + "\n"),
-		"mcp/cmds":      []byte(strings.Join(cmds, "\n") + "\n"),
+		"mcp/cmds":      []byte(strings.Join(mc.Cmds, "\n") + "\n"),
 		"mcp/left":      []byte(strings.Join(left, "\n") + "\n"),
 		"mcp/hash-user": []byte(mc.HashUser),
 		"mcp/hash-proj": []byte(mc.HashProject),
@@ -519,6 +507,51 @@ var (
 	mcpLaunchers        = setOf("npx", "node", "uvx", "uv", "python3", "python", "docker", "bunx", "bun", "deno", "pipx")
 	mcpLaptopRoots      = []string{"/Users/", "/Applications/", "/Library/", "/opt/homebrew/", "/usr/local/", "/Volumes/", "/private/", "/var/folders/"}
 )
+
+// safeBin bounds a command the guest is asked to check: nothing in the
+// list can be read as a shell word, an option or a path.
+var safeBin = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._+-]{0,99}$`)
+
+// baseCommands are the commands every guest has (the base's tool list,
+// its agents, coreutils and the shells) and the package managers
+// themselves: an MCP server's command among them is not checked.
+var baseCommands = setOf(
+	// base tool list
+	"curl", "wget", "jq", "rg", "fd", "bat", "fzf", "tree", "unzip", "zip", "zstd", "htop",
+	"git", "gh", "just", "node", "npm", "npx", "corepack", "pnpm", "pnpx", "python", "python3", "pip", "pip3",
+	"uv", "uvx", "go", "gofmt", "rustup", "cargo", "rustc", "rustfmt", "clippy-driver", "cargo-clippy",
+	"tmux", "herdr", "ssh", "scp", "eza", "zoxide", "starship", "direnv", "nvim", "vim", "vi",
+	"docker", "docker-compose", "dockerd", "nix", "nix-shell", "nix-env", "nix-build",
+	// the C toolchain and everyday CLIs of I-218
+	"cc", "gcc", "g++", "c++", "cpp", "ld", "ar", "as", "nm", "strip", "objdump", "readelf",
+	"make", "gmake", "pkg-config", "cmake", "ctest", "lsof", "dig", "nslookup", "host", "sqlite3",
+	"psql", "pg_dump", "pg_dumpall", "pg_restore", "pg_isready", "openssl", "gpg", "gpg2",
+	"killall", "fuser", "nc", "strace", "rsync", "nix-locate",
+	// the native gems' configs (compat.nix, I-265)
+	"pg_config", "mysql_config", "mariadb_config",
+	// agents and their helpers (agents.nix)
+	"claude", "codex", "opencode", "gemini", "agy", "pi", "playwright-mcp", "chrome-devtools-mcp",
+	// shell builtins and keywords
+	"cd", "echo", "exit", "export", "set", "unset", "true", "false", "test", "[", "printf", "read",
+	"source", ".", "eval", "exec", "if", "then", "else", "fi", "for", "do", "done", "while", "case", "esac",
+	"trap", "wait", "shift", "return", "local", "alias", "type", "command", "builtin", "ulimit", "umask", ":",
+	"sh", "bash", "zsh", "time", "nohup", "sudo", "env", "nice", "xargs",
+	// coreutils and friends
+	"rm", "cp", "mv", "mkdir", "rmdir", "ln", "ls", "cat", "touch", "chmod", "chown", "sleep", "kill",
+	"grep", "egrep", "sed", "awk", "find", "tr", "head", "tail", "sort", "uniq", "wc", "tee", "date",
+	"basename", "dirname", "pwd", "which", "tar", "gzip", "gunzip", "cut", "paste", "diff", "patch",
+	"stat", "realpath", "readlink", "mktemp", "seq", "yes", "whoami", "id", "hostname", "uname", "df",
+	"du", "ps", "pkill", "pgrep", "less", "more", "file", "install", "sha256sum", "md5sum", "base64",
+	"open", "xdg-open",
+)
+
+func setOf(xs ...string) map[string]bool {
+	m := make(map[string]bool, len(xs))
+	for _, x := range xs {
+		m[x] = true
+	}
+	return m
+}
 
 // mcpAgentSecret is a name an agent on the machine reads for its own
 // login or that the machine's shell uses: a secret by that name would
@@ -767,7 +800,7 @@ func (c *mcpClassifier) classify(name string, s map[string]any) mcpVerdict {
 }
 
 // checkCmd is bin when the guest should check it: not one every machine
-// has, and a safe word. addMCPParts leaves out the tools carry's bins.
+// has, and a safe word.
 func (c *mcpClassifier) checkCmd(bin string) string {
 	if baseCommands[bin] || mcpLaunchers[bin] || !safeBin.MatchString(bin) {
 		return ""
@@ -1177,20 +1210,6 @@ func sortedKeys(m map[string]any) []string {
 	}
 	sort.Strings(ks)
 	return ks
-}
-
-// toolBinsOf is the commands the tools carry installs.
-func toolBinsOf(tc *toolsCarry) map[string]bool {
-	bins := map[string]bool{}
-	if tc == nil {
-		return bins
-	}
-	for _, it := range tc.Wanted.Items {
-		for _, b := range it.Bins {
-			bins[b] = true
-		}
-	}
-	return bins
 }
 
 // mcpOutcomeLines are the MCP part's lines in carryOutcome.Lines.
