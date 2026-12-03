@@ -106,6 +106,7 @@ $ repose triggers runs --all
 ```
 :::
 
+- Each run names its window. You find the window open after the run ends. While `t-triage` is open, the next run opens `t-triage_2`.
 - A failed run notifies you.
 - A failed run is not retried. Once you fix the cause, `repose triggers fire apply --run 7c0a1b94` replays it.
 

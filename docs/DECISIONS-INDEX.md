@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1269 entries.
+1271 entries.
 
 ## Scope
 
@@ -1016,7 +1016,7 @@ pointer, not a summary.
 - **I-1250** The event door is the webhook route that exists, pointed at a receiver guestd owns on `127.0.0.1:9227`; what the edge refuses becomes a skipped run — 2026-11-17; L34749
 - **I-1252** The schedule clock is the api's, a fire is a claimed row the grpc process sends, and the grammar is six shapes with a zone — 2026-11-17; L34786
 - **I-1254** Admission is ordered, every drop is a run row, and the gate is a command; repose checks no provider's signature — 2026-11-17; amended by I-1898; L34861
-- **I-1256** A run is one tmux window, started with the prompt on the agent's own command line, supervised by guestd, and reconciled from tmux; a failure notifies and a success says only what the agent said — 2026-11-17; amended by I-1356; amended by I-1896; L34920
+- **I-1256** A run is one tmux window, started with the prompt on the agent's own command line, supervised by guestd, and reconciled from tmux; a failure notifies and a success says only what the agent said — 2026-11-17; amended by I-1356; amended by I-1896; partly amended by I-1932; L34920
 - **I-1258** Triggers is a project's third tab, after Browser — 2026-11-17; amended by I-1906; L34986
 - **I-1260** A trigger run is use for the unused notice, counted from `trigger_runs` — 2026-11-17; L35032
 - **I-1262** A trigger's limits are per trigger, and the retention is a route's twenty — 2026-11-17; L35051
@@ -1297,8 +1297,9 @@ pointer, not a summary.
 - **I-1908** App mode's grant of a machine's own repository is recorded and shown as automatic, never as a standing grant, and each account can turn it off (the owner, 2026-12-02) — amended by I-1910; L40690
 - **I-1910** App mode's automatic GitHub grant is a machine's first hour; after it an agent's ask for its own repository is granted at once; an asked grant lasts 1 hour by default; the history shows one row per machine run (the owner, 2026-12-02) — L40699
 - **I-1912** A grant may name less than a preset: comma-joined `product:access[:resource]` parts, and a Cloudflare grant then holds only those products, DNS on the zones it names (the owner, 2026-12-02) — amended by I-1916; L40708
-- **I-1914** An AWS grant gets credentials the api assumed, never the federation token; a narrow AWS scope is a session policy on the role it rides on (the owner, 2026-12-02); amended by I-1930 — L40717
+- **I-1914** An AWS grant gets credentials the api assumed, never the federation token; a narrow AWS scope is a session policy on the role it rides on (the owner, 2026-12-02) — amended by I-1930; L40717
 - **I-1916** A narrow grant refused by its provider is checked but never minted again: the refusal is its scope's (2026-12-02) — L40724
 - **I-1918** A temporary machine made in a checkout reaches that checkout's GitHub repository as any machine does: the project keeps the remote as `checkout_remote` (the owner, 2026-12-03: "yes if there's a repo") — L40729
 - **I-1920** The landing's section 01 is four separate cards with the owner's copy, each with a picture over its title, two across from 960px wide; the hero screenshots show one paused machine and two frozen ones (the owner, 2026-12-02 and 2026-12-03) — L40734
 - **I-1930** An AWS role that STS refuses at a grant's assume marks the connector broken, as a refused token does; the agent reads which role AWS refused (2026-12-03, ENG-334) — L40743
+- **I-1932** A trigger run never takes the name of an open window and its second name is `t-<trigger>_2`, a run ends at the first sample after its agent's own hook says it worked, and `repose run -p` sends its prompt on ssh's stdin (ENG-366, ENG-367, ENG-360, 2026-12-03) — L40747

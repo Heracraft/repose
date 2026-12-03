@@ -483,8 +483,14 @@ func (r *Runner) Start(ctx context.Context, req Request) (Result, error) {
 	// run's place in the registry are taken under one lock: two
 	// deliveries that arrive together would otherwise both pass a limit
 	// of one and both take the name `t-apply`, and tmux would open two
-	// windows with one name for the timeout to pick between.
-	rn, reason := r.reserve(t, req)
+	// windows with one name for the timeout to pick between. The names
+	// tmux has open are taken too: a run that ended leaves its window
+	// open with the agent at its prompt, and a second window of the same
+	// name is one no `-t` can pick and one whose agent the supervisor
+	// would read for this run (ENG-366). tmux not answering leaves the
+	// registry's names, which is what a machine with no session has.
+	open, _ := r.windows(ctx)
+	rn, reason := r.reserve(t, req, open)
 	if reason != "" {
 		return r.skip(req, reason), nil
 	}
@@ -614,7 +620,7 @@ func max32(a, b uint32) uint32 {
 // reserve takes the slot, the hour's place and the window's name under
 // one lock, and puts the run in the registry before anything slow
 // happens. A refusal from here on calls release.
-func (r *Runner) reserve(t Trigger, req Request) (*run, string) {
+func (r *Runner) reserve(t Trigger, req Request, open []string) (*run, string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cutoff := r.now().Add(-time.Hour)
@@ -630,6 +636,9 @@ func (r *Runner) reserve(t Trigger, req Request) (*run, string) {
 	}
 	working := 0
 	taken := map[string]bool{}
+	for _, w := range open {
+		taken[w] = true
+	}
 	for _, other := range r.runs {
 		if !other.Ended {
 			taken[other.Window] = true
@@ -670,16 +679,20 @@ func (r *Runner) release(id string) {
 	delete(r.runs, id)
 }
 
-// freeWindow is `t-<trigger>`, and `t-<trigger>.2` for a second
-// concurrent run: a dot, because a trigger may be named `apply-2` and
-// `t-apply-2` would be both that trigger's window and the second run of
-// `apply` (I-1256).
+// freeWindow is `t-<trigger>`, and `t-<trigger>_2` while that name is
+// taken by a run in flight or by a window still open. An underscore,
+// because a trigger's name is `[a-z0-9-]` and tmux reads nothing in it:
+// a dash made `t-apply-2` both the second run of `apply` and the first
+// of `apply-2`, and the dot I-1256 chose is tmux's pane separator, so
+// `-t todo-app:t-apply.2` named pane 2 of `t-apply`. `display` read the
+// first window's agent and `kill-window` refused it ("can't find pane:
+// 2", tmux 3.7c, I-1932), so the timeout could not end a second run.
 func freeWindow(base string, taken map[string]bool) string {
 	if !taken[base] {
 		return base
 	}
 	for n := 2; ; n++ {
-		if w := base + "." + strconv.Itoa(n); !taken[w] {
+		if w := base + "_" + strconv.Itoa(n); !taken[w] {
 			return w
 		}
 	}
@@ -1228,7 +1241,8 @@ func (r *Runner) Reconcile(ctx context.Context) {
 
 // OnAgentEvent is an agent hook from one of the machine's windows. A
 // `--done` in a trigger's window is that run's summary: the state is the
-// machine's and the words are the agent's (I-688).
+// machine's and the words are the agent's (I-688). A prompt, a resume or
+// a completed turn says the agent worked there.
 func (r *Runner) OnAgentEvent(window, kind, summary, linkURL, linkLabel string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1237,7 +1251,16 @@ func (r *Runner) OnAgentEvent(window, kind, summary, linkURL, linkLabel string) 
 			continue
 		}
 		switch kind {
+		case "prompt", "resume", "completed":
+			// The agent took a turn in this window. The supervisor's
+			// five-second sample misses a turn of a few seconds, and
+			// SettleGrace then held the run open for two minutes after
+			// its agent had finished (ENG-367). The hook is the agent
+			// saying it worked, so the next idle sample ends the run.
+			rn.SawAgent, rn.SawWorking = true, true
 		case "agent_done", "agent_message":
+			// `repose-notify` is a command the agent ran: it worked.
+			rn.SawAgent, rn.SawWorking = true, true
 			if summary != "" {
 				rn.Summary = cut(summary, SummaryCap)
 				rn.LinkURL, rn.LinkLabel = linkURL, linkLabel

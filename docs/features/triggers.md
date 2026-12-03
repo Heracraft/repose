@@ -627,10 +627,19 @@ I-780 names one prompt no form takes: a prompt beginning with `@` on
 `pi`, which pi reads as a file include. `add` refuses that pair and says
 which, rather than falling back to a path that works once in ten.
 
-A second concurrent run is `t-<trigger>.2`, with a dot and not a dash: a
+A second run while `t-<trigger>` is open is `t-<trigger>_2`, then `_3`,
+and the name taken is any guestd's registry holds for a run in flight or
+`tmux list-windows` prints (I-1932). A run that ended leaves its window
+open with the agent at its prompt (§8.3), and before I-1932 the next run
+opened a second window of the same name: tmux refused that name as a
+target, and the supervisor's by-name reads could take the first
+window's idle agent for the second run's. An underscore, not a dash: a
 trigger may be named `apply-2`, and `t-apply-2` would then be both that
-trigger's window and the second run of `apply`. The timeout would kill
-the wrong window and the reconcile would credit the wrong trigger.
+trigger's window and the second run of `apply`, so the timeout would
+kill the wrong window and the reconcile would credit the wrong trigger.
+Not a dot either, which I-1256 chose: tmux reads `t-apply.2` in a
+target as pane 2 of `t-apply`, so `display` read the first run's window
+and `kill-window` failed with "can't find pane: 2" (tmux 3.7c, I-1932).
 
 **A run is keyed by its id, not by its window.** guestd keeps
 `/run/repose/triggers/<run_id>` for each run it started, holding the
@@ -754,7 +763,12 @@ look exactly like a finished turn, and the supervisor ticks every five
 seconds. The first draft therefore reported a run `done`, with no
 summary, while its agent was still starting — and `--stop-after` then
 stopped the machine under it. An agent that is in its window and has not
-worked after two minutes is believed, so a run still ends. The run's
+worked after two minutes is believed, so a run still ends. "Seen
+working" includes the agent's own hooks in the run's window (a prompt,
+a resume, a finished turn, a `repose-notify`), not only the five-second
+sample: an agent that took the prompt and finished between two samples
+never read working, and the run stayed open for the whole two minutes,
+which TOOK showed and `--stop-after` paid for (I-1932). The run's
 state is:
 
 - `done` — the turn ended. The summary is what the agent sent with

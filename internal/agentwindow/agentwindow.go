@@ -319,6 +319,16 @@ const promptMarker = "\x00repose-prompt\x00"
 // one-command line is under bash. ok is false where StartCommand would
 // carry no prompt: no form for binary, or a form that refuses prompt.
 func StartCommandFromFile(binary, prompt, promptFile string) (string, bool) {
+	return StartCommandReading(binary, prompt, Quote(promptFile), nil, false)
+}
+
+// StartCommandReading is StartCommandFromFile with the file named by a
+// shell word the window's bash expands (`"$HOME"/...`), the words pre
+// before the prompt's form (`--resume <id>`), and, when remove is set,
+// the file deleted once it is read. `repose run -p` sends its prompt to
+// the guest on ssh's stdin and the window reads it from there, which is
+// what lets the prompt outgrow tmux's 16 KiB command (ENG-360).
+func StartCommandReading(binary, prompt, fileWord string, pre []string, remove bool) (string, bool) {
 	if _, ok := PromptArgv(binary, prompt); !ok {
 		return "", false
 	}
@@ -326,7 +336,14 @@ func StartCommandFromFile(binary, prompt, promptFile string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	line := "repose_p=$(cat -- " + Quote(promptFile) + ") && exec " + Quote(binary)
+	line := "repose_p=$(cat -- " + fileWord + ")"
+	if remove {
+		line += " && rm -f -- " + fileWord
+	}
+	line += " && exec " + Quote(binary)
+	for _, a := range pre {
+		line += " " + Quote(a)
+	}
 	carried := 0
 	for _, a := range args {
 		before, after, found := strings.Cut(a, promptMarker)
