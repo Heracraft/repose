@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/heracraft/repose/internal/connectors"
 	"github.com/heracraft/repose/internal/guestd/questions"
 )
 
@@ -183,9 +184,12 @@ func TestGitCredential(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "github", "token"), []byte("ghs_abc\n"), 0o400)
 	_ = os.WriteFile(filepath.Join(dir, "github", "repositories"), []byte("acme/app\nacme/api\n"), 0o444)
 	run := func(in string, args ...string) string {
-		var out strings.Builder
-		if c := gitCredential(args, strings.NewReader(in), &out); c != 0 {
+		var out, errb strings.Builder
+		if c := gitCredential(args, strings.NewReader(in), &out, &errb); c != 0 {
 			t.Fatalf("exit %d", c)
+		}
+		if errb.Len() > 0 {
+			t.Fatalf("stderr %q with a token", errb.String())
 		}
 		return out.String()
 	}
@@ -203,6 +207,24 @@ func TestGitCredential(t *testing.T) {
 	if got := run("protocol=https\nhost=github.com\npath=acme/app\n", "nothere", "get"); got != "" {
 		t.Errorf("unknown connector answered %q", got)
 	}
+
+	// No token: nothing on stdout, so git asks gh; the delivery's ask
+	// line, when there is one (App mode, no grant; I-1910), on stderr.
+	_ = os.Remove(filepath.Join(dir, "github", "token"))
+	noToken := func() (string, string) {
+		var out, errb strings.Builder
+		if c := gitCredential([]string{"github", "get"}, strings.NewReader("protocol=https\nhost=github.com\npath=acme/app\n"), &out, &errb); c != 0 {
+			t.Fatalf("exit %d", c)
+		}
+		return out.String(), errb.String()
+	}
+	if out, errs := noToken(); out != "" || errs != "" {
+		t.Fatalf("no token, no ask line: stdout %q stderr %q", out, errs)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "github", "ask"), []byte("ask line\n"), 0o444)
+	if out, errs := noToken(); out != "" || errs != "ask line\n" {
+		t.Fatalf("no token, an ask line: stdout %q stderr %q", out, errs)
+	}
 }
 
 // openGrantQ waits for the open grant question at scope.
@@ -217,4 +239,21 @@ func openGrantQ(t *testing.T, g *guestSide, scope string) questions.Question {
 	}
 	t.Fatal("the grant ask never reached guestd")
 	return questions.Question{}
+}
+
+// TestCoversNarrow (DECISIONS I-1912): a live narrow grant answers an ask
+// whose parts it holds, in any order or case; one it lacks is asked for.
+func TestCoversNarrow(t *testing.T) {
+	e := connectors.GuestEntry{Kind: connectors.KindCloudflare, Scope: "dns:edit:example.com,workers:edit"}
+	for scope, want := range map[string]bool{
+		"workers:read": true, "Workers:Edit": true, "dns:read:Example.com": true, "workers:edit,dns:edit:example.com": true,
+		"r2:read": false, "dns:edit": false, "viewer": false,
+	} {
+		if got := covers(e, scope); got != want {
+			t.Errorf("%q: %v, want %v", scope, got, want)
+		}
+	}
+	if !covers(connectors.GuestEntry{Kind: connectors.KindCoolify, Scope: "full"}, "full") {
+		t.Error("a preset does not cover itself")
+	}
 }

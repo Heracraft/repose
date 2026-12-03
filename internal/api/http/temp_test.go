@@ -57,6 +57,7 @@ func TestTempCreateAndKeepContract(t *testing.T) {
 		{"name": "short", "class": "small", "expires_in_s": 60},
 		{"name": "long", "class": "small", "expires_in_s": 86401},
 		{"name": "remote", "class": "small", "expires_in_s": 3600, "remote_url": "github.com/a/b"},
+		{"name": "checkout", "class": "small", "checkout_remote": "github.com/a/b"},
 	} {
 		if r := e.do(t, tok, "POST", "/projects", body); r.status != 400 || errCode(r) != "invalid" {
 			t.Fatalf("create %v: %d %s", body, r.status, r.raw)
@@ -292,5 +293,22 @@ func TestTempExtendContract(t *testing.T) {
 	}
 	if r := e.do(t, tok, "PATCH", path, map[string]any{"expires_in_s": 3600}); r.status != 400 || errCode(r) != "invalid" {
 		t.Fatalf("extend a normal project: %d %s", r.status, r.raw)
+	}
+}
+
+// A temporary project keeps its checkout's remote as checkout_remote, for
+// GitHub reach only: remote_url stays null (DECISIONS I-1918).
+func TestTempKeepsCheckoutRemote(t *testing.T) {
+	e, tok, _ := tempEnv(t, "tmp-wxyz")
+	r := e.do(t, tok, "POST", "/projects", map[string]any{"name": "tmp-repo", "class": "small", "expires_in_s": 3600, "checkout_remote": "github.com/a/b"})
+	if r.status != 201 {
+		t.Fatalf("create: %d %s", r.status, r.raw)
+	}
+	var remote, checkout *string
+	if err := e.h.Pool.QueryRow(e.h.Ctx, "select remote_url, checkout_remote from projects where name = 'tmp-repo'").Scan(&remote, &checkout); err != nil {
+		t.Fatal(err)
+	}
+	if remote != nil || checkout == nil || *checkout != "github.com/a/b" {
+		t.Fatalf("remote_url %v checkout_remote %v", remote, checkout)
 	}
 }

@@ -2194,8 +2194,15 @@ func createProjectForRun(ctx context.Context, e *Env, remote string, opts RunOpt
 	req := CreateProjectRequest{Name: name, RemoteURL: remote, Class: class, TZ: localTZ(), PersonalOptOut: opts.NoPersonal}
 	if opts.Temp > 0 {
 		// Found by nothing and cached nowhere (I-351): its name is how
-		// every later command reaches it.
-		req.RemoteURL, req.ExpiresIn = "", int64(opts.Temp/time.Second)
+		// every later command reaches it. The checkout's remote goes as
+		// checkout_remote, for GitHub reach only (I-1918); a home folder's
+		// (dotfiles) is not the machine's.
+		deps := defaultResolveDeps()
+		checkout := ""
+		if !inHomeFolder(e.Cwd, deps) {
+			checkout = deps.RemoteFor(e.Cwd)
+		}
+		req.RemoteURL, req.ExpiresIn, req.CheckoutRemote = "", int64(opts.Temp/time.Second), checkout
 	}
 	// config.toml's default_agent becomes the new project's own default,
 	// which is what `run -p PROMPT` without --agent reads; an existing

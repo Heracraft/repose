@@ -125,10 +125,10 @@ for (const n of [40, 150]) {
 		// and no second way to them: the filter control is the way.
 		await expect(table.locator('tbody[data-band=off]')).toHaveCount(0);
 		await expect(page.getByTestId('all-stopped')).toHaveCount(0);
-		// "Needs you" keeps its head, since no filter names it; "Running"
-		// does not, because the control already says Running (I-896).
-		await expect(table.getByRole('rowgroup').filter({ hasText: 'Needs you' })).toHaveCount(1);
-		await expect(table.locator('.band-head', { hasText: /^Running$/ })).toHaveCount(0);
+		// The waiting band keeps its head, since no filter names it; the up
+		// band does not, because the control already says Running (I-896).
+		await expect(table.locator('tbody[data-band=waiting] .band-head')).toHaveCount(1);
+		await expect(table.locator('tbody[data-band=up] .band-head')).toHaveCount(0);
 		await shots(page, `projects-running-${n}`);
 		await page.setViewportSize({ width: 1440, height: 900 });
 		await filters.getByRole('link', { name: 'Stopped' }).click();

@@ -129,13 +129,22 @@ func TestGitHubDefaultGrantIsTheProjectsRepository(t *testing.T) {
 	if n := e.count("select count(*) from connector_grants where ended_at is null"); n != 1 {
 		t.Fatalf("%d live grants under the wider one, want 1", n)
 	}
-	// It ends; the next tick gives the machine its automatic grant back.
+	// It ends, and nothing comes back on its own: an agent asks, and its
+	// ask for its own repository is granted at once, at editor (I-1910);
+	// one for a connector that does not reach it waits for a tap.
 	if err := e.svc.Revoke(e.ctx, e.user, e.proj, uuid.MustParse(gv.ID)); err != nil {
 		t.Fatal(err)
 	}
 	_ = e.svc.Tick(e.ctx)
-	if n := e.count("select count(*) from connector_grants where ended_at is null and github_repo = 'acme/web' and scope = 'editor'"); n != 1 {
-		t.Fatalf("the automatic grant did not come back: %d", n)
+	if n := e.count("select count(*) from connector_grants where ended_at is null"); n != 0 {
+		t.Fatalf("%d grants came back with nobody asking", n)
+	}
+	ask, err := e.svc.ResolveAsk(e.ctx, e.proj, "gh-acme", "", 0)
+	if err != nil || !ask.Auto || ask.Scope != "editor" || ask.DurationS != cn.DefaultGrantSeconds {
+		t.Fatalf("the agent's ask: %+v (%v)", ask, err)
+	}
+	if ask, err := e.svc.ResolveAsk(e.ctx, e.proj, "gh-owner", "", 0); err != nil || ask.Unknown || ask.Auto {
+		t.Fatalf("an ask of a connector that does not reach the repository: %+v (%v)", ask, err)
 	}
 }
 
@@ -156,8 +165,20 @@ func TestGitHubAutomaticGrantSwitch(t *testing.T) {
 	if n := e.count("select count(*) from connector_grants where ended_at is null and granted_via = 'automatic' and github_repo = 'owner/web'"); n != 1 {
 		t.Fatalf("%d live automatic grants, want 1", n)
 	}
+	if file(e.delivery("gh-owner"), cn.GitHubAskFile) != "" {
+		t.Fatal("a live grant's delivery carries the ask line")
+	}
 	if n := e.count("select count(*) from connector_grants where granted_via = 'standing'"); n != 0 {
 		t.Fatalf("%d grants recorded as standing with no standing grant set", n)
+	}
+	// The first hour, and nothing renews it (I-1910).
+	if n := e.count("select count(*) from connector_grants where ended_at is null and abs(extract(epoch from expires_at - starts_at) - 3600) < 5"); n != 1 {
+		t.Fatalf("%d one-hour automatic grants, want 1", n)
+	}
+	e.advance(50 * time.Minute)
+	_ = e.svc.Tick(e.ctx)
+	if n := e.count("select count(*) from connector_grants"); n != 1 {
+		t.Fatalf("near its end the tick made %d grants, want the one", n)
 	}
 
 	// Off: the live one ends, and neither a start nor the tick gives it back.
@@ -176,6 +197,23 @@ func TestGitHubAutomaticGrantSwitch(t *testing.T) {
 	}
 	if n := e.count("select count(*) from audit_log where action = 'github_automatic' and detail->>'to' = 'false'"); n != 1 {
 		t.Fatalf("turning it off left %d audit rows, want 1", n)
+	}
+	if ask, err := e.svc.ResolveAsk(e.ctx, e.proj, "gh-owner", "", 0); err != nil || ask.Auto || ask.Scope != "viewer" {
+		t.Fatalf("an ask with the switch off: %+v (%v)", ask, err)
+	}
+	// No grant in App mode: git's helper has a line to print; outside
+	// App mode gh answers, and it has none.
+	if !strings.Contains(file(e.delivery("gh-owner"), cn.GitHubAskFile), "repose-ask --grant gh-owner") {
+		t.Fatal("no grant in App mode: no ask line")
+	}
+	if err := e.svc.SetGitHubMode(e.ctx, e.user, "login"); err != nil {
+		t.Fatal(err)
+	}
+	if file(e.delivery("gh-owner"), cn.GitHubAskFile) != "" {
+		t.Fatal("login mode carries the ask line")
+	}
+	if err := e.svc.SetGitHubMode(e.ctx, e.user, "app"); err != nil {
+		t.Fatal(err)
 	}
 
 	// A standing grant the owner sets is recorded as one.
@@ -267,5 +305,23 @@ func TestGitHubRefusalIsTheGrants(t *testing.T) {
 	_ = e.svc.Tick(e.ctx)
 	if v, _ := e.svc.Get(e.ctx, e.user, "gh-owner"); v.Status != "ok" {
 		t.Fatalf("one refused grant broke the connector: %s/%s", v.Status, v.StatusReason)
+	}
+}
+
+// A temporary machine made in a checkout of a GitHub repository reaches
+// that repository as any project does: its checkout_remote stands in for
+// the remote_url it never has (DECISIONS I-1918, I-347).
+func TestGitHubAutomaticGrantOnATemporaryMachine(t *testing.T) {
+	e := newDEnv(t)
+	e.exec("update projects set remote_url = null, checkout_remote = 'github.com/owner/web', expires_at = now() + interval '1 hour' where id = $1", e.proj)
+	e.connectGitHub(4242, "owner", []string{"owner/web", "owner/api"}, nil)
+	if err := e.svc.OnStart(e.ctx, e.proj); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count("select count(*) from connector_grants where ended_at is null and granted_via = 'automatic' and github_repo = 'owner/web'"); n != 1 {
+		t.Fatalf("%d automatic grants of owner/web, want 1", n)
+	}
+	if ask, err := e.svc.ResolveAsk(e.ctx, e.proj, "gh-owner", "", 0); err != nil || !ask.Auto {
+		t.Fatalf("the agent's ask: %+v (%v)", ask, err)
 	}
 }

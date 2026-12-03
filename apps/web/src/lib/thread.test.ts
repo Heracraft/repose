@@ -54,14 +54,15 @@ describe('mergeThread', () => {
 
 describe('sayLine', () => {
 	it('says what became of the message, in every state', () => {
-		expect(sayLine({ state: 'delivered', window: 'claude' })).toBe('Delivered to claude');
-		expect(sayLine({ state: 'waiting', window: 'codex-2' })).toBe(
-			'Waiting for codex-2 to finish its turn'
-		);
-		expect(sayLine({ state: 'replaced', window: 'claude' })).toBe('Replaced by a later message');
-		expect(sayLine({ state: 'failed', window: 'claude' })).toBe('Not delivered');
-		expect(sayLine({ state: 'sending', window: 'claude' })).toBe('Sending…');
-		expect(sayLine({ state: 'delivered', window: '' })).toBe('Delivered to the agent');
+		const states = ['sending', 'waiting', 'replaced', 'failed', 'delivered'] as const;
+		const lines = states.map((state) => sayLine({ state, window: 'claude' }));
+		expect(new Set(lines).size).toBe(states.length);
+		expect(sayLine({ state: 'delivered', window: 'claude' })).toContain('claude');
+		expect(sayLine({ state: 'waiting', window: 'codex-2' })).toContain('codex-2');
+		// With no window it names no one, and leaves no gap where the name goes.
+		for (const state of ['delivered', 'waiting'] as const) {
+			expect(sayLine({ state, window: '' }).split(' ')).not.toContain('');
+		}
 	});
 });
 

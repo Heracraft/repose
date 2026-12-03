@@ -425,7 +425,7 @@
 							{/each}
 						</select>
 					{:else if targetAgent}
-						<span class="to-one">
+						<span class="to-one" data-testid="convo-to" data-key={sayKey(targetAgent)}>
 							<span class="hk-dot hk-dot--{agentTone(targetAgent.state)}" aria-hidden="true"
 							></span>{toLabel(targetAgent)}{agentStateLabel(targetAgent.state)
 								? ` · ${agentStateLabel(targetAgent.state)}`

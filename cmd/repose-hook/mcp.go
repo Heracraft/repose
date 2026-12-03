@@ -133,7 +133,7 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return mcpshim.ServeConnector(args[1], stdin, stdout, stderr)
 	case "git-credential":
-		return gitCredential(args[1:], stdin, stdout)
+		return gitCredential(args[1:], stdin, stdout, stderr)
 	case "relay":
 		// The agent relay's tools (DECISIONS I-1786), for the agent
 		// that started this process.

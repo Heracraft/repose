@@ -489,7 +489,8 @@ test('a stopped row says when it last ran, and shows no agent column filler', as
 		await expect(page).toHaveURL(/[?&]q=rest-app/);
 	}
 	const r = row(page, p.name);
-	await expect(r).toContainText(/last run|made/);
+	// The state cell says when it last ran, as an age: it was made a moment ago.
+	await expect(r.locator('td').nth(1)).toContainText(/just now|\b\d+[mhd] ago\b/);
 	// "none" belongs to a machine that is up and running nothing; a
 	// stopped one can run nothing, so the word said nothing. (The Last
 	// snapshot cell keeps its "none": a stopped machine can have one.)
@@ -518,7 +519,8 @@ test('the phone row carries a temporary machine’s countdown', async ({ page })
 	await page.goto('/projects');
 	const li = page.locator('main .mgroup > li').filter({ hasText: p.name });
 	await expect(li).toContainText('temporary');
-	await expect(li).toContainText(/destroyed in|left/);
+	// Two hours from its start, rounded up.
+	await expect(li).toContainText(/\b2h\b/);
 });
 
 // Stopping a machine must not slide its row away from the pointer that
@@ -555,7 +557,7 @@ test('a machine whose host is not answering says so on its row', async ({ page }
 		await route.fulfill({ response: res, json: list });
 	});
 	await page.goto('/projects');
-	await expect(row(page, p.name)).toContainText('not answering');
+	await expect(row(page, p.name).getByTestId('row-host-offline')).toBeVisible();
 });
 
 // A machine in error was visible only as a red line inside its own row.

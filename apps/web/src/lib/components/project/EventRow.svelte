@@ -61,7 +61,7 @@
 	});
 </script>
 
-<li class="event-row" data-testid="event-row" data-kind={event.kind}>
+<li class="event-row" data-testid="event-row" data-kind={event.kind} data-tone={info.tone}>
 	<time class="time" datetime={event.ts} title={dateTime(event.ts)}>{clockTime(event.ts)}</time>
 	<span class="kind"
 		><span class="hk-dot {toneDot} kdot" aria-hidden="true"></span>{info.label}</span

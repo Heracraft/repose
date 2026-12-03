@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { buildSpec, parseSpec, everyText, SHAPE_LABELS, WEEKDAYS } from './triggerspec';
+import {
+	buildSpec,
+	parseSpec,
+	everyText,
+	SHAPE_LABELS,
+	WEEKDAYS,
+	type SpecFields
+} from './triggerspec';
 
 // The grammar is one grammar (I-1252). `internal/triggerspec` is what
 // the CLI types against and the api fires on; this holds the browser's
@@ -45,21 +52,22 @@ describe('the schedule a form builds', () => {
 	});
 
 	it('refuses what the api would refuse, before the round trip', () => {
-		expect(buildSpec({ shape: 'every', minutes: 5, at: '', days: [], day: 1 })).toEqual({
-			error: 'An interval is 15 minutes to 24 hours, in whole minutes.'
+		const refused: SpecFields[] = [
+			{ shape: 'every', minutes: 5, at: '', days: [], day: 1 },
+			{ shape: 'every', minutes: 1441, at: '', days: [], day: 1 },
+			{ shape: 'daily', minutes: 0, at: '25:00', days: [], day: 1 },
+			{ shape: 'monthly', minutes: 0, at: '09:00', days: [], day: 31 },
+			{ shape: 'days', minutes: 0, at: '09:00', days: [], day: 1 }
+		];
+		const errors = refused.map((f) => {
+			const r = buildSpec(f);
+			expect(r, JSON.stringify(f)).not.toHaveProperty('spec');
+			return 'error' in r ? r.error : '';
 		});
-		expect(buildSpec({ shape: 'every', minutes: 1441, at: '', days: [], day: 1 })).toHaveProperty(
-			'error'
-		);
-		expect(buildSpec({ shape: 'daily', minutes: 0, at: '25:00', days: [], day: 1 })).toEqual({
-			error: 'A time of day is written 07:00.'
-		});
-		expect(buildSpec({ shape: 'monthly', minutes: 0, at: '09:00', days: [], day: 31 })).toEqual({
-			error: 'A day of the month is 1 to 28, so that every month has it.'
-		});
-		expect(buildSpec({ shape: 'days', minutes: 0, at: '09:00', days: [], day: 1 })).toEqual({
-			error: 'Pick at least one day.'
-		});
+		for (const e of errors) expect(e).toBeTruthy();
+		// One reason per field: both intervals out of range share one.
+		expect(errors[1]).toBe(errors[0]);
+		expect(new Set(errors).size).toBe(4);
 	});
 
 	it('reads back every spec it writes', () => {

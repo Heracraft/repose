@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -253,6 +254,7 @@ func TestUpdateConnectorsPushSites(t *testing.T) {
 	a := newAskEnvOpts(t, "cnpush", apitest.Options{Connectors: func(s *connectors.Service) {
 		s.Issuer = iss
 		s.Now = now
+		s.STS = &stubSTS{now: now}
 	}})
 	pid := a.p.ID.String()
 	guest := a.p.GuestID.String()
@@ -271,18 +273,27 @@ func TestUpdateConnectorsPushSites(t *testing.T) {
 	}
 	a.h.WaitIdle(a.p.ID)
 	set, n1 := lastConnectors(a.h.Fake.Commands(), guest)
-	if n1 != n0+1 || grantOf(set, "aws") != cn.GrantLive || len(set[0].Files) != 1 || len(set[0].Env) != 4 {
+	if n1 != n0+1 || grantOf(set, "aws") != cn.GrantLive || len(set[0].Files) != 2 || len(set[0].Env) != 3 {
 		t.Fatalf("after grant: %d %+v", n1, set)
 	}
-	tok1 := string(set[0].Files[0].Value)
-	// 26 minutes on, the tick pushes a fresh token; the env is unchanged.
+	creds := func(d *hostdv1.ConnectorDelivery) string {
+		for _, f := range d.Files {
+			if f.Name == cn.AWSCredentialsFile {
+				return string(f.Value)
+			}
+		}
+		return ""
+	}
+	tok1 := creds(set[0])
+	// 26 minutes on, the tick pushes fresh credentials; the env is
+	// unchanged (DECISIONS I-1914).
 	clock.Add(int64(26 * time.Minute))
 	if err := a.h.Connectors.Tick(a.h.Ctx); err != nil {
 		t.Fatal(err)
 	}
 	a.h.WaitIdle(a.p.ID)
 	set2, n2 := lastConnectors(a.h.Fake.Commands(), guest)
-	if n2 != n1+1 || string(set2[0].Files[0].Value) == tok1 {
+	if n2 != n1+1 || tok1 == "" || creds(set2[0]) == tok1 {
 		t.Fatalf("30-minute push: %d", n2)
 	}
 	for i := range set[0].Env {
@@ -424,4 +435,18 @@ func TestGrantQuestionDuplicateAndCoolOff(t *testing.T) {
 		t.Fatalf("no cool-off after a deny: %s", state(qd))
 	}
 	t.Logf("states: open %s, second %s, after dismiss %s, after deny %s", state(qa), state(qb), state(qc), state(qd))
+}
+
+// stubSTS assumes any role, with numbered credentials that last what was
+// asked from now (DECISIONS I-1914).
+type stubSTS struct {
+	n   atomic.Int64
+	now func() time.Time
+}
+
+func (s *stubSTS) AssumeRole(context.Context, string, string, string) error { return nil }
+
+func (s *stubSTS) Credentials(_ context.Context, _, _, _, _ string, secs int) (*connectors.AWSCreds, error) {
+	n := s.n.Add(1)
+	return &connectors.AWSCreds{AccessKeyID: fmt.Sprintf("ASIASTUB%d", n), SecretAccessKey: "s", SessionToken: "t", Expiration: s.now().Add(time.Duration(secs) * time.Second)}, nil
 }

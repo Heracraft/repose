@@ -232,9 +232,12 @@ func (s *cshim) usableLocked() string {
 		return connectors.ErrGrantEnded
 	}
 	if s.local() != nil && !relayedKind(e.Kind) {
-		// A federated local server reads its token file; the grant is
-		// usable once the file is there.
-		if _, err := os.Stat(filepath.Join(s.dir, s.name, connectors.TokenFile)); err != nil {
+		// A federated local server reads its credential: a token file, or
+		// for AWS the credentials the api assumed (DECISIONS I-1914); the
+		// grant is usable once one is there.
+		_, terr := os.Stat(filepath.Join(s.dir, s.name, connectors.TokenFile))
+		_, cerr := os.Stat(filepath.Join(s.dir, s.name, connectors.AWSCredentialsFile))
+		if terr != nil && cerr != nil {
 			return connectors.ErrGrantPending
 		}
 	}

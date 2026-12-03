@@ -2,8 +2,6 @@ package connectors_test
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -138,23 +136,31 @@ func TestAWSSetupIsNotBroken(t *testing.T) {
 	}
 }
 
-// Finding 7: a federation token never outlives its grant.
+// A grant's AWS credentials end with it: assumed for the grant's time
+// left, at least STS's 15 minutes and at most an hour (DECISIONS I-1914;
+// before, the machine's federation token ended with the grant).
 func TestFederationTokenEndsWithTheGrant(t *testing.T) {
 	e := newEnv(t)
-	e.svc.STS = nil
-	if _, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Inputs: map[string]string{"viewer_role_arn": "arn:aws:iam::123456789012:role/v"}}); err != nil {
+	viewer := "arn:aws:iam::123456789012:role/v"
+	v, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Inputs: map[string]string{"viewer_role_arn": viewer}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, DurationS: 600, Via: cn.ViaCLI}); err != nil {
+	e.sts.AddRole(viewer, sts.Trust{Issuer: e.issuer.URL, Aud: "sts.amazonaws.com", Sub: v.Scopes[0].Sub})
+	if _, err := e.svc.Check(e.ctx, e.user, "aws"); err != nil {
 		t.Fatal(err)
 	}
-	set, _ := e.svc.ForGuest(e.ctx, e.proj)
-	parts := strings.Split(string(set[0].Files[0].Value), ".")
-	b, _ := base64.RawURLEncoding.DecodeString(parts[1])
-	var c struct{ Iat, Exp int64 }
-	_ = json.Unmarshal(b, &c)
-	if c.Exp-c.Iat != 600 {
-		t.Fatalf("token life %d, want the grant's 600", c.Exp-c.Iat)
+	for _, c := range []struct{ grant, want int }{{600, 900}, {1800, 1800}, {6 * 3600, 3600}} {
+		if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, DurationS: c.grant, Via: cn.ViaCLI}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.ForGuest(e.ctx, e.proj); err != nil {
+			t.Fatal(err)
+		}
+		calls := e.sts.Calls()
+		if got := calls[len(calls)-1].Seconds; got < c.want-2 || got > c.want {
+			t.Fatalf("a %ds grant's credentials last %ds, want %d", c.grant, got, c.want)
+		}
 	}
 }
 

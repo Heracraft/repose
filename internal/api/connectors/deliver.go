@@ -64,6 +64,10 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 		}
 	}
 	out := []*hostdv1.ConnectorDelivery{}
+	appMode := false
+	if m, err := githubMode(ctx, s.Pool, userID); err == nil {
+		appMode = m == GitHubModeApp
+	}
 	for _, r := range rows {
 		def := cn.Lookup(r.Kind)
 		if def == nil {
@@ -97,6 +101,12 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 					if s.Issuer != nil {
 						d.Grant = cn.GrantLive
 					}
+				} else if r.Kind == cn.KindAWS {
+					// AWS: credentials, never the token (DECISIONS I-1914).
+					if files := s.awsFiles(ctx, r, g); files != nil {
+						d.Grant = cn.GrantLive
+						d.Files = append(d.Files, files...)
+					}
 				} else if tok := s.federationToken(ctx, r, g); tok != "" {
 					d.Grant = cn.GrantLive
 					d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.TokenFile, Value: []byte(tok)})
@@ -118,6 +128,11 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 			if d.Grant == cn.GrantLive {
 				d.Env = envFor(def, r, g, fileValue(d, cn.TokenFile))
 			}
+		}
+		// In App mode a GitHub connector with no grant carries the line
+		// git's helper prints (DECISIONS I-1910).
+		if r.Kind == cn.KindGitHub && appMode && d.Grant == cn.GrantNone && d.State == cn.StateOK {
+			d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.GitHubAskFile, Value: []byte(cn.Message(cn.ErrNoGrant, r.Name, "") + "\n")})
 		}
 		out = append(out, d)
 	}
@@ -162,6 +177,12 @@ func markGhUser(out []*hostdv1.ConnectorDelivery, rows []*row, byConn map[uuid.U
 }
 
 func (s *Service) federationToken(ctx context.Context, r *row, g *grant) string {
+	return s.federationTokenFor(ctx, r, g, g.Scope)
+}
+
+// federationTokenFor signs g's federation token as scope: a narrow AWS
+// grant signs as the preset it rides on (DECISIONS I-1914).
+func (s *Service) federationTokenFor(ctx context.Context, r *row, g *grant, scope string) string {
 	if s.Issuer == nil {
 		return ""
 	}
@@ -169,7 +190,7 @@ func (s *Service) federationToken(ctx context.Context, r *row, g *grant) string 
 	if aud == "" {
 		aud = "sts.amazonaws.com"
 	}
-	tok, _, err := s.Issuer.Token(ctx, oidc.Claims{Sub: cn.FederationSub(r.ID.String(), g.Scope), Aud: aud, Project: g.ProjectID.String(), Guest: g.GuestID.String(), NotAfter: g.ExpiresAt})
+	tok, _, err := s.Issuer.Token(ctx, oidc.Claims{Sub: cn.FederationSub(r.ID.String(), scope), Aud: aud, Project: g.ProjectID.String(), Guest: g.GuestID.String(), NotAfter: g.ExpiresAt})
 	if err != nil {
 		s.log().Warn("federation token not signed", "event", "connector_token_signed", "grant_id", g.ID.String(), "err", err.Error())
 		return ""

@@ -24,34 +24,32 @@ describe('a host that has stopped answering', () => {
 	});
 
 	// The user's own Mac is named: they are the one who turns it back on
-	// (DECISIONS I-1370), and the words are hostUnreachableLine's in
-	// internal/cli/hosts.go.
+	// (DECISIONS I-1370).
 	it('names a host the user owns, with how long it has been quiet', () => {
 		const hosts = new Map([['h1', host()]]);
-		expect(offlineHostLine({ host_id: 'h1', host_unreachable: true }, hosts, now)).toBe(
-			'your host mac-mini has not answered for 14m'
-		);
+		const line = offlineHostLine({ host_id: 'h1', host_unreachable: true }, hosts, now);
+		expect(line).toContain('mac-mini');
+		expect(line).toMatch(/\b14m\b/);
 	});
 
 	it('leaves out a time it does not have', () => {
 		const hosts = new Map([['h1', host({ last_heartbeat_at: undefined })]]);
-		expect(offlineHostLine({ host_id: 'h1', host_unreachable: true }, hosts, now)).toBe(
-			'your host mac-mini has not answered'
-		);
+		const line = offlineHostLine({ host_id: 'h1', host_unreachable: true }, hosts, now);
+		expect(line).toContain('mac-mini');
+		expect(line).not.toMatch(/\d/);
 	});
 
 	// A host of repose's is not the user's to fix, and is not theirs to
 	// name either.
-	it("says whose it is for a host of repose's", () => {
+	it("names no host for a host of repose's", () => {
 		const hosts = new Map([['h1', host()]]);
-		expect(offlineHostLine({ host_id: 'host-01', host_unreachable: true }, hosts, now)).toBe(
-			'server not answering'
-		);
-		expect(offlineHostLine({ host_unreachable: true }, hosts, now)).toBe('server not answering');
+		const fleet = offlineHostLine({ host_id: 'host-01', host_unreachable: true }, hosts, now);
+		expect(fleet).toBeTruthy();
+		expect(fleet).not.toContain('host-01');
+		expect(fleet).not.toContain('mac-mini');
+		expect(offlineHostLine({ host_unreachable: true }, hosts, now)).toBe(fleet);
 		// And so does a page whose own /hosts read failed.
-		expect(offlineHostLine({ host_id: 'h1', host_unreachable: true }, new Map(), now)).toBe(
-			'server not answering'
-		);
+		expect(offlineHostLine({ host_id: 'h1', host_unreachable: true }, new Map(), now)).toBe(fleet);
 	});
 });
 

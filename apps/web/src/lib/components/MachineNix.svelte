@@ -119,7 +119,7 @@
 				<span class="left">
 					<span role="status" class="state">
 						{#if dirty}
-							<span class="dirty">Unsaved changes</span>
+							<span class="dirty" data-testid="unsaved">Unsaved changes</span>
 						{:else if saved}
 							{saved}
 						{:else if personal?.created_at}

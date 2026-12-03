@@ -25,6 +25,15 @@ type Definition struct {
 	Inputs []Input
 	// Scopes are the named presets, the first the default.
 	Scopes []Scope
+	// Products, for a kind whose grants can be narrower than a preset,
+	// are what a narrow scope may name (DECISIONS I-1912); nil for none.
+	Products map[string]NarrowProduct
+	// NarrowCheck, when set, refuses a narrow scope the provider cannot
+	// take (AWS: a session policy past its size, I-1914).
+	NarrowCheck func([]Need) bool
+	// NarrowBase, when set, is the preset a narrow scope rides on (AWS:
+	// the role it assumes, viewer or editor, I-1914).
+	NarrowBase func([]Need) string
 	// Inject is how the proxy (relay) or guestd (direct) adds the
 	// credential to a request.
 	Inject Inject
@@ -181,7 +190,7 @@ func (d *Definition) HasScope(s string) bool {
 			return true
 		}
 	}
-	return false
+	return d.IsNarrow(s)
 }
 
 // ScopeNames lists d's scopes in order.
@@ -321,6 +330,9 @@ func withKey(msg, key string) string {
 func (d *Definition) ScopeUsable(s string, inputs map[string]string) bool {
 	if !d.HasScope(s) {
 		return false
+	}
+	if base := d.NarrowBaseOf(s); base != "" {
+		return d.ScopeUsable(base, inputs)
 	}
 	for _, inp := range d.Inputs {
 		if inp.Scope == s && !inp.Auto && inputs[inp.Name] == "" {

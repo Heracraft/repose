@@ -37,7 +37,7 @@ async function shots(page: Page, name: string, region?: Locator): Promise<void> 
 async function makeProject(
 	name: string,
 	runtime: 'nix' | 'erofs'
-): Promise<{ id: string; slug: string }> {
+): Promise<{ id: string; slug: string; base_version: string }> {
 	const suffix = Math.random().toString(36).slice(2, 8);
 	const res = await fetch(`${apiURLFromEnv()}/projects`, {
 		method: 'POST',
@@ -73,7 +73,7 @@ test('an erofs project shows its base and no menu, editor or revisions', async (
 	const p = await makeProject('ubuntu-app', 'erofs');
 	await page.goto(`/projects/${p.id}/config`);
 	const facts = page.getByTestId('config-facts');
-	await expect(facts).toContainText('Base');
+	await expect(facts).toContainText(p.base_version);
 	await expect(page.getByRole('heading', { name: 'Secrets', exact: true })).toBeVisible();
 	await expect(page.getByRole('searchbox')).toHaveCount(0);
 	await expect(page.getByRole('checkbox', { name: /PostgreSQL/ })).toHaveCount(0);

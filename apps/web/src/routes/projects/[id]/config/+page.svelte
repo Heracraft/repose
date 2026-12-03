@@ -543,7 +543,7 @@
 						{:else if nixReadonly}
 							Written by the menu
 						{:else if nixDirty && !heldNavigation}
-							<span class="cbar-dirty">Unsaved changes</span>
+							<span class="cbar-dirty" data-testid="unsaved">Unsaved changes</span>
 						{/if}
 					</span>
 					<!-- The screen's primary once there is something to apply. -->

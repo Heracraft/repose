@@ -119,7 +119,7 @@ test("a host of repose's that is quiet still says whose it is", async ({ page })
 		const row = page
 			.locator('table.ptable tbody tr')
 			.filter({ has: page.getByRole('link', { name: p.name, exact: true }) });
-		await expect(row).toContainText('server not answering');
+		await expect(row.getByTestId('row-host-offline')).toBeVisible();
 
 		await page.goto(`/projects/${p.id}`);
 		await expect(page.getByTestId('host-unreachable')).toBeVisible();

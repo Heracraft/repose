@@ -47,20 +47,22 @@ func TestRestoreCarriesTheConnectorSet(t *testing.T) {
 		t.Fatalf("Restore connectors: %+v", restore)
 	}
 	t.Logf("Restore carried %d connector(s): %s grant=%s", len(restore.Connectors), restore.Connectors[0].Name, restore.Connectors[0].Grant)
-	h.WaitIdle(pid)
-	gs, err := h.Connectors.ProjectGrants(h.Ctx, u.ID, pid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	live, ended := 0, 0
-	for _, g := range gs {
-		if g.State == "ended" {
-			ended++
-		} else if g.GuestID == h.Project(pid).GuestID.String() && g.GrantedVia == cn.ViaStanding {
-			live++
+	// The engine reports the restore done before its connectors hook
+	// issues the new guest's standing grant, so the grant is waited for.
+	var gs []connectors.GrantView
+	h.WaitFor("the new guest's standing grant", func() bool {
+		var err error
+		if gs, err = h.Connectors.ProjectGrants(h.Ctx, u.ID, pid); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if live != 1 || ended != 1 {
-		t.Fatalf("after restore: %+v", gs)
-	}
+		live, ended := 0, 0
+		for _, g := range gs {
+			if g.State == "ended" {
+				ended++
+			} else if g.GuestID == h.Project(pid).GuestID.String() && g.GrantedVia == cn.ViaStanding {
+				live++
+			}
+		}
+		return live == 1 && ended == 1
+	})
 }

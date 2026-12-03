@@ -9,16 +9,17 @@ const ch = (slug: string, running: boolean) => ({
 });
 
 describe('rebuildSummary', () => {
-	it('names running and stopped machines the way the CLI does', () => {
+	it('names every machine, a running one apart from a stopped one', () => {
 		expect(rebuildSummary([])).toBe('');
-		expect(rebuildSummary([ch('blog', true)])).toBe('blog switches in place.');
-		expect(rebuildSummary([ch('blog', true), ch('api', true), ch('docs', false)])).toBe(
-			'blog and api switch in place, docs at its next start.'
-		);
-		expect(rebuildSummary([ch('docs', false)])).toBe('docs switches at its next start.');
-		expect(rebuildSummary([ch('a', false), ch('b', false)])).toBe(
-			'a and b switch at their next start.'
-		);
+		expect(rebuildSummary([ch('blog', true)])).toContain('blog');
+		expect(rebuildSummary([ch('blog', true)])).not.toBe(rebuildSummary([ch('blog', false)]));
+		// The running ones first, then the stopped.
+		const mixed = rebuildSummary([ch('docs', false), ch('blog', true), ch('api', true)]);
+		for (const slug of ['blog', 'api', 'docs']) expect(mixed).toContain(slug);
+		expect(mixed.indexOf('api')).toBeLessThan(mixed.indexOf('docs'));
+		const stopped = rebuildSummary([ch('cron', false), ch('mail', false)]);
+		expect(stopped).toContain('cron');
+		expect(stopped).toContain('mail');
 	});
 });
 

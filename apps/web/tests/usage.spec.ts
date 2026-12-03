@@ -51,7 +51,7 @@ test('usage draws the samples and switches window', async ({ page }) => {
 	await expect(card.getByTestId('chart-waiting-for-the-server')).toContainText('2%');
 	// The processes are folded until opened.
 	await expect(card.getByRole('cell', { name: 'cc1plus' })).toBeHidden();
-	await card.getByText('Busiest processes').click();
+	await card.getByTestId('busiest-processes').locator('summary').click();
 	await expect(card.getByRole('cell', { name: 'cc1plus' })).toBeVisible();
 	// The CPU chart's top is the size's cores: two for a large.
 	await expect(card.getByTestId('chart-cpu')).toContainText('2 cores');

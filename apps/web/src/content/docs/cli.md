@@ -391,7 +391,7 @@ An account holds 20 live tokens. These commands need a login, not `REPOSE_TOKEN`
 | `repose connectors default NAME`         | Make it the one whose environment variables machines get, when you have two of a kind. |
 | `repose connectors rm NAME`              | Disconnect it and end its grants. Alias `remove`. Asks first; `-y`/`--yes` doesn't. `--anyway` removes it even when a token it made can't be revoked. |
 | `repose connectors rename NAME NEW`      | Rename it. |
-| `repose connectors grant NAME [PROJECT]` | Grant the project's machine NAME without being asked. `--scope SCOPE` (default: the first); `--for DURATION` (default 4h, at most 24h). `--json` for JSON. |
+| `repose connectors grant NAME [PROJECT]` | Grant the project's machine NAME without being asked. `--scope SCOPE` (default: the first); `--for DURATION` (default 1h, at most 24h). `--json` for JSON. |
 | `repose connectors revoke NAME [PROJECT]`| End the project's live grant of NAME. |
 | `repose connectors grants [NAME]`        | The project's grants, or every grant of NAME. `--all` adds ended ones; `--json` for JSON. |
 

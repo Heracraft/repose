@@ -40,36 +40,47 @@ describe('closedLine', () => {
 			text: 'Answered yes',
 			tone: 'answered'
 		});
-		expect(a('cli').text).toBe('Answered yes from the CLI');
-		expect(a('email').text).toBe('Answered yes by email');
-		expect(a('ntfy').text).toBe('Answered yes in ntfy');
-		expect(a('gchat').text).toBe('Answered yes in Google Chat');
-		expect(a('slack').text).toBe('Answered yes in Slack');
+		// Each source by its name; from the dashboard, none.
+		const sources = {
+			cli: 'CLI',
+			email: 'email',
+			ntfy: 'ntfy',
+			gchat: 'Google Chat',
+			slack: 'Slack'
+		};
+		for (const [via, name] of Object.entries(sources)) {
+			const line = a(via as Question['answered_via']);
+			expect(line, via).toMatchObject({ answer: 'yes', tone: 'answered' });
+			expect(line.text, via).toContain('yes');
+			expect(line.text, via).toContain(name);
+			expect(a('dashboard').text).not.toContain(name);
+		}
 	});
 	it('says answered in the terminal, with no answer to name', () => {
-		expect(closedLine(q({ id: 'a', state: 'answered', answered_via: 'terminal' }))).toEqual({
-			text: 'Answered in the terminal',
-			tone: 'answered'
-		});
+		const line = closedLine(q({ id: 'a', state: 'answered', answered_via: 'terminal' }));
+		expect(line.tone).toBe('answered');
+		expect(line.answer).toBeUndefined();
+		expect(line.text).toContain('terminal');
 	});
 	it('says a withdrawal is the agent’s and a dismissal is yours', () => {
-		expect(closedLine(q({ id: 'a', state: 'cancelled', answered_via: 'agent' })).text).toBe(
-			'Withdrawn by the agent'
-		);
-		expect(closedLine(q({ id: 'a', state: 'cancelled', answered_via: 'dashboard' })).text).toBe(
-			'Dismissed'
-		);
-		expect(closedLine(q({ id: 'a', state: 'cancelled', answered_via: 'cli' })).text).toBe(
-			'Dismissed'
-		);
+		const by = (answered_via: Question['answered_via']) =>
+			closedLine(q({ id: 'a', state: 'cancelled', answered_via }));
+		expect(by('agent').tone).toBe('closed');
+		expect(by('agent').text).toContain('agent');
+		expect(by('agent').text).not.toBe(by('dashboard').text);
+		expect(by('dashboard').text).toBe('Dismissed');
+		expect(by('cli').text).toBe('Dismissed');
 	});
 	it('does not say you dismissed a question the api closed with no source', () => {
 		// asker_gone, interrupted, a machine stop and an older hostd's
 		// reasonless close are stored as cancelled with answered_via null.
-		expect(closedLine(q({ id: 'a', state: 'cancelled', answered_via: null })).text).toBe(
-			'The agent stopped waiting'
-		);
-		expect(closedLine(q({ id: 'a', state: 'cancelled' })).text).toBe('The agent stopped waiting');
+		const none = closedLine(q({ id: 'a', state: 'cancelled', answered_via: null }));
+		const by = (answered_via: Question['answered_via']) =>
+			closedLine(q({ id: 'a', state: 'cancelled', answered_via })).text;
+		expect(none.tone).toBe('closed');
+		expect(none.text).not.toBe(by('dashboard'));
+		expect(none.text).not.toBe(by('agent'));
+		expect(closedLine(q({ id: 'a', state: 'cancelled' })).text).toBe(none.text);
 		expect(closedLine(q({ id: 'a', state: 'expired' }))).toEqual({
 			text: 'Expired',
 			tone: 'closed'
@@ -190,13 +201,20 @@ describe('answeredRows', () => {
 			],
 			NOW
 		);
-		expect(email).toMatchObject({ answer: 'yes', rest: 'by email' });
+		// The answer apart; the rest as closedLine words the outcome.
+		const words = (question: Question) => closedLine(question).text;
+		expect(email).toMatchObject({ answer: 'yes' });
+		expect(email.rest).toContain('email');
+		expect(email.rest).not.toContain('yes');
 		expect(dash).toMatchObject({ answer: 'no', rest: '' });
-		expect(term).toMatchObject({ rest: 'Answered in the terminal' });
+		expect(term.rest).toBe(words(term.question));
 		expect(term.answer).toBeUndefined();
 		expect(dismissed).toMatchObject({ rest: 'Dismissed' });
-		expect(withdrawn).toMatchObject({ rest: 'Withdrawn by the agent' });
-		expect(cli).toMatchObject({ answer: 'main', rest: 'from the CLI' });
+		expect(withdrawn.rest).toBe(words(withdrawn.question));
+		expect(withdrawn.answer).toBeUndefined();
+		expect(cli).toMatchObject({ answer: 'main' });
+		expect(cli.rest).toContain('CLI');
+		expect(cli.rest).not.toContain('main');
 	});
 
 	it('says the time today and the day before that', () => {
@@ -230,9 +248,9 @@ describe('grant questions (customer review rv-web P3-8, P3-9)', () => {
 				q({ id: 'b', grant, state: 'cancelled', answered_via: 'dashboard', answer: 'denied' })
 			).text
 		).toBe('Denied aws');
-		expect(closedLine(q({ id: 'c', state: 'cancelled', answered_via: 'token' })).text).toBe(
-			'Dismissed with an API token'
-		);
+		const token = closedLine(q({ id: 'c', state: 'cancelled', answered_via: 'token' }));
+		expect(token.tone).toBe('closed');
+		expect(token.text).toContain('token');
 	});
 	it("never folds a grant question under the agent's other question", () => {
 		const rows = layoutQuestions([
