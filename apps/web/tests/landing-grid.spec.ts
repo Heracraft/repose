@@ -1,59 +1,58 @@
-// Landing geometry & interactive showcase tests: the 01 use-case cards that
-// widen one at a time on desktop (and stack open on phones), and flush
-// PlanCells on thirds (I-1730).
+// Landing geometry: the 01 cards, four separate ones with a picture over
+// each title, two across on desktop and stacked on phones, whose pictures
+// take turns on the motion controller (I-1730, I-1920); and flush PlanCells
+// on thirds (I-1730).
 import { test, expect } from '@playwright/test';
 import { cleanSlate } from './helpers';
 
 cleanSlate();
 
-const CARDS = 3;
+const CARDS = 4;
 
-test('01 Always on: one card open at a time on desktop, the wheel opens the next, a click opens any', async ({
+test('01 Always on: four cards, two across at 1440, each picture over its title', async ({
 	page
 }) => {
 	await page.setViewportSize({ width: 1440, height: 900 });
 	await page.goto('/');
-	const stack = page.getByTestId('use-cases-stack');
-	const cards = stack.locator('.uc-card');
+	const cards = page.getByTestId('use-cases-stack').locator('.uc-card');
+	await expect(cards).toHaveCount(CARDS);
 	// The number's space is its span's width (landing.css .label .n), not text.
 	await expect(cards.locator('.uc-head .label')).toHaveText(
 		Array.from({ length: CARDS }, (_, i) => new RegExp(`^1\\.${i + 1}\\s*\\S`))
 	);
-	await expect(stack.locator('.uc-card.is-open')).toHaveCount(1);
-	await expect(cards.nth(0)).toHaveClass(/is-open/);
-	await expect(cards.nth(1).locator('.uc-body')).toBeHidden();
-	const [open, shut] = await Promise.all([cards.nth(0).boundingBox(), cards.nth(1).boundingBox()]);
-	expect(open!.width).toBeGreaterThan(shut!.width * 2);
-
-	// Wheeling down onto the band holds the page there and opens the next card.
-	await page.evaluate(() => window.scrollTo(0, 0));
-	await page.mouse.move(720, 600);
-	for (let i = 0; i < 30; i++) {
-		if (await cards.nth(1).evaluate((e) => e.classList.contains('is-open'))) break;
-		await page.mouse.wheel(0, 100);
-		await page.waitForTimeout(250);
-	}
-	await expect(cards.nth(1)).toHaveClass(/is-open/);
-	const header = await page.evaluate(
-		() => document.querySelector('.site-header')!.getBoundingClientRect().bottom
+	const boxes = await cards.evaluateAll((els) =>
+		els.map((e) => {
+			const r = e.getBoundingClientRect();
+			const stage = e.querySelector('.stage')!.getBoundingClientRect();
+			const title = e.querySelector('h3')!.getBoundingClientRect();
+			return { x: r.x, y: r.y, stageBottom: stage.bottom, titleTop: title.top };
+		})
 	);
-	const top = (await page.locator('.uc-band').boundingBox())!.y;
-	expect(Math.abs(top - header - 16)).toBeLessThanOrEqual(2);
-	await expect(stack.locator('.uc-card.is-open')).toHaveCount(1);
-
-	await cards.nth(2).click();
-	await expect(cards.nth(2)).toHaveClass(/is-open/);
-	await expect(cards.nth(2).locator('.uc-body')).toBeVisible();
-	await expect(stack.locator('.uc-card.is-open')).toHaveCount(1);
+	expect(Math.round(boxes[1].y)).toBe(Math.round(boxes[0].y));
+	expect(boxes[1].x).toBeGreaterThan(boxes[0].x);
+	expect(boxes[2].y).toBeGreaterThan(boxes[0].y);
+	expect(Math.round(boxes[3].y)).toBe(Math.round(boxes[2].y));
+	for (const b of boxes) expect(b.stageBottom).toBeLessThanOrEqual(b.titleTop);
 });
 
-test('01 Always on: the cards stack open on phones, one above the next', async ({ page }) => {
+test('01 Always on: the pictures take turns, one playing at a time', async ({ page }) => {
+	await page.setViewportSize({ width: 1440, height: 1000 });
+	await page.goto('/');
+	await page.locator('#agents').scrollIntoViewIfNeeded();
+	const stages = page.getByTestId('use-cases-stack').locator('.stage');
+	await expect(stages.and(page.locator('[data-motion="play"]'))).toHaveCount(1, {
+		timeout: 5000
+	});
+	await expect(stages.and(page.locator('[data-motion="rest"]'))).toHaveCount(CARDS - 1);
+});
+
+test('01 Always on: the cards stack on phones, one above the next', async ({ page }) => {
 	await page.setViewportSize({ width: 390, height: 844 });
 	await page.goto('/');
 	const cards = page.getByTestId('use-cases-stack').locator('.uc-card');
-	await expect(cards).toHaveCount(3);
+	await expect(cards).toHaveCount(CARDS);
 	const tops: number[] = [];
-	for (let i = 0; i < 3; i++) {
+	for (let i = 0; i < CARDS; i++) {
 		await expect(cards.nth(i).locator('.uc-head .copy')).toBeVisible();
 		tops.push((await cards.nth(i).boundingBox())!.y);
 	}

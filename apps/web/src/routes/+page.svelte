@@ -145,7 +145,7 @@
 				src="/landing/hero/linear/projects-light.webp"
 				width="1200"
 				height="723"
-				alt="The repose dashboard: seven projects, each a machine with its own agent, on repose cloud, a Mac mini and an x86 box; two of them frozen."
+				alt="The repose dashboard: seven projects, each a machine with its own agent, on repose cloud, a Mac mini and an x86 box; one of them paused and two frozen."
 				fetchpriority="high"
 			/>
 			<img
@@ -178,12 +178,8 @@
 				<div class="head">
 					{@render label('01', 'Always on')}
 					<h2 class="hk-h2" id="agents-h">
-						One machine, <span class="muted">any kind of agent</span>
+						Make your agents more capable; <span class="muted">Securely.</span>
 					</h2>
-					<p class="copy side">
-						Sandboxes stay up after you close your laptop, run on schedules, and wake up on
-						webhooks.
-					</p>
 				</div>
 			{/snippet}
 		</UseCasesStack>
