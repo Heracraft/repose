@@ -956,6 +956,35 @@ tests:
         alertname: OverageChargeFailed
         exp_alerts: []
 
+  # --- CheckoutFailing -----------------------------------------------------
+  - interval: 1m
+    name: CheckoutFailing fires on the first failed checkout
+    input_series:
+      - series: 'repose_api_billing_checkout_failed_total{job="api",instance="10.255.0.9:9103"}'
+        values: "0 0 0 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: CheckoutFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warn
+              job: api
+              instance: 10.255.0.9:9103
+            exp_annotations:
+              summary: "1 checkout(s) failed in the last hour"
+              description: "Polar refused or failed to create a checkout, and the buyer saw \"Payments are down\". The api's billing_checkout_failed lines carry Polar's HTTP status: 401 is POLAR_ACCESS_TOKEN."
+              runbook: "docs/ops/RUNBOOK.md#checkoutfailing"
+
+  - interval: 1m
+    name: CheckoutFailing stays quiet with no failure
+    input_series:
+      - series: 'repose_api_billing_checkout_failed_total{job="api",instance="10.255.0.9:9103"}'
+        values: "0x11"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: CheckoutFailing
+        exp_alerts: []
+
   # --- BillingStopped ------------------------------------------------------
   - interval: 1m
     name: BillingStopped fires on a machine the api stopped for billing

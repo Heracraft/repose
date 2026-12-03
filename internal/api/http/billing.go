@@ -29,6 +29,10 @@ const msgNoSeat = "no seat is free for the upgrade; each seat that frees goes to
 // msgExempt refuses a checkout or a waitlist join by a billing-exempt
 // account (I-1090). The dashboard shows such an account no plan cards
 // and no waitlist button, so only a hand-made request reaches it.
+// msgPaymentsDown is the buyer's sentence when Polar fails a checkout
+// (DECISIONS I-1928).
+const msgPaymentsDown = "Payments are down. Try again in a few minutes."
+
 const msgExempt = "This account is billing-exempt, so it has no plan to choose and no place to wait for."
 
 // billingService returns the service or the disabled error.
@@ -100,6 +104,19 @@ func (s *Server) billingCheckout(w http.ResponseWriter, r *http.Request) error {
 		return withDetail(errf("conflict", "%s", msgExempt), map[string]any{"reason": "exempt"})
 	case errors.As(err, &wl):
 		return withDetail(errf("waitlisted", "%s", wl.Message()), map[string]any{"position": wl.Place.Position, "joined_at": wl.Place.JoinedAt, "email": wl.Place.Email})
+	case errors.Is(err, billing.ErrPaymentsDown):
+		// Polar refused or failed (DECISIONS I-1928): the buyer reads a
+		// sentence they can act on, and the owner hears of it through the
+		// CheckoutFailing alert, which this counter feeds. Only Polar's
+		// status is logged: its detail may repeat the buyer's email.
+		s.d.Metrics.BillingCheckoutFailedTotal.Inc()
+		polarStatus := 0
+		var pe *billing.PolarError
+		if errors.As(err, &pe) {
+			polarStatus = pe.Status
+		}
+		obs.Logger(r.Context(), s.d.Log).Error("checkout failed", "event", "billing_checkout_failed", "user_id", u.ID.String(), "polar_status", polarStatus)
+		return errf("payments_down", "%s", msgPaymentsDown)
 	case err != nil:
 		return err
 	}

@@ -21,6 +21,8 @@ $39 is Solo's founding price, for its first 30 subscribers' first 12 months. Pri
 
 To choose a plan: **Billing** → **Choose Solo**, **Choose Plus** or **Choose Pro**.
 
+If the page says **Payments are down**, Polar, the payment provider, failed to open the checkout. You paid nothing, and we get an alert. Try again in a few minutes.
+
 ## What a plan means
 
 - **Memory** is how much runs at once. A start past it is refused, and at a terminal repose offers to stop another machine.

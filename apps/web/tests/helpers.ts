@@ -212,6 +212,8 @@ export interface BillingState {
 	 *  POLAR_PRODUCT_OWN being set (I-1364). Off by default, as production
 	 *  is, so the plan is listed and offered only where a test turns it on. */
 	own_for_sale?: boolean;
+	/** Checkout answers 502 payments_down, as the api does when Polar fails (I-1928). */
+	payments_down?: boolean;
 	/** The Own hardware trial's end (I-1814), RFC 3339; '' for none started. */
 	own_trial_ends_at?: string;
 }
@@ -244,7 +246,8 @@ export async function resetBilling(): Promise<void> {
 		cancelled: false,
 		intro_used: false,
 		founding_left: 30,
-		own_for_sale: false
+		own_for_sale: false,
+		payments_down: false
 	});
 }
 

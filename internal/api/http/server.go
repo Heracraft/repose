@@ -378,6 +378,10 @@ func statusOf(code string) int {
 		return http.StatusServiceUnavailable
 	case "rate_limited":
 		return http.StatusTooManyRequests
+	// Polar failed a checkout (DECISIONS I-1928): a gateway's failure,
+	// not the api's.
+	case "payments_down":
+		return http.StatusBadGateway
 	}
 	return http.StatusInternalServerError
 }

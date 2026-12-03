@@ -88,6 +88,10 @@ var (
 	ErrSamePlan         = errors.New("the account is on that plan already")
 	ErrNoSeat           = errors.New("no free seat for the upgrade")
 	ErrExempt           = errors.New("the account is billing-exempt")
+	// ErrPaymentsDown is Polar failing to create a checkout: an error or
+	// an answer with no url (DECISIONS I-1928). The api answers 502
+	// payments_down and counts it for the CheckoutFailing alert.
+	ErrPaymentsDown = errors.New("polar failed")
 )
 
 // WaitlistedError is the checkout refusal when the plan's seats are not
@@ -324,10 +328,10 @@ func (s *Service) Checkout(ctx context.Context, u *store.User, planID, customerI
 	co, err := s.polar.CreateCheckout(ctx, CheckoutRequest{ProductID: s.cfg.PlanProduct(plan.ID), UserID: u.ID, Email: *u.Email, DiscountID: discount,
 		CustomerIP: customerIP, SuccessURL: billingURL + "?checkout=done", ReturnURL: billingURL, NoTrial: plan.TrialDays == 0, TrialDays: trialLeft(u, plan, time.Now())})
 	if err != nil {
-		return "", fmt.Errorf("create the checkout: %w", err)
+		return "", fmt.Errorf("create the checkout: %w: %w", ErrPaymentsDown, err)
 	}
 	if co.URL == "" {
-		return "", errors.New("create the checkout: Polar answered no url")
+		return "", fmt.Errorf("create the checkout: %w: Polar answered no url", ErrPaymentsDown)
 	}
 	s.log.Info("checkout created", "event", "billing_checkout", "user_id", u.ID.String(), "plan", plan.ID, "intro", discount != "")
 	return co.URL, nil

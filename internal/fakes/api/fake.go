@@ -531,6 +531,8 @@ var statusOf = map[string]int{
 	"nix_config_retired": http.StatusConflict,
 	// A config PUT from a client that read an older revision (I-1528).
 	"menu_stale": http.StatusConflict,
+	// Polar failed a checkout (I-1928).
+	"payments_down": http.StatusBadGateway,
 }
 
 func errf(code, format string, args ...any) *apiError {

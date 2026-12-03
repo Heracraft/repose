@@ -59,6 +59,8 @@ export type ErrorCode =
 	| 'view_budget'
 	| 'view_capacity'
 	| 'unavailable'
+	// Polar failed a checkout (DECISIONS I-1928, api.md), with a 502.
+	| 'payments_down'
 	// Connectors' refusals (DECISIONS I-1834, I-1852, I-1862, api.md).
 	| 'connector_exists'
 	| 'connector_name_reserved'

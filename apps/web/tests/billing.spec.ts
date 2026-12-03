@@ -201,6 +201,31 @@ test('choosing a plan opens the checkout and, once completed, the plan appears',
 	await expect(page.getByRole('table', { name: 'Invoices' })).toHaveCount(0);
 });
 
+test('a checkout Polar fails shows the api message, stays on the page and raises no outage bar', async ({
+	page
+}) => {
+	await setBilling({ mode: 'none', payments_down: true });
+	try {
+		await page.goto('/billing');
+		const answer = page.waitForResponse(
+			(r) => r.url().endsWith('/billing/checkout') && r.request().method() === 'POST'
+		);
+		await page.locator('#choose-plus').click();
+		const res = await answer;
+		expect(res.status()).toBe(502);
+		const body = (await res.json()) as { error: { code: string; message: string } };
+		expect(body.error.code).toBe('payments_down');
+		// The toast carries the api's message, whatever its words (I-1928).
+		await expect(
+			page.locator('[data-sonner-toast][data-type="error"]').filter({ hasText: body.error.message })
+		).toBeVisible();
+		await expect(page).toHaveURL(/\/billing$/);
+		await expect(page.locator('#outage')).toBeEmpty();
+	} finally {
+		await setBilling({ payments_down: false });
+	}
+});
+
 test('coming back on ?checkout=done waits for the plan', async ({ page }) => {
 	await setBilling({ mode: 'none' });
 	await page.goto('/billing?checkout=done');
