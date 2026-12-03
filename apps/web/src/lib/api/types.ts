@@ -131,6 +131,12 @@ export interface Me {
 		 */
 		slack?: SlackConnection | null;
 		/**
+		 * Browser notifications (I-1926): the key a browser subscribes
+		 * with and the browsers that have them on, newest first. null when
+		 * the server has no VAPID key; absent from an api before it.
+		 */
+		push?: { public_key: string; devices: PushDevice[] } | null;
+		/**
 		 * How long a report waits while you are typing in the machine,
 		 * in seconds; 0 is off (I-1282). Absent from an api before it.
 		 */
@@ -795,6 +801,16 @@ export type QuestionVia =
 	| 'terminal'
 	| 'agent'
 	| 'token';
+
+/** One browser with notifications on (GET /me notify.push.devices). */
+export interface PushDevice {
+	id: string;
+	/** A few words naming the browser: "Chrome on macOS". */
+	label: string;
+	created_at: string;
+	/** sha256 of the endpoint, first 8 bytes in hex: finds this browser's row. */
+	endpoint_hash: string;
+}
 
 /** The Slack app on an account (GET /me notify.slack). */
 export interface SlackConnection {

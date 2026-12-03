@@ -482,7 +482,7 @@ The CLI's own settings are keys in [config.toml](#config-toml).
 | ------- | ------------ |
 | `repose login`                                  | Log in with a code, in a browser. `--no-browser` only prints the link. `--status` prints your account, server and plan, and exits 3 when you aren't logged in. `--browser` is for [other servers](#other-servers). |
 | `repose logout`                                 | Log out and revoke your SSH certificates; their connections close on every device. `--purge` also removes [the CLI's files](#files-on-your-laptop). |
-| `repose notify`                                 | Where [notifications](/docs/notifications) go, and whether each channel is on, off or broken. `--json` for JSON. |
+| `repose notify`                                 | Where [notifications](/docs/notifications) go, and whether each channel is on, off or broken, with the browsers you turned on in the dashboard. `--json` for JSON. |
 | `repose notify set`                             | `--email on\|off`, `--ntfy URL\|off`, `--gchat URL\|off` (a Google Chat webhook), `--slack on\|off\|dm\|CHANNEL`, and `--hold off\|DURATION`: how long a report waits while you're at the machine, an hour at most. |
 | `repose notify test`                            | Send a test on every channel that's on, and print the result for each. |
 | `repose version`                                | Print the version. |

@@ -419,10 +419,17 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 		})
 		return
 	}
-	slackOff := false
+	channelOff := false
 	if r.channel == events.ChannelSlack {
 		// Slack stops at an install that is gone or broken (I-1800).
-		if err := o.pool.QueryRow(ctx, "select not exists (select 1 from slack_installs where user_id = $1 and broken_at is null)", r.userID).Scan(&slackOff); err != nil {
+		if err := o.pool.QueryRow(ctx, "select not exists (select 1 from slack_installs where user_id = $1 and broken_at is null)", r.userID).Scan(&channelOff); err != nil {
+			o.mark(ctx, r, errors.New("user lookup failed"), false)
+			return
+		}
+	}
+	if r.channel == events.ChannelWebPush {
+		// Web push stops when the user's last browser is gone (I-1926).
+		if err := o.pool.QueryRow(ctx, "select not exists (select 1 from push_subscriptions where user_id = $1)", r.userID).Scan(&channelOff); err != nil {
 			o.mark(ctx, r, errors.New("user lookup failed"), false)
 			return
 		}
@@ -431,7 +438,7 @@ func (o *Outbox) deliver(ctx context.Context, r row) {
 	// mail is transactional and ignores notify_email (I-269, I-291).
 	if (r.channel == "email" && ((!r.notifyEmail && !transactional(r.kind)) || r.email == nil || *r.email == "")) || (r.channel == "ntfy" && (r.ntfy == nil || *r.ntfy == "")) ||
 		// Google Chat stops at a webhook Google refused (I-692).
-		(r.channel == "gchat" && (r.gchat == nil || *r.gchat == "" || r.gchatBroken != nil)) || slackOff {
+		(r.channel == "gchat" && (r.gchat == nil || *r.gchat == "" || r.gchatBroken != nil)) || channelOff {
 		_, _ = o.pool.Exec(ctx, "delete from events_outbox where event_id = $1 and channel = $2", r.eventID, r.channel) // best effort; it is re-picked and dropped again otherwise
 		return
 	}
@@ -1129,6 +1136,19 @@ func (o *Outbox) Test(ctx context.Context, u *store.User) map[string]string {
 			}
 		}
 	}
+	// Web push goes to every browser that has it on (I-1926); a browser
+	// the push service has forgotten is removed by the send.
+	if wp, ok := o.senders[events.ChannelWebPush].(*WebPush); ok && wp.Enabled() {
+		var n int
+		if err := o.pool.QueryRow(ctx, "select count(*) from push_subscriptions where user_id = $1", u.ID).Scan(&n); err == nil && n > 0 {
+			pm := m
+			pm.UserID = u.ID
+			var why string
+			if out["webpush"], why = o.try(ctx, events.ChannelWebPush, pm); why != "" {
+				out["webpush_error"] = why
+			}
+		}
+	}
 	return out
 }
 
@@ -1182,6 +1202,8 @@ func sendFailure(err error) string {
 		return "Slack answered " + slackErr.Code
 	case errors.Is(err, slack.ErrNotConnected):
 		return "Slack is not connected"
+	case errors.Is(err, ErrNoBrowser):
+		return "no browser has notifications on"
 	case errors.As(err, &status):
 		return fmt.Sprintf("the server answered %d", status.code)
 	case errors.Is(err, ErrNonPublicAddress):

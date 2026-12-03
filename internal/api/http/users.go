@@ -50,12 +50,16 @@ func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
+	push, err := s.pushJSON(ctx, u)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"new_machine_runtime": store.NormalizeRuntime(def),
 		"id":                  u.ID, "handle": u.Handle, "email": u.Email, "github_login": u.GithubLogin, "tz": u.TZ, "created_at": u.CreatedAt,
 		"billing":  b,
 		"limits":   billing.LimitsAt(u, sub, s.now()).JSON(),
-		"notify":   map[string]any{"email": u.NotifyEmail, "ntfy_url": u.NtfyURL, "gchat": gchatJSON(u), "slack": sl, "hold_seconds": u.NotifyHoldSeconds},
+		"notify":   map[string]any{"email": u.NotifyEmail, "ntfy_url": u.NtfyURL, "gchat": gchatJSON(u), "slack": sl, "push": push, "hold_seconds": u.NotifyHoldSeconds},
 		"github":   githubJSON(u),
 		"waitlist": place.JSON(),
 	}, nil

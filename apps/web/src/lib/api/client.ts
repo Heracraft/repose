@@ -49,7 +49,8 @@ import type {
 	TriggerRun,
 	UsageRow,
 	ViewTicket,
-	WebhookRoute
+	WebhookRoute,
+	PushDevice
 } from './types';
 
 function baseUrl(): string {
@@ -193,11 +194,21 @@ export interface NotifyTestResult {
 	gchat_error?: string;
 	slack?: 'ok' | 'error';
 	slack_error?: string;
+	/** Browser notifications (I-1926): every browser that has them on. */
+	webpush?: 'ok' | 'error';
+	webpush_error?: string;
 }
 export const notifyTest = () => request<NotifyTestResult>('/me/notify-test', { method: 'POST' });
+/** Turns browser notifications on for one browser (I-1926): its PushSubscription. */
+export const addPushSubscription = (sub: {
+	endpoint: string;
+	keys: { p256dh: string; auth: string };
+}) => request<PushDevice>('/me/push-subscriptions', { method: 'POST', body: sub });
+/** Turns browser notifications off for one browser. */
+export const deletePushSubscription = (id: string) =>
+	request<void>(`/me/push-subscriptions/${id}`, { method: 'DELETE' });
 /** Slack's "Add to Slack" page for this user, good for 15 minutes. */
-export const slackInstall = () =>
-	request<{ url: string }>('/me/slack/install', { method: 'POST' });
+export const slackInstall = () => request<{ url: string }>('/me/slack/install', { method: 'POST' });
 /** The channels the Slack app can post to; conflict when Slack is not added. */
 export const slackChannels = () =>
 	request<{ channels: SlackChannel[] }>('/me/slack/channels').then((r) => r.channels);

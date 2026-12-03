@@ -442,6 +442,9 @@ line stored by us:**
 - card details of any kind, including last four (Polar holds the card; the api never sees it)
 - a webhook URL's path or query: the path holds the route's token, which
   is a credential (I-1110). Log `route_id`
+- a browser's push endpoint, its `p256dh` or `auth` key, or the VAPID
+  private key: the endpoint is a capability URL anyone can post to
+  (I-1926). Log `device_id`
 - a trigger's name, its prompt, its prompt path, its gate command, a
   gate's stderr, a payload byte or a run's summary (I-1248). The name is
   the user's own word and the rest is what they wrote or what a stranger
