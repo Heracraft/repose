@@ -1,9 +1,9 @@
 # Connectors for agents only
 
-Status: proposal, 2026-12-02. The owner: "anything inside the machine can
-request access and get it; we should think of how we can make it agents
-only", then "great direction". The gate's mechanism is measured (section
-5); the build waits for the owner's go.
+Status: deferred until after launch (the owner, 2026-12-03). The owner:
+"anything inside the machine can request access and get it; we should think
+of how we can make it agents only", then "great direction". The gate's
+mechanism is measured (section 5); section 7 says why it waits.
 
 ## 1. What a user gets
 
@@ -107,3 +107,14 @@ nests it, so the probe's first name sat under `repose.slice`.
   ownership changed back; the machine stops being one user's.
 - **cgroup BPF on connect:** the same gate as nftables with more code in
   guestd; nftables is in the base already.
+
+## 7. Why it waits
+
+Every machine gives `dev` passwordless sudo
+(`images/guest/rootfs/etc/sudoers.d/repose`). A process that runs `sudo`
+can delete the nftables table, move itself into the slice, or read the
+files only root may read. So the gate stops the processes that don't run
+`sudo`, and nothing that does: a seatbelt, not a boundary. Narrow scopes and
+one-hour grants (I-1910, I-1912, I-1914) carry the protection meanwhile. A
+boundary needs sudo narrowed first, which changes how agents install
+packages and needs its own design.
