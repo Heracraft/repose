@@ -1,6 +1,8 @@
 <script lang="ts">
 	// Settings → Notifications (DECISIONS I-332, I-691, I-692, I-841,
-	// I-1282, ENG-291): the channels, the hold, and Send test. The email
+	// I-1282, ENG-291, I-1926): the channels, the hold, and Send test.
+	// Browser notifications are per browser: this one subscribes with the
+	// api's VAPID key, and the list turns any of the account's off. The email
 	// toggle, the hold and the Slack channel save the moment they change;
 	// the ntfy URL and the Google Chat webhook are typed, so each has its
 	// own Save, and a link followed while one is unsaved asks first. Slack
@@ -12,7 +14,24 @@
 	import { resolve } from '$app/paths';
 	import { toast } from 'svelte-sonner';
 	import { leaveAnyway, leavingAnyway } from '$lib/leave';
-	import { getMe, patchMe, notifyTest, slackInstall, slackChannels } from '$lib/api/client';
+	import {
+		getMe,
+		patchMe,
+		notifyTest,
+		slackInstall,
+		slackChannels,
+		addPushSubscription,
+		deletePushSubscription
+	} from '$lib/api/client';
+	import {
+		pushSupported,
+		needsHomeScreen,
+		currentSubscription,
+		endpointHash,
+		subscribe as pushSubscribe,
+		unsubscribe as pushUnsubscribe,
+		PushRefused
+	} from '$lib/webpush';
 	import { ApiError } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
 	import { billingStore } from '$lib/billing.svelte';
@@ -25,7 +44,7 @@
 
 	let me = $state<Me | undefined>(undefined);
 	let loadError = $state<string | undefined>(undefined);
-	let emailOn = $state(true);
+	let emailOn = $state(false);
 	// The hold (I-1282), in seconds; 0 is off. The api's default is 120.
 	let holdSeconds = $state(120);
 	let savingHold = $state(false);
@@ -55,6 +74,61 @@
 	// What had focus when the navigation was held (the link followed), so
 	// Stay can give it back instead of dropping it to <body> (I-393).
 	let heldFrom: HTMLElement | undefined;
+
+	// Browser notifications (I-1926): this browser's endpoint_hash once
+	// read, and why it cannot turn them on, if it cannot.
+	let push = $derived(me?.notify?.push ?? null);
+	let thisHash = $state<string | undefined>(undefined);
+	let pushBusy = $state(false);
+	let pushBlocked = $state(false);
+	let pushHere = $derived(push?.devices.find((d) => d.endpoint_hash === thisHash));
+
+	async function readThisBrowser() {
+		const sub = await currentSubscription().catch(() => null);
+		thisHash = sub ? await endpointHash(sub.endpoint) : undefined;
+		pushBlocked = pushSupported() && Notification.permission === 'denied';
+	}
+
+	async function turnPushOn() {
+		if (!push || pushBusy) return;
+		pushBusy = true;
+		try {
+			const sub = await pushSubscribe(push.public_key);
+			await addPushSubscription(sub);
+			thisHash = await endpointHash(sub.endpoint);
+			me = await getMe();
+			toast.success('Browser notifications on.');
+		} catch (err) {
+			if (err instanceof PushRefused) {
+				pushBlocked = err.reason === 'denied';
+			} else if (err instanceof ApiError) {
+				toastApiError(err, 'Could not turn browser notifications on.');
+			} else {
+				toast.error('This browser refused to subscribe. Try again.');
+			}
+		} finally {
+			pushBusy = false;
+		}
+	}
+
+	async function turnPushOff(id: string) {
+		if (pushBusy) return;
+		pushBusy = true;
+		try {
+			const here = id === pushHere?.id;
+			await deletePushSubscription(id);
+			if (here) {
+				await pushUnsubscribe().catch(() => {});
+				thisHash = undefined;
+			}
+			me = await getMe();
+			toast.success('Browser notifications off.');
+		} catch (err) {
+			toastApiError(err, 'Could not turn browser notifications off.');
+		} finally {
+			pushBusy = false;
+		}
+	}
 
 	let ntfyDirty = $derived(ntfyUrl.trim() !== savedNtfyUrl);
 	let gchatDirty = $derived(gchatUrl.trim() !== '');
@@ -110,7 +184,7 @@
 			me = await getMe();
 			billingStore.setMe(me);
 			loadError = undefined;
-			emailOn = me.notify?.email ?? true;
+			emailOn = me.notify?.email ?? false;
 			holdSeconds = me.notify?.hold_seconds ?? 120;
 			ntfyUrl = me.notify?.ntfy_url ?? '';
 			savedNtfyUrl = ntfyUrl;
@@ -123,6 +197,7 @@
 	onMount(() => {
 		returnedFromSlack();
 		void load();
+		void readThisBrowser();
 	});
 
 	beforeNavigate(({ cancel, type, to }) => {
@@ -302,8 +377,9 @@
 			const result = await notifyTest();
 			report = testReport(result);
 			// A test that got through to Google Chat or Slack clears its
-			// broken mark, and one they refused sets it.
-			if (result.gchat || result.slack) me = await getMe();
+			// broken mark, and one they refused sets it; a browser the push
+			// service forgot is removed by the test.
+			if (result.gchat || result.slack || result.webpush) me = await getMe();
 		} catch (err) {
 			if (err instanceof ApiError && err.code === 'not_found') testAvailable = false;
 			else toastApiError(err, 'Could not send a test notification.');
@@ -362,6 +438,69 @@
 	shape="rows"
 >
 	{#if me}
+		{#if push}
+			<section class="set-row" id="browser">
+				<div class="set-head">
+					<h2 id="browser-h" class="hk-h2-app">Browser</h2>
+					<p class="set-note">Notifications on this computer or phone</p>
+				</div>
+				<div class="set-body">
+					{#if pushHere}
+						<div class="label-row">
+							<span class="hk-field-label">On in this browser</span>
+							<button
+								type="button"
+								class="hk-btn-ghost hk-btn-sm remove"
+								data-testid="push-off-here"
+								aria-disabled={pushBusy ? 'true' : undefined}
+								onclick={() => turnPushOff(pushHere.id)}>Turn off</button
+							>
+						</div>
+					{:else if needsHomeScreen()}
+						<p class="field-note" data-testid="push-home-screen">
+							On iPhone and iPad, add repose to your Home Screen first (Share → Add to Home Screen),
+							then open it from there.
+						</p>
+					{:else if !pushSupported()}
+						<p class="field-note" data-testid="push-unsupported">
+							This browser cannot show notifications.
+						</p>
+					{:else if pushBlocked}
+						<p class="field-note" data-testid="push-blocked">
+							Your browser blocks notifications from repose. Allow them in its site settings, then
+							reload this page.
+						</p>
+					{:else}
+						<button
+							type="button"
+							class="hk-btn-secondary hk-btn-sm"
+							data-testid="push-on"
+							aria-disabled={pushBusy ? 'true' : undefined}
+							onclick={turnPushOn}
+						>
+							{pushBusy ? 'Turning on…' : 'Turn on browser notifications'}
+						</button>
+					{/if}
+					{#if push.devices.some((d) => d.id !== pushHere?.id)}
+						<ul class="devices" aria-label="Other browsers with notifications on">
+							{#each push.devices.filter((d) => d.id !== pushHere?.id) as d (d.id)}
+								<li data-testid="push-device">
+									<span>{d.label || 'Browser'}</span>
+									<span class="since">since {dateOnly(d.created_at)}</span>
+									<button
+										type="button"
+										class="hk-btn-ghost hk-btn-sm remove"
+										aria-disabled={pushBusy ? 'true' : undefined}
+										onclick={() => turnPushOff(d.id)}>Turn off</button
+									>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+				</div>
+			</section>
+		{/if}
+
 		<section class="set-row" id="email">
 			<div class="set-head">
 				<h2 id="email-h" class="hk-h2-app">Email</h2>
@@ -726,6 +865,23 @@
 	}
 	.report {
 		margin: 0.75rem 0 0;
+	}
+	.devices {
+		list-style: none;
+		margin: 0.75rem 0 0;
+		padding: 0;
+	}
+	.devices li {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.25rem 0.75rem;
+		min-height: 2.25rem;
+		font-size: 0.875rem;
+		color: var(--hk-text);
+	}
+	.devices .since {
+		color: var(--hk-text-3);
 	}
 	.report p {
 		overflow-wrap: anywhere;

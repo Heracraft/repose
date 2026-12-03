@@ -794,6 +794,21 @@ groups:
           description: "`repose-admin billing show <handle>` names the line. The next hourly tick sends it again under the same external id; an event Polar receives after the period's end lands on the next renewal order."
           runbook: "docs/ops/RUNBOOK.md#overagechargefailed"
 
+      - alert: CheckoutFailing
+        # Polar failed a checkout (DECISIONS I-1928): a buyer read
+        # "Payments are down" and paid nothing. The first failure fires it
+        # and it stays firing for the hour, so one notification an hour at
+        # most. 2026-11-30: a dead POLAR_ACCESS_TOKEN refused four tries of
+        # one user and nobody heard of it until they wrote in.
+        expr: increase(repose_api_billing_checkout_failed_total[1h]) > 0
+        for: 0m
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $value }} checkout(s) failed in the last hour"
+          description: "Polar refused or failed to create a checkout, and the buyer saw \"Payments are down\". The api's billing_checkout_failed lines carry Polar's HTTP status: 401 is POLAR_ACCESS_TOKEN."
+          runbook: "docs/ops/RUNBOOK.md#checkoutfailing"
+
       - alert: BillingStopped
         # The api stopped a tenant's machines by itself for billing: three
         # days past due, a subscription that ended, or the egress ceiling.

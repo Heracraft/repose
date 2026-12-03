@@ -373,12 +373,13 @@ test('each Settings tab holds its own sections, the account first', async ({ pag
 	// dashboard of their own (I-1880).
 	for (const [name, url, ids, heads] of [
 		// Hold sits after Email and before the channels (I-1282): it is
-		// about when, and the three below it about where.
+		// about when, and the three below it about where. Browser leads
+		// when the server has web push (I-1926); the fake has it.
 		[
 			'Notifications',
 			'/settings/notifications',
-			['email', 'hold', 'ntfy', 'gchat', 'slack', 'test'],
-			6
+			['browser', 'email', 'hold', 'ntfy', 'gchat', 'slack', 'test'],
+			7
 		],
 		['Secrets', '/settings/secrets', ['secrets'], 1],
 		['API tokens', '/settings/tokens', ['tokens'], 1],

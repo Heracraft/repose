@@ -97,17 +97,20 @@ type M struct {
 	BillingSubscriptions *prometheus.CounterVec
 	// BillingStopsTotal counts machines the api stopped for billing, by
 	// reason (past_due, ended, egress); BillingStopped alerts on it.
-	BillingStopsTotal  *prometheus.CounterVec
-	SnapshotAgeSeconds prometheus.Gauge
-	GRPCStreams        prometheus.Gauge
-	OpsTotal           *prometheus.CounterVec
-	OpsOpen            *prometheus.GaugeVec
-	BuildDuration      *prometheus.HistogramVec
-	SecretsOpsTotal    *prometheus.CounterVec
-	CommandsTotal      *prometheus.CounterVec
-	SamplesTotal       prometheus.Counter
-	EventsTotal        *prometheus.CounterVec
-	HostWarningsTotal  *prometheus.CounterVec
+	BillingStopsTotal *prometheus.CounterVec
+	// BillingCheckoutFailedTotal counts checkouts Polar failed to create
+	// (DECISIONS I-1928); CheckoutFailing reads it.
+	BillingCheckoutFailedTotal prometheus.Counter
+	SnapshotAgeSeconds         prometheus.Gauge
+	GRPCStreams                prometheus.Gauge
+	OpsTotal                   *prometheus.CounterVec
+	OpsOpen                    *prometheus.GaugeVec
+	BuildDuration              *prometheus.HistogramVec
+	SecretsOpsTotal            *prometheus.CounterVec
+	CommandsTotal              *prometheus.CounterVec
+	SamplesTotal               prometheus.Counter
+	EventsTotal                *prometheus.CounterVec
+	HostWarningsTotal          *prometheus.CounterVec
 	// HostReportsRefused counts what a host reported that the api dropped
 	// (I-445..I-447): foreign_guest (a guest of a project placed on
 	// another host, or on none), project_cap (a project past its hourly
@@ -224,6 +227,7 @@ func New(reg prometheus.Registerer) *M {
 		Subscriptions:                prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "repose_api_subscriptions", Help: "Live subscriptions by plan and status."}, []string{"plan", "status"}),
 		MRRCents:                     prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "repose_api_mrr_cents", Help: "Plan revenue a month in cents by status, at the list price each subscription is on."}, []string{"status"}),
 		BillingStopsTotal:            prometheus.NewCounterVec(prometheus.CounterOpts{Name: "repose_api_billing_stops_total", Help: "Machines the api stopped for billing, by reason."}, []string{"reason"}),
+		BillingCheckoutFailedTotal:   prometheus.NewCounter(prometheus.CounterOpts{Name: "repose_api_billing_checkout_failed_total", Help: "Checkouts Polar failed to create (I-1928)."}),
 		SnapshotAgeSeconds:           prometheus.NewGauge(prometheus.GaugeOpts{Name: "repose_api_snapshot_age_seconds", Help: "Over running projects, the longest time since the later of the newest snapshot and the last start."}),
 		GRPCStreams:                  prometheus.NewGauge(prometheus.GaugeOpts{Name: "repose_api_grpc_streams", Help: "Connected host streams."}),
 		OpsTotal:                     prometheus.NewCounterVec(prometheus.CounterOpts{Name: "repose_api_ops_total", Help: "Ops finished by kind and state."}, []string{"kind", "state"}),
@@ -273,7 +277,7 @@ func New(reg prometheus.Registerer) *M {
 		m.BrowserViewsTotal.WithLabelValues(o)
 	}
 	reg.MustRegister(m.AbuseListBadLines, m.RequestsTotal, m.RequestDuration, m.Hosts, m.HostState, m.Projects, m.ScheduleTotal, m.CertsIssuedTotal, m.CertsRevokedTotal,
-		m.RollupLagSeconds, m.RollupDuration, m.NotifyTotal, m.NotifyDeliveryLatencySeconds, m.OutboxDepth, m.OutboxLagSeconds, m.TriggerRuns, m.TriggerRunSeconds, m.BillingWebhookTotal, m.BillingOverageChargesTotal, m.BillingGateRefusedTotal, m.BillingSubscriptions, m.Subscriptions, m.MRRCents, m.BillingStopsTotal, m.SnapshotAgeSeconds,
+		m.RollupLagSeconds, m.RollupDuration, m.NotifyTotal, m.NotifyDeliveryLatencySeconds, m.OutboxDepth, m.OutboxLagSeconds, m.TriggerRuns, m.TriggerRunSeconds, m.BillingWebhookTotal, m.BillingOverageChargesTotal, m.BillingGateRefusedTotal, m.BillingSubscriptions, m.Subscriptions, m.MRRCents, m.BillingStopsTotal, m.BillingCheckoutFailedTotal, m.SnapshotAgeSeconds,
 		m.SnapshotExpiryFailTotal, m.BlobConfigured,
 		m.GRPCStreams, m.OpsTotal, m.OpsOpen, m.BuildDuration, m.SecretsOpsTotal, m.CommandsTotal, m.SamplesTotal, m.EventsTotal,
 		m.HostWarningsTotal, m.HostReportsRefused, m.SamplesFailed, m.EgressAlertProjects, m.BillingGapMinutes, m.KeyVaultErrorsTotal,

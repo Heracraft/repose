@@ -160,6 +160,10 @@ type Deps struct {
 	// Slack is the Slack app (DECISIONS I-1800); nil or unconfigured makes
 	// its routes answer `unavailable` and Slack's requests 503.
 	Slack *slack.Service
+	// WebPush is browser notifications (DECISIONS I-1926); nil or without
+	// a VAPID key, GET /me says push is off and subscribing answers
+	// `unavailable`.
+	WebPush *notify.WebPush
 }
 
 // ViewDialer is internal/api/edge's Dial, the one leg where the api dials
@@ -378,6 +382,10 @@ func statusOf(code string) int {
 		return http.StatusServiceUnavailable
 	case "rate_limited":
 		return http.StatusTooManyRequests
+	// Polar failed a checkout (DECISIONS I-1928): a gateway's failure,
+	// not the api's.
+	case "payments_down":
+		return http.StatusBadGateway
 	}
 	return http.StatusInternalServerError
 }

@@ -198,7 +198,7 @@ func (f *Fake) tokenAuth(r *http.Request, pattern, bearer string) (*userRec, *fa
 		never = "billing"
 	case strings.HasSuffix(path, "/browser/view"):
 		never = "the browser view"
-	case path == "/me/notify-test", strings.HasPrefix(path, "/me/slack/"):
+	case path == "/me/notify-test", strings.HasPrefix(path, "/me/slack/"), strings.HasPrefix(path, "/me/push-subscriptions"):
 		never = "your notification channels"
 	case strings.HasPrefix(path, "/hosts") && r.Method != http.MethodGet:
 		never = "the hardware on your account"

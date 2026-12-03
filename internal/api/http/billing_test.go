@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"net/http"
 	"strings"
 	"testing"
@@ -301,6 +302,27 @@ func TestBillingRoutes(t *testing.T) {
 	if _, has := f.body("POST /checkouts/")["customer_ip_address"]; r.status != 200 || has {
 		t.Fatalf("private address passed on: %d %v", r.status, f.body("POST /checkouts/"))
 	}
+	// Polar refusing the checkout (a dead token, 2026-11-30) is a 502
+	// payments_down with the buyer's sentence, counted for the
+	// CheckoutFailing alert, and Polar's detail, which may carry the
+	// buyer's email, stays out of the log (I-1928).
+	f.mu.Lock()
+	f.checkoutStatus = 401
+	f.mu.Unlock()
+	before := testutil.ToFloat64(e.h.Metrics.BillingCheckoutFailedTotal)
+	r = e.do(t, tok, "POST", "/billing/checkout", map[string]any{"plan": "solo"})
+	if r.status != 502 || errCode(r) != "payments_down" || r.body["error"].(map[string]any)["message"] == "" {
+		t.Fatalf("polar refused: %d %s", r.status, r.raw)
+	}
+	if got := testutil.ToFloat64(e.h.Metrics.BillingCheckoutFailedTotal); got != before+1 {
+		t.Fatalf("checkout failures counted %v, want %v", got, before+1)
+	}
+	if logs := e.logs.String(); !strings.Contains(logs, `"event":"billing_checkout_failed"`) || !strings.Contains(logs, `"polar_status":401`) || strings.Contains(logs, "bill-dev@example.com") {
+		t.Fatalf("checkout failure log: %s", logs)
+	}
+	f.mu.Lock()
+	f.checkoutStatus = 0
+	f.mu.Unlock()
 	// Plan change and cancel before a subscription: 409 no_subscription.
 	if r := e.do(t, tok, "POST", "/billing/plan", map[string]any{"plan": "plus"}); r.status != 409 || errDetail(r, "reason") != "no_subscription" {
 		t.Fatalf("plan without subscription: %d %s", r.status, r.raw)

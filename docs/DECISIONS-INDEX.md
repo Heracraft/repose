@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1272 entries.
+1275 entries.
 
 ## Scope
 
@@ -369,7 +369,7 @@ pointer, not a summary.
 - **I-288** Every landing shape names a feature and appears where the feature is; the footer collects them; the logo is an r-mark — 2026-09-27; L7588
 - **I-289** Monthly plans through Paddle: Solo and Pro buy memory that may run at once, disk and egress; a week free with a card; no hourly meter — 2026-09-27; amended by I-362; amended by I-497; amended by I-569; amended by I-585; partly amended by I-616; amended by I-634; amended by I-604; amended by I-1128; L7610
 - **I-290** Seats: the waitlist gates checkout, not the first project; a seat is 8 GB running at once; invitations hold a seat 72 hours — 2026-09-27; amended by I-362; partly amended by I-402; amended by I-739; amended by I-902; amended by I-1033; amended by I-1090; amended by I-1730; L7688
-- **I-291** Every email is HTML with a plain-text twin, from one template, and the account emails exist — 2026-09-27; amended by I-934; partly amended by I-1816; L7727
+- **I-291** Every email is HTML with a plain-text twin, from one template, and the account emails exist — 2026-09-27; amended by I-934; partly amended by I-1816; partly amended by I-1924; L7727
 - **I-293** How the plans landed in the code: repose_api_ metric names, the limits an exempt account keeps, stops counted, once-only emails derived from the events table, and a subscriptions-only seat count until I-290 merges — 2026-09-27; amended by I-569; L7754
 - **I-294** Seats and emails, the choices the spec left open: one account-event helper, the sentence, a re-queue on a new checkout, no `!` in an email — 2026-09-27; amended by I-902; amended by I-1033; amended by I-1090; L7811
 - **I-295** The dashboard under plans: the fake's default is exempt, the Paddle stub, one site-wide CSP, and what the pages stop showing — 2026-09-27; L7879
@@ -1304,3 +1304,6 @@ pointer, not a summary.
 - **I-1930** An AWS role that STS refuses at a grant's assume marks the connector broken, as a refused token does; the agent reads which role AWS refused (2026-12-03, ENG-334) — L40743
 - **I-1932** A trigger run never takes the name of an open window and its second name is `t-<trigger>_2`, a run ends at the first sample after its agent's own hook says it worked, and `repose run -p` sends its prompt on ssh's stdin (ENG-366, ENG-367, ENG-360, 2026-12-03) — L40747
 - **I-1922** Every Go toolchain that builds repose is go 1.26.11 or later: nix takes Go from its own nixpkgs pin, `nixpkgs-go`, and go.mod names `toolchain go1.26.11` (2026-12-03, ENG-322) — L40752
+- **I-1924** Email notifications are off for a new account; an existing account keeps an off, and an on goes off where the account has another working channel (the owner, 2026-12-03: "set email notifications to off by default") — L40758
+- **I-1928** A checkout Polar fails answers 502 `payments_down` with "Payments are down. Try again in a few minutes.", and the first failure in an hour alerts the operator through Grafana (`CheckoutFailing`) (ENG-324, 2026-12-03) — L40766
+- **I-1926** Browser notifications are a channel like the others: standard Web Push from the dashboard, one row per browser in `push_subscriptions`, the payload encrypted to the browser and signed with a VAPID key the api reads from `WEBPUSH_VAPID_PRIVATE_KEY` (the owner, 2026-12-03: "we should probably build web push notifications too") — L40772

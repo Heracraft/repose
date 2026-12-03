@@ -53,6 +53,9 @@ type Me struct {
 		GChat *GChatChannel `json:"gchat"`
 		// Slack is the Slack app, never its token (I-1800).
 		Slack *SlackChannel `json:"slack"`
+		// Push is browser notifications (I-1926): nil when the server has
+		// none; the browsers are turned on from the dashboard.
+		Push *PushState `json:"push"`
 		// HoldSeconds is how long a report waits while you are at the
 		// machine (I-1282); 0 is off.
 		HoldSeconds int `json:"hold_seconds"`
@@ -484,6 +487,16 @@ type NotifyTestResult struct {
 	GChatError string `json:"gchat_error"`
 	Slack      string `json:"slack"`
 	SlackError string `json:"slack_error"`
+	// WebPush is every browser with notifications on (I-1926).
+	WebPush      string `json:"webpush"`
+	WebPushError string `json:"webpush_error"`
+}
+
+// PushState is GET /me's notify.push: the browsers with notifications on.
+type PushState struct {
+	Devices []struct {
+		Label string `json:"label"`
+	} `json:"devices"`
 }
 
 // SlackChannel is GET /me's notify.slack: the workspace, the channel (nil

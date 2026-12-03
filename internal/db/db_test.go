@@ -488,3 +488,48 @@ func TestGitHubAutomaticRelabel(t *testing.T) {
 		t.Fatalf("github_automatic %v (%v), want on", on, err)
 	}
 }
+
+// 0071 (I-1924): email notifications are off by default. An existing on
+// goes off where the account has another working channel, and stays on
+// where email is its only one; an off stays off.
+func TestNotifyEmailOff(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	const emailOff = 71 // 0071_notify_email_off, I-1924
+	if _, err := db.MigrateTo(ctx, pool, emailOff-1); err != nil {
+		t.Fatal(err)
+	}
+	users := map[string]string{
+		"only":   `insert into users (id, logto_sub, email, handle) values (gen_random_uuid(), 'only', 'only@example.test', 'only') returning id`,
+		"ntfy":   `insert into users (id, logto_sub, email, handle, ntfy_url) values (gen_random_uuid(), 'ntfy', 'ntfy@example.test', 'ntfy', 'https://ntfy.example.test/t') returning id`,
+		"gchat":  `insert into users (id, logto_sub, email, handle, gchat_url) values (gen_random_uuid(), 'gchat', 'gchat@example.test', 'gchat', 'https://chat.example.test/x') returning id`,
+		"broken": `insert into users (id, logto_sub, email, handle, gchat_url, gchat_broken_at) values (gen_random_uuid(), 'broken', 'broken@example.test', 'broken', 'https://chat.example.test/x', now()) returning id`,
+		"slack":  `insert into users (id, logto_sub, email, handle) values (gen_random_uuid(), 'slack', 'slack@example.test', 'slack') returning id`,
+		"off":    `insert into users (id, logto_sub, email, handle, notify_email) values (gen_random_uuid(), 'off', 'off@example.test', 'off', false) returning id`,
+	}
+	ids := map[string]string{}
+	for name, q := range users {
+		var id string
+		if err := pool.QueryRow(ctx, q).Scan(&id); err != nil {
+			t.Fatal(name, err)
+		}
+		ids[name] = id
+	}
+	if _, err := pool.Exec(ctx, `insert into slack_installs (user_id, team_id, team_name, app_id, bot_user_id, installer, ciphertext, dek_wrapped, kv_key_version)
+		values ($1, 'T', 'Acme', 'A', 'B', 'U', '\x00', '\x00', 'v1')`, ids["slack"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.MigrateUp(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"only": true, "ntfy": false, "gchat": false, "broken": true, "slack": false, "off": false} {
+		var got bool
+		if err := pool.QueryRow(ctx, "select notify_email from users where id = $1", ids[name]).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s: notify_email %v (%v), want %v", name, got, err, want)
+		}
+	}
+	var fresh bool
+	if err := pool.QueryRow(ctx, `insert into users (id, logto_sub, email, handle) values (gen_random_uuid(), 'new', 'new@example.test', 'new') returning notify_email`).Scan(&fresh); err != nil || fresh {
+		t.Fatalf("a new account: notify_email %v (%v), want off", fresh, err)
+	}
+}

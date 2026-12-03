@@ -201,6 +201,9 @@ type BillingState struct {
 	// false by default, as production is: the plan is listed and
 	// checked out only where it is turned on.
 	OwnForSale *bool `json:"own_for_sale,omitempty"`
+	// PaymentsDown makes POST /billing/checkout answer 502
+	// payments_down, as the api does when Polar fails (I-1928).
+	PaymentsDown *bool `json:"payments_down,omitempty"`
 	// ScheduledPlan is a downgrade waiting for the renewal; "" clears it.
 	ScheduledPlan *string `json:"scheduled_plan,omitempty"`
 	// Cancelled sets or clears cancel_at (the period's end).
@@ -257,6 +260,7 @@ type billingState struct {
 	invoices      *[]Invoice
 	introUsed     bool
 	ownForSale    bool                // the deployment sells the Own hardware plan (I-1364)
+	paymentsDown  bool                // checkout answers 502 payments_down (I-1928)
 	foundingLeft  int                 // negative: no offer, founding_left null
 	checkouts     map[string]checkout // checkout id -> plan and return origin
 	checkoutSeq   int
@@ -404,6 +408,9 @@ func (f *Fake) SetBillingState(s BillingState) error {
 	}
 	if s.OwnForSale != nil {
 		f.bill.ownForSale = *s.OwnForSale
+	}
+	if s.PaymentsDown != nil {
+		f.bill.paymentsDown = *s.PaymentsDown
 	}
 	if s.Plan != nil {
 		if planByID(*s.Plan) == nil {
@@ -1102,6 +1109,9 @@ func (f *Fake) billingCheckout(w http.ResponseWriter, r *http.Request) *apiError
 		place := f.joinWaitlist()
 		return errf("waitlisted", "%s", waitlist.Message(place.Position, u.Email)).
 			withDetail(map[string]any{"position": place.Position, "joined_at": place.JoinedAt, "email": u.Email})
+	}
+	if f.bill.paymentsDown {
+		return errf("payments_down", "Payments are down. Try again in a few minutes.")
 	}
 	f.bill.checkoutSeq++
 	id := fmt.Sprintf("chk_fake_%06d", f.bill.checkoutSeq)

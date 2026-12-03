@@ -475,6 +475,8 @@ type userRec struct {
 	// GChatURL and GChatBrokenAt are the Google Chat channel (I-692).
 	GChatURL      string
 	GChatBrokenAt *time.Time
+	// PushDevices are the browsers with notifications on (I-1926).
+	PushDevices []pushDevice
 	// Slack is the Slack app (I-1800); nil when it is not added. A POST
 	// /me/slack/install adds it at the next GET /me, as a browser that
 	// finished Slack's page would.

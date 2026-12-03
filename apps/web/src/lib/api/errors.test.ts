@@ -77,6 +77,8 @@ describe('isOutage', () => {
 	it('counts a 5xx as an outage unless it is an answer the api chose to give', () => {
 		expect(isOutage(500, 'internal')).toBe(true);
 		expect(isOutage(502, undefined)).toBe(true);
+		expect(isOutage(502, 'payments_down')).toBe(false);
+		expect(isOutage(500, 'payments_down')).toBe(true);
 		expect(isOutage(503, 'billing_disabled')).toBe(false);
 		expect(isOutage(503, 'waitlisted')).toBe(false);
 		// Start refused for want of a host is the capacity banner's answer.

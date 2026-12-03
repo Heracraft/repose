@@ -90,5 +90,8 @@ export const ANSWER_503: readonly ErrorCode[] = [
  */
 export function isOutage(status: number, code: ErrorCode | undefined): boolean {
 	if (status < 500) return false;
+	// Polar failed a checkout (502 payments_down, I-1928): the api is well
+	// and the billing page says so in the api's sentence.
+	if (status === 502 && code === 'payments_down') return false;
 	return !(status === 503 && code !== undefined && ANSWER_503.includes(code));
 }

@@ -1,22 +1,35 @@
 ---
 title: Notifications
-description: Get told by email, on your phone, in Google Chat or in Slack when an agent is done or needs you, and answer from there.
+description: Get told in your browser, by email, on your phone, in Google Chat or in Slack when an agent is done or needs you, and answer from there.
 section: Using repose
 order: 16
 ---
 
-Close the laptop. Your agents tell you when they're done and ask you when they need you, by email, on your phone, in Google Chat or in Slack, and you answer from there. Settings cover every project, and a notification goes to every channel you have on.
+Close the laptop. Your agents tell you when they're done and ask you when they need you, in your browser, by email, on your phone, in Google Chat or in Slack, and you answer from there. Settings cover every project, and a notification goes to every channel you have on.
+
+## In your browser
+
+Your computer or phone shows each notification the way it shows any site's. A click opens the dashboard where you act on it.
+
+::: tabs
+=== Dashboard
+**Settings** → **Notifications** → **Turn on browser notifications**, then allow them when the browser asks.
+=== CLI
+You turn them on in each browser, not from the CLI. `repose notify` lists the browsers that have them on.
+:::
+
+On an iPhone or iPad, add repose to your Home Screen first (Share → **Add to Home Screen**), open it from there, then turn them on.
 
 ## Email
 
-On from the start, to your account's address. Every notification email has a **Stop these emails** link.
+A new account starts with email off. Turn it on and notifications go to your account's address; each email has a **Stop these emails** link.
 
 ::: tabs
 === Dashboard
 **Settings** → **Notifications** → **Email notifications**
 === CLI
 ```
-$ repose notify set --email off
+$ repose notify set --email on
 ```
 :::
 
@@ -97,7 +110,7 @@ repose-ask --options yes,no "Drop the legacy sessions table?"
 `repose-ask` waits for your answer. Answer it wherever you are:
 
 - A button in ntfy, Google Chat or Slack, or a link in the email.
-- The dashboard's **Questions** page.
+- The dashboard's **Questions** page, which a browser notification opens.
 - `repose questions` and `repose reply` on your laptop.
 - Anything you type to that agent in its terminal.
 
@@ -117,7 +130,7 @@ The first answer wins.
 
 An agent waiting at a permission prompt sends nothing; it is under **Waiting on you** on **Questions**.
 
-The message is what the agent wrote, never your prompt or your terminal. It passes through ntfy.sh, Google, Slack or your email provider.
+The message is what the agent wrote, never your prompt or your terminal. It passes through ntfy.sh, Google, Slack or your email provider. A browser notification reaches your browser through its push service, encrypted so that only your browser can read it.
 
 ## While you're at the machine
 

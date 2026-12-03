@@ -6,6 +6,11 @@
 		<!-- ?v= makes browsers drop the mark they cached (DECISIONS I-779). -->
 		<link rel="icon" type="image/svg+xml" href="%sveltekit.assets%/favicon.svg?v=4" />
 		<link rel="icon" type="image/png" href="%sveltekit.assets%/favicon.png?v=4" />
+		<!-- The manifest lets an iPhone or iPad add the dashboard to its Home
+		     Screen, which Safari asks of a site before it allows browser
+		     notifications (DECISIONS I-1926). -->
+		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
+		<link rel="apple-touch-icon" href="%sveltekit.assets%/favicon.png?v=4" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<!-- The dashboard renders in the browser (ssr = false), and the
 		     prerendered pages (the landing, the docs and the legal pages)

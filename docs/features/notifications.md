@@ -1,7 +1,7 @@
 # Notifications
 
-The user hears on their phone, in their inbox, in a Google Chat space or
-in Slack when an agent says it is done, asks something or gets stuck, whichever agent it was. Agents' own notification features
+The user hears in their browser, on their phone, in their inbox, in a
+Google Chat space or in Slack when an agent says it is done, asks something or gets stuck, whichever agent it was. Agents' own notification features
 keep working on top.
 
 ## What the user sees
@@ -383,8 +383,9 @@ Channels (`workstreams/13-notifications.md` §5.6):
   dialog (I-929, I-1096). An
   `agent_done` email has the same grey line and the report on a sunken
   block, then the `repose attach` row
-  (I-688). On by default at signup; no time-based
-  default change.
+  (I-688). Off at signup (I-1924; on before it); an existing
+  account that never turned it off kept it on only where email was its
+  one working channel.
 - ntfy: the user sets any ntfy-compatible URL, including a self-hosted
   server; the platform POSTs the message with a title, a priority (5 for
   `agent_question`, 4 for `agent_done`, failures and
@@ -463,6 +464,30 @@ Channels (`workstreams/13-notifications.md` §5.6):
   and the channel does not count for `repose-ask`. Adding it again,
   choosing a channel, or a `notify test` that gets through clears it.
   Removing it uninstalls the app from the workspace.
+- Browser notifications (DECISIONS I-1926): standard Web Push. The
+  dashboard's Settings → Notifications registers `static/push-sw.js`
+  (scope `/`, no fetch handler), asks for permission and subscribes with
+  the api's VAPID public key (`notify.push.public_key` on `GET /me`); the
+  browser's `PushSubscription` goes to `POST /me/push-subscriptions` and
+  is stored per browser in `push_subscriptions` (migration 0072), at most
+  20 an account. The endpoint is a capability URL: never returned or
+  logged, only its `endpoint_hash`. One outbox row (`webpush`) per event
+  goes to every browser of the user: `{title, body, url, tag}`, with
+  `title` as ntfy's, the summary (2 KB at most) as `body`, `url` as
+  ntfy's `Click` (the Questions page for a question) and `tag`
+  `q-<question id>` or `e-<event id>`. The payload is encrypted to the
+  browser (RFC 8291, aes128gcm) and the request signed with the VAPID key
+  (RFC 8292, `sub` the dashboard URL), so the push service sees only
+  ciphertext; `Urgency: high` for a question, `normal` otherwise; `TTL`
+  until a question expires, else a day. The endpoint is posted to through
+  `notify.PublicClient`, as ntfy's URL is. A 404 or 410 deletes that
+  browser's row; the row is sent when one browser took it, retried on 429
+  and 5xx when none did, and failed on another 4xx. Without
+  `WEBPUSH_VAPID_PRIVATE_KEY` the api starts, `notify.push` is null and
+  subscribing answers `503 unavailable`. Safari on iPhone and iPad offers
+  push only to a site added to the Home Screen (`static/manifest.webmanifest`).
+  The CLI shows the browsers (`repose notify`, `browser:` line) and cannot
+  add one.
 - All can be on. None is required. Turning one off (`PATCH /me` or the
   unsubscribe link) deletes its already-queued deliveries, the user
   notices such as `machines_restarted` included, rather than sending one
@@ -562,7 +587,7 @@ producer, `internal/billing/dunning.go`, and the plan emails of I-291).
 
 ## Deferred
 
-Telegram and Discord webhooks. Web push from the dashboard. A platform
-mobile app. Per-project channel overrides. Digest mode. Per-channel
+Telegram and Discord webhooks. A platform mobile app. Answer buttons on a
+browser notification. Per-project channel overrides. Digest mode. Per-channel
 delivery status on the event stream, which needs `events_outbox`'s state
 on the events route before the dashboard can render it.

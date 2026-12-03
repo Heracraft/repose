@@ -102,7 +102,28 @@ func writeNotifySettings(e *Env, me *Me) {
 	if me.Notify.NtfyURL != nil {
 		ntfyURL = *me.Notify.NtfyURL
 	}
-	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\nslack: %s\nhold: %s\n", email, ntfyURL, gchatLine(me.Notify.GChat), slackLine(me.Notify.Slack), holdLine(me.Notify.HoldSeconds))
+	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\nslack: %s\nbrowser: %s\nhold: %s\n", email, ntfyURL, gchatLine(me.Notify.GChat), slackLine(me.Notify.Slack), pushLine(me.Notify.Push), holdLine(me.Notify.HoldSeconds))
+}
+
+// pushLine is browser notifications in a few words: the browsers that
+// have them on (I-1926). They are turned on in a browser, so the CLI only
+// shows them.
+func pushLine(p *PushState) string {
+	if p == nil || len(p.Devices) == 0 {
+		return "off"
+	}
+	if len(p.Devices) > 3 {
+		return fmt.Sprintf("on in %d browsers", len(p.Devices))
+	}
+	labels := make([]string, 0, len(p.Devices))
+	for _, d := range p.Devices {
+		l := d.Label
+		if l == "" {
+			l = "a browser"
+		}
+		labels = append(labels, l)
+	}
+	return "on, " + strings.Join(labels, ", ")
 }
 
 // slackLine is the Slack channel in a few words: the workspace and where
@@ -202,8 +223,8 @@ func NotifyTestCmd(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
-	if res.Email == "" && res.Ntfy == "" && res.GChat == "" && res.Slack == "" {
-		return exitf(ExitGeneric, "Every channel is off; nothing was sent. `repose notify set --email on`, `--ntfy URL`, `--gchat 'URL'` or `--slack on` turns one on.")
+	if res.Email == "" && res.Ntfy == "" && res.GChat == "" && res.Slack == "" && res.WebPush == "" {
+		return exitf(ExitGeneric, "Every channel is off; nothing was sent. `repose notify set --email on`, `--ntfy URL`, `--gchat 'URL'` or `--slack on` turns one on; browser notifications are turned on in the dashboard, under Settings → Notifications.")
 	}
 	failed := false
 	word := func(result, why string) string {
@@ -219,7 +240,7 @@ func NotifyTestCmd(ctx context.Context, e *Env) error {
 		}
 		return "failed"
 	}
-	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\nslack: %s\n", word(res.Email, ""), word(res.Ntfy, res.NtfyError), word(res.GChat, res.GChatError), word(res.Slack, res.SlackError))
+	_, _ = fmt.Fprintf(e.Out, "email: %s\nntfy: %s\ngchat: %s\nslack: %s\nbrowser: %s\n", word(res.Email, ""), word(res.Ntfy, res.NtfyError), word(res.GChat, res.GChatError), word(res.Slack, res.SlackError), word(res.WebPush, res.WebPushError))
 	if failed {
 		return silent(ExitGeneric)
 	}

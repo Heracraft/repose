@@ -4891,6 +4891,28 @@ late. The meter's
 quantities (`GET /v1/meters/{id}/quantities` for the customer) show what
 Polar has counted.
 
+## CheckoutFailing
+
+`repose_api_billing_checkout_failed_total` moved: Polar refused or failed
+to create a checkout, and the buyer saw "Payments are down. Try again in a
+few minutes." with a 502 `payments_down` (DECISIONS I-1928). The alert
+fires on the first failure and stays firing for the hour. Nothing was
+charged and nothing needs cleaning up; the buyer tries again.
+
+Read the api's `billing_checkout_failed` lines in Loki; `polar_status`
+is Polar's HTTP status, 0 when Polar never answered:
+
+- 401 or 403: `POLAR_ACCESS_TOKEN` is dead or missing a scope (the
+  2026-11-30 outage). Make a new organization token in Polar, set it in
+  Coolify on the api, redeploy.
+- 404 or 422: a product id (`POLAR_PRODUCT_*`) points at a product Polar
+  archived or that belongs to another organization.
+- 5xx or 0: Polar's side or the network; it passes. Check
+  status.polar.sh.
+
+After the fix, a checkout from `/billing` on any account opens Polar's
+page; that is the check.
+
 ## BillingStopped
 
 `repose_api_billing_stops_total` moved: the api stopped a tenant's running

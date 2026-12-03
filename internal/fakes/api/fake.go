@@ -318,7 +318,7 @@ func (f *Fake) addUser(u User) {
 	if _, ok := f.users[u.ID]; ok {
 		return
 	}
-	f.users[u.ID] = &userRec{User: u, TZ: "UTC", CreatedAt: f.now(), NotifyEmail: true, NotifyHoldSeconds: int(notify.DefaultHold.Seconds()), GhMode: ghModeLogin}
+	f.users[u.ID] = &userRec{User: u, TZ: "UTC", CreatedAt: f.now(), NotifyHoldSeconds: int(notify.DefaultHold.Seconds()), GhMode: ghModeLogin}
 }
 
 func (f *Fake) now() time.Time {
@@ -531,6 +531,8 @@ var statusOf = map[string]int{
 	"nix_config_retired": http.StatusConflict,
 	// A config PUT from a client that read an older revision (I-1528).
 	"menu_stale": http.StatusConflict,
+	// Polar failed a checkout (I-1928).
+	"payments_down": http.StatusBadGateway,
 }
 
 func errf(code, format string, args ...any) *apiError {
@@ -801,6 +803,8 @@ func (f *Fake) register() {
 	f.handle("DELETE /v1/me", f.deleteMe)
 	f.handle("POST /v1/me/notify-test", f.notifyTest)
 	f.handle("POST /v1/me/slack/install", f.slackInstall)
+	f.handle("POST /v1/me/push-subscriptions", f.addPushSubscription)
+	f.handle("DELETE /v1/me/push-subscriptions/{id}", f.deletePushSubscription)
 	f.handle("GET /v1/me/slack/channels", f.slackChannels)
 	// Slack's own routes, as the real api answers them with no Slack app
 	// configured (this fake has none): the OAuth return goes back to the

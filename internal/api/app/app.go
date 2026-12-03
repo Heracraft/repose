@@ -47,6 +47,7 @@ import (
 	"github.com/heracraft/repose/internal/api/triggers"
 	"github.com/heracraft/repose/internal/api/waitlist"
 	"github.com/heracraft/repose/internal/api/webhooks"
+	"github.com/heracraft/repose/internal/api/webpush"
 	"github.com/heracraft/repose/internal/billing"
 	"github.com/heracraft/repose/internal/connproxyclient"
 	"github.com/heracraft/repose/internal/db"
@@ -80,6 +81,7 @@ type App struct {
 	say          *say.Service
 	routes       *webhooks.Store
 	slack        *slack.Service
+	webpush      *notify.WebPush
 	triggers     *triggers.Store
 	triggerClock *triggers.Clock
 	connectors   *connectors.Service
@@ -292,7 +294,20 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	if !scfg.Enabled() {
 		log.Info("slack disabled until SLACK_CLIENT_ID, SLACK_CLIENT_SECRET and SLACK_SIGNING_SECRET are set (DECISIONS I-1800)", "event", "slack_disabled")
 	}
-	senders := map[string]notify.Sender{"email": &notify.Email{APIKey: cfg.ResendAPIKey, From: cfg.NotifyFrom}, "ntfy": &notify.Ntfy{}, "gchat": &notify.GChat{}, "slack": &notify.Slack{Svc: a.slack}}
+	// Browser notifications (DECISIONS I-1926): off without a VAPID key,
+	// and a key that does not parse is logged by its fault, never its value.
+	a.webpush = &notify.WebPush{Pool: a.pool}
+	switch keys, err := webpush.ParseKey(cfg.WebPushKey); {
+	case cfg.WebPushKey == "":
+		log.Info("web push disabled until WEBPUSH_VAPID_PRIVATE_KEY is set (DECISIONS I-1926)", "event", "webpush_disabled")
+	case err != nil:
+		log.Error("web push disabled: WEBPUSH_VAPID_PRIVATE_KEY does not parse (DECISIONS I-1926)", "event", "webpush_disabled", "err", err.Error())
+	default:
+		// The push endpoint is a URL a browser gave, so it is posted to
+		// as ntfy's are: public addresses only, no redirect.
+		a.webpush.Push = &webpush.Sender{Keys: keys, Subject: cfg.DashboardURL, HTTP: notify.PublicClient(15 * time.Second)}
+	}
+	senders := map[string]notify.Sender{"email": &notify.Email{APIKey: cfg.ResendAPIKey, From: cfg.NotifyFrom}, "ntfy": &notify.Ntfy{}, "gchat": &notify.GChat{}, "slack": &notify.Slack{Svc: a.slack}, events.ChannelWebPush: a.webpush}
 	a.outbox = notify.New(a.pool, senders, a.m, log)
 	a.outbox.Dashboard = cfg.DashboardURL
 	a.outbox.APIBase = cfg.APIResource
@@ -392,6 +407,7 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		// token's envelope is the secrets store's, so it takes it.
 		WebhookRoutes: a.routes,
 		Slack:         a.slack,
+		WebPush:       a.webpush,
 		Triggers:      a.triggers,
 		Connectors:    a.connectors,
 		Tokens:        tokens.NewStore(a.pool),

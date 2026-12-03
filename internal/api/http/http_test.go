@@ -268,6 +268,12 @@ func (e *env) signIn(t *testing.T, sub, login string) string {
 	if r.status != 200 {
 		t.Fatalf("first sign-in: %d %s", r.status, r.raw)
 	}
+	// Email notifications on, as a user who turned them on: a new account
+	// starts with them off (I-1924), and these tests read email as a
+	// channel.
+	if _, err := e.h.Pool.Exec(e.h.Ctx, "update users set notify_email = true where logto_sub = $1", sub); err != nil {
+		t.Fatal(err)
+	}
 	e.subscribe(t, sub, "plus")
 	return tok
 }
