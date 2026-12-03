@@ -430,10 +430,12 @@
 					</p>{/if}
 
 				<dl class="hk-facts">
-					<div>
-						<dt>Provider</dt>
-						<dd>{c.title}</dd>
-					</div>
+					{#if name.toLowerCase() !== c.kind && name.toLowerCase() !== c.title.toLowerCase()}
+						<div>
+							<dt>Provider</dt>
+							<dd>{c.title}</dd>
+						</div>
+					{/if}
 					<div>
 						<dt>Projects</dt>
 						<dd data-testid="connector-reach">
