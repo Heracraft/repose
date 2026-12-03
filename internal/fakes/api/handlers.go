@@ -560,6 +560,8 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 		TZ           string `json:"tz"`
 		AgentDefault string `json:"agent_default"`
 		ExpiresIn    *int64 `json:"expires_in_s"`
+		// CheckoutRemote is a temporary project's checkout remote (I-1918).
+		CheckoutRemote *string `json:"checkout_remote"`
 		// PersonalOptOut keeps machine.nix off (I-490).
 		PersonalOptOut bool `json:"personal_opt_out"`
 		// Multiplexer is tmux (the default) or herdr (I-502).
@@ -576,6 +578,9 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 	}
 	if e := decodeBody(r, &body, false); e != nil {
 		return e
+	}
+	if body.CheckoutRemote != nil && body.ExpiresIn == nil {
+		return invalid("checkout_remote goes with expires_in_s")
 	}
 	if body.StartAgent {
 		agent := body.AgentDefault
@@ -675,6 +680,9 @@ func (f *Fake) createProject(w http.ResponseWriter, r *http.Request) *apiError {
 	if body.ExpiresIn != nil {
 		t := f.now().Add(time.Duration(*body.ExpiresIn) * time.Second)
 		p.ExpiresAt = &t
+	}
+	if body.CheckoutRemote != nil {
+		p.checkoutRemote = *body.CheckoutRemote
 	}
 	if body.TZ != "" {
 		z := body.TZ
@@ -2761,4 +2769,15 @@ func nilIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+// CheckoutRemote is the checkout remote project id was created with, ""
+// for none (I-1918).
+func (f *Fake) CheckoutRemote(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p := f.projects[id]; p != nil {
+		return p.checkoutRemote
+	}
+	return ""
 }

@@ -82,6 +82,7 @@ hosts        (id pk, name text, hostname text, sku text, provider text, region t
               -- Postgres counts nulls as distinct.
 
 projects     (id pk, user_id fk, name text, slug text, remote_url text,
+              checkout_remote text,  -- 0070, I-1918: a temporary project's checkout remote, GitHub reach only
               class text, state text, host_id fk null, guest_id uuid null,
               guest_ip inet null, vsock_cid int null,
               agent_default text, hold_base_updates bool, base_version text,
