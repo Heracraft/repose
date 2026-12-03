@@ -311,6 +311,23 @@ func Message(code, name, host string) string {
 	return "The " + name + " connector failed."
 }
 
+// BrokenMessage is Message(ErrConnectorBroken) in a kind's own words: a
+// federated connector has no token to replace, its provider refused its
+// roles (ENG-334). scope names the role when the grant has one.
+func BrokenMessage(kind Kind, name, scope string) string {
+	d := Lookup(kind)
+	if d == nil || d.Method != MethodFederate {
+		return Message(ErrConnectorBroken, name, "")
+	}
+	if b := d.NarrowBaseOf(scope); b != "" {
+		scope = b
+	}
+	if scope != "" && d.HasScope(scope) {
+		return d.Title + " refused the " + name + " connector's " + scope + " role. The account owner can check its trust at " + SettingsURL + "."
+	}
+	return d.Title + " refused the " + name + " connector's roles. The account owner can check them at " + SettingsURL + "."
+}
+
 // OAuthPath reports whether path (the part after /<name> on guestd's
 // listener, or after /r/<id> on the proxy) is one guestd and the proxy
 // answer 404 to, so no agent or script starts OAuth (proposal §8.2 rule 2,

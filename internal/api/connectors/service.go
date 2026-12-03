@@ -485,9 +485,10 @@ func (s *Service) Check(ctx context.Context, userID uuid.UUID, name string) (*Vi
 		if _, err := s.Pool.Exec(ctx, `update connectors set status = 'ok', status_reason = null, status_at = case when status <> 'ok' then now() else status_at end, notified_at = null, checked_at = now(), mcp_cache = coalesce($2, mcp_cache), mcp_off = $3 where id = $1`, r.ID, nullJSON(cache), cres.mcpOff); err != nil {
 			return nil, err
 		}
-		if cres.mcpOff != r.MCPOff {
+		if cres.mcpOff != r.MCPOff || r.Status == cn.StatusBroken {
 			// MCP turned on or off at the provider: machines gain or lose
-			// the entry.
+			// the entry. A broken connector that works again reaches
+			// machines now, not at the next 30-minute push (ENG-334).
 			s.pushUser(ctx, userID)
 		}
 	case errors.As(cerr, &e) && e.Code == cn.APIErrCheckFailed:

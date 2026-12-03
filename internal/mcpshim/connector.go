@@ -89,6 +89,7 @@ type cshim struct {
 	seq         int
 	failText    string       // why the last start or session failed; "" lets the poll start the server
 	title       atomic.Value // the kind's title, a string
+	kind        atomic.Value // the connector's kind, a connectors.Kind
 	scope       atomic.Value // the grant's scope, a string
 	quit        chan struct{}
 	wake        chan struct{}
@@ -198,6 +199,7 @@ func (s *cshim) reload() {
 	s.mu.Lock()
 	s.entry, s.have = e, ok
 	s.scope.Store(e.Scope)
+	s.kind.Store(e.Kind)
 	if u, err := url.Parse(e.UpstreamMCP); err == nil && u.Hostname() != "" {
 		s.title.Store(u.Hostname())
 	} else if d := connectors.Lookup(e.Kind); d != nil {
@@ -270,9 +272,13 @@ func (s *cshim) text(code string) string {
 			what = "this connector's " + sc + " scope"
 		}
 		return "AWS refused " + role + ". Check that its trust policy names https://id.repose.run and " + what + "."
+	case connectors.ErrConnectorBroken:
+		k, _ := s.kind.Load().(connectors.Kind)
+		sc, _ := s.scope.Load().(string)
+		return connectors.BrokenMessage(k, s.name, sc)
 	case errAWSDenied:
 		return "AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed."
-	case connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrConnectorBroken, connectors.ErrGrantEnded,
+	case connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrGrantEnded,
 		connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost:
 		return connectors.Message(code, s.name, s.upstreamHost())
 	}

@@ -36,3 +36,15 @@ An agent can ask for less: `read` or `edit` of `s3`, `lambda`, `logs`, `dynamodb
 - The [AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.md), signed as the grant's role.
 
 A secret named `AWS_ACCESS_KEY_ID` comes before the grant, as it does for any AWS tool. With two AWS connectors, the one marked **Default for command-line tools** sets the environment.
+
+## When AWS refuses a role
+
+If a role's trust policy stops naming repose, AWS refuses the grant's role. The connector shows **Roles refused** and you get one notification. The agent reads which role AWS refused:
+
+```text
+AWS refused the aws connector's viewer role.
+The account owner can check its trust at
+https://repose.run/connectors.
+```
+
+Fix the trust policy from the CloudFormation template, then press **Check again**. Machines with a grant get credentials within a minute.

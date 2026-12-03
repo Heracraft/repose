@@ -233,3 +233,100 @@ func (l leaseProbe) Derive(ctx context.Context, req cpc.DeriveRequest) (cpc.Deri
 	l.during()
 	return l.API.Derive(ctx, req)
 }
+
+// ENG-334: a role whose trust stops naming repose is refused at the
+// grant's assume. The machine gets the connector as broken in the same
+// push, not a grant "being set up" until it ends; the owner is told once
+// and the dashboard shows it broken. Once the trust is fixed, a passing
+// check pushes machines and the grant goes live.
+func TestAWSRoleRefusedAtGrantIsBroken(t *testing.T) {
+	e := newEnv(t)
+	notes := 0
+	e.svc.Notify = func(context.Context, uuid.UUID, uuid.UUID, string) { notes++ }
+	role := "arn:aws:iam::123456789012:role/v"
+	v, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Inputs: map[string]string{"viewer_role_arn": role}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := sts.Trust{Issuer: e.issuer.URL, Aud: "sts.amazonaws.com", Sub: v.Scopes[0].Sub}
+	e.sts.AddRole(role, trust)
+	if _, err := e.svc.Check(e.ctx, e.user, "aws"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Scope: "viewer", Via: cn.ViaCLI}); err != nil {
+		t.Fatal(err)
+	}
+	delivery := func() (state, grant string, files int) {
+		t.Helper()
+		set, err := e.svc.ForGuest(e.ctx, e.proj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range set {
+			if d.Name == "aws" {
+				return d.State, d.Grant, len(d.Files)
+			}
+		}
+		t.Fatal("no aws delivery")
+		return
+	}
+	// The customer edits the trust policy: it no longer names this sub.
+	e.sts.AddRole(role, sts.Trust{Issuer: e.issuer.URL, Aud: "sts.amazonaws.com", Sub: "someone-else"})
+	pushes := func() int { e.mu.Lock(); defer e.mu.Unlock(); return e.pushes[e.proj] }
+	before := pushes()
+	if st, g, n := delivery(); st != cn.StateBroken || g == cn.GrantLive || n != 0 {
+		t.Fatalf("refused role delivered state %s grant %s files %d", st, g, n)
+	}
+	got, _ := e.svc.Get(e.ctx, e.user, "aws")
+	if got.Status != "broken" || got.StatusReason != "auth_failed" || notes != 1 || pushes() <= before {
+		t.Fatalf("after the refusal: %+v notes %d pushes %d->%d", got, notes, before, pushes())
+	}
+	// A second push asks STS no more and tells nobody again.
+	calls := len(e.sts.Calls())
+	if st, _, _ := delivery(); st != cn.StateBroken || len(e.sts.Calls()) != calls || notes != 1 {
+		t.Fatalf("second push: state %s, sts calls %d->%d, notes %d", st, calls, len(e.sts.Calls()), notes)
+	}
+	// Fixed: the check passes, machines are pushed, the grant is live.
+	e.sts.AddRole(role, trust)
+	before = pushes()
+	if _, err := e.svc.Check(e.ctx, e.user, "aws"); err != nil {
+		t.Fatal(err)
+	}
+	if pushes() <= before {
+		t.Fatal("a broken connector that passed its check was not pushed")
+	}
+	if st, g, n := delivery(); st != cn.StateOK || g != cn.GrantLive || n != 2 {
+		t.Fatalf("after the fix: state %s grant %s files %d", st, g, n)
+	}
+}
+
+// ENG-334: STS not answering is no refusal: the grant stays pending and
+// the connector is not broken.
+func TestAWSSTSDownIsNotBroken(t *testing.T) {
+	e := newEnv(t)
+	role := "arn:aws:iam::123456789012:role/v"
+	v, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "aws", Inputs: map[string]string{"viewer_role_arn": role}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.sts.AddRole(role, sts.Trust{Issuer: e.issuer.URL, Aud: "sts.amazonaws.com", Sub: v.Scopes[0].Sub})
+	if _, err := e.svc.Check(e.ctx, e.user, "aws"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Scope: "viewer", Via: cn.ViaCLI}); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.STS = &connectors.HTTPSTS{Endpoint: "http://127.0.0.1:1/"}
+	set, err := e.svc.ForGuest(e.ctx, e.proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range set {
+		if d.Name == "aws" && (d.State != cn.StateOK || d.Grant != cn.GrantPending) {
+			t.Fatalf("sts down: state %s grant %s", d.State, d.Grant)
+		}
+	}
+	if got, _ := e.svc.Get(e.ctx, e.user, "aws"); got.Status != "ok" {
+		t.Fatalf("sts down marked %+v", got)
+	}
+}

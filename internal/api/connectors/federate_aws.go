@@ -47,11 +47,13 @@ type awsCache struct {
 var awsCreds = &awsCache{m: map[uuid.UUID]awsCached{}}
 
 // awsFiles are a live AWS grant's files, nil when its credentials cannot
-// be had (no issuer or STS, a role not trusting repose, a policy past
-// its size): the grant stays pending.
-func (s *Service) awsFiles(ctx context.Context, r *row, g *grant) []*hostdv1.ConnectorFile {
+// be had (no issuer or STS, STS not answering, a policy past its size):
+// the grant stays pending. refused is true when STS refused the role
+// (its trust no longer names repose): the connector is then broken, as a
+// token a provider refuses is (DECISIONS I-1930).
+func (s *Service) awsFiles(ctx context.Context, r *row, g *grant) (files []*hostdv1.ConnectorFile, refused bool) {
 	if s.STS == nil || s.Issuer == nil {
-		return nil
+		return nil, false
 	}
 	def := cn.Lookup(cn.KindAWS)
 	base, policy := g.Scope, ""
@@ -61,22 +63,22 @@ func (s *Service) awsFiles(ctx context.Context, r *row, g *grant) []*hostdv1.Con
 	}
 	role := r.Inputs[base+"_role_arn"]
 	if role == "" {
-		return nil
+		return nil, false
 	}
 	if narrow {
 		partition, account, ok := cn.AWSRoleParts(role)
 		if !ok {
-			return nil
+			return nil, false
 		}
 		if policy, ok = cn.AWSSessionPolicy(needs, partition, r.Inputs["region"], account); !ok {
-			return nil
+			return nil, false
 		}
 	}
 	creds := awsCreds.get(g.ID, g.Scope, s.now())
 	if creds == nil {
 		tok := s.federationTokenFor(ctx, r, g, base)
 		if tok == "" {
-			return nil
+			return nil, false
 		}
 		secs := int(g.ExpiresAt.Sub(s.now()) / time.Second)
 		secs = min(max(secs, awsLeast), awsSeconds)
@@ -88,7 +90,14 @@ func (s *Service) awsFiles(ctx context.Context, r *row, g *grant) []*hostdv1.Con
 				code = se.Code
 			}
 			s.log().Warn("aws credentials not assumed", "event", "connector_aws_assume", "grant_id", g.ID.String(), "code", code)
-			return nil
+			if stsRefused(code) {
+				s.setPending(ctx, g, cn.ErrConnectorBroken)
+				if err := s.markBroken(ctx, r.ID, "auth_failed"); err != nil {
+					s.log().Warn("connector not marked broken", "event", "connector_broken", "connector_id", r.ID.String(), "err", err.Error())
+				}
+				return nil, true
+			}
+			return nil, false
 		}
 		awsCreds.put(g.ID, g.Scope, creds)
 	}
@@ -98,7 +107,16 @@ func (s *Service) awsFiles(ctx context.Context, r *row, g *grant) []*hostdv1.Con
 	return []*hostdv1.ConnectorFile{
 		{Name: cn.AWSConfigFile, Value: cn.AWSConfig(dir, r.Inputs["region"])},
 		{Name: cn.AWSCredentialsFile, Value: b},
-	}
+	}, false
+}
+
+// stsRefused is STS refusing the role itself: its trust does not name
+// this connector's issuer, audience and sub (AccessDenied), or the
+// account has no OIDC provider for repose (InvalidIdentityToken). Both
+// are the customer's setup, and no retry fixes them. STS not answering,
+// throttling or a session policy it refuses are not.
+func stsRefused(code string) bool {
+	return code == "AccessDenied" || code == "InvalidIdentityToken"
 }
 
 func (c *awsCache) get(id uuid.UUID, scope string, now time.Time) *AWSCreds {
