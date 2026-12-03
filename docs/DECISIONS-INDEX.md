@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1271 entries.
+1272 entries.
 
 ## Scope
 
@@ -1303,3 +1303,4 @@ pointer, not a summary.
 - **I-1920** The landing's section 01 is four separate cards with the owner's copy, each with a picture over its title, two across from 960px wide; the hero screenshots show one paused machine and two frozen ones (the owner, 2026-12-02 and 2026-12-03) — L40734
 - **I-1930** An AWS role that STS refuses at a grant's assume marks the connector broken, as a refused token does; the agent reads which role AWS refused (2026-12-03, ENG-334) — L40743
 - **I-1932** A trigger run never takes the name of an open window and its second name is `t-<trigger>_2`, a run ends at the first sample after its agent's own hook says it worked, and `repose run -p` sends its prompt on ssh's stdin (ENG-366, ENG-367, ENG-360, 2026-12-03) — L40747
+- **I-1922** Every Go toolchain that builds repose is go 1.26.11 or later: nix takes Go from its own nixpkgs pin, `nixpkgs-go`, and go.mod names `toolchain go1.26.11` (2026-12-03, ENG-322) — L40752

@@ -1,8 +1,11 @@
 # govulncheck: known vulnerabilities in the Go code's dependencies and
 # standard library that the code actually reaches (DECISIONS I-1826,
-# ENG-284). It runs on the latest Go patch release, which is what the api
-# image (golang:1.26) builds with; a finding in the standard library is
-# fixed by that release, and one in a module by bumping it in go.mod.
+# ENG-284). It runs on the latest Go patch release. A finding in the
+# standard library is fixed by moving every toolchain to that release: the
+# `toolchain` line in go.mod (CI and the Ubuntu guest image), the
+# golang:<patch> tag in cmd/api and cmd/connector-proxy, and the
+# `nixpkgs-go` pin in nix/flake.nix (DECISIONS I-1922). A finding in a
+# module is fixed by bumping it in go.mod.
 
 name: govulncheck
 

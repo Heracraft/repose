@@ -8,9 +8,14 @@
 # Builds every Go binary in the repo: guestd and repose-hook (04), hostd and
 # hostdev (03), api and repose-admin (05). Used by the flake's packages,
 # nix/guest/base (02) and nix/hosts (01).
-{ pkgs, lib, version ? "dev" }:
+{ pkgs, lib, go, version ? "dev" }:
+
+# go 1.26.11 fixes 13 standard-library vulnerabilities the code reaches
+# (DECISIONS I-1922); refuse an older toolchain rather than ship one.
+assert lib.versionAtLeast go.version "1.26.11";
 
 let
+  buildGoModule = pkgs.buildGoModule.override { inherit go; };
   root = ../.;
 
   # Only what the Go build reads, so an edit to docs or apps/ does not rebuild
@@ -65,7 +70,7 @@ let
 
   # One derivation per binary so `${pkg}/bin/<name>` and meta.mainProgram
   # are right for each; they share src and vendorHash.
-  mkBin = name: pkgs.buildGoModule {
+  mkBin = name: buildGoModule {
     pname = name;
     inherit version src;
 

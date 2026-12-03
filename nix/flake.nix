@@ -16,6 +16,16 @@
     # version, so removing it early fails the build rather than quietly
     # shipping the vulnerable kernel.
     nixpkgs-host-kernel.url = "github:NixOS/nixpkgs/f0b687e10c0c5b2f199ca57127071ef922c0f92d";
+    # The Go toolchain alone, pinned away from `nixpkgs` (DECISIONS I-1922):
+    # `nixpkgs` has go 1.26.7, and 1.26.9 to 1.26.11 fix 13 standard-library
+    # vulnerabilities govulncheck finds in the code (net/http, crypto/tls,
+    # crypto/x509, html/template, net/textproto). The gateway faces the
+    # internet. This is `nixos-unstable` at 2026-12-01, by rev, so Go comes
+    # from the cache and nothing else moves. Every Go binary and the dev
+    # shell build with it; `nix/packages.nix` asserts the version.
+    #
+    # Delete this input once `nixpkgs` carries go 1.26.11 or later.
+    nixpkgs-go.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
     # The kexec installer image's modules. nixos-anywhere with no
     # `--kexec` makes the *target* download a fixed upstream tarball from
     # this project's nixos-25.05 release, so the image that installs every
@@ -66,7 +76,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-host-kernel, home-manager, microvm, disko, nix-index-database, nixos-images, fragment }:
+  outputs = { self, nixpkgs, nixpkgs-host-kernel, nixpkgs-go, home-manager, microvm, disko, nix-index-database, nixos-images, fragment }:
     let
       lib = nixpkgs.lib;
       overlay = import ./overlay/agents;
@@ -96,7 +106,8 @@
         # hostdev), built from the repository root one level above this flake.
         # From `./nix` alone the parent is not in the flake source, so build with
         # `nix build '.?dir=nix#hostd'` from the repository root.
-        goPkgs = import ./packages.nix { inherit pkgs lib; version = baseVersion; };
+        go = (import nixpkgs-go { inherit system; }).go_1_26;
+        goPkgs = import ./packages.nix { inherit pkgs lib go; version = baseVersion; };
         guestd = goPkgs.guestd;
         reposeHook = goPkgs.repose-hook;
 
@@ -240,7 +251,7 @@
           default = pkgs.mkShell {
             packages = (import ./guest/base/tool-list.nix pkgs) ++ (with pkgs; [
               reposeAgents.claude-code reposeAgents.opencode
-              go_1_26 gopls golangci-lint buf protoc-gen-go protoc-gen-go-grpc
+              go gopls golangci-lint buf protoc-gen-go protoc-gen-go-grpc
               opentofu azure-cli just nixos-anywhere nixos-rebuild
               postgresql_16 sqlc wireguard-tools
               # Observability (docs/workstreams/10-observability.md): promtool

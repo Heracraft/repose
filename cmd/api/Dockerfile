@@ -4,7 +4,7 @@
 # Three stages: the Go build, a Nix stage that collects the closure of
 # nix-instantiate for the fragment parse check, and a distroless runtime.
 
-FROM golang:1.26 AS build
+FROM golang:1.26.11 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

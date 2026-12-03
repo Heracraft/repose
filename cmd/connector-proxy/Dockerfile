@@ -5,7 +5,7 @@
 # A static binary on distroless, nonroot: no shell, no package manager,
 # nothing in the image but the proxy.
 
-FROM golang:1.26 AS build
+FROM golang:1.26.11 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
