@@ -693,3 +693,30 @@ func TestConnectorShimAWSCredentialsFile(t *testing.T) {
 		t.Fatalf("with the credentials file: %s", l)
 	}
 }
+
+// TestConnectorShimAWSBroken (ENG-334): the api marks an AWS connector
+// broken when STS refuses a grant's role; the agent reads at once that
+// AWS refused that role, in a federated connector's words, never a token
+// to replace.
+func TestConnectorShimAWSBroken(t *testing.T) {
+	p := testPaths(t)
+	dir := t.TempDir()
+	connFile(t, dir, map[string]connectors.GuestEntry{"aws": {ID: "x", Kind: "aws", Transport: "local", Grant: "pending", Scope: "s3:read:logs-bucket",
+		GrantExpires: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), State: "broken"}})
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), "http://127.0.0.1:1", "aws")
+	a.send(initLine)
+	a.next()
+	start := time.Now()
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{}}}`)
+	l := a.next()
+	want := connectors.BrokenMessage(connectors.KindAWS, "aws", "s3:read:logs-bucket")
+	if !strings.Contains(l, `"isError":true`) || !strings.Contains(l, want) || time.Since(start) > 3*time.Second {
+		t.Fatalf("after %s: %s", time.Since(start), l)
+	}
+	if want == connectors.Message(connectors.ErrConnectorBroken, "aws", "") || !strings.Contains(want, "viewer") {
+		t.Fatalf("a broken AWS connector reads as a token kind's, or names no role: %q", want)
+	}
+	if connectors.BrokenMessage(connectors.KindCoolify, "coolify", "") != connectors.Message(connectors.ErrConnectorBroken, "coolify", "") {
+		t.Fatal("a token kind's broken text changed")
+	}
+}
