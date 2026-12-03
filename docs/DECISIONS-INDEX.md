@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1269 entries.
+1270 entries.
 
 ## Scope
 
@@ -1301,3 +1301,4 @@ pointer, not a summary.
 - **I-1916** A narrow grant refused by its provider is checked but never minted again: the refusal is its scope's (2026-12-02) — L40724
 - **I-1918** A temporary machine made in a checkout reaches that checkout's GitHub repository as any machine does: the project keeps the remote as `checkout_remote` (the owner, 2026-12-03: "yes if there's a repo") — L40729
 - **I-1920** The landing's section 01 is four separate cards with the owner's copy, each with a picture over its title, two across from 960px wide; the hero screenshots show one paused machine and two frozen ones (the owner, 2026-12-02 and 2026-12-03) — L40734
+- **I-1922** Every Go toolchain that builds repose is go 1.26.11 or later: nix takes Go from its own nixpkgs pin, `nixpkgs-go`, and go.mod names `toolchain go1.26.11` (2026-12-03, ENG-322) — L40743
