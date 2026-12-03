@@ -26,7 +26,7 @@ func seed(t *testing.T, pool *db.Pool, slug string) (pid, gid uuid.UUID) {
 	ctx := context.Background()
 	uid := store.NewID()
 	pid, gid = store.NewID(), store.NewID()
-	if _, err := pool.Exec(ctx, "insert into users (id, handle, email, ntfy_url) values ($1, $2, 'e@example.com', 'https://ntfy.example/t')", uid, "u"+uid.String()[24:]); err != nil {
+	if _, err := pool.Exec(ctx, "insert into users (id, handle, email, ntfy_url, notify_email) values ($1, $2, 'e@example.com', 'https://ntfy.example/t', true)", uid, "u"+uid.String()[24:]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, "insert into projects (id, user_id, name, slug, class, state, volume_bytes, guest_id) values ($1, $2, $3, $3, 'large', 'running', 1, $4)", pid, uid, slug, gid); err != nil {

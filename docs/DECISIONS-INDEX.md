@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1269 entries.
+1270 entries.
 
 ## Scope
 
@@ -369,7 +369,7 @@ pointer, not a summary.
 - **I-288** Every landing shape names a feature and appears where the feature is; the footer collects them; the logo is an r-mark — 2026-09-27; L7588
 - **I-289** Monthly plans through Paddle: Solo and Pro buy memory that may run at once, disk and egress; a week free with a card; no hourly meter — 2026-09-27; amended by I-362; amended by I-497; amended by I-569; amended by I-585; partly amended by I-616; amended by I-634; amended by I-604; amended by I-1128; L7610
 - **I-290** Seats: the waitlist gates checkout, not the first project; a seat is 8 GB running at once; invitations hold a seat 72 hours — 2026-09-27; amended by I-362; partly amended by I-402; amended by I-739; amended by I-902; amended by I-1033; amended by I-1090; amended by I-1730; L7688
-- **I-291** Every email is HTML with a plain-text twin, from one template, and the account emails exist — 2026-09-27; amended by I-934; partly amended by I-1816; L7727
+- **I-291** Every email is HTML with a plain-text twin, from one template, and the account emails exist — 2026-09-27; amended by I-934; partly amended by I-1816; partly amended by I-1924; L7727
 - **I-293** How the plans landed in the code: repose_api_ metric names, the limits an exempt account keeps, stops counted, once-only emails derived from the events table, and a subscriptions-only seat count until I-290 merges — 2026-09-27; amended by I-569; L7754
 - **I-294** Seats and emails, the choices the spec left open: one account-event helper, the sentence, a re-queue on a new checkout, no `!` in an email — 2026-09-27; amended by I-902; amended by I-1033; amended by I-1090; L7811
 - **I-295** The dashboard under plans: the fake's default is exempt, the Paddle stub, one site-wide CSP, and what the pages stop showing — 2026-09-27; L7879
@@ -1301,3 +1301,4 @@ pointer, not a summary.
 - **I-1916** A narrow grant refused by its provider is checked but never minted again: the refusal is its scope's (2026-12-02) — L40724
 - **I-1918** A temporary machine made in a checkout reaches that checkout's GitHub repository as any machine does: the project keeps the remote as `checkout_remote` (the owner, 2026-12-03: "yes if there's a repo") — L40729
 - **I-1920** The landing's section 01 is four separate cards with the owner's copy, each with a picture over its title, two across from 960px wide; the hero screenshots show one paused machine and two frozen ones (the owner, 2026-12-02 and 2026-12-03) — L40734
+- **I-1924** Email notifications are off for a new account; an existing account keeps an off, and an on goes off where the account has another working channel (the owner, 2026-12-03: "set email notifications to off by default") — L40743

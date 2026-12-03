@@ -152,6 +152,10 @@ func TestFirstSignInCreatesUserAndCollisionsSuffix(t *testing.T) {
 	if a.Handle != "octo-cat" || *a.Email != "a@example.com" || a.TrialCreditCents != 0 || a.ProjectLimit != billing.ProjectCap || a.XLLimit != 0 || a.BillingStatus != "none" || a.HasCard {
 		t.Fatalf("%+v", a)
 	}
+	// Email notifications start off (I-1924).
+	if a.NotifyEmail {
+		t.Fatal("a new account has email notifications on")
+	}
 	again, err := p.EnsureUser(ctx, "sub-a")
 	if err != nil || again.ID != a.ID {
 		t.Fatalf("second sign-in: %+v %v", again, err)

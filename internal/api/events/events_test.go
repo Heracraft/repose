@@ -34,7 +34,7 @@ func seedOn(t *testing.T, pool *db.Pool) (uuid.UUID, uuid.UUID, uuid.UUID) {
 	if _, err := pool.Exec(ctx, "insert into hosts (id, name, state) values ($1, $2, 'ready')", hid, "h-"+hid.String()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, "insert into users (id, handle, email, ntfy_url) values ($1, $2, 'e@example.com', 'https://ntfy.example/t')", uid, "u"+uid.String()[24:]); err != nil {
+	if _, err := pool.Exec(ctx, "insert into users (id, handle, email, ntfy_url, notify_email) values ($1, $2, 'e@example.com', 'https://ntfy.example/t', true)", uid, "u"+uid.String()[24:]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, "insert into projects (id, user_id, name, slug, class, state, volume_bytes, guest_id, guest_ip, host_id) values ($1, $2, 'todo', 'todo', 'large', 'running', 1, $3, '10.64.4.9', $4)", pid, uid, gid, hid); err != nil {

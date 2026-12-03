@@ -31,7 +31,7 @@ create table if not exists users (
   email text,
   github_login text,
   tz text,
-  notify_email bool default true,
+  notify_email bool default false,
   ntfy_url text,
   stripe_customer_id text unique,
   billing_status text default 'trial',

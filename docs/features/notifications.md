@@ -383,8 +383,9 @@ Channels (`workstreams/13-notifications.md` §5.6):
   dialog (I-929, I-1096). An
   `agent_done` email has the same grey line and the report on a sunken
   block, then the `repose attach` row
-  (I-688). On by default at signup; no time-based
-  default change.
+  (I-688). Off at signup (I-1924; on before it); an existing
+  account that never turned it off kept it on only where email was its
+  one working channel.
 - ntfy: the user sets any ntfy-compatible URL, including a self-hosted
   server; the platform POSTs the message with a title, a priority (5 for
   `agent_question`, 4 for `agent_done`, failures and

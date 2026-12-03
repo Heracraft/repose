@@ -579,6 +579,13 @@ func TestMe(t *testing.T) {
 	if me.ID != CannedUser.ID || me.Handle != "heracraft" || me.Email != "dev@example.com" || me.Billing.Status != "exempt" || me.Limits.Projects != ProjectCap || me.Limits.XL != 1 {
 		t.Fatalf("me: %s", r.body)
 	}
+	// A new account has every channel off (I-1924): the test sends nothing.
+	r = call(t, f, "POST", "/v1/me/notify-test", tok, nil)
+	want(t, r, 200)
+	if string(bytes.TrimSpace(r.body)) != `{}` {
+		t.Fatalf("notify-test with nothing on: %s", r.body)
+	}
+	want(t, call(t, f, "PATCH", "/v1/me", tok, map[string]any{"notify": map[string]any{"email": true}}), 200)
 	r = call(t, f, "POST", "/v1/me/notify-test", tok, nil)
 	want(t, r, 200)
 	if string(bytes.TrimSpace(r.body)) != `{"email":"ok"}` {

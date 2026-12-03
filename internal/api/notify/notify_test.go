@@ -57,7 +57,7 @@ func seed(t *testing.T, pool *db.Pool, ntfy string) (userID, projectID string) {
 	if ntfy != "" {
 		n = &ntfy
 	}
-	if _, err := pool.Exec(ctx, "insert into users (id, handle, email, ntfy_url) values ($1, $2, $3, $4)", uid, "u"+uid.String()[24:], "u@example.com", n); err != nil {
+	if _, err := pool.Exec(ctx, "insert into users (id, handle, email, ntfy_url, notify_email) values ($1, $2, $3, $4, true)", uid, "u"+uid.String()[24:], "u@example.com", n); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, "insert into projects (id, user_id, name, slug, class, state, volume_bytes) values ($1, $2, 'todo', 'todo', 'large', 'running', 1)", pid, uid); err != nil {

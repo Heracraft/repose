@@ -9,14 +9,14 @@ Close the laptop. Your agents tell you when they're done and ask you when they n
 
 ## Email
 
-On from the start, to your account's address. Every notification email has a **Stop these emails** link.
+A new account starts with email off. Turn it on and notifications go to your account's address; each email has a **Stop these emails** link.
 
 ::: tabs
 === Dashboard
 **Settings** → **Notifications** → **Email notifications**
 === CLI
 ```
-$ repose notify set --email off
+$ repose notify set --email on
 ```
 :::
 

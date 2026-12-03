@@ -404,12 +404,14 @@ func (h *Harness) WaitFor(what string, cond func() bool) {
 	h.T.Fatalf("timed out waiting for %s", what)
 }
 
-// NewUser inserts a user.
+// NewUser inserts a user. It has email notifications on, as a user who
+// turned them on does: a new account starts with them off (I-1924), and
+// the tests of every channel read email as one of them.
 func (h *Harness) NewUser(handle string) *store.User {
 	h.T.Helper()
 	id := store.NewID()
 	email := handle + "@example.com"
-	if _, err := h.Pool.Exec(h.Ctx, "insert into users (id, logto_sub, handle, email, billing_status, has_card) values ($1, $2, $3, $4, 'trial', true)", id, "sub-"+handle, handle, email); err != nil {
+	if _, err := h.Pool.Exec(h.Ctx, "insert into users (id, logto_sub, handle, email, billing_status, has_card, notify_email) values ($1, $2, $3, $4, 'trial', true, true)", id, "sub-"+handle, handle, email); err != nil {
 		h.T.Fatal(err)
 	}
 	u, err := store.GetUser(h.Ctx, h.Pool, id)

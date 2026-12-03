@@ -25,7 +25,7 @@
 
 	let me = $state<Me | undefined>(undefined);
 	let loadError = $state<string | undefined>(undefined);
-	let emailOn = $state(true);
+	let emailOn = $state(false);
 	// The hold (I-1282), in seconds; 0 is off. The api's default is 120.
 	let holdSeconds = $state(120);
 	let savingHold = $state(false);
@@ -110,7 +110,7 @@
 			me = await getMe();
 			billingStore.setMe(me);
 			loadError = undefined;
-			emailOn = me.notify?.email ?? true;
+			emailOn = me.notify?.email ?? false;
 			holdSeconds = me.notify?.hold_seconds ?? 120;
 			ntfyUrl = me.notify?.ntfy_url ?? '';
 			savedNtfyUrl = ntfyUrl;
