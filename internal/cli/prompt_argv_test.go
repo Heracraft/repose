@@ -19,31 +19,30 @@ import (
 // I-780: the window that `repose run -p PROMPT` opens starts the agent with
 // the prompt as its own command-line argument, one agent at a time, and
 // an agent with no form for it starts as it always did and is typed into.
-// Before I-780 every line here ended in the bare binary.
+// The prompt itself is never in the command line: the window reads it from
+// the file the ssh's stdin filled (ENG-360). TestHostilePromptReachesTheAgent
+// and TestLongPromptReachesTheAgent read the argv off a real tmux.
 func TestAgentWindowCommandCarriesThePrompt(t *testing.T) {
 	const prompt = "fix the flaky test"
-	for _, c := range []struct {
-		binary string
-		want   string // what `tmux new-window ... -d` is given
-	}{
-		{"claude", `''\''claude'\'' '\''--'\'' '\''fix the flaky test'\'''`},
-		{"codex", `''\''codex'\'' '\''--'\'' '\''fix the flaky test'\'''`},
-		{"gemini", `''\''gemini'\'' '\''--prompt-interactive=fix the flaky test'\'''`},
-		{"opencode", `''\''opencode'\'' '\''--standalone'\'' '\''--prompt=fix the flaky test'\'''`},
-		{"pi", `''\''pi'\'' '\''--'\'' '\''fix the flaky test'\'''`},
-		// No form: the command line is the binary alone, as it was
-		// before I-780, and submitPromptScript types the prompt.
-		{"cat", `'cat'`},
-	} {
-		t.Run(c.binary, func(t *testing.T) {
-			got := agentWindowCommand("proj", "", c.binary, "~/proj", c.binary, prompt, "", mcpApprovals{})
-			want := "tmux new-window -t proj -n " + c.binary + " -c ~/proj -d " + c.want
-			if !strings.HasSuffix(got, want) {
-				t.Fatalf("command line\n got %s\nwant it to end in %s", got, want)
+	for _, binary := range []string{"claude", "codex", "gemini", "opencode", "pi", "cat"} {
+		t.Run(binary, func(t *testing.T) {
+			got := agentWindowCommand("proj", "", binary, "~/proj", binary, prompt, "", mcpApprovals{})
+			_, carried := agentPromptArgv(binary, prompt)
+			if carried == (binary == "cat") {
+				t.Fatalf("%s carries the prompt = %v", binary, carried)
 			}
-			_, carried := agentPromptArgv(c.binary, prompt)
-			if carried == (c.binary == "cat") {
-				t.Fatalf("%s carries the prompt = %v", c.binary, carried)
+			if strings.Contains(got, prompt) {
+				t.Fatalf("the prompt is in the command line:\n%s", got)
+			}
+			_, window, ok := strings.Cut(got, "tmux new-window -t proj -n "+binary+" -c ~/proj -d ")
+			if !ok {
+				t.Fatalf("no new-window in\n%s", got)
+			}
+			if reads := strings.Contains(window, "$repose_p"); reads != carried {
+				t.Fatalf("window reads a prompt file = %v, want %v:\n%s", reads, carried, window)
+			}
+			if !carried && window != shQuote(binary) {
+				t.Fatalf("an agent with no form starts as %s, want %s", window, shQuote(binary))
 			}
 		})
 	}
@@ -109,6 +108,20 @@ func TestHostilePromptReachesTheAgentAsOneArgument(t *testing.T) {
 	}
 }
 
+// ENG-360: a prompt longer than tmux's 16 KiB command reaches the agent
+// whole. Before, `repose run -p` failed past about 16 KB.
+func TestLongPromptReachesTheAgent(t *testing.T) {
+	t.Parallel()
+	prompt := strings.Repeat("it's line $HOME `x`\n", 3000) + "the end"
+	if len(prompt) < 50_000 {
+		t.Fatalf("prompt is only %d bytes", len(prompt))
+	}
+	args := startAgentInTmux(t, "claude", prompt, "")
+	if len(args) != 2 || args[0] != "--" || args[1] != prompt {
+		t.Fatalf("the agent got %d words, the last %d bytes, want the %d-byte prompt", len(args), len(args[len(args)-1]), len(prompt))
+	}
+}
+
 // startAgentInTmux runs agentWindowCommand's shell in a tmux of its own,
 // with a stand-in agent on PATH that records its argv, and returns the
 // words that agent was started with.
@@ -151,7 +164,10 @@ sleep 30
 	if out, err := run("tmux -f /dev/null new-session -d -s proj -n shell -x 120 -y 30"); err != nil {
 		t.Fatalf("tmux: %v %s", err, out)
 	}
-	if out, err := run(agentWindowCommand("proj", "", binary, dir, binary, prompt, resume, mcpApprovals{})); err != nil {
+	c := exec.Command("sh", "-c", agentWindowCommand("proj", "", binary, dir, binary, prompt, resume, mcpApprovals{}))
+	c.Env = env
+	c.Stdin = strings.NewReader(prompt) // what startAgentWindow sends on ssh's stdin
+	if out, err := c.CombinedOutput(); err != nil {
 		t.Fatalf("new-window: %v %s", err, out)
 	}
 	deadline := time.Now().Add(15 * time.Second)
@@ -170,6 +186,10 @@ sleep 30
 			args := make([]string, 0, len(raw))
 			for _, a := range raw {
 				args = append(args, string(a))
+			}
+			// The window deletes the prompt file once it has read it.
+			if left, _ := filepath.Glob(filepath.Join(dir, promptDir, "prompt-*")); len(left) > 0 {
+				t.Fatalf("prompt files left behind: %q", left)
 			}
 			return args
 		}

@@ -625,6 +625,9 @@ func (s *Server) onHook(agent, window, kind, summary string) {
 	if kind == hooks.KindPrompt || kind == hooks.KindResume || kind == hooks.KindSessionStart {
 		if window != "" {
 			s.watcher.RecordHook(window, kind, s.now())
+			if kind != hooks.KindSessionStart {
+				s.triggers.OnAgentEvent(window, kind, "", "", "")
+			}
 		}
 		return
 	}

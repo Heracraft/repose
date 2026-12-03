@@ -135,8 +135,8 @@ Session and windows (see `interfaces/guest-conventions.md`):
   has none; guest-conventions "The checkout"). `repose run` with no
   prompt attaches to the session's
   current window.
-- A trigger's run opens a window named `t-<trigger>`, and `t-<trigger>.2`
-  for a second concurrent run (I-1256). `t-` is reserved for them:
+- A trigger's run opens a window named `t-<trigger>`, and `t-<trigger>_2`
+  while that window is open (I-1256, I-1932). `t-` is reserved for them:
   `repose attach PROJECT t-apply` reaches one, `repose say --agent
   t-apply` talks to the agent in it, and `repose say` without `--agent`
   leaves a run out of the pick while the user has an agent of their own,
@@ -156,6 +156,13 @@ Session and windows (see `interfaces/guest-conventions.md`):
   the TUI and nothing is sent to it.
   The form per agent is `agentPromptArgs` (internal/cli/mux_tmux.go), one
   comment each saying what was verified and how.
+  The prompt itself is not in that command: the CLI sends it on the ssh's
+  stdin, the same ssh writes it to `~/.cache/repose/prompt-<random>`
+  (`0600`), and the window reads the file into the agent's argument and
+  deletes it (`repose_p=$(cat -- FILE) && rm -f -- FILE && exec claude --
+  "$repose_p"`). tmux takes a command of at most 16 KiB, so a prompt in
+  the command failed past about 16 KB (I-1932, as triggers did before
+  I-1904).
 - A prompt that cannot ride a command line is typed in instead, as it was
   before I-780: an agent with no verified form, a prompt for a window that
   is already open (`-w`, I-639), and the prompt the Claude Code login

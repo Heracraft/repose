@@ -1164,9 +1164,12 @@ questions, and rebuilds that set from `tmux list-windows` at start
 the machine and the api agree on.
 
 A run's window is `t-<trigger>` in the project's session, and
-`t-<trigger>.2` for a second concurrent run: a dot, because a trigger may
-be named `apply-2` and `t-apply-2` would otherwise be both that
-trigger's window and the second run of `apply`. **`t-` is a reserved
+`t-<trigger>_2`, `_3`, ... while that name is open (a run in flight, or
+an ended run's window the user has not closed). An underscore, because
+a trigger may be named `apply-2`, so `t-apply-2` would be both that
+trigger's window and the second run of `apply`, and because tmux reads a
+dot in a target as its pane separator (I-1932; guestd before I-1932
+named it `t-<trigger>.2`, which nothing parses). **`t-` is a reserved
 window prefix**, as 9227 is a reserved port: `repose ls` counts a `t-*`
 window as a trigger's run, since it draws its AGENTS cell on the laptop
 from the api's sample, which carries window names and no run flag. So a

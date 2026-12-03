@@ -2,9 +2,12 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -411,7 +414,13 @@ func startAgentWindow(ctx context.Context, t sshTarget, slug, windowName, dir, b
 		argv, resume = "", ""
 	}
 	_, carried := agentPromptArgv(binary, argv)
-	if _, err := runSSH(ctx, t, agentWindowCommand(slug, t.Checkout, windowName, dir, binary, argv, resume, appr), nil); err != nil {
+	// A carried prompt rides ssh's stdin into a file the window reads
+	// (agentWindowCommand), never the command line.
+	var stdin io.Reader
+	if carried {
+		stdin = strings.NewReader(argv)
+	}
+	if _, err := runSSH(ctx, t, agentWindowCommand(slug, t.Checkout, windowName, dir, binary, argv, resume, appr), stdin); err != nil {
 		var se *sshError
 		if errors.As(err, &se) && se.ExitCode == typeExitNoAgent {
 			return &agentMissingError{agent: binary}
@@ -461,7 +470,12 @@ func startAgentWindow(ctx context.Context, t sshTarget, slug, windowName, dir, b
 // window, with the agent's folder trust set first. prompt is "" for a
 // window that is not given the prompt on the command line (an agent with
 // no form for it, the login path); otherwise it is one argument of the
-// command tmux starts (agentStartCommand, I-780).
+// agent tmux starts (I-780). That prompt is not in the shell: the shell
+// writes its own stdin, which the caller fills with the prompt, to a file
+// in the guest, and the window reads the file into the agent's argv and
+// deletes it (agentwindow.StartCommandReading). tmux takes a command of
+// at most 16 KiB, so a prompt in the new-window command failed past
+// about 16 KB (ENG-360, as triggers did before DECISIONS I-1904).
 func agentWindowCommand(slug, extra, windowName, dir, binary, prompt, resume string, appr mcpApprovals) string {
 	prefix, cdir := "", dir
 	if dir == "" {
@@ -473,7 +487,17 @@ func agentWindowCommand(slug, extra, windowName, dir, binary, prompt, resume str
 		// on "command not found" (DECISIONS I-1762).
 		prefix += fmt.Sprintf("command -v %s >/dev/null 2>&1 || exit %d\n", binary, typeExitNoAgent)
 	}
-	line := prefix + fmt.Sprintf("tmux new-window -t %s -n %s -c %s -d %s", slug, windowName, cdir, agentStartCommand(binary, prompt, resume))
+	start := agentStartCommand(binary, prompt, resume)
+	file := promptFileWord()
+	var pre []string
+	if resume != "" {
+		pre = []string{"--resume", resume}
+	}
+	if fromFile, ok := agentwindow.StartCommandReading(binary, prompt, file, pre, true); ok {
+		start = fromFile
+		prefix += fmt.Sprintf("mkdir -p \"$HOME\"/%s && (umask 077 && cat > %s) || exit 1\n", promptDir, file)
+	}
+	line := prefix + fmt.Sprintf("tmux new-window -t %s -n %s -c %s -d %s", slug, windowName, cdir, start)
 	if resume == "" {
 		return line
 	}
@@ -481,6 +505,18 @@ func agentWindowCommand(slug, extra, windowName, dir, binary, prompt, resume str
 	// `--session` for it finds this window instead of starting a second
 	// claude on one transcript (DECISIONS I-1328).
 	return line + fmt.Sprintf("\ntmux set-option -w -t %s:%s @%s %s\n", slug, windowName, sessionWindowOption, shQuote(resume))
+}
+
+// promptDir is where, under the guest's $HOME, a prompt waits between the
+// ssh that writes it and the window that reads it.
+const promptDir = ".cache/repose"
+
+// promptFileWord is a fresh prompt file as a shell word: random, so two
+// runs started at once never share one.
+func promptFileWord() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return `"$HOME"/` + promptDir + "/prompt-" + hex.EncodeToString(b)
 }
 
 // agentTrustScript is internal/agentwindow's, which guestd reads too

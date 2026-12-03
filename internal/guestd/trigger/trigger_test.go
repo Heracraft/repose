@@ -1317,3 +1317,88 @@ func TestARunWhosePromptCannotBeWrittenOpensNoWindow(t *testing.T) {
 		}
 	}
 }
+
+// ENG-366: a run that ended leaves its window open, with the agent at its
+// prompt. The next run takes another name, so `-t` picks one window and
+// the supervisor reads the new run's agent, not the old one's. A window
+// the user opened under the name counts the same.
+func TestARunNeverTakesTheNameOfAnOpenWindow(t *testing.T) {
+	h := newHarness(t)
+	h.set(basic("live"))
+	h.writePrompt(".repose/triggers/live.md", "go")
+	ctx := context.Background()
+	first, err := h.r.Start(ctx, trigger.Request{Trigger: "live", RunID: "r1", Source: triggerrun.SourceRoute})
+	if err != nil || first.Window != "t-live" {
+		t.Fatalf("first run: %+v %v", first, err)
+	}
+	h.setWindows("t-live")
+	h.ag.state, h.ag.present = "idle", true
+	h.r.OnAgentEvent("t-live", "completed", "", "", "")
+	h.now = h.now.Add(10 * time.Second)
+	h.r.Sweep(ctx)
+	if got := h.last(); got.State != triggerrun.StateDone {
+		t.Fatalf("first run is %q, want done", got.State)
+	}
+	// Its window is still open: the next run must not share the name.
+	second, err := h.r.Start(ctx, trigger.Request{Trigger: "live", RunID: "r2", Source: triggerrun.SourceHand})
+	if err != nil || second.State != triggerrun.StateWorking {
+		t.Fatalf("second run: %+v %v", second, err)
+	}
+	if second.Window == "t-live" {
+		t.Fatalf("the second run took the open window's name %q", second.Window)
+	}
+	// tmux reads a dot in a target as the pane separator, so a name with
+	// one cannot be targeted (I-1932).
+	if strings.ContainsAny(second.Window, ".:") {
+		t.Fatalf("window %q holds a character tmux reads in a target", second.Window)
+	}
+	// The old window's idle agent is not this run's: no hook from the new
+	// window yet, so the start guard holds it open.
+	h.setWindows("t-live", second.Window)
+	h.now = h.now.Add(10 * time.Second)
+	h.r.Sweep(ctx)
+	if got := h.last(); got.RunId != "r2" || got.State != triggerrun.StateWorking {
+		t.Fatalf("second run is %q/%q, want working", got.RunId, got.State)
+	}
+
+	// A window nobody's run owns is taken too.
+	h2 := newHarness(t)
+	h2.set(basic("apply"))
+	h2.writePrompt(".repose/triggers/apply.md", "go")
+	h2.setWindows("t-apply")
+	res, err := h2.r.Start(ctx, trigger.Request{Trigger: "apply", RunID: "r1", Source: triggerrun.SourceRoute})
+	if err != nil || res.Window == "t-apply" || res.Window == "" {
+		t.Fatalf("run beside a user's t-apply got window %q (%v)", res.Window, err)
+	}
+}
+
+// ENG-367: an agent that takes the prompt and finishes between two
+// five-second samples never reads working. Its prompt hook says it worked,
+// so the run ends at the next sample rather than after SettleGrace. With
+// no hook, an idle agent is still one that has not started.
+func TestAShortTurnEndsAtTheNextSample(t *testing.T) {
+	for _, c := range []struct {
+		hook string
+		want string
+	}{{"prompt", triggerrun.StateDone}, {"completed", triggerrun.StateDone}, {"", triggerrun.StateWorking}} {
+		t.Run("hook="+c.hook, func(t *testing.T) {
+			h := newHarness(t)
+			h.set(basic("quick"))
+			h.writePrompt(".repose/triggers/quick.md", "go")
+			ctx := context.Background()
+			if _, err := h.r.Start(ctx, trigger.Request{Trigger: "quick", RunID: "r1", Source: triggerrun.SourceHand}); err != nil {
+				t.Fatal(err)
+			}
+			h.setWindows("t-quick")
+			h.ag.state, h.ag.present = "idle", true
+			if c.hook != "" {
+				h.r.OnAgentEvent("t-quick", c.hook, "", "", "")
+			}
+			h.now = h.now.Add(trigger.SuperviseEvery)
+			h.r.Sweep(ctx)
+			if got := h.last(); got.State != c.want {
+				t.Fatalf("after one sample the run is %q, want %q", got.State, c.want)
+			}
+		})
+	}
+}
