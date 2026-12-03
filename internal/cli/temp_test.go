@@ -61,6 +61,13 @@ func TestRunTempCreatesWithoutRemote(t *testing.T) {
 	if p.RemoteURL != "" {
 		t.Fatalf("remote_url %q, want none", p.RemoteURL)
 	}
+	// The checkout's remote goes as checkout_remote, for GitHub reach
+	// only (I-1918).
+	if got, want := fake.CheckoutRemote(p.ID), defaultResolveDeps().RemoteFor(f.local); got != want {
+		t.Fatalf("checkout_remote %q, want the checkout's %q", got, want)
+	} else {
+		t.Logf("checkout_remote %q", got)
+	}
 	if p.ExpiresAt == nil || p.ExpiresAt.Before(before.Add(3*time.Hour-time.Minute)) || p.ExpiresAt.After(time.Now().Add(3*time.Hour+time.Minute)) {
 		t.Fatalf("expires_at %v, want about 3h from now", p.ExpiresAt)
 	}

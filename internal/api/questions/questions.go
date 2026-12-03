@@ -526,7 +526,7 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		repos            []byte
 	}
 	if err := s.pool.QueryRow(ctx, `select q.agent, q.tmux_window, q.text, q.created_at, c.name, q.grant_scope, q.grant_duration_s,
-		coalesce(c.kind, ''), coalesce(c.inputs->>'account', ''), coalesce(pr.remote_url, ''), coalesce(c.github_repos, '[]'::jsonb)
+		coalesce(c.kind, ''), coalesce(c.inputs->>'account', ''), coalesce(pr.remote_url, pr.checkout_remote, ''), coalesce(c.github_repos, '[]'::jsonb)
 		from questions q join projects pr on pr.id = q.project_id left join connectors c on c.id = q.grant_connector_id
 		where q.id = $1 and q.project_id = $2`, id, p.ID).Scan(&row.agent, &row.window, &row.text, &row.created, &g.connector, &g.scope, &g.durationS,
 		&g.kind, &g.account, &g.remote, &g.repos); err != nil {
@@ -604,7 +604,7 @@ const selectCols = `q.id, q.project_id, p.slug, q.agent, coalesce(q.tmux_window,
 	q.grant_connector_id, coalesce(q.grant_scope, ''), coalesce(q.grant_duration_s, 0),
 	coalesce((select c.name from connectors c where c.id = q.grant_connector_id), ''), coalesce((select c.kind from connectors c where c.id = q.grant_connector_id), ''),
 	(select count(*) from connector_grants g where g.connector_id = q.grant_connector_id and g.project_id = q.project_id and g.created_at > now() - interval '30 days'),
-	coalesce(p.remote_url, ''), coalesce((select c.github_repos from connectors c where c.id = q.grant_connector_id), '[]'::jsonb)`
+	coalesce(p.remote_url, p.checkout_remote, ''), coalesce((select c.github_repos from connectors c where c.id = q.grant_connector_id), '[]'::jsonb)`
 
 func scan(r interface{ Scan(...any) error }) (Question, error) {
 	var q Question

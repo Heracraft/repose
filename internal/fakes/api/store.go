@@ -499,6 +499,8 @@ type userRec struct {
 type project struct {
 	Project
 	owner string
+	// checkoutRemote is a temporary project's checkout remote (I-1918).
+	checkoutRemote string
 	// waitHost is the owned host this project's create waits for, and
 	// waitOp that create (I-1700); "" when it waits for none.
 	waitHost, waitOp string

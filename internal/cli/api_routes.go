@@ -108,6 +108,10 @@ type CreateProjectRequest struct {
 	// ExpiresIn makes the project temporary (DECISIONS I-347); never sent
 	// with RemoteURL.
 	ExpiresIn int64 `json:"expires_in_s,omitempty"`
+	// CheckoutRemote is a temporary project's checkout remote, sent in
+	// place of RemoteURL: its machine reaches the checkout's GitHub
+	// repository as any project's does (I-1918).
+	CheckoutRemote string `json:"checkout_remote,omitempty"`
 	// PersonalOptOut keeps the account's machine.nix off the new machine
 	// (repose run --no-personal, DECISIONS I-490).
 	PersonalOptOut bool `json:"personal_opt_out,omitempty"`

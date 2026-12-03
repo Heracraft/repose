@@ -560,7 +560,7 @@ func withCheckResult(ctx context.Context, prev bool) (context.Context, *checkRes
 // remote the connector does not reach for the scope is refused.
 func (s *Service) projectGitHubRepo(ctx context.Context, r *row, projectID uuid.UUID, scope string) (string, error) {
 	var remote *string
-	if err := s.Pool.QueryRow(ctx, "select remote_url from projects where id = $1", projectID).Scan(&remote); err != nil {
+	if err := s.Pool.QueryRow(ctx, "select coalesce(remote_url, checkout_remote) from projects where id = $1", projectID).Scan(&remote); err != nil {
 		if db.IsNoRows(err) {
 			return "", nil // the project check after it refuses
 		}

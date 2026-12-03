@@ -512,6 +512,10 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 		Agent     *string `json:"agent_default"`
 		// ExpiresIn makes the project temporary (DECISIONS I-347).
 		ExpiresIn *int64 `json:"expires_in_s"`
+		// CheckoutRemote is a temporary project's checkout remote: the
+		// repository its machine was made from, for GitHub reach only
+		// (I-1918); remote_url stays null.
+		CheckoutRemote *string `json:"checkout_remote"`
 		// PersonalOptOut keeps the account's machine.nix off this
 		// machine (repose run --no-personal, DECISIONS I-490).
 		PersonalOptOut bool `json:"personal_opt_out"`
@@ -566,8 +570,14 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 			return errf("invalid", "a temporary project has no remote_url")
 		}
 		body.RemoteURL = nil
+		if body.CheckoutRemote != nil && (*body.CheckoutRemote == "" || len(*body.CheckoutRemote) > 512 || strings.ContainsAny(*body.CheckoutRemote, " \t\r\n")) {
+			body.CheckoutRemote = nil
+		}
 		t := time.Now().Add(d)
 		expiresAt = &t
+	}
+	if body.CheckoutRemote != nil && body.ExpiresIn == nil {
+		return errf("invalid", "checkout_remote goes with expires_in_s")
 	}
 	if !nameRe.MatchString(body.Name) {
 		return errf("invalid", "name must match [A-Za-z0-9._-]{1,64}")
@@ -690,8 +700,8 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `insert into projects (id, user_id, name, slug, remote_url, class, state, volume_bytes, tz, agent_default, config_revision_id, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, host_id, guest_runtime) values ($1, $2, $3, $4, $5, $6, 'creating', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
-			pid, u.ID, body.Name, slug, body.RemoteURL, body.Class, volume, body.TZ, agent, rid, expiresAt, body.PersonalOptOut, mux, placement, held, hostID, runtime)
+		_, err = tx.Exec(ctx, `insert into projects (id, user_id, name, slug, remote_url, class, state, volume_bytes, tz, agent_default, config_revision_id, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, host_id, guest_runtime, checkout_remote) values ($1, $2, $3, $4, $5, $6, 'creating', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+			pid, u.ID, body.Name, slug, body.RemoteURL, body.Class, volume, body.TZ, agent, rid, expiresAt, body.PersonalOptOut, mux, placement, held, hostID, runtime, body.CheckoutRemote)
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {

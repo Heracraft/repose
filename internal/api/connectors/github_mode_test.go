@@ -307,3 +307,21 @@ func TestGitHubRefusalIsTheGrants(t *testing.T) {
 		t.Fatalf("one refused grant broke the connector: %s/%s", v.Status, v.StatusReason)
 	}
 }
+
+// A temporary machine made in a checkout of a GitHub repository reaches
+// that repository as any project does: its checkout_remote stands in for
+// the remote_url it never has (DECISIONS I-1918, I-347).
+func TestGitHubAutomaticGrantOnATemporaryMachine(t *testing.T) {
+	e := newDEnv(t)
+	e.exec("update projects set remote_url = null, checkout_remote = 'github.com/owner/web', expires_at = now() + interval '1 hour' where id = $1", e.proj)
+	e.connectGitHub(4242, "owner", []string{"owner/web", "owner/api"}, nil)
+	if err := e.svc.OnStart(e.ctx, e.proj); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.count("select count(*) from connector_grants where ended_at is null and granted_via = 'automatic' and github_repo = 'owner/web'"); n != 1 {
+		t.Fatalf("%d automatic grants of owner/web, want 1", n)
+	}
+	if ask, err := e.svc.ResolveAsk(e.ctx, e.proj, "gh-owner", "", 0); err != nil || !ask.Auto {
+		t.Fatalf("the agent's ask: %+v (%v)", ask, err)
+	}
+}

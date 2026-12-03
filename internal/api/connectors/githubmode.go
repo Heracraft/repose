@@ -173,7 +173,7 @@ func (s *Service) githubOwnRepo(ctx context.Context, userID, projectID, only uui
 		return
 	}
 	var remote *string
-	if err = s.Pool.QueryRow(ctx, "select remote_url from projects where id = $1", projectID).Scan(&remote); err != nil {
+	if err = s.Pool.QueryRow(ctx, "select coalesce(remote_url, checkout_remote) from projects where id = $1", projectID).Scan(&remote); err != nil {
 		return
 	}
 	want := ""
