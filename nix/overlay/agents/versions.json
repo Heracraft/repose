@@ -1,69 +1,69 @@
 {
   "antigravity-cli": {
-    "version": "1.5.20",
+    "version": "1.5.22",
     "x86_64-linux": {
-      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz",
-      "hash": "sha256-einVWf7YlkcahG4GcCPu6E5L7WBlTx3QyeAPcGcVZes="
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-x64/cli_linux_x64.tar.gz",
+      "hash": "sha256-ILtANAuS6qWa2sQLS3r6AtoNEO7Yf66sRtib6gCcZIs="
     },
     "aarch64-linux": {
-      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-arm/cli_linux_arm64.tar.gz",
-      "hash": "sha256-VhaUcVZX/40+eQ/XI94KXovmJOlfi4OfFxy6/fM0q5s="
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-arm/cli_linux_arm64.tar.gz",
+      "hash": "sha256-4wqcOWfYPL0TPbgicPL1lM7PLWmwFdIzaHwLlVRHjfE="
     }
   },
   "claude-code": {
-    "version": "2.1.332",
+    "version": "2.1.335",
     "x86_64-linux": {
-      "url": "https://downloads.claude.ai/claude-code-releases/2.1.332/linux-x64/claude",
-      "hash": "sha256-ot8fQbsAJQmSkmQg0AY/ibEny4Gr3ShNvvuAxQ/x0CY="
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/linux-x64/claude",
+      "hash": "sha256-vd/YVCQiuf+ibZ0h5crUOfqCWiEexHHL42t5ulH72Eg="
     },
     "aarch64-linux": {
-      "url": "https://downloads.claude.ai/claude-code-releases/2.1.332/linux-arm64/claude",
-      "hash": "sha256-UMMF/LiRKFHOd0QpEx2U7W+E7b49jQ7XpZ2t5diTrMA="
+      "url": "https://downloads.claude.ai/claude-code-releases/2.1.335/linux-arm64/claude",
+      "hash": "sha256-EY/XYMnXgqUGghbyj7XG9Hzf4UzsYpySNmhalmcNxsg="
     }
   },
   "opencode": {
-    "version": "2.4.2",
+    "version": "2.4.4",
     "x86_64-linux": {
-      "url": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.2.tgz",
-      "hash": "sha256-mdKIy1xoQRYiy9WlYpr7jwcRDNCnSNfN1+s0sIz1b1o="
+      "url": "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.4.tgz",
+      "hash": "sha256-GZ9/7fXYZ4TSFDodIxWjjdHx+YQxrKwsr5bgE5H+0lE="
     },
     "aarch64-linux": {
-      "url": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.4.2.tgz",
-      "hash": "sha256-0IR/WHrcpzOcaeImMcUO3W5Pl97pnOyFluHsgQuYrpU="
+      "url": "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.4.4.tgz",
+      "hash": "sha256-RC99pR6Bzo5WowBkUuWh3W2c/fAFfglAI7vAyXjATUU="
     }
   },
   "codex": {
-    "version": "0.172.0",
+    "version": "0.173.0",
     "x86_64-linux": {
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-x86_64-unknown-linux-musl.tar.gz",
-      "hash": "sha256-ojQqj39o8Ii+MGIMz+nLhBYsk6a1YXeFWWHNo+1r45I=",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-x86_64-unknown-linux-musl.tar.gz",
+      "hash": "sha256-ny5uPMGXnXTCYqq3AtucEUDTx0gFlOe8ApVVRMzSRhk=",
       "code-mode-host": {
-        "url": "https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
-        "hash": "sha256-ILCkvPMyQVpZl5FMlD0Er2w2J68MN5/b9lQAVQ41K7Q="
+        "url": "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
+        "hash": "sha256-Y3x/9GStH8K8XyHK+0zu9KY4+dJH92K3VNKVuxD6ph0="
       },
       "bwrap": {
-        "url": "https://github.com/openai/codex/releases/download/rust-v0.172.0/bwrap-x86_64-unknown-linux-musl.tar.gz",
-        "hash": "sha256-45aNP9yk2eB4wRilKy0Ndse1WgP8ASzCEMVE6eYFYdg="
+        "url": "https://github.com/openai/codex/releases/download/rust-v0.173.0/bwrap-x86_64-unknown-linux-musl.tar.gz",
+        "hash": "sha256-f+oKLMpb4USPtylFfibJbCSG/7J93qGfrArr8KlZlD4="
       }
     },
     "aarch64-linux": {
-      "url": "https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-aarch64-unknown-linux-musl.tar.gz",
-      "hash": "sha256-C5lSbBhaRCX+lqIhT7e2pqf3wUcYg7evvr6X4V6D554=",
+      "url": "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-aarch64-unknown-linux-musl.tar.gz",
+      "hash": "sha256-qFwsvBN4PRkeGCjCR06GCZptk1Dd3/Qqpf2IttB8Ocw=",
       "code-mode-host": {
-        "url": "https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
-        "hash": "sha256-tmN+uqNT6jqTTUDjdRKJqaOe2Bz5b+P6Ov6hHjhA3Gg="
+        "url": "https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
+        "hash": "sha256-fPt6WqXYBjmgmGyxtO/BLHNGiq9c+NvzgcTButtgMFs="
       },
       "bwrap": {
-        "url": "https://github.com/openai/codex/releases/download/rust-v0.172.0/bwrap-aarch64-unknown-linux-musl.tar.gz",
-        "hash": "sha256-kwqlMcZVYZr1W6bqAyO7c5/+szovr9UJxbmhcGcYswU="
+        "url": "https://github.com/openai/codex/releases/download/rust-v0.173.0/bwrap-aarch64-unknown-linux-musl.tar.gz",
+        "hash": "sha256-AwZWrrTTZ3om04Y19mTjSsI9Djy0H8pQqFHrYIt3Gms="
       }
     }
   },
   "gemini-cli": {
-    "version": "0.71.1",
+    "version": "0.72.0",
     "npm": {
-      "url": "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.71.1.tgz",
-      "hash": "sha256-M4HOvYpYtDqxYf2TAtWx8JerLrAQJ4F26K/TUz0cmLw="
+      "url": "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.72.0.tgz",
+      "hash": "sha256-q5kUxZR90BOvqNjZF30pUPMUmgunohHcsup57pfzojY="
     }
   },
   "pi-coding-agent": {
@@ -78,9 +78,9 @@
     }
   },
   "chrome-devtools-mcp": {
-    "version": "1.14.0",
-    "url": "https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-1.14.0.tgz",
-    "hash": "sha256-bC6yvfxN0O12KAT+CGibjcIXu5NaWD4CN8nMNHzez4o="
+    "version": "1.15.0",
+    "url": "https://registry.npmjs.org/chrome-devtools-mcp/-/chrome-devtools-mcp-1.15.0.tgz",
+    "hash": "sha256-wffSD85ywWJN6wOBw6wagAm/v0pIAHz7HxorACIJ1uk="
   },
   "herdr": {
     "version": "0.9.5",
