@@ -74,7 +74,7 @@ var ViewResults = []string{"relayed", "view_busy", "view_capacity", "view_bad_re
 // (docs/features/webhooks.md); the api refuses any other.
 var WebhookOutcomes = []string{"delivered", "woke", "stopped", "started", "start_refused",
 	"wake_failed", "no_listener", "timeout", "too_large", "rate_limited", "body_dropped",
-	"unavailable", "not_found", "gone"}
+	"unavailable", "not_found", "gone", "plan_limit"}
 
 // NewGatewayMetrics registers the gateway family. The auth-failure counter
 // is initialised at zero for every reason, because

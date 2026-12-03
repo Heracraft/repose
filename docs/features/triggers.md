@@ -313,7 +313,7 @@ times.
 | `gated` | the gate refused it: `<its last line of stderr>` | the runner |
 | `gate_timeout` | the gate took more than 10 seconds | the runner |
 | `concurrency` | a run is working | the receiver |
-| `plan_limit` | your plan's memory is in use | the api |
+| `plan_limit` | your plan's memory is in use | the api: a start refused for it (`skipped`), or the wake of a frozen machine refused for it, by the clock or an edge `plan_limit` (`failed`, I-1934) |
 | `prompt_missing` | the prompt file is missing | the runner |
 | `prompt_too_large` | the prompt file is over 64 KB | the runner |
 | `no_agent` | the agent is not installed on this machine | the runner |
@@ -374,7 +374,10 @@ cap, the rates, the 503s, the wake and the start are
   `trigger_id`, so the edge knows a delivery belongs to a trigger. Every
   outcome the edge reports for a delivery it refused becomes a `skipped`
   run, with the reason §4.1 maps it to, coalesced into one row per
-  trigger, reason and hour. This is the difference between a trigger that
+  trigger, reason and hour. The one exception is `plan_limit` (a frozen
+  machine the plan's memory has no room for, DECISIONS I-1934): its row
+  is `failed`, still one per trigger and hour, and the hour's first one
+  notifies as a failed run does. This is the difference between a trigger that
   has quietly dropped a week of events and one whose `runs` table says
   `skipped: the machine was stopped (612 events)`.
 - **The receiver trusts loopback.** It is a port inside the user's own
@@ -821,7 +824,7 @@ is not the user's:
 | State | A fire does |
 |---|---|
 | `running` | Run it |
-| `running`, frozen | Wake it (reason `trigger`, the wake the edge already asks for), then run it |
+| `running`, paused or frozen | Wake it (reason `trigger`, the wake the edge already asks for), then run it. A frozen machine the plan's memory has no room for is not woken and nothing is sent: the run fails with `plan_limit` and notifies as a failed run does (I-1934) |
 | `stopped`, `--no-start` | `skipped: the machine was stopped`; the edge answers 503 `Retry-After: 3600`, as a route with no `--start` already does |
 | `stopped`, `--start` | Start it, at most once every 10 minutes **per project** (the start is the project's, so three `--start` triggers share it), then run it when it is ready. The edge answers 503 `Retry-After: 60` at once: a start takes 12 to 14 s and no provider waits |
 | `creating`, `building`, `starting`, `stopping`, `restoring` | `skipped: the machine was busy`; 503 `Retry-After: 30` |

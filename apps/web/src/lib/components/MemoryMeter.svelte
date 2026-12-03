@@ -5,12 +5,12 @@
   (2026-10-21): what is used against the plan, not who uses it; the split
   per project lives on /projects.
     running  the accent, the colour of the Disk held and Egress fills
-    frozen   the ice ink, as on every frozen machine
     left     the empty track
     over     past a tick at the plan's limit, in amber
   The bar holds the plan, or what runs when that is more. Colour is never
   the only carrier: the line under the bar says each figure in words, and
-  the meter's value text reads the same.
+  the meter's value text reads the same. A frozen machine holds none of
+  the plan's memory (I-1934), so it is not drawn here.
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
@@ -19,7 +19,6 @@
 	let {
 		label = 'Memory running',
 		running,
-		frozen = 0,
 		limit,
 		testid = 'meter-running-now',
 		children
@@ -27,8 +26,6 @@
 		label?: string;
 		/** GB that machines running now hold, frozen ones left out. */
 		running: number;
-		/** GB that frozen machines hold. */
-		frozen?: number;
 		/** The plan's memory in GB. */
 		limit: number;
 		testid?: string;
@@ -37,26 +34,17 @@
 	} = $props();
 
 	const r1 = (n: number) => Math.round(n * 10) / 10;
-	let used = $derived(r1(running + frozen));
+	let used = $derived(r1(running));
 	let over = $derived(r1(Math.max(0, used - limit)));
 	let left = $derived(r1(Math.max(0, limit - used)));
 	let scale = $derived(Math.max(limit, used, 1));
-	/** Frozen is named only when some memory is frozen. It was named
-	    whenever the frozen look was on, which was every dev server, so an
-	    account with nothing frozen read "0 GB frozen"; the flag went with
-	    I-826 and the line goes with it (I-485, I-856). */
-	let showFrozen = $derived(frozen > 0);
-
-	// Running from the left, frozen after it, both cut at the plan's limit;
-	// what lies past the limit is one amber span after the tick. A 2px gap
-	// parts the spans, so they stay apart in forced colours too.
+	// Running from the left, cut at the plan's limit; what lies past the
+	// limit is one amber span after the tick. A 2px gap parts the spans,
+	// so they stay apart in forced colours too.
 	let spans = $derived.by(() => {
-		const out: { kind: 'run' | 'ice' | 'over'; start: number; gb: number }[] = [];
-		const inPlan = (start: number, gb: number) => Math.max(0, Math.min(start + gb, limit) - start);
-		const run = inPlan(0, running);
+		const out: { kind: 'run' | 'over'; start: number; gb: number }[] = [];
+		const run = Math.max(0, Math.min(running, limit));
 		if (run > 0) out.push({ kind: 'run', start: 0, gb: run });
-		const ice = inPlan(run, frozen);
-		if (ice > 0) out.push({ kind: 'ice', start: run, gb: ice });
 		if (over > 0)
 			out.push({ kind: 'over', start: Math.max(limit, 0), gb: used - Math.max(limit, 0) });
 		return out;
@@ -64,13 +52,10 @@
 	const pct = (gb: number) => `${(gb / scale) * 100}%`;
 
 	let reading = $derived(`${gbs(used)} of ${gbs(limit)}${over ? ' · over' : ''}`);
-	let parts = $derived(
-		[
-			`${gbs(r1(running))} running`,
-			showFrozen ? `${gbs(r1(frozen))} frozen` : '',
-			over ? `${gbs(over)} over` : `${gbs(left)} left`
-		].filter(Boolean)
-	);
+	let parts = $derived([
+		`${gbs(r1(running))} running`,
+		over ? `${gbs(over)} over` : `${gbs(left)} left`
+	]);
 	let valueText = $derived(
 		`${gbs(used)} of ${gbs(limit)}${over ? ', over' : ''}: ${parts.join(', ')}`
 	);
@@ -107,9 +92,6 @@
 	</div>
 	<p class="split" data-testid="memory-split">
 		<span><i class="sw sw--run" aria-hidden="true"></i>{gbs(r1(running))} running</span>
-		{#if showFrozen}
-			<span><i class="sw sw--ice" aria-hidden="true"></i>{gbs(r1(frozen))} frozen</span>
-		{/if}
 		{#if over}
 			<span><i class="sw sw--over" aria-hidden="true"></i>{gbs(over)} over</span>
 		{:else}
@@ -154,9 +136,6 @@
 	.seg--run {
 		background: var(--hk-accent);
 	}
-	.seg--ice {
-		background: var(--hk-ice-ink);
-	}
 	.seg--over {
 		background: var(--over);
 	}
@@ -194,9 +173,6 @@
 	.sw--run {
 		background: var(--hk-accent);
 	}
-	.sw--ice {
-		background: var(--hk-ice-ink);
-	}
 	.sw--over {
 		background: var(--over);
 	}
@@ -212,8 +188,7 @@
 		}
 	}
 
-	/* Forced colours: running is CanvasText, frozen GrayText, over
-	   Highlight; the 2px gaps keep the spans apart and the words under
+	/* Forced colours: running is CanvasText, over Highlight; the 2px gaps keep the spans apart and the words under
 	   the bar carry the rest. */
 	@media (forced-colors: active) {
 		.clip,
@@ -231,10 +206,6 @@
 		.sw--run,
 		.tick {
 			background: CanvasText;
-		}
-		.seg--ice,
-		.sw--ice {
-			background: GrayText;
 		}
 		.seg--over,
 		.sw--over {

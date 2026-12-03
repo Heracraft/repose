@@ -325,6 +325,10 @@ func startAgentCommand(op *store.Op, p *store.Project) *hostdv1.StartAgent {
 // PlanWake is the wake alone (I-1642).
 func PlanWake() []string { return []string{PhaseWake} }
 
+// CodePaymentRequired is the error code of an op the billing gate refused
+// at its wake (DECISIONS I-1934): its message is the gate's sentence.
+const CodePaymentRequired = "payment_required"
+
 // PlanDrain drains a host.
 func PlanDrain() []string { return []string{PhaseDrain} }
 
@@ -575,6 +579,20 @@ func (e *Engine) buildCommand(ctx context.Context, op *store.Op, phase string) (
 		// (recover.go), so skipping here loses no safety.
 		if !e.send.Connected(*p.HostID) {
 			return nil, uuid.Nil, true, nil
+		}
+		// A frozen machine holds none of the plan's memory, so waking it
+		// asks for it as a start does (DECISIONS I-1934). A stop or a
+		// destroy is never refused for it: the wake there is only so
+		// the guest can shut down cleanly, and it frees the memory. A
+		// start (a restart of a running machine) passed the gate itself.
+		if e.thaw != nil && !endsTheGuest(op.Kind) && op.Kind != KindStart {
+			if err := e.thaw.Thaw(ctx, p.ID); err != nil {
+				var pr PaymentRequired
+				if errors.As(err, &pr) {
+					return nil, uuid.Nil, false, &opError{code: CodePaymentRequired, msg: pr.PaymentRequired()}
+				}
+				return nil, uuid.Nil, false, err
+			}
 		}
 		// A wake op carries its caller's reason (`view`, `keep_awake`),
 		// so hostd's line names what woke the machine (I-1642).

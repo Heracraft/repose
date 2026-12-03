@@ -34,6 +34,17 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("api: %d %s: %s", e.Status, e.Code, e.Message)
 }
 
+// PaymentRequired is the api's sentence for a payment_required refusal
+// (a frozen machine whose plan's memory is in use, DECISIONS I-1934), ""
+// for any other error. The webhook package reads it without naming this
+// type.
+func (e *APIError) PaymentRequired() string {
+	if e.Code != "payment_required" {
+		return ""
+	}
+	return e.Message
+}
+
 // ErrNotFound is the api's not_found for a route or project.
 var ErrNotFound = errors.New("api: not found")
 

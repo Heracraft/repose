@@ -216,6 +216,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case state.Resting:
 		woke := h.clock()
 		if err := h.cfg.API.WebhookWake(r.Context(), route.ProjectID); err != nil {
+			// Frozen, and the plan's memory is in use (DECISIONS I-1934):
+			// the machine stays frozen until its owner makes room. The
+			// sender reads no slug or plan, only that it waits.
+			var pr interface{ PaymentRequired() string }
+			if errors.As(err, &pr) && pr.PaymentRequired() != "" {
+				h.refuse(w, d, http.StatusServiceUnavailable, "plan_limit", "repose: the machine is frozen and its plan's memory is in use", 300)
+				return
+			}
 			h.cfg.Log.Warn("machine did not wake for a delivery", "event", "guest_wake_fail",
 				"project_id", route.ProjectID, "route_id", route.RouteID, "err", err.Error())
 			h.refuse(w, d, http.StatusServiceUnavailable, "wake_failed", "repose: the machine did not wake", 30)

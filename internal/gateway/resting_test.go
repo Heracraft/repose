@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	fakeapi "github.com/heracraft/repose/internal/fakes/api"
 )
 
 // TestDialWakesAFrozenMachine is the gateway half of the idle pause
@@ -183,5 +185,32 @@ func TestDialOfAMachineThatWaitsForTheUnlock(t *testing.T) {
 	_, errb, status := run(t, c, "true")
 	if !strings.Contains(errb, sentence) || status != 255 || time.Since(t0) > 5*time.Second {
 		t.Fatalf("stderr %q status %d after %s", errb, status, time.Since(t0))
+	}
+}
+
+// DECISIONS I-1934: a frozen machine holds none of the plan's memory, and
+// its wake is refused when the plan is full. The user reads the start's
+// sentence, which names the machine using the memory, at once.
+func TestDialOfAFrozenMachineOnAFullPlan(t *testing.T) {
+	h := newHarness(t, harnessOpts{})
+	_, key := genKey(t)
+	cert := h.userCert(t, key, []string{h.project.ID}, time.Hour)
+	since := time.Now().Add(-2 * time.Hour)
+	if err := h.api.SetResting(h.project.ID, &since); err != nil {
+		t.Fatal(err)
+	}
+	h.api.SetRestSaved(h.project.ID, true)
+	h.api.SetBilling(fakeapi.BillingActive)
+	if _, err := h.api.CreateProject("api", "large"); err != nil {
+		t.Fatal(err)
+	}
+	c, banner, err := h.dial(h.login, cert)
+	if err != nil {
+		t.Fatalf("dial: %v (banner %q)", err, banner)
+	}
+	defer func() { _ = c.Close() }()
+	_, errb, status := run(t, c, "true")
+	if !strings.Contains(errb, "api is using it") || status != 255 {
+		t.Fatalf("stderr %q status %d", errb, status)
 	}
 }

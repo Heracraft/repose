@@ -78,6 +78,8 @@ var Outcomes = map[string]bool{
 	// documented in api.md from the start, and needed by the trigger
 	// skip rows, which map `gone` and `not_found` to `route_gone`.
 	"not_found": true, "gone": true,
+	// A frozen machine whose plan's memory is in use (DECISIONS I-1934).
+	"plan_limit": true,
 }
 
 // ParseTarget reads `3000` or `3000/api/webhooks/stripe` into a port and

@@ -147,6 +147,24 @@ exactly as before.
   would cancel the project's open questions. A wake that failed is the
   exception: it alerts the operator (`GuestWakeFailed`) and the user sees
   a machine that did not answer ssh.
+- The plan's memory (DECISIONS I-1934, amending the paragraph above for
+  the frozen tier of I-1818): a paused machine holds its memory and
+  counts; a frozen one has its memory saved to disk and counts none. The
+  api learns the tier from the machine's resting samples
+  (`projects.resting_tier`, set at ingest), and a machine whose tier it
+  cannot vouch for counts. Every wake of a frozen machine the api sends
+  passes `billing.Gate.Thaw` first: the gateway's (ssh, scp, an editor,
+  the fast attach, a webhook), a trigger's fire, the dashboard's and the
+  CLI's `POST /projects/:id/wake`, an answer, a `say`, a browser view,
+  and the wake phase of every op but a stop, a destroy and a start
+  (which passed the gate itself). When the plan is full the thaw is
+  refused with the start's `plan_limit` sentence and the machine stays
+  frozen: `402 payment_required` on the routes, the sentence as the
+  gateway's banner, a failed trigger run with reason `plan_limit`, a
+  webhook delivery answered 503 with outcome `plan_limit`. A thaw that
+  passes claims the memory under the account's plan-memory lock, which
+  a start takes too, so two at once cannot both pass. Wakes hostd makes
+  on its own (a guest timer coming due) do not ask.
 - A per-project **Never freeze this machine** switch on the Config page
   keeps a machine out of the freeze, effective at once. The wire field is
   still `keep_awake`; the word a user reads is freeze (I-683, I-898).

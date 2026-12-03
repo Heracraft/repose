@@ -327,6 +327,12 @@ func dialFailure(err error) (reason, msg string) {
 		if errors.As(de.err, &ae) && ae.Code == "conflict" && ae.Message != "" {
 			return "wake_waits", ae.Message
 		}
+		// A frozen machine whose plan's memory is in use (DECISIONS
+		// I-1934): the api's sentence is the start's, which names the
+		// machines using it and the way out.
+		if errors.As(de.err, &ae) && ae.Code == "payment_required" && ae.Message != "" {
+			return "wake_plan_limit", ae.Message
+		}
 		// A failure, not a machine that is not ready: the processes are
 		// all still there and the machine did not resume (I-818).
 		return "wake_failed", MsgWakeFailed

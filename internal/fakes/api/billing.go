@@ -641,17 +641,60 @@ func (f *Fake) seatsFor() int {
 func (f *Fake) runningGB(u *userRec, exclude *project) int {
 	n := 0
 	for _, p := range f.userProjects(u) {
-		if p == exclude || f.onOwnedHost(p) {
-			// A machine on a host the account owns holds no plan
-			// memory (I-1364, I-1658), as the api's RunningMemory.
-			continue
-		}
-		switch p.State {
-		case "running", "starting", "restoring", "creating", "building":
+		if p != exclude && f.holdsPlanMemory(p) {
 			n += classGB[p.Class]
 		}
 	}
 	return n
+}
+
+// holdsPlanMemory is the api's RunningMemory term for one machine: in a
+// memory state, not on a host the account owns (I-1364, I-1658), and not
+// frozen (I-1934).
+func (f *Fake) holdsPlanMemory(p *project) bool {
+	if f.onOwnedHost(p) || frozen(p) {
+		return false
+	}
+	switch p.State {
+	case "running", "starting", "restoring", "creating", "building":
+		return true
+	}
+	return false
+}
+
+// frozen is billing.FrozenSQL: a running machine resting with its memory
+// on disk (I-1934).
+func frozen(p *project) bool {
+	return p.State == "running" && p.Resting != nil && p.Resting.Tier == "frozen"
+}
+
+// frozenSlugs is usage.frozen: the frozen machines on repose's servers.
+func (f *Fake) frozenSlugs(u *userRec) []string {
+	out := []string{}
+	for _, p := range f.userProjects(u) {
+		if frozen(p) && !f.onOwnedHost(p) {
+			out = append(out, p.Slug)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// thawGate is billing.Gate.Thaw: the wake of a frozen machine asks for
+// its class's memory, as a start does (I-1934); nil for any other
+// machine. A thaw that passes claims the memory: the machine stops
+// reading frozen.
+func (f *Fake) thawGate(p *project) *apiError {
+	if !frozen(p) || f.onOwnedHost(p) {
+		return nil
+	}
+	if e := f.resourceGate(f.users[p.owner], p.Class, nil, p); e != nil {
+		if r, _ := e.Detail["reason"].(string); r == "plan_limit" {
+			return e
+		}
+	}
+	p.Resting.Tier = "paused"
+	return nil
 }
 
 // onOwnedHost reports whether p is placed on a host an account owns.
@@ -695,11 +738,7 @@ const newProjectHeldGB = 1.0
 func (f *Fake) runningSlugs(u *userRec, exclude *project) []string {
 	var out []string
 	for _, p := range f.userProjects(u) {
-		if p == exclude {
-			continue
-		}
-		switch p.State {
-		case "running", "starting", "restoring", "creating", "building":
+		if p != exclude && f.holdsPlanMemory(p) {
 			out = append(out, p.Slug)
 		}
 	}
@@ -906,6 +945,8 @@ type usageView struct {
 	OverageCents     int64   `json:"overage_cents"`
 	Projects         int     `json:"projects"`
 	ProjectLimit     int     `json:"project_limit"`
+	// Frozen is the frozen machines, which RunningGB leaves out (I-1934).
+	Frozen []string `json:"frozen"`
 }
 
 type planView struct {
@@ -971,7 +1012,7 @@ func (f *Fake) subscriptionOf() *subscriptionView {
 func (f *Fake) usageOf(u *userRec) usageView {
 	held := f.diskHeldGB(u)
 	// disk_allocated_gb carries the held figure for one release, as the api's.
-	v := usageView{RunningGB: f.runningGB(u, nil), DiskHeldGB: held, DiskAllocatedGB: math.Ceil(held), EgressGB: f.bill.egressGB, Projects: len(f.userProjects(u))}
+	v := usageView{RunningGB: f.runningGB(u, nil), DiskHeldGB: held, DiskAllocatedGB: math.Ceil(held), EgressGB: f.bill.egressGB, Projects: len(f.userProjects(u)), Frozen: f.frozenSlugs(u)}
 	if plan := f.currentPlan(); plan != nil {
 		v.MemoryGB, v.DiskGB, v.EgressIncludedGB, v.ProjectLimit = plan.MemoryGB, plan.DiskGB, plan.EgressGB, plan.ProjectLimit
 		v.OverageCents = f.overageCents(plan)

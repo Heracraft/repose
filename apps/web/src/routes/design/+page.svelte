@@ -264,12 +264,12 @@
 			<Meter label="Egress this period" used={112.4} limit={100} />
 			<Meter label="Memory" used={0} limit={8} />
 		</div>
-		<!-- Memory running (MemoryMeter.svelte): running in the accent, frozen
-		     in the ice ink, left the empty track, over in amber past the
-		     plan's tick; with nothing running the track is grey. -->
+		<!-- Memory running (MemoryMeter.svelte): running in the accent, left
+		     the empty track, over in amber past the plan's tick; with nothing
+		     running the track is grey. -->
 		<div class="meters facts-gap" data-testid="memory-meters">
-			<MemoryMeter running={12} frozen={24} limit={32} testid="memory-over" />
-			<MemoryMeter running={12} frozen={16} limit={32} testid="memory-under" />
+			<MemoryMeter running={36} limit={32} testid="memory-over" />
+			<MemoryMeter running={28} limit={32} testid="memory-under" />
 			<MemoryMeter running={0} limit={16} testid="memory-zero" />
 		</div>
 	</section>

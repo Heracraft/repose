@@ -28,13 +28,11 @@
 		sizeGB,
 		dateOnly,
 		dateTime,
-		timeUntil,
-		planMemoryGB
+		timeUntil
 	} from '$lib/format';
 	import {
 		HOLD_HOURS,
 		fromApi,
-		holdsMemory,
 		isOwnHardware,
 		ordinal,
 		type PlanFigures
@@ -45,7 +43,6 @@
 	import OwnHardwarePlan from '$lib/components/OwnHardwarePlan.svelte';
 	import Meter from '$lib/components/Meter.svelte';
 	import MemoryMeter from '$lib/components/MemoryMeter.svelte';
-	import { frozenSince } from '$lib/frozen';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import { focusAfterRender, focusOnMount } from '$lib/focus';
 	import type { Billing, Invoice, Me, Plan, PlanId, Project, Subscription } from '$lib/api/types';
@@ -135,17 +132,14 @@
 		disk: billing?.usage.disk_gb ?? 0,
 		egress: billing?.usage.egress_included_gb ?? 0
 	});
-	// Memory running, split into what frozen machines hold and the rest;
-	// the total is the api's, so the meter agrees with the plan's gate.
 	// A machine on a host of the account's own (host_name set) holds none
-	// of the plan, on any plan (I-1704), so it is in neither figure.
+	// of the plan, on any plan (I-1704).
 	let fleetProjects = $derived(projects.filter((p) => !p.host_name));
-	let memFrozen = $derived(
-		fleetProjects
-			.filter((p) => holdsMemory(p) && frozenSince(p))
-			.reduce((n, p) => n + planMemoryGB(p), 0)
-	);
-	let memRunning = $derived(Math.max(0, (billing?.usage.running_gb ?? 0) - memFrozen));
+	// Memory running is the api's figure, which is what the gate counts:
+	// a frozen machine holds none of it (I-1934). The frozen ones are
+	// named under the meter, from the same answer.
+	let memRunning = $derived(billing?.usage.running_gb ?? 0);
+	let frozenNames = $derived(billing?.usage.frozen ?? []);
 	/** Nothing caps the account, so there is nothing to meter. The plan
 	 *  sells no memory on repose's hosts, and what runs is bounded by the
 	 *  user's own host (billing.Plan.SellsFleetMemory): a resource
@@ -162,6 +156,8 @@
 			.slice(0, 3)
 	);
 	/** "kanali 30 GB, landing-site 12 GB": the largest few, for a note. */
+	const andList = (xs: string[]) =>
+		xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`;
 	const most = (rows: string[][]) => rows.map(([n, v]) => `${n} ${v}`).join(', ');
 	let projectName = $derived(new Map(projects.map((p) => [p.id, p.name])));
 	let period = $derived(sub ? periodDays(sub) : undefined);
@@ -634,8 +630,13 @@
 			{:else}
 			<div class="month">
 				<div class="cell">
-					<MemoryMeter running={memRunning} frozen={memFrozen} limit={limits.memory}>
+					<MemoryMeter running={memRunning} limit={limits.memory}>
 						<p class="note">{runsAtOnce(limits.memory)}</p>
+						{#if frozenNames.length}
+							<p class="note" data-testid="memory-frozen">
+								You have {andList(frozenNames)} frozen on disk, outside this figure.
+							</p>
+						{/if}
 					</MemoryMeter>
 				</div>
 				<div class="cell">

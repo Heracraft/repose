@@ -25,6 +25,16 @@ var ErrWakeNoHost = errors.New("the machine's host is not connected")
 // stays queued and finishes on its own.
 var ErrWakeTimeout = errors.New("the wake did not finish in time")
 
+// ThawRefused is the wake of a frozen machine the plan's memory has no
+// room for (DECISIONS I-1934): Message is the billing gate's sentence,
+// the one a start gets.
+type ThawRefused struct{ Message string }
+
+func (e *ThawRefused) Error() string { return "payment_required: " + e.Message }
+
+// PaymentRequired is the sentence the user reads.
+func (e *ThawRefused) PaymentRequired() string { return e.Message }
+
 // WakeError is a wake the host answered with an error.
 type WakeError struct{ Message string }
 
@@ -52,7 +62,10 @@ func (e *Engine) Wake(ctx context.Context, projectID uuid.UUID, reason string) (
 	e.m.RestingWakeTotal.WithLabelValues(reason, result).Inc()
 	if err != nil {
 		cause := "refused"
+		var pr PaymentRequired
 		switch {
+		case errors.As(err, &pr):
+			cause = "plan_limit"
 		case errors.Is(err, ErrWakeNoHost):
 			cause = "host_not_connected"
 		case errors.Is(err, ErrWakeTimeout):
@@ -64,6 +77,14 @@ func (e *Engine) Wake(ctx context.Context, projectID uuid.UUID, reason string) (
 }
 
 func (e *Engine) wake(ctx context.Context, projectID uuid.UUID, reason string) (*hostdv1.WakeResult, error) {
+	// The plan's memory first, here where the caller waits (DECISIONS
+	// I-1934): its refusal carries the gate's detail, and a thaw that
+	// passes has claimed the memory, so the op's wake phase passes too.
+	if e.thaw != nil {
+		if err := e.thaw.Thaw(ctx, projectID); err != nil {
+			return nil, err
+		}
+	}
 	id, err := e.Enqueue(ctx, e.pool, NewOp{Kind: KindWake, ProjectID: &projectID, Params: map[string]any{"reason": reason}, Phases: PlanWake()}, true)
 	if err != nil {
 		return nil, err
@@ -79,6 +100,10 @@ func (e *Engine) wake(ctx context.Context, projectID uuid.UUID, reason string) (
 		return nil, err
 	}
 	if op.State == "error" {
+		if code, _ := op.Error["code"].(string); code == CodePaymentRequired {
+			msg, _ := op.Error["message"].(string)
+			return nil, &ThawRefused{Message: msg}
+		}
 		msg, _ := op.Error["message"].(string)
 		if msg == "" {
 			msg, _ = op.Error["code"].(string)

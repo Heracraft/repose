@@ -44,6 +44,10 @@ type Refusal struct {
 
 func (r *Refusal) Error() string { return "payment_required: " + r.Message }
 
+// PaymentRequired is the whole sentence the user reads, for a package the
+// billing package depends on and so cannot name Refusal (ops).
+func (r *Refusal) PaymentRequired() string { return r.Message }
+
 // Request is what the caller is about to do: start a machine of Class
 // (empty when no memory is asked for), on behalf of Project (uuid.Nil
 // for a new one), which is excluded from the running memory it is
@@ -127,20 +131,25 @@ func (g *Gate) CheckIn(ctx context.Context, q store.Querier, u *store.User, req 
 		return err
 	}
 	if r != nil {
-		plan, _ := r.Detail["plan"].(string)
-		if plan == "" {
-			// subscription_required and suspended carry no plan: the
-			// account has none. The label is never empty, so a panel
-			// grouping by it reads the same word every time (I-802).
-			plan = "none"
-		}
-		if g.m != nil {
-			g.m.BillingGateRefusedTotal.WithLabelValues(r.Reason, plan).Inc()
-		}
-		g.log.Info("compute refused by the billing gate", "event", obs.EventBillingGateRefused, "user_id", u.ID.String(), "reason", r.Reason, "plan", plan)
+		g.refused(u, r)
 		return r
 	}
 	return nil
+}
+
+// refused counts and logs a refusal.
+func (g *Gate) refused(u *store.User, r *Refusal) {
+	plan, _ := r.Detail["plan"].(string)
+	if plan == "" {
+		// subscription_required and suspended carry no plan: the
+		// account has none. The label is never empty, so a panel
+		// grouping by it reads the same word every time (I-802).
+		plan = "none"
+	}
+	if g.m != nil {
+		g.m.BillingGateRefusedTotal.WithLabelValues(r.Reason, plan).Inc()
+	}
+	g.log.Info("compute refused by the billing gate", "event", obs.EventBillingGateRefused, "user_id", u.ID.String(), "reason", r.Reason, "plan", plan)
 }
 
 // Suspended is the refusal a suspended account gets, from the gate and
@@ -249,18 +258,8 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 			Detail: map[string]any{"reason": ReasonEgressLimit, "plan": plan.ID, "limit_gb": plan.EgressHardStopBytes() >> 30, "used_gb": GBCeil(egress), "until": period.End}}, nil
 	}
 	if req.Class != "" {
-		running, usedGB, err := RunningMemory(ctx, q, u.ID, req.Project)
-		if err != nil {
-			return nil, err
-		}
-		need := ClassMemoryGB(req.Class)
-		if usedGB+need > plan.MemoryGB {
-			slugs := make([]string, 0, len(running))
-			for _, p := range running {
-				slugs = append(slugs, p.Slug)
-			}
-			return &Refusal{Reason: ReasonPlanLimit, Message: PlanLimitMessage(plan, req.Class, slugs, url),
-				Detail: map[string]any{"reason": ReasonPlanLimit, "plan": plan.ID, "limit_gb": plan.MemoryGB, "used_gb": usedGB, "projects": slugs}}, nil
+		if r, err := memoryRefusal(ctx, q, u.ID, plan, req.Class, req.Project, url); r != nil || err != nil {
+			return r, err
 		}
 	}
 	if req.Disk {
@@ -284,6 +283,24 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 		}
 	}
 	return nil, nil
+}
+
+// memoryRefusal is the plan_limit question: does a machine of class fit
+// beside the machines that hold the plan's memory now, project left out.
+func memoryRefusal(ctx context.Context, q store.Querier, userID uuid.UUID, plan Plan, class string, project uuid.UUID, url string) (*Refusal, error) {
+	running, usedGB, err := RunningMemory(ctx, q, userID, project)
+	if err != nil {
+		return nil, err
+	}
+	if usedGB+ClassMemoryGB(class) <= plan.MemoryGB {
+		return nil, nil
+	}
+	slugs := make([]string, 0, len(running))
+	for _, p := range running {
+		slugs = append(slugs, p.Slug)
+	}
+	return &Refusal{Reason: ReasonPlanLimit, Message: PlanLimitMessage(plan, class, slugs, url),
+		Detail: map[string]any{"reason": ReasonPlanLimit, "plan": plan.ID, "limit_gb": plan.MemoryGB, "used_gb": usedGB, "projects": slugs}}, nil
 }
 
 // diskLimitMessage is the disk_limit sentence: what the projects hold

@@ -206,6 +206,9 @@ export interface Usage {
 	egress_included_gb: number;
 	overage_cents: number;
 	projects: number;
+	/** The frozen machines' slugs, which running_gb leaves out (I-1934);
+	 *  absent from an older api. */
+	frozen?: string[];
 }
 
 /** One of GET /billing's plans (docs/PRICING.md). */

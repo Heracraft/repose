@@ -281,6 +281,13 @@ func (c *Clock) dispatch(ctx context.Context, run Run) error {
 
 	if resting && c.Wake != nil {
 		if _, err := c.Wake.Wake(ctx, run.ProjectID, "trigger"); err != nil {
+			// Frozen, and the plan's memory is in use (DECISIONS
+			// I-1934): the run fails and is not sent, since the host
+			// would wake the machine itself to take it.
+			var refused interface{ PaymentRequired() string }
+			if errors.As(err, &refused) {
+				return c.store.Answered(ctx, run.ID, StateFailed, "", triggerrun.ReasonPlanLimit)
+			}
 			c.log.Warn("trigger wake failed", "event", "trigger_run",
 				"run_id", run.ID.String(), "err", err.Error())
 		}
