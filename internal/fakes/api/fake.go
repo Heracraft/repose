@@ -803,6 +803,8 @@ func (f *Fake) register() {
 	f.handle("DELETE /v1/me", f.deleteMe)
 	f.handle("POST /v1/me/notify-test", f.notifyTest)
 	f.handle("POST /v1/me/slack/install", f.slackInstall)
+	f.handle("POST /v1/me/push-subscriptions", f.addPushSubscription)
+	f.handle("DELETE /v1/me/push-subscriptions/{id}", f.deletePushSubscription)
 	f.handle("GET /v1/me/slack/channels", f.slackChannels)
 	// Slack's own routes, as the real api answers them with no Slack app
 	// configured (this fake has none): the OAuth return goes back to the

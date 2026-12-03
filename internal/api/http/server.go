@@ -160,6 +160,10 @@ type Deps struct {
 	// Slack is the Slack app (DECISIONS I-1800); nil or unconfigured makes
 	// its routes answer `unavailable` and Slack's requests 503.
 	Slack *slack.Service
+	// WebPush is browser notifications (DECISIONS I-1926); nil or without
+	// a VAPID key, GET /me says push is off and subscribing answers
+	// `unavailable`.
+	WebPush *notify.WebPush
 }
 
 // ViewDialer is internal/api/edge's Dial, the one leg where the api dials

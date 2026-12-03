@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1271 entries.
+1272 entries.
 
 ## Scope
 
@@ -1303,3 +1303,4 @@ pointer, not a summary.
 - **I-1920** The landing's section 01 is four separate cards with the owner's copy, each with a picture over its title, two across from 960px wide; the hero screenshots show one paused machine and two frozen ones (the owner, 2026-12-02 and 2026-12-03) — L40734
 - **I-1924** Email notifications are off for a new account; an existing account keeps an off, and an on goes off where the account has another working channel (the owner, 2026-12-03: "set email notifications to off by default") — L40743
 - **I-1928** A checkout Polar fails answers 502 `payments_down` with "Payments are down. Try again in a few minutes.", and the first failure in an hour alerts the operator through Grafana (`CheckoutFailing`) (ENG-324, 2026-12-03) — L40751
+- **I-1926** Browser notifications are a channel like the others: standard Web Push from the dashboard, one row per browser in `push_subscriptions`, the payload encrypted to the browser and signed with a VAPID key the api reads from `WEBPUSH_VAPID_PRIVATE_KEY` (the owner, 2026-12-03: "we should probably build web push notifications too") — L40757

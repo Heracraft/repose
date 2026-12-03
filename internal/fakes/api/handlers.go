@@ -115,6 +115,8 @@ type notifyView struct {
 	NtfyURL *string    `json:"ntfy_url"`
 	GChat   *gchatView `json:"gchat"`
 	Slack   *slackView `json:"slack"`
+	// Push is browser notifications (I-1926): the fake always has a key.
+	Push *pushView `json:"push"`
 	// HoldSeconds is the presence hold, 0 off (I-1282).
 	HoldSeconds int `json:"hold_seconds"`
 }
@@ -142,7 +144,7 @@ func (f *Fake) meOf(u *userRec) meView {
 	v := meView{User: u.User, TZ: u.TZ, CreatedAt: u.CreatedAt,
 		Billing:  f.meBilling(),
 		Limits:   f.meLimits(),
-		Notify:   notifyView{Email: u.NotifyEmail, HoldSeconds: u.NotifyHoldSeconds},
+		Notify:   notifyView{Email: u.NotifyEmail, HoldSeconds: u.NotifyHoldSeconds, Push: pushOf(u)},
 		GitHub:   githubView{Mode: u.GhMode, Automatic: !u.GhAutomaticOff, LoginCopy: u.GhMode == ghModeLogin, TokenExpiresAt: u.GhTokenExpiresAt},
 		Waitlist: f.bill.waitlist, NewMachineRuntime: "nix"}
 	if f.defaultRuntime == "erofs" {
@@ -350,6 +352,10 @@ func (f *Fake) notifyTest(w http.ResponseWriter, r *http.Request) *apiError {
 		} else {
 			u.GChatBrokenAt = nil
 		}
+	}
+	// Browser notifications reach every browser that has them on (I-1926).
+	if len(u.PushDevices) > 0 {
+		res["webpush"] = "ok"
 	}
 	// Slack's test goes through unless the install is broken (I-1800).
 	if s := u.Slack; s != nil {

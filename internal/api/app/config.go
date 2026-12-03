@@ -89,7 +89,12 @@ type Config struct {
 	// Slack is the Slack app's credentials (DECISIONS I-1800):
 	// SLACK_CLIENT_ID, SLACK_CLIENT_SECRET and SLACK_SIGNING_SECRET. With
 	// any of them unset the Slack channel is off.
-	Slack        slack.Config
+	Slack slack.Config
+	// WebPushKey is WEBPUSH_VAPID_PRIVATE_KEY (DECISIONS I-1926): the
+	// VAPID private key that signs browser notifications, a P-256 scalar
+	// in base64url. Unset, or unreadable, web push is off and the api
+	// starts as before.
+	WebPushKey   string
 	NotifyFrom   string
 	DashboardURL string
 	BaseRef      string
@@ -168,6 +173,7 @@ func FromEnv() (Config, error) {
 			// The api's public origin, which Slack's OAuth redirect must
 			// name exactly as the app's manifest does (ops/slack).
 			APIBase: env("API_PUBLIC_URL", "https://api.repose.run")},
+		WebPushKey:     os.Getenv("WEBPUSH_VAPID_PRIVATE_KEY"),
 		NotifyFrom:     env("NOTIFY_FROM", "repose <notify@mailing.repose.run>"),
 		DashboardURL:   env("DASHBOARD_URL", billing.DefaultDashboardURL),
 		BaseRef:        os.Getenv("BASE_REF"),
