@@ -69,8 +69,12 @@ func TestConnectorState(t *testing.T) {
 			t.Errorf("%+v: %q, want %q", e, got, want)
 		}
 	}
-	// AWS needs no proxy: on a host without one it is not "not on this host".
-	if got := ConnectorState(connectors.GuestEntry{Kind: "aws", Transport: "local", Grant: "none", State: "not_on_this_host"}); got != "no grant" {
+	// Azure needs no proxy: on a host without one it is not "not on this host".
+	if got := ConnectorState(connectors.GuestEntry{Kind: "azure", Transport: "local", Grant: "none", State: "not_on_this_host"}); got != "no grant" {
+		t.Errorf("azure: %q", got)
+	}
+	// AWS is relayed (I-1936): on a host without connector_forward it is "not on this host".
+	if got := ConnectorState(connectors.GuestEntry{Kind: "aws", Transport: "relay", Grant: "none", State: "not_on_this_host"}); got != "not on this host" {
 		t.Errorf("aws: %q", got)
 	}
 }
