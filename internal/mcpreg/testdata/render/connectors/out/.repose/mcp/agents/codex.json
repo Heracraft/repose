@@ -1,0 +1,39 @@
+{
+  "mcpServers": {
+    "aws": {
+      "args": [
+        "connector",
+        "aws"
+      ],
+      "command": "repose-mcp"
+    },
+    "coolify-read": {
+      "args": [
+        "connector",
+        "coolify-read"
+      ],
+      "command": "repose-mcp"
+    },
+    "dash": {
+      "args": [
+        "connector",
+        "coolify"
+      ],
+      "command": "repose-mcp"
+    },
+    "grafana": {
+      "args": [
+        "run",
+        "grafana"
+      ],
+      "command": "repose-mcp",
+      "startup_timeout_sec": 60
+    }
+  },
+  "skipped": [
+    {
+      "name": "grafana",
+      "reason": "yours wins: laptop"
+    }
+  ]
+}

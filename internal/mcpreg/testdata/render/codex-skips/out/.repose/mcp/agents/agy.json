@@ -1,0 +1,21 @@
+{
+  "mcpServers": {},
+  "skipped": [
+    {
+      "name": "events",
+      "reason": "an SSE or WebSocket server, which Antigravity CLI does not take"
+    },
+    {
+      "name": "partial",
+      "reason": "a remote server with a secret, which Antigravity CLI would send unfilled"
+    },
+    {
+      "name": "sentry",
+      "reason": "a remote server with a secret, which Antigravity CLI would send unfilled"
+    },
+    {
+      "name": "socket",
+      "reason": "an SSE or WebSocket server, which Antigravity CLI does not take"
+    }
+  ]
+}

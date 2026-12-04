@@ -1,0 +1,86 @@
+# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+
+# dependencies
+node_modules
+.pnp
+.pnp.js
+
+# testing
+coverage
+
+# svelte
+.svelte-kit
+
+# misc
+.DS_Store
+*.pem
+#obsidian
+**/.obsidian/**
+
+# debug
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# local env files
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# turbo
+.turbo
+
+dist
+
+scratch.md
+.env
+# repose
+.direnv/
+result
+result-*
+bin/
+# The host scripts of the appliance and the x86 installer are source
+# (DECISIONS I-1540): build.sh and embed.sh read them.
+!images/appliance-arm64/**/bin/
+# The erofs guest's /usr/local/bin scripts are source too (DECISIONS
+# I-1554): the Dockerfile copies rootfs/ whole, and its units call them.
+!images/guest/rootfs/usr/local/bin/
+dist/
+*.tfstate
+*.tfstate.backup
+.terraform/
+# .terraform.lock.hcl is committed on purpose: it is what makes a plan in CI
+# resolve the same provider versions as a plan on a laptop (DECISIONS I-21).
+infra/**/*.auto.tfvars
+# Per-operator and secret values: addresses, key paths, join tokens.
+infra/**/*.local.tfvars
+
+#context for ages
+context/
+
+# Go binaries a bare `go build ./...` drops in the checkout; the ones that
+# matter are built by nix or run with `go run`.
+/seedmetrics
+/hostd
+/hostdev
+/guestd
+/gateway
+/api
+/repose
+/repose-admin
+/repose-hook
+
+# M3 checks: per-operator addresses and the evidence they write (ops/checks/README.md)
+ops/checks/m3.env
+ops/checks/out/
+
+# Sub-agent worktrees (Claude Code)
+.claude/worktrees/
+__pycache__/
+
+
+
+
+# A `go build ./cmd/fakeapi` in the repo root (2026-11-17).
+/fakeapi

@@ -1,0 +1,8 @@
+packages:
+  - "apps/*"
+  - "packages/eslint-config"
+  - "packages/typescript-config"
+  - "packages/ui"
+
+onlyBuiltDependencies:
+  - esbuild

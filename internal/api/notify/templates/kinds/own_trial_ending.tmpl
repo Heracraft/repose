@@ -1,0 +1,6 @@
+{{define "heading"}}Your Own hardware trial ends soon{{end}}
+{{define "body"}}Your trial ends on {{.P.Date "ends_at"}}. Then the machines running on your hosts are snapshotted and stopped, and nothing is deleted.
+
+Choose {{.P.Plan "plan"}} before then to keep them running: {{.P.Money "amount_cents"}} a month for any number of hosts, with the first charge on the day the trial ends.{{end}}
+{{define "link_label"}}Your plan{{end}}
+{{define "link_url"}}{{.Billing}}{{end}}

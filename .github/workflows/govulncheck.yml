@@ -1,0 +1,35 @@
+# govulncheck: known vulnerabilities in the Go code's dependencies and
+# standard library that the code actually reaches (DECISIONS I-1826,
+# ENG-284). It runs on the latest Go patch release. A finding in the
+# standard library is fixed by moving every toolchain to that release: the
+# `toolchain` line in go.mod (CI and the Ubuntu guest image), the
+# golang:<patch> tag in cmd/api and cmd/connector-proxy, and the
+# `nixpkgs-go` pin in nix/flake.nix (DECISIONS I-1922). A finding in a
+# module is fixed by bumping it in go.mod.
+
+name: govulncheck
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: ["go.mod", "go.sum", ".github/workflows/govulncheck.yml"]
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - name: govulncheck ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...

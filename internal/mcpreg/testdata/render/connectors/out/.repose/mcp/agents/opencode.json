@@ -1,0 +1,42 @@
+{
+  "mcpServers": {
+    "aws": {
+      "command": [
+        "repose-mcp",
+        "connector",
+        "aws"
+      ],
+      "type": "local"
+    },
+    "coolify-read": {
+      "command": [
+        "repose-mcp",
+        "connector",
+        "coolify-read"
+      ],
+      "type": "local"
+    },
+    "dash": {
+      "command": [
+        "repose-mcp",
+        "connector",
+        "coolify"
+      ],
+      "type": "local"
+    },
+    "grafana": {
+      "command": [
+        "npx",
+        "-y",
+        "my-grafana-mcp"
+      ],
+      "type": "local"
+    }
+  },
+  "skipped": [
+    {
+      "name": "grafana",
+      "reason": "yours wins: laptop"
+    }
+  ]
+}

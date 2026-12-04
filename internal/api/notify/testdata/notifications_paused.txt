@@ -1,0 +1,10 @@
+todo-app: notifications paused
+
+30+ events in the last hour; notifications for this project are paused until the top of the hour. See the dashboard.
+
+Attach from your laptop
+  repose attach --project todo-app
+
+--
+repose. Open the dashboard: https://repose.run
+About agents on your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

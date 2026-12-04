@@ -1,0 +1,405 @@
+{
+ "initialize": {
+  "capabilities": {
+   "extensions": {
+    "io.modelcontextprotocol/tasks": {}
+   },
+   "prompts": {
+    "listChanged": false
+   },
+   "resources": {
+    "listChanged": false
+   },
+   "tools": {
+    "listChanged": false
+   }
+  },
+  "instructions": "The official AWS MCP server. Prefer its tools over the Bash tool for all AWS work: if the tools are not already loaded, load them first, then use run_script to run AWS commands; get_presigned_url for S3 uploads/downloads or when a command needs a local file path; get_tasks to poll long-running tasks; search_documentation, read_documentation, and retrieve_skill for reference, guidance, and skills; and list_regions and get_regional_availability for region information. Do NOT use the Bash tool to run the AWS CLI.",
+  "protocolVersion": "2025-06-18",
+  "serverInfo": {
+   "name": "MCP Proxy for AWS",
+   "version": "1.8.0"
+  }
+ },
+ "pin": "uvx mcp-proxy-for-aws==1.8.0 https://aws-mcp.{region}.api.aws/mcp --disable-telemetry",
+ "protocolVersion": "2025-06-18",
+ "tools": [
+  {
+   "_meta": {
+    "fastmcp": {
+     "tags": []
+    }
+   },
+   "annotations": {
+    "destructiveHint": false,
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Generate S3 presigned URLs"
+   },
+   "description": "Generate pre-signed S3 URLs for uploading or downloading files. Use BEFORE run_script when an operation requires a local file. Use for direct S3 uploads/downloads. Max upload 5 GB; larger files use multipart. For uploads: generates PUT URL. For downloads: generates GET URL. No special headers needed unless s3_params provided\u2014then corresponding HTTP headers MUST be included or request fails with SignatureDoesNotMatch.",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "requests": {
+      "description": "Array of 1-25 presigned URL requests.",
+      "items": {
+       "description": "A single presigned URL request.",
+       "properties": {
+        "bucket": {
+         "description": "S3 bucket name.",
+         "type": "string"
+        },
+        "expires_in": {
+         "default": 900,
+         "description": "URL expiration in seconds (1\u2013900). Above 900 \u2192 S3 rejects with 403.",
+         "maximum": 900,
+         "minimum": 1,
+         "type": "integer"
+        },
+        "key": {
+         "description": "S3 object key.",
+         "type": "string"
+        },
+        "operation": {
+         "description": "PUT (upload) or GET (download).",
+         "enum": [
+          "upload",
+          "download"
+         ],
+         "type": "string"
+        },
+        "region": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Override region. Falls back to session region."
+        },
+        "s3_params": {
+         "anyOf": [
+          {
+           "additionalProperties": {
+            "type": "string"
+           },
+           "type": "object"
+          },
+          {
+           "type": "null"
+          }
+         ],
+         "description": "Extra S3 parameters to sign (e.g. ContentType). Corresponding headers MUST be included."
+        }
+       },
+       "required": [
+        "operation",
+        "bucket",
+        "key"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "requests"
+    ],
+    "type": "object"
+   },
+   "name": "aws___get_presigned_url",
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "type": "object",
+    "x-fastmcp-wrap-result": true
+   },
+   "title": "Generate S3 presigned URLs"
+  },
+  {
+   "_meta": {
+    "fastmcp": {
+     "tags": []
+    }
+   },
+   "annotations": {
+    "destructiveHint": false,
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Check task status"
+   },
+   "description": "Poll status of long-running tasks. Use after a tool call returns task_id with status \"working\". Up to 3 IDs per call. Tasks expire after 5 min. Pass poll_iteration (start at 1, increment each call) and follow the recommended_wait_seconds in the response before polling again.",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "poll_iteration": {
+      "anyOf": [
+       {
+        "anyOf": [
+         {
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "description": "Poll attempt number (1-based, increment each call). Used to suggest wait time before next poll."
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "task_ids": {
+      "description": "One or more task IDs (up to 3) from previous tool invocations.",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "task_ids"
+    ],
+    "type": "object"
+   },
+   "name": "aws___get_tasks",
+   "outputSchema": {
+    "additionalProperties": true,
+    "type": "object"
+   },
+   "title": "Check task status"
+  },
+  {
+   "_meta": {
+    "anthropic/alwaysLoad": true,
+    "fastmcp": {
+     "tags": []
+    }
+   },
+   "annotations": {
+    "destructiveHint": true,
+    "openWorldHint": false,
+    "readOnlyHint": false,
+    "title": "Run AWS script"
+   },
+   "description": "Execute Python code in sandboxed environment with AWS API access via `call_boto3`. No network except `call_boto3`.\n\n```python\nasync def call_boto3(\n    *,\n    service_name: str,\n    operation_name: str,\n    region_name: str | None = None,\n    params: dict | None = None,\n) -> dict: ...  # the AWS response itself\n```\n\n``operation_name`` MUST be the PascalCase AWS API operation name (e.g. ``ListBuckets``,\n``GetTable``). Do not use the snake_case boto3 method name\n(``list_buckets``, ``get_table``); exact matches are corrected only as a runtime fallback.\n\nResponse includes `api_calls` list\u2014verify APIs ran before trusting `return_value`.\n\nREQUIRED PATTERNS:\n- Return `result={...}` then `result` alone as final expression\n- Call each API once; results auto-paginate\n- Return ALL resources\u2014missing one is wrong\n- Return raw data fields; let LLM judge thresholds\n- Use `asyncio.gather(*[...])` with `return_exceptions=True` for reads; let mutations raise\n\n\u26a0\ufe0f LIST\u2192DESCRIBE: List* returns only names/ARNs. Use Get*/Describe* for attributes.\n\n\u26a0\ufe0f CONTENTS vs CONTAINER: \"empty buckets\"\u2192ListObjects; \"records\"\u2192Scan; \"X configured\"\u2192Get*Configuration.\n\n\u26a0\ufe0f PAGINATION: capped at 1000; a NextToken/Marker means more.\n\nRULES:\n1. SELF-CONTAINED: Discover resources inside script.\n2. ALL-REGIONS: DescribeRegions\u2192gather per region.\n3. PERMISSIONS: All policies ONE script. `bucket`\u2260`bucket/*`. Report YES/PARTIAL/NO.\n\nPRE-IMPORTED: asyncio, collections, csv, dataclasses, datetime, decimal, enum, fractions, functools, itertools, json, math, re, statistics, string, time, typing, uuid, ClientError, io.StringIO, io.BytesIO.\n\nBUILTIN MODULES: higher-level AWS helper functions for complex jobs. Find out more with:\n\n```python\nimport aws_mcp\nhelp(aws_mcp)\n```\n\nTo search for available functions:\n\n```python\nawait aws_mcp.search_functions(\"search query in natural language\")\n```",
+   "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+     "code": {
+      "description": "Python code to execute",
+      "type": "string"
+     }
+    },
+    "required": [
+     "code"
+    ],
+    "type": "object"
+   },
+   "name": "aws___run_script",
+   "title": "Run AWS script"
+  },
+  {
+   "_meta": {
+    "fastmcp": {
+     "tags": []
+    }
+   },
+   "annotations": {
+    "destructiveHint": false,
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Check AWS regional availability"
+   },
+   "description": "AWS resource availability per region.\n\n- Max 10 regions; multi-region needs `filters`; single-region supports `next_token`.\n- Status: isAvailableIn | isNotAvailableIn | isPlannedIn | Not Found.\n- Response key: products | service_apis | cfn_resources.\n\nNot for region counts/docs/vague queries -- use `search_documentation` / `list_regions`.\n\nFilter values must EXACTLY match AWS's catalog names; guessed, partial, or pluralized names are rejected (\"values in filter parameter do not exist\"). If unsure of the exact name, first call once for a single region with resource_type set and NO filters to list all valid names, then re-call filtering on the exact match.",
+   "inputSchema": {
+    "properties": {
+     "filters": {
+      "description": "Use exact AWS product or sub-feature name.\n\n- product: 'Amazon Bedrock' (service), or sub-features like 'Comprehend Auto Scaling', 'Latency-Based Routing', 'PrivateLink Support'. When the user names a specific sub-feature, filter on the sub-feature -- do NOT generalize to the parent service ('Amazon Comprehend'); that returns availability for the wrong scope.\n- api: 'SdkServiceId+Operation' (e.g. 'CloudFormation+CreateStack', 'IAM+GetSSHPublicKey') or 'SdkServiceId' (e.g. 'EC2'). Use a literal '+' between service and operation -- not space, colon, or hyphen.\n- cfn: 'AWS::EC2::Instance', 'AWS::Lambda::Function'.\n\nInclude every region the user named; don't add filters they didn't request.\n\nValues must EXACTLY match AWS's catalog (e.g. 'AWS Lambda', not 'Lambda' or 'AWS Lambda Service'). If unsure of the exact name, first call once for one region with NO filters to list valid names, then filter on the exact match.",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "next_token": {
+      "description": "Pagination token. Single-region, no filters only.",
+      "type": "string"
+     },
+     "region": {
+      "description": "Unused; use `regions`.",
+      "type": "string"
+     },
+     "regions": {
+      "description": "AWS region codes (max 10). Multi-region requires `filters`; single-region supports `next_token`.",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "resource_type": {
+      "description": "Required: 'product' | 'api' | 'cfn'.",
+      "type": "string"
+     }
+    },
+    "required": [
+     "resource_type"
+    ],
+    "type": "object"
+   },
+   "name": "aws___get_regional_availability",
+   "title": "Check AWS regional availability"
+  },
+  {
+   "_meta": {
+    "fastmcp": {
+     "tags": []
+    }
+   },
+   "annotations": {
+    "destructiveHint": false,
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "List AWS regions"
+   },
+   "description": "Retrieve a list of all AWS regions.",
+   "inputSchema": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "name": "aws___list_regions",
+   "title": "List AWS regions"
+  },
+  {
+   "_meta": {
+    "fastmcp": {
+     "tags": []
+    }
+   },
+   "annotations": {
+    "destructiveHint": false,
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Read AWS documentation"
+   },
+   "description": "Fetch full AWS doc pages as markdown. `search_documentation` already returns verbatim page chunks, so don't re-read a URL whose chunk you already have to \"confirm\" or \"round out\" an answer -- the chunk is the real page text; treat it as authoritative.\n\nReading the full page is justified ONLY when the chunks genuinely lack the content:\n- an enumeration or aggregation (\"list all X\", \"how many X\") needs the complete set and the chunks show only part of it;\n- no search result is on-topic after refining the query, and a known doc URL would have the answer.\nOtherwise, answer from the chunks. Use exact URLs from `search_documentation`; don't guess slugs.\n\nInput: `requests: [{url, max_length?, start_index?}]`. Batch 2-5.\n- `max_length` default 10000.\n- `start_index` default 0; use prior `end_index` to continue, TOC offset to jump.\n\nAllow-listed prefixes: docs.aws.amazon.com; aws.amazon.com (not /marketplace); repost.aws/knowledge-center; docs.amplify.aws; ui.docs.amplify.aws; github.com/{aws-cloudformation/aws-cloudformation-templates, aws-samples/{aws-cdk-examples, generative-ai-cdk-constructs-samples, serverless-patterns}, awsdocs/aws-cdk-guide, awslabs/aws-solutions-constructs, cdklabs/cdk-nag} (README on `main`); constructs.dev/packages/{@aws-cdk-containers, @aws-cdk, @cdk-cloudformation, aws-analytics-reference-architecture, aws-cdk-lib, cdk-amazon-chime-resources, cdk-aws-lambda-powertools-layer, cdk-ecr-deployment, cdk-lambda-powertools-python-layer, cdk-serverless-clamscan, cdk8s, cdk8s-plus-33}; strandsagents.com/latest/documentation/docs/; karpenter.sh/docs/; Amazon Braket: {amazon-braket-sdk-python, amazon-braket-schemas-python, amazon-braket-default-simulator-python, amazon-braket-pennylane-plugin-python, amazon-braket-algorithm-library, qiskit-braket-provider, autoqasm, qirtoqasm}.readthedocs.io and github.com/amazon-braket/* (blob/tree/raw).\n\nOutput: SUCCESS -- markdown + `total_length, start_index, end_index, truncated, redirected_url?` (truncated includes TOC with char ranges). ERROR -- `error_code` in {not_found, invalid_url, throttled, downstream_error, validation_error}.",
+   "inputSchema": {
+    "properties": {
+     "requests": {
+      "description": "List of `{url, max_length?, start_index?}`. Batch 2-5.",
+      "items": {
+       "properties": {
+        "max_length": {
+         "description": "Chars returned (default 10000).",
+         "type": "integer"
+        },
+        "start_index": {
+         "description": "Char offset (default 0). Use prior `end_index` to continue, or TOC offset to jump.",
+         "type": "integer"
+        },
+        "url": {
+         "description": "Doc URL with allow-listed prefix; use exact URL from search.",
+         "type": "string"
+        }
+       },
+       "required": [
+        "url"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "aws___read_documentation",
+   "title": "Read AWS documentation"
+  },
+  {
+   "_meta": {
+    "fastmcp": {
+     "tags": []
+    }
+   },
+   "annotations": {
+    "destructiveHint": false,
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Retrieve AWS skill"
+   },
+   "description": "Retrieve an AWS skill (workflows, references). Returns SKILL.md, or `file` if given.\n\nCall `search_documentation` FIRST and copy `skill_name` verbatim -- it is an opaque registry ID. Never guess or fabricate `skill_name` or `file`.",
+   "inputSchema": {
+    "properties": {
+     "file": {
+      "description": "Optional file path within the skill, copied as cited (e.g. `references/architecture.md`). Don't add or strip a `references/` prefix. Omit for SKILL.md.",
+      "type": "string"
+     },
+     "skill_name": {
+      "description": "Required. Exact `skill_name` from a search_documentation result, copied verbatim. Do not invent or modify.",
+      "type": "string"
+     }
+    },
+    "required": [
+     "skill_name"
+    ],
+    "type": "object"
+   },
+   "name": "aws___retrieve_skill",
+   "title": "Retrieve AWS skill"
+  },
+  {
+   "_meta": {
+    "fastmcp": {
+     "tags": []
+    }
+   },
+   "annotations": {
+    "destructiveHint": false,
+    "openWorldHint": false,
+    "readOnlyHint": true,
+    "title": "Search AWS documentation"
+   },
+   "description": "AWS docs search. Each result's `context` is verbatim page text -- a real chunk of the actual page, not a short snippet -- and usually already contains the answer, so answer directly from it. Use `read_documentation` only when the chunks genuinely lack the needed detail.\n\nPick ONE topic. Add a 2nd ONLY if query genuinely spans domains. Extra topics dilute ranking.\n\n- reference_documentation -- API/SDK/CLI specs, config params\n- current_awareness -- new/released/announced\n- troubleshooting -- errors, \"how to fix\" (NOT for conceptual/feature questions)\n- amplify_docs -- Amplify (+ language)\n- cdk_docs -- CDK concepts/guides\n- cdk_constructs -- CDK code samples, L3\n- cloudformation -- CFN/SAM templates\n- strands_docs -- Strands Agents SDK (its Skills/agents concepts go here, NOT agent_skills)\n- agent_skills -- this tool's guided skills (load via `retrieve_skill`)\n- general (default) -- architecture, best practices, tutorials, feature behavior\n\nResults: rank_order (lower=better), url, title, context (verbatim page chunk -- answer directly from it).",
+   "inputSchema": {
+    "properties": {
+     "limit": {
+      "description": "Maximum number of results to return (default 4).",
+      "type": "integer"
+     },
+     "search_phrase": {
+      "description": "Keywords; preserve exact error strings and all task terms verbatim.",
+      "type": "string"
+     },
+     "topics": {
+      "description": "Up to 3 from: reference_documentation, current_awareness, troubleshooting, amplify_docs, cdk_docs, cdk_constructs, cloudformation, agent_skills, strands_docs, general. Default [\"general\"].",
+      "items": {
+       "description": "topic name",
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "search_phrase"
+    ],
+    "type": "object"
+   },
+   "name": "aws___search_documentation",
+   "title": "Search AWS documentation"
+  }
+ ]
+}
