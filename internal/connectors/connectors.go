@@ -352,8 +352,9 @@ var StripHeaders = []string{"Authorization", "Cookie", "Proxy-", "Repose-"}
 
 // Header names on the relayed path.
 const (
-	HeaderSealed = "Repose-Sealed"
-	HeaderSource = "Repose-Source"
+	HeaderSealed    = "Repose-Sealed"
+	HeaderSource    = "Repose-Source"
+	HeaderAWSTarget = "Repose-AWS-Target"
 )
 
 // SessionName is AWS_ROLE_SESSION_NAME for a guest: repose- and the last

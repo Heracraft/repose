@@ -376,7 +376,14 @@ func UpstreamOrigin(raw string) string {
 // UpstreamMCP is the provider MCP URL for a connector of d with inputs.
 func (d *Definition) UpstreamMCP(inputs map[string]string) string {
 	if d.MCPURL != "" {
-		return d.MCPURL
+		u := d.MCPURL
+		for k, v := range inputs {
+			u = strings.ReplaceAll(u, "{input:"+k+"}", v)
+		}
+		if strings.Contains(u, "{input:") {
+			return ""
+		}
+		return u
 	}
 	if d.MCPPath == "" {
 		return ""

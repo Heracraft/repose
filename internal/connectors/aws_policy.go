@@ -201,17 +201,18 @@ func awsBase(needs []Need) string {
 	return "viewer"
 }
 
-// AWSConfigFile and AWSCredentialsFile are an AWS grant's files: a
-// config whose default profile's credential_process prints the
-// credentials file, which the api rewrites every 30 minutes (I-1914).
+// AWSConfigFile is an AWS grant's non-secret config file: sets the
+// region and path-style S3 addressing so requests go cleanly through
+// AWS_ENDPOINT_URL (DECISIONS I-1936). AWSCredentialsFile is kept only
+// for legacy guest compatibility.
 const (
 	AWSConfigFile      = "config"
 	AWSCredentialsFile = "credentials.json"
 )
 
-// AWSConfig is the config file for a grant's credentials in dir.
-func AWSConfig(dir, region string) []byte {
-	return []byte("[default]\nregion = " + region + "\ncredential_process = cat " + dir + "/" + AWSCredentialsFile + "\n")
+// AWSConfig is the non-secret AWS config file for a relayed AWS grant.
+func AWSConfig(region string) []byte {
+	return []byte("[default]\nregion = " + region + "\ns3 =\n    addressing_style = path\n")
 }
 
 // AWSRoleParts is a role ARN's partition and account.

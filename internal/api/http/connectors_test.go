@@ -273,28 +273,20 @@ func TestUpdateConnectorsPushSites(t *testing.T) {
 	}
 	a.h.WaitIdle(a.p.ID)
 	set, n1 := lastConnectors(a.h.Fake.Commands(), guest)
-	if n1 != n0+1 || grantOf(set, "aws") != cn.GrantLive || len(set[0].Files) != 2 || len(set[0].Env) != 3 {
+	if n1 != n0+1 || grantOf(set, "aws") != cn.GrantLive || len(set[0].Files) != 1 || len(set[0].Sealed) == 0 || len(set[0].Env) != 6 {
 		t.Fatalf("after grant: %d %+v", n1, set)
 	}
-	creds := func(d *hostdv1.ConnectorDelivery) string {
-		for _, f := range d.Files {
-			if f.Name == cn.AWSCredentialsFile {
-				return string(f.Value)
-			}
-		}
-		return ""
-	}
-	tok1 := creds(set[0])
-	// 26 minutes on, the tick pushes fresh credentials; the env is
-	// unchanged (DECISIONS I-1914).
-	clock.Add(int64(26 * time.Minute))
+	sealed1 := string(set[0].Sealed)
+	// 36 minutes on (within 25m of STS expiry), the tick seals fresh
+	// credentials and pushes; the env is unchanged (DECISIONS I-1936).
+	clock.Add(int64(36 * time.Minute))
 	if err := a.h.Connectors.Tick(a.h.Ctx); err != nil {
 		t.Fatal(err)
 	}
 	a.h.WaitIdle(a.p.ID)
 	set2, n2 := lastConnectors(a.h.Fake.Commands(), guest)
-	if n2 != n1+1 || tok1 == "" || creds(set2[0]) == tok1 {
-		t.Fatalf("30-minute push: %d", n2)
+	if n2 != n1+1 || sealed1 == "" || string(set2[0].Sealed) == sealed1 {
+		t.Fatalf("refresh push: %d", n2)
 	}
 	for i := range set[0].Env {
 		if set[0].Env[i].Value != set2[0].Env[i].Value {

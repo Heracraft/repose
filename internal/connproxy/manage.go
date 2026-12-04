@@ -164,11 +164,30 @@ func (s *Server) check(ctx context.Context, w http.ResponseWriter, req cpc.Check
 }
 
 func (s *Server) derive(w http.ResponseWriter, req cpc.DeriveRequest) {
+	if req.SigV4 != nil && len(req.Parent) == 0 && len(req.Child) == 0 {
+		host, ok := connectors.AWSUpstreamHost("aws-mcp", req.SigV4.Region, req.SigV4.Partition)
+		if !ok {
+			// Non-aws partitions (gov/cn) have no aws-mcp.api.aws; seal the regional sts origin.
+			host, ok = connectors.AWSUpstreamHost("sts", req.SigV4.Region, req.SigV4.Partition)
+		}
+		if !ok {
+			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadRequest)
+			return
+		}
+		out, err := s.Ring.MakeSigV4Child(req.Binding, req.Exp, "https://"+host, req.SigV4, s.now())
+		if err != nil {
+			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadRequest)
+			return
+		}
+		s.mgmtDone(cpc.PathDerive, "ok")
+		writeJSON(w, out)
+		return
+	}
 	var upstream string
 	var inj connectors.InjectSpec
 	var connID, account string
 	switch {
-	case len(req.Parent) > 0 && len(req.Child) == 0:
+	case len(req.Parent) > 0 && len(req.Child) == 0 && req.SigV4 == nil:
 		p, err := s.Ring.OpenParent(req.Parent)
 		if err != nil {
 			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadSeal)
@@ -182,10 +201,15 @@ func (s *Server) derive(w http.ResponseWriter, req cpc.DeriveRequest) {
 			return
 		}
 		upstream, inj, connID, account = p.Upstream, p.Inject, p.ConnectorID, p.AccountID
-	case len(req.Child) > 0 && len(req.Parent) == 0:
+	case len(req.Child) > 0 && len(req.Parent) == 0 && req.SigV4 == nil:
 		c, err := s.Ring.OpenChild(req.Child)
 		if err != nil {
 			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadSeal)
+			return
+		}
+		if c.SigV4 != nil {
+			// AWS credentials expire with STS; refresh assumes anew instead of re-deriving.
+			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeUnsupported)
 			return
 		}
 		upstream, inj, connID, account = c.Upstream, c.Inject, c.ConnectorID, c.AccountID

@@ -457,14 +457,39 @@ func TestF1ScopeInSubIsEnforced(t *testing.T) {
 		calls := e.sts.Calls()
 		return calls[len(calls)-1]
 	}
-	// The machine gets the role's credentials and a config that reads
-	// them, never the token that could assume the role (I-1914).
-	f, env := files()
-	if _, has := f["token"]; has || len(f) != 2 || !strings.Contains(f["config"], "credential_process = cat /run/repose/connectors/aws/credentials.json") ||
-		!strings.Contains(f["credentials.json"], `"AccessKeyId":"ASIAFAKE`) {
+	// The machine gets a sealed child and a non-secret config file, never
+	// AWS credentials or the federation token (DECISIONS I-1914, I-1936).
+	delivery := func() (map[string]string, map[string]string, []byte) {
+		set, err := e.svc.ForGuest(e.ctx, e.proj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, env := map[string]string{}, map[string]string{}
+		var sealed []byte
+		for _, d := range set {
+			if d.Name == "aws" {
+				sealed = d.Sealed
+				for _, x := range d.Files {
+					f[x.Name] = string(x.Value)
+				}
+				for _, x := range d.Env {
+					env[x.Name] = x.Value
+				}
+			}
+		}
+		return f, env, sealed
+	}
+	f, env, sealed := delivery()
+	if _, has := f["token"]; has || f["credentials.json"] != "" || len(f) != 1 || !strings.Contains(f["config"], "addressing_style = path") {
 		t.Fatalf("files %v", f)
 	}
-	if env["AWS_CONFIG_FILE"] != "/run/repose/connectors/aws/config" || env["AWS_REGION"] != "us-east-1" || env["AWS_ROLE_ARN"] != "" || env["AWS_WEB_IDENTITY_TOKEN_FILE"] != "" {
+	ch, err := e.proxy.OpenChild(sealed)
+	if err != nil || ch.SigV4 == nil || !strings.HasPrefix(ch.SigV4.AccessKeyID, "ASIAFAKE") {
+		t.Fatalf("sealed child: %+v err=%v", ch, err)
+	}
+	if env["AWS_ENDPOINT_URL"] != "http://127.0.0.1:9228/aws" || env["AWS_ACCESS_KEY_ID"] != cn.Placeholder ||
+		env["AWS_SECRET_ACCESS_KEY"] != cn.Placeholder || env["AWS_CONFIG_FILE"] != "/run/repose/connectors/aws/config" ||
+		env["AWS_REGION"] != "us-east-1" || env["AWS_ROLE_ARN"] != "" || env["AWS_WEB_IDENTITY_TOKEN_FILE"] != "" {
 		t.Fatalf("env %v", env)
 	}
 	if c := last(); c.RoleArn != viewer || c.Policy != "" || c.Seconds != 3600 {
@@ -500,8 +525,8 @@ func TestF1ScopeInSubIsEnforced(t *testing.T) {
 	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Scope: "s3:read:my-bucket/logs", Via: cn.ViaCLI}); err != nil {
 		t.Fatal(err)
 	}
-	if f, _ = files(); f["credentials.json"] == "" {
-		t.Fatalf("narrow read files %v", f)
+	if _, _, sealed = delivery(); len(sealed) == 0 {
+		t.Fatalf("narrow read: no sealed child")
 	}
 	if c := last(); c.RoleArn != viewer || !strings.Contains(c.Policy, `"arn:aws:s3:::my-bucket"`) || !strings.Contains(c.Policy, `"s3:prefix":["logs*"]`) ||
 		!strings.Contains(c.Policy, `"arn:aws:s3:::my-bucket/logs*"`) || strings.Contains(c.Policy, "s3:PutObject") || strings.Contains(c.Policy, "ListAllMyBuckets") {
@@ -510,9 +535,10 @@ func TestF1ScopeInSubIsEnforced(t *testing.T) {
 	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Scope: "lambda:edit:deploy-fn", Via: cn.ViaCLI}); err != nil {
 		t.Fatal(err)
 	}
-	if f, _ = files(); f["credentials.json"] == "" {
-		t.Fatalf("narrow edit files %v", f)
+	if _, _, sealed = delivery(); len(sealed) == 0 {
+		t.Fatalf("narrow edit: no sealed child")
 	}
+	_ = files
 	if c := last(); c.RoleArn != editor || !strings.Contains(c.Policy, `"lambda:UpdateFunctionCode"`) ||
 		!strings.Contains(c.Policy, `"arn:aws:lambda:us-east-1:123456789012:function:deploy-fn"`) || strings.Contains(c.Policy, "lambda:ListFunctions") {
 		t.Fatalf("narrow edit assume: role %s policy %s", c.RoleArn, c.Policy)
@@ -531,12 +557,12 @@ func asSTS(err error, target **connectors.STSError) bool {
 	return ok
 }
 
-// The 30-minute federation push: the tick queues a push for a machine whose
-// token is 25 minutes old, and not before.
+// An AWS grant longer than an hour refreshes its sealed STS credentials
+// 25 minutes before the 1-hour session ends, and not before.
 func TestFederationRefreshEveryThirtyMinutes(t *testing.T) {
 	e := newEnv(t)
 	e.connectAWS(t, "aws")
-	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Via: cn.ViaCLI}); err != nil {
+	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, DurationS: 7200, Via: cn.ViaCLI}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.svc.ForGuest(e.ctx, e.proj); err != nil { // the start's push
@@ -548,12 +574,12 @@ func TestFederationRefreshEveryThirtyMinutes(t *testing.T) {
 	if e.pushes[e.proj] != before {
 		t.Fatal("pushed after 10 minutes")
 	}
-	e.advance(16 * time.Minute)
+	e.advance(26 * time.Minute)
 	_ = e.svc.Tick(e.ctx)
 	if e.pushes[e.proj] != before+1 {
-		t.Fatalf("no push after 26 minutes: %d", e.pushes[e.proj])
+		t.Fatalf("no push after 36 minutes: %d", e.pushes[e.proj])
 	}
-	t.Logf("pushes: %d at start, %d after 10 min, %d after 26 min", before, before, e.pushes[e.proj])
+	t.Logf("pushes: %d at start, %d after 10 min, %d after 36 min", before, before, e.pushes[e.proj])
 }
 
 // A guest of a host without connector_forward gets relayed connectors as
@@ -653,7 +679,7 @@ func TestEnvOnEveryLiveGrantDefaultMarked(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range set {
-		if len(d.Env) != 3 || d.EnvDefault != (d.Name == "aws") {
+		if len(d.Env) != 6 || d.EnvDefault != (d.Name == "aws") {
 			t.Fatalf("%s env %d default %v", d.Name, len(d.Env), d.EnvDefault)
 		}
 		t.Logf("%s: env %d names, env_default %v, %s=%s", d.Name, len(d.Env), d.EnvDefault, d.Env[0].Name, d.Env[0].Value)

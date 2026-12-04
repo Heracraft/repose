@@ -321,17 +321,33 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		if !dec(&req) {
 			return
 		}
+		if req.SigV4 != nil && len(req.Parent) == 0 && len(req.Child) == 0 {
+			if req.SigV4.AccessKeyID == "" || req.SigV4.SecretAccessKey == "" || !connectors.ValidAWSRegion(req.SigV4.Region) {
+				writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "bad sigv4")
+				return
+			}
+			host, ok := connectors.AWSUpstreamHost("aws-mcp", req.SigV4.Region, req.SigV4.Partition)
+			if !ok {
+				host, ok = connectors.AWSUpstreamHost("sts", req.SigV4.Region, req.SigV4.Partition)
+			}
+			if !ok {
+				writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "bad sigv4 host")
+				return
+			}
+			writeJSON(w, f.sigV4Child(req.Binding, req.Exp, "https://"+host, req.SigV4))
+			return
+		}
 		var inj connectors.InjectSpec
 		var upstream string
 		switch {
-		case len(req.Parent) > 0 && len(req.Child) == 0:
+		case len(req.Parent) > 0 && len(req.Child) == 0 && req.SigV4 == nil:
 			p, err := f.OpenParent(req.Parent)
 			if err != nil {
 				writeErr(w, http.StatusBadRequest, cpc.CodeBadSeal, err.Error())
 				return
 			}
 			inj, upstream = p.Inject, p.Upstream
-		case len(req.Child) > 0 && len(req.Parent) == 0:
+		case len(req.Child) > 0 && len(req.Parent) == 0 && req.SigV4 == nil:
 			c, err := f.OpenChild(req.Child)
 			if err != nil {
 				writeErr(w, http.StatusBadRequest, cpc.CodeBadSeal, err.Error())
@@ -339,7 +355,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			inj, upstream = c.Inject, c.Upstream
 		default:
-			writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "one of parent or child")
+			writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "one of parent, child or sigv4")
 			return
 		}
 		writeJSON(w, f.child(req.Binding, req.Exp, upstream, inj))
@@ -480,6 +496,18 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *Fake) child(b cpc.Binding, exp int64, upstream string, inj connectors.InjectSpec) cpc.DeriveResponse {
+	return f.makeChild(b, exp, upstream, inj, nil)
+}
+
+func (f *Fake) sigV4Child(b cpc.Binding, exp int64, upstream string, sv *connectors.SigV4Spec) cpc.DeriveResponse {
+	cp := *sv
+	if cp.Partition == "" {
+		cp.Partition = "aws"
+	}
+	return f.makeChild(b, exp, upstream, connectors.InjectSpec{}, &cp)
+}
+
+func (f *Fake) makeChild(b cpc.Binding, exp int64, upstream string, inj connectors.InjectSpec, sv *connectors.SigV4Spec) cpc.DeriveResponse {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	k := f.keys[0]
@@ -488,7 +516,7 @@ func (f *Fake) child(b cpc.Binding, exp int64, upstream string, inj connectors.I
 	}
 	c := connectors.Child{V: 1, Class: connectors.ClassChild, SID: uuid.Must(uuid.NewV7()).String(),
 		ConnectorID: b.ConnectorID, AccountID: b.AccountID, ProjectID: b.ProjectID, GuestID: b.GuestID, GrantID: b.GrantID,
-		Exp: exp, Upstream: upstream, Inject: inj, KID: k.kid}
+		Exp: exp, Upstream: upstream, Inject: inj, SigV4: sv, KID: k.kid}
 	c.MAC = macOf(k.mac, c)
 	js, _ := json.Marshal(c)
 	sealed, _ := connectors.SealTo(k.pub, js)

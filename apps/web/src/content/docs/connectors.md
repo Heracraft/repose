@@ -13,7 +13,7 @@ Your long-lived keys never enter the machine.
 
 - **API providers** (Coolify, Grafana, Cloudflare): the token stays sealed outside the machine and is swapped into each call on the way out.
 - **Providers that make tokens** (GitHub): each grant gets its own token, narrowed to the scope you approve, deleted when the grant ends.
-- **Clouds** (AWS, Azure, Google Cloud): nothing is stored. Your cloud trusts repose, and the machine gets credentials that last an hour.
+- **Clouds** (AWS, Azure, Google Cloud): nothing is stored. Your cloud trusts repose. AWS calls are signed outside the machine; Azure and Google Cloud machines get credentials that last an hour.
 
 ## Connect a provider
 
@@ -88,5 +88,5 @@ When a provider refuses a token, the connector shows as broken and you get one n
 
 ## Limits
 
-- Coolify, Grafana and Cloudflare connectors don't work yet on machines on a Mac you own.
+- Coolify, Grafana, Cloudflare and AWS connectors don't work yet on machines on a Mac you own.
 - Coolify and Grafana must be on a public `https://` address.
