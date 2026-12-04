@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "argref": {
+      "args": [
+        "run",
+        "argref"
+      ],
+      "command": "repose-mcp"
+    },
+    "linear": {
+      "args": [
+        "run",
+        "linear"
+      ],
+      "command": "repose-mcp"
+    },
+    "localdb": {
+      "args": [
+        "run",
+        "localdb"
+      ],
+      "command": "repose-mcp"
+    },
+    "withdefault": {
+      "args": [
+        "run",
+        "withdefault"
+      ],
+      "command": "repose-mcp"
+    }
+  }
+}

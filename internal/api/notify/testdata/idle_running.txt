@@ -1,0 +1,10 @@
+todo-app: claude unused for 24h, holding plan memory
+
+todo-app (large) has run 24h with no session, no tmux client and no agent working. Stop it with `repose stop todo-app` if you are done.
+
+Attach from your laptop
+  repose attach --project todo-app
+
+--
+repose. Open the dashboard: https://repose.run
+About agents on your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

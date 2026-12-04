@@ -1,0 +1,68 @@
+package connectors
+
+// GitHub: repose's GitHub App acting as the user who connected it
+// (proposal §11.4, DECISIONS I-1856, I-1874): the api keeps that user's
+// token and refresh token sealed and makes a child per grant, narrowed to
+// the grant's repositories and the scope's permissions. The agent sees
+// MCP server `github`, the shim, which guestd sends to GitHub's remote MCP
+// server with the child from the connector's file. git reaches the
+// grant's repositories through `repose-mcp git-credential`, and in the
+// account's App mode gh uses the same child through a hosts.yml link
+// (I-1872); outside App mode no GitHub grant is made. No GH_TOKEN (I-1860):
+// an hourly-changing token would outrun the 16 values the env file keeps.
+func init() {
+	register(&Definition{
+		Kind:      KindGitHub,
+		Title:     "GitHub",
+		Method:    MethodMint,
+		Transport: TransportDirect,
+		SetupOnly: true,
+		Inputs: []Input{
+			// Set by the App's setup callback, not typed.
+			{Name: "installation_id", Label: "Installation", Required: true, Kind: "id", Clean: digits("The installation id")},
+			{Name: "account", Label: "Account", Kind: "text"},
+		},
+		Scopes: []Scope{
+			{Name: "viewer", Description: "Read code, issues and pull requests"},
+			{Name: "editor", Description: "Push code, and open and change issues and pull requests"},
+		},
+		Inject: Inject{Header: "Authorization", Format: "Bearer %s"},
+		MCPURL: GitHubMCPURL,
+		Steps: []string{
+			"Install the repose app on your GitHub account or organisation, and pick the repositories.",
+			"An organisation on Copilot Business or Enterprise must allow MCP servers in Copilot.",
+		},
+	})
+}
+
+// GitHubAskFile, in a GitHub delivery in App mode with no grant, is the
+// line git's credential helper prints: git's own failure says nothing an
+// agent can act on (DECISIONS I-1910).
+const GitHubAskFile = "ask"
+
+// GitHubMCPURL is GitHub's remote MCP server.
+const GitHubMCPURL = "https://api.githubcopilot.com/mcp/"
+
+// GitHubPermissions are the installation-token permissions each scope asks
+// for (POST /app/installations/{id}/access_tokens). The App's own
+// registration must hold at least the editor set (proposal §17 item 12).
+var GitHubPermissions = map[string]map[string]string{
+	"viewer": {"contents": "read", "metadata": "read", "issues": "read", "pull_requests": "read", "actions": "read"},
+	"editor": {"contents": "write", "metadata": "read", "issues": "write", "pull_requests": "write", "actions": "read", "workflows": "write"},
+}
+
+// GitHubRepositoriesFile is the file an editor GitHub delivery carries
+// with the repositories the token may push to, one owner/repo per line;
+// the git helper answers only for those. A viewer grant carries none, so
+// git keeps using the user's own gh login (critic cr-cn-more P1-1).
+const GitHubRepositoriesFile = "repositories"
+
+// GitHubGhUserFile is the file the one GitHub delivery gh should use
+// carries in App mode, with the GitHub login (DECISIONS I-1872): guestd
+// writes gh's hosts.yml from it and the `token` file, and links dev's
+// ~/.config/gh/hosts.yml to it.
+const GitHubGhUserFile = "gh-user"
+
+// MaxGitHubRepositories caps the repositories a token is minted for:
+// GitHub's limit on repository_ids.
+const MaxGitHubRepositories = 500

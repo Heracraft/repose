@@ -1,0 +1,218 @@
+package relaymcp
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// guestd stands in for the hook socket's relay routes.
+func guestd(t *testing.T, h http.Handler) string {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "hooks.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return sock
+}
+
+// session runs the server over pipes and returns a function that sends
+// one request and reads its answer.
+func session(t *testing.T, sock string) func(id int, method string, params any) map[string]any {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	s := &Server{Socket: sock, Version: "test"}
+	go func() { _ = s.Serve(inR, outW); _ = outW.Close() }()
+	t.Cleanup(func() { _ = inW.Close() })
+	rd := bufio.NewReader(outR)
+	var mu sync.Mutex
+	return func(id int, method string, params any) map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		if _, err := inW.Write(append(b, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		line, err := rd.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(line, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+}
+
+func text(t *testing.T, m map[string]any) (string, bool) {
+	t.Helper()
+	res, _ := m["result"].(map[string]any)
+	content, _ := res["content"].([]any)
+	if len(content) != 1 {
+		t.Fatalf("result = %v", m)
+	}
+	c, _ := content[0].(map[string]any)
+	s, _ := c["text"].(string)
+	isErr, _ := res["isError"].(bool)
+	return s, isErr
+}
+
+func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
+	var gotWait struct {
+		TimeoutS int `json:"timeout_s"`
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /relay/agents", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"agents":[{"id":"a1","agent":"codex","name":"w2"}]}`))
+	})
+	mux.HandleFunc("POST /relay/send", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"busy","message":"w2 already has a message waiting; send again when it has taken that one"}`))
+	})
+	mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotWait)
+		_, _ = w.Write([]byte(`{"kind":"timeout"}`))
+	})
+	call := session(t, guestd(t, mux))
+
+	init := call(1, "initialize", map[string]any{"protocolVersion": "2025-06-18", "clientInfo": map[string]any{"name": "codex-mcp-client"}})
+	if res, _ := init["result"].(map[string]any); res["serverInfo"].(map[string]any)["name"] != ServerName {
+		t.Fatalf("initialize = %v", init)
+	}
+	list := call(2, "tools/list", nil)
+	tools := list["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 3 {
+		t.Fatalf("tools = %v", tools)
+	}
+	out, isErr := text(t, call(3, "tools/call", map[string]any{"name": "agents_list"}))
+	if isErr || !strings.Contains(out, `"id":"a1"`) {
+		t.Fatalf("agents_list = %q %v", out, isErr)
+	}
+	out, isErr = text(t, call(4, "tools/call", map[string]any{"name": "agent_send", "arguments": map[string]any{"to": "w2", "text": "x"}}))
+	if !isErr || out != "w2 already has a message waiting; send again when it has taken that one" {
+		t.Fatalf("agent_send = %q %v", out, isErr)
+	}
+	out, _ = text(t, call(5, "tools/call", map[string]any{"name": "agent_wait", "arguments": map[string]any{"timeout_s": 600}}))
+	if out != `{"kind":"timeout"}` || gotWait.TimeoutS != 50 {
+		t.Fatalf("agent_wait = %q, forwarded timeout %d s, want 50 for Codex (60 s tool timeout)", out, gotWait.TimeoutS)
+	}
+}
+
+func TestAnOlderGuestdIsNamed(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		// The hook catch-all of a guestd before the relay.
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("unknown_agent\n"))
+	})
+	call := session(t, guestd(t, mux))
+	out, isErr := text(t, call(1, "tools/call", map[string]any{"name": "agent_send", "arguments": map[string]any{"to": "w2", "text": "x"}}))
+	if !isErr || out != "this machine's base is older than the agent relay; it comes with the next base update" {
+		t.Fatalf("= %q %v", out, isErr)
+	}
+}
+
+func TestWaitCaps(t *testing.T) {
+	for client, want := range map[string]int{"codex-mcp-client": 50, "gemini-cli-mcp-client": 540, "": 50, "claude-code": 50} {
+		if got := int(WaitCap(client).Seconds()); got != want {
+			t.Errorf("WaitCap(%q) = %d, want %d", client, got, want)
+		}
+	}
+}
+
+// cr-relay pass 3 P2-1: notifications/cancelled ends the agent_wait it
+// names, so guestd's relay sees the caller go and keeps any event for the
+// next wait; the cancelled call gets no answer.
+func TestACancelledWaitEndsAtGuestd(t *testing.T) {
+	gone := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body) // guestd reads the request first, as here
+		<-r.Context().Done()
+		close(gone)
+	})
+	mux.HandleFunc("GET /relay/agents", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"agents":[]}`))
+	})
+	sock := guestd(t, mux)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	s := &Server{Socket: sock, Version: "test"}
+	go func() { _ = s.Serve(inR, outW); _ = outW.Close() }()
+	t.Cleanup(func() { _ = inW.Close() })
+	send := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = inW.Write(append(b, '\n'))
+	}
+	send(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": map[string]any{"name": "agent_wait", "arguments": map[string]any{"timeout_s": 30}}})
+	time.Sleep(100 * time.Millisecond)
+	send(map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": 7}})
+	select {
+	case <-gone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("guestd's wait was not ended by the cancel")
+	}
+	// The next answer on the wire is the next call's, not the cancelled one's.
+	send(map[string]any{"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": map[string]any{"name": "agents_list"}})
+	line, err := bufio.NewReader(outR).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(line), `"id":8`) {
+		t.Fatalf("answer = %s", line)
+	}
+}
+
+// P2-2: a wait whose connection breaks (guestd restarted) says so.
+func TestAWaitThroughARestartSaysSo(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, _ *http.Request) {
+		hj, _ := w.(http.Hijacker)
+		c, _, _ := hj.Hijack()
+		_ = c.Close() // guestd went away mid-wait
+	})
+	call := session(t, guestd(t, mux))
+	out, isErr := text(t, call(1, "tools/call", map[string]any{"name": "agent_wait", "arguments": map[string]any{"timeout_s": 5}}))
+	if !isErr || !strings.HasPrefix(out, "relay_restarted: ") {
+		t.Fatalf("= %q %v", out, isErr)
+	}
+}
+
+// pass 4 P3-2: stdin's end (the client went away) ends a wait in flight.
+func TestTheClientsEndEndsAWait(t *testing.T) {
+	gone := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		<-r.Context().Done()
+		close(gone)
+	})
+	sock := guestd(t, mux)
+	inR, inW := io.Pipe()
+	s := &Server{Socket: sock, Version: "test"}
+	served := make(chan struct{})
+	go func() { _ = s.Serve(inR, io.Discard); close(served) }()
+	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "agent_wait", "arguments": map[string]any{"timeout_s": 30}}})
+	_, _ = inW.Write(append(b, '\n'))
+	time.Sleep(100 * time.Millisecond)
+	_ = inW.Close()
+	select {
+	case <-gone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the wait outlived the client")
+	}
+	<-served
+}

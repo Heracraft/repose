@@ -1,0 +1,10 @@
+todo-app: snapshot failed
+
+The nightly snapshot failed: the volume was busy. The next one runs tonight.
+
+Attach from your laptop
+  repose attach --project todo-app
+
+--
+repose. Open the dashboard: https://repose.run
+About agents on your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

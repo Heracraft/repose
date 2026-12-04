@@ -1,0 +1,10 @@
+Your machines were stopped for this period
+
+Your machines sent 1002.4 GB this period. Solo includes 250 GB a month, and at four times that the machines stop for the rest of the period.
+
+They stay stopped until 27 October 2026 at 14:00 UTC. Upgrading the plan lifts the limit now.
+
+Upgrade the plan: https://repose.run/billing
+
+--
+repose. Open the dashboard: https://repose.run

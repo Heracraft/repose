@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<title>repose</title>
+		<meta charset="utf-8" />
+		<!-- ?v= makes browsers drop the mark they cached (DECISIONS I-779). -->
+		<link rel="icon" type="image/svg+xml" href="%sveltekit.assets%/favicon.svg?v=4" />
+		<link rel="icon" type="image/png" href="%sveltekit.assets%/favicon.png?v=4" />
+		<!-- The manifest lets an iPhone or iPad add the dashboard to its Home
+		     Screen, which Safari asks of a site before it allows browser
+		     notifications (DECISIONS I-1926). -->
+		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
+		<link rel="apple-touch-icon" href="%sveltekit.assets%/favicon.png?v=4" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<!-- The dashboard renders in the browser (ssr = false), and the
+		     prerendered pages (the landing, the docs and the legal pages)
+		     link their CSS as a file. Until that CSS arrives the page would
+		     paint the browser's default white, and a dark-mode visitor sees
+		     a white flash. These match --page in routes/layout.css (and the
+		     kit's --hk-bg), so the first paint is already the right colour;
+		     the script below repaints them for a stored theme. -->
+		<meta name="color-scheme" content="light dark" />
+		<meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
+		<meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)" />
+		<!-- Before the first paint: marks the page as scripted (the landing
+		     draws its pre-run frame under html.js and stays whole without
+		     it), and applies the theme stored by the footer's switch
+		     (lib/theme.svelte.ts), so a visitor who chose Dark on a light
+		     computer never sees a light frame. The CSP (svelte.config.js)
+		     allows no inline script it has no hash for, so script-src
+		     carries this one's sha256 ('sha256-olfWszuTXJ1R52JyLxJAYNcwawtaxv+LE7IrzKvvZ50='); the hash covers the
+		     text between the tags, its tabs and newlines included, so any
+		     change to it changes the hash (app-html.test checks both). -->
+		<script>
+			document.documentElement.classList.add('js');
+			try {
+				var t = localStorage.getItem('hk-theme');
+				if (t === 'light' || t === 'dark') {
+					document.documentElement.dataset.theme = t;
+					var m = document.querySelectorAll('meta[name="theme-color"]');
+					for (var i = 0; i < m.length; i++) m[i].content = t === 'dark' ? '#09090b' : '#fafafa';
+				}
+			} catch (e) {}
+			// A signed-in visitor on / goes to the dashboard before anything
+			// paints (ENG-239): Logto keeps the session's id token in
+			// localStorage as logto:<app>:idToken. /?home, where the logo
+			// points from the dashboard, shows the landing on purpose.
+			try {
+				if (location.pathname === '/' && !/(^|[?&])home\b/.test(location.search)) {
+					for (var k in localStorage) {
+						if (k.slice(0, 6) === 'logto:' && k.slice(-8) === ':idToken') {
+							location.replace('/projects');
+							break;
+						}
+					}
+				}
+			} catch (e) {}
+		</script>
+		<style>
+			html {
+				background: #fafafa;
+				color: #18181b;
+			}
+			@media (prefers-color-scheme: dark) {
+				html:not([data-theme='light']) {
+					background: #09090b;
+					color: #f4f4f5;
+				}
+			}
+			html[data-theme='dark'] {
+				background: #09090b;
+				color: #f4f4f5;
+				color-scheme: dark;
+			}
+			html[data-theme='light'] {
+				color-scheme: light;
+			}
+			/* The route renders as soon as its script runs, which can be
+			   before its stylesheet has loaded. Hidden until routes/layout.css
+			   sets visibility back, so nothing paints unstyled. */
+			body {
+				visibility: hidden;
+			}
+		</style>
+		<!-- The fonts are self-hosted (static/fonts, @font-face in
+		     routes/layout.css). Four cuts are fetched before the CSS that
+		     names them arrives: Inter is the body text of every page, Noto
+		     Serif 400 every page title, Geist Mono 400 the landing's
+		     install line and the dashboard's commands, and Geist Mono 500
+		     the docs' command headings, which otherwise swap in a pixel
+		     lower after a page opens. -->
+		<link
+			rel="preload"
+			href="%sveltekit.assets%/fonts/inter-latin-opsz-normal.woff2"
+			as="font"
+			type="font/woff2"
+			crossorigin="anonymous"
+		/>
+		<link
+			rel="preload"
+			href="%sveltekit.assets%/fonts/noto-serif-latin-400-normal.woff2"
+			as="font"
+			type="font/woff2"
+			crossorigin="anonymous"
+		/>
+		<link
+			rel="preload"
+			href="%sveltekit.assets%/fonts/geist-mono-latin-400-normal.woff2"
+			as="font"
+			type="font/woff2"
+			crossorigin="anonymous"
+		/>
+		<link
+			rel="preload"
+			href="%sveltekit.assets%/fonts/geist-mono-latin-500-normal.woff2"
+			as="font"
+			type="font/woff2"
+			crossorigin="anonymous"
+		/>
+		%sveltekit.head%
+	</head>
+	<body class="hk" data-sveltekit-preload-data="hover">
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>
