@@ -95,6 +95,11 @@ func Start(ctx context.Context, tx db.Tx, d Deps, u *store.User, projectID uuid.
 	if d.Gate == nil {
 		return nil, errors.New("lifecycle: no billing gate")
 	}
+	// One start or thaw at a time per account decides on the plan's
+	// memory (DECISIONS I-1934): the queued start counts from here on.
+	if err := billing.LockPlanMemory(ctx, tx, u.ID); err != nil {
+		return nil, err
+	}
 	// On tx: the row lock already holds a connection, and a second one
 	// per start could starve the pool under many starts at once.
 	if err := d.Gate.CheckIn(ctx, tx, u, billing.Request{Class: p.Class, Project: p.ID, Resume: o.Resume}); err != nil {

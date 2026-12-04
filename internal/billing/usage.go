@@ -12,6 +12,16 @@ import (
 // the ones on the way to running).
 const memoryStates = "'running','starting','restoring','creating','building'"
 
+// FrozenSQL is true for a projects row p whose rest is frozen: its memory
+// is saved to disk and the host has its RAM back, so it holds none of the
+// plan's memory (DECISIONS I-1934). Only a tier its latest resting sample
+// set during this rest counts (resting_tier_at at or after
+// resting_since); a paused rest, an unknown tier, a tier from an earlier
+// rest and a thaw in flight all count as holding memory, which is the
+// safe side. Never null (coalesce): "not" of a null would drop a machine
+// whose tier is unknown from the count.
+const FrozenSQL = "coalesce(p.resting_since is not null and p.resting_tier = 'frozen' and p.resting_tier_at >= p.resting_since, false)"
+
 // RunningProject is one machine using the plan's memory.
 type RunningProject struct {
 	ID    uuid.UUID
@@ -25,26 +35,51 @@ type RunningProject struct {
 // restart of a running project does not count itself twice). A machine
 // on a host the account owns holds none of it (I-1364, I-1632): it ran
 // there on the host's memory, and counting its class read Billing's
-// Running as 8 GB a machine (pass2-dash N4, I-1658).
+// Running as 8 GB a machine (pass2-dash N4, I-1658). Nor does a frozen
+// machine (FrozenSQL, I-1934): its memory is on disk until a thaw, which
+// passes the gate as a start does (Gate.Thaw).
 func RunningMemory(ctx context.Context, q store.Querier, userID uuid.UUID, except uuid.UUID) ([]RunningProject, int, error) {
-	rows, err := q.Query(ctx, `select id, slug, class, state from projects p where user_id = $1 and destroyed_at is null and state in (`+memoryStates+`) and id <> $2
-		  and not `+ownHostSQL+`
+	out, err := fleetMachines(ctx, q, userID, except, "(state in ("+memoryStates+") and not "+FrozenSQL+" or "+startingSQL+")")
+	gb := 0
+	for _, p := range out {
+		gb += ClassMemoryGB(p.Class)
+	}
+	return out, gb, err
+}
+
+// FrozenMachines lists the user's frozen machines on repose's servers:
+// running, resting with their memory on disk, and holding none of the
+// plan's (I-1934). Billing lists them beside the memory figure, so the
+// figure matches what the gate counts.
+func FrozenMachines(ctx context.Context, q store.Querier, userID uuid.UUID) ([]RunningProject, error) {
+	return fleetMachines(ctx, q, userID, uuid.Nil, "state in ("+memoryStates+") and "+FrozenSQL)
+}
+
+// startingSQL is a stopped or failed machine whose start is queued: the
+// start passed the gate and holds the memory from then, not from the
+// moment the engine marks it starting, so a second start or a thaw that
+// takes LockPlanMemory after it counts it (I-1934).
+const startingSQL = "(p.state in ('stopped','error') and exists (select 1 from ops o where o.project_id = p.id and o.kind = 'start' and o.state in ('pending','running')))"
+
+// fleetMachines is the user's live machines on repose's servers that
+// match cond, except one.
+func fleetMachines(ctx context.Context, q store.Querier, userID uuid.UUID, except uuid.UUID, cond string) ([]RunningProject, error) {
+	rows, err := q.Query(ctx, `select id, slug, class, state from projects p where user_id = $1 and destroyed_at is null and id <> $2
+		  and not `+ownHostSQL+` and `+cond+`
 		order by created_at, slug`, userID, except)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer rows.Close()
 	var out []RunningProject
-	gb := 0
 	for rows.Next() {
 		var p RunningProject
 		if err := rows.Scan(&p.ID, &p.Slug, &p.Class, &p.State); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		out = append(out, p)
-		gb += ClassMemoryGB(p.Class)
 	}
-	return out, gb, rows.Err()
+	return out, rows.Err()
 }
 
 // HeldSQL is the bytes a projects row counts against the plan's disk
@@ -125,10 +160,13 @@ func GBCeil(bytes int64) int64 {
 // Usage is the `usage` block of GET /billing and what the gate and the
 // overage job read: this period's memory, disk and egress against the plan.
 type Usage struct {
-	Plan             Plan
-	Period           Period
-	RunningGB        int
-	Running          []RunningProject
+	Plan      Plan
+	Period    Period
+	RunningGB int
+	Running   []RunningProject
+	// Frozen is the machines resting with their memory on disk, which
+	// RunningGB leaves out (I-1934).
+	Frozen           []RunningProject
 	DiskHeldBytes    int64
 	Projects         int
 	EgressBytes      int64
@@ -142,6 +180,9 @@ func LoadUsage(ctx context.Context, q store.Querier, userID uuid.UUID, plan Plan
 	u := Usage{Plan: plan, Period: p, EgressIncludedGB: plan.EgressGB}
 	var err error
 	if u.Running, u.RunningGB, err = RunningMemory(ctx, q, userID, uuid.Nil); err != nil {
+		return u, err
+	}
+	if u.Frozen, err = FrozenMachines(ctx, q, userID); err != nil {
 		return u, err
 	}
 	// A plan that sells disk is measured on its servers' disk alone
@@ -198,6 +239,17 @@ func (u Usage) JSON() map[string]any {
 		"disk_held_gb": u.DiskHeldGB(), "disk_allocated_gb": GBCeil(u.DiskHeldBytes), "disk_gb": u.Plan.DiskGB,
 		"egress_gb": float64(u.EgressBytes) / (1 << 30), "egress_included_gb": u.EgressIncludedGB,
 		"overage_cents": u.OverageCents, "projects": u.Projects, "project_limit": ProjectCap,
+		"frozen":       frozenSlugs(u.Frozen),
 		"period_start": u.Period.Start, "period_end": u.Period.End,
 	}
+}
+
+// frozenSlugs is usage.frozen: the slugs of the frozen machines, never
+// null.
+func frozenSlugs(ps []RunningProject) []string {
+	out := make([]string, 0, len(ps))
+	for _, p := range ps {
+		out = append(out, p.Slug)
+	}
+	return out
 }

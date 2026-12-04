@@ -97,9 +97,9 @@ A machine never rests while an agent is working. Once nobody is using it for abo
 - **Paused**: its cores stop and its memory stays.
 - **Frozen**: after an hour paused, its memory is saved to disk, encrypted.
 
-Nothing ends. Every process is there when it wakes, and it still counts against your plan's memory. Anything that reaches the machine wakes it: an attach, SSH, a forwarded port, a webhook, a scheduled job. Connections the machine holds open to the internet can drop during a long rest. To keep a machine out of this, [keep it awake](/docs/machine#keeping-a-machine-awake).
+Nothing ends. Every process is there when it wakes. A paused machine counts against your plan's memory; a frozen one does not. To wake a frozen machine, you need room in your plan, as for a start: if other machines use it all, the wake is refused with the message a start gets, and the machine stays frozen. Anything that reaches the machine wakes it: an attach, SSH, a forwarded port, a webhook, a scheduled job. Connections the machine holds open to the internet can drop during a long rest. To keep a machine out of this, [keep it awake](/docs/machine#keeping-a-machine-awake).
 
-<a id="unused-machines"></a>repose never stops a machine for you. After 24 hours with no SSH session, no attached terminal and no agent working, `repose ls`, the dashboard and one notification say it is unused. Until you stop it, it counts against your plan's memory.
+<a id="unused-machines"></a>repose never stops a machine for you. After 24 hours with no SSH session, no attached terminal and no agent working, `repose ls`, the dashboard and one notification say it is unused. Until you stop it, it counts against your plan's memory while it runs or is paused.
 
 ## When a machine's server restarts
 

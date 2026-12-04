@@ -196,6 +196,9 @@ func (s *Server) userWake() Waker {
 // user can act on (I-1642): `503 unavailable` with detail.reason
 // wake_failed. An error the wake did not produce stays a 500.
 func wakeFailed(slug string, err error) error {
+	if r := thawRefused(err); r != nil {
+		return r
+	}
 	var we *ops.WakeError
 	switch {
 	case errors.Is(err, ops.ErrWakeNoHost):
@@ -206,6 +209,22 @@ func wakeFailed(slug string, err error) error {
 		return withDetail(errf("unavailable", "%s did not wake: %s", slug, strings.TrimSuffix(we.Message, ".")), map[string]any{"reason": "wake_failed"})
 	}
 	return err
+}
+
+// thawRefused is the answer to a frozen machine's wake the plan's memory
+// has no room for (DECISIONS I-1934): 402 payment_required with
+// detail.reason plan_limit and the start's sentence, as a refused start
+// answers. nil for any other error.
+func thawRefused(err error) error {
+	var ref *billing.Refusal
+	if errors.As(err, &ref) {
+		return withDetail(errf("payment_required", "%s", ref.Message), ref.Detail)
+	}
+	var tr *ops.ThawRefused
+	if errors.As(err, &tr) {
+		return withDetail(errf("payment_required", "%s", tr.Message), map[string]any{"reason": billing.ReasonPlanLimit})
+	}
+	return nil
 }
 
 // RateLimits are the per-user limits from docs/interfaces/api.md.

@@ -13,6 +13,7 @@ import {
 	destroyProject,
 	apiURLFromEnv,
 	type BillingState,
+	setResting,
 	cleanSlate
 } from './helpers';
 
@@ -585,6 +586,32 @@ test('on Pro both other plans are downgrades, and Plus is refused while three la
 	// The reason on the card is the button's description.
 	await expect(refused).toHaveAccessibleDescription(/24 GB.*16 GB/);
 	await stopAll();
+});
+
+// A frozen machine holds none of the plan's memory (I-1934): the meter
+// leaves it out, as the gate does, and the line under it names it.
+test('a frozen machine is outside the memory figure and named under it', async ({ page }) => {
+	await stopAll();
+	await setBilling({ mode: 'active', plan: 'solo' });
+	const api = apiURLFromEnv();
+	const p = await createProject(api, {
+		name: 'cold-box',
+		remote_url: 'github.com/heracraft/cold-box',
+		class: 'large'
+	});
+	try {
+		await setResting(p.id, 120, 'frozen');
+		await page.goto('/billing');
+		const meter = page.getByRole('meter', { name: 'Memory running' });
+		await expect(meter).toHaveAttribute('aria-valuenow', '0');
+		await expect(page.getByTestId('memory-frozen')).toContainText(p.slug);
+		await setResting(p.id, 120, 'paused');
+		await page.reload();
+		await expect(meter).toHaveAttribute('aria-valuenow', '8');
+		await expect(page.getByTestId('memory-frozen')).toHaveCount(0);
+	} finally {
+		await destroyProject(api, p.id);
+	}
 });
 
 test('a downgrade that fits is scheduled for the renewal and can be undone', async ({ page }) => {

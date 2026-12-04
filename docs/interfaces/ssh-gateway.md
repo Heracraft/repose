@@ -113,6 +113,11 @@ Two CAs, both ed25519, private keys in the api's secret store:
    with exit status 255 -- not "not accepting connections yet", which
    would be false of a machine full of running processes. It is not a
    certificate refusal, so the CLI keeps retrying within its own budget.
+   A frozen machine whose plan's memory is in use is not woken: the api
+   answers `402 payment_required` and the client reads its sentence on
+   stderr, the one a refused start prints ("Your Solo plan runs 8 GB at
+   once and api is using it. Stop it, or upgrade at ..."), with exit
+   status 255 and dial-failure reason `wake_plan_limit` (DECISIONS I-1934).
    The gateway authenticates to the guest with a **gateway-issued
    certificate**: 5-minute validity, principal = project id, `key_id`
    suffixed `:via-gateway`, signed by the User CA with the gateway's own key

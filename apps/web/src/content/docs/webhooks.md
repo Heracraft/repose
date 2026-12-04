@@ -45,7 +45,7 @@ Destroying a project removes its routes, and restoring it doesn't bring them bac
 
 ## While the machine is stopped
 
-A paused machine wakes for a delivery. A stopped one answers 503, and most providers retry until you start it again. GitHub doesn't retry, and Slack, Shopify and Polar can turn off a webhook that keeps failing.
+A paused machine wakes for a delivery, and so does a frozen one while your plan has memory free. A frozen machine your plan has no room for stays frozen and answers 503. A stopped one answers 503, and most providers retry until you start it again. GitHub doesn't retry, and Slack, Shopify and Polar can turn off a webhook that keeps failing.
 
 You can let a delivery start the machine. That delivery still gets a 503, and the provider's retry finds the machine running.
 

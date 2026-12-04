@@ -1179,16 +1179,30 @@ func (s *Store) SkipFromDelivery(ctx context.Context, routeID uuid.UUID, outcome
 		// than racing to create two.
 		hour := at.UTC().Truncate(time.Hour)
 		id := uuid.Must(uuid.NewV7())
-		if _, err := s.pool.Exec(ctx, `insert into trigger_runs
+		// A frozen machine the plan's memory has no room for fails the
+		// run (DECISIONS I-1934), folded by the hour as a skip is; the
+		// hour's first one notifies as a failed run does, and a sender
+		// retrying adds to its count.
+		state := StateSkipped
+		if reason == triggerrun.ReasonPlanLimit {
+			state = StateFailed
+		}
+		var rowID uuid.UUID
+		var inserted bool
+		if err := s.pool.QueryRow(ctx, `insert into trigger_runs
 			(id, project_id, trigger_id, trigger_name, source, state, reason,
 			 skip_hour, created_at, finished_at)
 			values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
 			on conflict (trigger_id, reason, skip_hour) where skip_hour is not null
 			do update set skips = trigger_runs.skips + 1,
-				finished_at = excluded.finished_at`,
-			id, t.ProjectID, t.ID, t.Name, SourceRoute, StateSkipped, reason,
-			hour, at); err != nil {
+				finished_at = excluded.finished_at
+			returning id, xmax = 0`,
+			id, t.ProjectID, t.ID, t.Name, SourceRoute, state, reason,
+			hour, at).Scan(&rowID, &inserted); err != nil {
 			return err
+		}
+		if inserted && state == StateFailed {
+			s.raise(ctx, rowID)
 		}
 		if err := pruneRunsPool(ctx, s.pool, t.ID); err != nil {
 			return err
@@ -1207,6 +1221,10 @@ func deliveryReason(outcome string) string {
 		return "stopped"
 	case "wake_failed", "unavailable":
 		return "busy"
+	case "plan_limit":
+		// Frozen, and the plan's memory is in use (DECISIONS I-1934):
+		// a failed run, which notifies as a failed run does.
+		return triggerrun.ReasonPlanLimit
 	case "too_large":
 		return "payload_too_large"
 	case "rate_limited":

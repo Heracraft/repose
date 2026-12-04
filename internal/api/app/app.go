@@ -336,6 +336,10 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	// plan sells no memory there, so the answer is no and every
 	// placement of that account stays on its own host.
 	a.engine.SetFleetPolicy(a.gate)
+	// A frozen machine's wake asks for the plan's memory as a start does
+	// (DECISIONS I-1934), whichever process sends it.
+	a.engine.SetThawer(a.gate)
+	a.resting.Thaw = a.gate.Thaw
 	// The seat count (I-290, I-739): live subscriptions and unexpired
 	// invitations against what the ready hosts deliver -- the smaller of
 	// their memory in 8 GB blocks and what their physical cores can serve

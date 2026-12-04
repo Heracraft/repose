@@ -506,6 +506,65 @@ func TestIngestKeepsTheRestingTier(t *testing.T) {
 	}
 }
 
+// The tier reaches the projects row (DECISIONS I-1934), which the plan's
+// memory reads: only during a rest, only from a sample of this rest, and
+// never from a sample older than a thaw's claim.
+func TestIngestSetsTheTierOnTheProject(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := meter.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	now := time.Now().UTC().Truncate(time.Second)
+	pid, gid := seed(t, pool, "large", now.Add(-time.Hour))
+	send := func(ts time.Time, tier string) {
+		t.Helper()
+		ing.SetNow(func() time.Time { return ts })
+		ing.OnSamples(ctx, testHost, &hostdv1.Samples{Ts: ts.Unix(), Guests: []*hostdv1.GuestSample{
+			{GuestId: gid.String(), State: "running", Class: "large", Signals: &hostdv1.GuestSignals{GuestdOk: true}, Resting: true, RestingTier: tier},
+		}})
+	}
+	row := func() (string, *time.Time) {
+		t.Helper()
+		var tier *string
+		var at *time.Time
+		if err := pool.QueryRow(ctx, "select resting_tier, resting_tier_at from projects where id = $1", pid).Scan(&tier, &at); err != nil {
+			t.Fatal(err)
+		}
+		if tier == nil {
+			return "", at
+		}
+		return *tier, at
+	}
+	// Not resting on the row: the sample sets nothing.
+	send(now, "frozen")
+	if tier, _ := row(); tier != "" {
+		t.Fatalf("a machine the api does not see resting got tier %q", tier)
+	}
+	if _, err := pool.Exec(ctx, "update projects set resting_since = $2 where id = $1", pid, now.Add(30*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// A sample from before this rest began sets nothing either.
+	send(now.Add(10*time.Second), "frozen")
+	if tier, _ := row(); tier != "" {
+		t.Fatalf("a sample from before the rest set %q", tier)
+	}
+	send(now.Add(time.Minute), "paused")
+	if tier, _ := row(); tier != "paused" {
+		t.Fatalf("tier %q, want paused", tier)
+	}
+	send(now.Add(2*time.Minute), "frozen")
+	if tier, at := row(); tier != "frozen" || at == nil || !at.Equal(now.Add(2*time.Minute)) {
+		t.Fatalf("tier %q at %v, want frozen at the sample", tier, at)
+	}
+	// A thaw claims at 3m; the 2m30 sample that arrives late leaves it.
+	if _, err := pool.Exec(ctx, "update projects set resting_tier = null, resting_tier_at = $2 where id = $1", pid, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	send(now.Add(150*time.Second), "frozen")
+	if tier, _ := row(); tier != "" {
+		t.Fatalf("a late sample undid the thaw: %q", tier)
+	}
+}
+
 // guestd sends its top 50 by CPU, the watched names, then more by CPU for
 // the abuse check (DECISIONS I-1826). Only the top and the watched names,
 // the operator's included, are stored.

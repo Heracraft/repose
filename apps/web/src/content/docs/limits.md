@@ -13,7 +13,7 @@ order: 31
 | Plus | 16 GB           | 250 GB | 500 GB         |
 | Pro  | 32 GB           | 500 GB | 1000 GB        |
 
-- A machine counts its memory while it runs: a `tiny` 2 GB, an `xl` 16 GB. A start past the total is refused, and `repose run` offers to stop a machine.
+- A machine counts its memory while it runs or is paused: a `tiny` 2 GB, an `xl` 16 GB. A frozen machine counts none. A start past the total is refused, and `repose run` offers to stop a machine. Waking a frozen machine past it is refused too.
 - Disk counts every project, running or stopped. Over it, new projects and bigger disks are refused; your machines keep running.
 - Machines on [hardware you own](/docs/billing#your-own-hardware) are limited by that host, not by the plan.
 

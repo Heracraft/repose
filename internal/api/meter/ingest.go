@@ -250,6 +250,17 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 				(select $27::text from hosts where id = $3 and owner_account_id is not null), $28) on conflict do nothing`,
 		ts, pid, hostID, g.State, g.Class, int64(g.CpuNsDelta), int64(g.MemRssBytes), int64(g.NetTxBytesDelta), int64(g.NetRxBytesDelta), int64(g.DiskAllocBytes), int64(g.DiskUsedBytes),
 		int32(sig.SshSessions), int32(sig.TmuxClients), aj, int32(sig.DockerContainers), sig.GuestdOk, pressure, int64(min(g.HostCpuWaitUsDelta, maxPressureUs)), memUsed, rootUsed, rootSize, g.Resting, egress, burst, lastInput, parked, waits, tier)
+	if tier != nil {
+		// The plan's memory leaves a frozen machine out (DECISIONS
+		// I-1934): the gate reads the tier from the row, set here from a
+		// resting minute. A sample older than the tier already recorded,
+		// or than a thaw's claim (resting_tier_at), leaves it, so a late
+		// "frozen" cannot undo a thaw that already counted the machine.
+		batch.Queue(`update projects set resting_tier = $2, resting_tier_at = $3
+			where id = $1 and resting_since is not null and resting_since <= $3
+			  and (resting_tier_at is null or resting_tier_at < $3)
+			  and resting_tier is distinct from $2`, pid, *tier, ts)
+	}
 	if held, ok := heldBytes(g); ok {
 		// The plan's disk counts this figure (DECISIONS I-585); a sample
 		// older than the one already recorded leaves it.

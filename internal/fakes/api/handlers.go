@@ -2593,6 +2593,9 @@ func (f *Fake) internalWake(w http.ResponseWriter, r *http.Request) *apiError {
 		return notFound("project")
 	}
 	f.wakes++
+	if e := f.thawGate(p); e != nil {
+		return e
+	}
 	if d := f.wakeDelay; d > 0 {
 		// Under f.mu (ServeHTTP), as the real wake holds the request.
 		f.mu.Unlock()
@@ -2620,6 +2623,9 @@ func (f *Fake) wakeProject(w http.ResponseWriter, r *http.Request) *apiError {
 		return e
 	}
 	f.userWakes++
+	if e := f.thawGate(p); e != nil {
+		return e
+	}
 	was := p.State == "running" && p.Resting != nil
 	if was && f.wakeFails {
 		return errf("unavailable", "%s did not wake", p.Slug)

@@ -122,6 +122,20 @@ type FleetPolicy interface {
 	FleetAllowed(ctx context.Context, q store.Querier, userID uuid.UUID) (bool, error)
 }
 
+// Thawer is the plan-memory gate of a frozen machine's wake
+// (billing.Gate.Thaw, DECISIONS I-1934). Its refusal is an error with a
+// PaymentRequired method that gives the sentence the user reads.
+type Thawer interface {
+	Thaw(ctx context.Context, projectID uuid.UUID) error
+}
+
+// PaymentRequired is a refusal of the billing gate seen from this
+// package, which billing depends on: billing.Refusal.
+type PaymentRequired interface {
+	error
+	PaymentRequired() string
+}
+
 type Engine struct {
 	pool   *db.Pool
 	send   Sender
@@ -145,6 +159,9 @@ type Engine struct {
 	// fleet says whether an account may be placed on the hosts repose
 	// runs (DECISIONS I-1366); nil says yes for every account.
 	fleet FleetPolicy
+	// thaw gates the wake of a frozen machine on the plan's memory
+	// (I-1934); nil lets every wake through.
+	thaw Thawer
 
 	// afterOwnRefusal runs in PlaceNewOn after a pick an owned host
 	// refused and before its figures are read; nil outside tests, which
@@ -1393,6 +1410,10 @@ func (e *Engine) SetConnectors(c ConnectorSet) { e.connectors = c }
 // SetFleetPolicy gives the engine the plan question placement asks
 // (DECISIONS I-1366), installed after New as the other sinks are.
 func (e *Engine) SetFleetPolicy(f FleetPolicy) { e.fleet = f }
+
+// SetThawer gives the engine the gate a frozen machine's wake passes
+// (DECISIONS I-1934).
+func (e *Engine) SetThawer(t Thawer) { e.thaw = t }
 
 // target is who a placement is for: the project's account, what the
 // project asked for, and whether its plan sells fleet memory

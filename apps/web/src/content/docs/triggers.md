@@ -125,7 +125,7 @@ You get a skipped run for each delivery to a paused webhook, and the provider do
 
 ## While the machine is stopped
 
-A fire on a stopped machine is skipped unless you let it start the machine. It can stop the machine again when the run ends. A paused or frozen machine wakes by itself.
+A fire on a stopped machine is skipped unless you let it start the machine. It can stop the machine again when the run ends. A paused or frozen machine wakes by itself. If your plan has no memory free for a frozen machine, the run fails with "your plan's memory is in use" and the machine stays frozen.
 
 ::: tabs
 === Dashboard

@@ -155,6 +155,10 @@ type Service struct {
 	// ones that follow each other, which is what a retrying ssh client
 	// produces.
 	lastFail map[uuid.UUID]failedWake
+	// Thaw, when set, is the plan-memory gate a frozen machine's wake
+	// passes (billing.Gate.Thaw, DECISIONS I-1934). Its refusal is
+	// returned as it came, for the caller to say.
+	Thaw func(ctx context.Context, projectID uuid.UUID) error
 	// CountWake, when set, counts one wake by its reason and result
 	// (`woken`, `awake`, `failed`). It lives here rather than at the one
 	// HTTP route because the api asks for a wake from four places -- the
@@ -514,9 +518,13 @@ func (s *Service) wakeShared(ctx context.Context, projectID uuid.UUID, reason st
 	// A wake that reached the guest clears the mark; ErrNoHost does not
 	// set one, since the host coming back is exactly the retry that
 	// should go straight through.
+	// Nor does a refusal of the plan's memory (I-1934): the user stops
+	// another machine and tries again at once.
+	var refused interface{ PaymentRequired() string }
 	switch {
 	case w.err == nil:
 		delete(s.lastFail, projectID)
+	case errors.As(w.err, &refused):
 	case !errors.Is(w.err, ErrNoHost):
 		s.lastFail[projectID] = failedWake{at: s.Now(), err: w.err}
 	}
@@ -551,6 +559,11 @@ func (s *Service) wake(ctx context.Context, projectID uuid.UUID, reason string) 
 	// than a machine nobody can reach.
 	if !pauses && since == nil {
 		return &hostdv1.WakeResult{}, nil
+	}
+	if since != nil && s.Thaw != nil {
+		if err := s.Thaw(ctx, projectID); err != nil {
+			return nil, err
+		}
 	}
 	cmdID := store.NewID()
 	ch := make(chan *hostdv1.Result, 1)

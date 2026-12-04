@@ -442,6 +442,36 @@ func TestWakeFailureIs503(t *testing.T) {
 	}
 }
 
+// paymentRequired is the gateway's APIError for a frozen machine whose
+// plan's memory is in use (DECISIONS I-1934), seen without naming it.
+type paymentRequired struct{}
+
+func (paymentRequired) Error() string {
+	return "api: 402 payment_required: Your Solo plan runs 8 GB at once and api is using it."
+}
+func (paymentRequired) PaymentRequired() string {
+	return "Your Solo plan runs 8 GB at once and api is using it."
+}
+
+// A frozen machine the plan has no memory for stays frozen: a 503 whose
+// body names neither the plan nor a machine, and the outcome plan_limit,
+// which fails the trigger's run (I-1934).
+func TestPlanLimitWakeIs503(t *testing.T) {
+	hp := newHarness(t)
+	hp.api.setState(testProject, ProjectState{ProjectID: testProject, GuestIP: "10.42.0.2", State: "running", Resting: true})
+	hp.api.wakeErr = paymentRequired{}
+	w := hp.do(hp.post([]byte("{}"), nil))
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "300" {
+		t.Fatalf("%d, Retry-After %q", w.Code, w.Header().Get("Retry-After"))
+	}
+	if strings.Contains(w.Body.String(), "api") && strings.Contains(w.Body.String(), "Solo") {
+		t.Fatalf("the sender read the account's plan: %q", w.Body.String())
+	}
+	if d := hp.flushed(); len(d) != 1 || d[0].Outcome != "plan_limit" {
+		t.Fatalf("recorded: %+v", d)
+	}
+}
+
 // A stopped machine answers 503 with Retry-After; a route with --start
 // also asks the api to start it, and the answer is still 503.
 func TestStoppedAnswers503(t *testing.T) {

@@ -95,7 +95,12 @@ A plan's rules:
   restoring) machines never exceeds the plan's memory. Starting one more is
   refused with `payment_required`, `detail.reason = plan_limit`, and the
   message names the machines using the memory: stop one or upgrade. An
-  `xl` needs Plus or Pro, and the refusal names Plus.
+  `xl` needs Plus or Pro, and the refusal names Plus. A paused machine
+  holds its memory and counts; a frozen one (its memory saved to disk,
+  I-1818) holds none and does not count, and waking it asks for its
+  class's memory as a start does, refused with the same message when
+  the plan is full (DECISIONS I-1934). A frozen machine's save does not
+  count against the plan's disk.
 - **Disk.** The bytes a user's live projects' volumes hold, running or
   stopped, against the plan's disk (DECISIONS I-585). A volume's figure
   is its thin volume's allocated blocks, which is what the host's disk

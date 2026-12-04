@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1275 entries.
+1276 entries.
 
 ## Scope
 
@@ -836,7 +836,7 @@ pointer, not a summary.
 - **I-810** A daily digest to Google Chat, from a timer on the personal server — 2026-10-19; L24957
 - **I-848** Alertmanager emails the owner itself; calert and the Google Chat path go — 2026-10-21; L24976
 - **I-840** The action pins move to the current majors, the week's updates arrive as one PR, and the buf job stops checking format; amends I-429 — 2026-10-20; L25013
-- **I-818** A machine nobody is using rests, and comes back at once — 2026-10-20; partly amended by I-844; amended by I-886; amended by I-918; amended by I-1114; amended by I-1230; partly amended by I-1696; L25018
+- **I-818** A machine nobody is using rests, and comes back at once — 2026-10-20; partly amended by I-844; amended by I-886; amended by I-918; amended by I-1114; amended by I-1230; partly amended by I-1696; partly amended by I-1934; L25018
 - **I-820** A machine rests unless its project keeps it awake — 2026-10-20; L25148
 - **I-822** Everything that reaches a machine wakes it first — 2026-10-20; amended by I-1114; L25176
 - **I-824** The pause must never cost a machine its memory — L25219
@@ -1307,3 +1307,4 @@ pointer, not a summary.
 - **I-1924** Email notifications are off for a new account; an existing account keeps an off, and an on goes off where the account has another working channel (the owner, 2026-12-03: "set email notifications to off by default") — L40758
 - **I-1928** A checkout Polar fails answers 502 `payments_down` with "Payments are down. Try again in a few minutes.", and the first failure in an hour alerts the operator through Grafana (`CheckoutFailing`) (ENG-324, 2026-12-03) — L40766
 - **I-1926** Browser notifications are a channel like the others: standard Web Push from the dashboard, one row per browser in `push_subscriptions`, the payload encrypted to the browser and signed with a VAPID key the api reads from `WEBPUSH_VAPID_PRIVATE_KEY` (the owner, 2026-12-03: "we should probably build web push notifications too") — L40772
+- **I-1934** A frozen machine holds none of the plan's memory, and its wake passes the start's memory gate (the owner, 2026-12-03, "yes 1", on the conductor's proposal; ENG-372) — L40783

@@ -132,6 +132,11 @@ func (s *Server) internalWake(w http.ResponseWriter, r *http.Request) error {
 		reason = body.Reason
 	}
 	res, err := s.d.Resting.Wake(r.Context(), pid, reason)
+	if rerr := thawRefused(err); rerr != nil {
+		// Frozen, and the plan's memory is in use (I-1934): the gateway
+		// shows the sentence as it shows a start's.
+		return rerr
+	}
 	if err != nil {
 		// The machine is paused or frozen and did not wake: a failure, and the one
 		// thing about a pause the user is told (the brief's S6). The

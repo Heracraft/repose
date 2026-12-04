@@ -186,7 +186,8 @@ full public URL with HTML, files and no rate limit.
 | State | Answer |
 |---|---|
 | `running` | Deliver |
-| `running`, frozen | `POST /internal/wake` with reason `webhook`, then deliver. Outcome `woke` |
+| `running`, paused or frozen | `POST /internal/wake` with reason `webhook`, then deliver. Outcome `woke` |
+| `running`, frozen, the plan's memory in use | The api refuses the wake `402 payment_required` (DECISIONS I-1934); 503, `Retry-After: 300`, outcome `plan_limit`. The body says the machine is frozen and its plan's memory is in use, and names no machine or plan |
 | `stopped`, route `--start` off | 503, `Retry-After: 3600`, outcome `stopped` |
 | `stopped`, route `--start` on | The api starts it, at most once per project per 10 minutes; 503, `Retry-After: 60`, outcome `started` or `start_refused` |
 | `creating`, `building`, `starting`, `stopping`, `restoring` | 503, `Retry-After: 30` |
@@ -238,7 +239,7 @@ The api keeps the last 20 deliveries per route: `(at, status, outcome,
 duration_ms, bytes_in, bytes_out)`. `outcome` is one of `delivered`,
 `woke`, `stopped`, `started`, `start_refused`, `wake_failed`,
 `no_listener`, `timeout`, `too_large`, `rate_limited`, `body_dropped`,
-`unavailable`, `not_found`, `gone`. The api refuses any other word, so
+`unavailable`, `not_found`, `gone`, `plan_limit` (I-1934). The api refuses any other word, so
 nothing a sender chose reaches a row. The edge batches them to
 `POST /internal/webhook-deliveries` every 10 s.
 
