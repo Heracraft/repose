@@ -97,21 +97,22 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 			d.Grant = cn.GrantPending
 			switch def.Method {
 			case cn.MethodFederate:
-				if !sign {
+				if r.Kind == cn.KindAWS {
+					// AWS: relayed sealed child, never credentials on the machine (DECISIONS I-1936).
+					if len(g.SealedChild) > 0 {
+						d.Grant = cn.GrantLive
+						if sign {
+							d.Sealed = g.SealedChild
+							region := r.Inputs["region"]
+							if region == "" {
+								region = "us-east-1"
+							}
+							d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.AWSConfigFile, Value: cn.AWSConfig(region)})
+						}
+					}
+				} else if !sign {
 					if s.Issuer != nil {
 						d.Grant = cn.GrantLive
-					}
-				} else if r.Kind == cn.KindAWS {
-					// AWS: credentials, never the token (DECISIONS I-1914).
-					files, refused := s.awsFiles(ctx, r, g)
-					switch {
-					case refused:
-						// The machine reads why at once, not "being set
-						// up" until the grant ends (ENG-334).
-						d.State = cn.StateBroken
-					case files != nil:
-						d.Grant = cn.GrantLive
-						d.Files = append(d.Files, files...)
 					}
 				} else if tok := s.federationToken(ctx, r, g); tok != "" {
 					d.Grant = cn.GrantLive

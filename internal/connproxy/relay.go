@@ -1,6 +1,7 @@
 package connproxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -236,38 +237,94 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	}
 	// 7. The upstream is the sealed base URL; the guest names only the
 	// path appended to it. Cloudflare's MCP path goes to its MCP server's
-	// own host, fixed in code (DECISIONS I-1886).
-	u, _ := url.Parse(connectors.RelayOrigin(c.Upstream, sub)) // OpenChild checked it is an https base URL; RelayOrigin's own is one
-	host := u.Hostname()
+	// own host, fixed in code (DECISIONS I-1886). An AWS SigV4 child
+	// routes /mcp to aws-mcp.<region>.api.aws and CLI/SDK calls to the
+	// validated AWS service host from Repose-AWS-Target (DECISIONS I-1936).
 	escSub := "/" + strings.TrimPrefix(strings.TrimPrefix(r.URL.EscapedPath(), cpc.RequestPathPrefix+connID), "/")
-	base := strings.TrimSuffix(u.Path, "/")
-	escBase := strings.TrimSuffix(u.EscapedPath(), "/")
-	target := &url.URL{Scheme: "https", Host: u.Host, Path: base + sub, RawPath: escBase + escSub, RawQuery: r.URL.RawQuery}
+	var host string
+	var out *http.Request
 	var counted *countReader
-	var reqBody io.Reader
-	if r.ContentLength != 0 {
-		// A length of 0 with a body would go out as an unknown length,
-		// chunked; a request with none is sent with none.
-		counted = &countReader{r: http.MaxBytesReader(w, r.Body, MaxBody)}
-		reqBody = counted
-	}
-	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), reqBody)
-	if err != nil {
-		s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
-		return
-	}
-	if r.ContentLength > 0 {
-		out.ContentLength = r.ContentLength
-	}
-	// 9. The guest's headers, less what the proxy owns, then the
-	// credential.
-	for k, vs := range r.Header {
-		if dropRequestHeader(k) {
-			continue
+	if c.SigV4 != nil {
+		var region, service string
+		var ok bool
+		if sub == "/mcp" || strings.HasPrefix(sub, "/mcp/") {
+			region, service = c.SigV4.Region, "aws-mcp"
+			host, ok = connectors.AWSUpstreamHost(service, region, c.SigV4.Partition)
+		} else {
+			reg, svc, found := strings.Cut(r.Header.Get(connectors.HeaderAWSTarget), "/")
+			if found {
+				region, service = reg, svc
+				host, ok = connectors.AWSUpstreamHost(service, region, c.SigV4.Partition)
+			}
 		}
-		out.Header[k] = append([]string(nil), vs...)
+		if !ok {
+			s.badRequest(w, rl)
+			return
+		}
+		var body []byte
+		if r.Body != nil && r.ContentLength != 0 {
+			var berr error
+			body, berr = io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
+			if berr != nil {
+				var mbe *http.MaxBytesError
+				if errors.As(berr, &mbe) {
+					s.fail(w, rl, OutcomeBadRequest, connectors.ErrUpstreamUnreachable, name, host)
+					return
+				}
+				s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
+				return
+			}
+		}
+		rl.toProvider = int64(len(body))
+		target := &url.URL{Scheme: "https", Host: host, Path: sub, RawPath: escSub, RawQuery: r.URL.RawQuery}
+		var reqBody io.Reader
+		if len(body) > 0 {
+			reqBody = bytes.NewReader(body)
+		}
+		out, err = http.NewRequestWithContext(r.Context(), r.Method, target.String(), reqBody)
+		if err != nil {
+			s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
+			return
+		}
+		out.ContentLength = int64(len(body))
+		for k, vs := range r.Header {
+			if dropRequestHeader(k) || dropSigV4Header(k) {
+				continue
+			}
+			out.Header[k] = append([]string(nil), vs...)
+		}
+		signSigV4(out, body, c.SigV4, region, service, s.now())
+	} else {
+		u, _ := url.Parse(connectors.RelayOrigin(c.Upstream, sub)) // OpenChild checked it is an https base URL; RelayOrigin's own is one
+		host = u.Hostname()
+		base := strings.TrimSuffix(u.Path, "/")
+		escBase := strings.TrimSuffix(u.EscapedPath(), "/")
+		target := &url.URL{Scheme: "https", Host: u.Host, Path: base + sub, RawPath: escBase + escSub, RawQuery: r.URL.RawQuery}
+		var reqBody io.Reader
+		if r.ContentLength != 0 {
+			// A length of 0 with a body would go out as an unknown length,
+			// chunked; a request with none is sent with none.
+			counted = &countReader{r: http.MaxBytesReader(w, r.Body, MaxBody)}
+			reqBody = counted
+		}
+		out, err = http.NewRequestWithContext(r.Context(), r.Method, target.String(), reqBody)
+		if err != nil {
+			s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
+			return
+		}
+		if r.ContentLength > 0 {
+			out.ContentLength = r.ContentLength
+		}
+		// 9. The guest's headers, less what the proxy owns, then the
+		// credential.
+		for k, vs := range r.Header {
+			if dropRequestHeader(k) {
+				continue
+			}
+			out.Header[k] = append([]string(nil), vs...)
+		}
+		out.Header.Set(c.Inject.Header, injectValue(c.Inject))
 	}
-	out.Header.Set(c.Inject.Header, injectValue(c.Inject))
 	// 8. The dial: public addresses only, no redirect followed.
 	resp, err := s.Upstream.RoundTrip(out)
 	// Read again in finish: the body may still be going out.

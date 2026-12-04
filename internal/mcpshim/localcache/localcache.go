@@ -43,3 +43,17 @@ func For(kind connectors.Kind, l *connectors.Local) *Cache {
 	}
 	return &c
 }
+
+// ForKind returns kind's shipped cache without a local pin (for relayed
+// kinds like AWS that carry a shipped tool list before any grant).
+func ForKind(kind connectors.Kind) *Cache {
+	b, err := files.ReadFile(string(kind) + ".json")
+	if err != nil {
+		return nil
+	}
+	var c Cache
+	if json.Unmarshal(b, &c) != nil {
+		return nil
+	}
+	return &c
+}

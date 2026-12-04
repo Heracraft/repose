@@ -37,12 +37,22 @@ func (s *Service) Tick(ctx context.Context) error {
 			push[g.ProjectID] = true
 		}
 	}
-	due, err := s.liveGrants(ctx, "g.sealed_child is not null and g.sealed_child_exp <= $1 and g.expires_at > g.sealed_child_exp", now.Add(cn.RederiveBeforeSeconds*time.Second))
+	due, err := s.liveGrants(ctx, "c.kind != 'aws' and g.sealed_child is not null and g.sealed_child_exp <= $1 and g.expires_at > g.sealed_child_exp", now.Add(cn.RederiveBeforeSeconds*time.Second))
 	if err != nil {
 		return err
 	}
 	for _, g := range due {
 		s.rederive(ctx, g)
+		if g.Pending == nil {
+			push[g.ProjectID] = true
+		}
+	}
+	awsDue, err := s.liveGrants(ctx, "c.kind = 'aws' and g.sealed_child is not null and g.sealed_child_exp <= $1 and g.expires_at > g.sealed_child_exp", now.Add(awsRefreshBefore))
+	if err != nil {
+		return err
+	}
+	for _, g := range awsDue {
+		s.makeAWSCredential(ctx, g)
 		if g.Pending == nil {
 			push[g.ProjectID] = true
 		}
@@ -70,7 +80,8 @@ func (s *Service) Tick(ctx context.Context) error {
 func federatedKinds() []string {
 	var out []string
 	for _, k := range cn.Built() {
-		if cn.Lookup(k).Method == cn.MethodFederate {
+		d := cn.Lookup(k)
+		if d.Method == cn.MethodFederate && !d.Relayed {
 			out = append(out, string(k))
 		}
 	}

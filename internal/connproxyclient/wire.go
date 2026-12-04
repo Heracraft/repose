@@ -9,7 +9,11 @@
 // JSON string. Errors are {"error": code, "message": text}.
 package connproxyclient
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/heracraft/repose/internal/connectors"
+)
 
 // Management routes, api certificate only.
 const (
@@ -95,14 +99,16 @@ type CheckResponse struct {
 }
 
 // DeriveRequest asks for a child bound to Binding with exp. Exactly one of
-// Parent (a relayed connector's static token) or Child (an earlier child
-// of the same grant, whose credential is kept: Grafana's minted token,
-// re-derived every 12 h) is set.
+// Parent (a relayed connector's static token), Child (an earlier child of
+// the same grant, whose credential is kept: Grafana's minted token,
+// re-derived every 12 h) or SigV4 (short-lived AWS STS credentials,
+// DECISIONS I-1936) is set.
 type DeriveRequest struct {
-	Parent  []byte  `json:"parent,omitempty"`
-	Child   []byte  `json:"child,omitempty"`
-	Binding Binding `json:"binding"`
-	Exp     int64   `json:"exp"` // unix seconds; the proxy caps it at now + 12 h
+	Parent  []byte                `json:"parent,omitempty"`
+	Child   []byte                `json:"child,omitempty"`
+	SigV4   *connectors.SigV4Spec `json:"sigv4,omitempty"`
+	Binding Binding               `json:"binding"`
+	Exp     int64                 `json:"exp"` // unix seconds; the proxy caps it at now + 12 h
 }
 
 // DeriveResponse is the new child, sealed and MACed by the proxy.

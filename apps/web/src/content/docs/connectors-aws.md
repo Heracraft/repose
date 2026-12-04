@@ -1,6 +1,6 @@
 ---
 title: AWS connector
-description: Let agents use AWS through roles in your account. No AWS key is stored anywhere; the machine gets credentials that last an hour.
+description: Let agents use AWS through roles in your account. No AWS key is stored anywhere, and no AWS credential enters the machine.
 section: Using repose
 parent: connectors
 order: 14.225
@@ -32,10 +32,17 @@ An agent can ask for less: `read` or `edit` of `s3`, `lambda`, `logs`, `dynamodb
 
 ## What the agents see
 
-- The AWS SDKs and the `aws` CLI use the grant's credentials, which last an hour at most and renew while the grant lasts. The token that can assume your role never reaches the machine.
-- The [AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.md), signed as the grant's role.
+- The AWS SDKs and the `aws` CLI send calls through repose with placeholder keys (`AWS_ENDPOINT_URL`), and repose signs each call outside the machine. No AWS credential enters the machine, and revoking a grant stops access at once.
+- The [AWS MCP Server](https://docs.aws.amazon.com/agent-toolkit/latest/userguide/getting-started-aws-mcp-server.md), signed outside the machine as the grant's role.
 
 A secret named `AWS_ACCESS_KEY_ID` comes before the grant, as it does for any AWS tool. With two AWS connectors, the one marked **Default for command-line tools** sets the environment.
+
+## Limits
+
+- Requests pass through repose and stop at 10 MiB. Large S3 uploads and ECR image pushes fail.
+- Offline signing like `aws s3 presign` and non-HTTP tools like SSM Session Manager do not work.
+- Tools that ignore `AWS_ENDPOINT_URL` cannot reach AWS.
+- AWS connectors do not work yet on machines on a Mac you own.
 
 ## When AWS refuses a role
 

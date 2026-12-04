@@ -172,6 +172,8 @@ func (s *cshim) loadCache() {
 		}
 	} else if s.entry.Cache != nil {
 		s.cacheInit, s.cacheVer, s.tools = s.entry.Cache.Initialize, s.entry.Cache.ProtocolVersion, s.entry.Cache.Tools
+	} else if c := localcache.ForKind(s.entry.Kind); c != nil {
+		s.cacheInit, s.cacheVer, s.tools = c.Initialize, c.ProtocolVersion, c.Tools
 	}
 	if s.tools == nil {
 		s.tools = []json.RawMessage{}

@@ -60,8 +60,11 @@ re-derive around the same credential).
  "grant_id": "...", "exp": 1764525600,
  "upstream": "https://dash.example.com",
  "inject": {"header": "Authorization", "fmt": "Bearer %s", "token": "..."},
+ "sigv4": {"access_key_id": "...", "secret_access_key": "...", "session_token": "...", "region": "us-east-1", "partition": "aws"},
  "kid": "proxy key id", "mac": "base64 HMAC-SHA256"}
 ```
+
+A child carries either `inject` (header injection) or `sigv4` (short-lived AWS STS credentials for SigV4 signing, I-1936), never both.
 
 - `mac` is HMAC-SHA256 under the proxy's MAC key over the **canonical
   JSON**: the child encoded by `encoding/json` from
@@ -104,7 +107,7 @@ re-derive around the same credential).
 | Route | Request | Answer |
 |---|---|---|
 | `POST /v1/check` | `{connector_id, kind, parent, checks: [{method, path, need?}], mcp_path?}` | `{ok, code?, status?, failed?, missing?, mcp_cache?}`. Runs each check against the parent's upstream with the credential injected; each must answer 2xx. A check with `need` must answer a JSON object with each of those keys; the first absent one is `missing`, code `missing_permission` (Grafana's permissions map, I-1878). With `mcp_path`, calls `initialize` and `tools/list` there and returns them as `mcp_cache` (`connectors.MCPCache`). `code` on failure: `upstream_auth_failed` (401 or 403), `upstream_unreachable`, `upstream_error` |
-| `POST /v1/derive` | `{parent? , child?, binding: {account_id, project_id, guest_id, connector_id, grant_id}, exp}` | `{child, sid, exp, kid}`. Exactly one of `parent` or `child`. A new child with the parent's (or the earlier child's) upstream and credential, bound to `binding`, `exp` capped at now + 12 h |
+| `POST /v1/derive` | `{parent? , child?, sigv4?, binding: {account_id, project_id, guest_id, connector_id, grant_id}, exp}` | `{child, sid, exp, kid}`. Exactly one of `parent`, `child` or `sigv4`. A new child with the parent's (or the earlier child's) upstream and credential, or short-lived AWS STS credentials in `sigv4` (I-1936), bound to `binding`, `exp` capped at now + 12 h |
 | `POST /v1/mint` | `{parent, kind, scope, name, seconds_to_live, binding, exp, plaintext?}` | `{handle, child?, sid?, exp?, kid?, token_expires, plaintext_token?}`. Mints a provider child named `name` (`repose-<connector id>-<grant id>-<n>`, `connectors.MintName`) living `seconds_to_live`. Grafana: `POST /api/serviceaccounts/<id>/tokens` with the scope's service account id from the parent's `mint`, or, when `mint` names none for the scope, on `repose-<scope>` (Viewer or Editor role), which the proxy finds or creates with the parent token (I-1878); the handle is the token's id; the answer carries the child sealed around the minted token, never the token. Cloudflare: the answer carries the child sealed around the minted token, as Grafana's (I-1886); a narrow `scope` (I-1912) mints Account Resources Read and the read, or read and edit, permissions of each product it names on the account, and DNS on every zone or on each zone it names, whose id a token the proxy makes for it finds (Zone Read on every zone, five minutes, named `<name>-zones`, deleted after); a zone the account lacks is `bad_request`; `plaintext: true` (only the api's 5-minute connect-check child, which lists the MCP server's tools) returns the token instead. `unsupported` for a kind with no mint |
 | `POST /v1/revoke` | `{parent, kind, handles}` | `{revoked, failed?: [{handle, code}]}`. A handle the provider no longer has counts as revoked |
 | `POST /v1/sweep` | `{parent, kind, prefix}` | `{children: [{handle, name, expires?}]}`: every provider child whose name starts with `prefix`, which the api sends as `repose-<connector id>-` so one connector's sweep never lists another's tokens on shared service accounts. The api revokes each with no live row, except a live grant's latest mint in its first ten minutes |
@@ -125,6 +128,9 @@ as `ErrUnreachable`: a guest start never waits on it.
 
 - `Repose-Sealed: <child>`, added by guestd from
   `/run/repose/connectors/<name>/sealed`.
+- `Repose-AWS-Target: <region>/<service>`, added by guestd for an AWS
+  connector from the caller's dummy SigV4 `Authorization` header before
+  stripping `Authorization` (I-1936).
 - `Repose-Source: guest=<guest_id>`, added by hostd from the vsock socket
   the request came in on, after it dropped any `Repose-Source` the guest
   sent.
@@ -144,17 +150,23 @@ The proxy checks, in order, and answers the first failure:
    revoked (`revoked`).
 7. The upstream is the child's `upstream`, a base URL (`https://host[:port][/path]`,
    the connector's address as the owner entered it); the request's path is
-   appended to it. The guest never names a host. One exception, fixed in
-   code (`connectors.RelayOrigin`, I-1886): a child sealed with
-   `https://api.cloudflare.com` sends the path `/mcp` (and below it) to
-   `https://mcp.cloudflare.com`, Cloudflare's MCP server, which takes the
-   same token.
+   appended to it. The guest never names a host. Two exceptions, fixed in
+   code: a child sealed with `https://api.cloudflare.com` sends `/mcp`
+   (and below it) to `https://mcp.cloudflare.com` (`connectors.RelayOrigin`,
+   I-1886); a `sigv4` child sends `/mcp` (and below it) to
+   `https://aws-mcp.<region>.api.aws` and any other path to the validated
+   AWS service host named by `Repose-AWS-Target` (`connectors.AWSUpstreamHost`,
+   I-1936).
 8. The dial goes through `internal/api/notify/egress.go`'s public-only
    dialer (I-444, I-1858), unchanged; no redirect is followed (a 3xx goes
    back as it came); TLS against the public CAs.
 9. Every `Authorization`, `Cookie`, `Proxy-*` and `Repose-*` header from
-   the guest is dropped (the placeholder `repose-connector` with it), and
-   the child's `inject` header is set to `fmt` with `token`.
+   the guest is dropped (the placeholder `repose-connector` with it). For
+   an `inject` child, the child's `inject` header is set to `fmt` with
+   `token`; for a `sigv4` child, guest `X-Amz-Date`, `X-Amz-Security-Token`,
+   `X-Amz-Content-Sha256`, `X-Amz-Credential`, `X-Amz-Signature` and
+   `X-Amz-Signedheaders` headers are also dropped and the proxy signs the
+   request with AWS Signature Version 4 using the sealed STS credentials.
 10. The answer is rewritten (below) and streamed unbuffered.
 
 A failed check answers the agent-facing error of

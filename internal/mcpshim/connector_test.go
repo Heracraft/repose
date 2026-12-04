@@ -648,49 +648,25 @@ func TestConnectorShimAWSRoleRefused(t *testing.T) {
 	}
 }
 
-// TestConnectorShimAWSCredentialsFile (DECISIONS I-1914): an AWS grant's
-// server starts once the credentials the api assumed are there, with no
-// token file; with neither, the grant reads as pending.
-func TestConnectorShimAWSCredentialsFile(t *testing.T) {
-	fastConn(t)
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	sts := filepath.Join(dir, "sts")
-	if err := os.WriteFile(sts, []byte("ok"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("REPOSE_FAKE_MCP", "1")
-	t.Setenv("REPOSE_FAKE_STS", sts)
-	old := localFor
-	localFor = func(k connectors.Kind) *connectors.Local {
-		return &connectors.Local{Command: exe, Args: []string{"-test.run=^$"}}
-	}
-	t.Cleanup(func() { localFor = old })
+// TestConnectorShimAWSRelayed (DECISIONS I-1936): an AWS connector uses
+// TransportRelay with no credentials file on disk, and lists tools from
+// the shipped cache before any grant.
+func TestConnectorShimAWSRelayed(t *testing.T) {
 	p := testPaths(t)
-	_ = os.MkdirAll(filepath.Join(dir, "aws"), 0o755)
-	connFile(t, dir, map[string]connectors.GuestEntry{"aws": {ID: "x", Kind: "aws", Transport: "local", Grant: "live", Scope: "s3:read:logs-bucket",
-		GrantExpires: time.Now().Add(time.Hour).UTC().Format(time.RFC3339), State: "ok"}})
+	dir := t.TempDir()
+	connFile(t, dir, map[string]connectors.GuestEntry{"aws": {ID: "x", Kind: "aws", Transport: "relay", Grant: "none", State: "ok"}})
 	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), "http://127.0.0.1:1", "aws")
 	a.send(initLine)
 	a.next()
-	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
-	call := func(id int) string {
-		a.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"search","arguments":{}}}`, id))
-		for {
-			if l := a.next(); strings.Contains(l, fmt.Sprintf(`"id":%d`, id)) {
-				return l
-			}
-		}
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	l := a.next()
+	if !strings.Contains(l, `"tools":[{`) {
+		t.Fatalf("expected shipped AWS tools before grant: %s", l)
 	}
-	if l := call(1); !strings.Contains(l, `"isError":true`) || !strings.Contains(l, connectors.Message(connectors.ErrGrantPending, "aws", "")) {
-		t.Fatalf("no credential yet: %s", l)
-	}
-	_ = os.WriteFile(filepath.Join(dir, "aws", connectors.AWSCredentialsFile), []byte(`{"Version":1}`), 0o400)
-	if l := call(2); !strings.Contains(l, "found Fleet") {
-		t.Fatalf("with the credentials file: %s", l)
+	a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`)
+	l = a.next()
+	if !strings.Contains(l, `"isError":true`) || !strings.Contains(l, "This machine has no grant for the aws connector.") {
+		t.Fatalf("expected no_grant before grant: %s", l)
 	}
 }
 

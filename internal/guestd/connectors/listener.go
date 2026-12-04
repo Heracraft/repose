@@ -387,6 +387,14 @@ func (h *Handler) relay(w http.ResponseWriter, r *http.Request, e Entry, rest st
 	}
 	out.ContentLength = r.ContentLength
 	copyRequestHeaders(out.Header, r.Header)
+	if connectors.Kind(e.Kind) == connectors.KindAWS {
+		// Extract only the SigV4 credential scope's region and service so
+		// the proxy knows which AWS service endpoint to sign and dial,
+		// while Authorization stays stripped (DECISIONS I-1936).
+		if reg, svc, ok := connectors.ParseSigV4Target(r.Header.Get("Authorization")); ok {
+			out.Header.Set(connectors.HeaderAWSTarget, reg+"/"+svc)
+		}
+	}
 	out.Header.Set(connectors.HeaderSealed, strings.TrimSpace(string(sealed)))
 	// The connector's name, so the proxy's plain errors name it; the proxy
 	// drops it before the upstream and never logs it.

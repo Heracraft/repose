@@ -97,7 +97,14 @@ func (r *Ring) OpenChild(b []byte) (connectors.Child, error) {
 	}
 	// A child the proxy made always passed these; checked again so a
 	// change to the making side cannot widen the request path.
-	if checkOrigin(c.Upstream) != nil || checkInject(c.Inject) != nil {
+	if checkOrigin(c.Upstream) != nil {
+		return c, ErrBadSeal
+	}
+	if c.SigV4 != nil {
+		if checkSigV4(c.SigV4) != nil || c.Inject != (connectors.InjectSpec{}) {
+			return c, ErrBadSeal
+		}
+	} else if checkInject(c.Inject) != nil {
 		return c, ErrBadSeal
 	}
 	return c, nil
@@ -106,6 +113,26 @@ func (r *Ring) OpenChild(b []byte) (connectors.Child, error) {
 // MakeChild builds, MACs and seals a child with the active key. exp is
 // capped at now + 12 h; zero means the cap.
 func (r *Ring) MakeChild(b cpc.Binding, exp int64, upstream string, inj connectors.InjectSpec, now time.Time) (cpc.DeriveResponse, error) {
+	if err := checkInject(inj); err != nil {
+		return cpc.DeriveResponse{}, err
+	}
+	return r.makeChild(b, exp, upstream, inj, nil, now)
+}
+
+// MakeSigV4Child builds, MACs and seals a child holding short-lived AWS
+// STS credentials for SigV4 signing (DECISIONS I-1936).
+func (r *Ring) MakeSigV4Child(b cpc.Binding, exp int64, upstream string, sv *connectors.SigV4Spec, now time.Time) (cpc.DeriveResponse, error) {
+	if err := checkSigV4(sv); err != nil {
+		return cpc.DeriveResponse{}, err
+	}
+	cp := *sv
+	if cp.Partition == "" {
+		cp.Partition = "aws"
+	}
+	return r.makeChild(b, exp, upstream, connectors.InjectSpec{}, &cp, now)
+}
+
+func (r *Ring) makeChild(b cpc.Binding, exp int64, upstream string, inj connectors.InjectSpec, sv *connectors.SigV4Spec, now time.Time) (cpc.DeriveResponse, error) {
 	if b.AccountID == "" || b.ProjectID == "" || b.GuestID == "" || b.ConnectorID == "" || b.GrantID == "" {
 		return cpc.DeriveResponse{}, errors.New("binding needs account, project, guest, connector and grant ids")
 	}
@@ -118,13 +145,10 @@ func (r *Ring) MakeChild(b cpc.Binding, exp int64, upstream string, inj connecto
 	if err := checkOrigin(upstream); err != nil {
 		return cpc.DeriveResponse{}, err
 	}
-	if err := checkInject(inj); err != nil {
-		return cpc.DeriveResponse{}, err
-	}
 	k := r.Active()
 	c := connectors.Child{V: connectors.PayloadVersion, Class: connectors.ClassChild, SID: uuid.Must(uuid.NewV7()).String(),
 		ConnectorID: b.ConnectorID, AccountID: b.AccountID, ProjectID: b.ProjectID, GuestID: b.GuestID, GrantID: b.GrantID,
-		Exp: exp, Upstream: upstream, Inject: inj, KID: k.ID}
+		Exp: exp, Upstream: upstream, Inject: inj, SigV4: sv, KID: k.ID}
 	mac, err := k.MACChild(c)
 	if err != nil {
 		return cpc.DeriveResponse{}, err
@@ -186,6 +210,19 @@ func checkInject(in connectors.InjectSpec) error {
 	}
 	if in.Token == "" || strings.ContainsAny(in.Token+in.Fmt, "\r\n\x00") {
 		return errors.New("inject token is empty or has a line break")
+	}
+	return nil
+}
+
+func checkSigV4(sv *connectors.SigV4Spec) error {
+	if sv == nil || sv.AccessKeyID == "" || sv.SecretAccessKey == "" {
+		return errors.New("sigv4 needs access key and secret key")
+	}
+	if strings.ContainsAny(sv.AccessKeyID+sv.SecretAccessKey+sv.SessionToken, "\r\n\x00") {
+		return errors.New("sigv4 credential has a line break")
+	}
+	if !connectors.ValidAWSRegion(sv.Region) || !connectors.ValidAWSPartition(sv.Partition) {
+		return errors.New("sigv4 region or partition is not valid")
 	}
 	return nil
 }

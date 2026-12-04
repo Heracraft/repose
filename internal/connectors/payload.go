@@ -29,6 +29,17 @@ type InjectSpec struct {
 	Token  string `json:"token"`
 }
 
+// SigV4Spec holds short-lived AWS credentials inside a sealed child so
+// the connector proxy signs AWS API and MCP requests off the machine
+// (DECISIONS I-1936). It exists only inside a sealed box.
+type SigV4Spec struct {
+	AccessKeyID     string `json:"access_key_id"`
+	SecretAccessKey string `json:"secret_access_key"`
+	SessionToken    string `json:"session_token,omitempty"`
+	Region          string `json:"region"`
+	Partition       string `json:"partition,omitempty"` // aws, aws-cn, aws-us-gov; default aws
+}
+
 // Parent is a connector's long-lived credential, sealed by the api to the
 // proxy's public key (DECISIONS I-1838). It never leaves the api and the
 // proxy. Mint carries what minting needs (for Grafana, the service
@@ -59,6 +70,7 @@ type Child struct {
 	Exp         int64      `json:"exp"`
 	Upstream    string     `json:"upstream"`
 	Inject      InjectSpec `json:"inject"`
+	SigV4       *SigV4Spec `json:"sigv4,omitempty"`
 	KID         string     `json:"kid"`
 	MAC         string     `json:"mac,omitempty"`
 }

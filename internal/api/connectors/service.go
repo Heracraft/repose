@@ -485,6 +485,13 @@ func (s *Service) Check(ctx context.Context, userID uuid.UUID, name string) (*Vi
 		if _, err := s.Pool.Exec(ctx, `update connectors set status = 'ok', status_reason = null, status_at = case when status <> 'ok' then now() else status_at end, notified_at = null, checked_at = now(), mcp_cache = coalesce($2, mcp_cache), mcp_off = $3 where id = $1`, r.ID, nullJSON(cache), cres.mcpOff); err != nil {
 			return nil, err
 		}
+		if r.Status == cn.StatusBroken {
+			if pend, err := s.liveGrants(ctx, "g.connector_id = $1 and g.pending_reason is not null", r.ID); err == nil {
+				for _, g := range pend {
+					s.makeCredential(ctx, g)
+				}
+			}
+		}
 		if cres.mcpOff != r.MCPOff || r.Status == cn.StatusBroken {
 			// MCP turned on or off at the provider: machines gain or lose
 			// the entry. A broken connector that works again reaches

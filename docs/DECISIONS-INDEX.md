@@ -10,7 +10,7 @@ entry marked superseded, amended or reversed has a later entry that says so,
 and the later entry wins. The entry text is the decision; a title here is a
 pointer, not a summary.
 
-1276 entries.
+1277 entries.
 
 ## Scope
 
@@ -1297,7 +1297,7 @@ pointer, not a summary.
 - **I-1908** App mode's grant of a machine's own repository is recorded and shown as automatic, never as a standing grant, and each account can turn it off (the owner, 2026-12-02) — amended by I-1910; L40690
 - **I-1910** App mode's automatic GitHub grant is a machine's first hour; after it an agent's ask for its own repository is granted at once; an asked grant lasts 1 hour by default; the history shows one row per machine run (the owner, 2026-12-02) — L40699
 - **I-1912** A grant may name less than a preset: comma-joined `product:access[:resource]` parts, and a Cloudflare grant then holds only those products, DNS on the zones it names (the owner, 2026-12-02) — amended by I-1916; L40708
-- **I-1914** An AWS grant gets credentials the api assumed, never the federation token; a narrow AWS scope is a session policy on the role it rides on (the owner, 2026-12-02) — amended by I-1930; L40717
+- **I-1914** An AWS grant gets credentials the api assumed, never the federation token; a narrow AWS scope is a session policy on the role it rides on (the owner, 2026-12-02) — amended by I-1930; amended by I-1936; L40717
 - **I-1916** A narrow grant refused by its provider is checked but never minted again: the refusal is its scope's (2026-12-02) — L40724
 - **I-1918** A temporary machine made in a checkout reaches that checkout's GitHub repository as any machine does: the project keeps the remote as `checkout_remote` (the owner, 2026-12-03: "yes if there's a repo") — L40729
 - **I-1920** The landing's section 01 is four separate cards with the owner's copy, each with a picture over its title, two across from 960px wide; the hero screenshots show one paused machine and two frozen ones (the owner, 2026-12-02 and 2026-12-03) — L40734
@@ -1308,3 +1308,4 @@ pointer, not a summary.
 - **I-1928** A checkout Polar fails answers 502 `payments_down` with "Payments are down. Try again in a few minutes.", and the first failure in an hour alerts the operator through Grafana (`CheckoutFailing`) (ENG-324, 2026-12-03) — L40766
 - **I-1926** Browser notifications are a channel like the others: standard Web Push from the dashboard, one row per browser in `push_subscriptions`, the payload encrypted to the browser and signed with a VAPID key the api reads from `WEBPUSH_VAPID_PRIVATE_KEY` (the owner, 2026-12-03: "we should probably build web push notifications too") — L40772
 - **I-1934** A frozen machine holds none of the plan's memory, and its wake passes the start's memory gate (the owner, 2026-12-03, "yes 1", on the conductor's proposal; ENG-372) — L40783
+- **I-1936** An AWS grant never puts credentials on the machine: the api assumes the role and seals the short-lived STS keys in the connector proxy, which signs AWS MCP and CLI/SDK calls with SigV4 (the owner, 2026-12-04) — L40791
