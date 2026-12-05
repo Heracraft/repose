@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "agents": {
+    "agy": {
+      "user": {
+        "bar": {
+          "serverUrl": "https://bar.example/mcp"
+        },
+        "baz": {
+          "serverUrl": "https://baz.example/mcp"
+        }
+      }
+    },
+    "claude": {
+      "user": {
+        "bar": {
+          "type": "http",
+          "url": "https://bar.example/mcp"
+        },
+        "baz": {
+          "type": "http",
+          "url": "https://baz.example/mcp"
+        },
+        "foo": {
+          "headers": {
+            "A": "${FOO_T}"
+          },
+          "type": "http",
+          "url": "https://foo.example/mcp"
+        }
+      }
+    },
+    "codex": {
+      "user": {
+        "bar": {
+          "url": "https://bar.example/mcp"
+        },
+        "baz": {
+          "url": "https://baz.example/mcp"
+        },
+        "foo": {
+          "env_http_headers": {
+            "A": "FOO_T"
+          },
+          "url": "https://foo.example/mcp"
+        }
+      }
+    },
+    "gemini": {
+      "user": {
+        "bar": {
+          "type": "http",
+          "url": "https://bar.example/mcp"
+        },
+        "baz": {
+          "type": "http",
+          "url": "https://baz.example/mcp"
+        },
+        "foo": {
+          "headers": {
+            "A": "${FOO_T}"
+          },
+          "type": "http",
+          "url": "https://foo.example/mcp"
+        }
+      }
+    },
+    "opencode": {},
+    "pi": {
+      "user": {
+        "bar": {
+          "url": "https://bar.example/mcp"
+        },
+        "baz": {
+          "url": "https://baz.example/mcp"
+        },
+        "foo": {
+          "headers": {
+            "A": "${FOO_T}"
+          },
+          "url": "https://foo.example/mcp"
+        }
+      }
+    }
+  }
+}

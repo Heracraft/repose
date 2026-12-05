@@ -1,0 +1,26 @@
+{
+  "fallbackText": "todo-app: claude is done: Login survives a token refresh. git fetch repose fix-auth",
+  "cardsV2": [
+    {
+      "cardId": "repose",
+      "card": {
+        "header": {
+          "title": "todo-app",
+          "subtitle": "claude is done"
+        },
+        "sections": [
+          {
+            "widgets": [
+              {
+                "textParagraph": {
+                  "text": "Login survives a token refresh. git fetch repose fix-auth"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
+threadKey: e-01a0c14a-0000-7000-8000-0000000000ac

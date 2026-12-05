@@ -1,0 +1,26 @@
+{
+  "fallbackText": "todo-app: claude says: Deploy to staging is green.",
+  "cardsV2": [
+    {
+      "cardId": "repose",
+      "card": {
+        "header": {
+          "title": "todo-app",
+          "subtitle": "claude says"
+        },
+        "sections": [
+          {
+            "widgets": [
+              {
+                "textParagraph": {
+                  "text": "Deploy to staging is green."
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
+threadKey: e-01a0c14a-0000-7000-8000-0000000000aa
