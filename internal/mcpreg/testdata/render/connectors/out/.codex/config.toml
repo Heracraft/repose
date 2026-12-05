@@ -1,0 +1,16 @@
+[mcp_servers.aws]
+command = "repose-mcp"
+args = ["connector", "aws"]
+
+[mcp_servers.coolify-read]
+command = "repose-mcp"
+args = ["connector", "coolify-read"]
+
+[mcp_servers.dash]
+command = "repose-mcp"
+args = ["connector", "coolify"]
+
+[mcp_servers.grafana]
+command = "repose-mcp"
+args = ["run", "grafana"]
+startup_timeout_sec = 60

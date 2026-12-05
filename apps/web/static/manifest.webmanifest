@@ -1,0 +1,10 @@
+{
+	"name": "repose",
+	"short_name": "repose",
+	"start_url": "/projects",
+	"scope": "/",
+	"display": "standalone",
+	"background_color": "#fafafa",
+	"theme_color": "#fafafa",
+	"icons": [{ "src": "/favicon.png", "sizes": "128x128", "type": "image/png" }]
+}

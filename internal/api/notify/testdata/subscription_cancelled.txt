@@ -1,0 +1,10 @@
+Your plan ends on 27 October 2026 at 14:00 UTC
+
+Solo stays on until then, and your machines run until then. At that point they stop.
+
+Snapshots are kept 30 days after that. You can resume the plan before it ends.
+
+Resume the plan: https://repose.run/billing
+
+--
+repose. Open the dashboard: https://repose.run

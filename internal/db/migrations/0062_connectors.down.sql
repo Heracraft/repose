@@ -1,0 +1,16 @@
+alter table questions drop column if exists grant_op_id;
+alter table questions drop column if exists grant_duration_s;
+alter table questions drop column if exists grant_scope;
+alter table questions drop column if exists grant_connector_id;
+update questions set state = 'cancelled' where state in ('no_connector', 'duplicate');
+alter table questions drop constraint if exists questions_state;
+alter table questions add constraint questions_state check (state in ('pending','answered','cancelled','expired','no_channel'));
+drop table if exists connector_egress;
+drop table if exists connector_seals;
+drop table if exists connector_children;
+drop table if exists connector_grants;
+drop table if exists connector_standing;
+drop table if exists connector_projects;
+drop table if exists connectors;
+drop table if exists connector_proxy_keys;
+alter table users drop column if exists connectors_enabled;

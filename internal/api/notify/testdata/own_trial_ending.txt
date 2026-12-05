@@ -1,0 +1,10 @@
+Your Own hardware trial ends soon
+
+Your trial ends on 14 December 2026 at 14:00 UTC. Then the machines running on your hosts are snapshotted and stopped, and nothing is deleted.
+
+Choose Own hardware before then to keep them running: $10.00 a month for any number of hosts, with the first charge on the day the trial ends.
+
+Your plan: https://repose.run/billing
+
+--
+repose. Open the dashboard: https://repose.run

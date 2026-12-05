@@ -1,0 +1,41 @@
+{
+  "fallbackText": "todo-app: Your machines were stopped: a payment failed\nYour payment has been failing for three days, so todo-app was snapshotted and stopped.",
+  "cardsV2": [
+    {
+      "cardId": "repose",
+      "card": {
+        "header": {
+          "title": "todo-app",
+          "subtitle": "Your machines were stopped: a payment failed"
+        },
+        "sections": [
+          {
+            "widgets": [
+              {
+                "textParagraph": {
+                  "text": "Your payment has been failing for three days, so todo-app was snapshotted and stopped."
+                }
+              },
+              {
+                "buttonList": {
+                  "buttons": [
+                    {
+                      "text": "Your plan",
+                      "type": "OUTLINED",
+                      "onClick": {
+                        "openLink": {
+                          "url": "https://repose.run/billing"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
+threadKey: e-01a0c14a-0000-7000-8000-0000000000aa

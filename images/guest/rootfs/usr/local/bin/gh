@@ -1,0 +1,12 @@
+#!/bin/sh
+# Route gh's api.github.com calls through guestd's loopback CONNECT proxy
+# when a multi-org GitHub grant is active (github-proxy-ca.pem present).
+# Zero argument parsing; user overrides (GH_TOKEN, GITHUB_TOKEN, HTTPS_PROXY)
+# bypass the proxy untouched.
+if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ] && \
+   [ -z "${HTTPS_PROXY:-}" ] && [ -z "${https_proxy:-}" ] && \
+   [ -s /run/repose/connectors/github-proxy-ca.pem ]; then
+  export HTTPS_PROXY="http://127.0.0.1:9228"
+  export SSL_CERT_FILE="/run/repose/connectors/github-proxy-ca.pem"
+fi
+exec /usr/bin/gh "$@"
