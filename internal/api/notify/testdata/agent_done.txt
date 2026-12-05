@@ -1,0 +1,12 @@
+todo-app: claude is done
+claude · main · 28 Sep 18:30 UTC
+
+Billing export is in place: 14 tests pass, committed on branch export.
+Look at docs/export.md first.
+
+Attach from your laptop
+  repose attach --project todo-app
+
+--
+repose. Open the dashboard: https://repose.run
+About agents on your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

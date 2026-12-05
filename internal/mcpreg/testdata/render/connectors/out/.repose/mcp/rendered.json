@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "agents": {
+    "agy": {
+      "user": {
+        "aws": {
+          "args": [
+            "connector",
+            "aws"
+          ],
+          "command": "repose-mcp"
+        },
+        "coolify-read": {
+          "args": [
+            "connector",
+            "coolify-read"
+          ],
+          "command": "repose-mcp"
+        },
+        "dash": {
+          "args": [
+            "connector",
+            "coolify"
+          ],
+          "command": "repose-mcp"
+        },
+        "grafana": {
+          "args": [
+            "run",
+            "grafana"
+          ],
+          "command": "repose-mcp"
+        }
+      }
+    },
+    "claude": {
+      "user": {
+        "coolify-read": {
+          "args": [
+            "connector",
+            "coolify-read"
+          ],
+          "command": "repose-mcp",
+          "type": "stdio"
+        },
+        "dash": {
+          "args": [
+            "connector",
+            "coolify"
+          ],
+          "command": "repose-mcp",
+          "type": "stdio"
+        },
+        "grafana": {
+          "args": [
+            "-y",
+            "my-grafana-mcp"
+          ],
+          "command": "npx"
+        }
+      }
+    },
+    "codex": {
+      "user": {
+        "aws": {
+          "args": [
+            "connector",
+            "aws"
+          ],
+          "command": "repose-mcp"
+        },
+        "coolify-read": {
+          "args": [
+            "connector",
+            "coolify-read"
+          ],
+          "command": "repose-mcp"
+        },
+        "dash": {
+          "args": [
+            "connector",
+            "coolify"
+          ],
+          "command": "repose-mcp"
+        },
+        "grafana": {
+          "args": [
+            "run",
+            "grafana"
+          ],
+          "command": "repose-mcp",
+          "startup_timeout_sec": 60
+        }
+      }
+    },
+    "gemini": {
+      "user": {
+        "aws": {
+          "args": [
+            "connector",
+            "aws"
+          ],
+          "command": "repose-mcp"
+        },
+        "coolify-read": {
+          "args": [
+            "connector",
+            "coolify-read"
+          ],
+          "command": "repose-mcp"
+        },
+        "dash": {
+          "args": [
+            "connector",
+            "coolify"
+          ],
+          "command": "repose-mcp"
+        },
+        "grafana": {
+          "args": [
+            "-y",
+            "my-grafana-mcp"
+          ],
+          "command": "npx"
+        }
+      }
+    },
+    "opencode": {
+      "user": {
+        "aws": {
+          "command": [
+            "repose-mcp",
+            "connector",
+            "aws"
+          ],
+          "type": "local"
+        },
+        "coolify-read": {
+          "command": [
+            "repose-mcp",
+            "connector",
+            "coolify-read"
+          ],
+          "type": "local"
+        },
+        "dash": {
+          "command": [
+            "repose-mcp",
+            "connector",
+            "coolify"
+          ],
+          "type": "local"
+        },
+        "grafana": {
+          "command": [
+            "npx",
+            "-y",
+            "my-grafana-mcp"
+          ],
+          "type": "local"
+        }
+      }
+    },
+    "pi": {
+      "user": {
+        "aws": {
+          "args": [
+            "connector",
+            "aws"
+          ],
+          "command": "repose-mcp"
+        },
+        "coolify-read": {
+          "args": [
+            "connector",
+            "coolify-read"
+          ],
+          "command": "repose-mcp"
+        },
+        "dash": {
+          "args": [
+            "connector",
+            "coolify"
+          ],
+          "command": "repose-mcp"
+        },
+        "grafana": {
+          "args": [
+            "-y",
+            "my-grafana-mcp"
+          ],
+          "command": "npx"
+        }
+      }
+    }
+  }
+}

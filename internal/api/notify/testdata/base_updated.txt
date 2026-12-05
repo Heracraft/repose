@@ -1,0 +1,10 @@
+todo-app: base updated
+
+Platform base 2026.09.27.1 is running on this machine.
+
+Attach from your laptop
+  repose attach --project todo-app
+
+--
+repose. Open the dashboard: https://repose.run
+About agents on your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

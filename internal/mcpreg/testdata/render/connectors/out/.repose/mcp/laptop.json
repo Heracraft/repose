@@ -1,0 +1,3 @@
+{"version":1,"user":{
+ "dash":{"type":"http","url":"https://DASH.example.com/mcp/","headers":{"Authorization":"Bearer ${COOLIFY_TOKEN}"}},
+ "grafana":{"command":"npx","args":["-y","my-grafana-mcp"]}}}

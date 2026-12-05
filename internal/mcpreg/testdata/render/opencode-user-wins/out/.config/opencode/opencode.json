@@ -1,0 +1,1 @@
+{"mcp":{"servers":{"baz":{"type":"local","command":["my-baz"]}},"foo":{"type":"local","command":["my-mcp"]}}}

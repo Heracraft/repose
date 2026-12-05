@@ -1,0 +1,241 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"os"
+
+	"github.com/spf13/cobra"
+)
+
+// newHostCmd is `repose host` (DECISIONS I-1370): the hardware of the
+// user's own that their projects run on. `host`, singular, because the
+// plan sells one and every line reads about one machine.
+func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
+	root := &cobra.Command{
+		Use:   "host",
+		Short: "Add hardware of your own, list it or take it off",
+		Long: "A Linux x86 box or a Mac mini of yours joins your account as a host, and\n" +
+			"from then on your projects run on it instead of repose's servers. Alone,\n" +
+			"list them.\n\n" +
+			"Snapshots of the machines on it stay on its disk, so a dead disk loses them.",
+		Example: "  repose host add\n" +
+			"  repose host ls\n" +
+			"  repose host rm box",
+		SuggestFor: []string{"hosts", "hardware", "machine"},
+	}
+
+	var join, joinFile string
+	add := &cobra.Command{
+		Use:   "add [NAME]",
+		Short: "Add a machine of your own",
+		Long: "Add a machine of yours. On a Linux x86 box it prints, on stdout alone so\n" +
+			"it pipes, the installer to run there as root; the token it needs, which\n" +
+			"works once, goes in a file only you can read. On a Mac with Apple silicon\n" +
+			"it installs repose here and waits for the Mac to join your account: hostd,\n" +
+			"which starts when the Mac boots, before anyone logs in, and runs each\n" +
+			"machine as a virtual machine of its own; sudo asks for your password once\n" +
+			"to install it. Anywhere else it prints the one step to run on the machine\n" +
+			"being added. Without NAME, repose names it.\n\n" +
+			"https://repose.run/docs/own-hardware has what the machine needs first.",
+		Example: "  repose host add                          # on the box or Mac being added\n" +
+			"  repose host add box\n" +
+			"  repose host add --join-file ~/join.txt   # on a Mac, step made elsewhere\n" +
+			"  pbpaste | repose host add --join -       # the same, from the clipboard",
+		Args: argsN(0, 1, "at most one NAME"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			name := ""
+			if len(args) == 1 {
+				name = args[0]
+			}
+			if join != "" || joinFile != "" {
+				if name != "" {
+					return cobraUsageError{errors.New("--join takes the argument `repose host add` printed, and no NAME")}
+				}
+				argument, err := readJoinArgument(join, joinFile, cmd.InOrStdin())
+				if err != nil {
+					return err
+				}
+				return macHostInstall(cmd.Context(), e, argument, "", joinFile)
+			}
+			if name != "" {
+				if err := checkHostName(name); err != nil {
+					return err
+				}
+			}
+			// A Mac that cannot be a host says so before a login makes
+			// an account for it (I-1750).
+			if onAppleSilicon() {
+				if err := macHostCanInstall(); err != nil {
+					return err
+				}
+			}
+			// A new user's first command may be this one, on the box
+			// that becomes the host (I-1750).
+			if again, err := loginFirst(cmd.Context(), e); err != nil {
+				return err
+			} else if again {
+				if e, err = env(); err != nil {
+					return err
+				}
+			}
+			return HostAddCmd(cmd.Context(), e, name)
+		},
+	}
+	add.Flags().BoolVar(&g.json, "json", false, "print the host as JSON; the join argument goes to a file, never to the output")
+	add.Flags().StringVar(&join, "join", "", "install on this Mac with the `argument` that repose host add printed elsewhere; `-` reads it from standard input")
+	add.Flags().StringVar(&joinFile, "join-file", "", "install on this Mac with the argument in `PATH`, which keeps it off the command line")
+
+	// `host run` was what design 1's launchd job ran (I-1376). A lab Mac
+	// that still has that job runs this binary at every login; it says
+	// once, in the job's log, that the appliance no longer runs and how to
+	// take it off, and waits for launchd's SIGTERM rather than exit and be
+	// started again every ten seconds (its plist has KeepAlive). Kept one
+	// release after the rest of design 1 went (I-1776).
+	run := &cobra.Command{
+		Use:    "run",
+		Short:  "What the Mac appliance an earlier repose installed ran; it no longer runs anything",
+		Hidden: true,
+		Args:   cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, _ = fmt.Fprintln(cmd.ErrOrStderr(), d1LeftLine)
+			// Only launchd's job on a Mac needs the wait; anywhere else
+			// nothing will send the signal (rv-cli P3-8).
+			if onAppleSilicon() {
+				<-cmd.Context().Done()
+			}
+			return nil
+		},
+	}
+
+	var listQuiet bool
+	list := &cobra.Command{
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List your own hardware",
+		Long: "List the hardware you have added: its state, memory, how many of your\n" +
+			"machines run on it and when it last spoke to repose.",
+		Args: noArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if listQuiet && g.json {
+				return cobraUsageError{errQuietAndJSON}
+			}
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			e.Quiet = listQuiet
+			return HostLsCmd(cmd.Context(), e)
+		},
+	}
+	list.Flags().BoolVar(&g.json, "json", false, "print every field of every host as JSON")
+	list.Flags().BoolVarP(&listQuiet, "quiet", "q", false, "print the hosts' names alone")
+
+	var yes, local bool
+	rm := &cobra.Command{
+		Use:        "rm [NAME]",
+		Aliases:    []string{"remove"},
+		SuggestFor: []string{"delete", "retire"},
+		Short:      "Take your hardware off your account",
+		Long: "Take NAME off your account, after one question, which says how many\n" +
+			"snapshots are kept on it: removing the host deletes them, and repose has\n" +
+			"no copy. A host that is answering and still holds machines is refused;\n" +
+			"`repose rm` them first. One that has stopped answering is removed with\n" +
+			"its machines. For a Linux box it prints the line that takes repose off\n" +
+			"the box; on the Mac that is NAME, repose is removed from it too. --local\n" +
+			"touches nothing on your account: it prints that line on a Linux box and\n" +
+			"removes repose from this Mac.",
+		Args: argsN(0, 1, "one NAME, or --local"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			name := ""
+			if len(args) == 1 {
+				name = args[0]
+				// A bad name is refused before the question (review-cli).
+				if err := checkHostName(name); err != nil {
+					return err
+				}
+			}
+			if name == "" && !local {
+				return cobraUsageError{errors.New("rm takes one NAME, or --local")}
+			}
+			if name == "" && !onAppleSilicon() {
+				// Nothing is removed off a Mac, so nothing is asked.
+				return HostRmLocalCmd(cmd.Context(), e, true, nil)
+			}
+			var confirm func(string) (bool, error)
+			if !yes {
+				if !canPrompt(os.Stdin) {
+					// Refused before the connect, as `repose rm` does.
+					what := name
+					if what == "" {
+						what = "repose on this Mac"
+					}
+					return exitf(ExitUsage, "Removing %s needs a confirmation; pass --yes to skip it.", what)
+				}
+				confirm = func(prompt string) (bool, error) { return askYesNo(cmd.Context(), prompt, false, "removing") }
+			}
+			if name == "" {
+				return HostRmLocalCmd(cmd.Context(), e, yes, confirm)
+			}
+			return HostRmCmd(cmd.Context(), e, name, yes, confirm)
+		},
+	}
+	rm.Flags().BoolVarP(&yes, "yes", "y", false, "skip the confirmation")
+	rm.Flags().BoolVar(&local, "local", false, "nothing on your account: on a Linux host, print the installer's uninstall line; on a Mac, remove repose from it, every machine's disk included")
+
+	var restartYes, restartForce bool
+	restart := &cobra.Command{
+		Use:   "restart",
+		Short: "Restart this Mac, keeping every machine's memory",
+		Long: "Park every machine on this Mac, each one's memory saved to a file, then\n" +
+			"restart the Mac; when you log in again the machines come back where they\n" +
+			"were. A machine that cannot be parked stops the restart, and the parked\n" +
+			"ones run again; --force restarts anyway, and those machines start fresh.",
+		Args: noArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			// Off a Mac it says so before it asks anything (review-cli).
+			if !onMac() {
+				return exitf(ExitUsage, "repose host restart runs on the Mac it restarts.")
+			}
+			if !restartYes {
+				if !canPrompt(os.Stdin) {
+					return exitf(ExitUsage, "Restarting this Mac needs a confirmation; pass --yes to skip it.")
+				}
+				ok, err := askYesNo(cmd.Context(), "Restart this Mac? Its machines keep their memory; save your work in its own apps first, since it may restart without waiting for them.", false, "restarting")
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return exitf(ExitGeneric, "Nothing restarted.")
+				}
+			}
+			return HostRestartCmd(cmd.Context(), e, restartForce)
+		},
+	}
+	restart.Flags().BoolVar(&g.json, "json", false, "print each machine's park as JSON before the restart; the line goes to stderr")
+	restart.Flags().BoolVarP(&restartYes, "yes", "y", false, "skip the confirmation")
+	restart.Flags().BoolVar(&restartForce, "force", false, "restart even if a machine could not be parked; it starts fresh")
+
+	root.AddCommand(add, run, list, rm, restart)
+	bareRuns(root, list)
+	return root
+}
+
+// d1LeftLine is what design 1's leftover launchd job prints (I-1776):
+// the appliance does not run, and the CLI no longer removes it.
+const d1LeftLine = "The appliance an earlier repose installed on this Mac no longer runs. To remove it, with its machines and snapshots, run:\n" +
+	"  launchctl bootout gui/$(id -u)/run.repose.appliance; sudo launchctl bootout system/run.repose.appliance; pkill -x vfkit\n" +
+	"  sudo rm -f /Library/LaunchDaemons/run.repose.appliance.plist; rm -f ~/Library/LaunchAgents/run.repose.appliance.plist\n" +
+	"  rm -rf ~/Library/Application\\ Support/repose ~/Library/Logs/repose"

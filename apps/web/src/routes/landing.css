@@ -1,0 +1,1355 @@
+/*
+ * The landing's layout (Herakraft UI): one ruled sheet on a 12-column grid.
+ * The sheet is the frame's content box outset by --edge, half the column gap
+ * from 1200px, so every vertical rule stands 16px from the text beside it.
+ * Bands stack with no gap: each opens on a full-bleed rule and ends on the
+ * next one.
+ */
+
+:root:has(main.landing) {
+	overflow-x: clip;
+}
+:root:has(main.landing) body {
+	overflow-x: clip;
+}
+.landing {
+	--band-y: 2.25rem;
+	--head-gap: 1.375rem;
+	--col-gap: 2rem;
+	--item-gap: 1.25rem;
+	--edge: var(--frame-x);
+	--in: calc(var(--col-gap) / 2);
+	--rule-band: var(--hk-border);
+	--rule-in: var(--hk-hairline);
+	--field-y: 2rem;
+}
+@media (max-width: 639.98px) {
+	.landing {
+		--shot-h: 17.5rem;
+	}
+}
+@media (min-width: 768px) {
+	.landing {
+		--band-y: 2.75rem;
+		--head-gap: 1.625rem;
+		--field-y: 2.5rem;
+	}
+}
+@media (min-width: 1024px) {
+	.landing {
+		--band-y: 3.5rem;
+		--head-gap: 1.875rem;
+		--field-y: 3.25rem;
+		--shot-h: 21.75rem;
+	}
+}
+@media (min-width: 1200px) {
+	.landing {
+		--edge: calc(var(--col-gap) / 2);
+	}
+}
+
+/* ---------- Bands, rails and crosses ---------- */
+
+.landing .band {
+	position: relative;
+	isolation: isolate;
+	padding-block: var(--band-y) 0;
+}
+.landing .band.band--wheel {
+	padding-block: 0;
+}
+.landing .band + .band {
+	border-top: 1px solid;
+	border-image: linear-gradient(var(--rule-band), var(--rule-band)) 1 / 1px 0 0 / 0 100vw;
+}
+@media (min-width: 1200px) {
+	.landing .band:not(.band--dark):not(.band--wheel)::before {
+		content: '';
+		position: absolute;
+		inset: 0 calc(-1 * var(--edge) - 1px);
+		z-index: -1;
+		border-inline: 1px solid var(--rule-band);
+		pointer-events: none;
+	}
+	.landing .band:not(.band--dark) + .band:not(.band--dark)::after,
+	:root:has(main.landing) .site-footer > .frame::after,
+	:root:has(main.landing) .site-footer .bottom::before {
+		content: '';
+		position: absolute;
+		top: -5px;
+		left: calc(-1 * var(--edge) - 5px);
+		right: calc(-1 * var(--edge) - 5px);
+		z-index: 1;
+		height: 9px;
+		background:
+			linear-gradient(var(--hk-text-4), var(--hk-text-4)) 4px 0 / 1px 9px no-repeat,
+			linear-gradient(var(--hk-text-4), var(--hk-text-4)) 0 4px / 9px 1px no-repeat,
+			linear-gradient(var(--hk-text-4), var(--hk-text-4)) right 4px top 0 / 1px 9px no-repeat,
+			linear-gradient(var(--hk-text-4), var(--hk-text-4)) right 0 top 4px / 9px 1px no-repeat;
+		pointer-events: none;
+	}
+}
+
+/* ---------- The header and footer, on the landing ---------- */
+
+:root:has(main.landing) .site-header {
+	background: var(--hk-bg);
+	backdrop-filter: none;
+	-webkit-backdrop-filter: none;
+}
+:root:has(main.landing) .site-footer {
+	padding-block: 0;
+	border-top-color: var(--hk-border);
+}
+:root:has(main.landing) .site-footer > .frame {
+	--edge: var(--frame-x);
+	position: relative;
+	padding-block: 2.75rem 1.75rem;
+}
+:root:has(main.landing) .site-footer .bottom {
+	position: relative;
+	margin-top: 2rem;
+	margin-inline: calc(-1 * var(--edge));
+	padding: 1.25rem var(--edge) 0;
+	border-top-color: var(--hk-hairline);
+}
+@media (min-width: 1200px) {
+	:root:has(main.landing) .site-footer > .frame {
+		--edge: calc(2rem / 2);
+	}
+	:root:has(main.landing) .site-footer > .frame::before {
+		content: '';
+		position: absolute;
+		inset: 0 calc(var(--frame-x) - var(--edge) - 1px);
+		border-inline: 1px solid var(--hk-border);
+		pointer-events: none;
+	}
+	:root:has(main.landing) .site-footer > .frame::after {
+		left: calc(var(--frame-x) - var(--edge) - 5px);
+		right: calc(var(--frame-x) - var(--edge) - 5px);
+	}
+	:root:has(main.landing) .site-footer .bottom::before {
+		left: -5px;
+		right: -5px;
+	}
+}
+
+/* ---------- Type ---------- */
+
+.landing h1.hk-h1 {
+	max-width: 14.5ch;
+	margin: 0;
+	font-size: clamp(2.125rem, 1.1rem + 3.4vw, 3.25rem);
+	line-height: 1.06;
+	letter-spacing: -0.028em;
+	text-wrap: balance;
+}
+.landing h2.hk-h2 {
+	max-width: 22em;
+	margin: 0;
+	font-size: clamp(1.625rem, 1.15rem + 1.4vw, 2.25rem);
+	line-height: 1.12;
+	letter-spacing: -0.02em;
+	text-wrap: balance;
+}
+.landing :is(h1.hk-h1, h2.hk-h2) .muted {
+	color: var(--hk-text-3);
+}
+.landing .item-title,
+main.landing .own .o-name,
+main.landing .plans .p-name {
+	margin: 0;
+	font-family: var(--hk-font-display);
+	font-size: 1.25rem;
+	font-weight: 400;
+	line-height: 1.75rem;
+	letter-spacing: -0.01em;
+	text-transform: none;
+	color: var(--hk-text);
+}
+.landing .label {
+	margin: 0;
+	font-family: var(--hk-font-mono);
+	font-size: 0.75rem;
+	line-height: 1rem;
+	letter-spacing: 0.06em;
+	font-variant-numeric: tabular-nums;
+	text-transform: uppercase;
+	color: var(--hk-text-3);
+}
+.landing .label .n {
+	display: inline-block;
+	min-width: 2.75em;
+	color: var(--pic-accent);
+}
+/* The numbered section labels (01 Always on, ...) are hidden while the
+   owner tries the page without them; delete this rule to bring them back. */
+.landing p.label.num {
+	display: none;
+}
+.landing span.label {
+	color: var(--pic-accent);
+}
+.landing .copy {
+	margin: 0;
+	max-width: 34rem;
+	font-size: 0.9375rem;
+	line-height: 1.55;
+	color: var(--hk-text-2);
+	text-wrap: pretty;
+}
+.landing :is(.hk-lead, .copy, .pricing-note) code {
+	padding: 0.06em 0.32em;
+	border: 1px solid var(--hk-hairline);
+	border-radius: var(--hk-radius-xs);
+	background: var(--hk-surface-2);
+	font-family: var(--hk-font-mono);
+	font-size: 0.85em;
+	word-spacing: -0.15em;
+	color: var(--hk-text);
+	white-space: nowrap;
+}
+.landing .nw {
+	white-space: nowrap;
+}
+
+/* ---------- Heads ---------- */
+
+.landing .head {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	row-gap: 0.625rem;
+	padding-bottom: var(--head-gap);
+}
+.landing .head > .num {
+	margin-bottom: 0.125rem;
+}
+.landing .head .side {
+	margin-top: 0.25rem;
+}
+.landing .pricing-title {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+}
+.landing .pricing-lead {
+	font-size: 0.875rem;
+	color: var(--hk-text-3);
+	text-wrap: balance;
+}
+@media (min-width: 1024px) {
+	.landing .head {
+		grid-template-columns: repeat(12, minmax(0, 1fr));
+		column-gap: var(--col-gap);
+		align-items: last baseline;
+	}
+	.landing .head > .num {
+		grid-column: 1 / -1;
+	}
+	.landing .head > h2,
+	.landing .head > .pricing-title {
+		grid-column: 1 / 7;
+	}
+	.landing .head > .side {
+		grid-column: 7 / -1;
+		margin-top: 0;
+	}
+	.landing .head--pricing {
+		align-items: end;
+	}
+}
+
+/* ---------- Hero (Asymmetric 12-col split on desktop, crisp stack on mobile) ---------- */
+
+.landing .hero {
+	padding-top: 0;
+}
+/* With its picture, the hero fills the first screen under the site header
+   (57px), its content centred in it. Copy alone stays at its own height. */
+.landing .hero.full {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	min-height: calc(100svh - 57px);
+}
+.landing .hero-grid {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	margin-inline: calc(-1 * var(--edge));
+}
+.landing .hero-top {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	text-align: center;
+	gap: 1.25rem;
+	padding: 2.5rem 0 1.75rem;
+}
+.landing .hero-top-copy {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+}
+.landing .hero-top-copy h1.hk-h1 {
+	max-width: 22ch;
+}
+.landing .hero-top-copy .hk-lead {
+	max-width: 42rem;
+}
+.landing .hero-top-act {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	width: 100%;
+}
+.landing .hero-top-act .hero-act {
+	align-items: center;
+	margin-top: 0;
+}
+.landing .hero-top-act .hero-btns,
+.landing .hero-top-act .hero-meta {
+	justify-content: center;
+}
+@media (min-width: 1024px) {
+	.landing .hero-top {
+		padding: 3rem 0 1.75rem;
+	}
+	.landing .hero-top-copy h1.hk-h1 {
+		max-width: 20ch;
+	}
+}
+.landing .hero-wreck-desktop {
+	display: none;
+}
+.landing .hero-wreck-mobile {
+	display: block;
+	padding-bottom: 1.75rem;
+}
+@media (min-width: 1024px) {
+	.landing .hero-wreck-desktop {
+		display: block;
+	}
+	.landing .hero-wreck-mobile {
+		display: none;
+	}
+}
+.landing .hwm-card {
+	border: 1px solid var(--hk-border);
+	border-radius: 8px;
+	background: var(--hk-surface);
+	overflow: hidden;
+}
+.landing .hwm-row {
+	display: flex;
+	align-items: center;
+	gap: 0.6rem;
+	padding: 0.8rem 0.95rem;
+	border-bottom: 1px solid var(--hk-hairline);
+	font-size: 0.8125rem;
+}
+.landing .hwm-row:last-child {
+	border-bottom: 0;
+}
+.landing .hwm-row--mid {
+	color: var(--hk-text-3);
+}
+.landing .hwm-row--undo {
+	background: var(--hk-bg);
+}
+.landing .hwm-k {
+	font-weight: 500;
+	color: var(--hk-text);
+}
+.landing .hwm-row--mid .hwm-k {
+	color: var(--hk-text-2);
+}
+.landing .hwm-v {
+	margin-left: auto;
+	font-family: var(--hk-font-mono);
+	font-size: 0.75rem;
+	color: var(--hk-text-3);
+}
+.landing .hwm-row--undo .hwm-v {
+	color: var(--pic-accent);
+}
+.landing .hwm-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	flex: none;
+}
+.landing .hwm-dot--ok {
+	background: var(--hk-ok, #2f855a);
+}
+.landing .hwm-dot--err {
+	background: var(--hk-err, #c53030);
+}
+.landing .hwm-dot--acc {
+	background: var(--pic-accent);
+}
+.landing .hero-copy {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	padding: 2rem var(--edge) 1.75rem;
+}
+.landing .hero .hk-lead {
+	max-width: 33rem;
+	margin: 1.125rem 0 0;
+	font-size: 1.0625rem;
+	line-height: 1.55;
+	color: var(--hk-text-2);
+	text-wrap: pretty;
+}
+.landing .hero-act {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 0.75rem;
+	min-width: 0;
+	margin-top: 1.625rem;
+}
+.landing .hero-btns {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.75rem 1.25rem;
+	width: 100%;
+}
+.landing .hero-docs {
+	margin: 0;
+	font-size: 0.9375rem;
+	color: var(--hk-text-2);
+	transition: color var(--hk-dur-fast) var(--hk-ease);
+}
+.landing .hero-docs:hover {
+	color: var(--hk-text);
+}
+.landing .hero-install {
+	min-width: 0;
+	width: 100%;
+	max-width: 100%;
+}
+.landing .hero-install .code-copy {
+	min-height: 2.5rem;
+	min-width: 0;
+	width: 100%;
+	max-width: 100%;
+	padding: 0.375rem 0.5rem 0.375rem 0.75rem;
+}
+@media (min-width: 640px) {
+	.landing .hero-btns {
+		width: auto;
+	}
+	.landing .hero-install {
+		width: fit-content;
+	}
+	.landing .hero-install .code-copy {
+		width: fit-content;
+	}
+	.landing .hero-install .code-copy .line {
+		overflow-x: auto;
+		scrollbar-width: none;
+		white-space: pre;
+		overflow-wrap: normal;
+	}
+	.landing .hero-install .code-copy wbr {
+		display: none;
+	}
+}
+@media (min-width: 1024px) and (max-width: 1199.98px) {
+	.landing .hero-install .code-copy {
+		padding: 0.375rem 0.375rem 0.375rem 0.625rem;
+	}
+	.landing .hero-install .code-copy .line {
+		font-size: 0.75rem;
+	}
+}
+@media (max-width: 639.98px) {
+	.landing .hero-install .code-copy {
+		padding: 0.375rem 0.375rem 0.375rem 0.625rem;
+	}
+	/* Below 640px the install line wraps after `/` at 12px (CodeCopy's
+	   <wbr>), so a phone reads the whole `curl ... | sh` (docs/LANDING.md). */
+	.landing .hero-install .code-copy .line {
+		font-size: 0.75rem;
+	}
+	.landing .hero-btns > .hk-btn {
+		flex: 1 1 auto;
+	}
+	.landing .hero-docs {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25em;
+		min-height: 2.75rem;
+	}
+}
+.landing .hero-meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.125rem 0.5rem;
+	margin: 1rem 0 0;
+	font-size: 0.8125rem;
+	line-height: 1.45;
+	color: var(--hk-text-2);
+}
+@media (max-width: 639.98px) {
+	.landing .hero-meta {
+		font-size: 0.71875rem;
+		gap: 0.125rem 0.3125rem;
+	}
+	.landing .hero-meta .meta-link {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+	}
+	.landing .hero-meta .meta-link::before {
+		content: '';
+		position: absolute;
+		inset: -0.875rem -0.25rem;
+	}
+}
+.landing .hero-meta .sep {
+	color: var(--hk-text-4);
+}
+.landing .hero-meta .meta-link {
+	color: var(--hk-text-2);
+	text-decoration: underline;
+	text-decoration-color: var(--hk-border-strong);
+	text-underline-offset: 3px;
+	transition:
+		color var(--hk-dur-fast) var(--hk-ease),
+		text-decoration-color var(--hk-dur-fast) var(--hk-ease);
+}
+.landing .hero-meta .meta-link:hover {
+	color: var(--hk-text);
+	text-decoration-color: currentColor;
+}
+
+.landing .hero-pane {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 1.5rem var(--edge);
+	border-top: 1px solid var(--rule-in);
+}
+.landing .hero-term {
+	width: 100%;
+	max-width: 39rem;
+}
+
+@media (min-width: 1024px) {
+	.landing .hero-grid {
+		grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+		min-height: clamp(34rem, 66svh, 38rem);
+	}
+	.landing .hero-copy {
+		padding: 3.25rem var(--in) 3.25rem var(--edge);
+	}
+	.landing .hero-pane {
+		border-top: 0;
+		border-left: 1px solid var(--rule-in);
+		padding: 2.75rem var(--edge) 2.75rem var(--in);
+	}
+}
+/* From 1200px the figure takes the wider half, so the picture, not the
+   stage around it, fills the right. */
+@media (min-width: 1200px) {
+	.landing .hero-grid {
+		grid-template-columns: minmax(0, 11fr) minmax(0, 13fr);
+	}
+	.landing .hero-term {
+		max-width: none;
+	}
+}
+
+.landing .swap {
+	display: inline-grid;
+}
+.landing .swap > * {
+	grid-area: 1 / 1;
+	text-align: center;
+}
+.landing .swap > [aria-hidden='true'] {
+	visibility: hidden;
+}
+
+/* ---------- Figures ---------- */
+
+/* Desktop-only column captions aligned over Wreck's 3 panels; mobile renders inline captions per card. */
+
+.landing .band > .fig {
+	--pause-y: 0.5rem;
+	position: relative;
+	margin-inline: calc(-1 * var(--edge));
+	border-top: 1px solid var(--rule-in);
+}
+.landing .fig :is(.pic-frame, .stage) {
+	position: static;
+}
+.landing .band > .fig > .stage {
+	padding: var(--field-y) var(--edge);
+}
+
+/* ---------- The workflow grid (03 Workflow) ---------- */
+
+.landing .cells {
+	--cell-pt: 1.375rem;
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	margin: 0 calc(-1 * var(--edge));
+	padding: 0;
+	list-style: none;
+	border-top: 1px solid var(--rule-in);
+}
+.landing .cells > li {
+	--shot-l: var(--edge);
+	--shot-r: var(--edge);
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+.landing .cells > li + li {
+	border-top: 1px solid var(--rule-in);
+}
+.landing .cells > li > .shot {
+	flex: none;
+	border-top: 0;
+}
+.landing .cell-copy {
+	order: -1;
+	flex: 1;
+	display: flex;
+	flex-direction: column;
+	padding: var(--cell-pt) var(--edge) 1rem;
+}
+.landing .cell-copy > .num {
+	margin-bottom: 0.375rem;
+}
+.landing .cells .item-title {
+	text-wrap: balance;
+}
+.landing .cells .cmd {
+	margin-top: 0.375rem;
+}
+@media (min-width: 1024px) {
+	.landing .cells {
+		--cell-pt: 1.5rem;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+	.landing .cells > li + li {
+		border-top: 0;
+	}
+	.landing .cells > li:nth-child(even) {
+		--shot-l: calc(var(--in) - 1px);
+		border-left: 1px solid var(--rule-in);
+	}
+	.landing .cells > li:nth-child(n + 3) {
+		border-top: 1px solid var(--rule-in);
+	}
+	.landing .cells > li:nth-child(odd) {
+		--shot-r: var(--in);
+	}
+	.landing .cells > li:nth-child(odd) > .cell-copy {
+		padding-right: var(--in);
+	}
+	.landing .cells > li:nth-child(even) > .cell-copy {
+		padding-left: calc(var(--in) - 1px);
+	}
+	.landing .cell-copy {
+		padding-bottom: 1rem;
+	}
+}
+.landing .cmd {
+	margin: 0.375rem 0 0;
+	font-family: var(--hk-font-mono);
+	font-size: 0.8125rem;
+	line-height: 1.25rem;
+	color: var(--hk-text-3);
+}
+@media (max-width: 639.98px) {
+	.landing .cmd {
+		font-size: 0.75rem;
+	}
+}
+
+/* ---------- Links ---------- */
+
+.landing .links {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0 1.125rem;
+	margin: 0;
+}
+.landing .links .hk-more {
+	margin: 0;
+	font-size: 0.875rem;
+	font-weight: 400;
+	color: var(--hk-text-2);
+	transition: color var(--hk-dur-fast) var(--hk-ease);
+}
+.landing .links .hk-more:hover {
+	color: var(--hk-text);
+}
+@media (pointer: coarse), (max-width: 639.98px) {
+	.landing .links .hk-more {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25em;
+		min-height: 2.75rem;
+	}
+}
+
+/* ---------- Ruled rows: steps ---------- */
+
+.landing .ruled {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+.landing .steps {
+	margin-inline: calc(-1 * var(--edge));
+}
+.landing .steps > li {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	border-top: 1px solid var(--rule-in);
+}
+.landing .step-title {
+	display: flex;
+	align-items: baseline;
+	margin: 0;
+	padding: 0.75rem var(--edge);
+	font-family: var(--hk-font-sans);
+	font-size: 0.875rem;
+	font-weight: 400;
+	line-height: 1.25rem;
+	color: var(--hk-text-3);
+}
+.landing .steps .code-copy {
+	width: 100%;
+	min-width: 0;
+	max-width: none;
+	min-height: 3rem;
+	padding: 0.5rem var(--edge);
+	border: 0;
+	border-top: 1px solid var(--rule-in);
+	border-radius: 0;
+}
+@media (min-width: 640px) {
+	.landing .steps .code-copy .line {
+		overflow-x: auto;
+		scrollbar-width: none;
+		white-space: pre;
+		overflow-wrap: normal;
+	}
+	.landing .steps .code-copy wbr {
+		display: none;
+	}
+}
+@media (min-width: 1024px) {
+	.landing .steps > li {
+		grid-template-columns:
+			calc((100% - 2 * var(--edge) + var(--col-gap)) / 4 + var(--edge) - var(--in))
+			minmax(0, 1fr);
+	}
+	.landing .step-title {
+		align-items: center;
+		padding: 1rem var(--in) 1rem var(--edge);
+	}
+	.landing .steps .code-copy {
+		min-height: 100%;
+		padding-block: 0.375rem;
+		padding-left: calc(var(--in) - 1px);
+		border-top: 0;
+		border-left: 1px solid var(--rule-in);
+	}
+}
+.landing .steps .code-copy .hk-copy--labelled {
+	margin-right: calc(-0.5rem - 1px);
+}
+.landing .steps .code-copy .hk-copy--labelled .text > .layer {
+	justify-content: flex-end;
+}
+/* The phone: each step is one band on the stage, its name small above
+   its command, the bands 12px apart with no rule between. */
+@media (max-width: 639.98px) {
+	.landing .steps {
+		display: flex;
+		flex-direction: column;
+		gap: 0.75rem;
+	}
+	.landing .steps > li {
+		border-top: 0;
+		background: var(--stage);
+	}
+	.landing .step-title {
+		padding: 0.625rem var(--edge) 0;
+		font-size: 0.75rem;
+		line-height: 1rem;
+	}
+	.landing .steps > li .code-copy {
+		min-height: 0;
+		padding: 0.125rem 0.25rem 0.25rem var(--edge);
+		border-top: 0;
+		background: none;
+	}
+	.landing .steps .code-copy .hk-copy {
+		min-width: 2.5rem;
+		min-height: 2.5rem;
+	}
+	/* Phones: a long command wraps after `/` (CodeCopy's <wbr>), never clips. */
+	.landing .steps .code-copy .line {
+		font-size: 0.75rem;
+	}
+}
+@media (min-width: 1024px) and (max-width: 1199.98px) {
+	.landing .steps .code-copy .line {
+		font-size: 0.75rem;
+	}
+}
+.landing .steps-foot {
+	margin: 0 calc(-1 * var(--edge));
+	padding: 0.875rem var(--edge);
+	border-top: 1px solid var(--rule-in);
+}
+
+/* ---------- Pricing ---------- */
+
+.landing .cta-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.75rem 1rem;
+}
+/* 04 Start: the title, the path toggle straight over the commands it
+   switches, the commands, then the one call to action. From 1024px the
+   call to action moves up beside the title, on its baseline. */
+.landing .install-band {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	grid-template-areas: 'head' 'tabs' 'steps' 'cta';
+}
+.landing .install-band > .head {
+	grid-area: head;
+}
+.landing .start-tabs {
+	grid-area: tabs;
+	padding-bottom: 1rem;
+}
+.landing .install-band > .steps {
+	grid-area: steps;
+}
+.landing .start-cta {
+	grid-area: cta;
+	display: flex;
+	padding-block: 1.25rem;
+}
+.landing .start-tabs .hk-tablist button[aria-selected='false'] {
+	color: var(--tab-idle-ink);
+}
+@media (pointer: coarse), (max-width: 639.98px) {
+	.landing .start-tabs .hk-tablist button {
+		min-height: 2.75rem;
+		padding-inline: 0.875rem;
+	}
+}
+@media (max-width: 639.98px) {
+	.landing .start-cta > .hk-btn {
+		flex: 1 1 auto;
+	}
+}
+@media (min-width: 1024px) {
+	.landing .install-band {
+		grid-template-columns: minmax(0, 1fr) auto;
+		grid-template-areas: 'head cta' 'tabs tabs' 'steps steps';
+	}
+	.landing .start-cta {
+		align-self: end;
+		padding-block: 0 var(--head-gap);
+	}
+}
+@media (max-width: 479.98px) {
+	.landing .cta-row > .hk-btn {
+		flex: 1 1 100%;
+	}
+}
+@media (min-width: 1024px) {
+	.landing .head > .cta-row {
+		flex-wrap: nowrap;
+		justify-content: flex-end;
+		align-items: center;
+	}
+	.landing .head > .cta-row > .hk-btn {
+		flex: none;
+	}
+	.landing .head > .seats {
+		justify-self: end;
+		max-width: 24rem;
+		text-align: right;
+	}
+}
+.landing .seats {
+	margin: 0;
+	font-size: 0.875rem;
+	color: var(--hk-text-3);
+}
+.landing .pricing-note {
+	margin: 0 calc(-1 * var(--edge));
+	padding: 0.8125rem var(--edge);
+	border-top: 1px solid var(--rule-in);
+	font-size: 0.8125rem;
+	line-height: 1.5;
+	color: var(--hk-text-3);
+}
+.landing .pricing-note--split {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+}
+.landing .pricing-note--split p {
+	margin: 0;
+}
+@media (min-width: 1024px) {
+	.landing .pricing-note--split {
+		flex-direction: row;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 2rem;
+	}
+	.landing .pricing-note--split .links {
+		flex: none;
+	}
+}
+
+/* Flush plan cells on the sheet */
+main.landing .plans.plans--public {
+	grid-template-columns: minmax(0, 1fr);
+	gap: 0;
+	margin-inline: calc(-1 * var(--edge));
+	border-top: 1px solid var(--rule-in);
+}
+main.landing .plans.plans--public .plan {
+	--pl: var(--edge);
+	--pr: var(--edge);
+	padding: 1.125rem var(--pr) 1.25rem var(--pl);
+	border: 0;
+	border-radius: 0;
+	background: none;
+}
+main.landing .plans.plans--public .p-run {
+	margin-inline: calc(-1 * var(--pl)) calc(-1 * var(--pr));
+	padding-inline: var(--pl) var(--pr);
+}
+@media (max-width: 1023.98px) {
+	main.landing .plans.plans--public .plan {
+		padding: 1.5rem var(--edge);
+	}
+	main.landing .plans.plans--public .p-run {
+		margin-top: 0.625rem;
+		padding-top: 0;
+		border-top: 0;
+	}
+}
+main.landing .plans.plans--public .plan + .plan {
+	border-top: 1px solid var(--rule-in);
+}
+@media (min-width: 1024px) {
+	main.landing .plans.plans--public {
+		grid-template-columns:
+			minmax(0, 1fr) calc((100% - 2 * var(--edge) + var(--col-gap)) / 3)
+			minmax(0, 1fr);
+	}
+	main.landing .plans.plans--public .plan {
+		--pl: calc(var(--in) - 1px);
+		--pr: var(--in);
+		padding-block: 1.625rem 1.875rem;
+	}
+	main.landing .plans.plans--public .plan:first-child {
+		--pl: var(--edge);
+	}
+	main.landing .plans.plans--public .plan:last-child {
+		--pr: var(--edge);
+	}
+	main.landing .plans.plans--public .plan + .plan {
+		border-top: 0;
+		border-left: 1px solid var(--rule-in);
+	}
+}
+main.landing .plans--public .p-top {
+	min-height: 1.75rem;
+}
+main.landing .plans--public .p-price {
+	gap: 0.5rem;
+}
+main.landing .plans--public .p-price .was {
+	font-family: var(--hk-font-display);
+	font-size: 1.25rem;
+	line-height: 1.75rem;
+	color: var(--was-ink);
+}
+@media (min-width: 1024px) {
+	main.landing .plans--public [data-testid='plan-solo'] {
+		position: relative;
+	}
+	main.landing .plans--public [data-testid='plan-solo']::before {
+		content: '';
+		position: absolute;
+		top: 0;
+		left: 0;
+		right: 0;
+		height: 2px;
+		background: var(--pic-accent);
+	}
+}
+
+/* The memory bars under the plan cards: each plan's room drawn as the
+   4 GB sandboxes it runs at once, out of the largest plan's count. The
+   row continues the cells' columns and rules, so each bar reads as the
+   foot of the plan above it. */
+main.landing #pricing .mem {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	margin: 0 calc(-1 * var(--edge));
+	padding: 0;
+	list-style: none;
+}
+main.landing #pricing .mem > li {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	padding: 0 var(--edge) 1.5rem;
+}
+main.landing #pricing .mem-bar {
+	display: grid;
+	grid-auto-flow: column;
+	grid-auto-columns: minmax(0, 1fr);
+	gap: 3px;
+	max-width: 16rem;
+}
+main.landing #pricing .mem-bar > i {
+	height: 0.5rem;
+	border-radius: 2px;
+	background: var(--rule);
+}
+main.landing #pricing .mem-bar > i.on {
+	background: var(--pic-accent);
+}
+main.landing #pricing .mem-n {
+	font-size: 0.8125rem;
+	line-height: 1.25rem;
+	color: var(--hk-text-3);
+}
+/* Below 1024px the cells stack above, so the bars stand together under
+   them, one row per plan, each named. */
+main.landing #pricing .mem-p {
+	display: none;
+}
+@media (max-width: 1023.98px) {
+	main.landing #pricing .mem {
+		row-gap: 0.75rem;
+		padding-block: 1.25rem;
+		border-top: 1px solid var(--rule-in);
+	}
+	main.landing #pricing .mem > li {
+		display: grid;
+		grid-template-columns: 2.75rem minmax(0, 7rem) auto;
+		align-items: center;
+		column-gap: 0.75rem;
+		padding-block: 0;
+	}
+	main.landing #pricing .mem-p {
+		display: block;
+		font-size: 0.8125rem;
+		color: var(--hk-text-2);
+	}
+}
+@media (min-width: 1024px) {
+	main.landing #pricing .mem {
+		grid-template-columns:
+			minmax(0, 1fr) calc((100% - 2 * var(--edge) + var(--col-gap)) / 3)
+			minmax(0, 1fr);
+	}
+	main.landing #pricing .mem > li {
+		padding: 0 var(--in) 1.875rem calc(var(--in) - 1px);
+	}
+	main.landing #pricing .mem > li:first-child {
+		padding-left: var(--edge);
+	}
+	main.landing #pricing .mem > li:last-child {
+		padding-right: var(--edge);
+	}
+	main.landing #pricing .mem > li + li {
+		border-left: 1px solid var(--rule-in);
+	}
+	main.landing .plans.plans--public .plan {
+		padding-bottom: 1.25rem;
+	}
+}
+
+/* The hardware row under the plan cards: the cells' canvas, one rule above. */
+main.landing #pricing .hw {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 0.25rem;
+	margin-inline: calc(-1 * var(--edge));
+	padding: 1.5rem var(--edge);
+	border-top: 1px solid var(--rule-in);
+}
+main.landing #pricing .hw-name {
+	margin: 0;
+	font-family: var(--hk-font-display);
+	font-size: 1.25rem;
+	font-weight: 400;
+	line-height: 1.75rem;
+	letter-spacing: -0.01em;
+	color: var(--hk-text);
+}
+main.landing #pricing .hw-price {
+	display: flex;
+	align-items: baseline;
+	gap: 0.5rem;
+	margin: 0;
+	padding-top: 0.5rem;
+}
+main.landing #pricing .hw-price .n {
+	font-family: var(--hk-font-display);
+	font-size: 2.25rem;
+	line-height: 2.5rem;
+	letter-spacing: -0.02em;
+	font-variant-numeric: tabular-nums;
+	color: var(--hk-text);
+}
+main.landing #pricing .hw-price .per {
+	font-size: 0.875rem;
+	color: var(--hk-text-3);
+	white-space: nowrap;
+}
+main.landing #pricing .hw-what {
+	max-width: 48ch;
+	margin: 0.25rem 0 0;
+	font-size: 0.875rem;
+	line-height: 1.375rem;
+	color: var(--hk-text-2);
+	text-wrap: pretty;
+}
+/* From 1024px the row stands on the plan cells' columns: the name and
+   price under Solo, the line under Plus. */
+@media (min-width: 1024px) {
+	main.landing #pricing .hw {
+		grid-template-columns:
+			minmax(0, 1fr) calc((100% - 2 * var(--edge) + var(--col-gap)) / 3)
+			minmax(0, 1fr);
+		column-gap: 0;
+		align-items: baseline;
+		padding: 1.625rem 0 1.875rem;
+	}
+	main.landing #pricing :is(.hw-name, .hw-price) {
+		grid-column: 1;
+		padding-inline: var(--edge) var(--in);
+	}
+	main.landing #pricing .hw-name {
+		grid-row: 1;
+	}
+	main.landing #pricing .hw-price {
+		grid-row: 2;
+	}
+	main.landing #pricing .hw-what {
+		grid-column: 2 / -1;
+		grid-row: 2;
+		align-self: last baseline;
+		max-width: none;
+		margin: 0;
+		padding: 0 var(--edge) 0 calc(var(--in) - 1px);
+	}
+}
+
+/* ---------- The page's motion control ----------
+
+   On the safety figure the pause control is quiet text at the stage's
+   bottom-right corner: no border and no fill, the pictures' muted grey. */
+.landing #safety .fig .pic-pause.all,
+.landing #safety .fig .pic-pause.all::before {
+	border-color: transparent;
+	background: none;
+}
+.landing #safety .fig .pic-pause.all {
+	top: auto;
+	bottom: calc(var(--field-y) / 2 - 14px);
+	right: calc(var(--edge) - 10px);
+	color: var(--pic-dim);
+}
+.landing #safety .fig .pic-pause.all:hover {
+	color: var(--pic-ink);
+}
+.landing #safety .fig .pic-pause.all[aria-pressed='true'] {
+	color: var(--pic-accent);
+}
+
+/* The phone has no wheel: no arc fragment behind the 01 heading. */
+.landing #agents .sw-mob-arc {
+	display: none;
+}
+
+/* Below 1024px the pause control gets its own strip under the figure,
+   16px clear of the snapshot card, instead of sharing the inset. */
+@media (max-width: 1023.98px) {
+	.landing #safety .fig > .stage {
+		padding-bottom: calc(var(--field-y) + 1.75rem);
+	}
+	.landing #safety .fig .pic-pause.all {
+		bottom: 0.75rem;
+	}
+}
+
+/* ---------- 03 Your hardware (I-1674): the docs link ends on the right text line ---------- */
+
+@media (min-width: 1024px) {
+	.landing #hardware .head > .links {
+		justify-content: flex-end;
+	}
+}
+
+/* ---------- Hero, Linear's composition (branch landing-v2-linear) ---------- */
+
+.landing .hero.hero--linear {
+	padding-top: 0;
+}
+.landing .lh-head {
+	padding: 4.5rem 0 2.5rem;
+}
+.landing .lh-title.hk-h1 {
+	max-width: 14ch;
+	margin: 0;
+	text-align: left;
+	font-size: clamp(2.5rem, 1.2rem + 4.2vw, 4.25rem);
+	line-height: 1.04;
+	letter-spacing: -0.02em;
+}
+.landing .lh-row {
+	display: flex;
+	flex-direction: column;
+	gap: 1.5rem;
+	margin-top: 1.5rem;
+}
+.landing .hero .lh-lead {
+	max-width: 38rem;
+	margin: 0;
+}
+.landing .lh-act {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 0.875rem;
+	min-width: 0;
+}
+.landing .lh-act .hero-btns {
+	gap: 0.75rem;
+}
+.landing .lh-act .hero-meta {
+	margin: 0;
+}
+@media (min-width: 1024px) {
+	.landing .lh-head {
+		padding: 6.5rem 0 3.5rem;
+	}
+	.landing .lh-row {
+		flex-direction: row;
+		align-items: flex-end;
+		justify-content: space-between;
+		gap: 3rem;
+	}
+	.landing .lh-act {
+		flex: none;
+		align-items: flex-end;
+	}
+}
+
+/* The product window: the real dashboard, wider than the text column, cut
+   by the fold and fading out at its foot. */
+.landing .lh-shot {
+	position: relative;
+	margin-inline: calc(-1 * var(--edge));
+	max-height: 34rem;
+	overflow: hidden;
+	border: 1px solid var(--hk-border);
+	border-bottom: 0;
+	border-radius: 16px 16px 0 0;
+	/* A step off the page, as Linear frames its app: padding round the
+	   dashboard and a faint tint, so the product reads apart from the hero. */
+	padding: 0.75rem 0.75rem 0;
+	background: color-mix(in srgb, var(--hk-text) 7%, var(--hk-bg));
+	box-shadow:
+		inset 0 1px 0 color-mix(in srgb, var(--hk-text) 6%, transparent),
+		0 -24px 80px -48px rgb(0 0 0 / 0.35);
+	mask-image: linear-gradient(#000 70%, transparent);
+	-webkit-mask-image: linear-gradient(#000 70%, transparent);
+}
+.landing .lh-img {
+	display: block;
+	width: 100%;
+	height: auto;
+	border: 1px solid var(--hk-border);
+	border-bottom: 0;
+	border-radius: 9px 9px 0 0;
+}
+.landing .lh-dark,
+.landing .lh-phone {
+	display: none;
+}
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light']) .landing .lh-wide.lh-light {
+		display: none;
+	}
+	:root:not(.light):not([data-theme='light']) .landing .lh-wide.lh-dark {
+		display: block;
+	}
+}
+:root[data-theme='dark'] .landing .lh-wide.lh-light {
+	display: none;
+}
+:root[data-theme='dark'] .landing .lh-wide.lh-dark {
+	display: block;
+}
+@media (max-width: 719.98px) {
+	.landing .lh-shot {
+		max-height: 26rem;
+		margin-inline: 0;
+		padding: 0.5rem 0.5rem 0;
+		border-radius: 12px 12px 0 0;
+	}
+	.landing .lh-wide {
+		display: none !important;
+	}
+	.landing .lh-phone.lh-light {
+		display: block;
+	}
+	@media (prefers-color-scheme: dark) {
+		:root:not(.light):not([data-theme='light']) .landing .lh-phone.lh-light {
+			display: none;
+		}
+		:root:not(.light):not([data-theme='light']) .landing .lh-phone.lh-dark {
+			display: block;
+		}
+	}
+	:root[data-theme='dark'] .landing .lh-phone.lh-light {
+		display: none;
+	}
+	:root[data-theme='dark'] .landing .lh-phone.lh-dark {
+		display: block;
+	}
+}
+@media (max-width: 1023.98px) {
+	.landing .lh-act,
+	.landing .lh-act .hero-btns {
+		width: 100%;
+	}
+	.landing .lh-act .hero-btns > * {
+		flex: 1 1 100%;
+		justify-content: center;
+	}
+}

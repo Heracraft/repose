@@ -1,0 +1,8 @@
+repose: test
+
+This is a test from repose.
+
+Notification settings: https://repose.run/settings/notifications
+
+--
+repose. Open the dashboard: https://repose.run

@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "agents": {
+    "agy": {},
+    "claude": {
+      "user": {
+        "chrome-devtools": {
+          "args": [
+            "--browserUrl",
+            "http://127.0.0.1:9224"
+          ],
+          "command": "chrome-devtools-mcp",
+          "type": "stdio"
+        }
+      }
+    },
+    "codex": {
+      "user": {
+        "chrome-devtools": {
+          "args": [
+            "--browserUrl",
+            "http://127.0.0.1:9224"
+          ],
+          "command": "chrome-devtools-mcp"
+        }
+      }
+    },
+    "gemini": {},
+    "opencode": {
+      "user": {
+        "chrome-devtools": {
+          "command": [
+            "chrome-devtools-mcp",
+            "--browserUrl",
+            "http://127.0.0.1:9224"
+          ],
+          "type": "local"
+        },
+        "playwright": {
+          "command": [
+            "playwright-mcp",
+            "--cdp-endpoint",
+            "http://127.0.0.1:9224"
+          ],
+          "type": "local"
+        }
+      }
+    },
+    "pi": {}
+  }
+}

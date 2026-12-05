@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "db": {
+      "args": [
+        "run",
+        "db"
+      ],
+      "command": "repose-mcp"
+    }
+  }
+}

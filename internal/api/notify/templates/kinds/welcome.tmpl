@@ -1,0 +1,12 @@
+{{define "heading"}}Your account is ready{{end}}
+{{define "body"}}{{end}}
+{{define "steps"}}Install the CLI
+curl -fsSL https://repose.run/install.sh | sh
+Run it in a project
+repose run
+Choose a plan on the dashboard
+{{end}}
+{{define "lines"}}Seven days are free on any plan, with a card at checkout. The first charge is on day eight unless you cancel before then.
+The docs: {{.Dashboard}}/docs{{end}}
+{{define "link_label"}}Choose a plan{{end}}
+{{define "link_url"}}{{.Billing}}{{end}}
