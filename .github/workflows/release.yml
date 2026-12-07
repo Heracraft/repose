@@ -1,0 +1,125 @@
+# Cuts a CLI release from a tag: `git tag v0.1.0 && git push origin v0.1.0`.
+# GoReleaser builds the four targets in .goreleaser.yaml and uploads the
+# archives and checksums.txt to a draft release. The `sign` job then checks
+# the archives against checksums.txt, signs checksums.txt with the release
+# key (checksums.txt.sig), attests the archives' build provenance and
+# publishes the draft (DECISIONS I-430). A draft is not "latest", so
+# install.sh (served at https://repose.run/install.sh) never sees
+# a release before it is signed, and it refuses one whose signature does
+# not verify against the public key it embeds.
+# The matrix build itself is exercised on every push by ci.yml's
+# cli-goreleaser job (--snapshot); this workflow only publishes.
+# Actions and GoReleaser are pinned (DECISIONS I-429).
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions: {}
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.18.2
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN || github.token }}
+
+  sign:
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    # The signing key is a secret of this environment, which the owner
+    # limits to v* tags; no other workflow or job can read it.
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+      RELEASE_REPO: Heracraft/repose
+      GH_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: download the draft's assets and check them
+        run: |
+          mkdir dist
+          gh release download "$TAG" --repo "$RELEASE_REPO" --dir dist \
+            --pattern checksums.txt --pattern 'repose_*.tar.gz'
+          cd dist
+          set -- repose_*.tar.gz
+          test "$#" -eq 4
+          test "$(wc -l < checksums.txt)" -eq 4
+          sha256sum -c checksums.txt
+      - name: sign checksums.txt
+        env:
+          REPOSE_RELEASE_SIGNING_KEY: ${{ secrets.REPOSE_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$REPOSE_RELEASE_SIGNING_KEY" ]; then
+            echo "::error::REPOSE_RELEASE_SIGNING_KEY is not set in the release environment; the draft stays unpublished"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release-signing-key.pem"
+          (umask 077 && printf '%s\n' "$REPOSE_RELEASE_SIGNING_KEY" > "$key")
+          openssl dgst -sha256 -sign "$key" -out dist/checksums.txt.sig dist/checksums.txt
+          rm -f "$key"
+          # Against the public key install.sh carries, so a release that
+          # install.sh would refuse is never published.
+          sed -n "/^RELEASE_PUBKEY='/,/END PUBLIC KEY/p" install.sh \
+            | sed "s/^RELEASE_PUBKEY='//; s/'\$//" > "$RUNNER_TEMP/release.pub.pem"
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/release.pub.pem" \
+            -signature dist/checksums.txt.sig dist/checksums.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.event.repository.private == false
+        with:
+          subject-path: dist/repose_*.tar.gz
+      - name: the release has notes
+        run: |
+          # A tag published with an empty body ships a release nobody can
+          # read: it happened to v0.1.37 and v0.1.38, and the owner found
+          # both (DECISIONS I-798). The notes are written before the tag is
+          # pushed, so this job only has to refuse to publish without them.
+          body=$(gh release view "$TAG" --json body --jq .body --repo "$RELEASE_REPO")
+          n=$(printf '%s' "$body" | wc -c)
+          if [ "$n" -lt 400 ]; then
+            echo "::error::$TAG has $n bytes of release notes, under the 400 this check wants."
+            echo "Write them first: docs/ops/RELEASE.md, step 4 of the deploy order."
+            exit 1
+          fi
+          echo "$TAG has $n bytes of release notes."
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: what this CLI fetches at run time is published
+        # The Mac bundle this tag's code pins (macHostVersion), its signed
+        # manifest and its checksum, fetched with no credentials as a
+        # customer's Mac fetches them (I-1686).
+        # v0.1.51 was published pinning an image whose release did not
+        # exist, and `repose host add` answered 404 on every Mac for 47
+        # minutes (DECISIONS I-1398). The CLI's own assets are still a
+        # draft here, so --cli none; they are checked once published, below.
+        # The guest base and the hostd release are not this tag's (I-1500, I-1496).
+        run: ops/dev/release-assets --cli none --guest none --hostd none
+      - name: upload the signature and publish
+        run: |
+          gh release upload "$TAG" dist/checksums.txt.sig --repo "$RELEASE_REPO"
+          gh release edit "$TAG" --draft=false --latest --repo "$RELEASE_REPO"
+      - name: the published release answers anonymously
+        # releases/latest resolves to this tag and its six assets answer
+        # 200 with no credentials: what install.sh and `repose version
+        # update` fetch. The redirect lags the publish by up to a minute;
+        # the check waits for it.
+        run: ops/dev/release-assets --cli "$TAG" --guest none --hostd none

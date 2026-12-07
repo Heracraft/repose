@@ -1,0 +1,12 @@
+Your machine was stopped: a cryptocurrency miner was running
+
+xmrig was running at full CPU on todo-app; the machine was stopped.
+
+Mining is against the terms. Look at the machine before you start it again.
+
+Attach from your laptop
+  repose attach --project todo-app
+
+--
+repose. Open the dashboard: https://repose.run
+About agents on your machines. Stop these emails: https://api.repose.run/v1/notify/unsubscribe?token=abc.def

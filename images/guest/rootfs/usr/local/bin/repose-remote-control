@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# The nix base's repose-remote-control, the same script (DECISIONS I-1466,
+# I-1868): nix/guest/base/remote-control.sh, which the Dockerfile copies to
+# /usr/local/libexec/repose/remote-control.sh.
+set -o errexit
+set -o nounset
+set -o pipefail
+# shellcheck source=../../../../../../nix/guest/base/remote-control.sh
+. /usr/local/libexec/repose/remote-control.sh

@@ -1,0 +1,552 @@
+@import 'tailwindcss';
+/* The Herakraft kit (I-837): tokens.css is the kit's file, copied byte for
+   byte; repose.css holds repose's additions. Both in the components layer,
+   so a Tailwind utility on the same element still wins (unlayered, the
+   kit's .hk .hk-btn would beat class="h-10"). */
+@import '../lib/hk/tokens.css' layer(components);
+@import '../lib/hk/repose.css' layer(components);
+/* The docs' prose and the Nix editor, each owned by its area. Unlayered on
+   purpose: CodeMirror injects its theme as unlayered styles, and a layered
+   rule loses to an unlayered one at any specificity. */
+@import '../lib/components/nix-editor.css';
+@import '../lib/components/doc.css';
+/* A frozen machine's frost and its generated masks (I-841 amendment). */
+@import '../lib/hk/frost-masks.css';
+@import '../lib/hk/frost.css';
+
+/*
+ * One system for every page, the Herakraft kit: Noto Serif 400 for display
+ * only, Inter 15px for everything else, Geist Mono for commands, zinc
+ * neutrals with one blue for links, current items, eyebrows and focus,
+ * hairline rows on the page colour, and near-black code panes in both
+ * themes (DECISIONS I-837). The faces are served from static/fonts, so no
+ * page asks a third party for a font (I-371).
+ *
+ * Light and dark follow the OS, and the footer's theme switch overrides it
+ * with data-theme on <html> (lib/theme.svelte.ts). Tailwind's dark: follows
+ * the same switch through the variant below.
+ */
+@custom-variant dark {
+	@media (prefers-color-scheme: dark) {
+		&:where(:root:not([data-theme='light']) *) {
+			@slot;
+		}
+	}
+	&:where(:root[data-theme='dark'] *) {
+		@slot;
+	}
+}
+
+@theme {
+	/* The kit's three stacks, written out: a var(--hk-...) cannot resolve
+	   on :root, where Tailwind puts these. Each webfont is followed by a
+	   local face scaled to its metrics (the @font-face rules below), so the
+	   swap from fallback to webfont does not move the text. */
+	--font-sans: 'Inter', 'Inter Fallback', ui-sans-serif, system-ui, sans-serif;
+	--font-mono: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, Menlo, monospace;
+	--font-display: 'Noto Serif', 'Noto Serif Fallback', Georgia, serif;
+
+	/* One step below text-sm: text-compact (13px), with no line height. */
+	--text-compact: 0.8125rem;
+
+	/* The kit's radius steps, so a stray rounded-* lands on one of them.
+	   Markup prefers var(--hk-radius-*): 6px and 9px exist only there. */
+	--radius-xs: 4px;
+	--radius-sm: 5px;
+	--radius-md: 7px;
+	--radius-lg: 8px;
+	--radius-xl: 12px;
+	--radius-2xl: 14px;
+	--radius-3xl: 14px;
+}
+
+/*
+ * The kit's colours as utilities: bg-page, text-ink-2, border-hairline and
+ * the rest. Inline, so each utility reads the token at the element and
+ * follows the theme.
+ * Status colours are for text on their washes only (banners, badges).
+ */
+@theme inline {
+	--color-page: var(--hk-bg);
+	--color-surface: var(--hk-surface);
+	--color-surface-2: var(--hk-surface-2);
+	--color-hairline: var(--hk-hairline);
+	--color-line: var(--hk-border);
+	--color-line-strong: var(--hk-border-strong);
+	--color-ink: var(--hk-text);
+	--color-ink-2: var(--hk-text-2);
+	--color-ink-3: var(--hk-text-3);
+	--color-control: var(--hk-control-edge);
+	--color-accent: var(--hk-accent);
+	--color-ok: var(--hk-ok);
+	--color-warn: var(--hk-warn);
+	--color-err: var(--hk-err);
+}
+
+/* The page frame: the header's row, the footer, every page's <main>, the
+   docs' frame and the landing all take it, so no page picks its own
+   max-width and gutter (I-656). A utility, not a component class, so
+   lg:grid and the like on the same element apply over it. */
+@utility frame {
+	margin-inline: auto;
+	width: 100%;
+	max-width: var(--frame-w);
+	padding-inline: var(--frame-x);
+}
+
+/* A bigger hit area for a word that does something, with no change to the
+   layout: a transparent box 8px out on every side takes the pointer. */
+@utility hit {
+	position: relative;
+	&::before {
+		content: '';
+		position: absolute;
+		inset: -8px;
+	}
+}
+
+/*
+ * The webfonts, self-hosted (static/fonts, with their OFL licences). Latin
+ * is what the pages are written in; latin-ext is there for names a user
+ * types, and a browser fetches it only when a page has such a character.
+ * Inter is one variable file (opsz 14..32, wght 100..900); Geist Mono's
+ * italic is the code comments.
+ */
+@font-face {
+	font-family: 'Inter';
+	font-style: normal;
+	font-weight: 100 900;
+	font-display: swap;
+	src: url('/fonts/inter-latin-opsz-normal.woff2') format('woff2-variations');
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+		U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: 'Inter';
+	font-style: normal;
+	font-weight: 100 900;
+	font-display: swap;
+	src: url('/fonts/inter-latin-ext-opsz-normal.woff2') format('woff2-variations');
+	unicode-range:
+		U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+		U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+		U+A720-A7FF;
+}
+@font-face {
+	font-family: 'Geist Mono';
+	font-style: normal;
+	font-weight: 400;
+	font-display: swap;
+	src: url('/fonts/geist-mono-latin-400-normal.woff2') format('woff2');
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+		U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: 'Geist Mono';
+	font-style: normal;
+	font-weight: 500;
+	font-display: swap;
+	src: url('/fonts/geist-mono-latin-500-normal.woff2') format('woff2');
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+		U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: 'Geist Mono';
+	font-style: italic;
+	font-weight: 400;
+	font-display: swap;
+	src: url('/fonts/geist-mono-latin-400-italic.woff2') format('woff2');
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+		U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: 'Geist Mono';
+	font-style: normal;
+	font-weight: 400;
+	font-display: swap;
+	src: url('/fonts/geist-mono-latin-ext-400-normal.woff2') format('woff2');
+	unicode-range:
+		U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+		U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+		U+A720-A7FF;
+}
+@font-face {
+	font-family: 'Geist Mono';
+	font-style: normal;
+	font-weight: 500;
+	font-display: swap;
+	src: url('/fonts/geist-mono-latin-ext-500-normal.woff2') format('woff2');
+	unicode-range:
+		U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+		U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+		U+A720-A7FF;
+}
+
+/* Noto Serif 400 (display) and 600 (the wordmark). */
+@font-face {
+	font-family: 'Noto Serif';
+	font-style: normal;
+	font-weight: 400;
+	font-display: swap;
+	src: url('/fonts/noto-serif-latin-400-normal.woff2') format('woff2');
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+		U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: 'Noto Serif';
+	font-style: normal;
+	font-weight: 600;
+	font-display: swap;
+	src: url('/fonts/noto-serif-latin-600-normal.woff2') format('woff2');
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+		U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: 'Noto Serif';
+	font-style: normal;
+	font-weight: 400;
+	font-display: swap;
+	src: url('/fonts/noto-serif-latin-ext-400-normal.woff2') format('woff2');
+	unicode-range:
+		U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+		U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+		U+A720-A7FF;
+}
+@font-face {
+	font-family: 'Noto Serif';
+	font-style: normal;
+	font-weight: 600;
+	font-display: swap;
+	src: url('/fonts/noto-serif-latin-ext-600-normal.woff2') format('woff2');
+	unicode-range:
+		U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329,
+		U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F,
+		U+A720-A7FF;
+}
+/* Local faces scaled to the webfonts' average width and vertical metrics,
+   generated with @capsizecss/core createFontStack from @capsizecss/metrics
+   (inter over arial, geistMono over courierNew, notoSerif over georgia).
+   Text painted in the fallback wraps where the webfont will, so nothing
+   jumps when it arrives. */
+@font-face {
+	font-family: 'Inter Fallback';
+	src: local('Arial'), local('ArialMT');
+	size-adjust: 107.1194%;
+	ascent-override: 90.4365%;
+	descent-override: 22.518%;
+	line-gap-override: 0%;
+}
+@font-face {
+	font-family: 'Geist Mono Fallback';
+	src: local('Courier New'), local('CourierNewPSMT');
+	size-adjust: 99.9837%;
+	ascent-override: 100.5164%;
+	descent-override: 29.5048%;
+	line-gap-override: 0%;
+}
+@font-face {
+	font-family: 'Noto Serif Fallback';
+	src: local('Georgia');
+	size-adjust: 107.8957%;
+	ascent-override: 99.0771%;
+	descent-override: 27.1558%;
+	line-gap-override: 0%;
+}
+
+@layer base {
+	:root {
+		color-scheme: light dark;
+		/* The one frame every page is built in (DECISIONS I-656): a 1200px
+		   box, its gutter included, centred; the gutter is 20px on a phone
+		   and grows to 40px. --hk-container and --hk-gutter (repose.css)
+		   hold the same numbers for markup inside .hk. */
+		--frame-w: 75rem;
+		--frame-x: clamp(1.25rem, 3vw, 2.5rem);
+		/* The site header's 56px row and its 1px rule: what a sticky bar
+		   under it, the docs' sidebar and a jump to a heading clear. */
+		--header-h: 57px;
+		/* The compact footer's one row from 1024px (kept for any legacy
+		   consumers; signed-in dashboard pages drop the site footer). */
+		--dash-foot-h: 0px;
+		/* Height of the fixed phone bottom tab bar on signed-in pages
+		   (< 1024px), so sticky bars, composers and toasts clear it cleanly. */
+		--dash-bottom-nav-h: 0px;
+		/* First-paint pair: equal to --hk-bg and --hk-text (app.html paints
+		   them before this file arrives, app-html.test holds them equal). */
+		--page: #fafafa;
+		--ink: #18181b;
+	}
+	@media (prefers-color-scheme: dark) {
+		:root:not([data-theme='light']) {
+			color-scheme: dark;
+			--page: #09090b;
+			--ink: #f4f4f5;
+		}
+	}
+	:root[data-theme='dark'] {
+		color-scheme: dark;
+		--page: #09090b;
+		--ink: #f4f4f5;
+	}
+	:root[data-theme='light'] {
+		color-scheme: light;
+	}
+	html {
+		/* Off for the whole page: a contextual alternate could space "://"
+		   apart in an install URL (design.spec reads it on .doc pre code). */
+		font-variant-ligatures: no-contextual;
+		/* The scrollbar's gutter is kept on every page, so a short page does
+		   not sit 8 to 15px right of one that scrolls. */
+		scrollbar-gutter: stable;
+		/* A jump to a heading lands it 16px under the sticky header. */
+		scroll-padding-top: calc(var(--header-h) + 1rem);
+	}
+	/* Below 768px the docs add their 44px sub-bar under the header. */
+	@media (width < 48rem) {
+		:root:has([data-docs-subbar]) {
+			scroll-padding-top: calc(var(--header-h) + 2.75rem + 1rem);
+		}
+	}
+	/* Signed-in dashboard: compact 48px top bar + 56px bottom tab bar below
+	   1024px; docked full-height left rail (no top bar) from 1024px up. */
+	@media (width < 64rem) {
+		:root:has([data-dash-shell]) {
+			--dash-bottom-nav-h: calc(3.5rem + env(safe-area-inset-bottom, 0px));
+			scroll-padding-top: 4rem;
+		}
+	}
+	@media (width >= 64rem) {
+		:root:has([data-dash-shell]) {
+			--dash-bottom-nav-h: 0px;
+			scroll-padding-top: 1.5rem;
+		}
+	}
+	body {
+		min-height: 100dvh;
+		background-color: var(--page);
+		color: var(--ink);
+		font-family: var(--font-sans);
+		-webkit-font-smoothing: antialiased;
+		-moz-osx-font-smoothing: grayscale;
+	}
+	h1,
+	h2,
+	h3,
+	h4,
+	h5,
+	h6,
+	.font-display {
+		font-family: var(--font-display);
+	}
+	h1 {
+		text-wrap: balance;
+	}
+	code,
+	kbd,
+	pre,
+	samp {
+		font-family: var(--font-mono);
+		font-feature-settings: normal;
+	}
+	:focus-visible {
+		outline: 2px solid var(--hk-accent);
+		outline-offset: 2px;
+	}
+	input[type='checkbox'],
+	input[type='radio'] {
+		accent-color: var(--hk-accent);
+	}
+}
+
+/*
+ * Toasts (svelte-sonner, mounted in routes/+layout.svelte with the resolved
+ * theme and no richColors). Neutral: the surface, a 1px border, the pop
+ * shadow, 8px corners, 13px text. Only an error is coloured, as its banner
+ * is. Unlayered, and one attribute more specific than sonner's rules,
+ * because sonner injects its stylesheet unlayered when the Toaster mounts.
+ */
+:root [data-sonner-toaster][data-sonner-theme] {
+	--normal-bg: var(--hk-surface);
+	--normal-bg-hover: var(--hk-surface-2);
+	--normal-border: var(--hk-border);
+	--normal-border-hover: var(--hk-border-strong);
+	--normal-text: var(--hk-text);
+	--success-bg: var(--hk-surface);
+	--success-border: var(--hk-border);
+	--success-text: var(--hk-text);
+	--warning-bg: var(--hk-surface);
+	--warning-border: var(--hk-border);
+	--warning-text: var(--hk-text);
+	--info-bg: var(--hk-surface);
+	--info-border: var(--hk-border);
+	--info-text: var(--hk-text);
+	--error-bg: var(--hk-err-wash);
+	--error-border: transparent;
+	--error-text: var(--hk-err);
+	--border-radius: var(--hk-radius);
+	font-family: var(--hk-font-sans);
+}
+:root [data-sonner-toaster] [data-sonner-toast][data-styled='true'] {
+	border-radius: var(--hk-radius);
+	box-shadow: var(--hk-shadow-pop);
+	font-size: 0.8125rem;
+}
+:root [data-sonner-toaster] [data-sonner-toast][data-styled='true']:focus-visible {
+	outline: 2px solid var(--hk-accent);
+	outline-offset: 2px;
+}
+:root [data-sonner-toaster] [data-sonner-toast][data-styled='true'] [data-description] {
+	color: var(--hk-text-2);
+}
+:root [data-sonner-toaster] [data-sonner-toast][data-styled='true'] [data-button] {
+	border-radius: var(--hk-radius-7);
+}
+:root [data-sonner-toaster] [data-sonner-toast][data-styled='true'][data-type='error'] {
+	background: var(--hk-err-wash);
+	border-color: transparent;
+	color: var(--hk-err);
+}
+:root
+	[data-sonner-toaster]
+	[data-sonner-toast][data-styled='true'][data-type='error']
+	[data-description] {
+	color: inherit;
+}
+/* A page with a bottom bar (config's Apply) lifts the toasts above it. */
+body:has(.hk-bottom-bar) [data-sonner-toaster][data-y-position='bottom'] {
+	--offset-bottom: calc(5rem + var(--dash-bottom-nav-h, 0px)) !important;
+	bottom: calc(5rem + var(--dash-bottom-nav-h, 0px)) !important;
+}
+
+/*
+ * Forced colours (Windows High Contrast and the like). The browser repaints
+ * every background as Canvas and every edge as one system colour, which
+ * erases whatever carries a state in a fill or in a transparent-versus-
+ * coloured border. Each rule below puts that state back in a system colour
+ * the visitor's own theme chose. Unlayered, so a utility in page markup
+ * does not win.
+ */
+@media (forced-colors: active) {
+	/* The current page in a nav: an underline the other links do not
+	   have, since every link's bottom edge is forced visible. */
+	nav a[aria-current='page'] {
+		text-decoration: underline;
+		text-decoration-thickness: 2px;
+		text-underline-offset: 0.35em;
+	}
+	/* A transparent edge (a header link or a page tab that is not
+	   current) is drawn in CanvasText like any other, so every link looked
+	   current. It is not drawn at all: in the page's colour it cut a gap in
+	   the rule it lies on. */
+	.hk-navlink:not([aria-current='page']),
+	.hk-tabs > a:not([aria-current='page']) {
+		border-bottom-style: none;
+	}
+	/* The kit's state dots: filled states in CanvasText with an edge of the
+	   same colour, the idle one an outline (design.spec reads fill = edge). */
+	.hk-dot {
+		forced-color-adjust: none;
+		border: 1px solid CanvasText;
+		background-color: Canvas;
+		box-shadow: none;
+	}
+	.hk-dot--on,
+	.hk-dot--busy,
+	.hk-dot--warn,
+	.hk-dot--err,
+	.hk-dot--ok,
+	.hk-dot--live {
+		background-color: CanvasText;
+	}
+	/* With every fill one colour, the two that ask for you keep a shape:
+	   waiting on you (amber) a square, gone wrong (red) a diamond, so a
+	   rail row that waits is not read as one that runs (review IA). */
+	.hk-dot--warn {
+		border-radius: 0;
+	}
+	.hk-dot--err {
+		border-radius: 0;
+		transform: rotate(45deg) scale(0.85);
+	}
+	/* Joined controls: the selected item takes a Highlight edge, since its
+	   raised fill is lost. */
+	.hk-seg label:has(input:checked),
+	.hk-seg--buttons > button[aria-pressed='true'],
+	.hk-seg--links > a[aria-current='page'] {
+		outline: 2px solid Highlight;
+		outline-offset: -2px;
+	}
+	.hk-seg-thumb {
+		display: none;
+	}
+	/* The ARIA tablist: the selected tab a 3px CanvasText edge, the others
+	   the same edge in the page's colour, so nothing shifts. */
+	.hk-tablist [role='tab'] {
+		border-bottom: 3px solid Canvas;
+	}
+	.hk-tablist [role='tab'][aria-selected='true'] {
+		border-bottom: 3px solid CanvasText;
+	}
+	.hk-tabs > a[aria-current='page'] {
+		border-bottom-width: 2px;
+	}
+	.hk-input--search {
+		background-image: none;
+		padding-left: 0.75rem;
+	}
+	.hk-select {
+		appearance: auto;
+		background-image: none;
+		padding-right: 0.5rem;
+	}
+	.hk-btn:is(:disabled, [aria-disabled='true']),
+	:is(.hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger):is(:disabled, [aria-disabled='true']) {
+		color: GrayText;
+		border-color: GrayText;
+	}
+	.hk-btn-danger--armed {
+		border: 2px solid ButtonText;
+	}
+	.hk-badge,
+	kbd {
+		border: 1px solid CanvasText;
+	}
+	.hk-meter-fill {
+		forced-color-adjust: none;
+		background-color: CanvasText;
+	}
+}
+/*
+ * An open Dialog holds the page still (lib/components/Dialog.svelte). The
+ * scrollbar's gutter stays reserved, so the page does not shift when the
+ * bar leaves, and the gutter, which paints in the root's colour outside the
+ * backdrop, takes the scrim's own mix over the page: no bright strip beside
+ * a dimmed page. Unlayered, to beat app.html's root background.
+ */
+html:has(dialog.hk-dialog[open]) {
+	overflow: hidden;
+	scrollbar-gutter: stable;
+	background-color: color-mix(in srgb, #09090b 36%, var(--page));
+}
+@media (prefers-color-scheme: dark) {
+	html:not([data-theme='light']):has(dialog.hk-dialog[open]) {
+		background-color: color-mix(in srgb, #000 60%, var(--page));
+	}
+}
+html[data-theme='dark']:has(dialog.hk-dialog[open]) {
+	background-color: color-mix(in srgb, #000 60%, var(--page));
+}
+/* app.html hides the body until this file applies, so a page rendered
+   before its stylesheet arrives never paints unstyled; the inline html
+   background already shows the right colour meanwhile (DECISIONS I-331).
+   Outside any layer, and the file's last rule, to beat app.html's
+   unlayered rule. */
+body {
+	visibility: visible;
+}

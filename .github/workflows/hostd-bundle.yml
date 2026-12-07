@@ -1,0 +1,143 @@
+# The own-hardware hosts' release (DECISIONS I-1494, I-1496, I-1498,
+# I-1684, I-1686).
+#
+# On a pull request touching them: on a macOS runner the Mac's bundle
+# builds twice, in two directories, to the same bytes
+# (ops/mac/build-bundle.sh --twice). The installer's checks (embed.sh
+# --check, shellcheck, the kernel check, the dry run) run in the
+# conductor's ops/dev/full-suite, stage `hostd-bundle` (DECISIONS I-2052).
+#
+# On a tag `hostd-<version>` (`git tag hostd-2026.11.28.1 && git push
+# origin hostd-2026.11.28.1`):
+#   mac       the Mac's bundle, repose-host-darwin-arm64.tar.gz, on a
+#             macOS runner: hostd and repose-hostd-update for darwin,
+#             repose-vm signed ad hoc with the virtualization
+#             entitlement, e2fsprogs and zstd from their pinned sources.
+#   hostd     hostd for linux amd64 and arm64 at <version>, manifest.json
+#             for them (unchanged, I-1496), and manifest-darwin.json for
+#             the Mac's bundle, both signed with the release key, published
+#             together as the release hostd-<version>. Every x86 host finds
+#             the newest such release through the releases API every 30
+#             minutes (repose-hostd-update.timer), and every Mac too
+#             (run.repose.hostd-update). There is no moving channel
+#             release: releases here are immutable, and hostd-stable is a
+#             dead name (I-1496). `repose host add` on a Mac installs the
+#             version internal/cli/machost.go pins (macHostVersion), so
+#             this release is published before the CLI that pins it.
+# The Mac appliance image (design 1) is no longer built: no CLI from
+# design 2 on fetches it (I-1684).
+# Every release here is --latest=false: releases/latest is the CLI's, and
+# install.sh and `repose version` read it.
+#
+# The signing key is the release environment's secret; the owner limits
+# that environment to tags, and `hostd-*` must be among its patterns
+# (the trigger takes `hostd-[0-9]*` only, so `hostd-stable` builds nothing).
+name: hostd-bundle
+on:
+  pull_request:
+    paths:
+      - images/hostd-bundle/**
+      - ops/install-host-x86.sh
+      - ops/install-host-x86-test
+      - ops/mac/**
+      - cmd/repose-vm/**
+      - cmd/repose-hostd-update/**
+      - internal/machost/**
+      - .github/workflows/hostd-bundle.yml
+  push:
+    tags: ["hostd-[0-9]*"]
+    # The design 2 program's branches run check and mac (never hostd, which
+    # only a tag reaches), as no pull request of theirs exists before the
+    # program merges to main (DECISIONS I-1688). Drop with that merge.
+    branches: ["design2", "d2-*"]
+permissions: {}
+jobs:
+  mac:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: build the Mac's bundle twice and compare
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          swiftc --version
+          v=0.0.0
+          case $REF in hostd-*) v=${REF#hostd-} ;; esac
+          mkdir dist
+          ops/mac/build-bundle.sh --twice "$v" dist/repose-host-darwin-arm64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac
+          path: dist/
+
+  hostd:
+    if: startsWith(github.ref, 'refs/tags/appliance-')
+    needs: [mac]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: build hostd
+        run: |
+          v=${VERSION#hostd-}
+          mkdir dist
+          for a in amd64 arm64; do
+            GOOS=linux GOARCH=$a CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$v" \
+              -o "dist/hostd-linux-$a" ./cmd/hostd
+          done
+          (cd dist && sha256sum hostd-linux-* > SHA256SUMS)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac
+          path: dist/
+      - name: publish hostd-<version> with its signed manifests
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN || github.token }}
+          RELEASE_REPO: Heracraft/repose
+          REPOSE_RELEASE_SIGNING_KEY: ${{ secrets.REPOSE_RELEASE_SIGNING_KEY }}
+        run: |
+          v=${VERSION#hostd-}
+          if [ -z "$REPOSE_RELEASE_SIGNING_KEY" ]; then
+            echo "::error::REPOSE_RELEASE_SIGNING_KEY is not set in the release environment; nothing is published"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release-signing-key.pem"
+          (umask 077 && printf '%s\n' "$REPOSE_RELEASE_SIGNING_KEY" > "$key")
+          base="https://github.com/$RELEASE_REPO/releases/download/hostd-$v"
+          images/hostd-bundle/hostd-manifest.sh "$v" \
+            dist/hostd-linux-amd64 "$base/hostd-linux-amd64" \
+            dist/hostd-linux-arm64 "$base/hostd-linux-arm64" "$key" > dist/manifest.json
+          go run ./ops/mac/bundle manifest --version "$v" --bundle dist/repose-host-darwin-arm64.tar.gz \
+            --url "$base/repose-host-darwin-arm64.tar.gz" --key "$key" > dist/manifest-darwin.json
+          rm -f "$key"
+          (cd dist && sha256sum hostd-linux-* repose-host-darwin-arm64.tar.gz > SHA256SUMS)
+          # One create with every asset: the repository's releases are
+          # immutable once published, so nothing can be added later, and a
+          # host finds this release by its manifest.json (I-1496).
+          gh release create "hostd-$v" --repo "$RELEASE_REPO" --target main --latest=false \
+            --title "hostd $v" --notes "hostd $v for hosts without Nix: x86 machines (ops/install-host-x86.sh) and Macs (repose host add)." \
+            dist/hostd-linux-amd64 dist/hostd-linux-arm64 dist/SHA256SUMS dist/manifest.json \
+            dist/repose-host-darwin-arm64.tar.gz dist/manifest-darwin.json
+          # The binaries and the manifest answer anonymously.
+          for f in hostd-linux-amd64 hostd-linux-arm64 manifest.json repose-host-darwin-arm64.tar.gz manifest-darwin.json; do
+            curl -fsSL -o "$RUNNER_TEMP/h" "$base/$f"
+            cmp "$RUNNER_TEMP/h" "dist/$f"
+          done
+

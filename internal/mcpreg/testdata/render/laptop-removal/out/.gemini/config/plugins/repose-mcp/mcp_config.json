@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "keep": {
+      "serverUrl": "https://keep.example/mcp"
+    }
+  }
+}

@@ -1,0 +1,59 @@
+#!/bin/sh
+# Wrap gh on the guest:
+# 1. In App mode with no live GitHub grant (no GH_TOKEN/GITHUB_TOKEN, no
+#    hosts.yml, and a non-empty connector ask file), print the connector's
+#    repose-ask --grant guidance to stderr and exit 4 instead of letting gh
+#    tell the user to run `gh auth login`.
+# 2. Route gh's api.github.com calls through guestd's loopback CONNECT proxy
+#    when a multi-org GitHub grant is active (github-proxy-ca.pem present).
+# User overrides (GH_TOKEN, GITHUB_TOKEN, HTTPS_PROXY) bypass both untouched.
+connectors_dir="${REPOSE_CONNECTORS_DIR:-/run/repose/connectors}"
+real_gh="${REPOSE_GH_BIN:-/usr/bin/gh}"
+
+if [ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]; then
+  hosts_file="${GH_CONFIG_DIR:-$HOME/.config/gh}/hosts.yml"
+  if [ ! -e "$hosts_file" ]; then
+    pass=0
+    if [ $# -eq 0 ]; then
+      pass=1
+    else
+      case "$1" in
+        -h|--help|--version|help|version|completion) pass=1 ;;
+        auth)
+          [ "${2:-}" = "git-credential" ] && pass=1
+          ;;
+      esac
+      if [ "$pass" -eq 0 ]; then
+        for arg in "$@"; do
+          case "$arg" in
+            --) break ;;
+            -h|--help) pass=1; break ;;
+          esac
+        done
+      fi
+    fi
+    if [ "$pass" -eq 0 ]; then
+      ask_file=""
+      if [ -r "$connectors_dir/github/ask" ] && [ -s "$connectors_dir/github/ask" ]; then
+        ask_file="$connectors_dir/github/ask"
+      else
+        for f in "$connectors_dir"/*/ask; do
+          if [ -r "$f" ] && [ -s "$f" ]; then
+            ask_file="$f"
+            break
+          fi
+        done
+      fi
+      if [ -n "$ask_file" ]; then
+        cat "$ask_file" >&2
+        exit 4
+      fi
+    fi
+  fi
+  if [ -z "${HTTPS_PROXY:-}" ] && [ -z "${https_proxy:-}" ] && \
+     [ -s "$connectors_dir/github-proxy-ca.pem" ]; then
+    export HTTPS_PROXY="http://127.0.0.1:9228"
+    export SSL_CERT_FILE="$connectors_dir/github-proxy-ca.pem"
+  fi
+fi
+exec "$real_gh" "$@"

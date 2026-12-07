@@ -1,0 +1,34 @@
+{
+  "mcpServers": {
+    "aws": {
+      "args": [
+        "connector",
+        "aws"
+      ],
+      "command": "repose-mcp"
+    },
+    "coolify-read": {
+      "args": [
+        "connector",
+        "coolify-read"
+      ],
+      "command": "repose-mcp"
+    },
+    "dash": {
+      "args": [
+        "connector",
+        "coolify"
+      ],
+      "command": "repose-mcp"
+    },
+    "grafana": {
+      "args": [
+        "-y",
+        "my-grafana-mcp"
+      ],
+      "command": "npx"
+    }
+  },
+  "name": "repose-mcp",
+  "version": "1.0.0"
+}

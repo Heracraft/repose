@@ -1,0 +1,37 @@
+#!/bin/bash
+# Grow the guest pool in its file to SIZE GiB (DECISIONS I-1990): the
+# file (sparse), its loop device, the PV, and vg-guests/thin to 95
+# percent of the VG less its metadata and spare, the sum
+# repose-pool-create makes. Every step is skipped when already done, so a
+# second run, or one after a crash, changes nothing more. Guests keep
+# running: each step is an online grow.
+#
+#   repose-pool-grow <file> <size-gib>
+set -euo pipefail
+file=${1:?usage: repose-pool-grow <file> <size-gib>}
+gib=${2:?usage: repose-pool-grow <file> <size-gib>}
+vg="vg-guests"
+say() { echo "repose-pool-grow: $*"; }
+want_file=$((gib * 1024 * 1024 * 1024))
+if [ "$(stat -c %s "$file")" -lt "$want_file" ]; then
+  truncate -s "${gib}G" "$file"
+  say "event=file_grown size_gib=$gib"
+fi
+dev=$(losetup -j "$file" -O NAME -n | head -1)
+[ -n "$dev" ] || { say "event=loop_missing file=$file" >&2; exit 1; }
+losetup -c "$dev"
+pvresize -q "$dev"
+vg_size=$(vgs --noheadings --units b --nosuffix -o vg_size "$vg" | tr -d ' ')
+extent=$(vgs --noheadings --units b --nosuffix -o vg_extent_size "$vg" | tr -d ' ')
+meta=$(lvs --noheadings --units b --nosuffix -o lv_metadata_size "$vg/thin" | tr -d ' ')
+want=$(( vg_size * 95 / 100 ))
+cap=$(( vg_size - 2 * meta - 4 * extent ))
+[ "$want" -gt "$cap" ] && want=$cap
+want=$(( want / extent * extent ))
+have=$(lvs --noheadings --units b --nosuffix -o lv_size "$vg/thin" | tr -d ' ')
+if [ "$want" -gt "$have" ]; then
+  lvextend -q -L "${want}b" "$vg/thin"
+  say "event=pool_grown pool_bytes=$want"
+else
+  say "event=pool_present pool_bytes=$have"
+fi

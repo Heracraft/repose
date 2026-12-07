@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "aws": {
+      "type": "stdio",
+      "command": "my-aws-mcp"
+    },
+    "coolify-read": {
+      "args": [
+        "connector",
+        "coolify-read"
+      ],
+      "command": "repose-mcp",
+      "type": "stdio"
+    },
+    "dash": {
+      "args": [
+        "connector",
+        "coolify"
+      ],
+      "command": "repose-mcp",
+      "type": "stdio"
+    },
+    "grafana": {
+      "args": [
+        "-y",
+        "my-grafana-mcp"
+      ],
+      "command": "npx"
+    }
+  }
+}

@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# Tests for the kernel check in ops/install-host-x86.sh (DECISIONS I-1588,
+# I-1600): which kernels it calls fixed, unfixed or unknown, the line it
+# prints for each, and that it runs after the installer has filled the apt
+# lists. The check is sourced from the installer, between its "kernel
+# check" markers, and run against stub apt-get, dpkg-query and dpkg on a
+# scratch PATH and a scratch doc directory, so nothing here reads this
+# machine's packages or the network.
+#
+#   ops/install-host-x86-test     run every test; exit 1 when any fails
+set -uo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+installer=$repo/ops/install-host-x86.sh
+world=$(mktemp -d)
+trap 'rm -rf "$world"' EXIT
+
+block=$(sed -n '/^# ---- kernel check /,/^# ---- end of kernel check/p' "$installer")
+[ -n "$block" ] || { echo "FAIL: no kernel check block in $installer"; exit 1; }
+# shellcheck source=/dev/null
+. <(printf '%s\n' "$block")
+
+# The stubs. apt-get changelog PKG prints $world/apt/PKG, or fails the way
+# apt does without lists. dpkg-query prints $world/ver/PKG. dpkg
+# --compare-versions A ge B is sort -V, which orders the versions used here
+# as dpkg does.
+mkdir -p "$world/bin" "$world/apt" "$world/ver" "$world/doc"
+cat > "$world/bin/apt-get" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = changelog ] || exit 100
+pkg=${!#}
+if [ -f "$STUB_WORLD/apt/$pkg" ]; then cat "$STUB_WORLD/apt/$pkg"; exit 0; fi
+echo "E: Failed to fetch changelog:/linux.changelog Changelog unavailable" >&2
+exit 100
+EOF
+cat > "$world/bin/dpkg-query" <<'EOF'
+#!/usr/bin/env bash
+pkg=${!#}
+[ -f "$STUB_WORLD/ver/$pkg" ] || exit 1
+cat "$STUB_WORLD/ver/$pkg"
+EOF
+cat > "$world/bin/dpkg" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = --compare-versions ] && [ "$3" = ge ] || exit 2
+[ "$(printf '%s\n%s\n' "$2" "$4" | sort -V | head -1)" = "$4" ]
+EOF
+chmod +x "$world/bin/"*
+export STUB_WORLD=$world
+PATH=$world/bin:$PATH
+doc_dir=$world/doc
+
+reset_world() { rm -rf "${world:?}/apt/"* "${world:?}/ver/"* "${world:?}/doc/"*; }
+# doc PKG TEXT: a gzipped changelog for PKG in the doc directory.
+doc() { mkdir -p "$doc_dir/$1"; printf '%s\n' "$2" | gzip > "$doc_dir/$1/changelog.Debian.gz"; }
+
+fix_line='  - ipv4: validate checksum_start before completing checksum'
+old_line='  - net: an older stable patch'
+pass=0 fail=0
+check() { # NAME WANT GOT
+  if [ "$2" = "$3" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL $1: want '$2', got '$3'"; fi
+}
+status() { kernel_fix_status "$1" "$2"; }
+
+# ---- status --------------------------------------------------------------
+
+# The pass 2 box: Ubuntu's 6.8.0-149, no apt lists and no docs.
+reset_world
+check ubuntu_6.8.0-149_without_lists fixed "$(status 6.8.0-149-generic ubuntu)"
+check ubuntu_6.8.0-151 fixed "$(status 6.8.0-151-generic ubuntu)"
+check ubuntu_6.8.0-149_lowlatency fixed "$(status 6.8.0-149-lowlatency ubuntu)"
+check ubuntu_6.8.0-147_without_lists unfixed "$(status 6.8.0-147-generic ubuntu)"
+# The ABI rule wins over a changelog that cannot show it.
+doc linux-image-6.8.0-147-generic "$old_line"
+check ubuntu_6.8.0-147_signed_changelog unfixed "$(status 6.8.0-147-generic ubuntu)"
+
+reset_world
+check ubuntu_hwe_7.0.0-43 fixed "$(status 7.0.0-43-generic ubuntu)"
+check ubuntu_hwe_7.0.0-40_without_lists unknown "$(status 7.0.0-40-generic ubuntu)"
+printf '%s\n' "$old_line" > "$world/apt/linux-modules-7.0.0-40-generic"
+check ubuntu_hwe_7.0.0-40_changelog_without_fix unfixed "$(status 7.0.0-40-generic ubuntu)"
+
+# Flavours with their own ABI numbers go by the changelog.
+reset_world
+check ubuntu_azure_without_lists unknown "$(status 7.0.0-1014-azure ubuntu)"
+printf '%s\n' "$old_line" > "$world/apt/linux-modules-7.0.0-1014-azure"
+check ubuntu_azure_1014_changelog unfixed "$(status 7.0.0-1014-azure ubuntu)"
+printf '%s\n%s\n' "$old_line" "$fix_line" > "$world/apt/linux-modules-7.0.0-1020-azure"
+check ubuntu_azure_1020_changelog fixed "$(status 7.0.0-1020-azure ubuntu)"
+doc linux-modules-6.8.0-1030-aws "$fix_line"
+check ubuntu_aws_local_changelog fixed "$(status 6.8.0-1030-aws ubuntu)"
+# A signed image package's changelog can be a version bump: it shows the
+# fix when it names it and never shows its absence.
+reset_world
+doc linux-image-6.8.0-1030-aws "  * Version bump"
+check signed_bump_changelog_is_unknown unknown "$(status 6.8.0-1030-aws ubuntu)"
+doc linux-image-6.8.0-1030-aws "  * CVE-2026-99999"
+check signed_changelog_naming_the_cve fixed "$(status 6.8.0-1030-aws ubuntu)"
+
+# Upstream 6.18.
+reset_world
+check upstream_6.18.57 fixed "$(status 6.18.57 nixos)"
+check upstream_6.18.64 fixed "$(status 6.18.64-repose ubuntu)"
+check upstream_6.18.56_unknown unknown "$(status 6.18.56 ubuntu)"
+
+# Debian: 6.12 by package version, 6.1 by changelog.
+reset_world
+echo 6.12.113-1 > "$world/ver/linux-image-6.12.0-1-amd64"
+check debian_6.12.113-1 fixed "$(status 6.12.0-1-amd64 debian)"
+echo 6.12.117-1 > "$world/ver/linux-image-6.12.0-1-amd64"
+check debian_6.12.117-1 fixed "$(status 6.12.0-1-amd64 debian)"
+echo 6.12.95-1~bpo12+1 > "$world/ver/linux-image-6.12.0-1-amd64"
+check debian_backports_6.12.95 unfixed "$(status 6.12.0-1-amd64 debian)"
+reset_world
+check debian_6.1_without_changelog unknown "$(status 6.1.0-28-amd64 debian)"
+printf '%s\n' "$old_line" > "$world/apt/linux-image-6.1.0-28-amd64"
+check debian_6.1_signed_changelog_unknown unknown "$(status 6.1.0-28-amd64 debian)"
+printf '%s\n' "  * ipv4: fix (CVE-2026-99999)" > "$world/apt/linux-image-6.1.0-28-amd64"
+check debian_6.1_changelog_names_cve fixed "$(status 6.1.0-28-amd64 debian)"
+
+# ---- the line ------------------------------------------------------------
+
+check note_fixed_is_empty "" "$(kernel_note 6.8.0-149-generic ubuntu fixed)"
+n=$(kernel_note 6.8.0-147-generic ubuntu unfixed)
+check note_unfixed_says_so 1 "$(grep -c '^warning: kernel 6.8.0-147-generic does not carry the fix for CVE-2026-99999' <<< "$n")"
+check note_unfixed_6.8_remedy 1 "$(grep -c 'apt-get update && apt-get install linux-image-generic, reboot, check that uname -r shows 6.8.0-149 or later, and run this installer again to check.$' <<< "$n")"
+check note_no_full_upgrade 0 "$(grep -c full-upgrade <<< "$n")"
+n=$(kernel_note 7.0.0-40-generic ubuntu unfixed)
+check note_hwe_remedy 1 "$(grep -c 'apt-get install linux-image-generic-hwe-24.04, reboot, check that uname -r shows 7.0.0-43 or later' <<< "$n")"
+n=$(kernel_note 7.0.0-1014-azure ubuntu unfixed)
+check note_other_flavour_names_no_package 0 "$(grep -c 'apt-get install' <<< "$n")"
+check note_other_flavour_remedy 1 "$(grep -c 'install one, or a kernel whose changelog names the CVE, reboot into it, and run this installer again to check.$' <<< "$n")"
+n=$(kernel_note 7.0.0-1014-azure ubuntu unknown)
+check note_unknown_says_could_not_check 1 "$(grep -c '^warning: could not check whether kernel 7.0.0-1014-azure carries the fix' <<< "$n")"
+check note_unknown_does_not_say_unfixed 0 "$(grep -c 'does not carry' <<< "$n")"
+n=$(kernel_note 6.1.0-28-amd64 debian unknown)
+check note_debian 1 "$(grep -c "Debian 13's kernel carries it from 6.12.113-1" <<< "$n")"
+
+# ---- order ---------------------------------------------------------------
+
+# The check reads `apt-get changelog`, which needs the apt lists a fresh
+# image does not have: it comes after the package step's apt-get update
+# and after the update for a box whose packages were all present.
+packages_at=$(grep -n 'step "apt-get install' "$installer" | head -1 | cut -d: -f1)
+update_at=$(grep -n 'step "apt-get update" --' "$installer" | head -1 | cut -d: -f1)
+# shellcheck disable=SC2016 # the installer's text, not an expansion
+check_at=$(grep -n 'kernel_note=$(kernel_note ' "$installer" | head -1 | cut -d: -f1)
+check order_check_after_packages 1 "$([ -n "$check_at" ] && [ -n "$packages_at" ] && [ "$check_at" -gt "$packages_at" ] && echo 1)"
+check order_check_after_update 1 "$([ -n "$check_at" ] && [ -n "$update_at" ] && [ "$check_at" -gt "$update_at" ] && [ "$update_at" -gt "$packages_at" ] && echo 1)"
+# shellcheck disable=SC2016 # the installer's text, not an expansion
+check one_check_call 1 "$(grep -c 'kernel_fix_status "\$kver"' "$installer")"
+
+# ---- pool sizing (DECISIONS I-1990) --------------------------------------
+
+# Sourced from the installer between its "pool sizing" markers. lsblk and
+# blkid are stubs reading $world/disks: one line per disk, NAME TYPE
+# BYTES RO RM CHILDREN SIGNATURE ("-" for none) [MODEL, the rest].
+sizing=$(sed -n '/^# ---- pool sizing /,/^# ---- end of pool sizing/p' "$installer")
+if [ -z "$sizing" ]; then
+  fail=$((fail + 1))
+  echo "FAIL: no pool sizing block in $installer"
+else
+  # shellcheck source=/dev/null
+  . <(printf '%s\n' "$sizing")
+  cat > "$world/bin/lsblk" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1" = -dbnpo ]; then
+  awk '{ m = ""; for (i = 8; i <= NF; i++) m = m (i > 8 ? " " : "") $i; print $1, $2, $3, $4, $5, m }' "$STUB_WORLD/disks"
+  exit 0
+fi
+dev=${!#}
+n=$(awk -v d="$dev" '$1 == d { print $6 }' "$STUB_WORLD/disks")
+for _ in $(seq 0 "${n:-0}"); do echo x; done
+STUB
+  cat > "$world/bin/blkid" <<'STUB'
+#!/usr/bin/env bash
+dev=${!#}
+want=TYPE
+for a in "$@"; do [ "$a" = PTTYPE ] && want=PTTYPE; done
+sig=$(awk -v d="$dev" '$1 == d { print $7 }' "$STUB_WORLD/disks")
+case $sig in
+  - | "") exit 2 ;;
+  gpt | dos) [ "$want" = PTTYPE ] && echo "$sig" ;;
+  *) [ "$want" = TYPE ] && echo "$sig" ;;
+esac
+exit 0
+STUB
+  chmod +x "$world/bin/lsblk" "$world/bin/blkid"
+  G=$((1024 * 1024 * 1024))
+  disks() { printf '%s\n' "$@" > "$world/disks"; }
+
+  # The review's box: a system disk with partitions and an empty 894 GB NVMe.
+  disks "/dev/nvme0n1 disk $((894 * G)) 0 0 3 gpt" "/dev/nvme1n1 disk $((894 * G)) 0 0 0 -"
+  check disk_review_box /dev/nvme1n1 "$(empty_disk)"
+  # The largest of three empty disks.
+  disks "/dev/sda disk $((100 * G)) 0 0 0 -" "/dev/sdb disk $((500 * G)) 0 0 0 -" "/dev/sdc disk $((200 * G)) 0 0 0 -"
+  check disk_largest /dev/sdb "$(empty_disk)"
+  # A disk that is anything already is the machine's own.
+  disks "/dev/sda disk $((500 * G)) 0 0 0 ext4" "/dev/sdb disk $((500 * G)) 0 0 0 LVM2_member" \
+    "/dev/sdc disk $((500 * G)) 0 0 0 gpt" "/dev/sdd disk $((500 * G)) 0 0 1 -" \
+    "/dev/sde disk $((500 * G)) 1 0 0 -" "/dev/sdf disk $((500 * G)) 0 1 0 -" \
+    "/dev/zram0 disk $((500 * G)) 0 0 0 -" "/dev/sdg disk $((39 * G)) 0 0 0 -" "/dev/sr0 rom $((500 * G)) 0 0 0 -"
+  check disk_none_free "" "$(empty_disk)"
+  : > "$world/disks"
+  check disk_none_at_all "" "$(empty_disk)"
+  # A cloud's disk that is wiped at a stop is never offered (the review's
+  # second pass): AWS instance store, Azure local NVMe, GCP local SSD.
+  disks "/dev/nvme1n1 disk $((900 * G)) 0 0 0 - Amazon EC2 NVMe Instance Storage" \
+    "/dev/nvme2n1 disk $((900 * G)) 0 0 0 - Microsoft NVMe Direct Disk" \
+    "/dev/nvme3n1 disk $((900 * G)) 0 0 0 - nvme_card" "/dev/sdb disk $((900 * G)) 0 0 0 - EphemeralDisk" \
+    "/dev/nvme4n1 disk $((100 * G)) 0 0 0 - SAMSUNG MZQL2960HCJR-00A07"
+  check disk_not_instance_store /dev/nvme4n1 "$(empty_disk)"
+
+  # The installer asks before it takes a disk: a yes at the terminal
+  # takes it, anything else and no terminal at all keep the file.
+  answer() { printf '%s\n' "$1" > "$world/tty"; ask_yes "take it?" "$world/tty" 2>/dev/null && echo yes || echo no; }
+  check ask_yes_takes yes "$(answer y)"
+  check ask_no_keeps no "$(answer n)"
+  check ask_empty_keeps no "$(answer "")"
+  check ask_no_terminal no "$(ask_yes "take it?" "$world/no-such-tty" 2>/dev/null && echo yes || echo no)"
+
+  # The file's size: the free space less the larger of 20 GiB and a tenth.
+  check loop_review_box 743 "$(loop_pool_gib 825)"
+  check loop_small_box 40 "$(loop_pool_gib 60)"
+  check loop_200 180 "$(loop_pool_gib 200)"
+  check loop_reserve_is_a_tenth 900 "$(loop_pool_gib 1000)"
+  # lsblk pads its sizes.
+  check gib_of_padded 894 "$(gib_of "  $((894 * G))")"
+fi
+
+# A second run's --size grows the pool in its file.
+check grow_script_written 1 "$(grep -c 'install_file 0755 /usr/local/lib/repose/repose-pool-grow ' "$installer")"
+# shellcheck disable=SC2016 # the installer's text, not an expansion
+check grow_called_on_size 1 "$(grep -c 'repose-pool-grow "$loop_file" "$size"' "$installer")"
+
+# ---- stale registration (DECISIONS I-2040) -------------------------------
+
+# A box removed with `repose host rm` and added again without --uninstall:
+# the new argument is for another host, and the install refuses it with
+# the one thing to do instead of waiting forever.
+sblock=$(sed -n '/^# ---- stale registration /,/^# ---- end of stale registration/p' "$installer")
+[ -n "$sblock" ] || { echo "FAIL: no stale registration block in $installer"; exit 1; }
+# shellcheck source=/dev/null
+. <(printf '%s\n' "$sblock")
+heard=0
+hostd_heard_retired() { [ "$heard" = 1 ]; }
+bundle() { printf '{"v":1,"token":"t","wg":{"address":"%s"}}' "$1" | base64 -w0 | tr -- '+/' '-_' | tr -d '='; }
+hj=$world/host.json
+printf '{"host_id":"h1","wg":{"address":"10.255.1.2/32"}}' > "$hj"
+stale() { if registration_stale "$hj" "$1"; then echo stale; else echo ok; fi; }
+check stale_other_host stale "$(stale "$(bundle 10.255.7.9/32)")"
+check stale_same_line_again ok "$(stale "$(bundle 10.255.1.2/32)")"
+check stale_no_join ok "$(stale "")"
+check stale_garbage_join ok "$(stale "not-a-bundle")"
+heard=1
+check stale_hostd_heard_retired stale "$(stale "$(bundle 10.255.1.2/32)")"
+heard=0
+rm -f "$hj"
+check stale_not_registered ok "$(stale "$(bundle 10.255.7.9/32)")"
+
+echo "$pass passed, $fail failed"
+[ "$fail" = 0 ]

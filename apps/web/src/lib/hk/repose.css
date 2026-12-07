@@ -1,0 +1,1453 @@
+/* Repose additions to the Herakraft kit. tokens.css stays the kit's file:
+   a kit update is a file copy, and every repose change lives here, each
+   with its reason (DECISIONS I-837). Imported into the components layer
+   after tokens.css (routes/layout.css), so a rule here beats the kit's at
+   equal specificity, and a Tailwind utility on the same element beats both.
+   Every class is hk- prefixed and named in DESIGN-LANGUAGE.md
+   "Components". */
+
+/* ---------- Tokens ---------- */
+
+/* The kit reserves a stable scrollbar gutter on html (tokens.css). With
+   scrollbars hidden or overlaid that gutter is a blank strip, and the
+   header's and footer's full-bleed rules stopped 15px short of the
+   window's edge (council r1). A scrollbar that is always there keeps the
+   same no-shift promise and lets the rules reach the edge. */
+html:has(.hk) {
+	scrollbar-gutter: auto;
+	overflow-y: scroll;
+}
+
+.hk {
+	/* Geometry the tests pin (I-656, I-660): 1200px frame including its
+	   gutter, 20 to 40px gutter, 56px row + 1px rule, sticky on phones too
+	   (the docs sub-bar ends at 101px). Later in the layer than the kit's
+	   1024px and 639.98px overrides, so these win at every width. */
+	--hk-container: 75rem;
+	--hk-gutter: clamp(1.25rem, 3vw, 2.5rem);
+	--hk-header-h: 57px;
+	/* Row washes and frost stay flush with table rules (no 10px edge spill). */
+	--hk-row-bleed: 0px;
+	/* Docked rail surface: one subtle zinc step off the page ground. */
+	--hk-rail-bg: #f4f4f6;
+	--hk-rail-active: #ffffff;
+	/* Crisp input edges without bright borders in dark mode (round 2). */
+	--hk-control-edge: #c8c8ce;
+	/* Self-hosted faces with metric-matched fallbacks (I-371). */
+	--hk-font-sans: 'Inter', 'Inter Fallback', ui-sans-serif, system-ui, sans-serif;
+	--hk-font-mono: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, Menlo, monospace;
+	--hk-font-display: 'Noto Serif', 'Noto Serif Fallback', Georgia, serif;
+	/* Keep Inter's default hyphen spacing so hyphenated names sit tight. */
+	font-feature-settings: normal;
+	/* The hero terminal's drop, the one elevated pane (Guide B 10.3). */
+	--hk-shadow-terminal: 0 30px 60px -30px rgb(0 0 0 / 0.35);
+	/* Working/busy dot uses the accent blue cleanly, no fuzzy halo. */
+	--hk-busy: var(--hk-accent);
+	--hk-busy-halo: transparent;
+	/* The armed danger button's text on its red fill: white on red-700 is
+	   6.5:1; in the dark the fill is red-400 and the text the page. */
+	--hk-on-err: #ffffff;
+	/* A checkbox's and a radio's edge. In the dark the input edge
+	   (--hk-control-edge) is too faint for a 16px box on the page ground
+	   (council r3: unchecked boxes vanished), so the small controls take a
+	   step more; still zinc, never a bright ring. */
+	--hk-check-edge: var(--hk-control-edge);
+	/* The dialog's lift: a 1px edge and one soft drop. The only shadow a
+	   dashboard surface carries besides a popover's. */
+	--hk-shadow-dialog: 0 0 0 1px var(--hk-border), 0 16px 48px -16px rgb(0 0 0 / 0.22);
+	/* The reference layer (system.md "Surfaces"): the rail's tone, one step
+	   under the page, and the rule that shows on it. The page's hairline is
+	   lighter than the tint, so a rule on a well takes the border's grey. In
+	   the dark the well is a step off the page and the hairline already
+	   shows on it. */
+	--hk-well: var(--hk-rail-bg);
+	--hk-well-rule: var(--hk-border);
+}
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light']) .hk {
+		--hk-rail-bg: #0c0c0e;
+		--hk-rail-active: #18181b;
+		--hk-control-edge: #2c2c31;
+		--hk-check-edge: #52525b;
+		--hk-shadow-dialog: 0 0 0 1px var(--hk-border), 0 24px 64px -16px rgb(0 0 0 / 0.7);
+		--hk-well-rule: var(--hk-hairline);
+		--hk-warn: #e5b34d;
+		--hk-busy: var(--hk-accent);
+		--hk-busy-halo: transparent;
+		--hk-on-err: #09090b;
+	}
+}
+:root[data-theme='dark'] .hk,
+:root.dark .hk {
+	--hk-rail-bg: #0c0c0e;
+	--hk-rail-active: #18181b;
+	--hk-control-edge: #2c2c31;
+	--hk-check-edge: #52525b;
+	--hk-shadow-dialog: 0 0 0 1px var(--hk-border), 0 24px 64px -16px rgb(0 0 0 / 0.7);
+	--hk-well-rule: var(--hk-hairline);
+	--hk-warn: #e5b34d;
+	--hk-busy: var(--hk-accent);
+	--hk-busy-halo: transparent;
+	--hk-on-err: #09090b;
+}
+
+/* ---------- Spacing and widths (docs/design/dashboard-council/system.md) ---------- */
+
+/* One 4px scale. The numbered steps are the only distances between two
+   things on a dashboard page; the named tokens say where a step is used, so
+   a page asks for "the gap between sections", never for 36px. Tailwind's
+   spacing utilities sit on the same grid (gap-3 is --hk-s3). */
+.hk {
+	--hk-s1: 0.25rem; /* 4: title to lede, two lines of one row */
+	--hk-s2: 0.5rem; /* 8: things on one line (two buttons, a badge after a name) */
+	--hk-s3: 0.75rem; /* 12: a row's top and bottom, a section head to its rows */
+	--hk-s4: 1rem; /* 16: the phone's page margin, a toolbar to its list */
+	--hk-s5: 1.25rem; /* 20: between the fields of a form, the phone's page top */
+	--hk-s6: 1.5rem; /* 24: between a row's columns, a dialog's padding, groups in a section, two surfaces */
+	--hk-s8: 2rem; /* 32: the page head to the body, sections on a phone */
+	--hk-s10: 2.5rem; /* 40: the desktop page top */
+	--hk-s12: 3rem; /* 48: between sections, the desktop page margin */
+	--hk-s16: 4rem; /* 64: the page's foot */
+
+	--hk-row-y: var(--hk-s3);
+	--hk-col-x: var(--hk-s6);
+	--hk-head-gap: var(--hk-s3);
+	--hk-field-gap: var(--hk-s5);
+	--hk-group-gap: var(--hk-s6);
+	--hk-section-gap: var(--hk-s8);
+	--hk-split-gap: var(--hk-s6);
+	--hk-page-x: var(--hk-s4);
+	--hk-page-top: var(--hk-s5);
+	--hk-page-bottom: var(--hk-s16);
+	--hk-head-body: var(--hk-s6);
+
+	/* Measured columns. A page's frame takes the widest its family needs;
+	   a body takes the narrowest its content fits. Nothing stretches to the
+	   window. */
+	--hk-w-prose: 34rem; /* 544: a paragraph, about 75 characters at 14px */
+	--hk-w-form: 40rem; /* 640: a form, read-back facts, a list of up to 3 columns */
+	--hk-w-list: 54rem; /* 864: a list or table of 4 to 6 columns */
+	--hk-w-wide: 72rem; /* 1152: main and aside, charts, 7 columns or more */
+	--hk-w-aside: 22rem; /* 352: the column beside a main one, a 320px measure in a surface's 16px padding */
+
+	--hk-dialog-sm: 25rem; /* 400: a confirmation, one field */
+	--hk-dialog-md: 30rem; /* 480: two to four fields */
+	--hk-dialog-lg: 37.5rem; /* 600: a long form, choices side by side */
+}
+@media (min-width: 640px) {
+	.hk {
+		--hk-section-gap: var(--hk-s12);
+		--hk-page-x: var(--hk-s8);
+		--hk-page-top: var(--hk-s10);
+		--hk-head-body: var(--hk-s8);
+	}
+}
+@media (min-width: 1280px) {
+	.hk {
+		--hk-page-x: var(--hk-s12);
+	}
+}
+
+/* Ice: a frozen machine's colours (lib/hk/frost.css; I-841 amendment
+   2026-10-21), measured from photos of window frost, rime and glacier ice:
+   hue 200 to 220, never a saturated cyan. Only --hk-ice-ink carries text
+   (the word "frozen" and its flake); the frost tokens are decorative. In
+   the light the frost is a grey-blue edge with a white highlight, since
+   white alone does not show on the page; at night it is a pale blue-white
+   over a deep blue halo. --hk-frost-cloud-ink is the cloud a frozen row
+   shows along its foot. */
+.hk {
+	--hk-ice-ink: #456b86; /* 5.4:1 on #fafafa, 5.7:1 on white */
+	--hk-frost-ice: rgb(255 255 255 / 0.55);
+	--hk-frost-shade: #5f86a8;
+	--hk-frost-haze: rgb(143 176 204 / 0.2);
+	--hk-frost-cloud-ink: rgb(111 149 186 / 0.5);
+	--hk-frost-rim: rgb(255 255 255 / 0.5);
+}
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light']) .hk {
+		--hk-ice-ink: #a1c1de; /* 10.6:1 on #09090b */
+		--hk-frost-ice: rgb(214 232 246 / 0.82);
+		--hk-frost-shade: rgb(63 111 158 / 0.7);
+		--hk-frost-haze: rgb(91 140 191 / 0.2);
+		--hk-frost-cloud-ink: rgb(214 232 246 / 0.4);
+		--hk-frost-rim: rgb(238 245 251 / 0.6);
+	}
+}
+:root[data-theme='dark'] .hk,
+:root.dark .hk {
+	--hk-ice-ink: #a1c1de;
+	--hk-frost-ice: rgb(214 232 246 / 0.82);
+	--hk-frost-shade: rgb(63 111 158 / 0.7);
+	--hk-frost-haze: rgb(91 140 191 / 0.2);
+	--hk-frost-cloud-ink: rgb(214 232 246 / 0.4);
+	--hk-frost-rim: rgb(238 245 251 / 0.6);
+}
+
+/* Every control a user types into or picks from has a 3:1 edge. */
+.hk :is(.hk-input, .hk-select, .hk-textarea) {
+	border-color: var(--hk-control-edge);
+}
+.hk :is(.hk-input, .hk-select, .hk-textarea):disabled {
+	border-color: var(--hk-border);
+}
+/* Focus: a solid 1px accent ring on the accent edge (about 6:1) carries
+   the cue, and the kit's 3px wash sits outside it. The kit's own focus,
+   a 55% edge and the wash, is 1.6:1 and fainter than the 3:1 edge it
+   replaces (Guide B 1.8, review r1 P3). */
+.hk :is(.hk-input, .hk-select, .hk-textarea):focus {
+	border-color: var(--hk-accent);
+	box-shadow:
+		0 0 0 1px var(--hk-accent),
+		0 0 0 4px var(--hk-ring);
+}
+.hk :is(.hk-input, .hk-select, .hk-textarea)[aria-invalid='true'] {
+	border-color: var(--hk-err);
+}
+
+/* A link that stands alone (a section head's "All events", a row's "See
+   run", a cell's only content) is bare until hover; a link inside a
+   sentence keeps the kit's quiet underline. The kit underlines every link
+   in a p, li or td, which drew some standalone links underlined and others
+   not on one screen (council r3). A cell's own link is standalone; anywhere
+   else, mark it hk-link--solo. */
+.hk td > .hk-link:not(:hover),
+.hk .hk-link.hk-link--solo:not(:hover) {
+	text-decoration: none;
+}
+/* Inline code: no border. CSS cannot tell when a chip sits inside
+   parentheses, where the kit's 1px border left visible gaps (ref-public
+   defect 14). */
+.hk :not(pre) > code {
+	border: 0;
+}
+
+/* ---------- Touch (compact visual boxes + 44px hit areas) ---------- */
+
+/* Controls stay sleek and compact on a phone; a comfortable 44px touch hit
+   area is provided through an invisible ::before box instead of stretching
+   visible borders into giant blocks (round 2). Inputs keep 16px text so
+   iOS does not zoom on focus. */
+@media (pointer: coarse), (max-width: 639.98px) {
+	.hk :is(.hk-input, .hk-select) {
+		height: 2.375rem;
+		min-height: 2.375rem;
+		font-size: 1rem;
+	}
+	.hk .hk-textarea {
+		font-size: 1rem;
+	}
+	.hk :is(.hk-btn, .hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger, .hk-btn-text-danger) {
+		position: relative;
+		height: 2.125rem;
+		min-height: 2.125rem;
+		padding: 0 0.75rem;
+		font-size: 0.875rem;
+	}
+	.hk
+		:is(.hk-btn, .hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger, .hk-btn-text-danger).hk-btn-sm {
+		height: 1.9375rem;
+		min-height: 1.9375rem;
+		padding: 0 0.625rem;
+		font-size: 0.8125rem;
+	}
+	.hk :is(.hk-btn, .hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger, .hk-btn-text-danger)::before {
+		content: '';
+		position: absolute;
+		left: -2px;
+		right: -2px;
+		top: min(0px, calc((100% - 2.75rem) / 2));
+		bottom: min(0px, calc((100% - 2.75rem) / 2));
+	}
+	.hk :is(.hk-seg, .hk-seg--links, .hk-seg--buttons, .hk-tablist) {
+		overflow: visible;
+	}
+	.hk
+		:is(.hk-seg, .hk-seg--links, .hk-seg--buttons, .hk-tablist)
+		:is(label, a, button, [role='tab']) {
+		position: relative;
+		min-height: 0;
+	}
+	.hk
+		:is(.hk-seg, .hk-seg--links, .hk-seg--buttons, .hk-tablist)
+		:is(label, a, button, [role='tab'])::before {
+		content: '';
+		position: absolute;
+		left: 0;
+		right: 0;
+		top: -9px;
+		bottom: -9px;
+	}
+}
+
+/* A link that stands alone on its line (a project's name over its
+   questions, "2 more on Questions", a docs link beside a section head)
+   takes a 44px box on touch; the negative block margin gives back all
+   but one line, so the line it sits on keeps its height (I-841). */
+@media (pointer: coarse), (max-width: 639.98px) {
+	.hk .hk-tap {
+		display: inline-flex;
+		align-items: center;
+		min-height: 2.75rem;
+		margin-block: calc((1lh - 2.75rem) / 2);
+	}
+	/* A flex box trims the arrow's leading space; a no-break one stays. */
+	.hk .hk-tap.hk-more::after {
+		content: '\00a0\2192';
+	}
+}
+
+/* ---------- Buttons ---------- */
+
+/* Waiting (I-766): aria-disabled keeps focus where disabled would drop it
+   to <body>. The label changes ("Starting…"); the face is flat. */
+.hk :is(.hk-btn, .hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger)[aria-disabled='true'],
+.hk
+	:is(.hk-btn, .hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger)[aria-disabled='true']:is(
+		:hover,
+		:active
+	) {
+	cursor: default;
+}
+.hk .hk-btn[aria-disabled='true'],
+.hk .hk-btn[aria-disabled='true']:is(:hover, :active) {
+	background: var(--hk-disabled-bg);
+	color: var(--hk-disabled-text);
+}
+.hk :is(.hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger)[aria-disabled='true'],
+.hk
+	:is(.hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger)[aria-disabled='true']:is(:hover, :active) {
+	color: var(--hk-text-3);
+	opacity: 1;
+}
+.hk .hk-btn-secondary[aria-disabled='true'],
+.hk .hk-btn-secondary[aria-disabled='true']:is(:hover, :active) {
+	background: var(--hk-surface);
+	border-color: var(--hk-border);
+}
+.hk :is(.hk-btn-ghost, .hk-btn-danger)[aria-disabled='true'],
+.hk :is(.hk-btn-ghost, .hk-btn-danger)[aria-disabled='true']:is(:hover, :active) {
+	background: transparent;
+}
+
+/* A disabled secondary, ghost or danger button is flat, never faded (kit
+   defect "every disabled button fades"); settings-account.spec reads its
+   colour. Used only where a true disabled is needed: Save with nothing to
+   save, ConfirmType unarmed, pager ends. */
+.hk :is(.hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger):disabled,
+.hk :is(.hk-btn-secondary, .hk-btn-ghost, .hk-btn-danger):disabled:hover {
+	color: var(--hk-text-3);
+	opacity: 1;
+	cursor: not-allowed;
+}
+.hk .hk-btn-secondary:disabled,
+.hk .hk-btn-secondary:disabled:hover {
+	background: var(--hk-surface);
+	border-color: var(--hk-border);
+}
+.hk :is(.hk-btn-ghost, .hk-btn-danger):disabled:hover {
+	background: transparent;
+}
+.hk .hk-btn-danger:disabled {
+	border-color: var(--hk-border);
+}
+
+/* ConfirmType's button once the typed name matches (I-661): the moment
+   the action becomes possible is a fill you can see. */
+.hk .hk-btn-danger.hk-btn-danger--armed {
+	background: var(--hk-err);
+	border-color: var(--hk-err);
+	color: var(--hk-on-err);
+}
+.hk .hk-btn-danger.hk-btn-danger--armed:hover {
+	background: color-mix(in srgb, var(--hk-err) 88%, var(--hk-text));
+}
+.hk .hk-btn-danger.hk-btn-danger--armed:active:not(:disabled) {
+	background: color-mix(in srgb, var(--hk-err) 78%, var(--hk-text));
+}
+
+/* Danger text: one reversible destructive action at a page end ("Cancel
+   plan"). Ghost geometry, red text, never on table rows (Guide B
+   anti-pattern 19). */
+.hk .hk-btn-text-danger {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.5rem;
+	height: 2.25rem;
+	padding: 0 0.625rem;
+	border: 0;
+	border-radius: var(--hk-radius);
+	background: transparent;
+	font: inherit;
+	font-size: 0.875rem;
+	font-weight: 500;
+	line-height: 1;
+	white-space: nowrap;
+	cursor: pointer;
+	color: var(--hk-err);
+	text-decoration: underline;
+	text-decoration-color: transparent;
+	text-underline-offset: 3px;
+	transition:
+		text-decoration-color var(--hk-dur-fast) var(--hk-ease),
+		background-color var(--hk-dur-fast) var(--hk-ease);
+}
+.hk .hk-btn-text-danger:hover {
+	text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+}
+.hk .hk-btn-text-danger:active {
+	background: var(--hk-err-wash);
+}
+
+/* A row's ghost action keeps the row's height at 44px on touch: the kit's
+   --touch modifier pulls it back with a negative block margin. */
+
+/* ---------- Dots ---------- */
+
+/* Uniform 6px dots: working/busy stands out in the accent blue without a
+   fuzzy halo; running is filled ink; idle is a quiet hollow ring; needs you
+   is amber; error is red. */
+.hk .hk-dot {
+	width: 6px;
+	height: 6px;
+}
+.hk .hk-dot--on {
+	background: var(--hk-text);
+}
+.hk .hk-dot--busy {
+	background: var(--hk-accent);
+	box-shadow: none;
+	animation: none;
+}
+.hk .hk-dot--idle {
+	background: transparent;
+	box-shadow: inset 0 0 0 1.25px var(--hk-text-4);
+}
+:root[data-theme='dark'] .hk .hk-dot--idle,
+:root.dark .hk .hk-dot--idle {
+	box-shadow: inset 0 0 0 1.25px var(--hk-border-strong);
+}
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light']) .hk .hk-dot--idle {
+		box-shadow: inset 0 0 0 1.25px var(--hk-border-strong);
+	}
+}
+
+/* No green in the dashboard (direction A4.1, council r1): blue, amber
+   and red each have one job, and a healthy state is the quiet one. */
+.hk .hk-dot--ok {
+	background: var(--hk-text-3);
+}
+.hk .hk-dot--live {
+	background: var(--hk-accent);
+	box-shadow: none;
+	animation: none;
+}
+.hk .hk-badge.hk-badge--ok {
+	height: auto;
+	padding: 0;
+	border-radius: 0;
+	background: transparent;
+	font-size: inherit;
+	font-weight: 400;
+	line-height: inherit;
+	color: var(--hk-text);
+}
+.hk .hk-banner.hk-banner--ok {
+	background: var(--hk-surface-2);
+	color: var(--hk-text);
+	box-shadow: inset 0 0 0 1px var(--hk-hairline);
+}
+
+/* ---------- Banners ---------- */
+
+/* A neutral fact the page states once (billing off, a scheduled change). */
+.hk .hk-banner--info {
+	background: var(--hk-surface-2);
+	color: var(--hk-text);
+	box-shadow: inset 0 0 0 1px var(--hk-hairline);
+}
+/* A banner's one action, where it must be a button (billing.spec drives
+   "Update card" as one): drawn as the banner's inline link. */
+.hk .hk-banner-action {
+	display: inline;
+	padding: 0;
+	border: 0;
+	background: none;
+	font: inherit;
+	font-weight: 500;
+	color: inherit;
+	cursor: pointer;
+	text-decoration: underline;
+	text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+	text-underline-offset: 3px;
+}
+/* On touch the inline action keeps its line height and takes a 44px tall
+   hit box, as the layout's `hit` utility does. */
+@media (pointer: coarse), (max-width: 639.98px) {
+	.hk .hk-banner-action {
+		position: relative;
+	}
+	.hk .hk-banner-action::before {
+		content: '';
+		position: absolute;
+		inset: -11px 0;
+	}
+}
+.hk .hk-banner-action:hover,
+.hk .hk-banner a:hover {
+	text-decoration-color: currentColor;
+}
+.hk .hk-banner a {
+	text-decoration: underline;
+	text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+	text-underline-offset: 3px;
+}
+.hk .hk-banner > p {
+	margin: 0;
+}
+
+/* The ghost's 44px target belongs to touch only, as Guide B 12.1 has
+   it; the kit's rule applies it at every width, which made a row with a
+   Delete 49px on a desktop (review r1 sys-2). */
+@media not ((pointer: coarse) or (max-width: 639.98px)) {
+	.hk .hk-btn-ghost--touch {
+		min-height: 0;
+		min-width: 0;
+		margin-block: 0;
+		padding-inline: 0.625rem;
+	}
+}
+
+/* ---------- Inputs ---------- */
+
+/* A search field: the magnifier in the kit chevron's #71717a, which reads
+   on both themes. */
+.hk .hk-input.hk-input--search {
+	padding-left: 2rem;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2371717a' stroke-width='1.4' stroke-linecap='round'%3E%3Ccircle cx='7' cy='7' r='4.5'/%3E%3Cpath d='M10.5 10.5L13.5 13.5'/%3E%3C/svg%3E");
+	background-repeat: no-repeat;
+	background-position: left 0.625rem center;
+	background-size: 1rem;
+}
+/* A form's fields are 20px apart (system.md "Spacing"); a line of help
+   under a field is 13px muted, 6px under the control, and wraps at the
+   prose measure. */
+.hk .hk-fields {
+	gap: var(--hk-field-gap);
+}
+.hk .hk-field-help {
+	max-width: var(--hk-w-prose);
+	margin: 0.375rem 0 0;
+	font-size: 0.8125rem;
+	line-height: 1.25rem;
+	color: var(--hk-text-3);
+	text-wrap: pretty;
+}
+.hk .hk-check {
+	min-height: 1.5rem;
+}
+/* A label that wraps must not squeeze its box (the kit sets no
+   flex-shrink, review r1 dash-r1-2). A label of several lines sets
+   align-items: flex-start and a top margin itself. */
+.hk .hk-check input {
+	flex-shrink: 0;
+}
+@media (pointer: coarse), (max-width: 639.98px) {
+	.hk .hk-check {
+		min-height: 2.75rem;
+	}
+}
+
+/* Every select draws the kit's chevron, a select styled as .hk-input too
+   (Notifications' Hold and Slack channel showed the browser's own), at
+   the icon set's 1.4 stroke (council r1). */
+.hk :is(.hk-select, select.hk-input) {
+	appearance: none;
+	padding-right: 2.25rem;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2371717a' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+	background-repeat: no-repeat;
+	background-position: right 0.625rem center;
+	background-size: 1rem;
+	cursor: pointer;
+}
+
+/* The kit's checkbox (council r1): the browser's blue box sat beside the
+   kit's controls. 16px, the 4px corner, the 3:1 control edge; checked is
+   an ink fill with a tick in the page colour, so it reads in both themes.
+   The accent stays the focus ring's. A chip's or a segment's hidden input
+   is drawn by its label and stays hidden. */
+.hk input[type='checkbox'] {
+	appearance: none;
+	position: relative;
+	display: inline-block;
+	flex: none;
+	width: 1rem;
+	height: 1rem;
+	margin: 0;
+	border: 1px solid var(--hk-check-edge);
+	border-radius: var(--hk-radius-xs);
+	background: var(--hk-surface);
+	vertical-align: -0.1875rem;
+	cursor: pointer;
+	transition:
+		background-color var(--hk-dur-fast) var(--hk-ease),
+		border-color var(--hk-dur-fast) var(--hk-ease);
+}
+.hk input[type='checkbox']::before {
+	content: '';
+	position: absolute;
+	inset: -1px;
+	background: var(--hk-bg);
+	mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.5 8.25l2.25 2.25 4.75-5'/%3E%3C/svg%3E")
+		center / 100% no-repeat;
+	opacity: 0;
+}
+.hk input[type='checkbox']:indeterminate::before {
+	mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M5 8h6'/%3E%3C/svg%3E");
+}
+.hk input[type='checkbox']:is(:checked, :indeterminate) {
+	border-color: var(--hk-text);
+	background: var(--hk-text);
+}
+.hk input[type='checkbox']:is(:checked, :indeterminate)::before {
+	opacity: 1;
+}
+.hk input[type='checkbox']:hover:not(:disabled, :checked, :indeterminate) {
+	border-color: var(--hk-text-2);
+}
+.hk input[type='checkbox']:disabled {
+	border-color: var(--hk-border);
+	background: var(--hk-surface-2);
+	cursor: not-allowed;
+}
+.hk input[type='checkbox']:disabled:is(:checked, :indeterminate) {
+	background: var(--hk-control-edge);
+	border-color: var(--hk-control-edge);
+}
+@media (forced-colors: active) {
+	.hk input[type='checkbox'] {
+		appearance: auto;
+	}
+	.hk input[type='checkbox']::before {
+		content: none;
+	}
+}
+
+/* The radio, in the checkbox's terms (council r3: the browser's blue dot
+   in Edit trigger sat beside ink checkboxes and a hand-drawn radio on
+   Connectors): a 16px ring at the same edge, an ink dot when chosen, the
+   accent kept for focus. A segment's, a chip's or an option card's hidden
+   radio is drawn by its label and is left alone. */
+.hk input[type='radio']:not(:where(.hk-seg *, .hk-chip *, .hk-sr)) {
+	appearance: none;
+	display: inline-block;
+	flex: none;
+	width: 1rem;
+	height: 1rem;
+	margin: 0;
+	border: 1px solid var(--hk-check-edge);
+	border-radius: 50%;
+	background: var(--hk-surface);
+	vertical-align: -0.1875rem;
+	cursor: pointer;
+	transition:
+		background-color var(--hk-dur-fast) var(--hk-ease),
+		border-color var(--hk-dur-fast) var(--hk-ease);
+}
+.hk input[type='radio']:not(:where(.hk-seg *, .hk-chip *, .hk-sr)):checked {
+	border-color: var(--hk-text);
+	background: var(--hk-text);
+	box-shadow: inset 0 0 0 3px var(--hk-surface);
+}
+.hk input[type='radio']:not(:where(.hk-seg *, .hk-chip *, .hk-sr)):hover:not(:disabled, :checked) {
+	border-color: var(--hk-text-2);
+}
+.hk input[type='radio']:not(:where(.hk-seg *, .hk-chip *, .hk-sr)):disabled {
+	border-color: var(--hk-border);
+	background: var(--hk-surface-2);
+	cursor: not-allowed;
+}
+@media (forced-colors: active) {
+	.hk input[type='radio']:not(:where(.hk-seg *, .hk-chip *, .hk-sr)) {
+		appearance: auto;
+	}
+}
+
+/* ---------- Joined controls ---------- */
+
+/* Compact 30px segmented controls at every width (2px track padding + 26px
+   items, sized to content), with a quiet elevated thumb rather than a heavy
+   bordered box. Touch hit areas expand invisibly to 44px above. */
+.hk .hk-seg {
+	padding: 2px;
+	border-radius: var(--hk-radius-7);
+}
+.hk .hk-seg label:has(input:checked),
+.hk .hk-seg .hk-seg-thumb {
+	border-radius: var(--hk-radius-sm);
+	box-shadow:
+		0 1px 2px rgb(0 0 0 / 0.08),
+		0 0 0 1px rgb(24 24 27 / 0.08);
+}
+/* Focus on a joined control is a 2px accent ring drawn inside the item,
+   as an outline, so no selected look's shadow hides it. */
+.hk .hk-seg label:has(input:focus-visible),
+.hk :is(.hk-seg--links, .hk-seg--buttons) > :is(a, button):focus-visible,
+.hk .hk-tablist [role='tab']:focus-visible {
+	outline: 2px solid var(--hk-accent);
+	outline-offset: -2px;
+	border-radius: var(--hk-radius-sm);
+}
+.hk .hk-seg label:has(input:focus-visible:not(:checked)) {
+	box-shadow: none;
+}
+
+/* Segmented with a sliding thumb (Segmented.svelte, ThemeSwitch.svelte). */
+.hk .hk-seg.hk-seg--slide {
+	position: relative;
+	grid-template-columns: repeat(var(--n), minmax(0, 1fr));
+	grid-auto-flow: row;
+}
+.hk .hk-seg--slide .hk-seg-thumb {
+	position: absolute;
+	top: 2px;
+	bottom: 2px;
+	left: 2px;
+	width: calc((100% - 4px) / var(--n));
+	transform: translateX(calc(var(--i) * 100%));
+	border-radius: var(--hk-radius-sm);
+	background: var(--hk-surface);
+	transition: transform var(--hk-dur-slide) var(--hk-ease);
+	pointer-events: none;
+}
+.hk .hk-seg--slide label:has(input:checked) {
+	background: transparent;
+	box-shadow: none;
+}
+/* Before hydration (prerendered HTML, scripts off) no thumb is placed. */
+.hk .hk-seg--slide:not([data-ready]) .hk-seg-thumb {
+	display: none;
+}
+.hk .hk-seg--slide:not([data-ready]) label:has(input:checked) {
+	background: var(--hk-surface);
+	box-shadow:
+		0 1px 2px rgb(0 0 0 / 0.08),
+		0 0 0 1px rgb(24 24 27 / 0.08);
+}
+
+/* Segmented-look links and buttons: compact 30px track, auto width. */
+.hk :is(.hk-seg--links, .hk-seg--buttons) {
+	display: inline-flex;
+	width: fit-content;
+	max-width: 100%;
+	padding: 2px;
+	gap: 0;
+	border-radius: var(--hk-radius-7);
+	background: var(--hk-surface-2);
+	box-shadow: inset 0 0 0 1px var(--hk-hairline);
+}
+.hk :is(.hk-seg--links, .hk-seg--buttons) > :is(a, button) {
+	position: relative;
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	gap: 0.375rem;
+	height: 1.625rem;
+	padding: 0 0.625rem;
+	border: 0;
+	border-radius: var(--hk-radius-sm);
+	background: transparent;
+	font: inherit;
+	font-size: 0.8125rem;
+	font-weight: 500;
+	color: var(--hk-text-3);
+	white-space: nowrap;
+	text-decoration: none;
+	cursor: pointer;
+	transition:
+		color var(--hk-dur-fast) var(--hk-ease),
+		background-color var(--hk-dur-fast) var(--hk-ease);
+}
+.hk :is(.hk-seg--links, .hk-seg--buttons) > :is(a, button):hover {
+	color: var(--hk-text);
+}
+.hk .hk-seg--links > a[aria-current='page'],
+.hk .hk-seg--buttons > button[aria-pressed='true'] {
+	color: var(--hk-text);
+	background: var(--hk-surface);
+	box-shadow:
+		0 1px 2px rgb(0 0 0 / 0.08),
+		0 0 0 1px rgb(24 24 27 / 0.08);
+}
+/* Uniform compact height across all joined controls (30px total). */
+.hk :is(.hk-seg--links, .hk-seg--buttons) > :is(a, button),
+.hk :is(.hk-seg--sm.hk-seg--links, .hk-seg--sm.hk-seg--buttons) > :is(a, button),
+.hk .hk-seg:not(.hk-seg--touch) label,
+.hk .hk-tablist [role='tab'] {
+	height: 1.625rem;
+	padding: 0 0.625rem;
+	font-size: 0.8125rem;
+}
+
+/* ARIA tablist (config's Menu and Nix): same compact 30px track. */
+.hk .hk-tablist {
+	display: inline-flex;
+	width: fit-content;
+	max-width: 100%;
+	padding: 2px;
+	border-radius: var(--hk-radius-7);
+	background: var(--hk-surface-2);
+	box-shadow: inset 0 0 0 1px var(--hk-hairline);
+}
+.hk .hk-tablist [role='tab'] {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	height: 1.625rem;
+	padding: 0 0.625rem;
+	border: 0;
+	border-radius: var(--hk-radius-sm);
+	background: transparent;
+	font: inherit;
+	font-size: 0.8125rem;
+	font-weight: 500;
+	color: var(--hk-text-3);
+	cursor: pointer;
+	transition: color var(--hk-dur-fast) var(--hk-ease);
+}
+.hk .hk-tablist [role='tab']:hover {
+	color: var(--hk-text);
+}
+.hk .hk-tablist [role='tab'][aria-selected='true'] {
+	color: var(--hk-text);
+	background: var(--hk-surface);
+	box-shadow:
+		0 1px 2px rgb(0 0 0 / 0.08),
+		0 0 0 1px rgb(24 24 27 / 0.08);
+}
+
+/* Dark: quiet raised fill, no bright border. */
+:root[data-theme='dark']
+	.hk
+	:is(
+		.hk-seg label:has(input:checked),
+		.hk-seg .hk-seg-thumb,
+		.hk-seg--links > a[aria-current='page'],
+		.hk-seg--buttons > button[aria-pressed='true'],
+		.hk-tablist [role='tab'][aria-selected='true']
+	) {
+	background: #27272a;
+	color: #fafafa;
+	box-shadow:
+		inset 0 1px 0 rgb(255 255 255 / 0.06),
+		0 1px 2px rgb(0 0 0 / 0.45);
+}
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light'])
+		.hk
+		:is(
+			.hk-seg label:has(input:checked),
+			.hk-seg .hk-seg-thumb,
+			.hk-seg--links > a[aria-current='page'],
+			.hk-seg--buttons > button[aria-pressed='true'],
+			.hk-tablist [role='tab'][aria-selected='true']
+		) {
+		background: #27272a;
+		color: #fafafa;
+		box-shadow:
+			inset 0 1px 0 rgb(255 255 255 / 0.06),
+			0 1px 2px rgb(0 0 0 / 0.45);
+	}
+}
+:root[data-theme='dark'] .hk .hk-seg--slide[data-ready] label:has(input:checked) {
+	background: transparent;
+	box-shadow: none;
+}
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light'])
+		.hk
+		.hk-seg--slide[data-ready]
+		label:has(input:checked) {
+		background: transparent;
+		box-shadow: none;
+	}
+}
+
+/* ---------- Page tabs ---------- */
+
+/* A project's views (ProjectTabs): a row on the title rule, current in ink
+   with a 1px ink edge lying on the rule, weight unchanged. */
+/* The row scrolls sideways on a narrow screen, and a scroll box clips both
+   axes: the 1px padding keeps the current tab's edge, which hangs 1px below
+   the row, inside the box, and the -1px margin puts it back on the rule. */
+.hk .hk-tabs {
+	display: flex;
+	gap: 1.25rem;
+	overflow-x: auto;
+	overflow-y: hidden;
+	padding-bottom: 1px;
+	margin-bottom: -1px;
+	scrollbar-width: none;
+}
+.hk .hk-tabs::-webkit-scrollbar {
+	display: none;
+}
+.hk .hk-tabs > a {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	height: 2.375rem;
+	margin-bottom: -1px;
+	border-bottom: 1.5px solid transparent;
+	font-size: 0.875rem;
+	color: var(--hk-text-2);
+	text-decoration: none;
+	white-space: nowrap;
+	transition:
+		color var(--hk-dur-fast) var(--hk-ease),
+		border-color var(--hk-dur-fast) var(--hk-ease);
+}
+.hk .hk-tabs > a:hover {
+	color: var(--hk-text);
+}
+.hk .hk-tabs > a[aria-current='page'] {
+	color: var(--hk-text);
+	font-weight: 500;
+	border-bottom-color: var(--hk-text);
+}
+.hk .hk-tabs > a:focus-visible {
+	outline-offset: -2px;
+}
+/* A row of tabs that scrolls fades cleanly at the edge that hides tabs. */
+.hk .hk-tabs[data-fade-start] {
+	mask-image: linear-gradient(to right, transparent, black 2rem);
+}
+.hk .hk-tabs[data-fade-end] {
+	mask-image: linear-gradient(to left, transparent, black 2rem);
+}
+.hk .hk-tabs[data-fade-start][data-fade-end] {
+	mask-image: linear-gradient(
+		to right,
+		transparent,
+		black 2rem,
+		black calc(100% - 2rem),
+		transparent
+	);
+}
+
+/* ---------- Tables ---------- */
+
+/* A table that may scroll sideways: a focusable region, padded 4px so a
+   focus ring on the first or last column is not clipped while the text
+   edge stays put. */
+.hk .hk-table-wrap {
+	position: relative;
+	overflow-x: auto;
+	padding-inline: 4px;
+	margin-inline: -4px;
+}
+.hk .hk-table-wrap:focus-visible {
+	outline-offset: -2px;
+}
+
+/* The one row (system.md "Rows"): projects, connectors, secrets, tokens,
+   triggers and snapshots are the same list. 44px for one line of text
+   (12px over and under a 20px line), a hairline between rows and one to
+   close the list, 24px between columns. The name leads in 14px 500 ink and
+   takes the room that is left; every other column takes what its content
+   needs (hk-cell-fit), so a table is as wide as its columns and the page's
+   column caps it. */
+.hk .hk-table :is(th, td) {
+	line-height: 1.25rem;
+}
+.hk .hk-table td {
+	padding-block: var(--hk-row-y);
+}
+.hk .hk-table.hk-list {
+	border-bottom: 1px solid var(--hk-hairline);
+}
+.hk .hk-table .hk-cell-name {
+	font-size: 0.875rem;
+	font-weight: 500;
+	color: var(--hk-text);
+	overflow-wrap: anywhere;
+}
+/* A name that links (a connector in its list, a project in a grants table):
+   ink and bare until hover, as names read everywhere. In a row that opens a
+   page (hk-table--hover) the link covers the row, so the whole row is the
+   target and the focus ring is the row's. Opt-in: put hk-name-link on the a. */
+.hk .hk-name-link {
+	color: var(--hk-text);
+	text-decoration: none;
+	text-underline-offset: 3px;
+}
+.hk .hk-name-link:hover {
+	text-decoration: underline;
+	text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+}
+.hk .hk-table--hover .hk-name-link::after {
+	content: '';
+	position: absolute;
+	inset: 0;
+}
+.hk .hk-table--hover .hk-name-link:focus-visible {
+	outline: none;
+}
+.hk .hk-table--hover .hk-name-link:focus-visible::after {
+	outline: 2px solid var(--hk-accent);
+	outline-offset: -2px;
+	border-radius: var(--hk-radius-xs);
+}
+/* An identifier as the name (a secret, a token, a trigger's slug). */
+.hk .hk-table .hk-cell-name.hk-mono,
+.hk .hk-table .hk-cell-name .hk-mono {
+	font-size: 0.8125rem;
+}
+/* A second line under the name: what the hidden columns said, on a phone;
+   a repository or a note, on a desktop when given hk-row-sub--always. */
+.hk .hk-row-sub {
+	display: none;
+	margin-top: 0.125rem;
+	font-family: var(--hk-font-sans);
+	font-size: 0.75rem;
+	font-weight: 400;
+	line-height: 1rem;
+	color: var(--hk-text-3);
+	font-variant-numeric: tabular-nums;
+}
+.hk .hk-row-sub.hk-row-sub--always {
+	display: block;
+}
+.hk .hk-table .hk-cell-fit {
+	width: 1%;
+	white-space: nowrap;
+}
+.hk .hk-table td.hk-cell-fit {
+	color: var(--hk-text-2);
+}
+/* The row's action: a small ghost button, or a quiet menu button for more
+   than one. 7px over and under a 30px button keeps the row at 44px, and the
+   button hangs 10px past the text edge so its label ends on the rule. */
+.hk .hk-table .hk-cell-act {
+	width: 1%;
+	padding-block: 0.4375rem;
+	text-align: right;
+	white-space: nowrap;
+}
+.hk .hk-table .hk-cell-act > :is(.hk-btn-ghost, .hk-btn-secondary):last-child {
+	margin-right: -0.625rem;
+}
+.hk .hk-table .hk-cell-act > .hk-btn-secondary:last-child {
+	margin-right: 0;
+}
+@media (max-width: 639.98px) {
+	/* A phone's row is the name over one quiet line, the action on the
+	   right. The header stays for a screen reader; the columns the second
+	   line repeats are marked hk-desk and leave. */
+	.hk .hk-table.hk-list thead {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip: rect(0, 0, 0, 0);
+		white-space: nowrap;
+	}
+	.hk .hk-table.hk-list :is(th, td).hk-desk {
+		display: none;
+	}
+	.hk .hk-table.hk-list .hk-row-sub {
+		display: block;
+	}
+	.hk .hk-table.hk-list tbody tr:first-child td {
+		border-top: 1px solid var(--hk-hairline);
+	}
+}
+@media (forced-colors: active) {
+	.hk .hk-table .hk-cell-act > :is(.hk-btn-ghost, .hk-btn-secondary):last-child {
+		margin-right: 0;
+	}
+}
+
+/* A list that is not a table (questions, a provider list, channels): the
+   same row. The kit's 14px block padding comes down to the table's 12px. */
+.hk .hk-row {
+	padding-block: var(--hk-row-y);
+}
+
+/* ---------- Read-back facts ---------- */
+
+.hk .hk-facts {
+	margin: 0;
+}
+.hk .hk-facts > div {
+	display: grid;
+	grid-template-columns: 9rem minmax(0, 1fr);
+	gap: 0.25rem 1rem;
+	align-items: baseline;
+	padding: 0.75rem 0;
+	border-top: 1px solid var(--hk-hairline);
+}
+.hk .hk-facts > div:last-child {
+	border-bottom: 1px solid var(--hk-hairline);
+}
+.hk .hk-section .hk-facts > div:first-child {
+	border-top: 0;
+	padding-top: 0;
+}
+.hk .hk-facts dt {
+	font-size: 0.8125rem;
+	color: var(--hk-text-3);
+}
+.hk .hk-facts dd {
+	margin: 0;
+	min-width: 0;
+	font-size: 0.875rem;
+	color: var(--hk-text);
+	overflow-wrap: anywhere;
+}
+@media (max-width: 639.98px) {
+	.hk .hk-facts > div {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}
+.hk .hk-facts.hk-facts--row {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+	gap: 1rem 1.5rem;
+	padding: 1rem 0;
+	border-top: 1px solid var(--hk-hairline);
+	border-bottom: 1px solid var(--hk-hairline);
+}
+.hk .hk-facts.hk-facts--row > div {
+	display: block;
+	padding: 0;
+	border: 0;
+}
+.hk .hk-facts--row dt {
+	font-size: 0.75rem;
+}
+.hk .hk-facts--row dd {
+	margin-top: 0.125rem;
+	font-size: 0.9375rem;
+}
+
+/* ---------- Sections, empty rows ---------- */
+
+/* A page is a stack of sections (system.md "Spacing"): 48px apart on a
+   desktop and 32px on a phone, each head 12px over its rows. The space over
+   a head is at least twice the space under it, so a head belongs to what
+   follows. Round 2's 36px read as cramped (owner, round 3). */
+.hk .hk-section {
+	margin-top: var(--hk-section-gap);
+}
+/* The first section of its column starts at the column's top. A closed
+   <dialog> a component keeps beside its section is not a first child's
+   rival (WaitingCard's sat before "Waiting on you" and pushed the main
+   column 36px under the aside, round 2). */
+.hk .hk-section:first-child,
+.hk .hk-section:nth-child(1 of :not(dialog)) {
+	margin-top: 0;
+}
+/* A head is 30px tall with or without a button, so a section that has an
+   action and one that has none start their rows on the same line. */
+.hk .hk-section-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--hk-s2) var(--hk-s4);
+	min-height: 1.875rem;
+	margin-bottom: var(--hk-head-gap);
+}
+.hk .hk-section-head > :not(h2, h3, button, a.hk-btn, a.hk-btn-secondary, a.hk-link) {
+	font-size: 0.8125rem;
+	color: var(--hk-text-3);
+}
+/* The head's one link keeps a link's colour ("All events", "Connectors"). */
+.hk .hk-section-head > a.hk-link {
+	font-size: 0.8125rem;
+}
+/* A head that leads with a sentence, not a heading (a tab's rule and its
+   one action): the sentence wraps at the prose measure and the action
+   keeps to the right, on a phone too. */
+.hk .hk-section-head > p {
+	flex: 1 1 14rem;
+	min-width: 0;
+	max-width: var(--hk-w-prose);
+	margin: 0;
+	line-height: 1.25rem;
+	text-wrap: pretty;
+}
+.hk .hk-section-head > :is(button, a.hk-btn, a.hk-btn-secondary):last-child {
+	flex: none;
+	margin-left: auto;
+}
+.hk .hk-h1-app {
+	font-size: 1.375rem;
+	line-height: 1.75rem;
+	letter-spacing: -0.02em;
+}
+@media (min-width: 640px) {
+	.hk .hk-h1-app {
+		font-size: 1.75rem;
+		line-height: 2.125rem;
+	}
+}
+/* The one section heading: Inter 15px 600 at every width. Noto Serif is for
+   a page's title and a dialog's title only (council r3: project pages set
+   section heads in the serif while every other page set them in Inter). */
+.hk .hk-h2-app {
+	margin: 0;
+	font-family: var(--hk-font-sans);
+	font-size: 0.9375rem;
+	font-weight: 600;
+	line-height: 1.25rem;
+	letter-spacing: -0.005em;
+	color: var(--hk-text);
+}
+/* A label over a group of rows inside one list ("Revoked", a band of the
+   projects list): the table header's 12px, so it never competes with the
+   section heading above it. */
+.hk .hk-group-label {
+	margin: 0;
+	font-family: var(--hk-font-sans);
+	font-size: 0.75rem;
+	font-weight: 500;
+	line-height: 1rem;
+	letter-spacing: 0;
+	color: var(--hk-text-3);
+}
+/* A count after a heading or a group label: a space and a quiet number,
+   never a middot or parentheses ("Waiting 1", "Revoked 3"). */
+.hk .hk-count {
+	margin-left: 0.375rem;
+	font-size: 0.8125rem;
+	font-weight: 400;
+	letter-spacing: 0;
+	color: var(--hk-text-3);
+	font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Measured columns ---------- */
+
+/* A block inside a page that is narrower than the page's frame takes one of
+   these; PageShell's width and column props set the same widths for a whole
+   page. Flush left, so every page's text starts on one line with its title. */
+.hk .hk-col-prose {
+	max-width: var(--hk-w-prose);
+}
+.hk .hk-col-form {
+	max-width: var(--hk-w-form);
+}
+.hk .hk-col-list {
+	max-width: var(--hk-w-list);
+}
+/* Main and aside: the one two-column layout (a project's Overview). One
+   column until the main one would fall under 30rem beside the aside; the
+   aside is 22rem and the gap 24px, the distance between two surfaces.
+   Order in the markup is the phone's order. */
+.hk .hk-split {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: var(--hk-split-gap);
+	align-items: start;
+}
+@container dash (min-width: 56rem) {
+	.hk .hk-split {
+		grid-template-columns: minmax(0, 1fr) var(--hk-w-aside);
+	}
+}
+.hk .hk-aside {
+	min-width: 0;
+}
+
+/* ---------- Surfaces ---------- */
+
+/* A page with one thing to act on and a body of reference beside it (a
+   project's Overview) ranks them by layer and leaves type size alone (system.md
+   "Surfaces"; research-project-page.md). What you act on stays on the
+   page's ground. A well is the reference layer: the rail's tone, a step
+   under the page, with the 8px corner of a control, a 1px edge and no
+   shadow. A block inside a well keeps its own design: its heading, rows,
+   meters and buttons are what they are on the page's ground. */
+.hk .hk-well {
+	/* The pad is measured from the surface's outer edge, its 1px border
+	   included, so a block keeps a whole measure (320px in the aside). */
+	--hk-pad-x: var(--hk-s6);
+	--hk-pad-y: var(--hk-s6);
+	--hk-inset-x: calc(var(--hk-pad-x) - 1px);
+	--hk-inset-y: calc(var(--hk-pad-y) - 1px);
+	min-width: 0;
+	padding: var(--hk-inset-y) var(--hk-inset-x);
+	border: 1px solid var(--hk-border);
+	border-radius: var(--hk-radius);
+}
+/* --hk-ground is the layer a block stands on, for what paints its own
+   background over scrolling content. */
+.hk .hk-well {
+	--hk-ground: var(--hk-well);
+	--hk-hairline: var(--hk-well-rule);
+	border-color: var(--hk-well-rule);
+	background: var(--hk-well);
+}
+/* The aside's well is the narrow one: 16px at its sides, so its blocks
+   keep a 320px measure. */
+.hk .hk-aside > .hk-well {
+	--hk-pad-x: var(--hk-s4);
+}
+/* Blocks on one surface: a rule from edge to edge between two, the same
+   space over and under it. The surface's edge closes the last. */
+.hk .hk-well > .hk-section {
+	margin-top: 0;
+}
+.hk .hk-well > .hk-section ~ .hk-section {
+	margin: var(--hk-pad-y) calc(-1 * var(--hk-inset-x)) 0;
+	padding: var(--hk-pad-y) var(--hk-inset-x) 0;
+	border-top: 1px solid var(--hk-hairline);
+}
+/* The head and the surface's edge frame a list, so an empty row there is
+   its sentence alone. */
+.hk .hk-well .hk-empty-row {
+	min-height: 0;
+	padding-block: 0;
+	border: 0;
+}
+/* A phone has no room for a card's margins and its padding both: a
+   surface is a band from edge to edge, and its text keeps the page's
+   16px margin. */
+@media (max-width: 639.98px) {
+	.hk .hk-well,
+	.hk .hk-aside > .hk-well {
+		--hk-pad-x: var(--hk-page-x);
+		--hk-pad-y: var(--hk-s5);
+		--hk-inset-x: var(--hk-pad-x);
+		margin-inline: calc(-1 * var(--hk-page-x));
+		border-inline: 0;
+		border-radius: 0;
+	}
+}
+
+/* A heading a test pins, inside an empty row: sans, row size. */
+.hk .hk-empty-title {
+	margin: 0;
+	font-family: var(--hk-font-sans);
+	font-size: 0.875rem;
+	font-weight: 500;
+	letter-spacing: 0;
+	color: var(--hk-text);
+}
+
+/* ---------- Inline confirm ---------- */
+
+/* The confirm opens in place under what asked for it (I-386): one sentence
+   naming target and consequence, then the danger verb and a ghost "Keep
+   it" on one row. */
+.hk .hk-confirm {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.75rem 1rem;
+	padding: 0.875rem 1rem;
+	border-radius: var(--hk-radius);
+	background: var(--hk-surface-2);
+	font-size: 0.875rem;
+	color: var(--hk-text);
+}
+.hk .hk-confirm > p {
+	margin: 0;
+	min-width: 0;
+}
+.hk .hk-confirm-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem;
+}
+
+/* ---------- Bottom bar ---------- */
+
+/* A flow's one primary pinned at the foot on phones (Guide B 12.23):
+   config's Apply. Clears the fixed bottom tab bar via --dash-bottom-nav-h. */
+.hk .hk-bottom-bar {
+	position: sticky;
+	bottom: var(--dash-bottom-nav-h, 0px);
+	z-index: 20;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.75rem;
+	margin-top: 1.75rem;
+	padding: 0.625rem 0;
+	border-top: 1px solid var(--hk-border);
+	background: var(--hk-bg);
+}
+
+/* ---------- Skeleton ---------- */
+
+.hk .hk-skel {
+	display: block;
+	border-radius: var(--hk-radius-xs);
+	background: var(--hk-surface-2);
+}
+.hk .hk-skel-row {
+	display: flex;
+	align-items: center;
+	gap: 1.5rem;
+	height: 3.5rem;
+	border-bottom: 1px solid var(--hk-hairline);
+}
+
+/* ---------- Site header links ---------- */
+
+/* The header's site links: full row height, so the current
+   one's 1px accent edge lies on the header's rule; accent when current,
+   with that edge as the non-colour cue, and no weight change. In the
+   components layer, so a utility (hidden, max-sm:hidden) still wins. */
+.hk .hk-navlink {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	margin-bottom: -1px;
+	border-bottom: 1px solid transparent;
+	font-size: 0.875rem;
+	color: var(--hk-text-2);
+	text-decoration: none;
+	white-space: nowrap;
+	transition:
+		color var(--hk-dur-fast) var(--hk-ease),
+		border-color var(--hk-dur-fast) var(--hk-ease);
+}
+.hk .hk-navlink:hover {
+	color: var(--hk-text);
+}
+.hk .hk-navlink[aria-current='page'] {
+	color: var(--hk-accent);
+	border-bottom-color: var(--hk-accent);
+}
+.hk .hk-navlink:focus-visible {
+	outline-offset: -2px;
+}
+
+/* ---------- Forced colours ---------- */
+
+/* The meter track's colour-mix fill and the banner's tinted ground drop in
+   forced colours: draw the track's edge, so a meter at 0 still shows its
+   limit, and the banner's, so it does not float with no edge. */
+@media (forced-colors: active) {
+	.hk .hk-meter-track {
+		border: 1px solid GrayText;
+		background: Canvas;
+	}
+	.hk .hk-meter-fill {
+		forced-color-adjust: none;
+		background: CanvasText;
+	}
+	.hk .hk-banner {
+		border: 1px solid CanvasText;
+	}
+}
