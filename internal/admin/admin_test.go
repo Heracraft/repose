@@ -291,6 +291,12 @@ func TestAdminSurface(t *testing.T) {
 	if out, err := run(t, e, "hosts", "smoke", "host-01"); err != nil || !strings.Contains(out, "destroy   ok") {
 		t.Fatalf("smoke: %s %v", out, err)
 	}
+	var smokeDestroys int
+	_ = h.Pool.QueryRow(ctx, `select count(*) from audit_log where action = 'project_destroy'
+		and actor = 'admin:test' and detail->>'reason' = 'host_smoke' and detail ? 'op_id'`).Scan(&smokeDestroys)
+	if smokeDestroys != 1 {
+		t.Fatalf("smoke destroy audit rows: %d, want 1", smokeDestroys)
+	}
 	// drain, reconcile, retire refusing while projects remain, mark-lost
 	if _, err := run(t, e, "hosts", "drain", "host-01"); err != nil {
 		t.Fatalf("drain: %v", err)

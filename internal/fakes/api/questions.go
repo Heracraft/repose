@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -113,17 +114,29 @@ func (f *Fake) AddGrantQuestion(projectID, agent, connector, scope string, durat
 			}
 		}
 	}
-	// As the api: a second ask while one is open closes duplicate, and
-	// one within ten minutes of a Deny closes cancelled.
+	// As the api: a second ask while one is open closes duplicate; a
+	// Deny closes only its own question (I-2051).
 	closeAs := ""
 	for _, q := range f.questions {
-		if q.Grant == nil || q.ProjectID != p.ID || q.Grant.ConnectorID != c.ID {
-			continue
-		}
-		if f.pendingNow(q) {
+		if q.Grant != nil && q.ProjectID == p.ID && q.Grant.ConnectorID == c.ID && f.pendingNow(q) {
 			closeAs = "duplicate"
-		} else if closeAs == "" && q.State == "cancelled" && q.Answer != nil && *q.Answer == "denied" && q.AnsweredAt != nil && f.now().Sub(*q.AnsweredAt) < 10*time.Minute {
-			closeAs = "cancelled"
+		}
+	}
+	// As the api (I-2051): the sixth counted grant ask in a minute is
+	// closed rate_limited, its answer the seconds to wait, with no event
+	// and never listed.
+	if closeAs == "" {
+		if wait := f.grantAskWait(p.ID); wait > 0 {
+			now := f.now()
+			a := strconv.Itoa(wait)
+			if agent == "" {
+				agent = "shell"
+			}
+			q := &Question{ID: f.nextID(), ProjectID: p.ID, Project: p.Slug, Agent: agent, Window: agent, Text: text, Options: []string{},
+				State: "rate_limited", Answer: &a, CreatedAt: now, ExpiresAt: now, AnsweredAt: &now, Grant: g}
+			f.questions = append(f.questions, q)
+			f.mu.Unlock()
+			return *q, nil
 		}
 	}
 	f.mu.Unlock()
@@ -262,6 +275,35 @@ func (f *Fake) Questions() []Question {
 // unsigned, since only the real api signs.
 func ReplyToken(questionID string, opt int) string { return fmt.Sprintf("fake.%s.%d", questionID, opt) }
 
+// grantAskWait mirrors the api's ask limit (I-2051): 0 when the project
+// may ask for another grant, else the whole seconds until the oldest of
+// its last 5 counted grant asks is a minute old. Counted: asks put to the
+// owner, in any state since; not duplicate, no_connector or rate_limited.
+func (f *Fake) grantAskWait(projectID string) int {
+	const limit, window = 5, time.Minute
+	now := f.now()
+	var times []time.Time
+	for i := len(f.questions) - 1; i >= 0; i-- {
+		q := f.questions[i]
+		if q.Grant == nil || q.ProjectID != projectID || !q.CreatedAt.After(now.Add(-window)) {
+			continue
+		}
+		switch q.State {
+		case "pending", "answered", "cancelled", "expired":
+			times = append(times, q.CreatedAt)
+		}
+	}
+	if len(times) < limit {
+		return 0
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i].After(times[j]) })
+	left := times[limit-1].Add(window).Sub(now)
+	if wait := int((left + time.Second - 1) / time.Second); wait > 1 {
+		return wait
+	}
+	return 1
+}
+
 func (f *Fake) pendingNow(q *Question) bool {
 	if q.State == "pending" && !q.ExpiresAt.After(f.now()) {
 		q.State = "expired"
@@ -278,7 +320,7 @@ func (f *Fake) listOf(u *userRec, projectID string, pendingOnly bool, limit int)
 			continue
 		}
 		pending := f.pendingNow(q)
-		if pendingOnly && !pending {
+		if (pendingOnly && !pending) || q.State == "rate_limited" {
 			continue
 		}
 		out = append(out, *q)

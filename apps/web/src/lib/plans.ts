@@ -6,6 +6,7 @@
 // so a figure the api changes shows there without a release of the web.
 import type { Plan as ApiPlan, PlanId, Project } from '$lib/api/types';
 import { sizeGB } from '$lib/format';
+import { frozenSince } from '$lib/frozen';
 
 export type { PlanId };
 
@@ -27,6 +28,12 @@ export const MEMORY_STATES: ReadonlySet<Project['state']> = new Set([
 
 /** Whether a machine is holding the plan's memory right now. */
 export const holdsMemory = (p: Pick<Project, 'state'>) => MEMORY_STATES.has(p.state);
+
+/** Whether a machine counts against the plan's memory: a frozen machine
+ * gave its memory back and counts for none, as the api's figure does
+ * (internal/billing RunningMemory, I-1934). */
+export const holdsPlanMemory = (p: Pick<Project, 'state' | 'resting'>) =>
+	holdsMemory(p) && !frozenSince(p);
 
 export interface PlanFigures {
 	id: PlanId;
@@ -139,8 +146,7 @@ export const isOwnHardware = (p: { hosts?: number; memory_gb?: number; memoryGB?
 /** The hosted plans of a list: the ones the cards and the meters are for. */
 export const hostedPlans = <T extends { hosts?: number; memory_gb?: number; memoryGB?: number }>(
 	plans: T[]
-) =>
-	plans.filter((p) => !isOwnHardware(p));
+) => plans.filter((p) => !isOwnHardware(p));
 
 /** One of GET /billing's plans in the shape the cells draw. */
 export function fromApi(p: ApiPlan): PlanFigures {

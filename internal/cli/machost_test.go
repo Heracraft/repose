@@ -570,3 +570,20 @@ func TestFreeDiskIsInTheGBFinderShows(t *testing.T) {
 		t.Fatalf("gbOf just under 10 GB = %d, want 9", got)
 	}
 }
+
+// TestLowMemoryLine: a Mac under 16 GB gets a warning, a 16 GB one and an
+// unread figure none (I-2062).
+func TestLowMemoryLine(t *testing.T) {
+	for _, c := range []struct {
+		mem  int64
+		warn bool
+	}{{8 << 30, true}, {12 << 30, true}, {16 << 30, false}, {15<<30 + 1<<29, false}, {0, false}} {
+		got := lowMemoryLine(c.mem)
+		if (got != "") != c.warn {
+			t.Errorf("lowMemoryLine(%d GiB) = %q, want a warning: %v", c.mem>>30, got, c.warn)
+		}
+		if c.warn && !strings.Contains(got, fmt.Sprintf("%d GB", c.mem>>30)) {
+			t.Errorf("lowMemoryLine(%d GiB) = %q names no figure", c.mem>>30, got)
+		}
+	}
+}

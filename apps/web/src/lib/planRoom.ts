@@ -1,12 +1,12 @@
 // What a plan has room for when a machine is made (DECISIONS I-1612): the
 // api refuses a start past the plan's memory (internal/billing/gate.go,
 // `payment_required`, `plan_limit`), counting every machine in
-// MEMORY_STATES at its class's memory. New project reads the same figure
+// MEMORY_STATES at its class's memory, frozen ones left out. New project reads the same figure
 // so its default is one the api takes, and says so before Enter when
 // nothing fits.
 import type { BillingMode } from './billingMode';
 import { classMemoryGB, unsized } from './format';
-import { holdsMemory } from './plans';
+import { holdsPlanMemory } from './plans';
 import type { Billing, Project } from './api/types';
 
 /** The classes, smallest first (docs/interfaces/README.md). */
@@ -37,14 +37,17 @@ export function planRoom(
 	mode: BillingMode,
 	billing: Pick<Billing, 'usage'> | undefined,
 	projects:
-		| Pick<Project, 'id' | 'name' | 'slug' | 'class' | 'state' | 'sized' | 'host_name'>[]
+		| Pick<
+				Project,
+				'id' | 'name' | 'slug' | 'class' | 'state' | 'resting' | 'sized' | 'host_name'
+		  >[]
 		| undefined
 ): PlanRoom | undefined {
 	const limitGB = billing?.usage.memory_gb ?? 0;
 	if (!METERED.has(mode) || limitGB <= 0 || !projects) return undefined;
 	// A machine on a host of the account's own (host_name set, sized or
 	// not) holds none of the plan (internal/billing's RunningMemory, I-1704).
-	const holders = projects.filter((p) => holdsMemory(p) && !unsized(p) && !p.host_name);
+	const holders = projects.filter((p) => holdsPlanMemory(p) && !unsized(p) && !p.host_name);
 	return {
 		limitGB,
 		usedGB: holders.reduce((n, p) => n + classMemoryGB(p.class), 0),

@@ -352,6 +352,12 @@
 		return 'idle';
 	}
 
+	/** A host under 16 GB, where machines run slow (I-2062). A 16 GB box
+	 * reports about 15.5 GiB, so the line starts below 14 GiB. */
+	function lowMemory(h: OwnedHost): boolean {
+		return h.mem_bytes > 0 && h.mem_bytes < 14 * 2 ** 30;
+	}
+
 	/** Its size, once it has told us; nothing before. */
 	function size(h: OwnedHost): string {
 		if (!h.mem_bytes) return '—';
@@ -520,6 +526,10 @@
 								>
 								{#if h.mem_bytes}<span class="hk-row-sub">{size(h)}</span>{/if}
 								{#if h.projects}<span class="hk-row-sub">{machines(h)}</span>{/if}
+								{#if lowMemory(h)}<span
+										class="hk-row-sub hk-row-sub--always low-mem"
+										data-testid="host-low-memory">Under 16 GB: your machines will be slow.</span
+									>{/if}
 							</td>
 							<td class="hk-cell-fit hk-desk"
 								><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(
@@ -828,5 +838,8 @@
 	}
 	.hdlg-first {
 		margin: 0 0 0.5rem;
+	}
+	.low-mem {
+		color: var(--hk-warn);
 	}
 </style>

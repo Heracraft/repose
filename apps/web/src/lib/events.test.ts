@@ -69,6 +69,13 @@ describe('eventKind', () => {
 			tone: 'attention',
 			group: 'machine'
 		});
+		// The account's own host went offline and came back (I-2058): the
+		// offline one waits on the owner, and both are machine events.
+		expect(eventKind('host_offline').tone).toBe('attention');
+		expect(eventKind('host_offline').group).toBe('machine');
+		expect(eventKind('host_back').group).toBe('machine');
+		expect(EVENT_FILTERS.machine).toContain('host_offline');
+		expect(EVENT_FILTERS.machine).toContain('host_back');
 	});
 	it('shows an unknown kind by its own name, as words', () => {
 		expect(eventKind('pool_high')).toEqual({

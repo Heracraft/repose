@@ -53,7 +53,7 @@ On a nearly full disk, `repose rm` may keep no final snapshot, and says so.
 
 **A machine's disk is read-only, or the kernel asks for e2fsck.** Your host's disk filled while it ran. `repose restart todo-app` checks and repairs the disk before the machine boots.
 
-**Machines on your Mac started cold after a restart.** Only a [restart through repose](/docs/own-hardware-mac#restart-a-mac) keeps their memory.
+**Machines on your Mac started cold after a restart.** Only a [restart through repose](/docs/own-hardware#restart-a-mac) keeps their memory.
 
 **Your own hardware trial or plan ended.** Your machines were snapshotted and stopped, and nothing was deleted. Choose a plan on **Billing**, then start each machine.
 

@@ -64,7 +64,7 @@ const macLockStillOn = "The automatic lock is still on. To turn it off, run " + 
 // macNoLoginNotice is `repose host add`'s last word on a Mac nobody is
 // logged in to (DECISIONS I-2002): the machines run, and what they cannot
 // do until someone logs in.
-const macNoLoginNotice = "You aren't logged in at this Mac's screen, so you can't save its machines' memory: idle machines keep holding theirs, and a restart loses it. https://repose.run/docs/own-hardware-mac#when-nobody-is-logged-in"
+const macNoLoginNotice = "You aren't logged in at this Mac's screen, so you can't save its machines' memory: idle machines keep holding theirs, and a restart loses it. https://repose.run/docs/own-hardware#when-nobody-is-logged-in"
 
 // macLockedLine is `repose host ls`'s line for a Mac logged in with its
 // screen locked (I-1726).

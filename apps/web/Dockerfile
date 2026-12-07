@@ -1,9 +1,8 @@
 # Coolify application type "Dockerfile" (08-dashboard.md 5.6): build from
 # the monorepo root (`docker build -f apps/web/Dockerfile .`), health check
-# Includes root install.sh and ops/install-host-x86.sh at build time.
-# Coolify deploys web on changes under apps/web only, so a change to either
-# file reaches repose.run at the next web deploy; 2026-12-07 a key rotation
-# waited on one (I-2054). Coolify's watch paths should list both.
+# Includes root install.sh and ops/install-host-x86.sh at build time. The
+# app's Coolify watch paths list both (2026-12-07, I-2054), so a change to
+# either deploys web.
 # path /healthz, no host port mapping so Traefik routes 3000 and deploys
 # roll.
 

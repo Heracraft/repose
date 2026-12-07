@@ -28,7 +28,9 @@ order: 14.225
 
 `viewer` and `editor`. A `viewer` grant can't use the `editor` role.
 
-An agent can ask for less: `read` or `edit` of `s3`, `lambda`, `logs`, `dynamodb`, `sqs`, `ecr` or `cloudwatch`, on every resource or one, like `s3:edit:my-bucket/uploads` or `lambda:read:deploy-fn`. The grant then holds only those actions.
+An agent can ask for less: `read` or `edit` of `s3`, `lambda`, `logs`, `dynamodb`, `sqs`, `ecr`, `cloudwatch` or `amplify`, on every resource or one, like `s3:edit:my-bucket/uploads` or `lambda:read:deploy-fn`. The grant then holds only those actions.
+
+`amplify` covers Amplify Hosting (`aws amplify`), which deploys static sites by upload. Only `amplify:edit` on every app can create an app. The new Amplify (`aws amplifygen3`) needs IAM to create one, which no AWS grant holds. When you add a domain, Amplify lists your Route 53 zones with the grant.
 
 ## What the agents see
 

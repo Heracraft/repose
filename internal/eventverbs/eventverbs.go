@@ -54,6 +54,10 @@ var Verbs = map[string]string{
 	"disk_stopped":   "stopped, host disk nearly full",
 	"disk_errors":    "disk errors, host disk full",
 	"host_disk_high": "host disk filling up",
+	// A host of the user's own stopped answering for five minutes, and
+	// answers again (DECISIONS I-2058).
+	"host_offline": "host offline",
+	"host_back":    "host back online",
 	// A running machine whose guestd has not answered for about three
 	// minutes (DECISIONS I-1652). It notifies nobody.
 	"not_answering": "not answering",

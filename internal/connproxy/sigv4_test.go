@@ -56,6 +56,7 @@ func TestRelayAWSSigV4(t *testing.T) {
 	now := time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC)
 	var gotHost, gotPath, gotQuery, gotAuth, gotToken, gotDate, gotTarget string
 	var gotBody []byte
+	answer401 := false
 	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		gotHost = req.URL.Host
 		gotPath = req.URL.Path
@@ -66,6 +67,13 @@ func TestRelayAWSSigV4(t *testing.T) {
 		gotTarget = req.Header.Get(connectors.HeaderAWSTarget)
 		if req.Body != nil {
 			gotBody, _ = io.ReadAll(req.Body)
+		}
+		if answer401 {
+			return &http.Response{
+				StatusCode: http.StatusUnauthorized,
+				Header:     http.Header{"Content-Type": {"application/json"}, "X-Amzn-Errortype": {"UnauthorizedException"}},
+				Body:       io.NopCloser(strings.NewReader(`{"message":"not authorized to perform: amplify:CreateWebHook"}`)),
+			}, nil
 		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -149,6 +157,26 @@ func TestRelayAWSSigV4(t *testing.T) {
 	}
 	if gotToken != "realsessiontoken" || gotTarget != "" {
 		t.Fatalf("s3 token=%q target=%q", gotToken, gotTarget)
+	}
+
+	// 3b. A service's own 401 (Amplify's UnauthorizedException for an
+	// action a narrow grant lacks) reaches the agent as AWS sent it, and
+	// the connector stays working: the next call still relays.
+	answer401 = true
+	ampReq := httptest.NewRequest(http.MethodPost, "/r/c-aws/apps/d1a2b3c4d5e6f7/webhooks", strings.NewReader(`{}`))
+	ampReq.Header.Set(connectors.HeaderSealed, string(dr.Child))
+	ampReq.Header.Set(connectors.HeaderSource, "guest="+guest1)
+	ampReq.Header.Set(connectors.HeaderAWSTarget, "us-east-1/amplify")
+	w = httptest.NewRecorder()
+	srv.relay(w, ampReq, hostA)
+	if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "amplify:CreateWebHook") || w.Header().Get("X-Amzn-Errortype") != "UnauthorizedException" {
+		t.Fatalf("aws service 401: status=%d body=%s", w.Code, w.Body.String())
+	}
+	answer401 = false
+	w = httptest.NewRecorder()
+	srv.relay(w, s3Req, hostA)
+	if w.Code != http.StatusOK {
+		t.Fatalf("after an aws service 401: status=%d body=%s", w.Code, w.Body.String())
 	}
 
 	// 4. Forged Repose-AWS-Target is refused with 400.

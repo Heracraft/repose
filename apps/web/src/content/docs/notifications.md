@@ -129,6 +129,7 @@ The first answer wins.
 - A machine ran out of memory and the kernel ended a process in it, at most once an hour.
 - repose stopped a machine: abuse, or a host of your own ran out of memory or nearly out of disk.
 - A host of your own has used 70% of its disk pool, at most once a day, or filled it while a machine ran.
+- A host of your own has been offline for 5 minutes, at most once an hour per host, and is back online.
 - A [temporary machine](/docs/lifecycle) has an hour left, or was destroyed.
 - A machine has sat unused for 24 hours and holds plan memory.
 - An agent got more time on a [connector grant](/docs/connectors) without asking you, because you turned on auto-extend.

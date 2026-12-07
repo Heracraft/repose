@@ -58,6 +58,10 @@ const (
 	// ExitNoConnector: --grant names a connector this project does not
 	// have, or may not use (DECISIONS I-1852).
 	ExitNoConnector = 8
+	// ExitRateLimited: the machine asked for 5 grants in the last minute;
+	// nobody was asked, and the line says how many seconds to wait
+	// (DECISIONS I-2051).
+	ExitRateLimited = 9
 	ExitInterrupted = 130
 )
 
@@ -150,7 +154,8 @@ exit status: 0 answered, 1 the question was never asked, 2 usage, 3 timed
 out, 4 no notification channel is on, 5 cancelled (dismissed, withdrawn,
 the machine stopped, or lost), 6 the user answered in the terminal, 7
 asked and still open with nothing waiting for it, 8 no connector of that
-name for this project, 130 interrupted
+name for this project, 9 too many grant asks in the last minute (wait
+the seconds it printed), 130 interrupted
 `
 
 // askHint is the line after a usage error: the usage is 40 lines, and an
@@ -668,6 +673,9 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 			}
 			_, _ = fmt.Fprintf(stderr, "repose-ask: this project has no connector named %s\n", o.grant)
 			return ExitNoConnector
+		case questions.StateRateLimited:
+			_, _ = fmt.Fprintf(stderr, "repose-ask: this machine asked for %d grants in the last minute; ask again in %d s\n", grantAskLimit, retryAfter(out.st.Answer))
+			return ExitRateLimited
 		case "no_channel":
 			_, _ = fmt.Fprintln(stderr, "repose-ask: no notification channel is on; the owner can turn one on with `repose notify set`")
 			return ExitNoChannel
@@ -684,6 +692,20 @@ func runAsk(args []string, stdin io.Reader, stdout, stderr io.Writer, sigs <-cha
 			return ExitCancelled
 		}
 	}
+}
+
+// grantAskLimit is the api's limit on grant asks a minute (DECISIONS
+// I-2051), named in the rate_limited line.
+const grantAskLimit = 5
+
+// retryAfter reads a rate_limited close's answer, the whole seconds to
+// wait; an answer it cannot read is a minute, the whole window.
+func retryAfter(answer string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(answer))
+	if err != nil || n < 1 || n > 60 {
+		return 60
+	}
+	return n
 }
 
 // openAsk opens the question and returns the state guestd holds for it.

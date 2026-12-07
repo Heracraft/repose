@@ -87,6 +87,10 @@ const (
 	// connector is open on the api (DECISIONS I-1852); repose-ask --grant
 	// exits 7, the other question still waits.
 	StateDuplicate = "duplicate"
+	// StateRateLimited closes a grant question over the machine's grant
+	// ask limit (DECISIONS I-2051); the answer is the seconds to wait,
+	// and repose-ask --grant exits 9. The owner never saw it.
+	StateRateLimited = "rate_limited"
 )
 
 // StatusExtended is the one AnswerQuestion status that closes nothing
@@ -462,7 +466,7 @@ func (s *Store) Wait(ctx context.Context, id string) (Question, error) {
 // question already closed is a no-op, so the api may resend.
 func (s *Store) Answer(id, status, answer string) error {
 	switch status {
-	case StateAnswered, StateCancelled, StateExpired, StateNoChannel, StateNoConnector, StateDuplicate:
+	case StateAnswered, StateCancelled, StateExpired, StateNoChannel, StateNoConnector, StateDuplicate, StateRateLimited:
 	default:
 		return fmt.Errorf("%w: unknown status %q", ErrInvalid, status)
 	}
@@ -561,7 +565,7 @@ func (s *Store) closeLocked(id, state, answer, reason string, guest bool) (*Ques
 		return nil, nil
 	}
 	e.q.State = state
-	if state == StateAnswered && (e.q.Secret == "" || answer == PushFailed) {
+	if (state == StateAnswered && (e.q.Secret == "" || answer == PushFailed)) || state == StateRateLimited {
 		e.q.Answer = answer
 	}
 	if (state == StateNoConnector || state == StateCancelled) && e.q.Grant != "" {

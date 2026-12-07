@@ -17,7 +17,8 @@ import (
 // carries the connector, scope and duration; the owner's grant arrives as
 // a push, and the asker exits 0 once mcp.json shows it live; an unknown
 // connector is exit 8 before anyone is asked; a denial is 5; the api's
-// no_connector close is 8; a second ask waits on the first question.
+// no_connector close is 8; a rate_limited close is 9 with the wait
+// (I-2051); a second ask waits on the first question.
 func TestAskGrant(t *testing.T) {
 	old, oldWait := pollWait, grantWait
 	pollWait, grantWait = 1, 3*time.Second
@@ -95,6 +96,14 @@ func TestAskGrant(t *testing.T) {
 		q := g.open(t)
 		_ = g.store.Answer(q.ID, questions.StateDuplicate, "")
 		if c := waitExit(t, done); c != ExitAskedNotAnswered || !strings.Contains(errb.String(), "another grant question") {
+			t.Fatalf("exit %d stderr %q", c, errb)
+		}
+	})
+	t.Run("over the api's ask limit: exit 9 with the wait", func(t *testing.T) {
+		done, _, errb := ask([]string{"--grant", "grafana", "why"}, make(chan os.Signal))
+		q := g.open(t)
+		_ = g.store.Answer(q.ID, questions.StateRateLimited, "38")
+		if c := waitExit(t, done); c != ExitRateLimited || !strings.Contains(errb.String(), "38") {
 			t.Fatalf("exit %d stderr %q", c, errb)
 		}
 	})

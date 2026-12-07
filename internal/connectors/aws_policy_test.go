@@ -11,12 +11,12 @@ import (
 func TestAWSNarrowScopes(t *testing.T) {
 	aws := Lookup(KindAWS)
 	for _, s := range []string{"s3:read", "s3:read:my-bucket", "s3:edit:my-bucket/uploads/", "lambda:edit:deploy-fn", "logs:read:/aws/lambda/deploy-fn",
-		"dynamodb:read:orders", "sqs:edit:jobs.fifo", "ecr:edit:team/app", "cloudwatch:read"} {
+		"dynamodb:read:orders", "sqs:edit:jobs.fifo", "ecr:edit:team/app", "cloudwatch:read", "amplify:edit", "amplify:read:d1a2b3c4d5e6f7"} {
 		if !aws.HasScope(s) {
 			t.Errorf("%q refused", s)
 		}
 	}
-	for _, s := range []string{"ec2:read", "s3:read:Bad_Bucket", "lambda:edit:fn:x", "cloudwatch:read:x", "s3:admin", "iam:edit"} {
+	for _, s := range []string{"ec2:read", "s3:read:Bad_Bucket", "lambda:edit:fn:x", "cloudwatch:read:x", "s3:admin", "iam:edit", "amplify:edit:My_App", "amplify:edit:d12345678901234567890"} {
 		if aws.HasScope(s) {
 			t.Errorf("%q taken", s)
 		}
@@ -68,6 +68,18 @@ func TestAWSNarrowScopes(t *testing.T) {
 	}
 	if p := pol("lambda:edit:fn"); !strings.Contains(p, `"arn:aws:lambda:eu-west-1:123456789012:function:fn:*"`) || !strings.Contains(p, `"lambda:UpdateFunctionCode"`) || strings.Contains(p, "ListFunctions") {
 		t.Errorf("lambda edit of one function: %s", p)
+	}
+	if p := pol("amplify:edit"); !strings.Contains(p, `"arn:aws:amplify:eu-west-1:123456789012:apps/*"`) || !strings.Contains(p, `"amplify:CreateApp"`) || !strings.Contains(p, `"aws:RequestedRegion":["eu-west-1"]`) || !strings.Contains(p, `"amplify:StartDeployment"`) || strings.Contains(p, "PassRole") {
+		t.Errorf("amplify edit of every app: %s", p)
+	}
+	if p := pol("amplify:edit:d1a2b3c4d5e6f7"); !strings.Contains(p, `"arn:aws:amplify:eu-west-1:123456789012:apps/d1a2b3c4d5e6f7/*"`) || strings.Contains(p, "CreateApp") || strings.Contains(p, "ListApps") || !strings.Contains(p, `"route53:ListHostedZones"`) || !strings.Contains(p, `"aws:ViaAWSService":["true"]`) {
+		t.Errorf("amplify edit of one app: %s", p)
+	}
+	if p := pol("amplify:edit:d1a2b3c4d5e6f7,amplify:edit:d7f6e5d4c3b2a1"); strings.Count(p, "route53:ListHostedZones") != 1 {
+		t.Errorf("two apps, Route 53 twice: %s", p)
+	}
+	if p := pol("amplify:read"); strings.Contains(p, "route53") || strings.Contains(p, "aws-mcp") {
+		t.Errorf("amplify read: %s", p)
 	}
 	if part, acct, ok := AWSRoleParts("arn:aws-us-gov:iam::123456789012:role/x"); !ok || part != "aws-us-gov" || acct != "123456789012" {
 		t.Errorf("role parts %q %q %v", part, acct, ok)

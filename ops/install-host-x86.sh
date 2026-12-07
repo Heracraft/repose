@@ -214,6 +214,15 @@ kernel_note() {
   esac
   echo "$note"
 }
+# memory_note MEM_BYTES: the line the installer ends with on a box under
+# 16 GB, or nothing (owner, 2026-12-07, I-2062). A 16 GB box reports about
+# 15.5 GiB in MemTotal, so the line starts below 14 GiB. It warns and
+# installs: the box is its owner's to judge.
+memory_note() {
+  local mem=${1:-0}
+  [ "$mem" -gt 0 ] && [ "$mem" -lt $((14 * 1024 * 1024 * 1024)) ] || return 0
+  echo "warning: this box has $(( (mem + 512 * 1024 * 1024) / 1024 / 1024 / 1024 )) GB of memory. Your machines will be slow; repose needs 16 GB."
+}
 # ---- end of kernel check -------------------------------------------------
 
 # ---- pool sizing (ops/install-host-x86-test sources this block) ---------
@@ -436,9 +445,11 @@ if [ "$dry" = 0 ] && ! compgen -G "/var/lib/apt/lists/*Release" >/dev/null; then
   step "apt-get update" -- bash -c 'apt-get update -qq || true'
 fi
 kernel_note=$(kernel_note "$kver" "$ID" "$(kernel_fix_status "$kver" "$ID")")
+memory_note=$(memory_note "$(awk '/^MemTotal:/ { print $2 * 1024 }' /proc/meminfo)")
 }
 
 kernel_note=""
+memory_note=""
 [ "$uninstall" = 1 ] || prepare_install
 
 tmp=$(mktemp -d)
@@ -2285,4 +2296,7 @@ else
 fi
 if [ -n "$kernel_note" ]; then
   say "$kernel_note"
+fi
+if [ -n "$memory_note" ]; then
+  say "$memory_note"
 fi

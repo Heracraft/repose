@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -130,9 +131,37 @@ func TestFakeMirrorsTheAPIAfterReview(t *testing.T) {
 		t.Fatalf("grant on a broken connector: %d %s", r.status, r.body)
 	}
 	want(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/questions/"+q1.ID+"/answer", tok, map[string]any{"answer": "Deny"}), 200)
-	q3, _ := f.AddGrantQuestion(p.ID, "claude", "coolify", "", 0, "z", 0)
-	if q3.State != "cancelled" {
-		t.Fatalf("after a deny: %s", q3.State)
+	// A Deny closes its own question; the next ask reaches the owner
+	// (I-2051), until the fifth counted ask in a minute.
+	deny := func(q Question) {
+		t.Helper()
+		want(t, call(t, f, "POST", "/v1/projects/"+p.ID+"/questions/"+q.ID+"/answer", tok, map[string]any{"answer": "Deny"}), 200)
+	}
+	for i := 2; i <= 5; i++ {
+		q, _ := f.AddGrantQuestion(p.ID, "claude", "coolify", "", 0, "again", 0)
+		if q.State != "pending" {
+			t.Fatalf("ask %d after a deny: %s", i, q.State)
+		}
+		deny(q)
+	}
+	q6, _ := f.AddGrantQuestion(p.ID, "claude", "coolify", "", 0, "z", 0)
+	if wait, _ := strconv.Atoi(func() string {
+		if q6.Answer == nil {
+			return ""
+		}
+		return *q6.Answer
+	}()); q6.State != "rate_limited" || wait < 1 || wait > 60 {
+		t.Fatalf("sixth ask in a minute: %s %v", q6.State, q6.Answer)
+	}
+	var listed struct{ Questions []Question }
+	call(t, f, "GET", "/v1/questions?state=all", tok, nil).json(t, &listed)
+	if len(listed.Questions) < 5 {
+		t.Fatalf("listed %d questions", len(listed.Questions))
+	}
+	for _, q := range listed.Questions {
+		if q.ID == q6.ID {
+			t.Fatal("a rate_limited ask is listed")
+		}
 	}
 	prov := "projects/123456789012/locations/global/workloadIdentityPools/repose/providers/repose"
 	want(t, call(t, f, "POST", "/v1/me/connectors", tok, map[string]any{"kind": "gcp", "inputs": map[string]string{"audience": prov}}), 201)

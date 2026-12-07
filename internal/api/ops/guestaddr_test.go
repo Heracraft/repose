@@ -140,15 +140,22 @@ func TestHelloLeavesAProjectWithAnOpenOpAlone(t *testing.T) {
 	p := h.CreateRunning(u, "izma")
 	pid := p.ID
 
-	// An op nothing will finish, and no address on the row.
+	// An op nothing will finish, and no address on the row. Its command
+	// is sent and unanswered, as a restore's is while it runs: the
+	// engine's tick only checks such an op's timeout, and the Hello's
+	// re-send has no phase to build. An op with no command and no
+	// phases would be finished as done by the first tick.
+	opID := store.NewID()
 	if _, err := h.Pool.Exec(h.Ctx,
-		"insert into ops (id, project_id, kind, state, step, host_id, params) values ($1, $2, 'restore', 'running', 0, $3, '{}'::jsonb)",
-		store.NewID(), pid, p.HostID); err != nil {
+		"insert into ops (id, project_id, kind, state, step, host_id, params, command_id, sent_at) values ($1, $2, 'restore', 'running', 0, $3, '{}'::jsonb, $4, now())",
+		opID, pid, p.HostID, store.NewID()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.Pool.Exec(h.Ctx, "update projects set guest_ip = null, vsock_cid = null where id = $1", pid); err != nil {
 		t.Fatal(err)
 	}
+	// The engine runs: a tick before the Hello must leave the op open.
+	h.Engine.Tick(h.Ctx)
 	h.ReconnectHost(t)
 	// The Hello has been handled once the host is connected again; give
 	// the reconcile the same room the other tests' WaitFor gives it.
@@ -156,6 +163,10 @@ func TestHelloLeavesAProjectWithAnOpenOpAlone(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if got := h.Project(pid); got.GuestIP != nil {
 		t.Fatalf("the reconcile wrote %v while an op was open", got.GuestIP)
+	}
+	var state string
+	if err := h.Pool.QueryRow(h.Ctx, "select state from ops where id = $1", opID).Scan(&state); err != nil || state != "running" {
+		t.Fatalf("the open op ended during the test (state %q, %v): the check above proved nothing", state, err)
 	}
 }
 

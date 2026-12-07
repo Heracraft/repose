@@ -101,6 +101,21 @@ func checkMacForHost(f macFacts) error {
 	return nil
 }
 
+// lowMemoryBytes is where a host's machines turn slow: under 16 GB, the
+// system and two agents with their tools use all of it (owner,
+// 2026-12-07, I-2062). A 16 GB Mac reports 16 GiB and a 16 GB Linux box
+// about 15.5 GiB, so the line starts below 14 GiB.
+const lowMemoryBytes = 14 << 30
+
+// lowMemoryLine is the warning `repose host add` ends with on a Mac under
+// 16 GB, or "". It warns and installs: the Mac is its owner's to judge.
+func lowMemoryLine(memBytes int64) string {
+	if memBytes <= 0 || memBytes >= lowMemoryBytes {
+		return ""
+	}
+	return fmt.Sprintf("Warning: this Mac has %d GB of memory. Your machines will be slow; repose needs 16 GB.", (memBytes+1<<29)>>30)
+}
+
 // macHostCanInstall is every refusal that needs no host, run before one
 // is minted (the mint is not free to undo, I-1422).
 func macHostCanInstall() error {
@@ -328,6 +343,11 @@ func macHostInstall(ctx context.Context, e *Env, argument, hostName, argumentPat
 		_ = os.Remove(argumentPath)
 	}
 	_, _ = fmt.Fprintf(e.ErrOut, "%s joined your account in %ds.\n", who, int(time.Since(t0).Seconds()+0.5))
+	if facts, err := readMacFacts(); err == nil {
+		if line := lowMemoryLine(facts.MemBytes); line != "" {
+			_, _ = fmt.Fprintln(e.ErrOut, line)
+		}
+	}
 	// Asked once, here: what decides whether resting machines give their
 	// memory back on this Mac (DECISIONS I-1738, amending I-1726).
 	macAskLock(ctx, e, user)

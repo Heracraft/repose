@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,10 @@ const (
 	// machine's question for that connector is still open; repose-ask
 	// exits 7, the asked-not-answered code (critic cr-cn-api finding 6).
 	StateDuplicate = "duplicate"
+	// StateRateLimited closes a `repose-ask --grant` over the machine's
+	// grant ask limit, never shown to the owner; its answer is the
+	// seconds to wait, and repose-ask exits 9 (DECISIONS I-2051).
+	StateRateLimited = "rate_limited"
 )
 
 // A grant question's two options (DECISIONS I-1852) and the answer text
@@ -57,11 +62,22 @@ const (
 	GrantYes    = "Grant"
 	GrantNo     = "Deny"
 	GrantAnswer = "granted"
-	// grantDenied is the answer text a Deny stores on its cancelled row:
-	// the cool-off counts these and nothing else (a Dismiss, a machine
-	// stop, a failed grant are not a deny).
-	grantDenied  = "denied"
-	grantCooloff = 10 * time.Minute
+	// grantDenied is the answer text a Deny stores on its cancelled row.
+	// A Deny closes that one question; the next ask reaches the owner
+	// (DECISIONS I-2051 ended I-1852's ten-minute cool-off).
+	grantDenied = "denied"
+)
+
+// The grant ask limit (DECISIONS I-2051): a machine (its project) may put
+// GrantAskLimit grant asks to the owner, or have them granted at once, in
+// any GrantAskWindow, across connectors. The next is closed rate_limited
+// with the seconds until the oldest of them leaves the window.
+const (
+	GrantAskLimit  = 5
+	GrantAskWindow = time.Minute
+	// RateLimitedKeep is how long a delivered rate_limited row stays
+	// before the worker deletes it.
+	RateLimitedKeep = 10 * time.Minute
 )
 
 // GrantAsk is what the connectors service makes of a `repose-ask --grant`.
@@ -418,6 +434,8 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		// definition marks Confirm, which is approved on the dashboard.
 		var grantID, grantScope, grantDur, refused, liveScope, liveUntil any
 		closeAs := ""
+		// closeAnswer: a rate_limited close's seconds to wait (I-2051).
+		var closeAnswer any
 		// auto: granted at once with nobody asked (DECISIONS I-1910,
 		// I-2050).
 		auto := false
@@ -451,20 +469,23 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 					opts = []string{GrantNo}
 				}
 				// One open grant question per machine per connector
-				// (closed duplicate, exit 7), and ten minutes after an
-				// explicit Deny (closed cancelled, exit 5) (proposal §9).
-				var open, denied bool
-				if err := s.pool.QueryRow(ctx, `select
-					exists (select 1 from questions where project_id = $1 and grant_connector_id = $2 and state = 'pending' and expires_at > now()),
-					exists (select 1 from questions where project_id = $1 and grant_connector_id = $2 and state = 'cancelled' and answer = $4 and answered_at > $3)`,
-					p.ID, ask.ConnectorID, s.Now().Add(-grantCooloff), grantDenied).Scan(&open, &denied); err != nil {
+				// (closed duplicate, exit 7), then the ask limit (closed
+				// rate_limited, exit 9; DECISIONS I-2051).
+				var open bool
+				if err := s.pool.QueryRow(ctx, `select exists (select 1 from questions where project_id = $1 and grant_connector_id = $2 and state = 'pending' and expires_at > now())`,
+					p.ID, ask.ConnectorID).Scan(&open); err != nil {
 					return err
 				}
-				switch {
-				case open:
+				if open {
 					closeAs = StateDuplicate
-				case denied:
-					closeAs = StateCancelled
+				} else {
+					wait, err := s.grantAskWait(ctx, p.ID)
+					if err != nil {
+						return err
+					}
+					if wait > 0 {
+						closeAs, closeAnswer = StateRateLimited, strconv.Itoa(wait)
+					}
 				}
 			}
 		}
@@ -477,6 +498,11 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		}
 		now := s.Now()
 		if ts.IsZero() || ts.Sub(now).Abs() > 5*time.Minute {
+			ts = now
+		}
+		// The ask limit counts grant asks by created_at, so a grant
+		// question takes the api's clock, which a guest cannot move.
+		if q.GetGrantConnector() != "" {
 			ts = now
 		}
 		channels, err := events.Channels(ctx, s.pool, p.UserID)
@@ -507,9 +533,15 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		if auto && state == StatePending {
 			autoVia = connectorkinds.ViaAutomatic
 		}
+		// The answer column at insert: a no_connector close's reason, or
+		// a rate_limited close's wait; never both.
+		answerCol := refused
+		if closeAnswer != nil {
+			answerCol = closeAnswer
+		}
 		if _, err := s.pool.Exec(ctx, `insert into questions (id, project_id, guest_id, event_id, agent, tmux_window, text, options, state, expires_at, deliver_next_at, created_at, secret_name, grant_connector_id, grant_scope, grant_duration_s, answered_via, answer, grant_live_scope, grant_live_until)
 			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) on conflict (id) do nothing`,
-			id, p.ID, gid, eventID, agent, window, text, opts, state, ts.Add(timeout), nextAt, ts, secret, grantID, grantScope, grantDur, autoVia, refused, liveScope, liveUntil); err != nil {
+			id, p.ID, gid, eventID, agent, window, text, opts, state, ts.Add(timeout), nextAt, ts, secret, grantID, grantScope, grantDur, autoVia, answerCol, liveScope, liveUntil); err != nil {
 			return err
 		}
 		// Whatever row won a race, its event id is the one to use; a row
@@ -540,6 +572,10 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		// the notice has the question's event id, so a resend after a
 		// crash between the grant and the notice sends it once.
 		return s.extendedNotice(ctx, id, p.ID, p.Slug)
+	}
+	// An ask over the limit reaches nobody (DECISIONS I-2051).
+	if st == StateRateLimited {
+		return nil
 	}
 	// The event is inserted last and by a fixed id, so a failure between
 	// the two inserts is repaired by the host's resend.
@@ -586,6 +622,36 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 	_, _, err = s.events.Insert(ctx, events.Incoming{ID: eventID, ProjectID: p.ID, TS: row.created, Kind: "agent_question", Agent: row.agent, Window: w, Summary: row.text, Source: "host",
 		LinkURL: q.GetLinkUrl(), LinkLabel: q.GetLinkLabel()})
 	return err
+}
+
+// grantAskWait is the ask limit (DECISIONS I-2051): 0 when the project
+// may ask for another grant now, else the whole seconds (at least 1) until
+// the oldest counted ask leaves the window. It counts the grant asks put
+// to the owner or granted at once, whatever became of them: a question
+// inserted pending (now answered, cancelled, expired or still open). It
+// leaves out what was closed at insert and reached nobody: duplicate,
+// no_connector, no_channel and its own rate_limited.
+func (s *Service) grantAskWait(ctx context.Context, projectID uuid.UUID) (int, error) {
+	now := s.Now()
+	rows, err := s.pool.Query(ctx, `select created_at from questions
+		where project_id = $1 and grant_connector_id is not null and created_at > $2
+		and state in ('pending', 'answered', 'cancelled', 'expired')
+		order by created_at desc limit $3`, projectID, now.Add(-GrantAskWindow), GrantAskLimit)
+	if err != nil {
+		return 0, err
+	}
+	times, err := pgx.CollectRows(rows, pgx.RowTo[time.Time])
+	if err != nil || len(times) < GrantAskLimit {
+		return 0, err
+	}
+	// The last of the newest GrantAskLimit: when it leaves the window,
+	// one more ask fits.
+	left := times[GrantAskLimit-1].Add(GrantAskWindow).Sub(now)
+	wait := int((left + time.Second - 1) / time.Second)
+	if wait < 1 {
+		wait = 1
+	}
+	return wait, nil
 }
 
 // GrantFacts is the line a grant's notification opens with: connector,
@@ -727,10 +793,11 @@ func scan(r interface{ Scan(...any) error }) (Question, error) {
 // latest of every state. projectID narrows it to one project.
 func (s *Service) List(ctx context.Context, userID uuid.UUID, projectID *uuid.UUID, pendingOnly bool, limit int) ([]Question, error) {
 	// An automatic grant question asked nobody: it is the grant's, in the
-	// connector's history, not the owner's (DECISIONS I-1910).
+	// connector's history, not the owner's (DECISIONS I-1910). A
+	// rate_limited one reached nobody either (I-2051).
 	sql := `select ` + selectCols + ` from questions q join projects p on p.id = q.project_id
 		where p.user_id = $1 and p.destroyed_at is null and ($2::uuid is null or q.project_id = $2)
-		and q.answered_via is distinct from 'automatic'`
+		and q.answered_via is distinct from 'automatic' and q.state <> 'rate_limited'`
 	if pendingOnly {
 		sql += ` and q.state = 'pending' and q.expires_at > now()`
 	}
@@ -828,8 +895,8 @@ func (s *Service) Answer(ctx context.Context, userID *uuid.UUID, id uuid.UUID, a
 
 // answerGrant answers a grant question (DECISIONS I-1852): Grant issues
 // the grant, then closes the question answered "granted"; Deny closes it
-// cancelled, which starts the ten-minute cool-off. A scope marked Confirm
-// is granted only from the dashboard (DECISIONS I-1876).
+// cancelled. A scope marked Confirm is granted only from the dashboard
+// (DECISIONS I-1876).
 func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Question, answer, via string) (*Question, error) {
 	yes := strings.EqualFold(strings.TrimSpace(answer), GrantYes)
 	no := strings.EqualFold(strings.TrimSpace(answer), GrantNo)
@@ -887,8 +954,7 @@ func (s *Service) answerGrant(ctx context.Context, userID *uuid.UUID, q *Questio
 	}
 	op, err := s.Grants.IssueFromQuestion(ctx, q.ProjectID, q.ID, cid, q.Grant.Scope, q.Grant.DurationS, grantVia)
 	if err != nil {
-		// No grant: the asker hears cancelled, not granted, and it is
-		// no deny, so no cool-off starts.
+		// No grant: the asker hears cancelled, not granted.
 		// An automatic one stays marked, so a resend makes no event.
 		var keep any
 		if via == connectorkinds.ViaAutomatic {
@@ -1215,6 +1281,12 @@ func (s *Service) Once(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, "update questions set delivered_at = now(), delivery = 'given_up' where state <> 'pending' and delivered_at is null and created_at < $1", now.Add(-GiveUpAfter)); err != nil {
 		return err
 	}
+	// A rate_limited ask reached nobody and is never listed (I-2051):
+	// once its close has reached the guest, or been given up, the row is
+	// spent, so an agent that asks in a loop leaves no trail of them.
+	if _, err := s.pool.Exec(ctx, "delete from questions where state = 'rate_limited' and delivered_at is not null and created_at < $1", now.Add(-RateLimitedKeep)); err != nil {
+		return err
+	}
 	var due []pendingDelivery
 	err = db.InTx(ctx, s.pool, func(tx db.Tx) error {
 		rows, err := tx.Query(ctx, `select q.id, q.project_id, q.guest_id, q.state, q.answer, p.host_id, q.created_at, p.resting_since is not null,
@@ -1325,8 +1397,19 @@ func (s *Service) deliver(ctx context.Context, now time.Time, d pendingDelivery)
 		// answer text a secret question carries (I-929).
 		answer = PushFailed
 	}
+	status := d.state
+	if d.state == StateRateLimited && d.answer != nil {
+		// The answer is the seconds to wait (I-2051). A guestd from
+		// before the state refused it, and OnResult made the answer the
+		// sentence: that guest gets cancelled, which it knows (exit 5),
+		// and one with I-1948 prints the sentence.
+		answer = *d.answer
+		if _, err := strconv.Atoi(answer); err != nil {
+			status = StateCancelled
+		}
+	}
 	cmd := &hostdv1.Command{CommandId: cmdID.String(), Cmd: &hostdv1.Command_AnswerQuestion{AnswerQuestion: &hostdv1.AnswerQuestion{
-		GuestId: d.guestID.String(), QuestionId: d.id.String(), Status: d.state, Answer: answer,
+		GuestId: d.guestID.String(), QuestionId: d.id.String(), Status: status, Answer: answer,
 	}}}
 	if err := s.send.Send(ctx, *d.hostID, cmd); err != nil {
 		// Not connected: the next pass after RetryAfter tries again.
@@ -1388,6 +1471,13 @@ func (s *Service) OnResult(ctx context.Context, hostID uuid.UUID, r *hostdv1.Res
 		_, err = s.pool.Exec(ctx, "update questions set delivered_at = now(), delivery = 'ok' where id = $1 and delivered_at is null", qid)
 	case code == "not_found":
 		_, err = s.pool.Exec(ctx, "update questions set delivered_at = now(), delivery = 'gone' where id = $1 and delivered_at is null", qid)
+	case code == "invalid_argument":
+		// A guestd from before rate_limited (I-2051) refuses the status:
+		// the next pass, at once, sends it cancelled with the wait in a
+		// sentence instead.
+		_, err = s.pool.Exec(ctx, `update questions set answer = $2 || answer || ' s', deliver_next_at = now()
+			where id = $1 and state = 'rate_limited' and answer ~ '^[0-9]+$' and delivered_at is null`,
+			qid, fmt.Sprintf("this machine asked for %d grants in the last minute; ask again in ", GrantAskLimit))
 	}
 	if err != nil {
 		s.log.Error("question result store", "event", "command_result", "command_id", r.CommandId, "err", err.Error())

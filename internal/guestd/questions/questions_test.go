@@ -317,3 +317,22 @@ func TestExtendMovesTheDeadlineForwardOnly(t *testing.T) {
 		t.Fatalf("Answer took extended as a close: %v", err)
 	}
 }
+
+// TestRateLimitedKeepsTheWait (I-2051): the api's rate_limited close is a
+// status guestd takes, and its answer, the seconds to wait, reaches the
+// asker; a cancelled close keeps no answer.
+func TestRateLimitedKeepsTheWait(t *testing.T) {
+	s, _, _ := newStore(t)
+	q, _ := s.Open("claude", "w", "", "q", nil, 0)
+	if err := s.Answer(q.ID, StateRateLimited, "38"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Get(q.ID); got.State != StateRateLimited || got.Answer != "38" {
+		t.Fatalf("closed = %+v", got)
+	}
+	q2, _ := s.Open("claude", "w", "", "q", nil, 0)
+	_ = s.Answer(q2.ID, StateCancelled, "38")
+	if got, _ := s.Get(q2.ID); got.Answer != "" {
+		t.Fatalf("cancelled kept %q", got.Answer)
+	}
+}

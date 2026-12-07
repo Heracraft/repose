@@ -8,5 +8,6 @@ export const MOVED: Record<string, string> = {
 	pricing: 'billing', // plans and prices are on Plans and billing
 	config: 'machine', // the docs trim folded Configuration into The machine
 	'tutorial-conductor': 'run-and-attach', // the swarm tutorial was cut (docs trim)
-	'tutorial-git-workflow': 'tutorial-git' // cut with it
+	'tutorial-git-workflow': 'tutorial-git', // cut with it
+	'own-hardware-mac': 'own-hardware' // the Mac sections went back into one page
 };

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -344,13 +345,19 @@ func TestUpdateConnectorsPushSites(t *testing.T) {
 		t.Fatalf("start %+v", op)
 	}
 	a.h.WaitIdle(a.p.ID)
+	// The standing grant lands after the start op is done; under a loaded
+	// full suite the list was read first (r20261207-2), so wait for it.
+	a.h.WaitFor("the standing grant listed first", func() bool {
+		r = a.do(t, a.tok, "GET", "/projects/"+pid+"/connector-grants", nil)
+		if len(r.list) == 0 {
+			return false
+		}
+		g, _ := r.list[0].(map[string]any)
+		return g["granted_via"] == "standing"
+	})
 	set, _ = lastConnectors(a.h.Fake.Commands(), guest)
 	if grantOf(set, "aws") != cn.GrantLive {
 		t.Fatalf("standing grant not live after start: %v", set)
-	}
-	r = a.do(t, a.tok, "GET", "/projects/"+pid+"/connector-grants", nil)
-	if g := r.list[0].(map[string]any); g["granted_via"] != "standing" {
-		t.Fatalf("standing %v", g)
 	}
 }
 
@@ -375,9 +382,10 @@ func TestConnectorsGate(t *testing.T) {
 }
 
 // Critic cr-cn-api finding 6: a second grant question while one is open
-// closes duplicate (repose-ask exits 7), a Dismiss starts no cool-off, an
-// explicit Deny does (the next closes cancelled, exit 5).
-func TestGrantQuestionDuplicateAndCoolOff(t *testing.T) {
+// closes duplicate (repose-ask exits 7). I-2051: after a Dismiss or a Deny
+// the next ask reaches the owner; the sixth counted ask in a minute closes
+// rate_limited, and the guest gets the status with the seconds to wait.
+func TestGrantQuestionDuplicateRetryAndLimit(t *testing.T) {
 	a := newAskEnv(t, "cndup")
 	pid := a.p.ID.String()
 	guest := a.p.GuestID.String()
@@ -417,16 +425,36 @@ func TestGrantQuestionDuplicateAndCoolOff(t *testing.T) {
 	}
 	qc := ask()
 	if state(qc) != "pending" {
-		t.Fatalf("a dismiss started a cool-off: %s", state(qc))
+		t.Fatalf("after a dismiss: %s", state(qc))
 	}
-	if r := a.do(t, a.tok, "POST", "/projects/"+pid+"/questions/"+qc.String()+"/answer", map[string]any{"answer": "Deny"}); r.status != 200 {
-		t.Fatalf("deny %d %s", r.status, r.raw)
+	deny := func(q uuid.UUID) {
+		t.Helper()
+		if r := a.do(t, a.tok, "POST", "/projects/"+pid+"/questions/"+q.String()+"/answer", map[string]any{"answer": "Deny"}); r.status != 200 {
+			t.Fatalf("deny %d %s", r.status, r.raw)
+		}
 	}
-	qd := ask()
-	if state(qd) != "cancelled" {
-		t.Fatalf("no cool-off after a deny: %s", state(qd))
+	deny(qc)
+	// Counted so far: qa and qc; the duplicate qb is not.
+	for i := 3; i <= 5; i++ {
+		q := ask()
+		if state(q) != "pending" {
+			t.Fatalf("ask %d after a deny: %s", i, state(q))
+		}
+		deny(q)
 	}
-	t.Logf("states: open %s, second %s, after dismiss %s, after deny %s", state(qa), state(qb), state(qc), state(qd))
+	limited := ask()
+	if state(limited) != "rate_limited" {
+		t.Fatalf("sixth counted ask in a minute: %s", state(limited))
+	}
+	a.h.WaitFor("the rate_limited close at the guest", func() bool {
+		_ = a.h.Questions.Once(a.h.Ctx)
+		aq := a.h.Fake.Answer(limited.String())
+		if aq == nil || aq.Status != "rate_limited" {
+			return false
+		}
+		wait, err := strconv.Atoi(aq.Answer)
+		return err == nil && wait >= 1 && wait <= 60
+	})
 }
 
 // stubSTS assumes any role, with numbered credentials that last what was

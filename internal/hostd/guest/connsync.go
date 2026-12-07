@@ -2,6 +2,7 @@ package guest
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -10,6 +11,7 @@ import (
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/state"
 	"github.com/heracraft/repose/internal/hostd/vsockclient"
+	"github.com/heracraft/repose/internal/hostd/vsockrpc"
 )
 
 // The connector set reaches guestd or is tried again (DECISIONS I-1950).
@@ -87,8 +89,18 @@ func (m *Manager) writeConnectors(ctx context.Context, g *state.Guest, sess vsoc
 	send := m.sendable(g, set)
 	if err := sess.WriteConnectors(ctx, send); err != nil {
 		code := "unanswered"
-		if re, ok := vsockclient.IsRemote(err); ok {
+		re, remote := vsockclient.IsRemote(err)
+		if remote {
 			code = re.Code
+		}
+		if remote && guestdLacksConnectors(re) {
+			// A guestd that does not take the request (a frozen Nix base)
+			// refuses every write the same way: no retry for this boot and
+			// no count toward ConnectorsUnwritten. The next boot, on a
+			// newer base, writes the set (DECISIONS I-1950).
+			m.connWritten(g.GuestID)
+			m.log(g).Warn("connectors not written: the guest's guestd does not take them", "event", "guest_connectors", "count", len(send), "code", code)
+			return err
 		}
 		n := m.connUnwritten(g.GuestID, code)
 		m.log(g).Warn("connectors not written", "event", "guest_connectors", "count", len(send), "code", code, "attempt", n)
@@ -98,6 +110,15 @@ func (m *Manager) writeConnectors(ctx context.Context, g *state.Guest, sess vsoc
 		m.log(g).Info("connectors written after a retry", "event", "guest_connectors", "count", len(send), "attempts", r.attempts)
 	}
 	return nil
+}
+
+// guestdLacksConnectors reports a refusal that means the guest's guestd
+// does not take WriteConnectors at all: `unimplemented`, or the
+// `invalid_argument` every guestd answers a request it does not know
+// with ("guestd protocol version N does not know this request",
+// internal/guestd/dispatch.go since 2026-09-19).
+func guestdLacksConnectors(re *vsockrpc.RemoteError) bool {
+	return re.Code == "unimplemented" || (re.Code == CodeInvalidArgument && strings.Contains(re.Message, "does not know this request"))
 }
 
 // connUnwritten records a write that failed and when to try again:

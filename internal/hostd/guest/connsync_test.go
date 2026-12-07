@@ -171,3 +171,39 @@ func TestSamePushNeitherWritesNorWakes(t *testing.T) {
 		t.Fatalf("a changed set: resting %v, guestd holds %d", h.m.Resting(gid1), len(h.guestd(gid1).Connectors()))
 	}
 }
+
+// TestGuestdWithoutConnectorsIsNotRetried: a guestd that does not take
+// WriteConnectors at all (a frozen Nix base) refuses every write the same
+// way. hostd stops for that boot: no write every half hour for the
+// machine's life, and the guest does not count toward ConnectorsUnwritten.
+func TestGuestdWithoutConnectorsIsNotRetried(t *testing.T) {
+	for name, refusal := range map[string]*guestdv1.Error{
+		"unimplemented":   {Code: "unimplemented", Message: "connectors are not supported"},
+		"unknown request": {Code: "invalid_argument", Message: "guestd protocol version 1 does not know this request"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := connRetryHarness(t)
+			h.gopts.Fail = map[string]*guestdv1.Error{"WriteConnectors": refusal}
+			h.createWithConnectors(gid1, connSet())
+			if g := h.guest(gid1); g.State != StateRunning {
+				t.Fatalf("state %q", g.State)
+			}
+			for range 5 {
+				h.m.CollectSamples(context.Background())
+				time.Sleep(10 * time.Millisecond)
+			}
+			if n := testutil.ToFloat64(h.metrics.ConnectorsUnwritten); n != 0 {
+				t.Fatalf("repose_host_guest_connectors_unwritten = %v for a guestd without connectors", n)
+			}
+			writes := 0
+			for _, k := range h.guestd(gid1).Kinds() {
+				if k == "WriteConnectors" {
+					writes++
+				}
+			}
+			if writes != 1 {
+				t.Fatalf("WriteConnectors sent %d times, want 1 (the boot write)", writes)
+			}
+		})
+	}
+}

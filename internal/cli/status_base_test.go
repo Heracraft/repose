@@ -8,8 +8,8 @@ import (
 )
 
 // Council findings 10 and 12 (I-1522): status names the base and whether
-// the machine is Ubuntu or NixOS, and status and ls say when a newer base
-// waits for a restart.
+// the machine is Ubuntu or NixOS and says when a newer base waits for a
+// restart; ls does not (owner, 2026-12-07).
 func TestStatusAndLsSayTheBase(t *testing.T) {
 	pending := "2026.11.30"
 	ubuntu := Project{ID: "p1", Slug: "app", State: "running", Class: "large", BaseVersion: "2026.11.22", GuestRuntime: "erofs", PendingBaseVersion: &pending, VolumeBytes: 40 << 30}
@@ -37,9 +37,7 @@ func TestStatusAndLsSayTheBase(t *testing.T) {
 
 	var ls bytes.Buffer
 	writeProjectsTableHere(&ls, []Project{ubuntu, stopped, legacy}, "", nil)
-	if !strings.Contains(ls.String(), "app: base 2026.11.30 is ready; app uses it at its next restart\n") ||
-		strings.Contains(ls.String(), "idle-app: base") ||
-		strings.Contains(ls.String(), "legacy: base") {
+	if strings.Contains(ls.String(), ": base ") {
 		t.Fatalf("ls:\n%s", ls.String())
 	}
 }

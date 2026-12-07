@@ -703,6 +703,9 @@ func (a *App) loops(ctx context.Context) {
 	if err := fleet.Refresh(ctx); err != nil && ctx.Err() == nil {
 		a.log.Error("fleet gauges", "event", "fleet_refresh_fail", "err", err.Error())
 	}
+	// Silence while no replica ran is not a host's: HostNotices counts
+	// a host's silence from this start at the earliest (I-2058).
+	started := time.Now()
 	sweep := time.NewTicker(15 * time.Second)
 	hourly := time.NewTicker(time.Minute)
 	daily := time.NewTicker(24 * time.Hour)
@@ -719,6 +722,12 @@ func (a *App) loops(ctx context.Context) {
 		case <-sweep.C:
 			if _, err := a.hostMgr.Sweep(ctx); err != nil && ctx.Err() == nil {
 				a.log.Error("host sweep", "event", "sweep_fail", "err", err.Error())
+			}
+			// An owned host's offline and back notices (I-2058), from
+			// the states the sweep just wrote. A failure leaves the
+			// hosts row unchanged, and the next sweep tries again.
+			if err := a.events.HostNotices(ctx, started); err != nil && ctx.Err() == nil {
+				a.log.Error("host offline notices", "event", "host_offline_fail", "err", err.Error())
 			}
 		case now := <-hourly.C:
 			// The rollup's lag, from every replica and outside the

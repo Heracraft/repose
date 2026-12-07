@@ -3,6 +3,7 @@ package connectors
 import (
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -20,6 +21,13 @@ type awsProduct struct {
 	NarrowProduct
 	read, edit       []string
 	readAll, editAll []string
+	// viaService are calls on "*" an edit part needs whatever resource it
+	// names, which the service makes with the caller's own credentials
+	// (forward access sessions): allowed only when an AWS service calls.
+	viaService []string
+	// regional binds the calls on "*" to the grant's region, so a part
+	// cannot make a resource where its ARNs never reach.
+	regional bool
 	// arns are the resources a part reaches: res "" is every one.
 	arns func(partition, region, account, res string) []string
 }
@@ -94,6 +102,31 @@ var awsProducts = map[string]awsProduct{
 			return []string{"arn:" + p + ":ecr:" + r + ":" + a + ":repository/" + res}
 		},
 	},
+	// amplify: one app, its branches, deployments and domains; creating
+	// an app or listing them takes a part on every app. The editor role
+	// has no IAM, so no call here can pass a service role: manual deploys
+	// only.
+	"amplify": {
+		NarrowProduct: NarrowProduct{Resource: "app id", ResourceRe: regexp.MustCompile(`^d[a-z0-9]{1,19}$`)},
+		read:          []string{"amplify:GetApp", "amplify:GetBranch", "amplify:GetDomainAssociation", "amplify:GetJob", "amplify:ListBranches", "amplify:ListDomainAssociations", "amplify:ListJobs", "amplify:ListTagsForResource"},
+		edit:          []string{"amplify:CreateBranch", "amplify:UpdateBranch", "amplify:DeleteBranch", "amplify:CreateDeployment", "amplify:StartDeployment", "amplify:StopJob", "amplify:CreateDomainAssociation", "amplify:UpdateDomainAssociation", "amplify:DeleteDomainAssociation", "amplify:UpdateApp", "amplify:DeleteApp", "amplify:TagResource", "amplify:UntagResource"},
+		readAll:       []string{"amplify:ListApps"},
+		editAll:       []string{"amplify:CreateApp"},
+		// CreateDomainAssociation lists the account's Route 53 zones with
+		// the caller's credentials (CloudTrail, invokedBy
+		// amplify.amazonaws.com, 2026-12-07).
+		viaService: []string{"route53:ListHostedZones"},
+		regional:   true,
+		arns: func(p, r, a, res string) []string {
+			// IAM's * matches "/", so apps/* holds branches, jobs and
+			// domains too.
+			if res == "" {
+				return []string{"arn:" + p + ":amplify:" + r + ":" + a + ":apps/*"}
+			}
+			app := "arn:" + p + ":amplify:" + r + ":" + a + ":apps/" + res
+			return []string{app, app + "/*"}
+		},
+	},
 	"cloudwatch": {
 		read: []string{"cloudwatch:GetMetricData", "cloudwatch:GetMetricStatistics", "cloudwatch:ListMetrics", "cloudwatch:DescribeAlarms", "cloudwatch:GetDashboard", "cloudwatch:ListDashboards"},
 		edit: []string{"cloudwatch:PutMetricData", "cloudwatch:PutMetricAlarm", "cloudwatch:DeleteAlarms", "cloudwatch:PutDashboard"},
@@ -127,6 +160,7 @@ type awsStatement struct {
 // AWSSessionPolicyMax or for a product the catalog lacks.
 func AWSSessionPolicy(needs []Need, partition, region, account string) (string, bool) {
 	var st []awsStatement
+	var via []string
 	for _, n := range needs {
 		p, known := awsProducts[n.Product]
 		if !known {
@@ -143,9 +177,23 @@ func AWSSessionPolicy(needs []Need, partition, region, account string) (string, 
 			all = append(all, p.editAll...)
 		}
 		st = append(st, awsStatement{Effect: "Allow", Action: acts, Resource: p.arns(partition, region, account, n.Resource)})
-		if n.Resource == "" && len(all) > 0 {
-			st = append(st, awsStatement{Effect: "Allow", Action: all, Resource: []string{"*"}})
+		if n.Access == "edit" {
+			for _, a := range p.viaService {
+				if !slices.Contains(via, a) {
+					via = append(via, a)
+				}
+			}
 		}
+		if n.Resource == "" && len(all) > 0 {
+			wild := awsStatement{Effect: "Allow", Action: all, Resource: []string{"*"}}
+			if p.regional {
+				wild.Condition = map[string]map[string][]string{"StringEquals": {"aws:RequestedRegion": {region}}}
+			}
+			st = append(st, wild)
+		}
+	}
+	if len(via) > 0 {
+		st = append(st, awsStatement{Effect: "Allow", Action: via, Resource: []string{"*"}, Condition: map[string]map[string][]string{"Bool": {"aws:ViaAWSService": {"true"}}}})
 	}
 	b, err := json.Marshal(map[string]any{"Version": "2012-10-17", "Statement": st})
 	if err != nil || len(b) > AWSSessionPolicyMax {
@@ -186,7 +234,7 @@ func awsS3Statements(partition string, n Need) []awsStatement {
 // the longest partition and region and a full account id, so a scope that
 // passes here fits at every grant.
 func awsFits(needs []Need) bool {
-	_, ok := AWSSessionPolicy(needs, "aws-iso-b", "us-isob-east-1", "123456789012")
+	_, ok := AWSSessionPolicy(needs, "aws-iso-b", "us-isof-south-1", "123456789012")
 	return ok
 }
 

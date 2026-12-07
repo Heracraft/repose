@@ -117,6 +117,13 @@ check debian_6.1_signed_changelog_unknown unknown "$(status 6.1.0-28-amd64 debia
 printf '%s\n' "  * ipv4: fix (CVE-2026-99999)" > "$world/apt/linux-image-6.1.0-28-amd64"
 check debian_6.1_changelog_names_cve fixed "$(status 6.1.0-28-amd64 debian)"
 
+# ---- the memory line (I-2062) ---------------------------------------------
+gib=$((1024 * 1024 * 1024))
+check memory_16gb_box_quiet "" "$(memory_note $((15 * gib + gib / 2)))"
+check memory_unknown_quiet "" "$(memory_note 0)"
+n=$(memory_note $((8 * gib)))
+case $n in *"8 GB"*16*) pass=$((pass + 1)) ;; *) echo "FAIL memory_8gb_warns: $n"; fail=$((fail + 1)) ;; esac
+
 # ---- the line ------------------------------------------------------------
 
 check note_fixed_is_empty "" "$(kernel_note 6.8.0-149-generic ubuntu fixed)"

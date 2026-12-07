@@ -111,6 +111,11 @@ var UserNoticeKinds = map[string]bool{
 	// A host of the user's own past most of its disk pool (DECISIONS
 	// I-1992): told once a day per host while it stays there.
 	HostDiskHighKind: true,
+	// A host of the user's own stopped answering, and answers again
+	// (DECISIONS I-2058): one notice per owner per sweep, naming the
+	// hosts.
+	HostOfflineKind: true,
+	HostBackKind:    true,
 }
 
 // KindConnectorBroken is the notice a broken connector sends once.

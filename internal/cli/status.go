@@ -406,11 +406,6 @@ func writeProjectsTableHere(w io.Writer, projects []Project, here string, own ma
 		if l := idleLine(p, now); l != "" {
 			_, _ = fmt.Fprintf(w, "%s: %s\n", p.Slug, l)
 		}
-		if p.State == "running" {
-			if l := pendingBaseLine(p); l != "" {
-				_, _ = fmt.Fprintf(w, "%s: %s\n", p.Slug, l)
-			}
-		}
 		// A host that is not answering is the whole account of the row,
 		// in whatever state it left the machine, and it is the line in
 		// place of the error reason: nothing can start there yet, so the
@@ -431,8 +426,9 @@ func writeProjectsTableHere(w io.Writer, projects []Project, here string, own ma
 }
 
 // pendingBaseLine is the line for a newer base waiting for a restart
-// (DECISIONS I-1522): the dashboard's Config tab says it, and a reader
-// who lives in the terminal reads it here; "" when none waits.
+// (DECISIONS I-1522): the dashboard's Config tab says it, and `repose
+// status` here; "" when none waits. `repose ls` leaves it out: a line per
+// machine after every base release buried the table (owner, 2026-12-07).
 func pendingBaseLine(p *Project) string {
 	if p.PendingBaseVersion == nil || *p.PendingBaseVersion == "" {
 		return ""

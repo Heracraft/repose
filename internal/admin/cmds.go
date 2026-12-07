@@ -500,7 +500,9 @@ func (e *Env) smoke(ctx context.Context, hostRef string) error {
 			if err != nil {
 				return uuid.Nil, err
 			}
-			return op.ID, nil
+			// Every project destroy names who ran it (DECISIONS I-1952).
+			_, err = e.audited(ctx, "project_destroy", pid.String(), map[string]any{"state": p.State, "op_id": op.ID.String(), "reason": "host_smoke"})
+			return op.ID, err
 		}},
 	}
 	for _, st := range steps {

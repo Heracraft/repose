@@ -654,11 +654,11 @@
 		color: var(--hk-text);
 		background: var(--hk-hover);
 	}
+	/* The current page: full-strength text, set bold. No wash, no accent
+	   bar (owner, 2026-12-07: the tinted bar read as ugly). */
 	.items a[aria-current='page'] {
-		color: var(--hk-accent);
-		background: var(--hk-accent-wash);
-		border-left-color: var(--hk-accent);
-		border-radius: 0;
+		color: var(--hk-text);
+		font-weight: 600;
 	}
 	/* Thumb-sized rows in the phone's drawer. */
 	@media (pointer: coarse), (max-width: 767.98px) {

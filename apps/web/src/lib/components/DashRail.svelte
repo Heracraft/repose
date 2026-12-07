@@ -24,7 +24,7 @@
 	import { footerLines, planLine } from '$lib/billingMode';
 	import { band, orderProjects } from '$lib/projectList';
 	import { planMemoryGB } from '$lib/format';
-	import { holdsMemory } from '$lib/plans';
+	import { holdsPlanMemory } from '$lib/plans';
 	import { frozenSince, pausedSince } from '$lib/frozen';
 	import { notAnsweringSince, parkedText } from '$lib/answering';
 	import type { GuestState, Project } from '$lib/api/types';
@@ -125,7 +125,7 @@
 
 	let runningGB = $derived(
 		projectsStore.list
-			? projectsStore.list.filter(holdsMemory).reduce((n, p) => n + planMemoryGB(p), 0)
+			? projectsStore.list.filter(holdsPlanMemory).reduce((n, p) => n + planMemoryGB(p), 0)
 			: Math.round((billingStore.info?.usage.running_gb ?? 0) * 10) / 10
 	);
 	let facts = $derived({ me: billingStore.me, billing: billingStore.info, off: billingStore.off });

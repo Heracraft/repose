@@ -88,6 +88,10 @@ export const EVENT_FILTERS = {
 		'temp_destroyed',
 		'host_moved',
 		'host_restarted',
+		// Its host, one of the account's own, stopped answering for five
+		// minutes, and answers again (I-2058).
+		'host_offline',
+		'host_back',
 		// Its guestd stopped answering for about three minutes (I-1652).
 		'not_answering',
 		'snapshot.created',
@@ -134,6 +138,10 @@ const LABELS: Record<string, { label: string; tone: EventTone }> = {
 	// stopped it (I-645); the summary names which and when it was back.
 	// "server restart" read as repose's on a Mac (review-dash-2 P3 12).
 	host_restarted: { label: 'restarted', tone: 'attention' },
+	// The account's own host stopped answering, and answers again
+	// (I-2058); the CLI's words (eventverbs).
+	host_offline: { label: 'host offline', tone: 'attention' },
+	host_back: { label: 'host back online', tone: 'neutral' },
 	// A running machine that has not answered for about three minutes
 	// (I-1652): the summary says how long and what `repose start` costs.
 	not_answering: { label: 'not answering', tone: 'attention' },

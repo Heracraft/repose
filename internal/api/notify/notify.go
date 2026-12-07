@@ -848,6 +848,8 @@ var platformSubjects = map[string]string{
 	"disk_stopped":           "Your machine was stopped: your host's disk is nearly full",
 	"disk_errors":            "Your machine's disk may be read-only: your host's disk filled up",
 	"host_disk_high":         "Your host's disk is filling up",
+	"host_offline":           "Your host is offline",
+	"host_back":              "Your host is back online",
 	"welcome":                "Welcome to repose",
 	"waitlist_joined":        "You're on the waitlist",
 	"waitlist_invited":       "A seat is yours for 72 hours",
@@ -866,11 +868,22 @@ var platformSubjects = map[string]string{
 	"notify_channel_broken":  "Google Chat notifications stopped",
 }
 
+// hostPlurals are the subjects of a host notice that names more than one
+// host, whose summary opens "<n> of your hosts" (DECISIONS I-2058).
+var hostPlurals = map[string]string{
+	"host_offline": "Your hosts are offline",
+	"host_back":    "Your hosts are back online",
+}
+
 // Subject is the email subject line: Title for agent events, the
 // documented wording for platform events.
 func Subject(m Message) string {
 	if m.Kind == events.KindChannelBroken && strings.Contains(m.Summary, `"channel":"slack"`) {
 		return "Slack notifications stopped" // I-1800; the payload names the channel
+	}
+	// A host notice that names several hosts says so (I-2058).
+	if plural, ok := hostPlurals[m.Kind]; ok && !strings.HasPrefix(m.Summary, "Your host ") {
+		return plural
 	}
 	if s, ok := platformSubjects[m.Kind]; ok {
 		return s
@@ -1009,7 +1022,7 @@ func ntfyPriority(kind string) string {
 	switch kind {
 	case "agent_question":
 		return "5"
-	case "agent_done", "error", "snapshot_failed", "base_update_failed", "billing_stopped", "destroy_failed", "stop_failed", "abuse_stopped", "oom_stopped", "oom_killed", "disk_stopped", "disk_errors", "host_disk_high", "personal_failed", "boot_failed", "machines_restarted", "trigger_failed", "connector_broken":
+	case "agent_done", "error", "snapshot_failed", "base_update_failed", "billing_stopped", "destroy_failed", "stop_failed", "abuse_stopped", "oom_stopped", "oom_killed", "disk_stopped", "disk_errors", "host_disk_high", "host_offline", "personal_failed", "boot_failed", "machines_restarted", "trigger_failed", "connector_broken":
 		return "4"
 	}
 	return "3"

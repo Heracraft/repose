@@ -16,6 +16,24 @@ describe('planRoom', () => {
 		// Own hardware sells no fleet memory: nothing to meter.
 		expect(planRoom('active', usage(0), [])).toBeUndefined();
 	});
+
+	it('leaves a frozen machine out, as the api does (I-1934)', () => {
+		const since = '2026-12-07T10:00:00Z';
+		const rest = (name: string, tier: string) =>
+			({
+				id: name,
+				name,
+				slug: name,
+				class: 'large',
+				state: 'running',
+				resting: { since, tier }
+			}) as never;
+		const frozen = rest('f', 'frozen');
+		const paused = rest('q', 'paused');
+		const r = planRoom('active', usage(32), [p('a', 'xl'), frozen, paused]);
+		expect(r!.holders.map((h) => h.name)).toEqual(['a', 'q']);
+		expect(r!.usedGB).toBe(24);
+	});
 });
 
 describe('defaultClass', () => {

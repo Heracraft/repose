@@ -244,6 +244,12 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	var host string
 	var out *http.Request
 	var counted *countReader
+	// awsAPI is a call to an AWS service's own API, not the AWS MCP
+	// Server: AWS refuses a bad or expired credential with a 403, so a
+	// 401 there is the service's own answer (Amplify's
+	// UnauthorizedException for an action the grant lacks), never the
+	// connector's credential.
+	awsAPI := c.SigV4 != nil && sub != "/mcp" && !strings.HasPrefix(sub, "/mcp/")
 	if c.SigV4 != nil {
 		var region, service string
 		var ok bool
@@ -363,7 +369,7 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	defer func() { _ = resp.Body.Close() }()
 	// 10. No provider 401 reaches an agent: it is the connector's token
 	// that stopped working, which only the owner can fix.
-	if resp.StatusCode == http.StatusUnauthorized {
+	if resp.StatusCode == http.StatusUnauthorized && !awsAPI {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) // drained for the connection's reuse; its content is the provider's
 		if s.auth.recentOK(credKey(c), s.now()) {
 			// The same credential worked moments ago: this 401 is the
