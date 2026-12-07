@@ -101,7 +101,8 @@ jobs:
     needs: build
     if: inputs.publish
     runs-on: ubuntu-24.04
-    environment: release
+    # No environment: this job signs nothing, and the release environment
+    # holds the signing key, so it admits tags only (I-2054).
     permissions:
       contents: write
     steps:
@@ -112,7 +113,7 @@ jobs:
           path: ${{ runner.temp }}/assets
       - name: release
         env:
-          GH_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_REPO: Heracraft/repose
           VERSION: ${{ inputs.version }}
           SHA: ${{ github.sha }}

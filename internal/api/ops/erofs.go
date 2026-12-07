@@ -56,8 +56,8 @@ func (e *Engine) hostImageArch(ctx context.Context, hostID uuid.UUID) (string, e
 
 // erofsBase picks the base an erofs guest boots on hostID: the version the
 // op fixed on its first send (so a re-send is identical), else the
-// project's pending base, else its current one, else the newest erofs
-// base for the host's arch. A named version without files for the arch
+// project's pending base, else its current one (not for a restore of an
+// unheld project), else the newest erofs base for the host's arch. A named version without files for the arch
 // falls back to the newest that has them.
 func (e *Engine) erofsBase(ctx context.Context, op *store.Op, p *store.Project, hostID uuid.UUID) (*hostdv1.BaseImage, error) {
 	arch, err := e.hostImageArch(ctx, hostID)
@@ -72,7 +72,10 @@ func (e *Engine) erofsBase(ctx context.Context, op *store.Op, p *store.Project, 
 		if p.PendingBaseVersion != nil {
 			want = append(want, *p.PendingBaseVersion)
 		}
-		if p.BaseVersion != nil {
+		// A restore boots the newest base unless the project is held: the
+		// volume does not depend on the base, and the base a removed
+		// project ran may no longer be downloadable (I-2054).
+		if p.BaseVersion != nil && (op.Kind != KindRestore || p.HoldBaseUpdates) {
 			want = append(want, *p.BaseVersion)
 		}
 	}

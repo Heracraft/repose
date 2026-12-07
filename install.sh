@@ -108,11 +108,13 @@ if [ "$VERSION" = "latest" ] && [ -z "${REPOSE_INSTALL_BASE_URL:-}" ]; then
   # The archive name carries the version, so "latest" is resolved to a
   # real tag first, by following releases/latest's redirect.
   VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
-    "https://github.com/$REPO/releases/latest" | sed 's#.*/tag/##')
-  if [ -z "$VERSION" ]; then
-    echo "repose: could not resolve the latest release" >&2
-    exit 1
-  fi
+    "https://github.com/$REPO/releases/latest" 2>/dev/null | sed 's#.*/tag/##') || VERSION=""
+  case $VERSION in
+    v[0-9]*) ;;
+    *)
+      echo "repose: GitHub named no CLI release as the latest. Try again in a few minutes." >&2
+      exit 1 ;;
+  esac
 fi
 
 if [ -n "${REPOSE_INSTALL_BASE_URL:-}" ]; then

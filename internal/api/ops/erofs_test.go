@@ -338,3 +338,55 @@ func TestErofsApplyConfigOutlastsHostdsMenuBound(t *testing.T) {
 	}
 	t.Logf("apply_config: erofs %s, Nix %s", got, h.Engine.TimeoutForTest(h.Ctx, op(nix.ID)))
 }
+
+// TestErofsRestoreBootsTheNewestBase: a restore boots the newest base
+// unless the project is held, so restoring a removed machine never needs
+// the base it last ran, whose files may be gone (I-2054).
+func TestErofsRestoreBootsTheNewestBase(t *testing.T) {
+	h := erofsHarness(t)
+	h.WaitFor("host arch from Hello", func() bool {
+		hr, err := store.GetHost(h.Ctx, h.Pool, h.HostID)
+		return err == nil && hr.Arch != nil && *hr.Arch == "x86_64"
+	})
+	publishErofs(t, h, "2026.11.22.1")
+	u := h.NewUser("rhea")
+	stopped := func(name string, held bool) (uuid.UUID, uuid.UUID) {
+		p := newErofsProject(t, h, u, name)
+		pid := p.ID
+		if op := h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindCreate, ProjectID: &pid, Phases: ops.PlanCreateFor("erofs")})); op.State != "done" {
+			t.Fatalf("create: %+v", op.Error)
+		}
+		op := h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindStop, ProjectID: &pid, Phases: ops.PlanStop()}))
+		if op.State != "done" || op.SnapshotID == nil {
+			t.Fatalf("stop: %+v", op.Error)
+		}
+		if _, err := h.Pool.Exec(h.Ctx, "update projects set hold_base_updates = $2, pending_base_version = null where id = $1", pid, held); err != nil {
+			t.Fatal(err)
+		}
+		return pid, *op.SnapshotID
+	}
+	restored := func(pid, sid uuid.UUID) string {
+		if rop := h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindRestore, ProjectID: &pid, SnapshotID: &sid, Phases: ops.PlanRestore(h.Project(pid), true, true)})); rop.State != "done" {
+			t.Fatalf("restore: %+v", rop.Error)
+		}
+		got := ""
+		for _, c := range h.Fake.Commands() {
+			if r := c.GetRestore(); r != nil && r.ProjectId == pid.String() && r.BaseImage != nil {
+				got = r.BaseImage.Version
+			}
+		}
+		if got == "" {
+			t.Fatal("no Restore with a base image")
+		}
+		return got
+	}
+	unheld, usnap := stopped("unheld", false)
+	held, hsnap := stopped("held", true)
+	publishErofs(t, h, "2026.11.29.1")
+	if v := restored(unheld, usnap); v != "2026.11.29.1" {
+		t.Fatalf("an unheld restore booted %q, want the newest", v)
+	}
+	if v := restored(held, hsnap); v != "2026.11.22.1" {
+		t.Fatalf("a held restore booted %q, want its own base", v)
+	}
+}

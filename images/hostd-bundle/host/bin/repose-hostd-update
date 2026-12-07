@@ -35,7 +35,7 @@
 # REPOSE_HOSTD_RESTART (the command that restarts hostd).
 set -euo pipefail
 
-releases="https://api.github.com/repos/Heracraft/repose/releases?per_page=30"
+releases="https://api.github.com/repos/Heracraft/repose/releases?per_page=100"
 url=""
 # shellcheck source=/dev/null
 [ -r /etc/repose/hostd-update.env ] && . /etc/repose/hostd-update.env

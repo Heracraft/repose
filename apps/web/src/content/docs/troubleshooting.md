@@ -9,7 +9,7 @@ Add `-v` to any command for more detail. Its request IDs are what support looks 
 
 ## Logging in and connecting
 
-**`repose version update` says `the signature on checksums.txt of v0.1.84 does not verify`.** You have v0.1.82 or older, and v0.1.84 changed the key repose signs releases with. Run the installer once: `curl -fsSL https://repose.run/install.sh | sh`. `repose version update` works again after that.
+**`repose version update` says `the signature on checksums.txt of v0.1.N does not verify`.** You have v0.1.82 or older, and repose changed the key it signs releases with after v0.1.82. Run the installer once: `curl -fsSL https://repose.run/install.sh | sh`. `repose version update` works again after that.
 
 **`Host key verification failed`, or `Certificate invalid: name is not a listed principal`.** Delete `~/.ssh/repose/known_hosts`. The next repose command writes it again.
 

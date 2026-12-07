@@ -17,7 +17,7 @@ import (
 
 // ReleasesURL is where the updater finds the newest hostd-<version>
 // release, anonymously, as the Linux updater does (I-1496).
-const ReleasesURL = "https://api.github.com/repos/Heracraft/repose/releases?per_page=30"
+const ReleasesURL = "https://api.github.com/repos/Heracraft/repose/releases?per_page=100"
 
 // ReleaseDownload is where a release's assets are.
 const ReleaseDownload = "https://github.com/Heracraft/repose/releases/download"
