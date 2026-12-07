@@ -78,7 +78,7 @@ jobs:
           path: dist/
 
   hostd:
-    if: startsWith(github.ref, 'refs/tags/appliance-')
+    if: startsWith(github.ref, 'refs/tags/hostd-')
     needs: [mac]
     runs-on: ubuntu-24.04
     environment: release

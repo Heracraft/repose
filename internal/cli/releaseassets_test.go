@@ -151,7 +151,7 @@ func (c *releaseAssetCheck) macHost(ctx context.Context, version string) {
 	if version != macHostVersion {
 		fmt.Printf("mac host %s (the shipped code pins %s)\n", version, macHostVersion)
 	}
-	fix := "publish it: an appliance-" + version + " tag runs the mac and hostd jobs in .github/workflows/hostd-bundle.yml"
+	fix := "publish it: a hostd-" + version + " tag runs the mac and hostd jobs in .github/workflows/hostd-bundle.yml"
 	body, ok := c.get(ctx, machost.ManifestURL(version), "the Mac's manifest", fix)
 	if !ok {
 		return
