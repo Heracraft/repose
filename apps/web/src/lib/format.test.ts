@@ -12,6 +12,7 @@ import {
 	minutesLeft,
 	money,
 	normalizeRemoteDisplay,
+	remoteForApi,
 	price,
 	relativeTime,
 	share,
@@ -157,6 +158,26 @@ describe('normalizeRemoteDisplay', () => {
 	it('drops a trailing slash, as the CLI does', () => {
 		expect(normalizeRemoteDisplay('https://github.com/a/b/')).toBe('github.com/a/b');
 		expect(normalizeRemoteDisplay('https://github.com/a/b.git/')).toBe('github.com/a/b');
+	});
+});
+
+describe('remoteForApi', () => {
+	// The laptop's `repose sync` looks a dashboard project up by its
+	// origin in internal/cli's normalised form (I-2072).
+	it('gives the CLI form for each way a repository is typed', () => {
+		const want = 'github.com/owner/repo';
+		for (const typed of [
+			'git@github.com:Owner/Repo.git',
+			'https://github.com/Owner/Repo',
+			'github.com/Owner/Repo/',
+			'Owner/Repo'
+		]) {
+			expect(remoteForApi(typed)).toBe(want);
+		}
+	});
+
+	it('keeps a host that is not GitHub', () => {
+		expect(remoteForApi('git@gitlab.com:a/b.git')).toBe('gitlab.com/a/b');
 	});
 });
 

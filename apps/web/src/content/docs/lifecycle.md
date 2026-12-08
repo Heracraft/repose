@@ -20,7 +20,7 @@ $ repose run
 **Projects** → **New project** → **Create**
 
 - **Options** sets the size, the agent, how long to keep it and the repository.
-- The machine starts with no checkout. `repose sync` in your checkout sends one.
+- The machine starts with no checkout. `repose sync` in your checkout sends one. It finds the machine by the repository you gave, or asks when the folder has the machine's name.
 :::
 
 ## See what's running
@@ -162,7 +162,7 @@ $ repose run todo-app-experiment
 
 It gets your checkout, uncommitted work included. Commands in the checkout still mean the original. Its work comes back with `git fetch todo-app-experiment`.
 
-In a folder with no git remote, `repose run` makes a machine named after the folder, and later runs there use it.
+In a folder with no git remote, `repose run` makes a machine named after the folder, and later runs there use it. When a machine with that name already exists and has no checkout, `run` and `sync` ask to use it instead.
 
 ### From your home folder
 
@@ -185,7 +185,6 @@ $ repose run --temp 3h
 - From a checkout it syncs as usual.
 - It waits while you're attached or an agent is working.
 - You get a notification an hour before the end.
-- On tmux, exiting its last window destroys it, unless it holds work your laptop doesn't have.
 - It gets no `repose` git remote. Fetch its work with `git fetch tmp-k3f9.repose:~/todo-app BRANCH`, where `todo-app` is your checkout's folder.
 
 To keep it after all:

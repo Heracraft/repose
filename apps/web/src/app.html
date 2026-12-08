@@ -1,8 +1,10 @@
 <!doctype html>
 <html lang="en">
 	<head>
-		<title>repose</title>
 		<meta charset="utf-8" />
+		<!-- No title element here: each page sets its own, and a page the browser
+		     renders (ssr = false) gets "repose" from hooks.server.ts, so
+		     every page has exactly one (DECISIONS I-2076). -->
 		<!-- ?v= makes browsers drop the mark they cached (DECISIONS I-779). -->
 		<link rel="icon" type="image/svg+xml" href="%sveltekit.assets%/favicon.svg?v=4" />
 		<link rel="icon" type="image/png" href="%sveltekit.assets%/favicon.png?v=4" />

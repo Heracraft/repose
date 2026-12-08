@@ -17,7 +17,8 @@ func newCompletionCmd() *cobra.Command {
 		Long: "Print a completion script for your shell. To load it in every new shell:\n\n" +
 			"  bash  echo 'source <(repose completion bash)' >> ~/.bashrc\n" +
 			"  zsh   repose completion zsh > \"${fpath[1]}/_repose\"\n" +
-			"  fish  repose completion fish > ~/.config/fish/completions/repose.fish",
+			"  fish  repose completion fish > ~/.config/fish/completions/repose.fish\n\n" +
+			"For bash, you need the bash-completion package.",
 		Args:      cobra.MatchAll(argsN(1, 1, "one of bash, zsh, fish or powershell"), cobra.OnlyValidArgs),
 		ValidArgs: []string{"bash", "zsh", "fish", "powershell"},
 		RunE: func(cmd *cobra.Command, args []string) error {

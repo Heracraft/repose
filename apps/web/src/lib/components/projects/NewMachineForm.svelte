@@ -8,7 +8,7 @@
 	import { createProject, destroyProject, listHosts } from '$lib/api/client';
 	import { ApiError, errorText } from '$lib/api/errors';
 	import { toastApiError } from '$lib/api/toast';
-	import { bytes, classMemoryGB, classVCPUs, normalizeRemoteDisplay } from '$lib/format';
+	import { bytes, classMemoryGB, classVCPUs, remoteForApi } from '$lib/format';
 	import { hostStateWord } from '$lib/offlinehost';
 	import { sentence, waitingForHostText, capacityRefusalText } from '$lib/components/project/host';
 	import { withoutBillingURL } from '$lib/refusal';
@@ -248,7 +248,7 @@
 				name: n,
 				class: cls,
 				...(life === 0 && repo.trim() !== ''
-					? { remote_url: normalizeRemoteDisplay(repo) }
+					? { remote_url: remoteForApi(repo) }
 					: undefined),
 				...(life === 0 ? undefined : { expires_in_s: life }),
 				...(zone ? { tz: zone } : undefined),

@@ -1,14 +1,14 @@
 ---
 title: Terms of service
-effective: 2026-10-11
-status: these terms are under review before launch.
+description: The terms that govern your use of repose.
+effective: 2026-12-08
 ---
 
 # Terms of service
 
 These terms govern your use of repose, a service that runs a persistent
-Linux environment for each of your projects on shared servers we operate,
-reachable over SSH, where coding agents keep working after your laptop
+Linux environment for each of your projects on shared servers we operate
+or on servers you own, reachable over SSH, where coding agents keep working after your laptop
 closes. By creating an account you agree to them.
 
 ## The service
@@ -18,9 +18,8 @@ choose, a disk of the size you choose, a network connection to the
 internet, and the tools and agents we ship. Environments run until you
 stop them or the server they run on restarts; after a restart we start
 again, within six hours, those that were running and that you did not
-stop meanwhile. We build the environment's configuration from the description
-you give us and apply it in place; when a change needs a reboot we ask
-first. We snapshot every environment nightly and when you stop it, and you
+stop meanwhile. We ship updates to the environment's base system, and an
+environment takes one when it restarts. We snapshot every environment nightly and when you stop it, and you
 can restore any snapshot we still hold.
 
 We operate on infrastructure we rent; we will tell you in advance when we
@@ -28,7 +27,7 @@ move it and we will move your data with it.
 
 ## Your account
 
-You sign in with a GitHub account. One person, one account; you are
+You sign in with your email address or a GitHub account. One person, one account; you are
 responsible for what happens under it, including what your agents do. Keep
 your laptop's SSH key and your CLI login private; if you lose a laptop,
 `repose logout` from another device revokes its certificates, and every
@@ -156,5 +155,6 @@ service after that date is acceptance.
 
 ## Contact
 
-Questions, notices and security reports go to the contact address
+Questions, notices and security reports go to
+[support@repose.run](mailto:support@repose.run), the contact address
 published on repose.run.

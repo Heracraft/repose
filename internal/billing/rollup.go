@@ -135,7 +135,12 @@ func (r *Rollup) Hour(ctx context.Context, hour time.Time) ([]Row, error) {
 	// so the edge counts them and the api banks them by the hour. A
 	// project with replies and no samples still gets its bytes, which is
 	// why this is its own scan and not a join.
-	wrows, err := r.pool.Query(ctx, `select project_id, bytes from webhook_egress where hour = $1`, start)
+	// A reply from a machine on a host an account owns is that machine's
+	// traffic, left out as its samples' bytes are (I-1704, I-2082): the
+	// project's host now decides, since no webhook_egress row names one.
+	wrows, err := r.pool.Query(ctx, `select w.project_id, w.bytes from webhook_egress w
+		left join projects p on p.id = w.project_id left join hosts h on h.id = p.host_id
+		where w.hour = $1 and h.owner_account_id is null`, start)
 	if err != nil {
 		return nil, fmt.Errorf("read webhook_egress for %s: %w", start.Format(time.RFC3339), err)
 	}

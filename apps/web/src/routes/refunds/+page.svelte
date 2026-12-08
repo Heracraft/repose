@@ -3,8 +3,4 @@
 	import LegalPage from '$lib/components/LegalPage.svelte';
 </script>
 
-<svelte:head>
-	<title>Refunds · repose</title>
-</svelte:head>
-
-<LegalPage {raw} />
+<LegalPage {raw} tab="Refunds · repose" />

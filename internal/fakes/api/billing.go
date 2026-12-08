@@ -882,7 +882,7 @@ func (f *Fake) resourceGate(u *userRec, class string, disk *diskAsk, exclude *pr
 		return nil
 	}
 	if f.bill.egressGB >= float64(egressStopFactor*plan.EgressGB) {
-		return errf("payment_required", "Your machines are stopped until %s: egress this period is %.0f GB, four times %s's %d GB allowance.",
+		return errf("payment_required", "Your machines on repose's servers are stopped until %s: egress this period is %.0f GB, four times %s's %d GB allowance.",
 			f.bill.periodEnd.Format("2006-01-02"), f.bill.egressGB, plan.Name, plan.EgressGB).
 			withDetail(map[string]any{"reason": "egress_limit", "plan": plan.ID, "limit_gb": egressStopFactor * plan.EgressGB,
 				"used_gb": f.bill.egressGB, "until": f.bill.periodEnd})

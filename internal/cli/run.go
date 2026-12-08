@@ -21,8 +21,12 @@ type RunOptions struct {
 	// machine for a checkout that has none (DECISIONS I-1532); nil when
 	// there is no terminal to ask on, and then sync refuses instead.
 	Confirm func(prompt string) (bool, error)
-	Prompt  string
-	Agent   string
+	// Adopt asks whether a machine with no checkout, named as a new one
+	// from here would be, is this folder's (adoptByName, I-2072); nil
+	// when there is no terminal, and then run and sync refuse instead.
+	Adopt  func(prompt string) (bool, error)
+	Prompt string
+	Agent  string
 	// SetAgent is --agent without -p: Agent becomes the project's agent,
 	// which `run -p` starts from then on (I-635).
 	SetAgent      bool
@@ -154,7 +158,7 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 			return exitf(ExitUsage, "`repose run` no longer syncs a machine that already has your checkout; `repose sync %s` does.", flag)
 		}
 		if _, ok := classSpecs[opts.Size]; opts.Size != "" && !ok {
-			return exitf(ExitUsage, "--size must be small, large or xl, got %q.", opts.Size)
+			return exitf(ExitUsage, "--size must be %s, got %q.", classList(), opts.Size)
 		}
 		if opts.Sync && e.inHome() {
 			return errHomeSync()
@@ -419,7 +423,7 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 	// This folder's checkout on the machine: the machine's own (the same
 	// remote), or another one the folder is (I-480), not one that
 	// PROJECT:CHECKOUT named from elsewhere.
-	folderIsCheckout := res.Remote != "" && res.Remote == project.RemoteURL
+	folderIsCheckout := res.Remote != "" && sameRemote(project.RemoteURL, res.Remote)
 	if opts.Repo != "" {
 		// --repo's remote is the flag's, not this folder's.
 		folderIsCheckout = folderIsCheckout && defaultResolveDeps().RemoteFor(e.Cwd) == res.Remote
@@ -454,11 +458,8 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 		helper.Multiplexer = mux.Name()
 		release := e.herdrSyncFor(ctx, project, mux.Name() == multiplexer.Herdr)
 		defer release()
-		// After an attach the CLI waited on: a temporary machine whose
-		// session has ended goes at once (I-352).
-		afterAttach := func() { tempSessionEndedWith(ctx, e, target, project, mux) }
 		defer e.keepTokenFresh()()
-		return mux.Attach(e, attachReq{Ctx: ctx, Target: target, Project: project, Window: window, Named: named, TZ: tz, RepoDir: helper.RepoDir, After: afterAttach, Renew: renewFor(e, project), Release: release, Helper: helper})
+		return mux.Attach(e, attachReq{Ctx: ctx, Target: target, Project: project, Window: window, Named: named, TZ: tz, RepoDir: helper.RepoDir, Renew: renewFor(e, project), Release: release, Helper: helper})
 	}
 	if attachOnly {
 		// The carry runs beside the attach, never before it (I-195).
@@ -1216,23 +1217,19 @@ func hasOAuthSecret(ctx context.Context, c *Client, projectID string) (bool, err
 // gateway pass it), so a base whose tmux takes TZ from the attaching
 // client (update-environment) gets the laptop's zone rather than none.
 //
-// after, when not nil, runs once the attach has returned on the
-// input-proxy path, the only one where the CLI is still there to run it
-// (a temporary machine's session-end check, I-352).
-//
-// On that path a dropped connection attaches again once the machine
+// On the input-proxy path a dropped connection attaches again once the machine
 // answers (I-469); renew, when not nil, is how a certificate that ended
 // the connection by expiring (I-436) is replaced.
-func attachTmux(t sshTarget, slug, window, tz, repoDir string, after func(), renew func(context.Context) error) error {
+func attachTmux(t sshTarget, slug, window, tz, repoDir string, renew func(context.Context) error) error {
 	colour := attachColour(os.Getenv("COLORTERM"))
-	return attachSSH(t, slug, colour+attachCommand(slug, t.Checkout, window), colour+attachCommand(slug, t.Checkout, ""), tz, repoDir, after, renew)
+	return attachSSH(t, slug, colour+attachCommand(slug, t.Checkout, window), colour+attachCommand(slug, t.Checkout, ""), tz, repoDir, renew)
 }
 
 // attachSSH is `ssh -t <target> <remote>` under the input proxy and the
 // reattacher, whose attaches after a dropped connection run reremote, or
 // ssh exec'd in place of the CLI where the proxy cannot run. tmux and
 // herdr's third attach path (I-509) share it.
-func attachSSH(t sshTarget, slug, remote, reremote, tz, repoDir string, after func(), renew func(context.Context) error) error {
+func attachSSH(t sshTarget, slug, remote, reremote, tz, repoDir string, renew func(context.Context) error) error {
 	extra := []string{"-t"}
 	if tz != "" {
 		if err := os.Setenv("TZ", tz); err == nil {
@@ -1244,9 +1241,6 @@ func attachSSH(t sshTarget, slug, remote, reremote, tz, repoDir string, after fu
 		re := newReattacher(t, slug, renew)
 		re.args = append(append(append([]string{}, extra...), t.Args...), reremote)
 		if handled, err := runInputProxy(args, newDropHandler(t, slug, repoDir), re); handled {
-			if after != nil {
-				after()
-			}
 			return err
 		}
 	}

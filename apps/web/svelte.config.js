@@ -32,11 +32,16 @@ const config = {
 				// container fires from it (lib/analytics.ts, I-1214); the app
 				// sets no nonce-plus-strict-dynamic, so this host allowlist is
 				// read. GA4's beacons need no directive of their own: img-src
-				// and connect-src already allow https.
+				// and connect-src already allow https. Cloudflare adds its Web
+				// Analytics beacon to every page it serves; the script comes
+				// from static.cloudflareinsights.com and reports to
+				// cloudflareinsights.com, which connect-src's https covers
+				// (DECISIONS I-2076).
 				'script-src': [
 					'self',
 					'sha256-olfWszuTXJ1R52JyLxJAYNcwawtaxv+LE7IrzKvvZ50=',
-					'https://www.googletagmanager.com'
+					'https://www.googletagmanager.com',
+					'https://static.cloudflareinsights.com'
 				],
 				'style-src': ['self', 'unsafe-inline'],
 				'font-src': ['self'],

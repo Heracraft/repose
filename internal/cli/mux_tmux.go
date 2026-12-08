@@ -45,9 +45,9 @@ func (tmuxMux) Attach(e *Env, a attachReq) error {
 	startSessionHelper(e, a.Helper)
 	if a.Named {
 		colour := attachColour(os.Getenv("COLORTERM"))
-		return attachSSH(a.Target, a.Project.Slug, colour+attachNamedCommand(a.Project.Slug, a.Target.Checkout, a.Window), colour+attachCommand(a.Project.Slug, a.Target.Checkout, ""), a.TZ, a.RepoDir, a.After, a.Renew)
+		return attachSSH(a.Target, a.Project.Slug, colour+attachNamedCommand(a.Project.Slug, a.Target.Checkout, a.Window), colour+attachCommand(a.Project.Slug, a.Target.Checkout, ""), a.TZ, a.RepoDir, a.Renew)
 	}
-	return attachTmux(a.Target, a.Project.Slug, a.Window, a.TZ, a.RepoDir, a.After, a.Renew)
+	return attachTmux(a.Target, a.Project.Slug, a.Window, a.TZ, a.RepoDir, a.Renew)
 }
 
 func (tmuxMux) PasteScript(slug, window string) string {
@@ -93,20 +93,6 @@ func tmuxClientsScript(slug string) string {
 // terminals for ms milliseconds.
 func tmuxShowClients(slug string, ms int, msg string) string {
 	return fmt.Sprintf(`for repose_c in $(%s); do tmux display-message -c "$repose_c" -d %d %s; done`, tmuxClientsScript(slug), ms, msg)
-}
-
-// SessionEnded is tmux answering that the session is missing (exit 1);
-// an ssh that could not connect (255) says nothing.
-func (tmuxMux) SessionEnded(ctx context.Context, t sshTarget, slug string) (bool, error) {
-	_, err := runSSH(ctx, t, "tmux has-session -t "+shQuote("="+slug)+" 2>/dev/null", nil)
-	if err == nil {
-		return false, nil
-	}
-	var se *sshError
-	if errors.As(err, &se) && se.ExitCode == 1 {
-		return true, nil
-	}
-	return false, err
 }
 
 // agentNames are the six agents every guest ships (docs/features/agents.md).

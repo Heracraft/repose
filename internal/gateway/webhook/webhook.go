@@ -50,8 +50,16 @@ const (
 	// StaleAfter is how long the table keeps serving after the last
 	// successful refresh, as the revocation cache does.
 	StaleAfter = time.Hour
-	// DeliveryFlush is how often the delivery batch goes to the api.
-	DeliveryFlush = 10 * time.Second
+	// DeliveryFlush is how often the delivery batch goes to the api. It
+	// was 10 s, and `repose webhooks` read `never` for that long after a
+	// delivery the app had answered 200 (review 2026-12-08, I-2072): a
+	// user pressing a provider's "send test event" looks there at once.
+	// An empty batch sends nothing, so a quiet edge makes no requests.
+	DeliveryFlush = time.Second
+	// DeliveryRetry is how long the edge waits to send again after the
+	// api refused or did not answer a batch, so an api outage costs a
+	// warning every 10 s, not every second.
+	DeliveryRetry = 10 * time.Second
 	// DeliveryMaxAge is how long an unsent batch is kept before it is
 	// dropped: a count is worth less than unbounded memory.
 	DeliveryMaxAge = 10 * time.Minute

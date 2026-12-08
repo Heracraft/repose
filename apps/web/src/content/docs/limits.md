@@ -14,12 +14,12 @@ order: 31
 | Pro  | 32 GB           | 500 GB | 1000 GB        |
 
 - A machine counts its memory while it runs or is paused: a `tiny` 2 GB, an `xl` 16 GB. A frozen machine counts none. A start past the total is refused, and `repose run` offers to stop a machine. Waking a frozen machine past it is refused too.
-- Disk counts every project, running or stopped. Over it, new projects and bigger disks are refused; your machines keep running.
+- Disk counts every project, running or stopped. Past it, you can't add a project or grow a disk, and your machines keep running.
 - Machines on [hardware you own](/docs/billing#your-own-hardware) are limited by that host, not by the plan.
 
 ## Egress
 
-Data your machines send to the internet counts against the month's allowance. Past four times the allowance, machines don't start until the period ends or you upgrade.
+Data your machines on repose's servers send to the internet counts against the month's allowance. At four times the allowance those machines stop, and they can't start again until the period ends or you upgrade.
 
 ## Projects
 

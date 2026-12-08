@@ -44,7 +44,7 @@ To paste a screenshot, press `Cmd+V` or `Ctrl+V` in the agent's window, or drag 
 
 ## 4. Close the laptop
 
-Detach with `Ctrl-b` then `d`, and close the laptop. The agent keeps working, and you get an email when it is done or asks you something. [Notifications](/docs/notifications) add your phone.
+Detach with `Ctrl-b` then `d`, and close the laptop. The agent keeps working.
 
 Come back from any computer:
 
@@ -62,4 +62,4 @@ When you're done, leave the machine. After about 15 minutes with nothing running
 repose stop
 ```
 
-Stopping fetches nothing. Its line names the commits and files the machine has that your laptop lacks, and the snapshot keeps them. The next `repose run` or `repose attach` starts it again in about 5 seconds with your files where you left them.
+Stopping fetches nothing. Its line counts the commits and files the machine has that your laptop lacks, and the snapshot keeps them. Fetch before you stop: `git fetch repose` needs the machine running. The next `repose run` or `repose attach` starts it again in about 5 seconds with your files where you left them.

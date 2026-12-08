@@ -3,6 +3,9 @@
 // (DECISIONS I-655).
 import { resolve } from '$app/paths';
 
+/** The site's public origin: absolute links in the share tags and llms.txt. */
+export const ORIGIN = 'https://repose.run';
+
 /** The source, on GitHub. */
 export const SOURCE_URL = 'https://github.com/Heracraft/repose';
 
@@ -10,13 +13,12 @@ export const SOURCE_URL = 'https://github.com/Heracraft/repose';
 export const FEEDBACK_URL = 'https://repose.fider.io';
 
 /**
- * Where a user writes when something went wrong that they cannot undo
- * themselves — today only a plan that was paid for and never arrived
- * (I-767). Named here so the product never grows a second support
- * address: CLAUDE.md, "Names are fixed". The feedback board above is
- * for feedback and stays where it is.
+ * The contact address: the footer on every public page, the legal pages
+ * and the stuck-plan banner (I-767, I-2076). Named here so the product
+ * never grows a second support address: CLAUDE.md, "Names are fixed".
+ * The feedback board above is for feedback and stays where it is.
  */
-export const SUPPORT_EMAIL = 'support@herakraft.co';
+export const SUPPORT_EMAIL = 'support@repose.run';
 export const SUPPORT_MAILTO = `mailto:${SUPPORT_EMAIL}`;
 
 /**

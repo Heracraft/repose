@@ -69,6 +69,7 @@ The install line that the dashboard's **Add a host** shows carries a key. Paste 
 ```
 echo 'source <(repose completion bash)' >> ~/.bashrc
 ```
+You need the `bash-completion` package: `brew install bash-completion` on a Mac, `sudo apt install bash-completion` on Debian or Ubuntu.
 === zsh
 ```
 repose completion zsh > "${fpath[1]}/_repose"

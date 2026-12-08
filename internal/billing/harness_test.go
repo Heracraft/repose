@@ -151,13 +151,23 @@ func ensurePartitions(t *testing.T, pool *db.Pool, from, to time.Time) {
 }
 
 // stopRecorder stands in for the ops engine: it writes the same pending op
-// row Enqueue would, so a test can read back the kind and parameters.
+// row Enqueue would, so a test can read back the kind and parameters, and
+// refuses a project with an open op as Enqueue does.
 type stopRecorder struct {
 	calls []ops.NewOp
 	kicks int
 }
 
 func (s *stopRecorder) Enqueue(ctx context.Context, q store.Querier, n ops.NewOp, allowQueue bool) (uuid.UUID, error) {
+	if n.ProjectID != nil && !allowQueue {
+		var open bool
+		if err := q.QueryRow(ctx, "select exists (select 1 from ops where project_id = $1 and state in ('pending','running'))", *n.ProjectID).Scan(&open); err != nil {
+			return uuid.Nil, err
+		}
+		if open {
+			return uuid.Nil, ops.ErrOpInProgress
+		}
+	}
 	s.calls = append(s.calls, n)
 	id := store.NewID()
 	params := map[string]any{"phases": n.Phases}

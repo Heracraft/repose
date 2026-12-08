@@ -477,9 +477,7 @@ in
       # The tmux server exits with its last session (`exit` in the last
       # window, `tmux kill-server`); the unit then starts it again, so
       # `repose attach` and `repose run -p PROMPT` find a session. The path
-      # unit did this until I-503 removed it (DECISIONS I-551). The 5 s
-      # wait lets the CLI's check after an attach on a temporary machine
-      # (I-352) see the session gone before it comes back. A server that
+      # unit did this until I-503 removed it (DECISIONS I-551). A server that
       # crashed or was killed (SIGKILL is also the OOM kill) comes back
       # the same way. A skipped start (ExecCondition), a `systemctl stop`
       # and a failed start are never restarted: a start that leaves no

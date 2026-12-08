@@ -26,8 +26,8 @@ If the page says **Payments are down**, Polar, the payment provider, failed to o
 ## What a plan means
 
 - **Memory** is how much runs at once. A start past it is refused, and at a terminal repose offers to stop another machine. [Frozen machines](/docs/lifecycle#paused-and-frozen-machines) use none of it, and **Billing** lists them under the figure. Waking one needs room, as a start does.
-- **Disk** counts what your projects hold, running or stopped. Past it, anything that adds data is refused. Snapshots are free.
-- **Egress** is data your machines send to the internet. Past the allowance, $0.05 per GB goes on your next invoice. At four times the allowance your machines stop until the period ends.
+- **Disk** counts what your projects hold, running or stopped. Past it, you can't add a project or grow a disk, and your machines keep running. Snapshots are free.
+- **Egress** is data your machines on repose's servers send to the internet. Past the allowance, $0.05 per GB goes on your next invoice. At four times the allowance those machines stop, and they can't start again until the period ends or you upgrade.
 
 ## The free week
 
@@ -66,7 +66,7 @@ Polar retries the card for three weeks. Meanwhile:
 
 Update your card under **Billing** → **Card and receipts**, then start your machines again.
 
-If **Billing** shows no plan a minute after you paid, email [support@herakraft.co](mailto:support@herakraft.co).
+If **Billing** shows no plan a minute after you paid, email [support@repose.run](mailto:support@repose.run).
 
 ## Refunds
 

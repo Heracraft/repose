@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/heracraft/repose/internal/api/metrics"
 	"github.com/heracraft/repose/internal/api/ops"
@@ -33,16 +34,23 @@ func stopUserMachines(ctx context.Context, pool *db.Pool, stop Stopper, m *metri
 // stopUserMachinesOn is stopUserMachines; with fleetOnly it leaves the
 // machines on hosts the account owns running: a plan that ends during
 // the account's Own hardware trial stops only what the trial does not
-// allow (I-1816, cr-free P3-2).
+// allow (I-1816, cr-free P3-2), and the egress hard stop stops only
+// what the plan's egress paid for (I-2082). A host counts as the
+// account's whatever its state, as it does for the gate (OnOwnHost), so
+// the stop leaves running what the gate would let start.
 func stopUserMachinesOn(ctx context.Context, pool *db.Pool, stop Stopper, m *metrics.M, log *slog.Logger, userID uuid.UUID, why string, fleetOnly bool) ([]uuid.UUID, error) {
 	keep := map[uuid.UUID]bool{}
 	if fleetOnly {
-		hosts, err := LiveOwnHosts(ctx, pool, userID)
+		rows, err := pool.Query(ctx, "select id from hosts where owner_account_id = $1", userID)
+		if err != nil {
+			return nil, err
+		}
+		hosts, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 		if err != nil {
 			return nil, err
 		}
 		for _, h := range hosts {
-			keep[h.ID] = true
+			keep[h] = true
 		}
 	}
 	projects, err := store.ListUserProjects(ctx, pool, userID)

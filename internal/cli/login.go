@@ -25,6 +25,9 @@ type loginOptions struct {
 	GOOS      string
 	GuestEnv  bool // REPOSE=1
 	Stdout    *os.File
+	// Stderr takes the line said while the login server is slow to
+	// answer; nil means os.Stderr.
+	Stderr io.Writer
 	// Open opens a URL in a browser; nil means openBrowser. Tests replace
 	// it with a stub that hits the loopback callback directly instead of
 	// launching a real browser.
@@ -32,6 +35,15 @@ type loginOptions struct {
 }
 
 func runLogin(ctx context.Context, dir string, cfg Config, httpClient *http.Client, opts loginOptions) error {
+	stderr := opts.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	// The login server is asked twice before the code can be shown (its
+	// discovery document, then a device code), and either can wait out
+	// the 30 s timeout on a blocked network.
+	answered := slowNotice(stderr, "Waiting for the login server, "+hostOf(cfg.LogtoIssuer)+"...")
+	defer answered()
 	doc, err := discover(ctx, httpClient, dir, cfg.LogtoIssuer)
 	if err != nil {
 		return loginFailed(err)
@@ -48,12 +60,14 @@ func runLogin(ctx context.Context, dir string, cfg Config, httpClient *http.Clie
 	canOpen := browserAvailable(opts.NoBrowser, opts.GuestEnv, opts.Display, opts.GOOS)
 	var tr *tokenResponse
 	if opts.Browser && canOpen {
+		answered()
 		tr, err = loginPKCE(ctx, httpClient, doc, cfg.LogtoClientID, open)
 	} else {
 		// The device code is printed, and opened in this computer's
 		// browser when it has one (DECISIONS I-627): the page is the same
 		// one the link leads to, so a failed open costs nothing.
 		tr, err = loginDeviceCode(ctx, httpClient, doc, cfg.LogtoClientID, func(da deviceAuthResponse) {
+			answered()
 			_, _ = fmt.Fprintln(stdout, deviceInstructions(da))
 			if canOpen {
 				u := da.VerificationURIComplete
@@ -256,6 +270,11 @@ func runLogout(ctx context.Context, dir string, cfg Config, httpClient *http.Cli
 	}
 	if err := deleteCredentials(dir); err != nil {
 		return err
+	}
+	if !ok && keychainAvailable() {
+		// An unreadable credentials file names no login server, so its
+		// keychain entry is found by the configured one (I-2074).
+		_ = keychainDelete(cfg.LogtoIssuer)
 	}
 	forgetAccount(dir) // I-1340: the account's answer goes with the account
 	sd, err := sshDir()

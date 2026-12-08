@@ -264,6 +264,9 @@ test('the live api sends the CORS headers the dashboard needs', async ({ request
 test('the install command on the landing page resolves to the script', async ({ request }) => {
 	const res = await request.get('/install.sh');
 	expect(res.status()).toBe(200);
+	// A typed answer (I-2076): a browser shows the script rather than
+	// downloading it, and nosniff holds it to text.
+	expect(res.headers()['content-type']).toMatch(/^text\/plain/);
 	const body = await res.text();
 	expect(body.startsWith('#!/bin/sh')).toBeTruthy();
 	// The two things a reader of the landing page is about to pipe into a

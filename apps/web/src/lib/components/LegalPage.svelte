@@ -3,17 +3,19 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { codespan } from '$lib/codespan';
+	import ShareMeta from './ShareMeta.svelte';
 
 	// Inline code renders as the docs render it, so `repose-notify` stays
 	// on one line here too; marked's default let it break at its hyphen.
 	const marked = new Marked({ renderer: { codespan } });
 
-	let { raw }: { raw: string } = $props();
+	/** raw: the policy's markdown; tab: the page's <title>, "Terms · repose". */
+	let { raw, tab }: { raw: string; tab: string } = $props();
 
 	// content/legal/*.md files carry a small YAML-ish frontmatter block
-	// (title, effective, status) that 14-security's docs use to mark drafts;
+	// (title, description, effective, status) that 14-security's docs use to mark drafts;
 	// this is the only place that reads it, so a tiny hand-rolled parser
-	// beats pulling in a YAML dependency for three known keys.
+	// beats pulling in a YAML dependency for the four keys it knows.
 	function parseFrontmatter(text: string): { meta: Record<string, string>; body: string } {
 		const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text);
 		if (!match) return { meta: {}, body: text };
@@ -128,6 +130,12 @@
 		};
 	});
 </script>
+
+<svelte:head>
+	<title>{tab}</title>
+	<meta name="description" content={meta.description ?? ''} />
+</svelte:head>
+<ShareMeta title={tab} description={meta.description ?? ''} />
 
 <!-- eslint-disable svelte/no-navigation-without-resolve -- the policy links are built with resolve() above; the rest are #fragments -->
 

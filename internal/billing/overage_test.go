@@ -181,10 +181,8 @@ func TestEgressHardStop(t *testing.T) {
 	if outboxEmails(t, pool, a) != 1 {
 		t.Fatalf("%d emails queued, want 1", outboxEmails(t, pool, a))
 	}
-	// Once per period: a second run stops nothing and sends no second email.
-	if _, err := pool.Exec(ctx, "update projects set state = 'running' where id = $1", a.ProjectID); err != nil {
-		t.Fatal(err)
-	}
+	// The email goes once a period. A second run while the machine is
+	// still stopping sends no second email and no second stop.
 	_, stopped, err = o.Run(ctx)
 	if err != nil || len(stopped) != 0 || len(stop.calls) != 1 || len(eventKinds(t, pool, a)) != 1 {
 		t.Fatalf("second run: %v %v %d", stopped, err, len(stop.calls))
@@ -238,5 +236,80 @@ func TestDiskOverPlanEmail(t *testing.T) {
 	// Once a period.
 	if told, err := o.DiskOverPlan(ctx); err != nil || len(told) != 0 || len(eventKinds(t, pool, a)) != 1 {
 		t.Fatalf("second run: %v %v", told, err)
+	}
+}
+
+// The hard stop is for repose's servers (DECISIONS I-1704): at four times
+// a hosted plan's allowance it stops the machines there and leaves the
+// ones on a host the account owns running, and the gate answers the same
+// way, refusing a start on repose's servers and letting the own host's
+// machines start. A machine on repose's servers that runs again after
+// the stop (an op was open at the stop's tick, or it was still being
+// made) is stopped at the next tick, since the gate would refuse its
+// start; the email still goes once a period.
+func TestEgressHardStopLeavesOwnHosts(t *testing.T) {
+	pool := testdb.Open(t)
+	f := newFakePolar()
+	defer f.Close()
+	cfg := testConfig(f)
+	stop := &stopRecorder{}
+	o := billing.NewOverage(pool, nil, cfg, stop, nop(), quiet())
+	g := billing.NewGate(pool, cfg, nop(), quiet())
+	ctx := context.Background()
+	a := seedAccount(t, pool, "solo", "active", "large", "running")
+	mac := ownHost(t, pool, a, "mac-mini")
+	ownRunning := projectOn(t, pool, a, "own-running", "running", &mac)
+	ownStopped := projectOn(t, pool, a, "own-stopped", "stopped", &mac)
+	making := projectOn(t, pool, a, "making", "creating", nil)
+	o.Now = at(a.Period.Start.Add(10 * 24 * time.Hour))
+	g.Now = o.Now
+	usageHour(t, pool, a.ProjectID, a.Period.Start.Add(time.Hour), "large", 3600, 1000<<30, a.Period)
+
+	_, stopped, err := o.Run(ctx)
+	if err != nil || len(stopped) != 1 || stopped[0] != a.UserID {
+		t.Fatalf("at the ceiling: %v %v", stopped, err)
+	}
+	if len(stop.calls) != 1 || *stop.calls[0].ProjectID != a.ProjectID {
+		for _, c := range stop.calls {
+			if *c.ProjectID == ownRunning {
+				t.Errorf("the machine on the account's own host was stopped for egress")
+			}
+		}
+		t.Fatalf("stop calls: %d, want the one on repose's servers", len(stop.calls))
+	}
+	u := user(t, pool, a)
+	if r := refusal(t, g.Check(ctx, u, billing.Request{Class: "large", Project: a.ProjectID})); r.Reason != billing.ReasonEgressLimit {
+		t.Fatalf("start on repose's servers after the stop: %+v", r)
+	}
+	if err := g.Check(ctx, u, billing.Request{Class: "large", Project: ownStopped}); err != nil {
+		t.Fatalf("start on the own host after the stop: %v", err)
+	}
+
+	// The stop finished; the machine being made came up running.
+	if _, err := pool.Exec(ctx, "update ops set state = 'done' where project_id = $1", a.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "update projects set state = case when id = $1 then 'stopped' else 'running' end where id in ($1, $2)", a.ProjectID, making); err != nil {
+		t.Fatal(err)
+	}
+	if _, stopped, err = o.Run(ctx); err != nil || len(stopped) != 0 {
+		t.Fatalf("second run: %v %v", stopped, err)
+	}
+	if len(stop.calls) != 2 || *stop.calls[1].ProjectID != making {
+		t.Fatalf("second run's stop calls: %d, want the machine that came up on repose's servers", len(stop.calls))
+	}
+	if k := eventKinds(t, pool, a); len(k) != 1 || k[0] != "egress_stopped" {
+		t.Fatalf("events %v, want one egress_stopped", k)
+	}
+
+	// A billing-exempt account is never refused by the gate, so nothing
+	// of it is stopped either.
+	x := seedAccount(t, pool, "solo", "exempt", "large", "running")
+	usageHour(t, pool, x.ProjectID, x.Period.Start.Add(time.Hour), "large", 3600, 1000<<30, x.Period)
+	if err := g.Check(ctx, user(t, pool, x), billing.Request{Class: "large", Project: x.ProjectID}); err != nil {
+		t.Fatalf("exempt start: %v", err)
+	}
+	if _, stopped, err = o.Run(ctx); err != nil || len(stopped) != 0 || len(stop.calls) != 2 {
+		t.Fatalf("exempt account stopped: %v %v %d", stopped, err, len(stop.calls))
 	}
 }

@@ -2,10 +2,13 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -82,6 +85,12 @@ type Config struct {
 	// [projects.NAME.mcp] forward and [projects.NAME.forward] reverse
 	// add to [mcp] forward and [forward] reverse.
 	Projects map[string]ProjectConfig `toml:"projects"`
+
+	// warnings are the file's keys and values repose does not read, one
+	// sentence each, which newEnv prints once on stderr (DECISIONS
+	// I-2074). The file still loads: a key a newer CLI added must not
+	// stop an older one.
+	warnings []string
 }
 
 // MCPConfig is an [mcp] table.
@@ -171,9 +180,11 @@ func loadConfig(dir string) (Config, error) {
 		}
 		return cfg, err
 	}
-	if _, err := toml.Decode(string(b), &cfg); err != nil {
+	md, err := toml.Decode(string(b), &cfg)
+	if err != nil {
 		return cfg, exitf(ExitUsage, "%s: %v", configPath(dir), err)
 	}
+	cfg.warnings = configWarnings(configPath(dir), md, cfg)
 	if cfg.APIURL == "" {
 		cfg.APIURL = defaultAPIURL
 	}
@@ -197,7 +208,7 @@ func loadConfig(dir string) (Config, error) {
 			if cfg.DefaultSize == "" {
 				key = "default_class"
 			}
-			return cfg, exitf(ExitUsage, "%s: %s is %q; it takes small, large or xl", configPath(dir), key, cfg.DefaultClass)
+			return cfg, exitf(ExitUsage, "%s: %s is %q; it takes %s", configPath(dir), key, cfg.DefaultClass, classList())
 		}
 	}
 	if cfg.DefaultMultiplexer != "" && !multiplexer.Valid(cfg.DefaultMultiplexer) {
@@ -225,6 +236,70 @@ func loadConfig(dir string) (Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// retiredConfigKeys were read by an earlier CLI and are left alone
+// without a word: "gateway" was read and never used (DECISIONS I-242).
+var retiredConfigKeys = map[string]bool{"gateway": true}
+
+// configWarnings names each key of config.toml that repose does not read
+// (a typo such as defualt_size) and a default_agent it does not know.
+func configWarnings(path string, md toml.MetaData, cfg Config) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, k := range md.Undecoded() {
+		// A table repose does not know is named once, not with each key
+		// in it.
+		name := k.String()
+		if len(k) > 1 && !isKnownConfigTable(k[0]) {
+			name = k[0]
+		}
+		if seen[name] || retiredConfigKeys[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, fmt.Sprintf("%s: repose doesn't read %s, so it changes nothing.", path, name))
+	}
+	if a := cfg.DefaultAgent; a != "" && !isAgent(a) {
+		// run leaves an unknown agent out of the create request, so the
+		// project gets the api's default (run.go, I-241).
+		out = append(out, fmt.Sprintf("%s: default_agent is %q, which repose ignores; it takes %s.", path, a, orList(agentNames)))
+	}
+	// An unknown editor is refused where it is used, by `repose code`.
+	return out
+}
+
+// isKnownConfigTable reports whether name is one of config.toml's tables.
+func isKnownConfigTable(name string) bool {
+	switch name {
+	case "sync", "logins", "mcp", "forward", "projects":
+		return true
+	}
+	return false
+}
+
+// orList is "a, b or c".
+func orList(words []string) string {
+	if len(words) < 2 {
+		return strings.Join(words, "")
+	}
+	return strings.Join(words[:len(words)-1], ", ") + " or " + words[len(words)-1]
+}
+
+// configWarned keeps the warnings to one print per run, however often
+// the file is read.
+var configWarned sync.Once
+
+// warnConfig prints cfg's warnings on w, once per run.
+func warnConfig(w io.Writer, cfg Config) {
+	if len(cfg.warnings) == 0 {
+		return
+	}
+	configWarned.Do(func() {
+		for _, s := range cfg.warnings {
+			_, _ = fmt.Fprintln(w, "warning: "+s)
+		}
+	})
 }
 
 // Credentials is credentials.json. On macOS the refresh token lives in the
@@ -261,9 +336,13 @@ func loadCredentials(dir string) (Credentials, bool, error) {
 		}
 		return Credentials{}, false, err
 	}
+	// A file that is not JSON, or names no login server, is no login: no
+	// token in it can be used or renewed. Every command then says "Not
+	// logged in" (exit 3), `repose login` writes a good one over it, and
+	// `repose logout --purge` removes it (DECISIONS I-2074).
 	var c Credentials
-	if err := json.Unmarshal(b, &c); err != nil {
-		return Credentials{}, false, err
+	if err := json.Unmarshal(b, &c); err != nil || c.LogtoIssuer == "" {
+		return Credentials{}, false, nil
 	}
 	if c.RefreshToken == "" {
 		if tok, ok := keychainGet(c.LogtoIssuer); ok {

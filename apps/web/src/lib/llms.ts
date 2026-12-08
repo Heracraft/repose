@@ -3,8 +3,9 @@
 // absolute. The machine guide points an agent on a guest here, so a command
 // it suggests matches the docs instead of its memory.
 import { DOCS, docsBySection, type Doc } from './docs';
+import { ORIGIN } from './links';
 
-export const ORIGIN = 'https://repose.run';
+export { ORIGIN };
 
 /** A docs link, /docs/sync#where, as the .md page an agent can fetch. */
 export function absoluteLinks(body: string): string {

@@ -127,9 +127,15 @@ func (e *Env) checkoutOwnsProject(root string, p *Project) bool {
 	if root == "" || p == nil || p.Slug == "" || p.ExpiresAt != nil {
 		return false
 	}
+	if p.ID != "" && p.ID == e.adopted {
+		return true // the user said this folder is its checkout (I-2072)
+	}
 	remote := gitRemoteOrigin(root)
+	if p.RemoteURL == "" && reposeRemoteHost(remoteURLOf(root, reposeRemoteName)) == p.Slug {
+		return true // linked before, which is how resolution found it
+	}
 	if p.RemoteURL != "" || remote != "" {
-		return remote == p.RemoteURL
+		return sameRemote(p.RemoteURL, remote)
 	}
 	return p.ID != "" && e.Cache.ByDir[root] == p.ID
 }

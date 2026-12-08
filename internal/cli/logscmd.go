@@ -362,6 +362,7 @@ func eventsProjects(ctx context.Context, e *Env, projectArg string) ([]Project, 
 	if err != nil {
 		return nil, false, err
 	}
+	e.noteUnlinked(res)
 	if res.Project != nil {
 		return []Project{*res.Project}, false, nil
 	}

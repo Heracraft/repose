@@ -177,6 +177,29 @@ func leftClause(rows []gitRow) string {
 	return strings.Join(parts, ", ")
 }
 
+// withStopLeft is a stop line with what the read g found, and, when the
+// machine keeps commits this laptop has not fetched, the one step a fetch
+// needs first: a stopped machine refuses the fetch's ssh, and ssh then
+// says `Permission denied (publickey)` (review 2026-12-08, I-2072).
+func withStopLeft(line, slug string, g guestStatus) string {
+	line = withLeft(line, stopClause(g))
+	if g.probeErr == "" && notFetched(g.git) > 0 {
+		line += " Run `repose start " + slug + "` before you fetch."
+	}
+	return line
+}
+
+// notFetched is the commits rows say this laptop lacks.
+func notFetched(rows []gitRow) int {
+	n := 0
+	for _, r := range rows {
+		if r.NotOnLaptop != nil && *r.NotOnLaptop > 0 {
+			n += *r.NotOnLaptop
+		}
+	}
+	return n
+}
+
 // withLeft puts the clause into a stop line that ends in a period.
 func withLeft(line, clause string) string {
 	if clause == "" {

@@ -498,7 +498,6 @@ in
       with subtest("I-551: the session comes back after the tmux server exits"):
           # `exit` in the last window ends the server, as kill-server does.
           guest.succeed("sudo -u dev tmux kill-server")
-          # Gone for the 5 s I-352's check after an attach needs.
           guest.succeed("! sudo -u dev tmux has-session -t =todo-app")
           guest.wait_until_succeeds("sudo -u dev tmux has-session -t =todo-app", timeout=30)
           # The attach the CLI runs finds it (a client needs a terminal:

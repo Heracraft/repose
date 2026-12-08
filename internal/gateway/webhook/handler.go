@@ -57,6 +57,9 @@ type Handler struct {
 	// on; nil before Run, and a held delivery then uses its own.
 	baseMu sync.Mutex
 	base   context.Context
+	// retryAt is when Run's next flush may send after a failed one
+	// (DeliveryRetry); only Run's goroutine reads and writes it.
+	retryAt time.Time
 }
 
 // New builds a handler. It does not start the refresh loop; Run does.
@@ -102,7 +105,12 @@ func (h *Handler) Run(ctx context.Context) {
 			cancel()
 			return
 		case <-flush.C:
-			h.flush(ctx)
+			if h.clock().Before(h.retryAt) {
+				continue
+			}
+			if !h.flush(ctx) {
+				h.retryAt = h.clock().Add(DeliveryRetry)
+			}
 		}
 	}
 }
@@ -133,11 +141,13 @@ func (h *Handler) follow(ctx context.Context) {
 	}
 }
 
-func (h *Handler) flush(ctx context.Context) {
+// flush sends the batch and reports whether the api took all of it.
+func (h *Handler) flush(ctx context.Context) bool {
 	batch := h.batch.take()
 	if len(batch) == 0 {
-		return
+		return true
 	}
+	ok := true
 	var plain, held []Delivery
 	hr, split := h.cfg.API.(HeldReporter)
 	for _, d := range batch {
@@ -151,14 +161,17 @@ func (h *Handler) flush(ctx context.Context) {
 		if err := h.cfg.API.ReportWebhookDeliveries(ctx, plain); err != nil {
 			h.cfg.Log.Warn("webhook deliveries not reported", "event", "webhook_report_fail", "count", len(plain), "err", err.Error())
 			h.batch.putBack(plain)
+			ok = false
 		}
 	}
 	if len(held) > 0 {
 		if err := hr.ReportHeldWebhookDeliveries(ctx, held); err != nil {
 			h.cfg.Log.Warn("webhook deliveries not reported", "event", "webhook_report_fail", "count", len(held), "err", err.Error())
 			h.batch.putBack(held)
+			ok = false
 		}
 	}
+	return ok
 }
 
 // delivery is one request's bookkeeping. Nothing in it is a path, a

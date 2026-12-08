@@ -227,44 +227,6 @@ func TestKeepForADuration(t *testing.T) {
 	}
 }
 
-func TestParseTempWork(t *testing.T) {
-	for _, c := range []struct {
-		out  string
-		want machineWork
-		err  bool
-	}{
-		{out: "#files 0\n#commits 0\n"},
-		{out: "noise\n#files 2\n#commits 3\n", want: machineWork{Commits: 3, Files: 2}},
-		{out: "#files 1\n", err: true},
-		{out: "", err: true},
-	} {
-		got, err := parseTempWork(c.out)
-		if (err != nil) != c.err || (!c.err && got != c.want) {
-			t.Errorf("%q: %+v %v", c.out, got, err)
-		}
-	}
-	if s := (machineWork{Commits: 1, Files: 2}).String(); s != "1 commit and 2 changed files" {
-		t.Fatalf("%q", s)
-	}
-}
-
-func TestTempStays(t *testing.T) {
-	now := time.Date(2026, 10, 8, 10, 0, 0, 0, time.Local)
-	at := func(d time.Duration) *Project { x := now.Add(d); return &Project{ExpiresAt: &x} }
-	for _, c := range []struct {
-		p    *Project
-		want string
-	}{
-		{at(2 * time.Hour), "it stays until 12:00"},
-		{at(20 * time.Hour), "it stays until Oct 9 06:00"},
-		{at(-time.Minute), "it is destroyed once nobody is attached"},
-	} {
-		if got := tempStays(c.p, now); got != c.want {
-			t.Errorf("%v: %q, want %q", c.p.ExpiresAt, got, c.want)
-		}
-	}
-}
-
 // On a Mac (design 2) hostd refuses a disk grow of a running machine
 // before it changes anything, and `repose resize` says so in hostd's
 // words; the disk keeps its size (DECISIONS I-1666, I-1688).

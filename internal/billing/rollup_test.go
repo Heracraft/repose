@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/heracraft/repose/internal/billing"
 	"github.com/heracraft/repose/internal/db/testdb"
 )
@@ -200,4 +202,34 @@ func rowFor(t *testing.T, rows []billing.Row, projectID string) billing.Row {
 	}
 	t.Fatalf("no row for %s in %d rows", projectID, len(rows))
 	return billing.Row{}
+}
+
+// A webhook reply from a machine on a host the account owns is that
+// machine's traffic and counts nothing against a hosted plan's egress
+// (DECISIONS I-1704), as its samples' bytes do not.
+func TestRollupLeavesOutOwnHostWebhookReplies(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	a := seedAccount(t, pool, "solo", "active", "large", "running")
+	mac := ownHost(t, pool, a, "mac-mini")
+	own := projectOn(t, pool, a, "own", "running", &mac)
+	hour := a.Period.Start.Add(5 * time.Hour)
+	ensurePartitions(t, pool, hour, hour)
+	for _, p := range []uuid.UUID{a.ProjectID, own} {
+		if _, err := pool.Exec(ctx, `insert into webhook_egress (project_id, hour, bytes) values ($1, $2, $3)`, p, hour, int64(4096)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := billing.NewRollup(pool, nop(), quiet())
+	r.Now = at(hour.Add(2 * time.Hour))
+	rows, err := r.Hour(ctx, hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := rowFor(t, rows, a.ProjectID.String()).EgressBytes; n != 4096 {
+		t.Fatalf("replies from repose's servers: %d bytes, want 4096", n)
+	}
+	if n := rowFor(t, rows, own.String()).EgressBytes; n != 0 {
+		t.Fatalf("replies from the own host: %d bytes, want 0", n)
+	}
 }

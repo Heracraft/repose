@@ -34,6 +34,10 @@ var classSpecs = map[string]classSpec{
 // completion, so one order is written once.
 var classOrder = []string{"tiny", "small", "large", "xl"}
 
+// classList is classOrder as a sentence's list, "tiny, small, large or
+// xl", for every message and help line that names the sizes.
+func classList() string { return orList(classOrder) }
+
 // planSpecs is each plan's memory for running machines, smallest first,
 // as docs/PRICING.md lists it; TestClassSpecsMatchBillingAndHost pins it
 // to internal/billing's plans.
@@ -199,7 +203,7 @@ func classChangePrompt(slug, from, to string) string {
 // 56 s of an 80 s change; DECISIONS I-595).
 func ResizeClassCmd(ctx context.Context, e *Env, projectArg, class string, confirm func(prompt string) (bool, error)) error {
 	if _, ok := classSpecs[class]; !ok {
-		return exitf(ExitUsage, "--size must be tiny, small, large or xl, got %q.", class)
+		return exitf(ExitUsage, "--size must be %s, got %q.", classList(), class)
 	}
 	project, err := requireProject(ctx, e, projectArg)
 	if err != nil {

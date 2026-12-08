@@ -48,6 +48,13 @@ func noticeAfter(cmd *cobra.Command) bool {
 func Execute(version string) int {
 	markSSHPrepared() // before any child starts (I-281)
 	cliVersion = version
+	return execute()
+}
+
+// execute runs the command os.Args names and returns its exit code;
+// Execute sets the process's globals first, and tests call it as is.
+func execute() int {
+	version := cliVersion
 	// A mistyped command or subcommand is answered before cobra runs, on a
 	// throwaway tree (its flag parsing leaves state behind), with the
 	// command the user probably meant (DECISIONS I-276).
@@ -79,12 +86,22 @@ func Execute(version string) int {
 	if err == nil {
 		return ExitOK
 	}
+	// Under --json the failure is one JSON object on stderr, with the
+	// same exit code (DECISIONS I-2074).
+	if jsonErrorsWanted(cmd, os.Args[1:]) {
+		return reportErrorJSON(os.Stderr, err, func(w io.Writer) int { return reportError(w, ctx, root, cmd, err) })
+	}
+	return reportError(os.Stderr, ctx, root, cmd, err)
+}
+
+// reportError prints err's sentence on w and returns its exit code.
+func reportError(w io.Writer, ctx context.Context, root, cmd *cobra.Command, err error) int {
 	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
-		_, _ = fmt.Fprintln(os.Stderr, "Interrupted.")
+		_, _ = fmt.Fprintln(w, "Interrupted.")
 		return ExitInterrupted
 	}
 	if usageErr, ok := err.(cobraUsageError); ok {
-		_, _ = fmt.Fprintln(os.Stderr, usageErr.Error())
+		_, _ = fmt.Fprintln(w, usageErr.Error())
 		return ExitUsage
 	}
 	// cobra's own refusals (an unknown command, a wrong argument count)
@@ -95,10 +112,10 @@ func Execute(version string) int {
 		if cmd != nil && cmd != root {
 			help = cmd.CommandPath() + " --help"
 		}
-		_, _ = fmt.Fprintf(os.Stderr, "%s\n`%s` shows its usage.\n", err, help)
+		_, _ = fmt.Fprintf(w, "%s\n`%s` shows its usage.\n", err, help)
 		return ExitUsage
 	}
-	return exitCodeFor(err, os.Stderr)
+	return exitCodeFor(err, w)
 }
 
 // isCobraRefusal reports cobra's own usage errors, which it returns as
@@ -199,7 +216,10 @@ func newRootCmd(version string) *cobra.Command {
 		if g.verbose {
 			setVerbose(os.Stderr)
 		}
-		return refuseProjectFlag(cmd)
+		if err := refuseProjectFlag(cmd); err != nil {
+			return err
+		}
+		return refuseWithoutGit(cmd, args)
 	}
 	envJSON := func(cmd *cobra.Command) (*Env, error) {
 		json, _ := cmd.Flags().GetBool("json")
@@ -292,7 +312,7 @@ func gotArgs(args []string) string {
 // back as exit 1 in its own words.
 func checkSizeFlag(size string) error {
 	if _, ok := classSpecs[size]; size != "" && !ok {
-		return cobraUsageError{fmt.Errorf("--size must be tiny, small, large or xl, got %q", size)}
+		return cobraUsageError{fmt.Errorf("--size must be %s, got %q", classList(), size)}
 	}
 	return nil
 }
@@ -585,11 +605,16 @@ func newRunCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 					return err
 				}
 			}
+			if canPrompt(os.Stdin) {
+				opts.Adopt = func(prompt string) (bool, error) {
+					return askYesNo(cmd.Context(), prompt, true, "using a machine")
+				}
+			}
 			return runRun(cmd.Context(), e, opts, false)
 		},
 	}
 	cmd.Flags().StringVar(&opts.Agent, "agent", "", "the agent `NAME` -p starts: claude, opencode, codex, gemini, agy or pi (default: the project's agent, set at creation from config.toml's default_agent); without -p, NAME becomes the project's agent")
-	cmd.Flags().StringVar(&opts.Size, "size", "", "`SIZE` of a new or stopped machine: tiny, small, large or xl (default: config.toml's default_size, else large)")
+	cmd.Flags().StringVar(&opts.Size, "size", "", "`SIZE` of a new or stopped machine: "+classList()+" (default: config.toml's default_size, else large)")
 	cmd.Flags().StringVar(&opts.Host, "host", "", "where a new machine is made: one of your hosts by `NAME`, or repose for repose's servers (default: your host when you have one, else repose)")
 	_ = cmd.RegisterFlagCompletionFunc("host", completeHostTarget(env))
 	cmd.Flags().StringVarP(&opts.Prompt, "prompt", "p", "", "start an agent on this prompt")
@@ -739,12 +764,15 @@ func newSyncCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				opts.Confirm = func(prompt string) (bool, error) {
 					return askYesNo(cmd.Context(), prompt, false, "making a machine")
 				}
+				opts.Adopt = func(prompt string) (bool, error) {
+					return askYesNo(cmd.Context(), prompt, true, "using a machine")
+				}
 			}
 			return withProjectJSON(cmd.Context(), e, opts.ProjectArg, func() error { return runRun(cmd.Context(), e, opts, false) }, func() *Project { return e.acted })
 		},
 	}
 	addProjectJSONFlag(cmd, g)
-	cmd.Flags().StringVar(&opts.Size, "size", "", "`SIZE` of a new or stopped machine: tiny, small, large or xl (default: config.toml's default_size, else large)")
+	cmd.Flags().StringVar(&opts.Size, "size", "", "`SIZE` of a new or stopped machine: "+classList()+" (default: config.toml's default_size, else large)")
 	// Before I-603 PROJECT had to exist and --name created; kept hidden
 	// for a release.
 	cmd.Flags().StringVar(&opts.Name, "name", "", "the project with this name (repose sync NAME)")
@@ -798,7 +826,7 @@ func newStopCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Long: "Snapshot and stop each PROJECT's machine (this checkout's, by default),\n" +
 			"several at once. Every process on it ends. It asks first when an agent is\n" +
 			"mid-turn or waiting for an answer; -y skips the question and is required\n" +
-			"without a terminal. Nothing is fetched first: the line names what the\n" +
+			"without a terminal. Nothing is fetched first: the line counts what the\n" +
 			"machine keeps that this laptop's checkouts lack, commits not fetched and\n" +
 			"files not committed, and the snapshot keeps them. Then it returns while the\n" +
 			"snapshot and the shutdown go on; a stop that fails shows in repose ls and\n" +
@@ -1896,7 +1924,7 @@ func newResizeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Use:   "resize [PROJECT] [DISK]",
 		Short: "Grow a project's disk, or change its size",
 		Long: "With DISK (80G, 1T), grow the project's disk; disks can't shrink. With --size,\n" +
-			"change the project's size: tiny, small, large or xl. A stopped project starts\n" +
+			"change the project's size: "+classList()+". A stopped project starts\n" +
 			"at the new size; a running one is stopped, changed and started again, which\n" +
 			"ends every process on it, after a question that -y skips. PROJECT defaults to\n" +
 			"this checkout's project; one argument that reads as a size is DISK.",
@@ -1909,11 +1937,11 @@ func newResizeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 				return err
 			}
 			if bytes == 0 && size == "" {
-				return cobraUsageError{fmt.Errorf("resize needs a disk size (e.g. 80G), --size tiny|small|large|xl, or both")}
+				return cobraUsageError{fmt.Errorf("resize needs a disk size (e.g. 80G), --size %s, or both", strings.Join(classOrder, "|"))}
 			}
 			if size != "" {
 				if _, ok := classSpecs[size]; !ok {
-					return cobraUsageError{fmt.Errorf("--size must be tiny, small, large or xl, got %q", size)}
+					return cobraUsageError{fmt.Errorf("--size must be %s, got %q", classList(), size)}
 				}
 			}
 			e, err := env()
@@ -1940,7 +1968,7 @@ func newResizeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		},
 	}
 	addProjectJSONFlag(cmd, g)
-	cmd.Flags().StringVar(&size, "size", "", "change the project's `SIZE`: tiny, small, large or xl")
+	cmd.Flags().StringVar(&size, "size", "", "change the project's `SIZE`: "+classList())
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "with --size on a running project, restart it without asking")
 	_ = cmd.RegisterFlagCompletionFunc("size", cobra.FixedCompletions(classOrder, cobra.ShellCompDirectiveNoFileComp))
 	return cmd

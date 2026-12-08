@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
-	import { FEEDBACK_URL, SOURCE_URL, pricingHref } from '$lib/links';
+	import { FEEDBACK_URL, SOURCE_URL, SUPPORT_EMAIL, SUPPORT_MAILTO, pricingHref } from '$lib/links';
 	import Logo from './Logo.svelte';
 	import ThemeSwitch from './ThemeSwitch.svelte';
 
@@ -16,8 +16,9 @@
   The one footer (DECISIONS I-655, I-837), on every page, on the shared
   frame, and the one home of the theme switch. Full on the landing, the
   docs and the legal pages: the mark and word, then Product and Policies,
-  then the switch on its own row. Compact on the dashboard: the links and
-  the switch on one row. Both keep nav[aria-label=Footer].
+  then the contact address and the switch on their own row (the Terms
+  and the Refunds point at that address, I-2076). Compact on the
+  dashboard: the links and the switch on one row. Both keep nav[aria-label=Footer].
 -->
 <footer class="site-footer" class:site-footer--compact={compact}>
 	{#if compact}
@@ -62,6 +63,8 @@
 				</nav>
 			</div>
 			<div class="bottom">
+				<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- a mailto -->
+				<a href={SUPPORT_MAILTO}>{SUPPORT_EMAIL}</a>
 				<ThemeSwitch />
 			</div>
 		</div>
@@ -127,6 +130,11 @@
 		color: var(--hk-text);
 	}
 	.bottom {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 1rem 1.5rem;
 		margin-top: 2.5rem;
 		padding-top: 1.25rem;
 		border-top: 1px solid var(--hk-hairline);

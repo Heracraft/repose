@@ -55,7 +55,7 @@ Attach to the project's session without syncing. A stopped machine starts first.
 
 ### `repose sync [PROJECT]`
 
-Copy this checkout's [current work](/docs/sync) to the machine, without attaching. It starts the machine if needed. `git fetch repose` brings [the machine's commits back](/docs/sync#getting-work-back).
+Copy this checkout's [current work](/docs/sync) to the machine, without attaching. It starts the machine if needed. A machine made in the dashboard is found by its repository; when the folder has the name of a machine with no checkout, `sync` asks to use it. `git fetch repose` brings [the machine's commits back](/docs/sync#getting-work-back).
 
 The agent's commits on the machine stay on their branch. When the machine changed a file you changed too since the last sync, `sync` writes nothing, names the files and exits 6. From a terminal it asks which copy to keep, unless the machine's change is committed: then you merge `repose/<branch>` on your laptop first.
 
@@ -505,7 +505,7 @@ The CLI's own settings are keys in [config.toml](#config-toml).
 | `repose notify test`                            | Send a test on every channel that's on, and print the result for each. |
 | `repose version`                                | Print the version. |
 | `repose version update [VERSION]`               | Update to the latest release, or to VERSION. A binary a package manager owns is left to that manager. [Update](/docs/install#update). |
-| `repose completion bash\|zsh\|fish\|powershell` | Print a shell completion script. |
+| `repose completion bash\|zsh\|fish\|powershell` | Print a shell completion script. For bash, you need the `bash-completion` package. |
 | `repose help [COMMAND]`                         | Help for a command. `repose help environment`, `repose help exit-codes` and `repose help config-file` print the tables below. |
 
 ## config.toml
@@ -537,7 +537,7 @@ reverse = ["15432:5432"]
 | Key                   | Default  | What it does                                                                                                                                                                                                |
 | --------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `default_size`        | `large`  | Size of new projects: `tiny`, `small`, `large` or `xl`; anything else makes every command exit 2 naming the file. `default_class` is its old name and still works; `default_size` wins when a file has both.                                                                                            |
-| `default_agent`       | `claude` | Agent for new projects.                                                                                                                                                                                     |
+| `default_agent`       | `claude` | Agent for new projects: `claude`, `opencode`, `codex`, `gemini`, `agy` or `pi`. |
 | `editor`              | none     | What `repose code` opens: `code`, `cursor`, `zed` or `claude`. `--editor` and `REPOSE_EDITOR` win over it.                                                                                                  |
 | `default_multiplexer` | none     | `tmux` or `herdr` for new projects. Without it, a project you create from a herdr pane gets herdr and any other gets tmux. Any other value stops every command with an error naming the key.                |
 | `remote_control`      | `false`  | Offer the machine's Claude Code to the Claude app, so you can read and drive its agents from your phone. See [Drive it from the Claude app](/docs/agents#drive-it-from-the-claude-app).                      |
@@ -549,6 +549,8 @@ reverse = ["15432:5432"]
 | `api_url`             | hosted   | See [Other servers](#other-servers).                                                                                                                                                                        |
 | `logto_issuer`        | hosted   | The login server. See [Other servers](#other-servers).                                                                                                                                                      |
 | `logto_client_id`     | hosted   | The CLI's application id there. See [Other servers](#other-servers).                                                                                                                                        |
+
+For a key repose doesn't read, or a `default_agent` it doesn't know, you get a warning on stderr, and the rest of the file still applies.
 
 ## Environment variables
 
@@ -596,7 +598,17 @@ Tables print local time; `--json` prints UTC. Progress goes to stderr. Scripts s
 
 ## Exit codes
 
-`--json` carries an error code.
+With `--json`, repose prints a failure as one JSON object, on one line, on stderr, with the same exit code:
+
+```json
+{"error": {
+  "code": "unauthenticated",
+  "message": "Not logged in. Run `repose login`.",
+  "exit": 3
+}}
+```
+
+`code` is the api's error code when the api refused, and otherwise names the exit code: `failed`, `usage`, `unauthenticated`, `not_found`, `not_running`, `dirty_tree`, `payment_required`, `capacity`, `build_failed` or `interrupted`; `unreachable` when the network failed. Scripts read `code` and `exit`. `message`'s words can change.
 
 | Code | Meaning |
 | ---- | ------- |

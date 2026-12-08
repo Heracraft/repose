@@ -290,7 +290,9 @@ func VersionUpdateCmd(ctx context.Context, out, errw io.Writer, target string) e
 	defer func() { _ = os.Remove(tmpPath) }()
 
 	if tag == "" {
+		answered := slowNotice(errw, "Waiting for github.com to name the latest release...")
 		tag, err = latestReleaseTag(ctx)
+		answered()
 		if err != nil {
 			return exitf(ExitGeneric, "Not updated: could not reach github.com (%s).", lastClause(err))
 		}

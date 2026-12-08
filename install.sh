@@ -82,6 +82,15 @@ for arg in "$@"; do
       ;;
   esac
 done
+if [ "${NEED_VERSION_ARG:-0}" = "1" ] || [ -z "$VERSION" ]; then
+  echo "repose: --version needs a release, such as v0.1.87" >&2
+  exit 2
+fi
+# A release tag starts with v; 0.1.87 is taken as v0.1.87, as
+# `repose version update` takes it (DECISIONS I-2074).
+case "$VERSION" in
+  [0-9]*) VERSION="v$VERSION" ;;
+esac
 
 os_raw=$(uname -s)
 arch_raw=$(uname -m)
@@ -128,9 +137,27 @@ archive="${BIN_NAME}_${VERSION}_${os}_${arch}.tar.gz"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# download URL FILE: curl's own failure is said in a sentence, and a
+# release that does not exist is named as one (DECISIONS I-2074).
+download() {
+  status=$(curl -sSL -o "$2" -w '%{http_code}' "$1" 2>"$tmp/curl.err") || status=000
+  case "$status" in
+    200) return 0 ;;
+    404)
+      echo "repose: there is no release $VERSION. The releases are at https://github.com/$REPO/releases" >&2
+      exit 1 ;;
+    000)
+      echo "repose: could not download $1: $(sed -n 's/^curl: ([0-9]*) //p' "$tmp/curl.err" | head -n 1)" >&2
+      exit 1 ;;
+    *)
+      echo "repose: $1 answered HTTP $status. Try again in a few minutes." >&2
+      exit 1 ;;
+  esac
+}
+
 echo "Downloading $archive ($VERSION)..." >&2
-curl -fsSL "$release_url/$archive" -o "$tmp/$archive"
-curl -fsSL "$release_url/checksums.txt" -o "$tmp/checksums.txt"
+download "$release_url/$archive" "$tmp/$archive"
+download "$release_url/checksums.txt" "$tmp/checksums.txt"
 
 pin=$(pinned_checksums "$VERSION")
 if [ -n "$pin" ]; then
@@ -208,8 +235,16 @@ case ":$PATH:" in
     # inside the subshell before the redirection, because the shell
     # reports a redirection it cannot open itself, and "Permission
     # denied" on its own is the raw output this is here to remove.
+    # The line is added once: a second run before the shell restarts
+    # (the folder is not on PATH yet) finds it there (DECISIONS I-2074).
     # shellcheck disable=SC2016 # $PATH is for the rc file to expand
-    if ( exec 2>/dev/null; printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$shell_rc" ); then
+    path_line=$(printf 'export PATH="%s:$PATH"' "$INSTALL_DIR")
+    if grep -qxF "$path_line" "$shell_rc" 2>/dev/null; then
+      echo "$shell_rc already adds $INSTALL_DIR to PATH; restart your shell or run: export PATH=\"$INSTALL_DIR:\$PATH\""
+    elif [ -n "$fallback_rc" ] && grep -qxF "$path_line" "$fallback_rc" 2>/dev/null; then
+      echo "$fallback_rc already adds $INSTALL_DIR to PATH; open a new terminal or run: export PATH=\"$INSTALL_DIR:\$PATH\""
+    # shellcheck disable=SC2016 # $PATH is for the rc file to expand
+    elif ( exec 2>/dev/null; printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$shell_rc" ); then
       echo "Added $INSTALL_DIR to PATH in $shell_rc; restart your shell or run: export PATH=\"$INSTALL_DIR:\$PATH\""
     elif [ -n "$fallback_rc" ] && ( exec 2>/dev/null; printf '\nexport PATH="%s:$PATH"\n' "$INSTALL_DIR" >> "$fallback_rc" ); then
       echo "Added $INSTALL_DIR to PATH in $fallback_rc, as $shell_rc is not writable; open a new terminal or run: export PATH=\"$INSTALL_DIR:\$PATH\""

@@ -109,10 +109,8 @@ export function minutesLeft(iso: string, now = Date.now()): number {
  * the `:` after the host into `/`, drop a trailing `.git`, lowercase the
  * host. `git@github.com:a/b.git` and `https://github.com/a/b` both become
  * `github.com/a/b`, so the connect card shows one form regardless of how
- * the project's remote was recorded. The same form is what New project
- * sends as `remote_url` (I-1354), so a later `repose run` in that
- * checkout finds the project instead of making a second machine: the
- * trailing slash goes too, as `normalizeRemote` in internal/cli drops it.
+ * the project's remote was recorded. New project sends `remoteForApi`,
+ * this form lowercased, as `remote_url` (I-1354, I-2072).
  */
 export function normalizeRemoteDisplay(remoteUrl: string): string {
 	let s = remoteUrl.trim();
@@ -128,6 +126,21 @@ export function normalizeRemoteDisplay(remoteUrl: string): string {
 	const firstSlash = s.indexOf('/');
 	if (firstSlash === -1) return s.toLowerCase();
 	return s.slice(0, firstSlash).toLowerCase() + s.slice(firstSlash);
+}
+
+/**
+ * The `remote_url` New project sends: the form internal/cli's
+ * `normalizeRemote` gives the laptop's origin, which `repose sync` and
+ * `repose run` look the project up by. That lowercases the whole remote,
+ * path included, and a bare `owner/repo` is GitHub's (I-2072): the
+ * display form kept the path's case, so a dashboard project for
+ * `github.com/Owner/repo` was invisible to its own checkout.
+ */
+export function remoteForApi(repo: string): string {
+	const s = normalizeRemoteDisplay(repo).toLowerCase();
+	const parts = s.split('/');
+	if (parts.length === 2 && parts[0] !== '' && !/[.:]/.test(parts[0])) return `github.com/${s}`;
+	return s;
 }
 
 /** "$29" for a whole-dollar price, "$2.50" otherwise: a plan's price a month. */

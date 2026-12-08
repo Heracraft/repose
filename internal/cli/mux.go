@@ -57,9 +57,6 @@ type muxer interface {
 	CloseScript(slug, window string) string
 	// MessageScript is shell that shows text to whoever is attached.
 	MessageScript(slug, text string) string
-	// SessionEnded reports whether a temporary machine's session is
-	// over (I-352). An error means it cannot say.
-	SessionEnded(ctx context.Context, t sshTarget, slug string) (bool, error)
 }
 
 // typeExitNoWindow is TypeScript's and CloseScript's exit when the
@@ -114,7 +111,6 @@ type attachReq struct {
 	Named   bool
 	TZ      string
 	RepoDir string
-	After   func() // runs when an attach the CLI waited on returns
 	Renew   func(context.Context) error
 	// Release prints the sidebar adds' failures held while the attach
 	// owns the terminal (herdrSyncFor). The caller runs it after Attach

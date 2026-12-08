@@ -496,14 +496,10 @@ func (herdrMux) Attach(e *Env, a attachReq) error {
 		return runHelperForeground(ctx, e, a.Helper)
 	case herdrPathRemote:
 		startSessionHelper(e, a.Helper)
-		err := lh.remote(slug)
-		if a.After != nil {
-			a.After()
-		}
-		return err
+		return lh.remote(slug)
 	}
 	startSessionHelper(e, a.Helper)
-	return attachSSH(a.Target, slug, herdrAttachCommand, herdrAttachCommand, a.TZ, a.RepoDir, a.After, a.Renew)
+	return attachSSH(a.Target, slug, herdrAttachCommand, herdrAttachCommand, a.TZ, a.RepoDir, a.Renew)
 }
 
 // herdrPath is one of the attach rule's three paths.
@@ -631,14 +627,6 @@ func (herdrMux) CloseScript(slug, window string) string {
 // nobody sees it, as with tmux).
 func (herdrMux) MessageScript(slug, text string) string {
 	return fmt.Sprintf("herdr notification show repose --body %s >/dev/null 2>&1 || true", shQuote(text))
-}
-
-// SessionEnded is never true on herdr: with a client attached, herdr
-// opens a fresh workspace and shell as soon as its last pane closes, so
-// a session never reaches its end (I-542). A temporary herdr machine goes
-// at its expiry (I-602).
-func (herdrMux) SessionEnded(context.Context, sshTarget, string) (bool, error) {
-	return false, nil
 }
 
 // herdrMessage is the session helper's message on herdr: one

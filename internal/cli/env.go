@@ -62,6 +62,10 @@ type Env struct {
 	// read from the laptop before the machine is touched and kept for
 	// the import that follows; nil until then.
 	session *laptopSession
+	// adopted is the project this command linked the working directory
+	// to after asking (adoptByName, I-2072), so the run adds its
+	// `repose` remote; "" otherwise.
+	adopted string
 
 	Dir     string // ~/.config/repose
 	Cfg     Config
@@ -134,6 +138,7 @@ func newEnv(apiURLFlag string, jsonOut, verbose bool) (*Env, error) {
 	if err != nil {
 		return nil, err
 	}
+	warnConfig(os.Stderr, cfg)
 	if v := os.Getenv(envAPIURL); v != "" {
 		cfg.APIURL = v
 	}
@@ -185,6 +190,16 @@ func (e *Env) newProgress() *progress {
 }
 
 type notLoggedInSource struct{}
+
+// loggedIn is the not-logged-in error (exit 3) when this laptop holds no
+// login and no REPOSE_TOKEN, before a command says anything about the
+// account that only the api knows (DECISIONS I-2074).
+func (e *Env) loggedIn() error {
+	if _, ok := e.Client.Tokens.(notLoggedInSource); ok {
+		return &notLoggedInError{cause: errors.New("not logged in")}
+	}
+	return nil
+}
 
 func (notLoggedInSource) AccessToken(context.Context, bool) (string, error) {
 	return "", errors.New("not logged in")

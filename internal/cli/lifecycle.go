@@ -442,7 +442,7 @@ func stopBegin(ctx context.Context, e *Env, project *Project, snapshot bool) sto
 		r.err = e.opFailed("stop", project.Slug, op.Error, fmt.Sprintf("`repose status %s` shows its state; `repose stop %s` tries again.", project.Slug, project.Slug))
 	case op != nil && op.State == "done":
 		r.done = true
-		r.line = withLeft(fmt.Sprintf("Stopped %s in %s.", project.Slug, fmtElapsed(time.Since(started))), stopClause(left))
+		r.line = withStopLeft(fmt.Sprintf("Stopped %s in %s.", project.Slug, fmtElapsed(time.Since(started))), project.Slug, left)
 		// I-158, as stopOne says it: a stop whose snapshot failed is not
 		// a clean stop.
 		if p, err := e.Client.GetProject(ctx, project.ID); err == nil {
@@ -482,7 +482,7 @@ func stoppingLine(slug string, left guestStatus) string {
 		// (I-2040): the gateway's "try again shortly" is for an ssh.
 		return "Stopping " + slug + " when its host is back online; checkout unknown (its host is offline)."
 	}
-	return withLeft("Stopping "+slug+".", stopClause(left))
+	return withStopLeft("Stopping "+slug+".", slug, left)
 }
 
 // waitStopTaken waits until the stop op has ended or the engine has it
@@ -592,7 +592,7 @@ func stopOne(ctx context.Context, e *Env, project *Project, snapshot bool, pr *p
 	} else {
 		r.line = fmt.Sprintf("Stopped %s in %s.", p.Slug, took)
 	}
-	r.line = withLeft(r.line, stopClause(left))
+	r.line = withStopLeft(r.line, p.Slug, left)
 	r.done = true
 	saveStopLeft(e.Dir, p.ID, left, time.Now())
 	// I-158: a stop whose snapshot failed leaves the project stopped
@@ -1276,6 +1276,7 @@ func requireProjectRes(ctx context.Context, e *Env, projectArg string) (*Resolve
 	if err != nil {
 		return nil, err
 	}
+	e.noteUnlinked(res)
 	if res.Project == nil {
 		return nil, errNoProject(res, e.Command)
 	}

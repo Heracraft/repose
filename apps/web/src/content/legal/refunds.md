@@ -1,6 +1,7 @@
 ---
 title: Refund policy
-effective: 2026-10-08
+description: When we refund a charge, and how.
+effective: 2026-12-08
 ---
 
 # Refund policy
@@ -41,8 +42,8 @@ in full once we have looked at it, whenever it happened.
 
 Refunds are made through Polar to the card that paid, and appear on the
 same statement, usually within five to ten business days. Ask by email at
-the contact address published on repose.run, with the email
-address of your repose account; a refund cancels the plan it was for.
+[support@repose.run](mailto:support@repose.run), the contact address
+published on repose.run, with the email address of your repose account; a refund cancels the plan it was for.
 
 Polar may also refund a charge on its own, within 60 days of it, to
 settle a dispute before it becomes a chargeback; that refund cancels the

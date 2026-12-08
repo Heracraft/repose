@@ -34,6 +34,10 @@ type ResolveResult struct {
 	// Home says no project was named and the working directory is the
 	// home folder, which resolves to nothing (I-601).
 	Home bool
+	// Unlinked is the machine this checkout's `repose` remote named when
+	// resolution removed that remote because no machine has the name
+	// now (I-2072); "" otherwise.
+	Unlinked string
 }
 
 // CreateRemote is the remote_url a project created from this result
@@ -61,7 +65,11 @@ func resolveForRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool
 	explicit := e.resolveArg(opts.ProjectArg)
 	switch {
 	case attachOnly:
-		return resolveProject(ctx, e.Client, e.Dir, e.Cwd, explicit, &e.Cache, deps)
+		res, err := resolveProject(ctx, e.Client, e.Dir, e.Cwd, explicit, &e.Cache, deps)
+		if err == nil {
+			e.noteUnlinked(res)
+		}
+		return res, err
 	case opts.Repo != "":
 		return resolveRepo(ctx, e, opts)
 	case opts.Temp > 0:
@@ -86,7 +94,7 @@ func resolveForRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool
 				// This folder is one of p's other checkouts (I-480).
 				return &ResolveResult{Project: p, Remote: remote, Checkout: co.Name}, nil
 			}
-			if p.RemoteURL != "" && remote != "" && p.RemoteURL != remote && !opts.NoSync {
+			if p.RemoteURL != "" && remote != "" && !sameRemote(p.RemoteURL, remote) && !opts.NoSync {
 				return nil, exitf(ExitUsage, "%s is the project for %s, not for this checkout (%s). `repose attach %s` gets you onto it; another name makes a new machine here.", p.Slug, p.RemoteURL, remote, p.Slug)
 			}
 			return &ResolveResult{Project: p, Remote: remote}, nil
@@ -104,6 +112,17 @@ func resolveForRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool
 	if res.Home {
 		return nil, errHomeRun()
 	}
+	e.noteUnlinked(res)
+	if explicit == "" && res.Project == nil {
+		p, err := adoptByName(ctx, e, res, opts)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			res.Project = p
+			return res, nil
+		}
+	}
 	if explicit == "" && res.Project != nil && res.Remote == "" && deps.RootFor(e.Cwd) == "" {
 		// A directory that is not a repository (the home directory, say)
 		// found its project through by_dir: the last one `run` made
@@ -111,6 +130,80 @@ func resolveForRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool
 		e.warn("Using %s, the machine last made in this folder.", res.Project.Slug)
 	}
 	return res, nil
+}
+
+// adoptByName is the machine this checkout gets when nothing links the
+// two yet (I-2072): the project a new machine from here would be named
+// after (the remote's or the folder's name) when it has no remote, no
+// checkout and no folder on this laptop. That is a machine made in the
+// dashboard, or by name with nothing synced, and a run or sync here would
+// otherwise make NAME-2 beside it. On a terminal it asks, yes by default;
+// a yes links the folder: by_dir when it has no remote, else the `repose`
+// remote the run adds. Without a terminal it refuses with the command
+// that uses it, since a second machine is not what anyone asked for.
+func adoptByName(ctx context.Context, e *Env, res *ResolveResult, opts RunOptions) (*Project, error) {
+	if e.inHome() {
+		return nil, nil
+	}
+	name, err := newProjectName(e, res.Remote, opts)
+	if err != nil || name == "" {
+		return nil, nil
+	}
+	p, err := findByName(ctx, e.Client, name)
+	if err != nil || p == nil || !e.unclaimed(p) {
+		return nil, err
+	}
+	command := "run"
+	if opts.Sync {
+		command = "sync"
+	}
+	if opts.Adopt == nil {
+		return nil, exitf(ExitProjectNotFound, "%s has no checkout yet; `repose %s %s` uses it for this folder.", p.Slug, command, p.Slug)
+	}
+	ok, err := opts.Adopt(fmt.Sprintf("%s has no checkout yet. Use it for this folder? [Y/n] ", p.Slug))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil
+	}
+	deps := defaultResolveDeps()
+	if res.Remote == "" {
+		rememberProject(&e.Cache, "", dirKey(e.Cwd, deps), *p)
+		if err := e.saveCache(); err != nil {
+			return nil, err
+		}
+	}
+	e.adopted = p.ID
+	return p, nil
+}
+
+// unclaimed reports whether p is a machine no checkout has: a normal
+// (not temporary) project with no remote, no checkout on the machine, no
+// clone, and no folder on this laptop linked to it.
+func (e *Env) unclaimed(p *Project) bool {
+	if p.ExpiresAt != nil || p.RemoteURL != "" || p.CloneRepository != nil || (p.Checkout != nil && *p.Checkout != "") {
+		return false
+	}
+	if p.State == "destroying" || p.State == "destroyed" {
+		return false
+	}
+	for _, id := range e.Cache.ByDir {
+		if id == p.ID {
+			return false
+		}
+	}
+	for _, id := range e.Cache.Folders {
+		if id == p.ID {
+			return false
+		}
+	}
+	for _, co := range e.Cache.Checkouts {
+		if co.ProjectID == p.ID {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveOn is resolveForRun for `repose run --on PROJECT` (I-480): the
@@ -133,7 +226,7 @@ func resolveOn(ctx context.Context, e *Env, on string, deps resolveDeps) (*Resol
 		}
 		return &ResolveResult{Project: p, Remote: remote, Checkout: co.Name}, nil
 	}
-	if (remote != "" && remote == p.RemoteURL) || (p.RemoteURL == "" && e.Cache.ByDir[key] == p.ID) {
+	if (remote != "" && sameRemote(p.RemoteURL, remote)) || (p.RemoteURL == "" && e.Cache.ByDir[key] == p.ID) {
 		return nil, exitf(ExitUsage, "This folder is %s's own checkout already. Run `repose run` here without --on.", p.Slug)
 	}
 	return &ResolveResult{Project: p, Remote: remote}, nil
@@ -303,7 +396,7 @@ func resolveProject(ctx context.Context, client *Client, dir, cwd, explicit stri
 			continue
 		}
 		p, err := client.GetProject(ctx, id)
-		if err == nil && p.RemoteURL == remote {
+		if err == nil && sameRemote(p.RemoteURL, remote) {
 			return &ResolveResult{Project: p, Remote: remote}, nil
 		}
 		if err != nil && !isNotFound(err) {
@@ -315,12 +408,24 @@ func resolveProject(ctx context.Context, client *Client, dir, cwd, explicit stri
 		_ = saveProjectsCache(dir, *cache)
 	}
 
-	if remote == "" {
+	// The checkout's `repose` remote names the machine it was linked to
+	// (I-272): a project with no remote_url that this folder adopted
+	// (I-2072) is found by it, and a machine destroyed from another
+	// folder leaves it behind.
+	root := ""
+	if deps.RootFor != nil {
+		root = deps.RootFor(cwd)
+	}
+	linked := ""
+	if root != "" {
+		linked = reposeRemoteHost(remoteURLOf(root, reposeRemoteName))
+	}
+	if remote == "" && linked == "" {
 		return &ResolveResult{}, nil
 	}
-	if cached, ok := cache.ByRemote[remote]; ok {
+	if cached, ok := cache.ByRemote[remote]; ok && remote != "" {
 		p, err := client.GetProject(ctx, cached.ProjectID)
-		if err == nil && p.RemoteURL == remote {
+		if err == nil && sameRemote(p.RemoteURL, remote) {
 			return &ResolveResult{Project: p, Remote: remote}, nil
 		}
 		if err != nil && !isNotFound(err) {
@@ -333,14 +438,82 @@ func resolveProject(ctx context.Context, client *Client, dir, cwd, explicit stri
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range projects {
-		if p.RemoteURL == remote {
+	if remote != "" {
+		var found []Project
+		for _, p := range projects {
+			if sameRemote(p.RemoteURL, remote) {
+				found = append(found, p)
+			}
+		}
+		switch len(found) {
+		case 0:
+		case 1:
+			p := found[0]
 			rememberProject(cache, remote, "", p)
 			_ = saveProjectsCache(dir, *cache)
 			return &ResolveResult{Project: &p, Remote: remote}, nil
+		default:
+			// The same repository spelt twice: the dashboard kept the
+			// path's case before I-2072, so two rows can both be it.
+			slugs := make([]string, 0, len(found))
+			for _, p := range found {
+				slugs = append(slugs, p.Slug)
+			}
+			return nil, exitf(ExitUsage, "%s has %d machines: %s. Name the one you mean after the command.", remote, len(found), strings.Join(slugs, ", "))
 		}
 	}
+	if linked != "" {
+		for _, p := range projects {
+			if p.Slug != linked {
+				continue
+			}
+			if p.RemoteURL == "" || sameRemote(p.RemoteURL, remote) {
+				if remote == "" {
+					rememberProject(cache, "", key, p)
+					_ = saveProjectsCache(dir, *cache)
+				}
+				return &ResolveResult{Project: &p, Remote: remote}, nil
+			}
+			return &ResolveResult{Remote: remote}, nil
+		}
+		// No machine has that name now: it was destroyed from another
+		// folder, where `repose rm` could not reach this checkout's
+		// remote (I-2072).
+		res := &ResolveResult{Remote: remote}
+		if forgetReposeRemote(root, linked) {
+			res.Unlinked = linked
+		}
+		return res, nil
+	}
 	return &ResolveResult{Remote: remote}, nil
+}
+
+// sameRemote reports whether a project's remote_url is remote, the
+// checkout's origin as gitRemoteOrigin normalises it. The project's value
+// is normalised the same way first: the dashboard sent the path in its
+// own case before I-2072, and a bare OWNER/REPO, which it also took, is
+// GitHub's. Two empty values are the same (neither has a remote).
+func sameRemote(projectRemote, remote string) bool {
+	if projectRemote == remote {
+		return true
+	}
+	if projectRemote == "" || remote == "" {
+		return false
+	}
+	n := normalizeRemote(projectRemote)
+	if n == remote {
+		return true
+	}
+	owner, _, ok := strings.Cut(n, "/")
+	return ok && strings.Count(n, "/") == 1 && !strings.ContainsAny(owner, ".:") && "github.com/"+n == remote
+}
+
+// noteUnlinked says that resolution removed this checkout's `repose`
+// remote because its machine no longer exists (I-2072).
+func (e *Env) noteUnlinked(res *ResolveResult) {
+	if res != nil && res.Unlinked != "" {
+		e.warn("Removed the git remote repose: %s was destroyed.", res.Unlinked)
+	}
 }
 
 func uniqueStrings(a, b string) []string {

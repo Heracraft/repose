@@ -6,6 +6,7 @@
 	import { FEEDBACK_URL } from '$lib/links';
 	import { PLANS } from '$lib/plans';
 	import PlanCells from './PlanCells.svelte';
+	import ShareMeta from './ShareMeta.svelte';
 
 	let { doc }: { doc: Doc } = $props();
 
@@ -224,15 +225,17 @@
 		return slug === 'index' ? resolve('/docs') : resolve('/docs/[slug]', { slug });
 	}
 	let markdown = $derived(resolve('/docs/[slug].md', { slug: doc.slug }));
+	let pageTitle = $derived(doc.slug === 'index' ? 'repose docs' : `${doc.title} · repose docs`);
 </script>
 
 <!-- eslint-disable svelte/no-navigation-without-resolve -- every internal href here comes from href() or resolve() -->
 
 <svelte:head>
-	<title>{doc.slug === 'index' ? 'repose docs' : `${doc.title} · repose docs`}</title>
+	<title>{pageTitle}</title>
 	<meta name="description" content={doc.description} />
 	<link rel="alternate" type="text/markdown" href={markdown} />
 </svelte:head>
+<ShareMeta title={pageTitle} description={doc.description} />
 
 <!-- One measure: prose, code panes, tables and the plan cards share the
      text column's right edge. The cell DocPage fills starts 48px right of

@@ -251,9 +251,9 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 	if err != nil {
 		return nil, err
 	}
-	if egress >= plan.EgressHardStopBytes() {
+	if plan.EgressStops(egress) {
 		return &Refusal{Reason: ReasonEgressLimit,
-			Message: fmt.Sprintf("Your machines are stopped until %s: this period's egress passed %d GB, four times the %s plan's %d GB allowance. Upgrade at %s, or wait for the period to end.",
+			Message: fmt.Sprintf("Your machines on repose's servers are stopped until %s: this period's egress passed %d GB, four times the %s plan's %d GB allowance. Upgrade at %s, or wait for the period to end.",
 				period.End.Format("2 January"), plan.EgressHardStopBytes()>>30, plan.Name, plan.EgressGB, url),
 			Detail: map[string]any{"reason": ReasonEgressLimit, "plan": plan.ID, "limit_gb": plan.EgressHardStopBytes() >> 30, "used_gb": GBCeil(egress), "until": period.End}}, nil
 	}

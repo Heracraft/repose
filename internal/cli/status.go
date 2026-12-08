@@ -189,18 +189,18 @@ func (e *Env) hereProjectID(projects []Project) string {
 	}
 	remote := deps.RemoteFor(e.Cwd)
 	for _, k := range uniqueStrings(key, e.Cwd) {
-		if id, ok := e.Cache.ByDir[k]; ok && byID[id] != nil && byID[id].RemoteURL == remote {
+		if id, ok := e.Cache.ByDir[k]; ok && byID[id] != nil && sameRemote(byID[id].RemoteURL, remote) {
 			return id
 		}
 	}
 	if remote == "" {
 		return ""
 	}
-	if c, ok := e.Cache.ByRemote[remote]; ok && byID[c.ProjectID] != nil && byID[c.ProjectID].RemoteURL == remote {
+	if c, ok := e.Cache.ByRemote[remote]; ok && byID[c.ProjectID] != nil && sameRemote(byID[c.ProjectID].RemoteURL, remote) {
 		return c.ProjectID
 	}
 	for i := range projects {
-		if projects[i].RemoteURL == remote {
+		if sameRemote(projects[i].RemoteURL, remote) {
 			return projects[i].ID
 		}
 	}

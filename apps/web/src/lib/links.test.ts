@@ -6,7 +6,7 @@ import { FEEDBACK_URL, SUPPORT_EMAIL, SUPPORT_MAILTO } from './links';
 describe('links', () => {
 	it('builds the support mailto from the one address', () => {
 		expect(SUPPORT_MAILTO).toBe(`mailto:${SUPPORT_EMAIL}`);
-		expect(SUPPORT_EMAIL).toBe('support@herakraft.co');
+		expect(SUPPORT_EMAIL).toBe('support@repose.run');
 	});
 
 	it('keeps the feedback board separate from the support door', () => {
@@ -41,6 +41,6 @@ describe('the product has one support address', () => {
 		// Every door the product offers is this one.
 		expect([...mailtos].sort()).toEqual([SUPPORT_EMAIL]);
 		// Polar answers for the payment itself; that address is theirs.
-		expect([...supports].sort()).toEqual([SUPPORT_EMAIL, 'support@polar.sh']);
+		expect([...supports].sort()).toEqual([SUPPORT_EMAIL, 'support@polar.sh'].sort());
 	});
 });

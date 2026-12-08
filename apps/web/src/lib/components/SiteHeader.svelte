@@ -38,9 +38,9 @@
   the content's left edge (x=160 at 1440, x=20 at 390) wherever you are,
   and the logo goes home, to /, from every page (owner's asks).
   The items are the same everywhere and in one order: Docs, Pricing,
-  Feedback, GitHub, then one account slot. Below 400px Pricing goes (the
-  footer has it), and below sm GitHub and the logo's word go, so the row
-  fits a 320px phone. A dashboard page drops Pricing and below sm moves
+  Feedback, GitHub, then one account slot. Below 390px Feedback goes (the
+  footer has it), so Pricing stays on every phone (I-2076), and below sm
+  GitHub and the logo's word go, so the row fits a 320px phone. A dashboard page drops Pricing and below sm moves
   Docs and Feedback into the Account menu (I-679); its places are in the
   rail beside the page, or the strip under this header below 1024px
   (DashRail, I-841).
@@ -66,9 +66,11 @@
 			>
 			<!-- eslint-disable svelte/no-navigation-without-resolve -- pricingHref() builds it with resolve(); the other two are off-site -->
 			{#if !dash}
-				<a href={pricingHref()} class="{LINK} max-[399px]:hidden">Pricing</a>
+				<a href={pricingHref()} class={LINK}>Pricing</a>
 			{/if}
-			<a href={FEEDBACK_URL} class="{LINK} {dash ? 'max-sm:hidden' : ''}">Feedback</a>
+			<a href={FEEDBACK_URL} class="{LINK} {dash ? 'max-sm:hidden' : 'max-[390px]:hidden'}"
+				>Feedback</a
+			>
 			<a href={SOURCE_URL} class="{LINK} hidden sm:flex">GitHub</a>
 			<!-- eslint-enable svelte/no-navigation-without-resolve -->
 			<!-- One slot, one size: the three variants share a minimum width,

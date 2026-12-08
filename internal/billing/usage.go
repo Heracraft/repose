@@ -227,7 +227,7 @@ func gbTenths(bytes int64) float64 {
 // hard stop (PRICING.md "Egress": four times the allowance). A plan that
 // meters no egress never stops: the bytes left the user's own network.
 func (u Usage) EgressStopped() bool {
-	return u.Plan.EgressMetered() && u.EgressBytes >= u.Plan.EgressHardStopBytes()
+	return u.Plan.EgressStops(u.EgressBytes)
 }
 
 // JSON is the `usage` object of GET /billing (api.md).

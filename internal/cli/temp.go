@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,9 +16,8 @@ import (
 // Temporary machines (DECISIONS I-347..I-355): `repose run --temp` makes
 // a project that the api destroys, with no snapshot, 24 hours (or the
 // given lifetime) after it was made, and `repose keep` makes it a normal
-// one. The CLI never caches one (no by_dir, no remote key), never points
-// the checkout's `repose` git remote at one, and destroys one at once when
-// its tmux session ends with no work on it the laptop lacks (I-612).
+// one. The CLI never caches one (no by_dir, no remote key) and never points
+// the checkout's `repose` git remote at one.
 
 const (
 	tempDefault = 24 * time.Hour
@@ -255,128 +253,4 @@ func KeepCmd(ctx context.Context, e *Env, projectArg string, d time.Duration) er
 	}
 	_, _ = fmt.Fprintf(e.Out, "%s is no longer temporary.\n", project.Slug)
 	return nil
-}
-
-// tempSessionEnded is run and attach after an attach the CLI waited on
-// returned (DECISIONS I-352): when the project is temporary and its
-// session is gone (the last tmux window exited; a detach leaves it; herdr
-// never says so, I-602), the machine is destroyed at once, as
-// `docker run --rm` would. The check rides the ssh master the attach
-// used. Only the multiplexer answering that the session is over counts;
-// an ssh that could not connect says nothing, and the machine then waits
-// for its expiry.
-func tempSessionEnded(ctx context.Context, e *Env, t sshTarget, p *Project) {
-	tempSessionEndedWith(ctx, e, t, p, tmuxMux{})
-}
-
-// tempSessionEndedWith is tempSessionEnded on the machine's multiplexer.
-// Before the destroy, one more ssh over the same master asks the
-// checkout for work the laptop does not have (I-612): changed files
-// beyond what the last sync wrote, and commits on any branch or worktree
-// HEAD that are neither what the last sync sent nor on a remote-tracking
-// branch. Either keeps the machine until its expiry, as does a check
-// that cannot answer: exiting the last shell is a habit, and a temporary
-// machine keeps no snapshot.
-func tempSessionEndedWith(ctx context.Context, e *Env, t sshTarget, p *Project, m muxer) {
-	if p == nil || p.ExpiresAt == nil {
-		return
-	}
-	if ended, err := m.SessionEnded(ctx, t, p.Slug); err != nil || !ended {
-		return
-	}
-	w, err := tempWork(ctx, t, p.Slug)
-	if err != nil {
-		_, _ = fmt.Fprintf(e.ErrOut, "%s is temporary and its session has ended, but its checkout could not be checked for work (%s), so %s. `repose rm %s` destroys it now.\n", p.Slug, oneLine(err.Error()), tempStays(p, time.Now()), p.Slug)
-		return
-	}
-	if w.Commits > 0 || w.Files > 0 {
-		_, _ = fmt.Fprintf(e.ErrOut, "%s has %s your laptop does not; %s.\n", p.Slug, w, tempStays(p, time.Now()))
-		return
-	}
-	_, _ = fmt.Fprintf(e.ErrOut, "%s is temporary and its session has ended; destroying it.\n", p.Slug)
-	if _, err := e.Client.DestroyProject(ctx, p.ID); err != nil {
-		_, _ = fmt.Fprintf(e.ErrOut, "Could not destroy %s (%s). It goes at its expiry anyway; `repose rm %s` destroys it now.\n", p.Slug, oneLine(err.Error()), p.Slug)
-		return
-	}
-	closeMaster(ctx, e, p.Slug)
-}
-
-// tempStays is when a temporary machine the CLI did not destroy goes:
-// "it stays until 14:02", or, past its expiry, once nobody is on it.
-func tempStays(p *Project, now time.Time) string {
-	if !p.ExpiresAt.After(now) {
-		return "it is destroyed once nobody is attached"
-	}
-	at := p.ExpiresAt.Local()
-	if at.Format("2006-01-02") == now.Local().Format("2006-01-02") {
-		return "it stays until " + at.Format("15:04")
-	}
-	return "it stays until " + at.Format("Jan 2 15:04")
-}
-
-// machineWork is what tempWorkScript found.
-type machineWork struct{ Commits, Files int }
-
-func (w machineWork) String() string {
-	var parts []string
-	if w.Commits > 0 {
-		parts = append(parts, fmt.Sprintf("%d %s", w.Commits, plural(w.Commits, "commit", "commits")))
-	}
-	if w.Files > 0 {
-		parts = append(parts, fmt.Sprintf("%d %s", w.Files, plural(w.Files, "changed file", "changed files")))
-	}
-	return strings.Join(parts, " and ")
-}
-
-// tempWork runs tempWorkScript on the machine.
-func tempWork(ctx context.Context, t sshTarget, slug string) (machineWork, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	out, err := runSSH(ctx, t, tempWorkScript(slug), nil)
-	if err != nil {
-		return machineWork{}, err
-	}
-	return parseTempWork(string(out))
-}
-
-func parseTempWork(out string) (machineWork, error) {
-	var w machineWork
-	seen := 0
-	for _, l := range strings.Split(out, "\n") {
-		f := strings.Fields(l)
-		if len(f) != 2 {
-			continue
-		}
-		n, err := strconv.Atoi(f[1])
-		if err != nil {
-			continue
-		}
-		switch f[0] {
-		case "#commits":
-			w.Commits, seen = n, seen+1
-		case "#files":
-			w.Files, seen = n, seen+1
-		}
-	}
-	if seen != 2 {
-		return w, fmt.Errorf("no answer from the check")
-	}
-	return w, nil
-}
-
-// tempWorkScript prints "#files N" and "#commits N" for the machine's
-// checkout. A machine with no repository there has nothing git can lose
-// and prints zeros. The last sync's own changes match its fingerprint
-// (I-210) and do not count; files in another worktree all do.
-func tempWorkScript(slug string) string {
-	return checkoutVar(slug, "") + `cd "$repose_co" 2>/dev/null && git rev-parse --git-dir >/dev/null 2>&1 || { echo '#files 0'; echo '#commits 0'; exit 0; }
-` + syncedFP + `repose_f=0
-st=$(repose_dirty)
-if [ -n "$st" ] && ! { [ -s "$repose_synced" ] && [ "$(repose_fp)" = "$(cat "$repose_synced")" ]; }; then repose_f=$(printf '%s\n' "$st" | wc -l); fi
-repose_w=$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | tail -n +2 | while IFS= read -r d; do git -C "$d" status --porcelain 2>/dev/null; done | wc -l)
-echo "#files $((repose_f + repose_w))"
-repose_sent=$([ -f "$repose_synced-key" ] && tail -n +2 "$repose_synced-key" | while IFS=' ' read -r c p; do [ -z "$p" ] && git cat-file -e "$c^{commit}" 2>/dev/null && printf '%s\n' "$c"; done)
-repose_heads=$(git worktree list --porcelain 2>/dev/null | sed -n 's/^HEAD //p' | grep -v '^0*$' || true)
-echo "#commits $(git rev-list --count $repose_heads --branches --not --remotes $repose_sent 2>/dev/null || echo 0)"
-`
 }

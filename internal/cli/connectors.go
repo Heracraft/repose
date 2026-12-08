@@ -741,6 +741,9 @@ func ConnectorsSetCmd(ctx context.Context, e *Env, name string, autoExtend bool)
 // ConnectorsRmCmd implements `repose connectors rm NAME`.
 func ConnectorsRmCmd(ctx context.Context, e *Env, name string, yes, anyway bool) error {
 	if !connectors.ValidName(name) {
+		if err := e.loggedIn(); err != nil {
+			return err
+		}
 		return exitf(ExitUsage, "You have no connector named %s.", name)
 	}
 	if !yes {
@@ -788,6 +791,9 @@ func ConnectorsRenameCmd(ctx context.Context, e *Env, name, to string) error {
 // ConnectorsGrantCmd implements `repose connectors grant NAME [PROJECT]`.
 func ConnectorsGrantCmd(ctx context.Context, e *Env, name, projectArg, scope, forArg string) error {
 	if !connectors.ValidName(name) {
+		if err := e.loggedIn(); err != nil {
+			return err
+		}
 		return exitf(ExitUsage, "You have no connector named %s.", name)
 	}
 	secs := 0

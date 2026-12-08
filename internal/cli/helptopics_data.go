@@ -53,7 +53,7 @@ var exitTopic = []topicRow{
 // configTopic is cli.md's "config.toml" table.
 var configTopic = []topicRow{
 	{[]string{"`default_size`", "`large`"}, "Size of new projects: `tiny`, `small`, `large` or `xl`; anything else makes every command exit 2 naming the file. `default_class` is its old name and still works; `default_size` wins when a file has both."},
-	{[]string{"`default_agent`", "`claude`"}, "Agent for new projects."},
+	{[]string{"`default_agent`", "`claude`"}, "Agent for new projects: `claude`, `opencode`, `codex`, `gemini`, `agy` or `pi`."},
 	{[]string{"`editor`", "none"}, "What `repose code` opens: `code`, `cursor`, `zed` or `claude`. `--editor` and `REPOSE_EDITOR` win over it."},
 	{[]string{"`default_multiplexer`", "none"}, "`tmux` or `herdr` for new projects. Without it, a project you create from a herdr pane gets herdr and any other gets tmux. Any other value stops every command with an error naming the key."},
 	{[]string{"`remote_control`", "`false`"}, "Offer the machine's Claude Code to the Claude app, so you can read and drive its agents from your phone. See [Drive it from the Claude app](/docs/agents#drive-it-from-the-claude-app)."},

@@ -541,7 +541,7 @@ const laptopCommitsMax = 4000
 func laptopCommits(e *Env, p *Project) []string {
 	var roots []string
 	if root := gitRepoRoot(e.Cwd); root != "" {
-		if reposeRemoteHost(remoteURLOf(root, reposeRemoteName)) == p.Slug || (p.RemoteURL != "" && gitRemoteOrigin(root) == p.RemoteURL) {
+		if reposeRemoteHost(remoteURLOf(root, reposeRemoteName)) == p.Slug || (p.RemoteURL != "" && sameRemote(p.RemoteURL, gitRemoteOrigin(root))) {
 			roots = append(roots, root)
 		}
 	}

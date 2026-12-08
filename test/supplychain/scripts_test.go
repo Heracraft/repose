@@ -277,3 +277,78 @@ func TestInstallShFallsBackToZprofile(t *testing.T) {
 	}
 	t.Logf("installer said:\n%s", o)
 }
+
+// signedRelease serves a signed fake release of version and returns the
+// server's URL and the public key's file.
+func signedRelease(t *testing.T, version string) (string, string) {
+	t.Helper()
+	keys := t.TempDir()
+	key, pub := filepath.Join(keys, "k.pem"), filepath.Join(keys, "k.pub.pem")
+	openssl(t, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key)
+	openssl(t, "ec", "-in", key, "-pubout", "-out", pub)
+	dir := t.TempDir()
+	srv := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	t.Cleanup(srv.Close)
+	fakeRelease(t, dir, version, 1)
+	openssl(t, "dgst", "-sha256", "-sign", key, "-out", filepath.Join(dir, "checksums.txt.sig"), filepath.Join(dir, "checksums.txt"))
+	return srv.URL, pub
+}
+
+// installAs runs install.sh with args into home, with bash as the shell
+// and the install folder off PATH, and returns its output and exit code.
+func installAs(t *testing.T, home, base, pub string, args ...string) (string, int) {
+	t.Helper()
+	cmd := exec.Command("sh", append([]string{filepath.Join(repoRoot(t), "install.sh")}, args...)...)
+	cmd.Env = append(os.Environ(), "HOME="+home, "SHELL=/bin/bash", "PATH=/usr/bin:/bin",
+		"REPOSE_INSTALL_BASE_URL="+base, "REPOSE_INSTALL_PUBKEY="+pub)
+	o, err := cmd.CombinedOutput()
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return string(o), code
+}
+
+// install.sh takes a version with or without its v, as `repose version
+// update` does; a release that does not exist exits 1 with install.sh's
+// own line, not curl's exit 22 (DECISIONS I-2074).
+func TestInstallShTakesABareVersion(t *testing.T) {
+	need(t, "sh", "curl", "tar", "openssl")
+	base, pub := signedRelease(t, "v9.0.1")
+	home := t.TempDir()
+	if out, code := installAs(t, home, base, pub, "--version", "9.0.1"); code != 0 {
+		t.Fatalf("--version 9.0.1: exit %d\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".local/bin/repose")); err != nil {
+		t.Errorf("nothing installed: %v", err)
+	}
+	out, code := installAs(t, t.TempDir(), base, pub, "--version", "v9.9.9")
+	if code != 1 || strings.Contains(out, "curl:") {
+		t.Errorf("a missing release: exit %d\n%s", code, out)
+	}
+	if out, code := installAs(t, t.TempDir(), base, pub, "--version"); code != 2 {
+		t.Errorf("--version with no value: exit %d\n%s", code, out)
+	}
+}
+
+// Running install.sh again before the shell restarts adds the PATH line
+// once (DECISIONS I-2074).
+func TestInstallShAddsThePathLineOnce(t *testing.T) {
+	need(t, "sh", "curl", "tar", "openssl")
+	base, pub := signedRelease(t, "v9.0.1")
+	home := t.TempDir()
+	for i := 0; i < 3; i++ {
+		if out, code := installAs(t, home, base, pub, "--version", "v9.0.1"); code != 0 {
+			t.Fatalf("run %d: exit %d\n%s", i, code, out)
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".bashrc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(b), filepath.Join(home, ".local/bin")); n != 1 {
+		t.Errorf("~/.bashrc names the folder %d times:\n%s", n, b)
+	}
+}

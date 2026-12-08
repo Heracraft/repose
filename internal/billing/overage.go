@@ -11,6 +11,7 @@ import (
 
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/metrics"
+	"github.com/heracraft/repose/internal/api/store"
 	"github.com/heracraft/repose/internal/db"
 	"github.com/heracraft/repose/internal/obs"
 )
@@ -24,7 +25,8 @@ import (
 // external id is the subscription and period, so a resend after a failure
 // is harmless and the next tick makes it. The same tick applies the hard
 // stop: a user whose period egress passed four times the allowance has
-// their machines stopped once per period.
+// their machines on repose's servers stopped, and one egress_stopped
+// email a period.
 
 // ChargeWindow is how close to period_end the line is sent: Polar bills
 // metered usage on the order it makes at the period's end, and an event
@@ -279,9 +281,18 @@ func (o *Overage) resendUnsent(ctx context.Context) ([]Charge, error) {
 	return out, nil
 }
 
-// hardStops stops the machines of every user whose period egress passed
-// the plan's ceiling, once per period, and records the egress_stopped
-// event. The gate refuses their starts with egress_limit until period_end.
+// hardStops stops the machines on repose's servers of every user whose
+// period egress passed the plan's ceiling, and records the
+// egress_stopped event once a period; it returns the users it recorded
+// the event for. The gate refuses those machines' starts with
+// egress_limit until period_end or an upgrade, and the stop asks what
+// the gate asks (DECISIONS I-2082): a machine on a host the account owns
+// is never stopped, since its traffic left the user's own network and
+// the gate lets it start (I-1704); a billing-exempt account is never
+// stopped, since the gate lets it start; and the stop runs on every tick
+// while the account is over, so a machine on repose's servers that runs
+// again (an op was open at the first stop, or it was still being made)
+// does not run out the period that the gate would refuse it.
 func (o *Overage) hardStops(ctx context.Context) ([]uuid.UUID, error) {
 	now := o.Now().UTC()
 	rows, err := o.pool.Query(ctx, "select "+subCols+" from subscriptions where status in ('trialing','active','past_due') order by created_at")
@@ -306,24 +317,33 @@ func (o *Overage) hardStops(ctx context.Context) ([]uuid.UUID, error) {
 		if err != nil {
 			return stopped, err
 		}
-		if egress < plan.EgressHardStopBytes() {
+		if !plan.EgressStops(egress) {
+			continue
+		}
+		u, err := store.GetUser(ctx, o.pool, sub.UserID)
+		if err != nil {
+			return stopped, err
+		}
+		if u.BillingStatus == "exempt" {
 			continue
 		}
 		n, err := accountEventCount(ctx, o.pool, sub.UserID, KindEgressStopped, period.Start)
 		if err != nil {
 			return stopped, err
 		}
-		if n > 0 {
-			continue
-		}
 		if !o.Enforce {
-			o.log.Warn("BILLING_ENFORCE=false: egress ceiling passed, machines not stopped", "event", obs.EventBillingStopped, "user_id", sub.UserID.String(), "reason", StopReasonEgress, "enforced", false)
+			if n == 0 {
+				o.log.Warn("BILLING_ENFORCE=false: egress ceiling passed, machines not stopped", "event", obs.EventBillingStopped, "user_id", sub.UserID.String(), "reason", StopReasonEgress, "enforced", false)
+			}
 			continue
 		}
 		if o.stop != nil {
-			if _, err := stopUserMachines(ctx, o.pool, o.stop, o.m, o.log, sub.UserID, StopReasonEgress); err != nil {
+			if _, err := stopUserMachinesOn(ctx, o.pool, o.stop, o.m, o.log, sub.UserID, StopReasonEgress, true); err != nil {
 				return stopped, err
 			}
+		}
+		if n > 0 {
+			continue
 		}
 		if _, err := events.InsertAccount(ctx, o.pool, sub.UserID, now, KindEgressStopped, egressStopped(plan, egress, period)); err != nil {
 			return stopped, err

@@ -15,7 +15,7 @@ Add `-v` to any command for more detail. Its request IDs are what support looks 
 
 **`ssh todo-app.repose` says `Could not resolve hostname`.** ssh isn't reading the file repose writes ([when it doesn't connect](/docs/ssh-and-editors#when-it-doesnt-connect)).
 
-**`ssh todo-app.repose` says `Permission denied`.** Run `repose login`, then connect again.
+**`ssh todo-app.repose` or `git fetch repose` says `Permission denied`.** After `todo-app is stopped`, run `repose start todo-app`; otherwise `repose login`.
 
 **`repose gateway: certificate not valid for this project`.** Run `repose ssh todo-app` once. Plain `ssh` and your editor then connect.
 

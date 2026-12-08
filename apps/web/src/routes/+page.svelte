@@ -21,6 +21,7 @@
 	import { MAC_DESIGN2_LIVE } from '$lib/data/mac-figures';
 	import IdleTiers from '$lib/components/landing/IdleTiers.svelte';
 	import AttachHub from '$lib/components/landing/AttachHub.svelte';
+	import ShareMeta from '$lib/components/ShareMeta.svelte';
 	// import { loadHero } from '$lib/components/landing/heroes';
 
 	// /** Optional `?hero=` gallery candidate override; defaults to HeroVisual. */
@@ -48,6 +49,11 @@
 		}
 	});
 
+	// The tab's title and the search and share description, one string each.
+	const TITLE = 'repose: sandboxes for your coding agents';
+	const DESCRIPTION =
+		'Run coding agents with full permissions in isolated Linux VMs with whole-disk undo. On our cloud, or your x86 server or Mac mini.';
+
 	let startMode = $state<'cloud' | 'own'>('cloud');
 
 	const install = { title: 'Install', command: INSTALL_COMMAND, what: 'the install command' };
@@ -72,12 +78,10 @@
 </script>
 
 <svelte:head>
-	<title>repose: sandboxes for your coding agents</title>
-	<meta
-		name="description"
-		content="Run coding agents with full permissions in isolated Linux VMs with whole-disk undo. On our cloud, or your x86 server or Mac mini."
-	/>
+	<title>{TITLE}</title>
+	<meta name="description" content={DESCRIPTION} />
 </svelte:head>
+<ShareMeta title={TITLE} description={DESCRIPTION} />
 
 {#snippet authLabel(shown: string, other: string)}
 	<span class="swap"><span>{shown}</span><span aria-hidden="true">{other}</span></span>

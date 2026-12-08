@@ -1,7 +1,7 @@
 ---
 title: Privacy policy
-effective: 2026-11-15
-status: this policy is under review before launch. The two sentences in bold under "Process samples" already bind the service today.
+description: What we record about you and your environments, what we never record, where it lives, how long we keep it, and who can see it.
+effective: 2026-12-08
 ---
 
 # Privacy policy
@@ -133,7 +133,7 @@ under your Google Workspace account's terms. Our feedback board at
 [repose.fider.io](https://repose.fider.io) is hosted by Fider: when you
 sign in there with your repose account, Fider receives your name and
 email address, and what you post there is public and held under
-[Fider's privacy policy](https://fider.io/privacy).
+[Fider's privacy policy](https://fider.io/legal/privacy).
 
 Coding agents such as Claude Code, Codex, opencode, Gemini CLI and pi run
 inside your environment under your own account with each agent's provider.
@@ -200,5 +200,6 @@ it does.
 
 Changes to this policy are published with the date they take effect, and
 the two quoted boundaries cannot be weakened without the code and its
-tests changing first. Questions and security reports go to the contact
-address published on repose.run.
+tests changing first. Questions and security reports go to
+[support@repose.run](mailto:support@repose.run), the contact address
+published on repose.run.

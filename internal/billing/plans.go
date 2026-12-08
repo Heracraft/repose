@@ -254,6 +254,16 @@ func (p Plan) EgressHardStopBytes() int64 {
 	return p.EgressAllowanceBytes() * EgressHardStopMultiplier
 }
 
+// EgressStops reports whether a period's egress has reached the hard
+// stop. The gate's egress_limit refusal, the overage job's stop and
+// /billing's usage all ask this one question, so a machine on repose's
+// servers that the job stopped is one the gate refuses to start, and
+// the reverse (DECISIONS I-2082). A plan that meters no egress never
+// stops.
+func (p Plan) EgressStops(egressBytes int64) bool {
+	return p.EgressMetered() && egressBytes >= p.EgressHardStopBytes()
+}
+
 // AllowsXL reports whether an xl machine (16 GB) can run on the plan at
 // all, which is what /me's `limits.xl` says. A plan with a host of the
 // user's own allows every class whatever its fleet memory, because what

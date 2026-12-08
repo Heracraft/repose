@@ -89,7 +89,7 @@ func resolveRepo(ctx context.Context, e *Env, opts RunOptions) (*ResolveResult, 
 	}
 	var mine *Project
 	for i := range projects {
-		if projects[i].RemoteURL == remote {
+		if sameRemote(projects[i].RemoteURL, remote) {
 			mine = &projects[i]
 		}
 	}
@@ -108,7 +108,7 @@ func resolveRepo(ctx context.Context, e *Env, opts RunOptions) (*ResolveResult, 
 		}
 	}
 	switch {
-	case named != nil && named.RemoteURL != "" && named.RemoteURL != remote:
+	case named != nil && named.RemoteURL != "" && !sameRemote(named.RemoteURL, remote):
 		return nil, exitf(ExitUsage, "%s is the machine for %s, not for %s. Drop the name to use or make that repository's machine.", named.Slug, named.RemoteURL, opts.Repo)
 	case named != nil:
 		return &ResolveResult{Project: named, Remote: remote}, nil
