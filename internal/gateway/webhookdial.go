@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/heracraft/repose/internal/gateway/preview"
 	"github.com/heracraft/repose/internal/gateway/webhook"
 )
 
@@ -42,14 +43,57 @@ func (g *Gateway) DialGuestPort(ctx context.Context, projectID, login, guestIP s
 	return dialLoopback(client, port)
 }
 
+// DialGuestPortDedicated opens a stream to 127.0.0.1:<port> inside a project's
+// guest over a dedicated, uncached SSH connection (DECISIONS I-2087).
+// Long-lived streams such as preview WebSockets (Vite/Next HMR) use this
+// instead of DialGuestPort so webhookConnCache.sweep() never cuts an active
+// WebSocket after 30 seconds. Closing the returned net.Conn closes both the
+// direct-tcpip channel and the dedicated SSH client.
+func (g *Gateway) DialGuestPortDedicated(ctx context.Context, projectID, login, guestIP string, port int) (net.Conn, error) {
+	client, err := g.dialGuestSSH(ctx, projectID, login, guestIP)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := dialLoopbackCtx(ctx, client, port)
+	if err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	return &dedicatedSSHConn{Conn: conn, client: client}, nil
+}
+
+type dedicatedSSHConn struct {
+	net.Conn
+	client *ssh.Client
+	once   sync.Once
+}
+
+func (c *dedicatedSSHConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		if cerr := c.client.Close(); err == nil {
+			err = cerr
+		}
+	})
+	return err
+}
+
 // dialLoopback opens the direct-tcpip channel, on 127.0.0.1 and then on
 // ::1 for an app that listens only there.
 func dialLoopback(client *ssh.Client, port int) (net.Conn, error) {
-	conn, err := client.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	return dialLoopbackCtx(context.Background(), client, port)
+}
+
+func dialLoopbackCtx(ctx context.Context, client *ssh.Client, port int) (net.Conn, error) {
+	conn, err := client.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err == nil {
 		return conn, nil
 	}
-	conn6, err6 := client.Dial("tcp", net.JoinHostPort("::1", strconv.Itoa(port)))
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	conn6, err6 := client.DialContext(ctx, "tcp", net.JoinHostPort("::1", strconv.Itoa(port)))
 	if err6 == nil {
 		return conn6, nil
 	}
@@ -128,6 +172,7 @@ func (g *Gateway) dialGuestSSH(ctx context.Context, projectID, login, guestIP st
 }
 
 var _ webhook.Dialer = (*Gateway)(nil)
+var _ preview.DedicatedGuestDialer = (*Gateway)(nil)
 
 // webhookConnCache holds one SSH connection per project for
 // webhook.IdleReuse after its last use.

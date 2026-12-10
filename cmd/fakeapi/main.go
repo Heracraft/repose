@@ -90,7 +90,8 @@ func (a *adminServer) Close() error { return a.Server.Close() }
 //	                 or f.AddSecretQuestion with "secret" (I-929)
 //	POST /connector  {"user_id","name","broken","check_passes","project_id","not_on_this_host","tokens_live"} -> f.SetConnectorBroken, f.CheckPasses, f.SetNotOnThisHost;
 //	POST /question/close {"question_id","state","reason"} -> f.CloseQuestion: the guest closes it;
-//	                 reason terminal answers it in the terminal, withdrawn withdraws it (I-690)
+//	                 reason terminal answers it in the terminal, withdrawn withdraws it (I-690);
+//	                 reason terminal on a grant question is refused (I-2068)
 //	POST /events     {"project_id","count","kinds","agents","windows","agent_ids","summaries","spacing_minutes","delivered"}: count events
 //	                 spacing_minutes apart (default 1) ending now, oldest first. kinds, agents, windows and
 //	                 summaries are cycled when given; by default every event is an agent_message with no
@@ -280,6 +281,15 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			// AddressesFull: every host address in the deployment is
 			// held, or free again with false (ENG-215, I-1754).
 			AddressesFull *bool `json:"addresses_full"`
+			// HostdVersion, LastUpdate, NoHold: hostd rollout fields (I-2065, I-2066).
+			HostdVersion string `json:"hostd_version"`
+			LastUpdate   *struct {
+				Outcome    string `json:"outcome"`
+				Version    string `json:"version"`
+				From       string `json:"from"`
+				AgoMinutes int    `json:"ago_minutes"`
+			} `json:"last_update"`
+			NoHold bool `json:"no_hold"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -324,6 +334,26 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 		id := ""
 		if body.Name != "" {
 			id = f.AddOwnedHost(body.Name)
+		}
+		hostName := body.StateHost
+		if hostName == "" {
+			hostName = body.Name
+		}
+		if hostName != "" {
+			if body.HostdVersion != "" {
+				f.SetOwnedHostVersion(hostName, body.HostdVersion)
+			}
+			if body.NoHold {
+				f.SetOwnedHostNoHold(hostName)
+			}
+			if body.LastUpdate != nil {
+				f.SetOwnedHostLastUpdate(hostName, &api.HostUpdateReport{
+					Outcome: body.LastUpdate.Outcome,
+					Version: body.LastUpdate.Version,
+					From:    body.LastUpdate.From,
+					At:      time.Now().UTC().Add(-time.Duration(body.LastUpdate.AgoMinutes) * time.Minute),
+				})
+			}
 		}
 		if body.Arch != "" {
 			target := body.ID

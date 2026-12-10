@@ -1,0 +1,835 @@
+package workspace
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestParseClaudeCatalogAndSettings(t *testing.T) {
+	catalogJSON := `{
+		"version": 1,
+		"catalog": {
+			"config": {
+				"provider_alias_targets": {
+					"opus": {"default": "claude-opus-5-5"},
+					"sonnet": {"default": "claude-sonnet-5-5"},
+					"haiku": {"default": "claude-haiku-5-5"}
+				},
+				"models": [
+					{"id": "claude-sonnet-4-6", "name": "Sonnet 4.6", "short_name": "Sonnet", "section": "overflow", "runtime": {"family": "sonnet"}},
+					{"id": "claude-opus-5-5", "name": "Opus 5.5", "short_name": "Opus", "section": "main", "runtime": {"family": "opus"}},
+					{"id": "claude-sonnet-5-5", "name": "Sonnet 5.5", "short_name": "Sonnet", "section": "main", "runtime": {"family": "sonnet"}},
+					{"id": "claude-opus-5-5", "name": "Opus 5.5 dup", "short_name": "Opus", "section": "main"},
+					{"id": "claude-haiku-5-5", "short_name": "Haiku", "section": "main", "runtime": {"family": "haiku"}},
+					{"id": "claude-opus-4-7", "name": "Opus 4.7", "short_name": "Opus", "section": "overflow", "runtime": {"family": "opus"}}
+				]
+			}
+		}
+	}`
+
+	models, aliases, err := parseClaudeCatalog([]byte(catalogJSON))
+	if err != nil {
+		t.Fatalf("parseClaudeCatalog: %v", err)
+	}
+	wantIDs := []string{
+		"claude-opus-5-5",
+		"claude-sonnet-5-5",
+		"claude-haiku-5-5",
+		"claude-sonnet-4-6",
+		"claude-opus-4-7",
+	}
+	var gotIDs []string
+	for _, m := range models {
+		gotIDs = append(gotIDs, m.ID)
+	}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("claude order mismatch:\n got=%v\nwant=%v", gotIDs, wantIDs)
+	}
+	if models[0].Section != "main" || models[0].Label != "Opus 5.5" || models[0].Provider != "anthropic" {
+		t.Fatalf("unexpected first model: %+v", models[0])
+	}
+	if models[2].Label != "Haiku" {
+		t.Fatalf("expected short_name fallback label Haiku, got %q", models[2].Label)
+	}
+	if models[3].Section != "overflow" {
+		t.Fatalf("expected overflow section, got %+v", models[3])
+	}
+
+	// Settings default resolution: alias with [1m], exact ID, empty settings.
+	if got := resolveClaudeDefaultModel(parseClaudeSettingsDefault([]byte(`{"model":"opus[1m]"}`)), models, aliases); got != "claude-opus-5-5" {
+		t.Fatalf("opus[1m] resolved to %q, want claude-opus-5-5", got)
+	}
+	if got := resolveClaudeDefaultModel(parseClaudeSettingsDefault([]byte(`{"model":"claude-sonnet-5-5"}`)), models, aliases); got != "claude-sonnet-5-5" {
+		t.Fatalf("exact id resolved to %q, want claude-sonnet-5-5", got)
+	}
+	if got := resolveClaudeDefaultModel("", models, aliases); got != "claude-opus-5-5" {
+		t.Fatalf("empty pref resolved to %q, want first main model claude-opus-5-5", got)
+	}
+}
+
+func TestClaudeFallbacksAndNewestCatalog(t *testing.T) {
+	t.Run("picks newest catalog file", func(t *testing.T) {
+		home := t.TempDir()
+		catDir := filepath.Join(home, ".claude", "cache", "model-catalog")
+		if err := os.MkdirAll(catDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		oldPath := filepath.Join(catDir, "old-cc.json")
+		newPath := filepath.Join(catDir, "new-cc.json")
+		oldData := `{"catalog":{"config":{"models":[{"id":"claude-old-1","name":"Old 1","section":"main"}]}}}`
+		newData := `{"catalog":{"config":{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main"}]}}}`
+		if err := os.WriteFile(oldPath, []byte(oldData), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(newPath, []byte(newData), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		past := time.Now().Add(-2 * time.Hour)
+		_ = os.Chtimes(oldPath, past, past)
+
+		md := NewModelDiscovery(home)
+		models, def, ok := md.probeClaude()
+		if !ok || len(models) != 1 || models[0].ID != "claude-opus-5-5" || def != "claude-opus-5-5" {
+			t.Fatalf("expected newest catalog claude-opus-5-5, got ok=%v def=%q models=%+v", ok, def, models)
+		}
+	})
+
+	t.Run("falls back to additionalModelOptionsCache when catalog absent", func(t *testing.T) {
+		home := t.TempDir()
+		claudeJSON := `{"additionalModelOptionsCache":[{"value":"claude-fable-5-2[1m]","label":"Fable 5.2"}]}`
+		if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(claudeJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		md := NewModelDiscovery(home)
+		models, def, ok := md.probeClaude()
+		if !ok || len(models) != 1 || models[0].ID != "claude-fable-5-2" || def != "claude-fable-5-2" {
+			t.Fatalf("expected additionalModelOptionsCache fallback, got ok=%v def=%q models=%+v", ok, def, models)
+		}
+	})
+
+	t.Run("falls back to local JSONL transcripts when catalog and claude.json absent", func(t *testing.T) {
+		home := t.TempDir()
+		projDir := filepath.Join(home, ".claude", "projects", "-home-dev-app")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Join([]string{
+			`{"type":"assistant","message":{"model":"<synthetic>"}}`,
+			`{"type":"assistant","message":{"model":"claude-sonnet-5-5"}}`,
+		}, "\n")
+		if err := os.WriteFile(filepath.Join(projDir, "sess1.jsonl"), []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		md := NewModelDiscovery(home)
+		models, def, ok := md.probeClaude()
+		if !ok || len(models) != 1 || models[0].ID != "claude-sonnet-5-5" || def != "claude-sonnet-5-5" {
+			t.Fatalf("expected transcript fallback claude-sonnet-5-5, got ok=%v def=%q models=%+v", ok, def, models)
+		}
+	})
+}
+
+func TestParseCodexModelsAndConfig(t *testing.T) {
+	payload := `{
+		"models": [
+			{"slug": "gpt-6-hidden", "display_name": "Hidden", "visibility": "hide", "priority": 0},
+			{"slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "visibility": "list", "priority": 5},
+			{"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "priority": 1},
+			{"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra", "visibility": "list", "priority": 2}
+		]
+	}`
+	models, err := parseCodexModels([]byte(payload))
+	if err != nil {
+		t.Fatalf("parseCodexModels: %v", err)
+	}
+	wantIDs := []string{"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra"}
+	var gotIDs []string
+	for _, m := range models {
+		gotIDs = append(gotIDs, m.ID)
+	}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("codex filtered/sorted mismatch:\n got=%v\nwant=%v", gotIDs, wantIDs)
+	}
+	if models[0].Label != "GPT-6.2-Sol" || models[0].Provider != "openai" {
+		t.Fatalf("unexpected first codex model: %+v", models[0])
+	}
+
+	// Fallback when none are marked visibility=="list".
+	noListPayload := `{"models":[{"slug":"m-b","priority":2},{"slug":"m-a","priority":1}]}`
+	allModels, err := parseCodexModels([]byte(noListPayload))
+	if err != nil || len(allModels) != 2 || allModels[0].ID != "m-a" {
+		t.Fatalf("expected all models fallback sorted by priority, got err=%v models=%+v", err, allModels)
+	}
+
+	// config.toml top-level vs profile section.
+	tomlTop := "# comment\nmodel = \"gpt-6.2-astra\" # inline\n[profiles.fast]\nmodel = \"o4-mini\"\n"
+	if got := parseCodexConfigModel([]byte(tomlTop)); got != "gpt-6.2-astra" {
+		t.Fatalf("parseCodexConfigModel top-level = %q, want gpt-6.2-astra", got)
+	}
+	tomlSectionOnly := "[profiles.fast]\nmodel = \"o4-mini\"\n"
+	if got := parseCodexConfigModel([]byte(tomlSectionOnly)); got != "" {
+		t.Fatalf("parseCodexConfigModel section-only = %q, want empty", got)
+	}
+}
+
+func TestParseAgyModels(t *testing.T) {
+	tsv := strings.Join([]string{
+		"gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+		"gemini-4-neon-high\tGemini 4 Neon (High)",
+		"gemini-4-neon-high\tGemini 4 Neon (High) dup",
+		"claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+		"not-a-tsv-banner-line",
+		"",
+	}, "\n")
+
+	models := parseAgyModels([]byte(tsv))
+	if len(models) != 3 {
+		t.Fatalf("expected 3 agy models, got %d: %+v", len(models), models)
+	}
+	if models[0].ID != "gemini-4-neon-medium" || models[0].Provider != "google" {
+		t.Fatalf("unexpected models[0]: %+v", models[0])
+	}
+	if models[2].ID != "claude-opus-5-5-high" || models[2].Provider != "anthropic" {
+		t.Fatalf("unexpected models[2]: %+v", models[2])
+	}
+	if got := selectAgyDefault(models); got != "gemini-4-neon-high" {
+		t.Fatalf("selectAgyDefault = %q, want gemini-4-neon-high", got)
+	}
+	if got := selectAgyDefault(models[:1]); got != "gemini-4-neon-medium" {
+		t.Fatalf("selectAgyDefault fallback = %q, want gemini-4-neon-medium", got)
+	}
+}
+
+func TestParseGeminiModels(t *testing.T) {
+	// Include leading log noise to verify resilient JSON extraction.
+	raw := "Loading models...\n" + `[
+		{"modelId": "auto", "id": "auto", "displayName": "Auto"},
+		{"modelId": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
+		{"id": "gemini-3.5-flash", "displayName": "Gemini 3.5 Flash"}
+	]`
+	models, err := parseGeminiModels([]byte(raw))
+	if err != nil {
+		t.Fatalf("parseGeminiModels: %v", err)
+	}
+	if len(models) != 3 {
+		t.Fatalf("expected 3 gemini models, got %d: %+v", len(models), models)
+	}
+	if models[0].ID != "auto" || models[0].Label != "Auto" || models[0].Provider != "google" {
+		t.Fatalf("unexpected models[0]: %+v", models[0])
+	}
+	if models[1].ID != "gemini-2.5-pro" || models[1].Label != "Gemini 2.5 Pro" {
+		t.Fatalf("unexpected models[1]: %+v", models[1])
+	}
+}
+
+func TestParseOpenCodeModelsAndConfig(t *testing.T) {
+	lines := strings.Join([]string{
+		"",
+		"openai/gpt-6.2-sol",
+		"anthropic/claude-opus-5-5",
+		"openai/gpt-6.2-sol",
+		"amazon-bedrock/anthropic.claude-sonnet-5-5",
+		"not-a-provider-model",
+	}, "\n")
+	models := parseOpenCodeModels([]byte(lines))
+	wantIDs := []string{
+		"openai/gpt-6.2-sol",
+		"anthropic/claude-opus-5-5",
+		"amazon-bedrock/anthropic.claude-sonnet-5-5",
+	}
+	var gotIDs []string
+	for _, m := range models {
+		gotIDs = append(gotIDs, m.ID)
+	}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("opencode models mismatch:\n got=%v\nwant=%v", gotIDs, wantIDs)
+	}
+	if models[1].Provider != "anthropic" || models[1].Label != "claude-opus-5-5" {
+		t.Fatalf("expected provider anthropic and stripped label claude-opus-5-5, got %+v", models[1])
+	}
+	if models[2].ID != "amazon-bedrock/anthropic.claude-sonnet-5-5" || models[2].Provider != "amazon-bedrock" || models[2].Label != "anthropic.claude-sonnet-5-5" {
+		t.Fatalf("expected full ID with stripped label for amazon-bedrock model, got %+v", models[2])
+	}
+	if got := parseOpenCodeConfigModel([]byte(`{"model":"anthropic/claude-opus-5-5"}`)); got != "anthropic/claude-opus-5-5" {
+		t.Fatalf("parseOpenCodeConfigModel = %q", got)
+	}
+}
+
+func TestParsePiModelsAndSettings(t *testing.T) {
+	table := strings.Join([]string{
+		"provider        model                                    context  max-out  thinking  images",
+		"-------------------------------------------------------------------------------------------",
+		"amazon-bedrock  anthropic.claude-opus-5-5                1M       128K     yes       yes   ",
+		"amazon-bedrock  anthropic.claude-sonnet-5-5              1M       128K     yes       yes   ",
+		"openrouter      ~anthropic/claude-opus-latest            1M       128K     yes       yes   ",
+		"deepseek        deepseek-chat                            128K     8K       no        no    ",
+		"deepseek        deepseek-chat                            128K     8K       no        no    ",
+	}, "\n")
+
+	models := parsePiModels([]byte(table))
+	if len(models) != 4 {
+		t.Fatalf("expected 4 deduplicated pi models, got %d: %+v", len(models), models)
+	}
+	if models[1].ID != "amazon-bedrock/anthropic.claude-sonnet-5-5" || models[1].Provider != "amazon-bedrock" || models[1].Label != "anthropic.claude-sonnet-5-5" {
+		t.Fatalf("unexpected amazon-bedrock pi model: %+v", models[1])
+	}
+	if models[2].ID != "openrouter/~anthropic/claude-opus-latest" || models[2].Provider != "openrouter" || models[2].Label != "~anthropic/claude-opus-latest" {
+		t.Fatalf("unexpected openrouter pi model: %+v", models[2])
+	}
+
+	st := parsePiSettings([]byte(`{
+		"defaultProvider": "amazon-bedrock",
+		"defaultModel": "anthropic.claude-sonnet-5-5",
+		"enabledModels": ["amazon-bedrock/anthropic.claude-*", "openrouter/*"]
+	}`))
+	filtered, def := applyPiSettings(models, st)
+	if len(filtered) != 3 {
+		t.Fatalf("expected 3 enabled pi models (deepseek filtered out), got %d: %+v", len(filtered), filtered)
+	}
+	if def != "amazon-bedrock/anthropic.claude-sonnet-5-5" {
+		t.Fatalf("expected default amazon-bedrock/anthropic.claude-sonnet-5-5, got %q", def)
+	}
+}
+
+func TestModelDiscoveryCacheTTLCoalescingAndRefresh(t *testing.T) {
+	home := t.TempDir()
+	catDir := filepath.Join(home, ".claude", "cache", "model-catalog")
+	if err := os.MkdirAll(catDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(catDir, "live-cc.json"), []byte(`{
+		"catalog":{"config":{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main"}]}}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var probeCalls atomic.Int32
+	var failCodex atomic.Bool
+	nowMu := sync.Mutex{}
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	md := NewModelDiscovery(home)
+	md.cacheTTL = 5 * time.Minute
+	md.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	md.lookPathFn = func(bin string) (string, error) {
+		if bin == "gemini" {
+			return "", errors.New("not installed")
+		}
+		return "/usr/bin/" + bin, nil
+	}
+	md.runCmdFn = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		probeCalls.Add(1)
+		time.Sleep(15 * time.Millisecond)
+		switch bin {
+		case "codex":
+			if failCodex.Load() {
+				return nil, errors.New("timeout")
+			}
+			return []byte(`{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":1}]}`), nil
+		case "agy":
+			return []byte("gemini-4-neon-high\tGemini 4 Neon (High)\n"), nil
+		case "opencode":
+			return []byte("openai/gpt-6.2-sol\n"), nil
+		case "pi":
+			return []byte("provider model context\namazon-bedrock anthropic.claude-opus-5-5 1M\n"), nil
+		default:
+			return nil, errors.New("unexpected bin")
+		}
+	}
+
+	// 1. Concurrent calls coalesce into a single probe run (4 subprocess CLIs: codex, agy, opencode, pi).
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			agents := md.Discover(context.Background())
+			if len(agents) != 6 {
+				t.Errorf("expected 6 agents, got %d", len(agents))
+			}
+		}()
+	}
+	wg.Wait()
+	if got := probeCalls.Load(); got != 4 {
+		t.Fatalf("expected coalesced probe calls = 4, got %d", got)
+	}
+
+	// 2. Cached call within 5m TTL performs 0 subprocess probes and marks gemini not installed.
+	agents := md.Discover(context.Background())
+	if got := probeCalls.Load(); got != 4 {
+		t.Fatalf("expected cache hit with 0 new probes, got total %d", got)
+	}
+	byKind := make(map[AgentKind]AgentOption, len(agents))
+	for _, a := range agents {
+		byKind[a.Kind] = a
+	}
+	if byKind[AgentGemini].Installed || len(byKind[AgentGemini].Models) != 0 || byKind[AgentGemini].DefaultModel != "" {
+		t.Fatalf("uninstalled gemini must have installed=false and empty models, got %+v", byKind[AgentGemini])
+	}
+	if byKind[AgentClaude].DefaultModel != "claude-opus-5-5" {
+		t.Fatalf("expected live claude-opus-5-5, got %+v", byKind[AgentClaude])
+	}
+	for _, m := range byKind[AgentClaude].Models {
+		if m.ID == "claude-sonnet-4-6" {
+			t.Fatalf("stale claude-sonnet-4-6 must not appear when live catalog succeeded")
+		}
+	}
+
+	// 3. Advance past 5m TTL + simulate codex probe failure -> falls back to lastGood!
+	failCodex.Store(true)
+	nowMu.Lock()
+	now = now.Add(6 * time.Minute)
+	nowMu.Unlock()
+
+	agents2 := md.Discover(context.Background())
+	if got := probeCalls.Load(); got != 8 {
+		t.Fatalf("expected re-probe after TTL expiry (8 total), got %d", got)
+	}
+	for _, a := range agents2 {
+		if a.Kind == AgentCodex {
+			if !a.Installed || a.DefaultModel != "gpt-6.2-sol" || len(a.Models) != 1 {
+				t.Fatalf("expected codex lastGood fallback gpt-6.2-sol, got %+v", a)
+			}
+		}
+	}
+
+	// 4. Explicit Invalidate() forces fresh probe immediately.
+	failCodex.Store(false)
+	md.Invalidate()
+	_ = md.Discover(context.Background())
+	if got := probeCalls.Load(); got != 12 {
+		t.Fatalf("expected re-probe after Invalidate (12 total), got %d", got)
+	}
+}
+
+func TestServerRefreshInvalidatesModelCacheAndDemoThreadsUseLiveDefault(t *testing.T) {
+	home := t.TempDir()
+	catDir := filepath.Join(home, ".claude", "cache", "model-catalog")
+	if err := os.MkdirAll(catDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(catDir, "cc-catalog-cc.json"), []byte(`{
+		"catalog":{"config":{
+			"provider_alias_targets":{"opus":{"default":"claude-opus-5-5"}},
+			"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main"}]
+		}}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude", "settings.json"), []byte(`{"model":"opus[1m]"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Config{
+		RepoRoot: t.TempDir(),
+		HomeDir:  home,
+		Demo:     true,
+	})
+	defer srv.Close()
+
+	var calls atomic.Int32
+	srv.models.lookPathFn = func(bin string) (string, error) { return "/usr/bin/" + bin, nil }
+	srv.models.runCmdFn = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		calls.Add(1)
+		switch bin {
+		case "codex":
+			return []byte(`{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":1}]}`), nil
+		case "agy":
+			return []byte("gemini-4-neon-high\tGemini 4 Neon (High)\n"), nil
+		case "gemini":
+			return []byte(`[{"id":"auto","displayName":"Auto"}]`), nil
+		case "opencode":
+			return []byte("openai/gpt-6.2-sol\n"), nil
+		case "pi":
+			return []byte("provider model\namazon-bedrock anthropic.claude-opus-5-5\n"), nil
+		default:
+			return nil, errors.New("unexpected")
+		}
+	}
+
+	// Verify demo threads received live discovered Claude default model (claude-opus-5-5).
+	local := srv.fleet.LocalSlug()
+	for _, tc := range []struct{ machine, id string }{
+		{local, "thr-gateway-latency"},
+		{"billing-api", "thr-stripe-dispute"},
+		{"prod-monitor", "thr-monitor-slo"},
+	} {
+		thr, err := srv.runner.GetThread(context.Background(), tc.machine, tc.id)
+		if err != nil {
+			t.Fatalf("GetThread %s/%s: %v", tc.machine, tc.id, err)
+		}
+		if thr.Model != "claude-opus-5-5" {
+			t.Fatalf("demo thread %s model = %q, want live claude-opus-5-5", tc.id, thr.Model)
+		}
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// First GET /agents probes all 5 subprocess CLIs once.
+	raw1 := getRaw(t, ts.URL+"/api/v1/machines/"+local+"/agents")
+	assertNoNullJSON(t, "GET /agents first", raw1)
+	if calls.Load() != 5 {
+		t.Fatalf("expected 5 subprocess probe calls on first GET /agents, got %d", calls.Load())
+	}
+
+	// Second GET /agents served from cache (0 new calls).
+	_ = getRaw(t, ts.URL+"/api/v1/machines/"+local+"/agents")
+	if calls.Load() != 5 {
+		t.Fatalf("expected cached GET /agents with 0 new calls, got %d", calls.Load())
+	}
+
+	// POST /api/v1/refresh invalidates model cache.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/refresh", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/v1/refresh: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/refresh status = %d", resp.StatusCode)
+	}
+
+	// Next GET /agents re-probes live models.
+	_ = getRaw(t, ts.URL+"/api/v1/machines/"+local+"/agents")
+	if calls.Load() != 10 {
+		t.Fatalf("expected re-probe after POST /api/v1/refresh (10 total), got %d", calls.Load())
+	}
+}
+
+func TestBuildAgentCommandAllSixCLIs(t *testing.T) {
+	tests := []struct {
+		name     string
+		spec     cliRunSpec
+		wantBin  string
+		wantArgs []string
+	}{
+		{
+			name:     "claude passes --model",
+			spec:     cliRunSpec{Agent: AgentClaude, Model: "claude-opus-5-5", Prompt: "hi"},
+			wantBin:  "claude",
+			wantArgs: []string{"-p", "--output-format", "stream-json", "--verbose", "--model", "claude-opus-5-5", "hi"},
+		},
+		{
+			name:     "agy passes --model including any real or custom model ID",
+			spec:     cliRunSpec{Agent: AgentAgy, Model: "gemini-4-neon-high", Prompt: "hi"},
+			wantBin:  "agy",
+			wantArgs: []string{"--disable-slash-commands", "--model", "gemini-4-neon-high", "-p", "hi"},
+		},
+		{
+			name:     "agy does not special-case drop gemini-3-pro",
+			spec:     cliRunSpec{Agent: AgentAgy, Model: "gemini-3-pro", Prompt: "hi"},
+			wantBin:  "agy",
+			wantArgs: []string{"--disable-slash-commands", "--model", "gemini-3-pro", "-p", "hi"},
+		},
+		{
+			name:     "codex passes -m",
+			spec:     cliRunSpec{Agent: AgentCodex, Model: "gpt-6.2-sol", Prompt: "hi"},
+			wantBin:  "codex",
+			wantArgs: []string{"exec", "-m", "gpt-6.2-sol", "hi"},
+		},
+		{
+			name:     "gemini passes -m",
+			spec:     cliRunSpec{Agent: AgentGemini, Model: "gemini-2.5-pro", Prompt: "hi"},
+			wantBin:  "gemini",
+			wantArgs: []string{"-m", "gemini-2.5-pro", "-p", "hi"},
+		},
+		{
+			name:     "opencode passes -m",
+			spec:     cliRunSpec{Agent: AgentOpenCode, Model: "anthropic/claude-opus-5-5", Prompt: "hi"},
+			wantBin:  "opencode",
+			wantArgs: []string{"run", "-m", "anthropic/claude-opus-5-5", "hi"},
+		},
+		{
+			name:     "pi splits provider/model into --provider and --model",
+			spec:     cliRunSpec{Agent: AgentPi, Model: "openrouter/~anthropic/claude-opus-latest", Prompt: "hi"},
+			wantBin:  "pi",
+			wantArgs: []string{"-p", "--provider", "openrouter", "--model", "~anthropic/claude-opus-latest", "hi"},
+		},
+		{
+			name:     "pi without provider slash passes --model",
+			spec:     cliRunSpec{Agent: AgentPi, Model: "sonnet", Prompt: "hi"},
+			wantBin:  "pi",
+			wantArgs: []string{"-p", "--model", "sonnet", "hi"},
+		},
+		{
+			name:     "pi rejects flag-injection after provider slash",
+			spec:     cliRunSpec{Agent: AgentPi, Model: "openrouter/--evil-flag", Prompt: "hi"},
+			wantBin:  "pi",
+			wantArgs: []string{"-p", "hi"},
+		},
+		{
+			name:     "pi rejects short flag-injection after provider slash",
+			spec:     cliRunSpec{Agent: AgentPi, Model: "openrouter/-x", Prompt: "hi"},
+			wantBin:  "pi",
+			wantArgs: []string{"-p", "hi"},
+		},
+		{
+			name:     "pi rejects empty model or provider around slash",
+			spec:     cliRunSpec{Agent: AgentPi, Model: "openrouter/", Prompt: "hi"},
+			wantBin:  "pi",
+			wantArgs: []string{"-p", "hi"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, args := buildAgentCommand(tc.spec)
+			if bin != tc.wantBin {
+				t.Fatalf("bin = %q, want %q", bin, tc.wantBin)
+			}
+			if !reflect.DeepEqual(args, tc.wantArgs) {
+				t.Fatalf("args mismatch:\n got=%#v\nwant=%#v", args, tc.wantArgs)
+			}
+		})
+	}
+}
+
+func TestModelDiscoveryDetachedFlightAndShortRetryTTL(t *testing.T) {
+	home := t.TempDir()
+	catDir := filepath.Join(home, ".claude", "cache", "model-catalog")
+	if err := os.MkdirAll(catDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(catDir, "live-cc.json"), []byte(`{
+		"catalog":{"config":{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","section":"main"}]}}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	nowMu := sync.Mutex{}
+	now := time.Date(2026, 12, 9, 13, 0, 0, 0, time.UTC)
+
+	probeStarted := make(chan struct{}, 1)
+	releaseProbe := make(chan struct{})
+	var probeCtxCancelled atomic.Bool
+	var codexCalls atomic.Int32
+	var failCodex atomic.Bool
+
+	md := NewModelDiscovery(home)
+	md.cacheTTL = 5 * time.Minute
+	md.retryTTL = 30 * time.Second
+	md.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	md.lookPathFn = func(bin string) (string, error) {
+		if bin == "claude" || bin == "codex" {
+			return "/usr/bin/" + bin, nil
+		}
+		return "", errors.New("not installed")
+	}
+	md.runCmdFn = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		if bin != "codex" {
+			return nil, errors.New("unexpected bin")
+		}
+		call := codexCalls.Add(1)
+		if call == 1 {
+			select {
+			case probeStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseProbe:
+			case <-ctx.Done():
+				probeCtxCancelled.Store(true)
+				return nil, ctx.Err()
+			}
+		}
+		if failCodex.Load() {
+			return nil, errors.New("transient codex failure")
+		}
+		return []byte(`{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":1}]}`), nil
+	}
+
+	// 1. Caller A starts flight; Caller B coalesces on same flight; Caller A cancels mid-probe.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	doneA := make(chan []AgentOption, 1)
+	go func() {
+		doneA <- md.Discover(ctxA)
+	}()
+
+	<-probeStarted
+
+	doneB := make(chan []AgentOption, 1)
+	go func() {
+		doneB <- md.Discover(context.Background())
+	}()
+
+	// Let Caller B join the in-flight probe before Caller A cancels.
+	time.Sleep(15 * time.Millisecond)
+	cancelA()
+
+	// Caller A must unblock promptly on cancellation.
+	select {
+	case <-doneA:
+	case <-time.After(time.Second):
+		t.Fatal("Caller A did not return promptly after ctx cancellation")
+	}
+
+	// Release the probe and verify Caller B receives full live results without cancellation.
+	close(releaseProbe)
+	var resB []AgentOption
+	select {
+	case resB = <-doneB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Caller B did not receive coalesced probe result")
+	}
+	if probeCtxCancelled.Load() {
+		t.Fatal("Caller A cancellation poisoned the detached coalesced probe context")
+	}
+	var gotCodex AgentOption
+	for _, a := range resB {
+		if a.Kind == AgentCodex {
+			gotCodex = a
+		}
+	}
+	if gotCodex.DefaultModel != "gpt-6.2-sol" || len(gotCodex.Models) != 1 {
+		t.Fatalf("Caller B expected live codex gpt-6.2-sol, got %+v", gotCodex)
+	}
+	if codexCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 coalesced codex probe call, got %d", codexCalls.Load())
+	}
+
+	// 2. Transient failure on an installed CLI caches with short retryTTL (30s), not 5m.
+	md.Invalidate()
+	failCodex.Store(true)
+	_ = md.Discover(context.Background())
+	if codexCalls.Load() != 2 {
+		t.Fatalf("expected 2nd codex probe after Invalidate, got %d", codexCalls.Load())
+	}
+
+	// Within 30s retry window: served from cache (0 new probes).
+	nowMu.Lock()
+	now = now.Add(15 * time.Second)
+	nowMu.Unlock()
+	_ = md.Discover(context.Background())
+	if codexCalls.Load() != 2 {
+		t.Fatalf("expected cache hit within 30s retry window, got %d calls", codexCalls.Load())
+	}
+
+	// Past 30s retry window (well before 5m TTL): re-probes and recovers!
+	failCodex.Store(false)
+	nowMu.Lock()
+	now = now.Add(20 * time.Second) // total +35s since degraded probe
+	nowMu.Unlock()
+	recovered := md.Discover(context.Background())
+	if codexCalls.Load() != 3 {
+		t.Fatalf("expected retry probe after 30s degraded TTL, got %d calls", codexCalls.Load())
+	}
+	for _, a := range recovered {
+		if a.Kind == AgentCodex && a.DefaultModel != "gpt-6.2-sol" {
+			t.Fatalf("expected recovered codex gpt-6.2-sol, got %+v", a)
+		}
+	}
+
+	// 3. Now that all installed CLIs succeeded, cache stays fresh past 35s (full 5m TTL).
+	nowMu.Lock()
+	now = now.Add(60 * time.Second)
+	nowMu.Unlock()
+	_ = md.Discover(context.Background())
+	if codexCalls.Load() != 3 {
+		t.Fatalf("expected full 5m cache TTL after healthy probe, got %d calls", codexCalls.Load())
+	}
+}
+
+func TestTranscriptScannerUsesAttachedModelDiscovery(t *testing.T) {
+	home := t.TempDir()
+	catDir := filepath.Join(home, ".claude", "cache", "model-catalog")
+	if err := os.MkdirAll(catDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(catDir, "scoped-cc.json"), []byte(`{
+		"catalog":{"config":{"models":[{"id":"claude-scoped-test-9","name":"Scoped 9","section":"main"}]}}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	projDir := filepath.Join(home, ".claude", "projects", "-home-dev-app")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Transcript has a user turn but no assistant message with a model field yet.
+	transcript := `{"type":"user","uuid":"u1","cwd":"/home/dev/app","timestamp":"2026-12-09T12:00:00Z","message":{"content":"hello world"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(projDir, "sess-nomodel.jsonl"), []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	md := NewModelDiscovery(home)
+	md.lookPathFn = func(bin string) (string, error) {
+		if bin == "claude" {
+			return "/usr/bin/claude", nil
+		}
+		return "", errors.New("not installed")
+	}
+
+	ts := NewTranscriptScanner(home)
+	ts.SetModelDiscovery(md)
+
+	sums := ts.ScanLocalSummaries("local", nil, "/home/dev/app")
+	if len(sums) != 1 {
+		t.Fatalf("expected 1 transcript summary, got %d", len(sums))
+	}
+	if sums[0].Model != "claude-scoped-test-9" {
+		t.Fatalf("ScanLocalSummaries model = %q, want claude-scoped-test-9 from ts.models", sums[0].Model)
+	}
+
+	detail, ok := ts.LoadLocalDetail("local", "sess-nomodel", nil, "/home/dev/app")
+	if !ok {
+		t.Fatal("LoadLocalDetail returned ok=false")
+	}
+	if detail.Model != "claude-scoped-test-9" {
+		t.Fatalf("LoadLocalDetail model = %q, want claude-scoped-test-9 from ts.models", detail.Model)
+	}
+}
+
+func TestLiveDiscoverAgentsSmoke(t *testing.T) {
+	t0 := time.Now()
+	agents := DiscoverAgents()
+	coldDur := time.Since(t0)
+
+	t1 := time.Now()
+	cached := DiscoverAgents()
+	warmDur := time.Since(t1)
+
+	if len(agents) != 6 || len(cached) != 6 {
+		t.Fatalf("expected 6 agents, got cold=%d warm=%d", len(agents), len(cached))
+	}
+	if warmDur > 50*time.Millisecond {
+		t.Fatalf("expected warm cached DiscoverAgents to be fast, took %v", warmDur)
+	}
+
+	raw, err := json.Marshal(map[string]any{"agents": agents})
+	if err != nil {
+		t.Fatalf("marshal agents: %v", err)
+	}
+	assertNoNullJSON(t, "live DiscoverAgents()", raw)
+
+	for _, a := range agents {
+		t.Logf("live agent=%-8s installed=%-5v models=%-4d default=%q", a.Kind, a.Installed, len(a.Models), a.DefaultModel)
+		if a.Installed {
+			if len(a.Models) == 0 {
+				t.Errorf("installed agent %s returned 0 models", a.Kind)
+			}
+			if a.DefaultModel == "" {
+				t.Errorf("installed agent %s returned empty default_model", a.Kind)
+			}
+		}
+	}
+	t.Logf("live DiscoverAgents timings: cold=%v warm=%v", coldDur, warmDur)
+}

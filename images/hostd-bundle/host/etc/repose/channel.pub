@@ -1,0 +1,3 @@
+# The rollout channel's public key (DECISIONS I-2064). `repose-admin rollout
+# init` prints it; until a PEM block is here, repose-hostd-update takes the
+# newest hostd release, as before I-2064.

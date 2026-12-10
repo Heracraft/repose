@@ -1,0 +1,1339 @@
+<script lang="ts">
+	import type RFBClass from '@novnc/novnc';
+	import { MediaQuery } from 'svelte/reactivity';
+	import { toast } from 'svelte-sonner';
+	import Snowflake from '$lib/components/Snowflake.svelte';
+	import CopyButton from '$lib/hk/CopyButton.svelte';
+	import * as api from '$lib/workspace/api';
+	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import Icons from '../shell/Icons.svelte';
+
+	type Phase = 'idle' | 'connecting' | 'watching' | 'disconnected';
+
+	let {
+		onClose,
+		fullWidth = false,
+		onToggleFullWidth,
+		showMobileSwitcher = false
+	}: {
+		onClose?: () => void;
+		fullWidth?: boolean;
+		onToggleFullWidth?: () => void;
+		showMobileSwitcher?: boolean;
+	} = $props();
+
+	const mobileQuery = new MediaQuery('max-width: 767.98px');
+	const isMobile = $derived(mobileQuery.current);
+
+	const machine = $derived(workspaceStore.activeMachineSlug);
+	const activeMachine = $derived(workspaceStore.activeMachine);
+	const isFrozen = $derived(
+		activeMachine?.state === 'running' && activeMachine?.resting?.tier === 'frozen'
+	);
+	const isPaused = $derived(
+		activeMachine?.state === 'running' && activeMachine?.resting?.tier === 'paused'
+	);
+	const isResting = $derived(Boolean(activeMachine?.resting));
+	const isStopped = $derived(activeMachine?.state === 'stopped');
+	const isUnavailable = $derived(isResting || isStopped);
+
+	const selfPort =
+		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
+
+	const nonSelfPortCount = $derived(
+		selfPort
+			? workspaceStore.ports.filter((p) => p.port !== selfPort).length
+			: workspaceStore.ports.length
+	);
+
+	let phase = $state<Phase>('idle');
+	let statusNote = $state<string>('Connecting to browser...');
+	let browserAvailable = $state<boolean | null>(null);
+	let viewOnly = $state<boolean>(false);
+	let full = $state<boolean>(false);
+	let waking = $state<boolean>(false);
+	let capturing = $state<boolean>(false);
+	let bridgeActive = $state<boolean>(false);
+
+	// Explicit clipboard transfer panel (I-1216: never reads or writes watcher clipboard automatically)
+	let clipboardOpen = $state<boolean>(false);
+	let toSend = $state<string>('');
+	let copied = $state<string>('');
+	let sentFlash = $state<boolean>(false);
+	let unreadCopied = $state<boolean>(false);
+
+	let frameEl: HTMLDivElement | undefined = $state();
+	let screenEl: HTMLDivElement | undefined = $state();
+	let rfb: RFBClass | undefined;
+	let sock: WebSocket | undefined;
+	let sentTimer: ReturnType<typeof setTimeout> | undefined;
+	let connectSeq = 0;
+
+	function teardown(): void {
+		clearTimeout(sentTimer);
+		sentFlash = false;
+		const prevRfb = rfb;
+		rfb = undefined;
+		const prevSock = sock;
+		sock = undefined;
+		try {
+			prevRfb?.disconnect();
+		} catch {
+			// Ignore disconnect race on closing socket.
+		}
+		if (prevSock && prevSock.readyState < WebSocket.CLOSING) {
+			try {
+				prevSock.close();
+			} catch {
+				// Ignore close error.
+			}
+		}
+	}
+
+	async function checkBridgeStatus(targetMachine: string): Promise<boolean> {
+		if (!targetMachine) return false;
+		if (
+			activeMachine &&
+			activeMachine.slug === targetMachine &&
+			!activeMachine.is_local &&
+			workspaceStore.health?.mode === 'local'
+		) {
+			bridgeActive = false;
+			browserAvailable = false;
+			return false;
+		}
+		try {
+			const res = await api.getBrowserTabs(targetMachine);
+			if (targetMachine === machine) {
+				bridgeActive = res.bridge_active;
+				browserAvailable = res.available;
+			}
+			return res.available;
+		} catch {
+			if (targetMachine === machine) {
+				bridgeActive = false;
+				browserAvailable = false;
+			}
+			return false;
+		}
+	}
+
+	async function connect(targetMachine = machine): Promise<void> {
+		if (!targetMachine || !screenEl) return;
+		const seq = ++connectSeq;
+		teardown();
+
+		if (isUnavailable) {
+			phase = 'disconnected';
+			clipboardOpen = false;
+			return;
+		}
+
+		phase = 'connecting';
+		statusNote = 'Connecting to browser...';
+
+		const available = await checkBridgeStatus(targetMachine);
+		if (seq !== connectSeq || !screenEl) return;
+		if (!available) {
+			phase = 'disconnected';
+			statusNote = '';
+			return;
+		}
+
+		let RFB: typeof RFBClass;
+		try {
+			({ default: RFB } = await import('@novnc/novnc'));
+		} catch {
+			if (seq !== connectSeq) return;
+			phase = 'disconnected';
+			statusNote = 'Browser viewer failed to load.';
+			return;
+		}
+		if (seq !== connectSeq || !screenEl) return;
+
+		const url = api.browserWsUrl(targetMachine);
+		const ws = new WebSocket(url);
+		sock = ws;
+
+		ws.addEventListener('close', (ev) => {
+			if (seq !== connectSeq || ws !== sock) return;
+			if (!rfb) {
+				phase = 'disconnected';
+				statusNote = ev.reason || 'Browser stream unavailable.';
+			}
+		});
+
+		let instance: RFBClass;
+		try {
+			instance = new RFB(screenEl, ws, { credentials: {}, shared: true });
+		} catch {
+			if (seq !== connectSeq) return;
+			phase = 'disconnected';
+			statusNote = 'Browser stream could not start.';
+			return;
+		}
+
+		rfb = instance;
+		instance.scaleViewport = true;
+		instance.resizeSession = !isMobile;
+		instance.clipViewport = false;
+		instance.qualityLevel = 9;
+		instance.compressionLevel = 1;
+		instance.showDotCursor = false;
+		instance.focusOnClick = true;
+		instance.viewOnly = viewOnly;
+		instance.background = 'var(--hk-code-bg)';
+
+		instance.addEventListener('connect', () => {
+			if (seq !== connectSeq || rfb !== instance) return;
+			phase = 'watching';
+			statusNote = '';
+			void checkBridgeStatus(targetMachine);
+		});
+
+		instance.addEventListener('clipboard', (ev: CustomEvent<{ text: string }>) => {
+			if (seq !== connectSeq || rfb !== instance) return;
+			copied = ev.detail.text;
+			if (!clipboardOpen) {
+				unreadCopied = true;
+			}
+		});
+
+		instance.addEventListener('disconnect', () => {
+			if (seq !== connectSeq || rfb !== instance) return;
+			rfb = undefined;
+			phase = 'disconnected';
+			statusNote = 'Browser disconnected.';
+		});
+	}
+
+	async function wakeAndConnect(): Promise<void> {
+		if (!machine || waking) return;
+		waking = true;
+		statusNote = isStopped ? `Starting ${machine}...` : `Waking ${machine}...`;
+		try {
+			await workspaceStore.runLifecycle(machine, isStopped ? 'start' : 'wake');
+			await connect(machine);
+		} catch (err) {
+			phase = 'disconnected';
+			statusNote = err instanceof Error ? err.message : 'Could not wake machine.';
+		} finally {
+			waking = false;
+		}
+	}
+
+	function toggleControl(): void {
+		viewOnly = !viewOnly;
+		if (rfb) {
+			rfb.viewOnly = viewOnly;
+		}
+	}
+
+	async function captureCanvasFallback(targetMachine: string): Promise<api.WorkspaceApiError | null | Awaited<ReturnType<typeof api.uploadAttachment>>['attachment']> {
+		const canvas = screenEl?.querySelector('canvas');
+		if (!canvas || canvas.width === 0 || canvas.height === 0) return null;
+		const blob = await new Promise<Blob | null>((resolveBlob) => {
+			try {
+				canvas.toBlob((b) => resolveBlob(b), 'image/png');
+			} catch {
+				resolveBlob(null);
+			}
+		});
+		if (!blob) return null;
+		const stamp = Date.now();
+		const file = new File([blob], `browser-${stamp}.png`, { type: 'image/png' });
+		const { attachment } = await api.uploadAttachment(targetMachine, file);
+		return attachment;
+	}
+
+	async function askAgentAboutBrowser(): Promise<void> {
+		if (capturing || !machine) return;
+		capturing = true;
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), 15_000);
+		try {
+			const res = await api.captureBrowserScreenshot(machine, controller.signal);
+			const desc = res.title || 'browser tab';
+			const contextLine = res.url
+				? `Looking at ${desc} (${res.url}): `
+				: `Looking at ${desc}: `;
+			workspaceStore.attachToComposer(res.attachment, contextLine);
+		} catch {
+			// Automatic fallback: capture the live VNC <canvas> directly and upload as attachment.
+			try {
+				const fallbackAtt = await captureCanvasFallback(machine);
+				if (fallbackAtt && !(fallbackAtt instanceof api.WorkspaceApiError)) {
+					workspaceStore.attachToComposer(fallbackAtt, 'Looking at browser tab: ');
+					return;
+				}
+			} catch {
+				// Fall through to text context fallback.
+			}
+			workspaceStore.injectComposerContext('Looking at the machine browser: ');
+			if (isMobile) workspaceStore.mobileTab = 'chat';
+			toast.error('Could not capture screenshot. Added page context instead.');
+		} finally {
+			clearTimeout(timer);
+			capturing = false;
+		}
+	}
+
+	function sendClipboardToMachine(): void {
+		if (!toSend || !rfb) return;
+		rfb.clipboardPasteFrom(toSend);
+		sentFlash = true;
+		clearTimeout(sentTimer);
+		sentTimer = setTimeout(() => {
+			sentFlash = false;
+		}, 1200);
+	}
+
+	function toggleClipboard(): void {
+		clipboardOpen = !clipboardOpen;
+		if (clipboardOpen) {
+			unreadCopied = false;
+		}
+	}
+
+	async function toggleFullscreen(): Promise<void> {
+		if (document.fullscreenElement === frameEl) {
+			await document.exitFullscreen();
+		} else {
+			await frameEl?.requestFullscreen();
+		}
+	}
+
+	function switchToPreview(): void {
+		const candidates = selfPort
+			? workspaceStore.ports.filter((p) => p.port !== selfPort)
+			: workspaceStore.ports;
+		const preferred = candidates.find((p) => p.http_ok) ?? candidates[0];
+		if (preferred) {
+			workspaceStore.openPortPreview(preferred.port);
+		} else {
+			workspaceStore.openInspector('preview');
+		}
+	}
+
+	function onKeydownCapture(e: KeyboardEvent): void {
+		if (viewOnly) return;
+		if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v') {
+			e.stopPropagation();
+		}
+	}
+
+	function onPaste(e: ClipboardEvent): void {
+		if (viewOnly || !rfb) return;
+		const text = e.clipboardData?.getData('text/plain') ?? '';
+		if (!text) return;
+		e.preventDefault();
+		rfb.clipboardPasteFrom(text);
+		rfb.sendKey(0xffe3, 'ControlLeft', true);
+		rfb.sendKey(0x76, 'KeyV', true);
+		rfb.sendKey(0x76, 'KeyV', false);
+		rfb.sendKey(0xffe3, 'ControlLeft', false);
+	}
+
+	$effect(() => {
+		const targetMachine = machine;
+		const unavailable = isUnavailable;
+		const el = screenEl;
+
+		if (!targetMachine || !el) return;
+		if (unavailable) {
+			connectSeq += 1;
+			teardown();
+			phase = 'disconnected';
+			browserAvailable = null;
+			bridgeActive = false;
+			clipboardOpen = false;
+			return;
+		}
+
+		browserAvailable = null;
+		void connect(targetMachine);
+
+		return () => {
+			connectSeq += 1;
+			teardown();
+		};
+	});
+
+	$effect(() => {
+		if (rfb) {
+			rfb.resizeSession = !isMobile;
+		}
+	});
+</script>
+
+<svelte:document onfullscreenchange={() => (full = document.fullscreenElement === frameEl)} />
+
+<div class="ws-browser-root" bind:this={frameEl}>
+	{#if isMobile && showMobileSwitcher}
+		<nav class="ws-mobile-seg-bar" aria-label="Preview mode">
+			<div class="ws-mobile-seg" role="tablist">
+				<button
+					type="button"
+					role="tab"
+					class="ws-mobile-seg-btn ws-interactive"
+					aria-selected="false"
+					onclick={switchToPreview}
+				>
+					<span>App Preview</span>
+					{#if nonSelfPortCount > 0}
+						<span class="ws-mobile-seg-count ws-tabular">{nonSelfPortCount}</span>
+					{/if}
+				</button>
+				<button
+					type="button"
+					role="tab"
+					class="ws-mobile-seg-btn ws-interactive"
+					aria-selected="true"
+				>
+					<span>Browser</span>
+				</button>
+			</div>
+		</nav>
+	{/if}
+
+	<header class="ws-browser-header">
+		<div class="ws-browser-head-left">
+			{#if !isMobile}
+				<h2 class="ws-browser-title">Browser</h2>
+			{:else if !isUnavailable && browserAvailable !== false}
+				<button
+					type="button"
+					class="ws-control-pill ws-interactive"
+					class:is-controlling={!viewOnly}
+					aria-pressed={!viewOnly}
+					title={viewOnly ? 'Take control of the machine browser' : 'Release control to view-only'}
+					onclick={toggleControl}
+				>
+					<span class="ws-control-dot" aria-hidden="true"></span>
+					<span class="ws-control-text">{viewOnly ? 'Take control' : 'Controlling'}</span>
+				</button>
+			{/if}
+			{#if bridgeActive && !isUnavailable}
+				<span
+					class="ws-bridge-badge"
+					title="Connected to laptop Chrome via browser bridge"
+				>
+					Bridge
+				</span>
+			{/if}
+		</div>
+
+		<div class="ws-browser-actions">
+			{#if !isUnavailable && browserAvailable !== false}
+				{#if !isMobile}
+					<button
+						type="button"
+						class="ws-control-pill ws-interactive"
+						class:is-controlling={!viewOnly}
+						aria-pressed={!viewOnly}
+						title={viewOnly
+							? 'Take control of the machine browser'
+							: 'Release control to view-only'}
+						onclick={toggleControl}
+					>
+						<span class="ws-control-dot" aria-hidden="true"></span>
+						<span>{viewOnly ? 'Take control' : "You're controlling"}</span>
+					</button>
+				{/if}
+
+				{#if phase === 'watching'}
+					<button
+						type="button"
+						class="ws-ask-btn ws-interactive"
+						disabled={capturing}
+						aria-busy={capturing}
+						title="Capture screenshot and ask agent"
+						onclick={() => void askAgentAboutBrowser()}
+					>
+						{#if capturing}
+							<span class="ws-dot-active" aria-hidden="true"></span>
+							<span>Capturing…</span>
+						{:else}
+							<Icons name="camera" size={13} />
+							<span>Ask agent</span>
+						{/if}
+					</button>
+				{/if}
+
+				<div class="ws-clip-anchor">
+					<button
+						type="button"
+						class="ws-btext-btn ws-interactive"
+						class:is-open={clipboardOpen}
+						aria-expanded={clipboardOpen}
+						aria-label="Clipboard"
+						onclick={toggleClipboard}
+						title="Transfer clipboard text explicitly"
+					>
+						<svg
+							viewBox="0 0 16 16"
+							width="14"
+							height="14"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.4"
+							stroke-linecap="round"
+							stroke-linejoin="round"
+							aria-hidden="true"
+						>
+							<rect x="3.5" y="3" width="9" height="11" rx="1.5" />
+							<path d="M6 3V2.25A.75.75 0 0 1 6.75 1.5h2.5a.75.75 0 0 1 .75.75V3" />
+						</svg>
+						<span class="ws-clip-btn-label">Clipboard</span>
+						{#if unreadCopied}
+							<span class="ws-clip-dot" aria-label="Copied text available"></span>
+						{/if}
+					</button>
+
+					{#if clipboardOpen}
+						<div
+							class="ws-popover ws-clip-pop"
+							role="dialog"
+							tabindex="-1"
+							aria-label="Machine clipboard"
+							onkeydown={(e) => {
+								if (e.key === 'Escape') {
+									e.stopPropagation();
+									clipboardOpen = false;
+								}
+							}}
+						>
+							<div class="ws-clip-sec">
+								<div class="ws-clip-head">
+									<label class="ws-clip-label" for="ws-browser-send-clip">
+										Send to machine
+									</label>
+									<button
+										type="button"
+										class="ws-clip-close"
+										aria-label="Close clipboard"
+										onclick={() => (clipboardOpen = false)}
+									>
+										×
+									</button>
+								</div>
+								<textarea
+									id="ws-browser-send-clip"
+									class="ws-clip-ta"
+									rows="2"
+									bind:value={toSend}
+									placeholder="Paste text to send to machine clipboard..."
+								></textarea>
+								<div class="ws-clip-foot">
+									<button
+										type="button"
+										class="ws-clip-send-btn ws-interactive"
+										disabled={!toSend || phase !== 'watching'}
+										onclick={sendClipboardToMachine}
+									>
+										{sentFlash ? 'Sent' : 'Send to machine'}
+									</button>
+								</div>
+							</div>
+
+							<div class="ws-clip-sec ws-clip-sec--sep">
+								<div class="ws-clip-head">
+									<span class="ws-clip-label">Copy from machine</span>
+									{#if copied}
+										<CopyButton
+											text={() => copied}
+											size="sm"
+											label="Copy"
+											ariaLabel="Copy text from machine"
+										/>
+									{/if}
+								</div>
+								{#if copied}
+									<output class="ws-clip-out ws-scroll ws-mono">{copied}</output>
+								{:else}
+									<p class="ws-clip-empty">Nothing copied inside the machine yet.</p>
+								{/if}
+							</div>
+						</div>
+					{/if}
+				</div>
+
+				<button
+					type="button"
+					class="ws-bicon ws-interactive"
+					title="Reload browser stream"
+					aria-label="Reload browser stream"
+					onclick={() => {
+						void checkBridgeStatus(machine);
+						void connect(machine);
+					}}
+				>
+					<svg
+						viewBox="0 0 16 16"
+						width="14"
+						height="14"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.5"
+						stroke-linecap="round"
+						stroke-linejoin="round"
+					>
+						<path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.55" />
+						<path d="M13.2 2.8v2.7h-2.7" />
+					</svg>
+				</button>
+
+				{#if !isMobile}
+					<button
+						type="button"
+						class="ws-bicon ws-interactive"
+						title={full ? 'Exit fullscreen' : 'Fullscreen'}
+						aria-label={full ? 'Exit fullscreen' : 'Fullscreen'}
+						onclick={() => void toggleFullscreen()}
+					>
+						{#if full}
+							<svg
+								viewBox="0 0 16 16"
+								width="14"
+								height="14"
+								fill="none"
+								stroke="currentColor"
+								stroke-width="1.5"
+								stroke-linecap="round"
+								stroke-linejoin="round"
+							>
+								<path d="M6 2.5v3.5H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5" />
+							</svg>
+						{:else}
+							<svg
+								viewBox="0 0 16 16"
+								width="14"
+								height="14"
+								fill="none"
+								stroke="currentColor"
+								stroke-width="1.5"
+								stroke-linecap="round"
+								stroke-linejoin="round"
+							>
+								<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />
+							</svg>
+						{/if}
+					</button>
+				{/if}
+			{/if}
+
+			{#if onToggleFullWidth && !isMobile}
+				<button
+					type="button"
+					class="ws-bicon ws-interactive"
+					class:is-active={fullWidth}
+					aria-pressed={fullWidth}
+					onclick={onToggleFullWidth}
+					title={fullWidth ? 'Split view (Esc)' : 'Full width'}
+					aria-label={fullWidth ? 'Restore split view' : 'Expand to full width'}
+				>
+					<Icons name={fullWidth ? 'split' : 'maximize'} size={14} />
+				</button>
+			{/if}
+
+			{#if onClose}
+				<button
+					type="button"
+					class="ws-bicon ws-interactive"
+					onclick={onClose}
+					title="Close panel (Esc)"
+					aria-label="Close panel"
+				>
+					<Icons name="x" size={14} />
+				</button>
+			{/if}
+		</div>
+	</header>
+
+	<div
+		class="ws-browser-stage"
+		onkeydowncapture={onKeydownCapture}
+		onpaste={onPaste}
+	>
+		<div class="ws-browser-canvas" bind:this={screenEl}></div>
+
+		{#if isUnavailable}
+			<div class="ws-browser-state-card">
+				<div class="ws-state-card-inner">
+					<div class="ws-state-icon" aria-hidden="true">
+						{#if isFrozen}
+							<Snowflake size={20} />
+						{:else}
+							<span class="ws-state-dot"></span>
+						{/if}
+					</div>
+					<p class="ws-state-title">
+						{activeMachine?.name || machine} is {isStopped ? 'stopped' : isPaused ? 'paused' : 'frozen'}
+					</p>
+					<p class="ws-state-sub">
+						{isStopped ? 'Start the machine to open the browser.' : 'Wake to open browser.'}
+					</p>
+					<button
+						type="button"
+						class="ws-state-btn ws-interactive"
+						disabled={waking}
+						onclick={() => void wakeAndConnect()}
+					>
+						{waking
+							? isStopped
+								? 'Starting...'
+								: 'Waking...'
+							: isStopped
+								? 'Start machine'
+								: 'Wake machine'}
+					</button>
+				</div>
+			</div>
+		{:else if browserAvailable === false}
+			<div class="ws-browser-state-card">
+				<div class="ws-state-card-inner">
+					<p class="ws-state-title">
+						Browser unavailable on {activeMachine?.name || machine}
+					</p>
+					<p class="ws-state-sub">
+						No live browser session is attached to this machine.
+					</p>
+					<button
+						type="button"
+						class="ws-state-btn ws-interactive"
+						onclick={() => void connect(machine)}
+					>
+						Check again
+					</button>
+				</div>
+			</div>
+		{:else if phase !== 'watching'}
+			<div class="ws-browser-overlay">
+				<p class="ws-browser-status" role="status">{statusNote}</p>
+				{#if phase !== 'connecting' && !waking}
+					<button
+						type="button"
+						class="ws-dark-btn ws-interactive"
+						onclick={() => void connect(machine)}
+					>
+						Reconnect browser
+					</button>
+				{/if}
+			</div>
+		{/if}
+	</div>
+</div>
+
+<style>
+	.ws-browser-root {
+		display: flex;
+		flex-direction: column;
+		flex: 1 1 auto;
+		height: 100%;
+		min-height: 0;
+		width: 100%;
+		overflow: hidden;
+		background: var(--ws-canvas-bg);
+	}
+
+	.ws-mobile-seg-bar {
+		flex: none;
+		padding: 6px 10px;
+		background: var(--ws-chrome-bg);
+		border-bottom: 1px solid var(--hk-hairline);
+	}
+
+	.ws-mobile-seg {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 4px;
+		padding: 3px;
+		border-radius: 10px;
+		background: var(--hk-surface-2);
+		border: 1px solid var(--hk-hairline);
+	}
+
+	.ws-mobile-seg-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		min-height: 44px;
+		padding: 0 10px;
+		border: 0;
+		border-radius: 6px;
+		background: transparent;
+		color: var(--hk-text-2);
+		font: inherit;
+		font-size: 13px;
+		font-weight: 500;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+
+	.ws-mobile-seg-btn[aria-selected='true'] {
+		background: var(--hk-surface);
+		color: var(--hk-text);
+		box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+	}
+
+	.ws-mobile-seg-count {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: 18px;
+		height: 18px;
+		padding: 0 5px;
+		border-radius: 999px;
+		background: var(--hk-surface-2);
+		color: var(--hk-text-2);
+		font-size: 11px;
+		font-weight: 600;
+	}
+
+	/* Continuous 48px header rail */
+	.ws-browser-header {
+		position: relative;
+		z-index: 6;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		height: var(--ws-header-h, 48px);
+		box-sizing: border-box;
+		flex: none;
+		padding: 0 12px;
+		background: var(--ws-canvas-bg);
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.ws-browser-head-left {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+
+	.ws-browser-title {
+		margin: 0;
+		font-size: 14px;
+		font-weight: 600;
+		color: var(--hk-text);
+		white-space: nowrap;
+	}
+
+	.ws-bridge-badge {
+		display: inline-flex;
+		align-items: center;
+		height: 22px;
+		padding: 0 7px;
+		border-radius: 6px;
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-2);
+		font-size: 11px;
+		font-weight: 600;
+		flex: none;
+	}
+
+	.ws-browser-actions {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex: none;
+	}
+
+	.ws-control-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 30px;
+		padding: 0 10px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: 6px;
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: 12px;
+		font-weight: 500;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+
+	.ws-control-pill:hover {
+		background: var(--hk-hover);
+		border-color: var(--ws-border-strong);
+		color: var(--ws-ink);
+	}
+
+	.ws-control-pill.is-controlling {
+		border-color: var(--ws-border-strong);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink);
+	}
+
+	.ws-control-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 999px;
+		background: var(--ws-ink-3);
+		flex: none;
+	}
+
+	.ws-control-pill.is-controlling .ws-control-dot {
+		background: var(--ws-ink);
+	}
+
+	.ws-clip-anchor {
+		position: relative;
+		flex: none;
+	}
+
+	.ws-ask-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		height: 28px;
+		padding: 0 10px;
+		flex: none;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: 12px;
+		font-weight: 500;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+	.ws-ask-btn:hover:not(:disabled) {
+		border-color: var(--ws-border-hover);
+		background: var(--ws-hover-canvas);
+	}
+	.ws-ask-btn:disabled {
+		opacity: 0.7;
+		cursor: progress;
+	}
+
+	.ws-btext-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		height: 30px;
+		padding: 0 10px;
+		border: 1px solid transparent;
+		border-radius: 6px;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: 12px;
+		font-weight: 500;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+
+	.ws-btext-btn:hover,
+	.ws-btext-btn.is-open {
+		color: var(--ws-ink);
+		background: var(--hk-hover);
+		border-color: var(--ws-border-soft);
+	}
+
+	.ws-clip-dot {
+		width: 6px;
+		height: 6px;
+		border-radius: 999px;
+		background: var(--ws-ink);
+	}
+
+	.ws-bicon {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 30px;
+		height: 30px;
+		flex: none;
+		border: 1px solid transparent;
+		border-radius: 6px;
+		background: transparent;
+		color: var(--hk-text-3);
+		cursor: pointer;
+	}
+
+	.ws-bicon.is-active {
+		background: var(--ws-elevated-bg);
+		border-color: var(--ws-border-soft);
+		color: var(--ws-ink);
+	}
+
+	.ws-bicon:hover {
+		background: var(--hk-hover);
+		color: var(--hk-text);
+	}
+
+	.ws-popover {
+		position: absolute;
+		top: calc(100% + 6px);
+		z-index: 30;
+		background: var(--ws-pop-bg);
+		border: 1px solid var(--hk-border);
+		border-radius: 10px;
+		box-shadow: var(--hk-shadow-pop);
+	}
+
+	.ws-clip-pop {
+		right: 0;
+		width: min(300px, calc(100vw - 24px));
+		padding: 12px;
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+
+	.ws-clip-sec {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+	}
+
+	.ws-clip-sec--sep {
+		padding-top: 10px;
+		border-top: 1px solid var(--hk-hairline);
+	}
+
+	.ws-clip-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 6px;
+	}
+
+	.ws-clip-label {
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--hk-text-2);
+	}
+
+	.ws-clip-close {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 30px;
+		height: 30px;
+		border: 0;
+		border-radius: 6px;
+		background: transparent;
+		color: var(--hk-text-3);
+		font-size: 16px;
+		cursor: pointer;
+	}
+
+	.ws-clip-close:hover {
+		background: var(--hk-hover);
+		color: var(--hk-text);
+	}
+
+	.ws-clip-ta {
+		width: 100%;
+		box-sizing: border-box;
+		padding: 8px 10px;
+		border: 1px solid var(--hk-border);
+		border-radius: 6px;
+		background: var(--hk-surface);
+		color: var(--hk-text);
+		font-family: var(--hk-font-mono);
+		font-size: 12px;
+		line-height: 1.45;
+		resize: vertical;
+	}
+
+	.ws-clip-foot {
+		display: flex;
+		justify-content: flex-end;
+	}
+
+	.ws-clip-send-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 30px;
+		padding: 0 12px;
+		border: 1px solid var(--hk-invert-bg);
+		border-radius: 6px;
+		background: var(--hk-invert-bg);
+		color: var(--hk-invert-text);
+		font: inherit;
+		font-size: 12px;
+		font-weight: 500;
+		cursor: pointer;
+	}
+
+	.ws-clip-send-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.ws-clip-out {
+		display: block;
+		max-height: 96px;
+		overflow-y: auto;
+		padding: 8px 10px;
+		border: 1px solid var(--hk-hairline);
+		border-radius: 6px;
+		background: var(--hk-surface-2);
+		color: var(--hk-text);
+		font-size: 12px;
+		line-height: 1.45;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+
+	.ws-clip-empty {
+		margin: 0;
+		font-size: 12px;
+		color: var(--hk-text-3);
+	}
+
+	.ws-browser-stage {
+		position: relative;
+		flex: 1 1 auto;
+		min-height: 0;
+		width: 100%;
+		overflow: hidden;
+		background: var(--hk-code-bg);
+	}
+
+	.ws-browser-canvas {
+		position: absolute;
+		inset: 0;
+		width: 100%;
+		height: 100%;
+		overflow: hidden;
+	}
+
+	/* Ensure noVNC inner container and canvas scale cleanly within full width without right-edge cropping */
+	.ws-browser-canvas :global(> div) {
+		width: 100% !important;
+		height: 100% !important;
+		max-width: 100% !important;
+		overflow: hidden !important;
+	}
+
+	.ws-browser-canvas :global(canvas) {
+		max-width: 100% !important;
+		max-height: 100% !important;
+		object-fit: contain;
+	}
+
+	.ws-browser-state-card {
+		position: absolute;
+		inset: 0;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		padding: 24px;
+		background: var(--ws-canvas-bg);
+	}
+
+	.ws-state-card-inner {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 8px;
+		max-width: 300px;
+		padding: 24px 20px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: 10px;
+		background: var(--ws-panel-card-bg);
+		text-align: center;
+	}
+
+	.ws-state-icon {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 36px;
+		height: 36px;
+		border-radius: 999px;
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-2);
+		margin-bottom: 2px;
+	}
+
+	.ws-state-dot {
+		width: 10px;
+		height: 10px;
+		border-radius: 999px;
+		background: var(--hk-text-3);
+	}
+
+	.ws-state-title {
+		margin: 0;
+		font-size: 14px;
+		font-weight: 600;
+		color: var(--hk-text);
+	}
+
+	.ws-state-sub {
+		margin: 0 0 6px;
+		font-size: 13px;
+		color: var(--hk-text-3);
+	}
+
+	.ws-state-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 30px;
+		padding: 0 14px;
+		border: 1px solid var(--hk-invert-bg);
+		border-radius: 6px;
+		background: var(--hk-invert-bg);
+		color: var(--hk-invert-text);
+		font: inherit;
+		font-size: 13px;
+		font-weight: 500;
+		cursor: pointer;
+	}
+
+	.ws-state-btn:hover:not(:disabled) {
+		opacity: 0.9;
+	}
+
+	.ws-state-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.ws-browser-overlay {
+		position: absolute;
+		inset: 0;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		justify-content: center;
+		gap: 10px;
+		padding: 20px;
+		background: var(--hk-code-bg);
+		text-align: center;
+	}
+
+	.ws-browser-status {
+		margin: 0;
+		font-size: 13px;
+		color: var(--hk-code-muted);
+	}
+
+	.ws-dark-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 30px;
+		padding: 0 14px;
+		border: 1px solid var(--hk-code-border);
+		border-radius: 6px;
+		background: transparent;
+		color: var(--hk-code-text);
+		font: inherit;
+		font-size: 12px;
+		font-weight: 500;
+		cursor: pointer;
+	}
+
+	.ws-dark-btn:hover {
+		background: var(--hk-code-border);
+	}
+
+	@media (max-width: 767.98px) {
+		.ws-browser-header {
+			min-height: 52px;
+			height: 52px;
+			padding: 0 8px;
+			gap: 6px;
+		}
+
+		.ws-browser-head-left {
+			flex: 0 1 auto;
+		}
+
+		.ws-browser-actions {
+			gap: 6px;
+		}
+
+		.ws-control-pill {
+			box-sizing: border-box;
+			min-width: 44px;
+			min-height: 44px;
+			height: 44px;
+			padding: 0 12px;
+			font-size: 13px;
+		}
+
+		.ws-btext-btn {
+			box-sizing: border-box;
+			min-width: 44px;
+			min-height: 44px;
+			height: 44px;
+			padding: 0 10px;
+			border-color: var(--ws-border-soft);
+			background: var(--ws-elevated-bg);
+			color: var(--ws-ink);
+			font-size: 13px;
+		}
+
+		.ws-ask-btn {
+			box-sizing: border-box;
+			min-width: 44px;
+			min-height: 44px;
+			height: 44px;
+			padding: 0 10px;
+			border-color: var(--ws-border-soft);
+			background: var(--ws-elevated-bg);
+			color: var(--ws-ink);
+			font-size: 13px;
+		}
+
+		.ws-bicon,
+		.ws-clip-close {
+			box-sizing: border-box;
+			min-width: 44px;
+			min-height: 44px;
+			width: 44px;
+			height: 44px;
+			border-color: var(--ws-border-soft);
+			background: var(--ws-elevated-bg);
+			color: var(--ws-ink-2);
+		}
+
+		.ws-clip-ta {
+			font-size: 16px;
+		}
+
+		.ws-state-btn,
+		.ws-dark-btn,
+		.ws-clip-send-btn {
+			box-sizing: border-box;
+			min-height: 44px;
+			height: 44px;
+			font-size: 13px;
+		}
+	}
+
+	@media (max-width: 479.98px) {
+		.ws-browser-actions {
+			gap: 4px;
+		}
+		.ws-control-pill {
+			padding: 0 10px;
+		}
+		.ws-clip-btn-label {
+			display: none;
+		}
+		.ws-btext-btn {
+			width: 44px;
+			padding: 0;
+		}
+	}
+</style>

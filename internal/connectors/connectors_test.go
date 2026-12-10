@@ -130,6 +130,53 @@ func TestMessagesAreTheProposalsWords(t *testing.T) {
 	}
 }
 
+func TestMessageForAndScopeHelp(t *testing.T) {
+	// Coolify has a single preset ("full"), so MessageFor keeps Message unchanged.
+	if got, want := connectors.MessageFor(connectors.KindCoolify, connectors.ErrNoGrant, "coolify", ""), connectors.Message(connectors.ErrNoGrant, "coolify", ""); got != want {
+		t.Fatalf("coolify: %q, want %q", got, want)
+	}
+	// GitHub, AWS, and Cloudflare surface --scope and narrow scope syntax.
+	for _, tc := range []struct {
+		kind connectors.Kind
+		name string
+		code string
+		want []string
+	}{
+		{connectors.KindGitHub, "github", connectors.ErrNoGrant, []string{"repose-ask --grant github --scope <scope>", "repo:<read|edit>:<owner/repo>", "presets: viewer, editor"}},
+		{connectors.KindAWS, "aws", connectors.ErrNoGrant, []string{"repose-ask --grant aws --scope <scope>", "s3:<read|edit>[:<bucket[/prefix]>]", "presets: viewer, editor"}},
+		{connectors.KindCloudflare, "cloudflare", connectors.ErrGrantEnded, []string{"Ask again: repose-ask --grant cloudflare --scope <scope>", "dns:<read|edit>[:<zone>]", "workers:<read|edit>"}},
+		{connectors.KindGrafana, "grafana", connectors.ErrNoGrant, []string{"repose-ask --grant grafana --scope <scope>", "presets: viewer, editor"}},
+	} {
+		got := connectors.MessageFor(tc.kind, tc.code, tc.name, "")
+		for _, sub := range tc.want {
+			if !strings.Contains(got, sub) {
+				t.Errorf("%s/%s: %q missing %q", tc.kind, tc.code, got, sub)
+			}
+		}
+	}
+	// GitHubRepoMessage names the exact repository when valid.
+	if got := connectors.GitHubRepoMessage(connectors.ErrNoGrant, "github", "Heracraft/repose"); !strings.Contains(got, "--scope repo:edit:Heracraft/repose") || !strings.Contains(got, "repo:read:Heracraft/repose") {
+		t.Fatalf("GitHubRepoMessage no_grant: %q", got)
+	}
+	if got := connectors.GitHubRepoMessage(connectors.ErrGrantEnded, "github", "Heracraft/repose"); !strings.Contains(got, "Ask again for Heracraft/repose") || !strings.Contains(got, "--scope repo:edit:Heracraft/repose") {
+		t.Fatalf("GitHubRepoMessage grant_ended: %q", got)
+	}
+	if got := connectors.GitHubRepoMessage(connectors.ErrNoGrant, "github", ""); !strings.Contains(got, "repo:<read|edit>:<owner/repo>") {
+		t.Fatalf("GitHubRepoMessage empty repo fallback: %q", got)
+	}
+	// GitHubRepoOfGitPath extracts owner/repo cleanly.
+	for in, want := range map[string]string{
+		"/Heracraft/repose.git/info/refs":         "Heracraft/repose",
+		"/Heracraft/repose-internal/git-receive":  "Heracraft/repose-internal",
+		"/only-owner":                             "",
+		"/../escape.git/info/refs":                "",
+	} {
+		if got := connectors.GitHubRepoOfGitPath(in); got != want {
+			t.Errorf("GitHubRepoOfGitPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestOAuthPaths(t *testing.T) {
 	for _, p := range []string{"/.well-known/oauth-protected-resource/mcp", "/mcp/.well-known/oauth-authorization-server", "/.well-known/openid-configuration", "/register", "/authorize", "/token/"} {
 		if !connectors.OAuthPath(p) {

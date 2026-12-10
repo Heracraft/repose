@@ -60,6 +60,9 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "DELETE /v1/hosts/{id}", a(s.deleteHost))
 	s.route(m, "POST /v1/hosts/{id}/restart", a(s.restartHost))
 	s.route(m, "GET /v1/hosts/{id}/ops/{op_id}", a(s.getHostOp))
+	// The owner's update hold (DECISIONS I-2066).
+	s.route(m, "PUT /v1/hosts/{id}/update-hold", a(s.setUpdateHold))
+	s.route(m, "DELETE /v1/hosts/{id}/update-hold", a(s.clearUpdateHold))
 	// Projects
 	s.route(m, "GET /v1/projects", a(s.listProjects))
 	s.route(m, "POST /v1/projects", a(s.createProject))
@@ -115,6 +118,18 @@ func (s *Server) registerUserRoutes() {
 	// the project, and the handler resolves nothing a caller chose.
 	s.route(m, "POST /v1/projects/{id}/browser/view", a(s.limitedMint(s.mintBrowserView)))
 	s.route(m, "GET /v1/browser/stream", s.browserStream)
+	// Hosted Workspace proxy, stream tickets and Option A1 app previews
+	// (DECISIONS I-2083, I-2087). The two stream routes carry no project id:
+	// the cookie ticket names the project.
+	s.route(m, "POST /v1/projects/{id}/workspace/stream-ticket", a(s.mintWorkspaceStreamTicket))
+	s.route(m, "GET /v1/projects/{id}/workspace/{path...}", a(s.proxyWorkspace))
+	s.route(m, "POST /v1/projects/{id}/workspace/{path...}", a(s.proxyWorkspace))
+	s.route(m, "PUT /v1/projects/{id}/workspace/{path...}", a(s.proxyWorkspace))
+	s.route(m, "PATCH /v1/projects/{id}/workspace/{path...}", a(s.proxyWorkspace))
+	s.route(m, "DELETE /v1/projects/{id}/workspace/{path...}", a(s.proxyWorkspace))
+	s.route(m, "GET /v1/workspace/stream/events", s.workspaceStreamEvents)
+	s.route(m, "GET /v1/workspace/stream/pty", s.workspaceStreamPTY)
+	s.route(m, "POST /v1/projects/{id}/preview/mint", a(s.mintPreview))
 	// Snapshots
 	s.route(m, "GET /v1/snapshots", a(s.listAllSnapshots))
 	s.route(m, "GET /v1/projects/{id}/snapshots", a(s.listSnapshots))
@@ -147,6 +162,9 @@ func (s *Server) registerUserRoutes() {
 	// page's count and needs no token.
 	s.route(m, "POST /v1/billing/waitlist", a(s.billingWaitlist))
 	s.route(m, "GET /v1/public/seats", s.publicSeats)
+	// The signed hostd rollout channel every owned host reads, no token
+	// (DECISIONS I-2064).
+	s.route(m, "GET /v1/public/hostd-channel", s.publicHostdChannel)
 	// Polar authenticates itself with the Standard Webhooks headers, so the
 	// webhook carries no bearer token.
 	s.route(m, "POST /v1/billing/webhook", s.billingWebhook)

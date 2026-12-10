@@ -9,7 +9,7 @@
 #                                         git_sha, sizes, sha256 of each file
 #   <out>/<version>/<arch>/SHA256SUMS
 #
-# guestd and repose-hook are built from this checkout (CGO_ENABLED=0) and
+# guestd, repose-hook and repose-workspace are built from this checkout (CGO_ENABLED=0) and
 # stamped with its git SHA. The root is exported with buildx's tar output,
 # so no image is loaded into the Docker daemon.
 #
@@ -87,8 +87,8 @@ for arch in "${archs[@]}"; do
   rm -rf "$work" "$dest"
   mkdir -p "$work/bin" "$dest"
 
-  echo "== $arch: guestd and repose-hook ($sha)"
-  for b in guestd repose-hook; do
+  echo "== $arch: guestd, repose-hook and repose-workspace ($sha)"
+  for b in guestd repose-hook repose-workspace; do
     (cd "$repo" && CGO_ENABLED=0 GOOS=linux GOARCH=$arch \
       go build -trimpath -ldflags "-s -w -X main.version=$version+$sha" -o "$work/bin/$b" "./cmd/$b")
   done

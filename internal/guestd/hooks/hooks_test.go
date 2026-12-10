@@ -332,6 +332,44 @@ func TestPromptClosesTheCallersQuestions(t *testing.T) {
 	}
 }
 
+// TestPromptLeavesAGrantAskOpen (I-2068): a prompt closes the agent's
+// plain question as terminal and leaves its grant question open, since
+// nothing typed in a terminal grants access. Both prompt paths: a
+// window's agent, and an agent with no terminal.
+func TestPromptLeavesAGrantAskOpen(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"window", `{"agent":"claude","kind":"prompt","summary":"go ahead","window":"claude"}`},
+		{"windowless", `{"agent":"claude","kind":"prompt","summary":"go ahead"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec, c := newHookServer(t, nil)
+			if tc.name == "window" {
+				s.SetProcRoot(fakeProc(t))
+			} else {
+				s.SetProcRoot(desktopProc(t))
+				s.SetAgentSink((&agentRecorder{}).sink)
+			}
+			store := questions.New(t.TempDir(), func(questions.Question) {}, quietLog(), nil)
+			s.EnableAsk(store, rec.sink)
+			plain, _ := store.Open("claude", "claude", "300:777", "which branch?", nil, 0)
+			grant, _, err := store.OpenAsk(questions.Question{Agent: "claude", Window: "claude", AgentProc: "300:777",
+				Text: "read the issues", Grant: "github"}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp := post(t, c, tc.body); resp.StatusCode != http.StatusNoContent {
+				t.Fatalf("status = %d", resp.StatusCode)
+			}
+			if got, _ := store.Get(plain.ID); got.State != questions.StateCancelled || got.Reason != questions.ReasonTerminal {
+				t.Fatalf("plain question = %+v, want cancelled as terminal", got)
+			}
+			if got, _ := store.Get(grant.ID); !got.Open() {
+				t.Fatalf("grant question = state %q reason %q, want open", got.State, got.Reason)
+			}
+		})
+	}
+}
+
 // TestPromptFallsBackToTheWindow: with no agent ancestor, a prompt closes
 // the questions asked from its window.
 func TestPromptFallsBackToTheWindow(t *testing.T) {

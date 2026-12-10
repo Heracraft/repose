@@ -536,6 +536,13 @@ var statusOf = map[string]int{
 	"menu_stale": http.StatusConflict,
 	// Polar failed a checkout (I-1928).
 	"payments_down": http.StatusBadGateway,
+	// Hosted Workspace and Option A1 previews (I-2083, I-2087).
+	"workspace_expired":     http.StatusUnauthorized,
+	"machine_not_running":   http.StatusConflict,
+	"workspace_busy":        http.StatusConflict,
+	"workspace_unavailable": http.StatusServiceUnavailable,
+	"workspace_capacity":    http.StatusServiceUnavailable,
+	"preview_unconfigured":  http.StatusServiceUnavailable,
 }
 
 func errf(code, format string, args ...any) *apiError {
@@ -689,9 +696,9 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The unsubscribe and reply links carry their own signed token, and
 	// Slack's calls its signature (I-1800); the
 	// public seats count (I-290) has none.
-	// The view's stream route is authenticated by its cookie ticket and
-	// not by a bearer token (I-1216), like the signed-token links above.
-	if !strings.HasPrefix(r.URL.Path, "/v1/internal/") && !strings.HasPrefix(r.URL.Path, "/v1/public/") && r.URL.Path != "/v1/notify/unsubscribe" && r.URL.Path != "/v1/questions/reply" && r.URL.Path != "/v1/browser/stream" && !strings.HasPrefix(r.URL.Path, "/v1/slack/") {
+	// The view's stream route and workspace stream routes are authenticated by
+	// their cookie tickets and not by a bearer token (I-1216, I-2083).
+	if !strings.HasPrefix(r.URL.Path, "/v1/internal/") && !strings.HasPrefix(r.URL.Path, "/v1/public/") && r.URL.Path != "/v1/notify/unsubscribe" && r.URL.Path != "/v1/questions/reply" && r.URL.Path != "/v1/browser/stream" && r.URL.Path != "/v1/workspace/stream/events" && r.URL.Path != "/v1/workspace/stream/pty" && !strings.HasPrefix(r.URL.Path, "/v1/slack/") {
 		u, tok, ok := f.authenticate(r, pattern)
 		if bearer := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")); strings.HasPrefix(bearer, "rpt_") {
 			// The api's own bearer (I-1314): the row says who, the policy
@@ -826,6 +833,9 @@ func (f *Fake) register() {
 	f.handle("POST /v1/hosts", f.createHost)
 	f.handle("DELETE /v1/hosts/{id}", f.deleteHost)
 	f.handle("POST /v1/hosts/{id}/restart", f.restartHost)
+	f.handle("PUT /v1/hosts/{id}/update-hold", f.setUpdateHold)
+	f.handle("DELETE /v1/hosts/{id}/update-hold", f.clearUpdateHold)
+	f.handle("GET /v1/public/hostd-channel", f.hostdChannel)
 	f.handle("GET /v1/hosts/{id}/ops/{op_id}", f.getHostOp)
 	f.handle("GET /v1/projects", f.listProjects)
 	f.handle("POST /v1/projects", f.createProject)
@@ -878,6 +888,16 @@ func (f *Fake) register() {
 	// carries no project id: the ticket names the project.
 	f.handle("POST /v1/projects/{id}/browser/view", f.mintBrowserView)
 	f.handle("GET /v1/browser/stream", f.browserStream)
+	// Hosted Workspace and Option A1 app previews (DECISIONS I-2083, I-2087).
+	f.handle("POST /v1/projects/{id}/workspace/stream-ticket", f.mintWorkspaceStreamTicket)
+	f.handle("GET /v1/projects/{id}/workspace/{path...}", f.proxyWorkspace)
+	f.handle("POST /v1/projects/{id}/workspace/{path...}", f.proxyWorkspace)
+	f.handle("PUT /v1/projects/{id}/workspace/{path...}", f.proxyWorkspace)
+	f.handle("PATCH /v1/projects/{id}/workspace/{path...}", f.proxyWorkspace)
+	f.handle("DELETE /v1/projects/{id}/workspace/{path...}", f.proxyWorkspace)
+	f.handle("GET /v1/workspace/stream/events", f.workspaceStreamEvents)
+	f.handle("GET /v1/workspace/stream/pty", f.workspaceStreamPTY)
+	f.handle("POST /v1/projects/{id}/preview/mint", f.mintPreview)
 	f.handle("GET /v1/internal/webhook-routes", f.internalWebhookRoutes)
 	f.handle("POST /v1/internal/webhook-start", f.internalWebhookStart)
 	f.handle("POST /v1/internal/webhook-deliveries", f.internalWebhookDeliveries)

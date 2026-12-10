@@ -54,6 +54,12 @@ var files = []file{
 	{"host/bin/repose-snapshots-volume", "/usr/local/lib/repose/repose-snapshots-volume", 0o755},
 	{"host/systemd/repose-zram.service", "/etc/systemd/system/repose-zram.service", 0o644},
 	{"host/systemd/repose-snapshots-volume.service", "/etc/systemd/system/repose-snapshots-volume.service", 0o644},
+	// The updater, its unit and the channel key (DECISIONS I-2063,
+	// I-2064): a host installed before them gets the rollback and the
+	// channel at its first start on a hostd that carries them.
+	{"host/bin/repose-hostd-update", "/usr/local/lib/repose/repose-hostd-update", 0o755},
+	{"host/systemd/repose-hostd-update.service", "/etc/systemd/system/repose-hostd-update.service", 0o644},
+	{"host/etc/repose/channel.pub", "/etc/repose/channel.pub", 0o644},
 }
 
 // units are enabled and started once their files are in place: the
@@ -114,6 +120,14 @@ func (e *Ensurer) Ensure(ctx context.Context) (Result, error) {
 			return res, fmt.Errorf("host file %s: %w", f.src, err)
 		}
 		dst := e.path(f.dst)
+		// Never overwrite an already-installed channel public key with
+		// the comment-only placeholder (e.g., a lab key or a host rolled
+		// back to an older hostd before a key existed).
+		if f.dst == "/etc/repose/channel.pub" && !bytes.Contains(want, []byte("BEGIN PUBLIC KEY")) {
+			if have, err := os.ReadFile(dst); err == nil && bytes.Contains(have, []byte("BEGIN PUBLIC KEY")) {
+				continue
+			}
+		}
 		if have, err := os.ReadFile(dst); err == nil && bytes.Equal(have, want) {
 			if st, err := os.Stat(dst); err == nil && st.Mode().Perm() == f.mode {
 				continue

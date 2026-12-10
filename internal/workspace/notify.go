@@ -1,0 +1,321 @@
+package workspace
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	notifyTurnMinDuration = 15 * time.Second
+	presenceCheckTimeout  = 2 * time.Second
+	presenceCacheTTL      = 30 * time.Second
+	notifyRateLimitWindow = 60 * time.Second
+	notifyExecTimeout     = 5 * time.Second
+	notifyRateMapMaxAge   = 10 * time.Minute
+)
+
+type persistedWorkspacePrefs struct {
+	Machines map[string]MachinePreferences `json:"machines"`
+}
+
+// WorkspaceNotifier gates and dispatches privacy-safe away notifications via
+// `repose-presence` and `repose-notify`. It never includes prompts, commands,
+// terminal output, file paths, or secrets in notification arguments.
+type WorkspaceNotifier struct {
+	prefsPath            string
+	nowFn                func() time.Time
+	presenceFn           func(ctx context.Context) (string, error)
+	notifyFn             func(ctx context.Context, args []string) error
+	channelsConfiguredFn func() bool
+
+	mu              sync.Mutex
+	prefs           map[string]MachinePreferences
+	cachedPresence  string
+	cachedAt        time.Time
+	hasPresence     bool
+	lastSentByKey   map[string]time.Time
+	lastRateCleanup time.Time
+}
+
+// DefaultWorkspacePrefsPath returns ~/.repose/workspace-prefs.json when a home
+// directory is available, or empty string otherwise.
+func DefaultWorkspacePrefsPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".repose", "workspace-prefs.json")
+}
+
+// NewWorkspaceNotifier creates a WorkspaceNotifier. If prefsPath is non-empty,
+// existing per-machine preferences are loaded from disk and saved on updates.
+func NewWorkspaceNotifier(prefsPath string) *WorkspaceNotifier {
+	n := &WorkspaceNotifier{
+		prefsPath:     strings.TrimSpace(prefsPath),
+		nowFn:         time.Now,
+		presenceFn:    defaultPresenceCheck,
+		notifyFn:      defaultNotifyExec,
+		prefs:         make(map[string]MachinePreferences),
+		lastSentByKey: make(map[string]time.Time),
+	}
+	if n.prefsPath != "" {
+		n.loadPrefsLocked()
+	}
+	return n
+}
+
+// GetPreferences returns the stored preferences for machine (default NotifyWhenAway=false).
+func (n *WorkspaceNotifier) GetPreferences(machine string) MachinePreferences {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.prefs[machine]
+}
+
+// NotifyWhenAway reports whether away notifications are enabled for machine.
+func (n *WorkspaceNotifier) NotifyWhenAway(machine string) bool {
+	return n.GetPreferences(machine).NotifyWhenAway
+}
+
+// SetChannelsConfiguredFn overrides the channel-availability check (thread-safe; used in tests).
+func (n *WorkspaceNotifier) SetChannelsConfiguredFn(fn func() bool) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.channelsConfiguredFn = fn
+	n.mu.Unlock()
+}
+
+// ChannelsConfigured reports whether `repose-notify` is available on this host.
+func (n *WorkspaceNotifier) ChannelsConfigured() bool {
+	configured, _ := n.channelsConfiguredWithOverride()
+	return configured
+}
+
+func (n *WorkspaceNotifier) channelsConfiguredWithOverride() (configured bool, overridden bool) {
+	if n != nil {
+		n.mu.Lock()
+		fn := n.channelsConfiguredFn
+		n.mu.Unlock()
+		if fn != nil {
+			return fn(), true
+		}
+	}
+	_, err := exec.LookPath("repose-notify")
+	return err == nil, false
+}
+
+// SetNotifyWhenAway updates and optionally persists the notify_when_away preference.
+func (n *WorkspaceNotifier) SetNotifyWhenAway(machine string, enabled bool) (MachinePreferences, error) {
+	if !isSafeSlug(machine) {
+		return MachinePreferences{}, errors.New("invalid machine slug")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	p := n.prefs[machine]
+	p.NotifyWhenAway = enabled
+	n.prefs[machine] = p
+	if n.prefsPath != "" {
+		if err := n.savePrefsLocked(); err != nil {
+			return p, err
+		}
+	}
+	return p, nil
+}
+
+// NotifyTurnDone sends an away notification when a turn finishes after at least 15s.
+// It returns (true, nil) when a notification was dispatched, or (false, nil) when
+// suppressed by preference, duration, presence, or rate-limit rules.
+func (n *WorkspaceNotifier) NotifyTurnDone(ctx context.Context, machine, threadID string, dur time.Duration) (bool, error) {
+	if dur < notifyTurnMinDuration {
+		return false, nil
+	}
+	safeMachine := sanitizeNotifyMachine(machine)
+	if safeMachine == "" {
+		return false, nil
+	}
+	msg := fmt.Sprintf("Repose Workspace: %s finished a run", safeMachine)
+	return n.dispatchIfEligible(ctx, machine, threadID, []string{"--done", msg})
+}
+
+// NotifyApprovalNeeded sends an away notification when a thread pauses for approval.
+// Zero tenant content (prompts, commands, secrets, or arbitrary kind text) is ever passed.
+func (n *WorkspaceNotifier) NotifyApprovalNeeded(ctx context.Context, machine, threadID, kind string) (bool, error) {
+	_ = kind // Never interpolate caller-supplied kind text into notifications.
+	safeMachine := sanitizeNotifyMachine(machine)
+	if safeMachine == "" {
+		return false, nil
+	}
+	msg := fmt.Sprintf("Repose Workspace: %s needs approval", safeMachine)
+	return n.dispatchIfEligible(ctx, machine, threadID, []string{msg})
+}
+
+func (n *WorkspaceNotifier) dispatchIfEligible(ctx context.Context, machine, threadID string, args []string) (bool, error) {
+	if !n.NotifyWhenAway(machine) {
+		return false, nil
+	}
+	if !n.isAway(ctx) {
+		return false, nil
+	}
+
+	rateKey := machine + "\x00" + threadID
+	now := n.now()
+
+	n.mu.Lock()
+	if last, ok := n.lastSentByKey[rateKey]; ok && now.Sub(last) < notifyRateLimitWindow {
+		n.mu.Unlock()
+		return false, nil
+	}
+	n.lastSentByKey[rateKey] = now
+	n.pruneRateMapLocked(now)
+	notifyFn := n.notifyFn
+	n.mu.Unlock()
+
+	if notifyFn == nil {
+		return false, nil
+	}
+	if err := notifyFn(ctx, args); err != nil {
+		// Release the rate-limit slot on failure so a subsequent real event can retry.
+		n.mu.Lock()
+		if cur, ok := n.lastSentByKey[rateKey]; ok && cur.Equal(now) {
+			delete(n.lastSentByKey, rateKey)
+		}
+		n.mu.Unlock()
+		return false, err
+	}
+	return true, nil
+}
+
+func (n *WorkspaceNotifier) isAway(ctx context.Context) bool {
+	now := n.now()
+
+	n.mu.Lock()
+	if n.hasPresence && now.Sub(n.cachedAt) < presenceCacheTTL {
+		away := n.cachedPresence == "away"
+		n.mu.Unlock()
+		return away
+	}
+	presenceFn := n.presenceFn
+	n.mu.Unlock()
+
+	if presenceFn == nil {
+		return false
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, presenceCheckTimeout)
+	defer cancel()
+
+	status, err := presenceFn(pctx)
+	normalized := strings.ToLower(strings.TrimSpace(status))
+	if err != nil {
+		// Fail closed (treat as not away) so transient presence failures never spam.
+		return false
+	}
+	if normalized != "away" && normalized != "attached" {
+		normalized = "attached"
+	}
+
+	n.mu.Lock()
+	n.cachedPresence = normalized
+	n.cachedAt = n.now()
+	n.hasPresence = true
+	n.mu.Unlock()
+
+	return normalized == "away"
+}
+
+func (n *WorkspaceNotifier) pruneRateMapLocked(now time.Time) {
+	if !n.lastRateCleanup.IsZero() && now.Sub(n.lastRateCleanup) < notifyRateMapMaxAge {
+		return
+	}
+	n.lastRateCleanup = now
+	for k, ts := range n.lastSentByKey {
+		if now.Sub(ts) >= notifyRateMapMaxAge {
+			delete(n.lastSentByKey, k)
+		}
+	}
+}
+
+func (n *WorkspaceNotifier) now() time.Time {
+	if n.nowFn != nil {
+		return n.nowFn()
+	}
+	return time.Now()
+}
+
+func (n *WorkspaceNotifier) loadPrefsLocked() {
+	raw, err := os.ReadFile(n.prefsPath)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return
+	}
+	var doc persistedWorkspacePrefs
+	if json.Unmarshal(raw, &doc) != nil || doc.Machines == nil {
+		return
+	}
+	for slug, p := range doc.Machines {
+		if isSafeSlug(slug) {
+			n.prefs[slug] = p
+		}
+	}
+}
+
+func (n *WorkspaceNotifier) savePrefsLocked() error {
+	dir := filepath.Dir(n.prefsPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create prefs dir: %w", err)
+	}
+	doc := persistedWorkspacePrefs{
+		Machines: n.prefs,
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	tmp := n.prefsPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("write prefs temp file: %w", err)
+	}
+	if err := os.Rename(tmp, n.prefsPath); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("commit prefs file: %w", err)
+	}
+	return nil
+}
+
+func sanitizeNotifyMachine(machine string) string {
+	machine = strings.TrimSpace(machine)
+	if !isSafeSlug(machine) {
+		return ""
+	}
+	return machine
+}
+
+func defaultPresenceCheck(ctx context.Context) (string, error) {
+	out, err := exec.CommandContext(ctx, "repose-presence").Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func defaultNotifyExec(ctx context.Context, args []string) error {
+	nctx, cancel := context.WithTimeout(ctx, notifyExecTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(nctx, "repose-notify", args...)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	return cmd.Run()
+}

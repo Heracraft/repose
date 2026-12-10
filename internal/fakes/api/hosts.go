@@ -172,6 +172,12 @@ type OwnedHost struct {
 	// CanRestart is a host that parks its machines before a restart, so
 	// the dashboard offers Restart (I-1690).
 	CanRestart bool `json:"can_restart,omitempty"`
+	// HostdVersion and LastUpdate report the host's hostd release and
+	// updater outcome (I-2065).
+	HostdVersion string            `json:"hostd_version,omitempty"`
+	LastUpdate   *HostUpdateReport `json:"last_update,omitempty"`
+	// UpdateHoldUntil is the owner's hold on new hostd releases (I-2066).
+	UpdateHoldUntil *time.Time `json:"update_hold_until,omitempty"`
 	// RestartingSince is set while the host restarts through repose
 	// (I-1690 amendment).
 	RestartingSince *time.Time `json:"restarting_since,omitempty"`
@@ -215,6 +221,8 @@ type ownedHostRec struct {
 	// diskBytes and diskFree are its disk pool (SetOwnedHostDisk); 0
 	// diskBytes is a host that has not said.
 	diskBytes, diskFree int64
+	// noHold is a host whose hostd does not name update_hold (I-2066).
+	noHold bool
 }
 
 // SetOwnedHostOldHostd makes the account's live host called name one

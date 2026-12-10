@@ -278,10 +278,11 @@ func prefetchUnpackScript(plan *prefetchPlan) string {
 }
 
 // resendKeeps reports whether a payload entry is sent again when the
-// fetches fell short: the bundles, which are made anew against what the
-// guest fetched. The rest of the first payload is kept on the guest.
+// fetches fell short: the bundles (or shallow tip pack), which are made
+// anew against what the guest fetched. The rest of the first payload is
+// kept on the guest.
 func resendKeeps(name string) bool {
-	if name == "bundle" {
+	if name == "bundle" || name == "shallow.pack" {
 		return true
 	}
 	rest, ok := strings.CutPrefix(name, "sub/")
@@ -300,8 +301,11 @@ func resendKeeps(name string) bool {
 // the fetches, their results as #pf lines, and the check that every
 // commit the apply needs is there. When one is missing it prints
 // #needfull and what the guest has (#pftips sections) and exits before
-// the checkout is touched.
-func prefetchJoinScript(plan *prefetchPlan, carryScript string, topBundle bool, subBundles map[int]bool) string {
+// the checkout is touched. topBundlePath names the superproject bundle
+// ("$t/bundle" or a staged upload path); topShallow is true when the
+// superproject is unpacked from a tip-first shallow pack rather than a
+// git bundle (I-2084).
+func prefetchJoinScript(plan *prefetchPlan, carryScript string, topBundle bool, topBundlePath string, topShallow bool, subBundles map[int]bool) string {
 	var b strings.Builder
 	b.WriteString(carryJoinFn)
 	if carryScript != "" {
@@ -322,8 +326,16 @@ func prefetchJoinScript(plan *prefetchPlan, carryScript string, topBundle bool, 
 	}
 	b.WriteString("repose_need=\n")
 	for _, r := range plan.repos {
+		if r.sub < 0 && topShallow {
+			// Tip-first shallow pack replaces the failed top fetch and is
+			// indexed right after this join (I-2084).
+			continue
+		}
 		dir := "."
-		bundle := "$t/bundle"
+		bundle := topBundlePath
+		if bundle == "" {
+			bundle = "$t/bundle"
+		}
 		has := topBundle
 		if r.sub >= 0 {
 			dir = "$repose_pf/" + r.key

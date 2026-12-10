@@ -1,0 +1,2542 @@
+package workspace
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	errThreadNotFound   = errors.New("thread not found")
+	errQueuedNotFound   = errors.New("queued message not found")
+	errInvalidTitle     = errors.New("title cannot be empty")
+	errInvalidForkTurn  = errors.New("invalid turn_index for fork")
+	errInvalidRerunTurn = errors.New("invalid turn_index for rerun")
+)
+
+type threadPatch struct {
+	Title      *string
+	Settled    *bool
+	Pinned     *bool
+	Agent      *AgentKind
+	Model      *string
+	Effort     *EffortLevel
+	Worktree   *string
+	Branch     *string
+	AccessMode *AccessMode
+}
+
+type activeRun struct {
+	cancel context.CancelFunc
+	turnID string
+}
+
+type toolApprovalDecision struct {
+	Allow        bool
+	AllowSession bool
+}
+
+type pendingToolApproval struct {
+	approval   PendingApproval
+	toolName   string
+	turnID     string
+	decisionCh chan toolApprovalDecision
+}
+
+// ThreadRunner manages real local transcript integration, interactive thread
+// creation, message queueing/steering/cancellation, live SSE streaming, and
+// demo fleet scenarios.
+type ThreadRunner struct {
+	fleet   *FleetManager
+	gov     *GovernanceManager
+	scanner *TranscriptScanner
+	models  *ModelDiscovery
+	broker  *EventBroker
+	demo    bool
+
+	streamStepDelay time.Duration
+	simulateLocal   bool // test-only hook; always false in production
+
+	mu                  sync.Mutex
+	managed             map[string]*ThreadDetail        // key: machine + "\x00" + threadID
+	patches             map[string]*threadPatch         // key: machine + "\x00" + threadID
+	active              map[string]*activeRun           // key: machine + "\x00" + threadID
+	deleted             map[string]bool                 // key: machine + "\x00" + threadID
+	sessions            map[string]string               // key: machine + "\x00" + threadID -> external CLI session ID
+	forkNext            map[string]bool                 // key: machine + "\x00" + threadID -> pass --fork-session on next resume
+	pendingPriorContext map[string]string               // key: machine + "\x00" + threadID -> concise prior-turns context for next CLI turn after rerun
+	toolApprovals       map[string]*pendingToolApproval // key: machine + "\x00" + approvalID
+	sessionAllowedTools map[string]map[string]bool      // key: machine + "\x00" + threadID -> toolName(lower) -> allowed
+	onTurnDone          func(machine, threadID, title string, dur time.Duration)
+	onApprovalNeeded    func(machine, threadID, kind, target string)
+}
+
+func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *TranscriptScanner, broker *EventBroker, demo bool) *ThreadRunner {
+	var models *ModelDiscovery
+	if scanner != nil && scanner.models != nil {
+		models = scanner.models
+	} else {
+		homeDir := ""
+		if scanner != nil {
+			homeDir = scanner.homeDir
+		}
+		models = NewModelDiscovery(homeDir)
+	}
+	r := &ThreadRunner{
+		fleet:               fleet,
+		gov:                 gov,
+		scanner:             scanner,
+		models:              models,
+		broker:              broker,
+		demo:                demo,
+		streamStepDelay:     180 * time.Millisecond,
+		managed:             make(map[string]*ThreadDetail),
+		patches:             make(map[string]*threadPatch),
+		active:              make(map[string]*activeRun),
+		deleted:             make(map[string]bool),
+		sessions:            make(map[string]string),
+		forkNext:            make(map[string]bool),
+		pendingPriorContext: make(map[string]string),
+		toolApprovals:       make(map[string]*pendingToolApproval),
+		sessionAllowedTools: make(map[string]map[string]bool),
+	}
+	if demo {
+		r.seedDemoThreads()
+	}
+	gov.SetApprovalCallback(r.handleApprovalResolved)
+	return r
+}
+
+// SetNotifyHooks registers optional callbacks invoked when a turn completes or
+// when a running thread blocks waiting for human approval.
+func (r *ThreadRunner) SetNotifyHooks(
+	onDone func(machine, threadID, title string, dur time.Duration),
+	onBlocked func(machine, threadID, kind, target string),
+) {
+	r.mu.Lock()
+	r.onTurnDone = onDone
+	r.onApprovalNeeded = onBlocked
+	r.mu.Unlock()
+}
+
+func (r *ThreadRunner) defaultModel(ctx context.Context, agent AgentKind) string {
+	if r != nil && r.models != nil {
+		return r.models.DefaultModel(ctx, agent)
+	}
+	return defaultModelForAgent(agent)
+}
+
+// Close cancels all in-flight turns cleanly on server shutdown.
+func (r *ThreadRunner) Close() {
+	r.mu.Lock()
+	for k, act := range r.active {
+		if act != nil && act.cancel != nil {
+			act.cancel()
+		}
+		delete(r.active, k)
+	}
+	for k := range r.toolApprovals {
+		delete(r.toolApprovals, k)
+	}
+	r.mu.Unlock()
+}
+
+// IsActive reports whether a turn goroutine is currently executing for (machine, id).
+func (r *ThreadRunner) IsActive(machine, id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.active[threadKey(machine, id)]
+	return ok
+}
+
+func threadKey(machine, id string) string {
+	return machine + "\x00" + id
+}
+
+func (r *ThreadRunner) seedDemoThreads() {
+	now := time.Now().UTC()
+	localSlug := r.fleet.LocalSlug()
+	localRepo := r.fleet.LocalRepo()
+	worktrees := DiscoverWorktrees(context.Background(), localRepo)
+	localWT, localBranch := ResolveWorktreeForPath(localRepo, worktrees)
+	if localWT == "" {
+		localWT = localRepo
+	}
+	if localBranch == "" {
+		localBranch = "main"
+	}
+	claudeDefaultModel := r.models.DefaultModelFast(AgentClaude)
+
+	// 1. Local machine thread waiting on inline AWS connector grant approval ("Needs You").
+	awsApproval := PendingApproval{
+		ID:               "apr-aws-cw",
+		Machine:          localSlug,
+		ThreadID:         "thr-gateway-latency",
+		Kind:             "connector_grant",
+		Connector:        "aws",
+		ProviderKind:     "aws",
+		Scope:            "read-only",
+		ScopeDescription: "Read CloudWatch alarms, metrics, and log groups",
+		DurationS:        14400,
+		Reason:           "Inspect staging CloudWatch alarms for gateway latency spike",
+		Status:           "pending",
+		CreatedAt:        now.Add(-4 * time.Minute).Format(time.RFC3339),
+	}
+	r.managed[threadKey(localSlug, "thr-gateway-latency")] = &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:            "thr-gateway-latency",
+			Machine:       localSlug,
+			Title:         "Investigate staging gateway p99 latency spike",
+			Agent:         AgentClaude,
+			Model:         claudeDefaultModel,
+			Worktree:      localWT,
+			Branch:        localBranch,
+			AccessMode:    AccessSupervised,
+			Bucket:        BucketNeedsYou,
+			Status:        "needs_you",
+			StatusLine:    "Waiting for aws read-only grant",
+			Pinned:        true,
+			DiffAdditions: 12,
+			DiffDeletions: 3,
+			TurnCount:     1,
+			ContextTokens: 34200,
+			OutputTokens:  1180,
+			UpdatedAt:     now.Add(-4 * time.Minute).Format(time.RFC3339),
+		},
+		Turns: []Turn{
+			{
+				ID:         "turn-gw-1",
+				Index:      0,
+				Prompt:     "Staging gateway p99 crossed 680ms after the last deploy. Check the proxy keepalive settings in this repo and verify whether the CloudWatch alarm fired on the staging ALB.",
+				CreatedAt:  now.Add(-5 * time.Minute).Format(time.RFC3339),
+				DurationMs: 8400,
+				Steps: []ToolStep{
+					{
+						ID:         "step-gw-1",
+						Kind:       "read",
+						Label:      "Read internal/gateway/viewrelay.go",
+						FilePath:   "internal/gateway/viewrelay.go",
+						Status:     "ok",
+						DurationMs: 140,
+					},
+					{
+						ID:         "step-gw-2",
+						Kind:       "search",
+						Label:      `Search "IdleConnTimeout"`,
+						Detail:     "IdleConnTimeout",
+						Status:     "ok",
+						DurationMs: 210,
+					},
+					{
+						ID:             "step-gw-subagent",
+						Kind:           "subagent",
+						Label:          "Trace proxy keepalive config and recent deploys",
+						SubagentID:     "sub-gw-explore",
+						SubagentRole:   "explore",
+						SubagentStatus: "ok",
+						Status:         "ok",
+						DurationMs:     1480,
+						Output:         "Confirmed IdleConnTimeout dropped from 120s to 60s in commit 8f31a2b while ResponseHeaderTimeout stayed at 30s.",
+						Substeps: []ToolStep{
+							{
+								ID:         "step-gw-sub-1",
+								Kind:       "read",
+								Label:      "Read internal/gateway/transport.go",
+								FilePath:   "internal/gateway/transport.go",
+								Status:     "ok",
+								DurationMs: 110,
+							},
+							{
+								ID:         "step-gw-sub-2",
+								Kind:       "search",
+								Label:      `Search "MaxIdleConnsPerHost"`,
+								Detail:     "MaxIdleConnsPerHost",
+								Status:     "ok",
+								DurationMs: 165,
+							},
+							{
+								ID:         "step-gw-sub-3",
+								Kind:       "bash",
+								Label:      "Run git log -n 3 --oneline internal/gateway/",
+								Detail:     "git log -n 3 --oneline internal/gateway/",
+								Output:     "8f31a2b gateway: tighten idle conn timeout to 60s\n4c21e09 gateway: emit upstream connect timing metric\n1a90f12 gateway: bump response header timeout to 30s",
+								Status:     "ok",
+								DurationMs: 390,
+							},
+						},
+					},
+					{
+						ID:         "step-gw-3",
+						Kind:       "grant",
+						Label:      "Request aws read-only grant (4h)",
+						Detail:     "Inspect staging CloudWatch alarms for gateway latency spike",
+						Status:     "running",
+						DurationMs: 90,
+					},
+				},
+				AssistantMD:   "The local gateway transport sets `ResponseHeaderTimeout: 30s` and keeps idle connections open for 60s. Before proposing a timeout or pool adjustment, I need temporary `aws` `read-only` access to pull the staging ALB CloudWatch alarm history and target response-time percentiles.",
+				Streaming:     false,
+				EditedFiles:   []string{},
+				ContextTokens: 34200,
+				OutputTokens:  1180,
+				Approval:      &awsApproval,
+			},
+		},
+		Queue:            []QueuedMessage{},
+		PendingApprovals: []PendingApproval{awsApproval},
+	}
+
+	// 2. Frozen machine `billing-api` completed webhook-triggered thread with Turn 0 TriggerOriginCard + Myers diff edit step.
+	stripePayload := `{
+  "id": "evt_1Q9x2KL2eZvKYlo2",
+  "type": "charge.dispute.created",
+  "data": {
+    "object": {
+      "id": "dp_1Q9x2JL2eZvKYlo2",
+      "charge": "ch_3Q9w9AL2eZvKYlo2",
+      "amount": 4900,
+      "currency": "usd",
+      "reason": "duplicate"
+    }
+  }
+}`
+	oldSnippet := `func (h *Handler) HandleDispute(ctx context.Context, evt Event) error {
+	chargeID := evt.Data.ChargeID
+	if err := h.ledger.HoldFunds(ctx, chargeID, evt.Data.Amount); err != nil {
+		return fmt.Errorf("hold funds: %w", err)
+	}
+	return h.notifier.SendDisputeAlert(ctx, chargeID)
+}`
+	newSnippet := `func (h *Handler) HandleDispute(ctx context.Context, evt Event) error {
+	if evt.ID == "" {
+		return fmt.Errorf("missing stripe event id")
+	}
+	key := "dispute:" + evt.ID
+	acquired, err := h.idempotency.Claim(ctx, key)
+	if err != nil {
+		return fmt.Errorf("claim idempotency key %s: %w", key, err)
+	}
+	if !acquired {
+		return nil // duplicate webhook delivery already processed
+	}
+	chargeID := evt.Data.ChargeID
+	if err := h.ledger.HoldFundsWithKey(ctx, key, chargeID, evt.Data.Amount); err != nil {
+		_ = h.idempotency.Release(ctx, key)
+		return fmt.Errorf("hold funds for %s: %w", chargeID, err)
+	}
+	return h.notifier.SendDisputeAlert(ctx, chargeID)
+}`
+
+	r.managed[threadKey("billing-api", "thr-stripe-dispute")] = &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:         "thr-stripe-dispute",
+			Machine:    "billing-api",
+			Title:      "Triage duplicate Stripe dispute webhook replay",
+			Agent:      AgentClaude,
+			Model:      claudeDefaultModel,
+			Worktree:   "/home/dev/billing-api",
+			Branch:     "fix/stripe-dispute-idempotency",
+			AccessMode: AccessSupervised,
+			Bucket:     BucketReady,
+			Status:     "idle",
+			TriggerOrigin: &TriggerOrigin{
+				Kind:           "webhook",
+				Route:          "POST /hooks/stripe",
+				TriggerName:    "stripe-dispute-triage",
+				ReceivedAt:     now.Add(-46 * time.Minute).Format(time.RFC3339),
+				WakeMs:         1840,
+				StatusCode:     200,
+				PayloadPreview: stripePayload,
+			},
+			DiffAdditions: 28,
+			DiffDeletions: 2,
+			TurnCount:     1,
+			ContextTokens: 28400,
+			OutputTokens:  1640,
+			UpdatedAt:     now.Add(-45 * time.Minute).Format(time.RFC3339),
+		},
+		Turns: []Turn{
+			{
+				ID:         "turn-stripe-1",
+				Index:      0,
+				Prompt:     "Stripe retried `charge.dispute.created` for `ch_3Q9w9AL2eZvKYlo2` and triggered a second ledger hold. Add idempotency protection keyed by Stripe event ID and verify with a unit test.",
+				CreatedAt:  now.Add(-46 * time.Minute).Format(time.RFC3339),
+				DurationMs: 19400,
+				Steps: []ToolStep{
+					{
+						ID:         "step-stripe-1",
+						Kind:       "read",
+						Label:      "Read internal/stripe/dispute_handler.go",
+						FilePath:   "internal/stripe/dispute_handler.go",
+						Status:     "ok",
+						DurationMs: 120,
+					},
+					{
+						ID:         "step-stripe-2",
+						Kind:       "edit",
+						Label:      "Edit internal/stripe/dispute_handler.go",
+						FilePath:   "internal/stripe/dispute_handler.go",
+						OldString:  oldSnippet,
+						NewString:  newSnippet,
+						Status:     "ok",
+						DurationMs: 310,
+					},
+					{
+						ID:         "step-stripe-3",
+						Kind:       "bash",
+						Label:      "Run go test ./internal/stripe/...",
+						Detail:     "go test -v ./internal/stripe/...",
+						Output:     "=== RUN   TestHandleDispute\n--- PASS: TestHandleDispute (0.01s)\n=== RUN   TestHandleDisputeIdempotentReplay\n--- PASS: TestHandleDisputeIdempotentReplay (0.01s)\nPASS\nok  \tgithub.com/heracraft/billing-api/internal/stripe\t0.024s",
+						Status:     "ok",
+						DurationMs: 1420,
+					},
+				},
+				AssistantMD:   "Added event-level idempotency to `HandleDispute` in `internal/stripe/dispute_handler.go`.\n\n### Summary\n- Rejects events with an empty `evt.ID` before touching the ledger.\n- Claims `dispute:<event_id>` in the idempotency store and treats replayed deliveries as a clean no-op.\n- Releases the claim if `ledger.HoldFunds` returns a transient error so Stripe retries can recover.\n- Added `TestHandleDisputeIdempotentReplay` and verified all tests pass.",
+				Streaming:     false,
+				EditedFiles:   []string{"internal/stripe/dispute_handler.go", "internal/stripe/dispute_handler_test.go"},
+				ContextTokens: 28400,
+				OutputTokens:  1640,
+			},
+		},
+		Queue:            []QueuedMessage{},
+		PendingApprovals: []PendingApproval{},
+	}
+
+	// 3. Paused machine `prod-monitor` scheduled check thread.
+	r.managed[threadKey("prod-monitor", "thr-monitor-slo")] = &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:         "thr-monitor-slo",
+			Machine:    "prod-monitor",
+			Title:      "Scheduled SLO burn-rate check",
+			Agent:      AgentClaude,
+			Model:      claudeDefaultModel,
+			Worktree:   "/home/dev/prod-monitor",
+			Branch:     "main",
+			AccessMode: AccessSupervised,
+			Bucket:     BucketReady,
+			Status:     "idle",
+			TriggerOrigin: &TriggerOrigin{
+				Kind:           "schedule",
+				Route:          "every 15m",
+				TriggerName:    "slo-burn-check",
+				ReceivedAt:     now.Add(-15 * time.Minute).Format(time.RFC3339),
+				StatusCode:     200,
+				PayloadPreview: `{"window":"15m","target_slo":0.999,"burn_rate":0.42}`,
+			},
+			TurnCount:     1,
+			ContextTokens: 11200,
+			OutputTokens:  420,
+			UpdatedAt:     now.Add(-15 * time.Minute).Format(time.RFC3339),
+		},
+		Turns: []Turn{
+			{
+				ID:         "turn-mon-1",
+				Index:      0,
+				Prompt:     "Run the 15-minute error-budget burn-rate audit against Prometheus and flag any service above 2x.",
+				CreatedAt:  now.Add(-15 * time.Minute).Format(time.RFC3339),
+				DurationMs: 6200,
+				Steps: []ToolStep{
+					{
+						ID:         "step-mon-1",
+						Kind:       "bash",
+						Label:      "Run slo-check --window 15m",
+						Detail:     "go run ./cmd/monitor --window 15m",
+						Output:     "gateway: 0.42x (ok)\napi: 0.31x (ok)\nbilling-api: 0.18x (ok)",
+						Status:     "ok",
+						DurationMs: 920,
+					},
+				},
+				AssistantMD:   "All monitored services are within error budget for the last 15m window:\n\n- `gateway`: `0.42x` burn rate\n- `api`: `0.31x` burn rate\n- `billing-api`: `0.18x` burn rate",
+				Streaming:     false,
+				EditedFiles:   []string{},
+				ContextTokens: 11200,
+				OutputTokens:  420,
+			},
+		},
+		Queue:            []QueuedMessage{},
+		PendingApprovals: []PendingApproval{},
+	}
+}
+
+// ListThreads returns all threads across local transcripts and managed/demo threads.
+func (r *ThreadRunner) ListThreads(ctx context.Context, machineFilter, statusFilter string) []ThreadSummary {
+	localSlug := r.fleet.LocalSlug()
+	worktrees := DiscoverWorktrees(ctx, r.fleet.LocalRepo())
+
+	byKey := make(map[string]ThreadSummary)
+
+	// 1. Scan real local transcripts unless filtered to a non-local machine.
+	if machineFilter == "" || machineFilter == localSlug {
+		for _, sum := range r.scanner.ScanLocalSummaries(localSlug, worktrees, r.fleet.LocalRepo()) {
+			byKey[threadKey(localSlug, sum.ID)] = sum
+		}
+	}
+
+	// 2. Overlay managed threads, user patches, and deletions.
+	r.mu.Lock()
+	for k := range r.deleted {
+		delete(byKey, k)
+	}
+	for k, td := range r.managed {
+		if r.deleted[k] {
+			continue
+		}
+		if machineFilter != "" && td.Machine != machineFilter {
+			continue
+		}
+		sum := td.ThreadSummary
+		byKey[k] = sum
+	}
+	for k, p := range r.patches {
+		if r.deleted[k] {
+			continue
+		}
+		if sum, exists := byKey[k]; exists {
+			applyPatchToSummary(&sum, p)
+			byKey[k] = sum
+		}
+	}
+	r.mu.Unlock()
+
+	// 3. Reconcile pending approvals (governance + live tool_exec) & bucket assignment.
+	out := make([]ThreadSummary, 0, len(byKey))
+	for _, sum := range byKey {
+		approvals := r.approvalsForThread(sum.Machine, sum.ID)
+		hasPending := false
+		for _, a := range approvals {
+			if a.Status == "pending" {
+				hasPending = true
+				break
+			}
+		}
+		if hasPending {
+			sum.Status = "needs_you"
+			sum.Bucket = BucketNeedsYou
+		} else if sum.Settled {
+			sum.Bucket = BucketSettled
+		} else if sum.Status == "working" {
+			sum.Bucket = BucketActive
+		} else {
+			sum.Bucket = BucketReady
+		}
+
+		if statusFilter != "" && sum.Status != statusFilter && string(sum.Bucket) != statusFilter {
+			continue
+		}
+		out = append(out, sum)
+	}
+
+	bucketOrder := map[ThreadBucket]int{
+		BucketNeedsYou: 0,
+		BucketActive:   1,
+		BucketReady:    2,
+		BucketSettled:  3,
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if bucketOrder[out[i].Bucket] != bucketOrder[out[j].Bucket] {
+			return bucketOrder[out[i].Bucket] < bucketOrder[out[j].Bucket]
+		}
+		if out[i].Pinned != out[j].Pinned {
+			return out[i].Pinned
+		}
+		return out[i].UpdatedAt > out[j].UpdatedAt
+	})
+
+	return out
+}
+
+func (r *ThreadRunner) approvalsForThread(machine, threadID string) []PendingApproval {
+	govAps := r.gov.ApprovalsForThread(machine, threadID)
+	r.mu.Lock()
+	var toolAps []PendingApproval
+	for _, pa := range r.toolApprovals {
+		if pa != nil && pa.approval.Machine == machine && pa.approval.ThreadID == threadID {
+			toolAps = append(toolAps, pa.approval)
+		}
+	}
+	r.mu.Unlock()
+	if len(toolAps) == 0 {
+		return govAps
+	}
+	seen := make(map[string]bool, len(govAps)+len(toolAps))
+	merged := make([]PendingApproval, 0, len(govAps)+len(toolAps))
+	for _, a := range govAps {
+		seen[a.ID] = true
+		merged = append(merged, a)
+	}
+	for _, a := range toolAps {
+		if !seen[a.ID] {
+			seen[a.ID] = true
+			merged = append(merged, a)
+		}
+	}
+	return merged
+}
+
+// ActiveCounts returns per-machine active thread counts and global summary counts.
+func (r *ThreadRunner) ActiveCounts(ctx context.Context) (byMachine map[string]int, needsYou int, active int) {
+	threads := r.ListThreads(ctx, "", "")
+	byMachine = make(map[string]int)
+	for _, t := range threads {
+		if t.Settled {
+			continue
+		}
+		switch t.Bucket {
+		case BucketNeedsYou:
+			needsYou++
+		case BucketActive:
+			active++
+			byMachine[t.Machine]++
+		}
+	}
+	return byMachine, needsYou, active
+}
+
+// GetThread loads full thread detail (from managed store or real local transcript).
+func (r *ThreadRunner) GetThread(ctx context.Context, machine, id string) (ThreadDetail, error) {
+	k := threadKey(machine, id)
+
+	r.mu.Lock()
+	if r.deleted[k] {
+		r.mu.Unlock()
+		return ThreadDetail{}, fmt.Errorf("%w: %q on %s", errThreadNotFound, id, machine)
+	}
+	if td, ok := r.managed[k]; ok {
+		cp := cloneThreadDetail(td)
+		r.mu.Unlock()
+		cp.PendingApprovals = r.mergeThreadApprovals(machine, id, cp.PendingApprovals)
+		return normalizeThreadDetail(cp), nil
+	}
+	patch := r.patches[k]
+	r.mu.Unlock()
+
+	if r.fleet.IsLocal(machine) {
+		worktrees := DiscoverWorktrees(ctx, r.fleet.LocalRepo())
+		if detail, ok := r.scanner.LoadLocalDetail(machine, id, worktrees, r.fleet.LocalRepo()); ok {
+			if patch != nil {
+				applyPatchToSummary(&detail.ThreadSummary, patch)
+			}
+			detail.PendingApprovals = r.approvalsForThread(machine, id)
+			return normalizeThreadDetail(detail), nil
+		}
+	}
+
+	return ThreadDetail{}, fmt.Errorf("%w: %q on %s", errThreadNotFound, id, machine)
+}
+
+func (r *ThreadRunner) mergeThreadApprovals(machine, id string, existing []PendingApproval) []PendingApproval {
+	live := r.approvalsForThread(machine, id)
+	seen := make(map[string]bool, len(live)+len(existing))
+	merged := make([]PendingApproval, 0, len(live)+len(existing))
+	for _, a := range live {
+		seen[a.ID] = true
+		merged = append(merged, a)
+	}
+	for _, a := range existing {
+		if a.Kind == "tool_exec" && !seen[a.ID] {
+			seen[a.ID] = true
+			merged = append(merged, a)
+		}
+	}
+	return merged
+}
+
+// CreateThread creates a new interactive thread (and starts streaming if prompt or attachments are set).
+func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req CreateThreadRequest) (ThreadDetail, error) {
+	if !r.fleet.Exists(machine) {
+		return ThreadDetail{}, fmt.Errorf("unknown machine %q", machine)
+	}
+	agent := req.Agent
+	if agent == "" {
+		agent = AgentClaude
+	}
+	model := req.Model
+	if model == "" {
+		model = r.defaultModel(ctx, agent)
+	}
+	effort := normalizeEffort(req.Effort)
+	access := req.AccessMode
+	if access == "" {
+		access = AccessSupervised
+	}
+
+	wtPath := req.Worktree
+	branch := "main"
+	if r.fleet.IsLocal(machine) {
+		worktrees := DiscoverWorktrees(ctx, r.fleet.LocalRepo())
+		wtPath = ResolveWorktreeByNameOrPath(req.Worktree, worktrees, r.fleet.LocalRepo())
+		_, branch = ResolveWorktreeForPath(wtPath, worktrees)
+		if branch == "" {
+			branch = "main"
+		}
+	} else {
+		m, _ := r.fleet.Get(machine)
+		if wtPath == "" {
+			wtPath = m.DefaultRepo
+		}
+		if machine == "billing-api" {
+			branch = "fix/stripe-dispute-idempotency"
+		}
+	}
+
+	id := "thr-" + shortRandHex(6)
+	title := strings.TrimSpace(req.Title)
+	if title == "" && strings.TrimSpace(req.Prompt) != "" {
+		title = cleanThreadTitle(req.Prompt)
+	}
+	if title == "" && len(req.Attachments) > 0 && strings.TrimSpace(req.Attachments[0].Name) != "" {
+		title = cleanThreadTitle(req.Attachments[0].Name)
+	}
+	if title == "" {
+		title = "New thread"
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	td := &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:         id,
+			Machine:    machine,
+			Title:      title,
+			Agent:      agent,
+			Model:      model,
+			Effort:     effort,
+			Worktree:   wtPath,
+			Branch:     branch,
+			AccessMode: access,
+			Bucket:     BucketReady,
+			Status:     "idle",
+			UpdatedAt:  nowStr,
+		},
+		Turns:            []Turn{},
+		Queue:            []QueuedMessage{},
+		PendingApprovals: []PendingApproval{},
+	}
+
+	r.mu.Lock()
+	r.managed[threadKey(machine, id)] = td
+	r.mu.Unlock()
+
+	if strings.TrimSpace(req.Prompt) != "" || len(req.Attachments) > 0 {
+		return r.SendMessage(ctx, machine, id, SendMessageRequest{
+			Text:        strings.TrimSpace(req.Prompt),
+			Mode:        "send",
+			Effort:      effort,
+			Mentions:    req.Mentions,
+			Attachments: req.Attachments,
+		})
+	}
+
+	cp := cloneThreadDetail(td)
+	r.publishThread(cp)
+	return cp, nil
+}
+
+// ForkThread clones turns 0..turn_index (inclusive, defaulting to all turns)
+// into a new managed thread ready for continued work.
+func (r *ThreadRunner) ForkThread(ctx context.Context, machine, id string, req ForkThreadRequest) (ThreadDetail, error) {
+	src, err := r.GetThread(ctx, machine, id)
+	if err != nil {
+		return ThreadDetail{}, err
+	}
+
+	endIdx := len(src.Turns) - 1
+	if req.TurnIndex != nil {
+		if len(src.Turns) > 0 && (*req.TurnIndex < 0 || *req.TurnIndex >= len(src.Turns)) {
+			return ThreadDetail{}, errInvalidForkTurn
+		}
+		if len(src.Turns) == 0 && *req.TurnIndex != 0 {
+			return ThreadDetail{}, errInvalidForkTurn
+		}
+		endIdx = *req.TurnIndex
+	} else if req.TurnID != "" {
+		found := false
+		for i, t := range src.Turns {
+			if t.ID == req.TurnID {
+				endIdx = i
+				found = true
+				break
+			}
+		}
+		if !found {
+			return ThreadDetail{}, errInvalidForkTurn
+		}
+	}
+
+	clonedTurns := make([]Turn, 0)
+	var latestCtx, totalOut int64
+	var diffAdd, diffDel int
+	if len(src.Turns) > 0 && endIdx >= 0 {
+		if endIdx >= len(src.Turns) {
+			endIdx = len(src.Turns) - 1
+		}
+		clonedTurns = make([]Turn, 0, endIdx+1)
+		for i := 0; i <= endIdx; i++ {
+			t := src.Turns[i]
+			t.Index = i
+			t.Streaming = false
+			t.Approval = nil
+			t.Steps = cloneToolSteps(t.Steps)
+			t.EditedFiles = cloneSlice(t.EditedFiles)
+			t.Attachments = normalizeAttachmentRefs(t.Attachments)
+			for j := range t.Steps {
+				if t.Steps[j].Status == "running" {
+					t.Steps[j].Status = "ok"
+				}
+				if t.Steps[j].Kind == "edit" || t.Steps[j].Kind == "write" {
+					a, d := estimateEditLines(t.Steps[j].OldString, t.Steps[j].NewString)
+					diffAdd += a
+					diffDel += d
+				}
+			}
+			if t.ContextTokens > 0 {
+				latestCtx = t.ContextTokens
+			}
+			totalOut += t.OutputTokens
+			clonedTurns = append(clonedTurns, t)
+		}
+	}
+
+	newID := "thr-" + shortRandHex(6)
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	title := strings.TrimSpace(src.Title)
+	if title == "" {
+		title = "Thread"
+	}
+	title += " (branch)"
+
+	td := &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:            newID,
+			Machine:       machine,
+			Title:         title,
+			Agent:         src.Agent,
+			Model:         src.Model,
+			Effort:        src.Effort,
+			Worktree:      src.Worktree,
+			Branch:        src.Branch,
+			AccessMode:    src.AccessMode,
+			Bucket:        BucketReady,
+			Status:        "idle",
+			Pinned:        false,
+			Settled:       false,
+			DiffAdditions: diffAdd,
+			DiffDeletions: diffDel,
+			TurnCount:     len(clonedTurns),
+			ContextTokens: latestCtx,
+			OutputTokens:  totalOut,
+			UpdatedAt:     nowStr,
+		},
+		Turns:            clonedTurns,
+		Queue:            []QueuedMessage{},
+		PendingApprovals: []PendingApproval{},
+	}
+
+	srcKey := threadKey(machine, id)
+	newKey := threadKey(machine, newID)
+
+	r.mu.Lock()
+	r.managed[newKey] = td
+	srcSession := r.sessions[srcKey]
+	if srcSession == "" && r.fleet.IsLocal(machine) && r.scanner.HasLocalFile(id) {
+		srcSession = id
+	}
+	if srcSession != "" {
+		r.sessions[newKey] = srcSession
+		r.forkNext[newKey] = true
+	}
+	cp := cloneThreadDetail(td)
+	r.mu.Unlock()
+
+	r.publishThread(cp)
+	return cp, nil
+}
+
+// DeleteThread deletes a managed thread or hides a local disk transcript cleanly.
+func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) error {
+	if _, err := r.GetThread(ctx, machine, id); err != nil {
+		return err
+	}
+	k := threadKey(machine, id)
+	r.mu.Lock()
+	if act, ok := r.active[k]; ok {
+		if act != nil && act.cancel != nil {
+			act.cancel()
+		}
+		delete(r.active, k)
+	}
+	cancelled := r.cancelThreadToolApprovalsLocked(machine, id, true)
+	delete(r.managed, k)
+	delete(r.patches, k)
+	delete(r.sessions, k)
+	delete(r.forkNext, k)
+	delete(r.pendingPriorContext, k)
+	delete(r.sessionAllowedTools, k)
+	r.deleted[k] = true
+	r.mu.Unlock()
+
+	r.publishCancelledToolApprovals(machine, id, cancelled)
+	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:    "fleet.updated",
+			Machine: machine,
+		})
+	}
+	return nil
+}
+
+// SendMessage handles send, steer, and queue without ever returning 409 Conflict.
+func (r *ThreadRunner) SendMessage(ctx context.Context, machine, id string, req SendMessageRequest) (ThreadDetail, error) {
+	text := strings.TrimSpace(req.Text)
+	atts := normalizeAttachmentRefs(req.Attachments)
+	if text == "" && len(atts) == 0 {
+		return ThreadDetail{}, errors.New("message text required")
+	}
+	mode := req.Mode
+	if mode == "" {
+		mode = "send"
+	}
+
+	td, err := r.ensureManagedThread(ctx, machine, id)
+	if err != nil {
+		return ThreadDetail{}, err
+	}
+
+	k := threadKey(machine, id)
+	r.mu.Lock()
+	_, isRunning := r.active[k]
+
+	// Only enqueue when a runner goroutine is actively executing this thread.
+	// If r.active[k] == nil (for instance, a local disk transcript modified <25s ago
+	// by an external tmux session), dispatch immediately so the message is never
+	// stranded in UP NEXT forever.
+	if isRunning && (mode == "queue" || mode == "send") {
+		qm := QueuedMessage{
+			ID:          "q-" + shortRandHex(4),
+			Text:        text,
+			Attachments: atts,
+			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+		}
+		td.Queue = append(td.Queue, qm)
+		td.UpdatedAt = qm.CreatedAt
+		cp := cloneThreadDetail(td)
+		r.mu.Unlock()
+		r.publishThread(cp)
+		return cp, nil
+	}
+
+	var cancelledApprovals []PendingApproval
+	if mode == "steer" && isRunning {
+		if act := r.active[k]; act != nil {
+			act.cancel()
+		}
+		delete(r.active, k)
+		cancelledApprovals = r.cancelThreadToolApprovalsLocked(machine, id, false)
+		if len(td.Turns) > 0 {
+			last := &td.Turns[len(td.Turns)-1]
+			last.Streaming = false
+		}
+	}
+
+	if eff := normalizeEffort(req.Effort); eff != "" {
+		td.Effort = eff
+	}
+
+	// Clear any previous PlanReady state whenever a new turn is dispatched (approve or revise).
+	if len(td.Turns) > 0 {
+		td.Turns[len(td.Turns)-1].PlanReady = false
+	}
+
+	var systemNote string
+	if req.ApprovePlan {
+		nextMode := req.NextAccessMode
+		if nextMode == "" {
+			nextMode = AccessSupervised
+		}
+		td.AccessMode = nextMode
+		if len(td.Turns) > 0 {
+			td.Turns[len(td.Turns)-1].PlanApproved = true
+			td.Turns[len(td.Turns)-1].PlanReady = false
+		}
+		modeLabel := "Ask first"
+		if nextMode == AccessFull {
+			modeLabel = "Full access"
+		}
+		systemNote = "Plan approved · Switched to " + modeLabel
+	}
+
+	if td.Title == "" || td.Title == "New thread" {
+		if text != "" {
+			td.Title = cleanThreadTitle(text)
+		} else if len(atts) > 0 && atts[0].Name != "" {
+			td.Title = cleanThreadTitle(atts[0].Name)
+		}
+	}
+	td.Settled = false
+	td.Status = "working"
+	td.Bucket = BucketActive
+	td.StatusLine = "Starting turn"
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	td.UpdatedAt = nowStr
+
+	turnID := "turn-" + shortRandHex(5)
+	newTurn := Turn{
+		ID:          turnID,
+		Index:       len(td.Turns),
+		Prompt:      text,
+		SystemNote:  systemNote,
+		CreatedAt:   nowStr,
+		Steps:       []ToolStep{},
+		AssistantMD: "",
+		Streaming:   true,
+		EditedFiles: []string{},
+		Attachments: atts,
+		AccessMode:  td.AccessMode,
+	}
+	td.Turns = append(td.Turns, newTurn)
+	td.TurnCount = len(td.Turns)
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	r.active[k] = &activeRun{cancel: cancel, turnID: turnID}
+
+	cp := cloneThreadDetail(td)
+	r.mu.Unlock()
+
+	r.publishCancelledToolApprovals(machine, id, cancelledApprovals)
+	r.publishThread(cp)
+	go r.executeTurn(runCtx, machine, id, turnID, text, req.Mentions, atts)
+
+	return cp, nil
+}
+
+// RerunTurn cancels any active run on the thread, truncates turns from turnIndex
+// onward, clears or forks the CLI session cleanly, and dispatches a fresh turn.
+func (r *ThreadRunner) RerunTurn(ctx context.Context, machine, threadID string, turnIndex int, req RerunTurnRequest) (*ThreadDetail, error) {
+	text := strings.TrimSpace(req.Text)
+	atts := normalizeAttachmentRefs(req.Attachments)
+	if text == "" && len(atts) == 0 {
+		return nil, errors.New("message text required")
+	}
+
+	td, err := r.ensureManagedThread(ctx, machine, threadID)
+	if err != nil {
+		return nil, err
+	}
+
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	if turnIndex < 0 || turnIndex >= len(td.Turns) {
+		r.mu.Unlock()
+		return nil, errInvalidRerunTurn
+	}
+
+	if act, ok := r.active[k]; ok {
+		if act != nil && act.cancel != nil {
+			act.cancel()
+		}
+		delete(r.active, k)
+	}
+	cancelledApprovals := r.cancelThreadToolApprovalsLocked(machine, threadID, true)
+
+	// Collect any tool_exec approval IDs belonging to truncated turns so they are dropped cleanly.
+	droppedApprovalIDs := make(map[string]bool)
+	for i := turnIndex; i < len(td.Turns); i++ {
+		if td.Turns[i].Approval != nil && td.Turns[i].Approval.Kind == "tool_exec" {
+			droppedApprovalIDs[td.Turns[i].Approval.ID] = true
+		}
+	}
+	if len(droppedApprovalIDs) > 0 {
+		kept := td.PendingApprovals[:0]
+		for _, a := range td.PendingApprovals {
+			if droppedApprovalIDs[a.ID] {
+				continue
+			}
+			kept = append(kept, a)
+		}
+		td.PendingApprovals = kept
+	}
+
+	td.Turns = append([]Turn{}, td.Turns[:turnIndex]...)
+	td.Queue = []QueuedMessage{}
+
+	var latestCtx, totalOut int64
+	var diffAdd, diffDel int
+	for i := range td.Turns {
+		td.Turns[i].Index = i
+		td.Turns[i].Streaming = false
+		td.Turns[i].PlanReady = false
+		if td.Turns[i].ContextTokens > 0 {
+			latestCtx = td.Turns[i].ContextTokens
+		}
+		totalOut += td.Turns[i].OutputTokens
+		for _, st := range td.Turns[i].Steps {
+			if st.Kind == "edit" || st.Kind == "write" {
+				a, d := estimateEditLines(st.OldString, st.NewString)
+				diffAdd += a
+				diffDel += d
+			}
+		}
+	}
+	td.TurnCount = len(td.Turns)
+	td.DiffAdditions = diffAdd
+	td.DiffDeletions = diffDel
+	td.ContextTokens = latestCtx
+	td.OutputTokens = totalOut
+
+	// Always clear the CLI session so truncated turns (turnIndex..N) never leak
+	// into model context. When surviving turns 0..turnIndex-1 exist, inject a
+	// concise summary of them into the rerun CLI prompt.
+	delete(r.sessions, k)
+	delete(r.forkNext, k)
+	if turnIndex > 0 {
+		r.pendingPriorContext[k] = buildPriorTurnsContextSummary(td.Turns)
+	} else {
+		delete(r.pendingPriorContext, k)
+	}
+	r.mu.Unlock()
+
+	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
+
+	detail, err := r.SendMessage(ctx, machine, threadID, SendMessageRequest{
+		Text:        text,
+		Mode:        "send",
+		Mentions:    req.Mentions,
+		Attachments: atts,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &detail, nil
+}
+
+// DeleteQueued removes a queued follow-up message by queue ID.
+func (r *ThreadRunner) DeleteQueued(ctx context.Context, machine, id, qid string) (ThreadDetail, error) {
+	td, err := r.ensureManagedThread(ctx, machine, id)
+	if err != nil {
+		return ThreadDetail{}, err
+	}
+	r.mu.Lock()
+	next := make([]QueuedMessage, 0, len(td.Queue))
+	found := false
+	for _, q := range td.Queue {
+		if q.ID == qid {
+			found = true
+			continue
+		}
+		next = append(next, q)
+	}
+	if !found {
+		r.mu.Unlock()
+		return ThreadDetail{}, fmt.Errorf("%w: %q", errQueuedNotFound, qid)
+	}
+	td.Queue = next
+	cp := cloneThreadDetail(td)
+	r.mu.Unlock()
+
+	r.publishThread(cp)
+	return cp, nil
+}
+
+// CancelTurn stops an in-flight streaming turn cleanly.
+func (r *ThreadRunner) CancelTurn(ctx context.Context, machine, id string) (ThreadDetail, error) {
+	td, err := r.ensureManagedThread(ctx, machine, id)
+	if err != nil {
+		return ThreadDetail{}, err
+	}
+	k := threadKey(machine, id)
+	r.mu.Lock()
+	if act, ok := r.active[k]; ok {
+		act.cancel()
+		delete(r.active, k)
+	}
+	cancelledApprovals := r.cancelThreadToolApprovalsLocked(machine, id, false)
+	if len(td.Turns) > 0 {
+		last := &td.Turns[len(td.Turns)-1]
+		if last.Streaming {
+			last.Streaming = false
+			for i := range last.Steps {
+				if last.Steps[i].Status == "running" {
+					last.Steps[i].Status = "error"
+					last.Steps[i].Output = "Stopped by user"
+				}
+			}
+			if last.AssistantMD == "" {
+				last.AssistantMD = "_Turn stopped._"
+			}
+		}
+	}
+	td.Status = "idle"
+	td.StatusLine = ""
+	if td.Settled {
+		td.Bucket = BucketSettled
+	} else {
+		td.Bucket = BucketReady
+	}
+	td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	cp := cloneThreadDetail(td)
+	r.mu.Unlock()
+
+	r.publishCancelledToolApprovals(machine, id, cancelledApprovals)
+	r.publishThread(cp)
+	return cp, nil
+}
+
+// UpdateThread patches thread metadata (title, settled, pinned, agent, model, effort, worktree, access_mode).
+func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req UpdateThreadRequest) (ThreadSummary, error) {
+	detail, err := r.GetThread(ctx, machine, id)
+	if err != nil {
+		return ThreadSummary{}, err
+	}
+
+	var trimmedTitle *string
+	if req.Title != nil {
+		t := truncateUTF8(strings.TrimSpace(*req.Title), 120)
+		if t == "" {
+			return ThreadSummary{}, errInvalidTitle
+		}
+		trimmedTitle = &t
+	}
+
+	k := threadKey(machine, id)
+	var resolvedBranch *string
+	if req.Worktree != nil && r.fleet.IsLocal(machine) {
+		wts := DiscoverWorktrees(ctx, r.fleet.LocalRepo())
+		_, br := ResolveWorktreeForPath(*req.Worktree, wts)
+		if br != "" {
+			resolvedBranch = &br
+		}
+	}
+
+	r.mu.Lock()
+	p := r.patches[k]
+	if p == nil {
+		p = &threadPatch{}
+		r.patches[k] = p
+	}
+	if trimmedTitle != nil {
+		v := *trimmedTitle
+		p.Title = &v
+	}
+	if req.Settled != nil {
+		v := *req.Settled
+		p.Settled = &v
+	}
+	if req.Pinned != nil {
+		v := *req.Pinned
+		p.Pinned = &v
+	}
+	if req.Agent != nil {
+		v := *req.Agent
+		p.Agent = &v
+	}
+	if req.Model != nil {
+		v := *req.Model
+		p.Model = &v
+	}
+	if req.Effort != nil {
+		v := normalizeEffort(*req.Effort)
+		p.Effort = &v
+	}
+	if req.Worktree != nil {
+		v := *req.Worktree
+		p.Worktree = &v
+	}
+	if resolvedBranch != nil {
+		p.Branch = resolvedBranch
+	}
+	if req.AccessMode != nil {
+		v := *req.AccessMode
+		p.AccessMode = &v
+	}
+
+	if td, ok := r.managed[k]; ok {
+		applyPatchToSummary(&td.ThreadSummary, p)
+		detail = cloneThreadDetail(td)
+	} else {
+		applyPatchToSummary(&detail.ThreadSummary, p)
+	}
+	r.mu.Unlock()
+
+	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:     "thread.updated",
+			Machine:  machine,
+			ThreadID: id,
+			Payload:  detail.ThreadSummary,
+		})
+	}
+	return detail.ThreadSummary, nil
+}
+
+// FireTrigger wakes the machine if resting, records a TriggerRun, and spawns a
+// live streaming thread with a Turn 0 TriggerOrigin card.
+func (r *ThreadRunner) FireTrigger(ctx context.Context, machine, triggerID string, req FireTriggerRequest) (FireTriggerResponse, error) {
+	trig, ok := r.gov.FindTrigger(machine, triggerID)
+	if !ok {
+		return FireTriggerResponse{}, fmt.Errorf("trigger %q not found on %s", triggerID, machine)
+	}
+
+	wakeMs, _ := r.fleet.WakeAndWait(ctx, machine)
+	now := time.Now().UTC()
+	runID := "run-" + shortRandHex(4)
+	threadID := "thr-" + shortRandHex(6)
+
+	m, _ := r.fleet.Get(machine)
+	wt := m.DefaultRepo
+	branch := "main"
+	if r.fleet.IsLocal(machine) {
+		wts := DiscoverWorktrees(ctx, r.fleet.LocalRepo())
+		wt, branch = ResolveWorktreeForPath(r.fleet.LocalRepo(), wts)
+		if wt == "" {
+			wt = r.fleet.LocalRepo()
+		}
+		if branch == "" {
+			branch = "main"
+		}
+	} else if machine == "billing-api" {
+		branch = "fix/stripe-dispute-idempotency"
+	}
+
+	payloadPreview := fmt.Sprintf("{\n  \"trigger\": %q,\n  \"run_id\": %q,\n  \"replay_of\": %q,\n  \"received_at\": %q\n}",
+		trig.Name, runID, req.ReplayRunID, now.Format(time.RFC3339))
+
+	origin := &TriggerOrigin{
+		Kind:           trig.Kind,
+		Route:          trig.Spec,
+		TriggerName:    trig.Name,
+		ReceivedAt:     now.Format(time.RFC3339),
+		WakeMs:         wakeMs,
+		StatusCode:     200,
+		PayloadPreview: payloadPreview,
+	}
+
+	title := fmt.Sprintf("Trigger: %s", trig.Name)
+	if req.ReplayRunID != "" {
+		title = fmt.Sprintf("Replay: %s", trig.Name)
+	}
+	prompt := strings.TrimSpace(r.gov.TriggerPrompt(machine, triggerID))
+	if prompt == "" {
+		prompt = strings.TrimSpace(trig.Prompt)
+	}
+	if prompt == "" {
+		prompt = fmt.Sprintf("Triggered by `%s` (`%s`). Inspect the delivery payload, check recent changes in the workspace, and report next actions.", trig.Name, trig.Spec)
+	}
+	model := strings.TrimSpace(trig.Model)
+	if model == "" {
+		model = r.defaultModel(ctx, trig.Agent)
+	}
+
+	turnID := "turn-" + shortRandHex(5)
+	td := &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:            threadID,
+			Machine:       machine,
+			Title:         title,
+			Agent:         trig.Agent,
+			Model:         model,
+			Worktree:      wt,
+			Branch:        branch,
+			AccessMode:    AccessSupervised,
+			Bucket:        BucketActive,
+			Status:        "working",
+			StatusLine:    "Running trigger " + trig.Name,
+			TriggerOrigin: origin,
+			TurnCount:     1,
+			UpdatedAt:     now.Format(time.RFC3339),
+		},
+		Turns: []Turn{
+			{
+				ID:          turnID,
+				Index:       0,
+				Prompt:      prompt,
+				CreatedAt:   now.Format(time.RFC3339),
+				Steps:       []ToolStep{},
+				AssistantMD: "",
+				Streaming:   true,
+				EditedFiles: []string{},
+			},
+		},
+		Queue:            []QueuedMessage{},
+		PendingApprovals: []PendingApproval{},
+	}
+
+	run := TriggerRun{
+		ID:          runID,
+		TriggerID:   trig.ID,
+		TriggerName: trig.Name,
+		Status:      "running",
+		StartedAt:   now.Format(time.RFC3339),
+		WakeMs:      wakeMs,
+		ThreadID:    threadID,
+	}
+
+	k := threadKey(machine, threadID)
+	runCtx, cancel := context.WithCancel(context.Background())
+	r.mu.Lock()
+	r.managed[k] = td
+	r.active[k] = &activeRun{cancel: cancel, turnID: turnID}
+	cp := cloneThreadDetail(td)
+	r.mu.Unlock()
+
+	// Publish thread.updated before governance.updated so subscribers can
+	// immediately open GET /machines/{m}/threads/{thread_id} with zero race.
+	r.publishThread(cp)
+	r.gov.RecordTriggerRun(machine, run)
+	go func(runRec TriggerRun) {
+		start := time.Now()
+		r.executeTurn(runCtx, machine, threadID, turnID, prompt, nil, nil)
+		runRec.DurationMs = time.Since(start).Milliseconds()
+		runRec.Status = "ok"
+		r.mu.Lock()
+		if td, ok := r.managed[k]; ok {
+			if td.Status == "error" || runCtx.Err() != nil {
+				runRec.Status = "error"
+			}
+		} else if runCtx.Err() != nil {
+			runRec.Status = "error"
+		}
+		r.mu.Unlock()
+		r.gov.RecordTriggerRun(machine, runRec)
+	}(run)
+
+	return FireTriggerResponse{
+		Run:      run,
+		ThreadID: threadID,
+	}, nil
+}
+
+// ---------- Mid-Turn Tool Approvals (Claude Control Protocol) ----------
+
+func toolApprovalKey(machine, approvalID string) string {
+	return machine + "\x00" + approvalID
+}
+
+// HasPendingToolApproval reports whether approvalID is an active mid-turn tool_exec approval.
+func (r *ThreadRunner) HasPendingToolApproval(machine, approvalID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.toolApprovals[toolApprovalKey(machine, approvalID)]
+	return ok
+}
+
+// PendingToolApprovals returns all pending mid-turn tool_exec approvals for machine (or all if machine == "").
+func (r *ThreadRunner) PendingToolApprovals(machine string) []PendingApproval {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]PendingApproval, 0, len(r.toolApprovals))
+	for _, pa := range r.toolApprovals {
+		if pa != nil && pa.approval.Status == "pending" && (machine == "" || pa.approval.Machine == machine) {
+			out = append(out, pa.approval)
+		}
+	}
+	return out
+}
+
+func (r *ThreadRunner) isToolAllowedForSession(machine, threadID, toolName string) bool {
+	if toolName == "" {
+		return false
+	}
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if m := r.sessionAllowedTools[k]; m != nil {
+		return m[strings.ToLower(toolName)]
+	}
+	return false
+}
+
+func (r *ThreadRunner) cancelThreadToolApprovalsLocked(machine, threadID string, removeFromThread bool) []PendingApproval {
+	seen := make(map[string]bool)
+	var cancelled []PendingApproval
+
+	for key, pa := range r.toolApprovals {
+		if pa != nil && pa.approval.Machine == machine && pa.approval.ThreadID == threadID {
+			delete(r.toolApprovals, key)
+			pa.approval.Status = "denied"
+			seen[pa.approval.ID] = true
+			cancelled = append(cancelled, pa.approval)
+			select {
+			case pa.decisionCh <- toolApprovalDecision{Allow: false}:
+			default:
+			}
+		}
+	}
+
+	if td, ok := r.managed[threadKey(machine, threadID)]; ok {
+		for i := range td.Turns {
+			if td.Turns[i].Approval != nil && td.Turns[i].Approval.Kind == "tool_exec" && td.Turns[i].Approval.Status == "pending" {
+				td.Turns[i].Approval.Status = "denied"
+				if !seen[td.Turns[i].Approval.ID] {
+					seen[td.Turns[i].Approval.ID] = true
+					cancelled = append(cancelled, *td.Turns[i].Approval)
+				}
+			}
+		}
+		if removeFromThread {
+			kept := make([]PendingApproval, 0, len(td.PendingApprovals))
+			for _, a := range td.PendingApprovals {
+				if a.Kind == "tool_exec" && a.Status == "pending" {
+					a.Status = "denied"
+					if !seen[a.ID] {
+						seen[a.ID] = true
+						cancelled = append(cancelled, a)
+					}
+					continue
+				}
+				kept = append(kept, a)
+			}
+			td.PendingApprovals = kept
+		} else {
+			for i := range td.PendingApprovals {
+				if td.PendingApprovals[i].Kind == "tool_exec" && td.PendingApprovals[i].Status == "pending" {
+					td.PendingApprovals[i].Status = "denied"
+					if !seen[td.PendingApprovals[i].ID] {
+						seen[td.PendingApprovals[i].ID] = true
+						cancelled = append(cancelled, td.PendingApprovals[i])
+					}
+				}
+			}
+		}
+	}
+
+	return cancelled
+}
+
+func (r *ThreadRunner) publishCancelledToolApprovals(machine, threadID string, cancelled []PendingApproval) {
+	if len(cancelled) == 0 {
+		return
+	}
+	if r.broker != nil {
+		for _, ap := range cancelled {
+			r.broker.Publish(WorkspaceEvent{
+				Type:     "approval.updated",
+				Machine:  machine,
+				ThreadID: threadID,
+				Payload:  ap,
+			})
+		}
+		r.broker.Publish(WorkspaceEvent{
+			Type:    "fleet.updated",
+			Machine: machine,
+		})
+	}
+	if r.gov != nil {
+		r.gov.PublishState(machine)
+	}
+}
+
+func markToolApprovalDeniedLocked(td *ThreadDetail, approvalID string) *PendingApproval {
+	var updated *PendingApproval
+	for i := range td.Turns {
+		if td.Turns[i].Approval != nil && td.Turns[i].Approval.ID == approvalID && td.Turns[i].Approval.Status == "pending" {
+			td.Turns[i].Approval.Status = "denied"
+			cp := *td.Turns[i].Approval
+			updated = &cp
+		}
+	}
+	for i := range td.PendingApprovals {
+		if td.PendingApprovals[i].ID == approvalID && td.PendingApprovals[i].Status == "pending" {
+			td.PendingApprovals[i].Status = "denied"
+			cp := td.PendingApprovals[i]
+			updated = &cp
+		}
+	}
+	return updated
+}
+
+func hasPendingApprovalLocked(td *ThreadDetail) bool {
+	for _, a := range td.PendingApprovals {
+		if a.Status == "pending" {
+			return true
+		}
+	}
+	return false
+}
+
+func buildPriorTurnsContextSummary(turns []Turn) string {
+	if len(turns) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Prior conversation context (turns 1..%d):\n", len(turns))
+	const maxTotal = 4000
+	for i, t := range turns {
+		if b.Len() >= maxTotal {
+			break
+		}
+		userMsg := truncateUTF8(strings.TrimSpace(t.Prompt), 400)
+		asstMsg := truncateUTF8(strings.TrimSpace(t.AssistantMD), 600)
+		fmt.Fprintf(&b, "\nTurn %d — User: %s\n", i+1, userMsg)
+		if asstMsg != "" {
+			fmt.Fprintf(&b, "Assistant: %s\n", asstMsg)
+		}
+	}
+	b.WriteString("\nContinue from this point and respond to the next message:")
+	return truncateUTF8(b.String(), maxTotal+256)
+}
+
+func (r *ThreadRunner) handleClaudeToolApproval(
+	ctx context.Context,
+	machine, threadID, turnID, requestID string,
+	creq claudeControlRequest,
+	stdinWriter *safeStdinWriter,
+) bool {
+	toolName := fallbackStr(creq.ToolName, creq.DisplayName)
+	if toolName == "" {
+		toolName = "tool"
+	}
+
+	// Auto-allow if user already granted session-level approval for this tool on this thread.
+	if r.isToolAllowedForSession(machine, threadID, toolName) {
+		resp := buildClaudeControlResponse(requestID, true, creq.Input, "")
+		_ = stdinWriter.WriteLine(resp)
+		return false
+	}
+
+	approvalID := "apr-tool-" + requestID
+	ap := PendingApproval{
+		ID:          approvalID,
+		Machine:     machine,
+		ThreadID:    threadID,
+		Kind:        "tool_exec",
+		ToolName:    toolName,
+		ToolPattern: strings.ToLower(toolName),
+		Command:     formatToolApprovalPreview(toolName, creq.Input),
+		Reason:      fallbackStr(strings.TrimSpace(creq.Description), "Allow "+toolName),
+		Status:      "pending",
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+	}
+
+	ch := make(chan toolApprovalDecision, 1)
+	pa := &pendingToolApproval{
+		approval:   ap,
+		toolName:   toolName,
+		turnID:     turnID,
+		decisionCh: ch,
+	}
+
+	tk := threadKey(machine, threadID)
+	ak := toolApprovalKey(machine, approvalID)
+
+	r.mu.Lock()
+	r.toolApprovals[ak] = pa
+	var tdCopy ThreadDetail
+	hasTD := false
+	if td, ok := r.managed[tk]; ok {
+		for i := range td.Turns {
+			if td.Turns[i].ID == turnID {
+				apCopy := ap
+				td.Turns[i].Approval = &apCopy
+				break
+			}
+		}
+		td.PendingApprovals = append(td.PendingApprovals, ap)
+		td.Status = "needs_you"
+		td.Bucket = BucketNeedsYou
+		td.StatusLine = "Waiting for approval: " + toolName
+		td.UpdatedAt = ap.CreatedAt
+		tdCopy = cloneThreadDetail(td)
+		hasTD = true
+	}
+	onBlocked := r.onApprovalNeeded
+	r.mu.Unlock()
+
+	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:     "approval.updated",
+			Machine:  machine,
+			ThreadID: threadID,
+			Payload:  ap,
+		})
+		if hasTD {
+			r.publishThread(tdCopy)
+		}
+		r.broker.Publish(WorkspaceEvent{
+			Type:    "fleet.updated",
+			Machine: machine,
+		})
+	}
+	if r.gov != nil {
+		r.gov.PublishState(machine)
+	}
+	if onBlocked != nil {
+		onBlocked(machine, threadID, "tool_exec", toolName)
+	}
+
+	select {
+	case dec := <-ch:
+		resp := buildClaudeControlResponse(requestID, dec.Allow, creq.Input, "Denied by user")
+		_ = stdinWriter.WriteLine(resp)
+		return false
+	case <-ctx.Done():
+		r.mu.Lock()
+		_, stillPending := r.toolApprovals[ak]
+		delete(r.toolApprovals, ak)
+		var updatedAp *PendingApproval
+		var tdDoneCopy ThreadDetail
+		hasTDDone := false
+		if stillPending {
+			if td, ok := r.managed[tk]; ok {
+				updatedAp = markToolApprovalDeniedLocked(td, approvalID)
+				if !hasPendingApprovalLocked(td) && td.Status == "needs_you" {
+					td.Status = "working"
+					td.Bucket = BucketActive
+					td.StatusLine = ""
+				}
+				td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				tdDoneCopy = cloneThreadDetail(td)
+				hasTDDone = true
+			}
+		}
+		r.mu.Unlock()
+		if updatedAp != nil {
+			if r.broker != nil {
+				r.broker.Publish(WorkspaceEvent{
+					Type:     "approval.updated",
+					Machine:  machine,
+					ThreadID: threadID,
+					Payload:  *updatedAp,
+				})
+				if hasTDDone {
+					r.publishThread(tdDoneCopy)
+				}
+				r.broker.Publish(WorkspaceEvent{
+					Type:    "fleet.updated",
+					Machine: machine,
+				})
+			}
+			if r.gov != nil {
+				r.gov.PublishState(machine)
+			}
+		}
+		resp := buildClaudeControlResponse(requestID, false, creq.Input, "Cancelled by user")
+		_ = stdinWriter.WriteLine(resp)
+		return true
+	}
+}
+
+// ResolveToolApproval resolves a pending mid-turn tool_exec approval, writes
+// the control_response to Claude's stdin pipe via the waiting channel, records
+// session-scoped tool allowances, and flips the thread back to active.
+func (r *ThreadRunner) ResolveToolApproval(machine, approvalID, decision string) (ApprovalDecisionResponse, error) {
+	var allow, allowSession bool
+	var status, decScope string
+
+	switch strings.ToLower(strings.TrimSpace(decision)) {
+	case "allow_once", "grant":
+		allow = true
+		status = "granted"
+		decScope = "once"
+	case "allow_session":
+		allow = true
+		allowSession = true
+		status = "granted"
+		decScope = "session"
+	case "deny":
+		allow = false
+		status = "denied"
+	default:
+		return ApprovalDecisionResponse{}, errors.New("decision must be allow_once, allow_session, grant, or deny")
+	}
+
+	ak := toolApprovalKey(machine, approvalID)
+	r.mu.Lock()
+	pa, ok := r.toolApprovals[ak]
+	if !ok || pa == nil {
+		r.mu.Unlock()
+		return ApprovalDecisionResponse{}, fmt.Errorf("tool approval %q not found", approvalID)
+	}
+	delete(r.toolApprovals, ak)
+
+	pa.approval.Status = status
+	pa.approval.DecisionScope = decScope
+	apCopy := pa.approval
+	tk := threadKey(machine, pa.approval.ThreadID)
+
+	if allow && allowSession && pa.toolName != "" {
+		if r.sessionAllowedTools[tk] == nil {
+			r.sessionAllowedTools[tk] = make(map[string]bool)
+		}
+		r.sessionAllowedTools[tk][strings.ToLower(pa.toolName)] = true
+	}
+
+	var tdCopy ThreadDetail
+	hasTD := false
+	if td, exists := r.managed[tk]; exists {
+		for i := range td.Turns {
+			if td.Turns[i].Approval != nil && td.Turns[i].Approval.ID == approvalID {
+				cp := apCopy
+				td.Turns[i].Approval = &cp
+			}
+		}
+		otherPending := false
+		for i := range td.PendingApprovals {
+			if td.PendingApprovals[i].ID == approvalID {
+				td.PendingApprovals[i] = apCopy
+			} else if td.PendingApprovals[i].Status == "pending" {
+				otherPending = true
+			}
+		}
+		if !otherPending {
+			td.Status = "working"
+			td.Bucket = BucketActive
+			if allow {
+				td.StatusLine = "Resuming after approval"
+			} else {
+				td.StatusLine = "Tool denied, continuing"
+			}
+		}
+		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		tdCopy = cloneThreadDetail(td)
+		hasTD = true
+	}
+	r.mu.Unlock()
+
+	select {
+	case pa.decisionCh <- toolApprovalDecision{Allow: allow, AllowSession: allowSession}:
+	default:
+	}
+
+	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:     "approval.updated",
+			Machine:  machine,
+			ThreadID: apCopy.ThreadID,
+			Payload:  apCopy,
+		})
+		if hasTD {
+			r.publishThread(tdCopy)
+		}
+		r.broker.Publish(WorkspaceEvent{
+			Type:    "fleet.updated",
+			Machine: machine,
+		})
+	}
+	if r.gov != nil {
+		r.gov.PublishState(machine)
+	}
+
+	return normalizeApprovalDecision(ApprovalDecisionResponse{
+		Approval: apCopy,
+	}), nil
+}
+
+// handleApprovalResolved resumes a blocked thread automatically when its inline
+// approval is granted (or settles the blocked state when denied).
+func (r *ThreadRunner) handleApprovalResolved(ap PendingApproval, grant *ConnectorGrant) {
+	if ap.Kind == "tool_exec" && r.HasPendingToolApproval(ap.Machine, ap.ID) {
+		dec := "deny"
+		if ap.Status == "granted" {
+			if ap.DecisionScope == "session" {
+				dec = "allow_session"
+			} else {
+				dec = "allow_once"
+			}
+		}
+		_, _ = r.ResolveToolApproval(ap.Machine, ap.ID, dec)
+		return
+	}
+
+	k := threadKey(ap.Machine, ap.ThreadID)
+	r.mu.Lock()
+	td, ok := r.managed[k]
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
+	for i := range td.Turns {
+		if td.Turns[i].Approval != nil && td.Turns[i].Approval.ID == ap.ID {
+			cp := ap
+			td.Turns[i].Approval = &cp
+		}
+		for j := range td.Turns[i].Steps {
+			if td.Turns[i].Steps[j].Kind == "grant" && td.Turns[i].Steps[j].Status == "running" {
+				if ap.Status == "granted" {
+					td.Turns[i].Steps[j].Status = "ok"
+					td.Turns[i].Steps[j].Output = fmt.Sprintf("Granted %s (%s)", ap.Connector, ap.Scope)
+				} else {
+					td.Turns[i].Steps[j].Status = "error"
+					td.Turns[i].Steps[j].Output = "Denied by user"
+				}
+			}
+		}
+	}
+	td.PendingApprovals = r.gov.ApprovalsForThread(ap.Machine, ap.ThreadID)
+
+	if ap.Status == "denied" {
+		td.Status = "idle"
+		td.Bucket = BucketReady
+		td.StatusLine = ""
+		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		cp := cloneThreadDetail(td)
+		r.mu.Unlock()
+		r.publishThread(cp)
+		return
+	}
+
+	// Granted: stream continuation right into the thread with a clean system note (never a fake user prompt).
+	turnID := "turn-" + shortRandHex(5)
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	scope := fallbackStr(ap.Scope, "read-only")
+	dur := ap.DurationS
+	if dur <= 0 {
+		dur = 14400
+	}
+	td.Status = "working"
+	td.Bucket = BucketActive
+	td.StatusLine = fmt.Sprintf("Querying %s (%s)", ap.Connector, scope)
+	td.UpdatedAt = nowStr
+
+	systemNote := fmt.Sprintf("Access granted for %s (%s · %s)", ap.Connector, scope, formatGrantDuration(dur))
+	td.Turns = append(td.Turns, Turn{
+		ID:          turnID,
+		Index:       len(td.Turns),
+		Prompt:      "",
+		SystemNote:  systemNote,
+		CreatedAt:   nowStr,
+		Steps:       []ToolStep{},
+		AssistantMD: "",
+		Streaming:   true,
+		EditedFiles: []string{},
+	})
+	td.TurnCount = len(td.Turns)
+	runCtx, cancel := context.WithCancel(context.Background())
+	r.active[k] = &activeRun{cancel: cancel, turnID: turnID}
+	cp := cloneThreadDetail(td)
+	r.mu.Unlock()
+
+	r.publishThread(cp)
+	go r.streamGrantContinuation(runCtx, ap.Machine, ap.ThreadID, turnID, ap.Connector, scope)
+}
+
+func formatGrantDuration(seconds int) string {
+	if seconds <= 0 {
+		return "4h"
+	}
+	if seconds%3600 == 0 {
+		return fmt.Sprintf("%dh", seconds/3600)
+	}
+	if seconds >= 60 && seconds%60 == 0 {
+		return fmt.Sprintf("%dm", seconds/60)
+	}
+	return fmt.Sprintf("%ds", seconds)
+}
+
+func (r *ThreadRunner) streamGrantContinuation(ctx context.Context, machine, threadID, turnID, connector, scope string) {
+	start := time.Now()
+	steps := []ToolStep{
+		{
+			ID:     "step-" + shortRandHex(4),
+			Kind:   "grant",
+			Label:  fmt.Sprintf("Verify %s grant (%s)", connector, scope),
+			Status: "running",
+		},
+		{
+			ID:     "step-" + shortRandHex(4),
+			Kind:   "bash",
+			Label:  "Query staging CloudWatch ALB p99 alarm history",
+			Detail: "aws cloudwatch describe-alarm-history --alarm-name staging-gateway-p99",
+			Status: "running",
+		},
+	}
+
+	r.emitStep(machine, threadID, turnID, steps[0])
+	if !sleepCtx(ctx, r.streamStepDelay) {
+		return
+	}
+	steps[0].Status = "ok"
+	steps[0].DurationMs = 180
+	steps[0].Output = fmt.Sprintf("Scoped credential active for %s (%s)", connector, scope)
+	r.emitStep(machine, threadID, turnID, steps[0])
+
+	r.emitStep(machine, threadID, turnID, steps[1])
+	if !sleepCtx(ctx, r.streamStepDelay*2) {
+		return
+	}
+	steps[1].Status = "ok"
+	steps[1].DurationMs = 640
+	steps[1].Output = "staging-gateway-p99: ALARM at 23:41 UTC (p99=712ms, threshold=500ms); target_connection_error_count=0; surge correlated with idle pool churn"
+	r.emitStep(machine, threadID, turnID, steps[1])
+
+	chunks := []string{
+		"Pulled staging CloudWatch history with the `" + connector + "` (`" + scope + "`) grant.\n\n",
+		"### Findings\n",
+		"- `staging-gateway-p99` breached `500ms` at `23:41 UTC` (peaking at `712ms`).\n",
+		"- `target_connection_error_count` remained `0`, ruling out upstream resets.\n",
+		"- Upstream keepalive reuse dropped right after `IdleConnTimeout` was lowered to 60s.\n\n",
+		"Raising `IdleConnTimeout` back to `120s` and `MaxIdleConnsPerHost` to `64` should restore baseline p99 (~140ms). Send a follow-up if you want me to patch `internal/gateway/` and run the benchmark.",
+	}
+	for _, ch := range chunks {
+		if !sleepCtx(ctx, r.streamStepDelay) {
+			return
+		}
+		r.emitDelta(machine, threadID, turnID, ch)
+	}
+
+	r.finishTurn(machine, threadID, turnID, time.Since(start).Milliseconds(), 36400, 620)
+}
+
+func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnID, prompt string, mentions []string, attachments []AttachmentRef) {
+	start := time.Now()
+
+	// Auto-wake resting or frozen machine before running the turn!
+	if m, ok := r.fleet.Get(machine); ok && (m.Resting != nil || m.State != StateRunning) {
+		wakeStep := ToolStep{
+			ID:     "step-wake-" + shortRandHex(3),
+			Kind:   "other",
+			Label:  fmt.Sprintf("Wake %s from %s", machine, restingLabel(m)),
+			Status: "running",
+		}
+		r.emitStep(machine, threadID, turnID, wakeStep)
+		wakeMs, err := r.fleet.WakeAndWait(ctx, machine)
+		if err != nil {
+			wakeStep.Status = "error"
+			r.emitStep(machine, threadID, turnID, wakeStep)
+			return
+		}
+		wakeStep.Status = "ok"
+		wakeStep.DurationMs = wakeMs
+		wakeStep.Output = fmt.Sprintf("Machine awake in %dms", wakeMs)
+		r.emitStep(machine, threadID, turnID, wakeStep)
+	}
+
+	// Local machine ALWAYS dispatches to the real installed agent CLI (even when --demo=true
+	// overlays remote demo machines in the fleet). Only synthetic remote machines (or explicit
+	// unit-test simulateLocal overrides) use simulated replies.
+	if r.fleet.IsLocal(machine) && !r.simulateLocal {
+		k := threadKey(machine, threadID)
+		r.mu.Lock()
+		td := r.managed[k]
+		effectivePrompt := prompt
+		if priorCtx := r.pendingPriorContext[k]; priorCtx != "" {
+			delete(r.pendingPriorContext, k)
+			effectivePrompt = priorCtx + "\n\n" + prompt
+		}
+		spec := cliRunSpec{
+			Agent:       AgentClaude,
+			WorkDir:     r.fleet.LocalRepo(),
+			HomeDir:     r.scanner.homeDir,
+			SessionID:   r.sessions[k],
+			ForkSession: r.forkNext[k],
+			Prompt:      effectivePrompt,
+			Mentions:    mentions,
+			Attachments: attachments,
+		}
+		if td != nil {
+			if td.Agent != "" {
+				spec.Agent = td.Agent
+			}
+			spec.Model = td.Model
+			spec.Effort = td.Effort
+			spec.AccessMode = td.AccessMode
+			if td.Worktree != "" {
+				spec.WorkDir = td.Worktree
+			}
+		}
+		r.mu.Unlock()
+
+		res := r.runLocalAgentCLI(ctx, machine, threadID, turnID, spec)
+		if res.Cancelled {
+			return
+		}
+		if res.SessionID != "" {
+			r.mu.Lock()
+			r.sessions[k] = res.SessionID
+			delete(r.forkNext, k)
+			r.mu.Unlock()
+		}
+		durMs := time.Since(start).Milliseconds()
+		if res.ErrMsg != "" {
+			r.finishTurnError(machine, threadID, turnID, durMs, res.ContextTokens, res.OutputTokens, res.ErrMsg)
+			return
+		}
+		r.finishTurn(machine, threadID, turnID, durMs, res.ContextTokens, res.OutputTokens)
+		return
+	}
+
+	// Responsive interactive streaming execution for synthetic remote demo machines.
+	step1 := ToolStep{
+		ID:     "step-" + shortRandHex(4),
+		Kind:   "search",
+		Label:  "Inspect workspace context",
+		Detail: truncateUTF8(prompt, 72),
+		Status: "running",
+	}
+	if len(mentions) > 0 {
+		step1.Kind = "read"
+		step1.FilePath = mentions[0]
+		step1.Label = "Read " + mentions[0]
+	}
+	r.emitStep(machine, threadID, turnID, step1)
+	if !sleepCtx(ctx, r.streamStepDelay) {
+		return
+	}
+	step1.Status = "ok"
+	step1.DurationMs = 210
+	step1.Output = "Loaded worktree state and recent commits"
+	r.emitStep(machine, threadID, turnID, step1)
+
+	step2 := ToolStep{
+		ID:     "step-" + shortRandHex(4),
+		Kind:   "bash",
+		Label:  "Check git status on active worktree",
+		Detail: "git status --short",
+		Status: "running",
+	}
+	r.emitStep(machine, threadID, turnID, step2)
+	if !sleepCtx(ctx, r.streamStepDelay) {
+		return
+	}
+	step2.Status = "ok"
+	step2.DurationMs = 140
+	step2.Output = "Worktree clean for targeted updates"
+	r.emitStep(machine, threadID, turnID, step2)
+
+	responseChunks := buildInteractiveReplyChunks(machine, prompt, mentions)
+	for _, ch := range responseChunks {
+		if !sleepCtx(ctx, r.streamStepDelay) {
+			return
+		}
+		r.emitDelta(machine, threadID, turnID, ch)
+	}
+
+	r.finishTurn(machine, threadID, turnID, time.Since(start).Milliseconds(), 24800, 480)
+}
+
+func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep) {
+	step = normalizeToolStep(step)
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	if td, ok := r.managed[k]; ok {
+		for i := range td.Turns {
+			if td.Turns[i].ID == turnID {
+				found := false
+				for j := range td.Turns[i].Steps {
+					if td.Turns[i].Steps[j].ID == step.ID {
+						if len(step.Substeps) == 0 && len(td.Turns[i].Steps[j].Substeps) > 0 {
+							step.Substeps = td.Turns[i].Steps[j].Substeps
+						}
+						td.Turns[i].Steps[j] = step
+						found = true
+						break
+					}
+				}
+				if !found {
+					td.Turns[i].Steps = append(td.Turns[i].Steps, step)
+				}
+				if step.FilePath != "" && (step.Kind == "edit" || step.Kind == "write") {
+					td.Turns[i].EditedFiles = appendUnique(td.Turns[i].EditedFiles, step.FilePath)
+				}
+				break
+			}
+		}
+		td.StatusLine = step.Label
+		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	r.mu.Unlock()
+
+	if r.broker != nil {
+		stCopy := cloneToolStep(step)
+		r.broker.Publish(WorkspaceEvent{
+			Type:     "thread.delta",
+			Machine:  machine,
+			ThreadID: threadID,
+			TurnID:   turnID,
+			Step:     &stCopy,
+		})
+	}
+}
+
+func (r *ThreadRunner) emitStepDelta(machine, threadID, turnID, stepID, delta string) {
+	if delta == "" {
+		return
+	}
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	if td, ok := r.managed[k]; ok {
+		for i := range td.Turns {
+			if td.Turns[i].ID == turnID {
+				for j := range td.Turns[i].Steps {
+					if td.Turns[i].Steps[j].ID == stepID {
+						td.Turns[i].Steps[j].Output = truncateUTF8(td.Turns[i].Steps[j].Output+delta, maxToolOutputLen)
+						break
+					}
+				}
+				break
+			}
+		}
+		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	r.mu.Unlock()
+
+	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:      "thread.delta",
+			Machine:   machine,
+			ThreadID:  threadID,
+			TurnID:    turnID,
+			StepID:    stepID,
+			StepDelta: delta,
+		})
+	}
+}
+
+func (r *ThreadRunner) emitSubstep(machine, threadID, turnID, parentStepID string, substep ToolStep) {
+	substep = normalizeToolStep(substep)
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	if td, ok := r.managed[k]; ok {
+		for i := range td.Turns {
+			if td.Turns[i].ID == turnID {
+				for j := range td.Turns[i].Steps {
+					if td.Turns[i].Steps[j].ID == parentStepID {
+						appendSubstepCapped(&td.Turns[i].Steps[j], substep)
+						break
+					}
+				}
+				break
+			}
+		}
+		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	r.mu.Unlock()
+
+	if r.broker != nil {
+		stCopy := cloneToolStep(substep)
+		r.broker.Publish(WorkspaceEvent{
+			Type:         "thread.delta",
+			Machine:      machine,
+			ThreadID:     threadID,
+			TurnID:       turnID,
+			ParentStepID: parentStepID,
+			Step:         &stCopy,
+		})
+	}
+}
+
+func (r *ThreadRunner) emitDelta(machine, threadID, turnID, delta string) {
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	if td, ok := r.managed[k]; ok {
+		for i := range td.Turns {
+			if td.Turns[i].ID == turnID {
+				td.Turns[i].AssistantMD += delta
+				break
+			}
+		}
+		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	r.mu.Unlock()
+
+	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:     "thread.delta",
+			Machine:  machine,
+			ThreadID: threadID,
+			TurnID:   turnID,
+			Delta:    delta,
+		})
+	}
+}
+
+func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, ctxTokens, outTokens int64) {
+	k := threadKey(machine, threadID)
+	var nextQueued QueuedMessage
+	var hasNextQueued bool
+	var title string
+	var onDone func(machine, threadID, title string, dur time.Duration)
+
+	r.mu.Lock()
+	act, ok := r.active[k]
+	if !ok || act == nil || act.turnID != turnID {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.active, k)
+	cancelledApprovals := r.cancelThreadToolApprovalsLocked(machine, threadID, false)
+	td, ok := r.managed[k]
+	if !ok {
+		r.mu.Unlock()
+		r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
+		return
+	}
+	for i := range td.Turns {
+		if td.Turns[i].ID == turnID {
+			td.Turns[i].Streaming = false
+			td.Turns[i].DurationMs = durationMs
+			td.Turns[i].ContextTokens = ctxTokens
+			td.Turns[i].OutputTokens = outTokens
+			turnMode := td.Turns[i].AccessMode
+			if turnMode == "" {
+				turnMode = td.AccessMode
+			}
+			if turnMode == AccessPlan && !td.Turns[i].PlanApproved && strings.TrimSpace(td.Turns[i].AssistantMD) != "" {
+				td.Turns[i].PlanReady = true
+			}
+			for _, st := range td.Turns[i].Steps {
+				if st.Kind == "edit" || st.Kind == "write" {
+					a, d := estimateEditLines(st.OldString, st.NewString)
+					td.DiffAdditions += a
+					td.DiffDeletions += d
+				}
+			}
+			break
+		}
+	}
+	td.ContextTokens = ctxTokens
+	td.OutputTokens += outTokens
+	td.Status = "idle"
+	td.StatusLine = ""
+	if td.Settled {
+		td.Bucket = BucketSettled
+	} else {
+		td.Bucket = BucketReady
+	}
+	td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	title = td.Title
+	onDone = r.onTurnDone
+
+	if len(td.Queue) > 0 {
+		nextQueued = td.Queue[0]
+		hasNextQueued = true
+		td.Queue = td.Queue[1:]
+	}
+	cp := cloneThreadDetail(td)
+	r.mu.Unlock()
+
+	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
+	r.publishThread(cp)
+	if onDone != nil {
+		onDone(machine, threadID, title, time.Duration(durationMs)*time.Millisecond)
+	}
+
+	// Automatically drain the next queued follow-up message!
+	if hasNextQueued {
+		_, _ = r.SendMessage(context.Background(), machine, threadID, SendMessageRequest{
+			Text:        nextQueued.Text,
+			Mode:        "send",
+			Attachments: nextQueued.Attachments,
+		})
+	}
+}
+
+func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, durationMs, ctxTokens, outTokens int64, errMsg string) {
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	act, ok := r.active[k]
+	if !ok || act == nil || act.turnID != turnID {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.active, k)
+	cancelledApprovals := r.cancelThreadToolApprovalsLocked(machine, threadID, false)
+	td, ok := r.managed[k]
+	if !ok {
+		r.mu.Unlock()
+		r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
+		return
+	}
+	for i := range td.Turns {
+		if td.Turns[i].ID == turnID {
+			td.Turns[i].Streaming = false
+			td.Turns[i].DurationMs = durationMs
+			if ctxTokens > 0 {
+				td.Turns[i].ContextTokens = ctxTokens
+			}
+			if outTokens > 0 {
+				td.Turns[i].OutputTokens = outTokens
+			}
+			for j := range td.Turns[i].Steps {
+				if td.Turns[i].Steps[j].Status == "running" {
+					td.Turns[i].Steps[j].Status = "error"
+					if td.Turns[i].Steps[j].Output == "" {
+						td.Turns[i].Steps[j].Output = errMsg
+					}
+				}
+			}
+			if strings.TrimSpace(td.Turns[i].AssistantMD) == "" {
+				td.Turns[i].AssistantMD = "Error: " + errMsg
+			} else {
+				td.Turns[i].AssistantMD += "\n\nError: " + errMsg
+			}
+			break
+		}
+	}
+	if ctxTokens > 0 {
+		td.ContextTokens = ctxTokens
+	}
+	td.OutputTokens += outTokens
+	td.Status = "error"
+	td.StatusLine = truncateUTF8(errMsg, 120)
+	if td.Settled {
+		td.Bucket = BucketSettled
+	} else {
+		td.Bucket = BucketReady
+	}
+	td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	cp := cloneThreadDetail(td)
+	r.mu.Unlock()
+
+	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
+	r.publishThread(cp)
+}
+
+func (r *ThreadRunner) ensureManagedThread(ctx context.Context, machine, id string) (*ThreadDetail, error) {
+	k := threadKey(machine, id)
+	r.mu.Lock()
+	if td, ok := r.managed[k]; ok {
+		r.mu.Unlock()
+		return td, nil
+	}
+	r.mu.Unlock()
+
+	detail, err := r.GetThread(ctx, machine, id)
+	if err != nil {
+		return nil, err
+	}
+	cp := cloneThreadDetail(&detail)
+	// Disk transcripts marked working by external mtime have no owning runner goroutine.
+	if cp.Status == "working" {
+		cp.Status = "idle"
+		cp.StatusLine = ""
+		if cp.Settled {
+			cp.Bucket = BucketSettled
+		} else {
+			cp.Bucket = BucketReady
+		}
+		for i := range cp.Turns {
+			cp.Turns[i].Streaming = false
+		}
+	}
+	fromLocalDisk := r.fleet.IsLocal(machine) && r.scanner.HasLocalFile(id)
+	r.mu.Lock()
+	if existing, ok := r.managed[k]; ok {
+		r.mu.Unlock()
+		return existing, nil
+	}
+	r.managed[k] = &cp
+	if fromLocalDisk && r.sessions[k] == "" {
+		r.sessions[k] = id
+	}
+	r.mu.Unlock()
+	return &cp, nil
+}
+
+func (r *ThreadRunner) publishThread(detail ThreadDetail) {
+	if r.broker == nil {
+		return
+	}
+	detail = normalizeThreadDetail(detail)
+	r.broker.Publish(WorkspaceEvent{
+		Type:     "thread.updated",
+		Machine:  detail.Machine,
+		ThreadID: detail.ID,
+		Payload:  detail,
+	})
+}
+
+func applyPatchToSummary(sum *ThreadSummary, p *threadPatch) {
+	if p == nil {
+		return
+	}
+	if p.Title != nil && *p.Title != "" {
+		sum.Title = *p.Title
+	}
+	if p.Settled != nil {
+		sum.Settled = *p.Settled
+		if sum.Settled {
+			sum.Bucket = BucketSettled
+		} else if sum.Status == "working" {
+			sum.Bucket = BucketActive
+		} else if sum.Status == "needs_you" {
+			sum.Bucket = BucketNeedsYou
+		} else {
+			sum.Bucket = BucketReady
+		}
+	}
+	if p.Pinned != nil {
+		sum.Pinned = *p.Pinned
+	}
+	if p.Agent != nil {
+		sum.Agent = *p.Agent
+	}
+	if p.Model != nil {
+		sum.Model = *p.Model
+	}
+	if p.Effort != nil {
+		sum.Effort = *p.Effort
+	}
+	if p.Worktree != nil {
+		sum.Worktree = *p.Worktree
+	}
+	if p.Branch != nil {
+		sum.Branch = *p.Branch
+	}
+	if p.AccessMode != nil {
+		sum.AccessMode = *p.AccessMode
+	}
+}
+
+func cloneThreadDetail(td *ThreadDetail) ThreadDetail {
+	cp := *td
+	cp.Turns = make([]Turn, len(td.Turns))
+	for i, t := range td.Turns {
+		t.Steps = cloneToolSteps(t.Steps)
+		t.EditedFiles = cloneSlice(t.EditedFiles)
+		t.Attachments = normalizeAttachmentRefs(t.Attachments)
+		if t.Approval != nil {
+			ap := *t.Approval
+			t.Approval = &ap
+		}
+		cp.Turns[i] = t
+	}
+	cp.Queue = make([]QueuedMessage, len(td.Queue))
+	for i, q := range td.Queue {
+		q.Attachments = normalizeAttachmentRefs(q.Attachments)
+		cp.Queue[i] = q
+	}
+	cp.PendingApprovals = cloneSlice(td.PendingApprovals)
+	if td.TriggerOrigin != nil {
+		to := *td.TriggerOrigin
+		cp.TriggerOrigin = &to
+	}
+	return normalizeThreadDetail(cp)
+}
+
+func buildInteractiveReplyChunks(machine, prompt string, mentions []string) []string {
+	ref := ""
+	if len(mentions) > 0 {
+		ref = fmt.Sprintf(" after reading `%s`", strings.Join(mentions, "`, `"))
+	}
+	return []string{
+		fmt.Sprintf("Checked `%s`%s for:\n\n> %s\n\n", machine, ref, truncateUTF8(prompt, 140)),
+		"### Plan\n",
+		"1. Verified the active worktree state and recent commits.\n",
+		"2. Confirmed all referenced files and tests are reachable on `" + machine + "`.\n",
+		"3. Ready to apply focused changes or run the test suite on your next instruction.\n",
+	}
+}
+
+func restingLabel(m Machine) string {
+	if m.Resting != nil {
+		return string(m.Resting.Tier)
+	}
+	return string(m.State)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}

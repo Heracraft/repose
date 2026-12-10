@@ -283,6 +283,12 @@ func grantReach(kind, scope, remote string, reposJSON []byte) (repo string, coun
 	if kind != string(connectorkinds.KindGitHub) {
 		return "", 0
 	}
+	// A narrow GitHub scope (repo:read:owner/repo, repo:edit:owner/repo)
+	// already names its exact repositories in scope; GitHubReach is for
+	// preset scopes only (DECISIONS I-2088).
+	if d := connectorkinds.Lookup(connectorkinds.KindGitHub); d != nil && d.IsNarrow(scope) {
+		return "", 0
+	}
 	var refs []connectorkinds.RepoRef
 	_ = json.Unmarshal(reposJSON, &refs)
 	repo, _, count = connectorkinds.GitHubReach(remote, scope, refs)

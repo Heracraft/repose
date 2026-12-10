@@ -1,0 +1,13 @@
+[Unit]
+Description=repose: workspace daemon Unix socket
+
+[Socket]
+ListenStream=/run/repose/workspace/workspace.sock
+SocketUser=dev
+SocketGroup=dev
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

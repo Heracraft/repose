@@ -1,0 +1,462 @@
+package workspace
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Platform ports excluded from workspace port discovery and preview proxying.
+var excludedPlatformPorts = map[int]bool{
+	5353: true,
+	5355: true,
+	5900: true,
+	6080: true,
+	6081: true,
+	9224: true,
+	9225: true,
+	9226: true,
+	9227: true,
+	9228: true,
+}
+
+var internalAgentProcs = []string{
+	"agy",
+	".claude-wrapped",
+	"claude",
+	"codex",
+	".codex-wrapped",
+	"opencode",
+	"gemini",
+	"pi",
+	"repose-workspace",
+	"repose-cockpit",
+	"cloudflared",
+	"systemd-resolve",
+	"sshd",
+	"gopls",
+	"rust-analyzer",
+	"tsserver",
+	"pyright",
+	"eslint_d",
+	"biome",
+}
+
+var (
+	ssPIDRe     = regexp.MustCompile(`users:\(\("([^"]+)",pid=(\d+)`)
+	htmlTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+)
+
+// ListPorts discovers live user-facing listening ports on the machine.
+func (s *Server) ListPorts(ctx context.Context, machine string) []ListeningPort {
+	if !s.fleet.IsLocal(machine) {
+		return []ListeningPort{}
+	}
+
+	val := s.portsCache.Do(machine, false, func() any {
+		return s.scanLocalPorts(ctx)
+	})
+	return val.([]ListeningPort)
+}
+
+func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	out, err := exec.CommandContext(ctx, "ss", "-Hltpn").Output()
+	if err != nil {
+		return []ListeningPort{}
+	}
+
+	// Map tmux pane PIDs -> window name + agent for 12-hop ancestor attribution.
+	paneByPID := listTmuxPaneOwners(ctx)
+
+	byPort := make(map[int]*portCandidate)
+
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		host, port, ok := parseHostPort(fields[3])
+		if !ok || port < 1024 || port > 65535 {
+			continue
+		}
+		if strings.HasPrefix(host, "127.0.0.5") {
+			continue
+		}
+		if s.isExcludedPort(port) {
+			continue
+		}
+
+		procName := ""
+		pid := 0
+		if m := ssPIDRe.FindStringSubmatch(line); m != nil {
+			procName = m[1]
+			pid, _ = strconv.Atoi(m[2])
+		}
+
+		if existing, exists := byPort[port]; exists {
+			if existing.port.PID == 0 && pid > 0 {
+				existing.port.PID = pid
+				existing.port.Process = procName
+			}
+			continue
+		}
+
+		c := &portCandidate{
+			port: ListeningPort{
+				Port:    port,
+				Host:    normalizeListenHost(host),
+				PID:     pid,
+				Process: procName,
+			},
+		}
+		if pid > 0 {
+			enrichCandidatePID(c, paneByPID)
+		}
+		if isInternalOrNoisePort(c.port.Port, c.port.PID, c.port.Process, c.cmd) {
+			continue
+		}
+		if c.isWorkspaceEnv || isWorkspaceSelfPort(c.port.Port, c.port.Process, c.cmd, c.cwd, "") {
+			continue
+		}
+		c.port.Framework = detectFramework(c.port.Process, c.cmd)
+		byPort[port] = c
+	}
+
+	var wg sync.WaitGroup
+	for _, c := range byPort {
+		wg.Add(1)
+		go func(cand *portCandidate) {
+			defer wg.Done()
+			probeCandidateHTTP(ctx, cand)
+		}(c)
+	}
+	wg.Wait()
+
+	result := make([]ListeningPort, 0, len(byPort))
+	for _, c := range byPort {
+		if isWorkspaceSelfPort(c.port.Port, c.port.Process, c.cmd, c.cwd, c.port.Title) {
+			continue
+		}
+		if c.port.Title == "" {
+			switch {
+			case c.port.Framework != "" && c.cwd != "":
+				c.port.Title = fmt.Sprintf("%s (%s)", c.port.Framework, filepath.Base(c.cwd))
+			case c.port.Framework != "":
+				c.port.Title = c.port.Framework
+			case c.port.Process != "":
+				c.port.Title = c.port.Process
+			default:
+				c.port.Title = fmt.Sprintf("Port %d", c.port.Port)
+			}
+		}
+		result = append(result, c.port)
+	}
+
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].HTTPOK != result[j].HTTPOK {
+			return result[i].HTTPOK
+		}
+		return result[i].Port < result[j].Port
+	})
+	return normalizePorts(result)
+}
+
+func (s *Server) isExcludedPort(port int) bool {
+	if port < 1024 || port > 65535 {
+		return true
+	}
+	if excludedPlatformPorts[port] {
+		return true
+	}
+	if port == 4173 || port == 4174 {
+		return true
+	}
+	if s.httpPort > 0 && port == s.httpPort {
+		return true
+	}
+	if s.previewPort > 0 && port == s.previewPort {
+		return true
+	}
+	return false
+}
+
+func isInternalOrNoisePort(port, pid int, proc, cmd string) bool {
+	lowerProc := strings.ToLower(proc)
+	lowerCmd := strings.ToLower(cmd)
+	for _, internal := range internalAgentProcs {
+		if lowerProc == internal || strings.HasPrefix(lowerProc, internal+"-") || strings.HasPrefix(lowerProc, internal+".") {
+			return true
+		}
+	}
+	if strings.HasSuffix(lowerProc, ".test") || strings.Contains(lowerCmd, "/go-build") || strings.Contains(lowerCmd, ".test ") {
+		return true
+	}
+	if pid == 0 && port >= 40000 {
+		return true
+	}
+	return false
+}
+
+type tmuxPaneOwner struct {
+	window string
+	agent  AgentKind
+}
+
+func listTmuxPaneOwners(ctx context.Context) map[int]tmuxPaneOwner {
+	out, err := exec.CommandContext(ctx, "tmux", "list-windows", "-a", "-F", "#{session_name}\t#{window_name}\t#{pane_pid}\t#{pane_current_command}").Output()
+	if err != nil {
+		return nil
+	}
+	res := make(map[int]tmuxPaneOwner)
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		parts := strings.Split(line, "\t")
+		if len(parts) < 4 || strings.HasPrefix(parts[0], wsViewSessionPrefix) {
+			continue
+		}
+		pid, _ := strconv.Atoi(parts[2])
+		if pid <= 0 {
+			continue
+		}
+		res[pid] = tmuxPaneOwner{
+			window: parts[1],
+			agent:  matchAgentKind(parts[3]),
+		}
+	}
+	return res
+}
+
+type portCandidate struct {
+	port           ListeningPort
+	cmd            string
+	cwd            string
+	isWorkspaceEnv bool
+}
+
+// isWorkspaceSelfPort filters out Repose's own web dev server (e.g., apps/web
+// Vite/SvelteKit server on :5173) so users never see a recursive mirror of the
+// workspace UI in Preview alongside their real application ports.
+func isWorkspaceSelfPort(port int, proc, cmd, cwd, title string) bool {
+	lowerProc := strings.ToLower(proc)
+	lowerCmd := strings.ToLower(cmd)
+	cwdSlash := filepath.ToSlash(strings.TrimRight(cwd, "/"))
+	lowerCWD := strings.ToLower(cwdSlash)
+
+	isVite := strings.Contains(lowerCmd, "vite") || strings.Contains(lowerCmd, "svelte-kit") || strings.Contains(lowerProc, "vite")
+	if isVite {
+		if cwd != "" {
+			if st, err := os.Stat(filepath.Join(cwd, "src", "routes", "workspace")); err == nil && st.IsDir() {
+				return true
+			}
+		}
+		inAppsWeb := strings.HasSuffix(lowerCWD, "/apps/web") || strings.Contains(lowerCmd, "/apps/web/")
+		if inAppsWeb && (port == 5173 || strings.Contains(lowerCWD, "repose") || strings.Contains(lowerCWD, "kanali") || strings.Contains(lowerCmd, "repose") || strings.Contains(lowerCmd, "kanali")) {
+			return true
+		}
+	}
+
+	if port == 5173 {
+		lowerTitle := strings.ToLower(strings.TrimSpace(title))
+		if lowerTitle == "repose" ||
+			strings.HasPrefix(lowerTitle, "repose:") ||
+			strings.HasPrefix(lowerTitle, "repose -") ||
+			strings.HasPrefix(lowerTitle, "repose —") ||
+			strings.Contains(lowerTitle, "repose workspace") {
+			return true
+		}
+	}
+	return false
+}
+
+func enrichCandidatePID(c *portCandidate, paneByPID map[int]tmuxPaneOwner) {
+	if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", c.port.PID)); err == nil && len(raw) > 0 {
+		parts := bytes.Split(bytes.TrimRight(raw, "\x00"), []byte{0})
+		args := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if len(part) > 0 {
+				args = append(args, string(part))
+			}
+		}
+		c.cmd = strings.Join(args, " ")
+	}
+	if cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", c.port.PID)); err == nil {
+		c.cwd = cwd
+	}
+	// Check only for the PUBLIC_WORKSPACE_MODE key presence without ever storing or logging env values.
+	if envRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", c.port.PID)); err == nil {
+		if bytes.Contains(envRaw, []byte("PUBLIC_WORKSPACE_MODE=")) {
+			c.isWorkspaceEnv = true
+		}
+	}
+	if c.port.Process == "" {
+		if comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", c.port.PID)); err == nil {
+			c.port.Process = strings.TrimSpace(string(comm))
+		}
+	}
+
+	// Walk parent PIDs up to 12 hops to attribute to a tmux window/agent.
+	cur := c.port.PID
+	for hops := 0; hops < 12 && cur > 1; hops++ {
+		if owner, ok := paneByPID[cur]; ok {
+			c.port.TmuxWindow = owner.window
+			c.port.Agent = owner.agent
+			break
+		}
+		ppid := readProcPPID(cur)
+		if ppid <= 1 || ppid == cur {
+			break
+		}
+		cur = ppid
+	}
+}
+
+func readProcPPID(pid int) int {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+	s := string(raw)
+	closeParen := strings.LastIndex(s, ")")
+	if closeParen < 0 || closeParen+2 >= len(s) {
+		return 0
+	}
+	fields := strings.Fields(s[closeParen+2:])
+	if len(fields) < 2 {
+		return 0
+	}
+	ppid, _ := strconv.Atoi(fields[1])
+	return ppid
+}
+
+func probeCandidateHTTP(ctx context.Context, c *portCandidate) {
+	client := &http.Client{
+		Timeout: 450 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", c.port.Port), nil)
+	if err != nil {
+		return
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	c.port.HTTPOK = true
+	if xpb := resp.Header.Get("X-Powered-By"); xpb != "" && c.port.Framework == "" {
+		c.port.Framework = xpb
+	}
+	if srv := resp.Header.Get("Server"); srv != "" && c.port.Framework == "" {
+		if len(srv) > 28 {
+			srv = srv[:28]
+		}
+		c.port.Framework = srv
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	if m := htmlTitleRe.FindSubmatch(body); m != nil {
+		title := strings.Join(strings.Fields(strings.TrimSpace(string(m[1]))), " ")
+		if len(title) > 60 {
+			title = title[:57] + "..."
+		}
+		c.port.Title = title
+	}
+}
+
+func parseHostPort(addr string) (string, int, bool) {
+	idx := strings.LastIndex(addr, ":")
+	if idx < 0 {
+		return "", 0, false
+	}
+	host := strings.Trim(addr[:idx], "[]")
+	port, err := strconv.Atoi(addr[idx+1:])
+	if err != nil {
+		return "", 0, false
+	}
+	return host, port, true
+}
+
+func normalizeListenHost(h string) string {
+	switch h {
+	case "", "*", "0.0.0.0", "::":
+		return "0.0.0.0"
+	case "::1":
+		return "127.0.0.1"
+	default:
+		return h
+	}
+}
+
+func detectFramework(proc, cmd string) string {
+	l := strings.ToLower(proc + " " + cmd)
+	switch {
+	case strings.Contains(l, "vite"):
+		if strings.Contains(l, "svelte") || strings.Contains(l, "apps/web") {
+			return "SvelteKit / Vite"
+		}
+		return "Vite"
+	case strings.Contains(l, "next-server") || strings.Contains(l, "next dev") || strings.Contains(l, "next start"):
+		return "Next.js"
+	case strings.Contains(l, "astro"):
+		return "Astro"
+	case strings.Contains(l, "uvicorn") || strings.Contains(l, "fastapi"):
+		return "FastAPI"
+	case strings.Contains(l, "flask"):
+		return "Flask"
+	case strings.Contains(l, "http.server"):
+		return "Python HTTP"
+	case strings.Contains(l, "python"):
+		return "Python"
+	case strings.Contains(l, "postgres"):
+		return "PostgreSQL"
+	case strings.Contains(l, "redis"):
+		return "Redis"
+	case strings.Contains(l, "go run") || strings.Contains(l, "cmd/api"):
+		return "Go HTTP"
+	case strings.Contains(l, "bun"):
+		return "Bun"
+	case strings.Contains(l, "node"):
+		return "Node.js"
+	case strings.Contains(l, "puma") || strings.Contains(l, "ruby"):
+		return "Rails"
+	case strings.Contains(l, "cargo"):
+		return "Rust"
+	default:
+		return ""
+	}
+}
+
+func matchAgentKind(name string) AgentKind {
+	l := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case l == "claude" || strings.Contains(l, "claude-wrapped"):
+		return AgentClaude
+	case l == "codex" || strings.Contains(l, "codex-wrapped"):
+		return AgentCodex
+	case l == "agy" || strings.HasPrefix(l, "agy-"):
+		return AgentAgy
+	case l == "opencode":
+		return AgentOpenCode
+	case l == "gemini":
+		return AgentGemini
+	case l == "pi":
+		return AgentPi
+	default:
+		return ""
+	}
+}

@@ -34,6 +34,12 @@ type ServerStatus struct {
 	// Connector is the connector the row comes from or was adopted by
 	// (DECISIONS I-1846, I-1848).
 	Connector string `json:"connector,omitempty"`
+	// Kind, Scope, Scopes and NarrowScopes describe a connector row so
+	// agents discover accepted scopes locally (DECISIONS I-2088).
+	Kind         string   `json:"kind,omitempty"`
+	Scope        string   `json:"scope,omitempty"`
+	Scopes       []string `json:"scopes,omitempty"`
+	NarrowScopes []string `json:"narrow_scopes,omitempty"`
 }
 
 // layer is where an agent's entry was found.
@@ -145,6 +151,7 @@ func ReadStatus(p Paths) (*Status, error) {
 	for name, e := range reg.NoMCP {
 		r := row(key{name, FromRepose, ""})
 		r.Connector = name
+		fillConnectorStatus(r, e)
 		r.State = "no MCP server; " + ConnectorState(e)
 	}
 	// A connector whose name the user's own entry holds gets a row that
@@ -214,6 +221,7 @@ func ReadStatus(p Paths) (*Status, error) {
 		}
 		if e, ok := reg.Connectors[conn]; ok && conn != "" {
 			r.Connector = conn
+			fillConnectorStatus(r, e)
 			r.Needs = nil // an adopted server drops the laptop's headers
 			r.Missing = nil
 			if k.from == FromRepose && !strings.HasPrefix(r.State, YoursWinsPrefix) {

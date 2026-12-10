@@ -19,7 +19,18 @@ export default defineConfig({
 		// a secure context (PKCE uses crypto.subtle), so `just web` puts the
 		// dev server behind `tailscale serve` on the machine's ts.net name.
 		host: '0.0.0.0',
-		allowedHosts: ['.ts.net']
+		allowedHosts: ['.ts.net'],
+		proxy: {
+			'/api/v1': {
+				target: 'http://127.0.0.1:4173',
+				changeOrigin: false
+			},
+			'/ws/v1': {
+				target: 'ws://127.0.0.1:4173',
+				ws: true,
+				changeOrigin: false
+			}
+		}
 	},
 	preview: {
 		host: '0.0.0.0'

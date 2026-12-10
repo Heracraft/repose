@@ -1,0 +1,1116 @@
+@import '@xterm/xterm/css/xterm.css';
+
+/* ==========================================================================
+   Repose Unified Workspace — Visual System
+   Scoped to .ws-root so marketing/dashboard routes remain untouched.
+   Strict 5-step type scale: 11px, 12px, 13px, 14px, 17px
+   Strict 3-step radius: 6px, 10px, 14px (+ 999px strictly for dots/switches)
+   Strict 3-step surface elevation in both Light and Dark themes.
+   ========================================================================== */
+
+/* Eliminate outer page scrollbar & gutter when the full-viewport workspace mounts. */
+html:has(.ws-root),
+body:has(.ws-root) {
+	height: 100dvh;
+	width: 100vw;
+	overflow: hidden;
+	scrollbar-gutter: auto;
+	background: #f7f8fa;
+}
+
+@media (prefers-color-scheme: dark) {
+	html:not(.light):not([data-theme='light']):has(.ws-root),
+	html:not(.light):not([data-theme='light']) body:has(.ws-root) {
+		background: #0b0b0e;
+	}
+}
+
+html[data-theme='dark']:has(.ws-root),
+html.dark:has(.ws-root),
+html[data-theme='dark'] body:has(.ws-root),
+html.dark body:has(.ws-root) {
+	background: #0b0b0e;
+}
+
+/* Compact, centered toasts for workspace feedback */
+body:has(.ws-root) [data-sonner-toaster] {
+	--width: fit-content;
+}
+
+body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true'] {
+	width: fit-content;
+	min-width: 180px;
+	max-width: min(380px, calc(100vw - 32px));
+	margin-inline: auto;
+	padding: 10px 14px;
+}
+
+/* ---------- Light Tokens (Default — Cool-Crisp Alabaster + Pure White) ---------- */
+
+.ws-root {
+	/* Layout geometry */
+	--ws-header-h: 48px;
+	--ws-mobile-header-h: 52px;
+	--ws-mobile-nav-h: 56px;
+	--ws-rail-w: 264px;
+	--ws-prose-max: 720px;
+
+	/* 5-step Type Scale */
+	--ws-text-xs: 11px;
+	--ws-text-sm: 12px;
+	--ws-text-md: 13px;
+	--ws-text-base: 14px;
+	--ws-text-lg: 16px;
+
+	/* 3-step Radius (+ 999px strictly for dots/switches) */
+	--ws-radius-sm: 6px;
+	--ws-radius-md: 10px;
+	--ws-radius-lg: 12px;
+	--ws-radius-pill: 999px;
+
+	/* Cool-Crisp Alabaster + Luminous White Surfaces (Light) */
+	--ws-rail-bg: #f7f8fa;
+	--ws-chrome-bg: #f7f8fa;
+	--ws-canvas-bg: #ffffff;
+	--ws-elevated-bg: #ffffff;
+	--ws-surface-subtle: #f2f4f7;
+	--ws-surface-muted: #f2f4f7;
+	--ws-panel-card-bg: #ffffff;
+	--ws-track-bg: #f2f4f7;
+	--ws-user-bg: #f2f4f7;
+	--ws-pop-bg: #ffffff;
+	--ws-term-bg: #f7f8fa;
+	--ws-term-fg: #111113;
+
+	/* Interactive Hover & Active Rail States (Light) */
+	--ws-hover-canvas: rgba(17, 17, 19, 0.04);
+	--ws-hover-rail: rgba(17, 17, 19, 0.045);
+	--ws-selected-rail-bg: #ffffff;
+	--ws-selected-rail-shadow:
+		0 0 0 1px rgba(17, 17, 19, 0.07),
+		0 1px 2px rgba(17, 17, 19, 0.04);
+
+	/* Whisper Shadows & Hairlines (Light) */
+	--ws-elevated-shadow: 0 1px 2px rgba(17, 17, 19, 0.04);
+	--ws-seg-shadow:
+		0 0 0 1px rgba(17, 17, 19, 0.06),
+		0 1px 2px rgba(17, 17, 19, 0.04);
+	--ws-composer-shadow:
+		0 2px 10px rgba(17, 17, 19, 0.04),
+		0 1px 2px rgba(17, 17, 19, 0.03);
+	--ws-pop-shadow:
+		0 4px 16px rgba(17, 17, 19, 0.08),
+		0 0 0 1px rgba(17, 17, 19, 0.07);
+	--ws-border-soft: rgba(17, 17, 19, 0.07);
+	--ws-border-strong: rgba(17, 17, 19, 0.12);
+	--ws-border-hover: rgba(17, 17, 19, 0.22);
+	--ws-composer-border: rgba(17, 17, 19, 0.13);
+	--ws-accent: #1d4ed8;
+	--ws-focus-ring: 0 0 0 2px rgba(29, 78, 216, 0.18);
+
+	/* Verified WCAG Light Ink Ladder */
+	--ws-ink: #111113;
+	--ws-ink-2: #52555e;
+	--ws-ink-3: #646873;
+	--ws-ink-muted: #8a8f98;
+	--ws-inline-code-bg: #f2f4f7;
+	--ws-inline-code-ink: #111113;
+
+	/* Explicit Disabled CTA & Verified Attention Badge Tokens (Light) */
+	--ws-btn-disabled-bg: #e5e7eb;
+	--ws-btn-disabled-ink: #646873;
+	--ws-badge-warn-bg: #fef3c7;
+	--ws-badge-warn-ink: #92400e;
+	--ws-badge-warn-border: rgba(146, 64, 14, 0.2);
+	--ws-approval-bg: #ffffff;
+	--ws-approval-border: rgba(17, 17, 19, 0.1);
+	--ws-modal-scrim: rgba(17, 17, 19, 0.38);
+	--ws-modal-track-bg: #f2f4f7;
+	--ws-modal-thumb-bg: #ffffff;
+	--ws-modal-thumb-border: rgba(17, 17, 19, 0.08);
+	--ws-switch-off-bg: rgba(17, 17, 19, 0.12);
+	--ws-switch-off-border: transparent;
+	--ws-switch-on-bg: #111113;
+	--ws-switch-thumb-off: #ffffff;
+	--ws-switch-thumb-on: #ffffff;
+	--ws-switch-thumb-shadow: 0 1px 2px rgba(17, 17, 19, 0.22);
+
+	/* Harmonize inherited Herakraft tokens inside .ws-root (Light) */
+	--hk-bg: #f7f8fa;
+	--hk-surface: #ffffff;
+	--hk-surface-2: #f2f4f7;
+	--hk-hover: rgba(17, 17, 19, 0.04);
+	--hk-active: rgba(17, 17, 19, 0.075);
+	--hk-hairline: rgba(17, 17, 19, 0.07);
+	--hk-border: rgba(17, 17, 19, 0.12);
+	--hk-border-strong: rgba(17, 17, 19, 0.2);
+	--hk-text: #111113;
+	--hk-text-2: #52555e;
+	--hk-text-3: #646873;
+	--hk-text-4: #8a8f98;
+	--hk-accent: #1d4ed8;
+	--hk-invert-bg: #111113;
+	--hk-invert-bg-hover: #27272a;
+	--hk-invert-text: #ffffff;
+	--hk-shadow-pop:
+		0 4px 16px rgba(17, 17, 19, 0.08),
+		0 0 0 1px rgba(17, 17, 19, 0.07);
+	--hk-busy: #111113;
+	--hk-busy-halo: rgba(17, 17, 19, 0.16);
+
+	/* Strict 2-Signal Color Discipline (Light):
+	   Pure neutrals everywhere; Repose Blue (#1D4ED8) strictly for links/focus;
+	   Honey-Amber ONLY for pending approvals; muted red ONLY for errors & destructive confirm. */
+	--hk-ok: var(--ws-ink);
+	--hk-ok-dot: var(--ws-ink);
+	--hk-ok-wash: rgba(17, 17, 19, 0.05);
+	--hk-ice-ink: var(--ws-ink-2);
+	--ws-active-dot: var(--ws-ink);
+	--ws-active-halo: rgba(17, 17, 19, 0.16);
+	--ws-webhook: var(--ws-ink-2);
+	--ws-webhook-wash: #f2f4f7;
+	--ws-warn-bg: #fffbeb;
+	--ws-warn-border: rgba(217, 119, 6, 0.24);
+	--hk-warn-dot: #d97706;
+	--hk-warn: #92400e;
+	--hk-warn-wash: #fffbeb;
+	--hk-err: #b91c1c;
+	--hk-err-dot: #dc2626;
+	--hk-err-wash: #fef2f2;
+	--hk-on-err: #ffffff;
+
+	/* Inline code-diff washes (used only inside expanded edit steps) */
+	--ws-diff-add-bg: rgb(16 185 129 / 0.1);
+	--ws-diff-add-word: rgb(16 185 129 / 0.22);
+	--ws-diff-add-ink: #047857;
+	--ws-diff-del-bg: rgb(220 38 38 / 0.09);
+	--ws-diff-del-word: rgb(220 38 38 / 0.2);
+	--ws-diff-del-ink: #b91c1c;
+
+	/* Light-surface syntax tokens for inline diffs */
+	--ws-syn-text: #111113;
+	--ws-syn-comment: #646873;
+	--ws-syn-keyword: #52555e;
+	--ws-syn-fn: #111113;
+	--ws-syn-key: #374151;
+	--ws-syn-punct: #646873;
+	--ws-syn-string: #1d4ed8;
+	--ws-syn-number: #92400e;
+	--ws-syn-add: #047857;
+	--ws-syn-del: #b91c1c;
+
+	/* Custom thin scrollbars */
+	--ws-scroll-thumb: rgba(17, 17, 19, 0.14);
+	--ws-scroll-thumb-hover: rgba(17, 17, 19, 0.26);
+	--ws-scroll-code-thumb: rgb(244 244 245 / 0.16);
+	--ws-scroll-code-thumb-hover: rgb(244 244 245 / 0.28);
+
+	/* Motion budget */
+	--ws-ease: cubic-bezier(0.2, 0, 0, 1);
+	--ws-dur-hover: 80ms;
+	--ws-dur-pop: 120ms;
+	--ws-dur-pane: 160ms;
+
+	position: relative;
+	height: 100dvh;
+	width: 100vw;
+	overflow: hidden;
+	background: var(--ws-rail-bg);
+	color: var(--ws-ink);
+	font-family: var(--hk-font-sans);
+	font-size: var(--ws-text-base);
+	line-height: 1.5;
+	font-variant-ligatures: no-contextual;
+}
+
+/* ---------- Dark Tokens (Preserved Neutral Surfaces + 2-Signal Discipline) ---------- */
+
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light']) .ws-root {
+		--ws-rail-bg: #0b0b0e;
+		--ws-chrome-bg: #0b0b0e;
+		--ws-canvas-bg: #111115;
+		--ws-elevated-bg: #18181d;
+		--ws-surface-subtle: #18181d;
+		--ws-surface-muted: #16161b;
+		--ws-panel-card-bg: #111115;
+		--ws-track-bg: rgb(255 255 255 / 0.05);
+		--ws-user-bg: #1c1c23;
+		--ws-pop-bg: #1c1c22;
+		--ws-term-bg: #0e0e11;
+		--ws-term-fg: #e8e8e4;
+
+		--ws-hover-canvas: rgba(255, 255, 255, 0.04);
+		--ws-hover-rail: rgba(255, 255, 255, 0.05);
+		--ws-selected-rail-bg: rgba(255, 255, 255, 0.08);
+		--ws-selected-rail-shadow: none;
+
+		--ws-elevated-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
+		--ws-seg-shadow: 0 1px 2px rgb(0 0 0 / 0.36);
+		--ws-composer-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
+		--ws-pop-shadow:
+			0 10px 32px rgb(0 0 0 / 0.45),
+			0 1px 3px rgb(0 0 0 / 0.28);
+		--ws-border-soft: rgb(255 255 255 / 0.07);
+		--ws-border-strong: rgb(255 255 255 / 0.14);
+		--ws-border-hover: rgb(255 255 255 / 0.22);
+		--ws-composer-border: rgb(255 255 255 / 0.09);
+		--ws-accent: #60a5fa;
+		--ws-focus-ring: 0 0 0 2px rgba(96, 165, 250, 0.24);
+
+		--ws-ink: #f4f4f5;
+		--ws-ink-2: #a1a1aa;
+		--ws-ink-3: #8b8b94;
+		--ws-ink-muted: #5f636e;
+		--ws-inline-code-bg: rgb(255 255 255 / 0.08);
+		--ws-inline-code-ink: #f4f4f5;
+
+		--ws-btn-disabled-bg: rgba(255, 255, 255, 0.08);
+		--ws-btn-disabled-ink: #5f5f68;
+		--ws-badge-warn-bg: #f59e0b;
+		--ws-badge-warn-ink: #09090b;
+		--ws-badge-warn-border: transparent;
+		--ws-approval-bg: rgba(245, 158, 11, 0.07);
+		--ws-approval-border: rgba(245, 158, 11, 0.22);
+		--ws-modal-scrim: rgba(0, 0, 0, 0.62);
+		--ws-modal-track-bg: #111115;
+		--ws-modal-thumb-bg: #26262e;
+		--ws-modal-thumb-border: var(--ws-border-strong);
+		--ws-switch-off-bg: rgba(255, 255, 255, 0.14);
+		--ws-switch-off-border: transparent;
+		--ws-switch-on-bg: #f4f4f5;
+		--ws-switch-thumb-off: #a1a1aa;
+		--ws-switch-thumb-on: #09090b;
+		--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+
+		--hk-bg: #0b0b0e;
+		--hk-surface: #18181d;
+		--hk-surface-2: #1c1c23;
+		--hk-hover: rgb(250 250 250 / 0.05);
+		--hk-active: rgb(250 250 250 / 0.09);
+		--hk-hairline: rgb(255 255 255 / 0.07);
+		--hk-border: rgb(255 255 255 / 0.1);
+		--hk-border-strong: rgb(255 255 255 / 0.16);
+		--hk-text: #f4f4f5;
+		--hk-text-2: #a1a1aa;
+		--hk-text-3: #8b8b94;
+		--hk-text-4: #5f5f68;
+		--hk-accent: #60a5fa;
+		--hk-invert-bg: #f4f4f5;
+		--hk-invert-bg-hover: #d4d4d8;
+		--hk-invert-text: #09090b;
+		--hk-shadow-pop:
+			0 0 0 1px rgb(255 255 255 / 0.08),
+			0 12px 32px -8px rgb(0 0 0 / 0.6);
+		--hk-busy: #e4e4e7;
+		--hk-busy-halo: rgb(244 244 245 / 0.22);
+
+		--hk-ok: var(--ws-ink);
+		--hk-ok-dot: var(--ws-ink);
+		--hk-ok-wash: rgb(255 255 255 / 0.08);
+		--hk-ice-ink: var(--ws-ink-2);
+		--ws-active-dot: var(--ws-ink);
+		--ws-active-halo: rgb(244 244 245 / 0.22);
+		--ws-webhook: var(--ws-ink-2);
+		--ws-webhook-wash: rgb(255 255 255 / 0.07);
+		--ws-warn-bg: rgba(245, 158, 11, 0.08);
+		--ws-warn-border: rgba(245, 158, 11, 0.24);
+		--hk-warn-dot: #f59e0b;
+		--hk-warn: #fbbf24;
+		--hk-warn-wash: rgb(245 158 11 / 0.12);
+		--hk-err: #f87171;
+		--hk-err-dot: #f87171;
+		--hk-err-wash: rgb(248 113 113 / 0.12);
+		--hk-on-err: #09090b;
+
+		--ws-diff-add-bg: rgb(16 185 129 / 0.12);
+		--ws-diff-add-word: rgb(16 185 129 / 0.28);
+		--ws-diff-add-ink: #6ee7b7;
+		--ws-diff-del-bg: rgb(239 68 68 / 0.13);
+		--ws-diff-del-word: rgb(239 68 68 / 0.28);
+		--ws-diff-del-ink: #fca5a5;
+		--ws-syn-text: var(--hk-code-text, #e4e4e7);
+		--ws-syn-comment: var(--hk-code-comment, #8b8b94);
+		--ws-syn-keyword: var(--hk-code-keyword, #a1a1aa);
+		--ws-syn-fn: var(--hk-code-fn, #f4f4f5);
+		--ws-syn-key: var(--hk-code-key, #d4d4d8);
+		--ws-syn-punct: var(--hk-code-punct, #a1a1aa);
+		--ws-syn-string: var(--hk-code-string, #93c5fd);
+		--ws-syn-number: var(--hk-code-number, #fcd34d);
+		--ws-syn-add: var(--hk-code-ok, #6ee7b7);
+		--ws-syn-del: var(--hk-code-5xx, #fca5a5);
+		--ws-scroll-thumb: rgb(244 244 245 / 0.14);
+		--ws-scroll-thumb-hover: rgb(244 244 245 / 0.26);
+	}
+}
+
+:root[data-theme='dark'] .ws-root,
+:root.dark .ws-root {
+	--ws-rail-bg: #0b0b0e;
+	--ws-chrome-bg: #0b0b0e;
+	--ws-canvas-bg: #111115;
+	--ws-elevated-bg: #18181d;
+	--ws-surface-subtle: #18181d;
+	--ws-surface-muted: #16161b;
+	--ws-panel-card-bg: #111115;
+	--ws-track-bg: rgb(255 255 255 / 0.05);
+	--ws-user-bg: #1c1c23;
+	--ws-pop-bg: #1c1c22;
+	--ws-term-bg: #0e0e11;
+	--ws-term-fg: #e8e8e4;
+
+	--ws-hover-canvas: rgba(255, 255, 255, 0.04);
+	--ws-hover-rail: rgba(255, 255, 255, 0.05);
+	--ws-selected-rail-bg: rgba(255, 255, 255, 0.08);
+	--ws-selected-rail-shadow: none;
+
+	--ws-elevated-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
+	--ws-seg-shadow: 0 1px 2px rgb(0 0 0 / 0.36);
+	--ws-composer-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
+	--ws-pop-shadow:
+		0 10px 32px rgb(0 0 0 / 0.45),
+		0 1px 3px rgb(0 0 0 / 0.28);
+	--ws-border-soft: rgb(255 255 255 / 0.07);
+	--ws-border-strong: rgb(255 255 255 / 0.14);
+	--ws-border-hover: rgb(255 255 255 / 0.22);
+	--ws-composer-border: rgb(255 255 255 / 0.09);
+	--ws-accent: #60a5fa;
+	--ws-focus-ring: 0 0 0 2px rgba(96, 165, 250, 0.24);
+
+	--ws-ink: #f4f4f5;
+	--ws-ink-2: #a1a1aa;
+	--ws-ink-3: #8b8b94;
+	--ws-ink-muted: #5f636e;
+	--ws-inline-code-bg: rgb(255 255 255 / 0.08);
+	--ws-inline-code-ink: #f4f4f5;
+
+	--ws-btn-disabled-bg: rgba(255, 255, 255, 0.08);
+	--ws-btn-disabled-ink: #5f5f68;
+	--ws-badge-warn-bg: #f59e0b;
+	--ws-badge-warn-ink: #09090b;
+	--ws-badge-warn-border: transparent;
+	--ws-approval-bg: rgba(245, 158, 11, 0.07);
+	--ws-approval-border: rgba(245, 158, 11, 0.22);
+	--ws-modal-scrim: rgba(0, 0, 0, 0.62);
+	--ws-modal-track-bg: #111115;
+	--ws-modal-thumb-bg: #26262e;
+	--ws-modal-thumb-border: var(--ws-border-strong);
+	--ws-switch-off-bg: rgba(255, 255, 255, 0.14);
+	--ws-switch-off-border: transparent;
+	--ws-switch-on-bg: #f4f4f5;
+	--ws-switch-thumb-off: #a1a1aa;
+	--ws-switch-thumb-on: #09090b;
+	--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+
+	--hk-bg: #0b0b0e;
+	--hk-surface: #18181d;
+	--hk-surface-2: #1c1c23;
+	--hk-hover: rgb(250 250 250 / 0.05);
+	--hk-active: rgb(250 250 250 / 0.09);
+	--hk-hairline: rgb(255 255 255 / 0.07);
+	--hk-border: rgb(255 255 255 / 0.1);
+	--hk-border-strong: rgb(255 255 255 / 0.16);
+	--hk-text: #f4f4f5;
+	--hk-text-2: #a1a1aa;
+	--hk-text-3: #8b8b94;
+	--hk-text-4: #5f5f68;
+	--hk-accent: #60a5fa;
+	--hk-invert-bg: #f4f4f5;
+	--hk-invert-bg-hover: #d4d4d8;
+	--hk-invert-text: #09090b;
+	--hk-shadow-pop:
+		0 0 0 1px rgb(255 255 255 / 0.08),
+		0 12px 32px -8px rgb(0 0 0 / 0.6);
+	--hk-busy: #e4e4e7;
+	--hk-busy-halo: rgb(244 244 245 / 0.22);
+
+	--hk-ok: var(--ws-ink);
+	--hk-ok-dot: var(--ws-ink);
+	--hk-ok-wash: rgb(255 255 255 / 0.08);
+	--hk-ice-ink: var(--ws-ink-2);
+	--ws-active-dot: var(--ws-ink);
+	--ws-active-halo: rgb(244 244 245 / 0.22);
+	--ws-webhook: var(--ws-ink-2);
+	--ws-webhook-wash: rgb(255 255 255 / 0.07);
+	--ws-warn-bg: rgba(245, 158, 11, 0.08);
+	--ws-warn-border: rgba(245, 158, 11, 0.24);
+	--hk-warn-dot: #f59e0b;
+	--hk-warn: #fbbf24;
+	--hk-warn-wash: rgb(245 158 11 / 0.12);
+	--hk-err: #f87171;
+	--hk-err-dot: #f87171;
+	--hk-err-wash: rgb(248 113 113 / 0.12);
+	--hk-on-err: #09090b;
+
+	--ws-diff-add-bg: rgb(16 185 129 / 0.12);
+	--ws-diff-add-word: rgb(16 185 129 / 0.28);
+	--ws-diff-add-ink: #6ee7b7;
+	--ws-diff-del-bg: rgb(239 68 68 / 0.13);
+	--ws-diff-del-word: rgb(239 68 68 / 0.28);
+	--ws-diff-del-ink: #fca5a5;
+	--ws-syn-text: var(--hk-code-text, #e4e4e7);
+	--ws-syn-comment: var(--hk-code-comment, #8b8b94);
+	--ws-syn-keyword: var(--hk-code-keyword, #a1a1aa);
+	--ws-syn-fn: var(--hk-code-fn, #f4f4f5);
+	--ws-syn-key: var(--hk-code-key, #d4d4d8);
+	--ws-syn-punct: var(--hk-code-punct, #a1a1aa);
+	--ws-syn-string: var(--hk-code-string, #93c5fd);
+	--ws-syn-number: var(--hk-code-number, #fcd34d);
+	--ws-syn-add: var(--hk-code-ok, #6ee7b7);
+	--ws-syn-del: var(--hk-code-5xx, #fca5a5);
+	--ws-scroll-thumb: rgb(244 244 245 / 0.14);
+	--ws-scroll-thumb-hover: rgb(244 244 245 / 0.26);
+}
+
+/* ---------- Workspace Typography Restraint ---------- */
+
+.ws-root :where(h1, h2, h3, h4, h5, h6) {
+	font-family: var(--hk-font-sans);
+	font-weight: 600;
+	letter-spacing: -0.015em;
+	color: var(--hk-text);
+}
+
+.ws-root .ws-mono {
+	font-family: var(--hk-font-mono);
+	font-variant-ligatures: no-contextual;
+	font-variant-numeric: tabular-nums;
+}
+
+.ws-root .ws-tabular {
+	font-variant-numeric: tabular-nums;
+}
+
+.ws-root .ws-kbd {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 18px;
+	height: 18px;
+	padding: 0 5px;
+	border: 1px solid var(--ws-border-soft);
+	border-radius: var(--ws-radius-sm);
+	background: var(--ws-elevated-bg);
+	font-family: var(--hk-font-mono);
+	font-size: var(--ws-text-xs);
+	line-height: 14px;
+	color: var(--hk-text-3);
+	white-space: nowrap;
+}
+
+@media (max-width: 767.98px), (hover: none) {
+	.ws-root .ws-kbd {
+		display: none;
+	}
+}
+
+/* ---------- Markdown Prose Lists & Inline Code (Restored Over Tailwind Preflight) ---------- */
+
+.ws-root .ws-md ul {
+	list-style-type: disc;
+	list-style-position: outside;
+	margin: 0 0 12px;
+	padding-left: 1.35rem;
+}
+
+.ws-root .ws-md ol {
+	list-style-type: decimal;
+	list-style-position: outside;
+	margin: 0 0 12px;
+	padding-left: 1.35rem;
+}
+
+.ws-root .ws-md ul ul {
+	list-style-type: circle;
+	margin: 4px 0 4px;
+}
+
+.ws-root .ws-md ul ol,
+.ws-root .ws-md ol ul,
+.ws-root .ws-md ol ol {
+	margin: 4px 0 4px;
+}
+
+.ws-root .ws-md li {
+	margin: 4px 0;
+	padding-left: 2px;
+}
+
+.ws-root .ws-md li::marker {
+	color: var(--hk-text-3);
+}
+
+.ws-root .ws-md li > p {
+	margin: 0 0 6px;
+}
+
+.ws-root .ws-md li > p:last-child {
+	margin-bottom: 0;
+}
+
+.ws-root .ws-md .ws-inline-code {
+	display: inline;
+	margin: 0;
+	padding: 0.5px 3px;
+	border: 0;
+	border-radius: 4px;
+	background: var(--ws-inline-code-bg);
+	font-family: var(--hk-font-mono);
+	font-size: 12px;
+	line-height: 1.45;
+	color: var(--ws-inline-code-ink);
+	white-space: nowrap;
+	word-break: normal;
+	overflow-wrap: normal;
+	-webkit-box-decoration-break: clone;
+	box-decoration-break: clone;
+}
+
+.ws-root .ws-md .ws-inline-code.ws-inline-code--wrap {
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+/* ---------- Global Custom 6px Thin Scrollbars ---------- */
+
+.ws-scroll,
+.ws-root * {
+	scrollbar-width: thin;
+	scrollbar-color: var(--ws-scroll-thumb) transparent;
+}
+
+.ws-scroll::-webkit-scrollbar,
+.ws-root *::-webkit-scrollbar {
+	width: 6px;
+	height: 6px;
+}
+
+.ws-scroll::-webkit-scrollbar-track,
+.ws-root *::-webkit-scrollbar-track {
+	background: transparent;
+}
+
+.ws-scroll::-webkit-scrollbar-thumb,
+.ws-root *::-webkit-scrollbar-thumb {
+	background-color: var(--ws-scroll-thumb);
+	border-radius: 999px;
+}
+
+.ws-scroll::-webkit-scrollbar-thumb:hover,
+.ws-root *::-webkit-scrollbar-thumb:hover {
+	background-color: var(--ws-scroll-thumb-hover);
+}
+
+.ws-scroll::-webkit-scrollbar-corner,
+.ws-root *::-webkit-scrollbar-corner {
+	background: transparent;
+}
+
+/* Dark code panes keep dark-matched thin scrollbars even in light mode. */
+.ws-root .ws-code-scroll,
+.ws-root .ws-code-block pre {
+	scrollbar-color: var(--ws-scroll-code-thumb) transparent;
+}
+
+.ws-root .ws-code-scroll::-webkit-scrollbar-thumb,
+.ws-root .ws-code-block pre::-webkit-scrollbar-thumb {
+	background-color: var(--ws-scroll-code-thumb);
+}
+
+.ws-root .ws-code-scroll::-webkit-scrollbar-thumb:hover,
+.ws-root .ws-code-block pre::-webkit-scrollbar-thumb:hover {
+	background-color: var(--ws-scroll-code-thumb-hover);
+}
+
+/* ---------- Herakraft highlight.js Theme (Code Blocks: Dark in Both Themes) ---------- */
+
+.ws-root .ws-code-block {
+	background: var(--hk-code-bg);
+	color: var(--hk-code-text);
+	border: 1px solid var(--hk-code-border);
+	border-radius: var(--ws-radius-md);
+	overflow: hidden;
+}
+
+.ws-root .ws-code-block pre,
+.ws-root pre.ws-code-pre {
+	margin: 0;
+	padding: 12px 14px;
+	overflow-x: auto;
+	background: var(--hk-code-bg);
+	color: var(--hk-code-text);
+	font-family: var(--hk-font-mono);
+	font-size: 12px;
+	line-height: 18px;
+	font-variant-ligatures: no-contextual;
+}
+
+.ws-root .ws-code-block code,
+.ws-root pre.ws-code-pre code {
+	background: transparent;
+	border: 0;
+	padding: 0;
+	color: inherit;
+	font-size: inherit;
+}
+
+.ws-root .ws-code-block .hljs-comment,
+.ws-root .ws-code-block .hljs-quote,
+.ws-root pre.hljs .hljs-comment,
+.ws-root pre.hljs .hljs-quote {
+	color: var(--hk-code-comment);
+	font-style: italic;
+}
+
+.ws-root .ws-code-block .hljs-keyword,
+.ws-root .ws-code-block .hljs-selector-tag,
+.ws-root .ws-code-block .hljs-meta,
+.ws-root .ws-code-block .hljs-type,
+.ws-root .ws-code-block .hljs-built_in,
+.ws-root pre.hljs .hljs-keyword,
+.ws-root pre.hljs .hljs-selector-tag,
+.ws-root pre.hljs .hljs-meta,
+.ws-root pre.hljs .hljs-type,
+.ws-root pre.hljs .hljs-built_in {
+	color: var(--hk-code-keyword);
+	font-weight: 500;
+}
+
+.ws-root .ws-code-block .hljs-title,
+.ws-root .ws-code-block .hljs-title.function_,
+.ws-root .ws-code-block .hljs-title.class_,
+.ws-root .ws-code-block .hljs-section,
+.ws-root pre.hljs .hljs-title,
+.ws-root pre.hljs .hljs-section {
+	color: var(--hk-code-fn);
+	font-weight: 500;
+}
+
+.ws-root .ws-code-block .hljs-attr,
+.ws-root .ws-code-block .hljs-attribute,
+.ws-root .ws-code-block .hljs-property,
+.ws-root .ws-code-block .hljs-name,
+.ws-root .ws-code-block .hljs-tag,
+.ws-root pre.hljs .hljs-attr,
+.ws-root pre.hljs .hljs-attribute,
+.ws-root pre.hljs .hljs-property,
+.ws-root pre.hljs .hljs-name,
+.ws-root pre.hljs .hljs-tag {
+	color: var(--hk-code-key);
+}
+
+.ws-root .ws-code-block .hljs-string,
+.ws-root .ws-code-block .hljs-regexp,
+.ws-root .ws-code-block .hljs-variable,
+.ws-root .ws-code-block .hljs-template-variable,
+.ws-root .ws-code-block .hljs-subst,
+.ws-root pre.hljs .hljs-string,
+.ws-root pre.hljs .hljs-regexp,
+.ws-root pre.hljs .hljs-variable {
+	color: var(--hk-code-string);
+}
+
+.ws-root .ws-code-block .hljs-number,
+.ws-root .ws-code-block .hljs-literal,
+.ws-root .ws-code-block .hljs-symbol,
+.ws-root .ws-code-block .hljs-bullet,
+.ws-root pre.hljs .hljs-number,
+.ws-root pre.hljs .hljs-literal,
+.ws-root pre.hljs .hljs-symbol {
+	color: var(--hk-code-number);
+}
+
+.ws-root .ws-code-block .hljs-punctuation,
+.ws-root .ws-code-block .hljs-operator,
+.ws-root pre.hljs .hljs-punctuation,
+.ws-root pre.hljs .hljs-operator {
+	color: var(--hk-code-punct);
+}
+
+.ws-root .ws-code-block .hljs-addition,
+.ws-root pre.hljs .hljs-addition {
+	color: var(--hk-code-ok);
+	background: var(--ws-diff-add-bg);
+}
+
+.ws-root .ws-code-block .hljs-deletion,
+.ws-root pre.hljs .hljs-deletion {
+	color: var(--hk-code-5xx);
+	background: var(--ws-diff-del-bg);
+}
+
+/* ---------- Theme-Adaptive Diff Syntax Highlighting & Word Marks ---------- */
+
+.ws-root .ws-diff-code {
+	color: var(--ws-syn-text);
+	font-family: var(--hk-font-mono);
+	font-size: 12px;
+	line-height: 18px;
+	font-variant-ligatures: no-contextual;
+}
+
+.ws-root .ws-diff-code .hljs-comment,
+.ws-root .ws-diff-code .hljs-quote {
+	color: var(--ws-syn-comment);
+	font-style: italic;
+}
+
+.ws-root .ws-diff-code .hljs-keyword,
+.ws-root .ws-diff-code .hljs-selector-tag,
+.ws-root .ws-diff-code .hljs-meta,
+.ws-root .ws-diff-code .hljs-type,
+.ws-root .ws-diff-code .hljs-built_in {
+	color: var(--ws-syn-keyword);
+	font-weight: 500;
+}
+
+.ws-root .ws-diff-code .hljs-title,
+.ws-root .ws-diff-code .hljs-section {
+	color: var(--ws-syn-fn);
+	font-weight: 500;
+}
+
+.ws-root .ws-diff-code .hljs-attr,
+.ws-root .ws-diff-code .hljs-attribute,
+.ws-root .ws-diff-code .hljs-property,
+.ws-root .ws-diff-code .hljs-name,
+.ws-root .ws-diff-code .hljs-tag {
+	color: var(--ws-syn-key);
+}
+
+.ws-root .ws-diff-code .hljs-string,
+.ws-root .ws-diff-code .hljs-regexp,
+.ws-root .ws-diff-code .hljs-variable,
+.ws-root .ws-diff-code .hljs-template-variable {
+	color: var(--ws-syn-string);
+}
+
+.ws-root .ws-diff-code .hljs-number,
+.ws-root .ws-diff-code .hljs-literal,
+.ws-root .ws-diff-code .hljs-symbol {
+	color: var(--ws-syn-number);
+}
+
+.ws-root .ws-diff-code .hljs-punctuation,
+.ws-root .ws-diff-code .hljs-operator {
+	color: var(--ws-syn-punct);
+}
+
+.ws-root .ws-diff-code .hljs-addition {
+	color: var(--ws-syn-add);
+}
+
+.ws-root .ws-diff-code .hljs-deletion {
+	color: var(--ws-syn-del);
+}
+
+.ws-root .ws-diff-line-add {
+	background: var(--ws-diff-add-bg);
+}
+
+.ws-root .ws-diff-line-del {
+	background: var(--ws-diff-del-bg);
+}
+
+.ws-root .ws-diff-word-add {
+	background: var(--ws-diff-add-word);
+	color: inherit;
+	border-radius: 2px;
+	padding: 0 1px;
+}
+
+.ws-root .ws-diff-word-del {
+	background: var(--ws-diff-del-word);
+	color: inherit;
+	border-radius: 2px;
+	padding: 0 1px;
+}
+
+/* ---------- xterm.js Integration (Theme-Harmonized) ---------- */
+
+.ws-root .ws-xterm-host {
+	background: var(--ws-term-bg);
+	color: var(--ws-term-fg);
+	height: 100%;
+	width: 100%;
+	overflow: hidden;
+}
+
+.ws-root .ws-xterm-host .xterm {
+	height: 100%;
+	padding: 0;
+}
+
+.ws-root .ws-xterm-host .xterm-viewport {
+	background-color: var(--ws-term-bg) !important;
+	overflow-y: auto !important;
+}
+
+.ws-root .ws-xterm-host .xterm-screen {
+	background-color: transparent;
+}
+
+.ws-root .ws-xterm-host .xterm-rows {
+	font-variant-ligatures: no-contextual;
+}
+
+/* ---------- Shared Interactive Controls & Resize Handles ---------- */
+
+.ws-root .ws-interactive {
+	transition:
+		background-color var(--ws-dur-hover) var(--ws-ease),
+		border-color var(--ws-dur-hover) var(--ws-ease),
+		color var(--ws-dur-hover) var(--ws-ease),
+		opacity var(--ws-dur-hover) var(--ws-ease);
+}
+
+.ws-root .ws-resize-x {
+	position: relative;
+	width: 1px;
+	flex: none;
+	background: var(--ws-border-soft);
+	cursor: col-resize;
+	user-select: none;
+	touch-action: none;
+}
+
+.ws-root .ws-resize-x::after {
+	content: '';
+	position: absolute;
+	inset: 0 -4px;
+	z-index: 10;
+}
+
+.ws-root .ws-resize-x:hover,
+.ws-root .ws-resize-x[data-dragging='true'] {
+	background: var(--ws-border-strong);
+}
+
+.ws-root .ws-resize-y {
+	position: relative;
+	height: 1px;
+	flex: none;
+	background: var(--ws-border-soft);
+	cursor: row-resize;
+	user-select: none;
+	touch-action: none;
+}
+
+.ws-root .ws-resize-y::after {
+	content: '';
+	position: absolute;
+	inset: -4px 0;
+	z-index: 10;
+}
+
+.ws-root .ws-resize-y:hover,
+.ws-root .ws-resize-y[data-dragging='true'] {
+	background: var(--ws-border-strong);
+}
+
+/* ---------- Status Dots & Helpers ---------- */
+
+@keyframes ws-pulse {
+	0%,
+	100% {
+		opacity: 1;
+		transform: scale(1);
+	}
+	50% {
+		opacity: 0.4;
+		transform: scale(0.88);
+	}
+}
+
+.ws-root .ws-dot-active {
+	display: inline-block;
+	width: 7px;
+	height: 7px;
+	border-radius: 999px;
+	background: var(--ws-ink);
+	box-shadow: 0 0 0 2.5px var(--ws-active-halo);
+	flex: none;
+	animation: ws-pulse 1.8s ease-in-out infinite;
+}
+
+.ws-root .ws-dot-warn {
+	display: inline-block;
+	width: 7px;
+	height: 7px;
+	border-radius: 999px;
+	background: var(--hk-warn-dot);
+	flex: none;
+}
+
+.ws-root .ws-dot-ok {
+	display: inline-block;
+	width: 7px;
+	height: 7px;
+	border-radius: 999px;
+	background: var(--ws-ink);
+	flex: none;
+}
+
+.ws-root .ws-dot-err {
+	display: inline-block;
+	width: 7px;
+	height: 7px;
+	border-radius: 999px;
+	background: var(--hk-err-dot);
+	flex: none;
+}
+
+@keyframes ws-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+.ws-root .ws-spin {
+	animation: ws-spin 0.75s linear infinite;
+}
+
+.ws-root .ws-dot-paused {
+	display: inline-block;
+	width: 7px;
+	height: 7px;
+	border-radius: 999px;
+	background: transparent;
+	border: 1.5px solid var(--ws-ink-3);
+	box-sizing: border-box;
+	flex: none;
+}
+
+/* ---------- Toggle Switches (Consistent Figure-Ground in Light & Dark) ---------- */
+
+.ws-root .ws-switch {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	width: 34px;
+	height: 20px;
+	padding: 2px;
+	border-radius: var(--ws-radius-pill);
+	background: var(--ws-switch-off-bg);
+	box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
+	flex: none;
+	transition:
+		background-color 140ms var(--ws-ease),
+		box-shadow 140ms var(--ws-ease);
+}
+
+.ws-root .ws-switch.is-on {
+	background: var(--ws-switch-on-bg);
+	box-shadow: none;
+}
+
+.ws-root .ws-switch-thumb {
+	width: 16px;
+	height: 16px;
+	border-radius: var(--ws-radius-pill);
+	background: var(--ws-switch-thumb-off);
+	box-shadow: var(--ws-switch-thumb-shadow);
+	transform: translateX(0);
+	transition:
+		transform 140ms var(--ws-ease),
+		background-color 140ms var(--ws-ease);
+}
+
+.ws-root .ws-switch.is-on .ws-switch-thumb {
+	background: var(--ws-switch-thumb-on);
+	transform: translateX(14px);
+}
+
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light']) .ws-root [role='switch'] .mi-switch {
+		background: var(--ws-switch-off-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
+	}
+	:root:not(.light):not([data-theme='light']) .ws-root [role='switch'] .mi-switch.is-on {
+		background: var(--ws-switch-on-bg);
+		box-shadow: none;
+	}
+	:root:not(.light):not([data-theme='light']) .ws-root [role='switch'] .mi-switch .mi-switch-thumb {
+		background: var(--ws-switch-thumb-off);
+		box-shadow: var(--ws-switch-thumb-shadow);
+	}
+	:root:not(.light):not([data-theme='light'])
+		.ws-root
+		[role='switch']
+		.mi-switch.is-on
+		.mi-switch-thumb {
+		background: var(--ws-switch-thumb-on);
+		box-shadow: var(--ws-switch-thumb-shadow);
+	}
+}
+
+:root[data-theme='dark'] .ws-root [role='switch'] .mi-switch,
+:root.dark .ws-root [role='switch'] .mi-switch {
+	background: var(--ws-switch-off-bg);
+	box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
+}
+
+:root[data-theme='dark'] .ws-root [role='switch'] .mi-switch.is-on,
+:root.dark .ws-root [role='switch'] .mi-switch.is-on {
+	background: var(--ws-switch-on-bg);
+	box-shadow: none;
+}
+
+:root[data-theme='dark'] .ws-root [role='switch'] .mi-switch .mi-switch-thumb,
+:root.dark .ws-root [role='switch'] .mi-switch .mi-switch-thumb {
+	background: var(--ws-switch-thumb-off);
+	box-shadow: var(--ws-switch-thumb-shadow);
+}
+
+:root[data-theme='dark'] .ws-root [role='switch'] .mi-switch.is-on .mi-switch-thumb,
+:root.dark .ws-root [role='switch'] .mi-switch.is-on .mi-switch-thumb {
+	background: var(--ws-switch-thumb-on);
+	box-shadow: var(--ws-switch-thumb-shadow);
+}
+
+.ws-root .ws-dot-stopped,
+.ws-root .hk-dot--idle {
+	display: inline-block;
+	width: 8px;
+	height: 8px;
+	border-radius: 999px;
+	background: transparent;
+	border: 1.5px solid var(--ws-ink-muted);
+	box-sizing: border-box;
+	flex: none;
+}
+
+/* Keep .hk-dot--ok and .hk-dot--live strictly monochrome inside workspace */
+.ws-root .hk-dot--ok,
+.ws-root .hk-dot--live,
+.ws-root .hk-dot--on {
+	background: var(--ws-ink);
+}
+
+.ws-root .ws-webhook-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 6px;
+	border-radius: var(--ws-radius-sm);
+	background: var(--ws-webhook-wash);
+	color: var(--ws-webhook);
+	font-size: var(--ws-text-xs);
+	font-weight: 500;
+	line-height: 16px;
+	white-space: nowrap;
+}
+
+/* ---------- Reduced Motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+	.ws-root,
+	.ws-root *,
+	.ws-root *::before,
+	.ws-root *::after {
+		transition-duration: 0.01ms !important;
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		scroll-behavior: auto !important;
+	}
+}

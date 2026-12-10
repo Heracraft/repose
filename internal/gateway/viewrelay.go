@@ -74,6 +74,21 @@ const ViewRelayed = "relayed"
 // read one (DECISIONS I-1964).
 const ViewAbandoned = "abandoned"
 
+// Workspace relay refusal and result codes (DECISIONS I-2083). Listed in
+// obsmetrics.ViewResults alongside the view_* codes above.
+const (
+	WorkspaceRelayed     = "workspace_relayed"
+	WorkspaceBusy        = "workspace_busy"
+	WorkspaceCapacity    = "workspace_capacity"
+	WorkspaceDialFailed  = "workspace_dial_failed"
+	WorkspaceUnavailable = "workspace_unavailable"
+)
+
+// WorkspaceSocketPath is the hardcoded Unix socket path opened inside the
+// guest over SSH direct-streamlocal@openssh.com (DECISIONS I-2083). It is
+// never accepted from the client request.
+const WorkspaceSocketPath = "/run/repose/workspace/workspace.sock"
+
 // View relay limits.
 const (
 	// viewsPerProject is 1: Xvnc is -AlwaysShared (nix/guest/base/
@@ -84,6 +99,13 @@ const (
 	// projects ask at once, which the per-project counter alone does not
 	// (the gateway's own DefaultMaxConns is the same idea).
 	viewsMax = 64
+	// Workspace concurrency limits are tracked separately from VNC views
+	// so opening /workspace never blocks a browser view and vice versa.
+	workspaceConnsPerProject = 16
+	workspaceConnsGlobal     = 512
+	// wsBusyWait is how long a workspace request waits for a project slot
+	// before refusing workspace_busy.
+	wsBusyWait = 2 * time.Second
 	// viewHandshake bounds `desktop start` plus the RFB handshake,
 	// separately from the SSH dial's own DialTimeout. A guest that stalls
 	// costs one goroutine for this long and no more.
@@ -119,7 +141,7 @@ const desktopStartCmd = "repose-guest-profile desktop start"
 // connection, so the guest opens no port to anyone.
 const desktopVNCPort = 5900
 
-// ViewRelay serves the api's view requests on the WireGuard address.
+// ViewRelay serves the api's view and workspace relay requests on the WireGuard address.
 type ViewRelay struct {
 	g   *Gateway
 	log *slog.Logger
@@ -127,10 +149,16 @@ type ViewRelay struct {
 
 	perProject *keyedCounter
 	global     *connCounter
+
+	wsPerProject *keyedCounter
+	wsGlobal     *connCounter
+
 	// handshake is viewHandshake; a test shortens it.
 	handshake time.Duration
 	// busyWait is viewBusyWait; a test shortens it.
 	busyWait time.Duration
+	// workspaceBusyWait is wsBusyWait; a test shortens it.
+	workspaceBusyWait time.Duration
 }
 
 // NewViewRelay builds the relay over a running gateway, whose SSH dial,
@@ -140,13 +168,16 @@ func NewViewRelay(g *Gateway, log *slog.Logger, m *obsmetrics.GatewayMetrics) *V
 		log = obs.Nop(obs.ComponentGateway)
 	}
 	return &ViewRelay{
-		g:          g,
-		log:        log,
-		m:          m,
-		perProject: newKeyedCounter(viewsPerProject),
-		global:     &connCounter{max: viewsMax},
-		handshake:  viewHandshake,
-		busyWait:   viewBusyWait,
+		g:                 g,
+		log:               log,
+		m:                 m,
+		perProject:        newKeyedCounter(viewsPerProject),
+		global:            &connCounter{max: viewsMax},
+		wsPerProject:      newKeyedCounter(workspaceConnsPerProject),
+		wsGlobal:          &connCounter{max: workspaceConnsGlobal},
+		handshake:         viewHandshake,
+		busyWait:          viewBusyWait,
+		workspaceBusyWait: wsBusyWait,
 	}
 }
 
@@ -158,6 +189,7 @@ type viewRequest struct {
 	ProjectID string `json:"project_id"`
 	Login     string `json:"login"`
 	GuestIP   string `json:"guest_ip"`
+	Kind      string `json:"kind,omitempty"`
 }
 
 // viewReply is the relay's line: ok, or a refusal code from the closed
@@ -202,6 +234,10 @@ func (v *ViewRelay) handle(c net.Conn) {
 	var req viewRequest
 	if err := json.Unmarshal(line, &req); err != nil || !validViewRequest(req) {
 		v.refuse(c, ViewBadRequest)
+		return
+	}
+	if req.Kind == "workspace" {
+		v.handleWorkspace(c, req)
 		return
 	}
 	if !v.global.acquire() {
@@ -275,19 +311,79 @@ func (v *ViewRelay) handle(c net.Conn) {
 	v.pipe(c, guest)
 }
 
+// handleWorkspace relays a hosted workspace request to the guest's
+// socket-activated repose-workspace daemon over SSH direct-streamlocal
+// (DECISIONS I-2083). Its concurrency counters are separate from the VNC
+// browser view so workspace traffic never blocks VNC and vice versa.
+func (v *ViewRelay) handleWorkspace(c net.Conn, req viewRequest) {
+	if !v.wsGlobal.acquire() {
+		v.refuse(c, WorkspaceCapacity)
+		return
+	}
+	defer v.wsGlobal.release()
+
+	w := watchAPI(c)
+	defer w.stop()
+	if !v.acquireCounter(w.ctx, v.wsPerProject, req.ProjectID, v.workspaceBusyWait) {
+		if w.ctx.Err() != nil {
+			v.result(ViewAbandoned)
+			return
+		}
+		v.refuse(c, WorkspaceBusy)
+		return
+	}
+	defer v.wsPerProject.release(req.ProjectID)
+	_ = c.SetDeadline(time.Now().Add(v.handshake))
+
+	client, code := v.connectWithCode(w.ctx, req, WorkspaceDialFailed)
+	if code != "" {
+		v.refuseUnlessGone(c, w, code)
+		return
+	}
+	defer func() { _ = client.Close() }()
+	unwatch := context.AfterFunc(w.ctx, func() { _ = client.Close() })
+	defer unwatch()
+
+	dialCtx, cancelDial := context.WithTimeout(w.ctx, v.handshake)
+	defer cancelDial()
+	guest, err := client.DialContext(dialCtx, "unix", WorkspaceSocketPath)
+	if err != nil {
+		v.log.Warn("workspace socket dial failed", "event", obs.EventRouteFail, "reason", WorkspaceUnavailable, "project_id", req.ProjectID)
+		v.refuseUnlessGone(c, w, WorkspaceUnavailable)
+		return
+	}
+	defer func() { _ = guest.Close() }()
+
+	if !unwatch() || !w.stop() {
+		v.result(ViewAbandoned)
+		return
+	}
+	_ = c.SetDeadline(time.Now().Add(viewReplyWait))
+	if err := writeViewReply(c, viewReply{OK: true}); err != nil {
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	v.result(WorkspaceRelayed)
+	v.pipe(c, guest)
+}
+
 // connect dials the project's guest over SSH. It is g.dialGuestSSH and
 // never webhookClient: the webhook path's cache closes a client 30
 // seconds after its last use (webhook.IdleReuse), which would cut an open
 // view mid-frame. A view holds its own client for the session.
 func (v *ViewRelay) connect(parent context.Context, req viewRequest) (*ssh.Client, string) {
+	return v.connectWithCode(parent, req, ViewDialFailed)
+}
+
+func (v *ViewRelay) connectWithCode(parent context.Context, req viewRequest, failCode string) (*ssh.Client, string) {
 	ctx, cancel := context.WithTimeout(parent, v.g.cfg.DialTimeout)
 	defer cancel()
 	client, err := v.g.dialGuestSSH(ctx, req.ProjectID, req.Login, req.GuestIP)
 	if err != nil {
 		// project_id and the reason, never the address or the error's
 		// own text beyond what the ssh library wrote.
-		v.log.Warn("view dial failed", "event", obs.EventDialFail, "reason", ViewDialFailed, "project_id", req.ProjectID)
-		return nil, ViewDialFailed
+		v.log.Warn("view dial failed", "event", obs.EventDialFail, "reason", failCode, "project_id", req.ProjectID)
+		return nil, failCode
 	}
 	return client, ""
 }
@@ -350,10 +446,17 @@ func (v *ViewRelay) desktop(client *ssh.Client) (net.Conn, string, string) {
 // acquireProject takes the project's view slot, waiting up to busyWait
 // for a holder to let go. It gives up early when ctx ends (the api left).
 func (v *ViewRelay) acquireProject(ctx context.Context, projectID string) bool {
-	if v.perProject.acquire(projectID) {
+	return v.acquireCounter(ctx, v.perProject, projectID, v.busyWait)
+}
+
+func (v *ViewRelay) acquireCounter(ctx context.Context, counter *keyedCounter, key string, limit time.Duration) bool {
+	if counter.acquire(key) {
 		return true
 	}
-	wait := time.NewTimer(v.busyWait)
+	if limit <= 0 {
+		return false
+	}
+	wait := time.NewTimer(limit)
 	defer wait.Stop()
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
@@ -362,9 +465,9 @@ func (v *ViewRelay) acquireProject(ctx context.Context, projectID string) bool {
 		case <-ctx.Done():
 			return false
 		case <-wait.C:
-			return v.perProject.acquire(projectID)
+			return counter.acquire(key)
 		case <-tick.C:
-			if v.perProject.acquire(projectID) {
+			if counter.acquire(key) {
 				return true
 			}
 		}
@@ -468,6 +571,9 @@ func writeViewReply(w io.Writer, reply viewReply) error {
 // ticket's row, so a mismatch here is a bug or a caller that should not
 // have reached the listener.
 func validViewRequest(req viewRequest) bool {
+	if req.Kind != "" && req.Kind != "view" && req.Kind != "workspace" {
+		return false
+	}
 	if _, err := uuid.Parse(req.ProjectID); err != nil {
 		return false
 	}

@@ -49,9 +49,41 @@ import type {
 	TriggerRun,
 	UsageRow,
 	ViewTicket,
+	WakeResult,
 	WebhookRoute,
+	WorkspacePreviewMint,
+	WorkspaceStreamTicket,
 	PushDevice
 } from './types';
+
+function parseApiErrorBody(json: unknown): ApiErrorBody | undefined {
+	if (!json || typeof json !== 'object') return undefined;
+	const rec = json as Record<string, unknown>;
+	if (rec.error && typeof rec.error === 'object') {
+		const nested = rec.error as Record<string, unknown>;
+		if (typeof nested.code === 'string' && typeof nested.message === 'string') {
+			return nested as unknown as ApiErrorBody;
+		}
+	}
+	if (typeof rec.code === 'string') {
+		const message =
+			typeof rec.error === 'string'
+				? rec.error
+				: typeof rec.message === 'string'
+					? rec.message
+					: rec.code;
+		const detail: Record<string, unknown> = {};
+		if ('pending_base_version' in rec) detail.pending_base_version = rec.pending_base_version;
+		if ('state' in rec) detail.state = rec.state;
+		if ('resting_tier' in rec) detail.resting_tier = rec.resting_tier;
+		return {
+			code: rec.code as ApiErrorBody['code'],
+			message,
+			detail: Object.keys(detail).length > 0 ? detail : undefined
+		};
+	}
+	return undefined;
+}
 
 function baseUrl(): string {
 	// Already carries /v1, per api.md's "Base: .../v1".
@@ -125,7 +157,7 @@ async function requestWithHeaders<T>(
 		);
 	}
 
-	const errBody = (json as { error?: ApiErrorBody } | undefined)?.error;
+	const errBody = parseApiErrorBody(json);
 	// A 5xx raises the persistent bar (08-dashboard.md 6), except the 503s
 	// the api gives as answers (isOutage); anything else clears it.
 	if (isOutage(res.status, errBody?.code)) reachability.down('server');
@@ -295,6 +327,8 @@ export const startProject = (id: string) =>
 	request<{ op_id: string }>(`/projects/${id}/start`, { method: 'POST' });
 export const stopProject = (id: string, snapshot = true) =>
 	request<{ op_id: string }>(`/projects/${id}/stop`, { method: 'POST', body: { snapshot } });
+export const wakeProject = (id: string) =>
+	request<WakeResult>(`/projects/${id}/wake`, { method: 'POST' });
 export const getOp = (projectId: string, opId: string) =>
 	request<OpStatus>(`/projects/${projectId}/ops/${opId}`);
 export const resizeProject = (id: string, volumeBytes: number) =>
@@ -404,6 +438,55 @@ export const mintBrowserView = (id: string) =>
 /** The stream's WebSocket URL, from the path the mint answered with. */
 export const viewStreamUrl = (streamPath: string) => wsUrl(baseUrl(), streamPath);
 
+// Hosted workspace proxy, stream ticket, and edge-direct preview mint (I-2083, I-2087).
+/**
+ * Mints a short-lived cookie ticket (`repose_ws_stream`) authenticating SSE
+ * events and PTY WebSocket connections to the project's guest workspace daemon.
+ */
+export const mintWorkspaceStreamTicket = (projectId: string) =>
+	request<WorkspaceStreamTicket>(`/projects/${encodeURIComponent(projectId)}/workspace/stream-ticket`, {
+		method: 'POST',
+		credentials: 'include'
+	});
+
+/** Mints an HMAC-signed edge-direct preview URL (`https://preview.repose.run/p/<token>/`). */
+export const mintWorkspacePreview = (projectId: string, port: number) =>
+	request<WorkspacePreviewMint>(`/projects/${encodeURIComponent(projectId)}/preview/mint`, {
+		method: 'POST',
+		body: { port }
+	});
+
+/** Full URL for a guest workspace proxy request under `/v1/projects/{id}/workspace/{path}`. */
+export function workspaceApiUrl(projectId: string, path: string): string {
+	const clean = path.replace(/^\/+/, '');
+	return `${baseUrl()}/projects/${encodeURIComponent(projectId)}/workspace/${clean}`;
+}
+
+/** Full HTTPS URL for an absolute workspace stream path (e.g. `/v1/workspace/stream/events`). */
+export function workspaceStreamUrl(streamPath: string, projectId?: string): string {
+	const b = baseUrl();
+	if (b && streamPath) {
+		const u = new URL(streamPath, b);
+		if (projectId && !u.searchParams.has('project_id')) {
+			u.searchParams.set('project_id', projectId);
+		}
+		return u.toString();
+	}
+	if (!streamPath || !projectId || /[?&]project_id=/.test(streamPath)) return streamPath;
+	const sep = streamPath.includes('?') ? '&' : '?';
+	return `${streamPath}${sep}project_id=${encodeURIComponent(projectId)}`;
+}
+
+/** Full WSS URL for the hosted workspace PTY stream path (e.g. `/v1/workspace/stream/pty?...`). */
+export function workspacePtyStreamUrl(streamPath: string, projectId?: string): string {
+	let target = streamPath;
+	if (projectId && streamPath && !/[?&]project_id=/.test(streamPath)) {
+		const sep = streamPath.includes('?') ? '&' : '?';
+		target = `${streamPath}${sep}project_id=${encodeURIComponent(projectId)}`;
+	}
+	return wsUrl(baseUrl(), target);
+}
+
 // Account secrets, for every project (DECISIONS I-697).
 // Connectors (DECISIONS I-1834..I-1862).
 const cname = (n: string) => `/me/connectors/${encodeURIComponent(n)}`;
@@ -483,6 +566,15 @@ export const restartHost = (id: string, force = false) =>
 	});
 export const getHostOp = (id: string, opId: string) =>
 	request<HostOp>(`/hosts/${encodeURIComponent(id)}/ops/${encodeURIComponent(opId)}`);
+/** Holds new hostd releases on an owned host for 1 to 168 hours; security releases still install (I-2066). */
+export const setHostUpdateHold = (id: string, hours: number) =>
+	request<{ update_hold_until: string }>(`/hosts/${encodeURIComponent(id)}/update-hold`, {
+		method: 'PUT',
+		body: { hours }
+	});
+/** Ends an update hold on an owned host (I-2066). */
+export const clearHostUpdateHold = (id: string) =>
+	request<void>(`/hosts/${encodeURIComponent(id)}/update-hold`, { method: 'DELETE' });
 
 // Snapshots.
 export const getSamples = (id: string, window: SampleWindow) =>
@@ -499,6 +591,11 @@ export const restoreSnapshot = (id: string, snapshotId: string, asNewProject?: s
 			method: 'POST',
 			body: asNewProject ? { as_new_project: asNewProject } : {}
 		}
+	);
+export const deleteProjectSnapshot = (id: string, snapshotId: string) =>
+	request<void>(
+		`/projects/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(snapshotId)}`,
+		{ method: 'DELETE' }
 	);
 
 // Events and logs.

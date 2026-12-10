@@ -50,10 +50,15 @@ type Host struct {
 	RunningProjects int `json:"running_projects"`
 	// Snapshots counts the snapshots kept on its disk, which removing it
 	// deletes (DECISIONS I-1542); 0 from an api older than that.
-	Snapshots       int        `json:"snapshots,omitempty"`
-	LastHeartbeatAt *time.Time `json:"last_heartbeat_at"`
-	RegisteredAt    *time.Time `json:"registered_at"`
-	CreatedAt       time.Time  `json:"created_at"`
+	Snapshots int `json:"snapshots,omitempty"`
+	// HostdVersion, LastUpdate and UpdateHoldUntil are the host's hostd,
+	// its last update and the owner's hold (DECISIONS I-2065, I-2066).
+	HostdVersion    string      `json:"hostd_version,omitempty"`
+	LastUpdate      *HostUpdate `json:"last_update,omitempty"`
+	UpdateHoldUntil *time.Time  `json:"update_hold_until,omitempty"`
+	LastHeartbeatAt *time.Time  `json:"last_heartbeat_at"`
+	RegisteredAt    *time.Time  `json:"registered_at"`
+	CreatedAt       time.Time   `json:"created_at"`
 	// JoinToken and Install are set on the create answer alone: the
 	// token is single-use and is never shown again.
 	JoinToken          string     `json:"join_token,omitempty"`

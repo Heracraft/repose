@@ -99,10 +99,11 @@ type GrantView struct {
 	// Project is the project's name, a destroyed project's included, so
 	// the history names it (DECISIONS I-1884).
 	Project    string     `json:"project"`
-	GuestID    string     `json:"guest_id"`
-	Scope      string     `json:"scope"`
-	State      string     `json:"state"` // live|pending|ended
-	StartsAt   time.Time  `json:"starts_at"`
+	GuestID       string     `json:"guest_id"`
+	Scope         string     `json:"scope"`
+	State         string     `json:"state"` // live|pending|ended
+	PendingReason string     `json:"pending_reason,omitempty"`
+	StartsAt      time.Time  `json:"starts_at"`
 	ExpiresAt  time.Time  `json:"expires_at"`
 	EndedAt    *time.Time `json:"ended_at,omitempty"`
 	EndReason  string     `json:"end_reason,omitempty"`
@@ -129,6 +130,9 @@ func (s *Service) grantView(g *grant) GrantView {
 		v.State = cn.GrantLive
 	default:
 		v.State = cn.GrantPending
+		if g.Pending != nil {
+			v.PendingReason = *g.Pending
+		}
 	}
 	return v
 }

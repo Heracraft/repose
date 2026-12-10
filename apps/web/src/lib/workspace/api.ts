@@ -1,0 +1,1535 @@
+import * as apiClient from '$lib/api/client';
+import { ApiError } from '$lib/api/errors';
+import { getAccessToken } from '$lib/auth.svelte';
+import {
+	createHostedMachine,
+	decideHostedControlPlaneQuestion,
+	fetchHostedFleet,
+	fetchHostedGovernance,
+	getCachedHostedBrowserWsUrl,
+	getControlPlaneQuestion,
+	mapApiTriggerRunToWorkspaceRun,
+	mapApiTriggerToWorkspaceTrigger,
+	mintHostedBrowserViewUrl,
+	parseWorkspaceErrorBody,
+	projectToMachine,
+	resolveHostedTriggerName,
+	restartHostedMachine,
+	runHostedLifecycle,
+	waitForOp
+} from './hosted';
+import { workspaceMode } from './mode.svelte';
+import type {
+	AgentOption,
+	ApprovalDecisionRequest,
+	ApprovalDecisionResponse,
+	AttachmentRef,
+	BrowserTab,
+	BrowserTabActionRequest,
+	BrowserTabsResponse,
+	ConnectorGrant,
+	CreateMachineRequest,
+	CreateThreadRequest,
+	CreateTriggerRequest,
+	FireTriggerResponse,
+	FleetResponse,
+	ForkThreadRequest,
+	GitCommitResponse,
+	GitDiffResponse,
+	GitStageAction,
+	GitState,
+	HealthResponse,
+	LifecycleAction,
+	ListeningPort,
+	Machine,
+	MachineGovernance,
+	MachinePreferences,
+	MCPServerStatus,
+	PendingApproval,
+	PreviewMintResponse,
+	RerunTurnRequest,
+	ScreenshotCaptureRequest,
+	ScreenshotCaptureResponse,
+	SendMessageRequest,
+	Snapshot,
+	SseStatus,
+	TerminalWindow,
+	ThreadDetail,
+	ThreadSummary,
+	ToolStep,
+	TriggerDef,
+	Turn,
+	UpdateThreadRequest,
+	UpdateTriggerRequest,
+	WorkspaceEvent
+} from './types';
+
+function coerceArray<T>(value: T[] | null | undefined): T[] {
+	return Array.isArray(value) ? value : [];
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i;
+const SVG_EXT_RE = /\.svgz?$/i;
+
+export function normalizeAttachment(att: AttachmentRef): AttachmentRef {
+	const isSvg =
+		att.mime?.toLowerCase() === 'image/svg+xml' || SVG_EXT_RE.test(att.name ?? '');
+	const isImage =
+		!isSvg &&
+		(att.is_image ??
+			(att.kind === 'image' ||
+				Boolean(att.mime?.startsWith('image/')) ||
+				IMAGE_EXT_RE.test(att.name ?? '')));
+	const previewUrl = att.preview_url || att.url || att.data_url;
+	const size = att.size ?? att.size_bytes;
+	return {
+		...att,
+		kind: isImage ? 'image' : 'file',
+		is_image: isImage,
+		size,
+		size_bytes: size,
+		url: att.url || previewUrl,
+		preview_url: previewUrl
+	};
+}
+
+export function normalizeToolStep(step: ToolStep): ToolStep {
+	if (!step.substeps || !Array.isArray(step.substeps)) return step;
+	return {
+		...step,
+		substeps: step.substeps.map(normalizeToolStep)
+	};
+}
+
+export function normalizeTurn(turn: Turn): Turn {
+	return {
+		...turn,
+		steps: coerceArray(turn.steps).map(normalizeToolStep),
+		edited_files: coerceArray(turn.edited_files),
+		attachments: Array.isArray(turn.attachments)
+			? turn.attachments.map(normalizeAttachment)
+			: undefined
+	};
+}
+
+export function normalizeThreadDetail(thread: ThreadDetail): ThreadDetail {
+	return {
+		...thread,
+		turns: coerceArray(thread.turns).map(normalizeTurn),
+		queue: coerceArray(thread.queue).map((q) => ({
+			...q,
+			attachments: Array.isArray(q.attachments)
+				? q.attachments.map(normalizeAttachment)
+				: undefined
+		})),
+		pending_approvals: coerceArray(thread.pending_approvals)
+	};
+}
+
+export function normalizeConnectorGrant(grant: ConnectorGrant): ConnectorGrant {
+	return {
+		...grant,
+		available_scopes: coerceArray(grant.available_scopes)
+	};
+}
+
+function normalizeMCPServer(server: MCPServerStatus): MCPServerStatus {
+	return {
+		...server,
+		agents: coerceArray(server.agents)
+	};
+}
+
+export function normalizeGovernance(gov: MachineGovernance): MachineGovernance {
+	return {
+		...gov,
+		connectors: coerceArray(gov.connectors).map(normalizeConnectorGrant),
+		pending_approvals: coerceArray(gov.pending_approvals),
+		mcp_servers: coerceArray(gov.mcp_servers).map(normalizeMCPServer),
+		webhooks: coerceArray(gov.webhooks),
+		triggers: coerceArray(gov.triggers),
+		trigger_runs: coerceArray(gov.trigger_runs),
+		snapshots: coerceArray(gov.snapshots)
+	};
+}
+
+export function normalizeGitState(state: GitState): GitState {
+	return {
+		...state,
+		worktrees: coerceArray(state.worktrees),
+		files: coerceArray(state.files)
+	};
+}
+
+function normalizeAgentOption(agent: AgentOption): AgentOption {
+	const seen = new Set<string>();
+	const models = [];
+	for (const m of coerceArray(agent.models)) {
+		if (!m || typeof m.id !== 'string' || !m.id || seen.has(m.id)) continue;
+		seen.add(m.id);
+		models.push(m);
+	}
+	return {
+		...agent,
+		models
+	};
+}
+
+export class WorkspaceApiError extends Error {
+	readonly status: number;
+	readonly code?: string;
+	readonly pendingBaseVersion?: string | null;
+
+	constructor(
+		status: number,
+		message: string,
+		code?: string,
+		pendingBaseVersion?: string | null
+	) {
+		super(message);
+		this.name = 'WorkspaceApiError';
+		this.status = status;
+		this.code = code;
+		this.pendingBaseVersion = pendingBaseVersion;
+	}
+}
+
+export function isWorkspaceUnavailableError(err: unknown): err is WorkspaceApiError {
+	return err instanceof WorkspaceApiError && err.code === 'workspace_unavailable';
+}
+
+const API_BASE = '/api/v1';
+
+function enc(segment: string): string {
+	return encodeURIComponent(segment);
+}
+
+function withQuery(
+	path: string,
+	params?: Record<string, string | number | boolean | undefined>
+): string {
+	if (!params) return path;
+	const qs = new URLSearchParams();
+	for (const [key, val] of Object.entries(params)) {
+		if (val !== undefined && val !== '') {
+			qs.set(key, String(val));
+		}
+	}
+	const str = qs.toString();
+	return str ? `${path}?${str}` : path;
+}
+
+async function parseErrorResponse(res: Response): Promise<WorkspaceApiError> {
+	let text = '';
+	let data: unknown;
+	try {
+		text = await res.text();
+		data = text ? (JSON.parse(text) as unknown) : undefined;
+	} catch {
+		// Plain text or empty body.
+	}
+	const parsed = parseWorkspaceErrorBody(res.status, data, text);
+	return new WorkspaceApiError(res.status, parsed.message, parsed.code, parsed.pendingBaseVersion);
+}
+
+async function localRequest<T>(path: string, init?: RequestInit): Promise<T> {
+	const headers = new Headers(init?.headers);
+	if (init?.body !== undefined && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+		headers.set('Content-Type', 'application/json');
+	}
+	headers.set('Accept', 'application/json');
+
+	const res = await fetch(`${API_BASE}${path}`, {
+		...init,
+		headers,
+		credentials: 'same-origin'
+	});
+
+	if (!res.ok) {
+		throw await parseErrorResponse(res);
+	}
+
+	if (res.status === 204) {
+		return undefined as T;
+	}
+	return (await res.json()) as T;
+}
+
+function requireHostedProjectId(machine: string): string {
+	const id = workspaceMode.projectIdForSlug(machine);
+	if (!id) {
+		throw new WorkspaceApiError(404, `Unknown machine: ${machine}`, 'not_found');
+	}
+	return id;
+}
+
+async function hostedGuestRequest<T>(
+	machine: string,
+	path: string,
+	init?: RequestInit
+): Promise<T> {
+	const projectId = requireHostedProjectId(machine);
+	const token = await getAccessToken();
+	const headers = new Headers(init?.headers);
+	headers.set('Authorization', `Bearer ${token}`);
+	if (init?.body !== undefined && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+		headers.set('Content-Type', 'application/json');
+	}
+	headers.set('Accept', 'application/json');
+
+	const res = await fetch(apiClient.workspaceApiUrl(projectId, path), {
+		...init,
+		headers
+	});
+
+	if (!res.ok) {
+		throw await parseErrorResponse(res);
+	}
+
+	if (res.status === 204) {
+		return undefined as T;
+	}
+	return (await res.json()) as T;
+}
+
+async function machineRequest<T>(machine: string, path: string, init?: RequestInit): Promise<T> {
+	if (workspaceMode.isHosted) {
+		return hostedGuestRequest<T>(machine, path, init);
+	}
+	return localRequest<T>(path, init);
+}
+
+// ---------- Hosted Image Attachment Data-URL Hydration (CSP-safe: img-src 'self' data: https:) ----------
+
+const MAX_IMAGE_DATA_CACHE = 40;
+const MAX_HYDRATE_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_HYDRATE_IMAGE_MIMES = new Set([
+	'image/png',
+	'image/jpeg',
+	'image/webp',
+	'image/gif'
+]);
+const hostedImageDataCache = new Map<string, string>();
+
+function setCachedImageDataUrl(key: string, dataUrl: string): void {
+	hostedImageDataCache.delete(key);
+	hostedImageDataCache.set(key, dataUrl);
+	while (hostedImageDataCache.size > MAX_IMAGE_DATA_CACHE) {
+		const oldest = hostedImageDataCache.keys().next().value;
+		if (!oldest) break;
+		hostedImageDataCache.delete(oldest);
+	}
+}
+
+function blobToDataUrl(blob: Blob): Promise<string | undefined> {
+	if (typeof FileReader === 'undefined' || blob.size > MAX_HYDRATE_IMAGE_BYTES) {
+		return Promise.resolve(undefined);
+	}
+	return new Promise((resolve) => {
+		const reader = new FileReader();
+		reader.onload = () => {
+			resolve(typeof reader.result === 'string' ? reader.result : undefined);
+		};
+		reader.onerror = () => resolve(undefined);
+		reader.readAsDataURL(blob);
+	});
+}
+
+function guestRelativeAttachmentPath(att: AttachmentRef): string | undefined {
+	const raw = att.url || att.preview_url || '';
+	if (!raw.startsWith('/api/v1/')) return undefined;
+	return raw.slice('/api/v1/'.length);
+}
+
+async function hydrateHostedAttachment(machine: string, att: AttachmentRef): Promise<AttachmentRef> {
+	const norm = normalizeAttachment(att);
+	if (!workspaceMode.isHosted || !norm.is_image) return norm;
+	if (norm.preview_url?.startsWith('data:')) return norm;
+
+	const relPath = guestRelativeAttachmentPath(norm);
+	const projectId = workspaceMode.projectIdForSlug(machine);
+	if (!relPath || !projectId) return norm;
+
+	const cacheKey = `${projectId}:${norm.id || relPath}`;
+	const cached = hostedImageDataCache.get(cacheKey);
+	if (cached) {
+		return { ...norm, preview_url: cached };
+	}
+
+	try {
+		const token = await getAccessToken();
+		const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
+			headers: { Authorization: `Bearer ${token}` }
+		});
+		if (!res.ok) return norm;
+		const blob = await res.blob();
+		const mime = blob.type.split(';')[0].trim().toLowerCase();
+		if (!ALLOWED_HYDRATE_IMAGE_MIMES.has(mime)) {
+			return norm;
+		}
+		const dataUrl = await blobToDataUrl(blob);
+		if (!dataUrl) return norm;
+		setCachedImageDataUrl(cacheKey, dataUrl);
+		return { ...norm, preview_url: dataUrl };
+	} catch {
+		return norm;
+	}
+}
+
+async function hydrateHostedThreadDetail(
+	machine: string,
+	thread: ThreadDetail
+): Promise<ThreadDetail> {
+	const norm = normalizeThreadDetail(thread);
+	if (!workspaceMode.isHosted) return norm;
+
+	const hasImages =
+		norm.turns.some((t) => t.attachments?.some((a) => a.is_image)) ||
+		norm.queue.some((q) => q.attachments?.some((a) => a.is_image));
+	if (!hasImages) return norm;
+
+	const [turns, queue] = await Promise.all([
+		Promise.all(
+			norm.turns.map(async (turn) =>
+				turn.attachments && turn.attachments.length > 0
+					? {
+							...turn,
+							attachments: await Promise.all(
+								turn.attachments.map((a) => hydrateHostedAttachment(machine, a))
+							)
+						}
+					: turn
+			)
+		),
+		Promise.all(
+			norm.queue.map(async (item) =>
+				item.attachments && item.attachments.length > 0
+					? {
+							...item,
+							attachments: await Promise.all(
+								item.attachments.map((a) => hydrateHostedAttachment(machine, a))
+							)
+						}
+					: item
+			)
+		)
+	]);
+
+	return { ...norm, turns, queue };
+}
+
+/** Downloads a non-image guest attachment using Bearer auth in hosted mode. */
+export async function downloadHostedAttachment(
+	machine: string,
+	att: AttachmentRef
+): Promise<void> {
+	const relPath = guestRelativeAttachmentPath(att);
+	if (!relPath || typeof document === 'undefined') return;
+	const projectId = requireHostedProjectId(machine);
+	const token = await getAccessToken();
+	const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
+		headers: { Authorization: `Bearer ${token}` }
+	});
+	if (!res.ok) {
+		throw await parseErrorResponse(res);
+	}
+	const blob = await res.blob();
+	const href = URL.createObjectURL(blob);
+	try {
+		const a = document.createElement('a');
+		a.href = href;
+		a.download = att.name || 'attachment';
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+	} finally {
+		setTimeout(() => URL.revokeObjectURL(href), 1000);
+	}
+}
+
+// ---------- Health & Fleet ----------
+
+export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
+	if (workspaceMode.isHosted) {
+		return {
+			ok: true,
+			mode: 'hosted',
+			local_machine: '',
+			preview_origin: ''
+		};
+	}
+	return localRequest<HealthResponse>('/health', { signal });
+}
+
+export async function getFleet(signal?: AbortSignal): Promise<FleetResponse> {
+	if (workspaceMode.isHosted) {
+		return fetchHostedFleet();
+	}
+	const res = await localRequest<FleetResponse>('/fleet', { signal });
+	return { ...res, machines: coerceArray(res.machines) };
+}
+
+export async function refreshWorkspace(
+	signal?: AbortSignal
+): Promise<{ ok: boolean; machines?: Machine[]; threads?: ThreadSummary[] }> {
+	if (workspaceMode.isHosted) {
+		const fleet = await fetchHostedFleet();
+		return { ok: true, machines: fleet.machines };
+	}
+	const res = await localRequest<{ ok: boolean; machines?: Machine[]; threads?: ThreadSummary[] }>(
+		'/refresh',
+		{
+			method: 'POST',
+			signal
+		}
+	);
+	return {
+		...res,
+		machines: res.machines ? coerceArray(res.machines) : undefined,
+		threads: res.threads ? coerceArray(res.threads) : undefined
+	};
+}
+
+export async function createMachine(body: CreateMachineRequest): Promise<{ machine: Machine }> {
+	if (workspaceMode.isHosted) {
+		return createHostedMachine(body);
+	}
+	const res = await localRequest<{ machine?: Machine } | Machine>('/machines', {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+	const machine = 'machine' in res && res.machine ? res.machine : (res as Machine);
+	return { machine };
+}
+
+export async function runLifecycle(
+	machine: string,
+	action: LifecycleAction,
+	keepAwake?: boolean
+): Promise<{ machine: Machine }> {
+	if (workspaceMode.isHosted) {
+		return runHostedLifecycle(machine, action, keepAwake);
+	}
+	const body: { action: LifecycleAction; keep_awake?: boolean } = { action };
+	if (keepAwake !== undefined) body.keep_awake = keepAwake;
+	return localRequest<{ machine: Machine }>(`/machines/${enc(machine)}/lifecycle`, {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+export async function restartMachine(machine: string): Promise<{ machine: Machine }> {
+	if (workspaceMode.isHosted) {
+		return restartHostedMachine(machine);
+	}
+	await runLifecycle(machine, 'stop');
+	return runLifecycle(machine, 'start');
+}
+
+// ---------- Threads & Composer ----------
+
+export async function listThreads(
+	params?: { machine?: string; status?: string },
+	signal?: AbortSignal
+): Promise<{ threads: ThreadSummary[] }> {
+	if (workspaceMode.isHosted) {
+		if (params?.machine) {
+			const res = await hostedGuestRequest<{ threads: ThreadSummary[] }>(
+				params.machine,
+				withQuery('/threads', params),
+				{ signal }
+			);
+			return { threads: coerceArray(res.threads) };
+		}
+		// Aggregate threads from running non-resting projects without waking sleeping ones.
+		const projects = workspaceMode
+			.listRegisteredProjects()
+			.filter((p) => p.state === 'running' && !p.resting)
+			.slice(0, 6);
+		if (projects.length === 0) {
+			return { threads: [] };
+		}
+		const settled = await Promise.allSettled(
+			projects.map((p) =>
+				hostedGuestRequest<{ threads: ThreadSummary[] }>(
+					p.slug,
+					withQuery('/threads', { ...params, machine: p.slug }),
+					{ signal }
+				)
+			)
+		);
+		const threads: ThreadSummary[] = [];
+		for (const item of settled) {
+			if (item.status === 'fulfilled') {
+				threads.push(...coerceArray(item.value.threads));
+			}
+		}
+		return { threads };
+	}
+
+	const res = await localRequest<{ threads: ThreadSummary[] }>(withQuery('/threads', params), {
+		signal
+	});
+	return { threads: coerceArray(res.threads) };
+}
+
+export async function createThread(
+	machine: string,
+	body: CreateThreadRequest
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread: ThreadDetail }>(
+		machine,
+		`/machines/${enc(machine)}/threads`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+}
+
+export async function getThread(
+	machine: string,
+	threadId: string,
+	signal?: AbortSignal
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread: ThreadDetail }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}`,
+		{ signal }
+	);
+	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+}
+
+export async function sendMessage(
+	machine: string,
+	threadId: string,
+	body: SendMessageRequest
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread: ThreadDetail }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/messages`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+}
+
+export async function deleteQueuedMessage(
+	machine: string,
+	threadId: string,
+	queueId: string
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread: ThreadDetail }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/queue/${enc(queueId)}`,
+		{ method: 'DELETE' }
+	);
+	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+}
+
+export async function cancelTurn(
+	machine: string,
+	threadId: string
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread: ThreadDetail }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/cancel`,
+		{ method: 'POST' }
+	);
+	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+}
+
+export function updateThread(
+	machine: string,
+	threadId: string,
+	body: UpdateThreadRequest
+): Promise<{ thread: ThreadSummary }> {
+	return machineRequest<{ thread: ThreadSummary }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}`,
+		{
+			method: 'PATCH',
+			body: JSON.stringify(body)
+		}
+	);
+}
+
+export async function forkThread(
+	machine: string,
+	threadId: string,
+	body: ForkThreadRequest
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread?: ThreadDetail } | ThreadDetail>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/fork`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
+	return { thread: await hydrateHostedThreadDetail(machine, raw) };
+}
+
+export function deleteThread(machine: string, threadId: string): Promise<{ ok: boolean }> {
+	return machineRequest<{ ok: boolean }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}`,
+		{ method: 'DELETE' }
+	);
+}
+
+export async function rerunTurn(
+	machine: string,
+	threadId: string,
+	turnIndex: number,
+	body: RerunTurnRequest
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread?: ThreadDetail } | ThreadDetail>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/turns/${turnIndex}/rerun`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
+	return { thread: await hydrateHostedThreadDetail(machine, raw) };
+}
+
+// ---------- Attachments ----------
+
+export async function uploadAttachment(
+	machine: string,
+	file: File
+): Promise<{ attachment: AttachmentRef }> {
+	const form = new FormData();
+	form.append('file', file, file.name);
+
+	const raw = await machineRequest<{ attachment?: AttachmentRef } | AttachmentRef>(
+		machine,
+		`/machines/${enc(machine)}/attachments`,
+		{
+			method: 'POST',
+			body: form
+		}
+	);
+
+	const att = 'attachment' in raw && raw.attachment ? raw.attachment : (raw as AttachmentRef);
+	const norm = normalizeAttachment(att);
+
+	if (workspaceMode.isHosted && norm.is_image) {
+		const dataUrl = await blobToDataUrl(file);
+		if (dataUrl) {
+			const projectId = workspaceMode.projectIdForSlug(machine);
+			if (projectId) {
+				setCachedImageDataUrl(`${projectId}:${norm.id || norm.url || file.name}`, dataUrl);
+			}
+			return { attachment: { ...norm, preview_url: dataUrl } };
+		}
+		return { attachment: await hydrateHostedAttachment(machine, norm) };
+	}
+
+	return { attachment: norm };
+}
+
+// ---------- Agents & Files ----------
+
+export async function getAgents(
+	machine: string,
+	signal?: AbortSignal
+): Promise<{ agents: AgentOption[] }> {
+	const res = await machineRequest<{ agents: AgentOption[] }>(
+		machine,
+		`/machines/${enc(machine)}/agents`,
+		{ signal }
+	);
+	return { agents: coerceArray(res.agents).map(normalizeAgentOption) };
+}
+
+export async function searchFiles(
+	machine: string,
+	params?: { worktree?: string; q?: string },
+	signal?: AbortSignal
+): Promise<{ files: string[] }> {
+	const res = await machineRequest<{ files: string[] }>(
+		machine,
+		withQuery(`/machines/${enc(machine)}/files`, params),
+		{ signal }
+	);
+	return { files: coerceArray(res.files) };
+}
+
+// ---------- Git & Diffs ----------
+
+export async function getGitState(
+	machine: string,
+	worktree?: string,
+	signal?: AbortSignal
+): Promise<GitState> {
+	const res = await machineRequest<GitState>(
+		machine,
+		withQuery(`/machines/${enc(machine)}/git`, { worktree }),
+		{ signal }
+	);
+	return normalizeGitState(res);
+}
+
+export function getGitDiff(
+	machine: string,
+	params: { worktree?: string; path: string; staged?: boolean },
+	signal?: AbortSignal
+): Promise<GitDiffResponse> {
+	return machineRequest<GitDiffResponse>(
+		machine,
+		withQuery(`/machines/${enc(machine)}/git/diff`, {
+			worktree: params.worktree,
+			path: params.path,
+			staged: params.staged ? 'true' : undefined
+		}),
+		{ signal }
+	);
+}
+
+export function stageGitFiles(
+	machine: string,
+	body: { worktree: string; paths: string[]; action: GitStageAction }
+): Promise<{ ok: boolean }> {
+	return machineRequest<{ ok: boolean }>(machine, `/machines/${enc(machine)}/git/stage`, {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+export function commitGit(
+	machine: string,
+	body: { worktree: string; message: string }
+): Promise<GitCommitResponse> {
+	return machineRequest<GitCommitResponse>(machine, `/machines/${enc(machine)}/git/commit`, {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+// ---------- Ports, Preview & Browser ----------
+
+export async function getPorts(
+	machine: string,
+	signal?: AbortSignal
+): Promise<{ ports: ListeningPort[] }> {
+	const res = await machineRequest<{ ports: ListeningPort[] }>(
+		machine,
+		`/machines/${enc(machine)}/ports`,
+		{ signal }
+	);
+	return { ports: coerceArray(res.ports) };
+}
+
+export async function mintPreview(machine: string, port: number): Promise<PreviewMintResponse> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		return apiClient.mintWorkspacePreview(projectId, port);
+	}
+	return localRequest<PreviewMintResponse>(`/machines/${enc(machine)}/preview/mint`, {
+		method: 'POST',
+		body: JSON.stringify({ port })
+	});
+}
+
+export async function capturePreviewScreenshot(
+	machine: string,
+	port: number,
+	opts?: Omit<ScreenshotCaptureRequest, 'port'>,
+	signal?: AbortSignal
+): Promise<ScreenshotCaptureResponse> {
+	const res = await machineRequest<ScreenshotCaptureResponse>(
+		machine,
+		`/machines/${enc(machine)}/preview/screenshot`,
+		{
+			method: 'POST',
+			body: JSON.stringify({ port, ...opts }),
+			signal
+		}
+	);
+	return {
+		...res,
+		attachment: await hydrateHostedAttachment(machine, res.attachment)
+	};
+}
+
+export async function captureBrowserScreenshot(
+	machine: string,
+	signal?: AbortSignal
+): Promise<ScreenshotCaptureResponse> {
+	const res = await machineRequest<ScreenshotCaptureResponse>(
+		machine,
+		`/machines/${enc(machine)}/browser/screenshot`,
+		{
+			method: 'POST',
+			body: JSON.stringify({}),
+			signal
+		}
+	);
+	return {
+		...res,
+		attachment: await hydrateHostedAttachment(machine, res.attachment)
+	};
+}
+
+export async function getBrowserTabs(
+	machine: string,
+	signal?: AbortSignal
+): Promise<BrowserTabsResponse> {
+	if (workspaceMode.isHosted) {
+		try {
+			await mintHostedBrowserViewUrl(machine);
+		} catch {
+			return { available: false, bridge_active: false, tabs: [] };
+		}
+		// Optionally enrich bridge/tab metadata from guest daemon without failing VNC availability.
+		const guestTabs = await hostedGuestRequest<BrowserTabsResponse>(
+			machine,
+			`/machines/${enc(machine)}/browser/tabs`,
+			{ signal }
+		).catch(() => undefined);
+		return {
+			available: true,
+			bridge_active: guestTabs?.bridge_active ?? false,
+			tabs: coerceArray(guestTabs?.tabs)
+		};
+	}
+
+	const res = await localRequest<BrowserTabsResponse>(
+		`/machines/${enc(machine)}/browser/tabs`,
+		{ signal }
+	);
+	return { ...res, tabs: coerceArray(res.tabs) };
+}
+
+export async function mutateBrowserTabs(
+	machine: string,
+	body: BrowserTabActionRequest
+): Promise<{ tabs: BrowserTab[] }> {
+	const res = await machineRequest<{ tabs: BrowserTab[] }>(
+		machine,
+		`/machines/${enc(machine)}/browser/tabs`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+	return { tabs: coerceArray(res.tabs) };
+}
+
+// ---------- Terminals ----------
+
+export async function getTerminals(
+	machine: string,
+	signal?: AbortSignal
+): Promise<{ windows: TerminalWindow[] }> {
+	const res = await machineRequest<{ windows: TerminalWindow[] }>(
+		machine,
+		`/machines/${enc(machine)}/terminals`,
+		{ signal }
+	);
+	return { windows: coerceArray(res.windows) };
+}
+
+export function createTerminal(
+	machine: string,
+	body?: { cwd?: string; name?: string }
+): Promise<{ window: TerminalWindow }> {
+	return machineRequest<{ window: TerminalWindow }>(
+		machine,
+		`/machines/${enc(machine)}/terminals`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body ?? {})
+		}
+	);
+}
+
+export function deleteTerminal(machine: string, windowId: string): Promise<{ ok: boolean }> {
+	return machineRequest<{ ok: boolean }>(
+		machine,
+		`/machines/${enc(machine)}/terminals/${enc(windowId)}`,
+		{ method: 'DELETE' }
+	);
+}
+
+// ---------- Governance, Approvals, Grants, Triggers & Snapshots ----------
+
+export async function getGovernance(
+	machine: string,
+	signal?: AbortSignal
+): Promise<MachineGovernance> {
+	if (workspaceMode.isHosted) {
+		const cpGov = await fetchHostedGovernance(machine);
+		const project = workspaceMode.projectForSlug(machine);
+		if (project && project.state === 'running' && !project.resting) {
+			const guestGov = await hostedGuestRequest<MachineGovernance>(
+				machine,
+				`/machines/${enc(machine)}/governance`,
+				{ signal }
+			)
+				.then(normalizeGovernance)
+				.catch(() => undefined);
+			if (guestGov) {
+				const seenIds = new Set(cpGov.pending_approvals.map((a) => a.id));
+				const mergedApprovals: PendingApproval[] = [...cpGov.pending_approvals];
+				for (const item of guestGov.pending_approvals) {
+					if (!seenIds.has(item.id)) {
+						seenIds.add(item.id);
+						mergedApprovals.push(item);
+					}
+				}
+				return normalizeGovernance({
+					...cpGov,
+					notify_when_away: guestGov.notify_when_away ?? cpGov.notify_when_away,
+					notify_channels_configured:
+						guestGov.notify_channels_configured ?? cpGov.notify_channels_configured,
+					mcp_servers: guestGov.mcp_servers,
+					pending_approvals: mergedApprovals
+				});
+			}
+		}
+		return normalizeGovernance(cpGov);
+	}
+
+	const res = await localRequest<MachineGovernance>(`/machines/${enc(machine)}/governance`, {
+		signal
+	});
+	return normalizeGovernance(res);
+}
+
+export async function decideApproval(
+	machine: string,
+	approvalId: string,
+	body: ApprovalDecisionRequest
+): Promise<ApprovalDecisionResponse> {
+	if (workspaceMode.isHosted) {
+		const question = getControlPlaneQuestion(approvalId);
+		if (question) {
+			return decideHostedControlPlaneQuestion(question, machine, body);
+		}
+	}
+	const res = await machineRequest<ApprovalDecisionResponse>(
+		machine,
+		`/machines/${enc(machine)}/approvals/${enc(approvalId)}`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+	return {
+		...res,
+		grant: res.grant ? normalizeConnectorGrant(res.grant) : undefined
+	};
+}
+
+export async function grantConnector(
+	machine: string,
+	body: { connector: string; scope: string; duration_s: number }
+): Promise<{ grant: ConnectorGrant }> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		const created = await apiClient.createProjectGrant(projectId, body);
+		return {
+			grant: normalizeConnectorGrant({
+				id: created.id,
+				connector: created.connector,
+				kind: (created.kind as ConnectorGrant['kind']) || 'github',
+				health: 'ok',
+				status: 'live',
+				scope: created.scope,
+				available_scopes: [],
+				expires_at: created.expires_at
+			})
+		};
+	}
+	const res = await localRequest<{ grant: ConnectorGrant }>(`/machines/${enc(machine)}/grants`, {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+	return { grant: normalizeConnectorGrant(res.grant) };
+}
+
+export async function revokeGrant(machine: string, grantId: string): Promise<{ ok: boolean }> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		await apiClient.revokeProjectGrant(projectId, grantId);
+		return { ok: true };
+	}
+	return localRequest<{ ok: boolean }>(`/machines/${enc(machine)}/grants/${enc(grantId)}`, {
+		method: 'DELETE'
+	});
+}
+
+export async function fireTrigger(
+	machine: string,
+	triggerId: string,
+	replayRunId?: string
+): Promise<FireTriggerResponse> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		const name = resolveHostedTriggerName(machine, triggerId);
+		const run = await apiClient.fireTrigger(projectId, name, {
+			payloadRun: replayRunId
+		});
+		return { run: mapApiTriggerRunToWorkspaceRun(run) };
+	}
+	const body: { replay_run_id?: string } = {};
+	if (replayRunId) body.replay_run_id = replayRunId;
+	return localRequest<FireTriggerResponse>(
+		`/machines/${enc(machine)}/triggers/${enc(triggerId)}/fire`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+}
+
+export async function createTrigger(
+	machine: string,
+	req: CreateTriggerRequest
+): Promise<{ trigger: TriggerDef }> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		const created = await apiClient.putTrigger(projectId, {
+			name: req.name,
+			kind: 'schedule',
+			spec: req.spec,
+			agent: req.agent,
+			prompt: req.prompt,
+			enabled: req.enabled ?? true
+		});
+		return { trigger: mapApiTriggerToWorkspaceTrigger(created) };
+	}
+	const res = await localRequest<{ trigger?: TriggerDef } | TriggerDef>(
+		`/machines/${enc(machine)}/triggers`,
+		{
+			method: 'POST',
+			body: JSON.stringify(req)
+		}
+	);
+	const trigger = 'trigger' in res && res.trigger ? res.trigger : (res as TriggerDef);
+	return { trigger };
+}
+
+export async function updateTrigger(
+	machine: string,
+	triggerId: string,
+	req: UpdateTriggerRequest
+): Promise<{ trigger: TriggerDef }> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		const name = resolveHostedTriggerName(machine, triggerId);
+		const updated = await apiClient.putTrigger(projectId, {
+			name: req.name ?? name,
+			...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
+			...(req.spec !== undefined ? { spec: req.spec } : {}),
+			...(req.agent !== undefined ? { agent: req.agent } : {}),
+			...(req.prompt !== undefined ? { prompt: req.prompt } : {})
+		});
+		return { trigger: mapApiTriggerToWorkspaceTrigger(updated) };
+	}
+	const res = await localRequest<{ trigger?: TriggerDef } | TriggerDef>(
+		`/machines/${enc(machine)}/triggers/${enc(triggerId)}`,
+		{
+			method: 'PATCH',
+			body: JSON.stringify(req)
+		}
+	);
+	const trigger = 'trigger' in res && res.trigger ? res.trigger : (res as TriggerDef);
+	return { trigger };
+}
+
+export async function deleteTrigger(machine: string, triggerId: string): Promise<{ ok: boolean }> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		const name = resolveHostedTriggerName(machine, triggerId);
+		await apiClient.deleteTrigger(projectId, name);
+		return { ok: true };
+	}
+	return localRequest<{ ok: boolean }>(`/machines/${enc(machine)}/triggers/${enc(triggerId)}`, {
+		method: 'DELETE'
+	});
+}
+
+export function getPreferences(
+	machine: string,
+	signal?: AbortSignal
+): Promise<MachinePreferences> {
+	return machineRequest<MachinePreferences>(machine, `/machines/${enc(machine)}/preferences`, {
+		signal
+	});
+}
+
+export function updatePreferences(
+	machine: string,
+	prefs: Partial<MachinePreferences>
+): Promise<MachinePreferences> {
+	return machineRequest<MachinePreferences>(machine, `/machines/${enc(machine)}/preferences`, {
+		method: 'PATCH',
+		body: JSON.stringify(prefs)
+	});
+}
+
+export async function createSnapshot(
+	machine: string,
+	label?: string
+): Promise<{ snapshot: Snapshot }> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		const { op_id } = await apiClient.createSnapshot(projectId);
+		if (op_id) {
+			await waitForOp(projectId, op_id);
+		}
+		const list = await apiClient.listSnapshots(projectId);
+		const latest = list[0];
+		return {
+			snapshot: latest
+				? {
+						id: latest.id,
+						label: label || latest.reason || 'Snapshot',
+						kind: 'manual',
+						size_mb: Math.max(1, Math.round((latest.bytes || 0) / (1024 * 1024))),
+						created_at: latest.created_at
+					}
+				: {
+						id: `snap-${Date.now()}`,
+						label: label || 'Manual snapshot',
+						kind: 'manual',
+						size_mb: 1,
+						created_at: new Date().toISOString()
+					}
+		};
+	}
+	const body: { label?: string } = {};
+	if (label) body.label = label;
+	return localRequest<{ snapshot: Snapshot }>(`/machines/${enc(machine)}/snapshots`, {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+export async function restoreSnapshot(
+	machine: string,
+	snapshotId: string
+): Promise<{ ok: boolean; machine: Machine }> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		const { op_id } = await apiClient.restoreSnapshot(projectId, snapshotId);
+		if (op_id) {
+			await waitForOp(projectId, op_id);
+		}
+		const updated = await apiClient.getProject(projectId);
+		workspaceMode.registerProject(updated);
+		return { ok: true, machine: projectToMachine(updated) };
+	}
+	return localRequest<{ ok: boolean; machine: Machine }>(
+		`/machines/${enc(machine)}/snapshots/${enc(snapshotId)}/restore`,
+		{ method: 'POST' }
+	);
+}
+
+export async function deleteSnapshot(machine: string, snapshotId: string): Promise<{ ok: boolean }> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		await apiClient.deleteProjectSnapshot(projectId, snapshotId);
+		return { ok: true };
+	}
+	return localRequest<{ ok: boolean }>(
+		`/machines/${enc(machine)}/snapshots/${enc(snapshotId)}`,
+		{ method: 'DELETE' }
+	);
+}
+
+// ---------- WebSocket URL Builders ----------
+
+function wsOrigin(): string {
+	if (typeof window === 'undefined') return 'ws://127.0.0.1:4173';
+	const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+	return `${proto}//${window.location.host}`;
+}
+
+export function ptyWsUrl(
+	machine: string,
+	windowId: string,
+	cols: number,
+	rows: number
+): string {
+	const qs = new URLSearchParams({
+		machine,
+		window: windowId,
+		cols: String(Math.max(10, Math.floor(cols))),
+		rows: String(Math.max(4, Math.floor(rows)))
+	});
+	if (workspaceMode.isHosted) {
+		const projectId = workspaceMode.projectIdForSlug(machine);
+		return apiClient.workspacePtyStreamUrl(`/v1/workspace/stream/pty?${qs.toString()}`, projectId);
+	}
+	return `${wsOrigin()}/ws/v1/pty?${qs.toString()}`;
+}
+
+/** Mints a hosted stream ticket before returning the PTY WebSocket URL. */
+export async function preparePtyWsUrl(
+	machine: string,
+	windowId: string,
+	cols: number,
+	rows: number
+): Promise<string> {
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		let ticket;
+		try {
+			ticket = await apiClient.mintWorkspaceStreamTicket(projectId);
+		} catch (err) {
+			if (err instanceof ApiError) {
+				const pending =
+					typeof err.detail?.pending_base_version === 'string'
+						? err.detail.pending_base_version
+						: null;
+				throw new WorkspaceApiError(err.status, err.message, err.code, pending);
+			}
+			throw err;
+		}
+		const qs = new URLSearchParams({
+			machine,
+			window: windowId,
+			cols: String(Math.max(10, Math.floor(cols))),
+			rows: String(Math.max(4, Math.floor(rows)))
+		});
+		const sep = ticket.pty_path.includes('?') ? '&' : '?';
+		return apiClient.workspacePtyStreamUrl(`${ticket.pty_path}${sep}${qs.toString()}`, projectId);
+	}
+	return ptyWsUrl(machine, windowId, cols, rows);
+}
+
+export function browserWsUrl(machine: string): string {
+	if (workspaceMode.isHosted) {
+		return getCachedHostedBrowserWsUrl(machine);
+	}
+	const qs = new URLSearchParams({ machine });
+	return `${wsOrigin()}/ws/v1/browser?${qs.toString()}`;
+}
+
+// ---------- Resilient SSE Stream ----------
+
+const SSE_EVENT_TYPES: readonly WorkspaceEvent['type'][] = [
+	'fleet.updated',
+	'thread.updated',
+	'thread.delta',
+	'approval.updated',
+	'governance.updated',
+	'git.updated',
+	'ports.updated'
+];
+
+export interface EventStreamHandlers {
+	onEvent: (event: WorkspaceEvent) => void;
+	onStatus?: (status: SseStatus) => void;
+	onReconnect?: () => void;
+	onUnavailable?: (err: WorkspaceApiError) => void;
+}
+
+export interface EventStreamHandle {
+	close: () => void;
+}
+
+/**
+ * Opens an EventSource for workspace updates:
+ * - Local mode: same-origin `/api/v1/events/stream`.
+ * - Hosted mode: mints a fresh cookie ticket via `POST /v1/projects/{id}/workspace/stream-ticket`
+ *   before connecting to `${apiOrigin}/v1/workspace/stream/events` with `withCredentials: true`,
+ *   and stops cleanly if the machine is not running or lacks Workspace (`workspace_unavailable`).
+ */
+export function connectEvents(
+	handlers: EventStreamHandlers,
+	opts?: { machine?: string }
+): EventStreamHandle {
+	if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
+		return { close: () => {} };
+	}
+
+	const hosted = workspaceMode.isHosted;
+	const targetMachine = opts?.machine;
+	if (hosted && !targetMachine) {
+		handlers.onStatus?.('offline');
+		return { close: () => {} };
+	}
+
+	let closed = false;
+	let source: EventSource | null = null;
+	let retryTimer: ReturnType<typeof setTimeout> | null = null;
+	let attempt = 0;
+	let hasConnectedOnce = false;
+	let consecutiveZeroOpenFailures = 0;
+
+	const clearTimer = () => {
+		if (retryTimer !== null) {
+			clearTimeout(retryTimer);
+			retryTimer = null;
+		}
+	};
+
+	const closeSource = () => {
+		if (source) {
+			source.close();
+			source = null;
+		}
+	};
+
+	const stopPermanent = (unavailableErr?: WorkspaceApiError) => {
+		closed = true;
+		clearTimer();
+		closeSource();
+		handlers.onStatus?.('offline');
+		if (unavailableErr) {
+			handlers.onUnavailable?.(unavailableErr);
+		}
+	};
+
+	const parseAndDispatch = (raw: string, fallbackType?: WorkspaceEvent['type']) => {
+		if (!raw) return;
+		try {
+			const parsed = JSON.parse(raw) as Partial<WorkspaceEvent>;
+			const type = parsed.type ?? fallbackType;
+			if (!type) return;
+			handlers.onEvent({ ...parsed, type } as WorkspaceEvent);
+		} catch {
+			// Ignore malformed or heartbeat comment frames.
+		}
+	};
+
+	const scheduleReconnect = () => {
+		if (closed) return;
+		clearTimer();
+		const baseMs = Math.min(15_000, 1000 * Math.pow(2, Math.min(attempt, 4)));
+		const jitter = Math.floor(Math.random() * 400);
+		attempt += 1;
+		handlers.onStatus?.(attempt > 4 ? 'offline' : 'reconnecting');
+		retryTimer = setTimeout(() => {
+			retryTimer = null;
+			void open();
+		}, baseMs + jitter);
+	};
+
+	const probeHostedAvailability = async (machineSlug: string, zeroOpenCount: number) => {
+		try {
+			await hostedGuestRequest<HealthResponse>(machineSlug, '/health');
+		} catch (err) {
+			if (closed) return;
+			if (
+				err instanceof WorkspaceApiError &&
+				(err.code === 'workspace_unavailable' ||
+					err.code === 'machine_not_running' ||
+					err.code === 'not_found')
+			) {
+				stopPermanent(err);
+				return;
+			}
+		}
+		if (closed) return;
+		if (zeroOpenCount >= 2) {
+			stopPermanent();
+			return;
+		}
+		scheduleReconnect();
+	};
+
+	const attachSource = (url: string) => {
+		if (closed) return;
+		const es = new EventSource(url, { withCredentials: true });
+		source = es;
+
+		es.onopen = () => {
+			if (closed || source !== es) return;
+			const wasReconnect = hasConnectedOnce;
+			hasConnectedOnce = true;
+			consecutiveZeroOpenFailures = 0;
+			attempt = 0;
+			handlers.onStatus?.('connected');
+			if (wasReconnect) {
+				handlers.onReconnect?.();
+			}
+		};
+
+		es.onmessage = (msg) => {
+			if (closed || source !== es) return;
+			parseAndDispatch(msg.data);
+		};
+
+		for (const eventType of SSE_EVENT_TYPES) {
+			es.addEventListener(eventType, (ev) => {
+				if (closed || source !== es) return;
+				parseAndDispatch((ev as MessageEvent<string>).data, eventType);
+			});
+		}
+
+		es.onerror = () => {
+			if (closed || source !== es) return;
+			closeSource();
+			if (hosted && !hasConnectedOnce && targetMachine) {
+				consecutiveZeroOpenFailures += 1;
+				void probeHostedAvailability(targetMachine, consecutiveZeroOpenFailures);
+				return;
+			}
+			scheduleReconnect();
+		};
+	};
+
+	const open = async () => {
+		if (closed) return;
+		closeSource();
+		clearTimer();
+
+		if (!hosted) {
+			attachSource(`${API_BASE}/events/stream`);
+			return;
+		}
+
+		const projectId = targetMachine ? workspaceMode.projectIdForSlug(targetMachine) : undefined;
+		if (!projectId) {
+			handlers.onStatus?.('offline');
+			return;
+		}
+
+		try {
+			const ticket = await apiClient.mintWorkspaceStreamTicket(projectId);
+			if (closed) return;
+			attachSource(apiClient.workspaceStreamUrl(ticket.events_path, projectId));
+		} catch (err) {
+			if (closed) return;
+			if (err instanceof ApiError) {
+				// Do not spin an infinite retry/wake loop if the machine stopped, paused, froze, or lacks Workspace.
+				if (
+					err.code === 'workspace_unavailable' ||
+					err.code === 'machine_not_running' ||
+					err.code === 'not_found'
+				) {
+					const pending =
+						typeof err.detail?.pending_base_version === 'string'
+							? err.detail.pending_base_version
+							: null;
+					stopPermanent(new WorkspaceApiError(err.status, err.message, err.code, pending));
+					return;
+				}
+			}
+			scheduleReconnect();
+		}
+	};
+
+	void open();
+
+	return {
+		close() {
+			closed = true;
+			clearTimer();
+			closeSource();
+		}
+	};
+}

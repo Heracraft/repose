@@ -26,6 +26,7 @@ import (
 	"github.com/heracraft/repose/internal/api/edge"
 	"github.com/heracraft/repose/internal/api/events"
 	"github.com/heracraft/repose/internal/api/hostmgr"
+	"github.com/heracraft/repose/internal/api/hostupdate"
 	httpapi "github.com/heracraft/repose/internal/api/http"
 	"github.com/heracraft/repose/internal/api/idle"
 	"github.com/heracraft/repose/internal/api/lifecycle"
@@ -56,6 +57,7 @@ import (
 	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/obs/instrument"
 	obsmetrics "github.com/heracraft/repose/internal/obs/metrics"
+	"github.com/heracraft/repose/internal/previewtoken"
 	"github.com/heracraft/repose/internal/triggerrun"
 
 	"github.com/google/uuid"
@@ -71,6 +73,7 @@ type App struct {
 	sec          *secrets.Store
 	ca           *ca.CA
 	hostMgr      *hostmgr.Server
+	hostUpdates  *hostupdate.Service
 	cliLatest    *clirelease.Latest // nil reads no release (I-626)
 	engine       *ops.Engine
 	logs         *buildlog.Store
@@ -195,6 +198,10 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	a.questions = questions.New(a.pool, a.events, a.hostMgr, log)
 	a.questions.Metrics = a.m
 	a.events.SetQuestions(a.questions)
+	// Owned-host updates (DECISIONS I-2064..I-2066): the http replica
+	// serves the channel and stores holds; the grpc one, which holds the
+	// streams, records Hellos and delivers holds.
+	a.hostUpdates = &hostupdate.Service{Pool: a.pool, Send: a.hostMgr, Rollbacks: a.m.HostdUpdatesRefusedTotal, Log: log.With("component", "api")}
 	a.say = say.New(a.pool, a.hostMgr, log)
 	a.say.Metrics = a.m
 	a.events.SetSays(a.say)
@@ -262,8 +269,12 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			a.resting.OnHello(ctx, hostID, h)
 			// hostd keeps no connector set; the reconcile re-pushes it.
 			a.connectors.OnHello(ctx, hostID)
+			// Its version, its updater's last install and its hold
+			// (DECISIONS I-2065, I-2066).
+			a.hostUpdates.OnHello(ctx, hostID, h)
 			return nil
 		},
+		Heartbeat: a.hostUpdates.OnHeartbeat,
 		Result: func(ctx context.Context, hostID uuid.UUID, r *hostdv1.Result) {
 			if a.resting.OnResult(ctx, hostID, r) { // a pause or a wake (I-818)
 				return
@@ -275,6 +286,9 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 				return
 			}
 			if a.triggerClock.OnResult(ctx, hostID, r) { // a RunTrigger (I-1252)
+				return
+			}
+			if a.hostUpdates.OnResult(ctx, hostID, r) { // a SetUpdateHold (I-2066)
 				return
 			}
 			a.engine.OnResult(ctx, hostID, r)
@@ -394,6 +408,39 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		}
 		log.Info("browser view enabled", "event", "listen", "listener", "view_relay")
 	}
+	// Edge-direct Option A1 preview token signer (DECISIONS I-2087).
+	// Fail-closed: missing or invalid key leaves previewSigner nil and
+	// POST /v1/projects/{id}/preview/mint answers 503 preview_unconfigured.
+	// Never log the key value.
+	var previewSigner *previewtoken.Signer
+	rawPreviewKey := cfg.PreviewSigningKey
+	if rawPreviewKey == "" && cfg.PreviewSigningKeyFile != "" {
+		b, err := os.ReadFile(cfg.PreviewSigningKeyFile)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Error("app previews disabled: could not read PREVIEW_SIGNING_KEY_FILE", "event", "preview_disabled", "err", err.Error())
+			}
+		} else {
+			rawPreviewKey = string(b)
+		}
+	}
+	if rawPreviewKey != "" {
+		keyBytes, err := previewtoken.ParseKey(rawPreviewKey)
+		if err != nil {
+			log.Error("app previews disabled: PREVIEW_SIGNING_KEY is invalid", "event", "preview_disabled", "err", err.Error())
+		} else {
+			signer, err := previewtoken.NewSigner(keyBytes)
+			if err != nil {
+				log.Error("app previews disabled: preview signer init failed", "event", "preview_disabled", "err", err.Error())
+			} else {
+				previewSigner = signer
+			}
+		}
+	}
+	previewOrigin := strings.TrimRight(cfg.PreviewOrigin, "/")
+	if previewSigner != nil && previewOrigin != "" {
+		log.Info("app previews enabled", "event", "preview_enabled", "origin", previewOrigin)
+	}
 	a.server = httpapi.New(httpapi.Deps{
 		Pool: a.pool, Verifier: verifier, Users: users, CA: a.ca, Secrets: a.sec, Engine: a.engine, Logs: a.logs, Events: a.events, Outbox: a.outbox, Unsub: unsub, Questions: a.questions, Say: a.say,
 		Parser: parser, Metrics: a.m, Registry: a.reg, Log: log, Billing: a.billing, Webhooks: a.hooks, Gate: a.gate, BillingEnforce: bcfg.Enforce,
@@ -404,9 +451,12 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		// makes the view's mint route answer `unavailable`. The dashboard's
 		// origins are the ones its stream route accepts an upgrade from and
 		// the ones CORS names with credentials.
-		ViewRelay:    viewRelay,
-		ViewOrigins:  httpapi.DashboardOrigins(cfg.DashboardURL),
-		DashboardURL: cfg.DashboardURL,
+		ViewRelay:      viewRelay,
+		WorkspaceRelay: viewRelay,
+		PreviewOrigin:  previewOrigin,
+		PreviewSigner:  previewSigner,
+		ViewOrigins:    httpapi.DashboardOrigins(cfg.DashboardURL),
+		DashboardURL:   cfg.DashboardURL,
 		// The webhook routes the edge serves (DECISIONS I-1110); the
 		// token's envelope is the secrets store's, so it takes it.
 		WebhookRoutes: a.routes,
@@ -414,6 +464,7 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 		WebPush:       a.webpush,
 		Triggers:      a.triggers,
 		Connectors:    a.connectors,
+		HostUpdates:   a.hostUpdates,
 		Tokens:        tokens.NewStore(a.pool),
 		// The http process cannot send a command (I-1162), so a changed
 		// set is pushed by the grpc one, which the store's own NOTIFY
@@ -564,6 +615,9 @@ func (a *App) Run(ctx context.Context) error {
 		// holding the host streams can send a SayToAgent, and the http
 		// replica waits on the row this one writes back.
 		go a.say.Run(bg)
+		// The owners' update holds (DECISIONS I-2066): only this process
+		// holds the streams.
+		go a.hostUpdates.Run(bg)
 		go a.loops(bg)
 	}
 	if a.cfg.MetricsListen != "" && a.cfg.MetricsListen != "off" {

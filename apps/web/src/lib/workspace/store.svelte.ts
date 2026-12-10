@@ -1,0 +1,3146 @@
+import { SvelteDate } from 'svelte/reactivity';
+import { toast } from 'svelte-sonner';
+import * as api from './api';
+import type { EventStreamHandle } from './api';
+import { isMachineReachable, pickDefaultHostedSlug } from './hosted';
+import { workspaceMode } from './mode.svelte';
+import {
+	normalizeInspectorMode,
+	type AccessMode,
+	type AgentKind,
+	type AgentModelOption,
+	type AgentOption,
+	type ApprovalDecision,
+	type AttachmentRef,
+	type ComposerAttachment,
+	type CreateMachineRequest,
+	type CreateTriggerRequest,
+	type EffortLevel,
+	type GitFileChange,
+	type GitStageAction,
+	type GitState,
+	type HealthResponse,
+	type InspectorMode,
+	type LifecycleAction,
+	type ListeningPort,
+	type Machine,
+	type MachineGovernance,
+	type MachineInspectorTab,
+	type MachinePreferences,
+	type MobileTab,
+	type PendingApproval,
+	type PreviewTarget,
+	type RailGroupMode,
+	type SseStatus,
+	type TerminalWindow,
+	type ThreadDetail,
+	type ThreadSummary,
+	type ToolStep,
+	type TriggerDef,
+	type Turn,
+	type UpdateThreadRequest,
+	type WorkspaceEvent,
+	type Worktree
+} from './types';
+
+export interface WorkspaceStoreAPI {
+	// Reactive state
+	readonly machines: Machine[];
+	readonly activeMachineSlug: string;
+	readonly activeMachine: Machine | undefined;
+	readonly threads: ThreadSummary[];
+	readonly activeThreadId: string | undefined;
+	readonly activeThread: ThreadDetail | undefined;
+	readonly agents: AgentOption[];
+	readonly draftAgent: AgentKind;
+	readonly draftModel: string;
+	readonly draftEffort: EffortLevel | undefined;
+	readonly activeEffort: EffortLevel | undefined;
+	readonly currentModelOption: AgentModelOption | undefined;
+	readonly composerAttachments: ComposerAttachment[];
+	readonly notifyWhenAway: boolean;
+	readonly notifyChannelsConfigured: boolean | undefined;
+	readonly gitState:
+		| {
+				worktrees: Worktree[];
+				active_worktree: string;
+				files: GitFileChange[];
+				tracked_count?: number;
+				untracked_count?: number;
+				ahead: number;
+				behind: number;
+		  }
+		| undefined;
+	readonly trackedChangesCount: number;
+	readonly untrackedChangesCount: number;
+	readonly ports: ListeningPort[];
+	readonly governance: MachineGovernance | undefined;
+	readonly orphanApprovals: PendingApproval[];
+	readonly terminals: TerminalWindow[];
+	readonly sseStatus: SseStatus;
+	readonly refreshing: boolean;
+	readonly workspaceUnavailable: { slug: string; pendingBaseVersion: string | null } | null;
+	readonly restartingMachine: boolean;
+	// Layout state
+	railOpen: boolean;
+	railGroupMode: RailGroupMode;
+	inspectorMode: InspectorMode | null;
+	inspectorWidthPct: number;
+	machineInspectorWidthPx: number;
+	inspectorFullWidth: boolean;
+	machineInspectorTab: MachineInspectorTab;
+	mobileTab: MobileTab;
+	draftNewThread: boolean;
+	previewTarget: PreviewTarget;
+	selectedDiffPath: string | null;
+	paletteOpen: boolean;
+	projectSwitcherOpen: boolean;
+	newMachineModalOpen: boolean;
+	findInThreadOpen: boolean;
+	composerDraft: string;
+	// Actions
+	selectMachine(slug: string): Promise<void>;
+	openMachineAccess(slug: string): Promise<void>;
+	selectThread(machine: string, threadId: string): Promise<void>;
+	startDraftThread(machine?: string): void;
+	setDraftAgentModel(agent: AgentKind, model: string): void;
+	setEffort(effort: EffortLevel): Promise<void>;
+	cycleEffort(): Promise<EffortLevel | null>;
+	addComposerAttachment(att: ComposerAttachment): void;
+	updateComposerAttachment(localId: string, patch: Partial<ComposerAttachment>): void;
+	removeComposerAttachment(localId: string): void;
+	clearComposerAttachments(key?: string): void;
+	attachToComposer(att: AttachmentRef, contextSnippet?: string): void;
+	focusComposer(): void;
+	createMachine(body: CreateMachineRequest): Promise<Machine>;
+	createThread(opts?: {
+		machine?: string;
+		agent?: AgentKind;
+		model?: string;
+		effort?: EffortLevel;
+		worktree?: string;
+		access_mode?: AccessMode;
+		prompt?: string;
+		title?: string;
+		mentions?: string[];
+		attachments?: AttachmentRef[];
+	}): Promise<void>;
+	forkThread(turnIndex: number, machine?: string, threadId?: string): Promise<void>;
+	rerunTurn(turnIndex: number, text: string, attachments?: AttachmentRef[]): Promise<void>;
+	recallLatestQueued(): Promise<boolean>;
+	approvePlanAndBuild(): Promise<void>;
+	renameThread(title: string, machine?: string, threadId?: string): Promise<void>;
+	deleteThread(machine?: string, threadId?: string): Promise<void>;
+	settleThread(machine?: string, threadId?: string, settled?: boolean): Promise<void>;
+	openInspector(mode: InspectorMode): void;
+	toggleInspector(mode: InspectorMode): void;
+	toggleInspectorFullWidth(): void;
+	openBrowser(): void;
+	openPortPreview(port: number): void;
+	openSharedBrowser(): void;
+	openFindInThread(): void;
+	closeTopOverlay(): boolean;
+	injectComposerContext(snippet: string): void;
+	decideApproval(
+		machine: string,
+		approvalId: string,
+		decision: ApprovalDecision,
+		duration_s?: number,
+		scope?: string
+	): Promise<void>;
+	grantConnector(
+		machine: string,
+		connector: string,
+		scope: string,
+		duration_s: number
+	): Promise<void>;
+	revokeGrant(machine: string, grantId: string): Promise<void>;
+	runLifecycle(machine: string, action: LifecycleAction, keepAwake?: boolean): Promise<void>;
+	restartMachine(slug: string): Promise<void>;
+	fireTrigger(machine: string, triggerId: string, replayRunId?: string): Promise<void>;
+	createTrigger(machine: string, req: CreateTriggerRequest): Promise<TriggerDef>;
+	toggleTrigger(machine: string, triggerId: string, enabled: boolean): Promise<void>;
+	deleteTrigger(machine: string, triggerId: string): Promise<void>;
+	setNotifyWhenAway(v: boolean): Promise<void>;
+	createSnapshot(machine: string, label?: string): Promise<void>;
+	restoreSnapshot(machine: string, snapshotId: string): Promise<void>;
+	deleteSnapshot(machine: string, snapshotId: string): Promise<void>;
+	refreshAll(showToast?: boolean): Promise<void>;
+	refreshGit(worktree?: string): Promise<void>;
+	refreshPorts(): Promise<void>;
+	refreshGovernance(): Promise<void>;
+	refreshTerminals(): Promise<void>;
+}
+
+const STORAGE_PREFIX = 'repose.ws.';
+
+function isBrowser(): boolean {
+	return typeof window !== 'undefined' && typeof localStorage !== 'undefined';
+}
+
+function readBool(key: string, fallback: boolean): boolean {
+	if (!isBrowser()) return fallback;
+	try {
+		const raw = localStorage.getItem(`${STORAGE_PREFIX}${key}`);
+		if (raw === 'true') return true;
+		if (raw === 'false') return false;
+	} catch {
+		// Ignore storage access errors.
+	}
+	return fallback;
+}
+
+function readNum(key: string, fallback: number, min: number, max: number): number {
+	if (!isBrowser()) return fallback;
+	try {
+		const raw = localStorage.getItem(`${STORAGE_PREFIX}${key}`);
+		if (raw !== null) {
+			const n = Number(raw);
+			if (Number.isFinite(n)) {
+				return Math.min(max, Math.max(min, n));
+			}
+		}
+	} catch {
+		// Ignore storage access errors.
+	}
+	return fallback;
+}
+
+function readString<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
+	if (!isBrowser()) return fallback;
+	try {
+		const raw = localStorage.getItem(`${STORAGE_PREFIX}${key}`);
+		if (raw && (allowed as readonly string[]).includes(raw)) {
+			return raw as T;
+		}
+	} catch {
+		// Ignore storage access errors.
+	}
+	return fallback;
+}
+
+function readNullableInspector(fallback: InspectorMode | null): InspectorMode | null {
+	if (!isBrowser()) return fallback;
+	try {
+		const raw = localStorage.getItem(`${STORAGE_PREFIX}inspectorMode`);
+		if (raw === 'none' || raw === '') return null;
+		const normalized = normalizeInspectorMode(raw);
+		if (normalized) return normalized;
+	} catch {
+		// Ignore storage access errors.
+	}
+	return fallback;
+}
+
+function isMobileViewport(): boolean {
+	return isBrowser() && window.innerWidth < 768;
+}
+
+function writeStorage(key: string, value: string): void {
+	if (!isBrowser()) return;
+	try {
+		localStorage.setItem(`${STORAGE_PREFIX}${key}`, value);
+	} catch {
+		// Ignore quota/privacy mode errors.
+	}
+}
+
+function readBoolMap(key: string): Record<string, boolean> {
+	if (!isBrowser()) return {};
+	try {
+		const raw = localStorage.getItem(`${STORAGE_PREFIX}${key}`);
+		if (!raw) return {};
+		const parsed = JSON.parse(raw) as unknown;
+		if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
+		const out: Record<string, boolean> = {};
+		for (const [k, v] of Object.entries(parsed)) {
+			if (typeof v === 'boolean') out[k] = v;
+		}
+		return out;
+	} catch {
+		return {};
+	}
+}
+
+function extractSummary(detail: ThreadDetail): ThreadSummary {
+	return {
+		id: detail.id,
+		machine: detail.machine,
+		title: detail.title,
+		agent: detail.agent,
+		model: detail.model,
+		effort: detail.effort,
+		worktree: detail.worktree,
+		branch: detail.branch,
+		access_mode: detail.access_mode,
+		bucket: detail.bucket,
+		status: detail.status,
+		status_line: detail.status_line,
+		pinned: detail.pinned,
+		settled: detail.settled,
+		trigger_origin: detail.trigger_origin,
+		diff_additions: detail.diff_additions,
+		diff_deletions: detail.diff_deletions,
+		turn_count: detail.turn_count,
+		context_tokens: detail.context_tokens,
+		output_tokens: detail.output_tokens,
+		updated_at: detail.updated_at
+	};
+}
+
+const INTERNAL_PROMPT_RE =
+	/^(?:you are (?:a |an |the )?(?:dedicated|specialized|helpful|autonomous|senior|staff|expert|ui council|subagent)\b|you are \*\*|<system[_-]?prompt\b|\[system\])/i;
+
+function isInternalSubagentThread(t: ThreadSummary): boolean {
+	const raw = (t.title ?? '').trim();
+	if (!raw) return false;
+	return INTERNAL_PROMPT_RE.test(raw);
+}
+
+function sanitizeThreadTitle(title: string | undefined): string {
+	const raw = (title ?? '').trim();
+	if (!raw) return 'Untitled thread';
+	const cleaned = raw
+		.replace(/<[^>]+>/g, ' ')
+		.replace(/\*\*([^*]+)\*\*/g, '$1')
+		.replace(/^\*\*+|\*\*+$/g, '')
+		.replace(/\s+/g, ' ')
+		.trim();
+	return cleaned || 'Untitled thread';
+}
+
+function sanitizeThreadSummary(t: ThreadSummary): ThreadSummary {
+	const cleanTitle = sanitizeThreadTitle(t.title);
+	return cleanTitle === t.title ? t : { ...t, title: cleanTitle };
+}
+
+function sortThreads(list: ThreadSummary[], activeId?: string): ThreadSummary[] {
+	const bucketRank: Record<ThreadSummary['bucket'], number> = {
+		needs_you: 0,
+		active: 1,
+		ready: 2,
+		settled: 3
+	};
+	return list
+		.filter((t) => t.id === activeId || !isInternalSubagentThread(t))
+		.map(sanitizeThreadSummary)
+		.sort((a, b) => {
+			const rankDiff = bucketRank[a.bucket] - bucketRank[b.bucket];
+			if (rankDiff !== 0) return rankDiff;
+			if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+			return b.updated_at.localeCompare(a.updated_at);
+		});
+}
+
+function isObject(v: unknown): v is Record<string, unknown> {
+	return typeof v === 'object' && v !== null;
+}
+
+function stripProviderPrefix(label: string, provider?: string): string {
+	const trimmed = label.trim();
+	const prov = provider?.trim();
+	if (prov) {
+		const prefix = `${prov}/`;
+		if (trimmed.toLowerCase().startsWith(prefix.toLowerCase()) && trimmed.length > prefix.length) {
+			return trimmed.slice(prefix.length);
+		}
+	}
+	return trimmed;
+}
+
+function lookupLiveModelLabel(modelId: string, agents: AgentOption[]): string | undefined {
+	if (!agents || agents.length === 0) return undefined;
+	for (const agent of agents) {
+		for (const m of agent.models) {
+			if (m.id === modelId && m.label?.trim()) {
+				return stripProviderPrefix(m.label, m.provider);
+			}
+		}
+	}
+	const lower = modelId.toLowerCase();
+	for (const agent of agents) {
+		for (const m of agent.models) {
+			if (m.id.toLowerCase() === lower && m.label?.trim()) {
+				return stripProviderPrefix(m.label, m.provider);
+			}
+		}
+	}
+	return undefined;
+}
+
+function titleCaseToken(token: string): string {
+	const lower = token.toLowerCase();
+	if (lower === 'gpt') return 'GPT';
+	if (lower === 'ai') return 'AI';
+	if (lower === 'llm') return 'LLM';
+	return token.charAt(0).toUpperCase() + token.slice(1);
+}
+
+export function formatModelName(modelId: string, agents?: AgentOption[]): string {
+	const raw = (modelId ?? '').trim();
+	if (!raw) return '';
+
+	const liveList = agents ?? workspaceStore.agents;
+	const liveLabel = lookupLiveModelLabel(raw, liveList);
+	if (liveLabel) return liveLabel;
+
+	const key = raw.toLowerCase();
+	if (key === 'default') return 'Default';
+	if (key === 'auto') return 'Auto';
+
+	// Strip provider prefix (e.g., "openrouter/anthropic/claude-sonnet-5-5" -> "claude-sonnet-5-5")
+	const slashIdx = raw.lastIndexOf('/');
+	const baseRaw = slashIdx >= 0 && slashIdx < raw.length - 1 ? raw.slice(slashIdx + 1) : raw;
+
+	let effortSuffix = '';
+	const effortMatch = /-(high|medium|low)$/i.exec(baseRaw);
+	let cleaned = baseRaw;
+	if (effortMatch) {
+		effortSuffix = ` (${titleCaseToken(effortMatch[1])})`;
+		cleaned = baseRaw.slice(0, effortMatch.index);
+	}
+	cleaned = cleaned.replace(/-(latest|preview)$/i, '').replace(/-\d{8}$/, '');
+
+	const claudeMatch = /^claude-([a-z]+)(?:-(\d+)(?:-(\d+))?)?$/i.exec(cleaned);
+	if (claudeMatch) {
+		const tier = titleCaseToken(claudeMatch[1]);
+		const major = claudeMatch[2];
+		const minor = claudeMatch[3];
+		const version = major ? (minor ? ` ${major}.${minor}` : ` ${major}`) : '';
+		return `${tier}${version}${effortSuffix}`;
+	}
+
+	if (/^o\d+(-mini|-pro)?$/i.test(cleaned)) {
+		return `${cleaned.toLowerCase()}${effortSuffix}`;
+	}
+
+	const gptMatch = /^gpt-([0-9]+(?:\.[0-9]+)?[a-z]?)(?:-(.+))?$/i.exec(cleaned);
+	if (gptMatch) {
+		const ver = gptMatch[1];
+		const rest = gptMatch[2]
+			? ' ' +
+				gptMatch[2]
+					.split(/[-_]+/)
+					.filter(Boolean)
+					.map(titleCaseToken)
+					.join(' ')
+			: '';
+		return `GPT-${ver}${rest}${effortSuffix}`;
+	}
+
+	const tokens = cleaned.split(/[-_]+/).filter(Boolean);
+	const out: string[] = [];
+	for (let i = 0; i < tokens.length; i += 1) {
+		const t = tokens[i];
+		if (/^\d{1,2}$/.test(t) && i + 1 < tokens.length && /^\d{1,2}$/.test(tokens[i + 1])) {
+			out.push(`${t}.${tokens[i + 1]}`);
+			i += 1;
+		} else if (/^[0-9.]+$/.test(t)) {
+			out.push(t);
+		} else {
+			out.push(titleCaseToken(t));
+		}
+	}
+	return `${out.join(' ') || raw}${effortSuffix}`;
+}
+
+const MAX_DRAFTS = 50;
+const DRAFTS_STORAGE_KEY = 'repose.ws.drafts.v1';
+const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DRAFT_ATTACHMENT_TTL_MS = 23 * 60 * 60 * 1000;
+
+interface PersistedDraftEntry {
+	text: string;
+	attachments: AttachmentRef[];
+	updatedAt: number;
+}
+
+const EFFORT_LABELS: Record<EffortLevel, string> = {
+	low: 'Low',
+	medium: 'Med',
+	high: 'High',
+	max: 'Max'
+};
+
+export function formatEffortLabel(effort?: EffortLevel): string {
+	return effort ? EFFORT_LABELS[effort] ?? effort : '';
+}
+
+function sanitizePersistableAttachment(att: AttachmentRef): AttachmentRef {
+	const safeUrl = att.url && !att.url.startsWith('data:') ? att.url : undefined;
+	const safePreview =
+		att.preview_url && !att.preview_url.startsWith('data:') ? att.preview_url : safeUrl;
+	return {
+		id: att.id,
+		name: att.name,
+		kind: att.kind,
+		path: att.path,
+		mime: att.mime,
+		size: att.size ?? att.size_bytes,
+		size_bytes: att.size_bytes ?? att.size,
+		is_image: att.is_image,
+		preview_url: safePreview,
+		url: safeUrl,
+		width: att.width,
+		height: att.height
+	};
+}
+
+function toComposerAttachment(att: AttachmentRef, prefix = 'att'): ComposerAttachment {
+	const norm = api.normalizeAttachment(att);
+	return {
+		...norm,
+		local_id: `${prefix}-${norm.id || norm.name}-${Math.random().toString(36).slice(2, 8)}`,
+		upload_state: 'ready'
+	};
+}
+
+function loadPersistedDrafts(): {
+	texts: Record<string, string>;
+	attachments: Record<string, ComposerAttachment[]>;
+	timestamps: Record<string, number>;
+} {
+	const texts: Record<string, string> = {};
+	const attachments: Record<string, ComposerAttachment[]> = {};
+	const timestamps: Record<string, number> = {};
+	if (!isBrowser()) return { texts, attachments, timestamps };
+	try {
+		const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+		if (!raw) return { texts, attachments, timestamps };
+		const parsed = JSON.parse(raw) as unknown;
+		if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+			return { texts, attachments, timestamps };
+		}
+		const now = Date.now();
+		const entries: [string, PersistedDraftEntry][] = [];
+		for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+			if (!isObject(v)) continue;
+			const text = typeof v.text === 'string' ? v.text : '';
+			const rawAtts = Array.isArray(v.attachments) ? (v.attachments as AttachmentRef[]) : [];
+			const updatedAt =
+				typeof v.updatedAt === 'number'
+					? v.updatedAt
+					: typeof v.updated_at === 'number'
+						? v.updated_at
+						: now;
+			if (now - updatedAt > DRAFT_TTL_MS) continue;
+			const freshAtts = now - updatedAt > DRAFT_ATTACHMENT_TTL_MS ? [] : rawAtts;
+			if (!text.trim() && freshAtts.length === 0) continue;
+			entries.push([k, { text, attachments: freshAtts, updatedAt }]);
+		}
+		entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+		for (const [k, entry] of entries.slice(0, MAX_DRAFTS)) {
+			if (entry.text) texts[k] = entry.text;
+			if (entry.attachments.length > 0) {
+				attachments[k] = entry.attachments.map((att) => toComposerAttachment(att, 'restored'));
+			}
+			timestamps[k] = entry.updatedAt;
+		}
+	} catch {
+		// Ignore corrupt storage or privacy mode errors.
+	}
+	return { texts, attachments, timestamps };
+}
+
+export class WorkspaceStore implements WorkspaceStoreAPI {
+	// Core reactive state
+	#health = $state<HealthResponse | undefined>(undefined);
+	#machines = $state<Machine[]>([]);
+	#fleetPendingApprovals = $state<PendingApproval[]>([]);
+	#activeMachineSlug = $state<string>('');
+	#threads = $state<ThreadSummary[]>([]);
+	#activeThreadId = $state<string | undefined>(undefined);
+	#activeThread = $state<ThreadDetail | undefined>(undefined);
+	#agents = $state<AgentOption[]>([]);
+	#draftAgent = $state<AgentKind | null>(null);
+	#draftModel = $state<string>('');
+	#draftEffort = $state<EffortLevel | undefined>(undefined);
+	#gitState = $state<GitState | undefined>(undefined);
+	#ports = $state<ListeningPort[]>([]);
+	#governance = $state<MachineGovernance | undefined>(undefined);
+	#preferences = $state<MachinePreferences | undefined>(undefined);
+	#terminals = $state<TerminalWindow[]>([]);
+	#sseStatus = $state<SseStatus>('reconnecting');
+	#initialized = $state<boolean>(false);
+	#loadingThread = $state<boolean>(false);
+	#sendingMessage = $state<boolean>(false);
+	#refreshing = $state<boolean>(false);
+	#error = $state<string | null>(null);
+	#workspaceUnavailable = $state<{ slug: string; pendingBaseVersion: string | null } | null>(
+		null
+	);
+	#restartingMachine = $state<boolean>(false);
+	#nowMs = $state<number>(Date.now());
+	#composerFocusNonce = $state<number>(0);
+	#findFocusNonce = $state<number>(0);
+
+	// Layout state (persisted under repose.ws.*)
+	#railOpen = $state<boolean>(true);
+	#railWidthPx = $state<number>(264);
+	#railGroupMode = $state<RailGroupMode>('machine');
+	#collapsedMachines = $state<Record<string, boolean>>({});
+	#inspectorMode = $state<InspectorMode | null>(null);
+	#inspectorWidthPct = $state<number>(47);
+	#machineInspectorWidthPx = $state<number>(360);
+	#inspectorFullWidth = $state<boolean>(false);
+	#machineInspectorTab = $state<MachineInspectorTab>('overview');
+	#mobileTab = $state<MobileTab>('chat');
+	#draftNewThread = $state<boolean>(false);
+	#previewTarget = $state<PreviewTarget>({ kind: 'browser' });
+	#selectedDiffPath = $state<string | null>(null);
+	#activeTerminalId = $state<string | null>(null);
+	#paletteOpen = $state<boolean>(false);
+	#projectSwitcherOpen = $state<boolean>(false);
+	#newMachineModalOpen = $state<boolean>(false);
+	#findInThreadOpen = $state<boolean>(false);
+	#draftsByKey = $state<Record<string, string>>({});
+	#attachmentsByKey = $state<Record<string, ComposerAttachment[]>>({});
+
+	// Lifecycle / transport handles (non-reactive)
+	#draftTimestamps: Record<string, number> = {};
+	#draftPersistTimer: ReturnType<typeof setTimeout> | null = null;
+	#pagehideHandler: (() => void) | null = null;
+	#visibilityHandler: (() => void) | null = null;
+	#sseHandle: EventStreamHandle | null = null;
+	#sseMachineSlug = '';
+	#ttlTimer: ReturnType<typeof setInterval> | null = null;
+	#fallbackTimer: ReturnType<typeof setInterval> | null = null;
+	#gitRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+	#activeWorktreeOverride: string | undefined = undefined;
+	#machineLoadSeq = 0;
+	#threadLoadSeq = 0;
+	#mounted = false;
+
+	constructor() {
+		if (isBrowser()) {
+			const isWide = window.innerWidth >= 1024;
+			this.#railOpen = readBool('railOpen', isWide);
+			this.#railWidthPx = readNum('railWidthPx', 264, 232, 320);
+			this.#railGroupMode = readString(
+				'railGroupMode',
+				['machine', 'recent'] as const,
+				'machine'
+			);
+			this.#collapsedMachines = readBoolMap('collapsedMachines');
+			this.#inspectorMode = isWide ? readNullableInspector(null) : null;
+			this.#inspectorWidthPct = readNum('inspectorWidthPct', 47, 30, 65);
+			this.#machineInspectorWidthPx = readNum('machineInspectorWidthPx', 360, 340, 460);
+			const restored = loadPersistedDrafts();
+			this.#draftsByKey = restored.texts;
+			this.#attachmentsByKey = restored.attachments;
+			this.#draftTimestamps = restored.timestamps;
+		}
+	}
+
+	// ---------- Readonly State Getters ----------
+
+	get health(): HealthResponse | undefined {
+		return this.#health;
+	}
+
+	get machines(): Machine[] {
+		return this.#machines;
+	}
+
+	get activeMachineSlug(): string {
+		return this.#activeMachineSlug;
+	}
+
+	get activeMachine(): Machine | undefined {
+		return this.#machines.find((m) => m.slug === this.#activeMachineSlug);
+	}
+
+	get threads(): ThreadSummary[] {
+		return this.#threads;
+	}
+
+	get activeThreadId(): string | undefined {
+		return this.#activeThreadId;
+	}
+
+	get activeThread(): ThreadDetail | undefined {
+		return this.#activeThread;
+	}
+
+	get agents(): AgentOption[] {
+		return this.#agents;
+	}
+
+	get draftAgent(): AgentKind {
+		if (
+			this.#draftAgent &&
+			(this.#agents.length === 0 ||
+				this.#agents.some((a) => a.kind === this.#draftAgent && a.installed))
+		) {
+			return this.#draftAgent;
+		}
+		return this.#agents.find((a) => a.installed)?.kind ?? this.#agents[0]?.kind ?? 'claude';
+	}
+
+	get draftModel(): string {
+		const agentKind = this.draftAgent;
+		const agentOpt = this.#agents.find((a) => a.kind === agentKind);
+		if (
+			this.#draftModel &&
+			(!agentOpt ||
+				agentOpt.models.length === 0 ||
+				agentOpt.models.some((m) => m.id === this.#draftModel))
+		) {
+			return this.#draftModel;
+		}
+		return agentOpt?.default_model || agentOpt?.models[0]?.id || '';
+	}
+
+	setDraftAgentModel(agent: AgentKind, model: string): void {
+		this.#draftAgent = agent;
+		this.#draftModel = model;
+		const agentOpt = this.#agents.find((a) => a.kind === agent);
+		const modelOpt = agentOpt?.models.find((m) => m.id === model);
+		if (modelOpt?.effort_levels && modelOpt.effort_levels.length > 0) {
+			if (!this.#draftEffort || !modelOpt.effort_levels.includes(this.#draftEffort)) {
+				this.#draftEffort = modelOpt.default_effort ?? modelOpt.effort_levels[0];
+			}
+		} else {
+			this.#draftEffort = undefined;
+		}
+	}
+
+	get currentModelOption(): AgentModelOption | undefined {
+		const agentKind = !this.#draftNewThread && this.#activeThread
+			? this.#activeThread.agent
+			: this.draftAgent;
+		const modelId = !this.#draftNewThread && this.#activeThread
+			? this.#activeThread.model
+			: this.draftModel;
+		const agentOpt = this.#agents.find((a) => a.kind === agentKind);
+		if (!agentOpt) return undefined;
+		return (
+			agentOpt.models.find((m) => m.id === modelId) ??
+			agentOpt.models.find((m) => m.id === agentOpt.default_model)
+		);
+	}
+
+	get draftEffort(): EffortLevel | undefined {
+		const levels = this.currentModelOption?.effort_levels;
+		if (!levels || levels.length === 0) return undefined;
+		if (this.#draftEffort && levels.includes(this.#draftEffort)) {
+			return this.#draftEffort;
+		}
+		return this.currentModelOption?.default_effort ?? levels[0];
+	}
+
+	get activeEffort(): EffortLevel | undefined {
+		const levels = this.currentModelOption?.effort_levels;
+		if (!levels || levels.length === 0) return undefined;
+		const threadEff = !this.#draftNewThread ? this.#activeThread?.effort : undefined;
+		if (threadEff && levels.includes(threadEff)) return threadEff;
+		if (this.#draftEffort && levels.includes(this.#draftEffort)) return this.#draftEffort;
+		return this.currentModelOption?.default_effort ?? levels[0];
+	}
+
+	async setEffort(effort: EffortLevel): Promise<void> {
+		this.#draftEffort = effort;
+		if (!this.#draftNewThread && this.#activeThread) {
+			const prev = this.#activeThread.effort;
+			this.#activeThread = { ...this.#activeThread, effort };
+			try {
+				await this.updateThreadSettings({ effort });
+			} catch (err) {
+				if (this.#activeThread) {
+					this.#activeThread = { ...this.#activeThread, effort: prev };
+				}
+				toast.error(err instanceof Error ? err.message : 'Could not update effort');
+			}
+		}
+	}
+
+	async cycleEffort(): Promise<EffortLevel | null> {
+		const levels = this.currentModelOption?.effort_levels;
+		if (!levels || levels.length < 2) return null;
+		const cur = this.activeEffort ?? this.currentModelOption?.default_effort ?? levels[0];
+		const idx = levels.indexOf(cur);
+		const next = levels[(idx + 1) % levels.length];
+		await this.setEffort(next);
+		toast(`Effort: ${formatEffortLabel(next)}`);
+		return next;
+	}
+
+	get notifyWhenAway(): boolean {
+		return (
+			this.#preferences?.notify_when_away ??
+			this.#governance?.notify_when_away ??
+			this.activeMachine?.notify_when_away ??
+			false
+		);
+	}
+
+	get notifyChannelsConfigured(): boolean | undefined {
+		return (
+			this.#preferences?.notify_channels_configured ??
+			this.#governance?.notify_channels_configured
+		);
+	}
+
+	get gitState(): GitState | undefined {
+		return this.#gitState;
+	}
+
+	get trackedChangesCount(): number {
+		if (!this.#gitState) return 0;
+		if (typeof this.#gitState.tracked_count === 'number') {
+			return this.#gitState.tracked_count;
+		}
+		return this.#gitState.files.filter((f) => f.status !== 'U').length;
+	}
+
+	get untrackedChangesCount(): number {
+		if (!this.#gitState) return 0;
+		if (typeof this.#gitState.untracked_count === 'number') {
+			return this.#gitState.untracked_count;
+		}
+		return this.#gitState.files.filter((f) => f.status === 'U').length;
+	}
+
+	get ports(): ListeningPort[] {
+		return this.#ports;
+	}
+
+	get governance(): MachineGovernance | undefined {
+		return this.#governance;
+	}
+
+	get terminals(): TerminalWindow[] {
+		return this.#terminals;
+	}
+
+	get sseStatus(): SseStatus {
+		return this.#sseStatus;
+	}
+
+	get initialized(): boolean {
+		return this.#initialized;
+	}
+
+	get loadingThread(): boolean {
+		return this.#loadingThread;
+	}
+
+	get sendingMessage(): boolean {
+		return this.#sendingMessage;
+	}
+
+	get refreshing(): boolean {
+		return this.#refreshing;
+	}
+
+	get error(): string | null {
+		return this.#error;
+	}
+
+	get workspaceUnavailable(): { slug: string; pendingBaseVersion: string | null } | null {
+		return this.#workspaceUnavailable;
+	}
+
+	get restartingMachine(): boolean {
+		return this.#restartingMachine;
+	}
+
+	get nowMs(): number {
+		return this.#nowMs;
+	}
+
+	get composerFocusNonce(): number {
+		return this.#composerFocusNonce;
+	}
+
+	get findFocusNonce(): number {
+		return this.#findFocusNonce;
+	}
+
+	get needsYouCount(): number {
+		const threadCount = this.#threads.filter((t) => !t.settled && t.bucket === 'needs_you').length;
+		const approvalCount = this.#machines.reduce((acc, m) => acc + (m.pending_approvals || 0), 0);
+		return Math.max(threadCount, approvalCount);
+	}
+
+	get activeCount(): number {
+		return this.#threads.filter((t) => !t.settled && t.bucket === 'active').length;
+	}
+
+	get activePendingApprovals(): PendingApproval[] {
+		const approvals = this.#activeThread?.pending_approvals;
+		if (!Array.isArray(approvals)) return [];
+		return approvals.filter((a) => a.status === 'pending');
+	}
+
+	get allPendingApprovals(): PendingApproval[] {
+		const seen: Record<string, boolean> = {};
+		const out: PendingApproval[] = [];
+		const sources = [
+			...(this.#governance?.pending_approvals ?? []),
+			...(this.#activeThread?.pending_approvals ?? []),
+			...this.#fleetPendingApprovals
+		];
+		for (const item of sources) {
+			if (item.status !== 'pending' || seen[item.id]) continue;
+			seen[item.id] = true;
+			out.push(item);
+		}
+		return out;
+	}
+
+	get orphanApprovals(): PendingApproval[] {
+		const needsThreadIds: Record<string, boolean> = {};
+		for (const t of this.#threads) {
+			if (!t.settled && t.bucket === 'needs_you') {
+				needsThreadIds[t.id] = true;
+			}
+		}
+		return this.allPendingApprovals.filter(
+			(a) => !a.thread_id || !needsThreadIds[a.thread_id]
+		);
+	}
+
+	get activeGrantsCount(): number {
+		return (this.#governance?.connectors ?? []).filter((c) => c.status === 'live').length;
+	}
+
+	get brokenConnectorsCount(): number {
+		return (this.#governance?.connectors ?? []).filter((c) => c.health === 'broken').length;
+	}
+
+	// ---------- Persisted Layout Accessors ----------
+
+	get railOpen(): boolean {
+		return this.#railOpen;
+	}
+	set railOpen(v: boolean) {
+		this.#railOpen = v;
+		writeStorage('railOpen', String(v));
+	}
+
+	get railWidthPx(): number {
+		return this.#railWidthPx;
+	}
+	set railWidthPx(v: number) {
+		const clamped = Math.round(Math.min(320, Math.max(232, v)));
+		this.#railWidthPx = clamped;
+		writeStorage('railWidthPx', String(clamped));
+	}
+
+	get railGroupMode(): RailGroupMode {
+		return this.#railGroupMode;
+	}
+	set railGroupMode(v: RailGroupMode) {
+		this.#railGroupMode = v;
+		writeStorage('railGroupMode', v);
+	}
+
+	isMachineCollapsed(slug: string): boolean {
+		return Boolean(this.#collapsedMachines[slug]);
+	}
+
+	toggleMachineCollapsed(slug: string): void {
+		const next = {
+			...this.#collapsedMachines,
+			[slug]: !this.#collapsedMachines[slug]
+		};
+		this.#collapsedMachines = next;
+		writeStorage('collapsedMachines', JSON.stringify(next));
+	}
+
+	setMachineCollapsed(slug: string, collapsed: boolean): void {
+		if (Boolean(this.#collapsedMachines[slug]) === collapsed) return;
+		const next = { ...this.#collapsedMachines, [slug]: collapsed };
+		this.#collapsedMachines = next;
+		writeStorage('collapsedMachines', JSON.stringify(next));
+	}
+
+	get inspectorMode(): InspectorMode | null {
+		return this.#inspectorMode;
+	}
+	set inspectorMode(v: InspectorMode | null) {
+		this.#inspectorMode = v;
+		if (v === null) {
+			this.#inspectorFullWidth = false;
+		}
+		writeStorage('inspectorMode', v ?? 'none');
+	}
+
+	get inspectorWidthPct(): number {
+		return this.#inspectorWidthPct;
+	}
+	set inspectorWidthPct(v: number) {
+		const clamped = Math.round(Math.min(65, Math.max(30, v)) * 10) / 10;
+		this.#inspectorWidthPct = clamped;
+		writeStorage('inspectorWidthPct', String(clamped));
+	}
+
+	get machineInspectorWidthPx(): number {
+		return this.#machineInspectorWidthPx;
+	}
+	set machineInspectorWidthPx(v: number) {
+		const clamped = Math.round(Math.min(460, Math.max(340, v)));
+		this.#machineInspectorWidthPx = clamped;
+		writeStorage('machineInspectorWidthPx', String(clamped));
+	}
+
+	get inspectorFullWidth(): boolean {
+		return this.#inspectorFullWidth;
+	}
+	set inspectorFullWidth(v: boolean) {
+		this.#inspectorFullWidth = v;
+	}
+
+	get machineInspectorTab(): MachineInspectorTab {
+		return this.#machineInspectorTab;
+	}
+	set machineInspectorTab(v: MachineInspectorTab) {
+		this.#machineInspectorTab = v;
+	}
+
+	get mobileTab(): MobileTab {
+		return this.#mobileTab;
+	}
+	set mobileTab(v: MobileTab) {
+		this.#mobileTab = v;
+		if (v === 'preview') {
+			if (this.#inspectorMode !== 'preview' && this.#inspectorMode !== 'browser') {
+				this.inspectorMode = this.#ports.length > 0 ? 'preview' : 'browser';
+			}
+			void this.refreshPorts();
+		} else if (v === 'project') {
+			if (this.#inspectorMode !== 'machine') {
+				const pending =
+					this.#governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
+					this.activeMachine?.pending_approvals ??
+					0;
+				this.#machineInspectorTab = pending > 0 ? 'access' : 'overview';
+				this.inspectorMode = 'machine';
+			}
+			void this.refreshGovernance();
+		}
+	}
+
+	get draftNewThread(): boolean {
+		return this.#draftNewThread;
+	}
+	set draftNewThread(v: boolean) {
+		this.#draftNewThread = v;
+	}
+
+	get previewTarget(): PreviewTarget {
+		return this.#previewTarget;
+	}
+	set previewTarget(v: PreviewTarget) {
+		this.#previewTarget = v;
+	}
+
+	get selectedDiffPath(): string | null {
+		return this.#selectedDiffPath;
+	}
+	set selectedDiffPath(v: string | null) {
+		this.#selectedDiffPath = v;
+	}
+
+	get activeTerminalId(): string | null {
+		return this.#activeTerminalId;
+	}
+	set activeTerminalId(v: string | null) {
+		this.#activeTerminalId = v;
+	}
+
+	get paletteOpen(): boolean {
+		return this.#paletteOpen;
+	}
+	set paletteOpen(v: boolean) {
+		this.#paletteOpen = v;
+	}
+
+	get projectSwitcherOpen(): boolean {
+		return this.#projectSwitcherOpen;
+	}
+	set projectSwitcherOpen(v: boolean) {
+		this.#projectSwitcherOpen = v;
+	}
+
+	get newMachineModalOpen(): boolean {
+		return this.#newMachineModalOpen;
+	}
+	set newMachineModalOpen(v: boolean) {
+		this.#newMachineModalOpen = v;
+	}
+
+	get findInThreadOpen(): boolean {
+		return this.#findInThreadOpen;
+	}
+	set findInThreadOpen(v: boolean) {
+		this.#findInThreadOpen = v;
+		if (v) this.#findFocusNonce += 1;
+	}
+
+	openFindInThread(): void {
+		this.#findInThreadOpen = true;
+		this.#findFocusNonce += 1;
+	}
+
+	#activeDraftKey(): string {
+		return `${this.#activeMachineSlug}::${this.#draftNewThread ? '__draft__' : (this.#activeThreadId ?? '__none__')}`;
+	}
+
+	#flushDraftPersist(): void {
+		if (!isBrowser()) return;
+		if (this.#draftPersistTimer !== null) {
+			clearTimeout(this.#draftPersistTimer);
+			this.#draftPersistTimer = null;
+		}
+		try {
+			const now = Date.now();
+			const keys = Object.keys({
+				...this.#draftsByKey,
+				...this.#attachmentsByKey
+			});
+			const entries: [string, PersistedDraftEntry][] = [];
+			for (const k of keys) {
+				const text = this.#draftsByKey[k] ?? '';
+				const updatedAt = this.#draftTimestamps[k] ?? now;
+				if (now - updatedAt > DRAFT_TTL_MS) continue;
+				const readyAtts =
+					now - updatedAt > DRAFT_ATTACHMENT_TTL_MS
+						? []
+						: (this.#attachmentsByKey[k] ?? [])
+								.filter((a) => a.upload_state === 'ready')
+								.map(sanitizePersistableAttachment);
+				if (!text.trim() && readyAtts.length === 0) continue;
+				entries.push([k, { text, attachments: readyAtts, updatedAt }]);
+			}
+			entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+			const out: Record<string, PersistedDraftEntry> = {};
+			for (const [k, entry] of entries.slice(0, MAX_DRAFTS)) {
+				out[k] = entry;
+			}
+			localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(out));
+		} catch {
+			// Ignore quota or privacy mode errors.
+		}
+	}
+
+	#scheduleDraftPersist(): void {
+		if (!isBrowser()) return;
+		if (this.#draftPersistTimer !== null) {
+			clearTimeout(this.#draftPersistTimer);
+		}
+		this.#draftPersistTimer = setTimeout(() => {
+			this.#draftPersistTimer = null;
+			this.#flushDraftPersist();
+		}, 300);
+	}
+
+	#clearDraftKey(key: string): void {
+		let changed = false;
+		if (key in this.#draftsByKey) {
+			const next = { ...this.#draftsByKey };
+			delete next[key];
+			this.#draftsByKey = next;
+			changed = true;
+		}
+		if (key in this.#attachmentsByKey) {
+			const prev = this.#attachmentsByKey[key] ?? [];
+			for (const att of prev) {
+				if (att.object_url) {
+					try {
+						URL.revokeObjectURL(att.object_url);
+					} catch {
+						// Ignore revoke errors.
+					}
+				}
+			}
+			const next = { ...this.#attachmentsByKey };
+			delete next[key];
+			this.#attachmentsByKey = next;
+			changed = true;
+		}
+		delete this.#draftTimestamps[key];
+		if (changed) {
+			this.#flushDraftPersist();
+		}
+	}
+
+	get composerDraft(): string {
+		return this.#draftsByKey[this.#activeDraftKey()] ?? '';
+	}
+	set composerDraft(v: string) {
+		const key = this.#activeDraftKey();
+		const hasAtts = (this.#attachmentsByKey[key]?.length ?? 0) > 0;
+		if (!v && !hasAtts) {
+			this.#clearDraftKey(key);
+			return;
+		}
+		const next: Record<string, string> = { ...this.#draftsByKey };
+		if (v) {
+			next[key] = v;
+		} else {
+			delete next[key];
+		}
+		this.#draftTimestamps[key] = Date.now();
+		const keys = Object.keys(next);
+		if (keys.length > MAX_DRAFTS) {
+			const oldest = keys.sort(
+				(a, b) => (this.#draftTimestamps[a] ?? 0) - (this.#draftTimestamps[b] ?? 0)
+			)[0];
+			if (oldest && oldest !== key) {
+				delete next[oldest];
+				delete this.#draftTimestamps[oldest];
+			}
+		}
+		this.#draftsByKey = next;
+		this.#scheduleDraftPersist();
+	}
+
+	get composerAttachments(): ComposerAttachment[] {
+		return this.#attachmentsByKey[this.#activeDraftKey()] ?? [];
+	}
+
+	addComposerAttachment(att: ComposerAttachment): void {
+		const key = this.#activeDraftKey();
+		const existing = this.#attachmentsByKey[key] ?? [];
+		this.#attachmentsByKey = {
+			...this.#attachmentsByKey,
+			[key]: [...existing, att]
+		};
+		this.#draftTimestamps[key] = Date.now();
+		this.#scheduleDraftPersist();
+	}
+
+	updateComposerAttachment(localId: string, patch: Partial<ComposerAttachment>): void {
+		for (const [key, list] of Object.entries(this.#attachmentsByKey)) {
+			const idx = list.findIndex((a) => a.local_id === localId);
+			if (idx < 0) continue;
+			const nextList = [...list];
+			nextList[idx] = { ...nextList[idx], ...patch };
+			this.#attachmentsByKey = { ...this.#attachmentsByKey, [key]: nextList };
+			this.#draftTimestamps[key] = Date.now();
+			this.#scheduleDraftPersist();
+			return;
+		}
+	}
+
+	removeComposerAttachment(localId: string): void {
+		for (const [key, list] of Object.entries(this.#attachmentsByKey)) {
+			const target = list.find((a) => a.local_id === localId);
+			if (!target) continue;
+			if (target.object_url) {
+				try {
+					URL.revokeObjectURL(target.object_url);
+				} catch {
+					// Ignore revoke errors.
+				}
+			}
+			const remaining = list.filter((a) => a.local_id !== localId);
+			if (remaining.length === 0) {
+				const next = { ...this.#attachmentsByKey };
+				delete next[key];
+				this.#attachmentsByKey = next;
+			} else {
+				this.#attachmentsByKey = { ...this.#attachmentsByKey, [key]: remaining };
+			}
+			this.#draftTimestamps[key] = Date.now();
+			this.#scheduleDraftPersist();
+			return;
+		}
+	}
+
+	clearComposerAttachments(key?: string): void {
+		const targetKey = key ?? this.#activeDraftKey();
+		const prev = this.#attachmentsByKey[targetKey];
+		if (!prev) return;
+		for (const att of prev) {
+			if (att.object_url) {
+				try {
+					URL.revokeObjectURL(att.object_url);
+				} catch {
+					// Ignore revoke errors.
+				}
+			}
+		}
+		const next = { ...this.#attachmentsByKey };
+		delete next[targetKey];
+		this.#attachmentsByKey = next;
+		this.#scheduleDraftPersist();
+	}
+
+	attachToComposer(att: AttachmentRef, contextSnippet?: string): void {
+		this.addComposerAttachment(toComposerAttachment(att, 'capture'));
+		if (contextSnippet && this.composerDraft.trim() === '') {
+			this.composerDraft = contextSnippet;
+		}
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+		}
+		this.#composerFocusNonce += 1;
+	}
+
+	focusComposer(): void {
+		this.#composerFocusNonce += 1;
+	}
+
+	// ---------- Lifecycle & Initialization ----------
+
+	async init(initial?: {
+		machine?: string;
+		threadId?: string;
+		inspector?: InspectorMode | null;
+	}): Promise<void> {
+		const mode = await workspaceMode.detect();
+
+		if (!this.#mounted) {
+			this.#mounted = true;
+			this.#startTimers();
+			if (mode === 'local') {
+				this.#connectEventStream();
+			}
+		}
+
+		if (initial?.inspector !== undefined) {
+			this.inspectorMode = initial.inspector;
+		}
+
+		this.#error = null;
+		this.#workspaceUnavailable = null;
+		try {
+			const [healthRes, fleetRes] = await Promise.all([
+				api.getHealth().catch(() => undefined),
+				api.getFleet()
+			]);
+
+			if (healthRes) this.#health = healthRes;
+			this.#machines = fleetRes.machines;
+			this.#fleetPendingApprovals = fleetRes.pending_approvals ?? [];
+
+			// Determine target machine before hosted guest thread/resource fetches.
+			const requestedMachine = initial?.machine;
+			const requestedThreadId = initial?.threadId;
+
+			let targetMachine =
+				(requestedMachine &&
+					this.#machines.find((m) => m.slug === requestedMachine)?.slug) ||
+				this.#activeMachineSlug ||
+				(mode === 'hosted'
+					? pickDefaultHostedSlug(this.#machines)
+					: this.#machines.find((m) => m.is_local)?.slug ||
+						this.#machines[0]?.slug ||
+						healthRes?.local_machine ||
+						'');
+
+			const threadsRes =
+				mode === 'hosted'
+					? await api.listThreads().catch(() => ({ threads: [] as ThreadSummary[] }))
+					: await api.listThreads();
+			this.#threads = sortThreads(threadsRes.threads, requestedThreadId ?? this.#activeThreadId);
+
+			let targetThread: ThreadSummary | undefined;
+			if (requestedThreadId) {
+				targetThread = this.#threads.find(
+					(t) =>
+						t.id === requestedThreadId &&
+						(!requestedMachine || t.machine === requestedMachine)
+				);
+				if (targetThread) {
+					targetMachine = targetThread.machine;
+				}
+			}
+
+			if (!targetThread) {
+				const machineThreads = this.#threads.filter(
+					(t) => t.machine === targetMachine && !t.settled
+				);
+				if (requestedMachine) {
+					targetThread = machineThreads[0];
+				} else {
+					targetThread =
+						machineThreads[0] ??
+						this.#threads.find((t) => !t.settled) ??
+						this.#threads[0];
+					if (targetThread) {
+						targetMachine = targetThread.machine;
+					}
+				}
+			}
+
+			if (targetMachine) {
+				this.#activeMachineSlug = targetMachine;
+				if (mode === 'hosted') {
+					this.#connectEventStream(targetMachine);
+				}
+				await this.#loadMachineResources(targetMachine, targetThread?.worktree);
+			}
+
+			if (
+				targetThread &&
+				targetThread.machine === targetMachine &&
+				!this.#workspaceUnavailable &&
+				(!workspaceMode.isHosted || isMachineReachable(this.activeMachine))
+			) {
+				await this.selectThread(targetThread.machine, targetThread.id);
+			} else {
+				this.#draftNewThread = true;
+			}
+
+			// On phone viewports, honor requested inspector/thread deep links cleanly.
+			if (isMobileViewport()) {
+				if (initial?.inspector === 'preview' || initial?.inspector === 'browser') {
+					this.#mobileTab = 'preview';
+				} else if (initial?.inspector === 'machine') {
+					const pending =
+						this.#governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
+						this.activeMachine?.pending_approvals ??
+						0;
+					this.#machineInspectorTab = pending > 0 ? 'access' : 'overview';
+					this.#mobileTab = 'project';
+				} else {
+					this.#mobileTab = 'chat';
+				}
+			}
+
+			this.#initialized = true;
+		} catch (err) {
+			if (!this.#noteGuestError(this.#activeMachineSlug, err)) {
+				this.#error = err instanceof Error ? err.message : 'Failed to load workspace';
+			}
+			this.#initialized = true;
+		}
+	}
+
+	async syncFromUrl(params: {
+		machine?: string;
+		threadId?: string;
+		inspector?: InspectorMode | null;
+	}): Promise<void> {
+		if (!this.#initialized) {
+			await this.init(params);
+			return;
+		}
+
+		if (params.inspector !== undefined && params.inspector !== this.#inspectorMode) {
+			this.inspectorMode = params.inspector;
+		}
+
+		if (params.machine && params.machine !== this.#activeMachineSlug) {
+			const exists = this.#machines.some((m) => m.slug === params.machine);
+			if (exists) {
+				await this.selectMachine(params.machine);
+			}
+		}
+
+		if (params.threadId && params.threadId !== this.#activeThreadId) {
+			const targetMachine = params.machine || this.#activeMachineSlug;
+			if (targetMachine) {
+				await this.selectThread(targetMachine, params.threadId);
+			}
+		}
+	}
+
+	buildUrlQuery(): string {
+		const parts: string[] = [];
+		if (this.#activeThreadId && !this.#draftNewThread) {
+			parts.push(`thread=${encodeURIComponent(this.#activeThreadId)}`);
+		}
+		if (this.#inspectorMode && !isMobileViewport()) {
+			parts.push(`inspector=${encodeURIComponent(this.#inspectorMode)}`);
+		}
+		return parts.length > 0 ? `?${parts.join('&')}` : '';
+	}
+
+	dispose(): void {
+		this.#mounted = false;
+		this.#flushDraftPersist();
+		if (isBrowser()) {
+			if (this.#pagehideHandler) {
+				window.removeEventListener('pagehide', this.#pagehideHandler);
+				this.#pagehideHandler = null;
+			}
+			if (this.#visibilityHandler) {
+				document.removeEventListener('visibilitychange', this.#visibilityHandler);
+				this.#visibilityHandler = null;
+			}
+		}
+		this.#closeEventStream();
+		if (this.#ttlTimer !== null) {
+			clearInterval(this.#ttlTimer);
+			this.#ttlTimer = null;
+		}
+		this.#stopFallbackTimer();
+		if (this.#gitRefreshTimer !== null) {
+			clearTimeout(this.#gitRefreshTimer);
+			this.#gitRefreshTimer = null;
+		}
+	}
+
+	// ---------- SSE & Timers ----------
+
+	#startTimers(): void {
+		if (!isBrowser()) return;
+		if (this.#ttlTimer === null) {
+			this.#ttlTimer = setInterval(() => {
+				this.#nowMs = Date.now();
+			}, 1000);
+		}
+		if (!this.#pagehideHandler) {
+			this.#pagehideHandler = () => {
+				this.#flushDraftPersist();
+			};
+			window.addEventListener('pagehide', this.#pagehideHandler);
+		}
+		if (!this.#visibilityHandler) {
+			this.#visibilityHandler = () => {
+				if (document.visibilityState === 'hidden') {
+					this.#flushDraftPersist();
+				}
+			};
+			document.addEventListener('visibilitychange', this.#visibilityHandler);
+		}
+	}
+
+	#startFallbackTimer(): void {
+		if (!isBrowser() || this.#fallbackTimer !== null) return;
+		// Only active while SSE is reconnecting/offline (never polls while SSE is live).
+		this.#fallbackTimer = setInterval(() => {
+			if (this.#sseStatus === 'connected') {
+				this.#stopFallbackTimer();
+				return;
+			}
+			void this.#reconcileAll();
+		}, 30_000);
+	}
+
+	#stopFallbackTimer(): void {
+		if (this.#fallbackTimer !== null) {
+			clearInterval(this.#fallbackTimer);
+			this.#fallbackTimer = null;
+		}
+	}
+
+	#noteGuestError(machine: string, err: unknown): boolean {
+		if (!machine || !api.isWorkspaceUnavailableError(err)) return false;
+		const pending =
+			err.pendingBaseVersion !== undefined
+				? err.pendingBaseVersion
+				: (workspaceMode.projectForSlug(machine)?.pending_base_version ?? null);
+		this.#workspaceUnavailable = { slug: machine, pendingBaseVersion: pending };
+		this.#error = null;
+		if (workspaceMode.isHosted && this.#sseMachineSlug === machine) {
+			this.#closeEventStream();
+		}
+		return true;
+	}
+
+	#closeEventStream(): void {
+		if (this.#sseHandle) {
+			this.#sseHandle.close();
+			this.#sseHandle = null;
+		}
+		this.#sseMachineSlug = '';
+		this.#stopFallbackTimer();
+	}
+
+	#connectEventStream(machine?: string): void {
+		if (workspaceMode.isHosted) {
+			const target = machine ?? this.#activeMachineSlug;
+			const mObj = this.#machines.find((m) => m.slug === target);
+			if (!target || !isMachineReachable(mObj) || this.#workspaceUnavailable?.slug === target) {
+				this.#closeEventStream();
+				this.#sseStatus = 'offline';
+				return;
+			}
+			if (this.#sseHandle && this.#sseMachineSlug === target) {
+				return;
+			}
+			this.#closeEventStream();
+			this.#sseMachineSlug = target;
+			this.#sseHandle = api.connectEvents(
+				{
+					onStatus: (status) => {
+						this.#sseStatus = status;
+						if (status === 'connected') {
+							this.#stopFallbackTimer();
+						} else if (status === 'reconnecting') {
+							this.#startFallbackTimer();
+						} else {
+							this.#stopFallbackTimer();
+						}
+					},
+					onReconnect: () => {
+						void this.#reconcileAll();
+					},
+					onUnavailable: (err) => {
+						if (err.code === 'workspace_unavailable') {
+							this.#noteGuestError(target, err);
+						} else if (err.code === 'machine_not_running') {
+							this.#closeEventStream();
+							this.#sseStatus = 'offline';
+							void this.refreshFleet();
+						}
+					},
+					onEvent: (event) => {
+						this.#handleEvent(event);
+					}
+				},
+				{ machine: target }
+			);
+			return;
+		}
+
+		this.#closeEventStream();
+		this.#sseHandle = api.connectEvents({
+			onStatus: (status) => {
+				this.#sseStatus = status;
+				if (status === 'connected') {
+					this.#stopFallbackTimer();
+				} else {
+					this.#startFallbackTimer();
+				}
+			},
+			onReconnect: () => {
+				void this.#reconcileAll();
+			},
+			onEvent: (event) => {
+				this.#handleEvent(event);
+			}
+		});
+	}
+
+	async #reconcileAll(): Promise<void> {
+		await Promise.all([
+			this.refreshFleet(),
+			this.refreshThreads(),
+			this.#activeMachineSlug
+				? this.#loadMachineResources(this.#activeMachineSlug, this.#activeWorktreeOverride)
+				: Promise.resolve(),
+			this.#activeThreadId ? this.refreshActiveThread() : Promise.resolve()
+		]);
+	}
+
+	#handleEvent(event: WorkspaceEvent): void {
+		switch (event.type) {
+			case 'fleet.updated': {
+				if (isObject(event.payload) && Array.isArray(event.payload.machines)) {
+					this.#machines = event.payload.machines as Machine[];
+				} else if (Array.isArray(event.payload)) {
+					this.#machines = event.payload as Machine[];
+				} else {
+					void this.refreshFleet();
+				}
+				break;
+			}
+
+			case 'thread.updated': {
+				const payload = event.payload;
+				if (isObject(payload) && typeof payload.id === 'string') {
+					if (
+						'turns' in payload ||
+						'queue' in payload ||
+						'pending_approvals' in payload
+					) {
+						const detail = api.normalizeThreadDetail(payload as unknown as ThreadDetail);
+						this.#upsertThreadSummary(extractSummary(detail));
+						if (detail.id === this.#activeThreadId) {
+							this.#activeThread = detail;
+						}
+					} else {
+						const summary = payload as unknown as ThreadSummary;
+						this.#upsertThreadSummary(summary);
+						if (summary.id === this.#activeThreadId) {
+							void this.refreshActiveThread();
+						}
+					}
+				} else {
+					void this.refreshThreads();
+					if (!event.thread_id || event.thread_id === this.#activeThreadId) {
+						void this.refreshActiveThread();
+					}
+				}
+				break;
+			}
+
+			case 'thread.delta': {
+				this.#applyThreadDelta(event);
+				break;
+			}
+
+			case 'approval.updated': {
+				if (isObject(event.payload) && typeof event.payload.id === 'string') {
+					const approval = event.payload as unknown as PendingApproval;
+					this.#applyApprovalUpdate(approval);
+				}
+				void this.refreshFleet();
+				void this.refreshThreads();
+				if (!event.machine || event.machine === this.#activeMachineSlug) {
+					void this.refreshGovernance();
+				}
+				break;
+			}
+
+			case 'governance.updated': {
+				if (event.machine && event.machine !== this.#activeMachineSlug) break;
+				if (
+					isObject(event.payload) &&
+					('connectors' in event.payload || 'pending_approvals' in event.payload)
+				) {
+					this.#governance = api.normalizeGovernance(
+						event.payload as unknown as MachineGovernance
+					);
+				} else {
+					void this.refreshGovernance();
+				}
+				break;
+			}
+
+			case 'git.updated': {
+				if (event.machine && event.machine !== this.#activeMachineSlug) break;
+				this.#scheduleGitRefresh();
+				break;
+			}
+
+			case 'ports.updated': {
+				if (event.machine && event.machine !== this.#activeMachineSlug) break;
+				if (isObject(event.payload) && Array.isArray(event.payload.ports)) {
+					this.#applyPorts(event.payload.ports as ListeningPort[]);
+				} else if (Array.isArray(event.payload)) {
+					this.#applyPorts(event.payload as ListeningPort[]);
+				} else {
+					void this.refreshPorts();
+				}
+				break;
+			}
+		}
+	}
+
+	#applyThreadDelta(event: WorkspaceEvent): void {
+		const thread = this.#activeThread;
+		if (!thread || (event.thread_id && event.thread_id !== thread.id)) {
+			// Update summary status to working if we got a delta for a background thread.
+			if (event.thread_id) {
+				const idx = this.#threads.findIndex((t) => t.id === event.thread_id);
+				if (idx >= 0 && this.#threads[idx].status !== 'working') {
+					this.#threads[idx] = {
+						...this.#threads[idx],
+						status: 'working',
+						bucket: 'active'
+					};
+				}
+			}
+			return;
+		}
+
+		if (!Array.isArray(thread.turns)) {
+			thread.turns = [];
+		}
+
+		let turn: Turn | undefined;
+		if (event.turn_id) {
+			turn = thread.turns.find((t) => t.id === event.turn_id);
+		}
+		if (!turn) {
+			const last = thread.turns[thread.turns.length - 1];
+			if (last && (last.streaming || !event.turn_id)) {
+				turn = last;
+			} else if (event.turn_id) {
+				const created: Turn = {
+					id: event.turn_id,
+					index: thread.turns.length,
+					prompt: '',
+					created_at: new SvelteDate().toISOString(),
+					steps: [],
+					assistant_md: '',
+					streaming: true,
+					edited_files: [],
+					context_tokens: 0,
+					output_tokens: 0
+				};
+				thread.turns = [...thread.turns, created];
+				turn = thread.turns[thread.turns.length - 1];
+			}
+		}
+
+		if (!turn) return;
+		if (!Array.isArray(turn.steps)) turn.steps = [];
+		if (!Array.isArray(turn.edited_files)) turn.edited_files = [];
+
+		turn.streaming = true;
+		if (typeof event.delta === 'string' && event.delta.length > 0) {
+			turn.assistant_md = (turn.assistant_md ?? '') + event.delta;
+		}
+		if (event.step) {
+			const incoming: ToolStep = api.normalizeToolStep(event.step);
+			if (event.parent_step_id) {
+				const parentIdx = turn.steps.findIndex((s) => s.id === event.parent_step_id);
+				if (parentIdx >= 0) {
+					const parent = turn.steps[parentIdx];
+					const subs = Array.isArray(parent.substeps) ? [...parent.substeps] : [];
+					const subIdx = subs.findIndex((s) => s.id === incoming.id);
+					if (subIdx >= 0) {
+						subs[subIdx] = incoming;
+					} else {
+						subs.push(incoming);
+					}
+					const nextSteps = [...turn.steps];
+					nextSteps[parentIdx] = { ...parent, substeps: subs };
+					turn.steps = nextSteps;
+				}
+			} else {
+				const stepIdx = turn.steps.findIndex((s) => s.id === incoming.id);
+				if (stepIdx >= 0) {
+					const prev = turn.steps[stepIdx];
+					const nextSteps = [...turn.steps];
+					nextSteps[stepIdx] = {
+						...incoming,
+						substeps: incoming.substeps ?? prev.substeps
+					};
+					turn.steps = nextSteps;
+				} else {
+					turn.steps = [...turn.steps, incoming];
+				}
+			}
+			if (
+				incoming.file_path &&
+				(incoming.kind === 'edit' || incoming.kind === 'write') &&
+				!turn.edited_files.includes(incoming.file_path)
+			) {
+				turn.edited_files = [...turn.edited_files, incoming.file_path];
+			}
+		}
+
+		if (event.step_delta) {
+			const sd =
+				typeof event.step_delta === 'string'
+					? {
+							step_id: event.step_id ?? '',
+							parent_step_id: event.parent_step_id,
+							field: 'output' as const,
+							text: event.step_delta,
+							append: true
+						}
+					: event.step_delta;
+			if (sd.step_id) {
+				const applyTo = (step: ToolStep): ToolStep => {
+					const prevVal = step[sd.field] ?? '';
+					const nextVal = sd.append ? `${prevVal}${sd.text}` : sd.text;
+					return { ...step, [sd.field]: nextVal };
+				};
+				if (sd.parent_step_id) {
+					const parentIdx = turn.steps.findIndex((s) => s.id === sd.parent_step_id);
+					if (parentIdx >= 0) {
+						const parent = turn.steps[parentIdx];
+						const subs = Array.isArray(parent.substeps) ? [...parent.substeps] : [];
+						const subIdx = subs.findIndex((s) => s.id === sd.step_id);
+						if (subIdx >= 0) {
+							subs[subIdx] = applyTo(subs[subIdx]);
+							const nextSteps = [...turn.steps];
+							nextSteps[parentIdx] = { ...parent, substeps: subs };
+							turn.steps = nextSteps;
+						}
+					}
+				} else {
+					const stepIdx = turn.steps.findIndex((s) => s.id === sd.step_id);
+					if (stepIdx >= 0) {
+						const nextSteps = [...turn.steps];
+						nextSteps[stepIdx] = applyTo(nextSteps[stepIdx]);
+						turn.steps = nextSteps;
+					}
+				}
+			}
+		}
+
+		thread.status = 'working';
+		thread.bucket = 'active';
+		thread.updated_at = new SvelteDate().toISOString();
+		this.#upsertThreadSummary(extractSummary(thread));
+	}
+
+	#applyApprovalUpdate(approval: PendingApproval): void {
+		if (this.#activeThread && this.#activeThread.id === approval.thread_id) {
+			const pending = Array.isArray(this.#activeThread.pending_approvals)
+				? this.#activeThread.pending_approvals
+				: [];
+			const idx = pending.findIndex((a) => a.id === approval.id);
+			if (idx >= 0) {
+				const next = [...pending];
+				next[idx] = approval;
+				this.#activeThread.pending_approvals = next;
+			} else if (approval.status === 'pending') {
+				this.#activeThread.pending_approvals = [...pending, approval];
+			} else {
+				this.#activeThread.pending_approvals = pending;
+			}
+			const turns = Array.isArray(this.#activeThread.turns) ? this.#activeThread.turns : [];
+			for (const turn of turns) {
+				if (turn.approval && turn.approval.id === approval.id) {
+					turn.approval = approval;
+				}
+			}
+		}
+
+		if (this.#governance && this.#governance.machine === approval.machine) {
+			const pending = Array.isArray(this.#governance.pending_approvals)
+				? this.#governance.pending_approvals
+				: [];
+			const idx = pending.findIndex((a) => a.id === approval.id);
+			if (idx >= 0) {
+				const next = [...pending];
+				next[idx] = approval;
+				this.#governance.pending_approvals = next;
+			} else if (approval.status === 'pending') {
+				this.#governance.pending_approvals = [...pending, approval];
+			} else {
+				this.#governance.pending_approvals = pending;
+			}
+		}
+
+		if (approval.status === 'pending') {
+			const idx = this.#fleetPendingApprovals.findIndex((a) => a.id === approval.id);
+			if (idx >= 0) {
+				const next = [...this.#fleetPendingApprovals];
+				next[idx] = approval;
+				this.#fleetPendingApprovals = next;
+			} else {
+				this.#fleetPendingApprovals = [...this.#fleetPendingApprovals, approval];
+			}
+		} else {
+			this.#fleetPendingApprovals = this.#fleetPendingApprovals.filter(
+				(a) => a.id !== approval.id
+			);
+		}
+	}
+
+	#upsertThreadSummary(summary: ThreadSummary): void {
+		const idx = this.#threads.findIndex(
+			(t) => t.id === summary.id && t.machine === summary.machine
+		);
+		if (idx >= 0) {
+			const next = [...this.#threads];
+			next[idx] = summary;
+			this.#threads = sortThreads(next, this.#activeThreadId);
+		} else {
+			this.#threads = sortThreads([summary, ...this.#threads], this.#activeThreadId);
+		}
+	}
+
+	#upsertMachine(machine: Machine): void {
+		const idx = this.#machines.findIndex((m) => m.slug === machine.slug);
+		if (idx >= 0) {
+			const next = [...this.#machines];
+			next[idx] = machine;
+			this.#machines = next;
+		} else {
+			this.#machines = [...this.#machines, machine];
+		}
+	}
+
+	#pickDefaultPort(ports: ListeningPort[]): ListeningPort | undefined {
+		const selfPort = isBrowser() && window.location.port ? Number(window.location.port) : 0;
+		const candidates = selfPort > 0 ? ports.filter((p) => p.port !== selfPort) : ports;
+		return candidates.find((p) => p.http_ok) ?? candidates[0];
+	}
+
+	#applyPorts(ports: ListeningPort[]): void {
+		const safePorts = Array.isArray(ports) ? ports : [];
+		this.#ports = safePorts;
+		if (workspaceMode.isHosted && this.#activeMachineSlug) {
+			const idx = this.#machines.findIndex((m) => m.slug === this.#activeMachineSlug);
+			if (idx >= 0 && this.#machines[idx].active_ports !== safePorts.length) {
+				const next = [...this.#machines];
+				next[idx] = { ...next[idx], active_ports: safePorts.length };
+				this.#machines = next;
+			}
+		}
+		const target = this.#previewTarget;
+		const preferred = this.#pickDefaultPort(safePorts);
+		if (target.kind === 'port' && !safePorts.some((p) => p.port === target.port)) {
+			if (preferred) {
+				this.#previewTarget = { kind: 'port', port: preferred.port };
+			} else {
+				this.#previewTarget = { kind: 'browser' };
+			}
+		} else if (target.kind === 'browser' && preferred && !this.#initialized) {
+			this.#previewTarget = { kind: 'port', port: preferred.port };
+		}
+	}
+
+	#scheduleGitRefresh(): void {
+		if (this.#gitRefreshTimer !== null) {
+			clearTimeout(this.#gitRefreshTimer);
+		}
+		this.#gitRefreshTimer = setTimeout(() => {
+			this.#gitRefreshTimer = null;
+			void this.refreshGit(this.#activeWorktreeOverride);
+		}, 250);
+	}
+
+	async #loadMachineResources(machine: string, worktree?: string): Promise<void> {
+		const seq = ++this.#machineLoadSeq;
+		const machineObj = this.#machines.find((m) => m.slug === machine);
+
+		// In hosted mode, never fire failing guest requests against stopped/paused/frozen machines.
+		if (workspaceMode.isHosted && !isMachineReachable(machineObj)) {
+			if (this.#workspaceUnavailable?.slug === machine) {
+				this.#workspaceUnavailable = null;
+			}
+			this.#gitState = undefined;
+			this.#ports = [];
+			this.#terminals = [];
+			this.#preferences = undefined;
+			this.#selectedDiffPath = null;
+			this.#activeTerminalId = null;
+			const govRes = await api.getGovernance(machine).catch(() => undefined);
+			if (seq !== this.#machineLoadSeq || machine !== this.#activeMachineSlug) return;
+			this.#governance = govRes;
+			return;
+		}
+
+		let unavailableErr: api.WorkspaceApiError | undefined;
+		const captureUnavailable = <T>(fallback: T) => (err: unknown): T => {
+			if (api.isWorkspaceUnavailableError(err) && !unavailableErr) {
+				unavailableErr = err;
+			}
+			return fallback;
+		};
+
+		const [agentsRes, gitRes, portsRes, govRes, termsRes, prefsRes] = await Promise.all([
+			api.getAgents(machine).catch(captureUnavailable(undefined)),
+			api.getGitState(machine, worktree).catch(captureUnavailable(undefined)),
+			api.getPorts(machine).catch(captureUnavailable({ ports: [] as ListeningPort[] })),
+			api.getGovernance(machine).catch(() => undefined),
+			api.getTerminals(machine).catch(captureUnavailable({ windows: [] as TerminalWindow[] })),
+			api.getPreferences(machine).catch(captureUnavailable(undefined))
+		]);
+
+		if (seq !== this.#machineLoadSeq || machine !== this.#activeMachineSlug) return;
+
+		if (unavailableErr) {
+			this.#noteGuestError(machine, unavailableErr);
+			this.#governance = govRes;
+			this.#gitState = undefined;
+			this.#ports = [];
+			this.#terminals = [];
+			this.#preferences = undefined;
+			return;
+		}
+
+		if (this.#workspaceUnavailable?.slug === machine) {
+			this.#workspaceUnavailable = null;
+		}
+
+		if (agentsRes) {
+			this.#agents = agentsRes.agents;
+		}
+		this.#gitState = gitRes;
+		this.#applyPorts(portsRes.ports);
+		this.#governance = govRes;
+		this.#preferences = prefsRes;
+		this.#terminals = termsRes.windows;
+
+		if (
+			termsRes.windows.length > 0 &&
+			(!this.#activeTerminalId ||
+				!termsRes.windows.some((w) => w.id === this.#activeTerminalId))
+		) {
+			this.#activeTerminalId =
+				termsRes.windows.find((w) => w.active)?.id ?? termsRes.windows[0].id;
+		}
+
+		if (gitRes && gitRes.files.length > 0) {
+			if (
+				!this.#selectedDiffPath ||
+				!gitRes.files.some((f) => f.path === this.#selectedDiffPath)
+			) {
+				const firstTracked = gitRes.files.find((f) => f.status !== 'U');
+				this.#selectedDiffPath = (firstTracked ?? gitRes.files[0]).path;
+			}
+		} else {
+			this.#selectedDiffPath = null;
+		}
+	}
+
+	// ---------- Selection & Navigation Actions ----------
+
+	async selectMachine(slug: string, opts?: { preserveDraft?: boolean }): Promise<void> {
+		if (!slug) return;
+		const changed = slug !== this.#activeMachineSlug;
+		this.#activeMachineSlug = slug;
+		this.#activeWorktreeOverride = undefined;
+
+		if (changed) {
+			this.#selectedDiffPath = null;
+			this.#activeTerminalId = null;
+			if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== slug) {
+				this.#workspaceUnavailable = null;
+			}
+			if (workspaceMode.isHosted) {
+				this.#connectEventStream(slug);
+			}
+		}
+
+		const targetObj = this.#machines.find((m) => m.slug === slug);
+		const reachable = !workspaceMode.isHosted || isMachineReachable(targetObj);
+
+		if (opts?.preserveDraft || !reachable) {
+			this.#draftNewThread = true;
+			this.#activeThreadId = undefined;
+			this.#activeThread = undefined;
+			await this.#loadMachineResources(slug);
+			return;
+		}
+
+		this.#draftNewThread = false;
+		const machineThreads = this.#threads.filter((t) => t.machine === slug && !t.settled);
+		const candidate =
+			machineThreads.find((t) => t.id === this.#activeThreadId) ??
+			machineThreads[0] ??
+			this.#threads.find((t) => t.machine === slug);
+
+		await Promise.all([
+			this.#loadMachineResources(slug, candidate?.worktree),
+			candidate
+				? this.selectThread(slug, candidate.id)
+				: Promise.resolve().then(() => {
+						this.#activeThreadId = undefined;
+						this.#activeThread = undefined;
+						this.#draftNewThread = true;
+					})
+		]);
+	}
+
+	async selectThread(machine: string, threadId: string): Promise<void> {
+		if (!machine || !threadId) return;
+		const machineChanged = machine !== this.#activeMachineSlug;
+		this.#draftNewThread = false;
+		this.#findInThreadOpen = false;
+		this.#inspectorFullWidth = false;
+		this.#activeMachineSlug = machine;
+		this.#activeThreadId = threadId;
+		if (machineChanged) {
+			if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== machine) {
+				this.#workspaceUnavailable = null;
+			}
+			if (workspaceMode.isHosted) {
+				this.#connectEventStream(machine);
+			}
+		}
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+		}
+		this.#loadingThread = true;
+		const seq = ++this.#threadLoadSeq;
+
+		try {
+			const res = await api.getThread(machine, threadId);
+			if (seq !== this.#threadLoadSeq) return;
+			this.#activeThread = res.thread;
+			this.#upsertThreadSummary(extractSummary(res.thread));
+
+			if (machineChanged) {
+				await this.#loadMachineResources(machine, res.thread.worktree);
+			} else if (
+				res.thread.worktree &&
+				this.#gitState &&
+				this.#gitState.active_worktree !== res.thread.worktree
+			) {
+				this.#activeWorktreeOverride = res.thread.worktree;
+				await this.refreshGit(res.thread.worktree);
+			}
+		} catch (err) {
+			if (seq === this.#threadLoadSeq && !this.#noteGuestError(machine, err)) {
+				this.#error = err instanceof Error ? err.message : 'Failed to load thread';
+			}
+		} finally {
+			if (seq === this.#threadLoadSeq) {
+				this.#loadingThread = false;
+			}
+		}
+	}
+
+	async openMachineAccess(slug: string): Promise<void> {
+		if (!slug) return;
+		if (slug !== this.#activeMachineSlug) {
+			await this.selectMachine(slug);
+		}
+		this.#machineInspectorTab = 'access';
+		this.openInspector('machine');
+	}
+
+	async selectNextPendingApproval(): Promise<void> {
+		const needsThread = this.#threads.find((t) => !t.settled && t.bucket === 'needs_you');
+		if (needsThread) {
+			await this.selectThread(needsThread.machine, needsThread.id);
+			return;
+		}
+		const orphan = this.orphanApprovals[0];
+		if (orphan) {
+			await this.openMachineAccess(orphan.machine);
+			return;
+		}
+		const machineWithApproval = this.#machines.find((m) => m.pending_approvals > 0);
+		if (machineWithApproval) {
+			await this.openMachineAccess(machineWithApproval.slug);
+		}
+	}
+
+	// ---------- Thread Creation, Settling & Messaging ----------
+
+	startDraftThread(machine?: string): void {
+		const target = machine || this.#activeMachineSlug || this.#machines[0]?.slug || '';
+		this.#draftNewThread = true;
+		this.#findInThreadOpen = false;
+		this.#inspectorFullWidth = false;
+		this.#activeThreadId = undefined;
+		this.#activeThread = undefined;
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+		}
+		if (target && target !== this.#activeMachineSlug) {
+			this.#activeMachineSlug = target;
+			this.#selectedDiffPath = null;
+			this.#activeTerminalId = null;
+			this.#activeWorktreeOverride = undefined;
+			if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== target) {
+				this.#workspaceUnavailable = null;
+			}
+			if (workspaceMode.isHosted) {
+				this.#connectEventStream(target);
+			}
+			void this.#loadMachineResources(target);
+		}
+		this.#composerFocusNonce += 1;
+	}
+
+	async #ensureHostedMachineAwake(machine: string): Promise<void> {
+		if (!workspaceMode.isHosted) return;
+		const mObj = this.#machines.find((m) => m.slug === machine);
+		if (!mObj) return;
+		if (mObj.state === 'stopped' || mObj.state === 'destroyed') {
+			throw new Error('Start the machine before sending a message.');
+		}
+		if (mObj.state === 'running' && mObj.resting) {
+			await this.runLifecycle(machine, 'wake');
+		}
+	}
+
+	async createMachine(body: CreateMachineRequest): Promise<Machine> {
+		const { machine } = await api.createMachine(body);
+		this.#upsertMachine(machine);
+		this.#newMachineModalOpen = false;
+		this.setMachineCollapsed(machine.slug, false);
+		await this.selectMachine(machine.slug, { preserveDraft: true });
+		toast.success(`Created ${machine.name || machine.slug}`);
+		return machine;
+	}
+
+	async createThread(opts?: {
+		machine?: string;
+		agent?: AgentKind;
+		model?: string;
+		effort?: EffortLevel;
+		worktree?: string;
+		access_mode?: AccessMode;
+		prompt?: string;
+		title?: string;
+		mentions?: string[];
+		attachments?: AttachmentRef[];
+	}): Promise<void> {
+		const trimmedPrompt = opts?.prompt?.trim() ?? '';
+		const attachments = opts?.attachments ?? [];
+		if (!trimmedPrompt && attachments.length === 0) {
+			// Draft-first: never persist an empty ghost thread before the user sends a prompt.
+			this.startDraftThread(opts?.machine);
+			return;
+		}
+
+		const machine = opts?.machine || this.#activeMachineSlug || this.#machines[0]?.slug;
+		if (!machine) return;
+
+		const agent = opts?.agent ?? this.#activeThread?.agent ?? this.draftAgent;
+		const agentOpt = this.#agents.find((a) => a.kind === agent);
+		const model =
+			opts?.model ||
+			(agent === this.#activeThread?.agent ? this.#activeThread?.model : undefined) ||
+			(agent === this.draftAgent ? this.draftModel : undefined) ||
+			agentOpt?.default_model ||
+			agentOpt?.models[0]?.id ||
+			'';
+		const worktree =
+			opts?.worktree ??
+			this.#activeThread?.worktree ??
+			this.#gitState?.active_worktree;
+		const effort = opts?.effort ?? this.activeEffort;
+
+		const originDraftKey = this.#activeDraftKey();
+		this.#sendingMessage = true;
+		try {
+			await this.#ensureHostedMachineAwake(machine);
+			const { thread } = await api.createThread(machine, {
+				title: opts?.title,
+				agent,
+				model,
+				effort,
+				worktree,
+				access_mode: opts?.access_mode ?? this.#activeThread?.access_mode ?? 'supervised',
+				prompt: trimmedPrompt,
+				mentions: opts?.mentions && opts.mentions.length > 0 ? opts.mentions : undefined,
+				attachments: attachments.length > 0 ? attachments : undefined
+			});
+			this.#clearDraftKey(originDraftKey);
+			this.#clearDraftKey(`${machine}::__draft__`);
+			this.#draftNewThread = false;
+			this.#activeMachineSlug = machine;
+			this.#activeThreadId = thread.id;
+			this.#activeThread = thread;
+			this.#upsertThreadSummary(extractSummary(thread));
+			if (isMobileViewport()) {
+				this.#mobileTab = 'chat';
+			}
+		} catch (err) {
+			if (!this.#noteGuestError(machine, err)) {
+				throw err;
+			}
+		} finally {
+			this.#sendingMessage = false;
+		}
+	}
+
+	async sendMessage(
+		text: string,
+		opts?: {
+			mode?: 'send' | 'steer' | 'queue';
+			effort?: EffortLevel;
+			mentions?: string[];
+			attachments?: AttachmentRef[];
+			approve_plan?: boolean;
+			next_access_mode?: AccessMode;
+		}
+	): Promise<void> {
+		const trimmed = text.trim();
+		const attachments = opts?.attachments ?? [];
+		if (!trimmed && attachments.length === 0) return;
+
+		if (this.#draftNewThread || !this.#activeThread || !this.#activeThreadId) {
+			await this.createThread({
+				prompt: trimmed,
+				effort: opts?.effort,
+				mentions: opts?.mentions,
+				attachments: attachments.length > 0 ? attachments : undefined
+			});
+			return;
+		}
+
+		const machine = this.#activeThread.machine;
+		const threadId = this.#activeThread.id;
+		const targetDraftKey = `${machine}::${threadId}`;
+		const mode =
+			opts?.mode ?? (this.#activeThread.status === 'working' ? 'queue' : 'send');
+
+		this.#sendingMessage = true;
+		try {
+			await this.#ensureHostedMachineAwake(machine);
+			const { thread } = await api.sendMessage(machine, threadId, {
+				text: trimmed,
+				mode,
+				effort: opts?.effort ?? this.activeEffort,
+				mentions: opts?.mentions,
+				attachments: attachments.length > 0 ? attachments : undefined,
+				approve_plan: opts?.approve_plan,
+				next_access_mode: opts?.next_access_mode
+			});
+			this.#activeThread = thread;
+			this.#upsertThreadSummary(extractSummary(thread));
+			this.#clearDraftKey(targetDraftKey);
+		} catch (err) {
+			if (!this.#noteGuestError(machine, err)) {
+				throw err;
+			}
+		} finally {
+			this.#sendingMessage = false;
+		}
+	}
+
+	async approvePlanAndBuild(): Promise<void> {
+		if (!this.#activeThread || this.#sendingMessage) return;
+		const { machine, id } = this.#activeThread;
+		if (this.#activeThread.access_mode === 'plan') {
+			try {
+				await this.updateThreadSettings({ access_mode: 'supervised' }, machine, id);
+			} catch {
+				// Proceed and let sendMessage handle mode transition if server handles it inline.
+			}
+		}
+		await this.sendMessage('Proceed with the approved plan.', {
+			mode: 'send',
+			approve_plan: true,
+			next_access_mode: 'supervised'
+		});
+	}
+
+	async rerunTurn(turnIndex: number, text: string, attachments?: AttachmentRef[]): Promise<void> {
+		if (!this.#activeThread || this.#sendingMessage) return;
+		const trimmed = text.trim();
+		const cleanAtts = attachments && attachments.length > 0 ? attachments : undefined;
+		if (!trimmed && !cleanAtts) return;
+
+		const { machine, id } = this.#activeThread;
+		this.#sendingMessage = true;
+		try {
+			const { thread } = await api.rerunTurn(machine, id, turnIndex, {
+				text: trimmed,
+				attachments: cleanAtts
+			});
+			this.#activeThread = thread;
+			this.#upsertThreadSummary(extractSummary(thread));
+		} finally {
+			this.#sendingMessage = false;
+		}
+	}
+
+	async recallLatestQueued(): Promise<boolean> {
+		const thread = this.#activeThread;
+		if (!thread || !Array.isArray(thread.queue) || thread.queue.length === 0) {
+			return false;
+		}
+		const targetThreadId = thread.id;
+		const latest = thread.queue[thread.queue.length - 1];
+		if (!latest) return false;
+		try {
+			await this.deleteQueuedMessage(latest.id);
+		} catch (err) {
+			if (err instanceof api.WorkspaceApiError && err.status === 404) {
+				if (this.#activeThreadId === targetThreadId) {
+					void this.refreshActiveThread();
+				}
+				return false;
+			}
+			throw err;
+		}
+		if (this.#activeThreadId !== targetThreadId || this.#draftNewThread) {
+			return false;
+		}
+		const existing = this.composerDraft.trimEnd();
+		this.composerDraft = existing ? `${existing}\n${latest.text}` : latest.text;
+		if (latest.attachments && latest.attachments.length > 0) {
+			for (const att of latest.attachments) {
+				this.addComposerAttachment(toComposerAttachment(att, 'recalled'));
+			}
+		}
+		this.#composerFocusNonce += 1;
+		return true;
+	}
+
+	async settleThread(machine?: string, threadId?: string, settled = true): Promise<void> {
+		const targetMachine = machine ?? this.#activeThread?.machine ?? this.#activeMachineSlug;
+		const targetId = threadId ?? this.#activeThread?.id ?? this.#activeThreadId;
+		if (!targetMachine || !targetId) return;
+
+		await this.updateThreadSettings({ settled }, targetMachine, targetId);
+
+		if (settled) {
+			toast('Marked done', {
+				action: {
+					label: 'Undo',
+					onClick: () => {
+						void this.settleThread(targetMachine, targetId, false);
+					}
+				}
+			});
+
+			if (targetId === this.#activeThreadId) {
+				const openThreads = this.#threads.filter(
+					(t) => !t.settled && t.id !== targetId
+				);
+				const next =
+					openThreads.find((t) => t.machine === targetMachine) ?? openThreads[0];
+				if (isMobileViewport()) {
+					if (next) {
+						await this.selectThread(next.machine, next.id);
+					} else {
+						this.#activeThreadId = undefined;
+						this.#activeThread = undefined;
+						this.#draftNewThread = true;
+					}
+					this.#mobileTab = 'inbox';
+				} else if (next) {
+					await this.selectThread(next.machine, next.id);
+				} else {
+					this.startDraftThread(targetMachine);
+				}
+			}
+		} else {
+			toast('Reopened');
+			await this.selectThread(targetMachine, targetId);
+		}
+	}
+
+	async deleteQueuedMessage(queueId: string): Promise<void> {
+		if (!this.#activeThread) return;
+		const { machine, id } = this.#activeThread;
+		// Optimistic removal
+		const prevQueue = Array.isArray(this.#activeThread.queue) ? this.#activeThread.queue : [];
+		this.#activeThread.queue = prevQueue.filter((q) => q.id !== queueId);
+		try {
+			const { thread } = await api.deleteQueuedMessage(machine, id, queueId);
+			this.#activeThread = thread;
+			this.#upsertThreadSummary(extractSummary(thread));
+		} catch (err) {
+			if (
+				!(err instanceof api.WorkspaceApiError && err.status === 404) &&
+				this.#activeThread?.id === id
+			) {
+				this.#activeThread.queue = prevQueue;
+			}
+			throw err;
+		}
+	}
+
+	async cancelTurn(): Promise<void> {
+		if (!this.#activeThread) return;
+		const { machine, id } = this.#activeThread;
+		const { thread } = await api.cancelTurn(machine, id);
+		this.#activeThread = thread;
+		this.#upsertThreadSummary(extractSummary(thread));
+	}
+
+	async updateThreadSettings(
+		patch: UpdateThreadRequest,
+		machine?: string,
+		threadId?: string
+	): Promise<void> {
+		const targetMachine = machine ?? this.#activeThread?.machine ?? this.#activeMachineSlug;
+		const targetId = threadId ?? this.#activeThread?.id ?? this.#activeThreadId;
+		if (!targetMachine || !targetId) return;
+
+		const { thread } = await api.updateThread(targetMachine, targetId, patch);
+		this.#upsertThreadSummary(thread);
+		if (this.#activeThread && this.#activeThread.id === targetId) {
+			this.#activeThread = { ...this.#activeThread, ...thread };
+		}
+		if (patch.worktree && targetMachine === this.#activeMachineSlug) {
+			this.#activeWorktreeOverride = patch.worktree;
+			void this.refreshGit(patch.worktree);
+		}
+	}
+
+	async forkThread(turnIndex: number, machine?: string, threadId?: string): Promise<void> {
+		const targetMachine = machine ?? this.#activeThread?.machine ?? this.#activeMachineSlug;
+		const targetId = threadId ?? this.#activeThread?.id ?? this.#activeThreadId;
+		if (!targetMachine || !targetId) return;
+
+		const { thread } = await api.forkThread(targetMachine, targetId, {
+			turn_index: turnIndex
+		});
+		this.#draftNewThread = false;
+		this.#findInThreadOpen = false;
+		this.#activeMachineSlug = thread.machine;
+		this.#activeThreadId = thread.id;
+		this.#activeThread = thread;
+		this.#upsertThreadSummary(extractSummary(thread));
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+		}
+		toast.success('Branched thread');
+		this.#composerFocusNonce += 1;
+	}
+
+	async renameThread(title: string, machine?: string, threadId?: string): Promise<void> {
+		const trimmed = title.trim();
+		if (!trimmed) return;
+		await this.updateThreadSettings({ title: trimmed }, machine, threadId);
+		toast('Renamed');
+	}
+
+	async deleteThread(machine?: string, threadId?: string): Promise<void> {
+		const targetMachine = machine ?? this.#activeThread?.machine ?? this.#activeMachineSlug;
+		const targetId = threadId ?? this.#activeThread?.id ?? this.#activeThreadId;
+		if (!targetMachine || !targetId) return;
+
+		await api.deleteThread(targetMachine, targetId);
+		this.#clearDraftKey(`${targetMachine}::${targetId}`);
+		this.#threads = this.#threads.filter(
+			(t) => !(t.id === targetId && t.machine === targetMachine)
+		);
+		toast('Deleted');
+
+		if (targetId === this.#activeThreadId) {
+			const openThreads = this.#threads.filter((t) => !t.settled);
+			const next =
+				openThreads.find((t) => t.machine === targetMachine) ?? openThreads[0];
+			if (next) {
+				await this.selectThread(next.machine, next.id);
+			} else {
+				this.startDraftThread(targetMachine);
+			}
+		}
+	}
+
+	// ---------- Inspector, Preview & Composer Context ----------
+
+	openInspector(mode: InspectorMode): void {
+		const normalized = normalizeInspectorMode(mode) ?? 'machine';
+		this.inspectorMode = normalized;
+		if (normalized === 'preview') {
+			void this.refreshPorts();
+		} else if (normalized === 'machine') {
+			void this.refreshGovernance();
+		}
+
+		if (isMobileViewport()) {
+			if (normalized === 'preview' || normalized === 'browser') {
+				this.#mobileTab = 'preview';
+			} else if (normalized === 'machine') {
+				this.#mobileTab = 'project';
+			}
+		}
+	}
+
+	toggleInspector(mode: InspectorMode): void {
+		const normalized = normalizeInspectorMode(mode) ?? 'machine';
+		if (this.#inspectorMode === normalized) {
+			if (!isMobileViewport()) {
+				this.inspectorMode = null;
+			}
+		} else {
+			this.openInspector(normalized);
+		}
+	}
+
+	toggleInspectorFullWidth(): void {
+		if (isMobileViewport() || this.#inspectorMode === null) return;
+		this.#inspectorFullWidth = !this.#inspectorFullWidth;
+	}
+
+	openBrowser(): void {
+		this.#previewTarget = { kind: 'browser' };
+		this.openInspector('browser');
+	}
+
+	openPortPreview(port: number): void {
+		this.#previewTarget = { kind: 'port', port };
+		this.openInspector('preview');
+	}
+
+	openSharedBrowser(): void {
+		this.openBrowser();
+	}
+
+	closeTopOverlay(): boolean {
+		if (this.#newMachineModalOpen) {
+			this.#newMachineModalOpen = false;
+			return true;
+		}
+		if (this.#projectSwitcherOpen) {
+			this.#projectSwitcherOpen = false;
+			return true;
+		}
+		if (this.#paletteOpen) {
+			this.#paletteOpen = false;
+			return true;
+		}
+		if (this.#findInThreadOpen) {
+			this.#findInThreadOpen = false;
+			return true;
+		}
+		if (this.#inspectorMode !== null && !isMobileViewport()) {
+			if (this.#inspectorFullWidth) {
+				this.#inspectorFullWidth = false;
+				return true;
+			}
+			this.inspectorMode = null;
+			return true;
+		}
+		if (this.#railOpen && isMobileViewport()) {
+			this.railOpen = false;
+			return true;
+		}
+		return false;
+	}
+
+	injectComposerContext(snippet: string): void {
+		const clean = snippet.trim();
+		if (!clean) return;
+		const current = this.composerDraft.trimEnd();
+		this.composerDraft = current ? `${current}\n\n${clean}\n` : `${clean}\n`;
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+		}
+		this.#composerFocusNonce += 1;
+	}
+
+	// ---------- Approvals, Grants, Lifecycle, Triggers & Snapshots ----------
+
+	async decideApproval(
+		machine: string,
+		approvalId: string,
+		decision: ApprovalDecision,
+		duration_s?: number,
+		scope?: string
+	): Promise<void> {
+		const approval_scope =
+			decision === 'allow_once' ? 'once' : decision === 'allow_session' ? 'session' : undefined;
+		const res = await api.decideApproval(machine, approvalId, {
+			decision,
+			allow_session: decision === 'allow_session' ? true : undefined,
+			approval_scope,
+			duration_s,
+			scope
+		});
+		this.#applyApprovalUpdate(res.approval);
+		await Promise.all([
+			this.refreshFleet(),
+			this.refreshThreads(),
+			machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve(),
+			this.#activeThreadId === res.approval.thread_id
+				? this.refreshActiveThread()
+				: Promise.resolve()
+		]);
+	}
+
+	async grantConnector(
+		machine: string,
+		connector: string,
+		scope: string,
+		duration_s: number
+	): Promise<void> {
+		await api.grantConnector(machine, { connector, scope, duration_s });
+		await Promise.all([
+			this.refreshFleet(),
+			machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
+		]);
+		toast.success(`Granted ${connector}`);
+	}
+
+	async revokeGrant(machine: string, grantId: string): Promise<void> {
+		await api.revokeGrant(machine, grantId);
+		if (machine === this.#activeMachineSlug) {
+			await this.refreshGovernance();
+		}
+		toast('Access revoked');
+	}
+
+	async runLifecycle(
+		machine: string,
+		action: LifecycleAction,
+		keepAwake?: boolean
+	): Promise<void> {
+		const { machine: updated } = await api.runLifecycle(machine, action, keepAwake);
+		this.#upsertMachine(updated);
+		if (machine === this.#activeMachineSlug) {
+			if (action === 'start' || action === 'wake') {
+				if (this.#workspaceUnavailable?.slug === machine) {
+					this.#workspaceUnavailable = null;
+				}
+			}
+			if (workspaceMode.isHosted) {
+				this.#connectEventStream(machine);
+			}
+			if (!workspaceMode.isHosted || isMachineReachable(updated)) {
+				await Promise.all([
+					this.#loadMachineResources(machine, this.#activeWorktreeOverride),
+					this.refreshThreads()
+				]);
+			} else {
+				await this.refreshGovernance();
+			}
+		}
+	}
+
+	async restartMachine(slug: string): Promise<void> {
+		if (!slug || this.#restartingMachine) return;
+		this.#restartingMachine = true;
+		try {
+			const { machine: updated } = await api.restartMachine(slug);
+			this.#upsertMachine(updated);
+			if (this.#workspaceUnavailable?.slug === slug) {
+				this.#workspaceUnavailable = null;
+			}
+			await this.refreshFleet();
+			if (slug === this.#activeMachineSlug) {
+				if (workspaceMode.isHosted) {
+					this.#connectEventStream(slug);
+				}
+				await Promise.all([
+					this.#loadMachineResources(slug, this.#activeWorktreeOverride),
+					this.refreshThreads()
+				]);
+			}
+			toast.success(`Restarted ${updated.name || slug}`);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Failed to restart machine');
+			throw err;
+		} finally {
+			this.#restartingMachine = false;
+		}
+	}
+
+	async fireTrigger(machine: string, triggerId: string, replayRunId?: string): Promise<void> {
+		const res = await api.fireTrigger(machine, triggerId, replayRunId);
+		const targetThreadId = res.thread_id || res.run?.thread_id;
+		await Promise.all([
+			this.refreshThreads(),
+			machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve(),
+			targetThreadId ? this.selectThread(machine, targetThreadId) : Promise.resolve()
+		]);
+	}
+
+	async createTrigger(machine: string, req: CreateTriggerRequest): Promise<TriggerDef> {
+		const { trigger } = await api.createTrigger(machine, req);
+		if (this.#governance && this.#governance.machine === machine) {
+			const existing = Array.isArray(this.#governance.triggers)
+				? this.#governance.triggers
+				: [];
+			this.#governance = {
+				...this.#governance,
+				triggers: [trigger, ...existing.filter((t) => t.id !== trigger.id)]
+			};
+		} else if (machine === this.#activeMachineSlug) {
+			await this.refreshGovernance();
+		}
+		toast.success('Schedule created');
+		return trigger;
+	}
+
+	async toggleTrigger(machine: string, triggerId: string, enabled: boolean): Promise<void> {
+		const prev = Array.isArray(this.#governance?.triggers)
+			? this.#governance.triggers
+			: undefined;
+		const targetName = prev?.find((t) => t.id === triggerId)?.name;
+		if (this.#governance && this.#governance.machine === machine && prev) {
+			this.#governance = {
+				...this.#governance,
+				triggers: prev.map((t) => (t.id === triggerId ? { ...t, enabled } : t))
+			};
+		}
+		try {
+			const { trigger } = await api.updateTrigger(machine, triggerId, { enabled });
+			if (this.#governance && this.#governance.machine === machine) {
+				this.#governance = {
+					...this.#governance,
+					triggers: this.#governance.triggers.map((t) => (t.id === trigger.id ? trigger : t))
+				};
+			}
+			toast(
+				targetName
+					? enabled
+						? `${targetName} enabled`
+						: `${targetName} paused`
+					: enabled
+						? 'Schedule enabled'
+						: 'Schedule paused'
+			);
+		} catch (err) {
+			if (prev && this.#governance && this.#governance.machine === machine) {
+				this.#governance = { ...this.#governance, triggers: prev };
+			}
+			toast.error(err instanceof Error ? err.message : 'Could not update schedule');
+			throw err;
+		}
+	}
+
+	async deleteTrigger(machine: string, triggerId: string): Promise<void> {
+		const prev = Array.isArray(this.#governance?.triggers)
+			? this.#governance.triggers
+			: undefined;
+		if (this.#governance && this.#governance.machine === machine && prev) {
+			this.#governance = {
+				...this.#governance,
+				triggers: prev.filter((t) => t.id !== triggerId)
+			};
+		}
+		try {
+			await api.deleteTrigger(machine, triggerId);
+			toast('Schedule deleted');
+		} catch (err) {
+			if (prev && this.#governance && this.#governance.machine === machine) {
+				this.#governance = { ...this.#governance, triggers: prev };
+			}
+			toast.error(err instanceof Error ? err.message : 'Could not delete schedule');
+			throw err;
+		}
+	}
+
+	async setNotifyWhenAway(v: boolean): Promise<void> {
+		const slug = this.#activeMachineSlug;
+		if (!slug) return;
+		const prevPrefs = this.#preferences;
+		const prevGov = this.#governance;
+		this.#preferences = {
+			...(this.#preferences ?? {}),
+			notify_when_away: v
+		};
+		if (this.#governance && this.#governance.machine === slug) {
+			this.#governance = { ...this.#governance, notify_when_away: v };
+		}
+		try {
+			const updated = await api.updatePreferences(slug, { notify_when_away: v });
+			if (slug === this.#activeMachineSlug) {
+				this.#preferences = updated;
+				if (this.#governance && this.#governance.machine === slug) {
+					this.#governance = {
+						...this.#governance,
+						notify_when_away: updated.notify_when_away,
+						notify_channels_configured:
+							updated.notify_channels_configured ??
+							this.#governance.notify_channels_configured
+					};
+				}
+			}
+		} catch (err) {
+			if (slug === this.#activeMachineSlug) {
+				this.#preferences = prevPrefs;
+				if (prevGov && this.#governance && this.#governance.machine === slug) {
+					this.#governance = prevGov;
+				}
+			}
+			toast.error(err instanceof Error ? err.message : 'Could not update notifications');
+			throw err;
+		}
+	}
+
+	async createSnapshot(machine: string, label?: string): Promise<void> {
+		const { snapshot } = await api.createSnapshot(machine, label);
+		if (this.#governance && this.#governance.machine === machine) {
+			const existing = Array.isArray(this.#governance.snapshots)
+				? this.#governance.snapshots
+				: [];
+			this.#governance = {
+				...this.#governance,
+				snapshots: [snapshot, ...existing.filter((s) => s.id !== snapshot.id)]
+			};
+		} else if (machine === this.#activeMachineSlug) {
+			await this.refreshGovernance();
+		}
+		toast.success('Snapshot saved');
+	}
+
+	async restoreSnapshot(machine: string, snapshotId: string): Promise<void> {
+		const res = await api.restoreSnapshot(machine, snapshotId);
+		this.#upsertMachine(res.machine);
+		if (machine === this.#activeMachineSlug) {
+			await Promise.all([this.refreshGovernance(), this.refreshGit()]);
+		}
+		toast.success('Restored snapshot');
+	}
+
+	async deleteSnapshot(machine: string, snapshotId: string): Promise<void> {
+		const prev = Array.isArray(this.#governance?.snapshots)
+			? this.#governance.snapshots
+			: undefined;
+		if (this.#governance && this.#governance.machine === machine) {
+			this.#governance = {
+				...this.#governance,
+				snapshots: (prev ?? []).filter((s) => s.id !== snapshotId)
+			};
+		}
+		try {
+			await api.deleteSnapshot(machine, snapshotId);
+			toast('Snapshot deleted');
+		} catch (err) {
+			if (prev && this.#governance && this.#governance.machine === machine) {
+				this.#governance = { ...this.#governance, snapshots: prev };
+			}
+			throw err;
+		}
+	}
+
+	// ---------- Git & Terminal Mutations ----------
+
+	async stageGitFiles(
+		paths: string[],
+		action: GitStageAction,
+		worktree?: string
+	): Promise<void> {
+		if (!this.#activeMachineSlug || paths.length === 0) return;
+		const wt =
+			worktree ??
+			this.#gitState?.active_worktree ??
+			this.#activeThread?.worktree ??
+			'';
+		await api.stageGitFiles(this.#activeMachineSlug, { worktree: wt, paths, action });
+		await this.refreshGit(wt || undefined);
+	}
+
+	async commitGitChanges(
+		message: string,
+		worktree?: string
+	): Promise<{ sha: string; summary: string }> {
+		if (!this.#activeMachineSlug) {
+			throw new Error('No active machine');
+		}
+		const wt =
+			worktree ??
+			this.#gitState?.active_worktree ??
+			this.#activeThread?.worktree ??
+			'';
+		const res = await api.commitGit(this.#activeMachineSlug, { worktree: wt, message });
+		await this.refreshGit(wt || undefined);
+		return res;
+	}
+
+	async createTerminalWindow(opts?: {
+		cwd?: string;
+		name?: string;
+	}): Promise<TerminalWindow | undefined> {
+		if (!this.#activeMachineSlug) return undefined;
+		const { window: win } = await api.createTerminal(this.#activeMachineSlug, opts);
+		this.#terminals = [...this.#terminals.filter((w) => w.id !== win.id), win];
+		this.#activeTerminalId = win.id;
+		return win;
+	}
+
+	async closeTerminalWindow(windowId: string): Promise<void> {
+		if (!this.#activeMachineSlug) return;
+		await api.deleteTerminal(this.#activeMachineSlug, windowId);
+		this.#terminals = this.#terminals.filter((w) => w.id !== windowId);
+		if (this.#activeTerminalId === windowId) {
+			this.#activeTerminalId = this.#terminals[0]?.id ?? null;
+		}
+	}
+
+	// ---------- Explicit Refresh Helpers ----------
+
+	async refreshAll(showToast = true): Promise<void> {
+		if (this.#refreshing) return;
+		this.#refreshing = true;
+		try {
+			try {
+				await api.refreshWorkspace();
+			} catch {
+				// Proceed with read reconciliation even if cache bust fails transiently.
+			}
+			await this.#reconcileAll();
+			if (showToast) {
+				toast('Refreshed');
+			}
+		} finally {
+			this.#refreshing = false;
+		}
+	}
+
+	async refreshFleet(): Promise<void> {
+		try {
+			const res = await api.getFleet();
+			this.#machines = res.machines;
+			if (res.pending_approvals !== undefined) {
+				this.#fleetPendingApprovals = res.pending_approvals;
+			}
+		} catch {
+			// Handled by SSE status banner.
+		}
+	}
+
+	async refreshThreads(): Promise<void> {
+		try {
+			const res = await api.listThreads();
+			this.#threads = sortThreads(res.threads, this.#activeThreadId);
+		} catch {
+			// Handled by SSE status banner.
+		}
+	}
+
+	async refreshActiveThread(): Promise<void> {
+		if (!this.#activeMachineSlug || !this.#activeThreadId) return;
+		try {
+			const res = await api.getThread(this.#activeMachineSlug, this.#activeThreadId);
+			if (res.thread.id === this.#activeThreadId) {
+				this.#activeThread = res.thread;
+				this.#upsertThreadSummary(extractSummary(res.thread));
+			}
+		} catch {
+			// Keep existing view until reconnect.
+		}
+	}
+
+	async refreshGit(worktree?: string): Promise<void> {
+		if (!this.#activeMachineSlug) return;
+		if (workspaceMode.isHosted && !isMachineReachable(this.activeMachine)) return;
+		const target = worktree ?? this.#activeWorktreeOverride;
+		try {
+			const state = await api.getGitState(this.#activeMachineSlug, target);
+			this.#gitState = state;
+			if (worktree !== undefined) {
+				this.#activeWorktreeOverride = worktree;
+			}
+			if (state.files.length > 0) {
+				if (
+					!this.#selectedDiffPath ||
+					!state.files.some((f) => f.path === this.#selectedDiffPath)
+				) {
+					const firstTracked = state.files.find((f) => f.status !== 'U');
+					this.#selectedDiffPath = (firstTracked ?? state.files[0]).path;
+				}
+			} else {
+				this.#selectedDiffPath = null;
+			}
+		} catch (err) {
+			this.#noteGuestError(this.#activeMachineSlug, err);
+		}
+	}
+
+	async refreshPorts(): Promise<void> {
+		if (!this.#activeMachineSlug) return;
+		if (workspaceMode.isHosted && !isMachineReachable(this.activeMachine)) return;
+		try {
+			const res = await api.getPorts(this.#activeMachineSlug);
+			this.#applyPorts(res.ports);
+		} catch (err) {
+			this.#noteGuestError(this.#activeMachineSlug, err);
+		}
+	}
+
+	async refreshGovernance(): Promise<void> {
+		if (!this.#activeMachineSlug) return;
+		try {
+			const gov = await api.getGovernance(this.#activeMachineSlug);
+			if (gov.machine === this.#activeMachineSlug) {
+				this.#governance = gov;
+			}
+		} catch {
+			// Ignore transient failure.
+		}
+	}
+
+	async refreshTerminals(): Promise<void> {
+		if (!this.#activeMachineSlug) return;
+		if (workspaceMode.isHosted && !isMachineReachable(this.activeMachine)) return;
+		try {
+			const res = await api.getTerminals(this.#activeMachineSlug);
+			this.#terminals = res.windows;
+			if (
+				res.windows.length > 0 &&
+				(!this.#activeTerminalId ||
+					!res.windows.some((w) => w.id === this.#activeTerminalId))
+			) {
+				this.#activeTerminalId =
+					res.windows.find((w) => w.active)?.id ?? res.windows[0].id;
+			}
+		} catch (err) {
+			this.#noteGuestError(this.#activeMachineSlug, err);
+		}
+	}
+
+	// ---------- Reactive Time Formatting Helper ----------
+
+	/**
+	 * Formats remaining TTL for an active grant using reactive `nowMs` so UI
+	 * countdowns tick live every second without extra per-row timers.
+	 */
+	formatRemainingTtl(expiresAt?: string): string {
+		if (!expiresAt) return '';
+		const target = Date.parse(expiresAt);
+		if (!Number.isFinite(target)) return '';
+		const diffSec = Math.max(0, Math.floor((target - this.#nowMs) / 1000));
+		if (diffSec === 0) return 'expired';
+		const h = Math.floor(diffSec / 3600);
+		const m = Math.floor((diffSec % 3600) / 60);
+		const s = diffSec % 60;
+		if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+		if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+		return `${s}s`;
+	}
+}
+
+export const workspaceStore = new WorkspaceStore();

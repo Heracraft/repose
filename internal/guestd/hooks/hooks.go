@@ -378,13 +378,13 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 }
 
 // handlePrompt closes the questions the prompted agent asked (reason
-// terminal) and tells the sink, with no summary: whatever text the
-// payload carries is dropped unread.
+// terminal), less its grant asks (I-2068), and tells the sink, with no
+// summary: whatever text the payload carries is dropped unread.
 func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, p Payload) {
 	window := s.windowOf(r, p.Window)
 	closed := 0
 	if s.questions != nil {
-		match := askedFrom(s.agentProcOf(r, p.Agent), window)
+		match := promptCloses(s.agentProcOf(r, p.Agent), window)
 		closed = s.questions.CloseWhere(match, questions.ReasonTerminal)
 	}
 	s.sink(p.Agent, window, KindPrompt, "")
@@ -393,7 +393,8 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, p Payload)
 }
 
 // handleWindowless takes a hook from an agent with no terminal: a prompt
-// closes the questions asked from its process, and the hook goes to the
+// closes the questions asked from its process, less its grant asks, and
+// the hook goes to the
 // agent sink. The prompt's text is dropped unread, as handlePrompt drops
 // it.
 func (s *Server) handleWindowless(w http.ResponseWriter, r *http.Request, p Payload, proc string) {
@@ -410,7 +411,7 @@ func (s *Server) handleWindowlessIn(w http.ResponseWriter, r *http.Request, p Pa
 	switch p.Kind {
 	case KindPrompt:
 		if s.questions != nil {
-			closed = s.questions.CloseWhere(askedFrom(proc, ""), questions.ReasonTerminal)
+			closed = s.questions.CloseWhere(promptCloses(proc, ""), questions.ReasonTerminal)
 		}
 	case KindResume, KindSessionStart, KindSessionEnd:
 	default:
@@ -420,6 +421,16 @@ func (s *Server) handleWindowlessIn(w http.ResponseWriter, r *http.Request, p Pa
 	s.log.Info("agent hook received", "event", "agent_event", "agent", p.Agent, "kind", p.Kind,
 		"windowless", true, "summary_bytes", len(h.Summary), "questions_closed", closed)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// promptCloses matches the questions a prompt to the agent answers: those
+// askedFrom matches, less a grant ask (I-2068). Nothing typed in a
+// terminal grants access, so a grant ask stays open until the owner
+// taps Grant or Deny, it times out, the agent withdraws it, or its
+// asker goes.
+func promptCloses(proc, window string) func(questions.Question) bool {
+	asked := askedFrom(proc, window)
+	return func(q questions.Question) bool { return q.Grant == "" && asked(q) }
 }
 
 // askedFrom matches the open questions asked from one agent process (proc,

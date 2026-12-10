@@ -11,7 +11,7 @@
 #           and kernel-version
 #
 # Named build contexts build.sh passes:
-#   bin     guestd and repose-hook, CGO_ENABLED=0, for TARGETARCH
+#   bin     guestd, repose-hook and repose-workspace, CGO_ENABLED=0, for TARGETARCH
 #   viewer  nix/guest/base/desktop/viewer (the desktop viewer page)
 #   nixbase nix/guest/base, for the scripts both bases share
 
@@ -128,7 +128,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked,id=apt-${TARGETARCH}
     bash /tmp/install-agents.sh "${TARGETARCH}" /usr/local/share/repose/versions.json && rm /tmp/install-agents.sh /tmp/codex-daemon.sh
 
 COPY --from=tmux-build /out/usr/local/ /usr/local/
-COPY --from=bin --chmod=0755 guestd repose-hook /usr/local/bin/
+COPY --from=bin --chmod=0755 guestd repose-hook repose-workspace /usr/local/bin/
 RUN for n in repose-notify repose-ask repose-mcp repose-presence; do ln -s repose-hook "/usr/local/bin/$n"; done
 
 COPY --from=viewer . /usr/local/share/repose/desktop-viewer/

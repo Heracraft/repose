@@ -65,11 +65,12 @@ type Handlers struct {
 	// Hello may refuse the message: the stream then closes, and hostd
 	// sends Hello again when it reconnects. The resume rows are written
 	// this way (DECISIONS I-645), so a failed insert is never lost.
-	Hello    func(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello) error
-	Result   func(ctx context.Context, hostID uuid.UUID, r *hostdv1.Result)
-	Samples  func(ctx context.Context, hostID uuid.UUID, s *hostdv1.Samples)
-	Event    func(ctx context.Context, hostID uuid.UUID, e *hostdv1.Event) bool
-	BuildLog func(ctx context.Context, hostID uuid.UUID, l *hostdv1.BuildLog)
+	Hello     func(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello) error
+	Heartbeat func(ctx context.Context, hostID uuid.UUID, hb *hostdv1.Heartbeat)
+	Result    func(ctx context.Context, hostID uuid.UUID, r *hostdv1.Result)
+	Samples   func(ctx context.Context, hostID uuid.UUID, s *hostdv1.Samples)
+	Event     func(ctx context.Context, hostID uuid.UUID, e *hostdv1.Event) bool
+	BuildLog  func(ctx context.Context, hostID uuid.UUID, l *hostdv1.BuildLog)
 }
 
 // Server is the HostService implementation.
@@ -219,7 +220,9 @@ func MintJoinTokenIn(ctx context.Context, tx db.Tx, req JoinTokenRequest) (strin
 		_, err = tx.Exec(ctx, `update hosts set provider = $2, sku = $3, region = $4,
 			hostname = null, mem_bytes = 0, vcpus = 0, cores = 0, pool_bytes = 0, free_mem_bytes = 0, pool_free_bytes = 0,
 			pool_unavailable = false, load1 = 0, running_guests = 0, last_heartbeat_at = null, nixos_system = null,
-			arch = null, ch_version = null, features = '{}', session_locked = false, created_at = now()
+			arch = null, ch_version = null, features = '{}', session_locked = false,
+			hostd_version = null, update_outcome = null, update_version = null, update_from = null, update_at = null,
+			update_hold_until = null, update_hold_sent = null, created_at = now()
 			where id = $1`, h.ID, nilIfEmpty(req.Provider), nilIfEmpty(req.SKU), nilIfEmpty(req.Region))
 		return token, h.ID, err
 	}
@@ -944,6 +947,9 @@ func (s *Server) onHeartbeat(ctx context.Context, hostID uuid.UUID, serial strin
 		s.log.Warn("host refused", "event", "heartbeat", "host_id", hostID.String(), "state", state, "code", status.Code(err).String())
 		return err
 	}
+	if s.handlers.Heartbeat != nil {
+		s.handlers.Heartbeat(ctx, hostID, hb)
+	}
 	return nil
 }
 
@@ -1023,6 +1029,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "RestartHost"
 	case *hostdv1.Command_StartAgent:
 		return "StartAgent"
+	case *hostdv1.Command_SetUpdateHold:
+		return "SetUpdateHold"
 	}
 	return "unknown"
 }
@@ -1098,6 +1106,19 @@ func (s *Server) refreshGauges(ctx context.Context) {
 	for _, st := range hostStates {
 		s.m.Hosts.WithLabelValues(st).Set(counts[st])
 		s.m.OwnedHosts.WithLabelValues(st).Set(owned[st])
+	}
+	// Owned hosts by hostd version (DECISIONS I-2065): the rollout's
+	// progress. Reset first, so a version nobody runs any more drops out.
+	if vrows, err := s.pool.Query(ctx, "select coalesce(hostd_version, 'unknown'), count(*) from hosts where owner_account_id is not null and state in ('ready','draining','unreachable') group by 1"); err == nil {
+		s.m.OwnedHostsByHostdVersion.Reset()
+		for vrows.Next() {
+			var v string
+			var n int64
+			if vrows.Scan(&v, &n) == nil {
+				s.m.OwnedHostsByHostdVersion.WithLabelValues(v).Set(float64(n))
+			}
+		}
+		vrows.Close()
 	}
 	// The same rows by identity (I-786). A count says two hosts are ready
 	// and names neither, so an alert on it cannot name the host that is

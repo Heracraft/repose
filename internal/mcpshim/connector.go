@@ -282,7 +282,8 @@ func (s *cshim) text(code string) string {
 		return "AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed."
 	case connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrGrantEnded,
 		connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost:
-		return connectors.Message(code, s.name, s.upstreamHost())
+		k, _ := s.kind.Load().(connectors.Kind)
+		return connectors.MessageFor(k, code, s.name, s.upstreamHost())
 	}
 	return "The " + s.name + " connector could not do this. Try again in a minute."
 }

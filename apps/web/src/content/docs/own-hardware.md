@@ -5,9 +5,9 @@ section: Start here
 order: 3
 ---
 
-Run your machines on a Mac mini, a Mac Studio or a Linux box you own. Only your projects run there, and everything works as on repose's servers. The host dials out, so you open no port.
+Run your machines on a Mac mini, Mac Studio or Linux box you own. Only your projects run there; the host dials out, so you open no port.
 
-Every plan includes any number of your own hosts. The [Your own hardware plan](/docs/billing#your-own-hardware) costs $10 a month, with 14 days free and no card.
+Every plan includes any number of your own hosts. The [Your own hardware plan](/docs/billing#your-own-hardware) is $10 a month, 14 days free, no card.
 
 ## What you need
 
@@ -18,18 +18,18 @@ Every plan includes any number of your own hosts. The [Your own hardware plan](/
 <a id="what-a-mac-needs"></a>
 
 - Apple silicon and macOS 14 or later.
-- 16 GB of memory and 10 GB of free disk. With 8 to 15 GB, `repose host add` warns you that your machines will be slow. Below 8 GB it stops.
+- 16 GB memory, 10 GB free disk. Under 16 GB, `repose host add` warns that machines run slow; under 8 GB it stops.
 - A Mac that stays awake. A MacBook sleeps when you close the lid.
 
 ### Linux box
 
 <a id="what-a-linux-box-needs"></a>
 
-- x86_64 with `/dev/kvm`: bare metal, Intel or AMD. A virtual machine works only if its host passes virtualization through, and most cheap VPSes don't.
+- x86_64 with `/dev/kvm` (bare metal, Intel or AMD). A VM works only with nested virtualization, which most VPSes omit.
 - Ubuntu 24.04, Debian 13 or Debian 12.
-- 16 GB of memory, and 40 GB free on the system disk or a whole empty disk. With less memory, the installer warns you that your machines will be slow.
+- 16 GB memory, and 40 GB free on `/` or a whole empty disk. Under 16 GB, the installer warns you.
 - Outbound UDP 51820 and TCP 443.
-- A kernel with the fix for CVE-2026-99999, a guest-to-host escape: Ubuntu 24.04's 6.8.0-149, its HWE 7.0.0-43, Debian 13's 6.12.113-1, 6.18.57, or later. The installer warns you if yours lacks it.
+- Kernel with the CVE-2026-99999 fix: Ubuntu 24.04 6.8.0-149 or HWE 7.0.0-43, Debian 13 6.12.113-1, 6.18.57, or later. The installer warns if yours lacks it.
 
 ## Add a host
 
@@ -45,11 +45,11 @@ $ repose host add
 - Run the step it shows, once, in the host's terminal. It holds a key, so never paste it into an agent.
 :::
 
-- Run `repose host add` on the Mac or the Linux box. On a Mac it installs repose and asks for your password once. On a Linux box it prints an installer line to run there as root.
+- Run `repose host add` on the Mac or Linux box. On a Mac it installs repose and asks your password once; on Linux it prints an installer line to run as root.
 - `repose host ls` shows the host `online` once it joins.
-- repose updates itself on the host while your machines run.
+- repose updates itself while your machines run. See [Updates](#updates).
 
-New projects go to your host. To put one on repose's servers, pick **Runs on** under **Options** in **New project**, or run `repose run --host repose`. A machine stays on its host for life.
+New projects go to your host. To use repose's servers, pick **Runs on** under **Options** in **New project**, or run `repose run --host repose`. A machine stays on its host for life.
 
 ## How many machines fit
 
@@ -59,9 +59,9 @@ Your machines have no fixed size and share the host. A full host refuses a new m
 
 On a Mac:
 
-- Each machine can use up to half the Mac's cores and half its memory, 8 GB at most. macOS keeps 4 GB.
-- A machine holds its share of memory from its start, used or not. When less than a share is left, your next machine starts with what is left, at least 2 GB and 2 cores, and gets its full share at its next start.
-- Idle machines give memory back only while you're logged in at the Mac's screen and it's unlocked. See [Nobody logged in](#when-nobody-is-logged-in).
+- Each machine gets up to half the Mac's cores and memory, 8 GB max. macOS keeps 4 GB.
+- A machine holds its memory from start, used or not. When less remains, the next starts with what is left (at least 2 GB, 2 cores) and gets its full share next start.
+- Idle machines free memory only while you're logged in at the unlocked screen. See [Nobody logged in](#when-nobody-is-logged-in).
 
 On a Linux box:
 
@@ -81,12 +81,12 @@ $ repose host restart
 ```
 :::
 
-- repose saves every running machine's memory, then restarts the Mac. When you log in, each machine is back where it was, agents mid-task.
-- If repose can't save a machine, it names it and doesn't restart. `--force` restarts anyway.
-- You must be logged in at the Mac's screen, unlocked. If you aren't, the machines start fresh.
-- Any other restart loses the machines' memory: the Apple menu, a macOS update, a power cut.
-- You have 6 hours to log in, and `repose ls` shows the deadline. After that, the machines start fresh.
-- With FileVault on, the Mac waits at its unlock screen after any restart. `sudo fdesetup authrestart` unlocks it once.
+- repose saves every running machine's memory, restarts the Mac, and restores them when you log in.
+- If a machine can't be saved, repose names it and skips the restart. `--force` restarts anyway.
+- You must be logged in at the unlocked screen; otherwise machines start fresh.
+- Any other restart (Apple menu, macOS update, power cut) loses memory.
+- You have 6 hours to log in (`repose ls` shows the deadline); after that, machines start fresh.
+- With FileVault on, the Mac waits at unlock after any restart. `sudo fdesetup authrestart` unlocks it once.
 
 ## Nobody logged in
 
@@ -139,6 +139,16 @@ After 5 minutes offline, you get a [notification](/docs/notifications), and anot
 - You get none for `repose host restart`, for a host you're removing, or for an outage under 5 minutes.
 - Hosts that go offline together share one notification.
 - You get at most one per host an hour.
+
+## Updates
+
+<a id="updates"></a>
+
+repose checks for updates every 30 minutes and installs them while machines run.
+
+- If the new release can't reconnect within 5 minutes, the host rolls back and skips it.
+- To hold updates up to a week, use **Hosts** → **Hold updates…** or `repose host hold NAME --hours 48` (`--clear` or **Resume updates** ends it). Security releases still install.
+- **Hosts** and `repose host ls` show active holds and refused updates; `repose host ls --json` adds last update details.
 
 ## Snapshots stay on the host
 

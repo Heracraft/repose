@@ -19,10 +19,18 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { resolve } from '$app/paths';
-	import { listHosts, createHost, deleteHost, restartHost, getHostOp } from '$lib/api/client';
+	import {
+		listHosts,
+		createHost,
+		deleteHost,
+		restartHost,
+		getHostOp,
+		setHostUpdateHold,
+		clearHostUpdateHold
+	} from '$lib/api/client';
 	import { toastApiError } from '$lib/api/toast';
 	import { ApiError, errorText } from '$lib/api/errors';
-	import { gb, heldText, relativeTime } from '$lib/format';
+	import { dateTime, gb, heldText, relativeTime } from '$lib/format';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import CodeCopy from '$lib/components/CodeCopy.svelte';
 	import Dialog from '$lib/components/Dialog.svelte';
@@ -58,6 +66,21 @@
 	let restartRefusal = $state<string | undefined>(undefined);
 	/** What a restart that went ahead said, until the list is read again. */
 	let restarted = $state<Record<string, string>>({});
+	/** The host whose update hold dialog is open (I-2066). */
+	let holdFor = $state<string | undefined>(undefined);
+	let holdHours = $state<string | number>('24');
+	let holding = $state(false);
+	let holdError = $state<string | undefined>(undefined);
+	/** The host whose update hold is currently being cleared. */
+	let resuming = $state<string | undefined>(undefined);
+	/** Offline notices after setting or clearing a hold, until cleared or reloaded. */
+	let holdNotice = $state<Record<string, string>>({});
+
+	const HOLD_PRESETS = [
+		[24, '24 hours'],
+		[48, '48 hours'],
+		[168, '7 days']
+	] as const;
 
 	// The sheet: the name, then the one view of the join token.
 	/** The Add a host sheet is open; the page's title row opens it. */
@@ -78,6 +101,7 @@
 	let live = $derived((hosts ?? []).filter((h) => h.state !== 'retired' && h.state !== 'lost'));
 	let confirmingHost = $derived(live.find((h) => h.id === confirming));
 	let restartingHost = $derived(live.find((h) => h.id === restartFor));
+	let holdingHost = $derived(live.find((h) => h.id === holdFor));
 
 	/** Hosts seen still installing on this page, and the ones of them
 	 * that have joined since: each says once where new projects go
@@ -199,8 +223,109 @@
 
 	function openRestart(id: string) {
 		confirming = undefined;
+		holdFor = undefined;
 		restartRefusal = undefined;
 		restartFor = id;
+	}
+
+	function openHold(id: string) {
+		confirming = undefined;
+		restartFor = undefined;
+		holdHours = '24';
+		holdError = undefined;
+		holdFor = id;
+	}
+
+	function closeHold(id: string) {
+		holdFor = undefined;
+		holdError = undefined;
+		void focusAfterRender(`host-hold-${id}`);
+	}
+
+	function hasHold(h: OwnedHost): boolean {
+		return !!h.update_hold_until && Date.parse(h.update_hold_until) > Date.now();
+	}
+
+	function canHold(h: OwnedHost): boolean {
+		return h.state === 'ready' || h.state === 'unreachable';
+	}
+
+	function refusedUpdateLine(h: OwnedHost): string | undefined {
+		const u = h.last_update;
+		if (!u || !u.outcome || u.outcome === 'updated') return undefined;
+		const ver = u.version || 'a release';
+		if (u.outcome === 'rolled_back') return `Rolled back update ${ver} ${relativeTime(u.at)}.`;
+		if (u.outcome === 'selftest_failed')
+			return `Refused update ${ver} (selftest failed) ${relativeTime(u.at)}.`;
+		return undefined;
+	}
+
+	function hostMeta(h: OwnedHost): string {
+		return [archWord(h.arch), h.hostd_version].filter(Boolean).join(' · ');
+	}
+
+	async function onHold(h: OwnedHost) {
+		if (holding) return;
+		const raw = String(holdHours ?? '').trim();
+		const hours = Number(raw);
+		if (!/^\d+$/.test(raw) || hours < 1 || hours > 168) {
+			holdError = 'Enter a whole number from 1 to 168.';
+			return;
+		}
+		holdError = undefined;
+		holding = true;
+		try {
+			await setHostUpdateHold(h.id, hours);
+			holdFor = undefined;
+			if (h.state === 'unreachable') {
+				holdNotice = {
+					...holdNotice,
+					[h.id]: `${h.name} is offline; the hold takes effect when it reconnects.`
+				};
+			} else {
+				const next = { ...holdNotice };
+				delete next[h.id];
+				holdNotice = next;
+			}
+			await load();
+			void focusAfterRender(`host-resume-${h.id}`);
+		} catch (err) {
+			if (err instanceof ApiError && err.detail?.reason === 'update_hold_unsupported') {
+				holdError = `${h.name} runs an older hostd that cannot hold updates; it can after its next update.`;
+			} else if (err instanceof ApiError && err.detail?.reason === 'host_not_registered') {
+				holdError = `${h.name} has not joined yet.`;
+			} else if (err instanceof ApiError && err.detail?.reason === 'hours') {
+				holdError = 'Enter a whole number from 1 to 168.';
+			} else {
+				holdError = withPeriod(errorText(err, `Could not hold updates on ${h.name}.`));
+			}
+		} finally {
+			holding = false;
+		}
+	}
+
+	async function onResumeUpdates(h: OwnedHost) {
+		if (resuming) return;
+		resuming = h.id;
+		try {
+			await clearHostUpdateHold(h.id);
+			if (h.state === 'unreachable') {
+				holdNotice = {
+					...holdNotice,
+					[h.id]: `${h.name} is offline; the change takes effect when it reconnects.`
+				};
+			} else {
+				const next = { ...holdNotice };
+				delete next[h.id];
+				holdNotice = next;
+			}
+			await load();
+			void focusAfterRender(`host-hold-${h.id}`);
+		} catch (err) {
+			toastApiError(err, `Could not resume updates on ${h.name}.`);
+		} finally {
+			resuming = undefined;
+		}
 	}
 
 	function keepRunning(id: string) {
@@ -515,8 +640,9 @@
 						<tr>
 							<td class="hk-cell-name">
 								{h.name}
-								{#if archWord(h.arch)}<span class="hk-row-sub hk-row-sub--always arch"
-										>{archWord(h.arch)}</span
+								{#if hostMeta(h)}<span
+										class="hk-row-sub hk-row-sub--always arch"
+										data-testid="host-meta">{hostMeta(h)}</span
 									>{/if}
 								<span class="hk-row-sub"
 									><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}
@@ -539,26 +665,50 @@
 							<td class="hk-cell-fit hk-desk">{size(h)}</td>
 							<td class="hk-cell-fit hk-desk">{machines(h)}</td>
 							<td class="hk-cell-fit hk-desk">{heard(h)}</td>
-							<td class="hk-cell-act">
-								{#if h.can_restart && h.state === 'ready' && !h.restarting_since}
+							<td class="hk-cell-act host-act">
+								<div class="host-act-group">
+									{#if hasHold(h)}
+										<button
+											type="button"
+											id={`host-resume-${h.id}`}
+											class="hk-btn-ghost hk-btn-sm"
+											aria-label={`Resume updates on ${h.name}`}
+											aria-disabled={resuming === h.id ? 'true' : undefined}
+											aria-busy={resuming === h.id ? 'true' : undefined}
+											onclick={() => onResumeUpdates(h)}
+											>{resuming === h.id ? 'Resuming…' : 'Resume updates'}</button
+										>
+									{:else if canHold(h)}
+										<button
+											type="button"
+											id={`host-hold-${h.id}`}
+											class="hk-btn-ghost hk-btn-sm"
+											aria-haspopup="dialog"
+											aria-label={`Hold updates on ${h.name}…`}
+											onclick={() => openHold(h.id)}>Hold updates…</button
+										>
+									{/if}
+									{#if h.can_restart && h.state === 'ready' && !h.restarting_since}
+										<button
+											type="button"
+											id={`host-restart-${h.id}`}
+											class="hk-btn-ghost hk-btn-sm"
+											aria-label={`Restart ${h.name}…`}
+											onclick={() => openRestart(h.id)}>Restart…</button
+										>
+									{/if}
 									<button
 										type="button"
-										id={`host-restart-${h.id}`}
+										id={`host-remove-${h.id}`}
 										class="hk-btn-ghost hk-btn-sm"
-										aria-label={`Restart ${h.name}…`}
-										onclick={() => openRestart(h.id)}>Restart…</button
+										aria-label={`Remove ${h.name}…`}
+										onclick={() => {
+											restartFor = undefined;
+											holdFor = undefined;
+											confirming = h.id;
+										}}>Remove…</button
 									>
-								{/if}
-								<button
-									type="button"
-									id={`host-remove-${h.id}`}
-									class="hk-btn-ghost hk-btn-sm"
-									aria-label={`Remove ${h.name}…`}
-									onclick={() => {
-										restartFor = undefined;
-										confirming = h.id;
-									}}>Remove…</button
-								>
+								</div>
 							</td>
 						</tr>
 						{#if expired(h)}
@@ -584,6 +734,33 @@
 								<td colspan="6">
 									<p class="restarted" role="status" data-testid="host-restarted">
 										{restarted[h.id]}
+									</p>
+								</td>
+							</tr>
+						{/if}
+						{#if hasHold(h)}
+							<tr class="note-row">
+								<td colspan="6">
+									<p class="restarted" data-testid="host-update-hold">
+										Updates held until {dateTime(h.update_hold_until!)}, except security releases.
+									</p>
+								</td>
+							</tr>
+						{/if}
+						{#if holdNotice[h.id]}
+							<tr class="note-row">
+								<td colspan="6">
+									<p class="restarted" role="status" data-testid="host-hold-notice">
+										{holdNotice[h.id]}
+									</p>
+								</td>
+							</tr>
+						{/if}
+						{#if refusedUpdateLine(h)}
+							<tr class="note-row">
+								<td colspan="6">
+									<p class="restarted" data-testid="host-update-refused">
+										{refusedUpdateLine(h)}
 									</p>
 								</td>
 							</tr>
@@ -702,6 +879,63 @@
 	{/if}
 </Dialog>
 
+{#if holdingHost}
+	<Dialog
+		open={!!holdingHost}
+		title={`Hold updates on ${holdingHost.name}`}
+		description="Keep new hostd releases off this host for 1 to 168 hours. Security releases still install."
+		size="sm"
+		onsubmit={() => holdingHost && onHold(holdingHost)}
+		submitLabel="Hold updates"
+		busy={holding}
+		busyLabel="Holding…"
+		testid="host-hold-dialog"
+		onclose={() => holdingHost && closeHold(holdingHost.id)}
+	>
+		<div class="h-hold">
+			<div class="hk-seg--buttons hk-seg--sm" role="group" aria-label="Preset hold length">
+				{#each HOLD_PRESETS as [hrs, label] (hrs)}
+					<button
+						type="button"
+						aria-pressed={String(holdHours ?? '').trim() === String(hrs)}
+						onclick={() => {
+							holdHours = String(hrs);
+							holdError = undefined;
+						}}>{label}</button
+					>
+				{/each}
+			</div>
+			<div class="h-field">
+				<label for="hdlg-hold-hours" class="hk-field-label">Hours</label>
+				<input
+					id="hdlg-hold-hours"
+					class="hk-input"
+					type="number"
+					inputmode="numeric"
+					min="1"
+					max="168"
+					step="1"
+					bind:value={holdHours}
+					data-autofocus
+					aria-invalid={holdError ? 'true' : undefined}
+					aria-describedby={holdError ? 'hdlg-hold-error' : 'hdlg-hold-note'}
+				/>
+				{#if holdError}
+					<p id="hdlg-hold-error" class="hk-field-error" role="alert" data-testid="host-hold-error">
+						{holdError}
+					</p>
+				{:else if holdingHost.state === 'unreachable'}
+					<p id="hdlg-hold-note" class="hk-field-note" data-testid="host-hold-offline-note">
+						{holdingHost.name} is offline; the hold takes effect when it reconnects.
+					</p>
+				{:else}
+					<p id="hdlg-hold-note" class="hk-field-note">1 to 168 hours.</p>
+				{/if}
+			</div>
+		</div>
+	</Dialog>
+{/if}
+
 {#if restartingHost}
 	<ConfirmDialog
 		open={!!restartingHost}
@@ -802,6 +1036,39 @@
 	.h-field {
 		display: grid;
 		gap: 0.375rem;
+	}
+	.h-hold {
+		display: grid;
+		gap: var(--hk-s4);
+	}
+	.host-act-group {
+		display: inline-flex;
+		align-items: center;
+		justify-content: flex-end;
+	}
+	.host-act-group > :global(.hk-btn-ghost:last-child) {
+		margin-right: -0.625rem;
+	}
+	@media (max-width: 639.98px) {
+		.host-act {
+			width: auto;
+			white-space: normal;
+			vertical-align: top;
+		}
+		.host-act-group {
+			display: flex;
+			flex-direction: column;
+			align-items: flex-end;
+			gap: var(--hk-s1);
+		}
+		.host-act-group > :global(.hk-btn-ghost) {
+			margin-right: -0.625rem;
+		}
+	}
+	@media (forced-colors: active) {
+		.host-act-group > :global(.hk-btn-ghost) {
+			margin-right: 0;
+		}
 	}
 	.hdlg-once {
 		margin: 0 0 0.75rem;

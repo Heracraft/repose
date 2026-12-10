@@ -41,6 +41,7 @@
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Disclosure from '$lib/components/Disclosure.svelte';
 	import { scopeText } from '$lib/connectorScope';
+	import { grantPendingWord, isGrantRefused } from '$lib/connectorState';
 	import { historyRows, type HistoryRow } from '$lib/grantHistory';
 	import ConnectorStatus from '$lib/components/ConnectorStatus.svelte';
 	import type { Connector, ConnectorGrant, ConnectorKind, ConnectorSetup } from '$lib/api/types';
@@ -936,7 +937,11 @@
 										{:else}
 											{grantProject(g)}
 										{/if}
-										{#if g.state === 'pending'}<span class="pending">setting up</span>{/if}
+										{#if g.state === 'pending'}<span
+												class="pending"
+												class:pending--refused={isGrantRefused(g.pending_reason)}
+												>{grantPendingWord(g.pending_reason).toLowerCase()}</span
+											>{/if}
 										<span class="hk-row-sub"
 											>{scopeText(g.scope).text} · ends {stampTime(g.expires_at)}</span
 										>
@@ -1544,6 +1549,10 @@
 		font-size: 0.8125rem;
 		font-weight: 400;
 		color: var(--hk-text-3);
+	}
+
+	.pending--refused {
+		color: var(--hk-err);
 	}
 	/* A narrow scope is a sentence and may wrap; a named one never does. */
 	.scope-cell:has(> span:not(.hk-mono)) {

@@ -1,0 +1,1493 @@
+package workspace
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	// modelDiscoveryTTL bounds the freshness window of cached CLI model discovery
+	// snapshots in ModelDiscovery; no other operation reads this constant.
+	modelDiscoveryTTL = 5 * time.Minute
+
+	// modelDiscoveryRetryTTL bounds the shorter retry window when one or more
+	// installed CLIs failed transiently during a probe so recovery does not wait
+	// the full 5-minute TTL.
+	modelDiscoveryRetryTTL = 30 * time.Second
+
+	// modelProbeTimeout bounds a single CLI model-list subprocess invocation via
+	// exec.CommandContext in ModelDiscovery. Measured on this machine across all
+	// subprocess CLIs: opencode 115ms, pi 332ms, codex 376ms, agy 775ms, gemini
+	// 1141ms (spread ~1.0s; 4s clears slowest by >3.5x). No other operation reads
+	// this constant.
+	modelProbeTimeout = 4 * time.Second
+
+	// modelProbeWaitDelay bounds how long cmd.Wait waits for stdout pipes to close
+	// after killing a timed-out probe process group, preventing detached child
+	// processes from stalling probe completion.
+	modelProbeWaitDelay = 500 * time.Millisecond
+
+	// maxModelProbeOutput caps stdout read from a single CLI model-list probe so
+	// an unexpected burst cannot grow memory unboundedly.
+	maxModelProbeOutput = 4 << 20
+)
+
+type agentSpec struct {
+	kind  AgentKind
+	label string
+	bin   string
+}
+
+var canonicalAgentSpecs = []agentSpec{
+	{kind: AgentClaude, label: "Claude Code", bin: "claude"},
+	{kind: AgentCodex, label: "Codex", bin: "codex"},
+	{kind: AgentAgy, label: "Antigravity", bin: "agy"},
+	{kind: AgentGemini, label: "Gemini CLI", bin: "gemini"},
+	{kind: AgentOpenCode, label: "opencode", bin: "opencode"},
+	{kind: AgentPi, label: "pi", bin: "pi"},
+}
+
+type modelProbeFlight struct {
+	gen  uint64
+	done chan struct{}
+	res  []AgentOption
+}
+
+// ModelDiscovery probes installed agent CLIs in parallel to discover live
+// available models and default model preferences, with coalesced 5-minute TTL
+// caching and per-agent last-known-good fallback.
+type ModelDiscovery struct {
+	homeDir      string
+	cacheTTL     time.Duration
+	retryTTL     time.Duration
+	probeTimeout time.Duration
+	nowFn        func() time.Time
+	lookPathFn   func(string) (string, error)
+	runCmdFn     func(ctx context.Context, bin string, args ...string) ([]byte, error)
+
+	mu        sync.Mutex
+	cached    []AgentOption
+	cachedAt  time.Time
+	cachedTTL time.Duration
+	hasCached bool
+	gen       uint64
+	lastGood  map[AgentKind]AgentOption
+	inFlight  *modelProbeFlight
+}
+
+// NewModelDiscovery creates a ModelDiscovery scoped to homeDir (defaulting to
+// the current user's home directory).
+func NewModelDiscovery(homeDir string) *ModelDiscovery {
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
+	return &ModelDiscovery{
+		homeDir:      homeDir,
+		cacheTTL:     modelDiscoveryTTL,
+		retryTTL:     modelDiscoveryRetryTTL,
+		probeTimeout: modelProbeTimeout,
+		nowFn:        time.Now,
+		lookPathFn:   exec.LookPath,
+		runCmdFn:     runModelProbeCommand,
+		lastGood:     make(map[AgentKind]AgentOption),
+	}
+}
+
+var defaultModels = NewModelDiscovery("")
+
+// DiscoverAgents discovers all 6 agent CLIs and their live models using the
+// package-level cached ModelDiscovery instance.
+func DiscoverAgents() []AgentOption {
+	return defaultModels.Discover(context.Background())
+}
+
+// defaultModelForAgent returns the best available default model for agent
+// without blocking transcript scanning on slow subprocess probes.
+func defaultModelForAgent(a AgentKind) string {
+	return defaultModels.DefaultModelFast(a)
+}
+
+// Warm pre-populates the model cache asynchronously; intended to be launched
+// in a goroutine from Server.StartWatchers so the first /agents request is fast.
+func (md *ModelDiscovery) Warm(ctx context.Context) {
+	if md == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_ = md.Discover(ctx)
+}
+
+// Invalidate clears the cached model snapshot so the next Discover re-probes
+// live CLI models while preserving lastGood entries solely as error fallbacks.
+func (md *ModelDiscovery) Invalidate() {
+	if md == nil {
+		return
+	}
+	md.mu.Lock()
+	md.gen++
+	md.hasCached = false
+	md.cached = nil
+	md.cachedTTL = 0
+	md.inFlight = nil
+	md.mu.Unlock()
+}
+
+// Discover returns all 6 canonical agent options with live discovered models,
+// serving from the 5-minute TTL cache when fresh and coalescing concurrent
+// probe runs.
+func (md *ModelDiscovery) Discover(ctx context.Context) []AgentOption {
+	if md == nil {
+		return normalizeAgents(nil)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	md.mu.Lock()
+	now := md.nowFn()
+	if md.cacheFreshLocked(now) {
+		out := cloneAgentOptions(md.cached)
+		md.mu.Unlock()
+		return normalizeAgents(out)
+	}
+	if ctx.Err() != nil {
+		md.mu.Unlock()
+		return md.fallbackAllFromState()
+	}
+
+	flight := md.inFlight
+	if flight == nil || flight.gen != md.gen {
+		startGen := md.gen
+		flight = &modelProbeFlight{
+			gen:  startGen,
+			done: make(chan struct{}),
+		}
+		md.inFlight = flight
+		probeTimeout := md.probeTimeout
+		if probeTimeout <= 0 {
+			probeTimeout = modelProbeTimeout
+		}
+		flightTimeout := probeTimeout + 2*time.Second
+		go func(f *modelProbeFlight, gen uint64, timeout time.Duration) {
+			probeCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+
+			results, liveOK := md.probeAll(probeCtx)
+
+			md.mu.Lock()
+			anyInstalledFailed := false
+			for i, opt := range results {
+				if opt.Installed {
+					if liveOK[i] && len(opt.Models) > 0 {
+						md.lastGood[opt.Kind] = cloneAgentOption(opt)
+					} else if !liveOK[i] {
+						anyInstalledFailed = true
+					}
+				}
+			}
+			f.res = results
+			if md.gen == gen {
+				ttl := md.cacheTTL
+				if anyInstalledFailed {
+					retry := md.retryTTL
+					if retry <= 0 {
+						retry = modelDiscoveryRetryTTL
+					}
+					if ttl <= 0 || retry < ttl {
+						ttl = retry
+					}
+				}
+				md.cached = cloneAgentOptions(results)
+				md.cachedAt = md.nowFn()
+				md.cachedTTL = ttl
+				md.hasCached = true
+			}
+			if md.inFlight == f {
+				md.inFlight = nil
+			}
+			md.mu.Unlock()
+			close(f.done)
+		}(flight, startGen, flightTimeout)
+	}
+	md.mu.Unlock()
+
+	select {
+	case <-flight.done:
+		return normalizeAgents(cloneAgentOptions(flight.res))
+	case <-ctx.Done():
+		return md.fallbackAllFromState()
+	}
+}
+
+// DefaultModel returns the live discovered default model for agent, checking
+// the fresh cache first and probing only the requested agent if the cache is cold.
+func (md *ModelDiscovery) DefaultModel(ctx context.Context, agent AgentKind) string {
+	if md == nil {
+		return minimalFallbackDefault(agent)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if m := md.cachedDefaultFor(agent); m != "" {
+		return m
+	}
+	if spec, ok := agentSpecFor(agent); ok {
+		opt, liveOK := md.probeOne(ctx, spec)
+		if opt.Installed && liveOK && len(opt.Models) > 0 {
+			md.mu.Lock()
+			md.lastGood[opt.Kind] = cloneAgentOption(opt)
+			md.mu.Unlock()
+		}
+		if opt.DefaultModel != "" {
+			return opt.DefaultModel
+		}
+	}
+	return minimalFallbackDefault(agent)
+}
+
+// DefaultModelFast returns the default model for agent without spawning slow
+// subprocess probes: it reads the fresh cache, or for Claude reads the local
+// disk catalog (<1ms), or uses lastGood / minimal fallback.
+func (md *ModelDiscovery) DefaultModelFast(agent AgentKind) string {
+	if md == nil {
+		return minimalFallbackDefault(agent)
+	}
+	if m := md.cachedDefaultFor(agent); m != "" {
+		return m
+	}
+	if agent == AgentClaude {
+		if spec, ok := agentSpecFor(AgentClaude); ok {
+			opt, liveOK := md.probeOne(context.Background(), spec)
+			if opt.Installed && liveOK && len(opt.Models) > 0 {
+				md.mu.Lock()
+				md.lastGood[AgentClaude] = cloneAgentOption(opt)
+				md.mu.Unlock()
+			}
+			if opt.DefaultModel != "" {
+				return opt.DefaultModel
+			}
+		}
+	}
+	md.mu.Lock()
+	lg, hasLG := md.lastGood[agent]
+	md.mu.Unlock()
+	if hasLG && lg.DefaultModel != "" {
+		return lg.DefaultModel
+	}
+	return minimalFallbackDefault(agent)
+}
+
+func (md *ModelDiscovery) cacheFreshLocked(now time.Time) bool {
+	if !md.hasCached {
+		return false
+	}
+	ttl := md.cachedTTL
+	if ttl <= 0 {
+		ttl = md.cacheTTL
+	}
+	return now.Sub(md.cachedAt) < ttl
+}
+
+func (md *ModelDiscovery) cachedDefaultFor(agent AgentKind) string {
+	md.mu.Lock()
+	defer md.mu.Unlock()
+	if !md.cacheFreshLocked(md.nowFn()) {
+		return ""
+	}
+	for _, opt := range md.cached {
+		if opt.Kind == agent {
+			return opt.DefaultModel
+		}
+	}
+	return ""
+}
+
+func (md *ModelDiscovery) fallbackAllFromState() []AgentOption {
+	md.mu.Lock()
+	defer md.mu.Unlock()
+	out := make([]AgentOption, 0, len(canonicalAgentSpecs))
+	for _, sp := range canonicalAgentSpecs {
+		if lg, ok := md.lastGood[sp.kind]; ok {
+			out = append(out, cloneAgentOption(lg))
+			continue
+		}
+		_, err := md.lookPathFn(sp.bin)
+		installed := err == nil
+		opt := AgentOption{
+			Kind:      sp.kind,
+			Label:     sp.label,
+			Installed: installed,
+			Models:    []AgentModelOption{},
+		}
+		if installed {
+			fbModels, fbDef := minimalFallbackModels(sp.kind)
+			opt.Models = applyModelCapabilities(sp.kind, fbModels)
+			opt.DefaultModel = fbDef
+		}
+		out = append(out, opt)
+	}
+	return normalizeAgents(out)
+}
+
+func (md *ModelDiscovery) probeAll(ctx context.Context) ([]AgentOption, []bool) {
+	results := make([]AgentOption, len(canonicalAgentSpecs))
+	liveOK := make([]bool, len(canonicalAgentSpecs))
+
+	var wg sync.WaitGroup
+	for i, sp := range canonicalAgentSpecs {
+		wg.Add(1)
+		go func(idx int, spec agentSpec) {
+			defer wg.Done()
+			opt, ok := md.probeOne(ctx, spec)
+			results[idx] = opt
+			liveOK[idx] = ok
+		}(i, sp)
+	}
+	wg.Wait()
+	return results, liveOK
+}
+
+func (md *ModelDiscovery) probeOne(ctx context.Context, spec agentSpec) (AgentOption, bool) {
+	opt := AgentOption{
+		Kind:      spec.kind,
+		Label:     spec.label,
+		Installed: false,
+		Models:    []AgentModelOption{},
+	}
+
+	if _, err := md.lookPathFn(spec.bin); err != nil {
+		return opt, false
+	}
+	opt.Installed = true
+
+	var (
+		models []AgentModelOption
+		def    string
+		ok     bool
+	)
+	switch spec.kind {
+	case AgentClaude:
+		models, def, ok = md.probeClaude()
+	case AgentCodex:
+		models, def, ok = md.probeCodex(ctx)
+	case AgentAgy:
+		models, def, ok = md.probeAgy(ctx)
+	case AgentGemini:
+		models, def, ok = md.probeGemini(ctx)
+	case AgentOpenCode:
+		models, def, ok = md.probeOpenCode(ctx)
+	case AgentPi:
+		models, def, ok = md.probePi(ctx)
+	}
+
+	if ok && len(models) > 0 {
+		opt.Models = applyModelCapabilities(spec.kind, models)
+		if def == "" {
+			def = models[0].ID
+		}
+		opt.DefaultModel = def
+		return opt, true
+	}
+
+	// Probe failed or returned no models for an installed binary:
+	// fall back cleanly to lastGood -> recent local transcripts -> minimal safe default.
+	md.mu.Lock()
+	lg, hasLG := md.lastGood[spec.kind]
+	md.mu.Unlock()
+	if hasLG && len(lg.Models) > 0 {
+		opt.Models = applyModelCapabilities(spec.kind, cloneModelSlice(lg.Models))
+		opt.DefaultModel = lg.DefaultModel
+		if opt.DefaultModel == "" {
+			opt.DefaultModel = opt.Models[0].ID
+		}
+		return opt, false
+	}
+
+	if trModels := scanRecentTranscriptModels(md.homeDir, spec.kind); len(trModels) > 0 {
+		opt.Models = applyModelCapabilities(spec.kind, trModels)
+		if def != "" {
+			opt.DefaultModel = def
+		} else {
+			opt.DefaultModel = trModels[0].ID
+		}
+		return opt, false
+	}
+
+	if def != "" {
+		prov := providerFromModelID(spec.kind, def)
+		label := def
+		if (spec.kind == AgentOpenCode || spec.kind == AgentPi) && prov != "" {
+			label = strings.TrimPrefix(def, prov+"/")
+		}
+		opt.Models = applyModelCapabilities(spec.kind, []AgentModelOption{{ID: def, Label: label, Provider: prov, Section: "main"}})
+		opt.DefaultModel = def
+		return opt, false
+	}
+
+	fbModels, fbDef := minimalFallbackModels(spec.kind)
+	opt.Models = applyModelCapabilities(spec.kind, fbModels)
+	opt.DefaultModel = fbDef
+	return opt, false
+}
+
+// ---------- Per-CLI Probes ----------
+
+func (md *ModelDiscovery) probeClaude() ([]AgentModelOption, string, bool) {
+	settingsPref := ""
+	if data, err := os.ReadFile(filepath.Join(md.homeDir, ".claude", "settings.json")); err == nil {
+		settingsPref = parseClaudeSettingsDefault(data)
+	}
+
+	// 1. Primary: newest ~/.claude/cache/model-catalog/*-cc.json
+	if catalogPath := newestMatchingFile(filepath.Join(md.homeDir, ".claude", "cache", "model-catalog", "*-cc.json")); catalogPath != "" {
+		if data, err := os.ReadFile(catalogPath); err == nil {
+			models, aliases, err := parseClaudeCatalog(data)
+			if err == nil && len(models) > 0 {
+				def := resolveClaudeDefaultModel(settingsPref, models, aliases)
+				return models, def, true
+			}
+		}
+	}
+
+	// 2. Fallback: ~/.claude.json .additionalModelOptionsCache
+	if data, err := os.ReadFile(filepath.Join(md.homeDir, ".claude.json")); err == nil {
+		if models := parseClaudeAdditionalModels(data); len(models) > 0 {
+			def := resolveClaudeDefaultModel(settingsPref, models, nil)
+			return models, def, true
+		}
+	}
+
+	// 3. Fallback: recent local Claude JSONL transcripts
+	if trModels := scanRecentTranscriptModels(md.homeDir, AgentClaude); len(trModels) > 0 {
+		def := resolveClaudeDefaultModel(settingsPref, trModels, nil)
+		return trModels, def, true
+	}
+
+	if base := stripBracketSuffix(settingsPref); isSafeModelArg(base) {
+		return nil, base, false
+	}
+	return nil, "", false
+}
+
+func (md *ModelDiscovery) probeCodex(ctx context.Context) ([]AgentModelOption, string, bool) {
+	cfgModel := ""
+	if data, err := os.ReadFile(filepath.Join(md.homeDir, ".codex", "config.toml")); err == nil {
+		if m := parseCodexConfigModel(data); isSafeModelArg(m) {
+			cfgModel = m
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, md.probeTimeout)
+	defer cancel()
+
+	out, err := md.runCmdFn(probeCtx, "codex", "debug", "models")
+	if err != nil {
+		return nil, cfgModel, false
+	}
+
+	models, err := parseCodexModels(out)
+	if err != nil || len(models) == 0 {
+		return nil, cfgModel, false
+	}
+
+	def := models[0].ID
+	if cfgModel != "" {
+		models = ensureModelPresent(models, cfgModel, cfgModel, "openai")
+		def = cfgModel
+	}
+	return models, def, true
+}
+
+func (md *ModelDiscovery) probeAgy(ctx context.Context) ([]AgentModelOption, string, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, md.probeTimeout)
+	defer cancel()
+
+	out, err := md.runCmdFn(probeCtx, "agy", "models")
+	if err != nil {
+		return nil, "", false
+	}
+
+	models := parseAgyModels(out)
+	if len(models) == 0 {
+		return nil, "", false
+	}
+	return models, selectAgyDefault(models), true
+}
+
+func (md *ModelDiscovery) probeGemini(ctx context.Context) ([]AgentModelOption, string, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, md.probeTimeout)
+	defer cancel()
+
+	out, err := md.runCmdFn(probeCtx, "gemini", "models", "-o", "json")
+	if err != nil {
+		return nil, "", false
+	}
+
+	models, err := parseGeminiModels(out)
+	if err != nil || len(models) == 0 {
+		return nil, "", false
+	}
+	return models, models[0].ID, true
+}
+
+func (md *ModelDiscovery) probeOpenCode(ctx context.Context) ([]AgentModelOption, string, bool) {
+	cfgModel := ""
+	if data, err := os.ReadFile(filepath.Join(md.homeDir, ".config", "opencode", "opencode.json")); err == nil {
+		if m := parseOpenCodeConfigModel(data); isSafeModelArg(m) {
+			cfgModel = m
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, md.probeTimeout)
+	defer cancel()
+
+	out, err := md.runCmdFn(probeCtx, "opencode", "models")
+	if err != nil {
+		return nil, cfgModel, false
+	}
+
+	models := parseOpenCodeModels(out)
+	if len(models) == 0 {
+		return nil, cfgModel, false
+	}
+
+	def := models[0].ID
+	if cfgModel != "" {
+		prov, modPart, hasSlash := strings.Cut(cfgModel, "/")
+		label := cfgModel
+		if hasSlash && prov != "" && modPart != "" {
+			label = modPart
+		} else {
+			prov = ""
+		}
+		models = ensureModelPresent(models, cfgModel, label, prov)
+		def = cfgModel
+	}
+	return models, def, true
+}
+
+func (md *ModelDiscovery) probePi(ctx context.Context) ([]AgentModelOption, string, bool) {
+	var st piSettings
+	if data, err := os.ReadFile(filepath.Join(md.homeDir, ".pi", "agent", "settings.json")); err == nil {
+		st = parsePiSettings(data)
+	}
+	cfgDefault := ""
+	if d := piDefaultFromSettings(st, nil); isSafePiModelArg(d) {
+		cfgDefault = d
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, md.probeTimeout)
+	defer cancel()
+
+	out, err := md.runCmdFn(probeCtx, "pi", "--offline", "--list-models")
+	if err != nil {
+		return nil, cfgDefault, false
+	}
+
+	models := parsePiModels(out)
+	if len(models) == 0 {
+		return nil, cfgDefault, false
+	}
+
+	filtered, def := applyPiSettings(models, st)
+	return filtered, def, true
+}
+
+// ---------- Parsers (Pure, Unit-Testable) ----------
+
+type claudeCatalogFile struct {
+	Catalog struct {
+		Config struct {
+			Models []struct {
+				ID        string `json:"id"`
+				Name      string `json:"name"`
+				ShortName string `json:"short_name"`
+				Section   string `json:"section"`
+				Runtime   struct {
+					Family string `json:"family"`
+				} `json:"runtime"`
+			} `json:"models"`
+			ProviderAliasTargets map[string]struct {
+				Default string `json:"default"`
+			} `json:"provider_alias_targets"`
+		} `json:"config"`
+	} `json:"catalog"`
+}
+
+func parseClaudeCatalog(data []byte) ([]AgentModelOption, map[string]string, error) {
+	var doc claudeCatalogFile
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, nil, err
+	}
+
+	aliases := make(map[string]string, len(doc.Catalog.Config.ProviderAliasTargets))
+	for k, v := range doc.Catalog.Config.ProviderAliasTargets {
+		key := strings.ToLower(strings.TrimSpace(k))
+		target := strings.TrimSpace(v.Default)
+		if key != "" && target != "" {
+			aliases[key] = target
+		}
+	}
+
+	var mainModels, otherModels []AgentModelOption
+	seen := make(map[string]bool, len(doc.Catalog.Config.Models))
+	for _, m := range doc.Catalog.Config.Models {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+
+		label := firstNonEmpty(strings.TrimSpace(m.Name), strings.TrimSpace(m.ShortName), id)
+		sec := strings.ToLower(strings.TrimSpace(m.Section))
+		if sec == "" {
+			sec = "main"
+		}
+		opt := AgentModelOption{
+			ID:       id,
+			Label:    label,
+			Provider: "anthropic",
+			Section:  sec,
+		}
+		if sec == "main" {
+			mainModels = append(mainModels, opt)
+			// Also populate family/short_name fallback aliases if not already mapped.
+			for _, alias := range []string{strings.ToLower(strings.TrimSpace(m.Runtime.Family)), strings.ToLower(strings.TrimSpace(m.ShortName))} {
+				if alias != "" && aliases[alias] == "" {
+					aliases[alias] = id
+				}
+			}
+		} else {
+			otherModels = append(otherModels, opt)
+		}
+	}
+
+	out := make([]AgentModelOption, 0, len(mainModels)+len(otherModels))
+	out = append(out, mainModels...)
+	out = append(out, otherModels...)
+	return out, aliases, nil
+}
+
+func parseClaudeSettingsDefault(data []byte) string {
+	var doc struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.Model)
+}
+
+func resolveClaudeDefaultModel(pref string, models []AgentModelOption, aliases map[string]string) string {
+	if len(models) == 0 {
+		return ""
+	}
+	pref = strings.TrimSpace(pref)
+	if pref != "" {
+		// 1. Exact ID match
+		for _, m := range models {
+			if m.ID == pref {
+				return m.ID
+			}
+		}
+		// 2. Strip optional bracket modifier such as "opus[1m]" or "claude-opus-5-5[1m]"
+		base := stripBracketSuffix(pref)
+		for _, m := range models {
+			if m.ID == base {
+				return m.ID
+			}
+		}
+		// 3. Alias lookup (e.g. "opus" -> "claude-opus-5-5")
+		if target := aliases[strings.ToLower(base)]; target != "" {
+			for _, m := range models {
+				if m.ID == target {
+					return m.ID
+				}
+			}
+		}
+		// 4. Case-insensitive match against main model label prefix (e.g. "sonnet" -> "Sonnet 5.5")
+		lowBase := strings.ToLower(base)
+		for _, m := range models {
+			if m.Section == "main" && strings.HasPrefix(strings.ToLower(m.Label), lowBase) {
+				return m.ID
+			}
+		}
+	}
+	// Default: first main model (or first model if none marked main)
+	for _, m := range models {
+		if m.Section == "main" {
+			return m.ID
+		}
+	}
+	return models[0].ID
+}
+
+func parseClaudeAdditionalModels(data []byte) []AgentModelOption {
+	var doc struct {
+		Additional []struct {
+			Value string `json:"value"`
+			Label string `json:"label"`
+		} `json:"additionalModelOptionsCache"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(doc.Additional))
+	out := make([]AgentModelOption, 0, len(doc.Additional))
+	for _, item := range doc.Additional {
+		id := stripBracketSuffix(strings.TrimSpace(item.Value))
+		if id == "" || seen[id] || !isSafeModelArg(id) {
+			continue
+		}
+		seen[id] = true
+		label := firstNonEmpty(strings.TrimSpace(item.Label), id)
+		out = append(out, AgentModelOption{
+			ID:       id,
+			Label:    label,
+			Provider: "anthropic",
+			Section:  "main",
+		})
+	}
+	return out
+}
+
+func parseCodexModels(data []byte) ([]AgentModelOption, error) {
+	var doc struct {
+		Models []struct {
+			Slug        string `json:"slug"`
+			DisplayName string `json:"display_name"`
+			Visibility  string `json:"visibility"`
+			Priority    int    `json:"priority"`
+		} `json:"models"`
+	}
+	payload := extractJSONPayload(data, '{', '}')
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		return nil, err
+	}
+
+	type entry struct {
+		opt      AgentModelOption
+		priority int
+		vis      string
+	}
+	all := make([]entry, 0, len(doc.Models))
+	listed := make([]entry, 0, len(doc.Models))
+	for _, m := range doc.Models {
+		slug := strings.TrimSpace(m.Slug)
+		if slug == "" {
+			continue
+		}
+		e := entry{
+			opt: AgentModelOption{
+				ID:       slug,
+				Label:    firstNonEmpty(strings.TrimSpace(m.DisplayName), slug),
+				Provider: "openai",
+				Section:  "main",
+			},
+			priority: m.Priority,
+			vis:      strings.ToLower(strings.TrimSpace(m.Visibility)),
+		}
+		all = append(all, e)
+		if e.vis == "list" {
+			listed = append(listed, e)
+		}
+	}
+
+	chosen := listed
+	if len(chosen) == 0 {
+		chosen = all
+	}
+	sort.SliceStable(chosen, func(i, j int) bool {
+		return chosen[i].priority < chosen[j].priority
+	})
+
+	seen := make(map[string]bool, len(chosen))
+	out := make([]AgentModelOption, 0, len(chosen))
+	for _, e := range chosen {
+		if seen[e.opt.ID] {
+			continue
+		}
+		seen[e.opt.ID] = true
+		out = append(out, e.opt)
+	}
+	return out, nil
+}
+
+// parseCodexConfigModel extracts a top-level `model = "..."` assignment from
+// ~/.codex/config.toml before any [table] section header.
+func parseCodexConfigModel(data []byte) string {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			// Stop at first table header so profile/sub-table models do not override top-level model.
+			break
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != "model" {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		if val == "" {
+			continue
+		}
+		if val[0] == '"' || val[0] == '\'' {
+			q := val[0]
+			if end := strings.IndexByte(val[1:], q); end >= 0 {
+				return strings.TrimSpace(val[1 : 1+end])
+			}
+			continue
+		}
+		if hash := strings.IndexByte(val, '#'); hash >= 0 {
+			val = val[:hash]
+		}
+		return strings.TrimSpace(val)
+	}
+	return ""
+}
+
+func parseAgyModels(data []byte) []AgentModelOption {
+	seen := make(map[string]bool)
+	var out []AgentModelOption
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		idPart, labelPart, hasTab := strings.Cut(line, "\t")
+		id := strings.TrimSpace(idPart)
+		if !hasTab || !isSafeModelArg(id) || seen[id] {
+			continue
+		}
+		seen[id] = true
+		label := firstNonEmpty(strings.TrimSpace(labelPart), id)
+		out = append(out, AgentModelOption{
+			ID:       id,
+			Label:    label,
+			Provider: inferAgyProvider(id),
+			Section:  "main",
+		})
+	}
+	return out
+}
+
+func selectAgyDefault(models []AgentModelOption) string {
+	for _, m := range models {
+		if m.ID == "gemini-4-neon-high" {
+			return m.ID
+		}
+	}
+	if len(models) > 0 {
+		return models[0].ID
+	}
+	return ""
+}
+
+func parseGeminiModels(data []byte) ([]AgentModelOption, error) {
+	var items []struct {
+		ID          string `json:"id"`
+		ModelID     string `json:"modelId"`
+		DisplayName string `json:"displayName"`
+		Name        string `json:"name"`
+	}
+	payload := extractJSONPayload(data, '[', ']')
+	if err := json.Unmarshal(payload, &items); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]AgentModelOption, 0, len(items))
+	for _, item := range items {
+		id := firstNonEmpty(strings.TrimSpace(item.ID), strings.TrimSpace(item.ModelID))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		label := firstNonEmpty(strings.TrimSpace(item.DisplayName), strings.TrimSpace(item.Name), id)
+		out = append(out, AgentModelOption{
+			ID:       id,
+			Label:    label,
+			Provider: "google",
+			Section:  "main",
+		})
+	}
+	return out, nil
+}
+
+func parseOpenCodeModels(data []byte) []AgentModelOption {
+	seen := make(map[string]bool)
+	var out []AgentModelOption
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || !strings.Contains(line, "/") || !isSafeModelArg(line) || seen[line] {
+			continue
+		}
+		prov, modelPart, ok := strings.Cut(line, "/")
+		if !ok || !isSafeModelArg(prov) || !isSafeModelArg(modelPart) {
+			continue
+		}
+		seen[line] = true
+		out = append(out, AgentModelOption{
+			ID:       line,
+			Label:    modelPart,
+			Provider: prov,
+		})
+	}
+	return out
+}
+
+func parseOpenCodeConfigModel(data []byte) string {
+	var doc struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.Model)
+}
+
+func isSafePiModelArg(model string) bool {
+	m := strings.TrimSpace(model)
+	if !isSafeModelArg(m) {
+		return false
+	}
+	if prov, mod, ok := strings.Cut(m, "/"); ok {
+		return isSafeModelArg(prov) && isSafeModelArg(mod)
+	}
+	return true
+}
+
+func parsePiModels(data []byte) []AgentModelOption {
+	seen := make(map[string]bool)
+	var out []AgentModelOption
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || isTableSeparator(line) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if strings.EqualFold(fields[0], "provider") && strings.EqualFold(fields[1], "model") {
+			continue
+		}
+		prov := fields[0]
+		mod := fields[1]
+		if !isSafeModelArg(prov) || !isSafeModelArg(mod) {
+			continue
+		}
+		id := prov + "/" + mod
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, AgentModelOption{
+			ID:       id,
+			Label:    mod,
+			Provider: prov,
+		})
+	}
+	return out
+}
+
+type piSettings struct {
+	DefaultProvider string   `json:"defaultProvider"`
+	DefaultModel    string   `json:"defaultModel"`
+	EnabledModels   []string `json:"enabledModels"`
+}
+
+func parsePiSettings(data []byte) piSettings {
+	var st piSettings
+	if err := json.Unmarshal(data, &st); err != nil {
+		return piSettings{}
+	}
+	st.DefaultProvider = strings.TrimSpace(st.DefaultProvider)
+	st.DefaultModel = strings.TrimSpace(st.DefaultModel)
+	return st
+}
+
+func applyPiSettings(models []AgentModelOption, st piSettings) ([]AgentModelOption, string) {
+	filtered := models
+	if len(st.EnabledModels) > 0 {
+		matched := make([]AgentModelOption, 0, len(models))
+		for _, m := range models {
+			if matchesAnyPiPattern(m, st.EnabledModels) {
+				matched = append(matched, m)
+			}
+		}
+		if len(matched) > 0 {
+			filtered = matched
+		}
+	}
+
+	def := piDefaultFromSettings(st, filtered)
+	if def != "" && isSafePiModelArg(def) {
+		prov, modPart, hasSlash := strings.Cut(def, "/")
+		label := def
+		if hasSlash && prov != "" && modPart != "" {
+			label = modPart
+		} else {
+			prov = ""
+		}
+		filtered = ensureModelPresent(filtered, def, label, prov)
+		return filtered, def
+	}
+	if len(filtered) > 0 {
+		return filtered, filtered[0].ID
+	}
+	return filtered, ""
+}
+
+func piDefaultFromSettings(st piSettings, models []AgentModelOption) string {
+	if st.DefaultModel == "" {
+		return ""
+	}
+	if st.DefaultProvider != "" {
+		if strings.HasPrefix(st.DefaultModel, st.DefaultProvider+"/") {
+			return st.DefaultModel
+		}
+		return st.DefaultProvider + "/" + st.DefaultModel
+	}
+	// DefaultModel without DefaultProvider: try exact or suffix match in discovered list.
+	for _, m := range models {
+		if m.ID == st.DefaultModel {
+			return m.ID
+		}
+	}
+	suffix := "/" + st.DefaultModel
+	for _, m := range models {
+		if strings.HasSuffix(m.ID, suffix) {
+			return m.ID
+		}
+	}
+	return st.DefaultModel
+}
+
+func matchesAnyPiPattern(m AgentModelOption, patterns []string) bool {
+	idLow := strings.ToLower(m.ID)
+	_, modPart, _ := strings.Cut(idLow, "/")
+	for _, raw := range patterns {
+		pat := strings.ToLower(strings.TrimSpace(raw))
+		if pat == "" {
+			continue
+		}
+		if idLow == pat || modPart == pat {
+			return true
+		}
+		if wildcardMatch(pat, idLow) {
+			return true
+		}
+		if modPart != "" && wildcardMatch(pat, modPart) {
+			return true
+		}
+	}
+	return false
+}
+
+// wildcardMatch matches '*' (any sequence including '/') and '?' (any single byte).
+func wildcardMatch(pattern, s string) bool {
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == s[si]) {
+			pi++
+			si++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = si
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
+// ---------- Transcript & Minimal Fallbacks ----------
+
+func scanRecentTranscriptModels(homeDir string, agent AgentKind) []AgentModelOption {
+	if homeDir == "" {
+		return nil
+	}
+	var paths []string
+	switch agent {
+	case AgentClaude:
+		for _, fm := range recentFilesGlob(filepath.Join(homeDir, ".claude", "projects", "*", "*.jsonl"), 5) {
+			paths = append(paths, fm.path)
+		}
+	case AgentCodex:
+		for _, fm := range recentFilesGlob(filepath.Join(homeDir, ".codex", "sessions", "*", "*", "*", "*.jsonl"), 5) {
+			paths = append(paths, fm.path)
+		}
+	case AgentAgy:
+		for _, pat := range []string{
+			filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain", "*", ".system_generated", "logs", "transcript.jsonl"),
+			filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain", "*", "transcript.jsonl"),
+		} {
+			for _, fm := range recentFilesGlob(pat, 4) {
+				paths = append(paths, fm.path)
+			}
+		}
+	default:
+		return nil
+	}
+
+	seen := make(map[string]bool)
+	var out []AgentModelOption
+	for _, p := range paths {
+		for _, mod := range extractModelsFromTranscriptFile(p, agent) {
+			if mod == "" || mod == "<synthetic>" || !isSafeModelArg(mod) || seen[mod] {
+				continue
+			}
+			seen[mod] = true
+			out = append(out, AgentModelOption{
+				ID:       mod,
+				Label:    mod,
+				Provider: providerFromModelID(agent, mod),
+				Section:  "main",
+			})
+			if len(out) >= 8 {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func extractModelsFromTranscriptFile(path string, agent AgentKind) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+
+	br := bufio.NewReaderSize(f, 64<<10)
+	var found []string
+	for lines := 0; lines < 200; lines++ {
+		line, truncated, err := readJSONLine(br)
+		if !truncated && len(line) > 0 {
+			switch agent {
+			case AgentClaude:
+				var rec struct {
+					Type    string `json:"type"`
+					Message struct {
+						Model string `json:"model"`
+					} `json:"message"`
+				}
+				if json.Unmarshal(line, &rec) == nil && rec.Type == "assistant" && rec.Message.Model != "" {
+					found = append(found, strings.TrimSpace(rec.Message.Model))
+				}
+			case AgentCodex:
+				var rec struct {
+					Payload struct {
+						Model string `json:"model"`
+					} `json:"payload"`
+					Model string `json:"model"`
+				}
+				if json.Unmarshal(line, &rec) == nil {
+					if m := firstNonEmpty(strings.TrimSpace(rec.Payload.Model), strings.TrimSpace(rec.Model)); m != "" {
+						found = append(found, m)
+					}
+				}
+			case AgentAgy:
+				var rec struct {
+					Model string `json:"model"`
+				}
+				if json.Unmarshal(line, &rec) == nil && rec.Model != "" {
+					found = append(found, strings.TrimSpace(rec.Model))
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return found
+}
+
+func minimalFallbackModels(agent AgentKind) ([]AgentModelOption, string) {
+	switch agent {
+	case AgentClaude:
+		return []AgentModelOption{{ID: "sonnet", Label: "Sonnet", Provider: "anthropic", Section: "main"}}, "sonnet"
+	case AgentGemini:
+		return []AgentModelOption{{ID: "auto", Label: "Auto", Provider: "google", Section: "main"}}, "auto"
+	default:
+		return []AgentModelOption{}, ""
+	}
+}
+
+func minimalFallbackDefault(agent AgentKind) string {
+	_, def := minimalFallbackModels(agent)
+	return def
+}
+
+// ---------- Subprocess & Helpers ----------
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = l.buf.Write(p[:rem])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func runModelProbeCommand(ctx context.Context, bin string, args ...string) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = modelProbeWaitDelay
+	stdout := &limitedBuffer{max: maxModelProbeOutput}
+	cmd.Stdout = stdout
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return stdout.buf.Bytes(), nil
+}
+
+func newestMatchingFile(pattern string) string {
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) == 0 {
+		return ""
+	}
+	var bestPath string
+	var bestMod time.Time
+	for _, p := range matches {
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		if bestPath == "" || st.ModTime().After(bestMod) || (st.ModTime().Equal(bestMod) && p > bestPath) {
+			bestPath = p
+			bestMod = st.ModTime()
+		}
+	}
+	return bestPath
+}
+
+func stripBracketSuffix(s string) string {
+	if idx := strings.IndexByte(s, '['); idx > 0 {
+		return strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+func extractJSONPayload(data []byte, openCh, closeCh byte) []byte {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == openCh {
+		return trimmed
+	}
+	start := bytes.IndexByte(trimmed, openCh)
+	end := bytes.LastIndexByte(trimmed, closeCh)
+	if start >= 0 && end > start {
+		return trimmed[start : end+1]
+	}
+	return trimmed
+}
+
+func isTableSeparator(line string) bool {
+	hasSep := false
+	for _, r := range line {
+		switch r {
+		case '-', '=', '─', '━', ' ', '\t':
+			if r != ' ' && r != '\t' {
+				hasSep = true
+			}
+		default:
+			return false
+		}
+	}
+	return hasSep
+}
+
+func inferAgyProvider(id string) string {
+	low := strings.ToLower(id)
+	switch {
+	case strings.HasPrefix(low, "claude-"):
+		return "anthropic"
+	case strings.HasPrefix(low, "gemini-"):
+		return "google"
+	case strings.HasPrefix(low, "gpt-") || strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4"):
+		return "openai"
+	default:
+		return ""
+	}
+}
+
+func providerFromModelID(agent AgentKind, id string) string {
+	switch agent {
+	case AgentClaude:
+		return "anthropic"
+	case AgentCodex:
+		return "openai"
+	case AgentGemini:
+		return "google"
+	case AgentAgy:
+		return inferAgyProvider(id)
+	case AgentOpenCode, AgentPi:
+		if prov, _, ok := strings.Cut(id, "/"); ok {
+			return prov
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+func ensureModelPresent(models []AgentModelOption, id, label, provider string) []AgentModelOption {
+	for _, m := range models {
+		if m.ID == id {
+			return models
+		}
+	}
+	out := make([]AgentModelOption, 0, len(models)+1)
+	out = append(out, AgentModelOption{
+		ID:       id,
+		Label:    firstNonEmpty(label, id),
+		Provider: provider,
+		Section:  "main",
+	})
+	out = append(out, models...)
+	return out
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func agentSpecFor(kind AgentKind) (agentSpec, bool) {
+	for _, sp := range canonicalAgentSpecs {
+		if sp.kind == kind {
+			return sp, true
+		}
+	}
+	return agentSpec{}, false
+}
+
+func applyModelCapabilities(agent AgentKind, models []AgentModelOption) []AgentModelOption {
+	if len(models) == 0 {
+		return models
+	}
+	out := make([]AgentModelOption, len(models))
+	for i, m := range models {
+		m.SupportsImages = true
+		switch agent {
+		case AgentClaude:
+			m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
+			if m.DefaultEffort == "" {
+				m.DefaultEffort = EffortHigh
+			}
+		case AgentCodex:
+			m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh}
+			if m.DefaultEffort == "" {
+				m.DefaultEffort = EffortMedium
+			}
+		case AgentAgy:
+			m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
+			if m.DefaultEffort == "" {
+				m.DefaultEffort = inferAgyDefaultEffort(m.ID)
+			}
+		case AgentPi:
+			m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
+			if m.DefaultEffort == "" {
+				m.DefaultEffort = EffortMedium
+			}
+		case AgentGemini, AgentOpenCode:
+			m.EffortLevels = nil
+			m.DefaultEffort = ""
+		}
+		out[i] = m
+	}
+	return out
+}
+
+func inferAgyDefaultEffort(modelID string) EffortLevel {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	switch {
+	case strings.HasSuffix(low, "-low"):
+		return EffortLow
+	case strings.HasSuffix(low, "-medium"):
+		return EffortMedium
+	case strings.HasSuffix(low, "-max"), strings.HasSuffix(low, "-xhigh"):
+		return EffortMax
+	default:
+		return EffortHigh
+	}
+}
+
+func cloneModelSlice(in []AgentModelOption) []AgentModelOption {
+	if in == nil {
+		return []AgentModelOption{}
+	}
+	out := make([]AgentModelOption, len(in))
+	for i, m := range in {
+		if len(m.EffortLevels) > 0 {
+			m.EffortLevels = cloneSlice(m.EffortLevels)
+		} else {
+			m.EffortLevels = nil
+		}
+		out[i] = m
+	}
+	return out
+}
+
+func cloneAgentOption(in AgentOption) AgentOption {
+	in.Models = cloneModelSlice(in.Models)
+	return in
+}
+
+func cloneAgentOptions(in []AgentOption) []AgentOption {
+	out := make([]AgentOption, len(in))
+	for i, opt := range in {
+		out[i] = cloneAgentOption(opt)
+	}
+	return out
+}

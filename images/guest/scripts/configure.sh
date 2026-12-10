@@ -131,6 +131,7 @@ systemctl enable \
   repose-tmux-save.timer \
   repose-browser.socket \
   repose-novnc.socket \
+  repose-workspace.socket \
   repose-desktop-idle-check.timer \
   repose-playwright-seed.service \
   fstrim.timer \

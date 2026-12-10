@@ -296,10 +296,16 @@ type fakeMac struct {
 	kicks   int
 	healthy func() error
 	cycled  int
+	// The rollout channel (I-2064): chanPub empty is no channel key.
+	chanPub, hostID string
+	channel         []byte
+	mans            map[string][]byte // version -> manifest under /dl/
+	disconnected    map[string]bool   // versions whose hostd never reconnects
+	selftestFails   bool
 }
 
 func newFakeMac(t *testing.T, current string) *fakeMac {
-	f := &fakeMac{t: t, p: Paths{Root: t.TempDir()}, bundles: map[string][]byte{}}
+	f := &fakeMac{t: t, p: Paths{Root: t.TempDir()}, bundles: map[string][]byte{}, mans: map[string][]byte{}, disconnected: map[string]bool{}}
 	f.key, f.pub = testKey(t)
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -311,6 +317,20 @@ func newFakeMac(t *testing.T, current string) *fakeMac {
 			_, _ = fmt.Fprintf(w, `[{"tag_name":"hostd-2026.12.1","assets":[{"name":"manifest-darwin.json","browser_download_url":"%s/manifest"}]}]`, f.srv.URL)
 		case r.URL.Path == "/manifest":
 			_, _ = w.Write(f.man)
+		case r.URL.Path == "/channel":
+			if f.channel == nil {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(f.channel)
+		case strings.HasPrefix(r.URL.Path, "/dl/hostd-"):
+			v := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/dl/hostd-"), "/"+ManifestFile)
+			b, ok := f.mans[v]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(b)
 		case strings.HasPrefix(r.URL.Path, "/b/"):
 			_, _ = w.Write(f.bundles[strings.TrimPrefix(r.URL.Path, "/b/")])
 		default:
@@ -344,6 +364,7 @@ func (f *fakeMac) publish(version, launcher string) {
 	f.bundles[version] = b
 	sum := sha256.Sum256(b)
 	f.man = signed(f.t, f.key, version, f.srv.URL+"/b/"+version, fmt.Sprintf("%x", sum))
+	f.mans[version] = f.man
 }
 
 func (f *fakeMac) updater() *Updater {
@@ -353,18 +374,27 @@ func (f *fakeMac) updater() *Updater {
 			if strings.HasSuffix(name, "/hostd") && len(args) == 1 && args[0] == "version" {
 				return os.ReadFile(name) // the fake hostd's body is its answer
 			}
+			if strings.HasSuffix(name, "/hostd") && len(args) == 1 && args[0] == "selftest" {
+				if f.selftestFails {
+					return []byte("missing repose-vm"), errors.New("exit status 1")
+				}
+				return []byte("selftest ok"), nil
+			}
 			if name == "/bin/launchctl" {
 				f.kicks++
 				return nil, nil
 			}
 			return nil, fmt.Errorf("unexpected %s %v", name, args)
 		},
-		Healthy: func(context.Context) error {
+		Status: func(context.Context) (StatusAnswer, error) {
 			if f.healthy != nil {
-				return f.healthy()
+				if err := f.healthy(); err != nil {
+					return StatusAnswer{}, err
+				}
 			}
-			return nil
+			return StatusAnswer{Version: f.p.CurrentVersion(), Connected: !f.disconnected[f.p.CurrentVersion()], HostID: f.hostID}, nil
 		},
+		ChannelURL: f.srv.URL + "/channel", ChannelPubKeyPEM: f.chanPub, ManifestBase: f.srv.URL + "/dl",
 		CycleLaunchers: func(context.Context) (bool, string, error) { f.cycled++; return true, "", nil },
 		HealthWait:     1,
 	}

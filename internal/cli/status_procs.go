@@ -323,7 +323,7 @@ func guestStatusWithin(ctx context.Context, t sshTarget, slug string, have []str
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	masterAlive(ctx, t)
+	masterAliveWithin(ctx, t, min(masterProbeTimeout, budget/2))
 	g := guestStatusReadIn(ctx, t, slug, have, budget-time.Since(started))
 	if g.probeErr == "ssh_timeout" {
 		g.waited = time.Since(started)

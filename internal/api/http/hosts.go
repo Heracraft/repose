@@ -236,6 +236,9 @@ func (s *Server) listHosts(w http.ResponseWriter, r *http.Request) error {
 		if err := s.hostRoom(r, &hosts[i], row); err != nil {
 			return err
 		}
+		if err := s.hostUpdateFields(r, hosts[i].ID, row); err != nil {
+			return err
+		}
 		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, out)

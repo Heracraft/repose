@@ -150,13 +150,17 @@ func (h *Handler) pickGitHubRelay(host, owner string) (Entry, bool, string) {
 	return Entry{}, false, refusal
 }
 
-// githubOwnerOf is the owner a request to host is about.
-func githubOwnerOf(host, path string, body []byte) string {
+// githubOwnerRepoOf is the owner (lower case) and owner/repo a request to host
+// is about, or "".
+func githubOwnerRepoOf(host, path string, body []byte) (owner, repo string) {
 	if host == "github.com" {
-		return connectors.GitHubOwnerOfGitPath(path)
+		return connectors.GitHubOwnerOfGitPath(path), connectors.GitHubRepoOfGitPath(path)
 	}
-	o, _ := githubAPIOwnerRepo(path, body)
-	return strings.ToLower(o)
+	o, r := githubAPIOwnerRepo(path, body)
+	if o != "" && r != "" && connectors.ValidGitHubRepo(o+"/"+r) {
+		repo = o + "/" + r
+	}
+	return strings.ToLower(o), repo
 }
 
 // serveGitHubRelay answers one request git or gh sent to host through the
@@ -177,10 +181,10 @@ func (h *Handler) serveGitHubRelay(host string) http.HandlerFunc {
 				body = io.MultiReader(bytes.NewReader(b), r.Body)
 			}
 		}
-		owner := githubOwnerOf(host, r.URL.Path, peek)
+		owner, repo := githubOwnerRepoOf(host, r.URL.Path, peek)
 		e, ok, refusal := h.pickGitHubRelay(host, owner)
 		if !ok && refusal != "" {
-			h.githubRefuse(w, host, refusal, "")
+			h.githubRefuse(w, host, refusal, "", repo)
 			h.log.Info("github request", "event", "gh_proxy", "outcome", refusal, "duration_ms", time.Since(start).Milliseconds())
 			return
 		}
@@ -200,7 +204,7 @@ func (h *Handler) serveGitHubRelay(host string) http.HandlerFunc {
 		resp, code := h.relayDo(r.Context(), e, r.Method, r.URL.EscapedPath(), r.URL.RawQuery, r.Header, body, n, extra)
 		if code != "" {
 			h.recordFor(e.Name, code)
-			h.githubRefuse(w, host, code, e.Name)
+			h.githubRefuse(w, host, code, e.Name, repo)
 			h.log.Info("github request", "event", "gh_proxy", "connector_id", e.ID, "outcome", code, "duration_ms", time.Since(start).Milliseconds())
 			return
 		}
@@ -210,7 +214,7 @@ func (h *Handler) serveGitHubRelay(host string) http.HandlerFunc {
 			// GitHub no longer takes): its words, in the form git or gh
 			// prints.
 			h.recordFor(e.Name, pc)
-			h.githubRefuse(w, host, pc, e.Name)
+			h.githubRefuse(w, host, pc, e.Name, repo)
 			h.log.Info("github request", "event", "gh_proxy", "connector_id", e.ID, "outcome", pc, "status", resp.StatusCode, "duration_ms", time.Since(start).Milliseconds())
 			return
 		}
@@ -248,12 +252,13 @@ func proxyCode(resp *http.Response) string {
 
 // githubRefuse answers a refusal where git or gh shows it: git prints a
 // text/plain body of a failed request as "remote: ..." lines, gh prints a
-// JSON body's "message".
-func (h *Handler) githubRefuse(w http.ResponseWriter, host, code, name string) {
+// JSON body's "message". When repo is known, no_grant and grant_ended name
+// that repository's narrow scope command (DECISIONS I-2088).
+func (h *Handler) githubRefuse(w http.ResponseWriter, host, code, name, repo string) {
 	if name == "" {
 		name = "github"
 	}
-	msg := connectors.Message(code, name, "")
+	msg := connectors.GitHubRepoMessage(code, name, repo)
 	status := connectors.HTTPStatus(code)
 	if status == http.StatusUnauthorized || status == 0 {
 		status = http.StatusForbidden
@@ -267,7 +272,9 @@ func (h *Handler) githubRefuse(w http.ResponseWriter, host, code, name string) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": code, "message": msg})
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]string{"error": code, "message": msg})
 }
 
 // githubAnonymous sends the request to host from the machine's own
@@ -294,7 +301,7 @@ func (h *Handler) githubAnonymous(w http.ResponseWriter, r *http.Request, host s
 	}
 	resp, err := client.Do(out)
 	if err != nil {
-		h.githubRefuse(w, host, connectors.ErrUpstreamUnreachable, "")
+		h.githubRefuse(w, host, connectors.ErrUpstreamUnreachable, "", "")
 		return
 	}
 	defer resp.Body.Close() //nolint:errcheck // read to the end below

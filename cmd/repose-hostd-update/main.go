@@ -1,10 +1,13 @@
 // repose-hostd-update keeps repose current on a Mac (DECISIONS I-1496,
-// I-1686): launchd runs it every 30 minutes as root
-// (run.repose.hostd-update). It finds the newest hostd-<version> release
-// with a manifest-darwin.json, checks the manifest's signature against
-// the release key and the bundle against the manifest, unpacks it beside
-// the running version, makes it current, restarts hostd (no machine
-// stops) and rolls back if the new hostd does not answer. A changed
+// I-1686, I-2063, I-2064): launchd runs it every 30 minutes as root
+// (run.repose.hostd-update). It takes the version the rollout channel
+// names for this Mac (the newest hostd-<version> release with a
+// manifest-darwin.json while there is no channel), checks the manifest's
+// signature against the release key and the bundle against the manifest,
+// unpacks it beside the running version, runs its selftest, makes it
+// current, restarts hostd (no machine stops) and rolls back if the new
+// hostd does not answer with its version, or was connected to the api
+// before and does not reconnect. A changed
 // repose-vm reaches running machines by a park and a restore, only in an
 // unlocked session; otherwise at each machine's next start.
 //
@@ -21,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,9 +35,20 @@ import (
 
 func main() {
 	fs := flag.NewFlagSet("repose-hostd-update", flag.ExitOnError)
-	manifest := fs.String("manifest-url", "", "a manifest to install from instead of the newest hostd release's")
-	pubkey := fs.String("pubkey", "", "a PEM public key to check the manifest with instead of the release key (a lab's)")
-	force := fs.Bool("force", false, "install even when the manifest is not newer than the running version")
+	manifest := fs.String("manifest-url", os.Getenv("REPOSE_HOSTD_MANIFEST_URL"), "a manifest to install from instead of the rollout channel or newest hostd release")
+	pubkey := fs.String("pubkey", os.Getenv("REPOSE_RELEASE_PUBKEY_FILE"), "a PEM public key to check the manifest with instead of the release key (a lab's)")
+	channelURL := fs.String("channel-url", os.Getenv("REPOSE_HOSTD_CHANNEL_URL"), "a rollout channel URL instead of the production channel (a lab's)")
+	channelPubkey := fs.String("channel-pubkey", os.Getenv("REPOSE_CHANNEL_PUBKEY_FILE"), "a PEM public key to check the rollout channel with (a lab's)")
+	manifestBase := fs.String("manifest-base", os.Getenv("REPOSE_HOSTD_DOWNLOAD_BASE"), "a base URL for hostd-<version>/manifest-darwin.json (a lab's)")
+	releasesURL := fs.String("releases-url", os.Getenv("REPOSE_HOSTD_RELEASES_URL"), "a GitHub releases API URL (a lab's)")
+	defaultHealthWait := 0
+	if v := os.Getenv("REPOSE_HOSTD_HEALTH_WAIT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			defaultHealthWait = n
+		}
+	}
+	healthWaitSec := fs.Int("health-wait", defaultHealthWait, "seconds to wait for the restarted hostd to reconnect (0 is 300s)")
+	force := fs.Bool("force", false, "install even when current, marked bad, or under an owner hold")
 	root := fs.String("root", machost.Root, "the install's root")
 	_ = fs.Parse(os.Args[1:])
 
@@ -55,19 +70,33 @@ func main() {
 		}
 		pub = string(b)
 	}
+	chanPub := ""
+	if *channelPubkey != "" {
+		b, err := os.ReadFile(*channelPubkey)
+		if err != nil {
+			logf("failed", "err", err.Error())
+			os.Exit(1)
+		}
+		chanPub = string(b)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	defer cancel()
 	cc := control.NewClient(p.ControlSock())
 	u := &machost.Updater{
-		Paths: p, ManifestURL: *manifest, PubKeyPEM: pub, Force: *force,
+		Paths: p, ReleasesURL: *releasesURL, ManifestURL: *manifest, ManifestBase: *manifestBase,
+		PubKeyPEM: pub, ChannelURL: *channelURL, ChannelPubKeyPEM: chanPub, Force: *force,
+		HealthWait: time.Duration(*healthWaitSec) * time.Second,
 		Exec: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return exec.CommandContext(ctx, name, args...).CombinedOutput()
 		},
-		Healthy: func(ctx context.Context) error {
-			_, err := cc.Status(ctx)
-			return err
+		Status: func(ctx context.Context) (machost.StatusAnswer, error) {
+			st, err := cc.Status(ctx)
+			if err != nil {
+				return machost.StatusAnswer{}, err
+			}
+			return machost.StatusAnswer{Version: st.Version, Connected: st.Connected, HostID: st.HostID}, nil
 		},
 		CycleLaunchers: func(ctx context.Context) (bool, string, error) {
 			return cycleLaunchers(ctx, p, cc)

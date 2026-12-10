@@ -241,7 +241,33 @@ func newHostCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 	restart.Flags().BoolVarP(&restartYes, "yes", "y", false, "skip the confirmation")
 	restart.Flags().BoolVar(&restartForce, "force", false, "restart even if a machine could not be parked; it starts fresh")
 
-	root.AddCommand(add, run, list, rm, restart)
+	var holdHours int
+	var holdClear bool
+	hold := &cobra.Command{
+		Use:   "hold NAME",
+		Short: "Hold updates on a host for up to a week",
+		Long: "repose updates hostd on your hosts while machines run. hold keeps new\n" +
+			"releases off NAME for --hours (at most 168), except security releases.\n" +
+			"--clear ends the hold.",
+		Example: "  repose host hold box --hours 48\n" +
+			"  repose host hold box --clear",
+		Args: argsN(1, 1, "one NAME"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if holdClear && cmd.Flags().Changed("hours") {
+				return exitf(ExitUsage, "Pass either --hours or --clear, not both.")
+			}
+			e, err := env()
+			if err != nil {
+				return err
+			}
+			return HostHoldCmd(cmd.Context(), e, args[0], holdHours, holdClear)
+		},
+	}
+	hold.Flags().IntVar(&holdHours, "hours", 24, "how long the hold lasts, 1 to 168")
+	hold.Flags().BoolVar(&holdClear, "clear", false, "end the hold")
+	hold.Flags().BoolVar(&g.json, "json", false, "print the hold as JSON")
+
+	root.AddCommand(add, run, list, rm, restart, hold)
 	bareRuns(root, list)
 	return root
 }

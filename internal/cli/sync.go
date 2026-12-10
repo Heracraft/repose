@@ -84,6 +84,9 @@ type SyncOptions struct {
 	// the user did not see is stashed (DECISIONS I-1100).
 	KeepLaptop  []string
 	KeepMachine []string
+	// Progress, when set, receives phase relabels (Copying logins -> Syncing
+	// when checkout data travels) and upload byte progress (DECISIONS I-2084).
+	Progress *progress
 }
 
 // reusable makes the callbacks `run` builds safe to call a second time,
@@ -244,6 +247,14 @@ type SyncSummary struct {
 	// KeptMachine lists the paths where the sync kept the machine's
 	// committed version over a laptop copy unchanged since the last sync.
 	KeptMachine []string
+	// ShallowGraft is the commit grafted in .git/shallow when a tip-first
+	// shallow upload landed; ShallowTrack is origin/<branch> when it was
+	// deferred to the background history upload; PendingShallow lists
+	// shallow grafts already on the guest that still need background
+	// history (DECISIONS I-2084).
+	ShallowGraft   string
+	ShallowTrack   string
+	PendingShallow []string
 }
 
 // skipCheckout is syncGuest for a run whose guest already has a
@@ -418,6 +429,12 @@ type guestProbe struct {
 	// created says this probe made it: the machine's first sync.
 	checkout string
 	created  bool
+	// uploads maps "<sha>.part" or "<sha>.ready" in .git/repose-upload to
+	// its byte size on the guest, for zero-round-trip resume (I-2084).
+	uploads map[string]int64
+	// shallow lists commit hashes currently in .git/shallow on the guest
+	// (I-2084).
+	shallow []string
 }
 
 // syncedFP holds the shell functions every dirtiness judgement of the
@@ -517,6 +534,19 @@ git rev-parse -q --verify HEAD || true
 [ -f "$repose_synced-key" ] && tail -n +2 "$repose_synced-key" | { repose_n=0; while IFS=' ' read -r c p; do repose_n=1; if [ -n "$p" ]; then git -C "$p" cat-file -e "$c^{commit}" 2>/dev/null || exit 1; else git cat-file -e "$c^{commit}" 2>/dev/null || exit 1; fi; done; [ "$repose_n" = 1 ]; } && echo '#synchas'
 echo '#origin'
 git remote get-url origin >/dev/null 2>&1 && echo yes || true
+for repose_ud in `+guestPackUploadDir+` `+guestUntrackedUploadDir+`; do
+  if [ -d "$repose_ud" ]; then
+    for repose_uf in "$repose_ud"/*.part "$repose_ud"/*.ready; do
+      [ -f "$repose_uf" ] || continue
+      printf '#upload %%s %%s\n' "${repose_uf##*/}" "$(wc -c < "$repose_uf" | tr -d ' ')"
+    done
+  fi
+done
+if [ -f .git/shallow ]; then
+  while IFS= read -r repose_sh; do
+    [ -z "$repose_sh" ] || printf '#shallow %%s\n' "$repose_sh"
+  done < .git/shallow
+fi
 %s%s`, checkoutVar(slug, extra), checkoutCreate(slug, want, extra), checkoutReport, prefetchProbeScript, syncedFP, syncGuardFns, envPathsCheck, credsMissingScript(), markerScript())
 }
 
@@ -585,6 +615,23 @@ func parseProbe(out string) guestProbe {
 			section, sub = "#sub", rest
 			if p.subTips == nil {
 				p.subTips = map[string][]string{}
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(l, "#upload "); ok {
+			if name, szStr, ok := strings.Cut(strings.TrimSpace(rest), " "); ok {
+				if sz, err := strconv.ParseInt(strings.TrimSpace(szStr), 10, 64); err == nil && sz >= 0 {
+					if p.uploads == nil {
+						p.uploads = map[string]int64{}
+					}
+					p.uploads[name] = sz
+				}
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(l, "#shallow "); ok {
+			if c := strings.TrimSpace(rest); len(c) >= 40 {
+				p.shallow = append(p.shallow, c)
 			}
 			continue
 		}
@@ -867,7 +914,31 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 		}
 	}
 	if opts.FirstOnly && len(probe.tips) > 0 {
-		return skipCheckout(ctx, t, localRepoDir, opts, probe, wantRefs, nothingNew, branch, head, len(localDirty), len(untracked))
+		s, err := skipCheckout(ctx, t, localRepoDir, opts, probe, wantRefs, nothingNew, branch, head, len(localDirty), len(untracked))
+		if err == nil && s != nil && len(probe.shallow) > 0 {
+			s.PendingShallow = probe.shallow
+			s.ShallowTrack = track
+		}
+		return s, err
+	}
+	// If the guest has no commits yet, we are about to send checkout data
+	// (even on a re-run after a cancelled first sync where `created` was
+	// false and run.go started with "Copying logins", DECISIONS I-2084).
+	if len(probe.tips) == 0 {
+		opts.Progress.Phase("Syncing", "")
+	}
+	// When the guest is still shallow from a prior tip-first sync, bound
+	// local rev-list and bundle creation with the guest's shallow commits
+	// so bundles never assume prerequisites older than the guest's graft
+	// (DECISIONS I-2084).
+	var guestShallowFile string
+	if len(probe.shallow) > 0 {
+		if knownShallows, err := commitsKnownLocally(localRepoDir, probe.shallow); err == nil && len(knownShallows) > 0 {
+			if sf, err := writeTempShallowFile(knownShallows); err == nil {
+				guestShallowFile = sf
+				defer func() { _ = os.Remove(sf) }()
+			}
+		}
 	}
 	// A guest with its own changes is not refused here: the apply finds
 	// which of them are at paths this sync writes, against the tree as it
@@ -947,6 +1018,11 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 	if plan.active() {
 		summaryPlan = &prefetchPlan{repos: append([]prefetchRepo(nil), plan.repos...)}
 	}
+	// Staged untracked upload is reused across prefetch fallback passes.
+	var stagedUntrackedInfo stageFileInfo
+	var stagedUntrackedReady string
+	var stagedUntrackedGz bool
+
 	for {
 		revs, err := revsToSend(localRepoDir, wantRefs, probe.tips)
 		if err != nil {
@@ -954,10 +1030,14 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 		}
 		cloned := ""
 		summary := &SyncSummary{Branch: branch, Head: head, Copied: copied, Carried: carried, Checkout: probe.checkout, Created: probe.created}
+		if len(probe.shallow) > 0 {
+			summary.PendingShallow = probe.shallow
+			summary.ShallowTrack = track
+		}
 		if plan.active() && plan.resume {
 			cloned = pfSummarize(summary, summaryPlan, pfResult, subs, fetchRemote)
 		}
-		if summary.Commits, err = countRevs(localRepoDir, revs); err != nil {
+		if summary.Commits, err = countRevsShallow(localRepoDir, guestShallowFile, revs); err != nil {
 			return nil, err
 		}
 		superCommits := summary.Commits
@@ -970,17 +1050,69 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 		defer func() { _ = payload.Close(); _ = os.Remove(payload.Name()) }()
 		tw := tar.NewWriter(payload)
 
-		var bundleRefs []string
-		if superCommits > 0 {
-			bundle, err := os.CreateTemp("", "repose-bundle-*")
-			if err != nil {
-				return nil, err
+		var po applyPayloadOpts
+		var stagedPackInfo stageFileInfo
+		applyTrack := track
+
+		// On a first sync where the laptop must send the full history (no
+		// prefetch, or prefetch fetched nothing), send a shallow tip first
+		// when the pack is large and the tip is meaningfully smaller
+		// (DECISIONS I-2084).
+		var sp shallowPlan
+		useShallow := false
+		if len(probe.tips) == 0 && superCommits > 1 && (!plan.active() || plan.resume) {
+			sp, useShallow = maybePlanTipFirst(localRepoDir, slug, probe.checkout, head, track, superCommits)
+		}
+		if useShallow {
+			po.shallowGraft = sp.graft
+			summary.ShallowGraft = sp.graft
+			if !sp.includeTrack {
+				applyTrack = ""
+				summary.ShallowTrack = track
 			}
-			bundlePath := bundle.Name()
-			_ = bundle.Close()
-			defer func() { _ = os.Remove(bundlePath) }()
-			if _, err := gitCmdStdin(localRepoDir, strings.Join(revs, "\n")+"\n", "bundle", "create", "-q", bundlePath, "--stdin"); err != nil {
-				return nil, stepFailed("pack your commits for the machine (git bundle)", err, "")
+			if sp.info.size >= uploadResumeThreshold {
+				stagedPackInfo = sp.info
+			} else {
+				if err := tarAddFile(tw, "shallow.pack", sp.info.path); err != nil {
+					return nil, err
+				}
+				removeStagedFile(sp.info)
+				po.shallowPackPath = "$t/shallow.pack"
+			}
+		} else if superCommits > 0 {
+			// Include localRepoDir, head, track, and revs in the stage key
+			// so a new commit on the same branch name or a parallel test on
+			// another checkout never reuses a stale bundle (I-2084).
+			bundleScope := "bundle-" + shortStageKey(localRepoDir, slug, probe.checkout)
+			bundleKey := shortStageKey("bundle", localRepoDir, slug, probe.checkout, head, track, strings.Join(revs, "\n"))
+			bInfo, cached := lookupStagedFile(bundleScope, bundleKey)
+			var tempBundle string
+			if !cached {
+				bf, err := os.CreateTemp("", "repose-bundle-*")
+				if err != nil {
+					return nil, err
+				}
+				tempBundle = bf.Name()
+				_ = bf.Close()
+				defer func() { _ = os.Remove(tempBundle) }()
+				if err := createBundleFile(localRepoDir, guestShallowFile, revs, tempBundle); err != nil {
+					return nil, stepFailed("pack your commits for the machine (git bundle)", err, "")
+				}
+				st, err := os.Stat(tempBundle)
+				if err != nil {
+					return nil, err
+				}
+				if st.Size() >= uploadResumeThreshold {
+					bInfo, err = stageFileFromTemp(bundleScope, bundleKey, tempBundle)
+					if err != nil {
+						return nil, err
+					}
+					cached = true
+				}
+			}
+			bundlePath := tempBundle
+			if cached {
+				bundlePath = bInfo.path
 			}
 			// A ref whose commit the guest already has is left out of the
 			// bundle; fetch exactly the ones it carries.
@@ -988,14 +1120,21 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 			if err != nil {
 				return nil, stepFailed("read the bundle back", err, "")
 			}
-			bundleRefs = nil
 			for _, l := range nonEmptyLines(heads) {
 				if _, ref, ok := strings.Cut(l, " "); ok {
-					bundleRefs = append(bundleRefs, ref)
+					po.bundleRefs = append(po.bundleRefs, ref)
 				}
 			}
-			if err := tarAddFile(tw, "bundle", bundlePath); err != nil {
-				return nil, err
+			if cached && bInfo.size >= uploadResumeThreshold {
+				stagedPackInfo = bInfo
+			} else {
+				if err := tarAddFile(tw, "bundle", bundlePath); err != nil {
+					return nil, err
+				}
+				if cached {
+					removeStagedFile(bInfo)
+				}
+				po.bundlePath = "$t/bundle"
 			}
 		}
 
@@ -1016,12 +1155,20 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 			}
 		}
 		if strings.TrimSpace(stagedDiff) != "" {
-			if err := tarAddBytes(tw, "staged.diff", []byte(stagedDiff)); err != nil {
+			if gz, ok := gzipIfSmaller([]byte(stagedDiff)); ok {
+				if err := tarAddBytes(tw, "staged.diff.gz", gz); err != nil {
+					return nil, err
+				}
+			} else if err := tarAddBytes(tw, "staged.diff", []byte(stagedDiff)); err != nil {
 				return nil, err
 			}
 		}
 		if strings.TrimSpace(unstagedDiff) != "" {
-			if err := tarAddBytes(tw, "unstaged.diff", []byte(unstagedDiff)); err != nil {
+			if gz, ok := gzipIfSmaller([]byte(unstagedDiff)); ok {
+				if err := tarAddBytes(tw, "unstaged.diff.gz", gz); err != nil {
+					return nil, err
+				}
+			} else if err := tarAddBytes(tw, "unstaged.diff", []byte(unstagedDiff)); err != nil {
 				return nil, err
 			}
 		}
@@ -1090,10 +1237,36 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 		summary.SkippedDirs = skippedDirs
 		summary.SkippedCap = skippedCap
 		if len(untracked) > 0 {
-			if err := tarAddBytes(tw, "untracked.tar", untrackedTar); err != nil {
-				return nil, err
-			}
 			summary.Untracked = len(untracked)
+			uData := untrackedTar
+			uGz := false
+			if gz, ok := gzipIfSmaller(untrackedTar); ok {
+				uData = gz
+				uGz = true
+			}
+			if int64(len(uData)) >= uploadResumeThreshold {
+				stagedUntrackedGz = uGz
+				if stagedUntrackedReady == "" {
+					uSum := sha256.Sum256(uData)
+					uScope := "untracked-" + shortStageKey(localRepoDir, slug, probe.checkout)
+					uKey := shortStageKey("untracked", localRepoDir, slug, probe.checkout, hex.EncodeToString(uSum[:]))
+					uInfo, err := prepareStagedFile(uScope, uKey, func(tmpPath string) error {
+						return os.WriteFile(tmpPath, uData, 0o600)
+					})
+					if err != nil {
+						return nil, err
+					}
+					stagedUntrackedInfo = uInfo
+				}
+			} else if uGz {
+				if err := tarAddBytes(tw, "untracked.tar.gz", uData); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := tarAddBytes(tw, "untracked.tar", uData); err != nil {
+					return nil, err
+				}
+			}
 		}
 		carryScript := ""
 		if carry != nil {
@@ -1139,8 +1312,10 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 		}
 
 		endPrep()
+		var inlineSize int64
 		if st, err := payload.Stat(); err == nil {
-			timingf("sync payload %dB commits=%d", st.Size(), summary.Commits)
+			inlineSize = st.Size()
+			timingf("sync payload %dB commits=%d", inlineSize+stagedPackInfo.size+stagedUntrackedInfo.size, summary.Commits)
 		}
 		subsClean := superOps == ""
 		for _, s := range subs {
@@ -1178,6 +1353,7 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 			}
 		}
 		var script string
+		usedStagedUpload := false
 		if summary.Unchanged || summary.GuestAhead {
 			// Nothing the apply would change: the guest's tree is what the
 			// last sync left, and the laptop sends exactly what it sent then
@@ -1197,11 +1373,45 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 			}
 			script += carryScript + applyMark("carry")
 		} else {
+			// Repo data is travelling: make sure the phase says Syncing
+			// rather than Copying logins (DECISIONS I-2084).
+			opts.Progress.Phase("Syncing", "")
+			totalBytes := inlineSize + stagedPackInfo.size
+			if stagedUntrackedReady == "" {
+				totalBytes += stagedUntrackedInfo.size
+			}
+			if totalBytes > 0 {
+				verbosef("sync payload %s, %d %s", humanBytes(totalBytes), summary.Commits, plural(summary.Commits, "commit", "commits"))
+			}
+			if stagedPackInfo.path != "" {
+				readyRel, err := uploadStagedFile(ctx, t, probe.checkout, guestPackUploadDir, stagedPackInfo, knownStagedOffset(probe.uploads, stagedPackInfo), opts.Progress)
+				if err != nil {
+					return nil, stepFailed("sync your checkout to the machine", err, "")
+				}
+				usedStagedUpload = true
+				if useShallow {
+					po.shallowPackPath = "$PWD/" + readyRel
+				} else {
+					po.bundlePath = "$PWD/" + readyRel
+				}
+			}
+			if stagedUntrackedInfo.path != "" && stagedUntrackedReady == "" {
+				readyRel, err := uploadStagedFile(ctx, t, probe.checkout, guestUntrackedUploadDir, stagedUntrackedInfo, knownStagedOffset(probe.uploads, stagedUntrackedInfo), opts.Progress)
+				if err != nil {
+					return nil, stepFailed("sync your checkout to the machine", err, "")
+				}
+				usedStagedUpload = true
+				stagedUntrackedReady = readyRel
+			}
+			if stagedUntrackedReady != "" {
+				po.untrackedPath = "$PWD/" + stagedUntrackedReady
+				po.untrackedGzipped = stagedUntrackedGz
+			}
 			// The key is cleared before the checkout is touched and written
 			// once the apply has finished, so a sync that stopped half way
 			// never matches.
-			script = applyScript(probe.checkout, head, branch, track, bundleRefs, len(bundleRefs) > 0, opts, probe, subScript+superOps) + envScript + recordSyncedScriptFor(len(opts.KeepMachine) > 0) + applyMark("record") + applyCarryJoinHere + freshShellScript(slug, probe) +
-				fmt.Sprintf("printf '%%s\\n' %s > \"$repose_synced-key\"\n", syncedKeyLines(syncKey, head, track, subs))
+			script = applyScript(probe.checkout, head, branch, applyTrack, po, opts, probe, subScript+superOps) + envScript + recordSyncedScriptFor(len(opts.KeepMachine) > 0) + applyMark("record") + applyCarryJoinHere + freshShellScript(slug, probe) +
+				fmt.Sprintf("printf '%%s\\n' %s > \"$repose_synced-key\"\n", syncedKeyLines(syncKey, head, applyTrack, subs))
 			// After the overlap check, before anything touches the checkout:
 			// the stash and the merge below need the identity the git part
 			// carries, and a refused sync copies nothing.
@@ -1213,7 +1423,7 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 				for i, sb := range subs {
 					subBundles[i] = !sb.Shallow && sb.commits > 0
 				}
-				script = strings.Replace(script, applyUnpack, prefetchStartScript(plan)+prefetchUnpackScript(plan)+prefetchJoinScript(plan, carryScript, len(bundleRefs) > 0, subBundles), 1)
+				script = strings.Replace(script, applyUnpack, prefetchStartScript(plan)+prefetchUnpackScript(plan)+prefetchJoinScript(plan, carryScript, len(po.bundleRefs) > 0, po.bundlePath, po.shallowPackPath != "", subBundles), 1)
 				script = strings.Replace(script, applyCarryHere, ": > \"$repose_synced-key\"\n", 1)
 				if carryScript != "" {
 					script = strings.Replace(script, applyCarryJoinHere, prefetchCarryJoin+applyMark("carry"), 1)
@@ -1221,9 +1431,13 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 			} else {
 				script = strings.Replace(script, applyCarryHere, carryScript+applyMark("carry")+": > \"$repose_synced-key\"\n", 1)
 			}
-			script += prefetchEndScript(plan) + applyMark("end")
+			script += uploadCleanupScript + prefetchEndScript(plan) + applyMark("end")
 		}
-		res, err := runSSH(ctx, t, script, payload)
+		var stdinReader io.Reader = payload
+		if !usedStagedUpload && !summary.Unchanged && !summary.GuestAhead {
+			stdinReader = newUploadProgressReader(payload, 0, inlineSize, opts.Progress)
+		}
+		res, err := runSSH(ctx, t, script, stdinReader)
 		if err != nil {
 			if se, ok := err.(*sshError); ok && strings.Contains(se.Stderr, carryFailed) {
 				return nil, stepFailed("copy your tool logins to the machine", err, "")
@@ -1338,6 +1552,7 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 				return nil, err
 			}
 			pfResult.needPayload = false
+			opts.Progress.ClearUpload()
 			endPrep = timeSpan("sync payload build")
 			continue
 		}
@@ -1361,12 +1576,15 @@ func syncGuestSteps(ctx context.Context, t sshTarget, localRepoDir, slug string,
 				return nil, err
 			}
 			plan.resume = true
+			opts.Progress.ClearUpload()
 			endPrep = timeSpan("sync payload build")
 			continue
 		}
 		if plan.active() && !plan.resume {
 			pfSummarize(summary, summaryPlan, pfResult, subs, fetchRemote)
 		}
+		removeStagedFile(stagedPackInfo)
+		removeStagedFile(stagedUntrackedInfo)
 		return summary, nil
 	}
 }
@@ -1404,13 +1622,30 @@ func revsToSend(localRepoDir string, wantRefs, tips []string) ([]string, error) 
 }
 
 func countRevs(localRepoDir string, revs []string) (int, error) {
-	out, err := gitCmdStdin(localRepoDir, strings.Join(revs, "\n")+"\n", "rev-list", "--count", "--stdin")
+	return countRevsShallow(localRepoDir, "", revs)
+}
+
+func countRevsShallow(localRepoDir, shallowFile string, revs []string) (int, error) {
+	args := []string{"rev-list", "--count", "--stdin"}
+	if shallowFile != "" {
+		args = append([]string{"--shallow-file", shallowFile}, args...)
+	}
+	out, err := gitCmdStdin(localRepoDir, strings.Join(revs, "\n")+"\n", args...)
 	if err != nil {
 		return 0, stepFailed("count the commits to send", err, "")
 	}
 	n := 0
 	_, _ = fmt.Sscanf(strings.TrimSpace(out), "%d", &n)
 	return n, nil
+}
+
+func createBundleFile(localRepoDir, shallowFile string, revs []string, dstPath string) error {
+	args := []string{"bundle", "create", "-q", dstPath, "--stdin"}
+	if shallowFile != "" {
+		args = append([]string{"--shallow-file", shallowFile}, args...)
+	}
+	_, err := gitCmdStdin(localRepoDir, strings.Join(revs, "\n")+"\n", args...)
+	return err
 }
 
 func countCommitsToSend(localRepoDir string, wantRefs, tips []string) (int, error) {
@@ -1547,27 +1782,49 @@ while IFS= read -r l || [ -n "$l" ]; do printf '%s%%s
 `, shQuote(carryFailed), carryLinePrefix), nil
 }
 
+// applyPayloadOpts names where the apply script finds the superproject's
+// objects (inline tar or resumable staged upload, git bundle or tip-first
+// shallow pack) and untracked files (I-2084).
+type applyPayloadOpts struct {
+	bundleRefs       []string
+	bundlePath       string // "$t/bundle" or "$PWD/.git/repose-upload/pack/<sha>.ready"
+	shallowPackPath  string // "$t/shallow.pack" or "$PWD/.git/repose-upload/pack/<sha>.ready"
+	shallowGraft     string
+	untrackedPath    string // "$PWD/.git/repose-upload/untracked/<sha>.ready" when staged
+	untrackedGzipped bool
+}
+
 // applyScript is the second round trip: unpack the payload, unbundle the
-// bundle, decide between a fast-forward, staying on the guest's branch and a
-// merge commit, refuse if both sides changed a file since the last sync,
-// refuse if the guest changed a path the sync writes, set the last
-// sync's own changes (or, if asked, all of the guest's) aside, move the
-// refs, check out, and lay the staged and unstaged diffs and the
-// untracked files on top. The guest's other changes stay where they are.
-func applyScript(dir, head, branch, track string, bundleRefs []string, hasBundle bool, opts SyncOptions, probe guestProbe, subScript string) string {
+// bundle (or index a tip-first shallow pack), decide between a fast-forward,
+// staying on the guest's branch and a merge commit, refuse if both sides
+// changed a file since the last sync, refuse if the guest changed a path
+// the sync writes, set the last sync's own changes (or, if asked, all of
+// the guest's) aside, move the refs, check out, and lay the staged and
+// unstaged diffs and the untracked files on top. The guest's other changes
+// stay where they are.
+func applyScript(dir, head, branch, track string, po applyPayloadOpts, opts SyncOptions, probe guestProbe, subScript string) string {
 	var b strings.Builder
 	_, _ = fmt.Fprintf(&b, "set -e\n%scd %s\n", applyMarkFn, homeShell(dir))
 	b.WriteString(syncedFP)
 	b.WriteString(syncGuardFns)
 	b.WriteString(applyUnpack)
-	if hasBundle {
+	if po.shallowPackPath != "" {
+		// Tip-first shallow pack (I-2084): index the tip objects and record
+		// the shallow graft before checking out HEAD.
+		_, _ = fmt.Fprintf(&b, "git index-pack --stdin --fix-thin < \"%s\" >/dev/null\n", po.shallowPackPath)
+		_, _ = fmt.Fprintf(&b, "printf '%%s\\n' %s > .git/shallow\n", shQuote(po.shallowGraft))
+	} else if len(po.bundleRefs) > 0 {
 		// Objects only: no ref moves and the tree is untouched, so the
 		// overlap check below can read the commit it would check out.
 		// Unbundled, not fetched: a fetch's connectivity check enumerates
 		// every promisor object of a blobless checkout (I-714), 17 s for
 		// cpython's history, and the bundle's prerequisites are checked
 		// either way.
-		_, _ = fmt.Fprintf(&b, "git bundle unbundle \"$t/bundle\" %s >/dev/null\n", strings.Join(bundleRefs, " "))
+		bp := po.bundlePath
+		if bp == "" {
+			bp = "$t/bundle"
+		}
+		_, _ = fmt.Fprintf(&b, "git bundle unbundle \"%s\" %s >/dev/null\n", bp, strings.Join(po.bundleRefs, " "))
 	}
 	// A merge, rebase, cherry-pick, revert, am or bisect of the guest's
 	// own in progress: nothing the sync does can keep it (a stash cannot
@@ -1744,8 +2001,8 @@ repose_prune_kept "$repose_target"
 	// copy, which has not changed since the last sync) is left out of the
 	// diffs and the untracked tar (I-1976).
 	b.WriteString("repose_kx=()\nif [ -s \"$t/keepc\" ]; then while IFS= read -r -d '' repose_p; do repose_kx+=(\"--exclude=$(printf '%s' \"$repose_p\" | sed 's/[][*?\\\\]/\\\\&/g')\"); done < \"$t/keepc\"; fi\n")
-	b.WriteString("if [ -s \"$t/staged.diff\" ]; then git apply --index \"${repose_kx[@]}\" \"$t/staged.diff\"; fi\n")
-	b.WriteString("if [ -s \"$t/unstaged.diff\" ]; then git apply \"${repose_kx[@]}\" \"$t/unstaged.diff\"; fi\n")
+	b.WriteString("if [ -s \"$t/staged.diff.gz\" ]; then gzip -dc \"$t/staged.diff.gz\" | git apply --index \"${repose_kx[@]}\"; elif [ -s \"$t/staged.diff\" ]; then git apply --index \"${repose_kx[@]}\" \"$t/staged.diff\"; fi\n")
+	b.WriteString("if [ -s \"$t/unstaged.diff.gz\" ]; then gzip -dc \"$t/unstaged.diff.gz\" | git apply \"${repose_kx[@]}\"; elif [ -s \"$t/unstaged.diff\" ]; then git apply \"${repose_kx[@]}\" \"$t/unstaged.diff\"; fi\n")
 	b.WriteString("repose_unstage_rewound\n")
 	// Submodules after the superproject's diffs (a new one's .gitmodules
 	// entry is among them) and before the untracked tar, which holds
@@ -1753,7 +2010,15 @@ repose_prune_kept "$repose_target"
 	b.WriteString(applyMark("diffs"))
 	b.WriteString(subScript)
 	b.WriteString(applyMark("submodules"))
-	b.WriteString("if [ -f \"$t/untracked.tar\" ]; then if [ -s \"$t/keepc\" ]; then tr '\\0' '\\n' < \"$t/keepc\" | tar -x -f \"$t/untracked.tar\" --anchored --no-wildcards -X -; else tar -x -f \"$t/untracked.tar\"; fi; fi\n")
+	if po.untrackedPath != "" {
+		zFlag := ""
+		if po.untrackedGzipped {
+			zFlag = "-z "
+		}
+		_, _ = fmt.Fprintf(&b, "if [ -f \"%[1]s\" ]; then if [ -s \"$t/keepc\" ]; then tr '\\0' '\\n' < \"$t/keepc\" | tar -x %[2]s-f \"%[1]s\" --anchored --no-wildcards -X -; else tar -x %[2]s-f \"%[1]s\"; fi; fi\n", po.untrackedPath, zFlag)
+	} else {
+		b.WriteString("if [ -f \"$t/untracked.tar.gz\" ]; then if [ -s \"$t/keepc\" ]; then tr '\\0' '\\n' < \"$t/keepc\" | tar -x -z -f \"$t/untracked.tar.gz\" --anchored --no-wildcards -X -; else tar -x -z -f \"$t/untracked.tar.gz\"; fi; elif [ -f \"$t/untracked.tar\" ]; then if [ -s \"$t/keepc\" ]; then tr '\\0' '\\n' < \"$t/keepc\" | tar -x -f \"$t/untracked.tar\" --anchored --no-wildcards -X -; else tar -x -f \"$t/untracked.tar\"; fi; fi\n")
+	}
 	return b.String()
 }
 

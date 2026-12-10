@@ -11,8 +11,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/heracraft/repose/internal/hostrollout"
 )
 
 // ReleasesURL is where the updater finds the newest hostd-<version>
@@ -27,36 +31,61 @@ func ManifestURL(version string) string {
 	return ReleaseDownload + "/hostd-" + version + "/" + ManifestFile
 }
 
-// Updater is repose-hostd-update on a Mac (DECISIONS I-1496, I-1686):
-// the newest signed bundle is unpacked beside the running one, checked,
-// and made current by one rename of a symlink; hostd restarts and every
-// machine keeps running, since each VM is its own launchd job. A
-// launcher that changed reaches a running machine by a park and a
-// restore, and only in an unlocked session (I-1662); otherwise at the
-// machine's next start. A hostd that does not answer within HealthWait
-// is rolled back.
+// ChannelURL is the rollout channel the api serves (DECISIONS I-2064).
+const ChannelURL = "https://api.repose.run/v1/public/hostd-channel"
+
+// Updater is repose-hostd-update on a Mac (DECISIONS I-1496, I-1686,
+// I-2063, I-2064): the version the rollout channel names for this host
+// (or, with no channel, the newest signed release) is unpacked beside the
+// running one, checked, selftested, and made current by one rename of a
+// symlink; hostd restarts and every machine keeps running, since each VM
+// is its own launchd job. A launcher that changed reaches a running
+// machine by a park and a restore, and only in an unlocked session
+// (I-1662); otherwise at the machine's next start. A hostd that does not
+// answer with the new version within HealthWait, or that was connected to
+// the api before and is not again, is rolled back and its version marked
+// bad. The rules are internal/hostrollout's; the state files are the
+// Linux updater's (seq, floor, bad, hold, last-result.json, channel.json).
 type Updater struct {
 	Paths       Paths
 	ReleasesURL string // "" is ReleasesURL
-	ManifestURL string // a manifest to use instead of the releases lookup (a lab's)
-	PubKeyPEM   string // "" is ReleasePubKeyPEM
-	Force       bool   // install even when not newer
-	HTTP        *http.Client
-	// Exec runs a command and returns its combined output.
+	ManifestURL string // a manifest to use instead of the channel or the releases lookup (a lab's)
+	// ManifestBase is where hostd-<version>/manifest-darwin.json is found
+	// for the version the channel names; "" is ReleaseDownload.
+	ManifestBase string
+	PubKeyPEM    string // "" is ReleasePubKeyPEM
+	// ChannelURL and ChannelPubKeyPEM are the rollout channel; "" is
+	// ChannelURL and hostrollout.ChannelPubKeyPEM. With no channel key the
+	// updater takes the newest release, as before I-2064.
+	ChannelURL       string
+	ChannelPubKeyPEM string
+	Force            bool // install even when not newer, a bad version, or under a hold
+	HTTP             *http.Client
+	// Exec runs a command and returns its combined output and error.
 	Exec func(ctx context.Context, name string, args ...string) ([]byte, error)
-	// Healthy is nil once the restarted hostd answers on its socket.
-	Healthy func(ctx context.Context) error
+	// Status is the running hostd's answer: its version, whether it holds
+	// its stream to the api, and its host id. An error is no answer.
+	Status func(ctx context.Context) (StatusAnswer, error)
 	// CycleLaunchers parks and restores every running machine, so each
 	// runs the new repose-vm; it returns false with a reason when the
 	// session cannot restore (locked, nobody logged in).
 	CycleLaunchers func(ctx context.Context) (bool, string, error)
-	HealthWait     time.Duration // "" is 60 s
+	HealthWait     time.Duration // 0 is 5 minutes
+	HealthStable   time.Duration // sustained healthy re-check delay; 0 defaults to 5s when HealthWait >= 15s (or 0)
+	Now            func() time.Time
 	Log            func(event string, kv ...any)
+}
+
+// StatusAnswer is what the update reads from `hostd status`.
+type StatusAnswer struct {
+	Version   string
+	Connected bool
+	HostID    string
 }
 
 // ErrRolledBack is an update whose hostd did not come up; the previous
 // version is current again.
-var ErrRolledBack = errors.New("the new hostd did not answer; the previous version is current again")
+var ErrRolledBack = errors.New("the new hostd did not answer or did not reconnect; the previous version is current again")
 
 func (u *Updater) log(event string, kv ...any) {
 	if u.Log != nil {
@@ -82,15 +111,33 @@ func (p Paths) currentDir() string {
 	return filepath.Base(t)
 }
 
-// Run is one update pass. nil when the Mac is current or was updated.
+// Run is one update pass. nil when the Mac is current, was updated, or
+// the channel says to wait.
 func (u *Updater) Run(ctx context.Context) error {
-	m, err := u.manifest(ctx)
+	if err := os.MkdirAll(u.Paths.UpdateState(), 0o700); err != nil {
+		return err
+	}
+	lockFile, err := os.OpenFile(filepath.Join(u.Paths.UpdateState(), "lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
+	defer func() { _ = lockFile.Close() }()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			u.log("locked")
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+
 	cur := u.Paths.CurrentVersion()
-	if !u.Force && cur != "" && CompareVersions(m.Version, cur) <= 0 {
-		u.log("current", "version", cur, "newest", m.Version)
+	m, down, err := u.pick(ctx, cur)
+	if err != nil || m == nil {
+		return err
+	}
+	if !u.Force && u.bad()[m.Version] {
+		u.log("bad_version", "version", m.Version)
 		return nil
 	}
 	if err := os.MkdirAll(u.Paths.Versions(), 0o755); err != nil {
@@ -110,16 +157,37 @@ func (u *Updater) Run(ctx context.Context) error {
 	v, err := ExtractBundle(f, staged)
 	_ = f.Close()
 	if err != nil {
+		_ = os.RemoveAll(staged)
+		u.markBad(m.Version)
+		u.result("selftest_failed", m.Version, cur)
 		return err
 	}
 	if v != m.Version {
 		_ = os.RemoveAll(staged)
+		u.markBad(m.Version)
+		u.result("selftest_failed", m.Version, cur)
 		return fmt.Errorf("the bundle says %s, the manifest %s", v, m.Version)
 	}
-	out, err := u.Exec(ctx, filepath.Join(staged, "bin", "hostd"), "version")
+	newHostd := filepath.Join(staged, "bin", "hostd")
+	out, err := u.Exec(ctx, newHostd, "version")
 	if got := strings.TrimSpace(string(out)); err != nil || got != "hostd "+m.Version {
 		_ = os.RemoveAll(staged)
+		u.markBad(m.Version)
+		u.result("selftest_failed", m.Version, cur)
 		return fmt.Errorf("the bundle's hostd answers %q, not hostd %s", got, m.Version)
+	}
+	// The new hostd checks what it needs from this Mac before it replaces
+	// the running one (I-2063). Exit 2 is a hostd older than selftest.
+	if out, err := u.Exec(ctx, newHostd, "selftest"); err != nil {
+		var ee interface{ ExitCode() int }
+		if errors.As(err, &ee) && ee.ExitCode() == 2 {
+			u.log("selftest_absent", "version", m.Version)
+		} else {
+			_ = os.RemoveAll(staged)
+			u.markBad(m.Version)
+			u.result("selftest_failed", m.Version, cur)
+			return fmt.Errorf("the bundle's hostd selftest failed: %s", strings.TrimSpace(string(out)))
+		}
 	}
 	dest := u.Paths.Version(m.Version)
 	if _, err := os.Stat(dest); err == nil {
@@ -134,19 +202,35 @@ func (u *Updater) Run(ctx context.Context) error {
 	if err := os.Rename(staged, dest); err != nil {
 		return err
 	}
+	wasConnected := false
+	if u.Status != nil {
+		if st, err := u.Status(ctx); err == nil {
+			wasConnected = st.Connected
+		}
+	}
 	prev := u.Paths.currentDir()
 	prevLauncher, _ := FileSHA256(u.Paths.Bin("repose-vm"))
 	if err := u.swap(filepath.Base(dest)); err != nil {
 		return err
 	}
 	u.log("swapped", "from", prev, "to", m.Version)
-	if err := u.restartHostd(ctx); err != nil || u.waitHealthy(ctx) != nil {
+	restartErr := u.restartHostd(ctx)
+	if restartErr == nil {
+		restartErr = u.waitHealthy(ctx, m.Version, wasConnected)
+	}
+	if restartErr != nil {
+		u.markBad(m.Version)
+		u.result("rolled_back", m.Version, cur)
 		if prev == "" {
-			return fmt.Errorf("the new hostd did not answer: %v", err)
+			_ = os.RemoveAll(dest)
+			return fmt.Errorf("the new hostd did not answer: %w", restartErr)
 		}
 		_ = u.swap(prev)
 		_ = u.restartHostd(ctx)
-		u.log("rolled_back", "to", prev)
+		if filepath.Base(dest) != prev {
+			_ = os.RemoveAll(dest)
+		}
+		u.log("rolled_back", "to", prev, "from", m.Version, "connected_before", wasConnected)
 		return ErrRolledBack
 	}
 	newLauncher, _ := FileSHA256(u.Paths.Bin("repose-vm"))
@@ -162,8 +246,235 @@ func (u *Updater) Run(ctx context.Context) error {
 		}
 	}
 	u.prune(filepath.Base(dest), prev)
-	u.log("updated", "version", m.Version)
+	u.result("updated", m.Version, cur)
+	dir := "up"
+	if down {
+		dir = "down"
+	}
+	u.log("updated", "version", m.Version, "direction", dir)
 	return nil
+}
+
+// pick is the manifest to install, nil for nothing to do, and whether it
+// moves the Mac back: the lab's manifest, the channel's word, or the
+// newest release.
+func (u *Updater) pick(ctx context.Context, cur string) (*Manifest, bool, error) {
+	if u.ManifestURL != "" {
+		m, err := u.manifestAt(ctx, u.ManifestURL)
+		if err != nil {
+			return nil, false, err
+		}
+		return u.forward(m, cur), false, nil
+	}
+	if pub := u.channelPub(); pub != "" {
+		c, raw, ok, err := u.channel(ctx, pub)
+		if errors.Is(err, errNothing) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if ok {
+			return u.fromChannel(ctx, c, raw, cur)
+		}
+	}
+	if !u.Force && cur != "" {
+		now := time.Now()
+		if u.Now != nil {
+			now = u.Now()
+		}
+		if h := u.hold(); !h.IsZero() && now.Before(h) {
+			u.log("held", "version", cur, "until", h.Unix())
+			return nil, false, nil
+		}
+	}
+	m, err := u.manifest(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	return u.forward(m, cur), false, nil
+}
+
+// forward is m when it is newer than cur (or forced), else nil.
+func (u *Updater) forward(m Manifest, cur string) *Manifest {
+	if !u.Force && cur != "" && CompareVersions(m.Version, cur) <= 0 {
+		u.log("current", "version", cur, "newest", m.Version)
+		return nil
+	}
+	return &m
+}
+
+func (u *Updater) channelPub() string {
+	if u.ChannelPubKeyPEM != "" {
+		return u.ChannelPubKeyPEM
+	}
+	return hostrollout.ChannelPubKeyPEM
+}
+
+// channel fetches and verifies the channel. ok is false when the api
+// serves none (404) and none is kept: the newest release is used, as
+// before I-2064. A channel that cannot be fetched uses the kept one, or
+// waits for the next run. The kept file is persisted only after seq
+// checks pass in fromChannel so a replayed older channel never clobbers
+// the kept newer one.
+func (u *Updater) channel(ctx context.Context, pub string) (hostrollout.Channel, []byte, bool, error) {
+	kept := filepath.Join(u.Paths.UpdateState(), "channel.json")
+	url := u.ChannelURL
+	if url == "" {
+		url = ChannelURL
+	}
+	b, code, err := u.get(ctx, url, 64<<10)
+	if err != nil {
+		k, kerr := os.ReadFile(kept)
+		switch {
+		case kerr == nil:
+			u.log("channel_fetch_failed", "status", code, "using", "kept")
+			b = k
+		case code == http.StatusNotFound:
+			u.log("no_channel", "status", code)
+			return hostrollout.Channel{}, nil, false, nil
+		default:
+			u.log("channel_fetch_failed", "status", code)
+			return hostrollout.Channel{}, nil, false, errNothing
+		}
+	}
+	c, err := hostrollout.Parse(b, pub)
+	if err != nil {
+		return hostrollout.Channel{}, nil, false, err
+	}
+	return c, b, true, nil
+}
+
+// errNothing ends a run that has nothing to act on without failing it.
+var errNothing = errors.New("nothing to do")
+
+func (u *Updater) hostID(ctx context.Context) string {
+	if b, err := os.ReadFile(filepath.Join(u.Paths.State(), "host.json")); err == nil {
+		var h struct {
+			HostID string `json:"host_id"`
+		}
+		if json.Unmarshal(b, &h) == nil && h.HostID != "" {
+			return h.HostID
+		}
+	}
+	if u.Status != nil {
+		if st, err := u.Status(ctx); err == nil && st.HostID != "" {
+			return st.HostID
+		}
+	}
+	return ""
+}
+
+func (u *Updater) fromChannel(ctx context.Context, c hostrollout.Channel, raw []byte, cur string) (*Manifest, bool, error) {
+	l := hostrollout.Local{Bad: u.bad(), HoldUntil: u.hold()}
+	l.Seq, _ = strconv.ParseInt(u.readState("seq"), 10, 64)
+	if f := u.readState("floor"); hostrollout.ValidVersion(f) {
+		l.Floor = f
+	}
+	hostID := u.hostID(ctx)
+	now := time.Now()
+	if u.Now != nil {
+		now = u.Now()
+	}
+	d := hostrollout.Decide(c, hostID, cur, l, now, u.Force)
+	if d.Event != "stale_seq" {
+		if len(raw) > 0 {
+			u.writeStateBytes("channel.json", raw)
+		}
+		u.writeState("seq", strconv.FormatInt(d.Seq, 10))
+		u.writeState("floor", d.Floor)
+	}
+	u.log("channel_verified", "seq", c.Seq, "target", c.Target, "percent", c.Percent, "previous", c.Previous)
+	if d.Want == "" {
+		loggedVer := cur
+		if d.Event == "bad_version" || d.Event == "held" || d.Event == "below_floor" {
+			want := c.Previous
+			if !c.Halt && hostrollout.Bucket(hostID) < c.Percent {
+				want = c.Target
+			}
+			loggedVer = want
+		}
+		u.log(d.Event, "version", loggedVer, "bucket", hostrollout.Bucket(hostID))
+		return nil, false, nil
+	}
+	base := u.ManifestBase
+	if base == "" {
+		base = ReleaseDownload
+	}
+	m, err := u.manifestAt(ctx, base+"/hostd-"+d.Want+"/"+ManifestFile)
+	if err != nil {
+		return nil, false, err
+	}
+	if m.Version != d.Want {
+		return nil, false, fmt.Errorf("the manifest for %s says %s", d.Want, m.Version)
+	}
+	u.log("channel_names", "version", d.Want, "bucket", hostrollout.Bucket(hostID))
+	return &m, d.Downgrade, nil
+}
+
+func (u *Updater) readState(name string) string {
+	b, err := os.ReadFile(filepath.Join(u.Paths.UpdateState(), name))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func (u *Updater) writeState(name, v string) {
+	u.writeStateBytes(name, []byte(v+"\n"))
+}
+
+func (u *Updater) writeStateBytes(name string, b []byte) {
+	if err := os.MkdirAll(u.Paths.UpdateState(), 0o700); err != nil {
+		u.log("state_write_failed", "file", name, "err", err.Error())
+		return
+	}
+	if err := writeFile(filepath.Join(u.Paths.UpdateState(), name), b); err != nil {
+		u.log("state_write_failed", "file", name, "err", err.Error())
+	}
+}
+
+func writeFile(p string, b []byte) error {
+	if err := os.WriteFile(p+".tmp", b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(p+".tmp", p)
+}
+
+// bad is the versions this Mac rolled back from.
+func (u *Updater) bad() map[string]bool {
+	m := map[string]bool{}
+	for _, l := range strings.Split(u.readState("bad"), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			m[l] = true
+		}
+	}
+	return m
+}
+
+func (u *Updater) markBad(v string) {
+	b := u.bad()
+	b[v] = true
+	var vs []string
+	for k := range b {
+		vs = append(vs, k)
+	}
+	u.writeState("bad", strings.Join(vs, "\n"))
+}
+
+// hold is the owner's hold hostd wrote (DECISIONS I-2066).
+func (u *Updater) hold() time.Time {
+	n, err := strconv.ParseInt(u.readState("hold"), 10, 64)
+	if err != nil || n <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(n, 0)
+}
+
+// result writes last-result.json, which hostd reports in its Hello.
+func (u *Updater) result(outcome, version, from string) {
+	b, _ := json.Marshal(map[string]any{"outcome": outcome, "version": version, "from": from, "at": time.Now().Unix()})
+	u.writeState("last-result.json", string(b))
 }
 
 // swap points current at versions/<dir> with one rename.
@@ -187,21 +498,47 @@ func (u *Updater) restartHostd(ctx context.Context) error {
 	return err
 }
 
-func (u *Updater) waitHealthy(ctx context.Context) error {
-	if u.Healthy == nil {
+// waitHealthy waits for the restarted hostd to answer with version and,
+// when the old one held its stream to the api, to hold it again stably.
+func (u *Updater) waitHealthy(ctx context.Context, version string, connected bool) error {
+	if u.Status == nil {
 		return nil
 	}
 	wait := u.HealthWait
 	if wait == 0 {
-		wait = 60 * time.Second
+		wait = 5 * time.Minute
+	}
+	stable := u.HealthStable
+	if stable == 0 && wait >= 15*time.Second {
+		stable = 5 * time.Second
 	}
 	deadline := time.Now().Add(wait)
+	var firstOK time.Time
 	for {
-		err := u.Healthy(ctx)
+		st, err := u.Status(ctx)
+		if err == nil && st.Version != version {
+			err = fmt.Errorf("hostd answers %s", st.Version)
+		}
+		if err == nil && connected && !st.Connected {
+			err = errors.New("hostd is not connected to the api")
+		}
 		if err == nil {
-			return nil
+			if stable <= 0 {
+				return nil
+			}
+			if firstOK.IsZero() {
+				firstOK = time.Now()
+			} else if time.Since(firstOK) >= stable {
+				return nil
+			}
+		} else {
+			firstOK = time.Time{}
 		}
 		if time.Now().After(deadline) {
+			if err == nil {
+				err = errors.New("hostd did not stay healthy long enough")
+			}
+			u.log("health_failed", "version", version, "connected_before", connected, "err", err.Error())
 			return err
 		}
 		select {
@@ -300,11 +637,20 @@ func (u *Updater) manifest(ctx context.Context) (Manifest, error) {
 	if err != nil {
 		return Manifest{}, err
 	}
-	if err := os.MkdirAll(u.Paths.UpdateState(), 0o700); err == nil {
+	if err := os.MkdirAll(u.Paths.UpdateState(), 0o700); err == nil && u.ManifestURL == "" {
 		_ = os.WriteFile(kept+".tmp", b, 0o600)
 		_ = os.Rename(kept+".tmp", kept)
 	}
 	return m, nil
+}
+
+// manifestAt fetches and verifies the manifest at url.
+func (u *Updater) manifestAt(ctx context.Context, url string) (Manifest, error) {
+	b, _, err := u.get(ctx, url, 1<<20)
+	if err != nil {
+		return Manifest{}, err
+	}
+	return ParseManifest(b, u.pub())
 }
 
 // NewestManifestURL picks, from GitHub's releases list, the newest
@@ -340,22 +686,43 @@ func NewestManifestURL(releases []byte) (string, error) {
 	return url, nil
 }
 
-// fetch downloads a to dest and checks its SHA-256.
+// fetch streams a to dest and checks its SHA-256 without buffering the
+// whole bundle in memory.
 func (u *Updater) fetch(ctx context.Context, a Asset, dest string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 		return err
 	}
-	body, _, err := u.get(ctx, a.URL, 1<<30)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
 	if err != nil {
 		return err
 	}
-	if got := sha256Hex(body); got != a.SHA256 {
+	req.Header.Set("User-Agent", "repose-hostd-update")
+	resp, err := u.client().Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s answered %d", a.URL, resp.StatusCode)
+	}
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, 1<<30))
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(dest)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(dest)
+		return closeErr
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != a.SHA256 {
+		_ = os.Remove(dest)
 		return fmt.Errorf("the bundle's checksum is %s, the manifest's %s", got, a.SHA256)
 	}
-	return os.WriteFile(dest, body, 0o600)
-}
-
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	return nil
 }

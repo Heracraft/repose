@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -145,23 +146,25 @@ func serve(ctx context.Context) error {
 		}
 	}
 
-	// The public :443: webhook deliveries on WEBHOOK_HOST, whose
-	// certificate autocert gets over TLS-ALPN-01 on this listener, and
-	// the preview stub on every other name (§5.8, §5.9; DECISIONS
-	// I-1110 amending I-479).
-	webhookHost := os.Getenv("WEBHOOK_HOST")
-	acme := webhookManager(log, webhookHost, os.Getenv("WEBHOOK_ACME_CACHE"))
+	// The public :443: webhook deliveries on WEBHOOK_HOST (DECISIONS I-1110),
+	// isolated app previews on PREVIEW_HOST (DECISIONS I-2087), and the
+	// preview stub on every other name (§5.8, §5.9).
+	webhookHost := strings.TrimSpace(os.Getenv("WEBHOOK_HOST"))
+	previewHost := strings.TrimSpace(os.Getenv("PREVIEW_HOST"))
+	acmeHosts := nonEmptyHosts(webhookHost, previewHost)
+	acme := webhookManager(log, acmeHosts, os.Getenv("WEBHOOK_ACME_CACHE"))
 	if acme == nil {
 		webhookHost = ""
 	}
-	if tlsCfg := webhookTLS(log, webhookHost, acme, os.Getenv("PREVIEW_TLS_CERT"), os.Getenv("PREVIEW_TLS_KEY")); tlsCfg != nil {
+	if tlsCfg := webhookTLS(log, acmeHosts, acme, os.Getenv("PREVIEW_TLS_CERT"), os.Getenv("PREVIEW_TLS_KEY")); tlsCfg != nil {
 		if pln, ok := publicListener(ls, log, env("PREVIEW_LISTEN", ":443")); ok {
 			passOn = append(passOn, namedListener{lnPreview, pln})
 			wh := newWebhookHandler(ctx, log, m, api, gw, webhookHost)
 			if wh != nil {
 				run("webhooks", func() { wh.Run(refreshing) })
 			}
-			handler := publicHandler(webhookHost, handlerOrNil(wh))
+			ph := newPreviewHandler(log, gw, previewHost, os.Getenv("PREVIEW_SIGNING_KEY"), os.Getenv("PREVIEW_SIGNING_KEY_FILE"), os.Getenv("PREVIEW_FRAME_ANCESTORS"))
+			handler := publicHandler(webhookHost, handlerOrNil(wh), previewHost, ph)
 			run("preview", func() { serveTLS(accepting, log, "preview", pln, handler, tlsCfg) })
 		}
 	} else {

@@ -54,6 +54,35 @@ func TestConnectorsStatus(t *testing.T) {
 	if r := rows["dash/laptop"]; len(r.Needs) != 0 {
 		t.Errorf("the adopted server still needs %v", r.Needs)
 	}
+	// Connector rows carry kind, scopes, and narrow_scopes (I-2088).
+	if r := rows["aws/repose"]; r.Kind != "aws" || strings.Join(r.Scopes, ",") != "viewer,editor" || len(r.NarrowScopes) == 0 {
+		t.Errorf("aws status metadata: kind=%q scopes=%v narrow=%v", r.Kind, r.Scopes, r.NarrowScopes)
+	}
+	if r := rows["coolify-read/repose"]; r.Kind != "coolify" || strings.Join(r.Scopes, ",") != "full" || len(r.NarrowScopes) != 0 {
+		t.Errorf("coolify-read status metadata: kind=%q scopes=%v narrow=%v", r.Kind, r.Scopes, r.NarrowScopes)
+	}
+}
+
+func TestConnectorsStatusLiveScopeAndNoMCP(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(root, "connectors.json"), `{"version":1,"mcpServers":{"github":{"command":"repose-mcp","args":["connector","github"]}},"connectors":{"github":{"id":"g1","kind":"github","transport":"direct","grant":"live","grant_expires":"2099-01-01T00:00:00Z","scope":"repo:edit:acme/app","state":"ok"},"gcp":{"id":"p1","kind":"gcp","transport":"local","grant":"none","state":"ok"}}}`)
+	p := Paths{Home: home, Platform: filepath.Join(root, "none.json"), SecretsDir: filepath.Join(root, "s"), SocketDir: root, Etc: root, Connectors: filepath.Join(root, "connectors.json")}
+	st, err := ReadStatus(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]ServerStatus{}
+	for _, r := range st.Servers {
+		byName[r.Name] = r
+	}
+	gh := byName["github"]
+	if gh.Kind != "github" || gh.Scope != "repo:edit:acme/app" || strings.Join(gh.Scopes, ",") != "viewer,editor" || strings.Join(gh.NarrowScopes, ",") != "repo:<read|edit>:<owner/repo>" {
+		t.Fatalf("github row: %+v", gh)
+	}
+	gcp := byName["gcp"]
+	if gcp.Kind != "gcp" || gcp.Scope != "" || strings.Join(gcp.Scopes, ",") != "viewer,editor" || len(gcp.NarrowScopes) != 0 {
+		t.Fatalf("gcp row: %+v", gcp)
+	}
 }
 
 // TestConnectorState: the state parts of proposal §3.5.

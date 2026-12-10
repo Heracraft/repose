@@ -72,7 +72,14 @@ export type ErrorCode =
 	| 'connector_tokens_live'
 	// The account's GitHub mode (DECISIONS I-1872).
 	| 'github_not_connected'
-	| 'github_mode_off';
+	| 'github_mode_off'
+	// Hosted workspace proxy & preview refusals (DECISIONS I-2083, I-2087).
+	| 'workspace_unavailable'
+	| 'workspace_busy'
+	| 'workspace_capacity'
+	| 'workspace_expired'
+	| 'machine_not_running'
+	| 'preview_unconfigured';
 
 export interface ApiErrorBody {
 	code: ErrorCode;
@@ -452,6 +459,12 @@ export interface OwnedHost {
 	/** A Mac that parks its machines before a restart, so Restart keeps
 	 * their memory (I-1690). */
 	can_restart?: boolean;
+	/** The host's reported hostd version (I-2065). */
+	hostd_version?: string;
+	/** The last update the host's updater recorded (I-2065). */
+	last_update?: HostUpdateReport;
+	/** When the owner's update hold ends, while active (I-2066). */
+	update_hold_until?: string;
 	/** On a Mac host, what its running machines leave of
 	 * the memory it gives its machines (I-1690 amendment). */
 	room_bytes?: number;
@@ -476,6 +489,14 @@ export interface OwnedHost {
 	 * to the api rather than something a user runs.
 	 */
 	install?: { command: string; argument?: string; url: string };
+}
+
+/** One host's last hostd update outcome (GET /hosts, I-2065). */
+export interface HostUpdateReport {
+	outcome: 'updated' | 'rolled_back' | 'selftest_failed';
+	version?: string;
+	from?: string;
+	at: string;
 }
 
 /** hosts.state: `registering` is minted and never used, `unreachable` is
@@ -965,6 +986,7 @@ export interface ConnectorGrant {
 	guest_id: string;
 	scope: string;
 	state: 'live' | 'pending' | 'ended';
+	pending_reason?: string;
 	starts_at: string;
 	expires_at: string;
 	ended_at?: string;
@@ -1069,4 +1091,25 @@ export interface Route {
 	host_id: string;
 	guest_ip: string;
 	state: GuestState;
+}
+
+/** POST /projects/:id/wake response. */
+export interface WakeResult {
+	was_resting: boolean;
+	wake_ms: number;
+}
+
+/** POST /projects/:id/workspace/stream-ticket response (DECISIONS I-2083). */
+export interface WorkspaceStreamTicket {
+	ok: boolean;
+	events_path: string;
+	pty_path: string;
+	expires_at: string;
+}
+
+/** POST /projects/:id/preview/mint response (DECISIONS I-2087). */
+export interface WorkspacePreviewMint {
+	url: string;
+	token: string;
+	expires_at: string;
 }

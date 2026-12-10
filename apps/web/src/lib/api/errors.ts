@@ -80,7 +80,12 @@ export const ANSWER_503: readonly ErrorCode[] = [
 	// The browser view at its cap, or an api with no relay (I-1216): the
 	// Browser tab says so where it would have drawn, and the api is well.
 	'view_capacity',
-	'unavailable'
+	'unavailable',
+	// Hosted workspace & preview refusals (I-2083, I-2087): a pre-update
+	// guest or unconfigured preview never means the control-plane api is down.
+	'workspace_unavailable',
+	'preview_unconfigured',
+	'workspace_capacity'
 ];
 
 /**

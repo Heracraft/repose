@@ -13,3 +13,16 @@ export function stateWord(status: string, reason?: string, method?: string): str
 	if (method === 'mint' || method === 'relay') return 'Token stopped working';
 	return 'Stopped working';
 }
+
+export function grantPendingWord(reason?: string): string {
+	if (reason === 'provider_refused') return 'Refused by provider';
+	if (reason === 'no_repositories') return 'No matching repositories';
+	if (reason === 'connector_broken') return 'Connector broken';
+	return 'Setting up';
+}
+
+export function isGrantRefused(reason?: string): boolean {
+	return (
+		reason === 'provider_refused' || reason === 'no_repositories' || reason === 'connector_broken'
+	);
+}

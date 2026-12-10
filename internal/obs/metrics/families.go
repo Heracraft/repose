@@ -65,11 +65,15 @@ type GatewayMetrics struct {
 	ViewRequestsTotal *prometheus.CounterVec // result: relayed, or a view_* refusal
 }
 
-// ViewResults are every result the browser view's relay answers with
-// (internal/gateway's view_* codes, plus `relayed` and `abandoned`), initialised at zero
-// so a refusal that has never happened is still a series.
-var ViewResults = []string{"relayed", "view_busy", "view_capacity", "view_bad_request",
-	"view_dial_failed", "view_desktop_failed", "view_auth_failed", "abandoned"}
+// ViewResults are every result the browser view and workspace relay answers with
+// (internal/gateway's view_* and workspace_* codes, plus `relayed` and `abandoned`),
+// initialised at zero so a refusal that has never happened is still a series.
+var ViewResults = []string{
+	"relayed", "view_busy", "view_capacity", "view_bad_request",
+	"view_dial_failed", "view_desktop_failed", "view_auth_failed", "abandoned",
+	"workspace_relayed", "workspace_busy", "workspace_capacity",
+	"workspace_dial_failed", "workspace_unavailable",
+}
 
 // WebhookOutcomes are the words a delivery ends with
 // (docs/features/webhooks.md); the api refuses any other.

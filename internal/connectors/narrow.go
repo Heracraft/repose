@@ -178,3 +178,47 @@ func (d *Definition) ScopeCovers(have, want string) bool {
 
 // zoneRe is a DNS zone name: labels of letters, digits and hyphens.
 var zoneRe = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
+// NarrowSummary returns the sorted product:access[:resource] patterns d accepts
+// for narrow scopes, or nil when d has no narrow products (DECISIONS I-2088).
+func (d *Definition) NarrowSummary() []string {
+	if len(d.Products) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(d.Products))
+	for k := range d.Products {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	out := make([]string, 0, len(names))
+	for _, k := range names {
+		p := d.Products[k]
+		s := k + ":<read|edit>"
+		if p.Resource != "" {
+			if p.ResourceNeeded {
+				s += ":<" + p.Resource + ">"
+			} else {
+				s += "[:<" + p.Resource + ">]"
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// ScopeHelp is one plain line naming d's narrow scopes (when it has any) and
+// its preset scopes, for agent-facing errors and usage hints (DECISIONS I-2088).
+func (d *Definition) ScopeHelp() string {
+	narrow := d.NarrowSummary()
+	presets := d.ScopeNames()
+	switch {
+	case len(narrow) > 0 && len(presets) > 0:
+		return "narrow scopes: " + strings.Join(narrow, ", ") + " (join with commas); presets: " + strings.Join(presets, ", ")
+	case len(narrow) > 0:
+		return "narrow scopes: " + strings.Join(narrow, ", ") + " (join with commas)"
+	case len(presets) > 0:
+		return "presets: " + strings.Join(presets, ", ")
+	default:
+		return ""
+	}
+}

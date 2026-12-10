@@ -1,0 +1,1009 @@
+<script lang="ts">
+	import { MediaQuery } from 'svelte/reactivity';
+	import Snowflake from '$lib/components/Snowflake.svelte';
+	import { setTheme, theme } from '$lib/theme.svelte';
+	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import Icons, { type IconName } from '../shell/Icons.svelte';
+
+	type PaletteGroup = 'Needs you' | 'Machines' | 'Threads' | 'Previews' | 'Actions' | 'Access';
+
+	interface PaletteItem {
+		id: string;
+		group: PaletteGroup;
+		title: string;
+		subtitle?: string;
+		keywords?: string;
+		shortcut?: string;
+		tone?: 'warn' | 'ice' | 'on' | 'busy' | 'idle' | 'err' | 'none';
+		icon?: IconName;
+		run: () => void | Promise<void>;
+	}
+
+	const GROUP_ORDER: readonly PaletteGroup[] = [
+		'Needs you',
+		'Machines',
+		'Threads',
+		'Previews',
+		'Actions',
+		'Access'
+	];
+
+	const INTERNAL_SUBAGENT_RE =
+		/^\s*(?:you are (?:a |an )?(?:dedicated|staff|autonomous|ui council|specialist)|<system[_-]?message>)/i;
+
+	function cleanThreadTitle(raw?: string): string {
+		if (!raw) return 'Untitled thread';
+		const cleaned = raw
+			.replace(/<[^>]+>/g, ' ')
+			.replace(/\*\*/g, '')
+			.replace(/\s+/g, ' ')
+			.trim();
+		return cleaned || 'Untitled thread';
+	}
+
+	function isInternalSubagentThread(raw?: string): boolean {
+		return Boolean(raw && INTERNAL_SUBAGENT_RE.test(raw));
+	}
+
+	const mobileQuery = new MediaQuery('max-width: 767.98px');
+	const isMobile = $derived(mobileQuery.current);
+
+	let query = $state<string>('');
+	let selectedIndex = $state<number>(0);
+	let inputEl: HTMLInputElement | undefined = $state();
+	let listEl: HTMLDivElement | undefined = $state();
+	let hasBottomOverflow = $state<boolean>(false);
+
+	function syncListOverflow(): void {
+		const el = listEl;
+		if (!el) {
+			hasBottomOverflow = false;
+			return;
+		}
+		hasBottomOverflow = el.scrollHeight - el.clientHeight - el.scrollTop > 4;
+	}
+
+	const allItems = $derived.by<PaletteItem[]>(() => {
+		const items: PaletteItem[] = [];
+		const activeSlug = workspaceStore.activeMachineSlug;
+		const seenApprovalThreads: Record<string, boolean> = {};
+
+		// 1. Needs you
+		const govPending =
+			workspaceStore.governance?.pending_approvals.filter((a) => a.status === 'pending') ?? [];
+		for (const apr of govPending) {
+			seenApprovalThreads[apr.thread_id] = true;
+			items.push({
+				id: `approval:${apr.id}`,
+				group: 'Needs you',
+				title: `Allow ${apr.connector ?? apr.command ?? apr.kind}`,
+				subtitle: `${apr.machine}${apr.scope ? ` · ${apr.scope}` : ''}`,
+				keywords: `grant approval allow ${apr.connector ?? ''} ${apr.reason}`,
+				tone: 'warn',
+				run: async () => {
+					if (apr.thread_id) {
+						await workspaceStore.selectThread(apr.machine, apr.thread_id);
+					} else {
+						await workspaceStore.selectMachine(apr.machine);
+						workspaceStore.openInspector('machine');
+					}
+				}
+			});
+		}
+
+		for (const th of workspaceStore.threads) {
+			if (th.settled || th.bucket !== 'needs_you' || seenApprovalThreads[th.id]) continue;
+			if (isInternalSubagentThread(th.title)) continue;
+			items.push({
+				id: `needs-thread:${th.machine}:${th.id}`,
+				group: 'Needs you',
+				title: cleanThreadTitle(th.title) || 'Pending review',
+				subtitle: `${th.machine}${th.branch ? ` · ${th.branch}` : ''}`,
+				keywords: `needs you approval ${th.status_line ?? ''} ${th.machine}`,
+				tone: 'warn',
+				run: () => workspaceStore.selectThread(th.machine, th.id)
+			});
+		}
+
+		// 2. Machines
+		for (const m of workspaceStore.machines) {
+			const isFrozen = m.state === 'running' && m.resting?.tier === 'frozen';
+			const isPaused = m.state === 'running' && m.resting?.tier === 'paused';
+			const stateLabel = isFrozen
+				? 'Frozen'
+				: isPaused
+					? 'Paused'
+					: m.state === 'running'
+						? 'Running'
+						: m.state === 'stopped'
+							? 'Stopped'
+							: m.state;
+			items.push({
+				id: `machine:${m.slug}`,
+				group: 'Machines',
+				title: m.name,
+				subtitle: `${stateLabel}${m.slug === activeSlug ? ' · current' : ''}`,
+				keywords: `machine project ${m.slug} ${m.name} ${stateLabel} ${m.state} ${m.size}`,
+				tone: isFrozen ? 'ice' : m.state === 'running' && !isPaused ? 'on' : 'idle',
+				run: () => workspaceStore.selectMachine(m.slug)
+			});
+
+			if (m.resting || m.state === 'stopped') {
+				items.push({
+					id: `machine-wake:${m.slug}`,
+					group: 'Actions',
+					title: m.state === 'stopped' ? `Start ${m.name}` : `Wake ${m.name}`,
+					subtitle: m.state === 'stopped' ? 'Stopped machine' : `${stateLabel} machine`,
+					keywords: `wake start thaw resume ${m.slug} ${m.name}`,
+					tone: isFrozen ? 'ice' : 'none',
+					icon: isFrozen ? undefined : 'play',
+					run: async () => {
+						await workspaceStore.selectMachine(m.slug);
+						await workspaceStore.runLifecycle(
+							m.slug,
+							m.state === 'stopped' ? 'start' : 'wake'
+						);
+					}
+				});
+			}
+		}
+
+		// 3. Threads
+		for (const th of workspaceStore.threads) {
+			if (isInternalSubagentThread(th.title)) continue;
+			const title = cleanThreadTitle(th.title);
+			const threadIcon: IconName =
+				th.trigger_origin?.kind === 'webhook'
+					? 'bolt'
+					: th.trigger_origin?.kind === 'schedule'
+						? 'clock'
+						: 'message';
+			items.push({
+				id: `thread:${th.machine}:${th.id}`,
+				group: 'Threads',
+				title,
+				subtitle: `${th.machine}${th.branch ? ` · ${th.branch}` : ''}`,
+				keywords: `${title} ${th.machine} ${th.branch} ${th.agent} ${th.status_line ?? ''}`,
+				tone:
+					th.status === 'needs_you'
+						? 'warn'
+						: th.status === 'working'
+							? 'busy'
+							: 'none',
+				icon: th.status === 'needs_you' || th.status === 'working' ? undefined : threadIcon,
+				run: () => workspaceStore.selectThread(th.machine, th.id)
+			});
+		}
+
+		// 4. Previews (Open Ports — port-first)
+		const selfPort =
+			typeof window !== 'undefined' && window.location.port
+				? Number(window.location.port)
+				: 0;
+		for (const p of workspaceStore.ports) {
+			if ((selfPort && p.port === selfPort) || p.port === 9227) continue;
+			const label = (p.title || p.framework || p.process || '').trim();
+			items.push({
+				id: `port:${p.port}`,
+				group: 'Previews',
+				title: label ? `:${p.port} · ${label}` : `:${p.port}`,
+				subtitle: activeSlug || p.process,
+				keywords: `port preview localhost ${p.port} ${p.title ?? ''} ${p.framework ?? ''} ${p.process}`,
+				tone: p.http_ok ? 'on' : 'idle',
+				run: () => {
+					workspaceStore.openPortPreview(p.port);
+					if (isMobile) {
+						workspaceStore.mobileTab = 'preview';
+					}
+				}
+			});
+		}
+
+		// 5. Actions
+		const nextTheme = theme.resolved === 'dark' ? 'light' : 'dark';
+		items.push(
+			{
+				id: 'act:new-thread',
+				group: 'Actions',
+				title: 'New thread',
+				subtitle: activeSlug ? `On ${activeSlug}` : undefined,
+				keywords: 'create start conversation chat task thread',
+				shortcut: '⌥⇧N',
+				icon: 'plus',
+				run: () => workspaceStore.startDraftThread()
+			},
+			{
+				id: 'act:new-machine',
+				group: 'Actions',
+				title: 'New machine',
+				subtitle: 'Create a persistent machine',
+				keywords: 'create machine vm project new start',
+				icon: 'server',
+				run: () => {
+					workspaceStore.newMachineModalOpen = true;
+				}
+			},
+			{
+				id: 'act:preview',
+				group: 'Actions',
+				title: 'Open Preview',
+				subtitle: 'View running apps on this machine',
+				keywords: 'preview ports iframe app',
+				shortcut: '⌘⇧B',
+				icon: 'globe',
+				run: () => workspaceStore.toggleInspector('preview')
+			},
+			{
+				id: 'act:browser',
+				group: 'Actions',
+				title: 'Open Browser',
+				subtitle: 'View and control the machine browser',
+				keywords: 'chromium novnc vnc browser shared desktop login',
+				icon: 'compass',
+				run: () => {
+					if (workspaceStore.inspectorMode === 'browser') {
+						workspaceStore.inspectorMode = null;
+					} else {
+						workspaceStore.openBrowser();
+					}
+				}
+			},
+			{
+				id: 'act:machine',
+				group: 'Actions',
+				title: 'Open Machine',
+				subtitle: 'Power, access, automations, and snapshots',
+				keywords: 'machine inspector lifecycle grants webhooks triggers snapshots',
+				shortcut: '⌘⇧I',
+				icon: 'cpu',
+				run: () => workspaceStore.toggleInspector('machine')
+			},
+			{
+				id: 'act:sidebar',
+				group: 'Actions',
+				title: workspaceStore.railOpen ? 'Hide sidebar' : 'Show sidebar',
+				subtitle: 'Toggle machine and thread rail',
+				keywords: 'sidebar rail navigation panel toggle',
+				shortcut: '⌘B',
+				icon: 'sidebar',
+				run: () => {
+					workspaceStore.railOpen = !workspaceStore.railOpen;
+				}
+			},
+			{
+				id: 'act:refresh',
+				group: 'Actions',
+				title: 'Refresh workspace',
+				subtitle: 'Reload machines, threads, and status',
+				keywords: 'refresh reload sync update',
+				icon: 'refresh',
+				run: () => workspaceStore.refreshAll(true)
+			}
+		);
+
+		if (workspaceStore.activeThread && !workspaceStore.draftNewThread) {
+			items.push({
+				id: 'act:find',
+				group: 'Actions',
+				title: 'Find in thread',
+				subtitle: cleanThreadTitle(workspaceStore.activeThread.title),
+				keywords: 'find search filter transcript text',
+				shortcut: '⌘F',
+				icon: 'search',
+				run: () => workspaceStore.openFindInThread()
+			});
+		}
+
+		if (workspaceStore.activeThread && !workspaceStore.activeThread.settled) {
+			items.push({
+				id: 'act:mark-done',
+				group: 'Actions',
+				title: 'Mark done',
+				subtitle: cleanThreadTitle(workspaceStore.activeThread.title),
+				keywords: 'settle archive close finish complete done thread',
+				icon: 'check',
+				run: () => workspaceStore.settleThread()
+			});
+		}
+
+		items.push(
+			{
+				id: 'act:theme',
+				group: 'Actions',
+				title: nextTheme === 'dark' ? 'Switch to Dark theme' : 'Switch to Light theme',
+				subtitle: `Currently ${theme.resolved}`,
+				keywords: 'theme dark light color scheme appearance',
+				icon: nextTheme === 'dark' ? 'moon' : 'sun',
+				run: () => setTheme(nextTheme)
+			},
+			{
+				id: 'act:snapshot',
+				group: 'Actions',
+				title: 'Save snapshot',
+				subtitle: activeSlug ? `Save disk state of ${activeSlug}` : undefined,
+				keywords: 'snapshot backup checkpoint disk',
+				icon: 'layers',
+				run: async () => {
+					if (!activeSlug) return;
+					workspaceStore.machineInspectorTab = 'snapshots';
+					workspaceStore.openInspector('machine');
+					await workspaceStore.createSnapshot(activeSlug);
+				}
+			}
+		);
+
+		// 6. Access (Connectors)
+		for (const c of workspaceStore.governance?.connectors ?? []) {
+			const ttl =
+				c.status === 'live' && !c.standing
+					? workspaceStore.formatRemainingTtl(c.expires_at)
+					: '';
+			const isBroken = c.health === 'broken';
+			const sub = isBroken
+				? 'Reconnect needed'
+				: c.standing
+					? 'Standing grant'
+					: c.status === 'live'
+						? ttl
+							? `Active · ${ttl} left`
+							: 'Active'
+						: c.status === 'pending'
+							? 'Pending approval'
+							: 'Available on request';
+			items.push({
+				id: `connector:${c.connector}`,
+				group: 'Access',
+				title: c.connector,
+				subtitle: `${sub}${!isBroken && c.scope ? ` · ${c.scope}` : ''}`,
+				keywords: `connector access grant mcp ${c.connector} ${c.kind} ${c.scope ?? ''}`,
+				tone: isBroken
+					? 'err'
+					: c.status === 'live' || c.standing
+						? 'on'
+						: c.status === 'pending'
+							? 'warn'
+							: 'idle',
+				run: () => {
+					workspaceStore.machineInspectorTab = 'access';
+					workspaceStore.openInspector('machine');
+					if (isMobile) {
+						workspaceStore.mobileTab = 'project';
+					}
+				}
+			});
+		}
+
+		return items;
+	});
+
+	function fuzzyScore(needle: string, haystack: string): number {
+		if (!needle) return 1;
+		const q = needle.toLowerCase();
+		const text = haystack.toLowerCase();
+		if (text === q) return 1000;
+		if (text.startsWith(q)) return 600 - text.length * 0.1;
+		const idx = text.indexOf(q);
+		if (idx >= 0) return 350 - idx;
+
+		let qi = 0;
+		let score = 0;
+		let consecutive = 0;
+		for (let i = 0; i < text.length && qi < q.length; i += 1) {
+			if (text[i] === q[qi]) {
+				qi += 1;
+				consecutive += 1;
+				score += 10 + consecutive * 4;
+				if (i === 0 || text[i - 1] === ' ' || text[i - 1] === '/' || text[i - 1] === '-') {
+					score += 12;
+				}
+			} else {
+				consecutive = 0;
+			}
+		}
+		return qi === q.length ? score : 0;
+	}
+
+	const groupedResults = $derived.by(() => {
+		const trimmed = query.trim();
+		const byGroup: Record<PaletteGroup, { item: PaletteItem; score: number }[]> = {
+			'Needs you': [],
+			Machines: [],
+			Threads: [],
+			Previews: [],
+			Actions: [],
+			Access: []
+		};
+
+		for (const item of allItems) {
+			if (!trimmed) {
+				byGroup[item.group].push({ item, score: 1 });
+				continue;
+			}
+			const titleScore = fuzzyScore(trimmed, item.title) * 2;
+			const subScore = item.subtitle ? fuzzyScore(trimmed, item.subtitle) : 0;
+			const kwScore = item.keywords ? fuzzyScore(trimmed, item.keywords) * 0.8 : 0;
+			const best = Math.max(titleScore, subScore, kwScore);
+			if (best > 0) {
+				byGroup[item.group].push({ item, score: best });
+			}
+		}
+
+		const sections: { group: PaletteGroup; items: PaletteItem[] }[] = [];
+		for (const group of GROUP_ORDER) {
+			const bucket = byGroup[group];
+			if (bucket.length === 0) continue;
+			if (trimmed) {
+				bucket.sort((a, b) => b.score - a.score);
+			}
+			let cap = 20;
+			if (!trimmed) {
+				if (group === 'Threads') cap = 3;
+				else if (group === 'Previews') cap = 3;
+			}
+			sections.push({
+				group,
+				items: bucket.slice(0, cap).map((entry) => entry.item)
+			});
+		}
+
+		return sections;
+	});
+
+	const flatItems = $derived(groupedResults.flatMap((s) => s.items));
+
+	function close(): void {
+		workspaceStore.paletteOpen = false;
+	}
+
+	function executeItem(item: PaletteItem): void {
+		close();
+		void item.run();
+	}
+
+	function onKeydown(e: KeyboardEvent): void {
+		if (e.key === 'Escape') {
+			e.preventDefault();
+			e.stopPropagation();
+			close();
+			return;
+		}
+		if (e.key === 'ArrowDown') {
+			e.preventDefault();
+			if (flatItems.length === 0) return;
+			selectedIndex = (selectedIndex + 1) % flatItems.length;
+			scrollSelectedIntoView();
+			return;
+		}
+		if (e.key === 'ArrowUp') {
+			e.preventDefault();
+			if (flatItems.length === 0) return;
+			selectedIndex = (selectedIndex - 1 + flatItems.length) % flatItems.length;
+			scrollSelectedIntoView();
+			return;
+		}
+		if (e.key === 'Enter') {
+			e.preventDefault();
+			const picked = flatItems[selectedIndex];
+			if (picked) executeItem(picked);
+		}
+	}
+
+	function scrollSelectedIntoView(): void {
+		requestAnimationFrame(() => {
+			const el = listEl?.querySelector<HTMLElement>('[data-selected="true"]');
+			el?.scrollIntoView({ block: 'nearest' });
+		});
+	}
+
+	$effect(() => {
+		if (workspaceStore.paletteOpen) {
+			query = '';
+			selectedIndex = 0;
+			requestAnimationFrame(() => {
+				inputEl?.focus();
+			});
+		}
+	});
+
+	$effect(() => {
+		const _q = query;
+		void _q;
+		selectedIndex = 0;
+	});
+
+	$effect(() => {
+		if (selectedIndex >= flatItems.length && flatItems.length > 0) {
+			selectedIndex = flatItems.length - 1;
+		}
+	});
+
+	$effect(() => {
+		const open = workspaceStore.paletteOpen;
+		const el = listEl;
+		const _count = flatItems.length;
+		void _count;
+		if (!open || !el) {
+			hasBottomOverflow = false;
+			return;
+		}
+		requestAnimationFrame(syncListOverflow);
+		if (typeof ResizeObserver === 'undefined') return;
+		const ro = new ResizeObserver(syncListOverflow);
+		ro.observe(el);
+		return () => ro.disconnect();
+	});
+</script>
+
+{#if workspaceStore.paletteOpen}
+	<!-- svelte-ignore a11y_no_static_element_interactions -->
+	<div
+		class="ws-palette-backdrop"
+		onmousedown={(e) => {
+			if (e.target === e.currentTarget) close();
+		}}
+		onkeydown={onKeydown}
+	>
+		<div class="ws-palette-modal" role="dialog" aria-modal="true" aria-label="Search workspace">
+			<div class="ws-palette-input-row">
+				<svg
+					viewBox="0 0 16 16"
+					width="15"
+					height="15"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="1.5"
+					stroke-linecap="round"
+					class="ws-palette-search-icon"
+					aria-hidden="true"
+				>
+					<circle cx="7" cy="7" r="4.5" />
+					<path d="M10.5 10.5 13.5 13.5" />
+				</svg>
+				<input
+					bind:this={inputEl}
+					type="text"
+					class="ws-palette-input"
+					bind:value={query}
+					placeholder="Search threads, machines, previews..."
+					aria-label="Search workspace"
+					autocomplete="off"
+					spellcheck="false"
+				/>
+				<button
+					type="button"
+					class="ws-kbd ws-palette-esc ws-interactive"
+					onclick={close}
+					title="Close (Esc)"
+					aria-label="Close search"
+				>
+					Esc
+				</button>
+				<button
+					type="button"
+					class="ws-palette-close ws-interactive"
+					onclick={close}
+					title="Close (Esc)"
+					aria-label="Close search"
+				>
+					<svg
+						viewBox="0 0 16 16"
+						width="14"
+						height="14"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.5"
+						stroke-linecap="round"
+						aria-hidden="true"
+					>
+						<path d="M4 4l8 8M12 4l-8 8" />
+					</svg>
+				</button>
+			</div>
+
+			<div class="ws-palette-list-wrap" class:has-bottom-overflow={hasBottomOverflow}>
+				<div
+					class="ws-palette-list ws-scroll"
+					role="listbox"
+					bind:this={listEl}
+					onscroll={syncListOverflow}
+				>
+					{#if flatItems.length === 0}
+						<div class="ws-palette-empty">No matching results.</div>
+					{:else}
+						{#each groupedResults as section (section.group)}
+							<div class="ws-palette-group">
+								<div class="ws-palette-group-title">{section.group}</div>
+								{#each section.items as item (item.id)}
+									{@const flatIdx = flatItems.indexOf(item)}
+									{@const isSelected = flatIdx === selectedIndex}
+									<button
+										type="button"
+										role="option"
+										class="ws-palette-row pal-item ws-interactive"
+										class:is-selected={isSelected}
+										aria-selected={isSelected}
+										data-selected={isSelected ? 'true' : undefined}
+										onmouseenter={() => (selectedIndex = flatIdx)}
+										onclick={() => executeItem(item)}
+									>
+										<span class="ws-palette-lead" aria-hidden="true">
+											{#if item.tone === 'ice'}
+												<span class="ws-ice-icon"><Snowflake size={12} /></span>
+											{:else if item.tone === 'warn'}
+												<span class="hk-dot hk-dot--warn"></span>
+											{:else if item.tone === 'err'}
+												<span class="hk-dot hk-dot--err"></span>
+											{:else if item.tone === 'on'}
+												<span class="hk-dot hk-dot--on"></span>
+											{:else if item.tone === 'busy'}
+												<span class="hk-dot hk-dot--busy"></span>
+											{:else if item.tone === 'idle'}
+												<span class="hk-dot hk-dot--idle"></span>
+											{:else if item.icon}
+												<span class="ws-palette-icon">
+													<Icons name={item.icon} size={12} />
+												</span>
+											{/if}
+										</span>
+
+										<span class="ws-palette-text">
+											<span class="ws-palette-title">{item.title}</span>
+											{#if item.subtitle}
+												<span class="ws-palette-sub">{item.subtitle}</span>
+											{/if}
+										</span>
+
+										{#if item.shortcut || isSelected}
+											<span class="ws-palette-trail" aria-hidden="true">
+												{#if item.shortcut}
+													<kbd class="ws-kbd">{item.shortcut}</kbd>
+												{/if}
+												{#if isSelected}
+													<kbd class="ws-kbd ws-palette-enter">↵</kbd>
+												{/if}
+											</span>
+										{/if}
+									</button>
+								{/each}
+							</div>
+						{/each}
+					{/if}
+				</div>
+			</div>
+
+			<footer class="ws-palette-footer" aria-hidden="true">
+				<span class="ws-palette-hint"><kbd class="ws-kbd">↑↓</kbd> Navigate</span>
+				<span class="ws-palette-hint-sep">·</span>
+				<span class="ws-palette-hint"><kbd class="ws-kbd">↵</kbd> Open</span>
+				<span class="ws-palette-hint-sep">·</span>
+				<span class="ws-palette-hint"><kbd class="ws-kbd">Esc</kbd> Close</span>
+			</footer>
+		</div>
+	</div>
+{/if}
+
+<style>
+	.ws-palette-backdrop {
+		position: fixed;
+		inset: 0;
+		z-index: 60;
+		display: flex;
+		align-items: flex-start;
+		justify-content: center;
+		padding: min(10vh, 72px) 12px 24px;
+		background: var(--hk-scrim);
+	}
+
+	.ws-palette-modal {
+		display: flex;
+		flex-direction: column;
+		width: 100%;
+		max-width: 560px;
+		max-height: min(640px, 76dvh);
+		background: var(--ws-pop-bg);
+		border: 1px solid var(--hk-border);
+		border-radius: var(--ws-radius-lg);
+		box-shadow: var(--hk-shadow-pop);
+		overflow: hidden;
+	}
+
+	.ws-palette-input-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		height: 48px;
+		flex: none;
+		padding: 0 12px 0 14px;
+		border-bottom: 1px solid var(--hk-hairline);
+	}
+
+	.ws-palette-search-icon {
+		flex: none;
+		color: var(--hk-text-3);
+	}
+
+	.ws-palette-input {
+		flex: 1 1 auto;
+		min-width: 0;
+		height: 100%;
+		border: 0;
+		background: transparent;
+		color: var(--hk-text);
+		font: inherit;
+		font-size: 14px;
+		outline: none;
+	}
+
+	.ws-palette-input:focus-visible {
+		outline: none;
+	}
+
+	.ws-palette-input::placeholder {
+		color: var(--hk-text-4);
+	}
+
+	.ws-palette-close {
+		display: none;
+		align-items: center;
+		justify-content: center;
+		width: 30px;
+		height: 30px;
+		flex: none;
+		border: 0;
+		border-radius: 6px;
+		background: transparent;
+		color: var(--hk-text-3);
+		cursor: pointer;
+	}
+
+	.ws-palette-close:hover {
+		background: var(--hk-hover);
+		color: var(--hk-text);
+	}
+
+	.ws-palette-list-wrap {
+		position: relative;
+		flex: 1 1 auto;
+		min-height: 0;
+		display: flex;
+		flex-direction: column;
+		overflow: hidden;
+	}
+
+	.ws-palette-list-wrap.has-bottom-overflow::after {
+		content: '';
+		position: absolute;
+		left: 0;
+		right: 6px;
+		bottom: 0;
+		height: 20px;
+		pointer-events: none;
+		background: linear-gradient(
+			to bottom,
+			transparent,
+			color-mix(in srgb, var(--ws-pop-bg) 82%, transparent) 60%,
+			var(--ws-pop-bg)
+		);
+	}
+
+	.ws-palette-list {
+		flex: 1 1 auto;
+		min-height: 0;
+		overflow-y: auto;
+		padding: 6px 6px 14px;
+		scroll-padding-top: 8px;
+		scroll-padding-bottom: 24px;
+	}
+
+	.ws-palette-empty {
+		padding: 28px 16px;
+		text-align: center;
+		font-size: 13px;
+		color: var(--hk-text-3);
+	}
+
+	.ws-palette-group {
+		margin-bottom: 4px;
+	}
+
+	.ws-palette-group:last-child {
+		margin-bottom: 0;
+	}
+
+	.ws-palette-group-title {
+		padding: 5px 10px 3px;
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--ws-ink-2);
+	}
+
+	.ws-palette-row {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		width: 100%;
+		min-height: 34px;
+		padding: 5px 10px;
+		border: 0;
+		border-radius: 6px;
+		background: transparent;
+		color: var(--hk-text);
+		text-align: left;
+		cursor: pointer;
+	}
+
+	.pal-item.is-selected,
+	.ws-palette-row[data-selected='true'] {
+		background: #eef0f4;
+		box-shadow: inset 2px 0 0 var(--ws-ink);
+	}
+
+	@media (prefers-color-scheme: dark) {
+		:global(:root:not(.light):not([data-theme='light'])) .pal-item.is-selected,
+		:global(:root:not(.light):not([data-theme='light'])) .ws-palette-row[data-selected='true'] {
+			background: rgba(255, 255, 255, 0.09);
+			box-shadow: inset 2px 0 0 var(--ws-ink);
+		}
+	}
+
+	:global(:root[data-theme='dark']) .pal-item.is-selected,
+	:global(:root[data-theme='dark']) .ws-palette-row[data-selected='true'],
+	:global(:root.dark) .pal-item.is-selected,
+	:global(:root.dark) .ws-palette-row[data-selected='true'] {
+		background: rgba(255, 255, 255, 0.09);
+		box-shadow: inset 2px 0 0 var(--ws-ink);
+	}
+
+	.ws-palette-lead {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 14px;
+		flex: none;
+	}
+
+	.ws-palette-icon {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-3);
+	}
+
+	.ws-palette-esc {
+		flex: none;
+		cursor: pointer;
+	}
+	.ws-palette-esc:hover {
+		border-color: var(--ws-border-strong);
+		color: var(--ws-ink);
+	}
+
+	.ws-palette-trail {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex: none;
+	}
+
+	.ws-palette-enter {
+		border-color: var(--ws-border-strong);
+		color: var(--ws-ink-2);
+	}
+
+	.ws-palette-footer {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		height: 32px;
+		box-sizing: border-box;
+		flex: none;
+		padding: 0 14px;
+		border-top: 1px solid var(--ws-border-soft);
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+	}
+
+	.ws-palette-hint {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		white-space: nowrap;
+	}
+
+	.ws-palette-hint-sep {
+		color: var(--ws-ink-muted);
+	}
+
+	.ws-ice-icon {
+		display: inline-flex;
+		color: var(--ws-ink-2);
+	}
+
+	.ws-palette-text {
+		flex: 1 1 auto;
+		min-width: 0;
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 10px;
+	}
+
+	.ws-palette-title {
+		min-width: 0;
+		max-width: 100%;
+		font-size: 13px;
+		font-weight: 500;
+		color: var(--hk-text);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.ws-palette-sub {
+		flex: none;
+		max-width: 50%;
+		font-size: 12px;
+		color: var(--hk-text-3);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	@media (max-width: 767.98px) {
+		.ws-palette-backdrop {
+			padding: 48px 10px 16px;
+		}
+
+		.ws-palette-modal {
+			max-height: min(68dvh, 460px);
+		}
+
+		.ws-palette-input-row {
+			height: 52px;
+			padding: 0 4px 0 12px;
+		}
+
+		.ws-palette-input {
+			font-size: 16px;
+		}
+
+		.ws-palette-esc,
+		.ws-palette-trail,
+		.ws-palette-footer {
+			display: none;
+		}
+
+		.ws-palette-close {
+			display: inline-flex;
+			width: 44px;
+			height: 44px;
+			min-width: 44px;
+			min-height: 44px;
+		}
+
+		.ws-palette-list-wrap.has-bottom-overflow::after {
+			right: 0;
+			height: 20px;
+		}
+
+		.ws-palette-list {
+			padding: 6px 6px 20px;
+			scroll-padding-bottom: 24px;
+		}
+
+		.ws-palette-row {
+			min-height: 44px;
+			padding: 8px 10px;
+		}
+
+		.ws-palette-text {
+			flex-direction: column;
+			align-items: flex-start;
+			gap: 2px;
+		}
+
+		.ws-palette-sub {
+			max-width: 100%;
+		}
+	}
+</style>

@@ -183,6 +183,13 @@ func TestAskGrant(t *testing.T) {
 			t.Fatalf("--for 25h: exit %d stderr %q", c, errb.String())
 		}
 	})
+	t.Run("invalid scope lists accepted scopes from mcp.json", func(t *testing.T) {
+		done, _, errb := ask([]string{"--grant", "grafana", "--scope", "admin", "why"}, make(chan os.Signal))
+		c := waitExit(t, done)
+		if c != ExitUsage || !strings.Contains(errb.String(), "no scope admin") || !strings.Contains(errb.String(), "presets: viewer, editor") {
+			t.Fatalf("exit %d stderr %q", c, errb.String())
+		}
+	})
 	t.Run("usage", func(t *testing.T) {
 		for _, args := range [][]string{
 			{"--grant", "Bad_Name", "why"},
@@ -249,8 +256,18 @@ func TestGitCredential(t *testing.T) {
 		t.Fatalf("no token, no ask line: stdout %q stderr %q", out, errs)
 	}
 	_ = os.WriteFile(filepath.Join(dir, "github", "ask"), []byte("ask line\n"), 0o444)
-	if out, errs := noToken(); out != "" || errs != "ask line\n" {
+	if out, errs := noToken(); out != "" || !strings.Contains(errs, "--scope repo:edit:acme/app") || !strings.Contains(errs, "repo:read:acme/app") {
 		t.Fatalf("no token, an ask line: stdout %q stderr %q", out, errs)
+	}
+
+	// Relayed GitHub mode: quit=1 and exact repo narrow scope with or without ask file (I-2088).
+	_ = os.WriteFile(filepath.Join(dir, "mcp.json"), []byte(`{"version":1,"connectors":{"github":{"id":"g1","kind":"github","transport":"relay","grant":"none","state":"ok"}}}`), 0o644)
+	if out, errs := noToken(); out != "quit=1\n" || !strings.Contains(errs, "no grant for the github connector") || !strings.Contains(errs, "--scope repo:edit:acme/app") {
+		t.Fatalf("relayed no grant: stdout %q stderr %q", out, errs)
+	}
+	_ = os.Remove(filepath.Join(dir, "github", "ask"))
+	if out, errs := noToken(); out != "quit=1\n" || !strings.Contains(errs, "does not reach acme/app") || !strings.Contains(errs, "--scope repo:edit:acme/app") || !strings.Contains(errs, "repo:read:acme/app") {
+		t.Fatalf("relayed unreached repo: stdout %q stderr %q", out, errs)
 	}
 }
 

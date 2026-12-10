@@ -181,6 +181,25 @@ message Hello {
   uint64 mem_bytes = 12;
   uint32 vcpus = 13;
   uint32 cores = 14;
+  // This hostd's version, the last install repose-hostd-update made on an
+  // owned host, and the owner's update hold this host keeps (DECISIONS
+  // I-2065, I-2066), so the api lists hosts by version, counts rollbacks
+  // and sends a hold the host lost again. Empty, unset and 0 from a hostd
+  // older than I-2065, and on a host repose runs (its hostd is deployed,
+  // not updated, so it has no update report).
+  string hostd_version = 15;
+  UpdateReport last_update = 16;
+  int64 update_hold_until = 17;
+}
+
+// UpdateReport is repose-hostd-update's last-result.json (DECISIONS
+// I-2063): outcome is updated, rolled_back or selftest_failed; version is
+// the release it tried, from the one it replaced; at is unix seconds.
+message UpdateReport {
+  string outcome = 1;
+  string version = 2;
+  string from = 3;
+  int64 at = 4;
 }
 
 message Heartbeat {
@@ -197,6 +216,11 @@ message Heartbeat {
   // I-1726): no machine is saved or restored there until the unlock, so
   // resting machines keep their memory. False from every other hostd.
   bool session_locked = 8;
+  // As Hello's last_update (DECISIONS I-2065): sent on Heartbeat too so
+  // selftest_failed (which never restarts hostd) and updated (written
+  // after Hello) reach the api on the next tick instead of waiting for a
+  // reconnect. Unset from an older hostd or a host repose runs.
+  UpdateReport last_update = 9;
 }
 
 message Secret { string name = 1; bytes value = 2; }
@@ -596,6 +620,7 @@ message Command {
     RestartHost restart_host = 32; // DECISIONS I-1690
     StartAgent start_agent = 33;   // DECISIONS I-1702
     UpdateConnectors update_connectors = 34; // DECISIONS I-1860
+    SetUpdateHold set_update_hold = 35; // DECISIONS I-2066
   }
 }
 
@@ -608,6 +633,10 @@ message Command {
 // says which could not be parked (ok, restarting false). With force the
 // host restarts anyway and those guests start fresh.
 message RestartHost { bool force = 1; }
+// SetUpdateHold keeps a new hostd off an owned host until until_unix
+// (DECISIONS I-2066); 0 clears it. hostd writes it where repose-hostd-update
+// reads it. A host repose runs answers invalid_argument.
+message SetUpdateHold { int64 until_unix = 1; }
 
 // DeleteSnapshot removes one snapshot a host keeps on its own disk (an
 // owned host's --snapshot-dir, DECISIONS I-1372, I-1636): the api's

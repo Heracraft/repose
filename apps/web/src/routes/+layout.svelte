@@ -19,9 +19,15 @@
 	import { pageView, start as startAnalytics } from '$lib/analytics';
 	import { billingStore } from '$lib/billing.svelte';
 	import { DASH, type DashContext } from '$lib/dash';
+	import { workspaceMode } from '$lib/workspace/mode.svelte';
 
 	let { children } = $props();
 
+	let workspace = $derived(
+		page.url.pathname === '/workspace' || page.url.pathname.startsWith('/workspace/')
+	);
+
+	// Routes reachable while signed out: these, and everything under /docs.
 	const PUBLIC_PATHS = new Set(['/', '/callback', '/terms', '/privacy', '/refunds']);
 	function isPublic(path: string): boolean {
 		return PUBLIC_PATHS.has(path) || path === '/docs' || path.startsWith('/docs/');
@@ -29,8 +35,28 @@
 	const isPrivate = isPrivatePath;
 
 	onMount(() => {
-		void initAuth();
+		const isWs =
+			window.location.pathname === '/workspace' ||
+			window.location.pathname.startsWith('/workspace/');
+		if (isWs) {
+			void workspaceMode.detect().then((mode) => {
+				if (mode === 'hosted') {
+					void initAuth();
+				}
+			});
+		} else {
+			void initAuth();
+		}
 		return initTheme();
+	});
+
+	$effect(() => {
+		if (!workspace || workspaceMode.resolved) return;
+		void workspaceMode.detect().then((mode) => {
+			if (mode === 'hosted' && authState.authenticated === undefined) {
+				void initAuth();
+			}
+		});
 	});
 
 	function skipToMain(e: MouseEvent) {
@@ -42,6 +68,7 @@
 	}
 
 	$effect(() => {
+		if (workspace && workspaceMode.mode !== 'hosted') return;
 		if (authState.authenticated === undefined) return;
 		if (!authState.authenticated && isPrivate(page.url.pathname)) {
 			const here = page.url.pathname + page.url.search;
@@ -66,8 +93,9 @@
 
 	let showChildren = $derived(authState.authenticated === true || !isPrivate(page.url.pathname));
 	let dashboard = $derived(
-		isPrivate(page.url.pathname) ||
-			(authState.authenticated === true && !isPublic(page.url.pathname))
+		!workspace &&
+			(isPrivate(page.url.pathname) ||
+				(authState.authenticated === true && !isPublic(page.url.pathname)))
 	);
 
 	const strip = new MediaQuery('max-width: 1023.98px');
@@ -102,20 +130,29 @@
 
 <a href="#main" class="hk-skip" onclick={skipToMain}>Skip to content</a>
 
-<Toaster
-	theme={theme.resolved}
-	position="bottom-right"
-	offset={{
-		right: '24px',
-		bottom: '24px'
-	}}
-	mobileOffset={{
-		left: '16px',
-		right: '16px',
-		top: '12px',
-		bottom: dashboard ? 'calc(4.5rem + env(safe-area-inset-bottom, 0px))' : '20px'
-	}}
-/>
+{#if workspace}
+	<Toaster
+		theme={theme.resolved}
+		position="top-center"
+		offset={56}
+		mobileOffset={{ top: '58px', left: '16px', right: '16px' }}
+	/>
+{:else}
+	<Toaster
+		theme={theme.resolved}
+		position="bottom-right"
+		offset={{
+			right: '24px',
+			bottom: '24px'
+		}}
+		mobileOffset={{
+			left: '16px',
+			right: '16px',
+			top: '12px',
+			bottom: dashboard ? 'calc(4.5rem + env(safe-area-inset-bottom, 0px))' : '20px'
+		}}
+	/>
+{/if}
 
 {#snippet body()}
 	{#if showChildren}
@@ -127,45 +164,55 @@
 	{/if}
 {/snippet}
 
-<div class="flex min-h-dvh flex-col">
-	<div id="outage" role="status" bind:offsetHeight={outageH}>
-		{#if !reachability.ok}
-			<div class="outage" data-reason={reachability.reason}>
-				<p class="frame">
-					{reachability.reason === 'network'
-						? 'Cannot reach the API. Retrying…'
-						: 'The API is failing right now. Retrying…'}
-				</p>
-			</div>
-		{/if}
-	</div>
+{#if workspace}
+	{#if workspaceMode.mode === 'local' || (workspaceMode.mode === 'hosted' && authState.authenticated === true)}
+		<AppBoundary>{@render children()}</AppBoundary>
+	{:else if workspaceMode.mode === 'detecting' || authState.authenticated === undefined}
+		<main id="main" tabindex="-1" class="auth-wait frame">
+			<LoadState status="loading" shape="page" onretry={() => {}} />
+		</main>
+	{/if}
+{:else}
+	<div class="flex min-h-dvh flex-col">
+		<div id="outage" role="status" bind:offsetHeight={outageH}>
+			{#if !reachability.ok}
+				<div class="outage" data-reason={reachability.reason}>
+					<p class="frame">
+						{reachability.reason === 'network'
+							? 'Cannot reach the API. Retrying…'
+							: 'The API is failing right now. Retrying…'}
+					</p>
+				</div>
+			{/if}
+		</div>
 
-	{#if dashboard}
-		<!-- Signed-in application shell: docked 240px left rail on desktop,
-		     48px top bar + 56px bottom tab bar on mobile. No marketing header
-		     or footer; Docs, Feedback, GitHub, Theme and legal links live in
-		     the Account menu. -->
-		<div
-			class="dash-shell"
-			class:dash-shell--filling={holds > 0}
-			data-dash-shell
-			style:--outage-h="{outageH}px"
-		>
-			<DashRail />
-			<div class="dash-main" class:dash-main--hold={holdMain}>
-				<div class="dash-inner">
-					{@render body()}
+		{#if dashboard}
+			<!-- Signed-in application shell: docked 240px left rail on desktop,
+			     48px top bar + 56px bottom tab bar on mobile. No marketing header
+			     or footer; Docs, Feedback, GitHub, Theme and legal links live in
+			     the Account menu. -->
+			<div
+				class="dash-shell"
+				class:dash-shell--filling={holds > 0}
+				data-dash-shell
+				style:--outage-h="{outageH}px"
+			>
+				<DashRail />
+				<div class="dash-main" class:dash-main--hold={holdMain}>
+					<div class="dash-inner">
+						{@render body()}
+					</div>
 				</div>
 			</div>
-		</div>
-	{:else}
-		<SiteHeader dashboard={false} />
-		<div class="flex-1">
-			{@render body()}
-		</div>
-		<SiteFooter compact={false} />
-	{/if}
-</div>
+		{:else}
+			<SiteHeader dashboard={false} />
+			<div class="flex-1">
+				{@render body()}
+			</div>
+			<SiteFooter compact={false} />
+		{/if}
+	</div>
+{/if}
 
 <style>
 	.outage {

@@ -332,6 +332,43 @@ func Message(code, name, host string) string {
 	return "The " + name + " connector failed."
 }
 
+// MessageFor is Message with scope guidance for kind on no_grant and
+// grant_ended (DECISIONS I-2088): connectors with narrow scopes or several
+// presets name --scope and their accepted scopes so an agent asks for the
+// narrowest scope rather than guessing a broad preset. Connectors with one
+// preset (Coolify) or an unknown kind keep Message unchanged.
+func MessageFor(kind Kind, code, name, host string) string {
+	if code != ErrNoGrant && code != ErrGrantEnded {
+		return Message(code, name, host)
+	}
+	d := Lookup(kind)
+	if d == nil || (len(d.Products) == 0 && len(d.Scopes) <= 1) {
+		return Message(code, name, host)
+	}
+	help := d.ScopeHelp()
+	if help == "" {
+		return Message(code, name, host)
+	}
+	if code == ErrNoGrant {
+		return "This machine has no grant for the " + name + " connector. Ask for one: repose-ask --grant " + name + ` --scope <scope> "<why>" (` + help + ")."
+	}
+	return "The grant for the " + name + " connector ended. Ask again: repose-ask --grant " + name + ` --scope <scope> "<why>" (` + help + ")."
+}
+
+// GitHubRepoMessage is MessageFor for a GitHub connector when the request
+// already names owner/repo (git-credential, ghrelay; DECISIONS I-2088): it
+// prints the exact repo:edit:owner/repo (and repo:read:owner/repo) command so
+// an agent never asks for editor across every repository.
+func GitHubRepoMessage(code, name, repo string) string {
+	if (code == ErrNoGrant || code == ErrGrantEnded) && ValidGitHubRepo(repo) {
+		if code == ErrNoGrant {
+			return "This machine has no grant for the " + name + " connector. Ask for " + repo + ": repose-ask --grant " + name + " --scope repo:edit:" + repo + ` "<why>" (or repo:read:` + repo + ")."
+		}
+		return "The grant for the " + name + " connector ended. Ask again for " + repo + ": repose-ask --grant " + name + " --scope repo:edit:" + repo + ` "<why>" (or repo:read:` + repo + ")."
+	}
+	return MessageFor(KindGitHub, code, name, "")
+}
+
 // BrokenMessage is Message(ErrConnectorBroken) in a kind's own words: a
 // federated connector has no token to replace, its provider refused its
 // roles (ENG-334). scope names the role when the grant has one.

@@ -29,7 +29,7 @@ export const DEFAULT_RETURN = '/projects' as const;
  * `?return=` from a URL, which is why it matches the whole value against
  * this list rather than checking the shape of whatever arrived.
  */
-export const RETURN_PATHS = ['/billing'] as const;
+export const RETURN_PATHS = ['/billing', '/workspace'] as const;
 export type ReturnPath = (typeof RETURN_PATHS)[number];
 
 /**
@@ -49,14 +49,14 @@ export function isAnswerReturn(v: unknown): v is AnswerReturn {
 }
 
 /**
- * The dashboard's own pages: the four prefixes a signed-out visitor is
- * turned away from, and so the four a sign-in may come back to when the
+ * The dashboard's own pages: the five prefixes a signed-out visitor is
+ * turned away from, and so the five a sign-in may come back to when the
  * browser remembered where it turned them away from (ENG-44). One
  * definition, read by the layout's guard and by the return rule, so the
  * two cannot disagree about what a private page is.
  *
  * Safe as a return target by construction and not by trust: the pattern
- * is anchored and its second character is the start of one of four
+ * is anchored and its second character is the start of one of five
  * words, so no value matching it can be `//evil.com` or anything but a
  * path of this site. It is never read from a URL -- `GET /signin` takes
  * its `?return=` from one and still matches whole paths against
@@ -64,7 +64,7 @@ export function isAnswerReturn(v: unknown): v is AnswerReturn {
  * in a link. This one is only ever a pathname the browser itself was
  * just on.
  */
-const PRIVATE_PATH = /^\/(projects|questions|billing|settings)(\/|$)/;
+const PRIVATE_PATH = /^\/(projects|questions|billing|settings|workspace)(\/|$)/;
 
 /** Whether p is one of the dashboard's own pages. */
 export function isPrivatePath(p: string): boolean {
@@ -76,7 +76,9 @@ export type SignInReturn = ReturnPath | typeof DEFAULT_RETURN | AnswerReturn;
 
 /** The href for a return path: a fixed one through resolve, an answer link as it is. */
 export function returnHref(r: SignInReturn): string {
-	return isAnswerReturn(r) ? r : resolve(r);
+	if (isAnswerReturn(r)) return r;
+	if (r === '/workspace') return resolve('/(workspace)/workspace');
+	return resolve(r);
 }
 
 /** The path Logto is told to come back to, and the only path the cookie below is sent to. */

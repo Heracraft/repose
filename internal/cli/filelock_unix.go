@@ -54,3 +54,26 @@ func lockFileCtx(ctx context.Context, path string) (func(), error) {
 		_ = f.Close()
 	}, nil
 }
+
+// tryLockFile takes an exclusive non-blocking advisory lock on path.
+// It returns (unlock, true, nil) when acquired and (nil, false, nil)
+// when another process already holds it.
+func tryLockFile(path string) (func(), bool, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == syscall.EWOULDBLOCK {
+		_ = f.Close()
+		return nil, false, nil
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, false, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, true, nil
+}

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -26,6 +27,7 @@ import (
 	"github.com/heracraft/repose/internal/hostd/hostinfo"
 	"github.com/heracraft/repose/internal/hostd/lvm"
 	"github.com/heracraft/repose/internal/hostd/register"
+	"github.com/heracraft/repose/internal/hostd/selftest"
 	"github.com/heracraft/repose/internal/hostd/shell"
 	"github.com/heracraft/repose/internal/hostd/state"
 	"github.com/heracraft/repose/internal/hostd/storeview"
@@ -52,6 +54,7 @@ commands:
   state export   print the state as JSON (daemon running or not)
   state import   load a JSON export into an empty state.db (daemon stopped)
   audit-login    PAM hook: record an operator login
+  selftest       check what this binary needs from the machine (the updater runs it first)
   version        print the version
 `
 
@@ -76,6 +79,7 @@ func options(fs *flag.FlagSet) *app.Options {
 	fs.StringVar(&o.TokenPath, "join-token", "/run/repose/join-token", "one-shot join token")
 	fs.StringVar(&o.MetricsAddr, "metrics-addr", "", "Prometheus listen address (default: WireGuard address:9101)")
 	fs.StringVar(&o.ControlSock, "control-sock", "/run/repose/hostd.sock", "operator control socket")
+	fs.StringVar(&o.UpdateStateDir, "update-state", "", "repose-hostd-update's state directory on an owned host (default: /var/lib/repose/hostd-update, or <install>/update on a Mac; DECISIONS I-2063)")
 	fs.BoolVar(&o.GuestdUnix, "guestd-unix", false, "reach guestd over <guest dir>/guestd.sock instead of vsock (dev)")
 	fs.StringVar(&o.SnapshotDir, "snapshot-dir", "", "store snapshots under a directory instead of Blob")
 	fs.StringVar(&o.BlobURL, "blob-url", "", "Azure Blob service URL")
@@ -195,6 +199,21 @@ func dispatch(cmd string, args []string, o *app.Options) int {
 	switch cmd {
 	case "version":
 		fmt.Println("hostd", version)
+		return 0
+	case "selftest":
+		// DECISIONS I-2063: the updater runs the new binary's selftest
+		// before it replaces the running one; exit 1 refuses the update.
+		exe, _ := os.Executable()
+		cs := selftest.Run(selftest.Env{GOOS: runtime.GOOS, ExeDir: filepath.Dir(exe)})
+		for _, c := range cs {
+			if c.Err != nil {
+				fmt.Printf("missing %s: %v\n", c.Name, c.Err)
+			}
+		}
+		if len(selftest.Failed(cs)) > 0 {
+			return 1
+		}
+		fmt.Printf("selftest ok: %d checks\n", len(cs))
 		return 0
 	case "run":
 		if err := app.Run(ctx, *o, log); err != nil {

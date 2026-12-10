@@ -47,7 +47,8 @@ const (
 	ExitNoChannel = 4 // the owner has no channel on: email, ntfy or Google Chat
 	ExitCancelled = 5 // dismissed, withdrawn, the machine stopped, or the question was lost
 	// ExitAnsweredInTerminal: the user sent the agent a prompt, which
-	// closed its open questions (DECISIONS I-690).
+	// closed its open questions (DECISIONS I-690). A grant ask stays
+	// open on a prompt, so --grant never exits 6 (DECISIONS I-2068).
 	ExitAnsweredInTerminal = 6
 	// ExitAskedNotAnswered: the question is open and this command stopped
 	// waiting for it, so the owner may still answer (DECISIONS I-1406).
@@ -119,7 +120,7 @@ which it prints on stdout. With --options (at most three) the reply is one
 of them, and ntfy, email and Google Chat offer one-click buttons. The
 owner can also reply on the dashboard or with ` + "`repose reply`" + ` on their
 laptop. A prompt the user types to the asking agent closes its open
-questions.
+questions, all but a --grant ask.
 
 --secret NAME asks the owner for the value of the secret NAME instead,
 with REASON saying what it is for and where they get it. They paste it on
@@ -130,18 +131,22 @@ machine has it: the next command reads $NAME and
 without --timeout.
 
 --grant CONNECTOR asks the owner to let this machine use the connector
-CONNECTOR, with REASON saying what for. --scope picks one of the
-connector's scopes (the first by default), or names less where the
-connector allows it, like dns:edit:example.com,workers:read; --for how
-long (1h by default, at most 24h). The owner answers with one tap, or on the dashboard
-for a scope that can change a whole cloud account. An ask for this
-machine's own GitHub repository is granted at once. When the machine
-has a grant of CONNECTOR that ends before the time asked, or another
-scope, the owner is asked to extend it; if they say no, the machine keeps
-the grant it has. A grant that already covers the ask answers at once.
-repose-ask returns once the machine has the grant; the connector's MCP
-server works from the next call. Nothing is printed on stdout. It waits
-2 hours without --timeout.
+CONNECTOR, with REASON saying what for. --scope picks the narrowest scope
+the step needs: comma-joined product:access[:resource] parts where the
+connector supports them (like repo:edit:owner/repo,
+dns:edit:example.com,workers:read, or s3:edit:bucket/prefix), or a preset
+(the first by default; use editor only when no narrow scope covers the
+step). ` + "`repose-mcp status --json`" + ` lists each connector's scopes and
+narrow_scopes. --for sets how long (1h by default, at most 24h). The owner
+answers with one tap, or on the dashboard for a scope that can change a
+whole cloud account. An ask for this machine's own GitHub repository is
+granted at once. When the machine has a grant of CONNECTOR that ends before
+the time asked, or another scope, the owner is asked to extend it; if they
+say no, the machine keeps the grant it has. A grant that already covers the
+ask answers at once. repose-ask returns once the machine has the grant; the
+connector's MCP server works from the next call. Nothing is printed on
+stdout. It waits 2 hours without --timeout. A prompt the user types to the
+agent leaves it open, since only the owner's Grant or Deny answers it.
 
 --link URL [--label TEXT] gives the question a button to what it is about,
 as repose-notify --link does.
@@ -152,7 +157,8 @@ machine, and prints how many.
 
 exit status: 0 answered, 1 the question was never asked, 2 usage, 3 timed
 out, 4 no notification channel is on, 5 cancelled (dismissed, withdrawn,
-the machine stopped, or lost), 6 the user answered in the terminal, 7
+the machine stopped, or lost), 6 the user answered in the terminal (never
+for --grant), 7
 asked and still open with nothing waiting for it, 8 no connector of that
 name for this project, 9 too many grant asks in the last minute (wait
 the seconds it printed), 130 interrupted
@@ -830,8 +836,13 @@ func opened(code int, body []byte, o subOpts, c *http.Client) (hooks.AskState, *
 			return hooks.AskState{}, &outcome{code: ExitNoConnector,
 				msg: fmt.Sprintf("this project has no connector named %s", o.grant)}
 		case code == http.StatusNotFound && strings.Contains(string(body), "invalid_scope"):
-			return hooks.AskState{}, &outcome{code: ExitUsage,
-				msg: fmt.Sprintf("the %s connector has no scope %s", o.grant, o.scope)}
+			msg := fmt.Sprintf("the %s connector has no scope %s", o.grant, o.scope)
+			if d := connectors.Lookup(connectorKind(o.grant)); d != nil {
+				if help := d.ScopeHelp(); help != "" {
+					msg += " (" + help + ")"
+				}
+			}
+			return hooks.AskState{}, &outcome{code: ExitUsage, msg: msg}
 		case code == http.StatusBadRequest:
 			return hooks.AskState{}, &outcome{code: ExitUsage, msg: "guestd refused the question: " + strings.TrimSpace(string(body))}
 		default:
@@ -966,6 +977,16 @@ func keptLine(name string, had *connectors.GuestEntry) string {
 		return ""
 	}
 	return "repose-ask: this machine keeps the " + name + " connector" + grantLine(e) + "\n"
+}
+
+// connectorKind returns the kind of name from mcp.json, or "".
+func connectorKind(name string) connectors.Kind {
+	var gf connectors.GuestFile
+	b, err := os.ReadFile(connectorsFile())
+	if err != nil || json.Unmarshal(b, &gf) != nil {
+		return ""
+	}
+	return gf.Connectors[name].Kind
 }
 
 // liveGrant is connector's entry in mcp.json when its grant is live and

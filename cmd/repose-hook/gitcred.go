@@ -61,12 +61,12 @@ func gitCredential(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 		// A relayed grant (DECISIONS I-1982): guestd relays every request
 		// about an owner a grant covers, so git asks a helper only when
 		// GitHub refused a request that went without a credential. No
-		// helper has a credential to give: say how to get a grant, and
-		// tell git to stop asking.
+		// helper has a credential to give: name repo with the narrow scope
+		// command (I-2088), and tell git to stop asking.
 		if ask, err := os.ReadFile(filepath.Join(dir, connectors.GitHubAskFile)); err == nil && len(strings.TrimSpace(string(ask))) > 0 {
-			_, _ = stderr.Write(ask)
+			_, _ = fmt.Fprintln(stderr, connectors.GitHubRepoMessage(connectors.ErrNoGrant, args[0], repo))
 		} else {
-			_, _ = fmt.Fprintf(stderr, "The %s grant on this machine does not reach %s. Ask for it: repose-ask --grant %s --scope repo:edit:%s \"<why>\"\n", args[0], repo, args[0], repo)
+			_, _ = fmt.Fprintf(stderr, "The %s grant on this machine does not reach %s. Ask for it: repose-ask --grant %s --scope repo:edit:%s \"<why>\" (or repo:read:%s).\n", args[0], repo, args[0], repo, repo)
 		}
 		_, _ = fmt.Fprintln(stdout, "quit=1")
 		return 0
@@ -85,8 +85,8 @@ func gitCredential(args []string, stdin io.Reader, stdout, stderr io.Writer) int
 	tok, err := os.ReadFile(filepath.Join(dir, connectors.TokenFile))
 	t := strings.TrimSpace(string(tok))
 	if err != nil || t == "" || strings.ContainsAny(t, "\r\n") {
-		if ask, err := os.ReadFile(filepath.Join(dir, connectors.GitHubAskFile)); err == nil {
-			_, _ = stderr.Write(ask)
+		if ask, err := os.ReadFile(filepath.Join(dir, connectors.GitHubAskFile)); err == nil && len(strings.TrimSpace(string(ask))) > 0 {
+			_, _ = fmt.Fprintln(stderr, connectors.GitHubRepoMessage(connectors.ErrNoGrant, args[0], repo))
 		}
 		return 0
 	}

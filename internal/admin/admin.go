@@ -78,6 +78,8 @@ const Usage = `repose-admin <command> [args]
   waitlist  list | stale [--before TIME] [--lapse] | admit HANDLE | admit --next N   (seats waitlist, I-269/I-290; admit invites: a 72 h seat hold and the email; the api invites by itself as seats free up; stale lists the rows that joined before the GET bug was fixed and --lapse takes them out of the queue with no email, I-1092)
   seats     (total, held, free, waiting, and whether the total is SEATS_TOTAL or the hosts', I-290)
   ops       list [--project ID] [--host N] [--state S] | log OPID
+  rollout   init | pubkey | show | start VERSION [--percent 5] [--previous V] [--security] | promote --percent N | halt | resume | revert [--security] | floor VERSION
+            (the signed channel owned hosts update from, I-2064)
   version
 `
 
@@ -139,6 +141,8 @@ func Run(ctx context.Context, e *Env, args []string) error {
 		return e.opsCmd(ctx, rest)
 	case "settings":
 		return e.settingsCmd(ctx, rest)
+	case "rollout":
+		return e.rolloutCmd(ctx, rest)
 	}
 	return fmt.Errorf("%w: unknown command %q", ErrUsage, cmd)
 }

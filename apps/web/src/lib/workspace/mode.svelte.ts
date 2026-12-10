@@ -1,0 +1,150 @@
+import { env } from '$env/dynamic/public';
+import { SvelteMap } from 'svelte/reactivity';
+import type { Project } from '$lib/api/types';
+
+export type WorkspaceMode = 'local' | 'hosted';
+export type WorkspaceModeState = WorkspaceMode | 'detecting';
+
+const HEALTH_PROBE_TIMEOUT_MS = 2_000;
+
+/**
+ * Pure mode resolver (Spec Section 7.1):
+ * 1. PUBLIC_WORKSPACE_MODE === 'local' -> 'local'
+ * 2. PUBLIC_WORKSPACE_MODE === 'hosted' -> 'hosted'
+ * 3. Otherwise probe same-origin GET /api/v1/health (2s timeout):
+ *    - ok + JSON { ok: true, mode: 'local' } -> 'local'
+ *    - anything else (404, non-JSON, network error, mode: 'hosted') -> 'hosted'
+ */
+export async function resolveWorkspaceMode(
+	envMode: string | undefined,
+	fetchFn: typeof fetch = fetch
+): Promise<WorkspaceMode> {
+	if (envMode === 'local') return 'local';
+	if (envMode === 'hosted') return 'hosted';
+	if (typeof fetchFn !== 'function') return 'hosted';
+
+	const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+	const timer =
+		controller !== undefined
+			? setTimeout(() => {
+					controller.abort();
+				}, HEALTH_PROBE_TIMEOUT_MS)
+			: undefined;
+
+	try {
+		const res = await fetchFn('/api/v1/health', {
+			credentials: 'same-origin',
+			headers: { Accept: 'application/json' },
+			signal: controller?.signal
+		});
+		if (!res.ok) return 'hosted';
+		const data = (await res.json()) as { ok?: unknown; mode?: unknown } | null;
+		if (data && data.ok === true && data.mode === 'local') {
+			return 'local';
+		}
+		return 'hosted';
+	} catch {
+		return 'hosted';
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+function initialMode(): WorkspaceModeState {
+	if (env.PUBLIC_WORKSPACE_MODE === 'local') return 'local';
+	if (env.PUBLIC_WORKSPACE_MODE === 'hosted') return 'hosted';
+	return 'detecting';
+}
+
+class WorkspaceModeStore {
+	#mode = $state<WorkspaceModeState>(initialMode());
+	#detectPromise: Promise<WorkspaceMode> | null = null;
+	#slugToId = new SvelteMap<string, string>();
+	#idToSlug = new SvelteMap<string, string>();
+	#slugToProject = new SvelteMap<string, Project>();
+
+	get mode(): WorkspaceModeState {
+		return this.#mode;
+	}
+
+	get isHosted(): boolean {
+		return this.#mode === 'hosted';
+	}
+
+	get isLocal(): boolean {
+		return this.#mode === 'local';
+	}
+
+	get resolved(): boolean {
+		return this.#mode !== 'detecting';
+	}
+
+	async detect(fetchFn?: typeof fetch): Promise<WorkspaceMode> {
+		if (this.#mode === 'local' || this.#mode === 'hosted') {
+			return this.#mode;
+		}
+		if (!this.#detectPromise) {
+			this.#detectPromise = resolveWorkspaceMode(env.PUBLIC_WORKSPACE_MODE, fetchFn).then(
+				(resolved) => {
+					this.#mode = resolved;
+					return resolved;
+				}
+			);
+		}
+		return this.#detectPromise;
+	}
+
+	registerProjects(projects: readonly Project[]): void {
+		const nextSlugs: Record<string, true> = {};
+		for (const p of projects) {
+			nextSlugs[p.slug] = true;
+			this.#slugToId.set(p.slug, p.id);
+			this.#idToSlug.set(p.id, p.slug);
+			this.#slugToProject.set(p.slug, p);
+		}
+		for (const slug of Array.from(this.#slugToId.keys())) {
+			if (!nextSlugs[slug]) {
+				const oldId = this.#slugToId.get(slug);
+				this.#slugToId.delete(slug);
+				this.#slugToProject.delete(slug);
+				if (oldId) this.#idToSlug.delete(oldId);
+			}
+		}
+	}
+
+	registerProject(project: Project): void {
+		this.#slugToId.set(project.slug, project.id);
+		this.#idToSlug.set(project.id, project.slug);
+		this.#slugToProject.set(project.slug, project);
+	}
+
+	projectIdForSlug(slug: string): string | undefined {
+		return this.#slugToId.get(slug);
+	}
+
+	projectForSlug(slug: string): Project | undefined {
+		return this.#slugToProject.get(slug);
+	}
+
+	slugForProjectId(id: string): string | undefined {
+		return this.#idToSlug.get(id);
+	}
+
+	listRegisteredProjects(): Project[] {
+		return Array.from(this.#slugToProject.values());
+	}
+
+	clearProjects(): void {
+		this.#slugToId.clear();
+		this.#idToSlug.clear();
+		this.#slugToProject.clear();
+	}
+
+	/** Test helper: overrides detected mode and resets in-flight probe state. */
+	setModeForTest(next: WorkspaceModeState): void {
+		this.#mode = next;
+		this.#detectPromise = null;
+	}
+}
+
+export const workspaceMode = new WorkspaceModeStore();

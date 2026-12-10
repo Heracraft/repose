@@ -1,0 +1,211 @@
+import { workspaceStore } from './store.svelte';
+
+function isTerminalTarget(target: EventTarget | null): boolean {
+	if (!(target instanceof HTMLElement)) return false;
+	return Boolean(target.closest('.xterm, .ws-xterm-host'));
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+	if (!(target instanceof HTMLElement)) return false;
+	if (target.isContentEditable) return true;
+	const tag = target.tagName;
+	return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function hasInputText(target: EventTarget | null): boolean {
+	if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
+		return target.value.trim().length > 0;
+	}
+	return false;
+}
+
+function jumpNeedsYou(direction: 1 | -1): void {
+	const needs = workspaceStore.threads.filter((t) => !t.settled && t.bucket === 'needs_you');
+	if (needs.length === 0) return;
+	const currentIdx = needs.findIndex((t) => t.id === workspaceStore.activeThreadId);
+	let nextIdx: number;
+	if (currentIdx === -1) {
+		nextIdx = direction > 0 ? 0 : needs.length - 1;
+	} else {
+		nextIdx = (currentIdx + direction + needs.length) % needs.length;
+	}
+	const target = needs[nextIdx];
+	if (target) {
+		void workspaceStore.selectThread(target.machine, target.id);
+	}
+}
+
+export interface ShortcutOptions {
+	onEscape?: () => boolean;
+}
+
+/**
+ * Installs global keyboard shortcuts for the Repose Unified Workspace and
+ * returns a cleanup callback.
+ */
+export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
+	if (typeof window === 'undefined') return () => {};
+
+	let lastEscapeAt = 0;
+
+	const onKeyDown = (e: KeyboardEvent) => {
+		const mod = e.metaKey || e.ctrlKey;
+		const key = e.key.toLowerCase();
+		const code = e.code;
+		const inTerminal = isTerminalTarget(e.target);
+
+		// Escape: let local popovers handle first, then close topmost workspace overlay
+		// (restoring split view from full-width before closing inspector), or double-Esc
+		// to stop streaming. Never steal Escape from an active focused terminal PTY.
+		if (e.key === 'Escape') {
+			if (e.defaultPrevented) return;
+			if (opts?.onEscape?.()) {
+				e.preventDefault();
+				return;
+			}
+			if (inTerminal && !workspaceStore.paletteOpen && !workspaceStore.projectSwitcherOpen) {
+				return;
+			}
+			if (workspaceStore.closeTopOverlay()) {
+				e.preventDefault();
+				return;
+			}
+			if (!inTerminal && workspaceStore.activeThread?.status === 'working') {
+				const now = Date.now();
+				if (now - lastEscapeAt < 650) {
+					e.preventDefault();
+					lastEscapeAt = 0;
+					void workspaceStore.cancelTurn();
+				} else {
+					lastEscapeAt = now;
+				}
+			}
+			return;
+		}
+
+		// Alt+ArrowDown / Alt+ArrowUp: cycle through Needs You threads.
+		// When .composer-input is focused, empty, and has queued follow-ups, ComposerBar handles
+		// Alt+ArrowUp to recall the latest queued follow-up and marks defaultPrevented.
+		if (e.altKey && !mod && !e.shiftKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+			if (inTerminal || e.defaultPrevented) return;
+			if (
+				e.key === 'ArrowUp' &&
+				e.target instanceof HTMLElement &&
+				e.target.classList.contains('composer-input') &&
+				!hasInputText(e.target) &&
+				workspaceStore.composerAttachments.length === 0 &&
+				(workspaceStore.activeThread?.queue.length ?? 0) > 0
+			) {
+				e.preventDefault();
+				void workspaceStore.recallLatestQueued();
+				return;
+			}
+			if (isEditableTarget(e.target)) return;
+			e.preventDefault();
+			jumpNeedsYou(e.key === 'ArrowDown' ? 1 : -1);
+			return;
+		}
+
+		// Alt+Shift+N: New draft task in active machine (no collision with browser Cmd+N).
+		if (e.altKey && e.shiftKey && !mod && (code === 'KeyN' || key === 'n')) {
+			if (inTerminal) return;
+			e.preventDefault();
+			workspaceStore.startDraftThread();
+			return;
+		}
+
+		// Alt+Y / Alt+N: Approve or Deny focused pending approval when one is active
+		// on the current thread and no input is holding text.
+		if (
+			e.altKey &&
+			!mod &&
+			!e.shiftKey &&
+			(code === 'KeyY' || key === 'y' || code === 'KeyN' || key === 'n')
+		) {
+			if (inTerminal) return;
+			const pending = workspaceStore.activePendingApprovals[0];
+			const editable = isEditableTarget(e.target);
+			if (pending && (!editable || !hasInputText(e.target))) {
+				if (code === 'KeyY' || key === 'y') {
+					if (pending.kind === 'secret') return;
+					e.preventDefault();
+					const decision = pending.kind === 'tool_exec' ? 'allow_once' : 'grant';
+					void workspaceStore.decideApproval(
+						pending.machine,
+						pending.id,
+						decision,
+						pending.kind === 'connector_grant' ? (pending.duration_s ?? 14400) : undefined,
+						pending.scope
+					);
+					return;
+				}
+				if (code === 'KeyN' || key === 'n') {
+					e.preventDefault();
+					void workspaceStore.decideApproval(pending.machine, pending.id, 'deny');
+					return;
+				}
+			}
+		}
+
+		if (!mod || e.altKey) return;
+
+		// mod+Shift+E: Cycle reasoning effort when active model supports effort levels.
+		if ((code === 'KeyE' || key === 'e') && e.shiftKey) {
+			if (inTerminal) return;
+			if ((workspaceStore.currentModelOption?.effort_levels?.length ?? 0) > 1) {
+				e.preventDefault();
+				void workspaceStore.cycleEffort();
+			}
+			return;
+		}
+
+		// mod+K: Command Palette.
+		if (key === 'k' && !e.shiftKey) {
+			e.preventDefault();
+			workspaceStore.paletteOpen = !workspaceStore.paletteOpen;
+			return;
+		}
+
+		// mod+F: Find in active thread when a conversation is open.
+		if (
+			key === 'f' &&
+			!e.shiftKey &&
+			!workspaceStore.draftNewThread &&
+			workspaceStore.activeThread &&
+			!workspaceStore.paletteOpen &&
+			!workspaceStore.newMachineModalOpen
+		) {
+			e.preventDefault();
+			workspaceStore.openFindInThread();
+			return;
+		}
+
+		// mod+Shift+B: Toggle Preview Inspector.
+		if (key === 'b' && e.shiftKey) {
+			e.preventDefault();
+			workspaceStore.toggleInspector('preview');
+			return;
+		}
+
+		// mod+Shift+I: Toggle Machine Inspector.
+		if (key === 'i' && e.shiftKey) {
+			e.preventDefault();
+			workspaceStore.toggleInspector('machine');
+			return;
+		}
+
+		// Let terminal receive standard control sequences (Ctrl+D, Ctrl+N, Ctrl+B, Ctrl+Y).
+		if (inTerminal) return;
+
+		// mod+B: Toggle Left Rail.
+		if (key === 'b' && !e.shiftKey) {
+			e.preventDefault();
+			workspaceStore.railOpen = !workspaceStore.railOpen;
+		}
+	};
+
+	window.addEventListener('keydown', onKeyDown);
+	return () => {
+		window.removeEventListener('keydown', onKeyDown);
+	};
+}

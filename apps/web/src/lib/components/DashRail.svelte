@@ -4,8 +4,8 @@
     edge, with the logo, primary places, active projects list, compact memory /
     plan status, and the account menu at the bottom.
   - Phone / tablet (< 1024px): a compact 48px sticky top bar (logo + 28px avatar
-    account trigger) and a fixed 56px bottom tab bar with the four core places
-    (Projects, Questions, Connectors, Settings) — zero horizontal clipping.
+    account trigger) and a fixed 56px bottom tab bar with the five core places
+    (Projects, Workspace, Questions, Connectors, Settings) — zero horizontal clipping.
     Hosts and Billing stay one tap away in the Account menu.
 
   One <nav aria-label="Dashboard"> serves both layouts so landmarks and testids
@@ -35,9 +35,17 @@
 
 	const ROWS = 8;
 
-	type Place = 'projects' | 'questions' | 'connectors' | 'settings' | 'hosts' | 'billing';
+	type Place =
+		| 'projects'
+		| 'workspace'
+		| 'questions'
+		| 'connectors'
+		| 'settings'
+		| 'hosts'
+		| 'billing';
 	const places: { id: Place; href: string; label: string; secondary?: boolean }[] = [
 		{ id: 'projects', href: resolve('/projects'), label: 'Projects' },
+		{ id: 'workspace', href: resolve('/(workspace)/workspace'), label: 'Workspace' },
 		{ id: 'questions', href: resolve('/questions'), label: 'Questions' },
 		{ id: 'connectors', href: resolve('/connectors'), label: 'Connectors' },
 		{ id: 'settings', href: resolve('/settings'), label: 'Settings' },
@@ -238,6 +246,9 @@
 										<rect x="9" y="2.25" width="4.75" height="4.75" rx="1" />
 										<rect x="2.25" y="9" width="4.75" height="4.75" rx="1" />
 										<rect x="9" y="9" width="4.75" height="4.75" rx="1" />
+									{:else if place.id === 'workspace'}
+										<rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+										<path d="M6 2.5v11" />
 									{:else if place.id === 'questions'}
 										<path
 											d="M2.5 4a1.5 1.5 0 0 1 1.5-1.5h8A1.5 1.5 0 0 1 13.5 4v5.5A1.5 1.5 0 0 1 12 11H7l-3 2.5V11a1.5 1.5 0 0 1-1.5-1.5Z"
@@ -460,7 +471,7 @@
 	}
 	.places {
 		display: grid;
-		grid-template-columns: repeat(4, minmax(0, 1fr));
+		grid-template-columns: repeat(5, minmax(0, 1fr));
 		height: 3.5rem;
 		margin: 0;
 		padding: 0 0.25rem;
@@ -538,8 +549,9 @@
 		height: 0.9375rem;
 		padding: 0 0.2rem;
 		border-radius: var(--hk-radius-pill);
-		background: var(--hk-warn-dot);
-		color: #09090b;
+		background: var(--hk-warn-wash);
+		color: var(--hk-warn);
+		border: 1px solid color-mix(in srgb, var(--hk-warn) 25%, transparent);
 		font-size: 0.625rem;
 		font-weight: 600;
 		line-height: 1;

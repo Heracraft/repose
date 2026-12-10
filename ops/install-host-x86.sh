@@ -256,7 +256,7 @@ loop_pool_gib() {
 empty_disk() {
   local name type bytes ro rm model best="" best_bytes=0
   while read -r name type bytes ro rm model; do
-    [ "$type" = disk ] && [ "$ro" = 0 ] && [ "$rm" = 0 ] || continue
+    if [ "$type" != disk ] || [ "$ro" != 0 ] || [ "$rm" != 0 ]; then continue; fi
     case $name in /dev/zram* | /dev/nbd* | /dev/ram* | /dev/loop*) continue ;; esac
     case $model in *"Instance Storage"* | *"NVMe Direct Disk"* | nvme_card* | *EphemeralDisk*) continue ;; esac
     [ "$bytes" -ge $((40 * 1024 * 1024 * 1024)) ] 2>/dev/null || continue
@@ -789,47 +789,81 @@ fi
 REPOSE_HOST_FILE
   install_file 0755 /usr/local/lib/repose/repose-hostd-update <<'REPOSE_HOST_FILE'
 #!/bin/bash
-# hostd's unattended update on a host repose does not rebuild: the Mac
-# appliance and a machine ops/install-host-x86.sh set up (DECISIONS
-# I-1496). repose-hostd-update.timer runs it every 30 minutes.
+# hostd's unattended update on a host repose does not rebuild: a machine
+# ops/install-host-x86.sh set up (DECISIONS I-1496). repose-hostd-update.timer
+# runs it every 30 minutes.
 #
-# The channel is the newest release `hostd-<version>` that is not a draft
-# and carries a `manifest.json`, found through GitHub's releases API,
-# anonymously, in version order (sort -V: 2026.11.23 after 2026.11.22.10).
-# The repository's releases are immutable, so there is no moving channel
-# release; `hostd-stable` is a dead name and is passed over. The lookup is
-# not the trust; the manifest's signature is:
-#   {"version": "...",
-#    "arches": {"amd64": {"url": "...", "sha256": "..."},
-#               "arm64": {"url": "...", "sha256": "..."}},
-#    "signature": "<base64>"}
-# signed with the release key (install.sh RELEASE_PUBKEY) over this text,
-# one line each, the arches in that order:
+# Which version. With the rollout channel's public key in
+# /etc/repose/channel.pub, the host runs what the signed channel names for
+# it (DECISIONS I-2064; internal/hostrollout has the rules and the Go twin
+# of this script): the channel at $channel_url names a target, the percent
+# of owned hosts that run it, the previous version everyone else runs, a
+# floor nothing goes below, and a halt. The host's bucket is
+#   sha256("repose-hostd-rollout v1\n" + host_id), first 4 bytes, mod 100
+# and it runs the target when its bucket is under the percent. The channel
+# is signed over this text with the channel key, one line each:
+#   repose-hostd-channel v1
+#   seq <n>
+#   target <version>
+#   percent <0..100>
+#   previous <version>
+#   floor <version>
+#   halt <0|1>
+#   security <0|1>
+#   signed_at <unix>
+# A channel with a lower seq than one this host read is refused; the
+# highest floor this host has read stands. A version this host rolled back
+# from is not installed again without --force, and the owner's hold
+# (DECISIONS I-2066, the unix time in $state/hold) keeps every version off
+# but a security target. The channel names a version; its manifest comes
+# from the release hostd-<version>, and the manifest, not the channel, is
+# the trust for the binary.
+#
+# Without the channel key, or while the api serves no channel (404) and none
+# is kept, the version is the newest release `hostd-<version>` that is not a
+# draft and carries a `manifest.json`, found through GitHub's releases API,
+# anonymously, in version order, as before I-2064; a lookup the API refuses
+# (403 or 429) uses the manifest kept from the last run.
+#
+# The manifest's signature, with the release key over:
 #   repose-hostd-manifest v1
 #   version <version>
 #   amd64 <sha256> <url>
 #   arm64 <sha256> <url>
-# Each verified manifest is kept in the state directory; a lookup the API
-# refuses (403 or 429: its anonymous rate limit) uses the kept one, which
-# for a host already on it is nothing to do, and exits 0. A manifest that
-# does not verify, a version older than the running one, or a binary whose
-# sha256 differs changes nothing. Otherwise the binary is written beside
-# /usr/local/bin/hostd, asked its version, renamed over the old one and
-# hostd restarted; hostd.service has KillMode=process, so the guests keep
-# running and hostd reconciles them at its start.
+#
+# The install (DECISIONS I-2063). The binary is fetched beside
+# /usr/local/bin/hostd, its sha256 and its own version checked, and its
+# `hostd selftest` run (exit 2 is a hostd older than selftest, which is
+# passed). The running binary is kept as hostd.prev, the new one renamed
+# over it and hostd restarted (KillMode=process: the guests keep running).
+# The update stands once the restarted hostd answers `hostd status` with
+# the new version and, if the old one was connected to the api, is
+# connected again, within $health_wait seconds. Otherwise hostd.prev goes
+# back, hostd restarts, the version is added to $state/bad and the run
+# fails. $state/last-result.json says what the last install did; hostd
+# reports it to the api in its Hello.
 #
 #   repose-hostd-update [--manifest-url URL] [--force]
 #
-# Environment (tests): REPOSE_HOSTD_RELEASES_URL, REPOSE_HOSTD_MANIFEST_URL,
-# REPOSE_HOSTD_BIN, REPOSE_HOSTD_STATE_DIR, REPOSE_RELEASE_PUBKEY_FILE,
-# REPOSE_HOSTD_RESTART (the command that restarts hostd).
+# Environment (tests and the installer): REPOSE_HOSTD_RELEASES_URL,
+# REPOSE_HOSTD_MANIFEST_URL, REPOSE_HOSTD_CHANNEL_URL,
+# REPOSE_HOSTD_DOWNLOAD_BASE, REPOSE_HOSTD_BIN, REPOSE_HOSTD_STATE_DIR,
+# REPOSE_HOSTD_HOST_JSON, REPOSE_RELEASE_PUBKEY_FILE,
+# REPOSE_CHANNEL_PUBKEY_FILE, REPOSE_HOSTD_RESTART (the command that
+# restarts hostd), REPOSE_HOSTD_HEALTH_WAIT (seconds; 0 skips the check,
+# as the installer does before hostd has ever run),
+# REPOSE_HOSTD_HEALTH_INTERVAL.
 set -euo pipefail
 
 releases="https://api.github.com/repos/Heracraft/repose/releases?per_page=100"
+channel_url="https://api.repose.run/v1/public/hostd-channel"
+download="https://github.com/Heracraft/repose/releases/download"
 url=""
 # shellcheck source=/dev/null
 [ -r /etc/repose/hostd-update.env ] && . /etc/repose/hostd-update.env
 releases=${REPOSE_HOSTD_RELEASES_URL:-$releases}
+channel_url=${REPOSE_HOSTD_CHANNEL_URL:-$channel_url}
+download=${REPOSE_HOSTD_DOWNLOAD_BASE:-$download}
 url=${REPOSE_HOSTD_MANIFEST_URL:-$url}
 force=0
 while [ $# -gt 0 ]; do
@@ -841,8 +875,13 @@ while [ $# -gt 0 ]; do
 done
 bin=${REPOSE_HOSTD_BIN:-/usr/local/bin/hostd}
 state=${REPOSE_HOSTD_STATE_DIR:-/var/lib/repose/hostd-update}
+host_json=${REPOSE_HOSTD_HOST_JSON:-/var/lib/repose/hostd/host.json}
 pubkey=${REPOSE_RELEASE_PUBKEY_FILE:-/etc/repose/release.pub}
+chankey=${REPOSE_CHANNEL_PUBKEY_FILE:-/etc/repose/channel.pub}
 restart=${REPOSE_HOSTD_RESTART:-systemctl restart hostd.service}
+health_wait=${REPOSE_HOSTD_HEALTH_WAIT:-300}
+health_interval=${REPOSE_HOSTD_HEALTH_INTERVAL:-5}
+health_stable=${REPOSE_HOSTD_HEALTH_STABLE:-2}
 say() { echo "repose-hostd-update: $*"; }
 start=$(date +%s.%N)
 
@@ -852,14 +891,165 @@ case "$(uname -m)" in
   *) say "event=update_refused reason=arch arch=$(uname -m)" >&2; exit 1 ;;
 esac
 
+mkdir -p "$state" && chmod 0700 "$state"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$state/lock"
+  if ! flock -n 9; then
+    say "event=locked"
+    exit 0
+  fi
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 m=$tmp/manifest.json
 cached=$state/manifest.json
 from_cache=0
 
-if [ -z "$url" ]; then
-  code=$(curl -sS --max-time 60 -H 'Accept: application/vnd.github+json' -o "$tmp/releases.json" -w '%{http_code}' "$releases" 2>/dev/null) || code=000
+# vcmp A B prints -1, 0 or 1: dotted numbers part by part, a missing part
+# 0 (internal/hostrollout.CompareVersions).
+vcmp() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    na = split(a, x, "."); nb = split(b, y, "."); n = na > nb ? na : nb
+    for (i = 1; i <= n; i++) {
+      p = (i <= na) ? x[i] + 0 : 0; q = (i <= nb) ? y[i] + 0 : 0
+      if (p < q) { print -1; exit } if (p > q) { print 1; exit }
+    }
+    print 0 }'
+}
+is_version() { [[ $1 =~ ^[0-9]+(\.[0-9]+)*$ ]] && [ ${#1} -le 64 ]; }
+verify() { # signed-text-file signature-base64 pubkey-file
+  printf '%s' "$2" | base64 -d > "$tmp/sig.bin" 2>/dev/null &&
+    openssl dgst -sha256 -verify "$3" -signature "$tmp/sig.bin" "$1" >/dev/null 2>&1
+}
+# result OUTCOME VERSION FROM: what the last install did, for hostd's Hello and Heartbeat.
+result() {
+  jq -n --arg o "$1" --arg v "$2" --arg f "$3" --argjson at "$(date +%s)" \
+    '{outcome: $o, version: $v, from: $f, at: $at}' > "$state/last-result.json.tmp"
+  mv -f "$state/last-result.json.tmp" "$state/last-result.json"
+}
+# mark_bad VERSION: record VERSION in $state/bad once, atomically.
+mark_bad() {
+  local v=$1
+  if grep -Fqx -- "$v" "$state/bad" 2>/dev/null; then
+    return 0
+  fi
+  { [ -f "$state/bad" ] && cat "$state/bad"; printf '%s\n' "$v"; } > "$state/bad.tmp"
+  mv -f "$state/bad.tmp" "$state/bad"
+}
+hold_until() {
+  local h
+  h=$(cat "$state/hold" 2>/dev/null || echo 0)
+  [[ $h =~ ^[0-9]+$ ]] || h=0
+  echo "$h"
+}
+
+current=$("$bin" version 2>/dev/null | awk '{ print $2 }') || current=""
+downgrade=0
+
+# ---- the version: the channel's word, or the newest release -------------
+mode=releases
+if [ -z "$url" ] && [ -s "$chankey" ] && grep -q 'BEGIN PUBLIC KEY' "$chankey"; then
+  mode=channel
+  c=$tmp/channel.json
+  kept_channel=$state/channel.json
+  code=$(curl -sSL --proto =https,http --proto-redir =https,http --max-time 60 --max-filesize 65536 -o "$c" -w '%{http_code}' "$channel_url" 2>/dev/null) || code=000
+  if [ "$code" != 200 ]; then
+    if [ -s "$kept_channel" ]; then
+      say "event=channel_fetch_failed status=$code using=kept"
+      cp "$kept_channel" "$c"
+    elif [ "$code" = 404 ]; then
+      say "event=no_channel status=404"
+      mode=releases
+    else
+      say "event=channel_fetch_failed status=$code"
+      exit 0
+    fi
+  elif [ "$(wc -c < "$c")" -gt 65536 ]; then
+    say "event=channel_refused reason=size" >&2
+    exit 1
+  fi
+fi
+
+if [ "$mode" = channel ]; then
+  cfield() { jq -er "$1" "$c" 2>/dev/null; }
+  if ! seq=$(cfield .seq) || ! target=$(cfield .target) || ! percent=$(cfield .percent) ||
+    ! previous=$(cfield .previous) || ! floor=$(cfield .floor) ||
+    ! halt=$(cfield 'if (.halt | type) == "boolean" then (.halt | tostring) else error("halt") end') ||
+    ! security=$(cfield 'if (.security | type) == "boolean" then (.security | tostring) else error("security") end') ||
+    ! signed_at=$(cfield .signed_at) || ! csig=$(cfield .signature) ||
+    ! [[ $seq =~ ^[0-9]+$ ]] || [ "$seq" -lt 1 ] || ! [[ $percent =~ ^[0-9]+$ ]] || ! [[ $signed_at =~ ^[0-9]+$ ]] ||
+    [ "$percent" -gt 100 ] || ! is_version "$target" || ! is_version "$previous" || ! is_version "$floor" ||
+    [ "$(vcmp "$previous" "$floor")" = -1 ] || [ "$(vcmp "$target" "$floor")" = -1 ]; then
+    say "event=channel_refused reason=shape" >&2
+    exit 1
+  fi
+  h=0; [ "$halt" = true ] && h=1
+  s=0; [ "$security" = true ] && s=1
+  printf 'repose-hostd-channel v1\nseq %s\ntarget %s\npercent %s\nprevious %s\nfloor %s\nhalt %s\nsecurity %s\nsigned_at %s\n' \
+    "$seq" "$target" "$percent" "$previous" "$floor" "$h" "$s" "$signed_at" > "$tmp/channel.signed"
+  if ! verify "$tmp/channel.signed" "$csig" "$chankey"; then
+    say "event=channel_refused reason=signature seq=$seq" >&2
+    exit 1
+  fi
+  kept_seq=$(cat "$state/seq" 2>/dev/null || echo 0)
+  [[ $kept_seq =~ ^[0-9]+$ ]] || kept_seq=0
+  if [ "$seq" -lt "$kept_seq" ]; then
+    say "event=stale_seq seq=$seq kept=$kept_seq"
+    exit 0
+  fi
+  kept_floor=$(cat "$state/floor" 2>/dev/null || true)
+  if ! is_version "$kept_floor" || [ "$(vcmp "$floor" "$kept_floor")" = 1 ]; then
+    kept_floor=$floor
+  fi
+  cp "$c" "$state/channel.json.tmp" && mv -f "$state/channel.json.tmp" "$state/channel.json"
+  echo "$seq" > "$state/seq.tmp" && mv -f "$state/seq.tmp" "$state/seq"
+  echo "$kept_floor" > "$state/floor.tmp" && mv -f "$state/floor.tmp" "$state/floor"
+  say "event=channel_verified seq=$seq target=$target percent=$percent previous=$previous"
+
+  if [ "$h" = 1 ] && [ -n "$current" ]; then
+    say "event=halted seq=$seq"
+    exit 0
+  fi
+  host_id=$(jq -r '.host_id // empty' "$host_json" 2>/dev/null || true)
+  bucket=99
+  if [ -n "$host_id" ]; then
+    sum=$(printf 'repose-hostd-rollout v1\n%s' "$host_id" | sha256sum | cut -c1-8)
+    bucket=$((16#$sum % 100))
+  fi
+  want=$previous
+  [ "$h" = 0 ] && [ "$bucket" -lt "$percent" ] && want=$target
+  if [ -n "$current" ] && [ "$current" != dev ] && [ "$(vcmp "$want" "$current")" = 0 ] && [ "$force" = 0 ]; then
+    say "event=up_to_date version=$current bucket=$bucket"
+    exit 0
+  fi
+  if [ "$(vcmp "$want" "$kept_floor")" = -1 ]; then
+    say "event=below_floor version=$want floor=$kept_floor"
+    exit 0
+  fi
+  if [ "$force" = 0 ] && grep -Fqx -- "$want" "$state/bad" 2>/dev/null; then
+    say "event=bad_version version=$want"
+    exit 0
+  fi
+  hold=$(hold_until)
+  if [ "$force" = 0 ] && [ "$hold" -gt "$(date +%s)" ] && ! { [ "$s" = 1 ] && [ "$want" = "$target" ]; }; then
+    say "event=held version=$want until=$hold"
+    exit 0
+  fi
+  if [ -n "$current" ] && [ "$current" != dev ] && [ "$(vcmp "$want" "$current")" = -1 ]; then
+    downgrade=1
+  fi
+  url="$download/hostd-$want/manifest.json"
+  say "event=channel_names version=$want bucket=$bucket"
+fi
+
+if [ "$mode" = releases ] && [ -z "$url" ]; then
+  hold=$(hold_until)
+  if [ "$force" = 0 ] && [ -n "$current" ] && [ "$hold" -gt "$(date +%s)" ]; then
+    say "event=held until=$hold"
+    exit 0
+  fi
+  code=$(curl -sSL --proto =https,http --proto-redir =https,http --max-time 60 --max-filesize 8388608 -H 'Accept: application/vnd.github+json' -o "$tmp/releases.json" -w '%{http_code}' "$releases" 2>/dev/null) || code=000
   if [ "$code" != 200 ]; then
     say "event=lookup_failed status=$code"
     case $code in
@@ -884,8 +1074,14 @@ if [ -z "$url" ]; then
     say "event=release_found tag=$tag"
   fi
 fi
-if [ "$from_cache" = 0 ] && ! curl -fsSL --max-time 60 -o "$m" "$url"; then
+
+# ---- the manifest --------------------------------------------------------
+if [ "$from_cache" = 0 ] && ! curl -fsSL --proto =https,http --proto-redir =https,http --max-time 60 --max-filesize 1048576 -o "$m" "$url"; then
   say "event=manifest_fetch_failed" >&2
+  exit 1
+fi
+if [ "$(wc -c < "$m")" -gt 1048576 ]; then
+  say "event=update_refused reason=manifest_size" >&2
   exit 1
 fi
 field() { jq -er "$1" "$m" 2>/dev/null; }
@@ -897,33 +1093,40 @@ if ! version=$(field .version) || ! sig=$(field .signature) ||
 fi
 printf 'repose-hostd-manifest v1\nversion %s\namd64 %s %s\narm64 %s %s\n' \
   "$version" "$a_sum" "$a_url" "$r_sum" "$r_url" > "$tmp/signed"
-if ! printf '%s' "$sig" | base64 -d > "$tmp/sig" 2>/dev/null ||
-  ! openssl dgst -sha256 -verify "$pubkey" -signature "$tmp/sig" "$tmp/signed" >/dev/null 2>&1; then
+if ! verify "$tmp/signed" "$sig" "$pubkey"; then
   say "event=update_refused reason=signature version=$version" >&2
   exit 1
 fi
 say "event=manifest_verified version=$version"
-if [ "$from_cache" = 0 ]; then
-  mkdir -p "$state"
+if [ "$mode" = channel ] && [ "$version" != "$want" ]; then
+  say "event=update_refused reason=channel_mismatch version=$version channel=$want" >&2
+  exit 1
+fi
+if [ "$from_cache" = 0 ] && [ "$mode" = releases ]; then
   cp "$m" "$cached.tmp" && mv -f "$cached.tmp" "$cached"
 fi
 
-current=$("$bin" version 2>/dev/null | awk '{ print $2 }') || current=""
 if [ "$current" = "$version" ] && [ "$force" = 0 ]; then
   say "event=up_to_date version=$version"
   exit 0
 fi
-if [ -n "$current" ] && [ "$current" != dev ] && [ "$force" = 0 ] &&
-  [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -1)" = "$current" ]; then
+if [ "$force" = 0 ] && grep -Fqx -- "$version" "$state/bad" 2>/dev/null; then
+  say "event=bad_version version=$version"
+  exit 0
+fi
+if [ "$mode" = releases ] && [ -n "$current" ] && [ "$current" != dev ] && [ "$force" = 0 ] &&
+  [ "$(vcmp "$version" "$current")" = -1 ]; then
   say "event=update_refused reason=older version=$version running=$current" >&2
   exit 1
 fi
 
+# ---- the install ---------------------------------------------------------
 if [ "$arch" = amd64 ]; then want_url=$a_url want_sum=$a_sum; else want_url=$r_url want_sum=$r_sum; fi
-# Beside the binary, so the rename below is one filesystem's and atomic.
+# Beside the binary, so the renames below are one filesystem's and atomic.
 new="$(dirname "$bin")/.hostd.new"
+prev="$bin.prev"
 rm -f "$new"
-if ! curl -fsSL --max-time 300 -o "$new" "$want_url"; then
+if ! curl -fsSL --proto =https,http --proto-redir =https,http --max-time 300 -o "$new" "$want_url"; then
   rm -f "$new"
   say "event=binary_fetch_failed version=$version" >&2
   exit 1
@@ -940,12 +1143,111 @@ said=$("$new" version 2>/dev/null | awk '{ print $2 }') || said=""
 if [ "$said" != "$version" ]; then
   rm -f "$new"
   say "event=update_refused reason=version_mismatch version=$version binary=$said" >&2
+  mark_bad "$version"
+  result selftest_failed "$version" "${current:-}"
   exit 1
 fi
+st=0
+"$new" selftest > "$tmp/selftest" 2>&1 || st=$?
+case $st in
+  0) say "event=selftest_passed version=$version" ;;
+  2) say "event=selftest_absent version=$version" ;;
+  *)
+    rm -f "$new"
+    say "event=update_refused reason=selftest version=$version" >&2
+    sed 's/^/repose-hostd-update: selftest: /' "$tmp/selftest" >&2
+    mark_bad "$version"
+    result selftest_failed "$version" "${current:-}"
+    exit 1
+    ;;
+esac
+
+# connected: 0 when `hostd status` answers with version $1 and, when $2 is
+# 1, says it holds its stream to the api.
+connected() {
+  local s
+  s=$("$bin" status 2>/dev/null) || return 1
+  [ "$(printf '%s' "$s" | jq -r '.version // empty' 2>/dev/null)" = "$1" ] || return 1
+  [ "$2" = 0 ] || [ "$(printf '%s' "$s" | jq -r '.stream_connected // false' 2>/dev/null)" = true ]
+}
+rollback() {
+  local reason=$1
+  say "event=health_failed version=$version connected_before=$was_connected waited=$health_wait reason=$reason" >&2
+  # Record bad and last-result BEFORE restarting the old hostd so its
+  # first Hello already carries the rollback report (DECISIONS I-2065).
+  mark_bad "$version"
+  result rolled_back "$version" "${current:-}"
+  if [ -e "$prev" ]; then
+    # Atomic zero-space restore (hardlink+rename, fallback mv) so ENOSPC
+    # cannot abort rollback.
+    (ln -f "$prev" "$new" 2>/dev/null && mv -f "$new" "$bin") || mv -f "$prev" "$bin"
+    # A crash-looping bad binary stays in activating (auto-restart) and
+    # trips systemd's StartLimitBurst when restarted; stop first, then
+    # reset-failed so the rate-limit bucket clears before starting the
+    # rolled-back binary.
+    case $restart in
+      *"systemctl "*"hostd.service"*)
+        systemctl stop hostd.service 2>/dev/null || true
+        systemctl reset-failed hostd.service 2>/dev/null || true
+        ;;
+    esac
+    if ! $restart; then
+      say "event=rollback_restart_failed to=${current:-none} from=$version" >&2
+    fi
+    say "event=rolled_back to=${current:-none} from=$version" >&2
+  fi
+  exit 1
+}
+
+was_connected=0
+was_healthy=0
+if [ "$health_wait" != 0 ] && [ -n "$current" ]; then
+  if s_before=$("$bin" status 2>/dev/null); then
+    if [ "$(printf '%s' "$s_before" | jq -r '.version // empty' 2>/dev/null)" = "$current" ]; then
+      was_healthy=1
+    fi
+    if [ "$(printf '%s' "$s_before" | jq -r '.stream_connected // false' 2>/dev/null)" = true ]; then
+      was_connected=1
+    fi
+  fi
+fi
+
+# Preserve the last known-good hostd.prev: if a previous swap was killed
+# mid-health-wait and left a broken binary at $bin, do not overwrite $prev.
+if [ -e "$bin" ] && { [ ! -e "$prev" ] || [ "$health_wait" = 0 ] || [ "$was_healthy" = 1 ]; }; then
+  cp -p "$bin" "$prev.tmp" && mv -f "$prev.tmp" "$prev"
+fi
 mv -f "$new" "$bin"
-$restart
+restart_ok=1
+$restart || restart_ok=0
+if [ "$health_wait" != 0 ]; then
+  if [ "$restart_ok" = 0 ]; then
+    rollback restart_failed
+  fi
+  need_passes=$((10#$health_stable))
+  [ "$need_passes" -lt 1 ] && need_passes=1
+  passes=0
+  deadline=$(($(date +%s) + 10#$health_wait))
+  while :; do
+    if connected "$version" "$was_connected"; then
+      passes=$((passes + 1))
+      if [ "$passes" -ge "$need_passes" ]; then
+        break
+      fi
+    else
+      passes=0
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      rollback timeout
+    fi
+    sleep "$health_interval"
+  done
+fi
+result updated "$version" "${current:-}"
 end=$(date +%s.%N)
-say "event=updated from=${current:-none} to=$version seconds=$(awk -v a="$start" -v b="$end" 'BEGIN { printf "%.2f", b - a }')"
+d=up
+[ "$downgrade" = 1 ] && d=down
+say "event=updated from=${current:-none} to=$version direction=$d seconds=$(awk -v a="$start" -v b="$end" 'BEGIN { printf "%.2f", b - a }')"
 REPOSE_HOST_FILE
   install_file 0755 /usr/local/lib/repose/repose-images-volume <<'REPOSE_HOST_FILE'
 #!/bin/bash
@@ -1428,13 +1730,17 @@ WantedBy=multi-user.target
 REPOSE_HOST_FILE
   install_file 0644 /etc/systemd/system/repose-hostd-update.service <<'REPOSE_HOST_FILE'
 [Unit]
-Description=Update hostd from the signed release manifest (DECISIONS I-1496)
+Description=Update hostd from the signed release manifest and rollout channel (DECISIONS I-1496, I-2064)
 Wants=network-online.target
 After=network-online.target hostd.service
 
 [Service]
 Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/lib/repose/repose-hostd-update
+# Downloads, the selftest and up to 5 minutes waiting for the new hostd to
+# reconnect (I-2063).
+TimeoutStartSec=20min
 REPOSE_HOST_FILE
   install_file 0644 /etc/systemd/system/repose-hostd-update.timer <<'REPOSE_HOST_FILE'
 [Unit]
@@ -1649,6 +1955,11 @@ cls_flower
 act_police
 act_gact
 erofs
+REPOSE_HOST_FILE
+  install_file 0644 /etc/repose/channel.pub <<'REPOSE_HOST_FILE'
+# The rollout channel's public key (DECISIONS I-2064). `repose-admin rollout
+# init` prints it; until a PEM block is here, repose-hostd-update takes the
+# newest hostd release, as before I-2064.
 REPOSE_HOST_FILE
   install_file 0644 /etc/repose/nftables.nft <<'REPOSE_HOST_FILE'
 #!/usr/sbin/nft -f
@@ -1949,7 +2260,7 @@ uninstall_host() {
   write_host_files
   files+=(/etc/repose/release.pub /etc/repose/hostd.env /etc/repose/api-ca.pem
     /etc/repose/uplink.nft /etc/repose/hostd-update.env /etc/repose/pool.env
-    /etc/apparmor.d/repose-virtiofsd /usr/local/bin/hostd /usr/local/bin/.hostd.new)
+    /etc/apparmor.d/repose-virtiofsd /usr/local/bin/hostd /usr/local/bin/hostd.prev /usr/local/bin/hostd.prev.tmp /usr/local/bin/.hostd.new)
   for f in "${files[@]}"; do
     case $f in
       /etc/systemd/system/*.service | /etc/systemd/system/*.timer)
@@ -2147,19 +2458,27 @@ install_file 0644 /etc/repose/release.pub < "$tmp/release.pub"
 if [ -n "$hostd_binary" ]; then
   install_file 0755 /usr/local/bin/hostd < "$hostd_binary"
 elif [ "$dry" = 1 ]; then
-  echo "would: fetch hostd from ${manifest_url:-the newest hostd-<version> release}, check its signature and sha256, and install it as /usr/local/bin/hostd"
+  echo "would: fetch hostd from ${manifest_url:-the release the rollout channel names, or the newest hostd-<version> release}, check its signature and sha256, and install it as /usr/local/bin/hostd"
 else
-  echo "==> fetch hostd from ${manifest_url:-the newest hostd-<version> release}"
+  echo "==> fetch hostd from ${manifest_url:-the release the rollout channel names, or the newest hostd-<version> release}"
   # The update script does the fetch and both checks; it is the same one
-  # the timer runs every 30 minutes.
+  # the timer runs every 30 minutes. On a fresh install hostd is not
+  # running yet (skip restart & health wait); on a re-run with hostd
+  # already active, use the real restart + rollback check.
   install -d /usr/local/bin
-  REPOSE_RELEASE_PUBKEY_FILE=$tmp/release.pub REPOSE_HOSTD_BIN=/usr/local/bin/hostd REPOSE_HOSTD_RESTART=true \
-    REPOSE_HOSTD_MANIFEST_URL=$manifest_url /usr/local/lib/repose/repose-hostd-update ||
-    die "hostd did not install; nothing is registered yet, and running this again continues."
-  # A lookup GitHub refused (its anonymous rate limit) installs nothing
-  # and is not an error for the timer; here it is.
+  if systemctl is-active -q hostd.service 2>/dev/null; then
+    REPOSE_RELEASE_PUBKEY_FILE=$tmp/release.pub REPOSE_HOSTD_BIN=/usr/local/bin/hostd \
+      REPOSE_HOSTD_MANIFEST_URL=$manifest_url /usr/local/lib/repose/repose-hostd-update ||
+      die "hostd did not update; the previous binary is still running."
+  else
+    REPOSE_RELEASE_PUBKEY_FILE=$tmp/release.pub REPOSE_HOSTD_BIN=/usr/local/bin/hostd REPOSE_HOSTD_RESTART=true REPOSE_HOSTD_HEALTH_WAIT=0 \
+      REPOSE_HOSTD_MANIFEST_URL=$manifest_url /usr/local/lib/repose/repose-hostd-update ||
+      die "hostd did not install; nothing is registered yet, and running this again continues."
+  fi
+  # A lookup GitHub or the rollout channel could not answer installs
+  # nothing and is not an error for the timer; here it is.
   [ -x /usr/local/bin/hostd ] ||
-    die "hostd did not install: GitHub's releases API refused the lookup. Nothing is registered yet; run this again in an hour, or pass --manifest-url."
+    die "hostd did not install: the release lookup did not return a binary (GitHub rate limit or channel unavailable). Nothing is registered yet; run this again shortly, or pass --manifest-url."
 fi
 
 # A hostd from before DECISIONS I-1626 refuses a flag it does not know, so

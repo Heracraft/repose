@@ -95,7 +95,7 @@ func (f *Fake) AddGrantQuestion(projectID, agent, connector, scope string, durat
 	}
 	g.Confirm = d.Confirms(scope)
 	g.Repeat = !g.Confirm
-	if c.Kind == string(cn.KindGitHub) {
+	if c.Kind == string(cn.KindGitHub) && !d.IsNarrow(scope) {
 		var refs []cn.RepoRef
 		for _, r := range c.Repositories {
 			refs = append(refs, cn.RepoRef{Name: r.Name, Push: r.Push})
@@ -228,7 +228,8 @@ func (f *Fake) SecretAnswer(questionID string) ([]byte, bool) {
 // cancelled (the default) or expired; reason terminal makes it answered
 // with no answer via terminal, withdrawn makes it cancelled via agent,
 // any other reason is a plain close. A question no longer pending is
-// left as it is.
+// left as it is. Reason terminal on a grant question is refused: guestd
+// leaves a grant ask open on a prompt (DECISIONS I-2068).
 func (f *Fake) CloseQuestion(questionID, state, reason string) (Question, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -244,6 +245,9 @@ func (f *Fake) CloseQuestion(questionID, state, reason string) (Question, error)
 		}
 		if state != "cancelled" && state != "expired" {
 			return Question{}, fmt.Errorf("state %q is not cancelled or expired", state)
+		}
+		if reason == "terminal" && q.Grant != nil {
+			return Question{}, fmt.Errorf("question %s is a grant ask, which a prompt never closes", questionID)
 		}
 		now := f.now()
 		q.State = state

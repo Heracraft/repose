@@ -275,6 +275,7 @@ func newRootCmd(version string) *cobra.Command {
 		newSessionHelperCmd(),
 		newBrowserForwardHelperCmd(),
 		newSSHPrepareCmd(env),
+		newSyncHistoryCmd(),
 		newCodeCmd(env, g),
 		newHostCmd(env, g),
 	)
@@ -1924,7 +1925,7 @@ func newResizeCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Use:   "resize [PROJECT] [DISK]",
 		Short: "Grow a project's disk, or change its size",
 		Long: "With DISK (80G, 1T), grow the project's disk; disks can't shrink. With --size,\n" +
-			"change the project's size: "+classList()+". A stopped project starts\n" +
+			"change the project's size: " + classList() + ". A stopped project starts\n" +
 			"at the new size; a running one is stopped, changed and started again, which\n" +
 			"ends every process on it, after a question that -y skips. PROJECT defaults to\n" +
 			"this checkout's project; one argument that reads as a size is DISK.",

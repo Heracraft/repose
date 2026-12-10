@@ -206,7 +206,13 @@ func errf(code, format string, args ...any) *Error {
 
 // Config is the host-level tuning.
 type Config struct {
-	HostID           string
+	HostID string
+	// Version is this hostd's, reported in Hello (DECISIONS I-2065).
+	Version string
+	// UpdateStateDir is repose-hostd-update's state directory on an owned
+	// host: its last install and the owner's hold (DECISIONS I-2063,
+	// I-2066). Empty on a host repose runs.
+	UpdateStateDir   string
 	GuestsDir        string
 	GuestCIDR        string
 	TotalMemBytes    uint64
@@ -1237,6 +1243,7 @@ func (m *Manager) Hello() *hostdv1.Hello {
 	if m.d.ConnFwd != nil {
 		h.Features = append(h.Features, connectors.FeatureForward, connectors.FeatureGitHubRelay)
 	}
+	m.updateHello(h)
 	gs, _ := m.d.State.ListGuests() // an unreadable table yields an empty Hello; the api reconciles from later samples
 	for _, g := range gs {
 		gst := &hostdv1.GuestStatus{GuestId: g.GuestID, State: g.State, Ip: g.IP, VsockCid: g.CID, SystemClosure: g.SystemClosure, BaseVersion: g.BaseVersion}
@@ -1285,6 +1292,7 @@ func (m *Manager) Heartbeat() *hostdv1.Heartbeat {
 	if m.d.Load1 != nil {
 		hb.Load1 = m.d.Load1()
 	}
+	hb.LastUpdate = m.readLastUpdate()
 	gs, _ := m.d.State.ListGuests() // see Hello
 	for _, g := range gs {
 		if g.State == StateRunning {
@@ -1480,6 +1488,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "RestartHost"
 	case *hostdv1.Command_StartAgent:
 		return "StartAgent"
+	case *hostdv1.Command_SetUpdateHold:
+		return "SetUpdateHold"
 	}
 	return ""
 }
@@ -1864,6 +1874,8 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Restart{Restart: r} })
 	case *hostdv1.Command_UpdateConnectors:
 		return payloadOrErr(id, m.updateConnectors(ctx, c.UpdateConnectors), nil)
+	case *hostdv1.Command_SetUpdateHold:
+		return payloadOrErr(id, m.setUpdateHold(ctx, c.SetUpdateHold), nil)
 	case *hostdv1.Command_SetTriggers:
 		return payloadOrErr(id, m.setTriggers(ctx, c.SetTriggers), nil)
 	case *hostdv1.Command_RunTrigger:

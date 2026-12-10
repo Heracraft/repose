@@ -60,7 +60,8 @@ func New(addr string, cert tls.Certificate, roots *x509.CertPool) (*Client, erro
 
 // Refused is a refusal code from the relay's closed set (view_busy,
 // view_capacity, view_dial_failed, view_desktop_failed, view_auth_failed,
-// view_bad_request). The api maps it to the user's words; the code itself
+// view_bad_request, workspace_busy, workspace_capacity, workspace_dial_failed,
+// workspace_unavailable). The api maps it to the user's words; the code itself
 // is a word a log line may carry.
 type Refused struct{ Code string }
 
@@ -80,6 +81,17 @@ func Code(err error) string {
 // relay checks them again and the guest's host certificate is checked
 // against the login, never against the address.
 func (c *Client) Dial(ctx context.Context, projectID, login, guestIP string) (net.Conn, error) {
+	return c.dial(ctx, projectID, login, guestIP, "")
+}
+
+// DialWorkspace opens one relayed stream to the project's guest workspace Unix
+// socket (/run/repose/workspace/workspace.sock, DECISIONS I-2083). The socket
+// path is fixed on the relay and never sent by the client.
+func (c *Client) DialWorkspace(ctx context.Context, projectID, login, guestIP string) (net.Conn, error) {
+	return c.dial(ctx, projectID, login, guestIP, "workspace")
+}
+
+func (c *Client) dial(ctx context.Context, projectID, login, guestIP, kind string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, DialTimeout)
 	defer cancel()
 	d := &tls.Dialer{Config: c.tls}
@@ -106,7 +118,8 @@ func (c *Client) Dial(ctx context.Context, projectID, login, guestIP string) (ne
 		ProjectID string `json:"project_id"`
 		Login     string `json:"login"`
 		GuestIP   string `json:"guest_ip"`
-	}{projectID, login, guestIP})
+		Kind      string `json:"kind,omitempty"`
+	}{projectID, login, guestIP, kind})
 	if err != nil {
 		return nil, err
 	}

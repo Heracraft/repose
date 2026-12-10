@@ -157,9 +157,9 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 			}
 		}
 		// In App mode a GitHub connector with no grant carries the line
-		// git's helper prints (DECISIONS I-1910).
+		// git's helper and the gh wrapper print (DECISIONS I-1910, I-2088).
 		if r.Kind == cn.KindGitHub && appMode && d.Grant == cn.GrantNone && d.State == cn.StateOK {
-			d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.GitHubAskFile, Value: []byte(cn.Message(cn.ErrNoGrant, r.Name, "") + "\n")})
+			d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.GitHubAskFile, Value: []byte(cn.MessageFor(r.Kind, cn.ErrNoGrant, r.Name, "") + "\n")})
 		}
 		out = append(out, d)
 	}

@@ -596,6 +596,7 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 			EnvOff:   skip[envLogin],
 			Probe:    early.forProject(),
 			Choose:   overlapAsker(e, opts),
+			Progress: pr,
 			Carry: func(markers map[string]string) (*credCarry, error) {
 				b := <-carryDone
 				gc, cc := b.gc, b.cc
@@ -632,6 +633,17 @@ func runRun(ctx context.Context, e *Env, opts RunOptions, attachOnly bool) (retE
 		}
 		endSync()
 		pr.End()
+		if summary.ShallowGraft != "" || len(summary.PendingShallow) > 0 {
+			startHistoryUpload(e, historyUploadReq{
+				Target:   target,
+				RepoDir:  repoRoot,
+				Slug:     project.Slug,
+				Checkout: summary.Checkout,
+				Head:     summary.Head,
+				Branch:   summary.Branch,
+				Track:    summary.ShallowTrack,
+			})
+		}
 		checkout = &summary.Checkout
 		if !summary.Skipped && target.Checkout == "" {
 			e.linkExplicitSync(project, opts)

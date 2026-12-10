@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -95,9 +96,11 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 		}
 		repos := s.githubRepos(ctx, g.ConnectorID)
 		groups := reposByTarget(repos, g.Scope, g.GitHubRepo, primaryTarget, g.Inputs["account"])
+		refreshed := false
 		if len(groups) == 0 {
 			if fresh, err := s.githubRefreshRepos(ctx, g.ConnectorID); err == nil {
 				repos = fresh
+				refreshed = true
 				groups = reposByTarget(repos, g.Scope, g.GitHubRepo, primaryTarget, g.Inputs["account"])
 			}
 		}
@@ -114,27 +117,48 @@ func (s *Service) mintDirect(ctx context.Context, g *grant, def *cn.Definition) 
 		// (ENG-387, I-1946). Narrow and one-repository grants name theirs.
 		_, _, narrow := def.Narrow(g.Scope)
 		wholeAccount := g.GitHubRepo == "" && !narrow
-		var minted []targetToken
-		var allNames []string
-		for _, grp := range groups {
-			ids := grp.IDs
-			if wholeAccount {
-				ids = nil
-			}
-			tok, err := s.githubScoped(ctx, g.ConnectorID, grp.Target, perms, ids)
-			if err != nil {
-				for _, prev := range minted {
-					_ = s.GitHub.Revoke(context.WithoutCancel(ctx), prev.Token)
+		mintGroups := func(gs []targetGroup) ([]targetToken, []string, time.Time, error) {
+			var minted []targetToken
+			var allNames []string
+			var exp time.Time
+			for _, grp := range gs {
+				ids := grp.IDs
+				if wholeAccount {
+					ids = nil
 				}
-				s.directFailed(ctx, g, err)
-				return
+				tok, err := s.githubScoped(ctx, g.ConnectorID, grp.Target, perms, ids)
+				if err != nil {
+					for _, prev := range minted {
+						_ = s.GitHub.Revoke(context.WithoutCancel(ctx), prev.Token)
+					}
+					return nil, nil, time.Time{}, err
+				}
+				minted = append(minted, targetToken{Target: grp.Target, Token: tok.Token, Repositories: grp.Names})
+				allNames = append(allNames, grp.Names...)
+				if exp.IsZero() || tok.ExpiresAt.Before(exp) {
+					exp = tok.ExpiresAt
+				}
 			}
-			minted = append(minted, targetToken{Target: grp.Target, Token: tok.Token, Repositories: grp.Names})
-			allNames = append(allNames, grp.Names...)
-			if expires.IsZero() || tok.ExpiresAt.Before(expires) {
-				expires = tok.ExpiresAt
+			return minted, allNames, exp, nil
+		}
+		minted, allNames, exp, merr := mintGroups(groups)
+		if merr != nil && !refreshed && githubRepoStaleErr(merr) {
+			// A deleted-and-recreated or removed repository leaves a stale
+			// repository_id in github_repos that passes name lookup but
+			// fails /token/scoped with 403/404/422; refresh once and retry
+			// when the resolved ids or targets changed (DECISIONS I-2088).
+			if fresh, rerr := s.githubRefreshRepos(ctx, g.ConnectorID); rerr == nil {
+				nextGroups := reposByTarget(fresh, g.Scope, g.GitHubRepo, primaryTarget, g.Inputs["account"])
+				if len(nextGroups) > 0 && !sameTargetGroups(groups, nextGroups) {
+					minted, allNames, exp, merr = mintGroups(nextGroups)
+				}
 			}
 		}
+		if merr != nil {
+			s.directFailed(ctx, g, merr)
+			return
+		}
+		expires = exp
 		val = childValue{Token: minted[0].Token, Repositories: allNames, Targets: minted}
 		handle = githubHandle(minted[0].Token, expires)
 		// The tokens go into a child sealed to the proxy, which is all a
@@ -256,6 +280,26 @@ func (s *Service) directFailed(ctx context.Context, g *grant, err error) {
 	}
 	s.setPending(ctx, g, "provider_error")
 	s.log().Warn("connector credential not made", "event", "connector_grant_pending", "grant_id", g.ID.String(), "kind", string(g.Kind), "err", err.Error())
+}
+
+// githubRepoStaleErr reports whether a /token/scoped refusal may come from
+// stale cached repository IDs (403, 404 or 422, not rate-limited).
+func githubRepoStaleErr(err error) bool {
+	var e *github.Error
+	return errors.As(err, &e) && !e.RateLimited &&
+		(e.Status == http.StatusForbidden || e.Status == http.StatusNotFound || e.Status == http.StatusUnprocessableEntity)
+}
+
+func sameTargetGroups(a, b []targetGroup) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Target != b[i].Target || !slices.Equal(a[i].IDs, b[i].IDs) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) revokeUnstored(ctx context.Context, g *grant, handle string, val childValue) {

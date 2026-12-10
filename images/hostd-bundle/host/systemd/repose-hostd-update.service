@@ -1,8 +1,12 @@
 [Unit]
-Description=Update hostd from the signed release manifest (DECISIONS I-1496)
+Description=Update hostd from the signed release manifest and rollout channel (DECISIONS I-1496, I-2064)
 Wants=network-online.target
 After=network-online.target hostd.service
 
 [Service]
 Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/lib/repose/repose-hostd-update
+# Downloads, the selftest and up to 5 minutes waiting for the new hostd to
+# reconnect (I-2063).
+TimeoutStartSec=20min

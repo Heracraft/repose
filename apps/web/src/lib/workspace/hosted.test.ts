@@ -1,0 +1,921 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('$env/dynamic/public', () => ({
+	env: {
+		PUBLIC_API_URL: 'https://api.repose.test/v1',
+		PUBLIC_WORKSPACE_MODE: ''
+	}
+}));
+
+const mockGetAccessToken = vi.fn(async () => 'jwt-test-token');
+vi.mock('$lib/auth.svelte', () => ({
+	getAccessToken: () => mockGetAccessToken()
+}));
+
+import * as apiClient from '$lib/api/client';
+import { isOutage } from '$lib/api/errors';
+import type { Project, Question } from '$lib/api/types';
+import { isPrivatePath, RETURN_PATHS, returnHref, safeReturnPath } from '$lib/signin';
+import * as api from './api';
+import {
+	clearControlPlaneCaches,
+	decideHostedControlPlaneQuestion,
+	isMachineReachable,
+	mintHostedBrowserViewUrl,
+	parseWorkspaceErrorBody,
+	pickDefaultHostedSlug,
+	projectToMachine,
+	questionToPendingApproval,
+	rememberControlPlaneQuestions
+} from './hosted';
+import { renderUserPromptHtml } from './markdown';
+import { resolveWorkspaceMode, workspaceMode } from './mode.svelte';
+import { WorkspaceStore } from './store.svelte';
+
+function makeProject(overrides: Partial<Project> = {}): Project {
+	return {
+		id: '01900000-0000-7000-8000-000000000001',
+		name: 'Kanali',
+		slug: 'kanali',
+		remote_url: 'github.com/heracraft/kanali',
+		class: 'small',
+		state: 'running',
+		agent_default: 'claude',
+		hold_base_updates: false,
+		base_version: '2026.12.01',
+		config_revision_id: 'rev-1',
+		volume_bytes: 20 * 1024 ** 3,
+		disk_used_bytes: Math.round(4.2 * 1024 ** 3),
+		mem_used_bytes: 1536 * 1024 * 1024,
+		created_at: '2026-12-01T00:00:00Z',
+		cost_today_cents: 0,
+		cost_month_cents: 0,
+		keep_awake: true,
+		checkout: 'kanali',
+		signals: {
+			ssh_sessions: 1,
+			tmux_clients: 0,
+			agents: [
+				{ agent: 'claude', window: 'claude', state: 'working' },
+				{ agent: 'codex', window: 'codex', state: 'idle' }
+			]
+		},
+		...overrides
+	};
+}
+
+function makeQuestion(overrides: Partial<Question> = {}): Question {
+	return {
+		id: '01900000-0000-7000-8000-000000000099',
+		project_id: '01900000-0000-7000-8000-000000000001',
+		project: 'kanali',
+		agent: 'claude',
+		text: 'Inspect staging EKS cluster latency metrics',
+		options: [],
+		state: 'pending',
+		answer: null,
+		answered_via: null,
+		created_at: '2026-12-09T20:00:00Z',
+		expires_at: '2026-12-09T22:00:00Z',
+		answered_at: null,
+		...overrides
+	};
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { 'Content-Type': 'application/json' }
+	});
+}
+
+describe('projectToMachine', () => {
+	it('maps a running hosted project with signals, memory, disk, and pending approvals', () => {
+		const m = projectToMachine(makeProject(), 2);
+		expect(m).toEqual({
+			slug: 'kanali',
+			name: 'Kanali',
+			state: 'running',
+			resting: undefined,
+			size: 'small',
+			host_name: undefined,
+			is_local: false,
+			memory_mb: 4096,
+			memory_used_mb: 1536,
+			disk_gb: 20,
+			disk_used_gb: 4.2,
+			keep_awake: true,
+			default_repo: 'kanali',
+			active_ports: 0,
+			pending_approvals: 2,
+			active_threads: 1
+		});
+	});
+
+	it('maps owned host size, vm.mem_bytes override, and frozen/paused resting tiers', () => {
+		const frozen = projectToMachine(
+			makeProject({
+				sized: false,
+				host_name: 'mac-mini',
+				checkout: '',
+				vm: {
+					vcpus: 4,
+					mem_bytes: 6144 * 1024 * 1024,
+					full_vcpus: 8,
+					full_mem_bytes: 12288 * 1024 * 1024,
+					sized_down: true
+				},
+				resting: { since: '2026-12-09T18:00:00Z', tier: 'frozen' }
+			})
+		);
+		expect(frozen.size).toBe('owned');
+		expect(frozen.host_name).toBe('mac-mini');
+		expect(frozen.memory_mb).toBe(6144);
+		expect(frozen.default_repo).toBe('github.com/heracraft/kanali');
+		expect(frozen.resting).toEqual({ since: '2026-12-09T18:00:00Z', tier: 'frozen' });
+		expect(isMachineReachable(frozen)).toBe(false);
+
+		const pausedDefault = projectToMachine(
+			makeProject({
+				class: 'xl',
+				resting: { since: '2026-12-09T19:00:00Z' }
+			})
+		);
+		expect(pausedDefault.memory_mb).toBe(16384);
+		expect(pausedDefault.resting).toEqual({ since: '2026-12-09T19:00:00Z', tier: 'paused' });
+	});
+
+	it('picks the first running non-resting machine as hosted default', () => {
+		const stopped = projectToMachine(makeProject({ slug: 'a', state: 'stopped' }));
+		const frozen = projectToMachine(
+			makeProject({
+				slug: 'b',
+				state: 'running',
+				resting: { since: '2026-12-09T19:00:00Z', tier: 'frozen' }
+			})
+		);
+		const running = projectToMachine(makeProject({ slug: 'c', state: 'running' }));
+		expect(pickDefaultHostedSlug([stopped, frozen, running])).toBe('c');
+		expect(pickDefaultHostedSlug([stopped, frozen])).toBe('b');
+		expect(pickDefaultHostedSlug([stopped])).toBe('a');
+		expect(pickDefaultHostedSlug([])).toBe('');
+	});
+});
+
+describe('questionToPendingApproval', () => {
+	it('maps connector grant questions', () => {
+		const q = makeQuestion({
+			grant: {
+				connector_id: 'conn-1',
+				connector: 'aws',
+				kind: 'aws',
+				scope: 'read-only',
+				scope_description: 'Read CloudWatch metrics',
+				duration_s: 14400,
+				confirm: true,
+				repeat: false,
+				recent_grants: 0
+			}
+		});
+		const approval = questionToPendingApproval(q, 'kanali');
+		expect(approval).toEqual({
+			id: q.id,
+			machine: 'kanali',
+			thread_id: '',
+			kind: 'connector_grant',
+			connector: 'aws',
+			provider_kind: 'aws',
+			scope: 'read-only',
+			scope_description: 'Read CloudWatch metrics',
+			duration_s: 14400,
+			confirm_web_only: true,
+			reason: 'Inspect staging EKS cluster latency metrics',
+			status: 'pending',
+			created_at: q.created_at
+		});
+	});
+
+	it('maps secret and plain questions plus non-pending statuses', () => {
+		const secretApproval = questionToPendingApproval(
+			makeQuestion({ secret: 'STRIPE_KEY', state: 'answered' }),
+			'billing'
+		);
+		expect(secretApproval.kind).toBe('secret');
+		expect(secretApproval.status).toBe('granted');
+
+		const deniedApproval = questionToPendingApproval(
+			makeQuestion({ state: 'cancelled' }),
+			'billing'
+		);
+		expect(deniedApproval.kind).toBe('tool_exec');
+		expect(deniedApproval.status).toBe('denied');
+	});
+});
+
+describe('workspace_unavailable error parsing & outage-bar protection', () => {
+	it('parses flat workspace_unavailable 503 with pending_base_version', () => {
+		const parsed = parseWorkspaceErrorBody(503, {
+			error: 'Workspace is not running on this machine. Restart the machine to enable Workspace.',
+			code: 'workspace_unavailable',
+			pending_base_version: '2026.12.10'
+		});
+		expect(parsed).toEqual({
+			message:
+				'Workspace is not running on this machine. Restart the machine to enable Workspace.',
+			code: 'workspace_unavailable',
+			pendingBaseVersion: '2026.12.10'
+		});
+	});
+
+	it('parses standard nested API error envelope', () => {
+		const parsed = parseWorkspaceErrorBody(409, {
+			error: {
+				code: 'machine_not_running',
+				message: 'kanali is not running'
+			}
+		});
+		expect(parsed.code).toBe('machine_not_running');
+		expect(parsed.message).toBe('kanali is not running');
+	});
+
+	it('never treats workspace_unavailable, preview_unconfigured, or workspace_capacity 503s as global API outages', () => {
+		expect(isOutage(503, 'workspace_unavailable')).toBe(false);
+		expect(isOutage(503, 'preview_unconfigured')).toBe(false);
+		expect(isOutage(503, 'workspace_capacity')).toBe(false);
+		expect(isOutage(500, 'workspace_unavailable')).toBe(true);
+		expect(isOutage(503, undefined)).toBe(true);
+	});
+});
+
+describe('PRIVATE_PATH & RETURN_PATHS for /workspace', () => {
+	it('matches /workspace and nested machine paths as private', () => {
+		expect(isPrivatePath('/workspace')).toBe(true);
+		expect(isPrivatePath('/workspace/')).toBe(true);
+		expect(isPrivatePath('/workspace/kanali')).toBe(true);
+		expect(isPrivatePath('/workspace-public')).toBe(false);
+		expect(isPrivatePath('//evil.example/workspace')).toBe(false);
+	});
+
+	it('allows /workspace as a sign-in return path while rejecting arbitrary subpaths', () => {
+		expect(RETURN_PATHS).toContain('/workspace');
+		expect(safeReturnPath('/workspace')).toBe('/workspace');
+		expect(returnHref('/workspace')).toBe('/workspace');
+		expect(safeReturnPath('/workspace/evil')).toBe('/projects');
+	});
+});
+
+describe('resolveWorkspaceMode', () => {
+	it('honors explicit PUBLIC_WORKSPACE_MODE without probing /api/v1/health', async () => {
+		const spy = vi.fn<typeof fetch>();
+		expect(await resolveWorkspaceMode('local', spy)).toBe('local');
+		expect(await resolveWorkspaceMode('hosted', spy)).toBe('hosted');
+		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it('detects local when /api/v1/health returns { ok: true, mode: "local" }', async () => {
+		const fetchMock = vi.fn<typeof fetch>(async () =>
+			jsonResponse({ ok: true, mode: 'local', local_machine: 'kanali' })
+		);
+		expect(await resolveWorkspaceMode(undefined, fetchMock)).toBe('local');
+		expect(fetchMock).toHaveBeenCalledWith(
+			'/api/v1/health',
+			expect.objectContaining({ credentials: 'same-origin' })
+		);
+	});
+
+	it('falls back to hosted on 404, network error, or mode: "hosted"', async () => {
+		const notFound = vi.fn<typeof fetch>(async () => new Response('not found', { status: 404 }));
+		expect(await resolveWorkspaceMode(undefined, notFound)).toBe('hosted');
+
+		const hostedHealth = vi.fn<typeof fetch>(async () =>
+			jsonResponse({ ok: true, mode: 'hosted' })
+		);
+		expect(await resolveWorkspaceMode(undefined, hostedHealth)).toBe('hosted');
+
+		const failed = vi.fn<typeof fetch>(async () => {
+			throw new TypeError('offline');
+		});
+		expect(await resolveWorkspaceMode(undefined, failed)).toBe('hosted');
+	});
+});
+
+describe('hosted vs local transport routing', () => {
+	const origFetch = globalThis.fetch;
+
+	beforeEach(() => {
+		mockGetAccessToken.mockClear();
+		workspaceMode.clearProjects();
+		clearControlPlaneCaches();
+	});
+
+	afterEach(() => {
+		globalThis.fetch = origFetch;
+		workspaceMode.setModeForTest('detecting');
+		workspaceMode.clearProjects();
+		clearControlPlaneCaches();
+	});
+
+	it('routes local mode calls to same-origin /api/v1 without calling getAccessToken', async () => {
+		workspaceMode.setModeForTest('local');
+		const fetchSpy = vi.fn<typeof fetch>(async () => jsonResponse({ ports: [] }));
+		globalThis.fetch = fetchSpy;
+
+		await api.getPorts('kanali');
+
+		expect(mockGetAccessToken).not.toHaveBeenCalled();
+		expect(fetchSpy).toHaveBeenCalledWith(
+			'/api/v1/machines/kanali/ports',
+			expect.objectContaining({ credentials: 'same-origin' })
+		);
+	});
+
+	it('routes hosted guest calls to /v1/projects/{id}/workspace/... with Bearer token and surfaces workspace_unavailable', async () => {
+		const proj = makeProject({ pending_base_version: '2026.12.10' });
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+
+		const fetchSpy = vi.fn<typeof fetch>(async (input) => {
+			const url = String(input);
+			if (url.endsWith('/ports')) {
+				return jsonResponse({ ports: [{ port: 3000, host: '127.0.0.1', pid: 1, process: 'vite', http_ok: true }] });
+			}
+			if (url.endsWith('/preview/mint')) {
+				return jsonResponse({
+					url: 'https://preview.repose.run/p/v1.abc.def/',
+					token: 'v1.abc.def',
+					expires_at: '2026-12-09T22:00:00Z'
+				});
+			}
+			return jsonResponse(
+				{
+					error: 'Workspace is not running on this machine.',
+					code: 'workspace_unavailable',
+					pending_base_version: '2026.12.10'
+				},
+				503
+			);
+		});
+		globalThis.fetch = fetchSpy;
+
+		const portsRes = await api.getPorts('kanali');
+		expect(portsRes.ports).toHaveLength(1);
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			1,
+			`https://api.repose.test/v1/projects/${proj.id}/workspace/machines/kanali/ports`,
+			expect.objectContaining({
+				headers: expect.any(Headers)
+			})
+		);
+		const firstHeaders = (fetchSpy.mock.calls[0][1] as RequestInit).headers as Headers;
+		expect(firstHeaders.get('Authorization')).toBe('Bearer jwt-test-token');
+
+		const preview = await api.mintPreview('kanali', 3000);
+		expect(preview.url).toBe('https://preview.repose.run/p/v1.abc.def/');
+		expect(fetchSpy).toHaveBeenNthCalledWith(
+			2,
+			`https://api.repose.test/v1/projects/${proj.id}/preview/mint`,
+			expect.objectContaining({ method: 'POST' })
+		);
+
+		await expect(api.getAgents('kanali')).rejects.toMatchObject({
+			status: 503,
+			code: 'workspace_unavailable',
+			pendingBaseVersion: '2026.12.10'
+		});
+	});
+
+	it('routes hosted control-plane question approvals to /questions/:qid/answer and in-guest tool_exec approvals to guest workspace', async () => {
+		const proj = makeProject();
+		const q = makeQuestion({
+			grant: {
+				connector_id: 'conn-1',
+				connector: 'aws',
+				kind: 'aws',
+				scope: 'read-only',
+				duration_s: 14400,
+				repeat: true,
+				recent_grants: 1
+			}
+		});
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+		rememberControlPlaneQuestions([q], true);
+
+		const fetchSpy = vi.fn<typeof fetch>(async (input) => {
+			const url = String(input);
+			if (url.includes('/questions/')) {
+				return jsonResponse({ ...q, state: 'answered', answer: 'Grant' });
+			}
+			return jsonResponse({
+				approval: {
+					id: 'tool-42',
+					machine: 'kanali',
+					thread_id: 'th-1',
+					kind: 'tool_exec',
+					reason: 'Run test suite',
+					status: 'granted',
+					created_at: '2026-12-09T20:00:00Z'
+				}
+			});
+		});
+		globalThis.fetch = fetchSpy;
+
+		const cpRes = await api.decideApproval('kanali', q.id, { decision: 'grant', duration_s: 14400 });
+		expect(cpRes.approval.status).toBe('granted');
+		expect(String(fetchSpy.mock.calls[0][0])).toBe(
+			`https://api.repose.test/v1/projects/${proj.id}/questions/${q.id}/answer`
+		);
+		expect(JSON.parse(String((fetchSpy.mock.calls[0][1] as RequestInit).body))).toEqual({
+			answer: 'Grant',
+			via: 'dashboard'
+		});
+
+		const guestRes = await api.decideApproval('kanali', 'tool-42', { decision: 'allow_once' });
+		expect(guestRes.approval.id).toBe('tool-42');
+		expect(String(fetchSpy.mock.calls[1][0])).toBe(
+			`https://api.repose.test/v1/projects/${proj.id}/workspace/machines/kanali/approvals/tool-42`
+		);
+	});
+
+	it('P1-2: appends project_id to hosted SSE and PTY stream URLs and mints fresh PTY ticket', async () => {
+		const proj = makeProject();
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+
+		expect(apiClient.workspaceStreamUrl('/v1/workspace/stream/events', proj.id)).toBe(
+			`https://api.repose.test/v1/workspace/stream/events?project_id=${proj.id}`
+		);
+		expect(
+			apiClient.workspaceStreamUrl(`/v1/workspace/stream/events?project_id=${proj.id}`, proj.id)
+		).toBe(`https://api.repose.test/v1/workspace/stream/events?project_id=${proj.id}`);
+		expect(
+			apiClient.workspacePtyStreamUrl('/v1/workspace/stream/pty?machine=kanali', proj.id)
+		).toBe(`wss://api.repose.test/v1/workspace/stream/pty?machine=kanali&project_id=${proj.id}`);
+
+		const fetchSpy = vi.fn<typeof fetch>(async () =>
+			jsonResponse({
+				ok: true,
+				events_path: '/v1/workspace/stream/events',
+				pty_path: '/v1/workspace/stream/pty',
+				expires_at: '2026-12-09T23:00:00Z'
+			})
+		);
+		globalThis.fetch = fetchSpy;
+
+		const wsUrl = await api.preparePtyWsUrl('kanali', '0', 120, 40);
+		expect(fetchSpy).toHaveBeenCalledWith(
+			`https://api.repose.test/v1/projects/${proj.id}/workspace/stream-ticket`,
+			expect.objectContaining({ method: 'POST', credentials: 'include' })
+		);
+		const parsed = new URL(wsUrl);
+		expect(parsed.protocol).toBe('wss:');
+		expect(parsed.pathname).toBe('/v1/workspace/stream/pty');
+		expect(parsed.searchParams.get('project_id')).toBe(proj.id);
+		expect(parsed.searchParams.get('machine')).toBe('kanali');
+		expect(parsed.searchParams.get('window')).toBe('0');
+	});
+
+	it('P1-3: clears and re-mints repose_view when switching machines A -> B -> A within 15s', async () => {
+		const projA = makeProject({ id: '01900000-0000-7000-8000-00000000000a', slug: 'alpha' });
+		const projB = makeProject({ id: '01900000-0000-7000-8000-00000000000b', slug: 'beta' });
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([projA, projB]);
+
+		const mints: string[] = [];
+		globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+			const url = String(input);
+			mints.push(url);
+			return jsonResponse({
+				expires_at: '2026-12-09T23:00:00Z',
+				stream_path: `/v1/browser/stream?n=${mints.length}`,
+				resting: false
+			});
+		});
+
+		const urlA1 = await mintHostedBrowserViewUrl('alpha');
+		// Same machine within 15s reuses cached URL.
+		expect(await mintHostedBrowserViewUrl('alpha')).toBe(urlA1);
+		expect(mints).toHaveLength(1);
+
+		// Switching to beta mints beta and invalidates alpha.
+		const urlB = await mintHostedBrowserViewUrl('beta');
+		expect(urlB).not.toBe(urlA1);
+		expect(mints).toHaveLength(2);
+
+		// Switching back to alpha within 15s must re-mint alpha (never reuse stale alpha entry).
+		const urlA2 = await mintHostedBrowserViewUrl('alpha');
+		expect(urlA2).not.toBe(urlA1);
+		expect(mints).toHaveLength(3);
+	});
+
+	it('P1-4: awaits waitForOp on hosted createSnapshot/restoreSnapshot and routes deleteSnapshot to control plane', async () => {
+		const proj = makeProject();
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+
+		const calls: { method: string; url: string }[] = [];
+		globalThis.fetch = vi.fn<typeof fetch>(async (input, init) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			calls.push({ method, url });
+			if (method === 'POST' && url.endsWith('/snapshots')) {
+				return jsonResponse({ op_id: 'op-create-1' });
+			}
+			if (method === 'POST' && url.endsWith('/snapshots/snap-1/restore')) {
+				return jsonResponse({ op_id: 'op-restore-1', project_id: proj.id });
+			}
+			if (url.includes('/ops/')) {
+				return jsonResponse({ state: 'done' });
+			}
+			if (method === 'GET' && url.endsWith('/snapshots')) {
+				return jsonResponse([
+					{ id: 'snap-2', created_at: '2026-12-09T22:00:00Z', bytes: 1024 * 1024 * 50, reason: 'manual' }
+				]);
+			}
+			if (method === 'GET' && url.endsWith(`/projects/${proj.id}`)) {
+				return jsonResponse(proj);
+			}
+			if (method === 'DELETE' && url.endsWith('/snapshots/snap-2')) {
+				return new Response(null, { status: 204 });
+			}
+			return jsonResponse({});
+		});
+
+		const created = await api.createSnapshot('kanali', 'Before deploy');
+		expect(created.snapshot.id).toBe('snap-2');
+		expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+			`POST /v1/projects/${proj.id}/snapshots`,
+			`GET /v1/projects/${proj.id}/ops/op-create-1`,
+			`GET /v1/projects/${proj.id}/snapshots`
+		]);
+
+		calls.length = 0;
+		const restored = await api.restoreSnapshot('kanali', 'snap-1');
+		expect(restored.ok).toBe(true);
+		expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+			`POST /v1/projects/${proj.id}/snapshots/snap-1/restore`,
+			`GET /v1/projects/${proj.id}/ops/op-restore-1`,
+			`GET /v1/projects/${proj.id}`
+		]);
+
+		calls.length = 0;
+		const deleted = await api.deleteSnapshot('kanali', 'snap-2');
+		expect(deleted.ok).toBe(true);
+		expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+			`DELETE /v1/projects/${proj.id}/snapshots/snap-2`
+		]);
+	});
+
+	it('P1-7: refuses plain grant on secret questions and allows cancel on deny', async () => {
+		const q = makeQuestion({ secret: 'STRIPE_KEY', text: 'Need STRIPE_KEY for webhook check' });
+		const fetchSpy = vi.fn<typeof fetch>(async () =>
+			jsonResponse({ ...q, state: 'cancelled' })
+		);
+		globalThis.fetch = fetchSpy;
+
+		await expect(
+			decideHostedControlPlaneQuestion(q, 'kanali', { decision: 'grant' })
+		).rejects.toThrow(/dashboard/i);
+		expect(fetchSpy).not.toHaveBeenCalled();
+
+		const denied = await decideHostedControlPlaneQuestion(q, 'kanali', { decision: 'deny' });
+		expect(denied.approval.status).toBe('denied');
+		expect(fetchSpy).toHaveBeenCalledWith(
+			`https://api.repose.test/v1/projects/${q.project_id}/questions/${q.id}/cancel`,
+			expect.objectContaining({ method: 'POST' })
+		);
+	});
+
+	it('P1-8: stops connectEvents immediately on workspace_unavailable after SSE zero-open error without looping', async () => {
+		const proj = makeProject({ slug: 'staging-old', pending_base_version: '2026.12.09.1' });
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+
+		const origWindow = globalThis.window;
+		const origEventSource = globalThis.EventSource;
+		const createdSources: Array<{
+			url: string;
+			onopen: (() => void) | null;
+			onerror: (() => void) | null;
+			closed: boolean;
+			close: () => void;
+			addEventListener: () => void;
+		}> = [];
+
+		class FakeEventSource {
+			url: string;
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+			onerror: (() => void) | null = null;
+			closed = false;
+			constructor(url: string) {
+				this.url = url;
+				createdSources.push(this);
+			}
+			addEventListener() {}
+			close() {
+				this.closed = true;
+			}
+		}
+
+		// Provide minimal window & EventSource globals for node vitest environment.
+		(globalThis as unknown as { window: object }).window = {};
+		(globalThis as unknown as { EventSource: typeof EventSource }).EventSource =
+			FakeEventSource as unknown as typeof EventSource;
+
+		vi.useFakeTimers();
+		try {
+			let ticketMints = 0;
+			globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+				const url = String(input);
+				if (url.endsWith('/stream-ticket')) {
+					ticketMints += 1;
+					return jsonResponse({
+						ok: true,
+						events_path: '/v1/workspace/stream/events',
+						pty_path: '/v1/workspace/stream/pty',
+						expires_at: '2026-12-09T23:00:00Z'
+					});
+				}
+				return jsonResponse(
+					{
+						error: 'Workspace is not running on this machine.',
+						code: 'workspace_unavailable',
+						pending_base_version: '2026.12.09.1'
+					},
+					503
+				);
+			});
+
+			const statuses: string[] = [];
+			const unavailable: api.WorkspaceApiError[] = [];
+			const handle = api.connectEvents(
+				{
+					onEvent: () => {},
+					onStatus: (s) => statuses.push(s),
+					onUnavailable: (err) => unavailable.push(err)
+				},
+				{ machine: 'staging-old' }
+			);
+
+			await vi.advanceTimersByTimeAsync(10);
+			expect(ticketMints).toBe(1);
+			expect(createdSources).toHaveLength(1);
+			expect(createdSources[0].url).toBe(
+				`https://api.repose.test/v1/workspace/stream/events?project_id=${proj.id}`
+			);
+
+			// Simulate EventSource receiving 503 on initial connect before ever opening.
+			createdSources[0].onerror?.();
+			await vi.advanceTimersByTimeAsync(60_000);
+
+			expect(ticketMints).toBe(1);
+			expect(unavailable).toHaveLength(1);
+			expect(unavailable[0].code).toBe('workspace_unavailable');
+			expect(unavailable[0].pendingBaseVersion).toBe('2026.12.09.1');
+			expect(statuses[statuses.length - 1]).toBe('offline');
+			handle.close();
+		} finally {
+			vi.useRealTimers();
+			if (origWindow === undefined) {
+				delete (globalThis as unknown as { window?: object }).window;
+			} else {
+				(globalThis as unknown as { window: Window }).window = origWindow;
+			}
+			if (origEventSource === undefined) {
+				delete (globalThis as unknown as { EventSource?: typeof EventSource }).EventSource;
+			} else {
+				(globalThis as unknown as { EventSource: typeof EventSource }).EventSource = origEventSource;
+			}
+		}
+	});
+
+	it('P2-4: hydrateHostedAttachment rejects non-raster SVG/HTML blobs and hydrates PNG blobs', async () => {
+		const proj = makeProject();
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+
+		const origFileReader = globalThis.FileReader;
+		class FakeFileReader {
+			result: string | null = null;
+			onload: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			readAsDataURL(blob: Blob) {
+				this.result = `data:${blob.type};base64,AAAA`;
+				this.onload?.();
+			}
+		}
+		(globalThis as unknown as { FileReader: typeof FileReader }).FileReader =
+			FakeFileReader as unknown as typeof FileReader;
+
+		try {
+			globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+				const url = String(input);
+				if (url.endsWith('/threads/th-1')) {
+					return jsonResponse({
+						thread: {
+							id: 'th-1',
+							machine: 'kanali',
+							title: 'Images',
+							agent: 'claude',
+							model: 'claude-sonnet-4-6',
+							worktree: '/home/dev/kanali',
+							branch: 'main',
+							access_mode: 'supervised',
+							bucket: 'ready',
+							status: 'idle',
+							pinned: false,
+							settled: false,
+							diff_additions: 0,
+							diff_deletions: 0,
+							turn_count: 1,
+							context_tokens: 0,
+							output_tokens: 0,
+							updated_at: '2026-12-09T20:00:00Z',
+							turns: [
+								{
+									id: 'turn-1',
+									index: 0,
+									prompt: 'check',
+									created_at: '2026-12-09T20:00:00Z',
+									steps: [],
+									assistant_md: 'ok',
+									streaming: false,
+									edited_files: [],
+									context_tokens: 0,
+									output_tokens: 0,
+									attachments: [
+										{
+											id: 'att-svg',
+											name: 'spoof.png',
+											kind: 'image',
+											is_image: true,
+											url: '/api/v1/machines/kanali/attachments/att-svg'
+										},
+										{
+											id: 'att-png',
+											name: 'real.png',
+											kind: 'image',
+											is_image: true,
+											url: '/api/v1/machines/kanali/attachments/att-png'
+										}
+									]
+								}
+							],
+							queue: [],
+							pending_approvals: []
+						}
+					});
+				}
+				if (url.endsWith('/att-svg')) {
+					return new Response('<svg onload=alert(1)/>', {
+						status: 200,
+						headers: { 'Content-Type': 'image/svg+xml' }
+					});
+				}
+				return new Response(new Uint8Array([137, 80, 78, 71]), {
+					status: 200,
+					headers: { 'Content-Type': 'image/png' }
+				});
+			});
+
+			const { thread } = await api.getThread('kanali', 'th-1');
+			const atts = thread.turns[0].attachments ?? [];
+			expect(atts[0].preview_url).toBe('/api/v1/machines/kanali/attachments/att-svg');
+			expect(atts[1].preview_url).toBe('data:image/png;base64,AAAA');
+		} finally {
+			if (origFileReader === undefined) {
+				delete (globalThis as unknown as { FileReader?: typeof FileReader }).FileReader;
+			} else {
+				(globalThis as unknown as { FileReader: typeof FileReader }).FileReader = origFileReader;
+			}
+		}
+	});
+
+	it('keeps deep-linked /workspace/staging-old on pre-update card and exposes cross-machine orphan approvals', async () => {
+		const kanali = makeProject({ id: '01900000-0000-7000-8000-000000000001', slug: 'kanali' });
+		const stagingOld = makeProject({
+			id: '01900000-0000-7000-8000-000000000002',
+			slug: 'staging-old',
+			name: 'staging-old',
+			pending_base_version: '2026.12.09.1'
+		});
+		const grantQuestion = makeQuestion({
+			id: 'q-coolify-1',
+			project_id: kanali.id,
+			project: 'kanali',
+			text: 'Deploy staging preview',
+			grant: {
+				connector_id: 'conn-coolify',
+				connector: 'coolify-staging',
+				kind: 'coolify',
+				scope: 'deploy',
+				duration_s: 14400,
+				repeat: false,
+				recent_grants: 0
+			}
+		});
+
+		workspaceMode.setModeForTest('hosted');
+		globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+			const url = String(input);
+			if (url.endsWith('/v1/projects')) {
+				return jsonResponse([kanali, stagingOld]);
+			}
+			if (url.includes('/v1/questions?state=pending')) {
+				return jsonResponse({ questions: [grantQuestion] });
+			}
+			if (url.includes(`/projects/${kanali.id}/workspace/threads`)) {
+				return jsonResponse({
+					threads: [
+						{
+							id: 'thr-kanali-1',
+							machine: 'kanali',
+							title: 'Fix gateway latency',
+							agent: 'claude',
+							model: 'claude-sonnet-4-6',
+							worktree: '/home/dev/kanali',
+							branch: 'main',
+							access_mode: 'supervised',
+							bucket: 'ready',
+							status: 'idle',
+							pinned: false,
+							settled: false,
+							diff_additions: 0,
+							diff_deletions: 0,
+							turn_count: 1,
+							context_tokens: 0,
+							output_tokens: 0,
+							updated_at: '2026-12-09T20:00:00Z'
+						}
+					]
+				});
+			}
+			if (url.includes(`/projects/${stagingOld.id}/workspace/`)) {
+				return jsonResponse(
+					{
+						error: 'Workspace is not running on this machine.',
+						code: 'workspace_unavailable',
+						pending_base_version: '2026.12.09.1'
+					},
+					503
+				);
+			}
+			if (url.includes(`/projects/${kanali.id}/workspace/`)) {
+				if (url.endsWith('/agents')) return jsonResponse({ agents: [] });
+				if (url.endsWith('/ports')) return jsonResponse({ ports: [] });
+				if (url.endsWith('/terminals')) return jsonResponse({ windows: [] });
+				if (url.includes('/git')) {
+					return jsonResponse({ worktrees: [], active_worktree: '', files: [], ahead: 0, behind: 0 });
+				}
+				return jsonResponse({});
+			}
+			if (url.includes('/questions')) {
+				return jsonResponse({
+					questions: url.includes(kanali.id) ? [grantQuestion] : []
+				});
+			}
+			return jsonResponse([]);
+		});
+
+		const store = new WorkspaceStore();
+		await store.init({ machine: 'staging-old' });
+
+		// Deep link must stay on staging-old's pre-update card, never snapping back to kanali.
+		expect(store.activeMachineSlug).toBe('staging-old');
+		expect(store.workspaceUnavailable).toEqual({
+			slug: 'staging-old',
+			pendingBaseVersion: '2026.12.09.1'
+		});
+		expect(store.draftNewThread).toBe(true);
+
+		// Desktop LeftRail Needs you sees cross-machine unattached control-plane approvals.
+		expect(store.orphanApprovals).toHaveLength(1);
+		expect(store.orphanApprovals[0]).toMatchObject({
+			id: 'q-coolify-1',
+			machine: 'kanali',
+			thread_id: '',
+			kind: 'connector_grant',
+			connector: 'coolify-staging',
+			scope: 'deploy'
+		});
+
+		// Clicking an unattached approval selects its machine and opens Machine > Access.
+		await store.openMachineAccess('kanali');
+		expect(store.activeMachineSlug).toBe('kanali');
+		expect(store.inspectorMode).toBe('machine');
+		expect(store.machineInspectorTab).toBe('access');
+		store.dispose();
+	});
+});
+
+describe('renderUserPromptHtml', () => {
+	it('formats inline bold and code safely while escaping raw HTML', () => {
+		expect(renderUserPromptHtml('Review **you (Carbon)** and `git status`')).toBe(
+			'Review <strong>you (Carbon)</strong> and <code class="user-inline-code">git status</code>'
+		);
+		expect(renderUserPromptHtml('`**not bold**` <script>alert(1)</script> **<b>safe</b>**')).toBe(
+			'<code class="user-inline-code">**not bold**</code> &lt;script&gt;alert(1)&lt;/script&gt; <strong>&lt;b&gt;safe&lt;/b&gt;</strong>'
+		);
+	});
+});

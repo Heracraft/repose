@@ -419,6 +419,7 @@ func reposByTarget(repos []github.Repo, scope, repo, primaryTarget, fallbackTarg
 	for _, k := range keys {
 		g := byKey[k]
 		sort.Strings(g.Names)
+		sort.Slice(g.IDs, func(i, j int) bool { return g.IDs[i] < g.IDs[j] })
 		out = append(out, *g)
 	}
 	return out

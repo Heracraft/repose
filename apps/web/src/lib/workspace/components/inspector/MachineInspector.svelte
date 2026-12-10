@@ -1,0 +1,3335 @@
+<script lang="ts">
+	import { toast } from 'svelte-sonner';
+	import { resolve } from '$app/paths';
+	import { MediaQuery } from 'svelte/reactivity';
+	import Snowflake from '$lib/components/Snowflake.svelte';
+	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import type {
+		AgentKind,
+		ApprovalDecision,
+		ConnectorGrant,
+		LifecycleAction,
+		MCPServerStatus,
+		PendingApproval
+	} from '$lib/workspace/types';
+	import Icons from '../shell/Icons.svelte';
+
+	type MachineTab = 'overview' | 'access' | 'automations' | 'snapshots';
+
+	let {
+		onClose,
+		fullWidth = false,
+		onToggleFullWidth,
+		activeTab,
+		onTabChange
+	}: {
+		onClose?: () => void;
+		fullWidth?: boolean;
+		onToggleFullWidth?: () => void;
+		activeTab?: MachineTab;
+		onTabChange?: (tab: MachineTab) => void;
+	} = $props();
+
+	const mobileQuery = new MediaQuery('max-width: 767.98px');
+	const isMobile = $derived(mobileQuery.current);
+
+	const currentTab = $derived<MachineTab>(activeTab ?? workspaceStore.machineInspectorTab);
+
+	function selectTab(tab: MachineTab): void {
+		workspaceStore.machineInspectorTab = tab;
+		onTabChange?.(tab);
+	}
+
+	const machine = $derived(workspaceStore.activeMachine);
+	const slug = $derived(workspaceStore.activeMachineSlug);
+	const gov = $derived(workspaceStore.governance);
+
+	const isFrozen = $derived(machine?.state === 'running' && machine?.resting?.tier === 'frozen');
+	const isPaused = $derived(machine?.state === 'running' && machine?.resting?.tier === 'paused');
+	const isResting = $derived(Boolean(machine?.resting));
+	const isAwake = $derived(machine?.state === 'running' && !machine?.resting);
+	const isStopped = $derived(machine?.state === 'stopped' || machine?.state === 'destroyed');
+	const isLocalHost = $derived(Boolean(machine?.is_local));
+
+	const plainStatusLabel = $derived.by(() => {
+		if (!machine) return '';
+		if (isFrozen) return 'Frozen';
+		if (isPaused) return 'Paused';
+		if (machine.state === 'running') return 'Running';
+		if (machine.state === 'stopped' || machine.state === 'destroyed') return 'Stopped';
+		if (machine.state === 'starting') return 'Starting';
+		if (machine.state === 'stopping') return 'Stopping';
+		if (machine.state === 'restoring') return 'Restoring';
+		if (machine.state === 'creating' || machine.state === 'building') return 'Preparing';
+		if (machine.state === 'error') return 'Error';
+		return machine.state;
+	});
+
+	const pendingApprovals = $derived(
+		gov?.pending_approvals.filter((a) => a.status === 'pending') ?? []
+	);
+	const connectors = $derived(gov?.connectors ?? []);
+	const mcpServers = $derived(gov?.mcp_servers ?? []);
+	const webhooks = $derived(gov?.webhooks ?? []);
+	const triggers = $derived(gov?.triggers ?? []);
+	const scheduleTriggers = $derived(triggers.filter((t) => t.kind === 'schedule'));
+	const webhookTriggers = $derived(triggers.filter((t) => t.kind === 'webhook'));
+	const snapshots = $derived(gov?.snapshots ?? []);
+
+	const selfPort =
+		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
+
+	const listeningPorts = $derived(
+		workspaceStore.ports.filter(
+			(p) => (!selfPort || p.port !== selfPort) && p.port !== 9227
+		)
+	);
+
+	function isPendingConnector(conn: ConnectorGrant): boolean {
+		return (
+			conn.health === 'ok' &&
+			conn.status !== 'live' &&
+			!conn.standing &&
+			(conn.status === 'pending' ||
+				pendingApprovals.some(
+					(a) => a.kind === 'connector_grant' && a.connector === conn.connector
+				))
+		);
+	}
+
+	// Never duplicate a connector that is already rendered in Needs approval above.
+	const activeAccessConnectors = $derived(
+		connectors.filter(
+			(c) =>
+				c.health === 'broken' ||
+				(c.health === 'ok' && (c.status === 'live' || c.standing))
+		)
+	);
+
+	const availableConnectors = $derived(
+		connectors.filter(
+			(c) =>
+				c.health === 'not_on_this_host' ||
+				(c.health === 'ok' && c.status !== 'live' && !c.standing && !isPendingConnector(c))
+		)
+	);
+
+	// Merge connector-backed MCP servers into Connectors so every service appears once.
+	const extraTools = $derived.by<MCPServerStatus[]>(() => {
+		const connectorNames: Record<string, boolean> = {};
+		for (const conn of connectors) {
+			connectorNames[conn.connector.toLowerCase()] = true;
+		}
+		return mcpServers.filter((srv) => {
+			if (srv.connector && connectorNames[srv.connector.toLowerCase()]) {
+				return false;
+			}
+			const lower = srv.name.toLowerCase();
+			if (connectorNames[lower]) return false;
+			for (const connName of Object.keys(connectorNames)) {
+				if (lower === `repose-mcp_${connName}` || lower.endsWith(`_${connName}`)) {
+					return false;
+				}
+			}
+			return true;
+		});
+	});
+
+	const ramPct = $derived(
+		machine && machine.memory_mb > 0
+			? Math.min(100, Math.max(0, (machine.memory_used_mb / machine.memory_mb) * 100))
+			: 0
+	);
+	const diskPct = $derived(
+		machine && machine.disk_gb > 0
+			? Math.min(100, Math.max(0, (machine.disk_used_gb / machine.disk_gb) * 100))
+			: 0
+	);
+
+	const GRANT_DURATIONS = [
+		{ label: '1h', seconds: 3600 },
+		{ label: '4h', seconds: 14400 },
+		{ label: '8h', seconds: 28800 }
+	] as const;
+
+	let busyLifecycle = $state<LifecycleAction | null>(null);
+	let busyNotify = $state<boolean>(false);
+	let powerMenuOpen = $state<boolean>(false);
+	let confirmShutdown = $state<boolean>(false);
+	let busyApprovalId = $state<string | null>(null);
+	let approvalDurations = $state<Record<string, number>>({});
+	let busyRevokeId = $state<string | null>(null);
+	let busyTriggerId = $state<string | null>(null);
+	let busyToggleTriggerId = $state<string | null>(null);
+	let busyDeleteTriggerId = $state<string | null>(null);
+	let busySnapshot = $state<string | null>(null);
+
+	// New schedule inline hairline form state (One-Surface Rule)
+	type SchedulePreset = 'every_15m' | 'hourly' | 'daily' | 'custom';
+	const FALLBACK_AGENTS: readonly { kind: AgentKind; label: string }[] = [
+		{ kind: 'claude', label: 'Claude' },
+		{ kind: 'codex', label: 'Codex' },
+		{ kind: 'gemini', label: 'Gemini' },
+		{ kind: 'opencode', label: 'OpenCode' },
+		{ kind: 'agy', label: 'Antigravity' },
+		{ kind: 'pi', label: 'pi' }
+	];
+	const scheduleAgents = $derived.by(() => {
+		const installed = workspaceStore.agents.filter((a) => a.installed);
+		if (installed.length > 0) {
+			return installed.map((a) => ({ kind: a.kind, label: a.label }));
+		}
+		return FALLBACK_AGENTS;
+	});
+
+	let schedFormOpen = $state<boolean>(false);
+	let schedName = $state<string>('');
+	let schedPreset = $state<SchedulePreset>('daily');
+	let schedDailyTime = $state<string>('08:00');
+	let schedCustomSpec = $state<string>('');
+	let schedAgent = $state<AgentKind>('claude');
+	let schedPrompt = $state<string>('');
+	let schedSubmitting = $state<boolean>(false);
+	let schedMenuFor = $state<string | null>(null);
+	let confirmDeleteSchedId = $state<string | null>(null);
+
+	let reconnectHelpFor = $state<string | null>(null);
+	let extraToolsOpen = $state<boolean>(false);
+
+	let snapshotFormOpen = $state<boolean>(false);
+	let snapshotLabel = $state<string>('');
+	let snapMenuFor = $state<string | null>(null);
+	let confirmSnap = $state<{ id: string; action: 'restore' | 'delete' } | null>(null);
+	let actionError = $state<string | null>(null);
+
+	$effect(() => {
+		void slug;
+		powerMenuOpen = false;
+		confirmShutdown = false;
+		reconnectHelpFor = null;
+		schedFormOpen = false;
+		schedMenuFor = null;
+		confirmDeleteSchedId = null;
+		snapMenuFor = null;
+		confirmSnap = null;
+		actionError = null;
+	});
+
+	function formatGbFromMb(mb: number): string {
+		const gb = mb / 1024;
+		if (gb >= 10) return `${Math.round(gb * 10) / 10}`;
+		return gb.toFixed(1);
+	}
+
+	function formatSizeMb(mb: number): string {
+		if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+		return `${Math.round(mb)} MB`;
+	}
+
+	function formatRelative(iso?: string): string {
+		if (!iso) return '';
+		const ts = Date.parse(iso);
+		if (!Number.isFinite(ts)) return '';
+		const diffSec = Math.max(0, Math.floor((workspaceStore.nowMs - ts) / 1000));
+		if (diffSec < 60) return `${diffSec}s ago`;
+		const m = Math.floor(diffSec / 60);
+		if (m < 60) return `${m}m ago`;
+		const h = Math.floor(m / 60);
+		if (h < 24) return `${h}h ago`;
+		const d = Math.floor(h / 24);
+		return `${d}d ago`;
+	}
+
+	function formatLocalTime(iso?: string): string {
+		if (!iso) return '';
+		const ts = Date.parse(iso);
+		if (!Number.isFinite(ts)) return '';
+		try {
+			return new Intl.DateTimeFormat(undefined, {
+				hour: 'numeric',
+				minute: '2-digit'
+			}).format(new Date(ts));
+		} catch {
+			return '';
+		}
+	}
+
+	function formatScheduleSpec(spec: string): string {
+		const trimmed = spec.trim();
+		const daily24 = trimmed.match(/^daily\s+(?:at\s+)?(\d{1,2}):(\d{2})\s+UTC$/i);
+		const daily12 = trimmed.match(/^daily\s+(?:at\s+)?(\d{1,2}):(\d{2})\s*(AM|PM)\s+UTC$/i);
+		let h = NaN;
+		let m = NaN;
+		if (daily24) {
+			h = Number(daily24[1]);
+			m = Number(daily24[2]);
+		} else if (daily12) {
+			h = Number(daily12[1]) % 12;
+			if (daily12[3].toUpperCase() === 'PM') h += 12;
+			m = Number(daily12[2]);
+		}
+		if (Number.isFinite(h) && Number.isFinite(m)) {
+			const ref = new Date(Date.UTC(2026, 0, 1, h, m, 0, 0));
+			try {
+				const localStr = new Intl.DateTimeFormat(undefined, {
+					hour: 'numeric',
+					minute: '2-digit',
+					timeZoneName: 'short'
+				}).format(ref);
+				return `Daily at ${localStr}`;
+			} catch {
+				return spec;
+			}
+		}
+		return spec;
+	}
+
+	function formatWakeMs(ms?: number): string {
+		if (!ms || ms <= 0) return '';
+		if (ms >= 1000) return `Woke in ${(ms / 1000).toFixed(1)}s`;
+		return `Woke in ${ms}ms`;
+	}
+
+	function meterTone(pct: number): 'ok' | 'err' {
+		if (pct >= 92) return 'err';
+		return 'ok';
+	}
+
+	function copyWebhookUrl(url: string): void {
+		if (typeof navigator === 'undefined' || !navigator.clipboard || !url) return;
+		void navigator.clipboard.writeText(url).then(() => {
+			toast('Webhook URL copied');
+		});
+	}
+
+	function copySshCommand(machineSlug: string): void {
+		if (typeof navigator === 'undefined' || !navigator.clipboard || !machineSlug) return;
+		void navigator.clipboard.writeText(`repose ssh ${machineSlug}`).then(() => {
+			toast('SSH command copied');
+		});
+	}
+
+	function openPort(port: number): void {
+		workspaceStore.openPortPreview(port);
+		if (isMobile) {
+			workspaceStore.mobileTab = 'preview';
+		}
+	}
+
+	function getApprovalDuration(apr: PendingApproval): number {
+		const chosen = approvalDurations[apr.id];
+		if (chosen && chosen > 0) return chosen;
+		if (apr.duration_s && apr.duration_s > 0) return apr.duration_s;
+		return 14400;
+	}
+
+	function approvalTitle(apr: PendingApproval): string {
+		if (apr.kind === 'connector_grant') {
+			return apr.connector ? `Allow ${apr.connector}` : 'Access requested';
+		}
+		if (apr.kind === 'secret') {
+			return apr.connector ? `Secret ${apr.connector}` : 'Secret requested';
+		}
+		return apr.command ? `Allow ${apr.command}` : 'Command approval requested';
+	}
+
+	function formatDurationLabel(sec: number): string {
+		const h = Math.round(sec / 3600);
+		if (h >= 1) return `${h}h`;
+		return `${Math.max(1, Math.round(sec / 60))}m`;
+	}
+
+	const resolvedScheduleSpec = $derived.by(() => {
+		if (schedPreset === 'every_15m') return 'every 15m';
+		if (schedPreset === 'hourly') return 'hourly';
+		if (schedPreset === 'daily') {
+			const cleanTime = /^\d{2}:\d{2}$/.test(schedDailyTime) ? schedDailyTime : '08:00';
+			return `daily ${cleanTime} UTC`;
+		}
+		return schedCustomSpec.trim();
+	});
+
+	function isValidCronPart(part: string, min: number, max: number): boolean {
+		const [rangePart, stepStr, ...extra] = part.split('/');
+		if (extra.length > 0 || !rangePart) return false;
+		if (stepStr !== undefined) {
+			if (!/^\d+$/.test(stepStr)) return false;
+			const step = Number(stepStr);
+			if (!Number.isInteger(step) || step < 1 || step > max) return false;
+		}
+		if (rangePart === '*') return true;
+		const [startStr, endStr, ...extraRange] = rangePart.split('-');
+		if (extraRange.length > 0 || !startStr || !/^\d+$/.test(startStr)) return false;
+		const start = Number(startStr);
+		if (start < min || start > max) return false;
+		if (endStr !== undefined) {
+			if (!/^\d+$/.test(endStr)) return false;
+			const end = Number(endStr);
+			if (end < start || end > max) return false;
+		}
+		return true;
+	}
+
+	function isValidCronField(field: string, min: number, max: number): boolean {
+		if (!field) return false;
+		return field.split(',').every((part) => isValidCronPart(part, min, max));
+	}
+
+	function isValidScheduleSpec(raw: string): boolean {
+		const trimmed = raw.trim();
+		if (!trimmed) return false;
+
+		// Keywords supported by systemd OnCalendar & scheduler
+		if (
+			/^(?:minutely|hourly|daily|weekly|monthly|yearly|annually|quarterly|semiannually)$/i.test(
+				trimmed
+			)
+		) {
+			return true;
+		}
+
+		// Preset-style intervals: every Nm / every Nh
+		const everyMatch = /^every\s+(\d+)([mh])$/i.exec(trimmed);
+		if (everyMatch) {
+			const n = Number(everyMatch[1]);
+			const unit = everyMatch[2].toLowerCase();
+			if (unit === 'm') return n >= 1 && n <= 59;
+			return n >= 1 && n <= 24;
+		}
+
+		// daily HH:MM UTC
+		const dailyUtcMatch = /^daily\s+(?:at\s+)?(\d{1,2}):(\d{2})\s+UTC$/i.exec(trimmed);
+		if (dailyUtcMatch) {
+			const h = Number(dailyUtcMatch[1]);
+			const m = Number(dailyUtcMatch[2]);
+			return h >= 0 && h <= 23 && m >= 0 && m <= 59;
+		}
+
+		// Standard 5-field cron: min hour dom month dow
+		const fields = trimmed.split(/\s+/);
+		if (fields.length === 5) {
+			return (
+				isValidCronField(fields[0], 0, 59) &&
+				isValidCronField(fields[1], 0, 23) &&
+				isValidCronField(fields[2], 1, 31) &&
+				isValidCronField(fields[3], 1, 12) &&
+				isValidCronField(fields[4], 0, 7)
+			);
+		}
+
+		// systemd OnCalendar: *:0/15, *:00, *-*-* 08:00, Mon..Fri *-*-* 09:00:00
+		const shortTimeCal = /^\*(?:\/(\d+))?:(\*|\d{1,2})(?:\/(\d+))?(?::(\*|\d{1,2})(?:\/(\d+))?)?$/.exec(
+			trimmed
+		);
+		if (shortTimeCal) {
+			const minVal = shortTimeCal[2];
+			if (minVal !== '*' && Number(minVal) > 59) return false;
+			if (shortTimeCal[3] && (Number(shortTimeCal[3]) < 1 || Number(shortTimeCal[3]) > 59)) {
+				return false;
+			}
+			const secVal = shortTimeCal[4];
+			if (secVal && secVal !== '*' && Number(secVal) > 59) return false;
+			return true;
+		}
+
+		const fullCal =
+			/^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:(?:\.\.|,)(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun))*\s+)?(?:\*|\d{4})-(?:\*|\d{1,2})-(?:\*|\d{1,2})(?:\s+(\*|\d{1,2})(?:\/\d+)?:(\*|\d{1,2})(?:\/\d+)?(?::(\*|\d{1,2})(?:\/\d+)?)?)?$/i.exec(
+				trimmed
+			);
+		if (fullCal) {
+			const h = fullCal[1];
+			const m = fullCal[2];
+			const s = fullCal[3];
+			if (h && h !== '*' && Number(h) > 23) return false;
+			if (m && m !== '*' && Number(m) > 59) return false;
+			if (s && s !== '*' && Number(s) > 59) return false;
+			return true;
+		}
+
+		return false;
+	}
+
+	const customSpecError = $derived.by(() => {
+		if (schedPreset !== 'custom') return '';
+		const raw = schedCustomSpec.trim();
+		if (!raw) return '';
+		if (!isValidScheduleSpec(raw)) {
+			return 'Use 5-field cron (0 8 * * *) or OnCalendar (*:0/15, *-*-* 08:00, hourly, daily, weekly).';
+		}
+		return '';
+	});
+
+	const canSubmitSchedule = $derived(
+		Boolean(
+			schedName.trim() &&
+				resolvedScheduleSpec &&
+				!customSpecError &&
+				schedPrompt.trim() &&
+				!schedSubmitting
+		)
+	);
+
+	function openNewScheduleForm(): void {
+		schedFormOpen = !schedFormOpen;
+		if (schedFormOpen) {
+			schedAgent = scheduleAgents[0]?.kind ?? 'claude';
+			actionError = null;
+		}
+	}
+
+	async function submitNewSchedule(): Promise<void> {
+		if (!slug || !canSubmitSchedule) return;
+		schedSubmitting = true;
+		actionError = null;
+		try {
+			await workspaceStore.createTrigger(slug, {
+				name: schedName.trim(),
+				kind: 'schedule',
+				spec: resolvedScheduleSpec,
+				agent: schedAgent,
+				prompt: schedPrompt.trim(),
+				enabled: true
+			});
+			schedName = '';
+			schedPrompt = '';
+			schedCustomSpec = '';
+			schedPreset = 'daily';
+			schedFormOpen = false;
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Could not create schedule';
+		} finally {
+			schedSubmitting = false;
+		}
+	}
+
+	async function toggleTriggerEnabled(trig: { id: string; enabled: boolean }): Promise<void> {
+		if (!slug || busyToggleTriggerId === trig.id) return;
+		busyToggleTriggerId = trig.id;
+		actionError = null;
+		try {
+			await workspaceStore.toggleTrigger(slug, trig.id, !trig.enabled);
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Could not update schedule';
+		} finally {
+			busyToggleTriggerId = null;
+		}
+	}
+
+	async function executeDeleteSchedule(triggerId: string): Promise<void> {
+		if (!slug || busyDeleteTriggerId) return;
+		busyDeleteTriggerId = triggerId;
+		confirmDeleteSchedId = null;
+		schedMenuFor = null;
+		actionError = null;
+		try {
+			await workspaceStore.deleteTrigger(slug, triggerId);
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Could not delete schedule';
+		} finally {
+			busyDeleteTriggerId = null;
+		}
+	}
+
+	async function toggleNotifyWhenAway(): Promise<void> {
+		if (!slug || busyNotify) return;
+		busyNotify = true;
+		actionError = null;
+		try {
+			await workspaceStore.setNotifyWhenAway(!workspaceStore.notifyWhenAway);
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Could not update notifications';
+		} finally {
+			busyNotify = false;
+		}
+	}
+
+	async function runAction(action: LifecycleAction, keepAwake?: boolean): Promise<void> {
+		if (!slug || busyLifecycle) return;
+		busyLifecycle = action;
+		powerMenuOpen = false;
+		actionError = null;
+		if (action === 'stop') {
+			confirmShutdown = false;
+		}
+		try {
+			await workspaceStore.runLifecycle(slug, action, keepAwake);
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Action failed';
+		} finally {
+			busyLifecycle = null;
+		}
+	}
+
+	async function handleApproval(
+		approvalId: string,
+		decision: ApprovalDecision,
+		durationS?: number,
+		scope?: string
+	): Promise<void> {
+		if (!slug || busyApprovalId) return;
+		busyApprovalId = approvalId;
+		actionError = null;
+		try {
+			await workspaceStore.decideApproval(slug, approvalId, decision, durationS, scope);
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Approval update failed';
+		} finally {
+			busyApprovalId = null;
+		}
+	}
+
+	async function handleRevoke(grantId: string): Promise<void> {
+		if (!slug || busyRevokeId) return;
+		busyRevokeId = grantId;
+		actionError = null;
+		try {
+			await workspaceStore.revokeGrant(slug, grantId);
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Revoke failed';
+		} finally {
+			busyRevokeId = null;
+		}
+	}
+
+	async function handleFireTrigger(triggerId: string, replayRunId?: string): Promise<void> {
+		if (!slug || busyTriggerId) return;
+		busyTriggerId = triggerId;
+		actionError = null;
+		try {
+			await workspaceStore.fireTrigger(slug, triggerId, replayRunId);
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Run failed';
+		} finally {
+			busyTriggerId = null;
+		}
+	}
+
+	async function submitSnapshot(): Promise<void> {
+		if (!slug || busySnapshot) return;
+		busySnapshot = 'create';
+		actionError = null;
+		try {
+			await workspaceStore.createSnapshot(slug, snapshotLabel.trim() || undefined);
+			snapshotLabel = '';
+			snapshotFormOpen = false;
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : 'Snapshot creation failed';
+		} finally {
+			busySnapshot = null;
+		}
+	}
+
+	async function executeSnapConfirm(snapId: string, action: 'restore' | 'delete'): Promise<void> {
+		if (!slug || busySnapshot) return;
+		busySnapshot = snapId;
+		confirmSnap = null;
+		snapMenuFor = null;
+		actionError = null;
+		try {
+			if (action === 'restore') {
+				await workspaceStore.restoreSnapshot(slug, snapId);
+			} else {
+				await workspaceStore.deleteSnapshot(slug, snapId);
+			}
+		} catch (err) {
+			actionError = err instanceof Error ? err.message : `Snapshot ${action} failed`;
+		} finally {
+			busySnapshot = null;
+		}
+	}
+
+	function extraToolStatusLabel(status: MCPServerStatus['status']): string {
+		if (status === 'ready') return 'Ready';
+		if (status === 'needs_grant') return 'Needs access';
+		if (status === 'needs_secret') return 'Missing secret';
+		return 'Unavailable';
+	}
+
+	function autofocus(node: HTMLElement): void {
+		requestAnimationFrame(() => node.focus());
+	}
+</script>
+
+<section class="mi-root" aria-label="Machine settings">
+	{#if !isMobile}
+		<header class="mi-header">
+			<div class="mi-head-left">
+				{#if machine}
+					<span class="mi-status-glyph" aria-hidden="true">
+						{#if isFrozen}
+							<Snowflake size={12} />
+						{:else if isPaused}
+							<span class="mi-dot-paused"></span>
+						{:else if isStopped}
+							<span class="ws-dot-stopped"></span>
+						{:else if machine.state === 'error'}
+							<span class="ws-dot-err"></span>
+						{:else}
+							<span class="ws-dot-ok"></span>
+						{/if}
+					</span>
+				{/if}
+				<h2 class="mi-title">{machine?.name || 'Machine'}</h2>
+				{#if machine}
+					<span class="mi-status-sep" aria-hidden="true">·</span>
+					<span class="mi-status-text" class:is-err={machine.state === 'error'}>
+						{plainStatusLabel}
+					</span>
+				{/if}
+			</div>
+
+			<div class="mi-head-right">
+				{#if onToggleFullWidth}
+					<button
+						type="button"
+						class="mi-icon-btn ws-interactive"
+						class:is-active={fullWidth}
+						aria-pressed={fullWidth}
+						onclick={onToggleFullWidth}
+						title={fullWidth ? 'Split view (Esc)' : 'Full width'}
+						aria-label={fullWidth ? 'Restore split view' : 'Expand to full width'}
+					>
+						<Icons name={fullWidth ? 'split' : 'maximize'} size={14} />
+					</button>
+				{/if}
+
+				{#if onClose}
+					<button
+						type="button"
+						class="mi-icon-btn ws-interactive"
+						onclick={onClose}
+						title="Close panel (Esc)"
+						aria-label="Close panel"
+					>
+						<Icons name="x" size={14} />
+					</button>
+				{/if}
+			</div>
+		</header>
+	{/if}
+
+	{#if !machine}
+		<div class="mi-empty">No machine selected.</div>
+	{:else}
+		{#snippet overviewContent()}
+			<div class="mi-kv-list">
+				<div class="mi-kv-row mi-kv-row--power">
+					<span class="mi-kv-k">Power</span>
+					<div class="mi-power-inline">
+						{#if isLocalHost}
+							<span class="mi-kv-muted">Always on · local host</span>
+						{:else if isAwake}
+							<button
+								type="button"
+								class="mi-subtle-btn ws-interactive"
+								disabled={busyLifecycle !== null}
+								onclick={() => void runAction('freeze')}
+							>
+								{busyLifecycle === 'freeze' ? 'Freezing…' : 'Freeze'}
+							</button>
+							<div class="mi-overflow-wrap">
+								<button
+									type="button"
+									class="mi-icon-btn ws-interactive"
+									disabled={busyLifecycle !== null}
+									aria-expanded={powerMenuOpen}
+									aria-label="More power actions"
+									onclick={() => (powerMenuOpen = !powerMenuOpen)}
+								>
+									<Icons name="more" size={14} />
+								</button>
+								{#if powerMenuOpen}
+									<div class="mi-overflow-menu" role="menu">
+										<button
+											type="button"
+											role="menuitem"
+											class="mi-overflow-item ws-interactive"
+											onclick={() => void runAction('pause')}
+										>
+											{busyLifecycle === 'pause' ? 'Pausing…' : 'Pause'}
+										</button>
+										<button
+											type="button"
+											role="menuitem"
+											class="mi-overflow-item mi-overflow-item--danger ws-interactive"
+											onclick={() => {
+												powerMenuOpen = false;
+												confirmShutdown = true;
+											}}
+										>
+											Shut down
+										</button>
+									</div>
+								{/if}
+							</div>
+						{:else if isResting}
+							<button
+								type="button"
+								class="mi-primary-btn ws-interactive"
+								disabled={busyLifecycle !== null}
+								onclick={() => void runAction('wake')}
+							>
+								{busyLifecycle === 'wake' ? 'Waking…' : 'Wake'}
+							</button>
+							<div class="mi-overflow-wrap">
+								<button
+									type="button"
+									class="mi-icon-btn ws-interactive"
+									disabled={busyLifecycle !== null}
+									aria-expanded={powerMenuOpen}
+									aria-label="More power actions"
+									onclick={() => (powerMenuOpen = !powerMenuOpen)}
+								>
+									<Icons name="more" size={14} />
+								</button>
+								{#if powerMenuOpen}
+									<div class="mi-overflow-menu" role="menu">
+										<button
+											type="button"
+											role="menuitem"
+											class="mi-overflow-item mi-overflow-item--danger ws-interactive"
+											onclick={() => {
+												powerMenuOpen = false;
+												confirmShutdown = true;
+											}}
+										>
+											Shut down
+										</button>
+									</div>
+								{/if}
+							</div>
+						{:else if isStopped}
+							<button
+								type="button"
+								class="mi-primary-btn ws-interactive"
+								disabled={busyLifecycle !== null}
+								onclick={() => void runAction('start')}
+							>
+								{busyLifecycle === 'start' ? 'Starting…' : 'Start'}
+							</button>
+						{:else}
+							<span class="mi-kv-muted">{plainStatusLabel}</span>
+						{/if}
+					</div>
+				</div>
+
+				<div class="mi-kv-row">
+					<span class="mi-kv-k">Size</span>
+					<span class="mi-kv-v ws-mono">
+						{machine.size} · {formatGbFromMb(machine.memory_mb)} GB
+					</span>
+				</div>
+
+				<div class="mi-kv-row mi-kv-row--meter">
+					<span class="mi-kv-k">Memory</span>
+					<div class="mi-meter-col">
+						<span class="mi-kv-v ws-mono ws-tabular">
+							{formatGbFromMb(machine.memory_used_mb)} / {formatGbFromMb(machine.memory_mb)} GB
+						</span>
+						<div class="mi-meter-track">
+							<div
+								class="mi-meter-fill"
+								class:is-err={meterTone(ramPct) === 'err'}
+								style:width={`${ramPct}%`}
+							></div>
+						</div>
+					</div>
+				</div>
+
+				<div class="mi-kv-row mi-kv-row--meter">
+					<span class="mi-kv-k">Disk</span>
+					<div class="mi-meter-col">
+						<span class="mi-kv-v ws-mono ws-tabular">
+							{Math.round(machine.disk_used_gb)} / {Math.round(machine.disk_gb)} GB
+						</span>
+						<div class="mi-meter-track">
+							<div
+								class="mi-meter-fill"
+								class:is-err={meterTone(diskPct) === 'err'}
+								style:width={`${diskPct}%`}
+							></div>
+						</div>
+					</div>
+				</div>
+
+				<div class="mi-kv-row">
+					<span class="mi-kv-k">Host</span>
+					<span class="mi-kv-v ws-mono">
+						{machine.is_local ? 'local' : machine.host_name || 'hosted'}
+					</span>
+				</div>
+
+				<div class="mi-kv-row">
+					<span class="mi-kv-k">Repository</span>
+					{#if machine.default_repo}
+						<span class="mi-kv-v ws-mono" title={machine.default_repo}>
+							{machine.default_repo}
+						</span>
+					{:else}
+						<span class="mi-kv-muted">None</span>
+					{/if}
+				</div>
+
+				<div class="mi-kv-row">
+					<span class="mi-kv-k">SSH</span>
+					<div class="mi-ssh-val">
+						<code class="mi-ssh-cmd ws-mono" title={`repose ssh ${machine.slug}`}>
+							repose ssh {machine.slug}
+						</code>
+						<button
+							type="button"
+							class="mi-icon-btn mi-ssh-copy ws-interactive"
+							aria-label="Copy SSH command"
+							title="Copy SSH command"
+							onclick={() => copySshCommand(machine.slug)}
+						>
+							<Icons name="copy" size={13} />
+						</button>
+					</div>
+				</div>
+			</div>
+
+			<div class="mi-toggles-section">
+				{#if !isLocalHost}
+					<button
+						type="button"
+						role="switch"
+						class="mi-kv-row mi-kv-switch ws-interactive"
+						aria-checked={machine.keep_awake}
+						aria-label="Keep machine awake"
+						disabled={busyLifecycle === 'keep_awake'}
+						onclick={() => void runAction('keep_awake', !machine.keep_awake)}
+					>
+						<span class="mi-switch-copy">
+							<span class="mi-kv-k mi-kv-k--ink">Keep awake</span>
+							<span class="mi-kv-hint">Stay awake while idle</span>
+						</span>
+						<span class="mi-switch" class:is-on={machine.keep_awake} aria-hidden="true">
+							<span class="mi-switch-thumb"></span>
+						</span>
+					</button>
+				{/if}
+
+				<div class="mi-kv-row mi-kv-switch-row">
+					<span class="mi-switch-copy">
+						<span class="mi-kv-k mi-kv-k--ink">Notify when away</span>
+						<span class="mi-kv-hint">Ping when finished or waiting</span>
+						{#if workspaceStore.notifyChannelsConfigured === false}
+							<!-- eslint-disable svelte/no-navigation-without-resolve -- notifications settings page outside workspace -->
+							<a
+								class="mi-link mi-notify-link"
+								href="/settings/notifications"
+								target="_blank"
+								rel="noopener noreferrer"
+							>
+								Set up channels ↗
+							</a>
+							<!-- eslint-enable svelte/no-navigation-without-resolve -->
+						{/if}
+					</span>
+					<button
+						type="button"
+						role="switch"
+						class="mi-switch-btn ws-interactive"
+						aria-checked={workspaceStore.notifyWhenAway}
+						aria-label="Notify when away"
+						disabled={busyNotify}
+						onclick={() => void toggleNotifyWhenAway()}
+					>
+						<span class="mi-switch" class:is-on={workspaceStore.notifyWhenAway} aria-hidden="true">
+							<span class="mi-switch-thumb"></span>
+						</span>
+					</button>
+				</div>
+			</div>
+
+			{#if confirmShutdown}
+				<div class="mi-inline-confirm">
+					<p>Shut down {machine.name}? Running processes will stop.</p>
+					<div class="mi-confirm-btns">
+						<button
+							type="button"
+							class="mi-subtle-btn ws-interactive"
+							onclick={() => (confirmShutdown = false)}
+						>
+							Cancel
+						</button>
+						<button
+							type="button"
+							class="mi-danger-solid ws-interactive"
+							disabled={busyLifecycle !== null}
+							onclick={() => void runAction('stop')}
+						>
+							{busyLifecycle === 'stop' ? 'Shutting down…' : 'Shut down'}
+						</button>
+					</div>
+				</div>
+			{/if}
+
+			<section class="mi-section mi-ports-section">
+				<div class="mi-sec-head">
+					<h3 class="mi-sec-title">Ports</h3>
+					{#if isAwake && listeningPorts.length > 0}
+						<span class="mi-sec-meta ws-tabular">{listeningPorts.length}</span>
+					{/if}
+				</div>
+				{#if isAwake && listeningPorts.length > 0}
+					<div class="mi-flat-list">
+						{#each listeningPorts as p (p.port)}
+							{@const portLabel = (p.title || p.framework || p.process || '').trim()}
+							<div class="mi-flat-row mi-port-row">
+								<div class="mi-row-main">
+									<div class="mi-port-meta">
+										<span class="mi-port-num ws-mono ws-tabular">:{p.port}</span>
+										{#if portLabel}
+											<span class="mi-port-sep" aria-hidden="true">·</span>
+											<span class="mi-port-label" title={portLabel}>{portLabel}</span>
+										{/if}
+									</div>
+									<button
+										type="button"
+										class="mi-ghost-btn mi-port-open ws-interactive"
+										aria-label={`Open preview on port ${p.port}`}
+										onclick={() => openPort(p.port)}
+									>
+										<span>Open</span>
+										<span aria-hidden="true">↗</span>
+									</button>
+								</div>
+							</div>
+						{/each}
+					</div>
+				{:else}
+					<p class="mi-empty-line">None listening</p>
+				{/if}
+			</section>
+		{/snippet}
+
+		{#snippet accessContent()}
+			{#if pendingApprovals.length > 0}
+				<section class="mi-section">
+					<div class="mi-sec-head">
+						<h3 class="mi-sec-title">Needs approval</h3>
+						<span class="mi-sec-meta mi-sec-meta--warn ws-tabular">
+							{pendingApprovals.length}
+						</span>
+					</div>
+
+					<div class="mi-apr-list">
+						{#each pendingApprovals as apr (apr.id)}
+							{@const selectedDur = getApprovalDuration(apr)}
+							<div class="mi-apr-row">
+								<div class="mi-apr-top">
+									<span class="mi-apr-badge">
+										<Icons name={apr.kind === 'tool_exec' ? 'terminal' : 'key'} size={14} />
+										<span class="mi-apr-name">{approvalTitle(apr)}</span>
+									</span>
+									{#if apr.scope}
+										<span class="mi-scope-chip ws-mono">{apr.scope}</span>
+									{/if}
+								</div>
+								{#if apr.scope_description}
+									<p class="mi-apr-desc">{apr.scope_description}</p>
+								{/if}
+								{#if apr.reason}
+									<p class="mi-apr-reason">{apr.reason}</p>
+								{/if}
+								<div class="mi-apr-actions">
+									{#if apr.kind === 'connector_grant'}
+										<div class="mi-dur-seg" role="group" aria-label="Access duration">
+											{#each GRANT_DURATIONS as d (d.seconds)}
+												<button
+													type="button"
+													class="mi-dur-btn ws-interactive"
+													class:is-selected={selectedDur === d.seconds}
+													aria-pressed={selectedDur === d.seconds}
+													disabled={busyApprovalId === apr.id}
+													onclick={() => {
+														approvalDurations = {
+															...approvalDurations,
+															[apr.id]: d.seconds
+														};
+													}}
+												>
+													{d.label}
+												</button>
+											{/each}
+										</div>
+									{/if}
+									<div class="mi-apr-btns" class:is-tool-exec={apr.kind === 'tool_exec'}>
+										<button
+											type="button"
+											class="mi-ghost-btn ws-interactive"
+											disabled={busyApprovalId === apr.id}
+											onclick={() => void handleApproval(apr.id, 'deny')}
+										>
+											Deny
+										</button>
+										{#if apr.kind === 'tool_exec'}
+											<button
+												type="button"
+												class="mi-primary-btn ws-interactive"
+												disabled={busyApprovalId === apr.id}
+												onclick={() =>
+													void handleApproval(apr.id, 'allow_once', undefined, apr.scope)}
+											>
+												Allow once
+											</button>
+											<button
+												type="button"
+												class="mi-subtle-btn mi-apr-session ws-interactive"
+												disabled={busyApprovalId === apr.id}
+												onclick={() =>
+													void handleApproval(apr.id, 'allow_session', undefined, apr.scope)}
+											>
+												Allow session
+											</button>
+										{:else if apr.kind === 'secret'}
+											<a
+												href={resolve('/questions')}
+												class="mi-primary-btn mi-link-btn ws-interactive"
+											>
+												Enter secret in dashboard ↗
+											</a>
+										{:else}
+											<button
+												type="button"
+												class="mi-primary-btn ws-interactive"
+												disabled={busyApprovalId === apr.id}
+												onclick={() =>
+													void handleApproval(
+														apr.id,
+														'grant',
+														apr.kind === 'connector_grant' ? selectedDur : undefined,
+														apr.scope
+													)}
+											>
+												{#if apr.kind === 'connector_grant'}
+													Allow {formatDurationLabel(selectedDur)}
+												{:else}
+													Approve
+												{/if}
+											</button>
+										{/if}
+									</div>
+								</div>
+							</div>
+						{/each}
+					</div>
+				</section>
+			{/if}
+
+			{#if connectors.length === 0}
+				<section class="mi-section">
+					<div class="mi-sec-head">
+						<h3 class="mi-sec-title">Connectors</h3>
+					</div>
+					<p class="mi-empty-line">No connectors configured.</p>
+				</section>
+			{:else}
+				{#if activeAccessConnectors.length > 0}
+					<section class="mi-section">
+						<div class="mi-sec-head">
+							<h3 class="mi-sec-title">Connectors</h3>
+						</div>
+
+						<div class="mi-flat-list">
+							{#each activeAccessConnectors as conn (conn.connector)}
+								{@const ttl =
+									conn.status === 'live' && !conn.standing
+										? workspaceStore.formatRemainingTtl(conn.expires_at)
+										: ''}
+								{@const isBroken = conn.health === 'broken'}
+								{@const isReconnectOpen = isBroken && reconnectHelpFor === conn.connector}
+
+								<div class="mi-flat-row">
+									<div class="mi-row-main">
+										<div class="mi-row-info">
+											<span class="mi-row-name ws-mono">{conn.connector}</span>
+											<div class="mi-row-sub">
+												{#if isBroken}
+													<span class="ws-dot-err" aria-hidden="true"></span>
+													<span class="mi-tone-err">Reconnect needed</span>
+												{:else if conn.standing}
+													<span>
+														Standing grant{#if conn.scope} · {conn.scope}{/if}
+													</span>
+												{:else if conn.status === 'live'}
+													<span class="ws-tabular">
+														{#if conn.scope}{conn.scope} · {/if}
+														{#if ttl}{ttl} left{:else}Active{/if}
+													</span>
+												{/if}
+											</div>
+										</div>
+
+										<div class="mi-row-actions">
+											{#if isBroken}
+												<button
+													type="button"
+													class="mi-subtle-btn ws-interactive"
+													aria-expanded={isReconnectOpen}
+													onclick={() =>
+														(reconnectHelpFor = isReconnectOpen ? null : conn.connector)}
+												>
+													Reconnect
+												</button>
+											{:else if conn.standing}
+												<a
+													class="mi-link"
+													href={resolve('/connectors')}
+													target="_blank"
+													rel="noopener noreferrer"
+												>
+													Manage ↗
+												</a>
+											{:else if conn.status === 'live'}
+												<button
+													type="button"
+													class="mi-ghost-btn mi-ghost-btn--danger ws-interactive"
+													disabled={busyRevokeId === conn.id}
+													onclick={() => void handleRevoke(conn.id)}
+												>
+													{busyRevokeId === conn.id ? 'Revoking…' : 'Revoke'}
+												</button>
+											{/if}
+										</div>
+									</div>
+
+									{#if isReconnectOpen}
+										<div class="mi-inline-confirm">
+											<p>
+												Reconnect <span class="ws-mono">{conn.connector}</span> in Account
+												settings to restore access.
+											</p>
+											<div class="mi-confirm-btns">
+												<button
+													type="button"
+													class="mi-subtle-btn ws-interactive"
+													onclick={() => (reconnectHelpFor = null)}
+												>
+													Done
+												</button>
+												<a
+													class="mi-primary-btn mi-link-btn ws-interactive"
+													href={resolve('/connectors')}
+													target="_blank"
+													rel="noopener noreferrer"
+												>
+													Open Account settings ↗
+												</a>
+											</div>
+										</div>
+									{/if}
+								</div>
+							{/each}
+						</div>
+					</section>
+				{/if}
+
+				{#if availableConnectors.length > 0}
+					<section class="mi-section">
+						<div class="mi-sec-head">
+							<h3 class="mi-sec-title">Available on request</h3>
+							<span class="mi-sec-meta ws-tabular">{availableConnectors.length}</span>
+						</div>
+
+						<p class="mi-helper-line">Agents ask when needed</p>
+
+						<div class="mi-chip-wrap">
+							{#each availableConnectors as conn (conn.connector)}
+								{@const isUnavail = conn.health === 'not_on_this_host'}
+								<span
+									class="mi-conn-chip ws-mono"
+									class:is-unavail={isUnavail}
+									title={isUnavail ? 'Unavailable on this host' : undefined}
+								>
+									{conn.connector}
+								</span>
+							{/each}
+						</div>
+					</section>
+				{/if}
+			{/if}
+
+			{#if extraTools.length > 0}
+				<section class="mi-section mi-section--tight">
+					<button
+						type="button"
+						class="mi-disclosure ws-interactive"
+						aria-expanded={extraToolsOpen}
+						onclick={() => (extraToolsOpen = !extraToolsOpen)}
+					>
+						<Icons name={extraToolsOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+						<span>Built-in tools ({extraTools.length})</span>
+					</button>
+
+					{#if extraToolsOpen}
+						<div class="mi-flat-list mi-extra-list">
+							{#each extraTools as srv (srv.name)}
+								<div class="mi-flat-row mi-flat-row--compact">
+									<div class="mi-row-main">
+										<div class="mi-row-info">
+											<span class="mi-row-name ws-mono">{srv.name}</span>
+											{#if srv.missing_secret}
+												<span class="mi-row-sub ws-mono">
+													Missing {srv.missing_secret}
+												</span>
+											{/if}
+										</div>
+										<span
+											class="mi-tool-status"
+											class:mi-tone-err={srv.status === 'error'}
+										>
+											{extraToolStatusLabel(srv.status)}
+										</span>
+									</div>
+								</div>
+							{/each}
+						</div>
+					{/if}
+				</section>
+			{/if}
+
+			<div class="mi-access-footer">
+				<a
+					class="mi-footer-link ws-interactive"
+					href={resolve('/connectors')}
+					target="_blank"
+					rel="noopener noreferrer"
+				>
+					<span>Standing grants in Account &amp; Billing</span>
+					<span aria-hidden="true">↗</span>
+				</a>
+			</div>
+		{/snippet}
+
+		{#snippet automationsContent()}
+			<section class="mi-section">
+				<div class="mi-sec-head">
+					<div class="mi-sec-lead">
+						<h3 class="mi-sec-title">Schedules</h3>
+						{#if scheduleTriggers.length > 0}
+							<span class="mi-sec-meta ws-tabular">{scheduleTriggers.length}</span>
+						{/if}
+					</div>
+					{#if !schedFormOpen}
+						<button
+							type="button"
+							class="mi-subtle-btn ws-interactive"
+							onclick={openNewScheduleForm}
+						>
+							+ New schedule
+						</button>
+					{/if}
+				</div>
+
+				{#if schedFormOpen}
+					<form
+						class="mi-sched-form"
+						onsubmit={(e) => {
+							e.preventDefault();
+							void submitNewSchedule();
+						}}
+					>
+						<div class="mi-field">
+							<label class="mi-field-label" for="mi-sched-name">Name</label>
+							<input
+								id="mi-sched-name"
+								type="text"
+								class="mi-input"
+								use:autofocus
+								bind:value={schedName}
+								placeholder="Morning triage"
+							/>
+						</div>
+
+						<div class="mi-field">
+							<span class="mi-field-label">Schedule</span>
+							<div class="mi-seg-track" role="group" aria-label="Schedule cadence">
+								<button
+									type="button"
+									class="mi-seg-btn ws-interactive"
+									class:is-selected={schedPreset === 'every_15m'}
+									aria-pressed={schedPreset === 'every_15m'}
+									onclick={() => (schedPreset = 'every_15m')}
+								>
+									Every 15m
+								</button>
+								<button
+									type="button"
+									class="mi-seg-btn ws-interactive"
+									class:is-selected={schedPreset === 'hourly'}
+									aria-pressed={schedPreset === 'hourly'}
+									onclick={() => (schedPreset = 'hourly')}
+								>
+									Hourly
+								</button>
+								<button
+									type="button"
+									class="mi-seg-btn ws-interactive"
+									class:is-selected={schedPreset === 'daily'}
+									aria-pressed={schedPreset === 'daily'}
+									onclick={() => (schedPreset = 'daily')}
+								>
+									Daily
+								</button>
+								<button
+									type="button"
+									class="mi-seg-btn ws-interactive"
+									class:is-selected={schedPreset === 'custom'}
+									aria-pressed={schedPreset === 'custom'}
+									onclick={() => (schedPreset = 'custom')}
+								>
+									Custom
+								</button>
+							</div>
+
+							{#if schedPreset === 'daily'}
+								<div class="mi-time-row">
+									<label class="mi-time-label" for="mi-sched-time">Time (UTC)</label>
+									<input
+										id="mi-sched-time"
+										type="time"
+										class="mi-input mi-time-input"
+										bind:value={schedDailyTime}
+									/>
+								</div>
+							{:else if schedPreset === 'custom'}
+								<input
+									type="text"
+									class="mi-input ws-mono"
+									bind:value={schedCustomSpec}
+									placeholder="0 8 * * * or *-*-* 08:00"
+									aria-label="Custom schedule expression"
+								/>
+								{#if customSpecError}
+									<span class="mi-field-err">{customSpecError}</span>
+								{/if}
+							{/if}
+						</div>
+
+						<div class="mi-field">
+							<label class="mi-field-label" for="mi-sched-agent">Agent</label>
+							<div class="mi-select-wrap">
+								<select id="mi-sched-agent" class="mi-input mi-select" bind:value={schedAgent}>
+									{#each scheduleAgents as ag (ag.kind)}
+										<option value={ag.kind}>{ag.label}</option>
+									{/each}
+								</select>
+								<span class="mi-select-chev" aria-hidden="true">
+									<Icons name="chevron-down" size={14} />
+								</span>
+							</div>
+						</div>
+
+						<div class="mi-field">
+							<label class="mi-field-label" for="mi-sched-prompt">Prompt</label>
+							<textarea
+								id="mi-sched-prompt"
+								rows="3"
+								class="mi-textarea"
+								bind:value={schedPrompt}
+								placeholder="Check failed builds and summarize root causes"
+							></textarea>
+						</div>
+
+						<div class="mi-form-actions">
+							<button
+								type="button"
+								class="mi-ghost-btn ws-interactive"
+								disabled={schedSubmitting}
+								onclick={() => (schedFormOpen = false)}
+							>
+								Cancel
+							</button>
+							<button
+								type="submit"
+								class="mi-primary-btn ws-interactive"
+								disabled={!canSubmitSchedule}
+							>
+								{schedSubmitting ? 'Creating…' : 'Create'}
+							</button>
+						</div>
+					</form>
+				{/if}
+
+				{#if scheduleTriggers.length === 0}
+					<p class="mi-empty-line">No schedules configured</p>
+				{:else}
+					<div class="mi-flat-list">
+						{#each scheduleTriggers as trig (trig.id)}
+							{@const enabled = trig.enabled}
+							{@const isMenuOpen = schedMenuFor === trig.id}
+							<div class="mi-flat-row">
+								<div class="mi-row-main mi-sched-main">
+									<div class="mi-row-info">
+										<span class="mi-row-name" class:is-paused={!enabled}>
+											{trig.name}
+										</span>
+										<span class="mi-row-sub">
+											{formatScheduleSpec(trig.spec)}
+										</span>
+										{#if trig.last_run}
+											<div class="mi-row-sub">
+												<span
+													class="hk-dot"
+													class:hk-dot--on={trig.last_run.status === 'ok'}
+													class:hk-dot--busy={trig.last_run.status === 'running'}
+													class:hk-dot--err={trig.last_run.status === 'error'}
+													aria-hidden="true"
+												></span>
+												<span>
+													{trig.last_run.status === 'ok'
+														? 'Succeeded'
+														: trig.last_run.status === 'running'
+															? 'Running'
+															: 'Failed'}
+												</span>
+												<span class="ws-tabular">
+													· {formatRelative(trig.last_run.started_at)}
+													{#if formatLocalTime(trig.last_run.started_at)}
+														({formatLocalTime(trig.last_run.started_at)})
+													{/if}
+												</span>
+												{#if trig.last_run.wake_ms}
+													<span class="mi-muted-tag">
+														{formatWakeMs(trig.last_run.wake_ms)}
+													</span>
+												{/if}
+											</div>
+										{/if}
+									</div>
+
+									<div class="mi-sched-actions">
+										<button
+											type="button"
+											class="mi-subtle-btn mi-run-btn ws-interactive"
+											disabled={busyTriggerId === trig.id || !enabled}
+											onclick={() => void handleFireTrigger(trig.id)}
+										>
+											{busyTriggerId === trig.id ? 'Running…' : 'Run now'}
+										</button>
+										<button
+											type="button"
+											role="switch"
+											class="mi-switch-btn ws-interactive"
+											aria-checked={enabled}
+											aria-label={enabled
+												? `Pause ${trig.name}`
+												: `Enable ${trig.name}`}
+											disabled={busyToggleTriggerId === trig.id}
+											onclick={() => void toggleTriggerEnabled(trig)}
+										>
+											<span class="mi-switch" class:is-on={enabled} aria-hidden="true">
+												<span class="mi-switch-thumb"></span>
+											</span>
+										</button>
+										<div class="mi-overflow-wrap">
+											<button
+												type="button"
+												class="mi-icon-btn ws-interactive"
+												disabled={busyDeleteTriggerId === trig.id}
+												aria-expanded={isMenuOpen}
+												aria-label={`More actions for ${trig.name}`}
+												onclick={() => {
+													confirmDeleteSchedId = null;
+													schedMenuFor = isMenuOpen ? null : trig.id;
+												}}
+											>
+												<Icons name="more" size={14} />
+											</button>
+											{#if isMenuOpen}
+												<div class="mi-overflow-menu" role="menu">
+													<button
+														type="button"
+														role="menuitem"
+														class="mi-overflow-item mi-overflow-item--danger ws-interactive"
+														onclick={() => {
+															schedMenuFor = null;
+															confirmDeleteSchedId = trig.id;
+														}}
+													>
+														Delete
+													</button>
+												</div>
+											{/if}
+										</div>
+									</div>
+								</div>
+
+								{#if confirmDeleteSchedId === trig.id}
+									<div class="mi-inline-confirm">
+										<p>Delete {trig.name}? Scheduled runs will stop.</p>
+										<div class="mi-confirm-btns">
+											<button
+												type="button"
+												class="mi-subtle-btn ws-interactive"
+												onclick={() => (confirmDeleteSchedId = null)}
+											>
+												Cancel
+											</button>
+											<button
+												type="button"
+												class="mi-danger-solid ws-interactive"
+												disabled={busyDeleteTriggerId === trig.id}
+												onclick={() => void executeDeleteSchedule(trig.id)}
+											>
+												{busyDeleteTriggerId === trig.id ? 'Deleting…' : 'Delete'}
+											</button>
+										</div>
+									</div>
+								{/if}
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</section>
+
+			{#if webhooks.length > 0 || webhookTriggers.length > 0}
+				<section class="mi-section">
+					<div class="mi-sec-head">
+						<h3 class="mi-sec-title">Webhooks</h3>
+						<span class="mi-sec-meta ws-tabular">
+							{webhooks.length + webhookTriggers.length}
+						</span>
+					</div>
+					<div class="mi-flat-list">
+						{#each webhookTriggers as trig (trig.id)}
+							{@const enabled = trig.enabled}
+							<div class="mi-flat-row">
+								<div class="mi-row-main mi-sched-main">
+									<div class="mi-row-info">
+										<span class="mi-row-name" class:is-paused={!enabled}>
+											{trig.name}
+										</span>
+										<span class="mi-row-sub ws-mono">
+											{trig.spec}
+										</span>
+										{#if trig.last_run}
+											<div class="mi-row-sub">
+												<span
+													class="hk-dot"
+													class:hk-dot--on={trig.last_run.status === 'ok'}
+													class:hk-dot--busy={trig.last_run.status === 'running'}
+													class:hk-dot--err={trig.last_run.status === 'error'}
+													aria-hidden="true"
+												></span>
+												<span>
+													{trig.last_run.status === 'ok'
+														? 'Succeeded'
+														: trig.last_run.status === 'running'
+															? 'Running'
+															: 'Failed'}
+												</span>
+												<span class="ws-tabular">
+													· {formatRelative(trig.last_run.started_at)}
+													{#if formatLocalTime(trig.last_run.started_at)}
+														({formatLocalTime(trig.last_run.started_at)})
+													{/if}
+												</span>
+												{#if trig.last_run.wake_ms}
+													<span class="mi-muted-tag">
+														{formatWakeMs(trig.last_run.wake_ms)}
+													</span>
+												{/if}
+											</div>
+										{/if}
+									</div>
+
+									<div class="mi-sched-actions">
+										<button
+											type="button"
+											class="mi-subtle-btn mi-run-btn ws-interactive"
+											disabled={busyTriggerId === trig.id || !enabled}
+											onclick={() => void handleFireTrigger(trig.id)}
+										>
+											{busyTriggerId === trig.id ? 'Running…' : 'Run now'}
+										</button>
+										<button
+											type="button"
+											role="switch"
+											class="mi-switch-btn ws-interactive"
+											aria-checked={enabled}
+											aria-label={enabled
+												? `Pause ${trig.name}`
+												: `Enable ${trig.name}`}
+											disabled={busyToggleTriggerId === trig.id}
+											onclick={() => void toggleTriggerEnabled(trig)}
+										>
+											<span class="mi-switch" class:is-on={enabled} aria-hidden="true">
+												<span class="mi-switch-thumb"></span>
+											</span>
+										</button>
+									</div>
+								</div>
+							</div>
+						{/each}
+
+						{#each webhooks as wh (wh.id)}
+							<div class="mi-flat-row">
+								<div class="mi-row-main">
+									<div class="mi-row-info">
+										<div class="mi-wh-head">
+											<button
+												type="button"
+												class="mi-wh-name-btn ws-interactive"
+												title="Copy webhook URL"
+												onclick={() => copyWebhookUrl(wh.url)}
+											>
+												<span class="mi-row-name">{wh.name}</span>
+												<span class="mi-port-tag ws-mono">:{wh.target_port}</span>
+											</button>
+										</div>
+										<div class="mi-row-sub">
+											{#if wh.last_status}
+												<span class:mi-tone-err={wh.last_status >= 500}>
+													HTTP {wh.last_status}
+												</span>
+												<span aria-hidden="true">·</span>
+											{/if}
+											{#if wh.last_delivery_at}
+												<span class="ws-tabular">
+													{formatRelative(wh.last_delivery_at)}
+													{#if formatLocalTime(wh.last_delivery_at)}
+														({formatLocalTime(wh.last_delivery_at)})
+													{/if}
+												</span>
+											{:else}
+												<span>No deliveries yet</span>
+											{/if}
+											{#if wh.allow_start}
+												<span class="mi-muted-tag">Wakes machine</span>
+											{/if}
+										</div>
+									</div>
+
+									<button
+										type="button"
+										class="mi-ghost-btn ws-interactive"
+										aria-label={`Copy webhook URL for ${wh.name}`}
+										onclick={() => copyWebhookUrl(wh.url)}
+									>
+										<Icons name="copy" size={12} />
+										<span>Copy URL</span>
+									</button>
+								</div>
+							</div>
+						{/each}
+					</div>
+				</section>
+			{/if}
+		{/snippet}
+
+		{#snippet snapshotsContent()}
+			<section class="mi-section">
+				<div class="mi-sec-head">
+					<h3 class="mi-sec-title">Snapshots</h3>
+					<button
+						type="button"
+						class="mi-subtle-btn ws-interactive"
+						onclick={() => (snapshotFormOpen = !snapshotFormOpen)}
+					>
+						{snapshotFormOpen ? 'Cancel' : '+ Save snapshot'}
+					</button>
+				</div>
+
+				{#if snapshotFormOpen}
+					<form
+						class="mi-snap-form"
+						onsubmit={(e) => {
+							e.preventDefault();
+							void submitSnapshot();
+						}}
+					>
+						<input
+							type="text"
+							class="mi-snap-input"
+							use:autofocus
+							bind:value={snapshotLabel}
+							placeholder="Label (optional)"
+							aria-label="Snapshot label"
+						/>
+						<button
+							type="submit"
+							class="mi-primary-btn ws-interactive"
+							disabled={busySnapshot === 'create'}
+						>
+							{busySnapshot === 'create' ? 'Saving…' : 'Save'}
+						</button>
+					</form>
+				{/if}
+
+				{#if snapshots.length === 0}
+					<div class="mi-empty-block">
+						<p class="mi-empty-title">No snapshots saved</p>
+						<p class="mi-empty-sub">
+							Save a snapshot before risky changes so you can restore disk state later.
+						</p>
+					</div>
+				{:else}
+					<div class="mi-flat-list">
+						{#each snapshots as snap (snap.id)}
+							{@const isMenuOpen = snapMenuFor === snap.id}
+							<div class="mi-flat-row">
+								<div class="mi-row-main">
+									<div class="mi-row-info">
+										<div class="mi-snap-title">
+											<span class="mi-row-name">{snap.label || snap.id}</span>
+											<span class="mi-muted-tag">{snap.kind}</span>
+										</div>
+										<div class="mi-row-sub ws-tabular">
+											<span class="ws-mono">{formatSizeMb(snap.size_mb)}</span>
+											<span aria-hidden="true">·</span>
+											<span>{formatRelative(snap.created_at)}</span>
+											{#if formatLocalTime(snap.created_at)}
+												<span>({formatLocalTime(snap.created_at)})</span>
+											{/if}
+										</div>
+									</div>
+
+									<div class="mi-snap-actions">
+										<button
+											type="button"
+											class="mi-ghost-btn ws-interactive"
+											disabled={busySnapshot === snap.id}
+											onclick={() => {
+												snapMenuFor = null;
+												confirmSnap =
+													confirmSnap?.id === snap.id && confirmSnap.action === 'restore'
+														? null
+														: { id: snap.id, action: 'restore' };
+											}}
+										>
+											Restore
+										</button>
+
+										<div class="mi-overflow-wrap">
+											<button
+												type="button"
+												class="mi-icon-btn ws-interactive"
+												disabled={busySnapshot === snap.id}
+												aria-expanded={isMenuOpen}
+												aria-label={`More actions for ${snap.label || snap.id}`}
+												onclick={() => {
+													confirmSnap = null;
+													snapMenuFor = isMenuOpen ? null : snap.id;
+												}}
+											>
+												<Icons name="more" size={14} />
+											</button>
+											{#if isMenuOpen}
+												<div class="mi-overflow-menu" role="menu">
+													<button
+														type="button"
+														role="menuitem"
+														class="mi-overflow-item mi-overflow-item--danger ws-interactive"
+														onclick={() => {
+															snapMenuFor = null;
+															confirmSnap = { id: snap.id, action: 'delete' };
+														}}
+													>
+														Delete snapshot
+													</button>
+												</div>
+											{/if}
+										</div>
+									</div>
+								</div>
+
+								{#if confirmSnap?.id === snap.id}
+									<div class="mi-inline-confirm">
+										<p>
+											{#if confirmSnap.action === 'restore'}
+												Restore {snap.label || snap.id}? Current disk files on
+												{machine.name} will be replaced.
+											{:else}
+												Delete {snap.label || snap.id}? This cannot be undone.
+											{/if}
+										</p>
+										<div class="mi-confirm-btns">
+											<button
+												type="button"
+												class="mi-subtle-btn ws-interactive"
+												onclick={() => (confirmSnap = null)}
+											>
+												Cancel
+											</button>
+											<button
+												type="button"
+												class={confirmSnap.action === 'delete'
+													? 'mi-danger-solid ws-interactive'
+													: 'mi-primary-btn ws-interactive'}
+												onclick={() => void executeSnapConfirm(snap.id, confirmSnap!.action)}
+											>
+												{confirmSnap.action === 'restore' ? 'Restore disk' : 'Delete'}
+											</button>
+										</div>
+									</div>
+								{/if}
+							</div>
+						{/each}
+					</div>
+				{/if}
+			</section>
+		{/snippet}
+
+		{#if !isMobile}
+			<div class="mi-tabs" role="tablist" aria-label="Machine sections">
+				<button
+					type="button"
+					role="tab"
+					class="mi-tab ws-interactive"
+					aria-selected={currentTab === 'overview'}
+					onclick={() => selectTab('overview')}
+				>
+					<span>Overview</span>
+				</button>
+				<button
+					type="button"
+					role="tab"
+					class="mi-tab ws-interactive"
+					aria-selected={currentTab === 'access'}
+					onclick={() => selectTab('access')}
+				>
+					<span>Access</span>
+					{#if pendingApprovals.length > 0}
+						<span class="mi-tab-badge is-warn ws-tabular">
+							{pendingApprovals.length}
+						</span>
+					{/if}
+				</button>
+				<button
+					type="button"
+					role="tab"
+					class="mi-tab ws-interactive"
+					aria-selected={currentTab === 'automations'}
+					onclick={() => selectTab('automations')}
+				>
+					<span>Automations</span>
+				</button>
+				<button
+					type="button"
+					role="tab"
+					class="mi-tab ws-interactive"
+					aria-selected={currentTab === 'snapshots'}
+					onclick={() => selectTab('snapshots')}
+				>
+					<span>Snapshots</span>
+				</button>
+			</div>
+		{/if}
+
+		{#if actionError}
+			<div class="mi-err-strip" role="alert">
+				<span>{actionError}</span>
+				<button
+					type="button"
+					class="mi-err-dismiss"
+					aria-label="Dismiss error"
+					onclick={() => (actionError = null)}
+				>
+					×
+				</button>
+			</div>
+		{/if}
+
+		<div class="mi-scroll ws-scroll">
+			<div class="mi-pane">
+				{#if currentTab === 'overview'}
+					{@render overviewContent()}
+				{:else if currentTab === 'access'}
+					{@render accessContent()}
+				{:else if currentTab === 'automations'}
+					{@render automationsContent()}
+				{:else}
+					{@render snapshotsContent()}
+				{/if}
+			</div>
+		</div>
+	{/if}
+</section>
+
+<style>
+	.mi-root {
+		display: flex;
+		flex-direction: column;
+		flex: 1 1 auto;
+		min-height: 0;
+		width: 100%;
+		overflow: hidden;
+		background: var(--ws-canvas-bg);
+	}
+
+	/* Continuous 48px unified header */
+	.mi-header {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		height: var(--ws-header-h, 48px);
+		box-sizing: border-box;
+		flex: none;
+		padding: 0 12px 0 16px;
+		background: var(--ws-canvas-bg);
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.mi-head-left {
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+
+	.mi-status-glyph {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-2);
+		flex: none;
+	}
+
+	.mi-dot-paused {
+		display: inline-block;
+		width: 7px;
+		height: 7px;
+		border-radius: 999px;
+		background: transparent;
+		border: 1.5px solid var(--ws-ink-3);
+		box-sizing: border-box;
+		flex: none;
+	}
+
+	.mi-title {
+		margin: 0;
+		font-size: var(--ws-text-base);
+		font-weight: 600;
+		color: var(--ws-ink);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.mi-status-sep {
+		color: var(--ws-ink-muted);
+		font-size: var(--ws-text-sm);
+		flex: none;
+	}
+
+	.mi-status-text {
+		font-size: var(--ws-text-sm);
+		color: var(--ws-ink-2);
+		white-space: nowrap;
+		flex: none;
+	}
+	.mi-status-text.is-err {
+		color: var(--hk-err);
+	}
+
+	.mi-head-right {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		flex: none;
+	}
+
+	.mi-icon-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 30px;
+		height: 30px;
+		flex: none;
+		border: 1px solid transparent;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		cursor: pointer;
+	}
+	.mi-icon-btn:hover {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+	.mi-icon-btn.is-active {
+		background: var(--ws-surface-subtle);
+		border-color: var(--ws-border-soft);
+		color: var(--ws-ink);
+	}
+
+	/* Clean 36px underline tab bar */
+	.mi-tabs {
+		display: flex;
+		align-items: center;
+		gap: 16px;
+		height: 36px;
+		box-sizing: border-box;
+		flex: none;
+		padding: 0 16px;
+		background: var(--ws-canvas-bg);
+		border-bottom: 1px solid var(--ws-border-soft);
+		overflow-x: auto;
+		scrollbar-width: none;
+	}
+	.mi-tabs::-webkit-scrollbar {
+		display: none;
+	}
+
+	.mi-tab {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 36px;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		white-space: nowrap;
+		cursor: pointer;
+		flex: none;
+	}
+	.mi-tab:hover {
+		color: var(--ws-ink);
+	}
+	.mi-tab[aria-selected='true'] {
+		color: var(--ws-ink);
+	}
+	.mi-tab[aria-selected='true']::after {
+		content: '';
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		height: 2px;
+		background: var(--ws-ink);
+	}
+
+	.mi-tab-badge {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: 16px;
+		height: 16px;
+		padding: 0 5px;
+		border-radius: var(--ws-radius-pill);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-xs);
+		font-weight: 600;
+	}
+	.mi-tab-badge.is-warn {
+		background: var(--ws-warn-bg);
+		border: 1px solid var(--ws-warn-border);
+		color: var(--hk-warn);
+	}
+
+	.mi-err-strip {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 8px 16px;
+		background: var(--hk-err-wash);
+		color: var(--hk-err);
+		font-size: var(--ws-text-sm);
+		border-bottom: 1px solid var(--ws-border-soft);
+		flex: none;
+	}
+
+	.mi-err-dismiss {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 26px;
+		height: 26px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: inherit;
+		font-size: 16px;
+		cursor: pointer;
+	}
+
+	.mi-empty {
+		padding: 32px 16px;
+		text-align: center;
+		font-size: var(--ws-text-md);
+		color: var(--ws-ink-3);
+	}
+
+	.mi-scroll {
+		flex: 1 1 auto;
+		min-height: 0;
+		overflow-y: auto;
+	}
+
+	.mi-pane {
+		display: flex;
+		flex-direction: column;
+		gap: 22px;
+		padding: 16px 16px 28px;
+		min-width: 0;
+	}
+
+	/* Section rhythm — sentence case, zero ALL-CAPS */
+	.mi-section {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+	.mi-section--tight {
+		padding-top: 8px;
+		border-top: 1px solid var(--ws-border-soft);
+	}
+
+	.mi-sec-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+	}
+
+	.mi-sec-title {
+		margin: 0;
+		font-size: var(--ws-text-sm);
+		font-weight: 600;
+		letter-spacing: 0;
+		color: var(--ws-ink-2);
+	}
+
+	.mi-sec-meta {
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		color: var(--ws-ink-3);
+	}
+	.mi-sec-meta--warn {
+		color: var(--hk-warn);
+		font-weight: 600;
+	}
+
+	.mi-helper-line {
+		margin: -4px 0 2px;
+		font-size: var(--ws-text-sm);
+		line-height: 1.45;
+		color: var(--ws-ink-3);
+	}
+
+	/* Overview Linear 2-column hairline key-value list */
+	.mi-kv-list {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+	}
+
+	.mi-toggles-section {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+		margin-top: -10px;
+		border-top: 1px solid var(--ws-border-soft);
+	}
+	.mi-toggles-section .mi-kv-row:first-child {
+		padding-top: 12px;
+	}
+
+	.mi-kv-row {
+		display: grid;
+		grid-template-columns: 88px minmax(0, 1fr);
+		align-items: center;
+		gap: 12px;
+		padding: 11px 0;
+		border-bottom: 1px solid var(--ws-border-soft);
+		min-width: 0;
+	}
+	.mi-kv-row:first-child {
+		padding-top: 2px;
+	}
+	.mi-kv-row:last-child {
+		border-bottom: 0;
+	}
+	.mi-kv-row--meter {
+		align-items: start;
+	}
+	.mi-kv-row--power {
+		align-items: center;
+	}
+
+	.mi-kv-k {
+		font-size: var(--ws-text-sm);
+		font-weight: 400;
+		color: var(--ws-ink-2);
+	}
+	.mi-kv-k--ink {
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		color: var(--ws-ink);
+	}
+
+	.mi-kv-v {
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		color: var(--ws-ink);
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.mi-kv-muted {
+		font-size: var(--ws-text-md);
+		font-weight: 400;
+		color: var(--ws-ink-3);
+	}
+
+	.mi-power-inline {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+	}
+
+	.mi-ssh-val {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 6px;
+		min-width: 0;
+	}
+
+	.mi-ssh-cmd {
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		color: var(--ws-ink);
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.mi-ssh-copy {
+		margin-right: -4px;
+	}
+
+	.mi-ports-section {
+		padding-top: 12px;
+		border-top: 1px solid var(--ws-border-soft);
+	}
+
+	.mi-port-row {
+		padding: 7px 0;
+	}
+
+	.mi-port-meta {
+		display: flex;
+		align-items: baseline;
+		gap: 6px;
+		min-width: 0;
+		flex: 1 1 auto;
+		overflow: hidden;
+	}
+
+	.mi-port-num {
+		font-size: var(--ws-text-md);
+		font-weight: 600;
+		color: var(--ws-ink);
+		flex: none;
+		white-space: nowrap;
+	}
+
+	.mi-port-sep {
+		color: var(--ws-ink-muted);
+		font-size: var(--ws-text-sm);
+		flex: none;
+	}
+
+	.mi-port-label {
+		font-size: var(--ws-text-md);
+		font-weight: 400;
+		color: var(--ws-ink-2);
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.mi-port-open {
+		flex: none;
+		color: var(--ws-ink-2);
+	}
+
+	.mi-meter-col {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		min-width: 0;
+	}
+
+	.mi-meter-track {
+		width: 100%;
+		height: 4px;
+		border-radius: 999px;
+		background: var(--ws-surface-subtle);
+		overflow: hidden;
+	}
+
+	.mi-meter-fill {
+		height: 100%;
+		border-radius: 999px;
+		background: var(--ws-ink);
+		transition: width 160ms var(--ws-ease);
+	}
+	.mi-meter-fill.is-err {
+		background: var(--hk-err);
+	}
+
+	.mi-kv-switch {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		width: 100%;
+		border-top: 0;
+		border-left: 0;
+		border-right: 0;
+		background: transparent;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+
+	.mi-switch-copy {
+		display: flex;
+		flex-direction: column;
+		gap: 1px;
+	}
+
+	.mi-kv-hint {
+		font-size: var(--ws-text-sm);
+		color: var(--ws-ink-3);
+	}
+
+	.mi-switch-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		cursor: pointer;
+		flex: none;
+	}
+
+	.mi-switch {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		width: 34px;
+		height: 20px;
+		padding: 3px;
+		box-sizing: border-box;
+		border: 0;
+		border-radius: 9999px;
+		background: var(--ws-switch-off-bg);
+		flex: none;
+		transition: background-color 140ms var(--ws-ease);
+	}
+	.mi-switch.is-on {
+		background: var(--ws-switch-on-bg);
+	}
+
+	.mi-switch-thumb {
+		width: 14px;
+		height: 14px;
+		border-radius: 9999px;
+		background: var(--ws-switch-thumb-off);
+		box-shadow: var(--ws-switch-thumb-shadow);
+		transform: translateX(0);
+		transition:
+			transform 140ms var(--ws-ease),
+			background-color 140ms var(--ws-ease);
+	}
+	.mi-switch.is-on .mi-switch-thumb {
+		background: var(--ws-switch-thumb-on);
+		transform: translateX(14px);
+	}
+
+	/* Flat Hairline Lists (One Surface Rule — Zero Nested Boxes) */
+	.mi-flat-list {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.mi-flat-row {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding: 11px 0;
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+	.mi-flat-row:last-child {
+		border-bottom: 0;
+	}
+	.mi-flat-row--compact {
+		padding: 8px 0;
+	}
+
+	.mi-row-main {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		min-width: 0;
+	}
+
+	.mi-row-info {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+
+	.mi-row-name {
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		color: var(--ws-ink);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.mi-row-name.is-paused {
+		color: var(--ws-ink-3);
+	}
+
+	.mi-row-sub {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 5px;
+		font-size: var(--ws-text-sm);
+		color: var(--ws-ink-3);
+	}
+
+	.mi-row-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex: none;
+	}
+
+	.mi-tone-err {
+		color: var(--hk-err);
+		font-weight: 500;
+	}
+
+	/* Pending Approval Card — Unified 100% with Inline ApprovalCard */
+	.mi-apr-list {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.mi-apr-row {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		padding: 12px 14px 12px 18px;
+		border: 1px solid var(--ws-approval-border);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-approval-bg);
+		box-shadow: var(--ws-elevated-shadow);
+	}
+	.mi-apr-row::before {
+		content: '';
+		position: absolute;
+		left: 6px;
+		top: 10px;
+		bottom: 10px;
+		width: 2px;
+		border-radius: 2px;
+		background: var(--hk-warn-dot);
+	}
+
+	.mi-apr-top {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+
+	.mi-apr-badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		color: var(--ws-ink);
+	}
+
+	.mi-apr-name {
+		font-size: var(--ws-text-md);
+		font-weight: 600;
+		color: var(--ws-ink);
+	}
+
+	.mi-scope-chip {
+		display: inline-flex;
+		align-items: center;
+		height: 22px;
+		padding: 0 7px;
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+	}
+
+	.mi-apr-desc {
+		margin: 0;
+		font-size: var(--ws-text-sm);
+		line-height: 1.45;
+		color: var(--ws-ink-2);
+	}
+
+	.mi-apr-reason {
+		margin: 0;
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		line-height: 1.45;
+		color: var(--ws-ink);
+	}
+
+	.mi-apr-actions {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-top: 6px;
+	}
+
+	.mi-apr-btns {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		margin-left: auto;
+	}
+
+	/* Available Connector Calm Read-Only Borderless Tags (Zero Manual Grant Controls) */
+	.mi-chip-wrap {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+
+	.mi-conn-chip {
+		display: inline-flex;
+		align-items: center;
+		height: 26px;
+		padding: 0 9px;
+		border: none;
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: default;
+		user-select: none;
+	}
+	.mi-conn-chip.is-unavail {
+		opacity: 0.48;
+	}
+
+	.mi-dur-seg {
+		display: inline-flex;
+		padding: 2px;
+		gap: 2px;
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-track-bg);
+	}
+
+	.mi-dur-btn {
+		height: 24px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: 5px;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.mi-dur-btn:hover:not(:disabled) {
+		color: var(--ws-ink);
+	}
+	.mi-dur-btn.is-selected {
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
+		box-shadow: var(--ws-seg-shadow);
+	}
+
+	.mi-access-footer {
+		padding-top: 10px;
+		border-top: 1px solid var(--ws-border-soft);
+	}
+
+	.mi-footer-link {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		color: var(--ws-accent);
+		text-decoration: none;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		white-space: nowrap;
+	}
+	.mi-footer-link:hover {
+		text-decoration: underline;
+	}
+
+	/* Buttons */
+	.mi-primary-btn,
+	.mi-subtle-btn,
+	.mi-ghost-btn,
+	.mi-danger-solid {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 5px;
+		height: 28px;
+		padding: 0 10px;
+		border-radius: var(--ws-radius-sm);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+
+	.mi-primary-btn {
+		border: 1px solid transparent;
+		background: var(--hk-invert-bg);
+		color: var(--hk-invert-text);
+	}
+	.mi-primary-btn:hover:not(:disabled) {
+		opacity: 0.9;
+	}
+
+	.mi-subtle-btn {
+		border: 1px solid var(--ws-border-strong);
+		background: var(--ws-canvas-bg);
+		color: var(--ws-ink);
+	}
+	.mi-subtle-btn:hover:not(:disabled) {
+		border-color: var(--ws-border-hover);
+		background: var(--ws-hover-canvas);
+	}
+
+	.mi-ghost-btn {
+		border: 0;
+		background: transparent;
+		color: var(--ws-ink-2);
+		padding: 0 8px;
+	}
+	.mi-ghost-btn:hover:not(:disabled) {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+	.mi-ghost-btn--danger:hover:not(:disabled) {
+		background: var(--hk-err-wash);
+		color: var(--hk-err);
+	}
+
+	.mi-danger-solid {
+		border: 1px solid transparent;
+		background: var(--hk-err);
+		color: var(--hk-on-err);
+	}
+	.mi-danger-solid:hover:not(:disabled) {
+		opacity: 0.9;
+	}
+
+	.mi-primary-btn:disabled {
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-3);
+		border: 1px solid var(--ws-border-soft);
+		opacity: 1;
+		cursor: not-allowed;
+	}
+	.mi-subtle-btn:disabled,
+	.mi-ghost-btn:disabled,
+	.mi-danger-solid:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.mi-link-btn {
+		text-decoration: none;
+	}
+
+	.mi-link {
+		color: var(--ws-accent);
+		text-decoration: none;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+	}
+	.mi-link:hover {
+		text-decoration: underline;
+	}
+
+	.mi-inline-confirm {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 10px 12px;
+		border-radius: 8px;
+		background: var(--ws-surface-subtle);
+	}
+	.mi-inline-confirm p {
+		margin: 0;
+		font-size: var(--ws-text-sm);
+		line-height: 1.45;
+		color: var(--ws-ink-2);
+	}
+	.mi-confirm-btns {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 6px;
+	}
+
+	/* Disclosure */
+	.mi-disclosure {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 28px;
+		padding: 0 4px;
+		margin-left: -4px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+		align-self: flex-start;
+	}
+	.mi-disclosure:hover {
+		color: var(--ws-ink);
+		background: var(--ws-hover-canvas);
+	}
+
+	.mi-extra-list {
+		margin-top: 2px;
+	}
+
+	.mi-tool-status {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		white-space: nowrap;
+	}
+
+	/* Automations & Webhooks */
+	.mi-kv-switch-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+	}
+
+	.mi-notify-link {
+		margin-top: 2px;
+		align-self: flex-start;
+	}
+
+	.mi-sec-lead {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+	}
+
+	/* Flush inline hairline schedule form (One-Surface Rule: zero nested bordered boxes) */
+	.mi-sched-form {
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		padding: 10px 0 14px;
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.mi-field {
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+	}
+
+	.mi-field-label {
+		font-size: var(--ws-text-sm);
+		line-height: 16px;
+		font-weight: 500;
+		color: var(--ws-ink-2);
+	}
+
+	.mi-input,
+	.mi-textarea {
+		width: 100%;
+		box-sizing: border-box;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-canvas-bg);
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-md);
+		outline: none;
+	}
+	.mi-input {
+		height: 34px;
+		padding: 0 10px;
+	}
+	.mi-select-wrap {
+		position: relative;
+		display: flex;
+		align-items: center;
+		width: 100%;
+	}
+	.mi-select {
+		cursor: pointer;
+		appearance: none;
+		-webkit-appearance: none;
+		padding-right: 32px;
+	}
+	.mi-select-chev {
+		position: absolute;
+		right: 10px;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-3);
+		pointer-events: none;
+	}
+	.mi-textarea {
+		padding: 8px 10px;
+		line-height: 18px;
+		resize: none;
+	}
+	.mi-input:focus,
+	.mi-textarea:focus {
+		border-color: var(--ws-accent);
+		box-shadow: var(--ws-focus-ring);
+	}
+
+	.mi-seg-track {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 2px;
+		padding: 2px;
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-track-bg);
+	}
+
+	.mi-seg-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 30px;
+		padding: 0 4px;
+		border: 0;
+		border-radius: 5px;
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		white-space: nowrap;
+		cursor: pointer;
+	}
+	.mi-seg-btn:hover {
+		color: var(--ws-ink);
+	}
+	.mi-seg-btn.is-selected {
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
+		box-shadow: var(--ws-seg-shadow);
+	}
+
+	.mi-time-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		margin-top: 7px;
+	}
+
+	.mi-time-label {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+	}
+
+	.mi-time-input {
+		width: auto;
+		min-width: 112px;
+	}
+
+	.mi-field-err {
+		font-size: var(--ws-text-xs);
+		line-height: 14px;
+		color: var(--hk-err);
+	}
+
+	.mi-form-actions {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 8px;
+		padding-top: 2px;
+	}
+
+	.mi-sched-main {
+		align-items: center;
+		gap: 10px;
+	}
+
+	.mi-sched-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		flex: none;
+	}
+
+	.mi-run-btn {
+		padding: 0 10px;
+	}
+
+	.mi-wh-head {
+		display: flex;
+		align-items: center;
+	}
+
+	.mi-wh-name-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: inherit;
+		font: inherit;
+		cursor: pointer;
+		text-align: left;
+		min-width: 0;
+	}
+	.mi-wh-name-btn:hover .mi-port-tag {
+		color: var(--ws-ink);
+	}
+
+	.mi-port-tag {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		flex: none;
+	}
+
+	.mi-muted-tag {
+		display: inline-flex;
+		align-items: center;
+		height: 18px;
+		padding: 0 6px;
+		border-radius: 4px;
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-3);
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+	}
+
+	/* Snapshots */
+	.mi-snap-form {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 4px 0 8px;
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.mi-snap-input {
+		flex: 1 1 auto;
+		min-width: 0;
+		height: 30px;
+		padding: 0 10px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-canvas-bg);
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-md);
+		outline: none;
+	}
+	.mi-snap-input:focus {
+		border-color: var(--ws-accent);
+		box-shadow: var(--ws-focus-ring);
+	}
+
+	.mi-snap-title {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+	}
+
+	.mi-snap-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 2px;
+		flex: none;
+	}
+
+	.mi-overflow-wrap {
+		position: relative;
+	}
+
+	.mi-overflow-menu {
+		position: absolute;
+		top: calc(100% + 4px);
+		right: 0;
+		min-width: 144px;
+		padding: 4px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: 8px;
+		background: var(--ws-pop-bg);
+		box-shadow: var(--ws-pop-shadow);
+		z-index: 30;
+	}
+
+	.mi-overflow-item {
+		display: flex;
+		align-items: center;
+		width: 100%;
+		height: 30px;
+		padding: 0 10px;
+		border: 0;
+		border-radius: 5px;
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		text-align: left;
+		cursor: pointer;
+	}
+	.mi-overflow-item:hover {
+		background: var(--ws-hover-canvas);
+	}
+	.mi-overflow-item--danger {
+		color: var(--hk-err);
+	}
+	.mi-overflow-item--danger:hover {
+		background: var(--hk-err-wash);
+	}
+
+	.mi-empty-line {
+		margin: 0;
+		font-size: var(--ws-text-sm);
+		color: var(--ws-ink-3);
+	}
+
+	.mi-empty-block {
+		padding: 20px 0;
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+	}
+
+	.mi-empty-title {
+		margin: 0;
+		font-size: var(--ws-text-md);
+		font-weight: 600;
+		color: var(--ws-ink);
+	}
+
+	.mi-empty-sub {
+		margin: 0;
+		font-size: var(--ws-text-sm);
+		color: var(--ws-ink-3);
+	}
+
+	@media (max-width: 767.98px) {
+		.mi-header {
+			display: none;
+		}
+
+		.mi-pane {
+			gap: 16px;
+			padding: 12px 16px 20px;
+		}
+
+		.mi-section {
+			gap: 8px;
+		}
+
+		.mi-flat-row {
+			padding: 9px 0;
+		}
+
+		.mi-port-row {
+			padding: 4px 0;
+		}
+
+		.mi-access-footer {
+			padding-top: 8px;
+		}
+
+		.mi-primary-btn,
+		.mi-subtle-btn,
+		.mi-ghost-btn,
+		.mi-danger-solid {
+			box-sizing: border-box;
+			min-height: 44px;
+			height: 44px;
+			padding: 0 14px;
+			font-size: var(--ws-text-md);
+		}
+
+		.mi-run-btn {
+			padding: 0 12px;
+		}
+
+		.mi-icon-btn,
+		.mi-err-dismiss {
+			box-sizing: border-box;
+			min-width: 44px;
+			min-height: 44px;
+			width: 44px;
+			height: 44px;
+		}
+
+		.mi-ssh-copy {
+			margin-right: 0;
+			border-color: var(--ws-border-soft);
+			background: var(--ws-surface-subtle);
+			color: var(--ws-ink-2);
+		}
+
+		.mi-kv-switch {
+			min-height: 44px;
+		}
+
+		.mi-switch-btn {
+			box-sizing: border-box;
+			min-width: 44px;
+			min-height: 44px;
+			width: 44px;
+			height: 44px;
+		}
+
+		.mi-switch {
+			width: 40px;
+			height: 24px;
+			padding: 3px;
+		}
+
+		.mi-switch-thumb {
+			width: 18px;
+			height: 18px;
+		}
+
+		.mi-switch.is-on .mi-switch-thumb {
+			transform: translateX(16px);
+		}
+
+		.mi-disclosure {
+			min-height: 44px;
+			height: 44px;
+			padding: 0 8px;
+			margin-left: -8px;
+			font-size: var(--ws-text-md);
+		}
+
+		.mi-footer-link {
+			display: flex;
+			align-items: center;
+			width: 100%;
+			min-height: 44px;
+		}
+
+		.mi-link {
+			display: inline-flex;
+			align-items: center;
+			min-height: 44px;
+		}
+
+		.mi-apr-actions {
+			flex-direction: column;
+			align-items: stretch;
+			gap: 10px;
+		}
+
+		.mi-dur-seg {
+			display: grid;
+			grid-template-columns: repeat(3, minmax(0, 1fr));
+			width: 100%;
+		}
+
+		.mi-dur-btn {
+			min-height: 44px;
+			height: 44px;
+			font-size: var(--ws-text-md);
+		}
+
+		.mi-apr-btns {
+			display: grid;
+			grid-template-columns: 1fr 1fr;
+			width: 100%;
+			margin-left: 0;
+			gap: 8px;
+		}
+		.mi-apr-btns.is-tool-exec .mi-apr-session {
+			grid-column: 1 / -1;
+		}
+
+		.mi-input,
+		.mi-snap-input {
+			min-height: 44px;
+			height: 44px;
+			font-size: 16px;
+		}
+
+		.mi-textarea {
+			font-size: 16px;
+		}
+
+		.mi-seg-btn {
+			min-height: 44px;
+			height: 44px;
+			font-size: var(--ws-text-sm);
+		}
+
+		.mi-sched-main {
+			flex-direction: column;
+			align-items: stretch;
+			gap: 10px;
+		}
+
+		.mi-sched-actions {
+			justify-content: flex-end;
+			gap: 8px;
+		}
+
+		.mi-kv-switch-row {
+			min-height: 44px;
+		}
+
+		.mi-overflow-item {
+			min-height: 44px;
+			height: 44px;
+		}
+
+		.mi-wh-name-btn {
+			min-height: 44px;
+		}
+	}
+</style>

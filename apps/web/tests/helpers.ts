@@ -577,6 +577,17 @@ export async function ownedHost(body: {
 	expire_token?: boolean;
 	/** Every host address in the deployment held, or free again (ENG-215). */
 	addresses_full?: boolean;
+	/** The host's reported hostd version (I-2065). */
+	hostd_version?: string;
+	/** The host's last hostd update outcome (I-2065). */
+	last_update?: {
+		outcome: 'updated' | 'rolled_back' | 'selftest_failed';
+		version?: string;
+		from?: string;
+		ago_minutes?: number;
+	};
+	/** Host runs an older hostd without the update_hold feature (I-2066). */
+	no_hold?: boolean;
 }): Promise<string> {
 	const res = await fetch(`${adminURL()}/owned-host`, {
 		method: 'POST',

@@ -80,6 +80,14 @@ type Config struct {
 	// server certificate is issued by the api's own CA, which this
 	// process already holds.
 	ViewRelayAddr string
+	// PreviewOrigin is PREVIEW_ORIGIN (e.g. https://preview.repose.run,
+	// trailing slash trimmed) and PreviewSigningKey / PreviewSigningKeyFile
+	// hold the shared HMAC-SHA256 signing key for edge-direct Option A1
+	// app previews (DECISIONS I-2087). Either unset disables preview minting
+	// fail-closed (503 preview_unconfigured).
+	PreviewOrigin         string
+	PreviewSigningKey     string
+	PreviewSigningKeyFile string
 	// WebhookHost is the one public name webhook routes answer on
 	// (DECISIONS I-1110). It is in the URLs tenants paste into providers'
 	// dashboards, so it is kept for good.
@@ -158,17 +166,20 @@ func FromEnv() (Config, error) {
 		// API_RESOURCE keeps the old name after the move to repose.run: it
 		// is the opaque audience Logto issues tokens for, not an address,
 		// and every installed CLI asks for it (DECISIONS I-1156).
-		APIResource:     env("API_RESOURCE", "https://api.repose.herakraft.co"),
-		KeyVaultURL:     os.Getenv("KEYVAULT_URL"),
-		KeyVaultKeyName: env("KEYVAULT_KEY_NAME", "repose-dek-kek"),
-		BlobAccountURL:  os.Getenv("BLOB_ACCOUNT_URL"),
-		BlobContainer:   env("BLOB_CONTAINER", "repose-snapshots"),
-		GRPCServerCert:  os.Getenv("GRPC_SERVER_CERT"),
-		GRPCServerKey:   os.Getenv("GRPC_SERVER_KEY"),
-		GatewayHost:     env("GATEWAY_HOST", "ssh.repose.run"),
-		ViewRelayAddr:   os.Getenv("VIEW_RELAY_ADDR"),
-		WebhookHost:     env("WEBHOOK_HOST", webhooks.DefaultHostname),
-		ResendAPIKey:    os.Getenv("RESEND_API_KEY"),
+		APIResource:           env("API_RESOURCE", "https://api.repose.herakraft.co"),
+		KeyVaultURL:           os.Getenv("KEYVAULT_URL"),
+		KeyVaultKeyName:       env("KEYVAULT_KEY_NAME", "repose-dek-kek"),
+		BlobAccountURL:        os.Getenv("BLOB_ACCOUNT_URL"),
+		BlobContainer:         env("BLOB_CONTAINER", "repose-snapshots"),
+		GRPCServerCert:        os.Getenv("GRPC_SERVER_CERT"),
+		GRPCServerKey:         os.Getenv("GRPC_SERVER_KEY"),
+		GatewayHost:           env("GATEWAY_HOST", "ssh.repose.run"),
+		ViewRelayAddr:         os.Getenv("VIEW_RELAY_ADDR"),
+		PreviewOrigin:         strings.TrimRight(os.Getenv("PREVIEW_ORIGIN"), "/"),
+		PreviewSigningKey:     os.Getenv("PREVIEW_SIGNING_KEY"),
+		PreviewSigningKeyFile: os.Getenv("PREVIEW_SIGNING_KEY_FILE"),
+		WebhookHost:           env("WEBHOOK_HOST", webhooks.DefaultHostname),
+		ResendAPIKey:          os.Getenv("RESEND_API_KEY"),
 		Slack: slack.Config{ClientID: os.Getenv("SLACK_CLIENT_ID"), ClientSecret: os.Getenv("SLACK_CLIENT_SECRET"), SigningSecret: os.Getenv("SLACK_SIGNING_SECRET"),
 			// The api's public origin, which Slack's OAuth redirect must
 			// name exactly as the app's manifest does (ops/slack).

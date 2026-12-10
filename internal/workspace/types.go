@@ -1,0 +1,587 @@
+package workspace
+
+import "strings"
+
+// Canonical workspace API types matching apps/web/src/lib/workspace/types.ts verbatim.
+
+type GuestState string
+
+const (
+	StateCreating   GuestState = "creating"
+	StateBuilding   GuestState = "building"
+	StateStarting   GuestState = "starting"
+	StateRunning    GuestState = "running"
+	StateStopping   GuestState = "stopping"
+	StateStopped    GuestState = "stopped"
+	StateRestoring  GuestState = "restoring"
+	StateDestroying GuestState = "destroying"
+	StateDestroyed  GuestState = "destroyed"
+	StateError      GuestState = "error"
+)
+
+type RestTier string
+
+const (
+	RestPaused RestTier = "paused"
+	RestFrozen RestTier = "frozen"
+)
+
+type AgentKind string
+
+const (
+	AgentClaude   AgentKind = "claude"
+	AgentCodex    AgentKind = "codex"
+	AgentOpenCode AgentKind = "opencode"
+	AgentGemini   AgentKind = "gemini"
+	AgentAgy      AgentKind = "agy"
+	AgentPi       AgentKind = "pi"
+)
+
+type AccessMode string
+
+const (
+	AccessSupervised AccessMode = "supervised"
+	AccessFull       AccessMode = "full"
+	AccessPlan       AccessMode = "plan"
+)
+
+type EffortLevel string
+
+const (
+	EffortNone   EffortLevel = ""
+	EffortLow    EffortLevel = "low"
+	EffortMedium EffortLevel = "medium"
+	EffortHigh   EffortLevel = "high"
+	EffortMax    EffortLevel = "max"
+)
+
+func normalizeEffort(e EffortLevel) EffortLevel {
+	switch strings.ToLower(strings.TrimSpace(string(e))) {
+	case "low":
+		return EffortLow
+	case "medium", "med":
+		return EffortMedium
+	case "high":
+		return EffortHigh
+	case "max", "xhigh":
+		return EffortMax
+	default:
+		return EffortNone
+	}
+}
+
+type ThreadBucket string
+
+const (
+	BucketNeedsYou ThreadBucket = "needs_you"
+	BucketActive   ThreadBucket = "active"
+	BucketReady    ThreadBucket = "ready"
+	BucketSettled  ThreadBucket = "settled"
+)
+
+type MachineResting struct {
+	Since string   `json:"since"`
+	Tier  RestTier `json:"tier"`
+}
+
+type Machine struct {
+	Slug             string          `json:"slug"`
+	Name             string          `json:"name"`
+	State            GuestState      `json:"state"`
+	Resting          *MachineResting `json:"resting,omitempty"`
+	Size             string          `json:"size"`
+	HostName         string          `json:"host_name,omitempty"`
+	IsLocal          bool            `json:"is_local"`
+	MemoryMB         int             `json:"memory_mb"`
+	MemoryUsedMB     int             `json:"memory_used_mb"`
+	DiskGB           float64         `json:"disk_gb"`
+	DiskUsedGB       float64         `json:"disk_used_gb"`
+	KeepAwake        bool            `json:"keep_awake"`
+	NotifyWhenAway   bool            `json:"notify_when_away,omitempty"`
+	DefaultRepo      string          `json:"default_repo"`
+	ActivePorts      int             `json:"active_ports"`
+	PendingApprovals int             `json:"pending_approvals"`
+	ActiveThreads    int             `json:"active_threads"`
+}
+
+type TriggerOrigin struct {
+	Kind           string `json:"kind"`
+	Route          string `json:"route"`
+	TriggerName    string `json:"trigger_name"`
+	ReceivedAt     string `json:"received_at"`
+	WakeMs         int64  `json:"wake_ms,omitempty"`
+	StatusCode     int    `json:"status_code"`
+	PayloadPreview string `json:"payload_preview"`
+}
+
+type ThreadSummary struct {
+	ID            string         `json:"id"`
+	Machine       string         `json:"machine"`
+	Title         string         `json:"title"`
+	Agent         AgentKind      `json:"agent"`
+	Model         string         `json:"model"`
+	Effort        EffortLevel    `json:"effort,omitempty"`
+	Worktree      string         `json:"worktree"`
+	Branch        string         `json:"branch"`
+	AccessMode    AccessMode     `json:"access_mode"`
+	Bucket        ThreadBucket   `json:"bucket"`
+	Status        string         `json:"status"`
+	StatusLine    string         `json:"status_line,omitempty"`
+	Pinned        bool           `json:"pinned"`
+	Settled       bool           `json:"settled"`
+	TriggerOrigin *TriggerOrigin `json:"trigger_origin,omitempty"`
+	DiffAdditions int            `json:"diff_additions"`
+	DiffDeletions int            `json:"diff_deletions"`
+	TurnCount     int            `json:"turn_count"`
+	ContextTokens int64          `json:"context_tokens"`
+	OutputTokens  int64          `json:"output_tokens"`
+	UpdatedAt     string         `json:"updated_at"`
+}
+
+type ToolStep struct {
+	ID             string     `json:"id"`
+	Kind           string     `json:"kind"` // read | edit | write | bash | search | browser | grant | think | subagent | other
+	Label          string     `json:"label"`
+	Detail         string     `json:"detail,omitempty"`
+	FilePath       string     `json:"file_path,omitempty"`
+	OldString      string     `json:"old_string,omitempty"`
+	NewString      string     `json:"new_string,omitempty"`
+	Output         string     `json:"output,omitempty"`
+	Status         string     `json:"status"`
+	DurationMs     int64      `json:"duration_ms,omitempty"`
+	SubagentID     string     `json:"subagent_id,omitempty"`
+	SubagentRole   string     `json:"subagent_role,omitempty"`
+	SubagentStatus string     `json:"subagent_status,omitempty"`
+	Substeps       []ToolStep `json:"substeps,omitempty"`
+}
+
+type Turn struct {
+	ID            string           `json:"id"`
+	Index         int              `json:"index"`
+	Prompt        string           `json:"prompt"`
+	SystemNote    string           `json:"system_note,omitempty"`
+	CreatedAt     string           `json:"created_at"`
+	DurationMs    int64            `json:"duration_ms,omitempty"`
+	Steps         []ToolStep       `json:"steps"`
+	AssistantMD   string           `json:"assistant_md"`
+	Streaming     bool             `json:"streaming"`
+	EditedFiles   []string         `json:"edited_files"`
+	Attachments   []AttachmentRef  `json:"attachments,omitempty"`
+	AccessMode    AccessMode       `json:"access_mode,omitempty"`
+	PlanReady     bool             `json:"plan_ready,omitempty"`
+	PlanApproved  bool             `json:"plan_approved,omitempty"`
+	ContextTokens int64            `json:"context_tokens"`
+	OutputTokens  int64            `json:"output_tokens"`
+	Approval      *PendingApproval `json:"approval,omitempty"`
+}
+
+type QueuedMessage struct {
+	ID          string          `json:"id"`
+	Text        string          `json:"text"`
+	Attachments []AttachmentRef `json:"attachments,omitempty"`
+	CreatedAt   string          `json:"created_at"`
+}
+
+type ThreadDetail struct {
+	ThreadSummary
+	Turns            []Turn            `json:"turns"`
+	Queue            []QueuedMessage   `json:"queue"`
+	PendingApprovals []PendingApproval `json:"pending_approvals"`
+}
+
+type PendingApproval struct {
+	ID               string `json:"id"`
+	Machine          string `json:"machine"`
+	ThreadID         string `json:"thread_id"`
+	Kind             string `json:"kind"`
+	Connector        string `json:"connector,omitempty"`
+	ProviderKind     string `json:"provider_kind,omitempty"`
+	Scope            string `json:"scope,omitempty"`
+	ScopeDescription string `json:"scope_description,omitempty"`
+	DurationS        int    `json:"duration_s,omitempty"`
+	ToolName         string `json:"tool_name,omitempty"`
+	ToolPattern      string `json:"tool_pattern,omitempty"`
+	Command          string `json:"command,omitempty"`
+	Reason           string `json:"reason"`
+	ConfirmWebOnly   bool   `json:"confirm_web_only,omitempty"`
+	DecisionScope    string `json:"decision_scope,omitempty"`
+	Status           string `json:"status"`
+	CreatedAt        string `json:"created_at"`
+}
+
+type ConnectorScope struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type ConnectorGrant struct {
+	ID              string           `json:"id"`
+	Connector       string           `json:"connector"`
+	Kind            string           `json:"kind"`
+	Health          string           `json:"health"`
+	Status          string           `json:"status"`
+	Scope           string           `json:"scope,omitempty"`
+	AvailableScopes []ConnectorScope `json:"available_scopes"`
+	ExpiresAt       string           `json:"expires_at,omitempty"`
+	Standing        bool             `json:"standing,omitempty"`
+}
+
+type MCPServerStatus struct {
+	Name          string      `json:"name"`
+	Status        string      `json:"status"`
+	Connector     string      `json:"connector,omitempty"`
+	Agents        []AgentKind `json:"agents"`
+	MissingSecret string      `json:"missing_secret,omitempty"`
+	Note          string      `json:"note,omitempty"`
+}
+
+type WebhookRoute struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	URL            string `json:"url"`
+	TargetPort     int    `json:"target_port"`
+	AllowStart     bool   `json:"allow_start"`
+	LastDeliveryAt string `json:"last_delivery_at,omitempty"`
+	LastStatus     int    `json:"last_status,omitempty"`
+}
+
+type TriggerDef struct {
+	ID      string      `json:"id"`
+	Name    string      `json:"name"`
+	Kind    string      `json:"kind"`
+	Spec    string      `json:"spec"`
+	Agent   AgentKind   `json:"agent"`
+	Model   string      `json:"model,omitempty"`
+	Prompt  string      `json:"prompt,omitempty"`
+	Enabled bool        `json:"enabled"`
+	LastRun *TriggerRun `json:"last_run,omitempty"`
+}
+
+type TriggerRun struct {
+	ID          string `json:"id"`
+	TriggerID   string `json:"trigger_id"`
+	TriggerName string `json:"trigger_name"`
+	Status      string `json:"status"`
+	StartedAt   string `json:"started_at"`
+	DurationMs  int64  `json:"duration_ms,omitempty"`
+	WakeMs      int64  `json:"wake_ms,omitempty"`
+	ThreadID    string `json:"thread_id,omitempty"`
+}
+
+type Snapshot struct {
+	ID        string  `json:"id"`
+	Label     string  `json:"label"`
+	Kind      string  `json:"kind"`
+	SizeMB    float64 `json:"size_mb"`
+	CreatedAt string  `json:"created_at"`
+}
+
+type MachineGovernance struct {
+	Machine                  string            `json:"machine"`
+	Connectors               []ConnectorGrant  `json:"connectors"`
+	PendingApprovals         []PendingApproval `json:"pending_approvals"`
+	MCPServers               []MCPServerStatus `json:"mcp_servers"`
+	Webhooks                 []WebhookRoute    `json:"webhooks"`
+	Triggers                 []TriggerDef      `json:"triggers"`
+	TriggerRuns              []TriggerRun      `json:"trigger_runs"`
+	Snapshots                []Snapshot        `json:"snapshots"`
+	NotifyWhenAway           bool              `json:"notify_when_away"`
+	NotifyChannelsConfigured bool              `json:"notify_channels_configured"`
+}
+
+type Worktree struct {
+	Path       string `json:"path"`
+	Name       string `json:"name"`
+	Branch     string `json:"branch"`
+	IsPrimary  bool   `json:"is_primary"`
+	DirtyCount int    `json:"dirty_count"`
+}
+
+type GitFileChange struct {
+	Path      string `json:"path"`
+	Status    string `json:"status"`
+	Staged    bool   `json:"staged"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+}
+
+type GitState struct {
+	Worktrees      []Worktree      `json:"worktrees"`
+	ActiveWorktree string          `json:"active_worktree"`
+	Files          []GitFileChange `json:"files"`
+	TrackedCount   int             `json:"tracked_count"`
+	UntrackedCount int             `json:"untracked_count"`
+	Ahead          int             `json:"ahead"`
+	Behind         int             `json:"behind"`
+}
+
+type GitDiffResponse struct {
+	Path       string `json:"path"`
+	OldContent string `json:"old_content"`
+	NewContent string `json:"new_content"`
+	Unified    string `json:"unified"`
+	Binary     bool   `json:"binary"`
+	Truncated  bool   `json:"truncated"`
+	Additions  int    `json:"additions"`
+	Deletions  int    `json:"deletions"`
+}
+
+type GitCommitResponse struct {
+	SHA     string `json:"sha"`
+	Summary string `json:"summary"`
+}
+
+type ListeningPort struct {
+	Port       int       `json:"port"`
+	Host       string    `json:"host"`
+	PID        int       `json:"pid"`
+	Process    string    `json:"process"`
+	Title      string    `json:"title,omitempty"`
+	Framework  string    `json:"framework,omitempty"`
+	TmuxWindow string    `json:"tmux_window,omitempty"`
+	Agent      AgentKind `json:"agent,omitempty"`
+	HTTPOK     bool      `json:"http_ok"`
+}
+
+type PreviewMintResponse struct {
+	URL       string `json:"url"`
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expires_at"`
+}
+
+type BrowserTab struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	URL    string `json:"url"`
+	Active bool   `json:"active"`
+}
+
+type BrowserTabsResponse struct {
+	Available    bool         `json:"available"`
+	BridgeActive bool         `json:"bridge_active"`
+	Reason       string       `json:"reason,omitempty"`
+	Tabs         []BrowserTab `json:"tabs"`
+}
+
+type TerminalWindow struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	CWD     string `json:"cwd"`
+	Command string `json:"command"`
+	Active  bool   `json:"active"`
+}
+
+type AgentModelOption struct {
+	ID             string        `json:"id"`
+	Label          string        `json:"label"`
+	Provider       string        `json:"provider,omitempty"`
+	Section        string        `json:"section,omitempty"` // e.g. "main" | "overflow"
+	EffortLevels   []EffortLevel `json:"effort_levels,omitempty"`
+	DefaultEffort  EffortLevel   `json:"default_effort,omitempty"`
+	SupportsImages bool          `json:"supports_images,omitempty"`
+}
+
+// ModelOption is an alias for AgentModelOption.
+type ModelOption = AgentModelOption
+
+type AgentOption struct {
+	Kind         AgentKind          `json:"kind"`
+	Label        string             `json:"label"`
+	Installed    bool               `json:"installed"`
+	Models       []AgentModelOption `json:"models"`
+	DefaultModel string             `json:"default_model"`
+}
+
+type HealthResponse struct {
+	OK            bool   `json:"ok"`
+	Mode          string `json:"mode"`
+	LocalMachine  string `json:"local_machine"`
+	PreviewOrigin string `json:"preview_origin"`
+}
+
+type FleetResponse struct {
+	Machines      []Machine `json:"machines"`
+	NeedsYouCount int       `json:"needs_you_count"`
+	ActiveCount   int       `json:"active_count"`
+}
+
+type AttachmentRef struct {
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	Kind       string `json:"kind,omitempty"`
+	Path       string `json:"path,omitempty"`
+	MIME       string `json:"mime,omitempty"`
+	Size       int64  `json:"size,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	IsImage    bool   `json:"is_image,omitempty"`
+	PreviewURL string `json:"preview_url,omitempty"`
+	URL        string `json:"url,omitempty"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
+	DataURL    string `json:"data_url,omitempty"`
+}
+
+type WorkspaceEvent struct {
+	Type         string    `json:"type"`
+	Machine      string    `json:"machine,omitempty"`
+	ThreadID     string    `json:"thread_id,omitempty"`
+	TurnID       string    `json:"turn_id,omitempty"`
+	Delta        string    `json:"delta,omitempty"`
+	Step         *ToolStep `json:"step,omitempty"`
+	StepID       string    `json:"step_id,omitempty"`
+	StepDelta    string    `json:"step_delta,omitempty"`
+	ParentStepID string    `json:"parent_step_id,omitempty"`
+	Payload      any       `json:"payload,omitempty"`
+}
+
+// ---------- Request Payloads ----------
+
+type CreateMachineRequest struct {
+	Name string `json:"name"`
+	Size string `json:"size,omitempty"`
+	Repo string `json:"repo,omitempty"`
+}
+
+type LifecycleRequest struct {
+	Action    string `json:"action"`
+	KeepAwake *bool  `json:"keep_awake,omitempty"`
+}
+
+type CreateThreadRequest struct {
+	Title       string          `json:"title,omitempty"`
+	Agent       AgentKind       `json:"agent"`
+	Model       string          `json:"model"`
+	Effort      EffortLevel     `json:"effort,omitempty"`
+	Worktree    string          `json:"worktree,omitempty"`
+	AccessMode  AccessMode      `json:"access_mode,omitempty"`
+	Prompt      string          `json:"prompt,omitempty"`
+	Mentions    []string        `json:"mentions,omitempty"`
+	Attachments []AttachmentRef `json:"attachments,omitempty"`
+}
+
+type ForkThreadRequest struct {
+	TurnIndex *int   `json:"turn_index,omitempty"`
+	TurnID    string `json:"turn_id,omitempty"`
+}
+
+type SendMessageRequest struct {
+	Text           string          `json:"text"`
+	Mode           string          `json:"mode"`
+	Effort         EffortLevel     `json:"effort,omitempty"`
+	Mentions       []string        `json:"mentions,omitempty"`
+	Attachments    []AttachmentRef `json:"attachments,omitempty"`
+	ApprovePlan    bool            `json:"approve_plan,omitempty"`
+	NextAccessMode AccessMode      `json:"next_access_mode,omitempty"`
+}
+
+type RerunTurnRequest struct {
+	Text        string          `json:"text"`
+	Mentions    []string        `json:"mentions,omitempty"`
+	Attachments []AttachmentRef `json:"attachments,omitempty"`
+}
+
+type UpdateThreadRequest struct {
+	Title      *string      `json:"title,omitempty"`
+	Settled    *bool        `json:"settled,omitempty"`
+	Pinned     *bool        `json:"pinned,omitempty"`
+	Agent      *AgentKind   `json:"agent,omitempty"`
+	Model      *string      `json:"model,omitempty"`
+	Effort     *EffortLevel `json:"effort,omitempty"`
+	Worktree   *string      `json:"worktree,omitempty"`
+	AccessMode *AccessMode  `json:"access_mode,omitempty"`
+}
+
+type GitStageRequest struct {
+	Worktree string   `json:"worktree"`
+	Paths    []string `json:"paths"`
+	Action   string   `json:"action"`
+}
+
+type GitCommitRequest struct {
+	Worktree string `json:"worktree"`
+	Message  string `json:"message"`
+}
+
+type PreviewMintRequest struct {
+	Port int `json:"port"`
+}
+
+type BrowserTabActionRequest struct {
+	Action string `json:"action"`
+	URL    string `json:"url,omitempty"`
+	TabID  string `json:"tab_id,omitempty"`
+}
+
+type CreateTerminalRequest struct {
+	CWD  string `json:"cwd,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+type ApprovalDecisionRequest struct {
+	Decision      string `json:"decision"`
+	AllowSession  bool   `json:"allow_session,omitempty"`
+	ApprovalScope string `json:"approval_scope,omitempty"`
+	DurationS     int    `json:"duration_s,omitempty"`
+	Scope         string `json:"scope,omitempty"`
+}
+
+type ApprovalDecisionResponse struct {
+	Approval PendingApproval `json:"approval"`
+	Grant    *ConnectorGrant `json:"grant,omitempty"`
+}
+
+type GrantConnectorRequest struct {
+	Connector string `json:"connector"`
+	Scope     string `json:"scope"`
+	DurationS int    `json:"duration_s"`
+}
+
+type FireTriggerRequest struct {
+	ReplayRunID string `json:"replay_run_id,omitempty"`
+}
+
+type FireTriggerResponse struct {
+	Run      TriggerRun `json:"run"`
+	ThreadID string     `json:"thread_id,omitempty"`
+}
+
+type CreateTriggerRequest struct {
+	Name    string    `json:"name"`
+	Kind    string    `json:"kind,omitempty"`
+	Spec    string    `json:"spec"`
+	Agent   AgentKind `json:"agent"`
+	Model   string    `json:"model,omitempty"`
+	Prompt  string    `json:"prompt"`
+	Enabled *bool     `json:"enabled,omitempty"`
+}
+
+type UpdateTriggerRequest struct {
+	Enabled *bool      `json:"enabled,omitempty"`
+	Name    *string    `json:"name,omitempty"`
+	Spec    *string    `json:"spec,omitempty"`
+	Agent   *AgentKind `json:"agent,omitempty"`
+	Model   *string    `json:"model,omitempty"`
+	Prompt  *string    `json:"prompt,omitempty"`
+}
+
+type MachinePreferences struct {
+	NotifyWhenAway           bool `json:"notify_when_away"`
+	NotifyChannelsConfigured bool `json:"notify_channels_configured"`
+}
+
+type ScreenshotCaptureRequest struct {
+	Port     int    `json:"port,omitempty"`
+	Viewport string `json:"viewport,omitempty"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+}
+
+type ScreenshotCaptureResponse struct {
+	Attachment AttachmentRef `json:"attachment"`
+	URL        string        `json:"url"`
+	Title      string        `json:"title"`
+}
+
+type CreateSnapshotRequest struct {
+	Label string `json:"label,omitempty"`
+}

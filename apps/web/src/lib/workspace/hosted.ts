@@ -1,0 +1,550 @@
+import * as apiClient from '$lib/api/client';
+import type {
+	ConnectorGrant as ApiConnectorGrant,
+	Project,
+	ProjectConnector,
+	Question,
+	SizeClass,
+	Snapshot as ApiSnapshot,
+	Trigger as ApiTrigger,
+	TriggerRun as ApiTriggerRun,
+	WebhookRoute as ApiWebhookRoute
+} from '$lib/api/types';
+import { workspaceMode } from './mode.svelte';
+import type {
+	AgentKind,
+	ApprovalDecisionRequest,
+	ApprovalDecisionResponse,
+	ConnectorGrant,
+	CreateMachineRequest,
+	FleetResponse,
+	LifecycleAction,
+	Machine,
+	MachineGovernance,
+	PendingApproval,
+	Snapshot,
+	TriggerDef,
+	TriggerRun,
+	WebhookRoute
+} from './types';
+
+export const SIZE_MEMORY_MB: Record<SizeClass, number> = {
+	tiny: 2048,
+	small: 4096,
+	large: 8192,
+	xl: 16384
+};
+
+const KNOWN_CONNECTOR_KINDS = new Set<ConnectorGrant['kind']>([
+	'aws',
+	'cloudflare',
+	'coolify',
+	'github',
+	'grafana',
+	'azure',
+	'gcp'
+]);
+
+const KNOWN_AGENT_KINDS = new Set<AgentKind>([
+	'claude',
+	'codex',
+	'opencode',
+	'gemini',
+	'agy',
+	'pi'
+]);
+
+/** Maps a control-plane Project row into the Workspace Machine shape (Spec Section 7.2). */
+export function projectToMachine(project: Project, pendingApprovals = 0): Machine {
+	const memBytes = project.vm?.mem_bytes;
+	const memoryMb =
+		typeof memBytes === 'number' && memBytes > 0
+			? Math.round(memBytes / (1024 * 1024))
+			: (SIZE_MEMORY_MB[project.class] ?? 4096);
+
+	const memoryUsedMb =
+		typeof project.mem_used_bytes === 'number' && project.mem_used_bytes > 0
+			? Math.round(project.mem_used_bytes / (1024 * 1024))
+			: 0;
+
+	const diskGb = Math.round((project.volume_bytes || 0) / 1024 ** 3);
+	const diskUsedGb =
+		typeof project.disk_used_bytes === 'number' && project.disk_used_bytes > 0
+			? Math.round((project.disk_used_bytes / 1024 ** 3) * 10) / 10
+			: 0;
+
+	return {
+		slug: project.slug,
+		name: project.name,
+		state: project.state,
+		resting: project.resting
+			? { since: project.resting.since, tier: project.resting.tier ?? 'paused' }
+			: undefined,
+		size: project.sized === false ? 'owned' : project.class,
+		host_name: project.host_name,
+		is_local: false,
+		memory_mb: memoryMb,
+		memory_used_mb: memoryUsedMb,
+		disk_gb: diskGb,
+		disk_used_gb: diskUsedGb,
+		keep_awake: Boolean(project.keep_awake),
+		default_repo: project.checkout || project.remote_url || '',
+		active_ports: 0,
+		pending_approvals: pendingApprovals,
+		active_threads: project.signals?.agents?.filter((a) => a.state === 'working').length ?? 0
+	};
+}
+
+/** Maps a control-plane repose-ask Question into Workspace PendingApproval (Spec Section 7.2). */
+export function questionToPendingApproval(q: Question, machineSlug: string): PendingApproval {
+	return {
+		id: q.id,
+		machine: machineSlug || q.project,
+		thread_id: '',
+		kind: q.grant ? 'connector_grant' : q.secret ? 'secret' : 'tool_exec',
+		connector: q.grant?.connector ?? (q.secret || undefined),
+		provider_kind: q.grant?.kind,
+		scope: q.grant?.scope,
+		scope_description: q.grant?.scope_description,
+		duration_s: q.grant?.duration_s,
+		confirm_web_only: q.grant?.confirm,
+		reason: q.text,
+		status: q.state === 'pending' ? 'pending' : q.state === 'answered' ? 'granted' : 'denied',
+		created_at: q.created_at
+	};
+}
+
+/** True only when a machine is actively running and not paused/frozen. */
+export function isMachineReachable(machine: Machine | undefined): boolean {
+	return Boolean(machine && machine.state === 'running' && !machine.resting);
+}
+
+/** Selects the best default machine slug in hosted mode: first running non-resting, else first running, else first. */
+export function pickDefaultHostedSlug(machines: readonly Machine[]): string {
+	return (
+		machines.find((m) => m.state === 'running' && !m.resting)?.slug ??
+		machines.find((m) => m.state === 'running')?.slug ??
+		machines[0]?.slug ??
+		''
+	);
+}
+
+export interface ParsedWorkspaceError {
+	message: string;
+	code?: string;
+	pendingBaseVersion?: string | null;
+}
+
+/**
+ * Parses both flat guest/proxy errors `{ error, code, pending_base_version }`
+ * and standard control-plane API errors `{ error: { code, message, detail } }`.
+ */
+export function parseWorkspaceErrorBody(
+	status: number,
+	data: unknown,
+	fallbackText?: string
+): ParsedWorkspaceError {
+	let message = fallbackText?.trim() || `Request failed (${status})`;
+	let code: string | undefined;
+	let pendingBaseVersion: string | null | undefined;
+
+	if (data && typeof data === 'object') {
+		const rec = data as Record<string, unknown>;
+		if (rec.error && typeof rec.error === 'object') {
+			const nested = rec.error as Record<string, unknown>;
+			if (typeof nested.message === 'string' && nested.message) {
+				message = nested.message;
+			}
+			if (typeof nested.code === 'string' && nested.code) {
+				code = nested.code;
+			}
+			if (nested.detail && typeof nested.detail === 'object') {
+				const detail = nested.detail as Record<string, unknown>;
+				if (typeof detail.pending_base_version === 'string') {
+					pendingBaseVersion = detail.pending_base_version;
+				} else if (detail.pending_base_version === null) {
+					pendingBaseVersion = null;
+				}
+			}
+		} else {
+			if (typeof rec.error === 'string' && rec.error) {
+				message = rec.error;
+			} else if (typeof rec.message === 'string' && rec.message) {
+				message = rec.message;
+			}
+			if (typeof rec.code === 'string' && rec.code) {
+				code = rec.code;
+			}
+		}
+
+		if (pendingBaseVersion === undefined) {
+			if (typeof rec.pending_base_version === 'string') {
+				pendingBaseVersion = rec.pending_base_version;
+			} else if (rec.pending_base_version === null) {
+				pendingBaseVersion = null;
+			}
+		}
+	}
+
+	return { message, code, pendingBaseVersion };
+}
+
+function normalizeConnectorKind(raw: string): ConnectorGrant['kind'] {
+	const lower = raw.toLowerCase() as ConnectorGrant['kind'];
+	return KNOWN_CONNECTOR_KINDS.has(lower) ? lower : 'github';
+}
+
+function normalizeAgentKind(raw?: string): AgentKind {
+	const lower = (raw ?? '').toLowerCase() as AgentKind;
+	return KNOWN_AGENT_KINDS.has(lower) ? lower : 'claude';
+}
+
+export function mapProjectConnectorToWorkspaceGrant(
+	pc: ProjectConnector,
+	liveGrants: readonly ApiConnectorGrant[]
+): ConnectorGrant {
+	const live = liveGrants.find((g) => g.connector === pc.name && g.state === 'live');
+	return {
+		id: live?.id ?? `conn:${pc.name}`,
+		connector: pc.name,
+		kind: normalizeConnectorKind(pc.kind),
+		health: pc.state,
+		status: pc.grant,
+		scope: pc.scope ?? live?.scope,
+		available_scopes: (pc.scopes ?? []).map((name) => ({ name, description: '' })),
+		expires_at: pc.expires_at ?? live?.expires_at,
+		standing: live?.granted_via === 'standing'
+	};
+}
+
+export function mapApiWebhookToWorkspaceWebhook(w: ApiWebhookRoute): WebhookRoute {
+	return {
+		id: w.route_id,
+		name: w.name,
+		url: w.url,
+		target_port: w.port,
+		allow_start: w.allow_start,
+		last_delivery_at: w.last_delivery?.at,
+		last_status: w.last_delivery?.status
+	};
+}
+
+export function mapApiTriggerToWorkspaceTrigger(t: ApiTrigger): TriggerDef {
+	return {
+		id: t.trigger_id,
+		name: t.name,
+		kind: t.kind === 'route' ? 'webhook' : 'schedule',
+		spec: t.spec ?? t.route?.name ?? '',
+		agent: normalizeAgentKind(t.agent),
+		enabled: t.enabled,
+		last_run: t.last_run ? mapApiTriggerRunToWorkspaceRun(t.last_run) : undefined
+	};
+}
+
+export function mapApiTriggerRunToWorkspaceRun(r: ApiTriggerRun): TriggerRun {
+	const status: TriggerRun['status'] =
+		r.state === 'done'
+			? 'ok'
+			: r.state === 'failed' || r.state === 'timeout'
+				? 'error'
+				: 'running';
+	let durationMs: number | undefined;
+	if (r.started_at && r.finished_at) {
+		const diff = Date.parse(r.finished_at) - Date.parse(r.started_at);
+		if (Number.isFinite(diff) && diff >= 0) durationMs = diff;
+	}
+	return {
+		id: r.run_id,
+		trigger_id: r.trigger_id ?? r.trigger,
+		trigger_name: r.trigger,
+		status,
+		started_at: r.started_at ?? r.created_at,
+		duration_ms: durationMs
+	};
+}
+
+export function mapApiSnapshotToWorkspaceSnapshot(s: ApiSnapshot): Snapshot {
+	const isManual = s.reason === 'manual' || s.reason === 'user';
+	return {
+		id: s.id,
+		label: s.reason || 'Snapshot',
+		kind: isManual ? 'manual' : 'auto',
+		size_mb: Math.max(1, Math.round((s.bytes || 0) / (1024 * 1024))),
+		created_at: s.created_at
+	};
+}
+
+// ---------- Control-plane Caches (Bounded) ----------
+
+const MAX_QUESTION_CACHE = 200;
+const controlPlaneQuestions = new Map<string, Question>();
+const hostedTriggersByMachine = new Map<string, Map<string, ApiTrigger>>();
+let lastBrowserView: { slug: string; wsUrl: string; mintedAt: number } | null = null;
+
+const BROWSER_TICKET_FRESH_MS = 15_000;
+
+export function rememberControlPlaneQuestions(
+	questions: readonly Question[],
+	replaceAll = false
+): void {
+	if (replaceAll) {
+		controlPlaneQuestions.clear();
+	}
+	for (const q of questions) {
+		controlPlaneQuestions.set(q.id, q);
+	}
+	while (controlPlaneQuestions.size > MAX_QUESTION_CACHE) {
+		const oldest = controlPlaneQuestions.keys().next().value;
+		if (!oldest) break;
+		controlPlaneQuestions.delete(oldest);
+	}
+}
+
+export function getControlPlaneQuestion(id: string): Question | undefined {
+	return controlPlaneQuestions.get(id);
+}
+
+export function deleteControlPlaneQuestion(id: string): void {
+	controlPlaneQuestions.delete(id);
+}
+
+export function clearControlPlaneCaches(): void {
+	controlPlaneQuestions.clear();
+	hostedTriggersByMachine.clear();
+	lastBrowserView = null;
+}
+
+function rememberHostedTriggers(machineSlug: string, triggers: readonly ApiTrigger[]): void {
+	const byId = new Map<string, ApiTrigger>();
+	for (const t of triggers) {
+		byId.set(t.trigger_id, t);
+		byId.set(t.name, t);
+	}
+	hostedTriggersByMachine.set(machineSlug, byId);
+}
+
+export function resolveHostedTriggerName(machineSlug: string, triggerId: string): string {
+	return hostedTriggersByMachine.get(machineSlug)?.get(triggerId)?.name ?? triggerId;
+}
+
+// ---------- Hosted Control-Plane Operations ----------
+
+export async function fetchHostedFleet(): Promise<FleetResponse & { local_slug: string }> {
+	const [projects, questions] = await Promise.all([
+		apiClient.listProjects(),
+		apiClient.listQuestions('pending', { passive: true }).catch(() => [] as Question[])
+	]);
+
+	workspaceMode.registerProjects(projects);
+	rememberControlPlaneQuestions(questions, true);
+
+	const slugById = new Map(projects.map((p) => [p.id, p.slug]));
+	const pendingApprovals: PendingApproval[] = [];
+	const pendingByProject = new Map<string, number>();
+	for (const q of questions) {
+		if (q.state !== 'pending') continue;
+		pendingByProject.set(q.project_id, (pendingByProject.get(q.project_id) ?? 0) + 1);
+		pendingApprovals.push(questionToPendingApproval(q, slugById.get(q.project_id) ?? q.project));
+	}
+
+	const machines = projects.map((p) => projectToMachine(p, pendingByProject.get(p.id) ?? 0));
+	const needsYouCount = pendingApprovals.length;
+	const activeCount = machines.reduce((acc, m) => acc + (m.active_threads || 0), 0);
+
+	return {
+		machines,
+		needs_you_count: needsYouCount,
+		active_count: activeCount,
+		pending_approvals: pendingApprovals,
+		local_slug: pickDefaultHostedSlug(machines)
+	};
+}
+
+export async function fetchHostedGovernance(machineSlug: string): Promise<MachineGovernance> {
+	const projectId = workspaceMode.projectIdForSlug(machineSlug);
+	if (!projectId) {
+		throw new Error(`Unknown machine: ${machineSlug}`);
+	}
+
+	const [connectors, liveGrants, questions, webhooks, triggers, triggerRuns, snapshots] =
+		await Promise.all([
+			apiClient.listProjectConnectors(projectId, { passive: true }).catch(() => []),
+			apiClient.listProjectGrants(projectId, { passive: true }).catch(() => []),
+			apiClient.listProjectQuestions(projectId, true, { passive: true }).catch(() => []),
+			apiClient.listWebhooks(projectId).catch(() => []),
+			apiClient.listTriggers(projectId).catch(() => []),
+			apiClient.listTriggerRuns(projectId, undefined, 25).catch(() => []),
+			apiClient.listSnapshots(projectId).catch(() => [])
+		]);
+
+	rememberControlPlaneQuestions(questions, false);
+	rememberHostedTriggers(machineSlug, triggers);
+
+	return {
+		machine: machineSlug,
+		connectors: connectors.map((c) => mapProjectConnectorToWorkspaceGrant(c, liveGrants)),
+		pending_approvals: questions
+			.filter((q) => q.state === 'pending')
+			.map((q) => questionToPendingApproval(q, machineSlug)),
+		mcp_servers: [],
+		webhooks: webhooks.map(mapApiWebhookToWorkspaceWebhook),
+		triggers: triggers.map(mapApiTriggerToWorkspaceTrigger),
+		trigger_runs: triggerRuns.map(mapApiTriggerRunToWorkspaceRun),
+		snapshots: snapshots.map(mapApiSnapshotToWorkspaceSnapshot)
+	};
+}
+
+export async function decideHostedControlPlaneQuestion(
+	q: Question,
+	machineSlug: string,
+	body: ApprovalDecisionRequest
+): Promise<ApprovalDecisionResponse> {
+	if (q.secret && body.decision !== 'deny') {
+		throw new Error('Enter secret in dashboard (/questions) so the value stays encrypted.');
+	}
+	let updated: Question;
+	if (q.grant) {
+		const answer = body.decision === 'deny' ? 'Deny' : 'Grant';
+		updated = await apiClient.answerQuestion(q.project_id, q.id, answer);
+	} else if (body.decision === 'deny') {
+		updated = await apiClient.cancelQuestion(q.project_id, q.id);
+	} else {
+		const answer = q.options?.[0] ?? 'yes';
+		updated = await apiClient.answerQuestion(q.project_id, q.id, answer);
+	}
+	deleteControlPlaneQuestion(q.id);
+	return {
+		approval: questionToPendingApproval(updated, machineSlug)
+	};
+}
+
+export async function createHostedMachine(
+	body: CreateMachineRequest
+): Promise<{ machine: Machine }> {
+	const project = await apiClient.createProject({
+		name: body.name,
+		class: body.size,
+		remote_url: body.repo?.trim() || undefined
+	});
+	workspaceMode.registerProject(project);
+	return { machine: projectToMachine(project) };
+}
+
+export async function waitForOp(
+	projectId: string,
+	opId: string,
+	timeoutMs = 90_000
+): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const status = await apiClient.getOp(projectId, opId);
+		if (status.state === 'done') return;
+		if (status.state === 'error') {
+			throw new Error(status.error || 'Machine operation failed');
+		}
+		await new Promise((r) => setTimeout(r, 1200));
+	}
+	throw new Error('Machine operation timed out');
+}
+
+export async function runHostedLifecycle(
+	machineSlug: string,
+	action: LifecycleAction,
+	keepAwake?: boolean
+): Promise<{ machine: Machine }> {
+	const projectId = workspaceMode.projectIdForSlug(machineSlug);
+	if (!projectId) {
+		throw new Error(`Unknown machine: ${machineSlug}`);
+	}
+
+	let project: Project;
+	switch (action) {
+		case 'wake': {
+			await apiClient.wakeProject(projectId);
+			project = await apiClient.getProject(projectId);
+			break;
+		}
+		case 'start': {
+			const { op_id } = await apiClient.startProject(projectId);
+			if (op_id) await waitForOp(projectId, op_id);
+			project = await apiClient.getProject(projectId);
+			break;
+		}
+		case 'stop': {
+			const { op_id } = await apiClient.stopProject(projectId);
+			if (op_id) await waitForOp(projectId, op_id);
+			project = await apiClient.getProject(projectId);
+			break;
+		}
+		case 'keep_awake': {
+			project = await apiClient.patchProject(projectId, { keep_awake: keepAwake });
+			break;
+		}
+		default: {
+			project = await apiClient.getProject(projectId);
+			break;
+		}
+	}
+
+	workspaceMode.registerProject(project);
+	const pending = Array.from(controlPlaneQuestions.values()).filter(
+		(q) => q.project_id === project.id && q.state === 'pending'
+	).length;
+	return { machine: projectToMachine(project, pending) };
+}
+
+/** Restarts a running hosted machine (stop -> start) to pick up a new base image or Workspace daemon. */
+export async function restartHostedMachine(machineSlug: string): Promise<{ machine: Machine }> {
+	const projectId = workspaceMode.projectIdForSlug(machineSlug);
+	if (!projectId) {
+		throw new Error(`Unknown machine: ${machineSlug}`);
+	}
+
+	const current = await apiClient.getProject(projectId);
+	if (current.state !== 'stopped') {
+		const stopRes = await apiClient.stopProject(projectId, false);
+		if (stopRes.op_id) {
+			await waitForOp(projectId, stopRes.op_id, 60_000);
+		}
+	}
+
+	const startRes = await apiClient.startProject(projectId);
+	if (startRes.op_id) {
+		await waitForOp(projectId, startRes.op_id, 90_000);
+	}
+
+	const updated = await apiClient.getProject(projectId);
+	workspaceMode.registerProject(updated);
+	const pending = Array.from(controlPlaneQuestions.values()).filter(
+		(q) => q.project_id === updated.id && q.state === 'pending'
+	).length;
+	return { machine: projectToMachine(updated, pending) };
+}
+
+/** Mints a browser view ticket via control-plane API and caches only the active repose_view slug. */
+export async function mintHostedBrowserViewUrl(machineSlug: string): Promise<string> {
+	if (
+		lastBrowserView &&
+		lastBrowserView.slug === machineSlug &&
+		Date.now() - lastBrowserView.mintedAt < BROWSER_TICKET_FRESH_MS
+	) {
+		return lastBrowserView.wsUrl;
+	}
+	if (lastBrowserView && lastBrowserView.slug !== machineSlug) {
+		lastBrowserView = null;
+	}
+	const projectId = workspaceMode.projectIdForSlug(machineSlug);
+	if (!projectId) {
+		throw new Error(`Unknown machine: ${machineSlug}`);
+	}
+	const ticket = await apiClient.mintBrowserView(projectId);
+	const wsUrl = apiClient.viewStreamUrl(ticket.stream_path);
+	lastBrowserView = { slug: machineSlug, wsUrl, mintedAt: Date.now() };
+	return wsUrl;
+}
+
+export function getCachedHostedBrowserWsUrl(machineSlug: string): string {
+	return lastBrowserView && lastBrowserView.slug === machineSlug
+		? lastBrowserView.wsUrl
+		: apiClient.viewStreamUrl('/v1/browser/stream');
+}

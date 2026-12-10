@@ -67,6 +67,8 @@ var hiddenCommands = map[string]string{
 	// 2026-12-02): kept working for one release, each saying its new name.
 	"repose triggers on":  "old name of repose triggers resume, kept one release",
 	"repose triggers off": "old name of repose triggers pause, kept one release",
+	// Internal background child for tip-first shallow sync (DECISIONS I-2084).
+	"repose sync-history": "internal background child spawned by repose run/sync to unshallow a tip-first checkout (I-2084)",
 }
 
 // undocumentedFlags is "<command path> --<flag>" for any flag that is

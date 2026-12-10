@@ -1,0 +1,2854 @@
+<script lang="ts">
+	import { tick } from 'svelte';
+	import { toast } from 'svelte-sonner';
+	import { resolve } from '$app/paths';
+	import Snowflake from '$lib/components/Snowflake.svelte';
+	import * as api from '$lib/workspace/api';
+	import { handleMarkdownClick, renderMarkdown, renderUserPromptHtml } from '$lib/workspace/markdown';
+	import { workspaceMode } from '$lib/workspace/mode.svelte';
+	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
+	import type { AttachmentRef, QueuedMessage, Turn } from '$lib/workspace/types';
+	import Icons from '../shell/Icons.svelte';
+	import ApprovalCard from './ApprovalCard.svelte';
+	import AttachmentLightbox from './AttachmentLightbox.svelte';
+	import ComposerBar from './ComposerBar.svelte';
+	import TriggerOriginCard from './TriggerOriginCard.svelte';
+	import WorkLogFold from './WorkLogFold.svelte';
+
+	const STARTER_CARDS = [
+		{
+			label: 'Summarize recent work',
+			prompt: 'Summarize the latest commits and current state of this repository.'
+		},
+		{
+			label: 'Check running app',
+			prompt: 'Check running apps and open ports, and verify everything is healthy.'
+		},
+		{
+			label: 'Run tests & fix issues',
+			prompt: 'Run the test suite and inspect any failures.'
+		}
+	] as const;
+
+	let scrollEl = $state<HTMLDivElement | null>(null);
+	let pinnedToBottom = $state(true);
+	let showJump = $state(false);
+	let isScrolledFromTop = $state(false);
+	let showStickyTrigger = $state(false);
+	let originExpanded = $state(false);
+	let syncingScroll = false;
+
+	let expandedPrompts = $state<Record<string, boolean>>({});
+	let copiedTurnId = $state<string | null>(null);
+	let infoTurnId = $state<string | null>(null);
+
+	let waking = $state(false);
+	let forkingTurnId = $state<string | null>(null);
+	let dockedBusy = $state<'grant' | 'deny' | null>(null);
+	let visibleInlineApprovals = $state<Record<string, boolean>>({});
+	let approvingPlan = $state(false);
+
+	// Inline prompt edit & rerun state
+	let editingTurnId = $state<string | null>(null);
+	let editText = $state('');
+	let editAttachments = $state<AttachmentRef[]>([]);
+	let editBusy = $state(false);
+	let editTextareaEl = $state<HTMLTextAreaElement | null>(null);
+
+	// Image attachment lightbox state
+	let lightboxImages = $state<AttachmentRef[]>([]);
+	let lightboxIndex = $state(0);
+	let lightboxReturnFocus: HTMLElement | null = null;
+
+	// In-thread find state
+	let findQuery = $state('');
+	let findCursor = $state(0);
+	let findInputEl = $state<HTMLInputElement | null>(null);
+
+	let thread = $derived(
+		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
+	);
+	let turns = $derived(Array.isArray(thread?.turns) ? thread.turns : []);
+	let queue = $derived(Array.isArray(thread?.queue) ? thread.queue : []);
+	let machine = $derived(workspaceStore.activeMachine);
+	let isStartCanvas = $derived(
+		workspaceStore.draftNewThread || !thread || (turns.length === 0 && !thread.trigger_origin)
+	);
+
+	let isFrozen = $derived(
+		Boolean(machine && machine.state === 'running' && machine.resting?.tier === 'frozen')
+	);
+	let isPaused = $derived(
+		Boolean(machine && machine.state === 'running' && machine.resting?.tier === 'paused')
+	);
+	let isStopped = $derived(
+		Boolean(machine && (machine.state === 'stopped' || machine.state === 'destroyed'))
+	);
+	let unavailable = $derived(
+		workspaceStore.workspaceUnavailable &&
+			machine &&
+			workspaceStore.workspaceUnavailable.slug === machine.slug &&
+			machine.state === 'running' &&
+			!machine.resting
+			? workspaceStore.workspaceUnavailable
+			: null
+	);
+	let restarting = $derived(workspaceStore.restartingMachine);
+
+	let findMatches = $derived.by<string[]>(() => {
+		const q = findQuery.trim().toLowerCase();
+		if (!workspaceStore.findInThreadOpen || !q) return [];
+		const matched: string[] = [];
+		for (const t of turns) {
+			const hay = `${t.prompt ?? ''}\n${t.assistant_md ?? ''}\n${t.system_note ?? ''}`.toLowerCase();
+			if (hay.includes(q)) {
+				matched.push(t.id);
+			}
+		}
+		return matched;
+	});
+
+	let activeFindTurnId = $derived(
+		findMatches.length > 0 ? findMatches[findCursor % findMatches.length] : null
+	);
+
+	$effect(() => {
+		if (workspaceStore.findInThreadOpen && workspaceStore.findFocusNonce > 0) {
+			requestAnimationFrame(() => {
+				findInputEl?.focus();
+				findInputEl?.select();
+			});
+		}
+		if (!workspaceStore.findInThreadOpen) {
+			findQuery = '';
+			findCursor = 0;
+		}
+	});
+
+	$effect(() => {
+		void findQuery;
+		findCursor = 0;
+	});
+
+	$effect(() => {
+		const targetId = activeFindTurnId;
+		if (!targetId || !scrollEl) return;
+		const el = scrollEl.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(targetId)}"]`);
+		if (el) {
+			pinnedToBottom = false;
+			el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+		}
+	});
+
+	function stepFind(delta: 1 | -1): void {
+		if (findMatches.length === 0) return;
+		findCursor = (findCursor + delta + findMatches.length) % findMatches.length;
+	}
+
+	let pendingApprovals = $derived(
+		workspaceStore.draftNewThread ? [] : workspaceStore.activePendingApprovals
+	);
+	let firstPending = $derived(pendingApprovals[0]);
+	let hasInlineFirstPending = $derived(
+		Boolean(firstPending && turns.some((t) => t.approval?.id === firstPending.id))
+	);
+	let showDockApproval = $derived(
+		Boolean(
+			firstPending &&
+				(!hasInlineFirstPending || visibleInlineApprovals[firstPending.id] === false)
+		)
+	);
+
+	let stickyTriggerText = $derived.by(() => {
+		const o = thread?.trigger_origin;
+		if (!o) return '';
+		const name = o.trigger_name || o.route || (o.kind === 'webhook' ? 'webhook' : 'schedule');
+		if (o.wake_ms && o.wake_ms > 0) {
+			const wake = o.wake_ms >= 1000 ? `${(o.wake_ms / 1000).toFixed(1)}s` : `${o.wake_ms}ms`;
+			return `Triggered by ${name} · Woke in ${wake}`;
+		}
+		return `Triggered by ${name}`;
+	});
+
+	function hasRealAssistantReply(turn: Turn): boolean {
+		const trimmed = (turn.assistant_md ?? '').trim();
+		if (!trimmed) return false;
+		if (!turn.streaming && (trimmed === '...' || trimmed === '…')) return false;
+		return true;
+	}
+
+	function handleScroll(): void {
+		if (!scrollEl || syncingScroll) return;
+		const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+		const maxScroll = scrollEl.scrollHeight - scrollEl.clientHeight;
+		if (editingTurnId !== null) {
+			pinnedToBottom = false;
+			showJump = maxScroll >= 220 && dist > 180;
+		} else if (maxScroll < 220) {
+			pinnedToBottom = true;
+			showJump = false;
+		} else {
+			pinnedToBottom = dist <= 48;
+			showJump = !pinnedToBottom && dist > 180;
+		}
+		isScrolledFromTop = scrollEl.scrollTop > 4;
+		showStickyTrigger = Boolean(thread?.trigger_origin && scrollEl.scrollTop > 56);
+	}
+
+	function pinOnResize(node: HTMLElement): { destroy: () => void } {
+		if (typeof ResizeObserver === 'undefined') {
+			return { destroy() {} };
+		}
+		const sync = () => {
+			if (editingTurnId !== null) return;
+			const maxScroll = node.scrollHeight - node.clientHeight;
+			if (!pinnedToBottom && maxScroll >= 220) return;
+			syncingScroll = true;
+			node.scrollTop = node.scrollHeight;
+			showJump = false;
+			requestAnimationFrame(() => {
+				if (editingTurnId !== null) {
+					syncingScroll = false;
+					return;
+				}
+				const nextMax = node.scrollHeight - node.clientHeight;
+				if (pinnedToBottom || nextMax < 220) {
+					node.scrollTop = node.scrollHeight;
+					showJump = false;
+				}
+				isScrolledFromTop = node.scrollTop > 4;
+				showStickyTrigger = Boolean(thread?.trigger_origin && node.scrollTop > 56);
+				syncingScroll = false;
+			});
+		};
+		const observer = new ResizeObserver(sync);
+		observer.observe(node);
+		const inner = node.firstElementChild;
+		if (inner) observer.observe(inner);
+		return {
+			destroy() {
+				observer.disconnect();
+			}
+		};
+	}
+
+	function jumpToLatest(): void {
+		if (!scrollEl) return;
+		pinnedToBottom = true;
+		showJump = false;
+		scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
+	}
+
+	function jumpToOriginDetails(): void {
+		originExpanded = true;
+		pinnedToBottom = false;
+		scrollEl?.scrollTo({ top: 0, behavior: 'smooth' });
+	}
+
+	// Pin scroll cleanly when switching threads, receiving streaming chunks, or mounting bottom banners.
+	let scrollSignal = $derived.by(() => {
+		if (!thread) return 'none';
+		const last = turns[turns.length - 1];
+		const lastSteps = Array.isArray(last?.steps) ? last.steps.length : 0;
+		const bannerState = isStopped ? 'stopped' : isFrozen ? 'frozen' : isPaused ? 'paused' : 'awake';
+		return `${thread.id}:${turns.length}:${last?.assistant_md?.length ?? 0}:${lastSteps}:${bannerState}:${showDockApproval}:${queue.length}`;
+	});
+
+	let lastThreadId = $state<string | undefined>(undefined);
+
+	$effect(() => {
+		void scrollSignal;
+		const currentId = thread?.id;
+		const threadSwitched = currentId !== lastThreadId;
+		if (threadSwitched) {
+			lastThreadId = currentId;
+			pinnedToBottom = true;
+			showJump = false;
+			isScrolledFromTop = false;
+			showStickyTrigger = false;
+			originExpanded = false;
+			infoTurnId = null;
+			visibleInlineApprovals = {};
+			editingTurnId = null;
+			editText = '';
+			editAttachments = [];
+		}
+		if (editingTurnId !== null || !pinnedToBottom || isStartCanvas) return;
+		let cancelled = false;
+		void tick().then(() => {
+			if (cancelled || !scrollEl || editingTurnId !== null) return;
+			syncingScroll = true;
+			scrollEl.scrollTop = scrollEl.scrollHeight;
+			showJump = false;
+			requestAnimationFrame(() => {
+				if (!cancelled && scrollEl && pinnedToBottom && editingTurnId === null) {
+					scrollEl.scrollTop = scrollEl.scrollHeight;
+					showJump = false;
+					isScrolledFromTop = scrollEl.scrollTop > 4;
+					showStickyTrigger = Boolean(thread?.trigger_origin && scrollEl.scrollTop > 56);
+				}
+				syncingScroll = false;
+			});
+		});
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	function observeInlineApproval(
+		node: HTMLElement,
+		params: { id: string; isPending: boolean }
+	): { update: (next: { id: string; isPending: boolean }) => void; destroy: () => void } {
+		let current = params;
+		let observer: IntersectionObserver | null = null;
+
+		const detach = () => {
+			if (observer) {
+				observer.disconnect();
+				observer = null;
+			}
+		};
+
+		const attach = () => {
+			detach();
+			if (!current.isPending || typeof IntersectionObserver === 'undefined') return;
+			const root = node.closest('.timeline-scroll');
+			observer = new IntersectionObserver(
+				(entries) => {
+					const entry = entries[0];
+					if (!entry) return;
+					visibleInlineApprovals = {
+						...visibleInlineApprovals,
+						[current.id]: entry.isIntersecting
+					};
+				},
+				{ root, threshold: 0.15 }
+			);
+			observer.observe(node);
+		};
+
+		attach();
+
+		return {
+			update(next) {
+				if (next.id !== current.id || next.isPending !== current.isPending) {
+					current = next;
+					attach();
+				}
+			},
+			destroy() {
+				detach();
+				if (current.id in visibleInlineApprovals) {
+					const copy = { ...visibleInlineApprovals };
+					delete copy[current.id];
+					visibleInlineApprovals = copy;
+				}
+			}
+		};
+	}
+
+	function renderAssistantMarkdown(source: string): string {
+		const html = renderMarkdown(source);
+		return html.replace(
+			/<code class="ws-inline-code">([^<]*)<\/code>/g,
+			(match, inner: string) => {
+				const plainLen = inner.replace(/&[a-z#0-9]+;/gi, '_').length;
+				if (plainLen > 28) {
+					return `<code class="ws-inline-code ws-inline-code--wrap">${inner}</code>`;
+				}
+				return match;
+			}
+		);
+	}
+
+	function formatApprovalDuration(sec?: number): string {
+		if (!sec || sec <= 0) return '4h';
+		const h = Math.round(sec / 3600);
+		if (h >= 1) return `${h}h`;
+		return `${Math.max(1, Math.round(sec / 60))}m`;
+	}
+
+	function isLongPrompt(text: string): boolean {
+		if (!text) return false;
+		if (text.length > 420) return true;
+		let lines = 1;
+		for (let i = 0; i < text.length; i += 1) {
+			if (text.charCodeAt(i) === 10) {
+				lines += 1;
+				if (lines > 8) return true;
+			}
+		}
+		return false;
+	}
+
+	function togglePromptExpand(turnId: string): void {
+		expandedPrompts = { ...expandedPrompts, [turnId]: !expandedPrompts[turnId] };
+	}
+
+	function formatTokens(n: number): string {
+		if (!n || n <= 0) return '0';
+		if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+		if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+		return String(n);
+	}
+
+	function formatDuration(ms?: number): string {
+		if (!ms || ms <= 0) return '';
+		if (ms < 1000) return `${ms}ms`;
+		const secs = ms / 1000;
+		if (secs < 60) return `${secs >= 10 ? Math.round(secs) : secs.toFixed(1)}s`;
+		const m = Math.floor(secs / 60);
+		const s = Math.round(secs % 60);
+		return `${m}m ${s}s`;
+	}
+
+	function shortFile(path: string): string {
+		const parts = path.split('/');
+		if (parts.length <= 2) return path;
+		return `…/${parts.slice(-2).join('/')}`;
+	}
+
+	function copyTurnResponse(turn: Turn): void {
+		if (!turn.assistant_md || typeof navigator === 'undefined' || !navigator.clipboard) return;
+		void navigator.clipboard.writeText(turn.assistant_md).then(() => {
+			copiedTurnId = turn.id;
+			setTimeout(() => {
+				if (copiedTurnId === turn.id) copiedTurnId = null;
+			}, 1500);
+		});
+	}
+
+	async function branchTurn(turn: Turn, turnIdx: number): Promise<void> {
+		if (forkingTurnId) return;
+		forkingTurnId = turn.id;
+		try {
+			await workspaceStore.forkThread(turnIdx);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Could not branch thread');
+		} finally {
+			forkingTurnId = null;
+		}
+	}
+
+	async function wakeMachine(): Promise<void> {
+		if (!machine || waking) return;
+		waking = true;
+		try {
+			await workspaceStore.runLifecycle(machine.slug, isStopped ? 'start' : 'wake');
+		} catch (err) {
+			toast.error(
+				err instanceof Error
+					? err.message
+					: isStopped
+						? 'Failed to start machine'
+						: 'Failed to wake machine'
+			);
+		} finally {
+			waking = false;
+		}
+	}
+
+	async function handleRestartMachine(): Promise<void> {
+		if (!machine || restarting) return;
+		try {
+			await workspaceStore.restartMachine(machine.slug);
+		} catch {
+			// Store already reports the failure toast.
+		}
+	}
+
+	function handleFileAttachmentClick(e: MouseEvent, att: AttachmentRef): void {
+		if (!workspaceMode.isHosted || !machine) return;
+		const url = att.url || att.preview_url || '';
+		if (!url.startsWith('/api/v1/')) return;
+		e.preventDefault();
+		void api.downloadHostedAttachment(machine.slug, att).catch((err) => {
+			toast.error(err instanceof Error ? err.message : 'Download failed');
+		});
+	}
+
+	async function decideDocked(decision: 'grant' | 'deny'): Promise<void> {
+		if (!firstPending || dockedBusy) return;
+		dockedBusy = decision;
+		try {
+			const resolvedDecision =
+				decision === 'grant' && firstPending.kind === 'tool_exec' ? 'allow_once' : decision;
+			await workspaceStore.decideApproval(
+				firstPending.machine,
+				firstPending.id,
+				resolvedDecision,
+				firstPending.kind === 'connector_grant' ? (firstPending.duration_s ?? 14400) : undefined,
+				firstPending.scope
+			);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Approval request failed');
+		} finally {
+			dockedBusy = null;
+		}
+	}
+
+	async function sendQueuedNow(q: QueuedMessage): Promise<void> {
+		try {
+			await workspaceStore.deleteQueuedMessage(q.id);
+			await workspaceStore.sendMessage(q.text, {
+				mode: 'steer',
+				attachments: q.attachments
+			});
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Failed to send queued prompt');
+		}
+	}
+
+	async function editQueued(q: QueuedMessage): Promise<void> {
+		const targetThreadId = thread?.id;
+		try {
+			await workspaceStore.deleteQueuedMessage(q.id);
+			if (workspaceStore.activeThreadId !== targetThreadId || workspaceStore.draftNewThread) {
+				return;
+			}
+			const existing = workspaceStore.composerDraft.trimEnd();
+			workspaceStore.composerDraft = existing ? `${existing}\n${q.text}` : q.text;
+			if (q.attachments && q.attachments.length > 0) {
+				for (const att of q.attachments) {
+					workspaceStore.attachToComposer(att);
+				}
+			}
+			workspaceStore.focusComposer();
+		} catch (err) {
+			if (err instanceof api.WorkspaceApiError && err.status === 404) {
+				void workspaceStore.refreshActiveThread();
+				return;
+			}
+			toast.error(err instanceof Error ? err.message : 'Failed to edit queued prompt');
+		}
+	}
+
+	function formatBytes(bytes?: number): string {
+		if (!bytes || bytes <= 0) return '';
+		if (bytes < 1024) return `${bytes} B`;
+		if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+		return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+	}
+
+	function isImageAttachment(att: AttachmentRef): boolean {
+		if (att.mime?.toLowerCase() === 'image/svg+xml' || /\.svgz?$/i.test(att.name ?? '')) {
+			return false;
+		}
+		return Boolean(
+			att.is_image ||
+				att.kind === 'image' ||
+				(att.mime?.startsWith('image/') && att.mime.toLowerCase() !== 'image/svg+xml')
+		);
+	}
+
+	function openLightbox(turnAttachments: AttachmentRef[], clicked: AttachmentRef, triggerEl: HTMLElement): void {
+		const imgs = turnAttachments.filter(isImageAttachment);
+		if (imgs.length === 0) return;
+		const idx = imgs.findIndex((a) => (a.id && clicked.id ? a.id === clicked.id : a === clicked));
+		lightboxReturnFocus = triggerEl;
+		lightboxImages = imgs;
+		lightboxIndex = idx >= 0 ? idx : 0;
+	}
+
+	function closeLightbox(): void {
+		lightboxImages = [];
+		lightboxIndex = 0;
+		const el = lightboxReturnFocus;
+		lightboxReturnFocus = null;
+		requestAnimationFrame(() => {
+			el?.focus();
+		});
+	}
+
+	function syncEditTextareaHeight(el: HTMLTextAreaElement | null): void {
+		if (!el) return;
+		el.style.height = 'auto';
+		el.style.height = `${Math.min(220, Math.max(56, el.scrollHeight))}px`;
+	}
+
+	async function beginEditTurn(turn: Turn): Promise<void> {
+		pinnedToBottom = false;
+		editingTurnId = turn.id;
+		editText = turn.prompt ?? '';
+		editAttachments = Array.isArray(turn.attachments) ? [...turn.attachments] : [];
+		await tick();
+		syncEditTextareaHeight(editTextareaEl);
+		const box = editTextareaEl?.closest<HTMLElement>('.user-edit-box');
+		if (box) {
+			box.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+			if (scrollEl) {
+				const minTop = Math.max(64, scrollEl.getBoundingClientRect().top + 16);
+				const top = box.getBoundingClientRect().top;
+				if (top < minTop) {
+					scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop - (minTop - top));
+				}
+			}
+		}
+		if (editTextareaEl) {
+			editTextareaEl.focus({ preventScroll: true });
+			const len = editTextareaEl.value.length;
+			editTextareaEl.setSelectionRange(len, len);
+		}
+	}
+
+	function cancelEditTurn(): void {
+		editingTurnId = null;
+		editText = '';
+		editAttachments = [];
+	}
+
+	async function saveAndRerunTurn(turn: Turn, turnIdx: number): Promise<void> {
+		if (editBusy) return;
+		const trimmed = editText.trim();
+		if (!trimmed && editAttachments.length === 0) return;
+		editBusy = true;
+		try {
+			await workspaceStore.rerunTurn(turnIdx, trimmed, editAttachments);
+			cancelEditTurn();
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Failed to rerun turn');
+		} finally {
+			editBusy = false;
+		}
+	}
+
+	let lastTurn = $derived(turns.length > 0 ? turns[turns.length - 1] : undefined);
+	let showPlanHandoff = $derived(
+		Boolean(
+			thread &&
+				thread.access_mode === 'plan' &&
+				thread.status !== 'working' &&
+				thread.status !== 'error' &&
+				lastTurn &&
+				!lastTurn.streaming &&
+				!lastTurn.plan_approved &&
+				Boolean(lastTurn.plan_ready)
+		)
+	);
+
+	async function handleApprovePlan(): Promise<void> {
+		if (approvingPlan) return;
+		approvingPlan = true;
+		try {
+			await workspaceStore.approvePlanAndBuild();
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Could not start build');
+		} finally {
+			approvingPlan = false;
+		}
+	}
+
+	function removeQueued(q: QueuedMessage): void {
+		void workspaceStore.deleteQueuedMessage(q.id);
+	}
+
+	function startQuickPrompt(prompt: string): void {
+		void workspaceStore.createThread({ prompt });
+	}
+
+	function handleWindowClick(e: MouseEvent): void {
+		if (!(e.target instanceof Node)) return;
+		if (infoTurnId) {
+			const el = e.target as HTMLElement;
+			if (!el.closest?.('.turn-info-wrap')) {
+				infoTurnId = null;
+			}
+		}
+	}
+
+	function handleWindowKey(e: KeyboardEvent): void {
+		if (e.key === 'Escape' && infoTurnId) {
+			e.preventDefault();
+			infoTurnId = null;
+		}
+	}
+
+	function markdownCopyDelegate(node: HTMLElement): { destroy: () => void } {
+		node.addEventListener('click', handleMarkdownClick);
+		return {
+			destroy() {
+				node.removeEventListener('click', handleMarkdownClick);
+			}
+		};
+	}
+</script>
+
+<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKey} />
+
+<div class="canvas">
+	{#if unavailable && machine}
+		<div class="start-scroll ws-scroll">
+			<section class="unavailable-card" aria-labelledby="ws-unavailable-heading">
+				<h2 id="ws-unavailable-heading" class="unavailable-heading">
+					Restart machine to enable Workspace
+				</h2>
+				<p class="unavailable-body">
+					{#if unavailable.pendingBaseVersion}
+						A newer base image (<span class="ws-mono">{unavailable.pendingBaseVersion}</span>)
+						includes Workspace. Restarting stops running processes and boots the update.
+					{:else}
+						This machine booted without the Workspace daemon. Restart it to start Workspace.
+					{/if}
+				</p>
+				<div class="unavailable-actions">
+					<button
+						type="button"
+						class="unavailable-btn ws-interactive"
+						disabled={restarting}
+						aria-busy={restarting}
+						onclick={() => void handleRestartMachine()}
+					>
+						{restarting ? 'Restarting…' : 'Restart machine'}
+					</button>
+				</div>
+			</section>
+		</div>
+	{:else if isStartCanvas}
+		<!-- Centered Serene Start Canvas (Empty / Draft New Task) -->
+		<div class="start-scroll ws-scroll">
+			<div class="start-center">
+				{#if workspaceStore.error && !thread}
+					<div class="canvas-error">
+						<Icons name="alert" size={15} />
+						<span>{workspaceStore.error}</span>
+					</div>
+				{/if}
+
+				<div class="start-header">
+					<h2 class="start-heading">What would you like to work on?</h2>
+				</div>
+
+				{#if isStopped && machine}
+					<div class="rest-banner rest-banner--stopped">
+						<span class="rest-info">
+							<span class="ws-dot-stopped"></span>
+							<span>{machine.slug} is stopped.</span>
+						</span>
+						<button
+							type="button"
+							class="rest-wake rest-wake--primary ws-interactive"
+							disabled={waking}
+							onclick={() => void wakeMachine()}
+						>
+							{waking ? 'Starting…' : 'Start'}
+						</button>
+					</div>
+				{:else if isFrozen && machine}
+					<div class="rest-banner rest-banner--frozen">
+						<span class="rest-info">
+							<Snowflake size={13} />
+							<span>{machine.slug} is frozen.</span>
+						</span>
+						<button
+							type="button"
+							class="rest-wake ws-interactive"
+							disabled={waking}
+							onclick={() => void wakeMachine()}
+						>
+							{waking ? 'Waking…' : 'Wake'}
+						</button>
+					</div>
+				{:else if isPaused && machine}
+					<div class="rest-banner rest-banner--paused">
+						<span class="rest-info">
+							<span class="ws-dot-paused"></span>
+							<span>{machine.slug} is paused.</span>
+						</span>
+						<button
+							type="button"
+							class="rest-wake ws-interactive"
+							disabled={waking}
+							onclick={() => void wakeMachine()}
+						>
+							{waking ? 'Waking…' : 'Wake'}
+						</button>
+					</div>
+				{/if}
+
+				<div class="start-composer">
+					<ComposerBar hero={true} onPreviewImage={openLightbox} />
+				</div>
+
+				<div class="starter-grid">
+					{#each STARTER_CARDS as card (card.label)}
+						<button
+							type="button"
+							class="starter-card ws-interactive"
+							onclick={() => startQuickPrompt(card.prompt)}
+						>
+							<span class="starter-label">{card.label}</span>
+						</button>
+					{/each}
+				</div>
+			</div>
+		</div>
+	{:else}
+		{#if workspaceStore.findInThreadOpen}
+			<div class="find-bar" role="search" aria-label="Find in thread">
+				<span class="find-icon" aria-hidden="true">
+					<Icons name="search" size={13} />
+				</span>
+				<input
+					bind:this={findInputEl}
+					type="text"
+					class="find-input"
+					bind:value={findQuery}
+					placeholder="Find in thread…"
+					aria-label="Find in thread"
+					onkeydown={(e) => {
+						if (e.key === 'Enter') {
+							e.preventDefault();
+							stepFind(e.shiftKey ? -1 : 1);
+						} else if (e.key === 'Escape') {
+							e.preventDefault();
+							workspaceStore.findInThreadOpen = false;
+						}
+					}}
+				/>
+				{#if findQuery.trim()}
+					<span class="find-count ws-tabular">
+						{findMatches.length > 0
+							? `${(findCursor % findMatches.length) + 1} of ${findMatches.length}`
+							: 'No matches'}
+					</span>
+				{/if}
+				<button
+					type="button"
+					class="find-btn ws-interactive"
+					aria-label="Previous match"
+					disabled={findMatches.length === 0}
+					onclick={() => stepFind(-1)}
+				>
+					<Icons name="arrow-up" size={13} />
+				</button>
+				<button
+					type="button"
+					class="find-btn ws-interactive"
+					aria-label="Next match"
+					disabled={findMatches.length === 0}
+					onclick={() => stepFind(1)}
+				>
+					<Icons name="arrow-down" size={13} />
+				</button>
+				<button
+					type="button"
+					class="find-btn ws-interactive"
+					aria-label="Close find"
+					onclick={() => {
+						workspaceStore.findInThreadOpen = false;
+					}}
+				>
+					<Icons name="x" size={13} />
+				</button>
+			</div>
+		{/if}
+
+		{#if thread?.trigger_origin && showStickyTrigger}
+			<div class="sticky-trigger-bar">
+				<span class="sticky-trigger-info">
+					<Icons name={thread.trigger_origin.kind === 'webhook' ? 'bolt' : 'clock'} size={13} />
+					<span class="sticky-trigger-text">{stickyTriggerText}</span>
+				</span>
+				<button
+					type="button"
+					class="sticky-trigger-btn ws-interactive"
+					onclick={jumpToOriginDetails}
+				>
+					View details
+				</button>
+			</div>
+		{/if}
+
+		<div class="timeline-stage">
+			{#if isScrolledFromTop}
+				<div class="timeline-top-fade" aria-hidden="true"></div>
+			{/if}
+			<div
+				class="timeline-scroll ws-scroll"
+				bind:this={scrollEl}
+				onscroll={handleScroll}
+				use:markdownCopyDelegate
+				use:pinOnResize
+				role="region"
+				aria-label="Thread conversation"
+			>
+			<div
+				class="timeline-inner"
+				class:has-rest-banner={Boolean(machine && (isFrozen || isPaused || isStopped))}
+			>
+				{#if thread?.trigger_origin}
+					<div class="turn-origin">
+						<TriggerOriginCard origin={thread.trigger_origin} bind:expanded={originExpanded} />
+					</div>
+				{/if}
+
+				{#each turns as turn, turnIdx (turn.id)}
+					{@const prevTurn = turnIdx > 0 ? turns[turnIdx - 1] : undefined}
+					{@const suppressSystemNote = Boolean(
+						turn.system_note && prevTurn?.approval && prevTurn.approval.status !== 'pending'
+					)}
+					{@const turnSteps = Array.isArray(turn.steps) ? turn.steps : []}
+					{@const turnEditedFiles = Array.isArray(turn.edited_files) ? turn.edited_files : []}
+					{@const showReply = hasRealAssistantReply(turn)}
+					{@const isTurnActive = Boolean(
+						turn.streaming || (turnIdx === turns.length - 1 && thread?.status === 'working')
+					)}
+					{@const turnPausedForApproval = Boolean(
+						turn.approval?.status === 'pending' ||
+							(turnIdx === turns.length - 1 &&
+								(thread?.status === 'needs_you' ||
+									pendingApprovals.some(
+										(a) => a.kind === 'tool_exec' && a.status === 'pending'
+									)))
+					)}
+					{@const hasInfoMeta = Boolean(
+						turn.context_tokens > 0 ||
+							turn.output_tokens > 0 ||
+							thread?.model ||
+							(turn.duration_ms && turn.duration_ms > 0)
+					)}
+					{@const isFindMatch = findMatches.includes(turn.id)}
+					{@const isFindActive = activeFindTurnId === turn.id}
+					<article
+						class="turn"
+						class:is-find-match={isFindMatch}
+						class:is-find-active={isFindActive}
+						data-turn-id={turn.id}
+					>
+						{#if turn.system_note}
+							{#if !suppressSystemNote}
+								<div class="system-note-line">
+									<span class="system-note-check" aria-hidden="true">
+										<Icons name="check" size={12} />
+									</span>
+									<span>{turn.system_note}</span>
+								</div>
+							{/if}
+						{:else if turn.prompt || (turn.attachments && turn.attachments.length > 0)}
+							{@const turnAtts = Array.isArray(turn.attachments) ? turn.attachments : []}
+							{@const longPrompt = isLongPrompt(turn.prompt)}
+							{@const promptExpanded = Boolean(expandedPrompts[turn.id])}
+							{@const isEditing = editingTurnId === turn.id}
+							{@const laterTurnsCount = turns.length - 1 - turnIdx}
+							{@const canEdit =
+								!turn.system_note &&
+								thread?.status !== 'working' &&
+								editingTurnId === null}
+							<div class="user-turn">
+								{#if isEditing}
+									{@const hasCurrentResponse =
+										(Array.isArray(turn.steps) && turn.steps.length > 0) ||
+										hasRealAssistantReply(turn) ||
+										Boolean(turn.approval)}
+									<div class="user-edit-box">
+										{#if editAttachments.length > 0}
+											<div class="edit-att-strip">
+												{#each editAttachments as att, attIdx (att.id || `${att.name}-${attIdx}`)}
+													<span class="edit-att-chip">
+														<Icons name={isImageAttachment(att) ? 'camera' : 'file'} size={12} />
+														<span class="ws-mono edit-att-name">{att.name}</span>
+														<button
+															type="button"
+															class="edit-att-rm ws-interactive"
+															aria-label={`Remove ${att.name}`}
+															onclick={() => {
+																editAttachments = editAttachments.filter((_, i) => i !== attIdx);
+															}}
+														>
+															<Icons name="x" size={11} />
+														</button>
+													</span>
+												{/each}
+											</div>
+										{/if}
+
+										<textarea
+											bind:this={editTextareaEl}
+											class="user-edit-ta ws-scroll"
+											rows="2"
+											bind:value={editText}
+											aria-label="Edit prompt"
+											oninput={(e) => syncEditTextareaHeight(e.currentTarget)}
+											onkeydown={(e) => {
+												if (e.key === 'Escape') {
+													e.preventDefault();
+													e.stopPropagation();
+													cancelEditTurn();
+												} else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+													e.preventDefault();
+													void saveAndRerunTurn(turn, turnIdx);
+												}
+											}}
+										></textarea>
+
+										<div class="user-edit-foot">
+											{#if laterTurnsCount > 0}
+												<span class="user-edit-notice ws-tabular">
+													Replaces {laterTurnsCount} later {laterTurnsCount === 1 ? 'turn' : 'turns'}
+												</span>
+											{:else if hasCurrentResponse}
+												<span class="user-edit-notice">Replaces current response</span>
+											{/if}
+											<div class="user-edit-btns">
+												<button
+													type="button"
+													class="edit-btn edit-btn--ghost ws-interactive"
+													disabled={editBusy}
+													onclick={cancelEditTurn}
+												>
+													Cancel
+												</button>
+												<button
+													type="button"
+													class="edit-btn edit-btn--primary ws-interactive"
+													disabled={editBusy ||
+														(!editText.trim() && editAttachments.length === 0)}
+													onclick={() => void saveAndRerunTurn(turn, turnIdx)}
+												>
+													<span>{editBusy ? 'Running…' : 'Save & rerun'}</span>
+													<kbd class="ws-kbd edit-kbd-inv">⌘↵</kbd>
+												</button>
+											</div>
+										</div>
+									</div>
+								{:else}
+									<div class="user-bubble">
+										{#if turnAtts.length > 0}
+											{@const imageAttCount = turnAtts.filter(isImageAttachment).length}
+											<div
+												class="user-att-strip"
+												class:has-text={Boolean(turn.prompt)}
+											>
+												{#each turnAtts as att, attIdx (att.id || `${att.name}-${attIdx}`)}
+													{@const attUrl = att.preview_url || att.url || att.data_url || ''}
+													{@const sizeText = formatBytes(att.size_bytes ?? att.size)}
+													{#if isImageAttachment(att) && attUrl}
+														<button
+															type="button"
+															class="user-att-img-btn ws-interactive"
+															class:is-single-img={imageAttCount === 1}
+															aria-label={`View ${att.name}`}
+															onclick={(e) => openLightbox(turnAtts, att, e.currentTarget)}
+														>
+															<img class="user-att-img" src={attUrl} alt={att.name} />
+														</button>
+													{:else if attUrl}
+														<!-- eslint-disable svelte/no-navigation-without-resolve -- attachment API download URL, not an app route -->
+														<a
+															class="user-att-file ws-interactive"
+															href={attUrl}
+															download={att.name}
+															onclick={(e) => handleFileAttachmentClick(e, att)}
+														>
+															<Icons name="file" size={13} />
+															<span class="ws-mono user-att-fname">{att.name}</span>
+															{#if sizeText}
+																<span class="user-att-fsize ws-tabular">{sizeText}</span>
+															{/if}
+														</a>
+														<!-- eslint-enable svelte/no-navigation-without-resolve -->
+													{:else}
+														<span class="user-att-file">
+															<Icons name="file" size={13} />
+															<span class="ws-mono user-att-fname">{att.name}</span>
+															{#if sizeText}
+																<span class="user-att-fsize ws-tabular">{sizeText}</span>
+															{/if}
+														</span>
+													{/if}
+												{/each}
+											</div>
+										{/if}
+
+										{#if turn.prompt}
+											<div
+												class="user-bubble-body"
+												class:is-clamped={longPrompt && !promptExpanded}
+											>
+												<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderUserPromptHtml escapes all user text before formatting -->
+												<p class="user-text">{@html renderUserPromptHtml(turn.prompt)}</p>
+											</div>
+											{#if longPrompt && !promptExpanded}
+												<div class="user-fade" aria-hidden="true"></div>
+											{/if}
+										{/if}
+									</div>
+
+									{#if longPrompt || canEdit}
+										<div class="user-turn-actions">
+											{#if longPrompt}
+												<button
+													type="button"
+													class="prompt-toggle ws-interactive"
+													onclick={() => togglePromptExpand(turn.id)}
+												>
+													{promptExpanded ? 'Collapse prompt' : 'Show full prompt'}
+												</button>
+											{/if}
+											{#if canEdit}
+												<button
+													type="button"
+													class="prompt-edit-btn ws-interactive"
+													onclick={() => void beginEditTurn(turn)}
+												>
+													<Icons name="edit" size={12} />
+													<span>Edit</span>
+												</button>
+											{/if}
+										</div>
+									{/if}
+								{/if}
+							</div>
+						{/if}
+
+						{#if turnSteps.length > 0}
+							<WorkLogFold
+								steps={turnSteps}
+								streaming={isTurnActive}
+								paused={turnPausedForApproval}
+								durationMs={turn.duration_ms}
+								editedFiles={turnEditedFiles}
+							/>
+						{/if}
+
+						{#if showReply}
+							<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
+							<div class="ws-md">{@html renderAssistantMarkdown(turn.assistant_md)}</div>
+						{:else if isTurnActive && !turnPausedForApproval}
+							<div class="stream-wait">
+								<span class="ws-dot-active"></span>
+								<span>Working</span>
+							</div>
+						{/if}
+
+						{#if turn.approval}
+							<div
+								class="inline-approval-wrap"
+								use:observeInlineApproval={{
+									id: turn.approval.id,
+									isPending: turn.approval.status === 'pending'
+								}}
+							>
+								<ApprovalCard approval={turn.approval} />
+							</div>
+						{/if}
+
+						{#if turnEditedFiles.length > 0}
+							<div class="edited-bar">
+								<span class="edited-label">
+									Updated {turnEditedFiles.length}
+									{turnEditedFiles.length === 1 ? 'file' : 'files'}
+								</span>
+								<div class="edited-chips">
+									{#each turnEditedFiles as filePath (filePath)}
+										<span class="edited-chip ws-mono" title={filePath}>
+											<Icons name="file" size={12} />
+											<span>{shortFile(filePath)}</span>
+										</span>
+									{/each}
+								</div>
+							</div>
+						{/if}
+
+						{#if !isTurnActive && showReply}
+							<footer class="turn-foot">
+								{#if showReply}
+									<button
+										type="button"
+										class="turn-btn ws-interactive"
+										title="Copy response"
+										onclick={() => copyTurnResponse(turn)}
+									>
+										<Icons name={copiedTurnId === turn.id ? 'check' : 'copy'} size={13} />
+										<span>{copiedTurnId === turn.id ? 'Copied' : 'Copy'}</span>
+									</button>
+								{/if}
+								{#if turn.prompt && !turn.system_note}
+									<button
+										type="button"
+										class="turn-btn ws-interactive"
+										title="Branch thread from this turn"
+										disabled={forkingTurnId !== null}
+										onclick={() => void branchTurn(turn, turnIdx)}
+									>
+										<Icons name="fork" size={13} />
+										<span>{forkingTurnId === turn.id ? 'Branching…' : 'Branch'}</span>
+									</button>
+								{/if}
+								{#if hasInfoMeta}
+									<div class="turn-info-wrap">
+										<button
+											type="button"
+											class="turn-icon-btn ws-interactive"
+											aria-label="Turn details"
+											aria-expanded={infoTurnId === turn.id}
+											title="Turn details"
+											onclick={() => {
+												infoTurnId = infoTurnId === turn.id ? null : turn.id;
+											}}
+										>
+											<Icons name="info" size={13} />
+										</button>
+										{#if infoTurnId === turn.id}
+											<div class="turn-info-pop" role="dialog" aria-label="Turn details">
+												{#if thread?.model}
+													<div class="info-row">
+														<span class="info-k">Model</span>
+														<span class="info-v">{formatModelName(thread.model)}</span>
+													</div>
+												{/if}
+												{#if turn.duration_ms && turn.duration_ms > 0}
+													<div class="info-row">
+														<span class="info-k">Duration</span>
+														<span class="ws-tabular info-v">{formatDuration(turn.duration_ms)}</span>
+													</div>
+												{/if}
+												{#if turn.context_tokens > 0 || turn.output_tokens > 0}
+													<div class="info-row">
+														<span class="info-k">Tokens</span>
+														<span class="ws-tabular info-v">
+															{formatTokens(turn.context_tokens)} in · {formatTokens(turn.output_tokens)} out
+														</span>
+													</div>
+												{/if}
+											</div>
+										{/if}
+									</div>
+								{/if}
+							</footer>
+						{/if}
+					</article>
+				{/each}
+
+				{#if showPlanHandoff}
+					<div class="plan-handoff-bar" role="region" aria-label="Plan ready">
+						<span class="plan-handoff-lead">
+							<Icons name="layers" size={14} />
+							<span>Plan ready</span>
+						</span>
+						<div class="plan-handoff-actions">
+							<button
+								type="button"
+								class="plan-btn plan-btn--ghost ws-interactive"
+								disabled={approvingPlan}
+								onclick={() => workspaceStore.focusComposer()}
+							>
+								Revise
+							</button>
+							<button
+								type="button"
+								class="plan-btn plan-btn--primary ws-interactive"
+								disabled={approvingPlan}
+								aria-busy={approvingPlan}
+								onclick={() => void handleApprovePlan()}
+							>
+								{approvingPlan ? 'Building…' : 'Approve plan & build'}
+							</button>
+						</div>
+					</div>
+				{/if}
+			</div>
+		</div>
+		</div>
+
+		<div class="dock-outer">
+			<div class="dock-fade" aria-hidden="true"></div>
+
+			{#if showJump && thread && turns.length > 0}
+				<div class="jump-wrap">
+					<button type="button" class="jump-pill ws-interactive" onclick={jumpToLatest}>
+						<Icons name="arrow-down" size={13} />
+						<span>Jump to latest</span>
+					</button>
+				</div>
+			{/if}
+
+			<div class="dock-inner">
+				{#if showDockApproval && firstPending}
+					<div class="dock-approval">
+						<div class="dock-approval-info">
+							<span class="ws-dot-warn"></span>
+							<span
+								class="dock-approval-text"
+								class:ws-mono={firstPending.kind === 'tool_exec' && Boolean(firstPending.command)}
+							>
+								{#if firstPending.kind === 'tool_exec'}
+									{firstPending.command || firstPending.reason}
+								{:else if firstPending.connector}
+									Allow {firstPending.connector}{firstPending.scope ? ` (${firstPending.scope})` : ''}
+								{:else}
+									{firstPending.reason}
+								{/if}
+							</span>
+						</div>
+						<div class="dock-approval-btns">
+							<button
+								type="button"
+								class="dock-btn dock-btn--secondary ws-interactive"
+								disabled={dockedBusy !== null}
+								onclick={() => void decideDocked('deny')}
+							>
+								<span>Deny</span>
+								<kbd class="ws-kbd">⌥N</kbd>
+							</button>
+							{#if firstPending.kind === 'secret'}
+								<a
+									href={resolve('/questions')}
+									class="dock-btn dock-btn--primary dock-btn--link ws-interactive"
+								>
+									<span>Enter secret in dashboard</span>
+									<span aria-hidden="true">↗</span>
+								</a>
+							{:else}
+								<button
+									type="button"
+									class="dock-btn dock-btn--primary ws-interactive"
+									disabled={dockedBusy !== null}
+									onclick={() => void decideDocked('grant')}
+								>
+									<span>
+										{firstPending.kind === 'connector_grant'
+											? `Allow ${formatApprovalDuration(firstPending.duration_s)}`
+											: firstPending.kind === 'tool_exec'
+												? 'Allow once'
+												: 'Approve'}
+									</span>
+									<kbd class="ws-kbd dock-kbd-inv">⌥Y</kbd>
+								</button>
+							{/if}
+						</div>
+					</div>
+				{/if}
+
+				{#if thread && queue.length > 0}
+					<div class="queue-stack" aria-label="Queued follow-up messages">
+						<div class="queue-head">
+							<span>Up next ({queue.length})</span>
+							<span class="queue-recall-hint">⌥↑ edit latest</span>
+						</div>
+						{#each queue as item (item.id)}
+							<div class="queue-row">
+								<span class="queue-text">{item.text}</span>
+								<div class="queue-actions">
+									<button
+										type="button"
+										class="queue-btn ws-interactive"
+										onclick={() => void sendQueuedNow(item)}
+									>
+										Send now
+									</button>
+									<button
+										type="button"
+										class="queue-btn ws-interactive"
+										onclick={() => void editQueued(item)}
+									>
+										Edit
+									</button>
+									<button
+										type="button"
+										class="queue-icon-btn ws-interactive"
+										aria-label="Remove queued message"
+										onclick={() => removeQueued(item)}
+									>
+										<Icons name="x" size={13} />
+									</button>
+								</div>
+							</div>
+						{/each}
+					</div>
+				{/if}
+
+				{#if isStopped && machine}
+					<div class="rest-banner rest-banner--stopped">
+						<span class="rest-info">
+							<span class="ws-dot-stopped"></span>
+							<span>{machine.slug} is stopped.</span>
+						</span>
+						<button
+							type="button"
+							class="rest-wake rest-wake--primary ws-interactive"
+							disabled={waking}
+							onclick={() => void wakeMachine()}
+						>
+							{waking ? 'Starting…' : 'Start'}
+						</button>
+					</div>
+				{:else if isFrozen && machine}
+					<div class="rest-banner rest-banner--frozen">
+						<span class="rest-info">
+							<Snowflake size={13} />
+							<span>{machine.slug} is frozen.</span>
+						</span>
+						<button
+							type="button"
+							class="rest-wake ws-interactive"
+							disabled={waking}
+							onclick={() => void wakeMachine()}
+						>
+							{waking ? 'Waking…' : 'Wake'}
+						</button>
+					</div>
+				{:else if isPaused && machine}
+					<div class="rest-banner rest-banner--paused">
+						<span class="rest-info">
+							<span class="ws-dot-paused"></span>
+							<span>{machine.slug} is paused.</span>
+						</span>
+						<button
+							type="button"
+							class="rest-wake ws-interactive"
+							disabled={waking}
+							onclick={() => void wakeMachine()}
+						>
+							{waking ? 'Waking…' : 'Wake'}
+						</button>
+					</div>
+				{/if}
+
+				<ComposerBar onPreviewImage={openLightbox} />
+			</div>
+		</div>
+	{/if}
+</div>
+
+{#if lightboxImages.length > 0}
+	<AttachmentLightbox
+		images={lightboxImages}
+		bind:index={lightboxIndex}
+		onClose={closeLightbox}
+	/>
+{/if}
+
+<style>
+	.canvas {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		flex: 1;
+		min-height: 0;
+		min-width: 0;
+		background: var(--ws-canvas-bg);
+	}
+
+	/* ---------- Centered Start Canvas ---------- */
+
+	.start-scroll {
+		flex: 1;
+		min-height: 0;
+		overflow-y: auto;
+		display: flex;
+		flex-direction: column;
+		padding: 24px 20px;
+	}
+
+	.start-center {
+		width: 100%;
+		max-width: 660px;
+		margin: min(16vh, 130px) auto auto;
+		display: flex;
+		flex-direction: column;
+		gap: 16px;
+		padding-bottom: 24px;
+	}
+
+	/* Pre-update VM One-Surface monochrome state card */
+	.unavailable-card {
+		width: 100%;
+		max-width: 440px;
+		margin: min(20vh, 150px) auto auto;
+		padding: 20px 22px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-elevated-bg);
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+
+	.unavailable-heading {
+		margin: 0;
+		font-size: var(--ws-text-lg);
+		line-height: 22px;
+		font-weight: 600;
+		letter-spacing: -0.015em;
+		color: var(--ws-ink);
+	}
+
+	.unavailable-body {
+		margin: 0;
+		font-size: var(--ws-text-base);
+		line-height: 22px;
+		color: var(--ws-ink-2);
+	}
+
+	.unavailable-actions {
+		display: flex;
+		align-items: center;
+		padding-top: 6px;
+	}
+
+	.unavailable-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 36px;
+		padding: 0 14px;
+		border: 1px solid transparent;
+		border-radius: var(--ws-radius-sm);
+		background: var(--hk-invert-bg);
+		color: var(--hk-invert-text);
+		font: inherit;
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		cursor: pointer;
+	}
+
+	.unavailable-btn:hover:not(:disabled) {
+		opacity: 0.9;
+	}
+
+	.unavailable-btn:disabled {
+		opacity: 0.6;
+		cursor: progress;
+	}
+
+	.start-header {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+	}
+
+	.start-heading {
+		margin: 0;
+		font-size: var(--ws-text-lg);
+		line-height: 22px;
+		font-weight: 600;
+		letter-spacing: -0.015em;
+		color: var(--hk-text);
+	}
+
+	.start-composer {
+		width: 100%;
+	}
+
+	.starter-grid {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+
+	.starter-card {
+		display: inline-flex;
+		align-items: center;
+		justify-content: flex-start;
+		min-height: 34px;
+		padding: 6px 12px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		line-height: 1.35;
+		text-align: left;
+		cursor: pointer;
+	}
+	.starter-card:hover {
+		border-color: var(--ws-border-strong);
+		color: var(--ws-ink);
+		background: var(--ws-hover-canvas);
+	}
+
+	.starter-label {
+		display: block;
+	}
+
+	@media (max-width: 639.98px) {
+		.start-scroll {
+			padding: 16px 14px;
+		}
+		.start-center {
+			margin: 36px auto auto;
+		}
+		.starter-grid {
+			display: grid;
+			grid-template-columns: 1fr;
+		}
+		.starter-card {
+			min-height: 44px;
+			padding: 10px 12px;
+			font-size: var(--ws-text-md);
+		}
+	}
+
+	/* ---------- Find in Thread Bar ---------- */
+
+	.find-bar {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		height: 40px;
+		padding: 0 12px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		background: var(--ws-rail-bg);
+		flex: none;
+		z-index: 16;
+	}
+
+	.find-icon {
+		display: inline-flex;
+		color: var(--ws-ink-3);
+		flex: none;
+	}
+
+	.find-input {
+		flex: 1 1 auto;
+		min-width: 0;
+		height: 28px;
+		border: 0;
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-md);
+		outline: none;
+	}
+	.find-input::placeholder {
+		color: var(--ws-ink-muted);
+	}
+
+	.find-count {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		white-space: nowrap;
+		padding: 0 4px;
+	}
+
+	.find-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 26px;
+		height: 26px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		cursor: pointer;
+		flex: none;
+	}
+	.find-btn:hover:not(:disabled) {
+		background: var(--ws-hover-rail);
+		color: var(--ws-ink);
+	}
+	.find-btn:disabled {
+		opacity: 0.35;
+		cursor: default;
+	}
+
+	/* ---------- Sticky Trigger Strip ---------- */
+
+	.sticky-trigger-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		min-height: 36px;
+		padding: 4px 16px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		background: var(--ws-canvas-bg);
+		flex: none;
+		z-index: 15;
+	}
+
+	.sticky-trigger-info {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		min-width: 0;
+		font-size: var(--ws-text-sm);
+		color: var(--hk-text-2);
+	}
+
+	.sticky-trigger-text {
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.sticky-trigger-btn {
+		height: 28px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--hk-text-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+		flex: none;
+	}
+	.sticky-trigger-btn:hover {
+		background: var(--hk-hover);
+		color: var(--hk-text);
+	}
+
+	/* ---------- Timeline ---------- */
+
+	.timeline-stage {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		flex: 1;
+		min-height: 0;
+		min-width: 0;
+	}
+
+	.timeline-top-fade {
+		position: absolute;
+		top: 0;
+		left: 0;
+		right: 0;
+		height: 10px;
+		background: linear-gradient(to bottom, var(--ws-canvas-bg), transparent);
+		pointer-events: none;
+		z-index: 12;
+	}
+
+	.timeline-scroll {
+		flex: 1;
+		min-height: 0;
+		overflow-y: auto;
+		overflow-x: hidden;
+		scroll-padding-bottom: 48px;
+	}
+
+	.timeline-inner {
+		max-width: var(--ws-prose-max, 720px);
+		margin-inline: auto;
+		padding: 20px 24px 64px;
+		display: flex;
+		flex-direction: column;
+		gap: 24px;
+	}
+	.timeline-inner.has-rest-banner {
+		padding-bottom: 76px;
+	}
+
+	@media (max-width: 767.98px) {
+		.timeline-scroll {
+			scroll-padding-top: 12px;
+			scroll-padding-bottom: 56px;
+		}
+		.timeline-inner {
+			padding: 12px 14px 56px;
+			gap: 20px;
+		}
+		.timeline-inner.has-rest-banner {
+			padding-bottom: 68px;
+		}
+	}
+
+	.canvas-error {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 10px 12px;
+		border-radius: var(--ws-radius-md);
+		background: var(--hk-err-wash);
+		color: var(--hk-err);
+		font-size: var(--ws-text-md);
+	}
+
+	.turn-origin {
+		margin-bottom: -6px;
+	}
+
+	.turn {
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+		border-radius: var(--ws-radius-md);
+		transition: box-shadow var(--ws-dur-hover) var(--ws-ease);
+	}
+	.turn.is-find-match {
+		padding: 8px 10px;
+		margin: -8px -10px;
+		background: var(--ws-hover-canvas);
+	}
+	.turn.is-find-active {
+		padding: 8px 10px;
+		margin: -8px -10px;
+		background: var(--ws-warn-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-warn-border);
+	}
+
+	/* System continuation note (never looks like a user bubble) */
+	.system-note-line {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		align-self: flex-start;
+		padding: 2px 0;
+		font-size: var(--ws-text-sm);
+		line-height: 18px;
+		color: var(--hk-text-3);
+	}
+
+	.system-note-check {
+		display: inline-flex;
+		color: var(--ws-ink-2);
+		flex: none;
+	}
+
+	/* Distinct User Prompt Bubble (right-aligned soft surface, zero harsh border) */
+	.user-turn {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: 4px;
+	}
+
+	.user-bubble {
+		position: relative;
+		max-width: 82%;
+		padding: 10px 14px;
+		border: 0;
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-user-bg);
+		color: var(--hk-text);
+	}
+
+	@media (max-width: 767.98px) {
+		.user-bubble {
+			max-width: 90%;
+		}
+	}
+
+	.user-bubble-body {
+		overflow: visible;
+	}
+
+	.user-bubble-body.is-clamped {
+		max-height: 240px;
+		overflow: hidden;
+	}
+
+	.user-text {
+		margin: 0;
+		font-size: var(--ws-text-base);
+		line-height: 1.55;
+		white-space: pre-wrap;
+		word-break: break-word;
+	}
+
+	.user-text :global(.user-inline-code) {
+		margin: 0;
+		padding: 0.5px 3px;
+		border-radius: 4px;
+		background: var(--ws-inline-code-bg);
+		font-family: var(--hk-font-mono);
+		font-size: var(--ws-text-sm);
+		color: var(--ws-inline-code-ink);
+		white-space: nowrap;
+	}
+	.user-text :global(.user-inline-code--wrap) {
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+
+	.user-fade {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		height: 44px;
+		border-radius: 0 0 var(--ws-radius-md) var(--ws-radius-md);
+		background: linear-gradient(to bottom, transparent, var(--ws-user-bg) 88%);
+		pointer-events: none;
+	}
+
+	.prompt-toggle {
+		height: 26px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--hk-text-3);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.prompt-toggle:hover {
+		background: var(--hk-hover);
+		color: var(--hk-text);
+	}
+
+	.user-att-strip {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+	.user-att-strip.has-text {
+		margin-bottom: 8px;
+	}
+
+	.user-att-img-btn {
+		display: inline-flex;
+		width: 72px;
+		height: 72px;
+		padding: 0;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-canvas-bg);
+		overflow: hidden;
+		cursor: zoom-in;
+	}
+	.user-att-img-btn:hover {
+		border-color: var(--ws-border-hover);
+	}
+	.user-att-img-btn.is-single-img {
+		width: auto;
+		height: auto;
+		max-width: 220px;
+		max-height: 140px;
+	}
+
+	.user-att-img {
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		display: block;
+	}
+	.user-att-img-btn.is-single-img .user-att-img {
+		width: auto;
+		height: auto;
+		max-width: 220px;
+		max-height: 140px;
+		object-fit: contain;
+	}
+
+	.user-att-file {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-height: 30px;
+		max-width: 100%;
+		padding: 4px 9px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
+		text-decoration: none;
+		font-size: var(--ws-text-sm);
+	}
+	a.user-att-file:hover {
+		border-color: var(--ws-border-hover);
+	}
+
+	.user-att-fname {
+		max-width: 180px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.user-att-fsize {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		flex: none;
+	}
+
+	.user-turn-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+	}
+
+	.prompt-edit-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		height: 26px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+		opacity: 0;
+		transition:
+			opacity var(--ws-dur-hover) var(--ws-ease),
+			background var(--ws-dur-hover) var(--ws-ease),
+			color var(--ws-dur-hover) var(--ws-ease);
+	}
+	.user-turn:hover .prompt-edit-btn,
+	.user-turn:focus-within .prompt-edit-btn {
+		opacity: 1;
+	}
+	.prompt-edit-btn:hover {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+
+	/* Inline user prompt editor */
+	.user-edit-box {
+		width: 100%;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		padding: 10px 12px;
+		border: 1px solid var(--ws-accent);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-elevated-bg);
+		box-shadow: var(--ws-focus-ring);
+		scroll-margin-top: 24px;
+		scroll-margin-bottom: 24px;
+	}
+
+	.edit-att-strip {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+
+	.edit-att-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 26px;
+		padding: 0 4px 0 8px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-xs);
+	}
+
+	.edit-att-name {
+		max-width: 150px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.edit-att-rm {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 20px;
+		height: 20px;
+		border: 0;
+		border-radius: 4px;
+		background: transparent;
+		color: var(--ws-ink-3);
+		cursor: pointer;
+	}
+	.edit-att-rm:hover {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+
+	.user-edit-ta {
+		width: 100%;
+		min-height: 56px;
+		max-height: 220px;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-base);
+		line-height: 22px;
+		resize: none;
+		outline: none;
+	}
+
+	.user-edit-foot {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding-top: 8px;
+		border-top: 1px solid var(--ws-border-soft);
+	}
+
+	.user-edit-notice {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+	}
+
+	.user-edit-btns {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		margin-left: auto;
+	}
+
+	.edit-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		height: 32px;
+		padding: 0 12px;
+		border-radius: var(--ws-radius-sm);
+		font: inherit;
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.edit-btn:disabled {
+		opacity: 0.5;
+		cursor: not-allowed;
+	}
+	.edit-btn--ghost {
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--ws-ink-2);
+	}
+	.edit-btn--ghost:hover:not(:disabled) {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+	.edit-btn--primary {
+		border: 1px solid transparent;
+		background: var(--hk-invert-bg);
+		color: var(--hk-invert-text);
+	}
+	.edit-btn--primary:hover:not(:disabled) {
+		opacity: 0.9;
+	}
+	.edit-kbd-inv {
+		background: transparent;
+		border-color: color-mix(in srgb, var(--hk-invert-text) 28%, transparent);
+		color: var(--hk-invert-text);
+	}
+
+	/* Plan ready -> Approve plan & build neutral hairline bar */
+	.plan-handoff-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 10px 12px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-surface-muted);
+	}
+
+	.plan-handoff-lead {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		color: var(--ws-ink);
+	}
+
+	.plan-handoff-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		flex: none;
+	}
+
+	.plan-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 32px;
+		padding: 0 12px;
+		border-radius: var(--ws-radius-sm);
+		font: inherit;
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+	.plan-btn:disabled {
+		opacity: 0.55;
+		cursor: progress;
+	}
+	.plan-btn--ghost {
+		border: 1px solid transparent;
+		background: transparent;
+		color: var(--ws-ink-2);
+	}
+	.plan-btn--ghost:hover:not(:disabled) {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+	.plan-btn--primary {
+		border: 1px solid transparent;
+		background: var(--hk-invert-bg);
+		color: var(--hk-invert-text);
+	}
+	.plan-btn--primary:hover:not(:disabled) {
+		opacity: 0.9;
+	}
+
+	.stream-wait {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		font-size: var(--ws-text-md);
+		color: var(--hk-text-2);
+	}
+
+	/* Assistant Markdown Prose (14px, 1.6 line-height) */
+	.ws-md {
+		font-size: var(--ws-text-base);
+		line-height: 1.6;
+		color: var(--hk-text);
+		word-break: break-word;
+	}
+
+	.ws-md :global(> :first-child) {
+		margin-top: 0;
+	}
+	.ws-md :global(> :last-child) {
+		margin-bottom: 0;
+	}
+	.ws-md :global(p) {
+		margin: 0 0 12px;
+	}
+	.ws-md :global(h1),
+	.ws-md :global(h2) {
+		margin: 18px 0 8px;
+		font-size: 16px;
+		line-height: 1.4;
+		font-weight: 600;
+	}
+	.ws-md :global(h3),
+	.ws-md :global(h4) {
+		margin: 14px 0 6px;
+		font-size: var(--ws-text-base);
+		line-height: 1.45;
+		font-weight: 600;
+	}
+	.ws-md :global(blockquote) {
+		margin: 0 0 12px;
+		padding: 2px 0 2px 12px;
+		border-left: 2px solid var(--hk-border-strong);
+		color: var(--hk-text-2);
+	}
+	.ws-md :global(hr) {
+		border: 0;
+		border-top: 1px solid var(--ws-border-soft);
+		margin: 16px 0;
+	}
+	.ws-md :global(.ws-md-link) {
+		color: var(--hk-accent);
+		text-decoration: underline;
+		text-underline-offset: 3px;
+		text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+	}
+	.ws-md :global(.ws-md-link:hover) {
+		text-decoration-color: currentColor;
+	}
+	.ws-md :global(.ws-code-block) {
+		margin: 10px 0 12px;
+	}
+	.ws-md :global(.ws-code-head) {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		height: 32px;
+		padding: 0 8px 0 12px;
+		background: var(--hk-code-bar);
+		border-bottom: 1px solid var(--hk-code-border);
+	}
+	.ws-md :global(.ws-code-lang) {
+		font-family: var(--hk-font-mono);
+		font-size: var(--ws-text-xs);
+		color: var(--hk-code-muted);
+		text-transform: lowercase;
+	}
+	.ws-md :global(.ws-code-copy) {
+		height: 24px;
+		padding: 0 8px;
+		border: 1px solid var(--hk-code-border);
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--hk-code-key);
+		font-family: var(--hk-font-sans);
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.ws-md :global(.ws-code-copy:hover) {
+		background: rgb(255 255 255 / 0.06);
+	}
+	.ws-md :global(.ws-code-copy[data-copied='true']) {
+		color: #f4f4f5;
+		border-color: rgb(255 255 255 / 0.28);
+	}
+	.ws-md :global(.ws-md-table-wrap) {
+		margin: 10px 0 12px;
+		overflow-x: auto;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+	}
+	.ws-md :global(table) {
+		width: 100%;
+		border-collapse: collapse;
+		font-size: var(--ws-text-md);
+		line-height: 1.45;
+	}
+	.ws-md :global(th),
+	.ws-md :global(td) {
+		padding: 8px 10px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		text-align: left;
+	}
+	.ws-md :global(th) {
+		background: var(--ws-rail-bg);
+		font-weight: 600;
+		color: var(--hk-text);
+	}
+	.ws-md :global(tr:last-child td) {
+		border-bottom: 0;
+	}
+
+	/* Edited files strip */
+	.edited-bar {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		padding-top: 2px;
+	}
+
+	.edited-label {
+		font-size: var(--ws-text-sm);
+		color: var(--hk-text-3);
+	}
+
+	.edited-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+	}
+
+	.edited-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 24px;
+		padding: 0 7px;
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-xs);
+	}
+
+	/* Calm Turn Footer (no permanent token/model telemetry wall) */
+	.turn-foot {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		padding-top: 2px;
+	}
+
+	.turn-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 28px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.turn-btn:hover {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+
+	.turn-info-wrap {
+		position: relative;
+		display: inline-flex;
+	}
+
+	.turn-icon-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 28px;
+		height: 28px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		cursor: pointer;
+	}
+	.turn-icon-btn:hover {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+
+	.turn-info-pop {
+		position: absolute;
+		top: calc(100% + 6px);
+		left: 0;
+		min-width: 220px;
+		padding: 8px 10px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-pop-bg);
+		box-shadow: var(--ws-pop-shadow);
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+		z-index: 35;
+	}
+
+	.info-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		font-size: var(--ws-text-sm);
+	}
+
+	.info-k {
+		color: var(--hk-text-3);
+	}
+
+	.info-v {
+		color: var(--hk-text);
+	}
+
+	/* ---------- Sticky Bottom Dock + Clean Fade Scrim ---------- */
+
+	.dock-outer {
+		position: relative;
+		flex: none;
+		padding: 6px 24px 14px;
+		background: var(--ws-canvas-bg);
+	}
+
+	@media (max-width: 767.98px) {
+		.dock-outer {
+			padding: 6px 10px 10px;
+		}
+		.dock-fade {
+			height: 16px;
+		}
+	}
+
+	.dock-fade {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 100%;
+		height: 28px;
+		background: linear-gradient(to bottom, transparent, var(--ws-canvas-bg) 82%);
+		pointer-events: none;
+		z-index: 10;
+	}
+
+	.jump-wrap {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 100%;
+		height: 56px;
+		display: flex;
+		align-items: flex-end;
+		justify-content: center;
+		padding-bottom: 10px;
+		background: linear-gradient(to top, var(--ws-canvas-bg) 42%, transparent);
+		z-index: 25;
+		pointer-events: none;
+	}
+
+	.jump-pill {
+		pointer-events: auto;
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 32px;
+		padding: 0 12px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-pop-bg);
+		color: var(--hk-text);
+		box-shadow: var(--ws-pop-shadow);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.jump-pill:hover {
+		border-color: var(--hk-border-strong);
+	}
+
+	.dock-inner {
+		max-width: var(--ws-prose-max, 720px);
+		margin-inline: auto;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.dock-approval {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 8px 12px;
+		border: 1px solid var(--ws-warn-border);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-warn-bg);
+	}
+
+	.dock-approval-info {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		color: var(--hk-warn);
+	}
+
+	.dock-approval-text {
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.dock-approval-btns {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex: none;
+	}
+
+	.dock-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 30px;
+		padding: 0 10px;
+		border-radius: var(--ws-radius-sm);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.dock-btn--secondary {
+		border: 1px solid var(--ws-border-soft);
+		background: var(--ws-elevated-bg);
+		color: var(--hk-text);
+	}
+	.dock-btn--primary {
+		border: 1px solid transparent;
+		background: var(--hk-text);
+		color: var(--ws-canvas-bg);
+	}
+	.dock-btn--link {
+		text-decoration: none;
+	}
+
+	.dock-kbd-inv {
+		background: transparent;
+		border-color: color-mix(in srgb, var(--ws-canvas-bg) 28%, transparent);
+		color: var(--ws-canvas-bg);
+	}
+
+	/* Queued follow-ups */
+	.queue-stack {
+		display: flex;
+		flex-direction: column;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-elevated-bg);
+		overflow: hidden;
+	}
+
+	.queue-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 6px 12px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		background: var(--ws-rail-bg);
+		font-size: var(--ws-text-sm);
+		font-weight: 600;
+		color: var(--ws-ink-2);
+	}
+
+	.queue-recall-hint {
+		font-size: var(--ws-text-xs);
+		font-weight: 400;
+		color: var(--ws-ink-3);
+	}
+
+	.queue-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		padding: 7px 12px;
+		border-top: 1px solid var(--ws-border-soft);
+		font-size: var(--ws-text-md);
+	}
+	.queue-row:first-of-type {
+		border-top: 0;
+	}
+
+	.queue-text {
+		flex: 1;
+		min-width: 0;
+		color: var(--hk-text);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.queue-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex: none;
+	}
+
+	.queue-btn {
+		height: 26px;
+		padding: 0 8px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--hk-text-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		cursor: pointer;
+	}
+	.queue-btn:hover {
+		color: var(--hk-text);
+		border-color: var(--hk-border-strong);
+	}
+
+	.queue-icon-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 26px;
+		height: 26px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--hk-text-3);
+		cursor: pointer;
+	}
+	.queue-icon-btn:hover {
+		background: var(--hk-hover);
+		color: var(--hk-text);
+	}
+
+	/* Frozen / Paused banner */
+	.rest-banner {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		padding: 8px 12px;
+		border-radius: var(--ws-radius-md);
+		font-size: var(--ws-text-sm);
+	}
+
+	.rest-banner--frozen,
+	.rest-banner--paused,
+	.rest-banner--stopped {
+		border: 1px solid var(--ws-border-soft);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
+	}
+
+	.rest-info {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		min-width: 0;
+	}
+
+	.rest-wake {
+		height: 30px;
+		padding: 0 11px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-canvas-bg);
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+		flex: none;
+	}
+	.rest-wake:hover:not(:disabled) {
+		border-color: var(--ws-border-hover);
+		background: var(--ws-hover-canvas);
+	}
+	.rest-wake--primary {
+		border-color: transparent;
+		background: var(--hk-invert-bg);
+		color: var(--hk-invert-text);
+	}
+	.rest-wake--primary:hover:not(:disabled) {
+		background: var(--hk-invert-bg);
+		color: var(--hk-invert-text);
+		opacity: 0.9;
+	}
+	.rest-wake:disabled {
+		opacity: 0.6;
+		cursor: progress;
+	}
+
+	@media (max-width: 767.98px) {
+		.rest-banner {
+			padding: 6px 10px;
+			gap: 8px;
+		}
+		.rest-wake {
+			min-height: 44px;
+			min-width: 44px;
+			height: 44px;
+			padding: 0 16px;
+		}
+		.unavailable-card {
+			margin: 36px auto auto;
+			padding: 18px 16px;
+		}
+		.unavailable-btn {
+			width: 100%;
+			min-height: 44px;
+			height: 44px;
+		}
+		.dock-btn {
+			min-height: 44px;
+			min-width: 44px;
+			height: 44px;
+			padding: 0 14px;
+		}
+		.turn-btn,
+		.turn-icon-btn {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			min-height: 44px;
+			min-width: 44px;
+			height: 44px;
+		}
+		.turn-btn {
+			padding: 0 12px;
+		}
+		.turn-icon-btn {
+			width: 44px;
+		}
+		.prompt-toggle {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 0 12px;
+		}
+		.prompt-edit-btn {
+			opacity: 1;
+			min-height: 44px;
+			min-width: 44px;
+			height: 44px;
+			justify-content: center;
+			padding: 0 12px;
+		}
+		.user-att-img-btn:not(.is-single-img) {
+			width: 64px;
+			height: 64px;
+		}
+		.user-att-file {
+			min-height: 44px;
+		}
+		.user-edit-ta {
+			font-size: 16px;
+		}
+		.edit-btn {
+			min-height: 44px;
+			height: 44px;
+			padding: 0 14px;
+		}
+		.plan-handoff-bar {
+			flex-direction: column;
+			align-items: stretch;
+			gap: 10px;
+			padding: 12px;
+		}
+		.plan-handoff-actions {
+			display: grid;
+			grid-template-columns: auto 1fr;
+			width: 100%;
+		}
+		.plan-btn {
+			min-height: 44px;
+			height: 44px;
+			padding: 0 14px;
+		}
+		.queue-recall-hint {
+			display: none;
+		}
+		.find-bar {
+			height: 52px;
+		}
+		.find-input {
+			min-height: 44px;
+			font-size: 16px;
+		}
+		.find-btn {
+			min-width: 44px;
+			min-height: 44px;
+			width: 44px;
+			height: 44px;
+		}
+		.sticky-trigger-btn {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 0 12px;
+		}
+		.jump-pill {
+			min-height: 44px;
+			height: 44px;
+			padding: 0 16px;
+		}
+		.queue-btn,
+		.queue-icon-btn {
+			min-height: 44px;
+			min-width: 44px;
+			height: 44px;
+		}
+		.queue-icon-btn {
+			width: 44px;
+		}
+		.ws-md :global(.ws-code-head) {
+			min-height: 44px;
+		}
+		.ws-md :global(.ws-code-copy) {
+			min-height: 44px;
+			min-width: 44px;
+			padding: 0 12px;
+		}
+	}
+</style>

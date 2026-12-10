@@ -14,7 +14,7 @@
 	import { toastApiError } from '$lib/api/toast';
 	import { pollWhileVisible } from '$lib/poll';
 	import { clockTime, dateTime, dayLabel } from '$lib/format';
-	import { stateWord } from '$lib/connectorState';
+	import { grantPendingWord, stateWord } from '$lib/connectorState';
 	import { scopeText } from '$lib/connectorScope';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import type { ConnectorGrant, ProjectConnector } from '$lib/api/types';
@@ -77,7 +77,7 @@
 	function stateText(r: ProjectConnector): string {
 		if (r.state === 'not_on_this_host') return 'Not available on this host yet';
 		if (r.state === 'broken') return stateWord('broken', r.status_reason, r.method);
-		if (r.grant === 'pending') return 'Setting up';
+		if (r.grant === 'pending') return grantPendingWord(liveGrant(r.name)?.pending_reason);
 		return [
 			r.scope ? scopeText(r.scope).text : '',
 			r.expires_at ? `until ${until(r.expires_at)}` : ''

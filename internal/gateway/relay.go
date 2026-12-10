@@ -571,6 +571,7 @@ func (s *session) pipe(cch ssh.Channel, creqs <-chan *ssh.Request, gch ssh.Chann
 	var exitOnce sync.Once
 	markExited := func() { exitOnce.Do(func() { close(exited) }) }
 
+	var chToGuest, chToClient atomic.Int64
 	copyStream := func(group *sync.WaitGroup, dst io.Writer, src io.Reader, counter *atomic.Int64) {
 		defer wg.Done()
 		defer group.Done()
@@ -578,10 +579,10 @@ func (s *session) pipe(cch ssh.Channel, creqs <-chan *ssh.Request, gch ssh.Chann
 		counter.Add(n)
 	}
 	wg.Add(4)
-	go copyStream(&c2gData, gch, cch, &s.toGuest)
-	go copyStream(&c2gData, gch.Stderr(), cch.Stderr(), &s.toGuest)
-	go copyStream(&g2cData, cch, gch, &s.toClient)
-	go copyStream(&g2cData, cch.Stderr(), gch.Stderr(), &s.toClient)
+	go copyStream(&c2gData, gch, cch, &chToGuest)
+	go copyStream(&c2gData, gch.Stderr(), cch.Stderr(), &chToGuest)
+	go copyStream(&g2cData, cch, gch, &chToClient)
+	go copyStream(&g2cData, cch.Stderr(), gch.Stderr(), &chToClient)
 
 	// started closes once the guest has answered a session's exec, shell
 	// or subsystem request, or the client's request stream has ended.
@@ -704,8 +705,15 @@ func (s *session) pipe(cch ssh.Channel, creqs <-chan *ssh.Request, gch ssh.Chann
 	}()
 
 	wg.Wait()
-	s.gw.cfg.Metrics.RelayBytesTotal.WithLabelValues("client_to_guest").Add(float64(s.toGuest.Swap(0)))
-	s.gw.cfg.Metrics.RelayBytesTotal.WithLabelValues("guest_to_client").Add(float64(s.toClient.Swap(0)))
+	// Add each channel's counts to the session totals (for session_close,
+	// DECISIONS I-2086) and to the Prometheus counter without zeroing the
+	// session totals.
+	tg := chToGuest.Load()
+	tc := chToClient.Load()
+	s.toGuest.Add(tg)
+	s.toClient.Add(tc)
+	s.gw.cfg.Metrics.RelayBytesTotal.WithLabelValues("client_to_guest").Add(float64(tg))
+	s.gw.cfg.Metrics.RelayBytesTotal.WithLabelValues("guest_to_client").Add(float64(tc))
 }
 
 // forwardChannelRequest sends one channel request to the other side with

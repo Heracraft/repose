@@ -93,8 +93,12 @@ func hostBlockHandle(cfg, slug string) (string, bool) {
 
 // masterProbeTimeout bounds masterAlive's round trip over a master. A
 // healthy one answers in two round trips; one whose connection died while
-// the laptop slept or changed networks never does.
-const masterProbeTimeout = 2 * time.Second
+// the laptop slept or changed networks hangs until ssh keepalives give up
+// (~90 s, I-491). On 2026-12-09 a production user on a high-RTT link
+// measured 892 ms and 1158 ms for this check (spread ~1.05 s above local
+// ~100 ms); 5 s clears that distribution with headroom for mobile/WAN
+// jitter while still failing fast on a dead master (DECISIONS I-2084).
+const masterProbeTimeout = 5 * time.Second
 
 // masterAlive reports whether a ControlPersist master for t is up and
 // still reaches its guest. `ssh -O check` asks only the master's local
@@ -107,13 +111,17 @@ const masterProbeTimeout = 2 * time.Second
 // already on the master keep running, so a slow but healthy master does
 // not cut another terminal's attach.
 func masterAlive(ctx context.Context, t sshTarget) bool {
+	return masterAliveWithin(ctx, t, masterProbeTimeout)
+}
+
+func masterAliveWithin(ctx context.Context, t sshTarget, timeout time.Duration) bool {
 	if goos() == "windows" {
 		return false
 	}
 	if !sshControl(ctx, t, "check") {
 		return false
 	}
-	pctx, cancel := context.WithTimeout(ctx, masterProbeTimeout)
+	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	started := time.Now()
 	cmd := exec.CommandContext(pctx, "ssh", append(append([]string{}, t.Args...), "true")...)
@@ -486,24 +494,34 @@ func (ep *earlyProbe) forProject() func() ([]byte, error) {
 	}
 }
 
-// connected is connectFast's use of a cold probe for project: once it
+// connected is connectFast's use of an early probe for project: once it
 // has answered, its connection is the command's master and no `ssh true`
-// is needed. ok is false when there was no such probe or it failed; a
-// failed one's master is closed, and connect proves the connection the
-// usual way.
+// is needed (both cold probes that opened the master and warm probes that
+// just ran over an existing master, avoiding a redundant round trip on
+// high-RTT links, DECISIONS I-2084). ok is false when there was no such
+// probe or it failed; a failed cold probe's master is closed and a failed
+// warm master is told to stop (so other terminals' attaches survive), and
+// connect proves the connection the usual way.
 func (ep *earlyProbe) connected(ctx context.Context, e *Env, project *Project) (sshTarget, bool) {
-	if ep == nil || !ep.usable || !ep.cold || project == nil || project.ID != ep.id {
+	if ep == nil || !ep.usable || project == nil || project.ID != ep.id {
 		return sshTarget{}, false
 	}
 	<-ep.done
 	if ep.err != nil {
-		closeMaster(ctx, e, ep.slug)
+		if ep.cold {
+			closeMaster(ctx, e, ep.slug)
+		} else if e.TargetFor == nil && goos() != "windows" {
+			sshControl(ctx, ep.target, "stop")
+		}
 		return sshTarget{}, false
 	}
-	if ep.boot {
+	switch {
+	case ep.boot:
 		timingf("connect: the connection made when the guest came up is the master")
-	} else {
+	case ep.cold:
 		timingf("connect: the early probe's connection is the master")
+	default:
+		timingf("connect: the early probe already proved the ssh master")
 	}
 	return ep.target, true
 }

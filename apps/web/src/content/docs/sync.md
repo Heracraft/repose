@@ -24,6 +24,8 @@ Checkout: ~/todo-app on the machine
 - **Untracked files** that git isn't ignoring.
 - **`.env` files**, up to 1 MB each, anywhere in the checkout. [Turn them off](/docs/secrets#choose-what-is-copied) to keep them on your laptop.
 
+Uploads past 1 MB or 1 second show a progress bar (`-v` adds size and commits) and resume if the connection drops or you cancel. On a large first sync from your laptop, repose sends the tip first and uploads older history in the background.
+
 ## What doesn't
 
 - Other gitignored files: build output, caches, local databases.

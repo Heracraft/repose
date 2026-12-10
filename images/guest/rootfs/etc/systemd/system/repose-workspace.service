@@ -1,0 +1,17 @@
+[Unit]
+Description=repose: workspace daemon (socket-activated)
+Requires=repose-workspace.socket
+After=network.target
+
+[Service]
+Type=simple
+User=dev
+Group=dev
+WorkingDirectory=/home/dev
+Environment=HOME=/home/dev LANG=C.UTF-8
+EnvironmentFile=-/etc/repose/session.env
+EnvironmentFile=-/etc/repose/env
+ExecStart=/usr/local/bin/repose-workspace --mode=hosted --demo=false --socket-fd --addr= --preview-addr= --idle-timeout=30m
+Restart=no
+TimeoutStopSec=10
+SuccessExitStatus=0 15 SIGTERM

@@ -385,12 +385,28 @@ func HostLsCmd(ctx context.Context, e *Env) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	now := time.Now()
 	for _, h := range hosts {
-		if hostExpired(h, time.Now()) {
+		if hostExpired(h, now) {
 			_, _ = fmt.Fprintf(e.Out, "%s: %s\n", h.Name, hostExpiredLine(h.Name))
 		}
 		if h.Locked {
 			_, _ = fmt.Fprintf(e.Out, "%s: %s\n", h.Name, macLockedLine)
+		}
+		if h.UpdateHoldUntil != nil && h.UpdateHoldUntil.After(now) {
+			_, _ = fmt.Fprintf(e.Out, "%s: updates held until %s\n", h.Name, h.UpdateHoldUntil.Local().Format("Mon 2 Jan 15:04 MST"))
+		}
+		if h.LastUpdate != nil && h.LastUpdate.Outcome != "" && h.LastUpdate.Outcome != "updated" {
+			ver := h.LastUpdate.Version
+			if ver == "" {
+				ver = "a release"
+			}
+			switch h.LastUpdate.Outcome {
+			case "rolled_back":
+				_, _ = fmt.Fprintf(e.Out, "%s: rolled back update %s on %s\n", h.Name, ver, h.LastUpdate.At.Local().Format("Mon 2 Jan 15:04 MST"))
+			case "selftest_failed":
+				_, _ = fmt.Fprintf(e.Out, "%s: refused update %s (selftest failed) on %s\n", h.Name, ver, h.LastUpdate.At.Local().Format("Mon 2 Jan 15:04 MST"))
+			}
 		}
 	}
 	return nil

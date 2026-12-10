@@ -136,3 +136,18 @@ func GitHubOwnerOfGitPath(path string) string {
 	}
 	return o
 }
+
+// GitHubRepoOfGitPath is owner/repo from a git-over-HTTPS path at
+// github.com ("/Owner/repo.git/info/refs"), or "".
+func GitHubRepoOfGitPath(path string) string {
+	segs := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if len(segs) < 2 || segs[0] == "" || segs[1] == "" {
+		return ""
+	}
+	repo := strings.TrimSuffix(segs[1], ".git")
+	full := segs[0] + "/" + repo
+	if !ValidGitHubRepo(full) {
+		return ""
+	}
+	return full
+}

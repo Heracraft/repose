@@ -17,23 +17,49 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
 
-// fakeHostd is a hostd that answers `hostd version` with v.
-func fakeHostd(v string) []byte {
-	return []byte("#!/bin/sh\necho \"hostd " + v + "\"\n")
+// fakeHostd is a hostd that answers `hostd version` with v, `hostd
+// status` as the daemon would once this binary runs (version v, connected
+// to the api), and `hostd selftest` with exit 0. behave changes one of
+// those for a broken build.
+func fakeHostd(v string, behave ...string) []byte {
+	conn, selftest := "true", "exit 0"
+	for _, b := range behave {
+		switch b {
+		case "never_connects":
+			conn = "false"
+		case "selftest_fails":
+			selftest = "echo 'no /dev/kvm'; exit 1"
+		case "no_selftest":
+			selftest = "echo usage >&2; exit 2"
+		}
+	}
+	return []byte("#!/bin/sh\ncase \"$1\" in\n" +
+		"version) echo \"hostd " + v + "\" ;;\n" +
+		"status) printf '{\"version\":\"" + v + "\",\"stream_connected\":" + conn + "}\\n' ;;\n" +
+		"selftest) " + selftest + " ;;\n" +
+		"*) exit 2 ;;\nesac\n")
 }
 
 type channel struct {
 	t        *testing.T
 	key      *ecdsa.PrivateKey
 	srv      *httptest.Server
+	mu       sync.Mutex
 	files    map[string][]byte // path -> body
 	releases []map[string]any
 	status   atomic.Int32 // the releases API's answer; 0 is 200
 	listed   atomic.Int32
+}
+
+func (c *channel) setFile(path string, body []byte) {
+	c.mu.Lock()
+	c.files[path] = body
+	c.mu.Unlock()
 }
 
 func newChannel(t *testing.T) *channel {
@@ -51,10 +77,15 @@ func newChannel(t *testing.T) *channel {
 				_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
 				return
 			}
-			_ = json.NewEncoder(w).Encode(c.releases)
+			c.mu.Lock()
+			rels := append([]map[string]any(nil), c.releases...)
+			c.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(rels)
 			return
 		}
+		c.mu.Lock()
 		b, ok := c.files[r.URL.Path]
+		c.mu.Unlock()
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -79,15 +110,15 @@ func (c *channel) pubkeyFile() string {
 
 // release adds hostd-<v> with both binaries and, when manifest, a signed
 // manifest.json, as the CI job publishes it.
-func (c *channel) release(v string, draft, manifest bool, signer *ecdsa.PrivateKey) {
+func (c *channel) release(v string, draft, manifest bool, signer *ecdsa.PrivateKey, behave ...string) {
 	tag := "hostd-" + v
 	base := c.srv.URL + "/download/" + tag + "/"
 	assets := []map[string]any{}
 	sums := map[string]string{}
 	for _, a := range []string{"amd64", "arm64"} {
 		name := "hostd-linux-" + a
-		body := fakeHostd(v)
-		c.files["/download/"+tag+"/"+name] = body
+		body := fakeHostd(v, behave...)
+		c.setFile("/download/"+tag+"/"+name, body)
 		s := sha256.Sum256(body)
 		sums[a] = hex.EncodeToString(s[:])
 		assets = append(assets, map[string]any{"name": name, "browser_download_url": base + name})
@@ -108,20 +139,26 @@ func (c *channel) release(v string, draft, manifest bool, signer *ecdsa.PrivateK
 			},
 			"signature": base64.StdEncoding.EncodeToString(sig),
 		})
-		c.files["/download/"+tag+"/manifest.json"] = m
+		c.setFile("/download/"+tag+"/manifest.json", m)
 		assets = append(assets, map[string]any{"name": "manifest.json", "browser_download_url": base + "manifest.json"})
 	}
+	c.mu.Lock()
 	c.releases = append(c.releases, map[string]any{"tag_name": tag, "draft": draft, "prerelease": false, "assets": assets})
+	c.mu.Unlock()
 }
 
 type host struct {
 	bin, state, restarted, pub string
+	// chanPub is the channel key's public half; "" leaves the host
+	// without one (the releases lookup, as before I-2064).
+	chanPub, hostJSON string
 }
 
 func newHost(t *testing.T, running, pub string) host {
 	t.Helper()
 	dir := t.TempDir()
-	h := host{bin: filepath.Join(dir, "hostd"), state: filepath.Join(dir, "state"), restarted: filepath.Join(dir, "restarted"), pub: pub}
+	h := host{bin: filepath.Join(dir, "hostd"), state: filepath.Join(dir, "state"), restarted: filepath.Join(dir, "restarted"), pub: pub,
+		chanPub: filepath.Join(dir, "no-channel.pub"), hostJSON: filepath.Join(dir, "host.json")}
 	if err := os.WriteFile(h.bin, fakeHostd(running), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +167,12 @@ func newHost(t *testing.T, running, pub string) host {
 
 func (h host) run(t *testing.T, c *channel, args ...string) (string, int) {
 	t.Helper()
+	return h.runEnv(t, c, nil, args...)
+}
+
+// runEnv is run with extra environment, which wins over the defaults.
+func (h host) runEnv(t *testing.T, c *channel, extra []string, args ...string) (string, int) {
+	t.Helper()
 	cmd := exec.Command("bash", append([]string{"host/bin/repose-hostd-update"}, args...)...)
 	cmd.Env = append(os.Environ(),
 		"REPOSE_HOSTD_RELEASES_URL="+c.srv.URL+"/repos/Heracraft/repose/releases?per_page=30",
@@ -137,7 +180,14 @@ func (h host) run(t *testing.T, c *channel, args ...string) (string, int) {
 		"REPOSE_HOSTD_STATE_DIR="+h.state,
 		"REPOSE_RELEASE_PUBKEY_FILE="+h.pub,
 		"REPOSE_HOSTD_RESTART=touch "+h.restarted,
+		"REPOSE_CHANNEL_PUBKEY_FILE="+h.chanPub,
+		"REPOSE_HOSTD_CHANNEL_URL="+c.srv.URL+"/v1/public/hostd-channel",
+		"REPOSE_HOSTD_DOWNLOAD_BASE="+c.srv.URL+"/download",
+		"REPOSE_HOSTD_HOST_JSON="+h.hostJSON,
+		"REPOSE_HOSTD_HEALTH_WAIT=2",
+		"REPOSE_HOSTD_HEALTH_INTERVAL=0.1",
 	)
+	cmd.Env = append(cmd.Env, extra...)
 	out, err := cmd.CombinedOutput()
 	code := 0
 	if ee, ok := err.(*exec.ExitError); ok {

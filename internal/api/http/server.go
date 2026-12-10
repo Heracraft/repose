@@ -32,6 +32,7 @@ import (
 	"github.com/heracraft/repose/internal/api/config"
 	"github.com/heracraft/repose/internal/api/connectors"
 	"github.com/heracraft/repose/internal/api/events"
+	"github.com/heracraft/repose/internal/api/hostupdate"
 	"github.com/heracraft/repose/internal/api/metrics"
 	"github.com/heracraft/repose/internal/api/notify"
 	"github.com/heracraft/repose/internal/api/ops"
@@ -49,6 +50,7 @@ import (
 	"github.com/heracraft/repose/internal/db"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/obs"
+	"github.com/heracraft/repose/internal/previewtoken"
 )
 
 // Gateway is what POST /certs tells the CLI about the SSH gateway.
@@ -86,6 +88,10 @@ type Deps struct {
 	Connectors  *connectors.Service
 	Triggers    *triggers.Store
 	TriggerPush func(ctx context.Context, projectID uuid.UUID)
+	// HostUpdates is the rollout channel and the owners' update holds
+	// (DECISIONS I-2064, I-2066); nil answers the channel 404 and a hold
+	// `internal`.
+	HostUpdates *hostupdate.Service
 	// Tokens is the api's own bearers (DECISIONS I-1314); nil refuses
 	// every `rpt_` token as invalid and answers the token routes 500.
 	Tokens   *tokens.Store
@@ -152,6 +158,16 @@ type Deps struct {
 	// nil makes POST /projects/{id}/browser/view answer `unavailable`,
 	// which is what an api with no VIEW_RELAY_ADDR does.
 	ViewRelay ViewDialer
+	// WorkspaceRelay dials the edge's relay to a guest's workspace Unix socket
+	// (DECISIONS I-2083); nil makes workspace routes answer 503
+	// workspace_unavailable.
+	WorkspaceRelay WorkspaceDialer
+	// PreviewOrigin is PREVIEW_ORIGIN (e.g. https://preview.repose.run,
+	// trailing slash trimmed) and PreviewSigner signs Option A1 preview
+	// tokens (DECISIONS I-2087). Either unset makes preview minting answer
+	// 503 preview_unconfigured.
+	PreviewOrigin string
+	PreviewSigner *previewtoken.Signer
 	// WebhookRoutes is a project's public webhook routes (DECISIONS
 	// I-1110): the `repose webhooks` routes and the table the edge syncs.
 	// nil makes every one of them answer 500, which is what a test that
@@ -171,6 +187,12 @@ type Deps struct {
 // relay, and so nothing but the stream handler depends on the transport.
 type ViewDialer interface {
 	Dial(ctx context.Context, projectID, login, guestIP string) (net.Conn, error)
+}
+
+// WorkspaceDialer is internal/api/edge's DialWorkspace, opening a relayed
+// connection to a project's guest workspace Unix socket (DECISIONS I-2083).
+type WorkspaceDialer interface {
+	DialWorkspace(ctx context.Context, projectID, login, guestIP string) (net.Conn, error)
 }
 
 // Waker is internal/api/resting's Wake, the api's only way to resume a
@@ -265,13 +287,14 @@ type Server struct {
 	// viewConns bounds the stream route, which is the one route a cookie
 	// authenticates: `authed`'s per-user buckets never run there
 	// (viewlimit.go).
-	viewConns *viewLimiter
-	sessions  *sessionTracker
-	seats     seatsCache // GET /public/seats, a minute old at most
-	ready     bool
-	waiters   opWaiters   // held op reads (I-236)
-	draining  atomic.Bool // SetReady(false): held op reads answer now
-	mu        sync.Mutex
+	viewConns     *viewLimiter
+	wsStreamFails *workspaceFailLimiter
+	sessions      *sessionTracker
+	seats         seatsCache // GET /public/seats, a minute old at most
+	ready         bool
+	waiters       opWaiters   // held op reads (I-236)
+	draining      atomic.Bool // SetReady(false): held op reads answer now
+	mu            sync.Mutex
 }
 
 // New builds the server and registers every route.
@@ -291,8 +314,9 @@ func New(d Deps) *Server {
 	}
 	s := &Server{d: d, user: http.NewServeMux(), internal: http.NewServeMux(),
 		general: ratelimit.New(lim.General), reads: ratelimit.New(lim.Reads), certs: ratelimit.New(lim.Certs), cfg: ratelimit.New(lim.Config), replies: ratelimit.New(ReplyLinkRate), tests: ratelimit.New(NotifyTestRate), views: ratelimit.NewPerHour(ViewMintRate),
-		viewConns: newViewLimiter(viewMaxPerSource, viewMaxStreams, nil),
-		sessions:  newSessionTracker(d.Pool)}
+		viewConns:     newViewLimiter(viewMaxPerSource, viewMaxStreams, nil),
+		wsStreamFails: newWorkspaceFailLimiter(workspaceFailMaxPerMin, workspaceFailWindow, workspaceFailMaxEntries, nil),
+		sessions:      newSessionTracker(d.Pool)}
 	s.registerUserRoutes()
 	s.registerInternalRoutes()
 	s.route(s.user, "GET /v1/notify/unsubscribe", s.unsubscribeGet)
@@ -393,11 +417,11 @@ func statusOf(code string) int {
 	// answers it by minting another; view_busy and view_budget are 409
 	// because nothing the user can resend fixes them now; view_capacity
 	// and unavailable are 503, the api's word for "not now".
-	case "view_expired":
+	case "view_expired", "workspace_expired":
 		return http.StatusUnauthorized
-	case "view_busy", "view_budget", "nix_config_retired", "menu_stale", "github_not_connected":
+	case "view_busy", "view_budget", "nix_config_retired", "menu_stale", "github_not_connected", "machine_not_running", "workspace_busy":
 		return http.StatusConflict
-	case "view_capacity", "unavailable":
+	case "view_capacity", "unavailable", "workspace_unavailable", "workspace_capacity", "preview_unconfigured":
 		return http.StatusServiceUnavailable
 	case "rate_limited":
 		return http.StatusTooManyRequests
@@ -504,6 +528,12 @@ func (w *statusWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// Unwrap lets http.ResponseController reach the underlying ResponseWriter
+// (for example, to clear write deadlines on long-lived SSE streams).
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // corsAllowedHeaders and corsAllowedMethods cover every header and verb the
@@ -735,6 +765,7 @@ func (s *Server) SweepLimiters() {
 	s.tests.Sweep(10 * time.Minute)
 	s.views.Sweep(2 * time.Hour) // the bucket refills over an hour
 	s.viewConns.sweep()
+	s.wsStreamFails.sweep()
 }
 
 // --- health -------------------------------------------------------------

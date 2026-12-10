@@ -273,10 +273,10 @@ func TestGitHubRelayRefusalReadsInGit(t *testing.T) {
 	}
 	b, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") || !strings.Contains(string(b), "repose-ask --grant github") {
+	if resp.StatusCode != http.StatusForbidden || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") || !strings.Contains(string(b), "repose-ask --grant github --scope repo:edit:acme/app") {
 		t.Fatalf("refusal: %d %s %q", resp.StatusCode, resp.Header.Get("Content-Type"), b)
 	}
-	// gh reads a JSON message from the API host.
+	// gh reads a JSON message from the API host, naming the exact repo scope (I-2088).
 	resp, err = c.Get("https://api.github.com/repos/acme/app")
 	if err != nil {
 		t.Fatal(err)
@@ -284,7 +284,7 @@ func TestGitHubRelayRefusalReadsInGit(t *testing.T) {
 	var m map[string]string
 	_ = json.NewDecoder(resp.Body).Decode(&m)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusForbidden || m["error"] != cn.ErrGrantEnded || m["message"] == "" {
+	if resp.StatusCode != http.StatusForbidden || m["error"] != cn.ErrGrantEnded || !strings.Contains(m["message"], "repose-ask --grant github --scope repo:edit:acme/app") {
 		t.Fatalf("api refusal: %d %v", resp.StatusCode, m)
 	}
 }

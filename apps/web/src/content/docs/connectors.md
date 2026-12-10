@@ -52,9 +52,10 @@ $ repose-ask --grant coolify "deploy the fix for issue 812"
 
 - You get the question on your channels: connector, scope, project, how long, and the agent's reason. **Grant** or **Deny** with one tap.
 - **Deny** answers that one question. Tell the agent to try again, and its next ask reaches you at once.
+- You answer a grant ask with **Grant** or **Deny** only. A "go ahead" you type to the agent leaves the ask open.
 - Agents on one machine can ask you for 5 grants a minute. You never see a sixth: `repose-ask` prints how many seconds to wait and exits 9.
 - A grant lasts 1 hour by default, 24 hours at most.
-- Agents ask for the narrowest scope a step needs, like `pages:edit,dns:edit:example.com`, and ask again to widen. Each connector's page lists its scopes.
+- Agents ask for the narrowest scope a step needs, like `repo:edit:owner/repo` or `pages:edit,dns:edit:example.com`, and ask again to widen. Each connector's page lists its scopes.
 - Cloud `editor` scopes can spend money and delete across the account, so they are approved on the dashboard only.
 - The agent can use the connector from its next call. No restart.
 

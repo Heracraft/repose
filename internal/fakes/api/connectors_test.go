@@ -60,6 +60,26 @@ func TestFakeConnectorRefusalsMirrorTheAPI(t *testing.T) {
 	}
 }
 
+// TestFakeGrantAskSurvivesATerminalClose (I-2068): as guestd, the fake
+// refuses to close a grant question as answered in the terminal, and the
+// question stays pending.
+func TestFakeGrantAskSurvivesATerminalClose(t *testing.T) {
+	f := New(Options{})
+	defer f.Close()
+	p, _ := f.CreateProject("cn-t", "large")
+	want(t, call(t, f, "POST", "/v1/me/connectors", tok, map[string]any{"kind": "grafana", "inputs": map[string]string{"url": "https://g.example.com", "viewer_service_account_id": "1"}, "token": "t"}), 201)
+	q, err := f.AddGrantQuestion(p.ID, "claude", "grafana", "", 0, "look at the alert", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.CloseQuestion(q.ID, "cancelled", "terminal"); err == nil {
+		t.Fatal("a terminal close of a grant question was taken")
+	}
+	if got := f.Questions()[0]; got.State != "pending" {
+		t.Fatalf("grant question after a terminal close = %q, want pending", got.State)
+	}
+}
+
 func TestFakeGrantOneTapUnlessConfirm(t *testing.T) {
 	f := New(Options{})
 	defer f.Close()

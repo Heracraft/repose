@@ -114,7 +114,7 @@ repose-ask --options yes,no "Drop the legacy sessions table?"
 - A button in ntfy, Google Chat or Slack, or a link in the email.
 - The dashboard's **Questions** page, which a browser notification opens.
 - `repose questions` and `repose reply` on your laptop.
-- Anything you type to that agent in its terminal.
+- Anything you type to that agent in its terminal. You still tap **Grant** or **Deny** to answer a [grant](/docs/connectors#grants) ask.
 
 The first answer wins.
 

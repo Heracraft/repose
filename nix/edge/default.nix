@@ -87,6 +87,24 @@ in
       description = "The address Let's Encrypt sends expiry warnings to for the webhook certificate. Empty asks for none.";
     };
 
+    previewHost = lib.mkOption {
+      type = lib.types.str;
+      default = "preview.repose.run";
+      description = "The public hostname for Option A1 isolated app previews (DECISIONS I-2087). Its certificate is issued by Let's Encrypt over TLS-ALPN-01 alongside webhookHost on :443. Empty switches isolated previews off.";
+    };
+
+    previewSigningKeyFile = lib.mkOption {
+      type = lib.types.str;
+      default = "${stateDir}/preview.key";
+      description = "Path to the shared HMAC-SHA256 key file (mode 0640 root:repose-edge) used to verify preview tokens. When absent the gateway starts cleanly and serves 503 on previewHost.";
+    };
+
+    previewFrameAncestors = lib.mkOption {
+      type = lib.types.str;
+      default = "https://repose.run https://www.repose.run";
+      description = "Space-separated CSP frame-ancestors origins allowed to embed isolated app previews.";
+    };
+
     apiUrl = lib.mkOption {
       type = lib.types.str;
       default = "https://${cfg.controlWgAddress}:8444";
@@ -528,12 +546,17 @@ in
         PREVIEW_LISTEN = ":443";
         PREVIEW_TLS_CERT = "${tlsDir}/wildcard.crt";
         PREVIEW_TLS_KEY = "${tlsDir}/wildcard.key";
-        # Webhook deliveries on the same :443, by SNI and Host
-        # (DECISIONS I-1110). The ACME cache is under StateDirectory
-        # and not stateDir, which is read-only to this unit.
+        # Webhook deliveries and Option A1 isolated previews on the same
+        # :443, by SNI and Host (DECISIONS I-1110, I-2087). The ACME cache
+        # is under StateDirectory and not stateDir, which is read-only to
+        # this unit. Missing preview.key leaves previews fail-closed (503)
+        # without blocking gateway startup.
         WEBHOOK_HOST = cfg.webhookHost;
         WEBHOOK_ACME_CACHE = "/var/lib/repose-gateway/acme";
         WEBHOOK_ACME_EMAIL = cfg.webhookAcmeEmail;
+        PREVIEW_HOST = cfg.previewHost;
+        PREVIEW_SIGNING_KEY_FILE = cfg.previewSigningKeyFile;
+        PREVIEW_FRAME_ANCESTORS = cfg.previewFrameAncestors;
       };
       serviceConfig = {
         ExecStart = "${cfg.gatewayPackage}/bin/gateway serve";

@@ -143,6 +143,11 @@ type Options struct {
 	// and its vCPUs (I-1640) whatever class the api sends, free page reporting
 	// is on, and guests.slice holds all but the owned reserve (I-1628).
 	OwnedHost bool
+	// UpdateStateDir is repose-hostd-update's state directory on an owned
+	// host (DECISIONS I-2063, I-2066); "" is the platform's: the Linux
+	// updater's /var/lib/repose/hostd-update, a Mac's <install>/update
+	// beside the state directory. Unused on a host repose runs.
+	UpdateStateDir string
 	// OwnedVCPUs is how many vCPUs an owned host's guests boot with; 0
 	// is the rule ownedVCPUs applies (I-1640). Never more than the host's.
 	OwnedVCPUs uint
@@ -450,6 +455,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	nested := o.OwnedHost && hostinfo.UnderHypervisor()
 	cfg := guest.Config{
 		HostID: id.Host.HostID, GuestsDir: o.GuestsDir, GuestCIDR: id.Host.GuestCIDR, TotalMemBytes: total,
+		Version: o.Version, UpdateStateDir: updateStateDir(o),
 		MaxOps: o.MaxOps, MaxBuilds: o.MaxBuilds, StoreExport: o.StoreExport, VirtiofsUser: o.VirtiofsUser,
 		VirtiofsSocketWait: 10 * time.Second,
 		GuestUser:          o.GuestUser,
@@ -949,4 +955,19 @@ func ownedVCPUs(flag uint, host uint32, nested bool) uint32 {
 		return min(guest.OwnedNestedVCPUs, host)
 	}
 	return host
+}
+
+// updateStateDir is where repose-hostd-update keeps its state on an owned
+// host, "" on a host repose runs (DECISIONS I-2063).
+func updateStateDir(o Options) string {
+	if !o.OwnedHost {
+		return ""
+	}
+	if o.UpdateStateDir != "" {
+		return o.UpdateStateDir
+	}
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(filepath.Dir(o.StateDir), "update")
+	}
+	return "/var/lib/repose/hostd-update"
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,7 +37,28 @@ type progress struct {
 	frame      int
 	stop       chan struct{}
 	stopped    chan struct{}
+
+	// Upload progress bar state (DECISIONS I-2084). Shown on a terminal
+	// only when the payload is at least uploadBarMinBytes or the upload
+	// has been running for uploadBarDelay, so small fast syncs stay a
+	// plain spinner.
+	barDone     int64
+	barTotal    int64
+	barShown    bool
+	barStart    time.Time
+	barLastDraw time.Time
+	barLastPct  int
 }
+
+// uploadBarMinBytes and uploadBarDelay decide when the upload progress
+// bar replaces the plain spinner (DECISIONS I-2084). Variables so tests
+// can exercise both thresholds without waiting or writing a megabyte.
+var (
+	uploadBarMinBytes int64 = 1 << 20
+	uploadBarDelay          = time.Second
+)
+
+const uploadBarWidth = 20
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
@@ -93,6 +115,7 @@ func (p *progress) phase(label, done string, announce bool) {
 	p.End()
 	p.mu.Lock()
 	p.label, p.done, p.phaseStart = label, done, p.now()
+	p.resetBarLocked()
 	if !p.tty {
 		if announce {
 			_, _ = fmt.Fprintf(p.w, "%s...\n", label)
@@ -122,6 +145,9 @@ func (p *progress) phase(label, done string, announce bool) {
 			case <-t.C:
 				p.mu.Lock()
 				p.frame++
+				if p.barTotal > 0 && !p.barShown && p.now().Sub(p.barStart) >= uploadBarDelay {
+					p.barShown = true
+				}
 				p.drawLocked()
 				p.mu.Unlock()
 			}
@@ -142,7 +168,12 @@ func (p *progress) beat(stop, stopped chan struct{}, every time.Duration) {
 		case <-t.C:
 			p.mu.Lock()
 			if p.label != "" {
-				_, _ = fmt.Fprintf(p.w, "%s... %s\n", p.label, fmtElapsed(p.now().Sub(p.phaseStart)))
+				if p.barTotal > 0 && (p.barShown || p.barTotal >= uploadBarMinBytes || p.now().Sub(p.barStart) >= uploadBarDelay) {
+					p.barShown = true
+					_, _ = fmt.Fprintf(p.w, "%s... %d%% (%s)\n", p.label, p.barPctLocked(), fmtElapsed(p.now().Sub(p.phaseStart)))
+				} else {
+					_, _ = fmt.Fprintf(p.w, "%s... %s\n", p.label, fmtElapsed(p.now().Sub(p.phaseStart)))
+				}
 			}
 			p.mu.Unlock()
 		}
@@ -165,6 +196,90 @@ func (p *progress) Relabel(label, done string) {
 	if p.tty {
 		p.drawLocked()
 	}
+}
+
+// StartUpload attaches an upload byte bar to the running phase
+// (DECISIONS I-2084). A payload below uploadBarMinBytes keeps the plain
+// spinner until uploadBarDelay elapses.
+func (p *progress) StartUpload(total int64) {
+	if p == nil || total <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.barDone = 0
+	p.barTotal = total
+	p.barStart = p.now()
+	p.barLastPct = -1
+	p.barShown = total >= uploadBarMinBytes
+	if p.tty && p.label != "" && p.barShown {
+		p.drawLocked()
+	}
+}
+
+// SetUpload advances the upload bar to done bytes (clamped to total).
+func (p *progress) SetUpload(done int64) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.barTotal <= 0 {
+		return
+	}
+	if done < 0 {
+		done = 0
+	}
+	if done > p.barTotal {
+		done = p.barTotal
+	}
+	p.barDone = done
+	now := p.now()
+	if !p.barShown && (p.barTotal >= uploadBarMinBytes || now.Sub(p.barStart) >= uploadBarDelay) {
+		p.barShown = true
+	}
+	if p.tty && p.label != "" && p.barShown {
+		pct := p.barPctLocked()
+		if pct != p.barLastPct || now.Sub(p.barLastDraw) >= 80*time.Millisecond {
+			p.drawLocked()
+		}
+	}
+}
+
+// ClearUpload removes the bar from the running phase (back to the plain
+// spinner).
+func (p *progress) ClearUpload() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	wasShown := p.barShown
+	p.resetBarLocked()
+	if wasShown && p.tty && p.label != "" {
+		p.drawLocked()
+	}
+}
+
+func (p *progress) resetBarLocked() {
+	p.barDone = 0
+	p.barTotal = 0
+	p.barShown = false
+	p.barLastPct = -1
+}
+
+func (p *progress) barPctLocked() int {
+	if p.barTotal <= 0 {
+		return 0
+	}
+	pct := int((p.barDone * 100) / p.barTotal)
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
 }
 
 // busy reports whether a phase is running.
@@ -194,6 +309,7 @@ func (p *progress) End() {
 		_, _ = fmt.Fprintf(p.w, "✓ %s  %s\n", p.done, fmtElapsed(p.now().Sub(p.phaseStart)))
 	}
 	p.label, p.done = "", ""
+	p.resetBarLocked()
 }
 
 // Done ends the current phase and prints a ✓ line for a step that ran
@@ -219,6 +335,7 @@ func (p *progress) Fail() {
 	defer p.mu.Unlock()
 	p.clearLocked()
 	p.label, p.done = "", ""
+	p.resetBarLocked()
 }
 
 // Total is the time since the command started.
@@ -261,6 +378,16 @@ func (p *progress) drawLocked() {
 		return
 	}
 	frame := spinnerFrames[p.frame%len(spinnerFrames)]
+	if p.barShown && p.barTotal > 0 {
+		pct := p.barPctLocked()
+		filled := (pct * uploadBarWidth) / 100
+		bar := strings.Repeat("█", filled) + strings.Repeat("░", uploadBarWidth-filled)
+		p.barLastPct = pct
+		p.barLastDraw = p.now()
+		_, _ = fmt.Fprintf(p.w, "\r\033[K%s %s  [%s] %3d%%  %s", frame, p.label, bar, pct, fmtElapsed(p.now().Sub(p.phaseStart)))
+		p.drawn = true
+		return
+	}
 	_, _ = fmt.Fprintf(p.w, "\r\033[K%s %s  %s", frame, p.label, fmtElapsed(p.now().Sub(p.phaseStart)))
 	p.drawn = true
 }

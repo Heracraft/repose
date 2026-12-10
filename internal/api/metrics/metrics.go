@@ -33,9 +33,19 @@ type M struct {
 	// mini switched off at night is not an incident the owner can act on.
 	// Nothing alerts on this one; it is the number that says how many
 	// machines joined from outside.
-	OwnedHosts    *prometheus.GaugeVec
-	Projects      *prometheus.GaugeVec
-	ScheduleTotal *prometheus.CounterVec
+	OwnedHosts *prometheus.GaugeVec
+	// OwnedHostsByHostdVersion counts owned hosts by the hostd version
+	// their last Hello named (DECISIONS I-2065): the rollout's progress,
+	// which `repose-admin rollout show` also prints. A version a host
+	// stopped running drops out at the next refresh.
+	OwnedHostsByHostdVersion *prometheus.GaugeVec
+	// HostdUpdatesRefusedTotal counts the installs an owned host's
+	// updater refused, by result: rolled_back (the new hostd did not
+	// reconnect) or selftest_failed (DECISIONS I-2063). The
+	// HostdUpdateRefused alert reads it.
+	HostdUpdatesRefusedTotal *prometheus.CounterVec
+	Projects                 *prometheus.GaugeVec
+	ScheduleTotal            *prometheus.CounterVec
 	// RestingWakeTotal counts the wakes the api asked for, by reason and
 	// result (DECISIONS I-818, I-822). `result` is `woken` (the machine
 	// was frozen and came back), `awake` (nothing to do) or `failed`.
@@ -201,6 +211,8 @@ func New(reg prometheus.Registerer) *M {
 		RequestDuration:              prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "repose_api_request_duration_seconds", Help: "HTTP request latency by route.", Buckets: prometheus.DefBuckets}, []string{"route"}),
 		Hosts:                        prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "repose_api_hosts", Help: "Hosts by state."}, []string{"state"}),
 		HostState:                    prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "repose_api_host_state", Help: "1 for the state each host row is in, 0 for its other states (I-786)."}, []string{"host_id", "state"}),
+		OwnedHostsByHostdVersion:     prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "repose_api_owned_hosts_by_hostd_version", Help: "Owned hosts by the hostd version their last Hello named (I-2065)."}, []string{"version"}),
+		HostdUpdatesRefusedTotal:     prometheus.NewCounterVec(prometheus.CounterOpts{Name: "repose_api_hostd_updates_refused_total", Help: "hostd installs an owned host's updater refused, by result: rolled_back, selftest_failed (I-2063)."}, []string{"result"}),
 		OwnedHosts:                   prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "repose_api_owned_hosts", Help: "Hosts users own, by state (I-1366); the fleet's own are in repose_api_hosts."}, []string{"state"}),
 		Projects:                     prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "repose_api_projects", Help: "Projects by state and class."}, []string{"state", "class"}),
 		ScheduleTotal:                prometheus.NewCounterVec(prometheus.CounterOpts{Name: "repose_api_schedule_total", Help: "Placement attempts by result."}, []string{"result"}),
@@ -282,7 +294,7 @@ func New(reg prometheus.Registerer) *M {
 		m.GRPCStreams, m.OpsTotal, m.OpsOpen, m.BuildDuration, m.SecretsOpsTotal, m.CommandsTotal, m.SamplesTotal, m.EventsTotal,
 		m.HostWarningsTotal, m.HostReportsRefused, m.SamplesFailed, m.EgressAlertProjects, m.BillingGapMinutes, m.KeyVaultErrorsTotal,
 		m.PartitionDropFailTotal, m.AbuseStopsTotal, m.AbuseHeldProjects, m.AbuseBusyUnattendedProjects,
-		m.OwnedHosts, m.SeatsTotal, m.SeatsHeld, m.WaitlistWaiting, m.WaitlistJoinedTotal, m.WaitlistInvitedTotal, m.WaitlistConvertedTotal, m.WaitlistExpiredTotal,
+		m.OwnedHosts, m.OwnedHostsByHostdVersion, m.HostdUpdatesRefusedTotal, m.SeatsTotal, m.SeatsHeld, m.WaitlistWaiting, m.WaitlistJoinedTotal, m.WaitlistInvitedTotal, m.WaitlistConvertedTotal, m.WaitlistExpiredTotal,
 		m.GuestResumesPending, m.GuestResumesTotal, m.RestingWakeTotal,
 		m.RestingCandidates, m.RestingCandidateMinutesTotal, m.BrowserViewsTotal)
 	return m
