@@ -28,6 +28,11 @@ describe('eventKind', () => {
 			tone: 'neutral',
 			group: 'agent'
 		});
+		expect(eventKind('agent_not_prompted', 'agy')).toEqual({
+			label: 'message not delivered',
+			tone: 'attention',
+			group: 'agent'
+		});
 	});
 	it('puts an agent error in the error group', () => {
 		expect(eventKind('error', 'claude')).toEqual({ label: 'error', tone: 'error', group: 'error' });
@@ -104,6 +109,7 @@ describe('EVENT_FILTERS', () => {
 			[
 				'agent_done',
 				'agent_message',
+				'agent_not_prompted',
 				'agent_prompted',
 				'agent_question',
 				'completed',

@@ -1,7 +1,10 @@
 package sample
 
 import (
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/heracraft/repose/internal/multiplexer"
 )
@@ -43,6 +46,13 @@ type RelayAgent struct {
 	SessionID string
 	// Trigger marks a window that holds a trigger's own run (I-1356).
 	Trigger bool
+	// Local-only context (I-2090): returned on the local hook socket's
+	// agents_list so peers tell sessions apart without guessing. Never
+	// logged, persisted, or sent off the guest.
+	Dir    string
+	Branch string
+	Pane   string
+	InMode bool
 }
 
 // RelayAgents lists the guest's agents: windows by name, then the
@@ -50,8 +60,8 @@ type RelayAgent struct {
 func (w *Watcher) RelayAgents() []RelayAgent {
 	runs := w.triggerRuns() // before the lock, never under it
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	var out []RelayAgent
+	var cwds []string
 	names := make([]string, 0, len(w.windows))
 	for name := range w.windows {
 		names = append(names, name)
@@ -65,11 +75,12 @@ func (w *Watcher) RelayAgents() []RelayAgent {
 		p := w.windowProc(name, ws)
 		a := RelayAgent{Proc: ws.agentID, ID: p.GetAgentId(), Agent: ws.agent, Window: name,
 			Terminal: multiplexer.Tmux, State: ws.state, Reach: ReachTyped, Trigger: runs[name],
-			SessionID: w.hooks[name].Session}
+			SessionID: w.hooks[name].Session, Pane: ws.paneID, InMode: ws.inMode}
 		if ws.source == multiplexer.Herdr {
 			a.Terminal, a.Reach = multiplexer.Herdr, ReachNone
 		}
 		out = append(out, a)
+		cwds = append(cwds, ws.cwd)
 	}
 	ids := make([]string, 0, len(w.agents))
 	for id := range w.agents {
@@ -84,8 +95,92 @@ func (w *Watcher) RelayAgents() []RelayAgent {
 			a.Reach = ReachInbox
 		}
 		out = append(out, a)
+		cwds = append(cwds, "")
+	}
+	procRoot := w.paths.Proc()
+	w.mu.Unlock()
+
+	for i := range out {
+		out[i].Dir, out[i].Branch = localAgentContext(cwds[i], procRoot, out[i].Proc)
 	}
 	return out
+}
+
+// localAgentContext derives the short directory label and git branch for
+// one local agent from its tmux cwd (or /proc/<pid>/cwd when absent) and
+// .git/HEAD (supporting linked worktrees). Pure filesystem reads, no git
+// subprocess fork; never logged or sent off-guest (I-2090).
+func localAgentContext(cwd, procRoot, proc string) (dir, branch string) {
+	if cwd == "" && proc != "" && procRoot != "" {
+		if pid, _, ok := strings.Cut(proc, ":"); ok && pid != "" {
+			if target, err := os.Readlink(filepath.Join(procRoot, pid, "cwd")); err == nil {
+				cwd = target
+			}
+		}
+	}
+	cwd = filepath.Clean(strings.TrimSpace(cwd))
+	if cwd == "" || cwd == "." {
+		return "", ""
+	}
+	dir = shortDir(cwd)
+	branch = gitBranchAt(cwd)
+	return dir, branch
+}
+
+func shortDir(cwd string) string {
+	const devHome = "/home/dev"
+	if cwd == devHome {
+		return "."
+	}
+	if rel, ok := strings.CutPrefix(cwd, devHome+"/"); ok && rel != "" {
+		return rel
+	}
+	return filepath.Base(cwd)
+}
+
+func gitBranchAt(cwd string) string {
+	dir := cwd
+	for range 8 {
+		dotGit := filepath.Join(dir, ".git")
+		fi, err := os.Stat(dotGit)
+		if err == nil {
+			gitDir := dotGit
+			if !fi.IsDir() {
+				b, err := os.ReadFile(dotGit)
+				if err != nil {
+					return ""
+				}
+				line := strings.TrimSpace(string(b))
+				rest, ok := strings.CutPrefix(line, "gitdir:")
+				if !ok {
+					return ""
+				}
+				gitDir = strings.TrimSpace(rest)
+				if !filepath.IsAbs(gitDir) {
+					gitDir = filepath.Join(dir, gitDir)
+				}
+			}
+			headBytes, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+			if err != nil {
+				return ""
+			}
+			head := strings.TrimSpace(string(headBytes))
+			if ref, ok := strings.CutPrefix(head, "ref:"); ok {
+				ref = strings.TrimSpace(ref)
+				return strings.TrimPrefix(ref, "refs/heads/")
+			}
+			if len(head) >= 8 {
+				return head[:8]
+			}
+			return head
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || dir == "/home/dev" {
+			break
+		}
+		dir = parent
+	}
+	return ""
 }
 
 // PendingSayFrom is the sender of the message waiting on a window, and

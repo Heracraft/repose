@@ -46,7 +46,10 @@ var (
 	SenderPerMinute = 30
 	// MailboxCap and EventTTL bound a sender's mailbox.
 	MailboxCap = 64
-	EventTTL   = 30 * time.Minute
+	// TargetQueueCap bounds outbound messages queued per target while it is
+	// busy or in tmux copy-mode (I-2090).
+	TargetQueueCap = 16
+	EventTTL       = 30 * time.Minute
 	// WakeAfter is how long an event waits for an agent_wait before the
 	// waker brings it to its sender; WakeRetry is how long an offered
 	// wake waits for the sender's prompt before it is offered again.
@@ -78,6 +81,7 @@ const (
 	CodePair       = "pair_budget"
 	CodeRate       = "rate"
 	CodeBusy       = "busy"
+	CodeQueueFull  = "queue_full"
 	CodeAtDialog   = sample.CodeAtDialog
 	CodeNoReach    = "no_reach"
 	CodeReplaced   = "replaced"
@@ -98,16 +102,22 @@ const (
 	KindTimeout      = "timeout"
 )
 
-// Refusal is an answer the caller reads: a code and one plain sentence.
+// Refusal is an answer the caller reads: a code, one plain sentence, and
+// an optional self-correcting recovery hint (I-2090).
 type Refusal struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	Hint    string `json:"hint,omitempty"`
 }
 
 func (r *Refusal) Error() string { return r.Message }
 
 func refuse(code, format string, args ...any) error {
 	return &Refusal{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+func refuseHint(code, hint, format string, args ...any) error {
+	return &Refusal{Code: code, Message: fmt.Sprintf(format, args...), Hint: hint}
 }
 
 // AsRefusal turns any error into the refusal the caller is shown.
@@ -147,48 +157,71 @@ type Config struct {
 	Log  *slog.Logger
 }
 
-// Agent is one row of agents_list.
+// Agent is one row of agents_list. Dir, Branch and Pane are local-only
+// context read in guestd memory and never logged or sent off-guest (I-2090).
 type Agent struct {
 	ID       string `json:"id"`
 	Agent    string `json:"agent"`
 	Name     string `json:"name"`
+	Dir      string `json:"dir,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	Pane     string `json:"pane,omitempty"`
 	Terminal string `json:"terminal"`
 	State    string `json:"state"`
 	Reach    string `json:"reach"`
 	CanSend  bool   `json:"can_send"`
+	Queued   int    `json:"queued,omitempty"`
+	Unread   int    `json:"unread,omitempty"`
 	Self     bool   `json:"self,omitempty"`
 }
 
 // SendRequest is agent_send.
 type SendRequest struct {
-	To    string `json:"to"`
-	Text  string `json:"text"`
-	MsgID string `json:"msg_id,omitempty"`
+	To      string `json:"to"`
+	Text    string `json:"text"`
+	MsgID   string `json:"msg_id,omitempty"`
+	ReplyTo string `json:"reply_to,omitempty"`
 }
 
 // SendResult is agent_send's answer.
 type SendResult struct {
-	MsgID string `json:"msg_id"`
-	To    string `json:"to"`
-	State string `json:"state"`
+	MsgID         string `json:"msg_id"`
+	To            string `json:"to"`
+	ToName        string `json:"to_name,omitempty"`
+	State         string `json:"state"`
+	TargetState   string `json:"target_state,omitempty"`
+	QueuePosition int    `json:"queue_position,omitempty"`
+	Hint          string `json:"hint,omitempty"`
 }
 
 // WaitRequest is agent_wait.
 type WaitRequest struct {
 	From     string `json:"from,omitempty"`
 	TimeoutS int    `json:"timeout_s,omitempty"`
+	Block    *bool  `json:"block,omitempty"`
+}
+
+// PeerStatus summarises one peer the caller is waiting on when agent_wait
+// returns timeout (I-2090).
+type PeerStatus struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	State  string `json:"state"`
+	Queued int    `json:"queued,omitempty"`
 }
 
 // Event is one thing a sender hears.
 type Event struct {
-	Kind     string `json:"kind"`
-	From     string `json:"from"`
-	FromName string `json:"from_name"`
-	MsgID    string `json:"msg_id,omitempty"`
-	ReplyTo  string `json:"reply_to,omitempty"`
-	Text     string `json:"text,omitempty"`
-	Summary  string `json:"summary,omitempty"`
-	Message  string `json:"message,omitempty"`
+	Kind      string       `json:"kind"`
+	From      string       `json:"from"`
+	FromName  string       `json:"from_name"`
+	MsgID     string       `json:"msg_id,omitempty"`
+	ReplyTo   string       `json:"reply_to,omitempty"`
+	Text      string       `json:"text,omitempty"`
+	Summary   string       `json:"summary,omitempty"`
+	Message   string       `json:"message,omitempty"`
+	WaitingOn []PeerStatus `json:"waiting_on,omitempty"`
+	Hint      string       `json:"hint,omitempty"`
 
 	at time.Time
 	// hop is a message's place in its chain; whoever takes the message
@@ -217,16 +250,39 @@ type sub struct {
 	key, msgID string
 }
 
+// queuedSend is one outbound relay message waiting in a target's FIFO queue
+// while the target works, has a pending say, or is in tmux copy-mode (I-2090).
+// Kept in guestd memory only; never written to disk or logged.
+type queuedSend struct {
+	from, to   string // keys
+	fromID     string
+	fromName   string
+	fromShort  string
+	toID       string
+	toName     string
+	msgID      string
+	replyTo    string
+	text       string
+	hop        int
+	idKey      string
+	at         time.Time
+}
+
 // pend is a send say holds: typed later at its target's turn end, or
 // dropped.
 type pend struct {
 	from, to   string // keys
+	fromID     string
 	fromName   string
+	fromShort  string
 	toID       string
 	msgID      string
+	replyTo    string
+	text       string
 	hop        int
 	idKey      string
 	targetName string
+	at         time.Time
 }
 
 // idRecord is what a msg_id is answered with on a resend.
@@ -257,6 +313,7 @@ type Relay struct {
 	arms    map[string][]arm
 	subs    map[string][]sub
 	mail    map[string][]*Event
+	outbox  map[string][]*queuedSend
 	waiters map[string]*waiter
 	sends   map[string][]time.Time
 	pairs   map[string][]time.Time
@@ -269,6 +326,7 @@ type Relay struct {
 	names map[string][2]string
 	// questions are the question ids already taken (ObserveQuestion).
 	questions map[string]bool
+	drainCh   chan struct{}
 }
 
 // New builds a relay and reads the msg_ids an earlier guestd kept.
@@ -284,9 +342,10 @@ func New(cfg Config) *Relay {
 	}
 	r := &Relay{cfg: cfg, log: cfg.Log, now: cfg.Now,
 		hops: map[string]int{}, arms: map[string][]arm{}, subs: map[string][]sub{},
-		mail: map[string][]*Event{}, waiters: map[string]*waiter{}, sends: map[string][]time.Time{},
-		pairs: map[string][]time.Time{}, pends: map[string]pend{}, wakes: map[string]string{},
-		ids: map[string]idRecord{}, names: map[string][2]string{}}
+		mail: map[string][]*Event{}, outbox: map[string][]*queuedSend{}, waiters: map[string]*waiter{},
+		sends: map[string][]time.Time{}, pairs: map[string][]time.Time{}, pends: map[string]pend{},
+		wakes: map[string]string{}, ids: map[string]idRecord{}, names: map[string][2]string{},
+		drainCh: make(chan struct{}, 1)}
 	r.loadIDs()
 	return r
 }
@@ -363,6 +422,31 @@ func (r *Relay) List(pid int) ([]Agent, error) {
 	}
 	all := r.cfg.Source.RelayAgents()
 	self, _ := r.senderOf(pid, all)
+	now := r.now()
+
+	r.mu.Lock()
+	queuedByKey := make(map[string]int, len(all))
+	for _, a := range all {
+		k := key(a)
+		r.expireOutboxLocked(k, now)
+		queuedByKey[k] = len(r.outbox[k])
+	}
+	for _, p := range r.pends {
+		queuedByKey[p.to]++
+	}
+	selfUnread := 0
+	if self != nil {
+		sk := key(*self)
+		r.expireLocked(sk, now)
+		for _, e := range r.mail[sk] {
+			if e.wake == "" && e.offered.IsZero() {
+				selfUnread++
+			}
+		}
+		selfUnread += len(r.outbox[sk])
+	}
+	r.mu.Unlock()
+
 	names := map[string]int{}
 	out := make([]Agent, 0, len(all))
 	for _, a := range all {
@@ -371,44 +455,120 @@ func (r *Relay) List(pid int) ([]Agent, error) {
 		if names[n] > 1 {
 			n = fmt.Sprintf("%s-%d", n, names[n])
 		}
-		out = append(out, Agent{ID: a.ID, Agent: a.Agent, Name: n, Terminal: a.Terminal, State: a.State,
-			Reach: a.Reach, CanSend: canSend(a, all), Self: self != nil && a.ID == self.ID})
+		isSelf := self != nil && a.ID == self.ID
+		unread := 0
+		if isSelf {
+			unread = selfUnread
+		}
+		out = append(out, Agent{
+			ID: a.ID, Agent: a.Agent, Name: n, Dir: a.Dir, Branch: a.Branch, Pane: a.Pane,
+			Terminal: a.Terminal, State: a.State, Reach: a.Reach, CanSend: canSend(a, all),
+			Queued: queuedByKey[key(a)], Unread: unread, Self: isSelf,
+		})
 	}
 	return out, nil
 }
 
-// target finds to among the agents: an id first, then a name that is
-// one agent's, then a short id of 6 or more characters.
+// peersSummary formats up to 8 agents as a concise inline list for
+// self-correcting refusal hints (I-2090).
+func peersSummary(all []sample.RelayAgent) string {
+	if len(all) == 0 {
+		return "none running"
+	}
+	lim := min(len(all), 8)
+	parts := make([]string, 0, lim)
+	for _, a := range all[:lim] {
+		s := fmt.Sprintf("%s (%s, %s", name(a), short(a.ID), a.State)
+		if a.Branch != "" {
+			s += ", " + a.Branch
+		} else if a.Dir != "" {
+			s += ", " + a.Dir
+		}
+		s += ")"
+		parts = append(parts, s)
+	}
+	if len(all) > lim {
+		parts = append(parts, fmt.Sprintf("+%d more", len(all)-lim))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// target finds to among the agents: exact id, exact pane id, exact window/name,
+// unique dir, unique branch, short id (6+ chars), or unique agent type (I-2090).
 func target(to string, all []sample.RelayAgent) (sample.RelayAgent, error) {
 	to = strings.TrimSpace(to)
 	if to == "" {
-		return sample.RelayAgent{}, refuse(CodeInvalidArg, "no agent named; agents_list gives their ids")
+		return sample.RelayAgent{}, refuseHint(CodeInvalidArg, "available agents: "+peersSummary(all), "no agent named; pass an id, name, pane, dir or branch from agents_list")
 	}
 	for _, a := range all {
 		if a.ID == to {
 			return a, nil
 		}
 	}
-	var hit []sample.RelayAgent
 	for _, a := range all {
-		if a.Window == to || (a.Window == "" && a.Agent == to) {
-			hit = append(hit, a)
+		if a.Pane != "" && a.Pane == to {
+			return a, nil
 		}
 	}
-	if len(hit) == 0 && len(to) >= 6 {
+	matchers := []func(sample.RelayAgent) bool{
+		func(a sample.RelayAgent) bool { return a.Window == to || (a.Window == "" && a.Agent == to) },
+		func(a sample.RelayAgent) bool { return a.Dir != "" && a.Dir == to },
+		func(a sample.RelayAgent) bool { return a.Branch != "" && a.Branch == to },
+		func(a sample.RelayAgent) bool { return len(to) >= 6 && strings.HasPrefix(a.ID, to) },
+		func(a sample.RelayAgent) bool { return a.Agent == to },
+	}
+	for _, match := range matchers {
+		var hit []sample.RelayAgent
 		for _, a := range all {
-			if strings.HasPrefix(a.ID, to) {
+			if match(a) {
 				hit = append(hit, a)
 			}
 		}
+		if len(hit) == 1 {
+			return hit[0], nil
+		}
+		if len(hit) > 1 {
+			return sample.RelayAgent{}, refuseHint(CodeInvalidArg, "matching agents: "+peersSummary(hit),
+				"%d agents match %s; send to one by its id or pane", len(hit), to)
+		}
 	}
-	switch len(hit) {
-	case 1:
-		return hit[0], nil
-	case 0:
-		return sample.RelayAgent{}, refuse(CodeNotFound, "no agent %s on this machine; agents_list gives their ids", to)
+	return sample.RelayAgent{}, refuseHint(CodeNotFound, "available agents: "+peersSummary(all),
+		"no agent %s on this machine", to)
+}
+
+func validReplyTo(s string) bool {
+	if s == "" {
+		return true
 	}
-	return sample.RelayAgent{}, refuse(CodeInvalidArg, "%d agents are called %s; send to one by its id", len(hit), to)
+	if len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func formatDeliveredText(text, replyTo, msgID, fromID, fromName string, targetCanSend bool) string {
+	body := text
+	if replyTo != "" {
+		body = "[reply_to " + replyTo + "] " + body
+	}
+	if !targetCanSend {
+		return body + "\n\n(" + fromName + " hears when this turn ends)"
+	}
+	return body + "\n\n(reply with agent_send to " + fromID + " reply_to=" + msgID + ")"
+}
+
+func sendQueueHint(to sample.RelayAgent, pos int) string {
+	if to.InMode {
+		return fmt.Sprintf("%s is in tmux scrollback (copy-mode); queued at position %d and delivered when scrollback closes", name(to), pos)
+	}
+	return fmt.Sprintf("%s is %s; queued at position %d and delivered when its current turn ends (or immediately if it calls agent_wait)", name(to), to.State, pos)
 }
 
 func newID() string {
@@ -465,6 +625,11 @@ func (r *Relay) awaitsLocked(k, from string) bool {
 			return true
 		}
 	}
+	for _, q := range r.outbox[from] {
+		if q.from == k {
+			return true
+		}
+	}
 	return false
 }
 
@@ -476,7 +641,12 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 		return SendResult{}, refuse(CodeInvalidArg, "a message with nothing in it")
 	}
 	if len(req.Text) > TextCap {
-		return SendResult{}, refuse(CodeInvalidArg, "a message of %d bytes; at most %d", len(req.Text), TextCap)
+		return SendResult{}, refuseHint(CodeInvalidArg, "write longer handoffs to a file in the checkout and send its path",
+			"a message of %d bytes; at most %d", len(req.Text), TextCap)
+	}
+	req.ReplyTo = strings.TrimSpace(req.ReplyTo)
+	if !validReplyTo(req.ReplyTo) {
+		return SendResult{}, refuse(CodeInvalidArg, "invalid reply_to; use the msg_id from an incoming message")
 	}
 	all := r.cfg.Source.RelayAgents()
 	fromp, err := r.senderOf(pid, all)
@@ -495,7 +665,7 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 	if req.MsgID == "" {
 		req.MsgID = newID()
 	}
-	res := SendResult{MsgID: req.MsgID, To: to.ID}
+	res := SendResult{MsgID: req.MsgID, To: to.ID, ToName: name(to), TargetState: to.State}
 	// A msg_id is the sender's own: another agent's id never answers
 	// for this one, and a resend must name the same agent.
 	idKey := fk + "\x00" + req.MsgID
@@ -527,7 +697,8 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 	switch {
 	case hop > MaxHops:
 		r.mu.Unlock()
-		return res, refuse(CodeHops, "this chain of agent messages is %d long; a person has to start the next one", MaxHops)
+		return res, refuseHint(CodeHops, "stop and let the user send the next prompt to reset the chain",
+			"this chain of agent messages is %d long; a person has to start the next one", MaxHops)
 	case len(r.pairs[pk]) >= PairPerHour:
 		r.mu.Unlock()
 		return res, refuse(CodePair, "%s and %s have sent each other %d messages this hour", name(from), name(to), PairPerHour)
@@ -535,7 +706,7 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 		r.mu.Unlock()
 		return res, refuse(CodeRate, "this agent sent %d messages in the last minute; wait a minute", SenderPerMinute)
 	}
-	ev := &Event{Kind: KindMessage, From: from.ID, FromName: sender, MsgID: req.MsgID, Text: req.Text, at: now, hop: hop}
+	ev := &Event{Kind: KindMessage, From: from.ID, FromName: sender, MsgID: req.MsgID, ReplyTo: req.ReplyTo, Text: req.Text, at: now, hop: hop}
 
 	// The target is inside agent_wait: the message is its answer, with no
 	// turn and nothing typed.
@@ -550,45 +721,76 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 		return res, nil
 	}
 	if to.Reach == sample.ReachNone {
-		err := refuse(CodeNoReach, "%s has no terminal repose can type into and no inbox", label(to))
+		err := refuseHint(CodeNoReach, "start an agent in tmux or send to a Claude Code session with an inbox",
+			"%s has no terminal repose can type into and no inbox", label(to))
 		r.rememberLocked(idKey, req.MsgID, to.ID, "", err)
 		r.mu.Unlock()
 		return res, err
 	}
-	// An answer to an agent that is waiting to hear from this one, while
-	// it works or has a message waiting: it goes to its mailbox, and the
-	// next wake brings it with whatever else came (cr-relay pass 3 P2-3).
-	busy := false
+	// Check whether another message already waits on this window.
+	hasPending := false
+	pendingOther := false
 	if to.Window != "" {
 		who, waiting := r.cfg.Source.PendingSayFrom(to.Window)
-		busy = waiting && who != sender
+		hasPending = waiting
+		pendingOther = waiting && who != sender
 	}
-	if r.awaitsLocked(tk, fk) && (busy || to.State == sample.StateWorking) {
+	// An answer to an agent that is waiting to hear from this one, while
+	// it works, is in copy-mode, or has a message waiting: it goes to its
+	// mailbox, and agent_wait or the next wake brings it (cr-relay pass 3 P2-3).
+	if r.awaitsLocked(tk, fk) && (pendingOther || to.State == sample.StateWorking || to.InMode) {
 		r.sends[fk] = append(r.sends[fk], now)
 		r.pairs[pk] = append(r.pairs[pk], now)
 		r.postLocked(tk, ev)
 		res.State = sample.SayWaiting
+		res.Hint = fmt.Sprintf("%s is %s; reply placed in its mailbox for agent_wait or wake", name(to), to.State)
 		r.rememberLocked(idKey, req.MsgID, to.ID, res.State, nil)
 		r.mu.Unlock()
 		return res, nil
 	}
-	if busy {
+	// Per-target FIFO queue (I-2090): when a typed target already has a
+	// pending say (from the owner or any peer), already has queued relay
+	// messages, or is in tmux copy-mode, enqueue cleanly instead of bouncing
+	// with busy or overwriting an earlier message.
+	r.expireOutboxLocked(tk, now)
+	if to.Reach == sample.ReachTyped && (hasPending || len(r.outbox[tk]) > 0 || to.InMode) {
+		if len(r.outbox[tk]) >= TargetQueueCap {
+			r.mu.Unlock()
+			return res, refuseHint(CodeQueueFull, "wait for "+name(to)+" to finish its queued turns before sending more",
+				"%s already has %d queued messages", name(to), TargetQueueCap)
+		}
+		r.sends[fk] = append(r.sends[fk], now)
+		r.pairs[pk] = append(r.pairs[pk], now)
+		r.outbox[tk] = append(r.outbox[tk], &queuedSend{
+			from: fk, to: tk, fromID: from.ID, fromName: sender, fromShort: name(from),
+			toID: to.ID, toName: name(to), msgID: req.MsgID, replyTo: req.ReplyTo,
+			text: req.Text, hop: hop, idKey: idKey, at: now,
+		})
+		pos := len(r.outbox[tk])
+		if hasPending {
+			pos++
+		}
+		res.State = sample.SayWaiting
+		res.QueuePosition = pos
+		res.Hint = sendQueueHint(to, pos)
+		r.rememberLocked(idKey, req.MsgID, to.ID, res.State, nil)
 		r.mu.Unlock()
-		return res, refuse(CodeBusy, "%s already has a message waiting; send again when it has taken that one", name(to))
+		return res, nil
 	}
 	r.sends[fk] = append(r.sends[fk], now)
 	r.pairs[pk] = append(r.pairs[pk], now)
 	sayID := "relay-" + newID()
-	r.pends[sayID] = pend{from: fk, to: tk, fromName: sender, toID: to.ID, msgID: req.MsgID, hop: hop, idKey: idKey, targetName: name(to)}
+	r.pends[sayID] = pend{
+		from: fk, to: tk, fromID: from.ID, fromName: sender, fromShort: name(from),
+		toID: to.ID, msgID: req.MsgID, replyTo: req.ReplyTo, text: req.Text,
+		hop: hop, idKey: idKey, targetName: name(to), at: now,
+	}
 	r.mu.Unlock()
 
 	// Say's prefix names the sender ("[from claude w1 (a1b2c3d4e)] "),
 	// and the event a delivery emits carries the same name; one line
-	// after the text says how the answer comes back.
-	text := req.Text + "\n\n(reply with agent_send to " + from.ID + ")"
-	if !canSend(to, all) {
-		text = req.Text + "\n\n(" + name(from) + " hears when this turn ends)"
-	}
+	// after the text says how the answer comes back with its reply_to id.
+	text := formatDeliveredText(req.Text, req.ReplyTo, req.MsgID, from.ID, name(from), canSend(to, all))
 	window := to.Window
 	if window == "" {
 		window = to.ID // an inbox record, by its agent_id (I-1766)
@@ -606,7 +808,8 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 			// Say's sentence tells a person to answer the dialog; the
 			// sender is an agent in another terminal. Not remembered: a
 			// resend reads the screen again.
-			return res, refuse(CodeAtDialog, "%s is showing a dialog, so the message was not typed; its user has to answer it", name(to))
+			return res, refuseHint(CodeAtDialog, "do not retry in a loop; ask the user to answer the dialog in "+name(to)+"'s terminal",
+				"%s is showing a dialog, so the message was not typed; its user has to answer it", name(to))
 		case CodeNotFound, CodeInvalidArg:
 			r.rememberLocked(idKey, req.MsgID, to.ID, "", err)
 			return res, err
@@ -617,6 +820,9 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 	res.State = out.State
 	if out.State == sample.SayDelivered {
 		delete(r.pends, sayID)
+	} else {
+		res.QueuePosition = 1
+		res.Hint = sendQueueHint(to, 1)
 	}
 	r.rememberLocked(idKey, req.MsgID, to.ID, out.State, nil)
 	return res, nil
@@ -695,15 +901,27 @@ func (r *Relay) disarmLocked(sayID string, p pend) {
 }
 
 // SayDropped is say telling the relay a waiting message never went in.
-// The sender hears not_delivered with the sentence; a wake's events wait
-// for the next wake.
+// When an owner's `repose say` replaced a waiting relay message, the relay
+// re-queues it at the front of the target's outbox so peer work is not lost
+// (I-2090). Any other drop tells the sender not_delivered with the sentence;
+// a wake's events wait for the next wake.
 func (r *Relay) SayDropped(sayID, why string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := r.now()
 	if p, ok := r.pends[sayID]; ok {
 		delete(r.pends, sayID)
 		r.disarmLocked(sayID, p)
-		r.postLocked(p.from, &Event{Kind: KindNotDelivered, From: p.toID, FromName: r.names[p.to][0], ReplyTo: p.msgID, Message: why, at: r.now()})
+		if strings.Contains(why, "took the place of yours") && p.text != "" && now.Sub(p.at) < EventTTL && len(r.outbox[p.to]) < TargetQueueCap {
+			q := &queuedSend{
+				from: p.from, to: p.to, fromID: p.fromID, fromName: p.fromName, fromShort: p.fromShort,
+				toID: p.toID, toName: p.targetName, msgID: p.msgID, replyTo: p.replyTo,
+				text: p.text, hop: p.hop, idKey: p.idKey, at: p.at,
+			}
+			r.outbox[p.to] = append([]*queuedSend{q}, r.outbox[p.to]...)
+			return
+		}
+		r.postLocked(p.from, &Event{Kind: KindNotDelivered, From: p.toID, FromName: r.names[p.to][0], ReplyTo: p.msgID, Message: why, at: now})
 		if rec, seen := r.ids[p.idKey]; seen {
 			rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
 			r.ids[p.idKey] = rec
@@ -854,7 +1072,20 @@ func (r *Relay) Observe(window, proc, kind, summary string) {
 		}
 		if kind == sample.KindCompleted || kind == sample.KindError {
 			delete(r.subs, k)
+			if len(r.outbox[k]) > 0 {
+				r.signalDrain()
+			}
 		}
+	}
+}
+
+func (r *Relay) signalDrain() {
+	if r.drainCh == nil {
+		return
+	}
+	select {
+	case r.drainCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -945,15 +1176,152 @@ func (r *Relay) Wait(ctx context.Context, pid int, req WaitRequest) (Event, erro
 	return ev, err
 }
 
+// resolveWaitFrom maps a caller's `from` filter (id, 6+ char short id, name,
+// pane, dir, or branch) to the peer's full agent_id, including recently
+// exited peers in r.names (I-2090). The caller holds no lock.
+func (r *Relay) resolveWaitFrom(from string, all []sample.RelayAgent) string {
+	from = strings.TrimSpace(from)
+	if from == "" {
+		return ""
+	}
+	if a, err := target(from, all); err == nil {
+		return a.ID
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, pair := range r.names {
+		id := pair[1]
+		win := strings.TrimPrefix(k, "w:")
+		if id == from || win == from || pair[0] == from || (len(from) >= 6 && strings.HasPrefix(id, from)) {
+			return id
+		}
+	}
+	return from
+}
+
+// timeoutEvent builds an informative timeout event listing the peers the
+// caller is waiting on and a concrete anti-polling hint (I-2090).
+func (r *Relay) timeoutEvent(k, wantFrom string, noWait bool) Event {
+	all := r.cfg.Source.RelayAgents()
+	byID := make(map[string]sample.RelayAgent, len(all))
+	byKey := make(map[string]sample.RelayAgent, len(all))
+	for _, a := range all {
+		byID[a.ID] = a
+		byKey[key(a)] = a
+	}
+
+	r.mu.Lock()
+	queuedByKey := map[string]int{}
+	for tk, q := range r.outbox {
+		queuedByKey[tk] += len(q)
+	}
+	for _, p := range r.pends {
+		queuedByKey[p.to]++
+	}
+	var waiting []PeerStatus
+	seen := map[string]bool{}
+	addKey := func(tk string) {
+		if seen[tk] {
+			return
+		}
+		seen[tk] = true
+		if a, ok := byKey[tk]; ok {
+			waiting = append(waiting, PeerStatus{ID: a.ID, Name: name(a), State: a.State, Queued: queuedByKey[tk]})
+		} else if pair, ok := r.names[tk]; ok {
+			waiting = append(waiting, PeerStatus{ID: pair[1], Name: pair[0], State: "exited"})
+		}
+	}
+	if wantFrom != "" {
+		if a, ok := byID[wantFrom]; ok {
+			addKey(key(a))
+		} else {
+			for tk, pair := range r.names {
+				if pair[1] == wantFrom {
+					addKey(tk)
+					break
+				}
+			}
+		}
+	} else {
+		for tk, ss := range r.subs {
+			for _, s := range ss {
+				if s.key == k {
+					addKey(tk)
+				}
+			}
+		}
+		for tk, as := range r.arms {
+			for _, a := range as {
+				if a.sub == k {
+					addKey(tk)
+				}
+			}
+		}
+		for _, p := range r.pends {
+			if p.from == k {
+				addKey(p.to)
+			}
+		}
+		for tk, qs := range r.outbox {
+			for _, q := range qs {
+				if q.from == k {
+					addKey(tk)
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	sort.Slice(waiting, func(i, j int) bool { return waiting[i].Name < waiting[j].Name })
+	hint := timeoutHint(waiting, noWait)
+	return Event{Kind: KindTimeout, WaitingOn: waiting, Hint: hint}
+}
+
+func timeoutHint(waiting []PeerStatus, noWait bool) string {
+	if len(waiting) == 0 {
+		if noWait {
+			return "no unread messages"
+		}
+		return "no replies arrived; call agents_list to check peers or continue other work"
+	}
+	working, needsInput, exited := false, false, false
+	for _, w := range waiting {
+		switch w.State {
+		case sample.StateWorking, sample.StateRunning:
+			working = true
+		case sample.StateNeedsInput:
+			needsInput = true
+		case "exited":
+			exited = true
+		}
+	}
+	switch {
+	case needsInput:
+		return "peer needs user input in its terminal; wait for the user or continue other work"
+	case working:
+		return "still working; do other work or end your turn and the agent relay will wake you when they reply or finish"
+	case exited:
+		return "peer exited; call agents_list to see active agents"
+	default:
+		if noWait {
+			return "no unread messages; peer is idle"
+		}
+		return "peer is idle with no pending reply; send a follow-up or check its work"
+	}
+}
+
 func (r *Relay) wait(ctx context.Context, pid int, req WaitRequest) (Event, error) {
 	if !r.enabled() {
 		return Event{}, errOff()
 	}
-	from, err := r.senderOf(pid, r.cfg.Source.RelayAgents())
+	all := r.cfg.Source.RelayAgents()
+	from, err := r.senderOf(pid, all)
 	if err != nil {
 		return Event{}, err
 	}
 	k := key(*from)
+	wantFrom := r.resolveWaitFrom(req.From, all)
+	noWait := req.Block != nil && !*req.Block
 	d := time.Duration(req.TimeoutS) * time.Second
 	if d <= 0 || d > MaxWait {
 		d = MaxWait
@@ -961,23 +1329,50 @@ func (r *Relay) wait(ctx context.Context, pid int, req WaitRequest) (Event, erro
 			d = 120 * time.Second
 		}
 	}
+	now := r.now()
 	r.mu.Lock()
-	r.expireLocked(k, r.now())
+	r.expireLocked(k, now)
 	for i, e := range r.mail[k] {
 		if e.wake != "" || !e.offered.IsZero() {
 			continue // a wake is bringing it; it is not handed over twice
 		}
-		if req.From == "" || e.From == req.From {
+		if wantFrom == "" || e.From == wantFrom {
 			r.mail[k] = append(r.mail[k][:i], r.mail[k][i+1:]...)
 			r.takeHopLocked(k, e)
 			r.mu.Unlock()
 			return *e, nil
 		}
 	}
+	// Pull-through-agent_wait (I-2090): if an inbound peer message is queued
+	// in our outbox waiting for our terminal, hand it over directly as
+	// structured JSON so active agents read it immediately without tmux typing.
+	r.expireOutboxLocked(k, now)
+	for i, q := range r.outbox[k] {
+		if wantFrom == "" || q.fromID == wantFrom {
+			r.outbox[k] = append(r.outbox[k][:i], r.outbox[k][i+1:]...)
+			ev := Event{
+				Kind: KindMessage, From: q.fromID, FromName: q.fromName,
+				MsgID: q.msgID, ReplyTo: q.replyTo, Text: q.text, at: q.at, hop: q.hop,
+			}
+			r.takeHopLocked(k, &ev)
+			if rec, seen := r.ids[q.idKey]; seen && rec.Code == "" {
+				rec.State = sample.SayDelivered
+				r.ids[q.idKey] = rec
+				r.saveIDsLocked()
+			}
+			r.mu.Unlock()
+			r.emit(*from, q.fromName)
+			return ev, nil
+		}
+	}
+	if noWait {
+		r.mu.Unlock()
+		return r.timeoutEvent(k, wantFrom, true), nil
+	}
 	if old := r.waiters[k]; old != nil {
 		close(old.done) // one waiter per sender: the first ends replaced
 	}
-	w := &waiter{from: req.From, ch: make(chan Event, 1), done: make(chan struct{})}
+	w := &waiter{from: wantFrom, ch: make(chan Event, 1), done: make(chan struct{})}
 	r.waiters[k] = w
 	r.mu.Unlock()
 
@@ -993,7 +1388,6 @@ func (r *Relay) wait(ctx context.Context, pid int, req WaitRequest) (Event, erro
 	case <-ctx.Done():
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.waiters[k] == w {
 		delete(r.waiters, k)
 	}
@@ -1005,14 +1399,17 @@ func (r *Relay) wait(ctx context.Context, pid int, req WaitRequest) (Event, erro
 		}
 	}
 	if got == nil {
-		return Event{Kind: KindTimeout}, nil
+		r.mu.Unlock()
+		return r.timeoutEvent(k, wantFrom, false), nil
 	}
 	if ctx.Err() != nil {
 		// The caller is gone (the client cancelled the call): the event
 		// goes back for the next agent_wait or wake (cr-relay P2-1).
 		r.requeueLocked(k, *got)
+		r.mu.Unlock()
 		return Event{Kind: KindTimeout}, nil
 	}
+	r.mu.Unlock()
 	return *got, nil
 }
 
@@ -1027,9 +1424,35 @@ func (r *Relay) expireLocked(k string, now time.Time) {
 	r.mail[k] = kept
 }
 
-// Run is the waker: every Tick it brings each mailbox an agent_wait did
-// not take to its sender, through say, as one message; a busy sender
-// gets it at its turn's end, as a say. A wake is not a hop.
+func (r *Relay) expireOutboxLocked(k string, now time.Time) {
+	qs := r.outbox[k]
+	if len(qs) == 0 {
+		return
+	}
+	kept := qs[:0]
+	for _, q := range qs {
+		if now.Sub(q.at) < EventTTL {
+			kept = append(kept, q)
+			continue
+		}
+		why := "queued message expired before " + q.toName + " became free"
+		r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[q.to][0], ReplyTo: q.msgID, Message: why, at: now})
+		if rec, seen := r.ids[q.idKey]; seen {
+			rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
+			r.ids[q.idKey] = rec
+			r.saveIDsLocked()
+		}
+	}
+	if len(kept) == 0 {
+		delete(r.outbox, k)
+	} else {
+		r.outbox[k] = kept
+	}
+}
+
+// Run is the waker and outbox drainer: every Tick (or on turn-end drain
+// signals) it delivers queued outbound messages to free targets and brings
+// unread mailboxes to idle senders through say. A wake is not a hop.
 func (r *Relay) Run(ctx context.Context) {
 	t := time.NewTicker(Tick)
 	defer t.Stop()
@@ -1039,7 +1462,132 @@ func (r *Relay) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			r.Wake(ctx)
+		case <-r.drainCh:
+			r.DrainOutbox(ctx)
 		}
+	}
+}
+
+// DrainOutbox delivers the next FIFO queued message for each target that is
+// free and ready, and notifies senders whose targets closed or expired (I-2090).
+func (r *Relay) DrainOutbox(ctx context.Context) {
+	if !r.enabled() {
+		return
+	}
+	all := r.cfg.Source.RelayAgents()
+	byKey := map[string]sample.RelayAgent{}
+	for _, a := range all {
+		byKey[key(a)] = a
+	}
+	now := r.now()
+	var candidates []string
+	r.mu.Lock()
+	keys := make([]string, 0, len(r.outbox))
+	for k := range r.outbox {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, tk := range keys {
+		r.expireOutboxLocked(tk, now)
+		if len(r.outbox[tk]) == 0 {
+			continue
+		}
+		to, ok := byKey[tk]
+		if !ok {
+			for _, q := range r.outbox[tk] {
+				why := q.toName + " closed before your queued message went in"
+				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk][0], ReplyTo: q.msgID, Message: why, at: now})
+				if rec, seen := r.ids[q.idKey]; seen {
+					rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
+					r.ids[q.idKey] = rec
+					r.saveIDsLocked()
+				}
+			}
+			delete(r.outbox, tk)
+			continue
+		}
+		if to.Reach == sample.ReachNone || to.InMode {
+			continue
+		}
+		if to.Reach == sample.ReachTyped && to.State == sample.StateWorking {
+			continue
+		}
+		candidates = append(candidates, tk)
+	}
+	r.mu.Unlock()
+
+	for _, tk := range candidates {
+		to := byKey[tk]
+		if to.Window != "" {
+			if _, waiting := r.cfg.Source.PendingSayFrom(to.Window); waiting {
+				continue
+			}
+		}
+		r.mu.Lock()
+		if len(r.outbox[tk]) == 0 {
+			r.mu.Unlock()
+			continue
+		}
+		q := r.outbox[tk][0]
+		r.outbox[tk] = r.outbox[tk][1:]
+		if len(r.outbox[tk]) == 0 {
+			delete(r.outbox, tk)
+		}
+		sayID := "relay-" + newID()
+		r.pends[sayID] = pend{
+			from: q.from, to: q.to, fromID: q.fromID, fromName: q.fromName, fromShort: q.fromShort,
+			toID: q.toID, msgID: q.msgID, replyTo: q.replyTo, text: q.text,
+			hop: q.hop, idKey: q.idKey, targetName: q.toName, at: q.at,
+		}
+		r.mu.Unlock()
+
+		text := formatDeliveredText(q.text, q.replyTo, q.msgID, q.fromID, q.fromShort, canSend(to, all))
+		window := to.Window
+		if window == "" {
+			window = to.ID
+		}
+		out, err := r.cfg.Source.Say(ctx, sample.SayRequest{ID: sayID, Window: window, Text: text, Sender: q.fromName})
+		r.mu.Lock()
+		if err != nil {
+			if p, ok := r.pends[sayID]; ok {
+				r.disarmLocked(sayID, p)
+			}
+			delete(r.pends, sayID)
+			switch sysdep.CodeOf(err) {
+			case CodeAtDialog:
+				why := name(to) + " is showing a dialog, so the message was not typed; its user has to answer it"
+				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk][0], ReplyTo: q.msgID, Message: why, at: r.now()})
+				if rec, seen := r.ids[q.idKey]; seen {
+					rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
+					r.ids[q.idKey] = rec
+					r.saveIDsLocked()
+				}
+			case CodeNotFound:
+				why := name(to) + " closed before your queued message went in"
+				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk][0], ReplyTo: q.msgID, Message: why, at: r.now()})
+				if rec, seen := r.ids[q.idKey]; seen {
+					rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
+					r.ids[q.idKey] = rec
+					r.saveIDsLocked()
+				}
+			default:
+				// Transient error: keep at front of outbox for next tick if unexpired.
+				if r.now().Sub(q.at) < EventTTL {
+					r.outbox[tk] = append([]*queuedSend{q}, r.outbox[tk]...)
+				}
+			}
+			r.mu.Unlock()
+			continue
+		}
+		if out.State == sample.SayDelivered {
+			delete(r.pends, sayID)
+			if rec, seen := r.ids[q.idKey]; seen && rec.Code == "" {
+				rec.State = sample.SayDelivered
+				r.ids[q.idKey] = rec
+				r.saveIDsLocked()
+			}
+		}
+		r.mu.Unlock()
 	}
 }
 
@@ -1047,11 +1595,12 @@ func (r *Relay) Run(ctx context.Context) {
 // relay] ...".
 const WakeSender = "the agent relay"
 
-// Wake runs one waker pass (Run's, and tests').
+// Wake runs one waker and outbox-drain pass (Run's, and tests').
 func (r *Relay) Wake(ctx context.Context) {
 	if !r.enabled() {
 		return
 	}
+	r.DrainOutbox(ctx)
 	all := r.cfg.Source.RelayAgents()
 	byKey := map[string]sample.RelayAgent{}
 	for _, a := range all {
@@ -1077,7 +1626,7 @@ func (r *Relay) Wake(ctx context.Context) {
 			continue
 		}
 		to, ok := byKey[k]
-		if !ok || to.Reach == sample.ReachNone {
+		if !ok || to.Reach == sample.ReachNone || to.InMode {
 			continue
 		}
 		due := false
@@ -1144,6 +1693,12 @@ func wakeText(evs []*Event) string {
 		line := e.FromName + " "
 		switch e.Kind {
 		case KindMessage:
+			if e.ReplyTo != "" {
+				line += "[reply_to " + short(e.ReplyTo) + "] "
+			}
+			if e.MsgID != "" {
+				line += "(msg " + short(e.MsgID) + ") "
+			}
 			line += "says: " + e.Text
 		case KindTurnEnded:
 			line += "finished its turn: " + e.Summary

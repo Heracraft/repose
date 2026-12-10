@@ -171,4 +171,8 @@ func TestGuardCodesAreTheirOwn(t *testing.T) {
 	if g := Guard(TmuxShell("'=a:=b'")); !strings.Contains(g, "tmux capture-pane -p -t '=a:=b'") {
 		t.Fatalf("the guard does not read the window's screen:\n%s", g)
 	}
+	// I-2089: `--` terminates send-keys options so a leading-dash prompt is literal.
+	if s := For(TmuxShell("'%42'"), "- fix the bug"); !strings.Contains(s, `tmux send-keys -t '%42' -l -- "$repose_pp"`) {
+		t.Fatalf("TmuxShell omits `--` before literal text:\n%s", s)
+	}
 }

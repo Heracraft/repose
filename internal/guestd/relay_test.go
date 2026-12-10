@@ -105,6 +105,88 @@ func TestRelayThroughSay(t *testing.T) {
 	}
 }
 
+// I-2089, I-2090 end to end in guestd: two tmux windows both named `agy`
+// (as tmux automatic-rename creates) appear distinctly with their pane and
+// branch, sending by branch targets the immutable "%pane_id" with `--`, and
+// non-blocking wait reports live peer status.
+func TestRelayDuplicateAgyWindowsAndBranchAddressing(t *testing.T) {
+	repo := t.TempDir()
+	wt := t.TempDir()
+	mustMkdir(t, filepath.Join(repo, ".git", "worktrees", "wt"))
+	mustWrite(t, filepath.Join(repo, ".git", "HEAD"), "ref: refs/heads/main\n")
+	mustWrite(t, filepath.Join(repo, ".git", "worktrees", "wt", "HEAD"), "ref: refs/heads/agent-relay-ux\n")
+	mustWrite(t, filepath.Join(wt, ".git"), "gitdir: "+filepath.Join(repo, ".git", "worktrees", "wt")+"\n")
+
+	h := newHarness(t, func(h *harness) {
+		h.runner.Match["list-windows"] = sysdep.RunResult{Stdout: []byte(
+			"agy\t101\tagy\t0\t%10\t@10\t2\t0\t" + repo + "\n" +
+				"agy\t201\tagy\t0\t%42\t@42\t4\t0\t" + wt + "\n",
+		)}
+	})
+	writeProc(t, h, 100, 1, "bash")
+	writeProc(t, h, 101, 100, "agy")
+	writeProc(t, h, 201, 100, "agy")
+	writeProc(t, h, os.Getpid(), 101, "repose-hook")
+	if err := h.srv.project.Setup(t.Context(), &guestdv1.SetupProject{ProjectSlug: "kanali"}); err != nil {
+		t.Fatal(err)
+	}
+	h.srv.watcher.Refresh(t.Context())
+	c := hookClient(h.srv.HookSocketPath())
+	post := func(path, body string) (int, map[string]any) {
+		t.Helper()
+		resp, err := c.Post("http://guestd"+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		return resp.StatusCode, m
+	}
+
+	resp, err := c.Get("http://guestd/relay/agents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list struct {
+		Agents []struct {
+			ID, Name, Branch, Pane string
+			Self                   bool
+		}
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&list)
+	_ = resp.Body.Close()
+	if len(list.Agents) != 2 || list.Agents[0].Name != "agy" || list.Agents[1].Name != "agy#4" || list.Agents[1].Branch != "agent-relay-ux" || list.Agents[1].Pane != "%42" {
+		t.Fatalf("agents = %+v", list.Agents)
+	}
+
+	code, sent := post("/relay/send", `{"to":"agent-relay-ux","text":"- verify relay tests","reply_to":"req-1"}`)
+	if code != http.StatusOK || sent["state"] != "delivered" || sent["to_name"] != "agy#4" {
+		t.Fatalf("send: %d %v", code, sent)
+	}
+	var typed string
+	for _, call := range h.runner.Calls() {
+		if len(call.Argv) == 3 && call.Argv[0] == "sh" && strings.Contains(call.Argv[2], "repose_pp=") {
+			typed = call.Argv[2]
+		}
+	}
+	for _, want := range []string{
+		`tmux send-keys -t '%42' -l -- "$repose_pp"`,
+		"[reply_to req-1] - verify relay tests",
+		"reply_to=" + sent["msg_id"].(string),
+	} {
+		if !strings.Contains(typed, want) {
+			t.Fatalf("typed lacks %q:\n%s", want, typed)
+		}
+	}
+
+	code, ev := post("/relay/wait", `{"from":"agent-relay-ux","block":false}`)
+	if code != http.StatusOK || ev["kind"] != "timeout" || ev["hint"] == "" {
+		t.Fatalf("non-blocking wait: %d %v", code, ev)
+	}
+}
+
 // I-1786 with ENG-256: a Claude Code with no terminal (Desktop's) is
 // reached through its inbox, by say's own `guestd claude-inbox`, with
 // the sender's prefix in the posted text; the delivery sets say's mark,

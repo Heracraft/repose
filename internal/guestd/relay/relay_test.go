@@ -221,8 +221,8 @@ func TestSendGoesThroughSayWithTheAgentAsSender(t *testing.T) {
 	if want := "claude w1 (a10000000)"; got.Sender != want {
 		t.Fatalf("sender = %q, want %q", got.Sender, want)
 	}
-	// The prefix the agent sees is say's own; one line says how to answer.
-	if text, want := sample.SayText(got), "[from claude w1 (a10000000)] run the tests\n\n(reply with agent_send to a1000000000000001)"; text != want {
+	// The prefix the agent sees is say's own; one line says how to answer with reply_to.
+	if text, want := sample.SayText(got), "[from claude w1 (a10000000)] run the tests\n\n(reply with agent_send to a1000000000000001 reply_to="+res.MsgID+")"; text != want {
 		t.Fatalf("typed = %q, want %q", text, want)
 	}
 }
@@ -435,16 +435,145 @@ func TestThePairBudgetBoundsTwoAgents(t *testing.T) {
 	}
 }
 
-func TestBusyWhenAnotherSendersMessageWaits(t *testing.T) {
+func TestBusyTargetQueuesInFIFOOrderWithoutBouncing(t *testing.T) {
 	r, src, _ := machine(t)
 	src.pending["w3"] = "someone else"
-	_, err := r.Send(context.Background(), 101, SendRequest{To: "w3", Text: "x"})
-	if AsRefusal(err).Code != CodeBusy {
-		t.Fatalf("err = %v", err)
+	res1, err := r.Send(context.Background(), 101, SendRequest{To: "w3", Text: "first"})
+	if err != nil || res1.State != sample.SayWaiting || res1.QueuePosition != 2 {
+		t.Fatalf("first queued = %+v, %v; want waiting at pos 2", res1, err)
 	}
-	src.pending["w3"] = "claude w1 (a10000000)"
-	if _, err := r.Send(context.Background(), 101, SendRequest{To: "w3", Text: "x"}); err != nil {
-		t.Fatalf("replacing its own: %v", err)
+	res2, err := r.Send(context.Background(), 111, SendRequest{To: "w3", Text: "second"})
+	if err != nil || res2.State != sample.SayWaiting || res2.QueuePosition != 3 {
+		t.Fatalf("second queued = %+v, %v; want waiting at pos 3", res2, err)
+	}
+	if n := len(src.saidTo("w3")); n != 0 {
+		t.Fatalf("typed %d times while another message waits", n)
+	}
+	// Once the earlier message clears, DrainOutbox delivers in strict FIFO order.
+	delete(src.pending, "w3")
+	r.DrainOutbox(context.Background())
+	r.DrainOutbox(context.Background())
+	said := src.saidTo("w3")
+	if len(said) != 2 || !strings.Contains(said[0].Text, "first") || !strings.Contains(said[1].Text, "second") {
+		t.Fatalf("drained = %+v, want first then second", said)
+	}
+}
+
+func TestQueueFullRefusesPastTargetQueueCap(t *testing.T) {
+	r, src, _ := machine(t)
+	src.pending["w3"] = "owner"
+	oldCap := TargetQueueCap
+	TargetQueueCap = 2
+	defer func() { TargetQueueCap = oldCap }()
+	for i := range 2 {
+		if _, err := r.Send(context.Background(), 101, SendRequest{To: "w3", Text: fmt.Sprintf("m%d", i)}); err != nil {
+			t.Fatalf("send %d: %v", i, err)
+		}
+	}
+	_, err := r.Send(context.Background(), 101, SendRequest{To: "w3", Text: "overflow"})
+	ref := AsRefusal(err)
+	if ref.Code != CodeQueueFull || ref.Hint == "" {
+		t.Fatalf("overflow refusal = %+v, want %s with hint", ref, CodeQueueFull)
+	}
+}
+
+func TestSymmetricAddressingAndInlineNotFoundHint(t *testing.T) {
+	r, src, _ := machine(t)
+	src.agents[1].Dir = "kanali-narrow-grants"
+	src.agents[1].Branch = "narrow-grants"
+	src.agents[1].Pane = "%42"
+
+	// Send by branch, dir, pane, and 9-char short id.
+	for _, addr := range []string{"narrow-grants", "kanali-narrow-grants", "%42", "a11000000"} {
+		if _, err := r.Send(context.Background(), 101, SendRequest{To: addr, Text: "via " + addr}); err != nil {
+			t.Fatalf("Send(to=%q): %v", addr, err)
+		}
+	}
+	// Wait(from=...) resolves symmetrically by short id, name, dir, and branch.
+	r.Observe("w2", "", sample.KindPrompt, "")
+	r.Observe("w2", "", sample.KindCompleted, "branch done")
+	ev, err := r.Wait(context.Background(), 101, WaitRequest{From: "narrow-grants", TimeoutS: 1})
+	if err != nil || ev.Kind != KindTurnEnded || ev.Summary != "branch done" {
+		t.Fatalf("Wait(from=narrow-grants) = %+v, %v", ev, err)
+	}
+	// Missing peer lists active peers inline in the refusal hint.
+	_, err = r.Send(context.Background(), 101, SendRequest{To: "nonexistent", Text: "hi"})
+	ref := AsRefusal(err)
+	if ref.Code != CodeNotFound || !strings.Contains(ref.Hint, "w2") || !strings.Contains(ref.Hint, "narrow-grants") {
+		t.Fatalf("not_found refusal = %+v, want inline peers hint", ref)
+	}
+}
+
+func TestPullQueuedMessageThroughAgentWaitAndReplyToThreading(t *testing.T) {
+	r, src, _ := machine(t)
+	src.pending["w2"] = "owner"
+	res, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "check auth", ReplyTo: "parent-42"})
+	if err != nil || res.State != sample.SayWaiting {
+		t.Fatalf("send = %+v, %v", res, err)
+	}
+	// w2 lists agents and sees unread == 1 on self and queued == 1 on w2.
+	list, err := r.List(111)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !list[1].Self || list[1].Unread != 1 || list[1].Queued != 1 {
+		t.Fatalf("list[w2] = %+v, want self with unread=1 queued=1", list[1])
+	}
+	// w2 calls non-blocking agent_wait and immediately pulls the queued message with reply_to intact.
+	noBlock := false
+	ev, err := r.Wait(context.Background(), 111, WaitRequest{From: "w1", Block: &noBlock})
+	if err != nil || ev.Kind != KindMessage || ev.Text != "check auth" || ev.ReplyTo != "parent-42" || ev.MsgID != res.MsgID {
+		t.Fatalf("pulled = %+v, %v", ev, err)
+	}
+	// Next non-blocking check returns timeout with a concise hint and zero waiting peers.
+	ev2, err := r.Wait(context.Background(), 111, WaitRequest{Block: &noBlock})
+	if err != nil || ev2.Kind != KindTimeout || ev2.Hint == "" {
+		t.Fatalf("empty non-blocking wait = %+v, %v", ev2, err)
+	}
+}
+
+func TestOwnerSayDisplacementRequeuesPeerMessage(t *testing.T) {
+	r, src, _ := machine(t)
+	src.setState("w2", sample.StateWorking)
+	src.state = sample.SayWaiting
+	res, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "peer work", MsgID: "m-requeue"})
+	if err != nil || res.State != sample.SayWaiting {
+		t.Fatalf("send = %+v, %v", res, err)
+	}
+	// Owner sends repose say, displacing the waiting relay message.
+	src.dropWaiting("w2", "a newer message to w2 took the place of yours before it went in")
+	// Sender did NOT get a spurious not_delivered; message moved to outbox.
+	noBlock := false
+	if ev, _ := r.Wait(context.Background(), 101, WaitRequest{Block: &noBlock}); ev.Kind != KindTimeout {
+		t.Fatalf("expected peer message to requeue, got %+v", ev)
+	}
+	// Once w2 becomes idle, DrainOutbox delivers the re-queued peer message.
+	src.setState("w2", sample.StateIdle)
+	src.state = sample.SayDelivered
+	r.DrainOutbox(context.Background())
+	said := src.saidTo("w2")
+	if len(said) != 2 || !strings.Contains(said[1].Text, "peer work") {
+		t.Fatalf("re-queued message not delivered: %+v", said)
+	}
+}
+
+func TestTimeoutWaitReportsLiveWaitingOnPeerState(t *testing.T) {
+	r, src, _ := machine(t)
+	src.setState("w2", sample.StateWorking)
+	src.state = sample.SayWaiting
+	if _, err := r.Send(context.Background(), 101, SendRequest{To: "w2", Text: "run suite"}); err != nil {
+		t.Fatal(err)
+	}
+	noBlock := false
+	ev, err := r.Wait(context.Background(), 101, WaitRequest{Block: &noBlock})
+	if err != nil || ev.Kind != KindTimeout {
+		t.Fatalf("wait = %+v, %v", ev, err)
+	}
+	if len(ev.WaitingOn) != 1 || ev.WaitingOn[0].Name != "w2" || ev.WaitingOn[0].State != sample.StateWorking {
+		t.Fatalf("waiting_on = %+v, want w2 working", ev.WaitingOn)
+	}
+	if !strings.Contains(ev.Hint, "wake you") {
+		t.Fatalf("hint = %q, want anti-polling wake guidance", ev.Hint)
 	}
 }
 

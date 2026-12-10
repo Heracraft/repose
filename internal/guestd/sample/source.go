@@ -3,17 +3,20 @@ package sample
 import (
 	"context"
 	"os"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/heracraft/repose/internal/multiplexer"
 )
 
-// Pane is one agent terminal as a multiplexer reports it, cut down to what
-// guestd may keep (DECISIONS R5-3): no cwd, no title, no argv.
+// Pane is one agent terminal as a multiplexer reports it. Off-guest Signals
+// keep no cwd, no title and no argv (DECISIONS R5-3); CWD stays in guestd
+// memory for the local relay's agents_list only (I-2090).
 type Pane struct {
 	// Key is what guestd reports as the agent's window: the tmux window
-	// name, or for herdr the agent's name, else "<agent> <pane_id>",
+	// name (disambiguated as "<name>#<index>" when two tmux windows share
+	// one name, I-2089), or for herdr the agent's name, else "<agent> <pane_id>",
 	// prefixed "<checkout>/" for another checkout's workspace (I-504).
 	Key string
 	// Agent is one of Agents; a source drops every other pane.
@@ -27,6 +30,16 @@ type Pane struct {
 	Command string
 	// Activity is tmux's window_activity, unix seconds.
 	Activity int64
+	// PaneID is tmux's immutable pane id ("%N", I-2089); "" for herdr or
+	// legacy 4-column test fixtures.
+	PaneID string
+	// WindowID is tmux's immutable window id ("@N", I-2089).
+	WindowID string
+	// InMode is true while the tmux pane is in copy-mode (I-2089).
+	InMode bool
+	// CWD is tmux's pane_current_path; local relay only, never logged or
+	// sent off the guest (I-2090).
+	CWD string
 	// Reported is the state the multiplexer reports (herdr), one of the
 	// State constants; "" means guestd computes it from CPU (tmux).
 	Reported string
@@ -79,6 +92,7 @@ func (t *tmuxSource) Panes(ctx context.Context) ([]Pane, bool, error) {
 		return nil, up, err
 	}
 	var out []Pane
+	seen := map[string]int{}
 	for _, win := range windows {
 		agent := AgentOf(win.Name)
 		if agent == "" {
@@ -89,9 +103,24 @@ func (t *tmuxSource) Panes(ctx context.Context) ([]Pane, bool, error) {
 				continue
 			}
 		}
+		key := win.Name
+		seen[win.Name]++
+		if seen[win.Name] > 1 {
+			// Two tmux windows share a name (e.g. automatic-rename naming
+			// two windows "agy", I-2089): keep both visible and distinct.
+			suffix := win.WindowIndex
+			if suffix == "" {
+				suffix = strings.TrimPrefix(win.PaneID, "%")
+			}
+			if suffix == "" {
+				suffix = strconv.Itoa(seen[win.Name])
+			}
+			key = capKey(win.Name+"#"+suffix, multiplexer.MaxKey)
+		}
 		out = append(out, Pane{
-			Key: win.Name, Agent: agent, RootPID: win.PanePID,
+			Key: key, Agent: agent, RootPID: win.PanePID,
 			Command: win.PaneCommand, Activity: win.LastActivity,
+			PaneID: win.PaneID, WindowID: win.WindowID, InMode: win.InMode, CWD: win.CWD,
 		})
 	}
 	return out, true, nil

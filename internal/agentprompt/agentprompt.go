@@ -301,12 +301,13 @@ func Quote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// TmuxShell is the submit script's shell for the tmux window target t,
-// already quoted.
+// TmuxShell is the submit script's shell for the tmux target t,
+// already quoted. `--` ends send-keys flags so a prompt starting with `-`
+// is typed literally rather than refused as an unknown flag (I-2089).
 func TmuxShell(t string) Shell {
 	return Shell{
 		Capture: "tmux capture-pane -p -t " + t,
-		Text:    "tmux send-keys -t " + t + ` -l "$repose_pp"`,
+		Text:    "tmux send-keys -t " + t + ` -l -- "$repose_pp"`,
 		Enter:   "tmux send-keys -t " + t + " Enter",
 	}
 }

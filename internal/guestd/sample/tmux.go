@@ -98,7 +98,12 @@ type tmuxWindow struct {
 	Name         string
 	PanePID      int
 	PaneCommand  string
-	LastActivity int64 // unix seconds, 0 when tmux did not report it
+	LastActivity int64  // unix seconds, 0 when tmux did not report it
+	PaneID       string // immutable pane id, e.g. "%131" (I-2089)
+	WindowID     string // immutable window id, e.g. "@131" (I-2089)
+	WindowIndex  string // window index in session, e.g. "4" (I-2089)
+	InMode       bool   // pane_in_mode == "1" (tmux copy-mode, I-2089)
+	CWD          string // pane_current_path; local relay only, never logged or sent off-guest (I-2090)
 }
 
 // tmuxClient runs tmux as dev. tmux is the only thing guestd forks for on the
@@ -130,7 +135,7 @@ func tmuxFailure(stderr string) string {
 // listWindows returns the windows of the project's session, and whether a
 // tmux server is running at all.
 func (t tmuxClient) listWindows(ctx context.Context, session string) ([]tmuxWindow, bool, error) {
-	const format = "#{window_name}\t#{pane_pid}\t#{pane_current_command}\t#{window_activity}"
+	const format = "#{window_name}\t#{pane_pid}\t#{pane_current_command}\t#{window_activity}\t#{pane_id}\t#{window_id}\t#{window_index}\t#{pane_in_mode}\t#{pane_current_path}"
 	res, err := t.run.Run(ctx, sysdep.RunSpec{
 		Argv:      []string{"tmux", "list-windows", "-t", session, "-F", format},
 		User:      "dev",
@@ -170,6 +175,21 @@ func (t tmuxClient) listWindows(ctx context.Context, session string) ([]tmuxWind
 			if ts, err := strconv.ParseInt(parts[3], 10, 64); err == nil {
 				w.LastActivity = ts
 			}
+		}
+		if len(parts) > 4 {
+			w.PaneID = strings.TrimSpace(parts[4])
+		}
+		if len(parts) > 5 {
+			w.WindowID = strings.TrimSpace(parts[5])
+		}
+		if len(parts) > 6 {
+			w.WindowIndex = strings.TrimSpace(parts[6])
+		}
+		if len(parts) > 7 {
+			w.InMode = strings.TrimSpace(parts[7]) == "1"
+		}
+		if len(parts) > 8 {
+			w.CWD = strings.TrimSpace(parts[8])
 		}
 		out = append(out, w)
 	}
@@ -290,16 +310,25 @@ func (t tmuxClient) windowOfPane(ctx context.Context, pane string) (string, erro
 // restarts sets it again within StateDebounce.
 const StateOption = "@repose-state"
 
-// setWindowState sets StateOption on window of session; best effort. The
-// window is named exactly, so a prefix never hits another window.
-func (t tmuxClient) setWindowState(ctx context.Context, session, window, state string) error {
-	return t.windowOption(ctx, []string{"tmux", "set-option", "-w", "-t", "=" + session + ":=" + window, StateOption, state})
+// setWindowState sets StateOption on window of session; best effort. Uses
+// windowID ("@N") when known so duplicate window names never fail (I-2089),
+// else the exact session:window name.
+func (t tmuxClient) setWindowState(ctx context.Context, session, window, windowID, state string) error {
+	target := "=" + session + ":=" + window
+	if windowID != "" {
+		target = windowID
+	}
+	return t.windowOption(ctx, []string{"tmux", "set-option", "-w", "-t", target, StateOption, state})
 }
 
 // unsetWindowState removes StateOption from window of session: the
 // window no longer runs an agent (I-631). Best effort.
-func (t tmuxClient) unsetWindowState(ctx context.Context, session, window string) error {
-	return t.windowOption(ctx, []string{"tmux", "set-option", "-wu", "-t", "=" + session + ":=" + window, StateOption})
+func (t tmuxClient) unsetWindowState(ctx context.Context, session, window, windowID string) error {
+	target := "=" + session + ":=" + window
+	if windowID != "" {
+		target = windowID
+	}
+	return t.windowOption(ctx, []string{"tmux", "set-option", "-wu", "-t", target, StateOption})
 }
 
 func (t tmuxClient) windowOption(ctx context.Context, argv []string) error {

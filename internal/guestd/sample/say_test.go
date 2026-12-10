@@ -55,7 +55,7 @@ func TestSayReachesAnIdleAgentAtOnce(t *testing.T) {
 	s := scripts[0]
 	for _, want := range []string{
 		"repose_pp='run the tests'",
-		"tmux send-keys -t '=todo-app:=claude' -l \"$repose_pp\"",
+		"tmux send-keys -t '=todo-app:=claude' -l -- \"$repose_pp\"",
 		"tmux send-keys -t '=todo-app:=claude' Enter",
 		"tmux capture-pane -p -t '=todo-app:=claude'",
 	} {

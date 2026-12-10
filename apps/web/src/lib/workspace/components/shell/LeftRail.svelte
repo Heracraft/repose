@@ -20,6 +20,7 @@
 	const MACHINE_THREAD_CAP = 5;
 
 	let settledExpanded = $state(false);
+	let stoppedExpanded = $state(false);
 	let recentExpanded = $state(false);
 	let showMoreMachines = $state<Record<string, boolean>>({});
 	let groupMenuOpen = $state(false);
@@ -90,6 +91,34 @@
 	function isMachineStopped(m?: Machine): boolean {
 		return Boolean(m && (m.state === 'stopped' || m.state === 'destroyed'));
 	}
+
+	function machineSortRank(m: Machine): number {
+		if (m.state === 'running' && !m.resting) return 0;
+		if (m.state === 'error') return 1;
+		if (!isMachineStopped(m) && !isMachinePaused(m) && !isMachineFrozen(m)) return 2;
+		if (isMachinePaused(m) || isMachineFrozen(m)) return 3;
+		return 4;
+	}
+
+	let splitMachines = $derived.by(() => {
+		const active: Machine[] = [];
+		const stopped: Machine[] = [];
+		for (const m of workspaceStore.machines) {
+			const isSelected = m.slug === workspaceStore.activeMachineSlug;
+			const hasOpenThreads = threadsForMachine(m.slug).length > 0;
+			if (!isMachineStopped(m) || isSelected || machineHasPendingApproval(m) || hasOpenThreads) {
+				active.push(m);
+			} else {
+				stopped.push(m);
+			}
+		}
+		active.sort((a, b) => machineSortRank(a) - machineSortRank(b));
+		return { active, stopped };
+	});
+
+	let activeMachines = $derived(splitMachines.active);
+	let stoppedMachines = $derived(splitMachines.stopped);
+	let stoppedOpen = $derived(stoppedExpanded || activeMachines.length === 0);
 
 	function nonRunningLabel(m: Machine): string {
 		if (isMachineFrozen(m)) return 'Frozen';
@@ -711,187 +740,218 @@
 			</section>
 		{/if}
 
-		{#if workspaceStore.railGroupMode === 'machine'}
-			<div class="rail-machines">
-				{#each workspaceStore.machines as machine (machine.slug)}
-					{@const frozen = isMachineFrozen(machine)}
-					{@const paused = isMachinePaused(machine)}
-					{@const stopped = isMachineStopped(machine)}
-					{@const stateTag = nonRunningLabel(machine)}
-					{@const collapsed = workspaceStore.isMachineCollapsed(machine.slug)}
-					{@const mSlice = visibleThreadsForMachine(machine.slug)}
-					{@const isMenuOpen = openMachineMenu === machine.slug}
-					{@const hasPending = machineHasPendingApproval(machine)}
-					<section class="rail-machine-group">
-						<div
-							class="rail-machine-head ws-interactive"
-							class:has-menu-open={isMenuOpen}
-							role="button"
-							tabindex="0"
-							aria-expanded={mSlice.totalCount > 0 ? !collapsed : undefined}
-							onclick={() => handleMachineHeaderClick(machine, mSlice.totalCount)}
-							onkeydown={(e) => {
-								if (e.key === 'Enter' || e.key === ' ') {
-									e.preventDefault();
-									handleMachineHeaderClick(machine, mSlice.totalCount);
-								}
-							}}
+{#snippet machineGroup(machine: Machine)}
+	{@const frozen = isMachineFrozen(machine)}
+	{@const paused = isMachinePaused(machine)}
+	{@const stopped = isMachineStopped(machine)}
+	{@const stateTag = nonRunningLabel(machine)}
+	{@const collapsed = workspaceStore.isMachineCollapsed(machine.slug)}
+	{@const mSlice = visibleThreadsForMachine(machine.slug)}
+	{@const isMenuOpen = openMachineMenu === machine.slug}
+	{@const hasPending = machineHasPendingApproval(machine)}
+	<section class="rail-machine-group">
+		<div
+			class="rail-machine-head ws-interactive"
+			class:has-menu-open={isMenuOpen}
+			class:is-stopped={stopped}
+			role="button"
+			tabindex="0"
+			aria-expanded={mSlice.totalCount > 0 ? !collapsed : undefined}
+			onclick={() => handleMachineHeaderClick(machine, mSlice.totalCount)}
+			onkeydown={(e) => {
+				if (e.key === 'Enter' || e.key === ' ') {
+					e.preventDefault();
+					handleMachineHeaderClick(machine, mSlice.totalCount);
+				}
+			}}
+		>
+			<span class="rail-chev" aria-hidden="true">
+				{#if mSlice.totalCount > 0}
+					<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={11} />
+				{/if}
+			</span>
+
+			<span class="rail-glyph" aria-hidden="true">
+				{#if frozen}
+					<span class="rail-ice"><Snowflake size={12} /></span>
+				{:else if paused}
+					<span class="ws-dot-paused"></span>
+				{:else if stopped}
+					<span class="ws-dot-stopped"></span>
+				{:else if machine.state === 'error'}
+					<span class="ws-dot-err"></span>
+				{:else if machine.state === 'running'}
+					<span class="ws-dot-ok"></span>
+				{:else}
+					<span class="ws-dot-paused"></span>
+				{/if}
+			</span>
+
+			<span class="rail-machine-name">{machine.slug}</span>
+
+			{#if hasPending}
+				<span
+					class="rail-dot-needs rail-machine-needs"
+					title="Needs approval"
+					aria-hidden="true"
+				></span>
+			{/if}
+
+			{#if stateTag}
+				<span class="rail-machine-state" class:is-err={machine.state === 'error'}>
+					{stateTag}
+				</span>
+			{/if}
+
+			{#if collapsed && mSlice.totalCount > 0}
+				<span class="rail-machine-count ws-tabular">{mSlice.totalCount}</span>
+			{/if}
+
+			<span class="rail-machine-actions rail-menu-anchor">
+				<button
+					type="button"
+					class="rail-micro-btn ws-interactive"
+					title={`New thread in ${machine.slug}`}
+					aria-label={`New thread in ${machine.slug}`}
+					onclick={(e) => {
+						e.stopPropagation();
+						handleNewThread(machine.slug);
+					}}
+				>
+					<Icons name="plus" size={12} />
+				</button>
+				<button
+					type="button"
+					class="rail-micro-btn ws-interactive"
+					title={`${machine.slug} actions`}
+					aria-label={`${machine.slug} actions`}
+					aria-haspopup="menu"
+					aria-expanded={isMenuOpen}
+					onclick={(e) => {
+						e.stopPropagation();
+						groupMenuOpen = false;
+						openThreadMenu = null;
+						openMachineMenu = isMenuOpen ? null : machine.slug;
+					}}
+				>
+					<Icons name="more" size={13} />
+				</button>
+
+				{#if isMenuOpen}
+					<div
+						class="rail-pop"
+						role="menu"
+						tabindex="-1"
+						onclick={(e) => e.stopPropagation()}
+						onkeydown={(e) => e.stopPropagation()}
+					>
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							onclick={() => handleInspectMachine(machine.slug)}
 						>
-							<span class="rail-chev" aria-hidden="true">
-								{#if mSlice.totalCount > 0}
-									<Icons name={collapsed ? 'chevron-right' : 'chevron-down'} size={11} />
-								{/if}
-							</span>
-
-							<span class="rail-glyph" aria-hidden="true">
-								{#if frozen}
-									<span class="rail-ice"><Snowflake size={12} /></span>
-								{:else if paused}
-									<span class="ws-dot-paused"></span>
-								{:else if stopped}
-									<span class="ws-dot-stopped"></span>
-								{:else if machine.state === 'error'}
-									<span class="ws-dot-err"></span>
-								{:else if machine.state === 'running'}
-									<span class="ws-dot-ok"></span>
-								{:else}
-									<span class="ws-dot-paused"></span>
-								{/if}
-							</span>
-
-							<span class="rail-machine-name">{machine.slug}</span>
-
-							{#if hasPending}
-								<span
-									class="rail-dot-needs rail-machine-needs"
-									title="Needs approval"
-									aria-hidden="true"
-								></span>
-							{/if}
-
-							{#if stateTag}
-								<span class="rail-machine-state" class:is-err={machine.state === 'error'}>
-									{stateTag}
-								</span>
-							{/if}
-
-							{#if collapsed && mSlice.totalCount > 0}
-								<span class="rail-machine-count ws-tabular">{mSlice.totalCount}</span>
-							{/if}
-
-							<span class="rail-machine-actions rail-menu-anchor">
-								<button
-									type="button"
-									class="rail-micro-btn ws-interactive"
-									title={`New thread in ${machine.slug}`}
-									aria-label={`New thread in ${machine.slug}`}
-									onclick={(e) => {
-										e.stopPropagation();
-										handleNewThread(machine.slug);
-									}}
-								>
-									<Icons name="plus" size={12} />
-								</button>
-								<button
-									type="button"
-									class="rail-micro-btn ws-interactive"
-									title={`${machine.slug} actions`}
-									aria-label={`${machine.slug} actions`}
-									aria-haspopup="menu"
-									aria-expanded={isMenuOpen}
-									onclick={(e) => {
-										e.stopPropagation();
-										groupMenuOpen = false;
-										openThreadMenu = null;
-										openMachineMenu = isMenuOpen ? null : machine.slug;
-									}}
-								>
-									<Icons name="more" size={13} />
-								</button>
-
-								{#if isMenuOpen}
-									<div
-										class="rail-pop"
-										role="menu"
-										tabindex="-1"
-										onclick={(e) => e.stopPropagation()}
-										onkeydown={(e) => e.stopPropagation()}
-									>
-										<button
-											type="button"
-											role="menuitem"
-											class="rail-pop-item ws-interactive"
-											onclick={() => handleInspectMachine(machine.slug)}
-										>
-											<Icons name="cpu" size={12} />
-											<span>Inspect machine</span>
-										</button>
-										{#if frozen || paused}
-											<button
-												type="button"
-												role="menuitem"
-												class="rail-pop-item ws-interactive"
-												onclick={() => void handleMachineLifecycle(machine, 'wake')}
-											>
-												<Icons name="play" size={12} />
-												<span>Wake</span>
-											</button>
-										{:else if stopped}
-											<button
-												type="button"
-												role="menuitem"
-												class="rail-pop-item ws-interactive"
-												onclick={() => void handleMachineLifecycle(machine, 'start')}
-											>
-												<Icons name="play" size={12} />
-												<span>Start</span>
-											</button>
-										{:else if machine.state === 'running' && !machine.is_local}
-											<button
-												type="button"
-												role="menuitem"
-												class="rail-pop-item ws-interactive"
-												onclick={() => void handleMachineLifecycle(machine, 'pause')}
-											>
-												<Icons name="clock" size={12} />
-												<span>Pause</span>
-											</button>
-											<button
-												type="button"
-												role="menuitem"
-												class="rail-pop-item ws-interactive"
-												onclick={() => void handleMachineLifecycle(machine, 'freeze')}
-											>
-												<Icons name="snowflake" size={12} />
-												<span>Freeze</span>
-											</button>
-										{/if}
-									</div>
-								{/if}
-							</span>
-						</div>
-
-						{#if !collapsed && mSlice.totalCount > 0}
-							<div class="rail-machine-threads">
-								{#each mSlice.visible as thread (thread.id)}
-									{@render threadRow(thread, { indented: true, showMachineTag: false })}
-								{/each}
-								{#if mSlice.hiddenCount > 0 || showMoreMachines[machine.slug]}
-									<button
-										type="button"
-										class="rail-show-more rail-show-more--indented ws-interactive"
-										onclick={() => toggleShowMore(machine.slug)}
-									>
-										{showMoreMachines[machine.slug]
-											? 'Show fewer'
-											: `Show ${mSlice.hiddenCount} more`}
-									</button>
-								{/if}
-							</div>
+							<Icons name="cpu" size={12} />
+							<span>Inspect machine</span>
+						</button>
+						{#if frozen || paused}
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => void handleMachineLifecycle(machine, 'wake')}
+							>
+								<Icons name="play" size={12} />
+								<span>Wake</span>
+							</button>
+						{:else if stopped}
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => void handleMachineLifecycle(machine, 'start')}
+							>
+								<Icons name="play" size={12} />
+								<span>Start</span>
+							</button>
+						{:else if machine.state === 'running' && !machine.is_local}
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => void handleMachineLifecycle(machine, 'pause')}
+							>
+								<Icons name="clock" size={12} />
+								<span>Pause</span>
+							</button>
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => void handleMachineLifecycle(machine, 'freeze')}
+							>
+								<Icons name="snowflake" size={12} />
+								<span>Freeze</span>
+							</button>
 						{/if}
-					</section>
+					</div>
+				{/if}
+			</span>
+		</div>
+
+		{#if !collapsed && mSlice.totalCount > 0}
+			<div class="rail-machine-threads">
+				{#each mSlice.visible as thread (thread.id)}
+					{@render threadRow(thread, { indented: true, showMachineTag: false })}
 				{/each}
+				{#if mSlice.hiddenCount > 0 || showMoreMachines[machine.slug]}
+					<button
+						type="button"
+						class="rail-show-more rail-show-more--indented ws-interactive"
+						onclick={() => toggleShowMore(machine.slug)}
+					>
+						{showMoreMachines[machine.slug]
+							? 'Show fewer'
+							: `Show ${mSlice.hiddenCount} more`}
+					</button>
+				{/if}
 			</div>
+		{/if}
+	</section>
+{/snippet}
+
+		{#if workspaceStore.railGroupMode === 'machine'}
+			{#if activeMachines.length > 0}
+				<div class="rail-machines">
+					{#each activeMachines as machine (machine.slug)}
+						{@render machineGroup(machine)}
+					{/each}
+				</div>
+			{/if}
+
+			{#if stoppedMachines.length > 0}
+				<section class="rail-section rail-section--done rail-section--stopped">
+					<button
+						type="button"
+						class="rail-done-toggle ws-interactive"
+						aria-expanded={stoppedOpen}
+						onclick={() => {
+							stoppedExpanded = !stoppedExpanded;
+						}}
+					>
+						<Icons name={stoppedOpen ? 'chevron-down' : 'chevron-right'} size={11} />
+						<span>Stopped</span>
+						<span class="rail-sec-count ws-tabular">{stoppedMachines.length}</span>
+					</button>
+					{#if stoppedOpen}
+						<div class="rail-machines rail-machines--stopped">
+							{#each stoppedMachines as machine (machine.slug)}
+								{@render machineGroup(machine)}
+							{/each}
+						</div>
+					{/if}
+				</section>
+			{/if}
 		{:else}
 			{#if nonNeedsOpenThreads.length > 0}
 				<section class="rail-section">
@@ -1221,8 +1281,8 @@
 	.rail-needs-title {
 		flex: 1;
 		min-width: 0;
-		font-size: var(--ws-text-md);
-		line-height: 18px;
+		font-size: var(--ws-text-sm);
+		line-height: 17px;
 		font-weight: 500;
 		color: var(--ws-ink);
 		white-space: nowrap;
@@ -1252,7 +1312,16 @@
 	.rail-machines {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
+		gap: 4px;
+	}
+
+	.rail-machines--stopped {
+		gap: 1px;
+		margin-top: 2px;
+	}
+
+	.rail-section--stopped {
+		margin-top: 10px;
 	}
 
 	.rail-machine-group {
@@ -1265,7 +1334,7 @@
 		display: flex;
 		align-items: center;
 		gap: 6px;
-		height: 32px;
+		height: 29px;
 		padding: 0 6px;
 		border-radius: var(--ws-radius-sm);
 		cursor: pointer;
@@ -1315,11 +1384,19 @@
 		flex: 1;
 		min-width: 0;
 		font-size: var(--ws-text-md);
-		font-weight: 600;
+		font-weight: 500;
 		color: var(--ws-ink);
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+
+	.rail-machine-head.is-stopped .rail-machine-name {
+		font-weight: 400;
+		color: var(--ws-ink-2);
+	}
+	.rail-machine-head.is-stopped:hover .rail-machine-name {
+		color: var(--ws-ink);
 	}
 
 	.rail-machine-state {
@@ -1371,13 +1448,13 @@
 		margin-top: 2px;
 	}
 
-	/* Single-line 30px Thread Rows */
+	/* Single-line 27px Thread Rows */
 	.rail-thread {
 		position: relative;
 		display: flex;
 		align-items: center;
 		gap: 8px;
-		height: 30px;
+		height: 27px;
 		padding: 0 8px;
 		border-radius: var(--ws-radius-sm);
 		cursor: pointer;
@@ -1400,8 +1477,8 @@
 	.rail-thread-title {
 		flex: 1;
 		min-width: 0;
-		font-size: var(--ws-text-md);
-		line-height: 18px;
+		font-size: var(--ws-text-sm);
+		line-height: 17px;
 		font-weight: 400;
 		color: var(--ws-ink-2);
 		white-space: nowrap;

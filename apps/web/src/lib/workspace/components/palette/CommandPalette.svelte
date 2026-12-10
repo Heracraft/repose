@@ -264,7 +264,7 @@
 				title: workspaceStore.railOpen ? 'Hide sidebar' : 'Show sidebar',
 				subtitle: 'Toggle machine and thread rail',
 				keywords: 'sidebar rail navigation panel toggle',
-				shortcut: '⌘B',
+				shortcut: '⌘\\',
 				icon: 'sidebar',
 				run: () => {
 					workspaceStore.railOpen = !workspaceStore.railOpen;

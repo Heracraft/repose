@@ -177,7 +177,7 @@ func (w *Watcher) Say(ctx context.Context, r SayRequest) (SayOutcome, error) {
 		w.pending = map[string]*pendingSay{}
 	}
 	w.pending[window] = &pendingSay{id: r.ID, text: SayText(r), sender: r.Sender, at: w.now()}
-	ready := saySendable(ws.state) || w.freshAgent(ws)
+	ready := !ws.inMode && (saySendable(ws.state) || w.freshAgent(ws))
 	slug := w.slugs.Slug()
 	w.mu.Unlock()
 	if replaced && !typing {
@@ -500,7 +500,7 @@ func (w *Watcher) drainSays(ctx context.Context, slug string) {
 			gone = append(gone, window)
 			continue
 		}
-		if saySendable(ws.state) || w.freshAgent(ws) {
+		if !ws.inMode && (saySendable(ws.state) || w.freshAgent(ws)) {
 			ready = append(ready, window)
 		}
 	}
@@ -548,10 +548,10 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 		w.delivering = map[string]bool{}
 	}
 	w.delivering[window] = true
-	agent, text, sender := ws.agent, p.text, p.sender
+	agent, text, sender, paneID := ws.agent, p.text, p.sender, ws.paneID
 	w.mu.Unlock()
 
-	sh := agentprompt.TmuxShell(sayTarget(slug, window))
+	sh := agentprompt.TmuxShell(sayTargetFor(slug, window, paneID))
 	script := agentprompt.Guard(sh) + agentprompt.For(sh, text)
 	// Before the script: the agent's prompt hook fires while it still
 	// runs (it waits after the Enter), so whoever reads that hook must
@@ -612,21 +612,23 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 		return delivery{dialog: res.ExitCode}
 	}
 	// A failure is retried at the next refresh, SayTries times, unless
-	// the agent took the text and did not submit it (I-752's exit 5):
-	// typing it again would stack a second copy on the first, so that
-	// one is dropped at once.
+	// the agent took the text and did not submit it (I-752's exit 5) or
+	// the pane is already gone: typing again would stack a duplicate or
+	// retry a dead pane, so those drop at once.
 	notSubmitted := err == nil && res.ExitCode == agentprompt.ExitNotSubmitted
+	reason := "tmux_failed"
+	if notSubmitted {
+		reason = "not_submitted"
+	} else if err == nil {
+		reason = deliverFailure(string(res.Stderr))
+	}
 	cur.tries++
 	tries := cur.tries
-	give := notSubmitted || tries >= SayTries
+	give := notSubmitted || reason == "pane_gone" || tries >= SayTries
 	if give {
 		delete(w.pending, window)
 	}
 	w.mu.Unlock()
-	reason := "tmux_failed"
-	if notSubmitted {
-		reason = "not_submitted"
-	}
 	level := w.log.Info
 	if give {
 		level = w.log.Warn
@@ -634,14 +636,43 @@ func (w *Watcher) deliverSay(ctx context.Context, slug, window string, drained b
 	level("message not delivered", "event", "agent_prompted", "agent", agent, "window", window,
 		"reason", reason, "tries", tries, "dropped", give)
 	if give {
-		why := window + " did not take your message"
-		if notSubmitted {
-			why = "your message is typed into " + window + " but was not sent; press Enter in its terminal"
-		}
+		why := deliverFailureSentence(window, reason)
 		w.emit.AgentEvent(agent, window, KindAgentNotPrompted, why)
 		w.sayDropped(p.id, why)
 	}
 	return delivery{}
+}
+
+// deliverFailure classifies tmux stderr from a failed submit script into a
+// bounded reason without quoting tenant text or session names (I-2089).
+func deliverFailure(stderr string) string {
+	switch {
+	case strings.Contains(stderr, "can't find pane"):
+		return "pane_gone"
+	case strings.Contains(stderr, "can't find window"):
+		return "window_ambiguous"
+	case strings.Contains(stderr, "no server running"):
+		return "server_down"
+	case strings.Contains(stderr, "invalid flag"), strings.Contains(stderr, "unknown flag"):
+		return "invalid_flag"
+	default:
+		return "tmux_failed"
+	}
+}
+
+func deliverFailureSentence(window, reason string) string {
+	switch reason {
+	case "not_submitted":
+		return "your message is typed into " + window + " but was not sent; press Enter in its terminal"
+	case "pane_gone":
+		return window + " closed before your message went in"
+	case "window_ambiguous":
+		return window + " matched more than one tmux window; address it by agent id or pane"
+	case "server_down":
+		return "tmux is not running on this machine, so your message did not reach " + window
+	default:
+		return window + " did not accept the message (tmux error)"
+	}
 }
 
 // guardExit reports whether a submit script's exit is agentprompt.Guard
@@ -658,6 +689,15 @@ func guardExit(code int) bool {
 // prefix never hits another window (as setWindowState spells it).
 func sayTarget(slug, window string) string {
 	return agentprompt.Quote("=" + slug + ":=" + window)
+}
+
+// sayTargetFor targets the immutable pane id ("%N") when known so duplicate
+// window names and automatic renames never break delivery (I-2089).
+func sayTargetFor(slug, window, paneID string) string {
+	if paneID != "" {
+		return agentprompt.Quote(paneID)
+	}
+	return sayTarget(slug, window)
 }
 
 // PendingSays is how many messages wait in this guest, for tests.

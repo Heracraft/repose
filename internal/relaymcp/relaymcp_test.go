@@ -80,7 +80,7 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 	})
 	mux.HandleFunc("POST /relay/send", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"code":"busy","message":"w2 already has a message waiting; send again when it has taken that one"}`))
+		_, _ = w.Write([]byte(`{"code":"not_found","message":"no agent w2 on this machine","hint":"available agents: w1 (a1, idle)"}`))
 	})
 	mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&gotWait)
@@ -102,7 +102,7 @@ func TestToolsReachTheRelayAndTheWaitIsCappedForTheClient(t *testing.T) {
 		t.Fatalf("agents_list = %q %v", out, isErr)
 	}
 	out, isErr = text(t, call(4, "tools/call", map[string]any{"name": "agent_send", "arguments": map[string]any{"to": "w2", "text": "x"}}))
-	if !isErr || out != "w2 already has a message waiting; send again when it has taken that one" {
+	if !isErr || out != "no agent w2 on this machine (available agents: w1 (a1, idle))" {
 		t.Fatalf("agent_send = %q %v", out, isErr)
 	}
 	out, _ = text(t, call(5, "tools/call", map[string]any{"name": "agent_wait", "arguments": map[string]any{"timeout_s": 600}}))
@@ -126,10 +126,34 @@ func TestAnOlderGuestdIsNamed(t *testing.T) {
 }
 
 func TestWaitCaps(t *testing.T) {
-	for client, want := range map[string]int{"codex-mcp-client": 50, "gemini-cli-mcp-client": 540, "": 50, "claude-code": 50} {
+	for client, want := range map[string]int{
+		"codex-mcp-client":      50,
+		"gemini-cli-mcp-client": 540,
+		"claude-code":           120,
+		"antigravity-cli":       120,
+		"agy":                   120,
+		"":                      50,
+	} {
 		if got := int(WaitCap(client).Seconds()); got != want {
 			t.Errorf("WaitCap(%q) = %d, want %d", client, got, want)
 		}
+	}
+}
+
+func TestNonBlockingWaitForwardsBlockFalse(t *testing.T) {
+	var got struct {
+		TimeoutS int   `json:"timeout_s"`
+		Block    *bool `json:"block"`
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_, _ = w.Write([]byte(`{"kind":"timeout","hint":"no unread messages"}`))
+	})
+	call := session(t, guestd(t, mux))
+	out, isErr := text(t, call(1, "tools/call", map[string]any{"name": "agent_wait", "arguments": map[string]any{"block": false}}))
+	if isErr || got.Block == nil || *got.Block || got.TimeoutS != 0 || !strings.Contains(out, `"no unread messages"`) {
+		t.Fatalf("non-blocking wait: out=%q isErr=%v got=%+v", out, isErr, got)
 	}
 }
 

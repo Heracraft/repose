@@ -112,6 +112,8 @@ var notCommands = map[string]string{
 	"agents_list":          "an MCP tool of repose-agents",
 	"agent_send":           "an MCP tool of repose-agents",
 	"agent_wait":           "an MCP tool of repose-agents",
+	"reply_to":             "an argument of agent_send (I-2090)",
+	"block":                "an argument of agent_wait (I-2090)",
 }
 
 type guideLine struct {

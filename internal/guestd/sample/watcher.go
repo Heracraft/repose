@@ -175,6 +175,14 @@ type windowState struct {
 	born bool
 	// seenAt is when this guestd first saw the window.
 	seenAt time.Time
+	// paneID and windowID are tmux's immutable "%N" and "@N" targets (I-2089).
+	paneID   string
+	windowID string
+	// inMode is true while the tmux pane is in copy-mode (I-2089).
+	inMode bool
+	// cwd is tmux's pane_current_path; local relay only, never logged or
+	// sent off the guest (I-2090).
+	cwd string
 }
 
 // Watcher keeps the guest's signals fresh in the background so that a Sample
@@ -220,10 +228,12 @@ type Watcher struct {
 	// doneWindows asks the trigger registry which windows hold a done
 	// run it keeps (SetDoneWindows, DECISIONS I-1941). nil means none.
 	doneWindows func() map[string]bool
-	// herdrKeys is each herdr pane id's key at the last refresh, and
-	// tmuxKeys the tmux windows' names, for hook resolution (I-506).
+	// herdrKeys is each herdr pane id's key at the last refresh, tmuxKeys
+	// the tmux windows' keys, and paneKeys each tmux "%N" pane id's key for
+	// unambiguous hook resolution (I-506, I-2089).
 	herdrKeys map[string]string
 	tmuxKeys  map[string]bool
+	paneKeys  map[string]string
 	// herdrDropped is the herdr pane ids the last refresh left out because
 	// an earlier pane had their key: a hook from one changes no state.
 	herdrDropped map[string]bool
@@ -524,14 +534,17 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 
 	now := w.now()
 	type emission struct {
-		agent, window, state, kind, summary string
+		agent, window, windowID, state, kind, summary string
 		// tmux: the window is a live tmux window, whose StateOption
 		// follows the state.
 		tmux bool
 	}
+	type unsetTarget struct {
+		window, windowID string
+	}
 	var states []emission
 	var events []emission
-	var unset []string // tmux windows whose StateOption goes
+	var unset []unsetTarget // tmux windows whose StateOption goes
 
 	w.mu.Lock()
 	if tmuxErr == nil {
@@ -556,6 +569,7 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 	panes := map[int]string{} // an agent window's pane pid -> its agent
 	paneWin := map[int]string{}
 	tmuxKeys := map[string]bool{}
+	paneKeys := map[string]string{}
 	var all []Pane
 	for _, p := range tmuxPanes {
 		if !w.procs.treeHasAnyComm(children, p.RootPID, binaries[p.Agent]) {
@@ -564,6 +578,9 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 			continue
 		}
 		tmuxKeys[p.Key] = true
+		if p.PaneID != "" {
+			paneKeys[p.PaneID] = p.Key
+		}
 		all = append(all, p)
 	}
 	// herdr keys step aside for tmux windows. When tmux could not be read
@@ -626,6 +643,10 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 		}
 		busy := false
 		if p.RootPID > 0 {
+			ws.paneID = p.PaneID
+			ws.windowID = p.WindowID
+			ws.inMode = p.InMode
+			ws.cwd = p.CWD
 			panes[p.RootPID] = p.Agent
 			paneWin[p.RootPID] = p.Key
 			if pid, start, ok := splitProcKey(ws.agentID); !ok || w.procStart(pid) != start {
@@ -655,7 +676,7 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 		}
 		if ws.state != ws.announced && now.Sub(ws.stateSince) >= StateDebounce {
 			ws.announced = ws.state
-			states = append(states, emission{agent: p.Agent, window: p.Key, state: ws.state, tmux: source == multiplexer.Tmux})
+			states = append(states, emission{agent: p.Agent, window: p.Key, windowID: ws.windowID, state: ws.state, tmux: source == multiplexer.Tmux})
 		}
 
 		if p.RootPID > 0 {
@@ -684,7 +705,7 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 			// The agent exited and its shell may keep the window open:
 			// the window's StateOption goes, so neither the status line
 			// nor `repose ps` shows the agent's last state (I-631).
-			unset = append(unset, name)
+			unset = append(unset, unsetTarget{window: name, windowID: ws.windowID})
 		}
 		delete(w.windows, name)
 		delete(w.hooks, name)
@@ -715,6 +736,7 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 		w.agentPanes = panes
 		w.paneWindows = paneWin
 		w.tmuxKeys = tmuxKeys
+		w.paneKeys = paneKeys
 		w.panesRead = true
 	}
 	w.herdrKeys = herdrKeys
@@ -727,16 +749,16 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 		w.log.Info("agent state changed", "event", "agent_state", "agent", e.agent, "state", e.state)
 		w.emit.AgentState(e.agent, e.window, e.state)
 		if e.tmux {
-			if err := w.tmux.client.setWindowState(ctx, slug, e.window, e.state); err != nil {
+			if err := w.tmux.client.setWindowState(ctx, slug, e.window, e.windowID, e.state); err != nil {
 				w.log.Debug("could not mark the tmux window's state",
 					"event", "agent_state", "error_code", sysdep.CodeOf(err))
 			}
 		}
 	}
-	for _, window := range unset {
+	for _, u := range unset {
 		// A window that closed altogether has nothing to unset; tmux
 		// says so, and that is not worth more than a debug line.
-		if err := w.tmux.client.unsetWindowState(ctx, slug, window); err != nil {
+		if err := w.tmux.client.unsetWindowState(ctx, slug, u.window, u.windowID); err != nil {
 			w.log.Debug("could not clear the tmux window's state",
 				"event", "agent_state", "error_code", sysdep.CodeOf(err))
 		}
@@ -873,8 +895,18 @@ func (w *Watcher) ResolveHerdr(ctx context.Context, ref string) (string, bool) {
 	return key, true
 }
 
-// WindowOfTmuxPane resolves a tmux pane id ($TMUX_PANE) to its window name.
+// WindowOfTmuxPane resolves a tmux pane id ($TMUX_PANE) to its watcher key.
+// Checking paneKeys first resolves duplicate window names unambiguously
+// without forking tmux (I-2089).
 func (w *Watcher) WindowOfTmuxPane(ctx context.Context, pane string) (string, error) {
+	if pane != "" {
+		w.mu.Lock()
+		k := w.paneKeys[pane]
+		w.mu.Unlock()
+		if k != "" {
+			return k, nil
+		}
+	}
 	return w.tmux.client.windowOfPane(ctx, pane)
 }
 

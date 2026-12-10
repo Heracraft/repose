@@ -52,15 +52,15 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-header-h: 48px;
 	--ws-mobile-header-h: 52px;
 	--ws-mobile-nav-h: 56px;
-	--ws-rail-w: 264px;
+	--ws-rail-w: 240px;
 	--ws-prose-max: 720px;
 
-	/* 5-step Type Scale */
-	--ws-text-xs: 11px;
-	--ws-text-sm: 12px;
-	--ws-text-md: 13px;
-	--ws-text-base: 14px;
-	--ws-text-lg: 16px;
+	/* 5-step Type Scale (rem so workspace matches the dashboard's root scale) */
+	--ws-text-xs: 0.6875rem;
+	--ws-text-sm: 0.75rem;
+	--ws-text-md: 0.8125rem;
+	--ws-text-base: 0.875rem;
+	--ws-text-lg: 1rem;
 
 	/* 3-step Radius (+ 999px strictly for dots/switches) */
 	--ws-radius-sm: 6px;

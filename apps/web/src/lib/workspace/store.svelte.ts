@@ -576,7 +576,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	// Layout state (persisted under repose.ws.*)
 	#railOpen = $state<boolean>(true);
-	#railWidthPx = $state<number>(264);
+	#railWidthPx = $state<number>(240);
 	#railGroupMode = $state<RailGroupMode>('machine');
 	#collapsedMachines = $state<Record<string, boolean>>({});
 	#inspectorMode = $state<InspectorMode | null>(null);
@@ -615,7 +615,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (isBrowser()) {
 			const isWide = window.innerWidth >= 1024;
 			this.#railOpen = readBool('railOpen', isWide);
-			this.#railWidthPx = readNum('railWidthPx', 264, 232, 320);
+			this.#railWidthPx = readNum('railWidthPx', 240, 220, 320);
 			this.#railGroupMode = readString(
 				'railGroupMode',
 				['machine', 'recent'] as const,

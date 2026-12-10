@@ -32,13 +32,16 @@ const protocol = "2025-06-18"
 // WaitCap is agent_wait's limit for a client, below that client's own
 // tool-call timeout, so a wait ends as `timeout` rather than as the
 // client's error: Codex's default tool timeout is 60 s (tool_timeout_sec),
-// Gemini CLI's 600 s (MCP_DEFAULT_TIMEOUT_MSEC). A client not measured gets
-// the shortest.
+// Gemini CLI's 600 s (MCP_DEFAULT_TIMEOUT_MSEC), Claude Code and Antigravity
+// allow longer calls (capped conservatively at 120 s). A client not measured
+// gets 50 s.
 func WaitCap(client string) time.Duration {
 	c := strings.ToLower(client)
 	switch {
 	case strings.Contains(c, "gemini"):
 		return 540 * time.Second
+	case strings.Contains(c, "claude"), strings.Contains(c, "antigravity"), strings.Contains(c, "agy"):
+		return 120 * time.Second
 	}
 	return 50 * time.Second
 }
@@ -199,25 +202,28 @@ func Tools() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "agents_list",
-			"description": "List the other coding agents on this machine, with their ids and whether each is working or idle.",
+			"description": "List the coding agents on this machine with their id, agent type, window name, working dir, git branch, tmux pane, state (working/idle/needs_input), reach, queued outbound count, and unread count on self.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
 			"name": "agent_send",
-			"description": "Send a message to another agent on this machine. It reaches the agent at its prompt, or when its current turn ends. " +
-				"Its answer and the end of its turn come back through agent_wait.",
+			"description": "Send a message or reply to another agent on this machine. Delivered immediately when idle or inside agent_wait; queued in FIFO order when busy (up to 16 per peer) without clobbering other senders. " +
+				"Replies and turn ends arrive via agent_wait or wake you when you end your turn. For handoffs over 4 KB, write a file in the checkout and send its path.",
 			"inputSchema": map[string]any{"type": "object", "required": []string{"to", "text"}, "properties": map[string]any{
-				"to":     str("the agent's id or name from agents_list"),
-				"text":   str("the message, at most 4 KB"),
-				"msg_id": str("optional; a resend with the same id is one message"),
+				"to":       str("peer id, 6+ char short id, name, tmux pane (%N), or unique dir/branch from agents_list"),
+				"text":     str("the message, at most 3.8 KB"),
+				"reply_to": str("optional msg_id of the incoming message you are replying to"),
+				"msg_id":   str("optional idempotency key; a resend with the same msg_id is one message"),
 			}},
 		},
 		{
-			"name":        "agent_wait",
-			"description": "Wait for the next answer, turn end or question from an agent you sent to. Returns timeout when nothing came; call it again.",
+			"name": "agent_wait",
+			"description": "Receive the next reply, incoming peer message, turn end, question, or delivery update. Pass block=false for an immediate non-blocking inbox check. " +
+				"For long peer tasks, prefer ending your turn instead of looping on timeout: the relay wakes you when the peer replies or finishes.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
-				"from":      str("optional; only this agent's id"),
-				"timeout_s": map[string]any{"type": "integer", "description": "seconds to wait; capped for this client"},
+				"from":      str("optional; filter by peer id, short id, name, pane, dir, or branch"),
+				"timeout_s": map[string]any{"type": "integer", "description": "seconds to wait when blocking; capped for this client"},
+				"block":     map[string]any{"type": "boolean", "description": "default true; set false to check unread messages without waiting"},
 			}},
 		},
 	}
@@ -244,10 +250,13 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 		var w struct {
 			From     string `json:"from,omitempty"`
 			TimeoutS int    `json:"timeout_s,omitempty"`
+			Block    *bool  `json:"block,omitempty"`
 		}
 		_ = json.Unmarshal(p.Arguments, &w)
 		limit := WaitCap(s.client)
-		if d := time.Duration(w.TimeoutS) * time.Second; d <= 0 || d > limit {
+		if w.Block != nil && !*w.Block {
+			w.TimeoutS = 0
+		} else if d := time.Duration(w.TimeoutS) * time.Second; d <= 0 || d > limit {
 			w.TimeoutS = int(limit / time.Second)
 		}
 		body, _ := json.Marshal(w)
@@ -255,7 +264,7 @@ func (s *Server) call(ctx context.Context, params json.RawMessage) map[string]an
 		if res["restarted"] == true {
 			// The connection broke under a wait: guestd restarted, and its
 			// mailboxes and waiting messages went with it.
-			return toolText("relay_restarted: the machine's relay restarted, and what was waiting for this agent was dropped; call agent_wait again", true)
+			return toolText("relay_restarted: the machine's relay restarted, and what was waiting for this agent was dropped; call agents_list to check peers", true)
 		}
 		return res
 	}
@@ -284,10 +293,16 @@ func (s *Server) forward(parent context.Context, method, path string, body []byt
 		return toolText(string(bytes.TrimSpace(b)), false)
 	case http.StatusConflict:
 		var ref struct {
+			Code    string `json:"code"`
 			Message string `json:"message"`
+			Hint    string `json:"hint"`
 		}
 		if json.Unmarshal(b, &ref) == nil && ref.Message != "" {
-			return toolText(ref.Message, true)
+			msg := ref.Message
+			if ref.Hint != "" {
+				msg += " (" + ref.Hint + ")"
+			}
+			return toolText(msg, true)
 		}
 	case http.StatusBadRequest:
 		if !bytes.HasPrefix(b, []byte("unknown_agent")) {

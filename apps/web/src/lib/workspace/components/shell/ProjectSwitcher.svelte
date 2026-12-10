@@ -27,6 +27,18 @@
 		return m.state === 'running' && m.resting?.tier === 'paused';
 	}
 
+	function machineRank(m: Machine): number {
+		if (m.state === 'running' && !m.resting) return 0;
+		if (m.state === 'error') return 1;
+		if (m.state !== 'stopped' && m.state !== 'destroyed' && !isPaused(m) && !isFrozen(m)) return 2;
+		if (isPaused(m) || isFrozen(m)) return 3;
+		return 4;
+	}
+
+	let sortedMachines = $derived(
+		[...workspaceStore.machines].sort((a, b) => machineRank(a) - machineRank(b))
+	);
+
 	function stateLabel(m: Machine): string {
 		if (isFrozen(m)) return 'Frozen';
 		if (isPaused(m)) return 'Paused';
@@ -87,7 +99,7 @@
 				</button>
 			</div>
 			<div class="ps-list ws-scroll" role="menu">
-				{#each workspaceStore.machines as m (m.slug)}
+				{#each sortedMachines as m (m.slug)}
 					{@const active = m.slug === workspaceStore.activeMachineSlug}
 					{@const frozen = isFrozen(m)}
 					{@const paused = isPaused(m)}
@@ -161,7 +173,7 @@
 	{:else}
 		<div class="ps-pop ws-scroll" role="menu" aria-label="Switch machine">
 			<div class="ps-pop-head">Machines</div>
-			{#each workspaceStore.machines as m (m.slug)}
+			{#each sortedMachines as m (m.slug)}
 				{@const active = m.slug === workspaceStore.activeMachineSlug}
 				{@const frozen = isFrozen(m)}
 				{@const paused = isPaused(m)}

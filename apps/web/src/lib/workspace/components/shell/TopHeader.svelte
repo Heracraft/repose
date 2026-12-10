@@ -415,7 +415,7 @@
 			<button
 				type="button"
 				class="icon-btn ws-interactive"
-				title={workspaceStore.railOpen ? 'Hide sidebar (⌘B)' : 'Show sidebar (⌘B)'}
+				title={workspaceStore.railOpen ? 'Hide sidebar (⌘\\)' : 'Show sidebar (⌘\\)'}
 				aria-label={workspaceStore.railOpen ? 'Hide sidebar' : 'Show sidebar'}
 				aria-pressed={workspaceStore.railOpen}
 				onclick={() => {

@@ -26,7 +26,8 @@ const AGENT_KINDS = [
 	'agent_message',
 	'agent_question',
 	'agent_done',
-	'agent_prompted'
+	'agent_prompted',
+	'agent_not_prompted'
 ];
 
 /** Kinds that say something failed, beyond the *_failed ones. */
@@ -117,6 +118,9 @@ const LABELS: Record<string, { label: string; tone: EventTone }> = {
 	// A message the owner sent with `repose say`, typed into the agent's
 	// terminal (I-1144). The summary is who sent it, never the message.
 	agent_prompted: { label: 'got a message', tone: 'neutral' },
+	// A waiting message dropped before going into the agent's terminal
+	// (I-1764, I-2090). The summary is the cause, never the message.
+	agent_not_prompted: { label: 'message not delivered', tone: 'attention' },
 	guest_state_changed: { label: 'machine', tone: 'neutral' },
 	base_updated: { label: 'base', tone: 'neutral' },
 	// "unused" is the fixed word for a machine nobody has touched for a

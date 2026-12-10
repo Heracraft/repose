@@ -119,7 +119,7 @@ $ repose say "run the tests before you commit"
 
 ## Agents that talk to each other
 
-Agents on one machine can hand each other work, whatever their brand. Ask one: "give the tests to codex in w2, the docs to opencode in w3, and tell me when both are done." Messages stay on the machine.
+Agents on one machine can hand each other work, whatever their brand. Ask one: "give the tests to codex in w2, the docs to opencode in w3, and tell me when both are done." Messages stay on the machine, wait in order while a target agent works or sits in tmux scrollback, and never displace your own `repose say`.
 
 To turn it off:
 

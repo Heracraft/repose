@@ -147,6 +147,13 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 			}
 		}
 
+		// '[': Toggle Left Rail when not typing in an input or terminal (browser-safe, no Firefox/Zen Cmd+B conflict).
+		if (!mod && !e.altKey && !e.shiftKey && e.key === '[' && !inTerminal && !isEditableTarget(e.target)) {
+			e.preventDefault();
+			workspaceStore.railOpen = !workspaceStore.railOpen;
+			return;
+		}
+
 		if (!mod || e.altKey) return;
 
 		// mod+Shift+E: Cycle reasoning effort when active model supports effort levels.
@@ -197,9 +204,10 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 		// Let terminal receive standard control sequences (Ctrl+D, Ctrl+N, Ctrl+B, Ctrl+Y).
 		if (inTerminal) return;
 
-		// mod+B: Toggle Left Rail.
-		if (key === 'b' && !e.shiftKey) {
+		// mod+\ (primary, browser-safe) or mod+B: Toggle Left Rail.
+		if ((code === 'Backslash' || key === '\\' || key === 'b') && !e.shiftKey) {
 			e.preventDefault();
+			e.stopPropagation();
 			workspaceStore.railOpen = !workspaceStore.railOpen;
 		}
 	};
