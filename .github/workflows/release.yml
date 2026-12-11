@@ -35,6 +35,7 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN || github.token }}
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
 
   sign:
     needs: goreleaser
