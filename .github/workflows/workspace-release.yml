@@ -1,0 +1,81 @@
+# Zero-restart repose-workspace binary releases (DECISIONS I-2096).
+#
+# On a tag `workspace-<version>` (`git tag workspace-2026.12.11.2 && git push
+# origin workspace-2026.12.11.2`):
+#   Builds static Linux amd64 and arm64 binaries of cmd/repose-workspace,
+#   writes and signs manifest-workspace.json with REPOSE_RELEASE_SIGNING_KEY
+#   (verified against the repo's pinned release public key before upload),
+#   and publishes a --latest=false release on Heracraft/repose.
+#
+# Every host type (Cloud Linux, Own Linux, and Apple Silicon Mac mini) runs
+# Linux guests and fetches linux/<arch> from this release.
+name: workspace-release
+on:
+  push:
+    tags: ["workspace-[0-9]*"]
+permissions: {}
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/workspace-')
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN || github.token }}
+      RELEASE_REPO: Heracraft/repose
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: build repose-workspace linux binaries
+        run: |
+          v=${VERSION#workspace-}
+          mkdir -p dist
+          for a in amd64 arm64; do
+            GOOS=linux GOARCH=$a CGO_ENABLED=0 go build -trimpath \
+              -ldflags "-s -w -X main.version=$v" \
+              -o "dist/repose-workspace-linux-$a" ./cmd/repose-workspace
+          done
+          (cd dist && sha256sum repose-workspace-linux-* > SHA256SUMS)
+      - name: sign manifest-workspace.json and publish release
+        env:
+          REPOSE_RELEASE_SIGNING_KEY: ${{ secrets.REPOSE_RELEASE_SIGNING_KEY }}
+        run: |
+          v=${VERSION#workspace-}
+          if [ -z "$REPOSE_RELEASE_SIGNING_KEY" ]; then
+            echo "::error::REPOSE_RELEASE_SIGNING_KEY is not set in the release environment; nothing is published"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release-signing-key.pem"
+          pub="$RUNNER_TEMP/release.pub"
+          (umask 077 && printf '%s\n' "$REPOSE_RELEASE_SIGNING_KEY" > "$key")
+          sed -n "/^RELEASE_PUBKEY='/,/END PUBLIC KEY/p" install.sh |
+            sed "s/^RELEASE_PUBKEY='//; s/'\$//" > "$pub"
+          base="https://github.com/$RELEASE_REPO/releases/download/workspace-$v"
+          a_url="$base/repose-workspace-linux-amd64"
+          r_url="$base/repose-workspace-linux-arm64"
+          a_sum=$(sha256sum dist/repose-workspace-linux-amd64 | awk '{ print $1 }')
+          r_sum=$(sha256sum dist/repose-workspace-linux-arm64 | awk '{ print $1 }')
+          printf 'repose-workspace-manifest v1\nversion %s\namd64 %s %s\narm64 %s %s\n' \
+            "$v" "$a_sum" "$a_url" "$r_sum" "$r_url" > "$RUNNER_TEMP/signed"
+          openssl dgst -sha256 -sign "$key" -out "$RUNNER_TEMP/sig" "$RUNNER_TEMP/signed"
+          openssl dgst -sha256 -verify "$pub" -signature "$RUNNER_TEMP/sig" "$RUNNER_TEMP/signed" >/dev/null
+          rm -f "$key"
+          jq -n --arg v "$v" --arg au "$a_url" --arg as "$a_sum" --arg ru "$r_url" --arg rs "$r_sum" \
+            --arg sig "$(base64 -w0 < "$RUNNER_TEMP/sig")" \
+            '{version: $v, arches: {amd64: {url: $au, sha256: $as}, arm64: {url: $ru, sha256: $rs}}, signature: $sig}' \
+            > dist/manifest-workspace.json
+          gh release create "workspace-$v" --repo "$RELEASE_REPO" --target main --latest=false \
+            --title "repose-workspace $v" \
+            --notes "repose-workspace $v Linux binaries and signed manifest-workspace.json for zero-restart guest hot-swaps." \
+            dist/repose-workspace-linux-amd64 dist/repose-workspace-linux-arm64 \
+            dist/SHA256SUMS dist/manifest-workspace.json
+          for f in repose-workspace-linux-amd64 repose-workspace-linux-arm64 manifest-workspace.json; do
+            curl -fsSL -o "$RUNNER_TEMP/check" "$base/$f"
+            cmp "$RUNNER_TEMP/check" "dist/$f"
+          done

@@ -2,6 +2,7 @@ package system
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -48,6 +49,9 @@ func overlayRoot(t *testing.T, mountsPrefix string, lower ...string) (sysdep.Pat
 func mkWhiteout(t *testing.T, v storeView, name string) {
 	t.Helper()
 	if err := syscall.Mknod(filepath.Join(v.upper, name), syscall.S_IFCHR|0o600, 0); err != nil {
+		if errors.Is(err, syscall.EPERM) {
+			t.Skipf("mknod a whiteout requires CAP_MKNOD: %v", err)
+		}
 		t.Fatalf("mknod a whiteout: %v", err)
 	}
 }
