@@ -196,8 +196,21 @@ func TestDataDrivenUnknownKindAndLiveScopeUpdateE2E(t *testing.T) {
 	if !reflect.DeepEqual(acmeRow.NarrowScopes, []string{"audit:read", "projects:<read|edit>:<org/project>"}) {
 		t.Fatalf("acme narrow_scopes = %v", acmeRow.NarrowScopes)
 	}
-	if !reflect.DeepEqual(acmeRow.Agents, mcpreg.Agents) {
-		t.Fatalf("acme rendered agents = %v, want all 6 %v", acmeRow.Agents, mcpreg.Agents)
+	// Verify pi's rendered MCP view directly on disk (repose-mcp status only
+	// counts pi when /etc/repose/pi-extension.js exists on the host).
+	piRaw, err := os.ReadFile(filepath.Join(home, ".repose", "mcp", "agents", "pi.json"))
+	if err != nil {
+		t.Fatalf("read rendered pi.json: %v", err)
+	}
+	if !strings.Contains(string(piRaw), `"acme"`) || strings.Contains(string(piRaw), `"billing-rest"`) {
+		t.Fatalf("rendered pi.json unexpected: %s", piRaw)
+	}
+	wantAgents := mcpreg.Agents
+	if _, err := os.Stat("/etc/repose/pi-extension.js"); err != nil {
+		wantAgents = []string{"claude", "codex", "gemini", "agy", "opencode"}
+	}
+	if !reflect.DeepEqual(acmeRow.Agents, wantAgents) {
+		t.Fatalf("acme rendered agents = %v, want %v", acmeRow.Agents, wantAgents)
 	}
 	restRow, ok := byName["billing-rest"]
 	if !ok {
