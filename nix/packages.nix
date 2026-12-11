@@ -30,15 +30,20 @@ let
       # is imported by cmd/fake-logto (the dashboard's dev login), so the
       # vendor step needs it without the rest of test/.
       # images/hostd-bundle's files.go is imported by
-      # internal/hostd/hostfiles (DECISIONS I-1638) and embeds the four host
+      # internal/hostd/hostfiles (DECISIONS I-1638) and embeds the seven host
       # files named here; the rest of that image tree is not Go's.
+      # Every path in its //go:embed line must be listed here, or the hostd
+      # build fails with "no matching files found" (2026-12-11).
       in lib.any (p: rel == p || lib.hasPrefix (p + "/") rel || lib.hasPrefix (rel + "/") p)
         [ "go.mod" "go.sum" "cmd" "internal" "proto" "buf.yaml" "test/fake-logto"
           "images/hostd-bundle/files.go"
           "images/hostd-bundle/host/bin/repose-zram"
           "images/hostd-bundle/host/bin/repose-snapshots-volume"
           "images/hostd-bundle/host/systemd/repose-zram.service"
-          "images/hostd-bundle/host/systemd/repose-snapshots-volume.service" ];
+          "images/hostd-bundle/host/systemd/repose-snapshots-volume.service"
+          "images/hostd-bundle/host/bin/repose-hostd-update"
+          "images/hostd-bundle/host/systemd/repose-hostd-update.service"
+          "images/hostd-bundle/host/etc/repose/channel.pub" ];
   };
 
   bufTemplate = pkgs.writeText "buf.gen.nix.yaml" (builtins.toJSON {
