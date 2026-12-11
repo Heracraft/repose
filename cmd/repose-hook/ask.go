@@ -837,8 +837,8 @@ func opened(code int, body []byte, o subOpts, c *http.Client) (hooks.AskState, *
 				msg: fmt.Sprintf("this project has no connector named %s", o.grant)}
 		case code == http.StatusNotFound && strings.Contains(string(body), "invalid_scope"):
 			msg := fmt.Sprintf("the %s connector has no scope %s", o.grant, o.scope)
-			if d := connectors.Lookup(connectorKind(o.grant)); d != nil {
-				if help := d.ScopeHelp(); help != "" {
+			if e, ok := connectorEntry(o.grant); ok {
+				if help := e.ScopeHelp(); help != "" {
 					msg += " (" + help + ")"
 				}
 			}
@@ -947,13 +947,10 @@ func grantArrived(name, scope string, had *connectors.GuestEntry, stderr io.Writ
 }
 
 // covers reports whether a live grant reaches scope: the same one, or a
-// narrow one holding every part scope names (DECISIONS I-1912), since the
-// api stores a narrow scope canonical and adds an ask to the live grant.
+// narrow one holding every part scope names (DECISIONS I-1912, I-2097), since
+// the api stores a narrow scope canonical and adds an ask to the live grant.
 func covers(e connectors.GuestEntry, scope string) bool {
-	if d := connectors.Lookup(connectors.Kind(e.Kind)); d != nil {
-		return d.ScopeCovers(e.Scope, scope)
-	}
-	return e.Scope == scope
+	return e.ScopeCovers(e.Scope, scope)
 }
 
 // lastsFor reports whether a live grant lasts for an ask of d more
@@ -979,14 +976,15 @@ func keptLine(name string, had *connectors.GuestEntry) string {
 	return "repose-ask: this machine keeps the " + name + " connector" + grantLine(e) + "\n"
 }
 
-// connectorKind returns the kind of name from mcp.json, or "".
-func connectorKind(name string) connectors.Kind {
+// connectorEntry returns the GuestEntry of name from mcp.json, if present.
+func connectorEntry(name string) (connectors.GuestEntry, bool) {
 	var gf connectors.GuestFile
 	b, err := os.ReadFile(connectorsFile())
 	if err != nil || json.Unmarshal(b, &gf) != nil {
-		return ""
+		return connectors.GuestEntry{}, false
 	}
-	return gf.Connectors[name].Kind
+	e, ok := gf.Connectors[name]
+	return e, ok
 }
 
 // liveGrant is connector's entry in mcp.json when its grant is live and

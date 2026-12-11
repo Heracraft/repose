@@ -40,6 +40,16 @@ function createWorkspaceMarked(): Marked {
 				const displayLang = rawLang || normalized || 'text';
 				const { html } = highlightCode(text, normalized ?? rawLang);
 				const cls = normalized ? `hljs language-${escapeHtml(normalized)}` : 'hljs';
+				const lineCount = text ? text.split('\n').length : 0;
+				const footer =
+					lineCount >= 18
+						? [
+								'<div class="ws-code-foot">',
+								`<span class="ws-code-lines ws-tabular">${lineCount} lines</span>`,
+								'<button type="button" class="ws-code-copy" data-ws-copy-code aria-label="Copy code">Copy</button>',
+								'</div>'
+							].join('')
+						: '';
 				return [
 					'<div class="ws-code-block">',
 					'<div class="ws-code-head">',
@@ -47,6 +57,7 @@ function createWorkspaceMarked(): Marked {
 					'<button type="button" class="ws-code-copy" data-ws-copy-code aria-label="Copy code">Copy</button>',
 					'</div>',
 					`<pre class="ws-code-scroll"><code class="${cls}">${html}</code></pre>`,
+					footer,
 					'</div>'
 				].join('');
 			},
@@ -56,8 +67,19 @@ function createWorkspaceMarked(): Marked {
 			},
 
 			link({ href, title, tokens }: Tokens.Link): string {
-				const safe = sanitizeHref(href);
+				const rawHref = (href ?? '').trim();
 				const label = this.parser.parseInline(tokens);
+				if (/^file:\/\//i.test(rawHref)) {
+					let filePath = rawHref.replace(/^file:\/\//i, '');
+					try {
+						filePath = decodeURIComponent(filePath);
+					} catch {
+						// Keep raw decoded fallback.
+					}
+					const cleanPath = filePath.replace(/#.*$/, '');
+					return `<button type="button" class="ws-md-file-link" data-ws-file-path="${escapeHtml(cleanPath)}" title="${escapeHtml(cleanPath)} · Click to copy path">${label}</button>`;
+				}
+				const safe = sanitizeHref(rawHref);
 				if (!safe) return label;
 				const external = /^https?:\/\//i.test(safe);
 				const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
@@ -139,8 +161,26 @@ export function renderUserPromptHtml(text: string): string {
  * Delegated click handler for markdown containers so every rendered code block's
  * Copy button works without per-block listeners or inline scripts.
  */
-export function handleMarkdownClick(event: MouseEvent): void {
+export function handleMarkdownClick(
+	event: MouseEvent,
+	onFilePathClick?: (filePath: string) => void
+): void {
 	const target = event.target as HTMLElement | null;
+	const fileBtn = target?.closest<HTMLButtonElement>('[data-ws-file-path]');
+	if (fileBtn) {
+		const fp = fileBtn.dataset.wsFilePath ?? '';
+		if (!fp) return;
+		if (onFilePathClick) {
+			onFilePathClick(fp);
+		} else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+			void navigator.clipboard.writeText(fp);
+		}
+		fileBtn.dataset.copied = 'true';
+		setTimeout(() => {
+			delete fileBtn.dataset.copied;
+		}, 1200);
+		return;
+	}
 	const btn = target?.closest<HTMLButtonElement>('[data-ws-copy-code]');
 	if (!btn) return;
 	const block = btn.closest('.ws-code-block');

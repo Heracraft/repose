@@ -39,6 +39,10 @@ var (
 	// cleared by the next Reconcile: a guest its monitor saw exit just
 	// before is one a host shutdown stopped (DECISIONS I-645).
 	keyHostdStoppedAt = []byte("hostd_stopped_at")
+	// keyWorkspaceBinary holds the last verified SetWorkspaceBinary payload
+	// (DECISIONS I-2096) so hostd restarts reconcile booting/waking guests
+	// immediately before api OnHello arrives. Additive in bucketMeta.
+	keyWorkspaceBinary = []byte("workspace_binary")
 )
 
 // ErrNotFound is returned for a missing guest or command.
@@ -188,6 +192,15 @@ type BaseImage struct {
 	Bytes             uint64    `json:"bytes"`
 	FetchedAt         time.Time `json:"fetched_at"`
 	UnreferencedSince time.Time `json:"unreferenced_since,omitempty"`
+}
+
+// WorkspaceBinary is the persisted target for zero-restart repose-workspace
+// binary hot-swaps (DECISIONS I-2096).
+type WorkspaceBinary struct {
+	ManifestJSON   []byte    `json:"manifest_json"`
+	Security       bool      `json:"security,omitempty"`
+	AllowDowngrade bool      `json:"allow_downgrade,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // MaxPastClosures bounds Guest.PastClosures.
@@ -732,4 +745,43 @@ func (d *DB) ListBaseImages() ([]*BaseImage, error) {
 		})
 	})
 	return out, err
+}
+
+// GetWorkspaceBinary reads the persisted workspace hot-swap target;
+// returns ErrNotFound when none is stored.
+func (d *DB) GetWorkspaceBinary() (*WorkspaceBinary, error) {
+	var w *WorkspaceBinary
+	err := d.db.View(func(tx *bolt.Tx) error {
+		v := tx.Bucket(bucketMeta).Get(keyWorkspaceBinary)
+		if len(v) == 0 {
+			return ErrNotFound
+		}
+		w = &WorkspaceBinary{}
+		return json.Unmarshal(v, w)
+	})
+	return w, err
+}
+
+// PutWorkspaceBinary persists the verified workspace hot-swap target.
+func (d *DB) PutWorkspaceBinary(w *WorkspaceBinary) error {
+	if w == nil {
+		return d.DeleteWorkspaceBinary()
+	}
+	if w.UpdatedAt.IsZero() {
+		w.UpdatedAt = time.Now().UTC()
+	}
+	v, err := json.Marshal(w)
+	if err != nil {
+		return err
+	}
+	return d.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketMeta).Put(keyWorkspaceBinary, v)
+	})
+}
+
+// DeleteWorkspaceBinary clears the persisted workspace hot-swap target.
+func (d *DB) DeleteWorkspaceBinary() error {
+	return d.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketMeta).Delete(keyWorkspaceBinary)
+	})
 }

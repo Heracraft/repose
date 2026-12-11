@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 
 	"golang.org/x/crypto/nacl/box"
 )
@@ -173,17 +174,252 @@ type GuestFile struct {
 	Connectors map[string]GuestEntry     `json:"connectors"`
 }
 
+// ProductSpec is one narrow-scope product in GuestEntry (DECISIONS I-2097),
+// persisted in /run/repose/connectors/mcp.json from ConnectorDelivery.products.
+type ProductSpec struct {
+	Name            string   `json:"name"`
+	Access          []string `json:"access,omitempty"`           // empty means ["read", "edit"]
+	Resource        string   `json:"resource,omitempty"`         // display label, e.g. "owner/repo"
+	ResourcePattern string   `json:"resource_pattern,omitempty"` // RE2 regex
+	ResourceNeeded  bool     `json:"resource_needed,omitempty"`
+	Fold            bool     `json:"fold,omitempty"`
+}
+
 // GuestEntry is one connector in GuestFile.
 type GuestEntry struct {
-	ID           string    `json:"id"`
-	Kind         Kind      `json:"kind"`
-	Transport    Transport `json:"transport"`
-	UpstreamMCP  string    `json:"upstream_mcp,omitempty"`
-	Grant        string    `json:"grant"`
-	GrantExpires string    `json:"grant_expires,omitempty"`
-	Scope        string    `json:"scope,omitempty"`
-	State        string    `json:"state"`
-	Cache        *MCPCache `json:"cache,omitempty"`
+	ID             string        `json:"id"`
+	Kind           Kind          `json:"kind"`
+	Transport      Transport     `json:"transport"`
+	UpstreamMCP    string        `json:"upstream_mcp,omitempty"`
+	Grant          string        `json:"grant"`
+	GrantExpires   string        `json:"grant_expires,omitempty"`
+	Scope          string        `json:"scope,omitempty"`
+	State          string        `json:"state"`
+	Cache          *MCPCache     `json:"cache,omitempty"`
+	Title          string        `json:"title,omitempty"`
+	Method         Method        `json:"method,omitempty"`
+	Relayed        *bool         `json:"relayed,omitempty"`
+	HasMCP         *bool         `json:"has_mcp,omitempty"`
+	Scopes         []string      `json:"scopes,omitempty"`
+	Products       []ProductSpec `json:"products,omitempty"`
+	NarrowReadBase string        `json:"narrow_read_base,omitempty"`
+	NarrowEditBase string        `json:"narrow_edit_base,omitempty"`
+}
+
+// Clone returns a deep copy of e's metadata slices and pointers so callers
+// holding a snapshot do not alias live state.
+func (e GuestEntry) Clone() GuestEntry {
+	if e.Relayed != nil {
+		v := *e.Relayed
+		e.Relayed = &v
+	}
+	if e.HasMCP != nil {
+		v := *e.HasMCP
+		e.HasMCP = &v
+	}
+	if e.Scopes != nil {
+		e.Scopes = append([]string(nil), e.Scopes...)
+	}
+	if e.Products != nil {
+		ps := make([]ProductSpec, len(e.Products))
+		for i, p := range e.Products {
+			if p.Access != nil {
+				p.Access = append([]string(nil), p.Access...)
+			}
+			ps[i] = p
+		}
+		e.Products = ps
+	}
+	return e
+}
+
+// DisplayTitle is the connector's human-readable provider title, preferring
+// delivered metadata and falling back to Lookup(e.Kind) for older APIs.
+func (e GuestEntry) DisplayTitle() string {
+	if e.Title != "" {
+		return e.Title
+	}
+	if d := Lookup(e.Kind); d != nil {
+		return d.Title
+	}
+	return ""
+}
+
+// IsRelayed reports whether requests for e relay through the connector proxy,
+// preferring delivered metadata and falling back to Lookup(e.Kind).
+func (e GuestEntry) IsRelayed() bool {
+	if e.Transport == TransportRelay {
+		return true
+	}
+	if e.Relayed != nil {
+		return *e.Relayed
+	}
+	if d := Lookup(e.Kind); d != nil {
+		return d.Relayed
+	}
+	return false
+}
+
+// EffectiveMethod is the credential method (relay, mint, federate),
+// preferring delivered metadata and falling back to Lookup(e.Kind).
+func (e GuestEntry) EffectiveMethod() Method {
+	if e.Method != "" {
+		return e.Method
+	}
+	if d := Lookup(e.Kind); d != nil {
+		return d.Method
+	}
+	return ""
+}
+
+// HasScopeMetadata reports whether e carries API-delivered scope metadata.
+func (e GuestEntry) HasScopeMetadata() bool {
+	return len(e.Scopes) > 0 || len(e.Products) > 0
+}
+
+// KnowsScopes reports whether e has scope rules either from delivered
+// metadata or from a compiled-in Definition fallback.
+func (e GuestEntry) KnowsScopes() bool {
+	return e.HasScopeMetadata() || Lookup(e.Kind) != nil
+}
+
+// ScopeNames returns e's ordered preset scopes, preferring delivered metadata
+// and falling back to Lookup(e.Kind) when absent.
+func (e GuestEntry) ScopeNames() []string {
+	if e.HasScopeMetadata() {
+		if len(e.Scopes) == 0 {
+			return nil
+		}
+		return append([]string(nil), e.Scopes...)
+	}
+	if d := Lookup(e.Kind); d != nil {
+		return d.ScopeNames()
+	}
+	return nil
+}
+
+// NarrowSummary returns the sorted product:access[:resource] patterns e accepts,
+// preferring delivered metadata and falling back to Lookup(e.Kind) when absent.
+func (e GuestEntry) NarrowSummary() []string {
+	if e.HasScopeMetadata() {
+		if len(e.Products) == 0 {
+			return nil
+		}
+		ps := append([]ProductSpec(nil), e.Products...)
+		sort.Slice(ps, func(i, j int) bool { return ps[i].Name < ps[j].Name })
+		out := make([]string, 0, len(ps))
+		for _, p := range ps {
+			out = append(out, formatProductSummary(p.Name, p.Access, p.Resource, p.ResourceNeeded))
+		}
+		return out
+	}
+	if d := Lookup(e.Kind); d != nil {
+		return d.NarrowSummary()
+	}
+	return nil
+}
+
+// ScopeHelp is one plain line naming e's narrow scopes and preset scopes.
+func (e GuestEntry) ScopeHelp() string {
+	return formatScopeHelp(e.NarrowSummary(), e.ScopeNames())
+}
+
+func (e GuestEntry) narrowProducts() map[string]NarrowProduct {
+	if len(e.Products) == 0 {
+		return nil
+	}
+	out := make(map[string]NarrowProduct, len(e.Products))
+	for _, p := range e.Products {
+		np := NarrowProduct{
+			Access:         p.Access,
+			Resource:       p.Resource,
+			ResourceNeeded: p.ResourceNeeded,
+			Fold:           p.Fold,
+		}
+		if p.ResourcePattern != "" {
+			re, err := SafeCompilePattern(p.ResourcePattern)
+			if err != nil {
+				continue
+			}
+			np.ResourceRe = re
+		}
+		out[p.Name] = np
+	}
+	return out
+}
+
+// HasScope reports whether s is accepted by e's preset or narrow scope rules.
+// When e carries delivered metadata, it is authoritative over Lookup(e.Kind) so
+// newly added products or scopes on the API work immediately without a guest
+// rebuild (DECISIONS I-2097).
+func (e GuestEntry) HasScope(s string) bool {
+	if e.HasScopeMetadata() {
+		for _, sc := range e.Scopes {
+			if sc == s {
+				return true
+			}
+		}
+		_, _, ok := ParseNarrow(s, e.narrowProducts())
+		return ok
+	}
+	if d := Lookup(e.Kind); d != nil {
+		return d.HasScope(s)
+	}
+	return false
+}
+
+// NarrowBaseOf returns the preset scope that narrow scope s rides on, or "".
+func (e GuestEntry) NarrowBaseOf(s string) string {
+	if e.HasScopeMetadata() {
+		if e.NarrowReadBase == "" && e.NarrowEditBase == "" {
+			return ""
+		}
+		needs, _, ok := ParseNarrow(s, e.narrowProducts())
+		if !ok {
+			return ""
+		}
+		for _, n := range needs {
+			if n.Access == "edit" {
+				if e.NarrowEditBase != "" {
+					return e.NarrowEditBase
+				}
+				return e.NarrowReadBase
+			}
+		}
+		return e.NarrowReadBase
+	}
+	if d := Lookup(e.Kind); d != nil {
+		return d.NarrowBaseOf(s)
+	}
+	return ""
+}
+
+// ScopeCovers reports whether a live grant at have covers want, using
+// delivered narrow-scope rules when present and falling back to Lookup(e.Kind).
+func (e GuestEntry) ScopeCovers(have, want string) bool {
+	if have == want {
+		return true
+	}
+	if e.HasScopeMetadata() {
+		prods := e.narrowProducts()
+		if len(prods) == 0 {
+			return false
+		}
+		_, haveCanon, haveOK := ParseNarrow(have, prods)
+		_, wantCanon, wantOK := ParseNarrow(want, prods)
+		if !haveOK || !wantOK {
+			return false
+		}
+		if haveCanon == wantCanon {
+			return true
+		}
+		_, u, ok := ParseNarrow(have+","+want, prods)
+		return ok && u == haveCanon
+	}
+	if d := Lookup(e.Kind); d != nil {
+		return d.ScopeCovers(have, want)
+	}
+	return false
 }
 
 // ShimServer is the mcpServers value every connector renders as: the

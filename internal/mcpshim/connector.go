@@ -88,9 +88,8 @@ type cshim struct {
 	lastSig     string               // cacheSig when the cache was last loaded
 	seq         int
 	failText    string       // why the last start or session failed; "" lets the poll start the server
-	title       atomic.Value // the kind's title, a string
-	kind        atomic.Value // the connector's kind, a connectors.Kind
-	scope       atomic.Value // the grant's scope, a string
+	title       atomic.Value // the upstream host or provider title, a string
+	entrySnap   atomic.Value // snapshot of connectors.GuestEntry for lock-free error formatting
 	quit        chan struct{}
 	wake        chan struct{}
 }
@@ -200,12 +199,11 @@ func (s *cshim) reload() {
 	}
 	s.mu.Lock()
 	s.entry, s.have = e, ok
-	s.scope.Store(e.Scope)
-	s.kind.Store(e.Kind)
+	s.entrySnap.Store(e.Clone())
 	if u, err := url.Parse(e.UpstreamMCP); err == nil && u.Hostname() != "" {
 		s.title.Store(u.Hostname())
-	} else if d := connectors.Lookup(e.Kind); d != nil {
-		s.title.Store(d.Title)
+	} else if t := e.DisplayTitle(); t != "" {
+		s.title.Store(t)
 	}
 	if s.usableLocked() == "" {
 		s.everLive = true
@@ -221,7 +219,7 @@ func (s *cshim) usableLocked() string {
 	case !s.have:
 		// Never asked about, or taken away: a grant cannot be asked for.
 		return errUnavailable
-	case e.State == connectors.StateNotOnThisHost && (e.Transport == connectors.TransportRelay || relayedKind(e.Kind)):
+	case e.State == connectors.StateNotOnThisHost && e.IsRelayed():
 		return connectors.ErrNotOnThisHost
 	case e.State == connectors.StateBroken:
 		return connectors.ErrConnectorBroken
@@ -235,7 +233,7 @@ func (s *cshim) usableLocked() string {
 	if t, err := time.Parse(time.RFC3339, e.GrantExpires); err == nil && !time.Now().Before(t) {
 		return connectors.ErrGrantEnded
 	}
-	if s.local() != nil && !relayedKind(e.Kind) {
+	if s.local() != nil && !e.IsRelayed() {
 		// A federated local server reads its credential: a token file, or
 		// for AWS the credentials the api assumed (DECISIONS I-1914); the
 		// grant is usable once one is there.
@@ -248,12 +246,8 @@ func (s *cshim) usableLocked() string {
 	return ""
 }
 
-func relayedKind(k connectors.Kind) bool {
-	d := connectors.Lookup(k)
-	return d != nil && d.Relayed
-}
-
 func (s *cshim) text(code string) string {
+	snap, _ := s.entrySnap.Load().(connectors.GuestEntry)
 	switch code {
 	case errForbidden:
 		// Right after the owner replaces or removes the token, the proxy
@@ -265,7 +259,7 @@ func (s *cshim) text(code string) string {
 		return "This project can no longer use the " + s.name + " connector."
 	case errAWSTrust:
 		role := "the grant's role"
-		sc, _ := s.scope.Load().(string)
+		sc := snap.Scope
 		if sc != "" {
 			role = "the " + sc + " role"
 		}
@@ -275,15 +269,12 @@ func (s *cshim) text(code string) string {
 		}
 		return "AWS refused " + role + ". Check that its trust policy names https://id.repose.run and " + what + "."
 	case connectors.ErrConnectorBroken:
-		k, _ := s.kind.Load().(connectors.Kind)
-		sc, _ := s.scope.Load().(string)
-		return connectors.BrokenMessage(k, s.name, sc)
+		return connectors.BrokenMessageForEntry(snap, s.name, snap.Scope)
 	case errAWSDenied:
 		return "AWS refused this request: the grant's role does not allow it, or its credentials just expired. Try once more; if it fails again, it is not allowed."
 	case connectors.ErrNoGrant, connectors.ErrGrantPending, connectors.ErrGrantEnded,
 		connectors.ErrProxyUnreachable, connectors.ErrUpstreamUnreachable, connectors.ErrNotOnThisHost:
-		k, _ := s.kind.Load().(connectors.Kind)
-		return connectors.MessageFor(k, code, s.name, s.upstreamHost())
+		return connectors.MessageForEntry(snap, code, s.name, s.upstreamHost())
 	}
 	return "The " + s.name + " connector could not do this. Try again in a minute."
 }
@@ -936,9 +927,9 @@ func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
 	// values, then the definition's (DECISIONS I-1860).
 	envList := os.Environ()
 	s.mu.Lock()
-	kind := s.entry.Kind
+	entry := s.entry
 	s.mu.Unlock()
-	if d := connectors.Lookup(kind); d != nil && d.Method == connectors.MethodFederate {
+	if entry.EffectiveMethod() == connectors.MethodFederate {
 		// The grant's role, never the agent's own keys: botocore reads
 		// AWS_ACCESS_KEY_ID and a profile before web identity.
 		envList = withoutEnv(envList, "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",

@@ -224,6 +224,8 @@ func (s *Server) HandleBrowserWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	s.browserSessions.Add(1)
+	defer s.browserSessions.Add(-1)
 	defer func() { _ = wsConn.Close() }()
 
 	stream := newWSBinaryStream(wsConn, brw.Reader)

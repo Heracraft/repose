@@ -76,7 +76,7 @@ func TestConnectorsStatusLiveScopeAndNoMCP(t *testing.T) {
 		byName[r.Name] = r
 	}
 	gh := byName["github"]
-	if gh.Kind != "github" || gh.Scope != "repo:edit:acme/app" || strings.Join(gh.Scopes, ",") != "viewer,editor" || strings.Join(gh.NarrowScopes, ",") != "repo:<read|edit>:<owner/repo>" {
+	if gh.Kind != "github" || gh.Scope != "repo:edit:acme/app" || strings.Join(gh.Scopes, ",") != "viewer,editor" || strings.Join(gh.NarrowScopes, ",") != "actions:<read|edit>:<owner/repo>,repo:<read|edit>:<owner/repo>" {
 		t.Fatalf("github row: %+v", gh)
 	}
 	gcp := byName["gcp"]

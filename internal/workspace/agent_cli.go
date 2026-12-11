@@ -6,12 +6,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,17 +23,18 @@ import (
 const maxInlineImageBytes = 20 << 20
 
 type cliRunSpec struct {
-	Agent       AgentKind
-	Model       string
-	Effort      EffortLevel
-	AccessMode  AccessMode
-	WorkDir     string
-	HomeDir     string
-	SessionID   string
-	ForkSession bool
-	Prompt      string
-	Mentions    []string
-	Attachments []AttachmentRef
+	Agent        AgentKind
+	Model        string
+	Effort       EffortLevel
+	AccessMode   AccessMode
+	WorkDir      string
+	HomeDir      string
+	SessionID    string
+	ForkSession  bool
+	Prompt       string
+	PriorContext string
+	Mentions     []string
+	Attachments  []AttachmentRef
 }
 
 type cliInvocation struct {
@@ -43,6 +47,7 @@ type cliInvocation struct {
 
 type cliRunResult struct {
 	SessionID     string
+	ExecutedModel string
 	ContextTokens int64
 	OutputTokens  int64
 	ErrMsg        string
@@ -515,18 +520,32 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 
 	case AgentAgy:
 		effectivePrompt := formatPromptWithAttachments(spec.Prompt, spec.Mentions, spec.Attachments, false)
-		args := []string{"--disable-slash-commands", "--output-format", "stream-json"}
-		if isSafeModelArg(spec.Model) {
-			args = append(args, "--model", strings.TrimSpace(spec.Model))
+		args := []string{"--output-format", "stream-json"}
+		// agy 1.5.20 ignores --mode plan when --disable-slash-commands is set, and
+		// explicit slash commands (/compact, /plan, skills) need slash commands enabled.
+		if spec.AccessMode != AccessPlan && !strings.HasPrefix(strings.TrimSpace(spec.Prompt), "/") {
+			args = append([]string{"--disable-slash-commands"}, args...)
 		}
-		if effort != "" {
-			args = append(args, "--effort", string(effort))
+		modelTrimmed := strings.TrimSpace(spec.Model)
+		if isSafeModelArg(modelTrimmed) {
+			args = append(args, "--model", modelTrimmed)
+		}
+		// agy 1.5.20 rejects --effort on Orchestrator models ("does not support --effort"),
+		// rejects --effort when --model already has an effort suffix ("conflicts with --effort"),
+		// and uses "xhigh" (not "max") for highest effort.
+		_, _, hasEmbeddedEffort := parseAgyEffortVariant(modelTrimmed)
+		if effort != "" && !isAgyOrchestratorModel(modelTrimmed) && !hasEmbeddedEffort {
+			agyEffort := string(effort)
+			if effort == EffortMax {
+				agyEffort = "xhigh"
+			}
+			args = append(args, "--effort", agyEffort)
 		}
 		switch spec.AccessMode {
 		case AccessPlan:
 			args = append(args, "--mode", "plan")
 		case AccessFull:
-			args = append(args, "--mode", "auto")
+			args = append(args, "--dangerously-skip-permissions")
 		}
 		if isSafeSessionID(spec.SessionID) {
 			args = append(args, "--resume", spec.SessionID)
@@ -643,6 +662,11 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 }
 
 func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) cliRunResult {
+	if spec.Agent == AgentAgy && r.agyACP != nil {
+		if res, err := r.agyACP.RunTurn(ctx, machine, threadID, turnID, spec); !errors.Is(err, errACPUnsupported) {
+			return res
+		}
+	}
 	inv := buildStructuredAgentCommand(spec)
 	binPath, err := exec.LookPath(inv.Bin)
 	if err != nil {
@@ -796,6 +820,10 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 	stepsByID := make(map[string]ToolStep)
 	substepParent := make(map[string]string) // child callID -> parent callID
 	substepsByID := make(map[string]ToolStep)
+	asyncSubagents := make(map[string]bool)  // parent tool_use_id -> running in background
+	taskToToolUse := make(map[string]string) // claude task_id -> parent tool_use_id
+	subagentText := make(map[string]string)  // parent tool_use_id -> latest child assistant text
+	activeBackgroundTasks := 0
 	msgOut := make(map[string]int64)
 	msgCtx := make(map[string]int64)
 	lastMsg := ""
@@ -851,6 +879,139 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 			}
 
 			switch ev.Type {
+			case "system":
+				switch ev.Subtype {
+				case "background_tasks_changed":
+					var bt struct {
+						Tasks []json.RawMessage `json:"tasks"`
+					}
+					if json.Unmarshal(line, &bt) == nil {
+						activeBackgroundTasks = len(bt.Tasks)
+					}
+
+				case "task_started":
+					var ts struct {
+						TaskID         string `json:"task_id"`
+						ToolUseID      string `json:"tool_use_id"`
+						Description    string `json:"description"`
+						SubagentType   string `json:"subagent_type"`
+						IsBackgrounded bool   `json:"is_backgrounded"`
+					}
+					if json.Unmarshal(line, &ts) == nil && ts.ToolUseID != "" {
+						if ts.TaskID != "" {
+							taskToToolUse[ts.TaskID] = ts.ToolUseID
+						}
+						if ts.IsBackgrounded {
+							asyncSubagents[ts.ToolUseID] = true
+						}
+						if parent, ok := stepsByID[ts.ToolUseID]; ok {
+							if ts.TaskID != "" {
+								parent.SubagentID = ts.TaskID
+							}
+							if ts.SubagentType != "" && (parent.SubagentRole == "" || parent.SubagentRole == "subagent") {
+								parent.SubagentRole = strings.ToLower(truncateUTF8(ts.SubagentType, 32))
+							}
+							parent.Status = "running"
+							parent.SubagentStatus = "running"
+							stepsByID[ts.ToolUseID] = parent
+							r.emitStep(machine, threadID, turnID, parent)
+						}
+					}
+
+				case "task_progress":
+					var tp struct {
+						TaskID      string `json:"task_id"`
+						ToolUseID   string `json:"tool_use_id"`
+						Description string `json:"description"`
+						Usage       *struct {
+							DurationMs int64 `json:"duration_ms"`
+						} `json:"usage"`
+					}
+					if json.Unmarshal(line, &tp) == nil {
+						toolUseID := fallbackStr(tp.ToolUseID, taskToToolUse[tp.TaskID])
+						if parent, ok := stepsByID[toolUseID]; ok {
+							if d := strings.TrimSpace(tp.Description); d != "" {
+								parent.Summary = truncateUTF8(d, 120)
+							}
+							if tp.Usage != nil && tp.Usage.DurationMs > 0 {
+								parent.DurationMs = tp.Usage.DurationMs
+							}
+							parent.Status = "running"
+							parent.SubagentStatus = "running"
+							stepsByID[toolUseID] = parent
+							r.emitStep(machine, threadID, turnID, parent)
+						}
+					}
+
+				case "task_updated":
+					var tu struct {
+						TaskID    string `json:"task_id"`
+						ToolUseID string `json:"tool_use_id"`
+						Patch     *struct {
+							Status string `json:"status"`
+						} `json:"patch"`
+					}
+					if json.Unmarshal(line, &tu) == nil && tu.Patch != nil {
+						stLow := strings.ToLower(tu.Patch.Status)
+						if stLow == "failed" || stLow == "error" || stLow == "stopped" || stLow == "killed" {
+							toolUseID := fallbackStr(tu.ToolUseID, taskToToolUse[tu.TaskID])
+							delete(asyncSubagents, toolUseID)
+							if parent, ok := stepsByID[toolUseID]; ok && parent.Status == "running" {
+								parent.Status = "error"
+								parent.SubagentStatus = "error"
+								parent.Summary = ""
+								if parent.ErrorMsg == "" {
+									parent.ErrorMsg = "Subagent " + stLow
+								}
+								stepsByID[toolUseID] = parent
+								r.emitStep(machine, threadID, turnID, parent)
+							}
+						}
+					}
+
+				case "task_notification":
+					var tn struct {
+						TaskID    string `json:"task_id"`
+						ToolUseID string `json:"tool_use_id"`
+						Status    string `json:"status"`
+						Summary   string `json:"summary"`
+						Usage     *struct {
+							DurationMs int64 `json:"duration_ms"`
+						} `json:"usage"`
+					}
+					if json.Unmarshal(line, &tn) == nil {
+						toolUseID := fallbackStr(tn.ToolUseID, taskToToolUse[tn.TaskID])
+						delete(asyncSubagents, toolUseID)
+						if parent, ok := stepsByID[toolUseID]; ok {
+							stLow := strings.ToLower(strings.TrimSpace(tn.Status))
+							if stLow == "completed" || stLow == "ok" || stLow == "success" || stLow == "" {
+								parent.Status = "ok"
+							} else {
+								parent.Status = "error"
+							}
+							parent.SubagentStatus = parent.Status
+							parent.Summary = ""
+							if tn.Usage != nil && tn.Usage.DurationMs > 0 {
+								parent.DurationMs = tn.Usage.DurationMs
+							}
+							reply := strings.TrimSpace(fallbackStr(subagentText[toolUseID], cleanClaudeSubagentSummary(tn.Summary)))
+							if reply != "" {
+								parent.Output = truncateUTF8(reply, maxToolOutputLen)
+							}
+							if parent.Status == "error" && parent.ErrorMsg == "" {
+								parent.ErrorMsg = truncateUTF8(fallbackStr(reply, "Subagent "+stLow), 240)
+							}
+							for i := range parent.Substeps {
+								if parent.Substeps[i].Status == "running" {
+									parent.Substeps[i].Status = parent.Status
+								}
+							}
+							stepsByID[toolUseID] = parent
+							r.emitStep(machine, threadID, turnID, parent)
+						}
+					}
+				}
+
 			case "stream_event":
 				var se struct {
 					Type    string `json:"type"`
@@ -979,6 +1140,10 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 									substepsByID[callID] = child
 									r.emitSubstep(machine, threadID, turnID, parent.ID, child)
 								}
+							case "text":
+								if txt := strings.TrimSpace(b.Text); txt != "" && !isPlaceholderAssistantText(txt) {
+									subagentText[ev.ParentToolUseID] = txt
+								}
 							}
 						}
 						goto nextLine
@@ -1069,9 +1234,21 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 					}
 					if parentID, isSub := substepParent[b.ToolUseID]; isSub {
 						if child, ok := substepsByID[b.ToolUseID]; ok {
-							child.Output = truncateUTF8(extractToolResultText(b.Content), maxToolOutputLen)
-							if b.IsError {
+							rawSubOut := extractToolResultText(b.Content)
+							if child.Kind == "bash" {
+								cleaned, exitCode := parseBashOutputAndExitCode(rawSubOut)
+								child.Output = truncateUTF8(cleaned, maxToolOutputLen)
+								if exitCode != nil {
+									child.ExitCode = exitCode
+								}
+							} else {
+								child.Output = truncateUTF8(rawSubOut, maxToolOutputLen)
+							}
+							if b.IsError || (child.ExitCode != nil && *child.ExitCode != 0) {
 								child.Status = "error"
+								if child.Kind != "bash" && child.ErrorMsg == "" {
+									child.ErrorMsg = truncateUTF8(strings.TrimSpace(rawSubOut), 240)
+								}
 							} else {
 								child.Status = "ok"
 							}
@@ -1085,14 +1262,40 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 						continue
 					}
 					if step, ok := stepsByID[b.ToolUseID]; ok {
-						step.Output = truncateUTF8(extractToolResultText(b.Content), maxToolOutputLen)
-						if b.IsError {
+						rawOut := extractToolResultText(b.Content)
+						// Async Claude Agent/Task launches return an immediate launch-ack tool_result
+						// containing internal metadata boilerplate before the subagent has run.
+						if step.Kind == "subagent" && !b.IsError && (asyncSubagents[b.ToolUseID] || strings.HasPrefix(strings.TrimSpace(rawOut), "Async agent launched successfully")) {
+							asyncSubagents[b.ToolUseID] = true
+							step.Status = "running"
+							step.SubagentStatus = "running"
+							stepsByID[b.ToolUseID] = step
+							r.emitStep(machine, threadID, turnID, step)
+							continue
+						}
+						if step.Kind == "bash" {
+							cleaned, exitCode := parseBashOutputAndExitCode(rawOut)
+							step.Output = truncateUTF8(cleaned, maxToolOutputLen)
+							if exitCode != nil {
+								step.ExitCode = exitCode
+							}
+						} else if step.Kind == "subagent" {
+							cleaned := fallbackStr(subagentText[b.ToolUseID], cleanClaudeSubagentSummary(rawOut))
+							step.Output = truncateUTF8(cleaned, maxToolOutputLen)
+						} else {
+							step.Output = truncateUTF8(rawOut, maxToolOutputLen)
+						}
+						if b.IsError || (step.ExitCode != nil && *step.ExitCode != 0) {
 							step.Status = "error"
+							if step.Kind != "bash" && step.ErrorMsg == "" {
+								step.ErrorMsg = truncateUTF8(strings.TrimSpace(rawOut), 240)
+							}
 						} else {
 							step.Status = "ok"
 						}
 						if step.Kind == "subagent" {
 							step.SubagentStatus = step.Status
+							step.Summary = ""
 						}
 						stepsByID[b.ToolUseID] = step
 						r.emitStep(machine, threadID, turnID, step)
@@ -1116,8 +1319,8 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 					r.emitDelta(machine, threadID, turnID, ev.Result)
 					emittedText = true
 				}
-				// Close stdin so persistent stream-json claude exits cleanly after turn completion.
-				if stdinWriter != nil {
+				// Close stdin only when no background subagents remain active.
+				if stdinWriter != nil && activeBackgroundTasks == 0 && len(asyncSubagents) == 0 {
 					stdinWriter.Close()
 				}
 			}
@@ -1141,6 +1344,24 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 
 	finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
 	return res
+}
+
+var claudeToolsUsedTagRe = regexp.MustCompile(`(?s)<tools-used-before-summary>.*?</tools-used-before-summary>`)
+
+// cleanClaudeSubagentSummary strips Claude Code's internal `[Subagent hand-back]`
+// security frame and `<tools-used-before-summary>` metadata from task_notification.summary.
+func cleanClaudeSubagentSummary(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	if idx := strings.Index(s, "The report follows:\n"); idx >= 0 {
+		body := s[idx+len("The report follows:\n"):]
+		lines := strings.Split(body, "\n")
+		for i, l := range lines {
+			lines[i] = strings.TrimPrefix(l, "  ")
+		}
+		return strings.TrimSpace(strings.Join(lines, "\n"))
+	}
+	s = claudeToolsUsedTagRe.ReplaceAllString(s, "")
+	return strings.TrimSpace(s)
 }
 
 func formatToolApprovalPreview(toolName string, rawInput json.RawMessage) string {
@@ -1307,15 +1528,26 @@ func (r *ThreadRunner) consumeCodexStreamJSON(stdout io.Reader, machine, threadI
 					oneLine := strings.Join(strings.Fields(it.Command), " ")
 					label := "Run shell command"
 					if oneLine != "" {
-						label = "Run " + truncateUTF8(oneLine, 64)
+						label = "Run " + truncateUTF8(oneLine, 96)
+					}
+					fullCmd := truncateUTF8(it.Command, maxToolOutputLen)
+					var exitCode *int
+					if it.ExitCode != nil {
+						v := *it.ExitCode
+						exitCode = &v
+						if v != 0 {
+							status = "error"
+						}
 					}
 					step := ToolStep{
-						ID:     "step-" + itemID,
-						Kind:   "bash",
-						Label:  label,
-						Detail: truncateUTF8(it.Command, 512),
-						Output: truncateUTF8(it.AggregatedOutput, maxToolOutputLen),
-						Status: status,
+						ID:       "step-" + itemID,
+						Kind:     "bash",
+						Label:    label,
+						Command:  fullCmd,
+						Detail:   fullCmd,
+						Output:   truncateUTF8(it.AggregatedOutput, maxToolOutputLen),
+						ExitCode: exitCode,
+						Status:   status,
 					}
 					stepsByID[itemID] = step
 					r.emitStep(machine, threadID, turnID, step)
@@ -1335,12 +1567,17 @@ func (r *ThreadRunner) consumeCodexStreamJSON(stdout io.Reader, machine, threadI
 					if rel != "" {
 						label = "Edit " + rel
 					}
+					outText := strings.Join(summary, "\n")
+					if outText == "" && rel != "" {
+						outText = "Modified " + rel
+					}
 					step := ToolStep{
 						ID:       "step-" + itemID,
 						Kind:     "edit",
 						Label:    label,
 						FilePath: rel,
-						Output:   truncateUTF8(strings.Join(summary, "\n"), maxToolOutputLen),
+						Detail:   rel,
+						Output:   truncateUTF8(outText, maxToolOutputLen),
 						Status:   status,
 					}
 					stepsByID[itemID] = step
@@ -1425,6 +1662,77 @@ func (r *ThreadRunner) consumeCodexStreamJSON(stdout io.Reader, machine, threadI
 
 // ---------- Antigravity (`agy`) Stream JSON Consumer ----------
 
+var (
+	agyExitCodeRe       = regexp.MustCompile(`^Command exited with code (-?\d+)\.?$`)
+	claudeExitCodeRe    = regexp.MustCompile(`^Exit code (-?\d+)\b`)
+	agyShowingRe        = regexp.MustCompile(`^Showing lines \d+-\d+ of \d+\s*$`)
+	agyReadSummaryRe    = regexp.MustCompile(`^\d+ lines?,\s*\d+ bytes?$`)
+	agySubagentConvIDRe = regexp.MustCompile(`"conversationId"\s*:\s*"([0-9a-fA-F-]+)"`)
+	agyMsgSenderRe      = regexp.MustCompile(`\[Message\][^\n]*\bsender=([0-9a-fA-F-]+)\b`)
+)
+
+func stripAgyTimestamps(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	start := 0
+	for start < len(lines) {
+		trimmed := strings.TrimSpace(lines[start])
+		if strings.HasPrefix(trimmed, "Created At: ") || strings.HasPrefix(trimmed, "Completed At: ") {
+			start++
+			continue
+		}
+		break
+	}
+	return strings.Join(lines[start:], "\n")
+}
+
+// parseBashOutputAndExitCode strips CLI wrapper boilerplate (agy timestamps and
+// "Command exited with code N." / "Command output:" headers, or Claude's
+// "Exit code N" prefix) and returns the clean stdout/stderr plus any parsed exit code.
+func parseBashOutputAndExitCode(raw string) (string, *int) {
+	s := stripAgyTimestamps(raw)
+	lines := strings.Split(s, "\n")
+	var exitCode *int
+	idx := 0
+
+	// Skip leading blank lines before checking status header.
+	for idx < len(lines) && strings.TrimSpace(lines[idx]) == "" {
+		idx++
+	}
+	if idx < len(lines) {
+		head := strings.TrimSpace(lines[idx])
+		if m := agyExitCodeRe.FindStringSubmatch(head); len(m) == 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil {
+				exitCode = &n
+			}
+			idx++
+			for idx < len(lines) && strings.TrimSpace(lines[idx]) == "" {
+				idx++
+			}
+			if idx < len(lines) && strings.TrimSpace(lines[idx]) == "Command output:" {
+				idx++
+			}
+		} else if m := claudeExitCodeRe.FindStringSubmatch(head); len(m) == 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil {
+				exitCode = &n
+			}
+			rest := strings.TrimSpace(head[len(m[0]):])
+			if rest == "" {
+				idx++
+			} else {
+				lines[idx] = rest
+			}
+		}
+	}
+
+	body := strings.TrimRight(strings.Join(lines[idx:], "\n"), " \t\n")
+	body = strings.TrimLeft(body, "\n")
+	if strings.TrimSpace(body) == "No output from the command." {
+		body = ""
+	}
+	return body, exitCode
+}
+
 type agyStreamUsage struct {
 	InputTokens     int64 `json:"input_tokens"`
 	OutputTokens    int64 `json:"output_tokens"`
@@ -1432,11 +1740,522 @@ type agyStreamUsage struct {
 	CacheReadTokens int64 `json:"cache_read_tokens"`
 }
 
+type agyToolError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+type agyToolInfo struct {
+	Name       string         `json:"name"`
+	Parameters map[string]any `json:"parameters"`
+	Output     string         `json:"output"`
+	Error      *agyToolError  `json:"error"`
+}
+
+type agySubagentReply struct {
+	content   string
+	createdAt string
+}
+
+// agyTranscriptHydrator incrementally reads agy's companion transcript.jsonl to
+// hydrate fields omitted from `agy --output-format stream-json` (write_file Content,
+// edit_file Target/Replacement, run_command toolSummary, read_file line contents,
+// and invoke_subagent Role/Prompt/conversationId/child steps/replies).
+type agyTranscriptHydrator struct {
+	homeDir              string
+	convID               string
+	offset               int64
+	toolArgsByStep       map[int]map[string]any
+	genericContentByStep map[int]string
+	stepCreatedAt        map[int]string
+	subagentReplies      map[string]agySubagentReply
+	subagentConvIDs      []string
+	seenSubagentConvID   map[string]bool
+	lastExecutedModel    string
+}
+
+func newAgyTranscriptHydrator(homeDir string) *agyTranscriptHydrator {
+	return &agyTranscriptHydrator{
+		homeDir:              homeDir,
+		toolArgsByStep:       make(map[int]map[string]any),
+		genericContentByStep: make(map[int]string),
+		stepCreatedAt:        make(map[int]string),
+		subagentReplies:      make(map[string]agySubagentReply),
+		seenSubagentConvID:   make(map[string]bool),
+	}
+}
+
+func (h *agyTranscriptHydrator) setConversation(convID string) {
+	if convID != "" && h.convID == "" {
+		h.convID = convID
+	}
+}
+
+func (h *agyTranscriptHydrator) transcriptPath() string {
+	return agyTranscriptPathFor(h.homeDir, h.convID)
+}
+
+func agyTranscriptPathFor(homeDir, convID string) string {
+	if homeDir == "" || convID == "" {
+		return ""
+	}
+	if strings.ContainsAny(convID, "/\\") || strings.Contains(convID, "..") {
+		return ""
+	}
+	return filepath.Join(homeDir, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func parseAgySubagentSystemMessage(raw string) (senderID, content string) {
+	m := agyMsgSenderRe.FindStringSubmatch(raw)
+	if len(m) != 2 {
+		return "", ""
+	}
+	senderID = m[1]
+	idx := strings.Index(raw, "content=")
+	if idx < 0 {
+		return senderID, ""
+	}
+	body := raw[idx+len("content="):]
+	if end := strings.Index(body, "</SYSTEM_MESSAGE>"); end >= 0 {
+		body = body[:end]
+	}
+	return senderID, strings.TrimSpace(body)
+}
+
+func (h *agyTranscriptHydrator) refresh() {
+	p := h.transcriptPath()
+	if p == "" {
+		return
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() <= h.offset {
+		return
+	}
+	if h.offset > 0 {
+		if _, err := f.Seek(h.offset, io.SeekStart); err != nil {
+			return
+		}
+	}
+	data, err := io.ReadAll(f)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	// Only advance offset through the last complete newline so partial lines aren't dropped.
+	lastNL := bytes.LastIndexByte(data, '\n')
+	if lastNL < 0 {
+		return
+	}
+	complete := data[:lastNL+1]
+	h.offset += int64(len(complete))
+
+	for _, rawLine := range bytes.Split(complete, []byte("\n")) {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var row struct {
+			StepIndex int    `json:"step_index"`
+			Type      string `json:"type"`
+			CreatedAt string `json:"created_at"`
+			Content   string `json:"content"`
+			Model     string `json:"model"`
+			ToolCalls []struct {
+				Name string         `json:"name"`
+				Args map[string]any `json:"args"`
+			} `json:"tool_calls"`
+		}
+		if json.Unmarshal(line, &row) != nil {
+			continue
+		}
+		if row.CreatedAt != "" && row.StepIndex > 0 {
+			h.stepCreatedAt[row.StepIndex] = row.CreatedAt
+		}
+		switch row.Type {
+		case "PLANNER_RESPONSE":
+			if m := strings.TrimSpace(row.Model); m != "" {
+				h.lastExecutedModel = m
+			}
+			for i, tc := range row.ToolCalls {
+				if len(tc.Args) > 0 {
+					h.toolArgsByStep[row.StepIndex+1+i] = normalizeAgyArgs(tc.Args)
+				}
+			}
+		case "GENERIC":
+			if row.Content != "" {
+				cleaned := stripAgyTimestamps(row.Content)
+				h.genericContentByStep[row.StepIndex] = cleaned
+				if m := agySubagentConvIDRe.FindStringSubmatch(cleaned); len(m) == 2 && !h.seenSubagentConvID[m[1]] {
+					h.seenSubagentConvID[m[1]] = true
+					h.subagentConvIDs = append(h.subagentConvIDs, m[1])
+				}
+			}
+		case "SYSTEM_MESSAGE":
+			if sender, body := parseAgySubagentSystemMessage(row.Content); sender != "" {
+				h.subagentReplies[sender] = agySubagentReply{
+					content:   body,
+					createdAt: row.CreatedAt,
+				}
+			}
+		}
+	}
+}
+
+// hydrateAgyChildTranscript reads a spawned agy subagent's companion transcript.jsonl
+// (capped at 2 MiB) and extracts its tool steps and send_message reply.
+func hydrateAgyChildTranscript(homeDir, childID, workDir string) ([]ToolStep, string) {
+	p := agyTranscriptPathFor(homeDir, childID)
+	if p == "" {
+		return nil, ""
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 2<<20))
+	if err != nil || len(data) == 0 {
+		return nil, ""
+	}
+
+	type childCall struct {
+		name string
+		args map[string]any
+	}
+	callsByStep := make(map[int]childCall)
+	var stepOrder []int
+	genericByStep := make(map[int]struct {
+		content string
+		status  string
+		errMsg  string
+	})
+	fallbackReply := ""
+
+	for _, rawLine := range bytes.Split(data, []byte("\n")) {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var row struct {
+			StepIndex int    `json:"step_index"`
+			Type      string `json:"type"`
+			Status    string `json:"status"`
+			Error     string `json:"error"`
+			Content   string `json:"content"`
+			ToolCalls []struct {
+				Name string         `json:"name"`
+				Args map[string]any `json:"args"`
+			} `json:"tool_calls"`
+		}
+		if json.Unmarshal(line, &row) != nil {
+			continue
+		}
+		switch row.Type {
+		case "PLANNER_RESPONSE":
+			for i, tc := range row.ToolCalls {
+				idx := row.StepIndex + 1 + i
+				norm := normalizeAgyArgs(tc.Args)
+				if strings.EqualFold(tc.Name, "send_message") {
+					if msg := strings.TrimSpace(strMapVal(norm, "Message", "message")); msg != "" {
+						fallbackReply = msg
+					}
+					continue
+				}
+				if _, seen := callsByStep[idx]; !seen {
+					stepOrder = append(stepOrder, idx)
+				}
+				callsByStep[idx] = childCall{name: tc.Name, args: norm}
+			}
+		case "GENERIC":
+			genericByStep[row.StepIndex] = struct {
+				content string
+				status  string
+				errMsg  string
+			}{
+				content: stripAgyTimestamps(row.Content),
+				status:  strings.ToUpper(row.Status),
+				errMsg:  strings.TrimSpace(row.Error),
+			}
+		}
+	}
+
+	var parentStub ToolStep
+	for _, idx := range stepOrder {
+		call := callsByStep[idx]
+		gen, hasGen := genericByStep[idx]
+		running := !hasGen || gen.status == "" || gen.status == "ACTIVE" || gen.status == "RUNNING"
+		sub := buildSemanticToolStep(fmt.Sprintf("%s-%d", childID[:min(8, len(childID))], idx), call.name, call.args, "", workDir, homeDir, running)
+		if hasGen {
+			if gen.status == "ERROR" || gen.status == "FAILED" || gen.errMsg != "" {
+				sub.Status = "error"
+				sub.ErrorMsg = truncateUTF8(fallbackStr(gen.errMsg, strings.TrimSpace(gen.content)), 240)
+				if sub.Output == "" {
+					sub.Output = truncateUTF8(fallbackStr(gen.errMsg, gen.content), maxToolOutputLen)
+				}
+			} else {
+				sub.Status = "ok"
+			}
+			if gen.content != "" {
+				switch sub.Kind {
+				case "bash":
+					cleaned, exitCode := parseBashOutputAndExitCode(gen.content)
+					sub.Output = truncateUTF8(cleaned, maxToolOutputLen)
+					if exitCode != nil {
+						sub.ExitCode = exitCode
+						if *exitCode != 0 {
+							sub.Status = "error"
+						}
+					}
+				case "read":
+					if sub.Status != "error" {
+						sub.Output = truncateUTF8(stripAgyReadHeader(gen.content), maxToolOutputLen)
+					}
+				default:
+					if sub.Kind != "write" && sub.Kind != "edit" {
+						sub.Output = truncateUTF8(gen.content, maxToolOutputLen)
+					}
+				}
+			}
+		}
+		appendSubstepCapped(&parentStub, sub)
+	}
+	return parentStub.Substeps, fallbackReply
+}
+
+// hydrateSubagentStep refreshes a subagent ToolStep's child steps and final reply
+// using its SubagentID (works for both stream-json and ACP transports).
+func (h *agyTranscriptHydrator) hydrateSubagentStep(st *ToolStep, workDir, homeDir string) bool {
+	if h == nil || st == nil || st.Kind != "subagent" || st.SubagentID == "" {
+		return false
+	}
+	changed := false
+	subs, fallbackReply := hydrateAgyChildTranscript(homeDir, st.SubagentID, workDir)
+	if len(subs) > 0 && (len(subs) != len(st.Substeps) || subs[len(subs)-1].Status != st.Substeps[len(st.Substeps)-1].Status) {
+		st.Substeps = subs
+		changed = true
+	}
+	if reply, done := h.subagentReplies[st.SubagentID]; done {
+		if st.Status != "ok" {
+			st.Status = "ok"
+			st.SubagentStatus = "ok"
+			st.Summary = ""
+			changed = true
+		}
+		if out := strings.TrimSpace(fallbackStr(reply.content, fallbackReply)); out != "" && st.Output != truncateUTF8(out, maxToolOutputLen) {
+			st.Output = truncateUTF8(out, maxToolOutputLen)
+			changed = true
+		}
+	} else if st.Status == "running" {
+		if len(subs) > 0 {
+			latest := subs[len(subs)-1].Label
+			if latest != "" && st.Summary != latest {
+				st.Summary = latest
+				changed = true
+			}
+		}
+		if fallbackReply != "" && st.Output == "" {
+			st.Output = truncateUTF8(fallbackReply, maxToolOutputLen)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (h *agyTranscriptHydrator) hydrateStep(stepIndex int, st *ToolStep, workDir, homeDir string) bool {
+	if h == nil || stepIndex <= 0 || st == nil {
+		return false
+	}
+	changed := false
+	if args, ok := h.toolArgsByStep[stepIndex]; ok {
+		switch st.Kind {
+		case "subagent":
+			if role := strMapVal(args, "TypeName", "subagent_type", "role", "type"); role != "" {
+				normRole := strings.ToLower(truncateUTF8(role, 32))
+				if st.SubagentRole == "" || st.SubagentRole == "subagent" || st.SubagentRole != normRole {
+					st.SubagentRole = normRole
+					changed = true
+				}
+			}
+			if desc := strMapVal(args, "Role", "description", "task", "Task", "Prompt", "prompt"); desc != "" {
+				lbl := truncateUTF8(strings.Join(strings.Fields(desc), " "), 72)
+				if st.Label != lbl {
+					st.Label = lbl
+					changed = true
+				}
+			}
+			if prompt := strMapVal(args, "Prompt", "prompt", "task", "Task"); prompt != "" && st.Detail == "" {
+				st.Detail = truncateUTF8(prompt, maxToolOutputLen)
+				changed = true
+			}
+		case "write":
+			if st.NewString == "" {
+				if content := strMapVal(args, "Content", "content", "CodeContent", "text"); content != "" {
+					st.NewString = truncateUTF8(content, maxToolOutputLen)
+					changed = true
+				}
+			}
+		case "edit":
+			if st.OldString == "" && st.NewString == "" {
+				oldS := strMapVal(args, "Target", "old_string", "oldString", "TargetContent")
+				newS := strMapVal(args, "Replacement", "new_string", "newString", "ReplacementContent")
+				if oldS != "" || newS != "" {
+					st.OldString = truncateUTF8(oldS, maxToolOutputLen)
+					st.NewString = truncateUTF8(newS, maxToolOutputLen)
+					changed = true
+				}
+			}
+		case "bash":
+			if st.Summary == "" {
+				if sum := strMapVal(args, "toolSummary", "description", "Description"); sum != "" {
+					st.Summary = truncateUTF8(strings.Join(strings.Fields(sum), " "), 120)
+					changed = true
+				}
+			}
+			if st.Command == "" {
+				if cmd := strMapVal(args, "CommandLine", "command", "cmd"); cmd != "" {
+					st.Command = truncateUTF8(cmd, maxToolOutputLen)
+					if st.Detail == "" {
+						st.Detail = st.Command
+					}
+					changed = true
+				}
+			}
+		case "read":
+			if st.StartLine == 0 {
+				if v := intMapVal(args, "StartLine", "start_line", "offset"); v > 0 {
+					st.StartLine = v
+					changed = true
+				}
+			}
+			if st.EndLine == 0 {
+				if v := intMapVal(args, "EndLine", "end_line"); v > 0 {
+					st.EndLine = v
+					changed = true
+				}
+			}
+		}
+		if st.FilePath == "" {
+			if fp := strMapVal(args, "Path", "file_path", "path", "TargetFile"); fp != "" {
+				st.FilePath = relativizeToolPath(fp, workDir, homeDir)
+				changed = true
+			}
+		}
+	}
+
+	if st.Kind == "subagent" {
+		if st.SubagentID == "" {
+			if content, ok := h.genericContentByStep[stepIndex]; ok {
+				if m := agySubagentConvIDRe.FindStringSubmatch(content); len(m) == 2 {
+					st.SubagentID = m[1]
+					changed = true
+				}
+			}
+		}
+		if st.SubagentID != "" {
+			subs, fallbackReply := hydrateAgyChildTranscript(homeDir, st.SubagentID, workDir)
+			if len(subs) > 0 && (len(subs) != len(st.Substeps) || subs[len(subs)-1].Status != st.Substeps[len(st.Substeps)-1].Status) {
+				st.Substeps = subs
+				changed = true
+			}
+			if reply, done := h.subagentReplies[st.SubagentID]; done {
+				if st.Status != "ok" {
+					st.Status = "ok"
+					st.SubagentStatus = "ok"
+					st.Summary = ""
+					changed = true
+				}
+				if out := strings.TrimSpace(fallbackStr(reply.content, fallbackReply)); out != "" && st.Output != truncateUTF8(out, maxToolOutputLen) {
+					st.Output = truncateUTF8(out, maxToolOutputLen)
+					changed = true
+				}
+				if launchTS := h.stepCreatedAt[stepIndex]; launchTS != "" && reply.createdAt != "" {
+					if dur := tsDiffMs(launchTS, reply.createdAt); dur > 0 && st.DurationMs != dur {
+						st.DurationMs = dur
+						changed = true
+					}
+				}
+			} else if st.Status == "running" {
+				if len(subs) > 0 {
+					latest := subs[len(subs)-1].Label
+					if latest != "" && st.Summary != latest {
+						st.Summary = latest
+						changed = true
+					}
+				}
+				if fallbackReply != "" && st.Output == "" {
+					st.Output = truncateUTF8(fallbackReply, maxToolOutputLen)
+					changed = true
+				}
+			}
+		}
+	}
+
+	if st.Kind == "read" && st.Status != "error" {
+		trimmedOut := strings.TrimSpace(st.Output)
+		if trimmedOut == "" || agyReadSummaryRe.MatchString(trimmedOut) {
+			if content, ok := h.genericContentByStep[stepIndex]; ok {
+				body := stripAgyReadHeader(content)
+				if body != "" {
+					st.Output = truncateUTF8(body, maxToolOutputLen)
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
+func intMapVal(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			return int(v)
+		case int:
+			return v
+		case int64:
+			return int(v)
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				return int(n)
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func stripAgyReadHeader(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	idx := 0
+	for idx < len(lines) && strings.TrimSpace(lines[idx]) == "" {
+		idx++
+	}
+	if idx < len(lines) && agyShowingRe.MatchString(strings.TrimSpace(lines[idx])) {
+		idx++
+	}
+	return strings.TrimRight(strings.Join(lines[idx:], "\n"), "\n")
+}
+
 func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID, turnID, workDir, homeDir string) cliRunResult {
 	var res cliRunResult
 	br := bufio.NewReaderSize(stdout, 128<<10)
 	stepsByID := make(map[string]ToolStep)
+	stepIndexByKey := make(map[string]int)
+	stepEmittedText := make(map[int]bool)
+	hydrator := newAgyTranscriptHydrator(homeDir)
 	emittedText := false
+	stepUsageSeen := false
 	lineNum := 0
 
 	for {
@@ -1457,10 +2276,11 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 					Thought        string          `json:"thought"`
 					ToolName       string          `json:"tool_name"`
 					ToolCallID     string          `json:"tool_call_id"`
+					ToolInfo       *agyToolInfo    `json:"tool_info"`
 					Args           map[string]any  `json:"args"`
 					Input          map[string]any  `json:"input"`
 					Output         string          `json:"output"`
-					Error          string          `json:"error"`
+					Error          json.RawMessage `json:"error"`
 					DurationSec    float64         `json:"duration_seconds"`
 					Usage          *agyStreamUsage `json:"usage"`
 				} `json:"step_update"`
@@ -1469,6 +2289,7 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 					Status         string          `json:"status"`
 					Response       string          `json:"response"`
 					Error          string          `json:"error"`
+					NumTurns       int             `json:"num_turns"`
 					Usage          *agyStreamUsage `json:"usage"`
 				} `json:"result"`
 			}
@@ -1486,12 +2307,14 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 			}
 			if ev.ConversationID != "" {
 				res.SessionID = ev.ConversationID
+				hydrator.setConversation(ev.ConversationID)
 			}
 
 			switch ev.Event {
 			case "init":
 				if ev.ConversationID != "" {
 					res.SessionID = ev.ConversationID
+					hydrator.setConversation(ev.ConversationID)
 				}
 
 			case "step_update":
@@ -1501,13 +2324,16 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 				}
 				if su.ConversationID != "" {
 					res.SessionID = su.ConversationID
+					hydrator.setConversation(su.ConversationID)
 				}
 				if su.Usage != nil {
 					if c := su.Usage.InputTokens + su.Usage.CacheReadTokens; c > 0 {
 						res.ContextTokens = c
+						stepUsageSeen = true
 					}
 					if su.Usage.OutputTokens > 0 {
 						res.OutputTokens += su.Usage.OutputTokens
+						stepUsageSeen = true
 					}
 				}
 				status := "running"
@@ -1554,43 +2380,146 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 					}
 				}
 
-				if su.ToolName != "" || su.StepType == "tool_call" || su.StepType == "tool_use" {
+				toolName := su.ToolName
+				if toolName == "" && su.ToolInfo != nil {
+					toolName = su.ToolInfo.Name
+				}
+				isToolStep := toolName != "" || su.ToolInfo != nil || su.StepType == "tool" || su.StepType == "subagent" || su.StepType == "tool_call" || su.StepType == "tool_use"
+				if isToolStep {
 					key := fallbackStr(su.ToolCallID, fmt.Sprintf("agy-tool-%d", su.StepIndex))
+					var args map[string]any
+					if su.ToolInfo != nil && len(su.ToolInfo.Parameters) > 0 {
+						args = su.ToolInfo.Parameters
+					} else if len(su.Args) > 0 {
+						args = su.Args
+					} else if len(su.Input) > 0 {
+						args = su.Input
+					}
+					normArgs := normalizeAgyArgs(args)
+
 					st, exists := stepsByID[key]
 					if !exists {
-						args := su.Args
-						if len(args) == 0 {
-							args = su.Input
+						effectiveTool := toolName
+						if effectiveTool == "" && su.StepType == "subagent" {
+							effectiveTool = "invoke_subagent"
 						}
-						st = buildSemanticToolStep(key, su.ToolName, normalizeAgyArgs(args), "", workDir, homeDir, status == "running")
+						st = buildSemanticToolStep(key, effectiveTool, normArgs, "", workDir, homeDir, status == "running")
+						if su.StepIndex > 0 {
+							stepIndexByKey[key] = su.StepIndex
+						}
+					} else if len(normArgs) > 0 && st.FilePath == "" && st.Command == "" && st.Detail == "" {
+						// Enrich if ACTIVE lacked parameters and DONE supplied them.
+						rebuilt := buildSemanticToolStep(key, toolName, normArgs, "", workDir, homeDir, status == "running")
+						rebuilt.Output = st.Output
+						rebuilt.DurationMs = st.DurationMs
+						st = rebuilt
 					}
+
+					rawOut := su.Output
+					if su.ToolInfo != nil && su.ToolInfo.Output != "" {
+						rawOut = su.ToolInfo.Output
+					}
+					errMsg := ""
+					if su.ToolInfo != nil && su.ToolInfo.Error != nil && strings.TrimSpace(su.ToolInfo.Error.Message) != "" {
+						errMsg = strings.TrimSpace(su.ToolInfo.Error.Message)
+					} else if len(bytes.TrimSpace(su.Error)) > 0 {
+						var s string
+						if json.Unmarshal(su.Error, &s) == nil {
+							errMsg = strings.TrimSpace(s)
+						} else {
+							var obj agyToolError
+							if json.Unmarshal(su.Error, &obj) == nil {
+								errMsg = strings.TrimSpace(obj.Message)
+							}
+						}
+					}
+
+					if rawOut != "" {
+						if st.Kind == "bash" {
+							cleaned, exitCode := parseBashOutputAndExitCode(rawOut)
+							st.Output = truncateUTF8(cleaned, maxToolOutputLen)
+							if exitCode != nil {
+								st.ExitCode = exitCode
+								if *exitCode != 0 {
+									status = "error"
+								}
+							}
+						} else if st.Kind != "subagent" {
+							st.Output = truncateUTF8(stripAgyTimestamps(rawOut), maxToolOutputLen)
+						}
+					}
+					if errMsg != "" {
+						st.ErrorMsg = truncateUTF8(errMsg, 240)
+						if st.Output == "" {
+							st.Output = truncateUTF8(errMsg, maxToolOutputLen)
+						}
+						status = "error"
+					}
+
+					// In agy 1.5.20, invoke_subagent emits state=DONE immediately upon launching
+					// the background child conversation. Keep running until parent SYSTEM_MESSAGE
+					// delivers the child's reply (hydrated below) or the parent turn finishes.
+					if st.Kind == "subagent" && status == "ok" && su.StepType == "subagent" {
+						status = "running"
+					}
+
 					st.Status = status
 					if st.Kind == "subagent" {
 						st.SubagentStatus = status
 					}
-					if su.DurationSec > 0 {
+					if su.DurationSec > 0 && st.Kind != "subagent" {
 						st.DurationMs = int64(su.DurationSec * 1000)
 					}
-					if su.Output != "" {
-						st.Output = truncateUTF8(su.Output, maxToolOutputLen)
-					} else if su.Error != "" {
-						st.Output = truncateUTF8(su.Error, maxToolOutputLen)
+
+					// Hydrate fields omitted by agy stream-json (write/edit diffs, read contents, bash toolSummary, subagent child work).
+					if su.StepIndex > 0 {
+						hydrator.refresh()
+						hydrator.hydrateStep(su.StepIndex, &st, workDir, homeDir)
 					}
+
 					stepsByID[key] = st
 					r.emitStep(machine, threadID, turnID, st)
+				} else if su.StepType == "system_message" || su.StepType == "agent_response" {
+					// Re-check any running agy subagents when parent receives system_message or resumes speaking.
+					hasRunningSub := false
+					for _, st := range stepsByID {
+						if st.Kind == "subagent" && st.Status == "running" {
+							hasRunningSub = true
+							break
+						}
+					}
+					if hasRunningSub {
+						hydrator.refresh()
+						for key, stepIdx := range stepIndexByKey {
+							st, ok := stepsByID[key]
+							if !ok || st.Kind != "subagent" || st.Status != "running" {
+								continue
+							}
+							if hydrator.hydrateStep(stepIdx, &st, workDir, homeDir) {
+								stepsByID[key] = st
+								r.emitStep(machine, threadID, turnID, st)
+							}
+						}
+					}
 				}
 
 				if su.TextDelta != "" {
-					r.emitDelta(machine, threadID, turnID, su.TextDelta)
-					emittedText = true
+					if strings.TrimSpace(su.TextDelta) != "" || stepEmittedText[su.StepIndex] {
+						r.emitDelta(machine, threadID, turnID, su.TextDelta)
+						stepEmittedText[su.StepIndex] = true
+						emittedText = true
+					}
 				}
 
 			case "result":
 				if ev.Result != nil {
 					if ev.Result.ConversationID != "" {
 						res.SessionID = ev.Result.ConversationID
+						hydrator.setConversation(ev.Result.ConversationID)
 					}
-					if ev.Result.Usage != nil {
+					// Only use result.usage as fallback on single-turn runs where no step_update.usage arrived
+					// (result.usage is cumulative across all calls and prior resumed turns in agy 1.5.20).
+					if !stepUsageSeen && ev.Result.Usage != nil && ev.Result.NumTurns <= 1 {
 						if res.ContextTokens == 0 {
 							if c := ev.Result.Usage.InputTokens + ev.Result.Usage.CacheReadTokens; c > 0 {
 								res.ContextTokens = c
@@ -1613,6 +2542,22 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 	nextLine:
 		if readErr != nil {
 			break
+		}
+	}
+
+	// Final hydration pass in case transcript.jsonl flushed slightly after tool DONE events.
+	hydrator.refresh()
+	if hydrator.lastExecutedModel != "" {
+		res.ExecutedModel = hydrator.lastExecutedModel
+	}
+	for key, stepIdx := range stepIndexByKey {
+		st, ok := stepsByID[key]
+		if !ok {
+			continue
+		}
+		if hydrator.hydrateStep(stepIdx, &st, workDir, homeDir) {
+			stepsByID[key] = st
+			r.emitStep(machine, threadID, turnID, st)
 		}
 	}
 

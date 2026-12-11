@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -862,6 +863,8 @@ func parseCodexConfigModel(data []byte) string {
 	return ""
 }
 
+var agyMultiSpaceRe = regexp.MustCompile(`\s{2,}`)
+
 func parseAgyModels(data []byte) []AgentModelOption {
 	seen := make(map[string]bool)
 	var out []AgentModelOption
@@ -871,9 +874,17 @@ func parseAgyModels(data []byte) []AgentModelOption {
 		if line == "" {
 			continue
 		}
-		idPart, labelPart, hasTab := strings.Cut(line, "\t")
+		var idPart, labelPart string
+		var ok bool
+		if idPart, labelPart, ok = strings.Cut(line, "\t"); !ok {
+			if loc := agyMultiSpaceRe.FindStringIndex(line); loc != nil {
+				idPart = line[:loc[0]]
+				labelPart = line[loc[1]:]
+				ok = true
+			}
+		}
 		id := strings.TrimSpace(idPart)
-		if !hasTab || !isSafeModelArg(id) || seen[id] {
+		if !ok || !isSafeModelArg(id) || seen[id] {
 			continue
 		}
 		seen[id] = true
@@ -884,6 +895,18 @@ func parseAgyModels(data []byte) []AgentModelOption {
 			Provider: inferAgyProvider(id),
 			Section:  "main",
 		})
+	}
+	// Group Orchestrator models together at the top of the Antigravity list.
+	var orchs, rest []AgentModelOption
+	for _, m := range out {
+		if isAgyOrchestratorModel(m.ID) {
+			orchs = append(orchs, m)
+		} else {
+			rest = append(rest, m)
+		}
+	}
+	if len(orchs) > 0 {
+		out = append(orchs, rest...)
 	}
 	return out
 }
@@ -1412,10 +1435,49 @@ func agentSpecFor(kind AgentKind) (agentSpec, bool) {
 	return agentSpec{}, false
 }
 
+func parseAgyEffortVariant(modelID string) (baseID string, effort EffortLevel, ok bool) {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	for _, pair := range []struct {
+		suffix string
+		eff    EffortLevel
+	}{
+		{"-xhigh", EffortMax},
+		{"-max", EffortMax},
+		{"-high", EffortHigh},
+		{"-medium", EffortMedium},
+		{"-low", EffortLow},
+	} {
+		if strings.HasSuffix(low, pair.suffix) && len(low) > len(pair.suffix) {
+			return low[:len(low)-len(pair.suffix)], pair.eff, true
+		}
+	}
+	return "", "", false
+}
+
+func isAgyOrchestratorModel(modelID string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(modelID)), "orchestrator")
+}
+
 func applyModelCapabilities(agent AgentKind, models []AgentModelOption) []AgentModelOption {
 	if len(models) == 0 {
 		return models
 	}
+	// Pre-index discovered agy sibling effort variants so each model only advertises
+	// the effort levels it actually supports (Orchestrator models support NONE;
+	// Carbon/Claude support low/medium/high; Neon/Hydrogen support low/medium/high/xhigh).
+	agyFamilyEfforts := make(map[string]map[EffortLevel]bool)
+	if agent == AgentAgy {
+		for _, m := range models {
+			if base, eff, ok := parseAgyEffortVariant(m.ID); ok {
+				if agyFamilyEfforts[base] == nil {
+					agyFamilyEfforts[base] = make(map[EffortLevel]bool)
+				}
+				agyFamilyEfforts[base][eff] = true
+			}
+		}
+	}
+	canonicalEfforts := []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
+
 	out := make([]AgentModelOption, len(models))
 	for i, m := range models {
 		m.SupportsImages = true
@@ -1431,9 +1493,29 @@ func applyModelCapabilities(agent AgentKind, models []AgentModelOption) []AgentM
 				m.DefaultEffort = EffortMedium
 			}
 		case AgentAgy:
-			m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
-			if m.DefaultEffort == "" {
-				m.DefaultEffort = inferAgyDefaultEffort(m.ID)
+			if isAgyOrchestratorModel(m.ID) {
+				m.EffortLevels = nil
+				m.DefaultEffort = ""
+			} else if base, eff, ok := parseAgyEffortVariant(m.ID); ok {
+				fam := agyFamilyEfforts[base]
+				if len(fam) >= 2 {
+					var levels []EffortLevel
+					for _, lvl := range canonicalEfforts {
+						if fam[lvl] {
+							levels = append(levels, lvl)
+						}
+					}
+					m.EffortLevels = levels
+				} else {
+					m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
+				}
+				if m.DefaultEffort == "" {
+					m.DefaultEffort = eff
+				}
+			} else {
+				// Non-orchestrator singleton without discovered effort variants.
+				m.EffortLevels = nil
+				m.DefaultEffort = ""
 			}
 		case AgentPi:
 			m.EffortLevels = []EffortLevel{EffortLow, EffortMedium, EffortHigh, EffortMax}
@@ -1447,20 +1529,6 @@ func applyModelCapabilities(agent AgentKind, models []AgentModelOption) []AgentM
 		out[i] = m
 	}
 	return out
-}
-
-func inferAgyDefaultEffort(modelID string) EffortLevel {
-	low := strings.ToLower(strings.TrimSpace(modelID))
-	switch {
-	case strings.HasSuffix(low, "-low"):
-		return EffortLow
-	case strings.HasSuffix(low, "-medium"):
-		return EffortMedium
-	case strings.HasSuffix(low, "-max"), strings.HasSuffix(low, "-xhigh"):
-		return EffortMax
-	default:
-		return EffortHigh
-	}
 }
 
 func cloneModelSlice(in []AgentModelOption) []AgentModelOption {

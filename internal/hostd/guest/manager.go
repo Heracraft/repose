@@ -39,6 +39,7 @@ import (
 	"github.com/heracraft/repose/internal/hostd/storeview"
 	"github.com/heracraft/repose/internal/hostd/systemd"
 	"github.com/heracraft/repose/internal/hostd/vsockclient"
+	"github.com/heracraft/repose/internal/hostd/workspaceimg"
 	"github.com/heracraft/repose/internal/obs"
 )
 
@@ -369,6 +370,13 @@ type Config struct {
 	// OwnedGuardEvery is how often the memory guard looks on an owned
 	// host (I-1650); 0 is a second.
 	OwnedGuardEvery time.Duration
+	// WorkspaceArch overrides hostinfo.Arch() when resolving workspace
+	// manifest assets (tests); empty uses hostinfo.Arch().
+	WorkspaceArch string
+	// WorkspaceRetryBase and WorkspaceDebounce tune workspace hot-swap
+	// retry backoff and idle-event debounce (I-2096); zero takes defaults.
+	WorkspaceRetryBase time.Duration
+	WorkspaceDebounce  time.Duration
 }
 
 // Defaults fills documented values into zero fields.
@@ -521,12 +529,19 @@ type Deps struct {
 	Roots gcroot.Roots
 	// Images is the erofs base image cache (DECISIONS I-1478); nil on a
 	// host without --images-dir, which boots no erofs guest.
-	Images  *baseimg.Cache
-	Blob    snapshot.Blob
-	Stream  snapshot.Streamer
-	Emit    Emitter
-	Metrics *metrics.M
-	Log     *slog.Logger
+	Images *baseimg.Cache
+	// WorkspaceCache is the verified Linux repose-workspace binary cache
+	// (DECISIONS I-2096); nil falls back to <Images.Dir>/workspace when
+	// Images is set.
+	WorkspaceCache *workspaceimg.Cache
+	// WorkspacePubKeyPEM overrides workspaceupdate.ReleasePubKeyPEM for
+	// verifying SetWorkspaceBinary manifests (tests).
+	WorkspacePubKeyPEM string
+	Blob               snapshot.Blob
+	Stream             snapshot.Streamer
+	Emit               Emitter
+	Metrics            *metrics.M
+	Log                *slog.Logger
 	// MemInfo returns total and available host memory.
 	MemInfo func() (total, avail uint64, err error)
 	// Load1 returns the one-minute load average.
@@ -841,6 +856,9 @@ type Manager struct {
 	// a later `hostd unpark` would count what this process has already
 	// counted (park.go, I-796).
 	tallyOnce sync.Once
+
+	// ws holds zero-restart repose-workspace binary hot-swap state (I-2096).
+	ws *wsState
 }
 
 // New builds a Manager; Run must be called before commands are dispatched.
@@ -874,11 +892,13 @@ func New(cfg Config, d Deps) (*Manager, error) {
 		buildCh:   make(chan job, cfg.MaxBuildQueue),
 		cidr:      ipn, base: ipn.IP.To4(), maxIndex: size - 4,
 		owned: ownedState{idle: map[string]int{}, dropped: map[string]bool{}},
+		ws:    newWSState(),
 	}
 	if cfg.Burst {
 		m.burst = newBurstState()
 	}
 	m.ctx, m.stop = context.WithCancel(context.Background())
+	m.loadWorkspaceTarget()
 	return m, nil
 }
 
@@ -899,6 +919,7 @@ func (m *Manager) Run() {
 // Close stops workers and monitors; guests keep running.
 func (m *Manager) Close() {
 	m.stop()
+	m.closeWorkspace()
 	m.mu.Lock()
 	for _, mon := range m.monitors {
 		mon.stop()
@@ -1431,6 +1452,7 @@ func (m *Manager) forgetSecrets(guestID string) {
 	delete(m.connKnown, guestID)
 	delete(m.connPending, guestID)
 	m.mu.Unlock()
+	m.forgetWorkspace(guestID)
 }
 
 // --- dispatch ---------------------------------------------------------
@@ -1490,6 +1512,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "StartAgent"
 	case *hostdv1.Command_SetUpdateHold:
 		return "SetUpdateHold"
+	case *hostdv1.Command_SetWorkspaceBinary:
+		return "SetWorkspaceBinary"
 	}
 	return ""
 }
@@ -1876,6 +1900,8 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 		return payloadOrErr(id, m.updateConnectors(ctx, c.UpdateConnectors), nil)
 	case *hostdv1.Command_SetUpdateHold:
 		return payloadOrErr(id, m.setUpdateHold(ctx, c.SetUpdateHold), nil)
+	case *hostdv1.Command_SetWorkspaceBinary:
+		return payloadOrErr(id, m.setWorkspaceBinary(ctx, c.SetWorkspaceBinary), nil)
 	case *hostdv1.Command_SetTriggers:
 		return payloadOrErr(id, m.setTriggers(ctx, c.SetTriggers), nil)
 	case *hostdv1.Command_RunTrigger:

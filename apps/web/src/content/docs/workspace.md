@@ -15,6 +15,25 @@ When you select a [paused or frozen](/docs/lifecycle#paused-and-frozen-machines)
 
 The guest daemon (`repose-workspace`) starts on demand over a Unix socket and exits after 30 minutes with no open streams or running turns, so idle machines use zero RAM for it and open no TCP ports.
 
+repose updates `repose-workspace` on running machines without a restart. Active agent turns, terminal sessions and browser views finish first, and resting machines update when they wake.
+
+Pin a thread from its row menu to keep it above running threads. Antigravity CLI (`agy`) threads share one `agy acp` server that stops after 5 minutes idle and supports Ask first tool approvals and inline image attachments.
+
+## Slash commands and inline shell
+
+Type `/` in the composer to open commands and installed skills discovered from the repository and machine:
+
+- `/model` opens the agent and model picker.
+- `/clear` arms a fresh provider session for the next message while keeping earlier turns visible.
+- `/compact [focus]` compacts conversation context on the active thread.
+- `/side <question>` (or `/btw <question>`) forks the thread at the latest turn and asks a side question.
+- `/plan`, `/ask` and `/full` switch thread access mode and send an optional prompt.
+- `/effort <level>` changes reasoning effort on models that support it.
+- `/thinking` toggles expanding thinking blocks by default.
+- `/zoom [in|out|reset]` resizes conversation text.
+
+Prefix a prompt with `!` (for example `!git status`) to run a command in the thread's active worktree and append its output as a tool turn.
+
 ## Approvals
 
 Pending questions, secret prompts and [connector](/docs/connectors) grants from `repose-ask` appear in the inbox across your machines. Answer, hold or dismiss them without switching to the CLI.

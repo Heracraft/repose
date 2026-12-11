@@ -178,12 +178,47 @@ message Request {
     WriteTriggerPrompt write_trigger_prompt = 17;
     ApplyMenu apply_menu = 18;  // DECISIONS I-1460
     WriteConnectors write_connectors = 19;  // DECISIONS I-1860
+    StageWorkspaceBinary stage_workspace_binary = 20;  // DECISIONS I-2096
+    SwapWorkspaceBinary swap_workspace_binary = 21;    // DECISIONS I-2096
   }
+}
+
+// StageWorkspaceBinary streams a verified repose-workspace Linux binary
+// into /usr/local/bin/.repose-workspace.stage in chunks of at most 256 KiB
+// so every Envelope stays well under guestd's 1 MiB MaxFrameBytes (I-2096).
+// offset=0 resets staging; final=true verifies SHA-256, ELF arch, and
+// runs `.stage --selfcheck` as dev. Erofs guests only.
+message StageWorkspaceBinary {
+  string transfer_id = 1;
+  string version = 2;
+  string sha256 = 3;
+  uint64 total_bytes = 4;
+  uint64 offset = 5;
+  bytes data = 6;
+  bool final = 7;
+}
+
+// SwapWorkspaceBinary atomically replaces /usr/local/bin/repose-workspace
+// with the verified staged binary and gracefully drains an idle active
+// daemon so repose-workspace.socket activates the new binary without a VM
+// restart (DECISIONS I-2096). Returns state=deferred_busy when active turns,
+// agy acp turns, PTY WebSockets, or browser sessions are open.
+message SwapWorkspaceBinary {
+  string version = 1;
+  string sha256 = 2;
+  uint32 drain_timeout_s = 3;
 }
 
 message Error { string code = 1; string message = 2; }
 
-message PingResult { string version = 1; uint64 uptime_s = 2; string boot_id = 3; }
+message PingResult {
+  string version = 1;
+  uint64 uptime_s = 2;
+  string boot_id = 3;
+  repeated string features = 4;       // includes "workspace_swap" on erofs (I-2096)
+  string workspace_version = 5;       // installed repose-workspace version
+  string workspace_sha256 = 6;        // hex SHA-256 of /usr/local/bin/repose-workspace
+}
 message SwitchResult { bool rebooted = 1; bool needs_reboot = 2; bytes output = 3; }
 message GrowFsResult { uint64 new_bytes = 1; }
 // partial is set when the sample deadline (1 s) expired and some signals are
@@ -228,6 +263,21 @@ message TriggerRunResult { string state = 1; string window = 2; string reason = 
 // ok is false with the same code in its Error.
 message ApplyMenuProgress { string line = 1; bool done = 2; string error_code = 3; }
 
+message StageWorkspaceBinaryResult {
+  uint64 received_bytes = 1;
+  bool verified = 2;
+}
+
+// SwapWorkspaceBinaryResult reports the guest-side hot-swap outcome (I-2096):
+// state is swapped | already_current | deferred_busy | rolled_back.
+message SwapWorkspaceBinaryResult {
+  string state = 1;
+  string active_version = 2;
+  string active_sha256 = 3;
+  uint32 active_turns = 4;
+  uint32 active_sessions = 5;
+}
+
 message Response {
   bool ok = 1;
   Error error = 2;
@@ -240,6 +290,8 @@ message Response {
     SayResult say = 15;
     TriggerRunResult trigger_run = 16;
     ApplyMenuProgress apply_menu = 17;  // DECISIONS I-1460
+    StageWorkspaceBinaryResult stage_workspace_binary = 18;  // DECISIONS I-2096
+    SwapWorkspaceBinaryResult swap_workspace_binary = 19;    // DECISIONS I-2096
   }
 }
 

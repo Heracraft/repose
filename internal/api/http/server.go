@@ -500,11 +500,23 @@ func pathID(r *http.Request, name string) (uuid.UUID, error) {
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	wrote  bool
 }
 
 func (w *statusWriter) WriteHeader(code int) {
+	if w.wrote {
+		return
+	}
+	w.wrote = true
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(p []byte) (int, error) {
+	if !w.wrote {
+		w.wrote = true
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 // Hijack lets a route take the connection over, which the browser view's
@@ -615,10 +627,15 @@ func (s *Server) wrap(mux *http.ServeMux, component string) http.Handler {
 		req := r.WithContext(ctx)
 		sw := &statusWriter{ResponseWriter: w, status: 200}
 		defer func() {
+			var aborted bool
 			if rec := recover(); rec != nil {
-				log.Error("handler panicked", "event", "request_panic", "route", req.Pattern)
-				if sw.status == 200 {
-					writeJSON(sw, http.StatusInternalServerError, map[string]any{"error": errf("internal", "internal error")})
+				if rec == http.ErrAbortHandler {
+					aborted = true
+				} else {
+					log.Error("handler panicked", "event", "request_panic", "route", req.Pattern)
+					if !sw.wrote {
+						writeJSON(sw, http.StatusInternalServerError, map[string]any{"error": errf("internal", "internal error")})
+					}
 				}
 			}
 			route := req.Pattern
@@ -632,6 +649,9 @@ func (s *Server) wrap(mux *http.ServeMux, component string) http.Handler {
 				attrs = append(attrs, "user_id", info.user.ID.String())
 			}
 			log.Info("request", attrs...)
+			if aborted {
+				panic(http.ErrAbortHandler)
+			}
 		}()
 		mux.ServeHTTP(sw, req)
 	})

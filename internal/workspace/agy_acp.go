@@ -1,0 +1,1477 @@
+package workspace
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultAgyACPIdleTimeout = 5 * time.Minute
+	agyACPInitTimeout        = 12 * time.Second
+	agyACPRPCTimeout         = 30 * time.Second
+)
+
+// errACPUnsupported signals that the installed `agy` binary does not speak ACP
+// (for example, an older release or a minimal unit-test stub), so the caller
+// should seamlessly fall back to `agy --output-format stream-json`.
+var errACPUnsupported = errors.New("agy acp unsupported")
+
+type acpRPCMessage struct {
+	JSONRPC string          `json:"jsonrpc,omitempty"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *acpRPCError    `json:"error,omitempty"`
+}
+
+type acpRPCError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+func (e *acpRPCError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("acp error (%d): %s", e.Code, e.Message)
+	}
+	return fmt.Sprintf("acp error (%d)", e.Code)
+}
+
+type acpConfigOption struct {
+	ID           string `json:"id"`
+	CurrentValue string `json:"currentValue"`
+	Options      []struct {
+		Value string `json:"value"`
+		Name  string `json:"name"`
+	} `json:"options"`
+}
+
+type acpSessionResult struct {
+	SessionID     string            `json:"sessionId"`
+	ConfigOptions []acpConfigOption `json:"configOptions"`
+}
+
+type acpSetConfigResult struct {
+	ConfigOptions []acpConfigOption `json:"configOptions"`
+}
+
+type acpPromptResult struct {
+	StopReason string `json:"stopReason"`
+	Usage      *struct {
+		InputTokens       int64 `json:"inputTokens"`
+		OutputTokens      int64 `json:"outputTokens"`
+		CachedReadTokens  int64 `json:"cachedReadTokens"`
+		CachedWriteTokens int64 `json:"cachedWriteTokens"`
+		ThoughtTokens     int64 `json:"thoughtTokens"`
+		TotalTokens       int64 `json:"totalTokens"`
+	} `json:"usage"`
+}
+
+type acpUpdateParams struct {
+	SessionID string          `json:"sessionId"`
+	Update    json.RawMessage `json:"update"`
+}
+
+type acpPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
+
+type acpPermissionParams struct {
+	SessionID string                `json:"sessionId"`
+	ToolCall  acpToolUpdate         `json:"toolCall"`
+	Options   []acpPermissionOption `json:"options"`
+}
+
+type acpToolUpdate struct {
+	SessionUpdate string         `json:"sessionUpdate"`
+	ToolCallID    string         `json:"toolCallId"`
+	Name          string         `json:"name"`
+	Args          map[string]any `json:"args"`
+	RawInput      map[string]any `json:"rawInput"`
+	Status        string         `json:"status"`
+	Kind          string         `json:"kind"`
+	Title         string         `json:"title"`
+	Locations     []struct {
+		Path string `json:"path"`
+	} `json:"locations"`
+	RawOutput json.RawMessage `json:"rawOutput"`
+	Content   []struct {
+		Type    string `json:"type"`
+		Path    string `json:"path"`
+		OldText string `json:"oldText"`
+		NewText string `json:"newText"`
+		Content *struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"content"`
+}
+
+type acpTurnSink struct {
+	ctx      context.Context
+	mgr      *agyACPManager
+	runner   *ThreadRunner
+	machine  string
+	threadID string
+	turnID   string
+	workDir  string
+	homeDir  string
+	access   AccessMode
+
+	mu                  sync.Mutex
+	stepsByID           map[string]ToolStep
+	hydrator            *agyTranscriptHydrator
+	subagentStartOffset int
+	subagentOrdinal     map[string]int
+	activeThinkID       string
+	thinkCounter        int
+	emittedText         bool
+	contextTokens       int64
+}
+
+type agyACPProcess struct {
+	cmd     *exec.Cmd
+	pid     int
+	stdin   io.WriteCloser
+	writeMu sync.Mutex
+	stderr  *cliStderrBuffer
+
+	nextID atomic.Int64
+
+	mu       sync.Mutex
+	closed   bool
+	pending  map[string]chan acpRPCMessage
+	sinks    map[string]*acpTurnSink
+	loaded   map[string]bool // sessionIDs already created/loaded on this process
+	deadCh   chan struct{}
+	closeErr error
+}
+
+// agyACPManager owns at most one shared `agy acp --stdio` server process per
+// ThreadRunner. It starts lazily on the first agy turn, multiplexes concurrent
+// sessions over JSON-RPC 2.0, respawns transparently if the server exits, and
+// reaps the process after idleTimeout with zero active turns (protecting 1 GB
+// microVMs from idle ~250 MB RSS).
+type agyACPManager struct {
+	runner      *ThreadRunner
+	homeDir     string
+	idleTimeout time.Duration
+
+	mu          sync.Mutex
+	closed      bool
+	proc        *agyACPProcess
+	activeTurns int
+	idleTimer   *time.Timer
+	sessLocks   map[string]*sync.Mutex
+	availCmds   []SlashCommandOption
+}
+
+func newAgyACPManager(r *ThreadRunner, homeDir string) *agyACPManager {
+	return &agyACPManager{
+		runner:      r,
+		homeDir:     homeDir,
+		idleTimeout: defaultAgyACPIdleTimeout,
+		sessLocks:   make(map[string]*sync.Mutex),
+	}
+}
+
+func (m *agyACPManager) AvailableCommands() []SlashCommandOption {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.availCmds) == 0 {
+		return nil
+	}
+	out := make([]SlashCommandOption, len(m.availCmds))
+	copy(out, m.availCmds)
+	return out
+}
+
+func (m *agyACPManager) setAvailableCommands(cmds []SlashCommandOption) {
+	if m == nil || len(cmds) == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.availCmds = cmds
+	m.mu.Unlock()
+}
+
+func (m *agyACPManager) sessionMutex(key string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if lk, ok := m.sessLocks[key]; ok {
+		return lk
+	}
+	lk := &sync.Mutex{}
+	m.sessLocks[key] = lk
+	return lk
+}
+
+func (m *agyACPManager) Close() {
+	m.mu.Lock()
+	m.closed = true
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	proc := m.proc
+	m.proc = nil
+	m.mu.Unlock()
+	if proc != nil {
+		proc.shutdown()
+	}
+}
+
+func (m *agyACPManager) ActiveTurns() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activeTurns
+}
+
+func (m *agyACPManager) beginTurn() {
+	m.mu.Lock()
+	m.activeTurns++
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	m.mu.Unlock()
+}
+
+func (m *agyACPManager) endTurn() {
+	m.mu.Lock()
+	if m.activeTurns > 0 {
+		m.activeTurns--
+	}
+	if m.activeTurns == 0 && !m.closed && m.proc != nil && m.idleTimeout > 0 {
+		if m.idleTimer != nil {
+			m.idleTimer.Stop()
+		}
+		timeout := m.idleTimeout
+		m.idleTimer = time.AfterFunc(timeout, func() {
+			m.reapIfIdle()
+		})
+	}
+	m.mu.Unlock()
+}
+
+func (m *agyACPManager) reapIfIdle() {
+	m.mu.Lock()
+	if m.activeTurns > 0 || m.proc == nil {
+		m.mu.Unlock()
+		return
+	}
+	proc := m.proc
+	m.proc = nil
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	m.mu.Unlock()
+	proc.shutdown()
+}
+
+func (m *agyACPManager) ensureProcess(ctx context.Context, binPath string) (*agyACPProcess, error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, context.Canceled
+	}
+	if m.proc != nil && m.proc.isAlive() {
+		proc := m.proc
+		m.mu.Unlock()
+		return proc, nil
+	}
+	m.proc = nil
+	m.mu.Unlock()
+
+	proc, err := startAgyACPProcess(ctx, binPath, m.homeDir)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		proc.shutdown()
+		return nil, context.Canceled
+	}
+	if m.proc != nil && m.proc.isAlive() {
+		existing := m.proc
+		m.mu.Unlock()
+		proc.shutdown()
+		return existing, nil
+	}
+	m.proc = proc
+	m.mu.Unlock()
+	return proc, nil
+}
+
+func (m *agyACPManager) dropProcess(proc *agyACPProcess) {
+	m.mu.Lock()
+	if m.proc == proc {
+		m.proc = nil
+	}
+	m.mu.Unlock()
+}
+
+func startAgyACPProcess(ctx context.Context, binPath, homeDir string) (*agyACPProcess, error) {
+	cmd := exec.Command(binPath, "acp", "--stdio")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if homeDir != "" {
+		cmd.Env = replaceOrAppendEnv(os.Environ(), "HOME", homeDir)
+	}
+
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return nil, fmt.Errorf("open agy acp stdout: %w", err)
+	}
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return nil, fmt.Errorf("open agy acp stdin: %w", err)
+	}
+	stderrBuf := &cliStderrBuffer{max: 8192}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stdinPipe.Close()
+		return nil, fmt.Errorf("start agy acp: %w", err)
+	}
+	_ = stdoutW.Close()
+
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	p := &agyACPProcess{
+		cmd:     cmd,
+		pid:     pid,
+		stdin:   stdinPipe,
+		stderr:  stderrBuf,
+		pending: make(map[string]chan acpRPCMessage),
+		sinks:   make(map[string]*acpTurnSink),
+		loaded:  make(map[string]bool),
+		deadCh:  make(chan struct{}),
+	}
+
+	go p.readLoop(stdoutR)
+	go p.waitLoop()
+
+	initCtx, cancel := context.WithTimeout(ctx, agyACPInitTimeout)
+	defer cancel()
+
+	var initResp struct {
+		ProtocolVersion int `json:"protocolVersion"`
+	}
+	if err := p.call(initCtx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "repose-workspace",
+			"version": "1.0",
+		},
+	}, &initResp); err != nil {
+		p.shutdown()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: %v", errACPUnsupported, err)
+	}
+	return p, nil
+}
+
+func replaceOrAppendEnv(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			if !replaced {
+				out = append(out, prefix+val)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !replaced {
+		out = append(out, prefix+val)
+	}
+	return out
+}
+
+func (p *agyACPProcess) isAlive() bool {
+	select {
+	case <-p.deadCh:
+		return false
+	default:
+		return true
+	}
+}
+
+func (p *agyACPProcess) waitLoop() {
+	err := p.cmd.Wait()
+	p.markDead(err)
+}
+
+func (p *agyACPProcess) markDead(err error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.closeErr = err
+	pending := p.pending
+	p.pending = make(map[string]chan acpRPCMessage)
+	close(p.deadCh)
+	p.mu.Unlock()
+
+	for _, ch := range pending {
+		close(ch)
+	}
+}
+
+func (p *agyACPProcess) shutdown() {
+	p.writeMu.Lock()
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+	}
+	p.writeMu.Unlock()
+
+	if p.pid > 0 {
+		_ = syscall.Kill(-p.pid, syscall.SIGTERM)
+		select {
+		case <-p.deadCh:
+		case <-time.After(1500 * time.Millisecond):
+			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
+		}
+	}
+	p.markDead(io.EOF)
+}
+
+func (p *agyACPProcess) sendJSON(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if !p.isAlive() {
+		return io.ErrClosedPipe
+	}
+	_, err = p.stdin.Write(b)
+	return err
+}
+
+func (p *agyACPProcess) notify(method string, params any) error {
+	return p.sendJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
+}
+
+func (p *agyACPProcess) call(ctx context.Context, method string, params any, out any) error {
+	idNum := p.nextID.Add(1)
+	idKey := fmt.Sprintf("%d", idNum)
+	ch := make(chan acpRPCMessage, 1)
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	p.pending[idKey] = ch
+	p.mu.Unlock()
+
+	cleanup := func() {
+		p.mu.Lock()
+		delete(p.pending, idKey)
+		p.mu.Unlock()
+	}
+
+	if err := p.sendJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      idNum,
+		"method":  method,
+		"params":  params,
+	}); err != nil {
+		cleanup()
+		return err
+	}
+
+	select {
+	case msg, ok := <-ch:
+		if !ok {
+			stderrTxt := strings.TrimSpace(p.stderr.String())
+			if stderrTxt != "" {
+				return fmt.Errorf("agy acp exited: %s", conciseCLIError(stderrTxt, "", p.closeErr))
+			}
+			return io.EOF
+		}
+		if msg.Error != nil {
+			return msg.Error
+		}
+		if out != nil && len(msg.Result) > 0 {
+			if err := json.Unmarshal(msg.Result, out); err != nil {
+				return fmt.Errorf("decode %s result: %w", method, err)
+			}
+		}
+		return nil
+	case <-ctx.Done():
+		cleanup()
+		return ctx.Err()
+	case <-p.deadCh:
+		cleanup()
+		stderrTxt := strings.TrimSpace(p.stderr.String())
+		if stderrTxt != "" {
+			return fmt.Errorf("agy acp exited: %s", conciseCLIError(stderrTxt, "", p.closeErr))
+		}
+		return io.EOF
+	}
+}
+
+func (p *agyACPProcess) readLoop(stdout io.ReadCloser) {
+	defer func() { _ = stdout.Close() }()
+	br := bufio.NewReaderSize(stdout, 256<<10)
+	for {
+		rawLine, truncated, readErr := readJSONLine(br)
+		line := bytes.TrimSpace(rawLine)
+		if !truncated && len(line) > 0 && line[0] == '{' {
+			var msg acpRPCMessage
+			if json.Unmarshal(line, &msg) == nil {
+				p.dispatchMessage(msg)
+			}
+		}
+		if readErr != nil {
+			p.markDead(readErr)
+			return
+		}
+	}
+}
+
+func normalizeRPCIDKey(raw json.RawMessage) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		var unquoted string
+		if json.Unmarshal(raw, &unquoted) == nil {
+			return unquoted
+		}
+	}
+	return s
+}
+
+func (p *agyACPProcess) dispatchMessage(msg acpRPCMessage) {
+	// 1. Response to one of our outgoing RPC calls (has ID, no Method).
+	if len(msg.ID) > 0 && msg.Method == "" {
+		key := normalizeRPCIDKey(msg.ID)
+		p.mu.Lock()
+		ch, ok := p.pending[key]
+		if ok {
+			delete(p.pending, key)
+		}
+		p.mu.Unlock()
+		if ok {
+			ch <- msg
+		}
+		return
+	}
+
+	// 2. Server -> Client RPC request (has both ID and Method, e.g. session/request_permission).
+	// Always dispatch asynchronously so we never block the stdout reader while awaiting human approval.
+	if len(msg.ID) > 0 && msg.Method != "" {
+		go p.handleServerRequest(msg)
+		return
+	}
+
+	// 3. Server -> Client notification (no ID, e.g. session/update).
+	if msg.Method == "session/update" && len(msg.Params) > 0 {
+		var up acpUpdateParams
+		if json.Unmarshal(msg.Params, &up) != nil || up.SessionID == "" {
+			return
+		}
+		p.mu.Lock()
+		sink := p.sinks[up.SessionID]
+		p.mu.Unlock()
+		if sink != nil {
+			sink.handleUpdate(up.Update)
+		}
+	}
+}
+
+func (p *agyACPProcess) handleServerRequest(msg acpRPCMessage) {
+	if msg.Method != "session/request_permission" {
+		_ = p.sendJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      msg.ID,
+			"error": map[string]any{
+				"code":    -32601,
+				"message": "unsupported method: " + msg.Method,
+			},
+		})
+		return
+	}
+
+	var req acpPermissionParams
+	if err := json.Unmarshal(msg.Params, &req); err != nil {
+		_ = p.sendJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      msg.ID,
+			"result":  map[string]any{"outcome": map[string]any{"outcome": "cancelled"}},
+		})
+		return
+	}
+
+	p.mu.Lock()
+	sink := p.sinks[req.SessionID]
+	p.mu.Unlock()
+
+	if sink == nil {
+		_ = p.sendJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      msg.ID,
+			"result":  map[string]any{"outcome": map[string]any{"outcome": "cancelled"}},
+		})
+		return
+	}
+
+	replyOutcome := sink.handlePermissionRequest(normalizeRPCIDKey(msg.ID), req)
+	_ = p.sendJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      msg.ID,
+		"result":  map[string]any{"outcome": replyOutcome},
+	})
+}
+
+func pickACPPermissionOption(opts []acpPermissionOption, allow, allowSession bool) string {
+	if allow {
+		if allowSession {
+			for _, o := range opts {
+				if o.Kind == "allow_always" && o.OptionID != "" {
+					return o.OptionID
+				}
+			}
+		}
+		for _, o := range opts {
+			if o.Kind == "allow_once" && o.OptionID != "" {
+				return o.OptionID
+			}
+		}
+		for _, o := range opts {
+			if strings.HasPrefix(o.Kind, "allow") && o.OptionID != "" {
+				return o.OptionID
+			}
+		}
+		return "allow"
+	}
+	for _, o := range opts {
+		if o.Kind == "reject_once" && o.OptionID != "" {
+			return o.OptionID
+		}
+	}
+	for _, o := range opts {
+		if strings.HasPrefix(o.Kind, "reject") && o.OptionID != "" {
+			return o.OptionID
+		}
+	}
+	return "deny"
+}
+
+func (s *acpTurnSink) handlePermissionRequest(reqID string, req acpPermissionParams) map[string]any {
+	// AccessFull auto-approves immediately without prompting the user.
+	if s.access == AccessFull {
+		return map[string]any{
+			"outcome":  "selected",
+			"optionId": pickACPPermissionOption(req.Options, true, false),
+		}
+	}
+
+	toolName := firstNonEmpty(req.ToolCall.Name, req.ToolCall.Title, "tool")
+	args := req.ToolCall.Args
+	if len(args) == 0 {
+		args = req.ToolCall.RawInput
+	}
+	rawInput, _ := json.Marshal(normalizeAgyArgs(args))
+	desc := strings.TrimSpace(req.ToolCall.Title)
+	if desc == "" || strings.EqualFold(desc, toolName) {
+		desc = "Allow " + toolName
+	}
+
+	suffix := fmt.Sprintf("acp-%s-%s", shortRandHex(3), reqID)
+	dec, cancelled := s.runner.requestToolExecApproval(
+		s.ctx,
+		s.machine,
+		s.threadID,
+		s.turnID,
+		suffix,
+		toolName,
+		rawInput,
+		desc,
+	)
+	if cancelled {
+		return map[string]any{"outcome": "cancelled"}
+	}
+	return map[string]any{
+		"outcome":  "selected",
+		"optionId": pickACPPermissionOption(req.Options, dec.Allow, dec.AllowSession),
+	}
+}
+
+func formatACPError(stderr string, err error) string {
+	var rpcErr *acpRPCError
+	if errors.As(err, &rpcErr) {
+		low := strings.ToLower(rpcErr.Message)
+		if strings.Contains(low, "authentication required") || strings.Contains(low, "not authenticated") || strings.Contains(low, "sign in") {
+			return "Antigravity CLI is not signed in. Run `agy` in a terminal to sign in."
+		}
+	}
+	return conciseCLIError(stderr, "", err)
+}
+
+func (s *acpTurnSink) handleUpdate(raw json.RawMessage) {
+	var head struct {
+		SessionUpdate string          `json:"sessionUpdate"`
+		Used          int64           `json:"used"`
+		Content       json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(raw, &head) != nil {
+		return
+	}
+
+	switch head.SessionUpdate {
+	case "agent_message_chunk":
+		var chunk struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if len(head.Content) > 0 && json.Unmarshal(head.Content, &chunk) == nil && chunk.Text != "" {
+			s.closeActiveThink()
+			s.mu.Lock()
+			s.emittedText = true
+			s.mu.Unlock()
+			s.runner.emitDelta(s.machine, s.threadID, s.turnID, chunk.Text)
+			s.refreshRunningSubagents()
+		}
+
+	case "agent_thought_chunk":
+		var chunk struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if len(head.Content) > 0 && json.Unmarshal(head.Content, &chunk) == nil && chunk.Text != "" {
+			s.mu.Lock()
+			if s.activeThinkID == "" {
+				s.thinkCounter++
+				id := fmt.Sprintf("step-agy-think-%d", s.thinkCounter)
+				s.activeThinkID = id
+				st := ToolStep{
+					ID:     id,
+					Kind:   "think",
+					Label:  "Thinking",
+					Output: truncateUTF8(chunk.Text, maxToolOutputLen),
+					Status: "running",
+				}
+				s.stepsByID[id] = st
+				s.mu.Unlock()
+				s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+			} else {
+				id := s.activeThinkID
+				st := s.stepsByID[id]
+				st.Output = truncateUTF8(st.Output+chunk.Text, maxToolOutputLen)
+				s.stepsByID[id] = st
+				s.mu.Unlock()
+				s.runner.emitStepDelta(s.machine, s.threadID, s.turnID, id, chunk.Text)
+			}
+		}
+
+	case "tool_call", "tool_call_update":
+		var tu acpToolUpdate
+		if json.Unmarshal(raw, &tu) != nil {
+			return
+		}
+		s.closeActiveThink()
+		s.applyToolUpdate(tu)
+
+	case "usage_update":
+		if head.Used > 0 {
+			s.mu.Lock()
+			s.contextTokens = head.Used
+			s.mu.Unlock()
+		}
+
+	case "available_commands_update":
+		var ac struct {
+			AvailableCommands []struct {
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"availableCommands"`
+		}
+		if json.Unmarshal(raw, &ac) == nil && len(ac.AvailableCommands) > 0 && s.mgr != nil {
+			cmds := make([]SlashCommandOption, 0, len(ac.AvailableCommands))
+			for _, c := range ac.AvailableCommands {
+				if n := strings.TrimSpace(c.Name); n != "" {
+					cmds = append(cmds, SlashCommandOption{
+						Name:        n,
+						Description: strings.TrimSpace(c.Description),
+					})
+				}
+			}
+			s.mgr.setAvailableCommands(cmds)
+		}
+	}
+}
+
+func (s *acpTurnSink) closeActiveThink() {
+	s.mu.Lock()
+	id := s.activeThinkID
+	if id == "" {
+		s.mu.Unlock()
+		return
+	}
+	st, ok := s.stepsByID[id]
+	s.activeThinkID = ""
+	if ok && st.Status == "running" {
+		st.Label = "Thought"
+		st.Status = "ok"
+		s.stepsByID[id] = st
+		s.mu.Unlock()
+		s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+		return
+	}
+	s.mu.Unlock()
+}
+
+func (s *acpTurnSink) applyToolUpdate(tu acpToolUpdate) {
+	key := fallbackStr(tu.ToolCallID, fmt.Sprintf("acp-tool-%s", shortRandHex(4)))
+	args := tu.Args
+	if len(args) == 0 {
+		args = tu.RawInput
+	}
+	normArgs := normalizeAgyArgs(args)
+
+	status := "running"
+	switch strings.ToLower(strings.TrimSpace(tu.Status)) {
+	case "completed", "done", "ok", "success":
+		status = "ok"
+	case "failed", "error", "cancelled", "denied":
+		status = "error"
+	}
+
+	s.mu.Lock()
+	st, exists := s.stepsByID[key]
+	if !exists {
+		effectiveTool := firstNonEmpty(tu.Name, tu.Kind, "tool")
+		st = buildSemanticToolStep(key, effectiveTool, normArgs, "", s.workDir, s.homeDir, status == "running")
+	} else if len(normArgs) > 0 && st.FilePath == "" && st.Command == "" && st.Detail == "" {
+		rebuilt := buildSemanticToolStep(key, firstNonEmpty(tu.Name, tu.Kind, st.Label), normArgs, "", s.workDir, s.homeDir, status == "running")
+		rebuilt.Output = st.Output
+		rebuilt.DurationMs = st.DurationMs
+		rebuilt.Substeps = st.Substeps
+		rebuilt.SubagentID = st.SubagentID
+		st = rebuilt
+	}
+
+	if st.FilePath == "" && len(tu.Locations) > 0 && strings.TrimSpace(tu.Locations[0].Path) != "" {
+		st.FilePath = relativizeToolPath(tu.Locations[0].Path, s.workDir, s.homeDir)
+	}
+
+	// Apply structured diff blocks when ACP supplies them.
+	var contentTextParts []string
+	for _, c := range tu.Content {
+		if c.Type == "diff" {
+			if c.Path != "" && st.FilePath == "" {
+				st.FilePath = relativizeToolPath(c.Path, s.workDir, s.homeDir)
+			}
+			if c.OldText != "" && st.OldString == "" {
+				st.OldString = truncateUTF8(c.OldText, maxToolOutputLen)
+			}
+			if c.NewText != "" && st.NewString == "" {
+				st.NewString = truncateUTF8(c.NewText, maxToolOutputLen)
+			}
+		} else if c.Content != nil && c.Content.Text != "" {
+			contentTextParts = append(contentTextParts, c.Content.Text)
+		}
+	}
+
+	rawOutStr, rawExit, rawErr := extractACPRawOutput(tu.RawOutput)
+	if rawOutStr == "" && len(contentTextParts) > 0 {
+		rawOutStr = strings.Join(contentTextParts, "\n")
+	}
+
+	if st.Kind == "subagent" {
+		if st.SubagentID == "" && rawOutStr != "" {
+			if m := agySubagentConvIDRe.FindStringSubmatch(rawOutStr); len(m) == 2 {
+				st.SubagentID = m[1]
+			}
+		}
+		// invoke_subagent returns immediately upon spawning the background child.
+		// Keep status running until transcript.jsonl delivers the child's reply.
+		if status == "ok" && rawErr == "" {
+			status = "running"
+		}
+	} else if rawOutStr != "" {
+		switch st.Kind {
+		case "bash":
+			cleaned, parsedExit := parseBashOutputAndExitCode(rawOutStr)
+			st.Output = truncateUTF8(cleaned, maxToolOutputLen)
+			exitCode := rawExit
+			if exitCode == nil {
+				exitCode = parsedExit
+			}
+			if exitCode != nil {
+				st.ExitCode = exitCode
+				if *exitCode != 0 {
+					status = "error"
+				}
+			}
+		case "read":
+			if status != "error" {
+				st.Output = truncateUTF8(stripAgyReadHeader(stripAgyTimestamps(rawOutStr)), maxToolOutputLen)
+			} else {
+				st.Output = truncateUTF8(stripAgyTimestamps(rawOutStr), maxToolOutputLen)
+			}
+		case "write", "edit":
+			if status == "error" {
+				st.Output = truncateUTF8(stripAgyTimestamps(rawOutStr), maxToolOutputLen)
+			}
+		default:
+			st.Output = truncateUTF8(stripAgyTimestamps(rawOutStr), maxToolOutputLen)
+		}
+	}
+
+	if rawErr != "" {
+		st.ErrorMsg = truncateUTF8(rawErr, 240)
+		if st.Output == "" {
+			st.Output = truncateUTF8(rawErr, maxToolOutputLen)
+		}
+		status = "error"
+	}
+
+	st.Status = status
+	if st.Kind == "subagent" {
+		st.SubagentStatus = status
+		ord, hasOrd := s.subagentOrdinal[key]
+		if !hasOrd {
+			ord = len(s.subagentOrdinal)
+			s.subagentOrdinal[key] = ord
+		}
+		if s.hydrator != nil {
+			s.hydrator.refresh()
+			if st.SubagentID == "" {
+				idx := s.subagentStartOffset + ord
+				if idx < len(s.hydrator.subagentConvIDs) {
+					st.SubagentID = s.hydrator.subagentConvIDs[idx]
+				}
+			}
+			s.hydrator.hydrateSubagentStep(&st, s.workDir, s.homeDir)
+		}
+	}
+
+	s.stepsByID[key] = st
+	s.mu.Unlock()
+	s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+}
+
+func (s *acpTurnSink) refreshRunningSubagents() {
+	s.mu.Lock()
+	var runningKeys []string
+	for k, st := range s.stepsByID {
+		if st.Kind == "subagent" && st.Status == "running" {
+			runningKeys = append(runningKeys, k)
+		}
+	}
+	if len(runningKeys) == 0 || s.hydrator == nil {
+		s.mu.Unlock()
+		return
+	}
+	s.hydrator.refresh()
+	var updated []ToolStep
+	for _, k := range runningKeys {
+		st := s.stepsByID[k]
+		if st.SubagentID == "" {
+			if ord, ok := s.subagentOrdinal[k]; ok {
+				idx := s.subagentStartOffset + ord
+				if idx < len(s.hydrator.subagentConvIDs) {
+					st.SubagentID = s.hydrator.subagentConvIDs[idx]
+				}
+			}
+		}
+		if s.hydrator.hydrateSubagentStep(&st, s.workDir, s.homeDir) {
+			s.stepsByID[k] = st
+			updated = append(updated, st)
+		}
+	}
+	s.mu.Unlock()
+	for _, st := range updated {
+		s.runner.emitStep(s.machine, s.threadID, s.turnID, st)
+	}
+}
+
+func extractACPRawOutput(raw json.RawMessage) (text string, exitCode *int, errMsg string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil, ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return s, nil, ""
+		}
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			Output   string `json:"output"`
+			Text     string `json:"text"`
+			Stdout   string `json:"stdout"`
+			Stderr   string `json:"stderr"`
+			Error    string `json:"error"`
+			Message  string `json:"message"`
+			ExitCode *int   `json:"exit_code"`
+		}
+		if json.Unmarshal(trimmed, &obj) == nil {
+			out := firstNonEmpty(obj.Output, obj.Text, obj.Stdout)
+			if obj.Stderr != "" {
+				if out != "" {
+					out += "\n" + obj.Stderr
+				} else {
+					out = obj.Stderr
+				}
+			}
+			em := strings.TrimSpace(obj.Error)
+			if em == "" && obj.ExitCode != nil && *obj.ExitCode != 0 && obj.Message != "" {
+				em = strings.TrimSpace(obj.Message)
+			}
+			return out, obj.ExitCode, em
+		}
+	}
+	return "", nil, ""
+}
+
+// resolveAgyACPConfig maps a Workspace model ID + effort + access mode into
+// `agy acp` session/set_config_option values.
+func resolveAgyACPConfig(modelID string, effort EffortLevel, access AccessMode) (acpModel, acpThought, acpMode string) {
+	m := strings.TrimSpace(modelID)
+	eff := normalizeEffort(effort)
+
+	if isAgyOrchestratorModel(m) {
+		acpModel = m
+		acpThought = "" // Orchestrators reject thought_level!
+	} else if base, embeddedEff, ok := parseAgyEffortVariant(m); ok {
+		acpModel = base
+		if eff == "" {
+			eff = embeddedEff
+		}
+		if eff == EffortMax {
+			acpThought = "xhigh"
+		} else {
+			acpThought = string(eff)
+		}
+	} else if m != "" {
+		acpModel = m
+		if eff == EffortMax {
+			acpThought = "xhigh"
+		} else if eff != "" {
+			acpThought = string(eff)
+		}
+	}
+
+	switch access {
+	case AccessPlan:
+		acpMode = "plan"
+	case AccessFull:
+		acpMode = "auto"
+	default:
+		acpMode = "default"
+	}
+	return acpModel, acpThought, acpMode
+}
+
+func buildACPPromptBlocks(prompt string, mentions []string, atts []AttachmentRef) []map[string]any {
+	imageAtts, fileAtts := splitAttachments(atts)
+	effectivePrompt := formatPromptWithAttachments(prompt, mentions, fileAtts, false)
+	if strings.TrimSpace(effectivePrompt) == "" && len(imageAtts) > 0 {
+		effectivePrompt = "Please inspect the attached image."
+	}
+
+	blocks := make([]map[string]any, 0, 1+len(imageAtts))
+	var fallbackPaths []string
+	for _, img := range imageAtts {
+		p := strings.TrimSpace(img.Path)
+		if p == "" {
+			continue
+		}
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() || st.Size() == 0 || st.Size() > maxInlineImageBytes {
+			fallbackPaths = append(fallbackPaths, p)
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil || len(raw) == 0 {
+			fallbackPaths = append(fallbackPaths, p)
+			continue
+		}
+		mime := strings.TrimSpace(img.MIME)
+		if mime == "" || !strings.HasPrefix(strings.ToLower(mime), "image/") {
+			mime = detectImageMIME(p, raw)
+		}
+		blocks = append(blocks, map[string]any{
+			"type":     "image",
+			"mimeType": mime,
+			"data":     base64.StdEncoding.EncodeToString(raw),
+		})
+	}
+
+	if len(fallbackPaths) > 0 {
+		effectivePrompt = fmt.Sprintf("Attached files:\n- %s\n\n%s", strings.Join(fallbackPaths, "\n- "), effectivePrompt)
+	}
+	blocks = append([]map[string]any{{"type": "text", "text": effectivePrompt}}, blocks...)
+	return blocks
+}
+
+func hasACPConfigOption(opts []acpConfigOption, configID, value string) bool {
+	for _, opt := range opts {
+		if opt.ID != configID {
+			continue
+		}
+		if value == "" {
+			return true
+		}
+		for _, choice := range opt.Options {
+			if choice.Value == value {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func currentACPConfigValue(opts []acpConfigOption, configID string) string {
+	for _, opt := range opts {
+		if opt.ID == configID {
+			return opt.CurrentValue
+		}
+	}
+	return ""
+}
+
+// RunTurn executes a single `agy` turn over the shared `agy acp --stdio` server.
+// Returns (result, errACPUnsupported) if the installed `agy` binary does not
+// speak ACP so the caller can fall back to `agy --output-format stream-json`.
+func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) (cliRunResult, error) {
+	var res cliRunResult
+	binPath, err := exec.LookPath("agy")
+	if err != nil {
+		return cliRunResult{ErrMsg: fmt.Sprintf("agy is not installed on %s", machine)}, nil
+	}
+
+	m.beginTurn()
+	defer m.endTurn()
+
+	// Serialize turns targeting the same Workspace thread so a steer/cancel
+	// finishes cleanly before the next turn touches the same ACP sessionId.
+	sessMu := m.sessionMutex(threadKey(machine, threadID))
+	sessMu.Lock()
+	defer sessMu.Unlock()
+
+	proc, err := m.ensureProcess(ctx, binPath)
+	if err != nil {
+		if errors.Is(err, errACPUnsupported) {
+			return res, errACPUnsupported
+		}
+		if ctx.Err() != nil {
+			res.Cancelled = true
+			return res, nil
+		}
+		res.ErrMsg = err.Error()
+		return res, nil
+	}
+
+	workDir := spec.WorkDir
+	if workDir == "" {
+		workDir, _ = os.Getwd()
+	}
+	if abs, absErr := filepath.Abs(workDir); absErr == nil {
+		workDir = abs
+	}
+
+	sessionID := ""
+	var configOpts []acpConfigOption
+	promptText := spec.Prompt
+
+	// 1. Resume existing session via session/load (only if not already loaded on this process)
+	//    or create a fresh session via session/new.
+	if isSafeSessionID(spec.SessionID) && !spec.ForkSession {
+		proc.mu.Lock()
+		alreadyLoaded := proc.loaded[spec.SessionID]
+		proc.mu.Unlock()
+
+		if alreadyLoaded {
+			sessionID = spec.SessionID
+		} else {
+			loadOnce := func(p *agyACPProcess) (acpSessionResult, error) {
+				loadCtx, cancelLoad := context.WithTimeout(ctx, agyACPRPCTimeout)
+				defer cancelLoad()
+				var loadRes acpSessionResult
+				loadErr := p.call(loadCtx, "session/load", map[string]any{
+					"sessionId":  spec.SessionID,
+					"cwd":        workDir,
+					"mcpServers": []any{},
+				}, &loadRes)
+				return loadRes, loadErr
+			}
+
+			loadRes, loadErr := loadOnce(proc)
+			if loadErr != nil && ctx.Err() == nil && !proc.isAlive() {
+				// Process died before or mid-load; respawn once and retry session/load.
+				m.dropProcess(proc)
+				proc, err = m.ensureProcess(ctx, binPath)
+				if err != nil {
+					if errors.Is(err, errACPUnsupported) {
+						return res, errACPUnsupported
+					}
+					res.ErrMsg = err.Error()
+					return res, nil
+				}
+				loadRes, loadErr = loadOnce(proc)
+			}
+
+			if loadErr == nil {
+				sessionID = firstNonEmpty(loadRes.SessionID, spec.SessionID)
+				configOpts = loadRes.ConfigOptions
+				proc.mu.Lock()
+				proc.loaded[sessionID] = true
+				proc.mu.Unlock()
+			} else if ctx.Err() != nil {
+				res.Cancelled = true
+				return res, nil
+			} else {
+				// Stale or unknown sessionId: seamlessly fall back to session/new
+				// with prior-turns context so the customer never hits a dead-end error.
+				if spec.PriorContext != "" && !strings.Contains(promptText, spec.PriorContext) {
+					promptText = spec.PriorContext + "\n\n" + promptText
+				}
+			}
+		}
+	}
+
+	if sessionID == "" {
+		newCtx, cancelNew := context.WithTimeout(ctx, agyACPRPCTimeout)
+		var newRes acpSessionResult
+		newErr := proc.call(newCtx, "session/new", map[string]any{
+			"cwd":        workDir,
+			"mcpServers": []any{},
+		}, &newRes)
+		cancelNew()
+		if newErr != nil {
+			if !proc.isAlive() {
+				m.dropProcess(proc)
+			}
+			if ctx.Err() != nil {
+				res.Cancelled = true
+				return res, nil
+			}
+			res.ErrMsg = formatACPError(proc.stderr.String(), newErr)
+			return res, nil
+		}
+		sessionID = newRes.SessionID
+		configOpts = newRes.ConfigOptions
+		proc.mu.Lock()
+		proc.loaded[sessionID] = true
+		proc.mu.Unlock()
+	}
+	res.SessionID = sessionID
+
+	// 2. Apply model, thought_level (when supported), and mode via session/set_config_option.
+	acpModel, acpThought, acpMode := resolveAgyACPConfig(spec.Model, spec.Effort, spec.AccessMode)
+
+	setOpt := func(configID, value string) {
+		if value == "" {
+			return
+		}
+		if len(configOpts) > 0 && currentACPConfigValue(configOpts, configID) == value {
+			return
+		}
+		if len(configOpts) > 0 && !hasACPConfigOption(configOpts, configID, value) {
+			return
+		}
+		optCtx, cancelOpt := context.WithTimeout(ctx, agyACPRPCTimeout)
+		var optRes acpSetConfigResult
+		err := proc.call(optCtx, "session/set_config_option", map[string]any{
+			"sessionId": sessionID,
+			"configId":  configID,
+			"value":     value,
+		}, &optRes)
+		cancelOpt()
+		if err == nil && len(optRes.ConfigOptions) > 0 {
+			configOpts = optRes.ConfigOptions
+		}
+	}
+
+	setOpt("model", acpModel)
+	setOpt("thought_level", acpThought)
+	setOpt("mode", acpMode)
+
+	// 3. Attach live turn sink ONLY after session/load & config setup finish so
+	//    replayed historical turns are never duplicated into the current turn.
+	hydrator := newAgyTranscriptHydrator(spec.HomeDir)
+	hydrator.setConversation(sessionID)
+	// Fast-forward hydrator past any existing lines from prior turns so
+	// lastExecutedModel reflects THIS turn's routed model, not an earlier turn's.
+	hydrator.refresh()
+	hydrator.lastExecutedModel = ""
+
+	sink := &acpTurnSink{
+		ctx:                 ctx,
+		mgr:                 m,
+		runner:              m.runner,
+		machine:             machine,
+		threadID:            threadID,
+		turnID:              turnID,
+		workDir:             workDir,
+		homeDir:             spec.HomeDir,
+		access:              spec.AccessMode,
+		stepsByID:           make(map[string]ToolStep),
+		hydrator:            hydrator,
+		subagentStartOffset: len(hydrator.subagentConvIDs),
+		subagentOrdinal:     make(map[string]int),
+	}
+
+	proc.mu.Lock()
+	proc.sinks[sessionID] = sink
+	proc.mu.Unlock()
+	defer func() {
+		proc.mu.Lock()
+		if proc.sinks[sessionID] == sink {
+			delete(proc.sinks, sessionID)
+		}
+		proc.mu.Unlock()
+	}()
+
+	// 4. Send session/prompt; cancel cleanly via session/cancel if ctx is cancelled.
+	promptBlocks := buildACPPromptBlocks(promptText, spec.Mentions, spec.Attachments)
+	promptDone := make(chan struct{})
+	var promptRes acpPromptResult
+	var promptErr error
+
+	// Use a detached context for the RPC call itself so when ctx cancels we can
+	// send session/cancel and briefly await the server's clean "cancelled" ack
+	// without leaving the session mid-flight for the next steer turn.
+	rpcCtx, cancelRPC := context.WithCancel(context.Background())
+	defer cancelRPC()
+
+	go func() {
+		defer close(promptDone)
+		promptErr = proc.call(rpcCtx, "session/prompt", map[string]any{
+			"sessionId": sessionID,
+			"prompt":    promptBlocks,
+		}, &promptRes)
+	}()
+
+	select {
+	case <-promptDone:
+	case <-ctx.Done():
+		// Detach sink immediately so no late chunks leak into the stopped turn.
+		proc.mu.Lock()
+		if proc.sinks[sessionID] == sink {
+			delete(proc.sinks, sessionID)
+		}
+		proc.mu.Unlock()
+		_ = proc.notify("session/cancel", map[string]any{"sessionId": sessionID})
+		select {
+		case <-promptDone:
+		case <-time.After(2 * time.Second):
+			cancelRPC()
+		}
+		res.Cancelled = true
+		return res, nil
+	}
+
+	sink.closeActiveThink()
+
+	// Final companion transcript.jsonl pass for routed Orchestrator model + subagent replies.
+	hydrator.refresh()
+	if hydrator.lastExecutedModel != "" {
+		res.ExecutedModel = hydrator.lastExecutedModel
+	}
+	sink.mu.Lock()
+	for k, st := range sink.stepsByID {
+		if st.Kind == "subagent" {
+			if st.SubagentID == "" {
+				if ord, ok := sink.subagentOrdinal[k]; ok {
+					idx := sink.subagentStartOffset + ord
+					if idx < len(hydrator.subagentConvIDs) {
+						st.SubagentID = hydrator.subagentConvIDs[idx]
+					}
+				}
+			}
+			if hydrator.hydrateSubagentStep(&st, workDir, spec.HomeDir) {
+				sink.stepsByID[k] = st
+				m.runner.emitStep(machine, threadID, turnID, st)
+			}
+		}
+	}
+	res.ContextTokens = sink.contextTokens
+	stepsSnapshot := sink.stepsByID
+	sink.mu.Unlock()
+
+	if promptErr != nil {
+		if !proc.isAlive() {
+			m.dropProcess(proc)
+		}
+		if ctx.Err() != nil {
+			res.Cancelled = true
+			return res, nil
+		}
+		res.ErrMsg = formatACPError(proc.stderr.String(), promptErr)
+	} else {
+		if promptRes.StopReason == "cancelled" {
+			res.Cancelled = true
+			return res, nil
+		}
+		if promptRes.Usage != nil {
+			if res.ContextTokens == 0 {
+				if c := promptRes.Usage.InputTokens + promptRes.Usage.CachedReadTokens; c > 0 {
+					res.ContextTokens = c
+				}
+			}
+			if outTok := promptRes.Usage.OutputTokens + promptRes.Usage.ThoughtTokens; outTok > 0 {
+				res.OutputTokens = outTok
+			}
+		}
+	}
+
+	finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsSnapshot, res.ErrMsg != "")
+	return res, nil
+}

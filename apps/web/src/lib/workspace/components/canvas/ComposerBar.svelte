@@ -3,6 +3,12 @@
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
 	import {
+		findModelVariantGroup,
+		groupModelVariants,
+		resolveVariantForEffort,
+		type ModelVariantGroup
+	} from '$lib/workspace/modelVariants';
+	import {
 		formatEffortLabel,
 		formatModelName,
 		workspaceStore
@@ -58,7 +64,12 @@
 		name: string;
 		aliases?: string[];
 		description: string;
-		run: () => void | Promise<void>;
+		category: 'thread' | 'mode' | 'workspace' | 'skill' | 'agent';
+		argHint?: string;
+		source?: string;
+		/** When true, picking from the autocomplete inserts `name + ' '` so the user can type arguments. */
+		insertOnPick?: boolean;
+		run: (arg: string) => void | Promise<void>;
 	}
 
 	let textareaEl = $state<HTMLTextAreaElement | null>(null);
@@ -164,20 +175,24 @@
 	);
 	let machineSlug = $derived(workspaceStore.activeMachineSlug);
 
-	let pickerEffortModel = $derived.by<AgentModelOption | undefined>(() => {
+	let pickerEffortGroup = $derived.by<ModelVariantGroup | undefined>(() => {
 		const ag = pickerAgent;
 		if (!ag) return undefined;
 		if (ag.kind === currentAgent) {
-			const match = ag.models.find((m) => m.id === currentModel);
+			const match = groupedPickerModels.find((g) => g.members.some((m) => m.id === currentModel));
 			if (match) return match;
 		}
 		return (
 			filteredModels.visible[modelHighlightIdx] ??
-			ag.models.find((m) => m.id === ag.default_model) ??
-			ag.models[0]
+			groupedPickerModels.find((g) => g.isDefault) ??
+			groupedPickerModels[0]
 		);
 	});
-	let pickerEffortLevels = $derived<EffortLevel[]>(pickerEffortModel?.effort_levels ?? []);
+	let pickerEffortLevels = $derived<EffortLevel[]>(pickerEffortGroup?.effortLevels ?? []);
+
+	function formatPickerEffortLabel(level: EffortLevel, group?: ModelVariantGroup): string {
+		return group?.effortLabels[level] ?? formatEffortLabel(level);
+	}
 
 	function formatBytes(bytes?: number): string {
 		if (!bytes || bytes <= 0) return '';
@@ -424,7 +439,9 @@
 
 	async function pickEffort(level: EffortLevel): Promise<void> {
 		const targetAg = pickerAgent;
-		const targetModel = pickerEffortModel;
+		const targetGroup = pickerEffortGroup;
+		const resolved = targetGroup ? resolveVariantForEffort(targetGroup, level) : null;
+		const targetModel = resolved?.model;
 		if (targetAg && targetModel && (targetAg.kind !== currentAgent || targetModel.id !== currentModel)) {
 			workspaceStore.setDraftAgentModel(targetAg.kind, targetModel.id);
 			if (activeThread) {
@@ -453,71 +470,67 @@
 	});
 
 	let rawPickerModels = $derived<AgentModelOption[]>(pickerAgent?.models ?? []);
-	let showModelSearch = $derived(rawPickerModels.length > MODEL_SEARCH_THRESHOLD);
+	let groupedPickerModels = $derived<ModelVariantGroup[]>(
+		groupModelVariants(rawPickerModels, pickerAgent?.default_model)
+	);
+	let showModelSearch = $derived(groupedPickerModels.length > MODEL_SEARCH_THRESHOLD);
 	let trimmedModelQuery = $derived(modelQuery.trim().toLowerCase());
-	let pickerHasMainSection = $derived(rawPickerModels.some((m) => m.section === 'main'));
+	let pickerHasMainSection = $derived(groupedPickerModels.some((g) => g.section === 'main'));
 
-	function isMainTierModel(m: AgentModelOption, agent: AgentOption | undefined): boolean {
-		if (!agent) return false;
-		return (
-			(agent.kind === currentAgent && m.id === currentModel) ||
-			(Boolean(agent.default_model) && m.id === agent.default_model) ||
-			m.section === 'main'
-		);
+	function isGroupSelected(g: ModelVariantGroup, agent: AgentOption | undefined): boolean {
+		return Boolean(agent && agent.kind === currentAgent && g.members.some((m) => m.id === currentModel));
 	}
 
-	function modelPriorityRank(m: AgentModelOption, agent: AgentOption): number {
-		if (agent.kind === currentAgent && m.id === currentModel) return 0;
-		if (agent.default_model && m.id === agent.default_model) return 1;
-		if (m.section === 'main') return 2;
+	function isMainTierGroup(g: ModelVariantGroup, agent: AgentOption | undefined): boolean {
+		if (!agent) return false;
+		return isGroupSelected(g, agent) || g.isDefault || g.section === 'main';
+	}
+
+	function groupPriorityRank(g: ModelVariantGroup, agent: AgentOption): number {
+		if (isGroupSelected(g, agent)) return 0;
+		if (g.isDefault) return 1;
+		if (g.section === 'main') return 2;
 		return 3;
 	}
 
-	function modelRowLabel(m: AgentModelOption): string {
-		const raw = (m.label || '').trim();
-		if (!raw) return formatModelName(m.id);
-		const prov = m.provider?.trim();
-		if (prov) {
-			const prefix = `${prov}/`;
-			if (raw.toLowerCase().startsWith(prefix.toLowerCase()) && raw.length > prefix.length) {
-				return raw.slice(prefix.length);
-			}
-		}
-		return raw;
+	function groupRowLabel(g: ModelVariantGroup): string {
+		const raw = g.label.trim();
+		return raw || formatModelName(g.defaultModel.id);
 	}
 
-	function modelRowMeta(m: AgentModelOption, agent: AgentOption | undefined): string {
-		const isDef = Boolean(agent?.default_model && m.id === agent.default_model);
-		const prov = m.provider?.trim() ?? '';
-		if (prov && isDef) return `${prov} · default`;
+	function groupRowMeta(g: ModelVariantGroup): string {
+		const prov = g.provider?.trim() ?? '';
+		if (prov && g.isDefault) return `${prov} · default`;
 		if (prov) return prov;
-		if (isDef) return 'default';
+		if (g.isDefault) return 'default';
 		return '';
 	}
 
 	let filteredModels = $derived.by(() => {
 		const agent = pickerAgent;
-		if (!agent || rawPickerModels.length === 0) {
-			return { visible: [] as AgentModelOption[], total: 0, hasMore: false };
+		if (!agent || groupedPickerModels.length === 0) {
+			return { visible: [] as ModelVariantGroup[], total: 0, hasMore: false };
 		}
 
 		const query = trimmedModelQuery;
 		const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
 		const ranked: {
-			model: AgentModelOption;
+			group: ModelVariantGroup;
 			index: number;
 			priority: number;
 			matchScore: number;
 		}[] = [];
 
-		for (let i = 0; i < rawPickerModels.length; i += 1) {
-			const m = rawPickerModels[i];
-			const labelLower = (m.label || '').toLowerCase();
-			const idLower = m.id.toLowerCase();
+		for (let i = 0; i < groupedPickerModels.length; i += 1) {
+			const g = groupedPickerModels[i];
+			const labelLower = g.label.toLowerCase();
+			const idLower = g.key.toLowerCase();
+			const memberIds = g.members.map((m) => m.id.toLowerCase()).join(' ');
+			const memberLabels = g.members.map((m) => (m.label || '').toLowerCase()).join(' ');
 			let matchScore = 0;
 
 			if (tokens.length > 0) {
-				const haystack = `${labelLower} ${idLower} ${(m.provider ?? '').toLowerCase()} ${(m.section ?? '').toLowerCase()}`;
+				const haystack = `${labelLower} ${idLower} ${memberLabels} ${memberIds} ${(g.provider ?? '').toLowerCase()} ${(g.section ?? '').toLowerCase()}`;
 				let matched = true;
 				for (const tok of tokens) {
 					if (!haystack.includes(tok)) {
@@ -539,9 +552,9 @@
 			}
 
 			ranked.push({
-				model: m,
+				group: g,
 				index: i,
-				priority: modelPriorityRank(m, agent),
+				priority: groupPriorityRank(g, agent),
 				matchScore
 			});
 		}
@@ -553,7 +566,7 @@
 		});
 
 		const total = ranked.length;
-		const visible = ranked.slice(0, MAX_VISIBLE_MODELS).map((r) => r.model);
+		const visible = ranked.slice(0, MAX_VISIBLE_MODELS).map((r) => r.group);
 		return { visible, total, hasMore: total > MAX_VISIBLE_MODELS };
 	});
 
@@ -574,30 +587,217 @@
 		return list[0];
 	});
 
-	const slashCommands: SlashCommand[] = [
+	async function switchModeAndMaybeSend(mode: AccessMode, arg: string): Promise<void> {
+		const trimmed = arg.trim();
+		const label = ACCESS_MODES.find((m) => m.id === mode)?.label ?? mode;
+		await pickAccess(mode);
+		if (trimmed) {
+			if (!activeThread) {
+				await workspaceStore.createThread({
+					agent: currentAgent,
+					model: currentModel || undefined,
+					effort: currentEffort,
+					worktree: currentWorktree?.path || undefined,
+					access_mode: mode,
+					prompt: trimmed
+				});
+			} else {
+				await workspaceStore.sendMessage(trimmed, {
+					mode: isStreaming ? submitStrategy : 'send',
+					effort: currentEffort
+				});
+			}
+			return;
+		}
+		toast(`Mode: ${label}`);
+	}
+
+	async function handleEffortSlash(arg: string): Promise<void> {
+		const levels = currentModelOption?.effort_levels ?? [];
+		if (levels.length === 0) {
+			toast('Active model manages effort automatically');
+			return;
+		}
+		const norm = arg.trim().toLowerCase();
+		const mapped: EffortLevel | undefined =
+			norm === 'low'
+				? 'low'
+				: norm === 'med' || norm === 'medium'
+					? 'medium'
+					: norm === 'high'
+						? 'high'
+						: norm === 'max' || norm === 'xhigh'
+							? 'max'
+							: undefined;
+		if (!mapped) {
+			toggleAgentPicker();
+			return;
+		}
+		if (!levels.includes(mapped)) {
+			toast.error(`Supported effort for this model: ${levels.join(', ')}`);
+			return;
+		}
+		await workspaceStore.setEffort(mapped);
+		toast(`Effort: ${formatEffortLabel(mapped)}`);
+	}
+
+	const builtinSlashCommands: SlashCommand[] = [
+		{
+			name: '/model',
+			description: 'Switch agent, model, or effort',
+			category: 'thread',
+			run: () => {
+				if (isMobile) {
+					openMenu = 'mobile_settings';
+				} else {
+					pickerAgentKind = currentAgent;
+					openMenu = 'agent';
+				}
+			}
+		},
+		{
+			name: '/clear',
+			description: 'Start a fresh session on next message',
+			category: 'thread',
+			run: () => {
+				if (!activeThread) {
+					toast('Start a thread before using /clear');
+					return;
+				}
+				workspaceStore.armFreshSession();
+				textareaEl?.focus();
+			}
+		},
+		{
+			name: '/compact',
+			description: 'Compact conversation context',
+			category: 'thread',
+			argHint: '[focus]',
+			run: async (arg) => {
+				await workspaceStore.compactThread(arg);
+			}
+		},
+		{
+			name: '/side',
+			aliases: ['/btw'],
+			description: 'Ask a side question in a forked thread',
+			category: 'thread',
+			argHint: '<question>',
+			insertOnPick: true,
+			run: async (arg) => {
+				if (!arg.trim()) {
+					workspaceStore.composerDraft = '/side ';
+					requestAnimationFrame(() => textareaEl?.focus());
+					return;
+				}
+				await workspaceStore.startSideChat(arg);
+			}
+		},
+		{
+			name: '/plan',
+			description: 'Switch to Plan mode (optionally with a prompt)',
+			category: 'mode',
+			argHint: '[prompt]',
+			run: (arg) => switchModeAndMaybeSend('plan', arg)
+		},
+		{
+			name: '/ask',
+			aliases: ['/supervised', '/default'],
+			description: 'Switch to Ask first mode',
+			category: 'mode',
+			argHint: '[prompt]',
+			run: (arg) => switchModeAndMaybeSend('supervised', arg)
+		},
+		{
+			name: '/full',
+			aliases: ['/auto'],
+			description: 'Switch to Auto (full access) mode',
+			category: 'mode',
+			argHint: '[prompt]',
+			run: (arg) => switchModeAndMaybeSend('full', arg)
+		},
+		{
+			name: '/effort',
+			description: 'Set reasoning effort (low, medium, high, max)',
+			category: 'mode',
+			argHint: '<level>',
+			insertOnPick: true,
+			run: (arg) => handleEffortSlash(arg)
+		},
+		{
+			name: '/thinking',
+			description: 'Toggle always expanding thinking steps',
+			category: 'thread',
+			run: () => {
+				const on = workspaceStore.toggleAlwaysExpandThinking();
+				toast(on ? 'Thinking steps always expanded' : 'Thinking steps collapsed by default');
+			}
+		},
+		{
+			name: '/zoom',
+			description: 'Resize conversation text (in, out, reset)',
+			category: 'workspace',
+			argHint: '[in|out|reset]',
+			run: (arg) => {
+				const v = arg.trim().toLowerCase();
+				let px: number;
+				if (v === 'out' || v === '-') px = workspaceStore.adjustChatFontSize(-1);
+				else if (v === 'reset' || v === '0') px = workspaceStore.resetChatFontSize();
+				else px = workspaceStore.adjustChatFontSize(1);
+				toast(`Chat text size: ${px}px`);
+			}
+		},
+		{
+			name: '/new',
+			description: 'Start a new thread',
+			category: 'workspace',
+			run: () => workspaceStore.startDraftThread()
+		},
+		{
+			name: '/done',
+			aliases: ['/settle'],
+			description: 'Mark current thread done',
+			category: 'workspace',
+			run: async () => {
+				if (!activeThread) {
+					toast('No active thread');
+					return;
+				}
+				await workspaceStore.settleThread(activeThread.machine, activeThread.id, true);
+			}
+		},
 		{
 			name: '/preview',
 			description: 'Open app preview',
+			category: 'workspace',
 			run: () => workspaceStore.openInspector('preview')
 		},
 		{
 			name: '/browser',
 			description: 'Open machine browser',
+			category: 'workspace',
 			run: () => workspaceStore.openBrowser()
 		},
 		{
 			name: '/refresh',
 			description: 'Refresh machines and threads',
+			category: 'workspace',
 			run: () => workspaceStore.refreshAll(true)
 		},
 		{
-			name: '/new',
-			description: 'Start a new thread',
-			run: () => workspaceStore.startDraftThread()
+			name: '/snapshot',
+			description: 'Save a snapshot',
+			category: 'workspace',
+			run: async () => {
+				const slug = workspaceStore.activeMachineSlug;
+				if (!slug) return;
+				await workspaceStore.createSnapshot(slug);
+			}
 		},
 		{
 			name: '/wake',
 			description: 'Wake active machine',
+			category: 'workspace',
 			run: async () => {
 				const slug = workspaceStore.activeMachineSlug;
 				if (slug) await workspaceStore.runLifecycle(slug, 'wake');
@@ -606,42 +806,87 @@
 		{
 			name: '/freeze',
 			description: 'Put active machine to sleep',
+			category: 'workspace',
 			run: async () => {
 				const slug = workspaceStore.activeMachineSlug;
 				if (slug) await workspaceStore.runLifecycle(slug, 'freeze');
 			}
-		},
-		{
-			name: '/snapshot',
-			description: 'Save a snapshot',
-			run: async () => {
-				const slug = workspaceStore.activeMachineSlug;
-				if (!slug) return;
-				await workspaceStore.createSnapshot(slug);
-			}
-		},
-		{
-			name: '/done',
-			aliases: ['/settle'],
-			description: 'Mark current thread done',
-			run: async () => {
-				if (!activeThread) {
-					toast('No active thread');
-					return;
-				}
-				await workspaceStore.settleThread(activeThread.machine, activeThread.id, true);
-			}
 		}
 	];
 
+	let allSlashCommands = $derived.by<SlashCommand[]>(() => {
+		const builtinNames = new Set<string>();
+		for (const c of builtinSlashCommands) {
+			builtinNames.add(c.name.toLowerCase());
+			for (const a of c.aliases ?? []) builtinNames.add(a.toLowerCase());
+		}
+		const dynamic: SlashCommand[] = [];
+		for (const item of workspaceStore.slashCommands) {
+			const slashName = item.name.startsWith('/') ? item.name : `/${item.name}`;
+			if (builtinNames.has(slashName.toLowerCase())) continue;
+			dynamic.push({
+				name: slashName,
+				description: item.description || (item.category === 'skill' ? 'Invoke skill' : 'Run agent command'),
+				category: item.category === 'agent' ? 'agent' : 'skill',
+				source: item.source,
+				argHint: item.arg_hint,
+				insertOnPick: true,
+				run: async (arg) => {
+					const prompt = arg.trim() ? `${slashName} ${arg.trim()}` : slashName;
+					if (!activeThread) {
+						await workspaceStore.createThread({
+							agent: currentAgent,
+							model: currentModel || undefined,
+							effort: currentEffort,
+							worktree: currentWorktree?.path || undefined,
+							access_mode: draftAccess,
+							prompt
+						});
+					} else {
+						await workspaceStore.sendMessage(prompt, {
+							mode: isStreaming ? submitStrategy : 'send',
+							effort: currentEffort
+						});
+					}
+				}
+			});
+		}
+		return [...builtinSlashCommands, ...dynamic];
+	});
+
+	function parseSlashInput(raw: string): { cmdToken: string; arg: string; hasSpace: boolean } | null {
+		if (!raw.startsWith('/') || raw.includes('\n')) return null;
+		const spaceIdx = raw.search(/\s/);
+		if (spaceIdx < 0) {
+			return { cmdToken: raw.toLowerCase(), arg: '', hasSpace: false };
+		}
+		return {
+			cmdToken: raw.slice(0, spaceIdx).toLowerCase(),
+			arg: raw.slice(spaceIdx + 1),
+			hasSpace: true
+		};
+	}
+
 	let slashMatches = $derived.by(() => {
 		const raw = workspaceStore.composerDraft;
-		if (!raw.startsWith('/') || raw.includes('\n') || raw.includes(' ')) return [];
-		const q = raw.toLowerCase();
-		return slashCommands.filter(
-			(c) =>
-				c.name.startsWith(q) || (c.aliases?.some((a) => a.startsWith(q)) ?? false)
-		);
+		const parsed = parseSlashInput(raw);
+		if (!parsed || parsed.hasSpace) return [];
+		const q = parsed.cmdToken.slice(1);
+		if (!q) return allSlashCommands;
+		const scored: { cmd: SlashCommand; score: number }[] = [];
+		for (const c of allSlashCommands) {
+			const bare = c.name.slice(1).toLowerCase();
+			const aliases = (c.aliases ?? []).map((a) => a.slice(1).toLowerCase());
+			const desc = c.description.toLowerCase();
+			let score = -1;
+			if (bare === q || aliases.includes(q)) score = 0;
+			else if (bare.startsWith(q) || aliases.some((a) => a.startsWith(q))) score = 1;
+			else if (bare.includes(q) || aliases.some((a) => a.includes(q))) score = 2;
+			else if (desc.includes(q)) score = 3;
+			if (score >= 0) scored.push({ cmd: c, score });
+		}
+		scored.sort((a, b) => a.score - b.score);
+		return scored.map((s) => s.cmd);
 	});
 
 	let slashOpen = $derived(slashMatches.length > 0 && !mentionActive);
@@ -902,7 +1147,7 @@
 				e.preventDefault();
 				const chosen = items[modelHighlightIdx];
 				if (chosen && pickerAgent) {
-					void pickAgentModel(pickerAgent.kind, chosen.id);
+					void pickModelGroup(pickerAgent.kind, chosen);
 				}
 				return;
 			}
@@ -1011,11 +1256,21 @@
 		});
 	}
 
-	async function executeSlash(cmd: SlashCommand): Promise<void> {
+	async function executeSlash(cmd: SlashCommand, arg = '', fromMenu = false): Promise<void> {
+		if (fromMenu && cmd.insertOnPick && !arg.trim()) {
+			workspaceStore.composerDraft = `${cmd.name} `;
+			requestAnimationFrame(() => {
+				if (!textareaEl) return;
+				const len = workspaceStore.composerDraft.length;
+				textareaEl.focus();
+				textareaEl.setSelectionRange(len, len);
+			});
+			return;
+		}
 		openMenu = null;
 		workspaceStore.composerDraft = '';
 		try {
-			await cmd.run();
+			await cmd.run(arg);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : `Command ${cmd.name} failed`);
 		}
@@ -1043,13 +1298,29 @@
 		closeAllPopovers();
 
 		if (raw && outgoingAtts.length === 0) {
-			const lower = raw.toLowerCase();
-			const exactSlash = slashCommands.find(
-				(c) => c.name === lower || (c.aliases?.includes(lower) ?? false)
-			);
-			if (exactSlash) {
-				await executeSlash(exactSlash);
-				return;
+			if (raw.startsWith('!') && raw.length > 1) {
+				const shellCmd = raw.slice(1).trim();
+				if (shellCmd) {
+					workspaceStore.composerDraft = '';
+					try {
+						await workspaceStore.runShellCommand(shellCmd);
+					} catch (err) {
+						toast.error(err instanceof Error ? err.message : 'Shell command failed');
+					}
+					return;
+				}
+			}
+			const parsed = parseSlashInput(raw);
+			if (parsed) {
+				const exactSlash = allSlashCommands.find(
+					(c) =>
+						c.name.toLowerCase() === parsed.cmdToken ||
+						(c.aliases?.some((a) => a.toLowerCase() === parsed.cmdToken) ?? false)
+				);
+				if (exactSlash) {
+					await executeSlash(exactSlash, parsed.arg, false);
+					return;
+				}
 			}
 		}
 
@@ -1145,13 +1416,13 @@
 			if (e.key === 'Tab') {
 				e.preventDefault();
 				const cmd = slashMatches[slashIndex];
-				if (cmd) workspaceStore.composerDraft = cmd.name;
+				if (cmd) workspaceStore.composerDraft = cmd.insertOnPick || cmd.argHint ? `${cmd.name} ` : cmd.name;
 				return;
 			}
 			if (e.key === 'Enter' && !e.shiftKey) {
 				e.preventDefault();
 				const cmd = slashMatches[slashIndex];
-				if (cmd) void executeSlash(cmd);
+				if (cmd) void executeSlash(cmd, '', true);
 				return;
 			}
 		}
@@ -1174,19 +1445,27 @@
 		}
 	}
 
-	async function pickAgentModel(agent: AgentKind, model: string): Promise<void> {
+	async function pickModelGroup(agent: AgentKind, group: ModelVariantGroup): Promise<void> {
+		const preferred = agent === currentAgent ? currentEffort : undefined;
+		const resolved = resolveVariantForEffort(group, preferred);
 		if (openMenu !== 'mobile_settings') {
 			openMenu = null;
 			modelQuery = '';
 			modelListNavActive = false;
 		}
-		workspaceStore.setDraftAgentModel(agent, model);
+		workspaceStore.setDraftAgentModel(agent, resolved.model.id);
 		if (activeThread) {
 			try {
-				await workspaceStore.updateThreadSettings({ agent, model });
+				await workspaceStore.updateThreadSettings({
+					agent,
+					model: resolved.model.id,
+					...(resolved.effort ? { effort: resolved.effort } : {})
+				});
 			} catch (err) {
 				toast.error(err instanceof Error ? err.message : 'Failed to switch model');
 			}
+		} else if (resolved.effort) {
+			await workspaceStore.setEffort(resolved.effort);
 		}
 	}
 
@@ -1215,7 +1494,17 @@
 		}
 	}
 
+	let currentVariantHit = $derived.by(() => {
+		const opt = availableAgents.find((a) => a.kind === currentAgent);
+		return findModelVariantGroup(opt, currentModel);
+	});
+
 	let nonDefaultEffortLabel = $derived.by(() => {
+		const hit = currentVariantHit;
+		if (hit?.group.variants && hit.effort) {
+			const def = hit.group.defaultEffort ?? hit.group.effortLevels[0];
+			return hit.effort !== def ? formatPickerEffortLabel(hit.effort, hit.group) : '';
+		}
 		const eff = currentEffort;
 		const opt = currentModelOption;
 		if (!eff || !opt?.effort_levels?.length) return '';
@@ -1226,7 +1515,9 @@
 	let agentDisplay = $derived.by(() => {
 		const opt = availableAgents.find((a) => a.kind === currentAgent);
 		const agentLabel = opt?.label ?? currentAgent;
-		const modelLabel = formatModelName(currentModel, opt ? [opt] : undefined);
+		const modelLabel = currentVariantHit?.group.variants
+			? currentVariantHit.group.label
+			: formatModelName(currentModel, opt ? [opt] : undefined);
 		const base = modelLabel ? `${agentLabel} · ${modelLabel}` : agentLabel;
 		return nonDefaultEffortLabel ? `${base} · ${nonDefaultEffortLabel}` : base;
 	});
@@ -1234,7 +1525,11 @@
 	let modelShortDisplay = $derived.by(() => {
 		const opt = availableAgents.find((a) => a.kind === currentAgent);
 		const base =
-			formatModelName(currentModel, opt ? [opt] : undefined) || opt?.label || currentAgent;
+			(currentVariantHit?.group.variants
+				? currentVariantHit.group.label
+				: formatModelName(currentModel, opt ? [opt] : undefined)) ||
+			opt?.label ||
+			currentAgent;
 		return nonDefaultEffortLabel ? `${base} (${nonDefaultEffortLabel})` : base;
 	});
 
@@ -1248,6 +1543,30 @@
 		if (machineSlug) return `Ask ${machineSlug} anything…`;
 		return 'Ask anything…';
 	});
+
+	let isShellDraft = $derived(workspaceStore.composerDraft.trimStart().startsWith('!'));
+
+	let contextWindowLimit = $derived.by(() => {
+		const m = (currentModel || '').toLowerCase();
+		if (m.includes('gemini') || m.includes('orchestrator') || m.includes('claude-opus-5') || m.includes('claude-sonnet-5')) {
+			return 1_000_000;
+		}
+		return 200_000;
+	});
+
+	let activeContextTokens = $derived(activeThread?.context_tokens ?? 0);
+	let contextPct = $derived(
+		activeContextTokens > 0 ? Math.min(100, Math.round((activeContextTokens / contextWindowLimit) * 100)) : 0
+	);
+	let contextTone = $derived<'normal' | 'warn' | 'crit'>(
+		contextPct >= 85 ? 'crit' : contextPct >= 70 ? 'warn' : 'normal'
+	);
+
+	function formatCompactTokens(n: number): string {
+		if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+		if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+		return String(n);
+	}
 
 	let canSubmit = $derived(
 		(workspaceStore.composerDraft.trim().length > 0 || readyAttachments.length > 0) &&
@@ -1308,6 +1627,7 @@
 		<div class="composer-pop ws-scroll" role="listbox" aria-label="Quick commands">
 			<div class="pop-head">
 				<span>Commands</span>
+				<span class="pop-head-hint">Tab to complete · Enter to run</span>
 			</div>
 			{#each slashMatches as cmd, i (cmd.name)}
 				<button
@@ -1316,12 +1636,33 @@
 					aria-selected={i === slashIndex}
 					class="pop-row ws-interactive"
 					class:is-active={i === slashIndex}
-					onclick={() => void executeSlash(cmd)}
+					onclick={() => void executeSlash(cmd, '', true)}
 				>
-					<span class="ws-mono pop-cmd">{cmd.name}</span>
+					<span class="ws-mono pop-cmd">
+						{cmd.name}{#if cmd.argHint}<span class="pop-arg"> {cmd.argHint}</span>{/if}
+					</span>
 					<span class="pop-desc">{cmd.description}</span>
+					{#if cmd.source}
+						<span class="pop-tag">{cmd.source}</span>
+					{/if}
 				</button>
 			{/each}
+		</div>
+	{/if}
+
+	{#if workspaceStore.freshSessionArmed}
+		<div class="composer-fresh" role="status">
+			<span class="composer-fresh-lead">
+				<Icons name="refresh" size={12} />
+				<span>Next message starts a fresh session. Earlier messages stay visible.</span>
+			</span>
+			<button
+				type="button"
+				class="composer-fresh-undo ws-interactive"
+				onclick={() => workspaceStore.clearFreshSession()}
+			>
+				Keep session
+			</button>
 		</div>
 	{/if}
 
@@ -1391,7 +1732,7 @@
 								bind:this={modelSearchEl}
 								type="search"
 								class="mp-search-input"
-								placeholder={`Filter ${rawPickerModels.length} models…`}
+								placeholder={`Filter ${groupedPickerModels.length} models…`}
 								aria-label={`Filter ${pickerAgent?.label ?? 'agent'} models`}
 								autocomplete="off"
 								spellcheck="false"
@@ -1431,12 +1772,11 @@
 								{trimmedModelQuery ? 'No matching models' : 'No models available'}
 							</div>
 						{:else}
-							{#each filteredModels.visible as m, idx (m.id)}
-								{@const isSelected =
-									pickerAgent?.kind === currentAgent && m.id === currentModel}
+							{#each filteredModels.visible as g, idx (g.key)}
+								{@const isSelected = isGroupSelected(g, pickerAgent)}
 								{@const isHighlighted = idx === modelHighlightIdx}
-								{@const meta = modelRowMeta(m, pickerAgent)}
-								{#if !trimmedModelQuery && pickerHasMainSection && idx > 0 && isMainTierModel(filteredModels.visible[idx - 1], pickerAgent) && !isMainTierModel(m, pickerAgent)}
+								{@const meta = groupRowMeta(g)}
+								{#if !trimmedModelQuery && pickerHasMainSection && idx > 0 && isMainTierGroup(filteredModels.visible[idx - 1], pickerAgent) && !isMainTierGroup(g, pickerAgent)}
 									<div class="mp-section-div" role="separator"></div>
 								{/if}
 								<button
@@ -1456,11 +1796,11 @@
 									}}
 									onclick={() => {
 										if (pickerAgent) {
-											void pickAgentModel(pickerAgent.kind, m.id);
+											void pickModelGroup(pickerAgent.kind, g);
 										}
 									}}
 								>
-									<span class="mp-label" title={m.id}>{modelRowLabel(m)}</span>
+									<span class="mp-label" title={g.defaultModel.id}>{groupRowLabel(g)}</span>
 									<span class="mp-trail">
 										{#if meta}
 											<span class="mp-meta">{meta}</span>
@@ -1484,9 +1824,11 @@
 
 					{#if pickerEffortLevels.length > 0}
 						{@const activeEff =
-							pickerAgent?.kind === currentAgent
-								? (currentEffort ?? pickerEffortModel?.default_effort ?? pickerEffortLevels[0])
-								: (pickerEffortModel?.default_effort ?? pickerEffortLevels[0])}
+							pickerAgent?.kind === currentAgent &&
+							pickerEffortGroup &&
+							isGroupSelected(pickerEffortGroup, pickerAgent)
+								? (currentEffort ?? pickerEffortGroup.defaultEffort ?? pickerEffortLevels[0])
+								: (pickerEffortGroup?.defaultEffort ?? pickerEffortLevels[0])}
 						<div class="mp-effort-footer">
 							<span class="mp-effort-label">Effort</span>
 							<div class="mp-effort-seg" role="group" aria-label="Reasoning effort">
@@ -1498,7 +1840,7 @@
 										aria-pressed={activeEff === lvl}
 										onclick={() => void pickEffort(lvl)}
 									>
-										{formatEffortLabel(lvl)}
+										{formatPickerEffortLabel(lvl, pickerEffortGroup)}
 									</button>
 								{/each}
 							</div>
@@ -1517,8 +1859,8 @@
 		{#if isMobile && isStreaming}
 			<div class="mob-running-strip" role="status" aria-live="polite">
 				<span class="mob-running-label">
-					<span class="ws-dot-active" aria-hidden="true"></span>
-					<span>Working…</span>
+					<span class="ws-work-bars" aria-hidden="true"><span></span><span></span><span></span></span>
+					<span class="ws-text-shimmer">Working…</span>
 				</span>
 				<div class="mob-running-controls">
 					<div class="steer-seg steer-seg--mob" role="group" aria-label="Follow-up mode">
@@ -1636,6 +1978,7 @@
 			bind:this={textareaEl}
 			class="composer-input ws-scroll"
 			rows="1"
+			spellcheck="true"
 			placeholder={placeholderText}
 			value={workspaceStore.composerDraft}
 			onfocus={() => {
@@ -1873,6 +2216,34 @@
 			</div>
 
 			<div class="bar-right">
+				{#if isShellDraft}
+					<span class="shell-mode-pill ws-mono" title="Runs directly in the machine shell">
+						<Icons name="terminal" size={11} />
+						<span>Shell</span>
+					</span>
+				{:else if activeContextTokens > 0 && !isStreaming && !isMobile}
+					<button
+						type="button"
+						class="ctx-meter ws-interactive"
+						class:is-warn={contextTone === 'warn'}
+						class:is-crit={contextTone === 'crit'}
+						title={`${activeContextTokens.toLocaleString()} / ${formatCompactTokens(contextWindowLimit)} context tokens (${contextPct}%) · Click to compact`}
+						onclick={() => void workspaceStore.compactThread()}
+					>
+						<svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">
+							<circle class="ctx-ring-bg" cx="8" cy="8" r="6" />
+							<circle
+								class="ctx-ring-fg"
+								cx="8"
+								cy="8"
+								r="6"
+								stroke-dasharray={37.7}
+								stroke-dashoffset={37.7 * (1 - Math.max(0.04, contextPct / 100))}
+							/>
+						</svg>
+						<span class="ws-tabular">{formatCompactTokens(activeContextTokens)}</span>
+					</button>
+				{/if}
 				{#if isStreaming && !isMobile}
 					<div class="steer-seg" role="group" aria-label="Follow-up mode">
 						<button
@@ -2016,7 +2387,7 @@
 								<input
 									type="search"
 									class="mp-search-input mp-search-input--mob"
-									placeholder={`Filter ${rawPickerModels.length} models…`}
+									placeholder={`Filter ${groupedPickerModels.length} models…`}
 									aria-label={`Filter ${pickerAgent?.label ?? 'agent'} models`}
 									autocomplete="off"
 									spellcheck="false"
@@ -2043,11 +2414,10 @@
 									{trimmedModelQuery ? 'No matching models' : 'No models available'}
 								</div>
 							{:else}
-								{#each filteredModels.visible as m, idx (m.id)}
-									{@const isSelected =
-										pickerAgent?.kind === currentAgent && m.id === currentModel}
-									{@const meta = modelRowMeta(m, pickerAgent)}
-									{#if !trimmedModelQuery && pickerHasMainSection && idx > 0 && isMainTierModel(filteredModels.visible[idx - 1], pickerAgent) && !isMainTierModel(m, pickerAgent)}
+								{#each filteredModels.visible as g, idx (g.key)}
+									{@const isSelected = isGroupSelected(g, pickerAgent)}
+									{@const meta = groupRowMeta(g)}
+									{#if !trimmedModelQuery && pickerHasMainSection && idx > 0 && isMainTierGroup(filteredModels.visible[idx - 1], pickerAgent) && !isMainTierGroup(g, pickerAgent)}
 										<div class="mp-section-div" role="separator"></div>
 									{/if}
 									<button
@@ -2058,11 +2428,11 @@
 										class:is-selected={isSelected}
 										onclick={() => {
 											if (pickerAgent) {
-												void pickAgentModel(pickerAgent.kind, m.id);
+												void pickModelGroup(pickerAgent.kind, g);
 											}
 										}}
 									>
-										<span class="mp-label" title={m.id}>{modelRowLabel(m)}</span>
+										<span class="mp-label" title={g.defaultModel.id}>{groupRowLabel(g)}</span>
 										<span class="mp-trail">
 											{#if meta}
 												<span class="mp-meta">{meta}</span>
@@ -2086,9 +2456,11 @@
 
 						{#if pickerEffortLevels.length > 0}
 							{@const activeEff =
-								pickerAgent?.kind === currentAgent
-									? (currentEffort ?? pickerEffortModel?.default_effort ?? pickerEffortLevels[0])
-									: (pickerEffortModel?.default_effort ?? pickerEffortLevels[0])}
+								pickerAgent?.kind === currentAgent &&
+								pickerEffortGroup &&
+								isGroupSelected(pickerEffortGroup, pickerAgent)
+									? (currentEffort ?? pickerEffortGroup.defaultEffort ?? pickerEffortLevels[0])
+									: (pickerEffortGroup?.defaultEffort ?? pickerEffortLevels[0])}
 							<div class="mp-effort-mob">
 								<span class="mp-effort-label">Effort</span>
 								<div
@@ -2105,7 +2477,7 @@
 											aria-pressed={activeEff === lvl}
 											onclick={() => void pickEffort(lvl)}
 										>
-											{formatEffortLabel(lvl)}
+											{formatPickerEffortLabel(lvl, pickerEffortGroup)}
 										</button>
 									{/each}
 								</div>
@@ -2217,14 +2589,82 @@
 		white-space: nowrap;
 	}
 
+	.pop-head-hint {
+		font-weight: 400;
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+	}
+
 	.pop-cmd {
 		font-weight: 500;
 		color: var(--hk-text);
-		min-width: 92px;
+		min-width: 112px;
+		flex: none;
+	}
+
+	.pop-arg {
+		margin-left: 5px;
+		font-weight: 400;
+		color: var(--ws-ink-3);
 	}
 
 	.pop-desc {
+		flex: 1;
+		min-width: 0;
 		color: var(--hk-text-2);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.pop-tag {
+		flex: none;
+		padding: 1px 5px;
+		border-radius: 4px;
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-3);
+		font-size: 10px;
+		line-height: 14px;
+		text-transform: uppercase;
+		letter-spacing: 0.03em;
+	}
+
+	.composer-fresh {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		margin-bottom: 6px;
+		padding: 6px 10px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-sm);
+		line-height: 16px;
+	}
+
+	.composer-fresh-lead {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+	}
+
+	.composer-fresh-undo {
+		flex: none;
+		padding: 2px 7px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: 5px;
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.composer-fresh-undo:hover {
+		background: var(--hk-hover);
 	}
 
 	.composer-alert {
@@ -2566,6 +3006,67 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.shell-mode-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		height: 24px;
+		padding: 0 8px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-pill);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		flex: none;
+	}
+
+	.ctx-meter {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 26px;
+		padding: 0 7px 0 5px;
+		border: 1px solid transparent;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-3);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		cursor: pointer;
+		flex: none;
+	}
+	.ctx-meter:hover {
+		background: var(--hk-hover);
+		color: var(--ws-ink-2);
+	}
+	.ctx-meter.is-warn {
+		color: var(--hk-warn, #d97706);
+	}
+	.ctx-meter.is-crit {
+		color: var(--hk-err);
+	}
+
+	.ctx-ring {
+		width: 14px;
+		height: 14px;
+		transform: rotate(-90deg);
+		flex: none;
+	}
+	.ctx-ring-bg {
+		fill: none;
+		stroke: color-mix(in srgb, currentColor 20%, transparent);
+		stroke-width: 2;
+	}
+	.ctx-ring-fg {
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 2;
+		stroke-linecap: round;
+		transition: stroke-dashoffset 200ms var(--ws-ease);
 	}
 
 	/* Anchored strictly to its own .ctrl-anchor button — zero collision! */

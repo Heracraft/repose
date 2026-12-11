@@ -6,6 +6,8 @@ package fakeguestd
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -17,6 +19,7 @@ import (
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	gconnectors "github.com/heracraft/repose/internal/guestd/connectors"
 	"github.com/heracraft/repose/internal/hostd/vsockrpc"
+	"github.com/heracraft/repose/internal/workspaceupdate"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -85,6 +88,19 @@ type Options struct {
 	// MenuKeepaliveFor, when set, stops the keepalive after that long
 	// while the work goes on: a guestd that hung.
 	MenuWork, MenuKeepalive, MenuKeepaliveFor time.Duration
+	// NoWorkspaceSwap omits "workspace_swap" from PingResult.Features even on
+	// an erofs guest, modeling an older guestd before DECISIONS I-2096.
+	NoWorkspaceSwap bool
+	// WorkspaceVersion and WorkspaceSHA256 are the initial installed binary
+	// metadata reported in PingResult.
+	WorkspaceVersion string
+	WorkspaceSHA256  string
+	// WorkspaceBusy causes SwapWorkspaceBinary to return state="deferred_busy".
+	WorkspaceBusy bool
+	// WorkspaceRollback causes SwapWorkspaceBinary to return state="rolled_back".
+	WorkspaceRollback bool
+	// WorkspaceSelftestFail causes final StageWorkspaceBinary to return selftest_failed.
+	WorkspaceSelftestFail bool
 }
 
 // Server is one fake guest listening on a unix socket.
@@ -121,6 +137,20 @@ type Server struct {
 	stopped      chan struct{}
 	shutdown     func()
 	wg           sync.WaitGroup
+
+	// Workspace hot-swap state (DECISIONS I-2096).
+	wsVer          string
+	wsSHA          string
+	wsBusy         bool
+	wsRollback     bool
+	wsSelftestFail bool
+	wsTransferID   string
+	wsBuf          []byte
+	wsStagedVer    string
+	wsStagedSHA    string
+	wsStagedBytes  []byte
+	wsStageCalls   int
+	wsSwapCalls    int
 }
 
 // Listen starts a fake guestd on path.
@@ -139,7 +169,12 @@ func Listen(path string, opts Options) (*Server, error) {
 	if opts.BootID == "" {
 		opts.BootID = "boot-1"
 	}
-	s := &Server{path: path, opts: opts, ln: ln, secrets: map[string][]byte{}, stopped: make(chan struct{}), baseUpgraded: opts.BaseUpgraded, applied: opts.AppliedMenu}
+	s := &Server{
+		path: path, opts: opts, ln: ln, secrets: map[string][]byte{}, stopped: make(chan struct{}),
+		baseUpgraded: opts.BaseUpgraded, applied: opts.AppliedMenu,
+		wsVer: opts.WorkspaceVersion, wsSHA: opts.WorkspaceSHA256,
+		wsBusy: opts.WorkspaceBusy, wsRollback: opts.WorkspaceRollback, wsSelftestFail: opts.WorkspaceSelftestFail,
+	}
 	s.wg.Add(1)
 	go s.accept()
 	return s, nil
@@ -342,6 +377,10 @@ func kindOf(req *guestdv1.Request) string {
 		return "Shutdown"
 	case *guestdv1.Request_ApplyMenu:
 		return "ApplyMenu"
+	case *guestdv1.Request_StageWorkspaceBinary:
+		return "StageWorkspaceBinary"
+	case *guestdv1.Request_SwapWorkspaceBinary:
+		return "SwapWorkspaceBinary"
 	}
 	return "unknown"
 }
@@ -369,6 +408,142 @@ func (s *Server) BaseUpgraded() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.baseUpgraded
+}
+
+// SetWorkspaceBusy toggles whether SwapWorkspaceBinary returns deferred_busy.
+func (s *Server) SetWorkspaceBusy(v bool) {
+	s.mu.Lock()
+	s.wsBusy = v
+	s.mu.Unlock()
+}
+
+// SetWorkspaceRollback toggles whether SwapWorkspaceBinary returns rolled_back.
+func (s *Server) SetWorkspaceRollback(v bool) {
+	s.mu.Lock()
+	s.wsRollback = v
+	s.mu.Unlock()
+}
+
+// SetWorkspaceSelftestFail toggles whether final StageWorkspaceBinary returns selftest_failed.
+func (s *Server) SetWorkspaceSelftestFail(v bool) {
+	s.mu.Lock()
+	s.wsSelftestFail = v
+	s.mu.Unlock()
+}
+
+// DropStagedWorkspace clears any staged binary, simulating a guestd restart or cleanup.
+func (s *Server) DropStagedWorkspace() {
+	s.mu.Lock()
+	s.wsStagedVer = ""
+	s.wsStagedSHA = ""
+	s.wsStagedBytes = nil
+	s.mu.Unlock()
+}
+
+// WorkspaceState returns the fake guest's active workspace version, sha256, stage RPC count, and swap RPC count.
+func (s *Server) WorkspaceState() (version, sha string, stageCalls, swapCalls int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.wsVer, s.wsSHA, s.wsStageCalls, s.wsSwapCalls
+}
+
+func (s *Server) stageWorkspaceBinary(r *guestdv1.StageWorkspaceBinary) *guestdv1.Response {
+	if !s.opts.Erofs || s.opts.NoWorkspaceSwap {
+		return fail("unimplemented", "StageWorkspaceBinary requires erofs with workspace_swap")
+	}
+	if len(r.GetData()) > workspaceupdate.MaxChunkBytes {
+		return fail("invalid_argument", "chunk exceeds max size")
+	}
+	if r.GetTotalBytes() == 0 || r.GetTotalBytes() > workspaceupdate.MaxBinaryBytes {
+		return fail("invalid_argument", "invalid total_bytes")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wsStageCalls++
+	if r.GetOffset() == 0 {
+		if s.wsSHA != "" && s.wsSHA == r.GetSha256() {
+			return &guestdv1.Response{Ok: true, Result: &guestdv1.Response_StageWorkspaceBinary{
+				StageWorkspaceBinary: &guestdv1.StageWorkspaceBinaryResult{ReceivedBytes: r.GetTotalBytes(), Verified: true},
+			}}
+		}
+		s.wsTransferID = r.GetTransferId()
+		s.wsBuf = nil
+	} else if r.GetTransferId() != s.wsTransferID || r.GetOffset() != uint64(len(s.wsBuf)) {
+		return fail("invalid_argument", "unexpected transfer_id or offset")
+	}
+	s.wsBuf = append(s.wsBuf, r.GetData()...)
+	if !r.GetFinal() {
+		return &guestdv1.Response{Ok: true, Result: &guestdv1.Response_StageWorkspaceBinary{
+			StageWorkspaceBinary: &guestdv1.StageWorkspaceBinaryResult{ReceivedBytes: uint64(len(s.wsBuf)), Verified: false},
+		}}
+	}
+	if uint64(len(s.wsBuf)) != r.GetTotalBytes() {
+		s.wsBuf = nil
+		return fail("checksum_mismatch", "size mismatch")
+	}
+	sum := sha256.Sum256(s.wsBuf)
+	got := hex.EncodeToString(sum[:])
+	if got != r.GetSha256() {
+		s.wsBuf = nil
+		return fail("checksum_mismatch", "sha256 mismatch")
+	}
+	if s.wsSelftestFail {
+		s.wsBuf = nil
+		return fail("selftest_failed", "fake selfcheck failed")
+	}
+	s.wsStagedVer = r.GetVersion()
+	s.wsStagedSHA = got
+	s.wsStagedBytes = append([]byte(nil), s.wsBuf...)
+	s.wsBuf = nil
+	return &guestdv1.Response{Ok: true, Result: &guestdv1.Response_StageWorkspaceBinary{
+		StageWorkspaceBinary: &guestdv1.StageWorkspaceBinaryResult{ReceivedBytes: uint64(len(s.wsStagedBytes)), Verified: true},
+	}}
+}
+
+func (s *Server) swapWorkspaceBinary(r *guestdv1.SwapWorkspaceBinary) *guestdv1.Response {
+	if !s.opts.Erofs || s.opts.NoWorkspaceSwap {
+		return fail("unimplemented", "SwapWorkspaceBinary requires erofs with workspace_swap")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wsSwapCalls++
+	if s.wsSHA != "" && s.wsSHA == r.GetSha256() {
+		return &guestdv1.Response{Ok: true, Result: &guestdv1.Response_SwapWorkspaceBinary{
+			SwapWorkspaceBinary: &guestdv1.SwapWorkspaceBinaryResult{
+				State: "already_current", ActiveVersion: s.wsVer, ActiveSha256: s.wsSHA,
+			},
+		}}
+	}
+	if s.wsStagedSHA == "" || s.wsStagedSHA != r.GetSha256() {
+		return fail("failed_precondition", "staged binary missing")
+	}
+	if s.wsBusy {
+		return &guestdv1.Response{Ok: true, Result: &guestdv1.Response_SwapWorkspaceBinary{
+			SwapWorkspaceBinary: &guestdv1.SwapWorkspaceBinaryResult{
+				State: "deferred_busy", ActiveVersion: s.wsVer, ActiveSha256: s.wsSHA, ActiveTurns: 1,
+			},
+		}}
+	}
+	if s.wsRollback {
+		s.wsStagedVer = ""
+		s.wsStagedSHA = ""
+		s.wsStagedBytes = nil
+		return &guestdv1.Response{Ok: true, Result: &guestdv1.Response_SwapWorkspaceBinary{
+			SwapWorkspaceBinary: &guestdv1.SwapWorkspaceBinaryResult{
+				State: "rolled_back", ActiveVersion: s.wsVer, ActiveSha256: s.wsSHA,
+			},
+		}}
+	}
+	s.wsVer = r.GetVersion()
+	s.wsSHA = r.GetSha256()
+	s.wsStagedVer = ""
+	s.wsStagedSHA = ""
+	s.wsStagedBytes = nil
+	return &guestdv1.Response{Ok: true, Result: &guestdv1.Response_SwapWorkspaceBinary{
+		SwapWorkspaceBinary: &guestdv1.SwapWorkspaceBinaryResult{
+			State: "swapped", ActiveVersion: s.wsVer, ActiveSha256: s.wsSHA,
+		},
+	}}
 }
 
 // applyMenu is guestd's ApplyMenu as vsock-guestd.md states it: a replay
@@ -468,7 +643,17 @@ func (s *Server) Handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 	ok := &guestdv1.Response{Ok: true}
 	switch r := req.Req.(type) {
 	case *guestdv1.Request_Ping:
-		ok.Result = &guestdv1.Response_Ping{Ping: &guestdv1.PingResult{Version: s.opts.Version, UptimeS: 1, BootId: s.opts.BootID}}
+		s.mu.Lock()
+		wsVer, wsSHA := s.wsVer, s.wsSHA
+		s.mu.Unlock()
+		var feats []string
+		if s.opts.Erofs && !s.opts.NoWorkspaceSwap {
+			feats = []string{workspaceupdate.FeatureWorkspaceSwap}
+		}
+		ok.Result = &guestdv1.Response_Ping{Ping: &guestdv1.PingResult{
+			Version: s.opts.Version, UptimeS: 1, BootId: s.opts.BootID,
+			Features: feats, WorkspaceVersion: wsVer, WorkspaceSha256: wsSHA,
+		}}
 	case *guestdv1.Request_Freeze:
 		if s.opts.OnFreeze != nil {
 			if err := s.opts.OnFreeze(); err != nil {
@@ -500,6 +685,10 @@ func (s *Server) Handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 		s.mu.Unlock()
 	case *guestdv1.Request_ApplyMenu:
 		return s.applyMenu(ctx, r.ApplyMenu)
+	case *guestdv1.Request_StageWorkspaceBinary:
+		return s.stageWorkspaceBinary(r.StageWorkspaceBinary)
+	case *guestdv1.Request_SwapWorkspaceBinary:
+		return s.swapWorkspaceBinary(r.SwapWorkspaceBinary)
 	case *guestdv1.Request_Switch:
 		if s.opts.Erofs {
 			return fail("unimplemented", "Switch is for Nix guests")

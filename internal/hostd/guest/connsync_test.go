@@ -207,3 +207,79 @@ func TestGuestdWithoutConnectorsIsNotRetried(t *testing.T) {
 		})
 	}
 }
+
+// TestHostdDataDrivenMetadataAndHoldback verifies that hostd forwards unknown
+// connector kinds with metadata intact, detects live metadata-only updates via
+// proto.Equal, and holds back an entry with malformed metadata without losing
+// valid sibling connectors (DECISIONS I-2097).
+func TestHostdDataDrivenMetadataAndHoldback(t *testing.T) {
+	h := connRetryHarness(t)
+	relayed, hasMCP := true, true
+	good := &hostdv1.ConnectorDelivery{
+		Name:        "linear",
+		ConnectorId: "0193d000-0000-7000-8000-000000000099",
+		Kind:        "linear",
+		Transport:   "relay",
+		Grant:       "none",
+		State:       "ok",
+		Title:       "Linear",
+		Method:      "mint",
+		Relayed:     &relayed,
+		HasMcp:      &hasMCP,
+		Scopes:      []string{"viewer", "editor"},
+		Products: []*hostdv1.ConnectorProduct{
+			{Name: "issues", Access: []string{"read", "edit"}, Resource: "team", ResourcePattern: `^[a-z0-9-]+$`, ResourceNeeded: true, Fold: true},
+		},
+	}
+	bad := &hostdv1.ConnectorDelivery{
+		Name:        "broken-meta",
+		ConnectorId: "0193d000-0000-7000-8000-000000000098",
+		Kind:        "broken-meta",
+		Transport:   "relay",
+		Grant:       "none",
+		State:       "ok",
+		Products: []*hostdv1.ConnectorProduct{
+			{Name: "evil", Resource: "x", ResourcePattern: `^a{100}{100}$`},
+		},
+	}
+	h.createWithConnectors(gid1, []*hostdv1.ConnectorDelivery{good, bad})
+	got := h.guestd(gid1).Connectors()
+	if len(got) != 1 || got[0].GetName() != "linear" || got[0].GetTitle() != "Linear" || len(got[0].GetProducts()) != 1 {
+		t.Fatalf("expected only valid linear delivery forwarded, got %+v", got)
+	}
+	// Identical UpdateConnectors is skipped (connUnchanged).
+	writesBefore := h.guestd(gid1).ConnectorWrites()
+	if res := h.m.Execute(context.Background(), updateConnectors(gid1, []*hostdv1.ConnectorDelivery{good, bad})); !res.Ok {
+		t.Fatalf("identical UpdateConnectors failed: %v", res.Error)
+	}
+	if h.guestd(gid1).ConnectorWrites() != writesBefore {
+		t.Fatalf("identical UpdateConnectors should not rewrite guestd")
+	}
+	// Adding a new product to linear triggers a live WriteConnectors push.
+	goodV2 := &hostdv1.ConnectorDelivery{
+		Name:        "linear",
+		ConnectorId: "0193d000-0000-7000-8000-000000000099",
+		Kind:        "linear",
+		Transport:   "relay",
+		Grant:       "none",
+		State:       "ok",
+		Title:       "Linear",
+		Method:      "mint",
+		Relayed:     &relayed,
+		HasMcp:      &hasMCP,
+		Scopes:      []string{"viewer", "editor"},
+		Products: []*hostdv1.ConnectorProduct{
+			{Name: "cycles", Access: []string{"read", "edit"}},
+			{Name: "issues", Access: []string{"read", "edit"}, Resource: "team", ResourcePattern: `^[a-z0-9-]+$`, ResourceNeeded: true, Fold: true},
+		},
+	}
+	if res := h.m.Execute(context.Background(), updateConnectors(gid1, []*hostdv1.ConnectorDelivery{goodV2})); !res.Ok {
+		t.Fatalf("metadata update failed: %v", res.Error)
+	}
+	if h.guestd(gid1).ConnectorWrites() != writesBefore+1 {
+		t.Fatalf("metadata-only update should trigger WriteConnectors")
+	}
+	if len(h.guestd(gid1).Connectors()[0].GetProducts()) != 2 {
+		t.Fatalf("updated products not delivered to guestd")
+	}
+}

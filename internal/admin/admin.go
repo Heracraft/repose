@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -40,11 +41,16 @@ type Env struct {
 	// RevCheck overrides how `base publish` checks its rev against the
 	// repository (tests); nil asks GitHub (I-173).
 	RevCheck RevChecker
-	pool     *db.Pool
-	sec      *secrets.Store
-	ca       *ca.CA
-	eng      *ops.Engine
-	log      *slog.Logger
+	// WorkspacePubKeyPEM overrides workspaceupdate.ReleasePubKeyPEM for
+	// `workspace publish` signature verification (tests).
+	WorkspacePubKeyPEM string
+	// HTTPClient overrides the HTTP client used by `workspace publish` (tests).
+	HTTPClient *http.Client
+	pool       *db.Pool
+	sec        *secrets.Store
+	ca         *ca.CA
+	eng        *ops.Engine
+	log        *slog.Logger
 }
 
 // Usage is the command list.
@@ -80,6 +86,8 @@ const Usage = `repose-admin <command> [args]
   ops       list [--project ID] [--host N] [--state S] | log OPID
   rollout   init | pubkey | show | start VERSION [--percent 5] [--previous V] [--security] | promote --percent N | halt | resume | revert [--security] | floor VERSION
             (the signed channel owned hosts update from, I-2064)
+  workspace publish --manifest-url URL [--percent 100] [--security] [--allow-downgrade] | status
+            (zero-restart repose-workspace binary hot-swaps, I-2096)
   version
 `
 
@@ -143,6 +151,8 @@ func Run(ctx context.Context, e *Env, args []string) error {
 		return e.settingsCmd(ctx, rest)
 	case "rollout":
 		return e.rolloutCmd(ctx, rest)
+	case "workspace":
+		return e.workspaceCmd(ctx, rest)
 	}
 	return fmt.Errorf("%w: unknown command %q", ErrUsage, cmd)
 }

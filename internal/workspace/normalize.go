@@ -67,6 +67,10 @@ func normalizeToolStep(s ToolStep) ToolStep {
 }
 
 func cloneToolStep(s ToolStep) ToolStep {
+	if s.ExitCode != nil {
+		v := *s.ExitCode
+		s.ExitCode = &v
+	}
 	if len(s.Substeps) > 0 {
 		subs := make([]ToolStep, len(s.Substeps))
 		for i, sub := range s.Substeps {
@@ -96,6 +100,11 @@ func normalizeTurn(t Turn) Turn {
 			steps[i] = normalizeToolStep(st)
 		}
 		t.Steps = steps
+	}
+	if len(t.Blocks) > 0 {
+		t.Blocks = cloneSlice(t.Blocks)
+	} else {
+		t.Blocks = nil
 	}
 	t.EditedFiles = nonNilSlice(t.EditedFiles)
 	t.Attachments = normalizeAttachmentRefs(t.Attachments)

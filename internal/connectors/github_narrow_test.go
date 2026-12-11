@@ -15,8 +15,32 @@ func TestGitHubNarrowScopes(t *testing.T) {
 	if got := GitHubScopeBase(canon); got != "editor" {
 		t.Fatalf("GitHubScopeBase(%q) = %q, want editor", canon, got)
 	}
-	if perms := GitHubPermissionsFor(canon); perms["contents"] != "write" {
+	if perms := GitHubPermissionsFor(canon); perms["contents"] != "write" || perms["actions"] != "read" {
 		t.Fatalf("GitHubPermissionsFor(%q) = %v", canon, perms)
+	}
+
+	// actions:edit:<owner/repo> grants actions: write without repo contents write;
+	// combining with repo:edit grants both; editor preset keeps actions: read.
+	if perms := GitHubPermissionsFor("actions:edit:Heracraft/repose"); perms["actions"] != "write" || perms["metadata"] != "read" || perms["contents"] != "" {
+		t.Fatalf("GitHubPermissionsFor(actions:edit) = %v", perms)
+	}
+	if perms := GitHubPermissionsFor("actions:read:Heracraft/repose"); perms["actions"] != "read" || perms["contents"] != "" {
+		t.Fatalf("GitHubPermissionsFor(actions:read) = %v", perms)
+	}
+	if perms := GitHubPermissionsFor("repo:edit:Heracraft/repose-internal,actions:edit:Heracraft/repose"); perms["contents"] != "write" || perms["actions"] != "write" {
+		t.Fatalf("GitHubPermissionsFor(repo:edit+actions:edit) = %v", perms)
+	}
+	if perms := GitHubPermissionsFor("repo:read:Heracraft/repose,actions:edit:Heracraft/repose"); perms["contents"] != "read" || perms["actions"] != "write" {
+		t.Fatalf("GitHubPermissionsFor(repo:read+actions:edit) = %v", perms)
+	}
+	if perms := GitHubPermissionsFor("editor"); perms["actions"] != "read" {
+		t.Fatalf("GitHubPermissionsFor(editor) actions = %q, want read", perms["actions"])
+	}
+	if gh.ScopeCovers("repo:edit:heracraft/repose", "actions:edit:heracraft/repose") {
+		t.Fatal("repo:edit must not cover actions:edit")
+	}
+	if u, ok := gh.NarrowUnion("repo:edit:heracraft/repose", "actions:edit:Heracraft/repose"); !ok || u != "actions:edit:heracraft/repose,repo:edit:heracraft/repose" {
+		t.Fatalf("NarrowUnion(repo+actions) = (%q, %v)", u, ok)
 	}
 
 	if _, _, ok := gh.Narrow("repo:read"); ok {

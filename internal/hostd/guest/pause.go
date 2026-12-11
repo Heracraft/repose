@@ -548,6 +548,7 @@ func (m *Manager) wakeByID(ctx context.Context, id, reason string) (*hostdv1.Wak
 		m.d.Metrics.GuestWakeSeconds.Observe(took.Seconds())
 	}
 	m.log(g).Info("guest woken", "event", "guest_resting", "reason", reason, "wake_ms", took.Milliseconds())
+	m.enqueueWorkspaceReconcile(id)
 	return &hostdv1.WakeResult{WasResting: true, WakeMs: uint32(took.Milliseconds())}, nil
 }
 
@@ -587,8 +588,13 @@ func (m *Manager) settleGuestd(ctx context.Context, g *state.Guest, sess vsockcl
 		m.log(g).Warn("guest clock not set after the wake", "event", "guest_resting")
 	}
 	pctx, pcancel := context.WithTimeout(ctx, WakeGuestdWait)
-	_, perr := sess.Ping(pctx)
+	p, perr := sess.Ping(pctx)
 	pcancel()
+	if perr == nil && p != nil {
+		if mon := m.monitorOf(g.GuestID); mon != nil {
+			mon.setPing(p)
+		}
+	}
 	return perr
 }
 

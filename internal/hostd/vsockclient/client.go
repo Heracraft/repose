@@ -136,6 +136,12 @@ type Session interface {
 	// RemoteError with guestd's code (menu_failed, invalid_argument), and
 	// the result, when guestd sent one, is returned beside it.
 	ApplyMenu(ctx context.Context, m *guestdv1.ApplyMenu, line func(string)) (*guestdv1.ApplyMenuProgress, error)
+	// StageWorkspaceBinary streams a verified Linux repose-workspace binary
+	// into the guest in <=256 KiB chunks (DECISIONS I-2096).
+	StageWorkspaceBinary(ctx context.Context, m *guestdv1.StageWorkspaceBinary) (*guestdv1.StageWorkspaceBinaryResult, error)
+	// SwapWorkspaceBinary atomically replaces /usr/local/bin/repose-workspace
+	// and drains an idle daemon without restarting the VM (DECISIONS I-2096).
+	SwapWorkspaceBinary(ctx context.Context, m *guestdv1.SwapWorkspaceBinary) (*guestdv1.SwapWorkspaceBinaryResult, error)
 	Notifications() <-chan *guestdv1.Notify
 	Done() <-chan struct{}
 	Close() error
@@ -411,6 +417,22 @@ func (s *session) ApplyMenu(ctx context.Context, m *guestdv1.ApplyMenu, line fun
 		return r.GetApplyMenu(), err
 	}
 	return nil, err
+}
+
+func (s *session) StageWorkspaceBinary(ctx context.Context, m *guestdv1.StageWorkspaceBinary) (*guestdv1.StageWorkspaceBinaryResult, error) {
+	r, err := s.call(ctx, s.t.def, &guestdv1.Request{Req: &guestdv1.Request_StageWorkspaceBinary{StageWorkspaceBinary: m}})
+	if err != nil {
+		return nil, err
+	}
+	return r.GetStageWorkspaceBinary(), nil
+}
+
+func (s *session) SwapWorkspaceBinary(ctx context.Context, m *guestdv1.SwapWorkspaceBinary) (*guestdv1.SwapWorkspaceBinaryResult, error) {
+	r, err := s.call(ctx, s.t.def, &guestdv1.Request{Req: &guestdv1.Request_SwapWorkspaceBinary{SwapWorkspaceBinary: m}})
+	if err != nil {
+		return nil, err
+	}
+	return r.GetSwapWorkspaceBinary(), nil
 }
 
 func (s *session) Notifications() <-chan *guestdv1.Notify { return s.cl.Notifications() }

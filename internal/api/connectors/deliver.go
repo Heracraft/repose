@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/heracraft/repose/internal/api/oidc"
 	cn "github.com/heracraft/repose/internal/connectors"
@@ -92,12 +93,14 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 		}
 		d := &hostdv1.ConnectorDelivery{Name: r.Name, ConnectorId: r.ID.String(), Kind: string(r.Kind), Transport: string(def.Transport),
 			Grant: cn.GrantNone, State: cn.StateOK, UpstreamMcp: def.UpstreamMCP(r.Inputs), McpCache: r.MCPCache, EnvDefault: r.EnvDefault}
+		cn.FillDeliveryMetadata(d, def)
 		relayed := def.Relayed
 		if r.Kind == cn.KindGitHub && ghRelay {
 			// GitHub is relayed to a machine whose base relays it
 			// (DECISIONS I-1982); an older base gets the token for one
 			// release.
 			d.Transport, relayed = string(cn.TransportRelay), true
+			d.Relayed = proto.Bool(true)
 		} else {
 			directFields(d, def, r)
 		}

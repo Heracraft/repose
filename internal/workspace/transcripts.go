@@ -1336,6 +1336,21 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 		}
 		return ""
 	}
+	intVal := func(keys ...string) int {
+		for _, k := range keys {
+			if v, ok := inputMap[k]; ok {
+				switch n := v.(type) {
+				case float64:
+					return int(n)
+				case int:
+					return n
+				case int64:
+					return int(n)
+				}
+			}
+		}
+		return 0
+	}
 
 	status := "ok"
 	if live {
@@ -1355,6 +1370,16 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 		rel := relativizeToolPath(p, worktreeRoot, homeDir)
 		step.Kind = "read"
 		step.FilePath = rel
+		startLine := intVal("StartLine", "start_line", "offset")
+		endLine := intVal("EndLine", "end_line")
+		if limit := intVal("limit"); limit > 0 && endLine == 0 {
+			if startLine <= 0 {
+				startLine = 1
+			}
+			endLine = startLine + limit - 1
+		}
+		step.StartLine = startLine
+		step.EndLine = endLine
 		if rel != "" {
 			step.Label = "Read " + rel
 		} else {
@@ -1392,12 +1417,15 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 			cmd = strings.TrimSpace(rawInput)
 		}
 		step.Kind = "bash"
-		step.Detail = truncateUTF8(cmd, 512)
+		fullCmd := truncateUTF8(cmd, maxToolOutputLen)
+		step.Command = fullCmd
+		step.Detail = fullCmd
 		if summary := strVal("toolSummary", "description"); summary != "" {
-			step.Label = "Run " + truncateUTF8(summary, 64)
+			step.Summary = summary
+			step.Label = "Run " + truncateUTF8(summary, 96)
 		} else if cmd != "" {
 			oneLine := strings.Join(strings.Fields(cmd), " ")
-			step.Label = "Run " + truncateUTF8(oneLine, 64)
+			step.Label = "Run " + truncateUTF8(oneLine, 96)
 		} else {
 			step.Label = "Run shell command"
 		}
@@ -1407,14 +1435,17 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 		if pat := strVal("pattern", "Query", "query", "Pattern"); pat != "" {
 			step.Detail = pat
 			if p := relativizeToolPath(strVal("path", "SearchPath", "DirectoryPath"), worktreeRoot, homeDir); p != "" {
-				step.Label = fmt.Sprintf("Search %q in %s", truncateUTF8(pat, 32), p)
+				step.FilePath = p
+				step.Label = fmt.Sprintf("Search %q in %s", truncateUTF8(pat, 40), p)
 			} else {
-				step.Label = fmt.Sprintf("Search %q", truncateUTF8(pat, 44))
+				step.Label = fmt.Sprintf("Search %q", truncateUTF8(pat, 56))
 			}
 		} else if u := strVal("url", "Url"); u != "" {
 			step.Detail = u
-			step.Label = "Fetch " + truncateUTF8(u, 52)
+			step.Label = "Fetch " + truncateUTF8(u, 64)
 		} else if p := relativizeToolPath(strVal("path", "DirectoryPath", "Path"), worktreeRoot, homeDir); p != "" {
+			step.FilePath = p
+			step.Detail = p
 			step.Label = "List " + p
 		} else {
 			step.Label = "Search files"
@@ -1437,17 +1468,20 @@ func buildSemanticToolStep(callID, name string, inputMap map[string]any, rawInpu
 
 	case lower == "task" || lower == "invoke_subagent" || lower == "agent":
 		step.Kind = "subagent"
-		role := strVal("subagent_type", "role", "Role", "agent_type", "type", "name")
+		role := strVal("subagent_type", "TypeName", "role", "agent_type", "type", "Role", "name")
 		if role == "" {
 			role = "subagent"
 		}
 		step.SubagentRole = strings.ToLower(truncateUTF8(role, 32))
 		step.SubagentStatus = status
-		if sid := strVal("subagent_id", "agent_id", "id"); sid != "" {
+		if sid := strVal("subagent_id", "agent_id", "conversationId", "id"); sid != "" {
 			step.SubagentID = sid
 		}
-		if desc := strVal("description", "task", "Task", "prompt", "Role", "name"); desc != "" {
-			step.Label = truncateUTF8(strings.Join(strings.Fields(desc), " "), 64)
+		if prompt := strVal("Prompt", "prompt", "task", "Task"); prompt != "" {
+			step.Detail = truncateUTF8(prompt, maxToolOutputLen)
+		}
+		if desc := strVal("description", "Role", "task", "Task", "Prompt", "prompt", "name"); desc != "" {
+			step.Label = truncateUTF8(strings.Join(strings.Fields(desc), " "), 72)
 		} else {
 			step.Label = "Run " + step.SubagentRole + " subagent"
 		}

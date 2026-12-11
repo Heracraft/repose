@@ -903,7 +903,7 @@ func githubNarrowProblem(repos []github.Repo, needs []cn.Need) string {
 			}
 			return "You have not given the repose app " + n.Resource + ", or the name is wrong. Check it, or add it under Change repositories on the GitHub connector's page."
 		case n.Access == "edit" && !r.Push:
-			return "You cannot push to " + r.Name + ", so a grant can only read it (repo:read:" + r.Name + ")."
+			return "You cannot push to " + r.Name + ", so a grant can only read it (" + n.Product + ":read:" + r.Name + ")."
 		}
 	}
 	return ""

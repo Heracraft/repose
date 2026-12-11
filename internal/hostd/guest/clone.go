@@ -9,6 +9,7 @@ import (
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/state"
+	"github.com/heracraft/repose/internal/workspaceupdate"
 )
 
 // A fork whose copies land on the host its source runs on is made of thin
@@ -59,6 +60,9 @@ func (m *Manager) Features() []string {
 	}
 	if m.RestartOn() {
 		f = append(f, FeatureRestart)
+	}
+	if m.workspaceSwapEnabled() {
+		f = append(f, workspaceupdate.FeatureWorkspaceSwap)
 	}
 	return f
 }

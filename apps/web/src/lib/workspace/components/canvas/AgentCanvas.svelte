@@ -4,10 +4,11 @@
 	import { resolve } from '$app/paths';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import * as api from '$lib/workspace/api';
+	import { computeInlineEditDiff } from '$lib/workspace/diff';
 	import { handleMarkdownClick, renderMarkdown, renderUserPromptHtml } from '$lib/workspace/markdown';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
-	import type { AttachmentRef, QueuedMessage, Turn } from '$lib/workspace/types';
+	import type { AttachmentRef, QueuedMessage, ToolStep, Turn } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 	import ApprovalCard from './ApprovalCard.svelte';
 	import AttachmentLightbox from './AttachmentLightbox.svelte';
@@ -41,6 +42,8 @@
 	let expandedPrompts = $state<Record<string, boolean>>({});
 	let copiedTurnId = $state<string | null>(null);
 	let infoTurnId = $state<string | null>(null);
+	let focusFileRequests = $state<Record<string, { filePath: string; nonce: number }>>({});
+	let focusFileNonce = 0;
 
 	let waking = $state(false);
 	let forkingTurnId = $state<string | null>(null);
@@ -175,6 +178,153 @@
 		if (!trimmed) return false;
 		if (!turn.streaming && (trimmed === '...' || trimmed === '…')) return false;
 		return true;
+	}
+
+	type TurnSegment =
+		| { kind: 'steps'; id: string; steps: ToolStep[] }
+		| { kind: 'text'; id: string; text: string };
+
+	function buildTurnSegments(turn: Turn): TurnSegment[] {
+		const steps = Array.isArray(turn.steps) ? turn.steps : [];
+		const blocks = Array.isArray(turn.blocks) ? turn.blocks : [];
+
+		if (blocks.length === 0) {
+			const out: TurnSegment[] = [];
+			if (steps.length > 0) {
+				out.push({ kind: 'steps', id: `${turn.id}-steps`, steps });
+			}
+			if (hasRealAssistantReply(turn)) {
+				out.push({ kind: 'text', id: `${turn.id}-text`, text: turn.assistant_md });
+			}
+			return out;
+		}
+
+		const stepById = new Map<string, ToolStep>();
+		for (const s of steps) {
+			stepById.set(s.id, s);
+		}
+		const usedStepIds = new Set<string>();
+		const segments: TurnSegment[] = [];
+		let pendingSteps: ToolStep[] = [];
+		let segIdx = 0;
+
+		const flushSteps = () => {
+			if (pendingSteps.length > 0) {
+				segments.push({
+					kind: 'steps',
+					id: `${turn.id}-grp-${segIdx++}`,
+					steps: pendingSteps
+				});
+				pendingSteps = [];
+			}
+		};
+
+		for (const blk of blocks) {
+			if (blk.kind === 'step' && blk.step_id) {
+				const st = stepById.get(blk.step_id);
+				if (st && !usedStepIds.has(st.id)) {
+					usedStepIds.add(st.id);
+					pendingSteps.push(st);
+				}
+			} else if (blk.kind === 'text' && blk.text) {
+				const trimmed = blk.text.trim();
+				if (!trimmed) continue;
+				if (!turn.streaming && (trimmed === '...' || trimmed === '…')) continue;
+				flushSteps();
+				const prev = segments[segments.length - 1];
+				if (prev && prev.kind === 'text') {
+					prev.text += blk.text;
+				} else {
+					segments.push({
+						kind: 'text',
+						id: `${turn.id}-txt-${segIdx++}`,
+						text: blk.text
+					});
+				}
+			}
+		}
+
+		for (const s of steps) {
+			if (!usedStepIds.has(s.id)) {
+				pendingSteps.push(s);
+			}
+		}
+		flushSteps();
+
+		if (segments.length === 0 && hasRealAssistantReply(turn)) {
+			segments.push({ kind: 'text', id: `${turn.id}-fallback`, text: turn.assistant_md });
+		}
+		return segments;
+	}
+
+	interface TurnFileChange {
+		filePath: string;
+		basename: string;
+		additions: number;
+		deletions: number;
+		firstStepId?: string;
+	}
+
+	function buildTurnFileChanges(turn: Turn): TurnFileChange[] {
+		const steps = Array.isArray(turn.steps) ? turn.steps : [];
+		const byPath = new Map<string, TurnFileChange>();
+		const order: string[] = [];
+
+		const ensure = (fp: string): TurnFileChange => {
+			let entry = byPath.get(fp);
+			if (!entry) {
+				const clean = fp.replace(/\/+$/, '');
+				const slash = clean.lastIndexOf('/');
+				entry = {
+					filePath: fp,
+					basename: slash >= 0 && slash < clean.length - 1 ? clean.slice(slash + 1) : clean,
+					additions: 0,
+					deletions: 0
+				};
+				byPath.set(fp, entry);
+				order.push(fp);
+			}
+			return entry;
+		};
+
+		for (const s of steps) {
+			if ((s.kind === 'edit' || s.kind === 'write') && s.file_path) {
+				const entry = ensure(s.file_path);
+				if (!entry.firstStepId) {
+					entry.firstStepId = s.id;
+				}
+				if (s.old_string || s.new_string) {
+					const d = computeInlineEditDiff(s.old_string ?? '', s.new_string ?? '', {
+						context: 0,
+						filePath: s.file_path
+					});
+					entry.additions += d.additions;
+					entry.deletions += d.deletions;
+				}
+			}
+		}
+
+		for (const fp of Array.isArray(turn.edited_files) ? turn.edited_files : []) {
+			if (fp) ensure(fp);
+		}
+
+		return order.map((fp) => byPath.get(fp)!);
+	}
+
+	async function jumpToTurnFileDiff(turnId: string, change: TurnFileChange): Promise<void> {
+		focusFileNonce += 1;
+		focusFileRequests = {
+			...focusFileRequests,
+			[turnId]: { filePath: change.filePath, nonce: focusFileNonce }
+		};
+		await tick();
+		if (!scrollEl || !change.firstStepId) return;
+		const selector = `[data-turn-id="${CSS.escape(turnId)}"] [data-step-id="${CSS.escape(change.firstStepId)}"]`;
+		const el = scrollEl.querySelector<HTMLElement>(selector);
+		if (el) {
+			pinnedToBottom = false;
+			el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+		}
 	}
 
 	function handleScroll(): void {
@@ -400,12 +550,6 @@
 		const m = Math.floor(secs / 60);
 		const s = Math.round(secs % 60);
 		return `${m}m ${s}s`;
-	}
-
-	function shortFile(path: string): string {
-		const parts = path.split('/');
-		if (parts.length <= 2) return path;
-		return `…/${parts.slice(-2).join('/')}`;
 	}
 
 	function copyTurnResponse(turn: Turn): void {
@@ -663,13 +807,51 @@
 		}
 	}
 
+	function handleMarkdownFileLink(filePath: string): void {
+		if (!filePath) return;
+		const cleanPath = filePath.replace(/#L\d+(?:-L?\d+)?$/i, '');
+		let jumped = false;
+		for (let i = turns.length - 1; i >= 0; i--) {
+			const t = turns[i];
+			const changes = buildTurnFileChanges(t);
+			const hit = changes.find(
+				(c) =>
+					c.filePath === cleanPath ||
+					cleanPath.endsWith(`/${c.filePath}`) ||
+					c.filePath.endsWith(`/${cleanPath}`)
+			);
+			if (hit) {
+				void jumpToTurnFileDiff(t.id, hit);
+				jumped = true;
+				break;
+			}
+		}
+		if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+			void navigator.clipboard.writeText(filePath).then(() => {
+				toast(jumped ? `Jumped to diff · copied ${filePath}` : `Copied path: ${filePath}`);
+			});
+		} else if (!jumped) {
+			toast(filePath);
+		}
+	}
+
 	function markdownCopyDelegate(node: HTMLElement): { destroy: () => void } {
-		node.addEventListener('click', handleMarkdownClick);
+		const handler = (ev: MouseEvent) => handleMarkdownClick(ev, handleMarkdownFileLink);
+		node.addEventListener('click', handler);
 		return {
 			destroy() {
-				node.removeEventListener('click', handleMarkdownClick);
+				node.removeEventListener('click', handler);
 			}
 		};
+	}
+
+	function copyFilePath(e: MouseEvent, filePath: string): void {
+		e.stopPropagation();
+		if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+			void navigator.clipboard.writeText(filePath).then(() => {
+				toast(`Copied ${filePath}`);
+			});
+		}
 	}
 </script>
 
@@ -859,7 +1041,7 @@
 			</div>
 		{/if}
 
-		<div class="timeline-stage">
+		<div class="timeline-stage" style:--ws-chat-font-size={`${workspaceStore.chatFontSize}px`}>
 			{#if isScrolledFromTop}
 				<div class="timeline-top-fade" aria-hidden="true"></div>
 			{/if}
@@ -888,7 +1070,8 @@
 						turn.system_note && prevTurn?.approval && prevTurn.approval.status !== 'pending'
 					)}
 					{@const turnSteps = Array.isArray(turn.steps) ? turn.steps : []}
-					{@const turnEditedFiles = Array.isArray(turn.edited_files) ? turn.edited_files : []}
+					{@const turnSegments = buildTurnSegments(turn)}
+					{@const turnFileChanges = buildTurnFileChanges(turn)}
 					{@const showReply = hasRealAssistantReply(turn)}
 					{@const isTurnActive = Boolean(
 						turn.streaming || (turnIdx === turns.length - 1 && thread?.status === 'working')
@@ -1101,23 +1284,27 @@
 							</div>
 						{/if}
 
-						{#if turnSteps.length > 0}
-							<WorkLogFold
-								steps={turnSteps}
-								streaming={isTurnActive}
-								paused={turnPausedForApproval}
-								durationMs={turn.duration_ms}
-								editedFiles={turnEditedFiles}
-							/>
-						{/if}
+						{#each turnSegments as seg (seg.id)}
+							{#if seg.kind === 'steps'}
+								<WorkLogFold
+									steps={seg.steps}
+									streaming={isTurnActive && seg.steps.some((s) => s.status === 'running')}
+									paused={turnPausedForApproval}
+									durationMs={turnSegments.length === 1 ? turn.duration_ms : undefined}
+									focusFileRequest={focusFileRequests[turn.id] ?? null}
+								/>
+							{:else}
+								<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
+								<div class="ws-md">{@html renderAssistantMarkdown(seg.text)}</div>
+							{/if}
+						{/each}
 
-						{#if showReply}
-							<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
-							<div class="ws-md">{@html renderAssistantMarkdown(turn.assistant_md)}</div>
-						{:else if isTurnActive && !turnPausedForApproval}
+						{#if isTurnActive && !turnPausedForApproval && !turnSteps.some((s) => s.status === 'running') && !showReply}
 							<div class="stream-wait">
-								<span class="ws-dot-active"></span>
-								<span>Working</span>
+								<span class="ws-work-bars" aria-hidden="true">
+									<span></span><span></span><span></span>
+								</span>
+								<span class="ws-text-shimmer">Working</span>
 							</div>
 						{/if}
 
@@ -1133,17 +1320,42 @@
 							</div>
 						{/if}
 
-						{#if turnEditedFiles.length > 0}
-							<div class="edited-bar">
-								<span class="edited-label">
-									Updated {turnEditedFiles.length}
-									{turnEditedFiles.length === 1 ? 'file' : 'files'}
+						{#if turnFileChanges.length > 0 && !isTurnActive}
+							<div class="edited-bar" role="region" aria-label="Modified files">
+								<span class="edited-label ws-tabular">
+									{turnFileChanges.length}
+									{turnFileChanges.length === 1 ? 'file' : 'files'} changed
 								</span>
 								<div class="edited-chips">
-									{#each turnEditedFiles as filePath (filePath)}
-										<span class="edited-chip ws-mono" title={filePath}>
-											<Icons name="file" size={12} />
-											<span>{shortFile(filePath)}</span>
+									{#each turnFileChanges as ch (ch.filePath)}
+										<span class="edited-chip-group">
+											<button
+												type="button"
+												class="edited-chip ws-interactive"
+												title={`View inline diff for ${ch.filePath}`}
+												onclick={() => void jumpToTurnFileDiff(turn.id, ch)}
+											>
+												<span class="edited-chip-name ws-mono">{ch.basename}</span>
+												{#if ch.additions > 0 || ch.deletions > 0}
+													<span class="edited-chip-delta ws-mono ws-tabular">
+														{#if ch.additions > 0}
+															<span class="delta-add">+{ch.additions}</span>
+														{/if}
+														{#if ch.deletions > 0}
+															<span class="delta-del">-{ch.deletions}</span>
+														{/if}
+													</span>
+												{/if}
+											</button>
+											<button
+												type="button"
+												class="edited-chip-copy ws-interactive"
+												title={`Copy path ${ch.filePath}`}
+												aria-label={`Copy path ${ch.filePath}`}
+												onclick={(e) => copyFilePath(e, ch.filePath)}
+											>
+												<Icons name="copy" size={11} />
+											</button>
 										</span>
 									{/each}
 								</div>
@@ -1191,9 +1403,15 @@
 										</button>
 										{#if infoTurnId === turn.id}
 											<div class="turn-info-pop" role="dialog" aria-label="Turn details">
-												{#if thread?.model}
+												{#if turn.executed_model || thread?.model}
 													<div class="info-row">
 														<span class="info-k">Model</span>
+														<span class="info-v">{formatModelName(turn.executed_model || thread?.model || '')}</span>
+													</div>
+												{/if}
+												{#if turn.executed_model && thread?.model && turn.executed_model !== thread.model && thread.model.toLowerCase().includes('orchestrator')}
+													<div class="info-row">
+														<span class="info-k">Selected</span>
 														<span class="info-v">{formatModelName(thread.model)}</span>
 													</div>
 												{/if}
@@ -2255,10 +2473,33 @@
 	.ws-md :global(.ws-md-link:hover) {
 		text-decoration-color: currentColor;
 	}
+	.ws-md :global(.ws-md-file-link) {
+		display: inline;
+		padding: 0 3px;
+		border: 0;
+		border-radius: 4px;
+		background: color-mix(in srgb, var(--hk-accent) 9%, transparent);
+		color: var(--hk-accent);
+		font: inherit;
+		font-family: var(--hk-font-mono);
+		font-size: 0.92em;
+		cursor: pointer;
+		text-decoration: underline;
+		text-underline-offset: 3px;
+		text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+	}
+	.ws-md :global(.ws-md-file-link:hover) {
+		background: color-mix(in srgb, var(--hk-accent) 16%, transparent);
+		text-decoration-color: currentColor;
+	}
 	.ws-md :global(.ws-code-block) {
+		position: relative;
 		margin: 10px 0 12px;
 	}
 	.ws-md :global(.ws-code-head) {
+		position: sticky;
+		top: 0;
+		z-index: 2;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
@@ -2266,6 +2507,45 @@
 		padding: 0 8px 0 12px;
 		background: var(--hk-code-bar);
 		border-bottom: 1px solid var(--hk-code-border);
+	}
+	.ws-md :global(.ws-code-foot) {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		height: 30px;
+		padding: 0 8px 0 12px;
+		background: var(--hk-code-bar);
+		border-top: 1px solid var(--hk-code-border);
+	}
+	.ws-md :global(.ws-code-lines) {
+		font-family: var(--hk-font-mono);
+		font-size: var(--ws-text-xs);
+		color: var(--hk-code-muted);
+	}
+	.ws-md {
+		font-size: var(--ws-chat-font-size, var(--ws-text-base));
+	}
+	.edited-chip-group {
+		display: inline-flex;
+		align-items: center;
+		border-radius: var(--ws-radius-sm);
+	}
+	.edited-chip-copy {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 22px;
+		height: 22px;
+		margin-left: 2px;
+		border: 0;
+		border-radius: 4px;
+		background: transparent;
+		color: var(--ws-ink-3);
+		cursor: pointer;
+	}
+	.edited-chip-copy:hover {
+		background: var(--hk-hover);
+		color: var(--ws-ink);
 	}
 	.ws-md :global(.ws-code-lang) {
 		font-family: var(--hk-font-mono);
@@ -2319,36 +2599,66 @@
 		border-bottom: 0;
 	}
 
-	/* Edited files strip */
+	/* Turn-level modified files bar (interactive — jumps directly to inline diff) */
 	.edited-bar {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 8px;
-		padding-top: 2px;
+		padding: 6px 10px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-elevated-bg);
 	}
 
 	.edited-label {
 		font-size: var(--ws-text-sm);
-		color: var(--hk-text-3);
+		color: var(--ws-ink-3);
+		flex: none;
 	}
 
 	.edited-chips {
 		display: flex;
 		flex-wrap: wrap;
 		gap: 6px;
+		min-width: 0;
 	}
 
 	.edited-chip {
 		display: inline-flex;
 		align-items: center;
-		gap: 5px;
+		gap: 6px;
 		height: 24px;
-		padding: 0 7px;
+		padding: 0 8px;
+		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-muted);
-		color: var(--ws-ink-2);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink);
+		font: inherit;
 		font-size: var(--ws-text-xs);
+		cursor: pointer;
+		max-width: 100%;
+	}
+	.edited-chip:hover {
+		border-color: var(--ws-border-strong);
+		background: var(--ws-hover-canvas);
+	}
+	.edited-chip-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.edited-chip-delta {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex: none;
+	}
+	.edited-chip-delta .delta-add {
+		color: var(--ws-diff-add-ink);
+	}
+	.edited-chip-delta .delta-del {
+		color: var(--ws-diff-del-ink);
 	}
 
 	/* Calm Turn Footer (no permanent token/model telemetry wall) */

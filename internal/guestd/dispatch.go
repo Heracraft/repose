@@ -16,6 +16,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd/system"
 	"github.com/heracraft/repose/internal/guestd/trigger"
 	"github.com/heracraft/repose/internal/vsockrpc"
+	"github.com/heracraft/repose/internal/workspaceupdate"
 )
 
 // WindowSaveTimeout bounds repose-tmux-save before the poweroff.
@@ -85,11 +86,16 @@ func (s *Server) handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 	case *guestdv1.Request_Ping:
 		s.relaysSecret.Store(slices.Contains(r.Ping.GetFeatures(), FeatureQuestionSecret))
 		s.relaysConnectors.Store(slices.Contains(r.Ping.GetFeatures(), FeatureConnectors))
-		return ok(&guestdv1.Response_Ping{Ping: &guestdv1.PingResult{
+		res := &guestdv1.PingResult{
 			Version: ProtocolVersion,
 			UptimeS: s.uptimeSeconds(),
 			BootId:  s.bootID,
-		}})
+		}
+		if s.paths.Erofs {
+			res.Features = []string{workspaceupdate.FeatureWorkspaceSwap}
+			res.WorkspaceVersion, res.WorkspaceSha256 = s.workspace.Info()
+		}
+		return ok(&guestdv1.Response_Ping{Ping: res})
 
 	case *guestdv1.Request_Freeze:
 		return empty(s.freeze.Freeze())
@@ -184,6 +190,20 @@ func (s *Server) handle(ctx context.Context, req *guestdv1.Request) *guestdv1.Re
 			return fail(err)
 		}
 		return ok(&guestdv1.Response_Say{Say: res})
+
+	case *guestdv1.Request_StageWorkspaceBinary:
+		res, err := s.workspace.Stage(ctx, r.StageWorkspaceBinary)
+		if err != nil {
+			return fail(err)
+		}
+		return ok(&guestdv1.Response_StageWorkspaceBinary{StageWorkspaceBinary: res})
+
+	case *guestdv1.Request_SwapWorkspaceBinary:
+		res, err := s.workspace.Swap(ctx, r.SwapWorkspaceBinary)
+		if err != nil {
+			return fail(err)
+		}
+		return ok(&guestdv1.Response_SwapWorkspaceBinary{SwapWorkspaceBinary: res})
 
 	default:
 		// An unknown request from a newer hostd. Saying so by code is what
@@ -459,6 +479,10 @@ func assign(resp *guestdv1.Response, result any) {
 		// result, and hostd read the empty state as failed.
 		resp.Result = r
 	case *guestdv1.Response_ApplyMenu:
+		resp.Result = r
+	case *guestdv1.Response_StageWorkspaceBinary:
+		resp.Result = r
+	case *guestdv1.Response_SwapWorkspaceBinary:
 		resp.Result = r
 	}
 }

@@ -276,3 +276,29 @@ func (p Paths) RootMount() string {
 // SwitchLog is where a system activation's output lands (the transient
 // unit writes it, guestd reads it back after the wait, I-148).
 func (p Paths) SwitchLog() string { return p.join("run", "repose", "switch.log") }
+
+// WorkspaceBinary is the installed repose-workspace daemon binary on erofs guests.
+func (p Paths) WorkspaceBinary() string { return p.join("usr", "local", "bin", "repose-workspace") }
+
+// WorkspaceLowerBinary is the read-only erofs lower layer copy of repose-workspace,
+// used for overlayfs-safe rollback without creating a whiteout (DECISIONS I-2096).
+func (p Paths) WorkspaceLowerBinary() string {
+	return p.join("run", "repose", "ro", "usr", "local", "bin", "repose-workspace")
+}
+
+// WorkspaceSocket is the systemd socket-activated Unix socket for repose-workspace.
+func (p Paths) WorkspaceSocket() string {
+	return p.join("run", "repose", "workspace", "workspace.sock")
+}
+
+// WorkspaceBinaryCache caches {ino, size, mtime, version, sha256} on tmpfs so
+// Ping stays under 1 ms without re-hashing the binary (DECISIONS I-2096).
+func (p Paths) WorkspaceBinaryCache() string {
+	return p.join("run", "repose", "workspace-binary.json")
+}
+
+// WorkspaceCgroupProcs is the systemd cgroup process list for repose-workspace.service,
+// used as an old-daemon busyness fallback before supports_drain_signal (DECISIONS I-2096).
+func (p Paths) WorkspaceCgroupProcs() string {
+	return p.join("sys", "fs", "cgroup", "system.slice", "repose-workspace.service", "cgroup.procs")
+}

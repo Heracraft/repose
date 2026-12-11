@@ -121,13 +121,11 @@
 
 	.nav-dot-live {
 		position: absolute;
-		top: -1px;
-		right: -3px;
-		width: 7px;
-		height: 7px;
+		top: 0;
+		right: -2px;
+		width: 5px;
+		height: 5px;
 		border-radius: var(--ws-radius-pill);
 		background: var(--ws-ink);
-		box-shadow: 0 0 0 2px var(--ws-active-halo);
-		animation: ws-pulse 1.8s ease-in-out infinite;
 	}
 </style>

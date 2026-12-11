@@ -338,14 +338,27 @@ func Message(code, name, host string) string {
 // narrowest scope rather than guessing a broad preset. Connectors with one
 // preset (Coolify) or an unknown kind keep Message unchanged.
 func MessageFor(kind Kind, code, name, host string) string {
+	return MessageForEntry(GuestEntry{Kind: kind}, code, name, host)
+}
+
+// MessageForEntry is MessageFor using delivered metadata from e when present
+// and falling back to Lookup(e.Kind) for older APIs (DECISIONS I-2097).
+func MessageForEntry(e GuestEntry, code, name, host string) string {
+	if code == ErrUpstreamUnreachable && host == "" {
+		host = e.DisplayTitle()
+	}
+	if code == ErrConnectorBroken {
+		return BrokenMessageForEntry(e, name, e.Scope)
+	}
 	if code != ErrNoGrant && code != ErrGrantEnded {
 		return Message(code, name, host)
 	}
-	d := Lookup(kind)
-	if d == nil || (len(d.Products) == 0 && len(d.Scopes) <= 1) {
+	narrow := e.NarrowSummary()
+	presets := e.ScopeNames()
+	if len(narrow) == 0 && len(presets) <= 1 {
 		return Message(code, name, host)
 	}
-	help := d.ScopeHelp()
+	help := formatScopeHelp(narrow, presets)
 	if help == "" {
 		return Message(code, name, host)
 	}
@@ -373,17 +386,26 @@ func GitHubRepoMessage(code, name, repo string) string {
 // federated connector has no token to replace, its provider refused its
 // roles (ENG-334). scope names the role when the grant has one.
 func BrokenMessage(kind Kind, name, scope string) string {
-	d := Lookup(kind)
-	if d == nil || d.Method != MethodFederate {
+	return BrokenMessageForEntry(GuestEntry{Kind: kind}, name, scope)
+}
+
+// BrokenMessageForEntry is BrokenMessage using delivered metadata from e when
+// present and falling back to Lookup(e.Kind) for older APIs (DECISIONS I-2097).
+func BrokenMessageForEntry(e GuestEntry, name, scope string) string {
+	if e.EffectiveMethod() != MethodFederate {
 		return Message(ErrConnectorBroken, name, "")
 	}
-	if b := d.NarrowBaseOf(scope); b != "" {
+	title := e.DisplayTitle()
+	if title == "" {
+		return Message(ErrConnectorBroken, name, "")
+	}
+	if b := e.NarrowBaseOf(scope); b != "" {
 		scope = b
 	}
-	if scope != "" && d.HasScope(scope) {
-		return d.Title + " refused the " + name + " connector's " + scope + " role. The account owner can check its trust at " + SettingsURL + "."
+	if scope != "" && e.HasScope(scope) {
+		return title + " refused the " + name + " connector's " + scope + " role. The account owner can check its trust at " + SettingsURL + "."
 	}
-	return d.Title + " refused the " + name + " connector's roles. The account owner can check them at " + SettingsURL + "."
+	return title + " refused the " + name + " connector's roles. The account owner can check them at " + SettingsURL + "."
 }
 
 // OAuthPath reports whether path (the part after /<name> on guestd's

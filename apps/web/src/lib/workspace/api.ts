@@ -51,6 +51,7 @@ import type {
 	ScreenshotCaptureRequest,
 	ScreenshotCaptureResponse,
 	SendMessageRequest,
+	SlashCommandOption,
 	Snapshot,
 	SseStatus,
 	TerminalWindow,
@@ -105,6 +106,7 @@ export function normalizeTurn(turn: Turn): Turn {
 	return {
 		...turn,
 		steps: coerceArray(turn.steps).map(normalizeToolStep),
+		blocks: Array.isArray(turn.blocks) ? turn.blocks : undefined,
 		edited_files: coerceArray(turn.edited_files),
 		attachments: Array.isArray(turn.attachments)
 			? turn.attachments.map(normalizeAttachment)
@@ -680,6 +682,51 @@ export function deleteThread(machine: string, threadId: string): Promise<{ ok: b
 		`/machines/${enc(machine)}/threads/${enc(threadId)}`,
 		{ method: 'DELETE' }
 	);
+}
+
+export async function compactThread(
+	machine: string,
+	threadId: string,
+	instructions?: string
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread?: ThreadDetail } | ThreadDetail>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/compact`,
+		{
+			method: 'POST',
+			body: JSON.stringify(instructions ? { instructions } : {})
+		}
+	);
+	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
+	return { thread: await hydrateHostedThreadDetail(machine, raw) };
+}
+
+export async function runThreadShell(
+	machine: string,
+	threadId: string,
+	command: string
+): Promise<{ thread: ThreadDetail }> {
+	const res = await machineRequest<{ thread?: ThreadDetail } | ThreadDetail>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/shell`,
+		{
+			method: 'POST',
+			body: JSON.stringify({ command })
+		}
+	);
+	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
+	return { thread: await hydrateHostedThreadDetail(machine, raw) };
+}
+
+export async function getCommands(
+	machine: string,
+	worktree?: string
+): Promise<{ commands: SlashCommandOption[] }> {
+	const res = await machineRequest<{ commands?: SlashCommandOption[] }>(
+		machine,
+		withQuery(`/machines/${enc(machine)}/commands`, { worktree })
+	);
+	return { commands: Array.isArray(res.commands) ? res.commands : [] };
 }
 
 export async function rerunTurn(

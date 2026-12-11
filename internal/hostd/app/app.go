@@ -44,6 +44,7 @@ import (
 	"github.com/heracraft/repose/internal/hostd/stream"
 	"github.com/heracraft/repose/internal/hostd/systemd"
 	"github.com/heracraft/repose/internal/hostd/vsockclient"
+	"github.com/heracraft/repose/internal/hostd/workspaceimg"
 	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/obs/instrument"
 )
@@ -443,11 +444,13 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	}
 	m.SetHostInfo(nixOn, o.ImagesDir != "", o.Version)
 	var images *baseimg.Cache
+	var workspaceCache *workspaceimg.Cache
 	if o.ImagesDir != "" {
 		if err := os.MkdirAll(o.ImagesDir, 0o755); err != nil {
 			return fmt.Errorf("images dir: %w", err)
 		}
 		images = &baseimg.Cache{Dir: o.ImagesDir, Arch: hostinfo.Arch(), Store: st, Metrics: m, Log: log}
+		workspaceCache = &workspaceimg.Cache{Dir: filepath.Join(o.ImagesDir, "workspace"), Log: log}
 	}
 	// An owned host's kernel under a hypervisor (the Mac appliance) runs
 	// nested guests: two vCPUs each and no more than the host's together
@@ -502,7 +505,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	}
 	deps := guest.Deps{
 		State: st, LVM: l, Mount: &mount.Real{R: r}, View: view, Net: hnet.NewReal(r), Systemd: sdr, CH: &ch.HTTP{}, Guestd: dialer, Nix: nix,
-		Roots: gcRoots, Images: images, Blob: blob, Stream: &snapshot.Pipeline{R: r, Sandbox: true, ReplayJournal: true}, Emit: d.strm, Metrics: m, Log: log,
+		Roots: gcRoots, Images: images, WorkspaceCache: workspaceCache, Blob: blob, Stream: &snapshot.Pipeline{R: r, Sandbox: true, ReplayJournal: true}, Emit: d.strm, Metrics: m, Log: log,
 		MemInfo: hostinfo.MemInfo, Load1: hostinfo.Load1, CgroupCPUPressure: hostinfo.CgroupCPUPressure, CgroupIOWritten: hostinfo.CgroupIOWritten, StoreStat: hostinfo.StoreStat, ConsoleStart: consoles.start,
 		CgroupCPUUsage: hostinfo.CgroupCPUUsage, SetCgroupCPUMax: hostinfo.SetCgroupCPUMax, CgroupCPUMax: hostinfo.CgroupCPUMax,
 		SystemStopping: systemStopping(r),

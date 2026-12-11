@@ -134,15 +134,16 @@ func (h *Handler) ServeListener(ctx context.Context, ln net.Listener) error {
 }
 
 // answer writes the plain error of proposal §8.3 as {"error", "message"},
-// naming the connector's accepted scopes on no_grant and grant_ended
-// (DECISIONS I-2088).
-func answer(w http.ResponseWriter, kind connectors.Kind, code, name, host string) {
+// naming the connector's accepted scopes on no_grant and grant_ended from
+// delivered metadata (falling back to Lookup for older APIs; DECISIONS I-2088,
+// I-2097).
+func answer(w http.ResponseWriter, e Entry, code, host string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(connectors.HTTPStatus(code))
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
-	_ = enc.Encode(map[string]string{"error": code, "message": connectors.MessageFor(kind, code, name, host)})
+	_ = enc.Encode(map[string]string{"error": code, "message": connectors.MessageForEntry(e.guestEntry(), code, e.Name, host)})
 }
 
 // ServeHTTP is /<name>/<path>, plus HTTP CONNECT for the GitHub multi-org proxy.
@@ -192,7 +193,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) route(w http.ResponseWriter, r *http.Request, e Entry, ended bool, rest string) (string, int) {
 	refuse := func(code string) (string, int) {
 		h.recordFor(e.Name, code)
-		answer(w, connectors.Kind(e.Kind), code, e.Name, "")
+		answer(w, e, code, "")
 		return code, connectors.HTTPStatus(code)
 	}
 	switch {
@@ -416,14 +417,14 @@ func (h *Handler) relay(w http.ResponseWriter, r *http.Request, e Entry, rest st
 	resp, code := h.relayDo(r.Context(), e, r.Method, rest, r.URL.RawQuery, r.Header, body, n, extra)
 	if code != "" {
 		h.recordFor(e.Name, code)
-		answer(w, connectors.Kind(e.Kind), code, e.Name, "")
+		answer(w, e, code, "")
 		return code, connectors.HTTPStatus(code)
 	}
 	defer resp.Body.Close() //nolint:errcheck // read to the end below
 	if resp.StatusCode == http.StatusUnauthorized {
 		// The proxy rewrites a provider 401 itself; this is the backstop.
 		h.recordFor(e.Name, connectors.ErrConnectorBroken)
-		answer(w, connectors.Kind(e.Kind), connectors.ErrConnectorBroken, e.Name, "")
+		answer(w, e, connectors.ErrConnectorBroken, "")
 		return connectors.ErrConnectorBroken, 502
 	}
 	if secondary != "" {
@@ -577,7 +578,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest s
 	tok := strings.TrimSpace(string(token))
 	if err != nil || tok == "" {
 		h.recordFor(e.Name, connectors.ErrGrantPending)
-		answer(w, connectors.Kind(e.Kind), connectors.ErrGrantPending, e.Name, "")
+		answer(w, e, connectors.ErrGrantPending, "")
 		return connectors.ErrGrantPending, 403
 	}
 	target := e.DirectOrigin + rest
@@ -643,7 +644,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest s
 	resp, err := doRequest(sessID)
 	if err != nil {
 		h.recordFor(e.Name, connectors.ErrUpstreamUnreachable)
-		answer(w, connectors.Kind(e.Kind), connectors.ErrUpstreamUnreachable, e.Name, hostOf(e.DirectOrigin))
+		answer(w, e, connectors.ErrUpstreamUnreachable, hostOf(e.DirectOrigin))
 		return connectors.ErrUpstreamUnreachable, 502
 	}
 	// If the cached secondary MCP session expired upstream, drop it, re-init,
@@ -656,7 +657,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest s
 		resp, err = doRequest(sessID)
 		if err != nil {
 			h.recordFor(e.Name, connectors.ErrUpstreamUnreachable)
-			answer(w, connectors.Kind(e.Kind), connectors.ErrUpstreamUnreachable, e.Name, hostOf(e.DirectOrigin))
+			answer(w, e, connectors.ErrUpstreamUnreachable, hostOf(e.DirectOrigin))
 			return connectors.ErrUpstreamUnreachable, 502
 		}
 	}
@@ -670,7 +671,7 @@ func (h *Handler) direct(w http.ResponseWriter, r *http.Request, e Entry, rest s
 			h.reportAuthFailed(e.ID, tok)
 		}
 		h.recordFor(e.Name, connectors.ErrConnectorBroken)
-		answer(w, connectors.Kind(e.Kind), connectors.ErrConnectorBroken, e.Name, "")
+		answer(w, e, connectors.ErrConnectorBroken, "")
 		return "upstream_401", 502
 	}
 	if secondary {

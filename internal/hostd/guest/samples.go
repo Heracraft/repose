@@ -453,6 +453,7 @@ func (m *Manager) CollectSamples(ctx context.Context) *hostdv1.Samples {
 		s.Guests = append(s.Guests, gsm)
 	}
 	unwritten := m.retryConnectors()
+	m.tickWorkspaceSync()
 	if m.d.Metrics != nil {
 		m.d.Metrics.GuestdLost.Set(float64(lost))
 		m.d.Metrics.ConnectorsUnwritten.Set(float64(unwritten))

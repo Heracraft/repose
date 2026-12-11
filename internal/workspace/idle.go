@@ -206,19 +206,61 @@ func (t *IdleTracker) StartIdleWatch(ctx context.Context, cancel context.CancelF
 	}()
 }
 
+// ActiveTurnCount returns the number of active agent turns or pending mid-turn
+// tool approvals in the runner.
+func (r *ThreadRunner) ActiveTurnCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	n := len(r.active)
+	approvals := len(r.toolApprovals)
+	r.mu.Unlock()
+	if approvals > n {
+		n = approvals
+	}
+	if acp := r.agyACP.ActiveTurns(); acp > n {
+		n = acp
+	}
+	return n
+}
+
+// AgyACPActive reports whether any agy ACP turn is currently executing.
+// An idle agy acp server process with zero active turns returns false so
+// zero-restart hot-swap can drain safely while preserving session persistence.
+func (r *ThreadRunner) AgyACPActive() bool {
+	if r == nil || r.agyACP == nil {
+		return false
+	}
+	return r.agyACP.ActiveTurns() > 0
+}
+
 // HasActiveTurns reports whether any agent turn or mid-turn tool approval is
 // currently active in the runner.
 func (r *ThreadRunner) HasActiveTurns() bool {
-	if r == nil {
-		return false
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.active) > 0 || len(r.toolApprovals) > 0
+	return r.ActiveTurnCount() > 0
 }
 
-// HasActiveWork reports whether the server has any connected SSE subscribers
-// or active background agent turns that must prevent idle shutdown.
+// HasBusyWork reports whether the server has any active work that must NOT be
+// interrupted by a hot-swap drain (active agent turns, agy ACP turns, open PTY
+// WebSockets, or open browser WebSockets). Idle SSE clients are excluded
+// because EventSource reconnects automatically.
+func (s *Server) HasBusyWork() bool {
+	if s == nil {
+		return false
+	}
+	if s.runner != nil && (s.runner.ActiveTurnCount() > 0 || s.runner.AgyACPActive()) {
+		return true
+	}
+	if s.ptySessions.Load() > 0 || s.browserSessions.Load() > 0 {
+		return true
+	}
+	return false
+}
+
+// HasActiveWork reports whether the server has any connected SSE subscribers,
+// interactive WebSocket sessions, or active background agent turns that must
+// prevent idle shutdown.
 func (s *Server) HasActiveWork() bool {
 	if s == nil {
 		return false
@@ -226,10 +268,7 @@ func (s *Server) HasActiveWork() bool {
 	if s.broker != nil && s.broker.ClientCount() > 0 {
 		return true
 	}
-	if s.runner != nil && s.runner.HasActiveTurns() {
-		return true
-	}
-	return false
+	return s.HasBusyWork()
 }
 
 // IdleTracker returns the server's request and activity tracker.

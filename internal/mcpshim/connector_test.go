@@ -614,7 +614,7 @@ func TestConnectorShimAWSRoleRefused(t *testing.T) {
 	a.next()
 	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	viewer := &cshim{name: "aws"}
-	viewer.scope.Store("viewer")
+	viewer.entrySnap.Store(connectors.GuestEntry{Kind: connectors.KindAWS, Scope: "viewer"})
 	want := viewer.text(errAWSTrust)
 	call := func(id int) (string, time.Duration) {
 		t0 := time.Now()
@@ -694,5 +694,175 @@ func TestConnectorShimAWSBroken(t *testing.T) {
 	}
 	if connectors.BrokenMessage(connectors.KindCoolify, "coolify", "") != connectors.Message(connectors.ErrConnectorBroken, "coolify", "") {
 		t.Fatal("a token kind's broken text changed")
+	}
+}
+
+// TestConnectorShimDataDrivenUnknownKind verifies that the stdio MCP shim
+// serves a brand-new unknown connector kind end-to-end using only delivered
+// GuestEntry metadata, transitions cleanly from no_grant -> live -> grant_ended
+// with mid-session scope updates, and formats federated broken messages using
+// delivered Title and NarrowReadBase (DECISIONS I-2097).
+func TestConnectorShimDataDrivenUnknownKind(t *testing.T) {
+	if connectors.Lookup("linear") != nil || connectors.Lookup("vault") != nil {
+		t.Fatal("test assumes linear and vault are not built-in kinds")
+	}
+	fastConn(t)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/linear/mcp" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Mcp-Session-Id", "sess-linear-1")
+		switch req["method"] {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"protocolVersion": "2025-06-18",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "linear-mcp", "version": "1.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"tools": []map[string]any{{"name": "list_issues", "description": "List Linear issues", "inputSchema": map[string]any{"type": "object"}}},
+				},
+			})
+		case "tools/call":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "ENG-42: data-driven connectors"}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer up.Close()
+
+	p := testPaths(t)
+	dir := t.TempDir()
+	relayed := true
+	hasMCP := true
+	mkLinear := func(grant, scope string, extra ...connectors.ProductSpec) connectors.GuestEntry {
+		prods := []connectors.ProductSpec{
+			{Name: "issues", Access: []string{"read", "edit"}, Resource: "team", ResourcePattern: `^[a-z0-9-]+$`, ResourceNeeded: true, Fold: true},
+		}
+		prods = append(prods, extra...)
+		return connectors.GuestEntry{
+			ID:           "linear-id-1",
+			Kind:         "linear",
+			Transport:    connectors.TransportRelay,
+			UpstreamMCP:  "https://mcp.linear.app/mcp",
+			Grant:        grant,
+			GrantExpires: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			Scope:        scope,
+			State:        connectors.StateOK,
+			Title:        "Linear",
+			Method:       connectors.MethodMint,
+			Relayed:      &relayed,
+			HasMCP:       &hasMCP,
+			Scopes:       []string{"viewer", "editor"},
+			Products:     prods,
+			Cache: &connectors.MCPCache{
+				ProtocolVersion: "2025-06-18",
+				Tools:           []json.RawMessage{json.RawMessage(`{"name":"list_issues","description":"List Linear issues","inputSchema":{"type":"object"}}`)},
+			},
+		}
+	}
+
+	// 1. Before grant: tools/list answers from cache; tools/call returns no_grant with delivered scope hint.
+	connFile(t, dir, map[string]connectors.GuestEntry{"linear": mkLinear(connectors.GrantNone, "")})
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), up.URL, "linear")
+	a.send(initLine)
+	a.next()
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+	if l := a.next(); !strings.Contains(l, `"list_issues"`) {
+		t.Fatalf("tools/list before grant: %s", l)
+	}
+	a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_issues","arguments":{}}}`)
+	l := a.next()
+	if !strings.Contains(l, `"isError":true`) || !strings.Contains(l, `issues:<read|edit>:<team>`) || !strings.Contains(l, `presets: viewer, editor`) {
+		t.Fatalf("no_grant before grant: %s", l)
+	}
+
+	// 2. Grant arrives mid-session: tools/call reaches mock upstream MCP server with zero restart.
+	connFile(t, dir, map[string]connectors.GuestEntry{"linear": mkLinear(connectors.GrantLive, "issues:read:eng")})
+	deadline := time.Now().Add(5 * time.Second)
+	var gotCall string
+	for id := 10; time.Now().Before(deadline); id++ {
+		a.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_issues","arguments":{}}}`, id))
+		for {
+			line := a.next()
+			if strings.Contains(line, fmt.Sprintf(`"id":%d`, id)) {
+				gotCall = line
+				break
+			}
+		}
+		if strings.Contains(gotCall, "ENG-42: data-driven connectors") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(gotCall, "ENG-42: data-driven connectors") {
+		t.Fatalf("live tools/call for unknown kind failed: %s", gotCall)
+	}
+
+	// 3. Grant ends + new narrow product "cycles" delivered mid-session: grant_ended names cycles!
+	connFile(t, dir, map[string]connectors.GuestEntry{"linear": mkLinear(connectors.GrantNone, "", connectors.ProductSpec{Name: "cycles"})})
+	var gotEnded string
+	deadline = time.Now().Add(5 * time.Second)
+	for id := 40; time.Now().Before(deadline); id++ {
+		a.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"list_issues","arguments":{}}}`, id))
+		for {
+			line := a.next()
+			if strings.Contains(line, fmt.Sprintf(`"id":%d`, id)) {
+				gotEnded = line
+				break
+			}
+		}
+		if strings.Contains(gotEnded, "cycles:<read|edit>") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(gotEnded, "The grant for the linear connector ended.") || !strings.Contains(gotEnded, "cycles:<read|edit>") {
+		t.Fatalf("grant_ended after live scope update: %s", gotEnded)
+	}
+
+	// 4. Unknown federated kind in broken state uses delivered Title + NarrowReadBase.
+	dir2 := t.TempDir()
+	connFile(t, dir2, map[string]connectors.GuestEntry{"vault": {
+		ID:             "vault-id-1",
+		Kind:           "vault",
+		Transport:      connectors.TransportRelay,
+		Grant:          connectors.GrantPending,
+		Scope:          "secrets:read:app",
+		GrantExpires:   time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		State:          connectors.StateBroken,
+		Title:          "HashiCorp Vault",
+		Method:         connectors.MethodFederate,
+		Relayed:        &relayed,
+		Scopes:         []string{"viewer", "editor"},
+		Products:       []connectors.ProductSpec{{Name: "secrets", Resource: "mount", ResourcePattern: `^[a-z0-9-]+$`, ResourceNeeded: true}},
+		NarrowReadBase: "viewer",
+		NarrowEditBase: "editor",
+	}})
+	a2 := startConnShim(t, p, filepath.Join(dir2, "mcp.json"), "http://127.0.0.1:1", "vault")
+	a2.send(initLine)
+	a2.next()
+	a2.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{}}}`)
+	l2 := a2.next()
+	if !strings.Contains(l2, "HashiCorp Vault refused the vault connector's viewer role.") {
+		t.Fatalf("unknown federated broken message: %s", l2)
 	}
 }

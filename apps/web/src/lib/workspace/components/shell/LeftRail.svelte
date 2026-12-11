@@ -417,7 +417,7 @@
 		{#if isNeedsYou}
 			<span class="rail-glyph" aria-hidden="true"><span class="rail-dot-needs"></span></span>
 		{:else if isWorking}
-			<span class="rail-glyph" aria-hidden="true"><span class="ws-dot-active"></span></span>
+			<span class="rail-glyph" aria-hidden="true"><span class="ws-arc-spinner"></span></span>
 		{:else if thread.status === 'error'}
 			<span class="rail-glyph" aria-hidden="true"><span class="ws-dot-err"></span></span>
 		{:else if thread.trigger_origin}
@@ -453,6 +453,12 @@
 
 			{#if opts.showMachineTag && hasMultipleMachines && thread.machine !== workspaceStore.activeMachineSlug}
 				<span class="rail-inline-machine ws-mono">{thread.machine}</span>
+			{/if}
+
+			{#if thread.pinned}
+				<span class="rail-pin-mark" title="Pinned" aria-label="Pinned">
+					<Icons name="pin" size={11} />
+				</span>
 			{/if}
 
 			<span class="rail-time ws-tabular">
@@ -563,7 +569,7 @@
 			class="rail-logo-link"
 			aria-label="Repose workspace home"
 		>
-			<Logo size="sm" mark word />
+			<Logo size="sm" mark word={false} />
 		</a>
 		<div class="rail-brand-actions">
 			<button
@@ -771,23 +777,11 @@
 				{/if}
 			</span>
 
-			<span class="rail-glyph" aria-hidden="true">
-				{#if frozen}
-					<span class="rail-ice"><Snowflake size={12} /></span>
-				{:else if paused}
-					<span class="ws-dot-paused"></span>
-				{:else if stopped}
-					<span class="ws-dot-stopped"></span>
-				{:else if machine.state === 'error'}
-					<span class="ws-dot-err"></span>
-				{:else if machine.state === 'running'}
-					<span class="ws-dot-ok"></span>
-				{:else}
-					<span class="ws-dot-paused"></span>
-				{/if}
-			</span>
-
-			<span class="rail-machine-name">{machine.slug}</span>
+			{#if frozen}
+				<span class="rail-machine-name is-muted">{machine.slug}</span>
+			{:else}
+				<span class="rail-machine-name" class:is-muted={paused || stopped}>{machine.slug}</span>
+			{/if}
 
 			{#if hasPending}
 				<span
@@ -799,7 +793,12 @@
 
 			{#if stateTag}
 				<span class="rail-machine-state" class:is-err={machine.state === 'error'}>
-					{stateTag}
+					{#if frozen}
+						<span class="rail-ice" aria-hidden="true"><Snowflake size={11} /></span>
+					{:else if machine.state === 'error'}
+						<span class="rail-err-glyph" aria-hidden="true"><Icons name="alert" size={11} /></span>
+					{/if}
+					<span class:ws-text-shimmer={stateTag === 'Starting'}>{stateTag}</span>
 				</span>
 			{/if}
 
@@ -1024,7 +1023,7 @@
 					aria-label={`Connection ${workspaceStore.sseStatus}`}
 				>
 					<span
-						class={workspaceStore.sseStatus === 'offline' ? 'ws-dot-err' : 'ws-dot-active'}
+						class={workspaceStore.sseStatus === 'offline' ? 'ws-dot-err' : 'ws-arc-spinner'}
 					></span>
 				</span>
 			{/if}
@@ -1391,21 +1390,30 @@
 		text-overflow: ellipsis;
 	}
 
+	.rail-machine-name.is-muted,
 	.rail-machine-head.is-stopped .rail-machine-name {
 		font-weight: 400;
 		color: var(--ws-ink-2);
 	}
+	.rail-machine-head:hover .rail-machine-name.is-muted,
 	.rail-machine-head.is-stopped:hover .rail-machine-name {
 		color: var(--ws-ink);
 	}
 
 	.rail-machine-state {
 		flex: none;
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		color: var(--ws-ink-3);
 	}
 	.rail-machine-state.is-err {
+		color: var(--hk-err);
+	}
+	.rail-err-glyph {
+		display: inline-flex;
 		color: var(--hk-err);
 	}
 
@@ -1503,6 +1511,19 @@
 		text-overflow: ellipsis;
 	}
 
+	.rail-pin-mark {
+		flex: none;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-3);
+		opacity: 0.78;
+	}
+	.rail-thread.is-active .rail-pin-mark {
+		color: var(--ws-ink-2);
+		opacity: 0.92;
+	}
+
 	.rail-time {
 		flex: none;
 		margin-left: 2px;
@@ -1518,10 +1539,13 @@
 	}
 
 	.rail-thread:hover .rail-time,
+	.rail-thread:hover .rail-pin-mark,
 	.rail-thread:hover .rail-inline-machine,
 	.rail-thread:focus-within .rail-time,
+	.rail-thread:focus-within .rail-pin-mark,
 	.rail-thread:focus-within .rail-inline-machine,
 	.rail-thread.has-menu-open .rail-time,
+	.rail-thread.has-menu-open .rail-pin-mark,
 	.rail-thread.has-menu-open .rail-inline-machine {
 		display: none;
 	}
@@ -1729,9 +1753,9 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 6px;
+		gap: 4px;
 		height: 44px;
-		padding: 0 10px;
+		padding: 0 8px;
 		border-top: 1px solid var(--ws-border-soft);
 		flex: none;
 	}
@@ -1739,9 +1763,9 @@
 	.rail-new-machine {
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
+		gap: 5px;
 		height: 28px;
-		padding: 0 8px;
+		padding: 0 6px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
@@ -1760,21 +1784,21 @@
 	.rail-foot-right {
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
+		gap: 4px;
 		flex: none;
 	}
 
 	.rail-offline {
 		display: inline-flex;
 		align-items: center;
-		padding: 0 4px;
+		padding: 0 2px;
 	}
 
 	.rail-foot-icon {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 28px;
+		width: 26px;
 		height: 28px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
@@ -1792,7 +1816,7 @@
 		align-items: center;
 		gap: 4px;
 		height: 28px;
-		padding: 0 7px;
+		padding: 0 5px;
 		border-radius: var(--ws-radius-sm);
 		color: var(--ws-ink-3);
 		font-size: var(--ws-text-sm);

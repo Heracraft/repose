@@ -204,6 +204,23 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 		// Let terminal receive standard control sequences (Ctrl+D, Ctrl+N, Ctrl+B, Ctrl+Y).
 		if (inTerminal) return;
 
+		// mod+Shift+= / - / 0: Resize conversation text independently of browser zoom.
+		if (e.shiftKey && (code === 'Equal' || key === '+')) {
+			e.preventDefault();
+			workspaceStore.adjustChatFontSize(1);
+			return;
+		}
+		if (e.shiftKey && (code === 'Minus' || key === '_' || key === '-')) {
+			e.preventDefault();
+			workspaceStore.adjustChatFontSize(-1);
+			return;
+		}
+		if (e.shiftKey && (code === 'Digit0' || key === ')')) {
+			e.preventDefault();
+			workspaceStore.resetChatFontSize();
+			return;
+		}
+
 		// mod+\ (primary, browser-safe) or mod+B: Toggle Left Rail.
 		if ((code === 'Backslash' || key === '\\' || key === 'b') && !e.shiftKey) {
 			e.preventDefault();

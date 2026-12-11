@@ -234,8 +234,20 @@ message ConnectorFile { string name = 1; bytes value = 2; }
 // path, a role ARN, an account id), never a rotating credential
 // (DECISIONS I-1860). name is [A-Z][A-Z0-9_]{0,63}.
 message ConnectorEnv { string name = 1; string value = 2; }
+// ConnectorProduct is one narrow-scope product a connector accepts
+// (DECISIONS I-2097), delivered by the api so guestd and repose-hook can
+// validate, format and match narrow scopes for new kinds or newly added
+// products without a guest rebuild.
+message ConnectorProduct {
+  string name = 1;                // [a-z][a-z0-9_-]{0,31}, e.g. "repo", "dns"
+  repeated string access = 2;     // allowed access levels ("read", "edit"); empty defaults to ["read", "edit"]
+  string resource = 3;            // display label, e.g. "owner/repo", "zone"; empty means no resource
+  string resource_pattern = 4;    // RE2 regex checking a resource (Go regexp, linear-time, <= 256 bytes)
+  bool resource_needed = 5;       // true when a resource is required
+  bool fold = 6;                  // true when resource is lowercased before matching and formatting
+}
 // ConnectorDelivery is one connector as one guest gets it (DECISIONS
-// I-1834, I-1846, I-1860; docs/interfaces/grpc-hostd.md "Connectors").
+// I-1834, I-1846, I-1860, I-2097; docs/interfaces/grpc-hostd.md "Connectors").
 // It carries no plaintext of a relayed credential: `sealed` is a child
 // sealed to the connector proxy, which neither hostd nor guestd can open.
 // A minted child or a federation token rides in `files`, which hostd
@@ -243,7 +255,7 @@ message ConnectorEnv { string name = 1; string value = 2; }
 message ConnectorDelivery {
   string name = 1;                // the connector's name, also its MCP server name
   string connector_id = 2;        // uuid
-  string kind = 3;                // coolify|grafana|aws|github|cloudflare|azure|gcp
+  string kind = 3;                // provider kind (e.g. coolify|grafana|aws|github|cloudflare|azure|gcp or future kind)
   string transport = 4;           // relay|direct|local
   string grant = 5;               // none|pending|live
   int64 grant_expires_unix = 6;   // 0 without a live grant
@@ -274,6 +286,19 @@ message ConnectorDelivery {
   // entry for it, and the agent reaches its REST API through the relay.
   // False (and absent from an older api) keeps the entry.
   bool mcp_off = 18;
+  // Data-driven connector metadata (DECISIONS I-2097): carried by the api so
+  // new HTTP/OAuth/MCP connector kinds and newly added scopes or products
+  // work on running machines without rebuilding the guest image. Absent from
+  // an older api, in which case guestd and repose-hook fall back to
+  // compiled-in connectors.Lookup(kind).
+  string title = 19;                       // display name (e.g. "GitHub"); <= 64 bytes
+  string method = 20;                      // relay|mint|federate; empty from older api
+  optional bool relayed = 21;              // true when requests relay through the proxy (incl. relayed local servers)
+  optional bool has_mcp = 22;              // whether the kind exposes an MCP server (combined with mcp_off)
+  repeated string scopes = 23;             // ordered preset scopes, first is default
+  repeated ConnectorProduct products = 24; // structured narrow-scope products, sorted by name
+  string narrow_read_base = 25;            // preset a read-only narrow scope rides on (e.g. "viewer"), or ""
+  string narrow_edit_base = 26;            // preset an edit narrow scope rides on (e.g. "editor"), or ""
 }
 
 message Limits {
@@ -621,7 +646,18 @@ message Command {
     StartAgent start_agent = 33;   // DECISIONS I-1702
     UpdateConnectors update_connectors = 34; // DECISIONS I-1860
     SetUpdateHold set_update_hold = 35; // DECISIONS I-2066
+    SetWorkspaceBinary set_workspace_binary = 36; // DECISIONS I-2096
   }
+}
+
+// SetWorkspaceBinary delivers a signed manifest-workspace.json for
+// zero-restart hot-swap of /usr/local/bin/repose-workspace on awake erofs
+// guests (DECISIONS I-2096). Only sent to hosts advertising "workspace_swap"
+// in Hello.features. Owned hosts honor their update hold unless security is true.
+message SetWorkspaceBinary {
+  bytes manifest_json = 1;
+  bool security = 2;
+  bool allow_downgrade = 3;
 }
 
 // RestartHost parks every running guest, then restarts the machine hostd

@@ -30,10 +30,18 @@ func main() {
 		idleTimeout   = flag.Duration("idle-timeout", -time.Second, "Graceful idle shutdown timeout (default 30m in hosted mode, 0 in local mode)")
 		repoPath      = flag.String("repo", "", "Repository path (auto-detected via repose-checkout or cwd)")
 		uiDir         = flag.String("ui-dir", "", "Optional static UI directory to serve")
+		threadsDir    = flag.String("threads-dir", "", "Optional directory for persisted workspace threads (defaults to ~/.repose/workspace-threads)")
 		demo          = flag.Bool("demo", true, "Enable multi-machine demo fleet overlay alongside real local machine data")
 		mode          = flag.String("mode", "local", "Workspace mode reported by /api/v1/health (local or hosted)")
+		showVersion   = flag.Bool("version", false, "Print version and exit")
+		selfcheck     = flag.Bool("selfcheck", false, "Validate flags and server initialization without binding sockets or mutating disk")
 	)
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("repose-workspace %s\n", version)
+		os.Exit(0)
+	}
 
 	explicit := make(map[string]bool)
 	flag.Visit(func(f *flag.Flag) {
@@ -65,6 +73,29 @@ func main() {
 		os.Exit(1)
 	}
 
+	if *selfcheck {
+		_ = workspace.ResolveIdleTimeout(modeVal, *idleTimeout)
+		srv := workspace.NewServer(workspace.Config{
+			Addr:          *addr,
+			PreviewAddr:   *previewAddr,
+			PreviewOrigin: *previewOrigin,
+			SocketPath:    *socketPath,
+			RepoRoot:      workspace.DetectLocalRepo(*repoPath),
+			UIDir:         *uiDir,
+			Demo:          *demo,
+			Mode:          modeVal,
+			Version:       version,
+			Logger:        logger,
+		})
+		if srv == nil || srv.Handler() == nil {
+			logger.Error("selfcheck failed: nil handler")
+			os.Exit(1)
+		}
+		srv.Close()
+		fmt.Printf("repose-workspace %s ok\n", version)
+		os.Exit(0)
+	}
+
 	// Adopt systemd socket activation first so invalid LISTEN_FDS/LISTEN_PID
 	// fails fast before starting watchers or binding other listeners.
 	var fdListener net.Listener
@@ -85,6 +116,10 @@ func main() {
 	}
 
 	resolvedRepo := workspace.DetectLocalRepo(*repoPath)
+	resolvedThreadsDir := strings.TrimSpace(*threadsDir)
+	if resolvedThreadsDir == "" {
+		resolvedThreadsDir = workspace.DefaultWorkspaceThreadsDir()
+	}
 	srv := workspace.NewServer(workspace.Config{
 		Addr:          *addr,
 		PreviewAddr:   *previewAddr,
@@ -94,8 +129,10 @@ func main() {
 		UIDir:         *uiDir,
 		PrefsPath:     workspace.DefaultWorkspacePrefsPath(),
 		TriggersPath:  workspace.DefaultWorkspaceTriggersPath(),
+		ThreadsDir:    resolvedThreadsDir,
 		Demo:          *demo,
 		Mode:          modeVal,
+		Version:       version,
 		Logger:        logger,
 	})
 
@@ -103,6 +140,10 @@ func main() {
 	defer stop()
 	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
+
+	usr1Ch := make(chan os.Signal, 2)
+	signal.Notify(usr1Ch, syscall.SIGUSR1)
+	defer signal.Stop(usr1Ch)
 
 	srv.StartWatchers(ctx)
 
@@ -192,26 +233,54 @@ func main() {
 			"version", version,
 		)
 		go func() {
-			if err := fds.Serve(fdListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := fds.Serve(fdListener); err != nil && !errors.Is(err, http.ErrServerClosed) && !(srv.IsDraining() && errors.Is(err, net.ErrClosed)) {
 				errCh <- fmt.Errorf("socket-fd server: %w", err)
 			}
 		}()
 	}
 
 	exitCode := 0
-	select {
-	case <-ctx.Done():
-		if idleShutdown.Load() {
-			logger.Info("workspace server idle timeout reached", "idle_timeout_s", int(resolvedIdle.Seconds()))
-		} else {
-			logger.Info("shutting down workspace server")
+	drainShutdown := false
+	for {
+		select {
+		case <-usr1Ch:
+			if srv.HasBusyWork() {
+				logger.Info("drain_refused_busy",
+					"active_turns", srv.ActiveTurnCount(),
+					"pty_sessions", srv.PTYSessions(),
+					"browser_sessions", srv.BrowserSessions(),
+				)
+				continue
+			}
+			logger.Info("draining workspace server for hot-swap", "version", version)
+			srv.SetDraining(true)
+			drainShutdown = true
+			if fdListener != nil {
+				_ = fdListener.Close()
+			}
+			srv.NotifyRestarting()
+			cancel()
+		case <-ctx.Done():
+			if idleShutdown.Load() {
+				logger.Info("workspace server idle timeout reached", "idle_timeout_s", int(resolvedIdle.Seconds()))
+			} else {
+				logger.Info("shutting down workspace server")
+			}
+		case err := <-errCh:
+			logger.Error("server error", "err", err)
+			exitCode = 1
 		}
-	case err := <-errCh:
-		logger.Error("server error", "err", err)
-		exitCode = 1
+		break
 	}
 
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutTimeout := 5 * time.Second
+	if drainShutdown {
+		// Give in-flight read-only HTTP calls (such as cold /agents model
+		// discovery taking 3-6s) room to finish cleanly with 200 OK while
+		// staying strictly below guestd's 10s drain_timeout_s.
+		shutTimeout = 8 * time.Second
+	}
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), shutTimeout)
 	defer shutCancel()
 	for _, hs := range servers {
 		_ = hs.Shutdown(shutCtx)

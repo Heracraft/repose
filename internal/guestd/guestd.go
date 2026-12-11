@@ -36,6 +36,7 @@ import (
 	"github.com/heracraft/repose/internal/guestd/system"
 	"github.com/heracraft/repose/internal/guestd/trigger"
 	"github.com/heracraft/repose/internal/guestd/warn"
+	gworkspace "github.com/heracraft/repose/internal/guestd/workspace"
 	"github.com/heracraft/repose/internal/msglink"
 	"github.com/heracraft/repose/internal/obs"
 	"github.com/heracraft/repose/internal/vsockrpc"
@@ -130,6 +131,10 @@ type Config struct {
 	// SkipReadyProbe makes Ready fire immediately instead of waiting for
 	// sshd. Tests set it; a guest never does.
 	SkipReadyProbe bool
+
+	// Workspace overrides the workspace hot-swap handler (tests). Nil builds
+	// the default handler from Paths and Runner.
+	Workspace *gworkspace.Swapper
 }
 
 // Server is the daemon.
@@ -178,6 +183,9 @@ type Server struct {
 	// the set the api pushes, the receiver on 9227, the runs and their
 	// supervisor.
 	triggers *trigger.Runner
+	// workspace stages, swaps, and rolls back /usr/local/bin/repose-workspace
+	// on erofs guests without restarting the VM (DECISIONS I-2096).
+	workspace *gworkspace.Swapper
 
 	notify  chan *guestdv1.Envelope
 	dropped atomic.Uint64
@@ -256,6 +264,11 @@ func New(cfg Config) (*Server, error) {
 	s.exec = exec.New(paths, runner, log)
 	s.authShare = &authshare.Keeper{Paths: paths, Log: log, Now: cfg.Now, Every: authshare.Interval}
 	s.menu = config.New(paths, runner, cfg.MenuPortWait, log)
+	if cfg.Workspace != nil {
+		s.workspace = cfg.Workspace
+	} else {
+		s.workspace = gworkspace.New(gworkspace.Config{Paths: paths, Runner: runner, Log: log})
+	}
 	s.warn = warn.New(paths, s.Warn, log, cfg.Now)
 	s.warn.OOM = s.WarnOOM
 
@@ -396,10 +409,19 @@ func (s *Server) Run(ctx context.Context) error {
 	// An erofs guest has no store to root (DECISIONS I-1474).
 	if !s.paths.Erofs {
 		go s.system.SyncViewRoots(ctx)
+	} else {
+		go s.workspace.Warm()
 	}
 	go func() {
 		<-ctx.Done()
 		_ = l.Close()
+		s.mu.Lock()
+		c := s.conn
+		s.conn = nil
+		s.mu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
 		if err := s.freeze.Close(); err != nil {
 			s.log.Error("could not thaw at shutdown", "event", "shutdown")
 		}

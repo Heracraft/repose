@@ -77,6 +77,12 @@ func init() {
 				ResourceNeeded: true,
 				Fold:           true,
 			},
+			"actions": {
+				Resource:       "owner/repo",
+				ResourceRe:     githubRepoRe,
+				ResourceNeeded: true,
+				Fold:           true,
+			},
 		},
 		NarrowBase: githubNarrowBase,
 		Inject:     Inject{Header: "Authorization", Format: "Bearer %s"},
@@ -117,9 +123,58 @@ func GitHubScopeBase(scope string) string {
 }
 
 // GitHubPermissionsFor returns the GitHub installation-token permissions
-// map for a preset or narrow GitHub scope.
+// map for a preset or narrow GitHub scope (DECISIONS I-2091). Presets and
+// repo:* scopes keep actions at read so installations that have not
+// approved Actions write keep working; actions:edit:<owner/repo> opts into
+// actions: write.
 func GitHubPermissionsFor(scope string) map[string]string {
-	return GitHubPermissions[GitHubScopeBase(scope)]
+	if base, ok := GitHubPermissions[scope]; ok {
+		return clonePerms(base)
+	}
+	d := Lookup(KindGitHub)
+	if d == nil {
+		return nil
+	}
+	needs, _, ok := d.Narrow(scope)
+	if !ok {
+		return nil
+	}
+	var hasRepoRead, hasRepoEdit, hasActionsEdit bool
+	for _, n := range needs {
+		switch n.Product {
+		case "repo":
+			if n.Access == "edit" {
+				hasRepoEdit = true
+			} else {
+				hasRepoRead = true
+			}
+		case "actions":
+			if n.Access == "edit" {
+				hasActionsEdit = true
+			}
+		}
+	}
+	var perms map[string]string
+	switch {
+	case hasRepoEdit:
+		perms = clonePerms(GitHubPermissions["editor"])
+	case hasRepoRead:
+		perms = clonePerms(GitHubPermissions["viewer"])
+	default:
+		perms = map[string]string{"metadata": "read", "actions": "read"}
+	}
+	if hasActionsEdit {
+		perms["actions"] = "write"
+	}
+	return perms
+}
+
+func clonePerms(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 // GitHubRepositoriesFile is the file a GitHub delivery carries with the

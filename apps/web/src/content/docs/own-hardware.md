@@ -144,10 +144,10 @@ After 5 minutes offline, you get a [notification](/docs/notifications), and anot
 
 <a id="updates"></a>
 
-repose checks for updates every 30 minutes and installs them while machines run.
+repose installs host and Workspace daemon updates while machines run.
 
-- If the new release can't reconnect within 5 minutes, the host rolls back and skips it.
-- To hold updates up to a week, use **Hosts** → **Hold updates…** or `repose host hold NAME --hours 48` (`--clear` or **Resume updates** ends it). Security releases still install.
+- Host checks run every 30 minutes; if a new release can't reconnect within 5 minutes, the host rolls back and skips it.
+- To hold host and Workspace updates up to a week, use **Hosts** → **Hold updates…** or `repose host hold NAME --hours 48` (`--clear` or **Resume updates** ends it). Security releases still install.
 - **Hosts** and `repose host ls` show active holds and refused updates; `repose host ls --json` adds last update details.
 
 ## Snapshots stay on the host

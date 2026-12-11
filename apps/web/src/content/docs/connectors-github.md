@@ -33,6 +33,8 @@ Connecting the app switches your account from your laptop's `gh` login to the ap
 | `editor` | Push code and workflow files, and open and change issues and pull requests |
 | `repo:read:owner/repo` | Read a specific repository (comma-separated to widen across repositories) |
 | `repo:edit:owner/repo` | Push and manage issues/PRs on a specific repository (comma-separated to widen) |
+| `actions:read:owner/repo` | Read Actions workflow runs and logs on a specific repository |
+| `actions:edit:owner/repo` | Trigger, rerun, and cancel Actions workflow runs on a specific repository |
 
 ## What the agents see
 

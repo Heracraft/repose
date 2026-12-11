@@ -1,6 +1,10 @@
 import { SvelteDate } from 'svelte/reactivity';
 import { toast } from 'svelte-sonner';
 import * as api from './api';
+import {
+	findModelVariantGroup,
+	resolveVariantForEffort
+} from './modelVariants';
 import type { EventStreamHandle } from './api';
 import { isMachineReachable, pickDefaultHostedSlug } from './hosted';
 import { workspaceMode } from './mode.svelte';
@@ -31,6 +35,7 @@ import {
 	type PendingApproval,
 	type PreviewTarget,
 	type RailGroupMode,
+	type SlashCommandOption,
 	type SseStatus,
 	type TerminalWindow,
 	type ThreadDetail,
@@ -52,6 +57,10 @@ export interface WorkspaceStoreAPI {
 	readonly activeThreadId: string | undefined;
 	readonly activeThread: ThreadDetail | undefined;
 	readonly agents: AgentOption[];
+	readonly slashCommands: SlashCommandOption[];
+	readonly freshSessionArmed: boolean;
+	readonly alwaysExpandThinking: boolean;
+	readonly chatFontSize: number;
 	readonly draftAgent: AgentKind;
 	readonly draftModel: string;
 	readonly draftEffort: EffortLevel | undefined;
@@ -126,6 +135,14 @@ export interface WorkspaceStoreAPI {
 		attachments?: AttachmentRef[];
 	}): Promise<void>;
 	forkThread(turnIndex: number, machine?: string, threadId?: string): Promise<void>;
+	startSideChat(question: string): Promise<void>;
+	compactThread(instructions?: string): Promise<void>;
+	runShellCommand(command: string): Promise<void>;
+	armFreshSession(): void;
+	clearFreshSession(): void;
+	toggleAlwaysExpandThinking(): boolean;
+	adjustChatFontSize(delta: number): number;
+	resetChatFontSize(): number;
 	rerunTurn(turnIndex: number, text: string, attachments?: AttachmentRef[]): Promise<void>;
 	recallLatestQueued(): Promise<boolean>;
 	approvePlanAndBuild(): Promise<void>;
@@ -325,6 +342,10 @@ function sortThreads(list: ThreadSummary[], activeId?: string): ThreadSummary[] 
 		.filter((t) => t.id === activeId || !isInternalSubagentThread(t))
 		.map(sanitizeThreadSummary)
 		.sort((a, b) => {
+			const aSettled = a.settled || a.bucket === 'settled';
+			const bSettled = b.settled || b.bucket === 'settled';
+			if (aSettled !== bSettled) return aSettled ? 1 : -1;
+			if (!aSettled && a.pinned !== b.pinned) return a.pinned ? -1 : 1;
 			const rankDiff = bucketRank[a.bucket] - bucketRank[b.bucket];
 			if (rankDiff !== 0) return rankDiff;
 			if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -552,6 +573,10 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#activeThreadId = $state<string | undefined>(undefined);
 	#activeThread = $state<ThreadDetail | undefined>(undefined);
 	#agents = $state<AgentOption[]>([]);
+	#slashCommands = $state<SlashCommandOption[]>([]);
+	#freshSessionArmedByKey = $state<Record<string, boolean>>({});
+	#alwaysExpandThinking = $state<boolean>(readBool('expandThinking', false));
+	#chatFontSize = $state<number>(readNum('chatFontPx', 14, 12, 22));
 	#draftAgent = $state<AgentKind | null>(null);
 	#draftModel = $state<string>('');
 	#draftEffort = $state<EffortLevel | undefined>(undefined);
@@ -666,6 +691,58 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return this.#agents;
 	}
 
+	get slashCommands(): SlashCommandOption[] {
+		return this.#slashCommands;
+	}
+
+	get freshSessionArmed(): boolean {
+		if (this.#draftNewThread || !this.#activeThread) return false;
+		const key = `${this.#activeThread.machine}::${this.#activeThread.id}`;
+		return Boolean(this.#freshSessionArmedByKey[key]);
+	}
+
+	get alwaysExpandThinking(): boolean {
+		return this.#alwaysExpandThinking;
+	}
+
+	get chatFontSize(): number {
+		return this.#chatFontSize;
+	}
+
+	toggleAlwaysExpandThinking(): boolean {
+		this.#alwaysExpandThinking = !this.#alwaysExpandThinking;
+		writeStorage('expandThinking', String(this.#alwaysExpandThinking));
+		return this.#alwaysExpandThinking;
+	}
+
+	adjustChatFontSize(delta: number): number {
+		const next = Math.max(12, Math.min(22, this.#chatFontSize + delta));
+		this.#chatFontSize = next;
+		writeStorage('chatFontPx', String(next));
+		return next;
+	}
+
+	resetChatFontSize(): number {
+		this.#chatFontSize = 14;
+		writeStorage('chatFontPx', '14');
+		return 14;
+	}
+
+	armFreshSession(): void {
+		if (this.#draftNewThread || !this.#activeThread) return;
+		const key = `${this.#activeThread.machine}::${this.#activeThread.id}`;
+		this.#freshSessionArmedByKey = { ...this.#freshSessionArmedByKey, [key]: true };
+	}
+
+	clearFreshSession(): void {
+		if (this.#draftNewThread || !this.#activeThread) return;
+		const key = `${this.#activeThread.machine}::${this.#activeThread.id}`;
+		if (!this.#freshSessionArmedByKey[key]) return;
+		const next = { ...this.#freshSessionArmedByKey };
+		delete next[key];
+		this.#freshSessionArmedByKey = next;
+	}
+
 	get draftAgent(): AgentKind {
 		if (
 			this.#draftAgent &&
@@ -730,6 +807,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	get activeEffort(): EffortLevel | undefined {
+		const agentKind = !this.#draftNewThread && this.#activeThread ? this.#activeThread.agent : this.#draftAgent;
+		const modelId = !this.#draftNewThread && this.#activeThread ? this.#activeThread.model : this.#draftModel;
+		const agentOpt = this.#agents.find((a) => a.kind === agentKind);
+		const variantHit = findModelVariantGroup(agentOpt, modelId);
+		if (variantHit?.group.variants && variantHit.effort) {
+			return variantHit.effort;
+		}
 		const levels = this.currentModelOption?.effort_levels;
 		if (!levels || levels.length === 0) return undefined;
 		const threadEff = !this.#draftNewThread ? this.#activeThread?.effort : undefined;
@@ -739,15 +823,35 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	async setEffort(effort: EffortLevel): Promise<void> {
+		const agentKind = !this.#draftNewThread && this.#activeThread ? this.#activeThread.agent : this.#draftAgent;
+		const modelId = !this.#draftNewThread && this.#activeThread ? this.#activeThread.model : this.#draftModel;
+		const agentOpt = this.#agents.find((a) => a.kind === agentKind);
+		const variantHit = findModelVariantGroup(agentOpt, modelId);
+		const variantTarget = variantHit?.group.variants?.[effort];
+
 		this.#draftEffort = effort;
+		if (variantTarget) {
+			this.#draftModel = variantTarget.id;
+		}
 		if (!this.#draftNewThread && this.#activeThread) {
-			const prev = this.#activeThread.effort;
-			this.#activeThread = { ...this.#activeThread, effort };
+			const prevEffort = this.#activeThread.effort;
+			const prevModel = this.#activeThread.model;
+			this.#activeThread = {
+				...this.#activeThread,
+				effort,
+				...(variantTarget ? { model: variantTarget.id } : {})
+			};
 			try {
-				await this.updateThreadSettings({ effort });
+				await this.updateThreadSettings(
+					variantTarget ? { model: variantTarget.id, effort } : { effort }
+				);
 			} catch (err) {
 				if (this.#activeThread) {
-					this.#activeThread = { ...this.#activeThread, effort: prev };
+					this.#activeThread = {
+						...this.#activeThread,
+						effort: prevEffort,
+						model: prevModel
+					};
 				}
 				toast.error(err instanceof Error ? err.message : 'Could not update effort');
 			}
@@ -755,13 +859,24 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 
 	async cycleEffort(): Promise<EffortLevel | null> {
-		const levels = this.currentModelOption?.effort_levels;
+		const agentKind = !this.#draftNewThread && this.#activeThread ? this.#activeThread.agent : this.#draftAgent;
+		const modelId = !this.#draftNewThread && this.#activeThread ? this.#activeThread.model : this.#draftModel;
+		const agentOpt = this.#agents.find((a) => a.kind === agentKind);
+		const variantHit = findModelVariantGroup(agentOpt, modelId);
+		const levels = variantHit?.group.variants
+			? variantHit.group.effortLevels
+			: this.currentModelOption?.effort_levels;
 		if (!levels || levels.length < 2) return null;
-		const cur = this.activeEffort ?? this.currentModelOption?.default_effort ?? levels[0];
+		const cur = this.activeEffort ?? variantHit?.group.defaultEffort ?? this.currentModelOption?.default_effort ?? levels[0];
 		const idx = levels.indexOf(cur);
 		const next = levels[(idx + 1) % levels.length];
+		const resolved = variantHit?.group.variants
+			? resolveVariantForEffort(variantHit.group, next)
+			: null;
 		await this.setEffort(next);
-		toast(`Effort: ${formatEffortLabel(next)}`);
+		const label =
+			(resolved && variantHit?.group.effortLabels[next]) || formatEffortLabel(next);
+		toast(`Effort: ${label}`);
 		return next;
 	}
 
@@ -1765,10 +1880,32 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (!turn) return;
 		if (!Array.isArray(turn.steps)) turn.steps = [];
 		if (!Array.isArray(turn.edited_files)) turn.edited_files = [];
+		if (!Array.isArray(turn.blocks)) {
+			const seeded = [];
+			for (const s of turn.steps) {
+				seeded.push({ kind: 'step' as const, step_id: s.id });
+			}
+			if (turn.assistant_md) {
+				seeded.push({ kind: 'text' as const, text: turn.assistant_md });
+			}
+			turn.blocks = seeded;
+		}
 
 		turn.streaming = true;
 		if (typeof event.delta === 'string' && event.delta.length > 0) {
 			turn.assistant_md = (turn.assistant_md ?? '') + event.delta;
+			const prevBlocks = turn.blocks;
+			const lastBlock = prevBlocks[prevBlocks.length - 1];
+			if (lastBlock && lastBlock.kind === 'text') {
+				const nextBlocks = [...prevBlocks];
+				nextBlocks[nextBlocks.length - 1] = {
+					...lastBlock,
+					text: (lastBlock.text ?? '') + event.delta
+				};
+				turn.blocks = nextBlocks;
+			} else {
+				turn.blocks = [...prevBlocks, { kind: 'text', text: event.delta }];
+			}
 		}
 		if (event.step) {
 			const incoming: ToolStep = api.normalizeToolStep(event.step);
@@ -1799,6 +1936,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 					turn.steps = nextSteps;
 				} else {
 					turn.steps = [...turn.steps, incoming];
+					turn.blocks = [...turn.blocks, { kind: 'step', step_id: incoming.id }];
 				}
 			}
 			if (
@@ -2005,8 +2143,19 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			return fallback;
 		};
 
-		const [agentsRes, gitRes, portsRes, govRes, termsRes, prefsRes] = await Promise.all([
+		const commandsPromise = api
+			.getCommands(machine, worktree)
+			.then((res) => {
+				if (seq === this.#machineLoadSeq && machine === this.#activeMachineSlug) {
+					this.#slashCommands = res.commands;
+				}
+				return res;
+			})
+			.catch(() => ({ commands: [] as SlashCommandOption[] }));
+
+		const [agentsRes, commandsRes, gitRes, portsRes, govRes, termsRes, prefsRes] = await Promise.all([
 			api.getAgents(machine).catch(captureUnavailable(undefined)),
+			commandsPromise,
 			api.getGitState(machine, worktree).catch(captureUnavailable(undefined)),
 			api.getPorts(machine).catch(captureUnavailable({ ports: [] as ListeningPort[] })),
 			api.getGovernance(machine).catch(() => undefined),
@@ -2033,6 +2182,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (agentsRes) {
 			this.#agents = agentsRes.agents;
 		}
+		this.#slashCommands = commandsRes.commands;
 		this.#gitState = gitRes;
 		this.#applyPorts(portsRes.ports);
 		this.#governance = govRes;
@@ -2335,6 +2485,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		const machine = this.#activeThread.machine;
 		const threadId = this.#activeThread.id;
 		const targetDraftKey = `${machine}::${threadId}`;
+		const freshSession = Boolean(this.#freshSessionArmedByKey[targetDraftKey]);
 		const mode =
 			opts?.mode ?? (this.#activeThread.status === 'working' ? 'queue' : 'send');
 
@@ -2348,11 +2499,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				mentions: opts?.mentions,
 				attachments: attachments.length > 0 ? attachments : undefined,
 				approve_plan: opts?.approve_plan,
-				next_access_mode: opts?.next_access_mode
+				next_access_mode: opts?.next_access_mode,
+				fresh_session: freshSession || undefined
 			});
 			this.#activeThread = thread;
 			this.#upsertThreadSummary(extractSummary(thread));
 			this.#clearDraftKey(targetDraftKey);
+			if (freshSession) {
+				const next = { ...this.#freshSessionArmedByKey };
+				delete next[targetDraftKey];
+				this.#freshSessionArmedByKey = next;
+			}
 		} catch (err) {
 			if (!this.#noteGuestError(machine, err)) {
 				throw err;
@@ -2544,6 +2701,86 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		}
 		toast.success('Branched thread');
 		this.#composerFocusNonce += 1;
+	}
+
+	async startSideChat(question: string): Promise<void> {
+		const trimmed = question.trim();
+		if (!trimmed) return;
+		if (!this.#activeThread || this.#draftNewThread || this.#activeThread.turns.length === 0) {
+			toast.error('Start a conversation before using /side');
+			return;
+		}
+		const targetMachine = this.#activeThread.machine;
+		const targetId = this.#activeThread.id;
+		const latestIdx = this.#activeThread.turns.length - 1;
+		const { thread } = await api.forkThread(targetMachine, targetId, {
+			turn_index: latestIdx
+		});
+		this.#draftNewThread = false;
+		this.#findInThreadOpen = false;
+		this.#activeMachineSlug = thread.machine;
+		this.#activeThreadId = thread.id;
+		this.#activeThread = thread;
+		this.#upsertThreadSummary(extractSummary(thread));
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+		}
+		await this.sendMessage(trimmed, { mode: 'send' });
+	}
+
+	async compactThread(instructions?: string): Promise<void> {
+		if (!this.#activeThread || this.#draftNewThread) {
+			toast.error('No active thread to compact');
+			return;
+		}
+		if (this.#activeThread.status === 'working') {
+			toast.error('Cannot compact while a turn is running');
+			return;
+		}
+		if (this.#activeThread.turns.length === 0) {
+			toast.error('Nothing to compact yet');
+			return;
+		}
+		const { machine, id } = this.#activeThread;
+		const { thread } = await api.compactThread(machine, id, instructions?.trim() || undefined);
+		this.#activeThread = thread;
+		this.#upsertThreadSummary(extractSummary(thread));
+		if (thread.status !== 'working') {
+			toast.success('Context compacted');
+		}
+	}
+
+	async runShellCommand(command: string): Promise<void> {
+		const cmd = command.trim();
+		if (!cmd) return;
+		if (this.#sendingMessage) return;
+		this.#sendingMessage = true;
+		try {
+			let machine = this.#activeThread?.machine ?? this.#activeMachineSlug;
+			let threadId = !this.#draftNewThread ? this.#activeThread?.id : undefined;
+			if (!machine) return;
+			await this.#ensureHostedMachineAwake(machine);
+			if (!threadId) {
+				const { thread: created } = await api.createThread(machine, {
+					agent: this.draftAgent,
+					model: this.draftModel,
+					effort: this.draftEffort,
+					worktree: this.#activeWorktreeOverride || this.#gitState?.active_worktree || undefined,
+					title: `! ${cmd.slice(0, 48)}`
+				});
+				this.#draftNewThread = false;
+				this.#activeThreadId = created.id;
+				this.#activeThread = created;
+				this.#upsertThreadSummary(extractSummary(created));
+				threadId = created.id;
+			}
+			const { thread } = await api.runThreadShell(machine, threadId, cmd);
+			this.#activeThread = thread;
+			this.#upsertThreadSummary(extractSummary(thread));
+			this.#clearDraftKey(`${machine}::${threadId}`);
+		} finally {
+			this.#sendingMessage = false;
+		}
 	}
 
 	async renameThread(title: string, machine?: string, threadId?: string): Promise<void> {

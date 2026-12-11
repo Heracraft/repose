@@ -156,7 +156,6 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		0 4px 16px rgba(17, 17, 19, 0.08),
 		0 0 0 1px rgba(17, 17, 19, 0.07);
 	--hk-busy: #111113;
-	--hk-busy-halo: rgba(17, 17, 19, 0.16);
 
 	/* Strict 2-Signal Color Discipline (Light):
 	   Pure neutrals everywhere; Repose Blue (#1D4ED8) strictly for links/focus;
@@ -166,7 +165,6 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--hk-ok-wash: rgba(17, 17, 19, 0.05);
 	--hk-ice-ink: var(--ws-ink-2);
 	--ws-active-dot: var(--ws-ink);
-	--ws-active-halo: rgba(17, 17, 19, 0.16);
 	--ws-webhook: var(--ws-ink-2);
 	--ws-webhook-wash: #f2f4f7;
 	--ws-warn-bg: #fffbeb;
@@ -303,14 +301,12 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 			0 0 0 1px rgb(255 255 255 / 0.08),
 			0 12px 32px -8px rgb(0 0 0 / 0.6);
 		--hk-busy: #e4e4e7;
-		--hk-busy-halo: rgb(244 244 245 / 0.22);
 
 		--hk-ok: var(--ws-ink);
 		--hk-ok-dot: var(--ws-ink);
 		--hk-ok-wash: rgb(255 255 255 / 0.08);
 		--hk-ice-ink: var(--ws-ink-2);
 		--ws-active-dot: var(--ws-ink);
-		--ws-active-halo: rgb(244 244 245 / 0.22);
 		--ws-webhook: var(--ws-ink-2);
 		--ws-webhook-wash: rgb(255 255 255 / 0.07);
 		--ws-warn-bg: rgba(245, 158, 11, 0.08);
@@ -422,14 +418,12 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		0 0 0 1px rgb(255 255 255 / 0.08),
 		0 12px 32px -8px rgb(0 0 0 / 0.6);
 	--hk-busy: #e4e4e7;
-	--hk-busy-halo: rgb(244 244 245 / 0.22);
 
 	--hk-ok: var(--ws-ink);
 	--hk-ok-dot: var(--ws-ink);
 	--hk-ok-wash: rgb(255 255 255 / 0.08);
 	--hk-ice-ink: var(--ws-ink-2);
 	--ws-active-dot: var(--ws-ink);
-	--ws-active-halo: rgb(244 244 245 / 0.22);
 	--ws-webhook: var(--ws-ink-2);
 	--ws-webhook-wash: rgb(255 255 255 / 0.07);
 	--ws-warn-bg: rgba(245, 158, 11, 0.08);
@@ -908,57 +902,7 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	background: var(--ws-border-strong);
 }
 
-/* ---------- Status Dots & Helpers ---------- */
-
-@keyframes ws-pulse {
-	0%,
-	100% {
-		opacity: 1;
-		transform: scale(1);
-	}
-	50% {
-		opacity: 0.4;
-		transform: scale(0.88);
-	}
-}
-
-.ws-root .ws-dot-active {
-	display: inline-block;
-	width: 7px;
-	height: 7px;
-	border-radius: 999px;
-	background: var(--ws-ink);
-	box-shadow: 0 0 0 2.5px var(--ws-active-halo);
-	flex: none;
-	animation: ws-pulse 1.8s ease-in-out infinite;
-}
-
-.ws-root .ws-dot-warn {
-	display: inline-block;
-	width: 7px;
-	height: 7px;
-	border-radius: 999px;
-	background: var(--hk-warn-dot);
-	flex: none;
-}
-
-.ws-root .ws-dot-ok {
-	display: inline-block;
-	width: 7px;
-	height: 7px;
-	border-radius: 999px;
-	background: var(--ws-ink);
-	flex: none;
-}
-
-.ws-root .ws-dot-err {
-	display: inline-block;
-	width: 7px;
-	height: 7px;
-	border-radius: 999px;
-	background: var(--hk-err-dot);
-	flex: none;
-}
+/* ---------- Activity & Status Indicators (Non-Universal, Zero Pulsing Halos) ---------- */
 
 @keyframes ws-spin {
 	to {
@@ -970,15 +914,141 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	animation: ws-spin 0.75s linear infinite;
 }
 
+/* 1. Hairline partial-arc spinner: compact list rows, inline captures, reconnects. */
+.ws-root .ws-arc-spinner {
+	display: inline-block;
+	width: 11px;
+	height: 11px;
+	border-radius: 999px;
+	border: 1.5px solid var(--ws-border-strong);
+	border-top-color: var(--ws-ink);
+	box-sizing: border-box;
+	flex: none;
+	animation: ws-spin 0.8s linear infinite;
+}
+
+/* 2. Living-text shimmer: conversation tool-group headers and active sub-tool labels. */
+@keyframes ws-shimmer {
+	0% {
+		background-position: 100% 0;
+	}
+	100% {
+		background-position: -100% 0;
+	}
+}
+
+.ws-root .ws-text-shimmer {
+	display: inline-block;
+	background: linear-gradient(
+		100deg,
+		var(--ws-ink-3) 0%,
+		var(--ws-ink-3) 36%,
+		var(--ws-ink) 50%,
+		var(--ws-ink-3) 64%,
+		var(--ws-ink-3) 100%
+	);
+	background-size: 240% 100%;
+	background-position: 100% 0;
+	-webkit-background-clip: text;
+	background-clip: text;
+	-webkit-text-fill-color: transparent;
+	animation: ws-shimmer 2.1s linear infinite;
+}
+
+/* 3. Stepped cadence bars: turn-level Working footer (distinct from list spinners & shimmers). */
+@keyframes ws-bar-cadence {
+	0%,
+	100% {
+		transform: scaleY(0.38);
+		opacity: 0.42;
+	}
+	45% {
+		transform: scaleY(1);
+		opacity: 0.95;
+	}
+}
+
+.ws-root .ws-work-bars {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	height: 11px;
+	flex: none;
+}
+
+.ws-root .ws-work-bars > span {
+	display: block;
+	width: 1.5px;
+	height: 10px;
+	border-radius: 1px;
+	background: var(--ws-ink-2);
+	transform-origin: center;
+	animation: ws-bar-cadence 1.05s ease-in-out infinite;
+}
+
+.ws-root .ws-work-bars > span:nth-child(2) {
+	animation-delay: 160ms;
+}
+
+.ws-root .ws-work-bars > span:nth-child(3) {
+	animation-delay: 320ms;
+}
+
+/* Static semantic dots — strictly non-animated, reserved for exceptions & explicit state. */
+.ws-root .ws-dot-warn {
+	display: inline-block;
+	width: 6px;
+	height: 6px;
+	border-radius: 999px;
+	background: var(--hk-warn-dot);
+	flex: none;
+}
+
+.ws-root .ws-dot-ok {
+	display: inline-block;
+	width: 6px;
+	height: 6px;
+	border-radius: 999px;
+	background: var(--ws-ink);
+	flex: none;
+}
+
+.ws-root .ws-dot-err {
+	display: inline-block;
+	width: 6px;
+	height: 6px;
+	border-radius: 999px;
+	background: var(--hk-err-dot);
+	flex: none;
+}
+
 .ws-root .ws-dot-paused {
 	display: inline-block;
-	width: 7px;
-	height: 7px;
+	width: 6px;
+	height: 6px;
 	border-radius: 999px;
 	background: transparent;
 	border: 1.5px solid var(--ws-ink-3);
 	box-sizing: border-box;
 	flex: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.ws-root .ws-arc-spinner,
+	.ws-root .ws-spin {
+		animation: none;
+	}
+	.ws-root .ws-text-shimmer {
+		animation: none;
+		background: none;
+		-webkit-text-fill-color: var(--ws-ink-2);
+		color: var(--ws-ink-2);
+	}
+	.ws-root .ws-work-bars > span {
+		animation: none;
+		transform: scaleY(0.7);
+		opacity: 0.7;
+	}
 }
 
 /* ---------- Toggle Switches (Consistent Figure-Ground in Light & Dark) ---------- */

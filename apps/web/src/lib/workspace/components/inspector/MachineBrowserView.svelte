@@ -451,7 +451,7 @@
 						onclick={() => void askAgentAboutBrowser()}
 					>
 						{#if capturing}
-							<span class="ws-dot-active" aria-hidden="true"></span>
+							<span class="ws-arc-spinner" aria-hidden="true"></span>
 							<span>Capturing…</span>
 						{:else}
 							<Icons name="camera" size={13} />

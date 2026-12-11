@@ -142,17 +142,32 @@ type ToolStep struct {
 	ID             string     `json:"id"`
 	Kind           string     `json:"kind"` // read | edit | write | bash | search | browser | grant | think | subagent | other
 	Label          string     `json:"label"`
+	Summary        string     `json:"summary,omitempty"`
+	Command        string     `json:"command,omitempty"`
 	Detail         string     `json:"detail,omitempty"`
 	FilePath       string     `json:"file_path,omitempty"`
+	StartLine      int        `json:"start_line,omitempty"`
+	EndLine        int        `json:"end_line,omitempty"`
 	OldString      string     `json:"old_string,omitempty"`
 	NewString      string     `json:"new_string,omitempty"`
 	Output         string     `json:"output,omitempty"`
+	ExitCode       *int       `json:"exit_code,omitempty"`
+	ErrorMsg       string     `json:"error_msg,omitempty"`
 	Status         string     `json:"status"`
 	DurationMs     int64      `json:"duration_ms,omitempty"`
 	SubagentID     string     `json:"subagent_id,omitempty"`
 	SubagentRole   string     `json:"subagent_role,omitempty"`
 	SubagentStatus string     `json:"subagent_status,omitempty"`
 	Substeps       []ToolStep `json:"substeps,omitempty"`
+}
+
+// TurnBlock records the chronological interleaving of assistant prose and tool
+// steps within a single turn. Step blocks reference Turn.Steps by StepID so
+// step updates never duplicate payloads across REST, SSE, or disk persistence.
+type TurnBlock struct {
+	Kind   string `json:"kind"` // "text" | "step"
+	Text   string `json:"text,omitempty"`
+	StepID string `json:"step_id,omitempty"`
 }
 
 type Turn struct {
@@ -163,6 +178,7 @@ type Turn struct {
 	CreatedAt     string           `json:"created_at"`
 	DurationMs    int64            `json:"duration_ms,omitempty"`
 	Steps         []ToolStep       `json:"steps"`
+	Blocks        []TurnBlock      `json:"blocks,omitempty"`
 	AssistantMD   string           `json:"assistant_md"`
 	Streaming     bool             `json:"streaming"`
 	EditedFiles   []string         `json:"edited_files"`
@@ -172,6 +188,7 @@ type Turn struct {
 	PlanApproved  bool             `json:"plan_approved,omitempty"`
 	ContextTokens int64            `json:"context_tokens"`
 	OutputTokens  int64            `json:"output_tokens"`
+	ExecutedModel string           `json:"executed_model,omitempty"`
 	Approval      *PendingApproval `json:"approval,omitempty"`
 }
 
@@ -393,10 +410,18 @@ type AgentOption struct {
 }
 
 type HealthResponse struct {
-	OK            bool   `json:"ok"`
-	Mode          string `json:"mode"`
-	LocalMachine  string `json:"local_machine"`
-	PreviewOrigin string `json:"preview_origin"`
+	OK                  bool   `json:"ok"`
+	Mode                string `json:"mode"`
+	Version             string `json:"version"`
+	LocalMachine        string `json:"local_machine"`
+	PreviewOrigin       string `json:"preview_origin"`
+	ActiveTurns         int    `json:"active_turns"`
+	AgyACPActive        bool   `json:"agy_acp_active"`
+	SSEClients          int    `json:"sse_clients"`
+	PTYSessions         int64  `json:"pty_sessions"`
+	BrowserSessions     int64  `json:"browser_sessions"`
+	Draining            bool   `json:"draining"`
+	SupportsDrainSignal bool   `json:"supports_drain_signal"`
 }
 
 type FleetResponse struct {
@@ -472,6 +497,23 @@ type SendMessageRequest struct {
 	Attachments    []AttachmentRef `json:"attachments,omitempty"`
 	ApprovePlan    bool            `json:"approve_plan,omitempty"`
 	NextAccessMode AccessMode      `json:"next_access_mode,omitempty"`
+	FreshSession   bool            `json:"fresh_session,omitempty"`
+}
+
+type CompactThreadRequest struct {
+	Instructions string `json:"instructions,omitempty"`
+}
+
+type RunShellRequest struct {
+	Command string `json:"command"`
+}
+
+type SlashCommandOption struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Category    string `json:"category,omitempty"`
+	Source      string `json:"source,omitempty"`
+	ArgHint     string `json:"arg_hint,omitempty"`
 }
 
 type RerunTurnRequest struct {

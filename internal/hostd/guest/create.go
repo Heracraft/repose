@@ -502,6 +502,10 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	// A volume grown while the guest was stopped is filled out now.
 	m.wg.Add(1)
 	go m.growFsAfterBoot(g.GuestID)
+	// Reconcile the workspace binary after boot reaches running (DECISIONS I-2096).
+	if erofs {
+		m.enqueueWorkspaceReconcile(g.GuestID)
+	}
 	done := m.d.Now()
 	// SetupMs is the set-up phase as deliver measured it, not what is
 	// left of the delivery after the registration: since I-1408 the ssh
@@ -980,6 +984,7 @@ type monitor struct {
 
 	mu      sync.Mutex
 	sess    vsockclient.Session
+	ping    *guestdv1.PingResult
 	ready   chan struct{}
 	readyOK bool
 	lostAt  time.Time
@@ -1294,8 +1299,10 @@ func (mon *monitor) run() {
 			go func() {
 				pctx, pcancel := context.WithTimeout(mon.ctx, 10*time.Second)
 				defer pcancel()
-				if _, err := s.Ping(pctx); err == nil {
+				if p, err := s.Ping(pctx); err == nil {
+					mon.setPing(p)
 					mon.markReady()
+					m.enqueueWorkspaceReconcile(mon.g.GuestID)
 				}
 			}()
 		case n, ok := <-notes:
@@ -1416,6 +1423,9 @@ func (mon *monitor) handleNotify(n *guestdv1.Notify) {
 		ev.AgentId = cleanAgentID(ae.AgentId)
 		m.log(mon.g).Info("agent event", "event", "agent_event", "agent", ev.Agent, "kind", ev.Kind)
 		m.emitGuestEvent(&hostdv1.Event_AgentEvent{AgentEvent: ev})
+		if ev.Kind == "completed" {
+			m.pokeWorkspaceRetry(mon.g.GuestID)
+		}
 	case *guestdv1.Notify_Question:
 		q := v.Question
 		aq, ok := cleanQuestion(mon.g.GuestID, q.QuestionId, q.Agent, q.TmuxWindow, q.Text, q.Options, q.TimeoutS, q.State, q.Reason, q.Secret)
@@ -1433,7 +1443,11 @@ func (mon *monitor) handleNotify(n *guestdv1.Notify) {
 		m.log(mon.g).Info("agent question", "event", "agent_question", "agent", aq.Agent, "question_id", aq.QuestionId, "state", aq.State, "reason", aq.Reason, "text_bytes", len(q.Text))
 		m.emitGuestEvent(&hostdv1.Event_AgentQuestion{AgentQuestion: aq})
 	case *guestdv1.Notify_AgentState:
-		m.log(mon.g).Debug("agent state", "event", "agent_state", "agent", cleanToken(v.AgentState.Agent, capAgent), "state", cleanToken(v.AgentState.State, capAgent))
+		st := cleanToken(v.AgentState.State, capAgent)
+		m.log(mon.g).Debug("agent state", "event", "agent_state", "agent", cleanToken(v.AgentState.Agent, capAgent), "state", st)
+		if st == "idle" {
+			m.pokeWorkspaceRetry(mon.g.GuestID)
+		}
 	case *guestdv1.Notify_TriggerRun:
 		tr, ok := cleanTriggerRun(mon.g.GuestID, v.TriggerRun)
 		if !ok {

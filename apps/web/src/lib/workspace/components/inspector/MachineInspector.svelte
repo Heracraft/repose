@@ -73,6 +73,17 @@
 	const webhooks = $derived(gov?.webhooks ?? []);
 	const triggers = $derived(gov?.triggers ?? []);
 	const scheduleTriggers = $derived(triggers.filter((t) => t.kind === 'schedule'));
+	let schedFilter = $state<'all' | 'failing' | 'active' | 'paused'>('all');
+	const failingScheduleCount = $derived(
+		scheduleTriggers.filter((t) => t.last_run?.status === 'error').length
+	);
+	const activeScheduleCount = $derived(scheduleTriggers.filter((t) => t.enabled).length);
+	const filteredScheduleTriggers = $derived.by(() => {
+		if (schedFilter === 'failing') return scheduleTriggers.filter((t) => t.last_run?.status === 'error');
+		if (schedFilter === 'active') return scheduleTriggers.filter((t) => t.enabled);
+		if (schedFilter === 'paused') return scheduleTriggers.filter((t) => !t.enabled);
+		return scheduleTriggers;
+	});
 	const webhookTriggers = $derived(triggers.filter((t) => t.kind === 'webhook'));
 	const snapshots = $derived(gov?.snapshots ?? []);
 
@@ -1457,8 +1468,46 @@
 				{#if scheduleTriggers.length === 0}
 					<p class="mi-empty-line">No schedules configured</p>
 				{:else}
+					<div class="mi-sched-filters" role="group" aria-label="Filter schedules">
+						<button
+							type="button"
+							class="mi-filter-chip ws-interactive"
+							class:is-active={schedFilter === 'all'}
+							onclick={() => (schedFilter = 'all')}
+						>
+							All <span class="ws-tabular">{scheduleTriggers.length}</span>
+						</button>
+						<button
+							type="button"
+							class="mi-filter-chip ws-interactive"
+							class:is-active={schedFilter === 'active'}
+							onclick={() => (schedFilter = 'active')}
+						>
+							Active <span class="ws-tabular">{activeScheduleCount}</span>
+						</button>
+						{#if failingScheduleCount > 0}
+							<button
+								type="button"
+								class="mi-filter-chip mi-filter-chip--err ws-interactive"
+								class:is-active={schedFilter === 'failing'}
+								onclick={() => (schedFilter = 'failing')}
+							>
+								Failing <span class="ws-tabular">{failingScheduleCount}</span>
+							</button>
+						{/if}
+						{#if scheduleTriggers.length > activeScheduleCount}
+							<button
+								type="button"
+								class="mi-filter-chip ws-interactive"
+								class:is-active={schedFilter === 'paused'}
+								onclick={() => (schedFilter = 'paused')}
+							>
+								Paused <span class="ws-tabular">{scheduleTriggers.length - activeScheduleCount}</span>
+							</button>
+						{/if}
+					</div>
 					<div class="mi-flat-list">
-						{#each scheduleTriggers as trig (trig.id)}
+						{#each filteredScheduleTriggers as trig (trig.id)}
 							{@const enabled = trig.enabled}
 							{@const isMenuOpen = schedMenuFor === trig.id}
 							<div class="mi-flat-row">
@@ -2458,6 +2507,48 @@
 	}
 
 	/* Flat Hairline Lists (One Surface Rule — Zero Nested Boxes) */
+	.mi-sched-filters {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 6px;
+		margin: 4px 0 8px;
+	}
+
+	.mi-filter-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 26px;
+		padding: 0 9px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-pill);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.mi-filter-chip:hover {
+		background: var(--hk-hover);
+		color: var(--ws-ink);
+	}
+	.mi-filter-chip.is-active {
+		border-color: var(--ws-ink);
+		background: var(--ws-ink);
+		color: var(--ws-bg);
+	}
+	.mi-filter-chip--err {
+		color: var(--hk-err);
+		border-color: color-mix(in srgb, var(--hk-err) 30%, transparent);
+	}
+	.mi-filter-chip--err.is-active {
+		border-color: var(--hk-err);
+		background: var(--hk-err);
+		color: #fff;
+	}
+
 	.mi-flat-list {
 		display: flex;
 		flex-direction: column;

@@ -2141,7 +2141,11 @@ func (m *Manager) RestoreHeld(ctx context.Context) (bool, error) {
 	m.held = nil
 	m.mu.Unlock()
 	m.d.Log.Info("restoring held parked guests", "event", "guest_unpark", "images", n)
-	return true, m.Reconcile(ctx)
+	err := m.Reconcile(ctx)
+	if err == nil {
+		m.fanOutWorkspaceSync()
+	}
+	return true, err
 }
 
 // HeldGuests is how many parked guests wait for CanRestore.

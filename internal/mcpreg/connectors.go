@@ -154,24 +154,22 @@ func ConnectorState(e connectors.GuestEntry) string {
 }
 
 func connectorRelayed(e connectors.GuestEntry) bool {
-	if e.Transport == connectors.TransportRelay {
-		return true
-	}
-	d := connectors.Lookup(e.Kind)
-	return d != nil && d.Relayed
+	return e.IsRelayed()
 }
 
-// fillConnectorStatus populates a connector row's kind, live scope, and
-// accepted preset and narrow scopes (DECISIONS I-2088).
+// fillConnectorStatus populates a connector row's kind, title, live scope,
+// and accepted preset and narrow scopes from delivered metadata (falling back
+// to Lookup for older APIs; DECISIONS I-2088, I-2097).
 func fillConnectorStatus(r *ServerStatus, e connectors.GuestEntry) {
 	if e.Kind != "" {
 		r.Kind = string(e.Kind)
 	}
+	if t := e.DisplayTitle(); t != "" {
+		r.Title = t
+	}
 	if e.Grant == connectors.GrantLive && e.Scope != "" {
 		r.Scope = e.Scope
 	}
-	if d := connectors.Lookup(e.Kind); d != nil {
-		r.Scopes = d.ScopeNames()
-		r.NarrowScopes = d.NarrowSummary()
-	}
+	r.Scopes = e.ScopeNames()
+	r.NarrowScopes = e.NarrowSummary()
 }

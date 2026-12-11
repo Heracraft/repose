@@ -34,9 +34,10 @@ type ServerStatus struct {
 	// Connector is the connector the row comes from or was adopted by
 	// (DECISIONS I-1846, I-1848).
 	Connector string `json:"connector,omitempty"`
-	// Kind, Scope, Scopes and NarrowScopes describe a connector row so
-	// agents discover accepted scopes locally (DECISIONS I-2088).
+	// Kind, Title, Scope, Scopes and NarrowScopes describe a connector row so
+	// agents discover accepted scopes locally (DECISIONS I-2088, I-2097).
 	Kind         string   `json:"kind,omitempty"`
+	Title        string   `json:"title,omitempty"`
 	Scope        string   `json:"scope,omitempty"`
 	Scopes       []string `json:"scopes,omitempty"`
 	NarrowScopes []string `json:"narrow_scopes,omitempty"`

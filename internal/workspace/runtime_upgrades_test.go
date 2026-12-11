@@ -121,7 +121,8 @@ func TestStructuredAgentCommandAllSixCLIs(t *testing.T) {
 		}
 	})
 
-	t.Run("agy stream-json with effort, resume, and -p=prompt", func(t *testing.T) {
+	t.Run("agy stream-json omits conflicting effort, maps xhigh, and uses skip-permissions for full", func(t *testing.T) {
+		// Effort-suffixed model must NOT pass --effort (agy 1.5.20 exits 1 on conflict).
 		inv := buildStructuredAgentCommand(cliRunSpec{
 			Agent:       AgentAgy,
 			Model:       "gemini-4-neon-high",
@@ -135,10 +136,43 @@ func TestStructuredAgentCommandAllSixCLIs(t *testing.T) {
 			t.Fatalf("unexpected agy bin/protocol: %+v", inv)
 		}
 		joined := strings.Join(inv.Args, " ")
-		for _, want := range []string{"--disable-slash-commands", "--output-format stream-json", "--model gemini-4-neon-high", "--effort high", "--mode plan", "--resume conv-77", "-p=Attached files:"} {
+		if strings.Contains(joined, "--disable-slash-commands") {
+			t.Fatalf("agy --mode plan must not pass --disable-slash-commands (agy 1.5.20 ignores --mode plan when set): %#v", inv.Args)
+		}
+		if strings.Contains(joined, "--effort") {
+			t.Fatalf("agy effort-suffixed model must not pass --effort: %#v", inv.Args)
+		}
+		for _, want := range []string{"--output-format stream-json", "--model gemini-4-neon-high", "--mode plan", "--resume conv-77", "-p=Attached files:"} {
 			if !strings.Contains(joined, want) {
 				t.Fatalf("agy args missing %q: %#v", want, inv.Args)
 			}
+		}
+
+		// Orchestrator model must NOT pass --effort, and AccessFull passes --dangerously-skip-permissions.
+		orch := buildStructuredAgentCommand(cliRunSpec{
+			Agent:      AgentAgy,
+			Model:      "gemini-pro-orchestrator",
+			Effort:     EffortMax,
+			AccessMode: AccessFull,
+			Prompt:     "Run checks",
+		})
+		orchJoined := strings.Join(orch.Args, " ")
+		if strings.Contains(orchJoined, "--effort") {
+			t.Fatalf("agy orchestrator model must not pass --effort: %#v", orch.Args)
+		}
+		if !strings.Contains(orchJoined, "--dangerously-skip-permissions") {
+			t.Fatalf("agy AccessFull must pass --dangerously-skip-permissions: %#v", orch.Args)
+		}
+
+		// Bare family model maps EffortMax -> --effort xhigh.
+		bare := buildStructuredAgentCommand(cliRunSpec{
+			Agent:  AgentAgy,
+			Model:  "gemini-4-neon",
+			Effort: EffortMax,
+			Prompt: "Hi",
+		})
+		if !strings.Contains(strings.Join(bare.Args, " "), "--effort xhigh") {
+			t.Fatalf("agy bare model EffortMax must pass --effort xhigh: %#v", bare.Args)
 		}
 	})
 
@@ -635,10 +669,10 @@ func TestRerunTurnTruncatesAndDispatches(t *testing.T) {
 		t.Fatalf("expected 3 turns, got %d", len(before.Turns))
 	}
 
-	// Seed a session ID to verify forkNext vs clear behavior.
+	// Seed a session ID to verify clear behavior on rerun.
 	k := threadKey(local, td.ID)
 	runner.mu.Lock()
-	runner.sessions[k] = "sess-before-rerun"
+	runner.setProviderSessionLocked(k, AgentClaude, "sess-before-rerun", 3)
 	runner.mu.Unlock()
 
 	// Out-of-bounds index must fail cleanly.
@@ -663,7 +697,7 @@ func TestRerunTurnTruncatesAndDispatches(t *testing.T) {
 		t.Fatalf("expected attachments preserved on rerun turn: %+v", rerun1.Turns[1].Attachments)
 	}
 	runner.mu.Lock()
-	sessAfter1 := runner.sessions[k]
+	sessAfter1 := runner.providerSessions[k][AgentClaude].SessionID
 	priorCtx1 := runner.pendingPriorContext[k]
 	runner.mu.Unlock()
 	if sessAfter1 != "" {
@@ -683,7 +717,7 @@ func TestRerunTurnTruncatesAndDispatches(t *testing.T) {
 		t.Fatalf("unexpected turns after rerun(0): %+v", rerun0.Turns)
 	}
 	runner.mu.Lock()
-	sessAfter := runner.sessions[k]
+	sessAfter := runner.providerSessions[k][AgentClaude].SessionID
 	runner.mu.Unlock()
 	if sessAfter != "" {
 		t.Fatalf("expected stale session cleared on rerun(0), got %q", sessAfter)
@@ -792,7 +826,15 @@ func TestNestedSubagentAndThinkingTranscriptParsing(t *testing.T) {
 func TestModelEffortLevelsAndNormalization(t *testing.T) {
 	claude := applyModelCapabilities(AgentClaude, []AgentModelOption{{ID: "claude-opus-5-5", Label: "Opus 5.5"}})
 	codex := applyModelCapabilities(AgentCodex, []AgentModelOption{{ID: "gpt-6.2-sol", Label: "GPT 6.2"}})
-	agy := applyModelCapabilities(AgentAgy, []AgentModelOption{{ID: "gemini-4-neon-medium", Label: "Neon Medium"}})
+	agy := applyModelCapabilities(AgentAgy, []AgentModelOption{
+		{ID: "gemini-pro-orchestrator", Label: "Orchestrator (Carbon)"},
+		{ID: "gemini-4-neon-low", Label: "Neon Low"},
+		{ID: "gemini-4-neon-medium", Label: "Neon Medium"},
+		{ID: "gemini-4-neon-high", Label: "Neon High"},
+		{ID: "gemini-4-neon-xhigh", Label: "Neon XHigh"},
+		{ID: "gemini-4-carbon-low", Label: "Carbon Low"},
+		{ID: "gemini-4-carbon-high", Label: "Carbon High"},
+	})
 	pi := applyModelCapabilities(AgentPi, []AgentModelOption{{ID: "anthropic/sonnet", Label: "sonnet"}})
 	gemini := applyModelCapabilities(AgentGemini, []AgentModelOption{{ID: "gemini-2.5-pro", Label: "Gemini 2.5 Pro"}})
 	oc := applyModelCapabilities(AgentOpenCode, []AgentModelOption{{ID: "openai/gpt-5", Label: "gpt-5"}})
@@ -805,8 +847,14 @@ func TestModelEffortLevelsAndNormalization(t *testing.T) {
 	if !reflect.DeepEqual(codex[0].EffortLevels, want3) || codex[0].DefaultEffort != EffortMedium {
 		t.Fatalf("unexpected codex effort: %+v", codex[0])
 	}
-	if !reflect.DeepEqual(agy[0].EffortLevels, want4) || agy[0].DefaultEffort != EffortMedium {
-		t.Fatalf("unexpected agy effort: %+v", agy[0])
+	if len(agy[0].EffortLevels) != 0 || agy[0].DefaultEffort != "" {
+		t.Fatalf("expected empty effort levels for agy orchestrator: %+v", agy[0])
+	}
+	if !reflect.DeepEqual(agy[2].EffortLevels, want4) || agy[2].DefaultEffort != EffortMedium {
+		t.Fatalf("unexpected agy neon effort: %+v", agy[2])
+	}
+	if !reflect.DeepEqual(agy[5].EffortLevels, []EffortLevel{EffortLow, EffortHigh}) || agy[5].DefaultEffort != EffortLow {
+		t.Fatalf("unexpected agy carbon effort: %+v", agy[5])
 	}
 	if !reflect.DeepEqual(pi[0].EffortLevels, want4) || pi[0].DefaultEffort != EffortMedium {
 		t.Fatalf("unexpected pi effort: %+v", pi[0])

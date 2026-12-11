@@ -260,10 +260,7 @@
 		{#if activeThreads.length > 0}
 			<section class="mob-section">
 				<div class="mob-sec-head">
-					<span class="mob-sec-label">
-						<span class="ws-dot-active" aria-hidden="true"></span>
-						<span>Active</span>
-					</span>
+					<span class="mob-sec-label">Active</span>
 					<span class="mob-sec-count ws-tabular">{activeThreads.length}</span>
 				</div>
 				<div class="mob-list">
@@ -277,7 +274,7 @@
 						>
 							<div class="mob-card-row">
 								<span class="mob-row-title-wrap">
-									<span class="ws-dot-active" aria-hidden="true"></span>
+									<span class="ws-arc-spinner" aria-hidden="true"></span>
 									<span class="mob-card-title">{thread.title || 'Untitled thread'}</span>
 								</span>
 								<span class="mob-card-age ws-tabular">

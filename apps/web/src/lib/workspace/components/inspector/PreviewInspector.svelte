@@ -189,6 +189,34 @@
 		iframeKey += 1;
 	}
 
+	let refreshingPorts = $state<boolean>(false);
+
+	async function refreshPortsNow(): Promise<void> {
+		if (refreshingPorts) return;
+		refreshingPorts = true;
+		try {
+			await workspaceStore.refreshPorts();
+		} finally {
+			refreshingPorts = false;
+		}
+	}
+
+	// While Preview is open on a live machine with no detected ports yet, poll
+	// every 3s so newly started dev servers appear promptly even if SSE missed
+	// a 0->1 transition.
+	$effect(() => {
+		const currentMachine = machine;
+		const resting = isResting;
+		const stopped = isStopped;
+		const remoteUnavail = isRemoteUnavailable;
+		const hasPorts = orderedPorts.length > 0;
+		if (!currentMachine || resting || stopped || remoteUnavail || hasPorts) return;
+		const timer = setInterval(() => {
+			void workspaceStore.refreshPorts();
+		}, 3000);
+		return () => clearInterval(timer);
+	});
+
 	async function wakeAndRetry(): Promise<void> {
 		if (!machine || waking) return;
 		waking = true;
@@ -412,7 +440,7 @@
 					title="Capture screenshot and ask agent"
 				>
 					{#if capturing}
-						<span class="ws-dot-active" aria-hidden="true"></span>
+						<span class="ws-arc-spinner" aria-hidden="true"></span>
 						<span>Capturing…</span>
 					{:else}
 						<Icons name="camera" size={13} />
@@ -536,6 +564,14 @@
 				<button
 					type="button"
 					class="ws-ctl-btn ws-interactive"
+					disabled={refreshingPorts}
+					onclick={() => void refreshPortsNow()}
+				>
+					{refreshingPorts ? 'Checking…' : 'Refresh'}
+				</button>
+				<button
+					type="button"
+					class="ws-ctl-btn ws-interactive"
 					onclick={switchToBrowser}
 				>
 					Open Browser
@@ -566,42 +602,37 @@
 					</div>
 				</div>
 			{:else if previewUrl}
-				{#if effectiveViewport === 'fill'}
-					{#key `${previewUrl}:${iframeKey}`}
-						<iframe
-							class="ws-preview-iframe ws-preview-iframe--fill"
-							src={previewUrl}
-							sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
-							title={activePortObj ? formatPortLabel(activePortObj) : 'App preview'}
-						></iframe>
-					{/key}
-				{:else}
-					<div class="ws-frame-outer">
+				{@const isFill = effectiveViewport === 'fill'}
+				<div class="ws-frame-outer" class:is-fill={isFill}>
+					{#if !isFill}
 						<div class="ws-frame-caption ws-mono">
 							<span>{effectiveViewport === 'desktop' ? '1440 x 900' : '390 x 844'}</span>
 							{#if frameSpec.scale < 0.99}
 								<span>· {Math.round(frameSpec.scale * 100)}%</span>
 							{/if}
 						</div>
-						<div
-							class="ws-frame-shell"
-							style:width={`${Math.round(frameSpec.width * frameSpec.scale)}px`}
-							style:height={`${Math.round(frameSpec.height * frameSpec.scale)}px`}
-						>
-							{#key `${previewUrl}:${iframeKey}`}
-								<iframe
-									class="ws-preview-iframe ws-preview-iframe--scaled"
-									src={previewUrl}
-									sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
-									title={activePortObj ? formatPortLabel(activePortObj) : 'App preview'}
-									style:width={`${frameSpec.width}px`}
-									style:height={`${frameSpec.height}px`}
-									style:transform={`scale(${frameSpec.scale})`}
-								></iframe>
-							{/key}
-						</div>
+					{/if}
+					<div
+						class="ws-frame-shell"
+						class:is-fill={isFill}
+						style:width={isFill ? undefined : `${Math.round(frameSpec.width * frameSpec.scale)}px`}
+						style:height={isFill ? undefined : `${Math.round(frameSpec.height * frameSpec.scale)}px`}
+					>
+						{#key `${previewUrl}:${iframeKey}`}
+							<iframe
+								class="ws-preview-iframe"
+								class:ws-preview-iframe--fill={isFill}
+								class:ws-preview-iframe--scaled={!isFill}
+								src={previewUrl}
+								sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
+								title={activePortObj ? formatPortLabel(activePortObj) : 'App preview'}
+								style:width={isFill ? undefined : `${frameSpec.width}px`}
+								style:height={isFill ? undefined : `${frameSpec.height}px`}
+								style:transform={isFill ? undefined : `scale(${frameSpec.scale})`}
+							></iframe>
+						{/key}
 					</div>
-				{/if}
+				</div>
 			{/if}
 		</div>
 	{/if}
@@ -1002,6 +1033,14 @@
 		align-items: center;
 		gap: 6px;
 	}
+	.ws-frame-outer.is-fill {
+		flex: 1 1 auto;
+		width: 100%;
+		height: 100%;
+		min-height: 0;
+		align-items: stretch;
+		gap: 0;
+	}
 
 	.ws-frame-caption {
 		font-size: 11px;
@@ -1015,6 +1054,17 @@
 		border-radius: 10px;
 		background: #ffffff;
 		box-shadow: var(--hk-shadow-pop);
+	}
+	.ws-frame-shell.is-fill {
+		display: flex;
+		flex: 1 1 auto;
+		width: 100%;
+		height: 100%;
+		min-height: 0;
+		border: 0;
+		border-radius: 0;
+		background: transparent;
+		box-shadow: none;
 	}
 
 	.ws-preview-iframe--scaled {

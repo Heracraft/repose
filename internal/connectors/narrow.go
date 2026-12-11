@@ -1,9 +1,12 @@
 package connectors
 
 import (
+	"errors"
 	"regexp"
+	"regexp/syntax"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Narrow scopes (DECISIONS I-1912): a scope may name what a grant reaches
@@ -28,6 +31,9 @@ func (n Need) String() string {
 
 // NarrowProduct is one product a kind's narrow scope may name.
 type NarrowProduct struct {
+	// Access lists the allowed access levels ("read", "edit"); empty means
+	// both read and edit (DECISIONS I-2097).
+	Access []string
 	// Resource names a part's third field ("zone"); "" when the product
 	// takes none, and the part then reaches all of the product.
 	Resource string
@@ -36,6 +42,21 @@ type NarrowProduct struct {
 	ResourceNeeded bool
 	// Fold lowercases the resource: a name the provider reads without case.
 	Fold bool
+}
+
+func (p NarrowProduct) allowsAccess(a string) bool {
+	if a != "read" && a != "edit" {
+		return false
+	}
+	if len(p.Access) == 0 {
+		return true
+	}
+	for _, x := range p.Access {
+		if x == a {
+			return true
+		}
+	}
+	return false
 }
 
 // MaxNeeds bounds a narrow scope's parts.
@@ -64,7 +85,7 @@ func ParseNarrow(scope string, products map[string]NarrowProduct) (needs []Need,
 			n.Resource = f[2]
 		}
 		p, known := products[n.Product]
-		if !known || (n.Access != "read" && n.Access != "edit") {
+		if !known || !p.allowsAccess(n.Access) {
 			return nil, "", false
 		}
 		if p.Fold {
@@ -179,6 +200,41 @@ func (d *Definition) ScopeCovers(have, want string) bool {
 // zoneRe is a DNS zone name: labels of letters, digits and hyphens.
 var zoneRe = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
 
+func formatAccess(access []string) string {
+	if len(access) == 0 {
+		return "<read|edit>"
+	}
+	if len(access) == 1 {
+		return access[0]
+	}
+	return "<" + strings.Join(access, "|") + ">"
+}
+
+func formatProductSummary(name string, access []string, resource string, needed bool) string {
+	s := name + ":" + formatAccess(access)
+	if resource != "" {
+		if needed {
+			s += ":<" + resource + ">"
+		} else {
+			s += "[:<" + resource + ">]"
+		}
+	}
+	return s
+}
+
+func formatScopeHelp(narrow, presets []string) string {
+	switch {
+	case len(narrow) > 0 && len(presets) > 0:
+		return "narrow scopes: " + strings.Join(narrow, ", ") + " (join with commas); presets: " + strings.Join(presets, ", ")
+	case len(narrow) > 0:
+		return "narrow scopes: " + strings.Join(narrow, ", ") + " (join with commas)"
+	case len(presets) > 0:
+		return "presets: " + strings.Join(presets, ", ")
+	default:
+		return ""
+	}
+}
+
 // NarrowSummary returns the sorted product:access[:resource] patterns d accepts
 // for narrow scopes, or nil when d has no narrow products (DECISIONS I-2088).
 func (d *Definition) NarrowSummary() []string {
@@ -193,15 +249,7 @@ func (d *Definition) NarrowSummary() []string {
 	out := make([]string, 0, len(names))
 	for _, k := range names {
 		p := d.Products[k]
-		s := k + ":<read|edit>"
-		if p.Resource != "" {
-			if p.ResourceNeeded {
-				s += ":<" + p.Resource + ">"
-			} else {
-				s += "[:<" + p.Resource + ">]"
-			}
-		}
-		out = append(out, s)
+		out = append(out, formatProductSummary(k, p.Access, p.Resource, p.ResourceNeeded))
 	}
 	return out
 }
@@ -209,16 +257,80 @@ func (d *Definition) NarrowSummary() []string {
 // ScopeHelp is one plain line naming d's narrow scopes (when it has any) and
 // its preset scopes, for agent-facing errors and usage hints (DECISIONS I-2088).
 func (d *Definition) ScopeHelp() string {
-	narrow := d.NarrowSummary()
-	presets := d.ScopeNames()
-	switch {
-	case len(narrow) > 0 && len(presets) > 0:
-		return "narrow scopes: " + strings.Join(narrow, ", ") + " (join with commas); presets: " + strings.Join(presets, ", ")
-	case len(narrow) > 0:
-		return "narrow scopes: " + strings.Join(narrow, ", ") + " (join with commas)"
-	case len(presets) > 0:
-		return "presets: " + strings.Join(presets, ", ")
-	default:
-		return ""
+	return formatScopeHelp(d.NarrowSummary(), d.ScopeNames())
+}
+
+// Bounds on delivered narrow-scope resource regexes (DECISIONS I-2097).
+// Go's regexp uses RE2 (linear-time match, no ReDoS); these bounds also stop
+// compile-time NFA blow-up from nested counted repetitions like a{500}{500}.
+const (
+	maxPatternRepeat    = 512
+	maxPatternExpansion = 2048
+	maxPatternCacheSize = 256
+)
+
+var (
+	patternCacheMu sync.RWMutex
+	patternCache   = map[string]*regexp.Regexp{}
+)
+
+// SafeCompilePattern parses pat as an RE2 regex, verifies its repetition
+// bounds against compile-time blow-up, and returns the compiled regexp from a
+// bounded cache.
+func SafeCompilePattern(pat string) (*regexp.Regexp, error) {
+	if pat == "" || len(pat) > MaxResourcePatternBytes || strings.ContainsRune(pat, 0) {
+		return nil, errors.New("invalid resource pattern")
 	}
+	patternCacheMu.RLock()
+	if re, ok := patternCache[pat]; ok {
+		patternCacheMu.RUnlock()
+		return re, nil
+	}
+	patternCacheMu.RUnlock()
+
+	ast, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return nil, err
+	}
+	if !checkPatternAST(ast, 1) {
+		return nil, errors.New("resource pattern repetition exceeds limit")
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, err
+	}
+	patternCacheMu.Lock()
+	if len(patternCache) >= maxPatternCacheSize {
+		patternCache = map[string]*regexp.Regexp{}
+	}
+	patternCache[pat] = re
+	patternCacheMu.Unlock()
+	return re, nil
+}
+
+func checkPatternAST(re *syntax.Regexp, mult int) bool {
+	if re == nil {
+		return true
+	}
+	if re.Op == syntax.OpRepeat {
+		hi := re.Max
+		if hi < 0 || re.Min > hi {
+			hi = re.Min
+		}
+		if re.Min > maxPatternRepeat || re.Max > maxPatternRepeat {
+			return false
+		}
+		if hi > 1 {
+			if mult > maxPatternExpansion/hi {
+				return false
+			}
+			mult *= hi
+		}
+	}
+	for _, sub := range re.Sub {
+		if !checkPatternAST(sub, mult) {
+			return false
+		}
+	}
+	return true
 }

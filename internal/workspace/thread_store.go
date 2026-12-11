@@ -1,0 +1,313 @@
+package workspace
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const (
+	threadStoreVersion  = 1
+	maxPersistedThreads = 200
+	threadIndexFilename = "index.json"
+)
+
+// providerSession binds a Workspace thread to a provider CLI's native session
+// identifier along with the completed turn count at which that session was last
+// synchronized. If another provider runs turns in between, TurnCount no longer
+// matches and Workspace starts a fresh session with prior-turn context instead
+// of resuming stale provider state.
+type providerSession struct {
+	SessionID string `json:"session_id"`
+	TurnCount int    `json:"turn_count"`
+}
+
+type persistedThreadRecord struct {
+	Version             int                           `json:"version"`
+	Detail              ThreadDetail                  `json:"detail"`
+	ProviderSessions    map[AgentKind]providerSession `json:"provider_sessions,omitempty"`
+	ForkNext            bool                          `json:"fork_next,omitempty"`
+	PendingPriorContext string                        `json:"pending_prior_context,omitempty"`
+}
+
+type persistedThreadIndex struct {
+	Version int             `json:"version"`
+	Threads []ThreadSummary `json:"threads"`
+}
+
+// DefaultWorkspaceThreadsDir returns ~/.repose/workspace-threads when a home
+// directory is available, or empty string otherwise.
+func DefaultWorkspaceThreadsDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".repose", "workspace-threads")
+}
+
+// ThreadStore persists Workspace-owned threads inside the guest using a small
+// summary index (index.json) plus one atomic 0600 JSON file per thread
+// (<thread-id>.json). This keeps sidebar loads O(1) without rewriting large
+// thread bodies on unrelated mutations or growing an unbounded event log.
+type ThreadStore struct {
+	dir string
+}
+
+func NewThreadStore(dir string) *ThreadStore {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
+	}
+	return &ThreadStore{dir: dir}
+}
+
+func (s *ThreadStore) threadPath(id string) (string, error) {
+	if s == nil || s.dir == "" {
+		return "", fmt.Errorf("thread store disabled")
+	}
+	if !isSafeThreadID(id) || id == "index" {
+		return "", fmt.Errorf("invalid thread id %q", id)
+	}
+	return filepath.Join(s.dir, id+".json"), nil
+}
+
+func (s *ThreadStore) indexPath() string {
+	return filepath.Join(s.dir, threadIndexFilename)
+}
+
+// LoadIndex reads index.json and reconciles any crashed active statuses back to
+// idle. If index.json is missing or corrupt while per-thread files exist, it
+// rebuilds the index from disk.
+func (s *ThreadStore) LoadIndex(localMachine string) []ThreadSummary {
+	if s == nil || s.dir == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(s.indexPath())
+	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		var idx persistedThreadIndex
+		if json.Unmarshal(raw, &idx) == nil {
+			out := make([]ThreadSummary, 0, len(idx.Threads))
+			seen := make(map[string]bool, len(idx.Threads))
+			dirty := false
+			for _, sum := range idx.Threads {
+				if !isSafeThreadID(sum.ID) || seen[sum.ID] {
+					dirty = true
+					continue
+				}
+				seen[sum.ID] = true
+				if localMachine != "" && sum.Machine != localMachine {
+					sum.Machine = localMachine
+					dirty = true
+				}
+				if reconcilePersistedSummary(&sum) {
+					dirty = true
+				}
+				out = append(out, sum)
+			}
+			if dirty {
+				_ = s.SaveIndex(out)
+			}
+			return out
+		}
+	}
+
+	// Missing or unreadable index: rebuild from per-thread files if any exist.
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil
+	}
+	out := make([]ThreadSummary, 0, len(entries))
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".json") || name == threadIndexFilename || strings.HasPrefix(name, ".") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		rec, ok := s.LoadThread(id, localMachine)
+		if !ok {
+			continue
+		}
+		out = append(out, rec.Detail.ThreadSummary)
+	}
+	if len(out) > 0 {
+		_ = s.SaveIndex(out)
+	}
+	return out
+}
+
+// LoadThread loads and crash-reconciles one persisted thread file.
+func (s *ThreadStore) LoadThread(id, localMachine string) (persistedThreadRecord, bool) {
+	p, err := s.threadPath(id)
+	if err != nil {
+		return persistedThreadRecord{}, false
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return persistedThreadRecord{}, false
+	}
+	var rec persistedThreadRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return persistedThreadRecord{}, false
+	}
+	if rec.Detail.ID == "" {
+		rec.Detail.ID = id
+	}
+	if localMachine != "" {
+		rec.Detail.Machine = localMachine
+	}
+	reconcilePersistedDetail(&rec.Detail)
+	rec.Detail = normalizeThreadDetail(rec.Detail)
+	return rec, true
+}
+
+// SaveThread atomically writes one thread file with mode 0600.
+func (s *ThreadStore) SaveThread(rec persistedThreadRecord) error {
+	p, err := s.threadPath(rec.Detail.ID)
+	if err != nil {
+		return err
+	}
+	rec.Version = threadStoreVersion
+	rec.Detail = normalizeThreadDetail(rec.Detail)
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return writeAtomicFile0600(s.dir, p, data)
+}
+
+// SaveIndex atomically writes index.json with mode 0600.
+func (s *ThreadStore) SaveIndex(summaries []ThreadSummary) error {
+	if s == nil || s.dir == "" {
+		return nil
+	}
+	sorted := make([]ThreadSummary, len(summaries))
+	copy(sorted, summaries)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].UpdatedAt != sorted[j].UpdatedAt {
+			return sorted[i].UpdatedAt > sorted[j].UpdatedAt
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+	idx := persistedThreadIndex{
+		Version: threadStoreVersion,
+		Threads: sorted,
+	}
+	data, err := json.Marshal(idx)
+	if err != nil {
+		return err
+	}
+	return writeAtomicFile0600(s.dir, s.indexPath(), data)
+}
+
+// DeleteThread removes the per-thread JSON file if present.
+func (s *ThreadStore) DeleteThread(id string) {
+	p, err := s.threadPath(id)
+	if err != nil {
+		return
+	}
+	_ = os.Remove(p)
+}
+
+func writeAtomicFile0600(dir, dst string, data []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, fmt.Sprintf(".tmp-%s-%s", filepath.Base(dst), shortRandHex(6)))
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func reconcilePersistedSummary(sum *ThreadSummary) bool {
+	changed := false
+	if sum.Status == "working" || sum.Status == "needs_you" {
+		sum.Status = "idle"
+		sum.StatusLine = ""
+		changed = true
+	}
+	wantBucket := BucketReady
+	if sum.Settled {
+		wantBucket = BucketSettled
+	}
+	if sum.Bucket != wantBucket {
+		sum.Bucket = wantBucket
+		changed = true
+	}
+	return changed
+}
+
+func reconcilePersistedDetail(td *ThreadDetail) {
+	reconcilePersistedSummary(&td.ThreadSummary)
+	td.PendingApprovals = []PendingApproval{}
+	for i := range td.Turns {
+		turn := &td.Turns[i]
+		if turn.Approval != nil && turn.Approval.Status == "pending" {
+			turn.Approval = nil
+		}
+		if turn.Streaming {
+			turn.Streaming = false
+			if strings.TrimSpace(turn.AssistantMD) == "" && strings.TrimSpace(turn.SystemNote) == "" {
+				turn.SystemNote = "Interrupted when workspace restarted."
+			}
+		}
+		reconcilePersistedSteps(turn.Steps)
+	}
+}
+
+func reconcilePersistedSteps(steps []ToolStep) {
+	for i := range steps {
+		if steps[i].Status == "running" {
+			steps[i].Status = "error"
+		}
+		if len(steps[i].Substeps) > 0 {
+			reconcilePersistedSteps(steps[i].Substeps)
+		}
+	}
+}
+
+func cloneProviderSessions(src map[AgentKind]providerSession) map[AgentKind]providerSession {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[AgentKind]providerSession, len(src))
+	for k, v := range src {
+		if v.SessionID != "" {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func agentSupportsNativeFork(agent AgentKind) bool {
+	switch agent {
+	case AgentClaude, AgentCodex, AgentOpenCode, AgentPi:
+		return true
+	default:
+		return false
+	}
+}

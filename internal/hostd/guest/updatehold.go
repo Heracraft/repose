@@ -78,6 +78,7 @@ func (m *Manager) setUpdateHold(_ context.Context, c *hostdv1.SetUpdateHold) *Er
 			return errf(CodeInternal, "clear the update hold: %v", err)
 		}
 		m.d.Log.Info("update hold cleared", "event", "update_hold", "until", 0)
+		m.onUpdateHoldCleared()
 		return nil
 	}
 	if err := os.MkdirAll(m.cfg.UpdateStateDir, 0o700); err != nil {

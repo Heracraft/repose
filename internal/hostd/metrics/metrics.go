@@ -137,6 +137,9 @@ type M struct {
 	// erofs off with an empty --images-dir. Alerts scoped to Nix hosts
 	// join on it.
 	HostInfo *prometheus.GaugeVec
+	// WorkspaceSwapTotal counts per-guest repose-workspace hot-swap attempts
+	// by result (DECISIONS I-2096). Uses the allowed label "result".
+	WorkspaceSwapTotal *prometheus.CounterVec
 }
 
 // SetHostInfo publishes repose_host_info for this hostd.
@@ -217,6 +220,10 @@ var WakeFailReasons = []string{"resume", "guestd", "state", "save_lost", "thaw"}
 // (DECISIONS I-1818).
 var FreezeResults = []string{"frozen", "no_room", "too_large", "failed"}
 
+// WorkspaceSwapResults are the result label values of
+// repose_host_workspace_swap_total (DECISIONS I-2096).
+var WorkspaceSwapResults = []string{"swapped", "already_current", "deferred_busy", "rolled_back", "selftest_failed", "error", "circuit_open"}
+
 // New registers every instrument on a fresh registry.
 func New() *M { return NewVersion("dev") }
 
@@ -274,7 +281,8 @@ func NewVersion(version string) *M {
 		BaseImageVersions:     f.gauge("base_image_versions", "Erofs base bundles in the image cache (I-1478)."),
 		BaseImageFetchDuration: f.hist("base_image_fetch_duration_seconds", "Wall time of one base bundle fetch that finished, its three files together (I-1478).",
 			[]float64{1, 5, 10, 30, 60, 120, 300, 600, 1200, 1800}),
-		HostInfo: f.gaugeVec("info", "1 for this hostd's guest runtimes and version: nix_mode and erofs are on or off (I-1484).", "nix_mode", "erofs", "version"),
+		HostInfo:           f.gaugeVec("info", "1 for this hostd's guest runtimes and version: nix_mode and erofs are on or off (I-1484).", "nix_mode", "erofs", "version"),
+		WorkspaceSwapTotal: f.counterVec("workspace_swap_total", "Per-guest repose-workspace hot-swap outcomes (I-2096).", "result"),
 	}
 	for _, r := range BaseImageFetchReasons {
 		m.BaseImageFetchErrors.WithLabelValues(r)
@@ -310,6 +318,9 @@ func NewVersion(version string) *M {
 	}
 	for _, r := range FreezeResults {
 		m.GuestFreeze.WithLabelValues(r)
+	}
+	for _, r := range WorkspaceSwapResults {
+		m.WorkspaceSwapTotal.WithLabelValues(r)
 	}
 	// The kernel's latched verdict is read at scrape time, not Set by any
 	// loop, so it is a Collector and not a field of M (I-1010).

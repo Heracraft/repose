@@ -820,7 +820,7 @@ func TestSupersededTurnCannotClobberReplacementOrDrainQueue(t *testing.T) {
 	runner.mu.Unlock()
 
 	// Superseded turn-old calls finishTurn and finishTurnError -> BOTH must be no-ops!
-	runner.finishTurn(local, "thr-race", "turn-old", 100, 10, 5)
+	runner.finishTurn(local, "thr-race", "turn-old", 100, 10, 5, "")
 	runner.finishTurnError(local, "thr-race", "turn-old", 100, 10, 5, "stale error")
 
 	runner.mu.Lock()

@@ -1,9 +1,11 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import {
 		computeInlineEditDiff,
 		renderDiffLineHtml,
 		type ComputedDiff
 	} from '$lib/workspace/diff';
+	import { highlightCode, highlightLine } from '$lib/workspace/highlight';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { ToolStep } from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
@@ -13,22 +15,61 @@
 		streaming = false,
 		paused = false,
 		durationMs,
-		editedFiles = []
+		focusFileRequest = null
 	}: {
 		steps?: ToolStep[] | null;
 		streaming?: boolean;
 		paused?: boolean;
 		durationMs?: number;
 		editedFiles?: string[] | null;
+		focusFileRequest?: { filePath: string; nonce: number } | null;
 	} = $props();
 
 	let safeSteps = $derived(Array.isArray(steps) ? steps : []);
-	let safeEditedFiles = $derived(Array.isArray(editedFiles) ? editedFiles : []);
+	let isSingle = $derived(safeSteps.length === 1);
 
 	let manualOpen = $state<boolean | null>(null);
 	let openSteps = $state<Record<string, boolean>>({});
+	let copiedKey = $state<string | null>(null);
+	let lastFocusNonce = 0;
 
-	let isExpanded = $derived(manualOpen !== null ? manualOpen : streaming || paused);
+	let hasThinking = $derived(safeSteps.some((s) => s.kind === 'think' && Boolean(s.output?.trim())));
+	let isExpanded = $derived(
+		manualOpen !== null
+			? manualOpen
+			: streaming || paused || (workspaceStore.alwaysExpandThinking && hasThinking)
+	);
+
+	$effect(() => {
+		if (!workspaceStore.alwaysExpandThinking || !hasThinking) return;
+		const nextOpen = { ...untrack(() => openSteps) };
+		let changed = false;
+		for (const s of safeSteps) {
+			if (s.kind === 'think' && s.output?.trim() && nextOpen[s.id] === undefined) {
+				nextOpen[s.id] = true;
+				changed = true;
+			}
+		}
+		if (changed) openSteps = nextOpen;
+	});
+
+	$effect(() => {
+		const req = focusFileRequest;
+		if (!req || !req.filePath || req.nonce === lastFocusNonce) return;
+		lastFocusNonce = req.nonce;
+		const matching = untrack(() =>
+			safeSteps.filter(
+				(s) => (s.kind === 'edit' || s.kind === 'write') && s.file_path === req.filePath
+			)
+		);
+		if (matching.length === 0) return;
+		manualOpen = true;
+		const nextOpen = { ...untrack(() => openSteps) };
+		for (const m of matching) {
+			nextOpen[m.id] = true;
+		}
+		openSteps = nextOpen;
+	});
 
 	function toggleFold(): void {
 		manualOpen = !isExpanded;
@@ -36,6 +77,34 @@
 
 	function toggleStep(id: string): void {
 		openSteps = { ...openSteps, [id]: !openSteps[id] };
+	}
+
+	function copyText(key: string, text: string): void {
+		if (!text || typeof navigator === 'undefined' || !navigator.clipboard) return;
+		void navigator.clipboard.writeText(text).then(() => {
+			copiedKey = key;
+			setTimeout(() => {
+				if (copiedKey === key) copiedKey = null;
+			}, 1500);
+		});
+	}
+
+	function basename(path?: string): string {
+		if (!path) return '';
+		const clean = path.replace(/\/+$/, '');
+		const idx = clean.lastIndexOf('/');
+		return idx >= 0 && idx < clean.length - 1 ? clean.slice(idx + 1) : clean;
+	}
+
+	function parentHint(path?: string): string {
+		if (!path) return '';
+		const clean = path.replace(/\/+$/, '');
+		const idx = clean.lastIndexOf('/');
+		if (idx <= 0) return '';
+		const dir = clean.slice(0, idx);
+		const parts = dir.split('/').filter(Boolean);
+		if (parts.length <= 2) return dir;
+		return `…/${parts.slice(-2).join('/')}`;
 	}
 
 	function stepIcon(kind: ToolStep['kind']): IconName {
@@ -80,7 +149,10 @@
 	function thinkPreviewLine(step: ToolStep): string {
 		const raw = thinkBodyText(step);
 		if (!raw) return '';
-		const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+		const lines = raw
+			.split(/\r?\n/)
+			.map((l) => l.trim())
+			.filter(Boolean);
 		if (lines.length === 0) return '';
 		const pick = step.status === 'running' ? lines[lines.length - 1] : lines[0];
 		return pick.length > 140 ? `${pick.slice(0, 140)}…` : pick;
@@ -90,10 +162,6 @@
 		return step.subagent_status ?? step.status;
 	}
 
-	/**
-	 * Flattens any nested grandchild subagent steps into level 2 with a muted role
-	 * prefix so mobile 390px never collapses past 2 visual indent levels.
-	 */
 	function flattenSubsteps(substeps?: ToolStep[]): (ToolStep & { _rolePrefix?: string })[] {
 		if (!Array.isArray(substeps) || substeps.length === 0) return [];
 		const out: (ToolStep & { _rolePrefix?: string })[] = [];
@@ -114,6 +182,10 @@
 		return out;
 	}
 
+	function bashCommandText(step: ToolStep): string {
+		return (step.command || step.detail || '').trim();
+	}
+
 	function hasDetail(step: ToolStep): boolean {
 		if (step.kind === 'subagent') {
 			return Boolean(
@@ -124,8 +196,13 @@
 			);
 		}
 		return Boolean(
-			step.detail ||
+			step.command ||
+				step.detail ||
 				step.output ||
+				step.error_msg ||
+				step.file_path ||
+				step.summary ||
+				step.exit_code !== undefined ||
 				step.old_string !== undefined ||
 				step.new_string !== undefined
 		);
@@ -142,6 +219,54 @@
 		return computeInlineEditDiff(step.old_string ?? '', step.new_string ?? '', {
 			context: 2,
 			filePath: step.file_path
+		});
+	}
+
+	function formatLineRange(step: ToolStep): string {
+		if (step.start_line && step.end_line) {
+			return `(${step.start_line}–${step.end_line})`;
+		}
+		if (step.start_line) {
+			return `(${step.start_line}+)`;
+		}
+		return '';
+	}
+
+	interface NumberedCodeLine {
+		ln: number;
+		text: string;
+	}
+
+	const LINE_NUM_ARROW_RE = /^\s*(\d+)→(.*)$/;
+	const LINE_NUM_COLON_RE = /^\s*(\d+):\s?(.*)$/;
+	const LINE_NUM_TAB_RE = /^\s*(\d+)\t(.*)$/;
+
+	function parseReadLines(step: ToolStep): NumberedCodeLine[] {
+		const raw = (step.output ?? '').replace(/\r\n/g, '\n');
+		if (!raw) return [];
+		const rawLines = raw.split('\n');
+		if (rawLines.length > 1 && rawLines[rawLines.length - 1] === '') {
+			rawLines.pop();
+		}
+		const firstNonEmpty = rawLines.find((l) => l.length > 0) ?? '';
+		const arrowMode = LINE_NUM_ARROW_RE.test(firstNonEmpty);
+		const colonMode = !arrowMode && LINE_NUM_COLON_RE.test(firstNonEmpty);
+		const tabMode = !arrowMode && !colonMode && LINE_NUM_TAB_RE.test(firstNonEmpty);
+		const tabOffset = tabMode && /^\s*0\t/.test(firstNonEmpty) ? 1 : 0;
+		const baseStart = step.start_line && step.start_line > 0 ? step.start_line : 1;
+
+		return rawLines.map((line, i) => {
+			if (arrowMode) {
+				const m = LINE_NUM_ARROW_RE.exec(line);
+				if (m) return { ln: Number(m[1]), text: m[2] };
+			} else if (colonMode) {
+				const m = LINE_NUM_COLON_RE.exec(line);
+				if (m) return { ln: Number(m[1]), text: m[2] };
+			} else if (tabMode) {
+				const m = LINE_NUM_TAB_RE.exec(line);
+				if (m) return { ln: Number(m[1]) + tabOffset, text: m[2] };
+			}
+			return { ln: baseStart + i, text: line };
 		});
 	}
 
@@ -168,58 +293,512 @@
 		return match ? match[1] : label;
 	}
 
-	function shortPath(path: string): string {
-		const parts = path.split('/');
-		if (parts.length <= 3) return path;
-		return `…/${parts.slice(-2).join('/')}`;
+	interface RowTitleParts {
+		verb: string;
+		primary: string;
+		meta: string;
+		fullTitle?: string;
+		isCodePrimary?: boolean;
 	}
+
+	function stepRowTitle(step: ToolStep, duplicateBasenames: Set<string>): RowTitleParts {
+		const isRunning = step.status === 'running' && !paused;
+		const isErr = step.status === 'error';
+
+		switch (step.kind) {
+			case 'read': {
+				const base = basename(step.file_path) || step.label.replace(/^Read\s+/i, '');
+				const dupDir =
+					step.file_path && duplicateBasenames.has(base) ? parentHint(step.file_path) : '';
+				const range = formatLineRange(step);
+				const metaParts = [dupDir, range].filter(Boolean);
+				return {
+					verb: isRunning || isErr ? 'Reading' : 'Read',
+					primary: base,
+					meta: metaParts.join(' '),
+					fullTitle: step.file_path || step.label
+				};
+			}
+			case 'write': {
+				const base = basename(step.file_path) || step.label.replace(/^Write\s+/i, '');
+				const dupDir =
+					step.file_path && duplicateBasenames.has(base) ? parentHint(step.file_path) : '';
+				return {
+					verb: isRunning ? 'Creating' : 'Created',
+					primary: base,
+					meta: dupDir,
+					fullTitle: step.file_path || step.label
+				};
+			}
+			case 'edit': {
+				const base = basename(step.file_path) || step.label.replace(/^Edit\s+/i, '');
+				const dupDir =
+					step.file_path && duplicateBasenames.has(base) ? parentHint(step.file_path) : '';
+				return {
+					verb: isRunning ? 'Editing' : 'Edited',
+					primary: base,
+					meta: dupDir,
+					fullTitle: step.file_path || step.label
+				};
+			}
+			case 'bash': {
+				const summary = (step.summary ?? '').trim();
+				const cmd = bashCommandText(step);
+				if (summary) {
+					return {
+						verb: '',
+						primary: summary,
+						meta: '',
+						fullTitle: cmd || summary
+					};
+				}
+				const oneLine = cmd ? cmd.replace(/\s+/g, ' ') : formatStepLabel(step.label);
+				return {
+					verb: isRunning ? 'Running' : 'Ran',
+					primary: oneLine,
+					meta: '',
+					fullTitle: cmd || step.label,
+					isCodePrimary: Boolean(cmd)
+				};
+			}
+			case 'search': {
+				if (step.label.startsWith('List ')) {
+					const target = step.file_path || step.label.slice(5);
+					return {
+						verb: isRunning ? 'Listing' : 'Listed',
+						primary: basename(target) || target,
+						meta: parentHint(target),
+						fullTitle: target
+					};
+				}
+				if (step.label.startsWith('Fetch ')) {
+					const url = step.detail || step.label.slice(6);
+					return {
+						verb: isRunning ? 'Fetching' : 'Fetched',
+						primary: url,
+						meta: '',
+						fullTitle: url
+					};
+				}
+				const query = step.detail || step.label.replace(/^Search\s+/i, '');
+				return {
+					verb: isRunning ? 'Searching' : 'Searched',
+					primary: query,
+					meta: step.file_path ? `in ${basename(step.file_path)}` : '',
+					fullTitle: step.label
+				};
+			}
+			default:
+				return {
+					verb: '',
+					primary: formatStepLabel(step.label),
+					meta: '',
+					fullTitle: step.detail || step.label
+				};
+		}
+	}
+
+	let duplicateBasenames = $derived.by(() => {
+		const seen = new Map<string, Set<string>>();
+		for (const s of safeSteps) {
+			if (!s.file_path) continue;
+			const base = basename(s.file_path);
+			let paths = seen.get(base);
+			if (!paths) {
+				paths = new Set<string>();
+				seen.set(base, paths);
+			}
+			paths.add(s.file_path);
+		}
+		const dups = new Set<string>();
+		for (const [base, paths] of seen) {
+			if (paths.size > 1) dups.add(base);
+		}
+		return dups;
+	});
 
 	let totalStepMs = $derived.by(() => {
 		if (durationMs && durationMs > 0) return durationMs;
 		return safeSteps.reduce((acc, s) => acc + (s.duration_ms ?? 0), 0);
 	});
 
-	let fileCount = $derived.by(() => {
-		if (safeEditedFiles.length > 0) return safeEditedFiles.length;
-		const seen: string[] = [];
-		for (const s of safeSteps) {
-			if ((s.kind === 'edit' || s.kind === 'write') && s.file_path && !seen.includes(s.file_path)) {
-				seen.push(s.file_path);
-			}
-		}
-		return seen.length;
-	});
+	interface GroupSummary {
+		verb: string;
+		primary: string;
+		tail: string;
+		deltaAdd: number;
+		deltaDel: number;
+		hasError: boolean;
+		shimmer: boolean;
+	}
 
-	let summaryText = $derived.by(() => {
-		const parts: string[] = [];
-		const allThink = safeSteps.length > 0 && safeSteps.every((s) => s.kind === 'think');
-		if (paused) {
-			parts.push(`${safeSteps.length} ${safeSteps.length === 1 ? 'step' : 'steps'}`);
-		} else if (streaming) {
-			const running = safeSteps.find((s) => s.status === 'running');
-			if (running?.kind === 'think') {
-				parts.push('Thinking');
-			} else {
-				parts.push(running ? formatStepLabel(running.label) : 'Working');
+	function capitalize(s: string): string {
+		return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+	}
+
+	let groupSummary = $derived.by<GroupSummary>(() => {
+		const list = safeSteps;
+		let deltaAdd = 0;
+		let deltaDel = 0;
+		let failCount = 0;
+
+		for (const s of list) {
+			if (s.status === 'error') failCount += 1;
+			if (isDiffStep(s)) {
+				const d = getStepDiff(s);
+				deltaAdd += d.additions;
+				deltaDel += d.deletions;
 			}
-			parts.push(`${safeSteps.length} ${safeSteps.length === 1 ? 'step' : 'steps'}`);
-		} else if (allThink) {
-			parts.push('Thought');
-			const dur = formatDuration(totalStepMs);
-			if (dur) parts.push(dur);
-		} else {
-			parts.push(`${safeSteps.length} ${safeSteps.length === 1 ? 'step' : 'steps'}`);
-			const dur = formatDuration(totalStepMs);
-			if (dur) parts.push(dur);
 		}
-		if (fileCount > 0) {
-			parts.push(`${fileCount} ${fileCount === 1 ? 'file' : 'files'}`);
+
+		const running = streaming && !paused ? list.find((s) => s.status === 'running') : undefined;
+		if (running) {
+			const rt = stepRowTitle(running, duplicateBasenames);
+			const activeText =
+				running.kind === 'think'
+					? 'Thinking'
+					: [rt.verb, rt.primary].filter(Boolean).join(' ');
+			return {
+				verb: activeText,
+				primary: '',
+				tail: `· ${list.length} ${list.length === 1 ? 'step' : 'steps'}`,
+				deltaAdd,
+				deltaDel,
+				hasError: failCount > 0,
+				shimmer: true
+			};
 		}
-		return parts.join(' · ');
+
+		const allThink = list.length > 0 && list.every((s) => s.kind === 'think');
+		if (allThink) {
+			const dur = formatDuration(totalStepMs);
+			return {
+				verb: 'Thought',
+				primary: '',
+				tail: dur ? `· ${dur}` : '',
+				deltaAdd: 0,
+				deltaDel: 0,
+				hasError: false,
+				shimmer: false
+			};
+		}
+
+		// Same-file write + edit coalescing (e.g., "Created and edited probe.txt +9 -2")
+		const nonThink = list.filter((s) => s.kind !== 'think');
+		const allFileMods =
+			nonThink.length > 0 &&
+			nonThink.every((s) => (s.kind === 'write' || s.kind === 'edit') && Boolean(s.file_path));
+		if (allFileMods) {
+			const uniqueFiles = Array.from(new Set(nonThink.map((s) => s.file_path!)));
+			const hasWrite = nonThink.some((s) => s.kind === 'write');
+			const hasEdit = nonThink.some((s) => s.kind === 'edit');
+			const verb =
+				hasWrite && hasEdit ? 'Created and edited' : hasWrite ? 'Created' : 'Edited';
+			if (uniqueFiles.length === 1) {
+				return {
+					verb,
+					primary: basename(uniqueFiles[0]),
+					tail: failCount > 0 ? `(${failCount} failed)` : '',
+					deltaAdd,
+					deltaDel,
+					hasError: failCount > 0,
+					shimmer: false
+				};
+			}
+			return {
+				verb: `${verb} ${uniqueFiles.length} files`,
+				primary: '',
+				tail: failCount > 0 ? `(${failCount} failed)` : '',
+				deltaAdd,
+				deltaDel,
+				hasError: failCount > 0,
+				shimmer: false
+			};
+		}
+
+		// Build semantic English clauses grouped by tool category in order of first appearance.
+		const bashSteps = nonThink.filter((s) => s.kind === 'bash');
+		const readSteps = nonThink.filter((s) => s.kind === 'read');
+		const modSteps = nonThink.filter((s) => s.kind === 'edit' || s.kind === 'write');
+		const searchSteps = nonThink.filter((s) => s.kind === 'search');
+		const subSteps = nonThink.filter((s) => s.kind === 'subagent');
+		const otherSteps = nonThink.filter(
+			(s) =>
+				s.kind !== 'bash' &&
+				s.kind !== 'read' &&
+				s.kind !== 'edit' &&
+				s.kind !== 'write' &&
+				s.kind !== 'search' &&
+				s.kind !== 'subagent'
+		);
+
+		type CatKey = 'bash' | 'read' | 'mod' | 'search' | 'sub' | 'other';
+		const order: CatKey[] = [];
+		const addOrder = (k: CatKey) => {
+			if (!order.includes(k)) order.push(k);
+		};
+		for (const s of nonThink) {
+			if (s.kind === 'bash') addOrder('bash');
+			else if (s.kind === 'read') addOrder('read');
+			else if (s.kind === 'edit' || s.kind === 'write') addOrder('mod');
+			else if (s.kind === 'search') addOrder('search');
+			else if (s.kind === 'subagent') addOrder('sub');
+			else addOrder('other');
+		}
+
+		const clauses: string[] = [];
+		for (const cat of order) {
+			if (cat === 'bash' && bashSteps.length > 0) {
+				clauses.push(
+					`ran ${bashSteps.length} ${bashSteps.length === 1 ? 'command' : 'commands'}`
+				);
+			} else if (cat === 'read' && readSteps.length > 0) {
+				if (readSteps.length === 1) {
+					const r0 = readSteps[0];
+					const name = basename(r0.file_path) || '1 file';
+					clauses.push(r0.status === 'error' ? `tried to read ${name}` : `read ${name}`);
+				} else {
+					clauses.push(`read ${readSteps.length} files`);
+				}
+			} else if (cat === 'mod' && modSteps.length > 0) {
+				const files = Array.from(new Set(modSteps.map((s) => s.file_path).filter(Boolean)));
+				const hasW = modSteps.some((s) => s.kind === 'write');
+				const hasE = modSteps.some((s) => s.kind === 'edit');
+				const verb = hasW && hasE ? 'created and edited' : hasW ? 'created' : 'edited';
+				if (files.length === 1) {
+					clauses.push(`${verb} ${basename(files[0]!)}`);
+				} else {
+					clauses.push(`${verb} ${files.length || modSteps.length} files`);
+				}
+			} else if (cat === 'search' && searchSteps.length > 0) {
+				clauses.push(
+					searchSteps.length === 1 ? 'searched files' : `searched ${searchSteps.length} times`
+				);
+			} else if (cat === 'sub' && subSteps.length > 0) {
+				clauses.push(
+					`ran ${subSteps.length} ${subSteps.length === 1 ? 'subagent' : 'subagents'}`
+				);
+			} else if (cat === 'other' && otherSteps.length > 0) {
+				clauses.push(
+					`ran ${otherSteps.length} ${otherSteps.length === 1 ? 'tool' : 'tools'}`
+				);
+			}
+		}
+
+		if (clauses.length === 0) {
+			return {
+				verb: `${list.length} ${list.length === 1 ? 'step' : 'steps'}`,
+				primary: '',
+				tail: '',
+				deltaAdd,
+				deltaDel,
+				hasError: failCount > 0,
+				shimmer: false
+			};
+		}
+
+		const sentence = capitalize(clauses.join(', '));
+		const tail = failCount > 0 ? `(${failCount} failed)` : '';
+
+		return {
+			verb: sentence,
+			primary: '',
+			tail,
+			deltaAdd,
+			deltaDel,
+			hasError: failCount > 0,
+			shimmer: false
+		};
 	});
 </script>
 
-{#snippet renderStepItem(step: ToolStep & { _rolePrefix?: string }, nested: boolean)}
+{#snippet renderLayer2(step: ToolStep, isThink: boolean, isSubagent: boolean, subStatus: 'running' | 'ok' | 'error', flatSubs: (ToolStep & { _rolePrefix?: string })[], stepDiff: ComputedDiff | null, standalone: boolean)}
+	{#if isThink}
+		<div class="think-detail ws-scroll">{thinkBodyText(step)}</div>
+	{:else if isSubagent}
+		<div class="subagent-body" class:is-standalone-card={standalone}>
+			{#if step.detail}
+				<div class="subagent-prompt">
+					<span class="subagent-section-label">Task</span>
+					<div class="subagent-prompt-text ws-scroll">{step.detail}</div>
+				</div>
+			{/if}
+
+			{#if flatSubs.length === 0 && subStatus === 'running'}
+				<div class="subagent-starting">
+					<span class="ws-arc-spinner" aria-hidden="true"></span>
+					<span>{step.summary ? step.summary : 'Running in background…'}</span>
+				</div>
+			{:else if flatSubs.length > 0}
+				<div class="subagent-steps">
+					{#each flatSubs as sub (sub.id)}
+						{@render renderStepItem(sub, true, false)}
+					{/each}
+				</div>
+			{/if}
+
+			{#if subStatus === 'error' && step.error_msg}
+				<div class="subagent-err">{step.error_msg}</div>
+			{:else if step.output}
+				<div class="subagent-reply">
+					<div class="subagent-reply-head">
+						<span class="subagent-section-label">Result</span>
+						<button
+							type="button"
+							class="l2-copy ws-interactive"
+							title="Copy result"
+							onclick={() => copyText(`subout-${step.id}`, step.output ?? '')}
+						>
+							<Icons name={copiedKey === `subout-${step.id}` ? 'check' : 'copy'} size={11} />
+							<span>{copiedKey === `subout-${step.id}` ? 'Copied' : 'Copy'}</span>
+						</button>
+					</div>
+					<div class="subagent-output ws-scroll">{step.output}</div>
+				</div>
+			{/if}
+		</div>
+	{:else}
+		<div class="layer2">
+			{#if step.kind === 'edit' || step.kind === 'write'}
+				{#if step.file_path}
+					<div class="l2-bar">
+						<span class="l2-path ws-mono" title={step.file_path}>{step.file_path}</span>
+						<button
+							type="button"
+							class="l2-copy ws-interactive"
+							onclick={() => copyText(`path-${step.id}`, step.file_path ?? '')}
+						>
+							<Icons name={copiedKey === `path-${step.id}` ? 'check' : 'copy'} size={11} />
+							<span>{copiedKey === `path-${step.id}` ? 'Copied' : 'Copy'}</span>
+						</button>
+					</div>
+				{/if}
+
+				{#if step.status === 'error' && (step.error_msg || !stepDiff || stepDiff.hunks.length === 0)}
+					<div class="l2-err">{step.error_msg || step.output || 'Edit failed'}</div>
+				{:else if stepDiff && stepDiff.hunks.length > 0}
+					<div class="diff-card ws-diff-code ws-scroll">
+						{#each stepDiff.hunks as hunk, hunkIdx (hunk.header + hunkIdx)}
+							{#if hunkIdx > 0}
+								<div class="diff-sep" aria-hidden="true"></div>
+							{/if}
+							{#each hunk.lines as line, idx (idx)}
+								<div
+									class="diff-row"
+									class:is-add={line.kind === 'add'}
+									class:is-del={line.kind === 'del'}
+								>
+									<span class="diff-ln ws-tabular">
+										{line.kind === 'del' ? (line.oldLine ?? '') : (line.newLine ?? line.oldLine ?? '')}
+									</span>
+									<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderDiffLineHtml escapes all text -->
+									<span class="diff-code">{@html renderDiffLineHtml(line, step.file_path)}</span>
+								</div>
+							{/each}
+						{/each}
+					</div>
+				{:else if step.output}
+					<pre class="l2-out ws-scroll ws-mono">{step.output}</pre>
+				{/if}
+			{:else if step.kind === 'bash'}
+				{@const cmd = bashCommandText(step)}
+				{#if cmd}
+					<div class="bash-cmd-box ws-code-block">
+						<div class="bash-cmd-row">
+							<span class="bash-prompt ws-mono" aria-hidden="true">$</span>
+							<!-- eslint-disable-next-line svelte/no-at-html-tags -- highlightCode escapes all text -->
+							<code class="bash-cmd-code ws-mono">{@html highlightCode(cmd, 'bash').html}</code>
+							<button
+								type="button"
+								class="l2-copy l2-copy--dark ws-interactive"
+								title="Copy command"
+								onclick={() => copyText(`cmd-${step.id}`, cmd)}
+							>
+								<Icons name={copiedKey === `cmd-${step.id}` ? 'check' : 'copy'} size={11} />
+								<span>{copiedKey === `cmd-${step.id}` ? 'Copied' : 'Copy'}</span>
+							</button>
+						</div>
+					</div>
+				{/if}
+
+				{#if step.exit_code !== undefined && step.exit_code !== 0}
+					<div class="l2-err">Exit code {step.exit_code}</div>
+				{:else if step.status === 'error' && step.error_msg}
+					<div class="l2-err">{step.error_msg}</div>
+				{/if}
+
+				{#if step.output}
+					<div class="l2-out-wrap">
+						<div class="l2-out-head">
+							<span class="l2-out-label">Output</span>
+							<button
+								type="button"
+								class="l2-copy ws-interactive"
+								title="Copy output"
+								onclick={() => copyText(`out-${step.id}`, step.output ?? '')}
+							>
+								<Icons name={copiedKey === `out-${step.id}` ? 'check' : 'copy'} size={11} />
+								<span>{copiedKey === `out-${step.id}` ? 'Copied' : 'Copy'}</span>
+							</button>
+						</div>
+						<pre class="l2-out ws-scroll ws-mono">{step.output}</pre>
+					</div>
+				{/if}
+			{:else if step.kind === 'read'}
+				{#if step.file_path}
+					<div class="l2-bar">
+						<span class="l2-path ws-mono" title={step.file_path}>{step.file_path}</span>
+						<button
+							type="button"
+							class="l2-copy ws-interactive"
+							onclick={() => copyText(`read-${step.id}`, step.output || step.file_path || '')}
+						>
+							<Icons name={copiedKey === `read-${step.id}` ? 'check' : 'copy'} size={11} />
+							<span>{copiedKey === `read-${step.id}` ? 'Copied' : 'Copy'}</span>
+						</button>
+					</div>
+				{/if}
+
+				{#if step.status === 'error'}
+					<div class="l2-err">{step.error_msg || step.output || 'File not found'}</div>
+				{:else if step.output}
+					{@const codeLines = parseReadLines(step)}
+					<div class="read-card ws-diff-code ws-scroll">
+						{#each codeLines as cl, idx (idx)}
+							<div class="read-row">
+								<span class="diff-ln ws-tabular">{cl.ln}</span>
+								<!-- eslint-disable-next-line svelte/no-at-html-tags -- highlightLine escapes all text -->
+								<span class="diff-code">{@html highlightLine(cl.text, step.file_path)}</span>
+							</div>
+						{/each}
+					</div>
+				{/if}
+			{:else}
+				{#if step.file_path || step.detail}
+					<div class="l2-bar">
+						<span class="l2-path ws-mono">{step.file_path || step.detail}</span>
+						<button
+							type="button"
+							class="l2-copy ws-interactive"
+							onclick={() => copyText(`det-${step.id}`, step.detail || step.file_path || '')}
+						>
+							<Icons name={copiedKey === `det-${step.id}` ? 'check' : 'copy'} size={11} />
+							<span>{copiedKey === `det-${step.id}` ? 'Copied' : 'Copy'}</span>
+						</button>
+					</div>
+				{/if}
+				{#if step.status === 'error' && step.error_msg}
+					<div class="l2-err">{step.error_msg}</div>
+				{/if}
+				{#if step.output}
+					<pre class="l2-out ws-scroll ws-mono">{step.output}</pre>
+				{/if}
+			{/if}
+		</div>
+	{/if}
+{/snippet}
+
+{#snippet renderStepItem(step: ToolStep & { _rolePrefix?: string }, nested: boolean, standalone: boolean)}
 	{@const expandable = hasDetail(step)}
 	{@const diffStep = isDiffStep(step)}
 	{@const stepDiff = diffStep ? getStepDiff(step) : null}
@@ -231,37 +810,53 @@
 	{@const flatSubs = isSubagent ? flattenSubsteps(step.substeps) : []}
 	{@const latestSub = flatSubs.length > 0 ? flatSubs[flatSubs.length - 1] : undefined}
 	{@const thinkPreview = isThink && !stepOpen ? thinkPreviewLine(step) : ''}
+	{@const isRunning = subStatus === 'running' && !paused}
+	{@const titleParts = stepRowTitle(step, duplicateBasenames)}
 
-	<div class="step-item" class:is-error={subStatus === 'error'}>
+	<div
+		class="step-item"
+		class:is-standalone={standalone}
+		class:is-nested={nested}
+		class:is-error={subStatus === 'error'}
+		class:is-running={isRunning}
+		class:is-open={stepOpen}
+		data-step-id={step.id}
+	>
 		<div class="step-row" class:is-think={isThink} class:is-subagent={isSubagent}>
 			<button
 				type="button"
 				class="step-trigger ws-interactive"
 				disabled={!expandable}
 				aria-expanded={expandable ? stepOpen : undefined}
+				title={titleParts.fullTitle}
 				onclick={() => {
 					if (expandable) toggleStep(step.id);
 				}}
 			>
-				<span class="step-icon">
-					{#if subStatus === 'running' && !paused}
-						<span class="ws-dot-active"></span>
-					{:else if subStatus === 'error'}
-						<span class="step-err-icon"><Icons name="alert" size={13} /></span>
-					{:else}
-						<Icons name={stepIcon(step.kind)} size={13} />
-					{/if}
-				</span>
+				{#if !standalone || isSubagent || isThink}
+					<span class="step-icon" class:is-running={isRunning}>
+						{#if subStatus === 'error'}
+							<span class="step-err-icon"><Icons name="alert" size={13} /></span>
+						{:else if isSubagent && isRunning}
+							<span class="ws-arc-spinner" aria-hidden="true"></span>
+						{:else}
+							<Icons name={stepIcon(step.kind)} size={13} />
+						{/if}
+					</span>
+				{/if}
 
 				{#if isThink}
-					<span class="think-label">
+					<span class="think-label" class:ws-text-shimmer={isRunning}>
 						{step.status === 'running' ? 'Thinking' : 'Thought'}
 					</span>
 					{#if thinkPreview}
 						<span class="think-preview">{thinkPreview}</span>
 					{/if}
 				{:else if isSubagent}
-					<span class="step-label step-label--subagent">{formatStepLabel(step.label)}</span>
+					{@const liveSubHint = isRunning && !stepOpen ? (step.summary || (latestSub?.label ? formatStepLabel(latestSub.label) : '')) : ''}
+					<span class="step-primary" class:ws-text-shimmer={isRunning}>
+						{formatStepLabel(step.label)}
+					</span>
 					{#if step.subagent_role}
 						<span class="subagent-role">{step.subagent_role}</span>
 					{/if}
@@ -269,19 +864,33 @@
 						<span class="subagent-count ws-tabular">
 							{flatSubs.length} {flatSubs.length === 1 ? 'step' : 'steps'}
 						</span>
-						{#if !stepOpen && subStatus === 'running' && latestSub?.label}
-							<span class="subagent-live-hint">· {formatStepLabel(latestSub.label)}</span>
-						{/if}
+					{/if}
+					{#if liveSubHint}
+						<span class="subagent-live-hint">· {liveSubHint}</span>
 					{/if}
 				{:else}
 					{#if step._rolePrefix}
 						<span class="subagent-prefix">{step._rolePrefix}</span>
 					{/if}
-					<span class="step-label">{formatStepLabel(step.label)}</span>
+					{#if titleParts.verb}
+						<span class="step-verb" class:ws-text-shimmer={isRunning}>{titleParts.verb}</span>
+					{/if}
+					{#if titleParts.primary}
+						<span
+							class="step-primary"
+							class:ws-mono={titleParts.isCodePrimary}
+							class:ws-text-shimmer={isRunning && !titleParts.verb}
+						>
+							{titleParts.primary}
+						</span>
+					{/if}
+					{#if titleParts.meta}
+						<span class="step-meta">{titleParts.meta}</span>
+					{/if}
 				{/if}
 
 				{#if stepDiff && (stepDiff.additions > 0 || stepDiff.deletions > 0)}
-					<span class="step-delta ws-mono">
+					<span class="step-delta ws-mono ws-tabular">
 						{#if stepDiff.additions > 0}
 							<span class="delta-add">+{stepDiff.additions}</span>
 						{/if}
@@ -291,16 +900,20 @@
 					</span>
 				{/if}
 
-				{#if step.duration_ms && step.duration_ms > 0}
+				{#if subStatus === 'error'}
+					<span class="step-failed">Failed</span>
+				{/if}
+
+				{#if step.duration_ms && step.duration_ms > 0 && (!standalone || isSubagent)}
 					<span class="step-dur ws-tabular">{formatDuration(step.duration_ms)}</span>
 				{/if}
-			</button>
 
-			{#if step.file_path && (step.kind === 'edit' || step.kind === 'write')}
-				<span class="file-chip ws-mono" title={step.file_path}>
-					{shortPath(step.file_path)}
-				</span>
-			{/if}
+				{#if expandable}
+					<span class="step-chev" aria-hidden="true">
+						<Icons name={stepOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+					</span>
+				{/if}
+			</button>
 
 			{#each ports as port (port)}
 				<button
@@ -312,132 +925,89 @@
 					:{port}
 				</button>
 			{/each}
-
-			{#if expandable}
-				<button
-					type="button"
-					class="step-chev-btn ws-interactive"
-					tabindex="-1"
-					aria-hidden="true"
-					onclick={() => toggleStep(step.id)}
-				>
-					<Icons name={stepOpen ? 'chevron-down' : 'chevron-right'} size={12} />
-				</button>
-			{/if}
 		</div>
 
 		{#if stepOpen && expandable}
-			{#if isThink}
-				<div class="think-detail ws-scroll">{thinkBodyText(step)}</div>
-			{:else if isSubagent}
-				<div class="subagent-nested">
-					{#if flatSubs.length === 0 && subStatus === 'running'}
-						<div class="subagent-starting">Starting subagent…</div>
-					{:else}
-						{#each flatSubs as sub (sub.id)}
-							{@render renderStepItem(sub, true)}
-						{/each}
-					{/if}
-					{#if step.output}
-						<div class="subagent-output ws-scroll">{step.output}</div>
-					{/if}
-				</div>
-			{:else}
-				<div class="step-detail">
-					{#if stepDiff && stepDiff.hunks.length > 0}
-						<div class="inline-diff ws-diff-code">
-							{#each stepDiff.hunks as hunk (hunk.header)}
-								<div class="inline-hunk-head">{hunk.header}</div>
-								{#each hunk.lines as line, idx (idx)}
-									<div
-										class="inline-diff-row"
-										class:ws-diff-line-add={line.kind === 'add'}
-										class:ws-diff-line-del={line.kind === 'del'}
-									>
-										<span class="inline-ln">{line.oldLine ?? ''}</span>
-										<span class="inline-ln">{line.newLine ?? ''}</span>
-										<span class="inline-sign">
-											{line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}
-										</span>
-										<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderDiffLineHtml escapes all text -->
-										<span class="inline-text">{@html renderDiffLineHtml(line, step.file_path)}</span>
-									</div>
-								{/each}
-							{/each}
-						</div>
-					{:else if step.kind === 'bash'}
-						<div class="ws-code-block bash-block">
-							{#if step.detail}
-								<div class="bash-cmd ws-mono">$ {step.detail}</div>
-							{/if}
-							{#if step.output}
-								<pre class="ws-code-scroll"><code>{step.output}</code></pre>
-							{/if}
-						</div>
-					{:else}
-						{#if step.detail}
-							<div class="plain-detail ws-mono">{step.detail}</div>
-						{/if}
-						{#if step.output}
-							<pre class="plain-output ws-scroll ws-mono">{step.output}</pre>
-						{/if}
-					{/if}
-				</div>
-			{/if}
+			{@render renderLayer2(step, isThink, isSubagent, subStatus, flatSubs, stepDiff, standalone)}
 		{/if}
 	</div>
 {/snippet}
 
-<div class="worklog" class:is-open={isExpanded}>
-	<button
-		type="button"
-		class="worklog-head ws-interactive"
-		aria-expanded={isExpanded}
-		onclick={toggleFold}
-	>
-		<span class="worklog-chev" aria-hidden="true">
-			<Icons name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
-		</span>
-		{#if streaming && !paused}
-			<span class="ws-dot-active" aria-hidden="true"></span>
-		{/if}
-		<span class="worklog-summary ws-tabular">{summaryText}</span>
-	</button>
+{#if safeSteps.length > 0}
+	<div class="worklog" class:is-open={isExpanded} class:is-single={isSingle}>
+		{#if isSingle}
+			{@render renderStepItem(safeSteps[0], false, true)}
+		{:else}
+			<button
+				type="button"
+				class="worklog-head ws-interactive"
+				aria-expanded={isExpanded}
+				onclick={toggleFold}
+			>
+				<span class="worklog-verb" class:ws-text-shimmer={groupSummary.shimmer}>
+					{groupSummary.verb}
+				</span>
+				{#if groupSummary.primary}
+					<span class="worklog-primary">{groupSummary.primary}</span>
+				{/if}
+				{#if groupSummary.deltaAdd > 0 || groupSummary.deltaDel > 0}
+					<span class="step-delta ws-mono ws-tabular">
+						{#if groupSummary.deltaAdd > 0}
+							<span class="delta-add">+{groupSummary.deltaAdd}</span>
+						{/if}
+						{#if groupSummary.deltaDel > 0}
+							<span class="delta-del">-{groupSummary.deltaDel}</span>
+						{/if}
+					</span>
+				{/if}
+				{#if groupSummary.tail}
+					<span class="worklog-tail" class:is-err={groupSummary.hasError}>
+						{groupSummary.tail}
+					</span>
+				{/if}
+				<span class="worklog-chev" aria-hidden="true">
+					<Icons name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
+				</span>
+			</button>
 
-	{#if isExpanded}
-		<div class="worklog-list">
-			{#each safeSteps as step (step.id)}
-				{@render renderStepItem(step, false)}
-			{/each}
-		</div>
-	{/if}
-</div>
+			{#if isExpanded}
+				<div class="worklog-card">
+					{#each safeSteps as step (step.id)}
+						{@render renderStepItem(step, false, false)}
+					{/each}
+				</div>
+			{/if}
+		{/if}
+	</div>
+{/if}
 
 <style>
-	/* Borderless inline disclosure — calm hierarchy, never looks like a user prompt box */
 	.worklog {
 		display: flex;
 		flex-direction: column;
 		align-items: flex-start;
-		gap: 4px;
+		gap: 6px;
 		width: 100%;
+		min-width: 0;
 	}
 
+	/* Collapsed / group disclosure trigger — borderless inline line, zero card chrome */
 	.worklog-head {
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
+		flex-wrap: wrap;
+		gap: 5px;
 		min-height: 28px;
 		max-width: 100%;
-		padding: 0 8px 0 4px;
+		padding: 2px 6px 2px 4px;
 		margin-left: -4px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-3);
 		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
+		font-size: var(--ws-text-md);
+		line-height: 1.4;
 		cursor: pointer;
 		text-align: left;
 	}
@@ -446,41 +1016,73 @@
 		background: var(--ws-hover-canvas);
 	}
 
+	.worklog-verb {
+		font-weight: 450;
+		color: var(--ws-ink-3);
+	}
+	.worklog-head:hover .worklog-verb {
+		color: var(--ws-ink-2);
+	}
+
+	.worklog-primary {
+		font-weight: 500;
+		color: var(--ws-ink);
+	}
+
+	.worklog-tail {
+		color: var(--ws-ink-3);
+	}
+	.worklog-tail.is-err {
+		color: var(--hk-err);
+	}
+
 	.worklog-chev {
 		display: inline-flex;
-		color: var(--ws-ink-3);
+		align-items: center;
+		color: var(--ws-ink-muted);
 		flex: none;
+		margin-left: 1px;
+	}
+	.worklog-head:hover .worklog-chev {
+		color: var(--ws-ink-2);
 	}
 
-	.worklog-summary {
-		min-width: 0;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.worklog-list {
+	/* Layer 1 expanded stacked list — ONE hairline-divided rounded card, zero nested boxes */
+	.worklog-card {
 		display: flex;
 		flex-direction: column;
 		width: 100%;
-		margin-left: 6px;
-		padding-left: 10px;
-		border-left: 1.5px solid var(--ws-border-soft);
-		gap: 2px;
+		min-width: 0;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-elevated-bg);
+		overflow: hidden;
+	}
+
+	.worklog-card > .step-item + .step-item {
+		border-top: 1px solid var(--ws-border-soft);
 	}
 
 	.step-item {
+		position: relative;
 		width: 100%;
+		min-width: 0;
 	}
-	.step-item.is-error > .step-row .step-label {
-		color: var(--hk-err);
+
+	.step-item.is-running:not(.is-standalone)::before {
+		content: '';
+		position: absolute;
+		left: 0;
+		top: 6px;
+		bottom: 6px;
+		width: 2px;
+		background: var(--ws-ink);
 	}
 
 	.step-row {
 		display: flex;
 		align-items: center;
 		gap: 6px;
-		min-height: 30px;
 		min-width: 0;
 		width: 100%;
 	}
@@ -488,26 +1090,37 @@
 	.step-trigger {
 		display: flex;
 		align-items: center;
-		gap: 7px;
+		gap: 6px;
 		flex: 1;
 		min-width: 0;
-		min-height: 30px;
-		padding: 4px 8px 4px 4px;
+		min-height: 34px;
+		padding: 6px 10px;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-md);
+		line-height: 1.35;
 		cursor: pointer;
 		text-align: left;
 	}
+
+	/* Standalone (1-step group): borderless inline disclosure like Claude Code */
+	.step-item.is-standalone > .step-row > .step-trigger {
+		flex: 0 1 auto;
+		min-height: 28px;
+		padding: 2px 6px 2px 4px;
+		margin-left: -4px;
+		border-radius: var(--ws-radius-sm);
+		max-width: 100%;
+	}
+
 	.step-trigger:disabled {
 		cursor: default;
 	}
 	.step-trigger:not(:disabled):hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
 	}
 
 	.step-icon {
@@ -516,7 +1129,10 @@
 		justify-content: center;
 		width: 14px;
 		flex: none;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-3);
+	}
+	.step-icon.is-running {
+		color: var(--ws-ink);
 	}
 
 	.step-err-icon {
@@ -524,23 +1140,81 @@
 		color: var(--hk-err);
 	}
 
-	.step-label {
-		flex: 1 1 0%;
+	.step-verb {
+		flex: none;
+		color: var(--ws-ink-3);
+		font-weight: 450;
+		white-space: nowrap;
+	}
+
+	.step-primary {
+		flex: 0 1 auto;
 		min-width: 0;
-		color: var(--hk-text-2);
+		color: var(--ws-ink);
+		font-weight: 500;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
+	.step-primary.ws-mono {
+		font-size: var(--ws-text-sm);
+		font-weight: 450;
+	}
 
-	.step-label--subagent {
-		flex: 0 1 auto;
-		min-width: 0;
-		font-weight: 500;
-		color: var(--ws-ink);
+	.step-meta {
+		flex: none;
+		color: var(--ws-ink-3);
+		font-size: var(--ws-text-sm);
 		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
+	}
+
+	.step-failed {
+		flex: none;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		color: var(--hk-err);
+		white-space: nowrap;
+	}
+
+	.step-delta {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex: none;
+		white-space: nowrap;
+		font-size: var(--ws-text-sm);
+	}
+	.delta-add {
+		color: var(--ws-diff-add-ink);
+	}
+	.delta-del {
+		color: var(--ws-diff-del-ink);
+	}
+
+	.step-dur {
+		margin-left: auto;
+		flex: none;
+		white-space: nowrap;
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-muted);
+	}
+
+	.step-chev {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-muted);
+		flex: none;
+		margin-left: auto;
+	}
+	.step-item.is-standalone > .step-row > .step-trigger .step-chev {
+		margin-left: 1px;
+	}
+	.step-dur + .step-chev {
+		margin-left: 2px;
+	}
+	.step-trigger:not(:disabled):hover .step-chev {
+		color: var(--ws-ink-2);
 	}
 
 	/* Thought row & calm italic expanded prose */
@@ -549,7 +1223,6 @@
 		font-weight: 500;
 		color: var(--ws-ink-2);
 	}
-
 	.think-preview {
 		flex: 1 1 auto;
 		min-width: 0;
@@ -560,22 +1233,22 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
-
 	.think-detail {
-		margin: 2px 0 6px 21px;
+		margin: 2px 10px 10px 26px;
 		padding: 6px 10px;
-		border-left: 1px solid var(--ws-border-soft);
-		max-height: 240px;
+		border-left: 1.5px solid var(--ws-border-soft);
+		max-height: 260px;
 		overflow-y: auto;
 		font-size: var(--ws-text-sm);
 		line-height: 18px;
 		font-style: italic;
 		color: var(--ws-ink-2);
 		white-space: pre-wrap;
+		overflow-wrap: anywhere;
 		word-break: break-word;
 	}
 
-	/* Subagent role badge, live count & nested 1px guide */
+	/* Subagent metadata */
 	.subagent-role {
 		display: inline-flex;
 		align-items: center;
@@ -586,21 +1259,15 @@
 		color: var(--ws-ink-2);
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
-		flex: 0 0 auto;
-		flex-shrink: 0;
+		flex: none;
 		white-space: nowrap;
 	}
-
 	.subagent-count {
-		display: inline-flex;
-		align-items: center;
-		flex: 0 0 auto;
-		flex-shrink: 0;
+		flex: none;
 		font-size: var(--ws-text-xs);
 		color: var(--ws-ink-3);
 		white-space: nowrap;
 	}
-
 	.subagent-live-hint {
 		flex: 1 1 0%;
 		min-width: 0;
@@ -610,7 +1277,6 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 	}
-
 	.subagent-prefix {
 		flex: none;
 		font-size: var(--ws-text-xs);
@@ -618,99 +1284,100 @@
 		color: var(--ws-ink-3);
 		white-space: nowrap;
 	}
-
-	.subagent-nested {
-		margin: 2px 0 6px 10px;
-		padding-left: 12px;
-		border-left: 1px solid var(--ws-border-soft);
+	.subagent-body {
 		display: flex;
 		flex-direction: column;
-		gap: 2px;
+		margin: 2px 10px 10px 10px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-subtle);
+		overflow: hidden;
+		min-width: 0;
 	}
-
+	.subagent-body.is-standalone-card {
+		margin: 4px 0 2px 0;
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-elevated-bg);
+	}
+	.subagent-prompt {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		padding: 8px 10px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		background: var(--ws-surface-subtle);
+	}
+	.subagent-section-label {
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		color: var(--ws-ink-3);
+	}
+	.subagent-prompt-text {
+		max-height: 110px;
+		overflow-y: auto;
+		font-size: var(--ws-text-sm);
+		line-height: 1.45;
+		color: var(--ws-ink-2);
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		word-break: break-word;
+	}
+	.subagent-steps {
+		display: flex;
+		flex-direction: column;
+		background: var(--ws-elevated-bg);
+	}
+	.subagent-steps > :global(.step-item + .step-item) {
+		border-top: 1px solid var(--ws-border-soft);
+	}
 	.subagent-starting {
-		padding: 4px;
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		padding: 8px 10px;
 		font-size: var(--ws-text-sm);
 		color: var(--ws-ink-3);
 	}
-
-	.subagent-output {
-		margin-top: 4px;
-		padding-top: 6px;
+	.subagent-err {
+		padding: 8px 10px;
 		border-top: 1px solid var(--ws-border-soft);
-		max-height: 180px;
+		font-size: var(--ws-text-sm);
+		color: var(--hk-err);
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+	}
+	.subagent-reply {
+		display: flex;
+		flex-direction: column;
+		border-top: 1px solid var(--ws-border-soft);
+		background: var(--ws-surface-subtle);
+	}
+	.subagent-reply-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		padding: 4px 8px 4px 10px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		background: var(--ws-canvas-bg);
+	}
+	.subagent-output {
+		padding: 8px 10px;
+		max-height: 220px;
 		overflow-y: auto;
 		font-size: var(--ws-text-sm);
-		line-height: 18px;
-		color: var(--ws-ink-2);
+		line-height: 1.5;
+		color: var(--ws-ink);
 		white-space: pre-wrap;
+		overflow-wrap: anywhere;
 		word-break: break-word;
-	}
-
-	.step-delta {
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
-		flex: 0 0 auto;
-		flex-shrink: 0;
-		white-space: nowrap;
-		font-size: var(--ws-text-xs);
-	}
-	.delta-add {
-		color: var(--ws-diff-add-ink);
-	}
-	.delta-del {
-		color: var(--ws-diff-del-ink);
-	}
-
-	.step-dur {
-		flex: 0 0 auto;
-		flex-shrink: 0;
-		white-space: nowrap;
-		font-size: var(--ws-text-xs);
-		color: var(--hk-text-3);
-	}
-	.step-row.is-subagent .step-dur {
-		margin-left: auto;
-	}
-
-	.step-chev-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 24px;
-		height: 24px;
-		padding: 0;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--hk-text-3);
-		cursor: pointer;
-		flex: 0 0 auto;
-		flex-shrink: 0;
-	}
-	.step-chev-btn:hover {
-		background: var(--hk-hover);
-		color: var(--hk-text);
-	}
-
-	.file-chip {
-		display: inline-flex;
-		align-items: center;
-		height: 22px;
-		padding: 0 7px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-muted);
-		color: var(--ws-ink-2);
-		font-size: var(--ws-text-xs);
-		flex: none;
 	}
 
 	.chip-btn {
 		display: inline-flex;
 		align-items: center;
-		height: 24px;
+		height: 22px;
 		padding: 0 7px;
+		margin-right: 6px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
 		background: var(--ws-elevated-bg);
@@ -725,114 +1392,235 @@
 	}
 	.chip-btn--port {
 		color: var(--ws-ink);
-		border-color: var(--ws-border-soft);
 	}
 
-	.step-detail {
-		padding: 6px 0 8px 20px;
+	/* ---------- Layer 2 Detail Surface ---------- */
+
+	.layer2 {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		min-width: 0;
+		padding: 4px 10px 12px 10px;
 	}
 
-	.inline-diff {
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
-		overflow-x: auto;
+	.step-item.is-standalone > .layer2 {
+		padding: 4px 0 4px 0;
 	}
 
-	.inline-hunk-head {
-		padding: 4px 8px;
-		background: var(--ws-rail-bg);
-		color: var(--hk-text-3);
-		font-size: var(--ws-text-xs);
-		border-bottom: 1px solid var(--ws-border-soft);
-	}
-
-	.inline-diff-row {
-		display: grid;
-		grid-template-columns: 34px 34px 16px minmax(0, 1fr);
-		align-items: baseline;
-		padding: 0 8px 0 4px;
-		white-space: pre;
-		line-height: 18px;
-	}
-
-	.inline-ln {
-		padding-right: 6px;
-		text-align: right;
-		font-size: var(--ws-text-xs);
-		color: var(--hk-text-3);
-		user-select: none;
-	}
-
-	.inline-sign {
-		text-align: center;
-		color: var(--hk-text-3);
-		user-select: none;
-	}
-
-	.inline-text {
+	.l2-bar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
 		min-width: 0;
 	}
 
-	.bash-block .bash-cmd {
-		padding: 7px 12px;
-		border-bottom: 1px solid var(--hk-code-border);
-		background: var(--hk-code-bar);
-		color: var(--hk-code-key);
+	.l2-path {
+		min-width: 0;
+		flex: 1;
 		font-size: var(--ws-text-sm);
-		overflow-x: auto;
-	}
-	.bash-block pre {
-		max-height: 240px;
-		overflow-y: auto;
-	}
-
-	.plain-detail {
-		font-size: var(--ws-text-sm);
-		color: var(--hk-text-2);
-		margin-bottom: 4px;
+		color: var(--ws-ink-3);
+		overflow-wrap: anywhere;
 		word-break: break-word;
+		line-height: 1.4;
 	}
 
-	.plain-output {
-		margin: 0;
-		padding: 8px 10px;
-		max-height: 220px;
-		overflow: auto;
+	.l2-copy {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		height: 22px;
+		padding: 0 7px;
 		border: 1px solid var(--ws-border-soft);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-rail-bg);
+		background: var(--ws-canvas-bg);
+		color: var(--ws-ink-3);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		cursor: pointer;
+		flex: none;
+		white-space: nowrap;
+	}
+	.l2-copy:hover {
+		border-color: var(--ws-border-strong);
+		color: var(--ws-ink);
+	}
+	.l2-copy--dark {
+		border-color: rgb(255 255 255 / 0.12);
+		background: rgb(255 255 255 / 0.05);
+		color: var(--hk-code-comment, #a1a1aa);
+	}
+	.l2-copy--dark:hover {
+		border-color: rgb(255 255 255 / 0.24);
+		color: var(--hk-code-text, #f4f4f5);
+	}
+
+	.l2-err {
 		font-size: var(--ws-text-sm);
-		line-height: 18px;
-		color: var(--hk-text-2);
+		line-height: 1.45;
+		color: var(--hk-err);
 		white-space: pre-wrap;
+		overflow-wrap: anywhere;
 		word-break: break-word;
 	}
 
-	@media (max-width: 767.98px) {
-		.worklog-head {
-			display: inline-flex;
-			align-items: center;
-			min-height: 44px;
-			min-width: 44px;
-			height: 44px;
-			padding: 0 10px 0 4px;
-		}
+	/* Bash command dark rounded box — full wrapping, zero horizontal clipping */
+	.bash-cmd-box {
+		border-radius: var(--ws-radius-sm);
+	}
+	.bash-cmd-row {
+		display: flex;
+		align-items: flex-start;
+		gap: 8px;
+		padding: 9px 10px 9px 12px;
+		min-width: 0;
+	}
+	.bash-prompt {
+		flex: none;
+		color: var(--hk-code-comment, #8b8b94);
+		font-size: 12.5px;
+		line-height: 19px;
+		user-select: none;
+	}
+	.bash-cmd-code {
+		flex: 1;
+		min-width: 0;
+		font-size: 12.5px;
+		line-height: 19px;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		word-break: break-word;
+	}
+
+	/* Output well — max-height 400px, hard wrapping, copy button */
+	.l2-out-wrap {
+		display: flex;
+		flex-direction: column;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-subtle);
+		overflow: hidden;
+		min-width: 0;
+	}
+	.l2-out-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		padding: 4px 8px 4px 10px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		background: var(--ws-canvas-bg);
+	}
+	.l2-out-label {
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		color: var(--ws-ink-3);
+	}
+	.l2-out {
+		margin: 0;
+		padding: 9px 12px;
+		max-height: 400px;
+		overflow-y: auto;
+		overflow-x: hidden;
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
+		font-size: 12.5px;
+		line-height: 19px;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		word-break: break-word;
+	}
+	.layer2 > .l2-out {
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+	}
+
+	/* Inline Diff & Read Code Cards — single compact line-number gutter, 3px left bar, hard wrap */
+	.diff-card,
+	.read-card {
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-subtle);
+		max-height: 400px;
+		overflow-y: auto;
+		overflow-x: hidden;
+		padding: 4px 0;
+		font-size: 12.5px;
+		line-height: 19px;
+	}
+
+	.diff-sep {
+		height: 1px;
+		margin: 4px 0;
+		background: var(--ws-border-soft);
+	}
+
+	.diff-row,
+	.read-row {
+		position: relative;
+		display: grid;
+		grid-template-columns: 38px minmax(0, 1fr);
+		align-items: baseline;
+		padding: 0 12px 0 6px;
+		min-width: 0;
+	}
+
+	.diff-row.is-add {
+		background: var(--ws-diff-add-bg);
+		box-shadow: inset 3px 0 0 var(--ws-diff-add-ink);
+	}
+
+	.diff-row.is-del {
+		background: var(--ws-diff-del-bg);
+	}
+	.diff-row.is-del::before {
+		content: '';
+		position: absolute;
+		left: 0;
+		top: 0;
+		bottom: 0;
+		width: 3px;
+		background: repeating-linear-gradient(
+			-45deg,
+			var(--ws-diff-del-ink) 0 2px,
+			transparent 2px 4px
+		);
+	}
+
+	.diff-ln {
+		padding-right: 10px;
+		text-align: right;
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-muted);
+		user-select: none;
+	}
+	.diff-row.is-add .diff-ln {
+		color: var(--ws-diff-add-ink);
+		opacity: 0.85;
+	}
+	.diff-row.is-del .diff-ln {
+		color: var(--ws-diff-del-ink);
+		opacity: 0.85;
+	}
+
+	.diff-code {
+		min-width: 0;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
+		word-break: break-word;
+	}
+
+	@media (max-width: 640px) {
 		.step-trigger {
-			min-height: 44px;
-			padding: 8px 10px 8px 4px;
+			padding: 6px 8px;
 		}
-		.chip-btn {
-			min-height: 44px;
-			min-width: 44px;
-			padding: 0 12px;
+		.diff-row,
+		.read-row {
+			grid-template-columns: 32px minmax(0, 1fr);
+			padding: 0 8px 0 4px;
 		}
-		.subagent-nested {
-			margin-left: 6px;
-			padding-left: 10px;
-		}
-		.subagent-live-hint {
-			display: none;
+		.diff-ln {
+			padding-right: 7px;
 		}
 	}
 </style>

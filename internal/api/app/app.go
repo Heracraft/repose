@@ -49,6 +49,7 @@ import (
 	"github.com/heracraft/repose/internal/api/waitlist"
 	"github.com/heracraft/repose/internal/api/webhooks"
 	"github.com/heracraft/repose/internal/api/webpush"
+	"github.com/heracraft/repose/internal/api/workspaceupdate"
 	"github.com/heracraft/repose/internal/billing"
 	"github.com/heracraft/repose/internal/connproxyclient"
 	"github.com/heracraft/repose/internal/db"
@@ -65,42 +66,43 @@ import (
 
 // App is the assembled process.
 type App struct {
-	cfg          Config
-	log          *slog.Logger
-	pool         *db.Pool
-	reg          *prometheus.Registry
-	m            *metrics.M
-	sec          *secrets.Store
-	ca           *ca.CA
-	hostMgr      *hostmgr.Server
-	hostUpdates  *hostupdate.Service
-	cliLatest    *clirelease.Latest // nil reads no release (I-626)
-	engine       *ops.Engine
-	logs         *buildlog.Store
-	events       *events.Ingest
-	meterIn      *meter.Ingest
-	abuse        *abuse.Guard
-	questions    *questions.Service
-	say          *say.Service
-	routes       *webhooks.Store
-	slack        *slack.Service
-	webpush      *notify.WebPush
-	triggers     *triggers.Store
-	triggerClock *triggers.Clock
-	connectors   *connectors.Service
-	resting      *resting.Service
-	resume       *resume.Resumer
-	outbox       *notify.Outbox
-	polar        *billing.Polar
-	billing      *billing.Service
-	overage      *billing.Overage
-	hooks        *billing.Webhooks
-	gate         *billing.Gate
-	seats        *waitlist.Service
-	bcfg         billing.Config
-	server       *httpapi.Server
-	version      string
-	otelOff      func(context.Context) error
+	cfg              Config
+	log              *slog.Logger
+	pool             *db.Pool
+	reg              *prometheus.Registry
+	m                *metrics.M
+	sec              *secrets.Store
+	ca               *ca.CA
+	hostMgr          *hostmgr.Server
+	hostUpdates      *hostupdate.Service
+	workspaceUpdates *workspaceupdate.Service
+	cliLatest        *clirelease.Latest // nil reads no release (I-626)
+	engine           *ops.Engine
+	logs             *buildlog.Store
+	events           *events.Ingest
+	meterIn          *meter.Ingest
+	abuse            *abuse.Guard
+	questions        *questions.Service
+	say              *say.Service
+	routes           *webhooks.Store
+	slack            *slack.Service
+	webpush          *notify.WebPush
+	triggers         *triggers.Store
+	triggerClock     *triggers.Clock
+	connectors       *connectors.Service
+	resting          *resting.Service
+	resume           *resume.Resumer
+	outbox           *notify.Outbox
+	polar            *billing.Polar
+	billing          *billing.Service
+	overage          *billing.Overage
+	hooks            *billing.Webhooks
+	gate             *billing.Gate
+	seats            *waitlist.Service
+	bcfg             billing.Config
+	server           *httpapi.Server
+	version          string
+	otelOff          func(context.Context) error
 }
 
 // New wires the process. Nothing listens yet.
@@ -202,6 +204,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	// serves the channel and stores holds; the grpc one, which holds the
 	// streams, records Hellos and delivers holds.
 	a.hostUpdates = &hostupdate.Service{Pool: a.pool, Send: a.hostMgr, Rollbacks: a.m.HostdUpdatesRefusedTotal, Log: log.With("component", "api")}
+	// Zero-restart repose-workspace binary hot-swaps (DECISIONS I-2096).
+	a.workspaceUpdates = &workspaceupdate.Service{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api")}
 	a.say = say.New(a.pool, a.hostMgr, log)
 	a.say.Metrics = a.m
 	a.events.SetSays(a.say)
@@ -272,6 +276,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			// Its version, its updater's last install and its hold
 			// (DECISIONS I-2065, I-2066).
 			a.hostUpdates.OnHello(ctx, hostID, h)
+			// Active zero-restart workspace binary rollout (DECISIONS I-2096).
+			a.workspaceUpdates.OnHello(ctx, hostID, h)
 			return nil
 		},
 		Heartbeat: a.hostUpdates.OnHeartbeat,
@@ -289,6 +295,9 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 				return
 			}
 			if a.hostUpdates.OnResult(ctx, hostID, r) { // a SetUpdateHold (I-2066)
+				return
+			}
+			if a.workspaceUpdates.OnResult(ctx, hostID, r) { // a SetWorkspaceBinary (I-2096)
 				return
 			}
 			a.engine.OnResult(ctx, hostID, r)
@@ -618,6 +627,8 @@ func (a *App) Run(ctx context.Context) error {
 		// The owners' update holds (DECISIONS I-2066): only this process
 		// holds the streams.
 		go a.hostUpdates.Run(bg)
+		// Zero-restart workspace daemon rollout delivery (DECISIONS I-2096).
+		go a.workspaceUpdates.Run(bg)
 		go a.loops(bg)
 	}
 	if a.cfg.MetricsListen != "" && a.cfg.MetricsListen != "off" {

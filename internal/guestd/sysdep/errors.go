@@ -22,6 +22,17 @@ const (
 	// CodeMenuFailed: an ApplyMenu item did not install or start
 	// (DECISIONS I-1460).
 	CodeMenuFailed = "menu_failed"
+	// CodeNoSpace: insufficient free disk space on the guest volume
+	// (DECISIONS I-2096).
+	CodeNoSpace = "no_space"
+	// CodeChecksumMismatch: staged binary size or SHA-256 did not match
+	// (DECISIONS I-2096).
+	CodeChecksumMismatch = "checksum_mismatch"
+	// CodeSelftestFailed: staged binary failed --selfcheck (DECISIONS I-2096).
+	CodeSelftestFailed = "selftest_failed"
+	// CodeFailedPrecondition: SwapWorkspaceBinary called without a matching
+	// verified staged binary (DECISIONS I-2096).
+	CodeFailedPrecondition = "failed_precondition"
 )
 
 // Unimplemented is a request the guest's runtime does not serve.

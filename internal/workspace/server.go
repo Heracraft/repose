@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,8 +32,10 @@ type Config struct {
 	AttachmentDir string
 	PrefsPath     string
 	TriggersPath  string
+	ThreadsDir    string
 	Demo          bool
 	Mode          string // "local" | "hosted"
+	Version       string
 	Logger        *slog.Logger
 }
 
@@ -57,9 +60,10 @@ type Server struct {
 	notifier    *WorkspaceNotifier
 	idle        *IdleTracker
 
-	gitCache   *Coalescer
-	filesCache *Coalescer
-	portsCache *Coalescer
+	gitCache      *Coalescer
+	filesCache    *Coalescer
+	portsCache    *Coalescer
+	commandsCache *slashCommandsCache
 
 	// Browser CDP/VNC loopback ports (overridable in tests).
 	cdpPort          int
@@ -67,6 +71,10 @@ type Server struct {
 	desktopStartFn   func(context.Context) (string, error)
 	browserMu        sync.Mutex
 	activeBrowserTab string
+
+	ptySessions     atomic.Int64
+	browserSessions atomic.Int64
+	draining        atomic.Bool
 
 	mux *http.ServeMux
 }
@@ -100,33 +108,37 @@ func NewServer(cfg Config) *Server {
 	scanner := NewTranscriptScanner(cfg.HomeDir)
 	scanner.SetModelDiscovery(models)
 	runner := NewThreadRunner(fleet, gov, scanner, broker, cfg.Demo)
+	if cfg.ThreadsDir != "" {
+		runner.ConfigurePersistence(cfg.ThreadsDir)
+	}
 	attachments := NewAttachmentStore(cfg.AttachmentDir)
 	capturer := NewScreenshotCapturer()
 	notifier := NewWorkspaceNotifier(cfg.PrefsPath)
 
 	s := &Server{
-		cfg:         cfg,
-		homeDir:     cfg.HomeDir,
-		repoRoot:    cfg.RepoRoot,
-		httpPort:    portFromAddr(cfg.Addr),
-		previewPort: portFromAddr(cfg.PreviewAddr),
-		log:         log,
-		broker:      broker,
-		fleet:       fleet,
-		gov:         gov,
-		scanner:     scanner,
-		models:      models,
-		runner:      runner,
-		attachments: attachments,
-		capturer:    capturer,
-		notifier:    notifier,
-		idle:        NewIdleTracker(),
-		gitCache:    NewCoalescer(2 * time.Second),
-		filesCache:  NewCoalescer(10 * time.Second),
-		portsCache:  NewCoalescer(3 * time.Second),
-		cdpPort:     defaultCDPPort,
-		vncPort:     defaultVNCPort,
-		mux:         http.NewServeMux(),
+		cfg:           cfg,
+		homeDir:       cfg.HomeDir,
+		repoRoot:      cfg.RepoRoot,
+		httpPort:      portFromAddr(cfg.Addr),
+		previewPort:   portFromAddr(cfg.PreviewAddr),
+		log:           log,
+		broker:        broker,
+		fleet:         fleet,
+		gov:           gov,
+		scanner:       scanner,
+		models:        models,
+		runner:        runner,
+		attachments:   attachments,
+		capturer:      capturer,
+		notifier:      notifier,
+		idle:          NewIdleTracker(),
+		gitCache:      NewCoalescer(2 * time.Second),
+		filesCache:    NewCoalescer(10 * time.Second),
+		portsCache:    NewCoalescer(3 * time.Second),
+		commandsCache: newSlashCommandsCache(),
+		cdpPort:       defaultCDPPort,
+		vncPort:       defaultVNCPort,
+		mux:           http.NewServeMux(),
 	}
 	s.preview = NewPreviewServer(cfg.PreviewOrigin, s.isExcludedPort)
 	s.capturer.isExcludedPortFn = s.isExcludedPort
@@ -170,6 +182,62 @@ func (s *Server) Close() {
 	s.broker.Close()
 }
 
+// SetDraining marks whether the server is draining for a zero-restart hot-swap.
+func (s *Server) SetDraining(v bool) {
+	if s == nil {
+		return
+	}
+	s.draining.Store(v)
+}
+
+// IsDraining reports whether the server has started draining for a hot-swap.
+func (s *Server) IsDraining() bool {
+	if s == nil {
+		return false
+	}
+	return s.draining.Load()
+}
+
+// PTYSessions returns the count of active PTY WebSocket sessions.
+func (s *Server) PTYSessions() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.ptySessions.Load()
+}
+
+// BrowserSessions returns the count of active browser VNC WebSocket sessions.
+func (s *Server) BrowserSessions() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.browserSessions.Load()
+}
+
+// ActiveInteractiveSessions returns the total count of active PTY and browser
+// WebSocket sessions.
+func (s *Server) ActiveInteractiveSessions() int64 {
+	return s.PTYSessions() + s.BrowserSessions()
+}
+
+// ActiveTurnCount returns the number of active agent turns.
+func (s *Server) ActiveTurnCount() int {
+	if s == nil || s.runner == nil {
+		return 0
+	}
+	return s.runner.ActiveTurnCount()
+}
+
+// NotifyRestarting publishes a daemon.restarting event to connected SSE clients
+// and closes the broker so idle SSE streams return immediately.
+func (s *Server) NotifyRestarting() {
+	if s == nil || s.broker == nil {
+		return
+	}
+	s.broker.Publish(WorkspaceEvent{Type: "daemon.restarting"})
+	s.broker.Close()
+}
+
 // StartWatchers runs lightweight background watchers for TTL expiry and local
 // state changes, emitting SSE events only when state actually changes.
 func (s *Server) StartWatchers(ctx context.Context) {
@@ -184,20 +252,18 @@ func (s *Server) StartWatchers(ctx context.Context) {
 		grantTick := time.NewTicker(5 * time.Second)
 		portsTick := time.NewTicker(5 * time.Second)
 		gitTick := time.NewTicker(4 * time.Second)
-		transcriptTick := time.NewTicker(5 * time.Second)
 		attachSweepTick := time.NewTicker(1 * time.Hour)
 		scheduleTick := time.NewTicker(30 * time.Second)
 		defer grantTick.Stop()
 		defer portsTick.Stop()
 		defer gitTick.Stop()
-		defer transcriptTick.Stop()
 		defer attachSweepTick.Stop()
 		defer scheduleTick.Stop()
 
 		lastPortsFP := ""
+		havePortsFP := false
 		lastGitFP := ""
 		lastScheduleCheck := time.Now().UTC()
-		var lastTranscripts map[string]string
 
 		for {
 			select {
@@ -221,7 +287,7 @@ func (s *Server) StartWatchers(ctx context.Context) {
 				}
 				ports := normalizePorts(s.scanLocalPorts(ctx))
 				fp := portsFingerprint(ports)
-				if lastPortsFP != "" && fp != lastPortsFP {
+				if havePortsFP && fp != lastPortsFP {
 					s.portsCache.Forget(s.fleet.LocalSlug())
 					s.broker.Publish(WorkspaceEvent{
 						Type:    "ports.updated",
@@ -230,6 +296,7 @@ func (s *Server) StartWatchers(ctx context.Context) {
 					})
 				}
 				lastPortsFP = fp
+				havePortsFP = true
 			case <-gitTick.C:
 				if s.broker.ClientCount() == 0 {
 					continue
@@ -243,43 +310,6 @@ func (s *Server) StartWatchers(ctx context.Context) {
 					})
 				}
 				lastGitFP = fp
-			case <-transcriptTick.C:
-				if s.broker.ClientCount() == 0 {
-					continue
-				}
-				cur := s.scanner.SnapshotMtimes()
-				if lastTranscripts == nil {
-					lastTranscripts = cur
-					continue
-				}
-				changedIDs, removed := diffTranscriptMtimes(lastTranscripts, cur)
-				if len(changedIDs) == 0 && !removed {
-					continue
-				}
-				lastTranscripts = cur
-				localSlug := s.fleet.LocalSlug()
-				s.broker.Publish(WorkspaceEvent{
-					Type:    "fleet.updated",
-					Machine: localSlug,
-				})
-				published := 0
-				for _, tid := range changedIDs {
-					if published >= 5 {
-						break
-					}
-					if s.runner.IsActive(localSlug, tid) {
-						continue
-					}
-					if detail, err := s.runner.GetThread(ctx, localSlug, tid); err == nil {
-						s.broker.Publish(WorkspaceEvent{
-							Type:     "thread.updated",
-							Machine:  localSlug,
-							ThreadID: tid,
-							Payload:  normalizeThreadDetail(detail),
-						})
-						published++
-					}
-				}
 			}
 		}
 	}()
@@ -330,6 +360,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/turns/{idx}/rerun", s.handleRerunTurn)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/threads/{id}/queue/{qid}", s.handleDeleteQueued)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/cancel", s.handleCancelTurn)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/compact", s.handleCompactThread)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/shell", s.handleRunThreadShell)
 	s.mux.HandleFunc("PATCH /api/v1/machines/{m}/threads/{id}", s.handleUpdateThread)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/threads/{id}", s.handleDeleteThread)
 
@@ -337,8 +369,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/attachments", s.handleUploadAttachment)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/attachments/{id}", s.handleGetAttachment)
 
-	// Agents & Files
+	// Agents, Commands & Files
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/agents", s.handleAgents)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/commands", s.handleCommands)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/files", s.handleSearchFiles)
 
 	// Git & Diffs
@@ -393,11 +426,33 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if s.cfg.PreviewOrigin != "" {
 		previewOrigin = s.preview.Origin()
 	}
+	ver := s.cfg.Version
+	if ver == "" {
+		ver = "dev"
+	}
+	activeTurns := 0
+	agyActive := false
+	if s.runner != nil {
+		activeTurns = s.runner.ActiveTurnCount()
+		agyActive = s.runner.AgyACPActive()
+	}
+	sseClients := 0
+	if s.broker != nil {
+		sseClients = s.broker.ClientCount()
+	}
 	writeJSON(w, http.StatusOK, HealthResponse{
-		OK:            true,
-		Mode:          s.cfg.Mode,
-		LocalMachine:  s.fleet.LocalSlug(),
-		PreviewOrigin: previewOrigin,
+		OK:                  true,
+		Mode:                s.cfg.Mode,
+		Version:             ver,
+		LocalMachine:        s.fleet.LocalSlug(),
+		PreviewOrigin:       previewOrigin,
+		ActiveTurns:         activeTurns,
+		AgyACPActive:        agyActive,
+		SSEClients:          sseClients,
+		PTYSessions:         s.ptySessions.Load(),
+		BrowserSessions:     s.browserSessions.Load(),
+		Draining:            s.draining.Load(),
+		SupportsDrainSignal: true,
 	})
 }
 
@@ -469,6 +524,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	s.gitCache.Forget("")
 	s.filesCache.Forget("")
 	s.portsCache.Forget("")
+	s.commandsCache.Forget()
 	s.scanner.Invalidate()
 	s.models.Invalidate()
 	s.gov.RefreshLocal(ctx)
@@ -821,6 +877,56 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
 }
 
+func (s *Server) handleCompactThread(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	id := r.PathValue("id")
+	if !isSafeSlug(m) || !isSafeThreadID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
+		return
+	}
+	var req CompactThreadRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(r, &req, 8192); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid json")
+			return
+		}
+	}
+	thread, err := s.runner.CompactThread(r.Context(), m, id, req.Instructions)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errThreadNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
+}
+
+func (s *Server) handleRunThreadShell(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	id := r.PathValue("id")
+	if !isSafeSlug(m) || !isSafeThreadID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
+		return
+	}
+	var req RunShellRequest
+	if err := decodeJSON(r, &req, 16384); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	thread, err := s.runner.RunThreadShell(r.Context(), m, id, req.Command)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errThreadNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"thread": normalizeThreadDetail(thread)})
+}
+
 func (s *Server) handleUpdateThread(w http.ResponseWriter, r *http.Request) {
 	m := r.PathValue("m")
 	id := r.PathValue("id")
@@ -866,6 +972,21 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"agents": normalizeAgents(s.models.Discover(r.Context()))})
+}
+
+func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	workDir := s.repoRoot
+	if wt := strings.TrimSpace(r.URL.Query().Get("worktree")); wt != "" {
+		worktrees := DiscoverWorktrees(r.Context(), s.repoRoot)
+		workDir = ResolveWorktreeByNameOrPath(wt, worktrees, s.repoRoot)
+	}
+	cmds := s.commandsCache.Discover(workDir, s.homeDir, s.runner.agyACP)
+	writeJSON(w, http.StatusOK, map[string]any{"commands": nonNilSlice(cmds)})
 }
 
 func (s *Server) handleSearchFiles(w http.ResponseWriter, r *http.Request) {
@@ -1595,19 +1716,4 @@ func quickGitFingerprint(ctx context.Context, repoRoot string) string {
 		return ""
 	}
 	return out
-}
-
-func diffTranscriptMtimes(prev, cur map[string]string) (changed []string, removed bool) {
-	for id, fp := range cur {
-		if prev[id] != fp {
-			changed = append(changed, id)
-		}
-	}
-	for id := range prev {
-		if _, ok := cur[id]; !ok {
-			removed = true
-			break
-		}
-	}
-	return changed, removed
 }

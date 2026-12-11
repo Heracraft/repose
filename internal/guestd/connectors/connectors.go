@@ -53,30 +53,60 @@ const directFile = connectors.DirectFile
 // Entry is one connector as guestd holds it: the delivery's fields the
 // listener needs, read back from disk after a restart.
 type Entry struct {
-	Name         string
-	ID           string
-	Kind         string
-	Transport    string
-	Grant        string
-	GrantExpires int64
-	State        string
-	Scope        string
-	UpstreamMCP  string
-	DirectOrigin string
-	DirectHeader string
-	DirectFormat string
-	HasSealed    bool
+	Name           string
+	ID             string
+	Kind           string
+	Transport      string
+	Grant          string
+	GrantExpires   int64
+	State          string
+	Scope          string
+	UpstreamMCP    string
+	DirectOrigin   string
+	DirectHeader   string
+	DirectFormat   string
+	HasSealed      bool
+	Title          string
+	Method         connectors.Method
+	Relayed        *bool
+	HasMCP         *bool
+	Scopes         []string
+	Products       []connectors.ProductSpec
+	NarrowReadBase string
+	NarrowEditBase string
+}
+
+// guestEntry builds a connectors.GuestEntry view of e for data-driven
+// metadata helpers (DECISIONS I-2097).
+func (e *Entry) guestEntry() connectors.GuestEntry {
+	ge := connectors.GuestEntry{
+		ID:             e.ID,
+		Kind:           connectors.Kind(e.Kind),
+		Transport:      connectors.Transport(e.Transport),
+		UpstreamMCP:    e.UpstreamMCP,
+		Grant:          e.Grant,
+		Scope:          e.Scope,
+		State:          e.State,
+		Title:          e.Title,
+		Method:         e.Method,
+		Relayed:        e.Relayed,
+		HasMCP:         e.HasMCP,
+		Scopes:         e.Scopes,
+		Products:       e.Products,
+		NarrowReadBase: e.NarrowReadBase,
+		NarrowEditBase: e.NarrowEditBase,
+	}
+	if e.GrantExpires > 0 {
+		ge.GrantExpires = time.Unix(e.GrantExpires, 0).UTC().Format(time.RFC3339)
+	}
+	return ge
 }
 
 // relayed reports whether the connector's HTTP path goes through the
-// connector proxy: a relay transport, or a local server of a relayed kind
-// (Grafana's mcp-grafana pointed at 9228).
+// connector proxy: a relay transport, delivered relayed metadata, or a local
+// server of a relayed kind (Grafana's mcp-grafana pointed at 9228).
 func (e *Entry) relayed() bool {
-	if e.Transport == string(connectors.TransportRelay) {
-		return true
-	}
-	d := connectors.Lookup(connectors.Kind(e.Kind))
-	return d != nil && d.Relayed
+	return e.guestEntry().IsRelayed()
 }
 
 // Handler writes the set and serves 9228.
@@ -217,17 +247,19 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 			return err
 		}
 		next[e.Name] = e
-		// A kind with no MCP server (GCP), or a provider whose MCP server
-		// did not answer (a Coolify with MCP off), is not rendered into
-		// agents.
-		if d := connectors.Lookup(connectors.Kind(e.Kind)); (d == nil || d.HasMCP()) && !c.GetMcpOff() {
+		// A kind with no MCP server (GCP or delivered has_mcp=false), or a
+		// provider whose MCP server did not answer (a Coolify with MCP off),
+		// is not rendered into agents (DECISIONS I-2097).
+		hasMCP := true
+		if c.HasMcp != nil {
+			hasMCP = c.GetHasMcp()
+		} else if d := connectors.Lookup(connectors.Kind(e.Kind)); d != nil {
+			hasMCP = d.HasMCP()
+		}
+		if hasMCP && !c.GetMcpOff() {
 			gf.MCPServers[e.Name] = connectors.ShimServer(e.Name)
 		}
-		ge := connectors.GuestEntry{ID: e.ID, Kind: connectors.Kind(e.Kind), Transport: connectors.Transport(e.Transport),
-			UpstreamMCP: e.UpstreamMCP, Grant: e.Grant, Scope: e.Scope, State: e.State}
-		if e.GrantExpires > 0 {
-			ge.GrantExpires = time.Unix(e.GrantExpires, 0).UTC().Format(time.RFC3339)
-		}
+		ge := e.guestEntry()
 		if len(c.GetMcpCache()) > 0 {
 			var mc connectors.MCPCache
 			if json.Unmarshal(c.GetMcpCache(), &mc) == nil {
@@ -361,11 +393,27 @@ func (h *Handler) writeOne(c *hostdv1.ConnectorDelivery, ghHosts []byte) (*Entry
 			}
 		}
 	}
+	var relayedPtr, hasMCPPtr *bool
+	if c.Relayed != nil {
+		v := c.GetRelayed()
+		relayedPtr = &v
+	}
+	if c.HasMcp != nil {
+		v := c.GetHasMcp()
+		hasMCPPtr = &v
+	}
+	var scopes []string
+	if len(c.GetScopes()) > 0 {
+		scopes = append([]string(nil), c.GetScopes()...)
+	}
 	return &Entry{
 		Name: c.GetName(), ID: c.GetConnectorId(), Kind: c.GetKind(), Transport: c.GetTransport(),
 		Grant: c.GetGrant(), GrantExpires: c.GetGrantExpiresUnix(), State: c.GetState(), Scope: c.GetScope(),
 		UpstreamMCP: c.GetUpstreamMcp(), DirectOrigin: c.GetDirectOrigin(), DirectHeader: c.GetDirectHeader(),
 		DirectFormat: c.GetDirectFormat(), HasSealed: len(c.GetSealed()) > 0,
+		Title: c.GetTitle(), Method: connectors.Method(c.GetMethod()), Relayed: relayedPtr, HasMCP: hasMCPPtr,
+		Scopes: scopes, Products: connectors.ProductSpecsFromDelivery(c),
+		NarrowReadBase: c.GetNarrowReadBase(), NarrowEditBase: c.GetNarrowEditBase(),
 	}, nil
 }
 
@@ -412,8 +460,12 @@ func (h *Handler) Restore() {
 		if !connectors.ValidName(name) {
 			continue
 		}
+		ge = ge.Clone()
 		e := &Entry{Name: name, ID: ge.ID, Kind: string(ge.Kind), Transport: string(ge.Transport), Grant: ge.Grant,
-			State: ge.State, Scope: ge.Scope, UpstreamMCP: ge.UpstreamMCP}
+			State: ge.State, Scope: ge.Scope, UpstreamMCP: ge.UpstreamMCP,
+			Title: ge.Title, Method: ge.Method, Relayed: ge.Relayed, HasMCP: ge.HasMCP,
+			Scopes: ge.Scopes, Products: ge.Products,
+			NarrowReadBase: ge.NarrowReadBase, NarrowEditBase: ge.NarrowEditBase}
 		if t, err := time.Parse(time.RFC3339, ge.GrantExpires); err == nil {
 			e.GrantExpires = t.Unix()
 		}
@@ -518,7 +570,8 @@ func (h *Handler) CheckGrantAsk(connector, scope string) string {
 	if scope == "" {
 		return ""
 	}
-	if d := connectors.Lookup(connectors.Kind(e.Kind)); d != nil && !d.HasScope(scope) {
+	ge := e.guestEntry()
+	if ge.KnowsScopes() && !ge.HasScope(scope) {
 		return "invalid_scope"
 	}
 	return ""

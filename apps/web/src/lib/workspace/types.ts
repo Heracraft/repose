@@ -105,17 +105,29 @@ export interface ToolStep {
 		| 'subagent'
 		| 'other';
 	label: string;
+	summary?: string;
+	command?: string;
 	detail?: string;
 	file_path?: string;
+	start_line?: number;
+	end_line?: number;
 	old_string?: string;
 	new_string?: string;
 	output?: string;
+	exit_code?: number;
+	error_msg?: string;
 	status: 'running' | 'ok' | 'error';
 	duration_ms?: number;
 	subagent_id?: string;
 	subagent_role?: string;
 	subagent_status?: 'running' | 'ok' | 'error';
 	substeps?: ToolStep[];
+}
+
+export interface TurnBlock {
+	kind: 'text' | 'step';
+	text?: string;
+	step_id?: string;
 }
 
 export interface Turn {
@@ -130,9 +142,11 @@ export interface Turn {
 	created_at: string;
 	duration_ms?: number;
 	steps: ToolStep[];
+	blocks?: TurnBlock[];
 	assistant_md: string;
 	streaming: boolean;
 	edited_files: string[];
+	executed_model?: string;
 	context_tokens: number;
 	output_tokens: number;
 	approval?: PendingApproval;
@@ -453,6 +467,19 @@ export interface SendMessageRequest {
 	attachments?: AttachmentRef[];
 	approve_plan?: boolean;
 	next_access_mode?: AccessMode;
+	fresh_session?: boolean;
+}
+
+export interface CompactThreadRequest {
+	instructions?: string;
+}
+
+export interface SlashCommandOption {
+	name: string;
+	description?: string;
+	category?: string;
+	source?: string;
+	arg_hint?: string;
 }
 
 export interface UpdateThreadRequest {

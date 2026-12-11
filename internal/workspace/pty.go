@@ -329,6 +329,8 @@ func (s *Server) HandlePTYWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	s.ptySessions.Add(1)
+	defer s.ptySessions.Add(-1)
 	defer func() { _ = conn.Close() }()
 
 	var cmd *exec.Cmd

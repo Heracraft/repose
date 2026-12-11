@@ -1375,30 +1375,53 @@ func TestCreateMachineAndRefresh(t *testing.T) {
 func TestThreadForkRenameAndDelete(t *testing.T) {
 	homeDir := t.TempDir()
 	repoDir := t.TempDir()
+	threadsDir := filepath.Join(homeDir, ".repose", "workspace-threads")
 
-	// Seed a real local Claude disk transcript with 2 turns.
+	// External non-workspace CLI transcript on disk must NOT appear in Workspace.
 	claudeDir := filepath.Join(homeDir, ".claude", "projects", "-tmp-repo")
 	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	diskID := "disk-sess-1234"
-	diskPath := filepath.Join(claudeDir, diskID+".jsonl")
-	diskJSONL := strings.Join([]string{
-		`{"type":"user","cwd":"` + repoDir + `","timestamp":"2026-12-09T00:00:01Z","uuid":"u1","message":{"role":"user","content":"First turn question"}}`,
-		`{"type":"assistant","timestamp":"2026-12-09T00:00:02Z","uuid":"a1","message":{"id":"m1","model":"claude-sonnet-4-6","content":[{"type":"text","text":"First turn answer"}]}}`,
-		`{"type":"user","cwd":"` + repoDir + `","timestamp":"2026-12-09T00:00:03Z","uuid":"u2","message":{"role":"user","content":"Second turn question"}}`,
-		`{"type":"assistant","timestamp":"2026-12-09T00:00:04Z","uuid":"a2","message":{"id":"m2","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Second turn answer"}]}}`,
-	}, "\n")
-	if err := os.WriteFile(diskPath, []byte(diskJSONL), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(claudeDir, "external-cli-sess.jsonl"), []byte(
+		`{"type":"user","cwd":"`+repoDir+`","timestamp":"2026-12-09T00:00:01Z","uuid":"u1","message":{"role":"user","content":"Terminal session"}}`+"\n",
+	), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	oldTime := time.Now().Add(-5 * time.Minute)
-	_ = os.Chtimes(diskPath, oldTime, oldTime)
+
+	// Seed a persisted Workspace thread with 2 turns.
+	diskID := "thr-saved1"
+	store := NewThreadStore(threadsDir)
+	seeded := ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:        diskID,
+			Machine:   "local",
+			Title:     "First turn question",
+			Agent:     AgentClaude,
+			Model:     "claude-sonnet-4-6",
+			Worktree:  repoDir,
+			Branch:    "main",
+			Bucket:    BucketReady,
+			Status:    "idle",
+			TurnCount: 2,
+			UpdatedAt: "2026-12-09T00:00:04Z",
+		},
+		Turns: []Turn{
+			{ID: "t1", Index: 0, Prompt: "First turn question", AssistantMD: "First turn answer", CreatedAt: "2026-12-09T00:00:01Z"},
+			{ID: "t2", Index: 1, Prompt: "Second turn question", AssistantMD: "Second turn answer", CreatedAt: "2026-12-09T00:00:03Z"},
+		},
+	}
+	if err := store.SaveThread(persistedThreadRecord{Detail: seeded}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveIndex([]ThreadSummary{seeded.ThreadSummary}); err != nil {
+		t.Fatal(err)
+	}
 
 	srv := NewServer(Config{
-		RepoRoot: repoDir,
-		HomeDir:  homeDir,
-		Demo:     false,
+		RepoRoot:   repoDir,
+		HomeDir:    homeDir,
+		ThreadsDir: threadsDir,
+		Demo:       false,
 	})
 	srv.runner.simulateLocal = true
 	defer srv.Close()
@@ -1406,6 +1429,16 @@ func TestThreadForkRenameAndDelete(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	local := srv.fleet.LocalSlug()
+
+	// Confirm non-workspace external CLI transcript is excluded from ListThreads.
+	initialList := getJSON[struct {
+		Threads []ThreadSummary `json:"threads"`
+	}](t, ts.URL+"/api/v1/threads")
+	for _, th := range initialList.Threads {
+		if th.ID == "external-cli-sess" {
+			t.Fatalf("external non-workspace transcript leaked into ListThreads: %+v", th)
+		}
+	}
 
 	// 1. Fork at turn_index: 0 -> clones only Turn 0 into "<orig> (branch)".
 	turnZero := 0
@@ -1634,26 +1667,42 @@ exit 1
 func TestSendMessageDoesNotTrapActiveDiskThread(t *testing.T) {
 	homeDir := t.TempDir()
 	repoDir := t.TempDir()
+	threadsDir := filepath.Join(homeDir, ".repose", "workspace-threads")
 
-	// Write a fresh local transcript with mtime = now (< 25s activeModWindow -> ScanLocalSummaries marks it working/active).
-	claudeDir := filepath.Join(homeDir, ".claude", "projects", "-tmp-active")
-	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+	// Seed a persisted Workspace thread that was left in status="working" / streaming=true
+	// across a daemon crash or restart.
+	diskID := "thr-crashed1"
+	store := NewThreadStore(threadsDir)
+	seeded := ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:        diskID,
+			Machine:   "local",
+			Title:     "Interrupted mid-turn",
+			Agent:     AgentClaude,
+			Model:     "claude-sonnet-4-6",
+			Worktree:  repoDir,
+			Branch:    "main",
+			Bucket:    BucketActive,
+			Status:    "working",
+			TurnCount: 1,
+			UpdatedAt: "2026-12-09T00:00:02Z",
+		},
+		Turns: []Turn{
+			{ID: "t1", Index: 0, Prompt: "Working before restart", AssistantMD: "Partial output", Streaming: true, CreatedAt: "2026-12-09T00:00:01Z"},
+		},
+	}
+	if err := store.SaveThread(persistedThreadRecord{Detail: seeded}); err != nil {
 		t.Fatal(err)
 	}
-	diskID := "external-active-sess"
-	diskPath := filepath.Join(claudeDir, diskID+".jsonl")
-	jsonl := strings.Join([]string{
-		`{"type":"user","cwd":"` + repoDir + `","timestamp":"2026-12-09T00:00:01Z","uuid":"u1","message":{"role":"user","content":"Working in tmux"}}`,
-		`{"type":"assistant","timestamp":"2026-12-09T00:00:02Z","uuid":"a1","message":{"id":"m1","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Still active in tmux"}]}}`,
-	}, "\n")
-	if err := os.WriteFile(diskPath, []byte(jsonl), 0o644); err != nil {
+	if err := store.SaveIndex([]ThreadSummary{seeded.ThreadSummary}); err != nil {
 		t.Fatal(err)
 	}
 
 	srv := NewServer(Config{
-		RepoRoot: repoDir,
-		HomeDir:  homeDir,
-		Demo:     false,
+		RepoRoot:   repoDir,
+		HomeDir:    homeDir,
+		ThreadsDir: threadsDir,
+		Demo:       false,
 	})
 	srv.runner.simulateLocal = true
 	srv.runner.streamStepDelay = 10 * time.Millisecond
@@ -1663,12 +1712,12 @@ func TestSendMessageDoesNotTrapActiveDiskThread(t *testing.T) {
 	defer ts.Close()
 	local := srv.fleet.LocalSlug()
 
-	// Confirm the disk thread initially looks active because mtime < 25s.
+	// Confirm startup reconciliation cleared the crashed working/streaming state back to idle.
 	before := getJSON[struct {
 		Thread ThreadDetail `json:"thread"`
 	}](t, ts.URL+"/api/v1/machines/"+local+"/threads/"+diskID)
-	if before.Thread.Status != "working" {
-		t.Fatalf("expected fresh disk thread to report working, got %q", before.Thread.Status)
+	if before.Thread.Status != "idle" || before.Thread.Turns[0].Streaming {
+		t.Fatalf("expected crashed thread reconciled to idle/non-streaming, got status=%q streaming=%v", before.Thread.Status, before.Thread.Turns[0].Streaming)
 	}
 
 	// Send a message (even with mode: "queue" as a stale UI might send!) -> because r.active[k] == nil,

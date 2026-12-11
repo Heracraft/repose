@@ -594,7 +594,7 @@
 			</div>
 		{:else if socketState === 'connecting'}
 			<div class="ws-term-pill" role="status" aria-live="polite">
-				<span class="ws-term-pill-dot" aria-hidden="true"></span>
+				<span class="ws-arc-spinner" aria-hidden="true"></span>
 				<span>Connecting…</span>
 			</div>
 		{:else if socketState === 'disconnected'}
@@ -927,14 +927,6 @@
 	.ws-term-pill--action {
 		height: 32px;
 		padding: 0 6px 0 10px;
-	}
-
-	.ws-term-pill-dot {
-		width: 6px;
-		height: 6px;
-		border-radius: var(--ws-radius-pill);
-		background: var(--ws-ink-3);
-		animation: ws-pulse 1.5s ease-in-out infinite;
 	}
 
 	.ws-term-pill-btn {
