@@ -2512,13 +2512,12 @@
 						<span>Shell</span>
 					</span>
 				{:else if activeContextTokens > 0 && !isStreaming && !isMobile}
-					<button
-						type="button"
-						class="ctx-meter ws-interactive"
+					<span
+						class="ctx-meter"
 						class:is-warn={contextTone === 'warn'}
 						class:is-crit={contextTone === 'crit'}
-						title={`${activeContextTokens.toLocaleString()} / ${formatCompactTokens(contextWindowLimit)} context tokens (${contextPct}%) · Click to compact`}
-						onclick={() => void workspaceStore.compactThread()}
+						title={`${activeContextTokens.toLocaleString()} / ${formatCompactTokens(contextWindowLimit)} context tokens (${contextPct}%)`}
+						aria-label={`${activeContextTokens.toLocaleString()} of ${formatCompactTokens(contextWindowLimit)} context tokens (${contextPct}%)`}
 					>
 						<svg class="ctx-ring" viewBox="0 0 16 16" aria-hidden="true">
 							<circle class="ctx-ring-bg" cx="8" cy="8" r="6" />
@@ -2532,7 +2531,7 @@
 							/>
 						</svg>
 						<span class="ws-tabular">{formatCompactTokens(activeContextTokens)}</span>
-					</button>
+					</span>
 				{/if}
 
 				{#if isStreaming}
@@ -3539,12 +3538,9 @@
 		font: inherit;
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
-		cursor: pointer;
+		cursor: default;
+		user-select: none;
 		flex: none;
-	}
-	.ctx-meter:hover {
-		background: var(--hk-hover);
-		color: var(--ws-ink-2);
 	}
 	.ctx-meter.is-warn {
 		color: var(--hk-warn, #d97706);
