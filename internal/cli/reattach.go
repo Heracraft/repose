@@ -89,7 +89,7 @@ func (r *reattacher) again(parent context.Context, out io.Writer, in <-chan []by
 			case err = <-res:
 				break probe
 			case p, ok := <-in:
-				if !ok || bytes.ContainsAny(p, "\x03\x04") {
+				if !ok || reattachStopKey(p) {
 					cancel()
 					<-res
 					if ok {
@@ -136,7 +136,7 @@ func (r *reattacher) again(parent context.Context, out io.Writer, in <-chan []by
 		case <-time.After(r.interval):
 		case <-ctx.Done():
 		case p, ok := <-in:
-			if !ok || bytes.ContainsAny(p, "\x03\x04") {
+			if !ok || reattachStopKey(p) {
 				if ok {
 					say("stopped reconnecting. `repose attach %s` attaches again.", r.slug)
 				}
@@ -144,6 +144,31 @@ func (r *reattacher) again(parent context.Context, out io.Writer, in <-chan []by
 			}
 		}
 	}
+}
+
+// reattachStopSeqs are the extended-key encodings of Ctrl-C and Ctrl-D
+// (CSI u and xterm's modifyOtherKeys) that a terminal such as Ghostty or
+// kitty still sends when a dropped SSH connection leaves extended keys on
+// (DECISIONS I-2102).
+var reattachStopSeqs = [][]byte{
+	[]byte("\x1b[99;5u"),
+	[]byte("\x1b[99;5:1u"),
+	[]byte("\x1b[27;5;99~"),
+	[]byte("\x1b[100;5u"),
+	[]byte("\x1b[100;5:1u"),
+	[]byte("\x1b[27;5;100~"),
+}
+
+func reattachStopKey(p []byte) bool {
+	if bytes.ContainsAny(p, "\x03\x04") {
+		return true
+	}
+	for _, seq := range reattachStopSeqs {
+		if bytes.Contains(p, seq) {
+			return true
+		}
+	}
+	return false
 }
 
 // waitWords is a wait as a person says it: "2 minutes", "5 seconds".

@@ -11,6 +11,7 @@
 	import type { AttachmentRef, QueuedMessage, ToolStep, Turn } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 	import ApprovalCard from './ApprovalCard.svelte';
+	import AsideCard from './AsideCard.svelte';
 	import AttachmentLightbox from './AttachmentLightbox.svelte';
 	import ComposerBar from './ComposerBar.svelte';
 	import TriggerOriginCard from './TriggerOriginCard.svelte';
@@ -74,8 +75,26 @@
 	let turns = $derived(Array.isArray(thread?.turns) ? thread.turns : []);
 	let queue = $derived(Array.isArray(thread?.queue) ? thread.queue : []);
 	let machine = $derived(workspaceStore.activeMachine);
+	let wakingState = $derived(workspaceStore.wakingState);
+	let wakeError = $derived(workspaceStore.wakeError);
+	let isBooting = $derived(!workspaceStore.initialized && !thread && !wakingState && !wakeError);
+	let isLoadingUncachedThread = $derived(
+		workspaceStore.initialized &&
+			!workspaceStore.draftNewThread &&
+			workspaceStore.loadingThread &&
+			!thread &&
+			!wakingState &&
+			!wakeError
+	);
+	let showCenteredWake = $derived(Boolean((wakingState || wakeError) && !thread));
+	let wakeElapsedSec = $derived(
+		wakingState ? Math.max(0, Math.floor((workspaceStore.nowMs - wakingState.startedAt) / 1000)) : 0
+	);
 	let isStartCanvas = $derived(
-		workspaceStore.draftNewThread || !thread || (turns.length === 0 && !thread.trigger_origin)
+		workspaceStore.initialized &&
+			!isLoadingUncachedThread &&
+			!showCenteredWake &&
+			(workspaceStore.draftNewThread || !thread || (turns.length === 0 && !thread.trigger_origin))
 	);
 
 	let isFrozen = $derived(
@@ -265,8 +284,19 @@
 		firstStepId?: string;
 	}
 
+	const MAX_RENDER_CACHE = 200;
+	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- plain memo cache, never rendered directly
+	const mdRenderCache = new Map<string, string>();
+	const turnFileChangesCache = new WeakMap<Turn, { stepsLen: number; editedLen: number; changes: TurnFileChange[] }>();
+
 	function buildTurnFileChanges(turn: Turn): TurnFileChange[] {
 		const steps = Array.isArray(turn.steps) ? turn.steps : [];
+		const edited = Array.isArray(turn.edited_files) ? turn.edited_files : [];
+		const cached = turnFileChangesCache.get(turn);
+		if (cached && cached.stepsLen === steps.length && cached.editedLen === edited.length && !turn.streaming) {
+			return cached.changes;
+		}
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside helper
 		const byPath = new Map<string, TurnFileChange>();
 		const order: string[] = [];
 
@@ -304,11 +334,15 @@
 			}
 		}
 
-		for (const fp of Array.isArray(turn.edited_files) ? turn.edited_files : []) {
+		for (const fp of edited) {
 			if (fp) ensure(fp);
 		}
 
-		return order.map((fp) => byPath.get(fp)!);
+		const changes = order.map((fp) => byPath.get(fp)!);
+		if (!turn.streaming) {
+			turnFileChangesCache.set(turn, { stepsLen: steps.length, editedLen: edited.length, changes });
+		}
+		return changes;
 	}
 
 	async function jumpToTurnFileDiff(turnId: string, change: TurnFileChange): Promise<void> {
@@ -498,8 +532,14 @@
 	}
 
 	function renderAssistantMarkdown(source: string): string {
+		const hit = mdRenderCache.get(source);
+		if (hit !== undefined) {
+			mdRenderCache.delete(source);
+			mdRenderCache.set(source, hit);
+			return hit;
+		}
 		const html = renderMarkdown(source);
-		return html.replace(
+		const out = html.replace(
 			/<code class="ws-inline-code">([^<]*)<\/code>/g,
 			(match, inner: string) => {
 				const plainLen = inner.replace(/&[a-z#0-9]+;/gi, '_').length;
@@ -509,6 +549,12 @@
 				return match;
 			}
 		);
+		mdRenderCache.set(source, out);
+		if (mdRenderCache.size > MAX_RENDER_CACHE) {
+			const oldest = mdRenderCache.keys().next().value;
+			if (oldest !== undefined) mdRenderCache.delete(oldest);
+		}
+		return out;
 	}
 
 	function formatApprovalDuration(sec?: number): string {
@@ -885,6 +931,97 @@
 				</div>
 			</section>
 		</div>
+	{:else if isBooting || isLoadingUncachedThread}
+		<div class="start-scroll ws-scroll">
+			<div class="thread-skeleton" aria-busy="true" aria-label="Loading thread">
+				{#if workspaceStore.activeThreadSummary?.title}
+					<div class="thread-skeleton-title">{workspaceStore.activeThreadSummary.title}</div>
+				{/if}
+				<div class="skel-bar skel-bar--short"></div>
+				<div class="skel-bar skel-bar--wide"></div>
+				<div class="skel-bar skel-bar--med"></div>
+			</div>
+		</div>
+	{:else if showCenteredWake}
+		<div class="start-scroll ws-scroll">
+			{#if wakeError}
+				<section class="wake-card wake-card--error" aria-live="polite">
+					<div class="wake-card-head">
+						<span class="wake-card-icon wake-card-icon--err" aria-hidden="true">
+							<Icons name="alert" size={16} />
+						</span>
+						<h2 class="wake-card-heading">
+							Could not {wakeError.tier === 'frozen' ? 'thaw' : wakeError.tier === 'stopped' ? 'start' : 'wake'}
+							<span class="ws-mono">{wakeError.slug}</span>
+						</h2>
+					</div>
+					{#if wakeError.threadTitle}
+						<p class="wake-card-thread">{wakeError.threadTitle}</p>
+					{/if}
+					<p class="wake-card-body">{wakeError.message}</p>
+					<div class="wake-card-actions">
+						<button
+							type="button"
+							class="rest-wake rest-wake--primary ws-interactive"
+							onclick={() => void workspaceStore.retryWake()}
+						>
+							Retry
+						</button>
+						{#if wakeError.isMemoryFull}
+							<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
+								Manage machines
+							</a>
+						{/if}
+						<button
+							type="button"
+							class="rest-wake ws-interactive"
+							onclick={() => workspaceStore.cancelWakeView()}
+						>
+							Back
+						</button>
+					</div>
+				</section>
+			{:else if wakingState}
+				<section class="wake-card" aria-busy="true" aria-live="polite">
+					<div class="wake-card-head">
+						<span class="wake-card-icon" aria-hidden="true">
+							{#if wakingState.tier === 'frozen'}
+								<Snowflake size={16} />
+							{:else}
+								<span class="ws-arc-spinner"></span>
+							{/if}
+						</span>
+						<h2 class="wake-card-heading ws-text-shimmer">
+							{wakingState.tier === 'frozen'
+								? `Thawing ${wakingState.slug}…`
+								: wakingState.tier === 'stopped'
+									? `Starting ${wakingState.slug}…`
+									: `Waking ${wakingState.slug}…`}
+						</h2>
+					</div>
+					{#if wakingState.threadTitle}
+						<p class="wake-card-thread">{wakingState.threadTitle}</p>
+					{/if}
+					<p class="wake-card-body">
+						{wakingState.tier === 'frozen'
+							? 'Restoring saved memory before opening your thread.'
+							: 'Resuming the machine before opening your thread.'}
+						{#if wakeElapsedSec >= 3}
+							<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
+						{/if}
+					</p>
+					<div class="wake-card-actions">
+						<button
+							type="button"
+							class="rest-wake ws-interactive"
+							onclick={() => workspaceStore.cancelWakeView()}
+						>
+							Cancel
+						</button>
+					</div>
+				</section>
+			{/if}
+		</div>
 	{:else if isStartCanvas}
 		<!-- Centered Serene Start Canvas (Empty / Draft New Task) -->
 		<div class="start-scroll ws-scroll">
@@ -900,11 +1037,57 @@
 					<h2 class="start-heading">What would you like to work on?</h2>
 				</div>
 
-				{#if isStopped && machine}
+				{#if wakeError}
+					<div class="rest-banner rest-banner--error" role="alert">
+						<span class="rest-info">
+							<Icons name="alert" size={14} />
+							<span>{wakeError.message}</span>
+						</span>
+						<div class="rest-banner-actions">
+							{#if wakeError.isMemoryFull}
+								<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
+									Manage machines
+								</a>
+							{/if}
+							<button
+								type="button"
+								class="rest-wake rest-wake--primary ws-interactive"
+								onclick={() => void workspaceStore.retryWake()}
+							>
+								Retry
+							</button>
+						</div>
+					</div>
+				{:else if wakingState}
+					<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
+						<span class="rest-info">
+							{#if wakingState.tier === 'frozen'}
+								<Snowflake size={13} />
+							{:else}
+								<span class="ws-arc-spinner"></span>
+							{/if}
+							<span class="ws-text-shimmer">
+								{wakingState.tier === 'frozen'
+									? `Thawing ${wakingState.slug} from saved memory…`
+									: `Waking ${wakingState.slug}…`}
+							</span>
+							{#if wakeElapsedSec >= 3}
+								<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
+							{/if}
+						</span>
+						<button
+							type="button"
+							class="rest-wake ws-interactive"
+							onclick={() => workspaceStore.cancelWakeView()}
+						>
+							Cancel
+						</button>
+					</div>
+				{:else if isStopped && machine}
 					<div class="rest-banner rest-banner--stopped">
 						<span class="rest-info">
 							<span class="ws-dot-stopped"></span>
-							<span>{machine.slug} is stopped.</span>
+							<span>{machine.slug} is stopped</span>
 						</span>
 						<button
 							type="button"
@@ -919,7 +1102,7 @@
 					<div class="rest-banner rest-banner--frozen">
 						<span class="rest-info">
 							<Snowflake size={13} />
-							<span>{machine.slug} is frozen.</span>
+							<span>{machine.slug} is frozen</span>
 						</span>
 						<button
 							type="button"
@@ -934,7 +1117,7 @@
 					<div class="rest-banner rest-banner--paused">
 						<span class="rest-info">
 							<span class="ws-dot-paused"></span>
-							<span>{machine.slug} is paused.</span>
+							<span>{machine.slug} is paused</span>
 						</span>
 						<button
 							type="button"
@@ -948,6 +1131,7 @@
 				{/if}
 
 				<div class="start-composer">
+					<AsideCard />
 					<ComposerBar hero={true} onPreviewImage={openLightbox} />
 				</div>
 
@@ -959,6 +1143,9 @@
 							onclick={() => startQuickPrompt(card.prompt)}
 						>
 							<span class="starter-label">{card.label}</span>
+							<span class="starter-arrow" aria-hidden="true">
+								<Icons name="arrow-right" size={13} />
+							</span>
 						</button>
 					{/each}
 				</div>
@@ -1056,7 +1243,7 @@
 			>
 			<div
 				class="timeline-inner"
-				class:has-rest-banner={Boolean(machine && (isFrozen || isPaused || isStopped))}
+				class:has-rest-banner={Boolean(wakingState || wakeError || (machine && (isFrozen || isPaused || isStopped)))}
 			>
 				{#if thread?.trigger_origin}
 					<div class="turn-origin">
@@ -1546,26 +1733,45 @@
 						</div>
 						{#each queue as item (item.id)}
 							<div class="queue-row">
-								<span class="queue-text">{item.text}</span>
+								<button
+									type="button"
+									class="queue-text ws-interactive"
+									title={item.text}
+									aria-label={`Edit queued message: ${item.text}`}
+									onclick={() => void editQueued(item)}
+								>
+									{item.text}
+								</button>
 								<div class="queue-actions">
 									<button
 										type="button"
 										class="queue-btn ws-interactive"
+										aria-label="Send now"
+										title="Send now"
 										onclick={() => void sendQueuedNow(item)}
 									>
-										Send now
+										<span class="queue-btn-ico" aria-hidden="true">
+											<Icons name="arrow-up" size={14} />
+										</span>
+										<span class="queue-btn-txt">Send now</span>
 									</button>
 									<button
 										type="button"
-										class="queue-btn ws-interactive"
+										class="queue-btn queue-btn--edit ws-interactive"
+										aria-label="Edit queued message"
+										title="Edit"
 										onclick={() => void editQueued(item)}
 									>
-										Edit
+										<span class="queue-btn-ico" aria-hidden="true">
+											<Icons name="edit" size={13} />
+										</span>
+										<span class="queue-btn-txt">Edit</span>
 									</button>
 									<button
 										type="button"
 										class="queue-icon-btn ws-interactive"
 										aria-label="Remove queued message"
+										title="Remove"
 										onclick={() => removeQueued(item)}
 									>
 										<Icons name="x" size={13} />
@@ -1576,11 +1782,57 @@
 					</div>
 				{/if}
 
-				{#if isStopped && machine}
+				{#if wakeError}
+					<div class="rest-banner rest-banner--error" role="alert">
+						<span class="rest-info">
+							<Icons name="alert" size={14} />
+							<span>{wakeError.message}</span>
+						</span>
+						<div class="rest-banner-actions">
+							{#if wakeError.isMemoryFull}
+								<a href={resolve('/projects')} class="rest-wake wake-card-link ws-interactive">
+									Manage machines
+								</a>
+							{/if}
+							<button
+								type="button"
+								class="rest-wake rest-wake--primary ws-interactive"
+								onclick={() => void workspaceStore.retryWake()}
+							>
+								Retry
+							</button>
+						</div>
+					</div>
+				{:else if wakingState}
+					<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
+						<span class="rest-info">
+							{#if wakingState.tier === 'frozen'}
+								<Snowflake size={13} />
+							{:else}
+								<span class="ws-arc-spinner"></span>
+							{/if}
+							<span class="ws-text-shimmer">
+								{wakingState.tier === 'frozen'
+									? `Thawing ${wakingState.slug} from saved memory…`
+									: `Waking ${wakingState.slug}…`}
+							</span>
+							{#if wakeElapsedSec >= 3}
+								<span class="wake-elapsed ws-tabular">{wakeElapsedSec}s</span>
+							{/if}
+						</span>
+						<button
+							type="button"
+							class="rest-wake ws-interactive"
+							onclick={() => workspaceStore.cancelWakeView()}
+						>
+							Cancel
+						</button>
+					</div>
+				{:else if isStopped && machine}
 					<div class="rest-banner rest-banner--stopped">
 						<span class="rest-info">
 							<span class="ws-dot-stopped"></span>
-							<span>{machine.slug} is stopped.</span>
+							<span>{machine.slug} is stopped</span>
 						</span>
 						<button
 							type="button"
@@ -1595,7 +1847,7 @@
 					<div class="rest-banner rest-banner--frozen">
 						<span class="rest-info">
 							<Snowflake size={13} />
-							<span>{machine.slug} is frozen.</span>
+							<span>{machine.slug} is frozen</span>
 						</span>
 						<button
 							type="button"
@@ -1610,7 +1862,7 @@
 					<div class="rest-banner rest-banner--paused">
 						<span class="rest-info">
 							<span class="ws-dot-paused"></span>
-							<span>{machine.slug} is paused.</span>
+							<span>{machine.slug} is paused</span>
 						</span>
 						<button
 							type="button"
@@ -1623,6 +1875,7 @@
 					</div>
 				{/if}
 
+				<AsideCard />
 				<ComposerBar onPreviewImage={openLightbox} />
 			</div>
 		</div>
@@ -1662,11 +1915,12 @@
 	.start-center {
 		width: 100%;
 		max-width: 660px;
-		margin: min(16vh, 130px) auto auto;
+		margin: auto;
 		display: flex;
 		flex-direction: column;
 		gap: 16px;
-		padding-bottom: 24px;
+		padding-top: 12px;
+		padding-bottom: 84px;
 	}
 
 	/* Pre-update VM One-Surface monochrome state card */
@@ -1784,21 +2038,68 @@
 		display: block;
 	}
 
-	@media (max-width: 639.98px) {
+	.starter-arrow {
+		display: none;
+		align-items: center;
+		color: var(--ws-ink-3);
+		flex: none;
+	}
+
+	@media (max-width: 767.98px) {
 		.start-scroll {
-			padding: 16px 14px;
+			padding: 0;
 		}
 		.start-center {
-			margin: 36px auto auto;
+			flex: 1;
+			margin: 0;
+			max-width: 100%;
+			padding: 0;
+			gap: 0;
+		}
+		.start-header {
+			order: 1;
+			margin-top: auto;
+			padding: 24px 16px 12px;
 		}
 		.starter-grid {
-			display: grid;
-			grid-template-columns: 1fr;
+			order: 2;
+			margin-bottom: auto;
+			display: flex;
+			flex-direction: column;
+			gap: 0;
+			padding: 0 16px 24px;
 		}
 		.starter-card {
+			width: 100%;
 			min-height: 44px;
-			padding: 10px 12px;
+			justify-content: space-between;
+			gap: 12px;
+			padding: 10px 4px;
+			border: 0;
+			border-top: 1px solid var(--ws-border-soft);
+			border-radius: 0;
+			background: transparent;
+			color: var(--ws-ink-2);
 			font-size: var(--ws-text-md);
+		}
+		.starter-arrow {
+			display: inline-flex;
+		}
+		.starter-card:last-child {
+			border-bottom: 1px solid var(--ws-border-soft);
+		}
+		.starter-card:hover {
+			border-color: var(--ws-border-soft);
+			background: var(--ws-hover-canvas);
+		}
+		.start-center > .rest-banner {
+			order: 3;
+			margin: 0 10px 6px;
+		}
+		.start-composer {
+			order: 4;
+			padding: 6px 10px 10px;
+			background: var(--ws-canvas-bg);
 		}
 	}
 
@@ -2346,8 +2647,10 @@
 		opacity: 0.9;
 	}
 	.edit-kbd-inv {
-		background: transparent;
-		border-color: color-mix(in srgb, var(--hk-invert-text) 28%, transparent);
+		border: 0;
+		border-radius: 4px;
+		padding: 0 5px;
+		background: color-mix(in srgb, var(--hk-invert-text) 14%, transparent);
 		color: var(--hk-invert-text);
 	}
 
@@ -2773,39 +3076,32 @@
 	}
 
 	.jump-wrap {
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: 100%;
-		height: 56px;
 		display: flex;
-		align-items: flex-end;
+		align-items: center;
 		justify-content: center;
-		padding-bottom: 10px;
-		background: linear-gradient(to top, var(--ws-canvas-bg) 42%, transparent);
-		z-index: 25;
-		pointer-events: none;
+		padding: 0 0 8px;
 	}
 
 	.jump-pill {
-		pointer-events: auto;
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		height: 32px;
+		height: 30px;
 		padding: 0 12px;
 		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-pop-bg);
-		color: var(--hk-text);
-		box-shadow: var(--ws-pop-shadow);
+		border-radius: var(--ws-radius-pill);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink-2);
+		box-shadow: var(--ws-elevated-shadow);
 		font: inherit;
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		cursor: pointer;
 	}
 	.jump-pill:hover {
-		border-color: var(--hk-border-strong);
+		border-color: var(--ws-border-strong);
+		color: var(--ws-ink);
 	}
 
 	.dock-inner {
@@ -2878,8 +3174,10 @@
 	}
 
 	.dock-kbd-inv {
-		background: transparent;
-		border-color: color-mix(in srgb, var(--ws-canvas-bg) 28%, transparent);
+		border: 0;
+		border-radius: 4px;
+		padding: 0 5px;
+		background: color-mix(in srgb, var(--ws-canvas-bg) 14%, transparent);
 		color: var(--ws-canvas-bg);
 	}
 
@@ -2928,10 +3226,19 @@
 	.queue-text {
 		flex: 1;
 		min-width: 0;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		font: inherit;
+		text-align: left;
 		color: var(--hk-text);
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
+		cursor: pointer;
+	}
+	.queue-text:hover {
+		color: var(--ws-ink);
 	}
 
 	.queue-actions {
@@ -2942,19 +3249,31 @@
 	}
 
 	.queue-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
 		height: 26px;
 		padding: 0 8px;
-		border: 1px solid var(--ws-border-soft);
+		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		font: inherit;
 		font-size: var(--ws-text-sm);
+		font-weight: 500;
 		cursor: pointer;
 	}
 	.queue-btn:hover {
-		color: var(--hk-text);
-		border-color: var(--hk-border-strong);
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+	.queue-btn-ico {
+		display: none;
+		align-items: center;
+		justify-content: center;
+	}
+	.queue-btn-txt {
+		display: inline;
 	}
 
 	.queue-icon-btn {
@@ -2987,10 +3306,126 @@
 
 	.rest-banner--frozen,
 	.rest-banner--paused,
-	.rest-banner--stopped {
-		border: 1px solid var(--ws-border-soft);
-		background: var(--ws-surface-subtle);
+	.rest-banner--stopped,
+	.rest-banner--waking {
+		border: 0;
+		background: var(--ws-surface-muted);
 		color: var(--ws-ink-2);
+	}
+
+	.rest-banner--error {
+		border: 1px solid color-mix(in srgb, var(--hk-err) 35%, var(--ws-border-soft));
+		background: color-mix(in srgb, var(--hk-err) 7%, var(--ws-surface-subtle));
+		color: var(--ws-ink);
+	}
+
+	.rest-banner-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex: none;
+	}
+
+	.thread-skeleton {
+		width: 100%;
+		max-width: 720px;
+		margin: 48px auto auto;
+		padding: 0 24px;
+		display: flex;
+		flex-direction: column;
+		gap: 14px;
+	}
+
+	.thread-skeleton-title {
+		font-size: var(--ws-text-md);
+		font-weight: 500;
+		color: var(--ws-ink-2);
+		margin-bottom: 4px;
+	}
+
+	.skel-bar {
+		height: 12px;
+		border-radius: 6px;
+		background: var(--ws-surface-subtle);
+		opacity: 0.75;
+	}
+	.skel-bar--short {
+		width: 34%;
+	}
+	.skel-bar--wide {
+		width: 82%;
+		height: 14px;
+	}
+	.skel-bar--med {
+		width: 58%;
+	}
+
+	.wake-card {
+		width: 100%;
+		max-width: 440px;
+		margin: 88px auto auto;
+		padding: 20px 22px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-lg);
+		background: var(--ws-surface-subtle);
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+	}
+	.wake-card--error {
+		border-color: color-mix(in srgb, var(--hk-err) 35%, var(--ws-border-soft));
+	}
+	.wake-card-head {
+		display: flex;
+		align-items: center;
+		gap: 9px;
+	}
+	.wake-card-icon {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		color: var(--ws-ink-2);
+		flex: none;
+	}
+	.wake-card-icon--err {
+		color: var(--hk-err);
+	}
+	.wake-card-heading {
+		margin: 0;
+		font-size: var(--ws-text-md);
+		font-weight: 600;
+		color: var(--ws-ink);
+	}
+	.wake-card-thread {
+		margin: 0;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		color: var(--ws-ink);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.wake-card-body {
+		margin: 0;
+		font-size: var(--ws-text-sm);
+		line-height: 1.5;
+		color: var(--ws-ink-2);
+	}
+	.wake-elapsed {
+		margin-left: 6px;
+		color: var(--ws-ink-3);
+	}
+	.wake-card-actions {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-top: 4px;
+	}
+	.wake-card-link {
+		display: inline-flex;
+		align-items: center;
+		text-decoration: none;
 	}
 
 	.rest-info {
@@ -3001,11 +3436,13 @@
 	}
 
 	.rest-wake {
-		height: 30px;
+		position: relative;
+		height: 28px;
 		padding: 0 11px;
-		border: 1px solid var(--ws-border-strong);
+		border: 0;
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-canvas-bg);
+		background: var(--ws-elevated-bg);
+		box-shadow: var(--ws-seg-shadow);
 		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-sm);
@@ -3014,12 +3451,12 @@
 		flex: none;
 	}
 	.rest-wake:hover:not(:disabled) {
-		border-color: var(--ws-border-hover);
 		background: var(--ws-hover-canvas);
 	}
 	.rest-wake--primary {
 		border-color: transparent;
 		background: var(--hk-invert-bg);
+		box-shadow: none;
 		color: var(--hk-invert-text);
 	}
 	.rest-wake--primary:hover:not(:disabled) {
@@ -3034,14 +3471,18 @@
 
 	@media (max-width: 767.98px) {
 		.rest-banner {
-			padding: 6px 10px;
+			padding: 6px 8px 6px 12px;
 			gap: 8px;
 		}
 		.rest-wake {
-			min-height: 44px;
-			min-width: 44px;
-			height: 44px;
-			padding: 0 16px;
+			min-height: 34px;
+			height: 34px;
+			padding: 0 14px;
+		}
+		.rest-wake::after {
+			content: '';
+			position: absolute;
+			inset: -5px 0;
 		}
 		.unavailable-card {
 			margin: 36px auto auto;
@@ -3139,18 +3580,46 @@
 			padding: 0 12px;
 		}
 		.jump-pill {
-			min-height: 44px;
+			min-height: 34px;
+			height: 34px;
+			padding: 0 14px;
+		}
+		.jump-pill::after {
+			content: '';
+			position: absolute;
+			inset: -5px 0;
+		}
+		.queue-head {
+			padding: 5px 12px;
+		}
+		.queue-row {
 			height: 44px;
-			padding: 0 16px;
+			padding: 0 2px 0 12px;
+			gap: 4px;
+		}
+		.queue-text {
+			min-height: 44px;
+			line-height: 44px;
+		}
+		.queue-actions {
+			gap: 2px;
+		}
+		.queue-btn-ico {
+			display: inline-flex;
+		}
+		.queue-btn-txt {
+			display: none;
+		}
+		.queue-btn--edit {
+			display: none;
 		}
 		.queue-btn,
 		.queue-icon-btn {
 			min-height: 44px;
 			min-width: 44px;
-			height: 44px;
-		}
-		.queue-icon-btn {
 			width: 44px;
+			height: 44px;
+			padding: 0;
 		}
 		.ws-md :global(.ws-code-head) {
 			min-height: 44px;

@@ -32,8 +32,9 @@ type threadPatch struct {
 }
 
 type activeRun struct {
-	cancel context.CancelFunc
-	turnID string
+	cancel  context.CancelFunc
+	turnID  string
+	setMode func(AccessMode)
 }
 
 type toolApprovalDecision struct {
@@ -52,13 +53,17 @@ type pendingToolApproval struct {
 // creation, message queueing/steering/cancellation, live SSE streaming, and
 // demo fleet scenarios.
 type ThreadRunner struct {
-	fleet   *FleetManager
-	gov     *GovernanceManager
-	scanner *TranscriptScanner
-	models  *ModelDiscovery
-	broker  *EventBroker
-	agyACP  *agyACPManager
-	demo    bool
+	fleet       *FleetManager
+	gov         *GovernanceManager
+	scanner     *TranscriptScanner
+	models      *ModelDiscovery
+	broker      *EventBroker
+	agyACP      *agyACPManager
+	geminiACP   *agyACPManager
+	opencodeACP *agyACPManager
+	codexApp    *codexAppServerManager
+	piRPC       *piRPCManager
+	demo        bool
 
 	streamStepDelay time.Duration
 	simulateLocal   bool // test-only hook; always false in production
@@ -114,11 +119,15 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		toolApprovals:       make(map[string]*pendingToolApproval),
 		sessionAllowedTools: make(map[string]map[string]bool),
 	}
-	if scanner != nil && scanner.homeDir != "" {
-		r.agyACP = newAgyACPManager(r, scanner.homeDir)
-	} else {
-		r.agyACP = newAgyACPManager(r, "")
+	homeDir := ""
+	if scanner != nil {
+		homeDir = scanner.homeDir
 	}
+	r.agyACP = newAgyACPManager(r, homeDir)
+	r.geminiACP = newAgentACPManager(r, AgentGemini, homeDir)
+	r.opencodeACP = newAgentACPManager(r, AgentOpenCode, homeDir)
+	r.codexApp = newCodexAppServerManager(r, homeDir)
+	r.piRPC = newPiRPCManager(r, homeDir)
 	if demo {
 		r.seedDemoThreads()
 	}
@@ -183,6 +192,47 @@ func (r *ThreadRunner) Close() {
 	if r.agyACP != nil {
 		r.agyACP.Close()
 	}
+	if r.geminiACP != nil {
+		r.geminiACP.Close()
+	}
+	if r.opencodeACP != nil {
+		r.opencodeACP.Close()
+	}
+	if r.codexApp != nil {
+		r.codexApp.Close()
+	}
+}
+
+// setActiveModeHook registers (or clears when fn is nil) a live mode-switch
+// callback on the currently executing turn for (machine, threadID).
+func (r *ThreadRunner) setActiveModeHook(machine, threadID, turnID string, fn func(AccessMode)) {
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	if act, ok := r.active[k]; ok && act != nil && act.turnID == turnID {
+		act.setMode = fn
+	}
+	r.mu.Unlock()
+}
+
+// currentAccessMode returns the thread's live AccessMode under lock so running
+// turns immediately observe mode changes made from the composer.
+func (r *ThreadRunner) currentAccessMode(machine, threadID string, fallback AccessMode) AccessMode {
+	if r == nil {
+		if fallback != "" {
+			return fallback
+		}
+		return AccessFull
+	}
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if td, ok := r.managed[k]; ok && td != nil && td.AccessMode != "" {
+		return td.AccessMode
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return AccessFull
 }
 
 // IsActive reports whether a turn goroutine is currently executing for (machine, id).
@@ -872,7 +922,7 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 	effort := normalizeEffort(req.Effort)
 	access := req.AccessMode
 	if access == "" {
-		access = AccessSupervised
+		access = AccessFull
 	}
 
 	wtPath := req.Worktree
@@ -1190,16 +1240,19 @@ func (r *ThreadRunner) SendMessage(ctx context.Context, machine, id string, req 
 	if req.ApprovePlan {
 		nextMode := req.NextAccessMode
 		if nextMode == "" {
-			nextMode = AccessSupervised
+			nextMode = AccessFull
 		}
 		td.AccessMode = nextMode
 		if len(td.Turns) > 0 {
 			td.Turns[len(td.Turns)-1].PlanApproved = true
 			td.Turns[len(td.Turns)-1].PlanReady = false
 		}
-		modeLabel := "Ask first"
-		if nextMode == AccessFull {
-			modeLabel = "Full access"
+		modeLabel := "YOLO"
+		switch nextMode {
+		case AccessSupervised:
+			modeLabel = "Ask first"
+		case AccessPlan:
+			modeLabel = "Plan only"
 		}
 		systemNote = "Plan approved · Switched to " + modeLabel
 	}
@@ -1643,9 +1696,11 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	k := threadKey(machine, id)
 	r.mu.Lock()
 	prevAgent := td.Agent
+	prevMode := td.AccessMode
 	r.mu.Unlock()
 
 	agentChanged := req.Agent != nil && *req.Agent != "" && *req.Agent != prevAgent
+	modeChanged := req.AccessMode != nil && *req.AccessMode != "" && *req.AccessMode != prevMode
 	var fallbackModel string
 	if agentChanged && req.Model == nil {
 		fallbackModel = r.defaultModel(ctx, *req.Agent)
@@ -1714,13 +1769,36 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		// prior-turn context whenever the target provider lacks a current session.
 		delete(r.sessionAllowedTools, k)
 	}
+	if modeChanged && *req.AccessMode != AccessFull {
+		// Clear prior session-wide tool allowances when switching out of YOLO
+		// into Ask first or Plan so subsequent tool calls actually pause/gate.
+		delete(r.sessionAllowedTools, k)
+	}
 
 	applyPatchToSummary(&td.ThreadSummary, p)
+
+	var autoApproved []PendingApproval
+	var pendingWakes []chan toolApprovalDecision
+	var liveSetMode func(AccessMode)
+	var newMode AccessMode
+	if modeChanged {
+		newMode = *req.AccessMode
+		if newMode == AccessFull {
+			autoApproved, pendingWakes = r.autoApproveThreadToolApprovalsLocked(machine, id)
+		}
+		if act, ok := r.active[k]; ok && act != nil && act.setMode != nil {
+			liveSetMode = act.setMode
+		}
+	}
+
 	snap := r.preparePersistLocked(machine, id)
 	detail := cloneThreadDetail(td)
 	r.mu.Unlock()
 
 	r.flushPersist(snap)
+	if len(autoApproved) > 0 {
+		r.publishAutoApprovedToolApprovals(machine, id, autoApproved)
+	}
 	if r.broker != nil {
 		r.broker.Publish(WorkspaceEvent{
 			Type:     "thread.updated",
@@ -1728,6 +1806,23 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 			ThreadID: id,
 			Payload:  detail.ThreadSummary,
 		})
+	}
+	if liveSetMode != nil || len(pendingWakes) > 0 {
+		// Apply the live mode switch BEFORE unblocking any waiting approval
+		// callback so the agent observes the new mode (e.g. Claude
+		// set_permission_mode, ACP set_mode, Pi mode file) before issuing its
+		// very next tool call.
+		go func() {
+			if liveSetMode != nil {
+				liveSetMode(newMode)
+			}
+			for _, ch := range pendingWakes {
+				select {
+				case ch <- toolApprovalDecision{Allow: true, AllowSession: false}:
+				default:
+				}
+			}
+		}()
 	}
 	return detail.ThreadSummary, nil
 }
@@ -1800,7 +1895,7 @@ func (r *ThreadRunner) FireTrigger(ctx context.Context, machine, triggerID strin
 			Model:         model,
 			Worktree:      wt,
 			Branch:        branch,
-			AccessMode:    AccessSupervised,
+			AccessMode:    AccessFull,
 			Bucket:        BucketActive,
 			Status:        "working",
 			StatusLine:    "Running trigger " + trig.Name,
@@ -1991,6 +2086,85 @@ func (r *ThreadRunner) publishCancelledToolApprovals(machine, threadID string, c
 	}
 }
 
+// autoApproveThreadToolApprovalsLocked resolves all pending tool_exec approvals
+// on (machine, threadID) as granted when the user switches the thread into YOLO.
+// Returns the updated approvals and their decision channels so the caller can
+// push any live mode RPC/file update before unblocking waiting tool callbacks.
+// Connector grants and secret prompts are never touched. Caller must hold r.mu.
+func (r *ThreadRunner) autoApproveThreadToolApprovalsLocked(machine, threadID string) ([]PendingApproval, []chan toolApprovalDecision) {
+	seen := make(map[string]bool)
+	var approved []PendingApproval
+	var wakes []chan toolApprovalDecision
+
+	for key, pa := range r.toolApprovals {
+		if pa != nil && pa.approval.Machine == machine && pa.approval.ThreadID == threadID && pa.approval.Kind == "tool_exec" {
+			delete(r.toolApprovals, key)
+			pa.approval.Status = "granted"
+			pa.approval.DecisionScope = "once"
+			seen[pa.approval.ID] = true
+			approved = append(approved, pa.approval)
+			wakes = append(wakes, pa.decisionCh)
+		}
+	}
+
+	if td, ok := r.managed[threadKey(machine, threadID)]; ok && td != nil {
+		for i := range td.Turns {
+			if td.Turns[i].Approval != nil && td.Turns[i].Approval.Kind == "tool_exec" && td.Turns[i].Approval.Status == "pending" {
+				td.Turns[i].Approval.Status = "granted"
+				td.Turns[i].Approval.DecisionScope = "once"
+				if !seen[td.Turns[i].Approval.ID] {
+					seen[td.Turns[i].Approval.ID] = true
+					approved = append(approved, *td.Turns[i].Approval)
+				}
+			}
+		}
+		otherPending := false
+		for i := range td.PendingApprovals {
+			if td.PendingApprovals[i].Kind == "tool_exec" && td.PendingApprovals[i].Status == "pending" {
+				td.PendingApprovals[i].Status = "granted"
+				td.PendingApprovals[i].DecisionScope = "once"
+				if !seen[td.PendingApprovals[i].ID] {
+					seen[td.PendingApprovals[i].ID] = true
+					approved = append(approved, td.PendingApprovals[i])
+				}
+			} else if td.PendingApprovals[i].Status == "pending" {
+				otherPending = true
+			}
+		}
+		if len(approved) > 0 && !otherPending && td.Status == "needs_you" {
+			td.Status = "working"
+			td.Bucket = BucketActive
+			td.StatusLine = "Resuming in YOLO"
+			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		}
+	}
+
+	return approved, wakes
+}
+
+func (r *ThreadRunner) publishAutoApprovedToolApprovals(machine, threadID string, approved []PendingApproval) {
+	if len(approved) == 0 {
+		return
+	}
+	if r.broker != nil {
+		for _, ap := range approved {
+			r.broker.Publish(WorkspaceEvent{
+				Type:     "approval.updated",
+				Machine:  machine,
+				ThreadID: threadID,
+				Payload:  ap,
+			})
+		}
+		r.broker.Publish(WorkspaceEvent{
+			Type:    "fleet.updated",
+			Machine: machine,
+		})
+	}
+	if r.gov != nil {
+		r.gov.PublishState(machine)
+	}
+}
+
 func markToolApprovalDeniedLocked(td *ThreadDetail, approvalID string) *PendingApproval {
 	var updated *PendingApproval
 	for i := range td.Turns {
@@ -2082,7 +2256,11 @@ func (r *ThreadRunner) requestToolExecApproval(
 		toolName = "tool"
 	}
 
-	// Auto-allow if user already granted session-level approval for this tool on this thread.
+	// Auto-allow immediately if the thread is in YOLO mode or user already
+	// granted session-level approval for this tool on this thread.
+	if r.currentAccessMode(machine, threadID, AccessSupervised) == AccessFull {
+		return toolApprovalDecision{Allow: true, AllowSession: false}, false
+	}
 	if r.isToolAllowedForSession(machine, threadID, toolName) {
 		return toolApprovalDecision{Allow: true, AllowSession: true}, false
 	}
@@ -2113,6 +2291,11 @@ func (r *ThreadRunner) requestToolExecApproval(
 	ak := toolApprovalKey(machine, approvalID)
 
 	r.mu.Lock()
+	// Re-check under lock so a concurrent UpdateThread -> AccessFull cannot race.
+	if td, ok := r.managed[tk]; ok && td != nil && td.AccessMode == AccessFull {
+		r.mu.Unlock()
+		return toolApprovalDecision{Allow: true, AllowSession: false}, false
+	}
 	r.toolApprovals[ak] = pa
 	var tdCopy ThreadDetail
 	hasTD := false

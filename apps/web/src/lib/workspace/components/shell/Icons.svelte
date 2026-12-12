@@ -28,6 +28,8 @@
 		| 'pin'
 		| 'archive'
 		| 'play'
+		| 'pause'
+		| 'power'
 		| 'stop'
 		| 'send'
 		| 'paperclip'
@@ -39,6 +41,7 @@
 		| 'more'
 		| 'arrow-up'
 		| 'arrow-down'
+		| 'arrow-right'
 		| 'edit'
 		| 'trash'
 		| 'refresh'
@@ -51,7 +54,10 @@
 		| 'compass'
 		| 'layers'
 		| 'link'
+		| 'clipboard'
 		| 'maximize'
+		| 'minimize'
+		| 'panel-expand'
 		| 'split';
 </script>
 
@@ -161,6 +167,11 @@
 		<path d="M6.5 8.5h3" />
 	{:else if name === 'play'}
 		<path d="M4.75 3.25 12.5 8l-7.75 4.75V3.25Z" />
+	{:else if name === 'pause'}
+		<path d="M5.75 3.5v9M10.25 3.5v9" />
+	{:else if name === 'power'}
+		<path d="M8 2.25v5" />
+		<path d="M4.6 4.6a5 5 0 1 0 6.8 0" />
 	{:else if name === 'stop'}
 		<rect x="4" y="4" width="8" height="8" rx="1.25" fill="currentColor" stroke="none" />
 	{:else if name === 'send'}
@@ -194,6 +205,8 @@
 		<path d="M8 12.75v-9.5M4.5 6.75 8 3.25l3.5 3.5" />
 	{:else if name === 'arrow-down'}
 		<path d="M8 3.25v9.5M4.5 9.25 8 12.75l3.5-3.5" />
+	{:else if name === 'arrow-right'}
+		<path d="M3.25 8h9.5M9.25 4.5 12.75 8l-3.5 3.5" />
 	{:else if name === 'edit'}
 		<path d="M10.75 2.75 13.25 5.25 5.75 12.75H3.25v-2.5l7.5-7.5Z" />
 	{:else if name === 'trash'}
@@ -231,11 +244,21 @@
 		<path d="M6.75 9.25 9.25 6.75" />
 		<path d="M8.5 5.25 9.75 4a2.3 2.3 0 0 1 3.25 3.25L11.75 8.5" />
 		<path d="M7.5 10.75 6.25 12A2.3 2.3 0 0 1 3 8.75L4.25 7.5" />
+	{:else if name === 'clipboard'}
+		<rect x="3.25" y="3.25" width="9.5" height="11" rx="1.5" />
+		<path d="M6 2h4a.75.75 0 0 1 .75.75V4a.75.75 0 0 1-.75.75H6A.75.75 0 0 1 5.25 4V2.75A.75.75 0 0 1 6 2Z" />
+		<path d="M5.75 7.5h4.5M5.75 10.25h3.25" />
 	{:else if name === 'maximize'}
 		<path d="M9.5 2.5h4v4" />
 		<path d="M13.5 2.5 9 7" />
 		<path d="M6.5 13.5h-4v-4" />
 		<path d="M2.5 13.5 7 9" />
+	{:else if name === 'minimize'}
+		<path d="M9.5 6.5h4M9.5 6.5v-4M13.5 2.5 9.5 6.5" />
+		<path d="M6.5 9.5h-4M6.5 9.5v4M2.5 13.5 6.5 9.5" />
+	{:else if name === 'panel-expand'}
+		<rect x="2" y="2.75" width="12" height="10.5" rx="1.75" />
+		<path d="M5.5 2.75v10.5M10.75 6 8.5 8l2.25 2" />
 	{:else if name === 'split'}
 		<rect x="2" y="2.75" width="12" height="10.5" rx="1.75" />
 		<path d="M8 2.75v10.5" />

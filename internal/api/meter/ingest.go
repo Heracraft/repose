@@ -260,7 +260,7 @@ func (i *Ingest) insertGuest(ctx context.Context, hostID uuid.UUID, ts time.Time
 		batch.Queue(`update projects set resting_tier = $2, resting_tier_at = $3
 			where id = $1 and resting_since is not null and resting_since <= $3
 			  and (resting_tier_at is null or resting_tier_at < $3)
-			  and resting_tier is distinct from $2`, pid, *tier, ts)
+			  and (resting_tier is distinct from $2 or resting_tier_at is null or resting_tier_at < resting_since)`, pid, *tier, ts)
 	}
 	if held, ok := heldBytes(g); ok {
 		// The plan's disk counts this figure (DECISIONS I-585); a sample

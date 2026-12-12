@@ -143,6 +143,12 @@ type Project struct {
 	// state. Written from hostd's GuestResting event and reconciled from
 	// Hello, and cleared by SetProjectState for any state but running.
 	RestingSince *time.Time `db:"resting_since"`
+	// RestingTier and RestingTierAt record the tier of the current rest
+	// ("paused" or "frozen", 0073, DECISIONS I-1818, I-1934, I-2098).
+	// Reconciled from Hello, GuestResting events, and meter_samples;
+	// cleared whenever resting_since clears or state leaves running.
+	RestingTier   *string    `db:"resting_tier"`
+	RestingTierAt *time.Time `db:"resting_tier_at"`
 	// KeepAwake keeps this machine out of the rest rule (DECISIONS
 	// I-820). The api decides what rests, so it takes effect at once.
 	KeepAwake bool `db:"keep_awake"`
@@ -188,7 +194,7 @@ func (p *Project) HeldBytes() int64 {
 	return p.VolumeBytes
 }
 
-const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, keep_awake, guest_runtime, pending_base_version, checkout, vm_size, agent_relay, clone_repository`
+const projectCols = `id, user_id, name, slug, remote_url, class, state, host_id, guest_id, guest_ip, vsock_cid, agent_default, hold_base_updates, base_version, config_revision_id, volume_bytes, tz, host_unreachable, last_error, started_at, stopped_at, destroyed_at, created_at, updated_at, expires_at, personal_opt_out, multiplexer, placement, disk_held_bytes, disk_held_at, resting_since, resting_tier, resting_tier_at, keep_awake, guest_runtime, pending_base_version, checkout, vm_size, agent_relay, clone_repository`
 
 // Host is a hosts row. Cores is the host's physical cores, which
 // placement counts committed guest vCPUs against (0027, DECISIONS I-735,
@@ -652,6 +658,8 @@ const projectStateSet = `state = $2,
 		stopped_at = case when $2 = 'stopped' then now() else stopped_at end,
 		destroyed_at = case when $2 = 'destroyed' then coalesce(destroyed_at, now()) else destroyed_at end,
 		resting_since = case when $2 = 'running' then resting_since else null end,
+		resting_tier = case when $2 = 'running' then resting_tier else null end,
+		resting_tier_at = case when $2 = 'running' then resting_tier_at else null end,
 		vm_size = case when $2 = 'running' then vm_size else null end`
 
 // SetProjectState updates state and the matching timestamp. With

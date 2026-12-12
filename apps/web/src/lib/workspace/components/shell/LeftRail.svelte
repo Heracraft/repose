@@ -121,6 +121,10 @@
 	let stoppedOpen = $derived(stoppedExpanded || activeMachines.length === 0);
 
 	function nonRunningLabel(m: Machine): string {
+		const wakingTier = workspaceStore.wakingTierFor(m.slug);
+		if (wakingTier === 'frozen') return 'Thawing';
+		if (wakingTier === 'paused') return 'Waking';
+		if (wakingTier === 'stopped') return 'Starting';
 		if (isMachineFrozen(m)) return 'Frozen';
 		if (isMachinePaused(m)) return 'Paused';
 		if (m.state === 'error') return 'Error';
@@ -146,6 +150,13 @@
 		return (
 			m.pending_approvals > 0 ||
 			orphanApprovals.some((a) => a.machine === m.slug && a.status === 'pending')
+		);
+	}
+
+	function machineSurfacedInNeedsYou(slug: string): boolean {
+		return (
+			needsYouThreads.some((t) => t.machine === slug) ||
+			orphanApprovals.some((a) => a.machine === slug)
 		);
 	}
 
@@ -261,6 +272,22 @@
 		onSelect?.();
 	}
 
+	function handleOpenPreview(slug: string): void {
+		closeMenus();
+		void workspaceStore.selectMachine(slug).then(() => {
+			workspaceStore.openInspector('preview');
+		});
+		onSelect?.();
+	}
+
+	function handleCopySsh(slug: string): void {
+		closeMenus();
+		if (typeof navigator === 'undefined' || !navigator.clipboard || !slug) return;
+		void navigator.clipboard.writeText(`repose ssh ${slug}`).then(() => {
+			toast('SSH command copied');
+		});
+	}
+
 	function handleOpenApproval(apr: PendingApproval): void {
 		closeMenus();
 		void workspaceStore.openMachineAccess(apr.machine);
@@ -288,7 +315,9 @@
 						? 'Started'
 						: action === 'pause'
 							? 'Paused'
-							: 'Frozen';
+							: action === 'stop'
+								? 'Shut down'
+								: 'Frozen';
 			toast(`${m.slug}: ${verb}`);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : `Could not update ${m.slug}`);
@@ -386,15 +415,24 @@
 
 {#snippet threadRow(thread: ThreadSummary, opts: { indented?: boolean; showMachineTag?: boolean })}
 	{@const key = threadKey(thread)}
-	{@const active = thread.id === workspaceStore.activeThreadId && !workspaceStore.draftNewThread}
+	{@const active =
+		thread.id === workspaceStore.activeThreadId &&
+		thread.machine === workspaceStore.activeMachineSlug &&
+		!workspaceStore.draftNewThread}
+	{@const isRestingThread = workspaceStore.isThreadCachedResting(thread)}
+	{@const isWakingThread =
+		workspaceStore.wakingState?.slug === thread.machine &&
+		workspaceStore.wakingState?.threadId === thread.id}
+	{@const isWorking = !isRestingThread && !thread.settled && thread.status === 'working'}
 	{@const isNeedsYou =
+		!isRestingThread &&
 		!thread.settled &&
+		!isWorking &&
 		(thread.status === 'needs_you' ||
 			thread.bucket === 'needs_you' ||
 			workspaceStore.allPendingApprovals.some(
 				(a) => a.thread_id === thread.id && a.status === 'pending'
 			))}
-	{@const isWorking = thread.status === 'working' && !thread.settled && !isNeedsYou}
 	{@const isMenuOpen = openThreadMenu === key}
 	{@const isRenaming = renamingThreadKey === key}
 	<div
@@ -402,6 +440,7 @@
 		class:is-indented={opts.indented}
 		class:is-active={active}
 		class:is-settled={thread.settled}
+		class:is-resting={isRestingThread}
 		class:has-menu-open={isMenuOpen}
 		role="button"
 		tabindex="0"
@@ -414,7 +453,9 @@
 			}
 		}}
 	>
-		{#if isNeedsYou}
+		{#if isWakingThread}
+			<span class="rail-glyph" aria-hidden="true"><span class="ws-arc-spinner"></span></span>
+		{:else if isNeedsYou}
 			<span class="rail-glyph" aria-hidden="true"><span class="rail-dot-needs"></span></span>
 		{:else if isWorking}
 			<span class="rail-glyph" aria-hidden="true"><span class="ws-arc-spinner"></span></span>
@@ -455,7 +496,7 @@
 				<span class="rail-inline-machine ws-mono">{thread.machine}</span>
 			{/if}
 
-			{#if thread.pinned}
+			{#if thread.pinned && !isWorking}
 				<span class="rail-pin-mark" title="Pinned" aria-label="Pinned">
 					<Icons name="pin" size={11} />
 				</span>
@@ -514,6 +555,16 @@
 									</button>
 								</div>
 							</div>
+						{:else if isRestingThread}
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => handleSelectThread(thread)}
+							>
+								<Icons name="play" size={12} />
+								<span>Wake &amp; open</span>
+							</button>
 						{:else}
 							<button
 								type="button"
@@ -669,7 +720,6 @@
 			<section class="rail-section rail-section--needs">
 				<div class="rail-sec-head">
 					<span class="rail-sec-label">
-						<span class="ws-dot-warn" aria-hidden="true"></span>
 						<span>Needs you</span>
 					</span>
 					<span class="rail-sec-count rail-sec-count--warn ws-tabular">
@@ -755,6 +805,10 @@
 	{@const mSlice = visibleThreadsForMachine(machine.slug)}
 	{@const isMenuOpen = openMachineMenu === machine.slug}
 	{@const hasPending = machineHasPendingApproval(machine)}
+	{@const showMachinePendingDot = hasPending && collapsed && !machineSurfacedInNeedsYou(machine.slug)}
+	{@const isAwakeRunning = machine.state === 'running' && !frozen && !paused}
+	{@const hasLifecycleMenu =
+		frozen || paused || stopped || (isAwakeRunning && !machine.is_local)}
 	<section class="rail-machine-group">
 		<div
 			class="rail-machine-head ws-interactive"
@@ -777,13 +831,29 @@
 				{/if}
 			</span>
 
+			<span class="rail-machine-glyph" aria-hidden="true">
+				{#if frozen || stateTag === 'Thawing'}
+					<span class="rail-ice"><Snowflake size={12} /></span>
+				{:else if paused || stateTag === 'Waking'}
+					<span class="ws-dot-paused"></span>
+				{:else if stopped}
+					<span class="ws-dot-stopped"></span>
+				{:else if machine.state === 'error'}
+					<span class="ws-dot-err"></span>
+				{:else if machine.state === 'running'}
+					<span class="ws-dot-ok"></span>
+				{:else}
+					<span class="ws-arc-spinner"></span>
+				{/if}
+			</span>
+
 			{#if frozen}
 				<span class="rail-machine-name is-muted">{machine.slug}</span>
 			{:else}
 				<span class="rail-machine-name" class:is-muted={paused || stopped}>{machine.slug}</span>
 			{/if}
 
-			{#if hasPending}
+			{#if showMachinePendingDot}
 				<span
 					class="rail-dot-needs rail-machine-needs"
 					title="Needs approval"
@@ -792,13 +862,18 @@
 			{/if}
 
 			{#if stateTag}
-				<span class="rail-machine-state" class:is-err={machine.state === 'error'}>
-					{#if frozen}
-						<span class="rail-ice" aria-hidden="true"><Snowflake size={11} /></span>
-					{:else if machine.state === 'error'}
-						<span class="rail-err-glyph" aria-hidden="true"><Icons name="alert" size={11} /></span>
-					{/if}
-					<span class:ws-text-shimmer={stateTag === 'Starting'}>{stateTag}</span>
+				<span
+					class="rail-machine-state"
+					class:is-err={machine.state === 'error'}
+					class:is-resting-tag={paused || frozen || stateTag === 'Waking' || stateTag === 'Thawing'}
+				>
+					<span
+						class:ws-text-shimmer={stateTag === 'Starting' ||
+							stateTag === 'Waking' ||
+							stateTag === 'Thawing'}
+					>
+						{stateTag}
+					</span>
 				</span>
 			{/if}
 
@@ -848,50 +923,91 @@
 							type="button"
 							role="menuitem"
 							class="rail-pop-item ws-interactive"
+							onclick={() => handleNewThread(machine.slug)}
+						>
+							<Icons name="plus" size={12} />
+							<span>New thread</span>
+						</button>
+						{#if isAwakeRunning}
+							<button
+								type="button"
+								role="menuitem"
+								class="rail-pop-item ws-interactive"
+								onclick={() => handleOpenPreview(machine.slug)}
+							>
+								<Icons name="globe" size={12} />
+								<span>Open preview</span>
+							</button>
+						{/if}
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
 							onclick={() => handleInspectMachine(machine.slug)}
 						>
 							<Icons name="cpu" size={12} />
 							<span>Inspect machine</span>
 						</button>
-						{#if frozen || paused}
-							<button
-								type="button"
-								role="menuitem"
-								class="rail-pop-item ws-interactive"
-								onclick={() => void handleMachineLifecycle(machine, 'wake')}
-							>
-								<Icons name="play" size={12} />
-								<span>Wake</span>
-							</button>
-						{:else if stopped}
-							<button
-								type="button"
-								role="menuitem"
-								class="rail-pop-item ws-interactive"
-								onclick={() => void handleMachineLifecycle(machine, 'start')}
-							>
-								<Icons name="play" size={12} />
-								<span>Start</span>
-							</button>
-						{:else if machine.state === 'running' && !machine.is_local}
-							<button
-								type="button"
-								role="menuitem"
-								class="rail-pop-item ws-interactive"
-								onclick={() => void handleMachineLifecycle(machine, 'pause')}
-							>
-								<Icons name="clock" size={12} />
-								<span>Pause</span>
-							</button>
-							<button
-								type="button"
-								role="menuitem"
-								class="rail-pop-item ws-interactive"
-								onclick={() => void handleMachineLifecycle(machine, 'freeze')}
-							>
-								<Icons name="snowflake" size={12} />
-								<span>Freeze</span>
-							</button>
+						<button
+							type="button"
+							role="menuitem"
+							class="rail-pop-item ws-interactive"
+							onclick={() => handleCopySsh(machine.slug)}
+						>
+							<Icons name="copy" size={12} />
+							<span>Copy SSH command</span>
+						</button>
+						{#if hasLifecycleMenu}
+							<div class="rail-pop-div"></div>
+							{#if frozen || paused}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'wake')}
+								>
+									<Icons name="play" size={12} />
+									<span>Wake</span>
+								</button>
+							{:else if stopped}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'start')}
+								>
+									<Icons name="play" size={12} />
+									<span>Start</span>
+								</button>
+							{:else if isAwakeRunning && !machine.is_local}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'pause')}
+								>
+									<Icons name="pause" size={12} />
+									<span>Pause</span>
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'freeze')}
+								>
+									<Icons name="snowflake" size={12} />
+									<span>Freeze</span>
+								</button>
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item rail-pop-item--danger ws-interactive"
+									onclick={() => void handleMachineLifecycle(machine, 'stop')}
+								>
+									<Icons name="power" size={12} />
+									<span>Shut down</span>
+								</button>
+							{/if}
 						{/if}
 					</div>
 				{/if}
@@ -938,7 +1054,9 @@
 							stoppedExpanded = !stoppedExpanded;
 						}}
 					>
-						<Icons name={stoppedOpen ? 'chevron-down' : 'chevron-right'} size={11} />
+						<span class="rail-chev" aria-hidden="true">
+							<Icons name={stoppedOpen ? 'chevron-down' : 'chevron-right'} size={11} />
+						</span>
 						<span>Stopped</span>
 						<span class="rail-sec-count ws-tabular">{stoppedMachines.length}</span>
 					</button>
@@ -989,7 +1107,9 @@
 						settledExpanded = !settledExpanded;
 					}}
 				>
-					<Icons name={settledExpanded ? 'chevron-down' : 'chevron-right'} size={11} />
+					<span class="rail-chev" aria-hidden="true">
+						<Icons name={settledExpanded ? 'chevron-down' : 'chevron-right'} size={11} />
+					</span>
 					<span>Done</span>
 					<span class="rail-sec-count ws-tabular">{settledThreads.length}</span>
 				</button>
@@ -1162,7 +1282,7 @@
 		height: 30px;
 		padding: 0 10px;
 		border: 1px solid var(--ws-border-strong);
-		border-radius: 7px;
+		border-radius: var(--ws-radius-sm);
 		background: var(--ws-elevated-bg);
 		box-shadow: var(--ws-elevated-shadow);
 		color: var(--ws-ink);
@@ -1311,16 +1431,16 @@
 	.rail-machines {
 		display: flex;
 		flex-direction: column;
-		gap: 4px;
+		gap: 6px;
 	}
 
 	.rail-machines--stopped {
-		gap: 1px;
+		gap: 2px;
 		margin-top: 2px;
 	}
 
 	.rail-section--stopped {
-		margin-top: 10px;
+		margin-top: 12px;
 	}
 
 	.rail-machine-group {
@@ -1333,7 +1453,7 @@
 		display: flex;
 		align-items: center;
 		gap: 6px;
-		height: 29px;
+		height: 30px;
 		padding: 0 6px;
 		border-radius: var(--ws-radius-sm);
 		cursor: pointer;
@@ -1348,7 +1468,18 @@
 		align-items: center;
 		justify-content: center;
 		width: 12px;
+		min-width: 12px;
+		height: 12px;
 		color: var(--ws-ink-muted);
+		flex: none;
+	}
+
+	.rail-machine-glyph {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 12px;
+		height: 12px;
 		flex: none;
 	}
 
@@ -1412,10 +1543,6 @@
 	.rail-machine-state.is-err {
 		color: var(--hk-err);
 	}
-	.rail-err-glyph {
-		display: inline-flex;
-		color: var(--hk-err);
-	}
 
 	.rail-machine-count {
 		flex: none;
@@ -1431,16 +1558,24 @@
 		flex: none;
 	}
 
-	.rail-machine-head:hover .rail-machine-state,
+	.rail-machine-head:hover .rail-machine-state:not(.is-resting-tag),
 	.rail-machine-head:hover .rail-machine-count,
 	.rail-machine-head:hover .rail-machine-needs,
-	.rail-machine-head:focus-within .rail-machine-state,
+	.rail-machine-head:focus-within .rail-machine-state:not(.is-resting-tag),
 	.rail-machine-head:focus-within .rail-machine-count,
 	.rail-machine-head:focus-within .rail-machine-needs,
-	.rail-machine-head.has-menu-open .rail-machine-state,
+	.rail-machine-head.has-menu-open .rail-machine-state:not(.is-resting-tag),
 	.rail-machine-head.has-menu-open .rail-machine-count,
 	.rail-machine-head.has-menu-open .rail-machine-needs {
 		display: none;
+	}
+
+	.rail-thread.is-resting .rail-thread-title {
+		color: var(--ws-ink-2);
+	}
+	.rail-thread.is-resting:hover .rail-thread-title,
+	.rail-thread.is-resting.is-active .rail-thread-title {
+		color: var(--ws-ink);
 	}
 
 	.rail-machine-head:hover .rail-machine-actions,
@@ -1456,19 +1591,19 @@
 		margin-top: 2px;
 	}
 
-	/* Single-line 27px Thread Rows */
+	/* Single-line 30px Thread Rows */
 	.rail-thread {
 		position: relative;
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		height: 27px;
+		gap: 7px;
+		height: 30px;
 		padding: 0 8px;
 		border-radius: var(--ws-radius-sm);
 		cursor: pointer;
 	}
 	.rail-thread.is-indented {
-		padding-left: 18px;
+		padding-left: 24px;
 	}
 	.rail-thread:hover,
 	.rail-thread.has-menu-open {
@@ -1595,17 +1730,17 @@
 		position: absolute;
 		top: calc(100% + 4px);
 		right: 0;
-		min-width: 152px;
+		min-width: 176px;
 		padding: 4px;
 		border: 1px solid var(--ws-border-soft);
-		border-radius: 8px;
+		border-radius: var(--ws-radius-md);
 		background: var(--ws-pop-bg);
 		box-shadow: var(--ws-pop-shadow);
 		z-index: 60;
 	}
 
 	.rail-pop--right {
-		min-width: 136px;
+		min-width: 140px;
 	}
 
 	.rail-pop-item {
@@ -1616,7 +1751,7 @@
 		height: 30px;
 		padding: 0 8px;
 		border: 0;
-		border-radius: 5px;
+		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink);
 		font: inherit;
@@ -1706,7 +1841,7 @@
 		cursor: pointer;
 	}
 	.rail-show-more--indented {
-		padding-left: 18px;
+		padding-left: 24px;
 	}
 	.rail-show-more:hover {
 		color: var(--ws-ink);
@@ -1719,7 +1854,7 @@
 		gap: 6px;
 		width: 100%;
 		height: 28px;
-		padding: 0 8px;
+		padding: 0 6px;
 		border: 0;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;

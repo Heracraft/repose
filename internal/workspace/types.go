@@ -508,6 +508,21 @@ type RunShellRequest struct {
 	Command string `json:"command"`
 }
 
+type AsideQuestionRequest struct {
+	Question string    `json:"question"`
+	Model    string    `json:"model,omitempty"`
+	Agent    AgentKind `json:"agent,omitempty"`
+	Worktree string    `json:"worktree,omitempty"`
+}
+
+type AsideQuestionResponse struct {
+	Question   string    `json:"question"`
+	AnswerMD   string    `json:"answer_md"`
+	Agent      AgentKind `json:"agent"`
+	Model      string    `json:"model"`
+	DurationMs int64     `json:"duration_ms"`
+}
+
 type SlashCommandOption struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`

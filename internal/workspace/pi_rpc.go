@@ -1,0 +1,609 @@
+package workspace
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	// piRPCInitTimeout bounds the initial `get_state` handshake on `pi --mode rpc`
+	// so non-RPC stub binaries fall back cleanly to `pi --mode json`.
+	piRPCInitTimeout = 10 * time.Second
+	// piRPCShutdownGrace bounds waiting for Pi to exit cleanly after closing stdin
+	// or sending `abort` before sending SIGTERM/SIGKILL.
+	piRPCShutdownGrace = 1500 * time.Millisecond
+)
+
+// errPiRPCUnsupported signals that the installed `pi` binary does not speak
+// `--mode rpc` (e.g. a unit-test stub), so the caller falls back to `--mode json`.
+var errPiRPCUnsupported = errors.New("pi rpc unsupported")
+
+// piWorkspaceGateExtensionJS is loaded via `pi --mode rpc -e <path>` so Pi
+// honors live mode switches in all directions (YOLO <-> Ask first <-> Plan) on
+// every tool_call with zero IPC overhead in YOLO.
+const piWorkspaceGateExtensionJS = `import fs from "node:fs";
+
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "glob", "read_file", "list_dir"]);
+
+function currentMode() {
+  const f = process.env.REPOSE_WORKSPACE_MODE_FILE;
+  if (!f) return "full";
+  try {
+    const raw = fs.readFileSync(f, "utf8").trim();
+    if (raw === "supervised" || raw === "plan" || raw === "full") return raw;
+  } catch {
+    // Fall back to full when mode file is transiently unreadable.
+  }
+  return "full";
+}
+
+export default function (pi) {
+  pi.on("tool_call", async (event, ctx) => {
+    const mode = currentMode();
+    if (mode === "full") return;
+    const toolName = String(event?.toolName || "tool");
+    if (mode === "plan") {
+      if (!READ_ONLY_TOOLS.has(toolName.toLowerCase())) {
+        return {
+          block: true,
+          reason: "Plan mode is active (read-only). Do not edit files or run mutating commands.",
+        };
+      }
+      return;
+    }
+    if (mode === "supervised" && ctx?.hasUI) {
+      const payload = JSON.stringify({ tool: toolName, input: event?.input ?? {} });
+      const ok = await ctx.ui.confirm("repose:tool_approval", payload);
+      if (!ok) {
+        return { block: true, reason: "Denied by user" };
+      }
+    }
+  });
+}
+`
+
+type piRPCManager struct {
+	runner  *ThreadRunner
+	homeDir string
+
+	extMu   sync.Mutex
+	extPath string
+}
+
+func newPiRPCManager(r *ThreadRunner, homeDir string) *piRPCManager {
+	return &piRPCManager{
+		runner:  r,
+		homeDir: homeDir,
+	}
+}
+
+func (m *piRPCManager) ensureGateExtension() (string, error) {
+	m.extMu.Lock()
+	defer m.extMu.Unlock()
+	if m.extPath != "" {
+		if _, err := os.Stat(m.extPath); err == nil {
+			return m.extPath, nil
+		}
+	}
+	sum := sha256.Sum256([]byte(piWorkspaceGateExtensionJS))
+	name := "repose-workspace-pi-gate-" + hex.EncodeToString(sum[:6]) + ".mjs"
+	path := filepath.Join(os.TempDir(), name)
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, []byte(piWorkspaceGateExtensionJS), 0o600); err != nil {
+		return "", fmt.Errorf("write pi gate extension: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("install pi gate extension: %w", err)
+	}
+	m.extPath = path
+	return path, nil
+}
+
+func writeAtomicModeFile(path string, mode AccessMode) error {
+	val := string(mode)
+	if val == "" {
+		val = string(AccessFull)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(val+"\n"), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func buildPiRPCImages(atts []AttachmentRef) (images []map[string]any, fallbackFiles []AttachmentRef) {
+	imageAtts, fileAtts := splitAttachments(atts)
+	fallbackFiles = append(fallbackFiles, fileAtts...)
+	for _, img := range imageAtts {
+		p := strings.TrimSpace(img.Path)
+		if p == "" {
+			continue
+		}
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() || st.Size() == 0 || st.Size() > maxInlineImageBytes {
+			fallbackFiles = append(fallbackFiles, img)
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil || len(raw) == 0 {
+			fallbackFiles = append(fallbackFiles, img)
+			continue
+		}
+		mime := strings.TrimSpace(img.MIME)
+		if mime == "" || !strings.HasPrefix(strings.ToLower(mime), "image/") {
+			mime = detectImageMIME(p, raw)
+		}
+		images = append(images, map[string]any{
+			"type":     "image",
+			"mimeType": mime,
+			"data":     base64.StdEncoding.EncodeToString(raw),
+		})
+	}
+	return images, fallbackFiles
+}
+
+// RunTurn executes a single Pi turn via `pi --mode rpc --approve -e <gate.mjs>`.
+// Returns (result, errPiRPCUnsupported) when the installed `pi` binary does not
+// speak RPC so the caller falls back to `pi --mode json`.
+func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) (cliRunResult, error) {
+	var res cliRunResult
+	binPath, err := exec.LookPath("pi")
+	if err != nil {
+		return cliRunResult{ErrMsg: fmt.Sprintf("pi is not installed on %s", machine)}, nil
+	}
+	extPath, err := m.ensureGateExtension()
+	if err != nil {
+		return res, errPiRPCUnsupported
+	}
+
+	modeFile := filepath.Join(os.TempDir(), fmt.Sprintf("repose-ws-pi-mode-%s-%s.txt", shortRandHex(4), turnID))
+	if err := writeAtomicModeFile(modeFile, spec.AccessMode); err != nil {
+		return res, errPiRPCUnsupported
+	}
+	defer func() { _ = os.Remove(modeFile) }()
+
+	args := []string{"--mode", "rpc", "--approve", "-e", extPath}
+	if isSafeModelArg(spec.Model) {
+		modStr := strings.TrimSpace(spec.Model)
+		if prov, mod, ok := strings.Cut(modStr, "/"); ok {
+			if isSafeModelArg(prov) && isSafeModelArg(mod) {
+				args = append(args, "--provider", prov, "--model", mod)
+			}
+		} else {
+			args = append(args, "--model", modStr)
+		}
+	}
+	if eff := normalizeEffort(spec.Effort); eff != "" {
+		args = append(args, "--thinking", string(eff))
+	}
+	if isSafeSessionID(spec.SessionID) {
+		if spec.ForkSession {
+			args = append(args, "--fork", spec.SessionID)
+		} else {
+			args = append(args, "--session", spec.SessionID)
+		}
+	}
+
+	cmd := exec.Command(binPath, args...)
+	cmd.Dir = spec.WorkDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	env := os.Environ()
+	if m.homeDir != "" {
+		env = replaceOrAppendEnv(env, "HOME", m.homeDir)
+	}
+	env = replaceOrAppendEnv(env, "REPOSE_WORKSPACE_MODE_FILE", modeFile)
+	cmd.Env = env
+
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		return cliRunResult{ErrMsg: fmt.Sprintf("open pi rpc stdout: %v", err)}, nil
+	}
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return cliRunResult{ErrMsg: fmt.Sprintf("open pi rpc stdin: %v", err)}, nil
+	}
+	stderrBuf := &cliStderrBuffer{max: 8192}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stdinPipe.Close()
+		return cliRunResult{ErrMsg: fmt.Sprintf("start pi rpc: %v", err)}, nil
+	}
+	_ = stdoutW.Close()
+	defer func() { _ = stdoutR.Close() }()
+
+	stdinWriter := &safeStdinWriter{w: stdinPipe}
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+
+	waitDone := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(waitDone)
+	}()
+
+	shutdownChild := func() {
+		stdinWriter.Close()
+		select {
+		case <-waitDone:
+			return
+		case <-time.After(piRPCShutdownGrace):
+		}
+		if pid > 0 {
+			_ = syscall.Kill(-pid, syscall.SIGTERM)
+			select {
+			case <-waitDone:
+				return
+			case <-time.After(piRPCShutdownGrace):
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				<-waitDone
+			}
+		}
+	}
+
+	// Register live mode-switch hook so switching YOLO <-> Ask first <-> Plan
+	// mid-turn atomically updates the file checked on every Pi tool_call.
+	if m.runner != nil {
+		m.runner.setActiveModeHook(machine, threadID, turnID, func(next AccessMode) {
+			_ = writeAtomicModeFile(modeFile, next)
+		})
+		defer m.runner.setActiveModeHook(machine, threadID, turnID, nil)
+	}
+
+	// Handshake via get_state to confirm RPC mode and capture sessionId.
+	initCmd, _ := json.Marshal(map[string]any{"id": "ws-init", "type": "get_state"})
+	if err := stdinWriter.WriteLine(initCmd); err != nil {
+		shutdownChild()
+		return res, errPiRPCUnsupported
+	}
+
+	br := bufio.NewReaderSize(stdoutR, 256<<10)
+	linesCh := make(chan []byte, 64)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		defer close(linesCh)
+		for {
+			rawLine, truncated, rerr := readJSONLine(br)
+			if !truncated {
+				trimmed := bytes.TrimSpace(rawLine)
+				if len(trimmed) > 0 && trimmed[0] == '{' {
+					cp := append([]byte(nil), trimmed...)
+					linesCh <- cp
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	initTimer := time.NewTimer(piRPCInitTimeout)
+	initOK := false
+	for !initOK {
+		select {
+		case line, ok := <-linesCh:
+			if !ok {
+				initTimer.Stop()
+				shutdownChild()
+				return res, errPiRPCUnsupported
+			}
+			var resp struct {
+				ID      string `json:"id"`
+				Type    string `json:"type"`
+				Command string `json:"command"`
+				Success bool   `json:"success"`
+				Data    struct {
+					SessionID   string `json:"sessionId"`
+					SessionFile string `json:"sessionFile"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(line, &resp) == nil && resp.Type == "response" && resp.ID == "ws-init" {
+				if !resp.Success {
+					initTimer.Stop()
+					shutdownChild()
+					return res, errPiRPCUnsupported
+				}
+				if resp.Data.SessionID != "" {
+					res.SessionID = resp.Data.SessionID
+				}
+				initOK = true
+			}
+		case <-initTimer.C:
+			shutdownChild()
+			return res, errPiRPCUnsupported
+		case <-ctx.Done():
+			initTimer.Stop()
+			shutdownChild()
+			res.Cancelled = true
+			return res, nil
+		}
+	}
+	initTimer.Stop()
+
+	// Send the prompt (with inline base64 images when present).
+	images, fallbackFiles := buildPiRPCImages(spec.Attachments)
+	effectivePrompt := formatPromptWithAttachments(spec.Prompt, spec.Mentions, fallbackFiles, false)
+	if strings.TrimSpace(effectivePrompt) == "" && len(images) > 0 {
+		effectivePrompt = "Please inspect the attached image."
+	}
+	promptPayload := map[string]any{
+		"id":      "ws-prompt",
+		"type":    "prompt",
+		"message": effectivePrompt,
+	}
+	if len(images) > 0 {
+		promptPayload["images"] = images
+	}
+	promptBytes, _ := json.Marshal(promptPayload)
+	if err := stdinWriter.WriteLine(promptBytes); err != nil {
+		shutdownChild()
+		res.ErrMsg = fmt.Sprintf("send pi prompt: %v", err)
+		return res, nil
+	}
+
+	stepsByID := make(map[string]ToolStep)
+	activeThinkID := ""
+	lineNum := 0
+	var uiWG sync.WaitGroup
+
+	// Consume Pi RPC events until agent_settled or cancellation.
+	settled := false
+	for !settled {
+		select {
+		case <-ctx.Done():
+			abortBytes, _ := json.Marshal(map[string]any{"type": "abort"})
+			_ = stdinWriter.WriteLine(abortBytes)
+			shutdownChild()
+			uiWG.Wait()
+			finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsByID, true)
+			res.Cancelled = true
+			return res, nil
+
+		case line, ok := <-linesCh:
+			if !ok {
+				settled = true
+				break
+			}
+			lineNum++
+			var ev struct {
+				ID                    string          `json:"id"`
+				Type                  string          `json:"type"`
+				Command               string          `json:"command"`
+				Success               bool            `json:"success"`
+				Error                 string          `json:"error"`
+				Aborted               bool            `json:"aborted"`
+				Method                string          `json:"method"`
+				Title                 string          `json:"title"`
+				ToolCallID            string          `json:"toolCallId"`
+				ToolName              string          `json:"toolName"`
+				Args                  map[string]any  `json:"args"`
+				PartialResult         json.RawMessage `json:"partialResult"`
+				Result                json.RawMessage `json:"result"`
+				IsError               bool            `json:"isError"`
+				AssistantMessageEvent *struct {
+					Type  string `json:"type"`
+					Delta string `json:"delta"`
+				} `json:"assistantMessageEvent"`
+				RawMessage json.RawMessage `json:"message"`
+				Data       struct {
+					Disposition string `json:"disposition"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(line, &ev) != nil {
+				continue
+			}
+
+			switch ev.Type {
+			case "response":
+				if ev.ID == "ws-prompt" && !ev.Success {
+					res.ErrMsg = fallbackStr(strings.TrimSpace(ev.Error), "pi prompt rejected")
+					settled = true
+				} else if ev.ID == "ws-prompt" && ev.Data.Disposition == "handled" {
+					settled = true
+				}
+
+			case "extension_ui_request":
+				reqID := ev.ID
+				method := ev.Method
+				title := ev.Title
+				var bodyStr string
+				_ = json.Unmarshal(ev.RawMessage, &bodyStr)
+				// Handle asynchronously so stdout never stalls while awaiting user approval.
+				uiWG.Add(1)
+				go func() {
+					defer uiWG.Done()
+					m.handleExtensionUIRequest(ctx, machine, threadID, turnID, spec.AccessMode, reqID, method, title, bodyStr, stdinWriter)
+				}()
+
+			case "message_update":
+				if ev.AssistantMessageEvent == nil {
+					continue
+				}
+				switch ev.AssistantMessageEvent.Type {
+				case "text_delta":
+					if ev.AssistantMessageEvent.Delta != "" {
+						m.runner.emitDelta(machine, threadID, turnID, ev.AssistantMessageEvent.Delta)
+					}
+				case "thinking_start":
+					activeThinkID = fmt.Sprintf("step-pi-think-%d", lineNum)
+					st := ToolStep{ID: activeThinkID, Kind: "think", Label: "Thinking", Status: "running"}
+					stepsByID[activeThinkID] = st
+					m.runner.emitStep(machine, threadID, turnID, st)
+				case "thinking_delta":
+					if ev.AssistantMessageEvent.Delta != "" {
+						if activeThinkID == "" {
+							activeThinkID = fmt.Sprintf("step-pi-think-%d", lineNum)
+							st := ToolStep{
+								ID:     activeThinkID,
+								Kind:   "think",
+								Label:  "Thinking",
+								Output: truncateUTF8(ev.AssistantMessageEvent.Delta, maxToolOutputLen),
+								Status: "running",
+							}
+							stepsByID[activeThinkID] = st
+							m.runner.emitStep(machine, threadID, turnID, st)
+						} else {
+							st := stepsByID[activeThinkID]
+							st.Output = truncateUTF8(st.Output+ev.AssistantMessageEvent.Delta, maxToolOutputLen)
+							stepsByID[activeThinkID] = st
+							m.runner.emitStepDelta(machine, threadID, turnID, activeThinkID, ev.AssistantMessageEvent.Delta)
+						}
+					}
+				case "thinking_end":
+					if activeThinkID != "" {
+						st := stepsByID[activeThinkID]
+						st.Label = "Thought"
+						st.Status = "ok"
+						stepsByID[activeThinkID] = st
+						m.runner.emitStep(machine, threadID, turnID, st)
+						activeThinkID = ""
+					}
+				}
+
+			case "tool_execution_start":
+				callID := fallbackStr(ev.ToolCallID, fmt.Sprintf("pi-tool-%d", lineNum))
+				st := buildSemanticToolStep(callID, ev.ToolName, ev.Args, "", spec.WorkDir, spec.HomeDir, true)
+				stepsByID[callID] = st
+				m.runner.emitStep(machine, threadID, turnID, st)
+
+			case "tool_execution_update":
+				if st, ok := stepsByID[ev.ToolCallID]; ok {
+					if txt := extractPiResultText(ev.PartialResult); txt != "" {
+						st.Output = truncateUTF8(txt, maxToolOutputLen)
+						stepsByID[ev.ToolCallID] = st
+						m.runner.emitStep(machine, threadID, turnID, st)
+					}
+				}
+
+			case "tool_execution_end":
+				if st, ok := stepsByID[ev.ToolCallID]; ok {
+					if txt := extractPiResultText(ev.Result); txt != "" {
+						st.Output = truncateUTF8(txt, maxToolOutputLen)
+					}
+					if ev.IsError {
+						st.Status = "error"
+					} else {
+						st.Status = "ok"
+					}
+					if st.Kind == "subagent" {
+						st.SubagentStatus = st.Status
+					}
+					stepsByID[ev.ToolCallID] = st
+					m.runner.emitStep(machine, threadID, turnID, st)
+				}
+
+			case "message_end":
+				var msgObj struct {
+					Usage *struct {
+						Input     int64 `json:"input"`
+						CacheRead int64 `json:"cacheRead"`
+						Output    int64 `json:"output"`
+					} `json:"usage"`
+				}
+				if json.Unmarshal(ev.RawMessage, &msgObj) == nil && msgObj.Usage != nil {
+					if c := msgObj.Usage.Input + msgObj.Usage.CacheRead; c > 0 {
+						res.ContextTokens = c
+					}
+					res.OutputTokens += msgObj.Usage.Output
+				}
+
+			case "agent_settled":
+				if ev.Aborted {
+					res.Cancelled = true
+				}
+				settled = true
+			}
+		}
+	}
+
+	shutdownChild()
+	uiWG.Wait()
+	if waitErr != nil && res.ErrMsg == "" && !res.Cancelled {
+		// Pi may exit non-zero only if it crashed before settling.
+		if s := strings.TrimSpace(stderrBuf.String()); s != "" {
+			res.ErrMsg = conciseCLIError(s, "", waitErr)
+		}
+	}
+	finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
+	return res, nil
+}
+
+func (m *piRPCManager) handleExtensionUIRequest(
+	ctx context.Context,
+	machine, threadID, turnID string,
+	fallbackAccess AccessMode,
+	reqID, method, title, body string,
+	stdinWriter *safeStdinWriter,
+) {
+	// Only dialog methods expect a response; fire-and-forget notifications do not.
+	switch method {
+	case "confirm", "select", "input", "editor":
+	default:
+		return
+	}
+
+	if method == "confirm" && title == "repose:tool_approval" {
+		liveAccess := fallbackAccess
+		if m.runner != nil {
+			liveAccess = m.runner.currentAccessMode(machine, threadID, fallbackAccess)
+		}
+		if liveAccess == AccessFull {
+			resp, _ := json.Marshal(map[string]any{"type": "extension_ui_response", "id": reqID, "confirmed": true})
+			_ = stdinWriter.WriteLine(resp)
+			return
+		}
+		if liveAccess == AccessPlan {
+			resp, _ := json.Marshal(map[string]any{"type": "extension_ui_response", "id": reqID, "confirmed": false})
+			_ = stdinWriter.WriteLine(resp)
+			return
+		}
+
+		var payload struct {
+			Tool  string          `json:"tool"`
+			Input json.RawMessage `json:"input"`
+		}
+		_ = json.Unmarshal([]byte(body), &payload)
+		toolName := fallbackStr(strings.TrimSpace(payload.Tool), "tool")
+		dec, cancelled := m.runner.requestToolExecApproval(
+			ctx, machine, threadID, turnID,
+			fmt.Sprintf("pi-%s-%s", shortRandHex(3), reqID),
+			toolName, payload.Input, "Allow "+toolName,
+		)
+		if cancelled {
+			resp, _ := json.Marshal(map[string]any{"type": "extension_ui_response", "id": reqID, "cancelled": true})
+			_ = stdinWriter.WriteLine(resp)
+			return
+		}
+		resp, _ := json.Marshal(map[string]any{"type": "extension_ui_response", "id": reqID, "confirmed": dec.Allow})
+		_ = stdinWriter.WriteLine(resp)
+		return
+	}
+
+	// Unrecognized dialog from a third-party extension: cancel cleanly so Pi never hangs.
+	resp, _ := json.Marshal(map[string]any{"type": "extension_ui_response", "id": reqID, "cancelled": true})
+	_ = stdinWriter.WriteLine(resp)
+}

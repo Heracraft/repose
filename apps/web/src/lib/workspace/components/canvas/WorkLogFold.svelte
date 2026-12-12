@@ -1072,10 +1072,11 @@
 	.step-item.is-running:not(.is-standalone)::before {
 		content: '';
 		position: absolute;
-		left: 0;
-		top: 6px;
-		bottom: 6px;
+		left: 4px;
+		top: 7px;
+		bottom: 7px;
 		width: 2px;
+		border-radius: 999px;
 		background: var(--ws-ink);
 	}
 
@@ -1094,7 +1095,7 @@
 		flex: 1;
 		min-width: 0;
 		min-height: 34px;
-		padding: 6px 10px;
+		padding: 6px 12px;
 		border: 0;
 		background: transparent;
 		color: var(--ws-ink-2);

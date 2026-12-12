@@ -270,10 +270,14 @@ func dispatch(cmd string, args []string, o *app.Options) int {
 				store = "-"
 			}
 			// Resting is a marker on a running guest, not a state of its
-			// own (DECISIONS I-818), so it reads in the state cell.
+			// own (DECISIONS I-818, I-1818), so its tier reads in the state cell.
 			st := g.State
 			if g.Resting {
-				st += " (resting)"
+				if g.RestingTier != "" {
+					st += " (" + g.RestingTier + ")"
+				} else {
+					st += " (resting)"
+				}
 			}
 			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", g.GuestID, g.ProjectID, g.Class, st, g.IP, g.Unit, g.Virtiofsd, store, gd, g.Reason)
 		}

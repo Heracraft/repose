@@ -7,20 +7,32 @@ export type WorkspaceModeState = WorkspaceMode | 'detecting';
 
 const HEALTH_PROBE_TIMEOUT_MS = 2_000;
 
+function isLocalOrigin(): boolean {
+	if (typeof window === 'undefined') return false;
+	const host = window.location.hostname;
+	return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
+
 /**
  * Pure mode resolver (Spec Section 7.1):
  * 1. PUBLIC_WORKSPACE_MODE === 'local' -> 'local'
  * 2. PUBLIC_WORKSPACE_MODE === 'hosted' -> 'hosted'
- * 3. Otherwise probe same-origin GET /api/v1/health (2s timeout):
+ * 3. When PUBLIC_API_URL is configured on a non-local host (e.g. repose.run),
+ *    return 'hosted' immediately without issuing a doomed /api/v1/health probe.
+ * 4. Otherwise probe same-origin GET /api/v1/health (2s timeout):
  *    - ok + JSON { ok: true, mode: 'local' } -> 'local'
  *    - anything else (404, non-JSON, network error, mode: 'hosted') -> 'hosted'
  */
 export async function resolveWorkspaceMode(
 	envMode: string | undefined,
-	fetchFn: typeof fetch = fetch
+	fetchFn: typeof fetch = fetch,
+	opts?: { publicApiUrl?: string; localOrigin?: boolean }
 ): Promise<WorkspaceMode> {
 	if (envMode === 'local') return 'local';
 	if (envMode === 'hosted') return 'hosted';
+	if (opts?.publicApiUrl && opts.localOrigin === false) {
+		return 'hosted';
+	}
 	if (typeof fetchFn !== 'function') return 'hosted';
 
 	const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
@@ -53,6 +65,9 @@ export async function resolveWorkspaceMode(
 function initialMode(): WorkspaceModeState {
 	if (env.PUBLIC_WORKSPACE_MODE === 'local') return 'local';
 	if (env.PUBLIC_WORKSPACE_MODE === 'hosted') return 'hosted';
+	if (env.PUBLIC_API_URL && typeof window !== 'undefined' && !isLocalOrigin()) {
+		return 'hosted';
+	}
 	return 'detecting';
 }
 
@@ -84,7 +99,10 @@ class WorkspaceModeStore {
 			return this.#mode;
 		}
 		if (!this.#detectPromise) {
-			this.#detectPromise = resolveWorkspaceMode(env.PUBLIC_WORKSPACE_MODE, fetchFn).then(
+			this.#detectPromise = resolveWorkspaceMode(env.PUBLIC_WORKSPACE_MODE, fetchFn, {
+				publicApiUrl: env.PUBLIC_API_URL,
+				localOrigin: typeof window === 'undefined' ? true : isLocalOrigin()
+			}).then(
 				(resolved) => {
 					this.#mode = resolved;
 					return resolved;

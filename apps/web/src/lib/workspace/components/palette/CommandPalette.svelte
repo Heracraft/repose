@@ -12,11 +12,27 @@
 		group: PaletteGroup;
 		title: string;
 		subtitle?: string;
+		meta?: string;
 		keywords?: string;
 		shortcut?: string;
-		tone?: 'warn' | 'ice' | 'on' | 'busy' | 'idle' | 'err' | 'none';
+		tone?: 'warn' | 'ice' | 'on' | 'paused' | 'stopped' | 'busy' | 'idle' | 'err' | 'none';
 		icon?: IconName;
 		run: () => void | Promise<void>;
+	}
+
+	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
+
+	function formatRelative(iso: string, nowMs: number): string {
+		const ts = Date.parse(iso);
+		if (!Number.isFinite(ts)) return '';
+		const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+		if (diffSec < 45) return 'now';
+		const mins = Math.floor(diffSec / 60);
+		if (mins < 60) return `${mins}m`;
+		const hrs = Math.floor(mins / 60);
+		if (hrs < 24) return `${hrs}h`;
+		const days = Math.floor(hrs / 24);
+		return `${days}d`;
 	}
 
 	const GROUP_ORDER: readonly PaletteGroup[] = [
@@ -122,9 +138,19 @@
 				id: `machine:${m.slug}`,
 				group: 'Machines',
 				title: m.name,
-				subtitle: `${stateLabel}${m.slug === activeSlug ? ' · current' : ''}`,
+				subtitle: `${stateLabel}${m.size ? ` · ${m.size}` : ''}${m.slug === activeSlug ? ' · current' : ''}`,
 				keywords: `machine project ${m.slug} ${m.name} ${stateLabel} ${m.state} ${m.size}`,
-				tone: isFrozen ? 'ice' : m.state === 'running' && !isPaused ? 'on' : 'idle',
+				tone: isFrozen
+					? 'ice'
+					: isPaused
+						? 'paused'
+						: m.state === 'stopped' || m.state === 'destroyed'
+							? 'stopped'
+							: m.state === 'error'
+								? 'err'
+								: m.state === 'running'
+									? 'on'
+									: 'paused',
 				run: () => workspaceStore.selectMachine(m.slug)
 			});
 
@@ -152,6 +178,13 @@
 		for (const th of workspaceStore.threads) {
 			if (isInternalSubagentThread(th.title)) continue;
 			const title = cleanThreadTitle(th.title);
+			const m = workspaceStore.machines.find((item) => item.slug === th.machine);
+			const restTag =
+				m?.state === 'running' && m.resting
+					? m.resting.tier === 'frozen'
+						? 'Frozen'
+						: 'Paused'
+					: '';
 			const threadIcon: IconName =
 				th.trigger_origin?.kind === 'webhook'
 					? 'bolt'
@@ -162,34 +195,42 @@
 				id: `thread:${th.machine}:${th.id}`,
 				group: 'Threads',
 				title,
-				subtitle: `${th.machine}${th.branch ? ` · ${th.branch}` : ''}`,
-				keywords: `${title} ${th.machine} ${th.branch} ${th.agent} ${th.status_line ?? ''}`,
+				subtitle: `${th.machine}${restTag ? ` · ${restTag}` : th.branch ? ` · ${th.branch}` : ''}`,
+				meta: formatRelative(th.updated_at, workspaceStore.nowMs),
+				keywords: `${title} ${th.machine} ${restTag} ${th.branch} ${th.agent} ${th.status_line ?? ''}`,
 				tone:
-					th.status === 'needs_you'
-						? 'warn'
-						: th.status === 'working'
-							? 'busy'
-							: 'none',
-				icon: th.status === 'needs_you' || th.status === 'working' ? undefined : threadIcon,
+					restTag === 'Frozen'
+						? 'ice'
+						: th.status === 'needs_you'
+							? 'warn'
+							: th.status === 'working' && !restTag
+								? 'busy'
+								: 'none',
+				icon:
+					restTag === 'Frozen' || th.status === 'needs_you' || (th.status === 'working' && !restTag)
+						? undefined
+						: threadIcon,
 				run: () => workspaceStore.selectThread(th.machine, th.id)
 			});
 		}
 
-		// 4. Previews (Open Ports — port-first)
+		// 4. Previews (Open HTTP Ports — port-first, excluding non-HTTP database/broker/platform ports)
 		const selfPort =
 			typeof window !== 'undefined' && window.location.port
 				? Number(window.location.port)
 				: 0;
 		for (const p of workspaceStore.ports) {
-			if ((selfPort && p.port === selfPort) || p.port === 9227) continue;
-			const label = (p.title || p.framework || p.process || '').trim();
+			if ((selfPort && p.port === selfPort) || NON_HTTP_PREVIEW_PORTS.has(p.port)) continue;
+			const rawLabel = (p.title || p.framework || p.process || '').trim();
+			const label = rawLabel.toLowerCase() === `port ${p.port}` ? '' : rawLabel;
 			items.push({
 				id: `port:${p.port}`,
 				group: 'Previews',
 				title: label ? `:${p.port} · ${label}` : `:${p.port}`,
 				subtitle: activeSlug || p.process,
 				keywords: `port preview localhost ${p.port} ${p.title ?? ''} ${p.framework ?? ''} ${p.process}`,
-				tone: p.http_ok ? 'on' : 'idle',
+				tone: 'none',
+				icon: 'globe',
 				run: () => {
 					workspaceStore.openPortPreview(p.port);
 					if (isMobile) {
@@ -564,7 +605,7 @@
 					type="text"
 					class="ws-palette-input"
 					bind:value={query}
-					placeholder="Search threads, machines, previews..."
+					placeholder="Search threads, machines, ports…"
 					aria-label="Search workspace"
 					autocomplete="off"
 					spellcheck="false"
@@ -603,6 +644,7 @@
 			<div class="ws-palette-list-wrap" class:has-bottom-overflow={hasBottomOverflow}>
 				<div
 					class="ws-palette-list ws-scroll"
+					class:ws-scroll-fade-b={hasBottomOverflow}
 					role="listbox"
 					bind:this={listEl}
 					onscroll={syncListOverflow}
@@ -623,25 +665,33 @@
 										class:is-selected={isSelected}
 										aria-selected={isSelected}
 										data-selected={isSelected ? 'true' : undefined}
-										onmouseenter={() => (selectedIndex = flatIdx)}
+										onpointermove={(e) => {
+											if (e.pointerType === 'mouse' && selectedIndex !== flatIdx) {
+												selectedIndex = flatIdx;
+											}
+										}}
 										onclick={() => executeItem(item)}
 									>
 										<span class="ws-palette-lead" aria-hidden="true">
 											{#if item.tone === 'ice'}
 												<span class="ws-ice-icon"><Snowflake size={12} /></span>
 											{:else if item.tone === 'warn'}
-												<span class="hk-dot hk-dot--warn"></span>
+												<span class="ws-dot-warn"></span>
 											{:else if item.tone === 'err'}
-												<span class="hk-dot hk-dot--err"></span>
+												<span class="ws-dot-err"></span>
 											{:else if item.tone === 'on'}
-												<span class="hk-dot hk-dot--on"></span>
+												<span class="ws-dot-ok"></span>
+											{:else if item.tone === 'paused'}
+												<span class="ws-dot-paused"></span>
+											{:else if item.tone === 'stopped'}
+												<span class="ws-dot-stopped"></span>
 											{:else if item.tone === 'busy'}
-												<span class="hk-dot hk-dot--busy"></span>
+												<span class="ws-arc-spinner"></span>
 											{:else if item.tone === 'idle'}
-												<span class="hk-dot hk-dot--idle"></span>
+												<span class="ws-dot-paused"></span>
 											{:else if item.icon}
 												<span class="ws-palette-icon">
-													<Icons name={item.icon} size={12} />
+													<Icons name={item.icon} size={13} />
 												</span>
 											{/if}
 										</span>
@@ -652,6 +702,10 @@
 												<span class="ws-palette-sub">{item.subtitle}</span>
 											{/if}
 										</span>
+
+										{#if item.meta}
+											<span class="ws-palette-meta ws-tabular">{item.meta}</span>
+										{/if}
 
 										{#if item.shortcut || isSelected}
 											<span class="ws-palette-trail" aria-hidden="true">
@@ -686,12 +740,12 @@
 	.ws-palette-backdrop {
 		position: fixed;
 		inset: 0;
-		z-index: 60;
+		z-index: 120;
 		display: flex;
 		align-items: flex-start;
 		justify-content: center;
 		padding: min(10vh, 72px) 12px 24px;
-		background: var(--hk-scrim);
+		background: var(--ws-modal-scrim);
 	}
 
 	.ws-palette-modal {
@@ -699,11 +753,11 @@
 		flex-direction: column;
 		width: 100%;
 		max-width: 560px;
-		max-height: min(640px, 76dvh);
+		max-height: min(580px, 76dvh);
 		background: var(--ws-pop-bg);
-		border: 1px solid var(--hk-border);
+		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-lg);
-		box-shadow: var(--hk-shadow-pop);
+		box-shadow: var(--ws-pop-shadow);
 		overflow: hidden;
 	}
 
@@ -770,29 +824,13 @@
 		overflow: hidden;
 	}
 
-	.ws-palette-list-wrap.has-bottom-overflow::after {
-		content: '';
-		position: absolute;
-		left: 0;
-		right: 6px;
-		bottom: 0;
-		height: 20px;
-		pointer-events: none;
-		background: linear-gradient(
-			to bottom,
-			transparent,
-			color-mix(in srgb, var(--ws-pop-bg) 82%, transparent) 60%,
-			var(--ws-pop-bg)
-		);
-	}
-
 	.ws-palette-list {
 		flex: 1 1 auto;
 		min-height: 0;
 		overflow-y: auto;
 		padding: 6px 6px 14px;
 		scroll-padding-top: 8px;
-		scroll-padding-bottom: 24px;
+		scroll-padding-bottom: 18px;
 	}
 
 	.ws-palette-empty {
@@ -834,15 +872,13 @@
 
 	.pal-item.is-selected,
 	.ws-palette-row[data-selected='true'] {
-		background: #eef0f4;
-		box-shadow: inset 2px 0 0 var(--ws-ink);
+		background: var(--ws-surface-muted);
 	}
 
 	@media (prefers-color-scheme: dark) {
 		:global(:root:not(.light):not([data-theme='light'])) .pal-item.is-selected,
 		:global(:root:not(.light):not([data-theme='light'])) .ws-palette-row[data-selected='true'] {
-			background: rgba(255, 255, 255, 0.09);
-			box-shadow: inset 2px 0 0 var(--ws-ink);
+			background: rgba(255, 255, 255, 0.08);
 		}
 	}
 
@@ -850,8 +886,7 @@
 	:global(:root[data-theme='dark']) .ws-palette-row[data-selected='true'],
 	:global(:root.dark) .pal-item.is-selected,
 	:global(:root.dark) .ws-palette-row[data-selected='true'] {
-		background: rgba(255, 255, 255, 0.09);
-		box-shadow: inset 2px 0 0 var(--ws-ink);
+		background: rgba(255, 255, 255, 0.08);
 	}
 
 	.ws-palette-lead {
@@ -876,6 +911,13 @@
 	.ws-palette-esc:hover {
 		border-color: var(--ws-border-strong);
 		color: var(--ws-ink);
+	}
+
+	.ws-palette-meta {
+		flex: none;
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		white-space: nowrap;
 	}
 
 	.ws-palette-trail {
@@ -951,11 +993,11 @@
 
 	@media (max-width: 767.98px) {
 		.ws-palette-backdrop {
-			padding: 48px 10px 16px;
+			padding: 60px 12px 24px;
 		}
 
 		.ws-palette-modal {
-			max-height: min(68dvh, 460px);
+			max-height: calc(100dvh - 120px);
 		}
 
 		.ws-palette-input-row {
@@ -981,14 +1023,9 @@
 			min-height: 44px;
 		}
 
-		.ws-palette-list-wrap.has-bottom-overflow::after {
-			right: 0;
-			height: 20px;
-		}
-
 		.ws-palette-list {
-			padding: 6px 6px 20px;
-			scroll-padding-bottom: 24px;
+			padding: 6px 6px 18px;
+			scroll-padding-bottom: 22px;
 		}
 
 		.ws-palette-row {

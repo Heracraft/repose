@@ -21,7 +21,7 @@ import (
 
 func TestCLIFlagInjectionAndSessionIDValidation(t *testing.T) {
 	badSessionIDs := []string{
-		"--dangerously-bypass-approvals-and-sandbox",
+		"--evil-injected-flag",
 		"-x",
 		"sess;rm -rf /",
 		"sess with spaces",
@@ -54,9 +54,14 @@ func TestCLIFlagInjectionAndSessionIDValidation(t *testing.T) {
 	for _, prompt := range evilPrompts {
 		t.Run("claude_"+prompt, func(t *testing.T) {
 			inv := buildStructuredAgentCommand(cliRunSpec{Agent: AgentClaude, AccessMode: AccessFull, Prompt: prompt})
-			n := len(inv.Args)
-			if n < 2 || inv.Args[n-2] != "--" || inv.Args[n-1] != prompt {
-				t.Fatalf("claude missing -- terminator before prompt: %#v", inv.Args)
+			// Claude always sends the prompt via JSON stdin (--input-format stream-json), never as an argv flag.
+			for _, arg := range inv.Args {
+				if arg == prompt {
+					t.Fatalf("claude leaked prompt into argv: %#v", inv.Args)
+				}
+			}
+			if !strings.Contains(string(inv.StdinPayload), prompt) {
+				t.Fatalf("claude stdin payload missing prompt %q: %s", prompt, string(inv.StdinPayload))
 			}
 		})
 		t.Run("codex_"+prompt, func(t *testing.T) {
@@ -135,17 +140,17 @@ func TestCodexAllAccessModesNewAndResume(t *testing.T) {
 	}{
 		{
 			mode:    AccessSupervised,
-			wantCfg: nil,
-			forbid:  []string{"-s", "--sandbox", "--full-auto"},
+			wantCfg: []string{"-c", `sandbox_mode="danger-full-access"`, "-c", `approval_policy="untrusted"`},
+			forbid:  []string{"-s", "--sandbox", "--full-auto", "--dangerously-bypass-approvals-and-sandbox"},
 		},
 		{
 			mode:    AccessPlan,
 			wantCfg: []string{"-c", `sandbox_mode="read-only"`},
-			forbid:  []string{"-s", "--sandbox", "--full-auto"},
+			forbid:  []string{"-s", "--sandbox", "--full-auto", "--dangerously-bypass-approvals-and-sandbox"},
 		},
 		{
 			mode:    AccessFull,
-			wantCfg: []string{"-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`},
+			wantCfg: []string{"--dangerously-bypass-approvals-and-sandbox"},
 			forbid:  []string{"-s", "--sandbox", "--full-auto"},
 		},
 	}

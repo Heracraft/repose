@@ -5,11 +5,11 @@
 
 	type MachineSize = CreateMachineRequest['size'];
 
-	const SIZES: readonly { id: MachineSize; label: string; ram: string }[] = [
-		{ id: 'tiny', label: 'tiny', ram: '2 GB' },
-		{ id: 'small', label: 'small', ram: '4 GB' },
-		{ id: 'large', label: 'large', ram: '8 GB' },
-		{ id: 'xl', label: 'xl', ram: '16 GB' }
+	const SIZES: readonly { id: MachineSize; label: string; ram: string; hint: string }[] = [
+		{ id: 'tiny', label: 'tiny', ram: '2 GB', hint: 'Light tasks' },
+		{ id: 'small', label: 'small', ram: '4 GB', hint: 'Web apps' },
+		{ id: 'large', label: 'large', ram: '8 GB', hint: 'Monorepos' },
+		{ id: 'xl', label: 'xl', ram: '16 GB', hint: 'Heavy builds' }
 	];
 
 	let name = $state('');
@@ -81,6 +81,7 @@
 		onkeydown={handleKeydown}
 	>
 		<div class="nm-dialog" role="dialog" aria-modal="true" aria-labelledby="nm-title">
+			<div class="nm-handle" aria-hidden="true"></div>
 			<header class="nm-head">
 				<h2 id="nm-title" class="nm-title">New machine</h2>
 				<button
@@ -106,7 +107,7 @@
 						type="text"
 						class="nm-input ws-mono"
 						bind:value={name}
-						placeholder="payments-api"
+						placeholder="e.g. payments-api"
 						autocomplete="off"
 						spellcheck="false"
 						disabled={submitting}
@@ -117,19 +118,23 @@
 					<span class="nm-label">Size</span>
 					<div class="nm-size-grid" role="radiogroup" aria-label="Machine size">
 						{#each SIZES as opt (opt.id)}
+							{@const selected = size === opt.id}
 							<button
 								type="button"
 								role="radio"
-								aria-checked={size === opt.id}
+								aria-checked={selected}
 								class="nm-size-btn ws-interactive"
-								class:is-selected={size === opt.id}
+								class:is-selected={selected}
 								disabled={submitting}
 								onclick={() => {
 									size = opt.id;
 								}}
 							>
-								<span class="nm-size-name ws-mono">{opt.label}</span>
-								<span class="nm-size-ram ws-tabular">{opt.ram}</span>
+								<span class="nm-size-top">
+									<span class="nm-size-name ws-mono">{opt.label}</span>
+									<span class="nm-size-ram ws-tabular">{opt.ram}</span>
+								</span>
+								<span class="nm-size-hint">{opt.hint}</span>
 							</button>
 						{/each}
 					</div>
@@ -145,7 +150,7 @@
 						type="text"
 						class="nm-input ws-mono"
 						bind:value={repoUrl}
-						placeholder="https://github.com/org/repo"
+						placeholder="e.g. https://github.com/org/repo"
 						autocomplete="off"
 						spellcheck="false"
 						disabled={submitting}
@@ -178,7 +183,7 @@
 	.nm-backdrop {
 		position: fixed;
 		inset: 0;
-		z-index: 80;
+		z-index: 120;
 		display: flex;
 		align-items: center;
 		justify-content: center;
@@ -188,12 +193,16 @@
 
 	.nm-dialog {
 		width: 100%;
-		max-width: 420px;
+		max-width: 440px;
 		background: var(--ws-pop-bg);
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-lg);
 		box-shadow: var(--ws-pop-shadow);
 		overflow: hidden;
+	}
+
+	.nm-handle {
+		display: none;
 	}
 
 	.nm-head {
@@ -266,7 +275,7 @@
 	}
 
 	.nm-input {
-		height: 34px;
+		height: 36px;
 		padding: 0 10px;
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
@@ -285,44 +294,84 @@
 
 	.nm-size-grid {
 		display: grid;
-		grid-template-columns: repeat(4, minmax(0, 1fr));
-		gap: 4px;
-		padding: 3px;
-		border-radius: var(--ws-radius-md);
-		background: var(--ws-modal-track-bg);
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 8px;
 	}
 
 	.nm-size-btn {
 		display: flex;
 		flex-direction: column;
-		align-items: center;
+		align-items: stretch;
 		justify-content: center;
-		gap: 2px;
-		padding: 7px 4px;
-		border: 1px solid transparent;
+		gap: 3px;
+		padding: 10px 12px;
+		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-sm);
-		background: transparent;
+		background: var(--ws-canvas-bg);
 		color: var(--ws-ink-2);
 		font: inherit;
+		text-align: left;
 		cursor: pointer;
 	}
-	.nm-size-btn:hover {
+	.nm-size-btn:hover:not(.is-selected) {
+		border-color: var(--ws-border-hover);
+		background: var(--ws-hover-canvas);
 		color: var(--ws-ink);
 	}
 	.nm-size-btn.is-selected {
-		background: var(--ws-modal-thumb-bg);
-		border-color: var(--ws-modal-thumb-border);
+		border-color: var(--ws-ink);
+		background: var(--ws-surface-muted);
 		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
+		box-shadow: inset 0 0 0 0.5px var(--ws-ink);
+	}
+
+	@media (prefers-color-scheme: dark) {
+		:global(:root:not(.light):not([data-theme='light'])) .nm-size-btn {
+			background: rgba(255, 255, 255, 0.02);
+		}
+		:global(:root:not(.light):not([data-theme='light'])) .nm-size-btn.is-selected {
+			border-color: rgba(244, 244, 245, 0.72);
+			background: rgba(255, 255, 255, 0.065);
+			box-shadow: inset 0 0 0 0.5px rgba(244, 244, 245, 0.45);
+		}
+	}
+
+	:global(:root[data-theme='dark']) .nm-size-btn,
+	:global(:root.dark) .nm-size-btn {
+		background: rgba(255, 255, 255, 0.02);
+	}
+	:global(:root[data-theme='dark']) .nm-size-btn.is-selected,
+	:global(:root.dark) .nm-size-btn.is-selected {
+		border-color: rgba(244, 244, 245, 0.72);
+		background: rgba(255, 255, 255, 0.065);
+		box-shadow: inset 0 0 0 0.5px rgba(244, 244, 245, 0.45);
+	}
+
+	.nm-size-top {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 8px;
 	}
 
 	.nm-size-name {
-		font-size: var(--ws-text-sm);
+		font-size: var(--ws-text-md);
 		font-weight: 600;
+		color: var(--ws-ink);
 	}
 
 	.nm-size-ram {
-		font-size: var(--ws-text-xs);
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		color: var(--ws-ink-2);
+	}
+	.nm-size-btn.is-selected .nm-size-ram {
+		color: var(--ws-ink);
+	}
+
+	.nm-size-hint {
+		font-size: var(--ws-text-sm);
+		line-height: 16px;
 		color: var(--ws-ink-3);
 	}
 
@@ -338,7 +387,7 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		height: 32px;
+		height: 34px;
 		padding: 0 14px;
 		border-radius: var(--ws-radius-sm);
 		font: inherit;
@@ -365,14 +414,14 @@
 
 	.nm-btn--primary {
 		border: 1px solid transparent;
-		background: var(--hk-invert-bg);
-		color: var(--hk-invert-text);
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
 	}
 	.nm-btn--primary:hover:not(:disabled) {
 		opacity: 0.9;
 	}
 	.nm-btn--primary:disabled {
-		border-color: transparent;
+		border-color: var(--ws-border-soft);
 		background: var(--ws-btn-disabled-bg);
 		color: var(--ws-btn-disabled-ink);
 		opacity: 1;
@@ -380,23 +429,41 @@
 
 	@media (max-width: 767.98px) {
 		.nm-backdrop {
-			align-items: flex-start;
-			padding: 24px 14px 16px;
-			overflow-y: auto;
+			align-items: flex-end;
+			justify-content: stretch;
+			padding: 0;
 		}
 		.nm-dialog {
 			display: flex;
 			flex-direction: column;
-			max-height: 76dvh;
+			max-width: none;
+			max-height: calc(100dvh - 64px);
+			border: 0;
+			border-top: 1px solid var(--ws-border-soft);
+			border-radius: 16px 16px 0 0;
+			padding-bottom: max(12px, env(safe-area-inset-bottom));
+		}
+		.nm-handle {
+			display: block;
+			width: 36px;
+			height: 4px;
+			min-height: 4px;
+			margin: 10px auto 2px;
+			border-radius: var(--ws-radius-pill);
+			background: var(--ws-border-hover);
+			flex: none;
+			flex-shrink: 0;
 		}
 		.nm-head {
-			height: 52px;
+			height: 46px;
 			padding: 0 6px 0 16px;
 			flex: none;
 		}
 		.nm-form {
 			overflow-y: auto;
 			min-height: 0;
+			gap: 14px;
+			padding: 14px 16px 16px;
 		}
 		.nm-close {
 			min-width: 44px;
@@ -410,13 +477,14 @@
 			font-size: 16px;
 		}
 		.nm-size-btn {
-			min-height: 44px;
-			min-width: 44px;
+			min-height: 54px;
+			padding: 10px 12px;
 		}
 		.nm-foot {
 			display: grid;
 			grid-template-columns: 1fr 1fr;
 			gap: 10px;
+			padding-top: 6px;
 		}
 		.nm-btn {
 			width: 100%;

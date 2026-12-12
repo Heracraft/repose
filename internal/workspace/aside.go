@@ -1,0 +1,716 @@
+package workspace
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultAsideTimeout        = 55 * time.Second
+	maxConcurrentAsideRequests = 4
+	maxAsideQuestionBytes      = 16 << 10
+	maxAsideContextBytes       = 12 << 10
+	maxAsideOutputBytes        = 256 << 10
+	maxAsideStderrBytes        = 8 << 10
+	maxAsideRecentTurns        = 10
+)
+
+type asideRunSpec struct {
+	Agent    AgentKind
+	Model    string
+	WorkDir  string
+	HomeDir  string
+	Prompt   string
+	Question string
+}
+
+type asideInvocation struct {
+	Bin      string
+	Args     []string
+	Protocol string
+}
+
+type asideExecResult struct {
+	AnswerMD      string
+	ExecutedModel string
+}
+
+func (s *Server) handleThreadAside(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	id := r.PathValue("id")
+	if !isSafeSlug(m) || !isSafeThreadID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
+		return
+	}
+	s.serveAside(w, r, m, id)
+}
+
+func (s *Server) handleMachineAside(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) {
+		writeJSONError(w, http.StatusBadRequest, "invalid machine target")
+		return
+	}
+	s.serveAside(w, r, m, "")
+}
+
+func (s *Server) serveAside(w http.ResponseWriter, r *http.Request, machine, threadID string) {
+	if !s.fleet.Exists(machine) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	var req AsideQuestionRequest
+	if err := decodeJSON(r, &req, 32<<10); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	question := strings.TrimSpace(req.Question)
+	if question == "" {
+		writeJSONError(w, http.StatusBadRequest, "question is required")
+		return
+	}
+	if len(question) > maxAsideQuestionBytes {
+		writeJSONError(w, http.StatusBadRequest, "question is too long")
+		return
+	}
+	req.Question = question
+
+	if s.asideSem != nil {
+		select {
+		case s.asideSem <- struct{}{}:
+			defer func() { <-s.asideSem }()
+		default:
+			writeJSONError(w, http.StatusTooManyRequests, "too many side questions running")
+			return
+		}
+	}
+
+	timeout := s.asideTimeout
+	if timeout <= 0 {
+		timeout = defaultAsideTimeout
+	}
+	runCtx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	resp, err := s.runner.askAside(runCtx, machine, threadID, req, s.asideExecFn)
+	if err != nil {
+		switch {
+		case errors.Is(err, errThreadNotFound):
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, context.DeadlineExceeded):
+			writeJSONError(w, http.StatusGatewayTimeout, "side question timed out")
+		case errors.Is(err, context.Canceled):
+			writeJSONError(w, 499, "side question cancelled")
+		default:
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// askAside answers an ephemeral read-only side question using a point-in-time
+// snapshot of the thread (or machine workspace when threadID is empty).
+// It never acquires active-turn ownership, never mutates thread history or
+// provider session state, and works while the main thread is streaming.
+func (r *ThreadRunner) askAside(
+	ctx context.Context,
+	machine, threadID string,
+	req AsideQuestionRequest,
+	execOverride func(context.Context, asideRunSpec) (asideExecResult, error),
+) (AsideQuestionResponse, error) {
+	start := time.Now()
+
+	var threadSnap *ThreadDetail
+	if threadID != "" {
+		td, err := r.GetThread(ctx, machine, threadID)
+		if err != nil {
+			return AsideQuestionResponse{}, err
+		}
+		threadSnap = &td
+	}
+
+	agent := normalizeAsideAgent(req.Agent)
+	if agent == "" && threadSnap != nil {
+		agent = normalizeAsideAgent(threadSnap.Agent)
+	}
+	if agent == "" {
+		agent = AgentClaude
+	}
+
+	model := strings.TrimSpace(req.Model)
+	if model == "" && threadSnap != nil {
+		model = strings.TrimSpace(threadSnap.Model)
+	}
+	if model == "" {
+		model = r.defaultModel(ctx, agent)
+	}
+
+	workDir := r.fleet.LocalRepo()
+	branch := ""
+	if threadSnap != nil {
+		if strings.TrimSpace(threadSnap.Worktree) != "" {
+			workDir = threadSnap.Worktree
+		}
+		branch = strings.TrimSpace(threadSnap.Branch)
+	} else if r.fleet.IsLocal(machine) {
+		worktrees := DiscoverWorktrees(ctx, r.fleet.LocalRepo())
+		workDir = ResolveWorktreeByNameOrPath(req.Worktree, worktrees, r.fleet.LocalRepo())
+		_, branch = ResolveWorktreeForPath(workDir, worktrees)
+	} else if m, ok := r.fleet.Get(machine); ok {
+		workDir = m.DefaultRepo
+	}
+
+	prompt := buildAsidePrompt(threadSnap, machine, workDir, branch, req.Question)
+	homeDir := ""
+	if r.scanner != nil {
+		homeDir = r.scanner.homeDir
+	}
+
+	spec := asideRunSpec{
+		Agent:    agent,
+		Model:    model,
+		WorkDir:  workDir,
+		HomeDir:  homeDir,
+		Prompt:   prompt,
+		Question: req.Question,
+	}
+
+	var (
+		res asideExecResult
+		err error
+	)
+	if execOverride != nil {
+		res, err = execOverride(ctx, spec)
+	} else if !r.fleet.IsLocal(machine) || r.simulateLocal {
+		res = asideExecResult{
+			AnswerMD:      buildSimulatedAsideAnswer(threadSnap, machine, branch, req.Question),
+			ExecutedModel: model,
+		}
+	} else {
+		res, err = execAsideCLI(ctx, spec)
+	}
+	if err != nil {
+		return AsideQuestionResponse{}, err
+	}
+
+	usedModel := strings.TrimSpace(res.ExecutedModel)
+	if usedModel == "" {
+		usedModel = model
+	}
+
+	answer := strings.TrimSpace(res.AnswerMD)
+	if answer == "" {
+		return AsideQuestionResponse{}, errors.New("agent returned an empty side answer")
+	}
+
+	return AsideQuestionResponse{
+		Question:   req.Question,
+		AnswerMD:   truncateUTF8(answer, maxAsideOutputBytes),
+		Agent:      agent,
+		Model:      usedModel,
+		DurationMs: time.Since(start).Milliseconds(),
+	}, nil
+}
+
+func normalizeAsideAgent(a AgentKind) AgentKind {
+	switch AgentKind(strings.ToLower(strings.TrimSpace(string(a)))) {
+	case AgentClaude:
+		return AgentClaude
+	case AgentCodex:
+		return AgentCodex
+	case AgentOpenCode:
+		return AgentOpenCode
+	case AgentGemini:
+		return AgentGemini
+	case AgentAgy:
+		return AgentAgy
+	case AgentPi:
+		return AgentPi
+	default:
+		return ""
+	}
+}
+
+// buildAsidePrompt constructs a bounded, read-only side-question prompt from
+// a point-in-time thread snapshot (or workspace metadata when no thread exists).
+func buildAsidePrompt(thread *ThreadDetail, machine, workDir, branch, question string) string {
+	var b strings.Builder
+	b.WriteString("You are answering a quick, ephemeral side question (/btw) from the user.\n")
+	b.WriteString("Rules:\n")
+	b.WriteString("- Answer concisely and directly in markdown.\n")
+	b.WriteString("- Read-only: do NOT call tools, run shell commands, or edit files.\n")
+	b.WriteString("- Use the thread context below and your general knowledge. If a detail is not in the provided context, say so plainly.\n\n")
+
+	b.WriteString("Workspace metadata:\n")
+	if machine != "" {
+		b.WriteString("- Machine: ")
+		b.WriteString(machine)
+		b.WriteByte('\n')
+	}
+	if workDir != "" {
+		b.WriteString("- Worktree: ")
+		b.WriteString(filepath.Base(workDir))
+		b.WriteByte('\n')
+	}
+	if branch != "" {
+		b.WriteString("- Branch: ")
+		b.WriteString(branch)
+		b.WriteByte('\n')
+	}
+
+	if thread != nil {
+		if title := strings.TrimSpace(thread.Title); title != "" {
+			b.WriteString("- Thread: ")
+			b.WriteString(truncateUTF8(title, 160))
+			b.WriteByte('\n')
+		}
+		if thread.Status == "working" {
+			b.WriteString("- Status: currently working on an active turn\n")
+		}
+		allEdited := collectUniqueEditedFiles(thread.Turns, 24)
+		if len(allEdited) > 0 {
+			b.WriteString("- Edited files: ")
+			b.WriteString(strings.Join(allEdited, ", "))
+			b.WriteByte('\n')
+		}
+
+		if len(thread.Turns) > 0 {
+			b.WriteString("\nConversation context:\n")
+			start := 0
+			if len(thread.Turns) > maxAsideRecentTurns {
+				start = len(thread.Turns) - maxAsideRecentTurns
+				b.WriteString(fmt.Sprintf("(%d older turns omitted)\n", start))
+			}
+
+			var ctxBuf strings.Builder
+			for i := start; i < len(thread.Turns); i++ {
+				t := thread.Turns[i]
+				if i > start {
+					ctxBuf.WriteByte('\n')
+				}
+				ctxBuf.WriteString(fmt.Sprintf("Turn %d", i+1))
+				if t.Streaming {
+					ctxBuf.WriteString(" (in progress)")
+				}
+				ctxBuf.WriteString(":\n")
+				if note := strings.TrimSpace(t.SystemNote); note != "" {
+					ctxBuf.WriteString("Note: ")
+					ctxBuf.WriteString(truncateUTF8(collapseSpaces(note), 160))
+					ctxBuf.WriteByte('\n')
+				}
+				if p := strings.TrimSpace(t.Prompt); p != "" {
+					ctxBuf.WriteString("User: ")
+					ctxBuf.WriteString(truncateUTF8(p, 500))
+					ctxBuf.WriteByte('\n')
+				}
+				if len(t.EditedFiles) > 0 {
+					ctxBuf.WriteString("Edited: ")
+					ctxBuf.WriteString(strings.Join(t.EditedFiles, ", "))
+					ctxBuf.WriteByte('\n')
+				}
+				if stepSummary := summarizeAsideSteps(t.Steps, 6); stepSummary != "" {
+					ctxBuf.WriteString("Steps: ")
+					ctxBuf.WriteString(stepSummary)
+					ctxBuf.WriteByte('\n')
+				}
+				if a := strings.TrimSpace(t.AssistantMD); a != "" {
+					ctxBuf.WriteString("Assistant: ")
+					ctxBuf.WriteString(truncateUTF8(a, 900))
+					ctxBuf.WriteByte('\n')
+				}
+			}
+			b.WriteString(truncateUTF8(ctxBuf.String(), maxAsideContextBytes))
+			b.WriteByte('\n')
+		}
+	}
+
+	b.WriteString("\nSide question:\n")
+	b.WriteString(question)
+	return b.String()
+}
+
+func collapseSpaces(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func collectUniqueEditedFiles(turns []Turn, limit int) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for i := len(turns) - 1; i >= 0 && len(out) < limit; i-- {
+		for _, f := range turns[i].EditedFiles {
+			f = strings.TrimSpace(f)
+			if f == "" || seen[f] {
+				continue
+			}
+			seen[f] = true
+			out = append(out, f)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func summarizeAsideSteps(steps []ToolStep, limit int) string {
+	if len(steps) == 0 {
+		return ""
+	}
+	start := 0
+	if len(steps) > limit {
+		start = len(steps) - limit
+	}
+	parts := make([]string, 0, len(steps)-start)
+	for i := start; i < len(steps); i++ {
+		st := steps[i]
+		label := strings.TrimSpace(firstNonEmpty(st.Label, st.Summary, st.Command, st.Kind))
+		if label == "" {
+			continue
+		}
+		item := truncateUTF8(collapseSpaces(label), 80)
+		if st.Status == "running" {
+			item += " [running]"
+		} else if st.Status == "error" {
+			item += " [error]"
+		}
+		parts = append(parts, item)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// buildAsideCommand constructs a read-only, single-turn, non-persisted CLI
+// invocation for each supported workspace agent.
+func buildAsideCommand(spec asideRunSpec) asideInvocation {
+	agent := normalizeAsideAgent(spec.Agent)
+	if agent == "" {
+		agent = AgentClaude
+	}
+	model := strings.TrimSpace(spec.Model)
+
+	switch agent {
+	case AgentClaude:
+		args := []string{
+			"-p",
+			"--tools", "",
+			"--no-session-persistence",
+			"--permission-mode", "plan",
+			"--output-format", "json",
+		}
+		if isSafeModelArg(model) {
+			args = append(args, "--model", model)
+		}
+		args = append(args, "--", spec.Prompt)
+		return asideInvocation{Bin: "claude", Args: args, Protocol: "claude"}
+
+	case AgentCodex:
+		args := []string{
+			"exec",
+			"--ephemeral",
+			"--json",
+			"-s", "read-only",
+		}
+		if isSafeModelArg(model) {
+			args = append(args, "-m", model)
+		}
+		args = append(args, "--", spec.Prompt)
+		return asideInvocation{Bin: "codex", Args: args, Protocol: "codex"}
+
+	case AgentAgy:
+		args := []string{
+			"--mode", "plan",
+			"--output-format", "text",
+		}
+		if isSafeModelArg(model) {
+			args = append(args, "--model", model)
+		}
+		args = append(args, "-p="+spec.Prompt)
+		return asideInvocation{Bin: "agy", Args: args, Protocol: "agy"}
+
+	case AgentGemini:
+		args := []string{
+			"--approval-mode", "plan",
+			"-o", "json",
+		}
+		if isSafeModelArg(model) {
+			args = append(args, "-m", model)
+		}
+		args = append(args, "-p="+spec.Prompt)
+		return asideInvocation{Bin: "gemini", Args: args, Protocol: "gemini"}
+
+	case AgentOpenCode:
+		args := []string{
+			"run",
+			"--archived",
+			"--format", "json",
+		}
+		if isSafeModelArg(model) {
+			args = append(args, "-m", model)
+		}
+		args = append(args, "--", spec.Prompt)
+		return asideInvocation{Bin: "opencode", Args: args, Protocol: "opencode"}
+
+	case AgentPi:
+		args := []string{
+			"-p",
+			"--no-session",
+			"--no-tools",
+			"--mode", "text",
+		}
+		if isSafeModelArg(model) {
+			if prov, mod, ok := strings.Cut(model, "/"); ok {
+				if isSafeModelArg(prov) && isSafeModelArg(mod) {
+					args = append(args, "--provider", prov, "--model", mod)
+				}
+			} else {
+				args = append(args, "--model", model)
+			}
+		}
+		args = append(args, "--", spec.Prompt)
+		return asideInvocation{Bin: "pi", Args: args, Protocol: "pi"}
+
+	default:
+		return asideInvocation{
+			Bin:      string(agent),
+			Args:     []string{"-p", spec.Prompt},
+			Protocol: "plain",
+		}
+	}
+}
+
+func execAsideCLI(ctx context.Context, spec asideRunSpec) (asideExecResult, error) {
+	inv := buildAsideCommand(spec)
+	binPath, err := exec.LookPath(inv.Bin)
+	if err != nil {
+		return asideExecResult{}, fmt.Errorf("%s is not installed on this machine", inv.Bin)
+	}
+
+	cmd := exec.Command(binPath, inv.Args...)
+	if spec.WorkDir != "" {
+		cmd.Dir = spec.WorkDir
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	stdoutBuf := &limitedBuffer{max: maxAsideOutputBytes}
+	stderrBuf := &cliStderrBuffer{max: maxAsideStderrBytes}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return asideExecResult{}, fmt.Errorf("failed to start %s: %w", inv.Bin, err)
+	}
+
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+
+	var procMu sync.Mutex
+	procExited := false
+	waitDone := make(chan struct{})
+	waitCh := make(chan error, 1)
+
+	go func() {
+		werr := cmd.Wait()
+		procMu.Lock()
+		procExited = true
+		procMu.Unlock()
+		close(waitDone)
+		waitCh <- werr
+	}()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			procMu.Lock()
+			if !procExited && pid > 0 {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+			procMu.Unlock()
+		case <-waitDone:
+		}
+	}()
+
+	waitErr := <-waitCh
+	if ctx.Err() != nil {
+		return asideExecResult{}, ctx.Err()
+	}
+
+	rawStdout := stdoutBuf.buf.String()
+	answer, usedModel, parseErrMsg := parseAsideOutput(inv.Protocol, rawStdout)
+	if parseErrMsg != "" && answer == "" {
+		return asideExecResult{}, errors.New(parseErrMsg)
+	}
+	if waitErr != nil && answer == "" {
+		msg := strings.TrimSpace(stderrBuf.String())
+		if msg == "" {
+			msg = waitErr.Error()
+		}
+		return asideExecResult{}, fmt.Errorf("%s failed: %s", inv.Bin, truncateUTF8(msg, 240))
+	}
+	return asideExecResult{
+		AnswerMD:      answer,
+		ExecutedModel: usedModel,
+	}, nil
+}
+
+func parseAsideOutput(protocol, raw string) (answer string, model string, errMsg string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", ""
+	}
+
+	switch protocol {
+	case "claude":
+		var payload struct {
+			Result     string         `json:"result"`
+			IsError    bool           `json:"is_error"`
+			ModelUsage map[string]any `json:"modelUsage"`
+		}
+		if json.Unmarshal([]byte(trimmed), &payload) == nil && (payload.Result != "" || payload.IsError) {
+			for k := range payload.ModelUsage {
+				if k != "" {
+					model = k
+					break
+				}
+			}
+			if payload.IsError {
+				return "", model, strings.TrimSpace(payload.Result)
+			}
+			return strings.TrimSpace(payload.Result), model, ""
+		}
+		return trimmed, "", ""
+
+	case "codex":
+		var parts []string
+		for _, line := range strings.Split(trimmed, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || line[0] != '{' {
+				continue
+			}
+			var ev struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+				Item    *struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"item"`
+			}
+			if json.Unmarshal([]byte(line), &ev) != nil {
+				continue
+			}
+			if ev.Type == "error" && ev.Message != "" {
+				errMsg = ev.Message
+			}
+			if ev.Item != nil && ev.Item.Type == "agent_message" && strings.TrimSpace(ev.Item.Text) != "" {
+				parts = append(parts, strings.TrimSpace(ev.Item.Text))
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n\n"), "", ""
+		}
+		if errMsg != "" {
+			return "", "", errMsg
+		}
+		return trimmed, "", ""
+
+	case "gemini":
+		var payload struct {
+			Response string `json:"response"`
+			Error    *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(trimmed), &payload) == nil && (payload.Response != "" || payload.Error != nil) {
+			if payload.Error != nil && payload.Error.Message != "" {
+				return "", "", payload.Error.Message
+			}
+			return strings.TrimSpace(payload.Response), "", ""
+		}
+		return trimmed, "", ""
+
+	case "opencode":
+		var parts []string
+		for _, line := range strings.Split(trimmed, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || line[0] != '{' {
+				continue
+			}
+			var ev struct {
+				Type  string `json:"type"`
+				Error string `json:"error"`
+				Part  *struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"part"`
+			}
+			if json.Unmarshal([]byte(line), &ev) != nil {
+				continue
+			}
+			if ev.Error != "" {
+				errMsg = ev.Error
+			}
+			if ev.Part != nil && ev.Part.Type == "text" && ev.Part.Text != "" {
+				parts = append(parts, ev.Part.Text)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.TrimSpace(strings.Join(parts, "")), "", ""
+		}
+		if errMsg != "" {
+			return "", "", errMsg
+		}
+		return trimmed, "", ""
+
+	case "agy", "pi", "plain":
+		if strings.HasPrefix(trimmed, "{") {
+			var obj struct {
+				Result   string `json:"result"`
+				Response string `json:"response"`
+				Text     string `json:"text"`
+			}
+			if json.Unmarshal([]byte(trimmed), &obj) == nil {
+				if out := strings.TrimSpace(firstNonEmpty(obj.Result, obj.Response, obj.Text)); out != "" {
+					return out, "", ""
+				}
+			}
+		}
+		return trimmed, "", ""
+
+	default:
+		return trimmed, "", ""
+	}
+}
+
+func buildSimulatedAsideAnswer(thread *ThreadDetail, machine, branch, question string) string {
+	var b bytes.Buffer
+	if thread != nil {
+		fmt.Fprintf(&b, "Based on **%s**", thread.Title)
+		if branch != "" {
+			fmt.Fprintf(&b, " (`%s`)", branch)
+		}
+		if thread.Status == "working" {
+			b.WriteString(" (currently running)")
+		}
+		b.WriteString(":\n\n")
+		edited := collectUniqueEditedFiles(thread.Turns, 5)
+		if len(edited) > 0 {
+			fmt.Fprintf(&b, "- Touched files: `%s`\n", strings.Join(edited, "`, `"))
+		}
+		fmt.Fprintf(&b, "- Turns so far: %d\n", len(thread.Turns))
+		fmt.Fprintf(&b, "- Side question answered in read-only mode without changing thread history: *%s*", truncateUTF8(question, 160))
+		return b.String()
+	}
+	fmt.Fprintf(&b, "Read-only side answer for **%s**: *%s*", machine, truncateUTF8(question, 160))
+	return b.String()
+}

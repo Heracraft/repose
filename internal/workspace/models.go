@@ -77,14 +77,15 @@ type ModelDiscovery struct {
 	lookPathFn   func(string) (string, error)
 	runCmdFn     func(ctx context.Context, bin string, args ...string) ([]byte, error)
 
-	mu        sync.Mutex
-	cached    []AgentOption
-	cachedAt  time.Time
-	cachedTTL time.Duration
-	hasCached bool
-	gen       uint64
-	lastGood  map[AgentKind]AgentOption
-	inFlight  *modelProbeFlight
+	mu             sync.Mutex
+	cached         []AgentOption
+	cachedAt       time.Time
+	cachedTTL      time.Duration
+	hasCached      bool
+	degradedStreak int
+	gen            uint64
+	lastGood       map[AgentKind]AgentOption
+	inFlight       *modelProbeFlight
 }
 
 // NewModelDiscovery creates a ModelDiscovery scoped to homeDir (defaulting to
@@ -142,6 +143,7 @@ func (md *ModelDiscovery) Invalidate() {
 	md.hasCached = false
 	md.cached = nil
 	md.cachedTTL = 0
+	md.degradedStreak = 0
 	md.inFlight = nil
 	md.mu.Unlock()
 }
@@ -150,6 +152,17 @@ func (md *ModelDiscovery) Invalidate() {
 // serving from the 5-minute TTL cache when fresh and coalescing concurrent
 // probe runs.
 func (md *ModelDiscovery) Discover(ctx context.Context) []AgentOption {
+	return md.discover(ctx, false)
+}
+
+// DiscoverSWR returns cached agent options immediately when any prior snapshot
+// exists and refreshes stale snapshots asynchronously in the background so UI
+// loads never block on multi-second CLI subprocess probes.
+func (md *ModelDiscovery) DiscoverSWR(ctx context.Context) []AgentOption {
+	return md.discover(ctx, true)
+}
+
+func (md *ModelDiscovery) discover(ctx context.Context, allowStale bool) []AgentOption {
 	if md == nil {
 		return normalizeAgents(nil)
 	}
@@ -164,65 +177,18 @@ func (md *ModelDiscovery) Discover(ctx context.Context) []AgentOption {
 		md.mu.Unlock()
 		return normalizeAgents(out)
 	}
+	if allowStale && md.hasCached {
+		stale := cloneAgentOptions(md.cached)
+		md.ensureFlightLocked()
+		md.mu.Unlock()
+		return normalizeAgents(stale)
+	}
 	if ctx.Err() != nil {
 		md.mu.Unlock()
 		return md.fallbackAllFromState()
 	}
 
-	flight := md.inFlight
-	if flight == nil || flight.gen != md.gen {
-		startGen := md.gen
-		flight = &modelProbeFlight{
-			gen:  startGen,
-			done: make(chan struct{}),
-		}
-		md.inFlight = flight
-		probeTimeout := md.probeTimeout
-		if probeTimeout <= 0 {
-			probeTimeout = modelProbeTimeout
-		}
-		flightTimeout := probeTimeout + 2*time.Second
-		go func(f *modelProbeFlight, gen uint64, timeout time.Duration) {
-			probeCtx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-
-			results, liveOK := md.probeAll(probeCtx)
-
-			md.mu.Lock()
-			anyInstalledFailed := false
-			for i, opt := range results {
-				if opt.Installed {
-					if liveOK[i] && len(opt.Models) > 0 {
-						md.lastGood[opt.Kind] = cloneAgentOption(opt)
-					} else if !liveOK[i] {
-						anyInstalledFailed = true
-					}
-				}
-			}
-			f.res = results
-			if md.gen == gen {
-				ttl := md.cacheTTL
-				if anyInstalledFailed {
-					retry := md.retryTTL
-					if retry <= 0 {
-						retry = modelDiscoveryRetryTTL
-					}
-					if ttl <= 0 || retry < ttl {
-						ttl = retry
-					}
-				}
-				md.cached = cloneAgentOptions(results)
-				md.cachedAt = md.nowFn()
-				md.cachedTTL = ttl
-				md.hasCached = true
-			}
-			if md.inFlight == f {
-				md.inFlight = nil
-			}
-			md.mu.Unlock()
-			close(f.done)
-		}(flight, startGen, flightTimeout)
-	}
+	flight := md.ensureFlightLocked()
 	md.mu.Unlock()
 
 	select {
@@ -231,6 +197,78 @@ func (md *ModelDiscovery) Discover(ctx context.Context) []AgentOption {
 	case <-ctx.Done():
 		return md.fallbackAllFromState()
 	}
+}
+
+func (md *ModelDiscovery) ensureFlightLocked() *modelProbeFlight {
+	flight := md.inFlight
+	if flight != nil && flight.gen == md.gen {
+		return flight
+	}
+	startGen := md.gen
+	flight = &modelProbeFlight{
+		gen:  startGen,
+		done: make(chan struct{}),
+	}
+	md.inFlight = flight
+	probeTimeout := md.probeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = modelProbeTimeout
+	}
+	flightTimeout := probeTimeout + 2*time.Second
+	go func(f *modelProbeFlight, gen uint64, timeout time.Duration) {
+		probeCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+
+		results, liveOK := md.probeAll(probeCtx)
+
+		md.mu.Lock()
+		anyInstalledFailed := false
+		for i, opt := range results {
+			if opt.Installed {
+				if liveOK[i] && len(opt.Models) > 0 {
+					md.lastGood[opt.Kind] = cloneAgentOption(opt)
+				} else if !liveOK[i] {
+					anyInstalledFailed = true
+				}
+			}
+		}
+		f.res = results
+		if md.gen == gen {
+			ttl := md.cacheTTL
+			if anyInstalledFailed {
+				md.degradedStreak++
+				retry := md.retryTTL
+				if retry <= 0 {
+					retry = modelDiscoveryRetryTTL
+				}
+				// Exponentially back off repeated degraded probes (30s -> 60s -> 2m -> 5m)
+				// so permanently unauthenticated CLIs do not thrash subprocess probes forever.
+				shift := md.degradedStreak - 1
+				if shift > 4 {
+					shift = 4
+				}
+				backoff := retry << shift
+				if ttl > 0 && backoff > ttl {
+					backoff = ttl
+				}
+				if ttl <= 0 || backoff < ttl {
+					ttl = backoff
+				}
+			} else {
+				md.degradedStreak = 0
+			}
+			md.cached = cloneAgentOptions(results)
+			md.cachedAt = md.nowFn()
+			md.cachedTTL = ttl
+			md.hasCached = true
+		}
+		if md.inFlight == f {
+			md.inFlight = nil
+		}
+		md.mu.Unlock()
+		close(f.done)
+	}(flight, startGen, flightTimeout)
+	return flight
 }
 
 // DefaultModel returns the live discovered default model for agent, checking

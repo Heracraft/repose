@@ -748,6 +748,113 @@ func TestModelDiscoveryDetachedFlightAndShortRetryTTL(t *testing.T) {
 	}
 }
 
+func TestModelDiscoverySWRAndDegradedBackoff(t *testing.T) {
+	home := t.TempDir()
+	nowMu := sync.Mutex{}
+	now := time.Date(2026, 12, 11, 18, 0, 0, 0, time.UTC)
+
+	var calls atomic.Int32
+	var failProbe atomic.Bool
+	blockSecond := make(chan struct{})
+	secondStarted := make(chan struct{}, 1)
+
+	md := NewModelDiscovery(home)
+	md.cacheTTL = 5 * time.Minute
+	md.retryTTL = 30 * time.Second
+	md.nowFn = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	md.lookPathFn = func(bin string) (string, error) {
+		if bin == "codex" {
+			return "/usr/bin/codex", nil
+		}
+		return "", errors.New("not installed")
+	}
+	md.runCmdFn = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		n := calls.Add(1)
+		if n == 2 {
+			select {
+			case secondStarted <- struct{}{}:
+			default:
+			}
+			<-blockSecond
+		}
+		if failProbe.Load() {
+			return nil, errors.New("not logged in")
+		}
+		if n == 1 {
+			return []byte(`{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":1}]}`), nil
+		}
+		return []byte(`{"models":[{"slug":"gpt-6.3-pro","display_name":"GPT-6.3-Pro","visibility":"list","priority":1}]}`), nil
+	}
+
+	// Cold call populates cache.
+	first := md.DiscoverSWR(context.Background())
+	if calls.Load() != 1 {
+		t.Fatalf("cold calls = %d, want 1", calls.Load())
+	}
+	if first[1].DefaultModel != "gpt-6.2-sol" {
+		t.Fatalf("cold codex default = %q, want gpt-6.2-sol", first[1].DefaultModel)
+	}
+
+	// Advance past 5m TTL: DiscoverSWR returns cached snapshot immediately without blocking on call #2.
+	nowMu.Lock()
+	now = now.Add(6 * time.Minute)
+	nowMu.Unlock()
+
+	t0 := time.Now()
+	stale := md.DiscoverSWR(context.Background())
+	if elapsed := time.Since(t0); elapsed > 200*time.Millisecond {
+		t.Fatalf("DiscoverSWR blocked for %v while refreshing stale cache", elapsed)
+	}
+	if stale[1].DefaultModel != "gpt-6.2-sol" {
+		t.Fatalf("stale codex default = %q, want gpt-6.2-sol", stale[1].DefaultModel)
+	}
+
+	select {
+	case <-secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("background SWR refresh did not start")
+	}
+	close(blockSecond)
+
+	// Wait briefly for background refresh to commit.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		cur := md.DiscoverSWR(context.Background())
+		if cur[1].DefaultModel == "gpt-6.3-pro" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := md.DiscoverSWR(context.Background())[1].DefaultModel; got != "gpt-6.3-pro" {
+		t.Fatalf("refreshed codex default = %q, want gpt-6.3-pro", got)
+	}
+
+	// Repeated degraded probes back off (30s -> 60s) instead of hammering every 30s.
+	md.Invalidate()
+	failProbe.Store(true)
+	_ = md.Discover(context.Background()) // degradedStreak=1 -> 30s
+	beforeBackoff := calls.Load()
+	nowMu.Lock()
+	now = now.Add(35 * time.Second)
+	nowMu.Unlock()
+	_ = md.Discover(context.Background()) // degradedStreak=2 -> 60s
+	if calls.Load() != beforeBackoff+1 {
+		t.Fatalf("expected 1 retry after 30s, got %d", calls.Load()-beforeBackoff)
+	}
+	// At +40s (< 60s backoff), must still serve cached without re-probing.
+	nowMu.Lock()
+	now = now.Add(40 * time.Second)
+	nowMu.Unlock()
+	_ = md.Discover(context.Background())
+	if calls.Load() != beforeBackoff+1 {
+		t.Fatalf("expected 60s exponential backoff to hold at +40s, got extra probe")
+	}
+}
+
 func TestTranscriptScannerUsesAttachedModelDiscovery(t *testing.T) {
 	home := t.TempDir()
 	catDir := filepath.Join(home, ".claude", "cache", "model-catalog")

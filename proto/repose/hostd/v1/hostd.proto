@@ -129,6 +129,10 @@ message GuestStatus {
   // start or restore (DECISIONS I-1458). Empty for a Nix guest, whose
   // system is system_closure, and from a hostd older than I-1458.
   string base_version = 10;
+  // The tier of a resting guest: "paused" or "frozen" (DECISIONS I-1818,
+  // I-2098). Empty when resting_at is 0 or from a hostd older than I-2098,
+  // which the api reads as "paused" until a sample says "frozen".
+  string resting_tier = 11;
 }
 
 message Hello {
@@ -987,11 +991,13 @@ message AgentQuestion {
   string grant_scope = 15;
   uint32 grant_duration_s = 16;
 }
-// GuestResting is a guest paused or woken (DECISIONS I-818), so the api
-// shows the marker within seconds rather than at the next minute's
-// sample. It is NOT a GuestStateChanged: the guest's state does not
-// change, and a state change cancels the project's open questions.
-message GuestResting { string guest_id = 1; bool resting = 2; int64 at = 3; string reason = 4; }
+// GuestResting is a guest paused, frozen or woken (DECISIONS I-818, I-2098),
+// so the api shows the marker and tier within seconds rather than at the
+// next minute's sample. It is NOT a GuestStateChanged: the guest's state
+// does not change, and a state change cancels the project's open questions.
+// resting_tier is "paused" or "frozen" when resting is true, empty when
+// resting is false or from a hostd older than I-2098.
+message GuestResting { string guest_id = 1; bool resting = 2; int64 at = 3; string reason = 4; string resting_tier = 5; }
 message SnapshotDone { string guest_id = 1; string snapshot_id = 2; string blob_path = 3; uint64 bytes = 4; string sha256 = 5; string base_version = 6; }  // base_version as StopResult's (I-1458)
 // HostWarning is a host or guest health condition for the operator. A
 // guest's carries guest_id; an `oom` one also carries the killed process

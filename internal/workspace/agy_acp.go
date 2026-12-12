@@ -167,31 +167,68 @@ type agyACPProcess struct {
 	closeErr error
 }
 
-// agyACPManager owns at most one shared `agy acp --stdio` server process per
-// ThreadRunner. It starts lazily on the first agy turn, multiplexes concurrent
-// sessions over JSON-RPC 2.0, respawns transparently if the server exits, and
-// reaps the process after idleTimeout with zero active turns (protecting 1 GB
-// microVMs from idle ~250 MB RSS).
+// agyACPManager owns shared ACP stdio server process(es) per agent on a
+// ThreadRunner (`agy`, `gemini`, `opencode`). It starts lazily on the first
+// turn, multiplexes concurrent sessions over JSON-RPC 2.0, respawns
+// transparently if the server exits, and reaps processes after idleTimeout
+// with zero active turns (protecting 1 GB microVMs from idle RSS).
 type agyACPManager struct {
 	runner      *ThreadRunner
+	agent       AgentKind
 	homeDir     string
 	idleTimeout time.Duration
 
-	mu          sync.Mutex
-	closed      bool
-	proc        *agyACPProcess
-	activeTurns int
-	idleTimer   *time.Timer
-	sessLocks   map[string]*sync.Mutex
-	availCmds   []SlashCommandOption
+	mu             sync.Mutex
+	closed         bool
+	proc           *agyACPProcess
+	supervisedProc *agyACPProcess // agy only: non-bypass ACP process for Ask first turns
+	activeTurns    int
+	idleTimer      *time.Timer
+	sessLocks      map[string]*sync.Mutex
+	availCmds      []SlashCommandOption
 }
 
 func newAgyACPManager(r *ThreadRunner, homeDir string) *agyACPManager {
+	return newAgentACPManager(r, AgentAgy, homeDir)
+}
+
+func newAgentACPManager(r *ThreadRunner, agent AgentKind, homeDir string) *agyACPManager {
+	if agent == "" {
+		agent = AgentAgy
+	}
 	return &agyACPManager{
 		runner:      r,
+		agent:       agent,
 		homeDir:     homeDir,
 		idleTimeout: defaultAgyACPIdleTimeout,
 		sessLocks:   make(map[string]*sync.Mutex),
+	}
+}
+
+func (m *agyACPManager) binName() string {
+	switch m.agent {
+	case AgentGemini:
+		return "gemini"
+	case AgentOpenCode:
+		return "opencode"
+	default:
+		return "agy"
+	}
+}
+
+func (m *agyACPManager) acpArgs(supervised bool) []string {
+	switch m.agent {
+	case AgentGemini:
+		return []string{"--acp"}
+	case AgentOpenCode:
+		return []string{"acp"}
+	default:
+		// agy YOLO/Plan runs with true --dangerously-skip-permissions;
+		// Ask first runs without the flag so session/request_permission fires.
+		if supervised {
+			return []string{"acp", "--stdio"}
+		}
+		return []string{"acp", "--stdio", "--dangerously-skip-permissions"}
 	}
 }
 
@@ -238,9 +275,14 @@ func (m *agyACPManager) Close() {
 	}
 	proc := m.proc
 	m.proc = nil
+	supProc := m.supervisedProc
+	m.supervisedProc = nil
 	m.mu.Unlock()
 	if proc != nil {
 		proc.shutdown()
+	}
+	if supProc != nil {
+		supProc.shutdown()
 	}
 }
 
@@ -268,7 +310,7 @@ func (m *agyACPManager) endTurn() {
 	if m.activeTurns > 0 {
 		m.activeTurns--
 	}
-	if m.activeTurns == 0 && !m.closed && m.proc != nil && m.idleTimeout > 0 {
+	if m.activeTurns == 0 && !m.closed && (m.proc != nil || m.supervisedProc != nil) && m.idleTimeout > 0 {
 		if m.idleTimer != nil {
 			m.idleTimer.Stop()
 		}
@@ -282,35 +324,53 @@ func (m *agyACPManager) endTurn() {
 
 func (m *agyACPManager) reapIfIdle() {
 	m.mu.Lock()
-	if m.activeTurns > 0 || m.proc == nil {
+	if m.activeTurns > 0 || (m.proc == nil && m.supervisedProc == nil) {
 		m.mu.Unlock()
 		return
 	}
 	proc := m.proc
 	m.proc = nil
+	supProc := m.supervisedProc
+	m.supervisedProc = nil
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
 	}
 	m.mu.Unlock()
-	proc.shutdown()
+	if proc != nil {
+		proc.shutdown()
+	}
+	if supProc != nil {
+		supProc.shutdown()
+	}
 }
 
-func (m *agyACPManager) ensureProcess(ctx context.Context, binPath string) (*agyACPProcess, error) {
+func (m *agyACPManager) ensureProcess(ctx context.Context, binPath string, supervised bool) (*agyACPProcess, error) {
+	useSupervisedSlot := supervised && m.agent == AgentAgy
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return nil, context.Canceled
 	}
-	if m.proc != nil && m.proc.isAlive() {
-		proc := m.proc
-		m.mu.Unlock()
-		return proc, nil
+	var current *agyACPProcess
+	if useSupervisedSlot {
+		current = m.supervisedProc
+	} else {
+		current = m.proc
 	}
-	m.proc = nil
+	if current != nil && current.isAlive() {
+		m.mu.Unlock()
+		return current, nil
+	}
+	if useSupervisedSlot {
+		m.supervisedProc = nil
+	} else {
+		m.proc = nil
+	}
 	m.mu.Unlock()
 
-	proc, err := startAgyACPProcess(ctx, binPath, m.homeDir)
+	proc, err := startACPProcess(ctx, binPath, m.acpArgs(useSupervisedSlot), m.homeDir)
 	if err != nil {
 		return nil, err
 	}
@@ -321,13 +381,23 @@ func (m *agyACPManager) ensureProcess(ctx context.Context, binPath string) (*agy
 		proc.shutdown()
 		return nil, context.Canceled
 	}
-	if m.proc != nil && m.proc.isAlive() {
-		existing := m.proc
-		m.mu.Unlock()
-		proc.shutdown()
-		return existing, nil
+	if useSupervisedSlot {
+		if m.supervisedProc != nil && m.supervisedProc.isAlive() {
+			existing := m.supervisedProc
+			m.mu.Unlock()
+			proc.shutdown()
+			return existing, nil
+		}
+		m.supervisedProc = proc
+	} else {
+		if m.proc != nil && m.proc.isAlive() {
+			existing := m.proc
+			m.mu.Unlock()
+			proc.shutdown()
+			return existing, nil
+		}
+		m.proc = proc
 	}
-	m.proc = proc
 	m.mu.Unlock()
 	return proc, nil
 }
@@ -337,11 +407,14 @@ func (m *agyACPManager) dropProcess(proc *agyACPProcess) {
 	if m.proc == proc {
 		m.proc = nil
 	}
+	if m.supervisedProc == proc {
+		m.supervisedProc = nil
+	}
 	m.mu.Unlock()
 }
 
-func startAgyACPProcess(ctx context.Context, binPath, homeDir string) (*agyACPProcess, error) {
-	cmd := exec.Command(binPath, "acp", "--stdio")
+func startACPProcess(ctx context.Context, binPath string, args []string, homeDir string) (*agyACPProcess, error) {
+	cmd := exec.Command(binPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if homeDir != "" {
 		cmd.Env = replaceOrAppendEnv(os.Environ(), "HOME", homeDir)
@@ -349,13 +422,13 @@ func startAgyACPProcess(ctx context.Context, binPath, homeDir string) (*agyACPPr
 
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		return nil, fmt.Errorf("open agy acp stdout: %w", err)
+		return nil, fmt.Errorf("open %s acp stdout: %w", filepath.Base(binPath), err)
 	}
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
-		return nil, fmt.Errorf("open agy acp stdin: %w", err)
+		return nil, fmt.Errorf("open %s acp stdin: %w", filepath.Base(binPath), err)
 	}
 	stderrBuf := &cliStderrBuffer{max: 8192}
 	cmd.Stdout = stdoutW
@@ -365,7 +438,7 @@ func startAgyACPProcess(ctx context.Context, binPath, homeDir string) (*agyACPPr
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		_ = stdinPipe.Close()
-		return nil, fmt.Errorf("start agy acp: %w", err)
+		return nil, fmt.Errorf("start %s acp: %w", filepath.Base(binPath), err)
 	}
 	_ = stdoutW.Close()
 
@@ -710,11 +783,26 @@ func pickACPPermissionOption(opts []acpPermissionOption, allow, allowSession boo
 }
 
 func (s *acpTurnSink) handlePermissionRequest(reqID string, req acpPermissionParams) map[string]any {
-	// AccessFull auto-approves immediately without prompting the user.
-	if s.access == AccessFull {
+	// Always read the thread's live AccessMode so switching modes in the
+	// composer mid-turn immediately takes effect on the running session.
+	liveAccess := s.access
+	if s.runner != nil {
+		liveAccess = s.runner.currentAccessMode(s.machine, s.threadID, s.access)
+	}
+	// AccessFull (YOLO) auto-approves immediately without prompting the user.
+	// Use allow_once (not allow_always) so switching YOLO -> Ask first mid-turn
+	// re-engages approval prompts on the next tool call.
+	if liveAccess == AccessFull {
 		return map[string]any{
 			"outcome":  "selected",
 			"optionId": pickACPPermissionOption(req.Options, true, false),
+		}
+	}
+	// AccessPlan rejects mutating permission prompts immediately.
+	if liveAccess == AccessPlan {
+		return map[string]any{
+			"outcome":  "selected",
+			"optionId": pickACPPermissionOption(req.Options, false, false),
 		}
 	}
 
@@ -1186,14 +1274,63 @@ func currentACPConfigValue(opts []acpConfigOption, configID string) string {
 	return ""
 }
 
-// RunTurn executes a single `agy` turn over the shared `agy acp --stdio` server.
-// Returns (result, errACPUnsupported) if the installed `agy` binary does not
-// speak ACP so the caller can fall back to `agy --output-format stream-json`.
+func resolveGeminiACPMode(access AccessMode) string {
+	switch access {
+	case AccessPlan:
+		return "plan"
+	case AccessSupervised:
+		return "default"
+	default:
+		return "yolo"
+	}
+}
+
+func resolveOpenCodeACPMode(access AccessMode) string {
+	if access == AccessPlan {
+		return "plan"
+	}
+	return "build"
+}
+
+func (m *agyACPManager) applyModeLive(proc *agyACPProcess, sessionID string, next AccessMode) {
+	if proc == nil || !proc.isAlive() || sessionID == "" {
+		return
+	}
+	// Bound each live mode-switch RPC independently from the turn lifecycle.
+	callCtx, cancel := context.WithTimeout(context.Background(), agyACPRPCTimeout)
+	defer cancel()
+
+	switch m.agent {
+	case AgentGemini:
+		_ = proc.call(callCtx, "session/set_mode", map[string]any{
+			"sessionId": sessionID,
+			"modeId":    resolveGeminiACPMode(next),
+		}, nil)
+	case AgentOpenCode:
+		_ = proc.call(callCtx, "session/set_mode", map[string]any{
+			"sessionId": sessionID,
+			"modeId":    resolveOpenCodeACPMode(next),
+		}, nil)
+	default:
+		_, _, acpMode := resolveAgyACPConfig("", "", next)
+		_ = proc.call(callCtx, "session/set_config_option", map[string]any{
+			"sessionId": sessionID,
+			"configId":  "mode",
+			"value":     acpMode,
+		}, nil)
+	}
+}
+
+// RunTurn executes a single ACP turn over the shared stdio server for this
+// manager's agent (`agy`, `gemini`, or `opencode`). Returns (result,
+// errACPUnsupported) if the installed binary does not speak ACP so the caller
+// falls back to structured CLI streaming.
 func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) (cliRunResult, error) {
 	var res cliRunResult
-	binPath, err := exec.LookPath("agy")
+	binName := m.binName()
+	binPath, err := exec.LookPath(binName)
 	if err != nil {
-		return cliRunResult{ErrMsg: fmt.Sprintf("agy is not installed on %s", machine)}, nil
+		return cliRunResult{ErrMsg: fmt.Sprintf("%s is not installed on %s", binName, machine)}, nil
 	}
 
 	m.beginTurn()
@@ -1205,7 +1342,8 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	sessMu.Lock()
 	defer sessMu.Unlock()
 
-	proc, err := m.ensureProcess(ctx, binPath)
+	useSupervisedProc := m.agent == AgentAgy && spec.AccessMode == AccessSupervised
+	proc, err := m.ensureProcess(ctx, binPath, useSupervisedProc)
 	if err != nil {
 		if errors.Is(err, errACPUnsupported) {
 			return res, errACPUnsupported
@@ -1256,7 +1394,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 			if loadErr != nil && ctx.Err() == nil && !proc.isAlive() {
 				// Process died before or mid-load; respawn once and retry session/load.
 				m.dropProcess(proc)
-				proc, err = m.ensureProcess(ctx, binPath)
+				proc, err = m.ensureProcess(ctx, binPath, useSupervisedProc)
 				if err != nil {
 					if errors.Is(err, errACPUnsupported) {
 						return res, errACPUnsupported
@@ -1313,9 +1451,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	}
 	res.SessionID = sessionID
 
-	// 2. Apply model, thought_level (when supported), and mode via session/set_config_option.
-	acpModel, acpThought, acpMode := resolveAgyACPConfig(spec.Model, spec.Effort, spec.AccessMode)
-
+	// 2. Apply model, effort/thought_level, and mode before starting the turn.
 	setOpt := func(configID, value string) {
 		if value == "" {
 			return
@@ -1339,18 +1475,55 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		}
 	}
 
-	setOpt("model", acpModel)
-	setOpt("thought_level", acpThought)
-	setOpt("mode", acpMode)
+	switch m.agent {
+	case AgentGemini:
+		if model := strings.TrimSpace(spec.Model); model != "" && !strings.EqualFold(model, "auto") {
+			mCtx, cancelM := context.WithTimeout(ctx, agyACPRPCTimeout)
+			_ = proc.call(mCtx, "session/set_model", map[string]any{
+				"sessionId": sessionID,
+				"modelId":   model,
+			}, nil)
+			cancelM()
+		}
+		modeCtx, cancelMode := context.WithTimeout(ctx, agyACPRPCTimeout)
+		_ = proc.call(modeCtx, "session/set_mode", map[string]any{
+			"sessionId": sessionID,
+			"modeId":    resolveGeminiACPMode(spec.AccessMode),
+		}, nil)
+		cancelMode()
+
+	case AgentOpenCode:
+		setOpt("model", strings.TrimSpace(spec.Model))
+		if eff := normalizeEffort(spec.Effort); eff != "" {
+			setOpt("effort", string(eff))
+		}
+		modeCtx, cancelMode := context.WithTimeout(ctx, agyACPRPCTimeout)
+		_ = proc.call(modeCtx, "session/set_mode", map[string]any{
+			"sessionId": sessionID,
+			"modeId":    resolveOpenCodeACPMode(spec.AccessMode),
+		}, nil)
+		cancelMode()
+
+	default:
+		acpModel, acpThought, acpMode := resolveAgyACPConfig(spec.Model, spec.Effort, spec.AccessMode)
+		setOpt("model", acpModel)
+		setOpt("thought_level", acpThought)
+		setOpt("mode", acpMode)
+	}
 
 	// 3. Attach live turn sink ONLY after session/load & config setup finish so
 	//    replayed historical turns are never duplicated into the current turn.
-	hydrator := newAgyTranscriptHydrator(spec.HomeDir)
-	hydrator.setConversation(sessionID)
-	// Fast-forward hydrator past any existing lines from prior turns so
-	// lastExecutedModel reflects THIS turn's routed model, not an earlier turn's.
-	hydrator.refresh()
-	hydrator.lastExecutedModel = ""
+	var hydrator *agyTranscriptHydrator
+	subagentStartOffset := 0
+	if m.agent == AgentAgy {
+		hydrator = newAgyTranscriptHydrator(spec.HomeDir)
+		hydrator.setConversation(sessionID)
+		// Fast-forward hydrator past any existing lines from prior turns so
+		// lastExecutedModel reflects THIS turn's routed model, not an earlier turn's.
+		hydrator.refresh()
+		hydrator.lastExecutedModel = ""
+		subagentStartOffset = len(hydrator.subagentConvIDs)
+	}
 
 	sink := &acpTurnSink{
 		ctx:                 ctx,
@@ -1364,14 +1537,22 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		access:              spec.AccessMode,
 		stepsByID:           make(map[string]ToolStep),
 		hydrator:            hydrator,
-		subagentStartOffset: len(hydrator.subagentConvIDs),
+		subagentStartOffset: subagentStartOffset,
 		subagentOrdinal:     make(map[string]int),
 	}
 
 	proc.mu.Lock()
 	proc.sinks[sessionID] = sink
 	proc.mu.Unlock()
+	if m.runner != nil {
+		m.runner.setActiveModeHook(machine, threadID, turnID, func(next AccessMode) {
+			m.applyModeLive(proc, sessionID, next)
+		})
+	}
 	defer func() {
+		if m.runner != nil {
+			m.runner.setActiveModeHook(machine, threadID, turnID, nil)
+		}
 		proc.mu.Lock()
 		if proc.sinks[sessionID] == sink {
 			delete(proc.sinks, sessionID)
@@ -1420,25 +1601,29 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 
 	sink.closeActiveThink()
 
-	// Final companion transcript.jsonl pass for routed Orchestrator model + subagent replies.
-	hydrator.refresh()
-	if hydrator.lastExecutedModel != "" {
-		res.ExecutedModel = hydrator.lastExecutedModel
+	// Final companion transcript.jsonl pass for routed Orchestrator model + subagent replies (agy only).
+	if hydrator != nil {
+		hydrator.refresh()
+		if hydrator.lastExecutedModel != "" {
+			res.ExecutedModel = hydrator.lastExecutedModel
+		}
 	}
 	sink.mu.Lock()
-	for k, st := range sink.stepsByID {
-		if st.Kind == "subagent" {
-			if st.SubagentID == "" {
-				if ord, ok := sink.subagentOrdinal[k]; ok {
-					idx := sink.subagentStartOffset + ord
-					if idx < len(hydrator.subagentConvIDs) {
-						st.SubagentID = hydrator.subagentConvIDs[idx]
+	if hydrator != nil {
+		for k, st := range sink.stepsByID {
+			if st.Kind == "subagent" {
+				if st.SubagentID == "" {
+					if ord, ok := sink.subagentOrdinal[k]; ok {
+						idx := sink.subagentStartOffset + ord
+						if idx < len(hydrator.subagentConvIDs) {
+							st.SubagentID = hydrator.subagentConvIDs[idx]
+						}
 					}
 				}
-			}
-			if hydrator.hydrateSubagentStep(&st, workDir, spec.HomeDir) {
-				sink.stepsByID[k] = st
-				m.runner.emitStep(machine, threadID, turnID, st)
+				if hydrator.hydrateSubagentStep(&st, workDir, spec.HomeDir) {
+					sink.stepsByID[k] = st
+					m.runner.emitStep(machine, threadID, turnID, st)
+				}
 			}
 		}
 	}

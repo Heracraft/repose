@@ -336,7 +336,7 @@ func ExecCmd(ctx context.Context, e *Env, opts ExecOptions, stdin io.Reader) err
 	if word, home := laptopHomePath(opts.Command); word != "" {
 		e.warn("%s", laptopHomeNote(opts.ProjectArg, opts.Command, word, home))
 	}
-	c := exec.CommandContext(ctx, "ssh", execSSHArgs(target, opts, execScriptIn(project.Slug, target.Checkout, opts.Workdir, execShellWords(opts.Command)))...)
+	c := exec.CommandContext(ctx, "ssh", execSSHArgs(target, opts, execRemoteScript(project.Slug, target.Checkout, opts.Workdir, execShellWords(opts.Command), opts.TTY))...)
 	c.Stdout, c.Stderr = e.Out, e.ErrOut
 	if opts.Interactive || opts.TTY || pipedInput(stdin) {
 		c.Stdin = stdin
@@ -390,10 +390,21 @@ func pipedInput(stdin io.Reader) bool {
 	return m&os.ModeNamedPipe != 0 || m.IsRegular()
 }
 
+// execRemoteScript is execScriptIn, prefixed with attachTermFallback when
+// the command allocates a terminal (-t, DECISIONS I-2102).
+func execRemoteScript(slug, extra, dir string, argv []string, tty bool) string {
+	s := execScriptIn(slug, extra, dir, argv)
+	if tty {
+		return attachTermFallback + s
+	}
+	return s
+}
+
 // sshShellScript is `repose ssh`'s remote command: the user's login shell,
-// interactive, in the checkout (home when there is none yet).
+// interactive, in the checkout (home when there is none yet), with the
+// unknown-TERM fallback for older bases (DECISIONS I-2102).
 func sshShellScript(slug, extra string) string {
-	return checkoutVar(slug, extra) + `cd "$repose_co"; exec "${SHELL:-bash}" -l`
+	return checkoutVar(slug, extra) + attachTermFallback + `cd "$repose_co"; exec "${SHELL:-bash}" -l`
 }
 
 func newSSHCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {

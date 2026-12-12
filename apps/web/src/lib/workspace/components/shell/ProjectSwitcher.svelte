@@ -54,6 +54,9 @@
 
 	function chooseMachine(m: Machine): void {
 		onClose();
+		if (mode === 'sheet' && workspaceStore.mobileTab === 'inbox') {
+			workspaceStore.mobileTab = 'chat';
+		}
 		void workspaceStore.selectMachine(m.slug, { preserveDraft });
 	}
 
@@ -61,12 +64,19 @@
 		e.stopPropagation();
 		if (wakingSlug) return;
 		wakingSlug = m.slug;
+		const isStopped = m.state === 'stopped' || m.state === 'destroyed';
 		try {
-			const action = m.state === 'stopped' ? 'start' : 'wake';
+			const action = isStopped ? 'start' : 'wake';
 			await workspaceStore.runLifecycle(m.slug, action);
-			toast.success(`${m.slug} is awake`);
+			toast.success(isStopped ? `${m.slug} started` : `${m.slug} is awake`);
 		} catch (err) {
-			toast.error(err instanceof Error ? err.message : `Failed to wake ${m.slug}`);
+			toast.error(
+				err instanceof Error
+					? err.message
+					: isStopped
+						? `Failed to start ${m.slug}`
+						: `Failed to wake ${m.slug}`
+			);
 		} finally {
 			wakingSlug = null;
 		}
@@ -135,20 +145,35 @@
 						<div class="ps-info">
 							<span class="ps-slug ws-mono">{m.slug}</span>
 							<span class="ps-state" class:is-asleep={frozen} class:is-err={m.state === 'error'}>
-								{stateLabel(m)}
+								<span>{stateLabel(m)}</span>
+								{#if m.size}
+									<span class="ps-state-sep" aria-hidden="true">·</span>
+									<span class="ws-mono">{m.size}</span>
+								{/if}
 							</span>
 						</div>
 						{#if m.pending_approvals > 0}
 							<span class="ps-warn ws-tabular">{m.pending_approvals}</span>
 						{/if}
 						{#if canWake(m)}
+							{@const isStopped = m.state === 'stopped' || m.state === 'destroyed'}
 							<button
 								type="button"
-								class="ps-wake ps-wake--sheet ws-interactive"
-								disabled={wakingSlug === m.slug}
+								class="ps-wake-hit ws-interactive"
+								disabled={wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)}
 								onclick={(e) => void wakeMachine(e, m)}
 							>
-								{wakingSlug === m.slug ? 'Waking…' : 'Wake'}
+								<span class="ps-wake-pill">
+									{wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)
+										? isStopped
+											? 'Starting…'
+											: frozen
+												? 'Thawing…'
+												: 'Waking…'
+										: isStopped
+											? 'Start'
+											: 'Wake'}
+								</span>
 							</button>
 						{:else if active}
 							<span class="ps-check"><Icons name="check" size={14} /></span>
@@ -208,19 +233,32 @@
 					</span>
 					<span class="ps-slug ws-mono">{m.slug}</span>
 					<span class="ps-state" class:is-asleep={frozen} class:is-err={m.state === 'error'}>
-						{stateLabel(m)}
+						<span>{stateLabel(m)}</span>
+						{#if m.size}
+							<span class="ps-state-sep" aria-hidden="true">·</span>
+							<span class="ws-mono">{m.size}</span>
+						{/if}
 					</span>
 					{#if m.pending_approvals > 0}
 						<span class="ps-warn ws-tabular">{m.pending_approvals}</span>
 					{/if}
 					{#if canWake(m)}
+						{@const isStopped = m.state === 'stopped' || m.state === 'destroyed'}
 						<button
 							type="button"
 							class="ps-wake ws-interactive"
-							disabled={wakingSlug === m.slug}
+							disabled={wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)}
 							onclick={(e) => void wakeMachine(e, m)}
 						>
-							{wakingSlug === m.slug ? 'Waking…' : 'Wake'}
+							{wakingSlug === m.slug || workspaceStore.isMachineWaking(m.slug)
+								? isStopped
+									? 'Starting…'
+									: frozen
+										? 'Thawing…'
+										: 'Waking…'
+								: isStopped
+									? 'Start'
+									: 'Wake'}
 						</button>
 					{:else if active}
 						<span class="ps-check"><Icons name="check" size={13} /></span>
@@ -249,9 +287,9 @@
 		position: absolute;
 		top: calc(100% + 6px);
 		left: 0;
-		min-width: 248px;
-		max-width: 300px;
-		max-height: 320px;
+		min-width: 344px;
+		max-width: 384px;
+		max-height: 340px;
 		overflow-y: auto;
 		padding: 4px;
 		border: 1px solid var(--ws-border-soft);
@@ -311,7 +349,7 @@
 		inset: 0;
 		z-index: 115;
 		border: 0;
-		background: var(--hk-scrim);
+		background: var(--ws-modal-scrim);
 		cursor: default;
 	}
 
@@ -326,7 +364,7 @@
 		max-height: 75dvh;
 		padding-bottom: calc(20px + env(safe-area-inset-bottom));
 		border-top: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-lg) var(--ws-radius-lg) 0 0;
+		border-radius: 16px 16px 0 0;
 		background: var(--ws-pop-bg);
 		box-shadow: var(--ws-pop-shadow);
 	}
@@ -389,7 +427,7 @@
 		background: var(--hk-hover);
 	}
 	.ps-row.is-active {
-		background: color-mix(in srgb, var(--hk-text) 6%, transparent);
+		background: var(--ws-selected-row-bg);
 	}
 
 	.ps-row--sheet {
@@ -420,6 +458,7 @@
 	}
 
 	.ps-slug {
+		flex: 1 1 auto;
 		font-size: var(--ws-text-md);
 		font-weight: 500;
 		color: var(--hk-text);
@@ -429,17 +468,27 @@
 		white-space: nowrap;
 	}
 	.ps-row--sheet .ps-slug {
+		flex: 0 1 auto;
 		font-size: var(--ws-text-base);
 	}
 
 	.ps-state {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
 		margin-left: auto;
+		padding-left: 16px;
 		font-size: var(--ws-text-sm);
-		color: var(--hk-text-3);
+		color: var(--ws-ink-3);
 		flex: none;
+		white-space: nowrap;
+	}
+	.ps-state-sep {
+		opacity: 0.7;
 	}
 	.ps-row--sheet .ps-state {
 		margin-left: 0;
+		padding-left: 0;
 	}
 	.ps-state.is-asleep {
 		color: var(--ws-ink-3);
@@ -464,12 +513,12 @@
 	}
 
 	.ps-wake {
-		height: 28px;
+		height: 26px;
 		padding: 0 10px;
-		border: 1px solid var(--ws-border-soft);
+		border: 1px solid transparent;
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-elevated-bg);
-		color: var(--hk-text);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink);
 		font: inherit;
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
@@ -477,19 +526,84 @@
 		flex: none;
 	}
 	.ps-wake:hover:not(:disabled) {
-		border-color: var(--hk-border-strong);
-		background: var(--hk-hover);
+		border-color: var(--ws-border-strong);
+		background: var(--ws-hover-canvas);
 	}
-	.ps-wake--sheet {
+	.ps-wake:disabled {
+		opacity: 0.6;
+		cursor: default;
+	}
+
+	.ps-wake-hit {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
 		min-height: 44px;
+		min-width: 44px;
 		height: 44px;
-		padding: 0 16px;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		font: inherit;
+		cursor: pointer;
+		flex: none;
+	}
+	.ps-wake-hit:disabled {
+		opacity: 0.6;
+		cursor: default;
+	}
+
+	.ps-wake-pill {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		height: 36px;
+		padding: 0 14px;
+		border: 1px solid transparent;
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink);
 		font-size: var(--ws-text-md);
+		font-weight: 500;
+		transition:
+			background-color var(--ws-dur-hover) var(--ws-ease),
+			border-color var(--ws-dur-hover) var(--ws-ease);
+	}
+	.ps-wake-hit:hover:not(:disabled) .ps-wake-pill,
+	.ps-wake-hit:active:not(:disabled) .ps-wake-pill {
+		border-color: var(--ws-border-strong);
+		background: var(--ws-hover-canvas);
+	}
+
+	@media (prefers-color-scheme: dark) {
+		:global(:root:not(.light):not([data-theme='light'])) .ps-wake,
+		:global(:root:not(.light):not([data-theme='light'])) .ps-wake-pill {
+			background: rgba(255, 255, 255, 0.08);
+		}
+		:global(:root:not(.light):not([data-theme='light'])) .ps-wake:hover:not(:disabled),
+		:global(:root:not(.light):not([data-theme='light']))
+			.ps-wake-hit:hover:not(:disabled)
+			.ps-wake-pill {
+			background: rgba(255, 255, 255, 0.13);
+		}
+	}
+
+	:global(:root[data-theme='dark']) .ps-wake,
+	:global(:root.dark) .ps-wake,
+	:global(:root[data-theme='dark']) .ps-wake-pill,
+	:global(:root.dark) .ps-wake-pill {
+		background: rgba(255, 255, 255, 0.08);
+	}
+	:global(:root[data-theme='dark']) .ps-wake:hover:not(:disabled),
+	:global(:root.dark) .ps-wake:hover:not(:disabled),
+	:global(:root[data-theme='dark']) .ps-wake-hit:hover:not(:disabled) .ps-wake-pill,
+	:global(:root.dark) .ps-wake-hit:hover:not(:disabled) .ps-wake-pill {
+		background: rgba(255, 255, 255, 0.13);
 	}
 
 	.ps-check {
 		display: inline-flex;
-		color: var(--ws-ink);
+		color: var(--ws-accent);
 		flex: none;
 	}
 </style>

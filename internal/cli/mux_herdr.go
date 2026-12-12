@@ -531,8 +531,9 @@ func chooseHerdrPath(lh *laptopHerdrCLI, p *Project, t sshTarget, inSidebar func
 }
 
 // herdrAttachCommand is the guest side of rule 3: herdr's client on the
-// server the unit runs.
-const herdrAttachCommand = "exec herdr"
+// server the unit runs, with the unknown-TERM fallback for older bases
+// (I-2102).
+const herdrAttachCommand = attachTermFallback + "exec herdr"
 
 // plainAlias says t is `<slug>.repose` alone, which a laptop herdr can
 // reach through ~/.ssh/config; a target that needs -F (the Include line

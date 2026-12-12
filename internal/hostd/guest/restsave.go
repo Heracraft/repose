@@ -108,6 +108,17 @@ const (
 	TierFrozen = "frozen"
 )
 
+// emitRestTier tells the api that a resting guest changed tier (paused <->
+// frozen) without waiting for the next minute's sample (DECISIONS I-2098).
+func (m *Manager) emitRestTier(g *state.Guest, tier, reason string) {
+	if g.Resting == nil {
+		return
+	}
+	m.emitEvent(&hostdv1.Event_GuestResting{GuestResting: &hostdv1.GuestResting{
+		GuestId: g.GuestID, Resting: true, At: g.Resting.Since.Unix(), Reason: reason, RestingTier: tier,
+	}})
+}
+
 // restTier is a resting guest's tier, "" for one that is not resting.
 func (m *Manager) restTier(g *state.Guest) string {
 	if g.Resting == nil && m.restingMark(g.GuestID) == nil {
@@ -180,6 +191,7 @@ func (m *Manager) saveRest(ctx context.Context, g *state.Guest, sock string) boo
 	}
 	m.log(g).Info("guest rested by save", "event", "guest_resting", "save_ms", saved.Sub(t0).Milliseconds(),
 		"total_ms", m.d.Now().Sub(t0).Milliseconds(), "image_bytes", m.imageBytes(dir))
+	m.emitRestTier(g, TierFrozen, "frozen")
 	return true
 }
 
@@ -327,6 +339,7 @@ func (m *Manager) UnsaveRests(ctx context.Context) int {
 			}
 			n.Add(1)
 			m.log(g).Info("guest restored from its rest save at the lock; it rests paused", "event", "guest_resting", "restore_ms", took.Milliseconds())
+			m.emitRestTier(g, TierPaused, "paused")
 		}(g.GuestID)
 	}
 	wg.Wait()

@@ -72,6 +72,8 @@ func TestInputScannerTable(t *testing.T) {
 		{"arrow keys and escape", "\x1b[A\x1b[B\x1bOP\x1b", "\x1b[A\x1b[B\x1bOP\x1b"},
 		{"ctrl-v byte", "a\x16b", "a<ctrl-v \"\\x16\">b"},
 		{"ctrl-v csi u", "\x1b[118;5u", "<ctrl-v \"\\x1b[118;5u\">"},
+		{"ctrl-v csi u event press", "\x1b[118;5:1u", "<ctrl-v \"\\x1b[118;5:1u\">"},
+		{"ctrl-v csi u event release", "\x1b[118;5:3u", "\x1b[118;5:3u"},
 		{"ctrl-v modifyOtherKeys", "\x1b[27;5;118~", "<ctrl-v \"\\x1b[27;5;118~\">"},
 		{"other csi u key", "\x1b[99;5u", "\x1b[99;5u"},
 		{"text paste", bp("some text"), bp("some text")},

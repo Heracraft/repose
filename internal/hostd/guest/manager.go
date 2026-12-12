@@ -1272,9 +1272,12 @@ func (m *Manager) Hello() *hostdv1.Hello {
 			gst.InterruptedBootId, gst.InterruptedAt = g.Interrupted.BootID, g.Interrupted.At.Unix()
 		}
 		// A guest paused by the idle pause is reported `running` with
-		// this marker, never as a state of its own (I-818).
+		// this marker, never as a state of its own (I-818). Its tier
+		// ("paused" or "frozen") travels beside it so Hello reconciles
+		// frozen machines without waiting for a sample (I-2098).
 		if g.Resting != nil {
 			gst.RestingAt = g.Resting.Since.Unix()
+			gst.RestingTier = m.restTier(g)
 		}
 		// The api's burst permission, back from bbolt, so a hostd restart
 		// does not hand an account past its allowance its cores again

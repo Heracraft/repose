@@ -563,6 +563,17 @@ func TestIngestSetsTheTierOnTheProject(t *testing.T) {
 	if tier, _ := row(); tier != "" {
 		t.Fatalf("a late sample undid the thaw: %q", tier)
 	}
+	// A subsequent rest whose row still holds resting_tier="frozen" with an
+	// older resting_tier_at (< resting_since) must advance resting_tier_at on
+	// the new rest's frozen sample so FrozenSQL evaluates true (I-2098).
+	rest2 := now.Add(10 * time.Minute)
+	if _, err := pool.Exec(ctx, "update projects set resting_since = $2, resting_tier = 'frozen', resting_tier_at = $3 where id = $1", pid, rest2, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	send(rest2.Add(time.Minute), "frozen")
+	if tier, at := row(); tier != "frozen" || at == nil || !at.Equal(rest2.Add(time.Minute)) {
+		t.Fatalf("second rest same tier: tier=%q at=%v, want frozen at %v", tier, at, rest2.Add(time.Minute))
+	}
 }
 
 // guestd sends its top 50 by CPU, the watched names, then more by CPU for

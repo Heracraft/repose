@@ -1297,7 +1297,7 @@ func finalizeThreadDetail(id, machine string, agent AgentKind, model, rawCWD, ti
 			Model:         model,
 			Worktree:      wtPath,
 			Branch:        branch,
-			AccessMode:    AccessSupervised,
+			AccessMode:    AccessFull,
 			Bucket:        bucket,
 			Status:        status,
 			DiffAdditions: diffAdd,

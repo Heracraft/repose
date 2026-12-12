@@ -23,6 +23,8 @@ import type {
 	AgentOption,
 	ApprovalDecisionRequest,
 	ApprovalDecisionResponse,
+	AsideQuestionRequest,
+	AsideQuestionResponse,
 	AttachmentRef,
 	BrowserTab,
 	BrowserTabActionRequest,
@@ -533,7 +535,7 @@ export async function restartMachine(machine: string): Promise<{ machine: Machin
 export async function listThreads(
 	params?: { machine?: string; status?: string },
 	signal?: AbortSignal
-): Promise<{ threads: ThreadSummary[] }> {
+): Promise<{ threads: ThreadSummary[]; queried_machines?: string[] }> {
 	if (workspaceMode.isHosted) {
 		if (params?.machine) {
 			const res = await hostedGuestRequest<{ threads: ThreadSummary[] }>(
@@ -541,7 +543,7 @@ export async function listThreads(
 				withQuery('/threads', params),
 				{ signal }
 			);
-			return { threads: coerceArray(res.threads) };
+			return { threads: coerceArray(res.threads), queried_machines: [params.machine] };
 		}
 		// Aggregate threads from running non-resting projects without waking sleeping ones.
 		const projects = workspaceMode
@@ -549,24 +551,27 @@ export async function listThreads(
 			.filter((p) => p.state === 'running' && !p.resting)
 			.slice(0, 6);
 		if (projects.length === 0) {
-			return { threads: [] };
+			return { threads: [], queried_machines: [] };
 		}
 		const settled = await Promise.allSettled(
-			projects.map((p) =>
-				hostedGuestRequest<{ threads: ThreadSummary[] }>(
+			projects.map(async (p) => {
+				const value = await hostedGuestRequest<{ threads: ThreadSummary[] }>(
 					p.slug,
 					withQuery('/threads', { ...params, machine: p.slug }),
 					{ signal }
-				)
-			)
+				);
+				return { slug: p.slug, threads: coerceArray(value.threads) };
+			})
 		);
 		const threads: ThreadSummary[] = [];
+		const queried: string[] = [];
 		for (const item of settled) {
 			if (item.status === 'fulfilled') {
-				threads.push(...coerceArray(item.value.threads));
+				queried.push(item.value.slug);
+				threads.push(...item.value.threads);
 			}
 		}
-		return { threads };
+		return { threads, queried_machines: queried };
 	}
 
 	const res = await localRequest<{ threads: ThreadSummary[] }>(withQuery('/threads', params), {
@@ -716,6 +721,39 @@ export async function runThreadShell(
 	);
 	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
 	return { thread: await hydrateHostedThreadDetail(machine, raw) };
+}
+
+export async function askThreadAside(
+	machine: string,
+	threadId: string,
+	body: AsideQuestionRequest,
+	signal?: AbortSignal
+): Promise<AsideQuestionResponse> {
+	return machineRequest<AsideQuestionResponse>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/aside`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body),
+			signal
+		}
+	);
+}
+
+export async function askMachineAside(
+	machine: string,
+	body: AsideQuestionRequest,
+	signal?: AbortSignal
+): Promise<AsideQuestionResponse> {
+	return machineRequest<AsideQuestionResponse>(
+		machine,
+		`/machines/${enc(machine)}/aside`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body),
+			signal
+		}
+	);
 }
 
 export async function getCommands(
@@ -1014,34 +1052,35 @@ export async function getGovernance(
 	signal?: AbortSignal
 ): Promise<MachineGovernance> {
 	if (workspaceMode.isHosted) {
-		const cpGov = await fetchHostedGovernance(machine);
 		const project = workspaceMode.projectForSlug(machine);
-		if (project && project.state === 'running' && !project.resting) {
-			const guestGov = await hostedGuestRequest<MachineGovernance>(
-				machine,
-				`/machines/${enc(machine)}/governance`,
-				{ signal }
-			)
-				.then(normalizeGovernance)
-				.catch(() => undefined);
-			if (guestGov) {
-				const seenIds = new Set(cpGov.pending_approvals.map((a) => a.id));
-				const mergedApprovals: PendingApproval[] = [...cpGov.pending_approvals];
-				for (const item of guestGov.pending_approvals) {
-					if (!seenIds.has(item.id)) {
-						seenIds.add(item.id);
-						mergedApprovals.push(item);
-					}
+		const guestPromise =
+			project && project.state === 'running' && !project.resting
+				? hostedGuestRequest<MachineGovernance>(
+						machine,
+						`/machines/${enc(machine)}/governance`,
+						{ signal }
+					)
+						.then(normalizeGovernance)
+						.catch(() => undefined)
+				: Promise.resolve(undefined);
+		const [cpGov, guestGov] = await Promise.all([fetchHostedGovernance(machine), guestPromise]);
+		if (guestGov) {
+			const seenIds = new Set(cpGov.pending_approvals.map((a) => a.id));
+			const mergedApprovals: PendingApproval[] = [...cpGov.pending_approvals];
+			for (const item of guestGov.pending_approvals) {
+				if (!seenIds.has(item.id)) {
+					seenIds.add(item.id);
+					mergedApprovals.push(item);
 				}
-				return normalizeGovernance({
-					...cpGov,
-					notify_when_away: guestGov.notify_when_away ?? cpGov.notify_when_away,
-					notify_channels_configured:
-						guestGov.notify_channels_configured ?? cpGov.notify_channels_configured,
-					mcp_servers: guestGov.mcp_servers,
-					pending_approvals: mergedApprovals
-				});
 			}
+			return normalizeGovernance({
+				...cpGov,
+				notify_when_away: guestGov.notify_when_away ?? cpGov.notify_when_away,
+				notify_channels_configured:
+					guestGov.notify_channels_configured ?? cpGov.notify_channels_configured,
+				mcp_servers: guestGov.mcp_servers,
+				pending_approvals: mergedApprovals
+			});
 		}
 		return normalizeGovernance(cpGov);
 	}

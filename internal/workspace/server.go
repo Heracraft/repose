@@ -69,6 +69,9 @@ type Server struct {
 	cdpPort          int
 	vncPort          int
 	desktopStartFn   func(context.Context) (string, error)
+	asideExecFn      func(context.Context, asideRunSpec) (asideExecResult, error)
+	asideTimeout     time.Duration
+	asideSem         chan struct{}
 	browserMu        sync.Mutex
 	activeBrowserTab string
 
@@ -136,6 +139,7 @@ func NewServer(cfg Config) *Server {
 		filesCache:    NewCoalescer(10 * time.Second),
 		portsCache:    NewCoalescer(3 * time.Second),
 		commandsCache: newSlashCommandsCache(),
+		asideSem:      make(chan struct{}, maxConcurrentAsideRequests),
 		cdpPort:       defaultCDPPort,
 		vncPort:       defaultVNCPort,
 		mux:           http.NewServeMux(),
@@ -362,6 +366,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/cancel", s.handleCancelTurn)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/compact", s.handleCompactThread)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/shell", s.handleRunThreadShell)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/aside", s.handleThreadAside)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/aside", s.handleMachineAside)
 	s.mux.HandleFunc("PATCH /api/v1/machines/{m}/threads/{id}", s.handleUpdateThread)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/threads/{id}", s.handleDeleteThread)
 
@@ -971,7 +977,7 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "unknown machine")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"agents": normalizeAgents(s.models.Discover(r.Context()))})
+	writeJSON(w, http.StatusOK, map[string]any{"agents": normalizeAgents(s.models.DiscoverSWR(r.Context()))})
 }
 
 func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {

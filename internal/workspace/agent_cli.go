@@ -40,6 +40,7 @@ type cliRunSpec struct {
 type cliInvocation struct {
 	Bin           string
 	Args          []string
+	Env           []string
 	StdinPayload  []byte
 	KeepStdinOpen bool
 	Protocol      string
@@ -350,7 +351,7 @@ func buildAgentCommand(spec cliRunSpec) (string, []string) {
 		case AccessPlan:
 			args = append(args, "--mode", "plan")
 		case AccessFull:
-			args = append(args, "--mode", "auto")
+			args = append(args, "--dangerously-skip-permissions")
 		}
 		if isSafeSessionID(spec.SessionID) {
 			args = append(args, "--conversation", spec.SessionID)
@@ -363,8 +364,11 @@ func buildAgentCommand(spec cliRunSpec) (string, []string) {
 		if isSafeModelArg(spec.Model) {
 			args = append(args, "-m", strings.TrimSpace(spec.Model))
 		}
-		if spec.AccessMode == AccessFull {
-			args = append(args, "--full-auto")
+		switch spec.AccessMode {
+		case AccessPlan:
+			args = append(args, "-c", `sandbox_mode="read-only"`)
+		case AccessFull:
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 		}
 		args = append(args, effectivePrompt)
 		return "codex", args
@@ -391,7 +395,10 @@ func buildAgentCommand(spec cliRunSpec) (string, []string) {
 		if isSafeSessionID(spec.SessionID) {
 			args = append(args, "--session", spec.SessionID)
 		}
-		if spec.AccessMode == AccessFull {
+		switch spec.AccessMode {
+		case AccessPlan:
+			args = append(args, "--agent", "plan")
+		case AccessFull:
 			args = append(args, "--auto")
 		}
 		args = append(args, effectivePrompt)
@@ -409,6 +416,9 @@ func buildAgentCommand(spec cliRunSpec) (string, []string) {
 				args = append(args, "--model", m)
 			}
 		}
+		if spec.AccessMode == AccessFull {
+			args = append(args, "--approve")
+		}
 		args = append(args, effectivePrompt)
 		return "pi", args
 
@@ -417,9 +427,33 @@ func buildAgentCommand(spec cliRunSpec) (string, []string) {
 	}
 }
 
+func claudePermissionModeArg(access AccessMode) string {
+	switch access {
+	case AccessPlan:
+		return "plan"
+	case AccessSupervised:
+		return "default"
+	default:
+		return "bypassPermissions"
+	}
+}
+
+func buildClaudeSetPermissionModeRequest(requestID string, access AccessMode) []byte {
+	payload := map[string]any{
+		"type":       "control_request",
+		"request_id": requestID,
+		"request": map[string]any{
+			"subtype": "set_permission_mode",
+			"mode":    claudePermissionModeArg(access),
+		},
+	}
+	b, _ := json.Marshal(payload)
+	return b
+}
+
 // buildStructuredAgentCommand builds the exact verified structured-streaming
 // invocation for all 6 CLIs (including effort, multi-turn resume, attachments,
-// and Claude's interactive stdio permission control protocol).
+// true YOLO flags, and Claude's live bidirectional stdio permission protocol).
 func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 	agent := spec.Agent
 	if agent == "" {
@@ -431,13 +465,17 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 	case AgentClaude:
 		imageAtts, fileAtts := splitAttachments(spec.Attachments)
 		effectivePrompt := formatPromptWithAttachments(spec.Prompt, spec.Mentions, fileAtts, false)
-		useStreamInput := spec.AccessMode == AccessSupervised || len(imageAtts) > 0
 
-		args := []string{"-p"}
-		if useStreamInput {
-			args = append(args, "--input-format", "stream-json")
+		// Always keep Claude's stream-json stdio control channel open with
+		// --allow-dangerously-skip-permissions + --permission-prompt-tool stdio
+		// so live mid-turn set_permission_mode works in every direction
+		// (YOLO <-> Ask first <-> Plan).
+		args := []string{
+			"-p",
+			"--input-format", "stream-json",
+			"--output-format", "stream-json",
+			"--verbose",
 		}
-		args = append(args, "--output-format", "stream-json", "--verbose")
 		if isSafeModelArg(spec.Model) {
 			args = append(args, "--model", strings.TrimSpace(spec.Model))
 		}
@@ -450,29 +488,19 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 				args = append(args, "--fork-session")
 			}
 		}
-		switch spec.AccessMode {
-		case AccessPlan:
-			args = append(args, "--permission-mode", "plan")
-		case AccessFull:
-			args = append(args, "--permission-mode", "bypassPermissions")
-		case AccessSupervised:
-			args = append(args, "--permission-prompt-tool", "stdio", "--permission-mode", "manual")
-		}
+		args = append(
+			args,
+			"--allow-dangerously-skip-permissions",
+			"--permission-prompt-tool", "stdio",
+			"--permission-mode", claudePermissionModeArg(spec.AccessMode),
+		)
 
-		if useStreamInput {
-			return cliInvocation{
-				Bin:           "claude",
-				Args:          args,
-				StdinPayload:  buildClaudeStreamInputMessage(effectivePrompt, imageAtts),
-				KeepStdinOpen: spec.AccessMode == AccessSupervised,
-				Protocol:      "claude",
-			}
-		}
-		args = append(args, "--", effectivePrompt)
 		return cliInvocation{
-			Bin:      "claude",
-			Args:     args,
-			Protocol: "claude",
+			Bin:           "claude",
+			Args:          args,
+			StdinPayload:  buildClaudeStreamInputMessage(effectivePrompt, imageAtts),
+			KeepStdinOpen: true,
+			Protocol:      "claude",
 		}
 
 	case AgentCodex:
@@ -501,8 +529,10 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		switch spec.AccessMode {
 		case AccessPlan:
 			args = append(args, "-c", `sandbox_mode="read-only"`)
-		case AccessFull:
-			args = append(args, "-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
+		case AccessSupervised:
+			args = append(args, "-c", `sandbox_mode="danger-full-access"`, "-c", `approval_policy="untrusted"`)
+		default:
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 		}
 		for _, img := range imageAtts {
 			args = append(args, "-i", img.Path)
@@ -569,7 +599,9 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		switch spec.AccessMode {
 		case AccessPlan:
 			args = append(args, "--approval-mode", "plan")
-		case AccessFull:
+		case AccessSupervised:
+			args = append(args, "--approval-mode", "default")
+		default:
 			args = append(args, "--approval-mode", "yolo")
 		}
 		for _, dir := range attachmentIncludeDirs(spec.Attachments) {
@@ -597,8 +629,13 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 				args = append(args, "--fork")
 			}
 		}
-		if spec.AccessMode == AccessFull {
+		var env []string
+		switch spec.AccessMode {
+		case AccessPlan:
+			args = append(args, "--agent", "plan")
+		case AccessFull:
 			args = append(args, "--auto")
+			env = append(env, `OPENCODE_PERMISSION={"*":"allow"}`)
 		}
 		for _, att := range spec.Attachments {
 			if p := strings.TrimSpace(att.Path); p != "" {
@@ -609,6 +646,7 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		return cliInvocation{
 			Bin:      "opencode",
 			Args:     args,
+			Env:      env,
 			Protocol: "opencode",
 		}
 
@@ -630,6 +668,12 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 		}
 		if effort != "" {
 			args = append(args, "--thinking", string(effort))
+		}
+		switch spec.AccessMode {
+		case AccessPlan:
+			args = append(args, "--tools", "read,grep,find,ls")
+		case AccessFull:
+			args = append(args, "--approve")
 		}
 		if isSafeSessionID(spec.SessionID) {
 			if spec.ForkSession {
@@ -662,9 +706,36 @@ func buildStructuredAgentCommand(spec cliRunSpec) cliInvocation {
 }
 
 func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) cliRunResult {
-	if spec.Agent == AgentAgy && r.agyACP != nil {
-		if res, err := r.agyACP.RunTurn(ctx, machine, threadID, turnID, spec); !errors.Is(err, errACPUnsupported) {
-			return res
+	switch spec.Agent {
+	case AgentAgy:
+		if r.agyACP != nil {
+			if res, err := r.agyACP.RunTurn(ctx, machine, threadID, turnID, spec); !errors.Is(err, errACPUnsupported) {
+				return res
+			}
+		}
+	case AgentGemini:
+		if r.geminiACP != nil {
+			if res, err := r.geminiACP.RunTurn(ctx, machine, threadID, turnID, spec); !errors.Is(err, errACPUnsupported) {
+				return res
+			}
+		}
+	case AgentOpenCode:
+		if r.opencodeACP != nil {
+			if res, err := r.opencodeACP.RunTurn(ctx, machine, threadID, turnID, spec); !errors.Is(err, errACPUnsupported) {
+				return res
+			}
+		}
+	case AgentCodex:
+		if r.codexApp != nil {
+			if res, err := r.codexApp.RunTurn(ctx, machine, threadID, turnID, spec); !errors.Is(err, errCodexAppServerUnsupported) {
+				return res
+			}
+		}
+	case AgentPi:
+		if r.piRPC != nil {
+			if res, err := r.piRPC.RunTurn(ctx, machine, threadID, turnID, spec); !errors.Is(err, errPiRPCUnsupported) {
+				return res
+			}
 		}
 	}
 	inv := buildStructuredAgentCommand(spec)
@@ -676,6 +747,9 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 	cmd := exec.Command(binPath, inv.Args...)
 	cmd.Dir = spec.WorkDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if len(inv.Env) > 0 {
+		cmd.Env = append(os.Environ(), inv.Env...)
+	}
 
 	// Use an explicit os.Pipe for stdout so cmd.Wait() can reap the subprocess
 	// concurrently without closing stdoutR before buffered output is drained.
@@ -764,6 +838,18 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 	var res cliRunResult
 	switch inv.Protocol {
 	case "claude":
+		if stdinWriter != nil && inv.KeepStdinOpen {
+			r.setActiveModeHook(machine, threadID, turnID, func(next AccessMode) {
+				select {
+				case <-initWriteDone:
+				case <-runCtx.Done():
+					return
+				}
+				req := buildClaudeSetPermissionModeRequest("mode-"+shortRandHex(4), next)
+				_ = stdinWriter.WriteLine(req)
+			})
+			defer r.setActiveModeHook(machine, threadID, turnID, nil)
+		}
 		res = r.consumeClaudeStreamJSON(runCtx, stdoutR, stdinWriter, initWriteDone, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)
 	case "codex":
 		res = r.consumeCodexStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)

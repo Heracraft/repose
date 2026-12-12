@@ -701,11 +701,39 @@ func (s *Service) mark(ctx context.Context, projectID uuid.UUID, at time.Time) e
 	return err
 }
 
-// clear takes the marker off a machine that is awake.
+// clear takes the marker and tier off a machine that is awake.
 func (s *Service) clear(ctx context.Context, projectID uuid.UUID) {
-	if _, err := s.pool.Exec(ctx, "update projects set resting_since = null where id = $1 and resting_since is not null", projectID); err != nil {
+	if _, err := s.pool.Exec(ctx, "update projects set resting_since = null, resting_tier = null, resting_tier_at = null where id = $1 and (resting_since is not null or resting_tier is not null)", projectID); err != nil {
 		s.log.Error("resting marker not cleared", "event", "guest_resting_fail", "project_id", projectID.String(), "err", err.Error())
 	}
+}
+
+// inFlight reports whether a wake for projectID is currently running in this
+// process, so a concurrent Hello or GuestResting does not overwrite a thaw's
+// memory claim (billing.Gate.Thaw sets resting_tier = null, resting_tier_at = now()).
+func (s *Service) inFlight(projectID uuid.UUID) bool {
+	s.mu.Lock()
+	_, ok := s.flight[projectID]
+	s.mu.Unlock()
+	return ok
+}
+
+// setTier records the resting tier ("paused" or "frozen") on projects so
+// Hello and GuestResting reconcile frozen machines immediately without waiting
+// for the next minute's sample (DECISIONS I-2098).
+func (s *Service) setTier(ctx context.Context, projectID uuid.UUID, tier string, at time.Time) (bool, error) {
+	if tier != "paused" && tier != "frozen" {
+		return false, nil
+	}
+	if s.inFlight(projectID) {
+		return false, nil
+	}
+	tag, err := s.pool.Exec(ctx, `update projects set resting_tier = $2, resting_tier_at = $3
+		where id = $1 and state = 'running' and resting_since is not null and resting_since <= $3
+		  and (resting_tier_at is null or resting_tier_at <= $3)
+		  and (resting_tier is distinct from $2 or resting_tier_at is null or resting_tier_at < resting_since)`,
+		projectID, tier, at)
+	return err == nil && tag.RowsAffected() == 1, err
 }
 
 // OnEvent takes hostd's GuestResting and writes the row. It raises no
@@ -740,14 +768,26 @@ func (s *Service) OnEvent(ctx context.Context, hostID uuid.UUID, e *hostdv1.Gues
 		s.log.Error("resting marker not written", "event", "guest_resting_fail", "project_id", p.ID.String(), "err", err.Error())
 		return
 	}
-	s.log.Info("machine resting", "event", "guest_resting", "project_id", p.ID.String(), "resting", true, "reason", e.Reason)
+	tier := e.GetRestingTier()
+	if tier == "paused" || tier == "frozen" {
+		tierAt := s.Now().UTC()
+		if p.RestingSince != nil && tierAt.Before(*p.RestingSince) {
+			tierAt = *p.RestingSince
+		}
+		if tierAt.Before(at) {
+			tierAt = at
+		}
+		if _, err := s.setTier(ctx, p.ID, tier, tierAt); err != nil {
+			s.log.Error("resting tier not written", "event", "guest_resting_fail", "project_id", p.ID.String(), "tier", tier, "err", err.Error())
+		}
+	}
+	s.log.Info("machine resting", "event", "guest_resting", "project_id", p.ID.String(), "resting", true, "tier", tier, "reason", e.Reason)
 }
 
-// OnHello reconciles the marker from the host's own view of its guests,
-// so an api or hostd restart, or a lost event, does not leave a machine
-// marked resting when it runs or running when it rests. hostd reads its
-// bbolt state and the hypervisor's vm.info at start, so every Hello
-// carries the truth.
+// OnHello reconciles the marker and tier from the host's own view of its
+// guests, so an api or hostd restart, a lost event, or a failed thaw does
+// not leave a machine marked resting when it runs, running when it rests,
+// or paused when hostd holds it frozen (DECISIONS I-818, I-2098).
 func (s *Service) OnHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hello) {
 	for _, g := range h.Guests {
 		gid, err := uuid.Parse(g.GuestId)
@@ -759,18 +799,34 @@ func (s *Service) OnHello(ctx context.Context, hostID uuid.UUID, h *hostdv1.Hell
 			continue // not ours, or unknown: the engine's reconcile logs it
 		}
 		resting := g.RestingAt != 0
-		if resting == (p.RestingSince != nil) {
-			continue
-		}
 		if !resting {
-			s.log.Info("resting marker cleared from Hello", "event", "guest_resting", "project_id", p.ID.String(), "resting", false)
-			s.clear(ctx, p.ID)
+			if p.RestingSince != nil || p.RestingTier != nil {
+				s.log.Info("resting marker cleared from Hello", "event", "guest_resting", "project_id", p.ID.String(), "resting", false)
+				s.clear(ctx, p.ID)
+			}
 			continue
 		}
-		if err := s.mark(ctx, p.ID, time.Unix(g.RestingAt, 0).UTC()); err != nil {
-			s.log.Error("resting marker not written", "event", "guest_resting_fail", "project_id", p.ID.String(), "err", err.Error())
-			continue
+		since := time.Unix(g.RestingAt, 0).UTC()
+		if p.RestingSince == nil {
+			if err := s.mark(ctx, p.ID, since); err != nil {
+				s.log.Error("resting marker not written", "event", "guest_resting_fail", "project_id", p.ID.String(), "err", err.Error())
+				continue
+			}
+			s.log.Info("resting marker written from Hello", "event", "guest_resting", "project_id", p.ID.String(), "resting", true)
+		} else {
+			since = *p.RestingSince
 		}
-		s.log.Info("resting marker written from Hello", "event", "guest_resting", "project_id", p.ID.String(), "resting", true)
+		if tier := g.GetRestingTier(); tier == "paused" || tier == "frozen" {
+			tierAt := s.Now().UTC()
+			if tierAt.Before(since) {
+				tierAt = since
+			}
+			wrote, err := s.setTier(ctx, p.ID, tier, tierAt)
+			if err != nil {
+				s.log.Error("resting tier not written from Hello", "event", "guest_resting_fail", "project_id", p.ID.String(), "tier", tier, "err", err.Error())
+			} else if wrote {
+				s.log.Info("resting tier reconciled from Hello", "event", "guest_resting", "project_id", p.ID.String(), "tier", tier)
+			}
+		}
 	}
 }

@@ -1,0 +1,505 @@
+import type { AttachmentRef, ThreadDetail, ThreadSummary, ToolStep, Turn } from './types';
+
+const STORAGE_KEY = 'repose.ws.threadCache.v1';
+const CACHE_VERSION = 1;
+const MAX_MEMORY_THREADS = 24;
+const MAX_MEMORY_BYTES = 10 * 1024 * 1024; // 10 MiB soft budget
+const MAX_CACHED_MACHINES = 32;
+const MAX_SUMMARIES_PER_MACHINE = 50;
+const MAX_PERSISTED_PREVIEWS = 12;
+const SUMMARY_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+const PREVIEW_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const MAX_PREVIEW_TURNS = 16;
+const MAX_PREVIEW_TEXT_CHARS = 8000;
+const MAX_PREVIEW_STEP_OUTPUT_CHARS = 500;
+
+interface MemoryEntry {
+	detail: ThreadDetail;
+	cachedAt: number;
+	approxBytes: number;
+}
+
+interface PersistedMachineBucket {
+	updatedAt: number;
+	threads: ThreadSummary[];
+}
+
+interface PersistedPreviewEntry {
+	cachedAt: number;
+	detail: ThreadDetail;
+}
+
+interface PersistedCacheEnvelope {
+	version: number;
+	summariesByMachine: Record<string, PersistedMachineBucket>;
+	previews: Record<string, PersistedPreviewEntry>;
+}
+
+export interface CachedThreadLookup {
+	detail: ThreadDetail;
+	cachedAt: number;
+	source: 'memory' | 'storage';
+}
+
+function hasStorage(): boolean {
+	return typeof window !== 'undefined' && typeof localStorage !== 'undefined';
+}
+
+function cacheKey(machine: string, threadId: string): string {
+	return `${machine}::${threadId}`;
+}
+
+function approxDetailBytes(detail: ThreadDetail): number {
+	let bytes = 512 + (detail.title?.length ?? 0) * 2;
+	for (const t of detail.turns ?? []) {
+		bytes += 256 + (t.prompt?.length ?? 0) * 2 + (t.assistant_md?.length ?? 0) * 2;
+		for (const s of t.steps ?? []) {
+			bytes +=
+				128 +
+				(s.output?.length ?? 0) * 2 +
+				(s.detail?.length ?? 0) * 2 +
+				(s.old_string?.length ?? 0) * 2 +
+				(s.new_string?.length ?? 0) * 2;
+		}
+	}
+	return bytes;
+}
+
+function clipText(text: string | undefined, max: number): string {
+	if (!text) return '';
+	return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function compactAttachment(att: AttachmentRef): AttachmentRef {
+	const safePreview =
+		att.preview_url && !att.preview_url.startsWith('data:') && !att.preview_url.startsWith('blob:')
+			? att.preview_url
+			: undefined;
+	const safeUrl =
+		att.url && !att.url.startsWith('data:') && !att.url.startsWith('blob:')
+			? att.url
+			: undefined;
+	return {
+		id: att.id,
+		name: att.name,
+		kind: att.kind,
+		mime: att.mime,
+		size: att.size ?? att.size_bytes,
+		size_bytes: att.size_bytes ?? att.size,
+		is_image: att.is_image,
+		preview_url: safePreview,
+		url: safeUrl,
+		width: att.width,
+		height: att.height
+	};
+}
+
+function compactStep(step: ToolStep): ToolStep {
+	return {
+		...step,
+		detail: step.detail ? clipText(step.detail, MAX_PREVIEW_STEP_OUTPUT_CHARS) : undefined,
+		output: step.output ? clipText(step.output, MAX_PREVIEW_STEP_OUTPUT_CHARS) : undefined,
+		old_string: step.old_string ? clipText(step.old_string, 400) : undefined,
+		new_string: step.new_string ? clipText(step.new_string, 400) : undefined,
+		substeps: Array.isArray(step.substeps) ? step.substeps.slice(0, 8).map(compactStep) : undefined
+	};
+}
+
+function compactTurn(turn: Turn): Turn {
+	return {
+		...turn,
+		streaming: false,
+		prompt: clipText(turn.prompt, MAX_PREVIEW_TEXT_CHARS),
+		assistant_md: clipText(turn.assistant_md, MAX_PREVIEW_TEXT_CHARS),
+		steps: Array.isArray(turn.steps) ? turn.steps.slice(0, 20).map(compactStep) : [],
+		blocks: Array.isArray(turn.blocks)
+			? turn.blocks.slice(0, 30).map((b) =>
+					b.kind === 'text' && b.text ? { ...b, text: clipText(b.text, MAX_PREVIEW_TEXT_CHARS) } : b
+				)
+			: undefined,
+		attachments: Array.isArray(turn.attachments)
+			? turn.attachments.map(compactAttachment)
+			: undefined
+	};
+}
+
+function compactDetailForStorage(detail: ThreadDetail): ThreadDetail {
+	const turns = Array.isArray(detail.turns) ? detail.turns : [];
+	const slicedTurns =
+		turns.length > MAX_PREVIEW_TURNS ? turns.slice(turns.length - MAX_PREVIEW_TURNS) : turns;
+	return {
+		...detail,
+		status: detail.status === 'working' ? 'idle' : detail.status,
+		bucket: detail.bucket === 'active' ? 'ready' : detail.bucket,
+		turns: slicedTurns.map(compactTurn),
+		queue: [],
+		pending_approvals: []
+	};
+}
+
+function capSummaries(threads: readonly ThreadSummary[]): ThreadSummary[] {
+	if (threads.length <= MAX_SUMMARIES_PER_MACHINE) {
+		return [...threads];
+	}
+	const sorted = [...threads].sort((a, b) => {
+		if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+		return (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0);
+	});
+	return sorted.slice(0, MAX_SUMMARIES_PER_MACHINE);
+}
+
+/**
+ * Normalizes cached summaries for a resting (paused/frozen) machine so stale
+ * in-flight `working` spinners never spin indefinitely while the VM is asleep.
+ */
+export function normalizeRestingSummary(summary: ThreadSummary): ThreadSummary {
+	if (summary.status !== 'working' && summary.bucket !== 'active') {
+		return summary;
+	}
+	return {
+		...summary,
+		status: 'idle',
+		bucket: summary.settled ? 'settled' : 'ready',
+		status_line: undefined
+	};
+}
+
+/**
+ * Fast equality check used after silent background revalidation so unchanged
+ * threads do not trigger redundant reactive DOM updates.
+ */
+export function isThreadDetailEquivalent(
+	a: ThreadDetail | undefined,
+	b: ThreadDetail | undefined
+): boolean {
+	if (a === b) return true;
+	if (!a || !b) return false;
+	if (
+		a.id !== b.id ||
+		a.machine !== b.machine ||
+		a.title !== b.title ||
+		a.status !== b.status ||
+		a.bucket !== b.bucket ||
+		a.status_line !== b.status_line ||
+		a.updated_at !== b.updated_at ||
+		a.pinned !== b.pinned ||
+		a.settled !== b.settled ||
+		a.agent !== b.agent ||
+		a.model !== b.model ||
+		a.effort !== b.effort ||
+		a.access_mode !== b.access_mode ||
+		a.worktree !== b.worktree ||
+		a.branch !== b.branch ||
+		a.turn_count !== b.turn_count ||
+		a.turns.length !== b.turns.length ||
+		a.queue.length !== b.queue.length ||
+		a.pending_approvals.length !== b.pending_approvals.length
+	) {
+		return false;
+	}
+	const lastA = a.turns[a.turns.length - 1];
+	const lastB = b.turns[b.turns.length - 1];
+	if (lastA && lastB) {
+		if (
+			lastA.id !== lastB.id ||
+			Boolean(lastA.streaming) !== Boolean(lastB.streaming) ||
+			(lastA.assistant_md?.length ?? 0) !== (lastB.assistant_md?.length ?? 0) ||
+			(lastA.steps?.length ?? 0) !== (lastB.steps?.length ?? 0) ||
+			(lastA.system_note ?? '') !== (lastB.system_note ?? '') ||
+			lastA.duration_ms !== lastB.duration_ms
+		) {
+			return false;
+		}
+	}
+	return true;
+}
+
+export class WorkspaceThreadCache {
+	#memory = new Map<string, MemoryEntry>();
+	#memoryBytes = 0;
+	#summariesByMachine = new Map<string, PersistedMachineBucket>();
+	#previews = new Map<string, PersistedPreviewEntry>();
+	#hydrated = false;
+	#persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+	hydrate(): void {
+		if (this.#hydrated) return;
+		this.#hydrated = true;
+		if (!hasStorage()) return;
+		try {
+			const raw = localStorage.getItem(STORAGE_KEY);
+			if (!raw) return;
+			const parsed = JSON.parse(raw) as Partial<PersistedCacheEnvelope> | null;
+			if (!parsed || parsed.version !== CACHE_VERSION) return;
+			const now = Date.now();
+			if (parsed.summariesByMachine && typeof parsed.summariesByMachine === 'object') {
+				for (const [slug, bucket] of Object.entries(parsed.summariesByMachine)) {
+					if (!slug || !bucket || !Array.isArray(bucket.threads)) continue;
+					const updatedAt = typeof bucket.updatedAt === 'number' ? bucket.updatedAt : now;
+					if (now - updatedAt > SUMMARY_TTL_MS) continue;
+					this.#summariesByMachine.set(slug, {
+						updatedAt,
+						threads: capSummaries(bucket.threads)
+					});
+				}
+			}
+			if (parsed.previews && typeof parsed.previews === 'object') {
+				for (const [key, entry] of Object.entries(parsed.previews)) {
+					if (!key || !entry || !entry.detail || typeof entry.detail.id !== 'string') continue;
+					const cachedAt = typeof entry.cachedAt === 'number' ? entry.cachedAt : now;
+					if (now - cachedAt > PREVIEW_TTL_MS) continue;
+					this.#previews.set(key, { cachedAt, detail: entry.detail });
+				}
+			}
+		} catch {
+			// Ignore corrupt storage or privacy mode errors.
+		}
+	}
+
+	getMachineSummaries(machine: string, opts?: { resting?: boolean }): ThreadSummary[] {
+		this.hydrate();
+		const bucket = this.#summariesByMachine.get(machine);
+		if (!bucket) return [];
+		return opts?.resting ? bucket.threads.map(normalizeRestingSummary) : [...bucket.threads];
+	}
+
+	getAllCachedSummaries(restingSlugs?: ReadonlySet<string>): ThreadSummary[] {
+		this.hydrate();
+		const out: ThreadSummary[] = [];
+		for (const [slug, bucket] of this.#summariesByMachine.entries()) {
+			const isResting = Boolean(restingSlugs?.has(slug));
+			for (const t of bucket.threads) {
+				out.push(isResting ? normalizeRestingSummary(t) : t);
+			}
+		}
+		return out;
+	}
+
+	replaceMachineSummaries(machine: string, threads: readonly ThreadSummary[]): void {
+		if (!machine) return;
+		this.hydrate();
+		const mine = capSummaries(threads.filter((t) => t.machine === machine));
+		if (mine.length === 0) {
+			this.#summariesByMachine.delete(machine);
+		} else {
+			this.#summariesByMachine.set(machine, {
+				updatedAt: Date.now(),
+				threads: mine
+			});
+		}
+		// Reconcile cached details/previews for threads removed on the guest.
+		const liveIds = new Set(mine.map((t) => t.id));
+		const prefix = `${machine}::`;
+		for (const key of Array.from(this.#memory.keys())) {
+			if (key.startsWith(prefix) && !liveIds.has(key.slice(prefix.length))) {
+				this.#deleteMemoryKey(key);
+			}
+		}
+		for (const key of Array.from(this.#previews.keys())) {
+			if (key.startsWith(prefix) && !liveIds.has(key.slice(prefix.length))) {
+				this.#previews.delete(key);
+			}
+		}
+		this.#enforceMachineCap();
+		this.#schedulePersist();
+	}
+
+	upsertSummary(summary: ThreadSummary): void {
+		if (!summary.machine || !summary.id) return;
+		this.hydrate();
+		const existing = this.#summariesByMachine.get(summary.machine)?.threads ?? [];
+		const next = existing.filter((t) => t.id !== summary.id);
+		next.unshift(summary);
+		this.#summariesByMachine.set(summary.machine, {
+			updatedAt: Date.now(),
+			threads: capSummaries(next)
+		});
+		this.#enforceMachineCap();
+		this.#schedulePersist();
+	}
+
+	removeThread(machine: string, threadId: string): void {
+		if (!machine || !threadId) return;
+		this.hydrate();
+		const key = cacheKey(machine, threadId);
+		this.#deleteMemoryKey(key);
+		this.#previews.delete(key);
+		const bucket = this.#summariesByMachine.get(machine);
+		if (bucket) {
+			const next = bucket.threads.filter((t) => t.id !== threadId);
+			if (next.length === 0) {
+				this.#summariesByMachine.delete(machine);
+			} else {
+				this.#summariesByMachine.set(machine, { updatedAt: Date.now(), threads: next });
+			}
+		}
+		this.#schedulePersist();
+	}
+
+	pruneMachines(validSlugs: ReadonlySet<string>): void {
+		this.hydrate();
+		let changed = false;
+		for (const slug of Array.from(this.#summariesByMachine.keys())) {
+			if (!validSlugs.has(slug)) {
+				this.#summariesByMachine.delete(slug);
+				changed = true;
+			}
+		}
+		for (const key of Array.from(this.#memory.keys())) {
+			const slug = key.split('::')[0];
+			if (slug && !validSlugs.has(slug)) {
+				this.#deleteMemoryKey(key);
+			}
+		}
+		for (const key of Array.from(this.#previews.keys())) {
+			const slug = key.split('::')[0];
+			if (slug && !validSlugs.has(slug)) {
+				this.#previews.delete(key);
+				changed = true;
+			}
+		}
+		if (changed) {
+			this.#schedulePersist();
+		}
+	}
+
+	getDetail(machine: string, threadId: string): CachedThreadLookup | undefined {
+		if (!machine || !threadId) return undefined;
+		this.hydrate();
+		const key = cacheKey(machine, threadId);
+		const mem = this.#memory.get(key);
+		if (mem) {
+			// Refresh LRU recency.
+			this.#memory.delete(key);
+			this.#memory.set(key, mem);
+			return { detail: mem.detail, cachedAt: mem.cachedAt, source: 'memory' };
+		}
+		const stored = this.#previews.get(key);
+		if (stored) {
+			return { detail: stored.detail, cachedAt: stored.cachedAt, source: 'storage' };
+		}
+		return undefined;
+	}
+
+	setDetail(detail: ThreadDetail, opts?: { persistPreview?: boolean }): void {
+		if (!detail.machine || !detail.id) return;
+		this.hydrate();
+		const key = cacheKey(detail.machine, detail.id);
+		const now = Date.now();
+		const bytes = approxDetailBytes(detail);
+
+		this.#deleteMemoryKey(key);
+		this.#memory.set(key, { detail, cachedAt: now, approxBytes: bytes });
+		this.#memoryBytes += bytes;
+		this.#enforceMemoryBudget(key);
+
+		if (opts?.persistPreview !== false) {
+			this.#previews.delete(key);
+			this.#previews.set(key, {
+				cachedAt: now,
+				detail: compactDetailForStorage(detail)
+			});
+			while (this.#previews.size > MAX_PERSISTED_PREVIEWS) {
+				const oldest = this.#previews.keys().next().value;
+				if (!oldest) break;
+				this.#previews.delete(oldest);
+			}
+			this.#schedulePersist();
+		}
+	}
+
+	flush(): void {
+		if (this.#persistTimer !== null) {
+			clearTimeout(this.#persistTimer);
+			this.#persistTimer = null;
+		}
+		if (!hasStorage() || !this.#hydrated) return;
+
+		const buildPayload = (includePreviews: boolean): PersistedCacheEnvelope => {
+			const summariesByMachine: Record<string, PersistedMachineBucket> = {};
+			for (const [slug, bucket] of this.#summariesByMachine.entries()) {
+				summariesByMachine[slug] = bucket;
+			}
+			const previews: Record<string, PersistedPreviewEntry> = {};
+			if (includePreviews) {
+				for (const [k, entry] of this.#previews.entries()) {
+					previews[k] = entry;
+				}
+			}
+			return { version: CACHE_VERSION, summariesByMachine, previews };
+		};
+
+		try {
+			localStorage.setItem(STORAGE_KEY, JSON.stringify(buildPayload(true)));
+		} catch {
+			// Quota exceeded: drop stored previews first so sidebar summaries survive.
+			try {
+				this.#previews.clear();
+				localStorage.setItem(STORAGE_KEY, JSON.stringify(buildPayload(false)));
+			} catch {
+				// Ignore privacy-mode or hard-quota errors.
+			}
+		}
+	}
+
+	clear(): void {
+		if (this.#persistTimer !== null) {
+			clearTimeout(this.#persistTimer);
+			this.#persistTimer = null;
+		}
+		this.#memory.clear();
+		this.#memoryBytes = 0;
+		this.#summariesByMachine.clear();
+		this.#previews.clear();
+		this.#hydrated = false;
+		if (hasStorage()) {
+			try {
+				localStorage.removeItem(STORAGE_KEY);
+			} catch {
+				// Ignore storage errors.
+			}
+		}
+	}
+
+	#deleteMemoryKey(key: string): void {
+		const prev = this.#memory.get(key);
+		if (prev) {
+			this.#memoryBytes = Math.max(0, this.#memoryBytes - prev.approxBytes);
+			this.#memory.delete(key);
+		}
+	}
+
+	#enforceMemoryBudget(keepKey: string): void {
+		for (const key of Array.from(this.#memory.keys())) {
+			if (this.#memory.size <= MAX_MEMORY_THREADS && this.#memoryBytes <= MAX_MEMORY_BYTES) {
+				break;
+			}
+			if (key === keepKey) continue;
+			this.#deleteMemoryKey(key);
+		}
+	}
+
+	#enforceMachineCap(): void {
+		if (this.#summariesByMachine.size <= MAX_CACHED_MACHINES) return;
+		const entries = Array.from(this.#summariesByMachine.entries()).sort(
+			(a, b) => a[1].updatedAt - b[1].updatedAt
+		);
+		const excess = entries.length - MAX_CACHED_MACHINES;
+		for (let i = 0; i < excess; i++) {
+			this.#summariesByMachine.delete(entries[i][0]);
+		}
+	}
+
+	#schedulePersist(): void {
+		if (!hasStorage()) return;
+		if (this.#persistTimer !== null) {
+			clearTimeout(this.#persistTimer);
+		}
+		this.#persistTimer = setTimeout(() => {
+			this.#persistTimer = null;
+			this.flush();
+		}, 200);
+	}
+}
+
+export const workspaceThreadCache = new WorkspaceThreadCache();

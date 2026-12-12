@@ -157,30 +157,32 @@
 	</div>
 {:else}
 	<section class="approval-card" aria-label={title}>
-		<div class="approval-head">
-			<span class="approval-badge">
-				<Icons name={approval.kind === 'tool_exec' ? 'terminal' : 'key'} size={14} />
-				<span>{title}</span>
-			</span>
-			{#if scopeChip}
-				<span class="approval-scope ws-mono">{scopeChip}</span>
+		<div class="approval-body">
+			<div class="approval-head">
+				<span class="approval-badge">
+					<Icons name={approval.kind === 'tool_exec' ? 'terminal' : 'key'} size={14} />
+					<span>{title}</span>
+				</span>
+				{#if scopeChip}
+					<span class="approval-scope ws-mono">{scopeChip}</span>
+				{/if}
+				{#if approval.confirm_web_only}
+					<span class="approval-note">Web confirmation required</span>
+				{/if}
+			</div>
+
+			{#if showScopeDescription && approval.scope_description}
+				<p class="approval-desc">{approval.scope_description}</p>
 			{/if}
-			{#if approval.confirm_web_only}
-				<span class="approval-note">Web confirmation required</span>
+
+			{#if approval.command}
+				<pre class="approval-cmd ws-mono ws-scroll">{approval.command}</pre>
+			{/if}
+
+			{#if showReason && approval.reason}
+				<p class="approval-reason">{approval.reason}</p>
 			{/if}
 		</div>
-
-		{#if showScopeDescription && approval.scope_description}
-			<p class="approval-desc">{approval.scope_description}</p>
-		{/if}
-
-		{#if approval.command}
-			<pre class="approval-cmd ws-mono ws-scroll">{approval.command}</pre>
-		{/if}
-
-		{#if showReason && approval.reason}
-			<p class="approval-reason">{approval.reason}</p>
-		{/if}
 
 		<div class="approval-actions">
 			{#if approval.kind === 'connector_grant'}
@@ -278,21 +280,28 @@
 		position: relative;
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
-		padding: 14px 14px 14px 18px;
+		gap: 10px;
+		padding: 14px;
 		border: 1px solid var(--ws-approval-border);
 		border-radius: var(--ws-radius-md);
 		background: var(--ws-approval-bg);
 		box-shadow: var(--ws-elevated-shadow);
 	}
-	.approval-card::before {
+	.approval-body {
+		position: relative;
+		display: flex;
+		flex-direction: column;
+		gap: 7px;
+		padding-left: 10px;
+	}
+	.approval-body::before {
 		content: '';
 		position: absolute;
-		left: 6px;
-		top: 10px;
-		bottom: 10px;
+		left: 0;
+		top: 2px;
+		bottom: 2px;
 		width: 2px;
-		border-radius: 2px;
+		border-radius: 999px;
 		background: var(--hk-warn-dot);
 	}
 
@@ -374,7 +383,7 @@
 		padding: 2px;
 		gap: 2px;
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-track-bg);
+		background: var(--ws-seg-track-bg);
 	}
 
 	.dur-btn {
@@ -393,7 +402,7 @@
 		color: var(--ws-ink);
 	}
 	.dur-btn.is-selected {
-		background: var(--ws-elevated-bg);
+		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
 		box-shadow: var(--ws-seg-shadow);
 	}
@@ -465,8 +474,10 @@
 	}
 
 	.kbd-invert {
-		background: transparent;
-		border-color: color-mix(in srgb, var(--hk-invert-text) 28%, transparent);
+		border: 0;
+		border-radius: 4px;
+		padding: 0 5px;
+		background: color-mix(in srgb, var(--hk-invert-text) 14%, transparent);
 		color: var(--hk-invert-text);
 	}
 

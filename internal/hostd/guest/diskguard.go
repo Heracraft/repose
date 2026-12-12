@@ -213,8 +213,10 @@ func (m *Manager) recordDisks(ctx context.Context, now time.Time, poolUsed uint6
 		} else if _, b, err := m.d.LVM.VolumeStats(ctx, VolumeName(g.GuestID)); err == nil {
 			used[g.GuestID] = b
 		}
-		if b, ok := m.cgroupWritten(ctx, g.GuestID); ok {
-			wrote[g.GuestID] = b
+		if !m.restSaved(g) {
+			if b, ok := m.cgroupWritten(ctx, g.GuestID); ok {
+				wrote[g.GuestID] = b
+			}
 		}
 	}
 	o := &m.owned
@@ -330,7 +332,7 @@ func (m *Manager) markDiskFault(ctx context.Context) {
 		return
 	}
 	for _, g := range gs {
-		if g.State != StateRunning || g.DiskFault {
+		if g.State != StateRunning || g.DiskFault || m.restSaved(g) {
 			continue
 		}
 		g.DiskFault = true

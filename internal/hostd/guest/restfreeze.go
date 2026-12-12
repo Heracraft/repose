@@ -253,6 +253,7 @@ func (m *Manager) freezeRest(ctx context.Context, g *state.Guest, sock string) b
 	m.countFreeze("frozen")
 	m.log(g).Info("guest frozen", "event", "guest_resting", "save_ms", saved.Sub(t0).Milliseconds(),
 		"total_ms", m.d.Now().Sub(t0).Milliseconds(), "image_bytes", rec.ImageBytes)
+	m.emitRestTier(g, TierFrozen, "frozen")
 	return true
 }
 

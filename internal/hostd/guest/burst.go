@@ -119,6 +119,13 @@ func (m *Manager) SetBurstAllowed(guestID string, allowed bool) {
 	m.burst.allowed[guestID] = allowed
 	m.burst.mu.Unlock()
 	if g, err := m.d.State.GetGuest(guestID); err == nil && g != nil && g.State == StateRunning {
+		if m.restSaved(g) {
+			// A frozen guest has no hypervisor or cgroup until its thaw
+			// (DECISIONS I-1818, I-2098); the permission is stored above
+			// and the first tick after the thaw applies it.
+			m.forgetBurstUsage(guestID)
+			return
+		}
 		m.writeBurstCap(guestID, m.burstCapFor(g))
 	}
 }
@@ -190,7 +197,7 @@ func (m *Manager) BurstResetAll(ctx context.Context) {
 	}
 	n := 0
 	for _, g := range gs {
-		if g.State != StateRunning {
+		if g.State != StateRunning || m.restSaved(g) {
 			continue
 		}
 		if m.writeBurstCap(g.GuestID, m.burstCapFor(g)) {

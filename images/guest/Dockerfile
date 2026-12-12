@@ -136,6 +136,10 @@ RUN cp -r /usr/share/novnc/core /usr/share/novnc/vendor /usr/local/share/repose/
 
 COPY --from=nixbase --chmod=0644 remote-control.sh /usr/local/libexec/repose/remote-control.sh
 COPY rootfs/ /
+# Ubuntu 24.04's ncurses-term predates Ghostty (DECISIONS I-512, I-2102):
+# compile xterm-ghostty and its ghostty alias into /usr/share/terminfo.
+COPY terminfo/ghostty.terminfo /tmp/ghostty.terminfo
+RUN tic -x -o /usr/share/terminfo /tmp/ghostty.terminfo && rm -f /tmp/ghostty.terminfo
 COPY agent-guide.md /usr/local/share/repose/agent-guide.md
 COPY scripts/configure.sh /tmp/configure.sh
 RUN bash /tmp/configure.sh "${BASE_VERSION}" "${GIT_SHA}" && rm /tmp/configure.sh

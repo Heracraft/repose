@@ -3,8 +3,8 @@
 /* ==========================================================================
    Repose Unified Workspace — Visual System
    Scoped to .ws-root so marketing/dashboard routes remain untouched.
-   Strict 5-step type scale: 11px, 12px, 13px, 14px, 17px
-   Strict 3-step radius: 6px, 10px, 14px (+ 999px strictly for dots/switches)
+   Strict 5-step type scale: 11px, 12px, 13px, 14px, 16px
+   Strict 3-step radius: 6px, 10px, 12px (+ 999px strictly for dots/switches)
    Strict 3-step surface elevation in both Light and Dark themes.
    ========================================================================== */
 
@@ -48,11 +48,13 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 /* ---------- Light Tokens (Default — Cool-Crisp Alabaster + Pure White) ---------- */
 
 .ws-root {
+	color-scheme: light;
+
 	/* Layout geometry */
 	--ws-header-h: 48px;
 	--ws-mobile-header-h: 52px;
 	--ws-mobile-nav-h: 56px;
-	--ws-rail-w: 240px;
+	--ws-rail-w: 264px;
 	--ws-prose-max: 720px;
 
 	/* 5-step Type Scale (rem so workspace matches the dashboard's root scale) */
@@ -69,14 +71,21 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-radius-pill: 999px;
 
 	/* Cool-Crisp Alabaster + Luminous White Surfaces (Light) */
+	--ws-bg: #ffffff;
 	--ws-rail-bg: #f7f8fa;
 	--ws-chrome-bg: #f7f8fa;
 	--ws-canvas-bg: #ffffff;
 	--ws-elevated-bg: #ffffff;
+	--ws-invert-bg: #111113;
+	--ws-invert-ink: #ffffff;
 	--ws-surface-subtle: #f2f4f7;
 	--ws-surface-muted: #f2f4f7;
 	--ws-panel-card-bg: #ffffff;
 	--ws-track-bg: #f2f4f7;
+	--ws-seg-track-bg: #f2f4f7;
+	--ws-seg-thumb-bg: #ffffff;
+	--ws-seg-thumb-border: rgba(17, 17, 19, 0.06);
+	--ws-selected-row-bg: #f2f4f7;
 	--ws-user-bg: #f2f4f7;
 	--ws-pop-bg: #ffffff;
 	--ws-term-bg: #f7f8fa;
@@ -118,7 +127,7 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 	/* Explicit Disabled CTA & Verified Attention Badge Tokens (Light) */
 	--ws-btn-disabled-bg: #e5e7eb;
-	--ws-btn-disabled-ink: #646873;
+	--ws-btn-disabled-ink: #4b5563;
 	--ws-badge-warn-bg: #fef3c7;
 	--ws-badge-warn-ink: #92400e;
 	--ws-badge-warn-border: rgba(146, 64, 14, 0.2);
@@ -130,7 +139,7 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-modal-thumb-border: rgba(17, 17, 19, 0.08);
 	--ws-switch-off-bg: rgba(17, 17, 19, 0.12);
 	--ws-switch-off-border: transparent;
-	--ws-switch-on-bg: #111113;
+	--ws-switch-on-bg: #27272a;
 	--ws-switch-thumb-off: #ffffff;
 	--ws-switch-thumb-on: #ffffff;
 	--ws-switch-thumb-shadow: 0 1px 2px rgba(17, 17, 19, 0.22);
@@ -177,13 +186,13 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--hk-err-wash: #fef2f2;
 	--hk-on-err: #ffffff;
 
-	/* Inline code-diff washes (used only inside expanded edit steps) */
-	--ws-diff-add-bg: rgb(16 185 129 / 0.1);
-	--ws-diff-add-word: rgb(16 185 129 / 0.22);
-	--ws-diff-add-ink: #047857;
-	--ws-diff-del-bg: rgb(220 38 38 / 0.09);
-	--ws-diff-del-word: rgb(220 38 38 / 0.2);
-	--ws-diff-del-ink: #b91c1c;
+	/* Inline code-diff washes (strict monochrome + muted red — zero green) */
+	--ws-diff-add-bg: rgba(17, 17, 19, 0.05);
+	--ws-diff-add-word: rgba(17, 17, 19, 0.12);
+	--ws-diff-add-ink: var(--ws-ink-2);
+	--ws-diff-del-bg: rgb(220 38 38 / 0.08);
+	--ws-diff-del-word: rgb(220 38 38 / 0.16);
+	--ws-diff-del-ink: var(--ws-ink-3);
 
 	/* Light-surface syntax tokens for inline diffs */
 	--ws-syn-text: #111113;
@@ -194,7 +203,7 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-syn-punct: #646873;
 	--ws-syn-string: #1d4ed8;
 	--ws-syn-number: #92400e;
-	--ws-syn-add: #047857;
+	--ws-syn-add: var(--ws-ink-2);
 	--ws-syn-del: #b91c1c;
 
 	/* Custom thin scrollbars */
@@ -225,14 +234,23 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 @media (prefers-color-scheme: dark) {
 	:root:not(.light):not([data-theme='light']) .ws-root {
+		color-scheme: dark;
+
+		--ws-bg: #09090b;
 		--ws-rail-bg: #0b0b0e;
 		--ws-chrome-bg: #0b0b0e;
 		--ws-canvas-bg: #111115;
 		--ws-elevated-bg: #18181d;
+		--ws-invert-bg: #f4f4f5;
+		--ws-invert-ink: #09090b;
 		--ws-surface-subtle: #18181d;
 		--ws-surface-muted: #16161b;
 		--ws-panel-card-bg: #111115;
-		--ws-track-bg: rgb(255 255 255 / 0.05);
+		--ws-track-bg: rgb(0 0 0 / 0.34);
+		--ws-seg-track-bg: rgb(0 0 0 / 0.34);
+		--ws-seg-thumb-bg: #272730;
+		--ws-seg-thumb-border: rgba(255, 255, 255, 0.1);
+		--ws-selected-row-bg: rgba(255, 255, 255, 0.08);
 		--ws-user-bg: #1c1c23;
 		--ws-pop-bg: #1c1c22;
 		--ws-term-bg: #0e0e11;
@@ -244,7 +262,9 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		--ws-selected-rail-shadow: none;
 
 		--ws-elevated-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
-		--ws-seg-shadow: 0 1px 2px rgb(0 0 0 / 0.36);
+		--ws-seg-shadow:
+			inset 0 0 0 1px rgba(255, 255, 255, 0.1),
+			0 1px 2px rgb(0 0 0 / 0.42);
 		--ws-composer-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
 		--ws-pop-shadow:
 			0 10px 32px rgb(0 0 0 / 0.45),
@@ -263,8 +283,8 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		--ws-inline-code-bg: rgb(255 255 255 / 0.08);
 		--ws-inline-code-ink: #f4f4f5;
 
-		--ws-btn-disabled-bg: rgba(255, 255, 255, 0.08);
-		--ws-btn-disabled-ink: #5f5f68;
+		--ws-btn-disabled-bg: #27272e;
+		--ws-btn-disabled-ink: #a1a1aa;
 		--ws-badge-warn-bg: #f59e0b;
 		--ws-badge-warn-ink: #09090b;
 		--ws-badge-warn-border: transparent;
@@ -274,12 +294,12 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		--ws-modal-track-bg: #111115;
 		--ws-modal-thumb-bg: #26262e;
 		--ws-modal-thumb-border: var(--ws-border-strong);
-		--ws-switch-off-bg: rgba(255, 255, 255, 0.14);
-		--ws-switch-off-border: transparent;
-		--ws-switch-on-bg: #f4f4f5;
+		--ws-switch-off-bg: rgba(255, 255, 255, 0.12);
+		--ws-switch-off-border: rgba(255, 255, 255, 0.08);
+		--ws-switch-on-bg: rgba(255, 255, 255, 0.28);
 		--ws-switch-thumb-off: #a1a1aa;
-		--ws-switch-thumb-on: #09090b;
-		--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+		--ws-switch-thumb-on: #ffffff;
+		--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.38);
 
 		--hk-bg: #0b0b0e;
 		--hk-surface: #18181d;
@@ -319,12 +339,12 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		--hk-err-wash: rgb(248 113 113 / 0.12);
 		--hk-on-err: #09090b;
 
-		--ws-diff-add-bg: rgb(16 185 129 / 0.12);
-		--ws-diff-add-word: rgb(16 185 129 / 0.28);
-		--ws-diff-add-ink: #6ee7b7;
-		--ws-diff-del-bg: rgb(239 68 68 / 0.13);
-		--ws-diff-del-word: rgb(239 68 68 / 0.28);
-		--ws-diff-del-ink: #fca5a5;
+		--ws-diff-add-bg: rgba(255, 255, 255, 0.06);
+		--ws-diff-add-word: rgba(255, 255, 255, 0.14);
+		--ws-diff-add-ink: var(--ws-ink-2);
+		--ws-diff-del-bg: rgb(239 68 68 / 0.12);
+		--ws-diff-del-word: rgb(239 68 68 / 0.24);
+		--ws-diff-del-ink: var(--ws-ink-3);
 		--ws-syn-text: var(--hk-code-text, #e4e4e7);
 		--ws-syn-comment: var(--hk-code-comment, #8b8b94);
 		--ws-syn-keyword: var(--hk-code-keyword, #a1a1aa);
@@ -333,8 +353,8 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		--ws-syn-punct: var(--hk-code-punct, #a1a1aa);
 		--ws-syn-string: var(--hk-code-string, #93c5fd);
 		--ws-syn-number: var(--hk-code-number, #fcd34d);
-		--ws-syn-add: var(--hk-code-ok, #6ee7b7);
-		--ws-syn-del: var(--hk-code-5xx, #fca5a5);
+		--ws-syn-add: var(--ws-ink-2);
+		--ws-syn-del: #f87171;
 		--ws-scroll-thumb: rgb(244 244 245 / 0.14);
 		--ws-scroll-thumb-hover: rgb(244 244 245 / 0.26);
 	}
@@ -342,14 +362,23 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 :root[data-theme='dark'] .ws-root,
 :root.dark .ws-root {
+	color-scheme: dark;
+
+	--ws-bg: #09090b;
 	--ws-rail-bg: #0b0b0e;
 	--ws-chrome-bg: #0b0b0e;
 	--ws-canvas-bg: #111115;
 	--ws-elevated-bg: #18181d;
+	--ws-invert-bg: #f4f4f5;
+	--ws-invert-ink: #09090b;
 	--ws-surface-subtle: #18181d;
 	--ws-surface-muted: #16161b;
 	--ws-panel-card-bg: #111115;
-	--ws-track-bg: rgb(255 255 255 / 0.05);
+	--ws-track-bg: rgb(0 0 0 / 0.34);
+	--ws-seg-track-bg: rgb(0 0 0 / 0.34);
+	--ws-seg-thumb-bg: #272730;
+	--ws-seg-thumb-border: rgba(255, 255, 255, 0.1);
+	--ws-selected-row-bg: rgba(255, 255, 255, 0.08);
 	--ws-user-bg: #1c1c23;
 	--ws-pop-bg: #1c1c22;
 	--ws-term-bg: #0e0e11;
@@ -361,7 +390,9 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-selected-rail-shadow: none;
 
 	--ws-elevated-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
-	--ws-seg-shadow: 0 1px 2px rgb(0 0 0 / 0.36);
+	--ws-seg-shadow:
+		inset 0 0 0 1px rgba(255, 255, 255, 0.1),
+		0 1px 2px rgb(0 0 0 / 0.42);
 	--ws-composer-shadow: 0 2px 12px rgb(0 0 0 / 0.24);
 	--ws-pop-shadow:
 		0 10px 32px rgb(0 0 0 / 0.45),
@@ -380,8 +411,8 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-inline-code-bg: rgb(255 255 255 / 0.08);
 	--ws-inline-code-ink: #f4f4f5;
 
-	--ws-btn-disabled-bg: rgba(255, 255, 255, 0.08);
-	--ws-btn-disabled-ink: #5f5f68;
+	--ws-btn-disabled-bg: #27272e;
+	--ws-btn-disabled-ink: #a1a1aa;
 	--ws-badge-warn-bg: #f59e0b;
 	--ws-badge-warn-ink: #09090b;
 	--ws-badge-warn-border: transparent;
@@ -391,12 +422,12 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-modal-track-bg: #111115;
 	--ws-modal-thumb-bg: #26262e;
 	--ws-modal-thumb-border: var(--ws-border-strong);
-	--ws-switch-off-bg: rgba(255, 255, 255, 0.14);
-	--ws-switch-off-border: transparent;
-	--ws-switch-on-bg: #f4f4f5;
+	--ws-switch-off-bg: rgba(255, 255, 255, 0.12);
+	--ws-switch-off-border: rgba(255, 255, 255, 0.08);
+	--ws-switch-on-bg: rgba(255, 255, 255, 0.28);
 	--ws-switch-thumb-off: #a1a1aa;
-	--ws-switch-thumb-on: #09090b;
-	--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+	--ws-switch-thumb-on: #ffffff;
+	--ws-switch-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.38);
 
 	--hk-bg: #0b0b0e;
 	--hk-surface: #18181d;
@@ -436,12 +467,12 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--hk-err-wash: rgb(248 113 113 / 0.12);
 	--hk-on-err: #09090b;
 
-	--ws-diff-add-bg: rgb(16 185 129 / 0.12);
-	--ws-diff-add-word: rgb(16 185 129 / 0.28);
-	--ws-diff-add-ink: #6ee7b7;
-	--ws-diff-del-bg: rgb(239 68 68 / 0.13);
-	--ws-diff-del-word: rgb(239 68 68 / 0.28);
-	--ws-diff-del-ink: #fca5a5;
+	--ws-diff-add-bg: rgba(255, 255, 255, 0.06);
+	--ws-diff-add-word: rgba(255, 255, 255, 0.14);
+	--ws-diff-add-ink: var(--ws-ink-2);
+	--ws-diff-del-bg: rgb(239 68 68 / 0.12);
+	--ws-diff-del-word: rgb(239 68 68 / 0.24);
+	--ws-diff-del-ink: var(--ws-ink-3);
 	--ws-syn-text: var(--hk-code-text, #e4e4e7);
 	--ws-syn-comment: var(--hk-code-comment, #8b8b94);
 	--ws-syn-keyword: var(--hk-code-keyword, #a1a1aa);
@@ -450,8 +481,8 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-syn-punct: var(--hk-code-punct, #a1a1aa);
 	--ws-syn-string: var(--hk-code-string, #93c5fd);
 	--ws-syn-number: var(--hk-code-number, #fcd34d);
-	--ws-syn-add: var(--hk-code-ok, #6ee7b7);
-	--ws-syn-del: var(--hk-code-5xx, #fca5a5);
+	--ws-syn-add: var(--ws-ink-2);
+	--ws-syn-del: #f87171;
 	--ws-scroll-thumb: rgb(244 244 245 / 0.14);
 	--ws-scroll-thumb-hover: rgb(244 244 245 / 0.26);
 }
@@ -723,7 +754,7 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 .ws-root .ws-code-block .hljs-addition,
 .ws-root pre.hljs .hljs-addition {
-	color: var(--hk-code-ok);
+	color: var(--hk-code-text);
 	background: var(--ws-diff-add-bg);
 }
 
@@ -1006,8 +1037,8 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 .ws-root .ws-dot-ok {
 	display: inline-block;
-	width: 6px;
-	height: 6px;
+	width: 7px;
+	height: 7px;
 	border-radius: 999px;
 	background: var(--ws-ink);
 	flex: none;
@@ -1024,11 +1055,11 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 .ws-root .ws-dot-paused {
 	display: inline-block;
-	width: 6px;
-	height: 6px;
+	width: 7px;
+	height: 7px;
 	border-radius: 999px;
 	background: transparent;
-	border: 1.5px solid var(--ws-ink-3);
+	border: 1.5px solid var(--ws-ink-2);
 	box-sizing: border-box;
 	flex: none;
 }
@@ -1057,9 +1088,10 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	position: relative;
 	display: inline-flex;
 	align-items: center;
-	width: 34px;
-	height: 20px;
+	width: 30px;
+	height: 18px;
 	padding: 2px;
+	box-sizing: border-box;
 	border-radius: var(--ws-radius-pill);
 	background: var(--ws-switch-off-bg);
 	box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
@@ -1075,8 +1107,8 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 }
 
 .ws-root .ws-switch-thumb {
-	width: 16px;
-	height: 16px;
+	width: 14px;
+	height: 14px;
 	border-radius: var(--ws-radius-pill);
 	background: var(--ws-switch-thumb-off);
 	box-shadow: var(--ws-switch-thumb-shadow);
@@ -1088,7 +1120,7 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 .ws-root .ws-switch.is-on .ws-switch-thumb {
 	background: var(--ws-switch-thumb-on);
-	transform: translateX(14px);
+	transform: translateX(12px);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -1138,16 +1170,97 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	box-shadow: var(--ws-switch-thumb-shadow);
 }
 
-.ws-root .ws-dot-stopped,
+.ws-root .ws-dot-stopped {
+	display: inline-block;
+	width: 7px;
+	height: 7px;
+	border-radius: 2px;
+	background: transparent;
+	border: 1.5px solid var(--ws-ink-muted);
+	box-sizing: border-box;
+	flex: none;
+}
+
 .ws-root .hk-dot--idle {
 	display: inline-block;
-	width: 8px;
-	height: 8px;
+	width: 7px;
+	height: 7px;
 	border-radius: 999px;
 	background: transparent;
 	border: 1.5px solid var(--ws-ink-muted);
 	box-sizing: border-box;
 	flex: none;
+}
+
+/* Reusable scroll-fade masks: 14px bottom (preserves full AA contrast on visible rows), 28px right */
+.ws-root .ws-scroll-fade-b {
+	-webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
+	mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
+}
+
+.ws-root .ws-scroll-fade-r {
+	-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+	mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+
+/* Standardized mobile bottom-sheet grab handle (never squashed by flex-shrink) */
+.ws-root .ws-sheet-handle,
+.ws-root div.mob-sheet-handle,
+.ws-root div.ps-sheet-handle {
+	flex: none;
+	flex-shrink: 0;
+	width: 36px;
+	height: 4px;
+	min-height: 4px;
+	margin: 10px auto 2px;
+	border-radius: var(--ws-radius-pill);
+	background: var(--ws-border-hover);
+}
+
+/* Dark-mode elevated segmented thumbs & selected rows on dark sheets (never sink darker than tracks) */
+@media (prefers-color-scheme: dark) {
+	:root:not(.light):not([data-theme='light']) .ws-root .dur-btn.is-selected,
+	:root:not(.light):not([data-theme='light']) .ws-root .mi-dur-btn.is-selected,
+	:root:not(.light):not([data-theme='light']) .ws-root .mi-seg-btn.is-selected,
+	:root:not(.light):not([data-theme='light']) .ws-root .steer-btn.is-selected,
+	:root:not(.light):not([data-theme='light']) .ws-root .mp-effort-btn.is-selected,
+	:root:not(.light):not([data-theme='light']) .ws-root .mob-perm-btn.is-selected,
+	:root:not(.light):not([data-theme='light']) .ws-root .ws-vp-btn[aria-pressed='true'] {
+		background: var(--ws-seg-thumb-bg);
+		box-shadow: var(--ws-seg-shadow);
+	}
+	:root:not(.light):not([data-theme='light']) .ws-root .mob-opt-row.is-selected,
+	:root:not(.light):not([data-theme='light']) .ws-root .mp-row--mob.is-selected,
+	:root:not(.light):not([data-theme='light']) .ws-root .mp-row.is-selected {
+		background: var(--ws-selected-row-bg);
+	}
+}
+
+:root[data-theme='dark'] .ws-root .dur-btn.is-selected,
+:root.dark .ws-root .dur-btn.is-selected,
+:root[data-theme='dark'] .ws-root .mi-dur-btn.is-selected,
+:root.dark .ws-root .mi-dur-btn.is-selected,
+:root[data-theme='dark'] .ws-root .mi-seg-btn.is-selected,
+:root.dark .ws-root .mi-seg-btn.is-selected,
+:root[data-theme='dark'] .ws-root .steer-btn.is-selected,
+:root.dark .ws-root .steer-btn.is-selected,
+:root[data-theme='dark'] .ws-root .mp-effort-btn.is-selected,
+:root.dark .ws-root .mp-effort-btn.is-selected,
+:root[data-theme='dark'] .ws-root .mob-perm-btn.is-selected,
+:root.dark .ws-root .mob-perm-btn.is-selected,
+:root[data-theme='dark'] .ws-root .ws-vp-btn[aria-pressed='true'],
+:root.dark .ws-root .ws-vp-btn[aria-pressed='true'] {
+	background: var(--ws-seg-thumb-bg);
+	box-shadow: var(--ws-seg-shadow);
+}
+
+:root[data-theme='dark'] .ws-root .mob-opt-row.is-selected,
+:root.dark .ws-root .mob-opt-row.is-selected,
+:root[data-theme='dark'] .ws-root .mp-row--mob.is-selected,
+:root.dark .ws-root .mp-row--mob.is-selected,
+:root[data-theme='dark'] .ws-root .mp-row.is-selected,
+:root.dark .ws-root .mp-row.is-selected {
+	background: var(--ws-selected-row-bg);
 }
 
 /* Keep .hk-dot--ok and .hk-dot--live strictly monochrome inside workspace */

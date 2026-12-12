@@ -40,10 +40,12 @@
 	const selfPort =
 		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
 
+	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
+
 	const nonSelfPortCount = $derived(
-		selfPort
-			? workspaceStore.ports.filter((p) => p.port !== selfPort).length
-			: workspaceStore.ports.length
+		workspaceStore.ports.filter(
+			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
+		).length
 	);
 
 	let phase = $state<Phase>('idle');
@@ -182,7 +184,7 @@
 		instance.showDotCursor = false;
 		instance.focusOnClick = true;
 		instance.viewOnly = viewOnly;
-		instance.background = 'var(--hk-code-bg)';
+		instance.background = 'transparent';
 
 		instance.addEventListener('connect', () => {
 			if (seq !== connectSeq || rfb !== instance) return;
@@ -304,9 +306,9 @@
 	}
 
 	function switchToPreview(): void {
-		const candidates = selfPort
-			? workspaceStore.ports.filter((p) => p.port !== selfPort)
-			: workspaceStore.ports;
+		const candidates = workspaceStore.ports.filter(
+			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
+		);
 		const preferred = candidates.find((p) => p.http_ok) ?? candidates[0];
 		if (preferred) {
 			workspaceStore.openPortPreview(preferred.port);
@@ -470,20 +472,7 @@
 						onclick={toggleClipboard}
 						title="Transfer clipboard text explicitly"
 					>
-						<svg
-							viewBox="0 0 16 16"
-							width="14"
-							height="14"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="1.4"
-							stroke-linecap="round"
-							stroke-linejoin="round"
-							aria-hidden="true"
-						>
-							<rect x="3.5" y="3" width="9" height="11" rx="1.5" />
-							<path d="M6 3V2.25A.75.75 0 0 1 6.75 1.5h2.5a.75.75 0 0 1 .75.75V3" />
-						</svg>
+						<Icons name="clipboard" size={isMobile ? 16 : 14} />
 						<span class="ws-clip-btn-label">Clipboard</span>
 						{#if unreadCopied}
 							<span class="ws-clip-dot" aria-label="Copied text available"></span>
@@ -587,23 +576,12 @@
 					<button
 						type="button"
 						class="ws-bicon ws-interactive"
-						title={full ? 'Exit fullscreen' : 'Fullscreen'}
-						aria-label={full ? 'Exit fullscreen' : 'Fullscreen'}
+						title={full ? 'Exit fullscreen' : 'Fullscreen browser'}
+						aria-label={full ? 'Exit fullscreen' : 'Fullscreen browser'}
 						onclick={() => void toggleFullscreen()}
 					>
 						{#if full}
-							<svg
-								viewBox="0 0 16 16"
-								width="14"
-								height="14"
-								fill="none"
-								stroke="currentColor"
-								stroke-width="1.5"
-								stroke-linecap="round"
-								stroke-linejoin="round"
-							>
-								<path d="M6 2.5v3.5H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5" />
-							</svg>
+							<Icons name="minimize" size={14} />
 						{:else}
 							<svg
 								viewBox="0 0 16 16"
@@ -614,6 +592,7 @@
 								stroke-width="1.5"
 								stroke-linecap="round"
 								stroke-linejoin="round"
+								aria-hidden="true"
 							>
 								<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" />
 							</svg>
@@ -629,10 +608,10 @@
 					class:is-active={fullWidth}
 					aria-pressed={fullWidth}
 					onclick={onToggleFullWidth}
-					title={fullWidth ? 'Split view (Esc)' : 'Full width'}
-					aria-label={fullWidth ? 'Restore split view' : 'Expand to full width'}
+					title={fullWidth ? 'Restore split view (Esc)' : 'Expand panel width'}
+					aria-label={fullWidth ? 'Restore split view' : 'Expand panel width'}
 				>
-					<Icons name={fullWidth ? 'split' : 'maximize'} size={14} />
+					<Icons name={fullWidth ? 'split' : 'panel-expand'} size={14} />
 				</button>
 			{/if}
 
@@ -739,18 +718,18 @@
 	.ws-mobile-seg-bar {
 		flex: none;
 		padding: 6px 10px;
-		background: var(--ws-chrome-bg);
-		border-bottom: 1px solid var(--hk-hairline);
+		background: var(--ws-canvas-bg);
+		border-bottom: 1px solid var(--ws-border-soft);
 	}
 
 	.ws-mobile-seg {
 		display: grid;
 		grid-template-columns: 1fr 1fr;
 		gap: 4px;
-		padding: 3px;
-		border-radius: 10px;
-		background: var(--hk-surface-2);
-		border: 1px solid var(--hk-hairline);
+		padding: 4px;
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-seg-track-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
 	}
 
 	.ws-mobile-seg-btn {
@@ -761,9 +740,9 @@
 		min-height: 44px;
 		padding: 0 10px;
 		border: 0;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-sm);
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		font: inherit;
 		font-size: 13px;
 		font-weight: 500;
@@ -772,9 +751,9 @@
 	}
 
 	.ws-mobile-seg-btn[aria-selected='true'] {
-		background: var(--hk-surface);
-		color: var(--hk-text);
-		box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+		background: var(--ws-seg-thumb-bg);
+		color: var(--ws-ink);
+		box-shadow: var(--ws-seg-shadow);
 	}
 
 	.ws-mobile-seg-count {
@@ -785,8 +764,8 @@
 		height: 18px;
 		padding: 0 5px;
 		border-radius: 999px;
-		background: var(--hk-surface-2);
-		color: var(--hk-text-2);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
 		font-size: 11px;
 		font-weight: 600;
 	}
@@ -844,13 +823,14 @@
 	}
 
 	.ws-control-pill {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		height: 30px;
+		height: 28px;
 		padding: 0 10px;
 		border: 1px solid var(--ws-border-soft);
-		border-radius: 6px;
+		border-radius: var(--ws-radius-sm);
 		background: var(--ws-elevated-bg);
 		color: var(--ws-ink-2);
 		font: inherit;
@@ -861,14 +841,14 @@
 	}
 
 	.ws-control-pill:hover {
-		background: var(--hk-hover);
+		background: var(--ws-hover-canvas);
 		border-color: var(--ws-border-strong);
 		color: var(--ws-ink);
 	}
 
 	.ws-control-pill.is-controlling {
-		border-color: var(--ws-border-strong);
-		background: var(--ws-surface-muted);
+		border-color: transparent;
+		background: var(--ws-surface-subtle);
 		color: var(--ws-ink);
 	}
 
@@ -1102,7 +1082,7 @@
 		min-height: 0;
 		width: 100%;
 		overflow: hidden;
-		background: var(--hk-code-bg);
+		background: var(--ws-rail-bg);
 	}
 
 	.ws-browser-canvas {
@@ -1113,18 +1093,21 @@
 		overflow: hidden;
 	}
 
-	/* Ensure noVNC inner container and canvas scale cleanly within full width without right-edge cropping */
+	/* Ensure noVNC inner container and canvas scale cleanly on neutral ground without black slabs */
 	.ws-browser-canvas :global(> div) {
 		width: 100% !important;
 		height: 100% !important;
 		max-width: 100% !important;
 		overflow: hidden !important;
+		background: transparent !important;
+		box-sizing: border-box !important;
 	}
 
 	.ws-browser-canvas :global(canvas) {
 		max-width: 100% !important;
 		max-height: 100% !important;
 		object-fit: contain;
+		box-shadow: 0 0 0 1px var(--ws-border-soft);
 	}
 
 	.ws-browser-state-card {
@@ -1216,14 +1199,14 @@
 		justify-content: center;
 		gap: 10px;
 		padding: 20px;
-		background: var(--hk-code-bg);
+		background: var(--ws-canvas-bg);
 		text-align: center;
 	}
 
 	.ws-browser-status {
 		margin: 0;
-		font-size: 13px;
-		color: var(--hk-code-muted);
+		font-size: var(--ws-text-md);
+		color: var(--ws-ink-3);
 	}
 
 	.ws-dark-btn {
@@ -1232,25 +1215,26 @@
 		justify-content: center;
 		height: 30px;
 		padding: 0 14px;
-		border: 1px solid var(--hk-code-border);
-		border-radius: 6px;
-		background: transparent;
-		color: var(--hk-code-text);
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-canvas-bg);
+		color: var(--ws-ink);
 		font: inherit;
-		font-size: 12px;
+		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		cursor: pointer;
 	}
 
 	.ws-dark-btn:hover {
-		background: var(--hk-code-border);
+		background: var(--ws-hover-canvas);
+		border-color: var(--ws-border-hover);
 	}
 
 	@media (max-width: 767.98px) {
 		.ws-browser-header {
-			min-height: 52px;
-			height: 52px;
-			padding: 0 8px;
+			min-height: 54px;
+			height: 54px;
+			padding: 0 6px 0 10px;
 			gap: 6px;
 		}
 
@@ -1259,15 +1243,18 @@
 		}
 
 		.ws-browser-actions {
-			gap: 6px;
+			gap: 4px;
 		}
 
 		.ws-control-pill {
+			position: relative;
 			box-sizing: border-box;
 			min-width: 44px;
 			min-height: 44px;
 			height: 44px;
 			padding: 0 12px;
+			border: 0;
+			background: var(--ws-surface-subtle);
 			font-size: 13px;
 		}
 
@@ -1277,20 +1264,21 @@
 			min-height: 44px;
 			height: 44px;
 			padding: 0 10px;
-			border-color: var(--ws-border-soft);
-			background: var(--ws-elevated-bg);
-			color: var(--ws-ink);
+			border: 0;
+			background: transparent;
+			color: var(--ws-ink-2);
 			font-size: 13px;
 		}
 
 		.ws-ask-btn {
+			position: relative;
 			box-sizing: border-box;
 			min-width: 44px;
 			min-height: 44px;
 			height: 44px;
-			padding: 0 10px;
-			border-color: var(--ws-border-soft);
-			background: var(--ws-elevated-bg);
+			padding: 0 12px;
+			border: 0;
+			background: var(--ws-surface-subtle);
 			color: var(--ws-ink);
 			font-size: 13px;
 		}
@@ -1302,9 +1290,20 @@
 			min-height: 44px;
 			width: 44px;
 			height: 44px;
-			border-color: var(--ws-border-soft);
-			background: var(--ws-elevated-bg);
+			border: 0;
+			background: transparent;
 			color: var(--ws-ink-2);
+		}
+
+		.ws-browser-canvas :global(> div) {
+			padding: 12px 8px !important;
+		}
+
+		.ws-browser-canvas :global(canvas) {
+			border-radius: var(--ws-radius-sm);
+			box-shadow:
+				0 0 0 1px var(--ws-border-soft),
+				var(--ws-elevated-shadow);
 		}
 
 		.ws-clip-ta {

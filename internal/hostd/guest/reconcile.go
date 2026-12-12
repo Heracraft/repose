@@ -251,7 +251,7 @@ func (m *Manager) flagWholeStore(ctx context.Context) {
 		return
 	}
 	for _, g := range gs {
-		if g.State != StateRunning {
+		if g.State != StateRunning || m.restSaved(g) {
 			continue
 		}
 		if s, err := m.d.View.Serves(ctx, virtiofs.Unit(g.GuestID)); err == nil && s == storeview.ServesWhole {
@@ -312,7 +312,9 @@ func (m *Manager) reconcileGuest(ctx context.Context, g *state.Guest, unitActive
 				_ = m.setState(g, StateRunning, "reconciled: hypervisor running") // logged inside; nothing else to do on failure
 			}
 			m.reconcileResting(ctx, g)
-			m.reshape(ctx, g)
+			if !m.restSaved(g) {
+				m.reshape(ctx, g)
+			}
 			m.startMonitor(g)
 			return
 		}
@@ -383,6 +385,7 @@ func (m *Manager) reconcileResting(ctx context.Context, g *state.Guest) {
 		// Resting as a save file (restsave.go): no hypervisor to ask.
 		m.noteResting(g.GuestID, g.Resting)
 		m.armTimerWake(g)
+		m.log(g).Info("guest is still resting", "event", "guest_resting", "resting", true, "tier", TierFrozen, "reason", "reconciled")
 		return
 	}
 	sock := ch.APISocket(m.guestDir(g.GuestID))
@@ -454,6 +457,11 @@ func (m *Manager) reconcileGood(g *state.Guest, running bool) {
 // counters (DECISIONS I-238..I-240) is counted without a restart; the
 // blocks themselves are the host's and apply to it already.
 func (m *Manager) reshape(ctx context.Context, g *state.Guest) {
+	if m.restSaved(g) {
+		// A frozen guest has no tap or bridge rules until its thaw
+		// recreates them via restoreSurroundings (DECISIONS I-1818, I-2098).
+		return
+	}
 	if err := m.d.Net.Shape(ctx, g.Tap, m.cfg.EgressMbit, m.cfg.DownloadMbit); err != nil {
 		m.d.Log.Warn("egress shape not re-applied", "event", "reconcile_shape", "guest_id", g.GuestID, "err", err.Error())
 	}

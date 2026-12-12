@@ -224,6 +224,12 @@ func (m *Manager) egressDeltas(ctx context.Context, gs []*state.Guest) map[strin
 		if g.State != StateRunning {
 			continue
 		}
+		if m.restSaved(g) {
+			// A frozen guest has no hypervisor or tap until its thaw
+			// (DECISIONS I-1818, I-2098); report zero without warning.
+			out[g.GuestID] = 0
+			continue
+		}
 		v, ok := counters[g.GuestID]
 		if err == nil && !ok {
 			m.d.Log.Warn("samples: guest has no egress counter", "event", "samples", "guest_id", g.GuestID)
@@ -354,19 +360,21 @@ func (m *Manager) CollectSamples(ctx context.Context) *hostdv1.Samples {
 			gsm.DiskAllocBytes, gsm.DiskUsedBytes = size, used
 		}
 		if g.State == StateRunning {
-			if props, err := m.d.Systemd.Show(ctx, GuestUnit(g.GuestID), "CPUUsageNSec", "MemoryCurrent", "ControlGroup"); err == nil {
-				cpu, _ := strconv.ParseUint(props["CPUUsageNSec"], 10, 64)
-				mem, _ := strconv.ParseUint(props["MemoryCurrent"], 10, 64)
-				gsm.MemRssBytes = mem
-				gsm.CpuNsDelta = m.advanceCPU(g.GuestID, cpu)
-				if cg := props["ControlGroup"]; cg != "" && m.d.CgroupCPUPressure != nil {
-					if total, err := m.d.CgroupCPUPressure(cg); err == nil {
-						gsm.HostCpuWaitUsDelta = m.advanceWait(g.GuestID, total)
+			if !m.restSaved(g) {
+				if props, err := m.d.Systemd.Show(ctx, GuestUnit(g.GuestID), "CPUUsageNSec", "MemoryCurrent", "ControlGroup"); err == nil {
+					cpu, _ := strconv.ParseUint(props["CPUUsageNSec"], 10, 64)
+					mem, _ := strconv.ParseUint(props["MemoryCurrent"], 10, 64)
+					gsm.MemRssBytes = mem
+					gsm.CpuNsDelta = m.advanceCPU(g.GuestID, cpu)
+					if cg := props["ControlGroup"]; cg != "" && m.d.CgroupCPUPressure != nil {
+						if total, err := m.d.CgroupCPUPressure(cg); err == nil {
+							gsm.HostCpuWaitUsDelta = m.advanceWait(g.GuestID, total)
+						}
 					}
 				}
-			}
-			if drx, dtx, ok := m.advanceNet(g.GuestID, g.Tap); ok {
-				gsm.NetRxBytesDelta, gsm.NetTxBytesDelta = drx, dtx
+				if drx, dtx, ok := m.advanceNet(g.GuestID, g.Tap); ok {
+					gsm.NetRxBytesDelta, gsm.NetTxBytesDelta = drx, dtx
+				}
 			}
 			if d, ok := egress[g.GuestID]; ok {
 				gsm.NetEgressBytesDelta = proto.Uint64(d)

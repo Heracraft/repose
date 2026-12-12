@@ -190,11 +190,18 @@ mkdir -p /var/lib/repose/services /var/lib/docker
 chmod 0440 /etc/sudoers.d/repose
 visudo -cf /etc/sudoers.d/repose >/dev/null
 
+# Terminfo for every laptop terminal guest-conventions.md names (I-512,
+# I-2102): check both /usr/share/terminfo and the /run/current-system/sw
+# symlink target.
+for t in xterm-256color xterm-ghostty ghostty xterm-kitty alacritty wezterm foot; do
+  TERMINFO="$sw/share/terminfo" infocmp "$t" >/dev/null || { echo "missing terminfo entry for $t under $sw/share/terminfo (DECISIONS I-512, I-2102)" >&2; exit 1; }
+done
 # The base's tmux is 3.5 or later (DECISIONS I-1792): before 3.5 the
 # server crashes when a session in a group is destroyed on detach, which
 # every attach makes (I-1067, I-1166). Then /etc/tmux.conf loads clean
 # under it: a line that tmux does not take is a config error on every
-# attach (I-1756).
+# attach (I-1756). Run with TERM=xterm-ghostty so the build proves tmux
+# accepts Ghostty's TERM with the installed terminfo (I-2102).
 tv=$(tmux -V)
 case $tv in
   "tmux "[0-2].* | "tmux 3."[0-4] | "tmux 3."[0-4][a-z])
@@ -203,6 +210,6 @@ esac
 # Built with systemd: a pane is a scope of its own (I-494, I-697).
 ldd "$(command -v tmux)" | grep -q libsystemd || { echo "the base's tmux is built without systemd; each pane must be a tmux-spawn scope (DECISIONS I-1792)" >&2; exit 1; }
 rc=0
-tmux -L conf-check -f /dev/null new-session -d \; source-file /etc/tmux.conf || rc=$?
+TERM=xterm-ghostty tmux -L conf-check -f /dev/null new-session -d \; source-file /etc/tmux.conf || rc=$?
 tmux -L conf-check kill-server 2>/dev/null || true
-[ "$rc" = 0 ] || { echo "/etc/tmux.conf has a line $tv does not take (above)" >&2; exit 1; }
+[ "$rc" = 0 ] || { echo "/etc/tmux.conf has a line $tv does not take or TERM=xterm-ghostty failed (above)" >&2; exit 1; }

@@ -474,6 +474,35 @@ export interface CompactThreadRequest {
 	instructions?: string;
 }
 
+export interface AsideQuestionRequest {
+	question: string;
+	model?: string;
+	agent?: AgentKind;
+	worktree?: string;
+}
+
+export interface AsideQuestionResponse {
+	question: string;
+	answer_md: string;
+	agent: AgentKind;
+	model: string;
+	duration_ms: number;
+}
+
+export interface AsideEntry {
+	id: string;
+	machine: string;
+	threadId?: string;
+	question: string;
+	answerMd: string;
+	agent?: AgentKind;
+	model?: string;
+	durationMs?: number;
+	status: 'loading' | 'ready' | 'error';
+	errorMessage?: string;
+	createdAt: number;
+}
+
 export interface SlashCommandOption {
 	name: string;
 	description?: string;

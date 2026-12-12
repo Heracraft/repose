@@ -241,9 +241,14 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 		// project; and with no 24-hour gate like `idle`'s, because a
 		// pause happens about fifteen minutes in and the marker must not
 		// hide for a machine's first day.
-		// tier (DECISIONS I-1818) is paused until the newest sample says
-		// frozen, below.
-		out["resting"] = map[string]any{"since": *p.RestingSince, "tier": "paused"}
+		// tier (DECISIONS I-1818, I-2098) reads projects.resting_tier
+		// reconciled from Hello/GuestResting/samples, defaulting to paused
+		// until a newer sample says frozen below.
+		tier := "paused"
+		if p.RestingTier != nil && *p.RestingTier == "frozen" && p.RestingTierAt != nil && !p.RestingTierAt.Before(*p.RestingSince) {
+			tier = "frozen"
+		}
+		out["resting"] = map[string]any{"since": *p.RestingSince, "tier": tier}
 	}
 	if p.State == "running" && p.VMSize != nil {
 		// What the machine's VM got and what it gets with its host to
@@ -315,11 +320,11 @@ func (s *Server) projectJSON(ctx context.Context, p *store.Project, u *store.Use
 		}
 		out["signals"] = map[string]any{"ssh_sessions": x.latest.SSHSessions, "tmux_clients": x.latest.TmuxClients, "agents": agents,
 			"docker_containers": x.latest.DockerContainers, "guestd_ok": guestdOK, "sampled_at": x.latest.TS, "gateway_sessions": s.sessions.Count(ctx, p.ID)}
-		if r, ok := out["resting"].(map[string]any); ok && x.latest.Resting && x.latest.RestingTier == "frozen" && !sampleBeforeStart(p, x.latest) && !x.latest.TS.Before(*p.RestingSince) {
+		if r, ok := out["resting"].(map[string]any); ok && x.latest.Resting && x.latest.RestingTier == "frozen" && !sampleBeforeStart(p, x.latest) && !x.latest.TS.Before(*p.RestingSince) && (p.RestingTierAt == nil || x.latest.TS.After(*p.RestingTierAt)) {
 			// Its memory is saved to disk, encrypted, and its host has the
 			// RAM back (DECISIONS I-1818): its wake is a thaw, which takes
 			// longer than a paused machine's. A sample from before this
-			// rest began says nothing about it.
+			// rest began or older than a thaw's claim says nothing about it.
 			r["tier"] = "frozen"
 		}
 		if r, ok := out["resting"].(map[string]any); ok && r["tier"] == "paused" && x.latest.Resting && x.latest.FreezeHeld != "" && !sampleBeforeStart(p, x.latest) && !x.latest.TS.Before(*p.RestingSince) {

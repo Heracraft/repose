@@ -44,7 +44,7 @@ func (tmuxMux) StartAgent(ctx context.Context, t sshTarget, s agentStart) error 
 func (tmuxMux) Attach(e *Env, a attachReq) error {
 	startSessionHelper(e, a.Helper)
 	if a.Named {
-		colour := attachColour(os.Getenv("COLORTERM"))
+		colour := attachColour(os.Getenv("COLORTERM"), os.Getenv("TERM"))
 		return attachSSH(a.Target, a.Project.Slug, colour+attachNamedCommand(a.Project.Slug, a.Target.Checkout, a.Window), colour+attachCommand(a.Project.Slug, a.Target.Checkout, ""), a.TZ, a.RepoDir, a.Renew)
 	}
 	return attachTmux(a.Target, a.Project.Slug, a.Window, a.TZ, a.RepoDir, a.Renew)

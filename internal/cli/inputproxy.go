@@ -54,18 +54,19 @@ var (
 )
 
 // ctrlVSeqs are the ways a terminal sends Ctrl+V: the control byte, and
-// the two extended-key encodings tmux may ask the terminal for (CSI u,
-// and xterm's modifyOtherKeys; the guest's tmux has extended-keys on,
-// I-264).
+// the extended-key encodings tmux or a TUI may ask the terminal for (CSI u,
+// CSI u with Kitty's report_event_types press flag, and xterm's
+// modifyOtherKeys; the guest's tmux has extended-keys on, I-264, I-2102).
 var ctrlVSeqs = [][]byte{
 	{0x16},
 	[]byte("\x1b[118;5u"),
+	[]byte("\x1b[118;5:1u"),
 	[]byte("\x1b[27;5;118~"),
 }
 
 // watchedSeqs are the escape sequences whose prefix, cut by a read
 // boundary, is held back until the rest arrives (or holdEscape passes).
-var watchedSeqs = [][]byte{pasteStartSeq, ctrlVSeqs[1], ctrlVSeqs[2]}
+var watchedSeqs = [][]byte{pasteStartSeq, ctrlVSeqs[1], ctrlVSeqs[2], ctrlVSeqs[3]}
 
 const (
 	// maxPasteScan is the largest paste looked at as a possible drop; a

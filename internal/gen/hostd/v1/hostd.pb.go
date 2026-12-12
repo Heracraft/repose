@@ -693,7 +693,11 @@ type GuestStatus struct {
 	// booted, as hostd recorded it from the BaseImage of its last create,
 	// start or restore (DECISIONS I-1458). Empty for a Nix guest, whose
 	// system is system_closure, and from a hostd older than I-1458.
-	BaseVersion   string `protobuf:"bytes,10,opt,name=base_version,json=baseVersion,proto3" json:"base_version,omitempty"`
+	BaseVersion string `protobuf:"bytes,10,opt,name=base_version,json=baseVersion,proto3" json:"base_version,omitempty"`
+	// The tier of a resting guest: "paused" or "frozen" (DECISIONS I-1818,
+	// I-2098). Empty when resting_at is 0 or from a hostd older than I-2098,
+	// which the api reads as "paused" until a sample says "frozen".
+	RestingTier   string `protobuf:"bytes,11,opt,name=resting_tier,json=restingTier,proto3" json:"resting_tier,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -794,6 +798,13 @@ func (x *GuestStatus) GetBurstDenied() bool {
 func (x *GuestStatus) GetBaseVersion() string {
 	if x != nil {
 		return x.BaseVersion
+	}
+	return ""
+}
+
+func (x *GuestStatus) GetRestingTier() string {
+	if x != nil {
+		return x.RestingTier
 	}
 	return ""
 }
@@ -7332,16 +7343,19 @@ func (x *AgentQuestion) GetGrantDurationS() uint32 {
 	return 0
 }
 
-// GuestResting is a guest paused or woken (DECISIONS I-818), so the api
-// shows the marker within seconds rather than at the next minute's
-// sample. It is NOT a GuestStateChanged: the guest's state does not
-// change, and a state change cancels the project's open questions.
+// GuestResting is a guest paused, frozen or woken (DECISIONS I-818, I-2098),
+// so the api shows the marker and tier within seconds rather than at the
+// next minute's sample. It is NOT a GuestStateChanged: the guest's state
+// does not change, and a state change cancels the project's open questions.
+// resting_tier is "paused" or "frozen" when resting is true, empty when
+// resting is false or from a hostd older than I-2098.
 type GuestResting struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	GuestId       string                 `protobuf:"bytes,1,opt,name=guest_id,json=guestId,proto3" json:"guest_id,omitempty"`
 	Resting       bool                   `protobuf:"varint,2,opt,name=resting,proto3" json:"resting,omitempty"`
 	At            int64                  `protobuf:"varint,3,opt,name=at,proto3" json:"at,omitempty"`
 	Reason        string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	RestingTier   string                 `protobuf:"bytes,5,opt,name=resting_tier,json=restingTier,proto3" json:"resting_tier,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7400,6 +7414,13 @@ func (x *GuestResting) GetAt() int64 {
 func (x *GuestResting) GetReason() string {
 	if x != nil {
 		return x.Reason
+	}
+	return ""
+}
+
+func (x *GuestResting) GetRestingTier() string {
+	if x != nil {
+		return x.RestingTier
 	}
 	return ""
 }
@@ -8213,7 +8234,7 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x03log\x18\x06 \x01(\v2\x19.repose.hostd.v1.BuildLogH\x00R\x03logB\x05\n" +
 	"\x03msg\" \n" +
 	"\x03Ack\x12\x19\n" +
-	"\bevent_id\x18\x01 \x01(\tR\aeventId\"\xce\x02\n" +
+	"\bevent_id\x18\x01 \x01(\tR\aeventId\"\xf1\x02\n" +
 	"\vGuestStatus\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x14\n" +
 	"\x05state\x18\x02 \x01(\tR\x05state\x12\x0e\n" +
@@ -8226,7 +8247,8 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"resting_at\x18\b \x01(\x03R\trestingAt\x12!\n" +
 	"\fburst_denied\x18\t \x01(\bR\vburstDenied\x12!\n" +
 	"\fbase_version\x18\n" +
-	" \x01(\tR\vbaseVersion\"\xcc\x04\n" +
+	" \x01(\tR\vbaseVersion\x12!\n" +
+	"\fresting_tier\x18\v \x01(\tR\vrestingTier\"\xcc\x04\n" +
 	"\x05Hello\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x124\n" +
 	"\x06guests\x18\x02 \x03(\v2\x1c.repose.hostd.v1.GuestStatusR\x06guests\x12$\n" +
@@ -8830,12 +8852,13 @@ const file_repose_hostd_v1_hostd_proto_rawDesc = "" +
 	"\x0fgrant_connector\x18\x0e \x01(\tR\x0egrantConnector\x12\x1f\n" +
 	"\vgrant_scope\x18\x0f \x01(\tR\n" +
 	"grantScope\x12(\n" +
-	"\x10grant_duration_s\x18\x10 \x01(\rR\x0egrantDurationS\"k\n" +
+	"\x10grant_duration_s\x18\x10 \x01(\rR\x0egrantDurationS\"\x8e\x01\n" +
 	"\fGuestResting\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x18\n" +
 	"\aresting\x18\x02 \x01(\bR\aresting\x12\x0e\n" +
 	"\x02at\x18\x03 \x01(\x03R\x02at\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xb8\x01\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\x12!\n" +
+	"\fresting_tier\x18\x05 \x01(\tR\vrestingTier\"\xb8\x01\n" +
 	"\fSnapshotDone\x12\x19\n" +
 	"\bguest_id\x18\x01 \x01(\tR\aguestId\x12\x1f\n" +
 	"\vsnapshot_id\x18\x02 \x01(\tR\n" +

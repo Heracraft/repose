@@ -1531,7 +1531,8 @@ func TestRealLocalCLIDispatchEvenInDemoMode(t *testing.T) {
 	// Fake `claude` binary emitting real stream-json NDJSON with session_id, Edit tool_use/tool_result, assistant text, and real usage.
 	claudeScript := `#!/usr/bin/env bash
 set -euo pipefail
-printf '===CALL===\n%s\n' "$*" >> "` + argsLog + `"
+IFS= read -r first_line || true
+printf '===CALL===\n%s %s\n' "$*" "$first_line" >> "` + argsLog + `"
 echo '{"type":"system","subtype":"init","session_id":"claude-real-sess-99"}'
 echo '{"type":"assistant","session_id":"claude-real-sess-99","message":{"id":"msg_1","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"tu_1","name":"Edit","input":{"file_path":"internal/workspace/server.go","old_string":"oldCall()","new_string":"newCall()\nfixed()"}}],"usage":{"input_tokens":2000,"cache_creation_input_tokens":500,"cache_read_input_tokens":40000,"output_tokens":120}}}'
 echo '{"type":"user","session_id":"claude-real-sess-99","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"Edited cleanly"}]}}'

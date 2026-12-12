@@ -21,7 +21,14 @@
 
 	let machine = $derived(workspaceStore.activeMachine);
 	let thread = $derived(workspaceStore.activeThread);
-	let isDraft = $derived(workspaceStore.draftNewThread || !thread);
+	let threadSummary = $derived(workspaceStore.activeThreadSummary);
+	let isWakingActive = $derived(
+		Boolean(machine && workspaceStore.isMachineWaking(machine.slug))
+	);
+	let hasThreadTarget = $derived(
+		Boolean(!workspaceStore.draftNewThread && (thread || workspaceStore.activeThreadId))
+	);
+	let isDraft = $derived(workspaceStore.draftNewThread || !hasThreadTarget);
 	let isUntouchedDraft = $derived(
 		workspaceStore.mobileTab === 'chat' && isDraft && !workspaceStore.composerDraft.trim()
 	);
@@ -54,7 +61,16 @@
 		)
 	);
 
-	let portsCount = $derived(workspaceStore.ports.length);
+	// Exclude well-known non-HTTP database/broker/platform ports from the App Preview badge
+	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
+	let selfPort = $derived(
+		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0
+	);
+	let portsCount = $derived(
+		workspaceStore.ports.filter(
+			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
+		).length
+	);
 	let pendingMachineCount = $derived(
 		workspaceStore.governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
 			machine?.pending_approvals ??
@@ -72,8 +88,21 @@
 			if (isPreUpdate) return '';
 		}
 		if (isPreUpdate) return '';
+		if (!workspaceStore.initialized && !hasThreadTarget) return '';
 		if (isDraft) return 'New thread';
-		return thread?.title || 'Untitled thread';
+		return (
+			thread?.title ||
+			threadSummary?.title ||
+			workspaceStore.wakingState?.threadTitle ||
+			workspaceStore.wakeError?.threadTitle ||
+			(isWakingActive
+				? workspaceStore.wakingState?.tier === 'frozen'
+					? 'Thawing…'
+					: 'Waking…'
+				: workspaceStore.loadingThread
+					? 'Loading…'
+					: 'Untitled thread')
+		);
 	});
 
 	$effect(() => {
@@ -410,7 +439,11 @@
 		</div>
 	{/if}
 {:else}
-	<header class="top-header" bind:clientWidth={headerWidth}>
+	<header
+		class="top-header"
+		class:is-narrow={collapseInactivePills}
+		bind:clientWidth={headerWidth}
+	>
 		<div class="top-left">
 			<button
 				type="button"
@@ -697,13 +730,47 @@
 		min-width: 0;
 		z-index: 25;
 	}
+	.top-header.is-narrow {
+		gap: 6px;
+		padding: 0 12px 0 10px;
+	}
+	.top-header.is-narrow .top-left {
+		gap: 4px;
+	}
+	.top-header.is-narrow .top-right {
+		gap: 4px;
+	}
+	.top-header.is-narrow .icon-btn {
+		width: 28px;
+		height: 28px;
+	}
+	.top-header.is-narrow .machine-pill {
+		padding: 0 5px;
+		gap: 5px;
+		max-width: 116px;
+	}
+	.top-header.is-narrow .seg-item {
+		padding: 0 7px;
+		gap: 4px;
+	}
+	.top-header.is-narrow .seg-item.is-compact {
+		min-width: 28px;
+		padding: 0 6px;
+	}
+	.top-header.is-narrow .seg-badge {
+		min-width: 16px;
+		padding: 0 4px;
+	}
+	.top-header.is-narrow .slash {
+		margin: 0 -1px;
+	}
 
 	.top-left {
 		display: flex;
 		align-items: center;
 		gap: 8px;
 		min-width: 0;
-		flex: 1 1 auto;
+		flex: 1 1 0;
 	}
 
 	.top-right {
@@ -724,6 +791,7 @@
 		justify-content: center;
 		width: 30px;
 		height: 30px;
+		padding: 0;
 		border: 1px solid transparent;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
@@ -1168,7 +1236,7 @@
 		inset: 0;
 		z-index: 70;
 		border: 0;
-		background: var(--hk-scrim);
+		background: var(--ws-modal-scrim);
 		cursor: default;
 	}
 

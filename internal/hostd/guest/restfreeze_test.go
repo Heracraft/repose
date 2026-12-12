@@ -819,3 +819,122 @@ func TestPausedPastTheLineSaysWhyItIsNotFrozen(t *testing.T) {
 		}
 	})
 }
+
+// TestFrozenGuestReconcileSkipsTapShapeRulesAndBurstCap reproduces ENG-456
+// (DECISIONS I-2098): a frozen guest has no hypervisor, tap or cgroup, so
+// hostd restart reconcile, BurstResetAll, SetBurst and CollectSamples must
+// skip live-VM operations on it, emit no warnings, and advertise
+// resting_tier="frozen" in GuestResting and Hello.
+func TestFrozenGuestReconcileSkipsTapShapeRulesAndBurstCap(t *testing.T) {
+	fh := newFreezeHarness(t)
+	fh.create(gid1)
+	fh.pauseOK(gid1)
+	fh.pastFreezeLine(gid1)
+	if n := fh.m.SaveRests(context.Background()); n != 1 {
+		t.Fatalf("froze %d, want 1", n)
+	}
+
+	// Freezing emits GuestResting with resting_tier="frozen" immediately.
+	fh.rec.mu.Lock()
+	var sawFrozenEvent bool
+	for _, ev := range fh.rec.events {
+		if r := ev.GetGuestResting(); r != nil && r.GuestId == gid1 && r.Resting && r.RestingTier == TierFrozen {
+			sawFrozenEvent = true
+		}
+	}
+	fh.rec.mu.Unlock()
+	if !sawFrozenEvent {
+		t.Fatal("freeze did not emit GuestResting with resting_tier=frozen")
+	}
+
+	// Simulate the production host-03 state after hostd restarts: tap is gone
+	// (Shape/AddGuestRules fail), cgroup is gone (SetCgroupCPUMax fails with
+	// ENOENT), and nft egress counter is absent.
+	g := fh.guest(gid1)
+	fh.net.Ops = nil
+	fh.net.FailOn["shape"] = errors.New(`tc: exit 1: Cannot find device "` + g.Tap + `"`)
+	fh.net.FailOn["rules"] = errors.New(`bridge: exit 255: Cannot find device "` + g.Tap + `"`)
+	delete(fh.net.Counters, gid1)
+
+	fh.nextStart("boot-a")
+	fh.m.cfg.Burst = true
+	fh.m.burst = newBurstState()
+	var cgroupCalls []string
+	var cgroupMu sync.Mutex
+	fh.m.d.SetCgroupCPUMax = func(cg string, milli uint64) error {
+		cgroupMu.Lock()
+		cgroupCalls = append(cgroupCalls, cg)
+		cgroupMu.Unlock()
+		return os.ErrNotExist
+	}
+	fh.m.d.CgroupCPUUsage = func(string) (uint64, error) { return 0, os.ErrNotExist }
+
+	if err := fh.m.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fh.m.BurstResetAll(context.Background())
+	// SetBurst on a frozen guest persists BurstDenied without writing cpu.max.
+	fh.mustOK(&hostdv1.Command{CommandId: "cmd-burst-frozen", Cmd: &hostdv1.Command_SetBurst{SetBurst: &hostdv1.SetBurst{GuestId: gid1, Allowed: false}}})
+	if !fh.guest(gid1).BurstDenied {
+		t.Fatal("SetBurst on frozen guest did not persist BurstDenied in bbolt")
+	}
+
+	// CollectSamples skips missing unit/tap/egress counter and reports frozen.
+	samp := fh.sampleOf(gid1)
+	if !samp.Resting || samp.RestingTier != TierFrozen {
+		t.Fatalf("frozen sample: resting=%v tier=%q", samp.Resting, samp.RestingTier)
+	}
+
+	// Hello carries resting_at and resting_tier="frozen" immediately.
+	var found *hostdv1.GuestStatus
+	for _, gs := range fh.m.Hello().Guests {
+		if gs.GuestId == gid1 {
+			found = gs
+		}
+	}
+	if found == nil || found.RestingAt == 0 || found.RestingTier != TierFrozen {
+		t.Fatalf("Hello for frozen guest: %+v, want resting_at!=0 resting_tier=frozen", found)
+	}
+
+	// Assert zero shape/rules/cgroup calls and zero warnings.
+	for _, op := range fh.net.Ops {
+		if strings.HasPrefix(op, "shape+") || strings.HasPrefix(op, "rules+") {
+			t.Fatalf("reconcile ran live network op %q on frozen guest", op)
+		}
+	}
+	cgroupMu.Lock()
+	gotCgroups := append([]string(nil), cgroupCalls...)
+	cgroupMu.Unlock()
+	if len(gotCgroups) != 0 {
+		t.Fatalf("burst wrote cpu.max for frozen guest: %v", gotCgroups)
+	}
+	logs := fh.logs.String()
+	for _, bad := range []string{"reconcile_shape", "reconcile_rules", "cpu.max not written", "guest has no egress counter"} {
+		if strings.Contains(logs, bad) {
+			t.Fatalf("unexpected warning %q in logs:\n%s", bad, logs)
+		}
+	}
+	if !strings.Contains(logs, `"tier":"frozen"`) {
+		t.Fatalf("reconcile did not log frozen resting tier:\n%s", logs)
+	}
+
+	// Thawing restores tap/rules/cgroup; the next BurstTickOnce enforces the
+	// BurstDenied=true permission that arrived while frozen.
+	delete(fh.net.FailOn, "shape")
+	delete(fh.net.FailOn, "rules")
+	var wroteMilli uint64
+	fh.m.d.SetCgroupCPUMax = func(cg string, milli uint64) error {
+		cgroupMu.Lock()
+		wroteMilli = milli
+		cgroupCalls = append(cgroupCalls, cg)
+		cgroupMu.Unlock()
+		return nil
+	}
+	fh.m.d.CgroupCPUUsage = func(string) (uint64, error) { return 1000, nil }
+	fh.mustOK(cmd(&hostdv1.WakeGuest{GuestId: gid1, Reason: "connect"}))
+	fh.m.BurstTickOnce(context.Background())
+	wantBase := uint64(Classes[fh.guest(gid1).Class].MilliVCPUs)
+	if wroteMilli != wantBase {
+		t.Fatalf("after thaw, burst cap = %d, want base %d (from SetBurst received while frozen)", wroteMilli, wantBase)
+	}
+}

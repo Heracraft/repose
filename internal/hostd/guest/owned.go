@@ -535,7 +535,7 @@ func (m *Manager) recordGuestMemory(now time.Time) {
 	}
 	running := map[string]bool{}
 	for _, g := range gs {
-		if g.State == StateRunning {
+		if g.State == StateRunning && !m.restSaved(g) {
 			running[g.GuestID] = true
 		}
 	}
@@ -617,7 +617,7 @@ func (m *Manager) runningByAge(ctx context.Context) []ranked {
 	}
 	var run []ranked
 	for _, g := range gs {
-		if g.State != StateRunning {
+		if g.State != StateRunning || m.restSaved(g) {
 			continue
 		}
 		props, err := m.d.Systemd.Show(ctx, GuestUnit(g.GuestID), "MainPID", "ActiveEnterTimestampMonotonic")

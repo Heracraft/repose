@@ -147,12 +147,14 @@ func (m *Manager) setResting(g *state.Guest, r *state.Resting, reason string) er
 	m.writeGuestJSON(g)
 	m.noteResting(g.GuestID, r)
 	at := m.d.Now()
+	tier := ""
 	if r != nil {
 		at = r.Since
+		tier = m.restTier(g)
 	}
 	m.log(g).Info("guest resting changed", "event", "guest_resting", "resting", r != nil, "reason", reason)
 	m.emitEvent(&hostdv1.Event_GuestResting{GuestResting: &hostdv1.GuestResting{
-		GuestId: g.GuestID, Resting: r != nil, At: at.Unix(), Reason: reason,
+		GuestId: g.GuestID, Resting: r != nil, At: at.Unix(), Reason: reason, RestingTier: tier,
 	}})
 	return nil
 }

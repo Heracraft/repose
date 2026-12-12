@@ -57,12 +57,13 @@ type Guest struct {
 	// it: running again, a stop, a destroy or a restore.
 	InterruptedBoot string
 	InterruptedAt   time.Time
-	// Resting and RestingAt are hostd's pause marker (DECISIONS I-818):
-	// the guest's vCPUs are stopped and its memory is resident, so its
-	// state stays "running" and every process survives. Hello reports
-	// RestingAt, the sample carries the flag, and WakeGuest clears both.
-	Resting   bool
-	RestingAt time.Time
+	// Resting, RestingAt and RestingTier are hostd's pause/freeze markers
+	// (DECISIONS I-818, I-1818, I-2098): the guest's state stays "running".
+	// Hello reports RestingAt and RestingTier, the sample carries both,
+	// and WakeGuest clears them.
+	Resting     bool
+	RestingAt   time.Time
+	RestingTier string
 	// BurstDenied is the api's withdrawal of this guest's burst, which
 	// hostd keeps and reports in Hello (DECISIONS I-1128).
 	BurstDenied bool
@@ -432,6 +433,16 @@ func (f *Fake) SetGuestdDead(guestID string, dead bool) {
 // do, without a command (DECISIONS I-818): a test can start from a
 // machine that already rests. It raises the event hostd raises.
 func (f *Fake) SetResting(guestID string, resting bool) {
+	tier := ""
+	if resting {
+		tier = "paused"
+	}
+	f.SetRestingTier(guestID, resting, tier)
+}
+
+// SetRestingTier sets a guest's resting state and tier ("paused" or "frozen")
+// and emits GuestResting (DECISIONS I-2098).
+func (f *Fake) SetRestingTier(guestID string, resting bool, tier string) {
 	f.mu.Lock()
 	g, ok := f.guests[guestID]
 	if !ok {
@@ -439,16 +450,21 @@ func (f *Fake) SetResting(guestID string, resting bool) {
 		return
 	}
 	g.Resting = resting
-	g.RestingAt = time.Time{}
-	if resting {
-		g.RestingAt = time.Now()
+	g.RestingTier = ""
+	if !resting {
+		g.RestingAt = time.Time{}
+	} else {
+		if g.RestingAt.IsZero() {
+			g.RestingAt = time.Now()
+		}
+		g.RestingTier = tier
 	}
 	at := g.RestingAt.Unix()
 	f.mu.Unlock()
 	if !resting {
 		at = 0
 	}
-	f.event(&hostdv1.Event{Ev: &hostdv1.Event_GuestResting{GuestResting: &hostdv1.GuestResting{GuestId: guestID, Resting: resting, At: at, Reason: "idle"}}})
+	f.event(&hostdv1.Event{Ev: &hostdv1.Event_GuestResting{GuestResting: &hostdv1.GuestResting{GuestId: guestID, Resting: resting, At: at, Reason: "idle", RestingTier: tier}}})
 }
 
 // guestdGone reports whether a command needing guestd on g must fail the
@@ -579,8 +595,9 @@ func (f *Fake) Hello() *hostdv1.Hello {
 		gs := &hostdv1.GuestStatus{GuestId: g.GuestID, State: g.State, Ip: g.IP, VsockCid: g.CID, SystemClosure: g.Closure, BaseVersion: g.BaseVersion}
 		if g.Resting {
 			// Reconciled from bbolt and the hypervisor's vm.info, so the
-			// marker survives a hostd or api restart (I-818).
+			// marker and tier survive a hostd or api restart (I-818, I-2098).
 			gs.RestingAt = g.RestingAt.Unix()
+			gs.RestingTier = g.RestingTier
 		}
 		if g.BurstDenied {
 			gs.BurstDenied = true
@@ -1214,10 +1231,10 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 				r.Payload = &hostdv1.Result_Pause{Pause: &hostdv1.PauseResult{Paused: false, WhyNot: why}}
 			})
 		}
-		g.Resting, g.RestingAt = true, time.Now()
+		g.Resting, g.RestingAt, g.RestingTier = true, time.Now(), "paused"
 		at := g.RestingAt.Unix()
 		gid := g.GuestID
-		go f.event(&hostdv1.Event{Ev: &hostdv1.Event_GuestResting{GuestResting: &hostdv1.GuestResting{GuestId: gid, Resting: true, At: at, Reason: c.PauseGuest.Reason}}})
+		go f.event(&hostdv1.Event{Ev: &hostdv1.Event_GuestResting{GuestResting: &hostdv1.GuestResting{GuestId: gid, Resting: true, At: at, Reason: c.PauseGuest.Reason, RestingTier: "paused"}}})
 		return ok(func(r *hostdv1.Result) {
 			r.Payload = &hostdv1.Result_Pause{Pause: &hostdv1.PauseResult{Paused: true, At: at}}
 		})
@@ -1247,7 +1264,7 @@ func (f *Fake) execute(cmd *hostdv1.Command) *hostdv1.Result {
 				r.Payload = &hostdv1.Result_Wake{Wake: &hostdv1.WakeResult{WasResting: true, WaitsFor: w}}
 			})
 		}
-		g.Resting, g.RestingAt = false, time.Time{}
+		g.Resting, g.RestingAt, g.RestingTier = false, time.Time{}, ""
 		gid := g.GuestID
 		go f.event(&hostdv1.Event{Ev: &hostdv1.Event_GuestResting{GuestResting: &hostdv1.GuestResting{GuestId: gid, Resting: false, Reason: c.WakeGuest.Reason}}})
 		return ok(func(r *hostdv1.Result) {

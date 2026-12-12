@@ -60,8 +60,9 @@ func TestStructuredAgentCommandAllSixCLIs(t *testing.T) {
 			"--effort", "max",
 			"--resume", "sess-123",
 			"--fork-session",
+			"--allow-dangerously-skip-permissions",
 			"--permission-prompt-tool", "stdio",
-			"--permission-mode", "manual",
+			"--permission-mode", "default",
 		}
 		if !reflect.DeepEqual(inv.Args, wantArgs) {
 			t.Fatalf("claude args mismatch:\n got=%#v\nwant=%#v", inv.Args, wantArgs)
@@ -111,8 +112,7 @@ func TestStructuredAgentCommandAllSixCLIs(t *testing.T) {
 			"exec", "resume", "--json",
 			"-m", "gpt-6.2-sol",
 			"-c", "model_reasoning_effort=high",
-			"-c", `sandbox_mode="workspace-write"`,
-			"-c", `approval_policy="never"`,
+			"--dangerously-bypass-approvals-and-sandbox",
 			"-i", imgPath,
 			"--", "thread-99", "Fix bug",
 		}

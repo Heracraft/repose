@@ -11,23 +11,27 @@ Open **Workspace** (`/workspace`) in the dashboard to work across every project 
 
 The left rail lists every machine in your account with its state (`running`, `paused`, `frozen` or `stopped`). Pick a machine to view its threads, open a shell terminal, inspect git changes or start a new thread with any installed agent.
 
-When you select a [paused or frozen](/docs/lifecycle#paused-and-frozen-machines) machine, Workspace shows a **Wake** button. Stopped machines show **Start**.
+Opening `/workspace` leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines asleep so they use zero plan memory. Your browser caches thread titles and recent text previews for visited machines, so resting threads stay visible in the left rail, mobile inbox and command palette without waking the machine.
+
+Select a cached thread or open a `/workspace/<machine>?thread=<id>` link to wake or thaw that machine and open the thread once it responds. Selecting a paused or frozen machine shows **Wake**, and stopped machines show **Start**.
 
 The guest daemon (`repose-workspace`) starts on demand over a Unix socket and exits after 30 minutes with no open streams or running turns, so idle machines use zero RAM for it and open no TCP ports.
 
 repose updates `repose-workspace` on running machines without a restart. Active agent turns, terminal sessions and browser views finish first, and resting machines update when they wake.
 
-Pin a thread from its row menu to keep it above running threads. Antigravity CLI (`agy`) threads share one `agy acp` server that stops after 5 minutes idle and supports Ask first tool approvals and inline image attachments.
+Pin a thread from its row menu to keep it above running threads. New threads, approved plans and triggers default to **YOLO**, skipping local tool and command approvals across all six agents while keeping connector grants and secret prompts gated.
+
+Switch between **YOLO**, **Ask first** and **Plan only** in the composer at any time, including mid-turn, and the running agent updates live. Shared stdio servers for `agy`, `gemini`, `opencode` and `codex` stop after 5 minutes idle.
 
 ## Slash commands and inline shell
 
-Type `/` in the composer to open commands and installed skills discovered from the repository and machine:
+Type `/` in the composer (or tap `/` on mobile) to open commands and installed skills discovered from the repository and machine:
 
-- `/model` opens the agent and model picker.
+- `/btw <question>` (aliases `/aside` and `/side`) answers a read-only side question in a dismissible card above the composer using the current thread context. It runs while the thread is working, leaves thread history and the sidebar unchanged, and offers an optional **Branch into thread** action. Run `/btw` with no question to reopen the last side answer.
+- `/model [filter]` opens the agent and model picker.
 - `/clear` arms a fresh provider session for the next message while keeping earlier turns visible.
 - `/compact [focus]` compacts conversation context on the active thread.
-- `/side <question>` (or `/btw <question>`) forks the thread at the latest turn and asks a side question.
-- `/plan`, `/ask` and `/full` switch thread access mode and send an optional prompt.
+- `/yolo`, `/ask` and `/plan` switch thread access and send an optional prompt (`/full` and `/auto` alias `/yolo`).
 - `/effort <level>` changes reasoning effort on models that support it.
 - `/thinking` toggles expanding thinking blocks by default.
 - `/zoom [in|out|reset]` resizes conversation text.

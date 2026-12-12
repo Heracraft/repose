@@ -352,3 +352,149 @@ func TestInstallShAddsThePathLineOnce(t *testing.T) {
 		t.Errorf("~/.bashrc names the folder %d times:\n%s", n, b)
 	}
 }
+
+// TestPublicExportRefusesBareMainAndStaleRefs verifies I-2099:
+// ops/dev/public-export refuses bare local `main`, implicit HEAD with --onto,
+// and any ref strictly behind origin/main (unless --allow-behind-origin is
+// explicitly set), and succeeds with origin/main or the exact 40-hex SHA.
+func TestPublicExportRefusesBareMainAndStaleRefs(t *testing.T) {
+	privateOnly(t)
+	need(t, "python3", "git")
+
+	script := filepath.Join(repoRoot(t), "ops/dev/public-export")
+	gitRun := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// Build a synthetic source repo with all public overlays and a remote
+	// origin/main that is 1 commit ahead of local main.
+	tmp := t.TempDir()
+	originBare := filepath.Join(tmp, "origin.git")
+	publicBare := filepath.Join(tmp, "public.git")
+	src := filepath.Join(tmp, "src")
+	for _, d := range []string{originBare, publicBare, src} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitRun(originBare, "init", "--bare", "-b", "main")
+	gitRun(publicBare, "init", "--bare", "-b", "main")
+	gitRun(src, "init", "-b", "main")
+	gitRun(src, "remote", "add", "origin", originBare)
+
+	writeFiles := func(marker string) {
+		t.Helper()
+		files := map[string]string{
+			"README.md":                  "private\n",
+			"hello.txt":                  marker + "\n",
+			"ops/public/README.md":       "public readme " + marker + "\n",
+			"ops/public/CONTRIBUTING.md": "contributing\n",
+			"ops/public/SECURITY.md":     "security\n",
+			"ops/public/SELF-HOSTING.md": "self-hosting\n",
+			"ops/public/ci.yml":          "name: ci\n",
+		}
+		for rel, body := range files {
+			p := filepath.Join(src, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	writeFiles("v1")
+	gitRun(src, "add", "-A")
+	gitRun(src, "commit", "-m", "v1")
+	oldSHA := gitRun(src, "rev-parse", "HEAD")
+	gitRun(src, "push", "origin", "main")
+
+	// Seed publicBare with an initial commit so --onto can append to it.
+	seedOut := filepath.Join(tmp, "seed-public")
+	if out, err := exec.Command("python3", script, "--repo", src, "--ref", oldSHA, "--out", seedOut, "--init-git").CombinedOutput(); err != nil {
+		t.Fatalf("seed public-export: %v\n%s", err, out)
+	}
+	gitRun(seedOut, "push", publicBare, "main")
+
+	// Advance origin/main to v2 while leaving local main at v1 (the trap).
+	gitRun(src, "checkout", "-b", "advance")
+	writeFiles("v2")
+	gitRun(src, "add", "-A")
+	gitRun(src, "commit", "-m", "v2")
+	newSHA := gitRun(src, "rev-parse", "HEAD")
+	gitRun(src, "push", "origin", "HEAD:main")
+	gitRun(src, "fetch", "origin", "main")
+	gitRun(src, "checkout", "main")
+
+	runExport := func(extra ...string) (string, int) {
+		t.Helper()
+		outDir := filepath.Join(tmp, "out-"+strings.ReplaceAll(strings.Join(extra, "_"), "/", "_"))
+		if len(outDir) > 120 {
+			outDir = filepath.Join(t.TempDir(), "out")
+		}
+		args := append([]string{script, "--repo", src, "--out", outDir}, extra...)
+		cmd := exec.Command("python3", args...)
+		o, err := cmd.CombinedOutput()
+		code := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return string(o), code
+	}
+
+	// 1. Bare local `main` and `refs/heads/main` are refused.
+	for _, bad := range []string{"main", "refs/heads/main"} {
+		out, code := runExport("--ref", bad)
+		if code != 2 || !strings.Contains(out, "refusing bare local ref") {
+			t.Errorf("--ref %s: exit %d, want 2 refusing bare local ref:\n%s", bad, code, out)
+		}
+	}
+
+	// 2. --onto without --ref or with --ref HEAD is refused.
+	for _, extra := range [][]string{
+		{"--onto", publicBare, "--commit-msg", "r1"},
+		{"--ref", "HEAD", "--onto", publicBare, "--commit-msg", "r1"},
+	} {
+		out, code := runExport(extra...)
+		if code != 2 || !strings.Contains(out, "--onto requires an explicit --ref") {
+			t.Errorf("args %v: exit %d, want 2:\n%s", extra, code, out)
+		}
+	}
+
+	// 3. Stale commit SHA behind origin/main is refused by default.
+	out, code := runExport("--ref", oldSHA)
+	if code != 2 || !strings.Contains(out, "behind origin/main") {
+		t.Errorf("stale SHA %s: exit %d, want 2 behind origin/main:\n%s", oldSHA, code, out)
+	}
+
+	// 4. Stale commit SHA succeeds only with explicit --allow-behind-origin.
+	out, code = runExport("--ref", oldSHA, "--allow-behind-origin")
+	if code != 0 || !strings.Contains(out, oldSHA) {
+		t.Errorf("stale SHA with --allow-behind-origin: exit %d:\n%s", code, out)
+	}
+
+	// 5. origin/main with --onto succeeds and exports v2 (resolved to newSHA).
+	out, code = runExport("--ref", "origin/main", "--onto", publicBare, "--commit-msg", "r2: v2")
+	if code != 0 || !strings.Contains(out, newSHA) || !strings.Contains(out, "committed") {
+		t.Errorf("--ref origin/main --onto: exit %d:\n%s", code, out)
+	}
+
+	// 6. Explicit 40-hex SHA at origin/main succeeds.
+	out, code = runExport("--ref", newSHA, "--onto", publicBare, "--commit-msg", "r2: v2")
+	if code != 0 || !strings.Contains(out, newSHA) {
+		t.Errorf("--ref %s --onto: exit %d:\n%s", newSHA, code, out)
+	}
+}

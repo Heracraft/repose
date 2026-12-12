@@ -1669,7 +1669,7 @@ func (e *Engine) onResult(ctx context.Context, op *store.Op, phase string, res *
 		// so: the marker goes now rather than when hostd's event lands,
 		// so the phases after it never read a stale row (I-818).
 		if w := res.GetWake(); w == nil || (w.WasResting && w.GetWaitsFor() == "") {
-			if _, err := e.pool.Exec(ctx, "update projects set resting_since = null where id = $1 and resting_since is not null", p.ID); err != nil {
+			if _, err := e.pool.Exec(ctx, "update projects set resting_since = null, resting_tier = null, resting_tier_at = null where id = $1 and (resting_since is not null or resting_tier is not null)", p.ID); err != nil {
 				return err
 			}
 		}
@@ -1980,7 +1980,7 @@ func (e *Engine) markDestroyed(ctx context.Context, op *store.Op, projectID uuid
 	// snapshot a restore counts (restore.go), and the plan's disk reads
 	// live projects only.
 	tag, err := e.pool.Exec(ctx, `update projects set state = 'destroyed', destroyed_at = now(), host_id = null, guest_id = null, guest_ip = null, vsock_cid = null,
-		last_error = null, host_unreachable = false, resting_since = null, vm_size = null
+		last_error = null, host_unreachable = false, resting_since = null, resting_tier = null, resting_tier_at = null, vm_size = null
 		where id = $1 and destroyed_at is null`, projectID)
 	if err != nil {
 		return err

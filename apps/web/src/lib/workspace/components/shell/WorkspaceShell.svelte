@@ -40,6 +40,17 @@
 		workspaceStore.inspectorMode === 'browser' ? 'browser' : 'preview'
 	);
 
+	// Exclude well-known non-HTTP database/broker/platform ports from the App Preview count badge
+	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
+	let selfPort = $derived(
+		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0
+	);
+	let mobilePreviewPortCount = $derived(
+		workspaceStore.ports.filter(
+			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
+		).length
+	);
+
 	let pendingAccessCount = $derived(
 		workspaceStore.governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
 			workspaceStore.activeMachine?.pending_approvals ??
@@ -174,8 +185,8 @@
 										onclick={() => setMobilePreview('preview')}
 									>
 										<span>App Preview</span>
-										{#if workspaceStore.ports.length > 0}
-											<span class="ws-mob-subbadge ws-tabular">{workspaceStore.ports.length}</span>
+										{#if mobilePreviewPortCount > 0}
+											<span class="ws-mob-subbadge ws-tabular">{mobilePreviewPortCount}</span>
 										{/if}
 									</button>
 									<button
@@ -303,7 +314,7 @@
 		inset: 0;
 		z-index: 40;
 		border: 0;
-		background: var(--hk-scrim);
+		background: var(--ws-modal-scrim);
 		cursor: default;
 	}
 
@@ -312,7 +323,7 @@
 		top: 0;
 		bottom: 0;
 		left: 0;
-		width: 280px;
+		width: var(--ws-rail-w, 264px);
 		max-width: 86vw;
 		z-index: 50;
 		border-right: 1px solid var(--ws-border-soft);
@@ -410,17 +421,18 @@
 	.ws-mob-subbar-wrap {
 		padding: 6px 10px;
 		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-rail-bg);
+		background: var(--ws-canvas-bg);
 		flex: none;
 	}
 
 	.ws-mob-subbar {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
-		gap: 3px;
-		padding: 3px;
+		gap: 4px;
+		padding: 4px;
 		border-radius: var(--ws-radius-md);
-		background: var(--ws-track-bg);
+		background: var(--ws-seg-track-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
 	}
 
 	.ws-mob-subbtn {
@@ -442,8 +454,9 @@
 	}
 
 	.ws-mob-subbtn.is-active {
-		background: var(--ws-elevated-bg);
+		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
+		font-weight: 600;
 		box-shadow: var(--ws-seg-shadow);
 	}
 

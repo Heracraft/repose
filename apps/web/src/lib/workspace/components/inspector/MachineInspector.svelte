@@ -90,11 +90,33 @@
 	const selfPort =
 		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
 
+	const NON_HTTP_SERVICE_PORTS = new Set([5432, 3306, 6379, 27017, 5672]);
+
+	function isNonHttpServicePort(port: number): boolean {
+		return NON_HTTP_SERVICE_PORTS.has(port);
+	}
+
 	const listeningPorts = $derived(
 		workspaceStore.ports.filter(
 			(p) => (!selfPort || p.port !== selfPort) && p.port !== 9227
 		)
 	);
+
+	function approvalSourceThread(apr: PendingApproval) {
+		if (!apr.thread_id) return undefined;
+		return workspaceStore.threads.find(
+			(t) => t.id === apr.thread_id && (!apr.machine || t.machine === apr.machine)
+		);
+	}
+
+	function jumpToApprovalThread(apr: PendingApproval): void {
+		const thread = approvalSourceThread(apr);
+		if (!thread) return;
+		void workspaceStore.selectThread(thread.machine, thread.id);
+		if (isMobile) {
+			workspaceStore.mobileTab = 'chat';
+		}
+	}
 
 	function isPendingConnector(conn: ConnectorGrant): boolean {
 		return (
@@ -226,10 +248,45 @@
 		actionError = null;
 	});
 
+	const TIER_NOMINAL_GB: Record<string, number> = {
+		tiny: 2,
+		small: 4,
+		large: 8,
+		xl: 16
+	};
+
+	function nominalMemoryGb(m: { size?: string; memory_mb: number }): number {
+		const rawGb = m.memory_mb / 1024;
+		if (m.size && TIER_NOMINAL_GB[m.size]) {
+			const tierGb = TIER_NOMINAL_GB[m.size];
+			if (rawGb <= 0 || Math.abs(rawGb - tierGb) / tierGb <= 0.2) {
+				return tierGb;
+			}
+		}
+		if (rawGb >= 1.5) return Math.round(rawGb);
+		return Math.round(rawGb * 10) / 10;
+	}
+
 	function formatGbFromMb(mb: number): string {
+		if (mb <= 0) return '0';
 		const gb = mb / 1024;
 		if (gb >= 10) return `${Math.round(gb * 10) / 10}`;
 		return gb.toFixed(1);
+	}
+
+	function formatRepoPath(repo: string): string {
+		return repo.replace(/^\/home\/dev\//, '~/');
+	}
+
+	function cleanPortLabel(p: {
+		port: number;
+		title?: string;
+		framework?: string;
+		process?: string;
+	}): string {
+		const raw = (p.title || p.framework || p.process || '').trim();
+		if (!raw || new RegExp(`^port\\s+${p.port}$`, 'i').test(raw)) return '';
+		return raw;
 	}
 
 	function formatSizeMb(mb: number): string {
@@ -670,7 +727,7 @@
 						{#if isFrozen}
 							<Snowflake size={12} />
 						{:else if isPaused}
-							<span class="mi-dot-paused"></span>
+							<span class="ws-dot-paused"></span>
 						{:else if isStopped}
 							<span class="ws-dot-stopped"></span>
 						{:else if machine.state === 'error'}
@@ -697,10 +754,10 @@
 						class:is-active={fullWidth}
 						aria-pressed={fullWidth}
 						onclick={onToggleFullWidth}
-						title={fullWidth ? 'Split view (Esc)' : 'Full width'}
-						aria-label={fullWidth ? 'Restore split view' : 'Expand to full width'}
+						title={fullWidth ? 'Restore split view (Esc)' : 'Expand panel width'}
+						aria-label={fullWidth ? 'Restore split view' : 'Expand panel width'}
 					>
-						<Icons name={fullWidth ? 'split' : 'maximize'} size={14} />
+						<Icons name={fullWidth ? 'split' : 'panel-expand'} size={14} />
 					</button>
 				{/if}
 
@@ -723,16 +780,35 @@
 		<div class="mi-empty">No machine selected.</div>
 	{:else}
 		{#snippet overviewContent()}
-			<div class="mi-kv-list">
-				<div class="mi-kv-row mi-kv-row--power">
-					<span class="mi-kv-k">Power</span>
+			{@const totalMemGb = nominalMemoryGb(machine)}
+			<div class="mi-overview-stack">
+				<div class="mi-state-summary">
+					<div class="mi-state-lead">
+						<span class="mi-status-glyph" aria-hidden="true">
+							{#if isFrozen}
+								<Snowflake size={12} />
+							{:else if isPaused}
+								<span class="ws-dot-paused"></span>
+							{:else if isStopped}
+								<span class="ws-dot-stopped"></span>
+							{:else if machine.state === 'error'}
+								<span class="ws-dot-err"></span>
+							{:else}
+								<span class="ws-dot-ok"></span>
+							{/if}
+						</span>
+						<span class="mi-state-label" class:is-err={machine.state === 'error'}>
+							{plainStatusLabel}
+						</span>
+					</div>
+
 					<div class="mi-power-inline">
 						{#if isLocalHost}
-							<span class="mi-kv-muted">Always on · local host</span>
+							<span class="mi-state-meta">Always on · local host</span>
 						{:else if isAwake}
 							<button
 								type="button"
-								class="mi-subtle-btn ws-interactive"
+								class="mi-tonal-btn ws-interactive"
 								disabled={busyLifecycle !== null}
 								onclick={() => void runAction('freeze')}
 							>
@@ -757,7 +833,8 @@
 											class="mi-overflow-item ws-interactive"
 											onclick={() => void runAction('pause')}
 										>
-											{busyLifecycle === 'pause' ? 'Pausing…' : 'Pause'}
+											<Icons name="pause" size={13} />
+											<span>{busyLifecycle === 'pause' ? 'Pausing…' : 'Pause'}</span>
 										</button>
 										<button
 											type="button"
@@ -768,7 +845,8 @@
 												confirmShutdown = true;
 											}}
 										>
-											Shut down
+											<Icons name="power" size={13} />
+											<span>Shut down</span>
 										</button>
 									</div>
 								{/if}
@@ -804,7 +882,8 @@
 												confirmShutdown = true;
 											}}
 										>
-											Shut down
+											<Icons name="power" size={13} />
+											<span>Shut down</span>
 										</button>
 									</div>
 								{/if}
@@ -818,84 +897,85 @@
 							>
 								{busyLifecycle === 'start' ? 'Starting…' : 'Start'}
 							</button>
-						{:else}
-							<span class="mi-kv-muted">{plainStatusLabel}</span>
 						{/if}
 					</div>
 				</div>
 
-				<div class="mi-kv-row">
-					<span class="mi-kv-k">Size</span>
-					<span class="mi-kv-v ws-mono">
-						{machine.size} · {formatGbFromMb(machine.memory_mb)} GB
-					</span>
-				</div>
-
-				<div class="mi-kv-row mi-kv-row--meter">
-					<span class="mi-kv-k">Memory</span>
-					<div class="mi-meter-col">
-						<span class="mi-kv-v ws-mono ws-tabular">
-							{formatGbFromMb(machine.memory_used_mb)} / {formatGbFromMb(machine.memory_mb)} GB
+				<div class="mi-kv-list">
+					<div class="mi-kv-row">
+						<span class="mi-kv-k">Size</span>
+						<span class="mi-kv-v ws-mono">
+							<span>{machine.size}</span>
+							<span class="mi-kv-unit"> · {totalMemGb} GB</span>
 						</span>
-						<div class="mi-meter-track">
-							<div
-								class="mi-meter-fill"
-								class:is-err={meterTone(ramPct) === 'err'}
-								style:width={`${ramPct}%`}
-							></div>
+					</div>
+
+					<div class="mi-kv-row mi-kv-row--meter">
+						<span class="mi-kv-k">Memory</span>
+						<div class="mi-meter-col">
+							<span class="mi-kv-v ws-mono ws-tabular">
+								{formatGbFromMb(machine.memory_used_mb)} / {totalMemGb} GB
+							</span>
+							<div class="mi-meter-track">
+								<div
+									class="mi-meter-fill"
+									class:is-err={meterTone(ramPct) === 'err'}
+									style:width={`${ramPct}%`}
+								></div>
+							</div>
 						</div>
 					</div>
-				</div>
 
-				<div class="mi-kv-row mi-kv-row--meter">
-					<span class="mi-kv-k">Disk</span>
-					<div class="mi-meter-col">
-						<span class="mi-kv-v ws-mono ws-tabular">
-							{Math.round(machine.disk_used_gb)} / {Math.round(machine.disk_gb)} GB
-						</span>
-						<div class="mi-meter-track">
-							<div
-								class="mi-meter-fill"
-								class:is-err={meterTone(diskPct) === 'err'}
-								style:width={`${diskPct}%`}
-							></div>
+					<div class="mi-kv-row mi-kv-row--meter">
+						<span class="mi-kv-k">Disk</span>
+						<div class="mi-meter-col">
+							<span class="mi-kv-v ws-mono ws-tabular">
+								{Math.round(machine.disk_used_gb)} / {Math.round(machine.disk_gb)} GB
+							</span>
+							<div class="mi-meter-track">
+								<div
+									class="mi-meter-fill"
+									class:is-err={meterTone(diskPct) === 'err'}
+									style:width={`${diskPct}%`}
+								></div>
+							</div>
 						</div>
 					</div>
-				</div>
 
-				<div class="mi-kv-row">
-					<span class="mi-kv-k">Host</span>
-					<span class="mi-kv-v ws-mono">
-						{machine.is_local ? 'local' : machine.host_name || 'hosted'}
-					</span>
-				</div>
-
-				<div class="mi-kv-row">
-					<span class="mi-kv-k">Repository</span>
-					{#if machine.default_repo}
-						<span class="mi-kv-v ws-mono" title={machine.default_repo}>
-							{machine.default_repo}
+					<div class="mi-kv-row">
+						<span class="mi-kv-k">Host</span>
+						<span class="mi-kv-v ws-mono">
+							{machine.is_local ? 'local' : machine.host_name || 'hosted'}
 						</span>
-					{:else}
-						<span class="mi-kv-muted">None</span>
-					{/if}
-				</div>
+					</div>
 
-				<div class="mi-kv-row">
-					<span class="mi-kv-k">SSH</span>
-					<div class="mi-ssh-val">
-						<code class="mi-ssh-cmd ws-mono" title={`repose ssh ${machine.slug}`}>
-							repose ssh {machine.slug}
-						</code>
-						<button
-							type="button"
-							class="mi-icon-btn mi-ssh-copy ws-interactive"
-							aria-label="Copy SSH command"
-							title="Copy SSH command"
-							onclick={() => copySshCommand(machine.slug)}
-						>
-							<Icons name="copy" size={13} />
-						</button>
+					<div class="mi-kv-row">
+						<span class="mi-kv-k">Repository</span>
+						{#if machine.default_repo}
+							<span class="mi-kv-v ws-mono" title={machine.default_repo}>
+								{formatRepoPath(machine.default_repo)}
+							</span>
+						{:else}
+							<span class="mi-kv-muted">None</span>
+						{/if}
+					</div>
+
+					<div class="mi-kv-row mi-kv-row--ssh">
+						<span class="mi-kv-k">SSH</span>
+						<div class="mi-ssh-val">
+							<code class="mi-ssh-cmd ws-mono" title={`repose ssh ${machine.slug}`}>
+								repose ssh {machine.slug}
+							</code>
+							<button
+								type="button"
+								class="mi-icon-btn mi-ssh-copy ws-interactive"
+								aria-label="Copy SSH command"
+								title="Copy SSH command"
+								onclick={() => copySshCommand(machine.slug)}
+							>
+								<Icons name="copy" size={13} />
+							</button>
+						</div>
 					</div>
 				</div>
 			</div>
@@ -987,7 +1067,8 @@
 				{#if isAwake && listeningPorts.length > 0}
 					<div class="mi-flat-list">
 						{#each listeningPorts as p (p.port)}
-							{@const portLabel = (p.title || p.framework || p.process || '').trim()}
+							{@const portLabel = cleanPortLabel(p)}
+							{@const isTcpOnly = isNonHttpServicePort(p.port)}
 							<div class="mi-flat-row mi-port-row">
 								<div class="mi-row-main">
 									<div class="mi-port-meta">
@@ -997,15 +1078,18 @@
 											<span class="mi-port-label" title={portLabel}>{portLabel}</span>
 										{/if}
 									</div>
-									<button
-										type="button"
-										class="mi-ghost-btn mi-port-open ws-interactive"
-										aria-label={`Open preview on port ${p.port}`}
-										onclick={() => openPort(p.port)}
-									>
-										<span>Open</span>
-										<span aria-hidden="true">↗</span>
-									</button>
+									{#if isTcpOnly}
+										<span class="mi-port-kind ws-mono">TCP</span>
+									{:else}
+										<button
+											type="button"
+											class="mi-ghost-btn mi-port-open ws-interactive"
+											aria-label={`Open preview on port ${p.port}`}
+											onclick={() => openPort(p.port)}
+										>
+											<span>Preview</span>
+										</button>
+									{/if}
 								</div>
 							</div>
 						{/each}
@@ -1029,6 +1113,13 @@
 					<div class="mi-apr-list">
 						{#each pendingApprovals as apr (apr.id)}
 							{@const selectedDur = getApprovalDuration(apr)}
+							{@const sourceThread = approvalSourceThread(apr)}
+							{@const isActiveCanvasThread = Boolean(
+								!isMobile &&
+									sourceThread &&
+									!workspaceStore.draftNewThread &&
+									workspaceStore.activeThreadId === sourceThread.id
+							)}
 							<div class="mi-apr-row">
 								<div class="mi-apr-top">
 									<span class="mi-apr-badge">
@@ -1039,6 +1130,22 @@
 										<span class="mi-scope-chip ws-mono">{apr.scope}</span>
 									{/if}
 								</div>
+								{#if sourceThread}
+									{#if isActiveCanvasThread}
+										<p class="mi-apr-thread" title={sourceThread.title}>
+											Open in thread · {sourceThread.title}
+										</p>
+									{:else}
+										<button
+											type="button"
+											class="mi-apr-thread-btn ws-interactive"
+											title={`Open thread: ${sourceThread.title}`}
+											onclick={() => jumpToApprovalThread(apr)}
+										>
+											From: {sourceThread.title}
+										</button>
+									{/if}
+								{/if}
 								{#if apr.scope_description}
 									<p class="mi-apr-desc">{apr.scope_description}</p>
 								{/if}
@@ -1327,7 +1434,7 @@
 					{#if !schedFormOpen}
 						<button
 							type="button"
-							class="mi-subtle-btn ws-interactive"
+							class="mi-tonal-btn ws-interactive"
 							onclick={openNewScheduleForm}
 						>
 							+ New schedule
@@ -1468,97 +1575,56 @@
 				{#if scheduleTriggers.length === 0}
 					<p class="mi-empty-line">No schedules configured</p>
 				{:else}
-					<div class="mi-sched-filters" role="group" aria-label="Filter schedules">
-						<button
-							type="button"
-							class="mi-filter-chip ws-interactive"
-							class:is-active={schedFilter === 'all'}
-							onclick={() => (schedFilter = 'all')}
-						>
-							All <span class="ws-tabular">{scheduleTriggers.length}</span>
-						</button>
-						<button
-							type="button"
-							class="mi-filter-chip ws-interactive"
-							class:is-active={schedFilter === 'active'}
-							onclick={() => (schedFilter = 'active')}
-						>
-							Active <span class="ws-tabular">{activeScheduleCount}</span>
-						</button>
-						{#if failingScheduleCount > 0}
-							<button
-								type="button"
-								class="mi-filter-chip mi-filter-chip--err ws-interactive"
-								class:is-active={schedFilter === 'failing'}
-								onclick={() => (schedFilter = 'failing')}
-							>
-								Failing <span class="ws-tabular">{failingScheduleCount}</span>
-							</button>
-						{/if}
-						{#if scheduleTriggers.length > activeScheduleCount}
+					{#if scheduleTriggers.length > 1}
+						<div class="mi-sched-filters" role="group" aria-label="Filter schedules">
 							<button
 								type="button"
 								class="mi-filter-chip ws-interactive"
-								class:is-active={schedFilter === 'paused'}
-								onclick={() => (schedFilter = 'paused')}
+								class:is-active={schedFilter === 'all'}
+								onclick={() => (schedFilter = 'all')}
 							>
-								Paused <span class="ws-tabular">{scheduleTriggers.length - activeScheduleCount}</span>
+								All <span class="ws-tabular">{scheduleTriggers.length}</span>
 							</button>
-						{/if}
-					</div>
+							<button
+								type="button"
+								class="mi-filter-chip ws-interactive"
+								class:is-active={schedFilter === 'active'}
+								onclick={() => (schedFilter = 'active')}
+							>
+								Active <span class="ws-tabular">{activeScheduleCount}</span>
+							</button>
+							{#if failingScheduleCount > 0}
+								<button
+									type="button"
+									class="mi-filter-chip mi-filter-chip--err ws-interactive"
+									class:is-active={schedFilter === 'failing'}
+									onclick={() => (schedFilter = 'failing')}
+								>
+									Failing <span class="ws-tabular">{failingScheduleCount}</span>
+								</button>
+							{/if}
+							{#if scheduleTriggers.length > activeScheduleCount}
+								<button
+									type="button"
+									class="mi-filter-chip ws-interactive"
+									class:is-active={schedFilter === 'paused'}
+									onclick={() => (schedFilter = 'paused')}
+								>
+									Paused <span class="ws-tabular">{scheduleTriggers.length - activeScheduleCount}</span>
+								</button>
+							{/if}
+						</div>
+					{/if}
 					<div class="mi-flat-list">
 						{#each filteredScheduleTriggers as trig (trig.id)}
 							{@const enabled = trig.enabled}
 							{@const isMenuOpen = schedMenuFor === trig.id}
-							<div class="mi-flat-row">
-								<div class="mi-row-main mi-sched-main">
-									<div class="mi-row-info">
-										<span class="mi-row-name" class:is-paused={!enabled}>
-											{trig.name}
-										</span>
-										<span class="mi-row-sub">
-											{formatScheduleSpec(trig.spec)}
-										</span>
-										{#if trig.last_run}
-											<div class="mi-row-sub">
-												<span
-													class="hk-dot"
-													class:hk-dot--on={trig.last_run.status === 'ok'}
-													class:hk-dot--busy={trig.last_run.status === 'running'}
-													class:hk-dot--err={trig.last_run.status === 'error'}
-													aria-hidden="true"
-												></span>
-												<span>
-													{trig.last_run.status === 'ok'
-														? 'Succeeded'
-														: trig.last_run.status === 'running'
-															? 'Running'
-															: 'Failed'}
-												</span>
-												<span class="ws-tabular">
-													· {formatRelative(trig.last_run.started_at)}
-													{#if formatLocalTime(trig.last_run.started_at)}
-														({formatLocalTime(trig.last_run.started_at)})
-													{/if}
-												</span>
-												{#if trig.last_run.wake_ms}
-													<span class="mi-muted-tag">
-														{formatWakeMs(trig.last_run.wake_ms)}
-													</span>
-												{/if}
-											</div>
-										{/if}
-									</div>
-
-									<div class="mi-sched-actions">
-										<button
-											type="button"
-											class="mi-subtle-btn mi-run-btn ws-interactive"
-											disabled={busyTriggerId === trig.id || !enabled}
-											onclick={() => void handleFireTrigger(trig.id)}
-										>
-											{busyTriggerId === trig.id ? 'Running…' : 'Run now'}
-										</button>
+							<div class="mi-flat-row mi-auto-row">
+								<div class="mi-auto-head">
+									<span class="mi-row-name" class:is-paused={!enabled}>
+										{trig.name}
+									</span>
+									<div class="mi-auto-controls">
 										<button
 											type="button"
 											role="switch"
@@ -1574,10 +1640,60 @@
 												<span class="mi-switch-thumb"></span>
 											</span>
 										</button>
+									</div>
+								</div>
+
+								<span class="mi-row-sub">
+									{formatScheduleSpec(trig.spec)}
+								</span>
+
+								<div class="mi-auto-foot">
+									{#if trig.last_run}
+										<div class="mi-row-sub mi-auto-status">
+											<span
+												class="hk-dot"
+												class:hk-dot--on={trig.last_run.status === 'ok'}
+												class:hk-dot--busy={trig.last_run.status === 'running'}
+												class:hk-dot--err={trig.last_run.status === 'error'}
+												aria-hidden="true"
+											></span>
+											<span class:mi-tone-err={trig.last_run.status === 'error'}>
+												{trig.last_run.status === 'ok'
+													? 'Succeeded'
+													: trig.last_run.status === 'running'
+														? 'Running'
+														: 'Failed'}
+											</span>
+											<span class="mi-auto-time ws-tabular">
+												<span class="mi-dot-sep" aria-hidden="true">·</span>
+												<span>
+													{formatRelative(trig.last_run.started_at)}{#if formatLocalTime(trig.last_run.started_at)}{' '}({formatLocalTime(trig.last_run.started_at)}){/if}
+												</span>
+											</span>
+											{#if trig.last_run.wake_ms}
+												<span class="mi-muted-tag">
+													{formatWakeMs(trig.last_run.wake_ms)}
+												</span>
+											{/if}
+										</div>
+									{:else}
+										<span class="mi-row-sub">Not run yet</span>
+									{/if}
+
+									<div class="mi-auto-foot-actions">
+										<button
+											type="button"
+											class="mi-tonal-btn mi-run-btn ws-interactive"
+											disabled={busyTriggerId === trig.id || !enabled}
+											onclick={() => void handleFireTrigger(trig.id)}
+										>
+											<Icons name="play" size={11} />
+											<span>{busyTriggerId === trig.id ? 'Running…' : 'Run now'}</span>
+										</button>
 										<div class="mi-overflow-wrap">
 											<button
 												type="button"
-												class="mi-icon-btn ws-interactive"
+												class="mi-icon-btn mi-auto-more ws-interactive"
 												disabled={busyDeleteTriggerId === trig.id}
 												aria-expanded={isMenuOpen}
 												aria-label={`More actions for ${trig.name}`}
@@ -1599,7 +1715,8 @@
 															confirmDeleteSchedId = trig.id;
 														}}
 													>
-														Delete
+														<Icons name="trash" size={13} />
+														<span>Delete</span>
 													</button>
 												</div>
 											{/if}
@@ -1646,55 +1763,12 @@
 					<div class="mi-flat-list">
 						{#each webhookTriggers as trig (trig.id)}
 							{@const enabled = trig.enabled}
-							<div class="mi-flat-row">
-								<div class="mi-row-main mi-sched-main">
-									<div class="mi-row-info">
-										<span class="mi-row-name" class:is-paused={!enabled}>
-											{trig.name}
-										</span>
-										<span class="mi-row-sub ws-mono">
-											{trig.spec}
-										</span>
-										{#if trig.last_run}
-											<div class="mi-row-sub">
-												<span
-													class="hk-dot"
-													class:hk-dot--on={trig.last_run.status === 'ok'}
-													class:hk-dot--busy={trig.last_run.status === 'running'}
-													class:hk-dot--err={trig.last_run.status === 'error'}
-													aria-hidden="true"
-												></span>
-												<span>
-													{trig.last_run.status === 'ok'
-														? 'Succeeded'
-														: trig.last_run.status === 'running'
-															? 'Running'
-															: 'Failed'}
-												</span>
-												<span class="ws-tabular">
-													· {formatRelative(trig.last_run.started_at)}
-													{#if formatLocalTime(trig.last_run.started_at)}
-														({formatLocalTime(trig.last_run.started_at)})
-													{/if}
-												</span>
-												{#if trig.last_run.wake_ms}
-													<span class="mi-muted-tag">
-														{formatWakeMs(trig.last_run.wake_ms)}
-													</span>
-												{/if}
-											</div>
-										{/if}
-									</div>
-
-									<div class="mi-sched-actions">
-										<button
-											type="button"
-											class="mi-subtle-btn mi-run-btn ws-interactive"
-											disabled={busyTriggerId === trig.id || !enabled}
-											onclick={() => void handleFireTrigger(trig.id)}
-										>
-											{busyTriggerId === trig.id ? 'Running…' : 'Run now'}
-										</button>
+							<div class="mi-flat-row mi-auto-row">
+								<div class="mi-auto-head">
+									<span class="mi-row-name" class:is-paused={!enabled}>
+										{trig.name}
+									</span>
+									<div class="mi-auto-controls">
 										<button
 											type="button"
 											role="switch"
@@ -1711,6 +1785,54 @@
 											</span>
 										</button>
 									</div>
+								</div>
+
+								<span class="mi-row-sub ws-mono">
+									{trig.spec}
+								</span>
+
+								<div class="mi-auto-foot">
+									{#if trig.last_run}
+										<div class="mi-row-sub mi-auto-status">
+											<span
+												class="hk-dot"
+												class:hk-dot--on={trig.last_run.status === 'ok'}
+												class:hk-dot--busy={trig.last_run.status === 'running'}
+												class:hk-dot--err={trig.last_run.status === 'error'}
+												aria-hidden="true"
+											></span>
+											<span class:mi-tone-err={trig.last_run.status === 'error'}>
+												{trig.last_run.status === 'ok'
+													? 'Succeeded'
+													: trig.last_run.status === 'running'
+														? 'Running'
+														: 'Failed'}
+											</span>
+											<span class="mi-auto-time ws-tabular">
+												<span class="mi-dot-sep" aria-hidden="true">·</span>
+												<span>
+													{formatRelative(trig.last_run.started_at)}{#if formatLocalTime(trig.last_run.started_at)}{' '}({formatLocalTime(trig.last_run.started_at)}){/if}
+												</span>
+											</span>
+											{#if trig.last_run.wake_ms}
+												<span class="mi-muted-tag">
+													{formatWakeMs(trig.last_run.wake_ms)}
+												</span>
+											{/if}
+										</div>
+									{:else}
+										<span class="mi-row-sub">Not run yet</span>
+									{/if}
+
+									<button
+										type="button"
+										class="mi-tonal-btn mi-run-btn ws-interactive"
+										disabled={busyTriggerId === trig.id || !enabled}
+										onclick={() => void handleFireTrigger(trig.id)}
+									>
+										<Icons name="play" size={11} />
+										<span>{busyTriggerId === trig.id ? 'Running…' : 'Run now'}</span>
+									</button>
 								</div>
 							</div>
 						{/each}
@@ -1755,7 +1877,7 @@
 
 									<button
 										type="button"
-										class="mi-ghost-btn ws-interactive"
+										class="mi-tonal-btn mi-run-btn ws-interactive"
 										aria-label={`Copy webhook URL for ${wh.name}`}
 										onclick={() => copyWebhookUrl(wh.url)}
 									>
@@ -1776,7 +1898,7 @@
 					<h3 class="mi-sec-title">Snapshots</h3>
 					<button
 						type="button"
-						class="mi-subtle-btn ws-interactive"
+						class="mi-tonal-btn ws-interactive"
 						onclick={() => (snapshotFormOpen = !snapshotFormOpen)}
 					>
 						{snapshotFormOpen ? 'Cancel' : '+ Save snapshot'}
@@ -2040,17 +2162,6 @@
 		flex: none;
 	}
 
-	.mi-dot-paused {
-		display: inline-block;
-		width: 7px;
-		height: 7px;
-		border-radius: 999px;
-		background: transparent;
-		border: 1.5px solid var(--ws-ink-3);
-		box-sizing: border-box;
-		flex: none;
-	}
-
 	.mi-title {
 		margin: 0;
 		font-size: var(--ws-text-base);
@@ -2268,7 +2379,49 @@
 		color: var(--ws-ink-3);
 	}
 
-	/* Overview Linear 2-column hairline key-value list */
+	/* Overview Unified Power/State Summary + Linear 2-column hairline key-value list */
+	.mi-overview-stack {
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+	}
+
+	.mi-state-summary {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		padding: 2px 0 12px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		min-width: 0;
+	}
+
+	.mi-state-lead {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+	}
+
+	.mi-state-label {
+		font-size: var(--ws-text-md);
+		font-weight: 600;
+		color: var(--ws-ink);
+		white-space: nowrap;
+	}
+	.mi-state-label.is-err {
+		color: var(--hk-err);
+	}
+
+	.mi-state-meta {
+		font-size: var(--ws-text-sm);
+		font-weight: 400;
+		color: var(--ws-ink-3);
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
 	.mi-kv-list {
 		display: flex;
 		flex-direction: column;
@@ -2288,15 +2441,12 @@
 
 	.mi-kv-row {
 		display: grid;
-		grid-template-columns: 88px minmax(0, 1fr);
+		grid-template-columns: 78px minmax(0, 1fr);
 		align-items: center;
-		gap: 12px;
+		gap: 10px;
 		padding: 11px 0;
 		border-bottom: 1px solid var(--ws-border-soft);
 		min-width: 0;
-	}
-	.mi-kv-row:first-child {
-		padding-top: 2px;
 	}
 	.mi-kv-row:last-child {
 		border-bottom: 0;
@@ -2304,8 +2454,10 @@
 	.mi-kv-row--meter {
 		align-items: start;
 	}
-	.mi-kv-row--power {
-		align-items: center;
+
+	.mi-kv-unit {
+		color: var(--ws-ink-2);
+		font-weight: 400;
 	}
 
 	.mi-kv-k {
@@ -2351,7 +2503,11 @@
 	}
 
 	.mi-ssh-cmd {
-		font-size: var(--ws-text-sm);
+		padding: 0;
+		border: 0;
+		border-radius: 0;
+		background: transparent;
+		font-size: var(--ws-text-md);
 		font-weight: 500;
 		color: var(--ws-ink);
 		min-width: 0;
@@ -2365,12 +2521,25 @@
 	}
 
 	.mi-ports-section {
+		margin-top: -10px;
 		padding-top: 12px;
+		gap: 4px;
 		border-top: 1px solid var(--ws-border-soft);
 	}
 
 	.mi-port-row {
-		padding: 7px 0;
+		padding: 8px 0;
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+	.mi-ports-section .mi-port-row:last-child {
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.mi-port-kind {
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		color: var(--ws-ink-3);
+		flex: none;
 	}
 
 	.mi-port-meta {
@@ -2476,18 +2645,22 @@
 		position: relative;
 		display: inline-flex;
 		align-items: center;
-		width: 34px;
-		height: 20px;
-		padding: 3px;
+		width: 30px;
+		height: 18px;
+		padding: 2px;
 		box-sizing: border-box;
 		border: 0;
 		border-radius: 9999px;
 		background: var(--ws-switch-off-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-switch-off-border);
 		flex: none;
-		transition: background-color 140ms var(--ws-ease);
+		transition:
+			background-color 140ms var(--ws-ease),
+			box-shadow 140ms var(--ws-ease);
 	}
 	.mi-switch.is-on {
 		background: var(--ws-switch-on-bg);
+		box-shadow: none;
 	}
 
 	.mi-switch-thumb {
@@ -2503,7 +2676,7 @@
 	}
 	.mi-switch.is-on .mi-switch-thumb {
 		background: var(--ws-switch-thumb-on);
-		transform: translateX(14px);
+		transform: translateX(12px);
 	}
 
 	/* Flat Hairline Lists (One Surface Rule — Zero Nested Boxes) */
@@ -2516,13 +2689,14 @@
 	}
 
 	.mi-filter-chip {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
 		height: 26px;
 		padding: 0 9px;
 		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-pill);
+		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
@@ -2531,22 +2705,24 @@
 		cursor: pointer;
 	}
 	.mi-filter-chip:hover {
-		background: var(--hk-hover);
+		background: var(--ws-hover-canvas);
 		color: var(--ws-ink);
 	}
 	.mi-filter-chip.is-active {
-		border-color: var(--ws-ink);
-		background: var(--ws-ink);
-		color: var(--ws-bg);
+		border-color: var(--ws-border-strong);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink);
+		font-weight: 600;
 	}
 	.mi-filter-chip--err {
 		color: var(--hk-err);
 		border-color: color-mix(in srgb, var(--hk-err) 30%, transparent);
 	}
 	.mi-filter-chip--err.is-active {
-		border-color: var(--hk-err);
-		background: var(--hk-err);
-		color: #fff;
+		border-color: color-mix(in srgb, var(--hk-err) 45%, transparent);
+		background: var(--hk-err-wash);
+		color: var(--hk-err);
+		font-weight: 600;
 	}
 
 	.mi-flat-list {
@@ -2629,21 +2805,46 @@
 		display: flex;
 		flex-direction: column;
 		gap: 6px;
-		padding: 12px 14px 12px 18px;
+		padding: 12px 14px 12px 17px;
 		border: 1px solid var(--ws-approval-border);
 		border-radius: var(--ws-radius-md);
 		background: var(--ws-approval-bg);
 		box-shadow: var(--ws-elevated-shadow);
+		overflow: hidden;
 	}
 	.mi-apr-row::before {
 		content: '';
 		position: absolute;
-		left: 6px;
-		top: 10px;
-		bottom: 10px;
-		width: 2px;
-		border-radius: 2px;
+		left: 0;
+		top: 0;
+		bottom: 0;
+		width: 3px;
 		background: var(--hk-warn-dot);
+	}
+
+	.mi-apr-thread,
+	.mi-apr-thread-btn {
+		margin: 0;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		line-height: 16px;
+		color: var(--ws-ink-3);
+		text-align: left;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		max-width: 100%;
+	}
+	.mi-apr-thread-btn {
+		align-self: flex-start;
+		cursor: pointer;
+	}
+	.mi-apr-thread-btn:hover {
+		color: var(--ws-ink);
+		text-decoration: underline;
 	}
 
 	.mi-apr-top {
@@ -2739,7 +2940,7 @@
 		padding: 2px;
 		gap: 2px;
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-track-bg);
+		background: var(--ws-seg-track-bg);
 	}
 
 	.mi-dur-btn {
@@ -2758,7 +2959,7 @@
 		color: var(--ws-ink);
 	}
 	.mi-dur-btn.is-selected {
-		background: var(--ws-elevated-bg);
+		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
 		box-shadow: var(--ws-seg-shadow);
 	}
@@ -2785,8 +2986,10 @@
 	/* Buttons */
 	.mi-primary-btn,
 	.mi-subtle-btn,
+	.mi-tonal-btn,
 	.mi-ghost-btn,
 	.mi-danger-solid {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
@@ -2820,6 +3023,16 @@
 		background: var(--ws-hover-canvas);
 	}
 
+	.mi-tonal-btn {
+		border: 0;
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
+	}
+	.mi-tonal-btn:hover:not(:disabled) {
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
+	}
+
 	.mi-ghost-btn {
 		border: 0;
 		background: transparent;
@@ -2845,13 +3058,14 @@
 	}
 
 	.mi-primary-btn:disabled {
-		background: var(--ws-surface-subtle);
-		color: var(--ws-ink-3);
+		background: var(--ws-btn-disabled-bg);
+		color: var(--ws-btn-disabled-ink);
 		border: 1px solid var(--ws-border-soft);
 		opacity: 1;
 		cursor: not-allowed;
 	}
 	.mi-subtle-btn:disabled,
+	.mi-tonal-btn:disabled,
 	.mi-ghost-btn:disabled,
 	.mi-danger-solid:disabled {
 		opacity: 0.45;
@@ -3022,7 +3236,7 @@
 		gap: 2px;
 		padding: 2px;
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-track-bg);
+		background: var(--ws-seg-track-bg);
 	}
 
 	.mi-seg-btn {
@@ -3045,7 +3259,7 @@
 		color: var(--ws-ink);
 	}
 	.mi-seg-btn.is-selected {
-		background: var(--ws-elevated-bg);
+		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
 		box-shadow: var(--ws-seg-shadow);
 	}
@@ -3082,20 +3296,72 @@
 		padding-top: 2px;
 	}
 
-	.mi-sched-main {
-		align-items: center;
-		gap: 10px;
+	.mi-auto-row {
+		gap: 4px;
+		padding: 12px 0;
 	}
 
-	.mi-sched-actions {
+	.mi-auto-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		min-width: 0;
+	}
+
+	.mi-auto-controls {
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
+		gap: 4px;
 		flex: none;
 	}
 
+	.mi-auto-foot {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-top: 4px;
+		min-width: 0;
+	}
+
+	.mi-auto-foot-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		flex: none;
+		margin-left: auto;
+	}
+
+	.mi-auto-more {
+		width: 26px;
+		height: 26px;
+	}
+
+	.mi-auto-status {
+		min-width: 0;
+		flex: 1 1 auto;
+		gap: 5px;
+	}
+
+	.mi-auto-time {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		white-space: nowrap;
+	}
+
+	.mi-dot-sep {
+		color: var(--ws-ink-muted);
+	}
+
 	.mi-run-btn {
-		padding: 0 10px;
+		height: 26px;
+		padding: 0 9px;
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-2);
+		flex: none;
 	}
 
 	.mi-wh-head {
@@ -3199,6 +3465,7 @@
 	.mi-overflow-item {
 		display: flex;
 		align-items: center;
+		gap: 7px;
 		width: 100%;
 		height: 30px;
 		padding: 0 10px;
@@ -3267,7 +3534,12 @@
 		}
 
 		.mi-port-row {
-			padding: 4px 0;
+			padding: 8px 0;
+		}
+
+		.mi-ports-section {
+			margin-top: -6px;
+			gap: 2px;
 		}
 
 		.mi-access-footer {
@@ -3285,8 +3557,38 @@
 			font-size: var(--ws-text-md);
 		}
 
-		.mi-run-btn {
+		.mi-tonal-btn {
+			box-sizing: border-box;
+			height: 36px;
 			padding: 0 12px;
+			font-size: var(--ws-text-sm);
+		}
+		.mi-tonal-btn::after {
+			content: '';
+			position: absolute;
+			inset: -4px 0;
+		}
+
+		.mi-run-btn {
+			height: 34px;
+			padding: 0 11px;
+			font-size: var(--ws-text-sm);
+		}
+		.mi-run-btn::after {
+			content: '';
+			position: absolute;
+			inset: -5px 0;
+		}
+
+		.mi-filter-chip {
+			height: 34px;
+			padding: 0 12px;
+			font-size: var(--ws-text-sm);
+		}
+		.mi-filter-chip::after {
+			content: '';
+			position: absolute;
+			inset: -5px 0;
 		}
 
 		.mi-icon-btn,
@@ -3299,10 +3601,20 @@
 		}
 
 		.mi-ssh-copy {
-			margin-right: 0;
-			border-color: var(--ws-border-soft);
-			background: var(--ws-surface-subtle);
+			margin-right: -8px;
+			border-color: transparent;
+			background: transparent;
 			color: var(--ws-ink-2);
+		}
+
+		.mi-auto-controls {
+			margin-right: 0;
+		}
+
+		.mi-auto-more {
+			width: 44px;
+			height: 44px;
+			margin-right: -8px;
 		}
 
 		.mi-kv-switch {
@@ -3311,6 +3623,7 @@
 
 		.mi-switch-btn {
 			box-sizing: border-box;
+			justify-content: flex-end;
 			min-width: 44px;
 			min-height: 44px;
 			width: 44px;
@@ -3318,18 +3631,18 @@
 		}
 
 		.mi-switch {
-			width: 40px;
-			height: 24px;
-			padding: 3px;
+			width: 34px;
+			height: 20px;
+			padding: 2px;
 		}
 
 		.mi-switch-thumb {
-			width: 18px;
-			height: 18px;
+			width: 16px;
+			height: 16px;
 		}
 
 		.mi-switch.is-on .mi-switch-thumb {
-			transform: translateX(16px);
+			transform: translateX(14px);
 		}
 
 		.mi-disclosure {
@@ -3371,12 +3684,21 @@
 			font-size: var(--ws-text-md);
 		}
 
+		.mi-kv-row--ssh {
+			padding: 4px 0;
+		}
+
 		.mi-apr-btns {
 			display: grid;
 			grid-template-columns: 1fr 1fr;
 			width: 100%;
 			margin-left: 0;
 			gap: 8px;
+		}
+		.mi-apr-btns .mi-ghost-btn {
+			border: 1px solid var(--ws-border-strong);
+			background: var(--ws-canvas-bg);
+			color: var(--ws-ink);
 		}
 		.mi-apr-btns.is-tool-exec .mi-apr-session {
 			grid-column: 1 / -1;
@@ -3397,17 +3719,6 @@
 			min-height: 44px;
 			height: 44px;
 			font-size: var(--ws-text-sm);
-		}
-
-		.mi-sched-main {
-			flex-direction: column;
-			align-items: stretch;
-			gap: 10px;
-		}
-
-		.mi-sched-actions {
-			justify-content: flex-end;
-			gap: 8px;
 		}
 
 		.mi-kv-switch-row {

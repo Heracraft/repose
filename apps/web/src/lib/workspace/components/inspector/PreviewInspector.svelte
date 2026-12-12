@@ -40,18 +40,20 @@
 	const selfPort =
 		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
 
+	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
+
 	const orderedPorts = $derived.by(() => {
-		if (!selfPort) return ports;
-		const others = ports.filter((p) => p.port !== selfPort);
-		const own = ports.filter((p) => p.port === selfPort);
-		return [...others, ...own];
+		return ports.filter(
+			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
+		);
 	});
 
-	const nonSelfPortCount = $derived(
-		selfPort ? ports.filter((p) => p.port !== selfPort).length : ports.length
-	);
+	const nonSelfPortCount = $derived(orderedPorts.length);
 
 	let userPickedPort = $state<boolean>(false);
+	let portMenuOpen = $state<boolean>(false);
+	let customPortDraft = $state<string>('');
+	let customPortError = $state<string>('');
 	let viewport = $state<ViewportPreset>('fill');
 	const effectiveViewport = $derived<ViewportPreset>(isMobile ? 'fill' : viewport);
 
@@ -68,19 +70,62 @@
 	let stageHeight = $state<number>(0);
 
 	const activePortNum = $derived.by<number | null>(() => {
-		if (target.kind === 'port' && orderedPorts.some((p) => p.port === target.port)) {
-			return target.port;
+		if (target.kind === 'port') {
+			if (orderedPorts.some((p) => p.port === target.port)) {
+				return target.port;
+			}
+			if (userPickedPort && target.port > 0) {
+				return target.port;
+			}
 		}
 		const preferred =
-			orderedPorts.find((p) => p.port !== selfPort && p.http_ok) ??
-			orderedPorts.find((p) => p.port !== selfPort) ??
-			orderedPorts[0];
+			orderedPorts.find((p) => p.http_ok) ?? orderedPorts[0];
 		return preferred?.port ?? null;
 	});
 
 	const activePortObj = $derived<ListeningPort | undefined>(
-		activePortNum !== null ? orderedPorts.find((p) => p.port === activePortNum) : undefined
+		activePortNum !== null ? ports.find((p) => p.port === activePortNum) : undefined
 	);
+
+	function submitCustomPort(): void {
+		const raw = customPortDraft.trim().replace(/^:/, '');
+		const num = Number(raw);
+		if (!/^\d+$/.test(raw) || !Number.isInteger(num) || num < 1 || num > 65535) {
+			customPortError = 'Enter a port between 1 and 65535';
+			return;
+		}
+		customPortError = '';
+		customPortDraft = '';
+		portMenuOpen = false;
+		userPickedPort = true;
+		workspaceStore.openPortPreview(num);
+	}
+
+	function selectDetectedPort(port: number): void {
+		portMenuOpen = false;
+		customPortError = '';
+		userPickedPort = true;
+		workspaceStore.openPortPreview(port);
+	}
+
+	function autofocusInput(node: HTMLElement): void {
+		requestAnimationFrame(() => node.focus());
+	}
+
+	let portAnchorEl: HTMLDivElement | undefined = $state();
+
+	function handleWindowPointerDown(e: PointerEvent): void {
+		if (!portMenuOpen) return;
+		if (portAnchorEl && e.target instanceof Node && !portAnchorEl.contains(e.target)) {
+			portMenuOpen = false;
+		}
+	}
+
+	$effect(() => {
+		void machine;
+		portMenuOpen = false;
+		customPortError = '';
+	});
 
 	const frameSpec = $derived.by(() => {
 		if (effectiveViewport === 'fill') {
@@ -98,7 +143,9 @@
 
 	function portDisplayName(p?: ListeningPort): string {
 		if (!p) return '';
-		return (p.title || p.framework || p.process || '').trim();
+		const raw = (p.title || p.framework || p.process || '').trim();
+		if (!raw || new RegExp(`^port\\s+${p.port}$`, 'i').test(raw)) return '';
+		return raw;
 	}
 
 	function formatPortLabel(p: ListeningPort): string {
@@ -107,14 +154,17 @@
 	}
 
 	const activePortName = $derived(portDisplayName(activePortObj));
-
-	function onPortChange(e: Event): void {
-		userPickedPort = true;
-		const num = Number((e.currentTarget as HTMLSelectElement).value);
-		if (Number.isFinite(num) && num > 0) {
-			workspaceStore.openPortPreview(num);
-		}
-	}
+	const isNonHttpPort = $derived(Boolean(activePortObj && activePortObj.http_ok === false));
+	const hasLivePreview = $derived(
+		Boolean(
+			previewUrl &&
+				!isNonHttpPort &&
+				!mintError &&
+				!isResting &&
+				!isStopped &&
+				!isRemoteUnavailable
+		)
+	);
 
 	function switchToBrowser(): void {
 		workspaceStore.openBrowser();
@@ -129,8 +179,12 @@
 				? `:${portNum}`
 				: 'the running app';
 
-		if (!machine || portNum === null) {
-			workspaceStore.injectComposerContext(`Looking at ${label}: `);
+		if (!machine || portNum === null || isNonHttpPort) {
+			const ctx =
+				isNonHttpPort && portNum !== null
+					? `Port :${portNum} on ${activeMachine?.name || machine} is not answering HTTP requests: `
+					: `Looking at ${label}: `;
+			workspaceStore.injectComposerContext(ctx);
 			if (isMobile) workspaceStore.mobileTab = 'chat';
 			return;
 		}
@@ -171,13 +225,15 @@
 		}
 	}
 
-	// Ensure default port selection never auto-mirrors the workspace's own port.
+	// Ensure default port selection never auto-mirrors the workspace's own port or a DB port.
 	$effect(() => {
-		if (userPickedPort || !selfPort) return;
-		if (target.kind === 'port' && target.port === selfPort) {
+		if (userPickedPort) return;
+		if (
+			target.kind === 'port' &&
+			((selfPort && target.port === selfPort) || NON_HTTP_PREVIEW_PORTS.has(target.port))
+		) {
 			const fallback =
-				ports.find((p) => p.port !== selfPort && p.http_ok) ??
-				ports.find((p) => p.port !== selfPort);
+				orderedPorts.find((p) => p.http_ok) ?? orderedPorts[0];
 			if (fallback) {
 				workspaceStore.openPortPreview(fallback.port);
 			}
@@ -245,16 +301,22 @@
 		return () => ro.disconnect();
 	});
 
+	async function retryPreview(): Promise<void> {
+		await refreshPortsNow();
+		reloadPreview();
+	}
+
 	$effect(() => {
 		const currentMachine = machine;
 		const portNum = activePortNum;
 		const resting = isResting;
 		const stopped = isStopped;
 		const remoteUnavail = isRemoteUnavailable;
+		const nonHttp = isNonHttpPort;
 		const _nonce = reloadNonce;
 		void _nonce;
 
-		if (!currentMachine || portNum === null || resting || stopped || remoteUnavail) {
+		if (!currentMachine || portNum === null || resting || stopped || remoteUnavail || nonHttp) {
 			previewUrl = null;
 			mintError = null;
 			mintLoading = false;
@@ -284,6 +346,8 @@
 		};
 	});
 </script>
+
+<svelte:window onpointerdown={handleWindowPointerDown} />
 
 <section class="ws-preview-root" aria-label="App preview">
 	{#if isMobile && showMobileSwitcher}
@@ -315,49 +379,129 @@
 
 	<header class="ws-omnibox">
 		<div class="ws-omnibox-left">
-			{#if orderedPorts.length > 1 && activePortNum !== null}
-				<div
-					class="ws-source-picker ws-interactive"
-					title={activePortObj ? formatPortLabel(activePortObj) : `:${activePortNum}`}
-				>
-					<span class="ws-source-display" aria-hidden="true">
-						<span class="ws-source-port ws-mono ws-tabular">
-							:{activePortObj?.port ?? activePortNum}
-						</span>
-						{#if activePortName}
-							<span class="ws-source-sep">·</span>
-							<span class="ws-source-name">{activePortName}</span>
-						{/if}
-					</span>
-					<span class="ws-source-chevron" aria-hidden="true">
-						<Icons name="chevron-down" size={12} />
-					</span>
-					<select
-						class="ws-source-select ws-mono ws-tabular"
-						value={String(activePortNum)}
-						onchange={onPortChange}
-						aria-label="Running app"
+			{#if !isResting && !isStopped && !isRemoteUnavailable}
+				<div class="ws-port-anchor" bind:this={portAnchorEl}>
+					<button
+						type="button"
+						class="ws-port-trigger ws-interactive"
+						class:is-open={portMenuOpen}
+						aria-expanded={portMenuOpen}
+						aria-haspopup="dialog"
+						aria-label={activePortNum !== null ? `Preview port ${activePortNum}, switch or open port` : 'Open port'}
+						title={activePortObj ? formatPortLabel(activePortObj) : activePortNum !== null ? `:${activePortNum}` : 'Open port'}
+						onclick={() => {
+							portMenuOpen = !portMenuOpen;
+							customPortError = '';
+						}}
 					>
-						{#each orderedPorts as p (p.port)}
-							<option value={String(p.port)}>{formatPortLabel(p)}</option>
-						{/each}
-					</select>
-				</div>
-			{:else if activePortObj}
-				<span class="ws-source-static" title={formatPortLabel(activePortObj)}>
-					<span class="ws-source-port ws-mono ws-tabular">:{activePortObj.port}</span>
-					{#if activePortName}
-						<span class="ws-source-sep" aria-hidden="true">·</span>
-						<span class="ws-source-name">{activePortName}</span>
+						{#if activePortNum !== null}
+							<span class="ws-source-display">
+								<span class="ws-source-port ws-mono ws-tabular">
+									:{activePortObj?.port ?? activePortNum}
+								</span>
+								{#if activePortName}
+									<span class="ws-source-sep" aria-hidden="true">·</span>
+									<span class="ws-source-name">{activePortName}</span>
+								{/if}
+							</span>
+						{:else}
+							{#if !isMobile}
+								<span class="ws-source-title">Preview</span>
+								<span class="ws-source-sep" aria-hidden="true">·</span>
+							{/if}
+							<span class="ws-port-hint">Open port</span>
+						{/if}
+						<span class="ws-source-chevron" aria-hidden="true">
+							<Icons name="chevron-down" size={12} />
+						</span>
+					</button>
+
+					{#if portMenuOpen}
+						<div
+							class="ws-port-pop"
+							role="dialog"
+							tabindex="-1"
+							aria-label="Choose or open preview port"
+							onkeydown={(e) => {
+								if (e.key === 'Escape') {
+									e.stopPropagation();
+									portMenuOpen = false;
+								}
+							}}
+						>
+							{#if orderedPorts.length > 0}
+								<div class="ws-port-list" role="listbox" aria-label="Detected web ports">
+									{#each orderedPorts as p (p.port)}
+										{@const name = portDisplayName(p)}
+										{@const selected = p.port === activePortNum}
+										<button
+											type="button"
+											role="option"
+											aria-selected={selected}
+											class="ws-port-opt ws-interactive"
+											class:is-selected={selected}
+											onclick={() => selectDetectedPort(p.port)}
+										>
+											<span class="ws-port-opt-left">
+												<span class="ws-mono ws-tabular">:{p.port}</span>
+												{#if name}
+													<span class="ws-port-opt-name">{name}</span>
+												{/if}
+											</span>
+											{#if selected}
+												<span class="ws-port-check" aria-hidden="true">
+													<Icons name="check" size={13} />
+												</span>
+											{/if}
+										</button>
+									{/each}
+								</div>
+							{/if}
+
+							<form
+								class="ws-port-form"
+								class:ws-port-form--sep={orderedPorts.length > 0}
+								onsubmit={(e) => {
+									e.preventDefault();
+									submitCustomPort();
+								}}
+							>
+								<label class="ws-port-form-label" for="ws-preview-custom-port">
+									Open port
+								</label>
+								<div class="ws-port-form-row">
+									<input
+										id="ws-preview-custom-port"
+										type="text"
+										inputmode="numeric"
+										class="ws-port-input ws-mono ws-tabular"
+										placeholder="e.g. 3000"
+										use:autofocusInput
+										bind:value={customPortDraft}
+										oninput={() => (customPortError = '')}
+									/>
+									<button
+										type="submit"
+										class="ws-primary-btn ws-port-go ws-interactive"
+										disabled={!customPortDraft.trim()}
+									>
+										Open
+									</button>
+								</div>
+								{#if customPortError}
+									<p class="ws-port-err">{customPortError}</p>
+								{/if}
+							</form>
+						</div>
 					{/if}
-				</span>
+				</div>
 			{:else}
 				<span class="ws-source-title">Preview</span>
 			{/if}
 		</div>
 
 		<div class="ws-omnibox-right">
-			{#if !isMobile && activePortObj}
+			{#if !isMobile && hasLivePreview}
 				<div class="ws-vp-seg" role="group" aria-label="Viewport size">
 					<button
 						type="button"
@@ -430,7 +574,7 @@
 				</div>
 			{/if}
 
-			{#if activePortObj && !isResting && !isStopped}
+			{#if hasLivePreview}
 				<button
 					type="button"
 					class="ws-ask-btn ws-interactive"
@@ -452,10 +596,10 @@
 			<button
 				type="button"
 				class="ws-omni-icon ws-interactive"
-				title="Reload preview"
-				aria-label="Reload preview"
-				disabled={!activePortObj || isResting || isStopped}
-				onclick={reloadPreview}
+				title={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
+				aria-label={activePortNum !== null ? 'Reload preview' : 'Refresh ports'}
+				disabled={isResting || isStopped || refreshingPorts}
+				onclick={() => void retryPreview()}
 			>
 				<svg
 					viewBox="0 0 16 16"
@@ -472,7 +616,7 @@
 				</svg>
 			</button>
 
-			{#if previewUrl}
+			{#if hasLivePreview && previewUrl}
 				<!-- eslint-disable svelte/no-navigation-without-resolve -- isolated preview origin URL, not an app route -->
 				<a
 					class="ws-omni-icon ws-interactive"
@@ -507,10 +651,10 @@
 					class:is-active={fullWidth}
 					aria-pressed={fullWidth}
 					onclick={onToggleFullWidth}
-					title={fullWidth ? 'Split view (Esc)' : 'Full width'}
-					aria-label={fullWidth ? 'Restore split view' : 'Expand to full width'}
+					title={fullWidth ? 'Restore split view (Esc)' : 'Expand panel width'}
+					aria-label={fullWidth ? 'Restore split view' : 'Expand panel width'}
 				>
-					<Icons name={fullWidth ? 'split' : 'maximize'} size={14} />
+					<Icons name={fullWidth ? 'split' : 'panel-expand'} size={14} />
 				</button>
 			{/if}
 
@@ -554,16 +698,46 @@
 				{activeMachine?.name || machine} is a remote machine without a local preview tunnel.
 			</p>
 		</div>
-	{:else if orderedPorts.length === 0 && !previewUrl && !mintLoading}
+	{:else if activePortNum === null && !previewUrl && !mintLoading}
 		<div class="ws-preview-empty">
+			<div class="ws-preview-empty-icon" aria-hidden="true">
+				<Icons name="globe" size={18} />
+			</div>
 			<p class="ws-preview-empty-title">No running apps</p>
 			<p class="ws-preview-empty-sub">
-				Start a server inside {activeMachine?.name || machine || 'this machine'} to preview it here.
+				Start a web server on <span class="ws-mono">{activeMachine?.name || machine || 'this machine'}</span> or enter a port.
 			</p>
+			<form
+				class="ws-empty-port-form"
+				onsubmit={(e) => {
+					e.preventDefault();
+					submitCustomPort();
+				}}
+			>
+				<input
+					type="text"
+					inputmode="numeric"
+					class="ws-port-input ws-empty-port-input ws-mono ws-tabular"
+					placeholder="e.g. 3000"
+					aria-label="Port number"
+					bind:value={customPortDraft}
+					oninput={() => (customPortError = '')}
+				/>
+				<button
+					type="submit"
+					class="ws-primary-btn ws-interactive"
+					disabled={!customPortDraft.trim()}
+				>
+					Open
+				</button>
+			</form>
+			{#if customPortError}
+				<p class="ws-port-err">{customPortError}</p>
+			{/if}
 			<div class="ws-preview-empty-actions">
 				<button
 					type="button"
-					class="ws-ctl-btn ws-interactive"
+					class="ws-tonal-btn ws-interactive"
 					disabled={refreshingPorts}
 					onclick={() => void refreshPortsNow()}
 				>
@@ -571,7 +745,7 @@
 				</button>
 				<button
 					type="button"
-					class="ws-ctl-btn ws-interactive"
+					class="ws-tonal-btn ws-interactive"
 					onclick={switchToBrowser}
 				>
 					Open Browser
@@ -584,20 +758,64 @@
 			class:is-framed={effectiveViewport !== 'fill'}
 			bind:this={stageEl}
 		>
-			{#if mintLoading && !previewUrl}
-				<div class="ws-preview-state">
-					Loading preview for {activePortObj ? formatPortLabel(activePortObj) : `:${activePortNum}`}...
-				</div>
-			{:else if mintError}
-				<div class="ws-preview-state">
-					<p>{mintError}</p>
+			{#if isNonHttpPort && activePortObj}
+				<div class="ws-preview-empty">
+					<div class="ws-preview-empty-icon" aria-hidden="true">
+						<Icons name="globe" size={18} />
+					</div>
+					<p class="ws-preview-empty-title">
+						Port <span class="ws-mono ws-tabular">{activePortObj.port}</span> is not responding
+					</p>
+					<p class="ws-preview-empty-sub">
+						Nothing answered an HTTP request on <span class="ws-mono">{activeMachine?.name || machine}</span>. Start a web server or ask the agent to check it.
+					</p>
 					<div class="ws-preview-empty-actions">
 						<button
 							type="button"
-							class="ws-ctl-btn ws-interactive"
-							onclick={reloadPreview}
+							class="ws-primary-btn ws-interactive"
+							disabled={refreshingPorts}
+							onclick={() => void retryPreview()}
+						>
+							{refreshingPorts ? 'Checking…' : 'Retry'}
+						</button>
+						<button
+							type="button"
+							class="ws-tonal-btn ws-interactive"
+							disabled={capturing}
+							onclick={() => void askAgentAboutPreview()}
+						>
+							Ask agent
+						</button>
+					</div>
+				</div>
+			{:else if mintLoading && !previewUrl}
+				<div class="ws-preview-state">
+					<span class="ws-arc-spinner" aria-hidden="true"></span>
+					<p>
+						Loading preview for {activePortObj ? formatPortLabel(activePortObj) : `:${activePortNum}`}…
+					</p>
+				</div>
+			{:else if mintError}
+				<div class="ws-preview-empty">
+					<div class="ws-preview-empty-icon" aria-hidden="true">
+						<Icons name="alert" size={18} />
+					</div>
+					<p class="ws-preview-empty-title">Preview unavailable</p>
+					<p class="ws-preview-empty-sub">{mintError}</p>
+					<div class="ws-preview-empty-actions">
+						<button
+							type="button"
+							class="ws-primary-btn ws-interactive"
+							onclick={() => void retryPreview()}
 						>
 							Retry
+						</button>
+						<button
+							type="button"
+							class="ws-tonal-btn ws-interactive"
+							onclick={() => void askAgentAboutPreview()}
+						>
+							Ask agent
 						</button>
 					</div>
 				</div>
@@ -653,18 +871,18 @@
 	.ws-mobile-seg-bar {
 		flex: none;
 		padding: 6px 10px;
-		background: var(--ws-chrome-bg);
-		border-bottom: 1px solid var(--hk-hairline);
+		background: var(--ws-canvas-bg);
+		border-bottom: 1px solid var(--ws-border-soft);
 	}
 
 	.ws-mobile-seg {
 		display: grid;
 		grid-template-columns: 1fr 1fr;
 		gap: 4px;
-		padding: 3px;
-		border-radius: 10px;
-		background: var(--hk-surface-2);
-		border: 1px solid var(--hk-hairline);
+		padding: 4px;
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-seg-track-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
 	}
 
 	.ws-mobile-seg-btn {
@@ -675,9 +893,9 @@
 		min-height: 44px;
 		padding: 0 10px;
 		border: 0;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-sm);
 		background: transparent;
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 		font: inherit;
 		font-size: 13px;
 		font-weight: 500;
@@ -686,9 +904,9 @@
 	}
 
 	.ws-mobile-seg-btn[aria-selected='true'] {
-		background: var(--hk-surface);
-		color: var(--hk-text);
-		box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+		background: var(--ws-seg-thumb-bg);
+		color: var(--ws-ink);
+		box-shadow: var(--ws-seg-shadow);
 	}
 
 	.ws-mobile-seg-count {
@@ -699,14 +917,16 @@
 		height: 18px;
 		padding: 0 5px;
 		border-radius: 999px;
-		background: var(--hk-surface-2);
-		color: var(--hk-text-2);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
 		font-size: 11px;
 		font-weight: 600;
 	}
 
 	/* Continuous 48px header rail */
 	.ws-omnibox {
+		position: relative;
+		z-index: 6;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
@@ -735,37 +955,191 @@
 		flex: none;
 	}
 
-	.ws-source-picker {
+	.ws-port-anchor {
 		position: relative;
 		display: inline-flex;
 		align-items: center;
-		justify-content: space-between;
+		min-width: 0;
+		max-width: 100%;
+	}
+
+	.ws-port-trigger {
+		display: inline-flex;
+		align-items: center;
 		gap: 6px;
-		flex: 0 1 260px;
-		min-width: 112px;
 		max-width: 280px;
 		height: 30px;
 		padding: 0 8px 0 10px;
-		border: 1px solid var(--ws-border-strong);
+		border: 1px solid transparent;
 		border-radius: var(--ws-radius-sm);
-		background-color: var(--ws-elevated-bg);
+		background: transparent;
 		color: var(--ws-ink);
+		font: inherit;
 		box-sizing: border-box;
-		overflow: hidden;
+		cursor: pointer;
+		min-width: 0;
 	}
 
-	.ws-source-picker:hover {
-		border-color: var(--ws-border-hover);
-		background-color: var(--ws-hover-canvas);
+	.ws-port-trigger:hover,
+	.ws-port-trigger.is-open {
+		border-color: var(--ws-border-soft);
+		background: var(--ws-hover-canvas);
 	}
 
-	.ws-source-picker:has(.ws-source-select:focus-visible) {
+	.ws-port-trigger:focus-visible {
+		outline: none;
 		border-color: var(--ws-accent);
 		box-shadow: var(--ws-focus-ring);
 	}
 
-	.ws-source-display,
-	.ws-source-static {
+	.ws-port-hint {
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		color: var(--ws-ink-2);
+		white-space: nowrap;
+	}
+
+	.ws-port-pop {
+		position: absolute;
+		top: calc(100% + 6px);
+		left: 0;
+		width: min(264px, calc(100vw - 24px));
+		padding: 8px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-md);
+		background: var(--ws-pop-bg);
+		box-shadow: var(--ws-pop-shadow);
+		z-index: 30;
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.ws-port-list {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+	}
+
+	.ws-port-opt {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		width: 100%;
+		min-height: 32px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		text-align: left;
+		cursor: pointer;
+	}
+
+	.ws-port-opt:hover {
+		background: var(--ws-hover-canvas);
+	}
+
+	.ws-port-opt.is-selected {
+		background: var(--ws-selected-row-bg);
+	}
+
+	.ws-port-opt-left {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		min-width: 0;
+		overflow: hidden;
+	}
+
+	.ws-port-opt-name {
+		color: var(--ws-ink-2);
+		font-weight: 400;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.ws-port-check {
+		display: inline-flex;
+		align-items: center;
+		color: var(--ws-accent);
+		flex: none;
+	}
+
+	.ws-port-form {
+		display: flex;
+		flex-direction: column;
+		gap: 6px;
+		padding: 2px;
+	}
+
+	.ws-port-form--sep {
+		padding-top: 8px;
+		border-top: 1px solid var(--ws-border-soft);
+	}
+
+	.ws-port-form-label {
+		font-size: var(--ws-text-xs);
+		font-weight: 600;
+		color: var(--ws-ink-2);
+	}
+
+	.ws-port-form-row {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+	}
+
+	.ws-port-input {
+		flex: 1 1 auto;
+		min-width: 0;
+		height: 30px;
+		padding: 0 10px;
+		border: 1px solid var(--ws-border-strong);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-canvas-bg);
+		color: var(--ws-ink);
+		font-size: var(--ws-text-sm);
+		outline: none;
+		box-sizing: border-box;
+	}
+
+	.ws-port-input:focus {
+		border-color: var(--ws-accent);
+		box-shadow: var(--ws-focus-ring);
+	}
+
+	.ws-port-go {
+		flex: none;
+		padding: 0 12px;
+	}
+
+	.ws-port-err {
+		margin: 0;
+		font-size: var(--ws-text-xs);
+		color: var(--hk-err);
+	}
+
+	.ws-empty-port-form {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		margin-top: 6px;
+		width: min(228px, 100%);
+	}
+
+	.ws-empty-port-input {
+		width: 132px;
+		flex: 1 1 132px;
+	}
+
+	.ws-source-display {
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
@@ -808,27 +1182,11 @@
 		pointer-events: none;
 	}
 
-	.ws-source-select {
-		position: absolute;
-		inset: 0;
-		width: 100%;
-		height: 100%;
-		margin: 0;
-		padding: 0;
-		border: 0;
-		opacity: 0;
-		appearance: none;
-		background: transparent;
-		color: var(--ws-ink);
-		font-size: 12px;
-		cursor: pointer;
-	}
-
 	.ws-source-title {
 		min-width: 0;
 		font-size: 13px;
 		font-weight: 600;
-		color: var(--hk-text);
+		color: var(--ws-ink);
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -840,7 +1198,7 @@
 		gap: 2px;
 		padding: 2px;
 		border-radius: 6px;
-		background: var(--ws-track-bg);
+		background: var(--ws-seg-track-bg);
 	}
 
 	.ws-vp-btn {
@@ -862,7 +1220,7 @@
 	}
 
 	.ws-vp-btn[aria-pressed='true'] {
-		background: var(--ws-elevated-bg);
+		background: var(--ws-seg-thumb-bg);
 		color: var(--ws-ink);
 		box-shadow: var(--ws-seg-shadow);
 	}
@@ -906,14 +1264,14 @@
 		border: 1px solid transparent;
 		border-radius: 6px;
 		background: transparent;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-3);
 		text-decoration: none;
 		cursor: pointer;
 	}
 
 	.ws-omni-icon:hover:not(:disabled) {
-		background: var(--hk-hover);
-		color: var(--hk-text);
+		background: var(--ws-hover-canvas);
+		color: var(--ws-ink);
 	}
 
 	.ws-omni-icon.is-active {
@@ -935,25 +1293,38 @@
 		align-items: center;
 		justify-content: center;
 		gap: 8px;
-		padding: 24px;
+		padding: 32px 24px;
 		text-align: center;
-		color: var(--hk-text-3);
-		font-size: 13px;
+		color: var(--ws-ink-3);
+		font-size: var(--ws-text-md);
+	}
+
+	.ws-preview-empty-icon {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 40px;
+		height: 40px;
+		border-radius: 999px;
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
+		margin-bottom: 4px;
 	}
 
 	.ws-preview-empty-title {
 		margin: 0;
-		font-size: 14px;
+		font-size: var(--ws-text-base);
 		font-weight: 600;
-		color: var(--hk-text);
+		color: var(--ws-ink);
 	}
 
 	.ws-preview-empty-sub,
 	.ws-preview-state p {
 		margin: 0;
-		max-width: 300px;
-		font-size: 13px;
-		color: var(--hk-text-3);
+		max-width: 310px;
+		font-size: var(--ws-text-md);
+		line-height: 1.5;
+		color: var(--ws-ink-3);
 	}
 
 	.ws-preview-empty-actions {
@@ -962,41 +1333,48 @@
 		justify-content: center;
 		flex-wrap: wrap;
 		gap: 8px;
-		margin-top: 6px;
+		margin-top: 8px;
 	}
 
 	.ws-primary-btn,
-	.ws-ctl-btn {
+	.ws-tonal-btn {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		height: 30px;
 		padding: 0 14px;
-		border-radius: 6px;
+		border-radius: var(--ws-radius-sm);
 		font: inherit;
-		font-size: 12px;
+		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		cursor: pointer;
 	}
 
 	.ws-primary-btn {
-		border: 1px solid var(--hk-invert-bg);
-		background: var(--hk-invert-bg);
-		color: var(--hk-invert-text);
+		border: 1px solid transparent;
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
 	}
 
 	.ws-primary-btn:hover:not(:disabled) {
 		opacity: 0.9;
 	}
 
-	.ws-ctl-btn {
-		border: 1px solid var(--hk-border);
-		background: var(--hk-surface);
-		color: var(--hk-text);
+	.ws-primary-btn:disabled {
+		background: var(--ws-btn-disabled-bg);
+		color: var(--ws-btn-disabled-ink);
+		border-color: var(--ws-border-soft);
+		cursor: not-allowed;
 	}
 
-	.ws-ctl-btn:hover {
-		background: var(--hk-surface-2);
+	.ws-tonal-btn {
+		border: 0;
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink);
+	}
+
+	.ws-tonal-btn:hover:not(:disabled) {
+		background: var(--ws-hover-canvas);
 	}
 
 	.ws-preview-stage {
@@ -1086,18 +1464,21 @@
 			gap: 4px;
 		}
 
-		.ws-source-picker {
-			box-sizing: border-box;
-			flex: 1 1 auto;
-			min-width: 112px;
-			max-width: none;
+		.ws-port-trigger {
 			min-height: 44px;
 			height: 44px;
 			padding: 0 10px;
+			max-width: none;
 		}
 
-		.ws-source-static {
+		.ws-port-opt {
 			min-height: 44px;
+		}
+
+		.ws-port-input {
+			min-height: 44px;
+			height: 44px;
+			font-size: 16px;
 		}
 
 		.ws-source-port,
@@ -1105,20 +1486,22 @@
 			font-size: 13px;
 		}
 
-		.ws-source-select {
-			font-size: 16px;
-		}
-
 		.ws-ask-btn {
+			position: relative;
 			box-sizing: border-box;
 			min-width: 44px;
-			min-height: 44px;
-			height: 44px;
-			padding: 0 10px;
-			border-color: var(--ws-border-soft);
-			background: var(--ws-elevated-bg);
+			min-height: 36px;
+			height: 36px;
+			padding: 0 12px;
+			border: 0;
+			background: var(--ws-surface-subtle);
 			color: var(--ws-ink);
 			font-size: 13px;
+		}
+		.ws-ask-btn::after {
+			content: '';
+			position: absolute;
+			inset: -4px 0;
 		}
 
 		.ws-omni-icon {
@@ -1127,16 +1510,17 @@
 			min-height: 44px;
 			width: 44px;
 			height: 44px;
-			border-color: var(--ws-border-soft);
-			background: var(--ws-elevated-bg);
+			border: 0;
+			background: transparent;
 			color: var(--ws-ink-2);
 		}
 
 		.ws-primary-btn,
-		.ws-ctl-btn {
+		.ws-tonal-btn {
 			box-sizing: border-box;
 			min-height: 44px;
 			height: 44px;
+			padding: 0 16px;
 			font-size: 13px;
 		}
 	}

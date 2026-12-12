@@ -591,6 +591,18 @@ func (e *Env) createProject(ctx context.Context, u *store.User, name, class stri
 
 var projectNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
+// adminProjectState formats a project's state for operator tables, including
+// the resting tier when the machine is running paused or frozen (I-2098).
+func adminProjectState(state string, restingSince *time.Time, tier *string, tierAt *time.Time) string {
+	if state != "running" || restingSince == nil {
+		return state
+	}
+	if tier != nil && *tier == "frozen" && tierAt != nil && !tierAt.Before(*restingSince) {
+		return "running (frozen)"
+	}
+	return "running (paused)"
+}
+
 // --- projects ---------------------------------------------------------------
 
 func (e *Env) projects(ctx context.Context, args []string) error {
@@ -669,7 +681,7 @@ func (e *Env) projects(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		q := "select p.id, p.slug, u.handle, p.class, p.state, coalesce(h.name,'-'), p.volume_bytes, coalesce((select max(disk_used) from meter_samples m where m.project_id = p.id and m.ts > now() - interval '1 hour'), 0), coalesce((select closure_bytes from config_revisions r where r.id = p.config_revision_id), 0) from projects p join users u on u.id = p.user_id left join hosts h on h.id = p.host_id where p.destroyed_at is null and u.handle <> 'repose-platform'"
+		q := "select p.id, p.slug, u.handle, p.class, p.state, p.resting_since, p.resting_tier, p.resting_tier_at, coalesce(h.name,'-'), p.volume_bytes, coalesce((select max(disk_used) from meter_samples m where m.project_id = p.id and m.ts > now() - interval '1 hour'), 0), coalesce((select closure_bytes from config_revisions r where r.id = p.config_revision_id), 0) from projects p join users u on u.id = p.user_id left join hosts h on h.id = p.host_id where p.destroyed_at is null and u.handle <> 'repose-platform'"
 		var qargs []any
 		if hn := fs.Lookup("host").Value.String(); hn != "" {
 			q += " and h.name = $1"
@@ -677,9 +689,9 @@ func (e *Env) projects(ctx context.Context, args []string) error {
 		}
 		switch fs.Lookup("sort").Value.String() {
 		case "disk":
-			q += " order by 8 desc"
+			q += " order by 11 desc"
 		case "closure":
-			q += " order by 9 desc"
+			q += " order by 12 desc"
 		default:
 			q += " order by p.created_at"
 		}
@@ -692,11 +704,13 @@ func (e *Env) projects(ctx context.Context, args []string) error {
 		for rows.Next() {
 			var id uuid.UUID
 			var slug, handle, class, state, host string
+			var restingSince, restingTierAt *time.Time
+			var restingTier *string
 			var vol, used, closure int64
-			if err := rows.Scan(&id, &slug, &handle, &class, &state, &host, &vol, &used, &closure); err != nil {
+			if err := rows.Scan(&id, &slug, &handle, &class, &state, &restingSince, &restingTier, &restingTierAt, &host, &vol, &used, &closure); err != nil {
 				return err
 			}
-			out = append(out, []string{id.String(), slug, handle, class, state, host, gb(vol), gb(used), gb(closure)})
+			out = append(out, []string{id.String(), slug, handle, class, adminProjectState(state, restingSince, restingTier, restingTierAt), host, gb(vol), gb(used), gb(closure)})
 		}
 		e.table(out)
 		return nil
@@ -718,7 +732,7 @@ func (e *Env) projects(ctx context.Context, args []string) error {
 		var lastSnap *time.Time
 		_ = e.pool.QueryRow(ctx, "select max(taken_at) from snapshots where project_id = $1 and deleted_at is null", p.ID).Scan(&lastSnap)
 		rows := [][]string{
-			{"id", p.ID.String()}, {"slug", p.Slug}, {"user", u.Handle + " (" + u.ID.String() + ")"}, {"class", p.Class}, {"state", p.State},
+			{"id", p.ID.String()}, {"slug", p.Slug}, {"user", u.Handle + " (" + u.ID.String() + ")"}, {"class", p.Class}, {"state", adminProjectState(p.State, p.RestingSince, p.RestingTier, p.RestingTierAt)},
 			{"host", host}, {"guest_id", fmt.Sprint(p.GuestID)}, {"guest_ip", fmt.Sprint(p.GuestIP)}, {"base", derefOr(p.BaseVersion, "-")},
 			{"hold_base_updates", strconv.FormatBool(p.HoldBaseUpdates)}, {"volume", gb(p.VolumeBytes)}, {"last snapshot", fmtTime(lastSnap)},
 			{"last error", derefOr(p.LastError, "-")}, {"created", fmtTime(&p.CreatedAt)},

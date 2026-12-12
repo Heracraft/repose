@@ -38,7 +38,7 @@
 				<Icons name={item.icon} size={18} />
 				{#if item.id === 'inbox' && needsYouCount > 0}
 					<span class="nav-badge nav-badge--warn ws-tabular">{needsYouCount}</span>
-				{:else if item.id === 'chat' && activeWorking}
+				{:else if item.id === 'chat' && activeWorking && !active}
 					<span class="nav-dot-live" aria-hidden="true"></span>
 				{/if}
 			</span>
@@ -71,15 +71,18 @@
 		padding: 6px 4px;
 		border: 0;
 		background: transparent;
-		color: var(--hk-text-3);
+		color: var(--ws-ink-3);
 		font: inherit;
 		cursor: pointer;
 	}
 	.mobile-nav-btn:hover {
-		color: var(--hk-text-2);
+		color: var(--ws-ink-2);
 	}
 	.mobile-nav-btn.is-active {
-		color: var(--hk-text);
+		color: var(--ws-ink);
+	}
+	.mobile-nav-btn.is-active .nav-label {
+		font-weight: 600;
 	}
 
 	.nav-icon-wrap {

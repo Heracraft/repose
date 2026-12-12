@@ -84,7 +84,7 @@ func mergeLiveACPCommands(base []SlashCommandOption, agyACP *agyACPManager) []Sl
 			}
 			// Skip commands already handled as first-class Workspace built-ins so the menu never shows duplicates.
 			switch k {
-			case "plan", "compact", "clear", "model", "side", "btw", "browser", "new", "preview", "refresh", "wake", "freeze", "snapshot", "done", "settle":
+			case "plan", "compact", "clear", "model", "side", "btw", "aside", "browser", "new", "preview", "refresh", "wake", "freeze", "snapshot", "done", "settle", "ask", "supervised", "default", "yolo", "full", "auto", "effort", "thinking", "zoom":
 				continue
 			}
 			seen[k] = true

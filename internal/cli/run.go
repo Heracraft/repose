@@ -1233,7 +1233,7 @@ func hasOAuthSecret(ctx context.Context, c *Client, projectID string) (bool, err
 // answers (I-469); renew, when not nil, is how a certificate that ended
 // the connection by expiring (I-436) is replaced.
 func attachTmux(t sshTarget, slug, window, tz, repoDir string, renew func(context.Context) error) error {
-	colour := attachColour(os.Getenv("COLORTERM"))
+	colour := attachColour(os.Getenv("COLORTERM"), os.Getenv("TERM"))
 	return attachSSH(t, slug, colour+attachCommand(slug, t.Checkout, window), colour+attachCommand(slug, t.Checkout, ""), tz, repoDir, renew)
 }
 
@@ -1260,20 +1260,35 @@ func attachSSH(t sshTarget, slug, remote, reremote, tz, repoDir string, renew fu
 }
 
 // attachColour is what goes before the guest-side attach command, given
-// the laptop's COLORTERM. tmux gives a client 24-bit colour when the
-// client's own COLORTERM says truecolor or 24bit, or when its TERM is one
-// /etc/tmux.conf lists, and otherwise turns a pane's 24-bit colours into
-// the nearest of 256. The guest's PAM environment sets COLORTERM=truecolor
-// on every ssh session and overrides one sent with SendEnv, so the
-// attach unsets it when the laptop's terminal did not say so: Apple's
-// Terminal before macOS 26 then gets 256 colours instead of garbled ones
-// (DECISIONS I-515).
-func attachColour(colorterm string) string {
+// the laptop's COLORTERM and TERM. tmux gives a client 24-bit colour when
+// the client's own COLORTERM says truecolor or 24bit, or when its TERM is
+// one /etc/tmux.conf lists, and otherwise turns a pane's 24-bit colours
+// into the nearest of 256. The guest's PAM environment sets
+// COLORTERM=truecolor on every ssh session and overrides one sent with
+// SendEnv, so the attach unsets it when the laptop's terminal did not say
+// so: Apple's Terminal before macOS 26 then gets 256 colours instead of
+// garbled ones (DECISIONS I-515). Known RGB TERMs keep COLORTERM=truecolor
+// even when COLORTERM was stripped on the laptop, so a terminfo fallback
+// to xterm-256color on an older guest still gets 24-bit colour (I-2102).
+func attachColour(colorterm, termName string) string {
 	switch strings.ToLower(colorterm) {
 	case "truecolor", "24bit":
 		return ""
 	}
+	if truecolourTerm(termName) {
+		return ""
+	}
 	return "unset COLORTERM; "
+}
+
+// truecolourTerm reports whether termName is one of the 24-bit terminals
+// /etc/tmux.conf declares RGB for (I-515, I-2102).
+func truecolourTerm(termName string) bool {
+	switch termName {
+	case "xterm-ghostty", "ghostty", "xterm-kitty", "alacritty", "wezterm":
+		return true
+	}
+	return strings.HasPrefix(termName, "foot") || strings.HasSuffix(termName, "-direct")
 }
 
 // attachCommand is the guest-side command of the attach. With a window
@@ -1293,7 +1308,7 @@ func attachColour(colorterm string) string {
 // "<checkout>/...") used last, else a new shell window "<checkout>"
 // there. A checkout the machine does not have is refused, exit 2.
 func attachCommand(slug, extra, window string) string {
-	co := checkoutVar(slug, extra) + attachTTYGuard
+	co := checkoutVar(slug, extra) + attachTTYGuard + attachTermFallback
 	if window == "" && extra != "" {
 		missing := noCheckoutMsg(slug, extra)
 		return co + fmt.Sprintf(`[ -d "$repose_co" ] || { printf '%%s\n' %[3]s >&2; exit 2; }
@@ -1370,7 +1385,7 @@ func attachNamedCommand(slug, extra, window string) string {
 	target := shQuote(tmuxWindowTarget(slug, window))
 	missing := fmt.Sprintf("%s has no window %s. `repose ps %s` lists them.", slug, window, slug)
 	return checkoutVar(slug, extra) + fmt.Sprintf(`tmux has-session -t %[1]s 2>/dev/null || { printf '%%s\n' %[2]s >&2; exit 2; }
-`, target, shQuote(missing)) + attachTTYGuard + tmuxAttachSession(slug, tmuxWindowSuffix(window), "")
+`, target, shQuote(missing)) + attachTTYGuard + attachTermFallback + tmuxAttachSession(slug, tmuxWindowSuffix(window), "")
 }
 
 // attachTTYGuard ends an attach that has no terminal before tmux sees
@@ -1379,6 +1394,15 @@ func attachNamedCommand(slug, extra, window string) string {
 // claude-2 </dev/null` failed and still moved the next plain attach
 // onto claude-2 (I-633).
 const attachTTYGuard = `[ -t 0 ] || { echo 'Attaching needs a terminal, and this command has none.' >&2; exit 1; }
+`
+
+// attachTermFallback keeps the laptop's TERM when the guest knows it
+// (so Ghostty, kitty and the rest keep native terminfo features on bases
+// that ship them, I-512), and falls back to xterm-256color when the guest
+// lacks an entry for it (existing Ubuntu bases before I-2102, or any
+// laptop terminal whose terminfo is not on the guest yet). TERM=dumb, an
+// unset TERM, and a guest without infocmp are left alone.
+const attachTermFallback = `if [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] && command -v infocmp >/dev/null 2>&1 && ! infocmp "$TERM" >/dev/null 2>&1; then export TERM=xterm-256color; fi
 `
 
 // The gateway's banners the CLI acts on (internal/gateway/server.go).

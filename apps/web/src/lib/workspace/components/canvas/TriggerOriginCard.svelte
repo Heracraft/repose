@@ -225,7 +225,8 @@
 
 	@media (max-width: 767.98px) {
 		.origin-toggle {
-			height: 36px;
+			min-height: 44px;
+			height: 44px;
 		}
 	}
 </style>

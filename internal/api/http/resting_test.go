@@ -475,6 +475,64 @@ func TestRestingMarkerIsReconciledFromHello(t *testing.T) {
 	r.e.h.WaitFor("the marker cleared from Hello", func() bool { return r.e.h.Project(r.p.ID).RestingSince == nil })
 }
 
+// TestHelloAndEventReconcileFrozenTier verifies ENG-456 (DECISIONS I-2098):
+// Hello and GuestResting reconcile projects.resting_tier ("frozen") even when
+// resting_since was already set (e.g. after a failed thaw cleared resting_tier)
+// or was missing, GET /projects reflects tier="frozen" immediately without
+// waiting for a meter sample, and waking clears resting_tier cleanly.
+func TestHelloAndEventReconcileFrozenTier(t *testing.T) {
+	r := newRestingEnv(t, "reconfz")
+	ctx := r.e.h.Ctx
+
+	// 1. GuestResting event with tier="frozen" sets projects.resting_tier
+	// immediately and GET /projects reports tier="frozen" with no sample.
+	r.e.h.Fake.SetRestingTier(r.p.GuestID.String(), true, "frozen")
+	r.e.h.WaitFor("frozen tier from GuestResting", func() bool {
+		p := r.e.h.Project(r.p.ID)
+		return p.RestingSince != nil && p.RestingTier != nil && *p.RestingTier == "frozen"
+	})
+	body := r.project(t)
+	rest, ok := body["resting"].(map[string]any)
+	if !ok || rest["tier"] != "frozen" {
+		t.Fatalf("GET /projects after frozen GuestResting: resting=%v, want tier=frozen", body["resting"])
+	}
+
+	// 2. Simulate a failed thaw (billing.Gate.Thaw clears resting_tier = null,
+	// resting_tier_at = now() while resting_since stays set). Reconnecting host
+	// sends Hello with resting_tier="frozen" and reconciles projects.resting_tier.
+	if _, err := r.e.h.Pool.Exec(ctx, "update projects set resting_tier = null, resting_tier_at = now() - interval '1 second' where id = $1", r.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.e.h.ReconnectHost(t)
+	r.e.h.WaitFor("frozen tier reconciled from Hello", func() bool {
+		p := r.e.h.Project(r.p.ID)
+		return p.RestingSince != nil && p.RestingTier != nil && *p.RestingTier == "frozen"
+	})
+	body = r.project(t)
+	if rest, ok := body["resting"].(map[string]any); !ok || rest["tier"] != "frozen" {
+		t.Fatalf("GET /projects after Hello reconcile: resting=%v, want tier=frozen", body["resting"])
+	}
+
+	// 3. Simulate missing both resting_since and resting_tier on the API DB
+	// while the host holds the guest frozen. Hello restores both.
+	if _, err := r.e.h.Pool.Exec(ctx, "update projects set resting_since = null, resting_tier = null, resting_tier_at = null where id = $1", r.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.e.h.ReconnectHost(t)
+	r.e.h.WaitFor("resting_since and frozen tier restored from Hello", func() bool {
+		p := r.e.h.Project(r.p.ID)
+		return p.RestingSince != nil && p.RestingTier != nil && *p.RestingTier == "frozen" && p.RestingTierAt != nil && !p.RestingTierAt.Before(*p.RestingSince)
+	})
+
+	// 4. Host reports awake in Hello: resting_since, resting_tier, and
+	// resting_tier_at are all cleared.
+	r.e.h.Fake.SetResting(r.p.GuestID.String(), false)
+	r.e.h.WaitFor("resting cleared", func() bool {
+		p := r.e.h.Project(r.p.ID)
+		return p.RestingSince == nil && p.RestingTier == nil && p.RestingTierAt == nil
+	})
+}
+
 // TestAnswerWakesAFrozenMachineFirst: a paused agent waiting at
 // `needs_input` is only safe to leave because the answer wakes it
 // (DECISIONS I-818). The delivery goes straight to the host, outside the
