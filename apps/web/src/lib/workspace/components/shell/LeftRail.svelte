@@ -621,6 +621,7 @@
 			aria-label="Repose workspace home"
 		>
 			<Logo size="sm" mark word={false} />
+			<span class="rail-beta" aria-hidden="true">beta</span>
 		</a>
 		<div class="rail-brand-actions">
 			<button
@@ -1200,8 +1201,26 @@
 	.rail-logo-link {
 		display: inline-flex;
 		align-items: center;
+		gap: 7px;
 		text-decoration: none;
 		color: var(--ws-ink);
+	}
+
+	.rail-beta {
+		font-size: 10px;
+		font-weight: 500;
+		line-height: 1;
+		letter-spacing: 0.04em;
+		color: var(--ws-ink-quiet);
+		opacity: 0.62;
+		user-select: none;
+		pointer-events: none;
+	}
+
+	@media (max-width: 767.98px) {
+		.rail-beta {
+			display: none;
+		}
 	}
 
 	.rail-brand-actions {
