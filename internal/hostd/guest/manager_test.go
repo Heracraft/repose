@@ -56,9 +56,10 @@ func TestEveryCommandKindIsHandled(t *testing.T) {
 	// 20 before WriteTriggerPrompt (I-1266), 21 before DeleteSnapshot
 	// (I-1636), 22 before RestartHost (I-1690), 23 before StartAgent
 	// (I-1702), 24 before UpdateConnectors (I-1860), 25 before
-	// SetUpdateHold (I-2066), 26 before SetWorkspaceBinary (I-2096).
-	if seen != 27 {
-		t.Fatalf("expected 27 commands in the contract, saw %d", seen)
+	// SetUpdateHold (I-2066), 26 before SetWorkspaceBinary (I-2096),
+	// 27 before PrefetchBase (I-2108).
+	if seen != 28 {
+		t.Fatalf("expected 28 commands in the contract, saw %d", seen)
 	}
 }
 

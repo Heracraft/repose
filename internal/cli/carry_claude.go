@@ -30,6 +30,10 @@ var unixEpoch = time.Unix(0, 0)
 // laptop: .credentials.json, projects/ (transcripts), history.jsonl,
 // todos/, shell-snapshots/, file-history/, paste-cache/, sessions/,
 // plugins/, statsig/, and ~/.claude.json.
+//
+// ~/.agents/skills travels the same way to the machine's ~/.agents/skills:
+// Codex, opencode, Gemini CLI and pi read skills there, and `npx skills
+// add` installs a skill there once and links ~/.claude/skills/<name> to it.
 
 //go:embed claude_merge.jq
 var claudeMergeJQ []byte
@@ -39,6 +43,8 @@ var claudeMergeJQ []byte
 var (
 	claudeFiles = []string{"CLAUDE.md", "keybindings.json"}
 	claudeDirs  = []string{"skills", "agents", "commands", "output-styles"}
+	// agentsDirs are carried from ~/.agents to the machine's ~/.agents.
+	agentsDirs = []string{"skills"}
 )
 
 // claudeNeverDirs are state directories a settings.json script path is
@@ -60,12 +66,19 @@ const claudeFileCap = 4 << 20
 // the path relative to ~/.claude.
 type claudeItem struct {
 	Marker string
-	Files  map[string]claudeFile // rel path -> the file on the laptop
+	// Root is the directory under the home the item's files land in on
+	// the machine, and come from on the laptop: ".claude" (also for a
+	// $CLAUDE_CONFIG_DIR) or ".agents".
+	Root  string
+	Files map[string]claudeFile // rel path -> the file on the laptop
 	// Skipped are files under the item's directory left behind because
 	// their names look like credentials (claudeSecretFileName). Their
 	// names, never their contents, are said when the item is sent, so
 	// once per change.
 	Skipped []string
+	// Unfollowed are symlinks under the item's directory the carry did
+	// not follow (carriedWalk.read), named the same way.
+	Unfollowed []string
 	// Hash is the item's marker value, from each file's content hash
 	// (claudeHashes), so an unchanged item costs a stat per file.
 	Hash string
@@ -128,11 +141,51 @@ func claudeConfigDir(homeDir string) string {
 // buildClaudeCarry reads the allowlisted parts of the laptop's Claude
 // config. A laptop with no ~/.claude carries nothing.
 func buildClaudeCarry(homeDir string) (*claudeCarry, error) {
+	cc := &claudeCarry{Home: homeDir, Marketplaces: map[string]string{}}
 	dir := claudeConfigDir(homeDir)
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+	w := newCarriedWalk(homeDir, dir)
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		if err := cc.readClaude(w, dir); err != nil {
+			return nil, err
+		}
+	}
+	for _, d := range agentsDirs {
+		cc.addDir(w, filepath.Join(homeDir, ".agents"), ".agents", d, "agents-"+d)
+	}
+	hc := loadClaudeHashes()
+	items := cc.Items[:0]
+	for _, it := range cc.Items {
+		if it.Hash = claudeItemHash(it, hc); it.Hash != "" {
+			items = append(items, it)
+		}
+	}
+	cc.Items = items
+	hc.save()
+	if len(cc.Items) == 0 && cc.Settings == nil {
 		return nil, nil
 	}
-	cc := &claudeCarry{Home: homeDir, Marketplaces: map[string]string{}}
+	return cc, nil
+}
+
+// addDir adds the item for one carried directory, dir/d, landing in
+// ~/root/d on the machine.
+func (cc *claudeCarry) addDir(w *carriedWalk, dir, root, d, marker string) {
+	files, skipped, unfollowed, over, err := w.read(dir, d)
+	if err != nil {
+		return
+	}
+	if over {
+		cc.Notes = append(cc.Notes, fmt.Sprintf("~/%s/%s is over %d MB, so it was not carried.", root, d, claudeDirCap>>20))
+		return
+	}
+	if len(files) > 0 || len(skipped) > 0 || len(unfollowed) > 0 {
+		cc.Items = append(cc.Items, claudeItem{Marker: marker, Root: root, Files: files, Skipped: skipped, Unfollowed: unfollowed})
+	}
+}
+
+// readClaude reads the allowlisted parts of the Claude config in dir.
+func (cc *claudeCarry) readClaude(w *carriedWalk, dir string) error {
+	homeDir := cc.Home
 	if filepath.Clean(dir) != filepath.Join(homeDir, ".claude") {
 		cc.CfgDir = filepath.Clean(dir)
 	}
@@ -141,20 +194,10 @@ func buildClaudeCarry(homeDir string) (*claudeCarry, error) {
 		if err != nil {
 			continue
 		}
-		cc.Items = append(cc.Items, claudeItem{Marker: "claude-" + markerName(name), Files: map[string]claudeFile{name: f}})
+		cc.Items = append(cc.Items, claudeItem{Marker: "claude-" + markerName(name), Root: ".claude", Files: map[string]claudeFile{name: f}})
 	}
 	for _, d := range claudeDirs {
-		files, skipped, over, err := readClaudeDir(dir, d)
-		if err != nil {
-			continue
-		}
-		if over {
-			cc.Notes = append(cc.Notes, fmt.Sprintf("~/.claude/%s is over %d MB, so it was not carried.", d, claudeDirCap>>20))
-			continue
-		}
-		if len(files) > 0 || len(skipped) > 0 {
-			cc.Items = append(cc.Items, claudeItem{Marker: "claude-" + d, Files: files, Skipped: skipped})
-		}
+		cc.addDir(w, dir, ".claude", d, "claude-"+d)
 	}
 
 	raw, err := os.ReadFile(filepath.Join(dir, "settings.json"))
@@ -173,7 +216,7 @@ func buildClaudeCarry(homeDir string) (*claudeCarry, error) {
 		var dropped int
 		cc.Settings, dropped, err = claudeSettingsWithoutSecrets(raw)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if dropped > 0 {
 			cc.Notes = append(cc.Notes, fmt.Sprintf("Left out %d %s of your ~/.claude/settings.json that %s a credential (a token, or a password in a URL); set %s on the machine instead.", dropped, plural(dropped, "entry", "entries"), plural(dropped, "holds", "hold"), plural(dropped, "it", "them")))
@@ -183,23 +226,11 @@ func buildClaudeCarry(homeDir string) (*claudeCarry, error) {
 		_ = json.Unmarshal(cc.Settings, &s)
 		scripts := claudeScripts(s, homeDir, dir)
 		if len(scripts) > 0 {
-			cc.Items = append(cc.Items, claudeItem{Marker: "claude-scripts", Files: scripts})
+			cc.Items = append(cc.Items, claudeItem{Marker: "claude-scripts", Root: ".claude", Files: scripts})
 		}
 		cc.Plugins, cc.Marketplaces, cc.Notes = claudePlugins(s, cc.Notes)
 	}
-	hc := loadClaudeHashes()
-	items := cc.Items[:0]
-	for _, it := range cc.Items {
-		if it.Hash = claudeItemHash(it, hc); it.Hash != "" {
-			items = append(items, it)
-		}
-	}
-	cc.Items = items
-	hc.save()
-	if len(cc.Items) == 0 && cc.Settings == nil {
-		return nil, nil
-	}
-	return cc, nil
+	return nil
 }
 
 // claudeSecretKeys are settings.json keys that hold a credential or run
@@ -336,50 +367,142 @@ func statSmallFile(p string) (claudeFile, error) {
 	return claudeFileOf(p, info), nil
 }
 
-// readClaudeDir reads the regular files under dir/d (symlinks and
-// anything else are left behind: a link to a laptop path means nothing in
-// the guest). over reports the directory past claudeDirCap.
-func readClaudeDir(dir, d string) (files map[string]claudeFile, skipped []string, over bool, err error) {
-	root := filepath.Join(dir, d)
-	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() {
-		return nil, nil, false, fmt.Errorf("no %s", d)
+// carriedWalk reads carried directories, following symlinks: `npx skills
+// add` keeps one copy of a skill in ~/.agents/skills and links
+// ~/.claude/skills/<name> to it, and a dotfiles repository often links a
+// whole directory. The machine gets the files a link points at, under the
+// link's name, since a laptop path means nothing there.
+type carriedWalk struct {
+	home  string   // the laptop's home, symlinks resolved
+	never []string // Claude state directories, symlinks resolved
+}
+
+func newCarriedWalk(homeDir, claudeDir string) *carriedWalk {
+	w := &carriedWalk{home: realPath(homeDir)}
+	for d := range claudeNeverDirs {
+		w.never = append(w.never, realPath(filepath.Join(claudeDir, d)))
+	}
+	return w
+}
+
+func realPath(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
+}
+
+// within says whether p is dir or inside it.
+func within(dir, p string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// refused says whether a directory a link resolves to stays on the
+// laptop: the home or a directory above it, a hidden directory in the
+// home (~/.ssh, ~/.config, ~/.claude), a Claude state directory
+// (projects/, plugins/, ...), or one that holds the directory being
+// walked (a loop). Each would carry far more than a skill, credentials
+// and transcripts among it.
+func (w *carriedWalk) refused(target string, path []string) bool {
+	if within(target, w.home) {
+		return true
+	}
+	if filepath.Dir(target) == w.home && strings.HasPrefix(filepath.Base(target), ".") {
+		return true
+	}
+	for _, n := range w.never {
+		if within(n, target) {
+			return true
+		}
+	}
+	for _, p := range path {
+		if within(target, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// read reads the regular files under dir/d. skipped are files left behind
+// for their names (claudeSecretFileName, checked on the link's name and on
+// its target's); unfollowed are links that are broken or refused. Both
+// hold paths relative to dir. over reports the directory past
+// claudeDirCap.
+func (w *carriedWalk) read(dir, d string) (files map[string]claudeFile, skipped, unfollowed []string, over bool, err error) {
+	if _, err := os.Stat(filepath.Join(dir, d)); err != nil {
+		return nil, nil, nil, false, fmt.Errorf("no %s", d)
+	}
+	root, err := filepath.EvalSymlinks(filepath.Join(dir, d))
+	if err != nil {
+		return nil, nil, nil, false, fmt.Errorf("no %s", d)
+	}
+	if info, err := os.Stat(root); err != nil || !info.IsDir() {
+		return nil, nil, nil, false, fmt.Errorf("no %s", d)
+	}
+	if w.refused(root, []string{realPath(dir)}) {
+		return nil, nil, []string{d}, false, nil
 	}
 	files = map[string]claudeFile{}
 	var total int64
-	err = filepath.WalkDir(root, func(p string, de fs.DirEntry, err error) error {
+	var walk func(real, rel string, path []string) bool
+	walk = func(real, rel string, path []string) bool {
+		entries, err := os.ReadDir(real)
 		if err != nil {
-			return nil
+			return true
 		}
-		if de.IsDir() {
-			if de.Name() == ".git" || de.Name() == "node_modules" {
-				return filepath.SkipDir
+		for _, e := range entries {
+			name := e.Name()
+			p := filepath.Join(real, name)
+			r := rel + "/" + name
+			target, typ := p, e.Type()
+			if typ&fs.ModeSymlink != 0 {
+				t, err := filepath.EvalSymlinks(p)
+				var info os.FileInfo
+				if err == nil {
+					info, err = os.Stat(t)
+				}
+				if err != nil {
+					unfollowed = append(unfollowed, r)
+					continue
+				}
+				target, typ = t, info.Mode().Type()
 			}
-			return nil
+			switch {
+			case typ.IsDir():
+				if name == ".git" || name == "node_modules" {
+					continue
+				}
+				if target != p && w.refused(target, path) {
+					unfollowed = append(unfollowed, r)
+					continue
+				}
+				if !walk(target, r, append(path, target)) {
+					return false
+				}
+			case typ.IsRegular():
+				if claudeSecretFileName(name) || claudeSecretFileName(filepath.Base(target)) {
+					skipped = append(skipped, r)
+					continue
+				}
+				info, err := os.Stat(target)
+				if err != nil {
+					continue
+				}
+				total += info.Size()
+				if total > claudeDirCap {
+					over = true
+					return false
+				}
+				files[r] = claudeFileOf(target, info)
+			}
 		}
-		if !de.Type().IsRegular() {
-			return nil
-		}
-		if claudeSecretFileName(de.Name()) {
-			rel, _ := filepath.Rel(dir, p)
-			skipped = append(skipped, filepath.ToSlash(rel))
-			return nil
-		}
-		info, err := de.Info()
-		if err != nil {
-			return nil
-		}
-		total += info.Size()
-		if total > claudeDirCap {
-			over = true
-			return filepath.SkipAll
-		}
-		rel, _ := filepath.Rel(dir, p)
-		files[filepath.ToSlash(rel)] = claudeFileOf(p, info)
-		return nil
-	})
+		return true
+	}
+	walk(root, d, []string{realPath(dir), root})
 	sort.Strings(skipped)
-	return files, skipped, over, err
+	sort.Strings(unfollowed)
+	return files, skipped, unfollowed, over, nil
 }
 
 // sshIdentityName is an SSH key pair's default file name (id_ed25519,
@@ -534,16 +657,26 @@ func addClaudeParts(p *guestPayload, cc *claudeCarry, opts carryOptions) ([]stri
 			}
 		}
 		// Onto what the guest has: a skill made in the guest stays.
-		script := fmt.Sprintf("mkdir -p ~/.claude\nif [ -d \"$1/%[1]s\" ]; then cp -R \"$1/%[1]s/.\" ~/.claude/; fi\n", base)
-		if len(it.Skipped) > 0 {
-			msg := "Not carried (the names look like credentials): ~/.claude/" + strings.Join(it.Skipped, ", ~/.claude/") + "."
-			if err := p.file(base+".skipped", []byte(msg)); err != nil {
+		script := fmt.Sprintf("mkdir -p ~/%[2]s\nif [ -d \"$1/%[1]s\" ]; then cp -R \"$1/%[1]s/.\" ~/%[2]s/; fi\n", base, it.Root)
+		for _, w := range []struct {
+			ext, why string
+			paths    []string
+		}{
+			{"skipped", "the names look like credentials", it.Skipped},
+			{"unfollowed", "the links are broken or point at your home folder, a hidden folder in it, or a folder above the link", it.Unfollowed},
+		} {
+			if len(w.paths) == 0 {
+				continue
+			}
+			pre := "~/" + it.Root + "/"
+			msg := "Not carried (" + w.why + "): " + pre + strings.Join(w.paths, ", "+pre) + "."
+			if err := p.file(base+"."+w.ext, []byte(msg)); err != nil {
 				return nil, err
 			}
-			script += fmt.Sprintf("printf '#warn %%s\\n' \"$(cat \"$1/%s.skipped\")\"\n", base)
+			script += fmt.Sprintf("printf '#warn %%s\\n' \"$(cat \"$1/%s.%s\")\"\n", base, w.ext)
 		}
 		script += setMarker(it.Marker, hash)
-		if err := p.part("Claude "+strings.TrimPrefix(it.Marker, "claude-"), script); err != nil {
+		if err := p.part(it.label(), script); err != nil {
 			return nil, err
 		}
 		sent = append(sent, it.Marker)
@@ -609,6 +742,15 @@ systemd-run --user --quiet --collect --unit=repose-claude-plugins \
   setsid -f nice -n 10 sh "$HOME/.repose/claude-plugins.sh" </dev/null >/dev/null 2>&1
 `
 
+// label names the item in the carry's progress and failures: "Claude
+// skills", "Agent skills".
+func (it claudeItem) label() string {
+	if rest, ok := strings.CutPrefix(it.Marker, "agents-"); ok {
+		return "Agent " + rest
+	}
+	return "Claude " + strings.TrimPrefix(it.Marker, "claude-")
+}
+
 // claudeItemHash is the item's marker value: each file's path, mode and
 // content hash. A file that cannot be read is left out of the item; ""
 // means none could be.
@@ -625,6 +767,9 @@ func claudeItemHash(it claudeItem, hc *claudeHashes) string {
 	}
 	for _, rel := range it.Skipped {
 		parts = append(parts, []byte("skipped"), []byte(rel))
+	}
+	for _, rel := range it.Unfollowed {
+		parts = append(parts, []byte("unfollowed"), []byte(rel))
 	}
 	if len(parts) == 0 {
 		return ""

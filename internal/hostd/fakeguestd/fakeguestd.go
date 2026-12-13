@@ -87,7 +87,12 @@ type Options struct {
 	// while it works; zero is a guestd from before it, which sends none.
 	// MenuKeepaliveFor, when set, stops the keepalive after that long
 	// while the work goes on: a guestd that hung.
+	// MenuWork, when set, is how long an ApplyMenu that installs works
+	// before its lines and answer. OnApplyMenu, when set, runs when an
+	// installing ApplyMenu starts, letting a test deterministically hold
+	// or observe the call without wall-clock sleeps.
 	MenuWork, MenuKeepalive, MenuKeepaliveFor time.Duration
+	OnApplyMenu func(ctx context.Context, r *guestdv1.ApplyMenu)
 	// NoWorkspaceSwap omits "workspace_swap" from PingResult.Features even on
 	// an erofs guest, modeling an older guestd before DECISIONS I-2096.
 	NoWorkspaceSwap bool
@@ -576,6 +581,9 @@ func (s *Server) applyMenu(ctx context.Context, r *guestdv1.ApplyMenu) *guestdv1
 		}
 	}
 	id := vsockrpc.RequestID(ctx)
+	if s.opts.OnApplyMenu != nil {
+		s.opts.OnApplyMenu(ctx, r)
+	}
 	if w := s.opts.MenuWork; w > 0 {
 		start := time.Now()
 		every := s.opts.MenuKeepalive

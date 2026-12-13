@@ -20,6 +20,7 @@ import {
 } from './hosted';
 import { workspaceMode } from './mode.svelte';
 import type {
+	AgentKind,
 	AgentOption,
 	ApprovalDecisionRequest,
 	ApprovalDecisionResponse,
@@ -36,6 +37,8 @@ import type {
 	FireTriggerResponse,
 	FleetResponse,
 	ForkThreadRequest,
+	FsBreadcrumb,
+	FsResponse,
 	GitCommitResponse,
 	GitDiffResponse,
 	GitStageAction,
@@ -183,18 +186,29 @@ export class WorkspaceApiError extends Error {
 	readonly status: number;
 	readonly code?: string;
 	readonly pendingBaseVersion?: string | null;
+	readonly displayPath?: string;
+	readonly parentPath?: string;
+	readonly breadcrumbs?: FsBreadcrumb[];
 
 	constructor(
 		status: number,
 		message: string,
 		code?: string,
-		pendingBaseVersion?: string | null
+		pendingBaseVersion?: string | null,
+		fsMeta?: {
+			displayPath?: string;
+			parentPath?: string;
+			breadcrumbs?: FsBreadcrumb[];
+		}
 	) {
 		super(message);
 		this.name = 'WorkspaceApiError';
 		this.status = status;
 		this.code = code;
 		this.pendingBaseVersion = pendingBaseVersion;
+		this.displayPath = fsMeta?.displayPath;
+		this.parentPath = fsMeta?.parentPath;
+		this.breadcrumbs = fsMeta?.breadcrumbs;
 	}
 }
 
@@ -233,7 +247,11 @@ async function parseErrorResponse(res: Response): Promise<WorkspaceApiError> {
 		// Plain text or empty body.
 	}
 	const parsed = parseWorkspaceErrorBody(res.status, data, text);
-	return new WorkspaceApiError(res.status, parsed.message, parsed.code, parsed.pendingBaseVersion);
+	return new WorkspaceApiError(res.status, parsed.message, parsed.code, parsed.pendingBaseVersion, {
+		displayPath: parsed.displayPath,
+		parentPath: parsed.parentPath,
+		breadcrumbs: parsed.breadcrumbs
+	});
 }
 
 async function localRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -465,9 +483,12 @@ export async function getHealth(signal?: AbortSignal): Promise<HealthResponse> {
 	return localRequest<HealthResponse>('/health', { signal });
 }
 
-export async function getFleet(signal?: AbortSignal): Promise<FleetResponse> {
+export async function getFleet(
+	signal?: AbortSignal,
+	opts?: { passive?: boolean }
+): Promise<FleetResponse> {
 	if (workspaceMode.isHosted) {
-		return fetchHostedFleet();
+		return fetchHostedFleet(opts);
 	}
 	const res = await localRequest<FleetResponse>('/fleet', { signal });
 	return { ...res, machines: coerceArray(res.machines) };
@@ -664,6 +685,17 @@ export function updateThread(
 	);
 }
 
+export function regenerateThreadTitle(
+	machine: string,
+	threadId: string
+): Promise<{ thread: ThreadSummary }> {
+	return machineRequest<{ thread: ThreadSummary }>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/regenerate-title`,
+		{ method: 'POST' }
+	);
+}
+
 export async function forkThread(
 	machine: string,
 	threadId: string,
@@ -758,11 +790,12 @@ export async function askMachineAside(
 
 export async function getCommands(
 	machine: string,
-	worktree?: string
+	worktree?: string,
+	agent?: AgentKind
 ): Promise<{ commands: SlashCommandOption[] }> {
 	const res = await machineRequest<{ commands?: SlashCommandOption[] }>(
 		machine,
-		withQuery(`/machines/${enc(machine)}/commands`, { worktree })
+		withQuery(`/machines/${enc(machine)}/commands`, { worktree, agent })
 	);
 	return { commands: Array.isArray(res.commands) ? res.commands : [] };
 }
@@ -848,6 +881,115 @@ export async function searchFiles(
 	return { files: coerceArray(res.files) };
 }
 
+// ---------- Universal File & Folder Viewer ----------
+
+function normalizeFsResponse(res: FsResponse): FsResponse {
+	return {
+		...res,
+		breadcrumbs: coerceArray(res.breadcrumbs),
+		entries: Array.isArray(res.entries) ? res.entries : undefined,
+		siblings: Array.isArray(res.siblings) ? res.siblings : undefined
+	};
+}
+
+export async function getMachineFS(
+	machine: string,
+	opts?: {
+		path?: string;
+		worktree?: string;
+		showHidden?: boolean;
+		offset?: number;
+		limit?: number;
+	},
+	signal?: AbortSignal
+): Promise<FsResponse> {
+	const res = await machineRequest<FsResponse>(
+		machine,
+		withQuery(`/machines/${enc(machine)}/fs`, {
+			path: opts?.path,
+			worktree: opts?.worktree,
+			show_hidden: opts?.showHidden ? '1' : undefined,
+			offset: opts?.offset && opts.offset > 0 ? opts.offset : undefined,
+			limit: opts?.limit && opts.limit > 0 ? opts.limit : undefined
+		}),
+		{ signal }
+	);
+	return normalizeFsResponse(res);
+}
+
+export function getFsRawDirectUrl(
+	machine: string,
+	path: string,
+	download?: boolean,
+	worktree?: string
+): string {
+	return `${API_BASE}${withQuery(`/machines/${enc(machine)}/fs/raw`, {
+		path,
+		worktree,
+		download: download ? '1' : undefined
+	})}`;
+}
+
+export async function fetchFsRawBlob(
+	machine: string,
+	path: string,
+	opts?: { download?: boolean; worktree?: string; signal?: AbortSignal }
+): Promise<{ blob: Blob; contentType: string; etag?: string }> {
+	const relPath = withQuery(`/machines/${enc(machine)}/fs/raw`, {
+		path,
+		worktree: opts?.worktree,
+		download: opts?.download ? '1' : undefined
+	});
+
+	let res: Response;
+	if (workspaceMode.isHosted) {
+		const projectId = requireHostedProjectId(machine);
+		const token = await getAccessToken();
+		res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
+			headers: { Authorization: `Bearer ${token}` },
+			signal: opts?.signal
+		});
+	} else {
+		res = await fetch(`${API_BASE}${relPath}`, {
+			credentials: 'same-origin',
+			signal: opts?.signal
+		});
+	}
+
+	if (!res.ok) {
+		throw await parseErrorResponse(res);
+	}
+
+	const blob = await res.blob();
+	const contentType = (res.headers.get('Content-Type') || blob.type || '')
+		.split(';')[0]
+		.trim()
+		.toLowerCase();
+	const etag = res.headers.get('ETag') ?? undefined;
+	return { blob, contentType, etag };
+}
+
+export async function downloadFsFile(
+	machine: string,
+	path: string,
+	filename?: string,
+	worktree?: string
+): Promise<void> {
+	if (typeof document === 'undefined') return;
+	const { blob } = await fetchFsRawBlob(machine, path, { download: true, worktree });
+	const href = URL.createObjectURL(blob);
+	try {
+		const a = document.createElement('a');
+		a.href = href;
+		a.download = filename || path.split('/').pop() || 'file';
+		document.body.appendChild(a);
+		a.click();
+		a.remove();
+	} finally {
+		setTimeout(() => URL.revokeObjectURL(href), 1000);
+	}
+}
+
 // ---------- Git & Diffs ----------
 
 export async function getGitState(
@@ -903,11 +1045,15 @@ export function commitGit(
 
 export async function getPorts(
 	machine: string,
-	signal?: AbortSignal
+	signalOrOpts?: AbortSignal | { signal?: AbortSignal; fresh?: boolean }
 ): Promise<{ ports: ListeningPort[] }> {
+	const signal =
+		signalOrOpts && 'aborted' in signalOrOpts ? signalOrOpts : signalOrOpts?.signal;
+	const fresh =
+		signalOrOpts && !('aborted' in signalOrOpts) ? Boolean(signalOrOpts.fresh) : false;
 	const res = await machineRequest<{ ports: ListeningPort[] }>(
 		machine,
-		`/machines/${enc(machine)}/ports`,
+		withQuery(`/machines/${enc(machine)}/ports`, fresh ? { fresh: 1 } : undefined),
 		{ signal }
 	);
 	return { ports: coerceArray(res.ports) };
@@ -1505,8 +1651,10 @@ export function connectEvents(
 	};
 
 	const probeHostedAvailability = async (machineSlug: string, zeroOpenCount: number) => {
+		let healthOk = false;
 		try {
 			await hostedGuestRequest<HealthResponse>(machineSlug, '/health');
+			healthOk = true;
 		} catch (err) {
 			if (closed) return;
 			if (
@@ -1518,9 +1666,11 @@ export function connectEvents(
 				stopPermanent(err);
 				return;
 			}
+			// Transient network/offline/5xx errors must never kill SSE permanently;
+			// keep retrying with bounded backoff so returning online recovers automatically.
 		}
 		if (closed) return;
-		if (zeroOpenCount >= 2) {
+		if (healthOk && zeroOpenCount >= 2) {
 			stopPermanent();
 			return;
 		}
@@ -1559,6 +1709,11 @@ export function connectEvents(
 		es.onerror = () => {
 			if (closed || source !== es) return;
 			closeSource();
+			if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+				handlers.onStatus?.('offline');
+				scheduleReconnect();
+				return;
+			}
 			if (hosted && !hasConnectedOnce && targetMachine) {
 				consecutiveZeroOpenFailures += 1;
 				void probeHostedAvailability(targetMachine, consecutiveZeroOpenFailures);

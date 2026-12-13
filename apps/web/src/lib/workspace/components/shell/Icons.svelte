@@ -58,7 +58,26 @@
 		| 'maximize'
 		| 'minimize'
 		| 'panel-expand'
-		| 'split';
+		| 'split'
+		| 'eye'
+		| 'code'
+		| 'lock'
+		| 'image'
+		| 'table'
+		| 'list-tree'
+		| 'wrap-text'
+		| 'zoom-in'
+		| 'zoom-out'
+		| 'grid'
+		| 'file-text'
+		| 'film'
+		| 'music'
+		| 'braces'
+		| 'arrow-left'
+		| 'minus'
+		| 'chevrons-up-down'
+		| 'sidebar-right'
+		| 'align-left';
 </script>
 
 <script lang="ts">
@@ -262,6 +281,71 @@
 	{:else if name === 'split'}
 		<rect x="2" y="2.75" width="12" height="10.5" rx="1.75" />
 		<path d="M8 2.75v10.5" />
+	{:else if name === 'eye'}
+		<path d="M1.75 8s2.25-4 6.25-4 6.25 4 6.25 4-2.25 4-6.25 4-6.25-4-6.25-4Z" />
+		<circle cx="8" cy="8" r="1.75" />
+	{:else if name === 'code'}
+		<path d="M5.5 4.75 2.25 8l3.25 3.25" />
+		<path d="M10.5 4.75 13.75 8l-3.25 3.25" />
+		<path d="M9 3.25 7 12.75" />
+	{:else if name === 'lock'}
+		<rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
+		<path d="M5.25 7.25V5.25a2.75 2.75 0 0 1 5.5 0v2" />
+	{:else if name === 'image'}
+		<rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.5" />
+		<circle cx="5.75" cy="6" r="1.1" />
+		<path d="M2.5 11.25 6 8l2.5 2.25 2-1.75 3 2.75" />
+	{:else if name === 'table'}
+		<rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.5" />
+		<path d="M2.25 6.25h11.5M2.25 9.75h11.5M6.25 6.25v7" />
+	{:else if name === 'list-tree'}
+		<path d="M3 3.25v8.5h3" />
+		<path d="M3 7.5h3" />
+		<path d="M7.5 3.25h5.5M7.5 7.5h5.5M7.5 11.75h5.5" />
+	{:else if name === 'wrap-text'}
+		<path d="M2.5 4h11" />
+		<path d="M2.5 8h8.25a2 2 0 1 1 0 4H8.5" />
+		<path d="M10 10.5 8.5 12l1.5 1.5" />
+		<path d="M2.5 12h3" />
+	{:else if name === 'zoom-in'}
+		<circle cx="7.25" cy="7.25" r="4.5" />
+		<path d="M10.75 10.75 13.75 13.75" />
+		<path d="M7.25 5.25v4M5.25 7.25h4" />
+	{:else if name === 'zoom-out'}
+		<circle cx="7.25" cy="7.25" r="4.5" />
+		<path d="M10.75 10.75 13.75 13.75" />
+		<path d="M5.25 7.25h4" />
+	{:else if name === 'grid'}
+		<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1" />
+		<rect x="9" y="2.5" width="4.5" height="4.5" rx="1" />
+		<rect x="2.5" y="9" width="4.5" height="4.5" rx="1" />
+		<rect x="9" y="9" width="4.5" height="4.5" rx="1" />
+	{:else if name === 'file-text'}
+		<path d="M4 2.25h5l3.25 3.25v8.25H4V2.25Z" />
+		<path d="M9 2.25V5.5h3.25" />
+		<path d="M6 8.25h4M6 10.75h3" />
+	{:else if name === 'film'}
+		<rect x="2.25" y="3" width="11.5" height="10" rx="1.5" />
+		<path d="M5 3v10M11 3v10M2.25 6.25H5M2.25 9.75H5M11 6.25h2.75M11 9.75h2.75" />
+	{:else if name === 'music'}
+		<path d="M6.5 12.25V4.25l6.5-1.5v8" />
+		<circle cx="4.75" cy="12.25" r="1.75" />
+		<circle cx="11.25" cy="10.75" r="1.75" />
+	{:else if name === 'braces'}
+		<path d="M5.75 2.75c-1.1 0-1.5.6-1.5 1.5v2c0 .9-.4 1.5-1.25 1.75.85.25 1.25.85 1.25 1.75v2c0 .9.4 1.5 1.5 1.5" />
+		<path d="M10.25 2.75c1.1 0 1.5.6 1.5 1.5v2c0 .9.4 1.5 1.25 1.75-.85.25-1.25.85-1.25 1.75v2c0 .9-.4 1.5-1.5 1.5" />
+	{:else if name === 'arrow-left'}
+		<path d="M12.75 8h-9.5M6.75 4.5 3.25 8l3.5 3.5" />
+	{:else if name === 'minus'}
+		<path d="M3.25 8h9.5" />
+	{:else if name === 'chevrons-up-down'}
+		<path d="M5.25 6.25 8 3.5l2.75 2.75" />
+		<path d="M5.25 9.75 8 12.5l2.75-2.75" />
+	{:else if name === 'sidebar-right'}
+		<rect x="2" y="2.5" width="12" height="11" rx="1.75" />
+		<path d="M10.25 2.5v11" />
+	{:else if name === 'align-left'}
+		<path d="M2.5 4h11M2.5 8h7.5M2.5 12h9.5" />
 	{/if}
 </svg>
 

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 	"github.com/heracraft/repose/internal/hostd/nixbuild"
@@ -198,8 +199,8 @@ func (m *Manager) fallbackTarget(ctx context.Context, g *state.Guest) string {
 // tail is the failed boot's console tail, for the result. op names the
 // command in the "boot timings" line: "start", or "apply" for an apply's
 // forced reboot (I-707).
-func (m *Manager) bootOrFallBack(ctx context.Context, g *state.Guest, commandID, op string) (fb *state.BootFallback, tail string, err *Error) {
-	err = m.boot(ctx, g, stepRunner, op, 0)
+func (m *Manager) bootOrFallBack(ctx context.Context, g *state.Guest, commandID, op string, baseFetch time.Duration) (fb *state.BootFallback, tail string, err *Error) {
+	err = m.boot(ctx, g, stepRunner, op, bootOpts{baseFetch: baseFetch})
 	if err == nil {
 		return nil, "", nil
 	}
@@ -218,7 +219,7 @@ func (m *Manager) bootOrFallBack(ctx context.Context, g *state.Guest, commandID,
 		return nil, "", err
 	}
 	m.log(g).Warn("boot never reached ready; booting the last good closure", "event", "boot_fallback", "code", fb.Code)
-	if err2 := m.boot(ctx, g, stepRunner, op, 0); err2 != nil {
+	if err2 := m.boot(ctx, g, stepRunner, op, bootOpts{}); err2 != nil {
 		// Both failed: the guest is in error on its last good closure,
 		// and the first failure is the one to report.
 		err.Message += "; its previous system did not boot either: " + err2.Message

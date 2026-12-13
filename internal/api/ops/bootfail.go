@@ -57,6 +57,9 @@ func (e *Engine) skipFailedApply(ctx context.Context, op *store.Op, code, msg st
 		_, _ = e.pool.Exec(ctx, "update config_revisions set status = 'failed', error = $2 where id = $1 and status in ('built', 'applied')", *op.RevisionID, code+": "+human) // best effort; the warning carries it
 		e.notifyPlatform(ctx, p.ID, EventBootFailed, bootFailedSummary(p.Slug, human))
 	}
+	if isErofs(p) && op.RevisionID != nil {
+		_, _ = e.pool.Exec(ctx, "update config_revisions set status = 'failed', error = $2 where id = $1 and status = 'built'", *op.RevisionID, code+": "+human) // best effort; the warning carries it
+	}
 	w := warning(code, human)
 	op.Params["warning"] = w
 	if err := e.setResult(ctx, op, map[string]any{"warning": w}); err != nil {

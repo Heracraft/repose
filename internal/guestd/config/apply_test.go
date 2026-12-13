@@ -21,12 +21,14 @@ import (
 // packages dpkg has, the tools mise has, the units that are active. It is
 // what lets a test say "the same state" rather than "the same commands".
 type simGuest struct {
-	mu       sync.Mutex
-	pkgs     map[string]bool
-	mise     map[string]bool
-	active   map[string]bool
-	failPkgs map[string]bool
-	calls    [][]string
+	mu         sync.Mutex
+	pkgs       map[string]bool
+	mise       map[string]bool
+	active     map[string]bool
+	failPkgs   map[string]bool
+	failUpdate bool
+	onHook     func()
+	calls      [][]string
 	// fg is every apt-get call that did not ask to run below the agent
 	// (RunSpec.Background, DECISIONS I-1560).
 	fg [][]string
@@ -56,6 +58,11 @@ func (g *simGuest) Run(_ context.Context, spec sysdep.RunSpec) (sysdep.RunResult
 			}
 		}
 		return sysdep.RunResult{ExitCode: code, Stdout: []byte(out.String())}, nil
+	case aptManualHook:
+		if g.onHook != nil {
+			g.onHook()
+		}
+		return sysdep.RunResult{}, nil
 	case "apt-get":
 		verb, pkgs := aptVerb(argv)
 		say := func(lines ...string) {
@@ -67,6 +74,10 @@ func (g *simGuest) Run(_ context.Context, spec sysdep.RunSpec) (sysdep.RunResult
 		}
 		switch verb {
 		case "update":
+			if g.failUpdate {
+				say("E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease")
+				return sysdep.RunResult{ExitCode: 100, Stderr: []byte("E: Failed to fetch mirror\n")}, nil
+			}
 			say("Hit:1 http://archive.ubuntu.com/ubuntu noble InRelease", "Reading package lists...")
 		case "install":
 			say("Reading package lists...", "Building dependency tree...")
@@ -608,5 +619,147 @@ func TestAptRunsBelowTheAgent(t *testing.T) {
 	}
 	if len(g.fg) != 0 {
 		t.Fatalf("apt-get at the agent's priority: %q", g.fg)
+	}
+}
+
+// replayManual tries one batched apt-get install first, and falls back
+// one by one only when the batch fails (DECISIONS I-2085).
+func TestReplayManualBatchesAndFallsBack(t *testing.T) {
+	p := erofsRoot(t)
+	g := newSim()
+	h := newHandler(t, p, g)
+	if err := os.WriteFile(p.AptManual(), []byte("curl\nhtop\nripgrep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.BaseUpgraded(), []byte("v1 v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, lines := run(h, menuOf(), true)
+	if res.GetErrorCode() != "" {
+		t.Fatalf("batched replay: %+v %q", res, lines)
+	}
+	var installs [][]string
+	for _, c := range g.ran() {
+		if c[0] == "apt-get" {
+			if v, pkgs := aptVerb(c); v == "install" {
+				installs = append(installs, pkgs)
+			}
+		}
+	}
+	if len(installs) != 1 || strings.Join(installs[0], ",") != "curl,htop,ripgrep" {
+		t.Fatalf("apt-get install calls %v, want one batched install of curl,htop,ripgrep", installs)
+	}
+	if !g.pkgs["curl"] || !g.pkgs["htop"] || !g.pkgs["ripgrep"] {
+		t.Fatalf("state after batched replay: %s", g.state())
+	}
+
+	// One missing package breaks the batch: fallback installs the other two.
+	for k := range g.pkgs {
+		delete(g.pkgs, k)
+	}
+	g.failPkgs["ripgrep"] = true
+	if err := os.WriteFile(p.BaseUpgraded(), []byte("v2 v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g.reset()
+	res, lines = run(h, menuOf(), true)
+	if res.GetErrorCode() != "" {
+		t.Fatalf("fallback replay failed: %+v %q", res, lines)
+	}
+	if !g.pkgs["curl"] || !g.pkgs["htop"] || g.pkgs["ripgrep"] {
+		t.Fatalf("fallback state: %s", g.state())
+	}
+	if _, err := os.Stat(p.BaseUpgraded()); !os.IsNotExist(err) {
+		t.Fatal("marker kept after single-package fallback")
+	}
+}
+
+// replayManual skips catalog recipe apt packages even if they appear in
+// apt-manual.list (DECISIONS I-2085).
+func TestReplayManualExcludesCatalogAptPackages(t *testing.T) {
+	p := erofsRoot(t)
+	g := newSim()
+	h := newHandler(t, p, g)
+	if err := os.WriteFile(p.AptManual(), []byte("htop\npostgresql-16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.BaseUpgraded(), []byte("v1 v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g.failPkgs["postgresql-16"] = true
+	res, _ := run(h, menuOf(id("postgresql")), true)
+	if res.GetErrorCode() != CodeMenuFailed {
+		t.Fatalf("want menu_failed, got %+v", res)
+	}
+	pgInstalls := 0
+	for _, c := range g.ran() {
+		if c[0] == "apt-get" {
+			if v, pkgs := aptVerb(c); v == "install" {
+				for _, pkg := range pkgs {
+					if pkg == "postgresql-16" {
+						pgInstalls++
+					}
+				}
+			}
+		}
+	}
+	if pgInstalls != 1 {
+		t.Fatalf("postgresql-16 attempted %d times, want 1 (menu only, not replayManual)", pgInstalls)
+	}
+	if !g.pkgs["htop"] {
+		t.Fatal("htop was not replayed")
+	}
+}
+
+// An unreachable apt mirror (apt-get update fails) keeps .base-upgraded so
+// the next boot tries again without pruning apt-manual.list (DECISIONS I-2085).
+func TestReplayManualKeepsMarkerWhenAptUpdateFails(t *testing.T) {
+	p := erofsRoot(t)
+	g := newSim()
+	h := newHandler(t, p, g)
+	hookPath := filepath.Join(p.Root, aptManualHook)
+	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hookRan := false
+	g.onHook = func() { hookRan = true }
+	g.failUpdate = true
+	if err := os.WriteFile(p.AptManual(), []byte("curl\nhtop\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.BaseUpgraded(), []byte("v1 v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := run(h, menuOf(), true)
+	if res.GetErrorCode() != "" {
+		t.Fatalf("unexpected error: %+v", res)
+	}
+	if _, err := os.Stat(p.BaseUpgraded()); err != nil {
+		t.Fatal(".base-upgraded was removed after apt-get update failed")
+	}
+	if hookRan {
+		t.Fatal("repose-apt-manual ran even though apt-get update failed")
+	}
+
+	// Once the mirror comes back, replay clears .base-upgraded first and
+	// then refreshes apt-manual.list.
+	g.failUpdate = false
+	markerGoneWhenHookRan := false
+	g.onHook = func() {
+		hookRan = true
+		_, err := os.Stat(p.BaseUpgraded())
+		markerGoneWhenHookRan = os.IsNotExist(err)
+	}
+	if res, lines := run(h, menuOf(), true); res.GetErrorCode() != "" {
+		t.Fatalf("retry after mirror recovery: %+v %q", res, lines)
+	}
+	if !hookRan || !markerGoneWhenHookRan {
+		t.Fatalf("hookRan=%v markerGoneWhenHookRan=%v, want both true", hookRan, markerGoneWhenHookRan)
+	}
+	if !g.pkgs["curl"] || !g.pkgs["htop"] {
+		t.Fatalf("state after retry: %s", g.state())
 	}
 }

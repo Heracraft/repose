@@ -22,10 +22,11 @@ import (
 // its menu is replayed by guestd's ApplyMenu after every boot.
 
 // Feature names in Hello.features for the two guest runtimes (DECISIONS
-// I-1458): which guests this host can run.
+// I-1458) and erofs base prefetching (DECISIONS I-2108).
 const (
-	FeatureNix   = "nix"
-	FeatureErofs = "erofs"
+	FeatureNix          = "nix"
+	FeatureErofs        = "erofs"
+	FeatureBasePrefetch = "base_prefetch"
 )
 
 // CodeNixUnsupported is the answer of a host with the Nix machinery off
@@ -97,6 +98,41 @@ func (m *Manager) ensureBase(ctx context.Context, spec baseimg.Spec) *Error {
 	return nil
 }
 
+// prefetchBase warms an erofs base bundle into the host's image cache in the
+// background so the first CreateGuest or StartGuest after a base publish pays
+// zero download time (DECISIONS I-2108). It validates the command and returns
+// immediately; a boot arriving mid-prefetch shares the in-flight Ensure call.
+func (m *Manager) prefetchBase(ctx context.Context, c *hostdv1.PrefetchBase) *Error {
+	if m.d.Images == nil {
+		return errf(CodeInvalidArgument, "this host boots no erofs guests (no --images-dir)")
+	}
+	spec, perr := parseBase(c.GetBaseImage())
+	if perr != nil {
+		return perr
+	}
+	if m.HostStopping(ctx) || m.Draining() {
+		return nil
+	}
+	if m.d.Images.Has(spec.Version) || m.d.Images.Fetching(spec.Version) {
+		return nil
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		bg := m.ctx
+		if bg == nil {
+			bg = context.Background()
+		}
+		if _, err := m.d.Images.Ensure(bg, spec); err != nil {
+			if bg.Err() == nil {
+				m.d.Log.Warn("base image prefetch failed", "event", "base_image_fetch", "base_version", spec.Version)
+			}
+			return
+		}
+	}()
+	return nil
+}
+
 // recordMenu keeps a command's menu on the record (I-1482); nil keeps
 // what the record had.
 func recordMenu(g *state.Guest, menu *hostdv1.MenuSpec) {
@@ -120,7 +156,7 @@ func recordedMenu(g *state.Guest) *hostdv1.MenuSpec {
 	return ms
 }
 
-// replayMenu is the ApplyMenu hostd sends after every erofs boot, once the
+// replayMenu is the ApplyMenu hostd sends after an erofs boot, once the
 // guest has run SetupProject (docs/interfaces/grpc-hostd.md "erofs
 // guests"): replay_after_base_upgrade set, so guestd installs again only
 // when the initramfs rotated the overlay's upper directory for a new
@@ -128,13 +164,24 @@ func recordedMenu(g *state.Guest) *hostdv1.MenuSpec {
 // it last applied, and answers done at once otherwise. That marker is
 // how "guestd reports base_upgraded" reaches hostd: there is no field
 // for it on the wire, guestd acts on it itself (DECISIONS I-1482). A
-// failure does not fail the boot; it is the start's menu_error.
-func (m *Manager) replayMenu(ctx context.Context, g *state.Guest, sess vsockclient.Session) *hostdv1.Error {
+// failure does not fail the boot; on create it is CreateResult.menu_error,
+// and on start replayMenuAfterBoot runs after StateRunning so a base
+// upgrade never blocks the boot (DECISIONS I-2085).
+func (m *Manager) replayMenu(ctx context.Context, commandID string, g *state.Guest, sess vsockclient.Session) *hostdv1.Error {
 	menu := recordedMenu(g)
 	if menu == nil {
 		return nil
 	}
-	res, err := sess.ApplyMenu(ctx, &guestdv1.ApplyMenu{Menu: menu, ReplayAfterBaseUpgrade: true}, nil)
+	var line func(string)
+	if commandID != "" && len(menu.GetItems()) > 0 {
+		line = func(l string) { m.buildLog(commandID, l) }
+		defer func() {
+			m.mu.Lock()
+			delete(m.buildSeq, commandID)
+			m.mu.Unlock()
+		}()
+	}
+	res, err := sess.ApplyMenu(ctx, &guestdv1.ApplyMenu{Menu: menu, ReplayAfterBaseUpgrade: true}, line)
 	if err == nil {
 		return nil
 	}
@@ -152,6 +199,45 @@ func (m *Manager) replayMenu(ctx context.Context, g *state.Guest, sess vsockclie
 	// to the api in the result and never logged.
 	m.log(g).Warn("menu replay failed; the guest runs", "event", "guest_menu", "code", code, "items", len(menu.GetItems()))
 	return &hostdv1.Error{Code: code, Message: msg}
+}
+
+func (m *Manager) incReplaying(id string, delta int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.replaying == nil {
+		m.replaying = map[string]int{}
+	}
+	n := m.replaying[id] + delta
+	if n <= 0 {
+		delete(m.replaying, id)
+	} else {
+		m.replaying[id] = n
+	}
+}
+
+// replayMenuAfterBoot replays an erofs guest's menu and apt-manual.list
+// after StartGuest has already marked the guest running (DECISIONS I-2085),
+// so a base image update never holds boot open waiting on apt mirrors.
+// While it runs, PauseGuest refuses with command_in_flight.
+func (m *Manager) replayMenuAfterBoot(id string) {
+	defer m.wg.Done()
+	defer m.incReplaying(id, -1)
+	sess, err := m.session(id)
+	if err != nil {
+		return
+	}
+	g, gerr := m.getGuest(id)
+	if gerr != nil {
+		return
+	}
+	menu := recordedMenu(g)
+	if menu == nil {
+		return
+	}
+	start := m.d.Now()
+	if me := m.replayMenu(m.ctx, "", g, sess); me == nil {
+		m.log(g).Info("menu replayed", "event", "guest_menu", "items", len(menu.GetItems()), "duration_ms", ms(m.d.Now().Sub(start)))
+	}
 }
 
 // applyMenu is ApplyConfig's menu on a running erofs guest: guestd's

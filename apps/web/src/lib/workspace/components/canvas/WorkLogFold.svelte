@@ -21,7 +21,6 @@
 		streaming?: boolean;
 		paused?: boolean;
 		durationMs?: number;
-		editedFiles?: string[] | null;
 		focusFileRequest?: { filePath: string; nonce: number } | null;
 	} = $props();
 
@@ -399,17 +398,20 @@
 	}
 
 	let duplicateBasenames = $derived.by(() => {
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside derived
 		const seen = new Map<string, Set<string>>();
 		for (const s of safeSteps) {
 			if (!s.file_path) continue;
 			const base = basename(s.file_path);
 			let paths = seen.get(base);
 			if (!paths) {
+				// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside derived
 				paths = new Set<string>();
 				seen.set(base, paths);
 			}
 			paths.add(s.file_path);
 		}
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- derived return value, replaced on recompute
 		const dups = new Set<string>();
 		for (const [base, paths] of seen) {
 			if (paths.size > 1) dups.add(base);
@@ -662,7 +664,18 @@
 			{#if step.kind === 'edit' || step.kind === 'write'}
 				{#if step.file_path}
 					<div class="l2-bar">
-						<span class="l2-path ws-mono" title={step.file_path}>{step.file_path}</span>
+						<button
+							type="button"
+							class="l2-path l2-path--link ws-mono ws-interactive"
+							title={`Open ${step.file_path} in viewer`}
+							onclick={() =>
+								workspaceStore.openFile(step.file_path!, {
+									startLine: step.start_line,
+									endLine: step.end_line
+								})}
+						>
+							{step.file_path}
+						</button>
 						<button
 							type="button"
 							class="l2-copy ws-interactive"
@@ -747,7 +760,18 @@
 			{:else if step.kind === 'read'}
 				{#if step.file_path}
 					<div class="l2-bar">
-						<span class="l2-path ws-mono" title={step.file_path}>{step.file_path}</span>
+						<button
+							type="button"
+							class="l2-path l2-path--link ws-mono ws-interactive"
+							title={`Open ${step.file_path} in viewer`}
+							onclick={() =>
+								workspaceStore.openFile(step.file_path!, {
+									startLine: step.start_line,
+									endLine: step.end_line
+								})}
+						>
+							{step.file_path}
+						</button>
 						<button
 							type="button"
 							class="l2-copy ws-interactive"
@@ -776,7 +800,22 @@
 			{:else}
 				{#if step.file_path || step.detail}
 					<div class="l2-bar">
-						<span class="l2-path ws-mono">{step.file_path || step.detail}</span>
+						{#if step.file_path}
+							<button
+								type="button"
+								class="l2-path l2-path--link ws-mono ws-interactive"
+								title={`Open ${step.file_path} in viewer`}
+								onclick={() =>
+									workspaceStore.openFile(step.file_path!, {
+										startLine: step.start_line,
+										endLine: step.end_line
+									})}
+							>
+								{step.file_path}
+							</button>
+						{:else}
+							<span class="l2-path ws-mono">{step.detail}</span>
+						{/if}
 						<button
 							type="button"
 							class="l2-copy ws-interactive"
@@ -1425,6 +1464,21 @@
 		overflow-wrap: anywhere;
 		word-break: break-word;
 		line-height: 1.4;
+	}
+
+	.l2-path--link {
+		border: 0;
+		padding: 0;
+		background: transparent;
+		text-align: left;
+		color: var(--hk-accent);
+		cursor: pointer;
+		text-decoration: underline;
+		text-underline-offset: 3px;
+		text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+	}
+	.l2-path--link:hover {
+		text-decoration-color: currentColor;
 	}
 
 	.l2-copy {

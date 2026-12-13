@@ -1,6 +1,12 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
+	import {
+		buildGrantDurationOptions,
+		formatApprovalDuration,
+		formatApprovalScopeInline,
+		parseApprovalScopes
+	} from '$lib/workspace/approvalFormat';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { ApprovalDecision, PendingApproval } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
@@ -13,12 +19,6 @@
 		showShortcuts?: boolean;
 	} = $props();
 
-	const DURATIONS = [
-		{ label: '1h', seconds: 3600 },
-		{ label: '4h', seconds: 14400 },
-		{ label: '8h', seconds: 28800 }
-	] as const;
-
 	let selectedDuration = $state<number>(14400);
 	let busy = $state<ApprovalDecision | null>(null);
 
@@ -28,12 +28,9 @@
 		}
 	});
 
-	function formatDuration(sec?: number): string {
-		if (!sec || sec <= 0) return '4h';
-		const h = Math.round(sec / 3600);
-		if (h >= 1) return `${h}h`;
-		return `${Math.max(1, Math.round(sec / 60))}m`;
-	}
+	let durationOptions = $derived(
+		approval.kind === 'connector_grant' ? buildGrantDurationOptions(approval.duration_s) : []
+	);
 
 	async function decide(decision: ApprovalDecision): Promise<void> {
 		if (busy || approval.status !== 'pending') return;
@@ -73,6 +70,8 @@
 	let scopeChip = $derived(
 		approval.scope || (approval.kind === 'tool_exec' ? approval.tool_pattern || approval.tool_name : '')
 	);
+	let scopes = $derived(parseApprovalScopes(scopeChip, approval.kind));
+	let inlineSingleScope = $derived(scopes.length === 1 && scopes[0].length <= 24);
 
 	let sessionRuleTitle = $derived(
 		approval.tool_pattern
@@ -149,9 +148,9 @@
 				<span class="ws-mono settled-name">{approval.tool_name}</span>
 			{/if}
 			{#if approval.scope && approval.kind !== 'tool_exec'}
-				<span>({approval.scope}{approval.status === 'granted' && approval.kind === 'connector_grant' ? ` · ${formatDuration(selectedDuration)}` : ''})</span>
+				<span>({formatApprovalScopeInline(approval.scope, approval.kind)}{approval.status === 'granted' && approval.kind === 'connector_grant' ? ` · ${formatApprovalDuration(selectedDuration)}` : ''})</span>
 			{:else if approval.status === 'granted' && approval.kind === 'connector_grant'}
-				<span>({formatDuration(selectedDuration)})</span>
+				<span>({formatApprovalDuration(selectedDuration)})</span>
 			{/if}
 		</span>
 	</div>
@@ -163,13 +162,21 @@
 					<Icons name={approval.kind === 'tool_exec' ? 'terminal' : 'key'} size={14} />
 					<span>{title}</span>
 				</span>
-				{#if scopeChip}
-					<span class="approval-scope ws-mono">{scopeChip}</span>
+				{#if inlineSingleScope}
+					<span class="approval-scope ws-mono">{scopes[0]}</span>
 				{/if}
 				{#if approval.confirm_web_only}
 					<span class="approval-note">Web confirmation required</span>
 				{/if}
 			</div>
+
+			{#if scopes.length > 0 && !inlineSingleScope}
+				<div class="approval-scope-list">
+					{#each scopes as scopeItem (scopeItem)}
+						<span class="approval-scope ws-mono">{scopeItem}</span>
+					{/each}
+				</div>
+			{/if}
 
 			{#if showScopeDescription && approval.scope_description}
 				<p class="approval-desc">{approval.scope_description}</p>
@@ -187,7 +194,7 @@
 		<div class="approval-actions">
 			{#if approval.kind === 'connector_grant'}
 				<div class="dur-seg" role="group" aria-label="Access duration">
-					{#each DURATIONS as d (d.seconds)}
+					{#each durationOptions as d (d.seconds)}
 						<button
 							type="button"
 							class="dur-btn ws-interactive"
@@ -260,7 +267,7 @@
 							{#if busy === 'grant'}
 								Allowing…
 							{:else if approval.kind === 'connector_grant'}
-								Allow {formatDuration(selectedDuration)}
+								Allow {formatApprovalDuration(selectedDuration)}
 							{:else}
 								Approve
 							{/if}
@@ -291,25 +298,16 @@
 		position: relative;
 		display: flex;
 		flex-direction: column;
-		gap: 7px;
-		padding-left: 10px;
-	}
-	.approval-body::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 2px;
-		bottom: 2px;
-		width: 2px;
-		border-radius: 999px;
-		background: var(--hk-warn-dot);
+		gap: 8px;
+		min-width: 0;
 	}
 
 	.approval-head {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 8px;
+		gap: 6px 8px;
+		min-width: 0;
 	}
 
 	.approval-badge {
@@ -320,17 +318,35 @@
 		font-weight: 600;
 		color: var(--ws-ink);
 	}
+	.approval-badge :global(svg) {
+		color: var(--ws-ink-2);
+		flex: none;
+	}
+
+	.approval-scope-list {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 5px;
+		min-width: 0;
+		max-width: 100%;
+	}
 
 	.approval-scope {
 		display: inline-flex;
 		align-items: center;
-		height: 22px;
-		padding: 0 7px;
+		min-height: 22px;
+		max-width: 100%;
+		padding: 3px 7px;
+		border: 1px solid var(--ws-approval-chip-border);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-subtle);
+		background: var(--ws-approval-chip-bg);
 		color: var(--ws-ink-2);
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
+		line-height: 1.35;
+		overflow-wrap: anywhere;
+		word-break: break-word;
+		box-sizing: border-box;
 	}
 
 	.approval-note {
@@ -350,9 +366,9 @@
 		margin: 0;
 		padding: 10px 12px;
 		max-height: 160px;
-		border: 0;
+		border: 1px solid var(--ws-approval-seg-border);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-subtle);
+		background: var(--ws-approval-seg-bg);
 		color: var(--ws-ink);
 		font-size: var(--ws-text-sm);
 		line-height: 18px;
@@ -380,15 +396,17 @@
 
 	.dur-seg {
 		display: inline-flex;
+		align-items: center;
 		padding: 2px;
 		gap: 2px;
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-seg-track-bg);
+		background: var(--ws-approval-seg-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-approval-seg-border);
 	}
 
 	.dur-btn {
 		height: 28px;
-		padding: 0 10px;
+		padding: 0 9px;
 		border: 0;
 		border-radius: calc(var(--ws-radius-sm) - 1px);
 		background: transparent;
@@ -396,6 +414,7 @@
 		font: inherit;
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
+		white-space: nowrap;
 		cursor: pointer;
 	}
 	.dur-btn:hover {
@@ -518,7 +537,8 @@
 		}
 		.dur-seg {
 			display: grid;
-			grid-template-columns: repeat(3, minmax(0, 1fr));
+			grid-auto-flow: column;
+			grid-auto-columns: minmax(0, 1fr);
 			width: 100%;
 		}
 		.dur-btn {

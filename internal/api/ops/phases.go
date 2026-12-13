@@ -263,9 +263,14 @@ func PlanBuildFor(p *store.Project, running bool) []string {
 }
 
 // PlanStartFor is PlanStart for the project's runtime: an erofs start
-// never builds, and its StartGuest carries the newest menu itself.
+// never builds, boots the guest first, and applies a menu change made
+// while stopped in a following apply_config phase with streamed progress
+// and MenuApplyTimeout (DECISIONS I-2085).
 func PlanStartFor(p *store.Project, pendingRevision bool) []string {
 	if isErofs(p) {
+		if pendingRevision {
+			return []string{PhaseStartGuest, PhaseApplyConfig}
+		}
 		return []string{PhaseStartGuest}
 	}
 	return PlanStart(pendingRevision)
@@ -1088,19 +1093,29 @@ func (e *Engine) buildStart(ctx context.Context, op *store.Op, p *store.Project,
 		Triggers: d.triggers, Connectors: d.connectors,
 	}
 	if isErofs(p) {
-		// The base the project should boot (its pending one, I-1464) and
-		// its newest menu, which a stopped machine's menu change waits
-		// for.
+		// The base the project should boot (its pending one, I-1464).
+		// When an apply_config phase follows this start_guest (a menu
+		// change made while stopped, I-2085), StartGuest carries the
+		// currently applied menu and leaves the pending revision to
+		// apply_config so the boot stays fast and the menu streams
+		// progress under MenuApplyTimeout.
 		bi, err := e.erofsBase(ctx, op, p, *p.HostID)
 		if err != nil {
 			return nil, uuid.Nil, false, err
 		}
-		rev, err := e.erofsStartRevision(ctx, p)
+		ph := phases(op)
+		applyAfter := op.Step+1 < len(ph) && slices.Contains(ph[op.Step+1:], PhaseApplyConfig)
+		var rev *store.Revision
+		if applyAfter {
+			rev, err = e.erofsAppliedRevision(ctx, p)
+		} else {
+			rev, err = e.erofsStartRevision(ctx, p)
+		}
 		if err != nil {
 			return nil, uuid.Nil, false, err
 		}
 		sg.BaseImage, sg.Menu = bi, MenuSpecOf(rev)
-		if rev != nil {
+		if rev != nil && !applyAfter {
 			op.Params["menu_revision_id"] = rev.ID.String()
 		}
 	}
@@ -1274,6 +1289,13 @@ const pendingRevisionSQL = `select id from config_revisions
 	  and created_at > coalesce((select created_at from config_revisions where id = $2), 'epoch'::timestamptz)
 	order by created_at desc limit 1`
 
+// pendingErofsRevisionSQL is pendingRevisionSQL for erofs projects, whose
+// built menu revisions have no system_closure (DECISIONS I-2085).
+const pendingErofsRevisionSQL = `select id from config_revisions
+	where project_id = $1 and status = 'built'
+	  and created_at > coalesce((select created_at from config_revisions where id = $2), 'epoch'::timestamptz)
+	order by created_at desc limit 1`
+
 // ensureStartBaseRevision prepares a config_revision on the newest
 // published base version when a stopped, unheld project is behind that
 // base and has no revision for it yet (DECISIONS I-1454). It reports
@@ -1366,7 +1388,15 @@ func (e *Engine) resolveStartRevision(ctx context.Context, op *store.Op, p *stor
 // behind the newest published base (DECISIONS I-1454).
 func PendingRevision(ctx context.Context, q store.Querier, p *store.Project) (bool, error) {
 	if isErofs(p) {
-		return false, nil // the start carries the newest menu itself (I-1464)
+		var rid uuid.UUID
+		err := q.QueryRow(ctx, pendingErofsRevisionSQL, p.ID, p.ConfigRevisionID).Scan(&rid)
+		if err != nil {
+			if db.IsNoRows(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
 	}
 	ok, err := ensureStartBaseRevision(ctx, q, p)
 	if err != nil || ok {

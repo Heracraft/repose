@@ -94,6 +94,32 @@ func TestGuestRuntimeField(t *testing.T) {
 	if rev, _ := store.GetRevision(ctx, e.h.Pool, *e.h.Project(uuid.MustParse(pid)).ConfigRevisionID); rev.Status != "applied" || rev.Fragment != "" {
 		t.Fatalf("menu revision: %+v", rev)
 	}
+	// Stopping, editing the menu while stopped, and starting via HTTP applies
+	// the pending menu in a follow-up apply_config phase (DECISIONS I-2085).
+	r = e.do(t, tok, "POST", "/projects/"+pid+"/stop", nil)
+	if r.status != 202 {
+		t.Fatalf("stop erofs: %d %s", r.status, r.raw)
+	}
+	if op := e.waitOp(t, r); op.State != "done" {
+		t.Fatalf("stop op: %+v", op.Error)
+	}
+	r = e.do(t, tok, "PUT", "/projects/"+pid+"/config", map[string]any{"menu": []map[string]any{{"id": "redis"}}})
+	if r.status != 202 {
+		t.Fatalf("menu while stopped: %d %s", r.status, r.raw)
+	}
+	if op := e.waitOp(t, r); op.State != "done" {
+		t.Fatalf("stopped menu op: %+v", op.Error)
+	}
+	r = e.do(t, tok, "POST", "/projects/"+pid+"/start", nil)
+	if r.status != 202 {
+		t.Fatalf("start erofs with pending menu: %d %s", r.status, r.raw)
+	}
+	if op := e.waitOp(t, r); op.State != "done" {
+		t.Fatalf("start op: %+v", op.Error)
+	}
+	if rev, _ := store.GetRevision(ctx, e.h.Pool, *e.h.Project(uuid.MustParse(pid)).ConfigRevisionID); rev.Status != "applied" {
+		t.Fatalf("stopped menu revision after start: %+v", rev)
+	}
 	// The listing carries both fields too.
 	r = e.do(t, tok, "GET", "/projects", nil)
 	seen := 0

@@ -149,7 +149,7 @@ func (c *ScreenshotCapturer) CapturePreviewScreenshotSized(ctx context.Context, 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	targetURL := fmt.Sprintf("http://127.0.0.1:%d/", port)
+	targetURL := resolveLoopbackPreviewURL(ctx, port)
 
 	tmpDir, err := os.MkdirTemp("", "repose-capture-*")
 	if err != nil {
@@ -228,15 +228,36 @@ func (c *ScreenshotCapturer) CapturePreviewScreenshotSized(ctx context.Context, 
 	return raw, pageTitle, targetURL, nil
 }
 
+func resolveLoopbackPreviewURL(ctx context.Context, port int) string {
+	d := &net.Dialer{Timeout: 200 * time.Millisecond}
+	v4Addr := fmt.Sprintf("127.0.0.1:%d", port)
+	if conn, err := d.DialContext(ctx, "tcp", v4Addr); err == nil {
+		_ = conn.Close()
+		return fmt.Sprintf("http://127.0.0.1:%d/", port)
+	}
+	v6Addr := fmt.Sprintf("[::1]:%d", port)
+	if conn, err := d.DialContext(ctx, "tcp", v6Addr); err == nil {
+		_ = conn.Close()
+		return fmt.Sprintf("http://[::1]:%d/", port)
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/", port)
+}
+
 func (c *ScreenshotCapturer) validatePreviewPort(port int) error {
 	if port < 1024 || port > 65535 {
 		return fmt.Errorf("%w: port must be between 1024 and 65535", ErrCapturePortRefused)
 	}
-	if excludedPlatformPorts[port] || port == 4173 || port == 4174 {
+	if excludedPlatformPorts[port] {
 		return fmt.Errorf("%w: port %d is reserved by the platform", ErrCapturePortRefused, port)
 	}
-	if c.isExcludedPortFn != nil && c.isExcludedPortFn(port) {
-		return fmt.Errorf("%w: port %d is reserved", ErrCapturePortRefused, port)
+	if c.isExcludedPortFn != nil {
+		if c.isExcludedPortFn(port) {
+			return fmt.Errorf("%w: port %d is reserved", ErrCapturePortRefused, port)
+		}
+		return nil
+	}
+	if port == 4173 || port == 4174 {
+		return fmt.Errorf("%w: port %d is reserved by the platform", ErrCapturePortRefused, port)
 	}
 	return nil
 }

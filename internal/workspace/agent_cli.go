@@ -22,6 +22,11 @@ import (
 
 const maxInlineImageBytes = 20 << 20
 
+type ResolvedSkillRef struct {
+	Name string
+	Path string
+}
+
 type cliRunSpec struct {
 	Agent        AgentKind
 	Model        string
@@ -35,6 +40,7 @@ type cliRunSpec struct {
 	PriorContext string
 	Mentions     []string
 	Attachments  []AttachmentRef
+	Skills       []ResolvedSkillRef
 }
 
 type cliInvocation struct {

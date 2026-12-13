@@ -32,6 +32,7 @@ type persistedThreadRecord struct {
 	ProviderSessions    map[AgentKind]providerSession `json:"provider_sessions,omitempty"`
 	ForkNext            bool                          `json:"fork_next,omitempty"`
 	PendingPriorContext string                        `json:"pending_prior_context,omitempty"`
+	TitleManual         bool                          `json:"title_manual,omitempty"`
 }
 
 type persistedThreadIndex struct {

@@ -19,6 +19,7 @@ import (
 	"golang.org/x/crypto/curve25519"
 
 	"github.com/heracraft/repose/internal/api/auth"
+	"github.com/heracraft/repose/internal/api/baseprefetch"
 	"github.com/heracraft/repose/internal/api/ca"
 	"github.com/heracraft/repose/internal/api/hostmgr"
 	httpapi "github.com/heracraft/repose/internal/api/http"
@@ -1564,6 +1565,8 @@ func (e *Env) publishErofs(ctx context.Context, fs *flag.FlagSet) error {
 		version, changelog, security, val(0), sum(0), val(1), sum(1), val(2), sum(2), val(3), sum(3), val(4), sum(4), val(5), sum(5), kernel, manifestURL); err != nil {
 		return err
 	}
+	// Wake api-grpc so connected erofs hosts warm the new base bundle in the background (DECISIONS I-2108).
+	_, _ = e.pool.Exec(ctx, "select pg_notify($1, '')", baseprefetch.NotifyChannel)
 	arches := "amd64"
 	hostArches := []string{"x86_64"}
 	if anyArm {

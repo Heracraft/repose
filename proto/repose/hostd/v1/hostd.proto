@@ -651,7 +651,16 @@ message Command {
     UpdateConnectors update_connectors = 34; // DECISIONS I-1860
     SetUpdateHold set_update_hold = 35; // DECISIONS I-2066
     SetWorkspaceBinary set_workspace_binary = 36; // DECISIONS I-2096
+    PrefetchBase prefetch_base = 37; // DECISIONS I-2108
   }
+}
+
+// PrefetchBase asks an erofs host to warm base_image into its local image
+// cache in the background (DECISIONS I-2108), so the next CreateGuest or
+// StartGuest on that base starts without waiting on a multi-gigabyte download.
+// Only sent to hosts advertising "base_prefetch" in Hello.features.
+message PrefetchBase {
+  BaseImage base_image = 1;
 }
 
 // SetWorkspaceBinary delivers a signed manifest-workspace.json for

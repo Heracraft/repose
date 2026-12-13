@@ -147,7 +147,7 @@ $ repose restart todo-app
 
 To keep a project on its base: **Projects** → your project → **Config** → **Hold base updates**. A held project misses what new bases add.
 
-A new base keeps your home directory and Docker's images, containers and volumes, and reinstalls what you installed with `apt-get`. Everything else starts clean.
+A new base keeps your home directory and Docker's images, containers and volumes, and reinstalls what you installed with `apt-get` in the background once the machine starts. Everything else starts clean.
 
 <a id="databases"></a>A database installed with `apt-get` loses its data at a base update. Run it in Docker instead:
 

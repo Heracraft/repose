@@ -1,0 +1,4 @@
+// Wait for dpkg's lock instead of failing immediately when a post-boot
+// base-upgrade replay is finishing in the background (DECISIONS I-2085).
+// A command-line -o DPkg::Lock::Timeout=... overrides this default.
+DPkg::Lock::Timeout "120";

@@ -1863,6 +1863,9 @@ func isAutomatedSubagentPrompt(prompt string) bool {
 
 	prefixes := []string{
 		"[message] timestamp=",
+		"generate a title for this workspace thread",
+		"regenerate the title for this workspace thread",
+		"you are answering a quick, ephemeral side question (/btw)",
 		"you are a ",
 		"you are **",
 		"you are executing",

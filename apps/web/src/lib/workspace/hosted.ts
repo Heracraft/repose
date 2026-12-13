@@ -1,4 +1,5 @@
 import * as apiClient from '$lib/api/client';
+import { ApiError, NetworkError } from '$lib/api/errors';
 import type {
 	ConnectorGrant as ApiConnectorGrant,
 	Project,
@@ -18,6 +19,7 @@ import type {
 	ConnectorGrant,
 	CreateMachineRequest,
 	FleetResponse,
+	FsBreadcrumb,
 	LifecycleAction,
 	Machine,
 	MachineGovernance,
@@ -133,6 +135,22 @@ export interface ParsedWorkspaceError {
 	message: string;
 	code?: string;
 	pendingBaseVersion?: string | null;
+	displayPath?: string;
+	parentPath?: string;
+	breadcrumbs?: FsBreadcrumb[];
+}
+
+function parseFsBreadcrumbs(raw: unknown): FsBreadcrumb[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const crumbs: FsBreadcrumb[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== 'object') continue;
+		const rec = item as Record<string, unknown>;
+		if (typeof rec.name === 'string' && typeof rec.path === 'string' && rec.name) {
+			crumbs.push({ name: rec.name, path: rec.path });
+		}
+	}
+	return crumbs.length > 0 ? crumbs : undefined;
 }
 
 /**
@@ -147,6 +165,9 @@ export function parseWorkspaceErrorBody(
 	let message = fallbackText?.trim() || `Request failed (${status})`;
 	let code: string | undefined;
 	let pendingBaseVersion: string | null | undefined;
+	let displayPath: string | undefined;
+	let parentPath: string | undefined;
+	let breadcrumbs: FsBreadcrumb[] | undefined;
 
 	if (data && typeof data === 'object') {
 		const rec = data as Record<string, unknown>;
@@ -165,6 +186,13 @@ export function parseWorkspaceErrorBody(
 				} else if (detail.pending_base_version === null) {
 					pendingBaseVersion = null;
 				}
+				if (typeof detail.display_path === 'string' && detail.display_path) {
+					displayPath = detail.display_path;
+				}
+				if (typeof detail.parent_path === 'string' && detail.parent_path) {
+					parentPath = detail.parent_path;
+				}
+				breadcrumbs = parseFsBreadcrumbs(detail.breadcrumbs);
 			}
 		} else {
 			if (typeof rec.error === 'string' && rec.error) {
@@ -184,9 +212,25 @@ export function parseWorkspaceErrorBody(
 				pendingBaseVersion = null;
 			}
 		}
+		if (!displayPath && typeof rec.display_path === 'string' && rec.display_path) {
+			displayPath = rec.display_path;
+		}
+		if (!parentPath && typeof rec.parent_path === 'string' && rec.parent_path) {
+			parentPath = rec.parent_path;
+		}
+		if (!breadcrumbs) {
+			breadcrumbs = parseFsBreadcrumbs(rec.breadcrumbs);
+		}
 	}
 
-	return { message, code, pendingBaseVersion };
+	return {
+		message,
+		code,
+		pendingBaseVersion,
+		...(displayPath ? { displayPath } : {}),
+		...(parentPath ? { parentPath } : {}),
+		...(breadcrumbs ? { breadcrumbs } : {})
+	};
 }
 
 function normalizeConnectorKind(raw: string): ConnectorGrant['kind'] {
@@ -329,9 +373,11 @@ export function resolveHostedTriggerName(machineSlug: string, triggerId: string)
 
 // ---------- Hosted Control-Plane Operations ----------
 
-export async function fetchHostedFleet(): Promise<FleetResponse & { local_slug: string }> {
+export async function fetchHostedFleet(opts?: {
+	passive?: boolean;
+}): Promise<FleetResponse & { local_slug: string }> {
 	const [projects, questions] = await Promise.all([
-		apiClient.listProjects(),
+		apiClient.listProjects(opts?.passive ? { passive: true } : undefined),
 		apiClient.listQuestions('pending', { passive: true }).catch(() => [] as Question[])
 	]);
 
@@ -433,14 +479,32 @@ export async function createHostedMachine(
 export async function waitForOp(
 	projectId: string,
 	opId: string,
-	timeoutMs = 90_000
+	timeoutMs = 180_000
 ): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
+	let consecutiveTransientErrors = 0;
 	while (Date.now() < deadline) {
-		const status = await apiClient.getOp(projectId, opId);
-		if (status.state === 'done') return;
-		if (status.state === 'error') {
-			throw new Error(status.error || 'Machine operation failed');
+		try {
+			const status = await apiClient.getOp(projectId, opId);
+			consecutiveTransientErrors = 0;
+			if (status.state === 'done') return;
+			if (status.state === 'error') {
+				throw new Error(status.error || 'Machine operation failed');
+			}
+		} catch (err) {
+			// Tolerate brief offline/network/5xx hiccups while polling an in-flight op;
+			// rethrow definite op errors or 4xx API errors immediately.
+			const isTransient =
+				err instanceof NetworkError ||
+				err instanceof TypeError ||
+				(err instanceof ApiError && err.status >= 500);
+			if (!isTransient) {
+				throw err;
+			}
+			consecutiveTransientErrors += 1;
+			if (consecutiveTransientErrors >= 5) {
+				throw err;
+			}
 		}
 		await new Promise((r) => setTimeout(r, 1200));
 	}
@@ -466,13 +530,14 @@ export async function runHostedLifecycle(
 		}
 		case 'start': {
 			const { op_id } = await apiClient.startProject(projectId);
-			if (op_id) await waitForOp(projectId, op_id);
+			if (op_id) await waitForOp(projectId, op_id, 180_000);
 			project = await apiClient.getProject(projectId);
 			break;
 		}
 		case 'stop': {
 			const { op_id } = await apiClient.stopProject(projectId);
-			if (op_id) await waitForOp(projectId, op_id);
+			// Stop snapshots on large volumes can take 2-3+ minutes; avoid timing out prematurely.
+			if (op_id) await waitForOp(projectId, op_id, 300_000);
 			project = await apiClient.getProject(projectId);
 			break;
 		}

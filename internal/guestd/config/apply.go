@@ -232,9 +232,12 @@ func (h *Handler) Apply(ctx context.Context, spec *hostdv1.MenuSpec, replay bool
 
 	// After a base upgrade, packages installed outside the menu come
 	// back too. One that no longer installs is said and not failed: it
-	// would otherwise keep the marker, and replay, at every boot.
+	// would otherwise keep the marker, and replay, at every boot. An
+	// interrupted replay or an unreachable apt mirror keeps the marker
+	// so the next boot tries again without losing apt-manual.list.
+	replayedManual, keepMarker := false, false
 	if upgraded {
-		a.replayManual(ctx, wants)
+		replayedManual, keepMarker = a.replayManual(ctx, wants)
 	}
 
 	if err := h.saveApplied(next); err != nil {
@@ -248,9 +251,15 @@ func (h *Handler) Apply(ctx context.Context, spec *hostdv1.MenuSpec, replay bool
 	case a.changed > 0:
 		line = "menu applied"
 	}
-	if code == "" && upgraded {
+	if code == "" && upgraded && !keepMarker {
 		if err := os.Remove(h.paths.BaseUpgraded()); err != nil && !os.IsNotExist(err) {
 			code, line = CodeMenuFailed, "the base-upgrade marker could not be removed"
+		} else if replayedManual {
+			// While .base-upgraded stood, the dpkg hook unioned into
+			// apt-manual.list so an interrupted replay never dropped
+			// packages (DECISIONS I-2085). Refresh it once the marker
+			// is gone so permanently missing packages leave the list.
+			a.refreshManualList(ctx)
 		}
 	}
 	if code == "" {
@@ -592,11 +601,21 @@ func (a *apply) ensurePackage(ctx context.Context, w *want) ([]string, error) {
 
 // replayManual installs again what apt-manual.list names and the menu
 // does not, after a base upgrade dropped the overlay's upper directory.
-func (a *apply) replayManual(ctx context.Context, wants []*want) {
+// It tries one batched apt-get install first so dpkg resolves dependencies
+// and runs triggers once, falling back one by one only if the batch fails
+// (DECISIONS I-2085). keepMarker is true when apt-get update itself could
+// not run or ctx ended, so the next boot tries again without pruning
+// apt-manual.list.
+func (a *apply) replayManual(ctx context.Context, wants []*want) (replayed, keepMarker bool) {
 	inMenu := map[string]bool{}
 	for _, w := range wants {
 		if w.pkg != "" {
 			inMenu[w.pkg] = true
+		}
+		if w.r != nil {
+			for _, p := range w.r.Apt {
+				inMenu[p] = true
+			}
 		}
 	}
 	var todo []string
@@ -606,23 +625,83 @@ func (a *apply) replayManual(ctx context.Context, wants []*want) {
 		}
 	}
 	if len(todo) == 0 {
-		return
+		return false, false
 	}
 	st := a.aptStatus(ctx, todo)
+	var missing []string
 	for _, name := range todo {
+		if !st[name] {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return false, false
+	}
+	a.changed += len(missing)
+	if len(missing) > 1 {
+		for _, name := range missing {
+			a.progress("installing " + name + " again")
+		}
+		a.cur = packages(strconv.Itoa(len(missing)))
+		if err := a.aptUpdate(ctx); err != nil {
+			a.progress("could not update package lists: " + err.Error())
+			a.cur = ""
+			return true, true
+		}
+		if err := a.aptInstall(ctx, missing); err == nil {
+			for _, name := range missing {
+				a.progress(name + " installed")
+			}
+			a.cur = ""
+			return true, ctx.Err() != nil
+		}
+		if ctx.Err() != nil {
+			a.cur = ""
+			return true, true
+		}
+		st = a.aptStatus(ctx, missing)
+	} else {
+		a.cur = missing[0]
+		a.progress("installing " + missing[0] + " again")
+		if err := a.aptUpdate(ctx); err != nil {
+			a.progress("could not update package lists: " + err.Error())
+			a.cur = ""
+			return true, true
+		}
+	}
+	for _, name := range missing {
+		if ctx.Err() != nil {
+			a.cur = ""
+			return true, true
+		}
 		if st[name] {
+			a.progress(name + " installed")
 			continue
 		}
-		a.changed++
 		a.cur = name
-		a.progress("installing " + name + " again")
 		if err := a.aptInstall(ctx, []string{name}); err != nil {
+			if ctx.Err() != nil {
+				a.cur = ""
+				return true, true
+			}
 			a.progress("could not install " + name + " again: " + err.Error())
 			continue
 		}
 		a.progress(name + " installed")
 	}
 	a.cur = ""
+	return true, ctx.Err() != nil
+}
+
+const aptManualHook = "/usr/local/libexec/repose/repose-apt-manual"
+
+func (a *apply) refreshManualList(ctx context.Context) {
+	if !fileExists(a.h.guestPath(aptManualHook)) {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, CheckTimeout)
+	defer cancel()
+	_, _ = a.h.run.Run(cctx, sysdep.RunSpec{Argv: []string{aptManualHook}, Env: a.h.rootEnv(), MaxOutput: 4 << 10}) // best effort; the hook itself never fails apt
 }
 
 // remove undoes an item the menu no longer has. A service's data

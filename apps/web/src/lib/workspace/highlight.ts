@@ -4,9 +4,12 @@ import css from 'highlight.js/lib/languages/css';
 import diff from 'highlight.js/lib/languages/diff';
 import dockerfile from 'highlight.js/lib/languages/dockerfile';
 import go from 'highlight.js/lib/languages/go';
+import ini from 'highlight.js/lib/languages/ini';
 import javascript from 'highlight.js/lib/languages/javascript';
 import json from 'highlight.js/lib/languages/json';
+import makefile from 'highlight.js/lib/languages/makefile';
 import markdown from 'highlight.js/lib/languages/markdown';
+import nix from 'highlight.js/lib/languages/nix';
 import python from 'highlight.js/lib/languages/python';
 import rust from 'highlight.js/lib/languages/rust';
 import shell from 'highlight.js/lib/languages/shell';
@@ -35,6 +38,9 @@ function ensureRegistered(): void {
 	hljs.registerLanguage('dockerfile', dockerfile);
 	hljs.registerLanguage('markdown', markdown);
 	hljs.registerLanguage('diff', diff);
+	hljs.registerLanguage('ini', ini);
+	hljs.registerLanguage('makefile', makefile);
+	hljs.registerLanguage('nix', nix);
 }
 
 const LANGUAGE_ALIASES: Record<string, string> = {
@@ -59,6 +65,8 @@ const LANGUAGE_ALIASES: Record<string, string> = {
 	console: 'shell',
 	json: 'json',
 	jsonc: 'json',
+	jsonl: 'json',
+	ndjson: 'json',
 	yml: 'yaml',
 	yaml: 'yaml',
 	css: 'css',
@@ -79,7 +87,17 @@ const LANGUAGE_ALIASES: Record<string, string> = {
 	mdx: 'markdown',
 	markdown: 'markdown',
 	diff: 'diff',
-	patch: 'diff'
+	patch: 'diff',
+	ini: 'ini',
+	toml: 'ini',
+	cfg: 'ini',
+	conf: 'ini',
+	service: 'ini',
+	timer: 'ini',
+	socket: 'ini',
+	nix: 'nix',
+	mk: 'makefile',
+	makefile: 'makefile'
 };
 
 const MAX_HIGHLIGHT_CHARS = 120_000;
@@ -109,6 +127,9 @@ export function detectLanguageFromPath(path?: string): string | undefined {
 
 	if (lowerBase === 'dockerfile' || lowerBase.startsWith('dockerfile.')) {
 		return 'dockerfile';
+	}
+	if (lowerBase === 'makefile' || lowerBase === 'gnumakefile') {
+		return 'makefile';
 	}
 	if (
 		lowerBase === '.bashrc' ||

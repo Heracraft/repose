@@ -17,7 +17,7 @@ export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
 export type ReasoningEffort = EffortLevel;
 export type ApprovalDecision = 'grant' | 'allow_once' | 'allow_session' | 'deny';
 export type ThreadBucket = 'needs_you' | 'active' | 'ready' | 'settled';
-export type InspectorMode = 'preview' | 'browser' | 'machine';
+export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file';
 export type RailGroupMode = 'machine' | 'recent';
 export type MobileTab = 'inbox' | 'chat' | 'preview' | 'project';
 export type MachineInspectorTab = 'overview' | 'access' | 'automations' | 'snapshots';
@@ -25,7 +25,7 @@ export type LifecycleAction = 'wake' | 'freeze' | 'pause' | 'start' | 'stop' | '
 
 export function normalizeInspectorMode(raw: string | null | undefined): InspectorMode | undefined {
 	if (!raw) return undefined;
-	if (raw === 'preview' || raw === 'browser' || raw === 'machine') return raw;
+	if (raw === 'preview' || raw === 'browser' || raw === 'machine' || raw === 'file') return raw;
 	return undefined;
 }
 export type GitStageAction = 'stage' | 'unstage' | 'discard';
@@ -509,6 +509,7 @@ export interface SlashCommandOption {
 	category?: string;
 	source?: string;
 	arg_hint?: string;
+	manual_only?: boolean;
 }
 
 export interface UpdateThreadRequest {
@@ -566,4 +567,79 @@ export interface WorkspaceEvent {
 	parent_step_id?: string;
 	step_delta?: string | StepDelta;
 	payload?: unknown;
+}
+
+// ---------- Universal File & Folder Viewer ----------
+
+export type FsKind =
+	| 'dir'
+	| 'text'
+	| 'markdown'
+	| 'image'
+	| 'svg'
+	| 'html'
+	| 'pdf'
+	| 'audio'
+	| 'video'
+	| 'binary';
+
+export interface FsBreadcrumb {
+	name: string;
+	path: string;
+}
+
+export interface FsEntry {
+	name: string;
+	path: string;
+	display_path?: string;
+	kind: FsKind;
+	size_bytes: number;
+	mtime?: string;
+	mime?: string;
+	is_symlink?: boolean;
+	blocked?: boolean;
+	raw_url?: string;
+	git_status?: string;
+}
+
+export interface FsResponse {
+	kind: FsKind;
+	path: string;
+	display_path: string;
+	name: string;
+	parent_path: string;
+	breadcrumbs: FsBreadcrumb[];
+	size_bytes: number;
+	mtime: string;
+	etag: string;
+	mime: string;
+	is_symlink: boolean;
+	git_status?: string;
+	git_worktree?: string;
+	git_rel_path?: string;
+	content?: string;
+	truncated?: boolean;
+	line_count?: number;
+	width?: number;
+	height?: number;
+	entries?: FsEntry[];
+	total_entries?: number;
+	has_images?: number;
+	siblings?: FsEntry[];
+	raw_url?: string;
+}
+
+export type FileViewMode = 'preview' | 'code' | 'diff' | 'table' | 'tree' | 'raw';
+
+export interface OpenFileTab {
+	id: string;
+	machine: string;
+	path: string;
+	name: string;
+	worktree?: string;
+	isPreview: boolean;
+	startLine?: number;
+	endLine?: number;
+	viewMode?: FileViewMode;
+	nonce: number;
 }

@@ -9,11 +9,17 @@
 		type ModelVariantGroup
 	} from '$lib/workspace/modelVariants';
 	import {
+		extractActiveDollarSkills,
 		findExactSlashCommand,
+		formatSlashSourceLabel,
 		getArmedAsideDraft,
+		insertDollarSkillToken,
 		isAsideCommandToken,
+		matchDollarSkills,
 		matchSlashCommands,
+		parseDollarSkillTrigger,
 		parseSlashInput,
+		removeDollarSkillToken,
 		SLASH_CATEGORY_LABELS,
 		type SlashCommandMeta
 	} from '$lib/workspace/slash';
@@ -29,7 +35,8 @@
 		AgentOption,
 		AttachmentRef,
 		ComposerAttachment,
-		EffortLevel
+		EffortLevel,
+		SlashCommandOption
 	} from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 
@@ -148,6 +155,13 @@
 	let slashListEl = $state<HTMLDivElement | null>(null);
 	let slashFadeBottom = $state(false);
 	let slashDismissedDraft = $state<string | null>(null);
+
+	// $skill composable autocomplete state
+	let caretPos = $state(0);
+	let skillIndex = $state(0);
+	let skillListEl = $state<HTMLDivElement | null>(null);
+	let skillFadeBottom = $state(false);
+	let skillDismissedDraft = $state<string | null>(null);
 
 	// 2-zone Agent & Model picker state
 	let pickerAgentKind = $state<AgentKind>('claude');
@@ -860,23 +874,62 @@
 		}
 	];
 
+	let availableSkills = $derived<SlashCommandOption[]>(
+		workspaceStore.slashCommands.filter((item) => item.category === 'skill')
+	);
+
 	let allSlashCommands = $derived.by<SlashCommand[]>(() => {
+		const builtins: SlashCommand[] = [...builtinSlashCommands];
+		if (availableSkills.length > 0) {
+			const compactIdx = builtins.findIndex((c) => c.name === '/compact');
+			const skillsCmd: SlashCommand = {
+				name: '/skills',
+				description: 'Insert a skill ($)',
+				category: 'thread',
+				run: (arg) => {
+					switchSlashToSkills(arg);
+				}
+			};
+			if (compactIdx >= 0) {
+				builtins.splice(compactIdx + 1, 0, skillsCmd);
+			} else {
+				builtins.unshift(skillsCmd);
+			}
+		}
+
 		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside derived
 		const builtinNames = new Set<string>();
-		for (const c of builtinSlashCommands) {
+		for (const c of builtins) {
 			builtinNames.add(c.name.toLowerCase());
 			for (const a of c.aliases ?? []) builtinNames.add(a.toLowerCase());
 		}
+
 		const dynamic: SlashCommand[] = [];
 		for (const item of workspaceStore.slashCommands) {
+			// Keep ambient skills in the `$` skill picker; only custom commands,
+			// live ACP commands, and explicit manual-only skills appear under `/`.
+			if (item.category === 'skill' && !item.manual_only) continue;
 			const slashName = item.name.startsWith('/') ? item.name : `/${item.name}`;
 			if (builtinNames.has(slashName.toLowerCase())) continue;
+			const category =
+				item.category === 'command'
+					? 'command'
+					: item.category === 'agent'
+						? 'agent'
+						: 'skill';
 			dynamic.push({
 				name: slashName,
-				description: item.description || (item.category === 'skill' ? 'Invoke skill' : 'Run agent command'),
-				category: item.category === 'agent' ? 'agent' : 'skill',
+				description:
+					item.description ||
+					(category === 'command'
+						? 'Run custom command'
+						: category === 'agent'
+							? 'Run agent command'
+							: 'Run skill'),
+				category,
 				source: item.source,
 				argHint: item.arg_hint,
+				manualOnly: item.manual_only,
 				insertOnPick: true,
 				run: async (arg) => {
 					const prompt = arg.trim() ? `${slashName} ${arg.trim()}` : slashName;
@@ -898,7 +951,15 @@
 				}
 			});
 		}
-		return [...builtinSlashCommands, ...dynamic];
+		return [...builtins, ...dynamic];
+	});
+
+	$effect(() => {
+		const machine = workspaceStore.activeMachineSlug;
+		const agent = currentAgent;
+		const worktree = currentWorktree?.path;
+		if (!machine || !agent) return;
+		void workspaceStore.refreshCommandsForAgent(agent, worktree);
 	});
 
 	let slashMatches = $derived(matchSlashCommands(allSlashCommands, workspaceStore.composerDraft));
@@ -914,7 +975,33 @@
 		return Boolean(parsed && !parsed.hasSpace && parsed.bare === '');
 	});
 
+	let skillTrigger = $derived(parseDollarSkillTrigger(workspaceStore.composerDraft, caretPos));
+
+	let skillMatches = $derived(
+		skillTrigger ? matchDollarSkills(availableSkills, skillTrigger.query) : []
+	);
+
+	let skillOpen = $derived(
+		Boolean(skillTrigger) &&
+			skillMatches.length > 0 &&
+			!mentionActive &&
+			!slashOpen &&
+			skillDismissedDraft !== workspaceStore.composerDraft
+	);
+
+	let referencedSkills = $derived(
+		extractActiveDollarSkills(workspaceStore.composerDraft, availableSkills)
+	);
+
 	let armedAside = $derived(getArmedAsideDraft(workspaceStore.composerDraft));
+
+	function syncCaret(): void {
+		if (!textareaEl) {
+			caretPos = workspaceStore.composerDraft.length;
+			return;
+		}
+		caretPos = textareaEl.selectionStart ?? workspaceStore.composerDraft.length;
+	}
 
 	function scrollActiveSlashIntoView(): void {
 		requestAnimationFrame(() => {
@@ -923,15 +1010,25 @@
 		});
 	}
 
+	function scrollActiveSkillIntoView(): void {
+		requestAnimationFrame(() => {
+			const row = skillListEl?.querySelector<HTMLElement>('[data-skill-active="true"]');
+			row?.scrollIntoView({ block: 'nearest' });
+		});
+	}
+
 	function triggerSlashFromButton(): void {
 		openMenu = null;
 		mentionActive = false;
 		slashDismissedDraft = null;
+		skillDismissedDraft = null;
 		if (workspaceStore.composerDraft.trim() === '/') {
 			workspaceStore.composerDraft = '';
+			caretPos = 0;
 			return;
 		}
 		workspaceStore.composerDraft = '/';
+		caretPos = 1;
 		slashIndex = 0;
 		requestAnimationFrame(() => {
 			if (!textareaEl) return;
@@ -940,10 +1037,96 @@
 		});
 	}
 
+	function switchSlashToSkills(initialQuery = ''): void {
+		openMenu = null;
+		mentionActive = false;
+		slashDismissedDraft = null;
+		skillDismissedDraft = null;
+		const q = initialQuery.trim().replace(/^\$/, '');
+		const next = q ? `$${q}` : '$';
+		workspaceStore.composerDraft = next;
+		caretPos = next.length;
+		skillIndex = 0;
+		requestAnimationFrame(() => {
+			if (!textareaEl) return;
+			textareaEl.focus();
+			textareaEl.setSelectionRange(next.length, next.length);
+		});
+	}
+
+	function triggerSkillFromButton(): void {
+		openMenu = null;
+		mentionActive = false;
+		slashDismissedDraft = null;
+		skillDismissedDraft = null;
+		const draft = workspaceStore.composerDraft;
+		const active = parseDollarSkillTrigger(draft, caretPos);
+		if (active && active.query === '') {
+			const next = draft.slice(0, active.start) + draft.slice(active.end);
+			workspaceStore.composerDraft = next;
+			caretPos = active.start;
+			requestAnimationFrame(() => {
+				if (!textareaEl) return;
+				textareaEl.focus();
+				textareaEl.setSelectionRange(active.start, active.start);
+			});
+			return;
+		}
+		const pos =
+			textareaEl && typeof document !== 'undefined' && document.activeElement === textareaEl
+				? (textareaEl.selectionStart ?? draft.length)
+				: draft.length;
+		const before = draft.slice(0, pos);
+		const after = draft.slice(pos);
+		const needsSpace = before.length > 0 && !/[\s([{,:;]$/.test(before);
+		const insert = needsSpace ? ' $' : '$';
+		const next = `${before}${insert}${after}`;
+		const nextPos = before.length + insert.length;
+		workspaceStore.composerDraft = next;
+		caretPos = nextPos;
+		skillIndex = 0;
+		requestAnimationFrame(() => {
+			if (!textareaEl) return;
+			textareaEl.focus();
+			textareaEl.setSelectionRange(nextPos, nextPos);
+		});
+	}
+
+	function insertDollarSkill(skill: SlashCommandOption): void {
+		const trigger = skillTrigger;
+		if (!trigger) return;
+		const { nextDraft, nextCaret } = insertDollarSkillToken(
+			workspaceStore.composerDraft,
+			trigger,
+			skill.name
+		);
+		workspaceStore.composerDraft = nextDraft;
+		caretPos = nextCaret;
+		skillDismissedDraft = null;
+		skillIndex = 0;
+		requestAnimationFrame(() => {
+			if (!textareaEl) return;
+			textareaEl.focus();
+			textareaEl.setSelectionRange(nextCaret, nextCaret);
+		});
+	}
+
+	function removeReferencedSkill(skillName: string): void {
+		const next = removeDollarSkillToken(workspaceStore.composerDraft, skillName);
+		workspaceStore.composerDraft = next;
+		caretPos = next.length;
+		requestAnimationFrame(() => {
+			if (!textareaEl) return;
+			textareaEl.focus();
+			textareaEl.setSelectionRange(next.length, next.length);
+		});
+	}
+
 	function clearArmedAside(): void {
 		const armed = armedAside;
 		if (!armed) return;
 		workspaceStore.composerDraft = armed.question;
+		caretPos = armed.question.length;
 		requestAnimationFrame(() => textareaEl?.focus());
 	}
 
@@ -1039,6 +1222,12 @@
 	});
 
 	$effect(() => {
+		if (skillIndex >= skillMatches.length) {
+			skillIndex = 0;
+		}
+	});
+
+	$effect(() => {
 		const len = filteredModels.visible.length;
 		if (len === 0 || modelHighlightIdx >= len) {
 			modelHighlightIdx = 0;
@@ -1077,6 +1266,16 @@
 		}
 		const maxScroll = el.scrollHeight - el.clientHeight;
 		slashFadeBottom = maxScroll > 2 && el.scrollTop < maxScroll - 2;
+	}
+
+	function updateSkillFade(): void {
+		const el = skillListEl;
+		if (!el) {
+			skillFadeBottom = false;
+			return;
+		}
+		const maxScroll = el.scrollHeight - el.clientHeight;
+		skillFadeBottom = maxScroll > 2 && el.scrollTop < maxScroll - 2;
 	}
 
 	function updateDesktopModelFade(): void {
@@ -1121,6 +1320,25 @@
 			return () => cancelAnimationFrame(raf);
 		}
 		const ro = new ResizeObserver(updateSlashFade);
+		ro.observe(el);
+		return () => {
+			cancelAnimationFrame(raf);
+			ro.disconnect();
+		};
+	});
+
+	$effect(() => {
+		if (!skillOpen || !skillListEl) {
+			skillFadeBottom = false;
+			return;
+		}
+		void skillMatches.length;
+		const el = skillListEl;
+		const raf = requestAnimationFrame(updateSkillFade);
+		if (typeof ResizeObserver === 'undefined') {
+			return () => cancelAnimationFrame(raf);
+		}
+		const ro = new ResizeObserver(updateSkillFade);
 		ro.observe(el);
 		return () => {
 			cancelAnimationFrame(raf);
@@ -1279,10 +1497,12 @@
 	}
 
 	function handleWindowClick(e: MouseEvent): void {
-		if (!openMenu && !mentionActive) return;
+		if (!openMenu && !mentionActive && !slashOpen && !skillOpen) return;
 		if (openMenu === 'mobile_settings') return; // Handled by sheet scrim
 		if (rootEl && e.target instanceof Node && !rootEl.contains(e.target)) {
 			closeAllPopovers();
+			if (slashOpen) slashDismissedDraft = workspaceStore.composerDraft;
+			if (skillOpen) skillDismissedDraft = workspaceStore.composerDraft;
 		}
 	}
 
@@ -1622,6 +1842,7 @@
 				e.preventDefault();
 				if (workspaceStore.composerDraft.trim() === '/') {
 					workspaceStore.composerDraft = '';
+					caretPos = 0;
 				} else {
 					slashDismissedDraft = workspaceStore.composerDraft;
 				}
@@ -1632,7 +1853,9 @@
 				const cmd = slashMatches[slashIndex];
 				if (cmd) {
 					slashDismissedDraft = null;
-					workspaceStore.composerDraft = cmd.insertOnPick || cmd.argHint ? `${cmd.name} ` : cmd.name;
+					const next = cmd.insertOnPick || cmd.argHint ? `${cmd.name} ` : cmd.name;
+					workspaceStore.composerDraft = next;
+					caretPos = next.length;
 				}
 				return;
 			}
@@ -1640,6 +1863,32 @@
 				e.preventDefault();
 				const cmd = slashMatches[slashIndex];
 				if (cmd) void executeSlash(cmd, '', true);
+				return;
+			}
+		}
+
+		if (skillOpen && skillMatches.length > 0) {
+			if (e.key === 'ArrowDown') {
+				e.preventDefault();
+				skillIndex = (skillIndex + 1) % skillMatches.length;
+				scrollActiveSkillIntoView();
+				return;
+			}
+			if (e.key === 'ArrowUp') {
+				e.preventDefault();
+				skillIndex = (skillIndex - 1 + skillMatches.length) % skillMatches.length;
+				scrollActiveSkillIntoView();
+				return;
+			}
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				skillDismissedDraft = workspaceStore.composerDraft;
+				return;
+			}
+			if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+				e.preventDefault();
+				const sk = skillMatches[skillIndex];
+				if (sk) insertDollarSkill(sk);
 				return;
 			}
 		}
@@ -1875,7 +2124,19 @@
 		>
 			<div class="pop-head">
 				<span>Commands</span>
-				<span class="pop-head-hint">{isMobile ? 'Tap to pick' : 'Tab to complete · Enter to run'}</span>
+				<span class="pop-head-right">
+					<span class="pop-head-hint">{isMobile ? 'Tap to pick' : 'Tab to complete · Enter to run'}</span>
+					{#if availableSkills.length > 0}
+						<button
+							type="button"
+							class="pop-head-switch ws-mono ws-interactive"
+							onpointerdown={(e) => e.preventDefault()}
+							onclick={() => switchSlashToSkills()}
+						>
+							{isMobile ? '$' : '$ for skills'}
+						</button>
+					{/if}
+				</span>
 			</div>
 			<div
 				bind:this={slashListEl}
@@ -1910,11 +2171,72 @@
 						</span>
 						<span class="pop-desc">{cmd.description}</span>
 						{#if cmd.source}
-							<span class="pop-tag">{cmd.source}</span>
+							<span class="pop-tag">{formatSlashSourceLabel(cmd.source)}</span>
 						{/if}
 					</button>
 				{/each}
 			</div>
+		</div>
+	{:else if skillOpen}
+		<div
+			class="composer-pop composer-pop--slash composer-pop--skill"
+			role="listbox"
+			aria-label="Skills"
+		>
+			<div class="pop-head">
+				<span>Skills</span>
+				<span class="pop-head-hint">{isMobile ? 'Tap to insert' : 'Tab or Enter to insert'}</span>
+			</div>
+			<div
+				bind:this={skillListEl}
+				class="pop-list ws-scroll"
+				class:ws-scroll-fade-b={skillFadeBottom}
+				onscroll={updateSkillFade}
+			>
+				{#each skillMatches as skill, i (skill.name)}
+					<button
+						type="button"
+						role="option"
+						aria-selected={i === skillIndex}
+						data-skill-active={i === skillIndex ? 'true' : undefined}
+						class="pop-row pop-row--slash pop-row--skill ws-interactive"
+						class:is-active={i === skillIndex}
+						onpointerdown={(e) => e.preventDefault()}
+						onmouseenter={() => {
+							skillIndex = i;
+						}}
+						onclick={() => insertDollarSkill(skill)}
+					>
+						<span class="pop-cmd-wrap">
+							<span class="ws-mono pop-cmd">
+								${skill.name}{#if skill.arg_hint}<span class="pop-arg"> {skill.arg_hint}</span>{/if}
+							</span>
+						</span>
+						<span class="pop-desc">{skill.description || 'Use skill'}</span>
+						{#if skill.source}
+							<span class="pop-tag">{formatSlashSourceLabel(skill.source)}</span>
+						{/if}
+					</button>
+				{/each}
+			</div>
+		</div>
+	{/if}
+
+	{#if referencedSkills.length > 0}
+		<div class="composer-skills-strip" role="region" aria-label="Active skills">
+			{#each referencedSkills as sk (sk.name)}
+				<span class="composer-skill-chip" title={sk.description || sk.name}>
+					<span class="composer-skill-name ws-mono">${sk.name}</span>
+					<button
+						type="button"
+						class="composer-skill-remove ws-interactive"
+						aria-label={`Remove $${sk.name}`}
+						onclick={() => removeReferencedSkill(sk.name)}
+					>
+						<Icons name="x" size={11} />
+					</button>
+				</span>
+			{/each}
 		</div>
 	{/if}
 
@@ -2232,17 +2554,25 @@
 			value={workspaceStore.composerDraft}
 			onfocus={() => {
 				openMenu = null;
+				syncCaret();
 			}}
 			oninput={(e) => {
 				workspaceStore.composerDraft = e.currentTarget.value;
+				caretPos = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
 				slashDismissedDraft = null;
+				skillDismissedDraft = null;
 				if (workspaceStore.composerDraft.trimStart().startsWith('/')) {
 					openMenu = null;
 				}
 				checkMentionTrigger();
 			}}
 			onpaste={handlePaste}
-			onclick={checkMentionTrigger}
+			onclick={() => {
+				syncCaret();
+				checkMentionTrigger();
+			}}
+			onkeyup={syncCaret}
+			onselect={syncCaret}
 			onkeydown={handleKeyDown}
 		></textarea>
 
@@ -2304,6 +2634,19 @@
 									<span>Slash commands</span>
 								</span>
 							</button>
+							{#if availableSkills.length > 0}
+								<button
+									type="button"
+									role="menuitem"
+									class="picker-item ws-interactive"
+									onclick={triggerSkillFromButton}
+								>
+									<span class="picker-item-lead">
+										<span class="slash-menu-glyph ws-mono" aria-hidden="true">$</span>
+										<span>Skills ($)</span>
+									</span>
+								</button>
+							{/if}
 							<button
 								type="button"
 								role="menuitem"
@@ -2371,7 +2714,7 @@
 				</div>
 
 				{#if isMobile}
-					<!-- Mobile: borderless / trigger (idle + idle-streaming for mid-run /btw) + stable settings trigger -->
+					<!-- Mobile: borderless / and $ triggers (idle + idle-streaming for mid-run /btw) + stable settings trigger -->
 					{#if !(isStreaming && hasDraft)}
 						<button
 							type="button"
@@ -2385,6 +2728,20 @@
 						>
 							/
 						</button>
+						{#if availableSkills.length > 0}
+							<button
+								type="button"
+								class="slash-btn ws-mono ws-interactive"
+								class:is-active={skillOpen}
+								aria-label="Skills"
+								aria-expanded={skillOpen}
+								title="Skills ($)"
+								onpointerdown={(e) => e.preventDefault()}
+								onclick={triggerSkillFromButton}
+							>
+								$
+							</button>
+						{/if}
 					{/if}
 					<button
 						type="button"
@@ -2929,6 +3286,9 @@
 		align-items: baseline;
 		column-gap: 20px;
 	}
+	.pop-row--skill {
+		grid-template-columns: minmax(180px, 224px) minmax(0, 1fr) auto;
+	}
 	.pop-row:hover,
 	.pop-row.is-active {
 		background: var(--hk-hover);
@@ -2941,10 +3301,36 @@
 		white-space: nowrap;
 	}
 
+	.pop-head-right {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
+	}
+
 	.pop-head-hint {
 		font-weight: 400;
 		font-size: var(--ws-text-xs);
 		color: var(--ws-ink-3);
+		white-space: nowrap;
+	}
+
+	.pop-head-switch {
+		flex: none;
+		padding: 2px 7px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: 4px;
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		line-height: 15px;
+		cursor: pointer;
+	}
+	.pop-head-switch:hover {
+		background: var(--hk-hover);
+		color: var(--ws-ink);
+		border-color: var(--ws-border-hover);
 	}
 
 	.pop-group-label {
@@ -2996,12 +3382,63 @@
 
 	.pop-tag {
 		flex: none;
+		justify-self: end;
 		padding: 1px 6px;
 		border-radius: 4px;
 		background: var(--ws-surface-muted);
 		color: var(--ws-ink-3);
 		font-size: var(--ws-text-xs);
 		line-height: 14px;
+	}
+
+	.composer-skills-strip {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin-bottom: 6px;
+		min-width: 0;
+	}
+
+	.composer-skill-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		max-width: 100%;
+		padding: 2px 4px 2px 8px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-muted);
+		color: var(--ws-ink);
+		font-size: var(--ws-text-xs);
+		line-height: 18px;
+	}
+
+	.composer-skill-name {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-weight: 500;
+	}
+
+	.composer-skill-remove {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 18px;
+		height: 18px;
+		padding: 0;
+		border: 0;
+		border-radius: 3px;
+		background: transparent;
+		color: var(--ws-ink-3);
+		cursor: pointer;
+		flex: none;
+	}
+	.composer-skill-remove:hover {
+		background: var(--hk-hover);
+		color: var(--ws-ink);
 	}
 
 	.composer-aside-armed {
@@ -4411,6 +4848,16 @@
 			height: 44px;
 			box-sizing: border-box;
 		}
+		.slash-btn {
+			width: 34px;
+			min-width: 34px;
+			height: 44px;
+			min-height: 44px;
+		}
+		.pop-head-switch {
+			min-width: 28px;
+			padding: 3px 8px;
+		}
 		.mob-settings-chip {
 			min-height: 44px;
 			height: 44px;
@@ -4466,11 +4913,17 @@
 			padding: 8px 10px;
 		}
 		.pop-row--slash .pop-cmd-wrap {
+			order: 0;
 			min-width: 0;
-			max-width: calc(100% - 48px);
+			max-width: calc(100% - 64px);
 			flex: 1 1 auto;
 		}
+		.pop-row--slash .pop-tag {
+			order: 1;
+			margin-left: auto;
+		}
 		.pop-row--slash .pop-desc {
+			order: 2;
 			flex: 1 0 100%;
 			font-size: var(--ws-text-xs);
 			line-height: 1.35;
@@ -4480,6 +4933,10 @@
 			line-clamp: 2;
 			-webkit-box-orient: vertical;
 			overflow: hidden;
+		}
+		.composer-skill-remove {
+			width: 24px;
+			height: 24px;
 		}
 		.composer-aside-armed {
 			padding: 6px 6px 6px 10px;

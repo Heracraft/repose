@@ -3,6 +3,13 @@
 	import { resolve } from '$app/paths';
 	import { MediaQuery } from 'svelte/reactivity';
 	import Snowflake from '$lib/components/Snowflake.svelte';
+	import {
+		buildGrantDurationOptions,
+		formatApprovalDuration,
+		formatApprovalScopeInline,
+		parseApprovalScopes
+	} from '$lib/workspace/approvalFormat';
+	import { machineStateLabel } from '$lib/workspace/machineState';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type {
 		AgentKind,
@@ -53,16 +60,9 @@
 
 	const plainStatusLabel = $derived.by(() => {
 		if (!machine) return '';
-		if (isFrozen) return 'Frozen';
-		if (isPaused) return 'Paused';
-		if (machine.state === 'running') return 'Running';
-		if (machine.state === 'stopped' || machine.state === 'destroyed') return 'Stopped';
-		if (machine.state === 'starting') return 'Starting';
-		if (machine.state === 'stopping') return 'Stopping';
-		if (machine.state === 'restoring') return 'Restoring';
-		if (machine.state === 'creating' || machine.state === 'building') return 'Preparing';
-		if (machine.state === 'error') return 'Error';
-		return machine.state;
+		return machineStateLabel(machine, workspaceStore.wakingTierFor(machine.slug), {
+			includeRunning: true
+		});
 	});
 
 	const pendingApprovals = $derived(
@@ -178,12 +178,6 @@
 			? Math.min(100, Math.max(0, (machine.disk_used_gb / machine.disk_gb) * 100))
 			: 0
 	);
-
-	const GRANT_DURATIONS = [
-		{ label: '1h', seconds: 3600 },
-		{ label: '4h', seconds: 14400 },
-		{ label: '8h', seconds: 28800 }
-	] as const;
 
 	let busyLifecycle = $state<LifecycleAction | null>(null);
 	let busyNotify = $state<boolean>(false);
@@ -378,7 +372,7 @@
 	}
 
 	function openPort(port: number): void {
-		workspaceStore.openPortPreview(port);
+		workspaceStore.openPortPreview(port, { userPicked: true });
 		if (isMobile) {
 			workspaceStore.mobileTab = 'preview';
 		}
@@ -399,12 +393,6 @@
 			return apr.connector ? `Secret ${apr.connector}` : 'Secret requested';
 		}
 		return apr.command ? `Allow ${apr.command}` : 'Command approval requested';
-	}
-
-	function formatDurationLabel(sec: number): string {
-		const h = Math.round(sec / 3600);
-		if (h >= 1) return `${h}h`;
-		return `${Math.max(1, Math.round(sec / 60))}m`;
 	}
 
 	const resolvedScheduleSpec = $derived.by(() => {
@@ -952,9 +940,21 @@
 					<div class="mi-kv-row">
 						<span class="mi-kv-k">Repository</span>
 						{#if machine.default_repo}
-							<span class="mi-kv-v ws-mono" title={machine.default_repo}>
+							<button
+								type="button"
+								class="mi-kv-v mi-kv-link ws-mono ws-interactive"
+								title={`Browse ${machine.default_repo}`}
+								onclick={() => {
+									const target =
+										machine.default_repo.startsWith('/') ||
+										machine.default_repo.startsWith('~')
+											? machine.default_repo
+											: '';
+									workspaceStore.openFile(target, { pin: true });
+								}}
+							>
 								{formatRepoPath(machine.default_repo)}
-							</span>
+							</button>
 						{:else}
 							<span class="mi-kv-muted">None</span>
 						{/if}
@@ -1105,7 +1105,7 @@
 				<section class="mi-section">
 					<div class="mi-sec-head">
 						<h3 class="mi-sec-title">Needs approval</h3>
-						<span class="mi-sec-meta mi-sec-meta--warn ws-tabular">
+						<span class="mi-sec-meta ws-tabular">
 							{pendingApprovals.length}
 						</span>
 					</div>
@@ -1113,6 +1113,10 @@
 					<div class="mi-apr-list">
 						{#each pendingApprovals as apr (apr.id)}
 							{@const selectedDur = getApprovalDuration(apr)}
+							{@const scopes = parseApprovalScopes(apr.scope, apr.kind)}
+							{@const inlineSingleScope = scopes.length === 1 && scopes[0].length <= 20}
+							{@const durationOptions =
+								apr.kind === 'connector_grant' ? buildGrantDurationOptions(apr.duration_s) : []}
 							{@const sourceThread = approvalSourceThread(apr)}
 							{@const isActiveCanvasThread = Boolean(
 								!isMobile &&
@@ -1126,10 +1130,17 @@
 										<Icons name={apr.kind === 'tool_exec' ? 'terminal' : 'key'} size={14} />
 										<span class="mi-apr-name">{approvalTitle(apr)}</span>
 									</span>
-									{#if apr.scope}
-										<span class="mi-scope-chip ws-mono">{apr.scope}</span>
+									{#if inlineSingleScope}
+										<span class="mi-scope-chip ws-mono">{scopes[0]}</span>
 									{/if}
 								</div>
+								{#if scopes.length > 0 && !inlineSingleScope}
+									<div class="mi-scope-list">
+										{#each scopes as scopeItem (scopeItem)}
+											<span class="mi-scope-chip ws-mono">{scopeItem}</span>
+										{/each}
+									</div>
+								{/if}
 								{#if sourceThread}
 									{#if isActiveCanvasThread}
 										<p class="mi-apr-thread" title={sourceThread.title}>
@@ -1155,7 +1166,7 @@
 								<div class="mi-apr-actions">
 									{#if apr.kind === 'connector_grant'}
 										<div class="mi-dur-seg" role="group" aria-label="Access duration">
-											{#each GRANT_DURATIONS as d (d.seconds)}
+											{#each durationOptions as d (d.seconds)}
 												<button
 													type="button"
 													class="mi-dur-btn ws-interactive"
@@ -1223,7 +1234,7 @@
 													)}
 											>
 												{#if apr.kind === 'connector_grant'}
-													Allow {formatDurationLabel(selectedDur)}
+													Allow {formatApprovalDuration(selectedDur)}
 												{:else}
 													Approve
 												{/if}
@@ -1270,11 +1281,11 @@
 													<span class="mi-tone-err">Reconnect needed</span>
 												{:else if conn.standing}
 													<span>
-														Standing grant{#if conn.scope} · {conn.scope}{/if}
+														Standing grant{#if conn.scope} · {formatApprovalScopeInline(conn.scope, 'connector_grant')}{/if}
 													</span>
 												{:else if conn.status === 'live'}
 													<span class="ws-tabular">
-														{#if conn.scope}{conn.scope} · {/if}
+														{#if conn.scope}{formatApprovalScopeInline(conn.scope, 'connector_grant')} · {/if}
 														{#if ttl}{ttl} left{:else}Active{/if}
 													</span>
 												{/if}
@@ -1667,7 +1678,7 @@
 											<span class="mi-auto-time ws-tabular">
 												<span class="mi-dot-sep" aria-hidden="true">·</span>
 												<span>
-													{formatRelative(trig.last_run.started_at)}{#if formatLocalTime(trig.last_run.started_at)}{' '}({formatLocalTime(trig.last_run.started_at)}){/if}
+													{formatRelative(trig.last_run.started_at)}{#if formatLocalTime(trig.last_run.started_at)}{` (${formatLocalTime(trig.last_run.started_at)})`}{/if}
 												</span>
 											</span>
 											{#if trig.last_run.wake_ms}
@@ -1811,7 +1822,7 @@
 											<span class="mi-auto-time ws-tabular">
 												<span class="mi-dot-sep" aria-hidden="true">·</span>
 												<span>
-													{formatRelative(trig.last_run.started_at)}{#if formatLocalTime(trig.last_run.started_at)}{' '}({formatLocalTime(trig.last_run.started_at)}){/if}
+													{formatRelative(trig.last_run.started_at)}{#if formatLocalTime(trig.last_run.started_at)}{` (${formatLocalTime(trig.last_run.started_at)})`}{/if}
 												</span>
 											</span>
 											{#if trig.last_run.wake_ms}
@@ -2367,10 +2378,6 @@
 		font-weight: 500;
 		color: var(--ws-ink-3);
 	}
-	.mi-sec-meta--warn {
-		color: var(--hk-warn);
-		font-weight: 600;
-	}
 
 	.mi-helper-line {
 		margin: -4px 0 2px;
@@ -2479,6 +2486,21 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	.mi-kv-link {
+		border: 0;
+		padding: 0;
+		background: transparent;
+		text-align: left;
+		color: var(--hk-accent);
+		cursor: pointer;
+		text-decoration: underline;
+		text-underline-offset: 3px;
+		text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+	}
+	.mi-kv-link:hover {
+		text-decoration-color: currentColor;
 	}
 
 	.mi-kv-muted {
@@ -2779,6 +2801,8 @@
 		gap: 5px;
 		font-size: var(--ws-text-sm);
 		color: var(--ws-ink-3);
+		min-width: 0;
+		overflow-wrap: anywhere;
 	}
 
 	.mi-row-actions {
@@ -2804,22 +2828,13 @@
 		position: relative;
 		display: flex;
 		flex-direction: column;
-		gap: 6px;
-		padding: 12px 14px 12px 17px;
+		gap: 8px;
+		padding: 12px 14px;
 		border: 1px solid var(--ws-approval-border);
 		border-radius: var(--ws-radius-md);
 		background: var(--ws-approval-bg);
 		box-shadow: var(--ws-elevated-shadow);
-		overflow: hidden;
-	}
-	.mi-apr-row::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 0;
-		bottom: 0;
-		width: 3px;
-		background: var(--hk-warn-dot);
+		min-width: 0;
 	}
 
 	.mi-apr-thread,
@@ -2851,14 +2866,16 @@
 		display: flex;
 		align-items: center;
 		flex-wrap: wrap;
-		gap: 8px;
+		gap: 6px 8px;
+		min-width: 0;
 	}
 
 	.mi-apr-badge {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		color: var(--ws-ink);
+		color: var(--ws-ink-2);
+		min-width: 0;
 	}
 
 	.mi-apr-name {
@@ -2867,16 +2884,30 @@
 		color: var(--ws-ink);
 	}
 
+	.mi-scope-list {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 5px;
+		min-width: 0;
+		max-width: 100%;
+	}
+
 	.mi-scope-chip {
 		display: inline-flex;
 		align-items: center;
-		height: 22px;
-		padding: 0 7px;
+		min-height: 22px;
+		max-width: 100%;
+		padding: 3px 7px;
+		border: 1px solid var(--ws-approval-chip-border);
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-surface-subtle);
+		background: var(--ws-approval-chip-bg);
 		color: var(--ws-ink-2);
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
+		line-height: 1.35;
+		overflow-wrap: anywhere;
+		word-break: break-word;
+		box-sizing: border-box;
 	}
 
 	.mi-apr-desc {
@@ -2937,15 +2968,17 @@
 
 	.mi-dur-seg {
 		display: inline-flex;
+		align-items: center;
 		padding: 2px;
 		gap: 2px;
 		border-radius: var(--ws-radius-sm);
-		background: var(--ws-seg-track-bg);
+		background: var(--ws-approval-seg-bg);
+		box-shadow: inset 0 0 0 1px var(--ws-approval-seg-border);
 	}
 
 	.mi-dur-btn {
 		height: 24px;
-		padding: 0 8px;
+		padding: 0 7px;
 		border: 0;
 		border-radius: 5px;
 		background: transparent;
@@ -2953,6 +2986,7 @@
 		font: inherit;
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
+		white-space: nowrap;
 		cursor: pointer;
 	}
 	.mi-dur-btn:hover:not(:disabled) {
@@ -3674,7 +3708,8 @@
 
 		.mi-dur-seg {
 			display: grid;
-			grid-template-columns: repeat(3, minmax(0, 1fr));
+			grid-auto-flow: column;
+			grid-auto-columns: minmax(0, 1fr);
 			width: 100%;
 		}
 

@@ -529,6 +529,7 @@ type SlashCommandOption struct {
 	Category    string `json:"category,omitempty"`
 	Source      string `json:"source,omitempty"`
 	ArgHint     string `json:"arg_hint,omitempty"`
+	ManualOnly  bool   `json:"manual_only,omitempty"`
 }
 
 type RerunTurnRequest struct {
@@ -641,4 +642,67 @@ type ScreenshotCaptureResponse struct {
 
 type CreateSnapshotRequest struct {
 	Label string `json:"label,omitempty"`
+}
+
+// ---------- Universal File & Folder Viewer ----------
+
+type FsKind string
+
+const (
+	FsKindDir      FsKind = "dir"
+	FsKindText     FsKind = "text"
+	FsKindMarkdown FsKind = "markdown"
+	FsKindImage    FsKind = "image"
+	FsKindSVG      FsKind = "svg"
+	FsKindHTML     FsKind = "html"
+	FsKindPDF      FsKind = "pdf"
+	FsKindAudio    FsKind = "audio"
+	FsKindVideo    FsKind = "video"
+	FsKindBinary   FsKind = "binary"
+)
+
+type FsBreadcrumb struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type FsEntry struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	DisplayPath string `json:"display_path,omitempty"`
+	Kind        FsKind `json:"kind"`
+	SizeBytes   int64  `json:"size_bytes"`
+	Mtime       string `json:"mtime,omitempty"`
+	MIME        string `json:"mime,omitempty"`
+	IsSymlink   bool   `json:"is_symlink,omitempty"`
+	Blocked     bool   `json:"blocked,omitempty"`
+	RawURL      string `json:"raw_url,omitempty"`
+	GitStatus   string `json:"git_status,omitempty"`
+}
+
+type FsResponse struct {
+	Kind         FsKind         `json:"kind"`
+	Path         string         `json:"path"`
+	DisplayPath  string         `json:"display_path"`
+	Name         string         `json:"name"`
+	ParentPath   string         `json:"parent_path"`
+	Breadcrumbs  []FsBreadcrumb `json:"breadcrumbs"`
+	SizeBytes    int64          `json:"size_bytes"`
+	Mtime        string         `json:"mtime"`
+	ETag         string         `json:"etag"`
+	MIME         string         `json:"mime"`
+	IsSymlink    bool           `json:"is_symlink"`
+	GitStatus    string         `json:"git_status,omitempty"`
+	GitWorktree  string         `json:"git_worktree,omitempty"`
+	GitRelPath   string         `json:"git_rel_path,omitempty"`
+	Content      string         `json:"content,omitempty"`
+	Truncated    bool           `json:"truncated,omitempty"`
+	LineCount    int            `json:"line_count,omitempty"`
+	Width        int            `json:"width,omitempty"`
+	Height       int            `json:"height,omitempty"`
+	Entries      []FsEntry      `json:"entries,omitempty"`
+	TotalEntries int            `json:"total_entries,omitempty"`
+	HasImages    int            `json:"has_images,omitempty"`
+	Siblings     []FsEntry      `json:"siblings,omitempty"`
+	RawURL       string         `json:"raw_url,omitempty"`
 }

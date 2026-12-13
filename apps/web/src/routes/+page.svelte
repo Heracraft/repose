@@ -6,7 +6,7 @@
 	import { toast } from 'svelte-sonner';
 	import { SIGN_IN_FAILED, authState, onSignInLinkClick } from '$lib/auth.svelte';
 	import { signinHref, type ReturnPath } from '$lib/signin';
-	import { INSTALL_COMMAND } from '$lib/links';
+	import { INSTALL_COMMAND, SOURCE_URL } from '$lib/links';
 	import { publicSeats } from '$lib/api/client';
 	import { price } from '$lib/format';
 	import type { PublicSeats } from '$lib/api/types';
@@ -50,9 +50,9 @@
 	});
 
 	// The tab's title and the search and share description, one string each.
-	const TITLE = 'repose: sandboxes for your coding agents';
+	const TITLE = 'repose: dev environments for coding agents';
 	const DESCRIPTION =
-		'Run coding agents with full permissions in isolated Linux VMs with whole-disk undo. On our cloud, or your x86 server or Mac mini.';
+		'Run Claude, Codex, Gemini, and OpenCode inside isolated Linux microVMs with zero-trust cloud grants, schedules, and webhooks. On our cloud or your x86 server or Mac mini.';
 
 	let startMode = $state<'cloud' | 'own'>('cloud');
 
@@ -120,12 +120,12 @@
 		     whole from the app with a made-up account's data. -->
 		<div class="lh-head">
 			<h1 class="hk-h1 lh-title" id="hero-h">
-				A sandbox per repo, <span class="muted">with undo</span>
+				Dev environments <span class="muted">for any agent</span>
 			</h1>
 			<div class="lh-row">
 				<p class="hk-lead lh-lead">
-					Give coding agents full permissions in isolated Linux VMs that keep going after you close
-					your laptop, on our cloud or on your own x86 server or Mac mini.
+					Delegate work end to end in isolated Linux microVMs with zero-trust cloud access,
+					schedules, and webhooks, on our cloud or your x86 server or Mac mini.
 				</p>
 				<div class="lh-act">
 					<div class="hero-btns">
@@ -138,7 +138,10 @@
 						<span class="sep" aria-hidden="true">·</span>
 						<a class="meta-link nw" href="#pricing">14 days free on your own host</a>
 						<span class="sep" aria-hidden="true">·</span>
-						<span class="nw">Apache 2.0</span>
+						<!-- eslint-disable svelte/no-navigation-without-resolve -- external GitHub URL (lib/links) -->
+						<a class="meta-link nw" href={SOURCE_URL} target="_blank" rel="noreferrer">Apache 2.0</a
+						>
+						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					</p>
 				</div>
 			</div>
@@ -180,18 +183,32 @@
 		<UseCasesStack>
 			{#snippet head()}
 				<div class="head">
-					{@render label('01', 'Always on')}
+					{@render label('01', 'Zero trust')}
 					<h2 class="hk-h2" id="agents-h">
-						Make your agents more capable; <span class="muted">Securely.</span>
+						Give agents access, <span class="muted">zero trust</span>
 					</h2>
 				</div>
 			{/snippet}
 		</UseCasesStack>
 	</section>
 
+	<section class="band" id="attach" aria-labelledby="attach-h">
+		<div class="head">
+			{@render label('02', 'No lock-in')}
+			<h2 class="hk-h2" id="attach-h">
+				Mix any agent. <span class="muted">Keep your tools.</span>
+			</h2>
+			<p class="copy side">
+				Run Claude Code, Codex, Gemini, OpenCode, and local models in one machine from your
+				terminal, Cursor, or phone.
+			</p>
+		</div>
+		<AttachHub />
+	</section>
+
 	<section class="band" id="hardware" aria-labelledby="hardware-h">
 		<div class="head">
-			{@render label('02', 'Your hardware')}
+			{@render label('03', 'Your hardware')}
 			<h2 class="hk-h2" id="hardware-h">
 				Run it on hardware <span class="muted">you already own</span>
 			</h2>
@@ -208,33 +225,21 @@
 		<IdleTiers />
 	</section>
 
-	<section class="band" id="attach" aria-labelledby="attach-h">
-		<div class="head">
-			{@render label('04', 'No lock-in')}
-			<h2 class="hk-h2" id="attach-h">
-				One command to attach. <span class="muted">Bring anything.</span>
-			</h2>
-			<p class="copy side">
-				Connect from Claude Code Desktop, your terminal, or any frontend. Mix agents and
-				subscriptions with full control of the machine.
-			</p>
-		</div>
-		<AttachHub />
-	</section>
-
 	<section class="band" id="pricing" aria-labelledby="pricing-h">
 		<div class="head head--pricing">
 			{@render label('05', 'Pricing')}
 			<div class="pricing-title">
 				<h2 class="hk-h2" id="pricing-h">Pay for what runs at once</h2>
-				<p class="copy pricing-lead">Stopped sandboxes don't count against your memory.</p>
+				<p class="copy pricing-lead">
+					Frozen and stopped machines don't count against your memory.
+				</p>
 			</div>
 			<div class="cta-row side">
 				{@render authAction('Start a free week', 'Open the dashboard', '/billing')}
 			</div>
 		</div>
 		<PlanCells plans={PLANS} {introEligible} variant="public" level={3} />
-		<ul class="mem" aria-label="Sandboxes each plan runs at once">
+		<ul class="mem" aria-label="Machines each plan runs at once">
 			{#each PLANS as p (p.id)}
 				{@const n = fits(p.memoryGB)}
 				<li data-testid="mem-{p.id}">
@@ -244,7 +249,7 @@
 							></i>{/each}
 					</span>
 					<span class="mem-n"
-						>{COUNT[n] ?? n} {SMALL_GB} GB {n === 1 ? 'sandbox' : 'sandboxes'}</span
+						>{COUNT[n] ?? n} {SMALL_GB} GB {n === 1 ? 'machine' : 'machines'}</span
 					>
 				</li>
 			{/each}
@@ -256,8 +261,21 @@
 				<span class="per">a month, any number of hosts</span>
 			</p>
 			<p class="hw-what">
-				Bring your own x86 server or Mac mini: run as many sandboxes as its memory and disk hold.
+				Bring your own x86 server or Mac mini: run as many machines as its memory and disk hold.
 				14&nbsp;days free, no card. Included with any cloud plan.
+			</p>
+		</div>
+		<div class="hw hw--oss" data-testid="self-host">
+			<h3 class="hw-name">Self-host</h3>
+			<p class="hw-price">
+				<span class="n">$0</span>
+				<span class="per">Apache 2.0</span>
+			</p>
+			<p class="hw-what">
+				Run the full stack on your own infrastructure.
+				<!-- eslint-disable svelte/no-navigation-without-resolve -- external GitHub URL (lib/links) -->
+				<a class="meta-link" href={SOURCE_URL} target="_blank" rel="noreferrer">View source</a>
+				<!-- eslint-enable svelte/no-navigation-without-resolve -->
 			</p>
 		</div>
 	</section>

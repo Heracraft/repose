@@ -67,9 +67,15 @@ type ThreadRunner struct {
 
 	streamStepDelay time.Duration
 	simulateLocal   bool // test-only hook; always false in production
+	titleGenTimeout time.Duration
+	titleExecFn     func(context.Context, asideRunSpec) (asideExecResult, error)
+	titleSem        chan struct{}
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
 
 	mu                  sync.Mutex
 	storeMu             sync.Mutex // lock order: storeMu -> mu (never reverse)
+	closed              bool
 	store               *ThreadStore
 	demoIDs             map[string]bool                          // key: machine + "\x00" + threadID (never persisted)
 	persistedIndex      map[string]ThreadSummary                 // key: machine + "\x00" + threadID (reconciled summaries on disk)
@@ -81,10 +87,14 @@ type ThreadRunner struct {
 	forkNext            map[string]bool                          // key: machine + "\x00" + threadID -> pass --fork-session on next resume
 	pendingPriorContext map[string]string                        // key: machine + "\x00" + threadID -> concise prior-turns context for next CLI turn
 	skipPriorContext    map[string]bool                          // key: machine + "\x00" + threadID -> /clear fresh session skips prior context on next turn
+	titleManual         map[string]bool                          // key: machine + "\x00" + threadID -> true when user explicitly named/renamed thread
+	titleNeedsRefine    map[string]bool                          // key: machine + "\x00" + threadID -> true when initial title requested post-turn refinement
+	titleGenInFlight    map[string]bool                          // key: machine + "\x00" + threadID -> deduplicates concurrent auto-title jobs
 	toolApprovals       map[string]*pendingToolApproval          // key: machine + "\x00" + approvalID
 	sessionAllowedTools map[string]map[string]bool               // key: machine + "\x00" + threadID -> toolName(lower) -> allowed
 	onTurnDone          func(machine, threadID, title string, dur time.Duration)
 	onApprovalNeeded    func(machine, threadID, kind, target string)
+	onCommandActivity   func()
 }
 
 func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *TranscriptScanner, broker *EventBroker, demo bool) *ThreadRunner {
@@ -98,6 +108,7 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		}
 		models = NewModelDiscovery(homeDir)
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	r := &ThreadRunner{
 		fleet:               fleet,
 		gov:                 gov,
@@ -106,6 +117,10 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		broker:              broker,
 		demo:                demo,
 		streamStepDelay:     180 * time.Millisecond,
+		titleGenTimeout:     defaultTitleGenTimeout,
+		titleSem:            make(chan struct{}, maxConcurrentTitleGenerations),
+		bgCtx:               bgCtx,
+		bgCancel:            bgCancel,
 		demoIDs:             make(map[string]bool),
 		persistedIndex:      make(map[string]ThreadSummary),
 		managed:             make(map[string]*ThreadDetail),
@@ -116,6 +131,9 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		forkNext:            make(map[string]bool),
 		pendingPriorContext: make(map[string]string),
 		skipPriorContext:    make(map[string]bool),
+		titleManual:         make(map[string]bool),
+		titleNeedsRefine:    make(map[string]bool),
+		titleGenInFlight:    make(map[string]bool),
 		toolApprovals:       make(map[string]*pendingToolApproval),
 		sessionAllowedTools: make(map[string]map[string]bool),
 	}
@@ -169,6 +187,24 @@ func (r *ThreadRunner) SetNotifyHooks(
 	r.mu.Unlock()
 }
 
+// SetCommandActivityHook registers a non-blocking callback triggered when a
+// shell/command tool step or agent turn finishes so port discovery updates
+// promptly without waiting for the periodic watcher tick.
+func (r *ThreadRunner) SetCommandActivityHook(fn func()) {
+	r.mu.Lock()
+	r.onCommandActivity = fn
+	r.mu.Unlock()
+}
+
+func (r *ThreadRunner) notifyCommandActivity() {
+	r.mu.Lock()
+	fn := r.onCommandActivity
+	r.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (r *ThreadRunner) defaultModel(ctx context.Context, agent AgentKind) string {
 	if r != nil && r.models != nil {
 		return r.models.DefaultModel(ctx, agent)
@@ -179,6 +215,10 @@ func (r *ThreadRunner) defaultModel(ctx context.Context, agent AgentKind) string
 // Close cancels all in-flight turns cleanly on server shutdown.
 func (r *ThreadRunner) Close() {
 	r.mu.Lock()
+	r.closed = true
+	if r.bgCancel != nil {
+		r.bgCancel()
+	}
 	for k, act := range r.active {
 		if act != nil && act.cancel != nil {
 			act.cancel()
@@ -287,6 +327,7 @@ func (r *ThreadRunner) preparePersistLocked(machine, id string) *threadPersistSn
 			ProviderSessions:    cloneProviderSessions(r.providerSessions[k]),
 			ForkNext:            r.forkNext[k],
 			PendingPriorContext: r.pendingPriorContext[k],
+			TitleManual:         r.titleManual[k],
 		},
 		prunedIDs: pruned,
 	}
@@ -334,6 +375,8 @@ func (r *ThreadRunner) prunePersistedLocked(keepKey string) []string {
 		delete(r.forkNext, c.key)
 		delete(r.pendingPriorContext, c.key)
 		delete(r.sessionAllowedTools, c.key)
+		delete(r.titleManual, c.key)
+		delete(r.titleNeedsRefine, c.key)
 		prunedIDs = append(prunedIDs, c.sum.ID)
 	}
 	return prunedIDs
@@ -886,6 +929,9 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 	if rec.PendingPriorContext != "" {
 		r.pendingPriorContext[k] = rec.PendingPriorContext
 	}
+	if rec.TitleManual {
+		r.titleManual[k] = true
+	}
 	return &td, true
 }
 
@@ -978,7 +1024,11 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 	}
 
 	r.mu.Lock()
-	r.managed[threadKey(machine, id)] = td
+	k := threadKey(machine, id)
+	r.managed[k] = td
+	if strings.TrimSpace(req.Title) != "" {
+		r.titleManual[k] = true
+	}
 	var snap *threadPersistSnapshot
 	if strings.TrimSpace(req.Prompt) == "" && len(req.Attachments) == 0 {
 		snap = r.preparePersistLocked(machine, id)
@@ -1151,6 +1201,8 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 	delete(r.forkNext, k)
 	delete(r.pendingPriorContext, k)
 	delete(r.sessionAllowedTools, k)
+	delete(r.titleManual, k)
+	delete(r.titleNeedsRefine, k)
 	r.deleted[k] = true
 	r.mu.Unlock()
 
@@ -1293,12 +1345,17 @@ func (r *ThreadRunner) SendMessage(ctx context.Context, machine, id string, req 
 
 	snap := r.preparePersistLocked(machine, id)
 	cp := cloneThreadDetail(td)
+	shouldAutoTitle := len(td.Turns) == 1 && !r.titleManual[k] && (text != "" || len(atts) > 0)
+	initialExpectedTitle := td.Title
 	r.mu.Unlock()
 
 	r.flushPersist(snap)
 	r.publishCancelledToolApprovals(machine, id, cancelledApprovals)
 	r.publishThread(cp)
 	go r.executeTurn(runCtx, machine, id, turnID, text, req.Mentions, atts)
+	if shouldAutoTitle {
+		go r.maybeGenerateInitialTitle(machine, id, initialExpectedTitle, text, atts)
+	}
 
 	return cp, nil
 }
@@ -1628,6 +1685,7 @@ func (r *ThreadRunner) RunThreadShell(ctx context.Context, machine, id, command 
 
 	r.flushPersist(snap)
 	r.publishThread(cp)
+	r.notifyCommandActivity()
 	return cp, nil
 }
 
@@ -1723,6 +1781,8 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	if trimmedTitle != nil {
 		v := *trimmedTitle
 		p.Title = &v
+		r.titleManual[k] = true
+		delete(r.titleNeedsRefine, k)
 	}
 	if req.Settled != nil {
 		v := *req.Settled
@@ -2735,6 +2795,14 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		}
 		r.mu.Unlock()
 
+		dispatchedPrompt, resolvedSkills := resolvePromptSkillDispatch(spec.Agent, spec.WorkDir, spec.HomeDir, prompt, priorCtx != "")
+		if priorCtx != "" {
+			spec.Prompt = priorCtx + "\n\n" + dispatchedPrompt
+		} else {
+			spec.Prompt = dispatchedPrompt
+		}
+		spec.Skills = resolvedSkills
+
 		res := r.runLocalAgentCLI(ctx, machine, threadID, turnID, spec)
 		if res.Cancelled {
 			return
@@ -2861,6 +2929,10 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 			TurnID:   turnID,
 			Step:     &stCopy,
 		})
+	}
+	if (step.Kind == "bash" || step.Kind == "shell" || step.Kind == "command") &&
+		step.Status != "" && step.Status != "running" {
+		r.notifyCommandActivity()
 	}
 }
 
@@ -3036,11 +3108,20 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	}
 	snap := r.preparePersistLocked(machine, threadID)
 	cp := cloneThreadDetail(td)
+	shouldRefineTitle := r.titleNeedsRefine[k] && !r.titleManual[k] && len(td.Turns) > 0
+	refineExpectedTitle := td.Title
+	if shouldRefineTitle {
+		delete(r.titleNeedsRefine, k)
+	}
 	r.mu.Unlock()
 
 	r.flushPersist(snap)
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 	r.publishThread(cp)
+	r.notifyCommandActivity()
+	if shouldRefineTitle {
+		go r.maybeRefineThreadTitle(machine, threadID, refineExpectedTitle)
+	}
 	if onDone != nil {
 		onDone(machine, threadID, title, time.Duration(durationMs)*time.Millisecond)
 	}

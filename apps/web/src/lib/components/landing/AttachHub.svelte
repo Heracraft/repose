@@ -309,7 +309,7 @@
 					stroke-linejoin="round"
 				/></svg
 			>
-			<text class="hname" x={g.box.x + 36} y={g.box.y + 21}>your sandbox</text>
+			<text class="hname" x={g.box.x + 36} y={g.box.y + 21}>your machine</text>
 		</g>
 
 		{#key cur}
@@ -368,7 +368,7 @@
 	data-testid="attach-mix"
 	bind:this={root}
 	role="img"
-	aria-label="Attach to your sandbox from a terminal, Claude Desktop, Cursor, JetBrains or your phone, and your config comes with you. Inside runs your own agent setup, each agent on its own maker: Claude Code on Anthropic leading Codex on OpenAI and opencode on DeepSeek, with GitHub, a browser and Postgres; or Codex leading opencode and Gemini; or three CLIs side by side."
+	aria-label="Attach to your machine from a terminal, Claude Desktop, Cursor, JetBrains or your phone, and your config comes with you. Inside runs your own agent setup, each agent on its own maker: Claude Code on Anthropic leading Codex on OpenAI and opencode on DeepSeek, with GitHub, a browser and Postgres; or Codex leading opencode and Gemini; or three CLIs side by side."
 >
 	{@render pic(wide)}
 	{@render pic(tall)}

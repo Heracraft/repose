@@ -18,6 +18,7 @@ import (
 	"github.com/heracraft/repose/internal/api/answering"
 	"github.com/heracraft/repose/internal/api/auth"
 	"github.com/heracraft/repose/internal/api/basebump"
+	"github.com/heracraft/repose/internal/api/baseprefetch"
 	"github.com/heracraft/repose/internal/api/buildlog"
 	"github.com/heracraft/repose/internal/api/ca"
 	"github.com/heracraft/repose/internal/api/clirelease"
@@ -76,6 +77,7 @@ type App struct {
 	hostMgr          *hostmgr.Server
 	hostUpdates      *hostupdate.Service
 	workspaceUpdates *workspaceupdate.Service
+	basePrefetch     *baseprefetch.Service
 	cliLatest        *clirelease.Latest // nil reads no release (I-626)
 	engine           *ops.Engine
 	logs             *buildlog.Store
@@ -206,6 +208,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 	a.hostUpdates = &hostupdate.Service{Pool: a.pool, Send: a.hostMgr, Rollbacks: a.m.HostdUpdatesRefusedTotal, Log: log.With("component", "api")}
 	// Zero-restart repose-workspace binary hot-swaps (DECISIONS I-2096).
 	a.workspaceUpdates = &workspaceupdate.Service{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api")}
+	// Proactive erofs base image prefetch onto ready hosts (DECISIONS I-2108).
+	a.basePrefetch = &baseprefetch.Service{Pool: a.pool, Send: a.hostMgr, Log: log.With("component", "api")}
 	a.say = say.New(a.pool, a.hostMgr, log)
 	a.say.Metrics = a.m
 	a.events.SetSays(a.say)
@@ -278,6 +282,8 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 			a.hostUpdates.OnHello(ctx, hostID, h)
 			// Active zero-restart workspace binary rollout (DECISIONS I-2096).
 			a.workspaceUpdates.OnHello(ctx, hostID, h)
+			// Warm the latest erofs base bundle in the background (DECISIONS I-2108).
+			a.basePrefetch.OnHello(ctx, hostID, h)
 			return nil
 		},
 		Heartbeat: a.hostUpdates.OnHeartbeat,
@@ -298,6 +304,9 @@ func New(ctx context.Context, cfg Config, version string) (*App, error) {
 				return
 			}
 			if a.workspaceUpdates.OnResult(ctx, hostID, r) { // a SetWorkspaceBinary (I-2096)
+				return
+			}
+			if a.basePrefetch.OnResult(ctx, hostID, r) { // a PrefetchBase (I-2108)
 				return
 			}
 			a.engine.OnResult(ctx, hostID, r)
@@ -629,6 +638,8 @@ func (a *App) Run(ctx context.Context) error {
 		go a.hostUpdates.Run(bg)
 		// Zero-restart workspace daemon rollout delivery (DECISIONS I-2096).
 		go a.workspaceUpdates.Run(bg)
+		// Proactive erofs base image prefetch delivery (DECISIONS I-2108).
+		go a.basePrefetch.Run(bg)
 		go a.loops(bg)
 	}
 	if a.cfg.MetricsListen != "" && a.cfg.MetricsListen != "off" {

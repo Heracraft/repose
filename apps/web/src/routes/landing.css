@@ -1137,6 +1137,15 @@ main.landing #pricing .hw-what {
 	color: var(--hk-text-2);
 	text-wrap: pretty;
 }
+main.landing #pricing .hw-what a {
+	color: var(--hk-text);
+	text-decoration: underline;
+	text-decoration-color: var(--hk-border-strong);
+	text-underline-offset: 0.22em;
+}
+main.landing #pricing .hw-what a:hover {
+	text-decoration-color: var(--hk-text);
+}
 /* From 1024px the row stands on the plan cells' columns: the name and
    price under Solo, the line under Plus. */
 @media (min-width: 1024px) {
@@ -1223,7 +1232,7 @@ main.landing #pricing .hw-what {
 	padding: 4.5rem 0 2.5rem;
 }
 .landing .lh-title.hk-h1 {
-	max-width: 14ch;
+	max-width: 17ch;
 	margin: 0;
 	text-align: left;
 	font-size: clamp(2.5rem, 1.2rem + 4.2vw, 4.25rem);

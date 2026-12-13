@@ -38,6 +38,20 @@ func PlanRestart(pendingRevision bool) []string {
 	return []string{PhaseWake, PhaseStopGuest, PhaseStartGuest}
 }
 
+// PlanRestartFor is PlanRestart for the project's runtime: an erofs
+// project applies a pending menu inside the running guest after
+// start_guest (DECISIONS I-2085), whereas a Nix project swaps its closure
+// on the stopped guest before start_guest.
+func PlanRestartFor(p *store.Project, pendingRevision bool) []string {
+	if isErofs(p) {
+		if pendingRevision {
+			return []string{PhaseWake, PhaseStopGuest, PhaseStartGuest, PhaseApplyConfig}
+		}
+		return []string{PhaseWake, PhaseStopGuest, PhaseStartGuest}
+	}
+	return PlanRestart(pendingRevision)
+}
+
 // RestartParams are the params a PlanRestart op carries.
 func RestartParams() map[string]any { return map[string]any{"snapshot": false, "restart": true} }
 

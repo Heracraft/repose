@@ -45,7 +45,10 @@ const config = {
 				],
 				'style-src': ['self', 'unsafe-inline'],
 				'font-src': ['self'],
-				'img-src': ['self', 'data:', 'https:'],
+				// Workspace file viewer renders verified raster images, SVGs,
+				// audio/video, and PDFs through short-lived blob: URLs (DECISIONS I-2107).
+				'img-src': ['self', 'data:', 'blob:', 'https:'],
+				'media-src': ['self', 'blob:'],
 				'connect-src': [
 					'self',
 					'https:',
@@ -56,8 +59,8 @@ const config = {
 					'ws://localhost:*'
 				],
 				// Origin-isolated port previews (:4174 local, preview.<domain> prod)
-				// render inside the workspace Preview iframe.
-				'frame-src': ['self', 'https:', 'http://127.0.0.1:*', 'http://localhost:*'],
+				// and verified PDF blob: previews (I-2107) render inside workspace iframes.
+				'frame-src': ['self', 'blob:', 'https:', 'http://127.0.0.1:*', 'http://localhost:*'],
 				'object-src': ['none'],
 				'base-uri': ['self'],
 				// No page is framed: the secret dialog (I-929) must not sit

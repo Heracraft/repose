@@ -322,6 +322,9 @@ func (m *Manager) countPause(reason, result string) {
 func (m *Manager) commandInFlight(guestID, exceptID string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.replaying[guestID] > 0 {
+		return true
+	}
 	for id := range m.inflight {
 		if id != exceptID && m.inflightTarget[id] == guestID {
 			return true

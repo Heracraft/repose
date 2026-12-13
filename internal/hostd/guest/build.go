@@ -229,7 +229,7 @@ func (m *Manager) apply(ctx context.Context, commandID string, c *hostdv1.ApplyC
 			return nil, err
 		}
 		g.BootFallback = nil
-		fb, tail, err := m.bootOrFallBack(ctx, g, commandID, "apply")
+		fb, tail, err := m.bootOrFallBack(ctx, g, commandID, "apply", 0)
 		if err != nil {
 			return nil, err
 		}

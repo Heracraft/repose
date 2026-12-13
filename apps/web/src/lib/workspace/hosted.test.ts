@@ -26,7 +26,8 @@ import {
 	pickDefaultHostedSlug,
 	projectToMachine,
 	questionToPendingApproval,
-	rememberControlPlaneQuestions
+	rememberControlPlaneQuestions,
+	waitForOp
 } from './hosted';
 import { renderUserPromptHtml } from './markdown';
 import { resolveWorkspaceMode, workspaceMode } from './mode.svelte';
@@ -236,6 +237,30 @@ describe('workspace_unavailable error parsing & outage-bar protection', () => {
 		});
 		expect(parsed.code).toBe('machine_not_running');
 		expect(parsed.message).toBe('kanali is not running');
+	});
+
+	it('parses FS 403/404 display_path, parent_path, and breadcrumbs metadata', () => {
+		const parsed = parseWorkspaceErrorBody(403, {
+			error: 'Secret and key files stay on the machine and cannot open in Workspace.',
+			code: 'sensitive_file_blocked',
+			display_path: '~/workspace-demo/shots/.env',
+			parent_path: '/home/dev/workspace-demo/shots',
+			breadcrumbs: [
+				{ name: '~', path: '/home/dev' },
+				{ name: 'workspace-demo', path: '/home/dev/workspace-demo' },
+				{ name: 'shots', path: '/home/dev/workspace-demo/shots' },
+				{ name: '.env', path: '/home/dev/workspace-demo/shots/.env' }
+			]
+		});
+		expect(parsed.code).toBe('sensitive_file_blocked');
+		expect(parsed.displayPath).toBe('~/workspace-demo/shots/.env');
+		expect(parsed.parentPath).toBe('/home/dev/workspace-demo/shots');
+		expect(parsed.breadcrumbs).toEqual([
+			{ name: '~', path: '/home/dev' },
+			{ name: 'workspace-demo', path: '/home/dev/workspace-demo' },
+			{ name: 'shots', path: '/home/dev/workspace-demo/shots' },
+			{ name: '.env', path: '/home/dev/workspace-demo/shots/.env' }
+		]);
 	});
 
 	it('never treats workspace_unavailable, preview_unconfigured, or workspace_capacity 503s as global API outages', () => {
@@ -906,6 +931,124 @@ describe('hosted vs local transport routing', () => {
 		expect(store.inspectorMode).toBe('machine');
 		expect(store.machineInspectorTab).toBe('access');
 		store.dispose();
+	});
+
+	it('I-2109: hosted connectEvents survives offline/network probe failures instead of stopping permanently', async () => {
+		const proj = makeProject({ slug: 'kanali', state: 'running' });
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+
+		const origWindow = globalThis.window;
+		const origEventSource = globalThis.EventSource;
+		const createdSources: FakeEventSource[] = [];
+
+		class FakeEventSource {
+			url: string;
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: MessageEvent<string>) => void) | null = null;
+			onerror: (() => void) | null = null;
+			closed = false;
+			constructor(url: string) {
+				this.url = url;
+				createdSources.push(this);
+			}
+			addEventListener() {}
+			close() {
+				this.closed = true;
+			}
+		}
+
+		(globalThis as unknown as { window: object }).window = {};
+		(globalThis as unknown as { EventSource: typeof EventSource }).EventSource =
+			FakeEventSource as unknown as typeof EventSource;
+
+		vi.useFakeTimers();
+		try {
+			let networkDown = true;
+			let ticketMints = 0;
+			globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+				const url = String(input);
+				if (url.endsWith('/stream-ticket')) {
+					ticketMints += 1;
+					return jsonResponse({
+						ok: true,
+						events_path: '/v1/workspace/stream/events',
+						pty_path: '/v1/workspace/stream/pty',
+						expires_at: '2026-12-13T00:00:00Z'
+					});
+				}
+				if (networkDown) {
+					throw new TypeError('Failed to fetch');
+				}
+				return jsonResponse({ ok: true });
+			});
+
+			const statuses: string[] = [];
+			const handle = api.connectEvents(
+				{
+					onEvent: () => {},
+					onStatus: (s) => statuses.push(s)
+				},
+				{ machine: 'kanali' }
+			);
+
+			await vi.advanceTimersByTimeAsync(10);
+			expect(createdSources).toHaveLength(1);
+
+			// Simulate 3 consecutive zero-open failures while offline (previously stopPermanent killed at 2).
+			createdSources[0].onerror?.();
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(createdSources).toHaveLength(2);
+			createdSources[1].onerror?.();
+			await vi.advanceTimersByTimeAsync(4000);
+			expect(createdSources).toHaveLength(3);
+			createdSources[2].onerror?.();
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(createdSources).toHaveLength(4);
+
+			// Network recovers and SSE opens cleanly.
+			networkDown = false;
+			createdSources[3].onopen?.();
+			expect(ticketMints).toBe(4);
+			expect(statuses[statuses.length - 1]).toBe('connected');
+			handle.close();
+		} finally {
+			vi.useRealTimers();
+			if (origWindow === undefined) {
+				delete (globalThis as unknown as { window?: object }).window;
+			} else {
+				(globalThis as unknown as { window: Window }).window = origWindow;
+			}
+			if (origEventSource === undefined) {
+				delete (globalThis as unknown as { EventSource?: typeof EventSource }).EventSource;
+			} else {
+				(globalThis as unknown as { EventSource: typeof EventSource }).EventSource = origEventSource;
+			}
+		}
+	});
+
+	it('I-2109: waitForOp survives transient network blips and completes when op finishes', async () => {
+		vi.useFakeTimers();
+		try {
+			let calls = 0;
+			globalThis.fetch = vi.fn<typeof fetch>(async () => {
+				calls += 1;
+				if (calls <= 2) {
+					throw new TypeError('network down');
+				}
+				if (calls === 3) {
+					return jsonResponse({ state: 'running', phase: 'stop_guest' });
+				}
+				return jsonResponse({ state: 'done', phase: 'stop_guest' });
+			});
+
+			const waitPromise = waitForOp('01970000-0000-7000-8000-000000000001', 'op-stop-1', 30_000);
+			await vi.advanceTimersByTimeAsync(5000);
+			await expect(waitPromise).resolves.toBeUndefined();
+			expect(calls).toBe(4);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

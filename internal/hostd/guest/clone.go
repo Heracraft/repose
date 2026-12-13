@@ -53,7 +53,7 @@ func (m *Manager) Features() []string {
 		f = append(f, FeatureNix)
 	}
 	if m.ErofsOn() {
-		f = append(f, FeatureErofs)
+		f = append(f, FeatureErofs, FeatureBasePrefetch)
 	}
 	if m.cfg.Owned {
 		f = append(f, FeatureShared)

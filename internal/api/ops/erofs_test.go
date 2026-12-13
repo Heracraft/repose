@@ -49,7 +49,12 @@ func TestPlanShapesByRuntime(t *testing.T) {
 		{"PlanBuildFor erofs stopped", ops.PlanBuildFor(erofsPlaced, false), []string{"wake", "apply_config"}},
 		{"PlanStartFor nix pending", ops.PlanStartFor(nixPlaced, true), []string{"build", "start_guest", "apply_config"}},
 		{"PlanStartFor nix none", ops.PlanStartFor(nixPlaced, false), []string{"start_guest"}},
-		{"PlanStartFor erofs pending", ops.PlanStartFor(erofsPlaced, true), []string{"start_guest"}},
+		{"PlanStartFor erofs pending", ops.PlanStartFor(erofsPlaced, true), []string{"start_guest", "apply_config"}},
+		{"PlanStartFor erofs none", ops.PlanStartFor(erofsPlaced, false), []string{"start_guest"}},
+		{"PlanRestartFor nix pending", ops.PlanRestartFor(nixPlaced, true), []string{"wake", "stop_guest", "apply_config", "start_guest"}},
+		{"PlanRestartFor nix none", ops.PlanRestartFor(nixPlaced, false), []string{"wake", "stop_guest", "start_guest"}},
+		{"PlanRestartFor erofs pending", ops.PlanRestartFor(erofsPlaced, true), []string{"wake", "stop_guest", "start_guest", "apply_config"}},
+		{"PlanRestartFor erofs none", ops.PlanRestartFor(erofsPlaced, false), []string{"wake", "stop_guest", "start_guest"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -388,5 +393,113 @@ func TestErofsRestoreBootsTheNewestBase(t *testing.T) {
 	}
 	if v := restored(held, hsnap); v != "2026.11.22.1" {
 		t.Fatalf("a held restore booted %q, want its own base", v)
+	}
+}
+
+// A menu edited while an erofs machine is stopped runs as a follow-up
+// apply_config phase after start_guest with streamed BuildLog lines, and
+// a failing menu keeps the machine running with a warning and marks the
+// revision failed so the next start does not retry it (DECISIONS I-2085).
+func TestErofsStartWithPendingMenuAppliesInFollowUpPhase(t *testing.T) {
+	h := erofsHarness(t)
+	h.WaitFor("host arch", func() bool {
+		hr, err := store.GetHost(h.Ctx, h.Pool, h.HostID)
+		return err == nil && hr.Arch != nil && *hr.Arch == "x86_64"
+	})
+	publishErofs(t, h, "2026.11.22.1")
+	u := h.NewUser("nora")
+	p := newErofsProject(t, h, u, "ubu")
+	pid := p.ID
+	if op := h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindCreate, ProjectID: &pid, Phases: ops.PlanCreateFor("erofs")})); op.State != "done" {
+		t.Fatalf("create: %+v", op.Error)
+	}
+	appliedRevID := *h.Project(pid).ConfigRevisionID
+	if op := h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindStop, ProjectID: &pid, Phases: ops.PlanStop()})); op.State != "done" {
+		t.Fatalf("stop: %+v", op.Error)
+	}
+
+	// Edit menu while stopped: status='built' revision newer than appliedRevID.
+	pendingRevID := store.NewID()
+	if _, err := h.Pool.Exec(h.Ctx, `insert into config_revisions (id, project_id, fragment, menu, status, personal, personal_opt_out)
+		values ($1, $2, '', '{"selection": [{"id": "postgresql"}, {"package": "ffmpeg"}]}', 'built', '', true)`, pendingRevID, pid); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := ops.PendingRevision(h.Ctx, h.Pool, h.Project(pid)); err != nil || !pending {
+		t.Fatalf("PendingRevision for stopped erofs menu edit: pending=%v err=%v, want true", pending, err)
+	}
+	mark := len(h.Fake.Commands())
+	op := h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindStart, ProjectID: &pid, Phases: ops.PlanStartFor(h.Project(pid), true)}))
+	if op.State != "done" {
+		t.Fatalf("start with pending menu: %s %+v", op.State, op.Error)
+	}
+	var startCmd *hostdv1.StartGuest
+	var applyCmd *hostdv1.ApplyConfig
+	for _, c := range h.Fake.Commands()[mark:] {
+		if s := c.GetStartGuest(); s != nil {
+			startCmd = s
+		}
+		if a := c.GetApplyConfig(); a != nil {
+			applyCmd = a
+		}
+	}
+	if startCmd == nil || startCmd.Menu == nil || startCmd.Menu.RevisionId != appliedRevID.String() {
+		t.Fatalf("StartGuest carried %+v, want applied revision %s", startCmd.GetMenu(), appliedRevID)
+	}
+	if applyCmd == nil || applyCmd.Menu == nil || applyCmd.Menu.RevisionId != pendingRevID.String() || len(applyCmd.Menu.Items) != 2 {
+		t.Fatalf("ApplyConfig carried %+v, want pending revision %s", applyCmd.GetMenu(), pendingRevID)
+	}
+	assertOpLog(t, h, op.ID, "installing postgresql", "postgresql ready", "installing ffmpeg", "ffmpeg installed")
+	if rev, _ := store.GetRevision(h.Ctx, h.Pool, pendingRevID); rev.Status != "applied" {
+		t.Fatalf("pending revision status %s, want applied", rev.Status)
+	}
+	if *h.Project(pid).ConfigRevisionID != pendingRevID {
+		t.Fatalf("project config_revision_id %v, want %s", h.Project(pid).ConfigRevisionID, pendingRevID)
+	}
+
+	// Now stop, queue a broken menu revision while stopped, and start:
+	// machine stays running, op finishes done with warning, revision is failed.
+	if op := h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindStop, ProjectID: &pid, Phases: ops.PlanStop()})); op.State != "done" {
+		t.Fatalf("second stop: %+v", op.Error)
+	}
+	badRevID := store.NewID()
+	if _, err := h.Pool.Exec(h.Ctx, `insert into config_revisions (id, project_id, fragment, menu, status, personal, personal_opt_out)
+		values ($1, $2, '', '{"selection": [{"package": "ffmpeg-typo"}]}', 'built', '', true)`, badRevID, pid); err != nil {
+		t.Fatal(err)
+	}
+	h.Fake.SetMenuFail("menu_failed", "ffmpeg-typo failed: E: Unable to locate package ffmpeg-typo")
+	op = h.WaitOp(h.Enqueue(ops.NewOp{Kind: ops.KindStart, ProjectID: &pid, Phases: ops.PlanStartFor(h.Project(pid), true)}))
+	if op.State != "done" {
+		t.Fatalf("start with failing pending menu ended %s (%+v), want done with warning", op.State, op.Error)
+	}
+	if w, ok := op.Result["warning"].(map[string]any); !ok || w["code"] != "menu_failed" {
+		t.Fatalf("start warning %v, want menu_failed", op.Result["warning"])
+	}
+	if p := h.Project(pid); p.State != "running" {
+		t.Fatalf("project state %s after failed start menu, want running", p.State)
+	}
+	if rev, _ := store.GetRevision(h.Ctx, h.Pool, badRevID); rev.Status != "failed" {
+		t.Fatalf("bad revision status %s, want failed", rev.Status)
+	}
+	if pending, err := ops.PendingRevision(h.Ctx, h.Pool, h.Project(pid)); err != nil || pending {
+		t.Fatalf("failed revision still pending: pending=%v err=%v", pending, err)
+	}
+}
+
+// Erofs create_guest may run an initial menu or fetch a cold base bundle
+// and shares MenuApplyTimeout; Nix create_guest keeps 10m (DECISIONS I-2085).
+func TestErofsCreateOutlastsHostdsMenuBound(t *testing.T) {
+	h := erofsHarness(t)
+	u := h.NewUser("omar")
+	ubu := newErofsProject(t, h, u, "ubu")
+	nix := h.NewProject(u, "nixy", "small")
+	op := func(p uuid.UUID) *store.Op {
+		return &store.Op{ProjectID: &p, Kind: ops.KindCreate, Step: 0, Params: map[string]any{"phases": []any{ops.PhaseCreateGuest}}}
+	}
+	const hostdMenuTimeout = 65 * time.Minute
+	if got := h.Engine.TimeoutForTest(h.Ctx, op(ubu.ID)); got <= hostdMenuTimeout {
+		t.Fatalf("erofs create_guest times out at %s, not past hostd's %s ApplyMenu bound", got, hostdMenuTimeout)
+	}
+	if got := h.Engine.TimeoutForTest(h.Ctx, op(nix.ID)); got != 10*time.Minute {
+		t.Fatalf("Nix create_guest times out at %s, want 10m", got)
 	}
 }

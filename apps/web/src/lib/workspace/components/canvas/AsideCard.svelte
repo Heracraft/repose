@@ -1,6 +1,11 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
-	import { handleMarkdownClick, renderMarkdown } from '$lib/workspace/markdown';
+	import { formatFileAnchor } from '$lib/workspace/fs';
+	import {
+		handleMarkdownClick,
+		renderMarkdown,
+		type MarkdownFileClick
+	} from '$lib/workspace/markdown';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
 	import Icons from '../shell/Icons.svelte';
 
@@ -70,9 +75,26 @@
 		}
 	}
 
+	function handleAsideFileLink(click: MarkdownFileClick): void {
+		if (!click.path) return;
+		if (click.altKey) {
+			const formatted = formatFileAnchor(click.path, click.startLine, click.endLine);
+			if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+				void navigator.clipboard.writeText(formatted).then(() => {
+					toast(`Copied ${formatted}`);
+				});
+			}
+			return;
+		}
+		workspaceStore.openFile(click.path, {
+			startLine: click.startLine,
+			endLine: click.endLine
+		});
+	}
+
 	function markdownCopyDelegate(node: HTMLElement): { destroy: () => void } {
 		const onClick = (e: MouseEvent) => {
-			handleMarkdownClick(e);
+			handleMarkdownClick(e, handleAsideFileLink);
 		};
 		node.addEventListener('click', onClick);
 		return {
@@ -298,6 +320,21 @@
 
 	.aside-md :global(p:last-child) {
 		margin-bottom: 0;
+	}
+	.aside-md :global(.ws-md-file-link) {
+		display: inline;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: var(--hk-accent);
+		font: inherit;
+		cursor: pointer;
+		text-decoration: underline;
+		text-underline-offset: 3px;
+		text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+	}
+	.aside-md :global(.ws-md-file-link:hover) {
+		text-decoration-color: currentColor;
 	}
 
 	.aside-loading,

@@ -10,6 +10,7 @@
 	import NewMachineModal from './NewMachineModal.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 	import AgentCanvas from '../canvas/AgentCanvas.svelte';
+	import FileInspector from '../inspector/FileInspector.svelte';
 	import RightInspector from '../inspector/RightInspector.svelte';
 	import CommandPalette from '../palette/CommandPalette.svelte';
 
@@ -166,7 +167,14 @@
 
 			{#if isMobile}
 				<div class="ws-mob-body">
-					{#if workspaceStore.mobileTab === 'inbox'}
+					{#if workspaceStore.mobileFileOpen}
+						<div class="ws-mob-pane">
+							<FileInspector
+								isMobile={true}
+								onClose={() => workspaceStore.closeFileViewer()}
+							/>
+						</div>
+					{:else if workspaceStore.mobileTab === 'inbox'}
 						<MobileInboxView />
 					{:else if workspaceStore.mobileTab === 'chat'}
 						<section class="ws-canvas-slot" aria-label="Agent conversation">

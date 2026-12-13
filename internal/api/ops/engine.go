@@ -743,10 +743,11 @@ func (e *Engine) checkTimeout(ctx context.Context, op *store.Op) {
 }
 
 // timeoutFor is the current phase's timeout: phaseTimeout, except an
-// erofs machine's apply_config, which is MenuApplyTimeout.
+// erofs machine's apply_config or create_guest, which may run ApplyMenu
+// and take MenuApplyTimeout (DECISIONS I-1558, I-2085).
 func (e *Engine) timeoutFor(ctx context.Context, op *store.Op) time.Duration {
 	ph := currentPhase(op)
-	if ph == PhaseApplyConfig && op.ProjectID != nil {
+	if (ph == PhaseApplyConfig || ph == PhaseCreateGuest) && op.ProjectID != nil {
 		if p, err := store.GetProject(ctx, e.pool, *op.ProjectID); err == nil && isErofs(p) {
 			return MenuApplyTimeout
 		}
@@ -1525,4 +1526,6 @@ func (e *Engine) finishedHook() func(ctx context.Context, op *store.Op) {
 // guest carries guestd's ApplyMenu lines (DECISIONS I-1536). Without the
 // binding the store refuses every line, and a menu change showed nothing
 // between its start and its end.
-func logsLines(phase string) bool { return phase == PhaseBuild || phase == PhaseApplyConfig }
+func logsLines(phase string) bool {
+	return phase == PhaseBuild || phase == PhaseApplyConfig || phase == PhaseCreateGuest
+}

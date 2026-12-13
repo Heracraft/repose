@@ -2,6 +2,11 @@
 	import { toast } from 'svelte-sonner';
 	import { resolve } from '$app/paths';
 	import Snowflake from '$lib/components/Snowflake.svelte';
+	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
+	import {
+		isTransitionalStateLabel,
+		machineStateLabel as sharedMachineStateLabel
+	} from '$lib/workspace/machineState';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { Machine, PendingApproval, ThreadSummary } from '$lib/workspace/types';
 	import Icons from './Icons.svelte';
@@ -137,16 +142,7 @@
 	let stoppedMachines = $derived(splitMachines.stopped);
 
 	function machineStateLabel(m: Machine): string {
-		const wakingTier = workspaceStore.wakingTierFor(m.slug);
-		if (wakingTier === 'frozen') return 'Thawing';
-		if (wakingTier === 'paused') return 'Waking';
-		if (wakingTier === 'stopped') return 'Starting';
-		if (isFrozen(m)) return 'Frozen';
-		if (isPaused(m)) return 'Paused';
-		if (m.state === 'error') return 'Error';
-		if (isStopped(m)) return 'Stopped';
-		if (m.state !== 'running') return 'Starting';
-		return '';
+		return sharedMachineStateLabel(m, workspaceStore.wakingTierFor(m.slug));
 	}
 
 	function startNewTaskForMachine(e: MouseEvent, slug: string): void {
@@ -270,8 +266,10 @@
 			<span class="ws-dot-stopped"></span>
 		{:else if m?.state === 'error'}
 			<span class="ws-dot-err"></span>
-		{:else}
+		{:else if m?.state === 'running'}
 			<span class="ws-dot-ok"></span>
+		{:else}
+			<span class="ws-arc-spinner"></span>
 		{/if}
 	</span>
 {/snippet}
@@ -379,7 +377,7 @@
 										<span aria-hidden="true">·</span>
 										<span class="mob-card-reason">
 											{apr.connector
-												? `Allow ${apr.connector}${apr.scope ? ` (${apr.scope})` : ''}`
+												? `Allow ${apr.connector}${apr.scope ? ` (${formatApprovalScopeInline(apr.scope, apr.kind)})` : ''}`
 												: apr.reason}
 										</span>
 									{:else if thread.status_line}
@@ -506,7 +504,11 @@
 										{@render machineGlyph(m)}
 										<span class="mob-machine-slug ws-mono" class:is-muted={muted}>{m.slug}</span>
 										{#if stateLabel}
-											<span class="mob-machine-state" class:is-err={m.state === 'error'}>
+											<span
+												class="mob-machine-state"
+												class:is-err={m.state === 'error'}
+												class:ws-text-shimmer={isTransitionalStateLabel(stateLabel)}
+											>
 												{stateLabel}
 											</span>
 										{/if}
@@ -1165,20 +1167,10 @@
 	}
 
 	.mob-card--warn {
-		padding: 12px 14px 12px 18px;
+		padding: 12px 14px;
 		border-color: var(--ws-approval-border);
 		background: var(--ws-approval-bg);
 		box-shadow: var(--ws-elevated-shadow);
-	}
-	.mob-card--warn::before {
-		content: '';
-		position: absolute;
-		left: 6px;
-		top: 10px;
-		bottom: 10px;
-		width: 2px;
-		border-radius: 2px;
-		background: var(--hk-warn-dot);
 	}
 
 	.mob-needs-slug {
@@ -1368,6 +1360,7 @@
 
 	.mob-card-reason {
 		color: var(--ws-ink-2);
+		min-width: 0;
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;

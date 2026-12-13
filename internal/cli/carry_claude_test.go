@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -872,5 +873,148 @@ func TestNoBuildsOnTempAndTiny(t *testing.T) {
 		if has == nb {
 			t.Errorf("NoBuilds=%v: plugins part sent=%v", nb, has)
 		}
+	}
+}
+
+// skillsLaptopHome is a laptop $HOME laid out the way `npx skills add -g`
+// (skills 1.10.1) leaves it: the skill in ~/.agents/skills and
+// ~/.claude/skills/<name> a relative link to it. dotfiles makes
+// ~/.claude/skills itself a link into a dotfiles repository.
+func skillsLaptopHome(t *testing.T, dotfiles bool) string {
+	t.Helper()
+	home := t.TempDir()
+	write := func(rel, body string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(target, rel string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".agents/skills/grill-me/SKILL.md", "---\nname: grill-me\n---\nGRILL-ME-OK\n")
+	write(".agents/skills/grill-me/agents/openai.yaml", "interface: {}\n")
+	write("notes/style.md", "STYLE-OK\n")
+	write(".ssh/id_ed25519", "NEVER-SSH-KEY")
+	write(".config/someapp/token.ini", "token = NEVER-CONFIG-TOKEN")
+	write(".claude/history.jsonl", `{"display":"NEVER-HISTORY"}`)
+	write(".claude/projects/-x/a.jsonl", `{"NEVER-TRANSCRIPT":1}`)
+	skills := ".claude/skills"
+	if dotfiles {
+		link("../dotfiles/claude-skills", ".claude/skills")
+		skills = "dotfiles/claude-skills"
+	}
+	link("../../.agents/skills/grill-me", skills+"/grill-me")
+	link(filepath.Join(home, "notes/style.md"), skills+"/style.md")
+	// Never followed: broken, the home, a hidden folder in it, a loop,
+	// Claude Code's own state; a link whose target's name is a key.
+	link(filepath.Join(home, "gone"), skills+"/broken")
+	link(home, skills+"/home")
+	link(filepath.Join(home, ".config"), skills+"/config")
+	link(filepath.Join(home, ".claude"), skills+"/up")
+	link(".", skills+"/self")
+	link(filepath.Join(home, ".claude/projects"), skills+"/transcripts")
+	link(filepath.Join(home, ".ssh/id_ed25519"), skills+"/key.md")
+	return home
+}
+
+// A carried directory follows links to the files they point at, and
+// leaves behind, by name, the links that are broken or reach past a
+// skill.
+func TestCarriedWalkFollowsLinks(t *testing.T) {
+	for _, dotfiles := range []bool{false, true} {
+		home := skillsLaptopHome(t, dotfiles)
+		w := newCarriedWalk(home, filepath.Join(home, ".claude"))
+		files, skipped, unfollowed, over, err := w.read(filepath.Join(home, ".claude"), "skills")
+		if err != nil || over {
+			t.Fatalf("dotfiles=%v: err %v over %v", dotfiles, err, over)
+		}
+		want := []string{"skills/grill-me/SKILL.md", "skills/grill-me/agents/openai.yaml", "skills/style.md"}
+		if got := sortedFileKeys(files); !slices.Equal(got, want) {
+			t.Errorf("dotfiles=%v: files %v, want %v", dotfiles, got, want)
+		}
+		if want := []string{"skills/key.md"}; !slices.Equal(skipped, want) {
+			t.Errorf("dotfiles=%v: skipped %v, want %v", dotfiles, skipped, want)
+		}
+		if want := []string{"skills/broken", "skills/config", "skills/home", "skills/self", "skills/transcripts", "skills/up"}; !slices.Equal(unfollowed, want) {
+			t.Errorf("dotfiles=%v: unfollowed %v, want %v", dotfiles, unfollowed, want)
+		}
+	}
+}
+
+// The npx skills layout end to end: the skill arrives in the machine's
+// ~/.claude/skills as files and in its ~/.agents/skills for the other
+// agents, the links left behind are named once, and nothing they point
+// at is in the stream. A laptop with ~/.agents/skills and no ~/.claude
+// still carries it.
+func TestCarrySkillsThroughLinks(t *testing.T) {
+	f := newSyncFixture(t)
+	ctx := context.Background()
+	var stream bytes.Buffer
+	observePayload = func(script string, tarball []byte) { stream.WriteString(script); stream.Write(tarball) }
+	t.Cleanup(func() { observePayload = nil })
+	carry := func(home string) *carryOutcome {
+		t.Helper()
+		cc, err := buildClaudeCarry(home)
+		if err != nil || cc == nil {
+			t.Fatalf("carry %v, err %v", cc, err)
+		}
+		out, err := runSSH(ctx, f.target, markerScript(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, o, err := syncCredentialsAndCarry(ctx, f.target, home, f.local, credSyncOptions{}, carryOptions{TZ: "UTC", Claude: cc, Markers: parseMarkers(string(out))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+
+	home := skillsLaptopHome(t, true)
+	o := carry(home)
+	if len(o.Failed) != 0 {
+		t.Fatalf("outcome = %+v", o)
+	}
+	for _, rel := range []string{".claude/skills/grill-me/SKILL.md", ".agents/skills/grill-me/SKILL.md", ".claude/skills/style.md"} {
+		info, err := os.Lstat(filepath.Join(f.guestHome, rel))
+		if err != nil || !info.Mode().IsRegular() {
+			t.Errorf("%s on the machine: %v %v", rel, info, err)
+		}
+	}
+	warned := strings.Join(o.Warnings, "\n")
+	for _, name := range []string{"~/.claude/skills/broken", "~/.claude/skills/home", "~/.claude/skills/transcripts", "~/.claude/skills/key.md"} {
+		if !strings.Contains(warned, name) {
+			t.Errorf("warnings do not name %s:\n%s", name, warned)
+		}
+	}
+	for _, never := range []string{"NEVER-SSH-KEY", "NEVER-CONFIG-TOKEN", "NEVER-HISTORY", "NEVER-TRANSCRIPT"} {
+		if bytes.Contains(stream.Bytes(), []byte(never)) {
+			t.Errorf("%s is in the carry stream", never)
+		}
+	}
+	if o := carry(home); len(o.Sent) != 0 || len(o.Warnings) != 0 {
+		t.Errorf("unchanged carry sent %v, said %v", o.Sent, o.Warnings)
+	}
+
+	bare := t.TempDir()
+	p := filepath.Join(bare, ".agents/skills/solo/SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("SOLO-OK\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	carry(bare)
+	if b, _ := os.ReadFile(filepath.Join(f.guestHome, ".agents/skills/solo/SKILL.md")); string(b) != "SOLO-OK\n" {
+		t.Errorf("~/.agents/skills without ~/.claude: %q", b)
 	}
 }

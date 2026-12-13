@@ -187,9 +187,9 @@ func Start(ctx context.Context, tx db.Tx, d Deps, u *store.User, projectID uuid.
 		}
 	}
 	pid := p.ID
-	n := ops.NewOp{Kind: ops.KindStart, ProjectID: &pid, Phases: ops.PlanStart(pending)}
+	n := ops.NewOp{Kind: ops.KindStart, ProjectID: &pid, Phases: ops.PlanStartFor(p, pending)}
 	if restart {
-		n.Phases, n.Params = ops.PlanRestart(pending), ops.RestartParams()
+		n.Phases, n.Params = ops.PlanRestartFor(p, pending), ops.RestartParams()
 	}
 	if o.Resume {
 		// The op says why it ran, for `repose-admin ops` and the RUNBOOK.

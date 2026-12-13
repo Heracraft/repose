@@ -64,9 +64,10 @@ repose secrets set CLAUDE_CODE_OAUTH_TOKEN
 
 ## Your agent setup comes along
 
-`run` and `attach` copy your Claude Code setup from your laptop's `~/.claude/`: `CLAUDE.md`, settings, skills, subagents, commands, output styles, keybindings, hooks and plugins. Every agent gets your [MCP servers](#mcp-servers).
+`run` and `attach` copy your Claude Code setup from your laptop's `~/.claude/`: `CLAUDE.md`, settings, skills, subagents, commands, output styles, keybindings, hooks and plugins. They also copy `~/.agents/skills`, where Codex, opencode, Gemini CLI and pi find your skills. Every agent gets your [MCP servers](#mcp-servers).
 
 - Your `settings.json` is merged into the machine's. Your keys win.
+- A symlinked skill or skills folder arrives as the files it points to, so skills you installed with `npx skills add` come along. `run` names a link it leaves behind: a broken one, or one to your home folder, a hidden folder in it, or a folder above the link.
 - Never copied: your Claude Code login, conversation history, and anything that looks like a key or credential.
 
 ## Continue a conversation on the machine

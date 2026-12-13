@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
 	import Snowflake from '$lib/components/Snowflake.svelte';
+	import { machineStateLabel } from '$lib/workspace/machineState';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { Machine } from '$lib/workspace/types';
 	import Icons from './Icons.svelte';
@@ -40,12 +41,7 @@
 	);
 
 	function stateLabel(m: Machine): string {
-		if (isFrozen(m)) return 'Frozen';
-		if (isPaused(m)) return 'Paused';
-		if (m.state === 'running') return 'Running';
-		if (m.state === 'stopped' || m.state === 'destroyed') return 'Stopped';
-		if (m.state === 'error') return 'Error';
-		return 'Starting';
+		return machineStateLabel(m, workspaceStore.wakingTierFor(m.slug), { includeRunning: true });
 	}
 
 	function canWake(m: Machine): boolean {
@@ -139,7 +135,7 @@
 							{:else if m.state === 'running'}
 								<span class="ws-dot-ok"></span>
 							{:else}
-								<span class="ws-dot-paused"></span>
+								<span class="ws-arc-spinner"></span>
 							{/if}
 						</span>
 						<div class="ps-info">
@@ -228,7 +224,7 @@
 						{:else if m.state === 'running'}
 							<span class="ws-dot-ok"></span>
 						{:else}
-							<span class="ws-dot-paused"></span>
+							<span class="ws-arc-spinner"></span>
 						{/if}
 					</span>
 					<span class="ps-slug ws-mono">{m.slug}</span>

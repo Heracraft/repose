@@ -10,9 +10,9 @@
 
 	const ROWS = [
 		{ name: 'api-rewrite', state: 'active', action: 'working', mem: 68 },
-		{ name: 'docs-refresh', state: 'paused', action: 'resumes in ms', mem: 36 },
-		{ name: 'cve-triage', state: 'frozen', action: 'thaws on connect', mem: 0 },
-		{ name: 'billing-v2', state: 'frozen', action: 'thaws on connect', mem: 0 },
+		{ name: 'docs-refresh', state: 'paused', action: 'wakes in ms', mem: 36 },
+		{ name: 'cve-triage', state: 'frozen', action: 'thaws in seconds', mem: 0 },
+		{ name: 'billing-v2', state: 'frozen', action: 'thaws in seconds', mem: 0 },
 		{ name: 'mobile-sync', state: 'stopped', action: 'starts on attach', mem: 0 }
 	] as const;
 
@@ -21,12 +21,13 @@
 
 <div class="it-grid" data-testid="idle-tiers">
 	<div class="it-copy">
-		<p class="label num"><span class="n">03 </span>Unlimited agents</p>
+		<p class="label num"><span class="n">04 </span>Idle freeze</p>
 		<h2 class="hk-h2" id="idle-h">
-			Keep as many agents <span class="muted">as you want</span>
+			Keep as many machines <span class="muted">as you want</span>
 		</h2>
 		<p class="copy">
-			Idle sandboxes pause, then freeze to disk, freeing memory for other work without losing state.
+			Idle machines pause, then save encrypted RAM to disk and free memory. Pack more projects onto
+			a 16 GB Mac mini without losing state.
 		</p>
 	</div>
 

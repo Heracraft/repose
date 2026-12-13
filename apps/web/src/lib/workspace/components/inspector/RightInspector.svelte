@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { MediaQuery } from 'svelte/reactivity';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import FileInspector from './FileInspector.svelte';
 	import MachineBrowserView from './MachineBrowserView.svelte';
 	import MachineInspector from './MachineInspector.svelte';
 	import PreviewInspector from './PreviewInspector.svelte';
@@ -15,9 +16,14 @@
 
 	const isPreview = $derived(rawMode === 'preview');
 	const isBrowser = $derived(rawMode === 'browser');
+	const isFile = $derived(rawMode === 'file');
 
 	function closeInspector(): void {
-		workspaceStore.inspectorMode = null;
+		if (isFile) {
+			workspaceStore.closeFileViewer();
+		} else {
+			workspaceStore.inspectorMode = null;
+		}
 	}
 
 	function toggleFullWidth(): void {
@@ -28,12 +34,19 @@
 <aside
 	class="ws-inspector"
 	class:is-full={isFullWidth}
-	class:is-machine={!isPreview && !isBrowser}
+	class:is-machine={!isPreview && !isBrowser && !isFile}
 	aria-label="Workspace inspector"
 	data-inspector-mode={rawMode}
 >
 	<div class="ws-inspector-body">
-		{#if isPreview}
+		{#if isFile}
+			<FileInspector
+				{isMobile}
+				fullWidth={isFullWidth}
+				onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
+				onClose={showClose && !isMobile ? closeInspector : undefined}
+			/>
+		{:else if isPreview}
 			<PreviewInspector
 				showMobileSwitcher={false}
 				fullWidth={isFullWidth}

@@ -113,7 +113,7 @@ func (m *Manager) poolRoom() *Error {
 	return nil
 }
 
-func (m *Manager) create(ctx context.Context, c *hostdv1.CreateGuest) (*hostdv1.CreateResult, *Error) {
+func (m *Manager) create(ctx context.Context, commandID string, c *hostdv1.CreateGuest) (*hostdv1.CreateResult, *Error) {
 	// Step 1: validate.
 	if err := m.injected(stepValidate); err != nil {
 		return nil, stepErr(stepValidate, err)
@@ -183,10 +183,13 @@ func (m *Manager) create(ctx context.Context, c *hostdv1.CreateGuest) (*hostdv1.
 	}
 	// The bundle before anything is allocated: a fetch that fails leaves
 	// no record, no address and no volume (I-1482).
+	var baseFetch time.Duration
 	if erofs {
+		fetchStart := m.d.Now()
 		if err := m.ensureBase(ctx, base); err != nil {
 			return nil, err
 		}
+		baseFetch = m.d.Now().Sub(fetchStart)
 	}
 
 	// Step 2: allocate address and record.
@@ -266,10 +269,18 @@ func (m *Manager) create(ctx context.Context, c *hostdv1.CreateGuest) (*hostdv1.
 		return nil, m.fail(g, stepSecrets, err)
 	}
 
-	if err := m.boot(ctx, g, stepRunner, "create", volume); err != nil {
+	if err := m.boot(ctx, g, stepRunner, "create", bootOpts{volume: volume, baseFetch: baseFetch, commandID: commandID}); err != nil {
 		return nil, err
 	}
 	return &hostdv1.CreateResult{GuestIp: g.IP, VsockCid: g.CID, Boot: m.lastBoot(g.GuestID), MenuError: m.lastMenuErr(g.GuestID), Vm: m.vmSize(g)}, nil
+}
+
+// bootOpts carries per-command context into boot for timings and create
+// BuildLog streaming.
+type bootOpts struct {
+	volume    time.Duration
+	baseFetch time.Duration
+	commandID string
 }
 
 // fail records a create or start failure, rolling back everything but the
@@ -293,7 +304,8 @@ func (m *Manager) fail(g *state.Guest, step int, err error) *Error {
 // and secrets are in place. Start reuses it. op ("create" or "start") and
 // volume (the create's volume step) go into the "boot timings" line a boot
 // that reaches running logs (DECISIONS I-707).
-func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op string, volume time.Duration) *Error {
+func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op string, bo bootOpts) *Error {
+	volume := bo.volume
 	bootStart := m.d.Now()
 	m.setMenuErr(g.GuestID, nil)
 	// A disk that took write errors while the pool was full is checked
@@ -484,12 +496,19 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	}
 	// The closure reached Ready and took its delivery: it is what a later
 	// boot that fails falls back to (I-590). setState writes the record.
-	// An erofs guest has no closure; its menu is replayed instead, after
-	// SetupProject, and a replay that fails leaves the guest running with
-	// the failure in the result (I-1482).
+	// An erofs guest has no closure; on create its initial menu applies
+	// before running so CreateResult.menu_error carries a failure (I-1482),
+	// whereas on start/restart any base-upgrade replay runs in the
+	// background after StateRunning so apt mirrors never block boot
+	// (DECISIONS I-2085).
+	var menuDur time.Duration
 	if erofs {
 		g.BaseNeedsFetch = false
-		m.setMenuErr(g.GuestID, m.replayMenu(ctx, g, sess))
+		if op == "create" {
+			menuStart := m.d.Now()
+			m.setMenuErr(g.GuestID, m.replayMenu(ctx, bo.commandID, g, sess))
+			menuDur = m.d.Now().Sub(menuStart)
+		}
 	} else {
 		m.markGood(g, g.SystemClosure)
 	}
@@ -505,6 +524,11 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	// Reconcile the workspace binary after boot reaches running (DECISIONS I-2096).
 	if erofs {
 		m.enqueueWorkspaceReconcile(g.GuestID)
+	}
+	if erofs && op != "create" && recordedMenu(g) != nil {
+		m.incReplaying(g.GuestID, 1)
+		m.wg.Add(1)
+		go m.replayMenuAfterBoot(g.GuestID)
 	}
 	done := m.d.Now()
 	// SetupMs is the set-up phase as deliver measured it, not what is
@@ -522,8 +546,8 @@ func (m *Manager) boot(ctx context.Context, g *state.Guest, firstStep int, op st
 	// Where the boot's time went, as "stop timings" says for a stop
 	// (DECISIONS I-707); the same numbers go back in the result.
 	m.log(g).Info("boot timings", "event", "guest_start", "op", op, "result", "running", "identity_ms", ms(dt.identity),
-		"volume_ms", bt.VolumeMs, "prepare_ms", bt.PrepareMs,
-		"ready_ms", bt.ReadyMs, "paths_ms", bt.PathsMs, "setup_ms", bt.SetupMs, "total_ms", bt.TotalMs)
+		"base_fetch_ms", ms(bo.baseFetch), "volume_ms", bt.VolumeMs, "prepare_ms", bt.PrepareMs,
+		"ready_ms", bt.ReadyMs, "paths_ms", bt.PathsMs, "setup_ms", bt.SetupMs, "menu_ms", ms(menuDur), "total_ms", bt.TotalMs)
 	return nil
 }
 
@@ -827,6 +851,7 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 	// when base_image names another version, fetched before anything is
 	// touched, I-1482), or the Nix guest's rooted closure.
 	var newBase string
+	var baseFetch time.Duration
 	if isErofs(g) {
 		switch {
 		case c.BaseImage != nil:
@@ -834,9 +859,11 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 			if perr != nil {
 				return nil, perr
 			}
+			fetchStart := m.d.Now()
 			if err := m.ensureBase(ctx, base); err != nil {
 				return nil, err
 			}
+			baseFetch = m.d.Now().Sub(fetchStart)
 			if base.Version != g.BaseVersion {
 				newBase = base.Version
 			}
@@ -951,7 +978,7 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 	if resent != nil {
 		// The record already names the closure the fallback chose; boot
 		// it, and answer with the fallback this command made.
-		if err := m.boot(ctx, g, stepRunner, "start", 0); err != nil {
+		if err := m.boot(ctx, g, stepRunner, "start", bootOpts{baseFetch: baseFetch}); err != nil {
 			return nil, err
 		}
 		r := startResult(g, resent, "", m.lastBoot(g.GuestID))
@@ -961,7 +988,7 @@ func (m *Manager) start(ctx context.Context, commandID string, c *hostdv1.StartG
 	}
 	// A fallback another command made is over once this one boots.
 	g.BootFallback = nil
-	fb, tail, err := m.bootOrFallBack(ctx, g, commandID, "start")
+	fb, tail, err := m.bootOrFallBack(ctx, g, commandID, "start", baseFetch)
 	if err != nil {
 		return nil, err
 	}
@@ -1539,7 +1566,7 @@ func (m *Manager) unexpectedExit(ctx context.Context, id, reason string) {
 		// launcher relaunched its VM (DECISIONS I-1664). What was in its
 		// memory is gone, and the state says so.
 		_ = m.setState(g, StateStarting, ReasonRestartedAfterExit) // boot writes the state from here
-		if err := m.boot(ctx, g, stepRunner, "restart", 0); err == nil {
+		if err := m.boot(ctx, g, stepRunner, "restart", bootOpts{}); err == nil {
 			m.log(g).Warn("guest booted again after its hypervisor exited; its memory was lost", "event", "guest_start", "reason", reason)
 			return
 		}

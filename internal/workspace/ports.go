@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -60,12 +61,24 @@ var (
 
 // ListPorts discovers live user-facing listening ports on the machine.
 func (s *Server) ListPorts(ctx context.Context, machine string) []ListeningPort {
+	return s.listPorts(ctx, machine, false)
+}
+
+// ListPortsFresh bypasses the short-lived ports cache while still coalescing
+// concurrent scans.
+func (s *Server) ListPortsFresh(ctx context.Context, machine string) []ListeningPort {
+	return s.listPorts(ctx, machine, true)
+}
+
+func (s *Server) listPorts(ctx context.Context, machine string, force bool) []ListeningPort {
 	if !s.fleet.IsLocal(machine) {
 		return []ListeningPort{}
 	}
 
-	val := s.portsCache.Do(machine, false, func() any {
-		return s.scanLocalPorts(ctx)
+	val := s.portsCache.Do(machine, force, func() any {
+		ports := s.scanLocalPorts(ctx)
+		s.publishIfPortsChanged(ports)
+		return ports
 	})
 	return val.([]ListeningPort)
 }
@@ -83,6 +96,7 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 	paneByPID := listTmuxPaneOwners(ctx)
 
 	byPort := make(map[int]*portCandidate)
+	excludedByPort := make(map[int]bool)
 
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.Fields(line)
@@ -93,10 +107,10 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 		if !ok || port < 1024 || port > 65535 {
 			continue
 		}
-		if strings.HasPrefix(host, "127.0.0.5") {
+		if !isLoopbackOrWildcardHost(host) {
 			continue
 		}
-		if s.isExcludedPort(port) {
+		if s.isExcludedPort(port) || excludedByPort[port] {
 			continue
 		}
 
@@ -106,11 +120,25 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 			procName = m[1]
 			pid, _ = strconv.Atoi(m[2])
 		}
+		v4, v6 := listenFamilies(host)
 
 		if existing, exists := byPort[port]; exists {
+			existing.hasV4 = existing.hasV4 || v4
+			existing.hasV6 = existing.hasV6 || v6
+			existing.port.Host = mergeListenHost(existing.port.Host, host)
 			if existing.port.PID == 0 && pid > 0 {
 				existing.port.PID = pid
 				existing.port.Process = procName
+				existing.rootHighPort = false
+				enrichCandidatePID(existing, paneByPID)
+				if isInternalOrNoisePort(existing.port.Port, existing.port.PID, existing.port.Process, existing.cmd) ||
+					existing.isWorkspaceEnv ||
+					isWorkspaceSelfPort(existing.port.Port, existing.port.Process, existing.cmd, existing.cwd, "") {
+					delete(byPort, port)
+					excludedByPort[port] = true
+					continue
+				}
+				existing.port.Framework = detectFramework(existing.port.Process, existing.cmd)
 			}
 			continue
 		}
@@ -122,14 +150,19 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 				PID:     pid,
 				Process: procName,
 			},
+			hasV4:        v4,
+			hasV6:        v6,
+			rootHighPort: pid == 0 && port >= 40000,
 		}
 		if pid > 0 {
 			enrichCandidatePID(c, paneByPID)
 		}
 		if isInternalOrNoisePort(c.port.Port, c.port.PID, c.port.Process, c.cmd) {
+			excludedByPort[port] = true
 			continue
 		}
 		if c.isWorkspaceEnv || isWorkspaceSelfPort(c.port.Port, c.port.Process, c.cmd, c.cwd, "") {
+			excludedByPort[port] = true
 			continue
 		}
 		c.port.Framework = detectFramework(c.port.Process, c.cmd)
@@ -148,6 +181,11 @@ func (s *Server) scanLocalPorts(ctx context.Context) []ListeningPort {
 
 	result := make([]ListeningPort, 0, len(byPort))
 	for _, c := range byPort {
+		// Unowned high ephemeral listeners (>=40000 with pid=0) are kept only when
+		// they actually answer HTTP (e.g., Docker published web containers via docker-proxy).
+		if c.rootHighPort && !c.port.HTTPOK {
+			continue
+		}
 		if isWorkspaceSelfPort(c.port.Port, c.port.Process, c.cmd, c.cwd, c.port.Title) {
 			continue
 		}
@@ -182,9 +220,6 @@ func (s *Server) isExcludedPort(port int) bool {
 	if excludedPlatformPorts[port] {
 		return true
 	}
-	if port == 4173 || port == 4174 {
-		return true
-	}
 	if s.httpPort > 0 && port == s.httpPort {
 		return true
 	}
@@ -203,9 +238,6 @@ func isInternalOrNoisePort(port, pid int, proc, cmd string) bool {
 		}
 	}
 	if strings.HasSuffix(lowerProc, ".test") || strings.Contains(lowerCmd, "/go-build") || strings.Contains(lowerCmd, ".test ") {
-		return true
-	}
-	if pid == 0 && port >= 40000 {
 		return true
 	}
 	return false
@@ -244,6 +276,9 @@ type portCandidate struct {
 	cmd            string
 	cwd            string
 	isWorkspaceEnv bool
+	hasV4          bool
+	hasV6          bool
+	rootHighPort   bool
 }
 
 // isWorkspaceSelfPort filters out Repose's own web dev server (e.g., apps/web
@@ -262,7 +297,7 @@ func isWorkspaceSelfPort(port int, proc, cmd, cwd, title string) bool {
 				return true
 			}
 		}
-		inAppsWeb := strings.HasSuffix(lowerCWD, "/apps/web") || strings.Contains(lowerCmd, "/apps/web/")
+		inAppsWeb := strings.HasSuffix(lowerCWD, "/apps/web") || (cwd == "" && strings.Contains(lowerCmd, "/apps/web/"))
 		if inAppsWeb && (port == 5173 || strings.Contains(lowerCWD, "repose") || strings.Contains(lowerCWD, "kanali") || strings.Contains(lowerCmd, "repose") || strings.Contains(lowerCmd, "kanali")) {
 			return true
 		}
@@ -282,6 +317,7 @@ func isWorkspaceSelfPort(port int, proc, cmd, cwd, title string) bool {
 }
 
 func enrichCandidatePID(c *portCandidate, paneByPID map[int]tmuxPaneOwner) {
+	var firstArg string
 	if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", c.port.PID)); err == nil && len(raw) > 0 {
 		parts := bytes.Split(bytes.TrimRight(raw, "\x00"), []byte{0})
 		args := make([]string, 0, len(parts))
@@ -289,6 +325,9 @@ func enrichCandidatePID(c *portCandidate, paneByPID map[int]tmuxPaneOwner) {
 			if len(part) > 0 {
 				args = append(args, string(part))
 			}
+		}
+		if len(args) > 0 {
+			firstArg = filepath.Base(args[0])
 		}
 		c.cmd = strings.Join(args, " ")
 	}
@@ -301,9 +340,13 @@ func enrichCandidatePID(c *portCandidate, paneByPID map[int]tmuxPaneOwner) {
 			c.isWorkspaceEnv = true
 		}
 	}
-	if c.port.Process == "" {
-		if comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", c.port.PID)); err == nil {
-			c.port.Process = strings.TrimSpace(string(comm))
+	if c.port.Process == "" || c.port.Process == "MainThread" {
+		if firstArg != "" {
+			c.port.Process = firstArg
+		} else if c.port.Process == "" {
+			if comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", c.port.PID)); err == nil {
+				c.port.Process = strings.TrimSpace(string(comm))
+			}
 		}
 	}
 
@@ -342,39 +385,80 @@ func readProcPPID(pid int) int {
 }
 
 func probeCandidateHTTP(ctx context.Context, c *portCandidate) {
+	hosts := probeHostsForCandidate(c)
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout: 250 * time.Millisecond,
+		}).DialContext,
+		ResponseHeaderTimeout: 1500 * time.Millisecond,
+		DisableKeepAlives:     true,
+	}
+	defer tr.CloseIdleConnections()
+
 	client := &http.Client{
-		Timeout: 450 * time.Millisecond,
+		Transport: tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", c.port.Port), nil)
-	if err != nil {
-		return
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
 
-	c.port.HTTPOK = true
-	if xpb := resp.Header.Get("X-Powered-By"); xpb != "" && c.port.Framework == "" {
-		c.port.Framework = xpb
-	}
-	if srv := resp.Header.Get("Server"); srv != "" && c.port.Framework == "" {
-		if len(srv) > 28 {
-			srv = srv[:28]
+	for _, host := range hosts {
+		probeCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		target := "http://" + net.JoinHostPort(host, strconv.Itoa(c.port.Port)) + "/"
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, target, nil)
+		if err != nil {
+			cancel()
+			continue
 		}
-		c.port.Framework = srv
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
-	if m := htmlTitleRe.FindSubmatch(body); m != nil {
-		title := strings.Join(strings.Fields(strings.TrimSpace(string(m[1]))), " ")
-		if len(title) > 60 {
-			title = title[:57] + "..."
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
 		}
-		c.port.Title = title
+
+		c.port.HTTPOK = true
+		if xpb := resp.Header.Get("X-Powered-By"); xpb != "" && c.port.Framework == "" {
+			c.port.Framework = xpb
+		}
+		if srv := resp.Header.Get("Server"); srv != "" && c.port.Framework == "" {
+			if len(srv) > 28 {
+				srv = srv[:28]
+			}
+			c.port.Framework = srv
+		}
+
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		shouldReadTitle := !strings.Contains(ct, "text/event-stream") &&
+			(ct == "" || strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml"))
+		if shouldReadTitle {
+			readTimer := time.AfterFunc(250*time.Millisecond, func() {
+				_ = resp.Body.Close()
+			})
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+			readTimer.Stop()
+			if m := htmlTitleRe.FindSubmatch(body); m != nil {
+				title := strings.Join(strings.Fields(strings.TrimSpace(string(m[1]))), " ")
+				if len(title) > 60 {
+					title = title[:57] + "..."
+				}
+				c.port.Title = title
+			}
+		}
+		_ = resp.Body.Close()
+		cancel()
+		return
+	}
+}
+
+func probeHostsForCandidate(c *portCandidate) []string {
+	switch {
+	case c.hasV4 && !c.hasV6:
+		return []string{"127.0.0.1"}
+	case c.hasV6 && !c.hasV4:
+		return []string{"::1"}
+	default:
+		return []string{"127.0.0.1", "::1"}
 	}
 }
 
@@ -384,6 +468,9 @@ func parseHostPort(addr string) (string, int, bool) {
 		return "", 0, false
 	}
 	host := strings.Trim(addr[:idx], "[]")
+	if zoneIdx := strings.IndexByte(host, '%'); zoneIdx >= 0 {
+		host = host[:zoneIdx]
+	}
 	port, err := strconv.Atoi(addr[idx+1:])
 	if err != nil {
 		return "", 0, false
@@ -391,12 +478,48 @@ func parseHostPort(addr string) (string, int, bool) {
 	return host, port, true
 }
 
+func isLoopbackOrWildcardHost(host string) bool {
+	if strings.HasPrefix(host, "127.0.0.5") {
+		return false
+	}
+	switch host {
+	case "", "*", "0.0.0.0", "::", "::1", "127.0.0.1":
+		return true
+	}
+	return strings.HasPrefix(host, "127.")
+}
+
+func listenFamilies(host string) (v4, v6 bool) {
+	switch host {
+	case "", "*", "::":
+		return true, true
+	case "::1":
+		return false, true
+	default:
+		return true, false
+	}
+}
+
+func mergeListenHost(existing, incoming string) string {
+	norm := normalizeListenHost(incoming)
+	if existing == "0.0.0.0" || norm == "0.0.0.0" {
+		return "0.0.0.0"
+	}
+	if existing == "127.0.0.1" || norm == "127.0.0.1" {
+		return "127.0.0.1"
+	}
+	if existing != "" {
+		return existing
+	}
+	return norm
+}
+
 func normalizeListenHost(h string) string {
 	switch h {
 	case "", "*", "0.0.0.0", "::":
 		return "0.0.0.0"
 	case "::1":
-		return "127.0.0.1"
+		return "::1"
 	default:
 		return h
 	}

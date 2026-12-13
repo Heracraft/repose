@@ -901,7 +901,7 @@ func (s *codexTurnSink) handleNotification(method string, params json.RawMessage
 	}
 }
 
-func buildCodexTurnInput(prompt string, mentions []string, atts []AttachmentRef) []map[string]any {
+func buildCodexTurnInput(prompt string, mentions []string, atts []AttachmentRef, skills ...ResolvedSkillRef) []map[string]any {
 	imageAtts, fileAtts := splitAttachments(atts)
 	effectivePrompt := formatPromptWithAttachments(prompt, mentions, fileAtts, false)
 	if strings.TrimSpace(effectivePrompt) == "" && len(imageAtts) > 0 {
@@ -913,6 +913,11 @@ func buildCodexTurnInput(prompt string, mentions []string, atts []AttachmentRef)
 	for _, img := range imageAtts {
 		if p := strings.TrimSpace(img.Path); p != "" {
 			items = append(items, map[string]any{"type": "localImage", "path": p})
+		}
+	}
+	for _, sk := range skills {
+		if name, path := strings.TrimSpace(sk.Name), strings.TrimSpace(sk.Path); name != "" && path != "" {
+			items = append(items, map[string]any{"type": "skill", "name": name, "path": path})
 		}
 	}
 	return items
@@ -1065,7 +1070,7 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	// 3. Start the turn.
 	turnParams := map[string]any{
 		"threadId":       codexThreadID,
-		"input":          buildCodexTurnInput(promptText, spec.Mentions, spec.Attachments),
+		"input":          buildCodexTurnInput(promptText, spec.Mentions, spec.Attachments, spec.Skills...),
 		"cwd":            workDir,
 		"approvalPolicy": approvalPolicy,
 		"sandboxPolicy":  sandboxPolicy,

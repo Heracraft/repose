@@ -2,15 +2,27 @@
 # Writes /run/repose/rw/apt-manual.list: one package a line, sorted, the
 # packages apt marks manual that the base did not install
 # (/usr/local/share/repose/apt-manual.base). Replaced whole, by rename, at
-# every dpkg run, so a removal leaves the list too. Silent; never fails apt.
-out=/run/repose/rw/apt-manual.list
-base=/usr/local/share/repose/apt-manual.base
-[ -d /run/repose/rw ] && [ -r "$base" ] || exit 0
-tmp=$(mktemp /run/repose/rw/.apt-manual.XXXXXX) || exit 0
-if apt-mark showmanual 2>/dev/null | sort | comm -23 - "$base" > "$tmp"; then
+# every dpkg run, so a removal leaves the list too.
+# While /run/repose/rw/.base-upgraded exists, a base-upgrade replay is in
+# progress (DECISIONS I-2085): union with the existing list instead of
+# replacing it, so an interrupted or partially-failed replay never loses
+# the remaining packages and packages installed by the user mid-replay
+# are kept too. Silent; never fails apt.
+rw=${REPOSE_RW:-/run/repose/rw}
+out=$rw/apt-manual.list
+base=${REPOSE_APT_BASE:-/usr/local/share/repose/apt-manual.base}
+marker=$rw/.base-upgraded
+[ -d "$rw" ] && [ -r "$base" ] || exit 0
+tmp=$(mktemp "$rw/.apt-manual.XXXXXX") || exit 0
+raw=$(mktemp "$rw/.apt-manual-raw.XXXXXX") || { rm -f "$tmp"; exit 0; }
+trap 'rm -f "$tmp" "$raw"' EXIT
+if apt-mark showmanual > "$raw" 2>/dev/null; then
+  if [ -e "$marker" ] && [ -r "$out" ]; then
+    (sort "$raw" | comm -23 - "$base"; cat "$out") | sort -u > "$tmp"
+  else
+    sort "$raw" | comm -23 - "$base" > "$tmp"
+  fi
   chmod 0644 "$tmp"
   mv -f "$tmp" "$out"
-else
-  rm -f "$tmp"
 fi
 exit 0

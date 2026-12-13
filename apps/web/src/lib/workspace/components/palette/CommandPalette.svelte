@@ -2,10 +2,12 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme } from '$lib/theme.svelte';
+	import * as api from '$lib/workspace/api';
+	import { fileBaseName } from '$lib/workspace/fs';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
 
-	type PaletteGroup = 'Needs you' | 'Machines' | 'Threads' | 'Previews' | 'Actions' | 'Access';
+	type PaletteGroup = 'Needs you' | 'Files' | 'Machines' | 'Threads' | 'Previews' | 'Actions' | 'Access';
 
 	interface PaletteItem {
 		id: string;
@@ -37,6 +39,7 @@
 
 	const GROUP_ORDER: readonly PaletteGroup[] = [
 		'Needs you',
+		'Files',
 		'Machines',
 		'Threads',
 		'Previews',
@@ -65,6 +68,7 @@
 	const isMobile = $derived(mobileQuery.current);
 
 	let query = $state<string>('');
+	let fileResults = $state<string[]>([]);
 	let selectedIndex = $state<number>(0);
 	let inputEl: HTMLInputElement | undefined = $state();
 	let listEl: HTMLDivElement | undefined = $state();
@@ -265,6 +269,15 @@
 				}
 			},
 			{
+				id: 'act:browse-files',
+				group: 'Actions',
+				title: 'Browse files',
+				subtitle: activeSlug ? `Explore files on ${activeSlug}` : 'Explore machine files',
+				keywords: 'files folder explorer viewer browse open tree directory',
+				icon: 'folder',
+				run: () => workspaceStore.openFile('', { pin: true })
+			},
+			{
 				id: 'act:preview',
 				group: 'Actions',
 				title: 'Open Preview',
@@ -446,8 +459,11 @@
 
 	const groupedResults = $derived.by(() => {
 		const trimmed = query.trim();
+		const isAtFileQuery = trimmed.startsWith('@');
+		const fileNeedle = isAtFileQuery ? trimmed.slice(1).trim() : trimmed;
 		const byGroup: Record<PaletteGroup, { item: PaletteItem; score: number }[]> = {
 			'Needs you': [],
+			Files: [],
 			Machines: [],
 			Threads: [],
 			Previews: [],
@@ -455,17 +471,36 @@
 			Access: []
 		};
 
-		for (const item of allItems) {
-			if (!trimmed) {
-				byGroup[item.group].push({ item, score: 1 });
-				continue;
+		if (fileResults.length > 0 && (isAtFileQuery || trimmed.length >= 2)) {
+			for (const fp of fileResults) {
+				const base = fileBaseName(fp);
+				const item: PaletteItem = {
+					id: `file:${fp}`,
+					group: 'Files',
+					title: base,
+					subtitle: fp !== base ? fp : undefined,
+					keywords: fp,
+					icon: 'file',
+					run: () => workspaceStore.openFile(fp, { pin: true })
+				};
+				const score = fileNeedle ? Math.max(fuzzyScore(fileNeedle, fp), 10) : 100;
+				byGroup.Files.push({ item, score });
 			}
-			const titleScore = fuzzyScore(trimmed, item.title) * 2;
-			const subScore = item.subtitle ? fuzzyScore(trimmed, item.subtitle) : 0;
-			const kwScore = item.keywords ? fuzzyScore(trimmed, item.keywords) * 0.8 : 0;
-			const best = Math.max(titleScore, subScore, kwScore);
-			if (best > 0) {
-				byGroup[item.group].push({ item, score: best });
+		}
+
+		if (!isAtFileQuery) {
+			for (const item of allItems) {
+				if (!trimmed) {
+					byGroup[item.group].push({ item, score: 1 });
+					continue;
+				}
+				const titleScore = fuzzyScore(trimmed, item.title) * 2;
+				const subScore = item.subtitle ? fuzzyScore(trimmed, item.subtitle) : 0;
+				const kwScore = item.keywords ? fuzzyScore(trimmed, item.keywords) * 0.8 : 0;
+				const best = Math.max(titleScore, subScore, kwScore);
+				if (best > 0) {
+					byGroup[item.group].push({ item, score: best });
+				}
 			}
 		}
 
@@ -480,6 +515,8 @@
 			if (!trimmed) {
 				if (group === 'Threads') cap = 3;
 				else if (group === 'Previews') cap = 3;
+			} else if (group === 'Files') {
+				cap = isAtFileQuery ? 20 : 6;
 			}
 			sections.push({
 				group,
@@ -539,11 +576,56 @@
 	$effect(() => {
 		if (workspaceStore.paletteOpen) {
 			query = '';
+			fileResults = [];
 			selectedIndex = 0;
 			requestAnimationFrame(() => {
 				inputEl?.focus();
 			});
 		}
+	});
+
+	// Live @file search (also triggers when typing a path-like query with >= 2 chars).
+	$effect(() => {
+		if (!workspaceStore.paletteOpen) {
+			fileResults = [];
+			return;
+		}
+		const trimmed = query.trim();
+		const isAt = trimmed.startsWith('@');
+		const needle = isAt ? trimmed.slice(1).trim() : trimmed;
+		const slug = workspaceStore.activeMachineSlug;
+		const activeMachine = workspaceStore.activeMachine;
+		if (!slug || activeMachine?.resting || activeMachine?.state !== 'running') {
+			fileResults = [];
+			return;
+		}
+		if (!isAt && (needle.length < 2 || (!needle.includes('/') && !needle.includes('.')))) {
+			fileResults = [];
+			return;
+		}
+		const controller = new AbortController();
+		const timer = setTimeout(() => {
+			void api
+				.searchFiles(
+					slug,
+					{ worktree: workspaceStore.activeWorktreePath, q: needle || undefined },
+					controller.signal
+				)
+				.then((res) => {
+					if (!controller.signal.aborted) {
+						fileResults = res.files.slice(0, 25);
+					}
+				})
+				.catch(() => {
+					if (!controller.signal.aborted) {
+						fileResults = [];
+					}
+				});
+		}, 120);
+		return () => {
+			clearTimeout(timer);
+			controller.abort();
+		};
 	});
 
 	$effect(() => {
@@ -605,7 +687,7 @@
 					type="text"
 					class="ws-palette-input"
 					bind:value={query}
-					placeholder="Search threads, machines, ports…"
+					placeholder="Search threads, machines, @files, ports…"
 					aria-label="Search workspace"
 					autocomplete="off"
 					spellcheck="false"

@@ -226,13 +226,52 @@ func (e *Engine) onErofsBooted(ctx context.Context, op *store.Op, p *store.Proje
 	return nil
 }
 
-// buildApplyMenu is an erofs project's apply_config (DECISIONS I-1464):
-// the revision's menu, applied inside the running guest. Skipped when the
-// machine is not running (the revision waits as built and the next start
-// sends its menu) and for a start, whose StartGuest already carried it.
+// erofsAppliedRevision is the project's currently applied revision, or
+// nil when none has been applied yet. Used by StartGuest when a following
+// apply_config phase will apply a newer pending revision (DECISIONS I-2085).
+func (e *Engine) erofsAppliedRevision(ctx context.Context, p *store.Project) (*store.Revision, error) {
+	if p.ConfigRevisionID != nil {
+		rev, err := store.GetRevision(ctx, e.pool, *p.ConfigRevisionID)
+		if err == nil && rev.Status == "applied" {
+			return rev, nil
+		}
+		if err != nil && !errors.Is(err, db.ErrNotFound) && !db.IsNoRows(err) {
+			return nil, err
+		}
+	}
+	var rid uuid.UUID
+	err := e.pool.QueryRow(ctx, `select id from config_revisions where project_id = $1 and status = 'applied' order by created_at desc limit 1`, p.ID).Scan(&rid)
+	if db.IsNoRows(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return store.GetRevision(ctx, e.pool, rid)
+}
+
+// buildApplyMenu is an erofs project's apply_config (DECISIONS I-1464,
+// I-2085): the revision's menu, applied inside the running guest. Skipped
+// when the machine is not running (the revision waits as built for the
+// next start's apply_config phase). On a start op it binds the newest
+// built-but-unapplied revision, as Nix's buildApply does.
 func (e *Engine) buildApplyMenu(ctx context.Context, op *store.Op, p *store.Project) (*hostdv1.Command, uuid.UUID, bool, error) {
-	if op.Kind == KindStart || p.GuestID == nil || p.HostID == nil || p.State != "running" {
+	if p.GuestID == nil || p.HostID == nil || p.State != "running" {
 		return nil, uuid.Nil, true, nil
+	}
+	if op.Kind == KindStart && op.RevisionID == nil {
+		var rid uuid.UUID
+		err := e.pool.QueryRow(ctx, pendingErofsRevisionSQL, p.ID, p.ConfigRevisionID).Scan(&rid)
+		if err != nil {
+			if db.IsNoRows(err) {
+				return nil, uuid.Nil, true, nil
+			}
+			return nil, uuid.Nil, false, err
+		}
+		if _, err := e.pool.Exec(ctx, "update ops set revision_id = $2 where id = $1", op.ID, rid); err != nil {
+			return nil, uuid.Nil, false, err
+		}
+		op.RevisionID = &rid
 	}
 	rev, err := e.revisionFor(ctx, op, p)
 	if err != nil {

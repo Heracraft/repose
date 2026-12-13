@@ -4,8 +4,20 @@
 	import { resolve } from '$app/paths';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import * as api from '$lib/workspace/api';
+	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
 	import { computeInlineEditDiff } from '$lib/workspace/diff';
-	import { handleMarkdownClick, renderMarkdown, renderUserPromptHtml } from '$lib/workspace/markdown';
+	import {
+		canonicalizeEditedFileKey,
+		disambiguateFileLabels,
+		formatFileAnchor
+	} from '$lib/workspace/fs';
+	import { isMachineTransitional, transitionalBannerText } from '$lib/workspace/machineState';
+	import {
+		handleMarkdownClick,
+		renderMarkdown,
+		renderUserPromptHtml,
+		type MarkdownFileClick
+	} from '$lib/workspace/markdown';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
 	import type { AttachmentRef, QueuedMessage, ToolStep, Turn } from '$lib/workspace/types';
@@ -43,8 +55,6 @@
 	let expandedPrompts = $state<Record<string, boolean>>({});
 	let copiedTurnId = $state<string | null>(null);
 	let infoTurnId = $state<string | null>(null);
-	let focusFileRequests = $state<Record<string, { filePath: string; nonce: number }>>({});
-	let focusFileNonce = 0;
 
 	let waking = $state(false);
 	let forkingTurnId = $state<string | null>(null);
@@ -218,10 +228,12 @@
 			return out;
 		}
 
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local lookup inside helper
 		const stepById = new Map<string, ToolStep>();
 		for (const s of steps) {
 			stepById.set(s.id, s);
 		}
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside helper
 		const usedStepIds = new Set<string>();
 		const segments: TurnSegment[] = [];
 		let pendingSteps: ToolStep[] = [];
@@ -279,6 +291,7 @@
 	interface TurnFileChange {
 		filePath: string;
 		basename: string;
+		displayName: string;
 		additions: number;
 		deletions: number;
 		firstStepId?: string;
@@ -287,33 +300,73 @@
 	const MAX_RENDER_CACHE = 200;
 	// eslint-disable-next-line svelte/prefer-svelte-reactivity -- plain memo cache, never rendered directly
 	const mdRenderCache = new Map<string, string>();
-	const turnFileChangesCache = new WeakMap<Turn, { stepsLen: number; editedLen: number; changes: TurnFileChange[] }>();
+	const turnFileChangesCache = new WeakMap<
+		Turn,
+		{ stepsLen: number; editedLen: number; worktree: string; changes: TurnFileChange[] }
+	>();
 
 	function buildTurnFileChanges(turn: Turn): TurnFileChange[] {
 		const steps = Array.isArray(turn.steps) ? turn.steps : [];
 		const edited = Array.isArray(turn.edited_files) ? turn.edited_files : [];
+		const worktree = workspaceStore.activeWorktreePath ?? '';
 		const cached = turnFileChangesCache.get(turn);
-		if (cached && cached.stepsLen === steps.length && cached.editedLen === edited.length && !turn.streaming) {
+		if (
+			cached &&
+			cached.stepsLen === steps.length &&
+			cached.editedLen === edited.length &&
+			cached.worktree === worktree &&
+			!turn.streaming
+		) {
 			return cached.changes;
 		}
 		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside helper
-		const byPath = new Map<string, TurnFileChange>();
+		const byKey = new Map<string, TurnFileChange>();
 		const order: string[] = [];
 
 		const ensure = (fp: string): TurnFileChange => {
-			let entry = byPath.get(fp);
-			if (!entry) {
-				const clean = fp.replace(/\/+$/, '');
-				const slash = clean.lastIndexOf('/');
-				entry = {
-					filePath: fp,
-					basename: slash >= 0 && slash < clean.length - 1 ? clean.slice(slash + 1) : clean,
-					additions: 0,
-					deletions: 0
-				};
-				byPath.set(fp, entry);
-				order.push(fp);
+			const cleanFp = fp.trim().replace(/\/+$/, '');
+			const key = canonicalizeEditedFileKey(cleanFp, worktree);
+			let matchedKey: string | undefined = byKey.has(key) ? key : undefined;
+
+			// Also collapse absolute vs relative representations of the same file (e.g. /repo/src/a.go vs src/a.go).
+			if (!matchedKey && key) {
+				if (key.startsWith('/')) {
+					for (const existingKey of order) {
+						if (!existingKey.startsWith('/') && key.endsWith(`/${existingKey}`)) {
+							matchedKey = existingKey;
+							break;
+						}
+					}
+				} else {
+					for (const existingKey of order) {
+						if (existingKey.startsWith('/') && existingKey.endsWith(`/${key}`)) {
+							matchedKey = existingKey;
+							break;
+						}
+					}
+				}
 			}
+
+			if (matchedKey) {
+				const existing = byKey.get(matchedKey)!;
+				// Prefer absolute path when available so openFile resolves reliably.
+				if (cleanFp.startsWith('/') && !existing.filePath.startsWith('/')) {
+					existing.filePath = cleanFp;
+				}
+				return existing;
+			}
+
+			const slash = cleanFp.lastIndexOf('/');
+			const basename = slash >= 0 && slash < cleanFp.length - 1 ? cleanFp.slice(slash + 1) : cleanFp;
+			const entry: TurnFileChange = {
+				filePath: cleanFp,
+				basename,
+				displayName: basename,
+				additions: 0,
+				deletions: 0
+			};
+			byKey.set(key, entry);
+			order.push(key);
 			return entry;
 		};
 
@@ -335,30 +388,23 @@
 		}
 
 		for (const fp of edited) {
-			if (fp) ensure(fp);
+			if (fp && fp.trim()) ensure(fp);
 		}
 
-		const changes = order.map((fp) => byPath.get(fp)!);
+		const changes = order.map((k) => byKey.get(k)!);
+		const labels = disambiguateFileLabels(changes.map((c) => c.filePath));
+		for (let i = 0; i < changes.length; i += 1) {
+			changes[i].displayName = labels[i] || changes[i].basename;
+		}
 		if (!turn.streaming) {
-			turnFileChangesCache.set(turn, { stepsLen: steps.length, editedLen: edited.length, changes });
+			turnFileChangesCache.set(turn, {
+				stepsLen: steps.length,
+				editedLen: edited.length,
+				worktree,
+				changes
+			});
 		}
 		return changes;
-	}
-
-	async function jumpToTurnFileDiff(turnId: string, change: TurnFileChange): Promise<void> {
-		focusFileNonce += 1;
-		focusFileRequests = {
-			...focusFileRequests,
-			[turnId]: { filePath: change.filePath, nonce: focusFileNonce }
-		};
-		await tick();
-		if (!scrollEl || !change.firstStepId) return;
-		const selector = `[data-turn-id="${CSS.escape(turnId)}"] [data-step-id="${CSS.escape(change.firstStepId)}"]`;
-		const el = scrollEl.querySelector<HTMLElement>(selector);
-		if (el) {
-			pinnedToBottom = false;
-			el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-		}
 	}
 
 	function handleScroll(): void {
@@ -648,6 +694,11 @@
 	}
 
 	function handleFileAttachmentClick(e: MouseEvent, att: AttachmentRef): void {
+		if (att.path) {
+			e.preventDefault();
+			workspaceStore.openFile(att.path);
+			return;
+		}
 		if (!workspaceMode.isHosted || !machine) return;
 		const url = att.url || att.preview_url || '';
 		if (!url.startsWith('/api/v1/')) return;
@@ -853,32 +904,21 @@
 		}
 	}
 
-	function handleMarkdownFileLink(filePath: string): void {
-		if (!filePath) return;
-		const cleanPath = filePath.replace(/#L\d+(?:-L?\d+)?$/i, '');
-		let jumped = false;
-		for (let i = turns.length - 1; i >= 0; i--) {
-			const t = turns[i];
-			const changes = buildTurnFileChanges(t);
-			const hit = changes.find(
-				(c) =>
-					c.filePath === cleanPath ||
-					cleanPath.endsWith(`/${c.filePath}`) ||
-					c.filePath.endsWith(`/${cleanPath}`)
-			);
-			if (hit) {
-				void jumpToTurnFileDiff(t.id, hit);
-				jumped = true;
-				break;
+	function handleMarkdownFileLink(click: MarkdownFileClick): void {
+		if (!click.path) return;
+		if (click.altKey) {
+			const formatted = formatFileAnchor(click.path, click.startLine, click.endLine);
+			if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+				void navigator.clipboard.writeText(formatted).then(() => {
+					toast(`Copied ${formatted}`);
+				});
 			}
+			return;
 		}
-		if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-			void navigator.clipboard.writeText(filePath).then(() => {
-				toast(jumped ? `Jumped to diff · copied ${filePath}` : `Copied path: ${filePath}`);
-			});
-		} else if (!jumped) {
-			toast(filePath);
-		}
+		workspaceStore.openFile(click.path, {
+			startLine: click.startLine,
+			endLine: click.endLine
+		});
 	}
 
 	function markdownCopyDelegate(node: HTMLElement): { destroy: () => void } {
@@ -1127,6 +1167,13 @@
 						>
 							{waking ? 'Waking…' : 'Wake'}
 						</button>
+					</div>
+				{:else if machine && isMachineTransitional(machine)}
+					<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
+						<span class="rest-info">
+							<span class="ws-arc-spinner"></span>
+							<span class="ws-text-shimmer">{transitionalBannerText(machine)}</span>
+						</span>
 					</div>
 				{/if}
 
@@ -1417,6 +1464,19 @@
 															{/if}
 														</a>
 														<!-- eslint-enable svelte/no-navigation-without-resolve -->
+													{:else if att.path}
+														<button
+															type="button"
+															class="user-att-file ws-interactive"
+															title={`Open ${att.path}`}
+															onclick={() => workspaceStore.openFile(att.path!)}
+														>
+															<Icons name="file" size={13} />
+															<span class="ws-mono user-att-fname">{att.name}</span>
+															{#if sizeText}
+																<span class="user-att-fsize ws-tabular">{sizeText}</span>
+															{/if}
+														</button>
 													{:else}
 														<span class="user-att-file">
 															<Icons name="file" size={13} />
@@ -1478,7 +1538,6 @@
 									streaming={isTurnActive && seg.steps.some((s) => s.status === 'running')}
 									paused={turnPausedForApproval}
 									durationMs={turnSegments.length === 1 ? turn.duration_ms : undefined}
-									focusFileRequest={focusFileRequests[turn.id] ?? null}
 								/>
 							{:else}
 								<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
@@ -1519,10 +1578,10 @@
 											<button
 												type="button"
 												class="edited-chip ws-interactive"
-												title={`View inline diff for ${ch.filePath}`}
-												onclick={() => void jumpToTurnFileDiff(turn.id, ch)}
+												title={`Open ${ch.filePath} in viewer`}
+												onclick={() => workspaceStore.openFile(ch.filePath)}
 											>
-												<span class="edited-chip-name ws-mono">{ch.basename}</span>
+												<span class="edited-chip-name ws-mono">{ch.displayName}</span>
 												{#if ch.additions > 0 || ch.deletions > 0}
 													<span class="edited-chip-delta ws-mono ws-tabular">
 														{#if ch.additions > 0}
@@ -1680,7 +1739,7 @@
 								{#if firstPending.kind === 'tool_exec'}
 									{firstPending.command || firstPending.reason}
 								{:else if firstPending.connector}
-									Allow {firstPending.connector}{firstPending.scope ? ` (${firstPending.scope})` : ''}
+									Allow {firstPending.connector}{firstPending.scope ? ` (${formatApprovalScopeInline(firstPending.scope, firstPending.kind)})` : ''}
 								{:else}
 									{firstPending.reason}
 								{/if}
@@ -1872,6 +1931,13 @@
 						>
 							{waking ? 'Waking…' : 'Wake'}
 						</button>
+					</div>
+				{:else if machine && isMachineTransitional(machine)}
+					<div class="rest-banner rest-banner--waking" aria-busy="true" aria-live="polite">
+						<span class="rest-info">
+							<span class="ws-arc-spinner"></span>
+							<span class="ws-text-shimmer">{transitionalBannerText(machine)}</span>
+						</span>
 					</div>
 				{/if}
 
@@ -2778,22 +2844,27 @@
 	}
 	.ws-md :global(.ws-md-file-link) {
 		display: inline;
-		padding: 0 3px;
+		padding: 0;
 		border: 0;
-		border-radius: 4px;
-		background: color-mix(in srgb, var(--hk-accent) 9%, transparent);
+		background: transparent;
 		color: var(--hk-accent);
 		font: inherit;
-		font-family: var(--hk-font-mono);
-		font-size: 0.92em;
 		cursor: pointer;
 		text-decoration: underline;
 		text-underline-offset: 3px;
-		text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+		text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+		-webkit-box-decoration-break: clone;
+		box-decoration-break: clone;
 	}
 	.ws-md :global(.ws-md-file-link:hover) {
-		background: color-mix(in srgb, var(--hk-accent) 16%, transparent);
 		text-decoration-color: currentColor;
+	}
+	.ws-md :global(.ws-md-file-link .ws-inline-code) {
+		background: transparent;
+		padding: 0;
+		color: inherit;
+		font-family: inherit;
+		font-size: inherit;
 	}
 	.ws-md :global(.ws-code-block) {
 		position: relative;
@@ -3119,19 +3190,21 @@
 		justify-content: space-between;
 		gap: 8px;
 		padding: 8px 12px;
-		border: 1px solid var(--ws-warn-border);
+		border: 1px solid var(--ws-approval-border);
 		border-radius: var(--ws-radius-md);
-		background: var(--ws-warn-bg);
+		background: var(--ws-approval-bg);
+		box-shadow: var(--ws-elevated-shadow);
 	}
 
 	.dock-approval-info {
 		display: flex;
 		align-items: center;
 		gap: 8px;
+		flex: 1 1 180px;
 		min-width: 0;
 		font-size: var(--ws-text-md);
 		font-weight: 500;
-		color: var(--hk-warn);
+		color: var(--ws-ink);
 	}
 
 	.dock-approval-text {
@@ -3628,6 +3701,17 @@
 			min-height: 44px;
 			min-width: 44px;
 			padding: 0 12px;
+		}
+	}
+
+	@media (max-width: 639.98px) {
+		.edited-chip {
+			min-height: 40px;
+			height: auto;
+			padding: 6px 10px;
+		}
+		.edited-chip-copy {
+			display: none;
 		}
 	}
 </style>

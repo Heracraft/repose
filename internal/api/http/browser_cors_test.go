@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	httpapi "github.com/heracraft/repose/internal/api/http"
@@ -81,5 +82,38 @@ func TestMintCORSNamesEachDashboardOriginWithCredentials(t *testing.T) {
 			t.Fatalf("%s: mint %d", origin, res.StatusCode)
 		}
 		check(t, res, origin, credentialed)
+	}
+}
+
+func TestCORSAllowsAndExposesWorkspaceFileHeaders(t *testing.T) {
+	e := newEnvWith(t, &httpapi.RateLimits{General: 10000, Certs: 10000, Config: 10000}, func(d *httpapi.Deps) {
+		d.ViewOrigins = httpapi.DashboardOrigins("https://repose.run")
+	})
+
+	pre, _ := http.NewRequest(http.MethodOptions, e.api.URL+"/v1/projects/00000000-0000-0000-0000-000000000000/workspace/machines/demo/fs/raw", nil)
+	pre.Header.Set("Origin", "https://repose.run")
+	pre.Header.Set("Access-Control-Request-Method", "GET")
+	pre.Header.Set("Access-Control-Request-Headers", "authorization, if-none-match, if-modified-since, range")
+
+	res, err := http.DefaultClient.Do(pre)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", res.StatusCode)
+	}
+
+	allow := res.Header.Get("Access-Control-Allow-Headers")
+	for _, h := range []string{"Authorization", "Content-Type", "If-None-Match", "If-Modified-Since", "Range"} {
+		if !strings.Contains(allow, h) {
+			t.Errorf("Access-Control-Allow-Headers = %q, missing %q", allow, h)
+		}
+	}
+	expose := res.Header.Get("Access-Control-Expose-Headers")
+	for _, h := range []string{"Repose-Event-Count", "X-Request-Id", "ETag", "Content-Disposition", "Accept-Ranges", "Content-Range"} {
+		if !strings.Contains(expose, h) {
+			t.Errorf("Access-Control-Expose-Headers = %q, missing %q", expose, h)
+		}
 	}
 }

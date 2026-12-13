@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,10 +45,33 @@ type PreviewServer struct {
 	transport *http.Transport
 }
 
+func dialLoopbackWithFallback(ctx context.Context, dialer *net.Dialer, addr string) (net.Conn, error) {
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err == nil {
+		return conn, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	host, port, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil || host != "127.0.0.1" {
+		return nil, err
+	}
+	conn6, err6 := dialer.DialContext(ctx, "tcp", net.JoinHostPort("::1", port))
+	if err6 == nil {
+		return conn6, nil
+	}
+	return nil, err
+}
+
 func NewPreviewServer(origin string, isExcludedFn func(port int) bool) *PreviewServer {
 	origin = strings.TrimRight(strings.TrimSpace(origin), "/")
 	if origin == "" {
 		origin = "http://127.0.0.1:4174"
+	}
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
 	}
 	return &PreviewServer{
 		origin:       origin,
@@ -54,10 +79,9 @@ func NewPreviewServer(origin string, isExcludedFn func(port int) bool) *PreviewS
 		tokens:       make(map[string]*previewToken),
 		transport: &http.Transport{
 			Proxy: nil,
-			DialContext: (&net.Dialer{
-				Timeout:   5 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				return dialLoopbackWithFallback(ctx, dialer, addr)
+			},
 			MaxIdleConns:          64,
 			IdleConnTimeout:       60 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
@@ -202,7 +226,8 @@ func (p *PreviewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxy := &httputil.ReverseProxy{
-		Transport: p.transport,
+		Transport:     p.transport,
+		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(targetURL)
 			pr.Out.URL.Path = subPath
@@ -231,10 +256,10 @@ func (p *PreviewServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					SameSite: http.SameSiteLaxMode,
 				}).String())
 			}
-			// Keep root-relative redirects scoped inside /p/<token>/.
-			if loc := resp.Header.Get("Location"); strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") && !strings.HasPrefix(loc, "/p/") {
-				resp.Header.Set("Location", "/p/"+entry.Token+loc)
-			}
+		}
+		// Keep root-relative and loopback redirects scoped inside /p/<token>/.
+		if loc := resp.Header.Get("Location"); loc != "" {
+			resp.Header.Set("Location", rewriteLocalPreviewLocation(loc, entry.Token, entry.Port))
 		}
 		return nil
 	}
@@ -259,7 +284,8 @@ p{color:#52525b;font-size:.825rem;margin:0}
 
 func (p *PreviewServer) proxyWebSocket(w http.ResponseWriter, r *http.Request, port int, subPath string) {
 	upstreamAddr := fmt.Sprintf("127.0.0.1:%d", port)
-	upstream, err := net.DialTimeout("tcp", upstreamAddr, 5*time.Second)
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	upstream, err := dialLoopbackWithFallback(r.Context(), dialer, upstreamAddr)
 	if err != nil {
 		http.Error(w, "upstream port unreachable", http.StatusBadGateway)
 		return
@@ -313,6 +339,46 @@ func (p *PreviewServer) proxyWebSocket(w http.ResponseWriter, r *http.Request, p
 		}
 	}()
 	wg.Wait()
+}
+
+func rewriteLocalPreviewLocation(loc, tok string, port int) string {
+	trimmed := strings.TrimSpace(loc)
+	if trimmed == "" {
+		return loc
+	}
+	prefix := "/p/" + tok
+	if trimmed == prefix || strings.HasPrefix(trimmed, prefix+"/") || strings.HasPrefix(trimmed, prefix+"?") {
+		return loc
+	}
+	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, `/\`) {
+		return loc
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		return prefix + trimmed
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return loc
+	}
+	host := strings.ToLower(u.Hostname())
+	if (host != "127.0.0.1" && host != "localhost" && host != "::1") || u.Port() != strconv.Itoa(port) {
+		return loc
+	}
+	p := u.EscapedPath()
+	if p == "" {
+		p = "/"
+	}
+	if strings.HasPrefix(p, "//") || strings.HasPrefix(p, `/\`) {
+		return loc
+	}
+	out := prefix + p
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		out += "#" + u.Fragment
+	}
+	return out
 }
 
 func extractTokenFromReferer(ref string) string {

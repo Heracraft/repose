@@ -752,10 +752,14 @@ type Manager struct {
 	// menuErrs is each erofs guest's menu replay failure at its last
 	// boot, for the create or start result (I-1482).
 	menuErrs map[string]*hostdv1.Error
-	blocked  *blockedTracker
-	ops      chan struct{}
-	buildCh  chan job
-	buildRun int
+	// replaying counts active post-boot base-upgrade menu replays per
+	// erofs guest, so PauseGuest refuses with command_in_flight rather
+	// than freezing apt mid-install (DECISIONS I-2085).
+	replaying map[string]int
+	blocked   *blockedTracker
+	ops       chan struct{}
+	buildCh   chan job
+	buildRun  int
 	// buildBusy is the build workers holding a job (running it or waiting
 	// for an op slot); buildSeq is the last BuildLog seq sent per build
 	// command, so the queue's line and the build's own share one sequence.
@@ -885,6 +889,7 @@ func New(cfg Config, d Deps) (*Manager, error) {
 		restingNow: map[string]*state.Resting{}, timerWakes: map[string]*time.Timer{}, freezeHolds: map[string]freezeHold{},
 		snapInFlight: map[string]bool{},
 		secrets:      map[string][]*guestdv1.Secret{}, monitors: map[string]*monitor{}, boots: map[string]*hostdv1.BootTimings{},
+		replaying: map[string]int{},
 		last:      map[string]sampleCursor{},
 		lastGuest: map[string]guestFigures{},
 		buildSeq:  map[string]uint64{},
@@ -1517,6 +1522,8 @@ func Kind(cmd *hostdv1.Command) string {
 		return "SetUpdateHold"
 	case *hostdv1.Command_SetWorkspaceBinary:
 		return "SetWorkspaceBinary"
+	case *hostdv1.Command_PrefetchBase:
+		return "PrefetchBase"
 	}
 	return ""
 }
@@ -1839,7 +1846,7 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 	id := cmd.CommandId
 	switch c := cmd.Cmd.(type) {
 	case *hostdv1.Command_CreateGuest:
-		r, err := m.create(ctx, c.CreateGuest)
+		r, err := m.create(ctx, id, c.CreateGuest)
 		return payloadOrErr(id, err, func(res *hostdv1.Result) { res.Payload = &hostdv1.Result_Create{Create: r} })
 	case *hostdv1.Command_StartGuest:
 		r, err := m.start(ctx, id, c.StartGuest)
@@ -1905,6 +1912,8 @@ func (m *Manager) execute(ctx context.Context, cmd *hostdv1.Command) *hostdv1.Re
 		return payloadOrErr(id, m.setUpdateHold(ctx, c.SetUpdateHold), nil)
 	case *hostdv1.Command_SetWorkspaceBinary:
 		return payloadOrErr(id, m.setWorkspaceBinary(ctx, c.SetWorkspaceBinary), nil)
+	case *hostdv1.Command_PrefetchBase:
+		return payloadOrErr(id, m.prefetchBase(ctx, c.PrefetchBase), nil)
 	case *hostdv1.Command_SetTriggers:
 		return payloadOrErr(id, m.setTriggers(ctx, c.SetTriggers), nil)
 	case *hostdv1.Command_RunTrigger:

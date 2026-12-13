@@ -12,44 +12,38 @@
 <div class="yh" data-testid="your-hardware">
 	<ul class="yh-list">
 		<li>
-			<strong>Your own hardware is already fast enough.</strong>
-			<span
-				>x86 server or Mac mini, {price(OWN_HARDWARE.priceCents)} a month, no per-minute meter.</span
-			>
+			<strong>Your Mac mini or x86 server.</strong>
+			<span>{price(OWN_HARDWARE.priceCents)} a month for any number of hosts, no per-minute meter.</span>
 		</li>
 		<li>
 			<strong>Reach it from anywhere.</strong>
-			<span>No port forwarding, no static IP, no VPN to configure.</span>
+			<span>Zero open ports, no static IP, no VPN to configure.</span>
 		</li>
 		<li>
-			<strong>Real physical cores.</strong>
-			<span>On your own box, or on repose Cloud when you don't want to manage hardware.</span>
+			<strong>Physical cores, no noisy neighbors.</strong>
+			<span>Apple Silicon single-core speed on your desk, or physical cores on repose Cloud.</span>
 		</li>
 	</ul>
 
-	<div class="yh-bars" aria-hidden="true">
-		<p class="yh-cap">Build speed</p>
-		<div class="yh-bar-row">
-			<div class="yh-bar-meta">
-				<span class="yh-who yh-who--own">Your Mac mini</span>
-				<span class="yh-cue yh-cue--own">Fastest</span>
+	<div class="yh-bars">
+		<p class="yh-cap">Three ways to run</p>
+		<dl class="yh-specs">
+			<div class="yh-spec">
+				<dt class="yh-who yh-who--own">Mac mini / x86</dt>
+				<dd class="yh-cue yh-cue--own">{price(OWN_HARDWARE.priceCents)}/mo · 14d free, no card</dd>
+				<dd class="yh-detail">Local single-core speed, thin volumes, outbound tunnel.</dd>
 			</div>
-			<span class="yh-track"><span class="yh-fill yh-fill--own"></span></span>
-		</div>
-		<div class="yh-bar-row">
-			<div class="yh-bar-meta">
-				<span class="yh-who yh-who--own">repose Cloud</span>
-				<span class="yh-cue yh-cue--cloud">Fast</span>
+			<div class="yh-spec">
+				<dt class="yh-who yh-who--own">repose Cloud</dt>
+				<dd class="yh-cue yh-cue--cloud">7d free · flat monthly</dd>
+				<dd class="yh-detail">Physical-core hosts managed for you, snapshots included.</dd>
 			</div>
-			<span class="yh-track"><span class="yh-fill yh-fill--cloud"></span></span>
-		</div>
-		<div class="yh-bar-row">
-			<div class="yh-bar-meta">
-				<span class="yh-who">Average cloud sandbox</span>
-				<span class="yh-cue">Throttled</span>
+			<div class="yh-spec">
+				<dt class="yh-who">Self-hosted</dt>
+				<dd class="yh-cue">$0 · Apache 2.0</dd>
+				<dd class="yh-detail">Run the full control plane and host stack yourself.</dd>
 			</div>
-			<span class="yh-track"><span class="yh-fill"></span></span>
-		</div>
+		</dl>
 	</div>
 </div>
 
@@ -113,19 +107,35 @@
 		text-transform: uppercase;
 		color: var(--hk-text-3);
 	}
-	.yh-bar-row {
+	.yh-specs {
 		display: flex;
 		flex-direction: column;
-		gap: 0.4rem;
+		gap: 1rem;
+		margin: 0;
 	}
-	.yh-bar-meta {
-		display: flex;
+	.yh-spec {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
 		align-items: baseline;
-		justify-content: space-between;
-		gap: 0.5rem;
+		gap: 0.2rem 0.75rem;
+		padding-top: 0.9rem;
+		border-top: 1px solid var(--hk-hairline);
+	}
+	.yh-spec:first-child {
+		padding-top: 0;
+		border-top: 0;
+	}
+	.yh-spec dd {
+		margin: 0;
+	}
+	.yh-detail {
+		grid-column: 1 / -1;
+		font-size: 0.8125rem;
+		line-height: 1.45;
+		color: var(--hk-text-3);
 	}
 	.yh-who {
-		font-size: 0.8125rem;
+		font-size: 0.875rem;
 		color: var(--hk-text-3);
 	}
 	.yh-who--own {
@@ -134,8 +144,9 @@
 	}
 	.yh-cue {
 		font-family: var(--hk-font-mono);
-		font-size: 0.6875rem;
+		font-size: 0.75rem;
 		color: var(--hk-text-3);
+		white-space: nowrap;
 	}
 	.yh-cue--own {
 		color: var(--pic-accent);
@@ -143,28 +154,5 @@
 	.yh-cue--cloud {
 		color: var(--pic-accent);
 		opacity: 0.95;
-	}
-	.yh-track {
-		display: block;
-		height: 0.5rem;
-		border-radius: 1px;
-		background: var(--hk-surface-2);
-		overflow: hidden;
-	}
-	.yh-fill {
-		display: block;
-		width: 34%;
-		height: 100%;
-		border-radius: 1px;
-		background: var(--hk-border-strong);
-	}
-	.yh-fill--own {
-		width: 92%;
-		background: var(--pic-accent);
-	}
-	.yh-fill--cloud {
-		width: 78%;
-		background: var(--pic-accent);
-		opacity: 0.72;
 	}
 </style>

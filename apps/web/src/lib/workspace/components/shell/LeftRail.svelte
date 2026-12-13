@@ -4,6 +4,10 @@
 	import Logo from '$lib/components/Logo.svelte';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme, type ThemeChoice } from '$lib/theme.svelte';
+	import {
+		isTransitionalStateLabel,
+		machineStateLabel
+	} from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type {
@@ -121,16 +125,7 @@
 	let stoppedOpen = $derived(stoppedExpanded || activeMachines.length === 0);
 
 	function nonRunningLabel(m: Machine): string {
-		const wakingTier = workspaceStore.wakingTierFor(m.slug);
-		if (wakingTier === 'frozen') return 'Thawing';
-		if (wakingTier === 'paused') return 'Waking';
-		if (wakingTier === 'stopped') return 'Starting';
-		if (isMachineFrozen(m)) return 'Frozen';
-		if (isMachinePaused(m)) return 'Paused';
-		if (m.state === 'error') return 'Error';
-		if (isMachineStopped(m)) return 'Stopped';
-		if (m.state !== 'running') return 'Starting';
-		return '';
+		return machineStateLabel(m, workspaceStore.wakingTierFor(m.slug));
 	}
 
 	function approvalRowTitle(apr: PendingApproval): string {
@@ -338,6 +333,15 @@
 			await workspaceStore.renameThread(trimmed, thread.machine, thread.id);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Rename failed');
+		}
+	}
+
+	async function regenerateTitle(thread: ThreadSummary): Promise<void> {
+		closeMenus();
+		try {
+			await workspaceStore.regenerateThreadTitle(thread.machine, thread.id);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Could not regenerate title');
 		}
 	}
 
@@ -575,6 +579,19 @@
 								<Icons name="edit" size={12} />
 								<span>Rename</span>
 							</button>
+							{#if (thread.turn_count ?? 0) > 0}
+								{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
+								<button
+									type="button"
+									role="menuitem"
+									class="rail-pop-item ws-interactive"
+									disabled={regenerating}
+									onclick={() => void regenerateTitle(thread)}
+								>
+									<Icons name="refresh" size={12} />
+									<span>{regenerating ? 'Regenerating title…' : 'Regenerate title'}</span>
+								</button>
+							{/if}
 							<button
 								type="button"
 								role="menuitem"
@@ -868,11 +885,7 @@
 					class:is-err={machine.state === 'error'}
 					class:is-resting-tag={paused || frozen || stateTag === 'Waking' || stateTag === 'Thawing'}
 				>
-					<span
-						class:ws-text-shimmer={stateTag === 'Starting' ||
-							stateTag === 'Waking' ||
-							stateTag === 'Thawing'}
-					>
+					<span class:ws-text-shimmer={isTransitionalStateLabel(stateTag)}>
 						{stateTag}
 					</span>
 				</span>

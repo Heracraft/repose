@@ -2,6 +2,12 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import {
+		NON_HTTP_PREVIEW_PORTS,
+		filterPreviewablePorts,
+		shouldAutoReloadPreview,
+		type PortSnapshot
+	} from '$lib/workspace/ports';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { ListeningPort } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
@@ -40,17 +46,12 @@
 	const selfPort =
 		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
 
-	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
-
-	const orderedPorts = $derived.by(() => {
-		return ports.filter(
-			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
-		);
-	});
+	const orderedPorts = $derived(filterPreviewablePorts(ports, selfPort));
 
 	const nonSelfPortCount = $derived(orderedPorts.length);
 
 	let userPickedPort = $state<boolean>(false);
+	let forceLoadPort = $state<number | null>(null);
 	let portMenuOpen = $state<boolean>(false);
 	let customPortDraft = $state<string>('');
 	let customPortError = $state<string>('');
@@ -58,6 +59,8 @@
 	const effectiveViewport = $derived<ViewportPreset>(isMobile ? 'fill' : viewport);
 
 	let previewUrl = $state<string | null>(null);
+	let previewExpiresAt = 0;
+	let lastPortSnap: PortSnapshot | null = null;
 	let mintLoading = $state<boolean>(false);
 	let mintError = $state<string | null>(null);
 	let reloadNonce = $state<number>(0);
@@ -98,14 +101,16 @@
 		customPortDraft = '';
 		portMenuOpen = false;
 		userPickedPort = true;
-		workspaceStore.openPortPreview(num);
+		forceLoadPort = num;
+		workspaceStore.openPortPreview(num, { userPicked: true });
 	}
 
 	function selectDetectedPort(port: number): void {
 		portMenuOpen = false;
 		customPortError = '';
 		userPickedPort = true;
-		workspaceStore.openPortPreview(port);
+		forceLoadPort = null;
+		workspaceStore.openPortPreview(port, { userPicked: true });
 	}
 
 	function autofocusInput(node: HTMLElement): void {
@@ -125,6 +130,10 @@
 		void machine;
 		portMenuOpen = false;
 		customPortError = '';
+		userPickedPort = false;
+		forceLoadPort = null;
+		previewExpiresAt = 0;
+		lastPortSnap = null;
 	});
 
 	const frameSpec = $derived.by(() => {
@@ -154,7 +163,13 @@
 	}
 
 	const activePortName = $derived(portDisplayName(activePortObj));
-	const isNonHttpPort = $derived(Boolean(activePortObj && activePortObj.http_ok === false));
+	const isNonHttpPort = $derived(
+		Boolean(
+			activePortObj &&
+				activePortObj.http_ok === false &&
+				forceLoadPort !== activePortObj.port
+		)
+	);
 	const hasLivePreview = $derived(
 		Boolean(
 			previewUrl &&
@@ -251,26 +266,61 @@
 		if (refreshingPorts) return;
 		refreshingPorts = true;
 		try {
-			await workspaceStore.refreshPorts();
+			await workspaceStore.refreshPorts({ fresh: true });
 		} finally {
 			refreshingPorts = false;
 		}
 	}
 
-	// While Preview is open on a live machine with no detected ports yet, poll
-	// every 3s so newly started dev servers appear promptly even if SSE missed
-	// a 0->1 transition.
+	// Poll fresh port state while Preview is waiting on a server to bind, finish
+	// cold-starting HTTP, or recover from a degraded SSE connection.
 	$effect(() => {
 		const currentMachine = machine;
 		const resting = isResting;
 		const stopped = isStopped;
 		const remoteUnavail = isRemoteUnavailable;
-		const hasPorts = orderedPorts.length > 0;
-		if (!currentMachine || resting || stopped || remoteUnavail || hasPorts) return;
+		const sseDisconnected = workspaceStore.sseStatus !== 'connected';
+		const needsPoll =
+			orderedPorts.length === 0 ||
+			sseDisconnected ||
+			activePortObj?.http_ok === false ||
+			(userPickedPort && activePortNum !== null && !activePortObj);
+		if (!currentMachine || resting || stopped || remoteUnavail || !needsPoll) return;
 		const timer = setInterval(() => {
-			void workspaceStore.refreshPorts();
-		}, 3000);
+			void workspaceStore.refreshPorts({ fresh: true });
+		}, 2500);
 		return () => clearInterval(timer);
+	});
+
+	// Auto-reload the iframe when the previewed port finishes booting or restarts
+	// under a new PID so the user never stays stuck on a stale 502 error page.
+	$effect(() => {
+		const cur = activePortObj;
+		const shouldReload = shouldAutoReloadPreview(lastPortSnap, cur);
+		lastPortSnap = cur ? { port: cur.port, pid: cur.pid, httpOk: cur.http_ok } : null;
+		if (shouldReload) {
+			if (previewExpiresAt > 0 && Date.now() >= previewExpiresAt - 30_000) {
+				reloadNonce += 1;
+			}
+			iframeKey += 1;
+		}
+	});
+
+	// Re-mint an expired preview token automatically when returning to the tab.
+	$effect(() => {
+		if (typeof document === 'undefined') return;
+		const onVis = () => {
+			if (
+				document.visibilityState === 'visible' &&
+				previewUrl &&
+				previewExpiresAt > 0 &&
+				Date.now() >= previewExpiresAt - 30_000
+			) {
+				reloadNonce += 1;
+			}
+		};
+		document.addEventListener('visibilitychange', onVis);
+		return () => document.removeEventListener('visibilitychange', onVis);
 	});
 
 	async function wakeAndRetry(): Promise<void> {
@@ -332,11 +382,14 @@
 			.then((res) => {
 				if (cancelled) return;
 				previewUrl = res.url;
+				const parsedExp = res.expires_at ? Date.parse(res.expires_at) : NaN;
+				previewExpiresAt = Number.isFinite(parsedExp) ? parsedExp : 0;
 				mintLoading = false;
 			})
 			.catch((err) => {
 				if (cancelled) return;
 				previewUrl = null;
+				previewExpiresAt = 0;
 				mintError = err instanceof Error ? err.message : 'Preview unavailable';
 				mintLoading = false;
 			});
@@ -392,6 +445,9 @@
 						onclick={() => {
 							portMenuOpen = !portMenuOpen;
 							customPortError = '';
+							if (portMenuOpen) {
+								void workspaceStore.refreshPorts({ fresh: true });
+							}
 						}}
 					>
 						{#if activePortNum !== null}
@@ -777,6 +833,16 @@
 							onclick={() => void retryPreview()}
 						>
 							{refreshingPorts ? 'Checking…' : 'Retry'}
+						</button>
+						<button
+							type="button"
+							class="ws-tonal-btn ws-interactive"
+							onclick={() => {
+								forceLoadPort = activePortObj.port;
+								reloadPreview();
+							}}
+						>
+							Open anyway
 						</button>
 						<button
 							type="button"

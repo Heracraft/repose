@@ -3,6 +3,7 @@
 	import { resolve } from '$app/paths';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { setTheme, theme, type ThemeChoice } from '$lib/theme.svelte';
+	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import Icons from './Icons.svelte';
@@ -184,6 +185,18 @@
 			await workspaceStore.renameThread(trimmed, thread.machine, thread.id);
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Rename failed');
+		}
+	}
+
+	async function handleRegenerateTitle(): Promise<void> {
+		if (!thread) return;
+		const targetMachine = thread.machine;
+		const targetId = thread.id;
+		closeMenu();
+		try {
+			await workspaceStore.regenerateThreadTitle(targetMachine, targetId);
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Could not regenerate title');
 		}
 	}
 
@@ -388,6 +401,19 @@
 						<Icons name="edit" size={16} />
 						<span>Rename</span>
 					</button>
+					{#if (thread.turn_count ?? 0) > 0}
+						{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
+						<button
+							type="button"
+							role="menuitem"
+							class="mob-sheet-item ws-interactive"
+							disabled={regenerating}
+							onclick={() => void handleRegenerateTitle()}
+						>
+							<Icons name="refresh" size={16} />
+							<span>{regenerating ? 'Regenerating title…' : 'Regenerate title'}</span>
+						</button>
+					{/if}
 					<button type="button" role="menuitem" class="mob-sheet-item ws-interactive" onclick={togglePin}>
 						<Icons name="pin" size={16} />
 						<span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
@@ -482,6 +508,8 @@
 							<span class="ws-dot-err"></span>
 						{:else if machine.state === 'running'}
 							<span class="ws-dot-ok"></span>
+						{:else if isMachineTransitional(machine)}
+							<span class="ws-arc-spinner"></span>
 						{/if}
 						<span class="machine-slug ws-mono">{machine.slug}</span>
 						<span class="pill-chev"><Icons name="chevron-down" size={12} /></span>
@@ -660,6 +688,19 @@
 									<Icons name="edit" size={13} />
 									<span>Rename</span>
 								</button>
+								{#if (thread.turn_count ?? 0) > 0}
+									{@const regenerating = workspaceStore.isRegeneratingTitle(thread.machine, thread.id)}
+									<button
+										type="button"
+										role="menuitem"
+										class="menu-item ws-interactive"
+										disabled={regenerating}
+										onclick={() => void handleRegenerateTitle()}
+									>
+										<Icons name="refresh" size={13} />
+										<span>{regenerating ? 'Regenerating title…' : 'Regenerate title'}</span>
+									</button>
+								{/if}
 								<button
 									type="button"
 									role="menuitem"

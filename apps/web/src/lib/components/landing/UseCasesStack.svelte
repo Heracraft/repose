@@ -115,7 +115,7 @@
 	].map((b, i) => ({ ...b, at: 2 + 2 * i, left: b.ex > 180 }));
 	const FORMED = 2 + 2 * (BLOCKS.length - 1) + 3;
 	const nm = new Loop(FORMED + 10, 350);
-	const loops = [wh, pl, gr, nm];
+	const loops = [gr, wh, pl, nm];
 </script>
 
 {#snippet sandboxHead(x: number, y: number, w: number)}
@@ -123,15 +123,67 @@
 	<svg x={x + 10} y={y + 5} width="14" height="14" viewBox="0 0 24 24"
 		><path class="cloud" d={CLOUD} /></svg
 	>
-	<text class="hname" x={x + 29} y={y + 16.5}>your sandbox</text>
+	<text class="hname" x={x + 29} y={y + 16.5}>your machine</text>
 {/snippet}
 
 <div class="uc-band">
 	{#if head}{@render head()}{/if}
 	<div class="uc-grid" data-testid="use-cases-stack">
-		<!-- 1.1 Webhooks + Schedules -->
+		<!-- 1.1 Zero-trust scoped grants -->
 		<article class="uc-card">
-			<div class="stage" bind:this={stages[0]} use:wh.picture.frame>
+			<div class="stage" bind:this={stages[0]} use:gr.picture.frame>
+				<div class="sk" aria-hidden="true">
+					<span class="sk-av"
+						><svg viewBox="9 9 82 82"
+							><path
+								class="mother"
+								d="M42.7 53.3A23 23 0 1 1 53.3 42.7A5.6 5.6 0 0 0 54.3 49.2L49.2 54.3A5.6 5.6 0 0 0 42.7 53.3Z"
+							/><path
+								class="daughter"
+								d="M60.6 50.3A21 21 0 1 1 50.3 60.6A5.6 5.6 0 0 0 49.2 54.3L54.3 49.2A5.6 5.6 0 0 0 60.6 50.3Z"
+							/></svg
+						></span
+					>
+					<div class="sk-main">
+						<p class="sk-who"><b>repose</b><span class="sk-app">APP</span><span>10:42 AM</span></p>
+						<p class="sk-title">web-app · Claude asks</p>
+						<div class="sk-ask">
+							<span class="sk-cf"><ProviderIcon kind="cloudflare" size={26} /></span>
+							<span class="sk-what"><b>Cloudflare</b><code>dns:edit:repose.run</code></span>
+							<span class="sk-for">4 hours</span>
+						</div>
+						<div class="sk-act">
+							<span class="sk-btns" class:gone={granted}>
+								<span class="sk-btn" class:press={gr.step === 5}>Grant</span>
+								<span class="sk-btn">Deny</span>
+							</span>
+							<span class="sk-done" class:gone={!granted}>Granted until 2:42 PM</span>
+							<svg
+								class="cursor"
+								class:show={gr.step >= 2 && gr.step < 8}
+								class:at={gr.step >= 3 && gr.step < 8}
+								class:press={gr.step === 5}
+								viewBox="0 0 16 20"
+								width="16"
+								height="20"><path d="M1 1v15.5l4.2-3.9 2.6 6 2.6-1.1-2.6-5.9H14z" /></svg
+							>
+						</div>
+					</div>
+				</div>
+			</div>
+			<div class="uc-head">
+				<p class="label num"><span class="n">1.1 </span>Zero-trust grants</p>
+				<h3 class="item-title">Zero-trust access to your cloud</h3>
+				<p class="copy">
+					Agents request short-lived, scoped grants in Slack. Credentials for Cloudflare, AWS,
+					Grafana, and Coolify stay outside the machine.
+				</p>
+			</div>
+		</article>
+
+		<!-- 1.2 Webhooks + Schedules -->
+		<article class="uc-card">
+			<div class="stage" bind:this={stages[1]} use:wh.picture.frame>
 				<svg class="pic" viewBox="0 0 360 200" aria-hidden="true">
 					{#each SRC_Y as y (y)}<path class="w" d="M64 {y}C117 {y} 117 100 170 100" />{/each}
 					<path class="w lit" class:on={wh.step >= 3} pathLength="1" d="M64 100H170" />
@@ -191,17 +243,17 @@
 				</svg>
 			</div>
 			<div class="uc-head">
-				<p class="label num"><span class="n">1.1 </span>Webhooks + Schedules</p>
-				<h3 class="item-title">Run agents on webhook events</h3>
+				<p class="label num"><span class="n">1.2 </span>Webhooks + Schedules</p>
+				<h3 class="item-title">Wake agents on webhooks or schedules</h3>
 				<p class="copy">
-					GitHub, Stripe, Grafana, or anything else that sends one. The agent gets the payload.
+					GitHub, Stripe, Grafana, or a clock. The machine wakes, runs the prompt, and reports back.
 				</p>
 			</div>
 		</article>
 
-		<!-- 1.2 Permissionless -->
+		<!-- 1.3 Permissionless -->
 		<article class="uc-card">
-			<div class="stage" bind:this={stages[1]} use:pl.picture.frame>
+			<div class="stage" bind:this={stages[2]} use:pl.picture.frame>
 				<svg class="pic" viewBox="0 0 360 200" aria-hidden="true">
 					<path class="w" d="M224 100H264" />
 					<path class="w lit" class:on={pl.step >= 8} pathLength="1" d="M264 100H224" />
@@ -234,63 +286,10 @@
 				</svg>
 			</div>
 			<div class="uc-head">
-				<p class="label num"><span class="n">1.2 </span>Permissionless</p>
-				<h3 class="item-title">Let agents run permissionless</h3>
+				<p class="label num"><span class="n">1.3 </span>Permissionless</p>
+				<h3 class="item-title">Run permissionless with undo</h3>
 				<p class="copy">
-					Real Isolation via MicroVMs, if an Agent fucks up, rewind from a snapshot. Agents have
-					full access to the machine.
-				</p>
-			</div>
-		</article>
-
-		<!-- 1.3 Ephemeral Scoped grants -->
-		<article class="uc-card">
-			<div class="stage" bind:this={stages[2]} use:gr.picture.frame>
-				<div class="sk" aria-hidden="true">
-					<span class="sk-av"
-						><svg viewBox="9 9 82 82"
-							><path
-								class="mother"
-								d="M42.7 53.3A23 23 0 1 1 53.3 42.7A5.6 5.6 0 0 0 54.3 49.2L49.2 54.3A5.6 5.6 0 0 0 42.7 53.3Z"
-							/><path
-								class="daughter"
-								d="M60.6 50.3A21 21 0 1 1 50.3 60.6A5.6 5.6 0 0 0 49.2 54.3L54.3 49.2A5.6 5.6 0 0 0 60.6 50.3Z"
-							/></svg
-						></span
-					>
-					<div class="sk-main">
-						<p class="sk-who"><b>repose</b><span class="sk-app">APP</span><span>10:42 AM</span></p>
-						<p class="sk-title">web-app · Claude asks</p>
-						<div class="sk-ask">
-							<span class="sk-cf"><ProviderIcon kind="cloudflare" size={26} /></span>
-							<span class="sk-what"><b>Cloudflare</b><code>dns:edit:repose.run</code></span>
-							<span class="sk-for">4 hours</span>
-						</div>
-						<div class="sk-act">
-							<span class="sk-btns" class:gone={granted}>
-								<span class="sk-btn" class:press={gr.step === 5}>Grant</span>
-								<span class="sk-btn">Deny</span>
-							</span>
-							<span class="sk-done" class:gone={!granted}>Granted until 2:42 PM</span>
-							<svg
-								class="cursor"
-								class:show={gr.step >= 2 && gr.step < 8}
-								class:at={gr.step >= 3 && gr.step < 8}
-								class:press={gr.step === 5}
-								viewBox="0 0 16 20"
-								width="16"
-								height="20"><path d="M1 1v15.5l4.2-3.9 2.6 6 2.6-1.1-2.6-5.9H14z" /></svg
-							>
-						</div>
-					</div>
-				</div>
-			</div>
-			<div class="uc-head">
-				<p class="label num"><span class="n">1.3 </span>Ephemeral Scoped grants</p>
-				<h3 class="item-title">Grant Agents access to sensitive providers securely</h3>
-				<p class="copy">
-					Agents get short-lived narrow scope access. Credentials live outside each machine where
-					possible.
+					Isolated Linux microVMs with snapshots. If an agent breaks the machine, rewind the disk.
 				</p>
 			</div>
 		</article>
@@ -340,11 +339,11 @@
 				</svg>
 			</div>
 			<div class="uc-head">
-				<p class="label num"><span class="n">1.4 </span>No migration needed</p>
-				<h3 class="item-title">Bring your existing setup Effortlessly.</h3>
+				<p class="label num"><span class="n">1.4 </span>Local workflow</p>
+				<h3 class="item-title">Bring your setup, localhost, and browser</h3>
 				<p class="copy">
-					On <code>repose run</code>, your skills, agent settings and other config is synced with
-					the new machine.
+					<code>repose run</code> syncs your repo, skills, and MCPs. Localhost ports open on your
+					laptop, and agents get an internal browser or an allowlisted bridge to yours.
 				</p>
 			</div>
 		</article>

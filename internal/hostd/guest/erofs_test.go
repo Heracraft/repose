@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
@@ -240,12 +241,21 @@ func TestStopStartAndResizeErofs(t *testing.T) {
 		t.Fatalf("start result %+v", st)
 	}
 	var replay *guestdv1.ApplyMenu
-	for _, c := range h.guestd(gid1).Calls() {
-		if c.Kind == "ApplyMenu" {
-			replay = c.Req.GetApplyMenu()
+	deadline := time.Now().Add(3 * time.Second)
+	for replay == nil {
+		for _, c := range h.guestd(gid1).Calls() {
+			if c.Kind == "ApplyMenu" {
+				replay = c.Req.GetApplyMenu()
+			}
+		}
+		if replay == nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("no ApplyMenu replay after start: %v", h.guestd(gid1).Kinds())
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	if replay == nil || !replay.ReplayAfterBaseUpgrade || len(replay.Menu.GetItems()) != 1 {
+	if !replay.ReplayAfterBaseUpgrade || len(replay.Menu.GetItems()) != 1 {
 		t.Fatalf("replay %+v", replay)
 	}
 	if h.guestd(gid1).MenuRuns() != 0 {
@@ -290,8 +300,12 @@ func TestStartBaseBumpFetchesRecordsAndReplays(t *testing.T) {
 		t.Fatalf("unit binds %v", props)
 	}
 	fg := h.guestd(gid1)
-	if fg.MenuRuns() != 1 || fg.BaseUpgraded() {
-		t.Fatalf("after the bump: menu runs %d, marker left %v", fg.MenuRuns(), fg.BaseUpgraded())
+	deadline := time.Now().Add(3 * time.Second)
+	for fg.MenuRuns() != 1 || fg.BaseUpgraded() {
+		if time.Now().After(deadline) {
+			t.Fatalf("after the bump: menu runs %d, marker left %v", fg.MenuRuns(), fg.BaseUpgraded())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	kinds := fg.Kinds()
 	if slices.Index(kinds, "SetupProject") > slices.Index(kinds, "ApplyMenu") {
@@ -517,5 +531,106 @@ func TestParkUnparkErofs(t *testing.T) {
 	res := fh.m.UnparkAll(context.Background())
 	if len(res) != 1 || res[0].OK || res[0].Reason != "base changed since the park" {
 		t.Fatalf("unpark %+v", res)
+	}
+}
+
+// StartGuest after a base upgrade transitions to running without waiting
+// for ApplyMenu, refuses PauseGuest with command_in_flight while the
+// background replay runs, and allows PauseGuest once replay ends
+// (DECISIONS I-2085).
+func TestStartDoesNotBlockOnSlowBaseUpgradeReplay(t *testing.T) {
+	h := newHarnessWith(t, func(c *Config) { c.PauseIdle = true }, nil)
+	h.mustOK(cmd(h.erofsCreate(gid1, "v1", menu("postgresql"))))
+	h.mustOK(cmd(&hostdv1.StopGuest{GuestId: gid1}))
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	h.gopts.OnApplyMenu = func(ctx context.Context, r *guestdv1.ApplyMenu) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	// StartGuest must return StateRunning while ApplyMenu is still held on release.
+	startDone := make(chan *hostdv1.Result, 1)
+	go func() {
+		startDone <- h.run(cmd(&hostdv1.StartGuest{GuestId: gid1, BaseImage: h.baseImage("v2")}))
+	}()
+	select {
+	case res := <-startDone:
+		if !res.Ok || res.GetStart().GetBootedBaseVersion() != "v2" {
+			t.Fatalf("start result: %+v", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartGuest blocked on slow ApplyMenu during base upgrade")
+	}
+	if st := h.guest(gid1).State; st != StateRunning {
+		t.Fatalf("guest state %s, want running while replay runs", st)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("background replay did not start")
+	}
+
+	// While the background replay is running, PauseGuest must refuse with command_in_flight.
+	pr := h.mustOK(cmd(&hostdv1.PauseGuest{GuestId: gid1, Reason: PauseReasonIdle})).GetPause()
+	if pr.GetPaused() || pr.GetWhyNot() != whyCommandInFlight {
+		t.Fatalf("pause during replay: %+v, want refused (%s)", pr, whyCommandInFlight)
+	}
+
+	// Release replay, wait for it to finish, then PauseGuest succeeds.
+	close(release)
+	fg := h.guestd(gid1)
+	deadline := time.Now().Add(3 * time.Second)
+	for fg.MenuRuns() != 1 || fg.BaseUpgraded() {
+		if time.Now().After(deadline) {
+			t.Fatalf("replay did not finish: runs=%d baseUpgraded=%v", fg.MenuRuns(), fg.BaseUpgraded())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		pr = h.mustOK(cmd(&hostdv1.PauseGuest{GuestId: gid1, Reason: PauseReasonIdle})).GetPause()
+		if pr.GetPaused() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pause after replay finished: %+v", pr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// CreateGuest with menu items streams guestd's progress as BuildLog and
+// logs base_fetch_ms and menu_ms in "boot timings" (DECISIONS I-2085).
+func TestCreateWithMenuStreamsBuildLogAndLogsMenuMs(t *testing.T) {
+	h := newHarness(t, nil)
+	c := cmd(h.erofsCreate(gid1, "v1", menu("redis", "awscli")))
+	h.mustOK(c)
+	h.rec.mu.Lock()
+	lines := slices.Clone(h.rec.logSeq[c.CommandId])
+	h.rec.mu.Unlock()
+	if strings.Join(lines, "|") != "1 installing redis|2 installing awscli" {
+		t.Fatalf("create build log %v", lines)
+	}
+	timings := logLines(t, h, "boot timings")
+	if len(timings) != 1 {
+		t.Fatalf("%d boot timings lines", len(timings))
+	}
+	for _, k := range []string{"base_fetch_ms", "menu_ms"} {
+		if _, ok := timings[0][k]; !ok {
+			t.Fatalf("boot timings lacks %s: %v", k, timings[0])
+		}
 	}
 }

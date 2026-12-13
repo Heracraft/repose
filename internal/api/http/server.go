@@ -549,16 +549,17 @@ func (w *statusWriter) Unwrap() http.ResponseWriter {
 }
 
 // corsAllowedHeaders and corsAllowedMethods cover every header and verb the
-// dashboard and CLI send from a browser (I-79): the SSE log route is a GET
-// with no custom headers, so it needs no preflight at all, and every other
-// route sends at most a bearer token and a JSON body.
-const corsAllowedHeaders = "Authorization, Content-Type"
+// dashboard and CLI send from a browser (I-79, I-2107): bearer auth, JSON,
+// conditional ETag/mtime validation, and Range requests for workspace file
+// previews.
+const corsAllowedHeaders = "Authorization, Content-Type, If-None-Match, If-Modified-Since, Range"
 const corsAllowedMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
 
 // corsExposedHeaders are the answer headers the dashboard reads: the events
-// count (I-662) and the request id its error lines quote. Without this a
-// cross-origin fetch sees neither.
-const corsExposedHeaders = "Repose-Event-Count, X-Request-Id"
+// count (I-662), the request id its error lines quote, and ETag/download/range
+// metadata for workspace file previews (I-2107). Without this a cross-origin
+// fetch sees none of them.
+const corsExposedHeaders = "Repose-Event-Count, X-Request-Id, ETag, Content-Disposition, Accept-Ranges, Content-Range"
 
 func (s *Server) wrap(mux *http.ServeMux, component string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
