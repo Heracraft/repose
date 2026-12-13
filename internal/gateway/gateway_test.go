@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -361,7 +362,31 @@ func TestAuthRefusals(t *testing.T) {
 	expired := h.userCert(t, key, []string{h.project.ID}, -30*time.Minute)
 	revokedCert := h.userCert(t, key, []string{h.project.ID}, time.Hour)
 	h.gw.Revoke(revokedCert.PublicKey().(*ssh.Certificate).Serial)
-	noPrincipals := h.userCert(t, key, nil, time.Hour)
+	// x/crypto/ssh v0.60.0+ refuses empty ValidPrincipals in SignCert, so sign
+	// the raw cert payload directly to keep testing the gateway's own refusal.
+	noPrincipalsCert := &ssh.Certificate{
+		Nonce:        make([]byte, 32),
+		Key:          key.PublicKey(),
+		Serial:       999999,
+		CertType:     ssh.UserCert,
+		KeyId:        fakeapi.CannedUser.ID + ":" + fakeapi.CannedUser.Handle,
+		ValidAfter:   uint64(time.Now().Add(-time.Minute).Unix()),
+		ValidBefore:  uint64(time.Now().Add(time.Hour).Unix()),
+		SignatureKey: h.ca.User.Signer.PublicKey(),
+	}
+	if _, err := io.ReadFull(rand.Reader, noPrincipalsCert.Nonce); err != nil {
+		t.Fatal(err)
+	}
+	rawForSign := noPrincipalsCert.Marshal()
+	sig, err := h.ca.User.Signer.Sign(rand.Reader, rawForSign[:len(rawForSign)-4])
+	if err != nil {
+		t.Fatal(err)
+	}
+	noPrincipalsCert.Signature = sig
+	noPrincipals, err := ssh.NewCertSigner(noPrincipalsCert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cases := []struct {
 		name   string
