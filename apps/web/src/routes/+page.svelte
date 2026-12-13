@@ -129,14 +129,14 @@
 				</p>
 				<div class="lh-act">
 					<div class="hero-btns">
-						{@render authAction('Start a free week', 'Open the dashboard', '/billing')}
+						{@render authAction('Get started', 'Open the dashboard')}
 						<CopyButton text={INSTALL_COMMAND} label="Copy install command" size="lg" />
 					</div>
 
 					<p class="hero-meta">
 						<span class="nw">{solo.trialDays} days free on cloud</span>
 						<span class="sep" aria-hidden="true">·</span>
-						<a class="meta-link nw" href="#pricing">14 days free on your own host</a>
+						<a class="meta-link nw" href="#pricing">14 days free on your own host (no card)</a>
 						<span class="sep" aria-hidden="true">·</span>
 						<!-- eslint-disable svelte/no-navigation-without-resolve -- external GitHub URL (lib/links) -->
 						<a class="meta-link nw" href={SOURCE_URL} target="_blank" rel="noreferrer">Apache 2.0</a
@@ -310,7 +310,7 @@
 			{/each}
 		</ol>
 		<div class="start-cta">
-			{@render authAction('Start a free week', 'Open the dashboard', '/billing')}
+			{@render authAction('Get started', 'Open the dashboard')}
 		</div>
 	</section>
 </main>
