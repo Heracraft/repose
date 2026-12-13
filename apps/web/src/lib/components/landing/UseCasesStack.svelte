@@ -340,10 +340,10 @@
 			</div>
 			<div class="uc-head">
 				<p class="label num"><span class="n">1.4 </span>Local workflow</p>
-				<h3 class="item-title">Bring your setup, localhost, and browser</h3>
+				<h3 class="item-title">Bring your existing setup</h3>
 				<p class="copy">
 					<code>repose run</code> syncs your repo, skills, and MCPs. Localhost ports open on your
-					laptop, and agents get an internal browser or an allowlisted bridge to yours.
+					laptop.
 				</p>
 			</div>
 		</article>

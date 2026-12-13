@@ -120,7 +120,7 @@
 		     whole from the app with a made-up account's data. -->
 		<div class="lh-head">
 			<h1 class="hk-h1 lh-title" id="hero-h">
-				Dev environments <span class="muted">for any agent</span>
+				Zero-trust dev environments <span class="muted">for any agent</span>
 			</h1>
 			<div class="lh-row">
 				<p class="hk-lead lh-lead">
