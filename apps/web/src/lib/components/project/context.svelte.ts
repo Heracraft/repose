@@ -134,7 +134,7 @@ export class ProjectState {
 	/** A project that is gone may be one the user destroyed: "Recently destroyed" says when. */
 	async #findDestroyed() {
 		try {
-			const gone = (await listDestroyed()).find((d) => d.id === this.id);
+			const gone = (await listDestroyed()).find((d) => d.id === this.id || d.slug === this.id);
 			if (!gone) return;
 			const live = await listProjects().catch(() => []);
 			this.goneName = defaultRestoreName(
@@ -159,6 +159,9 @@ export class ProjectState {
 				try {
 					const op = await getOp(projectId, opId);
 					if (op.state === 'done') {
+						if (op.result?.warning?.message) {
+							toast.warning(op.result.warning.message);
+						}
 						onDone();
 						finish(true);
 						return true;

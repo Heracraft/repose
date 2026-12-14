@@ -4,6 +4,7 @@ import {
 	DESTROYED_STEP,
 	defaultRestoreName,
 	moreToShow,
+	notRestoredText,
 	timeLeft
 } from './destroyed';
 import type { DestroyedProject } from './api/types';
@@ -68,5 +69,17 @@ describe('moreToShow', () => {
 	it('is zero when every row is shown', () => {
 		expect(moreToShow(10, 10)).toBe(0);
 		expect(moreToShow(10, 3)).toBe(0);
+	});
+});
+
+describe('notRestoredText (I-2032, ENG-448)', () => {
+	it('names secrets and triggers left behind', () => {
+		const both = notRestoredText({ secrets: ['API_KEY', 'DB_URL'], triggers: ['nightly'] });
+		expect(both).toContain('API_KEY, DB_URL');
+		expect(both).toContain('nightly');
+		expect(notRestoredText({ secrets: ['FOO'], triggers: [] })).toContain('FOO');
+		expect(notRestoredText({ secrets: [], triggers: ['t1', 't2'] })).toContain('t1, t2');
+		expect(notRestoredText({ secrets: [], triggers: [] })).toBe('');
+		expect(notRestoredText(undefined)).toBe('');
 	});
 });

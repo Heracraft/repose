@@ -192,7 +192,7 @@
 		</div>
 
 		<div class="approval-actions">
-			{#if approval.kind === 'connector_grant'}
+			{#if approval.kind === 'connector_grant' && !approval.fixed_duration}
 				<div class="dur-seg" role="group" aria-label="Access duration">
 					{#each durationOptions as d (d.seconds)}
 						<button
@@ -340,7 +340,7 @@
 		border: 1px solid var(--ws-approval-chip-border);
 		border-radius: var(--ws-radius-sm);
 		background: var(--ws-approval-chip-bg);
-		color: var(--ws-ink-2);
+		color: var(--ws-approval-chip-ink);
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		line-height: 1.35;
@@ -360,6 +360,7 @@
 		font-size: var(--ws-text-sm);
 		line-height: 18px;
 		color: var(--ws-ink-2);
+		overflow-wrap: anywhere;
 	}
 
 	.approval-cmd {
@@ -383,6 +384,7 @@
 		font-weight: 500;
 		line-height: 19px;
 		color: var(--ws-ink);
+		overflow-wrap: anywhere;
 	}
 
 	.approval-actions {
@@ -434,16 +436,18 @@
 	}
 
 	.act-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		gap: 8px;
-		height: 32px;
-		padding: 0 12px;
+		gap: 6px;
+		height: 28px;
+		padding: 0 11px;
 		border-radius: var(--ws-radius-sm);
 		font: inherit;
-		font-size: var(--ws-text-md);
+		font-size: var(--ws-text-sm);
 		font-weight: 500;
+		white-space: nowrap;
 		cursor: pointer;
 	}
 	.act-btn:disabled {
@@ -452,22 +456,24 @@
 	}
 
 	.act-btn--secondary {
-		border: 1px solid transparent;
-		background: transparent;
-		color: var(--ws-ink-2);
+		border: 1px solid var(--ws-approval-secondary-border);
+		background: var(--ws-approval-secondary-bg);
+		color: var(--ws-approval-secondary-ink);
 	}
 	.act-btn--secondary:hover:not(:disabled) {
-		background: var(--ws-hover-canvas);
+		border-color: var(--ws-border-hover);
+		background: var(--ws-approval-secondary-bg-hover);
 		color: var(--ws-ink);
 	}
 
 	.act-btn--primary {
-		border: 1px solid transparent;
-		background: var(--hk-invert-bg);
-		color: var(--hk-invert-text);
+		border: 1px solid var(--ws-approval-primary-border);
+		background: var(--ws-approval-primary-bg);
+		color: var(--ws-approval-primary-ink);
+		box-shadow: var(--ws-approval-primary-shadow);
 	}
 	.act-btn--primary:hover:not(:disabled) {
-		opacity: 0.9;
+		background: var(--ws-approval-primary-bg-hover);
 	}
 
 	.act-btn--link {
@@ -475,13 +481,13 @@
 	}
 
 	.act-btn--outline {
-		border: 1px solid var(--ws-border-strong);
-		background: var(--ws-elevated-bg);
+		border: 1px solid var(--ws-approval-secondary-border);
+		background: var(--ws-approval-secondary-bg);
 		color: var(--ws-ink);
 	}
 	.act-btn--outline:hover:not(:disabled) {
 		border-color: var(--ws-border-hover);
-		background: var(--ws-hover-canvas);
+		background: var(--ws-approval-secondary-bg-hover);
 	}
 
 	.settled-cmd {
@@ -496,8 +502,8 @@
 		border: 0;
 		border-radius: 4px;
 		padding: 0 5px;
-		background: color-mix(in srgb, var(--hk-invert-text) 14%, transparent);
-		color: var(--hk-invert-text);
+		background: var(--ws-approval-kbd-bg);
+		color: var(--ws-approval-kbd-ink);
 	}
 
 	/* Compact inline status chip for resolved approvals */
@@ -548,19 +554,26 @@
 			padding: 0 12px;
 		}
 		.action-btns {
-			display: grid;
-			grid-template-columns: 1fr 1fr;
+			display: flex;
+			flex-wrap: wrap;
+			justify-content: flex-end;
 			width: 100%;
 			margin-left: 0;
-		}
-		.action-btns.is-tool-exec .act-btn--session {
-			grid-column: 1 / -1;
+			gap: 8px;
 		}
 		.act-btn {
-			min-height: 44px;
-			min-width: 44px;
-			height: 44px;
-			padding: 0 16px;
+			min-height: 32px;
+			height: 32px;
+			padding: 0 12px;
+			font-size: var(--ws-text-sm);
+		}
+		.act-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0;
+		}
+		.act-btn :global(.ws-kbd) {
+			display: none;
 		}
 	}
 </style>

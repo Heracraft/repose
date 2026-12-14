@@ -919,28 +919,40 @@ func (i *Ingest) OnEvent(ctx context.Context, hostID uuid.UUID, ev *hostdv1.Even
 		// The audit row 14 §5 requires for every operator SSH login
 		// (I-140). The host re-sends an event whose ack was lost, so the
 		// host event id in the detail is what keeps it to one row.
+		// Actor is always the authenticated host identity, never the
+		// host-reported key_id or fingerprint, so a compromised owned host
+		// cannot forge arbitrary audit actors (ENG-320).
 		ol := e.OperatorLogin
-		var dup bool
-		if err := i.pool.QueryRow(ctx, "select exists(select 1 from audit_log where action = 'operator_login' and detail->>'host_event_id' = $1)", ev.EventId).Scan(&dup); err != nil {
-			i.log.Error("operator login lookup", "event", "operator_login", "err", err.Error())
-			return false
-		}
-		if dup {
-			return true
-		}
-		actor := "operator"
-		switch {
-		case ol.KeyId != "":
-			actor = ol.KeyId
-		case ol.KeyFingerprint != "":
-			actor = "operator:key:" + ol.KeyFingerprint
-		}
+		actor := "host:" + hostID.String()
 		detail := map[string]any{"pam_type": ol.PamType, "user_present": ol.UserPresent, "key_id": ol.KeyId, "serial": ol.Serial, "key_fingerprint": ol.KeyFingerprint, "host_event_id": ev.EventId, "ts": ts.UTC().Format(time.RFC3339)}
-		if _, err := store.Audit(ctx, i.pool, actor, "operator_login", hostID.String(), detail); err != nil {
+		inserted := false
+		err := db.InTx(ctx, i.pool, func(tx db.Tx) error {
+			// Serialize concurrent duplicate deliveries of the same
+			// (hostID, host_event_id) within the transaction so check+insert
+			// is atomic without requiring a new unique index migration.
+			if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock(hashtextextended('operator_login:' || $1 || ':' || $2, 0))", hostID.String(), ev.EventId); err != nil {
+				return err
+			}
+			var dup bool
+			if err := tx.QueryRow(ctx, "select exists(select 1 from audit_log where action = 'operator_login' and target = $1 and detail->>'host_event_id' = $2)", hostID.String(), ev.EventId).Scan(&dup); err != nil {
+				return err
+			}
+			if dup {
+				return nil
+			}
+			if _, err := store.Audit(ctx, tx, actor, "operator_login", hostID.String(), detail); err != nil {
+				return err
+			}
+			inserted = true
+			return nil
+		})
+		if err != nil {
 			i.log.Error("operator login audit insert", "event", "operator_login", "err", err.Error())
 			return false
 		}
-		i.log.Log(ctx, slog.Level(2), "operator login", "event", "operator_login", "host_id", hostID.String(), "key_id", ol.KeyId, "cert_serial", ol.Serial)
+		if inserted {
+			i.log.Log(ctx, slog.Level(2), "operator login", "event", "operator_login", "host_id", hostID.String(), "key_id", ol.KeyId, "cert_serial", ol.Serial)
+		}
 		return true
 	}
 	return true

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -317,10 +318,10 @@ func (s *Server) GetGitDiff(ctx context.Context, machine, requestedWorktree, rel
 	resp.NewContent = string(newBytes)
 	resp.Truncated = oldTrunc || newTrunc
 
-	unified, err := runGit(ctx, target, diffArgs...)
+	unified, diffTrunc, err := runGitCapped(ctx, target, maxDiffContentBytes, diffArgs...)
 	if err == nil && strings.TrimSpace(unified) != "" {
-		if len(unified) > maxDiffContentBytes {
-			unified = unified[:maxDiffContentBytes] + "\n... (truncated)\n"
+		if diffTrunc {
+			unified += "\n... (truncated)\n"
 			resp.Truncated = true
 		}
 		resp.Unified = unified
@@ -817,6 +818,29 @@ func demoFilesForMachine(machine string) []string {
 
 // ---------- Git Helpers ----------
 
+func runGitCapped(ctx context.Context, dir string, maxBytes int, args ...string) (string, bool, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	var out, stderr bytes.Buffer
+	cmd.Stdout = &cappedBuffer{buf: &out, max: maxBytes + 1}
+	cmd.Stderr = &cappedBuffer{buf: &stderr, max: 8192}
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		verb := "git"
+		if len(args) > 0 {
+			verb = args[0]
+		}
+		return "", false, fmt.Errorf("git %s: %s", verb, msg)
+	}
+	b := out.Bytes()
+	if len(b) > maxBytes {
+		return string(trimUTF8Bytes(b[:maxBytes])), true, nil
+	}
+	return string(b), false, nil
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	var out, stderr bytes.Buffer
@@ -933,12 +957,26 @@ func readFileCapped(path string, maxBytes int) ([]byte, bool) {
 		return nil, false
 	}
 	defer func() { _ = f.Close() }()
-	buf := make([]byte, maxBytes+1)
-	n, _ := f.Read(buf)
-	if n > maxBytes {
-		return buf[:maxBytes], true
+	// Size the initial buffer from Stat() (capped to maxBytes+1) instead of
+	// allocating maxBytes+1 upfront for every tiny untracked file.
+	initCap := 4096
+	if info, serr := f.Stat(); serr == nil && info.Size() >= 0 {
+		sz := int(info.Size()) + 1
+		if sz > maxBytes+1 {
+			sz = maxBytes + 1
+		}
+		if sz > 0 {
+			initCap = sz
+		}
 	}
-	return buf[:n], false
+	var buf bytes.Buffer
+	buf.Grow(initCap)
+	_, _ = buf.ReadFrom(io.LimitReader(f, int64(maxBytes)+1))
+	b := buf.Bytes()
+	if len(b) > maxBytes {
+		return b[:maxBytes], true
+	}
+	return b, false
 }
 
 func isBinaryBytes(b []byte) bool {

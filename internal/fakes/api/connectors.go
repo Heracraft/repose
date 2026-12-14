@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -213,6 +214,7 @@ func (f *Fake) registerConnectors() {
 	f.handle("DELETE /v1/projects/{id}/connector-grants/{grant_id}", f.deleteProjectGrant)
 	f.handle("GET /v1/connectors/github/install-url", f.githubInstallURL)
 	f.handle("POST /v1/connectors/github/setup", f.githubSetup)
+	f.handle("GET /v1/connectors/github/repos", f.githubRepos)
 }
 
 type fakeKind struct {
@@ -928,8 +930,141 @@ func (f *Fake) closeGrantQuestions(connectorID string, match func(projectID stri
 
 // FakeRepo is one repository of a GitHub connector.
 type FakeRepo struct {
-	Name string `json:"name"`
-	Push bool   `json:"push"`
+	Name    string `json:"name"`
+	Push    bool   `json:"push"`
+	Private bool   `json:"private,omitempty"`
+}
+
+func (f *Fake) githubRepos(w http.ResponseWriter, r *http.Request) *apiError {
+	u := userFrom(r)
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	perPage, _ := strconv.Atoi(q.Get("per_page"))
+	if perPage <= 0 {
+		perPage = 50
+	}
+	if perPage > 100 {
+		perPage = 100
+	}
+	needle := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	refreshVal := strings.ToLower(strings.TrimSpace(q.Get("refresh")))
+	refresh := refreshVal == "1" || refreshVal == "true"
+
+	type repoItem struct {
+		Name      string `json:"name"`
+		Owner     string `json:"owner"`
+		Repo      string `json:"repo"`
+		Private   bool   `json:"private"`
+		Push      bool   `json:"push"`
+		Connector string `json:"connector"`
+	}
+
+	if f.cstate().disabled[u.ID] {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"connected":    false,
+			"automatic":    !u.GhAutomaticOff,
+			"mode":         u.GhMode,
+			"accounts":     []string{},
+			"repositories": []repoItem{},
+			"total":        0,
+			"page":         page,
+			"per_page":     perPage,
+			"has_more":     false,
+		})
+		return nil
+	}
+
+	var conns []*FakeConnector
+	for _, c := range f.cstate().byUser[u.ID] {
+		if c.Kind == string(cn.KindGitHub) {
+			conns = append(conns, c)
+		}
+	}
+	if len(conns) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"connected":    false,
+			"automatic":    !u.GhAutomaticOff,
+			"mode":         u.GhMode,
+			"accounts":     []string{},
+			"repositories": []repoItem{},
+			"total":        0,
+			"page":         page,
+			"per_page":     perPage,
+			"has_more":     false,
+		})
+		return nil
+	}
+
+	accounts := []string{}
+	seenAcct := map[string]bool{}
+	byKey := map[string]repoItem{}
+	active := 0
+	for _, c := range conns {
+		if c.Status == cn.StatusBroken {
+			continue
+		}
+		active++
+		if acct := c.Inputs["account"]; acct != "" && !seenAcct[strings.ToLower(acct)] {
+			seenAcct[strings.ToLower(acct)] = true
+			accounts = append(accounts, acct)
+		}
+		for _, rp := range c.Repositories {
+			owner, repo, _ := strings.Cut(rp.Name, "/")
+			key := strings.ToLower(rp.Name)
+			byKey[key] = repoItem{
+				Name:      rp.Name,
+				Owner:     owner,
+				Repo:      repo,
+				Private:   rp.Private,
+				Push:      rp.Push,
+				Connector: c.Name,
+			}
+		}
+	}
+
+	filtered := make([]repoItem, 0, len(byKey))
+	for _, item := range byKey {
+		if needle != "" && !strings.Contains(strings.ToLower(item.Name), needle) {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		return strings.ToLower(filtered[i].Name) < strings.ToLower(filtered[j].Name)
+	})
+	total := len(filtered)
+	start := total
+	if page-1 <= total/perPage {
+		start = (page - 1) * perPage
+	}
+	if start > total {
+		start = total
+	}
+	end := min(start+perPage, total)
+	slice := make([]repoItem, end-start)
+	copy(slice, filtered[start:end])
+
+	res := map[string]any{
+		"connected":    true,
+		"automatic":    !u.GhAutomaticOff,
+		"mode":         u.GhMode,
+		"accounts":     accounts,
+		"repositories": slice,
+		"total":        total,
+		"page":         page,
+		"per_page":     perPage,
+		"has_more":     end < total,
+	}
+	if active == 0 {
+		res["broken"] = true
+	} else if refresh {
+		res["refreshed"] = true
+	}
+	writeJSON(w, http.StatusOK, res)
+	return nil
 }
 
 // lesserToken mirrors the proxy's permission check: a token starting

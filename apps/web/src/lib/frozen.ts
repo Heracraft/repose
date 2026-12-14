@@ -29,3 +29,25 @@ export function frozenSince(p: Rest): string | undefined {
 export function pausedSince(p: Rest): string | undefined {
 	return restTier(p) === 'paused' ? restingSince(p) : undefined;
 }
+
+/**
+ * Why a machine resting paused past the freeze line stays paused (I-2022,
+ * ENG-448), in the CLI's plain words; '' for a frozen machine or any other.
+ */
+export function notFrozenText(p: Rest): string {
+	if (restTier(p) !== 'paused') return '';
+	switch (p.resting?.not_frozen) {
+		case 'webhook':
+			return 'Paused, not frozen: it has a webhook URL, so repose keeps it paused.';
+		case 'no_key':
+			return "Paused, not frozen: its host can't encrypt a saved memory, so repose keeps it paused.";
+		case 'too_large':
+			return 'Paused, not frozen: its memory takes over a minute to save on this host.';
+		case 'no_room':
+			return "Paused, not frozen: its host's disk has no room to save its memory.";
+		case 'failed':
+			return 'Paused, not frozen: saving its memory failed. Repose tries again every 10 minutes.';
+		default:
+			return '';
+	}
+}

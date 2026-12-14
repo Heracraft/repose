@@ -4,6 +4,7 @@ import { getAccessToken } from '$lib/auth.svelte';
 import {
 	createHostedMachine,
 	decideHostedControlPlaneQuestion,
+	decideHostedControlPlaneQuestionFallback,
 	fetchHostedFleet,
 	fetchHostedGovernance,
 	getCachedHostedBrowserWsUrl,
@@ -22,6 +23,7 @@ import { workspaceMode } from './mode.svelte';
 import type {
 	AgentKind,
 	AgentOption,
+	AgentRelayResponse,
 	ApprovalDecisionRequest,
 	ApprovalDecisionResponse,
 	AsideQuestionRequest,
@@ -30,18 +32,26 @@ import type {
 	BrowserTab,
 	BrowserTabActionRequest,
 	BrowserTabsResponse,
+	CheckpointDiffResponse,
+	CheckoutBranchRequest,
+	CheckoutBranchResponse,
 	CompactMutationResponse,
 	ConnectorGrant,
 	CreateMachineRequest,
 	CreateThreadRequest,
 	CreateTriggerRequest,
+	CreateWorktreeRequest,
+	CreateWorktreeResponse,
 	FireTriggerResponse,
 	FleetResponse,
 	ForkThreadRequest,
 	FsBreadcrumb,
 	FsResponse,
+	GitBranchesResponse,
 	GitCommitResponse,
 	GitDiffResponse,
+	GitShipRequest,
+	GitShipResponse,
 	GitStageAction,
 	GitState,
 	HealthResponse,
@@ -50,11 +60,19 @@ import type {
 	Machine,
 	MachineGovernance,
 	MachinePreferences,
+	MCPListResponse,
+	MCPMutationResponse,
+	MCPServerItem,
 	MCPServerStatus,
+	MCPUpsertRequest,
 	PendingApproval,
 	PreviewMintResponse,
 	QueuedMessage,
+	RelaySendRequest,
+	RelaySendResponse,
 	RerunTurnRequest,
+	RewindThreadRequest,
+	RewindThreadResponse,
 	ScreenshotCaptureRequest,
 	ScreenshotCaptureResponse,
 	SendMessageRequest,
@@ -62,6 +80,7 @@ import type {
 	Snapshot,
 	SseStatus,
 	TerminalWindow,
+	ThreadCheckpointsResponse,
 	ThreadDetail,
 	ThreadSummary,
 	ToolStep,
@@ -79,16 +98,61 @@ function coerceArray<T>(value: T[] | null | undefined): T[] {
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|avif|bmp|ico)$/i;
 const SVG_EXT_RE = /\.svgz?$/i;
 
+export function isEphemeralPreviewUrl(url?: string): boolean {
+	if (!url) return false;
+	const lower = url.trim().toLowerCase();
+	return lower.startsWith('data:') || lower.startsWith('blob:');
+}
+
+// Strip client-only preview state (data:/blob: URLs, data_url) before
+// sending attachment references to the guest. The guest resolves uploaded
+// attachments strictly by ID from AttachmentStore.
+export function toWireAttachments(atts?: AttachmentRef[]): AttachmentRef[] | undefined {
+	if (!atts || atts.length === 0) return undefined;
+	const wire: AttachmentRef[] = [];
+	for (const att of atts) {
+		const id = att.id?.trim();
+		if (id) {
+			wire.push({ id, name: att.name });
+			continue;
+		}
+		const safeUrl = att.url && !isEphemeralPreviewUrl(att.url) ? att.url : undefined;
+		const safePreview =
+			att.preview_url && !isEphemeralPreviewUrl(att.preview_url) ? att.preview_url : safeUrl;
+		wire.push({
+			id: att.id,
+			name: att.name,
+			kind: att.kind,
+			path: att.path,
+			mime: att.mime,
+			size: att.size ?? att.size_bytes,
+			size_bytes: att.size_bytes ?? att.size,
+			is_image: att.is_image,
+			url: safeUrl,
+			preview_url: safePreview,
+			width: att.width,
+			height: att.height
+		});
+	}
+	return wire;
+}
+
 export function normalizeAttachment(att: AttachmentRef): AttachmentRef {
-	const isSvg =
-		att.mime?.toLowerCase() === 'image/svg+xml' || SVG_EXT_RE.test(att.name ?? '');
+	const mimeLower = (att.mime ?? '').split(';')[0].trim().toLowerCase();
+	const isSvg = mimeLower === 'image/svg+xml' || SVG_EXT_RE.test(att.name ?? '');
 	const isImage =
 		!isSvg &&
 		(att.is_image ??
 			(att.kind === 'image' ||
-				Boolean(att.mime?.startsWith('image/')) ||
+				mimeLower.startsWith('image/') ||
 				IMAGE_EXT_RE.test(att.name ?? '')));
-	const previewUrl = att.preview_url || att.url || att.data_url;
+	const canonicalUrl =
+		att.url && !isEphemeralPreviewUrl(att.url)
+			? att.url
+			: att.preview_url && !isEphemeralPreviewUrl(att.preview_url)
+				? att.preview_url
+				: undefined;
+	const previewUrl = att.preview_url || canonicalUrl || att.data_url;
 	const size = att.size ?? att.size_bytes;
 	return {
 		...att,
@@ -96,7 +160,7 @@ export function normalizeAttachment(att: AttachmentRef): AttachmentRef {
 		is_image: isImage,
 		size,
 		size_bytes: size,
-		url: att.url || previewUrl,
+		url: canonicalUrl,
 		preview_url: previewUrl
 	};
 }
@@ -202,6 +266,7 @@ function normalizeAgentOption(agent: AgentOption): AgentOption {
 export class WorkspaceApiError extends Error {
 	readonly status: number;
 	readonly code?: string;
+	readonly hint?: string;
 	readonly pendingBaseVersion?: string | null;
 	readonly displayPath?: string;
 	readonly parentPath?: string;
@@ -213,6 +278,7 @@ export class WorkspaceApiError extends Error {
 		code?: string,
 		pendingBaseVersion?: string | null,
 		fsMeta?: {
+			hint?: string;
 			displayPath?: string;
 			parentPath?: string;
 			breadcrumbs?: FsBreadcrumb[];
@@ -222,6 +288,7 @@ export class WorkspaceApiError extends Error {
 		this.name = 'WorkspaceApiError';
 		this.status = status;
 		this.code = code;
+		this.hint = fsMeta?.hint;
 		this.pendingBaseVersion = pendingBaseVersion;
 		this.displayPath = fsMeta?.displayPath;
 		this.parentPath = fsMeta?.parentPath;
@@ -265,6 +332,7 @@ async function parseErrorResponse(res: Response): Promise<WorkspaceApiError> {
 	}
 	const parsed = parseWorkspaceErrorBody(res.status, data, text);
 	return new WorkspaceApiError(res.status, parsed.message, parsed.code, parsed.pendingBaseVersion, {
+		hint: parsed.hint,
 		displayPath: parsed.displayPath,
 		parentPath: parsed.parentPath,
 		breadcrumbs: parsed.breadcrumbs
@@ -338,30 +406,91 @@ async function machineRequest<T>(machine: string, path: string, init?: RequestIn
 	return localRequest<T>(path, init);
 }
 
-// ---------- Hosted Image Attachment Data-URL Hydration (CSP-safe: img-src 'self' data: https:) ----------
+// ---------- Hosted Image Attachment Preview Hydration (CSP-safe: img-src 'self' data: blob: https:) ----------
 
-const MAX_IMAGE_DATA_CACHE = 40;
-const MAX_HYDRATE_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_PREVIEW_CACHE = 80;
+const MAX_HYDRATE_BLOB_BYTES = 25 * 1024 * 1024;
+const MAX_HYDRATE_DATA_URL_BYTES = 5 * 1024 * 1024;
 const ALLOWED_HYDRATE_IMAGE_MIMES = new Set([
 	'image/png',
 	'image/jpeg',
 	'image/webp',
 	'image/gif'
 ]);
-const hostedImageDataCache = new Map<string, string>();
+const hostedImagePreviewCache = new Map<string, string>();
+const liveHostedBlobUrls = new Set<string>();
+const hostedImageHydrateInFlight = new Map<string, Promise<string | undefined>>();
 
-function setCachedImageDataUrl(key: string, dataUrl: string): void {
-	hostedImageDataCache.delete(key);
-	hostedImageDataCache.set(key, dataUrl);
-	while (hostedImageDataCache.size > MAX_IMAGE_DATA_CACHE) {
-		const oldest = hostedImageDataCache.keys().next().value;
-		if (!oldest) break;
-		hostedImageDataCache.delete(oldest);
+function canCreateObjectURL(): boolean {
+	return typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
+}
+
+function maxHostedHydrateBytes(): number {
+	return canCreateObjectURL() ? MAX_HYDRATE_BLOB_BYTES : MAX_HYDRATE_DATA_URL_BYTES;
+}
+
+function revokeBlobUrl(url?: string): void {
+	if (!url || !url.toLowerCase().startsWith('blob:')) return;
+	liveHostedBlobUrls.delete(url);
+	if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+		try {
+			URL.revokeObjectURL(url);
+		} catch {
+			// Best-effort cleanup.
+		}
 	}
 }
 
+export function isLiveHostedPreviewUrl(url?: string): boolean {
+	if (!url) return false;
+	const lower = url.trim().toLowerCase();
+	if (lower.startsWith('data:')) return true;
+	if (lower.startsWith('blob:')) return liveHostedBlobUrls.has(url);
+	return false;
+}
+
+export function clearHostedImagePreviewCacheForTest(): void {
+	for (const url of hostedImagePreviewCache.values()) {
+		revokeBlobUrl(url);
+	}
+	hostedImagePreviewCache.clear();
+	liveHostedBlobUrls.clear();
+	hostedImageHydrateInFlight.clear();
+}
+
+function setCachedImagePreviewUrl(key: string, previewUrl: string): string {
+	// If another concurrent caller already cached a live preview for this key,
+	// keep the existing URL (which may already be mounted in the DOM) and drop
+	// the newly minted duplicate instead of revoking a live DOM URL.
+	const existing = hostedImagePreviewCache.get(key);
+	if (existing && isLiveHostedPreviewUrl(existing)) {
+		if (existing !== previewUrl) {
+			revokeBlobUrl(previewUrl);
+		}
+		hostedImagePreviewCache.delete(key);
+		hostedImagePreviewCache.set(key, existing);
+		return existing;
+	}
+	if (existing && existing !== previewUrl) {
+		revokeBlobUrl(existing);
+	}
+	hostedImagePreviewCache.delete(key);
+	hostedImagePreviewCache.set(key, previewUrl);
+	if (previewUrl.toLowerCase().startsWith('blob:')) {
+		liveHostedBlobUrls.add(previewUrl);
+	}
+	while (hostedImagePreviewCache.size > MAX_IMAGE_PREVIEW_CACHE) {
+		const oldestKey = hostedImagePreviewCache.keys().next().value;
+		if (!oldestKey) break;
+		const oldestVal = hostedImagePreviewCache.get(oldestKey);
+		hostedImagePreviewCache.delete(oldestKey);
+		revokeBlobUrl(oldestVal);
+	}
+	return previewUrl;
+}
+
 function blobToDataUrl(blob: Blob): Promise<string | undefined> {
-	if (typeof FileReader === 'undefined' || blob.size > MAX_HYDRATE_IMAGE_BYTES) {
+	if (typeof FileReader === 'undefined' || blob.size > MAX_HYDRATE_DATA_URL_BYTES) {
 		return Promise.resolve(undefined);
 	}
 	return new Promise((resolve) => {
@@ -374,45 +503,113 @@ function blobToDataUrl(blob: Blob): Promise<string | undefined> {
 	});
 }
 
+async function blobToPreviewUrl(blob: Blob, safeMime?: string): Promise<string | undefined> {
+	if (canCreateObjectURL()) {
+		if (blob.size > MAX_HYDRATE_BLOB_BYTES) return undefined;
+		const typedBlob =
+			safeMime && blob.type !== safeMime && typeof blob.slice === 'function'
+				? blob.slice(0, blob.size, safeMime)
+				: blob;
+		try {
+			return URL.createObjectURL(typedBlob);
+		} catch {
+			// Fall through to FileReader fallback when createObjectURL is unavailable/fails.
+		}
+	}
+	return blobToDataUrl(blob);
+}
+
 function guestRelativeAttachmentPath(att: AttachmentRef): string | undefined {
 	const raw = att.url || att.preview_url || '';
 	if (!raw.startsWith('/api/v1/')) return undefined;
 	return raw.slice('/api/v1/'.length);
 }
 
+function hostedImageCacheKey(
+	projectId: string,
+	att: AttachmentRef,
+	fallbackName?: string
+): string | undefined {
+	const relPath = guestRelativeAttachmentPath(att);
+	const keySuffix = att.id?.trim() || relPath || fallbackName;
+	if (!keySuffix) return undefined;
+	return `${projectId}:${keySuffix}`;
+}
+
+export function getCachedHostedImagePreviewUrl(
+	machine: string,
+	att: AttachmentRef
+): string | undefined {
+	if (!workspaceMode.isHosted) return undefined;
+	const projectId = workspaceMode.projectIdForSlug(machine);
+	if (!projectId) return undefined;
+	const cacheKey = hostedImageCacheKey(projectId, att);
+	if (!cacheKey) return undefined;
+	const cached = hostedImagePreviewCache.get(cacheKey);
+	if (!cached || !isLiveHostedPreviewUrl(cached)) return undefined;
+	hostedImagePreviewCache.delete(cacheKey);
+	hostedImagePreviewCache.set(cacheKey, cached);
+	return cached;
+}
+
 async function hydrateHostedAttachment(machine: string, att: AttachmentRef): Promise<AttachmentRef> {
 	const norm = normalizeAttachment(att);
 	if (!workspaceMode.isHosted || !norm.is_image) return norm;
-	if (norm.preview_url?.startsWith('data:')) return norm;
+	if (isLiveHostedPreviewUrl(norm.preview_url)) return norm;
 
 	const relPath = guestRelativeAttachmentPath(norm);
 	const projectId = workspaceMode.projectIdForSlug(machine);
 	if (!relPath || !projectId) return norm;
 
-	const cacheKey = `${projectId}:${norm.id || relPath}`;
-	const cached = hostedImageDataCache.get(cacheKey);
-	if (cached) {
+	const cacheKey = hostedImageCacheKey(projectId, norm);
+	if (!cacheKey) return norm;
+
+	const cached = hostedImagePreviewCache.get(cacheKey);
+	if (cached && isLiveHostedPreviewUrl(cached)) {
+		hostedImagePreviewCache.delete(cacheKey);
+		hostedImagePreviewCache.set(cacheKey, cached);
 		return { ...norm, preview_url: cached };
 	}
 
-	try {
-		const token = await getAccessToken();
-		const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
-			headers: { Authorization: `Bearer ${token}` }
-		});
-		if (!res.ok) return norm;
-		const blob = await res.blob();
-		const mime = blob.type.split(';')[0].trim().toLowerCase();
-		if (!ALLOWED_HYDRATE_IMAGE_MIMES.has(mime)) {
-			return norm;
-		}
-		const dataUrl = await blobToDataUrl(blob);
-		if (!dataUrl) return norm;
-		setCachedImageDataUrl(cacheKey, dataUrl);
-		return { ...norm, preview_url: dataUrl };
-	} catch {
+	// Skip fetching images known to exceed the preview byte cap so huge images
+	// never waste tenant egress or RAM on repeated thread loads.
+	const declaredSize = norm.size_bytes ?? norm.size ?? 0;
+	if (declaredSize > maxHostedHydrateBytes()) {
 		return norm;
 	}
+
+	let inflight = hostedImageHydrateInFlight.get(cacheKey);
+	if (!inflight) {
+		inflight = (async () => {
+			try {
+				const token = await getAccessToken();
+				const res = await fetch(apiClient.workspaceApiUrl(projectId, relPath), {
+					headers: { Authorization: `Bearer ${token}` }
+				});
+				if (!res.ok) return undefined;
+				const blob = await res.blob();
+				const mime = blob.type.split(';')[0].trim().toLowerCase();
+				if (!ALLOWED_HYDRATE_IMAGE_MIMES.has(mime)) {
+					return undefined;
+				}
+				const previewUrl = await blobToPreviewUrl(blob, mime);
+				if (!previewUrl) return undefined;
+				return setCachedImagePreviewUrl(cacheKey, previewUrl);
+			} catch {
+				return undefined;
+			}
+		})();
+		hostedImageHydrateInFlight.set(cacheKey, inflight);
+		void inflight.finally(() => {
+			if (hostedImageHydrateInFlight.get(cacheKey) === inflight) {
+				hostedImageHydrateInFlight.delete(cacheKey);
+			}
+		});
+	}
+
+	const previewUrl = await inflight;
+	if (!previewUrl) return norm;
+	return { ...norm, preview_url: previewUrl };
 }
 
 async function hydrateHostedThreadDetail(
@@ -683,12 +880,16 @@ export async function createThread(
 	machine: string,
 	body: CreateThreadRequest
 ): Promise<{ thread: ThreadDetail }> {
+	const wireBody: CreateThreadRequest = {
+		...body,
+		attachments: toWireAttachments(body.attachments)
+	};
 	const res = await machineRequest<{ thread: ThreadDetail }>(
 		machine,
 		`/machines/${enc(machine)}/threads`,
 		{
 			method: 'POST',
-			body: JSON.stringify(body)
+			body: JSON.stringify(wireBody)
 		}
 	);
 	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
@@ -712,12 +913,16 @@ export async function sendMessage(
 	threadId: string,
 	body: SendMessageRequest
 ): Promise<ThreadMutationResult> {
+	const wireBody: SendMessageRequest = {
+		...body,
+		attachments: toWireAttachments(body.attachments)
+	};
 	const res = await machineRequest<unknown>(
 		machine,
 		`/machines/${enc(machine)}/threads/${enc(threadId)}/messages?view=delta`,
 		{
 			method: 'POST',
-			body: JSON.stringify(body)
+			body: JSON.stringify(wireBody)
 		}
 	);
 	return parseThreadMutationResponse(machine, res);
@@ -882,12 +1087,16 @@ export async function rerunTurn(
 	turnIndex: number,
 	body: RerunTurnRequest
 ): Promise<{ thread: ThreadDetail }> {
+	const wireBody: RerunTurnRequest = {
+		...body,
+		attachments: toWireAttachments(body.attachments)
+	};
 	const res = await machineRequest<{ thread?: ThreadDetail } | ThreadDetail>(
 		machine,
 		`/machines/${enc(machine)}/threads/${enc(threadId)}/turns/${turnIndex}/rerun`,
 		{
 			method: 'POST',
-			body: JSON.stringify(body)
+			body: JSON.stringify(wireBody)
 		}
 	);
 	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
@@ -916,13 +1125,19 @@ export async function uploadAttachment(
 	const norm = normalizeAttachment(att);
 
 	if (workspaceMode.isHosted && norm.is_image) {
-		const dataUrl = await blobToDataUrl(file);
-		if (dataUrl) {
-			const projectId = workspaceMode.projectIdForSlug(machine);
-			if (projectId) {
-				setCachedImageDataUrl(`${projectId}:${norm.id || norm.url || file.name}`, dataUrl);
+		if (file.size > maxHostedHydrateBytes()) {
+			return { attachment: norm };
+		}
+		// Prefer server-verified MIME over browser-supplied file.type.
+		const safeMime = (norm.mime || file.type || '').split(';')[0].trim().toLowerCase();
+		if (ALLOWED_HYDRATE_IMAGE_MIMES.has(safeMime)) {
+			const previewUrl = await blobToPreviewUrl(file, safeMime);
+			if (previewUrl) {
+				const projectId = workspaceMode.projectIdForSlug(machine);
+				const cacheKey = projectId ? hostedImageCacheKey(projectId, norm, file.name) : undefined;
+				const storedUrl = cacheKey ? setCachedImagePreviewUrl(cacheKey, previewUrl) : previewUrl;
+				return { attachment: { ...norm, preview_url: storedUrl } };
 			}
-			return { attachment: { ...norm, preview_url: dataUrl } };
 		}
 		return { attachment: await hydrateHostedAttachment(machine, norm) };
 	}
@@ -942,6 +1157,39 @@ export async function getAgents(
 		{ signal }
 	);
 	return { agents: coerceArray(res.agents).map(normalizeAgentOption) };
+}
+
+export async function getAgentRelay(
+	machine: string,
+	signal?: AbortSignal
+): Promise<AgentRelayResponse> {
+	const res = await machineRequest<AgentRelayResponse>(
+		machine,
+		`/machines/${enc(machine)}/agents/relay`,
+		{ signal }
+	);
+	return {
+		machine: res.machine || machine,
+		relay_available: Boolean(res.relay_available),
+		relay_enabled: Boolean(res.relay_enabled),
+		peers: coerceArray(res.peers),
+		messages: coerceArray(res.messages),
+		subagents: coerceArray(res.subagents)
+	};
+}
+
+export async function sendAgentRelay(
+	machine: string,
+	req: RelaySendRequest
+): Promise<RelaySendResponse> {
+	return machineRequest<RelaySendResponse>(
+		machine,
+		`/machines/${enc(machine)}/agents/relay/send`,
+		{
+			method: 'POST',
+			body: JSON.stringify(req)
+		}
+	);
 }
 
 export async function searchFiles(
@@ -1112,6 +1360,124 @@ export function commitGit(
 	body: { worktree: string; message: string }
 ): Promise<GitCommitResponse> {
 	return machineRequest<GitCommitResponse>(machine, `/machines/${enc(machine)}/git/commit`, {
+		method: 'POST',
+		body: JSON.stringify(body)
+	});
+}
+
+export async function listThreadCheckpoints(
+	machine: string,
+	threadId: string,
+	signal?: AbortSignal
+): Promise<ThreadCheckpointsResponse> {
+	const res = await machineRequest<ThreadCheckpointsResponse>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/checkpoints`,
+		{ signal }
+	);
+	return {
+		...res,
+		checkpoints: coerceArray(res.checkpoints).map((cp) => ({
+			...cp,
+			files: coerceArray(cp.files)
+		}))
+	};
+}
+
+export async function getCheckpointDiff(
+	machine: string,
+	threadId: string,
+	ordinal: number,
+	fromOrdinal?: number,
+	signal?: AbortSignal
+): Promise<CheckpointDiffResponse> {
+	const res = await machineRequest<CheckpointDiffResponse>(
+		machine,
+		withQuery(
+			`/machines/${enc(machine)}/threads/${enc(threadId)}/checkpoints/${ordinal}/diff`,
+			fromOrdinal !== undefined ? { from: String(fromOrdinal) } : undefined
+		),
+		{ signal }
+	);
+	return {
+		...res,
+		files: coerceArray(res.files)
+	};
+}
+
+export async function rewindThread(
+	machine: string,
+	threadId: string,
+	body: RewindThreadRequest
+): Promise<RewindThreadResponse> {
+	const res = await machineRequest<RewindThreadResponse>(
+		machine,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/rewind`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+	return {
+		...res,
+		thread: normalizeThreadDetail(res.thread),
+		attachments: Array.isArray(res.attachments)
+			? res.attachments.map(normalizeAttachment)
+			: undefined
+	};
+}
+
+export async function getGitBranches(
+	machine: string,
+	worktree?: string,
+	signal?: AbortSignal
+): Promise<GitBranchesResponse> {
+	const res = await machineRequest<GitBranchesResponse>(
+		machine,
+		withQuery(`/machines/${enc(machine)}/git/branches`, { worktree }),
+		{ signal }
+	);
+	return {
+		...res,
+		branches: coerceArray(res.branches),
+		worktrees: coerceArray(res.worktrees)
+	};
+}
+
+export async function createGitWorktree(
+	machine: string,
+	body: CreateWorktreeRequest
+): Promise<CreateWorktreeResponse> {
+	const res = await machineRequest<CreateWorktreeResponse>(
+		machine,
+		`/machines/${enc(machine)}/git/worktrees`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+	return {
+		...res,
+		worktrees: coerceArray(res.worktrees)
+	};
+}
+
+export function checkoutGitBranch(
+	machine: string,
+	body: CheckoutBranchRequest
+): Promise<CheckoutBranchResponse> {
+	return machineRequest<CheckoutBranchResponse>(
+		machine,
+		`/machines/${enc(machine)}/git/checkout`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+}
+
+export function shipGit(machine: string, body: GitShipRequest): Promise<GitShipResponse> {
+	return machineRequest<GitShipResponse>(machine, `/machines/${enc(machine)}/git/ship`, {
 		method: 'POST',
 		body: JSON.stringify(body)
 	});
@@ -1323,6 +1689,10 @@ export async function decideApproval(
 		if (question) {
 			return decideHostedControlPlaneQuestion(question, machine, body);
 		}
+		const fallback = await decideHostedControlPlaneQuestionFallback(machine, approvalId, body);
+		if (fallback) {
+			return fallback;
+		}
 	}
 	const res = await machineRequest<ApprovalDecisionResponse>(
 		machine,
@@ -1374,6 +1744,74 @@ export async function revokeGrant(machine: string, grantId: string): Promise<{ o
 	return localRequest<{ ok: boolean }>(`/machines/${enc(machine)}/grants/${enc(grantId)}`, {
 		method: 'DELETE'
 	});
+}
+
+// ---------- MCP Servers ----------
+
+function normalizeMCPServerItem(item: MCPServerItem): MCPServerItem {
+	return {
+		...item,
+		agents: coerceArray(item.agents),
+		args: item.args ? coerceArray(item.args) : undefined,
+		missing_secrets: item.missing_secrets ? coerceArray(item.missing_secrets) : undefined,
+		missing_commands: item.missing_commands ? coerceArray(item.missing_commands) : undefined
+	};
+}
+
+export async function getMachineMCPs(
+	machine: string,
+	signal?: AbortSignal
+): Promise<MCPListResponse> {
+	const res = await machineRequest<MCPListResponse>(
+		machine,
+		`/machines/${enc(machine)}/mcps`,
+		{ signal }
+	);
+	return {
+		...res,
+		agents: coerceArray(res.agents),
+		servers: coerceArray(res.servers).map(normalizeMCPServerItem),
+		available_secrets: coerceArray(res.available_secrets),
+		problems: res.problems ? coerceArray(res.problems) : undefined
+	};
+}
+
+export async function upsertMachineMCP(
+	machine: string,
+	body: MCPUpsertRequest
+): Promise<MCPMutationResponse> {
+	const res = await machineRequest<MCPMutationResponse>(
+		machine,
+		`/machines/${enc(machine)}/mcps`,
+		{
+			method: 'POST',
+			body: JSON.stringify(body)
+		}
+	);
+	return {
+		...res,
+		server: res.server ? normalizeMCPServerItem(res.server) : undefined,
+		servers: coerceArray(res.servers).map(normalizeMCPServerItem),
+		available_secrets: coerceArray(res.available_secrets),
+		warnings: res.warnings ? coerceArray(res.warnings) : undefined
+	};
+}
+
+export async function deleteMachineMCP(
+	machine: string,
+	name: string
+): Promise<MCPMutationResponse> {
+	const res = await machineRequest<MCPMutationResponse>(
+		machine,
+		`/machines/${enc(machine)}/mcps/${enc(name)}`,
+		{ method: 'DELETE' }
+	);
+	return {
+		...res,
+		servers: coerceArray(res.servers).map(normalizeMCPServerItem),
+		available_secrets: coerceArray(res.available_secrets),
+		warnings: res.warnings ? coerceArray(res.warnings) : undefined
+	};
 }
 
 export async function fireTrigger(
@@ -1630,11 +2068,15 @@ export function browserWsUrl(machine: string): string {
 const SSE_EVENT_TYPES: readonly WorkspaceEvent['type'][] = [
 	'fleet.updated',
 	'thread.updated',
+	'thread.deleted',
 	'thread.delta',
 	'approval.updated',
 	'governance.updated',
 	'git.updated',
-	'ports.updated'
+	'ports.updated',
+	'daemon.restarting',
+	'resync.required',
+	'relay.updated'
 ];
 
 export interface EventStreamHandlers {

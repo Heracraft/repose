@@ -49,34 +49,190 @@ export function isAnswerReturn(v: unknown): v is AnswerReturn {
 }
 
 /**
- * The dashboard's own pages: the five prefixes a signed-out visitor is
- * turned away from, and so the five a sign-in may come back to when the
- * browser remembered where it turned them away from (ENG-44). One
+ * A hosted pass link (`/try/<code>`, I-2111): a lowercase slug of 3-64
+ * characters and nothing else, so a signed-out visitor returns to the pass
+ * page after sign-in without opening an arbitrary redirect.
+ */
+export type TryReturn = `/try/${string}`;
+const TRY_RETURN = /^\/try\/[a-z0-9][a-z0-9-]{2,63}$/;
+
+/** Whether v is a {@link TryReturn}, whole. */
+export function isTryReturn(v: unknown): v is TryReturn {
+	return typeof v === 'string' && TRY_RETURN.test(v) && !v.endsWith('-');
+}
+
+/**
+ * The dashboard's own pages: the seven prefixes a signed-out visitor needs
+ * sign-in for, and so the seven a sign-in may come back to when the
+ * browser remembered where they opened (ENG-44, ENG-137, I-2330). One
  * definition, read by the layout's guard and by the return rule, so the
  * two cannot disagree about what a private page is.
  *
  * Safe as a return target by construction and not by trust: the pattern
- * is anchored and its second character is the start of one of five
+ * is anchored and its second character is the start of one of seven
  * words, so no value matching it can be `//evil.com` or anything but a
  * path of this site. It is never read from a URL -- `GET /signin` takes
  * its `?return=` from one and still matches whole paths against
  * {@link RETURN_PATHS} alone, because that is the query anyone can put
- * in a link. This one is only ever a pathname the browser itself was
- * just on.
+ * in a link. This one is only ever a URL the browser itself was just on.
  */
-const PRIVATE_PATH = /^\/(projects|questions|billing|settings|workspace)(\/|$)/;
+const PRIVATE_PATH = /^\/(projects|questions|billing|settings|workspace|hosts|connectors)(\/|$)/;
 
 /** Whether p is one of the dashboard's own pages. */
 export function isPrivatePath(p: string): boolean {
 	return PRIVATE_PATH.test(p);
 }
 
-/** Everywhere a completed sign-in may land. */
-export type SignInReturn = ReturnPath | typeof DEFAULT_RETURN | AnswerReturn;
+/**
+ * Whether v is a safe same-origin private return target (pathname with
+ * optional query and fragment, I-2330). Rejects scheme-relative URLs,
+ * backslashes, control characters, and `..` traversal segments.
+ */
+export function isPrivateReturn(v: unknown): v is string {
+	if (typeof v !== 'string' || !v.startsWith('/') || v.startsWith('//') || v.includes('\\')) {
+		return false;
+	}
+	if (/[\r\n\t\0]/.test(v)) return false;
+	try {
+		const parsed = new URL(v, 'https://repose.invalid');
+		if (parsed.origin !== 'https://repose.invalid') return false;
+		const rawPath = v.split(/[?#]/, 1)[0];
+		if (parsed.pathname !== rawPath) return false;
+		return isPrivatePath(parsed.pathname);
+	} catch {
+		return false;
+	}
+}
 
-/** The href for a return path: a fixed one through resolve, an answer link as it is. */
+/** Extracts the full safe private return target (path + query + hash) from a URL. */
+export function privateReturnOf(url: URL): string | undefined {
+	const candidate = `${url.pathname}${url.search}${url.hash}`;
+	return isPrivateReturn(candidate) ? candidate : undefined;
+}
+
+/**
+ * Target to return to for a signed-out visitor on a private route (ENG-137).
+ * Falls back to pathname alone when query/hash fails normalization (for
+ * example a backslash in the query string) so the route still proceeds.
+ */
+export function autoSignInTargetOf(url: URL): string | undefined {
+	const full = privateReturnOf(url);
+	if (full) return full;
+	return isPrivateReturn(url.pathname) ? url.pathname : undefined;
+}
+
+export type PrivateRouteDecision =
+	| { kind: 'public'; resetSuppressed: true }
+	| { kind: 'authenticated' }
+	| { kind: 'fallback'; target: string | undefined }
+	| { kind: 'redirect'; target: string };
+
+/**
+ * Decides what the root layout does for the current route and auth state
+ * (ENG-137, I-2330): public routes clear suppression, private routes while
+ * suppressed or unnormalizable show the plain Sign in fallback, and normal
+ * signed-out private visits start direct sign-in.
+ */
+export function privateRouteAction(opts: {
+	url: URL;
+	authenticated: boolean;
+	suppressed: boolean;
+}): PrivateRouteDecision {
+	if (!isPrivatePath(opts.url.pathname)) {
+		return { kind: 'public', resetSuppressed: true };
+	}
+	if (opts.authenticated) {
+		return { kind: 'authenticated' };
+	}
+	const target = autoSignInTargetOf(opts.url);
+	if (opts.suppressed || !target) {
+		return { kind: 'fallback', target };
+	}
+	return { kind: 'redirect', target };
+}
+
+/** Returns global sessionStorage, or null if absent or blocked by SecurityError. */
+export function safeSessionStorage(): Storage | null {
+	try {
+		return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+	} catch {
+		return null;
+	}
+}
+
+/** sessionStorage key holding timestamps of recent automatic sign-in redirects (I-2330). */
+export const AUTO_SIGNIN_KEY = 'repose-signin-attempts';
+/** Sliding window bounding automatic sign-in redirects on private routes (I-2330). */
+export const AUTO_SIGNIN_WINDOW_MS = 60_000;
+/** Minimum interval between consecutive automatic sign-in redirects (I-2330). */
+export const AUTO_SIGNIN_COOLDOWN_MS = 10_000;
+/** Maximum automatic sign-in redirects allowed inside AUTO_SIGNIN_WINDOW_MS (I-2330). */
+export const AUTO_SIGNIN_MAX = 2;
+
+function readAutoSignInAttempts(
+	storage: Pick<Storage, 'getItem'> | null | undefined,
+	now: number
+): number[] | undefined {
+	if (!storage) return undefined;
+	try {
+		const raw = storage.getItem(AUTO_SIGNIN_KEY);
+		if (!raw) return [];
+		const parsed: unknown = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return [];
+		return parsed.filter(
+			(t): t is number =>
+				typeof t === 'number' && Number.isFinite(t) && t <= now && now - t < AUTO_SIGNIN_WINDOW_MS
+		);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Whether another automatic sign-in redirect is safe to start without looping (I-2330). */
+export function canAutoSignIn(
+	storage: Pick<Storage, 'getItem'> | null | undefined,
+	now = Date.now()
+): boolean {
+	const recent = readAutoSignInAttempts(storage, now);
+	if (recent === undefined) return false;
+	if (recent.length >= AUTO_SIGNIN_MAX) return false;
+	const last = recent[recent.length - 1];
+	if (last !== undefined && now - last < AUTO_SIGNIN_COOLDOWN_MS) return false;
+	return true;
+}
+
+/** Records an automatic sign-in redirect attempt. Returns false if storage is unavailable (I-2330). */
+export function recordAutoSignIn(
+	storage: Pick<Storage, 'getItem' | 'setItem'> | null | undefined,
+	now = Date.now()
+): boolean {
+	const recent = readAutoSignInAttempts(storage, now);
+	if (!storage || recent === undefined) return false;
+	try {
+		recent.push(now);
+		storage.setItem(AUTO_SIGNIN_KEY, JSON.stringify(recent));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Clears recorded automatic sign-in attempts (after deliberate sign-out or manual Sign in). */
+export function clearAutoSignIn(storage: Pick<Storage, 'removeItem'> | null | undefined): void {
+	if (!storage) return;
+	try {
+		storage.removeItem(AUTO_SIGNIN_KEY);
+	} catch {
+		// Storage unavailable.
+	}
+}
+
+/** Everywhere a completed sign-in may land. */
+export type SignInReturn = ReturnPath | typeof DEFAULT_RETURN | AnswerReturn | TryReturn;
+
+/** The href for a return path: a fixed one through resolve, an answer or pass link as it is. */
 export function returnHref(r: SignInReturn): string {
-	if (isAnswerReturn(r)) return r;
+	if (isAnswerReturn(r) || isTryReturn(r)) return r;
 	if (r === '/workspace') return resolve('/(workspace)/workspace');
 	return resolve(r);
 }
@@ -115,7 +271,7 @@ export interface SignInFlow {
  * reader can see in this file.
  */
 export function safeReturnPath(raw: string | null | undefined): SignInReturn {
-	if (isAnswerReturn(raw)) return raw;
+	if (isAnswerReturn(raw) || isTryReturn(raw)) return raw;
 	return RETURN_PATHS.find((p) => p === raw) ?? DEFAULT_RETURN;
 }
 
@@ -124,7 +280,7 @@ export function safeReturnPath(raw: string | null | undefined): SignInReturn {
  * page at any depth; the query parameter is read back by `GET /signin`
  * through safeReturnPath above.
  */
-export function signinHref(returnTo?: ReturnPath | AnswerReturn): string {
+export function signinHref(returnTo?: ReturnPath | AnswerReturn | TryReturn): string {
 	const base = resolve('/signin');
 	return returnTo ? `${base}?${RETURN_PARAM}=${encodeURIComponent(returnTo)}` : base;
 }

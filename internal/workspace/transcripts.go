@@ -1898,17 +1898,98 @@ func isAutomatedSubagentPrompt(prompt string) bool {
 }
 
 func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
-	cut := maxBytes
+	suffix := "\n... (truncated)"
+	trimRight := false
+	if maxBytes <= 120 {
+		suffix = "..."
+		trimRight = true
+	}
+	if maxBytes <= len(suffix) {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut]
+	}
+	cut := maxBytes - len(suffix)
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	if maxBytes <= 120 {
-		return strings.TrimSpace(s[:cut]) + "..."
+	prefix := s[:cut]
+	if trimRight {
+		prefix = strings.TrimSpace(prefix)
 	}
-	return s[:cut] + "\n... (truncated)"
+	return prefix + suffix
+}
+
+// truncateInlineUTF8 bounds a single-line string (e.g. dropdown description or
+// title metadata) to at most maxBytes without ever inserting a newline.
+func truncateInlineUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	const suffix = "..."
+	if maxBytes <= len(suffix) {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut]
+	}
+	cut := maxBytes - len(suffix)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut]) + suffix
+}
+
+// truncateMiddleUTF8 bounds s to at most maxBytes while preserving both the
+// opening context (~35%) and closing context (~65%) so trailing conclusions
+// and questions survive condensation. Always returns valid UTF-8 for valid input.
+func truncateMiddleUTF8(s string, maxBytes int) string {
+	return truncateMiddleUTF8WithMarker(s, maxBytes, "\n[...]\n")
+}
+
+func truncateMiddleInlineUTF8(s string, maxBytes int) string {
+	return truncateMiddleUTF8WithMarker(s, maxBytes, " ... ")
+}
+
+func truncateMiddleUTF8WithMarker(s string, maxBytes int, marker string) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= len(marker)+16 {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut]
+	}
+	avail := maxBytes - len(marker)
+	headBudget := avail * 35 / 100
+	tailBudget := avail - headBudget
+
+	headCut := headBudget
+	for headCut > 0 && !utf8.RuneStart(s[headCut]) {
+		headCut--
+	}
+	tailStart := len(s) - tailBudget
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	return s[:headCut] + marker + s[tailStart:]
 }
 
 func readJSONLine(br *bufio.Reader) ([]byte, bool, error) {

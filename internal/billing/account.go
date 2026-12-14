@@ -19,12 +19,15 @@ import (
 // from (docs/ops/M4-GATE.md): the subscription, the plan, the period, the
 // period's hours, disk and egress, and the overage arithmetic.
 type Account struct {
+	At           time.Time
 	Handle       string
 	UserID       uuid.UUID
 	Status       string
 	HasCard      bool
 	Customer     string
 	Sub          *Sub
+	Pass         *UserPass
+	PassActive   bool
 	Plan         Plan
 	Period       Period
 	PastDueSince *time.Time
@@ -53,23 +56,38 @@ func LoadAccount(ctx context.Context, pool *db.Pool, userID uuid.UUID, at time.T
 	if err != nil {
 		return Account{}, err
 	}
-	a := Account{Handle: u.Handle, UserID: u.ID, Status: u.BillingStatus, HasCard: u.HasCard, PastDueSince: u.PastDueSince, SuspendedAt: u.SuspendedAt}
+	a := Account{At: at, Handle: u.Handle, UserID: u.ID, Status: u.BillingStatus, HasCard: u.HasCard, PastDueSince: u.PastDueSince, SuspendedAt: u.SuspendedAt}
 	if u.BillingCustomerID != nil {
 		a.Customer = *u.BillingCustomerID
 	}
 	if a.Sub, err = LiveSubscription(ctx, pool, u.ID); err != nil {
 		return a, err
 	}
+	if a.Pass, err = LatestPass(ctx, pool, u.ID); err != nil {
+		return a, err
+	}
+	liveSub := a.Sub
 	if a.Sub == nil {
 		if a.Sub, err = LatestSubscription(ctx, pool, u.ID); err != nil {
 			return a, err
 		}
 	}
-	a.Period = a.Sub.Period(at)
-	a.Plan = a.Sub.PlanFor(a.Period.Start)
-	a.Limits = LimitsFor(u, a.Sub)
+	if liveSub == nil && a.Pass != nil && a.Pass.Active(at) {
+		a.PassActive = true
+		a.Period = a.Pass.Period()
+		a.Plan = a.Pass.PlanInfo()
+		a.Limits = LimitsAtWithPass(u, nil, a.Pass, at)
+	} else {
+		a.Period = a.Sub.Period(at)
+		a.Plan = a.Sub.PlanFor(a.Period.Start)
+		a.Limits = LimitsAtWithPass(u, liveSub, a.Pass, at)
+	}
 	if a.Usage, err = LoadUsage(ctx, pool, u.ID, a.Plan, a.Period); err != nil {
 		return a, err
+	}
+	if a.PassActive {
+		a.Usage.OverageGB = 0
+		a.Usage.OverageCents = 0
 	}
 	if a.Hours, err = PeriodHours(ctx, pool, u.ID, a.Period); err != nil {
 		return a, err
@@ -129,6 +147,21 @@ func (a Account) WriteTo(w io.Writer) (int64, error) {
 		}
 		row("  overage charged for", fmtT(a.Sub.OverageChargedFor))
 	}
+	if a.Pass != nil {
+		at := a.At
+		if at.IsZero() {
+			at = time.Now()
+		}
+		state := "ended"
+		if a.Pass.Active(at) {
+			state = fmt.Sprintf("active, %dd left", a.Pass.DaysLeft(at))
+		}
+		line := fmt.Sprintf("%s %s (%d seat(s), %s to %s, via %s)", a.Pass.Plan, state, a.Pass.Seats, a.Pass.StartsAt.UTC().Format("2006-01-02"), a.Pass.EndsAt.UTC().Format("2006-01-02"), orDash(a.Pass.GrantedBy))
+		if a.Pass.Note != "" {
+			line += " — " + a.Pass.Note
+		}
+		row("pass", line)
+	}
 	row("past due since", fmtT(a.PastDueSince))
 	row("suspended", fmtT(a.SuspendedAt))
 	// Each row says what the plan actually sells: a plan with a host and
@@ -165,8 +198,13 @@ func (a Account) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 	if a.Plan.EgressMetered() {
-		row("  egress", fmt.Sprintf("%.2f GB of %d GB included; hard stop at %d GB", float64(a.Usage.EgressBytes)/(1<<30), a.Plan.EgressGB, a.Plan.EgressHardStopBytes()>>30))
-		row("  overage", fmt.Sprintf("ceil(%.2f - %d) = %d GB x %d cents = %d cents", float64(a.Usage.EgressBytes)/(1<<30), a.Plan.EgressGB, a.Usage.OverageGB, OveragePerGBCents, a.Usage.OverageCents))
+		if a.PassActive {
+			row("  egress", fmt.Sprintf("%.2f GB of %d GB included; hard stop at %d GB (1x, pass)", float64(a.Usage.EgressBytes)/(1<<30), a.Plan.EgressGB, a.Plan.EgressGB))
+			row("  overage", "none (pass)")
+		} else {
+			row("  egress", fmt.Sprintf("%.2f GB of %d GB included; hard stop at %d GB", float64(a.Usage.EgressBytes)/(1<<30), a.Plan.EgressGB, a.Plan.EgressHardStopBytes()>>30))
+			row("  overage", fmt.Sprintf("ceil(%.2f - %d) = %d GB x %d cents = %d cents", float64(a.Usage.EgressBytes)/(1<<30), a.Plan.EgressGB, a.Usage.OverageGB, OveragePerGBCents, a.Usage.OverageCents))
+		}
 	} else {
 		row("  egress", fmt.Sprintf("%.2f GB; not metered on the %s plan (it leaves the user's own network)", float64(a.Usage.EgressBytes)/(1<<30), a.Plan.Name))
 		row("  overage", "none: the plan meters no egress")

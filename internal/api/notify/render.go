@@ -137,14 +137,17 @@ type kindData struct {
 // out.
 type payload map[string]any
 
-// Has says the field is present and not empty.
+// Has says the field is present and not empty (and true for booleans).
 func (p payload) Has(k string) bool {
 	v, ok := p[k]
 	if !ok || v == nil {
 		return false
 	}
-	if s, ok := v.(string); ok {
-		return s != ""
+	switch x := v.(type) {
+	case string:
+		return x != ""
+	case bool:
+		return x
 	}
 	return true
 }
@@ -185,6 +188,20 @@ func (p payload) Date(k string) string {
 	return t.UTC().Format("2 January 2006 at 15:04 UTC")
 }
 
+// DateShort is an RFC 3339 field as a UTC calendar date ("27 December 2026"),
+// without the clock time, for pass and retention dates.
+func (p payload) DateShort(k string) string {
+	s := p.Str(k)
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		if d, derr := time.Parse("2006-01-02", s); derr == nil {
+			return d.Format("2 January 2006")
+		}
+		return s
+	}
+	return t.UTC().Format("2 January 2006")
+}
+
 // Money is a cents field as "$29.00" (plans are USD, docs/PRICING.md).
 func (p payload) Money(k string) string {
 	f, ok := p[k].(float64)
@@ -192,6 +209,20 @@ func (p payload) Money(k string) string {
 		return p.Str(k)
 	}
 	return fmt.Sprintf("$%.2f", f/100)
+}
+
+// Price is a cents field as "$89" for whole dollars and "$10.50" otherwise,
+// matching the dashboard and CLI.
+func (p payload) Price(k string) string {
+	f, ok := p[k].(float64)
+	if !ok {
+		return p.Str(k)
+	}
+	cents := int64(math.Round(f))
+	if cents%100 == 0 {
+		return fmt.Sprintf("$%d", cents/100)
+	}
+	return fmt.Sprintf("$%d.%02d", cents/100, cents%100)
 }
 
 // Plan is a plan id as its name.

@@ -628,3 +628,60 @@ func TestViewRelayWorkspacePoolActiveStreamSurvivesIdleTTL(t *testing.T) {
 		t.Fatalf("handshakes = %d, want 1", got)
 	}
 }
+
+func TestViewRelayWorkspaceColdParallelRequestsSingleflightOneSSHHandshake(t *testing.T) {
+	v := newViewHarness(t, &fakeXvnc{password: "pw123456", frame: []byte("F")})
+	sockPath := startFakeWorkspaceUnixHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok:" + r.URL.Path))
+	}))
+	wsGuest := newFakeStreamLocalGuest(t, v.ca, v.project.ID, v.login)
+	wsGuest.mu.Lock()
+	wsGuest.socketTarget = sockPath
+	wsGuest.mu.Unlock()
+	v.route(v.project.GuestIP, wsGuest.addr())
+
+	// Fire 8 concurrent cold requests simultaneously (mirroring Workspace startup burst).
+	const burst = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, burst)
+	startGate := make(chan struct{})
+	for i := 0; i < burst; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			req := v.ok()
+			req.Kind = "workspace"
+			conn, reply := v.request(t, req)
+			if !reply.OK {
+				errs <- fmt.Errorf("req %d refused: %+v", idx, reply)
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			if _, err := io.WriteString(conn, fmt.Sprintf("GET /r%d HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", idx)); err != nil {
+				errs <- err
+				return
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				errs <- err
+				return
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || string(body) != fmt.Sprintf("ok:/r%d", idx) {
+				errs <- fmt.Errorf("req %d body=%q err=%v", idx, string(body), err)
+			}
+		}(i)
+	}
+	close(startGate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	// Singleflight must collapse the 8-way cold thundering herd into 1 SSH handshake.
+	if got := wsGuest.handshakes.Load(); got != 1 {
+		t.Fatalf("cold parallel burst performed %d SSH handshakes, want 1", got)
+	}
+}

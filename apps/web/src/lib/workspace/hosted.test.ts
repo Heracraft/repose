@@ -20,6 +20,7 @@ import * as api from './api';
 import {
 	clearControlPlaneCaches,
 	decideHostedControlPlaneQuestion,
+	getControlPlaneQuestion,
 	isMachineReachable,
 	mintHostedBrowserViewUrl,
 	parseWorkspaceErrorBody,
@@ -189,6 +190,7 @@ describe('questionToPendingApproval', () => {
 			scope: 'read-only',
 			scope_description: 'Read CloudWatch metrics',
 			duration_s: 14400,
+			fixed_duration: true,
 			confirm_web_only: true,
 			reason: 'Inspect staging EKS cluster latency metrics',
 			status: 'pending',
@@ -1049,6 +1051,114 @@ describe('hosted vs local transport routing', () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it('grants responsiveness: surfaces control-plane grants in activePendingApprovals, survives cache miss, and settles without blocking on slow refreshes', async () => {
+		const proj = makeProject({ slug: 'kanali', state: 'running' });
+		const grantId = '01a2729d-6c6c-7194-af75-e794dca1c4a7';
+		const grantQuestion: Question = {
+			id: grantId,
+			project_id: proj.id,
+			project: 'kanali',
+			agent: 'agy',
+			text: 'Push the tester-passes branch and open a queued PR',
+			options: ['Grant', 'Deny'],
+			secret: '',
+			answer: null,
+			answered_via: null,
+			answered_at: null,
+			grant: {
+				connector: 'github',
+				connector_id: 'conn-gh-1',
+				kind: 'github',
+				scope: 'repo:edit:Heracraft/repose-internal',
+				scope_description: 'Push branches and open PRs on Heracraft/repose-internal',
+				duration_s: 3600,
+				confirm: true,
+				repeat: false,
+				recent_grants: 0
+			},
+			state: 'pending',
+			created_at: '2026-12-13T22:34:00Z',
+			expires_at: '2026-12-14T00:34:00Z'
+		};
+
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+
+		let failQuestions = false;
+		let answered = false;
+		let hangRefresh = false;
+		globalThis.fetch = vi.fn<typeof fetch>(async (input, init) => {
+			const url = String(input);
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url.endsWith('/v1/projects') && method === 'GET') {
+				return jsonResponse([proj]);
+			}
+			if (url.includes(`/questions/${grantId}/answer`) && method === 'POST') {
+				answered = true;
+				return jsonResponse({ ...grantQuestion, state: 'answered', answer: 'Grant' });
+			}
+			if (url.includes('/questions')) {
+				if (failQuestions) throw new TypeError('transient network error');
+				return jsonResponse({ questions: answered ? [] : [grantQuestion] });
+			}
+			if (hangRefresh && url.includes('/workspace/machines/kanali/threads')) {
+				// Simulate a slow/stalled guest daemon during post-decision reconciliation.
+				return await new Promise<Response>(() => {});
+			}
+			if (url.includes('/workspace/machines/kanali/threads')) {
+				return jsonResponse({ threads: [] });
+			}
+			if (url.includes('/workspace/machines/kanali/agents')) {
+				return jsonResponse({ agents: [] });
+			}
+			if (url.includes('/workspace/machines/kanali/governance')) {
+				return jsonResponse({
+					machine: 'kanali',
+					connectors: [],
+					pending_approvals: [],
+					mcp_servers: [],
+					webhooks: [],
+					triggers: [],
+					trigger_runs: [],
+					snapshots: []
+				});
+			}
+			return jsonResponse({});
+		});
+
+		const store = new WorkspaceStore();
+		await store.init({ machine: 'kanali' });
+
+		// 1. Control-plane grant appears in activePendingApprovals (for the chat dock) with fixed_duration=true.
+		expect(store.activePendingApprovals).toHaveLength(1);
+		expect(store.activePendingApprovals[0]).toMatchObject({
+			id: grantId,
+			machine: 'kanali',
+			kind: 'connector_grant',
+			connector: 'github',
+			scope: 'repo:edit:Heracraft/repose-internal',
+			duration_s: 3600,
+			fixed_duration: true
+		});
+
+		// 2. Transient listQuestions failure must NOT wipe the control-plane question cache.
+		failQuestions = true;
+		await store.refreshFleet({ passive: true });
+		expect(getControlPlaneQuestion(grantId)?.id).toBe(grantId);
+		failQuestions = false;
+
+		// 3. Even if the question cache is explicitly cleared, UUID grant decisions still fall back to control-plane /answer.
+		clearControlPlaneCaches();
+		hangRefresh = true;
+		await store.decideApproval('kanali', grantId, 'grant', 3600, grantQuestion.grant?.scope);
+		expect(answered).toBe(true);
+		// Must settle immediately without waiting on the stalled guest thread refresh!
+		expect(store.activePendingApprovals).toHaveLength(0);
+		expect(store.orphanApprovals).toHaveLength(0);
+		expect(store.machines.find((m) => m.slug === 'kanali')?.pending_approvals).toBe(0);
+		store.dispose();
 	});
 });
 

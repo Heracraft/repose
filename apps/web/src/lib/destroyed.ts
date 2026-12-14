@@ -1,6 +1,6 @@
 // Helpers for the "Recently destroyed" section of /projects (DECISIONS
 // I-167): what name a restore proposes, and how long is left to restore.
-import type { DestroyedProject } from './api/types';
+import type { DestroyedProject, NotRestored } from './api/types';
 
 /**
  * The name a restore proposes: the project's own name while no live
@@ -41,4 +41,24 @@ export const DESTROYED_PAGE = 100;
 /** How many more rows the next "Show more" reveals: 0 when all are shown. */
 export function moreToShow(shown: number, total: number): number {
 	return Math.max(0, Math.min(DESTROYED_STEP, total - shown));
+}
+
+/**
+ * Plain-language summary of source secrets and triggers that did not carry
+ * over to a newly restored project (I-2032, ENG-448), matching the CLI's
+ * `notRestoredLine` in internal/cli/restore.go; '' when nothing stayed behind.
+ */
+export function notRestoredText(n: NotRestored | null | undefined): string {
+	if (!n) return '';
+	const secrets = n.secrets ?? [];
+	const triggers = n.triggers ?? [];
+	if (secrets.length === 0 && triggers.length === 0) return '';
+	const parts: string[] = [];
+	if (secrets.length > 0) {
+		parts.push(`${secrets.length === 1 ? 'secret' : 'secrets'} ${secrets.join(', ')}`);
+	}
+	if (triggers.length > 0) {
+		parts.push(`${triggers.length === 1 ? 'trigger' : 'triggers'} ${triggers.join(', ')}`);
+	}
+	return `Not restored: ${parts.join(' and ')}.`;
 }

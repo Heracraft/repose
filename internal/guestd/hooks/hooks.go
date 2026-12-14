@@ -162,10 +162,19 @@ type Server struct {
 	// SetAgentSink is called (I-1676); without it they are relayed as
 	// before, under the agent's name.
 	agentSink AgentSink
+	// relayObs receives each windowed hook together with the socket peer's
+	// kernel-verified PID (SO_PEERCRED) so the relay verifies caller ownership
+	// before resetting hop budgets or emitting turn_ended (ENG-318).
+	relayObs func(pid int, window, kind, summary string)
 }
 
 // SetAgentSink routes the hooks of agents with no terminal to f.
 func (s *Server) SetAgentSink(f AgentSink) { s.agentSink = f }
+
+// SetRelayObserver registers the relay's peer-bound hook observer (ENG-318).
+// It runs synchronously after the hook sink and before the HTTP response is
+// written so the peer process is still alive for /proc ancestry verification.
+func (s *Server) SetRelayObserver(f func(pid int, window, kind, summary string)) { s.relayObs = f }
 
 // SetWindowProc gives the hook path each tmux window's agent process, so
 // a hook from a second agent process under it (a Remote Control session)
@@ -349,7 +358,9 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		// SessionStart after its trust dialog and setup screens, never
 		// before (cr-say P2-2, DECISIONS I-1764). It marks the window
 		// and never leaves the guest.
-		s.sink(p.Agent, s.windowOf(r, p.Window), KindSessionStart, "")
+		window := s.windowOf(r, p.Window)
+		s.sink(p.Agent, window, KindSessionStart, "")
+		s.observeRelay(r, window, KindSessionStart, "")
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -358,7 +369,9 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.Kind == KindResume {
-		s.sink(p.Agent, s.windowOf(r, p.Window), KindResume, "")
+		window := s.windowOf(r, p.Window)
+		s.sink(p.Agent, window, KindResume, "")
+		s.observeRelay(r, window, KindResume, "")
 		s.log.Info("agent resumed", "event", "agent_event", "agent", p.Agent, "kind", KindResume)
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -372,9 +385,16 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	window := s.windowOf(r, p.Window)
 
 	s.sink(p.Agent, window, p.Kind, summary)
+	s.observeRelay(r, window, p.Kind, summary)
 	s.log.Info("agent hook received",
 		"event", "agent_event", "agent", p.Agent, "kind", p.Kind, "summary_bytes", len(summary))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) observeRelay(r *http.Request, window, kind, summary string) {
+	if s.relayObs != nil && window != "" {
+		s.relayObs(peerOf(r), window, kind, summary)
+	}
 }
 
 // handlePrompt closes the questions the prompted agent asked (reason
@@ -388,6 +408,7 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request, p Payload)
 		closed = s.questions.CloseWhere(match, questions.ReasonTerminal)
 	}
 	s.sink(p.Agent, window, KindPrompt, "")
+	s.observeRelay(r, window, KindPrompt, "")
 	s.log.Info("agent prompt received", "event", "agent_event", "agent", p.Agent, "kind", KindPrompt, "questions_closed", closed)
 	w.WriteHeader(http.StatusNoContent)
 }

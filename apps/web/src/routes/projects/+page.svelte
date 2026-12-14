@@ -73,7 +73,7 @@
 		type Filter
 	} from '$lib/projectList';
 	import type { DestroyedProject, OwnedHost, Project, Question } from '$lib/api/types';
-	import { frozenSince, restingSince, restTier } from '$lib/frozen';
+	import { frozenSince, notFrozenText, restingSince, restTier } from '$lib/frozen';
 	import {
 		notAnsweringSince,
 		notAnsweringText,
@@ -526,6 +526,12 @@
 		<!-- Resting as a save a locked Mac cannot read (I-1682). -->
 		<span class="sub" data-testid="row-resting-waits">{restingWaitText(p)}</span>
 	{/if}
+	{#if notFrozenText(p)}
+		<!-- Paused past the freeze line and kept paused (I-2022, ENG-448). -->
+		<span class="sub" data-testid="row-not-frozen" data-not-frozen={p.resting?.not_frozen}
+			>{notFrozenText(p)}</span
+		>
+	{/if}
 	{#if parkedText(p)}
 		<!-- Parked on a Mac, waiting for its user to log in (I-1672). -->
 		<span class="sub" data-testid="row-parked" data-waits={p.parked?.waits_for}
@@ -667,16 +673,20 @@
 		{/if}
 
 		{#if projects && projects.length === 0}
+			{@const hasPass = !!me?.billing.pass?.active}
+			{@const endedPass = !hasPass && me?.billing.pass ? me.billing.pass : undefined}
 			{@const banner =
 				me?.waitlist && holdActive && me.waitlist.hold_until
 					? 'held'
 					: me?.waitlist
 						? 'waitlist'
-						: me?.billing.status === 'none'
-							? 'none'
-							: me?.billing.plan === 'own' && ownPlanHosts === 0
-								? 'own-no-host'
-								: undefined}
+						: me?.billing.status === 'none' && !hasPass && endedPass
+							? 'ended-pass'
+							: me?.billing.status === 'none' && !hasPass
+								? 'none'
+								: me?.billing.plan === 'own' && ownPlanHosts === 0
+									? 'own-no-host'
+									: undefined}
 			<div class="empty">
 				{#if banner === 'held' && me?.waitlist?.hold_until}
 					<div class="hk-banner hk-banner--ok" role="status" data-testid="seat-held">
@@ -692,6 +702,20 @@
 							{me.email} when a seat frees, and you’ll have 72 hours to choose a plan.
 						</p>
 					</div>
+				{:else if banner === 'ended-pass' && endedPass}
+					{@const passDay = new Date(endedPass.ends_at).toLocaleDateString('en-GB', {
+						day: 'numeric',
+						month: 'long',
+						timeZone: 'UTC'
+					})}
+					{@const passTitle = endedPass.plan.charAt(0).toUpperCase() + endedPass.plan.slice(1)}
+					<div class="hk-empty-row" data-testid="pass-ended-projects">
+						<span
+							>Your {passTitle} pass ended on {passDay}. Snapshots stay 30 days; choose a plan to
+							start machines again.</span
+						>
+						<a href={resolve('/billing')} class="hk-btn-secondary hk-btn-sm">Choose a plan</a>
+					</div>
 				{:else if banner === 'none'}
 					{@const freeHosts = me?.limits.hosts ?? 0}
 					{@const trialDays = me?.billing.own_trial?.ends_at
@@ -701,15 +725,14 @@
 					{@const own = billingStore.info?.plans.find((p) => p.id === 'own')}
 					<div class="hk-empty-row" data-testid="no-plan">
 						<span
-							>{#if freeHosts > 0}Your first machine runs on Repose cloud, {cloudTrial
+							>{#if freeHosts > 0}Your first machine runs on repose's servers, {cloudTrial
 									? `${cloudTrial} days free`
 									: 'free at first'}, or on a Linux box or Mac mini you leave on, {trialDays
 									? `${trialDays} days free`
-									: 'in your trial'}.{:else if own}Your first machine needs a plan: Repose cloud, {cloudTrial
-									? `${cloudTrial} days free`
-									: 'free at first'}, or Own hardware at {price(own.price_cents)} a month for a Linux
-								box or Mac mini you leave on.{:else}Choose a plan before your first machine can
-								start. Seven days free, card at checkout.{/if}</span
+									: 'in your trial'}.{:else if own}Your first machine needs a plan: repose's
+								servers, {cloudTrial ? `${cloudTrial} days free` : 'free at first'}, or Own hardware
+								at {price(own.price_cents)} a month for a Linux box or Mac mini you leave on.{:else}Choose
+								a plan before your first machine can start. Seven days free, card at checkout.{/if}</span
 						>
 						<span class="no-plan-actions">
 							<a href={resolve('/billing')} class="hk-btn-secondary hk-btn-sm"
@@ -1011,7 +1034,7 @@
 												<!-- A temporary machine's countdown and the unused warning
 												     are losses the reader cannot undo, so the stacked row
 												     carries them as the table's state cell does. -->
-												{#if p.expires_at || (p.state === 'running' && p.idle && !frozen) || p.host_unreachable || reason(p) || notAnsweringSince(p) || parkedText(p) || sizedDownShort(p) || restingWaitText(p)}
+												{#if p.expires_at || (p.state === 'running' && p.idle && !frozen) || p.host_unreachable || reason(p) || notAnsweringSince(p) || parkedText(p) || sizedDownShort(p) || restingWaitText(p) || notFrozenText(p)}
 													<div class="mrow-sub">
 														<!-- The phone row carries the Mac's facts the table's state
 														     cell does (review-dash-2 P3 7). -->
@@ -1019,6 +1042,10 @@
 																>started at {sizedDownShort(p)}</span
 															>{/if}
 														{#if restingWaitText(p)}<span>{restingWaitText(p)}</span>{/if}
+														{#if notFrozenText(p)}<span
+																data-testid="mrow-not-frozen"
+																data-not-frozen={p.resting?.not_frozen}>{notFrozenText(p)}</span
+															>{/if}
 														{#if parkedText(p)}<span data-testid="row-parked">{parkedText(p)}</span
 															>{/if}
 														{#if notAnsweringSince(p)}<span data-testid="row-not-answering"

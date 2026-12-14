@@ -80,15 +80,39 @@ type piRPCManager struct {
 	runner  *ThreadRunner
 	homeDir string
 
+	mu        sync.Mutex
+	sessLocks map[string]*sync.Mutex
+
 	extMu   sync.Mutex
 	extPath string
 }
 
 func newPiRPCManager(r *ThreadRunner, homeDir string) *piRPCManager {
 	return &piRPCManager{
-		runner:  r,
-		homeDir: homeDir,
+		runner:    r,
+		homeDir:   homeDir,
+		sessLocks: make(map[string]*sync.Mutex),
 	}
+}
+
+func (m *piRPCManager) sessionMutex(key string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if lk, ok := m.sessLocks[key]; ok {
+		return lk
+	}
+	lk := &sync.Mutex{}
+	m.sessLocks[key] = lk
+	return lk
+}
+
+func (m *piRPCManager) ForgetThread(key string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	delete(m.sessLocks, key)
+	m.mu.Unlock()
 }
 
 func (m *piRPCManager) ensureGateExtension() (string, error) {
@@ -161,6 +185,30 @@ func buildPiRPCImages(atts []AttachmentRef) (images []map[string]any, fallbackFi
 // Returns (result, errPiRPCUnsupported) when the installed `pi` binary does not
 // speak RPC so the caller falls back to `pi --mode json`.
 func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) (cliRunResult, error) {
+	// Serialize turns on the same Workspace thread so a steered Pi turn never
+	// runs concurrently against the same session file while the prior turn exits.
+	sessMu := m.sessionMutex(threadKey(machine, threadID))
+	sessMu.Lock()
+	defer sessMu.Unlock()
+
+	res, err := m.runTurnOnce(ctx, machine, threadID, turnID, spec)
+	if err == nil && res.SessionInvalid && spec.SessionID != "" && !res.Cancelled && !res.EmittedText && ctx.Err() == nil {
+		retrySpec := spec
+		retrySpec.SessionID = ""
+		retrySpec.ForkSession = false
+		if prior := spec.resolvePriorContext(); prior != "" {
+			retrySpec.Prompt, retrySpec.Skills = spec.applyPriorContext(spec.Prompt, prior)
+		}
+		retryRes, retryErr := m.runTurnOnce(ctx, machine, threadID, turnID, retrySpec)
+		if retryErr == nil && retryRes.ErrMsg != "" && retryRes.SessionID == "" {
+			retryRes.SessionInvalid = true
+		}
+		return retryRes, retryErr
+	}
+	return res, err
+}
+
+func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) (cliRunResult, error) {
 	var res cliRunResult
 	binPath, err := exec.LookPath("pi")
 	if err != nil {
@@ -230,7 +278,9 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 		return cliRunResult{ErrMsg: fmt.Sprintf("start pi rpc: %v", err)}, nil
 	}
 	_ = stdoutW.Close()
-	defer func() { _ = stdoutR.Close() }()
+	var closeStdoutOnce sync.Once
+	closeStdoutR := func() { closeStdoutOnce.Do(func() { _ = stdoutR.Close() }) }
+	defer closeStdoutR()
 
 	stdinWriter := &safeStdinWriter{w: stdinPipe}
 	pid := 0
@@ -245,23 +295,26 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 		close(waitDone)
 	}()
 
+	stopRead := make(chan struct{})
+	var stopReadOnce sync.Once
+	closeStopRead := func() { stopReadOnce.Do(func() { close(stopRead) }) }
+	defer closeStopRead()
+
 	shutdownChild := func() {
-		stdinWriter.Close()
-		select {
-		case <-waitDone:
-			return
-		case <-time.After(piRPCShutdownGrace):
-		}
+		closeStopRead()
+		// Signal child process group BEFORE locking stdinWriter to close stdin
+		// so a blocked >64 KiB write(2) on a stalled child wakes with EPIPE
+		// immediately instead of deadlocking shutdown.
 		if pid > 0 {
 			_ = syscall.Kill(-pid, syscall.SIGTERM)
 			select {
 			case <-waitDone:
-				return
 			case <-time.After(piRPCShutdownGrace):
 				_ = syscall.Kill(-pid, syscall.SIGKILL)
 				<-waitDone
 			}
 		}
+		stdinWriter.Close()
 	}
 
 	// Register live mode-switch hook so switching YOLO <-> Ask first <-> Plan
@@ -292,13 +345,24 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 				trimmed := bytes.TrimSpace(rawLine)
 				if len(trimmed) > 0 && trimmed[0] == '{' {
 					cp := append([]byte(nil), trimmed...)
-					linesCh <- cp
+					select {
+					case linesCh <- cp:
+					case <-stopRead:
+						return
+					}
 				}
 			}
 			if rerr != nil {
 				return
 			}
 		}
+	}()
+	defer func() {
+		closeStopRead()
+		// Close stdoutR BEFORE waiting on readDone so an orphaned setsid child
+		// holding the write end cannot block readJSONLine and deadlock sessMu.
+		closeStdoutR()
+		<-readDone
 	}()
 
 	initTimer := time.NewTimer(piRPCInitTimeout)
@@ -309,6 +373,14 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 			if !ok {
 				initTimer.Stop()
 				shutdownChild()
+				if spec.SessionID != "" {
+					errTxt := stderrBuf.String()
+					if isStaleSessionError(errTxt) || strings.Contains(strings.ToLower(errTxt), "session") || strings.Contains(strings.ToLower(errTxt), "not found") {
+						res.SessionInvalid = true
+						res.ErrMsg = conciseCLIError(errTxt, "", waitErr)
+						return res, nil
+					}
+				}
 				return res, errPiRPCUnsupported
 			}
 			var resp struct {
@@ -329,6 +401,7 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 				}
 				if resp.Data.SessionID != "" {
 					res.SessionID = resp.Data.SessionID
+					spec.notifySessionID(resp.Data.SessionID)
 				}
 				initOK = true
 			}
@@ -377,6 +450,27 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 		case <-ctx.Done():
 			abortBytes, _ := json.Marshal(map[string]any{"type": "abort"})
 			_ = stdinWriter.WriteLine(abortBytes)
+			// Wait briefly for Pi to flush its session file and emit agent_settled
+			// before terminating the process.
+			abortTimer := time.NewTimer(2500 * time.Millisecond)
+		abortWait:
+			for {
+				select {
+				case line, ok := <-linesCh:
+					if !ok {
+						break abortWait
+					}
+					var aev struct {
+						Type string `json:"type"`
+					}
+					if json.Unmarshal(line, &aev) == nil && aev.Type == "agent_settled" {
+						break abortWait
+					}
+				case <-abortTimer.C:
+					break abortWait
+				}
+			}
+			abortTimer.Stop()
 			shutdownChild()
 			uiWG.Wait()
 			finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsByID, true)
@@ -446,6 +540,7 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 				switch ev.AssistantMessageEvent.Type {
 				case "text_delta":
 					if ev.AssistantMessageEvent.Delta != "" {
+						res.EmittedText = true
 						m.runner.emitDelta(machine, threadID, turnID, ev.AssistantMessageEvent.Delta)
 					}
 				case "thinking_start":
@@ -518,17 +613,24 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 
 			case "message_end":
 				var msgObj struct {
-					Usage *struct {
+					StopReason   string `json:"stopReason"`
+					ErrorMessage string `json:"errorMessage"`
+					Usage        *struct {
 						Input     int64 `json:"input"`
 						CacheRead int64 `json:"cacheRead"`
 						Output    int64 `json:"output"`
 					} `json:"usage"`
 				}
-				if json.Unmarshal(ev.RawMessage, &msgObj) == nil && msgObj.Usage != nil {
-					if c := msgObj.Usage.Input + msgObj.Usage.CacheRead; c > 0 {
-						res.ContextTokens = c
+				if json.Unmarshal(ev.RawMessage, &msgObj) == nil {
+					if msgObj.Usage != nil {
+						if c := msgObj.Usage.Input + msgObj.Usage.CacheRead; c > 0 {
+							res.ContextTokens = c
+						}
+						res.OutputTokens += msgObj.Usage.Output
 					}
-					res.OutputTokens += msgObj.Usage.Output
+					if msgObj.StopReason == "error" && strings.TrimSpace(msgObj.ErrorMessage) != "" && res.ErrMsg == "" {
+						res.ErrMsg = strings.TrimSpace(msgObj.ErrorMessage)
+					}
 				}
 
 			case "agent_settled":
@@ -547,6 +649,9 @@ func (m *piRPCManager) RunTurn(ctx context.Context, machine, threadID, turnID st
 		if s := strings.TrimSpace(stderrBuf.String()); s != "" {
 			res.ErrMsg = conciseCLIError(s, "", waitErr)
 		}
+	}
+	if res.ErrMsg != "" && !res.Cancelled && isStaleSessionError(res.ErrMsg) {
+		res.SessionInvalid = true
 	}
 	finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
 	return res, nil

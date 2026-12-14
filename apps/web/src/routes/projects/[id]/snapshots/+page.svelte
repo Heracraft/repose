@@ -8,6 +8,7 @@
 	import { createSnapshot, listSnapshots, restoreSnapshot } from '$lib/api/client';
 	import { ApiError } from '$lib/api/errors';
 	import { PollFailure, toastApiError } from '$lib/api/toast';
+	import { notRestoredText } from '$lib/destroyed';
 	import { pollWhileVisible } from '$lib/poll';
 	import LoadState, { loadErrorText } from '$lib/components/LoadState.svelte';
 	import SnapshotsTable from '$lib/components/project/SnapshotsTable.svelte';
@@ -58,7 +59,8 @@
 	async function onRestore(snapshotId: string, asNew?: string): Promise<boolean | string> {
 		ctx.opBusy = 'restore';
 		try {
-			const { op_id, project_id } = await restoreSnapshot(id, snapshotId, asNew);
+			const { op_id, project_id, not_restored } = await restoreSnapshot(id, snapshotId, asNew);
+			const left = asNew ? notRestoredText(not_restored) : '';
 			// An as-new restore's op belongs to the project it created, so it
 			// is polled there.
 			return await ctx.waitForOp(
@@ -68,7 +70,8 @@
 					toast.success(
 						asNew
 							? `Created ${asNew} from the snapshot.`
-							: `Restored ${ctx.project?.name ?? 'the project'}.`
+							: `Restored ${ctx.project?.name ?? 'the project'}.`,
+						left ? { description: left } : undefined
 					);
 					// An as-new restore made a project elsewhere: go to it.
 					if (asNew && project_id) {

@@ -60,6 +60,7 @@
 
 	const MACHINE_TABS: readonly { id: MachineInspectorTab; label: string }[] = [
 		{ id: 'overview', label: 'Overview' },
+		{ id: 'agents', label: 'Agents' },
 		{ id: 'access', label: 'Access' },
 		{ id: 'automations', label: 'Automations' },
 		{ id: 'snapshots', label: 'Snapshots' }

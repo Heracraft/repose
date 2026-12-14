@@ -34,6 +34,14 @@ type Me struct {
 			Days   int        `json:"days"`
 			EndsAt *time.Time `json:"ends_at"`
 		} `json:"own_trial"`
+		// Pass is a hosted trial pass (I-2111), active or recently ended.
+		Pass *struct {
+			Plan     string    `json:"plan"`
+			Seats    int       `json:"seats"`
+			StartsAt time.Time `json:"starts_at"`
+			EndsAt   time.Time `json:"ends_at"`
+			Active   bool      `json:"active"`
+		} `json:"pass"`
 	} `json:"billing"`
 	Limits struct {
 		Projects int `json:"projects"`

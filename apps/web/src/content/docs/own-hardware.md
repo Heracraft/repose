@@ -169,8 +169,9 @@ $ repose host rm box
 ```
 :::
 
-- Removing a host deletes every snapshot on it.
-- repose refuses to remove a host that answers and holds machines. `repose rm` each machine first.
-- Removing a host that stopped answering loses its machines. If it's only asleep, wake it instead.
-- On a Mac, `repose host rm` also removes repose. If a removed Mac comes back, run `repose host rm box` on it.
-- On a Linux box, `repose host rm` prints the line that removes repose there. Until you run it, a removed box that comes back keeps running its machines. Run it before you add the box again.
+- Removing a host deletes its snapshots.
+- repose refuses while the host answers with machines on it; `repose rm` them first.
+- Removing an offline host loses its machines; wake a sleeping host instead.
+- On a Mac, `repose host rm` removes repose; run `repose host rm box` if a removed Mac returns.
+- On Linux, run the uninstall line `repose host rm` prints so a returning box stops its machines before re-adding.
+- To uninstall on a host while leaving your account alone, run `repose host rm --local`, run `repose logout --purge` if signed in on it, then delete `~/.local/bin/repose`.

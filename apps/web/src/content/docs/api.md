@@ -67,7 +67,7 @@ To let an agent on a repose machine call the API, store a token bound to that pr
 | `secrets`  | `PUT /projects/:id/secrets/:name`, `DELETE /projects/:id/secrets/:name`, `PUT /me/secrets/:name`, `DELETE /me/secrets/:name` |
 | `triggers` | `POST /projects/:id/triggers`, `DELETE /projects/:id/triggers/:name`, `POST /projects/:id/triggers/:name/fire`, `POST /projects/:id/webhooks`, `DELETE /projects/:id/webhooks/:name`, `POST /projects/:id/webhooks/:name/rotate` |
 | `agents`   | `POST /projects/:id/say`, `POST /projects/:id/questions/:qid/answer`, `POST /projects/:id/questions/:qid/cancel`, `POST /projects/:id/questions/:qid/hold` |
-| no token (log in) | `POST /me/connectors`, `PATCH /me/connectors/:name`, `DELETE /me/connectors/:name`, `POST /me/connectors/:name/check`, `PUT /me/connectors/:name/projects`, `PUT /me/connectors/:name/standing`, `GET /connectors/github/install-url`, `POST /connectors/github/setup`, `POST /projects/:id/connector-grants`, `DELETE /projects/:id/connector-grants/:grant_id` |
+| no token (log in) | `POST /me/connectors`, `PATCH /me/connectors/:name`, `DELETE /me/connectors/:name`, `POST /me/connectors/:name/check`, `PUT /me/connectors/:name/projects`, `PUT /me/connectors/:name/standing`, `GET /connectors/github/install-url`, `POST /connectors/github/setup`, `GET /connectors/github/repos`, `POST /projects/:id/connector-grants`, `DELETE /projects/:id/connector-grants/:grant_id` |
 
 ## Request bodies
 

@@ -57,13 +57,20 @@ func (s *Server) gate(r *http.Request, u *store.User, req billing.Request) error
 }
 
 // limits is the user's limits, for the project cap (I-569)
-// (billing.LimitsFor).
+// (billing.LimitsAtWithPass).
 func (s *Server) limits(r *http.Request, u *store.User) (billing.Limits, error) {
 	sub, err := billing.LiveSubscription(r.Context(), s.d.Pool, u.ID)
 	if err != nil {
 		return billing.Limits{}, err
 	}
-	return billing.LimitsFor(u, sub), nil
+	var pass *billing.UserPass
+	if sub == nil {
+		pass, err = billing.ActivePass(r.Context(), s.d.Pool, u.ID, s.now())
+		if err != nil {
+			return billing.Limits{}, err
+		}
+	}
+	return billing.LimitsAtWithPass(u, sub, pass, s.now()), nil
 }
 
 func (s *Server) billingOverview(w http.ResponseWriter, r *http.Request) error {

@@ -15,13 +15,16 @@ import type {
 	EventsPage,
 	Invoice,
 	GitHubMode,
+	GitHubReposPage,
 	Me,
 	OpStatus,
+	PassGrant,
 	PersonalConfig,
 	PutPersonalResult,
 	PlanId,
 	Project,
 	ProjectEvent,
+	PublicPass,
 	PublicSeats,
 	Question,
 	RestoreResult,
@@ -211,7 +214,7 @@ export const deleteMe = () => request<void>('/me', { method: 'DELETE' });
 
 // Certificates.
 /**
- * Revokes every SSH certificate the account holds, as `repose logout`
+ * Revokes every SSH certificate the account holds, as `repose logout --all-devices`
  * does (internal/api/http/certs.go, api.md "Certificates"), and answers
  * how many were revoked.
  */
@@ -281,6 +284,8 @@ export const createProject = (body: {
 	 * Remote Control on when asked (I-1702). */
 	start_agent?: boolean;
 	remote_control?: boolean;
+	/** Clone remote_url (a GitHub repository) when the machine starts (I-1968). */
+	clone?: boolean;
 }) => request<Project>('/projects', { method: 'POST', body });
 /** Starts an agent on a running machine (I-1702): the project's default
  * unless one is named. The op's result says whether it was already open. */
@@ -307,7 +312,12 @@ export const getRelay = (id: string) => request<RelayState>(`/projects/${id}/rel
 export const putRelay = (id: string, on: boolean) =>
 	request<RelayState>(`/projects/${id}/relay`, { method: 'PUT', body: { on } });
 export const destroyProject = (id: string) =>
-	request<{ op_id: string; state: string }>(`/projects/${id}`, { method: 'DELETE' });
+	request<{
+		op_id: string;
+		state: string;
+		final_snapshot?: boolean;
+		final_snapshot_at_risk?: boolean;
+	}>(`/projects/${id}`, { method: 'DELETE' });
 /** The newest 100 destroyed projects, or with `before` (a project id) the `limit` before it (I-420). */
 export const listDestroyed = (opts: { before?: string; limit?: number } = {}) => {
 	const q = new URLSearchParams();
@@ -522,6 +532,20 @@ export const getGitHubInstallUrl = (state: string) =>
 /** What GitHub sent back after an install: connects or refreshes the connector. */
 export const githubSetup = (body: { installation_id: string; code?: string; name?: string }) =>
 	request<Connector>('/connectors/github/setup', { method: 'POST', body });
+/** Connected GitHub repositories with search, pagination and live refresh (I-2334). */
+export const listGitHubRepos = (
+	opts: { q?: string; page?: number; per_page?: number; refresh?: boolean; passive?: boolean } = {}
+) => {
+	const params = new URLSearchParams();
+	if (opts.q?.trim()) params.set('q', opts.q.trim());
+	if (opts.page && opts.page > 0) params.set('page', String(opts.page));
+	if (opts.per_page && opts.per_page > 0) params.set('per_page', String(opts.per_page));
+	if (opts.refresh) params.set('refresh', '1');
+	const qs = params.toString();
+	return request<GitHubReposPage>(`/connectors/github/repos${qs ? `?${qs}` : ''}`, {
+		passive: opts.passive
+	});
+};
 export const listProjectConnectors = (projectId: string, opts?: RequestOptions) =>
 	request<ProjectConnector[]>(`/projects/${projectId}/connectors`, opts);
 export const listProjectGrants = (projectId: string, opts?: RequestOptions) =>
@@ -585,7 +609,7 @@ export const createSnapshot = (id: string) =>
 /** → {op_id, project_id} (api.md): project_id is the restore's target,
  *  which for an as-new restore is the project it just made. */
 export const restoreSnapshot = (id: string, snapshotId: string, asNewProject?: string) =>
-	request<{ op_id: string; project_id: string }>(
+	request<{ op_id: string; project_id: string; not_restored?: import('./types').NotRestored }>(
 		`/projects/${id}/snapshots/${snapshotId}/restore`,
 		{
 			method: 'POST',
@@ -709,6 +733,15 @@ export const billingPortal = (what?: 'payment_method') =>
 		body: what ? { for: what } : undefined
 	});
 export const billingInvoices = () => request<Invoice[]>('/billing/invoices');
+export const billingRedeemPass = (code: string) =>
+	request<{ pass: PassGrant }>('/billing/passes/redeem', { method: 'POST', body: { code } });
+
+/** GET /public/passes/{code}, without a token: preview for /try/{code} (I-2111). */
+export async function publicPass(code: string): Promise<PublicPass> {
+	const res = await fetch(`${baseUrl()}/public/passes/${encodeURIComponent(code)}`);
+	if (!res.ok) throw new Error(`public/passes: ${res.status}`);
+	return (await res.json()) as PublicPass;
+}
 
 /** GET /public/seats, without a token: the landing page's count (I-290). */
 export async function publicSeats(): Promise<PublicSeats> {

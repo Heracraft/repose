@@ -15,8 +15,8 @@ export const CLASSES = ['tiny', 'small', 'large', 'xl'] as const;
 /** The api's default class, which `repose run` gets. */
 export const DEFAULT_CLASS = 'large';
 
-/** The modes with a live subscription, the only ones the gate meters by memory. */
-const METERED: ReadonlySet<BillingMode> = new Set(['trial', 'active', 'cancelled', 'scheduled']);
+/** The modes with a live subscription or active hosted pass, the ones the gate meters by memory. */
+const METERED: ReadonlySet<BillingMode> = new Set(['pass', 'trial', 'active', 'cancelled', 'scheduled']);
 
 export interface PlanRoom {
 	/** The plan's memory, in GB. */

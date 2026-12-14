@@ -315,6 +315,9 @@ func New(cfg Config) (*Server, error) {
 		}})
 	s.watcher.SetSayObserver(s.relay)
 	s.hooks.SetRelay(s.relay)
+	s.hooks.SetRelayObserver(func(pid int, window, kind, summary string) {
+		s.relay.ObserveHook(pid, window, "", kind, summary)
+	})
 	return s, nil
 }
 
@@ -658,9 +661,6 @@ func (s *Server) Questions() *questions.Store { return s.asks }
 // window working. A SessionStart only marks the window's agent at its
 // prompt (I-1764).
 func (s *Server) onHook(agent, window, kind, summary string) {
-	if window != "" {
-		defer s.relay.Observe(window, "", kind, summary)
-	}
 	if kind == hooks.KindPrompt || kind == hooks.KindResume || kind == hooks.KindSessionStart {
 		if window != "" {
 			s.watcher.RecordHook(window, kind, s.now())

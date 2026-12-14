@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/heracraft/repose/internal/agentproc"
 	"github.com/heracraft/repose/internal/guestd/sample"
@@ -88,6 +89,204 @@ func (r *Relay) senderOf(pid int, all []sample.RelayAgent) (*sample.RelayAgent, 
 	return nil, refuse(CodeNoSender, "repose cannot tell which %s session is asking, since one process serves them all; a %s started on its own can send", sharedBy, sharedBy)
 }
 
+// verifyHookCaller reports whether the process at pid (from the hook socket's
+// SO_PEERCRED) is allowed to report a relay hook (hop reset, turn_ended, error,
+// needs_input) for target (ENG-318). It walks the kernel's /proc parent chain,
+// never trusting the payload's window name or the spoofable TMUX_PANE env var.
+//
+// Binding rules:
+//   - Direct agent match: the nearest agent ancestor in /proc is target itself
+//     (works for Claude, standalone Codex, Gemini's relaunched child node, Agy,
+//     standalone OpenCode, Pi, and windowless agents).
+//   - Shared daemon match: a hook fired from Codex's `app-server` or OpenCode's
+//     `--service` daemon is accepted for tmux windows of that same agent type
+//     only when /proc/<cur>/exe (never prctl-spoofable comm or a dev-writable
+//     /tmp binary) matches target's live executable inode or resolves to a
+//     root-owned non-group/world-writable installed system binary under
+//     /opt/repose/, /nix/store/, or /usr/, and no trigger run, different-agent
+//     process, or foreign pane sits above it.
+//     Trade-off: when two windows of the same shared-daemon agent run together,
+//     /proc cannot distinguish which of those two windows originated a hook
+//     from the shared daemon (in that mode canSend is already false for both
+//     windows, so neither can initiate relay sends).
+//   - Same-window tool shell trade-off: an agent running a shell command inside
+//     its own turn shares the same process ancestry as its own hooks under UID
+//     dev, so caller binding enforces cross-window and outside-tmux isolation
+//     rather than separating an agent from its own child shells.
+//   - Pre-scan fallback: if the watcher has not yet resolved target.Proc
+//     (briefly after window creation), accept a caller under target.PanePID
+//     provided no other agent, trigger run, or other pane sits in its ancestry.
+func (r *Relay) verifyHookCaller(pid int, target sample.RelayAgent, all []sample.RelayAgent) bool {
+	if pid <= 1 {
+		return false
+	}
+	byProc := make(map[string]int, len(all))
+	byPane := make(map[int]int, len(all))
+	for i, a := range all {
+		if a.Proc != "" {
+			byProc[a.Proc] = i
+		}
+		if a.PanePID > 0 {
+			byPane[a.PanePID] = i
+		}
+	}
+	tk := key(target)
+	sharedBy := ""
+	sharedPID := 0
+	sharedExe := ""
+	var firstAgent *sample.RelayAgent
+	sawTrigger := false
+	triggerKey := ""
+	matchedTargetPane := false
+	otherPane := false
+	var otherPaneAgents []string
+
+	cur := pid
+	for i := 0; i < walkDepth && cur > 1; i++ {
+		comm, ppid, start, ok := procStat(r.cfg.ProcRoot, cur)
+		if !ok || stopAt[comm] {
+			break
+		}
+		if j, ok := byProc[strconv.Itoa(cur)+":"+start]; ok {
+			a := all[j]
+			if a.Trigger {
+				sawTrigger = true
+				triggerKey = key(a)
+			}
+			if firstAgent == nil {
+				firstAgent = &a
+			}
+		} else if firstAgent == nil && sharedBy == "" {
+			if exe := exePath(r.cfg.ProcRoot, cur); exe != "" && !strings.HasSuffix(exe, " (deleted)") {
+				if ag := agentOf("", filepath.Base(exe)); shared[ag] && servesMany(r.cfg.ProcRoot, cur, ag) {
+					sharedBy = ag
+					sharedPID = cur
+					sharedExe = exe
+				}
+			}
+		}
+		if j, ok := byPane[cur]; ok {
+			a := all[j]
+			if a.Trigger {
+				sawTrigger = true
+				triggerKey = key(a)
+			}
+			if key(a) == tk {
+				matchedTargetPane = true
+			} else {
+				otherPane = true
+				otherPaneAgents = append(otherPaneAgents, a.Agent)
+			}
+		}
+		cur = ppid
+	}
+
+	if sawTrigger && triggerKey != tk {
+		return false
+	}
+	if sharedBy != "" {
+		if target.Window == "" || target.Agent != sharedBy {
+			return false
+		}
+		if firstAgent != nil && firstAgent.Agent != sharedBy {
+			return false
+		}
+		// Reject a shared-daemon caller running inside a foreign pane (any pane
+		// of a different agent, or another window's pane shell when not spawned
+		// by a live agent of sharedBy).
+		if otherPane {
+			if firstAgent == nil {
+				return false
+			}
+			for _, ag := range otherPaneAgents {
+				if ag != sharedBy {
+					return false
+				}
+			}
+		}
+		return r.trustedSharedDaemonExe(sharedPID, target, sharedExe)
+	}
+	if firstAgent != nil {
+		return key(*firstAgent) == tk
+	}
+	if target.Proc == "" && target.PanePID > 0 && matchedTargetPane && !otherPane {
+		return true
+	}
+	return false
+}
+
+// trustedSharedDaemonExe verifies that the candidate shared daemon at
+// sharedPID runs an authentic agent binary, never a dev-created fake in /tmp
+// or a renamed binary via prctl(PR_SET_NAME):
+//  1. When target.Proc is known, /proc/<sharedPID>/exe matches
+//     /proc/<targetPID>/exe (same device + inode).
+//  2. Otherwise (or additionally), /proc/<sharedPID>/exe resolves to a clean
+//     absolute path under /opt/repose/, /nix/store/, or /usr/ backed by a
+//     regular file owned by root (UID 0) that is not group- or world-writable.
+func (r *Relay) trustedSharedDaemonExe(sharedPID int, target sample.RelayAgent, exe string) bool {
+	sharedLink := filepath.Join(r.cfg.ProcRoot, strconv.Itoa(sharedPID), "exe")
+	fiShared, err := os.Stat(sharedLink)
+	if err != nil || !fiShared.Mode().IsRegular() {
+		return false
+	}
+	if target.Proc != "" {
+		if pidS, _, ok := strings.Cut(target.Proc, ":"); ok {
+			if targetPID, err := strconv.Atoi(pidS); err == nil && targetPID > 1 {
+				targetLink := filepath.Join(r.cfg.ProcRoot, strconv.Itoa(targetPID), "exe")
+				if fiTarget, err := os.Stat(targetLink); err == nil && os.SameFile(fiShared, fiTarget) {
+					return true
+				}
+			}
+		}
+	}
+	return isTrustedSystemExe(exe, fiShared)
+}
+
+func isTrustedSystemExe(exe string, fi os.FileInfo) bool {
+	if !filepath.IsAbs(exe) || filepath.Clean(exe) != exe {
+		return false
+	}
+	trustedPrefix := strings.HasPrefix(exe, "/opt/repose/") ||
+		strings.HasPrefix(exe, "/nix/store/") ||
+		strings.HasPrefix(exe, "/usr/")
+	if !trustedPrefix {
+		return false
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == 0
+}
+
+// verifyQuestionCaller checks whether the SO_PEERCRED-derived agent process
+// key proc recorded on an opened question matches target (ENG-318). Never
+// fails open when target.Proc is empty: for pre-scan tmux windows it verifies
+// proc's live pid:starttime and delegates to verifyHookCaller (which checks
+// target.PanePID without otherPane); for herdr or unresolvable callers it
+// fails closed.
+func (r *Relay) verifyQuestionCaller(proc string, target sample.RelayAgent, all []sample.RelayAgent) bool {
+	if proc == "" {
+		return false
+	}
+	if target.Proc != "" && proc == target.Proc {
+		return true
+	}
+	pidS, wantStart, ok := strings.Cut(proc, ":")
+	if !ok {
+		return false
+	}
+	pid, err := strconv.Atoi(pidS)
+	if err != nil || pid <= 1 {
+		return false
+	}
+	_, _, start, ok := procStat(r.cfg.ProcRoot, pid)
+	if !ok || start != wantStart {
+		return false
+	}
+	return r.verifyHookCaller(pid, target, all)
+}
+
 // servesMany reports whether an agent process is the one that serves
 // several sessions: Codex's `app-server` daemon, opencode's `serve
 // --service`. Its arguments are read for this test only, never kept or
@@ -141,9 +340,17 @@ func procStat(root string, pid int) (comm string, ppid int, start string, ok boo
 	return st[open+1 : end], ppid, f[19], true
 }
 
-func exeName(root string, pid int) string {
+func exePath(root string, pid int) string {
 	l, err := os.Readlink(filepath.Join(root, strconv.Itoa(pid), "exe"))
 	if err != nil {
+		return ""
+	}
+	return l
+}
+
+func exeName(root string, pid int) string {
+	l := exePath(root, pid)
+	if l == "" {
 		return ""
 	}
 	return filepath.Base(l)

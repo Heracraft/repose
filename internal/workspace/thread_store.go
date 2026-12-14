@@ -32,6 +32,7 @@ type persistedThreadRecord struct {
 	ProviderSessions    map[AgentKind]providerSession `json:"provider_sessions,omitempty"`
 	ForkNext            bool                          `json:"fork_next,omitempty"`
 	PendingPriorContext string                        `json:"pending_prior_context,omitempty"`
+	SkipPriorContext    bool                          `json:"skip_prior_context,omitempty"`
 	TitleManual         bool                          `json:"title_manual,omitempty"`
 }
 
@@ -108,6 +109,30 @@ func (s *ThreadStore) LoadIndex(localMachine string) []ThreadSummary {
 					dirty = true
 				}
 				out = append(out, sum)
+			}
+			// Reconcile any per-thread files created after the last index write
+			// (e.g. crash between SaveThread and SaveIndex) so threads never vanish.
+			if entries, rerr := os.ReadDir(s.dir); rerr == nil {
+				for _, ent := range entries {
+					if ent.IsDir() {
+						continue
+					}
+					name := ent.Name()
+					if !strings.HasSuffix(name, ".json") || name == threadIndexFilename || strings.HasPrefix(name, ".") {
+						continue
+					}
+					id := strings.TrimSuffix(name, ".json")
+					if !isSafeThreadID(id) || seen[id] {
+						continue
+					}
+					rec, ok := s.LoadThread(id, localMachine)
+					if !ok {
+						continue
+					}
+					seen[id] = true
+					out = append(out, rec.Detail.ThreadSummary)
+					dirty = true
+				}
 			}
 			if dirty {
 				_ = s.SaveIndex(out)
@@ -226,6 +251,11 @@ func writeAtomicFile0600(dir, dst string, data []byte) error {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err

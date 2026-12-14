@@ -2,7 +2,7 @@
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
 	import { authState, onSignInLinkClick } from '$lib/auth.svelte';
-	import { signinHref } from '$lib/signin';
+	import { isTryReturn, signinHref } from '$lib/signin';
 	import { FEEDBACK_URL, SOURCE_URL, pricingHref } from '$lib/links';
 	import Logo from './Logo.svelte';
 	import AccountMenu from './AccountMenu.svelte';
@@ -21,6 +21,7 @@
 	    brand; every other page shows it still, and a pointer or keyboard
 	    focus replays it anywhere (DECISIONS I-779). */
 	let onLanding = $derived(page.url.pathname === '/');
+	let tryReturn = $derived(isTryReturn(page.url.pathname) ? page.url.pathname : undefined);
 
 	// The links' one look: full row height, so the
 	// current one's 1px accent edge lies on the header's rule; accent when
@@ -89,8 +90,8 @@
 					<!-- eslint-disable svelte/no-navigation-without-resolve -- signinHref() calls resolve('/signin') (lib/signin) -->
 					<a
 						class="hk-btn-secondary hk-btn-sm min-w-26"
-						href={signinHref()}
-						onclick={onSignInLinkClick}>Sign in</a
+						href={signinHref(tryReturn)}
+						onclick={(e) => onSignInLinkClick(e, tryReturn)}>Sign in</a
 					>
 					<!-- eslint-enable svelte/no-navigation-without-resolve -->
 				{/if}
@@ -103,10 +104,11 @@
 	.site-header {
 		position: sticky;
 		top: 0;
-		z-index: 30;
+		z-index: 40;
+		isolation: isolate;
 		border-bottom: 1px solid var(--hk-hairline);
 		/* Opaque: scrolled rows showed through a see-through header and
-		   their text printed over its links (council r1). */
-		background: var(--hk-bg);
+		   their text printed beside the logo (ENG-315, council r1). */
+		background-color: var(--hk-bg);
 	}
 </style>

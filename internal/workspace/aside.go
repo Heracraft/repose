@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -37,6 +38,7 @@ type asideRunSpec struct {
 type asideInvocation struct {
 	Bin      string
 	Args     []string
+	Env      []string
 	Protocol string
 }
 
@@ -70,8 +72,8 @@ func (s *Server) serveAside(w http.ResponseWriter, r *http.Request, machine, thr
 		return
 	}
 	var req AsideQuestionRequest
-	if err := decodeJSON(r, &req, 32<<10); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	question := strings.TrimSpace(req.Question)
@@ -272,7 +274,7 @@ func buildAsidePrompt(thread *ThreadDetail, machine, workDir, branch, question s
 	if thread != nil {
 		if title := strings.TrimSpace(thread.Title); title != "" {
 			b.WriteString("- Thread: ")
-			b.WriteString(truncateUTF8(title, 160))
+			b.WriteString(truncateInlineUTF8(collapseInlineWhitespace(title, 160), 160))
 			b.WriteByte('\n')
 		}
 		if thread.Status == "working" {
@@ -281,57 +283,105 @@ func buildAsidePrompt(thread *ThreadDetail, machine, workDir, branch, question s
 		allEdited := collectUniqueEditedFiles(thread.Turns, 24)
 		if len(allEdited) > 0 {
 			b.WriteString("- Edited files: ")
-			b.WriteString(strings.Join(allEdited, ", "))
+			b.WriteString(joinEditedFilesBounded(allEdited, 600))
 			b.WriteByte('\n')
 		}
 
 		if len(thread.Turns) > 0 {
-			b.WriteString("\nConversation context:\n")
-			start := 0
-			if len(thread.Turns) > maxAsideRecentTurns {
-				start = len(thread.Turns) - maxAsideRecentTurns
-				b.WriteString(fmt.Sprintf("(%d older turns omitted)\n", start))
+			type selectedTurn struct {
+				idx   int
+				entry string
+			}
+			selected := make([]selectedTurn, 0, maxAsideRecentTurns)
+			usedBytes := 0
+			omittedOlder := false
+			var scratch strings.Builder
+
+			// Walk newest-first so /btw ALWAYS keeps the most recent turns (including
+			// the currently streaming turn), never chops the tail, and stops cleanly
+			// at any explicit /clear Fresh session boundary.
+			for i := len(thread.Turns) - 1; i >= 0; i-- {
+				t := thread.Turns[i]
+				sysNote := strings.TrimSpace(t.SystemNote)
+				p := strings.TrimSpace(t.Prompt)
+				a := strings.TrimSpace(t.AssistantMD)
+				edited := joinEditedFilesBounded(t.EditedFiles, 280)
+				stepSummary := summarizeAsideSteps(t.Steps, 6)
+				if p == "" && a == "" && edited == "" && stepSummary == "" {
+					if sysNote == "Fresh session" {
+						break
+					}
+					continue
+				}
+				if len(selected) >= maxAsideRecentTurns {
+					omittedOlder = true
+					break
+				}
+
+				isRecent := len(selected) < 2
+				userCap := 500
+				asstCap := 900
+				if isRecent {
+					userCap = 1200
+					asstCap = 2400
+				}
+
+				scratch.Reset()
+				fmt.Fprintf(&scratch, "Turn %d", i+1)
+				if t.Streaming {
+					scratch.WriteString(" (in progress)")
+				}
+				scratch.WriteString(":\n")
+				if sysNote != "" {
+					scratch.WriteString("Note: ")
+					scratch.WriteString(collapseInlineWhitespace(sysNote, 160))
+					scratch.WriteByte('\n')
+				}
+				if p != "" {
+					scratch.WriteString("User: ")
+					scratch.WriteString(truncateMiddleUTF8(p, userCap))
+					scratch.WriteByte('\n')
+				}
+				if edited != "" {
+					scratch.WriteString("Edited: ")
+					scratch.WriteString(edited)
+					scratch.WriteByte('\n')
+				}
+				if stepSummary != "" {
+					scratch.WriteString("Steps: ")
+					scratch.WriteString(stepSummary)
+					scratch.WriteByte('\n')
+				}
+				if a != "" {
+					scratch.WriteString("Assistant: ")
+					scratch.WriteString(truncateMiddleUTF8(a, asstCap))
+					scratch.WriteByte('\n')
+				}
+				entry := scratch.String()
+				if len(selected) > 0 && usedBytes+len(entry)+1 > maxAsideContextBytes {
+					omittedOlder = true
+					break
+				}
+				selected = append(selected, selectedTurn{idx: i, entry: entry})
+				usedBytes += len(entry) + 1
+
+				if sysNote == "Fresh session" {
+					break
+				}
 			}
 
-			var ctxBuf strings.Builder
-			for i := start; i < len(thread.Turns); i++ {
-				t := thread.Turns[i]
-				if i > start {
-					ctxBuf.WriteByte('\n')
+			if len(selected) > 0 {
+				b.WriteString("\nConversation context:\n")
+				if omittedOlder {
+					fmt.Fprintf(&b, "(showing most recent %d turns)\n", len(selected))
 				}
-				ctxBuf.WriteString(fmt.Sprintf("Turn %d", i+1))
-				if t.Streaming {
-					ctxBuf.WriteString(" (in progress)")
-				}
-				ctxBuf.WriteString(":\n")
-				if note := strings.TrimSpace(t.SystemNote); note != "" {
-					ctxBuf.WriteString("Note: ")
-					ctxBuf.WriteString(truncateUTF8(collapseSpaces(note), 160))
-					ctxBuf.WriteByte('\n')
-				}
-				if p := strings.TrimSpace(t.Prompt); p != "" {
-					ctxBuf.WriteString("User: ")
-					ctxBuf.WriteString(truncateUTF8(p, 500))
-					ctxBuf.WriteByte('\n')
-				}
-				if len(t.EditedFiles) > 0 {
-					ctxBuf.WriteString("Edited: ")
-					ctxBuf.WriteString(strings.Join(t.EditedFiles, ", "))
-					ctxBuf.WriteByte('\n')
-				}
-				if stepSummary := summarizeAsideSteps(t.Steps, 6); stepSummary != "" {
-					ctxBuf.WriteString("Steps: ")
-					ctxBuf.WriteString(stepSummary)
-					ctxBuf.WriteByte('\n')
-				}
-				if a := strings.TrimSpace(t.AssistantMD); a != "" {
-					ctxBuf.WriteString("Assistant: ")
-					ctxBuf.WriteString(truncateUTF8(a, 900))
-					ctxBuf.WriteByte('\n')
+				for i := len(selected) - 1; i >= 0; i-- {
+					if i < len(selected)-1 {
+						b.WriteByte('\n')
+					}
+					b.WriteString(selected[i].entry)
 				}
 			}
-			b.WriteString(truncateUTF8(ctxBuf.String(), maxAsideContextBytes))
-			b.WriteByte('\n')
 		}
 	}
 
@@ -359,6 +409,9 @@ func collectUniqueEditedFiles(turns []Turn, limit int) []string {
 				break
 			}
 		}
+		if strings.TrimSpace(turns[i].SystemNote) == "Fresh session" {
+			break
+		}
 	}
 	return out
 }
@@ -378,7 +431,7 @@ func summarizeAsideSteps(steps []ToolStep, limit int) string {
 		if label == "" {
 			continue
 		}
-		item := truncateUTF8(collapseSpaces(label), 80)
+		item := truncateInlineUTF8(collapseInlineWhitespace(label, 80), 80)
 		if st.Status == "running" {
 			item += " [running]"
 		} else if st.Status == "error" {
@@ -452,13 +505,19 @@ func buildAsideCommand(spec asideRunSpec) asideInvocation {
 		args := []string{
 			"run",
 			"--archived",
+			"--agent", "plan",
 			"--format", "json",
 		}
 		if isSafeModelArg(model) {
 			args = append(args, "-m", model)
 		}
 		args = append(args, "--", spec.Prompt)
-		return asideInvocation{Bin: "opencode", Args: args, Protocol: "opencode"}
+		return asideInvocation{
+			Bin:      "opencode",
+			Args:     args,
+			Env:      []string{`OPENCODE_PERMISSION={"*":"deny"}`},
+			Protocol: "opencode",
+		}
 
 	case AgentPi:
 		args := []string{
@@ -499,6 +558,14 @@ func execAsideCLI(ctx context.Context, spec asideRunSpec) (asideExecResult, erro
 	if spec.WorkDir != "" {
 		cmd.Dir = spec.WorkDir
 	}
+	env := os.Environ()
+	if spec.HomeDir != "" {
+		env = replaceOrAppendEnv(env, "HOME", spec.HomeDir)
+	}
+	if len(inv.Env) > 0 {
+		env = append(env, inv.Env...)
+	}
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdoutBuf := &limitedBuffer{max: maxAsideOutputBytes}

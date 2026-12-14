@@ -7,6 +7,7 @@ import {
 	destroyRefusalMessage,
 	errorBannerText,
 	hostCell,
+	isProjectUUID,
 	offlineHostText,
 	ownHostName,
 	projectHostLabel,
@@ -196,5 +197,28 @@ describe('destroyRefusalMessage', () => {
 				'starting'
 			)
 		).toBeUndefined();
+	});
+});
+
+describe('isProjectUUID and disk pool row reasons (ENG-432, ENG-448)', () => {
+	it('distinguishes canonical UUIDs from project slugs', () => {
+		expect(isProjectUUID('01900000-0000-7000-8000-000000000001')).toBe(true);
+		expect(isProjectUUID('my-project-slug')).toBe(false);
+		expect(isProjectUUID('')).toBe(false);
+	});
+
+	it('surfaces disk_errors on running rows and disk_stopped on stopped rows', () => {
+		expect(
+			projectRowReason({
+				state: 'running',
+				last_error: "disk_errors: your host box's disk filled up. `repose restart app` repairs it"
+			})
+		).toContain('disk filled up');
+		expect(
+			projectRowReason({
+				state: 'stopped',
+				last_error: 'disk_stopped: your host box ran out of disk space. `repose start app` starts it'
+			})
+		).toContain('out of disk space');
 	});
 });

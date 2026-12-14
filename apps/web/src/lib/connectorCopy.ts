@@ -6,7 +6,7 @@
 /** How a machine gets access, one line per kind (ENG-338). */
 export const HOW: Record<string, string> = {
 	// A person is the subject of each line (direction A3, council r1).
-	aws: 'You store no keys. Each grant you approve lasts an hour.',
+	aws: 'You store no keys and keep AWS credentials off the machine. Repose signs each call outside it.',
 	azure: 'You store no keys. Each grant you approve lasts an hour.',
 	gcp: 'You store no keys. Each grant you approve lasts an hour.',
 	github: 'Your agents act as you on their own repository. You approve anything wider.',

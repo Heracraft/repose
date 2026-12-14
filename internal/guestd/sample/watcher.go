@@ -176,8 +176,10 @@ type windowState struct {
 	// seenAt is when this guestd first saw the window.
 	seenAt time.Time
 	// paneID and windowID are tmux's immutable "%N" and "@N" targets (I-2089).
+	// panePID is tmux's pane_pid for that pane.
 	paneID   string
 	windowID string
+	panePID  int
 	// inMode is true while the tmux pane is in copy-mode (I-2089).
 	inMode bool
 	// cwd is tmux's pane_current_path; local relay only, never logged or
@@ -645,6 +647,7 @@ func (w *Watcher) refreshPanes(ctx context.Context) {
 		if p.RootPID > 0 {
 			ws.paneID = p.PaneID
 			ws.windowID = p.WindowID
+			ws.panePID = p.RootPID
 			ws.inMode = p.InMode
 			ws.cwd = p.CWD
 			panes[p.RootPID] = p.Agent

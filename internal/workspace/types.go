@@ -37,6 +37,15 @@ const (
 	AgentPi       AgentKind = "pi"
 )
 
+func isValidAgentKind(a AgentKind) bool {
+	switch a {
+	case AgentClaude, AgentCodex, AgentOpenCode, AgentGemini, AgentAgy, AgentPi:
+		return true
+	default:
+		return false
+	}
+}
+
 type AccessMode string
 
 const (
@@ -189,12 +198,15 @@ type Turn struct {
 	ContextTokens int64            `json:"context_tokens"`
 	OutputTokens  int64            `json:"output_tokens"`
 	ExecutedModel string           `json:"executed_model,omitempty"`
+	Agent         AgentKind        `json:"agent,omitempty"`
 	Approval      *PendingApproval `json:"approval,omitempty"`
 }
 
 type QueuedMessage struct {
 	ID          string          `json:"id"`
 	Text        string          `json:"text"`
+	Mentions    []string        `json:"mentions,omitempty"`
+	Effort      EffortLevel     `json:"effort,omitempty"`
 	Attachments []AttachmentRef `json:"attachments,omitempty"`
 	CreatedAt   string          `json:"created_at"`
 }
@@ -649,8 +661,18 @@ type UpdateTriggerRequest struct {
 }
 
 type MachinePreferences struct {
-	NotifyWhenAway           bool `json:"notify_when_away"`
-	NotifyChannelsConfigured bool `json:"notify_channels_configured"`
+	NotifyWhenAway           bool        `json:"notify_when_away"`
+	NotifyChannelsConfigured bool        `json:"notify_channels_configured"`
+	DefaultAgent             AgentKind   `json:"default_agent,omitempty"`
+	DefaultModel             string      `json:"default_model,omitempty"`
+	DefaultEffort            EffortLevel `json:"default_effort,omitempty"`
+}
+
+type MachinePreferencesPatch struct {
+	NotifyWhenAway *bool        `json:"notify_when_away,omitempty"`
+	DefaultAgent   *AgentKind   `json:"default_agent,omitempty"`
+	DefaultModel   *string      `json:"default_model,omitempty"`
+	DefaultEffort  *EffortLevel `json:"default_effort,omitempty"`
 }
 
 type ScreenshotCaptureRequest struct {
@@ -731,4 +753,146 @@ type FsResponse struct {
 	HasImages    int            `json:"has_images,omitempty"`
 	Siblings     []FsEntry      `json:"siblings,omitempty"`
 	RawURL       string         `json:"raw_url,omitempty"`
+}
+
+// ---------- Per-Turn Checkpoints & Rewind ----------
+
+type CheckpointFileStat struct {
+	Path      string `json:"path"`
+	Status    string `json:"status"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+	Binary    bool   `json:"binary,omitempty"`
+}
+
+type TurnCheckpoint struct {
+	Ordinal   int                  `json:"ordinal"`
+	TurnIndex int                  `json:"turn_index"`
+	TurnID    string               `json:"turn_id,omitempty"`
+	Ref       string               `json:"ref,omitempty"`
+	CommitOID string               `json:"commit_oid,omitempty"`
+	Status    string               `json:"status"` // "ready" | "missing" | "error"
+	CreatedAt string               `json:"created_at,omitempty"`
+	Files     []CheckpointFileStat `json:"files"`
+	Additions int                  `json:"additions"`
+	Deletions int                  `json:"deletions"`
+}
+
+type ThreadCheckpointsResponse struct {
+	ThreadID           string           `json:"thread_id"`
+	Worktree           string           `json:"worktree"`
+	IsGitRepo          bool             `json:"is_git_repo"`
+	IsIsolatedWorktree bool             `json:"is_isolated_worktree"`
+	Checkpoints        []TurnCheckpoint `json:"checkpoints"`
+}
+
+type CheckpointDiffResponse struct {
+	ThreadID    string               `json:"thread_id"`
+	FromOrdinal int                  `json:"from_ordinal"`
+	ToOrdinal   int                  `json:"to_ordinal"`
+	Status      string               `json:"status"` // "ready" | "missing"
+	Files       []CheckpointFileStat `json:"files"`
+	Additions   int                  `json:"additions"`
+	Deletions   int                  `json:"deletions"`
+	Patch       string               `json:"patch"`
+	Truncated   bool                 `json:"truncated,omitempty"`
+}
+
+type RewindThreadRequest struct {
+	TurnIndex   int  `json:"turn_index"`
+	RevertFiles bool `json:"revert_files"`
+}
+
+type RewindThreadResponse struct {
+	Thread            ThreadDetail    `json:"thread"`
+	Prompt            string          `json:"prompt"`
+	Attachments       []AttachmentRef `json:"attachments,omitempty"`
+	RevertedFiles     bool            `json:"reverted_files"`
+	PrunedCheckpoints int             `json:"pruned_checkpoints"`
+}
+
+// ---------- Branches, Worktrees & Ship / PR ----------
+
+type GitBranchInfo struct {
+	Name         string `json:"name"`
+	IsCurrent    bool   `json:"is_current"`
+	IsDefault    bool   `json:"is_default"`
+	IsRemote     bool   `json:"is_remote"`
+	WorktreePath string `json:"worktree_path,omitempty"`
+	Upstream     string `json:"upstream,omitempty"`
+	Ahead        int    `json:"ahead,omitempty"`
+	Behind       int    `json:"behind,omitempty"`
+}
+
+type GitPRInfo struct {
+	Number      int    `json:"number"`
+	Title       string `json:"title"`
+	URL         string `json:"url"`
+	State       string `json:"state"` // "OPEN" | "MERGED" | "CLOSED"
+	IsDraft     bool   `json:"is_draft,omitempty"`
+	HeadRefName string `json:"head_ref_name,omitempty"`
+	BaseRefName string `json:"base_ref_name,omitempty"`
+}
+
+type GitBranchesResponse struct {
+	IsGitRepo      bool            `json:"is_git_repo"`
+	Worktree       string          `json:"worktree"`
+	CurrentBranch  string          `json:"current_branch"`
+	DefaultBranch  string          `json:"default_branch"`
+	HasRemote      bool            `json:"has_remote"`
+	Ahead          int             `json:"ahead"`
+	Behind         int             `json:"behind"`
+	AheadOfDefault int             `json:"ahead_of_default"`
+	Branches       []GitBranchInfo `json:"branches"`
+	Worktrees      []Worktree      `json:"worktrees"`
+	PR             *GitPRInfo      `json:"pr,omitempty"`
+}
+
+type CreateWorktreeRequest struct {
+	Branch     string `json:"branch,omitempty"`
+	BaseBranch string `json:"base_branch,omitempty"`
+	FromRemote bool   `json:"from_remote,omitempty"`
+	Path       string `json:"path,omitempty"`
+}
+
+type CreateWorktreeResponse struct {
+	Worktree  Worktree   `json:"worktree"`
+	Worktrees []Worktree `json:"worktrees"`
+}
+
+type CheckoutBranchRequest struct {
+	Worktree   string `json:"worktree,omitempty"`
+	Branch     string `json:"branch"`
+	Create     bool   `json:"create,omitempty"`
+	BaseBranch string `json:"base_branch,omitempty"`
+}
+
+type CheckoutBranchResponse struct {
+	Branch   string `json:"branch"`
+	Worktree string `json:"worktree"`
+}
+
+type GitShipRequest struct {
+	Worktree             string   `json:"worktree,omitempty"`
+	Action               string   `json:"action"` // "init" | "commit" | "push" | "commit_push" | "commit_push_pr" | "push_pr" | "create_pr" | "pull"
+	Message              string   `json:"message,omitempty"`
+	Files                []string `json:"files,omitempty"`
+	NewBranch            string   `json:"new_branch,omitempty"`
+	ConfirmDefaultBranch bool     `json:"confirm_default_branch,omitempty"`
+	PRTitle              string   `json:"pr_title,omitempty"`
+	PRBody               string   `json:"pr_body,omitempty"`
+	BaseBranch           string   `json:"base_branch,omitempty"`
+	Draft                bool     `json:"draft,omitempty"`
+}
+
+type GitShipResponse struct {
+	Action        string     `json:"action"`
+	Branch        string     `json:"branch"`
+	CreatedBranch string     `json:"created_branch,omitempty"`
+	CommitSHA     string     `json:"commit_sha,omitempty"`
+	CommitSummary string     `json:"commit_summary,omitempty"`
+	Pushed        bool       `json:"pushed,omitempty"`
+	Pulled        bool       `json:"pulled,omitempty"`
+	PR            *GitPRInfo `json:"pr,omitempty"`
+	Initialized   bool       `json:"initialized,omitempty"`
 }

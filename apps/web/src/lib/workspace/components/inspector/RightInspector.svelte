@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { MediaQuery } from 'svelte/reactivity';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import DiffInspector from './DiffInspector.svelte';
 	import FileInspector from './FileInspector.svelte';
 	import MachineBrowserView from './MachineBrowserView.svelte';
 	import MachineInspector from './MachineInspector.svelte';
@@ -17,6 +18,7 @@
 	const isPreview = $derived(rawMode === 'preview');
 	const isBrowser = $derived(rawMode === 'browser');
 	const isFile = $derived(rawMode === 'file');
+	const isDiff = $derived(rawMode === 'diff');
 
 	function closeInspector(): void {
 		if (isFile) {
@@ -34,12 +36,14 @@
 <aside
 	class="ws-inspector"
 	class:is-full={isFullWidth}
-	class:is-machine={!isPreview && !isBrowser && !isFile}
+	class:is-machine={!isPreview && !isBrowser && !isFile && !isDiff}
 	aria-label="Workspace inspector"
 	data-inspector-mode={rawMode}
 >
 	<div class="ws-inspector-body">
-		{#if isFile}
+		{#if isDiff}
+			<DiffInspector onClose={showClose && !isMobile ? closeInspector : undefined} />
+		{:else if isFile}
 			<FileInspector
 				{isMobile}
 				fullWidth={isFullWidth}

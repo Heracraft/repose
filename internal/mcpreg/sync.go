@@ -39,6 +39,27 @@ func Sync(p Paths, agents []string, stderr io.Writer) {
 	}
 }
 
+// withSyncLock acquires ~/.repose/mcp/.lock, runs fn, releases the lock, and
+// restarts opencode's background service if fn reports opencode's config changed.
+func withSyncLock(p Paths, warn func(string), fn func() (opencodeChanged bool, err error)) error {
+	if err := os.MkdirAll(p.Dir(), 0o700); err != nil {
+		return fmt.Errorf("cannot make ~/.repose/mcp: %w", err)
+	}
+	unlock, err := flockFile(p.Dir()+"/.lock", syncLockWait)
+	if err != nil {
+		return fmt.Errorf("another repose-mcp sync held ~/.repose/mcp/.lock; try again")
+	}
+	opencodeChanged, fnErr := fn()
+	unlock()
+	if fnErr != nil {
+		return fnErr
+	}
+	if opencodeChanged {
+		restartOpencode(warn)
+	}
+	return nil
+}
+
 // syncLocked is Sync's work under the lock. It reports whether opencode's
 // config changed, so that the caller restarts its service.
 func syncLocked(p Paths, agents []string, warn func(string)) (opencodeChanged bool) {
@@ -52,6 +73,12 @@ func syncLocked(p Paths, agents []string, warn func(string)) (opencodeChanged bo
 		return false
 	}
 	defer unlock()
+	return syncHoldingLock(p, agents, warn)
+}
+
+// syncHoldingLock renders and writes every requested agent's config while the
+// caller already holds ~/.repose/mcp/.lock.
+func syncHoldingLock(p Paths, agents []string, warn func(string)) (opencodeChanged bool) {
 
 	reg := Load(p)
 	for _, pr := range reg.Problems {

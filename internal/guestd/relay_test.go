@@ -94,11 +94,14 @@ func TestRelayThroughSay(t *testing.T) {
 		t.Fatalf("typed:\n%s", typed)
 	}
 
+	// Claude's own hooks run under claude (pid 101), not codex (pid 201) (ENG-318).
+	writeProc(t, h, os.Getpid(), 101, "repose-hook")
 	for _, kind := range []string{"prompt", "completed"} {
 		if code, _ := post("/", `{"agent":"claude","kind":"`+kind+`","summary":"3 passed","window":"claude"}`); code != http.StatusNoContent {
 			t.Fatalf("%s hook: %d", kind, code)
 		}
 	}
+	writeProc(t, h, os.Getpid(), 201, "repose-hook")
 	code, ev := post("/relay/wait", `{"timeout_s":2}`)
 	if code != http.StatusOK || ev["kind"] != "turn_ended" || ev["reply_to"] != sent["msg_id"] || ev["summary"] != "3 passed" {
 		t.Fatalf("wait: %d %v", code, ev)
@@ -346,15 +349,19 @@ func TestRelayPromptBeforeTyped(t *testing.T) {
 	h.runner.Hook = func(spec sysdep.RunSpec) {
 		if !fired && len(spec.Argv) == 3 && spec.Argv[0] == "sh" && strings.Contains(spec.Argv[2], "repose_pp=") {
 			fired = true
-			// Claude Code's UserPromptSubmit, during the script's sleep.
+			// Claude Code's UserPromptSubmit runs under claude (pid 101), during the script's sleep (ENG-318).
+			writeProc(t, h, os.Getpid(), 101, "repose-hook")
 			post("/", `{"agent":"claude","kind":"prompt","window":"claude"}`)
+			writeProc(t, h, os.Getpid(), 201, "repose-hook")
 		}
 	}
 	code, sent := post("/relay/send", `{"to":"claude","text":"run the tests"}`)
 	if code != http.StatusOK || sent["state"] != "delivered" || !fired {
 		t.Fatalf("send: %d %v fired=%v", code, sent, fired)
 	}
+	writeProc(t, h, os.Getpid(), 101, "repose-hook")
 	post("/", `{"agent":"claude","kind":"completed","summary":"3 passed","window":"claude"}`)
+	writeProc(t, h, os.Getpid(), 201, "repose-hook")
 	code, ev := post("/relay/wait", `{"timeout_s":2}`)
 	if code != http.StatusOK || ev["kind"] != "turn_ended" || ev["reply_to"] != sent["msg_id"] {
 		t.Fatalf("wait after the message's turn: %d %v; want turn_ended reply_to %v", code, ev, sent["msg_id"])

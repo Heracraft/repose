@@ -13,6 +13,7 @@
 	import { onMount } from 'svelte';
 	import StateDot from '$lib/components/StateDot.svelte';
 	import { eventKind, eventSummary, notSent, toneDot as dotFor } from '$lib/events';
+	import { billingStore } from '$lib/billing.svelte';
 	import { clockTime, dateTime } from '$lib/format';
 	import { agentLink } from '$lib/agent-link';
 	import { splitTicks } from './ticks';
@@ -91,10 +92,10 @@
 	     as code, never the backticks (I-837). An agent's markdown is drawn
 	     as its words, bold as words and code as code, lists joined on one
 	     line (council r1; pass2-dash N5 kept the raw syntax). -->
-	{#snippet words()}{#if event.source === 'api'}{#each splitTicks(event.summary) as part, i (i)}{#if part.code}<code
+	{#snippet words()}{#if event.source === 'api' && event.kind !== 'agent_prompted'}{#each splitTicks(event.summary) as part, i (i)}{#if part.code}<code
 						>{part.text}</code
 					>{:else}{part.text}{/if}{/each}{:else}<AgentText
-				text={eventSummary(event.kind, event.summary)}
+				text={eventSummary(event.kind, event.summary, billingStore.me?.handle)}
 				mode="preview"
 			/>{/if}{/snippet}
 	<span class="summary">

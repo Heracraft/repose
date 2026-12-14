@@ -1,5 +1,7 @@
 import * as apiClient from '$lib/api/client';
 import { ApiError, NetworkError } from '$lib/api/errors';
+import { remoteForApi } from '$lib/format';
+import { parseGitHubRepo } from '$lib/githubRepo';
 import type {
 	ConnectorGrant as ApiConnectorGrant,
 	Project,
@@ -109,6 +111,7 @@ export function questionToPendingApproval(q: Question, machineSlug: string): Pen
 		scope: q.grant?.scope,
 		scope_description: q.grant?.scope_description,
 		duration_s: q.grant?.duration_s,
+		...(q.grant ? { fixed_duration: true } : {}),
 		confirm_web_only: q.grant?.confirm,
 		reason: q.text,
 		status: q.state === 'pending' ? 'pending' : q.state === 'answered' ? 'granted' : 'denied',
@@ -134,6 +137,7 @@ export function pickDefaultHostedSlug(machines: readonly Machine[]): string {
 export interface ParsedWorkspaceError {
 	message: string;
 	code?: string;
+	hint?: string;
 	pendingBaseVersion?: string | null;
 	displayPath?: string;
 	parentPath?: string;
@@ -164,6 +168,7 @@ export function parseWorkspaceErrorBody(
 ): ParsedWorkspaceError {
 	let message = fallbackText?.trim() || `Request failed (${status})`;
 	let code: string | undefined;
+	let hint: string | undefined;
 	let pendingBaseVersion: string | null | undefined;
 	let displayPath: string | undefined;
 	let parentPath: string | undefined;
@@ -179,12 +184,18 @@ export function parseWorkspaceErrorBody(
 			if (typeof nested.code === 'string' && nested.code) {
 				code = nested.code;
 			}
+			if (typeof nested.hint === 'string' && nested.hint) {
+				hint = nested.hint;
+			}
 			if (nested.detail && typeof nested.detail === 'object') {
 				const detail = nested.detail as Record<string, unknown>;
 				if (typeof detail.pending_base_version === 'string') {
 					pendingBaseVersion = detail.pending_base_version;
 				} else if (detail.pending_base_version === null) {
 					pendingBaseVersion = null;
+				}
+				if (!hint && typeof detail.hint === 'string' && detail.hint) {
+					hint = detail.hint;
 				}
 				if (typeof detail.display_path === 'string' && detail.display_path) {
 					displayPath = detail.display_path;
@@ -205,6 +216,9 @@ export function parseWorkspaceErrorBody(
 			}
 		}
 
+		if (!hint && typeof rec.hint === 'string' && rec.hint) {
+			hint = rec.hint;
+		}
 		if (pendingBaseVersion === undefined) {
 			if (typeof rec.pending_base_version === 'string') {
 				pendingBaseVersion = rec.pending_base_version;
@@ -226,6 +240,7 @@ export function parseWorkspaceErrorBody(
 	return {
 		message,
 		code,
+		...(hint ? { hint } : {}),
 		pendingBaseVersion,
 		...(displayPath ? { displayPath } : {}),
 		...(parentPath ? { parentPath } : {}),
@@ -376,13 +391,19 @@ export function resolveHostedTriggerName(machineSlug: string, triggerId: string)
 export async function fetchHostedFleet(opts?: {
 	passive?: boolean;
 }): Promise<FleetResponse & { local_slug: string }> {
+	let questionsLoaded = true;
 	const [projects, questions] = await Promise.all([
 		apiClient.listProjects(opts?.passive ? { passive: true } : undefined),
-		apiClient.listQuestions('pending', { passive: true }).catch(() => [] as Question[])
+		apiClient.listQuestions('pending', { passive: true }).catch(() => {
+			questionsLoaded = false;
+			return [] as Question[];
+		})
 	]);
 
 	workspaceMode.registerProjects(projects);
-	rememberControlPlaneQuestions(questions, true);
+	if (questionsLoaded) {
+		rememberControlPlaneQuestions(questions, true);
+	}
 
 	const slugById = new Map(projects.map((p) => [p.id, p.slug]));
 	const pendingApprovals: PendingApproval[] = [];
@@ -464,13 +485,54 @@ export async function decideHostedControlPlaneQuestion(
 	};
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Fallback for hosted control-plane grant questions when the in-memory question
+ * map missed (e.g. transient poll error or cross-tab cache race). Only triggers
+ * for UUID approval IDs so guest-local tool_exec IDs still route to the guest.
+ */
+export async function decideHostedControlPlaneQuestionFallback(
+	machineSlug: string,
+	approvalId: string,
+	body: ApprovalDecisionRequest
+): Promise<ApprovalDecisionResponse | undefined> {
+	if (!UUID_RE.test(approvalId)) return undefined;
+	if (body.decision === 'allow_once' || body.decision === 'allow_session') return undefined;
+	const projectId = workspaceMode.projectIdForSlug(machineSlug);
+	if (!projectId) return undefined;
+	const answer = body.decision === 'deny' ? 'Deny' : 'Grant';
+	const updated = await apiClient.answerQuestion(projectId, approvalId, answer);
+	deleteControlPlaneQuestion(approvalId);
+	return {
+		approval: questionToPendingApproval(updated, machineSlug)
+	};
+}
+
 export async function createHostedMachine(
 	body: CreateMachineRequest
 ): Promise<{ machine: Machine }> {
+	const rawRepo = body.repo?.trim() || '';
+	const parsedGitHub = rawRepo ? parseGitHubRepo(rawRepo) : null;
+	const remoteUrl = parsedGitHub
+		? parsedGitHub.remoteUrl
+		: rawRepo
+			? remoteForApi(rawRepo)
+			: undefined;
+	const shouldClone = Boolean(parsedGitHub && (body.clone ?? true));
+	const tz =
+		typeof Intl !== 'undefined'
+			? Intl.DateTimeFormat().resolvedOptions().timeZone || undefined
+			: undefined;
+
 	const project = await apiClient.createProject({
 		name: body.name,
 		class: body.size,
-		remote_url: body.repo?.trim() || undefined
+		...(remoteUrl ? { remote_url: remoteUrl } : undefined),
+		...(shouldClone ? { clone: true } : undefined),
+		...(tz ? { tz } : undefined),
+		...(body.placement ? { placement: body.placement } : undefined),
+		...(body.host ? { host: body.host } : undefined)
 	});
 	workspaceMode.registerProject(project);
 	return { machine: projectToMachine(project) };

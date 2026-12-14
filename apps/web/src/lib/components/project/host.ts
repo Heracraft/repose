@@ -1,4 +1,4 @@
-import { platformStopReason } from '$lib/abuse';
+import { diskErrorsReason, platformStopReason } from '$lib/abuse';
 import { ApiError } from '$lib/api/errors';
 import type { GuestState, OwnedHost, Project } from '$lib/api/types';
 import { bootFallbackReason } from '$lib/bootfail';
@@ -93,9 +93,17 @@ export function waitingForHostText(p: Pick<Project, 'state' | 'waiting_for_host'
 	return `Waiting for ${who} to finish installing. This project starts there when it's ready.`;
 }
 
+const PROJECT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Whether a `/projects/[id]` route parameter is already a canonical UUID (ENG-432). */
+export function isProjectUUID(v: string): boolean {
+	return PROJECT_UUID_RE.test(v);
+}
+
 /**
  * The reason line shown on a `/projects` row: a wait for the account's host,
- * an abuse stop, a boot fallback, or an error's sentence.
+ * an abuse/oom/disk stop, disk errors on a running machine, a boot fallback,
+ * or an error's sentence.
  */
 export function projectRowReason(
 	p: Pick<Project, 'state' | 'last_error'> & Partial<Pick<Project, 'waiting_for_host'>>
@@ -104,6 +112,8 @@ export function projectRowReason(
 	if (waiting) return waiting;
 	const abuse = platformStopReason(p);
 	if (abuse) return abuse;
+	const diskErr = diskErrorsReason(p);
+	if (diskErr) return diskErr;
 	const boot = bootFallbackReason(p);
 	if (boot) return boot;
 	return errorDetailText(p);

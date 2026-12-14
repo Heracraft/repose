@@ -41,6 +41,8 @@ type ServerStatus struct {
 	Scope        string   `json:"scope,omitempty"`
 	Scopes       []string `json:"scopes,omitempty"`
 	NarrowScopes []string `json:"narrow_scopes,omitempty"`
+	// Disabled is true for a user-configured server toggled off in user.json.
+	Disabled bool `json:"disabled,omitempty"`
 }
 
 // layer is where an agent's entry was found.
@@ -147,6 +149,18 @@ func ReadStatus(p Paths) (*Status, error) {
 		}
 		row(k)
 	}
+	// Disabled user servers stay visible in status so callers can toggle them back on.
+	for _, n := range sortedKeys(reg.User.Servers) {
+		srv := reg.User.Servers[n]
+		if !disabled(srv) || !ValidName(n) {
+			continue
+		}
+		r := row(key{n, FromUser, ""})
+		r.Disabled = true
+		if r.State == "" {
+			r.State = "disabled"
+		}
+	}
 	// A connector with no MCP server here still has a row, so the user
 	// sees it and its grant.
 	for name, e := range reg.NoMCP {
@@ -190,6 +204,17 @@ func ReadStatus(p Paths) (*Status, error) {
 			parts = append(parts, r.State)
 		}
 		switch k.from {
+		case FromUser:
+			if s := reg.User.Servers[k.name]; s != nil && !disabled(s) {
+				r.Needs = Needs(s, p.SecretsDir)
+				if transport(s) == "stdio" {
+					raw := str(s, "command")
+					cmd := Expand(raw, p.SecretsDir)
+					if _, err := exec.LookPath(cmd); err != nil && cmd != "" {
+						r.Missing = []string{raw}
+					}
+				}
+			}
 		case FromLaptop:
 			if s := laptopServer(k.name, k.checkout); s != nil {
 				r.Needs = Needs(s, p.SecretsDir)
@@ -239,7 +264,7 @@ func ReadStatus(p Paths) (*Status, error) {
 		for _, m := range r.Missing {
 			parts = append(parts, m+" missing")
 		}
-		if k.from != FromMachine && k.from != FromProject {
+		if k.from != FromMachine && k.from != FromProject && !r.Disabled {
 			for _, agent := range Agents {
 				if contains(r.Agents, agent) {
 					continue
@@ -334,7 +359,7 @@ func codexLink(p Paths) bool {
 }
 
 func fromRank(f string) int {
-	for i, x := range []string{FromRepose, FromLaptop, FromProject, FromForward, FromMachine} {
+	for i, x := range []string{FromRepose, FromUser, FromLaptop, FromProject, FromForward, FromMachine} {
 		if x == f {
 			return i
 		}

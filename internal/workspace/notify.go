@@ -117,18 +117,77 @@ func (n *WorkspaceNotifier) channelsConfiguredWithOverride() (configured bool, o
 
 // SetNotifyWhenAway updates and optionally persists the notify_when_away preference.
 func (n *WorkspaceNotifier) SetNotifyWhenAway(machine string, enabled bool) (MachinePreferences, error) {
+	return n.UpdatePreferences(machine, MachinePreferencesPatch{
+		NotifyWhenAway: &enabled,
+	})
+}
+
+// UpdatePreferences applies a partial preference update for machine and persists it to disk.
+func (n *WorkspaceNotifier) UpdatePreferences(machine string, patch MachinePreferencesPatch) (MachinePreferences, error) {
 	if !isSafeSlug(machine) {
 		return MachinePreferences{}, errors.New("invalid machine slug")
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	p := n.prefs[machine]
-	p.NotifyWhenAway = enabled
+	prev, hadPrev := n.prefs[machine]
+	p := prev
+	changed := false
+
+	if patch.NotifyWhenAway != nil {
+		if p.NotifyWhenAway != *patch.NotifyWhenAway {
+			p.NotifyWhenAway = *patch.NotifyWhenAway
+			changed = true
+		}
+	}
+	if patch.DefaultAgent != nil {
+		ag := AgentKind(strings.ToLower(strings.TrimSpace(string(*patch.DefaultAgent))))
+		if ag != "" && !isValidAgentKind(ag) {
+			return MachinePreferences{}, fmt.Errorf("invalid default_agent %q", *patch.DefaultAgent)
+		}
+		if p.DefaultAgent != ag {
+			p.DefaultAgent = ag
+			changed = true
+		}
+	}
+	if patch.DefaultModel != nil {
+		model := strings.TrimSpace(*patch.DefaultModel)
+		if model != "" && !isSafeModelArg(model) {
+			return MachinePreferences{}, errors.New("invalid default_model")
+		}
+		if p.DefaultModel != model {
+			p.DefaultModel = model
+			changed = true
+		}
+	}
+	if patch.DefaultEffort != nil {
+		rawEff := strings.TrimSpace(string(*patch.DefaultEffort))
+		var eff EffortLevel
+		if rawEff != "" {
+			eff = normalizeEffort(*patch.DefaultEffort)
+			if eff == EffortNone {
+				return MachinePreferences{}, fmt.Errorf("invalid default_effort %q", *patch.DefaultEffort)
+			}
+		}
+		if p.DefaultEffort != eff {
+			p.DefaultEffort = eff
+			changed = true
+		}
+	}
+
+	if !changed {
+		return p, nil
+	}
+
 	n.prefs[machine] = p
 	if n.prefsPath != "" {
 		if err := n.savePrefsLocked(); err != nil {
-			return p, err
+			if hadPrev {
+				n.prefs[machine] = prev
+			} else {
+				delete(n.prefs, machine)
+			}
+			return prev, err
 		}
 	}
 	return p, nil
@@ -264,9 +323,19 @@ func (n *WorkspaceNotifier) loadPrefsLocked() {
 		return
 	}
 	for slug, p := range doc.Machines {
-		if isSafeSlug(slug) {
-			n.prefs[slug] = p
+		if !isSafeSlug(slug) {
+			continue
 		}
+		p.DefaultAgent = AgentKind(strings.ToLower(strings.TrimSpace(string(p.DefaultAgent))))
+		if !isValidAgentKind(p.DefaultAgent) {
+			p.DefaultAgent = ""
+		}
+		p.DefaultModel = strings.TrimSpace(p.DefaultModel)
+		if !isSafeModelArg(p.DefaultModel) {
+			p.DefaultModel = ""
+		}
+		p.DefaultEffort = normalizeEffort(p.DefaultEffort)
+		n.prefs[slug] = p
 	}
 }
 

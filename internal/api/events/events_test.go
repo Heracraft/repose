@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -216,16 +217,115 @@ func TestOperatorLoginWritesOneAuditRow(t *testing.T) {
 	if err := pool.QueryRow(ctx, "select actor, target, detail from audit_log where action = 'operator_login'").Scan(&actor, &target, &detail); err != nil {
 		t.Fatal(err)
 	}
-	if actor != "operator:alice" || target != hostID.String() || detail["serial"] != float64(42) || detail["key_id"] != "operator:alice" || detail["host_event_id"] != ev.EventId {
+	if actor != "host:"+hostID.String() || target != hostID.String() || detail["serial"] != float64(42) || detail["key_id"] != "operator:alice" || detail["key_fingerprint"] != "SHA256:abc" || detail["host_event_id"] != ev.EventId {
 		t.Fatalf("row %s %s %v", actor, target, detail)
 	}
-	// A plain key (the bootstrap key) is identified by its fingerprint.
+	// A plain key (the bootstrap key) still uses the authenticated host actor
+	// while keeping the reported fingerprint in detail (ENG-320).
 	ev2 := &hostdv1.Event{EventId: store.NewID().String(), Ts: time.Now().Unix(), Ev: &hostdv1.Event_OperatorLogin{OperatorLogin: &hostdv1.OperatorLogin{PamType: "open_session", UserPresent: true, KeyFingerprint: "SHA256:boot"}}}
 	if !ing.OnEvent(ctx, hostID, ev2) {
 		t.Fatal("second login not acked")
 	}
-	if err := pool.QueryRow(ctx, "select actor from audit_log where detail->>'host_event_id' = $1", ev2.EventId).Scan(&actor); err != nil || actor != "operator:key:SHA256:boot" {
-		t.Fatalf("plain-key actor %q %v", actor, err)
+	var detail2 map[string]any
+	if err := pool.QueryRow(ctx, "select actor, detail from audit_log where detail->>'host_event_id' = $1", ev2.EventId).Scan(&actor, &detail2); err != nil || actor != "host:"+hostID.String() || detail2["key_fingerprint"] != "SHA256:boot" {
+		t.Fatalf("plain-key row %q %v %v", actor, detail2, err)
+	}
+}
+
+// ENG-320: a compromised owned host cannot forge arbitrary audit actors (such
+// as "admin" or another user's actor) via OperatorLogin.KeyId or KeyFingerprint;
+// actor is always derived from the authenticated hostID while preserving the
+// host-reported key_id in detail. Event deduplication is also scoped per host.
+func TestOperatorLoginRejectsHostForgedActor(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := events.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	hostA := store.NewID()
+	hostB := store.NewID()
+	sharedEventID := store.NewID().String()
+
+	for _, tc := range []struct {
+		name  string
+		host  uuid.UUID
+		evID  string
+		keyID string
+		fp    string
+	}{
+		{"forged admin key_id", hostA, sharedEventID, "admin", "SHA256:evil1"},
+		{"forged user actor", hostA, store.NewID().String(), "user:00000000-0000-0000-0000-000000000001", "SHA256:evil2"},
+		{"forged fingerprint only", hostA, store.NewID().String(), "", "SHA256:evil3"},
+		{"other host reusing same event id", hostB, sharedEventID, "operator:bob", "SHA256:bob"},
+	} {
+		ev := &hostdv1.Event{
+			EventId: tc.evID,
+			Ts:      time.Now().Unix(),
+			Ev: &hostdv1.Event_OperatorLogin{OperatorLogin: &hostdv1.OperatorLogin{
+				PamType: "open_session", UserPresent: true, KeyId: tc.keyID, KeyFingerprint: tc.fp,
+			}},
+		}
+		if !ing.OnEvent(ctx, tc.host, ev) {
+			t.Fatalf("%s: not acked", tc.name)
+		}
+		var actor, target string
+		var detail map[string]any
+		if err := pool.QueryRow(ctx,
+			"select actor, target, detail from audit_log where action = 'operator_login' and target = $1 and detail->>'host_event_id' = $2",
+			tc.host.String(), tc.evID).Scan(&actor, &target, &detail); err != nil {
+			t.Fatalf("%s: query audit_log: %v", tc.name, err)
+		}
+		wantActor := "host:" + tc.host.String()
+		if actor != wantActor {
+			t.Fatalf("%s: actor = %q, want %q (host-supplied key_id must not become actor)", tc.name, actor, wantActor)
+		}
+		if target != tc.host.String() {
+			t.Fatalf("%s: target = %q, want %q", tc.name, target, tc.host.String())
+		}
+		if detail["key_id"] != tc.keyID || detail["key_fingerprint"] != tc.fp {
+			t.Fatalf("%s: detail = %v, want key_id=%q key_fingerprint=%q", tc.name, detail, tc.keyID, tc.fp)
+		}
+	}
+}
+
+// ENG-320: concurrent duplicate deliveries of the same (hostID, host_event_id)
+// OperatorLogin event must atomically deduplicate to exactly one audit_log row.
+func TestOperatorLoginConcurrentDeliveriesWriteOneAuditRow(t *testing.T) {
+	pool := testdb.Open(t)
+	ctx := context.Background()
+	ing := events.New(pool, metrics.NewNop(), slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	hostID := store.NewID()
+	ev := &hostdv1.Event{
+		EventId: store.NewID().String(),
+		Ts:      time.Now().Unix(),
+		Ev: &hostdv1.Event_OperatorLogin{OperatorLogin: &hostdv1.OperatorLogin{
+			PamType: "open_session", UserPresent: true, KeyId: "operator:alice", Serial: 99, KeyFingerprint: "SHA256:conc",
+		}},
+	}
+
+	const workers = 16
+	start := make(chan struct{})
+	acked := make([]bool, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			acked[idx] = ing.OnEvent(ctx, hostID, ev)
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, ok := range acked {
+		if !ok {
+			t.Fatalf("worker %d not acked", i)
+		}
+	}
+	var n int
+	if err := pool.QueryRow(ctx,
+		"select count(*) from audit_log where action = 'operator_login' and target = $1 and detail->>'host_event_id' = $2",
+		hostID.String(), ev.EventId).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("concurrent operator_login rows = %d (err %v), want 1", n, err)
 	}
 }
 

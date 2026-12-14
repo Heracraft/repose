@@ -1,6 +1,14 @@
 <script lang="ts">
+	import { resolve } from '$app/paths';
+	import { listHosts } from '$lib/api/client';
+	import type { OwnedHost, Placement } from '$lib/api/types';
+	import { billingStore } from '$lib/billing.svelte';
+	import { parseGitHubRepo, suggestMachineSlug } from '$lib/githubRepo';
+	import { hostStateWord } from '$lib/offlinehost';
+	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { CreateMachineRequest } from '$lib/workspace/types';
+	import GitHubRepoPicker from './GitHubRepoPicker.svelte';
 	import Icons from './Icons.svelte';
 
 	type MachineSize = CreateMachineRequest['size'];
@@ -13,24 +21,73 @@
 	];
 
 	let name = $state('');
+	let nameTouched = $state(false);
 	let size = $state<MachineSize>('small');
 	let repoUrl = $state('');
+	let cloneBlocked = $state(false);
+	let hosts = $state<OwnedHost[]>([]);
+	let hostsRead = $state(false);
+	let runsOn = $state<string>('own');
 	let submitting = $state(false);
 	let errorMsg = $state<string | null>(null);
 	let nameInputEl = $state<HTMLInputElement | null>(null);
 
+	const isHosted = $derived(workspaceMode.isHosted);
+	const hostedAllowed = $derived(billingStore.me?.billing?.plan !== 'own');
+	const onOwnHost = $derived(
+		isHosted && (!hostedAllowed || (hosts.length > 0 && runsOn !== 'hosted'))
+	);
+	const noHost = $derived(isHosted && !hostedAllowed && hostsRead && hosts.length === 0);
+	const existingSlugs = $derived(workspaceStore.machines.map((m) => m.slug));
+
+	function placementBody(v: string): { placement: Placement; host?: string } {
+		if (v === 'own' || v === 'hosted') return { placement: v };
+		return { placement: 'own', host: v };
+	}
+
+	function hostLabel(h: OwnedHost): string {
+		return h.state === 'ready' ? h.name : `${h.name} · ${hostStateWord(h.state)}`;
+	}
+
 	$effect(() => {
 		if (workspaceStore.newMachineModalOpen) {
 			name = '';
+			nameTouched = false;
 			size = 'small';
 			repoUrl = '';
+			cloneBlocked = false;
+			runsOn = 'own';
 			errorMsg = null;
 			submitting = false;
-			requestAnimationFrame(() => {
-				nameInputEl?.focus();
-			});
+
+			if (workspaceMode.isHosted) {
+				void billingStore.refresh({ maxAge: 30_000 }).catch(() => {});
+				listHosts({ passive: true })
+					.then((all) => {
+						hosts = all.filter((h) => h.state !== 'retired' && h.state !== 'lost');
+						hostsRead = true;
+					})
+					.catch(() => {
+						hosts = [];
+						hostsRead = true;
+					});
+			} else {
+				hosts = [];
+				hostsRead = true;
+			}
 		}
 	});
+
+	function handleRepoSelect(
+		repo: string,
+		meta?: { fromPicker: boolean; private?: boolean; cloneBlocked?: boolean }
+	): void {
+		repoUrl = repo;
+		cloneBlocked = Boolean(meta?.cloneBlocked);
+		if (!nameTouched) {
+			name = repo ? suggestMachineSlug(repo, existingSlugs) : '';
+		}
+	}
 
 	function close(): void {
 		if (submitting) return;
@@ -39,6 +96,7 @@
 
 	async function handleSubmit(e: SubmitEvent): Promise<void> {
 		e.preventDefault();
+		if (noHost) return;
 		const trimmed = name.trim();
 		if (!trimmed) {
 			errorMsg = 'Enter a machine name.';
@@ -50,10 +108,13 @@
 		errorMsg = null;
 		try {
 			const cleanRepo = repoUrl.trim();
+			const isGitHub = Boolean(cleanRepo && parseGitHubRepo(cleanRepo));
 			await workspaceStore.createMachine({
 				name: trimmed,
 				size,
-				repo: cleanRepo || undefined
+				repo: cleanRepo || undefined,
+				...(isGitHub ? { clone: !cloneBlocked } : undefined),
+				...(isHosted && hosts.length > 0 ? placementBody(runsOn) : undefined)
 			});
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : 'Could not create machine.';
@@ -94,10 +155,17 @@
 				</button>
 			</header>
 
-			<form class="nm-form" onsubmit={(e) => void handleSubmit(e)}>
+			<form class="nm-form ws-scroll" onsubmit={(e) => void handleSubmit(e)}>
 				{#if errorMsg}
 					<div class="nm-error" role="alert">{errorMsg}</div>
 				{/if}
+
+				<GitHubRepoPicker
+					value={repoUrl}
+					hosted={isHosted}
+					disabled={submitting}
+					onselect={(r, meta) => handleRepoSelect(r, meta)}
+				/>
 
 				<div class="nm-field">
 					<label class="nm-label" for="nm-name">Name</label>
@@ -107,6 +175,9 @@
 						type="text"
 						class="nm-input ws-mono"
 						bind:value={name}
+						oninput={() => {
+							nameTouched = name.trim().length > 0;
+						}}
 						placeholder="e.g. payments-api"
 						autocomplete="off"
 						spellcheck="false"
@@ -114,48 +185,64 @@
 					/>
 				</div>
 
-				<div class="nm-field">
-					<span class="nm-label">Size</span>
-					<div class="nm-size-grid" role="radiogroup" aria-label="Machine size">
-						{#each SIZES as opt (opt.id)}
-							{@const selected = size === opt.id}
-							<button
-								type="button"
-								role="radio"
-								aria-checked={selected}
-								class="nm-size-btn ws-interactive"
-								class:is-selected={selected}
-								disabled={submitting}
-								onclick={() => {
-									size = opt.id;
-								}}
-							>
-								<span class="nm-size-top">
-									<span class="nm-size-name ws-mono">{opt.label}</span>
-									<span class="nm-size-ram ws-tabular">{opt.ram}</span>
-								</span>
-								<span class="nm-size-hint">{opt.hint}</span>
-							</button>
-						{/each}
+				{#if isHosted && (hosts.length > 1 || (hosts.length === 1 && hostedAllowed))}
+					<div class="nm-field">
+						<label class="nm-label" for="nm-host">Runs on</label>
+						<select
+							id="nm-host"
+							class="nm-select"
+							bind:value={runsOn}
+							disabled={submitting}
+						>
+							{#if hosts.length === 1}
+								<option value="own">{hostLabel(hosts[0])}</option>
+							{:else}
+								<option value="own">Any of your hosts</option>
+								{#each hosts as h (h.id)}
+									<option value={h.id}>{hostLabel(h)}</option>
+								{/each}
+							{/if}
+							{#if hostedAllowed}
+								<option value="hosted">repose's servers</option>
+							{/if}
+						</select>
 					</div>
-				</div>
+				{/if}
 
-				<div class="nm-field">
-					<label class="nm-label" for="nm-repo">
-						<span>Repository</span>
-						<span class="nm-opt">Optional</span>
-					</label>
-					<input
-						id="nm-repo"
-						type="text"
-						class="nm-input ws-mono"
-						bind:value={repoUrl}
-						placeholder="e.g. https://github.com/org/repo"
-						autocomplete="off"
-						spellcheck="false"
-						disabled={submitting}
-					/>
-				</div>
+				{#if !onOwnHost}
+					<div class="nm-field">
+						<span class="nm-label">Size</span>
+						<div class="nm-size-grid" role="radiogroup" aria-label="Machine size">
+							{#each SIZES as opt (opt.id)}
+								{@const selected = size === opt.id}
+								<button
+									type="button"
+									role="radio"
+									aria-checked={selected}
+									class="nm-size-btn ws-interactive"
+									class:is-selected={selected}
+									disabled={submitting}
+									onclick={() => {
+										size = opt.id;
+									}}
+								>
+									<span class="nm-size-top">
+										<span class="nm-size-name ws-mono">{opt.label}</span>
+										<span class="nm-size-ram ws-tabular">{opt.ram}</span>
+									</span>
+									<span class="nm-size-hint">{opt.hint}</span>
+								</button>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				{#if noHost}
+					<div class="nm-notice" data-testid="ws-nm-no-host">
+						<span>Your plan runs machines on your own host.</span>
+						<a href={resolve('/hosts')} class="nm-notice-link">Add a host</a>
+					</div>
+				{/if}
 
 				<footer class="nm-foot">
 					<button
@@ -169,7 +256,7 @@
 					<button
 						type="submit"
 						class="nm-btn nm-btn--primary ws-interactive"
-						disabled={submitting || !name.trim()}
+						disabled={submitting || noHost || !name.trim()}
 					>
 						{submitting ? 'Creating…' : 'Create machine'}
 					</button>
@@ -192,8 +279,11 @@
 	}
 
 	.nm-dialog {
+		display: flex;
+		flex-direction: column;
 		width: 100%;
-		max-width: 440px;
+		max-width: 480px;
+		max-height: calc(100dvh - 48px);
 		background: var(--ws-pop-bg);
 		border: 1px solid var(--ws-border-strong);
 		border-radius: var(--ws-radius-lg);
@@ -209,6 +299,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
+		flex: none;
 		height: 48px;
 		padding: 0 10px 0 16px;
 		border-bottom: 1px solid var(--ws-border-soft);
@@ -241,8 +332,10 @@
 	.nm-form {
 		display: flex;
 		flex-direction: column;
-		gap: 16px;
+		gap: 14px;
 		padding: 16px;
+		overflow-y: auto;
+		min-height: 0;
 	}
 
 	.nm-error {
@@ -251,6 +344,29 @@
 		background: var(--hk-err-wash);
 		color: var(--hk-err);
 		font-size: var(--ws-text-sm);
+	}
+
+	.nm-notice {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		padding: 8px 10px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-2);
+		font-size: var(--ws-text-sm);
+	}
+
+	.nm-notice-link {
+		color: var(--ws-accent);
+		font-weight: 500;
+		text-decoration: none;
+		white-space: nowrap;
+	}
+	.nm-notice-link:hover {
+		text-decoration: underline;
 	}
 
 	.nm-field {
@@ -268,13 +384,8 @@
 		color: var(--ws-ink-2);
 	}
 
-	.nm-opt {
-		font-size: var(--ws-text-xs);
-		font-weight: 400;
-		color: var(--ws-ink-3);
-	}
-
-	.nm-input {
+	.nm-input,
+	.nm-select {
 		height: 36px;
 		padding: 0 10px;
 		border: 1px solid var(--ws-border-strong);
@@ -287,7 +398,8 @@
 	.nm-input::placeholder {
 		color: var(--ws-ink-muted);
 	}
-	.nm-input:focus {
+	.nm-input:focus,
+	.nm-select:focus {
 		border-color: var(--ws-accent);
 		box-shadow: var(--ws-focus-ring);
 	}
@@ -434,8 +546,6 @@
 			padding: 0;
 		}
 		.nm-dialog {
-			display: flex;
-			flex-direction: column;
 			max-width: none;
 			max-height: calc(100dvh - 64px);
 			border: 0;
@@ -457,11 +567,8 @@
 		.nm-head {
 			height: 46px;
 			padding: 0 6px 0 16px;
-			flex: none;
 		}
 		.nm-form {
-			overflow-y: auto;
-			min-height: 0;
 			gap: 14px;
 			padding: 14px 16px 16px;
 		}
@@ -471,7 +578,8 @@
 			width: 44px;
 			height: 44px;
 		}
-		.nm-input {
+		.nm-input,
+		.nm-select {
 			min-height: 44px;
 			height: 44px;
 			font-size: 16px;

@@ -424,7 +424,8 @@
 			--dialog-x: var(--hk-s4);
 		}
 		.hk-dialog--page {
-			width: 100vw;
+			width: 100%;
+			max-width: 100%;
 			height: 100dvh;
 			max-height: none;
 			margin: 0;

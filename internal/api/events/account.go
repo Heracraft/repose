@@ -37,6 +37,11 @@ var AccountKinds = map[string]bool{
 	// one day before it ends, and its end.
 	"own_trial_ending": true,
 	"own_trial_ended":  true,
+	// Hosted trial passes (I-2111, I-2112): direct grant, warnings at three
+	// days and one day left, and end.
+	"pass_granted": true,
+	"pass_ending":  true,
+	"pass_ended":   true,
 	// A channel stopped working (I-692): sent whatever notify_email says,
 	// since the user may have no working channel left to hear it on.
 	KindChannelBroken: true,

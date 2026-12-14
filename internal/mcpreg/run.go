@@ -39,10 +39,10 @@ func Prepare(p Paths, name string) (path string, argv, env []string, err error) 
 // its argv and its environment (the caller's, plus the server's env).
 func PrepareIn(p Paths, name, checkout string) (path string, argv, env []string, err error) {
 	reg := Load(p)
-	s, ok := reg.LaptopServerIn(name, checkout)
+	s, ok := reg.RunnableServerIn(name, checkout)
 	if !ok {
 		for _, pr := range reg.Problems {
-			if strings.HasPrefix(pr, "~/.repose/mcp/laptop.json") {
+			if strings.HasPrefix(pr, "~/.repose/mcp/laptop.json") || strings.HasPrefix(pr, "~/.repose/mcp/user.json") {
 				return "", nil, nil, &LaunchError{1, "repose-mcp: " + pr}
 			}
 		}

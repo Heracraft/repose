@@ -17,15 +17,17 @@ export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
 export type ReasoningEffort = EffortLevel;
 export type ApprovalDecision = 'grant' | 'allow_once' | 'allow_session' | 'deny';
 export type ThreadBucket = 'needs_you' | 'active' | 'ready' | 'settled';
-export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file';
-export type RailGroupMode = 'machine' | 'recent';
+export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file' | 'diff';
+export type RailGroupMode = 'machine' | 'groups' | 'recent';
+export type RailSortMode = 'updated_at' | 'created_at';
 export type MobileTab = 'inbox' | 'chat' | 'preview' | 'project';
-export type MachineInspectorTab = 'overview' | 'access' | 'automations' | 'snapshots';
+export type MachineInspectorTab = 'overview' | 'agents' | 'access' | 'automations' | 'snapshots';
 export type LifecycleAction = 'wake' | 'freeze' | 'pause' | 'start' | 'stop' | 'keep_awake';
 
 export function normalizeInspectorMode(raw: string | null | undefined): InspectorMode | undefined {
 	if (!raw) return undefined;
-	if (raw === 'preview' || raw === 'browser' || raw === 'machine' || raw === 'file') return raw;
+	if (raw === 'preview' || raw === 'browser' || raw === 'machine' || raw === 'file' || raw === 'diff')
+		return raw;
 	return undefined;
 }
 export type GitStageAction = 'stage' | 'unstage' | 'discard';
@@ -55,6 +57,9 @@ export interface Machine {
 export interface MachinePreferences {
 	notify_when_away: boolean;
 	notify_channels_configured?: boolean;
+	default_agent?: AgentKind | '';
+	default_model?: string;
+	default_effort?: EffortLevel | '';
 }
 
 export interface ThreadSummary {
@@ -79,6 +84,11 @@ export interface ThreadSummary {
 	context_tokens: number;
 	output_tokens: number;
 	updated_at: string;
+	created_at?: string;
+	last_error?: string;
+	pr_number?: number;
+	pr_url?: string;
+	pr_state?: 'open' | 'draft' | 'merged' | 'closed';
 }
 
 export interface TriggerOrigin {
@@ -192,6 +202,8 @@ export interface PendingApproval {
 	scope?: string;
 	scope_description?: string;
 	duration_s?: number;
+	/** True when the requested duration is fixed on the server (e.g. control-plane repose-ask --grant). */
+	fixed_duration?: boolean;
 	tool_name?: string;
 	tool_pattern?: string;
 	command?: string;
@@ -220,6 +232,66 @@ export interface MCPServerStatus {
 	connector?: string;
 	agents: AgentKind[];
 	missing_secret?: string;
+}
+
+export type MCPServerSource =
+	| 'connector'
+	| 'platform'
+	| 'user'
+	| 'laptop'
+	| 'forward'
+	| 'project'
+	| 'machine';
+
+export type MCPTransport = 'http' | 'sse' | 'stdio' | 'connector';
+
+export interface MCPServerItem {
+	name: string;
+	source: MCPServerSource;
+	transport: MCPTransport;
+	status: 'ready' | 'needs_grant' | 'needs_secret' | 'disabled' | 'error';
+	enabled: boolean;
+	managed: boolean;
+	editable: boolean;
+	connector?: string;
+	checkout?: string;
+	url?: string;
+	headers?: Record<string, string>;
+	command?: string;
+	args?: string[];
+	env?: Record<string, string>;
+	agents: AgentKind[];
+	skipped?: Record<string, string>;
+	missing_secrets?: string[];
+	missing_commands?: string[];
+	state?: string;
+}
+
+export interface MCPListResponse {
+	machine: string;
+	agents: AgentKind[];
+	servers: MCPServerItem[];
+	available_secrets: string[];
+	problems?: string[];
+}
+
+export interface MCPUpsertRequest {
+	name: string;
+	transport: 'http' | 'sse' | 'stdio';
+	url?: string;
+	headers?: Record<string, string>;
+	command?: string;
+	args?: string[];
+	env?: Record<string, string>;
+	enabled?: boolean;
+}
+
+export interface MCPMutationResponse {
+	ok: boolean;
+	server?: MCPServerItem;
+	servers: MCPServerItem[];
+	available_secrets: string[];
+	warnings?: string[];
 }
 
 export interface WebhookRoute {
@@ -452,6 +524,9 @@ export interface CreateMachineRequest {
 	name: string;
 	size: 'tiny' | 'small' | 'large' | 'xl';
 	repo?: string;
+	clone?: boolean;
+	placement?: 'own' | 'hosted';
+	host?: string;
 }
 
 export interface CreateThreadRequest {
@@ -570,11 +645,15 @@ export interface WorkspaceEvent {
 	type:
 		| 'fleet.updated'
 		| 'thread.updated'
+		| 'thread.deleted'
 		| 'thread.delta'
 		| 'approval.updated'
 		| 'governance.updated'
 		| 'git.updated'
-		| 'ports.updated';
+		| 'ports.updated'
+		| 'daemon.restarting'
+		| 'resync.required'
+		| 'relay.updated';
 	machine?: string;
 	thread_id?: string;
 	turn_id?: string;
@@ -659,4 +738,230 @@ export interface OpenFileTab {
 	endLine?: number;
 	viewMode?: FileViewMode;
 	nonce: number;
+}
+
+export type RelayPeerState = 'working' | 'idle' | 'needs_input';
+
+export interface RelayPeerAgent {
+	id: string;
+	agent: AgentKind;
+	name: string;
+	dir?: string;
+	branch?: string;
+	pane?: string;
+	terminal?: 'tmux' | 'herdr' | 'none' | string;
+	state: RelayPeerState;
+	reach?: 'typed' | 'inbox' | 'none' | string;
+	can_send: boolean;
+	queued?: number;
+	unread?: number;
+	thread_id?: string;
+}
+
+export type RelayMessageStatus = 'delivered' | 'queued' | 'waiting' | 'observed' | 'failed';
+
+export interface RelayMessage {
+	id: string;
+	from: string;
+	from_name: string;
+	to: string;
+	to_name: string;
+	timestamp: string;
+	preview: string;
+	body?: string;
+	reply_to?: string;
+	status: RelayMessageStatus;
+	thread_id?: string;
+}
+
+export interface ObservedSubagent {
+	id: string;
+	step_id?: string;
+	role: string;
+	description: string;
+	status: 'running' | 'ok' | 'error';
+	thread_id: string;
+	thread_title?: string;
+	turn_id: string;
+	duration_ms?: number;
+	step_count?: number;
+}
+
+export interface AgentRelayResponse {
+	machine: string;
+	relay_available: boolean;
+	relay_enabled: boolean;
+	peers: RelayPeerAgent[];
+	messages: RelayMessage[];
+	subagents: ObservedSubagent[];
+}
+
+export interface RelaySendRequest {
+	to: string;
+	text: string;
+	reply_to?: string;
+}
+
+export interface RelaySendResponse {
+	ok: boolean;
+	msg_id: string;
+	to: string;
+	to_name: string;
+	status: 'delivered' | 'queued' | 'waiting';
+	queue_position?: number;
+	hint?: string;
+	thread_id?: string;
+	message: RelayMessage;
+}
+
+// ---------- Per-Turn Checkpoints & Rewind ----------
+
+export interface CheckpointFileStat {
+	path: string;
+	status: 'M' | 'A' | 'D' | 'R' | 'U' | string;
+	additions: number;
+	deletions: number;
+	binary?: boolean;
+}
+
+export interface TurnCheckpoint {
+	ordinal: number;
+	turn_index: number;
+	turn_id?: string;
+	ref?: string;
+	commit_oid?: string;
+	status: 'ready' | 'missing' | 'error';
+	created_at?: string;
+	files: CheckpointFileStat[];
+	additions: number;
+	deletions: number;
+}
+
+export interface ThreadCheckpointsResponse {
+	thread_id: string;
+	worktree: string;
+	is_git_repo: boolean;
+	is_isolated_worktree: boolean;
+	checkpoints: TurnCheckpoint[];
+}
+
+export interface CheckpointDiffResponse {
+	thread_id: string;
+	from_ordinal: number;
+	to_ordinal: number;
+	status: 'ready' | 'missing';
+	files: CheckpointFileStat[];
+	additions: number;
+	deletions: number;
+	patch: string;
+	truncated?: boolean;
+}
+
+export interface RewindThreadRequest {
+	turn_index: number;
+	revert_files: boolean;
+}
+
+export interface RewindThreadResponse {
+	thread: ThreadDetail;
+	prompt: string;
+	attachments?: AttachmentRef[];
+	reverted_files: boolean;
+	pruned_checkpoints: number;
+}
+
+// ---------- Branches, Worktrees & Ship / PR ----------
+
+export interface GitBranchInfo {
+	name: string;
+	is_current: boolean;
+	is_default: boolean;
+	is_remote: boolean;
+	worktree_path?: string;
+	upstream?: string;
+	ahead?: number;
+	behind?: number;
+}
+
+export interface GitPRInfo {
+	number: number;
+	title: string;
+	url: string;
+	state: 'OPEN' | 'MERGED' | 'CLOSED' | string;
+	is_draft?: boolean;
+	head_ref_name?: string;
+	base_ref_name?: string;
+}
+
+export interface GitBranchesResponse {
+	is_git_repo: boolean;
+	worktree: string;
+	current_branch: string;
+	default_branch: string;
+	has_remote: boolean;
+	ahead: number;
+	behind: number;
+	ahead_of_default: number;
+	branches: GitBranchInfo[];
+	worktrees: Worktree[];
+	pr?: GitPRInfo;
+}
+
+export interface CreateWorktreeRequest {
+	branch?: string;
+	base_branch?: string;
+	from_remote?: boolean;
+	path?: string;
+}
+
+export interface CreateWorktreeResponse {
+	worktree: Worktree;
+	worktrees: Worktree[];
+}
+
+export interface CheckoutBranchRequest {
+	worktree?: string;
+	branch: string;
+	create?: boolean;
+	base_branch?: string;
+}
+
+export interface CheckoutBranchResponse {
+	branch: string;
+	worktree: string;
+}
+
+export type GitShipAction =
+	| 'init'
+	| 'commit'
+	| 'push'
+	| 'commit_push'
+	| 'commit_push_pr'
+	| 'push_pr'
+	| 'create_pr'
+	| 'pull';
+
+export interface GitShipRequest {
+	worktree?: string;
+	action: GitShipAction;
+	message?: string;
+	files?: string[];
+	new_branch?: string;
+	confirm_default_branch?: boolean;
+	pr_title?: string;
+	pr_body?: string;
+	base_branch?: string;
+	draft?: boolean;
+}
+
+export interface GitShipResponse {
+	action: GitShipAction | string;
+	branch: string;
+	created_branch?: string;
+	commit_sha?: string;
+	commit_summary?: string;
+	pushed?: boolean;
+	pulled?: boolean;
+	pr?: GitPRInfo;
+	initialized?: boolean;
 }

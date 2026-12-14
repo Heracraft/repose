@@ -5,11 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // loginOptions configures runLogin so tests can stub the browser and the
@@ -145,6 +149,9 @@ func loginStatus(ctx context.Context, e *Env) error {
 	}
 	plan := "no plan"
 	switch {
+	case (me.Billing.Plan == nil || *me.Billing.Plan == "") && me.Billing.Status != "exempt" && me.Billing.Status != "suspended" &&
+		me.Billing.Pass != nil && me.Billing.Pass.Active:
+		plan = planTitle(me.Billing.Pass.Plan) + " pass until " + me.Billing.Pass.EndsAt.UTC().Format("2 January")
 	case (me.Billing.Plan == nil || *me.Billing.Plan == "") && me.Billing.Status != "exempt" &&
 		me.Billing.OwnTrial != nil && me.Billing.OwnTrial.EndsAt != nil && me.Billing.OwnTrial.EndsAt.After(time.Now()):
 		// No plan, in the Own hardware trial (I-1814): when it ends, and
@@ -252,21 +259,77 @@ func setUpPlainSSH() {
 	}
 }
 
-func runLogout(ctx context.Context, dir string, cfg Config, httpClient *http.Client, purge bool, out io.Writer) error {
+type logoutOptions struct {
+	Purge      bool
+	AllDevices bool
+	Yes        bool
+	Confirm    func(prompt string) (bool, error)
+	Now        func() time.Time
+}
+
+func certLiveAt(cert *ssh.Certificate, now time.Time) bool {
+	if cert == nil || cert.Serial == 0 || cert.Serial > math.MaxInt64 {
+		return false
+	}
+	if cert.ValidBefore > math.MaxInt64 {
+		return true
+	}
+	return time.Unix(int64(cert.ValidBefore), 0).After(now)
+}
+
+func runLogout(ctx context.Context, dir string, cfg Config, httpClient *http.Client, opts logoutOptions, out io.Writer) error {
 	creds, ok, err := loadCredentials(dir)
 	if err != nil {
 		return err
 	}
-	// Revoking the SSH certificates is what makes a logout after a lost
-	// laptop mean something, so its result is said (DECISIONS I-627).
+	hasTokens := ok && (creds.AccessToken != "" || creds.RefreshToken != "")
+	if opts.AllDevices {
+		if !hasTokens {
+			return exitf(ExitNotLoggedIn, "Not logged in.")
+		}
+		if !opts.Yes {
+			if opts.Confirm == nil {
+				return exitf(ExitUsage, "Revoking every device's SSH certificates needs a confirmation; pass --yes to skip it.")
+			}
+			const prompt = "Revoke your SSH certificates on every device? Connections they opened close within 30 seconds. [y/N] "
+			if err := confirmOr(opts.Confirm, prompt, "Stayed logged in."); err != nil {
+				return err
+			}
+		}
+	}
+	sd, err := sshDir()
+	if err != nil {
+		return err
+	}
+	certPath := filepath.Join(sd, reposeKeyName+"-cert.pub")
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	// Plain logout revokes only this laptop's certificate serial so other
+	// devices stay connected (DECISIONS I-2329, amending I-627).
+	// --all-devices revokes every device's certificates on the account.
 	// Logto's own refresh-token revocation is not called (not part of the
 	// discovery document this CLI reads); an un-revoked refresh token
 	// expires on its own.
 	var revokeErr error
-	if ok && (creds.AccessToken != "" || creds.RefreshToken != "") {
+	var revoked bool
+	if hasTokens {
 		client := newClient(cfg.APIURL, newOIDCTokenSource(dir, httpClient, creds))
 		client.HTTP = httpClient
-		revokeErr = client.RevokeCertsAll(ctx)
+		if opts.AllDevices {
+			revokeErr = client.RevokeCertsAll(ctx)
+			revoked = revokeErr == nil
+		} else if cert := parseCertFile(certPath); certLiveAt(cert, now()) {
+			if err := client.RevokeCert(ctx, cert.Serial); err != nil {
+				var apiErr *APIError
+				if !errors.As(err, &apiErr) || apiErr.Raw || apiErr.Code != "not_found" {
+					revokeErr = err
+				}
+			} else {
+				revoked = true
+			}
+		}
 	}
 	if err := deleteCredentials(dir); err != nil {
 		return err
@@ -277,12 +340,8 @@ func runLogout(ctx context.Context, dir string, cfg Config, httpClient *http.Cli
 		_ = keychainDelete(cfg.LogtoIssuer)
 	}
 	forgetAccount(dir) // I-1340: the account's answer goes with the account
-	sd, err := sshDir()
-	if err != nil {
-		return err
-	}
-	_ = os.Remove(sd + "/id_ed25519-cert.pub")
-	if purge {
+	_ = os.Remove(certPath)
+	if opts.Purge {
 		if err := purgeCLIFiles(dir, sd); err != nil {
 			return err
 		}
@@ -290,10 +349,16 @@ func runLogout(ctx context.Context, dir string, cfg Config, httpClient *http.Cli
 	switch {
 	case !ok:
 		_, _ = fmt.Fprintln(out, "Not logged in.")
-	case revokeErr != nil:
+	case revokeErr != nil && opts.AllDevices:
 		return exitf(ExitGeneric, "Logged out on this laptop, but the SSH certificates were not revoked: %s They stop working within 24 hours.", revokeReason(revokeErr))
+	case revokeErr != nil:
+		return exitf(ExitGeneric, "Logged out on this laptop, but its SSH certificate was not revoked: %s It stops working within 24 hours.", revokeReason(revokeErr))
+	case opts.AllDevices:
+		_, _ = fmt.Fprintln(out, "Logged out. Your SSH certificates on every device are revoked; connections they opened close within 30 seconds.")
+	case revoked:
+		_, _ = fmt.Fprintln(out, "Logged out. This laptop's SSH certificate is revoked; connections it opened close within 30 seconds.")
 	default:
-		_, _ = fmt.Fprintln(out, "Logged out. Your SSH certificates are revoked; connections they opened, on any device, close within 30 seconds.")
+		_, _ = fmt.Fprintln(out, "Logged out.")
 	}
 	return nil
 }

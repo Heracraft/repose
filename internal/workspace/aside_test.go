@@ -59,8 +59,8 @@ func TestBuildAsidePromptBoundsAndIncludesContext(t *testing.T) {
 	if !strings.Contains(prompt, "Read-only: do NOT call tools") {
 		t.Fatalf("missing read-only instruction")
 	}
-	if !strings.Contains(prompt, "4 older turns omitted") {
-		t.Fatalf("expected older turns omitted notice, got:\n%s", prompt)
+	if !strings.Contains(prompt, "showing most recent 10 turns") {
+		t.Fatalf("expected recent-turns notice, got:\n%s", prompt)
 	}
 	if !strings.Contains(prompt, "currently working on an active turn") {
 		t.Fatalf("expected active turn status")

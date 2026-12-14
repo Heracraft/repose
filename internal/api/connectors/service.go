@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -100,6 +101,13 @@ type Service struct {
 	Entra     Entra
 	GoogleSTS GoogleSTS
 	Provider  *http.Client
+
+	// GitHubRefreshCooldown bounds live refresh=1 frequency per connector
+	// (defaults to 15s when zero; negative disables cooldown for tests).
+	GitHubRefreshCooldown time.Duration
+	ghRefreshMu           sync.Mutex
+	ghRefreshFlight       map[uuid.UUID]*ghRefreshCall
+	ghRefreshLast         map[uuid.UUID]time.Time
 }
 
 func (s *Service) now() time.Time {

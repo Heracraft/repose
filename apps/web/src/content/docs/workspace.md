@@ -9,73 +9,78 @@ Open **Workspace** (`/workspace`) in the dashboard to work across every project 
 
 ## Threads and machines
 
-The left rail lists every machine in your account with its state (`running`, `paused`, `frozen`, `stopped`, or a live transition such as `preparing`, `starting`, `stopping` or `restoring`). Pick a machine to view its threads, open a shell terminal, inspect git changes or start a new thread with any installed agent.
+The left rail lists every machine in your account with its state (`running`, `paused`, `frozen`, `stopped`, or live transitions). Pick a machine to view threads, open a shell terminal, inspect git changes or start a thread with any installed agent.
 
-Opening `/workspace` leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines asleep so they use zero plan memory. Machine states refresh while the tab is open and catch up when you return to the tab or come back online, without waking resting or stopped machines.
+Opening `/workspace` leaves [paused and frozen](/docs/lifecycle#paused-and-frozen-machines) machines asleep using zero plan memory. Machine states refresh while the tab is open and when you return online, without waking resting or stopped machines.
 
-Your browser caches thread titles and recent text previews for visited machines, so resting threads stay visible in the left rail, mobile inbox and command palette without waking the machine.
+Your browser caches thread titles and recent previews so resting threads stay visible in the rail, mobile inbox and command palette. Select a cached thread or `/workspace/<machine>?thread=<id>` link to wake that machine; resting machines show **Wake** and stopped ones show **Start**.
 
-Select a cached thread or open a `/workspace/<machine>?thread=<id>` link to wake or thaw that machine and open the thread once it responds. Selecting a paused or frozen machine shows **Wake**, and stopped machines show **Start**.
+Click **New machine** to start from a connected [GitHub](/docs/connectors-github) repository (with search, pagination and **Refresh**). Without GitHub connected, paste a public `owner/repo` URL; repose clones it on start while you draft a prompt.
 
-The guest daemon (`repose-workspace`) starts on demand over a Unix socket and exits after 30 minutes with no open streams or running turns, so idle machines use zero RAM for it and open no TCP ports.
+`repose-workspace` starts on demand over a Unix socket and exits after 30 minutes idle, using zero RAM and no TCP ports. Running machines update without a restart after active turns, terminals and browser views finish; resting machines update on wake.
 
-repose updates `repose-workspace` on running machines without a restart. Active agent turns, terminal sessions and browser views finish first, and resting machines update when they wake.
+Switch the rail or mobile inbox between **By machine**, **Groups** and **Most recent**, filter inline, or sort by activity or creation date. Create custom groups, collapse headers with urgent-status dots, hover rows for summary cards, or navigate and rename with arrow keys and `F2`.
 
-Pin a thread from its row menu to keep it above running threads. New threads, approved plans and triggers default to **YOLO**, skipping local tool and command approvals across all six agents while keeping connector grants and secret prompts gated.
+Pin a thread to keep it on top. New threads, approved plans and triggers default to **YOLO**, keeping connector grants and secret prompts gated while saving agent, model and effort per machine.
 
-Workspace generates a short title after your first message without overwriting a manual rename. Use **Regenerate title** in the thread menu to update it from the full conversation.
-
-Switch between **YOLO**, **Ask first** and **Plan only** in the composer at any time, including mid-turn, and the running agent updates live. Shared stdio servers for `agy`, `gemini`, `opencode` and `codex` stop after 5 minutes idle.
+Workspace generates a short title after Turn 1 without overwriting manual renames; use **Regenerate title** in the thread menu to refresh it. Switch **YOLO**, **Ask first** and **Plan only** anytime, including mid-turn. Shared stdio servers for `agy`, `gemini`, `opencode` and `codex` stop after 5 minutes idle.
 
 ## Slash commands, skills and inline shell
 
-Type `/` in the composer (or tap `/` on mobile) to run Workspace commands, custom commands and manual skills for the active agent. Skills marked `user-invocable: false` and harness built-in skills stay hidden:
+Type `/` in the composer (or tap `/` on mobile) for Workspace commands, custom commands and manual skills (`user-invocable: false` and built-in skills stay hidden):
 
-- `/btw <question>` (aliases `/aside` and `/side`) answers a read-only side question in a dismissible card above the composer using the current thread context. It runs while the thread is working, leaves thread history and the sidebar unchanged, and offers an optional **Branch into thread** action. Run `/btw` with no question to reopen the last side answer.
+- `/btw <question>` (aliases `/aside`, `/side`) answers a read-only side question above the composer while the thread works, leaves history and the sidebar unchanged, and offers **Branch into thread**. Run `/btw` alone to reopen the last answer.
 - `/model [filter]` opens the agent and model picker.
-- `/clear` arms a fresh provider session for the next message while keeping earlier turns visible.
-- `/compact [focus]` compacts conversation context on the active thread.
-- `/skills` opens the `$` skill picker when skills exist for the active agent.
-- `/yolo`, `/ask` and `/plan` switch thread access and send an optional prompt (`/full` and `/auto` alias `/yolo`).
-- `/effort <level>` changes reasoning effort on models that support it.
+- `/clear` arms a fresh provider session while keeping earlier turns visible.
+- `/compact [focus]` compacts context on the active thread.
+- `/skills` opens the `$` skill picker when skills exist.
+- `/yolo`, `/ask` and `/plan` switch thread access and send an optional prompt (`/full`, `/auto` alias `/yolo`).
+- `/effort <level>` sets reasoning effort on supported models.
 - `/thinking` toggles expanding thinking blocks by default.
 - `/zoom [in|out|reset]` resizes conversation text.
 
-Type `$` at the start of a prompt or mid-sentence (or tap `$` on mobile) to insert one or more skills for the active agent. Currency amounts such as `$20/mo`, inline code, fenced code blocks and `!` shell commands do not open the picker.
+Type `$` anywhere in a prompt (or tap `$` on mobile) to insert skills; currency amounts (`$20/mo`), code spans, fenced blocks and `!` commands ignore it. Active `$skill` chips dispatch across `claude`, `codex`, `agy`, `gemini`, `opencode` and `pi`.
 
-Active `$skill` chips appear above the composer with a remove button. Workspace dispatches skill references to each agent's format across `claude`, `codex`, `agy`, `gemini`, `opencode` and `pi`.
+Prefix a prompt with `!` (such as `!git status`) to run a command in the thread's worktree as a tool turn.
 
-Prefix a prompt with `!` (for example `!git status`) to run a command in the thread's active worktree and append its output as a tool turn.
+## Checkpoints, branches and PRs
+
+Workspace saves hidden Git checkpoints under `refs/workspace/checkpoints/` before Turn 1 and after each turn without touching your index or branch list. Use **Edit from here** on any user message to rewind (with or without restoring files while keeping `.gitignore`d files) and reload the prompt.
+
+Below the composer, pick or create a worktree before Turn 1, switch or create branches when idle, and open linked PRs. Click `+N -M` in the header for uncommitted or per-turn diffs, or **Ship / PR** to commit, push, pull or open a PR with a default-branch guardrail.
 
 ## File and folder viewer
 
-Click any `file://` link, tool-step file path, edited-file pill, or repository path in Workspace to open that file or folder in a split pane beside the thread (or press `⌘K` and choose **Browse files** or type `@` to search files). Hold `Alt` while clicking a `file://` link to copy the path instead.
+Click any `file://` link, tool path, edited-file pill or repo path to open it in a split pane (or press `⌘K` → **Browse files** or type `@`). Hold `Alt` on a `file://` link to copy the path.
 
-- **Tabs and breadcrumbs:** Single clicks open an italic preview tab that subsequent clicks replace. Double-click a tab or open a file from the right-hand tree drawer to pin it. Click any breadcrumb segment to browse that folder or copy the path.
-- **Line anchors and quoting:** Links ending in `#L10`, `#L10-L25`, or `:10-25` scroll to and highlight those lines. Click any line number (or `Shift+click` a range) to copy `path#L...` or quote `@path:L...` into the composer.
-- **Folder gallery and explorer:** Folders render a sortable file list with hidden-file and filter controls. Folders holding images or SVGs show a thumbnail grid above the list.
-- **Supported formats:** Markdown renders with a frontmatter property table, syntax-highlighted code blocks, relative links, and a **Preview | Code** switch. Code and text files support syntax highlighting, soft wrap, and an inline **File | Diff** switch when modified in git. Raster images support zoom, a transparency grid, a sibling filmstrip, and lightbox view. SVGs render as images (`Preview | Code`). HTML opens as **Code** with an opaque-origin sandboxed **Preview** option. CSV and TSV files render as sortable tables (`Table | Raw`), and JSON and JSONL render as collapsible trees (`Tree | Raw`). PDFs, audio, and video play inline up to 50 MB; larger files offer a `repose cp` command.
-- **Protected files:** Workspace reads paths inside `$HOME`, `/tmp`, and active git worktrees. Secret directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.repose`, `.config/gh`), agent auth files, `.env` files (other than `.env.example`, `.env.sample`, `.env.template`, and `.env.dist`), private key extensions, and files starting with a private key header return `403` and stay unread.
+- **Tabs and breadcrumbs:** Single clicks open a preview tab; double-click or open from the tree drawer to pin. Click breadcrumbs to browse or copy paths.
+- **Line anchors and quoting:** `#L10`, `#L10-L25` or `:10-25` highlight lines. Click or `Shift+click` line numbers to copy `path#L...` or quote `@path:L...`.
+- **Folders and formats:** Folders list files with filters, hidden-file toggles and image/SVG grids. Supports Markdown (**Preview | Code**), text (**File | Diff**), images (zoom/lightbox), SVG, sandboxed HTML, CSV/TSV (**Table | Raw**), JSON/JSONL (**Tree | Raw**), and PDF/audio/video up to 50 MB (larger files show `repose cp`).
+- **Protected files:** Reads `$HOME`, `/tmp` and worktrees. Secret directories (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.repose`, `.config/gh`), agent auth files, `.env` files (except `.env.example`, `.env.sample`, `.env.template`, `.env.dist`) and private keys return `403`.
 
-## Approvals
+## Approvals and MCP servers
 
-Pending questions, secret prompts and [connector](/docs/connectors) grants from `repose-ask` appear in the inbox across your machines. Answer, hold or dismiss them without switching to the CLI.
+Pending questions, secret prompts and [connector](/docs/connectors) grants from `repose-ask` appear in the inbox across your machines to answer, hold or dismiss.
+
+Open **Machine → Access → MCP servers** on a running machine to add, edit, toggle or remove remote HTTP/SSE or stdio MCP servers. Changes save to `~/.repose/mcp/user.json` and sync across all six agents using `${SECRET_NAME}` references without modifying Repose connectors.
 
 ## Isolated port previews
 
-Open the **Preview** tab on a running machine to load any dev server listening on ports `1024` through `65535` (except platform ports `5353`, `5355`, `5900`, `6080`, `6081` and `9224` through `9228`).
+Open **Preview** on a running machine to load dev servers on ports `1024`–`65535` (except platform ports `5353`, `5355`, `5900`, `6080`, `6081` and `9224`–`9228`).
 
-Each preview mints a 15-minute signed link under `https://preview.repose.run/p/TOKEN/` served by the edge gateway. Running previews on a separate origin keeps guest JavaScript away from your dashboard session while passing HTTP and WebSocket hot reload traffic to the guest.
+Each preview mints a 15-minute signed `https://preview.repose.run/p/TOKEN/` link on a separate origin, isolating guest JavaScript from your dashboard session while forwarding HTTP and WebSocket hot reload.
 
 ## Shared browser and schedules
 
-The **Browser** tab opens the machine's [shared Chromium](/docs/machine#browser) over the dashboard's browser stream so you can watch an agent navigate or sign in to a site yourself.
+The **Browser** tab opens the machine's [shared Chromium](/docs/machine#browser). The **Schedules** tab lists and fires [schedule triggers](/docs/triggers#on-a-schedule) and webhooks.
 
-The **Schedules** tab lists and fires [schedule triggers](/docs/triggers#on-a-schedule) and webhooks configured on the active machine.
+## Peer agents and subagents
+
+The Machine **Agents** tab lists live peers (`working`, `idle`, `needs input`), cross-agent messages and a **Steer peer** box (up to 3,840 bytes, in memory). Turns with spawned subagents show a **Subagents** strip with role, status, step count and elapsed time.
 
 ## Older machines
 
-Machines created before Workspace shipped boot a base image without `repose-workspace`. When you open one in `/workspace`, the screen prompts you to restart it so it picks up the newest [base update](/docs/machine#base-updates).
+Machines created before Workspace shipped boot a base image without `repose-workspace`. Opening one in `/workspace` prompts you to restart it for the newest [base update](/docs/machine#base-updates).
 
 ::: tabs
 === Dashboard

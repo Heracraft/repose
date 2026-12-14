@@ -127,6 +127,39 @@ func (a *Allowance) Run(ctx context.Context) ([]uuid.UUID, error) {
 			sentIDs = append(sentIDs, ids...)
 		}
 	}
+	// Active hosted passes get their plan's burst allowance too (I-2111).
+	prows, err := a.pool.Query(ctx, `select `+userPassCols+` from user_passes up
+		where up.closed_at is null and up.ends_at > $1
+		  and exists (select 1 from users u where u.id = up.user_id and u.billing_status <> 'exempt' and u.deleted_at is null)
+		  and not exists (select 1 from subscriptions s where s.user_id = up.user_id and s.status in ('trialing','active','past_due'))
+		order by up.created_at`, now)
+	if err != nil {
+		return sentIDs, fmt.Errorf("list active passes: %w", err)
+	}
+	passes, err := pgx.CollectRows(prows, pgx.RowToStructByName[UserPass])
+	if err != nil {
+		return sentIDs, err
+	}
+	for i := range passes {
+		up := &passes[i]
+		period := up.Period()
+		plan := up.PlanInfo()
+		used, err := PeriodBurst(ctx, a.pool, up.UserID, period)
+		if err != nil {
+			return sentIDs, err
+		}
+		allowed := used < plan.BurstAllowanceNs()
+		ids, err := a.apply(ctx, up.UserID, allowed)
+		if err != nil {
+			a.log.Error("burst allowance not applied", "event", obs.EventBurstAllowance, "user_id", up.UserID.String(), "err", err.Error())
+			continue
+		}
+		if len(ids) > 0 {
+			a.log.Info("burst permission changed", "event", obs.EventBurstAllowance, "user_id", up.UserID.String(),
+				"plan", plan.ID, "allowed", allowed, "guests", len(ids))
+			sentIDs = append(sentIDs, ids...)
+		}
+	}
 	return sentIDs, nil
 }
 

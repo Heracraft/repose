@@ -317,7 +317,11 @@ func (s *Server) restoreAsNew(ctx context.Context, u *store.User, src *store.Pro
 	if err != nil {
 		return nil, uuid.Nil, err
 	}
-	limits := billing.LimitsFor(u, sub)
+	pass, err := billing.LatestPass(ctx, s.d.Pool, u.ID)
+	if err != nil {
+		return nil, uuid.Nil, err
+	}
+	limits := billing.LimitsAtWithPass(u, sub, pass, s.now())
 	newID := store.NewID()
 	var opID uuid.UUID
 	err = db.InTx(ctx, s.d.Pool, func(tx db.Tx) error {

@@ -138,6 +138,16 @@ func (s *Server) proxyWorkspace(w http.ResponseWriter, r *http.Request) error {
 			if req.Context().Err() != nil {
 				return
 			}
+			var netErr net.Error
+			if errors.Is(proxyErr, context.DeadlineExceeded) || (errors.As(proxyErr, &netErr) && netErr.Timeout()) {
+				obs.Logger(req.Context(), s.d.Log).Warn("workspace proxy timed out", "event", "route_fail", "reason", "workspace_timeout",
+					"project_id", p.ID.String(), "user_id", u.ID.String())
+				writeJSON(rw, http.StatusGatewayTimeout, map[string]any{
+					"error": "Workspace request timed out.",
+					"code":  "workspace_timeout",
+				})
+				return
+			}
 			obs.Logger(req.Context(), s.d.Log).Warn("workspace proxy failed", "event", "route_fail", "reason", "workspace_unavailable",
 				"project_id", p.ID.String(), "user_id", u.ID.String())
 			writeWorkspaceUnavailable(rw, p)

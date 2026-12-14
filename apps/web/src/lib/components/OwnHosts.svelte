@@ -36,6 +36,7 @@
 	import Dialog from '$lib/components/Dialog.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { focusAfterRender } from '$lib/focus';
+	import { tabStopWhenScrolls } from '$lib/scroller';
 	import type { OwnedHost, HostState } from '$lib/api/types';
 	import { projectsStore } from '$lib/projects.svelte';
 	import { notAnsweringSince } from '$lib/answering';
@@ -99,6 +100,8 @@
 	 * out too (19c): two surfaces, one answer.
 	 */
 	let live = $derived((hosts ?? []).filter((h) => h.state !== 'retired' && h.state !== 'lost'));
+	let hasDisk = $derived(live.some((h) => (h.disk_bytes ?? 0) > 0));
+	let colCount = $derived(hasDisk ? 7 : 6);
 	let confirmingHost = $derived(live.find((h) => h.id === confirming));
 	let restartingHost = $derived(live.find((h) => h.id === restartFor));
 	let holdingHost = $derived(live.find((h) => h.id === holdFor));
@@ -498,6 +501,13 @@
 		return `${(Math.max(b, 0) / 2 ** 30).toFixed(1).replace(/\.0$/, '')} GB`;
 	}
 
+	/** The host's shared guest disk pool, matching `repose host ls` DISK (I-1992). */
+	function diskPool(h: OwnedHost): string {
+		if (!h.disk_bytes || h.disk_bytes <= 0) return '-';
+		const total = freeGB(h.disk_bytes);
+		return h.disk_free_bytes === undefined ? total : `${total} · ${freeGB(h.disk_free_bytes)} free`;
+	}
+
 	function machines(h: OwnedHost): string {
 		if (!h.projects) return 'None';
 		const word = h.projects === 1 ? 'machine' : 'machines';
@@ -624,150 +634,184 @@
 				<CodeCopy command="repose host add" what="the add host command" prompt />
 			</div>
 		{:else if hosts}
-			<table class="hk-table hk-list" data-testid="own-hosts" aria-label="Your own hosts">
-				<thead>
-					<tr>
-						<th scope="col">Name</th>
-						<th scope="col" class="hk-cell-fit hk-desk">State</th>
-						<th scope="col" class="hk-cell-fit hk-desk">Size</th>
-						<th scope="col" class="hk-cell-fit hk-desk">Machines</th>
-						<th scope="col" class="hk-cell-fit hk-desk">Last heard</th>
-						<th scope="col" class="hk-cell-act"><span class="hk-sr">Actions</span></th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each live as h (h.id)}
+			<div class="hk-table-wrap own-hosts-wrap" use:tabStopWhenScrolls={'Your own hosts'}>
+				<table
+					class="hk-table hk-list own-hosts-table"
+					data-testid="own-hosts"
+					aria-label="Your own hosts"
+				>
+					<thead>
 						<tr>
-							<td class="hk-cell-name">
-								{h.name}
-								{#if hostMeta(h)}<span
-										class="hk-row-sub hk-row-sub--always arch"
-										data-testid="host-meta">{hostMeta(h)}</span
-									>{/if}
-								<span class="hk-row-sub"
-									><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}
-									></span>{hostWord(h)}{#if h.last_heartbeat_at}<span class="nw"
-											>&nbsp;· heard {heard(h)}</span
-										>{/if}</span
-								>
-								{#if h.mem_bytes}<span class="hk-row-sub">{size(h)}</span>{/if}
-								{#if h.projects}<span class="hk-row-sub">{machines(h)}</span>{/if}
-								{#if lowMemory(h)}<span
-										class="hk-row-sub hk-row-sub--always low-mem"
-										data-testid="host-low-memory">Under 16 GB: your machines will be slow.</span
-									>{/if}
-							</td>
-							<td class="hk-cell-fit hk-desk"
-								><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}></span>{hostWord(
-									h
-								)}</td
-							>
-							<td class="hk-cell-fit hk-desk">{size(h)}</td>
-							<td class="hk-cell-fit hk-desk">{machines(h)}</td>
-							<td class="hk-cell-fit hk-desk">{heard(h)}</td>
-							<td class="hk-cell-act host-act">
-								<div class="host-act-group">
-									{#if hasHold(h)}
-										<button
-											type="button"
-											id={`host-resume-${h.id}`}
-											class="hk-btn-ghost hk-btn-sm"
-											aria-label={`Resume updates on ${h.name}`}
-											aria-disabled={resuming === h.id ? 'true' : undefined}
-											aria-busy={resuming === h.id ? 'true' : undefined}
-											onclick={() => onResumeUpdates(h)}
-											>{resuming === h.id ? 'Resuming…' : 'Resume updates'}</button
-										>
-									{:else if canHold(h)}
-										<button
-											type="button"
-											id={`host-hold-${h.id}`}
-											class="hk-btn-ghost hk-btn-sm"
-											aria-haspopup="dialog"
-											aria-label={`Hold updates on ${h.name}…`}
-											onclick={() => openHold(h.id)}>Hold updates…</button
-										>
-									{/if}
-									{#if h.can_restart && h.state === 'ready' && !h.restarting_since}
-										<button
-											type="button"
-											id={`host-restart-${h.id}`}
-											class="hk-btn-ghost hk-btn-sm"
-											aria-label={`Restart ${h.name}…`}
-											onclick={() => openRestart(h.id)}>Restart…</button
-										>
-									{/if}
-									<button
-										type="button"
-										id={`host-remove-${h.id}`}
-										class="hk-btn-ghost hk-btn-sm"
-										aria-label={`Remove ${h.name}…`}
-										onclick={() => {
-											restartFor = undefined;
-											holdFor = undefined;
-											confirming = h.id;
-										}}>Remove…</button
-									>
-								</div>
-							</td>
+							<th scope="col">Name</th>
+							<th scope="col" class="hk-cell-fit hk-desk">State</th>
+							<th scope="col" class="hk-cell-fit hk-desk">Size</th>
+							{#if hasDisk}
+								<th scope="col" class="hk-cell-fit hk-desk">Disk</th>
+							{/if}
+							<th scope="col" class="hk-cell-fit hk-desk">Machines</th>
+							<th scope="col" class="hk-cell-fit hk-desk">Last heard</th>
+							<th scope="col" class="hk-cell-act"><span class="hk-sr">Actions</span></th>
 						</tr>
-						{#if expired(h)}
-							<tr class="note-row">
-								<td colspan="6">
-									<p class="restarted" data-testid="host-expired">
-										{h.name} never finished installing. Remove it and add it again.
-									</p>
+					</thead>
+					<tbody>
+						{#each live as h (h.id)}
+							<tr>
+								<td class="hk-cell-name host-name-cell">
+									<span class="host-name">{h.name}</span>
+									{#if hostMeta(h)}<span
+											class="hk-row-sub hk-row-sub--always arch"
+											data-testid="host-meta">{hostMeta(h)}</span
+										>{/if}
+									<span class="hk-row-sub"
+										><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}
+										></span>{hostWord(h)}{#if h.last_heartbeat_at}<span class="nw"
+												>&nbsp;· heard {heard(h)}</span
+											>{/if}</span
+									>
+									{#if h.mem_bytes}<span class="hk-row-sub">{size(h)}</span>{/if}
+									{#if h.disk_bytes && h.disk_bytes > 0}<span
+											class="hk-row-sub"
+											data-testid="host-disk-sub"
+											>{#if h.snapshot_at_risk}<span
+													class="hk-dot hk-dot--warn disk-dot"
+													aria-hidden="true"
+												></span>{/if}Disk {diskPool(h)}</span
+										>{/if}
+									{#if h.projects}<span class="hk-row-sub">{machines(h)}</span>{/if}
+									{#if lowMemory(h)}<span
+											class="hk-row-sub hk-row-sub--always low-mem"
+											data-testid="host-low-memory">Under 16 GB: your machines will be slow.</span
+										>{/if}
+								</td>
+								<td class="hk-cell-fit hk-desk"
+									><span class="dot" data-tone={expired(h) ? 'idle' : tone(h.state)}
+									></span>{hostWord(h)}</td
+								>
+								<td class="hk-cell-fit hk-desk">{size(h)}</td>
+								{#if hasDisk}
+									<td class="hk-cell-fit hk-desk" data-testid="host-disk"
+										>{#if h.snapshot_at_risk}<span
+												class="hk-dot hk-dot--warn disk-dot"
+												aria-hidden="true"
+											></span>{/if}{diskPool(h)}</td
+									>
+								{/if}
+								<td class="hk-cell-fit hk-desk">{machines(h)}</td>
+								<td class="hk-cell-fit hk-desk">{heard(h)}</td>
+								<td class="hk-cell-act host-act">
+									<div class="host-act-group">
+										{#if hasHold(h)}
+											<button
+												type="button"
+												id={`host-resume-${h.id}`}
+												class="hk-btn-ghost hk-btn-sm"
+												aria-label={`Resume updates on ${h.name}`}
+												aria-disabled={resuming === h.id ? 'true' : undefined}
+												aria-busy={resuming === h.id ? 'true' : undefined}
+												onclick={() => onResumeUpdates(h)}
+												>{resuming === h.id ? 'Resuming…' : 'Resume updates'}</button
+											>
+										{:else if canHold(h)}
+											<button
+												type="button"
+												id={`host-hold-${h.id}`}
+												class="hk-btn-ghost hk-btn-sm"
+												aria-haspopup="dialog"
+												aria-label={`Hold updates on ${h.name}…`}
+												onclick={() => openHold(h.id)}>Hold updates…</button
+											>
+										{/if}
+										{#if h.can_restart && h.state === 'ready' && !h.restarting_since}
+											<button
+												type="button"
+												id={`host-restart-${h.id}`}
+												class="hk-btn-ghost hk-btn-sm"
+												aria-label={`Restart ${h.name}…`}
+												onclick={() => openRestart(h.id)}>Restart…</button
+											>
+										{/if}
+										<button
+											type="button"
+											id={`host-remove-${h.id}`}
+											class="hk-btn-ghost hk-btn-sm"
+											aria-label={`Remove ${h.name}…`}
+											onclick={() => {
+												restartFor = undefined;
+												holdFor = undefined;
+												confirming = h.id;
+											}}>Remove…</button
+										>
+									</div>
 								</td>
 							</tr>
-						{/if}
-						{#if cameOnline[h.id]}
-							<tr class="note-row">
-								<td colspan="6">
-									<p class="restarted" role="status" data-testid="host-online">
-										{newProjectsLine(h.name)}
-									</p>
-								</td>
-							</tr>
-						{/if}
-						{#if restarted[h.id]}
-							<tr class="note-row">
-								<td colspan="6">
-									<p class="restarted" role="status" data-testid="host-restarted">
-										{restarted[h.id]}
-									</p>
-								</td>
-							</tr>
-						{/if}
-						{#if hasHold(h)}
-							<tr class="note-row">
-								<td colspan="6">
-									<p class="restarted" data-testid="host-update-hold">
-										Updates held until {dateTime(h.update_hold_until!)}, except security releases.
-									</p>
-								</td>
-							</tr>
-						{/if}
-						{#if holdNotice[h.id]}
-							<tr class="note-row">
-								<td colspan="6">
-									<p class="restarted" role="status" data-testid="host-hold-notice">
-										{holdNotice[h.id]}
-									</p>
-								</td>
-							</tr>
-						{/if}
-						{#if refusedUpdateLine(h)}
-							<tr class="note-row">
-								<td colspan="6">
-									<p class="restarted" data-testid="host-update-refused">
-										{refusedUpdateLine(h)}
-									</p>
-								</td>
-							</tr>
-						{/if}
-					{/each}
-				</tbody>
-			</table>
+							{#if h.snapshot_at_risk}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted disk-risk" data-testid="host-disk-risk">
+											<span class="hk-dot hk-dot--warn disk-dot" aria-hidden="true"></span>Disk pool
+											is nearly full; a destroy on {h.name} may skip its final snapshot.
+										</p>
+									</td>
+								</tr>
+							{/if}
+							{#if expired(h)}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted" data-testid="host-expired">
+											{h.name} never finished installing. Remove it and add it again.
+										</p>
+									</td>
+								</tr>
+							{/if}
+							{#if cameOnline[h.id]}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted" role="status" data-testid="host-online">
+											{newProjectsLine(h.name)}
+										</p>
+									</td>
+								</tr>
+							{/if}
+							{#if restarted[h.id]}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted" role="status" data-testid="host-restarted">
+											{restarted[h.id]}
+										</p>
+									</td>
+								</tr>
+							{/if}
+							{#if hasHold(h)}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted" data-testid="host-update-hold">
+											Updates held until {dateTime(h.update_hold_until!)}, except security releases.
+										</p>
+									</td>
+								</tr>
+							{/if}
+							{#if holdNotice[h.id]}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted" role="status" data-testid="host-hold-notice">
+											{holdNotice[h.id]}
+										</p>
+									</td>
+								</tr>
+							{/if}
+							{#if refusedUpdateLine(h)}
+								<tr class="note-row">
+									<td colspan={colCount}>
+										<p class="restarted" data-testid="host-update-refused">
+											{refusedUpdateLine(h)}
+										</p>
+									</td>
+								</tr>
+							{/if}
+						{/each}
+					</tbody>
+				</table>
+			</div>
 		{/if}
 	</LoadState>
 </section>
@@ -1032,6 +1076,47 @@
 	}
 	.arch {
 		font-family: var(--hk-font-mono);
+	}
+	/* Match hk-table--hover's 10px inset so the trailing ghost button's
+	   negative right margin aligns cleanly without clipping or scrolling. */
+	.own-hosts-wrap {
+		padding-inline: 0.625rem;
+		margin-inline: -0.625rem;
+	}
+	/* Keep host names intact without mid-word breaks on desktop (ENG-434). */
+	.host-name-cell {
+		overflow-wrap: break-word;
+	}
+	.host-name {
+		display: inline-block;
+	}
+	@media (min-width: 640px) {
+		.own-hosts-table :is(th, td) {
+			padding-inline: 0.5rem;
+		}
+		.own-hosts-table :is(th, td):first-child {
+			padding-left: 0;
+		}
+		.own-hosts-table :is(th, td):last-child {
+			padding-right: 0;
+		}
+		.host-name {
+			white-space: nowrap;
+		}
+	}
+	.disk-dot {
+		display: inline-block;
+		margin-right: 0.375rem;
+		vertical-align: 0.0625rem;
+	}
+	.disk-risk {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+	}
+	.disk-risk .disk-dot {
+		flex: none;
+		margin-right: 0;
 	}
 	.h-field {
 		display: grid;

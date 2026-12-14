@@ -24,16 +24,24 @@
 	import { clock } from '$lib/clock.svelte';
 	import { dateTime } from '$lib/format';
 	import { title } from '$lib/title';
-	import { platformStopReason } from '$lib/abuse';
+	import { diskErrorsReason, platformStopReason } from '$lib/abuse';
 	import { bootFallbackReason } from '$lib/bootfail';
 	import { stopWarning } from '$lib/busyAgents';
+	import { notRestoredText } from '$lib/destroyed';
 	import { withoutBillingURL } from '$lib/refusal';
 	import PageShell from '$lib/components/PageShell.svelte';
 	import ProjectTabs from '$lib/components/ProjectTabs.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { tabOf, type ProjectTab } from './tabs';
 	import { splitTicks } from './ticks';
-	import { errorBannerText, offlineHostText, ownHostName, waitingForHostText } from './host';
+	import {
+		errorBannerText,
+		isProjectUUID,
+		offlineHostText,
+		ownHostName,
+		sentence,
+		waitingForHostText
+	} from './host';
 	import ErrorView from '$lib/components/ErrorView.svelte';
 	import LoadState from '$lib/components/LoadState.svelte';
 	import RestoreNameForm from '$lib/components/RestoreNameForm.svelte';
@@ -61,6 +69,19 @@
 	});
 
 	let project = $derived(ctx.project);
+	let canonicalizing = $derived(!isProjectUUID(id));
+	// When opened via /projects/<slug> (ENG-432), replace the URL with the
+	// canonical UUID once the project resolves, preserving sub-tabs, query, and hash.
+	$effect(() => {
+		if (!project || project.id === id) return;
+		const slugBase = resolve('/projects/[id]', { id });
+		const uuidBase = resolve('/projects/[id]', { id: project.id });
+		const rest = page.url.pathname.startsWith(slugBase)
+			? page.url.pathname.slice(slugBase.length)
+			: '';
+		// eslint-disable-next-line svelte/no-navigation-without-resolve -- uuidBase comes from resolve()
+		void goto(`${uuidBase}${rest}${page.url.search}${page.url.hash}`, { replaceState: true });
+	});
 	let tab = $derived(tabOf(page.url.pathname, id));
 	/** Each tab's body column (system.md "Widths"). The frame stays wide for
 	    all seven, so the name, Stop and the tabs never move between them. */
@@ -105,6 +126,7 @@
 	/** The create waits for the account's host to finish installing (I-1700). */
 	let waitingReason = $derived(project ? waitingForHostText(project) : '');
 	let abuseReason = $derived(project ? platformStopReason(project) : '');
+	let diskErrors = $derived(project ? diskErrorsReason(project) : '');
 	let bootReason = $derived(project ? bootFallbackReason(project) : '');
 	/**
 	 * Whether the Errors filter has anything for this project, read only
@@ -152,6 +174,29 @@
 
 	async function onStart() {
 		await ctx.start();
+	}
+
+	/** Restarts a running machine whose disk may be read-only after its host's
+	 * disk pool filled (I-1992): stop without snapshot, then start to trigger e2fsck. */
+	async function onRestartDisk() {
+		if (ctx.opBusy) return;
+		ctx.opBusy = 'stop';
+		try {
+			const { op_id } = await stopProject(id, false);
+			// Hold opBusy across the await boundary so no second click slips in
+			// between stop completing and start beginning.
+			const stopped = await ctx.waitForOp(op_id, () => {});
+			if (!stopped) {
+				ctx.opBusy = undefined;
+				return;
+			}
+			ctx.opBusy = undefined;
+			const started = await ctx.start();
+			if (!started) await ctx.refresh();
+		} catch (err) {
+			ctx.opBusy = undefined;
+			toastApiError(err, 'Could not restart the project.');
+		}
 	}
 
 	function onStopPressed() {
@@ -209,8 +254,10 @@
 		goneError = undefined;
 		try {
 			const res = await restoreProject({ project_id: ctx.gone.id, name });
+			const left = notRestoredText(res.not_restored);
 			toast.success(
-				`Restoring ${res.name} from its snapshot of ${dateTime(res.snapshot_created_at)}.`
+				`Restoring ${res.name} from its snapshot of ${dateTime(res.snapshot_created_at)}.`,
+				left ? { description: left } : undefined
 			);
 			await goto(resolve('/projects/[id]', { id: res.project_id }));
 		} catch (err) {
@@ -261,6 +308,7 @@
 			!!waitingReason ||
 			!!project?.host_unreachable ||
 			!!abuseReason ||
+			!!diskErrors ||
 			!!bootReason ||
 			!!silent
 	);
@@ -298,16 +346,16 @@
 			>
 				{ctx.opBusy === 'start' ? 'Restarting…' : 'Restart'}
 			</button>
-		{:else if project?.state === 'running' && silent}
-			<!-- Not answering (I-1652): the way back is a restart, so the
-			     header offers that, not a Stop (pass2-dash N5, I-1658). -->
+		{:else if project?.state === 'running' && (silent || diskErrors)}
+			<!-- Not answering (I-1652) or read-only disk after pool full (I-1992):
+			     the way back is a restart, so the header offers that. -->
 			<button
 				type="button"
 				class="{headClass} hk-btn-sm"
 				aria-disabled={ctx.opBusy ? 'true' : undefined}
-				onclick={onStart}
+				onclick={silent ? onStart : onRestartDisk}
 			>
-				{ctx.opBusy === 'start' ? 'Restarting…' : 'Restart'}
+				{ctx.opBusy === 'start' || ctx.opBusy === 'stop' ? 'Restarting…' : 'Restart'}
 			</button>
 		{:else if project?.state === 'running'}
 			<button
@@ -436,6 +484,11 @@
 						<p>{abuseReason}</p>
 					</div>
 				{/if}
+				{#if diskErrors}
+					<div class="hk-banner hk-banner--err" role="alert" data-testid="disk-errors">
+						<p>{sentence(diskErrors)} Restart checks and repairs the disk.</p>
+					</div>
+				{/if}
 				{#if bootReason}
 					<div class="hk-banner" role="status" data-testid="boot-fallback">
 						<p>{bootReason}</p>
@@ -446,6 +499,10 @@
 		{#if !project && ctx.loadFailed}
 			<div class="min-h-screen">
 				<LoadState status="failed" onretry={ctx.refresh} error={ctx.loadError} />
+			</div>
+		{:else if canonicalizing}
+			<div class="min-h-screen">
+				<LoadState status="loading" onretry={ctx.refresh} />
 			</div>
 		{:else}
 			{#if !project}

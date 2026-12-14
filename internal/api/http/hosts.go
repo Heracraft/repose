@@ -595,6 +595,9 @@ func (s *Server) inOwnTrial(r *http.Request, q store.Querier, u *store.User) (bo
 	if err != nil || (sub != nil && s.d.Gate.Enabled) {
 		return false, err
 	}
+	if pass, err := billing.ActivePass(r.Context(), q, u.ID, s.d.Gate.Now()); err != nil || pass != nil {
+		return false, err
+	}
 	return !billing.OwnTrialOf(u).Ended(s.d.Gate.Now()), nil
 }
 

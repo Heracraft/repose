@@ -35,6 +35,7 @@ $ repose run --repo heracraft/todo-app
 
 - You don't need a checkout on your laptop. repose clones the repository onto the machine from GitHub, and you land in it.
 - With the [GitHub app](/docs/connectors-github), you can start from a private repository you gave the app. Without it, you can start from public repositories only.
+- You can also start from a GitHub repository in **Workspace** (`/workspace`) or **Projects** (`/projects`): pick a connected repository, click **Refresh** for repositories you just created, or paste a public `owner/repo` URL when GitHub is not connected.
 - Run the same command again, or `repose run` in a checkout of the repository, and you get the same machine.
 - If the clone fails, you see why in the terminal and in your [notifications](/docs/notifications). Fix the cause, then run `repose restart`.
 

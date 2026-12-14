@@ -77,7 +77,8 @@
 		| 'minus'
 		| 'chevrons-up-down'
 		| 'sidebar-right'
-		| 'align-left';
+		| 'align-left'
+		| 'git-pr';
 </script>
 
 <script lang="ts">
@@ -346,6 +347,13 @@
 		<path d="M10.25 2.5v11" />
 	{:else if name === 'align-left'}
 		<path d="M2.5 4h11M2.5 8h7.5M2.5 12h9.5" />
+	{:else if name === 'git-pr'}
+		<circle cx="4.5" cy="3.75" r="1.5" />
+		<circle cx="4.5" cy="12.25" r="1.5" />
+		<circle cx="11.5" cy="12.25" r="1.5" />
+		<path d="M4.5 5.25v5.5" />
+		<path d="M8.5 3.75h1.5a1.5 1.5 0 0 1 1.5 1.5v5.5" />
+		<path d="M9.75 2.5 8.25 3.75 9.75 5" />
 	{/if}
 </svg>
 

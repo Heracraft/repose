@@ -1,0 +1,1091 @@
+import type {
+	Machine,
+	PendingApproval,
+	RailSortMode,
+	ThreadSummary
+} from './types';
+
+export const SIDEBAR_ORG_STORAGE_KEY = 'repose.ws.sidebarOrg.v1';
+export const MAX_GROUPS = 40;
+export const MAX_GROUP_NAME_CHARS = 48;
+export const MAX_MEMBERS_PER_GROUP = 100;
+export const MAX_VISITED_ENTRIES = 500;
+export const MAX_WORKING_SINCE_ENTRIES = 200;
+
+export const SETTLED_INITIAL_PAGE = 10;
+export const SETTLED_PAGE_STEP = 25;
+
+export interface ThreadGroup {
+	id: string;
+	name: string;
+	pinned: boolean;
+	collapsed: boolean;
+	threadKeys: string[];
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface SidebarOrgState {
+	version: 1;
+	sortMode: RailSortMode;
+	showWorkingShelf: boolean;
+	groups: ThreadGroup[];
+	/** Maps threadKey -> epoch ms when the user last visited/opened the thread. */
+	visitedAt: Record<string, number>;
+	/** Maps threadKey -> epoch ms when the thread was first observed working in its current run. */
+	workingSince: Record<string, number>;
+	/** Maps threadKey -> epoch ms when a thread transitioned from working to idle while unread. */
+	completedUnseenAt: Record<string, number>;
+}
+
+export type ThreadStatusKind =
+	| 'approval'
+	| 'input'
+	| 'failed'
+	| 'working'
+	| 'unread_done'
+	| 'idle';
+
+export type RecedeLevel = 'none' | 'subtle' | 'muted';
+
+export interface ResolvedThreadStatus {
+	kind: ThreadStatusKind;
+	priority: number;
+	recede: RecedeLevel;
+	label: string;
+	elapsedLabel?: string;
+	relativeLabel: string;
+}
+
+export interface CollapsedAttention {
+	kind: Exclude<ThreadStatusKind, 'idle'>;
+	priority: number;
+	count: number;
+	label: string;
+}
+
+export interface StatusContext {
+	nowMs: number;
+	activeThreadKey?: string;
+	wakingThreadKey?: string;
+	pendingApprovals: PendingApproval[];
+	isThreadResting?: (thread: ThreadSummary) => boolean;
+	visitedAt: Record<string, number>;
+	workingSince: Record<string, number>;
+	completedUnseenAt?: Record<string, number>;
+}
+
+export const STATUS_PRIORITY: Record<ThreadStatusKind, number> = {
+	approval: 6,
+	input: 5,
+	failed: 4,
+	working: 3,
+	unread_done: 2,
+	idle: 1
+};
+
+export function makeThreadKey(machine: string, threadId: string): string {
+	return `${machine}:${threadId}`;
+}
+
+export function threadKeyOf(thread: Pick<ThreadSummary, 'machine' | 'id'>): string {
+	return `${thread.machine}:${thread.id}`;
+}
+
+export function defaultSidebarOrgState(): SidebarOrgState {
+	return {
+		version: 1,
+		sortMode: 'updated_at',
+		showWorkingShelf: false,
+		groups: [],
+		visitedAt: {},
+		workingSince: {},
+		completedUnseenAt: {}
+	};
+}
+
+function getStorage(storage?: Storage | null): Storage | null {
+	if (storage !== undefined) return storage;
+	try {
+		if (typeof window === 'undefined') return null;
+		return window.localStorage ?? null;
+	} catch {
+		return null;
+	}
+}
+
+function clampTimestampRecord(
+	raw: unknown,
+	maxEntries: number
+): Record<string, number> {
+	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+	const entries: [string, number][] = [];
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof k === 'string' && k.length > 0 && typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+			entries.push([k, v]);
+		}
+	}
+	if (entries.length <= maxEntries) {
+		return Object.fromEntries(entries);
+	}
+	entries.sort((a, b) => b[1] - a[1]);
+	return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
+export function sanitizeGroupName(name: string): string {
+	return name.replace(/\s+/g, ' ').trim().slice(0, MAX_GROUP_NAME_CHARS);
+}
+
+function sanitizeGroups(raw: unknown): ThreadGroup[] {
+	if (!Array.isArray(raw)) return [];
+	const seenIds = new Set<string>();
+	const claimedThreads = new Set<string>();
+	const groups: ThreadGroup[] = [];
+	for (const item of raw) {
+		if (groups.length >= MAX_GROUPS) break;
+		if (!item || typeof item !== 'object') continue;
+		const rec = item as Record<string, unknown>;
+		const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+		const name = typeof rec.name === 'string' ? sanitizeGroupName(rec.name) : '';
+		if (!id || !name || seenIds.has(id)) continue;
+		seenIds.add(id);
+
+		const threadKeys: string[] = [];
+		if (Array.isArray(rec.threadKeys)) {
+			for (const k of rec.threadKeys) {
+				if (threadKeys.length >= MAX_MEMBERS_PER_GROUP) break;
+				if (typeof k === 'string' && k.includes(':') && !claimedThreads.has(k)) {
+					claimedThreads.add(k);
+					threadKeys.push(k);
+				}
+			}
+		}
+		const nowIso = new Date().toISOString();
+		groups.push({
+			id,
+			name,
+			pinned: Boolean(rec.pinned),
+			collapsed: Boolean(rec.collapsed),
+			threadKeys,
+			createdAt: typeof rec.createdAt === 'string' && rec.createdAt ? rec.createdAt : nowIso,
+			updatedAt: typeof rec.updatedAt === 'string' && rec.updatedAt ? rec.updatedAt : nowIso
+		});
+	}
+	return groups;
+}
+
+export function loadSidebarOrgState(storage?: Storage | null): SidebarOrgState {
+	const store = getStorage(storage);
+	if (!store) return defaultSidebarOrgState();
+	try {
+		const raw = store.getItem(SIDEBAR_ORG_STORAGE_KEY);
+		if (!raw) return defaultSidebarOrgState();
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		if (!parsed || typeof parsed !== 'object') return defaultSidebarOrgState();
+		const sortMode: RailSortMode = parsed.sortMode === 'created_at' ? 'created_at' : 'updated_at';
+		return {
+			version: 1,
+			sortMode,
+			showWorkingShelf: Boolean(parsed.showWorkingShelf),
+			groups: sanitizeGroups(parsed.groups),
+			visitedAt: clampTimestampRecord(parsed.visitedAt, MAX_VISITED_ENTRIES),
+			workingSince: clampTimestampRecord(parsed.workingSince, MAX_WORKING_SINCE_ENTRIES),
+			completedUnseenAt: clampTimestampRecord(parsed.completedUnseenAt, MAX_WORKING_SINCE_ENTRIES)
+		};
+	} catch {
+		return defaultSidebarOrgState();
+	}
+}
+
+export function saveSidebarOrgState(
+	state: SidebarOrgState,
+	storage?: Storage | null
+): void {
+	const store = getStorage(storage);
+	if (!store) return;
+	const bounded: SidebarOrgState = {
+		version: 1,
+		sortMode: state.sortMode === 'created_at' ? 'created_at' : 'updated_at',
+		showWorkingShelf: Boolean(state.showWorkingShelf),
+		groups: sanitizeGroups(state.groups),
+		visitedAt: clampTimestampRecord(state.visitedAt, MAX_VISITED_ENTRIES),
+		workingSince: clampTimestampRecord(state.workingSince, MAX_WORKING_SINCE_ENTRIES),
+		completedUnseenAt: clampTimestampRecord(state.completedUnseenAt, MAX_WORKING_SINCE_ENTRIES)
+	};
+	try {
+		store.setItem(SIDEBAR_ORG_STORAGE_KEY, JSON.stringify(bounded));
+	} catch {
+		// Ignore storage quota or privacy mode errors.
+	}
+}
+
+function generateGroupId(existing: ThreadGroup[], nowMs: number): string {
+	const ids = new Set(existing.map((g) => g.id));
+	let seq = existing.length + 1;
+	let candidate = `grp-${nowMs.toString(36)}-${seq}`;
+	while (ids.has(candidate)) {
+		seq += 1;
+		candidate = `grp-${nowMs.toString(36)}-${seq}`;
+	}
+	return candidate;
+}
+
+export function createGroup(
+	state: SidebarOrgState,
+	rawName: string,
+	initialThreadKeys: string[] = [],
+	nowMs = Date.now()
+): { state: SidebarOrgState; group: ThreadGroup | null } {
+	const name = sanitizeGroupName(rawName);
+	if (!name || state.groups.length >= MAX_GROUPS) {
+		return { state, group: null };
+	}
+	const uniqueKeys = Array.from(new Set(initialThreadKeys.filter((k) => k.includes(':')))).slice(
+		0,
+		MAX_MEMBERS_PER_GROUP
+	);
+	const keySet = new Set(uniqueKeys);
+	const nowIso = new Date(nowMs).toISOString();
+	const group: ThreadGroup = {
+		id: generateGroupId(state.groups, nowMs),
+		name,
+		pinned: false,
+		collapsed: false,
+		threadKeys: uniqueKeys,
+		createdAt: nowIso,
+		updatedAt: nowIso
+	};
+	const updatedExisting =
+		keySet.size > 0
+			? state.groups.map((g) => {
+					const filtered = g.threadKeys.filter((k) => !keySet.has(k));
+					return filtered.length === g.threadKeys.length ? g : { ...g, threadKeys: filtered };
+				})
+			: state.groups;
+	return {
+		state: {
+			...state,
+			groups: [group, ...updatedExisting]
+		},
+		group
+	};
+}
+
+export function renameGroup(
+	state: SidebarOrgState,
+	groupId: string,
+	rawName: string,
+	nowMs = Date.now()
+): SidebarOrgState {
+	const name = sanitizeGroupName(rawName);
+	if (!name) return state;
+	let changed = false;
+	const nowIso = new Date(nowMs).toISOString();
+	const groups = state.groups.map((g) => {
+		if (g.id !== groupId) return g;
+		if (g.name === name) return g;
+		changed = true;
+		return { ...g, name, updatedAt: nowIso };
+	});
+	return changed ? { ...state, groups } : state;
+}
+
+export function toggleGroupPinned(
+	state: SidebarOrgState,
+	groupId: string,
+	nowMs = Date.now()
+): SidebarOrgState {
+	let changed = false;
+	const nowIso = new Date(nowMs).toISOString();
+	const groups = state.groups.map((g) => {
+		if (g.id !== groupId) return g;
+		changed = true;
+		return { ...g, pinned: !g.pinned, updatedAt: nowIso };
+	});
+	return changed ? { ...state, groups } : state;
+}
+
+export function toggleGroupCollapsed(
+	state: SidebarOrgState,
+	groupId: string
+): SidebarOrgState {
+	let changed = false;
+	const groups = state.groups.map((g) => {
+		if (g.id !== groupId) return g;
+		changed = true;
+		return { ...g, collapsed: !g.collapsed };
+	});
+	return changed ? { ...state, groups } : state;
+}
+
+export function setGroupCollapsed(
+	state: SidebarOrgState,
+	groupId: string,
+	collapsed: boolean
+): SidebarOrgState {
+	let changed = false;
+	const groups = state.groups.map((g) => {
+		if (g.id !== groupId || g.collapsed === collapsed) return g;
+		changed = true;
+		return { ...g, collapsed };
+	});
+	return changed ? { ...state, groups } : state;
+}
+
+export function assignThreadToGroup(
+	state: SidebarOrgState,
+	threadKey: string,
+	targetGroupId: string | null,
+	nowMs = Date.now()
+): SidebarOrgState {
+	if (!threadKey.includes(':')) return state;
+	if (targetGroupId !== null) {
+		const target = state.groups.find((g) => g.id === targetGroupId);
+		if (!target) return state;
+		if (target.threadKeys.includes(threadKey)) return state;
+		if (target.threadKeys.length >= MAX_MEMBERS_PER_GROUP) return state;
+	}
+	let changed = false;
+	const nowIso = new Date(nowMs).toISOString();
+	const groups = state.groups.map((g) => {
+		const has = g.threadKeys.includes(threadKey);
+		if (g.id === targetGroupId) {
+			if (has) return g;
+			changed = true;
+			return {
+				...g,
+				threadKeys: [...g.threadKeys, threadKey],
+				updatedAt: nowIso
+			};
+		}
+		if (!has) return g;
+		changed = true;
+		return {
+			...g,
+			threadKeys: g.threadKeys.filter((k) => k !== threadKey),
+			updatedAt: nowIso
+		};
+	});
+	return changed ? { ...state, groups } : state;
+}
+
+export function ungroupGroup(state: SidebarOrgState, groupId: string): SidebarOrgState {
+	const groups = state.groups.filter((g) => g.id !== groupId);
+	if (groups.length === state.groups.length) return state;
+	return { ...state, groups };
+}
+
+export function findGroupForThread(
+	groups: ThreadGroup[],
+	threadKey: string
+): ThreadGroup | undefined {
+	return groups.find((g) => g.threadKeys.includes(threadKey));
+}
+
+/**
+ * Removes thread keys that no longer exist. When `loadedMachines` is provided,
+ * only keys belonging to machines in that set are pruned (preserving saved
+ * references for resting/unloaded machines).
+ */
+export function pruneStaleThreadKeys(
+	state: SidebarOrgState,
+	liveThreadKeys: Set<string>,
+	loadedMachines?: Set<string>
+): SidebarOrgState {
+	const isStale = (key: string): boolean => {
+		if (liveThreadKeys.has(key)) return false;
+		if (loadedMachines) {
+			const colon = key.indexOf(':');
+			const machine = colon > 0 ? key.slice(0, colon) : '';
+			if (!loadedMachines.has(machine)) return false;
+		}
+		return true;
+	};
+
+	let changed = false;
+	const groups = state.groups.map((g) => {
+		const nextKeys = g.threadKeys.filter((k) => !isStale(k));
+		if (nextKeys.length === g.threadKeys.length) return g;
+		changed = true;
+		return { ...g, threadKeys: nextKeys };
+	});
+
+	const filterRecord = (rec: Record<string, number>): Record<string, number> => {
+		let recChanged = false;
+		const out: Record<string, number> = {};
+		for (const [k, v] of Object.entries(rec)) {
+			if (isStale(k)) {
+				recChanged = true;
+				continue;
+			}
+			out[k] = v;
+		}
+		if (recChanged) changed = true;
+		return recChanged ? out : rec;
+	};
+
+	const visitedAt = filterRecord(state.visitedAt);
+	const workingSince = filterRecord(state.workingSince);
+	const completedUnseenAt = filterRecord(state.completedUnseenAt);
+
+	if (!changed) return state;
+	return {
+		...state,
+		groups,
+		visitedAt,
+		workingSince,
+		completedUnseenAt
+	};
+}
+
+export function markThreadVisited(
+	state: SidebarOrgState,
+	threadKey: string,
+	nowMs = Date.now(),
+	threadUpdatedAt?: string
+): SidebarOrgState {
+	const updatedMs = threadUpdatedAt ? Date.parse(threadUpdatedAt) : NaN;
+	const stamp = Number.isFinite(updatedMs) ? Math.max(nowMs, updatedMs) : nowMs;
+	const prev = state.visitedAt[threadKey];
+	const hadUnseen = threadKey in state.completedUnseenAt;
+	if (prev !== undefined && prev >= stamp && !hadUnseen) {
+		return state;
+	}
+	const nextVisited = clampTimestampRecord(
+		{ ...state.visitedAt, [threadKey]: stamp },
+		MAX_VISITED_ENTRIES
+	);
+	let nextCompleted = state.completedUnseenAt;
+	if (hadUnseen) {
+		const copy = { ...state.completedUnseenAt };
+		delete copy[threadKey];
+		nextCompleted = copy;
+	}
+	return {
+		...state,
+		visitedAt: nextVisited,
+		completedUnseenAt: nextCompleted
+	};
+}
+
+/**
+ * Only records a visit when the active thread changed, its `updated_at` moved
+ * past the last recorded visit, or it still carries an unseen completion flag.
+ * Prevents redundant writes on unrelated updates.
+ */
+export function syncActiveThreadVisited(
+	state: SidebarOrgState,
+	activeThreadKey: string | undefined,
+	activeThreadUpdatedAt: string | undefined,
+	activeKeyChanged: boolean,
+	nowMs = Date.now()
+): SidebarOrgState {
+	if (!activeThreadKey) return state;
+	const prevVisited = state.visitedAt[activeThreadKey];
+	const updatedMs = activeThreadUpdatedAt ? Date.parse(activeThreadUpdatedAt) : NaN;
+	const hasUnseen = activeThreadKey in state.completedUnseenAt;
+	const needsVisit =
+		activeKeyChanged ||
+		prevVisited === undefined ||
+		hasUnseen ||
+		(Number.isFinite(updatedMs) && updatedMs > prevVisited);
+	if (!needsVisit) return state;
+	return markThreadVisited(state, activeThreadKey, nowMs, activeThreadUpdatedAt);
+}
+
+/**
+ * Tracks working start times (for live tabular elapsed timers) and records
+ * unread completions when a non-active thread transitions from working -> idle.
+ */
+export function syncThreadStatusMemory(
+	state: SidebarOrgState,
+	threads: ThreadSummary[],
+	nowMs: number,
+	activeThreadKey?: string,
+	isThreadResting?: (thread: ThreadSummary) => boolean
+): SidebarOrgState {
+	let workingChanged = false;
+	let completedChanged = false;
+	const nextWorking = { ...state.workingSince };
+	const nextCompleted = { ...state.completedUnseenAt };
+
+	for (const thread of threads) {
+		const key = threadKeyOf(thread);
+		const resting = isThreadResting?.(thread) ?? false;
+		const isWorking = !resting && !thread.settled && thread.status === 'working';
+		if (isWorking) {
+			if (nextWorking[key] === undefined) {
+				const updatedMs = Date.parse(thread.updated_at);
+				// Seed from updated_at if recent (< 6h) so reloads show plausible elapsed time.
+				const seed =
+					Number.isFinite(updatedMs) && updatedMs <= nowMs && nowMs - updatedMs < 6 * 3600_000
+						? updatedMs
+						: nowMs;
+				nextWorking[key] = seed;
+				workingChanged = true;
+			}
+			if (key in nextCompleted) {
+				delete nextCompleted[key];
+				completedChanged = true;
+			}
+		} else if (nextWorking[key] !== undefined) {
+			delete nextWorking[key];
+			workingChanged = true;
+			if (
+				!resting &&
+				!thread.settled &&
+				thread.status === 'idle' &&
+				key !== activeThreadKey
+			) {
+				nextCompleted[key] = nowMs;
+				completedChanged = true;
+			}
+		}
+	}
+
+	if (!workingChanged && !completedChanged) return state;
+	return {
+		...state,
+		workingSince: workingChanged
+			? clampTimestampRecord(nextWorking, MAX_WORKING_SINCE_ENTRIES)
+			: state.workingSince,
+		completedUnseenAt: completedChanged
+			? clampTimestampRecord(nextCompleted, MAX_WORKING_SINCE_ENTRIES)
+			: state.completedUnseenAt
+	};
+}
+
+export function formatRelativeShort(iso: string, nowMs: number): string {
+	const ts = Date.parse(iso);
+	if (!Number.isFinite(ts)) return '';
+	const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+	if (diffSec < 60) return 'now';
+	const mins = Math.floor(diffSec / 60);
+	if (mins < 60) return `${mins}m`;
+	const hrs = Math.floor(mins / 60);
+	if (hrs < 24) return `${hrs}h`;
+	const days = Math.floor(hrs / 24);
+	return `${days}d`;
+}
+
+export function formatElapsedShort(startedAtMs: number, nowMs: number): string {
+	const sec = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
+	if (sec < 60) return `${sec}s`;
+	const mins = Math.floor(sec / 60);
+	if (mins < 60) return `${mins}m`;
+	const hrs = Math.floor(mins / 60);
+	return `${hrs}h`;
+}
+
+/**
+ * Strict single-status winner per thread row:
+ * 1. Approval needed (amber) / Awaiting input (indigo) -- never recedes
+ * 2. Failed / unseen error (red, clears once visited) -- never recedes
+ * 3. Working / Preparing (blue dashed spinner + elapsed timer) -- subtle recede (opacity-75)
+ * 4. Unread completion (emerald check when completed after last visit) -- never recedes
+ * 5. Ready / idle & read (compact relative time) -- muted recede
+ */
+export function resolveThreadStatus(
+	thread: ThreadSummary,
+	ctx: StatusContext
+): ResolvedThreadStatus {
+	const key = threadKeyOf(thread);
+	const isResting = ctx.isThreadResting?.(thread) ?? false;
+	const isWaking = ctx.wakingThreadKey === key;
+	const relativeLabel = formatRelativeShort(thread.updated_at, ctx.nowMs);
+	const updatedMs = Date.parse(thread.updated_at);
+	const visitedMs = ctx.visitedAt[key];
+	const isActive = ctx.activeThreadKey === key;
+
+	const hasPendingApproval = ctx.pendingApprovals.some(
+		(a) => a.thread_id === thread.id && a.machine === thread.machine && a.status === 'pending'
+	);
+
+	// 1. Approval needed (amber) or Awaiting input (indigo) -- never recedes
+	if (!isResting && !thread.settled) {
+		if (hasPendingApproval) {
+			return {
+				kind: 'approval',
+				priority: STATUS_PRIORITY.approval,
+				recede: 'none',
+				label: 'Approval needed',
+				relativeLabel
+			};
+		}
+		if (thread.status === 'needs_you' || thread.bucket === 'needs_you') {
+			const looksLikeApproval = Boolean(
+				thread.status_line && /\b(approv|grant|allow|permission|secret)\b/i.test(thread.status_line)
+			);
+			if (looksLikeApproval) {
+				return {
+					kind: 'approval',
+					priority: STATUS_PRIORITY.approval,
+					recede: 'none',
+					label: 'Approval needed',
+					relativeLabel
+				};
+			}
+			return {
+				kind: 'input',
+				priority: STATUS_PRIORITY.input,
+				recede: 'none',
+				label: 'Awaiting input',
+				relativeLabel
+			};
+		}
+	}
+
+	// 2. Failed / unseen error (red, clears once visited) -- never recedes
+	if (!isResting && !thread.settled && thread.status === 'error') {
+		const seenAfterError =
+			visitedMs !== undefined && Number.isFinite(updatedMs) && visitedMs >= updatedMs;
+		if (!seenAfterError) {
+			return {
+				kind: 'failed',
+				priority: STATUS_PRIORITY.failed,
+				recede: 'none',
+				label: 'Failed',
+				relativeLabel
+			};
+		}
+	}
+
+	// 3. Working / Preparing (blue dashed spinner + elapsed timer) -- subtle recede
+	if (isWaking || (!isResting && !thread.settled && thread.status === 'working')) {
+		const startedAt =
+			ctx.workingSince[key] ??
+			(Number.isFinite(updatedMs) && updatedMs <= ctx.nowMs ? updatedMs : ctx.nowMs);
+		return {
+			kind: 'working',
+			priority: STATUS_PRIORITY.working,
+			recede: 'subtle',
+			label: isWaking ? 'Waking' : 'Working',
+			elapsedLabel: formatElapsedShort(startedAt, ctx.nowMs),
+			relativeLabel
+		};
+	}
+
+	// 4. Unread completion (emerald check when completed after last visit) -- never recedes
+	if (!isResting && !thread.settled && !isActive && (thread.turn_count ?? 0) > 0) {
+		const unseenTransition = (ctx.completedUnseenAt?.[key] ?? 0) > (visitedMs ?? 0);
+		const completedAfterVisit =
+			visitedMs !== undefined && Number.isFinite(updatedMs) && updatedMs > visitedMs;
+		if (unseenTransition || completedAfterVisit) {
+			return {
+				kind: 'unread_done',
+				priority: STATUS_PRIORITY.unread_done,
+				recede: 'none',
+				label: 'Completed',
+				relativeLabel
+			};
+		}
+	}
+
+	// 5. Ready / idle & read -- recedes
+	return {
+		kind: 'idle',
+		priority: STATUS_PRIORITY.idle,
+		recede: 'muted',
+		label: thread.settled ? 'Settled' : isResting ? 'Asleep' : 'Idle',
+		relativeLabel
+	};
+}
+
+export function resolveCollapsedAttention(
+	threads: ThreadSummary[],
+	ctx: StatusContext,
+	extraPendingApprovals = 0
+): CollapsedAttention | null {
+	let winner: Exclude<ThreadStatusKind, 'idle'> | null = null;
+	let winnerPriority = 0;
+	let attentionCount = 0;
+
+	for (const thread of threads) {
+		const st = resolveThreadStatus(thread, ctx);
+		if (st.kind === 'idle') continue;
+		attentionCount += 1;
+		if (st.priority > winnerPriority) {
+			winnerPriority = st.priority;
+			winner = st.kind;
+		}
+	}
+
+	if (extraPendingApprovals > 0) {
+		attentionCount += extraPendingApprovals;
+		if (STATUS_PRIORITY.approval > winnerPriority) {
+			winner = 'approval';
+			winnerPriority = STATUS_PRIORITY.approval;
+		}
+	}
+
+	if (!winner) return null;
+
+	const labelByKind: Record<Exclude<ThreadStatusKind, 'idle'>, string> = {
+		approval: attentionCount === 1 ? '1 thread needs approval' : `${attentionCount} items need attention`,
+		input: attentionCount === 1 ? '1 thread awaiting input' : `${attentionCount} items need attention`,
+		failed: attentionCount === 1 ? '1 failed thread' : `${attentionCount} threads need attention`,
+		working: attentionCount === 1 ? '1 thread working' : `${attentionCount} threads working`,
+		unread_done:
+			attentionCount === 1 ? '1 completed thread' : `${attentionCount} completed threads`
+	};
+
+	return {
+		kind: winner,
+		priority: winnerPriority,
+		count: attentionCount,
+		label: labelByKind[winner]
+	};
+}
+
+export function threadCreatedAtIso(thread: ThreadSummary): string {
+	return thread.created_at || thread.trigger_origin?.received_at || thread.updated_at;
+}
+
+export function compareThreads(
+	a: ThreadSummary,
+	b: ThreadSummary,
+	sortMode: RailSortMode
+): number {
+	const aSettled = a.settled || a.bucket === 'settled';
+	const bSettled = b.settled || b.bucket === 'settled';
+	if (aSettled !== bSettled) return aSettled ? 1 : -1;
+
+	// Pinned threads always anchor on top among open threads.
+	if (!aSettled && a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+
+	const aStamp = sortMode === 'created_at' ? threadCreatedAtIso(a) : a.updated_at;
+	const bStamp = sortMode === 'created_at' ? threadCreatedAtIso(b) : b.updated_at;
+	const aMs = Date.parse(aStamp);
+	const bMs = Date.parse(bStamp);
+	if (Number.isFinite(aMs) && Number.isFinite(bMs) && aMs !== bMs) {
+		return bMs - aMs;
+	}
+	const cmp = bStamp.localeCompare(aStamp);
+	if (cmp !== 0) return cmp;
+	return a.id.localeCompare(b.id);
+}
+
+export function sortThreadsForMode(
+	threads: ThreadSummary[],
+	sortMode: RailSortMode
+): ThreadSummary[] {
+	return [...threads].sort((a, b) => compareThreads(a, b, sortMode));
+}
+
+export function matchesThreadSearch(
+	thread: ThreadSummary,
+	rawQuery: string,
+	groupName?: string
+): boolean {
+	const query = rawQuery.trim().toLowerCase();
+	if (!query) return true;
+	const haystack = [
+		thread.title,
+		thread.machine,
+		thread.branch,
+		thread.worktree,
+		thread.agent,
+		thread.model,
+		thread.status_line,
+		groupName
+	]
+		.filter(Boolean)
+		.join(' ')
+		.toLowerCase();
+	return haystack.includes(query);
+}
+
+export function formatRepoBreadcrumb(path?: string): string {
+	if (!path) return '';
+	const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '');
+	const homeMatch = normalized.match(/^\/home\/[^/]+(\/.*)?$/);
+	if (homeMatch) {
+		return `~${homeMatch[1] || ''}`;
+	}
+	const usersMatch = normalized.match(/^\/Users\/[^/]+(\/.*)?$/);
+	if (usersMatch) {
+		return `~${usersMatch[1] || ''}`;
+	}
+	return normalized;
+}
+
+export function resolveMachinePath(machine: Machine, machineThreads: ThreadSummary[]): string {
+	if (machine.default_repo) return formatRepoBreadcrumb(machine.default_repo);
+	const firstWorktree = machineThreads.find((t) => t.worktree)?.worktree;
+	return firstWorktree ? formatRepoBreadcrumb(firstWorktree) : '';
+}
+
+export function paginateThreads(
+	threads: ThreadSummary[],
+	limit: number,
+	activeThreadKey?: string
+): {
+	visible: ThreadSummary[];
+	remaining: number;
+	nextIncrement: number;
+} {
+	const safeLimit = Math.max(1, limit);
+	if (threads.length <= safeLimit) {
+		return { visible: threads, remaining: 0, nextIncrement: 0 };
+	}
+	const slice = threads.slice(0, safeLimit);
+	if (activeThreadKey) {
+		const activeIdx = threads.findIndex((t) => threadKeyOf(t) === activeThreadKey);
+		if (activeIdx >= safeLimit) {
+			const visible = [...slice, threads[activeIdx]];
+			const remaining = Math.max(0, threads.length - visible.length);
+			return {
+				visible,
+				remaining,
+				nextIncrement: Math.min(SETTLED_PAGE_STEP, remaining)
+			};
+		}
+	}
+	const remaining = Math.max(0, threads.length - slice.length);
+	return {
+		visible: slice,
+		remaining,
+		nextIncrement: Math.min(SETTLED_PAGE_STEP, remaining)
+	};
+}
+
+export interface GroupSection {
+	group: ThreadGroup;
+	threads: ThreadSummary[];
+	attention: CollapsedAttention | null;
+}
+
+export function buildGroupsView(
+	groups: ThreadGroup[],
+	openThreads: ThreadSummary[],
+	sortMode: RailSortMode,
+	query: string,
+	statusCtx: StatusContext
+): {
+	sections: GroupSection[];
+	ungrouped: ThreadSummary[];
+} {
+	const threadByKey = new Map<string, ThreadSummary>();
+	for (const t of openThreads) {
+		threadByKey.set(threadKeyOf(t), t);
+	}
+
+	const assigned = new Set<string>();
+	const sortedGroups = [...groups].sort((a, b) => {
+		if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+		return b.updatedAt.localeCompare(a.updatedAt);
+	});
+
+	const trimmedQuery = query.trim().toLowerCase();
+	const sections: GroupSection[] = [];
+
+	for (const group of sortedGroups) {
+		const members: ThreadSummary[] = [];
+		for (const key of group.threadKeys) {
+			const t = threadByKey.get(key);
+			if (t) {
+				assigned.add(key);
+				members.push(t);
+			}
+		}
+		const filteredMembers = trimmedQuery
+			? members.filter((t) => matchesThreadSearch(t, trimmedQuery, group.name))
+			: members;
+		const groupNameMatches = trimmedQuery ? group.name.toLowerCase().includes(trimmedQuery) : true;
+		if (trimmedQuery && filteredMembers.length === 0 && !groupNameMatches) {
+			continue;
+		}
+		const sortedMembers = sortThreadsForMode(filteredMembers, sortMode);
+		sections.push({
+			group,
+			threads: sortedMembers,
+			attention: resolveCollapsedAttention(sortedMembers, statusCtx)
+		});
+	}
+
+	const ungroupedRaw = openThreads.filter((t) => !assigned.has(threadKeyOf(t)));
+	const ungroupedFiltered = trimmedQuery
+		? ungroupedRaw.filter((t) => matchesThreadSearch(t, trimmedQuery))
+		: ungroupedRaw;
+
+	return {
+		sections,
+		ungrouped: sortThreadsForMode(ungroupedFiltered, sortMode)
+	};
+}
+
+export interface RecentShelves {
+	pinned: ThreadSummary[];
+	active: ThreadSummary[];
+	working: ThreadSummary[];
+	settled: ThreadSummary[];
+}
+
+export function buildRecentShelves(
+	allThreads: ThreadSummary[],
+	sortMode: RailSortMode,
+	showWorkingShelf: boolean,
+	query: string,
+	statusCtx: StatusContext
+): RecentShelves {
+	const filtered = query.trim()
+		? allThreads.filter((t) => matchesThreadSearch(t, query))
+		: allThreads;
+
+	const pinned: ThreadSummary[] = [];
+	const active: ThreadSummary[] = [];
+	const working: ThreadSummary[] = [];
+	const settled: ThreadSummary[] = [];
+
+	for (const thread of filtered) {
+		if (thread.settled || thread.bucket === 'settled') {
+			settled.push(thread);
+			continue;
+		}
+		if (thread.pinned) {
+			pinned.push(thread);
+			continue;
+		}
+		const st = resolveThreadStatus(thread, statusCtx);
+		if (showWorkingShelf && st.kind === 'working') {
+			working.push(thread);
+			continue;
+		}
+		active.push(thread);
+	}
+
+	return {
+		pinned: sortThreadsForMode(pinned, sortMode),
+		active: sortThreadsForMode(active, sortMode),
+		working: sortThreadsForMode(working, sortMode),
+		settled: sortThreadsForMode(settled, sortMode)
+	};
+}
+
+// ---------- Keyboard Tree Navigation & Focus Recovery ----------
+
+export type SidebarNodeKind =
+	| 'machine-header'
+	| 'group-header'
+	| 'shelf-header'
+	| 'thread'
+	| 'approval';
+
+export interface SidebarNavNode {
+	id: string;
+	kind: SidebarNodeKind;
+	parentId?: string;
+	expandable?: boolean;
+	expanded?: boolean;
+	threadKey?: string;
+	groupId?: string;
+}
+
+export type SidebarNavAction =
+	| { type: 'focus'; nodeId: string }
+	| { type: 'expand'; nodeId: string }
+	| { type: 'collapse'; nodeId: string }
+	| { type: 'open'; nodeId: string }
+	| { type: 'rename'; nodeId: string; threadKey?: string; groupId?: string }
+	| { type: 'none' };
+
+export function resolveSidebarKeyAction(
+	nodes: SidebarNavNode[],
+	currentId: string | null,
+	key: string
+): SidebarNavAction {
+	if (nodes.length === 0) return { type: 'none' };
+	const idx = currentId ? nodes.findIndex((n) => n.id === currentId) : -1;
+
+	if (key === 'Home') {
+		return { type: 'focus', nodeId: nodes[0].id };
+	}
+	if (key === 'End') {
+		return { type: 'focus', nodeId: nodes[nodes.length - 1].id };
+	}
+	if (key === 'ArrowDown') {
+		if (idx < 0) return { type: 'focus', nodeId: nodes[0].id };
+		const nextIdx = Math.min(nodes.length - 1, idx + 1);
+		return nextIdx === idx ? { type: 'none' } : { type: 'focus', nodeId: nodes[nextIdx].id };
+	}
+	if (key === 'ArrowUp') {
+		if (idx < 0) return { type: 'focus', nodeId: nodes[nodes.length - 1].id };
+		const prevIdx = Math.max(0, idx - 1);
+		return prevIdx === idx ? { type: 'none' } : { type: 'focus', nodeId: nodes[prevIdx].id };
+	}
+
+	if (idx < 0) return { type: 'none' };
+	const current = nodes[idx];
+
+	if (key === 'ArrowRight') {
+		if (current.expandable && !current.expanded) {
+			return { type: 'expand', nodeId: current.id };
+		}
+		if (current.expandable && current.expanded) {
+			const next = nodes[idx + 1];
+			if (next && next.parentId === current.id) {
+				return { type: 'focus', nodeId: next.id };
+			}
+		}
+		return { type: 'none' };
+	}
+
+	if (key === 'ArrowLeft') {
+		if (current.expandable && current.expanded) {
+			return { type: 'collapse', nodeId: current.id };
+		}
+		if (current.parentId) {
+			const hasParent = nodes.some((n) => n.id === current.parentId);
+			if (hasParent) {
+				return { type: 'focus', nodeId: current.parentId };
+			}
+		}
+		return { type: 'none' };
+	}
+
+	if (key === 'Enter' || key === ' ') {
+		return { type: 'open', nodeId: current.id };
+	}
+
+	if (key === 'F2') {
+		if (current.kind === 'thread') {
+			return { type: 'rename', nodeId: current.id, threadKey: current.threadKey };
+		}
+		if (current.kind === 'group-header') {
+			return { type: 'rename', nodeId: current.id, groupId: current.groupId };
+		}
+		return { type: 'none' };
+	}
+
+	return { type: 'none' };
+}
+
+/**
+ * Recovers focus when a focused row disappears or moves shelves:
+ * 1. If the same node ID still exists in the updated list, keep focus on it.
+ * 2. Otherwise fall back to the same index (clamped) or its parent header.
+ */
+export function resolveFocusRecovery(
+	prevNodes: SidebarNavNode[],
+	nextNodes: SidebarNavNode[],
+	focusedId: string | null
+): string | null {
+	if (!focusedId || nextNodes.length === 0) return null;
+	if (nextNodes.some((n) => n.id === focusedId)) {
+		return focusedId;
+	}
+	const prevIdx = prevNodes.findIndex((n) => n.id === focusedId);
+	if (prevIdx >= 0) {
+		const prevNode = prevNodes[prevIdx];
+		if (prevNode.parentId) {
+			const sameParentSibling = nextNodes.find((n) => n.parentId === prevNode.parentId);
+			if (sameParentSibling) return sameParentSibling.id;
+			if (nextNodes.some((n) => n.id === prevNode.parentId)) {
+				return prevNode.parentId;
+			}
+		}
+		const clampedIdx = Math.min(prevIdx, nextNodes.length - 1);
+		return nextNodes[clampedIdx].id;
+	}
+	return nextNodes[0].id;
+}

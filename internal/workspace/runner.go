@@ -19,22 +19,14 @@ var (
 	errInvalidRerunTurn = errors.New("invalid turn_index for rerun")
 )
 
-type threadPatch struct {
-	Title      *string
-	Settled    *bool
-	Pinned     *bool
-	Agent      *AgentKind
-	Model      *string
-	Effort     *EffortLevel
-	Worktree   *string
-	Branch     *string
-	AccessMode *AccessMode
-}
-
 type activeRun struct {
-	cancel  context.CancelFunc
-	turnID  string
-	setMode func(AccessMode)
+	cancel               context.CancelFunc
+	turnID               string
+	agent                AgentKind
+	setMode              func(AccessMode)
+	done                 chan struct{} // closed when executeTurn exits teardown
+	consumedPendingPrior string        // preserved on steer/cancel if turn did not establish a session
+	consumedSkipPrior    bool
 }
 
 type toolApprovalDecision struct {
@@ -78,8 +70,8 @@ type ThreadRunner struct {
 	storeMu             sync.Mutex // lock order: storeMu -> mu (never reverse)
 	closed              bool
 	store               *ThreadStore
-	dirtyPersist        map[string]struct{}                      // key: machine + "\x00" + threadID (queued for async disk save)
-	deletedPersist      map[string]string                        // key: machine + "\x00" + threadID -> threadID (queued for async disk delete)
+	dirtyPersist        map[string]struct{} // key: machine + "\x00" + threadID (queued for async disk save)
+	deletedPersist      map[string]string   // key: machine + "\x00" + threadID -> threadID (queued for async disk delete)
 	persistSignal       chan struct{}
 	persistFlushCh      chan chan struct{}
 	persistStopCh       chan struct{}
@@ -88,10 +80,11 @@ type ThreadRunner struct {
 	demoIDs             map[string]bool                          // key: machine + "\x00" + threadID (never persisted)
 	persistedIndex      map[string]ThreadSummary                 // key: machine + "\x00" + threadID (reconciled summaries on disk)
 	managed             map[string]*ThreadDetail                 // key: machine + "\x00" + threadID (loaded/active threads)
-	patches             map[string]*threadPatch                  // key: machine + "\x00" + threadID
 	active              map[string]*activeRun                    // key: machine + "\x00" + threadID
+	cancelling          map[string]chan struct{}                 // key: machine + "\x00" + threadID -> latest cancelled turn done chan
 	deleted             map[string]bool                          // key: machine + "\x00" + threadID
 	providerSessions    map[string]map[AgentKind]providerSession // key: machine + "\x00" + threadID -> agent -> {sessionID, turnCount}
+	sessionEpochs       map[string]uint64                        // key: machine + "\x00" + threadID -> monotonic reset epoch (RerunTurn, /clear, non-native /compact)
 	forkNext            map[string]bool                          // key: machine + "\x00" + threadID -> pass --fork-session on next resume
 	pendingPriorContext map[string]string                        // key: machine + "\x00" + threadID -> concise prior-turns context for next CLI turn
 	skipPriorContext    map[string]bool                          // key: machine + "\x00" + threadID -> /clear fresh session skips prior context on next turn
@@ -100,9 +93,14 @@ type ThreadRunner struct {
 	titleGenInFlight    map[string]bool                          // key: machine + "\x00" + threadID -> deduplicates concurrent auto-title jobs
 	toolApprovals       map[string]*pendingToolApproval          // key: machine + "\x00" + approvalID
 	sessionAllowedTools map[string]map[string]bool               // key: machine + "\x00" + threadID -> toolName(lower) -> allowed
-	onTurnDone          func(machine, threadID, title string, dur time.Duration)
-	onApprovalNeeded    func(machine, threadID, kind, target string)
-	onCommandActivity   func()
+	onTurnDone         func(machine, threadID, title string, dur time.Duration)
+	onApprovalNeeded   func(machine, threadID, kind, target string)
+	onCommandActivity  func()
+	checkpoints        *checkpointManager
+	checkpointWG       sync.WaitGroup
+	rewindingWorktrees map[string]bool   // canonical git top -> true while RevertFiles rewind is in flight
+	activeTops         map[string]string // threadKey -> canonical git top of running turn
+	threadGen          map[string]uint64 // threadKey -> generation incremented on rewind/rerun/delete
 }
 
 func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *TranscriptScanner, broker *EventBroker, demo bool) *ThreadRunner {
@@ -139,10 +137,11 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		demoIDs:             make(map[string]bool),
 		persistedIndex:      make(map[string]ThreadSummary),
 		managed:             make(map[string]*ThreadDetail),
-		patches:             make(map[string]*threadPatch),
 		active:              make(map[string]*activeRun),
+		cancelling:          make(map[string]chan struct{}),
 		deleted:             make(map[string]bool),
 		providerSessions:    make(map[string]map[AgentKind]providerSession),
+		sessionEpochs:       make(map[string]uint64),
 		forkNext:            make(map[string]bool),
 		pendingPriorContext: make(map[string]string),
 		skipPriorContext:    make(map[string]bool),
@@ -151,6 +150,10 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		titleGenInFlight:    make(map[string]bool),
 		toolApprovals:       make(map[string]*pendingToolApproval),
 		sessionAllowedTools: make(map[string]map[string]bool),
+		checkpoints:         newCheckpointManager(),
+		rewindingWorktrees:  make(map[string]bool),
+		activeTops:          make(map[string]string),
+		threadGen:           make(map[string]uint64),
 	}
 	homeDir := ""
 	if scanner != nil {
@@ -221,6 +224,177 @@ func (r *ThreadRunner) notifyCommandActivity() {
 	}
 }
 
+// HasActiveTurnForWorktree reports whether any turn is currently running on the
+// given canonical git toplevel / worktree path on machine.
+func (r *ThreadRunner) HasActiveTurnForWorktree(ctx context.Context, machine, worktreePath string) bool {
+	if r == nil || strings.TrimSpace(worktreePath) == "" {
+		return false
+	}
+	want := canonicalGitTopOrPath(ctx, worktreePath)
+	if want == "" {
+		return false
+	}
+
+	r.mu.Lock()
+	var candidatePaths []string
+	for k, act := range r.active {
+		if act == nil {
+			continue
+		}
+		td := r.managed[k]
+		if td == nil || td.Machine != machine {
+			continue
+		}
+		if cachedTop := r.activeTops[k]; cachedTop != "" && cachedTop == want {
+			r.mu.Unlock()
+			return true
+		}
+		wt := td.Worktree
+		if wt == "" && r.fleet != nil {
+			if m, ok := r.fleet.Get(machine); ok {
+				wt = m.DefaultRepo
+			}
+		}
+		if wt != "" {
+			candidatePaths = append(candidatePaths, wt)
+		}
+	}
+	r.mu.Unlock()
+
+	for _, wt := range candidatePaths {
+		if canonicalGitTopOrPath(ctx, wt) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// hasActiveTurnSharingTopLocked checks under r.mu whether any running turn on
+// machine shares the canonical git toplevel top (including subdirectories of top).
+func (r *ThreadRunner) hasActiveTurnSharingTopLocked(machine, top string) bool {
+	if top == "" {
+		return false
+	}
+	for k, act := range r.active {
+		if act == nil {
+			continue
+		}
+		td := r.managed[k]
+		if td == nil || td.Machine != machine {
+			continue
+		}
+		if cachedTop := r.activeTops[k]; cachedTop != "" {
+			if cachedTop == top {
+				return true
+			}
+			continue
+		}
+		wt := td.Worktree
+		if wt == "" && r.fleet != nil {
+			if m, ok := r.fleet.Get(machine); ok {
+				wt = m.DefaultRepo
+			}
+		}
+		if wt != "" && pathWithinRoot(canonicalRepoPath(wt), top) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ThreadRunner) captureTurnCheckpoint(machine, threadID, worktree string, ordinal int, turnID string, baselineOnly bool, expectedGen uint64) {
+	if r == nil || r.checkpoints == nil || !r.fleet.IsLocal(machine) {
+		return
+	}
+	if strings.TrimSpace(worktree) == "" {
+		if m, ok := r.fleet.Get(machine); ok {
+			worktree = m.DefaultRepo
+		}
+	}
+	if strings.TrimSpace(worktree) == "" {
+		return
+	}
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if !baselineOnly && (r.deleted[k] || r.threadGen[k] != expectedGen) {
+		r.mu.Unlock()
+		return
+	}
+	r.checkpointWG.Add(1)
+	r.mu.Unlock()
+	defer r.checkpointWG.Done()
+	timeout := checkpointPostTurnTimeout
+	if baselineOnly {
+		timeout = checkpointBaselineTimeout
+	}
+	parentCtx := r.bgCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	cpCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	defer cancel()
+	if baselineOnly {
+		_, _ = r.checkpoints.EnsureOrdinal(cpCtx, worktree, machine, threadID, ordinal)
+		return
+	}
+	cp, err := r.checkpoints.CaptureOrdinal(cpCtx, worktree, machine, threadID, ordinal, turnID)
+	if err != nil || cp.Status != "ready" {
+		return
+	}
+	// Guard against delete/rewind/rerun racing with the async capture: if the
+	// thread was deleted or truncated while capturing, prune stale refs immediately.
+	r.mu.Lock()
+	deleted := r.deleted[k]
+	genMismatch := r.threadGen[k] != expectedGen
+	keepOrd := 0
+	if td := r.managed[k]; td != nil {
+		keepOrd = len(td.Turns)
+	}
+	r.mu.Unlock()
+	if deleted {
+		pruneCtx, pCancel := context.WithTimeout(parentCtx, checkpointBaselineTimeout)
+		_ = r.checkpoints.DeleteAllThreadRefs(pruneCtx, worktree, machine, threadID)
+		pCancel()
+		return
+	}
+	if genMismatch {
+		pruneCtx, pCancel := context.WithTimeout(parentCtx, checkpointBaselineTimeout)
+		_ = r.checkpoints.PruneOrdinalsAfter(pruneCtx, worktree, machine, threadID, keepOrd)
+		pCancel()
+		return
+	}
+	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:     "git.updated",
+			Machine:  machine,
+			ThreadID: threadID,
+		})
+	}
+}
+
+func (r *ThreadRunner) spawnTurnCheckpoint(machine, threadID, worktree string, ordinal int, turnID string) {
+	if r == nil || r.checkpoints == nil || !r.fleet.IsLocal(machine) {
+		return
+	}
+	k := threadKey(machine, threadID)
+	r.mu.Lock()
+	if r.closed || r.deleted[k] {
+		r.mu.Unlock()
+		return
+	}
+	gen := r.threadGen[k]
+	r.checkpointWG.Add(1)
+	r.mu.Unlock()
+	go func() {
+		defer r.checkpointWG.Done()
+		r.captureTurnCheckpoint(machine, threadID, worktree, ordinal, turnID, false, gen)
+	}()
+}
+
 func (r *ThreadRunner) defaultModel(ctx context.Context, agent AgentKind) string {
 	if r != nil && r.models != nil {
 		// Never block interactive prompt creation on multi-second CLI probes:
@@ -263,10 +437,14 @@ func (r *ThreadRunner) Close() {
 		}
 		delete(r.active, k)
 	}
+	for k := range r.cancelling {
+		delete(r.cancelling, k)
+	}
 	for k := range r.toolApprovals {
 		delete(r.toolApprovals, k)
 	}
 	r.mu.Unlock()
+	r.checkpointWG.Wait()
 	r.persistStopOnce.Do(func() {
 		if r.persistStopCh != nil {
 			close(r.persistStopCh)
@@ -462,6 +640,7 @@ func (r *ThreadRunner) drainPersistBatch() {
 					ProviderSessions:    cloneProviderSessions(r.providerSessions[k]),
 					ForkNext:            r.forkNext[k],
 					PendingPriorContext: r.pendingPriorContext[k],
+					SkipPriorContext:    r.skipPriorContext[k],
 					TitleManual:         r.titleManual[k],
 				}
 				hasRec = true
@@ -520,18 +699,48 @@ func (r *ThreadRunner) prunePersistedLocked(keepKey string) []string {
 	prunedIDs := make([]string, 0, excess)
 	for i := 0; i < excess; i++ {
 		c := cands[i]
+		psMap := r.providerSessions[c.key]
 		delete(r.persistedIndex, c.key)
 		delete(r.managed, c.key)
-		delete(r.patches, c.key)
+		delete(r.cancelling, c.key)
 		delete(r.providerSessions, c.key)
+		delete(r.sessionEpochs, c.key)
 		delete(r.forkNext, c.key)
 		delete(r.pendingPriorContext, c.key)
+		delete(r.skipPriorContext, c.key)
 		delete(r.sessionAllowedTools, c.key)
 		delete(r.titleManual, c.key)
 		delete(r.titleNeedsRefine, c.key)
+		r.forgetHarnessThreadAsync(c.key, psMap)
 		prunedIDs = append(prunedIDs, c.sum.ID)
 	}
 	return prunedIDs
+}
+
+func (r *ThreadRunner) forgetHarnessThreadAsync(key string, sessions map[AgentKind]providerSession) {
+	if r == nil {
+		return
+	}
+	agySID := sessions[AgentAgy].SessionID
+	gemSID := sessions[AgentGemini].SessionID
+	ocSID := sessions[AgentOpenCode].SessionID
+	go func() {
+		if r.agyACP != nil {
+			r.agyACP.ForgetThread(key, agySID)
+		}
+		if r.geminiACP != nil {
+			r.geminiACP.ForgetThread(key, gemSID)
+		}
+		if r.opencodeACP != nil {
+			r.opencodeACP.ForgetThread(key, ocSID)
+		}
+		if r.codexApp != nil {
+			r.codexApp.ForgetThread(key)
+		}
+		if r.piRPC != nil {
+			r.piRPC.ForgetThread(key)
+		}
+	}()
 }
 
 func threadKey(machine, id string) string {
@@ -871,15 +1080,6 @@ func (r *ThreadRunner) ListThreads(ctx context.Context, machineFilter, statusFil
 		}
 		byKey[k] = td.ThreadSummary
 	}
-	for k, p := range r.patches {
-		if r.deleted[k] {
-			continue
-		}
-		if sum, exists := byKey[k]; exists {
-			applyPatchToSummary(&sum, p)
-			byKey[k] = sum
-		}
-	}
 	r.mu.Unlock()
 
 	// 3. Reconcile pending approvals (governance + live tool_exec) & bucket assignment.
@@ -1028,9 +1228,6 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 		return existing, true
 	}
 	td := cloneThreadDetail(&rec.Detail)
-	if p := r.patches[k]; p != nil {
-		applyPatchToSummary(&td.ThreadSummary, p)
-	}
 	r.managed[k] = &td
 	r.persistedIndex[k] = td.ThreadSummary
 	if len(rec.ProviderSessions) > 0 {
@@ -1041,6 +1238,9 @@ func (r *ThreadRunner) loadPersistedIntoManaged(store *ThreadStore, machine, id 
 	}
 	if rec.PendingPriorContext != "" {
 		r.pendingPriorContext[k] = rec.PendingPriorContext
+	}
+	if rec.SkipPriorContext {
+		r.skipPriorContext[k] = true
 	}
 	if rec.TitleManual {
 		r.titleManual[k] = true
@@ -1270,13 +1470,21 @@ func (r *ThreadRunner) ForkThread(ctx context.Context, machine, id string, req F
 	r.managed[newKey] = td
 	forkedFromTip := len(src.Turns) > 0 && endIdx == len(src.Turns)-1
 	if forkedFromTip && agentSupportsNativeFork(src.Agent) {
-		if ps, ok := r.providerSessions[srcKey][src.Agent]; ok && ps.SessionID != "" && ps.TurnCount == len(clonedTurns) {
-			r.setProviderSessionLocked(newKey, src.Agent, ps.SessionID, ps.TurnCount)
-			r.forkNext[newKey] = true
+		if ps, ok := r.providerSessions[srcKey][src.Agent]; ok {
+			if valid, _ := providerSessionValidLocked(td, src.Agent, ps, len(clonedTurns)); valid {
+				r.setProviderSessionLocked(newKey, src.Agent, ps.SessionID, ps.TurnCount)
+				r.forkNext[newKey] = true
+			}
 		}
 	}
-	if !r.forkNext[newKey] && len(clonedTurns) > 0 {
-		r.pendingPriorContext[newKey] = buildPriorTurnsContextSummary(clonedTurns)
+	if !r.forkNext[newKey] {
+		if forkedFromTip && r.skipPriorContext[srcKey] {
+			r.skipPriorContext[newKey] = true
+		} else if forkedFromTip && r.pendingPriorContext[srcKey] != "" {
+			r.pendingPriorContext[newKey] = r.pendingPriorContext[srcKey]
+		} else if len(clonedTurns) > 0 {
+			r.pendingPriorContext[newKey] = buildPriorTurnsContextSummary(clonedTurns)
+		}
 	}
 	r.markPersistDirtyLocked(machine, newID)
 	cp := cloneThreadDetail(td)
@@ -1288,9 +1496,11 @@ func (r *ThreadRunner) ForkThread(ctx context.Context, machine, id string, req F
 
 // DeleteThread deletes a managed thread or hides a local disk transcript cleanly.
 func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) error {
-	if _, err := r.GetThread(ctx, machine, id); err != nil {
+	existing, err := r.GetThread(ctx, machine, id)
+	if err != nil {
 		return err
 	}
+	worktreeDir := existing.Worktree
 	k := threadKey(machine, id)
 	r.mu.Lock()
 	if act, ok := r.active[k]; ok {
@@ -1298,23 +1508,46 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 			act.cancel()
 		}
 		delete(r.active, k)
+		delete(r.activeTops, k)
 	}
+	psMap := r.providerSessions[k]
+	r.threadGen[k]++
 	cancelled := r.cancelThreadToolApprovalsLocked(machine, id, true)
 	r.markPersistDeletedLocked(machine, id)
 	delete(r.managed, k)
+	delete(r.cancelling, k)
 	delete(r.persistedIndex, k)
-	delete(r.patches, k)
 	delete(r.providerSessions, k)
+	r.sessionEpochs[k]++
 	delete(r.forkNext, k)
 	delete(r.pendingPriorContext, k)
+	delete(r.skipPriorContext, k)
 	delete(r.sessionAllowedTools, k)
 	delete(r.titleManual, k)
 	delete(r.titleNeedsRefine, k)
 	r.deleted[k] = true
 	r.mu.Unlock()
 
+	r.forgetHarnessThreadAsync(k, psMap)
+	if r.checkpoints != nil && r.fleet.IsLocal(machine) {
+		if worktreeDir == "" {
+			if m, ok := r.fleet.Get(machine); ok {
+				worktreeDir = m.DefaultRepo
+			}
+		}
+		if worktreeDir != "" {
+			pruneCtx, cancel := context.WithTimeout(context.Background(), checkpointBaselineTimeout)
+			_ = r.checkpoints.DeleteAllThreadRefs(pruneCtx, worktreeDir, machine, id)
+			cancel()
+		}
+	}
 	r.publishCancelledToolApprovals(machine, id, cancelled)
 	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:     "thread.deleted",
+			Machine:  machine,
+			ThreadID: id,
+		})
 		r.broker.Publish(WorkspaceEvent{
 			Type:    "fleet.updated",
 			Machine: machine,
@@ -1353,8 +1586,31 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 	}
 
 	k := threadKey(machine, id)
+	var wtTop string
+	if r.fleet.IsLocal(machine) {
+		r.mu.Lock()
+		wt := td.Worktree
+		r.mu.Unlock()
+		if wt == "" {
+			if m, ok := r.fleet.Get(machine); ok {
+				wt = m.DefaultRepo
+			}
+		}
+		if wt != "" {
+			wtTop = canonicalGitTopOrPath(ctx, wt)
+		}
+	}
+
 	r.mu.Lock()
-	_, isRunning := r.active[k]
+	if r.closed {
+		r.mu.Unlock()
+		return ThreadDetail{}, CompactMutationResponse{}, errors.New("workspace is shutting down")
+	}
+	if wtTop != "" && r.rewindingWorktrees[wtTop] {
+		r.mu.Unlock()
+		return ThreadDetail{}, CompactMutationResponse{}, errRewindInProgress
+	}
+	prevAct, isRunning := r.active[k]
 
 	// Only enqueue when a runner goroutine is actively executing this thread.
 	// If r.active[k] == nil (for instance, a local disk transcript modified <25s ago
@@ -1364,6 +1620,8 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 		qm := QueuedMessage{
 			ID:          "q-" + shortRandHex(4),
 			Text:        text,
+			Mentions:    cloneSlice(req.Mentions),
+			Effort:      normalizeEffort(req.Effort),
 			Attachments: atts,
 			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
 		}
@@ -1381,15 +1639,35 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 	}
 
 	var cancelledApprovals []PendingApproval
+	var prevDone chan struct{}
 	if mode == "steer" && isRunning {
-		if act := r.active[k]; act != nil {
-			act.cancel()
+		if prevAct != nil {
+			prevDone = prevAct.done
+			// Preserve compacted/handoff context across Steer if the interrupted
+			// turn has not yet established a native session.
+			prevAgent := prevAct.agent
+			if prevAgent == "" {
+				prevAgent = td.Agent
+			}
+			if r.providerSessions[k][prevAgent].SessionID == "" {
+				if prevAct.consumedPendingPrior != "" && r.pendingPriorContext[k] == "" && !r.skipPriorContext[k] {
+					r.pendingPriorContext[k] = prevAct.consumedPendingPrior
+				} else if prevAct.consumedSkipPrior && !r.skipPriorContext[k] && r.pendingPriorContext[k] == "" {
+					r.skipPriorContext[k] = true
+				}
+			}
+			prevAct.cancel()
 		}
 		delete(r.active, k)
 		cancelledApprovals = r.cancelThreadToolApprovalsLocked(machine, id, false)
 		if len(td.Turns) > 0 {
-			last := &td.Turns[len(td.Turns)-1]
-			last.Streaming = false
+			finalizeInterruptedTurnLocked(&td.Turns[len(td.Turns)-1], false)
+		}
+	}
+	if prevDone == nil {
+		if cd, ok := r.cancelling[k]; ok {
+			prevDone = cd
+			delete(r.cancelling, k)
 		}
 	}
 
@@ -1404,6 +1682,7 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 
 	var systemNote string
 	if req.FreshSession {
+		r.sessionEpochs[k]++
 		delete(r.providerSessions, k)
 		delete(r.forkNext, k)
 		delete(r.pendingPriorContext, k)
@@ -1444,6 +1723,10 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	td.UpdatedAt = nowStr
 
+	turnAgent := td.Agent
+	if turnAgent == "" {
+		turnAgent = AgentClaude
+	}
 	turnID := "turn-" + shortRandHex(5)
 	newTurn := Turn{
 		ID:          turnID,
@@ -1457,12 +1740,17 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 		EditedFiles: []string{},
 		Attachments: atts,
 		AccessMode:  td.AccessMode,
+		Agent:       turnAgent,
 	}
 	td.Turns = append(td.Turns, newTurn)
 	td.TurnCount = len(td.Turns)
 
 	runCtx, cancel := context.WithCancel(context.Background())
-	r.active[k] = &activeRun{cancel: cancel, turnID: turnID}
+	runDone := make(chan struct{})
+	r.active[k] = &activeRun{cancel: cancel, turnID: turnID, agent: turnAgent, done: runDone}
+	if wtTop != "" {
+		r.activeTops[k] = wtTop
+	}
 
 	r.markPersistDirtyLocked(machine, id)
 	compact := buildCompactMutationLocked(td, len(td.Turns)-1)
@@ -1476,7 +1764,7 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 
 	// Dispatch the agent turn immediately before SSE fanout so agent startup
 	// overlaps with client notification and HTTP response writes.
-	go r.executeTurn(runCtx, machine, id, turnID, text, req.Mentions, atts)
+	go r.executeTurn(runCtx, machine, id, turnID, text, req.Mentions, atts, runDone, prevDone)
 	if shouldAutoTitle {
 		go r.maybeGenerateInitialTitle(machine, id, initialExpectedTitle, text, atts)
 	}
@@ -1507,11 +1795,21 @@ func (r *ThreadRunner) RerunTurn(ctx context.Context, machine, threadID string, 
 		return nil, errInvalidRerunTurn
 	}
 
+	var prevDone chan struct{}
 	if act, ok := r.active[k]; ok {
-		if act != nil && act.cancel != nil {
-			act.cancel()
+		if act != nil {
+			prevDone = act.done
+			if act.cancel != nil {
+				act.cancel()
+			}
 		}
 		delete(r.active, k)
+	}
+	if prevDone == nil {
+		if cd, ok := r.cancelling[k]; ok {
+			prevDone = cd
+			delete(r.cancelling, k)
+		}
 	}
 	cancelledApprovals := r.cancelThreadToolApprovalsLocked(machine, threadID, true)
 
@@ -1563,17 +1861,40 @@ func (r *ThreadRunner) RerunTurn(ctx context.Context, machine, threadID string, 
 	// Always clear provider CLI sessions so truncated turns (turnIndex..N) never
 	// leak into model context. When surviving turns 0..turnIndex-1 exist, inject
 	// a concise summary of them into the rerun CLI prompt.
+	r.sessionEpochs[k]++
 	delete(r.providerSessions, k)
 	delete(r.forkNext, k)
+	delete(r.skipPriorContext, k)
+	r.threadGen[k]++
 	if turnIndex > 0 {
 		r.pendingPriorContext[k] = buildPriorTurnsContextSummary(td.Turns)
 	} else {
 		delete(r.pendingPriorContext, k)
 	}
+	rerunWorktree := td.Worktree
 	r.markPersistDirtyLocked(machine, threadID)
 	r.mu.Unlock()
 
+	if r.checkpoints != nil && r.fleet.IsLocal(machine) {
+		if rerunWorktree == "" {
+			if m, ok := r.fleet.Get(machine); ok {
+				rerunWorktree = m.DefaultRepo
+			}
+		}
+		if rerunWorktree != "" {
+			pruneCtx, pCancel := context.WithTimeout(context.Background(), checkpointBaselineTimeout)
+			_ = r.checkpoints.PruneOrdinalsAfter(pruneCtx, rerunWorktree, machine, threadID, turnIndex)
+			pCancel()
+		}
+	}
+
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
 
 	detail, err := r.SendMessage(ctx, machine, threadID, SendMessageRequest{
 		Text:        text,
@@ -1672,8 +1993,12 @@ func (r *ThreadRunner) compactThread(ctx context.Context, machine, id, instructi
 		agent = AgentClaude
 	}
 	ps, hasSession := r.providerSessions[k][agent]
-	useNative := r.fleet.IsLocal(machine) && !r.simulateLocal && hasSession && ps.SessionID != "" &&
-		ps.TurnCount == len(td.Turns) && (agent == AgentAgy || agent == AgentClaude)
+	psValid := false
+	if hasSession {
+		psValid, _ = providerSessionValidLocked(td, agent, ps, len(td.Turns))
+	}
+	useNative := r.fleet.IsLocal(machine) && !r.simulateLocal && psValid &&
+		(agent == AgentAgy || agent == AgentClaude)
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	if useNative {
@@ -1699,12 +2024,19 @@ func (r *ThreadRunner) compactThread(ctx context.Context, machine, id, instructi
 			Streaming:   true,
 			EditedFiles: []string{},
 			AccessMode:  td.AccessMode,
+			Agent:       agent,
 		}
 		td.Turns = append(td.Turns, newTurn)
 		td.TurnCount = len(td.Turns)
 
+		var prevDone chan struct{}
+		if cd, ok := r.cancelling[k]; ok {
+			prevDone = cd
+			delete(r.cancelling, k)
+		}
 		runCtx, cancel := context.WithCancel(context.Background())
-		r.active[k] = &activeRun{cancel: cancel, turnID: turnID}
+		runDone := make(chan struct{})
+		r.active[k] = &activeRun{cancel: cancel, turnID: turnID, agent: agent, done: runDone}
 
 		r.markPersistDirtyLocked(machine, id)
 		compact := buildCompactMutationLocked(td, len(td.Turns)-1)
@@ -1714,7 +2046,7 @@ func (r *ThreadRunner) compactThread(ctx context.Context, machine, id, instructi
 		}
 		r.mu.Unlock()
 
-		go r.executeTurn(runCtx, machine, id, turnID, prompt, nil, nil)
+		go r.executeTurn(runCtx, machine, id, turnID, prompt, nil, nil, runDone, prevDone)
 		r.publishThreadPatch(compact)
 		return cp, compact, nil
 	}
@@ -1722,8 +2054,10 @@ func (r *ThreadRunner) compactThread(ctx context.Context, machine, id, instructi
 	// Structured local compaction fallback for providers without native /compact
 	// or threads that have not established a provider session yet.
 	summary := buildCompactedThreadSummary(td.Turns, instructions)
+	r.sessionEpochs[k]++
 	delete(r.providerSessions, k)
 	delete(r.forkNext, k)
+	delete(r.skipPriorContext, k)
 	r.pendingPriorContext[k] = summary
 
 	turnID := "turn-" + shortRandHex(5)
@@ -1882,26 +2216,35 @@ func (r *ThreadRunner) cancelTurn(ctx context.Context, machine, id string, wantF
 	k := threadKey(machine, id)
 	r.mu.Lock()
 	if act, ok := r.active[k]; ok {
-		act.cancel()
+		if act != nil {
+			if act.done != nil {
+				r.cancelling[k] = act.done
+			}
+			// Preserve compacted/handoff context across CancelTurn if the stopped
+			// turn had not yet established a native session, even if a follow-up
+			// turn starts before the cancelled goroutine finishes teardown.
+			prevAgent := act.agent
+			if prevAgent == "" {
+				prevAgent = td.Agent
+			}
+			if r.providerSessions[k][prevAgent].SessionID == "" {
+				if act.consumedPendingPrior != "" && r.pendingPriorContext[k] == "" && !r.skipPriorContext[k] {
+					r.pendingPriorContext[k] = act.consumedPendingPrior
+				} else if act.consumedSkipPrior && !r.skipPriorContext[k] && r.pendingPriorContext[k] == "" {
+					r.skipPriorContext[k] = true
+				}
+			}
+			if act.cancel != nil {
+				act.cancel()
+			}
+		}
 		delete(r.active, k)
 	}
 	cancelledApprovals := r.cancelThreadToolApprovalsLocked(machine, id, false)
 	turnIdx := -1
 	if len(td.Turns) > 0 {
 		turnIdx = len(td.Turns) - 1
-		last := &td.Turns[turnIdx]
-		if last.Streaming {
-			last.Streaming = false
-			for i := range last.Steps {
-				if last.Steps[i].Status == "running" {
-					last.Steps[i].Status = "error"
-					last.Steps[i].Output = "Stopped by user"
-				}
-			}
-			if last.AssistantMD == "" {
-				last.AssistantMD = "_Turn stopped._"
-			}
-		}
+		finalizeInterruptedTurnLocked(&td.Turns[turnIdx], true)
 	}
 	td.Status = "idle"
 	td.StatusLine = ""
@@ -1917,10 +2260,18 @@ func (r *ThreadRunner) cancelTurn(ctx context.Context, machine, id string, wantF
 	if wantFull {
 		cp = cloneThreadDetail(td)
 	}
+	cpWorktree := td.Worktree
+	cpTurnID := ""
+	if turnIdx >= 0 && turnIdx < len(td.Turns) {
+		cpTurnID = td.Turns[turnIdx].ID
+	}
 	r.mu.Unlock()
 
 	r.publishCancelledToolApprovals(machine, id, cancelledApprovals)
 	r.publishThreadPatch(compact)
+	if turnIdx >= 0 {
+		r.spawnTurnCheckpoint(machine, id, cpWorktree, turnIdx+1, cpTurnID)
+	}
 	return cp, compact, nil
 }
 
@@ -1962,60 +2313,57 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	}
 
 	r.mu.Lock()
-	p := r.patches[k]
-	if p == nil {
-		p = &threadPatch{}
-		r.patches[k] = p
-	}
 	if trimmedTitle != nil {
-		v := *trimmedTitle
-		p.Title = &v
+		td.Title = *trimmedTitle
 		r.titleManual[k] = true
 		delete(r.titleNeedsRefine, k)
 	}
 	if req.Settled != nil {
-		v := *req.Settled
-		p.Settled = &v
+		td.Settled = *req.Settled
+		if td.Settled {
+			td.Bucket = BucketSettled
+		} else if td.Status == "working" {
+			td.Bucket = BucketActive
+		} else if td.Status == "needs_you" {
+			td.Bucket = BucketNeedsYou
+		} else {
+			td.Bucket = BucketReady
+		}
 	}
 	if req.Pinned != nil {
-		v := *req.Pinned
-		p.Pinned = &v
+		td.Pinned = *req.Pinned
 	}
 	if req.Agent != nil {
-		v := *req.Agent
-		p.Agent = &v
+		td.Agent = *req.Agent
 	}
 	if req.Model != nil {
-		v := *req.Model
-		p.Model = &v
+		td.Model = *req.Model
 	} else if agentChanged && fallbackModel != "" {
-		v := fallbackModel
-		p.Model = &v
+		td.Model = fallbackModel
 	}
 	if req.Effort != nil {
-		v := normalizeEffort(*req.Effort)
-		p.Effort = &v
+		td.Effort = normalizeEffort(*req.Effort)
 	} else if agentChanged {
-		empty := EffortNone
-		p.Effort = &empty
+		td.Effort = EffortNone
 	}
 	if req.Worktree != nil {
-		v := *req.Worktree
-		p.Worktree = &v
+		v := strings.TrimSpace(*req.Worktree)
+		if len(td.Turns) > 0 && v != "" && td.Worktree != "" && canonicalRepoPath(v) != canonicalRepoPath(td.Worktree) {
+			r.mu.Unlock()
+			return ThreadSummary{}, errWorktreeLocked
+		}
+		td.Worktree = v
 	}
 	if resolvedBranch != nil {
-		p.Branch = resolvedBranch
+		td.Branch = *resolvedBranch
 	}
 	if req.AccessMode != nil {
-		v := *req.AccessMode
-		p.AccessMode = &v
+		td.AccessMode = *req.AccessMode
 	}
 
 	if agentChanged {
 		// Keep r.providerSessions[k] intact so switching providers and switching
 		// back before sending a message preserves the native CLI session.
-		// executeTurn validates TurnCount at dispatch time and hands off via
-		// prior-turn context whenever the target provider lacks a current session.
 		delete(r.sessionAllowedTools, k)
 	}
 	if modeChanged && *req.AccessMode != AccessFull {
@@ -2023,8 +2371,6 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		// into Ask first or Plan so subsequent tool calls actually pause/gate.
 		delete(r.sessionAllowedTools, k)
 	}
-
-	applyPatchToSummary(&td.ThreadSummary, p)
 
 	var autoApproved []PendingApproval
 	var pendingWakes []chan toolApprovalDecision
@@ -2161,6 +2507,8 @@ func (r *ThreadRunner) FireTrigger(ctx context.Context, machine, triggerID strin
 				AssistantMD: "",
 				Streaming:   true,
 				EditedFiles: []string{},
+				AccessMode:  AccessFull,
+				Agent:       trig.Agent,
 			},
 		},
 		Queue:            []QueuedMessage{},
@@ -2179,9 +2527,10 @@ func (r *ThreadRunner) FireTrigger(ctx context.Context, machine, triggerID strin
 
 	k := threadKey(machine, threadID)
 	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
 	r.mu.Lock()
 	r.managed[k] = td
-	r.active[k] = &activeRun{cancel: cancel, turnID: turnID}
+	r.active[k] = &activeRun{cancel: cancel, turnID: turnID, agent: trig.Agent, done: runDone}
 	r.markPersistDirtyLocked(machine, threadID)
 	cp := cloneThreadDetail(td)
 	r.mu.Unlock()
@@ -2192,7 +2541,7 @@ func (r *ThreadRunner) FireTrigger(ctx context.Context, machine, triggerID strin
 	r.gov.RecordTriggerRun(machine, run)
 	go func(runRec TriggerRun) {
 		start := time.Now()
-		r.executeTurn(runCtx, machine, threadID, turnID, prompt, nil, nil)
+		r.executeTurn(runCtx, machine, threadID, turnID, prompt, nil, nil, runDone, nil)
 		runRec.DurationMs = time.Since(start).Milliseconds()
 		runRec.Status = "ok"
 		r.mu.Lock()
@@ -2440,26 +2789,343 @@ func hasPendingApprovalLocked(td *ThreadDetail) bool {
 	return false
 }
 
+const (
+	// priorCtxMaxTotalBytes bounds the fallback prior-turns summary injected when
+	// starting a fresh CLI session (after RerunTurn, non-native ForkThread, agent
+	// switch, or stale session fallback). 16 KiB (~4k tokens) keeps prefill fast
+	// while retaining recent turns, edited files, and tool activity intact.
+	priorCtxMaxTotalBytes      = 16 * 1024
+	priorCtxRecentTurnWindow   = 3
+	priorCtxRecentUserMaxBytes = 2000
+	priorCtxRecentAsstMaxBytes = 4000
+	priorCtxOlderUserMaxBytes  = 400
+	priorCtxOlderAsstMaxBytes  = 600
+	priorCtxMaxEditedFilesLen  = 320
+	priorCtxMaxStepSummaryLen  = 600
+	priorCtxFooter             = "\nUse this summary and the current workspace files to respond directly to the next message. Do not search ~/.repose or local agent transcript logs for earlier turns unless asked."
+)
+
+// finalizeInterruptedTurnLocked cleans up a streaming turn when stopped by the
+// user (CancelTurn) or superseded by Steer, marking any running steps as error
+// and filling DurationMs if not yet recorded. Caller must hold r.mu.
+func finalizeInterruptedTurnLocked(turn *Turn, appendStoppedMarker bool) {
+	if turn == nil || !turn.Streaming {
+		return
+	}
+	turn.Streaming = false
+	for i := range turn.Steps {
+		if turn.Steps[i].Status == "running" {
+			turn.Steps[i].Status = "error"
+			if turn.Steps[i].Output == "" {
+				turn.Steps[i].Output = "Stopped by user"
+			}
+		}
+	}
+	if turn.DurationMs == 0 && turn.CreatedAt != "" {
+		if created, err := time.Parse(time.RFC3339, turn.CreatedAt); err == nil {
+			if dur := time.Since(created).Milliseconds(); dur > 0 {
+				turn.DurationMs = dur
+			}
+		}
+	}
+	if appendStoppedMarker && strings.TrimSpace(turn.AssistantMD) == "" {
+		turn.AssistantMD = "_Turn stopped._"
+	}
+}
+
+// providerSessionValidLocked reports whether ps can still be natively resumed
+// for agent before priorCount turns. A session stays valid across same-agent
+// cancelled/steered/restarted/transient-error turns, inline !cmd shell turns,
+// and synthetic grant turns; it only diverges when another provider runs a
+// turn in between or a Fresh session (/clear) boundary occurs.
+// When intervening !cmd shell turns or interrupted turns with edited files
+// occurred after ps.TurnCount, deltaNote carries a concise summary so the
+// warm native session sees those workspace changes.
+func providerSessionValidLocked(td *ThreadDetail, agent AgentKind, ps providerSession, priorCount int) (valid bool, deltaNote string) {
+	if ps.SessionID == "" || td == nil || priorCount < 0 {
+		return false, ""
+	}
+	if ps.TurnCount > priorCount || priorCount > len(td.Turns) {
+		return false, ""
+	}
+	// If the current turn itself (or the immediately preceding non-native compact
+	// or empty /clear turn) is a reset boundary, never resume a pre-reset session.
+	if priorCount < len(td.Turns) {
+		curNote := strings.TrimSpace(td.Turns[priorCount].SystemNote)
+		if curNote == "Fresh session" || strings.HasPrefix(curNote, "Context compacted") {
+			return false, ""
+		}
+	}
+	if priorCount > 0 && priorCount <= len(td.Turns) {
+		lastTurn := td.Turns[priorCount-1]
+		lastNote := strings.TrimSpace(lastTurn.SystemNote)
+		if strings.HasPrefix(lastNote, "Context compacted") {
+			return false, ""
+		}
+		if lastNote == "Fresh session" && strings.TrimSpace(lastTurn.Prompt) == "" {
+			return false, ""
+		}
+	}
+	if ps.TurnCount == priorCount {
+		return true, ""
+	}
+
+	var deltaBuf strings.Builder
+	const maxDeltaBytes = 2048
+	for i := ps.TurnCount; i < priorCount; i++ {
+		t := td.Turns[i]
+		sysNote := strings.TrimSpace(t.SystemNote)
+		if sysNote == "Fresh session" || strings.HasPrefix(sysNote, "Context compacted") {
+			return false, ""
+		}
+		isShell := sysNote == "Shell command"
+		isSynthetic := isShell || strings.HasPrefix(sysNote, "Access granted for ")
+		if !isSynthetic {
+			if t.Agent != "" {
+				if t.Agent != agent {
+					// Another provider executed (or started before restart) a turn since this session was synced.
+					return false, ""
+				}
+			} else {
+				// Legacy pre-upgrade turns lack a per-turn Agent tag. Single-provider
+				// upgrades with completed turns return early at ps.TurnCount == priorCount.
+				// An unattributed turn after ps.TurnCount with substantive output or edits
+				// (or on a thread whose active agent differs) may belong to another
+				// provider, so invalidate cautiously and fall back to prior-turn summary.
+				if (td.Agent != "" && td.Agent != agent) ||
+					!isNonSubstantiveAssistant(t, strings.TrimSpace(t.AssistantMD)) ||
+					len(t.EditedFiles) > 0 {
+					return false, ""
+				}
+			}
+		}
+		if deltaBuf.Len() >= maxDeltaBytes {
+			continue
+		}
+		if isShell && len(t.Steps) > 0 {
+			st := t.Steps[0]
+			cmd := collapseInlineWhitespace(firstNonEmpty(st.Command, strings.TrimPrefix(strings.TrimSpace(t.Prompt), "! ")), 160)
+			out := collapseInlineWhitespace(st.Output, 320)
+			if cmd != "" {
+				if deltaBuf.Len() == 0 {
+					deltaBuf.WriteString("Workspace activity since your last completed turn:\n")
+				}
+				if st.ExitCode != nil {
+					fmt.Fprintf(&deltaBuf, "- Shell `! %s` (exit %d)", cmd, *st.ExitCode)
+				} else {
+					fmt.Fprintf(&deltaBuf, "- Shell `! %s`", cmd)
+				}
+				if out != "" {
+					fmt.Fprintf(&deltaBuf, ": %s", out)
+				}
+				deltaBuf.WriteByte('\n')
+			}
+		} else if len(t.EditedFiles) > 0 && isNonSubstantiveAssistant(t, strings.TrimSpace(t.AssistantMD)) {
+			edited := joinEditedFilesBounded(t.EditedFiles, 240)
+			if edited != "" {
+				if deltaBuf.Len() == 0 {
+					deltaBuf.WriteString("Workspace activity since your last completed turn:\n")
+				}
+				fmt.Fprintf(&deltaBuf, "- Interrupted turn %d edited: %s\n", i+1, edited)
+			}
+		}
+	}
+	return true, strings.TrimSpace(deltaBuf.String())
+}
+
+func isNonSubstantiveAssistant(t Turn, trimmedAsst string) bool {
+	if trimmedAsst == "" || trimmedAsst == "_Turn stopped._" || strings.HasPrefix(trimmedAsst, "Error:") {
+		return true
+	}
+	if strings.TrimSpace(t.Prompt) == "" && strings.HasPrefix(strings.TrimSpace(t.SystemNote), "Context compacted") {
+		return true
+	}
+	return false
+}
+
+func summarizeTurnStepsForContext(t Turn, maxBytes int) string {
+	if len(t.Steps) == 0 || maxBytes <= 0 {
+		return ""
+	}
+	if strings.TrimSpace(t.SystemNote) == "Shell command" {
+		st := t.Steps[0]
+		out := collapseInlineWhitespace(st.Output, maxBytes)
+		if st.ExitCode != nil {
+			if out != "" {
+				return fmt.Sprintf("exit %d: %s", *st.ExitCode, out)
+			}
+			return fmt.Sprintf("exit %d", *st.ExitCode)
+		}
+		return out
+	}
+	// For non-shell turns with empty/interrupted assistant text, summarize the
+	// last few tool steps so files read/edited or commands run are preserved.
+	start := 0
+	if len(t.Steps) > 6 {
+		start = len(t.Steps) - 6
+	}
+	var b strings.Builder
+	for i := start; i < len(t.Steps); i++ {
+		st := t.Steps[i]
+		label := collapseInlineWhitespace(firstNonEmpty(st.Label, st.Summary, st.Command, st.Kind), 96)
+		if label == "" {
+			continue
+		}
+		if st.FilePath != "" && !strings.Contains(label, st.FilePath) {
+			label += " (" + collapseInlineWhitespace(st.FilePath, 80) + ")"
+		}
+		sep := ""
+		if b.Len() > 0 {
+			sep = "; "
+		}
+		if b.Len()+len(sep)+len(label) > maxBytes {
+			break
+		}
+		b.WriteString(sep)
+		b.WriteString(label)
+	}
+	return b.String()
+}
+
 func buildPriorTurnsContextSummary(turns []Turn) string {
 	if len(turns) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "Prior conversation context (turns 1..%d):\n", len(turns))
-	const maxTotal = 4000
-	for i, t := range turns {
-		if b.Len() >= maxTotal {
+
+	// Reserve worst-case space for header and footer so neither is ever clipped.
+	const headerReserve = 128
+	bodyBudget := priorCtxMaxTotalBytes - headerReserve - len(priorCtxFooter)
+
+	type selectedTurn struct {
+		num   int
+		entry string
+	}
+	selected := make([]selectedTurn, 0, 16)
+	usedBytes := 0
+	omittedOlder := false
+	hitFreshBoundary := false
+	sawSubstantiveAsst := false
+
+	// Walk newest-first so recent context (including the latest question/answer,
+	// edited files, and interrupted-turn tool activity) is always preserved and
+	// long threads stay O(budget) instead of O(len(turns)).
+	var scratch strings.Builder
+	for i := len(turns) - 1; i >= 0; i-- {
+		t := turns[i]
+		rawUser := strings.TrimSpace(t.Prompt)
+		rawAsst := strings.TrimSpace(t.AssistantMD)
+		sysNote := strings.TrimSpace(t.SystemNote)
+		edited := joinEditedFilesBounded(t.EditedFiles, priorCtxMaxEditedFilesLen)
+		isNonSubstantive := isNonSubstantiveAssistant(t, rawAsst)
+		stepSummary := ""
+		if sysNote == "Shell command" || (isNonSubstantive && len(t.Steps) > 0) {
+			stepSummary = summarizeTurnStepsForContext(t, priorCtxMaxStepSummaryLen)
+		}
+		if rawUser == "" && rawAsst == "" && edited == "" && stepSummary == "" {
+			// Still honor an explicit /clear Fresh session boundary on empty turns.
+			if sysNote == "Fresh session" {
+				hitFreshBoundary = true
+				break
+			}
+			continue
+		}
+
+		// Give the generous budget to the latest priorCtxRecentTurnWindow non-empty
+		// turns and to the newest turn with a substantive assistant reply (so
+		// trailing stopped, errored, or compaction-notice turns never starve the
+		// last real assistant reply).
+		isSubstantive := !isNonSubstantive
+		isRecent := len(selected) < priorCtxRecentTurnWindow || (!sawSubstantiveAsst && isSubstantive)
+
+		userCap := priorCtxOlderUserMaxBytes
+		asstCap := priorCtxOlderAsstMaxBytes
+		if isRecent {
+			userCap = priorCtxRecentUserMaxBytes
+			asstCap = priorCtxRecentAsstMaxBytes
+		}
+
+		userMsg := truncateMiddleUTF8(rawUser, userCap)
+		asstMsg := truncateMiddleUTF8(rawAsst, asstCap)
+
+		scratch.Reset()
+		turnNum := i + 1
+		if userMsg != "" {
+			fmt.Fprintf(&scratch, "\nTurn %d — User: %s\n", turnNum, userMsg)
+		} else if sysNote != "" {
+			fmt.Fprintf(&scratch, "\nTurn %d — %s\n", turnNum, truncateInlineUTF8(sysNote, 120))
+		} else {
+			fmt.Fprintf(&scratch, "\nTurn %d:\n", turnNum)
+		}
+		if isRecent && len(t.Attachments) > 0 {
+			names := make([]string, 0, len(t.Attachments))
+			for _, a := range t.Attachments {
+				if n := collapseInlineWhitespace(firstNonEmpty(a.Name, a.Path), 80); n != "" {
+					names = append(names, n)
+				}
+			}
+			if len(names) > 0 {
+				fmt.Fprintf(&scratch, "Attachments: %s\n", joinEditedFilesBounded(names, 200))
+			}
+		}
+		if edited != "" {
+			fmt.Fprintf(&scratch, "Edited: %s\n", edited)
+		}
+		if stepSummary != "" {
+			if sysNote == "Shell command" {
+				fmt.Fprintf(&scratch, "Shell output: %s\n", stepSummary)
+			} else {
+				fmt.Fprintf(&scratch, "Tools: %s\n", stepSummary)
+			}
+		}
+		if asstMsg != "" {
+			fmt.Fprintf(&scratch, "Assistant: %s\n", asstMsg)
+		}
+		entry := scratch.String()
+
+		// Always keep at least one non-empty recent turn; stop once older turns
+		// would exceed the budget.
+		if len(selected) > 0 && usedBytes+len(entry) > bodyBudget {
+			omittedOlder = true
 			break
 		}
-		userMsg := truncateUTF8(strings.TrimSpace(t.Prompt), 400)
-		asstMsg := truncateUTF8(strings.TrimSpace(t.AssistantMD), 600)
-		fmt.Fprintf(&b, "\nTurn %d — User: %s\n", i+1, userMsg)
-		if asstMsg != "" {
-			fmt.Fprintf(&b, "Assistant: %s\n", asstMsg)
+		if isSubstantive {
+			sawSubstantiveAsst = true
+		}
+		selected = append(selected, selectedTurn{num: turnNum, entry: entry})
+		usedBytes += len(entry)
+
+		// Never resurrect pre-/clear turns across an explicit Fresh session boundary.
+		if sysNote == "Fresh session" {
+			hitFreshBoundary = true
+			break
 		}
 	}
-	b.WriteString("\nContinue from this point and respond to the next message:")
-	return truncateUTF8(b.String(), maxTotal+256)
+
+	if len(selected) == 0 {
+		return ""
+	}
+
+	firstNum := selected[len(selected)-1].num
+	lastNum := selected[0].num
+	total := len(turns)
+
+	var b strings.Builder
+	b.Grow(headerReserve + usedBytes + len(priorCtxFooter))
+	switch {
+	case omittedOlder:
+		fmt.Fprintf(&b, "Context summary from recent turns %d..%d of this Workspace thread:\n", firstNum, lastNum)
+	case hitFreshBoundary:
+		fmt.Fprintf(&b, "Context summary from turns %d..%d of this Workspace session:\n", firstNum, lastNum)
+	case firstNum == 1 && lastNum == total:
+		fmt.Fprintf(&b, "Context summary from earlier in this Workspace thread (turns 1..%d):\n", total)
+	default:
+		fmt.Fprintf(&b, "Context summary from earlier in this Workspace thread (turns %d..%d):\n", firstNum, lastNum)
+	}
+	for i := len(selected) - 1; i >= 0; i-- {
+		b.WriteString(selected[i].entry)
+	}
+	b.WriteString(priorCtxFooter)
+	return b.String()
 }
 
 func (r *ThreadRunner) handleClaudeToolApproval(
@@ -2907,8 +3573,41 @@ func (r *ThreadRunner) streamGrantContinuation(ctx context.Context, machine, thr
 	r.finishTurn(machine, threadID, turnID, time.Since(start).Milliseconds(), 36400, 620, "")
 }
 
-func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnID, prompt string, mentions []string, attachments []AttachmentRef) {
+func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnID, prompt string, mentions []string, attachments []AttachmentRef, runDone, prevDone chan struct{}) {
+	defer func() {
+		if runDone != nil {
+			close(runDone)
+			k := threadKey(machine, threadID)
+			r.mu.Lock()
+			if r.cancelling[k] == runDone {
+				delete(r.cancelling, k)
+			}
+			r.mu.Unlock()
+		}
+	}()
 	start := time.Now()
+
+	// If this turn superseded or followed a cancelled/steered turn, wait briefly
+	// for the interrupted turn's teardown so its session ID is persisted and its
+	// CLI process has unwound cleanly before we read providerSessions.
+	if prevDone != nil {
+		teardownTimer := time.NewTimer(3500 * time.Millisecond)
+		select {
+		case <-prevDone:
+		case <-ctx.Done():
+			// If this turn was steered away while still awaiting an earlier turn's
+			// teardown, wait for prevDone (within the remaining budget) before
+			// returning and closing runDone so the next turn still serializes behind it.
+			select {
+			case <-prevDone:
+			case <-teardownTimer.C:
+			}
+			teardownTimer.Stop()
+			return
+		case <-teardownTimer.C:
+		}
+		teardownTimer.Stop()
+	}
 
 	// Auto-wake resting or frozen machine before running the turn!
 	if m, ok := r.fleet.Get(machine); ok && (m.Resting != nil || m.State != StateRunning) {
@@ -2922,7 +3621,11 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		wakeMs, err := r.fleet.WakeAndWait(ctx, machine)
 		if err != nil {
 			wakeStep.Status = "error"
+			wakeStep.Output = err.Error()
 			r.emitStep(machine, threadID, turnID, wakeStep)
+			if ctx.Err() == nil {
+				r.finishTurnError(machine, threadID, turnID, time.Since(start).Milliseconds(), 0, 0, fmt.Sprintf("failed to wake %s: %v", machine, err))
+			}
 			return
 		}
 		wakeStep.Status = "ok"
@@ -2931,57 +3634,172 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		r.emitStep(machine, threadID, turnID, wakeStep)
 	}
 
+	// Capture pre-turn baseline checkpoint (ordinal/0 before turn 1, or missing pre-turn ordinal)
+	// with a bounded 5s timeout so turn start is never stalled.
+	if r.fleet.IsLocal(machine) && r.checkpoints != nil {
+		k := threadKey(machine, threadID)
+		r.mu.Lock()
+		var baseWorktree string
+		baseOrdinal := -1
+		if td := r.managed[k]; td != nil {
+			baseWorktree = td.Worktree
+			for i := len(td.Turns) - 1; i >= 0; i-- {
+				if td.Turns[i].ID == turnID {
+					baseOrdinal = i
+					break
+				}
+			}
+		}
+		r.mu.Unlock()
+		if baseOrdinal >= 0 {
+			r.captureTurnCheckpoint(machine, threadID, baseWorktree, baseOrdinal, "", true, 0)
+		}
+	}
+
 	// Local machine ALWAYS dispatches to the real installed agent CLI (even when --demo=true
 	// overlays remote demo machines in the fleet). Only synthetic remote machines (or explicit
 	// unit-test simulateLocal overrides) use simulated replies.
 	if r.fleet.IsLocal(machine) && !r.simulateLocal {
 		k := threadKey(machine, threadID)
 		r.mu.Lock()
+		// Guard against a cancelled or superseded goroutine stealing
+		// pendingPriorContext or skipPriorContext belonging to a newer turn.
+		actCur := r.active[k]
+		if ctx.Err() != nil || actCur == nil || actCur.turnID != turnID {
+			r.mu.Unlock()
+			return
+		}
+		startEpoch := r.sessionEpochs[k]
 		td := r.managed[k]
 		agent := AgentClaude
 		if td != nil && td.Agent != "" {
 			agent = td.Agent
 		}
+		actCur.agent = agent
 		priorCount := 0
 		if td != nil && len(td.Turns) > 1 {
 			priorCount = len(td.Turns) - 1
 		}
 		var sessID string
 		var forkSess bool
-		if ps, ok := r.providerSessions[k][agent]; ok && ps.SessionID != "" && ps.TurnCount == priorCount {
-			sessID = ps.SessionID
-			forkSess = r.forkNext[k]
+		var deltaNote string
+		if ps, ok := r.providerSessions[k][agent]; ok {
+			if valid, delta := providerSessionValidLocked(td, agent, ps, priorCount); valid {
+				sessID = ps.SessionID
+				forkSess = r.forkNext[k]
+				deltaNote = delta
+			}
 		}
-		effectivePrompt := prompt
 		skipPrior := r.skipPriorContext[k]
 		delete(r.skipPriorContext, k)
-		priorCtx := r.pendingPriorContext[k]
+		consumedPendingPrior := r.pendingPriorContext[k]
 		delete(r.pendingPriorContext, k)
+		actCur.consumedPendingPrior = consumedPendingPrior
+		actCur.consumedSkipPrior = skipPrior
+		priorCtx := consumedPendingPrior
 		fallbackPriorCtx := ""
+		var fallbackPriorCtxFn func() string
 		if !skipPrior {
-			fallbackPriorCtx = priorCtx
-			if fallbackPriorCtx == "" && priorCount > 0 && td != nil {
-				fallbackPriorCtx = buildPriorTurnsContextSummary(td.Turns[:priorCount])
-			}
-			if sessID == "" && priorCtx == "" {
-				priorCtx = fallbackPriorCtx
+			if sessID == "" {
+				if priorCtx == "" && priorCount > 0 && td != nil {
+					priorCtx = buildPriorTurnsContextSummary(td.Turns[:priorCount])
+				}
+				fallbackPriorCtx = priorCtx
+			} else {
+				// Resuming an existing provider session: skip building a fallback
+				// summary under r.mu.Lock() and build it lazily only if the
+				// provider rejects the stale session ID (or ACP forks via session/new).
+				fallbackPriorCtx = priorCtx
+				if fallbackPriorCtx == "" && priorCount > 0 && td != nil {
+					capturedCount := priorCount
+					fallbackPriorCtxFn = func() string {
+						if ctx.Err() != nil {
+							return ""
+						}
+						r.mu.Lock()
+						defer r.mu.Unlock()
+						if act := r.active[k]; act == nil || act.turnID != turnID {
+							return ""
+						}
+						tdCur := r.managed[k]
+						if tdCur == nil || len(tdCur.Turns) == 0 {
+							return ""
+						}
+						n := capturedCount
+						for idx := len(tdCur.Turns) - 1; idx >= 0; idx-- {
+							if tdCur.Turns[idx].ID == turnID {
+								n = idx
+								break
+							}
+						}
+						if n > len(tdCur.Turns) {
+							n = len(tdCur.Turns)
+						}
+						if n <= 0 {
+							return ""
+						}
+						return buildPriorTurnsContextSummary(tdCur.Turns[:n])
+					}
+				}
 			}
 		} else {
 			priorCtx = ""
 		}
-		if priorCtx != "" {
-			effectivePrompt = priorCtx + "\n\n" + prompt
+
+		// Record the native session ID eagerly as soon as the provider emits it
+		// so even a cancelled or steered Turn 1 preserves its warm session.
+		onSessionID := func(sid string) {
+			if !isSafeSessionID(sid) {
+				return
+			}
+			r.mu.Lock()
+			tdCur := r.managed[k]
+			if tdCur == nil || r.deleted[k] || r.sessionEpochs[k] != startEpoch {
+				r.mu.Unlock()
+				return
+			}
+			turnPos := -1
+			for idx := len(tdCur.Turns) - 1; idx >= 0; idx-- {
+				if tdCur.Turns[idx].ID == turnID {
+					turnPos = idx + 1
+					break
+				}
+			}
+			if turnPos < 0 {
+				r.mu.Unlock()
+				return
+			}
+			// Record a brand-new session eagerly (including after cross-provider
+			// invalidation where sessID == ""), or update sessionID if the provider
+			// forked/rotated it, without advancing TurnCount past unacknowledged !cmd
+			// or interrupted turns until this turn actually completes.
+			cur, exists := r.providerSessions[k][agent]
+			if !exists || cur.SessionID == "" || (sessID == "" && cur.TurnCount <= turnPos) {
+				r.setProviderSessionLocked(k, agent, sid, turnPos)
+				if sid != sessID {
+					delete(r.forkNext, k)
+				}
+				r.markPersistDirtyLocked(machine, threadID)
+			} else if cur.SessionID != sid && cur.TurnCount <= turnPos {
+				r.setProviderSessionLocked(k, agent, sid, cur.TurnCount)
+				delete(r.forkNext, k)
+				r.markPersistDirtyLocked(machine, threadID)
+			}
+			r.mu.Unlock()
 		}
+
 		spec := cliRunSpec{
-			Agent:        agent,
-			WorkDir:      r.fleet.LocalRepo(),
-			HomeDir:      r.scanner.homeDir,
-			SessionID:    sessID,
-			ForkSession:  forkSess,
-			Prompt:       effectivePrompt,
-			PriorContext: fallbackPriorCtx,
-			Mentions:     mentions,
-			Attachments:  attachments,
+			Agent:          agent,
+			WorkDir:        r.fleet.LocalRepo(),
+			HomeDir:        r.scanner.homeDir,
+			SessionID:      sessID,
+			ForkSession:    forkSess,
+			RawPrompt:      prompt,
+			PriorContext:   fallbackPriorCtx,
+			PriorContextFn: fallbackPriorCtxFn,
+			OnSessionID:    onSessionID,
+			Mentions:       mentions,
+			Attachments:    attachments,
 		}
 		if td != nil {
 			spec.Model = td.Model
@@ -2993,35 +3811,113 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		}
 		r.mu.Unlock()
 
-		dispatchedPrompt, resolvedSkills := resolvePromptSkillDispatch(spec.Agent, spec.WorkDir, spec.HomeDir, prompt, priorCtx != "")
-		if priorCtx != "" {
-			spec.Prompt = priorCtx + "\n\n" + dispatchedPrompt
+		prefix := priorCtx
+		if prefix == "" && deltaNote != "" {
+			prefix = deltaNote
+		}
+		hasPrefix := prefix != "" || len(mentions) > 0 || len(attachments) > 0
+		dispatchedPrompt, resolvedSkills := resolvePromptSkillDispatch(spec.Agent, spec.WorkDir, spec.HomeDir, prompt, hasPrefix)
+		if prefix != "" {
+			spec.Prompt = prefix + "\n\n" + dispatchedPrompt
 		} else {
 			spec.Prompt = dispatchedPrompt
 		}
 		spec.Skills = resolvedSkills
 
+		restorePendingLocked := func(tdCur *ThreadDetail) {
+			if tdCur == nil || r.deleted[k] || r.sessionEpochs[k] != startEpoch || len(tdCur.Turns) == 0 || tdCur.Turns[len(tdCur.Turns)-1].ID != turnID {
+				return
+			}
+			if r.providerSessions[k][spec.Agent].SessionID != "" {
+				return
+			}
+			restored := false
+			if consumedPendingPrior != "" && r.pendingPriorContext[k] == "" && !r.skipPriorContext[k] {
+				r.pendingPriorContext[k] = consumedPendingPrior
+				restored = true
+			} else if skipPrior && !r.skipPriorContext[k] && r.pendingPriorContext[k] == "" {
+				r.skipPriorContext[k] = true
+				restored = true
+			}
+			if restored {
+				r.markPersistDirtyLocked(machine, threadID)
+			}
+		}
+
 		res := r.runLocalAgentCLI(ctx, machine, threadID, turnID, spec)
 		if res.Cancelled {
+			r.mu.Lock()
+			tdCur := r.managed[k]
+			// Keep provider session synchronized across clean cancel/steer so the
+			// next turn resumes the warm native session instead of dropping cold.
+			// Never resurrect a session after a reset boundary (epoch change) or
+			// after RerunTurn truncated this turn out of tdCur.Turns.
+			if tdCur != nil && !r.deleted[k] && r.sessionEpochs[k] == startEpoch {
+				sid := firstNonEmpty(res.SessionID, spec.SessionID)
+				if isSafeSessionID(sid) {
+					turnPos := -1
+					for idx := len(tdCur.Turns) - 1; idx >= 0; idx-- {
+						if tdCur.Turns[idx].ID == turnID {
+							turnPos = idx + 1
+							break
+						}
+					}
+					if turnPos > 0 {
+						cur, exists := r.providerSessions[k][spec.Agent]
+						if !exists || cur.SessionID == "" || (spec.SessionID == "" && cur.TurnCount <= turnPos) {
+							// Fresh session was cancelled: keep its session ID at turnPos
+							// so the next turn resumes it instead of going cold or inheriting
+							// an older invalidated session's TurnCount.
+							r.setProviderSessionLocked(k, spec.Agent, sid, turnPos)
+							if sid != spec.SessionID {
+								delete(r.forkNext, k)
+							}
+							r.markPersistDirtyLocked(machine, threadID)
+						} else if cur.SessionID != sid && cur.TurnCount <= turnPos {
+							// Provider rotated/forked the session before cancel: preserve the
+							// new session ID while keeping cur.TurnCount at the last completed
+							// turn so any intervening !cmd or interrupted edits stay visible.
+							r.setProviderSessionLocked(k, spec.Agent, sid, cur.TurnCount)
+							delete(r.forkNext, k)
+							r.markPersistDirtyLocked(machine, threadID)
+						}
+					}
+				}
+			}
+			if consumedPendingPrior != "" || skipPrior {
+				restorePendingLocked(tdCur)
+			}
+			r.mu.Unlock()
 			return
 		}
 		r.mu.Lock()
+		// Guard against a superseded/cancelled goroutine racing past res.Cancelled
+		// and mutating a newer turn's provider session or forkNext state.
+		if act := r.active[k]; act == nil || act.turnID != turnID {
+			r.mu.Unlock()
+			return
+		}
 		completedTurns := priorCount + 1
-		if tdCur := r.managed[k]; tdCur != nil && len(tdCur.Turns) > 0 {
+		tdCur := r.managed[k]
+		if tdCur != nil && len(tdCur.Turns) > 0 {
 			completedTurns = len(tdCur.Turns)
 		}
 		if res.ErrMsg == "" && res.SessionID != "" {
 			r.setProviderSessionLocked(k, spec.Agent, res.SessionID, completedTurns)
 			delete(r.forkNext, k)
-		} else if res.ErrMsg != "" && spec.SessionID != "" && (res.SessionID == "" || res.SessionID == spec.SessionID) {
-			// Stale/deleted external session (note: agy echoes back the invalid
-			// --resume conversation_id in error results): drop so the next retry
-			// starts fresh with prior-turn context instead of failing forever.
-			delete(r.providerSessions[k], spec.Agent)
-			delete(r.forkNext, k)
+		} else if res.ErrMsg != "" && res.SessionInvalid {
+			// Only drop the provider session when the provider explicitly reported
+			// a stale/missing/corrupt session — never on transient 429/5xx/timeouts.
+			if spec.SessionID != "" || res.SessionID == "" || r.providerSessions[k][spec.Agent].SessionID == res.SessionID {
+				delete(r.providerSessions[k], spec.Agent)
+				delete(r.forkNext, k)
+			}
 		} else if res.SessionID != "" && res.SessionID != spec.SessionID {
 			r.setProviderSessionLocked(k, spec.Agent, res.SessionID, completedTurns)
 			delete(r.forkNext, k)
+		}
+		if res.ErrMsg != "" {
+			restorePendingLocked(tdCur)
 		}
 		r.mu.Unlock()
 		durMs := time.Since(start).Milliseconds()
@@ -3086,9 +3982,19 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 	step = normalizeToolStep(step)
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
+	if act := r.active[k]; act != nil && act.turnID != turnID {
+		r.mu.Unlock()
+		return
+	}
+	applied := false
 	if td, ok := r.managed[k]; ok {
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
+				if !td.Turns[i].Streaming {
+					r.mu.Unlock()
+					return
+				}
+				applied = true
 				found := false
 				for j := range td.Turns[i].Steps {
 					if td.Turns[i].Steps[j].ID == step.ID {
@@ -3113,10 +4019,15 @@ func (r *ThreadRunner) emitStep(machine, threadID, turnID string, step ToolStep)
 				break
 			}
 		}
-		td.StatusLine = step.Label
-		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if applied {
+			td.StatusLine = step.Label
+			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		}
 	}
 	r.mu.Unlock()
+	if !applied {
+		return
+	}
 
 	if r.broker != nil {
 		stCopy := cloneToolStep(step)
@@ -3140,9 +4051,19 @@ func (r *ThreadRunner) emitStepDelta(machine, threadID, turnID, stepID, delta st
 	}
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
+	if act := r.active[k]; act != nil && act.turnID != turnID {
+		r.mu.Unlock()
+		return
+	}
+	applied := false
 	if td, ok := r.managed[k]; ok {
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
+				if !td.Turns[i].Streaming {
+					r.mu.Unlock()
+					return
+				}
+				applied = true
 				for j := range td.Turns[i].Steps {
 					if td.Turns[i].Steps[j].ID == stepID {
 						td.Turns[i].Steps[j].Output = truncateUTF8(td.Turns[i].Steps[j].Output+delta, maxToolOutputLen)
@@ -3152,9 +4073,14 @@ func (r *ThreadRunner) emitStepDelta(machine, threadID, turnID, stepID, delta st
 				break
 			}
 		}
-		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if applied {
+			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		}
 	}
 	r.mu.Unlock()
+	if !applied {
+		return
+	}
 
 	if r.broker != nil {
 		r.broker.Publish(WorkspaceEvent{
@@ -3172,9 +4098,19 @@ func (r *ThreadRunner) emitSubstep(machine, threadID, turnID, parentStepID strin
 	substep = normalizeToolStep(substep)
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
+	if act := r.active[k]; act != nil && act.turnID != turnID {
+		r.mu.Unlock()
+		return
+	}
+	applied := false
 	if td, ok := r.managed[k]; ok {
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
+				if !td.Turns[i].Streaming {
+					r.mu.Unlock()
+					return
+				}
+				applied = true
 				for j := range td.Turns[i].Steps {
 					if td.Turns[i].Steps[j].ID == parentStepID {
 						appendSubstepCapped(&td.Turns[i].Steps[j], substep)
@@ -3184,9 +4120,14 @@ func (r *ThreadRunner) emitSubstep(machine, threadID, turnID, parentStepID strin
 				break
 			}
 		}
-		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if applied {
+			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		}
 	}
 	r.mu.Unlock()
+	if !applied {
+		return
+	}
 
 	if r.broker != nil {
 		stCopy := cloneToolStep(substep)
@@ -3204,9 +4145,19 @@ func (r *ThreadRunner) emitSubstep(machine, threadID, turnID, parentStepID strin
 func (r *ThreadRunner) emitDelta(machine, threadID, turnID, delta string) {
 	k := threadKey(machine, threadID)
 	r.mu.Lock()
+	if act := r.active[k]; act != nil && act.turnID != turnID {
+		r.mu.Unlock()
+		return
+	}
+	applied := false
 	if td, ok := r.managed[k]; ok {
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
+				if !td.Turns[i].Streaming {
+					r.mu.Unlock()
+					return
+				}
+				applied = true
 				td.Turns[i].AssistantMD += delta
 				if delta != "" {
 					blks := td.Turns[i].Blocks
@@ -3222,9 +4173,14 @@ func (r *ThreadRunner) emitDelta(machine, threadID, turnID, delta string) {
 				break
 			}
 		}
-		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if applied {
+			td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		}
 	}
 	r.mu.Unlock()
+	if !applied {
+		return
+	}
 
 	if r.broker != nil {
 		r.broker.Publish(WorkspaceEvent{
@@ -3235,6 +4191,35 @@ func (r *ThreadRunner) emitDelta(machine, threadID, turnID, delta string) {
 			Delta:    delta,
 		})
 	}
+}
+
+// pruneResolvedApprovalsLocked keeps all pending approvals plus at most the 8
+// most recent resolved approvals so long supervised threads do not bloat
+// disk persistence or SSE patches over 100+ turns. Caller must hold r.mu.
+func pruneResolvedApprovalsLocked(td *ThreadDetail) {
+	if td == nil || len(td.PendingApprovals) <= 8 {
+		return
+	}
+	const maxResolved = 8
+	resolvedCount := 0
+	for _, a := range td.PendingApprovals {
+		if a.Status != "pending" {
+			resolvedCount++
+		}
+	}
+	if resolvedCount <= maxResolved {
+		return
+	}
+	skipResolved := resolvedCount - maxResolved
+	kept := make([]PendingApproval, 0, len(td.PendingApprovals)-skipResolved)
+	for _, a := range td.PendingApprovals {
+		if a.Status != "pending" && skipResolved > 0 {
+			skipResolved--
+			continue
+		}
+		kept = append(kept, a)
+	}
+	td.PendingApprovals = kept
 }
 
 func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, ctxTokens, outTokens int64, executedModel string) {
@@ -3250,7 +4235,9 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 		r.mu.Unlock()
 		return
 	}
+	prevTop := r.activeTops[k]
 	delete(r.active, k)
+	delete(r.activeTops, k)
 	cancelledApprovals := r.cancelThreadToolApprovalsLocked(machine, threadID, false)
 	td, ok := r.managed[k]
 	if !ok {
@@ -3300,19 +4287,70 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	title = td.Title
 	onDone = r.onTurnDone
+	pruneResolvedApprovalsLocked(td)
 
-	if len(td.Queue) > 0 {
-		nextQueued = td.Queue[0]
-		hasNextQueued = true
-		td.Queue = td.Queue[1:]
-	}
-	r.markPersistDirtyLocked(machine, threadID)
 	compact := buildCompactMutationLocked(td, finishedIdx)
 	shouldRefineTitle := r.titleNeedsRefine[k] && !r.titleManual[k] && len(td.Turns) > 0
 	refineExpectedTitle := td.Title
 	if shouldRefineTitle {
 		delete(r.titleNeedsRefine, k)
 	}
+	cpWorktree := td.Worktree
+
+	// Atomically promote the next queued message while still holding r.mu so
+	// concurrent SendMessage/RerunTurn/Close cannot race between turn completion
+	// and queue drain (preventing FIFO inversion and post-shutdown spawns).
+	var nextCompact CompactMutationResponse
+	var nextRunCtx context.Context
+	var nextTurnID string
+	var nextRunDone chan struct{}
+	if len(td.Queue) > 0 && !r.closed && !r.deleted[k] {
+		nextQueued = td.Queue[0]
+		hasNextQueued = true
+		td.Queue = td.Queue[1:]
+		if eff := normalizeEffort(nextQueued.Effort); eff != "" {
+			td.Effort = eff
+		}
+		if len(td.Turns) > 0 {
+			td.Turns[len(td.Turns)-1].PlanReady = false
+		}
+		td.Settled = false
+		td.Status = "working"
+		td.Bucket = BucketActive
+		td.StatusLine = "Starting turn"
+		nextNow := time.Now().UTC().Format(time.RFC3339)
+		td.UpdatedAt = nextNow
+
+		turnAgent := td.Agent
+		if turnAgent == "" {
+			turnAgent = AgentClaude
+		}
+		nextTurnID = "turn-" + shortRandHex(5)
+		nextAtts := normalizeAttachmentRefs(nextQueued.Attachments)
+		td.Turns = append(td.Turns, Turn{
+			ID:          nextTurnID,
+			Index:       len(td.Turns),
+			Prompt:      nextQueued.Text,
+			CreatedAt:   nextNow,
+			Steps:       []ToolStep{},
+			AssistantMD: "",
+			Streaming:   true,
+			EditedFiles: []string{},
+			Attachments: nextAtts,
+			AccessMode:  td.AccessMode,
+			Agent:       turnAgent,
+		})
+		td.TurnCount = len(td.Turns)
+		var cancel context.CancelFunc
+		nextRunCtx, cancel = context.WithCancel(context.Background())
+		nextRunDone = make(chan struct{})
+		r.active[k] = &activeRun{cancel: cancel, turnID: nextTurnID, agent: turnAgent, done: nextRunDone}
+		if prevTop != "" {
+			r.activeTops[k] = prevTop
+		}
+		nextCompact = buildCompactMutationLocked(td, len(td.Turns)-1)
+	}
+	r.markPersistDirtyLocked(machine, threadID)
 	r.mu.Unlock()
 
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
@@ -3325,13 +4363,21 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 		onDone(machine, threadID, title, time.Duration(durationMs)*time.Millisecond)
 	}
 
+	if finishedIdx >= 0 {
+		if hasNextQueued {
+			r.mu.Lock()
+			gen := r.threadGen[k]
+			r.mu.Unlock()
+			r.captureTurnCheckpoint(machine, threadID, cpWorktree, finishedIdx+1, turnID, false, gen)
+		} else {
+			r.spawnTurnCheckpoint(machine, threadID, cpWorktree, finishedIdx+1, turnID)
+		}
+	}
+
 	// Automatically drain the next queued follow-up message!
 	if hasNextQueued {
-		_, _ = r.SendMessageCompact(context.Background(), machine, threadID, SendMessageRequest{
-			Text:        nextQueued.Text,
-			Mode:        "send",
-			Attachments: nextQueued.Attachments,
-		})
+		go r.executeTurn(nextRunCtx, machine, threadID, nextTurnID, nextQueued.Text, nextQueued.Mentions, nextQueued.Attachments, nextRunDone, nil)
+		r.publishThreadPatch(nextCompact)
 	}
 }
 
@@ -3344,6 +4390,7 @@ func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, duratio
 		return
 	}
 	delete(r.active, k)
+	delete(r.activeTops, k)
 	cancelledApprovals := r.cancelThreadToolApprovalsLocked(machine, threadID, false)
 	td, ok := r.managed[k]
 	if !ok {
@@ -3402,12 +4449,17 @@ func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, duratio
 		td.Bucket = BucketReady
 	}
 	td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	pruneResolvedApprovalsLocked(td)
 	r.markPersistDirtyLocked(machine, threadID)
 	compact := buildCompactMutationLocked(td, failedIdx)
+	cpWorktree := td.Worktree
 	r.mu.Unlock()
 
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 	r.publishThreadPatch(compact)
+	if failedIdx >= 0 {
+		r.spawnTurnCheckpoint(machine, threadID, cpWorktree, failedIdx+1, turnID)
+	}
 }
 
 func (r *ThreadRunner) ensureManagedThread(ctx context.Context, machine, id string) (*ThreadDetail, error) {
@@ -3538,48 +4590,6 @@ func buildCompactMutationLocked(td *ThreadDetail, turnIdx int) CompactMutationRe
 	})
 }
 
-func applyPatchToSummary(sum *ThreadSummary, p *threadPatch) {
-	if p == nil {
-		return
-	}
-	if p.Title != nil && *p.Title != "" {
-		sum.Title = *p.Title
-	}
-	if p.Settled != nil {
-		sum.Settled = *p.Settled
-		if sum.Settled {
-			sum.Bucket = BucketSettled
-		} else if sum.Status == "working" {
-			sum.Bucket = BucketActive
-		} else if sum.Status == "needs_you" {
-			sum.Bucket = BucketNeedsYou
-		} else {
-			sum.Bucket = BucketReady
-		}
-	}
-	if p.Pinned != nil {
-		sum.Pinned = *p.Pinned
-	}
-	if p.Agent != nil {
-		sum.Agent = *p.Agent
-	}
-	if p.Model != nil {
-		sum.Model = *p.Model
-	}
-	if p.Effort != nil {
-		sum.Effort = *p.Effort
-	}
-	if p.Worktree != nil {
-		sum.Worktree = *p.Worktree
-	}
-	if p.Branch != nil {
-		sum.Branch = *p.Branch
-	}
-	if p.AccessMode != nil {
-		sum.AccessMode = *p.AccessMode
-	}
-}
-
 func cloneThreadDetail(td *ThreadDetail) ThreadDetail {
 	cp := *td
 	cp.Turns = make([]Turn, len(td.Turns))
@@ -3596,6 +4606,7 @@ func cloneThreadDetail(td *ThreadDetail) ThreadDetail {
 	}
 	cp.Queue = make([]QueuedMessage, len(td.Queue))
 	for i, q := range td.Queue {
+		q.Mentions = cloneSlice(q.Mentions)
 		q.Attachments = normalizeAttachmentRefs(q.Attachments)
 		cp.Queue[i] = q
 	}

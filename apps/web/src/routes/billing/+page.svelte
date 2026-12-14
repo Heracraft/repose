@@ -80,6 +80,14 @@
 	);
 
 	let sub = $derived(billing?.subscription ?? null);
+	let pass = $derived(billing?.pass ?? null);
+	let activePass = $derived(
+		!sub && !!pass && pass.active && new Date(pass.ends_at).getTime() > Date.now() ? pass : null
+	);
+	let endedPass = $derived(!sub && !!pass && !activePass ? pass : null);
+	let passPlan = $derived<Plan | undefined>(
+		billing && activePass ? billing.plans.find((p) => p.id === activePass.plan) : undefined
+	);
 	let plan = $derived<Plan | undefined>(
 		billing && sub ? billing.plans.find((p) => p.id === sub.plan) : undefined
 	);
@@ -221,7 +229,9 @@
 			}
 			return;
 		}
-		if (billing.subscription || accountStatus === 'exempt') void loadUsage(billing.subscription);
+		if (billing.subscription || billing.pass?.active || accountStatus === 'exempt') {
+			void loadUsage(billing.subscription, billing.pass?.active ? billing.pass.starts_at : undefined);
+		}
 		if (billing.subscription) {
 			try {
 				invoices = await billingInvoices();
@@ -235,15 +245,16 @@
 	/** The projects under the meters and this period's egress by project.
 	 * Both are extras on a page that stands without them, so a failure
 	 * leaves them out and says nothing. */
-	async function loadUsage(s: Subscription | null) {
+	async function loadUsage(s: Subscription | null, passStart?: string) {
 		try {
 			projects = await listProjects();
 		} catch {
 			projects = [];
 		}
-		if (!s) return;
+		const from = s ? dateOnly(s.period_start) : passStart ? dateOnly(passStart) : undefined;
+		if (!from) return;
 		try {
-			const rows = await getUsage(dateOnly(s.period_start), dateOnly(new Date().toISOString()));
+			const rows = await getUsage(from, dateOnly(new Date().toISOString()));
 			const sums: Record<string, number> = {};
 			for (const r of rows) sums[r.project_id] = (sums[r.project_id] ?? 0) + r.egress_gb;
 			egressBy = Object.entries(sums)
@@ -543,7 +554,21 @@
 <!-- The plans for sale: the trial and seats line, the cards, the terms. -->
 {#snippet buyLine()}
 	<div class="buy-line">
-		<p>{billing?.plans[0]?.trial_days ?? 7} days free, card at checkout, cancel any time.</p>
+		<p>
+			{#if activePass}
+				{@const pName =
+					passPlan?.name ?? activePass.plan.charAt(0).toUpperCase() + activePass.plan.slice(1)}
+				{#if activePass.plan === 'solo'}
+					Choose Solo now; billing waits until {trialDay(activePass.ends_at)}.
+				{:else}
+					Choose {pName} or smaller now; billing waits until {trialDay(activePass.ends_at)}.
+				{/if}
+			{:else if endedPass}
+				Card at checkout, billed monthly, cancel any time.
+			{:else}
+				{billing?.plans[0]?.trial_days ?? 7} days free, card at checkout, cancel any time.
+			{/if}
+		</p>
 		<p class="seats" data-testid="seats-line">
 			{#if holdActive}
 				Held for you: 1 seat
@@ -598,7 +623,7 @@
 	{#if billing}
 		<section class="hk-section" aria-labelledby="month-h">
 			<div class="hk-section-head">
-				<h2 id="month-h" class="hk-h2-app">This month</h2>
+				<h2 id="month-h" class="hk-h2-app">{activePass ? 'This pass' : 'This month'}</h2>
 				{#if sub && period}
 					<p>
 						Day {period.day} of {period.of}, {sub.cancel_at ? 'ends' : 'resets'}
@@ -651,14 +676,19 @@
 				</div>
 				<div class="cell">
 					<Meter
-						label="Egress this period"
+						label={activePass ? 'Egress' : 'Egress this period'}
 						used={billing.usage.egress_gb}
 						limit={limits.egress}
 						valueText="{egressFigure(billing.usage.egress_gb)} of {egressFigure(
 							limits.egress
 						)}{billing.usage.egress_gb > limits.egress ? ' · over' : ''}"
 					/>
-					{#if billing.usage.overage_cents > 0}
+					{#if activePass && limits.egress > 0 && billing.usage.egress_gb >= limits.egress}
+						<p class="note note--over" data-testid="egress-over">
+							<span class="hk-dot hk-dot--warn" aria-hidden="true"></span>Limit reached. Choose a
+							plan to start machines again.
+						</p>
+					{:else if !activePass && billing.usage.overage_cents > 0}
 						<p class="note note--over" data-testid="egress-over">
 							<span class="hk-dot hk-dot--warn" aria-hidden="true"></span>Over by {gbs(
 								Math.round((billing.usage.egress_gb - limits.egress) * 10) / 10
@@ -734,8 +764,61 @@
 				<p>This account is billing-exempt.</p>
 			</div>
 			{@render thisMonth()}
+		{:else if activePass}
+			<section class="current" data-testid="active-pass" aria-labelledby="pass-h">
+				<p class="hk-label">Pass</p>
+				<h2 id="pass-h" class="hk-h2 plan-name">
+					{passPlan?.name ?? activePass.plan.charAt(0).toUpperCase() + activePass.plan.slice(1)}
+				</h2>
+				<dl class="hk-facts hk-facts--row facts">
+					<div>
+						<dt>Cost</dt>
+						<dd>
+							<span>Free</span>
+							<span class="sub">No card</span>
+						</dd>
+					</div>
+					<div>
+						<dt>Ends</dt>
+						<dd>
+							<span>{trialDay(activePass.ends_at)}</span>
+							<span class="sub">Machines stop; no charge</span>
+						</dd>
+					</div>
+				</dl>
+			</section>
+			{@render thisMonth()}
+			<section class="hk-section" aria-labelledby="choose-plan-h">
+				<div class="hk-section-head">
+					<h2 id="choose-plan-h" class="hk-h2-app">Keep running</h2>
+				</div>
+				{@render buyLine()}
+				<PlanCells
+					plans={figures}
+					introEligible={!!billing.intro_eligible}
+					compare={{ runningGB: billing.usage.running_gb, diskHeldGB: diskHeld }}
+					action={chooseAction}
+				/>
+				{@render pricesNote()}
+			</section>
+			{#if own}
+				<section class="hk-section" aria-label="Own hardware">
+					<OwnHardwarePlan plan={own} action={chooseAction} />
+				</section>
+			{/if}
 		{:else if holdActive || anyAvailable}
-			{@render ownTrial()}
+			{#if endedPass}
+				<div class="hk-banner trial" role="status" data-testid="pass-ended">
+					<p>
+						Your {endedPass.plan.charAt(0).toUpperCase() + endedPass.plan.slice(1)} pass ended on
+						{trialDay(endedPass.ends_at)}. Snapshots stay 30 days; choose a plan to restart your
+						machines.
+					</p>
+				</div>
+			{/if}
+			{#if !endedPass || billing?.own_trial?.ends_at}
+				{@render ownTrial()}
+			{/if}
 			{#if holdActive && billing.waitlist?.hold_until}
 				<div class="hk-banner hk-banner--ok" role="status" data-testid="seat-held">
 					<p>
@@ -749,7 +832,18 @@
 			{#if own}<OwnHardwarePlan plan={own} action={chooseAction} />{/if}
 			{@render pricesNote()}
 		{:else}
-			{@render ownTrial()}
+			{#if endedPass}
+				<div class="hk-banner trial" role="status" data-testid="pass-ended">
+					<p>
+						Your {endedPass.plan.charAt(0).toUpperCase() + endedPass.plan.slice(1)} pass ended on
+						{trialDay(endedPass.ends_at)}. Snapshots stay 30 days; choose a plan when a seat frees to
+						restart your machines.
+					</p>
+				</div>
+			{/if}
+			{#if !endedPass || billing?.own_trial?.ends_at}
+				{@render ownTrial()}
+			{/if}
 			{#if billing.waitlist}
 				<div class="place" data-testid="waitlist-place">
 					<div class="hk-banner hk-banner--info" role="status">

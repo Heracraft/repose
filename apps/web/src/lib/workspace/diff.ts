@@ -32,6 +32,14 @@ export interface ComputedDiff {
 	deletions: number;
 }
 
+export interface MultiFileDiffSection {
+	path: string;
+	oldPath?: string;
+	hunks: DiffHunk[];
+	additions: number;
+	deletions: number;
+}
+
 export interface SplitDiffRow {
 	left: DiffLine | null;
 	right: DiffLine | null;
@@ -319,6 +327,47 @@ export function parseUnifiedDiff(unified: string): ComputedDiff {
 	}
 
 	return { hunks, additions, deletions };
+}
+
+function stripDiffPrefix(raw?: string): string {
+	if (!raw) return '';
+	const cleaned = raw.trim();
+	if (cleaned === '/dev/null') return '';
+	return cleaned.replace(/^[ab]\//, '');
+}
+
+/**
+ * Parses a multi-file unified diff string into per-file sections so file headers
+ * and per-file syntax highlighting stay accurate.
+ */
+export function parseMultiFileUnifiedDiff(unified: string): MultiFileDiffSection[] {
+	if (!unified?.trim()) {
+		return [];
+	}
+	const patches = parsePatch(normalizeNewlines(unified));
+	const sections: MultiFileDiffSection[] = [];
+	for (const patch of patches) {
+		const newPath = stripDiffPrefix(patch.newFileName);
+		const oldPath = stripDiffPrefix(patch.oldFileName);
+		const path = newPath || oldPath || 'file';
+		const hunks: DiffHunk[] = [];
+		let additions = 0;
+		let deletions = 0;
+		for (const raw of patch.hunks) {
+			const converted = convertPatchHunk(raw);
+			hunks.push(converted.hunk);
+			additions += converted.additions;
+			deletions += converted.deletions;
+		}
+		sections.push({
+			path,
+			...(oldPath && oldPath !== path ? { oldPath } : {}),
+			hunks,
+			additions,
+			deletions
+		});
+	}
+	return sections;
 }
 
 /**

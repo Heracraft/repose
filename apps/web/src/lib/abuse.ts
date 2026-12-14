@@ -14,6 +14,25 @@ export function abuseStopReason(p: Pick<Project, 'state' | 'last_error'>): strin
 }
 
 /**
+ * Strips the CLI start/restart clause (`repose start ...` or `repose restart ...`)
+ * from a host-generated stop/error sentence because the dashboard puts the
+ * Start or Restart button beside it, while keeping follow-up recovery advice
+ * such as `sudo fstrim -a` from DiskStoppedMessage (I-1992).
+ */
+function stripCliCommand(text: string): string {
+	const afterStart = text.replace(
+		/\. `repose start [^`]+` starts it again;\s*([a-z])/,
+		(_, ch: string) => `. ${ch.toUpperCase()}`
+	);
+	if (afterStart !== text) return afterStart;
+	const strippedStart = text.replace(/\. `repose start [^`]+`[^.]*$/, '.');
+	if (strippedStart !== text) return strippedStart;
+	const strippedRestart = text.replace(/\. `repose restart [^`]+`[^.]*$/, '.');
+	if (strippedRestart !== text) return strippedRestart;
+	return text;
+}
+
+/**
  * The api's sentence for a machine repose stopped because a host of
  * the account's own ran out of memory (DECISIONS I-1632), from last_error
  * "oom_stopped: stopped: your host mac-mini ran out of memory, so repose
@@ -26,13 +45,35 @@ export function oomStopReason(p: Pick<Project, 'state' | 'last_error'>): string 
 	if (p.state !== 'stopped' || !p.last_error) return '';
 	const prefix = 'oom_stopped: ';
 	if (!p.last_error.startsWith(prefix)) return '';
-	const text = p.last_error.slice(prefix.length);
-	const cut = text.indexOf('. `repose start');
-	return cut < 0 ? text : `${text.slice(0, cut)}.`;
+	return stripCliCommand(p.last_error.slice(prefix.length));
 }
 
-/** Why the platform stopped a machine: a miner (I-239) or its host out of
- * memory (I-1632); '' for any other project. */
+/**
+ * The api's sentence for a machine repose stopped because it was filling
+ * an owned host's disk pool (DECISIONS I-1992, ENG-448), from last_error
+ * "disk_stopped: ...". Empty for any other project.
+ */
+export function diskStopReason(p: Pick<Project, 'state' | 'last_error'>): string {
+	if (p.state !== 'stopped' || !p.last_error) return '';
+	const prefix = 'disk_stopped: ';
+	if (!p.last_error.startsWith(prefix)) return '';
+	return stripCliCommand(p.last_error.slice(prefix.length));
+}
+
+/**
+ * The api's sentence for a running machine whose owned host's disk pool
+ * filled while it ran so its disk may be read-only (DECISIONS I-1992,
+ * ENG-448), from last_error "disk_errors: ...". Empty for any other project.
+ */
+export function diskErrorsReason(p: Pick<Project, 'state' | 'last_error'>): string {
+	if (p.state !== 'running' || !p.last_error) return '';
+	const prefix = 'disk_errors: ';
+	if (!p.last_error.startsWith(prefix)) return '';
+	return stripCliCommand(p.last_error.slice(prefix.length));
+}
+
+/** Why the platform stopped a machine: a miner (I-239), its host out of
+ * memory (I-1632), or its host's disk pool full (I-1992); '' otherwise. */
 export function platformStopReason(p: Pick<Project, 'state' | 'last_error'>): string {
-	return abuseStopReason(p) || oomStopReason(p);
+	return abuseStopReason(p) || oomStopReason(p) || diskStopReason(p);
 }

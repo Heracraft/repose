@@ -117,6 +117,9 @@ func (g *Gate) StartOwnTrialIfDue(ctx context.Context, q store.Querier, u *store
 			return t, err
 		}
 	}
+	if pass, err := ActivePass(ctx, q, u.ID, g.Now()); err != nil || pass != nil {
+		return t, err
+	}
 	var joined bool
 	if err := q.QueryRow(ctx, `select exists (select 1 from hosts where owner_account_id = $1 and registered_at is not null
 		and state not in ('retired', 'lost'))`, u.ID).Scan(&joined); err != nil || !joined {
@@ -196,12 +199,15 @@ const ExemptHosts = UnlimitedHosts
 // gate knows (billing off, enforcement off) and `POST /hosts` refuses
 // past it, LimitsFor reports the same figure as /me's `limits.hosts`,
 // and the two therefore cannot tell a user different things.
-func planHosts(u *store.User, sub *Sub, now time.Time) int {
+func planHosts(u *store.User, sub *Sub, pass *UserPass, now time.Time) int {
 	if u != nil && u.BillingStatus == "exempt" {
 		return ExemptHosts
 	}
 	if sub != nil && sub.Live() {
 		return sub.PlanOrSolo().Hosts
+	}
+	if pass != nil && pass.Active(now) {
+		return pass.PlanInfo().Hosts
 	}
 	// No plan: the Own hardware trial's OwnTrialHosts while it may start
 	// or runs (I-1814), and none once it has ended.
@@ -221,14 +227,19 @@ func (g *Gate) HostsAllowed(ctx context.Context, q store.Querier, u *store.User)
 	if u.BillingStatus == "exempt" || !g.Enforce {
 		return ExemptHosts, nil
 	}
+	now := g.Now()
 	sub, err := LiveSubscription(ctx, q, u.ID)
 	if err != nil {
 		return 0, err
 	}
 	if sub == nil || !g.Enabled {
-		return planHosts(u, nil, g.Now()), nil
+		pass, err := ActivePass(ctx, q, u.ID, now)
+		if err != nil {
+			return 0, err
+		}
+		return planHosts(u, nil, pass, now), nil
 	}
-	return planHosts(u, sub, g.Now()), nil
+	return planHosts(u, sub, nil, now), nil
 }
 
 // FleetAllowed is whether the account's machines may be placed on the
@@ -259,19 +270,27 @@ func (g *Gate) FleetAllowed(ctx context.Context, q store.Querier, userID uuid.UU
 	if u.BillingStatus == "exempt" {
 		return true, nil
 	}
+	now := g.Now()
 	sub, err := LiveSubscription(ctx, q, userID)
 	if err != nil {
 		return false, err
 	}
 	if sub == nil || !g.Enabled {
+		pass, err := ActivePass(ctx, q, userID, now)
+		if err != nil {
+			return false, err
+		}
+		if pass != nil {
+			return pass.PlanInfo().SellsFleetMemory(), nil
+		}
 		// No plan and the trial to come or running: its machines go to
 		// its own hosts only. After the trial the gate refuses first.
-		return OwnTrialOf(u).Ended(g.Now()), nil
+		return OwnTrialOf(u).Ended(now), nil
 	}
 	// The same predicate the gate's skip reads (Plan.SellsFleetMemory):
 	// a plan with no fleet memory is neither placed on the fleet nor
 	// gated by it, and one predicate asked twice cannot drift.
-	return sub.PlanFor(sub.Period(g.Now()).Start).SellsFleetMemory(), nil
+	return sub.PlanFor(sub.Period(now).Start).SellsFleetMemory(), nil
 }
 
 // OwnHardwareRequiredMessage is what `POST /hosts` answers an account

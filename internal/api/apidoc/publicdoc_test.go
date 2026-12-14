@@ -44,11 +44,12 @@ func TestPublicAPIDocNamesRealRoutes(t *testing.T) {
 	// `DELETE /hosts/{id}/update-hold`) are on the never-list (I-1366,
 	// I-2066): adding a host hands out a join token, holding updates
 	// controls hostd, and removing one retires a machine, so all take a
-	// login. `GET /public/hostd-channel` (I-2064) is unauthenticated
-	// like `GET /public/seats`. Workspace proxy/ticket/preview routes
-	// (I-2083, I-2087) are dashboard login routes. A browser's push
-	// subscription (I-1926) is made by the page in that browser.
-	absentOK := regexp.MustCompile(`^(PATCH|DELETE) /me$|^POST /me/notify-test$|^(POST /me/push-subscriptions|DELETE /me/push-subscriptions/\{id\})$|^POST /certs|^POST /projects/:id/browser/view$|^(GET|POST|PUT|PATCH|DELETE) /projects/:id/workspace/:path\.\.\.$|^POST /projects/:id/workspace/stream-ticket$|^GET /workspace/stream/(events|pty)$|^POST /projects/:id/preview/mint$|/billing|^GET /usage$|/me/tokens|^POST /projects/:id/fork$|^(POST|PUT|DELETE) /hosts|^GET /browser/stream$|^GET /public/(seats|hostd-channel)$|/notify/unsubscribe$|^(GET|POST) /questions/reply$|^(POST /me/slack/install|GET /me/slack/channels)$|^(GET|POST) /slack/|^POST /billing/webhook$|^/internal`)
+	// login. `GET /public/hostd-channel` (I-2064) and `GET /public/passes/{code}`
+	// (I-2111) are unauthenticated like `GET /public/seats`. Workspace
+	// proxy/ticket/preview routes (I-2083, I-2087) are dashboard login
+	// routes. A browser's push subscription (I-1926) is made by the page
+	// in that browser.
+	absentOK := regexp.MustCompile(`^(PATCH|DELETE) /me$|^POST /me/notify-test$|^(POST /me/push-subscriptions|DELETE /me/push-subscriptions/\{id\})$|^POST /certs|^POST /projects/:id/browser/view$|^(GET|POST|PUT|PATCH|DELETE) /projects/:id/workspace/:path\.\.\.$|^POST /projects/:id/workspace/stream-ticket$|^GET /workspace/stream/(events|pty)$|^POST /projects/:id/preview/mint$|/billing|^GET /usage$|/me/tokens|^POST /projects/:id/fork$|^(POST|PUT|DELETE) /hosts|^GET /browser/stream$|^GET /public/(seats|hostd-channel|passes/\{code\})$|/notify/unsubscribe$|^(GET|POST) /questions/reply$|^(POST /me/slack/install|GET /me/slack/channels)$|^(GET|POST) /slack/|^POST /billing/webhook$|^/internal`)
 	for _, r := range documented {
 		key := r.Method + " " + r.Path
 		if strings.HasPrefix(r.Path, "/internal") || absentOK.MatchString(key) {

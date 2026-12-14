@@ -159,7 +159,7 @@ func renderOne(agent string, l logical, secretsDir string, native bool) (any, st
 	if t != "stdio" && str(s, "url") == "" {
 		return nil, "no URL"
 	}
-	if l.From == FromLaptop && !native {
+	if (l.From == FromLaptop || l.From == FromUser) && !native {
 		if t == "stdio" && agent != "codex" && needsLauncher(s) {
 			return renderLauncher(agent, l), ""
 		}
@@ -225,6 +225,9 @@ func NeedsReason(need []string) string {
 func copyServer(s Server) map[string]any {
 	out := make(map[string]any, len(s))
 	for k, v := range s {
+		if k == "disabled" {
+			continue
+		}
 		out[k] = v
 	}
 	return out

@@ -240,10 +240,17 @@ type BillingState struct {
 	// OwnTrialEndsAt sets when the account's Own hardware trial ends
 	// (I-1814); RFC 3339, or "" for a trial not started.
 	OwnTrialEndsAt *string `json:"own_trial_ends_at,omitempty"`
+	// Pass sets or clears the account's hosted pass (I-2111).
+	Pass *struct {
+		Plan   string `json:"plan"` // "" clears
+		Days   int    `json:"days"`
+		Ended  bool   `json:"ended"`
+	} `json:"pass,omitempty"`
 }
 
 type billingState struct {
 	ownTrialEnds  *time.Time // the Own hardware trial's end, nil until a host starts it (I-1814)
+	pass          *PassGrantView
 	mode          string
 	plan          string
 	scheduledPlan string
@@ -477,6 +484,32 @@ func (f *Fake) SetBillingState(s BillingState) error {
 	if s.Invoices != nil {
 		list := *s.Invoices
 		f.bill.invoices = &list
+	}
+	if s.Pass != nil {
+		if s.Pass.Plan == "" {
+			f.bill.pass = nil
+		} else if p := planByID(s.Pass.Plan); p != nil {
+			days := s.Pass.Days
+			if days <= 0 {
+				days = 14
+			}
+			now := f.now().UTC()
+			if s.Pass.Ended {
+				f.bill.pass = &PassGrantView{
+					Plan: p.ID, Seats: p.Seats,
+					StartsAt: now.Add(-time.Duration(days+2) * 24 * time.Hour),
+					EndsAt:   now.Add(-2 * 24 * time.Hour),
+					Active:   false,
+				}
+			} else {
+				f.bill.pass = &PassGrantView{
+					Plan: p.ID, Seats: p.Seats,
+					StartsAt: now,
+					EndsAt:   now.Add(time.Duration(days) * 24 * time.Hour),
+					Active:   true,
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -842,9 +875,17 @@ func (f *Fake) standingGate(u *userRec) *apiError {
 	case BillingOff, BillingExempt:
 		return nil
 	case BillingNone:
+		if f.activePassPlan() != nil {
+			return nil
+		}
 		// The api's words (billing/gate.go).
 		detail := map[string]any{"reason": "subscription_required", "waitlist": nil}
 		msg := "Choose a plan at https://repose.run/billing first."
+		if f.bill.pass != nil && !f.bill.pass.Active {
+			if p := planByID(f.bill.pass.Plan); p != nil {
+				msg = fmt.Sprintf("Your %s pass ended on %s. Choose a plan at https://repose.run/billing to start your machines again.", p.Name, f.bill.pass.EndsAt.UTC().Format("2 January"))
+			}
+		}
 		if w := f.bill.waitlist; w != nil {
 			detail["waitlist"] = map[string]any{"position": w.Position, "joined_at": w.JoinedAt}
 			// The api's gate says the same while the user waits (billing/gate.go).
@@ -869,6 +910,9 @@ func (f *Fake) resourceGate(u *userRec, class string, disk *diskAsk, exclude *pr
 		return nil
 	}
 	plan := f.currentPlan()
+	if plan == nil {
+		plan = f.activePassPlan()
+	}
 	if plan == nil {
 		return nil
 	}
@@ -963,6 +1007,8 @@ type billingResp struct {
 	Waitlist      *WaitlistPlace    `json:"waitlist"`
 	// OwnTrial is the Own hardware trial (I-1814).
 	OwnTrial map[string]any `json:"own_trial"`
+	// Pass is a hosted trial pass (I-2111), active or recently ended.
+	Pass *PassGrantView `json:"pass"`
 }
 
 func (f *Fake) subscriptionOf() *subscriptionView {
@@ -1016,6 +1062,8 @@ func (f *Fake) usageOf(u *userRec) usageView {
 	if plan := f.currentPlan(); plan != nil {
 		v.MemoryGB, v.DiskGB, v.EgressIncludedGB, v.ProjectLimit = plan.MemoryGB, plan.DiskGB, plan.EgressGB, plan.ProjectLimit
 		v.OverageCents = f.overageCents(plan)
+	} else if plan := f.activePassPlan(); plan != nil {
+		v.MemoryGB, v.DiskGB, v.EgressIncludedGB, v.ProjectLimit = plan.MemoryGB, plan.DiskGB, plan.EgressGB, plan.ProjectLimit
 	}
 	return v
 }
@@ -1033,7 +1081,7 @@ func (f *Fake) billingStatus() string {
 }
 
 func (f *Fake) meBilling() billingView {
-	v := billingView{Status: f.billingStatus(), HasCard: f.hasSubscription(), OwnTrial: f.ownTrialJSON()}
+	v := billingView{Status: f.billingStatus(), HasCard: f.hasSubscription(), OwnTrial: f.ownTrialJSON(), Pass: f.passJSON()}
 	if sub := f.subscriptionOf(); sub != nil {
 		plan := sub.Plan
 		v.Plan = &plan
@@ -1057,6 +1105,9 @@ func (f *Fake) meLimits() limitsView {
 		return limitsView{Projects: ProjectCap, XL: 1, MemoryGB: top.MemoryGB, DiskGB: top.DiskGB, EgressGB: top.EgressGB, Hosts: f.hostsAllowed()}
 	}
 	plan := f.currentPlan()
+	if plan == nil {
+		plan = f.activePassPlan()
+	}
 	if plan == nil {
 		// No plan: the Own hardware trial's hosts (I-1814), as /me's
 		// limits.hosts.
@@ -1098,6 +1149,7 @@ func (f *Fake) getBilling(w http.ResponseWriter, r *http.Request) *apiError {
 	out.Seats = f.seatsOf()
 	out.Waitlist = f.bill.waitlist
 	out.OwnTrial = f.ownTrialJSON()
+	out.Pass = f.passJSON()
 	out.IntroEligible = !f.hasSubscription() && !f.bill.introUsed
 	for _, p := range f.plansForSale() {
 		available := f.seatsFor() >= p.Seats

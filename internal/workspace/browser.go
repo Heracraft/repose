@@ -100,14 +100,9 @@ func (s *Server) MutateBrowserTabs(ctx context.Context, machine string, req Brow
 
 	switch req.Action {
 	case "new":
-		targetURL := strings.TrimSpace(req.URL)
-		if targetURL == "" {
-			targetURL = "about:blank"
-		} else {
-			u, err := url.Parse(targetURL)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-				return nil, errors.New("only http and https URLs are allowed")
-			}
+		targetURL, err := normalizeBrowserTabURL(req.URL)
+		if err != nil {
+			return nil, err
 		}
 		if _, ok := s.fetchCDPTargets(ctx); !ok {
 			_, _ = s.startLocalDesktop(ctx)
@@ -180,6 +175,54 @@ func (s *Server) MutateBrowserTabs(ctx context.Context, machine string, req Brow
 
 	res := s.GetBrowserTabs(ctx, machine)
 	return res.Tabs, nil
+}
+
+// normalizeBrowserTabURL validates and normalizes a URL for opening a new
+// shared-browser tab. Empty input opens about:blank. Bare loopback addresses
+// without a scheme (localhost:3000, 127.0.0.1:8080, [::1]:5173) default to
+// http://, while userinfo tricks (localhost:3000@evil.com) and non-http/https
+// schemes are rejected.
+func normalizeBrowserTabURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "about:blank", nil
+	}
+	head := s
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		head = s[:idx]
+	}
+	prepended := false
+	if !strings.Contains(head, "://") {
+		lowerHead := strings.ToLower(head)
+		var rest string
+		matched := false
+		switch {
+		case strings.HasPrefix(lowerHead, "localhost"):
+			rest = head[len("localhost"):]
+			matched = true
+		case strings.HasPrefix(lowerHead, "127.0.0.1"):
+			rest = head[len("127.0.0.1"):]
+			matched = true
+		case strings.HasPrefix(lowerHead, "[::1]"):
+			rest = head[len("[::1]"):]
+			matched = true
+		}
+		if matched && (rest == "" || rest[0] == ':') {
+			s = "http://" + s
+			prepended = true
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", errors.New("only http and https URLs are allowed")
+	}
+	if prepended {
+		host := strings.ToLower(u.Hostname())
+		if u.User != nil || (host != "localhost" && host != "127.0.0.1" && host != "::1") {
+			return "", errors.New("only http and https URLs are allowed")
+		}
+	}
+	return u.String(), nil
 }
 
 // HandleBrowserWS upgrades /ws/v1/browser?machine= for @novnc/novnc, performs

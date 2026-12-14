@@ -280,6 +280,11 @@ func main() {
 		// staying strictly below guestd's 10s drain_timeout_s.
 		shutTimeout = 8 * time.Second
 	}
+	// Close long-lived SSE streams BEFORE hs.Shutdown so SIGTERM/SIGINT/idle
+	// exits promptly instead of stalling for the full 5s shutdown deadline.
+	if !drainShutdown {
+		srv.NotifyRestarting()
+	}
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), shutTimeout)
 	defer shutCancel()
 	for _, hs := range servers {

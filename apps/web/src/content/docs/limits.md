@@ -62,7 +62,7 @@ A size's cores are always yours; the extra **Up to** cores are lent free while t
 | Connections at once, per account              | 32    |
 | Shells, copies and port forwards at once      | 256   |
 
-`repose logout`, or **Settings** → **Revoke certificates**, closes every connection within 30 seconds, on any device.
+`repose logout --all-devices`, or **Settings** → **Revoke certificates**, closes every connection within 30 seconds, on any device.
 
 ## Files you drop or paste
 

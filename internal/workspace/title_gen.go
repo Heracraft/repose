@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -111,54 +110,98 @@ func buildRegenerateThreadTitlePrompt(previousTitle, projectTitle string, turns 
 }
 
 func formatThreadTitleHistory(turns []Turn, maxChars int) string {
-	var buf strings.Builder
-	for i, t := range turns {
-		if i > 0 {
-			buf.WriteByte('\n')
-		}
-		if p := strings.TrimSpace(t.Prompt); p != "" {
-			fmt.Fprintf(&buf, "USER (turn %d): %s\n", i+1, truncateUTF8(collapseSpaces(p), 600))
+	if len(turns) == 0 || maxChars <= 0 {
+		return ""
+	}
+	formatOne := func(i int, t Turn) string {
+		var buf strings.Builder
+		if p := collapseInlineWhitespace(t.Prompt, 600); p != "" {
+			fmt.Fprintf(&buf, "USER (turn %d): %s\n", i+1, p)
 		}
 		if len(t.Attachments) > 0 {
 			names := make([]string, 0, len(t.Attachments))
 			for _, a := range t.Attachments {
-				if n := strings.TrimSpace(a.Name); n != "" {
+				if n := collapseInlineWhitespace(a.Name, 80); n != "" {
 					names = append(names, n)
 				}
 			}
 			if len(names) > 0 {
-				fmt.Fprintf(&buf, "ATTACHMENTS: %s\n", strings.Join(names, ", "))
+				fmt.Fprintf(&buf, "ATTACHMENTS: %s\n", joinEditedFilesBounded(names, 240))
 			}
 		}
-		if len(t.EditedFiles) > 0 {
-			limit := len(t.EditedFiles)
-			if limit > 8 {
-				limit = 8
-			}
-			fmt.Fprintf(&buf, "EDITED: %s\n", strings.Join(t.EditedFiles[:limit], ", "))
+		if edited := joinEditedFilesBounded(t.EditedFiles, 240); edited != "" {
+			fmt.Fprintf(&buf, "EDITED: %s\n", edited)
 		}
-		if a := strings.TrimSpace(t.AssistantMD); a != "" {
-			fmt.Fprintf(&buf, "ASSISTANT: %s\n", truncateUTF8(collapseSpaces(a), 500))
+		if a := collapseInlineWhitespace(t.AssistantMD, 500); a != "" {
+			fmt.Fprintf(&buf, "ASSISTANT: %s\n", a)
+		}
+		return buf.String()
+	}
+
+	// Keep the opening turn (when it fits) plus as many newest turns as fit
+	// within maxChars, operating on turn boundaries in O(budget) without ever
+	// slicing mid-word or across UTF-8 runes.
+	const marker = "\n[...]\n\n"
+	firstEntry := formatOne(0, turns[0])
+	if len(turns) == 1 {
+		return truncateMiddleUTF8(firstEntry, maxChars)
+	}
+
+	// Walk newest-first for the tail.
+	tailBudget := maxChars
+	includeFirst := false
+	firstMax := maxChars / 4
+	if firstEntry != "" && firstMax >= 120 && maxChars-firstMax-len(marker) >= 256 {
+		includeFirst = true
+		if len(firstEntry) > firstMax {
+			firstEntry = truncateMiddleUTF8(firstEntry, firstMax)
+		}
+		tailBudget = maxChars - len(firstEntry) - len(marker)
+	}
+
+	var tailParts []string
+	used := 0
+	omitted := false
+	for i := len(turns) - 1; i >= 0; i-- {
+		if includeFirst && i == 0 {
+			break
+		}
+		entry := formatOne(i, turns[i])
+		if entry == "" {
+			continue
+		}
+		sep := 0
+		if len(tailParts) > 0 {
+			sep = 1
+		}
+		if len(tailParts) > 0 && used+sep+len(entry) > tailBudget {
+			omitted = true
+			break
+		}
+		if len(tailParts) == 0 && len(entry) > tailBudget {
+			entry = truncateMiddleUTF8(entry, tailBudget)
+		}
+		tailParts = append(tailParts, entry)
+		used += sep + len(entry)
+	}
+
+	var out strings.Builder
+	out.Grow(maxChars)
+	if includeFirst {
+		out.WriteString(firstEntry)
+		if omitted {
+			out.WriteString(marker)
+		} else if len(tailParts) > 0 {
+			out.WriteByte('\n')
 		}
 	}
-	s := buf.String()
-	if len(s) <= maxChars {
-		return s
+	for i := len(tailParts) - 1; i >= 0; i-- {
+		if i < len(tailParts)-1 {
+			out.WriteByte('\n')
+		}
+		out.WriteString(tailParts[i])
 	}
-	// Preserve the end of the thread like T3 Code's preserveMessageEnd while
-	// keeping the opening turn visible when possible.
-	const marker = "\n[Earlier content truncated]\n\n"
-	headBudget := maxChars / 4
-	tailBudget := maxChars - headBudget - len(marker)
-	if tailBudget < 512 {
-		return marker + s[len(s)-maxChars:]
-	}
-	head := truncateUTF8(s, headBudget)
-	tail := s[len(s)-tailBudget:]
-	for len(tail) > 0 && !utf8.ValidString(tail) {
-		tail = tail[1:]
-	}
-	return head + marker + tail
+	return out.String()
 }
 
 type generatedTitlePayload struct {
@@ -429,7 +472,7 @@ func (r *ThreadRunner) maybeGenerateInitialTitle(machine, threadID, expectedTitl
 		r.mu.Lock()
 		delete(r.titleGenInFlight, k)
 		cur := r.managed[k]
-		if cur != nil && cur.Status != "running" && len(cur.Turns) > 0 && r.titleNeedsRefine[k] && !r.titleManual[k] && !r.closed && !r.deleted[k] {
+		if cur != nil && cur.Status != "working" && cur.Status != "needs_you" && len(cur.Turns) > 0 && r.titleNeedsRefine[k] && !r.titleManual[k] && !r.closed && !r.deleted[k] {
 			delete(r.titleNeedsRefine, k)
 			shouldRefineNow = true
 		}
@@ -533,7 +576,15 @@ func (r *ThreadRunner) RegenerateThreadTitle(ctx context.Context, machine, threa
 		}
 	}
 	if newTitle == "" {
-		return td.ThreadSummary, nil
+		r.mu.Lock()
+		var sum ThreadSummary
+		if latest, exists := r.managed[k]; exists && latest != nil {
+			sum = latest.ThreadSummary
+		} else if td != nil {
+			sum = td.ThreadSummary
+		}
+		r.mu.Unlock()
+		return sum, nil
 	}
 
 	sum, applied := r.applyGeneratedTitle(machine, threadID, prevTitle, newTitle, false, true)
@@ -581,13 +632,6 @@ func (r *ThreadRunner) applyGeneratedTitle(machine, threadID, expectedTitle, new
 		return sum, true
 	}
 	td.Title = newTitle
-	p := r.patches[k]
-	if p == nil {
-		p = &threadPatch{}
-		r.patches[k] = p
-	}
-	v := newTitle
-	p.Title = &v
 	r.markPersistDirtyLocked(machine, threadID)
 	summary := td.ThreadSummary
 	r.mu.Unlock()

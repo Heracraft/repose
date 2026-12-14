@@ -347,13 +347,15 @@
 		ctx.opBusy = 'destroy';
 		destroyError = undefined;
 		try {
-			await destroyProject(id);
+			const res = await destroyProject(id);
 			toast.success(
 				temporary
 					? `Destroying ${project.name}. It was temporary, so there is no snapshot to restore.`
-					: project.host_name
-						? `Destroying ${project.name}. Its final snapshot is kept on your host ${project.host_name}; removing the host deletes it.`
-						: `Destroying ${project.name}. You can restore it from Recently destroyed for 30 days.`
+					: res.final_snapshot_at_risk
+						? `Destroying ${project.name}. ${project.host_name ? `${project.host_name}'s` : "Its host's"} disk pool is nearly full, so the final snapshot may be skipped.`
+						: project.host_name
+							? `Destroying ${project.name}. Its final snapshot is kept on your host ${project.host_name}; removing the host deletes it.`
+							: `Destroying ${project.name}. You can restore it from Recently destroyed for 30 days.`
 			);
 			await goto(resolve('/projects'));
 		} catch (err) {

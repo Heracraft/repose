@@ -395,8 +395,9 @@
 	/* ---------- Mobile / Tablet (< 1024px) ---------- */
 	.dash-topbar {
 		position: sticky;
-		top: var(--outage-h, 0px);
-		z-index: 30;
+		top: 0;
+		z-index: 40;
+		isolation: isolate;
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
@@ -404,7 +405,7 @@
 		/* The page's own margin, so the logo stands over the title's first
 		   letter at every width under 1024px (system.md "Spacing"). */
 		padding: 0 var(--hk-page-x);
-		background: var(--hk-bg);
+		background-color: var(--hk-bg);
 		border-bottom: 1px solid var(--hk-hairline);
 	}
 	.topbar-logo {

@@ -1,0 +1,10 @@
+Your Plus pass ends 27 December 2026
+
+Running machines stop then with a snapshot. We keep snapshots for 30 days and charge nothing.
+
+Choose Plus ($89/month) to keep them running; billing waits until 27 December 2026.
+
+Choose a plan: https://repose.run/billing
+
+--
+repose. Open the dashboard: https://repose.run

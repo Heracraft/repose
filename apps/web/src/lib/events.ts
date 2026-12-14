@@ -71,6 +71,8 @@ export const EVENT_FILTERS = {
 		'boot_failed',
 		'abuse_stopped',
 		'oom_stopped',
+		'disk_stopped',
+		'disk_errors',
 		// The whole machine ran out of memory and the kernel killed a
 		// process in it, at most one an hour (I-1943).
 		'oom_killed',
@@ -85,6 +87,8 @@ export const EVENT_FILTERS = {
 		'base_updated',
 		'snapshot_done',
 		'idle_running',
+		'not_frozen',
+		'host_disk_high',
 		'temp_expiring',
 		'temp_destroyed',
 		'host_moved',
@@ -150,6 +154,12 @@ const LABELS: Record<string, { label: string; tone: EventTone }> = {
 	// (I-1652): the summary says how long and what `repose start` costs.
 	not_answering: { label: 'not answering', tone: 'attention' },
 	notifications_paused: { label: 'paused', tone: 'neutral' },
+	// A machine resting paused past the freeze line stays paused (I-2022).
+	not_frozen: { label: 'not frozen', tone: 'attention' },
+	// An owned host's disk pool crossed its warning mark (I-1992).
+	host_disk_high: { label: 'host disk high', tone: 'attention' },
+	// A machine ran while its owned host's disk pool filled (I-1992); matches eventverbs.go.
+	disk_errors: { label: 'disk errors, host disk full', tone: 'error' },
 	// The kernel killed a process because the machine ran out of memory
 	// (I-1943); the CLI's words (eventverbs).
 	oom_killed: { label: 'out of memory', tone: 'error' }
@@ -183,18 +193,27 @@ export function recentOOM(
 // A relay delivery's summary is the sending agent as the machine names it
 // (I-1786): "AGENT [NAME ](aHEX)", the id cut to 9 characters.
 const RELAY_SENDER = /^(claude|codex|opencode|gemini|agy|pi) (?:(.+) )?\(a[0-9a-f]{6,16}\)$/;
+// Auto-generated Logto handles (`user-c7fh26yzrl93`) have no human meaning on
+// a user's own events; display "from you" instead of the opaque id (ENG-435).
+const GENERATED_HANDLE = /^user-[a-z0-9]{6,}$/i;
 
 /**
  * The words an event row shows for its summary. A delivered message
- * (agent_prompted) says who it came from: the owner's handle for a
- * `repose say`, or the agent and its window for one an agent sent through
- * the relay, without the opaque id, and without the agent's name twice
- * when the window is named after it.
+ * (agent_prompted) says who it came from: "from you" for the signed-in
+ * account's own handle or a generated `user-...` handle (ENG-435), the
+ * handle for another human sender, or the agent and its window for one an
+ * agent sent through the relay, without the opaque id, and without the
+ * agent's name twice when the window is named after it.
  */
-export function eventSummary(kind: string, summary: string): string {
+export function eventSummary(kind: string, summary: string, myHandle?: string): string {
 	if (kind !== 'agent_prompted' || !summary) return summary;
 	const m = RELAY_SENDER.exec(summary);
-	if (!m) return `from ${summary}`;
+	if (!m) {
+		if (myHandle ? summary === myHandle : GENERATED_HANDLE.test(summary)) {
+			return 'from you';
+		}
+		return `from ${summary}`;
+	}
 	const [, agent, name] = m;
 	return name && name !== agent ? `from ${agent} in ${name}` : `from ${agent}`;
 }
@@ -215,6 +234,10 @@ export function eventKind(kind: string, agent?: string, open = false): EventKind
 		// CLI's words (eventverbs), amber, still under Errors. It read
 		// "failed" in red (pass2-dash N6, I-1658).
 		return { label: 'stopped, host out of memory', tone: 'attention', group: 'error' };
+	}
+	if (kind === 'disk_stopped') {
+		// repose stopped it because its owned host's disk pool filled (I-1992).
+		return { label: 'stopped, host disk full', tone: 'attention', group: 'error' };
 	}
 	if (kind.endsWith('_failed') || FAILED_KINDS.includes(kind)) {
 		return { label: 'failed', tone: 'error', group: 'error' };

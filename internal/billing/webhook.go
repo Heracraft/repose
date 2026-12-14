@@ -370,6 +370,11 @@ func (w *Webhooks) subscription(ctx context.Context, ev *Event) error {
 		if err := projectStatus(ctx, tx, u.ID, status, now); err != nil {
 			return err
 		}
+		if IsLive(status) {
+			if _, err := CloseOpenPasses(ctx, tx, u.ID, now); err != nil {
+				return err
+			}
+		}
 		return w.subscriptionEvents(ctx, tx, u, prev, &row, plan, now)
 	})
 	if err != nil {
@@ -389,6 +394,17 @@ func (w *Webhooks) subscription(ctx context.Context, ev *Event) error {
 	if prev == nil && IsLive(status) && plan.Seats > 0 && w.Seats != nil {
 		if err := w.Seats.Converted(ctx, u.ID.String()); err != nil {
 			return fmt.Errorf("record the seat conversion: %w", err)
+		}
+	}
+	// Own hardware sells no fleet memory, so stop any running machines on
+	// repose's servers with a snapshot while leaving the user's own hosts
+	// untouched. This runs on every live Own hardware event, not only the one
+	// that closed a pass: the pass closes in the transaction above, so a
+	// Polar retry after a failed stop would otherwise find nothing to stop.
+	// The stop is idempotent (a project with a stop in flight is skipped).
+	if IsLive(status) && !plan.SellsFleetMemory() && w.Stop != nil {
+		if _, err := stopUserMachinesOn(ctx, w.pool, w.Stop, w.m, w.log, u.ID, StopReasonEnded, true); err != nil {
+			return err
 		}
 	}
 	if status == StatusCanceled && (prev == nil || prev.Status != StatusCanceled) && w.Stop != nil {

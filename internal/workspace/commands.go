@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io/fs"
@@ -15,6 +14,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -169,7 +169,7 @@ func mergeLiveACPCommandsForAgent(agent AgentKind, base []SlashCommandOption, li
 			seen[k] = true
 			out = append(out, SlashCommandOption{
 				Name:        k,
-				Description: truncateUTF8(firstSentence(strings.TrimSpace(cmd.Description)), 140),
+				Description: truncateInlineUTF8(firstSentence(strings.TrimSpace(cmd.Description)), 140),
 				Category:    "agent",
 				Source:      source,
 				ArgHint:     strings.TrimSpace(cmd.ArgHint),
@@ -1108,47 +1108,294 @@ func endsWithAbbrev(prefix string) bool {
 	return false
 }
 
-func buildCompactedThreadSummary(turns []Turn, instructions string) string {
-	var b strings.Builder
-	b.WriteString("Compacted context from earlier turns in this thread")
-	if inst := strings.TrimSpace(instructions); inst != "" {
-		b.WriteString(" (focus: ")
-		b.WriteString(truncateUTF8(inst, 160))
-		b.WriteString(")")
-	}
-	b.WriteString(":\n\n")
+const (
+	compactedSummaryMaxTotalBytes     = 8 * 1024
+	compactedSummaryMaxTurns          = 16
+	compactedSummaryRecentUserBytes   = 600
+	compactedSummaryRecentAsstBytes   = 1200
+	compactedSummaryOlderUserBytes    = 240
+	compactedSummaryOlderAsstBytes    = 360
+	compactedSummaryMaxEditedFilesLen = 240
+	// collapseInlineScanLimit caps raw bytes scanned linearly before falling back
+	// to head+tail slicing on multi-megabyte pathological inputs.
+	collapseInlineScanLimit = 64 * 1024
+)
 
-	start := 0
-	if len(turns) > 12 {
-		start = len(turns) - 12
-		fmt.Fprintf(&b, "(%d older turns omitted)\n", start)
+// collapseInlineWhitespace trims, bounds, and collapses whitespace runs into
+// single spaces. Inputs up to 64 KiB are collapsed cleanly before middle
+// truncation so whitespace-heavy strings never lose middle content; larger
+// inputs bound raw work to O(collapseInlineScanLimit).
+func collapseInlineWhitespace(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxBytes <= 0 {
+		return ""
 	}
-	for i := start; i < len(turns); i++ {
-		t := turns[i]
-		p := strings.Join(strings.Fields(t.Prompt), " ")
-		a := strings.Join(strings.Fields(t.AssistantMD), " ")
-		if p != "" {
-			b.WriteString("- User: ")
-			b.WriteString(truncateUTF8(p, 240))
-			b.WriteByte('\n')
+	collapse := func(in string) string {
+		var b strings.Builder
+		b.Grow(len(in))
+		inSpace := false
+		for _, r := range in {
+			if unicode.IsSpace(r) {
+				if !inSpace {
+					b.WriteByte(' ')
+					inSpace = true
+				}
+				continue
+			}
+			inSpace = false
+			b.WriteRune(r)
 		}
-		if len(t.EditedFiles) > 0 {
-			b.WriteString("  Edited: ")
-			b.WriteString(strings.Join(t.EditedFiles, ", "))
-			b.WriteByte('\n')
+		return strings.TrimSpace(b.String())
+	}
+	if len(s) <= collapseInlineScanLimit {
+		return truncateMiddleInlineUTF8(collapse(s), maxBytes)
+	}
+	half := collapseInlineScanLimit / 2
+	headCut := half
+	for headCut > 0 && !utf8.RuneStart(s[headCut]) {
+		headCut--
+	}
+	tailStart := len(s) - half
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	head := collapse(s[:headCut])
+	tail := collapse(s[tailStart:])
+	const marker = " ... "
+	if maxBytes <= len(marker)+16 {
+		return truncateMiddleInlineUTF8(head, maxBytes)
+	}
+	avail := maxBytes - len(marker)
+	hb := avail * 35 / 100
+	tb := avail - hb
+	if len(head) > hb {
+		cut := hb
+		for cut > 0 && !utf8.RuneStart(head[cut]) {
+			cut--
+		}
+		head = strings.TrimSpace(head[:cut])
+	}
+	if len(tail) > tb {
+		start := len(tail) - tb
+		for start < len(tail) && !utf8.RuneStart(tail[start]) {
+			start++
+		}
+		tail = strings.TrimSpace(tail[start:])
+	}
+	if head == "" {
+		return tail
+	}
+	if tail == "" {
+		return head
+	}
+	return head + marker + tail
+}
+
+// joinEditedFilesBounded formats a bounded, single-line comma-separated list of
+// non-empty file paths without joining huge slices or slicing mid-filename.
+func joinEditedFilesBounded(files []string, maxBytes int) string {
+	if len(files) == 0 || maxBytes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	included := 0
+	nonEmptyTotal := 0
+	for _, raw := range files {
+		if strings.TrimSpace(raw) != "" {
+			nonEmptyTotal++
+		}
+	}
+	if nonEmptyTotal == 0 {
+		return ""
+	}
+	const moreReserve = 16 // ", +99999 more"
+	seenNonEmpty := 0
+	for _, raw := range files {
+		clean := collapseInlineWhitespace(raw, maxBytes)
+		if clean == "" {
+			continue
+		}
+		seenNonEmpty++
+		sepLen := 0
+		if included > 0 {
+			sepLen = 2
+		}
+		remainingAfter := nonEmptyTotal - seenNonEmpty
+		reserve := 0
+		if remainingAfter > 0 {
+			reserve = moreReserve
+		}
+		if included > 0 && b.Len()+sepLen+len(clean)+reserve > maxBytes {
+			remaining := nonEmptyTotal - included
+			fmt.Fprintf(&b, ", +%d more", remaining)
+			break
+		}
+		if included > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(clean)
+		included++
+	}
+	return b.String()
+}
+
+func buildCompactedThreadSummary(turns []Turn, instructions string) string {
+	var header strings.Builder
+	header.WriteString("Compacted context from earlier turns in this thread")
+	if inst := collapseInlineWhitespace(instructions, 160); inst != "" {
+		header.WriteString(" (focus: ")
+		header.WriteString(inst)
+		header.WriteString(")")
+	}
+	header.WriteString(":\n\n")
+	headerStr := header.String()
+
+	if len(turns) == 0 {
+		return headerStr
+	}
+
+	const compactedSummaryFooter = "\nContinue directly from this compacted context; do not search ~/.repose or local agent transcript logs unless asked."
+	const omittedReserve = 48
+	bodyBudget := compactedSummaryMaxTotalBytes - len(headerStr) - omittedReserve - len(compactedSummaryFooter)
+	if bodyBudget < 512 {
+		bodyBudget = 512
+	}
+
+	type selectedEntry struct {
+		idx   int
+		entry string
+	}
+	selected := make([]selectedEntry, 0, compactedSummaryMaxTurns)
+	usedBytes := 0
+	omittedOlder := false
+	sawSubstantiveAsst := false
+	var scratch strings.Builder
+
+	// Walk newest-first so compaction always retains the latest turns and
+	// stops once the budget, turn cap, or a /clear Fresh session boundary is reached.
+	for i := len(turns) - 1; i >= 0; i-- {
+		t := turns[i]
+		sysNote := strings.TrimSpace(t.SystemNote)
+		trimmedAsst := strings.TrimSpace(t.AssistantMD)
+		isNonSubstantive := isNonSubstantiveAssistant(t, trimmedAsst)
+		isSubstantive := !isNonSubstantive
+		isRecent := len(selected) == 0 || (!sawSubstantiveAsst && isSubstantive)
+
+		userCap := compactedSummaryOlderUserBytes
+		asstCap := compactedSummaryOlderAsstBytes
+		if isRecent {
+			userCap = compactedSummaryRecentUserBytes
+			asstCap = compactedSummaryRecentAsstBytes
+		}
+		p := collapseInlineWhitespace(t.Prompt, userCap)
+		a := collapseInlineWhitespace(t.AssistantMD, asstCap)
+		edited := joinEditedFilesBounded(t.EditedFiles, compactedSummaryMaxEditedFilesLen)
+		stepSummary := ""
+		if sysNote == "Shell command" || (isNonSubstantive && len(t.Steps) > 0) {
+			stepSummary = summarizeTurnStepsForContext(t, 320)
+		}
+		if p == "" && a == "" && edited == "" && stepSummary == "" {
+			if sysNote == "Fresh session" {
+				break
+			}
+			continue
+		}
+
+		if len(selected) >= compactedSummaryMaxTurns {
+			omittedOlder = true
+			break
+		}
+
+		scratch.Reset()
+		if p != "" {
+			scratch.WriteString("- User: ")
+			scratch.WriteString(p)
+			scratch.WriteByte('\n')
+		}
+		if edited != "" {
+			if p == "" {
+				scratch.WriteString("- Edited: ")
+			} else {
+				scratch.WriteString("  Edited: ")
+			}
+			scratch.WriteString(edited)
+			scratch.WriteByte('\n')
+		}
+		if stepSummary != "" {
+			if p == "" && edited == "" {
+				scratch.WriteString("- Tools: ")
+			} else {
+				scratch.WriteString("  Tools: ")
+			}
+			scratch.WriteString(stepSummary)
+			scratch.WriteByte('\n')
 		}
 		if a != "" {
-			b.WriteString("  Assistant: ")
-			b.WriteString(truncateUTF8(a, 320))
-			b.WriteByte('\n')
+			if p == "" && edited == "" && stepSummary == "" {
+				scratch.WriteString("- Assistant: ")
+			} else {
+				scratch.WriteString("  Assistant: ")
+			}
+			scratch.WriteString(a)
+			scratch.WriteByte('\n')
+		}
+		entry := scratch.String()
+		if len(selected) > 0 && usedBytes+len(entry) > bodyBudget {
+			omittedOlder = true
+			break
+		}
+		if isSubstantive {
+			sawSubstantiveAsst = true
+		}
+		selected = append(selected, selectedEntry{idx: i, entry: entry})
+		usedBytes += len(entry)
+
+		if sysNote == "Fresh session" {
+			break
 		}
 	}
-	return truncateUTF8(b.String(), 4000)
+
+	var b strings.Builder
+	b.Grow(len(headerStr) + omittedReserve + usedBytes)
+	b.WriteString(headerStr)
+	if len(selected) > 0 {
+		if omittedOlder {
+			firstIdx := selected[len(selected)-1].idx
+			// Count only non-empty turns after the most recent /clear Fresh session boundary.
+			omittedCount := 0
+			for i := firstIdx - 1; i >= 0; i-- {
+				if strings.TrimSpace(turns[i].SystemNote) == "Fresh session" {
+					if strings.TrimSpace(turns[i].Prompt) != "" || strings.TrimSpace(turns[i].AssistantMD) != "" || len(turns[i].EditedFiles) > 0 {
+						omittedCount++
+					}
+					break
+				}
+				if strings.TrimSpace(turns[i].Prompt) != "" || strings.TrimSpace(turns[i].AssistantMD) != "" || len(turns[i].EditedFiles) > 0 {
+					omittedCount++
+				}
+			}
+			if omittedCount == 1 {
+				b.WriteString("(1 earlier turn summarized out)\n")
+			} else if omittedCount > 1 {
+				fmt.Fprintf(&b, "(%d earlier turns summarized out)\n", omittedCount)
+			}
+		}
+		for i := len(selected) - 1; i >= 0; i-- {
+			b.WriteString(selected[i].entry)
+		}
+		b.WriteString(compactedSummaryFooter)
+	}
+	return b.String()
 }
+
+// inlineShellCommandTimeout bounds inline `!cmd` execution strictly below the
+// hosted API reverse-proxy ResponseHeaderTimeout (60s) so slow commands return
+// an inline timeout step instead of triggering a hosted 503/504 proxy error.
+const inlineShellCommandTimeout = 50 * time.Second
 
 func execInlineShellCommand(ctx context.Context, workDir, command string) (output string, exitCode int, durationMs int64) {
 	start := time.Now()
-	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, inlineShellCommandTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(runCtx, "/bin/bash", "-lc", command)
@@ -1156,11 +1403,18 @@ func execInlineShellCommand(ctx context.Context, workDir, command string) (outpu
 		cmd.Dir = workDir
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var combined bytes.Buffer
+	// Kill the entire process group on timeout/cancel and cap pipe drain wait so
+	// orphaned background children never hold stdout/stderr open and hang cmd.Run.
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 	limited := &limitedBuffer{max: maxToolOutputLen}
 	cmd.Stdout = limited
 	cmd.Stderr = limited
-	_ = combined
 
 	err := cmd.Run()
 	dur := time.Since(start).Milliseconds()
@@ -1172,7 +1426,7 @@ func execInlineShellCommand(ctx context.Context, workDir, command string) (outpu
 		if out != "" {
 			out += "\n"
 		}
-		out += "Command timed out after 60s."
+		out += fmt.Sprintf("Command timed out after %ds.", int(inlineShellCommandTimeout/time.Second))
 		return truncateUTF8(out, maxToolOutputLen), 124, dur
 	}
 	var exitErr *exec.ExitError

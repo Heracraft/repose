@@ -197,18 +197,70 @@ export function isThreadDetailEquivalent(
 	) {
 		return false;
 	}
+	for (let i = 0; i < a.pending_approvals.length; i += 1) {
+		const pa = a.pending_approvals[i];
+		const pb = b.pending_approvals[i];
+		if (pa.id !== pb.id || pa.status !== pb.status) {
+			return false;
+		}
+	}
 	const lastA = a.turns[a.turns.length - 1];
 	const lastB = b.turns[b.turns.length - 1];
 	if (lastA && lastB) {
 		if (
 			lastA.id !== lastB.id ||
 			Boolean(lastA.streaming) !== Boolean(lastB.streaming) ||
+			Boolean(lastA.plan_ready) !== Boolean(lastB.plan_ready) ||
+			Boolean(lastA.plan_approved) !== Boolean(lastB.plan_approved) ||
+			(lastA.approval?.id ?? '') !== (lastB.approval?.id ?? '') ||
+			(lastA.approval?.status ?? '') !== (lastB.approval?.status ?? '') ||
 			(lastA.assistant_md?.length ?? 0) !== (lastB.assistant_md?.length ?? 0) ||
 			(lastA.steps?.length ?? 0) !== (lastB.steps?.length ?? 0) ||
 			(lastA.system_note ?? '') !== (lastB.system_note ?? '') ||
 			lastA.duration_ms !== lastB.duration_ms
 		) {
 			return false;
+		}
+		const stepsA = lastA.steps ?? [];
+		const stepsB = lastB.steps ?? [];
+		for (let i = 0; i < stepsA.length; i += 1) {
+			if (
+				stepsA[i].id !== stepsB[i].id ||
+				stepsA[i].status !== stepsB[i].status ||
+				(stepsA[i].output?.length ?? 0) !== (stepsB[i].output?.length ?? 0)
+			) {
+				return false;
+			}
+		}
+	}
+	for (let i = 0; i < a.turns.length; i++) {
+		const attsA = a.turns[i].attachments;
+		const attsB = b.turns[i].attachments;
+		const lenA = attsA?.length ?? 0;
+		const lenB = attsB?.length ?? 0;
+		if (lenA !== lenB) return false;
+		for (let j = 0; j < lenA; j++) {
+			if (
+				attsA![j].id !== attsB![j].id ||
+				(attsA![j].preview_url ?? '') !== (attsB![j].preview_url ?? '')
+			) {
+				return false;
+			}
+		}
+	}
+	for (let i = 0; i < a.queue.length; i++) {
+		const attsA = a.queue[i].attachments;
+		const attsB = b.queue[i].attachments;
+		const lenA = attsA?.length ?? 0;
+		const lenB = attsB?.length ?? 0;
+		if (lenA !== lenB) return false;
+		for (let j = 0; j < lenA; j++) {
+			if (
+				attsA![j].id !== attsB![j].id ||
+				(attsA![j].preview_url ?? '') !== (attsB![j].preview_url ?? '')
+			) {
+				return false;
+			}
 		}
 	}
 	return true;

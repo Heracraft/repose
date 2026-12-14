@@ -2,6 +2,7 @@
 	import { MediaQuery } from 'svelte/reactivity';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import {
 		findModelVariantGroup,
 		groupModelVariants,
@@ -39,6 +40,7 @@
 		SlashCommandOption
 	} from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
+	import ComposerContextStrip from './ComposerContextStrip.svelte';
 
 	let {
 		hero = false,
@@ -117,7 +119,7 @@
 	}
 
 	function isSafeRasterImageFile(file: File): boolean {
-		const mime = file.type.toLowerCase();
+		const mime = (file.type ?? '').split(';')[0].trim().toLowerCase();
 		if (mime === 'image/svg+xml' || /\.svgz?$/i.test(file.name)) return false;
 		if (mime) return RASTER_IMAGE_MIMES.has(mime);
 		return RASTER_IMAGE_EXT_RE.test(file.name);
@@ -271,12 +273,20 @@
 			failedThumbIds = next;
 		}
 
+		let createdObjectUrl: string | undefined;
 		if (existingLocalId) {
 			workspaceStore.updateComposerAttachment(localId, {
 				upload_state: 'uploading',
 				error_message: undefined
 			});
 		} else {
+			if (isImage && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+				try {
+					createdObjectUrl = URL.createObjectURL(file);
+				} catch {
+					createdObjectUrl = undefined;
+				}
+			}
 			const optimistic: ComposerAttachment = {
 				local_id: localId,
 				name: file.name,
@@ -285,11 +295,17 @@
 				mime: file.type || (isImage ? 'image/png' : 'application/octet-stream'),
 				size: file.size,
 				size_bytes: file.size,
+				object_url: createdObjectUrl,
 				upload_state: 'uploading'
 			};
 			workspaceStore.addComposerAttachment(optimistic);
 
-			if (isImage && file.size <= MAX_OPTIMISTIC_PREVIEW_BYTES && typeof FileReader !== 'undefined') {
+			if (
+				!createdObjectUrl &&
+				isImage &&
+				file.size <= MAX_OPTIMISTIC_PREVIEW_BYTES &&
+				typeof FileReader !== 'undefined'
+			) {
 				const reader = new FileReader();
 				reader.onload = () => {
 					if (typeof reader.result !== 'string') return;
@@ -380,7 +396,7 @@
 					const needsName =
 						!blob.name || blob.name === 'image.png' || blob.name === 'blob';
 					const named =
-						needsName && blob.type.startsWith('image/')
+						needsName && (blob.type ?? '').toLowerCase().startsWith('image/')
 							? new File([blob], buildClipboardImageName(blob.type), {
 									type: blob.type || 'image/png'
 								})
@@ -469,7 +485,7 @@
 		const resolved = targetGroup ? resolveVariantForEffort(targetGroup, level) : null;
 		const targetModel = resolved?.model;
 		if (targetAg && targetModel && (targetAg.kind !== currentAgent || targetModel.id !== currentModel)) {
-			workspaceStore.setDraftAgentModel(targetAg.kind, targetModel.id);
+			workspaceStore.setDraftAgentModel(targetAg.kind, targetModel.id, level);
 			if (activeThread) {
 				try {
 					await workspaceStore.updateThreadSettings({
@@ -483,6 +499,7 @@
 					return;
 				}
 			}
+			return;
 		}
 		await workspaceStore.setEffort(level);
 	}
@@ -1676,21 +1693,25 @@
 	}
 
 	async function submit(forcedMode?: 'send' | 'steer' | 'queue'): Promise<void> {
+		if (isTransitionalMachine) return;
 		const raw = workspaceStore.composerDraft.trim();
-		const outgoingAtts: AttachmentRef[] = readyAttachments.map((a) => ({
-			id: a.id,
-			name: a.name,
-			kind: a.kind,
-			path: a.path,
-			mime: a.mime,
-			size: a.size ?? a.size_bytes,
-			size_bytes: a.size_bytes ?? a.size,
-			is_image: a.is_image,
-			preview_url: a.preview_url || a.url,
-			url: a.url || a.preview_url,
-			width: a.width,
-			height: a.height
-		}));
+		const outgoingAtts: AttachmentRef[] = readyAttachments.map((a) => {
+			const canonicalUrl = a.url && !api.isEphemeralPreviewUrl(a.url) ? a.url : undefined;
+			return {
+				id: a.id,
+				name: a.name,
+				kind: a.kind,
+				path: a.path,
+				mime: a.mime,
+				size: a.size ?? a.size_bytes,
+				size_bytes: a.size_bytes ?? a.size,
+				is_image: a.is_image,
+				preview_url: a.preview_url || canonicalUrl,
+				url: canonicalUrl,
+				width: a.width,
+				height: a.height
+			};
+		});
 		if (!raw && outgoingAtts.length === 0) return;
 
 		// Handle ephemeral side questions (/btw, /aside, /side) BEFORE sendingMessage
@@ -1919,7 +1940,7 @@
 			modelQuery = '';
 			modelListNavActive = false;
 		}
-		workspaceStore.setDraftAgentModel(agent, resolved.model.id);
+		workspaceStore.setDraftAgentModel(agent, resolved.model.id, resolved.effort);
 		if (activeThread) {
 			try {
 				await workspaceStore.updateThreadSettings({
@@ -1930,8 +1951,6 @@
 			} catch (err) {
 				toast.error(err instanceof Error ? err.message : 'Failed to switch model');
 			}
-		} else if (resolved.effort) {
-			await workspaceStore.setEffort(resolved.effort);
 		}
 	}
 
@@ -2012,10 +2031,12 @@
 			activeMachine && (activeMachine.state === 'stopped' || activeMachine.state === 'destroyed')
 		)
 	);
+	let isTransitionalMachine = $derived(isMachineTransitional(activeMachine));
 
 	let placeholderText = $derived.by(() => {
 		if (armedAside) return 'Ask a read-only side question…';
 		if (isStreaming) return 'Send next or interrupt…';
+		if (isTransitionalMachine && machineSlug) return `Draft a prompt while ${machineSlug} starts…`;
 		if (isRestingMachine && machineSlug) return `Send to wake ${machineSlug}…`;
 		if (isStoppedMachine && machineSlug) return `Start ${machineSlug} to send a message…`;
 		if (machineSlug) return `Ask ${machineSlug} anything…`;
@@ -2055,7 +2076,7 @@
 	);
 
 	let canSubmit = $derived.by(() => {
-		if (workspaceStore.wakingState || workspaceStore.wakeError) return false;
+		if (workspaceStore.wakingState || workspaceStore.wakeError || isTransitionalMachine) return false;
 		if (armedAside) {
 			return armedAside.question.length > 0;
 		}
@@ -2476,7 +2497,7 @@
 					{@const thumbSrc =
 						att.upload_state === 'ready'
 							? att.preview_url || att.url || ''
-							: att.data_url || att.preview_url || att.url || ''}
+							: att.object_url || att.data_url || att.preview_url || att.url || ''}
 					{@const showThumb = isImg && Boolean(thumbSrc) && !failedThumbIds[att.local_id]}
 					{@const sizeLabel = formatBytes(att.size_bytes ?? att.size)}
 					<div
@@ -2776,50 +2797,6 @@
 						</button>
 					</div>
 
-					{#if currentWorktree}
-						<div class="ctrl-anchor ctrl-anchor--branch">
-							<button
-								type="button"
-								class="ctrl-pill ws-mono ws-interactive"
-								aria-expanded={openMenu === 'worktree'}
-								title={currentWorktree.branch || currentWorktree.name}
-								onclick={() => {
-									mentionActive = false;
-									openMenu = openMenu === 'worktree' ? null : 'worktree';
-								}}
-							>
-								<Icons name="git-branch" size={12} />
-								<span class="ctrl-trunc">{currentWorktree.branch || currentWorktree.name}</span>
-								<Icons name="chevron-down" size={11} />
-							</button>
-
-							{#if openMenu === 'worktree' && sortedWorktrees.length > 0}
-								<div class="picker-menu ws-scroll" role="menu">
-									<div class="picker-group-label">Branches</div>
-									{#each sortedWorktrees as wt (wt.path)}
-										<button
-											type="button"
-											role="menuitem"
-											class="picker-item ws-interactive"
-											class:is-selected={wt.path === currentWorktree.path}
-											onclick={() => void pickWorktree(wt.path)}
-										>
-											<span class="wt-item">
-												<span class="ws-mono">{wt.branch}</span>
-												<span class="wt-path ws-mono">{wt.name}</span>
-											</span>
-											{#if wt.path === currentWorktree.path}
-												<span class="picker-check" aria-hidden="true">
-													<Icons name="check" size={12} />
-												</span>
-											{/if}
-										</button>
-									{/each}
-								</div>
-							{/if}
-						</div>
-					{/if}
-
 					<div class="ctrl-anchor ctrl-anchor--access">
 						<button
 							type="button"
@@ -2969,6 +2946,7 @@
 			</div>
 		</div>
 	</div>
+	<ComposerContextStrip />
 </div>
 
 {#if isMobile && openMenu === 'mobile_settings'}
@@ -3869,12 +3847,6 @@
 		min-width: 82px;
 	}
 
-	.ctrl-anchor--branch {
-		flex: 0 1 auto;
-		min-width: 68px;
-		max-width: 220px;
-	}
-
 	.composer-bar.is-streaming .ctrl-agent-full {
 		display: none;
 	}
@@ -4005,12 +3977,6 @@
 		transition: stroke-dashoffset 200ms var(--ws-ease);
 	}
 
-	@container composer (max-width: 599.98px) {
-		.ctrl-anchor--branch {
-			max-width: 164px;
-		}
-	}
-
 	@container composer (max-width: 559.98px) {
 		.ctrl-agent-full {
 			display: none;
@@ -4025,21 +3991,6 @@
 		.ctrl-pill {
 			padding: 0 7px;
 			gap: 4px;
-		}
-		.ctrl-anchor--branch {
-			max-width: 156px;
-		}
-		.composer-bar.is-streaming-draft .ctrl-anchor--branch {
-			max-width: 88px;
-		}
-	}
-
-	@container composer (max-width: 479.98px) {
-		.ctrl-anchor--branch {
-			max-width: 148px;
-		}
-		.composer-bar.is-streaming-draft .ctrl-anchor--branch {
-			display: none;
 		}
 	}
 
@@ -4521,17 +4472,6 @@
 		height: 1px;
 		margin: 4px 0;
 		background: var(--ws-border-soft);
-	}
-
-	.wt-item {
-		display: flex;
-		flex-direction: column;
-		min-width: 0;
-	}
-
-	.wt-path {
-		font-size: var(--ws-text-xs);
-		color: var(--hk-text-3);
 	}
 
 	/* Streaming follow-up & Stop separation */

@@ -40,6 +40,7 @@ var Agents = []string{"claude", "codex", "gemini", "agy", "opencode", "pi"}
 // Where a server comes from, as `repose-mcp status --json` reports it.
 const (
 	FromRepose  = "repose"  // the platform, /etc/repose/mcp.json
+	FromUser    = "user"    // added on the machine via repose-mcp / Workspace (~/.repose/mcp/user.json, I-2333)
 	FromLaptop  = "laptop"  // carried from the laptop's Claude Code
 	FromForward = "forward" // runs on the laptop, through repose-mcp NAME
 	FromProject = "project" // a checkout's .mcp.json
@@ -95,6 +96,7 @@ type Platform struct {
 // Registry is everything sync renders.
 type Registry struct {
 	Platform Platform
+	User     UserConfig
 	Laptop   Laptop
 	Forward  map[string]*Forward
 	// Problems are the files Load left out, one line each.
@@ -177,6 +179,15 @@ func Load(p Paths) *Registry {
 		problem(fmt.Sprintf("%s does not parse (%v); the browser servers are left out", p.Platform, err))
 	} else {
 		r.Platform = plat
+	}
+	var usr UserConfig
+	switch err := readJSON(p.UserFile(), &usr); {
+	case err != nil:
+		problem(fmt.Sprintf("~/.repose/mcp/user.json does not parse (%v); user MCP servers are left out until rewritten", err))
+	case usr.Version > UserVersion:
+		problem(fmt.Sprintf("~/.repose/mcp/user.json is version %d, newer than this base reads; user MCP servers are left out until the machine's next update", usr.Version))
+	default:
+		r.User = usr
 	}
 	var lap Laptop
 	switch err := readJSON(p.laptopFile(), &lap); {
@@ -269,6 +280,13 @@ func (r *Registry) list(perProject bool) (out []logical, taken []Skip) {
 	for _, n := range sortedKeys(r.Forward) {
 		add(logical{Name: n, From: FromForward})
 	}
+	for _, n := range sortedKeys(r.User.Servers) {
+		srv := r.User.Servers[n]
+		if disabled(srv) {
+			continue
+		}
+		add(logical{Name: n, From: FromUser, Server: srv})
+	}
 	// Claude Code's local scope overrides its user scope, so with
 	// perProject a project server only gives way to the machine's and the
 	// forwarded ones, as on the laptop.
@@ -338,6 +356,16 @@ func YoursWins(from string) string {
 		return YoursWinsPrefix + "laptop"
 	}
 	return YoursWinsPrefix + from
+}
+
+// RunnableServerIn is the user or carried server `repose-mcp run NAME [CHECKOUT]`
+// starts: a user-configured server in ~/.repose/mcp/user.json (when enabled),
+// else checkout's own server of that name, else LaptopServer's choice.
+func (r *Registry) RunnableServerIn(name, checkout string) (Server, bool) {
+	if s, ok := r.User.Servers[name]; ok && s != nil && !disabled(s) {
+		return s, true
+	}
+	return r.LaptopServerIn(name, checkout)
 }
 
 // LaptopServerIn is the carried server `repose-mcp run NAME CHECKOUT`

@@ -133,6 +133,7 @@ var tokenNever = map[string]string{
 	"POST /v1/billing/resume":                        "billing",
 	"POST /v1/billing/portal":                        "billing",
 	"GET /v1/billing/invoices":                       "billing",
+	"POST /v1/billing/passes/redeem":                 "billing",
 	"POST /v1/billing/waitlist":                      "billing",
 	"POST /v1/hosts":                                 "your hosts",
 	// A connector is a credential to the owner's providers, and a grant
@@ -146,6 +147,7 @@ var tokenNever = map[string]string{
 	"PUT /v1/me/connectors/{name}/standing":                "connectors",
 	"GET /v1/connectors/github/install-url":                "connectors",
 	"POST /v1/connectors/github/setup":                     "connectors",
+	"GET /v1/connectors/github/repos":                      "connectors",
 	"POST /v1/projects/{id}/connector-grants":              "connector grants",
 	"DELETE /v1/projects/{id}/connector-grants/{grant_id}": "connector grants",
 	"DELETE /v1/hosts/{id}":                                "your hosts",

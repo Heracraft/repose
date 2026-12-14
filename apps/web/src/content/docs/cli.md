@@ -500,7 +500,7 @@ The CLI's own settings are keys in [config.toml](#config-toml).
 | Command | What it does |
 | ------- | ------------ |
 | `repose login`                                  | Log in with a code, in a browser. `--no-browser` only prints the link. `--status` prints your account, server and plan, and exits 3 when you aren't logged in. `--browser` is for [other servers](#other-servers). |
-| `repose logout`                                 | Log out and revoke your SSH certificates; their connections close on every device. `--purge` also removes [the CLI's files](#files-on-your-laptop). |
+| `repose logout`                                 | Log out on this laptop and revoke its SSH certificate; connections it opened close within 30 seconds. `--purge` removes [the CLI's files](#files-on-your-laptop) on this laptop. `--all-devices` revokes your SSH certificates on every device; asks first, `-y`/`--yes` skips the prompt. |
 | `repose notify`                                 | Where [notifications](/docs/notifications) go, and whether each channel is on, off or broken, with the browsers you turned on in the dashboard. `--json` for JSON. |
 | `repose notify set`                             | `--email on\|off`, `--ntfy URL\|off`, `--gchat URL\|off` (a Google Chat webhook), `--slack on\|off\|dm\|CHANNEL`, and `--hold off\|DURATION`: how long a report waits while you're at the machine, an hour at most. |
 | `repose notify test`                            | Send a test on every channel that's on, and print the result for each. |
@@ -591,7 +591,7 @@ Running all of repose yourself is free and experimental, with no guide yet. Poin
 | `~/.ssh/config`     | One `Include ~/.ssh/repose/config` line at the top. |
 | `.git/config`       | The `repose` remote, in each project's checkout. |
 
-`repose logout --purge` removes these, except the `repose` remotes and your account's configuration file.
+`repose logout --purge` removes these on this laptop, except the `repose` remotes and your account's configuration file, without logging out your other devices.
 
 ## Output
 

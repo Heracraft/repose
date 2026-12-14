@@ -154,7 +154,29 @@ describe('eventSummary', () => {
 		expect(once).not.toContain('a1b2c3d4e');
 		expect(eventSummary('agent_prompted', 'claude (a1b2c3d4e)')).toBe(once);
 		expect(eventSummary('agent_prompted', 'heracraft')).toContain('heracraft');
+		expect(eventSummary('agent_prompted', 'heracraft', 'heracraft')).toBe('from you');
+		expect(eventSummary('agent_prompted', 'user-c7fh26yzrl93')).toBe('from you');
+		expect(eventSummary('agent_prompted', 'user-c7fh26yzrl93', 'user-c7fh26yzrl93')).toBe('from you');
+		// Once myHandle is known, a different human handle starting with user- is not mislabeled.
+		expect(eventSummary('agent_prompted', 'user-testing', 'alice')).toBe('from user-testing');
 		expect(eventSummary('completed', 'codex w2 (a1b2c3d4e)')).toBe('codex w2 (a1b2c3d4e)');
+	});
+});
+
+describe('not_frozen and host disk events (I-2022, I-1992)', () => {
+	it('classifies not_frozen, host_disk_high, disk_stopped, and disk_errors', () => {
+		expect(eventKind('not_frozen').tone).toBe('attention');
+		expect(eventKind('not_frozen').group).toBe('machine');
+		expect(EVENT_FILTERS.machine).toContain('not_frozen');
+		expect(eventKind('host_disk_high').tone).toBe('attention');
+		expect(EVENT_FILTERS.machine).toContain('host_disk_high');
+		expect(eventKind('disk_stopped').group).toBe('error');
+		expect(EVENT_FILTERS.errors).toContain('disk_stopped');
+		const diskErr = eventKind('disk_errors');
+		expect(diskErr.tone).toBe('error');
+		expect(diskErr.group).toBe('error');
+		expect(diskErr.label).toContain('disk errors');
+		expect(EVENT_FILTERS.errors).toContain('disk_errors');
 	});
 });
 

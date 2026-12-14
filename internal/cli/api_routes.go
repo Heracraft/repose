@@ -387,6 +387,10 @@ func (c *Client) IssueCert(ctx context.Context, publicKey string, projectIDs []s
 	return &r, nil
 }
 
+func (c *Client) RevokeCert(ctx context.Context, serial uint64) error {
+	return c.post(ctx, "/certs/revoke", map[string]uint64{"serial": serial}, nil)
+}
+
 func (c *Client) RevokeCertsAll(ctx context.Context) error {
 	return c.post(ctx, "/certs/revoke", map[string]bool{"all": true}, nil)
 }

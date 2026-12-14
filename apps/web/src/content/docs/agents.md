@@ -84,9 +84,9 @@ $ repose run --session=907f3a2c
 
 ## MCP servers
 
-`run` and `attach` copy the MCP servers from your laptop's Claude Code config to every agent.
+`run` and `attach` copy the MCP servers from your laptop's Claude Code config to every agent. Add, toggle or remove machine-wide MCP servers from **Workspace → Machine → Access → MCP servers** or with `repose-mcp add`, `repose-mcp enable`, `repose-mcp disable` and `repose-mcp remove`; repose syncs them to all six agents using each agent's secret-reference syntax.
 
-- Tokens stay on your laptop. Set them on the machine with `repose secrets import --mcp`.
+- Tokens stay in Repose secrets (`${SECRET_NAME}`), never in agent configs. Set laptop tokens on the machine with `repose secrets import --mcp`, or add a named secret with `repose secrets set NAME`.
 - A server that needs your laptop (a local app, files, your network) stays there. `repose mcp forward NAME` lends it to the machine while the command runs.
 - A server that signs in with OAuth: run `/mcp` in Claude Code on the machine while you're attached.
 - A running agent sees a new server or secret after a restart.
@@ -121,6 +121,8 @@ $ repose say "run the tests before you commit"
 ## Agents that talk to each other
 
 Agents on one machine can hand each other work, whatever their brand. Ask one: "give the tests to codex in w2, the docs to opencode in w3, and tell me when both are done." Messages stay on the machine, wait in order while a target agent works or sits in tmux scrollback, and never displace your own `repose say`.
+
+Open the **Agents** tab in [Workspace](/docs/workspace#peer-agents-and-subagents) to inspect live peers, read cross-agent messages, and steer a peer agent.
 
 To turn it off:
 

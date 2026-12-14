@@ -71,6 +71,8 @@ type DunningResult struct {
 	// OwnTrials is what the Own hardware trial's jobs did (I-1814,
 	// I-1816), which run first, each account on its own.
 	OwnTrials OwnTrialResult
+	// Passes is what the hosted pass lifecycle jobs did (I-2112).
+	Passes PassTickResult
 }
 
 // Run does the three jobs. It is idempotent: an account already suspended
@@ -80,10 +82,11 @@ type DunningResult struct {
 func (d *Dunning) Run(ctx context.Context) (DunningResult, error) {
 	var res DunningResult
 	now := d.Now().UTC()
-	// The Own hardware trial first, so an error in the jobs below never
-	// keeps a trial from ending; each account's error is logged and the
-	// next account goes on (cr-free P3-5).
+	// The Own hardware trial and hosted passes first, so an error in the
+	// jobs below never keeps a trial or pass from ending; each account's
+	// error is logged and the next account goes on (cr-free P3-5).
 	res.OwnTrials = d.ownTrials(ctx, now)
+	res.Passes = d.passes(ctx, now)
 	// Day 2.
 	rows, err := d.pool.Query(ctx, `select id, past_due_since from users where billing_status = 'past_due' and past_due_since is not null
 		and past_due_since <= $1 and past_due_since > $2 order by past_due_since`, now.Add(-SecondNoticeAfter), now.Add(-d.Grace))

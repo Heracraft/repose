@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,43 +14,54 @@ const (
 	sseHeartbeatEvery = 15 * time.Second
 )
 
+type sseClient struct {
+	ch      chan WorkspaceEvent
+	dropped atomic.Bool
+}
+
 // EventBroker fans out typed WorkspaceEvents to connected SSE clients.
-// Slow clients drop frames rather than blocking publishers.
+// Slow clients drop frames rather than blocking publishers, and receive a
+// resync.required signal as soon as queue space opens so UI state never drifts.
 type EventBroker struct {
 	mu      sync.RWMutex
-	clients map[chan WorkspaceEvent]struct{}
+	clients map[*sseClient]struct{}
 	closed  bool
 }
 
 func NewEventBroker() *EventBroker {
 	return &EventBroker{
-		clients: make(map[chan WorkspaceEvent]struct{}),
+		clients: make(map[*sseClient]struct{}),
 	}
 }
 
-func (b *EventBroker) Subscribe() (<-chan WorkspaceEvent, func()) {
-	ch := make(chan WorkspaceEvent, sseClientBuffer)
+func (b *EventBroker) subscribeClient() (*sseClient, func()) {
+	c := &sseClient{ch: make(chan WorkspaceEvent, sseClientBuffer)}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		close(ch)
-		return ch, func() {}
+		close(c.ch)
+		return c, func() {}
 	}
-	b.clients[ch] = struct{}{}
+	b.clients[c] = struct{}{}
 	b.mu.Unlock()
 
 	var once sync.Once
 	unsub := func() {
 		once.Do(func() {
 			b.mu.Lock()
-			if _, ok := b.clients[ch]; ok {
-				delete(b.clients, ch)
-				close(ch)
+			if _, ok := b.clients[c]; ok {
+				delete(b.clients, c)
+				close(c.ch)
 			}
 			b.mu.Unlock()
 		})
 	}
-	return ch, unsub
+	return c, unsub
+}
+
+func (b *EventBroker) Subscribe() (<-chan WorkspaceEvent, func()) {
+	c, unsub := b.subscribeClient()
+	return c.ch, unsub
 }
 
 func (b *EventBroker) ClientCount() int {
@@ -65,11 +77,12 @@ func (b *EventBroker) Publish(ev WorkspaceEvent) {
 	if b.closed {
 		return
 	}
-	for ch := range b.clients {
+	for c := range b.clients {
 		select {
-		case ch <- ev:
+		case c.ch <- ev:
 		default:
-			// Drop for slow consumer; client reconciles on next full update or reconnect.
+			// Slow consumer dropped a frame; flag so ServeHTTP notifies it to resync.
+			c.dropped.Store(true)
 		}
 	}
 }
@@ -81,9 +94,9 @@ func (b *EventBroker) Close() {
 		return
 	}
 	b.closed = true
-	for ch := range b.clients {
-		delete(b.clients, ch)
-		close(ch)
+	for c := range b.clients {
+		delete(b.clients, c)
+		close(c.ch)
 	}
 }
 
@@ -103,7 +116,7 @@ func (b *EventBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 
-	ch, unsub := b.Subscribe()
+	client, unsub := b.subscribeClient()
 	defer unsub()
 
 	// Send initial comment frame so EventSource transitions to open immediately.
@@ -115,28 +128,46 @@ func (b *EventBroker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	heartbeat := time.NewTicker(sseHeartbeatEvery)
 	defer heartbeat.Stop()
 
+	writeEvent := func(ev WorkspaceEvent) bool {
+		data, err := json.Marshal(ev)
+		if err != nil {
+			return true
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, data); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
 	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-heartbeat.C:
+			if client.dropped.Swap(false) {
+				if !writeEvent(WorkspaceEvent{Type: "resync.required"}) {
+					return
+				}
+				continue
+			}
 			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()
-		case ev, ok := <-ch:
+		case ev, ok := <-client.ch:
 			if !ok {
 				return
 			}
-			data, err := json.Marshal(ev)
-			if err != nil {
-				continue
-			}
-			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, data); err != nil {
+			if !writeEvent(ev) {
 				return
 			}
-			flusher.Flush()
+			if client.dropped.Swap(false) {
+				if !writeEvent(WorkspaceEvent{Type: "resync.required"}) {
+					return
+				}
+			}
 		}
 	}
 }

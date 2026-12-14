@@ -117,4 +117,20 @@ func TestRunMCPDispatch(t *testing.T) {
 	if code, _, _ := run("status"); code != 2 {
 		t.Errorf("status without --json: %d", code)
 	}
+	// add, disable, enable, remove user MCP servers across harnesses.
+	if code, _, errs := run("add", "context7", "--url", "https://mcp.context7.com/mcp"); code != 0 {
+		t.Errorf("add context7: %d %q", code, errs)
+	}
+	if code, _, errs := run("add", "bad-secret", "--url", "https://example.com/mcp", "--header", "Authorization=Bearer rawtoken123"); code != 1 || !strings.Contains(errs, "raw secret") {
+		t.Errorf("add raw secret should fail: %d %q", code, errs)
+	}
+	if code, _, errs := run("disable", "context7"); code != 0 {
+		t.Errorf("disable context7: %d %q", code, errs)
+	}
+	if code, _, errs := run("enable", "context7"); code != 0 {
+		t.Errorf("enable context7: %d %q", code, errs)
+	}
+	if code, _, errs := run("remove", "context7"); code != 0 {
+		t.Errorf("remove context7: %d %q", code, errs)
+	}
 }

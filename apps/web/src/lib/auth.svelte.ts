@@ -15,10 +15,17 @@ import LogtoClient, { BrowserStorage, PersistKey } from '@logto/browser';
 import { apiResource } from '$lib/api/resource';
 import {
 	RETURN_PATHS,
+	canAutoSignIn,
+	clearAutoSignIn,
 	isAnswerReturn,
-	isPrivatePath,
+	isPrivateReturn,
+	isTryReturn,
+	recordAutoSignIn,
+	safeSessionStorage,
+	signinHref,
 	type AnswerReturn,
-	type ReturnPath
+	type ReturnPath,
+	type TryReturn
 } from '$lib/signin';
 
 let client: LogtoClient | undefined;
@@ -41,6 +48,9 @@ class AuthState {
 	// layout can show nothing (rather than flash the landing page) while
 	// Logto reads its stored refresh token.
 	authenticated = $state<boolean | undefined>(undefined);
+	// Set while signing out or handling an expired refresh token so the
+	// layout does not immediately send the browser back into sign-in (I-2330).
+	autoSignInSuppressed = $state(false);
 }
 
 export const authState = new AuthState();
@@ -48,6 +58,10 @@ export const authState = new AuthState();
 export async function initAuth(): Promise<void> {
 	if (!browser) return;
 	authState.authenticated = await getClient().isAuthenticated();
+	if (authState.authenticated) {
+		authState.autoSignInSuppressed = false;
+		clearAutoSignIn(safeSessionStorage());
+	}
 }
 
 /**
@@ -72,13 +86,13 @@ export function callbackUrl(): string {
 /** Where the browser flow remembers the page it is to come back to. */
 const RETURN_KEY = 'repose-return-to';
 
-export async function signIn(returnTo?: ReturnPath | AnswerReturn): Promise<void> {
+export async function signIn(returnTo?: ReturnPath | AnswerReturn | TryReturn): Promise<void> {
 	try {
-		if (returnTo && (isAnswerReturn(returnTo) || RETURN_PATHS.includes(returnTo)))
+		if (returnTo && (isAnswerReturn(returnTo) || isTryReturn(returnTo) || RETURN_PATHS.includes(returnTo)))
 			sessionStorage.setItem(RETURN_KEY, returnTo);
-		else if (!isPrivatePath(sessionStorage.getItem(RETURN_KEY) ?? '')) {
+		else if (!isPrivateReturn(sessionStorage.getItem(RETURN_KEY) ?? '')) {
 			// A sign-in that names no destination does not throw away the
-			// page the visitor was turned away from (ENG-44). It still
+			// page the visitor was turned away from (ENG-44, I-2330). It still
 			// clears anything else, so one flow's destination is never
 			// the next one's.
 			sessionStorage.removeItem(RETURN_KEY);
@@ -90,21 +104,44 @@ export async function signIn(returnTo?: ReturnPath | AnswerReturn): Promise<void
 }
 
 /**
- * Remembers the dashboard page a signed-out visitor asked for, so the
- * sign-in they are sent to comes back to it (ENG-44: the customer's
- * session ran out, the dashboard rewrote /projects to / and the address
- * they asked for was gone, so neither reload nor Back recovered it).
+ * Remembers the dashboard page a signed-out visitor asked for (path, query,
+ * and fragment), so the sign-in they are sent to comes back to it (ENG-44,
+ * ENG-137, I-2330).
  *
  * Browser flow only, and never from a URL: `GET /signin` reads its
  * `?return=` from a query anyone can put in a link and still matches
- * whole paths against RETURN_PATHS. This is a pathname the browser was
- * just on, checked against the same rule that turned it away.
+ * whole paths against RETURN_PATHS. This is a URL the browser itself was
+ * just on, checked against {@link isPrivateReturn}.
  */
-export function rememberPrivateReturn(path: string): void {
+export function rememberPrivateReturn(target: string): void {
 	try {
-		if (isPrivatePath(path)) sessionStorage.setItem(RETURN_KEY, path);
+		if (isPrivateReturn(target)) sessionStorage.setItem(RETURN_KEY, target);
 	} catch {
 		// No storage: the sign-in comes back to /projects.
+	}
+}
+
+/**
+ * Starts sign-in directly for a signed-out visitor who opened a private
+ * dashboard route (ENG-137, I-2330), guarded against redirect loops.
+ * Returns true if the redirect was initiated, or false when loop protection
+ * trips or sign-in could not start so the caller shows a plain Sign in prompt.
+ */
+export async function startAutoSignIn(target: string): Promise<boolean> {
+	if (!browser || !isPrivateReturn(target)) return false;
+	const store = safeSessionStorage();
+	if (!canAutoSignIn(store)) return false;
+	if (!recordAutoSignIn(store)) return false;
+	if (isAnswerReturn(target)) {
+		location.assign(signinHref(target));
+		return true;
+	}
+	rememberPrivateReturn(target);
+	try {
+		await signIn();
+		return true;
+	} catch {
+		return false;
 	}
 }
 
@@ -116,7 +153,7 @@ export function rememberPrivateReturn(path: string): void {
 export function takePrivateReturn(): string | undefined {
 	try {
 		const v = sessionStorage.getItem(RETURN_KEY);
-		if (v && isPrivatePath(v)) {
+		if (v && isPrivateReturn(v)) {
 			sessionStorage.removeItem(RETURN_KEY);
 			return v;
 		}
@@ -127,11 +164,11 @@ export function takePrivateReturn(): string | undefined {
 }
 
 /** The page the sign-in asked to come back to, once; undefined for /projects. */
-export function takeReturnPath(): ReturnPath | AnswerReturn | undefined {
+export function takeReturnPath(): ReturnPath | AnswerReturn | TryReturn | undefined {
 	try {
 		const v = sessionStorage.getItem(RETURN_KEY);
 		sessionStorage.removeItem(RETURN_KEY);
-		if (isAnswerReturn(v)) return v;
+		if (isAnswerReturn(v) || isTryReturn(v)) return v;
 		return RETURN_PATHS.find((p) => p === v);
 	} catch {
 		return undefined;
@@ -153,7 +190,7 @@ let signingIn = false;
  * server's business out of it. A middle click or a modified click is left
  * to the browser, which is what makes open-in-new-tab and copy-link work.
  */
-export function onSignInLinkClick(event: MouseEvent, returnTo?: ReturnPath): void {
+export function onSignInLinkClick(event: MouseEvent, returnTo?: ReturnPath | TryReturn): void {
 	if (event.defaultPrevented) return;
 	if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
 		return;
@@ -161,6 +198,8 @@ export function onSignInLinkClick(event: MouseEvent, returnTo?: ReturnPath): voi
 	event.preventDefault();
 	if (signingIn) return;
 	signingIn = true;
+	authState.autoSignInSuppressed = false;
+	clearAutoSignIn(safeSessionStorage());
 	void signIn(returnTo).catch(() => {
 		signingIn = false;
 		toast.error(SIGN_IN_FAILED);
@@ -187,11 +226,15 @@ export async function adoptServerSession(idToken: string, refreshToken: string):
 	client = undefined;
 	authState.authenticated = await getClient().isAuthenticated();
 	if (!authState.authenticated) throw new Error('the adopted session did not take');
+	authState.autoSignInSuppressed = false;
+	clearAutoSignIn(safeSessionStorage());
 }
 
 export async function handleSignInCallback(url: string): Promise<void> {
 	await getClient().handleSignInCallback(url);
 	authState.authenticated = true;
+	authState.autoSignInSuppressed = false;
+	clearAutoSignIn(safeSessionStorage());
 }
 
 /**
@@ -202,6 +245,8 @@ export async function handleSignInCallback(url: string): Promise<void> {
  * the redirect cannot start does the page sign out locally.
  */
 export async function signOut(): Promise<void> {
+	authState.autoSignInSuppressed = true;
+	clearAutoSignIn(safeSessionStorage());
 	try {
 		await getClient().signOut(`${location.origin}/`);
 	} catch {
@@ -217,6 +262,7 @@ export async function signOut(): Promise<void> {
  * there is nothing for Logto to revoke.
  */
 async function forceSignOutExpired(): Promise<void> {
+	authState.autoSignInSuppressed = true;
 	authState.authenticated = false;
 	toast.error('Session expired, sign in again.');
 	await goto(resolve('/'));

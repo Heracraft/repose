@@ -222,6 +222,15 @@ func (r *ThreadRunner) ActiveTurnCount() int {
 	if acp := r.agyACP.ActiveTurns(); acp > n {
 		n = acp
 	}
+	if acp := r.geminiACP.ActiveTurns(); acp > n {
+		n = acp
+	}
+	if acp := r.opencodeACP.ActiveTurns(); acp > n {
+		n = acp
+	}
+	if codex := r.codexApp.ActiveTurns(); codex > n {
+		n = codex
+	}
 	return n
 }
 

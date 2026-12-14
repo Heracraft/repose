@@ -1,18 +1,24 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
+	"golang.org/x/crypto/ssh"
 )
 
 // The view relay against the fake guest: the api's half of the leg, the
@@ -475,4 +481,206 @@ func TestViewRelayWaitsForASlotBeingFreed(t *testing.T) {
 	if _, reply := v.request(t, v.ok()); !reply.OK {
 		t.Fatalf("the second view: %+v, want it once the first ended", reply)
 	}
+}
+
+// Regression test for Finding 4: a stalled peer must not hang ViewRelay.pipe()
+// or leak perProject / wsPerProject slots after the client disconnects.
+func TestViewRelayPipeStalledPeerDoesNotHangOrLeakSlots(t *testing.T) {
+	t.Run("vnc_immediate_close_on_stalled_peer", func(t *testing.T) {
+		relay := &ViewRelay{pipeDrainWait: 5 * time.Second}
+		cClient, cRelay := net.Pipe()
+		gRelay, gServer := net.Pipe()
+		defer func() {
+			_ = cClient.Close()
+			_ = gServer.Close()
+		}()
+
+		pipeDone := make(chan struct{})
+		go func() {
+			defer close(pipeDone)
+			relay.pipe(cRelay, gRelay, false)
+		}()
+
+		// Client disconnects while gServer stalls and never reads or closes.
+		_ = cClient.Close()
+
+		select {
+		case <-pipeDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("VNC pipe hung waiting on stalled peer instead of closing both sides immediately")
+		}
+	})
+
+	t.Run("workspace_bounded_drain_releases_slots_on_stalled_server", func(t *testing.T) {
+		v := newViewHarness(t, &fakeXvnc{password: "pw123456"}, func(r *ViewRelay) {
+			r.pipeDrainWait = 120 * time.Millisecond
+			r.wsPerProject = newKeyedCounter(1)
+			r.workspaceBusyWait = 800 * time.Millisecond
+		})
+
+		unblock := make(chan struct{})
+		defer close(unblock)
+		sockPath := startFakeWorkspaceUnixHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/stall" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("started\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				// Ignore client disconnect and stall until test cleanup.
+				<-unblock
+				return
+			}
+			_, _ = w.Write([]byte("healthy"))
+		}))
+
+		wsGuest := newFakeStreamLocalGuest(t, v.ca, v.project.ID, v.login)
+		wsGuest.mu.Lock()
+		wsGuest.socketTarget = sockPath
+		wsGuest.mu.Unlock()
+		v.route(v.project.GuestIP, wsGuest.addr())
+
+		req := v.ok()
+		req.Kind = "workspace"
+		c1, reply1 := v.request(t, req)
+		if !reply1.OK {
+			t.Fatalf("first workspace request refused: %+v", reply1)
+		}
+		if _, err := io.WriteString(c1, "GET /stall HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(c1), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		buf := make([]byte, len("started\n"))
+		if _, err := io.ReadFull(resp.Body, buf); err != nil {
+			t.Fatalf("read initial chunk: %v", err)
+		}
+		// Client disconnects cleanly while the guest handler stays stalled.
+		_ = c1.Close()
+
+		// Because wsPerProject has cap 1, a second request can succeed ONLY if
+		// pipe() enforces pipeDrainWait and releases wsPerProject/wsGlobal/pool.
+		c2, reply2 := v.request(t, req)
+		if !reply2.OK {
+			t.Fatalf("second workspace request refused (%+v); stalled peer leaked wsPerProject slot", reply2)
+		}
+		if got := doWorkspaceHealthHTTP(t, c2); got != "healthy" {
+			t.Fatalf("second workspace body = %q, want healthy", got)
+		}
+		_ = c2.Close()
+	})
+}
+
+// Regression test for Finding 5: cancelling the singleflight leader mid-dial
+// must not fail healthy sibling waiters sharing the cold SSH dial.
+func TestViewRelayWorkspaceSingleflightLeaderCancelDoesNotFailWaiter(t *testing.T) {
+	v := newViewHarness(t, &fakeXvnc{password: "pw123456"})
+	wsGuest := newFakeStreamLocalGuest(t, v.ca, v.project.ID, v.login)
+	v.route(v.project.GuestIP, wsGuest.addr())
+
+	pool := newWorkspaceSSHPool(nil, time.Minute)
+	dialStarted := make(chan struct{})
+	dialRelease := make(chan struct{})
+	var dialCalls atomic.Int32
+	var dialCtxCancelled atomic.Bool
+
+	dialFn := func(dctx context.Context) (*ssh.Client, string) {
+		dialCalls.Add(1)
+		close(dialStarted)
+		select {
+		case <-dialRelease:
+		case <-dctx.Done():
+			dialCtxCancelled.Store(true)
+			return nil, WorkspaceDialFailed
+		}
+		return v.relay.connectWithCode(dctx, v.ok(), WorkspaceDialFailed)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+
+	type dialOut struct {
+		entry *workspaceSSHEntry
+		code  string
+	}
+	res1Ch := make(chan dialOut, 1)
+	res2Ch := make(chan dialOut, 1)
+
+	go func() {
+		e, code := pool.acquireOrDial(ctx1, "proj-key", dialFn)
+		res1Ch <- dialOut{entry: e, code: code}
+	}()
+	<-dialStarted
+
+	go func() {
+		e, code := pool.acquireOrDial(ctx2, "proj-key", dialFn)
+		res2Ch <- dialOut{entry: e, code: code}
+	}()
+
+	// Wait until Caller 2 has joined the in-flight singleflight call.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		pool.mu.Lock()
+		c := pool.inflight["proj-key"]
+		waiters := 0
+		if c != nil {
+			waiters = c.waiters
+		}
+		pool.mu.Unlock()
+		if waiters >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Cancel Caller 1 (the singleflight leader) mid-dial.
+	cancel1()
+	out1 := <-res1Ch
+	if out1.entry != nil || out1.code != "" {
+		t.Fatalf("cancelled leader got entry=%v code=%q, want nil/empty", out1.entry, out1.code)
+	}
+	if dialCtxCancelled.Load() {
+		t.Fatal("cancelling leader aborted shared dial while healthy waiter was still waiting")
+	}
+
+	// Unblock the shared dial: Caller 2 must succeed on the same single handshake.
+	close(dialRelease)
+	out2 := <-res2Ch
+	if out2.entry == nil || out2.code != "" {
+		t.Fatalf("healthy waiter failed after leader cancel: entry=%v code=%q", out2.entry, out2.code)
+	}
+	pool.release("proj-key", out2.entry)
+	pool.evictAndRelease("proj-key", out2.entry)
+
+	if got := dialCalls.Load(); got != 1 {
+		t.Fatalf("dialFn called %d times, want 1", got)
+	}
+
+	// Verify that when ALL waiters cancel, the shared dial context IS cancelled promptly.
+	allStarted := make(chan struct{})
+	allCancelled := make(chan struct{})
+	ctxOnly, cancelOnly := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = pool.acquireOrDial(ctxOnly, "proj-cancel-all", func(dctx context.Context) (*ssh.Client, string) {
+			close(allStarted)
+			<-dctx.Done()
+			close(allCancelled)
+			return nil, WorkspaceDialFailed
+		})
+	}()
+	<-allStarted
+	cancelOnly()
+	select {
+	case <-allCancelled:
+	case <-time.After(1 * time.Second):
+		t.Fatal("shared dial context was not cancelled after all waiters left")
+	}
+	wg.Wait()
 }

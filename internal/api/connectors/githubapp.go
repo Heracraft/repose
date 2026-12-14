@@ -628,13 +628,31 @@ func (s *Service) GitHubSetup(ctx context.Context, userID uuid.UUID, in GitHubSe
 	return s.Get(ctx, userID, name)
 }
 
+const (
+	defaultGitHubRefreshCooldown = 15 * time.Second
+	githubRefreshTimeout         = 30 * time.Second
+	maxGitHubRefreshTracked      = 256
+)
+
+type ghRefreshCall struct {
+	done      chan struct{}
+	repos     []github.Repo
+	refreshed bool
+	err       error
+}
+
 // fetchAllGitHubRepos reads repositories across every installation the user
-// reaches when the client supports GET /user/installations, falling back to
-// the single stored installation_id (for tests and propagation delays).
+// reaches when the client supports GET /user/installations. It falls back to
+// single-installation UserRepos only when /user/installations itself is
+// unsupported (HTTP 404 on a minimal mock) or reports zero active installations
+// (so an uninstalled app surfaces ErrNotYours/404 instead of looking like an
+// empty repo list). Any other error (401, 5xx, rate limit, timeout) is returned
+// so token rotation and cached-list preservation work without silently wiping
+// other organisations' repositories.
 func (s *Service) fetchAllGitHubRepos(ctx context.Context, access, fallbackInst, fallbackAccount string) ([]github.Repo, []string, error) {
 	if multi, ok := s.GitHub.(githubMultiApp); ok {
 		repos, installs, err := multi.AllUserRepos(ctx, access)
-		if err == nil && len(repos) > 0 {
+		if err == nil && len(installs) > 0 {
 			var accounts []string
 			seen := map[string]bool{}
 			for _, ins := range installs {
@@ -645,8 +663,12 @@ func (s *Service) fetchAllGitHubRepos(ctx context.Context, access, fallbackInst,
 			}
 			return repos, accounts, nil
 		}
-		// Any other error from /user/installations (a mock without that
-		// route, say) falls back to the single installation below.
+		if err != nil {
+			var ge *github.Error
+			if !errors.As(err, &ge) || ge.Status != http.StatusNotFound || ge.Op != "user installations" {
+				return nil, nil, err
+			}
+		}
 	}
 	repos, err := s.GitHub.UserRepos(ctx, access, fallbackInst)
 	if err != nil {
@@ -664,9 +686,90 @@ func (s *Service) fetchAllGitHubRepos(ctx context.Context, access, fallbackInst,
 	return repos, accounts, nil
 }
 
+func (s *Service) githubRefreshCooldown() time.Duration {
+	if s.GitHubRefreshCooldown < 0 {
+		return 0
+	}
+	if s.GitHubRefreshCooldown > 0 {
+		return s.GitHubRefreshCooldown
+	}
+	return defaultGitHubRefreshCooldown
+}
+
 // githubRefreshRepos reads every installation's repositories the connecting
-// user reaches again, with their stored sign-in, and keeps them.
+// user reaches again, with their stored sign-in, and keeps them. Concurrent
+// refreshes of the same connector coalesce onto a single GitHub walk.
 func (s *Service) githubRefreshRepos(ctx context.Context, connectorID uuid.UUID) ([]github.Repo, error) {
+	repos, _, err := s.githubRefreshReposCoalesced(ctx, connectorID, false)
+	return repos, err
+}
+
+// githubRefreshReposCoalesced coalesces concurrent refreshes per connector and,
+// when respectCooldown is true (user-triggered refresh=1), skips hitting GitHub
+// if the connector was refreshed within the cooldown window.
+func (s *Service) githubRefreshReposCoalesced(ctx context.Context, connectorID uuid.UUID, respectCooldown bool) ([]github.Repo, bool, error) {
+	s.ghRefreshMu.Lock()
+	if call, ok := s.ghRefreshFlight[connectorID]; ok {
+		s.ghRefreshMu.Unlock()
+		select {
+		case <-call.done:
+			return call.repos, call.refreshed, call.err
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+	cooldown := s.githubRefreshCooldown()
+	if respectCooldown && cooldown > 0 {
+		if last, ok := s.ghRefreshLast[connectorID]; ok && s.now().Sub(last) < cooldown {
+			s.ghRefreshMu.Unlock()
+			return nil, false, nil
+		}
+	}
+	if s.ghRefreshFlight == nil {
+		s.ghRefreshFlight = map[uuid.UUID]*ghRefreshCall{}
+	}
+	call := &ghRefreshCall{done: make(chan struct{})}
+	s.ghRefreshFlight[connectorID] = call
+	s.ghRefreshMu.Unlock()
+
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), githubRefreshTimeout)
+	repos, err := s.githubRefreshReposOnce(rctx, connectorID)
+	cancel()
+
+	call.repos = repos
+	call.err = err
+	call.refreshed = err == nil
+
+	s.ghRefreshMu.Lock()
+	delete(s.ghRefreshFlight, connectorID)
+	if err == nil {
+		now := s.now()
+		if s.ghRefreshLast == nil {
+			s.ghRefreshLast = map[uuid.UUID]time.Time{}
+		}
+		if len(s.ghRefreshLast) >= maxGitHubRefreshTracked {
+			for k, ts := range s.ghRefreshLast {
+				if now.Sub(ts) >= cooldown {
+					delete(s.ghRefreshLast, k)
+				}
+			}
+			if len(s.ghRefreshLast) >= maxGitHubRefreshTracked {
+				clear(s.ghRefreshLast)
+			}
+		}
+		s.ghRefreshLast[connectorID] = now
+	}
+	s.ghRefreshMu.Unlock()
+	close(call.done)
+
+	return call.repos, call.refreshed, call.err
+}
+
+// githubRefreshReposOnce performs one bounded live GitHub fetch and atomically
+// updates github_repos (and inputs.accounts when discovered) in Postgres. If
+// GitHub rejects the cached access token with 401, it rotates the user token
+// once before failing.
+func (s *Service) githubRefreshReposOnce(ctx context.Context, connectorID uuid.UUID) ([]github.Repo, error) {
 	var rawInputs []byte
 	if err := s.Pool.QueryRow(ctx, "select inputs from connectors where id = $1", connectorID).Scan(&rawInputs); err != nil {
 		return nil, err
@@ -678,14 +781,26 @@ func (s *Service) githubRefreshRepos(ctx context.Context, connectorID uuid.UUID)
 		return nil, err
 	}
 	repos, accounts, err := s.fetchAllGitHubRepos(ctx, parent, inputs["installation_id"], inputs["account"])
+	var ge *github.Error
+	if errors.As(err, &ge) && !ge.RateLimited && ge.Status == http.StatusUnauthorized {
+		if parent, err = s.githubParent(ctx, connectorID, true); err != nil {
+			return nil, err
+		}
+		repos, accounts, err = s.fetchAllGitHubRepos(ctx, parent, inputs["installation_id"], inputs["account"])
+	}
 	if err != nil {
 		return nil, err
 	}
+	if repos == nil {
+		repos = []github.Repo{}
+	}
 	rj, _ := json.Marshal(repos)
 	if len(accounts) > 0 {
-		inputs["accounts"] = strings.Join(accounts, ", ")
-		ij, _ := json.Marshal(inputs)
-		if _, err := s.Pool.Exec(ctx, "update connectors set github_repos = $2, inputs = $3 where id = $1", connectorID, rj, ij); err != nil {
+		joined := strings.Join(accounts, ", ")
+		if _, err := s.Pool.Exec(ctx, `update connectors
+			set github_repos = $2,
+			    inputs = coalesce(inputs, '{}'::jsonb) || jsonb_build_object('accounts', $3::text)
+			where id = $1`, connectorID, rj, joined); err != nil {
 			return nil, err
 		}
 		return repos, nil
@@ -694,4 +809,265 @@ func (s *Service) githubRefreshRepos(ctx context.Context, connectorID uuid.UUID)
 		return nil, err
 	}
 	return repos, nil
+}
+
+// GitHubReposQuery holds filter, pagination and refresh parameters for
+// GET /v1/connectors/github/repos (DECISIONS I-2334).
+type GitHubReposQuery struct {
+	Query   string
+	Page    int
+	PerPage int
+	Refresh bool
+}
+
+// GitHubRepoItem is one repository returned by GET /v1/connectors/github/repos.
+type GitHubRepoItem struct {
+	Name          string `json:"name"`
+	Owner         string `json:"owner"`
+	Repo          string `json:"repo"`
+	Private       bool   `json:"private"`
+	Push          bool   `json:"push"`
+	DefaultBranch string `json:"default_branch,omitempty"`
+	PushedAt      string `json:"pushed_at,omitempty"`
+	SizeKB        int64  `json:"size_kb,omitempty"`
+	Connector     string `json:"connector"`
+}
+
+// GitHubReposPage is the paginated repository list for GET /v1/connectors/github/repos.
+type GitHubReposPage struct {
+	Connected    bool             `json:"connected"`
+	Broken       bool             `json:"broken,omitempty"`
+	Automatic    bool             `json:"automatic"`
+	Mode         string           `json:"mode"`
+	Accounts     []string         `json:"accounts"`
+	Repositories []GitHubRepoItem `json:"repositories"`
+	Total        int              `json:"total"`
+	Page         int              `json:"page"`
+	PerPage      int              `json:"per_page"`
+	HasMore      bool             `json:"has_more"`
+	Refreshed    bool             `json:"refreshed,omitempty"`
+	RefreshError string           `json:"refresh_error,omitempty"`
+}
+
+// ListGitHubRepos returns the account's connected GitHub repositories with
+// search, pagination, and optional live refresh from GitHub (DECISIONS I-2334).
+// Accounts without connectors enabled or without a GitHub connector receive
+// connected: false and an empty list so callers can offer connect + public URL.
+func (s *Service) ListGitHubRepos(ctx context.Context, userID uuid.UUID, q GitHubReposQuery) (*GitHubReposPage, error) {
+	page := q.Page
+	if page < 1 {
+		page = 1
+	}
+	perPage := q.PerPage
+	if perPage <= 0 {
+		perPage = 50
+	}
+	if perPage > 100 {
+		perPage = 100
+	}
+	out := &GitHubReposPage{
+		Accounts:     []string{},
+		Repositories: []GitHubRepoItem{},
+		Page:         page,
+		PerPage:      perPage,
+	}
+	on, err := s.Enabled(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !on {
+		return out, nil
+	}
+	if err := s.Pool.QueryRow(ctx, "select coalesce(github_mode, ''), github_automatic from users where id = $1", userID).Scan(&out.Mode, &out.Automatic); err != nil {
+		return nil, err
+	}
+
+	rows, err := s.Pool.Query(ctx, `select id, name, status, coalesce(inputs, '{}'::jsonb), coalesce(github_repos, '[]'::jsonb)
+		from connectors
+		where user_id = $1 and kind = 'github'
+		order by env_default desc, created_at asc`, userID)
+	if err != nil {
+		return nil, err
+	}
+	type ghConn struct {
+		id     uuid.UUID
+		name   string
+		broken bool
+		inputs map[string]string
+		repos  []github.Repo
+	}
+	var conns []ghConn
+	for rows.Next() {
+		var c ghConn
+		var status string
+		var rawInputs, rawRepos []byte
+		if err := rows.Scan(&c.id, &c.name, &status, &rawInputs, &rawRepos); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		c.broken = status == cn.StatusBroken
+		c.inputs = map[string]string{}
+		_ = json.Unmarshal(rawInputs, &c.inputs)
+		_ = json.Unmarshal(rawRepos, &c.repos)
+		conns = append(conns, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(conns) == 0 {
+		return out, nil
+	}
+	out.Connected = true
+
+	if q.Refresh && s.GitHub != nil {
+		for i := range conns {
+			c := &conns[i]
+			if c.broken {
+				continue
+			}
+			fresh, didRefresh, rerr := s.githubRefreshReposCoalesced(ctx, c.id, true)
+			if rerr == nil {
+				if didRefresh {
+					c.repos = fresh
+					out.Refreshed = true
+					var rawInputs []byte
+					if err := s.Pool.QueryRow(ctx, "select coalesce(inputs, '{}'::jsonb) from connectors where id = $1", c.id).Scan(&rawInputs); err == nil {
+						updated := map[string]string{}
+						if json.Unmarshal(rawInputs, &updated) == nil {
+							c.inputs = updated
+						}
+					}
+				}
+				continue
+			}
+			if errors.Is(rerr, github.ErrSignInNeeded) {
+				c.broken = true
+				continue
+			}
+			var ge *github.Error
+			rateLimited := errors.As(rerr, &ge) && ge.RateLimited
+			s.log().Warn("github repos refresh failed",
+				"event", "connector_github_repos_refresh",
+				"connector_id", c.id.String(),
+				"rate_limited", rateLimited)
+			if out.RefreshError == "" {
+				out.RefreshError = "GitHub did not answer. Showing the last saved list."
+			}
+		}
+	}
+
+	seenAcct := map[string]bool{}
+	addAccount := func(a string) {
+		a = strings.TrimSpace(a)
+		if a == "" {
+			return
+		}
+		k := strings.ToLower(a)
+		if !seenAcct[k] {
+			seenAcct[k] = true
+			out.Accounts = append(out.Accounts, a)
+		}
+	}
+
+	byKey := map[string]GitHubRepoItem{}
+	activeConns := 0
+	for _, c := range conns {
+		if c.broken {
+			continue
+		}
+		activeConns++
+		if accts := c.inputs["accounts"]; accts != "" {
+			for _, a := range strings.Split(accts, ",") {
+				addAccount(a)
+			}
+		} else if acct := c.inputs["account"]; acct != "" {
+			addAccount(acct)
+		}
+		for _, r := range c.repos {
+			name := strings.TrimSpace(r.Name)
+			if name == "" {
+				continue
+			}
+			owner, repo, _ := strings.Cut(name, "/")
+			addAccount(r.Target)
+			item := GitHubRepoItem{
+				Name:          name,
+				Owner:         owner,
+				Repo:          repo,
+				Private:       r.Private,
+				Push:          r.Push,
+				DefaultBranch: r.DefaultBranch,
+				PushedAt:      r.PushedAt,
+				SizeKB:        r.SizeKB,
+				Connector:     c.name,
+			}
+			key := strings.ToLower(name)
+			if prev, exists := byKey[key]; !exists || (!prev.Push && item.Push) || (prev.PushedAt == "" && item.PushedAt != "") {
+				byKey[key] = item
+			}
+		}
+	}
+	if activeConns == 0 {
+		out.Broken = true
+		return out, nil
+	}
+
+	needle := strings.ToLower(strings.TrimSpace(q.Query))
+	filtered := make([]GitHubRepoItem, 0, len(byKey))
+	for _, item := range byKey {
+		if needle != "" && !strings.Contains(strings.ToLower(item.Name), needle) {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+
+	matchRank := func(item GitHubRepoItem) int {
+		if needle == "" {
+			return 0
+		}
+		lowerName := strings.ToLower(item.Name)
+		lowerRepo := strings.ToLower(item.Repo)
+		if lowerRepo == needle || lowerName == needle {
+			return 0
+		}
+		if strings.HasPrefix(lowerRepo, needle) || strings.HasPrefix(lowerName, needle) {
+			return 1
+		}
+		return 2
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		if needle != "" {
+			ri, rj := matchRank(filtered[i]), matchRank(filtered[j])
+			if ri != rj {
+				return ri < rj
+			}
+		}
+		pi, pj := filtered[i].PushedAt, filtered[j].PushedAt
+		if pi != pj {
+			if pi == "" {
+				return false
+			}
+			if pj == "" {
+				return true
+			}
+			return pi > pj
+		}
+		return strings.ToLower(filtered[i].Name) < strings.ToLower(filtered[j].Name)
+	})
+
+	out.Total = len(filtered)
+	start := out.Total
+	if page-1 <= out.Total/perPage {
+		start = (page - 1) * perPage
+	}
+	if start > out.Total {
+		start = out.Total
+	}
+	end := min(start+perPage, out.Total)
+	out.Repositories = make([]GitHubRepoItem, end-start)
+	copy(out.Repositories, filtered[start:end])
+	out.HasMore = end < out.Total
+	return out, nil
 }

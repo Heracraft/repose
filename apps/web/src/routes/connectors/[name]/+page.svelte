@@ -732,13 +732,13 @@
 						<!-- eslint-disable svelte/no-navigation-without-resolve -- an AWS console URL -->
 						<a class="hk-link" href={st.console_url} target="_blank" rel="noopener noreferrer"
 							>CloudFormation console</a
-						>, choose <b>Upload a template file</b>, pick the file, and create the stack.
+						>, choose <span class="step-em">Upload a template file</span>, pick the file, and create the stack.
 						<!-- eslint-enable svelte/no-navigation-without-resolve -->
 					</span>
 				</li>
 				<li>
 					<span
-						>When the stack is complete, open its <b>Outputs</b> tab and copy the two role ARNs.</span
+						>When the stack is complete, open its <span class="step-em">Outputs</span> tab and copy the two role ARNs.</span
 					>
 				</li>
 				<li>
@@ -1734,5 +1734,9 @@
 		.more .hk-btn-ghost {
 			margin-inline: 0;
 		}
+	}
+	.step-em {
+		font-weight: 500;
+		color: var(--hk-text);
 	}
 </style>

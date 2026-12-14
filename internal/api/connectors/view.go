@@ -128,8 +128,13 @@ func (s *Service) view(ctx context.Context, r *row) (*View, error) {
 		v.Next = nextStep(def, r)
 	}
 	if r.Kind == cn.KindGitHub {
-		for _, rp := range s.githubRepos(ctx, r.ID) {
-			v.Repositories = append(v.Repositories, RepoView{Name: rp.Name, Push: rp.Push})
+		const maxViewRepositories = 500
+		repos := s.githubRepos(ctx, r.ID)
+		if len(repos) > maxViewRepositories {
+			repos = repos[:maxViewRepositories]
+		}
+		for _, rp := range repos {
+			v.Repositories = append(v.Repositories, RepoView{Name: rp.Name, Push: rp.Push, Private: rp.Private})
 		}
 	}
 	if err := s.Pool.QueryRow(ctx, "select count(*) from connector_grants where connector_id = $1 and ended_at is null", r.ID).Scan(&v.LiveGrants); err != nil {
@@ -235,6 +240,7 @@ func nextStep(def *cn.Definition, r *row) string {
 // RepoView is one repository a GitHub connector reaches; Push says the
 // installation may push to it.
 type RepoView struct {
-	Name string `json:"name"`
-	Push bool   `json:"push"`
+	Name    string `json:"name"`
+	Push    bool   `json:"push"`
+	Private bool   `json:"private,omitempty"`
 }

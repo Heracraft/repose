@@ -86,19 +86,48 @@ func (g *Gate) Thaw(ctx context.Context, projectID uuid.UUID) error {
 
 // thawRefusal is Thaw's question, inside its lock.
 func (g *Gate) thawRefusal(ctx context.Context, q store.Querier, u *store.User, projectID uuid.UUID, class string) (*Refusal, error) {
-	if u.BillingStatus == "exempt" || !g.Enforce || !g.Enabled {
-		return nil, nil
-	}
-	sub, err := LiveSubscription(ctx, q, u.ID)
-	if err != nil || sub == nil {
-		return nil, err
-	}
-	plan := sub.PlanFor(sub.Period(g.Now()).Start)
-	if !plan.SellsFleetMemory() {
+	if u.BillingStatus == "exempt" || !g.Enforce {
 		return nil, nil
 	}
 	if own, err := OnOwnHost(ctx, q, projectID); err != nil || own {
 		return nil, err
 	}
-	return memoryRefusal(ctx, q, u.ID, plan, class, projectID, g.cfg.BillingURL())
+	now := g.Now()
+	url := g.cfg.BillingURL()
+	var plan Plan
+	isPass := false
+	sub, err := LiveSubscription(ctx, q, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case sub != nil && g.Enabled:
+		plan = sub.PlanFor(sub.Period(now).Start)
+	default:
+		pass, err := ActivePass(ctx, q, u.ID, now)
+		if err != nil {
+			return nil, err
+		}
+		if pass == nil {
+			// Refuse waking a frozen fleet machine after a hosted pass has
+			// expired (before the dunning tick finishes stopping it).
+			if latest, err := LatestPass(ctx, q, u.ID); err != nil {
+				return nil, err
+			} else if latest != nil && latest.Ended(now) {
+				return &Refusal{Reason: ReasonSubscriptionRequired, Message: PassNeedsPlanMessage(latest, url), Detail: map[string]any{"reason": ReasonSubscriptionRequired}}, nil
+			}
+			return nil, nil
+		}
+		plan = pass.PlanInfo()
+		isPass = true
+	}
+	if !plan.SellsFleetMemory() {
+		if fleet, err := OnFleetHost(ctx, q, projectID); err != nil {
+			return nil, err
+		} else if fleet {
+			return g.HostedRefusal(plan.ID), nil
+		}
+		return nil, nil
+	}
+	return memoryRefusal(ctx, q, u.ID, plan, class, projectID, isPass, url)
 }

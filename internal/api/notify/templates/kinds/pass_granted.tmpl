@@ -1,0 +1,5 @@
+{{define "preheader"}}Active until {{.P.DateShort "ends_at"}}. No card, no charge when it ends.{{end}}
+{{define "heading"}}Your {{.P.Plan "plan"}} pass is active{{end}}
+{{define "body"}}Runs until {{.P.DateShort "ends_at"}}. No card, and we do not charge you when it ends.{{end}}
+{{define "link_label"}}Open projects{{end}}
+{{define "link_url"}}{{.Dashboard}}/projects{{end}}

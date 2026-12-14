@@ -33,6 +33,15 @@ If the page says **Payments are down**, Polar, the payment provider, failed to o
 
 Seven days free on Solo, Plus and Pro, once per email and card. The card is first charged on day eight. Cancel during the week and you pay nothing.
 
+## Trial passes
+
+An invite link (`/try/<code>`) gives you a hosted trial pass on Solo, Plus or Pro with no card.
+
+- You get the plan's memory, disk and burst limits.
+- Your machines on repose's servers stop at the plan's egress allowance, and you pay no overage.
+- When your pass ends, repose stops your machines on its servers with a snapshot, keeps the snapshots for 30 days and charges you nothing. Machines on your own hosts keep running while your 14-day Own hardware trial is available or running.
+- If you choose the same plan or a smaller one before your pass ends, billing starts on the pass's end date (at most 30 days later). If you choose a larger plan, or subscribe after your pass ends, billing starts that day.
+
 ## Your own hardware
 
 If the machines are yours, Linux x86 boxes or Mac minis, the Your own hardware plan is **$10 a month** for any number of hosts you own, with **14 days free and no card** first. [Your own hardware](/docs/own-hardware) has the rest.

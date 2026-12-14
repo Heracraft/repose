@@ -1,0 +1,658 @@
+import { describe, expect, it } from 'vitest';
+import {
+	assignThreadToGroup,
+	buildGroupsView,
+	buildRecentShelves,
+	compareThreads,
+	createGroup,
+	defaultSidebarOrgState,
+	findGroupForThread,
+	formatElapsedShort,
+	formatRepoBreadcrumb,
+	loadSidebarOrgState,
+	makeThreadKey,
+	markThreadVisited,
+	MAX_GROUPS,
+	MAX_MEMBERS_PER_GROUP,
+	MAX_VISITED_ENTRIES,
+	paginateThreads,
+	pruneStaleThreadKeys,
+	renameGroup,
+	resolveCollapsedAttention,
+	resolveFocusRecovery,
+	resolveSidebarKeyAction,
+	resolveThreadStatus,
+	saveSidebarOrgState,
+	setGroupCollapsed,
+	SETTLED_INITIAL_PAGE,
+	SETTLED_PAGE_STEP,
+	SIDEBAR_ORG_STORAGE_KEY,
+	sortThreadsForMode,
+	syncActiveThreadVisited,
+	syncThreadStatusMemory,
+	toggleGroupCollapsed,
+	toggleGroupPinned,
+	ungroupGroup,
+	type SidebarNavNode,
+	type StatusContext
+} from './sidebarOrg';
+import type { PendingApproval, ThreadSummary } from './types';
+
+function makeThread(overrides: Partial<ThreadSummary> & Pick<ThreadSummary, 'id'>): ThreadSummary {
+	return {
+		machine: 'kanali',
+		title: `Thread ${overrides.id}`,
+		agent: 'claude',
+		model: 'claude-sonnet-4-6',
+		worktree: '/home/dev/kanali',
+		branch: 'main',
+		access_mode: 'full',
+		bucket: 'ready',
+		status: 'idle',
+		pinned: false,
+		settled: false,
+		diff_additions: 0,
+		diff_deletions: 0,
+		turn_count: 1,
+		context_tokens: 0,
+		output_tokens: 0,
+		updated_at: '2026-12-14T06:00:00Z',
+		created_at: '2026-12-14T05:00:00Z',
+		...overrides
+	};
+}
+
+function makeApproval(overrides: Partial<PendingApproval> = {}): PendingApproval {
+	return {
+		id: 'apr-1',
+		machine: 'kanali',
+		thread_id: 't1',
+		kind: 'connector_grant',
+		connector: 'github',
+		scope: 'repo:read:org/repo',
+		reason: 'Read repo metadata',
+		status: 'pending',
+		created_at: '2026-12-14T06:00:00Z',
+		...overrides
+	};
+}
+
+function makeMemoryStorage(): Storage {
+	const map = new Map<string, string>();
+	return {
+		get length() {
+			return map.size;
+		},
+		clear() {
+			map.clear();
+		},
+		getItem(key: string) {
+			return map.get(key) ?? null;
+		},
+		key(index: number) {
+			return Array.from(map.keys())[index] ?? null;
+		},
+		removeItem(key: string) {
+			map.delete(key);
+		},
+		setItem(key: string, value: string) {
+			map.set(key, value);
+		}
+	};
+}
+
+describe('sidebarOrg status priority & receding', () => {
+	const baseNow = Date.parse('2026-12-14T06:10:00Z');
+
+	function ctx(overrides: Partial<StatusContext> = {}): StatusContext {
+		return {
+			nowMs: baseNow,
+			pendingApprovals: [],
+			visitedAt: {},
+			workingSince: {},
+			completedUnseenAt: {},
+			...overrides
+		};
+	}
+
+	it('ranks approval > input > failed > working > unread_done > idle', () => {
+		const t = makeThread({
+			id: 't1',
+			status: 'error',
+			bucket: 'needs_you',
+			updated_at: '2026-12-14T06:09:00Z'
+		});
+
+		const withApproval = resolveThreadStatus(
+			t,
+			ctx({ pendingApprovals: [makeApproval({ thread_id: 't1', machine: 'kanali' })] })
+		);
+		expect(withApproval.kind).toBe('approval');
+		expect(withApproval.recede).toBe('none');
+
+		const awaitingInput = resolveThreadStatus(
+			makeThread({ id: 't2', status: 'needs_you', bucket: 'needs_you', status_line: 'Plan ready' }),
+			ctx()
+		);
+		expect(awaitingInput.kind).toBe('input');
+		expect(awaitingInput.recede).toBe('none');
+
+		const failed = resolveThreadStatus(
+			makeThread({ id: 't3', status: 'error', updated_at: '2026-12-14T06:09:00Z' }),
+			ctx()
+		);
+		expect(failed.kind).toBe('failed');
+		expect(failed.recede).toBe('none');
+
+		const working = resolveThreadStatus(
+			makeThread({ id: 't4', status: 'working', bucket: 'active', updated_at: '2026-12-14T06:09:00Z' }),
+			ctx({ workingSince: { 'kanali:t4': baseNow - 75_000 } })
+		);
+		expect(working.kind).toBe('working');
+		expect(working.recede).toBe('subtle');
+		expect(working.elapsedLabel).toBe('1m');
+
+		const unreadDone = resolveThreadStatus(
+			makeThread({ id: 't5', status: 'idle', turn_count: 2, updated_at: '2026-12-14T06:09:00Z' }),
+			ctx({ visitedAt: { 'kanali:t5': Date.parse('2026-12-14T06:05:00Z') } })
+		);
+		expect(unreadDone.kind).toBe('unread_done');
+		expect(unreadDone.recede).toBe('none');
+
+		const idle = resolveThreadStatus(
+			makeThread({ id: 't6', status: 'idle', turn_count: 2, updated_at: '2026-12-14T06:05:00Z' }),
+			ctx({ visitedAt: { 'kanali:t6': Date.parse('2026-12-14T06:06:00Z') } })
+		);
+		expect(idle.kind).toBe('idle');
+		expect(idle.recede).toBe('muted');
+		expect(idle.relativeLabel).toBe('5m');
+	});
+
+	it('clears unseen failed and unread_done states once visited', () => {
+		const errThread = makeThread({
+			id: 'err1',
+			status: 'error',
+			updated_at: '2026-12-14T06:08:00Z'
+		});
+		let state = defaultSidebarOrgState();
+
+		expect(
+			resolveThreadStatus(errThread, ctx({ visitedAt: state.visitedAt })).kind
+		).toBe('failed');
+
+		state = markThreadVisited(state, makeThreadKey('kanali', 'err1'), baseNow, errThread.updated_at);
+		expect(
+			resolveThreadStatus(errThread, ctx({ visitedAt: state.visitedAt })).kind
+		).toBe('idle');
+
+		// Transition working -> idle while not active marks unread_done until visited.
+		const workThread = makeThread({ id: 'w1', status: 'working', updated_at: '2026-12-14T06:08:00Z' });
+		state = syncThreadStatusMemory(state, [workThread], baseNow - 30_000, 'kanali:other');
+		expect(state.workingSince['kanali:w1']).toBeDefined();
+
+		const doneThread = makeThread({ id: 'w1', status: 'idle', updated_at: '2026-12-14T06:09:30Z' });
+		state = syncThreadStatusMemory(state, [doneThread], baseNow, 'kanali:other');
+		expect(
+			resolveThreadStatus(
+				doneThread,
+				ctx({
+					visitedAt: state.visitedAt,
+					workingSince: state.workingSince,
+					completedUnseenAt: state.completedUnseenAt
+				})
+			).kind
+		).toBe('unread_done');
+
+		state = markThreadVisited(state, 'kanali:w1', baseNow + 1000, doneThread.updated_at);
+		expect(
+			resolveThreadStatus(
+				doneThread,
+				ctx({
+					visitedAt: state.visitedAt,
+					workingSince: state.workingSince,
+					completedUnseenAt: state.completedUnseenAt
+				})
+			).kind
+		).toBe('idle');
+	});
+
+	it('bubbles highest-priority hidden attention onto collapsed headers', () => {
+		const threads = [
+			makeThread({ id: 'idle1', status: 'idle' }),
+			makeThread({ id: 'work1', status: 'working', bucket: 'active' }),
+			makeThread({ id: 'fail1', status: 'error' })
+		];
+		const attn = resolveCollapsedAttention(threads, ctx());
+		expect(attn?.kind).toBe('failed');
+		expect(attn?.count).toBe(2);
+
+		const withApproval = resolveCollapsedAttention(
+			threads,
+			ctx({ pendingApprovals: [makeApproval({ thread_id: 'idle1' })] })
+		);
+		expect(withApproval?.kind).toBe('approval');
+		expect(withApproval?.count).toBe(3);
+
+		const allIdle = resolveCollapsedAttention([makeThread({ id: 'idle2' })], ctx());
+		expect(allIdle).toBeNull();
+	});
+
+	it('formats elapsed working timers cleanly', () => {
+		expect(formatElapsedShort(10_000, 10_000)).toBe('0s');
+		expect(formatElapsedShort(10_000, 52_000)).toBe('42s');
+		expect(formatElapsedShort(10_000, 10_000 + 185_000)).toBe('3m');
+		expect(formatElapsedShort(10_000, 10_000 + 7200_000)).toBe('2h');
+
+		const recent = resolveThreadStatus(
+			makeThread({ id: 't-now', status: 'idle', updated_at: '2026-12-14T06:09:12Z' }),
+			ctx()
+		);
+		expect(recent.relativeLabel).toBe('now');
+	});
+});
+
+describe('sidebarOrg custom groups CRUD, persistence & stale pruning', () => {
+	it('creates, renames, pins, collapses, assigns, moves, and ungroups cleanly', () => {
+		let state = defaultSidebarOrgState();
+		const res1 = createGroup(state, '  Billing   rewrite ', ['kanali:t1', 'kanali:t2'], 1000);
+		expect(res1.group?.name).toBe('Billing rewrite');
+		expect(res1.group?.threadKeys).toEqual(['kanali:t1', 'kanali:t2']);
+		state = res1.state;
+
+		const res2 = createGroup(state, 'Mobile polish', ['kanali:t2'], 2000);
+		state = res2.state;
+		// Single-group membership: moving t2 on create removes it from the earlier group.
+		expect(findGroupForThread(state.groups, 'kanali:t2')?.id).toBe(res2.group!.id);
+		expect(findGroupForThread(state.groups, 'kanali:t1')?.id).toBe(res1.group!.id);
+
+		state = renameGroup(state, res1.group!.id, 'Billing v2', 3000);
+		expect(state.groups.find((g) => g.id === res1.group!.id)?.name).toBe('Billing v2');
+
+		state = toggleGroupPinned(state, res1.group!.id, 4000);
+		expect(state.groups.find((g) => g.id === res1.group!.id)?.pinned).toBe(true);
+
+		state = toggleGroupCollapsed(state, res1.group!.id);
+		expect(state.groups.find((g) => g.id === res1.group!.id)?.collapsed).toBe(true);
+
+		state = assignThreadToGroup(state, 'kanali:t1', null, 5000);
+		expect(findGroupForThread(state.groups, 'kanali:t1')).toBeUndefined();
+
+		state = ungroupGroup(state, res2.group!.id);
+		expect(state.groups.map((g) => g.id)).toEqual([res1.group!.id]);
+	});
+
+	it('persists bounded state and recovers safely from corrupt JSON', () => {
+		const storage = makeMemoryStorage();
+		let state = defaultSidebarOrgState();
+		state.sortMode = 'created_at';
+		state.showWorkingShelf = true;
+
+		for (let i = 0; i < MAX_GROUPS + 10; i++) {
+			state = createGroup(state, `Group ${i}`, [], 1000 + i).state;
+		}
+		expect(state.groups.length).toBe(MAX_GROUPS);
+
+		for (let i = 0; i < MAX_VISITED_ENTRIES + 50; i++) {
+			state.visitedAt[`m:t${i}`] = i;
+		}
+		saveSidebarOrgState(state, storage);
+
+		const loaded = loadSidebarOrgState(storage);
+		expect(loaded.sortMode).toBe('created_at');
+		expect(loaded.showWorkingShelf).toBe(true);
+		expect(loaded.groups.length).toBe(MAX_GROUPS);
+		expect(Object.keys(loaded.visitedAt).length).toBe(MAX_VISITED_ENTRIES);
+
+		storage.setItem(SIDEBAR_ORG_STORAGE_KEY, '{corrupt json');
+		expect(loadSidebarOrgState(storage)).toEqual(defaultSidebarOrgState());
+	});
+
+	it('prunes stale thread keys while respecting loadedMachines scope', () => {
+		let state = defaultSidebarOrgState();
+		const { state: next, group } = createGroup(
+			state,
+			'Mixed',
+			['kanali:live', 'kanali:deleted', 'resting-box:cached'],
+			1000
+		);
+		state = next;
+		state.visitedAt = {
+			'kanali:live': 10,
+			'kanali:deleted': 20,
+			'resting-box:cached': 30
+		};
+
+		// Only kanali is loaded: resting-box key stays intact, kanali:deleted is pruned.
+		const scoped = pruneStaleThreadKeys(state, new Set(['kanali:live']), new Set(['kanali']));
+		expect(scoped.groups.find((g) => g.id === group!.id)?.threadKeys).toEqual([
+			'kanali:live',
+			'resting-box:cached'
+		]);
+		expect(scoped.visitedAt['kanali:deleted']).toBeUndefined();
+		expect(scoped.visitedAt['resting-box:cached']).toBe(30);
+
+		// Full prune removes everything not in liveThreadKeys.
+		const full = pruneStaleThreadKeys(state, new Set(['kanali:live']));
+		expect(full.groups.find((g) => g.id === group!.id)?.threadKeys).toEqual(['kanali:live']);
+		expect(full.visitedAt['resting-box:cached']).toBeUndefined();
+	});
+});
+
+describe('sidebarOrg sorting, grouping modes & pagination', () => {
+	const nowMs = Date.parse('2026-12-14T07:00:00Z');
+	const statusCtx: StatusContext = {
+		nowMs,
+		pendingApprovals: [],
+		visitedAt: {},
+		workingSince: {}
+	};
+
+	it('sorts by updated_at or created_at while keeping pinned threads anchored on top', () => {
+		const a = makeThread({
+			id: 'a',
+			pinned: false,
+			updated_at: '2026-12-14T06:50:00Z',
+			created_at: '2026-12-14T01:00:00Z'
+		});
+		const b = makeThread({
+			id: 'b',
+			pinned: false,
+			updated_at: '2026-12-14T06:10:00Z',
+			created_at: '2026-12-14T06:00:00Z'
+		});
+		const c = makeThread({
+			id: 'c',
+			pinned: true,
+			updated_at: '2026-12-14T05:00:00Z',
+			created_at: '2026-12-14T02:00:00Z'
+		});
+
+		expect(sortThreadsForMode([a, b, c], 'updated_at').map((t) => t.id)).toEqual(['c', 'a', 'b']);
+		expect(sortThreadsForMode([a, b, c], 'created_at').map((t) => t.id)).toEqual(['c', 'b', 'a']);
+		expect(compareThreads(c, a, 'updated_at')).toBeLessThan(0);
+	});
+
+	it('builds Groups mode sections with pinned groups first, attention bubbling, and ungrouped fallback', () => {
+		let state = defaultSidebarOrgState();
+		const g1 = createGroup(state, 'Payments', ['kanali:t1'], 1000);
+		state = g1.state;
+		const g2 = createGroup(state, 'Auth', ['kanali:t2'], 2000);
+		state = g2.state;
+		state = toggleGroupPinned(state, g1.group!.id, 3000);
+
+		const threads = [
+			makeThread({ id: 't1', status: 'error', title: 'Fix webhook retries' }),
+			makeThread({ id: 't2', status: 'idle', title: 'PKCE callback' }),
+			makeThread({ id: 't3', status: 'idle', title: 'Standalone note' })
+		];
+
+		const view = buildGroupsView(state.groups, threads, 'updated_at', '', statusCtx);
+		expect(view.sections.map((s) => s.group.name)).toEqual(['Payments', 'Auth']);
+		expect(view.sections[0].attention?.kind).toBe('failed');
+		expect(view.sections[1].attention).toBeNull();
+		expect(view.ungrouped.map((t) => t.id)).toEqual(['t3']);
+
+		// Filtering by group name keeps matching group members.
+		const filtered = buildGroupsView(state.groups, threads, 'updated_at', 'payments', statusCtx);
+		expect(filtered.sections.map((s) => s.group.name)).toEqual(['Payments']);
+		expect(filtered.ungrouped).toEqual([]);
+	});
+
+	it('builds Most recent shelves (Pinned, Active, optional Working, Settled)', () => {
+		const threads = [
+			makeThread({ id: 'pin1', pinned: true, status: 'idle' }),
+			makeThread({ id: 'act1', status: 'idle' }),
+			makeThread({ id: 'wrk1', status: 'working', bucket: 'active' }),
+			makeThread({ id: 'done1', settled: true, bucket: 'settled' })
+		];
+
+		const withoutWorkingShelf = buildRecentShelves(threads, 'updated_at', false, '', statusCtx);
+		expect(withoutWorkingShelf.pinned.map((t) => t.id)).toEqual(['pin1']);
+		expect(withoutWorkingShelf.active.map((t) => t.id)).toEqual(['act1', 'wrk1']);
+		expect(withoutWorkingShelf.working).toEqual([]);
+		expect(withoutWorkingShelf.settled.map((t) => t.id)).toEqual(['done1']);
+
+		const withWorkingShelf = buildRecentShelves(threads, 'updated_at', true, '', statusCtx);
+		expect(withWorkingShelf.working.map((t) => t.id)).toEqual(['wrk1']);
+		expect(withWorkingShelf.active.map((t) => t.id)).toEqual(['act1']);
+	});
+
+	it('paginates settled shelf 10 + 25 and always renders the active route thread', () => {
+		const settled = Array.from({ length: 40 }, (_, i) =>
+			makeThread({
+				id: `s${i}`,
+				settled: true,
+				bucket: 'settled',
+				updated_at: new Date(nowMs - i * 60_000).toISOString()
+			})
+		);
+
+		const page1 = paginateThreads(settled, SETTLED_INITIAL_PAGE, 'kanali:s32');
+		expect(page1.visible.length).toBe(11);
+		expect(page1.visible.some((t) => t.id === 's32')).toBe(true);
+		expect(page1.remaining).toBe(29);
+		expect(page1.nextIncrement).toBe(SETTLED_PAGE_STEP);
+
+		const page2 = paginateThreads(settled, SETTLED_INITIAL_PAGE + SETTLED_PAGE_STEP, 'kanali:s32');
+		expect(page2.visible.length).toBe(35);
+		expect(page2.remaining).toBe(5);
+		expect(page2.nextIncrement).toBe(5);
+	});
+
+	it('formats repo breadcrumbs concisely', () => {
+		expect(formatRepoBreadcrumb('/home/dev/kanali-ws-sidebar-ux-9/')).toBe('~/kanali-ws-sidebar-ux-9');
+		expect(formatRepoBreadcrumb('/Users/alex/src/app')).toBe('~/src/app');
+		expect(formatRepoBreadcrumb('/srv/work/repo')).toBe('/srv/work/repo');
+	});
+});
+
+describe('sidebarOrg keyboard tree traversal & focus recovery', () => {
+	const nodes: SidebarNavNode[] = [
+		{ id: 'machine:a', kind: 'machine-header', expandable: true, expanded: true },
+		{ id: 'thread:a:t1', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t1' },
+		{ id: 'thread:a:t2', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t2' },
+		{ id: 'machine:b', kind: 'machine-header', expandable: true, expanded: false }
+	];
+
+	it('handles ArrowUp, ArrowDown, Home, End, ArrowLeft, ArrowRight, Enter, Space, and F2', () => {
+		expect(resolveSidebarKeyAction(nodes, null, 'ArrowDown')).toEqual({
+			type: 'focus',
+			nodeId: 'machine:a'
+		});
+		expect(resolveSidebarKeyAction(nodes, 'machine:a', 'ArrowDown')).toEqual({
+			type: 'focus',
+			nodeId: 'thread:a:t1'
+		});
+		expect(resolveSidebarKeyAction(nodes, 'thread:a:t1', 'ArrowUp')).toEqual({
+			type: 'focus',
+			nodeId: 'machine:a'
+		});
+		expect(resolveSidebarKeyAction(nodes, 'thread:a:t2', 'Home')).toEqual({
+			type: 'focus',
+			nodeId: 'machine:a'
+		});
+		expect(resolveSidebarKeyAction(nodes, 'machine:a', 'End')).toEqual({
+			type: 'focus',
+			nodeId: 'machine:b'
+		});
+
+		// Expand / collapse & jump to parent header
+		expect(resolveSidebarKeyAction(nodes, 'machine:b', 'ArrowRight')).toEqual({
+			type: 'expand',
+			nodeId: 'machine:b'
+		});
+		expect(resolveSidebarKeyAction(nodes, 'machine:a', 'ArrowRight')).toEqual({
+			type: 'focus',
+			nodeId: 'thread:a:t1'
+		});
+		expect(resolveSidebarKeyAction(nodes, 'machine:a', 'ArrowLeft')).toEqual({
+			type: 'collapse',
+			nodeId: 'machine:a'
+		});
+		expect(resolveSidebarKeyAction(nodes, 'thread:a:t2', 'ArrowLeft')).toEqual({
+			type: 'focus',
+			nodeId: 'machine:a'
+		});
+
+		// Open & inline rename
+		expect(resolveSidebarKeyAction(nodes, 'thread:a:t1', 'Enter')).toEqual({
+			type: 'open',
+			nodeId: 'thread:a:t1'
+		});
+		expect(resolveSidebarKeyAction(nodes, 'thread:a:t1', ' ')).toEqual({
+			type: 'open',
+			nodeId: 'thread:a:t1'
+		});
+		expect(resolveSidebarKeyAction(nodes, 'thread:a:t1', 'F2')).toEqual({
+			type: 'rename',
+			nodeId: 'thread:a:t1',
+			threadKey: 'a:t1'
+		});
+	});
+
+	it('recovers focus when a focused row moves shelves or disappears', () => {
+		const movedNodes: SidebarNavNode[] = [
+			{ id: 'thread:a:t1', kind: 'thread', parentId: 'shelf:pinned', threadKey: 'a:t1' },
+			{ id: 'machine:a', kind: 'machine-header', expandable: true, expanded: true },
+			{ id: 'thread:a:t2', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t2' }
+		];
+		expect(resolveFocusRecovery(nodes, movedNodes, 'thread:a:t1')).toBe('thread:a:t1');
+
+		const removedNodes: SidebarNavNode[] = [
+			{ id: 'machine:a', kind: 'machine-header', expandable: true, expanded: true },
+			{ id: 'thread:a:t2', kind: 'thread', parentId: 'machine:a', threadKey: 'a:t2' }
+		];
+		expect(resolveFocusRecovery(nodes, removedNodes, 'thread:a:t1')).toBe('thread:a:t2');
+
+		const collapsedParent: SidebarNavNode[] = [
+			{ id: 'machine:a', kind: 'machine-header', expandable: true, expanded: false }
+		];
+		expect(resolveFocusRecovery(nodes, collapsedParent, 'thread:a:t2')).toBe('machine:a');
+	});
+});
+
+describe('sidebarOrg adversarial review regressions (P1 & P2)', () => {
+	const baseNow = Date.parse('2026-12-14T06:10:00Z');
+
+	it('P1-1: syncActiveThreadVisited is a strict no-op on subsequent ticks with no change', () => {
+		let state = defaultSidebarOrgState();
+		const updatedAt = '2026-12-14T06:05:00Z';
+
+		// First activation records visit.
+		state = syncActiveThreadVisited(state, 'kanali:t1', updatedAt, true, baseNow);
+		expect(state.visitedAt['kanali:t1']).toBe(baseNow);
+
+		// Subsequent 1s ticks with same activeKey and no newer updated_at return the exact same object reference.
+		const next1 = syncActiveThreadVisited(state, 'kanali:t1', updatedAt, false, baseNow + 1000);
+		expect(next1).toBe(state);
+		const next2 = syncActiveThreadVisited(state, 'kanali:t1', updatedAt, false, baseNow + 60_000);
+		expect(next2).toBe(state);
+
+		// Advancing updated_at past visitedAt records a new visit.
+		const newerIso = '2026-12-14T06:12:00Z';
+		const next3 = syncActiveThreadVisited(state, 'kanali:t1', newerIso, false, baseNow + 120_000);
+		expect(next3).not.toBe(state);
+		expect(next3.visitedAt['kanali:t1']).toBe(baseNow + 120_000);
+
+		// Having an unseen completion flag also triggers a visit and clears completedUnseenAt.
+		const withUnseen = { ...next3, completedUnseenAt: { 'kanali:t1': baseNow + 121_000 } };
+		const cleared = syncActiveThreadVisited(
+			withUnseen,
+			'kanali:t1',
+			newerIso,
+			false,
+			baseNow + 122_000
+		);
+		expect(cleared.completedUnseenAt['kanali:t1']).toBeUndefined();
+	});
+
+	it('P1-2: pruneStaleThreadKeys scoped to queriedMachines preserves unqueried >6th/unreachable running machines', () => {
+		let state = defaultSidebarOrgState();
+		const created = createGroup(
+			state,
+			'Cross-machine',
+			['m1:live', 'm1:deleted', 'm7:unqueried-7th', 'm-err:unreachable'],
+			1000
+		);
+		state = created.state;
+
+		// Only m1 succeeded in live /threads fetch; m7 (>6th) and m-err (errored) were not queried.
+		const pruned = pruneStaleThreadKeys(state, new Set(['m1:live']), new Set(['m1']));
+		expect(pruned.groups[0].threadKeys).toEqual([
+			'm1:live',
+			'm7:unqueried-7th',
+			'm-err:unreachable'
+		]);
+	});
+
+	it('P2-8: loadSidebarOrgState/saveSidebarOrgState tolerate SecurityError on window.localStorage', () => {
+		const originalDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+		Object.defineProperty(globalThis, 'window', {
+			configurable: true,
+			value: {
+				get localStorage() {
+					throw new DOMException('Blocked by privacy policy', 'SecurityError');
+				}
+			}
+		});
+		try {
+			expect(loadSidebarOrgState()).toEqual(defaultSidebarOrgState());
+			expect(() => saveSidebarOrgState(defaultSidebarOrgState())).not.toThrow();
+		} finally {
+			if (originalDesc) {
+				Object.defineProperty(globalThis, 'window', originalDesc);
+			} else {
+				delete (globalThis as Record<string, unknown>).window;
+			}
+		}
+	});
+
+	it('P2-9: resolveCollapsedAttention counts extraPendingApprovals even when a thread already needs approval', () => {
+		const threads = [makeThread({ id: 't1', status: 'needs_you', bucket: 'needs_you' })];
+		const attn = resolveCollapsedAttention(
+			threads,
+			{
+				nowMs: baseNow,
+				pendingApprovals: [makeApproval({ thread_id: 't1', machine: 'kanali' })],
+				visitedAt: {},
+				workingSince: {}
+			},
+			2
+		);
+		expect(attn?.kind).toBe('approval');
+		expect(attn?.count).toBe(3);
+	});
+
+	it('P2-10: assignThreadToGroup checks target capacity before removing from previous group', () => {
+		let state = defaultSidebarOrgState();
+		const fullKeys = Array.from({ length: MAX_MEMBERS_PER_GROUP }, (_, i) => `m:full-${i}`);
+		const fullGrp = createGroup(state, 'Full Group', fullKeys, 1000);
+		state = fullGrp.state;
+		const srcGrp = createGroup(state, 'Source Group', ['m:mover'], 2000);
+		state = srcGrp.state;
+
+		const attempted = assignThreadToGroup(state, 'm:mover', fullGrp.group!.id, 3000);
+		expect(attempted).toBe(state);
+		expect(findGroupForThread(attempted.groups, 'm:mover')?.id).toBe(srcGrp.group!.id);
+
+		// Missing target group also preserves previous membership.
+		const missing = assignThreadToGroup(state, 'm:mover', 'grp-does-not-exist', 4000);
+		expect(missing).toBe(state);
+		expect(findGroupForThread(missing.groups, 'm:mover')?.id).toBe(srcGrp.group!.id);
+	});
+
+	it('P2-13: setGroupCollapsed is idempotent for ArrowRight/ArrowLeft', () => {
+		let state = defaultSidebarOrgState();
+		const grp = createGroup(state, 'Idempotent', ['kanali:t1'], 1000);
+		state = grp.state;
+		const gid = grp.group!.id;
+
+		const collapsed1 = setGroupCollapsed(state, gid, true);
+		expect(collapsed1.groups[0].collapsed).toBe(true);
+		expect(setGroupCollapsed(collapsed1, gid, true)).toBe(collapsed1);
+
+		const expanded1 = setGroupCollapsed(collapsed1, gid, false);
+		expect(expanded1.groups[0].collapsed).toBe(false);
+		expect(setGroupCollapsed(expanded1, gid, false)).toBe(expanded1);
+	});
+});

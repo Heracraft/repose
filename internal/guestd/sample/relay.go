@@ -37,6 +37,14 @@ type RelayAgent struct {
 	// Window is the tmux window or herdr key, "" for an agent with no
 	// terminal.
 	Window string
+	// WindowID is tmux's immutable window id ("@N", I-2089), "" for herdr
+	// or an agent with no terminal. The relay keys session state and budgets
+	// on it so `tmux rename-window` never resets them (ENG-319).
+	WindowID string
+	// PanePID is tmux's pane_pid for the window's pane, 0 for herdr or an
+	// agent with no terminal. Used as a fallback caller-ownership anchor
+	// before the watcher has resolved Proc (ENG-318).
+	PanePID int
 	// Terminal is "tmux", "herdr" or "none".
 	Terminal string
 	State    string
@@ -74,6 +82,7 @@ func (w *Watcher) RelayAgents() []RelayAgent {
 		}
 		p := w.windowProc(name, ws)
 		a := RelayAgent{Proc: ws.agentID, ID: p.GetAgentId(), Agent: ws.agent, Window: name,
+			WindowID: ws.windowID, PanePID: ws.panePID,
 			Terminal: multiplexer.Tmux, State: ws.state, Reach: ReachTyped, Trigger: runs[name],
 			SessionID: w.hooks[name].Session, Pane: ws.paneID, InMode: ws.inMode}
 		if ws.source == multiplexer.Herdr {

@@ -133,9 +133,18 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 	if err != nil {
 		return nil, err
 	}
+	var pass *UserPass
+	if sub == nil && u.BillingStatus != "exempt" {
+		pass, err = LatestPass(ctx, s.pool, u.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var period Period
 	if sub != nil {
 		period = sub.Period(now)
+	} else if pass != nil && pass.Active(now) {
+		period = pass.Period()
 	} else {
 		period = Period{Start: now.AddDate(0, 0, -30), End: now}
 	}
@@ -146,14 +155,21 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 	// a nil subscription answers Solo (PlanOrSolo), and the dashboard
 	// measured a billing-exempt account against Solo's 8, 100 and 250,
 	// said it was over and that creating was refused, then created
-	// (DECISIONS I-1396).
+	// (DECISIONS I-1396). An active hosted pass (I-2111) uses its plan's
+	// real limits with zero overage_cents (passes hard-stop at 1x egress).
 	var plan Plan
 	if sub != nil {
 		plan = sub.PlanFor(period.Start)
+	} else if pass != nil && pass.Active(now) {
+		plan = pass.PlanInfo()
 	}
 	usage, err := LoadUsage(ctx, s.pool, u.ID, plan, period)
 	if err != nil {
 		return nil, err
+	}
+	if sub == nil && pass != nil && pass.Active(now) {
+		usage.OverageGB = 0
+		usage.OverageCents = 0
 	}
 	count, err := s.seats.Count(ctx)
 	if err != nil {
@@ -204,6 +220,8 @@ func (s *Service) Overview(ctx context.Context, u *store.User) (map[string]any, 
 		// The Own hardware trial (I-1814): 14 days, no card, once per
 		// account. Not a plan row: it has no product and no checkout.
 		"own_trial": OwnTrialOf(u).JSON(),
+		// Hosted trial pass (I-2111): active or most recently ended pass, or null.
+		"pass": pass.JSON(now),
 	}
 	return out, nil
 }
@@ -325,8 +343,13 @@ func (s *Service) Checkout(ctx context.Context, u *store.User, planID, customerI
 		}
 	}
 	billingURL := s.cfg.BillingURL()
+	now := s.Now()
+	noTrial, trialDays, err := s.checkoutTrial(ctx, u, plan, now)
+	if err != nil {
+		return "", err
+	}
 	co, err := s.polar.CreateCheckout(ctx, CheckoutRequest{ProductID: s.cfg.PlanProduct(plan.ID), UserID: u.ID, Email: *u.Email, DiscountID: discount,
-		CustomerIP: customerIP, SuccessURL: billingURL + "?checkout=done", ReturnURL: billingURL, NoTrial: plan.TrialDays == 0, TrialDays: trialLeft(u, plan, time.Now())})
+		CustomerIP: customerIP, SuccessURL: billingURL + "?checkout=done", ReturnURL: billingURL, NoTrial: noTrial, TrialDays: trialDays})
 	if err != nil {
 		return "", fmt.Errorf("create the checkout: %w: %w", ErrPaymentsDown, err)
 	}
@@ -566,6 +589,10 @@ func (s *Service) Invoices(ctx context.Context, u *store.User) ([]map[string]any
 // period is charged either way. A user without a subscription has
 // nothing to do here.
 func (s *Service) CloseAccount(ctx context.Context, userID uuid.UUID) error {
+	now := s.Now().UTC()
+	if _, err := CloseOpenPasses(ctx, s.pool, userID, now); err != nil {
+		return err
+	}
 	sub, err := LiveSubscription(ctx, s.pool, userID)
 	if err != nil {
 		return err
@@ -584,7 +611,6 @@ func (s *Service) CloseAccount(ctx context.Context, userID uuid.UUID) error {
 		}
 		owed = c != nil && c.Cents > 0
 	}
-	now := s.Now().UTC()
 	if owed {
 		ps, err := s.polar.SetCancelAtPeriodEnd(ctx, sub.ID, true)
 		if err != nil && !endedAtPolar(err) {
@@ -615,6 +641,32 @@ func (s *Service) CloseAccount(ctx context.Context, userID uuid.UUID) error {
 func endedAtPolar(err error) bool {
 	var pe *PolarError
 	return errors.As(err, &pe) && (pe.Status == 404 || pe.Type == "AlreadyCanceledSubscription")
+}
+
+// checkoutTrial decides Polar's trial flags for a new checkout:
+//   - Own hardware: NoTrial always; if the Own hardware trial is running,
+//     carry its remaining whole days (I-1814, cr-free P2-3).
+//   - Hosted plans: if an active hosted pass is running, carry its remaining
+//     whole days so converting early keeps the pass's days; if the account
+//     already had a hosted pass that ended, skip the extra Polar free week
+//     (NoTrial = true); otherwise use the Polar product's own trial (I-2112).
+func (s *Service) checkoutTrial(ctx context.Context, u *store.User, plan Plan, now time.Time) (noTrial bool, trialDays int, err error) {
+	if plan.OwnHardware() {
+		return plan.TrialDays == 0, trialLeft(u, plan, now), nil
+	}
+	pass, err := LatestPass(ctx, s.pool, u.ID)
+	if err != nil {
+		return false, 0, err
+	}
+	if pass != nil {
+		// Carry remaining days only onto the same or smaller hosted tier
+		// (capped at 30 days) so a Solo pass cannot become 60 free days of Pro.
+		if left := pass.DaysLeft(now); left > 0 && plan.Seats <= pass.Seats {
+			return true, min(left, 30), nil
+		}
+		return true, 0, nil
+	}
+	return plan.TrialDays == 0, 0, nil
 }
 
 // trialLeft is the whole days, rounded up, left of u's Own hardware trial

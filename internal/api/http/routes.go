@@ -41,6 +41,7 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "GET /v1/me/connectors/{name}/setup", a(s.getConnectorSetup))
 	s.route(m, "GET /v1/connectors/github/install-url", a(s.getGitHubInstallURL))
 	s.route(m, "POST /v1/connectors/github/setup", a(s.postGitHubSetup))
+	s.route(m, "GET /v1/connectors/github/repos", a(s.getGitHubRepos))
 	s.route(m, "GET /v1/projects/{id}/connectors", a(s.listProjectConnectors))
 	s.route(m, "GET /v1/projects/{id}/connector-grants", a(s.listProjectConnectorGrants))
 	s.route(m, "POST /v1/projects/{id}/connector-grants", a(s.createProjectConnectorGrant))
@@ -158,6 +159,10 @@ func (s *Server) registerUserRoutes() {
 	s.route(m, "POST /v1/billing/resume", a(s.billingResume))
 	s.route(m, "POST /v1/billing/portal", a(s.billingPortal))
 	s.route(m, "GET /v1/billing/invoices", a(s.billingInvoices))
+	// Hosted trial passes (DECISIONS I-2111, I-2112): public preview and
+	// authenticated redemption.
+	s.route(m, "GET /v1/public/passes/{code}", s.publicPass)
+	s.route(m, "POST /v1/billing/passes/redeem", a(s.limited(s.passRedeem, s.billingRedeemPass)))
 	// The seats waitlist (DECISIONS I-290); /public/seats is the landing
 	// page's count and needs no token.
 	s.route(m, "POST /v1/billing/waitlist", a(s.billingWaitlist))

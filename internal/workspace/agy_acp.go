@@ -159,13 +159,17 @@ type agyACPProcess struct {
 
 	nextID atomic.Int64
 
-	mu       sync.Mutex
-	closed   bool
-	pending  map[string]chan acpRPCMessage
-	sinks    map[string]*acpTurnSink
-	loaded   map[string]bool // sessionIDs already created/loaded on this process
-	deadCh   chan struct{}
-	closeErr error
+	mu         sync.Mutex
+	closed     bool
+	pending    map[string]chan acpRPCMessage
+	sinks      map[string]*acpTurnSink
+	loaded     map[string]bool              // sessionIDs already created/loaded on this process
+	configOpts map[string][]acpConfigOption // cached config options per loaded sessionID
+	canResume  bool                         // server advertised sessionCapabilities.resume
+	canFork    bool                         // server advertised sessionCapabilities.fork
+	canClose   bool                         // server advertised sessionCapabilities.close
+	deadCh     chan struct{}
+	closeErr   error
 }
 
 // agyACPManager owns shared ACP stdio server process(es) per agent on a
@@ -265,6 +269,46 @@ func (m *agyACPManager) sessionMutex(key string) *sync.Mutex {
 	lk := &sync.Mutex{}
 	m.sessLocks[key] = lk
 	return lk
+}
+
+// ForgetThread cleans up per-thread lock entries and closes any loaded ACP
+// session so deleted or pruned threads do not leak memory over long runs.
+func (m *agyACPManager) ForgetThread(key, sessionID string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	delete(m.sessLocks, key)
+	procs := []*agyACPProcess{m.proc, m.supervisedProc}
+	m.mu.Unlock()
+	if sessionID == "" {
+		return
+	}
+	for _, p := range procs {
+		if p != nil {
+			p.evictSession(sessionID)
+		}
+	}
+}
+
+func (p *agyACPProcess) evictSession(sessionID string) {
+	if p == nil || sessionID == "" {
+		return
+	}
+	p.mu.Lock()
+	wasLoaded := p.loaded[sessionID]
+	delete(p.loaded, sessionID)
+	delete(p.configOpts, sessionID)
+	canClose := p.canClose
+	alive := !p.closed
+	p.mu.Unlock()
+	if wasLoaded && canClose && alive {
+		go func() {
+			cCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = p.call(cCtx, "session/close", map[string]any{"sessionId": sessionID}, nil)
+		}()
+	}
 }
 
 func (m *agyACPManager) Close() {
@@ -448,14 +492,15 @@ func startACPProcess(ctx context.Context, binPath string, args []string, homeDir
 		pid = cmd.Process.Pid
 	}
 	p := &agyACPProcess{
-		cmd:     cmd,
-		pid:     pid,
-		stdin:   stdinPipe,
-		stderr:  stderrBuf,
-		pending: make(map[string]chan acpRPCMessage),
-		sinks:   make(map[string]*acpTurnSink),
-		loaded:  make(map[string]bool),
-		deadCh:  make(chan struct{}),
+		cmd:        cmd,
+		pid:        pid,
+		stdin:      stdinPipe,
+		stderr:     stderrBuf,
+		pending:    make(map[string]chan acpRPCMessage),
+		sinks:      make(map[string]*acpTurnSink),
+		loaded:     make(map[string]bool),
+		configOpts: make(map[string][]acpConfigOption),
+		deadCh:     make(chan struct{}),
 	}
 
 	go p.readLoop(stdoutR)
@@ -465,7 +510,11 @@ func startACPProcess(ctx context.Context, binPath string, args []string, homeDir
 	defer cancel()
 
 	var initResp struct {
-		ProtocolVersion int `json:"protocolVersion"`
+		ProtocolVersion   int `json:"protocolVersion"`
+		AgentCapabilities struct {
+			SessionCapabilities    map[string]any `json:"sessionCapabilities"`
+			SessionCapabilitiesSnk map[string]any `json:"session_capabilities"`
+		} `json:"agentCapabilities"`
 	}
 	if err := p.call(initCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
@@ -480,6 +529,19 @@ func startACPProcess(ctx context.Context, binPath string, args []string, homeDir
 			return nil, ctx.Err()
 		}
 		return nil, fmt.Errorf("%w: %v", errACPUnsupported, err)
+	}
+	sessCaps := initResp.AgentCapabilities.SessionCapabilities
+	if len(sessCaps) == 0 {
+		sessCaps = initResp.AgentCapabilities.SessionCapabilitiesSnk
+	}
+	if _, ok := sessCaps["resume"]; ok {
+		p.canResume = true
+	}
+	if _, ok := sessCaps["fork"]; ok {
+		p.canFork = true
+	}
+	if _, ok := sessCaps["close"]; ok {
+		p.canClose = true
 	}
 	return p, nil
 }
@@ -537,21 +599,27 @@ func (p *agyACPProcess) markDead(err error) {
 }
 
 func (p *agyACPProcess) shutdown() {
-	p.writeMu.Lock()
-	if p.stdin != nil {
-		_ = p.stdin.Close()
-	}
-	p.writeMu.Unlock()
-
+	// Signal the child process group BEFORE locking writeMu to close stdin so a
+	// blocked >64 KiB write(2) on a stalled child wakes with EPIPE immediately
+	// instead of deadlocking shutdown.
 	if p.pid > 0 {
 		_ = syscall.Kill(-p.pid, syscall.SIGTERM)
 		select {
 		case <-p.deadCh:
 		case <-time.After(1500 * time.Millisecond):
 			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
+			select {
+			case <-p.deadCh:
+			case <-time.After(500 * time.Millisecond):
+			}
 		}
 	}
 	p.markDead(io.EOF)
+	p.writeMu.Lock()
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+	}
+	p.writeMu.Unlock()
 }
 
 func (p *agyACPProcess) sendJSON(v any) error {
@@ -1374,31 +1442,68 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	var configOpts []acpConfigOption
 	promptText := spec.Prompt
 
-	// 1. Resume existing session via session/load (only if not already loaded on this process)
-	//    or create a fresh session via session/new.
+	// When agy switches between YOLO/Plan (m.proc) and Ask first (m.supervisedProc),
+	// evict spec.SessionID from the OTHER process so switching back later reloads
+	// fresh disk state instead of running against stale in-memory history.
+	if m.agent == AgentAgy && isSafeSessionID(spec.SessionID) {
+		m.mu.Lock()
+		var otherProc *agyACPProcess
+		if useSupervisedProc {
+			otherProc = m.proc
+		} else {
+			otherProc = m.supervisedProc
+		}
+		m.mu.Unlock()
+		if otherProc != nil && otherProc != proc {
+			otherProc.evictSession(spec.SessionID)
+		}
+	}
+
+	// 1. Resume/fork existing session (preferring fast session/resume or native
+	//    session/fork when advertised) or create a fresh session via session/new.
+	sessionInvalidFallback := false
 	if isSafeSessionID(spec.SessionID) && !spec.ForkSession {
 		proc.mu.Lock()
 		alreadyLoaded := proc.loaded[spec.SessionID]
+		if alreadyLoaded {
+			configOpts = proc.configOpts[spec.SessionID]
+		}
 		proc.mu.Unlock()
 
 		if alreadyLoaded {
 			sessionID = spec.SessionID
 		} else {
 			loadOnce := func(p *agyACPProcess) (acpSessionResult, error) {
-				loadCtx, cancelLoad := context.WithTimeout(ctx, agyACPRPCTimeout)
-				defer cancelLoad()
-				var loadRes acpSessionResult
-				loadErr := p.call(loadCtx, "session/load", map[string]any{
+				params := map[string]any{
 					"sessionId":  spec.SessionID,
 					"cwd":        workDir,
 					"mcpServers": []any{},
-				}, &loadRes)
+				}
+				if p.canResume {
+					resCtx, cancelRes := context.WithTimeout(ctx, agyACPRPCTimeout)
+					var rRes acpSessionResult
+					rErr := p.call(resCtx, "session/resume", params, &rRes)
+					cancelRes()
+					if rErr == nil {
+						return rRes, nil
+					}
+					if ctx.Err() != nil || !p.isAlive() {
+						return rRes, rErr
+					}
+					// If session/resume explicitly failed with a stale/missing session,
+					// still try session/load once if the server suggested it (agy's
+					// "retry, or load it with session/load"), or when method unsupported.
+				}
+				loadCtx, cancelLoad := context.WithTimeout(ctx, agyACPRPCTimeout)
+				defer cancelLoad()
+				var loadRes acpSessionResult
+				loadErr := p.call(loadCtx, "session/load", params, &loadRes)
 				return loadRes, loadErr
 			}
 
 			loadRes, loadErr := loadOnce(proc)
 			if loadErr != nil && ctx.Err() == nil && !proc.isAlive() {
-				// Process died before or mid-load; respawn once and retry session/load.
+				// Process died before or mid-load; respawn once and retry.
 				m.dropProcess(proc)
 				proc, err = m.ensureProcess(ctx, binPath, useSupervisedProc)
 				if err != nil {
@@ -1416,16 +1521,56 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 				configOpts = loadRes.ConfigOptions
 				proc.mu.Lock()
 				proc.loaded[sessionID] = true
+				if len(configOpts) > 0 {
+					proc.configOpts[sessionID] = configOpts
+				}
 				proc.mu.Unlock()
 			} else if ctx.Err() != nil {
 				res.Cancelled = true
 				return res, nil
+			} else if !isStaleSessionError(loadErr.Error()) && !strings.Contains(strings.ToLower(loadErr.Error()), "not found") && !strings.Contains(strings.ToLower(loadErr.Error()), "failed to read session") {
+				// Transient timeout/auth/RPC failure: preserve the healthy native
+				// session rather than silently discarding it into a cold session.
+				res.ErrMsg = formatACPError(proc.stderr.String(), loadErr)
+				return res, nil
 			} else {
-				// Stale or unknown sessionId: seamlessly fall back to session/new
+				// Stale or unknown sessionId: fall back to session/new
 				// with prior-turns context so the customer never hits a dead-end error.
-				if spec.PriorContext != "" && !strings.Contains(promptText, spec.PriorContext) {
-					promptText = spec.PriorContext + "\n\n" + promptText
+				sessionInvalidFallback = true
+				if prior := spec.resolvePriorContext(); prior != "" {
+					promptText, spec.Skills = spec.applyPriorContext(promptText, prior)
 				}
+			}
+		}
+	} else if spec.ForkSession {
+		if isSafeSessionID(spec.SessionID) && proc.canFork {
+			forkCtx, cancelFork := context.WithTimeout(ctx, agyACPRPCTimeout)
+			var forkRes acpSessionResult
+			forkErr := proc.call(forkCtx, "session/fork", map[string]any{
+				"sessionId":  spec.SessionID,
+				"cwd":        workDir,
+				"mcpServers": []any{},
+			}, &forkRes)
+			cancelFork()
+			if forkErr == nil && forkRes.SessionID != "" {
+				sessionID = forkRes.SessionID
+				configOpts = forkRes.ConfigOptions
+				proc.mu.Lock()
+				proc.loaded[sessionID] = true
+				if len(configOpts) > 0 {
+					proc.configOpts[sessionID] = configOpts
+				}
+				proc.mu.Unlock()
+			} else if ctx.Err() != nil {
+				res.Cancelled = true
+				return res, nil
+			}
+		}
+		if sessionID == "" {
+			// Server does not implement native session/fork (or fork declined,
+			// e.g. empty parent session): fall back to session/new with prior context.
+			if prior := spec.resolvePriorContext(); prior != "" {
+				promptText, spec.Skills = spec.applyPriorContext(promptText, prior)
 			}
 		}
 	}
@@ -1447,15 +1592,22 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 				return res, nil
 			}
 			res.ErrMsg = formatACPError(proc.stderr.String(), newErr)
+			if sessionInvalidFallback {
+				res.SessionInvalid = true
+			}
 			return res, nil
 		}
 		sessionID = newRes.SessionID
 		configOpts = newRes.ConfigOptions
 		proc.mu.Lock()
 		proc.loaded[sessionID] = true
+		if len(configOpts) > 0 {
+			proc.configOpts[sessionID] = configOpts
+		}
 		proc.mu.Unlock()
 	}
 	res.SessionID = sessionID
+	spec.notifySessionID(sessionID)
 
 	// 2. Apply model, effort/thought_level, and mode before starting the turn.
 	setOpt := func(configID, value string) {
@@ -1478,12 +1630,15 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		cancelOpt()
 		if err == nil && len(optRes.ConfigOptions) > 0 {
 			configOpts = optRes.ConfigOptions
+			proc.mu.Lock()
+			proc.configOpts[sessionID] = configOpts
+			proc.mu.Unlock()
 		}
 	}
 
 	switch m.agent {
 	case AgentGemini:
-		if model := strings.TrimSpace(spec.Model); model != "" && !strings.EqualFold(model, "auto") {
+		if model := strings.TrimSpace(spec.Model); model != "" {
 			mCtx, cancelM := context.WithTimeout(ctx, agyACPRPCTimeout)
 			_ = proc.call(mCtx, "session/set_model", map[string]any{
 				"sessionId": sessionID,
@@ -1524,9 +1679,9 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 	if m.agent == AgentAgy {
 		hydrator = newAgyTranscriptHydrator(spec.HomeDir)
 		hydrator.setConversation(sessionID)
-		// Fast-forward hydrator past any existing lines from prior turns so
-		// lastExecutedModel reflects THIS turn's routed model, not an earlier turn's.
-		hydrator.refresh()
+		// Seek to EOF in O(1) instead of re-reading multi-megabyte prior turns
+		// into memory on every resumed turn.
+		hydrator.fastForwardToEOF()
 		hydrator.lastExecutedModel = ""
 		subagentStartOffset = len(hydrator.subagentConvIDs)
 	}
@@ -1598,8 +1753,12 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		_ = proc.notify("session/cancel", map[string]any{"sessionId": sessionID})
 		select {
 		case <-promptDone:
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			cancelRPC()
+			// Server did not acknowledge cancel in time: evict the session from
+			// loaded state (and send session/close if supported) so the next
+			// turn reloads cleanly instead of colliding with an in-flight RPC.
+			proc.evictSession(sessionID)
 		}
 		res.Cancelled = true
 		return res, nil
@@ -1646,6 +1805,10 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 			return res, nil
 		}
 		res.ErrMsg = formatACPError(proc.stderr.String(), promptErr)
+		if isStaleSessionError(res.ErrMsg) || isStaleSessionError(promptErr.Error()) {
+			proc.evictSession(sessionID)
+			res.SessionInvalid = true
+		}
 	} else {
 		if promptRes.StopReason == "cancelled" {
 			res.Cancelled = true

@@ -25,14 +25,28 @@ import (
 // a projection of the live subscription, limits are the plan's, and
 // trial_credit_cents is always 0 (kept one release).
 func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, error) {
+	now := s.now()
 	sub, err := billing.LiveSubscription(ctx, s.d.Pool, u.ID)
 	if err != nil {
 		return nil, err
 	}
+	var pass *billing.UserPass
+	if sub == nil {
+		pass, err = billing.LatestPass(ctx, s.d.Pool, u.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var passJSON any
+	if u.BillingStatus != "exempt" {
+		passJSON = pass.JSON(now)
+	}
 	b := map[string]any{"status": u.BillingStatus, "plan": nil, "seats": 0, "period_end": nil, "trial_end": nil, "cancel_at": nil, "has_card": u.HasCard, "trial_credit_cents": 0,
 		// The Own hardware trial (I-1814): {days, ends_at}, ends_at null
 		// until the account's first host starts it.
-		"own_trial": billing.OwnTrialOf(u).JSON()}
+		"own_trial": billing.OwnTrialOf(u).JSON(),
+		// Hosted trial pass (I-2111): active or most recently ended pass, or null.
+		"pass": passJSON}
 	if sub != nil {
 		b["plan"], b["seats"], b["period_end"], b["trial_end"], b["cancel_at"] = sub.Plan, sub.Seats, sub.PeriodEnd, sub.TrialEnd, sub.CancelAt
 	}
@@ -58,7 +72,7 @@ func (s *Server) userJSON(ctx context.Context, u *store.User) (map[string]any, e
 		"new_machine_runtime": store.NormalizeRuntime(def),
 		"id":                  u.ID, "handle": u.Handle, "email": u.Email, "github_login": u.GithubLogin, "tz": u.TZ, "created_at": u.CreatedAt,
 		"billing":  b,
-		"limits":   billing.LimitsAt(u, sub, s.now()).JSON(),
+		"limits":   billing.LimitsAtWithPass(u, sub, pass, now).JSON(),
 		"notify":   map[string]any{"email": u.NotifyEmail, "ntfy_url": u.NtfyURL, "gchat": gchatJSON(u), "slack": sl, "push": push, "hold_seconds": u.NotifyHoldSeconds},
 		"github":   githubJSON(u),
 		"waitlist": place.JSON(),
@@ -372,6 +386,9 @@ func (s *Server) setGChat(ctx context.Context, u *store.User, raw json.RawMessag
 func (s *Server) deleteMe(w http.ResponseWriter, r *http.Request) error {
 	u := userFrom(r.Context())
 	ctx := r.Context()
+	if _, err := billing.CloseOpenPasses(ctx, s.d.Pool, u.ID, s.now()); err != nil {
+		return err
+	}
 	if s.d.Billing != nil {
 		if err := s.d.Billing.CloseAccount(ctx, u.ID); err != nil {
 			return err

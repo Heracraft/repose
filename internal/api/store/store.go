@@ -1010,7 +1010,7 @@ const waitlistSQL = `select w.user_id, u.handle, w.joined_at, w.invited_at, w.in
 	from waitlist w join users u on u.id = w.user_id
 	left join (select w2.user_id, row_number() over (order by w2.joined_at, w2.user_id) as position
 	             from waitlist w2 join users u2 on u2.id = w2.user_id
-	            where w2.invited_at is null and w2.lapsed_at is null and u2.suspended_at is null and u2.cancelled_at is null and u2.deleted_at is null
+	            where w2.invited_at is null and w2.converted_at is null and w2.lapsed_at is null and u2.suspended_at is null and u2.cancelled_at is null and u2.deleted_at is null
 	              and u2.billing_status <> 'exempt') q
 	  on q.user_id = w.user_id`
 

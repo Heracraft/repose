@@ -33,7 +33,7 @@
 		upLabel
 	} from '$lib/format';
 	import type { Project } from '$lib/api/types';
-	import { frozenSince, restingSince, restTier } from '$lib/frozen';
+	import { frozenSince, notFrozenText, restingSince, restTier } from '$lib/frozen';
 	import { notAnsweringSince, parkedText, restingWaitText, sizedDownText } from '$lib/answering';
 	import { onMount } from 'svelte';
 	import { clock } from '$lib/clock.svelte';
@@ -267,6 +267,17 @@
 				data-waits={project.resting?.waits_for}
 			>
 				{restingWaitText(project)}
+			</p>
+		{/if}
+
+		{#if notFrozenText(project)}
+			<!-- Paused past the freeze line and kept paused (I-2022, ENG-448). -->
+			<p
+				class="sized-down"
+				data-testid="card-not-frozen"
+				data-not-frozen={project.resting?.not_frozen}
+			>
+				{notFrozenText(project)}
 			</p>
 		{/if}
 

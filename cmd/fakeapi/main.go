@@ -145,6 +145,14 @@ func newAdminServer(f *api.Fake) (*adminServer, error) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		}
 	})
+	mux.HandleFunc("POST /passes", func(w http.ResponseWriter, r *http.Request) {
+		var body api.FakePass
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.AddPass(body)
+	})
 	// {project_id, minutes, tier?}: the project rests since that many
 	// minutes ago, paused, or frozen with tier "frozen" (DECISIONS
 	// I-1818); minutes < 0 clears it (the mock of DECISIONS I-683).

@@ -179,6 +179,7 @@ type Fake struct {
 	users    map[string]*userRec
 	projects map[string]*project
 	ops      map[string]*op
+	passes   map[string]*FakePass
 	// conns is the connectors' state (DECISIONS I-1834), connectors.go.
 	conns *connectorState
 	// webhookTombstones are the hex sha256 of tokens rotated or removed
@@ -939,6 +940,8 @@ func (f *Fake) register() {
 	f.handle("GET /v1/billing/invoices", f.billingInvoices)
 	f.handle("POST /v1/billing/webhook", f.billingWebhook)
 	f.handle("GET /v1/public/seats", f.publicSeats)
+	f.handle("GET /v1/public/passes/{code}", f.publicPass)
+	f.handle("POST /v1/billing/passes/redeem", f.billingRedeemPass)
 	// Internal (gateway).
 	f.handle("GET /v1/internal/route", f.internalRoute)
 	f.handle("POST /v1/internal/wake", f.internalWake)

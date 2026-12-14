@@ -16,12 +16,13 @@
 		ApprovalDecision,
 		ConnectorGrant,
 		LifecycleAction,
-		MCPServerStatus,
 		PendingApproval
 	} from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
+	import McpSetupSection from './McpSetupSection.svelte';
+	import AgentRelayPanel from './AgentRelayPanel.svelte';
 
-	type MachineTab = 'overview' | 'access' | 'automations' | 'snapshots';
+	type MachineTab = 'overview' | 'agents' | 'access' | 'automations' | 'snapshots';
 
 	let {
 		onClose,
@@ -65,11 +66,22 @@
 		});
 	});
 
-	const pendingApprovals = $derived(
-		gov?.pending_approvals.filter((a) => a.status === 'pending') ?? []
-	);
+	const pendingApprovals = $derived.by(() => {
+		const seen: Record<string, boolean> = {};
+		const out: PendingApproval[] = [];
+		const sources = [
+			...(gov?.pending_approvals ?? []),
+			...workspaceStore.allPendingApprovals.filter((a) => !slug || a.machine === slug)
+		];
+		for (const a of sources) {
+			if (a.status !== 'pending' || seen[a.id]) continue;
+			seen[a.id] = true;
+			out.push(a);
+		}
+		return out;
+	});
 	const connectors = $derived(gov?.connectors ?? []);
-	const mcpServers = $derived(gov?.mcp_servers ?? []);
+	const mcpRefreshKey = $derived(gov?.mcp_servers.length ?? 0);
 	const webhooks = $derived(gov?.webhooks ?? []);
 	const triggers = $derived(gov?.triggers ?? []);
 	const scheduleTriggers = $derived(triggers.filter((t) => t.kind === 'schedule'));
@@ -147,27 +159,6 @@
 		)
 	);
 
-	// Merge connector-backed MCP servers into Connectors so every service appears once.
-	const extraTools = $derived.by<MCPServerStatus[]>(() => {
-		const connectorNames: Record<string, boolean> = {};
-		for (const conn of connectors) {
-			connectorNames[conn.connector.toLowerCase()] = true;
-		}
-		return mcpServers.filter((srv) => {
-			if (srv.connector && connectorNames[srv.connector.toLowerCase()]) {
-				return false;
-			}
-			const lower = srv.name.toLowerCase();
-			if (connectorNames[lower]) return false;
-			for (const connName of Object.keys(connectorNames)) {
-				if (lower === `repose-mcp_${connName}` || lower.endsWith(`_${connName}`)) {
-					return false;
-				}
-			}
-			return true;
-		});
-	});
-
 	const ramPct = $derived(
 		machine && machine.memory_mb > 0
 			? Math.min(100, Math.max(0, (machine.memory_used_mb / machine.memory_mb) * 100))
@@ -183,7 +174,7 @@
 	let busyNotify = $state<boolean>(false);
 	let powerMenuOpen = $state<boolean>(false);
 	let confirmShutdown = $state<boolean>(false);
-	let busyApprovalId = $state<string | null>(null);
+	let busyApproval = $state<{ id: string; decision: ApprovalDecision } | null>(null);
 	let approvalDurations = $state<Record<string, number>>({});
 	let busyRevokeId = $state<string | null>(null);
 	let busyTriggerId = $state<string | null>(null);
@@ -221,7 +212,6 @@
 	let confirmDeleteSchedId = $state<string | null>(null);
 
 	let reconnectHelpFor = $state<string | null>(null);
-	let extraToolsOpen = $state<boolean>(false);
 
 	let snapshotFormOpen = $state<boolean>(false);
 	let snapshotLabel = $state<string>('');
@@ -622,15 +612,18 @@
 		durationS?: number,
 		scope?: string
 	): Promise<void> {
-		if (!slug || busyApprovalId) return;
-		busyApprovalId = approvalId;
+		if (!slug || busyApproval) return;
+		busyApproval = { id: approvalId, decision };
 		actionError = null;
 		try {
 			await workspaceStore.decideApproval(slug, approvalId, decision, durationS, scope);
+			toast.success(decision === 'deny' ? 'Denied' : 'Allowed');
 		} catch (err) {
-			actionError = err instanceof Error ? err.message : 'Approval update failed';
+			const msg = err instanceof Error ? err.message : 'Approval update failed';
+			actionError = msg;
+			toast.error(msg);
 		} finally {
-			busyApprovalId = null;
+			busyApproval = null;
 		}
 	}
 
@@ -692,13 +685,6 @@
 		} finally {
 			busySnapshot = null;
 		}
-	}
-
-	function extraToolStatusLabel(status: MCPServerStatus['status']): string {
-		if (status === 'ready') return 'Ready';
-		if (status === 'needs_grant') return 'Needs access';
-		if (status === 'needs_secret') return 'Missing secret';
-		return 'Unavailable';
 	}
 
 	function autofocus(node: HTMLElement): void {
@@ -1164,7 +1150,7 @@
 									<p class="mi-apr-reason">{apr.reason}</p>
 								{/if}
 								<div class="mi-apr-actions">
-									{#if apr.kind === 'connector_grant'}
+									{#if apr.kind === 'connector_grant' && !apr.fixed_duration}
 										<div class="mi-dur-seg" role="group" aria-label="Access duration">
 											{#each durationOptions as d (d.seconds)}
 												<button
@@ -1172,7 +1158,7 @@
 													class="mi-dur-btn ws-interactive"
 													class:is-selected={selectedDur === d.seconds}
 													aria-pressed={selectedDur === d.seconds}
-													disabled={busyApprovalId === apr.id}
+													disabled={busyApproval?.id === apr.id}
 													onclick={() => {
 														approvalDurations = {
 															...approvalDurations,
@@ -1189,29 +1175,40 @@
 										<button
 											type="button"
 											class="mi-ghost-btn ws-interactive"
-											disabled={busyApprovalId === apr.id}
+											disabled={busyApproval?.id === apr.id}
+											aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'deny'}
 											onclick={() => void handleApproval(apr.id, 'deny')}
 										>
-											Deny
+											{busyApproval?.id === apr.id && busyApproval.decision === 'deny'
+												? 'Denying…'
+												: 'Deny'}
 										</button>
 										{#if apr.kind === 'tool_exec'}
 											<button
 												type="button"
 												class="mi-primary-btn ws-interactive"
-												disabled={busyApprovalId === apr.id}
+												disabled={busyApproval?.id === apr.id}
+												aria-busy={busyApproval?.id === apr.id &&
+													busyApproval.decision === 'allow_once'}
 												onclick={() =>
 													void handleApproval(apr.id, 'allow_once', undefined, apr.scope)}
 											>
-												Allow once
+												{busyApproval?.id === apr.id && busyApproval.decision === 'allow_once'
+													? 'Allowing…'
+													: 'Allow once'}
 											</button>
 											<button
 												type="button"
 												class="mi-subtle-btn mi-apr-session ws-interactive"
-												disabled={busyApprovalId === apr.id}
+												disabled={busyApproval?.id === apr.id}
+												aria-busy={busyApproval?.id === apr.id &&
+													busyApproval.decision === 'allow_session'}
 												onclick={() =>
 													void handleApproval(apr.id, 'allow_session', undefined, apr.scope)}
 											>
-												Allow session
+												{busyApproval?.id === apr.id && busyApproval.decision === 'allow_session'
+													? 'Allowing…'
+													: 'Allow session'}
 											</button>
 										{:else if apr.kind === 'secret'}
 											<a
@@ -1224,7 +1221,8 @@
 											<button
 												type="button"
 												class="mi-primary-btn ws-interactive"
-												disabled={busyApprovalId === apr.id}
+												disabled={busyApproval?.id === apr.id}
+												aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'grant'}
 												onclick={() =>
 													void handleApproval(
 														apr.id,
@@ -1233,7 +1231,9 @@
 														apr.scope
 													)}
 											>
-												{#if apr.kind === 'connector_grant'}
+												{#if busyApproval?.id === apr.id && busyApproval.decision === 'grant'}
+													Allowing…
+												{:else if apr.kind === 'connector_grant'}
 													Allow {formatApprovalDuration(selectedDur)}
 												{:else}
 													Approve
@@ -1381,44 +1381,11 @@
 				{/if}
 			{/if}
 
-			{#if extraTools.length > 0}
-				<section class="mi-section mi-section--tight">
-					<button
-						type="button"
-						class="mi-disclosure ws-interactive"
-						aria-expanded={extraToolsOpen}
-						onclick={() => (extraToolsOpen = !extraToolsOpen)}
-					>
-						<Icons name={extraToolsOpen ? 'chevron-down' : 'chevron-right'} size={12} />
-						<span>Built-in tools ({extraTools.length})</span>
-					</button>
-
-					{#if extraToolsOpen}
-						<div class="mi-flat-list mi-extra-list">
-							{#each extraTools as srv (srv.name)}
-								<div class="mi-flat-row mi-flat-row--compact">
-									<div class="mi-row-main">
-										<div class="mi-row-info">
-											<span class="mi-row-name ws-mono">{srv.name}</span>
-											{#if srv.missing_secret}
-												<span class="mi-row-sub ws-mono">
-													Missing {srv.missing_secret}
-												</span>
-											{/if}
-										</div>
-										<span
-											class="mi-tool-status"
-											class:mi-tone-err={srv.status === 'error'}
-										>
-											{extraToolStatusLabel(srv.status)}
-										</span>
-									</div>
-								</div>
-							{/each}
-						</div>
-					{/if}
-				</section>
-			{/if}
+			<McpSetupSection
+				machineSlug={slug}
+				isAwake={isAwake || isLocalHost}
+				refreshKey={mcpRefreshKey}
+			/>
 
 			<div class="mi-access-footer">
 				<a
@@ -2071,6 +2038,15 @@
 					type="button"
 					role="tab"
 					class="mi-tab ws-interactive"
+					aria-selected={currentTab === 'agents'}
+					onclick={() => selectTab('agents')}
+				>
+					<span>Agents</span>
+				</button>
+				<button
+					type="button"
+					role="tab"
+					class="mi-tab ws-interactive"
 					aria-selected={currentTab === 'access'}
 					onclick={() => selectTab('access')}
 				>
@@ -2120,6 +2096,8 @@
 			<div class="mi-pane">
 				{#if currentTab === 'overview'}
 					{@render overviewContent()}
+				{:else if currentTab === 'agents'}
+					<AgentRelayPanel machine={slug} />
 				{:else if currentTab === 'access'}
 					{@render accessContent()}
 				{:else if currentTab === 'automations'}
@@ -2233,11 +2211,11 @@
 	.mi-tabs {
 		display: flex;
 		align-items: center;
-		gap: 16px;
+		gap: 10px;
 		height: 36px;
 		box-sizing: border-box;
 		flex: none;
-		padding: 0 16px;
+		padding: 0 10px;
 		background: var(--ws-canvas-bg);
 		border-bottom: 1px solid var(--ws-border-soft);
 		overflow-x: auto;
@@ -2251,14 +2229,14 @@
 		position: relative;
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
+		gap: 4px;
 		height: 36px;
 		padding: 0;
 		border: 0;
 		background: transparent;
 		color: var(--ws-ink-2);
 		font: inherit;
-		font-size: var(--ws-text-md);
+		font-size: var(--ws-text-sm);
 		font-weight: 500;
 		white-space: nowrap;
 		cursor: pointer;
@@ -2352,10 +2330,6 @@
 		display: flex;
 		flex-direction: column;
 		gap: 10px;
-	}
-	.mi-section--tight {
-		padding-top: 8px;
-		border-top: 1px solid var(--ws-border-soft);
 	}
 
 	.mi-sec-head {
@@ -2762,9 +2736,6 @@
 	.mi-flat-row:last-child {
 		border-bottom: 0;
 	}
-	.mi-flat-row--compact {
-		padding: 8px 0;
-	}
 
 	.mi-row-main {
 		display: flex;
@@ -2901,7 +2872,7 @@
 		border: 1px solid var(--ws-approval-chip-border);
 		border-radius: var(--ws-radius-sm);
 		background: var(--ws-approval-chip-bg);
-		color: var(--ws-ink-2);
+		color: var(--ws-approval-chip-ink);
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
 		line-height: 1.35;
@@ -2915,14 +2886,16 @@
 		font-size: var(--ws-text-sm);
 		line-height: 1.45;
 		color: var(--ws-ink-2);
+		overflow-wrap: anywhere;
 	}
 
 	.mi-apr-reason {
 		margin: 0;
-		font-size: var(--ws-text-md);
-		font-weight: 500;
+		font-size: var(--ws-text-sm);
+		font-weight: 400;
 		line-height: 1.45;
-		color: var(--ws-ink);
+		color: var(--ws-ink-2);
+		overflow-wrap: anywhere;
 	}
 
 	.mi-apr-actions {
@@ -2931,14 +2904,41 @@
 		justify-content: space-between;
 		flex-wrap: wrap;
 		gap: 8px;
-		margin-top: 6px;
+		margin-top: 4px;
+		min-width: 0;
 	}
 
 	.mi-apr-btns {
 		display: inline-flex;
+		flex-wrap: wrap;
 		align-items: center;
+		justify-content: flex-end;
 		gap: 6px;
 		margin-left: auto;
+		min-width: 0;
+		max-width: 100%;
+	}
+	.mi-apr-btns .mi-primary-btn {
+		border: 1px solid var(--ws-approval-primary-border);
+		background: var(--ws-approval-primary-bg);
+		color: var(--ws-approval-primary-ink);
+		box-shadow: var(--ws-approval-primary-shadow);
+	}
+	.mi-apr-btns .mi-primary-btn:hover:not(:disabled) {
+		background: var(--ws-approval-primary-bg-hover);
+		opacity: 1;
+	}
+	.mi-apr-btns .mi-ghost-btn,
+	.mi-apr-btns .mi-subtle-btn {
+		border: 1px solid var(--ws-approval-secondary-border);
+		background: var(--ws-approval-secondary-bg);
+		color: var(--ws-approval-secondary-ink);
+	}
+	.mi-apr-btns .mi-ghost-btn:hover:not(:disabled),
+	.mi-apr-btns .mi-subtle-btn:hover:not(:disabled) {
+		border-color: var(--ws-border-hover);
+		background: var(--ws-approval-secondary-bg-hover);
+		color: var(--ws-ink);
 	}
 
 	/* Available Connector Calm Read-Only Borderless Tags (Zero Manual Grant Controls) */
@@ -3139,39 +3139,6 @@
 		align-items: center;
 		justify-content: flex-end;
 		gap: 6px;
-	}
-
-	/* Disclosure */
-	.mi-disclosure {
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		height: 28px;
-		padding: 0 4px;
-		margin-left: -4px;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		cursor: pointer;
-		align-self: flex-start;
-	}
-	.mi-disclosure:hover {
-		color: var(--ws-ink);
-		background: var(--ws-hover-canvas);
-	}
-
-	.mi-extra-list {
-		margin-top: 2px;
-	}
-
-	.mi-tool-status {
-		font-size: var(--ws-text-xs);
-		color: var(--ws-ink-3);
-		white-space: nowrap;
 	}
 
 	/* Automations & Webhooks */
@@ -3679,14 +3646,6 @@
 			transform: translateX(14px);
 		}
 
-		.mi-disclosure {
-			min-height: 44px;
-			height: 44px;
-			padding: 0 8px;
-			margin-left: -8px;
-			font-size: var(--ws-text-md);
-		}
-
 		.mi-footer-link {
 			display: flex;
 			align-items: center;
@@ -3724,19 +3683,27 @@
 		}
 
 		.mi-apr-btns {
-			display: grid;
-			grid-template-columns: 1fr 1fr;
+			display: flex;
+			flex-wrap: wrap;
+			justify-content: flex-end;
 			width: 100%;
 			margin-left: 0;
 			gap: 8px;
 		}
+		.mi-apr-btns .mi-primary-btn,
+		.mi-apr-btns .mi-subtle-btn,
 		.mi-apr-btns .mi-ghost-btn {
-			border: 1px solid var(--ws-border-strong);
-			background: var(--ws-canvas-bg);
-			color: var(--ws-ink);
+			min-height: 32px;
+			height: 32px;
+			padding: 0 12px;
+			font-size: var(--ws-text-sm);
 		}
-		.mi-apr-btns.is-tool-exec .mi-apr-session {
-			grid-column: 1 / -1;
+		.mi-apr-btns .mi-primary-btn::after,
+		.mi-apr-btns .mi-subtle-btn::after,
+		.mi-apr-btns .mi-ghost-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0;
 		}
 
 		.mi-input,

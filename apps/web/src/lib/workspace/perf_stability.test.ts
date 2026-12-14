@@ -11,11 +11,12 @@ vi.mock('$lib/auth.svelte', () => ({
 	getAccessToken: vi.fn(async () => 'jwt-test-token')
 }));
 
+import * as api from './api';
 import { computeInlineEditDiff } from './diff';
 import { workspaceMode } from './mode.svelte';
 import { WorkspaceStore } from './store.svelte';
 import { workspaceThreadCache } from './threadCache';
-import type { CompactMutationResponse, ThreadDetail, ThreadSummary, Turn } from './types';
+import type { CompactMutationResponse, ThreadDetail, ThreadSummary, Turn, WorkspaceEvent } from './types';
 
 function makeSummary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
 	return {
@@ -260,5 +261,277 @@ describe('WorkspaceStore optimistic mutations and compact delta protocol', () =>
 		expect(store.activeThread?.status).toBe('idle');
 		expect(store.activeThread?.turns[0].streaming).toBe(false);
 		store.dispose();
+	});
+
+	it('drops optimistic turn without ghost duplication or refresh loop when GET /threads/{id} returns real turn before POST resolves', async () => {
+		const initial = makeDetail({
+			queue: [
+				{
+					id: 'q-1',
+					text: 'Queued follow-up',
+					created_at: '2026-12-13T12:00:01Z',
+					attachments: [
+						{
+							id: 'att-q1',
+							name: 'shot.png',
+							kind: 'image',
+							mime: 'image/png',
+							size: 128,
+							preview_url: 'data:image/png;base64,iVBORw0KGgo='
+						}
+					]
+				}
+			]
+		});
+		const refreshed = makeDetail({
+			status: 'working',
+			bucket: 'active',
+			turn_count: 2,
+			turns: [
+				makeTurn({ id: 'turn-0', index: 0 }),
+				makeTurn({
+					id: 'turn-real-1',
+					index: 1,
+					prompt: 'Run check',
+					assistant_md: '',
+					streaming: true
+				})
+			],
+			queue: [
+				{
+					id: 'q-1',
+					text: 'Queued follow-up',
+					created_at: '2026-12-13T12:00:01Z',
+					attachments: [
+						{
+							id: 'att-q1',
+							name: 'shot.png',
+							kind: 'image',
+							mime: 'image/png',
+							size: 128
+						}
+					]
+				}
+			]
+		});
+
+		let resolvePost!: (res: Response) => void;
+		const postPromise = new Promise<Response>((resolve) => {
+			resolvePost = resolve;
+		});
+		let getDetailCalls = 0;
+
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.endsWith('/api/v1/health')) {
+				return jsonResponse({ ok: true, mode: 'local', local_machine: 'local-box', preview_origin: '' });
+			}
+			if (url.endsWith('/api/v1/fleet')) {
+				return jsonResponse({
+					machines: [{ slug: 'local-box', name: 'local-box', state: 'running', is_local: true, pending_approvals: 0, active_ports: 0 }]
+				});
+			}
+			if (url.endsWith('/api/v1/threads')) {
+				return jsonResponse({ threads: [makeSummary()] });
+			}
+			if (url.includes('/threads/thr-perf/messages?view=delta')) {
+				return postPromise;
+			}
+			if (url.endsWith('/threads/thr-perf')) {
+				getDetailCalls++;
+				return jsonResponse({ thread: getDetailCalls === 1 ? initial : refreshed });
+			}
+			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
+		});
+
+		const store = new WorkspaceStore();
+		await store.init();
+		expect(store.activeThread?.turns).toHaveLength(1);
+		expect(getDetailCalls).toBe(1);
+
+		const sendPromise = store.sendMessage('Run check');
+		expect(store.activeThread?.turns).toHaveLength(2);
+		expect(store.activeThread?.turns[1].id).toMatch(/^opt-turn-/);
+
+		// GET /threads/{id} returns the materialized real turn while POST /messages is still in flight.
+		await store.refreshActiveThread();
+		expect(getDetailCalls).toBe(2);
+		expect(store.activeThread?.turns).toHaveLength(2);
+		expect(store.activeThread?.turns[1].id).toBe('turn-real-1');
+		expect(store.activeThread?.turns.some((t) => t.id.startsWith('opt-turn-'))).toBe(false);
+		// Queued attachment preview_url must survive refresh merge.
+		expect(store.activeThread?.queue[0]?.attachments?.[0]?.preview_url).toBe(
+			'data:image/png;base64,iVBORw0KGgo='
+		);
+
+		// Now resolve POST /messages?view=delta: must not duplicate turns or trigger a refresh loop.
+		resolvePost(
+			jsonResponse({
+				summary: makeSummary({ status: 'working', bucket: 'active', turn_count: 2 }),
+				turn: makeTurn({
+					id: 'turn-real-1',
+					index: 1,
+					prompt: 'Run check',
+					assistant_md: '',
+					streaming: true
+				}),
+				queue: refreshed.queue,
+				pending_approvals: []
+			} satisfies CompactMutationResponse)
+		);
+		await sendPromise;
+
+		expect(store.activeThread?.turns).toHaveLength(2);
+		expect(store.activeThread?.turns[1].id).toBe('turn-real-1');
+		expect(getDetailCalls).toBe(2);
+		store.dispose();
+	});
+
+	it('ignores late SSE thread.delta for a steered-away turn even while thread.status is working', async () => {
+		const workingDetail = makeDetail({
+			status: 'working',
+			bucket: 'active',
+			turns: [makeTurn({ id: 'turn-0', index: 0, streaming: true, assistant_md: 'Working on A' })]
+		});
+		let capturedOnEvent: ((ev: WorkspaceEvent) => void) | undefined;
+		vi.spyOn(api, 'connectEvents').mockImplementation((handlers) => {
+			capturedOnEvent = handlers.onEvent;
+			return { close: vi.fn() };
+		});
+
+		let resolveSteer!: (res: Response) => void;
+		const steerPromise = new Promise<Response>((resolve) => {
+			resolveSteer = resolve;
+		});
+
+		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.endsWith('/api/v1/health')) {
+				return jsonResponse({ ok: true, mode: 'local', local_machine: 'local-box', preview_origin: '' });
+			}
+			if (url.endsWith('/api/v1/fleet')) {
+				return jsonResponse({
+					machines: [{ slug: 'local-box', name: 'local-box', state: 'running', is_local: true, pending_approvals: 0, active_ports: 0 }]
+				});
+			}
+			if (url.endsWith('/api/v1/threads')) {
+				return jsonResponse({ threads: [makeSummary({ status: 'working', bucket: 'active' })] });
+			}
+			if (url.includes('/threads/thr-perf/messages?view=delta')) {
+				return steerPromise;
+			}
+			if (url.endsWith('/threads/thr-perf')) {
+				return jsonResponse({ thread: workingDetail });
+			}
+			return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
+		});
+
+		const store = new WorkspaceStore();
+		await store.init();
+		expect(capturedOnEvent).toBeDefined();
+
+		// Optimistic steer marks turn-0 streaming: false and appends opt-turn-* while keeping status working.
+		const p = store.sendMessage('Pivot to B', { mode: 'steer' });
+		expect(store.activeThread?.status).toBe('working');
+		expect(store.activeThread?.turns).toHaveLength(2);
+		expect(store.activeThread?.turns[0].streaming).toBe(false);
+
+		// Late delta for the superseded turn-0 arrives while thread.status === 'working'.
+		capturedOnEvent!({
+			type: 'thread.delta',
+			machine: 'local-box',
+			thread_id: 'thr-perf',
+			turn_id: 'turn-0',
+			delta: ' STALE_TURN0_TAIL'
+		});
+
+		expect(store.activeThread?.turns[0].streaming).toBe(false);
+		expect(store.activeThread?.turns[0].assistant_md).toBe('Working on A');
+		expect(store.activeThread?.turns[1].streaming).toBe(true);
+
+		resolveSteer(
+			jsonResponse({
+				summary: makeSummary({ status: 'working', bucket: 'active', turn_count: 2 }),
+				turn: makeTurn({
+					id: 'turn-1',
+					index: 1,
+					prompt: 'Pivot to B',
+					assistant_md: '',
+					streaming: true
+				}),
+				queue: [],
+				pending_approvals: []
+			} satisfies CompactMutationResponse)
+		);
+		await p;
+		store.dispose();
+	});
+
+	it('cancels pending delta RAF and clears queued deltas on dispose()', async () => {
+		const workingDetail = makeDetail({
+			status: 'working',
+			bucket: 'active',
+			turns: [makeTurn({ id: 'turn-0', index: 0, streaming: true, assistant_md: 'Start' })]
+		});
+		let capturedOnEvent: ((ev: WorkspaceEvent) => void) | undefined;
+		vi.spyOn(api, 'connectEvents').mockImplementation((handlers) => {
+			capturedOnEvent = handlers.onEvent;
+			return { close: vi.fn() };
+		});
+
+		let scheduledCb: FrameRequestCallback | null = null;
+		const rafSpy = vi.fn((cb: FrameRequestCallback) => {
+			scheduledCb = cb;
+			return 42;
+		});
+		const cafSpy = vi.fn();
+		vi.stubGlobal('requestAnimationFrame', rafSpy);
+		vi.stubGlobal('cancelAnimationFrame', cafSpy);
+
+		try {
+			vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+				const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+				if (url.endsWith('/api/v1/health')) {
+					return jsonResponse({ ok: true, mode: 'local', local_machine: 'local-box', preview_origin: '' });
+				}
+				if (url.endsWith('/api/v1/fleet')) {
+					return jsonResponse({
+						machines: [{ slug: 'local-box', name: 'local-box', state: 'running', is_local: true, pending_approvals: 0, active_ports: 0 }]
+					});
+				}
+				if (url.endsWith('/api/v1/threads')) {
+					return jsonResponse({ threads: [makeSummary({ status: 'working', bucket: 'active' })] });
+				}
+				if (url.endsWith('/threads/thr-perf')) {
+					return jsonResponse({ thread: workingDetail });
+				}
+				return jsonResponse({ agents: [], commands: [], ports: [], windows: [], worktrees: [], files: [], connectors: [], pending_approvals: [], mcp_servers: [], webhooks: [], triggers: [], trigger_runs: [], snapshots: [] });
+			});
+
+			const store = new WorkspaceStore();
+			await store.init();
+			expect(capturedOnEvent).toBeDefined();
+
+			capturedOnEvent!({
+				type: 'thread.delta',
+				machine: 'local-box',
+				thread_id: 'thr-perf',
+				turn_id: 'turn-0',
+				delta: ' queued-delta'
+			});
+			expect(rafSpy).toHaveBeenCalledTimes(1);
+			expect(store.activeThread?.turns[0].assistant_md).toBe('Start');
+
+			store.dispose();
+			expect(cafSpy).toHaveBeenCalledWith(42);
+
+			// Even if the previously captured RAF callback runs late, the queue was cleared.
+			if (scheduledCb) {
+				(scheduledCb as FrameRequestCallback)(performance.now());
+			}
+			expect(store.activeThread?.turns[0].assistant_md).toBe('Start');
+		} finally {
+			vi.unstubAllGlobals();
+		}
 	});
 });

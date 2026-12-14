@@ -1,0 +1,10 @@
+Your Plus pass ended
+
+We saved snapshots and stopped your running machines on 27 December 2026. We charged nothing.
+
+Snapshots stay until 26 January 2027. Choose a plan to restart your machines.
+
+Choose a plan: https://repose.run/billing
+
+--
+repose. Open the dashboard: https://repose.run

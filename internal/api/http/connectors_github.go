@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/heracraft/repose/internal/api/connectors"
 )
@@ -43,5 +45,45 @@ func (s *Server) postGitHubSetup(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	writeJSON(w, http.StatusOK, v)
+	return nil
+}
+
+// getGitHubRepos lists repositories reachable by the account's GitHub
+// connector(s), with optional search (`q`), pagination (`page`, `per_page`),
+// and live GitHub refresh (`refresh=1`) (DECISIONS I-2334).
+func (s *Server) getGitHubRepos(w http.ResponseWriter, r *http.Request) error {
+	q := r.URL.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	perPage, _ := strconv.Atoi(q.Get("per_page"))
+	refreshVal := strings.ToLower(strings.TrimSpace(q.Get("refresh")))
+	query := connectors.GitHubReposQuery{
+		Query:   strings.TrimSpace(q.Get("q")),
+		Page:    page,
+		PerPage: perPage,
+		Refresh: refreshVal == "1" || refreshVal == "true",
+	}
+	if s.d.Connectors == nil {
+		if page < 1 {
+			page = 1
+		}
+		if perPage <= 0 {
+			perPage = 50
+		}
+		if perPage > 100 {
+			perPage = 100
+		}
+		writeJSON(w, http.StatusOK, connectors.GitHubReposPage{
+			Accounts:     []string{},
+			Repositories: []connectors.GitHubRepoItem{},
+			Page:         page,
+			PerPage:      perPage,
+		})
+		return nil
+	}
+	res, err := s.d.Connectors.ListGitHubRepos(r.Context(), userFrom(r.Context()).ID, query)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, res)
 	return nil
 }

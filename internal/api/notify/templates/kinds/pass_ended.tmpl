@@ -1,0 +1,7 @@
+{{define "preheader"}}{{if .P.Has "stopped"}}Running machines stopped with snapshots. {{end}}Choose a plan to restart them.{{end}}
+{{define "heading"}}Your {{.P.Plan "plan"}} pass ended{{end}}
+{{define "body"}}{{if .P.Has "stopped"}}We saved snapshots and stopped your running machines on {{.P.DateShort "ends_at"}}. {{else}}Your pass ended on {{.P.DateShort "ends_at"}}. {{end}}We charged nothing.
+
+Snapshots stay{{if .P.Has "retention_until"}} until {{.P.DateShort "retention_until"}}{{else}} for 30 days{{end}}. Choose a plan to restart your machines.{{end}}
+{{define "link_label"}}Choose a plan{{end}}
+{{define "link_url"}}{{.Billing}}{{end}}

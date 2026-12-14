@@ -512,12 +512,24 @@ func (s *Server) notCreated(r *http.Request, err error) error {
 	return withDetail(errf("not_found", "%s was not created: %s", p.Slug, why), map[string]any{"reason": "create_refused"})
 }
 
+// userProject resolves the `{id}` path segment to a live project the caller
+// owns, accepting either a project UUID or the caller's project slug (ENG-432).
 func (s *Server) userProject(r *http.Request) (*store.Project, error) {
-	id, err := pathID(r, "id")
+	raw := r.PathValue("id")
+	if id, err := uuid.Parse(raw); err == nil {
+		return store.GetUserProject(r.Context(), s.d.Pool, userFrom(r.Context()).ID, id)
+	}
+	if raw == "" || Slug(raw) != raw {
+		return nil, db.ErrNotFound
+	}
+	rows, err := store.ListUserProjectsBySlug(r.Context(), s.d.Pool, userFrom(r.Context()).ID, raw)
 	if err != nil {
 		return nil, err
 	}
-	return store.GetUserProject(r.Context(), s.d.Pool, userFrom(r.Context()).ID, id)
+	if len(rows) == 0 || rows[0].DestroyedAt != nil {
+		return nil, db.ErrNotFound
+	}
+	return &rows[0], nil
 }
 
 // projectLimitError is the 400 a create or a restore past the account's
@@ -1472,12 +1484,24 @@ func (s *Server) userOpProject(r *http.Request) (*store.Project, *store.Op, erro
 	return p, op, nil
 }
 
+// userProjectAny resolves the `{id}` path segment to a project the caller
+// owns (live or destroyed), accepting either a UUID or a slug (ENG-432).
 func (s *Server) userProjectAny(r *http.Request) (*store.Project, error) {
-	id, err := pathID(r, "id")
+	raw := r.PathValue("id")
+	if id, err := uuid.Parse(raw); err == nil {
+		return store.GetUserProjectAny(r.Context(), s.d.Pool, userFrom(r.Context()).ID, id)
+	}
+	if raw == "" || Slug(raw) != raw {
+		return nil, db.ErrNotFound
+	}
+	rows, err := store.ListUserProjectsBySlug(r.Context(), s.d.Pool, userFrom(r.Context()).ID, raw)
 	if err != nil {
 		return nil, err
 	}
-	return store.GetUserProjectAny(r.Context(), s.d.Pool, userFrom(r.Context()).ID, id)
+	if len(rows) == 0 {
+		return nil, db.ErrNotFound
+	}
+	return &rows[0], nil
 }
 
 func (s *Server) resizeProject(w http.ResponseWriter, r *http.Request) error {

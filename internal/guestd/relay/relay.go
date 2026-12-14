@@ -301,6 +301,16 @@ type waiter struct {
 	done chan struct{}
 }
 
+// peerName keeps a session's last display label, wire id, window name, and
+// last-seen time by session key so events from a recently exited peer still
+// name it while letting reapLocked bound the map over long uptimes (ENG-319).
+type peerName struct {
+	label  string
+	id     string
+	window string
+	seen   time.Time
+}
+
 // Relay is the machine's relay. One lock covers every check and every
 // counter it moves.
 type Relay struct {
@@ -321,9 +331,9 @@ type Relay struct {
 	wakes   map[string]string
 	ids     map[string]idRecord
 	idOrder []string
-	// names: a session's name and id by key, kept so an event from an
+	// names: a session's last name and id by key, kept so an event from an
 	// agent that has since gone still names it.
-	names map[string][2]string
+	names map[string]peerName
 	// questions are the question ids already taken (ObserveQuestion).
 	questions map[string]bool
 	drainCh   chan struct{}
@@ -344,7 +354,7 @@ func New(cfg Config) *Relay {
 		hops: map[string]int{}, arms: map[string][]arm{}, subs: map[string][]sub{},
 		mail: map[string][]*Event{}, outbox: map[string][]*queuedSend{}, waiters: map[string]*waiter{},
 		sends: map[string][]time.Time{}, pairs: map[string][]time.Time{}, pends: map[string]pend{},
-		wakes: map[string]string{}, ids: map[string]idRecord{}, names: map[string][2]string{},
+		wakes: map[string]string{}, ids: map[string]idRecord{}, names: map[string]peerName{},
 		drainCh: make(chan struct{}, 1)}
 	r.loadIDs()
 	return r
@@ -356,10 +366,15 @@ func errOff() error {
 	return refuse(CodeOff, "the agent relay is off for this machine")
 }
 
-// key is how the relay keeps a session: a window by its name, which
-// stays the same when the watcher finds the window's process later
-// (cr-relay pass 3), and an agent with no terminal by its process.
+// key is how the relay keeps a session: a tmux window by its immutable tmux
+// window id ("@12", ENG-319) so `tmux rename-window` never resets hop, rate,
+// or pair budgets or strands mailboxes and subscriptions; herdr panes and
+// legacy fixtures without WindowID by window name; and an agent with no
+// terminal by its process.
 func key(a sample.RelayAgent) string {
+	if a.WindowID != "" {
+		return "wid:" + a.WindowID
+	}
 	if a.Window != "" {
 		return "w:" + a.Window
 	}
@@ -688,8 +703,8 @@ func (r *Relay) send(ctx context.Context, pid int, req SendRequest) (SendResult,
 		r.mu.Unlock()
 		return res, refuse(CodeSelf, "that is this agent's own id")
 	}
-	r.names[fk] = [2]string{sender, from.ID}
-	r.names[tk] = [2]string{label(to), to.ID}
+	r.names[fk] = peerName{label: sender, id: from.ID, window: name(from), seen: now}
+	r.names[tk] = peerName{label: label(to), id: to.ID, window: name(to), seen: now}
 	hop := r.hops[fk] + 1
 	r.sends[fk] = prune(r.sends[fk], now, time.Minute)
 	pk := pairKey(fk, tk)
@@ -921,7 +936,7 @@ func (r *Relay) SayDropped(sayID, why string) {
 			r.outbox[p.to] = append([]*queuedSend{q}, r.outbox[p.to]...)
 			return
 		}
-		r.postLocked(p.from, &Event{Kind: KindNotDelivered, From: p.toID, FromName: r.names[p.to][0], ReplyTo: p.msgID, Message: why, at: now})
+		r.postLocked(p.from, &Event{Kind: KindNotDelivered, From: p.toID, FromName: r.names[p.to].label, ReplyTo: p.msgID, Message: why, at: now})
 		if rec, seen := r.ids[p.idKey]; seen {
 			rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
 			r.ids[p.idKey] = rec
@@ -1006,28 +1021,56 @@ func (r *Relay) saveIDsLocked() {
 	_ = os.Rename(tmp, r.cfg.IDsFile)
 }
 
-// Observe takes a hook from an agent: window for a tmux window's agent,
-// proc ("pid:starttime") for a registry record. A prompt starts a turn
-// (on the deliveries armed for it, or a person's turn at hop 0); a
-// completion or an error ends one and tells its subscribers; needs_input
-// and a question tell them and keep them.
-func (r *Relay) Observe(window, proc, kind, summary string) {
-	var a *sample.RelayAgent
-	for _, x := range r.cfg.Source.RelayAgents() {
+func findAgent(all []sample.RelayAgent, window, proc string) *sample.RelayAgent {
+	for _, x := range all {
 		if (window != "" && x.Window == window) || (window == "" && proc != "" && x.Proc == proc) {
 			x := x
-			a = &x
-			break
+			return &x
 		}
 	}
+	return nil
+}
+
+// ObserveHook takes a hook from the hook socket together with the socket
+// peer's kernel-verified PID (SO_PEERCRED). It verifies caller ownership of
+// the target session via /proc before resetting hop budgets or delivering
+// turn-end events, so a process in window A or outside tmux cannot spoof
+// hooks for window B (ENG-318). Returns true if the hook was accepted.
+func (r *Relay) ObserveHook(pid int, window, proc, kind, summary string) bool {
+	all := r.cfg.Source.RelayAgents()
+	a := findAgent(all, window, proc)
+	if a == nil {
+		return false
+	}
+	if !r.verifyHookCaller(pid, *a, all) {
+		r.log.Warn("relay hook caller rejected", "event", "relay_hook_rejected",
+			"target_id", a.ID, "kind", kind)
+		return false
+	}
+	r.observeAgent(*a, kind, summary)
+	return true
+}
+
+// Observe takes a trusted hook (such as a windowless agent hook whose proc
+// was already derived from SO_PEERCRED, or a direct test call): window for a
+// tmux window's agent, proc ("pid:starttime") for a registry record. A prompt
+// starts a turn (on the deliveries armed for it, or a person's turn at hop 0);
+// a completion or an error ends one and tells its subscribers; needs_input
+// and a question tell them and keep them.
+func (r *Relay) Observe(window, proc, kind, summary string) {
+	a := findAgent(r.cfg.Source.RelayAgents(), window, proc)
 	if a == nil {
 		return
 	}
-	k := key(*a)
+	r.observeAgent(*a, kind, summary)
+}
+
+func (r *Relay) observeAgent(a sample.RelayAgent, kind, summary string) {
+	k := key(a)
 	now := r.now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.names[k] = [2]string{label(*a), a.ID}
+	r.names[k] = peerName{label: label(a), id: a.ID, window: name(a), seen: now}
 	switch kind {
 	case sample.KindPrompt:
 		arms := r.arms[k]
@@ -1067,7 +1110,7 @@ func (r *Relay) Observe(window, proc, kind, summary string) {
 			ev = KindQuestion
 		}
 		for _, s := range r.subs[k] {
-			r.postLocked(s.key, &Event{Kind: ev, From: a.ID, FromName: label(*a), ReplyTo: s.msgID,
+			r.postLocked(s.key, &Event{Kind: ev, From: a.ID, FromName: label(a), ReplyTo: s.msgID,
 				Summary: truncate(summary, sample.SayTextCap/4), at: now})
 		}
 		if kind == sample.KindCompleted || kind == sample.KindError {
@@ -1094,6 +1137,16 @@ func (r *Relay) signalDrain() {
 // sends an open question again on every hostd connection, so each id is
 // taken once.
 func (r *Relay) ObserveQuestion(id, window, proc, text string) {
+	all := r.cfg.Source.RelayAgents()
+	a := findAgent(all, window, proc)
+	if a == nil {
+		return
+	}
+	if !r.verifyQuestionCaller(proc, *a, all) {
+		r.log.Warn("relay question caller rejected", "event", "relay_hook_rejected",
+			"target_id", a.ID, "kind", KindQuestion)
+		return
+	}
 	r.mu.Lock()
 	if r.questions == nil {
 		r.questions = map[string]bool{}
@@ -1107,7 +1160,7 @@ func (r *Relay) ObserveQuestion(id, window, proc, text string) {
 	}
 	r.questions[id] = true
 	r.mu.Unlock()
-	r.Observe(window, proc, KindQuestion, text)
+	r.observeAgent(*a, KindQuestion, text)
 }
 
 // postLocked hands ev to k's open agent_wait, or keeps it in k's mailbox.
@@ -1189,11 +1242,9 @@ func (r *Relay) resolveWaitFrom(from string, all []sample.RelayAgent) string {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for k, pair := range r.names {
-		id := pair[1]
-		win := strings.TrimPrefix(k, "w:")
-		if id == from || win == from || pair[0] == from || (len(from) >= 6 && strings.HasPrefix(id, from)) {
-			return id
+	for _, p := range r.names {
+		if p.id == from || p.window == from || p.label == from || (len(from) >= 6 && strings.HasPrefix(p.id, from)) {
+			return p.id
 		}
 	}
 	return from
@@ -1227,16 +1278,16 @@ func (r *Relay) timeoutEvent(k, wantFrom string, noWait bool) Event {
 		seen[tk] = true
 		if a, ok := byKey[tk]; ok {
 			waiting = append(waiting, PeerStatus{ID: a.ID, Name: name(a), State: a.State, Queued: queuedByKey[tk]})
-		} else if pair, ok := r.names[tk]; ok {
-			waiting = append(waiting, PeerStatus{ID: pair[1], Name: pair[0], State: "exited"})
+		} else if p, ok := r.names[tk]; ok {
+			waiting = append(waiting, PeerStatus{ID: p.id, Name: p.label, State: "exited"})
 		}
 	}
 	if wantFrom != "" {
 		if a, ok := byID[wantFrom]; ok {
 			addKey(key(a))
 		} else {
-			for tk, pair := range r.names {
-				if pair[1] == wantFrom {
+			for tk, p := range r.names {
+				if p.id == wantFrom {
 					addKey(tk)
 					break
 				}
@@ -1421,7 +1472,11 @@ func (r *Relay) expireLocked(k string, now time.Time) {
 			kept = append(kept, e)
 		}
 	}
-	r.mail[k] = kept
+	if len(kept) == 0 {
+		delete(r.mail, k)
+	} else {
+		r.mail[k] = kept
+	}
 }
 
 func (r *Relay) expireOutboxLocked(k string, now time.Time) {
@@ -1436,7 +1491,7 @@ func (r *Relay) expireOutboxLocked(k string, now time.Time) {
 			continue
 		}
 		why := "queued message expired before " + q.toName + " became free"
-		r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[q.to][0], ReplyTo: q.msgID, Message: why, at: now})
+		r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[q.to].label, ReplyTo: q.msgID, Message: why, at: now})
 		if rec, seen := r.ids[q.idKey]; seen {
 			rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
 			r.ids[q.idKey] = rec
@@ -1496,7 +1551,7 @@ func (r *Relay) DrainOutbox(ctx context.Context) {
 		if !ok {
 			for _, q := range r.outbox[tk] {
 				why := q.toName + " closed before your queued message went in"
-				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk][0], ReplyTo: q.msgID, Message: why, at: now})
+				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk].label, ReplyTo: q.msgID, Message: why, at: now})
 				if rec, seen := r.ids[q.idKey]; seen {
 					rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
 					r.ids[q.idKey] = rec
@@ -1556,7 +1611,7 @@ func (r *Relay) DrainOutbox(ctx context.Context) {
 			switch sysdep.CodeOf(err) {
 			case CodeAtDialog:
 				why := name(to) + " is showing a dialog, so the message was not typed; its user has to answer it"
-				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk][0], ReplyTo: q.msgID, Message: why, at: r.now()})
+				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk].label, ReplyTo: q.msgID, Message: why, at: r.now()})
 				if rec, seen := r.ids[q.idKey]; seen {
 					rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
 					r.ids[q.idKey] = rec
@@ -1564,7 +1619,7 @@ func (r *Relay) DrainOutbox(ctx context.Context) {
 				}
 			case CodeNotFound:
 				why := name(to) + " closed before your queued message went in"
-				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk][0], ReplyTo: q.msgID, Message: why, at: r.now()})
+				r.postLocked(q.from, &Event{Kind: KindNotDelivered, From: q.toID, FromName: r.names[tk].label, ReplyTo: q.msgID, Message: why, at: r.now()})
 				if rec, seen := r.ids[q.idKey]; seen {
 					rec.State, rec.Code, rec.Message = "", KindNotDelivered, why
 					r.ids[q.idKey] = rec
@@ -1615,6 +1670,7 @@ func (r *Relay) Wake(ctx context.Context) {
 	}
 	var wakes []wake
 	r.mu.Lock()
+	r.reapLocked(byKey, now)
 	keys := make([]string, 0, len(r.mail))
 	for k := range r.mail {
 		keys = append(keys, k)
@@ -1680,6 +1736,169 @@ func (r *Relay) Wake(ctx context.Context) {
 			}
 		}
 		r.log.Info("relay wake", "event", "relay_wake", "to_id", w.to.ID, "events", len(w.evs))
+	}
+}
+
+// reapLocked removes expired budgets and stale session state so immutable tmux
+// window IDs ("@1", "@2", ...) never accumulate unboundedly across long
+// uptimes, while preserving budgets, unread mail, arms, and subscriptions
+// across transient watcher misses such as a renamed window running a
+// foreground command or focusing a split shell pane (ENG-319). Caller holds
+// r.mu.
+func (r *Relay) reapLocked(byKey map[string]sample.RelayAgent, now time.Time) {
+	live := func(k string) bool { _, ok := byKey[k]; return ok }
+	for k, a := range byKey {
+		if p, ok := r.names[k]; ok {
+			p.label = label(a)
+			p.id = a.ID
+			p.window = name(a)
+			p.seen = now
+			r.names[k] = p
+		}
+	}
+	stale := func(k string) bool {
+		if live(k) {
+			return false
+		}
+		p, ok := r.names[k]
+		return !ok || now.Sub(p.seen) >= EventTTL
+	}
+
+	// sends, pairs, arms, and mail are governed strictly by their own TTLs,
+	// never wiped on a single !live(k) tick.
+	for k, as := range r.arms {
+		kept := as[:0]
+		for _, a := range as {
+			if now.Sub(a.at) <= ArmTTL {
+				kept = append(kept, a)
+			}
+		}
+		if len(kept) == 0 {
+			delete(r.arms, k)
+		} else {
+			r.arms[k] = kept
+		}
+	}
+	for k, ts := range r.sends {
+		ts = prune(ts, now, time.Minute)
+		if len(ts) == 0 {
+			delete(r.sends, k)
+		} else {
+			r.sends[k] = ts
+		}
+	}
+	for pk, ts := range r.pairs {
+		ts = prune(ts, now, time.Hour)
+		if len(ts) == 0 {
+			delete(r.pairs, pk)
+		} else {
+			r.pairs[pk] = ts
+		}
+	}
+	for k := range r.mail {
+		r.expireLocked(k, now)
+	}
+
+	// hops and subs have no intrinsic timestamp; reap them only after the
+	// session has stayed absent past EventTTL (or cap non-live entries at
+	// IDsKept under rapid window churn).
+	for k := range r.hops {
+		if stale(k) {
+			delete(r.hops, k)
+		}
+	}
+	if len(r.hops) > IDsKept {
+		r.capStaleKeysLocked(byKey, func(k string) bool { _, ok := r.hops[k]; return ok }, func(k string) { delete(r.hops, k) }, len(r.hops)-IDsKept)
+	}
+	for k, ss := range r.subs {
+		if len(ss) == 0 || stale(k) {
+			delete(r.subs, k)
+		}
+	}
+	if len(r.subs) > IDsKept {
+		r.capStaleKeysLocked(byKey, func(k string) bool { _, ok := r.subs[k]; return ok }, func(k string) { delete(r.subs, k) }, len(r.subs)-IDsKept)
+	}
+
+	// Keep r.names for live sessions, referenced keys, and recently exited
+	// peers (up to EventTTL, hard-capped at IDsKept under rapid churn).
+	ref := make(map[string]bool, len(byKey))
+	for k := range byKey {
+		ref[k] = true
+	}
+	for k := range r.hops {
+		ref[k] = true
+	}
+	for k := range r.mail {
+		ref[k] = true
+	}
+	for k := range r.outbox {
+		ref[k] = true
+	}
+	for _, p := range r.pends {
+		ref[p.from] = true
+		ref[p.to] = true
+	}
+	for k, ss := range r.subs {
+		ref[k] = true
+		for _, s := range ss {
+			ref[s.key] = true
+		}
+	}
+	for k, as := range r.arms {
+		ref[k] = true
+		for _, a := range as {
+			ref[a.sub] = true
+		}
+	}
+	for k := range r.waiters {
+		ref[k] = true
+	}
+	for k, p := range r.names {
+		if !ref[k] && now.Sub(p.seen) >= EventTTL {
+			delete(r.names, k)
+		}
+	}
+	if len(r.names) > IDsKept {
+		type staleName struct {
+			k    string
+			seen time.Time
+		}
+		var cand []staleName
+		for k, p := range r.names {
+			if !ref[k] {
+				cand = append(cand, staleName{k: k, seen: p.seen})
+			}
+		}
+		sort.Slice(cand, func(i, j int) bool { return cand[i].seen.Before(cand[j].seen) })
+		for _, c := range cand {
+			if len(r.names) <= IDsKept {
+				break
+			}
+			delete(r.names, c.k)
+		}
+	}
+}
+
+// capStaleKeysLocked evicts up to excess non-live keys ordered oldest-seen
+// first so extreme window churn within EventTTL cannot grow hops or subs
+// unboundedly. Caller holds r.mu.
+func (r *Relay) capStaleKeysLocked(byKey map[string]sample.RelayAgent, has func(string) bool, del func(string), excess int) {
+	if excess <= 0 {
+		return
+	}
+	type staleKey struct {
+		k    string
+		seen time.Time
+	}
+	var cand []staleKey
+	for k, p := range r.names {
+		if _, live := byKey[k]; !live && has(k) {
+			cand = append(cand, staleKey{k: k, seen: p.seen})
+		}
+	}
+	sort.Slice(cand, func(i, j int) bool { return cand[i].seen.Before(cand[j].seen) })
+	for i := 0; i < len(cand) && i < excess; i++ {
+		del(cand[i].k)
 	}
 }
 

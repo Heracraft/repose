@@ -13,6 +13,7 @@ import (
 	"github.com/heracraft/repose/internal/api/webhooks"
 	"github.com/heracraft/repose/internal/db"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
+	"github.com/heracraft/repose/internal/msglink"
 	"github.com/heracraft/repose/internal/multiplexer"
 	"github.com/heracraft/repose/internal/triggerrun"
 	"github.com/heracraft/repose/internal/triggerspec"
@@ -1111,6 +1112,13 @@ func (s *Store) Apply(ctx context.Context, rep Report) (Run, bool, error) {
 	}
 	if len(rep.Reason) > ReasonCap {
 		rep.Reason = rep.Reason[:ReasonCap]
+	}
+	// Validate link_url and link_label on the API boundary even if a hostile
+	// owned host bypasses hostd's check (ENG-321, I-931).
+	if l, err := msglink.Check(rep.LinkURL, rep.LinkLabel); err == nil && l.Set() {
+		rep.LinkURL, rep.LinkLabel = l.URL, l.Label
+	} else {
+		rep.LinkURL, rep.LinkLabel = "", ""
 	}
 	source := rep.Source
 	if source == "" {

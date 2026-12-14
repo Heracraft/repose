@@ -97,6 +97,8 @@ type billingView struct {
 	TrialCreditCents int64      `json:"trial_credit_cents"`
 	// OwnTrial is the Own hardware trial, {days, ends_at} (I-1814).
 	OwnTrial map[string]any `json:"own_trial"`
+	// Pass is a hosted trial pass (I-2111), active or recently ended.
+	Pass *PassGrantView `json:"pass"`
 }
 
 type limitsView struct {
@@ -385,24 +387,49 @@ func slugOf(name string) string {
 	return s
 }
 
-// project finds a live project the user owns; anything else is not_found
-// so a stranger cannot tell a foreign id from a missing one.
+// project finds a live project the user owns by UUID or slug (ENG-432);
+// anything else is not_found so a stranger cannot tell a foreign id from a
+// missing one.
 func (f *Fake) project(u *userRec, id string) (*project, *apiError) {
-	p, ok := f.projects[id]
-	if !ok || p.owner != u.ID || p.destroyed {
-		return nil, notFound("project")
+	if p, ok := f.projects[id]; ok {
+		if p.owner != u.ID || p.destroyed {
+			return nil, notFound("project")
+		}
+		return p, nil
 	}
-	return p, nil
+	for _, p := range f.projects {
+		if p.owner == u.ID && !p.destroyed && p.Slug == id {
+			return p, nil
+		}
+	}
+	return nil, notFound("project")
 }
 
 // projectAny is project, but a destroyed one is still visible (its last
 // snapshot is kept for retentionDays).
 func (f *Fake) projectAny(u *userRec, id string) (*project, *apiError) {
-	p, ok := f.projects[id]
-	if !ok || p.owner != u.ID {
-		return nil, notFound("project")
+	if p, ok := f.projects[id]; ok {
+		if p.owner != u.ID {
+			return nil, notFound("project")
+		}
+		return p, nil
 	}
-	return p, nil
+	var destroyed *project
+	for _, p := range f.projects {
+		if p.owner != u.ID || p.Slug != id {
+			continue
+		}
+		if !p.destroyed {
+			return p, nil
+		}
+		if destroyed == nil || p.destroyedAt.After(destroyed.destroyedAt) {
+			destroyed = p
+		}
+	}
+	if destroyed != nil {
+		return destroyed, nil
+	}
+	return nil, notFound("project")
 }
 
 func (f *Fake) userProjects(u *userRec) []*project {

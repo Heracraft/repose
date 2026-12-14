@@ -1,11 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
+	AUTO_SIGNIN_COOLDOWN_MS,
+	AUTO_SIGNIN_WINDOW_MS,
 	DEFAULT_RETURN,
 	RETURN_PATHS,
+	autoSignInTargetOf,
 	authorizationUrl,
+	canAutoSignIn,
+	clearAutoSignIn,
 	decodeFlow,
 	encodeFlow,
+	isPrivatePath,
+	isPrivateReturn,
+	privateReturnOf,
+	privateRouteAction,
+	recordAutoSignIn,
 	safeReturnPath,
+	safeSessionStorage,
 	signinHref,
 	tokenEndpoint,
 	type SignInFlow
@@ -19,6 +30,12 @@ import {
 describe('safeReturnPath', () => {
 	it('keeps a path that is on the allow-list', () => {
 		for (const path of RETURN_PATHS) expect(safeReturnPath(path)).toBe(path);
+		expect(safeReturnPath('/try/tim-plus-14')).toBe('/try/tim-plus-14');
+		expect(safeReturnPath('/try/abcd-efgh-jkmn')).toBe('/try/abcd-efgh-jkmn');
+		expect(safeReturnPath('/try/ab')).toBe(DEFAULT_RETURN);
+		expect(safeReturnPath('/try/bad-')).toBe(DEFAULT_RETURN);
+		expect(safeReturnPath('/try/../../evil')).toBe(DEFAULT_RETURN);
+		expect(safeReturnPath('/try/abc?x=1')).toBe(DEFAULT_RETURN);
 	});
 
 	it('refuses anything else, off-origin or not', () => {
@@ -144,5 +161,146 @@ describe('the answer link as a return path', () => {
 		]) {
 			expect(safeReturnPath(raw)).toBe(DEFAULT_RETURN);
 		}
+	});
+});
+
+// ENG-137 / I-2330: private dashboard routes go straight into sign-in, preserve
+// exact path/query/hash safely, and guard against infinite redirect loops.
+describe('private routes and auto sign-in guard (I-2330)', () => {
+	it('recognises all seven dashboard prefixes and excludes public routes', () => {
+		for (const p of [
+			'/projects',
+			'/projects/my-app/snapshots',
+			'/questions',
+			'/billing',
+			'/settings/tokens',
+			'/workspace/my-app',
+			'/hosts',
+			'/connectors',
+			'/connectors/aws'
+		]) {
+			expect(isPrivatePath(p), p).toBe(true);
+		}
+		for (const pub of ['/', '/docs', '/docs/cli', '/try/founder-14', '/terms', '/privacy', '/callback']) {
+			expect(isPrivatePath(pub), pub).toBe(false);
+		}
+	});
+
+	it('preserves safe private path, query, and hash and rejects escapes', () => {
+		expect(privateReturnOf(new URL('https://repose.run/projects/my-app/events?events_kind=errors#top'))).toBe(
+			'/projects/my-app/events?events_kind=errors#top'
+		);
+		expect(privateReturnOf(new URL('https://repose.run/hosts'))).toBe('/hosts');
+		expect(privateReturnOf(new URL('https://repose.run/try/founder-14'))).toBeUndefined();
+		for (const bad of [
+			'//evil.example/projects',
+			'/projects/../evil',
+			'/projects\\@evil.example',
+			'https://evil.example/projects',
+			'/docs/cli',
+			'/projects\r\nLocation: https://evil.example'
+		]) {
+			expect(isPrivateReturn(bad), bad).toBe(false);
+		}
+	});
+
+	it('stops redirect loops via cooldown and sliding window cap', () => {
+		const bag = new Map<string, string>();
+		const store = {
+			getItem: (k: string) => bag.get(k) ?? null,
+			setItem: (k: string, v: string) => {
+				bag.set(k, v);
+			},
+			removeItem: (k: string) => {
+				bag.delete(k);
+			}
+		};
+
+		const t0 = 1_000_000;
+		expect(canAutoSignIn(store, t0)).toBe(true);
+		expect(recordAutoSignIn(store, t0)).toBe(true);
+
+		// Immediate bounce-back inside cooldown is blocked.
+		expect(canAutoSignIn(store, t0 + 1_500)).toBe(false);
+		expect(canAutoSignIn(store, t0 + AUTO_SIGNIN_COOLDOWN_MS - 1)).toBe(false);
+
+		// After cooldown, a second attempt is allowed, then the window cap trips.
+		const t1 = t0 + AUTO_SIGNIN_COOLDOWN_MS;
+		expect(canAutoSignIn(store, t1)).toBe(true);
+		expect(recordAutoSignIn(store, t1)).toBe(true);
+		expect(canAutoSignIn(store, t1 + AUTO_SIGNIN_COOLDOWN_MS)).toBe(false);
+
+		// After the window expires, automatic sign-in works again.
+		expect(canAutoSignIn(store, t1 + AUTO_SIGNIN_WINDOW_MS)).toBe(true);
+
+		// Explicit clear (deliberate sign-out or manual Sign in) resets immediately.
+		clearAutoSignIn(store);
+		expect(canAutoSignIn(store, t1 + 100)).toBe(true);
+
+		// Unavailable storage refuses auto-redirect rather than risking an unguarded loop.
+		const broken = {
+			getItem: () => {
+				throw new Error('blocked');
+			},
+			setItem: () => {
+				throw new Error('blocked');
+			}
+		};
+		expect(canAutoSignIn(broken, t0)).toBe(false);
+		expect(recordAutoSignIn(broken, t0)).toBe(false);
+	});
+
+	it('returns null from safeSessionStorage when the global getter throws SecurityError', () => {
+		const desc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+		Object.defineProperty(globalThis, 'sessionStorage', {
+			configurable: true,
+			get() {
+				throw new DOMException('blocked', 'SecurityError');
+			}
+		});
+		try {
+			const store = safeSessionStorage();
+			expect(store).toBeNull();
+			expect(canAutoSignIn(store)).toBe(false);
+			expect(recordAutoSignIn(store)).toBe(false);
+			expect(() => clearAutoSignIn(store)).not.toThrow();
+		} finally {
+			if (desc) Object.defineProperty(globalThis, 'sessionStorage', desc);
+			else Reflect.deleteProperty(globalThis, 'sessionStorage');
+		}
+	});
+
+	it('handles suppressed state, public reset, and unnormalizable private URLs cleanly', () => {
+		// Unnormalizable private query (backslash) falls back to the bare private pathname.
+		const oddQuery = new URL('https://repose.run/projects?q=a\\b');
+		expect(privateReturnOf(oddQuery)).toBeUndefined();
+		expect(autoSignInTargetOf(oddQuery)).toBe('/projects');
+		expect(
+			privateRouteAction({ url: oddQuery, authenticated: false, suppressed: false })
+		).toEqual({ kind: 'redirect', target: '/projects' });
+
+		// Public route requests resetting suppression so a later private visit redirects normally.
+		expect(
+			privateRouteAction({
+				url: new URL('https://repose.run/'),
+				authenticated: false,
+				suppressed: true
+			})
+		).toEqual({ kind: 'public', resetSuppressed: true });
+
+		// Staying on a private route while suppressed falls back to a Sign in prompt instead of spinning.
+		expect(
+			privateRouteAction({
+				url: new URL('https://repose.run/hosts'),
+				authenticated: false,
+				suppressed: true
+			})
+		).toEqual({ kind: 'fallback', target: '/hosts' });
+
+		// An unnormalizable private pathname falls back rather than spinning.
+		const oddPath = { pathname: '/projects/../projects', search: '', hash: '' } as URL;
+		expect(
+			privateRouteAction({ url: oddPath, authenticated: false, suppressed: false })
+		).toEqual({ kind: 'fallback', target: undefined });
 	});
 });

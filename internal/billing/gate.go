@@ -83,6 +83,8 @@ type Request struct {
 
 // OnOwnHost reports whether the project lives on a host its account owns
 // (DECISIONS I-1704), the same term RunningMemory excludes by.
+// OnOwnHost reports whether projectID sits on a host the project's
+// account owns.
 func OnOwnHost(ctx context.Context, q store.Querier, projectID uuid.UUID) (bool, error) {
 	if projectID == uuid.Nil {
 		return false, nil
@@ -91,6 +93,17 @@ func OnOwnHost(ctx context.Context, q store.Querier, projectID uuid.UUID) (bool,
 	err := q.QueryRow(ctx, `select exists (select 1 from projects p join hosts h on h.id = p.host_id
 		where p.id = $1 and h.owner_account_id = p.user_id)`, projectID).Scan(&own)
 	return own, err
+}
+
+// OnFleetHost reports whether projectID sits on a host repose owns.
+func OnFleetHost(ctx context.Context, q store.Querier, projectID uuid.UUID) (bool, error) {
+	if projectID == uuid.Nil {
+		return false, nil
+	}
+	var fleet bool
+	err := q.QueryRow(ctx, `select exists (select 1 from projects p join hosts h on h.id = p.host_id
+		where p.id = $1 and h.owner_account_id is null)`, projectID).Scan(&fleet)
+	return fleet, err
 }
 
 // Gate decides.
@@ -167,7 +180,18 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 	if err != nil {
 		return nil, err
 	}
+	now := g.Now()
 	if sub == nil || !g.Enabled {
+		// Hosted trial pass (DECISIONS I-2111, I-2112): enforced with the
+		// pass's real plan limits (memory, disk, 1x egress) whenever no paid
+		// subscription is active.
+		pass, err := ActivePass(ctx, q, u.ID, now)
+		if err != nil {
+			return nil, err
+		}
+		if pass != nil {
+			return g.checkPlan(ctx, q, u, req, pass.PlanInfo(), pass.Period(), true, url)
+		}
 		// The Own hardware trial (DECISIONS I-1814): while it runs, a
 		// machine on a host the account owns runs, as on Own hardware; once
 		// it has ended, or a plan has, such a machine needs a plan, in
@@ -180,7 +204,7 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 			}
 		}
 		trial := OwnTrialOf(u)
-		if own && !trial.Ended(g.Now()) {
+		if own && !trial.Ended(now) {
 			// Before the trial starts (a host still installing, or an
 			// account that had hosts before the trial existed, cr-free
 			// P2-1) and while it runs. A joined host starts it here.
@@ -191,7 +215,11 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 		}
 		msg := fmt.Sprintf("Choose a plan at %s first.", url)
 		if own {
-			msg = OwnNeedsPlanMessage(trial, g.Now(), url)
+			msg = OwnNeedsPlanMessage(trial, now, url)
+		} else if latest, err := LatestPass(ctx, q, u.ID); err != nil {
+			return nil, err
+		} else if latest != nil && latest.Ended(now) {
+			msg = PassNeedsPlanMessage(latest, url)
 		}
 		r := &Refusal{Reason: ReasonSubscriptionRequired, Message: msg, Detail: map[string]any{"reason": ReasonSubscriptionRequired, "waitlist": nil}}
 		if place, err := WaitlistPlace(ctx, q, u.ID); err != nil {
@@ -208,13 +236,18 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 		}
 		return r, nil
 	}
-	period := sub.Period(g.Now())
+	period := sub.Period(now)
 	plan := sub.PlanFor(period.Start)
 	if (sub.Status == StatusPastDue || u.BillingStatus == "past_due") && !req.Resume {
 		return &Refusal{Reason: ReasonPastDue, Message: fmt.Sprintf("Your last payment failed. Update your card at %s to start machines again.", url), Detail: map[string]any{"reason": ReasonPastDue, "plan": plan.ID}}, nil
 	}
+	return g.checkPlan(ctx, q, u, req, plan, period, false, url)
+}
+
+func (g *Gate) checkPlan(ctx context.Context, q store.Querier, u *store.User, req Request, plan Plan, period Period, isPass bool, url string) (*Refusal, error) {
 	own := req.OwnHost
 	if !own {
+		var err error
 		if own, err = OnOwnHost(ctx, q, req.Project); err != nil {
 			return nil, err
 		}
@@ -228,6 +261,14 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 		return nil, nil
 	}
 	if !plan.SellsFleetMemory() {
+		// If this project already lives on one of repose's servers (e.g.
+		// created during a hosted pass or hosted plan before switching to
+		// Own hardware), refuse starting it on the fleet.
+		if fleet, err := OnFleetHost(ctx, q, req.Project); err != nil {
+			return nil, err
+		} else if fleet {
+			return g.HostedRefusal(plan.ID), nil
+		}
 		// A plan that sells no memory on repose's hosts refuses nothing
 		// by memory, disk or egress: the machine runs on the user's own
 		// host, whose memory and disk are the limits, and whose traffic
@@ -251,14 +292,18 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 	if err != nil {
 		return nil, err
 	}
-	if plan.EgressStops(egress) {
+	if isPass {
+		if PassEgressStops(plan, egress) {
+			return PassEgressRefusal(plan, egress, url), nil
+		}
+	} else if plan.EgressStops(egress) {
 		return &Refusal{Reason: ReasonEgressLimit,
 			Message: fmt.Sprintf("Your machines on repose's servers are stopped until %s: this period's egress passed %d GB, four times the %s plan's %d GB allowance. Upgrade at %s, or wait for the period to end.",
 				period.End.Format("2 January"), plan.EgressHardStopBytes()>>30, plan.Name, plan.EgressGB, url),
 			Detail: map[string]any{"reason": ReasonEgressLimit, "plan": plan.ID, "limit_gb": plan.EgressHardStopBytes() >> 30, "used_gb": GBCeil(egress), "until": period.End}}, nil
 	}
 	if req.Class != "" {
-		if r, err := memoryRefusal(ctx, q, u.ID, plan, req.Class, req.Project, url); r != nil || err != nil {
+		if r, err := memoryRefusal(ctx, q, u.ID, plan, req.Class, req.Project, isPass, url); r != nil || err != nil {
 			return r, err
 		}
 	}
@@ -269,8 +314,14 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 		// it is how files are deleted to get under.
 		limit := int64(plan.DiskGB) << 30
 		if req.VolumeBytes > limit {
+			noun := "plan"
+			action := fmt.Sprintf("Upgrade at %s.", url)
+			if isPass {
+				noun = "pass"
+				action = fmt.Sprintf("Choose a plan at %s.", url)
+			}
 			return &Refusal{Reason: ReasonDiskLimit,
-				Message: fmt.Sprintf("Your %s plan has %d GB of disk, so one project's disk can be at most %d GB. Upgrade at %s.", plan.Name, plan.DiskGB, plan.DiskGB, url),
+				Message: fmt.Sprintf("Your %s %s has %d GB of disk, so one project's disk can be at most %d GB. %s", plan.Name, noun, plan.DiskGB, plan.DiskGB, action),
 				Detail:  map[string]any{"reason": ReasonDiskLimit, "plan": plan.ID, "limit_gb": plan.DiskGB, "volume_gb": GBCeil(req.VolumeBytes)}}, nil
 		}
 		held, _, err := HeldFleetDisk(ctx, q, u.ID)
@@ -278,7 +329,7 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 			return nil, err
 		}
 		if held+req.AddHeldBytes > limit {
-			return &Refusal{Reason: ReasonDiskLimit, Message: diskLimitMessage(plan, held, req.AddHeldBytes, url),
+			return &Refusal{Reason: ReasonDiskLimit, Message: diskLimitMessage(plan, held, req.AddHeldBytes, isPass, url),
 				Detail: map[string]any{"reason": ReasonDiskLimit, "plan": plan.ID, "limit_gb": plan.DiskGB, "used_gb": GBCeil(held), "held_gb": gbTenths(held), "need_gb": gbTenths(req.AddHeldBytes)}}, nil
 		}
 	}
@@ -287,7 +338,7 @@ func (g *Gate) check(ctx context.Context, q store.Querier, u *store.User, req Re
 
 // memoryRefusal is the plan_limit question: does a machine of class fit
 // beside the machines that hold the plan's memory now, project left out.
-func memoryRefusal(ctx context.Context, q store.Querier, userID uuid.UUID, plan Plan, class string, project uuid.UUID, url string) (*Refusal, error) {
+func memoryRefusal(ctx context.Context, q store.Querier, userID uuid.UUID, plan Plan, class string, project uuid.UUID, isPass bool, url string) (*Refusal, error) {
 	running, usedGB, err := RunningMemory(ctx, q, userID, project)
 	if err != nil {
 		return nil, err
@@ -299,7 +350,7 @@ func memoryRefusal(ctx context.Context, q store.Querier, userID uuid.UUID, plan 
 	for _, p := range running {
 		slugs = append(slugs, p.Slug)
 	}
-	return &Refusal{Reason: ReasonPlanLimit, Message: PlanLimitMessage(plan, class, slugs, url),
+	return &Refusal{Reason: ReasonPlanLimit, Message: planLimitMessage(plan, class, slugs, isPass, url),
 		Detail: map[string]any{"reason": ReasonPlanLimit, "plan": plan.ID, "limit_gb": plan.MemoryGB, "used_gb": usedGB, "projects": slugs}}, nil
 }
 
@@ -307,12 +358,17 @@ func memoryRefusal(ctx context.Context, q store.Querier, userID uuid.UUID, plan 
 // against the plan's disk and, when this would take them past it, about
 // how much it adds. A deleted file stops counting when the guest trims
 // its disk: daily, and when the machine stops (I-585).
-func diskLimitMessage(plan Plan, held, add int64, url string) string {
+func diskLimitMessage(plan Plan, held, add int64, isPass bool, url string) string {
+	noun := "plan"
 	fix := fmt.Sprintf("Destroy a project, or delete files in one (they stop counting within a day, or when it stops), or upgrade at %s.", url)
-	if held >= int64(plan.DiskGB)<<30 || add <= 0 {
-		return fmt.Sprintf("Your projects hold %s GB and your %s plan has %d GB of disk. %s", fmtGB(held), plan.Name, plan.DiskGB, fix)
+	if isPass {
+		noun = "pass"
+		fix = fmt.Sprintf("Destroy a project, or delete files in one (they stop counting within a day, or when it stops), or choose a plan at %s.", url)
 	}
-	return fmt.Sprintf("Your projects hold %s GB and your %s plan has %d GB of disk; this needs about %s GB more. %s", fmtGB(held), plan.Name, plan.DiskGB, fmtGB(add), fix)
+	if held >= int64(plan.DiskGB)<<30 || add <= 0 {
+		return fmt.Sprintf("Your projects hold %s GB and your %s %s has %d GB of disk. %s", fmtGB(held), plan.Name, noun, plan.DiskGB, fix)
+	}
+	return fmt.Sprintf("Your projects hold %s GB and your %s %s has %d GB of disk; this needs about %s GB more. %s", fmtGB(held), plan.Name, noun, plan.DiskGB, fmtGB(add), fix)
 }
 
 // fmtGB prints bytes as GB rounded up to a tenth, without a trailing
@@ -326,17 +382,33 @@ func fmtGB(bytes int64) string {
 // using it. Stop it, or upgrade at https://repose.run/billing."
 // The fake api sends the same words; its test holds them equal.
 func PlanLimitMessage(plan Plan, class string, slugs []string, url string) string {
+	return planLimitMessage(plan, class, slugs, false, url)
+}
+
+func planLimitMessage(plan Plan, class string, slugs []string, isPass bool, url string) string {
+	noun := "plan"
+	action := fmt.Sprintf("upgrade at %s", url)
+	if isPass {
+		noun = "pass"
+		action = fmt.Sprintf("choose a plan at %s", url)
+	}
 	need := ClassMemoryGB(class)
 	if need > plan.MemoryGB {
+		if isPass {
+			return fmt.Sprintf("Your %s pass runs %d GB at once and an %s machine needs %d GB. Choose %s at %s.", plan.Name, plan.MemoryGB, class, need, SmallestFor(class).Name, url)
+		}
 		return fmt.Sprintf("Your %s plan runs %d GB at once and an %s machine needs %d GB. Upgrade to %s at %s.", plan.Name, plan.MemoryGB, class, need, SmallestFor(class).Name, url)
 	}
 	switch len(slugs) {
 	case 0:
+		if isPass {
+			return fmt.Sprintf("Your %s pass runs %d GB at once. Choose a plan at %s.", plan.Name, plan.MemoryGB, url)
+		}
 		return fmt.Sprintf("Your %s plan runs %d GB at once. Upgrade at %s.", plan.Name, plan.MemoryGB, url)
 	case 1:
-		return fmt.Sprintf("Your %s plan runs %d GB at once and %s is using it. Stop it, or upgrade at %s.", plan.Name, plan.MemoryGB, slugs[0], url)
+		return fmt.Sprintf("Your %s %s runs %d GB at once and %s is using it. Stop it, or %s.", plan.Name, noun, plan.MemoryGB, slugs[0], action)
 	}
-	return fmt.Sprintf("Your %s plan runs %d GB at once and %s are using it. Stop one, or upgrade at %s.", plan.Name, plan.MemoryGB, joinAnd(slugs), url)
+	return fmt.Sprintf("Your %s %s runs %d GB at once and %s are using it. Stop one, or %s.", plan.Name, noun, plan.MemoryGB, joinAnd(slugs), action)
 }
 
 func joinAnd(s []string) string {
@@ -372,8 +444,14 @@ func LimitsFor(u *store.User, sub *Sub) Limits { return LimitsAt(u, sub, time.No
 
 // LimitsAt is LimitsFor at now, the gate's clock (cr-free P3-7).
 func LimitsAt(u *store.User, sub *Sub, now time.Time) Limits {
+	return LimitsAtWithPass(u, sub, nil, now)
+}
+
+// LimitsAtWithPass computes a user's limits from their live subscription or,
+// when none exists, an active hosted pass (DECISIONS I-2111).
+func LimitsAtWithPass(u *store.User, sub *Sub, pass *UserPass, now time.Time) Limits {
 	if sub != nil && sub.Live() {
-		p := sub.PlanFor(sub.Period(time.Now()).Start)
+		p := sub.PlanFor(sub.Period(now).Start)
 		xl := 0
 		if p.AllowsXL() {
 			xl = 1
@@ -382,7 +460,15 @@ func LimitsAt(u *store.User, sub *Sub, now time.Time) Limits {
 		// what "no limit from the plan" looks like here: the client reads
 		// 0 as "the plan does not cap this" and prints no figure against
 		// it (internal/cli's planLine), and hosts is the one limit it has.
-		return Limits{Projects: AccountProjectCap(u.ProjectLimit), XL: xl, MemoryGB: p.MemoryGB, DiskGB: p.DiskGB, EgressGB: p.EgressGB, Hosts: planHosts(u, sub, now), Plan: &p}
+		return Limits{Projects: AccountProjectCap(u.ProjectLimit), XL: xl, MemoryGB: p.MemoryGB, DiskGB: p.DiskGB, EgressGB: p.EgressGB, Hosts: planHosts(u, sub, pass, now), Plan: &p}
+	}
+	if u.BillingStatus != "exempt" && pass != nil && pass.Active(now) {
+		p := pass.PlanInfo()
+		xl := 0
+		if p.AllowsXL() {
+			xl = 1
+		}
+		return Limits{Projects: AccountProjectCap(u.ProjectLimit), XL: xl, MemoryGB: p.MemoryGB, DiskGB: p.DiskGB, EgressGB: p.EgressGB, Hosts: planHosts(u, nil, pass, now), Plan: &p}
 	}
 	l := Limits{Projects: AccountProjectCap(u.ProjectLimit), XL: u.XLLimit, MemoryGB: Solo.MemoryGB, DiskGB: Solo.DiskGB, EgressGB: Solo.EgressGB}
 	if u.BillingStatus == "exempt" {
@@ -393,7 +479,7 @@ func LimitsAt(u *store.User, sub *Sub, now time.Time) Limits {
 			l.XL = 1
 		}
 	}
-	l.Hosts = planHosts(u, sub, now)
+	l.Hosts = planHosts(u, sub, nil, now)
 	return l
 }
 

@@ -5,9 +5,15 @@
 	import { afterNavigate, goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import { Toaster, toast } from 'svelte-sonner';
-	import { authState, initAuth, rememberPrivateReturn } from '$lib/auth.svelte';
-	import { isAnswerReturn, isPrivatePath, signinHref } from '$lib/signin';
+	import { Toaster } from 'svelte-sonner';
+	import {
+		authState,
+		initAuth,
+		onSignInLinkClick,
+		rememberPrivateReturn,
+		startAutoSignIn
+	} from '$lib/auth.svelte';
+	import { autoSignInTargetOf, isPrivatePath, privateRouteAction, signinHref } from '$lib/signin';
 	import { reachability } from '$lib/api/reachability.svelte';
 	import { init as initTheme, theme } from '$lib/theme.svelte';
 	import SiteHeader from '$lib/components/SiteHeader.svelte';
@@ -27,10 +33,15 @@
 		page.url.pathname === '/workspace' || page.url.pathname.startsWith('/workspace/')
 	);
 
-	// Routes reachable while signed out: these, and everything under /docs.
+	// Routes reachable while signed out: these, /docs and /try (pass links).
 	const PUBLIC_PATHS = new Set(['/', '/callback', '/terms', '/privacy', '/refunds']);
 	function isPublic(path: string): boolean {
-		return PUBLIC_PATHS.has(path) || path === '/docs' || path.startsWith('/docs/');
+		return (
+			PUBLIC_PATHS.has(path) ||
+			path === '/docs' ||
+			path.startsWith('/docs/') ||
+			path.startsWith('/try/')
+		);
 	}
 	const isPrivate = isPrivatePath;
 
@@ -67,19 +78,45 @@
 		main.focus();
 	}
 
+	let autoSignInTarget = $state<string | undefined>(undefined);
+	let signInFallback = $state(false);
+
 	$effect(() => {
 		if (workspace && workspaceMode.mode !== 'hosted') return;
 		if (authState.authenticated === undefined) return;
-		if (!authState.authenticated && isPrivate(page.url.pathname)) {
-			const here = page.url.pathname + page.url.search;
-			if (isAnswerReturn(here)) {
-				location.assign(signinHref(here));
-				return;
-			}
-			rememberPrivateReturn(page.url.pathname);
-			toast.error(`Sign in to open ${page.url.pathname}.`);
-			void goto(resolve('/'));
+		const action = privateRouteAction({
+			url: page.url,
+			authenticated: authState.authenticated,
+			suppressed: authState.autoSignInSuppressed
+		});
+		if (action.kind === 'public') {
+			authState.autoSignInSuppressed = false;
+			autoSignInTarget = undefined;
+			signInFallback = false;
+			return;
 		}
+		if (action.kind === 'authenticated') {
+			autoSignInTarget = undefined;
+			signInFallback = false;
+			return;
+		}
+		if (action.kind === 'fallback') {
+			if (action.target) rememberPrivateReturn(action.target);
+			signInFallback = true;
+			return;
+		}
+		const target = action.target;
+		if (autoSignInTarget === target) return;
+		autoSignInTarget = target;
+		signInFallback = false;
+		void startAutoSignIn(target)
+			.catch(() => false)
+			.then((started) => {
+				if (!started && autoSignInTarget === target) {
+					rememberPrivateReturn(target);
+					signInFallback = true;
+				}
+			});
 	});
 
 	afterNavigate(({ to }) => {
@@ -94,7 +131,7 @@
 	let showChildren = $derived(authState.authenticated === true || !isPrivate(page.url.pathname));
 	let dashboard = $derived(
 		!workspace &&
-			(isPrivate(page.url.pathname) ||
+			((isPrivate(page.url.pathname) && authState.authenticated !== false) ||
 				(authState.authenticated === true && !isPublic(page.url.pathname)))
 	);
 
@@ -154,10 +191,33 @@
 	/>
 {/if}
 
+{#snippet signInPrompt()}
+	<main id="main" tabindex="-1" class="frame auth-fallback" data-testid="signin-fallback">
+		<h1 class="hk-h2">Sign in to continue</h1>
+		<p class="auth-fallback-copy">Sign in to open {page.url.pathname}.</p>
+		<div class="auth-fallback-actions">
+			<!-- eslint-disable svelte/no-navigation-without-resolve -- signinHref() calls resolve('/signin') -->
+			<a
+				href={signinHref()}
+				class="hk-btn"
+				onclick={(e) => {
+					const target = autoSignInTargetOf(page.url);
+					if (target) rememberPrivateReturn(target);
+					onSignInLinkClick(e);
+				}}>Sign in</a
+			>
+			<!-- eslint-enable svelte/no-navigation-without-resolve -->
+			<a href={resolve('/')} class="hk-btn-ghost">Back to repose</a>
+		</div>
+	</main>
+{/snippet}
+
 {#snippet body()}
 	{#if showChildren}
 		<AppBoundary>{@render children()}</AppBoundary>
-	{:else if authState.authenticated === undefined}
+	{:else if signInFallback}
+		{@render signInPrompt()}
+	{:else}
 		<main id="main" tabindex="-1" class="auth-wait" class:frame={!dashboard}>
 			<LoadState status="loading" shape="page" onretry={() => {}} />
 		</main>
@@ -167,7 +227,9 @@
 {#if workspace}
 	{#if workspaceMode.mode === 'local' || (workspaceMode.mode === 'hosted' && authState.authenticated === true)}
 		<AppBoundary>{@render children()}</AppBoundary>
-	{:else if workspaceMode.mode === 'detecting' || authState.authenticated === undefined}
+	{:else if signInFallback}
+		{@render signInPrompt()}
+	{:else}
 		<main id="main" tabindex="-1" class="auth-wait frame">
 			<LoadState status="loading" shape="page" onretry={() => {}} />
 		</main>
@@ -268,5 +330,22 @@
 	.auth-wait {
 		padding-top: var(--hk-page-top);
 		padding-bottom: var(--hk-page-bottom);
+	}
+	.auth-fallback {
+		padding-top: var(--hk-page-top);
+		padding-bottom: var(--hk-page-bottom);
+		max-width: var(--hk-w-form);
+	}
+	.auth-fallback-copy {
+		margin: var(--hk-s2) 0 0;
+		font-size: 0.9375rem;
+		color: var(--hk-text-2);
+	}
+	.auth-fallback-actions {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--hk-s2);
+		margin-top: var(--hk-s5);
 	}
 </style>

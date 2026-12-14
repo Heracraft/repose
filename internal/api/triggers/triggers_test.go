@@ -1008,3 +1008,98 @@ func TestAPromptsRefusalsAreTheCLIs(t *testing.T) {
 		t.Error("ErrPromptTooLarge is not an input error, so a long prompt would answer 500")
 	}
 }
+
+// ENG-321: Apply validates link_url and link_label through msglink.Check before
+// persisting to Postgres, dropping unsafe schemes/invalid URLs (even from a
+// compromised owned host bypassing hostd) while preserving and canonicalizing
+// valid http/https links.
+func TestApplyValidatesLinkURLWithMsglink(t *testing.T) {
+	pool := testdb.Open(t)
+	s := newStore(t, pool)
+	ctx := context.Background()
+	uid, pid := newProject(t, pool)
+	if _, _, err := s.Put(ctx, uid, pid, "large", triggers.Input{
+		Name: "triage", Kind: triggers.KindSchedule, Spec: "daily 03:00", Zone: "UTC",
+		Prompt: strp("check issues"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	unsafeCases := []struct {
+		name  string
+		url   string
+		label string
+	}{
+		{"javascript scheme", "javascript:alert(1)", "Open PR"},
+		{"data scheme", "data:text/html,<script>alert(1)</script>", "View"},
+		{"file scheme", "file:///etc/passwd", "File"},
+		{"userinfo spoofing", "https://github.com@evil.example/login", "GitHub"},
+		{"control bytes", "https://example.com/ok\nLocation: evil", "Link"},
+		{"oversized url", "https://example.com/" + strings.Repeat("a", 2050), "Long"},
+		{"orphan label without url", "", "Orphan label"},
+	}
+	for _, tc := range unsafeCases {
+		id := uuid.Must(uuid.NewV7())
+		run, _, err := s.Apply(ctx, triggers.Report{
+			RunID: id, ProjectID: pid, Trigger: "triage", State: triggers.StateDone,
+			Summary: "finished", LinkURL: tc.url, LinkLabel: tc.label,
+		})
+		if err != nil {
+			t.Fatalf("%s: Apply error: %v", tc.name, err)
+		}
+		if run.LinkURL != "" || run.LinkLabel != "" {
+			t.Fatalf("%s: stored unsafe link (%q, %q), want both empty", tc.name, run.LinkURL, run.LinkLabel)
+		}
+	}
+
+	// Valid https link on insert is canonicalized and cleaned via msglink.Check.
+	validID := uuid.Must(uuid.NewV7())
+	run, _, err := s.Apply(ctx, triggers.Report{
+		RunID: validID, ProjectID: pid, Trigger: "triage", State: triggers.StateDone,
+		Summary: "pr opened", LinkURL: "https://EXAMPLE.com/org/repo/pull/7", LinkLabel: "  Open · PR\u202e ",
+	})
+	if err != nil {
+		t.Fatalf("valid insert Apply: %v", err)
+	}
+	if run.LinkURL != "https://example.com/org/repo/pull/7" || run.LinkLabel != "Open PR" {
+		t.Fatalf("valid insert stored (%q, %q), want canonical url and cleaned label", run.LinkURL, run.LinkLabel)
+	}
+
+	// On update of an existing working row: an unsafe link is dropped without
+	// overwriting an already-validated link, and a valid link is accepted.
+	updID := uuid.Must(uuid.NewV7())
+	if _, _, err := s.Apply(ctx, triggers.Report{
+		RunID: updID, ProjectID: pid, Trigger: "triage", State: triggers.StateWorking,
+		LinkURL: "https://example.com/build/1", LinkLabel: "Build",
+	}); err != nil {
+		t.Fatalf("initial working Apply: %v", err)
+	}
+	got, _, err := s.Apply(ctx, triggers.Report{
+		RunID: updID, ProjectID: pid, Trigger: "triage", State: triggers.StateDone,
+		Summary: "done", LinkURL: "javascript:alert(document.cookie)", LinkLabel: "Evil",
+	})
+	if err != nil {
+		t.Fatalf("unsafe update Apply: %v", err)
+	}
+	if got.LinkURL != "https://example.com/build/1" || got.LinkLabel != "Build" {
+		t.Fatalf("unsafe update clobbered link: got (%q, %q), want original valid link", got.LinkURL, got.LinkLabel)
+	}
+
+	// Update of a working row with no prior link drops unsafe link cleanly.
+	updEmptyID := uuid.Must(uuid.NewV7())
+	if _, _, err := s.Apply(ctx, triggers.Report{
+		RunID: updEmptyID, ProjectID: pid, Trigger: "triage", State: triggers.StateWorking,
+	}); err != nil {
+		t.Fatalf("initial empty working Apply: %v", err)
+	}
+	got2, _, err := s.Apply(ctx, triggers.Report{
+		RunID: updEmptyID, ProjectID: pid, Trigger: "triage", State: triggers.StateDone,
+		Summary: "done", LinkURL: "javascript:alert(1)", LinkLabel: "Click",
+	})
+	if err != nil {
+		t.Fatalf("unsafe update on empty Apply: %v", err)
+	}
+	if got2.LinkURL != "" || got2.LinkLabel != "" {
+		t.Fatalf("unsafe update on empty stored (%q, %q), want empty", got2.LinkURL, got2.LinkLabel)
+	}
+}

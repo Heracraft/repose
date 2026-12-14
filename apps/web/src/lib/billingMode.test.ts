@@ -93,6 +93,27 @@ describe('billing mode, footer and plan line', () => {
 		expect(view(facts(me('none'), expired)).mode).toBe('waitlist');
 	});
 
+	it('active hosted pass shows Pass label, plan name, end date and no trouble line', () => {
+		const v = view(
+			facts(
+				me('none'),
+				billing({
+					pass: {
+						plan: 'plus',
+						seats: 2,
+						starts_at: '2026-10-14T12:00:00Z',
+						ends_at: '2026-10-28T12:00:00Z',
+						active: true
+					}
+				})
+			)
+		);
+		expect(v.mode).toBe('pass');
+		expect(v.foot).toMatchObject({ label: 'Pass', name: 'Plus', link: false });
+		expect(v.foot?.state).toBe('Ends 28 Oct');
+		expect(v.line).toBeUndefined();
+	});
+
 	it('trial, active, over, cancelled, scheduled', () => {
 		const trial = view(
 			facts(

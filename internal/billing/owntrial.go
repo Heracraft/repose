@@ -56,11 +56,14 @@ func (d *Dunning) ownTrials(ctx context.Context, now time.Time) OwnTrialResult {
 	}
 	noPlan := `billing_status <> 'exempt' and deleted_at is null
 		and not exists (select 1 from subscriptions s where s.user_id = users.id and s.status in ('trialing', 'active', 'past_due'))`
+	noPassAt := func(param string) string {
+		return ` and not exists (select 1 from user_passes up where up.user_id = users.id and up.closed_at is null and up.ends_at > ` + param + `)`
+	}
 
 	// Start: a host of the account's has joined (cr-free P3-1), and no
 	// machine has asked the gate yet (it starts the trial too).
-	ids, err := d.ids(ctx, `select id from users where own_trial_ends_at is null and `+noPlan+`
-		and exists (select 1 from hosts h where h.owner_account_id = users.id and h.registered_at is not null and h.state not in ('retired', 'lost'))`)
+	ids, err := d.ids(ctx, `select id from users where own_trial_ends_at is null and `+noPlan+noPassAt("$1")+`
+		and exists (select 1 from hosts h where h.owner_account_id = users.id and h.registered_at is not null and h.state not in ('retired', 'lost'))`, now)
 	if err != nil {
 		fail("start", uuid.Nil, err)
 	}
@@ -78,7 +81,7 @@ func (d *Dunning) ownTrials(ctx context.Context, now time.Time) OwnTrialResult {
 		ends time.Time
 	}
 	rows, err := d.pool.Query(ctx, `select id, own_trial_ends_at from users where own_trial_ends_at > $1 and own_trial_ends_at <= $2
-		and own_trial_closed_at is null and `+noPlan, now, now.Add(3*24*time.Hour))
+		and own_trial_closed_at is null and `+noPlan+noPassAt("$1"), now, now.Add(3*24*time.Hour))
 	var warn []due
 	if err != nil {
 		fail("warn", uuid.Nil, err)
@@ -155,7 +158,7 @@ func (d *Dunning) ownTrials(ctx context.Context, now time.Time) OwnTrialResult {
 		  where h.owner_account_id is not null and h.state not in ('retired', 'lost')
 		    and coalesce(h.last_heartbeat_at, h.registered_at, h.created_at) < $1
 		    and not exists (select 1 from projects p where p.host_id = h.id and p.destroyed_at is null)
-		    and exists (select 1 from users where users.id = h.owner_account_id and `+noPlan+`
+		    and exists (select 1 from users where users.id = h.owner_account_id and `+noPlan+noPassAt("$2")+`
 		                and (own_trial_ends_at is null or own_trial_ends_at <= $2))
 		returning h.id`, now.Add(-LapsedHostDays*24*time.Hour), now)
 	if err != nil {
@@ -199,8 +202,12 @@ func (d *Dunning) endOwnTrial(ctx context.Context, userID uuid.UUID, handle stri
 	if err != nil {
 		return nil, false, err
 	}
+	pass, err := ActivePass(ctx, d.pool, userID, now)
+	if err != nil {
+		return nil, false, err
+	}
 	var st *Stopped
-	if sub == nil {
+	if sub == nil && pass == nil {
 		stopped, err := stopUserMachines(ctx, d.pool, d.stop, d.m, d.log, userID, StopReasonOwnTrial)
 		if err != nil {
 			return nil, false, err

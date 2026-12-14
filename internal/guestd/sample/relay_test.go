@@ -125,10 +125,10 @@ func TestDuplicateWindowNamesUseImmutablePaneTargets(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("RelayAgents = %+v, want 2 distinct agy windows", got)
 	}
-	if got[0].Window != "agy" || got[0].Pane != "%10" || got[0].Branch != "main" {
+	if got[0].Window != "agy" || got[0].WindowID != "@10" || got[0].Pane != "%10" || got[0].PanePID != 101 || got[0].Branch != "main" {
 		t.Fatalf("first agy = %+v", got[0])
 	}
-	if got[1].Window != "agy#4" || got[1].Pane != "%42" || got[1].Branch != "agent-relay-ux" {
+	if got[1].Window != "agy#4" || got[1].WindowID != "@42" || got[1].Pane != "%42" || got[1].PanePID != 201 || got[1].Branch != "agent-relay-ux" {
 		t.Fatalf("second agy = %+v", got[1])
 	}
 	if k, err := w.WindowOfTmuxPane(ctx, "%42"); err != nil || k != "agy#4" {

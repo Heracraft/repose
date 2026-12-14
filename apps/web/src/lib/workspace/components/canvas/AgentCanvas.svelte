@@ -20,12 +20,21 @@
 	} from '$lib/workspace/markdown';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
-	import type { AttachmentRef, QueuedMessage, ToolStep, Turn } from '$lib/workspace/types';
+	import { splitStableMarkdownBlocks } from '$lib/workspace/streamingMarkdown';
+	import type {
+		AttachmentRef,
+		QueuedMessage,
+		ThreadCheckpointsResponse,
+		ToolStep,
+		Turn
+	} from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
 	import ApprovalCard from './ApprovalCard.svelte';
 	import AsideCard from './AsideCard.svelte';
 	import AttachmentLightbox from './AttachmentLightbox.svelte';
 	import ComposerBar from './ComposerBar.svelte';
+	import RewindDialog from './RewindDialog.svelte';
+	import SubagentActivityStrip from './SubagentActivityStrip.svelte';
 	import TriggerOriginCard from './TriggerOriginCard.svelte';
 	import WorkLogFold from './WorkLogFold.svelte';
 
@@ -68,6 +77,60 @@
 	let editAttachments = $state<AttachmentRef[]>([]);
 	let editBusy = $state(false);
 	let editTextareaEl = $state<HTMLTextAreaElement | null>(null);
+
+	// 1-click Rewind confirmation state
+	let rewindTarget = $state<{ turn: Turn; turnIdx: number } | null>(null);
+	let rewindCheckpoints = $state<ThreadCheckpointsResponse | null>(null);
+	let rewindLoadingCp = $state(false);
+	let rewindReqSeq = 0;
+
+	async function openRewindDialog(turn: Turn, turnIdx: number): Promise<void> {
+		if (!thread || thread.status === 'working' || workspaceStore.rewinding) return;
+		rewindTarget = { turn, turnIdx };
+		rewindCheckpoints = null;
+		rewindLoadingCp = true;
+		const reqSeq = ++rewindReqSeq;
+		try {
+			const res = await api.listThreadCheckpoints(thread.machine, thread.id);
+			if (reqSeq === rewindReqSeq) {
+				rewindCheckpoints = res;
+			}
+		} catch {
+			if (reqSeq === rewindReqSeq) {
+				rewindCheckpoints = null;
+			}
+		} finally {
+			if (reqSeq === rewindReqSeq) {
+				rewindLoadingCp = false;
+			}
+		}
+	}
+
+	function closeRewindDialog(): void {
+		if (workspaceStore.rewinding) return;
+		rewindTarget = null;
+	}
+
+	async function confirmRewind(revertFiles: boolean): Promise<void> {
+		const target = rewindTarget;
+		if (!target) return;
+		try {
+			const res = await workspaceStore.rewindThread(target.turnIdx, revertFiles);
+			rewindTarget = null;
+			if (res) {
+				toast.success(
+					res.reverted_files ? 'Rewound chat and restored files' : 'Rewound chat to composer'
+				);
+			}
+		} catch (err) {
+			toast.error(err instanceof Error ? err.message : 'Rewind failed');
+		}
+	}
+
+	function inspectTurnDiffFromRewind(ordinal: number): void {
+		rewindTarget = null;
+		workspaceStore.openChanges({ turnOrdinal: ordinal });
+	}
 
 	// Image attachment lightbox state
 	let lightboxImages = $state<AttachmentRef[]>([]);
@@ -611,12 +674,14 @@
 		};
 	}
 
-	function renderAssistantMarkdown(source: string): string {
-		const hit = mdRenderCache.get(source);
-		if (hit !== undefined) {
-			mdRenderCache.delete(source);
-			mdRenderCache.set(source, hit);
-			return hit;
+	function renderAssistantMarkdown(source: string, cacheable = true): string {
+		if (cacheable) {
+			const hit = mdRenderCache.get(source);
+			if (hit !== undefined) {
+				mdRenderCache.delete(source);
+				mdRenderCache.set(source, hit);
+				return hit;
+			}
 		}
 		const html = renderMarkdown(source);
 		const out = html.replace(
@@ -629,10 +694,12 @@
 				return match;
 			}
 		);
-		mdRenderCache.set(source, out);
-		if (mdRenderCache.size > MAX_RENDER_CACHE) {
-			const oldest = mdRenderCache.keys().next().value;
-			if (oldest !== undefined) mdRenderCache.delete(oldest);
+		if (cacheable) {
+			mdRenderCache.set(source, out);
+			if (mdRenderCache.size > MAX_RENDER_CACHE) {
+				const oldest = mdRenderCache.keys().next().value;
+				if (oldest !== undefined) mdRenderCache.delete(oldest);
+			}
 		}
 		return out;
 	}
@@ -755,6 +822,7 @@
 				firstPending.kind === 'connector_grant' ? (firstPending.duration_s ?? 14400) : undefined,
 				firstPending.scope
 			);
+			toast.success(decision === 'grant' ? 'Allowed' : 'Denied');
 		} catch (err) {
 			toast.error(err instanceof Error ? err.message : 'Approval request failed');
 		} finally {
@@ -806,13 +874,14 @@
 	}
 
 	function isImageAttachment(att: AttachmentRef): boolean {
-		if (att.mime?.toLowerCase() === 'image/svg+xml' || /\.svgz?$/i.test(att.name ?? '')) {
+		const mimeLower = (att.mime ?? '').split(';')[0].trim().toLowerCase();
+		if (mimeLower === 'image/svg+xml' || /\.svgz?$/i.test(att.name ?? '')) {
 			return false;
 		}
 		return Boolean(
 			att.is_image ||
 				att.kind === 'image' ||
-				(att.mime?.startsWith('image/') && att.mime.toLowerCase() !== 'image/svg+xml')
+				(mimeLower.startsWith('image/') && mimeLower !== 'image/svg+xml')
 		);
 	}
 
@@ -918,6 +987,10 @@
 	}
 
 	function startQuickPrompt(prompt: string): void {
+		if (machine && isMachineTransitional(machine)) {
+			workspaceStore.composerDraft = prompt;
+			return;
+		}
 		void workspaceStore.createThread({ prompt });
 	}
 
@@ -1537,7 +1610,9 @@
 										{/if}
 									</div>
 
-									{#if longPrompt || canEdit}
+									{#if longPrompt || (!turn.system_note && editingTurnId === null)}
+										{@const rewindDisabled =
+											thread?.status === 'working' || workspaceStore.rewinding}
 										<div class="user-turn-actions">
 											{#if longPrompt}
 												<button
@@ -1546,6 +1621,20 @@
 													onclick={() => togglePromptExpand(turn.id)}
 												>
 													{promptExpanded ? 'Collapse prompt' : 'Show full prompt'}
+												</button>
+											{/if}
+											{#if !turn.system_note && editingTurnId === null}
+												<button
+													type="button"
+													class="prompt-edit-btn ws-interactive"
+													disabled={rewindDisabled}
+													title={rewindDisabled
+														? 'Wait for the active turn to finish'
+														: 'Rewind to before this message and edit in the composer'}
+													onclick={() => void openRewindDialog(turn, turnIdx)}
+												>
+													<Icons name="arrow-left" size={12} />
+													<span>Edit from here</span>
 												</button>
 											{/if}
 											{#if canEdit}
@@ -1564,6 +1653,8 @@
 							</div>
 						{/if}
 
+						<SubagentActivityStrip {turn} active={isTurnActive} />
+
 						{#each turnSegments as seg, segIdx (seg.id)}
 							{#if seg.kind === 'steps'}
 								<WorkLogFold
@@ -1574,6 +1665,12 @@
 									paused={turnPausedForApproval}
 									durationMs={turnSegments.length === 1 ? turn.duration_ms : undefined}
 								/>
+							{:else if isTurnActive && segIdx === turnSegments.length - 1}
+								{@const mdBlocks = splitStableMarkdownBlocks(seg.text)}
+								{#each mdBlocks as block, blockIdx (`${seg.id}:b:${blockIdx}`)}
+									<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
+									<div class="ws-md">{@html renderAssistantMarkdown(block, blockIdx < mdBlocks.length - 1)}</div>
+								{/each}
 							{:else}
 								<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderAssistantMarkdown wraps renderMarkdown which escapes raw HTML -->
 								<div class="ws-md">{@html renderAssistantMarkdown(seg.text)}</div>
@@ -1785,9 +1882,10 @@
 								type="button"
 								class="dock-btn dock-btn--secondary ws-interactive"
 								disabled={dockedBusy !== null}
+								aria-busy={dockedBusy === 'deny'}
 								onclick={() => void decideDocked('deny')}
 							>
-								<span>Deny</span>
+								<span>{dockedBusy === 'deny' ? 'Denying…' : 'Deny'}</span>
 								<kbd class="ws-kbd">⌥N</kbd>
 							</button>
 							{#if firstPending.kind === 'secret'}
@@ -1803,14 +1901,19 @@
 									type="button"
 									class="dock-btn dock-btn--primary ws-interactive"
 									disabled={dockedBusy !== null}
+									aria-busy={dockedBusy === 'grant'}
 									onclick={() => void decideDocked('grant')}
 								>
 									<span>
-										{firstPending.kind === 'connector_grant'
-											? `Allow ${formatApprovalDuration(firstPending.duration_s)}`
-											: firstPending.kind === 'tool_exec'
-												? 'Allow once'
-												: 'Approve'}
+										{#if dockedBusy === 'grant'}
+											Allowing…
+										{:else if firstPending.kind === 'connector_grant'}
+											Allow {formatApprovalDuration(firstPending.duration_s)}
+										{:else if firstPending.kind === 'tool_exec'}
+											Allow once
+										{:else}
+											Approve
+										{/if}
 									</span>
 									<kbd class="ws-kbd dock-kbd-inv">⌥Y</kbd>
 								</button>
@@ -1990,6 +2093,19 @@
 		onClose={closeLightbox}
 	/>
 {/if}
+
+<RewindDialog
+	open={rewindTarget !== null}
+	turnIndex={rewindTarget?.turnIdx ?? 0}
+	laterTurnsCount={rewindTarget ? Math.max(0, turns.length - 1 - rewindTarget.turnIdx) : 0}
+	promptPreview={rewindTarget?.turn.prompt ?? ''}
+	checkpoints={rewindCheckpoints}
+	loadingCheckpoints={rewindLoadingCp}
+	busy={workspaceStore.rewinding}
+	onCancel={closeRewindDialog}
+	onConfirm={(revertFiles) => void confirmRewind(revertFiles)}
+	onInspectDiff={inspectTurnDiffFromRewind}
+/>
 
 <style>
 	.canvas {
@@ -2613,9 +2729,24 @@
 	.user-turn:focus-within .prompt-edit-btn {
 		opacity: 1;
 	}
-	.prompt-edit-btn:hover {
+	.prompt-edit-btn:hover:not(:disabled) {
 		background: var(--ws-hover-canvas);
 		color: var(--ws-ink);
+	}
+	.prompt-edit-btn:disabled {
+		cursor: not-allowed;
+	}
+	.user-turn:hover .prompt-edit-btn:disabled,
+	.user-turn:focus-within .prompt-edit-btn:disabled {
+		opacity: 0.45;
+	}
+	@media (hover: none), (pointer: coarse) {
+		.prompt-edit-btn {
+			opacity: 1;
+		}
+		.prompt-edit-btn:disabled {
+			opacity: 0.45;
+		}
 	}
 
 	/* Inline user prompt editor */
@@ -3256,26 +3387,38 @@
 	}
 
 	.dock-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
+		justify-content: center;
 		gap: 5px;
-		height: 30px;
+		height: 28px;
 		padding: 0 10px;
 		border-radius: var(--ws-radius-sm);
 		font: inherit;
 		font-size: var(--ws-text-sm);
 		font-weight: 500;
+		white-space: nowrap;
 		cursor: pointer;
 	}
 	.dock-btn--secondary {
-		border: 1px solid var(--ws-border-soft);
-		background: var(--ws-elevated-bg);
-		color: var(--hk-text);
+		border: 1px solid var(--ws-approval-secondary-border);
+		background: var(--ws-approval-secondary-bg);
+		color: var(--ws-approval-secondary-ink);
+	}
+	.dock-btn--secondary:hover:not(:disabled) {
+		border-color: var(--ws-border-hover);
+		background: var(--ws-approval-secondary-bg-hover);
+		color: var(--ws-ink);
 	}
 	.dock-btn--primary {
-		border: 1px solid transparent;
-		background: var(--hk-text);
-		color: var(--ws-canvas-bg);
+		border: 1px solid var(--ws-approval-primary-border);
+		background: var(--ws-approval-primary-bg);
+		color: var(--ws-approval-primary-ink);
+		box-shadow: var(--ws-approval-primary-shadow);
+	}
+	.dock-btn--primary:hover:not(:disabled) {
+		background: var(--ws-approval-primary-bg-hover);
 	}
 	.dock-btn--link {
 		text-decoration: none;
@@ -3285,8 +3428,8 @@
 		border: 0;
 		border-radius: 4px;
 		padding: 0 5px;
-		background: color-mix(in srgb, var(--ws-canvas-bg) 14%, transparent);
-		color: var(--ws-canvas-bg);
+		background: var(--ws-approval-kbd-bg);
+		color: var(--ws-approval-kbd-ink);
 	}
 
 	/* Queued follow-ups */
@@ -3681,6 +3824,52 @@
 			min-height: 44px;
 			width: 44px;
 			height: 44px;
+		}
+		.dock-approval {
+			flex-direction: column;
+			align-items: stretch;
+			gap: 10px;
+			padding: 10px 12px;
+		}
+		.dock-approval-info {
+			flex: none;
+			align-items: flex-start;
+		}
+		.dock-approval-info .ws-dot-warn {
+			margin-top: 6px;
+			flex: none;
+		}
+		.dock-approval-text {
+			white-space: normal;
+			overflow-wrap: anywhere;
+			word-break: break-word;
+			display: -webkit-box;
+			-webkit-line-clamp: 2;
+			line-clamp: 2;
+			-webkit-box-orient: vertical;
+			overflow: hidden;
+		}
+		.dock-approval-btns {
+			display: flex;
+			flex-wrap: wrap;
+			justify-content: flex-end;
+			width: 100%;
+			gap: 8px;
+		}
+		.dock-btn {
+			min-height: 32px;
+			height: 32px;
+			justify-content: center;
+			padding: 0 12px;
+			font-size: var(--ws-text-sm);
+		}
+		.dock-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0;
+		}
+		.dock-btn :global(.ws-kbd) {
+			display: none;
 		}
 		.sticky-trigger-btn {
 			min-height: 44px;

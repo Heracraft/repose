@@ -57,6 +57,7 @@
 			type="button"
 			class="more-btn"
 			class:more-btn--active={!!currentOverflow}
+			aria-haspopup="menu"
 			aria-expanded={moreOpen}
 			aria-controls={menuId}
 			onclick={() => (moreOpen = !moreOpen)}

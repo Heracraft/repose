@@ -281,8 +281,10 @@ type Server struct {
 	reads    *ratelimit.Limiter
 	certs    *ratelimit.Limiter
 	cfg      *ratelimit.Limiter
-	replies  *ratelimit.Limiter // per question, on the public reply links
-	tests    *ratelimit.Limiter // POST /me/notify-test, per user
+	replies    *ratelimit.Limiter // per question, on the public reply links
+	passes     *ratelimit.Limiter // per IP, on GET /v1/public/passes/{code}
+	passRedeem *ratelimit.Limiter // per user, on POST /v1/billing/passes/redeem
+	tests      *ratelimit.Limiter // POST /me/notify-test, per user
 	views    *ratelimit.Limiter // POST /projects/{id}/browser/view, per user per hour
 	// viewConns bounds the stream route, which is the one route a cookie
 	// authenticates: `authed`'s per-user buckets never run there
@@ -313,7 +315,7 @@ func New(d Deps) *Server {
 		lim.Reads = 10 * lim.General
 	}
 	s := &Server{d: d, user: http.NewServeMux(), internal: http.NewServeMux(),
-		general: ratelimit.New(lim.General), reads: ratelimit.New(lim.Reads), certs: ratelimit.New(lim.Certs), cfg: ratelimit.New(lim.Config), replies: ratelimit.New(ReplyLinkRate), tests: ratelimit.New(NotifyTestRate), views: ratelimit.NewPerHour(ViewMintRate),
+		general: ratelimit.New(lim.General), reads: ratelimit.New(lim.Reads), certs: ratelimit.New(lim.Certs), cfg: ratelimit.New(lim.Config), replies: ratelimit.New(ReplyLinkRate), passes: ratelimit.New(PassLookupRate), passRedeem: ratelimit.New(PassRedeemRate), tests: ratelimit.New(NotifyTestRate), views: ratelimit.NewPerHour(ViewMintRate),
 		viewConns:     newViewLimiter(viewMaxPerSource, viewMaxStreams, nil),
 		wsStreamFails: newWorkspaceFailLimiter(workspaceFailMaxPerMin, workspaceFailWindow, workspaceFailMaxEntries, nil),
 		sessions:      newSessionTracker(d.Pool)}
@@ -783,6 +785,8 @@ func (s *Server) SweepLimiters() {
 	s.certs.Sweep(10 * time.Minute)
 	s.cfg.Sweep(10 * time.Minute)
 	s.replies.Sweep(10 * time.Minute)
+	s.passes.Sweep(10 * time.Minute)
+	s.passRedeem.Sweep(10 * time.Minute)
 	s.tests.Sweep(10 * time.Minute)
 	s.views.Sweep(2 * time.Hour) // the bucket refills over an hour
 	s.viewConns.sweep()

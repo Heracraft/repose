@@ -17,6 +17,7 @@ export type BillingMode =
 	| 'full'
 	/** An invitation holds a seat. */
 	| 'held'
+	| 'pass'
 	| 'trial'
 	| 'active'
 	| 'cancelled'
@@ -55,12 +56,17 @@ export function billingMode({ me, billing, off }: BillingFacts, now = Date.now()
 		if (sub.status === 'trialing') return 'trial';
 		return 'active';
 	}
+	const pass = billing.pass ?? me.billing.pass;
+	if (pass?.active && new Date(pass.ends_at).getTime() > now) return 'pass';
 	const w = billing.waitlist;
 	if (w?.hold_until && new Date(w.hold_until).getTime() > now) return 'held';
 	if (w) return 'waitlist';
 	if (billing.plans.length > 0 && !billing.plans.some((p) => p.available)) return 'full';
 	return 'none';
 }
+
+const utcShortDay = (iso: string) =>
+	new Date(iso).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 
 /** The plan's name, "Pro", from the api's plans. */
 function planName(billing: Billing, id: string | null | undefined): string {
@@ -118,6 +124,16 @@ export function footerLines(
 			return noPlan('repose is full');
 		case 'held':
 			return noPlan('Seat held');
+		case 'pass': {
+			const pass = billing.pass;
+			const pName = planName(billing, pass?.plan);
+			return {
+				label: 'Pass',
+				name: pName || 'Pass',
+				state: pass?.ends_at ? `Ends ${utcShortDay(pass.ends_at)}` : 'Active',
+				link: false
+			};
+		}
 		case 'trial':
 			return plan(sub?.trial_end ? `Trial until ${dateOnly(sub.trial_end)}` : 'Trial');
 		case 'cancelled':

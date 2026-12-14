@@ -132,9 +132,21 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-badge-warn-ink: #92400e;
 	--ws-badge-warn-border: rgba(146, 64, 14, 0.2);
 	--ws-approval-bg: #ffffff;
-	--ws-approval-border: rgba(17, 17, 19, 0.11);
+	--ws-approval-border: rgba(17, 17, 19, 0.1);
 	--ws-approval-chip-bg: #f4f5f7;
 	--ws-approval-chip-border: rgba(17, 17, 19, 0.07);
+	--ws-approval-chip-ink: #3f3f46;
+	--ws-approval-primary-bg: #18181b;
+	--ws-approval-primary-bg-hover: #27272a;
+	--ws-approval-primary-border: transparent;
+	--ws-approval-primary-ink: #ffffff;
+	--ws-approval-primary-shadow: 0 1px 2px rgba(17, 17, 19, 0.12);
+	--ws-approval-secondary-bg: #ffffff;
+	--ws-approval-secondary-bg-hover: #f4f5f7;
+	--ws-approval-secondary-border: rgba(17, 17, 19, 0.13);
+	--ws-approval-secondary-ink: #3f3f46;
+	--ws-approval-kbd-bg: rgba(255, 255, 255, 0.16);
+	--ws-approval-kbd-ink: rgba(255, 255, 255, 0.9);
 	--ws-approval-seg-bg: #f2f4f7;
 	--ws-approval-seg-border: rgba(17, 17, 19, 0.06);
 	--ws-modal-scrim: rgba(17, 17, 19, 0.38);
@@ -189,6 +201,27 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--hk-err-dot: #dc2626;
 	--hk-err-wash: #fef2f2;
 	--hk-on-err: #ffffff;
+
+	/* Sidebar status priority, glass hover card & tree connectors (Light) */
+	--ws-status-approval: #d97706;
+	--ws-status-approval-wash: rgba(217, 119, 6, 0.12);
+	--ws-status-input: #4f46e5;
+	--ws-status-input-wash: rgba(79, 70, 229, 0.12);
+	--ws-status-failed: #dc2626;
+	--ws-status-failed-wash: rgba(220, 38, 38, 0.1);
+	--ws-status-working: #2563eb;
+	--ws-status-working-wash: rgba(37, 99, 235, 0.1);
+	--ws-status-done: #059669;
+	--ws-status-done-wash: rgba(5, 150, 105, 0.12);
+	--ws-tree-rail: rgba(17, 17, 19, 0.11);
+	--ws-rail-action-bg: #eef0f3;
+	--ws-rail-action-active-bg: #ffffff;
+	--ws-glass-bg: rgba(255, 255, 255, 0.92);
+	--ws-glass-border: rgba(17, 17, 19, 0.09);
+	--ws-glass-shadow:
+		0 10px 28px rgba(17, 17, 19, 0.11),
+		0 2px 6px rgba(17, 17, 19, 0.05),
+		0 0 0 1px rgba(17, 17, 19, 0.04);
 
 	/* Inline code-diff washes (strict monochrome + muted red — zero green) */
 	--ws-diff-add-bg: rgba(17, 17, 19, 0.05);
@@ -292,10 +325,24 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		--ws-badge-warn-bg: #f59e0b;
 		--ws-badge-warn-ink: #09090b;
 		--ws-badge-warn-border: transparent;
-		--ws-approval-bg: #18181d;
-		--ws-approval-border: rgba(255, 255, 255, 0.11);
-		--ws-approval-chip-bg: rgba(255, 255, 255, 0.055);
+		--ws-approval-bg: #15151a;
+		--ws-approval-border: rgba(255, 255, 255, 0.09);
+		--ws-approval-chip-bg: rgba(255, 255, 255, 0.045);
 		--ws-approval-chip-border: rgba(255, 255, 255, 0.08);
+		--ws-approval-chip-ink: #d4d4d8;
+		--ws-approval-primary-bg: #2c2c35;
+		--ws-approval-primary-bg-hover: #373742;
+		--ws-approval-primary-border: rgba(255, 255, 255, 0.18);
+		--ws-approval-primary-ink: #f4f4f5;
+		--ws-approval-primary-shadow:
+			inset 0 1px 0 rgba(255, 255, 255, 0.09),
+			0 1px 2px rgba(0, 0, 0, 0.35);
+		--ws-approval-secondary-bg: transparent;
+		--ws-approval-secondary-bg-hover: rgba(255, 255, 255, 0.06);
+		--ws-approval-secondary-border: rgba(255, 255, 255, 0.1);
+		--ws-approval-secondary-ink: #a1a1aa;
+		--ws-approval-kbd-bg: rgba(255, 255, 255, 0.1);
+		--ws-approval-kbd-ink: #d4d4d8;
 		--ws-approval-seg-bg: #121216;
 		--ws-approval-seg-border: rgba(255, 255, 255, 0.07);
 		--ws-modal-scrim: rgba(0, 0, 0, 0.62);
@@ -346,6 +393,27 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 		--hk-err-dot: #f87171;
 		--hk-err-wash: rgb(248 113 113 / 0.12);
 		--hk-on-err: #09090b;
+
+		/* Sidebar status priority, glass hover card & tree connectors (Dark) */
+		--ws-status-approval: #f59e0b;
+		--ws-status-approval-wash: rgba(245, 158, 11, 0.15);
+		--ws-status-input: #818cf8;
+		--ws-status-input-wash: rgba(129, 140, 248, 0.16);
+		--ws-status-failed: #f87171;
+		--ws-status-failed-wash: rgba(248, 113, 113, 0.14);
+		--ws-status-working: #60a5fa;
+		--ws-status-working-wash: rgba(96, 165, 250, 0.14);
+		--ws-status-done: #34d399;
+		--ws-status-done-wash: rgba(52, 211, 153, 0.14);
+		--ws-tree-rail: rgba(255, 255, 255, 0.12);
+		--ws-rail-action-bg: #17171c;
+		--ws-rail-action-active-bg: #1e1e25;
+		--ws-glass-bg: rgba(18, 18, 23, 0.88);
+		--ws-glass-border: rgba(255, 255, 255, 0.11);
+		--ws-glass-shadow:
+			0 14px 36px rgba(0, 0, 0, 0.56),
+			0 2px 8px rgba(0, 0, 0, 0.34),
+			inset 0 1px 0 rgba(255, 255, 255, 0.06);
 
 		--ws-diff-add-bg: rgba(255, 255, 255, 0.06);
 		--ws-diff-add-word: rgba(255, 255, 255, 0.14);
@@ -424,10 +492,24 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--ws-badge-warn-bg: #f59e0b;
 	--ws-badge-warn-ink: #09090b;
 	--ws-badge-warn-border: transparent;
-	--ws-approval-bg: #18181d;
-	--ws-approval-border: rgba(255, 255, 255, 0.11);
-	--ws-approval-chip-bg: rgba(255, 255, 255, 0.055);
+	--ws-approval-bg: #15151a;
+	--ws-approval-border: rgba(255, 255, 255, 0.09);
+	--ws-approval-chip-bg: rgba(255, 255, 255, 0.045);
 	--ws-approval-chip-border: rgba(255, 255, 255, 0.08);
+	--ws-approval-chip-ink: #d4d4d8;
+	--ws-approval-primary-bg: #2c2c35;
+	--ws-approval-primary-bg-hover: #373742;
+	--ws-approval-primary-border: rgba(255, 255, 255, 0.18);
+	--ws-approval-primary-ink: #f4f4f5;
+	--ws-approval-primary-shadow:
+		inset 0 1px 0 rgba(255, 255, 255, 0.09),
+		0 1px 2px rgba(0, 0, 0, 0.35);
+	--ws-approval-secondary-bg: transparent;
+	--ws-approval-secondary-bg-hover: rgba(255, 255, 255, 0.06);
+	--ws-approval-secondary-border: rgba(255, 255, 255, 0.1);
+	--ws-approval-secondary-ink: #a1a1aa;
+	--ws-approval-kbd-bg: rgba(255, 255, 255, 0.1);
+	--ws-approval-kbd-ink: #d4d4d8;
 	--ws-approval-seg-bg: #121216;
 	--ws-approval-seg-border: rgba(255, 255, 255, 0.07);
 	--ws-modal-scrim: rgba(0, 0, 0, 0.62);
@@ -478,6 +560,27 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	--hk-err-dot: #f87171;
 	--hk-err-wash: rgb(248 113 113 / 0.12);
 	--hk-on-err: #09090b;
+
+	/* Sidebar status priority, glass hover card & tree connectors (Dark) */
+	--ws-status-approval: #f59e0b;
+	--ws-status-approval-wash: rgba(245, 158, 11, 0.15);
+	--ws-status-input: #818cf8;
+	--ws-status-input-wash: rgba(129, 140, 248, 0.16);
+	--ws-status-failed: #f87171;
+	--ws-status-failed-wash: rgba(248, 113, 113, 0.14);
+	--ws-status-working: #60a5fa;
+	--ws-status-working-wash: rgba(96, 165, 250, 0.14);
+	--ws-status-done: #34d399;
+	--ws-status-done-wash: rgba(52, 211, 153, 0.14);
+	--ws-tree-rail: rgba(255, 255, 255, 0.12);
+	--ws-rail-action-bg: #17171c;
+	--ws-rail-action-active-bg: #1e1e25;
+	--ws-glass-bg: rgba(18, 18, 23, 0.88);
+	--ws-glass-border: rgba(255, 255, 255, 0.11);
+	--ws-glass-shadow:
+		0 14px 36px rgba(0, 0, 0, 0.56),
+		0 2px 8px rgba(0, 0, 0, 0.34),
+		inset 0 1px 0 rgba(255, 255, 255, 0.06);
 
 	--ws-diff-add-bg: rgba(255, 255, 255, 0.06);
 	--ws-diff-add-word: rgba(255, 255, 255, 0.14);
@@ -970,6 +1073,56 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	animation: ws-spin 0.8s linear infinite;
 }
 
+/* 1b. Blue dashed spinner for working sidebar thread rows. */
+.ws-root .ws-working-spinner {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 12px;
+	height: 12px;
+	color: var(--ws-status-working);
+	flex: none;
+	animation: ws-spin 1.4s linear infinite;
+}
+
+.ws-root .ws-status-dot {
+	display: inline-block;
+	width: 6px;
+	height: 6px;
+	border-radius: 999px;
+	flex: none;
+}
+
+.ws-root .ws-status-dot--approval {
+	background: var(--ws-status-approval);
+}
+
+.ws-root .ws-status-dot--input {
+	background: var(--ws-status-input);
+}
+
+.ws-root .ws-status-dot--failed {
+	background: var(--ws-status-failed);
+}
+
+.ws-root .ws-status-dot--working {
+	background: var(--ws-status-working);
+}
+
+.ws-root .ws-status-dot--unread_done {
+	background: var(--ws-status-done);
+}
+
+.ws-root .ws-status-check {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 12px;
+	height: 12px;
+	color: var(--ws-status-done);
+	flex: none;
+}
+
 /* 2. Living-text shimmer: conversation tool-group headers and active sub-tool labels. */
 @keyframes ws-shimmer {
 	0% {
@@ -1078,6 +1231,7 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 
 @media (prefers-reduced-motion: reduce) {
 	.ws-root .ws-arc-spinner,
+	.ws-root .ws-working-spinner,
 	.ws-root .ws-spin {
 		animation: none;
 	}

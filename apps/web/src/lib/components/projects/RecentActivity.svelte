@@ -9,6 +9,7 @@
 	import { resolve } from '$app/paths';
 	import { listEvents } from '$lib/api/client';
 	import { eventKind, eventSummary, toneDot } from '$lib/events';
+	import { billingStore } from '$lib/billing.svelte';
 	import { clockTime, dateTime, dayLabel, relativeTime } from '$lib/format';
 	import type { Project, ProjectEvent, Question } from '$lib/api/types';
 	import { questionAt } from '$lib/components/project/questionOutcome';
@@ -123,9 +124,11 @@
 						<time class="ra-time" datetime={e.ts} title={dateTime(e.ts)}>{when(e.ts)}</time>
 					</div>
 					<div class="ra-body">
-						<span class="ra-summary" title={plain(eventSummary(e.kind, e.summary))}
+						<span
+							class="ra-summary"
+							title={plain(eventSummary(e.kind, e.summary, billingStore.me?.handle))}
 							><AgentText
-								text={eventSummary(e.kind, e.summary)}
+								text={eventSummary(e.kind, e.summary, billingStore.me?.handle)}
 								mode="preview"
 							/>{#if e.more > 0}<span class="ra-more"> (+{e.more})</span>{/if}</span
 						>

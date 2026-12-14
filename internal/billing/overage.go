@@ -132,6 +132,45 @@ func (o *Overage) DiskOverPlan(ctx context.Context) ([]uuid.UUID, error) {
 		o.log.Info("projects hold more than the plan's disk", "event", obs.EventBillingDiskOverPlan, "user_id", sub.UserID.String(), "plan", plan.ID)
 		told = append(told, sub.UserID)
 	}
+	// Active hosted passes (I-2112): notify once per pass if disk exceeds plan.
+	prows, err := o.pool.Query(ctx, `select `+userPassCols+` from user_passes up
+		where up.closed_at is null and up.ends_at > $1
+		  and exists (select 1 from users u where u.id = up.user_id and u.billing_status <> 'exempt' and u.deleted_at is null)
+		  and not exists (select 1 from subscriptions s where s.user_id = up.user_id and s.status in ('trialing','active','past_due'))
+		order by up.created_at`, now)
+	if err != nil {
+		return told, err
+	}
+	passes, err := pgx.CollectRows(prows, pgx.RowToStructByName[UserPass])
+	if err != nil {
+		return told, err
+	}
+	for i := range passes {
+		up := &passes[i]
+		plan := up.PlanInfo()
+		if plan.DiskGB == 0 {
+			continue
+		}
+		held, _, err := HeldFleetDisk(ctx, o.pool, up.UserID)
+		if err != nil {
+			return told, err
+		}
+		if held <= int64(plan.DiskGB)<<30 {
+			continue
+		}
+		n, err := accountEventCount(ctx, o.pool, up.UserID, KindDiskOverPlan, up.StartsAt.UTC())
+		if err != nil {
+			return told, err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := events.InsertAccount(ctx, o.pool, up.UserID, now, KindDiskOverPlan, DiskOverPlanPayload{Plan: plan.ID, HeldGB: gbTenths(held), LimitGB: plan.DiskGB}); err != nil {
+			return told, err
+		}
+		o.log.Info("projects hold more than the pass's disk", "event", obs.EventBillingDiskOverPlan, "user_id", up.UserID.String(), "plan", plan.ID)
+		told = append(told, up.UserID)
+	}
 	return told, nil
 }
 
@@ -349,6 +388,63 @@ func (o *Overage) hardStops(ctx context.Context) ([]uuid.UUID, error) {
 			return stopped, err
 		}
 		stopped = append(stopped, sub.UserID)
+	}
+	// Active hosted passes hard-stop at 1x egress (I-2112): no card exists to
+	// bill metered overage.
+	prows, err := o.pool.Query(ctx, `select `+userPassCols+` from user_passes up
+		where up.closed_at is null and up.ends_at > $1
+		  and exists (select 1 from users u where u.id = up.user_id and u.billing_status <> 'exempt' and u.deleted_at is null)
+		  and not exists (select 1 from subscriptions s where s.user_id = up.user_id and s.status in ('trialing','active','past_due'))
+		order by up.created_at`, now)
+	if err != nil {
+		return stopped, err
+	}
+	passes, err := pgx.CollectRows(prows, pgx.RowToStructByName[UserPass])
+	if err != nil {
+		return stopped, err
+	}
+	for i := range passes {
+		up := &passes[i]
+		period := up.Period()
+		plan := up.PlanInfo()
+		egress, err := PeriodEgress(ctx, o.pool, up.UserID, period)
+		if err != nil {
+			return stopped, err
+		}
+		if !PassEgressStops(plan, egress) {
+			continue
+		}
+		u, err := store.GetUser(ctx, o.pool, up.UserID)
+		if err != nil {
+			return stopped, err
+		}
+		if u.BillingStatus == "exempt" {
+			continue
+		}
+		n, err := accountEventCount(ctx, o.pool, up.UserID, KindEgressStopped, period.Start)
+		if err != nil {
+			return stopped, err
+		}
+		if !o.Enforce {
+			if n == 0 {
+				o.log.Warn("BILLING_ENFORCE=false: pass egress limit reached, machines not stopped", "event", obs.EventBillingStopped, "user_id", up.UserID.String(), "reason", StopReasonEgress, "enforced", false)
+			}
+			continue
+		}
+		if o.stop != nil {
+			if _, err := stopUserMachinesOn(ctx, o.pool, o.stop, o.m, o.log, up.UserID, StopReasonEgress, true); err != nil {
+				return stopped, err
+			}
+		}
+		if n > 0 {
+			continue
+		}
+		p := egressStopped(plan, egress, period)
+		p.Pass = true
+		if _, err := events.InsertAccount(ctx, o.pool, up.UserID, now, KindEgressStopped, p); err != nil {
+			return stopped, err
+		}
+		stopped = append(stopped, up.UserID)
 	}
 	return stopped, nil
 }

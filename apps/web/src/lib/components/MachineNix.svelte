@@ -96,11 +96,9 @@
 <section class="nix-wrap" id="machine-nix" aria-label="machine.nix">
 	<!-- No head: the tab right above says Nix. -->
 	<p class="lede">
-		You keep this file on your laptop at <code class="path">~/.config/repose/machine.nix</code>.
-		<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- resolve() with a fragment appended -->
-		<a class="hk-link how" href={resolve('/docs/[slug]', { slug: 'config' }) + '#your-machine-nix'}
-			>How it works</a
-		>
+		Legacy NixOS machines only; Ubuntu machines ignore this file. You keep it on your laptop at
+		<code class="path">~/.config/repose/machine.nix</code>.
+		<a class="hk-link how" href={resolve('/docs/[slug]', { slug: 'machine' })}>Machine docs</a>
 	</p>
 	<LoadState
 		status={personal ? 'ready' : loadError ? 'failed' : 'loading'}

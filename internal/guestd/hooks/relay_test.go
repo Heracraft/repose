@@ -3,12 +3,18 @@ package hooks
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/heracraft/repose/internal/guestd/relay"
+	"github.com/heracraft/repose/internal/guestd/sample"
 )
 
 type fakeRelay struct {
@@ -89,5 +95,133 @@ func TestRelayRoutesNameTheCallerByItsCredentials(t *testing.T) {
 	}
 	if f.sent.Text != "hi" {
 		t.Fatalf("sent = %+v", f.sent)
+	}
+}
+
+type hookRelaySource struct {
+	mu     sync.Mutex
+	agents []sample.RelayAgent
+	obs    sample.SayObserver
+}
+
+func (s *hookRelaySource) RelayAgents() []sample.RelayAgent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]sample.RelayAgent(nil), s.agents...)
+}
+
+func (s *hookRelaySource) PendingSayFrom(string) (string, bool) { return "", false }
+
+func (s *hookRelaySource) Say(_ context.Context, r sample.SayRequest) (sample.SayOutcome, error) {
+	if s.obs != nil {
+		s.obs.SayTyping(r.ID)
+		s.obs.SayTyped(r.ID)
+	}
+	return sample.SayOutcome{State: sample.SayDelivered, Window: r.Window}, nil
+}
+
+// ENG-318 end-to-end over a real Unix hook socket with real SO_PEERCRED:
+// POSTing a prompt or completed hook naming another tmux window from window A
+// or outside tmux cannot reset window B's hop budget or forge turn_ended,
+// while POSTing from window B's own process tree succeeds.
+func TestHookSocketBindsRelayObserveToPeerCredentials(t *testing.T) {
+	procRoot := t.TempDir()
+	writeProc := func(pid int, comm string, ppid int, start int) {
+		dir := filepath.Join(procRoot, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stat := fmt.Sprintf("%d (%s) S %d 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 0 0\n", pid, comm, ppid, start)
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	self := os.Getpid()
+	writeProc(50, "tmux: server", 1, 500)
+	writeProc(100, "claude", 50, 1000)
+	writeProc(101, "repose-hook", 100, 1010)
+	writeProc(110, "codex", 50, 1100)
+	writeProc(111, "repose-hook", 110, 1110)
+	writeProc(200, "bash", 1, 2000)
+
+	src := &hookRelaySource{agents: []sample.RelayAgent{
+		{Proc: "100:1000", ID: "a1000000000000001", Agent: "claude", Window: "w1", WindowID: "@1", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		{Proc: "110:1100", ID: "a1100000000000001", Agent: "codex", Window: "w2", WindowID: "@2", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+	}}
+	now := time.Date(2026, 12, 14, 2, 0, 0, 0, time.UTC)
+	rl := relay.New(relay.Config{Source: src, ProcRoot: procRoot, Now: func() time.Time { return now }})
+	src.obs = rl
+
+	s, _, c := newHookServer(t, nil)
+	s.SetProcRoot(procRoot)
+	s.SetRelay(rl)
+	s.SetRelayObserver(func(pid int, window, kind, summary string) {
+		rl.ObserveHook(pid, window, "", kind, summary)
+	})
+
+	// Drive a 6-hop chain so w1 ends at MaxHops with w2 subscribed to w1's turn end.
+	fromPID, toWin := 101, "w2"
+	var firstW2ToW1MsgID string
+	for hop := 1; hop <= relay.MaxHops; hop++ {
+		res, err := rl.Send(context.Background(), fromPID, relay.SendRequest{To: toWin, Text: fmt.Sprintf("hop %d", hop)})
+		if err != nil {
+			t.Fatalf("hop %d: %v", hop, err)
+		}
+		if fromPID == 111 && firstW2ToW1MsgID == "" {
+			firstW2ToW1MsgID = res.MsgID
+		}
+		targetPID := 111
+		if toWin == "w1" {
+			targetPID = 101
+		}
+		if !rl.ObserveHook(targetPID, toWin, "", sample.KindPrompt, "") {
+			t.Fatalf("hop %d prompt hook rejected", hop)
+		}
+		if fromPID == 101 {
+			fromPID, toWin = 111, "w1"
+		} else {
+			fromPID, toWin = 101, "w2"
+		}
+	}
+	// After 6 hops (even MaxHops), w1 is at hop 6 and w2 is subscribed to w1's turn end.
+	if _, err := rl.Send(context.Background(), 101, relay.SendRequest{To: "w2", Text: "over"}); relay.AsRefusal(err).Code != relay.CodeHops {
+		t.Fatalf("pre-check hop refusal = %v, want %s", err, relay.CodeHops)
+	}
+
+	// Attacker 1: socket peer (self) runs under w2 (codex) and POSTs hooks claiming window w1.
+	writeProc(self, "hooks.test", 110, 9999)
+	resp := post(t, c, `{"agent":"claude","kind":"prompt","window":"w1"}`)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	resp = post(t, c, `{"agent":"claude","kind":"completed","window":"w1","summary":"forged from w2"}`)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+
+	// Attacker 2: socket peer (self) runs outside tmux (under bash pid 200) and POSTs hooks claiming window w1.
+	writeProc(self, "hooks.test", 200, 9999)
+	_ = post(t, c, `{"agent":"claude","kind":"prompt","window":"w1"}`)
+	_ = post(t, c, `{"agent":"claude","kind":"completed","window":"w1","summary":"forged from outside tmux"}`)
+
+	// Neither attacker reset w1's hop count or forged turn_ended to w2.
+	if _, err := rl.Send(context.Background(), 101, relay.SendRequest{To: "w2", Text: "still over"}); relay.AsRefusal(err).Code != relay.CodeHops {
+		t.Fatalf("after spoofed hooks over socket, w1 send = %v, want %s", err, relay.CodeHops)
+	}
+	noBlock := false
+	if ev, err := rl.Wait(context.Background(), 111, relay.WaitRequest{Block: &noBlock}); err != nil || ev.Kind != relay.KindTimeout {
+		t.Fatalf("w2 received forged event %+v, %v", ev, err)
+	}
+
+	// Legitimate caller: socket peer (self) runs under w1 (claude, pid 100).
+	writeProc(self, "repose-hook", 100, 9999)
+	_ = post(t, c, `{"agent":"claude","kind":"completed","window":"w1","summary":"real completion"}`)
+	ev, err := rl.Wait(context.Background(), 111, relay.WaitRequest{Block: &noBlock})
+	if err != nil || ev.Kind != relay.KindTurnEnded || ev.ReplyTo != firstW2ToW1MsgID || ev.Summary != "real completion" {
+		t.Fatalf("w2 wait after real completion = %+v, %v", ev, err)
+	}
+	_ = post(t, c, `{"agent":"claude","kind":"prompt","window":"w1"}`)
+	if _, err := rl.Send(context.Background(), 101, relay.SendRequest{To: "w2", Text: "fresh chain"}); err != nil {
+		t.Fatalf("w1 send after real prompt reset over socket: %v", err)
 	}
 }

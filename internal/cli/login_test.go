@@ -119,7 +119,7 @@ func TestRunLogoutRemovesCredentialsAndCert(t *testing.T) {
 	if err := runLogin(context.Background(), dir, cfg, http.DefaultClient, loginOptions{NoBrowser: true, GOOS: "linux", Stdout: devNull(t)}); err != nil {
 		t.Fatalf("runLogin: %v", err)
 	}
-	if err := runLogout(context.Background(), dir, cfg, http.DefaultClient, false, io.Discard); err != nil {
+	if err := runLogout(context.Background(), dir, cfg, http.DefaultClient, logoutOptions{}, io.Discard); err != nil {
 		t.Fatalf("runLogout: %v", err)
 	}
 	if _, ok, _ := loadCredentials(dir); ok {

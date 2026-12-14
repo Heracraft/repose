@@ -21,7 +21,7 @@
 {/snippet}
 
 <div id="hosts">
-	<PageShell title="Hosts" width="list" action={addHost}>
+	<PageShell title="Hosts" width="wide" action={addHost}>
 		<OwnHosts bind:open={adding} />
 	</PageShell>
 </div>

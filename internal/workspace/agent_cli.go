@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 const maxInlineImageBytes = 20 << 20
@@ -28,19 +29,113 @@ type ResolvedSkillRef struct {
 }
 
 type cliRunSpec struct {
-	Agent        AgentKind
-	Model        string
-	Effort       EffortLevel
-	AccessMode   AccessMode
-	WorkDir      string
-	HomeDir      string
-	SessionID    string
-	ForkSession  bool
-	Prompt       string
-	PriorContext string
-	Mentions     []string
-	Attachments  []AttachmentRef
-	Skills       []ResolvedSkillRef
+	Agent          AgentKind
+	Model          string
+	Effort         EffortLevel
+	AccessMode     AccessMode
+	WorkDir        string
+	HomeDir        string
+	SessionID      string
+	ForkSession    bool
+	Prompt         string
+	RawPrompt      string // user prompt before skill dispatch so lazy prior-context fallback can re-dispatch leading /skills
+	PriorContext   string
+	PriorContextFn func() string // lazy fallback for stale-session recovery; avoids building summaries on the resumed-session hot path
+	OnSessionID    func(string)  // eager callback invoked as soon as the provider emits/creates a session ID
+	Mentions       []string
+	Attachments    []AttachmentRef
+	Skills         []ResolvedSkillRef
+}
+
+func (s cliRunSpec) resolvePriorContext() string {
+	if s.PriorContext != "" {
+		return s.PriorContext
+	}
+	if s.PriorContextFn != nil {
+		return s.PriorContextFn()
+	}
+	return ""
+}
+
+// applyPriorContext prepends prior context onto promptText and, when RawPrompt
+// is set, re-dispatches leading /skill invocations with hasPrefix=true so
+// slash-command skills still trigger when prior context is injected lazily.
+func (s cliRunSpec) applyPriorContext(promptText, prior string) (string, []ResolvedSkillRef) {
+	if prior == "" || strings.Contains(promptText, prior) {
+		return promptText, s.Skills
+	}
+	base := promptText
+	skills := s.Skills
+	if s.RawPrompt != "" {
+		dispatched, resolved := resolvePromptSkillDispatch(s.Agent, s.WorkDir, s.HomeDir, s.RawPrompt, true)
+		base = dispatched
+		skills = resolved
+	}
+	return prior + "\n\n" + base, skills
+}
+
+func (s cliRunSpec) notifySessionID(id string) {
+	if s.OnSessionID != nil && isSafeSessionID(id) {
+		s.OnSessionID(id)
+	}
+}
+
+// isStaleSessionError reports whether an error string indicates a missing,
+// expired, unknown, or corrupted provider session (as opposed to transient
+// network/rate-limit/auth/timeout errors where the native session is healthy).
+func isStaleSessionError(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	// Never treat timeouts, rate limits, or auth errors as stale sessions.
+	for _, transient := range []string{
+		"context deadline exceeded",
+		"timeout",
+		"timed out",
+		"rate limit",
+		"429",
+		"502",
+		"503",
+		"504",
+		"overloaded",
+		"unauthorized",
+		"authentication",
+		"unauthenticated",
+		"forbidden",
+		"quota",
+		"billing",
+		"connection refused",
+		"connection reset",
+	} {
+		if strings.Contains(low, transient) {
+			return false
+		}
+	}
+	for _, stale := range []string{
+		"no conversation found",
+		"session not found",
+		"thread not found",
+		"conversation not found",
+		"failed to read session",
+		"unknown session",
+		"invalid session",
+		"session does not exist",
+		"cannot resume",
+		"cannot fork",
+		"no such session",
+		"session expired",
+		"unexpected `tool_use_id`",
+		"unexpected tool_use_id",
+		"tool_use ids were found without tool_result",
+		"missing tool_result",
+		"corrupt",
+	} {
+		if strings.Contains(low, stale) {
+			return true
+		}
+	}
+	return false
 }
 
 type cliInvocation struct {
@@ -53,12 +148,14 @@ type cliInvocation struct {
 }
 
 type cliRunResult struct {
-	SessionID     string
-	ExecutedModel string
-	ContextTokens int64
-	OutputTokens  int64
-	ErrMsg        string
-	Cancelled     bool
+	SessionID      string
+	ExecutedModel  string
+	ContextTokens  int64
+	OutputTokens   int64
+	ErrMsg         string
+	Cancelled      bool
+	SessionInvalid bool // true only when provider reported session missing/corrupt/unresumable
+	EmittedText    bool // true once assistant prose was emitted to the UI
 }
 
 type cliStderrBuffer struct {
@@ -744,6 +841,31 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 			}
 		}
 	}
+
+	res := r.runStructuredAgentCLIOnce(ctx, machine, threadID, turnID, spec)
+	// Stale/corrupted session auto-recovery for CLI providers (Claude Code and
+	// CLI fallbacks): if resume/fork failed before emitting assistant prose,
+	// transparently retry once with a fresh session + prior-turn summary.
+	if spec.SessionID != "" && !res.Cancelled && res.ErrMsg != "" && !res.EmittedText && ctx.Err() == nil && isStaleSessionError(res.ErrMsg) {
+		retrySpec := spec
+		retrySpec.SessionID = ""
+		retrySpec.ForkSession = false
+		if prior := spec.resolvePriorContext(); prior != "" {
+			retrySpec.Prompt, retrySpec.Skills = spec.applyPriorContext(spec.Prompt, prior)
+		}
+		retryRes := r.runStructuredAgentCLIOnce(ctx, machine, threadID, turnID, retrySpec)
+		if retryRes.ErrMsg != "" && retryRes.SessionID == "" {
+			retryRes.SessionInvalid = true
+		}
+		return retryRes
+	}
+	if spec.SessionID != "" && res.ErrMsg != "" && isStaleSessionError(res.ErrMsg) {
+		res.SessionInvalid = true
+	}
+	return res
+}
+
+func (r *ThreadRunner) runStructuredAgentCLIOnce(ctx context.Context, machine, threadID, turnID string, spec cliRunSpec) cliRunResult {
 	inv := buildStructuredAgentCommand(spec)
 	binPath, err := exec.LookPath(inv.Bin)
 	if err != nil {
@@ -753,9 +875,14 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 	cmd := exec.Command(binPath, inv.Args...)
 	cmd.Dir = spec.WorkDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if len(inv.Env) > 0 {
-		cmd.Env = append(os.Environ(), inv.Env...)
+	env := os.Environ()
+	if spec.HomeDir != "" {
+		env = replaceOrAppendEnv(env, "HOME", spec.HomeDir)
 	}
+	if len(inv.Env) > 0 {
+		env = append(env, inv.Env...)
+	}
+	cmd.Env = env
 
 	// Use an explicit os.Pipe for stdout so cmd.Wait() can reap the subprocess
 	// concurrently without closing stdoutR before buffered output is drained.
@@ -826,17 +953,48 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 		cancelRun()
 	}()
 
+	// Signal the child gracefully (Claude control interrupt + SIGINT -> SIGTERM
+	// -> SIGKILL) without ever blocking on stdinWriter.mu first, so a stalled
+	// child with a full 64 KiB stdin pipe can never deadlock cancellation.
 	go func() {
 		select {
 		case <-ctx.Done():
-			if stdinWriter != nil {
-				stdinWriter.Close()
+			if inv.Protocol == "claude" && stdinWriter != nil && inv.KeepStdinOpen {
+				// Best-effort graceful interrupt only if the initial payload already finished writing.
+				select {
+				case <-initWriteDone:
+					go func() {
+						req, _ := json.Marshal(map[string]any{
+							"type":       "control_request",
+							"request_id": "int-" + shortRandHex(4),
+							"request":    map[string]any{"subtype": "interrupt"},
+						})
+						_ = stdinWriter.WriteLine(req)
+					}()
+				default:
+				}
 			}
-			procMu.Lock()
-			if !procExited && pid > 0 {
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			signalPG := func(sig syscall.Signal) {
+				procMu.Lock()
+				if !procExited && pid > 0 {
+					_ = syscall.Kill(-pid, sig)
+				}
+				procMu.Unlock()
 			}
-			procMu.Unlock()
+			// Interrupt gracefully first so Claude/CLIs flush session JSONL cleanly.
+			signalPG(syscall.SIGINT)
+			select {
+			case <-waitDone:
+				return
+			case <-time.After(1800 * time.Millisecond):
+			}
+			signalPG(syscall.SIGTERM)
+			select {
+			case <-waitDone:
+				return
+			case <-time.After(900 * time.Millisecond):
+			}
+			signalPG(syscall.SIGKILL)
 		case <-waitDone:
 		}
 	}()
@@ -856,25 +1014,30 @@ func (r *ThreadRunner) runLocalAgentCLI(ctx context.Context, machine, threadID, 
 			})
 			defer r.setActiveModeHook(machine, threadID, turnID, nil)
 		}
-		res = r.consumeClaudeStreamJSON(runCtx, stdoutR, stdinWriter, initWriteDone, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)
+		res = r.consumeClaudeStreamJSON(runCtx, stdoutR, stdinWriter, initWriteDone, machine, threadID, turnID, spec.WorkDir, spec.HomeDir, spec.notifySessionID)
 	case "codex":
 		res = r.consumeCodexStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)
 	case "agy":
 		res = r.consumeAgyStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)
 	case "gemini":
-		res = r.consumeGeminiStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)
+		res = r.consumeGeminiStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir, spec.notifySessionID)
 	case "opencode":
-		res = r.consumeOpenCodeStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)
+		res = r.consumeOpenCodeStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir, spec.notifySessionID)
 	case "pi":
 		res = r.consumePiStreamJSON(stdoutR, machine, threadID, turnID, spec.WorkDir, spec.HomeDir)
 	default:
 		r.consumePlainTextStream(stdoutR, machine, threadID, turnID)
 	}
 
+	waitErr := <-waitCh
 	if stdinWriter != nil {
+		// Child has already exited so any blocked stdin write wakes with EPIPE.
 		stdinWriter.Close()
 	}
-	waitErr := <-waitCh
+
+	if res.SessionID != "" {
+		spec.notifySessionID(res.SessionID)
+	}
 
 	if ctx.Err() != nil {
 		res.Cancelled = true
@@ -905,8 +1068,15 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 	stdinWriter *safeStdinWriter,
 	initWriteDone <-chan struct{},
 	machine, threadID, turnID, workDir, homeDir string,
+	onSessionIDFn ...func(string),
 ) cliRunResult {
+	var onSessionID func(string)
+	if len(onSessionIDFn) > 0 {
+		onSessionID = onSessionIDFn[0]
+	}
 	var res cliRunResult
+	var approvalWG sync.WaitGroup
+	defer approvalWG.Wait()
 	br := bufio.NewReaderSize(stdout, 128<<10)
 
 	stepsByID := make(map[string]ToolStep)
@@ -967,6 +1137,9 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 				goto nextLine
 			}
 			if ev.SessionID != "" {
+				if res.SessionID != ev.SessionID && onSessionID != nil {
+					onSessionID(ev.SessionID)
+				}
 				res.SessionID = ev.SessionID
 			}
 
@@ -1185,16 +1358,19 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 			case "control_request":
 				var creq claudeControlRequest
 				if json.Unmarshal(ev.Request, &creq) == nil && creq.Subtype == "can_use_tool" && ev.RequestID != "" {
-					select {
-					case <-initWriteDone:
-					case <-ctx.Done():
-						finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, true)
-						return res
-					}
-					if aborted := r.handleClaudeToolApproval(ctx, machine, threadID, turnID, ev.RequestID, creq, stdinWriter); aborted {
-						finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, true)
-						return res
-					}
+					reqID := ev.RequestID
+					// Dispatch tool approvals in a goroutine so stdout never
+					// stalls or deadlocks on a full pipe while waiting for the user.
+					approvalWG.Add(1)
+					go func(requestID string, req claudeControlRequest) {
+						defer approvalWG.Done()
+						select {
+						case <-initWriteDone:
+						case <-ctx.Done():
+							return
+						}
+						_ = r.handleClaudeToolApproval(ctx, machine, threadID, turnID, requestID, req, stdinWriter)
+					}(reqID, creq)
 				}
 
 			case "assistant":
@@ -1434,6 +1610,7 @@ func (r *ThreadRunner) consumeClaudeStreamJSON(
 		res.OutputTokens = outSum
 	}
 
+	res.EmittedText = emittedText
 	finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
 	return res
 }
@@ -1748,6 +1925,7 @@ func (r *ThreadRunner) consumeCodexStreamJSON(stdout io.Reader, machine, threadI
 		}
 	}
 
+	res.EmittedText = emittedText
 	finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
 	return res
 }
@@ -1912,6 +2090,22 @@ func parseAgySubagentSystemMessage(raw string) (senderID, content string) {
 		body = body[:end]
 	}
 	return senderID, strings.TrimSpace(body)
+}
+
+// fastForwardToEOF advances the hydrator offset to the current end of
+// transcript.jsonl in O(1) without reading prior turns into memory.
+func (h *agyTranscriptHydrator) fastForwardToEOF() {
+	p := h.transcriptPath()
+	if p == "" {
+		return
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return
+	}
+	if info.Size() > h.offset {
+		h.offset = info.Size()
+	}
 }
 
 func (h *agyTranscriptHydrator) refresh() {
@@ -2653,13 +2847,18 @@ func (r *ThreadRunner) consumeAgyStreamJSON(stdout io.Reader, machine, threadID,
 		}
 	}
 
+	res.EmittedText = emittedText
 	finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
 	return res
 }
 
 // ---------- Gemini CLI Stream JSON Consumer ----------
 
-func (r *ThreadRunner) consumeGeminiStreamJSON(stdout io.Reader, machine, threadID, turnID, workDir, homeDir string) cliRunResult {
+func (r *ThreadRunner) consumeGeminiStreamJSON(stdout io.Reader, machine, threadID, turnID, workDir, homeDir string, onSessionIDFn ...func(string)) cliRunResult {
+	var onSessionID func(string)
+	if len(onSessionIDFn) > 0 {
+		onSessionID = onSessionIDFn[0]
+	}
 	var res cliRunResult
 	br := bufio.NewReaderSize(stdout, 128<<10)
 	stepsByID := make(map[string]ToolStep)
@@ -2707,6 +2906,9 @@ func (r *ThreadRunner) consumeGeminiStreamJSON(stdout io.Reader, machine, thread
 				goto nextLine
 			}
 			if ev.SessionID != "" {
+				if res.SessionID != ev.SessionID && onSessionID != nil {
+					onSessionID(ev.SessionID)
+				}
 				res.SessionID = ev.SessionID
 			}
 
@@ -2784,13 +2986,18 @@ func (r *ThreadRunner) consumeGeminiStreamJSON(stdout io.Reader, machine, thread
 		}
 	}
 
+	res.EmittedText = emittedText
 	finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
 	return res
 }
 
 // ---------- OpenCode Stream JSON Consumer ----------
 
-func (r *ThreadRunner) consumeOpenCodeStreamJSON(stdout io.Reader, machine, threadID, turnID, workDir, homeDir string) cliRunResult {
+func (r *ThreadRunner) consumeOpenCodeStreamJSON(stdout io.Reader, machine, threadID, turnID, workDir, homeDir string, onSessionIDFn ...func(string)) cliRunResult {
+	var onSessionID func(string)
+	if len(onSessionIDFn) > 0 {
+		onSessionID = onSessionIDFn[0]
+	}
 	var res cliRunResult
 	br := bufio.NewReaderSize(stdout, 128<<10)
 	stepsByID := make(map[string]ToolStep)
@@ -2846,6 +3053,9 @@ func (r *ThreadRunner) consumeOpenCodeStreamJSON(stdout io.Reader, machine, thre
 				goto nextLine
 			}
 			if ev.SessionID != "" {
+				if res.SessionID != ev.SessionID && onSessionID != nil {
+					onSessionID(ev.SessionID)
+				}
 				res.SessionID = ev.SessionID
 			}
 			if ev.Part != nil && ev.Part.SessionID != "" {
@@ -2929,6 +3139,7 @@ func (r *ThreadRunner) consumeOpenCodeStreamJSON(stdout io.Reader, machine, thre
 		}
 	}
 
+	res.EmittedText = emittedText
 	finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
 	return res
 }
@@ -3088,6 +3299,7 @@ func (r *ThreadRunner) consumePiStreamJSON(stdout io.Reader, machine, threadID, 
 		}
 	}
 
+	res.EmittedText = emittedText
 	finalizeRunningSteps(r, machine, threadID, turnID, stepsByID, res.ErrMsg != "")
 	return res
 }

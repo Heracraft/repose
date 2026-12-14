@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/heracraft/repose/internal/mcpreg"
 )
 
 // Config holds server configuration for cmd/repose-workspace or embedded tests.
@@ -54,6 +56,7 @@ type Server struct {
 	scanner     *TranscriptScanner
 	models      *ModelDiscovery
 	runner      *ThreadRunner
+	checkpoints *checkpointManager
 	preview     *PreviewServer
 	attachments *AttachmentStore
 	capturer    *ScreenshotCapturer
@@ -78,6 +81,18 @@ type Server struct {
 	asideSem         chan struct{}
 	browserMu        sync.Mutex
 	activeBrowserTab string
+
+	mcpPathsOverride *mcpreg.Paths
+	demoMCPMu        sync.Mutex
+	demoMCPs         map[string]map[string]mcpreg.UserServerSpec
+
+	// Agent relay socket & bounded in-memory send history (overridable in tests).
+	hooksSocketPath   string
+	relayDeliverFn    func(ctx context.Context, peer RelayPeerAgent, text string) (string, error)
+	tmuxInspectFn     func(ctx context.Context, target string) (tmuxPaneInfo, error)
+	relayHistoryMu    sync.Mutex
+	relayHistory      map[string][]RelayMessage
+	relayHistoryOrder []string
 
 	ptySessions     atomic.Int64
 	browserSessions atomic.Int64
@@ -123,31 +138,34 @@ func NewServer(cfg Config) *Server {
 	notifier := NewWorkspaceNotifier(cfg.PrefsPath)
 
 	s := &Server{
-		cfg:           cfg,
-		homeDir:       cfg.HomeDir,
-		repoRoot:      cfg.RepoRoot,
-		httpPort:      portFromAddr(cfg.Addr),
-		previewPort:   portFromAddr(cfg.PreviewAddr),
-		log:           log,
-		broker:        broker,
-		fleet:         fleet,
-		gov:           gov,
-		scanner:       scanner,
-		models:        models,
-		runner:        runner,
-		attachments:   attachments,
-		capturer:      capturer,
-		notifier:      notifier,
-		idle:          NewIdleTracker(),
+		cfg:            cfg,
+		homeDir:        cfg.HomeDir,
+		repoRoot:       cfg.RepoRoot,
+		httpPort:       portFromAddr(cfg.Addr),
+		previewPort:    portFromAddr(cfg.PreviewAddr),
+		log:            log,
+		broker:         broker,
+		fleet:          fleet,
+		gov:            gov,
+		scanner:        scanner,
+		models:         models,
+		runner:         runner,
+		checkpoints:    runner.checkpoints,
+		attachments:    attachments,
+		capturer:       capturer,
+		notifier:       notifier,
+		idle:           NewIdleTracker(),
 		gitCache:       NewCoalescer(2 * time.Second),
 		filesCache:     NewCoalescer(10 * time.Second),
 		portsCache:     NewCoalescer(1 * time.Second),
 		commandsCache:  newSlashCommandsCache(),
 		portsTriggerCh: make(chan struct{}, 1),
-		asideSem:      make(chan struct{}, maxConcurrentAsideRequests),
-		cdpPort:       defaultCDPPort,
-		vncPort:       defaultVNCPort,
-		mux:           http.NewServeMux(),
+		asideSem:       make(chan struct{}, maxConcurrentAsideRequests),
+		cdpPort:         defaultCDPPort,
+		vncPort:         defaultVNCPort,
+		hooksSocketPath: defaultHooksSocketPath,
+		relayHistory:    make(map[string][]RelayMessage),
+		mux:             http.NewServeMux(),
 	}
 	s.preview = NewPreviewServer(cfg.PreviewOrigin, s.isExcludedPort)
 	s.capturer.isExcludedPortFn = s.isExcludedPort
@@ -425,6 +443,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/fork", s.handleForkThread)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/messages", s.handleSendMessage)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/turns/{idx}/rerun", s.handleRerunTurn)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/checkpoints", s.handleListCheckpoints)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/threads/{id}/checkpoints/{ordinal}/diff", s.handleCheckpointDiff)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/rewind", s.handleRewindThread)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/threads/{id}/queue/{qid}", s.handleDeleteQueued)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/cancel", s.handleCancelTurn)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/threads/{id}/compact", s.handleCompactThread)
@@ -441,6 +462,8 @@ func (s *Server) registerRoutes() {
 
 	// Agents, Commands & Files
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/agents", s.handleAgents)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/agents/relay", s.handleAgentRelay)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/agents/relay/send", s.handleAgentRelaySend)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/commands", s.handleCommands)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/files", s.handleSearchFiles)
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/fs", s.handleFS)
@@ -451,6 +474,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/git/diff", s.handleGitDiff)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/git/stage", s.handleGitStage)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/git/commit", s.handleGitCommit)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/git/branches", s.handleGitBranches)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/git/worktrees", s.handleCreateWorktree)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/git/checkout", s.handleCheckoutBranch)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/git/ship", s.handleGitShip)
 
 	// Ports, Preview & Browser
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/ports", s.handlePorts)
@@ -465,8 +492,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/terminals", s.handleCreateTerminal)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/terminals/{wid}", s.handleDeleteTerminal)
 
-	// Governance, Approvals, Grants, Triggers, Preferences & Snapshots
+	// Governance, Approvals, Grants, MCPs, Triggers, Preferences & Snapshots
 	s.mux.HandleFunc("GET /api/v1/machines/{m}/governance", s.handleGovernance)
+	s.mux.HandleFunc("GET /api/v1/machines/{m}/mcps", s.handleListMCPs)
+	s.mux.HandleFunc("POST /api/v1/machines/{m}/mcps", s.handleUpsertMCP)
+	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/mcps/{name}", s.handleDeleteMCP)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/approvals/{aid}", s.handleDecideApproval)
 	s.mux.HandleFunc("POST /api/v1/machines/{m}/grants", s.handleGrantConnector)
 	s.mux.HandleFunc("DELETE /api/v1/machines/{m}/grants/{gid}", s.handleRevokeGrant)
@@ -625,8 +655,8 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateMachine(w http.ResponseWriter, r *http.Request) {
 	var req CreateMachineRequest
-	if err := decodeJSON(r, &req, 4096); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	machine, err := s.fleet.CreateMachine(req)
@@ -649,8 +679,8 @@ func (s *Server) handleLifecycle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req LifecycleRequest
-	if err := decodeJSON(r, &req, 4096); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	machine, err := s.fleet.RunLifecycle(m, req.Action, req.KeepAwake)
@@ -675,8 +705,8 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req CreateThreadRequest
-	if err := decodeJSON(r, &req, 64<<10); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 256<<10); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	if len(req.Attachments) > 0 {
@@ -686,6 +716,20 @@ func (s *Server) handleCreateThread(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.Attachments = hydrated
+	}
+	if s.notifier != nil {
+		prefs := s.notifier.GetPreferences(m)
+		if req.Agent == "" && prefs.DefaultAgent != "" {
+			req.Agent = prefs.DefaultAgent
+		}
+		if req.Model == "" && prefs.DefaultModel != "" && (req.Agent == "" || prefs.DefaultAgent == "" || req.Agent == prefs.DefaultAgent) {
+			req.Model = prefs.DefaultModel
+		}
+		if req.Effort == "" && prefs.DefaultEffort != "" &&
+			(req.Agent == "" || prefs.DefaultAgent == "" || req.Agent == prefs.DefaultAgent) &&
+			(req.Model == "" || prefs.DefaultModel == "" || req.Model == prefs.DefaultModel) {
+			req.Effort = prefs.DefaultEffort
+		}
 	}
 	thread, err := s.runner.CreateThread(r.Context(), m, req)
 	if err != nil {
@@ -718,8 +762,8 @@ func (s *Server) handleForkThread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req ForkThreadRequest
-	if err := decodeJSON(r, &req, 4096); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	thread, err := s.runner.ForkThread(r.Context(), m, id, req)
@@ -742,8 +786,8 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req SendMessageRequest
-	if err := decodeJSON(r, &req, 256<<10); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 256<<10); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	if len(req.Attachments) > 0 {
@@ -788,8 +832,8 @@ func (s *Server) handleRerunTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req RerunTurnRequest
-	if err := decodeJSON(r, &req, 256<<10); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 256<<10); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	if len(req.Attachments) > 0 {
@@ -985,8 +1029,8 @@ func (s *Server) handleCompactThread(w http.ResponseWriter, r *http.Request) {
 	}
 	var req CompactThreadRequest
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := decodeJSON(r, &req, 8192); err != nil {
-			writeJSONError(w, http.StatusBadRequest, "invalid json")
+		if err := decodeJSON(w, r, &req, 8192); err != nil {
+			writeDecodeJSONError(w, err)
 			return
 		}
 	}
@@ -1023,8 +1067,8 @@ func (s *Server) handleRunThreadShell(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req RunShellRequest
-	if err := decodeJSON(r, &req, 16384); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 16384); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	if r.URL.Query().Get("view") == "delta" {
@@ -1084,17 +1128,20 @@ func (s *Server) handleUpdateThread(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req UpdateThreadRequest
-	if err := decodeJSON(r, &req, 8192); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 8192); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	sum, err := s.runner.UpdateThread(r.Context(), m, id, req)
 	if err != nil {
-		status := http.StatusNotFound
-		if errors.Is(err, errInvalidTitle) {
-			status = http.StatusBadRequest
+		switch {
+		case errors.Is(err, errInvalidTitle):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, errWorktreeLocked):
+			writeJSONErrorWithCode(w, http.StatusConflict, "worktree_locked", err.Error())
+		default:
+			writeJSONError(w, http.StatusNotFound, err.Error())
 		}
-		writeJSONError(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"thread": sum})
@@ -1195,8 +1242,8 @@ func (s *Server) handleGitStage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req GitStageRequest
-	if err := decodeJSON(r, &req, 32<<10); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	if err := s.StageGitFiles(r.Context(), m, req); err != nil {
@@ -1213,13 +1260,187 @@ func (s *Server) handleGitCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req GitCommitRequest
-	if err := decodeJSON(r, &req, 32<<10); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	res, err := s.CommitGit(r.Context(), m, req)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListCheckpoints(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	id := r.PathValue("id")
+	if !isSafeSlug(m) || !isSafeThreadID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
+		return
+	}
+	if !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	res, err := s.ListThreadCheckpoints(r.Context(), m, id)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errThreadNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCheckpointDiff(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	id := r.PathValue("id")
+	if !isSafeSlug(m) || !isSafeThreadID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
+		return
+	}
+	if !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	ord, err := strconv.Atoi(r.PathValue("ordinal"))
+	if err != nil || ord < 1 {
+		writeJSONError(w, http.StatusBadRequest, "invalid checkpoint ordinal")
+		return
+	}
+	fromOrd := -1
+	if rawFrom := strings.TrimSpace(r.URL.Query().Get("from")); rawFrom != "" {
+		v, pErr := strconv.Atoi(rawFrom)
+		if pErr != nil || v < 0 {
+			writeJSONError(w, http.StatusBadRequest, "invalid from ordinal")
+			return
+		}
+		fromOrd = v
+	}
+	res, err := s.GetCheckpointDiff(r.Context(), m, id, ord, fromOrd)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errThreadNotFound) {
+			status = http.StatusNotFound
+		}
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRewindThread(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	id := r.PathValue("id")
+	if !isSafeSlug(m) || !isSafeThreadID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
+		return
+	}
+	if !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	var req RewindThreadRequest
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	res, err := s.RewindThread(r.Context(), m, id, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, errThreadNotFound):
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, errTurnRunningForRewind):
+			writeJSONErrorWithCode(w, http.StatusConflict, "turn_running", err.Error())
+		case errors.Is(err, errRewindInProgress):
+			writeJSONErrorWithCode(w, http.StatusConflict, "rewind_in_progress", err.Error())
+		case errors.Is(err, errCheckpointMissing):
+			writeJSONErrorWithCode(w, http.StatusConflict, "checkpoint_missing", err.Error())
+		default:
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	wt := r.URL.Query().Get("worktree")
+	res := s.GetGitBranches(r.Context(), m, wt)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCreateWorktree(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	var req CreateWorktreeRequest
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	res, err := s.CreateGitWorktree(r.Context(), m, req)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleCheckoutBranch(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	var req CheckoutBranchRequest
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	res, err := s.CheckoutGitBranch(r.Context(), m, req)
+	if err != nil {
+		if errors.Is(err, errTurnRunningOnWT) {
+			writeJSONErrorWithCode(w, http.StatusConflict, "turn_running", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleGitShip(w http.ResponseWriter, r *http.Request) {
+	m := r.PathValue("m")
+	if !isSafeSlug(m) || !s.fleet.Exists(m) {
+		writeJSONError(w, http.StatusNotFound, "unknown machine")
+		return
+	}
+	var req GitShipRequest
+	if err := decodeJSON(w, r, &req, 128<<10); err != nil {
+		writeDecodeJSONError(w, err)
+		return
+	}
+	res, err := s.ShipGit(r.Context(), m, req)
+	if err != nil {
+		switch {
+		case errors.Is(err, errDefaultBranchGuard):
+			writeJSONErrorWithCode(w, http.StatusConflict, "default_branch_guard", err.Error())
+		case errors.Is(err, errTurnRunningOnWT):
+			writeJSONErrorWithCode(w, http.StatusConflict, "turn_running", err.Error())
+		default:
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -1252,8 +1473,8 @@ func (s *Server) handlePreviewMint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req PreviewMintRequest
-	if err := decodeJSON(r, &req, 4096); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	res, err := s.preview.Mint(m, req.Port)
@@ -1275,8 +1496,8 @@ func (s *Server) handlePreviewScreenshot(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req ScreenshotCaptureRequest
-	if err := decodeJSON(r, &req, 4096); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 
@@ -1348,7 +1569,13 @@ func (s *Server) handleBrowserScreenshot(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req ScreenshotCaptureRequest
-	_ = decodeJSON(r, &req, 4096)
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeDecodeJSONError(w, err)
+			return
+		}
+	}
 
 	port := s.cdpPort
 	if port <= 0 {
@@ -1396,8 +1623,8 @@ func (s *Server) handleBrowserTabsMutate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req BrowserTabActionRequest
-	if err := decodeJSON(r, &req, 8192); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 8192); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	tabs, err := s.MutateBrowserTabs(r.Context(), m, req)
@@ -1425,7 +1652,13 @@ func (s *Server) handleCreateTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req CreateTerminalRequest
-	_ = decodeJSON(r, &req, 4096)
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeDecodeJSONError(w, err)
+			return
+		}
+	}
 	win, err := s.CreateTerminal(r.Context(), m, req)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -1483,8 +1716,8 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req ApprovalDecisionRequest
-	if err := decodeJSON(r, &req, 4096); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	if s.runner.HasPendingToolApproval(m, aid) {
@@ -1519,8 +1752,8 @@ func (s *Server) handleGrantConnector(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req GrantConnectorRequest
-	if err := decodeJSON(r, &req, 4096); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	grant, err := s.gov.GrantConnector(m, req)
@@ -1552,8 +1785,8 @@ func (s *Server) handleCreateTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req CreateTriggerRequest
-	if err := decodeJSON(r, &req, 32<<10); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	trg, err := s.gov.CreateTrigger(m, req.Name, req.Spec, string(req.Agent), req.Prompt)
@@ -1585,8 +1818,8 @@ func (s *Server) handleUpdateTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req UpdateTriggerRequest
-	if err := decodeJSON(r, &req, 32<<10); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 	trg, err := s.gov.UpdateTriggerFields(m, tid, req)
@@ -1627,7 +1860,13 @@ func (s *Server) handleFireTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req FireTriggerRequest
-	_ = decodeJSON(r, &req, 4096)
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeDecodeJSONError(w, err)
+			return
+		}
+	}
 	res, err := s.runner.FireTrigger(r.Context(), m, tid, req)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -1655,10 +1894,9 @@ func (s *Server) handleGetPreferences(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "unknown machine")
 		return
 	}
-	writeJSON(w, http.StatusOK, MachinePreferences{
-		NotifyWhenAway:           s.notifier.NotifyWhenAway(m),
-		NotifyChannelsConfigured: s.notifyChannelsConfigured(),
-	})
+	prefs := s.notifier.GetPreferences(m)
+	prefs.NotifyChannelsConfigured = s.notifyChannelsConfigured()
+	writeJSON(w, http.StatusOK, prefs)
 }
 
 func (s *Server) handleUpdatePreferences(w http.ResponseWriter, r *http.Request) {
@@ -1667,25 +1905,25 @@ func (s *Server) handleUpdatePreferences(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusNotFound, "unknown machine")
 		return
 	}
-	var req struct {
-		NotifyWhenAway *bool `json:"notify_when_away"`
-	}
-	if err := decodeJSON(r, &req, 4096); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	var req MachinePreferencesPatch
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		writeDecodeJSONError(w, err)
 		return
 	}
 
-	notify := s.notifier.NotifyWhenAway(m)
-	if req.NotifyWhenAway != nil {
-		notify = *req.NotifyWhenAway
-		if _, err := s.notifier.SetNotifyWhenAway(m, notify); err != nil {
+	updated, err := s.notifier.UpdatePreferences(m, req)
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "invalid ") {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		} else {
 			writeJSONError(w, http.StatusInternalServerError, "could not save preferences")
-			return
 		}
-		if _, err := s.gov.SetPreferences(m, MachinePreferences{
-			NotifyWhenAway:           notify,
-			NotifyChannelsConfigured: s.notifyChannelsConfigured(),
-		}); err != nil {
+		return
+	}
+	updated.NotifyChannelsConfigured = s.notifyChannelsConfigured()
+
+	if req.NotifyWhenAway != nil {
+		if _, err := s.gov.SetPreferences(m, updated); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -1697,10 +1935,7 @@ func (s *Server) handleUpdatePreferences(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	writeJSON(w, http.StatusOK, MachinePreferences{
-		NotifyWhenAway:           notify,
-		NotifyChannelsConfigured: s.notifyChannelsConfigured(),
-	})
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -1710,7 +1945,13 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req CreateSnapshotRequest
-	_ = decodeJSON(r, &req, 4096)
+	if err := decodeJSON(w, r, &req, 4096); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeDecodeJSONError(w, err)
+			return
+		}
+	}
 	snap, err := s.gov.CreateSnapshot(m, req.Label)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -1824,18 +2065,39 @@ func spaHandler(uiDir string) http.Handler {
 	})
 }
 
-func decodeJSON(r *http.Request, dst any, maxBytes int64) error {
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, maxBytes int64) error {
 	if r.Body == nil {
 		return nil
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxBytes))
+	if maxBytes > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	}
+	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		return err
 	}
-	return nil
+	// Reject trailing JSON values or garbage, and ensure chunked trailing bytes
+	// past maxBytes surface *http.MaxBytesError.
+	var extra struct{}
+	if err := dec.Decode(&extra); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	return errors.New("trailing json data")
+}
+
+func writeDecodeJSONError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeJSONErrorWithCode(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body too large")
+		return
+	}
+	writeJSONError(w, http.StatusBadRequest, "invalid json")
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

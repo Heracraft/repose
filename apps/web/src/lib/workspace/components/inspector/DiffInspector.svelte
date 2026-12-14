@@ -3,16 +3,23 @@
 	import * as api from '$lib/workspace/api';
 	import {
 		computeFileHunks,
+		parseMultiFileUnifiedDiff,
 		parseUnifiedDiff,
 		renderDiffLineHtml,
 		toSplitRows,
 		type ComputedDiff,
 		type DiffHunk,
-		type DiffLine
+		type DiffLine,
+		type MultiFileDiffSection
 	} from '$lib/workspace/diff';
 	import { detectLanguageFromPath } from '$lib/workspace/highlight';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import type { GitDiffResponse, GitFileChange } from '$lib/workspace/types';
+	import type {
+		CheckpointDiffResponse,
+		GitDiffResponse,
+		GitFileChange,
+		ThreadCheckpointsResponse
+	} from '$lib/workspace/types';
 
 	interface TreeFolderNode {
 		kind: 'dir';
@@ -89,6 +96,96 @@
 	let commitMessage = $state<string>('');
 	let committing = $state<boolean>(false);
 	let commitFeedback = $state<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+	// Per-turn checkpoint diff state (Uncommitted vs Turn N)
+	let threadCheckpoints = $state<ThreadCheckpointsResponse | null>(null);
+	let checkpointDiff = $state<CheckpointDiffResponse | null>(null);
+	let checkpointDiffLoading = $state<boolean>(false);
+	let checkpointDiffError = $state<string | null>(null);
+
+	const activeThread = $derived(
+		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
+	);
+	const readyTurnCheckpoints = $derived(
+		(threadCheckpoints?.checkpoints ?? []).filter((cp) => cp.ordinal >= 1 && cp.status === 'ready')
+	);
+	const selectedOrdinal = $derived(workspaceStore.selectedCheckpointOrdinal);
+	const checkpointFileSections = $derived.by<MultiFileDiffSection[]>(() => {
+		if (!checkpointDiff?.patch) return [];
+		return parseMultiFileUnifiedDiff(checkpointDiff.patch);
+	});
+
+	$effect(() => {
+		const m = machine;
+		const tid = activeThread?.id;
+		const turnCount = activeThread?.turn_count ?? 0;
+		const status = activeThread?.status;
+		const gitRefreshNonce = workspaceStore.fsGitRefreshNonce;
+		void turnCount;
+		void status;
+		void gitRefreshNonce;
+		void refreshNonce;
+		if (!m || !tid) {
+			threadCheckpoints = null;
+			return;
+		}
+		const ac = new AbortController();
+		void api
+			.listThreadCheckpoints(m, tid, ac.signal)
+			.then((res) => {
+				if (!ac.signal.aborted) {
+					threadCheckpoints = res;
+				}
+			})
+			.catch(() => {
+				if (!ac.signal.aborted) {
+					threadCheckpoints = null;
+				}
+			});
+		return () => ac.abort();
+	});
+
+	$effect(() => {
+		const m = machine;
+		const tid = activeThread?.id;
+		const ord = selectedOrdinal;
+		void refreshNonce;
+		if (!m || !tid || ord === null || ord < 1) {
+			checkpointDiff = null;
+			checkpointDiffError = null;
+			checkpointDiffLoading = false;
+			return;
+		}
+		const ac = new AbortController();
+		checkpointDiffLoading = true;
+		checkpointDiffError = null;
+		void api
+			.getCheckpointDiff(m, tid, ord, undefined, ac.signal)
+			.then((res) => {
+				if (!ac.signal.aborted) {
+					checkpointDiff = res;
+					checkpointDiffLoading = false;
+				}
+			})
+			.catch((err) => {
+				if (!ac.signal.aborted) {
+					checkpointDiff = null;
+					checkpointDiffError = err instanceof Error ? err.message : 'Could not load turn diff';
+					checkpointDiffLoading = false;
+				}
+			});
+		return () => ac.abort();
+	});
+
+	function onDiffScopeChange(e: Event): void {
+		const val = (e.currentTarget as HTMLSelectElement).value;
+		if (!val || val === 'uncommitted') {
+			workspaceStore.selectedCheckpointOrdinal = null;
+		} else {
+			const parsed = Number(val);
+			workspaceStore.selectedCheckpointOrdinal = Number.isFinite(parsed) && parsed >= 1 ? parsed : null;
+		}
+	}
 
 	const machine = $derived(workspaceStore.activeMachineSlug);
 	const gitState = $derived(workspaceStore.gitState);
@@ -766,6 +863,23 @@
 					{gitState.ahead} ahead
 				</span>
 			{/if}
+
+			{#if readyTurnCheckpoints.length > 0}
+				<select
+					class="ws-wt-select ws-cp-select"
+					value={selectedOrdinal === null ? 'uncommitted' : String(selectedOrdinal)}
+					onchange={onDiffScopeChange}
+					aria-label="Diff scope"
+					title="Compare uncommitted changes or a turn checkpoint"
+				>
+					<option value="uncommitted">Uncommitted</option>
+					{#each [...readyTurnCheckpoints].reverse() as cp, idx (cp.ordinal)}
+						<option value={String(cp.ordinal)}>
+							{idx === 0 ? `Latest turn (Turn ${cp.ordinal})` : `Turn ${cp.ordinal}`}
+						</option>
+					{/each}
+				</select>
+			{/if}
 		</div>
 
 		<div class="ws-diff-toolbar-right">
@@ -847,7 +961,83 @@
 		</div>
 	</header>
 
-	{#if allFiles.length === 0}
+	{#if selectedOrdinal !== null}
+		<div class="ws-cp-view ws-scroll">
+			{#if checkpointDiffLoading}
+				<div class="ws-diff-empty">
+					<p class="ws-diff-empty-title">Loading Turn {selectedOrdinal} diff…</p>
+				</div>
+			{:else if checkpointDiffError}
+				<div class="ws-diff-empty">
+					<p class="ws-diff-empty-title">{checkpointDiffError}</p>
+				</div>
+			{:else if !checkpointDiff || checkpointDiff.status !== 'ready'}
+				<div class="ws-diff-empty">
+					<p class="ws-diff-empty-title">No checkpoint recorded for Turn {selectedOrdinal}</p>
+				</div>
+			{:else if checkpointDiff.files.length === 0}
+				<div class="ws-diff-empty">
+					<p class="ws-diff-empty-title">No file changes in Turn {selectedOrdinal}</p>
+				</div>
+			{:else}
+				<div class="ws-cp-summary">
+					<span class="ws-cp-summary-title">
+						Turn {checkpointDiff.to_ordinal} checkpoint
+					</span>
+					<span class="ws-cp-summary-stats ws-tabular">
+						{checkpointDiff.files.length} {checkpointDiff.files.length === 1 ? 'file' : 'files'}
+						· +{checkpointDiff.additions} -{checkpointDiff.deletions}
+					</span>
+				</div>
+				<div class="ws-cp-files">
+					{#each checkpointDiff.files as f (f.path)}
+						<div class="ws-cp-file-row">
+							<span class="ws-cp-status ws-mono">{f.status}</span>
+							<span class="ws-cp-path ws-mono" title={f.path}>{f.path}</span>
+							<span class="ws-cp-file-stat ws-tabular">
+								{#if f.binary}
+									binary
+								{:else}
+									+{f.additions} -{f.deletions}
+								{/if}
+							</span>
+						</div>
+					{/each}
+				</div>
+				{#if checkpointDiff.truncated}
+					<div class="ws-cp-trunc">Diff output truncated at 10 MB.</div>
+				{/if}
+				<div class="ws-cp-patch ws-mono">
+					{#each checkpointFileSections as section, sIdx (section.path + ':' + sIdx)}
+						<div class="ws-cp-patch-file-head">
+							<span class="ws-cp-patch-file-name" title={section.path}>
+								{section.oldPath ? `${section.oldPath} → ${section.path}` : section.path}
+							</span>
+							<span class="ws-cp-file-stat ws-tabular">
+								+{section.additions} -{section.deletions}
+							</span>
+						</div>
+						{#each section.hunks as hunk, hIdx (hunk.header + ':' + hIdx)}
+							<div class="ws-cp-hunk-head">{hunk.header}</div>
+							{#each hunk.lines as line, lIdx (lIdx)}
+								<div
+									class="ws-cp-line"
+									class:is-add={line.kind === 'add'}
+									class:is-del={line.kind === 'del'}
+								>
+									<span class="ws-cp-sigil" aria-hidden="true">
+										{line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}
+									</span>
+									<!-- eslint-disable-next-line svelte/no-at-html-tags -- renderDiffLineHtml escapes HTML before syntax highlighting -->
+									<span class="ws-cp-code">{@html renderDiffLineHtml(line, section.path)}</span>
+								</div>
+							{/each}
+						{/each}
+					{/each}
+				</div>
+			{/if}
+		</div>
+	{:else if allFiles.length === 0}
 		<div class="ws-diff-empty">
 			<p class="ws-diff-empty-title">No uncommitted changes</p>
 			{#if worktrees.length > 0}
@@ -2275,5 +2465,149 @@
 		.ws-comment-trigger {
 			display: none;
 		}
+	}
+
+	.ws-cp-select {
+		max-width: 170px;
+	}
+
+	.ws-cp-view {
+		flex: 1 1 auto;
+		min-height: 0;
+		overflow: auto;
+		display: flex;
+		flex-direction: column;
+	}
+
+	.ws-cp-summary {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 10px 14px;
+		border-bottom: 1px solid var(--ws-border-soft);
+		background: var(--ws-surface-subtle);
+		font-size: var(--ws-text-sm);
+	}
+
+	.ws-cp-summary-title {
+		font-weight: 600;
+		color: var(--ws-ink);
+	}
+
+	.ws-cp-summary-stats {
+		color: var(--ws-ink-2);
+	}
+
+	.ws-cp-files {
+		display: flex;
+		flex-direction: column;
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.ws-cp-file-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 14px;
+		font-size: var(--ws-text-sm);
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.ws-cp-file-row:last-child {
+		border-bottom: 0;
+	}
+
+	.ws-cp-status {
+		width: 16px;
+		font-size: var(--ws-text-xs);
+		font-weight: 600;
+		color: var(--ws-ink-2);
+		flex-shrink: 0;
+	}
+
+	.ws-cp-path {
+		flex: 1 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--ws-ink);
+	}
+
+	.ws-cp-file-stat {
+		font-size: var(--ws-text-xs);
+		color: var(--ws-ink-3);
+		flex-shrink: 0;
+	}
+
+	.ws-cp-trunc {
+		padding: 8px 14px;
+		font-size: var(--ws-text-sm);
+		color: var(--hk-warn);
+		background: var(--ws-warn-bg);
+		border-bottom: 1px solid var(--ws-warn-border);
+	}
+
+	.ws-cp-patch {
+		font-size: var(--ws-text-sm);
+		line-height: 1.5;
+	}
+
+	.ws-cp-patch-file-head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 6px 14px;
+		background: var(--ws-surface-muted);
+		border-top: 1px solid var(--ws-border-soft);
+		border-bottom: 1px solid var(--ws-border-soft);
+		font-size: var(--ws-text-xs);
+		font-weight: 600;
+		color: var(--ws-ink);
+	}
+
+	.ws-cp-patch-file-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		min-width: 0;
+	}
+
+	.ws-cp-hunk-head {
+		padding: 4px 14px;
+		background: var(--ws-surface-subtle);
+		color: var(--ws-ink-3);
+		border-bottom: 1px solid var(--ws-border-soft);
+		font-size: var(--ws-text-xs);
+	}
+
+	.ws-cp-line {
+		display: flex;
+		gap: 8px;
+		padding: 0 14px;
+		white-space: pre-wrap;
+		word-break: break-word;
+	}
+
+	.ws-cp-line.is-add {
+		background: var(--ws-diff-add-bg);
+	}
+
+	.ws-cp-line.is-del {
+		background: var(--ws-diff-del-bg);
+	}
+
+	.ws-cp-sigil {
+		width: 12px;
+		flex-shrink: 0;
+		color: var(--ws-ink-3);
+		user-select: none;
+	}
+
+	.ws-cp-code {
+		flex: 1 1 auto;
+		min-width: 0;
 	}
 </style>

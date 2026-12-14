@@ -113,6 +113,8 @@ export interface Me {
 		trial_credit_cents: number;
 		/** The Own hardware trial (I-1814); absent from an older api. */
 		own_trial?: OwnTrial;
+		/** Hosted trial pass (I-2111); active or most recently ended, or null. */
+		pass?: PassGrant | null;
 	};
 	limits: {
 		projects: number;
@@ -272,6 +274,29 @@ export interface Billing {
 	waitlist: WaitlistPlace | null;
 	/** The Own hardware trial (I-1814); absent from an older api. */
 	own_trial?: OwnTrial;
+	/** Hosted trial pass (I-2111); active or most recently ended, or null. */
+	pass?: PassGrant | null;
+}
+
+/** A hosted trial pass on the account (I-2111): Solo, Plus or Pro with no card. */
+export interface PassGrant {
+	plan: 'solo' | 'plus' | 'pro';
+	seats: number;
+	starts_at: string;
+	ends_at: string;
+	active: boolean;
+}
+
+/** GET /public/passes/{code}, without a token: public preview for /try/{code}. */
+export interface PublicPass {
+	code: string;
+	status: 'available' | 'exhausted' | 'expired' | 'revoked' | 'not_found';
+	plan?: 'solo' | 'plus' | 'pro';
+	plan_name?: string;
+	days?: number;
+	memory_gb?: number;
+	disk_gb?: number;
+	egress_gb?: number;
 }
 
 /** The Own hardware trial (I-1814): 14 days with no card, once per
@@ -374,6 +399,8 @@ export interface Project {
 		/** On a Mac, a machine resting as a save that the locked Mac cannot
 		 * read: it wakes once its user unlocks it (I-1682). */
 		waits_for?: 'unlock' | 'login';
+		/** Why a machine resting paused past the freeze line stays paused (I-2022). */
+		not_frozen?: 'webhook' | 'no_key' | 'too_large' | 'no_room' | 'failed';
 	} | null;
 	/** Set while a running machine's guestd has not answered for about
 	 * three minutes (I-1652): hung, its memory full or its kernel stuck.
@@ -465,6 +492,12 @@ export interface OwnedHost {
 	last_update?: HostUpdateReport;
 	/** When the owner's update hold ends, while active (I-2066). */
 	update_hold_until?: string;
+	/** Total bytes in the host's guest disk pool, once reported (I-1992). */
+	disk_bytes?: number;
+	/** Free bytes left in the host's guest disk pool, once reported (I-1992). */
+	disk_free_bytes?: number;
+	/** True when the host's disk pool is nearly full and a destroy may skip its final snapshot (I-1994). */
+	snapshot_at_risk?: boolean;
 	/** On a Mac host, what its running machines leave of
 	 * the memory it gives its machines (I-1690 amendment). */
 	room_bytes?: number;
@@ -538,6 +571,12 @@ export interface DestroyedProject {
 }
 
 /** POST /projects/restore's answer (I-167). */
+/** Source project items that stay behind on a restore as a new project (I-2032). */
+export interface NotRestored {
+	secrets: string[];
+	triggers: string[];
+}
+
 export interface RestoreResult {
 	op_id: string;
 	project_id: string;
@@ -546,6 +585,7 @@ export interface RestoreResult {
 	snapshot_id: string;
 	snapshot_created_at: string;
 	from_project_id: string;
+	not_restored?: NotRestored;
 }
 
 /** A host op (GET /hosts/:id/ops/:op_id, I-1690): a restart's answer. */
@@ -560,9 +600,17 @@ export interface OpStatus {
 	error?: string;
 	log_url?: string;
 	/** What the op left: an agent op's (and a create's that started one)
-	 * `agent`, `window` and `existed`, or `agent_error` when the create's
-	 * agent did not start (I-1702). */
-	result?: { agent?: string; window?: string; existed?: boolean; agent_error?: string };
+	 * `agent`, `window` and `existed`, `agent_error` when the create's
+	 * agent did not start (I-1702), `warning` on a start fallback (I-590),
+	 * or `snapshot_skipped` on a full-pool owned destroy (I-1994). */
+	result?: {
+		agent?: string;
+		window?: string;
+		existed?: boolean;
+		agent_error?: string;
+		warning?: { code: string; message: string };
+		snapshot_skipped?: string;
+	};
 }
 
 /** One menu item (docs/interfaces/api.md "MenuSelection"): a catalog entry
@@ -727,7 +775,7 @@ export const TOKEN_SCOPES: { name: TokenScope; means: string }[] = [
 		means: "every project's status, events, questions, triggers and settings"
 	},
 	{ name: 'projects', means: 'create, start, stop, resize, snapshot, restore and remove projects' },
-	{ name: 'config', means: "change machine.nix and a project's config" },
+	{ name: 'config', means: "change a project's config" },
 	{ name: 'secrets', means: 'set and remove secrets (never read a value)' },
 	{ name: 'triggers', means: 'make, change, fire and remove triggers and webhook routes' },
 	{ name: 'agents', means: 'message an agent and answer its questions' }
@@ -968,10 +1016,39 @@ export interface Connector {
 	/** What to do next when it is not working, in a sentence. */
 	next?: string;
 	/** A GitHub connector's repositories; push false is read only. */
-	repositories?: { name: string; push: boolean }[];
+	repositories?: { name: string; push: boolean; private?: boolean }[];
 	created_at: string;
 	/** The provider's MCP server did not answer at the last check (a Coolify with MCP off): machines get no MCP entry for it. */
 	mcp_off?: boolean;
+}
+
+/** One repository returned by GET /connectors/github/repos (I-2334). */
+export interface GitHubRepoItem {
+	name: string;
+	owner: string;
+	repo: string;
+	private: boolean;
+	push: boolean;
+	default_branch?: string;
+	pushed_at?: string;
+	size_kb?: number;
+	connector: string;
+}
+
+/** Paginated response from GET /connectors/github/repos (I-2334). */
+export interface GitHubReposPage {
+	connected: boolean;
+	broken?: boolean;
+	automatic: boolean;
+	mode: string;
+	accounts: string[];
+	repositories: GitHubRepoItem[];
+	total: number;
+	page: number;
+	per_page: number;
+	has_more: boolean;
+	refreshed?: boolean;
+	refresh_error?: string;
 }
 
 /** A grant of a connector to a project's machine. */

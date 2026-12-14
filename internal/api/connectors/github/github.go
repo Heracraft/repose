@@ -276,8 +276,9 @@ type Token struct {
 }
 
 // MaxRepositoryIDs caps the repositories repose reads from one
-// installation.
-const MaxRepositoryIDs = 500
+// installation (50 pages of 100) so large personal and organisation
+// accounts do not silently truncate.
+const MaxRepositoryIDs = 5000
 
 // MaxScopedRepositoryIDs is GitHub's limit on repository_ids in one
 // scoped user token: 422 "No more than 50 items are allowed" (measured
@@ -297,10 +298,13 @@ var ErrSignInNeeded = errors.New("github: the user must sign in again")
 
 // Repo is one repository of an installation the user reaches.
 type Repo struct {
-	ID     int64  `json:"id"`
-	Name   string `json:"name"`
-	Push   bool   `json:"push"`
-	Target string `json:"target,omitempty"` // GitHub account/org login for POST /token/scoped
+	ID            int64  `json:"id"`
+	Name          string `json:"name"`
+	Push          bool   `json:"push"`
+	Private       bool   `json:"private,omitempty"`
+	DefaultBranch string `json:"default_branch,omitempty"`
+	PushedAt      string `json:"pushed_at,omitempty"`
+	Target        string `json:"target,omitempty"` // GitHub account/org login for POST /token/scoped
 	// SizeKB is GitHub's size of the repository in KB, 0 when unknown (a
 	// list read before DECISIONS I-1968). A clone is refused when it
 	// cannot fit the new machine's disk.
@@ -450,13 +454,18 @@ func (a *App) User(ctx context.Context, access string) (string, error) {
 // MaxRepositoryIDs. A 404 is ErrNotYours.
 func (a *App) UserRepos(ctx context.Context, access, installationID string) ([]Repo, error) {
 	var repos []Repo
-	for page := 1; page <= 10 && len(repos) < MaxRepositoryIDs; page++ {
+	seen := make(map[int64]bool)
+	for page := 1; page <= 50 && len(repos) < MaxRepositoryIDs; page++ {
 		var out struct {
+			TotalCount   int `json:"total_count"`
 			Repositories []struct {
-				ID          int64  `json:"id"`
-				FullName    string `json:"full_name"`
-				Size        int64  `json:"size"`
-				Permissions struct {
+				ID            int64  `json:"id"`
+				FullName      string `json:"full_name"`
+				Private       bool   `json:"private"`
+				DefaultBranch string `json:"default_branch"`
+				PushedAt      string `json:"pushed_at"`
+				Size          int64  `json:"size"`
+				Permissions   struct {
 					Push bool `json:"push"`
 				} `json:"permissions"`
 			} `json:"repositories"`
@@ -471,11 +480,20 @@ func (a *App) UserRepos(ctx context.Context, access, installationID string) ([]R
 			return nil, err
 		}
 		for _, r := range out.Repositories {
-			if len(repos) < MaxRepositoryIDs {
-				repos = append(repos, Repo{ID: r.ID, Name: r.FullName, Push: r.Permissions.Push, SizeKB: r.Size})
+			if len(repos) < MaxRepositoryIDs && !seen[r.ID] {
+				seen[r.ID] = true
+				repos = append(repos, Repo{
+					ID:            r.ID,
+					Name:          r.FullName,
+					Push:          r.Permissions.Push,
+					Private:       r.Private,
+					DefaultBranch: r.DefaultBranch,
+					PushedAt:      r.PushedAt,
+					SizeKB:        r.Size,
+				})
 			}
 		}
-		if len(out.Repositories) < 100 {
+		if len(out.Repositories) == 0 || len(out.Repositories) < 100 || (out.TotalCount > 0 && len(repos) >= out.TotalCount) {
 			break
 		}
 	}
@@ -486,8 +504,9 @@ func (a *App) UserRepos(ctx context.Context, access, installationID string) ([]R
 // reaches (GET /user/installations), spanning personal accounts and orgs.
 func (a *App) UserInstallations(ctx context.Context, access string) ([]Installation, error) {
 	var installs []Installation
-	for page := 1; page <= 10; page++ {
+	for page := 1; page <= 20; page++ {
 		var out struct {
+			TotalCount    int `json:"total_count"`
 			Installations []struct {
 				ID      int64 `json:"id"`
 				Account struct {
@@ -516,7 +535,7 @@ func (a *App) UserInstallations(ctx context.Context, access string) ([]Installat
 				Suspended:           it.SuspendedAt != nil,
 			})
 		}
-		if len(out.Installations) < 100 {
+		if len(out.Installations) == 0 || len(out.Installations) < 100 || (out.TotalCount > 0 && len(installs) >= out.TotalCount) {
 			break
 		}
 	}
@@ -524,7 +543,8 @@ func (a *App) UserInstallations(ctx context.Context, access string) ([]Installat
 }
 
 // AllUserRepos discovers every non-suspended installation the user reaches
-// and lists their repositories, tagging each with its target account/org.
+// and lists their repositories, tagging each with its target account/org,
+// bounded globally by MaxRepositoryIDs across all installations.
 func (a *App) AllUserRepos(ctx context.Context, access string) ([]Repo, []Installation, error) {
 	installs, err := a.UserInstallations(ctx, access)
 	if err != nil {
@@ -537,6 +557,10 @@ func (a *App) AllUserRepos(ctx context.Context, access string) ([]Repo, []Instal
 		if ins.Suspended {
 			continue
 		}
+		if len(repos) >= MaxRepositoryIDs {
+			active = append(active, ins)
+			continue
+		}
 		rs, err := a.UserRepos(ctx, access, ins.ID)
 		if err != nil {
 			if errors.Is(err, ErrNotYours) {
@@ -546,6 +570,9 @@ func (a *App) AllUserRepos(ctx context.Context, access string) ([]Repo, []Instal
 		}
 		active = append(active, ins)
 		for _, r := range rs {
+			if len(repos) >= MaxRepositoryIDs {
+				break
+			}
 			if seen[r.ID] {
 				continue
 			}

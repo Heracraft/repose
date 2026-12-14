@@ -6,6 +6,7 @@
 	import { isMachineTransitional } from '$lib/workspace/machineState';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
+	import GitShipControl from './GitShipControl.svelte';
 	import Icons from './Icons.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 
@@ -568,6 +569,10 @@
 					<span class="needs-sep" aria-hidden="true">·</span>
 					<span class="needs-count ws-tabular">{workspaceStore.needsYouCount}</span>
 				</button>
+			{/if}
+
+			{#if !isPreUpdate}
+				<GitShipControl compact={collapseInactivePills} />
 			{/if}
 
 			<div class="inspector-seg" role="group" aria-label="Workspace panels">

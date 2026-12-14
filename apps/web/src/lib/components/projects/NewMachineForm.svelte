@@ -12,12 +12,14 @@
 	import { hostStateWord } from '$lib/offlinehost';
 	import { sentence, waitingForHostText, capacityRefusalText } from '$lib/components/project/host';
 	import { withoutBillingURL } from '$lib/refusal';
-	import { repoName, wordName } from '$lib/machineName';
+	import { parseGitHubRepo, suggestMachineSlug } from '$lib/githubRepo';
+	import { wordName } from '$lib/machineName';
 	import { agentsFor } from '$lib/agents';
 	import { defaultClass, fits, freeGB, type PlanRoom } from '$lib/planRoom';
 	import type { OwnedHost, Placement, Project } from '$lib/api/types';
 	import { FEEDBACK_URL } from '$lib/links';
 	import Dialog from '$lib/components/Dialog.svelte';
+	import GitHubRepoField from './GitHubRepoField.svelte';
 
 	let {
 		open = false,
@@ -78,6 +80,11 @@
 	let full = $derived(!!room && !fits(room, 'tiny'));
 	let repo = $state('');
 	let life = $state(0);
+	let cloneOnStart = $state(false);
+	let cloneTouched = $state(false);
+	let cloneBlocked = $state(false);
+	let parsedGitHub = $derived(parseGitHubRepo(repo));
+	let willClone = $derived(life === 0 && Boolean(parsedGitHub) && cloneOnStart && !cloneBlocked);
 	let hosts = $state<OwnedHost[]>([]);
 	let hostsRead = $state(false);
 	let runsOn = $state<string>('own');
@@ -108,6 +115,9 @@
 			nameIsOurs = !named;
 			chosen = size && (CLASSES as readonly string[]).includes(size) ? size : undefined;
 			repo = '';
+			cloneOnStart = false;
+			cloneTouched = false;
+			cloneBlocked = false;
 			life = 0;
 			error = undefined;
 			agentRefused = false;
@@ -201,9 +211,19 @@
 			: `${hostFull} Stop a machine there.`;
 	});
 
-	function onRepo(v: string) {
+	function onRepo(v: string, meta?: { fromPicker: boolean; cloneBlocked?: boolean }) {
 		repo = v;
-		if (nameIsOurs) name = repoName(v) || offered;
+		cloneBlocked = Boolean(meta?.cloneBlocked);
+		const gh = parseGitHubRepo(v);
+		if (cloneBlocked) {
+			cloneOnStart = false;
+		} else if (meta?.fromPicker) {
+			cloneOnStart = true;
+			cloneTouched = true;
+		} else if (!cloneTouched) {
+			cloneOnStart = Boolean(gh);
+		}
+		if (nameIsOurs) name = (v.trim() ? suggestMachineSlug(v, taken) : '') || offered;
 	}
 
 	async function onsubmit() {
@@ -244,20 +264,29 @@
 		offerHosted = false;
 		saving = true;
 		try {
+			const remoteUrl =
+				life === 0 && repo.trim() !== ''
+					? (parsedGitHub?.remoteUrl ?? remoteForApi(repo))
+					: undefined;
 			const p = await createProject({
 				name: n,
 				class: cls,
-				...(life === 0 && repo.trim() !== ''
-					? { remote_url: remoteForApi(repo) }
-					: undefined),
+				...(remoteUrl ? { remote_url: remoteUrl } : undefined),
+				...(willClone ? { clone: true } : undefined),
 				...(life === 0 ? undefined : { expires_in_s: life }),
 				...(zone ? { tz: zone } : undefined),
 				...(hosts.length === 0 ? undefined : placementBody(runsOn)),
 				...(agent
 					? {
 							agent_default: agent,
-							start_agent: true,
-							...(agent === 'claude' && remoteControl ? { remote_control: true } : undefined)
+							...(!willClone
+								? {
+										start_agent: true,
+										...(agent === 'claude' && remoteControl
+											? { remote_control: true }
+											: undefined)
+									}
+								: undefined)
 						}
 					: undefined)
 			});
@@ -403,7 +432,7 @@
 				{/each}
 				<option value="">No agent</option>
 			</select>
-			{#if agent === 'claude'}
+			{#if agent === 'claude' && !willClone}
 				<label class="hk-check nmrc">
 					<input type="checkbox" bind:checked={remoteControl} data-testid="nm-remote-control" />
 					Remote Control, for the Claude app
@@ -423,22 +452,32 @@
 
 		{#if life === 0}
 			<div class="nmfield">
-				<label for="nm-repo" class="hk-field-label"
-					>Repository <span class="nmopt">(optional)</span></label
-				>
-				<input
-					id="nm-repo"
-					class="hk-input"
-					autocomplete="off"
-					spellcheck="false"
-					placeholder="github.com/you/todo-app"
-					aria-describedby="nm-repo-help"
+				<GitHubRepoField
+					{open}
 					value={repo}
-					oninput={(e) => onRepo(e.currentTarget.value)}
+					disabled={saving}
+					onselect={(v, meta) => onRepo(v, meta)}
 				/>
+				{#if parsedGitHub && !cloneBlocked}
+					<label class="hk-check nmrc">
+						<input
+							type="checkbox"
+							bind:checked={cloneOnStart}
+							onchange={() => (cloneTouched = true)}
+							data-testid="nm-clone-repo"
+						/>
+						Clone this repository when the machine starts
+					</label>
+				{/if}
 				<p id="nm-repo-help" class="nmhelp">
-					You link a local clone to this machine when you run <code class="hk-mono">repose run</code
-					>.
+					{#if willClone}
+						Clones <code class="hk-mono">{parsedGitHub?.fullName}</code> on first start. Start your agent
+						once the machine is up.
+					{:else}
+						You link a local clone to this machine when you run <code class="hk-mono"
+							>repose run</code
+						>.
+					{/if}
 				</p>
 			</div>
 		{:else}
@@ -570,10 +609,6 @@
 		font-size: 0.75rem;
 		color: var(--hk-text-3);
 		font-variant-numeric: tabular-nums;
-	}
-	.nmopt {
-		font-weight: 400;
-		color: var(--hk-text-3);
 	}
 	.nmname {
 		font-family: var(--hk-font-mono);

@@ -95,7 +95,21 @@ repose version update
 
 Stop or remove your projects first. They keep running on the server after the CLI is gone.
 
+On a laptop:
+
 ```
 repose logout --purge
 rm ~/.local/bin/repose
 ```
+
+`repose logout --purge` removes this laptop's login, SSH key and files, and revokes this laptop's SSH certificate. Your other devices stay logged in.
+
+On a host you own (a Mac mini or Linux box):
+
+```
+repose host rm NAME
+repose logout --purge
+rm ~/.local/bin/repose
+```
+
+`repose host rm NAME` takes the host off your account, removes repose on a Mac, and prints the root uninstall line on Linux ([remove a host](/docs/own-hardware#taking-it-off)). Use `repose host rm --local` to leave your account alone. Run `repose logout --purge` if signed in on the host, then delete the binary.

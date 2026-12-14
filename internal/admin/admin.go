@@ -71,6 +71,10 @@ const Usage = `repose-admin <command> [args]
   billing   show HANDLE | rollup [--hour 2026-09-17T14] | explain PROJECT 2026-09-17T14 | suspend HANDLE | unsuspend HANDLE
             overage-now HANDLE (send this period's egress line to Polar now)
             polar-bootstrap [--webhook-url URL] [--no-webhook] [--production]  (POLAR_ACCESS_TOKEN and POLAR_ENVIRONMENT in the environment)
+  passes    create [--plan solo|plus|pro] [--days 14] [--uses 1] [--expires 30d] [--code CODE] [--note TEXT]
+            list [--all] | active [--all] | show CODE | revoke CODE
+            grant HANDLE [--plan solo|plus|pro] [--days 14] [--note TEXT] [--notify=true]
+            extend HANDLE [--days N] [--plan solo|plus|pro] | end HANDLE
   base      publish --rev SHA40 --changelog TEXT [--version V] [--security] [--repo URL] [--branch main] [--unverified-rev] | release ... | list | status V | rollback V
             publish --format erofs --amd64-url U --amd64-sha256 H --amd64-kernel-url U --amd64-kernel-sha256 H --amd64-initramfs-url U --amd64-initramfs-sha256 H
                     [the same six for arm64] --kernel-version K --manifest-url U --changelog TEXT [--version V] [--security] (I-1464)
@@ -129,6 +133,8 @@ func Run(ctx context.Context, e *Env, args []string) error {
 		return e.secretsCmd(ctx, rest)
 	case "billing":
 		return e.billing(ctx, rest)
+	case "passes":
+		return e.passesCmd(ctx, rest)
 	case "base":
 		return e.base(ctx, rest)
 	case "ca":

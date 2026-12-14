@@ -10,6 +10,8 @@ describe('planRoom', () => {
 		const r = planRoom('active', usage(8), [p('a', 'large'), p('b', 'small', 'stopped')]);
 		expect(r).toMatchObject({ limitGB: 8, usedGB: 8 });
 		expect(r!.holders.map((h) => h.name)).toEqual(['a']);
+		const passRoom = planRoom('pass', usage(16), [p('a', 'large')]);
+		expect(passRoom).toMatchObject({ limitGB: 16, usedGB: 8 });
 		for (const mode of ['off', 'exempt', 'none', 'unknown', 'past_due'] as const) {
 			expect(planRoom(mode, usage(8), [])).toBeUndefined();
 		}

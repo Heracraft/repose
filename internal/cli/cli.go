@@ -511,20 +511,33 @@ var (
 )
 
 func newLogoutCmd(env func() (*Env, error)) *cobra.Command {
-	var purge bool
+	var purge, allDevices, yes bool
 	cmd := &cobra.Command{
 		Use:   "logout",
-		Short: "Log out and revoke your SSH certificates on every device",
+		Short: "Log out on this laptop and revoke its SSH certificate",
 		Args:  noArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := env()
 			if err != nil {
 				return err
 			}
-			return runLogout(cmd.Context(), e.Dir, e.Cfg, e.httpClient, purge, e.Out)
+			var confirm func(string) (bool, error)
+			if allDevices && !yes && canPrompt(os.Stdin) {
+				confirm = func(prompt string) (bool, error) {
+					return askYesNo(cmd.Context(), prompt, false, "revoking every device's SSH certificates")
+				}
+			}
+			return runLogout(cmd.Context(), e.Dir, e.Cfg, e.httpClient, logoutOptions{
+				Purge:      purge,
+				AllDevices: allDevices,
+				Yes:        yes,
+				Confirm:    confirm,
+			}, e.Out)
 		},
 	}
-	cmd.Flags().BoolVar(&purge, "purge", false, "also remove ~/.ssh/repose, ~/.config/repose and the Include line")
+	cmd.Flags().BoolVar(&purge, "purge", false, "remove ~/.ssh/repose, ~/.config/repose and the Include line on this laptop")
+	cmd.Flags().BoolVar(&allDevices, "all-devices", false, "revoke your SSH certificates on every device")
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "with --all-devices, skip the confirmation")
 	return cmd
 }
 

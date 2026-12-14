@@ -332,19 +332,19 @@ func TestLogoutSaysWhatItRevoked(t *testing.T) {
 	}
 	seed()
 	var out bytes.Buffer
-	if err := runLogout(context.Background(), dir, cfg, http.DefaultClient, false, &out); err != nil {
+	if err := runLogout(context.Background(), dir, cfg, http.DefaultClient, logoutOptions{AllDevices: true, Yes: true}, &out); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(out.String(), "Logged out. Your SSH certificates are revoked;") {
-		t.Errorf("logout said %q", out.String())
+	if !strings.HasPrefix(out.String(), "Logged out. Your SSH certificates on every device are revoked;") {
+		t.Errorf("logout --all-devices said %q", out.String())
 	}
 	out.Reset()
-	if err := runLogout(context.Background(), dir, cfg, http.DefaultClient, false, &out); err != nil || out.String() != "Not logged in.\n" {
+	if err := runLogout(context.Background(), dir, cfg, http.DefaultClient, logoutOptions{}, &out); err != nil || out.String() != "Not logged in.\n" {
 		t.Errorf("second logout: %v %q", err, out.String())
 	}
 	seed()
 	fake.FailNext("POST", "/v1/certs/revoke", "internal")
-	err := runLogout(context.Background(), dir, cfg, http.DefaultClient, false, &out)
+	err := runLogout(context.Background(), dir, cfg, http.DefaultClient, logoutOptions{AllDevices: true, Yes: true}, &out)
 	var errOut bytes.Buffer
 	if code := exitCodeFor(err, &errOut); code != ExitGeneric || !strings.Contains(errOut.String(), "the SSH certificates were not revoked") || !strings.Contains(errOut.String(), "within 24 hours") {
 		t.Errorf("failed revoke: exit %d %q", code, errOut.String())

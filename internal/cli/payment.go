@@ -141,7 +141,9 @@ func noPlanYet(err error) bool {
 
 // hasPlan is an account whose next create or start the gate lets through.
 func hasPlan(me *Me) bool {
-	return me.Billing.Status == "exempt" || (me.Billing.Plan != nil && *me.Billing.Plan != "")
+	return me.Billing.Status == "exempt" ||
+		(me.Billing.Plan != nil && *me.Billing.Plan != "") ||
+		(me.Billing.Pass != nil && me.Billing.Pass.Active)
 }
 
 // waitForPlan is `repose run` on an account with no plan (DECISIONS

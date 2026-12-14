@@ -181,9 +181,13 @@ func count(ctx context.Context, q store.Querier, total int, now time.Time) (Coun
 	}
 	err := q.QueryRow(ctx, `select
 		(select coalesce(sum(seats), 0) from subscriptions where status in ('trialing','active','past_due'))::integer
+		+ (select coalesce(sum(up.seats), 0) from user_passes up join users u on u.id = up.user_id
+		   where up.closed_at is null and up.ends_at > $1
+		     and u.billing_status <> 'exempt' and u.deleted_at is null and u.cancelled_at is null and u.suspended_at is null
+		     and not exists (select 1 from subscriptions s where s.user_id = up.user_id and s.status in ('trialing','active','past_due')))::integer
 		+ (select count(*) from waitlist where invited_at is not null and converted_at is null and hold_until > $1)::integer,
 		(select count(*) from waitlist w join users u on u.id = w.user_id
-		  where w.invited_at is null and w.lapsed_at is null and (w.cooldown_until is null or w.cooldown_until <= $1)
+		  where w.invited_at is null and w.converted_at is null and w.lapsed_at is null and (w.cooldown_until is null or w.cooldown_until <= $1)
 		    and u.suspended_at is null and u.cancelled_at is null and u.deleted_at is null
 		    and u.billing_status <> 'exempt')::integer`, now).Scan(&c.Held, &c.Waiting)
 	if err != nil {
@@ -230,6 +234,17 @@ func (s *Service) fits(ctx context.Context, q store.Querier, uid uuid.UUID, seat
 	case cur.Holding(now):
 		own = 1
 	}
+	// Credit seats already held by the user's own active hosted pass (I-2112)
+	// so converting a pass to a paid plan of the same or smaller size never
+	// waitlists the user for seats they already hold.
+	var passSeats int
+	if err := q.QueryRow(ctx, `select coalesce(sum(up.seats), 0)::integer from user_passes up join users u on u.id = up.user_id
+		where up.user_id = $1 and up.closed_at is null and up.ends_at > $2
+		  and u.billing_status <> 'exempt' and u.deleted_at is null and u.cancelled_at is null and u.suspended_at is null
+		  and not exists (select 1 from subscriptions s where s.user_id = up.user_id and s.status in ('trialing','active','past_due'))`, uid, now).Scan(&passSeats); err != nil {
+		return false, c, err
+	}
+	own += passSeats
 	return c.Free+own >= seats, c, nil
 }
 
@@ -317,7 +332,7 @@ func (s *Service) join(ctx context.Context, tx db.Tx, userID uuid.UUID, now time
 		// when it lapsed.
 		if _, err := tx.Exec(ctx, `update waitlist set joined_at = $2, invited_at = null, hold_until = null, invited_by = null, converted_at = null, lapsed_at = null, cooldown_until = null,
 			expired_invites = expired_invites + case when invited_at is not null and converted_at is null then 1 else 0 end
-			where user_id = $1 and (lapsed_at is not null or (invited_at is not null and (converted_at is not null or hold_until <= $2)))`, userID, now); err != nil {
+			where user_id = $1 and (lapsed_at is not null or converted_at is not null or (invited_at is not null and hold_until <= $2))`, userID, now); err != nil {
 			return nil, err
 		}
 	}

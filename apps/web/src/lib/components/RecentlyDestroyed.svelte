@@ -16,6 +16,7 @@
 		DESTROYED_STEP,
 		defaultRestoreName,
 		moreToShow,
+		notRestoredText,
 		timeLeft
 	} from '$lib/destroyed';
 	import type { DestroyedProject } from '$lib/api/types';
@@ -86,8 +87,10 @@
 		nameError = undefined;
 		try {
 			const res = await restoreProject({ project_id: d.id, name: restoreName });
+			const left = notRestoredText(res.not_restored);
 			toast.success(
-				`Restoring ${res.name} from its snapshot of ${dateTime(res.snapshot_created_at)}.`
+				`Restoring ${res.name} from its snapshot of ${dateTime(res.snapshot_created_at)}.`,
+				left ? { description: left } : undefined
 			);
 			openItem = undefined;
 			onrestored?.();

@@ -134,6 +134,25 @@ func (m *codexAppServerManager) sessionMutex(key string) *sync.Mutex {
 	return lk
 }
 
+// ForgetThread cleans up the per-thread lock entry when a thread is deleted or pruned.
+func (m *codexAppServerManager) ForgetThread(key string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	delete(m.sessLocks, key)
+	m.mu.Unlock()
+}
+
+func (m *codexAppServerManager) ActiveTurns() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activeTurns
+}
+
 func (m *codexAppServerManager) Close() {
 	if m == nil {
 		return
@@ -348,21 +367,26 @@ func (p *codexAppServerProcess) markDead(err error) {
 }
 
 func (p *codexAppServerProcess) shutdown() {
-	p.writeMu.Lock()
-	if p.stdin != nil {
-		_ = p.stdin.Close()
-	}
-	p.writeMu.Unlock()
-
+	// Signal child process group BEFORE locking writeMu to close stdin so a
+	// blocked >64 KiB write(2) on a stalled child wakes with EPIPE immediately.
 	if p.pid > 0 {
 		_ = syscall.Kill(-p.pid, syscall.SIGTERM)
 		select {
 		case <-p.deadCh:
 		case <-time.After(1500 * time.Millisecond):
 			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
+			select {
+			case <-p.deadCh:
+			case <-time.After(500 * time.Millisecond):
+			}
 		}
 	}
 	p.markDead(io.EOF)
+	p.writeMu.Lock()
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+	}
+	p.writeMu.Unlock()
 }
 
 func (p *codexAppServerProcess) sendJSON(v any) error {
@@ -984,9 +1008,8 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	}
 
 	// 1. Resume/fork existing Codex thread or start a fresh one.
+	sessionInvalidFallback := false
 	if isSafeSessionID(spec.SessionID) {
-		rpcCtx, cancelRPC := context.WithTimeout(ctx, codexAppServerRPCTimeout)
-		var tr threadResp
 		method := "thread/resume"
 		if spec.ForkSession {
 			method = "thread/fork"
@@ -1000,15 +1023,46 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 		if isSafeModelArg(spec.Model) {
 			params["model"] = strings.TrimSpace(spec.Model)
 		}
-		rerr := proc.call(rpcCtx, method, params, &tr)
-		cancelRPC()
+		resumeOnce := func(p *codexAppServerProcess) (threadResp, error) {
+			rpcCtx, cancelRPC := context.WithTimeout(ctx, codexAppServerRPCTimeout)
+			defer cancelRPC()
+			var tr threadResp
+			rerr := p.call(rpcCtx, method, params, &tr)
+			return tr, rerr
+		}
+
+		tr, rerr := resumeOnce(proc)
+		if rerr != nil && ctx.Err() == nil && !proc.isAlive() {
+			// Process died before or mid-resume; respawn once and retry.
+			m.dropProcess(proc)
+			proc, err = m.ensureProcess(ctx, binPath)
+			if err != nil {
+				if errors.Is(err, errCodexAppServerUnsupported) {
+					return res, errCodexAppServerUnsupported
+				}
+				res.ErrMsg = err.Error()
+				return res, nil
+			}
+			tr, rerr = resumeOnce(proc)
+		}
+
 		if rerr == nil && tr.Thread.ID != "" {
 			codexThreadID = tr.Thread.ID
 		} else if ctx.Err() != nil {
 			res.Cancelled = true
 			return res, nil
-		} else if spec.PriorContext != "" && !strings.Contains(promptText, spec.PriorContext) {
-			promptText = spec.PriorContext + "\n\n" + promptText
+		} else if rerr != nil && !spec.ForkSession && !isStaleSessionError(rerr.Error()) && !strings.Contains(strings.ToLower(rerr.Error()), "not found") {
+			// Transient error (e.g. timeout or auth): keep the healthy Codex
+			// session intact instead of silently dropping to a fresh thread.
+			res.ErrMsg = conciseCLIError(proc.stderr.String(), "", rerr)
+			return res, nil
+		} else {
+			if rerr != nil && !spec.ForkSession {
+				sessionInvalidFallback = true
+			}
+			if prior := spec.resolvePriorContext(); prior != "" {
+				promptText, spec.Skills = spec.applyPriorContext(promptText, prior)
+			}
 		}
 	}
 
@@ -1034,11 +1088,15 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 				return res, nil
 			}
 			res.ErrMsg = conciseCLIError(proc.stderr.String(), "", serr)
+			if sessionInvalidFallback {
+				res.SessionInvalid = true
+			}
 			return res, nil
 		}
 		codexThreadID = tr.Thread.ID
 	}
 	res.SessionID = codexThreadID
+	spec.notifySessionID(codexThreadID)
 
 	// 2. Attach turn sink before calling turn/start so no early notifications drop.
 	sink := &codexTurnSink{
@@ -1098,6 +1156,9 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 			return res, nil
 		}
 		res.ErrMsg = conciseCLIError(proc.stderr.String(), "", startErr)
+		if isStaleSessionError(res.ErrMsg) || isStaleSessionError(startErr.Error()) {
+			res.SessionInvalid = true
+		}
 		return res, nil
 	}
 
@@ -1113,6 +1174,12 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 			}, nil)
 			cancelInt()
 		}
+		// Wait briefly for turn/completed so a following Steer turn does not
+		// send turn/start while this interrupted turn is still active.
+		select {
+		case <-sink.doneCh:
+		case <-time.After(3 * time.Second):
+		}
 		res.Cancelled = true
 		return res, nil
 	}
@@ -1124,6 +1191,9 @@ func (m *codexAppServerManager) RunTurn(ctx context.Context, machine, threadID, 
 	res.Cancelled = sink.cancelled
 	stepsSnapshot := sink.stepsByID
 	sink.mu.Unlock()
+	if res.ErrMsg != "" && !res.Cancelled && isStaleSessionError(res.ErrMsg) {
+		res.SessionInvalid = true
+	}
 
 	finalizeRunningSteps(m.runner, machine, threadID, turnID, stepsSnapshot, res.ErrMsg != "")
 	return res, nil
