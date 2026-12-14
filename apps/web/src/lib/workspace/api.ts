@@ -30,6 +30,7 @@ import type {
 	BrowserTab,
 	BrowserTabActionRequest,
 	BrowserTabsResponse,
+	CompactMutationResponse,
 	ConnectorGrant,
 	CreateMachineRequest,
 	CreateThreadRequest,
@@ -52,6 +53,7 @@ import type {
 	MCPServerStatus,
 	PendingApproval,
 	PreviewMintResponse,
+	QueuedMessage,
 	RerunTurnRequest,
 	ScreenshotCaptureRequest,
 	ScreenshotCaptureResponse,
@@ -119,16 +121,31 @@ export function normalizeTurn(turn: Turn): Turn {
 	};
 }
 
+export function normalizeQueuedMessage(item: QueuedMessage): QueuedMessage {
+	return {
+		...item,
+		attachments: Array.isArray(item.attachments)
+			? item.attachments.map(normalizeAttachment)
+			: undefined
+	};
+}
+
+export function normalizeCompactMutation(
+	res: CompactMutationResponse
+): CompactMutationResponse {
+	return {
+		summary: res.summary,
+		turn: res.turn ? normalizeTurn(res.turn) : undefined,
+		queue: coerceArray(res.queue).map(normalizeQueuedMessage),
+		pending_approvals: coerceArray(res.pending_approvals)
+	};
+}
+
 export function normalizeThreadDetail(thread: ThreadDetail): ThreadDetail {
 	return {
 		...thread,
 		turns: coerceArray(thread.turns).map(normalizeTurn),
-		queue: coerceArray(thread.queue).map((q) => ({
-			...q,
-			attachments: Array.isArray(q.attachments)
-				? q.attachments.map(normalizeAttachment)
-				: undefined
-		})),
+		queue: coerceArray(thread.queue).map(normalizeQueuedMessage),
 		pending_approvals: coerceArray(thread.pending_approvals)
 	};
 }
@@ -440,6 +457,67 @@ async function hydrateHostedThreadDetail(
 	return { ...norm, turns, queue };
 }
 
+async function hydrateHostedTurn(machine: string, turn: Turn): Promise<Turn> {
+	const norm = normalizeTurn(turn);
+	if (!workspaceMode.isHosted || !norm.attachments?.some((a) => a.is_image)) {
+		return norm;
+	}
+	return {
+		...norm,
+		attachments: await Promise.all(norm.attachments.map((a) => hydrateHostedAttachment(machine, a)))
+	};
+}
+
+async function hydrateHostedCompactMutation(
+	machine: string,
+	res: CompactMutationResponse
+): Promise<CompactMutationResponse> {
+	const norm = normalizeCompactMutation(res);
+	if (!workspaceMode.isHosted) return norm;
+	const [turn, queue] = await Promise.all([
+		norm.turn ? hydrateHostedTurn(machine, norm.turn) : Promise.resolve(undefined),
+		Promise.all(
+			norm.queue.map(async (item) =>
+				item.attachments?.some((a) => a.is_image)
+					? {
+							...item,
+							attachments: await Promise.all(
+								item.attachments.map((a) => hydrateHostedAttachment(machine, a))
+							)
+						}
+					: item
+			)
+		)
+	]);
+	return { ...norm, turn, queue };
+}
+
+export type ThreadMutationResult =
+	| { thread: ThreadDetail; compact?: undefined }
+	| { compact: CompactMutationResponse; thread?: undefined };
+
+async function parseThreadMutationResponse(
+	machine: string,
+	res: unknown
+): Promise<ThreadMutationResult> {
+	if (typeof res === 'object' && res !== null && 'summary' in res) {
+		const raw = res as CompactMutationResponse;
+		return {
+			compact: await hydrateHostedCompactMutation(machine, {
+				summary: raw.summary,
+				turn: raw.turn,
+				queue: coerceArray(raw.queue),
+				pending_approvals: coerceArray(raw.pending_approvals)
+			})
+		};
+	}
+	if (typeof res === 'object' && res !== null && 'thread' in res) {
+		const wrapped = res as { thread: ThreadDetail };
+		return { thread: await hydrateHostedThreadDetail(machine, wrapped.thread) };
+	}
+	return { thread: await hydrateHostedThreadDetail(machine, res as ThreadDetail) };
+}
+
 /** Downloads a non-image guest attachment using Bearer auth in hosted mode. */
 export async function downloadHostedAttachment(
 	machine: string,
@@ -633,41 +711,41 @@ export async function sendMessage(
 	machine: string,
 	threadId: string,
 	body: SendMessageRequest
-): Promise<{ thread: ThreadDetail }> {
-	const res = await machineRequest<{ thread: ThreadDetail }>(
+): Promise<ThreadMutationResult> {
+	const res = await machineRequest<unknown>(
 		machine,
-		`/machines/${enc(machine)}/threads/${enc(threadId)}/messages`,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/messages?view=delta`,
 		{
 			method: 'POST',
 			body: JSON.stringify(body)
 		}
 	);
-	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+	return parseThreadMutationResponse(machine, res);
 }
 
 export async function deleteQueuedMessage(
 	machine: string,
 	threadId: string,
 	queueId: string
-): Promise<{ thread: ThreadDetail }> {
-	const res = await machineRequest<{ thread: ThreadDetail }>(
+): Promise<ThreadMutationResult> {
+	const res = await machineRequest<unknown>(
 		machine,
-		`/machines/${enc(machine)}/threads/${enc(threadId)}/queue/${enc(queueId)}`,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/queue/${enc(queueId)}?view=delta`,
 		{ method: 'DELETE' }
 	);
-	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+	return parseThreadMutationResponse(machine, res);
 }
 
 export async function cancelTurn(
 	machine: string,
 	threadId: string
-): Promise<{ thread: ThreadDetail }> {
-	const res = await machineRequest<{ thread: ThreadDetail }>(
+): Promise<ThreadMutationResult> {
+	const res = await machineRequest<unknown>(
 		machine,
-		`/machines/${enc(machine)}/threads/${enc(threadId)}/cancel`,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/cancel?view=delta`,
 		{ method: 'POST' }
 	);
-	return { thread: await hydrateHostedThreadDetail(machine, res.thread) };
+	return parseThreadMutationResponse(machine, res);
 }
 
 export function updateThread(
@@ -725,34 +803,32 @@ export async function compactThread(
 	machine: string,
 	threadId: string,
 	instructions?: string
-): Promise<{ thread: ThreadDetail }> {
-	const res = await machineRequest<{ thread?: ThreadDetail } | ThreadDetail>(
+): Promise<ThreadMutationResult> {
+	const res = await machineRequest<unknown>(
 		machine,
-		`/machines/${enc(machine)}/threads/${enc(threadId)}/compact`,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/compact?view=delta`,
 		{
 			method: 'POST',
 			body: JSON.stringify(instructions ? { instructions } : {})
 		}
 	);
-	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
-	return { thread: await hydrateHostedThreadDetail(machine, raw) };
+	return parseThreadMutationResponse(machine, res);
 }
 
 export async function runThreadShell(
 	machine: string,
 	threadId: string,
 	command: string
-): Promise<{ thread: ThreadDetail }> {
-	const res = await machineRequest<{ thread?: ThreadDetail } | ThreadDetail>(
+): Promise<ThreadMutationResult> {
+	const res = await machineRequest<unknown>(
 		machine,
-		`/machines/${enc(machine)}/threads/${enc(threadId)}/shell`,
+		`/machines/${enc(machine)}/threads/${enc(threadId)}/shell?view=delta`,
 		{
 			method: 'POST',
 			body: JSON.stringify({ command })
 		}
 	);
-	const raw = 'thread' in res && res.thread ? res.thread : (res as ThreadDetail);
-	return { thread: await hydrateHostedThreadDetail(machine, raw) };
+	return parseThreadMutationResponse(machine, res);
 }
 
 export async function askThreadAside(

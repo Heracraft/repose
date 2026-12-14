@@ -184,7 +184,7 @@ func (s *Server) PreviewHandler() http.Handler {
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.idle.Wrap(s.logMiddleware(s.mux))
+	return s.idle.Wrap(s.logMiddleware(s.gzipMiddleware(s.mux)))
 }
 
 func (s *Server) Close() {
@@ -754,6 +754,15 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Attachments = hydrated
 	}
+	if r.URL.Query().Get("view") == "delta" {
+		compact, err := s.runner.SendMessageCompact(r.Context(), m, id, req)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, compact)
+		return
+	}
 	thread, err := s.runner.SendMessage(r.Context(), m, id, req)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -926,6 +935,15 @@ func (s *Server) handleDeleteQueued(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid queue target")
 		return
 	}
+	if r.URL.Query().Get("view") == "delta" {
+		compact, err := s.runner.DeleteQueuedCompact(r.Context(), m, id, qid)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, compact)
+		return
+	}
 	thread, err := s.runner.DeleteQueued(r.Context(), m, id, qid)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, err.Error())
@@ -939,6 +957,15 @@ func (s *Server) handleCancelTurn(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !isSafeSlug(m) || !isSafeThreadID(id) {
 		writeJSONError(w, http.StatusBadRequest, "invalid thread target")
+		return
+	}
+	if r.URL.Query().Get("view") == "delta" {
+		compact, err := s.runner.CancelTurnCompact(r.Context(), m, id)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, compact)
 		return
 	}
 	thread, err := s.runner.CancelTurn(r.Context(), m, id)
@@ -963,6 +990,19 @@ func (s *Server) handleCompactThread(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if r.URL.Query().Get("view") == "delta" {
+		compact, err := s.runner.CompactThreadCompact(r.Context(), m, id, req.Instructions)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, errThreadNotFound) {
+				status = http.StatusNotFound
+			}
+			writeJSONError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, compact)
+		return
+	}
 	thread, err := s.runner.CompactThread(r.Context(), m, id, req.Instructions)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -985,6 +1025,19 @@ func (s *Server) handleRunThreadShell(w http.ResponseWriter, r *http.Request) {
 	var req RunShellRequest
 	if err := decodeJSON(r, &req, 16384); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if r.URL.Query().Get("view") == "delta" {
+		compact, err := s.runner.RunThreadShellCompact(r.Context(), m, id, req.Command)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, errThreadNotFound) {
+				status = http.StatusNotFound
+			}
+			writeJSONError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, compact)
 		return
 	}
 	thread, err := s.runner.RunThreadShell(r.Context(), m, id, req.Command)
@@ -1078,7 +1131,7 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 	}
 	workDir := s.repoRoot
 	if wt := strings.TrimSpace(r.URL.Query().Get("worktree")); wt != "" {
-		worktrees := DiscoverWorktrees(r.Context(), s.repoRoot)
+		worktrees := s.runner.discoverWorktreesCached(r.Context(), s.repoRoot)
 		workDir = ResolveWorktreeByNameOrPath(wt, worktrees, s.repoRoot)
 	}
 	agent := parseOptionalAgentKind(r.URL.Query().Get("agent"))

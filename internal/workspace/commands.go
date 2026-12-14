@@ -881,6 +881,11 @@ func resolvePromptSkillDispatch(agent AgentKind, workDir, homeDir, prompt string
 	if trimmed == "" || strings.HasPrefix(trimmed, "!") {
 		return prompt, nil
 	}
+	// Fast path: prompts with neither a leading `/` nor an inline `$skill`
+	// token cannot match any skill trigger, avoiding a directory scan per turn.
+	if !strings.HasPrefix(trimmed, "/") && !strings.ContainsRune(trimmed, '$') {
+		return prompt, nil
+	}
 
 	skills := scanDiscoveredSkills(agent, workDir, homeDir)
 	if len(skills) == 0 {

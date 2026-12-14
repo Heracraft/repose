@@ -386,6 +386,20 @@ export class WorkspaceThreadCache {
 		this.hydrate();
 		const key = cacheKey(detail.machine, detail.id);
 		const now = Date.now();
+
+		// Fast path for live streaming deltas: keep the memory entry reference
+		// fresh without rescanning all historical turns/steps on every token.
+		if (opts?.persistPreview === false) {
+			const existing = this.#memory.get(key);
+			if (existing) {
+				existing.detail = detail;
+				existing.cachedAt = now;
+				this.#memory.delete(key);
+				this.#memory.set(key, existing);
+				return;
+			}
+		}
+
 		const bytes = approxDetailBytes(detail);
 
 		this.#deleteMemoryKey(key);

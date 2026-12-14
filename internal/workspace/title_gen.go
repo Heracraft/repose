@@ -588,13 +588,19 @@ func (r *ThreadRunner) applyGeneratedTitle(machine, threadID, expectedTitle, new
 	}
 	v := newTitle
 	p.Title = &v
-	snap := r.preparePersistLocked(machine, threadID)
-	cp := cloneThreadDetail(td)
+	r.markPersistDirtyLocked(machine, threadID)
+	summary := td.ThreadSummary
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
-	r.publishThread(cp)
-	return cp.ThreadSummary, true
+	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:     "thread.updated",
+			Machine:  machine,
+			ThreadID: threadID,
+			Payload:  summary,
+		})
+	}
+	return summary, true
 }
 
 func cloneTurnsForTitle(turns []Turn) []Turn {

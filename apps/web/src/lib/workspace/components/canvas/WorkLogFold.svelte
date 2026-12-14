@@ -25,19 +25,43 @@
 	} = $props();
 
 	let safeSteps = $derived(Array.isArray(steps) ? steps : []);
-	let isSingle = $derived(safeSteps.length === 1);
+	// Keep multi-step wrapper stable during streaming so Step 1 -> Step 2 never swaps DOM.
+	let isSingle = $derived(safeSteps.length === 1 && !streaming && !paused);
 
 	let manualOpen = $state<boolean | null>(null);
 	let openSteps = $state<Record<string, boolean>>({});
 	let copiedKey = $state<string | null>(null);
+	let cardEl = $state<HTMLDivElement | null>(null);
+	let cardPinnedToBottom = true;
 	let lastFocusNonce = 0;
 
 	let hasThinking = $derived(safeSteps.some((s) => s.kind === 'think' && Boolean(s.output?.trim())));
+	let hasAnyOpenStep = $derived(safeSteps.some((s) => Boolean(openSteps[s.id])));
 	let isExpanded = $derived(
 		manualOpen !== null
 			? manualOpen
 			: streaming || paused || (workspaceStore.alwaysExpandThinking && hasThinking)
 	);
+
+	function handleCardScroll(): void {
+		if (!cardEl) return;
+		const dist = cardEl.scrollHeight - cardEl.scrollTop - cardEl.clientHeight;
+		cardPinnedToBottom = dist <= 28;
+	}
+
+	$effect(() => {
+		const len = safeSteps.length;
+		const live = streaming && !paused;
+		const openAny = hasAnyOpenStep;
+		if (!live || !cardEl || !cardPinnedToBottom || openAny || len === 0) return;
+		const el = cardEl;
+		const raf = requestAnimationFrame(() => {
+			if (cardPinnedToBottom && el) {
+				el.scrollTop = el.scrollHeight;
+			}
+		});
+		return () => cancelAnimationFrame(raf);
+	});
 
 	$effect(() => {
 		if (!workspaceStore.alwaysExpandThinking || !hasThinking) return;
@@ -463,7 +487,20 @@
 			return {
 				verb: activeText,
 				primary: '',
-				tail: `· ${list.length} ${list.length === 1 ? 'step' : 'steps'}`,
+				tail: `${list.length} ${list.length === 1 ? 'step' : 'steps'}`,
+				deltaAdd,
+				deltaDel,
+				hasError: failCount > 0,
+				shimmer: true
+			};
+		}
+
+		// Keep a calm live header and stable step count during inter-tool LLM gaps.
+		if (streaming && !paused) {
+			return {
+				verb: 'Working',
+				primary: '',
+				tail: `${list.length} ${list.length === 1 ? 'step' : 'steps'}`,
 				deltaAdd,
 				deltaDel,
 				hasError: failCount > 0,
@@ -980,6 +1017,7 @@
 			<button
 				type="button"
 				class="worklog-head ws-interactive"
+				class:is-live={streaming && !paused}
 				aria-expanded={isExpanded}
 				onclick={toggleFold}
 			>
@@ -989,28 +1027,37 @@
 				{#if groupSummary.primary}
 					<span class="worklog-primary">{groupSummary.primary}</span>
 				{/if}
-				{#if groupSummary.deltaAdd > 0 || groupSummary.deltaDel > 0}
-					<span class="step-delta ws-mono ws-tabular">
-						{#if groupSummary.deltaAdd > 0}
-							<span class="delta-add">+{groupSummary.deltaAdd}</span>
-						{/if}
-						{#if groupSummary.deltaDel > 0}
-							<span class="delta-del">-{groupSummary.deltaDel}</span>
-						{/if}
+				<span class="worklog-meta">
+					{#if groupSummary.deltaAdd > 0 || groupSummary.deltaDel > 0}
+						<span class="step-delta ws-mono ws-tabular">
+							{#if groupSummary.deltaAdd > 0}
+								<span class="delta-add">+{groupSummary.deltaAdd}</span>
+							{/if}
+							{#if groupSummary.deltaDel > 0}
+								<span class="delta-del">-{groupSummary.deltaDel}</span>
+							{/if}
+						</span>
+					{/if}
+					{#if groupSummary.tail}
+						<span class="worklog-tail ws-tabular" class:is-err={groupSummary.hasError}>
+							{groupSummary.tail}
+						</span>
+					{/if}
+					<span class="worklog-chev" aria-hidden="true">
+						<Icons name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
 					</span>
-				{/if}
-				{#if groupSummary.tail}
-					<span class="worklog-tail" class:is-err={groupSummary.hasError}>
-						{groupSummary.tail}
-					</span>
-				{/if}
-				<span class="worklog-chev" aria-hidden="true">
-					<Icons name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
 				</span>
 			</button>
 
 			{#if isExpanded}
-				<div class="worklog-card">
+				<div
+					class="worklog-card"
+					class:is-live={streaming && !paused}
+					class:has-open-step={hasAnyOpenStep}
+					class:ws-scroll={streaming && !paused}
+					bind:this={cardEl}
+					onscroll={handleCardScroll}
+				>
 					{#each safeSteps as step (step.id)}
 						{@render renderStepItem(step, false, false)}
 					{/each}
@@ -1030,13 +1077,14 @@
 		min-width: 0;
 	}
 
-	/* Collapsed / group disclosure trigger — borderless inline line, zero card chrome */
+	/* Collapsed / group disclosure trigger — borderless single-line inline row, zero card chrome */
 	.worklog-head {
 		display: inline-flex;
 		align-items: center;
-		flex-wrap: wrap;
+		flex-wrap: nowrap;
 		gap: 5px;
-		min-height: 28px;
+		height: 28px;
+		min-width: 0;
 		max-width: 100%;
 		padding: 2px 6px 2px 4px;
 		margin-left: -4px;
@@ -1054,10 +1102,33 @@
 		color: var(--ws-ink-2);
 		background: var(--ws-hover-canvas);
 	}
+	/* While streaming, span the card width and pin step count + chevron to the right edge
+	   so changing active tool labels never shift the step counter horizontally. */
+	.worklog-head.is-live {
+		display: flex;
+		width: calc(100% + 4px);
+		padding-right: 10px;
+	}
+
+	.worklog-meta {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex: none;
+		white-space: nowrap;
+	}
+	.worklog-head.is-live .worklog-meta {
+		margin-left: auto;
+	}
 
 	.worklog-verb {
 		font-weight: 450;
 		color: var(--ws-ink-3);
+		flex: 0 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	.worklog-head:hover .worklog-verb {
 		color: var(--ws-ink-2);
@@ -1066,10 +1137,17 @@
 	.worklog-primary {
 		font-weight: 500;
 		color: var(--ws-ink);
+		flex: 0 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	.worklog-tail {
 		color: var(--ws-ink-3);
+		flex: none;
+		white-space: nowrap;
 	}
 	.worklog-tail.is-err {
 		color: var(--hk-err);
@@ -1096,6 +1174,19 @@
 		border-radius: var(--ws-radius-md);
 		background: var(--ws-elevated-bg);
 		overflow: hidden;
+	}
+	.worklog-card.is-live {
+		max-height: 280px;
+		overflow-y: auto;
+		overflow-x: hidden;
+		overscroll-behavior: contain;
+	}
+	.worklog-card.is-live.has-open-step {
+		max-height: 520px;
+	}
+
+	.worklog-card > .step-item {
+		flex: none;
 	}
 
 	.worklog-card > .step-item + .step-item {

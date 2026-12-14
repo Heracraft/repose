@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,8 @@ type fakeStreamLocalGuest struct {
 	seenPaths    []string
 	vncRedirect  string
 	vncPassword  string
+	handshakes   atomic.Int64
+	activeConns  []*ssh.ServerConn
 }
 
 func newFakeStreamLocalGuest(t *testing.T, ca *testca.CA, projectID, hostPrincipal string) *fakeStreamLocalGuest {
@@ -100,6 +103,10 @@ func (g *fakeStreamLocalGuest) handle(c net.Conn) {
 		_ = c.Close()
 		return
 	}
+	g.handshakes.Add(1)
+	g.mu.Lock()
+	g.activeConns = append(g.activeConns, sconn)
+	g.mu.Unlock()
 	defer func() { _ = sconn.Close() }()
 	go ssh.DiscardRequests(reqs)
 
@@ -442,5 +449,182 @@ func TestViewRelayWorkspaceStalledSocketDialLeaksNoGoroutine(t *testing.T) {
 	}
 	if after := runtime.NumGoroutine(); after > before+3 {
 		t.Fatalf("goroutines %d -> %d after stalled workspace dial", before, after)
+	}
+}
+
+func (g *fakeStreamLocalGuest) closeAllConns() {
+	g.mu.Lock()
+	conns := append([]*ssh.ServerConn(nil), g.activeConns...)
+	g.activeConns = nil
+	g.mu.Unlock()
+	for _, sc := range conns {
+		_ = sc.Close()
+	}
+}
+
+func doWorkspaceHealthHTTP(t *testing.T, c net.Conn) string {
+	t.Helper()
+	if _, err := io.WriteString(c, "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("write HTTP request: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("read HTTP response: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP status = %d, want 200", resp.StatusCode)
+	}
+	return string(body)
+}
+
+func TestViewRelayWorkspacePoolsSSHAcrossRequests(t *testing.T) {
+	v := newViewHarness(t, &fakeXvnc{password: "pw123456"})
+	sockPath := startFakeWorkspaceUnixHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("pooled-ok"))
+	}))
+	wsGuest := newFakeStreamLocalGuest(t, v.ca, v.project.ID, v.login)
+	wsGuest.mu.Lock()
+	wsGuest.socketTarget = sockPath
+	wsGuest.mu.Unlock()
+	v.route(v.project.GuestIP, wsGuest.addr())
+
+	req := v.ok()
+	req.Kind = "workspace"
+	for i := 0; i < 5; i++ {
+		c, reply := v.request(t, req)
+		if !reply.OK {
+			t.Fatalf("request #%d failed: %+v", i, reply)
+		}
+		if got := doWorkspaceHealthHTTP(t, c); got != "pooled-ok" {
+			t.Fatalf("request #%d body = %q, want pooled-ok", i, got)
+		}
+		_ = c.Close()
+	}
+
+	if got := wsGuest.handshakes.Load(); got != 1 {
+		t.Fatalf("SSH handshakes across 5 sequential workspace requests = %d, want 1", got)
+	}
+
+	// Two concurrent streams also multiplex onto the same pooled SSH connection.
+	c1, r1 := v.request(t, req)
+	if !r1.OK {
+		t.Fatalf("concurrent #1 failed: %+v", r1)
+	}
+	c2, r2 := v.request(t, req)
+	if !r2.OK {
+		t.Fatalf("concurrent #2 failed: %+v", r2)
+	}
+	if got := doWorkspaceHealthHTTP(t, c1); got != "pooled-ok" {
+		t.Fatalf("concurrent #1 body = %q", got)
+	}
+	if got := doWorkspaceHealthHTTP(t, c2); got != "pooled-ok" {
+		t.Fatalf("concurrent #2 body = %q", got)
+	}
+	_ = c1.Close()
+	_ = c2.Close()
+
+	if got := wsGuest.handshakes.Load(); got != 1 {
+		t.Fatalf("SSH handshakes after concurrent requests = %d, want 1", got)
+	}
+}
+
+func TestViewRelayWorkspacePoolRecoversFromDroppedSSH(t *testing.T) {
+	v := newViewHarness(t, &fakeXvnc{password: "pw123456"})
+	sockPath := startFakeWorkspaceUnixHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("recovered-ok"))
+	}))
+	wsGuest := newFakeStreamLocalGuest(t, v.ca, v.project.ID, v.login)
+	wsGuest.mu.Lock()
+	wsGuest.socketTarget = sockPath
+	wsGuest.mu.Unlock()
+	v.route(v.project.GuestIP, wsGuest.addr())
+
+	req := v.ok()
+	req.Kind = "workspace"
+
+	c1, r1 := v.request(t, req)
+	if !r1.OK {
+		t.Fatalf("initial request failed: %+v", r1)
+	}
+	if got := doWorkspaceHealthHTTP(t, c1); got != "recovered-ok" {
+		t.Fatalf("initial body = %q", got)
+	}
+	_ = c1.Close()
+
+	// Drop the guest SSH connection out from under the idle pool entry.
+	wsGuest.closeAllConns()
+	time.Sleep(40 * time.Millisecond)
+
+	c2, r2 := v.request(t, req)
+	if !r2.OK {
+		t.Fatalf("post-drop request failed: %+v", r2)
+	}
+	if got := doWorkspaceHealthHTTP(t, c2); got != "recovered-ok" {
+		t.Fatalf("post-drop body = %q", got)
+	}
+	_ = c2.Close()
+
+	if got := wsGuest.handshakes.Load(); got != 2 {
+		t.Fatalf("SSH handshakes after drop+recovery = %d, want 2", got)
+	}
+}
+
+func TestViewRelayWorkspacePoolActiveStreamSurvivesIdleTTL(t *testing.T) {
+	v := newViewHarness(t, &fakeXvnc{password: "pw123456"}, func(r *ViewRelay) {
+		r.wsSSHPool = newWorkspaceSSHPool(nil, 60*time.Millisecond)
+	})
+	holdCh := make(chan struct{})
+	sockPath := startFakeWorkspaceUnixHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stream" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("open\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-holdCh
+			_, _ = w.Write([]byte("done\n"))
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	wsGuest := newFakeStreamLocalGuest(t, v.ca, v.project.ID, v.login)
+	wsGuest.mu.Lock()
+	wsGuest.socketTarget = sockPath
+	wsGuest.mu.Unlock()
+	v.route(v.project.GuestIP, wsGuest.addr())
+
+	req := v.ok()
+	req.Kind = "workspace"
+	streamConn, reply := v.request(t, req)
+	if !reply.OK {
+		t.Fatalf("stream open failed: %+v", reply)
+	}
+	if _, err := io.WriteString(streamConn, "GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(streamConn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("stream ReadResponse: %v", err)
+	}
+	firstLine, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil || firstLine != "open\n" {
+		t.Fatalf("first chunk = %q err=%v", firstLine, err)
+	}
+
+	// Hold past 2x idleTTL while stream is active: pool must NOT close the SSH connection.
+	time.Sleep(150 * time.Millisecond)
+	close(holdCh)
+	rest, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	_ = streamConn.Close()
+	if err != nil || string(rest) != "done\n" {
+		t.Fatalf("second chunk after idleTTL = %q err=%v", string(rest), err)
+	}
+
+	if got := wsGuest.handshakes.Load(); got != 1 {
+		t.Fatalf("handshakes = %d, want 1", got)
 	}
 }

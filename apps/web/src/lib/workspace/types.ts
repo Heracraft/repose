@@ -165,6 +165,23 @@ export interface ThreadDetail extends ThreadSummary {
 	pending_approvals: PendingApproval[];
 }
 
+export interface ThreadDeltaPatch {
+	turn?: Turn;
+	queue: QueuedMessage[];
+	pending_approvals: PendingApproval[];
+}
+
+export interface ThreadPatchedEvent extends ThreadSummary {
+	patch: ThreadDeltaPatch;
+}
+
+export interface CompactMutationResponse {
+	summary: ThreadSummary;
+	turn?: Turn;
+	queue: QueuedMessage[];
+	pending_approvals: PendingApproval[];
+}
+
 export interface PendingApproval {
 	id: string;
 	machine: string;

@@ -106,6 +106,10 @@ const (
 	// wsBusyWait is how long a workspace request waits for a project slot
 	// before refusing workspace_busy.
 	wsBusyWait = 2 * time.Second
+	// workspaceSSHIdleReuse bounds how long an idle pooled workspace SSH
+	// client stays open after its last active stream closes. An SSH client
+	// with any active request, SSE, or PTY stream is never swept.
+	workspaceSSHIdleReuse = 60 * time.Second
 	// viewHandshake bounds `desktop start` plus the RFB handshake,
 	// separately from the SSH dial's own DialTimeout. A guest that stalls
 	// costs one goroutine for this long and no more.
@@ -152,6 +156,7 @@ type ViewRelay struct {
 
 	wsPerProject *keyedCounter
 	wsGlobal     *connCounter
+	wsSSHPool    *workspaceSSHPool
 
 	// handshake is viewHandshake; a test shortens it.
 	handshake time.Duration
@@ -167,6 +172,10 @@ func NewViewRelay(g *Gateway, log *slog.Logger, m *obsmetrics.GatewayMetrics) *V
 	if log == nil {
 		log = obs.Nop(obs.ComponentGateway)
 	}
+	var clock func() time.Time
+	if g != nil {
+		clock = g.cfg.Clock
+	}
 	return &ViewRelay{
 		g:                 g,
 		log:               log,
@@ -175,6 +184,7 @@ func NewViewRelay(g *Gateway, log *slog.Logger, m *obsmetrics.GatewayMetrics) *V
 		global:            &connCounter{max: viewsMax},
 		wsPerProject:      newKeyedCounter(workspaceConnsPerProject),
 		wsGlobal:          &connCounter{max: workspaceConnsGlobal},
+		wsSSHPool:         newWorkspaceSSHPool(clock, workspaceSSHIdleReuse),
 		handshake:         viewHandshake,
 		busyWait:          viewBusyWait,
 		workspaceBusyWait: wsBusyWait,
@@ -315,6 +325,11 @@ func (v *ViewRelay) handle(c net.Conn) {
 // socket-activated repose-workspace daemon over SSH direct-streamlocal
 // (DECISIONS I-2083). Its concurrency counters are separate from the VNC
 // browser view so workspace traffic never blocks VNC and vice versa.
+//
+// Workspace SSH clients are ref-counted and pooled per (project, login, guestIP)
+// so sequential REST calls (sending prompts, fetching threads, git, ports)
+// skip redundant SSH handshakes while long-lived SSE/PTY streams remain
+// protected from idle eviction for as long as their refcount > 0.
 func (v *ViewRelay) handleWorkspace(c net.Conn, req viewRequest) {
 	if !v.wsGlobal.acquire() {
 		v.refuse(c, WorkspaceCapacity)
@@ -335,26 +350,72 @@ func (v *ViewRelay) handleWorkspace(c net.Conn, req viewRequest) {
 	defer v.wsPerProject.release(req.ProjectID)
 	_ = c.SetDeadline(time.Now().Add(v.handshake))
 
-	client, code := v.connectWithCode(w.ctx, req, WorkspaceDialFailed)
-	if code != "" {
-		v.refuseUnlessGone(c, w, code)
-		return
-	}
-	defer func() { _ = client.Close() }()
-	unwatch := context.AfterFunc(w.ctx, func() { _ = client.Close() })
-	defer unwatch()
+	poolKey := workspaceSSHKey(req)
+	var (
+		entry  *workspaceSSHEntry
+		guest  net.Conn
+		pooled bool
+	)
 
-	dialCtx, cancelDial := context.WithTimeout(w.ctx, v.handshake)
-	defer cancelDial()
-	guest, err := client.DialContext(dialCtx, "unix", WorkspaceSocketPath)
-	if err != nil {
-		v.log.Warn("workspace socket dial failed", "event", obs.EventRouteFail, "reason", WorkspaceUnavailable, "project_id", req.ProjectID)
-		v.refuseUnlessGone(c, w, WorkspaceUnavailable)
-		return
+	// Fast path: reuse an existing healthy pooled SSH client for this guest.
+	if v.wsSSHPool != nil {
+		if existing := v.wsSSHPool.acquire(poolKey); existing != nil {
+			dialCtx, cancelDial := context.WithTimeout(w.ctx, v.handshake)
+			gconn, err := existing.client.DialContext(dialCtx, "unix", WorkspaceSocketPath)
+			cancelDial()
+			if err == nil {
+				entry = existing
+				guest = gconn
+				pooled = true
+			} else {
+				// Evict stale or stalled pooled client and fall back to one fresh dial.
+				v.wsSSHPool.evictAndRelease(poolKey, existing)
+				if w.ctx.Err() != nil {
+					v.result(ViewAbandoned)
+					return
+				}
+			}
+		}
+	}
+
+	if !pooled {
+		client, code := v.connectWithCode(w.ctx, req, WorkspaceDialFailed)
+		if code != "" {
+			v.refuseUnlessGone(c, w, code)
+			return
+		}
+		unwatch := context.AfterFunc(w.ctx, func() { _ = client.Close() })
+		dialCtx, cancelDial := context.WithTimeout(w.ctx, v.handshake)
+		gconn, err := client.DialContext(dialCtx, "unix", WorkspaceSocketPath)
+		cancelDial()
+		if err != nil {
+			unwatch()
+			// Close the client so any goroutine blocked inside ssh.OpenChannel exits immediately.
+			_ = client.Close()
+			v.log.Warn("workspace socket dial failed", "event", obs.EventRouteFail, "reason", WorkspaceUnavailable, "project_id", req.ProjectID)
+			v.refuseUnlessGone(c, w, WorkspaceUnavailable)
+			return
+		}
+		if !unwatch() {
+			_ = gconn.Close()
+			_ = client.Close()
+			v.result(ViewAbandoned)
+			return
+		}
+		guest = gconn
+		if v.wsSSHPool != nil {
+			entry = v.wsSSHPool.putAndAcquire(poolKey, client)
+		} else {
+			defer func() { _ = client.Close() }()
+		}
+	}
+
+	if entry != nil {
+		defer v.wsSSHPool.release(poolKey, entry)
 	}
 	defer func() { _ = guest.Close() }()
 
-	if !unwatch() || !w.stop() {
+	if !w.stop() {
 		v.result(ViewAbandoned)
 		return
 	}
@@ -365,6 +426,163 @@ func (v *ViewRelay) handleWorkspace(c net.Conn, req viewRequest) {
 	_ = c.SetDeadline(time.Time{})
 	v.result(WorkspaceRelayed)
 	v.pipe(c, guest)
+}
+
+func workspaceSSHKey(req viewRequest) string {
+	return req.ProjectID + "\x00" + req.Login + "\x00" + req.GuestIP
+}
+
+type workspaceSSHEntry struct {
+	client    *ssh.Client
+	active    int
+	idleSince time.Time
+	evicted   bool
+	closed    bool
+}
+
+type workspaceSSHPool struct {
+	mu      sync.Mutex
+	entries map[string]*workspaceSSHEntry
+	clock   func() time.Time
+	idleTTL time.Duration
+	timers  map[*workspaceSSHEntry]*time.Timer
+}
+
+func newWorkspaceSSHPool(clock func() time.Time, idleTTL time.Duration) *workspaceSSHPool {
+	if clock == nil {
+		clock = time.Now
+	}
+	if idleTTL <= 0 {
+		idleTTL = workspaceSSHIdleReuse
+	}
+	return &workspaceSSHPool{
+		entries: make(map[string]*workspaceSSHEntry),
+		clock:   clock,
+		idleTTL: idleTTL,
+		timers:  make(map[*workspaceSSHEntry]*time.Timer),
+	}
+}
+
+func (p *workspaceSSHPool) acquire(key string) *workspaceSSHEntry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.entries[key]
+	if !ok || e.evicted || e.closed {
+		return nil
+	}
+	if e.active == 0 && !e.idleSince.IsZero() && p.clock().Sub(e.idleSince) > p.idleTTL {
+		delete(p.entries, key)
+		e.evicted = true
+		p.stopTimerLocked(e)
+		p.closeEntryAsyncLocked(e)
+		return nil
+	}
+	p.stopTimerLocked(e)
+	e.active++
+	e.idleSince = time.Time{}
+	return e
+}
+
+func (p *workspaceSSHPool) putAndAcquire(key string, client *ssh.Client) *workspaceSSHEntry {
+	e := &workspaceSSHEntry{
+		client: client,
+		active: 1,
+	}
+	p.mu.Lock()
+	if old, ok := p.entries[key]; ok && old != e {
+		old.evicted = true
+		p.stopTimerLocked(old)
+		if old.active == 0 {
+			p.closeEntryAsyncLocked(old)
+		}
+	}
+	p.entries[key] = e
+	p.mu.Unlock()
+	return e
+}
+
+func (p *workspaceSSHPool) release(key string, e *workspaceSSHEntry) {
+	if e == nil {
+		return
+	}
+	p.mu.Lock()
+	if e.active > 0 {
+		e.active--
+	}
+	if e.active == 0 {
+		if e.evicted || p.entries[key] != e {
+			p.stopTimerLocked(e)
+			p.closeEntryAsyncLocked(e)
+		} else {
+			e.idleSince = p.clock()
+			p.armIdleTimerLocked(key, e)
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *workspaceSSHPool) evictAndRelease(key string, e *workspaceSSHEntry) {
+	if e == nil {
+		return
+	}
+	p.mu.Lock()
+	e.evicted = true
+	if p.entries[key] == e {
+		delete(p.entries, key)
+	}
+	p.stopTimerLocked(e)
+	if e.active > 0 {
+		e.active--
+	}
+	if e.active == 0 {
+		p.closeEntryAsyncLocked(e)
+	}
+	p.mu.Unlock()
+}
+
+func (p *workspaceSSHPool) sweep() {
+	now := p.clock()
+	p.mu.Lock()
+	for k, e := range p.entries {
+		if e.active == 0 && !e.idleSince.IsZero() && now.Sub(e.idleSince) >= p.idleTTL {
+			delete(p.entries, k)
+			e.evicted = true
+			p.stopTimerLocked(e)
+			p.closeEntryAsyncLocked(e)
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *workspaceSSHPool) armIdleTimerLocked(key string, e *workspaceSSHEntry) {
+	p.stopTimerLocked(e)
+	ttl := p.idleTTL
+	p.timers[e] = time.AfterFunc(ttl, func() {
+		p.mu.Lock()
+		delete(p.timers, e)
+		if e.active == 0 && !e.idleSince.IsZero() && p.entries[key] == e {
+			delete(p.entries, key)
+			e.evicted = true
+			p.closeEntryAsyncLocked(e)
+		}
+		p.mu.Unlock()
+	})
+}
+
+func (p *workspaceSSHPool) stopTimerLocked(e *workspaceSSHEntry) {
+	if t, ok := p.timers[e]; ok {
+		t.Stop()
+		delete(p.timers, e)
+	}
+}
+
+func (p *workspaceSSHPool) closeEntryAsyncLocked(e *workspaceSSHEntry) {
+	if e.closed {
+		return
+	}
+	e.closed = true
+	c := e.client
+	go func() { _ = c.Close() }()
 }
 
 // connect dials the project's guest over SSH. It is g.dialGuestSSH and

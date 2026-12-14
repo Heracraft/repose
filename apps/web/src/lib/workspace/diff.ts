@@ -215,6 +215,10 @@ export function computeFileHunks(
 	return { hunks, additions, deletions };
 }
 
+const MAX_INLINE_DIFF_CACHE = 400;
+const MAX_INLINE_DIFF_CACHE_INPUT = 65_536;
+const inlineEditDiffCache = new Map<string, ComputedDiff>();
+
 /**
  * Computes a compact Myers line + word diff for an inline tool Edit/Write card.
  */
@@ -229,6 +233,35 @@ export function computeInlineEditDiff(
 		return { hunks: [], additions: 0, deletions: 0 };
 	}
 
+	const cacheable = oldNorm.length + newNorm.length <= MAX_INLINE_DIFF_CACHE_INPUT;
+	const cacheKey = cacheable
+		? `${opts?.context ?? 2}\0${opts?.filePath ?? ''}\0${oldNorm.length}:${newNorm.length}\0${oldNorm}\0${newNorm}`
+		: '';
+	if (cacheable) {
+		const hit = inlineEditDiffCache.get(cacheKey);
+		if (hit) {
+			inlineEditDiffCache.delete(cacheKey);
+			inlineEditDiffCache.set(cacheKey, hit);
+			return hit;
+		}
+	}
+
+	const result = computeInlineEditDiffUncached(oldNorm, newNorm, opts);
+	if (cacheable) {
+		inlineEditDiffCache.set(cacheKey, result);
+		if (inlineEditDiffCache.size > MAX_INLINE_DIFF_CACHE) {
+			const oldest = inlineEditDiffCache.keys().next().value;
+			if (oldest !== undefined) inlineEditDiffCache.delete(oldest);
+		}
+	}
+	return result;
+}
+
+function computeInlineEditDiffUncached(
+	oldNorm: string,
+	newNorm: string,
+	opts?: { context?: number; filePath?: string }
+): ComputedDiff {
 	// Brand-new content with no previous snippet: render clean additions.
 	if (!oldNorm && newNorm) {
 		const rawLines = newNorm.split('\n');

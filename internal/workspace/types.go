@@ -206,6 +206,32 @@ type ThreadDetail struct {
 	PendingApprovals []PendingApproval `json:"pending_approvals"`
 }
 
+// ThreadDeltaPatch carries O(1) incremental thread state for single-turn or
+// queue mutations so long threads never serialize full history on every prompt
+// send, turn completion, cancel, or queue update.
+type ThreadDeltaPatch struct {
+	Turn             *Turn             `json:"turn,omitempty"`
+	Queue            []QueuedMessage   `json:"queue"`
+	PendingApprovals []PendingApproval `json:"pending_approvals"`
+}
+
+// ThreadPatchedEvent is broadcast as a `thread.updated` SSE payload for
+// single-turn / queue mutations. Older clients ignore `patch` and refresh via
+// summary; updated clients apply `patch` in O(1) without refetching the thread.
+type ThreadPatchedEvent struct {
+	ThreadSummary
+	Patch *ThreadDeltaPatch `json:"patch"`
+}
+
+// CompactMutationResponse is returned by thread mutation HTTP endpoints when
+// the caller requests `?view=delta`.
+type CompactMutationResponse struct {
+	Summary          ThreadSummary     `json:"summary"`
+	Turn             *Turn             `json:"turn,omitempty"`
+	Queue            []QueuedMessage   `json:"queue"`
+	PendingApprovals []PendingApproval `json:"pending_approvals"`
+}
+
 type PendingApproval struct {
 	ID               string `json:"id"`
 	Machine          string `json:"machine"`

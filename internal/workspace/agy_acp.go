@@ -141,6 +141,7 @@ type acpTurnSink struct {
 	mu                  sync.Mutex
 	stepsByID           map[string]ToolStep
 	hydrator            *agyTranscriptHydrator
+	lastSubagentRefresh time.Time
 	subagentStartOffset int
 	subagentOrdinal     map[string]int
 	activeThinkID       string
@@ -1094,6 +1095,10 @@ func (s *acpTurnSink) applyToolUpdate(tu acpToolUpdate) {
 
 func (s *acpTurnSink) refreshRunningSubagents() {
 	s.mu.Lock()
+	if !s.lastSubagentRefresh.IsZero() && time.Since(s.lastSubagentRefresh) < 250*time.Millisecond {
+		s.mu.Unlock()
+		return
+	}
 	var runningKeys []string
 	for k, st := range s.stepsByID {
 		if st.Kind == "subagent" && st.Status == "running" {
@@ -1104,6 +1109,7 @@ func (s *acpTurnSink) refreshRunningSubagents() {
 		s.mu.Unlock()
 		return
 	}
+	s.lastSubagentRefresh = time.Now()
 	s.hydrator.refresh()
 	var updated []ToolStep
 	for _, k := range runningKeys {

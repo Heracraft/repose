@@ -72,11 +72,19 @@ type ThreadRunner struct {
 	titleSem        chan struct{}
 	bgCtx           context.Context
 	bgCancel        context.CancelFunc
+	worktreesCache  *Coalescer
 
 	mu                  sync.Mutex
 	storeMu             sync.Mutex // lock order: storeMu -> mu (never reverse)
 	closed              bool
 	store               *ThreadStore
+	dirtyPersist        map[string]struct{}                      // key: machine + "\x00" + threadID (queued for async disk save)
+	deletedPersist      map[string]string                        // key: machine + "\x00" + threadID -> threadID (queued for async disk delete)
+	persistSignal       chan struct{}
+	persistFlushCh      chan chan struct{}
+	persistStopCh       chan struct{}
+	persistDoneCh       chan struct{}
+	persistStopOnce     sync.Once
 	demoIDs             map[string]bool                          // key: machine + "\x00" + threadID (never persisted)
 	persistedIndex      map[string]ThreadSummary                 // key: machine + "\x00" + threadID (reconciled summaries on disk)
 	managed             map[string]*ThreadDetail                 // key: machine + "\x00" + threadID (loaded/active threads)
@@ -121,6 +129,13 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		titleSem:            make(chan struct{}, maxConcurrentTitleGenerations),
 		bgCtx:               bgCtx,
 		bgCancel:            bgCancel,
+		worktreesCache:      NewCoalescer(2 * time.Second),
+		dirtyPersist:        make(map[string]struct{}),
+		deletedPersist:      make(map[string]string),
+		persistSignal:       make(chan struct{}, 1),
+		persistFlushCh:      make(chan chan struct{}),
+		persistStopCh:       make(chan struct{}),
+		persistDoneCh:       make(chan struct{}),
 		demoIDs:             make(map[string]bool),
 		persistedIndex:      make(map[string]ThreadSummary),
 		managed:             make(map[string]*ThreadDetail),
@@ -146,6 +161,7 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 	r.opencodeACP = newAgentACPManager(r, AgentOpenCode, homeDir)
 	r.codexApp = newCodexAppServerManager(r, homeDir)
 	r.piRPC = newPiRPCManager(r, homeDir)
+	go r.persistLoop()
 	if demo {
 		r.seedDemoThreads()
 	}
@@ -207,12 +223,34 @@ func (r *ThreadRunner) notifyCommandActivity() {
 
 func (r *ThreadRunner) defaultModel(ctx context.Context, agent AgentKind) string {
 	if r != nil && r.models != nil {
+		// Never block interactive prompt creation on multi-second CLI probes:
+		// read fresh/fast cache immediately and warm live probes asynchronously.
+		if m := r.models.DefaultModelFast(agent); m != "" {
+			return m
+		}
 		return r.models.DefaultModel(ctx, agent)
 	}
 	return defaultModelForAgent(agent)
 }
 
-// Close cancels all in-flight turns cleanly on server shutdown.
+func (r *ThreadRunner) discoverWorktreesCached(ctx context.Context, repoRoot string) []Worktree {
+	if repoRoot == "" {
+		return []Worktree{}
+	}
+	if r == nil || r.worktreesCache == nil {
+		return DiscoverWorktrees(ctx, repoRoot)
+	}
+	val := r.worktreesCache.Do(repoRoot, false, func() any {
+		return DiscoverWorktrees(ctx, repoRoot)
+	})
+	if wts, ok := val.([]Worktree); ok {
+		return wts
+	}
+	return DiscoverWorktrees(ctx, repoRoot)
+}
+
+// Close cancels all in-flight turns cleanly on server shutdown and flushes any
+// pending async thread persistence writes before returning.
 func (r *ThreadRunner) Close() {
 	r.mu.Lock()
 	r.closed = true
@@ -229,6 +267,14 @@ func (r *ThreadRunner) Close() {
 		delete(r.toolApprovals, k)
 	}
 	r.mu.Unlock()
+	r.persistStopOnce.Do(func() {
+		if r.persistStopCh != nil {
+			close(r.persistStopCh)
+		}
+	})
+	if r.persistDoneCh != nil {
+		<-r.persistDoneCh
+	}
 	if r.agyACP != nil {
 		r.agyACP.Close()
 	}
@@ -296,40 +342,146 @@ func (r *ThreadRunner) setProviderSessionLocked(k string, agent AgentKind, sessi
 	}
 }
 
-type threadPersistSnapshot struct {
-	store     *ThreadStore
-	rec       persistedThreadRecord
-	prunedIDs []string
-}
-
-// preparePersistLocked snapshots thread (machine, id) for atomic disk persistence
-// and prunes oldest persisted threads past maxPersistedThreads. Caller must hold r.mu.
-func (r *ThreadRunner) preparePersistLocked(machine, id string) *threadPersistSnapshot {
+// markPersistDirtyLocked queues (machine, id) for asynchronous coalesced disk
+// persistence without cloning multi-megabyte thread histories on the request
+// hot path. Caller must hold r.mu.
+func (r *ThreadRunner) markPersistDirtyLocked(machine, id string) {
 	if r.store == nil || !r.fleet.IsLocal(machine) {
-		return nil
+		return
 	}
 	k := threadKey(machine, id)
 	if r.demoIDs[k] || r.deleted[k] {
-		return nil
+		return
 	}
 	td, ok := r.managed[k]
 	if !ok || td == nil {
-		return nil
+		return
 	}
-	cp := cloneThreadDetail(td)
-	r.persistedIndex[k] = cp.ThreadSummary
+	r.persistedIndex[k] = td.ThreadSummary
 	pruned := r.prunePersistedLocked(k)
-	return &threadPersistSnapshot{
-		store: r.store,
-		rec: persistedThreadRecord{
-			Version:             threadStoreVersion,
-			Detail:              cp,
-			ProviderSessions:    cloneProviderSessions(r.providerSessions[k]),
-			ForkNext:            r.forkNext[k],
-			PendingPriorContext: r.pendingPriorContext[k],
-			TitleManual:         r.titleManual[k],
-		},
-		prunedIDs: pruned,
+	for _, pid := range pruned {
+		pk := threadKey(machine, pid)
+		delete(r.dirtyPersist, pk)
+		r.deletedPersist[pk] = pid
+	}
+	delete(r.deletedPersist, k)
+	r.dirtyPersist[k] = struct{}{}
+	r.signalPersist()
+}
+
+// markPersistDeletedLocked queues a thread file deletion + index update for
+// asynchronous persistence. Caller must hold r.mu.
+func (r *ThreadRunner) markPersistDeletedLocked(machine, id string) {
+	if r.store == nil || !r.fleet.IsLocal(machine) {
+		return
+	}
+	k := threadKey(machine, id)
+	if r.demoIDs[k] {
+		return
+	}
+	delete(r.dirtyPersist, k)
+	r.deletedPersist[k] = id
+	r.signalPersist()
+}
+
+func (r *ThreadRunner) signalPersist() {
+	if r.persistSignal == nil {
+		return
+	}
+	select {
+	case r.persistSignal <- struct{}{}:
+	default:
+	}
+}
+
+// FlushPersistence blocks until all previously queued disk persistence writes
+// have completed. Safe to call concurrently or after Close.
+func (r *ThreadRunner) FlushPersistence() {
+	if r == nil || r.persistFlushCh == nil || r.persistDoneCh == nil {
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case r.persistFlushCh <- done:
+		select {
+		case <-done:
+		case <-r.persistDoneCh:
+		}
+	case <-r.persistDoneCh:
+	}
+}
+
+func (r *ThreadRunner) persistLoop() {
+	defer close(r.persistDoneCh)
+	for {
+		select {
+		case <-r.persistSignal:
+			r.drainPersistBatch()
+		case done := <-r.persistFlushCh:
+			r.drainPersistBatch()
+			close(done)
+		case <-r.persistStopCh:
+			r.drainPersistBatch()
+			return
+		}
+	}
+}
+
+func (r *ThreadRunner) drainPersistBatch() {
+	for {
+		r.mu.Lock()
+		store := r.store
+		if store == nil || (len(r.dirtyPersist) == 0 && len(r.deletedPersist) == 0) {
+			r.mu.Unlock()
+			return
+		}
+		dirtyKeys := make([]string, 0, len(r.dirtyPersist))
+		for k := range r.dirtyPersist {
+			dirtyKeys = append(dirtyKeys, k)
+			delete(r.dirtyPersist, k)
+		}
+		deletedIDs := make([]string, 0, len(r.deletedPersist))
+		for k, id := range r.deletedPersist {
+			deletedIDs = append(deletedIDs, id)
+			delete(r.deletedPersist, k)
+		}
+		r.mu.Unlock()
+
+		r.storeMu.Lock()
+		for _, k := range dirtyKeys {
+			r.mu.Lock()
+			td, ok := r.managed[k]
+			var rec persistedThreadRecord
+			hasRec := false
+			if ok && td != nil && !r.deleted[k] && !r.demoIDs[k] {
+				cp := cloneThreadDetail(td)
+				r.persistedIndex[k] = cp.ThreadSummary
+				rec = persistedThreadRecord{
+					Version:             threadStoreVersion,
+					Detail:              cp,
+					ProviderSessions:    cloneProviderSessions(r.providerSessions[k]),
+					ForkNext:            r.forkNext[k],
+					PendingPriorContext: r.pendingPriorContext[k],
+					TitleManual:         r.titleManual[k],
+				}
+				hasRec = true
+			}
+			r.mu.Unlock()
+			if hasRec {
+				_ = store.SaveThread(rec)
+			}
+		}
+		for _, id := range deletedIDs {
+			store.DeleteThread(id)
+		}
+		r.mu.Lock()
+		summaries := make([]ThreadSummary, 0, len(r.persistedIndex))
+		for _, sum := range r.persistedIndex {
+			summaries = append(summaries, sum)
+		}
+		r.mu.Unlock()
+		_ = store.SaveIndex(summaries)
+		r.storeMu.Unlock()
 	}
 }
 
@@ -380,45 +532,6 @@ func (r *ThreadRunner) prunePersistedLocked(keepKey string) []string {
 		prunedIDs = append(prunedIDs, c.sum.ID)
 	}
 	return prunedIDs
-}
-
-// flushPersist writes the snapshotted thread file and a fresh index.json under
-// storeMu. Must be called without holding r.mu.
-func (r *ThreadRunner) flushPersist(snap *threadPersistSnapshot) {
-	if snap == nil || snap.store == nil {
-		return
-	}
-	r.storeMu.Lock()
-	defer r.storeMu.Unlock()
-
-	_ = snap.store.SaveThread(snap.rec)
-	for _, pid := range snap.prunedIDs {
-		snap.store.DeleteThread(pid)
-	}
-	r.mu.Lock()
-	summaries := make([]ThreadSummary, 0, len(r.persistedIndex))
-	for _, sum := range r.persistedIndex {
-		summaries = append(summaries, sum)
-	}
-	r.mu.Unlock()
-	_ = snap.store.SaveIndex(summaries)
-}
-
-func (r *ThreadRunner) flushDelete(store *ThreadStore, id string) {
-	if store == nil {
-		return
-	}
-	r.storeMu.Lock()
-	defer r.storeMu.Unlock()
-
-	store.DeleteThread(id)
-	r.mu.Lock()
-	summaries := make([]ThreadSummary, 0, len(r.persistedIndex))
-	for _, sum := range r.persistedIndex {
-		summaries = append(summaries, sum)
-	}
-	r.mu.Unlock()
-	_ = store.SaveIndex(summaries)
 }
 
 func threadKey(machine, id string) string {
@@ -974,7 +1087,7 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 	wtPath := req.Worktree
 	branch := "main"
 	if r.fleet.IsLocal(machine) {
-		worktrees := DiscoverWorktrees(ctx, r.fleet.LocalRepo())
+		worktrees := r.discoverWorktreesCached(ctx, r.fleet.LocalRepo())
 		wtPath = ResolveWorktreeByNameOrPath(req.Worktree, worktrees, r.fleet.LocalRepo())
 		_, branch = ResolveWorktreeForPath(wtPath, worktrees)
 		if branch == "" {
@@ -1029,9 +1142,8 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 	if strings.TrimSpace(req.Title) != "" {
 		r.titleManual[k] = true
 	}
-	var snap *threadPersistSnapshot
 	if strings.TrimSpace(req.Prompt) == "" && len(req.Attachments) == 0 {
-		snap = r.preparePersistLocked(machine, id)
+		r.markPersistDirtyLocked(machine, id)
 	}
 	r.mu.Unlock()
 
@@ -1045,7 +1157,6 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 		})
 	}
 
-	r.flushPersist(snap)
 	cp := cloneThreadDetail(td)
 	r.publishThread(cp)
 	return cp, nil
@@ -1167,11 +1278,10 @@ func (r *ThreadRunner) ForkThread(ctx context.Context, machine, id string, req F
 	if !r.forkNext[newKey] && len(clonedTurns) > 0 {
 		r.pendingPriorContext[newKey] = buildPriorTurnsContextSummary(clonedTurns)
 	}
-	snap := r.preparePersistLocked(machine, newID)
+	r.markPersistDirtyLocked(machine, newID)
 	cp := cloneThreadDetail(td)
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
 	r.publishThread(cp)
 	return cp, nil
 }
@@ -1190,10 +1300,7 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 		delete(r.active, k)
 	}
 	cancelled := r.cancelThreadToolApprovalsLocked(machine, id, true)
-	var store *ThreadStore
-	if r.fleet.IsLocal(machine) && !r.demoIDs[k] {
-		store = r.store
-	}
+	r.markPersistDeletedLocked(machine, id)
 	delete(r.managed, k)
 	delete(r.persistedIndex, k)
 	delete(r.patches, k)
@@ -1206,7 +1313,6 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 	r.deleted[k] = true
 	r.mu.Unlock()
 
-	r.flushDelete(store, id)
 	r.publishCancelledToolApprovals(machine, id, cancelled)
 	if r.broker != nil {
 		r.broker.Publish(WorkspaceEvent{
@@ -1219,10 +1325,22 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 
 // SendMessage handles send, steer, and queue without ever returning 409 Conflict.
 func (r *ThreadRunner) SendMessage(ctx context.Context, machine, id string, req SendMessageRequest) (ThreadDetail, error) {
+	detail, _, err := r.sendMessage(ctx, machine, id, req, true)
+	return detail, err
+}
+
+// SendMessageCompact performs SendMessage in O(1) without deep-cloning full
+// thread history, returning only the updated summary, affected turn, queue, and approvals.
+func (r *ThreadRunner) SendMessageCompact(ctx context.Context, machine, id string, req SendMessageRequest) (CompactMutationResponse, error) {
+	_, compact, err := r.sendMessage(ctx, machine, id, req, false)
+	return compact, err
+}
+
+func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req SendMessageRequest, wantFull bool) (ThreadDetail, CompactMutationResponse, error) {
 	text := strings.TrimSpace(req.Text)
 	atts := normalizeAttachmentRefs(req.Attachments)
 	if text == "" && len(atts) == 0 {
-		return ThreadDetail{}, errors.New("message text required")
+		return ThreadDetail{}, CompactMutationResponse{}, errors.New("message text required")
 	}
 	mode := req.Mode
 	if mode == "" {
@@ -1231,7 +1349,7 @@ func (r *ThreadRunner) SendMessage(ctx context.Context, machine, id string, req 
 
 	td, err := r.ensureManagedThread(ctx, machine, id)
 	if err != nil {
-		return ThreadDetail{}, err
+		return ThreadDetail{}, CompactMutationResponse{}, err
 	}
 
 	k := threadKey(machine, id)
@@ -1251,12 +1369,15 @@ func (r *ThreadRunner) SendMessage(ctx context.Context, machine, id string, req 
 		}
 		td.Queue = append(td.Queue, qm)
 		td.UpdatedAt = qm.CreatedAt
-		snap := r.preparePersistLocked(machine, id)
-		cp := cloneThreadDetail(td)
+		r.markPersistDirtyLocked(machine, id)
+		compact := buildCompactMutationLocked(td, -1)
+		var cp ThreadDetail
+		if wantFull {
+			cp = cloneThreadDetail(td)
+		}
 		r.mu.Unlock()
-		r.flushPersist(snap)
-		r.publishThread(cp)
-		return cp, nil
+		r.publishThreadPatch(compact)
+		return cp, compact, nil
 	}
 
 	var cancelledApprovals []PendingApproval
@@ -1343,21 +1464,26 @@ func (r *ThreadRunner) SendMessage(ctx context.Context, machine, id string, req 
 	runCtx, cancel := context.WithCancel(context.Background())
 	r.active[k] = &activeRun{cancel: cancel, turnID: turnID}
 
-	snap := r.preparePersistLocked(machine, id)
-	cp := cloneThreadDetail(td)
+	r.markPersistDirtyLocked(machine, id)
+	compact := buildCompactMutationLocked(td, len(td.Turns)-1)
+	var cp ThreadDetail
+	if wantFull {
+		cp = cloneThreadDetail(td)
+	}
 	shouldAutoTitle := len(td.Turns) == 1 && !r.titleManual[k] && (text != "" || len(atts) > 0)
 	initialExpectedTitle := td.Title
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
-	r.publishCancelledToolApprovals(machine, id, cancelledApprovals)
-	r.publishThread(cp)
+	// Dispatch the agent turn immediately before SSE fanout so agent startup
+	// overlaps with client notification and HTTP response writes.
 	go r.executeTurn(runCtx, machine, id, turnID, text, req.Mentions, atts)
 	if shouldAutoTitle {
 		go r.maybeGenerateInitialTitle(machine, id, initialExpectedTitle, text, atts)
 	}
+	r.publishCancelledToolApprovals(machine, id, cancelledApprovals)
+	r.publishThreadPatch(compact)
 
-	return cp, nil
+	return cp, compact, nil
 }
 
 // RerunTurn cancels any active run on the thread, truncates turns from turnIndex
@@ -1444,10 +1570,9 @@ func (r *ThreadRunner) RerunTurn(ctx context.Context, machine, threadID string, 
 	} else {
 		delete(r.pendingPriorContext, k)
 	}
-	snap := r.preparePersistLocked(machine, threadID)
+	r.markPersistDirtyLocked(machine, threadID)
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 
 	detail, err := r.SendMessage(ctx, machine, threadID, SendMessageRequest{
@@ -1459,14 +1584,28 @@ func (r *ThreadRunner) RerunTurn(ctx context.Context, machine, threadID string, 
 	if err != nil {
 		return nil, err
 	}
+	// RerunTurn truncates earlier turns so broadcast full detail once so all
+	// connected tabs drop the truncated turns cleanly.
+	r.publishThread(detail)
 	return &detail, nil
 }
 
 // DeleteQueued removes a queued follow-up message by queue ID.
 func (r *ThreadRunner) DeleteQueued(ctx context.Context, machine, id, qid string) (ThreadDetail, error) {
+	detail, _, err := r.deleteQueued(ctx, machine, id, qid, true)
+	return detail, err
+}
+
+// DeleteQueuedCompact removes a queued follow-up message in O(1) without deep-cloning turns.
+func (r *ThreadRunner) DeleteQueuedCompact(ctx context.Context, machine, id, qid string) (CompactMutationResponse, error) {
+	_, compact, err := r.deleteQueued(ctx, machine, id, qid, false)
+	return compact, err
+}
+
+func (r *ThreadRunner) deleteQueued(ctx context.Context, machine, id, qid string, wantFull bool) (ThreadDetail, CompactMutationResponse, error) {
 	td, err := r.ensureManagedThread(ctx, machine, id)
 	if err != nil {
-		return ThreadDetail{}, err
+		return ThreadDetail{}, CompactMutationResponse{}, err
 	}
 	r.mu.Lock()
 	next := make([]QueuedMessage, 0, len(td.Queue))
@@ -1480,16 +1619,19 @@ func (r *ThreadRunner) DeleteQueued(ctx context.Context, machine, id, qid string
 	}
 	if !found {
 		r.mu.Unlock()
-		return ThreadDetail{}, fmt.Errorf("%w: %q", errQueuedNotFound, qid)
+		return ThreadDetail{}, CompactMutationResponse{}, fmt.Errorf("%w: %q", errQueuedNotFound, qid)
 	}
 	td.Queue = next
-	snap := r.preparePersistLocked(machine, id)
-	cp := cloneThreadDetail(td)
+	r.markPersistDirtyLocked(machine, id)
+	compact := buildCompactMutationLocked(td, -1)
+	var cp ThreadDetail
+	if wantFull {
+		cp = cloneThreadDetail(td)
+	}
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
-	r.publishThread(cp)
-	return cp, nil
+	r.publishThreadPatch(compact)
+	return cp, compact, nil
 }
 
 // CompactThread compacts the thread's conversation context. For providers with
@@ -1497,9 +1639,20 @@ func (r *ThreadRunner) DeleteQueued(ctx context.Context, machine, id, qid string
 // dispatches the provider's native /compact command; otherwise it summarizes
 // prior turns into a fresh compacted handoff context and resets the session.
 func (r *ThreadRunner) CompactThread(ctx context.Context, machine, id, instructions string) (ThreadDetail, error) {
+	detail, _, err := r.compactThread(ctx, machine, id, instructions, true)
+	return detail, err
+}
+
+// CompactThreadCompact performs CompactThread returning only the compact mutation payload.
+func (r *ThreadRunner) CompactThreadCompact(ctx context.Context, machine, id, instructions string) (CompactMutationResponse, error) {
+	_, compact, err := r.compactThread(ctx, machine, id, instructions, false)
+	return compact, err
+}
+
+func (r *ThreadRunner) compactThread(ctx context.Context, machine, id, instructions string, wantFull bool) (ThreadDetail, CompactMutationResponse, error) {
 	td, err := r.ensureManagedThread(ctx, machine, id)
 	if err != nil {
-		return ThreadDetail{}, err
+		return ThreadDetail{}, CompactMutationResponse{}, err
 	}
 	k := threadKey(machine, id)
 	instructions = strings.TrimSpace(instructions)
@@ -1507,11 +1660,11 @@ func (r *ThreadRunner) CompactThread(ctx context.Context, machine, id, instructi
 	r.mu.Lock()
 	if _, running := r.active[k]; running {
 		r.mu.Unlock()
-		return ThreadDetail{}, errors.New("cannot compact while a turn is running")
+		return ThreadDetail{}, CompactMutationResponse{}, errors.New("cannot compact while a turn is running")
 	}
 	if len(td.Turns) == 0 {
 		r.mu.Unlock()
-		return ThreadDetail{}, errors.New("nothing to compact yet")
+		return ThreadDetail{}, CompactMutationResponse{}, errors.New("nothing to compact yet")
 	}
 
 	agent := td.Agent
@@ -1553,14 +1706,17 @@ func (r *ThreadRunner) CompactThread(ctx context.Context, machine, id, instructi
 		runCtx, cancel := context.WithCancel(context.Background())
 		r.active[k] = &activeRun{cancel: cancel, turnID: turnID}
 
-		snap := r.preparePersistLocked(machine, id)
-		cp := cloneThreadDetail(td)
+		r.markPersistDirtyLocked(machine, id)
+		compact := buildCompactMutationLocked(td, len(td.Turns)-1)
+		var cp ThreadDetail
+		if wantFull {
+			cp = cloneThreadDetail(td)
+		}
 		r.mu.Unlock()
 
-		r.flushPersist(snap)
-		r.publishThread(cp)
 		go r.executeTurn(runCtx, machine, id, turnID, prompt, nil, nil)
-		return cp, nil
+		r.publishThreadPatch(compact)
+		return cp, compact, nil
 	}
 
 	// Structured local compaction fallback for providers without native /compact
@@ -1592,33 +1748,47 @@ func (r *ThreadRunner) CompactThread(ctx context.Context, machine, id, instructi
 	td.ContextTokens = 0
 	td.UpdatedAt = nowStr
 
-	snap := r.preparePersistLocked(machine, id)
-	cp := cloneThreadDetail(td)
+	r.markPersistDirtyLocked(machine, id)
+	compact := buildCompactMutationLocked(td, len(td.Turns)-1)
+	var cp ThreadDetail
+	if wantFull {
+		cp = cloneThreadDetail(td)
+	}
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
-	r.publishThread(cp)
-	return cp, nil
+	r.publishThreadPatch(compact)
+	return cp, compact, nil
 }
 
 // RunThreadShell executes an inline `!cmd` shell command inside the thread's
 // active worktree and records it as a bash ToolStep turn visible to both the
 // user and subsequent agent turns.
 func (r *ThreadRunner) RunThreadShell(ctx context.Context, machine, id, command string) (ThreadDetail, error) {
+	detail, _, err := r.runThreadShell(ctx, machine, id, command, true)
+	return detail, err
+}
+
+// RunThreadShellCompact executes RunThreadShell returning only the compact mutation payload.
+func (r *ThreadRunner) RunThreadShellCompact(ctx context.Context, machine, id, command string) (CompactMutationResponse, error) {
+	_, compact, err := r.runThreadShell(ctx, machine, id, command, false)
+	return compact, err
+}
+
+func (r *ThreadRunner) runThreadShell(ctx context.Context, machine, id, command string, wantFull bool) (ThreadDetail, CompactMutationResponse, error) {
 	cmdText := strings.TrimSpace(command)
 	if cmdText == "" {
-		return ThreadDetail{}, errors.New("shell command required")
+		return ThreadDetail{}, CompactMutationResponse{}, errors.New("shell command required")
 	}
 	td, err := r.ensureManagedThread(ctx, machine, id)
 	if err != nil {
-		return ThreadDetail{}, err
+		return ThreadDetail{}, CompactMutationResponse{}, err
 	}
 	k := threadKey(machine, id)
 
 	r.mu.Lock()
 	if _, running := r.active[k]; running {
 		r.mu.Unlock()
-		return ThreadDetail{}, errors.New("wait for the current turn to finish before running a shell command")
+		return ThreadDetail{}, CompactMutationResponse{}, errors.New("wait for the current turn to finish before running a shell command")
 	}
 	workDir := r.fleet.LocalRepo()
 	if td.Worktree != "" {
@@ -1626,7 +1796,7 @@ func (r *ThreadRunner) RunThreadShell(ctx context.Context, machine, id, command 
 	}
 	if !r.fleet.IsLocal(machine) || r.simulateLocal {
 		r.mu.Unlock()
-		return ThreadDetail{}, errors.New("inline shell commands are only available on the local machine")
+		return ThreadDetail{}, CompactMutationResponse{}, errors.New("inline shell commands are only available on the local machine")
 	}
 	r.mu.Unlock()
 
@@ -1656,7 +1826,7 @@ func (r *ThreadRunner) RunThreadShell(ctx context.Context, machine, id, command 
 	td, ok := r.managed[k]
 	if !ok {
 		r.mu.Unlock()
-		return ThreadDetail{}, errThreadNotFound
+		return ThreadDetail{}, CompactMutationResponse{}, errThreadNotFound
 	}
 	if td.Title == "" || td.Title == "New thread" {
 		td.Title = cleanThreadTitle("! " + cmdText)
@@ -1679,21 +1849,35 @@ func (r *ThreadRunner) RunThreadShell(ctx context.Context, machine, id, command 
 	td.Turns = append(td.Turns, shellTurn)
 	td.TurnCount = len(td.Turns)
 	td.UpdatedAt = nowStr
-	snap := r.preparePersistLocked(machine, id)
-	cp := cloneThreadDetail(td)
+	r.markPersistDirtyLocked(machine, id)
+	compact := buildCompactMutationLocked(td, len(td.Turns)-1)
+	var cp ThreadDetail
+	if wantFull {
+		cp = cloneThreadDetail(td)
+	}
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
-	r.publishThread(cp)
+	r.publishThreadPatch(compact)
 	r.notifyCommandActivity()
-	return cp, nil
+	return cp, compact, nil
 }
 
 // CancelTurn stops an in-flight streaming turn cleanly.
 func (r *ThreadRunner) CancelTurn(ctx context.Context, machine, id string) (ThreadDetail, error) {
+	detail, _, err := r.cancelTurn(ctx, machine, id, true)
+	return detail, err
+}
+
+// CancelTurnCompact stops an in-flight streaming turn in O(1) without deep-cloning turns.
+func (r *ThreadRunner) CancelTurnCompact(ctx context.Context, machine, id string) (CompactMutationResponse, error) {
+	_, compact, err := r.cancelTurn(ctx, machine, id, false)
+	return compact, err
+}
+
+func (r *ThreadRunner) cancelTurn(ctx context.Context, machine, id string, wantFull bool) (ThreadDetail, CompactMutationResponse, error) {
 	td, err := r.ensureManagedThread(ctx, machine, id)
 	if err != nil {
-		return ThreadDetail{}, err
+		return ThreadDetail{}, CompactMutationResponse{}, err
 	}
 	k := threadKey(machine, id)
 	r.mu.Lock()
@@ -1702,8 +1886,10 @@ func (r *ThreadRunner) CancelTurn(ctx context.Context, machine, id string) (Thre
 		delete(r.active, k)
 	}
 	cancelledApprovals := r.cancelThreadToolApprovalsLocked(machine, id, false)
+	turnIdx := -1
 	if len(td.Turns) > 0 {
-		last := &td.Turns[len(td.Turns)-1]
+		turnIdx = len(td.Turns) - 1
+		last := &td.Turns[turnIdx]
 		if last.Streaming {
 			last.Streaming = false
 			for i := range last.Steps {
@@ -1725,14 +1911,17 @@ func (r *ThreadRunner) CancelTurn(ctx context.Context, machine, id string) (Thre
 		td.Bucket = BucketReady
 	}
 	td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	snap := r.preparePersistLocked(machine, id)
-	cp := cloneThreadDetail(td)
+	r.markPersistDirtyLocked(machine, id)
+	compact := buildCompactMutationLocked(td, turnIdx)
+	var cp ThreadDetail
+	if wantFull {
+		cp = cloneThreadDetail(td)
+	}
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
 	r.publishCancelledToolApprovals(machine, id, cancelledApprovals)
-	r.publishThread(cp)
-	return cp, nil
+	r.publishThreadPatch(compact)
+	return cp, compact, nil
 }
 
 // UpdateThread patches thread metadata (title, settled, pinned, agent, model, effort, worktree, access_mode).
@@ -1765,7 +1954,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 	}
 	var resolvedBranch *string
 	if req.Worktree != nil && r.fleet.IsLocal(machine) {
-		wts := DiscoverWorktrees(ctx, r.fleet.LocalRepo())
+		wts := r.discoverWorktreesCached(ctx, r.fleet.LocalRepo())
 		_, br := ResolveWorktreeForPath(*req.Worktree, wts)
 		if br != "" {
 			resolvedBranch = &br
@@ -1851,11 +2040,10 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 		}
 	}
 
-	snap := r.preparePersistLocked(machine, id)
-	detail := cloneThreadDetail(td)
+	r.markPersistDirtyLocked(machine, id)
+	summary := td.ThreadSummary
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
 	if len(autoApproved) > 0 {
 		r.publishAutoApprovedToolApprovals(machine, id, autoApproved)
 	}
@@ -1864,7 +2052,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 			Type:     "thread.updated",
 			Machine:  machine,
 			ThreadID: id,
-			Payload:  detail.ThreadSummary,
+			Payload:  summary,
 		})
 	}
 	if liveSetMode != nil || len(pendingWakes) > 0 {
@@ -1884,7 +2072,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 			}
 		}()
 	}
-	return detail.ThreadSummary, nil
+	return summary, nil
 }
 
 // FireTrigger wakes the machine if resting, records a TriggerRun, and spawns a
@@ -1904,7 +2092,7 @@ func (r *ThreadRunner) FireTrigger(ctx context.Context, machine, triggerID strin
 	wt := m.DefaultRepo
 	branch := "main"
 	if r.fleet.IsLocal(machine) {
-		wts := DiscoverWorktrees(ctx, r.fleet.LocalRepo())
+		wts := r.discoverWorktreesCached(ctx, r.fleet.LocalRepo())
 		wt, branch = ResolveWorktreeForPath(r.fleet.LocalRepo(), wts)
 		if wt == "" {
 			wt = r.fleet.LocalRepo()
@@ -1994,11 +2182,10 @@ func (r *ThreadRunner) FireTrigger(ctx context.Context, machine, triggerID strin
 	r.mu.Lock()
 	r.managed[k] = td
 	r.active[k] = &activeRun{cancel: cancel, turnID: turnID}
-	snap := r.preparePersistLocked(machine, threadID)
+	r.markPersistDirtyLocked(machine, threadID)
 	cp := cloneThreadDetail(td)
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
 	// Publish thread.updated before governance.updated so subscribers can
 	// immediately open GET /machines/{m}/threads/{thread_id} with zero race.
 	r.publishThread(cp)
@@ -2357,13 +2544,15 @@ func (r *ThreadRunner) requestToolExecApproval(
 		return toolApprovalDecision{Allow: true, AllowSession: false}, false
 	}
 	r.toolApprovals[ak] = pa
-	var tdCopy ThreadDetail
+	var tdPatch CompactMutationResponse
 	hasTD := false
 	if td, ok := r.managed[tk]; ok {
+		matchedTurnIdx := -1
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
 				apCopy := ap
 				td.Turns[i].Approval = &apCopy
+				matchedTurnIdx = i
 				break
 			}
 		}
@@ -2372,7 +2561,7 @@ func (r *ThreadRunner) requestToolExecApproval(
 		td.Bucket = BucketNeedsYou
 		td.StatusLine = "Waiting for approval: " + toolName
 		td.UpdatedAt = ap.CreatedAt
-		tdCopy = cloneThreadDetail(td)
+		tdPatch = buildCompactMutationLocked(td, matchedTurnIdx)
 		hasTD = true
 	}
 	onBlocked := r.onApprovalNeeded
@@ -2386,7 +2575,7 @@ func (r *ThreadRunner) requestToolExecApproval(
 			Payload:  ap,
 		})
 		if hasTD {
-			r.publishThread(tdCopy)
+			r.publishThreadPatch(tdPatch)
 		}
 		r.broker.Publish(WorkspaceEvent{
 			Type:    "fleet.updated",
@@ -2408,7 +2597,7 @@ func (r *ThreadRunner) requestToolExecApproval(
 		_, stillPending := r.toolApprovals[ak]
 		delete(r.toolApprovals, ak)
 		var updatedAp *PendingApproval
-		var tdDoneCopy ThreadDetail
+		var tdDonePatch CompactMutationResponse
 		hasTDDone := false
 		if stillPending {
 			if td, ok := r.managed[tk]; ok {
@@ -2419,7 +2608,14 @@ func (r *ThreadRunner) requestToolExecApproval(
 					td.StatusLine = ""
 				}
 				td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-				tdDoneCopy = cloneThreadDetail(td)
+				matchedIdx := -1
+				for i := range td.Turns {
+					if td.Turns[i].ID == turnID {
+						matchedIdx = i
+						break
+					}
+				}
+				tdDonePatch = buildCompactMutationLocked(td, matchedIdx)
 				hasTDDone = true
 			}
 		}
@@ -2433,7 +2629,7 @@ func (r *ThreadRunner) requestToolExecApproval(
 					Payload:  *updatedAp,
 				})
 				if hasTDDone {
-					r.publishThread(tdDoneCopy)
+					r.publishThreadPatch(tdDonePatch)
 				}
 				r.broker.Publish(WorkspaceEvent{
 					Type:    "fleet.updated",
@@ -2493,13 +2689,15 @@ func (r *ThreadRunner) ResolveToolApproval(machine, approvalID, decision string)
 		r.sessionAllowedTools[tk][strings.ToLower(pa.toolName)] = true
 	}
 
-	var tdCopy ThreadDetail
+	var tdPatch CompactMutationResponse
 	hasTD := false
 	if td, exists := r.managed[tk]; exists {
+		matchedIdx := -1
 		for i := range td.Turns {
 			if td.Turns[i].Approval != nil && td.Turns[i].Approval.ID == approvalID {
 				cp := apCopy
 				td.Turns[i].Approval = &cp
+				matchedIdx = i
 			}
 		}
 		otherPending := false
@@ -2520,7 +2718,7 @@ func (r *ThreadRunner) ResolveToolApproval(machine, approvalID, decision string)
 			}
 		}
 		td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		tdCopy = cloneThreadDetail(td)
+		tdPatch = buildCompactMutationLocked(td, matchedIdx)
 		hasTD = true
 	}
 	r.mu.Unlock()
@@ -2538,7 +2736,7 @@ func (r *ThreadRunner) ResolveToolApproval(machine, approvalID, decision string)
 			Payload:  apCopy,
 		})
 		if hasTD {
-			r.publishThread(tdCopy)
+			r.publishThreadPatch(tdPatch)
 		}
 		r.broker.Publish(WorkspaceEvent{
 			Type:    "fleet.updated",
@@ -3060,8 +3258,10 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 		r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 		return
 	}
+	finishedIdx := -1
 	for i := range td.Turns {
 		if td.Turns[i].ID == turnID {
+			finishedIdx = i
 			td.Turns[i].Streaming = false
 			td.Turns[i].DurationMs = durationMs
 			td.Turns[i].ContextTokens = ctxTokens
@@ -3106,8 +3306,8 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 		hasNextQueued = true
 		td.Queue = td.Queue[1:]
 	}
-	snap := r.preparePersistLocked(machine, threadID)
-	cp := cloneThreadDetail(td)
+	r.markPersistDirtyLocked(machine, threadID)
+	compact := buildCompactMutationLocked(td, finishedIdx)
 	shouldRefineTitle := r.titleNeedsRefine[k] && !r.titleManual[k] && len(td.Turns) > 0
 	refineExpectedTitle := td.Title
 	if shouldRefineTitle {
@@ -3115,9 +3315,8 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	}
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
-	r.publishThread(cp)
+	r.publishThreadPatch(compact)
 	r.notifyCommandActivity()
 	if shouldRefineTitle {
 		go r.maybeRefineThreadTitle(machine, threadID, refineExpectedTitle)
@@ -3128,7 +3327,7 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 
 	// Automatically drain the next queued follow-up message!
 	if hasNextQueued {
-		_, _ = r.SendMessage(context.Background(), machine, threadID, SendMessageRequest{
+		_, _ = r.SendMessageCompact(context.Background(), machine, threadID, SendMessageRequest{
 			Text:        nextQueued.Text,
 			Mode:        "send",
 			Attachments: nextQueued.Attachments,
@@ -3152,8 +3351,10 @@ func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, duratio
 		r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 		return
 	}
+	failedIdx := -1
 	for i := range td.Turns {
 		if td.Turns[i].ID == turnID {
+			failedIdx = i
 			td.Turns[i].Streaming = false
 			td.Turns[i].DurationMs = durationMs
 			if ctxTokens > 0 {
@@ -3201,13 +3402,12 @@ func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, duratio
 		td.Bucket = BucketReady
 	}
 	td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	snap := r.preparePersistLocked(machine, threadID)
-	cp := cloneThreadDetail(td)
+	r.markPersistDirtyLocked(machine, threadID)
+	compact := buildCompactMutationLocked(td, failedIdx)
 	r.mu.Unlock()
 
-	r.flushPersist(snap)
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
-	r.publishThread(cp)
+	r.publishThreadPatch(compact)
 }
 
 func (r *ThreadRunner) ensureManagedThread(ctx context.Context, machine, id string) (*ThreadDetail, error) {
@@ -3242,6 +3442,99 @@ func (r *ThreadRunner) publishThread(detail ThreadDetail) {
 		Machine:  detail.Machine,
 		ThreadID: detail.ID,
 		Payload:  detail,
+	})
+}
+
+func (r *ThreadRunner) publishThreadPatch(res CompactMutationResponse) {
+	if r.broker == nil {
+		return
+	}
+	res = normalizeCompactMutation(res)
+	r.broker.Publish(WorkspaceEvent{
+		Type:     "thread.updated",
+		Machine:  res.Summary.Machine,
+		ThreadID: res.Summary.ID,
+		Payload: ThreadPatchedEvent{
+			ThreadSummary: res.Summary,
+			Patch: &ThreadDeltaPatch{
+				Turn:             res.Turn,
+				Queue:            res.Queue,
+				PendingApprovals: res.PendingApprovals,
+			},
+		},
+	})
+}
+
+func normalizeCompactMutation(res CompactMutationResponse) CompactMutationResponse {
+	if res.Turn != nil {
+		t := *res.Turn
+		if t.Steps == nil {
+			t.Steps = []ToolStep{}
+		} else {
+			for j := range t.Steps {
+				t.Steps[j] = normalizeToolStep(t.Steps[j])
+			}
+		}
+		if t.EditedFiles == nil {
+			t.EditedFiles = []string{}
+		}
+		if len(t.Attachments) > 0 {
+			t.Attachments = normalizeAttachmentRefs(t.Attachments)
+		}
+		res.Turn = &t
+	}
+	if res.Queue == nil {
+		res.Queue = []QueuedMessage{}
+	} else {
+		for i := range res.Queue {
+			if len(res.Queue[i].Attachments) > 0 {
+				res.Queue[i].Attachments = normalizeAttachmentRefs(res.Queue[i].Attachments)
+			}
+		}
+	}
+	if res.PendingApprovals == nil {
+		res.PendingApprovals = []PendingApproval{}
+	}
+	return res
+}
+
+func cloneTurn(t Turn) Turn {
+	t.Steps = cloneToolSteps(t.Steps)
+	t.Blocks = cloneSlice(t.Blocks)
+	t.EditedFiles = cloneSlice(t.EditedFiles)
+	t.Attachments = normalizeAttachmentRefs(t.Attachments)
+	if t.Approval != nil {
+		ap := *t.Approval
+		t.Approval = &ap
+	}
+	return t
+}
+
+func buildCompactMutationLocked(td *ThreadDetail, turnIdx int) CompactMutationResponse {
+	sum := td.ThreadSummary
+	if td.TriggerOrigin != nil {
+		to := *td.TriggerOrigin
+		sum.TriggerOrigin = &to
+	}
+	var turnCopy *Turn
+	if turnIdx >= 0 && turnIdx < len(td.Turns) {
+		t := cloneTurn(td.Turns[turnIdx])
+		turnCopy = &t
+	}
+	queue := make([]QueuedMessage, len(td.Queue))
+	for i, q := range td.Queue {
+		q.Attachments = normalizeAttachmentRefs(q.Attachments)
+		queue[i] = q
+	}
+	pending := cloneSlice(td.PendingApprovals)
+	if pending == nil {
+		pending = []PendingApproval{}
+	}
+	return normalizeCompactMutation(CompactMutationResponse{
+		Summary:          sum,
+		Turn:             turnCopy,
+		Queue:            queue,
+		PendingApprovals: pending,
 	})
 }
 

@@ -213,9 +213,27 @@
 		| { kind: 'steps'; id: string; steps: ToolStep[] }
 		| { kind: 'text'; id: string; text: string };
 
+	const turnSegmentsCache = new WeakMap<
+		Turn,
+		{ stepsLen: number; blocksLen: number; mdLen: number; segments: TurnSegment[] }
+	>();
+
 	function buildTurnSegments(turn: Turn): TurnSegment[] {
 		const steps = Array.isArray(turn.steps) ? turn.steps : [];
 		const blocks = Array.isArray(turn.blocks) ? turn.blocks : [];
+		const mdLen = turn.assistant_md?.length ?? 0;
+
+		if (!turn.streaming) {
+			const cached = turnSegmentsCache.get(turn);
+			if (
+				cached &&
+				cached.stepsLen === steps.length &&
+				cached.blocksLen === blocks.length &&
+				cached.mdLen === mdLen
+			) {
+				return cached.segments;
+			}
+		}
 
 		if (blocks.length === 0) {
 			const out: TurnSegment[] = [];
@@ -224,6 +242,14 @@
 			}
 			if (hasRealAssistantReply(turn)) {
 				out.push({ kind: 'text', id: `${turn.id}-text`, text: turn.assistant_md });
+			}
+			if (!turn.streaming) {
+				turnSegmentsCache.set(turn, {
+					stepsLen: steps.length,
+					blocksLen: blocks.length,
+					mdLen,
+					segments: out
+				});
 			}
 			return out;
 		}
@@ -284,6 +310,14 @@
 
 		if (segments.length === 0 && hasRealAssistantReply(turn)) {
 			segments.push({ kind: 'text', id: `${turn.id}-fallback`, text: turn.assistant_md });
+		}
+		if (!turn.streaming) {
+			turnSegmentsCache.set(turn, {
+				stepsLen: steps.length,
+				blocksLen: blocks.length,
+				mdLen,
+				segments
+			});
 		}
 		return segments;
 	}
@@ -1303,13 +1337,12 @@
 					{@const suppressSystemNote = Boolean(
 						turn.system_note && prevTurn?.approval && prevTurn.approval.status !== 'pending'
 					)}
-					{@const turnSteps = Array.isArray(turn.steps) ? turn.steps : []}
-					{@const turnSegments = buildTurnSegments(turn)}
-					{@const turnFileChanges = buildTurnFileChanges(turn)}
-					{@const showReply = hasRealAssistantReply(turn)}
 					{@const isTurnActive = Boolean(
 						turn.streaming || (turnIdx === turns.length - 1 && thread?.status === 'working')
 					)}
+					{@const turnSegments = buildTurnSegments(turn)}
+					{@const turnFileChanges = isTurnActive ? [] : buildTurnFileChanges(turn)}
+					{@const showReply = hasRealAssistantReply(turn)}
 					{@const turnPausedForApproval = Boolean(
 						turn.approval?.status === 'pending' ||
 							(turnIdx === turns.length - 1 &&
@@ -1531,11 +1564,13 @@
 							</div>
 						{/if}
 
-						{#each turnSegments as seg (seg.id)}
+						{#each turnSegments as seg, segIdx (seg.id)}
 							{#if seg.kind === 'steps'}
 								<WorkLogFold
 									steps={seg.steps}
-									streaming={isTurnActive && seg.steps.some((s) => s.status === 'running')}
+									streaming={isTurnActive &&
+										(segIdx === turnSegments.length - 1 ||
+											seg.steps.some((s) => s.status === 'running'))}
 									paused={turnPausedForApproval}
 									durationMs={turnSegments.length === 1 ? turn.duration_ms : undefined}
 								/>
@@ -1545,7 +1580,7 @@
 							{/if}
 						{/each}
 
-						{#if isTurnActive && !turnPausedForApproval && !turnSteps.some((s) => s.status === 'running') && !showReply}
+						{#if isTurnActive && !turnPausedForApproval && turnSegments.length === 0 && !showReply}
 							<div class="stream-wait">
 								<span class="ws-work-bars" aria-hidden="true">
 									<span></span><span></span><span></span>
