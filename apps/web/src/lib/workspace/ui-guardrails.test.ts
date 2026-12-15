@@ -271,4 +271,21 @@ describe('Workspace UI guardrails', () => {
 			'Workspace selection, tab, radio, checkbox, option, and badge states must use monochrome tokens (--ws-invert-bg/--ws-invert-ink, --ws-selected-row-bg, --ws-seg-thumb-bg, --ws-approval-chip-*). Reserve --ws-accent for links, working indicators, and keyboard focus (DECISIONS I-2346).'
 		).toEqual([]);
 	});
+
+	it('forbids status dots on healthy running machines (.ws-dot-ok)', () => {
+		const violations: string[] = [];
+
+		for (const file of files) {
+			const rel = relative(WORKSPACE_ROOT, file);
+			const src = readFileSync(file, 'utf8');
+			if (/\bws-dot-ok\b/.test(src)) {
+				violations.push(rel);
+			}
+		}
+
+		expect(
+			violations,
+			'Healthy running machines are the quiet baseline state and must not render .ws-dot-ok status dots; reserve indicators for non-running/abnormal states (frozen, paused, stopped, error, transitional).'
+		).toEqual([]);
+	});
 });

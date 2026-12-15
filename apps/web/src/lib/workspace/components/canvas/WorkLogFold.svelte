@@ -25,6 +25,8 @@
 	} = $props();
 
 	let safeSteps = $derived(Array.isArray(steps) ? steps : []);
+	let subagentSteps = $derived(safeSteps.filter((s) => s.kind === 'subagent'));
+	let nonSubagentSteps = $derived(safeSteps.filter((s) => s.kind !== 'subagent'));
 	// Keep multi-step wrapper stable during streaming so Step 1 -> Step 2 never swaps DOM.
 	let isSingle = $derived(safeSteps.length === 1 && !streaming && !paused);
 
@@ -41,6 +43,14 @@
 		manualOpen !== null
 			? manualOpen
 			: streaming || paused || (workspaceStore.alwaysExpandThinking && hasThinking)
+	);
+	// When a turn with subagents collapses, collapse everything else while keeping subagent rows visible.
+	let showPinnedSubagents = $derived(!isExpanded && subagentSteps.length > 0);
+	let visibleSteps = $derived(
+		isExpanded ? safeSteps : showPinnedSubagents ? subagentSteps : []
+	);
+	let showFoldHead = $derived(
+		!isSingle && (streaming || paused || nonSubagentSteps.length > 0 || subagentSteps.length === 0)
 	);
 
 	function handleCardScroll(): void {
@@ -469,7 +479,8 @@
 	}
 
 	let groupSummary = $derived.by<GroupSummary>(() => {
-		const list = safeSteps;
+		const collapsedOthersOnly = showPinnedSubagents && nonSubagentSteps.length > 0;
+		const list = collapsedOthersOnly ? nonSubagentSteps : safeSteps;
 		let deltaAdd = 0;
 		let deltaDel = 0;
 		let failCount = 0;
@@ -516,7 +527,10 @@
 
 		const allThink = list.length > 0 && list.every((s) => s.kind === 'think');
 		if (allThink) {
-			const dur = formatDuration(totalStepMs);
+			const durMs = collapsedOthersOnly
+				? list.reduce((acc, s) => acc + (s.duration_ms ?? 0), 0)
+				: totalStepMs;
+			const dur = formatDuration(durMs);
 			return {
 				verb: 'Thought',
 				primary: '',
@@ -1022,48 +1036,50 @@
 		{#if isSingle}
 			{@render renderStepItem(safeSteps[0], false, true)}
 		{:else}
-			<button
-				type="button"
-				class="worklog-head ws-interactive"
-				class:is-live={streaming && !paused}
-				aria-expanded={isExpanded}
-				onclick={toggleFold}
-			>
-				<span class="worklog-verb" class:ws-text-shimmer={groupSummary.shimmer}>
-					{groupSummary.verb}
-				</span>
-				{#if groupSummary.primary}
-					<span
-						class="worklog-primary"
-						class:ws-mono={groupSummary.isFilePrimary}
-						class:is-file={groupSummary.isFilePrimary}
-					>
-						{groupSummary.primary}
+			{#if showFoldHead}
+				<button
+					type="button"
+					class="worklog-head ws-interactive"
+					class:is-live={streaming && !paused}
+					aria-expanded={isExpanded}
+					onclick={toggleFold}
+				>
+					<span class="worklog-verb" class:ws-text-shimmer={groupSummary.shimmer}>
+						{groupSummary.verb}
 					</span>
-				{/if}
-				<span class="worklog-meta">
-					{#if groupSummary.deltaAdd > 0 || groupSummary.deltaDel > 0}
-						<span class="step-delta ws-mono ws-tabular">
-							{#if groupSummary.deltaAdd > 0}
-								<span class="delta-add">+{groupSummary.deltaAdd}</span>
-							{/if}
-							{#if groupSummary.deltaDel > 0}
-								<span class="delta-del">-{groupSummary.deltaDel}</span>
-							{/if}
+					{#if groupSummary.primary}
+						<span
+							class="worklog-primary"
+							class:ws-mono={groupSummary.isFilePrimary}
+							class:is-file={groupSummary.isFilePrimary}
+						>
+							{groupSummary.primary}
 						</span>
 					{/if}
-					{#if groupSummary.tail}
-						<span class="worklog-tail ws-tabular" class:is-err={groupSummary.hasError}>
-							{groupSummary.tail}
+					<span class="worklog-meta">
+						{#if groupSummary.deltaAdd > 0 || groupSummary.deltaDel > 0}
+							<span class="step-delta ws-mono ws-tabular">
+								{#if groupSummary.deltaAdd > 0}
+									<span class="delta-add">+{groupSummary.deltaAdd}</span>
+								{/if}
+								{#if groupSummary.deltaDel > 0}
+									<span class="delta-del">-{groupSummary.deltaDel}</span>
+								{/if}
+							</span>
+						{/if}
+						{#if groupSummary.tail}
+							<span class="worklog-tail ws-tabular" class:is-err={groupSummary.hasError}>
+								{groupSummary.tail}
+							</span>
+						{/if}
+						<span class="worklog-chev" aria-hidden="true">
+							<Icons name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
 						</span>
-					{/if}
-					<span class="worklog-chev" aria-hidden="true">
-						<Icons name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
 					</span>
-				</span>
-			</button>
+				</button>
+			{/if}
 
-			{#if isExpanded}
+			{#if visibleSteps.length > 0}
 				<div
 					class="worklog-card"
 					class:is-live={streaming && !paused}
@@ -1072,7 +1088,7 @@
 					bind:this={cardEl}
 					onscroll={handleCardScroll}
 				>
-					{#each safeSteps as step (step.id)}
+					{#each visibleSteps as step (step.id)}
 						{@render renderStepItem(step, false, false)}
 					{/each}
 				</div>

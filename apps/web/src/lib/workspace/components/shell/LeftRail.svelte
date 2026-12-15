@@ -1572,21 +1572,21 @@
 			}}
 			onclick={() => handleMachineHeaderClick(machine, mSlice.totalCount)}
 		>
-			<span class="rail-machine-glyph" aria-hidden="true">
-				{#if frozen || stateTag === 'Thawing'}
-					<span class="rail-ice"><Snowflake size={12} /></span>
-				{:else if paused || stateTag === 'Waking'}
-					<span class="ws-dot-paused"></span>
-				{:else if stopped}
-					<span class="ws-dot-stopped"></span>
-				{:else if machine.state === 'error'}
-					<span class="ws-dot-err"></span>
-				{:else if machine.state === 'running'}
-					<span class="ws-dot-ok"></span>
-				{:else}
-					<span class="ws-arc-spinner"></span>
-				{/if}
-			</span>
+			{#if frozen || stateTag === 'Thawing' || paused || stateTag === 'Waking' || stopped || machine.state === 'error' || machine.state !== 'running'}
+				<span class="rail-machine-glyph" aria-hidden="true">
+					{#if frozen || stateTag === 'Thawing'}
+						<span class="rail-ice"><Snowflake size={12} /></span>
+					{:else if paused || stateTag === 'Waking'}
+						<span class="ws-dot-paused"></span>
+					{:else if stopped}
+						<span class="ws-dot-stopped"></span>
+					{:else if machine.state === 'error'}
+						<span class="ws-dot-err"></span>
+					{:else}
+						<span class="ws-arc-spinner"></span>
+					{/if}
+				</span>
+			{/if}
 
 			<span class="rail-machine-name" class:is-muted={frozen || paused || stopped}>
 				{machine.slug}

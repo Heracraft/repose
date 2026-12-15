@@ -2,7 +2,6 @@
 	import type { Snippet } from 'svelte';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
-	import type { MachineInspectorTab } from '$lib/workspace/types';
 	import LeftRail from './LeftRail.svelte';
 	import TopHeader from './TopHeader.svelte';
 	import DiagramLightbox from './DiagramLightbox.svelte';
@@ -24,9 +23,6 @@
 	let isDrawerRail = $derived(!mobileQuery.current && tabletQuery.current);
 
 	let workspaceAreaEl = $state<HTMLDivElement | null>(null);
-	let mobTabsEl = $state<HTMLDivElement | null>(null);
-	let mobTabsFadeLeft = $state(false);
-	let mobTabsFadeRight = $state(false);
 	let draggingRail = $state(false);
 	let draggingInspector = $state(false);
 
@@ -45,63 +41,11 @@
 					: 'chat'
 	);
 
-	function updateMobTabsFade(): void {
-		const el = mobTabsEl;
-		if (!el) {
-			mobTabsFadeLeft = false;
-			mobTabsFadeRight = false;
-			return;
-		}
-		const maxScroll = el.scrollWidth - el.clientWidth;
-		mobTabsFadeLeft = maxScroll > 2 && el.scrollLeft > 2;
-		mobTabsFadeRight = maxScroll > 2 && el.scrollLeft < maxScroll - 2;
-	}
-
-	$effect(() => {
-		if (!isMobile || mobileView !== 'project') {
-			mobTabsFadeLeft = false;
-			mobTabsFadeRight = false;
-			return;
-		}
-		const el = mobTabsEl;
-		if (!el) return;
-		const raf = requestAnimationFrame(updateMobTabsFade);
-		if (typeof ResizeObserver === 'undefined') {
-			return () => cancelAnimationFrame(raf);
-		}
-		const ro = new ResizeObserver(updateMobTabsFade);
-		ro.observe(el);
-		return () => {
-			cancelAnimationFrame(raf);
-			ro.disconnect();
-		};
-	});
-
 	let inspectorWidthStyle = $derived.by(() => {
 		if (isInspectorFull) return undefined;
 		if (isMachineInspector) return `${workspaceStore.machineInspectorWidthPx}px`;
 		return `min(${workspaceStore.inspectorWidthPct}vw, calc(100% - 360px))`;
 	});
-
-	let pendingAccessCount = $derived(
-		workspaceStore.governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
-			workspaceStore.activeMachine?.pending_approvals ??
-			0
-	);
-
-	const MACHINE_TABS: readonly { id: MachineInspectorTab; label: string }[] = [
-		{ id: 'overview', label: 'Overview' },
-		{ id: 'access', label: 'Access' }
-	];
-	let isSecondaryMachineTab = $derived(
-		workspaceStore.machineInspectorTab === 'snapshots' ||
-			workspaceStore.machineInspectorTab === 'automations'
-	);
-
-	function setMobileMachineTab(tab: MachineInspectorTab): void {
-		workspaceStore.machineInspectorTab = tab;
-		workspaceStore.openInspector('machine');
-	}
 
 	function startRailResize(e: PointerEvent): void {
 		e.preventDefault();
@@ -215,34 +159,6 @@
 						</div>
 					{:else if mobileView === 'project'}
 						<div class="ws-mob-pane">
-							{#if !isSecondaryMachineTab}
-								<div
-									bind:this={mobTabsEl}
-									class="ws-mob-tabs"
-									class:has-fade-left={mobTabsFadeLeft}
-									class:has-fade-right={mobTabsFadeRight}
-									role="tablist"
-									aria-label="Machine sections"
-									onscroll={updateMobTabsFade}
-								>
-									{#each MACHINE_TABS as tab (tab.id)}
-										{@const active = workspaceStore.machineInspectorTab === tab.id}
-										<button
-											type="button"
-											role="tab"
-											aria-selected={active}
-											class="ws-mob-tab ws-interactive"
-											class:is-active={active}
-											onclick={() => setMobileMachineTab(tab.id)}
-										>
-											<span>{tab.label}</span>
-											{#if tab.id === 'access' && pendingAccessCount > 0}
-												<span class="ws-mob-tab-badge ws-tabular">{pendingAccessCount}</span>
-											{/if}
-										</button>
-									{/each}
-								</div>
-							{/if}
 							<div class="ws-slot-fill">
 								<RightInspector showClose={false} />
 							</div>
@@ -444,107 +360,6 @@
 		min-height: 0;
 		min-width: 0;
 		overflow: hidden;
-	}
-
-	/* Mobile 2-Tab Underline Bar for Machine Inspector (Overview | Access) */
-	.ws-mob-tabs {
-		display: flex;
-		align-items: stretch;
-		justify-content: flex-start;
-		gap: 20px;
-		padding: 0 16px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-canvas-bg);
-		overflow-x: auto;
-		overscroll-behavior-x: contain;
-		scrollbar-width: none;
-		-webkit-overflow-scrolling: touch;
-		flex: none;
-	}
-	.ws-mob-tabs::-webkit-scrollbar {
-		display: none;
-	}
-	.ws-mob-tabs.has-fade-right {
-		mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
-		-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
-	}
-	.ws-mob-tabs.has-fade-left {
-		mask-image: linear-gradient(to right, transparent 0, #000 28px);
-		-webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px);
-	}
-	.ws-mob-tabs.has-fade-left.has-fade-right {
-		mask-image: linear-gradient(
-			to right,
-			transparent 0,
-			#000 28px,
-			#000 calc(100% - 28px),
-			transparent 100%
-		);
-		-webkit-mask-image: linear-gradient(
-			to right,
-			transparent 0,
-			#000 28px,
-			#000 calc(100% - 28px),
-			transparent 100%
-		);
-	}
-
-	.ws-mob-tab {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 4px;
-		flex: none;
-		min-height: 44px;
-		min-width: 0;
-		padding: 0 2px;
-		border: 0;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 13px;
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-		transition:
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	.ws-mob-tab:active {
-		transform: scale(0.97);
-	}
-
-	.ws-mob-tab.is-active {
-		color: var(--ws-ink);
-		font-weight: 600;
-	}
-
-	.ws-mob-tab.is-active::after {
-		content: '';
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: 0;
-		height: 2px;
-		border-radius: 2px 2px 0 0;
-		background: var(--ws-tab-active-underline, var(--ws-ink));
-	}
-
-	.ws-mob-tab-badge {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: 17px;
-		height: 17px;
-		padding: 0 5px;
-		border: 1px solid var(--ws-warn-border);
-		border-radius: var(--ws-radius-pill);
-		background: var(--ws-warn-bg);
-		color: var(--hk-warn);
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
-		line-height: 1;
 	}
 
 	.ws-slot-fill {

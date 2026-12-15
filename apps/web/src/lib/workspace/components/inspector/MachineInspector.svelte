@@ -747,30 +747,50 @@
 <section class="mi-root" aria-label="Machine settings">
 	{#if !isMobile}
 		<header class="mi-header">
-			<div class="mi-head-left">
-				{#if machine}
-					<span class="mi-status-glyph" class:is-frozen={isFrozen} aria-hidden="true">
-						{#if isFrozen}
-							<Snowflake size={12} />
-						{:else if isPaused}
-							<span class="ws-dot-paused"></span>
-						{:else if isStopped}
-							<span class="ws-dot-stopped"></span>
-						{:else if machine.state === 'error'}
-							<span class="ws-dot-err"></span>
-						{:else}
-							<span class="ws-dot-ok"></span>
+			{#if !machine}
+				<div class="mi-head-left">
+					<h2 class="mi-title">Machine</h2>
+				</div>
+			{:else if isSecondaryTab}
+				<div class="mi-head-left mi-head-subview">
+					<button
+						type="button"
+						class="mi-subview-back ws-interactive"
+						onclick={() => selectTab('overview')}
+					>
+						<Icons name="arrow-left" size={13} />
+						<span>Overview</span>
+					</button>
+					<span class="mi-subview-sep" aria-hidden="true">/</span>
+					<h2 class="mi-subview-title">{secondaryTabTitle}</h2>
+				</div>
+			{:else}
+				<div class="mi-head-tabs" role="tablist" aria-label="Machine sections">
+					<button
+						type="button"
+						role="tab"
+						class="mi-tab ws-interactive"
+						aria-selected={currentTab === 'overview'}
+						onclick={() => selectTab('overview')}
+					>
+						<span>Overview</span>
+					</button>
+					<button
+						type="button"
+						role="tab"
+						class="mi-tab ws-interactive"
+						aria-selected={currentTab === 'access'}
+						onclick={() => selectTab('access')}
+					>
+						<span>Access</span>
+						{#if pendingApprovals.length > 0}
+							<span class="mi-tab-badge is-warn ws-tabular">
+								{pendingApprovals.length}
+							</span>
 						{/if}
-					</span>
-				{/if}
-				<h2 class="mi-title">{machine?.name || 'Machine'}</h2>
-				{#if machine}
-					<span class="mi-status-sep" aria-hidden="true">·</span>
-					<span class="mi-status-text" class:is-err={machine.state === 'error'}>
-						{plainStatusLabel}
-					</span>
-				{/if}
-			</div>
+					</button>
+				</div>
+			{/if}
 
 			<div class="mi-head-right">
 				{#if onToggleFullWidth}
@@ -812,20 +832,24 @@
 			<div class="mi-overview-stack">
 				<div class="mi-state-summary">
 					<div class="mi-state-lead">
-						<span class="mi-status-glyph" class:is-frozen={isFrozen} aria-hidden="true">
-							{#if isFrozen}
-								<Snowflake size={12} />
-							{:else if isPaused}
-								<span class="ws-dot-paused"></span>
-							{:else if isStopped}
-								<span class="ws-dot-stopped"></span>
-							{:else if machine.state === 'error'}
-								<span class="ws-dot-err"></span>
-							{:else}
-								<span class="ws-dot-ok"></span>
-							{/if}
-						</span>
-						<span class="mi-state-label" class:is-err={machine.state === 'error'}>
+						{#if isFrozen || isPaused || isStopped || machine.state === 'error' || !isAwake}
+							<span class="mi-status-glyph" class:is-frozen={isFrozen} aria-hidden="true">
+								{#if isFrozen}
+									<Snowflake size={12} />
+								{:else if isPaused}
+									<span class="ws-dot-paused"></span>
+								{:else if isStopped}
+									<span class="ws-dot-stopped"></span>
+								{:else if machine.state === 'error'}
+									<span class="ws-dot-err"></span>
+								{:else}
+									<span class="ws-arc-spinner"></span>
+								{/if}
+							</span>
+						{/if}
+						<span class="mi-state-name">{machine.name}</span>
+						<span class="mi-status-sep" aria-hidden="true">·</span>
+						<span class="mi-status-text" class:is-err={machine.state === 'error'}>
 							{plainStatusLabel}
 						</span>
 					</div>
@@ -2091,47 +2115,6 @@
 			</section>
 		{/snippet}
 
-		{#if isSecondaryTab && !isMobile}
-			<div class="mi-subview-bar">
-				<button
-					type="button"
-					class="mi-subview-back ws-interactive"
-					onclick={() => selectTab('overview')}
-				>
-					<Icons name="arrow-left" size={13} />
-					<span>Overview</span>
-				</button>
-				<span class="mi-subview-sep" aria-hidden="true">/</span>
-				<span class="mi-subview-title">{secondaryTabTitle}</span>
-			</div>
-		{:else if !isMobile}
-			<div class="mi-tabs" role="tablist" aria-label="Machine sections">
-				<button
-					type="button"
-					role="tab"
-					class="mi-tab ws-interactive"
-					aria-selected={currentTab === 'overview'}
-					onclick={() => selectTab('overview')}
-				>
-					<span>Overview</span>
-				</button>
-				<button
-					type="button"
-					role="tab"
-					class="mi-tab ws-interactive"
-					aria-selected={currentTab === 'access'}
-					onclick={() => selectTab('access')}
-				>
-					<span>Access</span>
-					{#if pendingApprovals.length > 0}
-						<span class="mi-tab-badge is-warn ws-tabular">
-							{pendingApprovals.length}
-						</span>
-					{/if}
-				</button>
-			</div>
-		{/if}
-
 		{#if actionError}
 			<div class="mi-err-strip" role="alert">
 				<span>{actionError}</span>
@@ -2173,7 +2156,7 @@
 		background: var(--ws-rail-bg);
 	}
 
-	/* Continuous 48px unified header rail matching LeftRail and TopHeader */
+	/* Single 48px header rail matching LeftRail and TopHeader — inline tabs with zero nested header */
 	.mi-header {
 		display: flex;
 		align-items: center;
@@ -2194,6 +2177,26 @@
 		gap: 7px;
 		min-width: 0;
 		flex: 1 1 auto;
+	}
+
+	.mi-head-subview {
+		gap: 6px;
+		margin-left: -6px;
+	}
+
+	.mi-head-tabs {
+		display: flex;
+		align-items: stretch;
+		gap: 16px;
+		height: 100%;
+		min-width: 0;
+		flex: 1 1 auto;
+		overflow-x: auto;
+		overscroll-behavior-x: contain;
+		scrollbar-width: none;
+	}
+	.mi-head-tabs::-webkit-scrollbar {
+		display: none;
 	}
 
 	.mi-status-glyph {
@@ -2259,44 +2262,11 @@
 		color: var(--ws-ink);
 	}
 
-	/* Clean 36px underline tab bar */
-	.mi-tabs {
-		display: flex;
-		align-items: center;
-		gap: 12px;
-		height: 36px;
-		box-sizing: border-box;
-		flex: none;
-		padding: 0 16px;
-		background: var(--ws-rail-bg);
-		border-bottom: 1px solid var(--ws-hairline);
-		overflow-x: auto;
-		overscroll-behavior-x: contain;
-		scrollbar-width: none;
-	}
-	.mi-tabs::-webkit-scrollbar {
-		display: none;
-	}
-
-	/* Compact 36px sub-view breadcrumb header for secondary views (Snapshots / Automations / Agents) */
-	.mi-subview-bar {
-		display: flex;
-		align-items: center;
-		gap: 6px;
-		height: 36px;
-		box-sizing: border-box;
-		flex: none;
-		padding: 0 16px 0 10px;
-		background: var(--ws-rail-bg);
-		border-bottom: 1px solid var(--ws-hairline);
-		min-width: 0;
-	}
-
 	.mi-subview-back {
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
-		height: 26px;
+		height: 28px;
 		padding: 0 7px;
 		border: 0;
 		border-radius: var(--ws-radius-btn-sm, 6px);
@@ -2318,6 +2288,7 @@
 	}
 
 	.mi-subview-title {
+		margin: 0;
 		font-size: var(--ws-text-sm);
 		font-weight: 600;
 		color: var(--ws-ink);
@@ -2331,8 +2302,8 @@
 		position: relative;
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
-		height: 36px;
+		gap: 5px;
+		height: 100%;
 		padding: 0;
 		border: 0;
 		background: transparent;
@@ -2352,7 +2323,7 @@
 		position: absolute;
 		left: 0;
 		right: 0;
-		bottom: 0;
+		bottom: -1px;
 		height: 2px;
 		background: var(--ws-tab-active-underline, var(--ws-ink));
 	}
@@ -2480,18 +2451,17 @@
 	.mi-state-lead {
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
+		gap: 7px;
 		min-width: 0;
 	}
 
-	.mi-state-label {
+	.mi-state-name {
 		font-size: var(--ws-text-md);
 		font-weight: 600;
 		color: var(--ws-ink);
+		overflow: hidden;
+		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-	.mi-state-label.is-err {
-		color: var(--hk-err);
 	}
 
 	.mi-state-meta {
@@ -3718,18 +3688,6 @@
 
 		.mi-header {
 			display: none;
-		}
-
-		.mi-subview-bar {
-			height: 44px;
-			padding: 0 16px 0 8px;
-			background: var(--ws-canvas-bg);
-		}
-
-		.mi-subview-back {
-			min-height: 44px;
-			height: 44px;
-			padding: 0 8px;
 		}
 
 		.mi-prefs-trigger {

@@ -612,21 +612,21 @@
 {/snippet}
 
 {#snippet machineGlyph(m?: Machine)}
-	<span class="mob-m-glyph" aria-hidden="true">
-		{#if isFrozen(m)}
-			<span class="mob-m-ice"><Snowflake size={11} /></span>
-		{:else if isPaused(m)}
-			<span class="ws-dot-paused"></span>
-		{:else if isStopped(m)}
-			<span class="ws-dot-stopped"></span>
-		{:else if m?.state === 'error'}
-			<span class="ws-dot-err"></span>
-		{:else if m?.state === 'running'}
-			<span class="ws-dot-ok"></span>
-		{:else}
-			<span class="ws-arc-spinner"></span>
-		{/if}
-	</span>
+	{#if isFrozen(m) || isPaused(m) || isStopped(m) || m?.state === 'error' || (m && m.state !== 'running')}
+		<span class="mob-m-glyph" aria-hidden="true">
+			{#if isFrozen(m)}
+				<span class="mob-m-ice"><Snowflake size={11} /></span>
+			{:else if isPaused(m)}
+				<span class="ws-dot-paused"></span>
+			{:else if isStopped(m)}
+				<span class="ws-dot-stopped"></span>
+			{:else if m?.state === 'error'}
+				<span class="ws-dot-err"></span>
+			{:else}
+				<span class="ws-arc-spinner"></span>
+			{/if}
+		</span>
+	{/if}
 {/snippet}
 
 {#snippet threadStatusGlyph(thread: ThreadSummary)}

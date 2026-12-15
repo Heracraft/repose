@@ -149,21 +149,21 @@
 							}
 						}}
 					>
-						<span class="ps-glyph" aria-hidden="true">
-							{#if frozen}
-								<span class="ps-ice"><Snowflake size={14} /></span>
-							{:else if paused}
-								<span class="ws-dot-paused"></span>
-							{:else if m.state === 'stopped' || m.state === 'destroyed'}
-								<span class="ws-dot-stopped"></span>
-							{:else if m.state === 'error'}
-								<span class="ws-dot-err"></span>
-							{:else if m.state === 'running'}
-								<span class="ws-dot-ok"></span>
-							{:else}
-								<span class="ws-arc-spinner"></span>
-							{/if}
-						</span>
+						{#if frozen || paused || m.state !== 'running'}
+							<span class="ps-glyph" aria-hidden="true">
+								{#if frozen}
+									<span class="ps-ice"><Snowflake size={14} /></span>
+								{:else if paused}
+									<span class="ws-dot-paused"></span>
+								{:else if m.state === 'stopped' || m.state === 'destroyed'}
+									<span class="ws-dot-stopped"></span>
+								{:else if m.state === 'error'}
+									<span class="ws-dot-err"></span>
+								{:else}
+									<span class="ws-arc-spinner"></span>
+								{/if}
+							</span>
+						{/if}
 						<div class="ps-info">
 							<span class="ps-slug ws-mono">{m.slug}</span>
 							<span class="ps-state" class:is-asleep={frozen} class:is-err={m.state === 'error'}>
@@ -251,21 +251,21 @@
 						}
 					}}
 				>
-					<span class="ps-glyph" aria-hidden="true">
-						{#if frozen}
-							<span class="ps-ice"><Snowflake size={12} /></span>
-						{:else if paused}
-							<span class="ws-dot-paused"></span>
-						{:else if m.state === 'stopped' || m.state === 'destroyed'}
-							<span class="ws-dot-stopped"></span>
-						{:else if m.state === 'error'}
-							<span class="ws-dot-err"></span>
-						{:else if m.state === 'running'}
-							<span class="ws-dot-ok"></span>
-						{:else}
-							<span class="ws-arc-spinner"></span>
-						{/if}
-					</span>
+					{#if frozen || paused || m.state !== 'running'}
+						<span class="ps-glyph" aria-hidden="true">
+							{#if frozen}
+								<span class="ps-ice"><Snowflake size={12} /></span>
+							{:else if paused}
+								<span class="ws-dot-paused"></span>
+							{:else if m.state === 'stopped' || m.state === 'destroyed'}
+								<span class="ws-dot-stopped"></span>
+							{:else if m.state === 'error'}
+								<span class="ws-dot-err"></span>
+							{:else}
+								<span class="ws-arc-spinner"></span>
+							{/if}
+						</span>
+					{/if}
 					<span class="ps-slug ws-mono">{m.slug}</span>
 					<span class="ps-state" class:is-asleep={frozen} class:is-err={m.state === 'error'}>
 						<span>{stateLabel(m)}</span>

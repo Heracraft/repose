@@ -429,6 +429,28 @@
 						onchange={(mode) => setMobilePreviewMode(mode)}
 					/>
 				</div>
+			{:else if mobileView === 'project' && !isSecondaryMachineTab}
+				<div class="mob-detail-center mob-detail-center--seg">
+					<SegmentedControl
+						options={[
+							{ value: 'overview', label: 'Overview' },
+							{
+								value: 'access',
+								label: 'Access',
+								badge: pendingMachineCount > 0 ? pendingMachineCount : null
+							}
+						]}
+						value={workspaceStore.machineInspectorTab === 'access' ? 'access' : 'overview'}
+						ariaLabel="Machine sections"
+						role="tablist"
+						size="sm"
+						equalWidth={true}
+						onchange={(tab) => {
+							workspaceStore.machineInspectorTab = tab;
+							workspaceStore.openInspector('machine');
+						}}
+					/>
+				</div>
 			{:else}
 				<div class="mob-detail-center">
 					<h1 class="mob-detail-title" title={mobileDetailTitle}>{mobileDetailTitle}</h1>
@@ -453,8 +475,6 @@
 								<span class="ws-dot-stopped"></span>
 							{:else if isError}
 								<span class="ws-dot-err"></span>
-							{:else if machine.state === 'running'}
-								<span class="ws-dot-ok"></span>
 							{:else if isMachineTransitional(machine)}
 								<span class="ws-arc-spinner"></span>
 							{/if}
@@ -734,8 +754,6 @@
 							<span class="ws-dot-stopped"></span>
 						{:else if isError}
 							<span class="ws-dot-err"></span>
-						{:else if machine.state === 'running'}
-							<span class="ws-dot-ok"></span>
 						{:else if isMachineTransitional(machine)}
 							<span class="ws-arc-spinner"></span>
 						{/if}

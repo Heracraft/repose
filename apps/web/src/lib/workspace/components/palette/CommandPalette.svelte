@@ -18,7 +18,7 @@
 		meta?: string;
 		keywords?: string;
 		shortcut?: string;
-		tone?: 'warn' | 'ice' | 'on' | 'paused' | 'stopped' | 'busy' | 'idle' | 'err' | 'none';
+		tone?: 'warn' | 'ice' | 'paused' | 'stopped' | 'busy' | 'idle' | 'err' | 'none';
 		icon?: IconName;
 		searchOnly?: boolean;
 		isMachineWake?: boolean;
@@ -201,8 +201,9 @@
 							: m.state === 'error'
 								? 'err'
 								: m.state === 'running'
-									? 'on'
+									? 'none'
 									: 'paused',
+				icon: !isFrozen && !isPaused && !isStopped && m.state === 'running' ? 'cpu' : undefined,
 				searchOnly: isStopped,
 				run: () => workspaceStore.selectMachine(m.slug)
 			});
@@ -504,10 +505,11 @@
 				tone: isBroken
 					? 'err'
 					: c.status === 'live' || c.standing
-						? 'on'
+						? 'none'
 						: c.status === 'pending'
 							? 'warn'
 							: 'idle',
+				icon: !isBroken && (c.status === 'live' || c.standing) ? 'shield' : undefined,
 				searchOnly: true,
 				run: () => openMachineTab('access')
 			});
@@ -892,8 +894,6 @@
 												<span class="ws-dot-warn"></span>
 											{:else if item.tone === 'err'}
 												<span class="ws-dot-err"></span>
-											{:else if item.tone === 'on'}
-												<span class="ws-dot-ok"></span>
 											{:else if item.tone === 'paused'}
 												<span class="ws-dot-paused"></span>
 											{:else if item.tone === 'stopped'}

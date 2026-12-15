@@ -38,7 +38,6 @@
 	import PeerSendCard from './PeerSendCard.svelte';
 	import PeerWaitCard from './PeerWaitCard.svelte';
 	import RewindDialog from './RewindDialog.svelte';
-	import SubagentActivityStrip from './SubagentActivityStrip.svelte';
 	import TriggerOriginCard from './TriggerOriginCard.svelte';
 	import WorkLogFold from './WorkLogFold.svelte';
 
@@ -1571,8 +1570,6 @@
 								{/if}
 							</div>
 						{/if}
-
-						<SubagentActivityStrip {turn} active={isTurnActive} />
 
 						{#each turnSegments as seg, segIdx (seg.id)}
 							{#if seg.kind === 'steps'}

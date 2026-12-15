@@ -1614,22 +1614,13 @@ body:has(.ws-root) [data-sonner-toaster] [data-sonner-toast][data-styled='true']
 	animation-delay: 320ms;
 }
 
-/* Static semantic dots — strictly non-animated, reserved for exceptions & explicit state. */
+/* Static semantic dots — strictly non-animated, reserved for exceptions & non-running state. */
 .ws-root .ws-dot-warn {
 	display: inline-block;
 	width: 6px;
 	height: 6px;
 	border-radius: 999px;
 	background: var(--hk-warn-dot);
-	flex: none;
-}
-
-.ws-root .ws-dot-ok {
-	display: inline-block;
-	width: 7px;
-	height: 7px;
-	border-radius: 999px;
-	background: var(--ws-ink);
 	flex: none;
 }
 
