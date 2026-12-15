@@ -269,13 +269,16 @@ export function extractMarkdownHeadings(md: string): MarkdownHeading[] {
 	let fenceLen = 0;
 
 	for (const line of lines) {
-		const fenceMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+		const fenceMatch = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
 		if (fenceMatch) {
 			const marker = fenceMatch[1];
+			const rest = fenceMatch[2] ?? '';
 			if (!fenceChar) {
-				fenceChar = marker[0];
-				fenceLen = marker.length;
-			} else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+				if (marker[0] !== '`' || !rest.includes('`')) {
+					fenceChar = marker[0];
+					fenceLen = marker.length;
+				}
+			} else if (marker[0] === fenceChar && marker.length >= fenceLen && rest.trim() === '') {
 				fenceChar = null;
 				fenceLen = 0;
 			}
@@ -481,6 +484,27 @@ export function resolveRelativeFsPath(currentFilePath: string, href: string): st
 	const baseDir = slashIdx > 0 ? curClean.slice(0, slashIdx) : slashIdx === 0 ? '/' : '';
 
 	const combined = baseDir ? (baseDir === '/' ? `/${target}` : `${baseDir}/${target}`) : target;
+	return normalizePosixPath(combined);
+}
+
+/**
+ * Resolves a relative link (`./foo.md`, `../bar.png`, `sub/a.ts`) against a
+ * directory path (such as a thread's worktree root), normalizing `.` and `..`.
+ */
+export function resolveRelativeFsDirPath(baseDir: string, href: string): string {
+	const raw = (href ?? '').trim();
+	if (!raw) return baseDir;
+
+	const parsed = parseFileHref(raw);
+	const target = parsed.path;
+	if (!target) return baseDir;
+
+	if (target.startsWith('/') || target === '~' || target.startsWith('~/')) {
+		return normalizePosixPath(target);
+	}
+
+	const dirClean = baseDir.replace(/\/+$/, '');
+	const combined = dirClean ? (dirClean === '/' ? `/${target}` : `${dirClean}/${target}`) : target;
 	return normalizePosixPath(combined);
 }
 

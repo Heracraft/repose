@@ -137,11 +137,19 @@ func (s *Service) grantView(g *grant) GrantView {
 	return v
 }
 
+// azureRelayRequiredMsg is returned when an agent or user asks for a narrow
+// Azure scope on a machine whose base image or host does not yet relay Azure
+// through the connector proxy (DECISIONS I-2338).
+const azureRelayRequiredMsg = "Narrow Azure scopes need a newer machine base image and connector proxy relay. Update the machine base or use viewer or editor."
+
 // ready reports whether a live grant's credential is made.
 func (s *Service) ready(g *grant) bool {
 	def := cn.Lookup(g.Kind)
 	if def == nil {
 		return false
+	}
+	if g.Kind == cn.KindAzure {
+		return len(g.SealedChild) > 0 || g.Pending == nil
 	}
 	if def.Relayed {
 		return len(g.SealedChild) > 0
@@ -200,6 +208,9 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 		in.Scope = firstReadyScope(def, r.Inputs)
 	}
 	if !def.ScopeUsable(in.Scope, r.Inputs) {
+		if why := def.NarrowProblem(in.Scope); why != "" {
+			return nil, refuse(http.StatusBadRequest, "invalid", why)
+		}
 		return nil, refuse(http.StatusBadRequest, "invalid", "The "+r.Name+" connector has no "+in.Scope+" scope set up.")
 	}
 	in.Scope = def.CanonicalScope(in.Scope)
@@ -221,6 +232,9 @@ func (s *Service) Issue(ctx context.Context, in IssueInput) (*GrantView, error) 
 	}
 	if gid == nil || state != "running" {
 		return nil, refuse(http.StatusConflict, "not_running", "The machine is not running. Start it, then grant.")
+	}
+	if r.Kind == cn.KindAzure && def.IsNarrow(in.Scope) && !s.projectAzureRelays(ctx, in.ProjectID) {
+		return nil, refuse(http.StatusConflict, "base_too_old", azureRelayRequiredMsg)
 	}
 	guestID = *gid
 	ok, err := s.allowed(ctx, s.Pool, r.ID, in.ProjectID, in.UserID)
@@ -353,6 +367,16 @@ func (s *Service) makeCredential(ctx context.Context, g *grant) {
 		if g.Kind == cn.KindAWS {
 			s.makeAWSCredential(ctx, g)
 			return
+		}
+		if g.Kind == cn.KindAzure {
+			if s.projectAzureRelays(ctx, g.ProjectID) {
+				s.makeAzureCredential(ctx, g)
+				return
+			}
+			if def.IsNarrow(g.Scope) {
+				s.setPending(ctx, g, "base_too_old")
+				return
+			}
 		}
 		if s.Issuer == nil {
 			s.setPending(ctx, g, "issuer_unavailable")

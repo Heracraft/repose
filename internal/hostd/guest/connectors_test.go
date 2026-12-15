@@ -148,8 +148,8 @@ func TestConnectorListenersRebindBeforeHello(t *testing.T) {
 func TestHostWithoutForwardSaysNothing(t *testing.T) {
 	h := newHarness(t, nil)
 	f := h.m.Hello().Features
-	if slices.Contains(f, connectors.FeatureForward) || slices.Contains(f, "github_relay") || !slices.Contains(f, connectors.FeatureGuest) {
-		t.Fatalf("Hello.features %v: want connectors and no connector_forward", f)
+	if slices.Contains(f, connectors.FeatureForward) || slices.Contains(f, "github_relay") || !slices.Contains(f, connectors.FeatureGuest) || !slices.Contains(f, connectors.FeatureWideProducts) {
+		t.Fatalf("Hello.features %v: want connectors + connector_products_128 and no connector_forward", f)
 	}
 }
 

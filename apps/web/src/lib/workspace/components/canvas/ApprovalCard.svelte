@@ -11,6 +11,7 @@
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { ApprovalDecision, PendingApproval } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
+	import QuestionCard from './QuestionCard.svelte';
 
 	let {
 		approval,
@@ -352,7 +353,9 @@
 	});
 </script>
 
-{#if approval.status !== 'pending'}
+{#if approval.kind === 'questionnaire'}
+	<QuestionCard {approval} {showShortcuts} {showMachine} />
+{:else if approval.status !== 'pending'}
 	<div
 		class="approval-settled"
 		class:is-granted={approval.status === 'granted'}
@@ -1156,12 +1159,17 @@
 			grid-auto-flow: column;
 			grid-auto-columns: minmax(0, 1fr);
 			width: 100%;
+			overflow: visible;
 		}
 		.dur-btn {
-			min-height: 44px;
-			min-width: 44px;
-			height: 44px;
-			padding: 0 12px;
+			position: relative;
+			height: 28px;
+			padding: 0 10px;
+		}
+		.dur-btn::after {
+			content: '';
+			position: absolute;
+			inset: -8px 0;
 		}
 		.action-btns {
 			display: flex;

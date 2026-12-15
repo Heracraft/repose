@@ -47,8 +47,13 @@ type View struct {
 	// AutoExtend: an agent's ask for more time on its machine's live
 	// grant, at the same scope and up to 24 hours, is granted without
 	// asking, and the owner is told (I-2050).
-	AutoExtend bool      `json:"auto_extend"`
-	CreatedAt  time.Time `json:"created_at"`
+	AutoExtend bool `json:"auto_extend"`
+	// AutoRead: an agent's ask for a safe read-only narrow scope is
+	// granted immediately without waking the owner (I-2344).
+	AutoRead bool `json:"auto_read"`
+	// HasNarrow: the kind accepts narrow scopes, so AutoRead applies.
+	HasNarrow bool      `json:"has_narrow,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // ScopeView is one scope and whether the connector has what it needs.
@@ -63,7 +68,7 @@ type ScopeView struct {
 func (s *Service) view(ctx context.Context, r *row) (*View, error) {
 	def := cn.Lookup(r.Kind)
 	v := &View{ID: r.ID.String(), Name: r.Name, Kind: string(r.Kind), Inputs: r.Inputs, HasToken: len(r.Sealed) > 0,
-		Status: r.Status, StatusAt: r.StatusAt, CheckedAt: r.CheckedAt, EnvDefault: r.EnvDefault, CreatedAt: r.CreatedAt, MCPOff: r.MCPOff, AutoExtend: r.AutoExtend,
+		Status: r.Status, StatusAt: r.StatusAt, CheckedAt: r.CheckedAt, EnvDefault: r.EnvDefault, CreatedAt: r.CreatedAt, MCPOff: r.MCPOff, AutoExtend: r.AutoExtend, AutoRead: r.AutoRead,
 		Projects: []string{}, Standing: []Standing{}, Scopes: []ScopeView{}, Tools: []string{}}
 	if r.StatusReason != nil {
 		v.StatusReason = *r.StatusReason
@@ -125,6 +130,7 @@ func (s *Service) view(ctx context.Context, r *row) (*View, error) {
 	rows.Close()
 	if def != nil {
 		v.HasEnv = len(def.Env) > 0
+		v.HasNarrow = def.HasNarrow()
 		v.Next = nextStep(def, r)
 	}
 	if r.Kind == cn.KindGitHub {
@@ -180,7 +186,7 @@ func Kinds() []KindView {
 	var out []KindView
 	for _, k := range cn.Built() {
 		d := cn.Lookup(k)
-		kv := KindView{Kind: string(k), Title: d.Title, Method: string(d.Method), HasToken: d.HasParent, Warning: d.Warning, Steps: d.Steps}
+		kv := KindView{Kind: string(k), Title: d.Title, Method: string(d.Method), HasToken: d.HasParent, HasNarrow: d.HasNarrow(), Warning: d.Warning, Steps: d.Steps}
 		for _, in := range d.Inputs {
 			kv.Inputs = append(kv.Inputs, InputView{Name: in.Name, Label: in.Label, Required: in.Required, Kind: in.Kind, Scope: in.Scope, Default: in.Default, Auto: in.Auto})
 		}
@@ -194,14 +200,15 @@ func Kinds() []KindView {
 
 // KindView is one kind for the dashboard.
 type KindView struct {
-	Kind     string      `json:"kind"`
-	Title    string      `json:"title"`
-	Method   string      `json:"method"`
-	HasToken bool        `json:"has_token"`
-	Inputs   []InputView `json:"inputs"`
-	Scopes   []ScopeView `json:"scopes"`
-	Warning  string      `json:"warning,omitempty"`
-	Steps    []string    `json:"steps"`
+	Kind      string      `json:"kind"`
+	Title     string      `json:"title"`
+	Method    string      `json:"method"`
+	HasToken  bool        `json:"has_token"`
+	HasNarrow bool        `json:"has_narrow,omitempty"`
+	Inputs    []InputView `json:"inputs"`
+	Scopes    []ScopeView `json:"scopes"`
+	Warning   string      `json:"warning,omitempty"`
+	Steps     []string    `json:"steps"`
 }
 
 // InputView is one input of a connect form.

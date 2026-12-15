@@ -41,6 +41,7 @@
 	} from '$lib/workspace/types';
 	import AgentBrandIcon from '../shell/AgentBrandIcon.svelte';
 	import Icons from '../shell/Icons.svelte';
+	import SegmentedControl from '../shell/SegmentedControl.svelte';
 	import ComposerContextStrip from './ComposerContextStrip.svelte';
 
 	let {
@@ -3240,37 +3241,33 @@
 						: (pickerEffortGroup?.defaultEffort ?? pickerEffortLevels[0])}
 				<div class="mob-ctrl-row">
 					<span class="mob-ctrl-label">Effort</span>
-					<div class="mob-seg-track" role="group" aria-label="Reasoning effort">
-						{#each pickerEffortLevels as lvl (lvl)}
-							<button
-								type="button"
-								class="mob-seg-btn ws-interactive"
-								class:is-selected={activeEff === lvl}
-								aria-pressed={activeEff === lvl}
-								onclick={() => void pickEffort(lvl)}
-							>
-								{formatPickerEffortLabel(lvl, pickerEffortGroup)}
-							</button>
-						{/each}
-					</div>
+					<SegmentedControl
+						options={pickerEffortLevels.map((lvl) => ({
+							value: lvl,
+							label: formatPickerEffortLabel(lvl, pickerEffortGroup)
+						}))}
+						value={activeEff}
+						ariaLabel="Reasoning effort"
+						role="group"
+						size="md"
+						onchange={(lvl) => void pickEffort(lvl)}
+					/>
 				</div>
 			{/if}
 
 			<div class="mob-ctrl-row">
 				<span class="mob-ctrl-label">Mode</span>
-				<div class="mob-seg-track" role="group" aria-label="Permissions mode">
-					{#each ACCESS_MODES as mode (mode.id)}
-						<button
-							type="button"
-							class="mob-seg-btn ws-interactive"
-							class:is-selected={mode.id === currentAccess}
-							aria-pressed={mode.id === currentAccess}
-							onclick={() => void pickAccess(mode.id)}
-						>
-							{mode.shortLabel}
-						</button>
-					{/each}
-				</div>
+				<SegmentedControl
+					options={ACCESS_MODES.map((mode) => ({
+						value: mode.id,
+						label: mode.shortLabel
+					}))}
+					value={currentAccess}
+					ariaLabel="Permissions mode"
+					role="group"
+					size="md"
+					onchange={(id) => void pickAccess(id)}
+				/>
 			</div>
 
 			{#if sortedWorktrees.length > 1}
@@ -5150,16 +5147,6 @@
 		flex: none;
 	}
 
-	.mob-seg-track {
-		display: inline-flex;
-		align-items: center;
-		gap: 2px;
-		padding: 2px;
-		border-radius: 8px;
-		background: var(--ws-seg-track-bg);
-		flex: none;
-	}
-
 	.mob-branch-select-wrap {
 		position: relative;
 		display: inline-flex;
@@ -5211,39 +5198,6 @@
 		outline: none;
 		border-color: var(--ws-accent);
 		box-shadow: var(--ws-focus-ring);
-	}
-
-	.mob-seg-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 30px;
-		padding: 0 10px;
-		border: 0;
-		border-radius: 6px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 12.5px;
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-		flex: none;
-		transition:
-			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	.mob-seg-btn::after {
-		content: '';
-		position: absolute;
-		inset: -6px -1px;
-	}
-	.mob-seg-btn.is-selected {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		font-weight: 600;
-		box-shadow: var(--ws-seg-shadow);
 	}
 
 	/* Dark theme elevated active pills & whisper-tonal mobile model chip */

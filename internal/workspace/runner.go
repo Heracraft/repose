@@ -8,7 +8,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/heracraft/repose/internal/guestd/relay"
 )
 
 var (
@@ -32,6 +35,7 @@ type activeRun struct {
 type toolApprovalDecision struct {
 	Allow        bool
 	AllowSession bool
+	Answers      map[string]QuestionAnswer
 }
 
 type pendingToolApproval struct {
@@ -40,6 +44,8 @@ type pendingToolApproval struct {
 	turnID     string
 	decisionCh chan toolApprovalDecision
 }
+
+const maxResolvedToolApprovals = 128
 
 // ThreadRunner manages real local transcript integration, interactive thread
 // creation, message queueing/steering/cancellation, live SSE streaming, and
@@ -91,11 +97,14 @@ type ThreadRunner struct {
 	titleManual         map[string]bool                          // key: machine + "\x00" + threadID -> true when user explicitly named/renamed thread
 	titleNeedsRefine    map[string]bool                          // key: machine + "\x00" + threadID -> true when initial title requested post-turn refinement
 	titleGenInFlight    map[string]bool                          // key: machine + "\x00" + threadID -> deduplicates concurrent auto-title jobs
-	toolApprovals       map[string]*pendingToolApproval          // key: machine + "\x00" + approvalID
-	sessionAllowedTools map[string]map[string]bool               // key: machine + "\x00" + threadID -> toolName(lower) -> allowed
+	toolApprovals           map[string]*pendingToolApproval          // key: machine + "\x00" + approvalID
+	resolvedToolApprovals   map[string]PendingApproval               // bounded recent resolved mid-turn approvals for 409 idempotency
+	resolvedToolApprovalSeq []string                                 // insertion order for bounded eviction
+	sessionAllowedTools     map[string]map[string]bool               // key: machine + "\x00" + threadID -> toolName(lower) -> allowed
 	onTurnDone         func(machine, threadID, title string, dur time.Duration)
 	onApprovalNeeded   func(machine, threadID, kind, target string)
 	onCommandActivity  func()
+	relayBridge        atomic.Pointer[relayBridge]
 	checkpoints        *checkpointManager
 	checkpointWG       sync.WaitGroup
 	rewindingWorktrees map[string]bool   // canonical git top -> true while RevertFiles rewind is in flight
@@ -148,8 +157,9 @@ func NewThreadRunner(fleet *FleetManager, gov *GovernanceManager, scanner *Trans
 		titleManual:         make(map[string]bool),
 		titleNeedsRefine:    make(map[string]bool),
 		titleGenInFlight:    make(map[string]bool),
-		toolApprovals:       make(map[string]*pendingToolApproval),
-		sessionAllowedTools: make(map[string]map[string]bool),
+		toolApprovals:         make(map[string]*pendingToolApproval),
+		resolvedToolApprovals: make(map[string]PendingApproval),
+		sessionAllowedTools:   make(map[string]map[string]bool),
 		checkpoints:         newCheckpointManager(),
 		rewindingWorktrees:  make(map[string]bool),
 		activeTops:          make(map[string]string),
@@ -222,6 +232,62 @@ func (r *ThreadRunner) notifyCommandActivity() {
 	if fn != nil {
 		fn()
 	}
+}
+
+// SetRelayBridge attaches the local guestd relay bridge so thread lifecycle
+// changes, per-thread capability tokens, and subprocess PIDs sync cleanly.
+func (r *ThreadRunner) SetRelayBridge(b *relayBridge) {
+	r.relayBridge.Store(b)
+}
+
+func (r *ThreadRunner) getRelayBridge() *relayBridge {
+	if r == nil {
+		return nil
+	}
+	return r.relayBridge.Load()
+}
+
+func (r *ThreadRunner) triggerRelaySync() {
+	if b := r.getRelayBridge(); b != nil {
+		b.TriggerSync()
+	}
+}
+
+func (r *ThreadRunner) revokeRelayThread(machine, threadID string) {
+	if r == nil || !r.fleet.IsLocal(machine) {
+		return
+	}
+	if b := r.getRelayBridge(); b != nil {
+		b.RevokeThread(threadID)
+	}
+}
+
+func (r *ThreadRunner) notifyRelayTurn(machine, threadID, kind, state, summary string) {
+	if r == nil || !r.fleet.IsLocal(machine) {
+		return
+	}
+	if b := r.getRelayBridge(); b != nil {
+		b.NotifyTurnLifecycle(threadID, kind, state, summary)
+	}
+}
+
+func (r *ThreadRunner) sharedDaemonPIDs() []relay.WorkspaceDaemonPID {
+	if r == nil {
+		return nil
+	}
+	var out []relay.WorkspaceDaemonPID
+	add := func(agent AgentKind, pids []int) {
+		for _, pid := range pids {
+			if pid > 1 {
+				out = append(out, relay.WorkspaceDaemonPID{PID: pid, Agent: string(agent)})
+			}
+		}
+	}
+	add(AgentAgy, r.agyACP.PIDs())
+	add(AgentGemini, r.geminiACP.PIDs())
+	add(AgentOpenCode, r.opencodeACP.PIDs())
+	add(AgentCodex, r.codexApp.PIDs())
+	return out
 }
 
 // HasActiveTurnForWorktree reports whether any turn is currently running on the
@@ -760,6 +826,7 @@ func (r *ThreadRunner) seedDemoThreads() {
 		localBranch = "main"
 	}
 	claudeDefaultModel := r.models.DefaultModelFast(AgentClaude)
+	codexDefaultModel := r.models.DefaultModelFast(AgentCodex)
 
 	// 1. Local machine thread waiting on inline AWS connector grant approval ("Needs You").
 	awsApproval := PendingApproval{
@@ -823,6 +890,15 @@ func (r *ThreadRunner) seedDemoThreads() {
 						DurationMs: 210,
 					},
 					{
+						ID:         "step-gw-relay-send",
+						Kind:       "other",
+						Label:      "repose-agents: agent_send",
+						Detail:     `{"to":"codex-tests","text":"Run the integration test suite on fix/retry-backoff and report any race failures."}`,
+						Output:     `{"msg_id":"demo-relay-1","to":"a91d4408e2c72002","to_name":"codex-tests","state":"delivered"}`,
+						Status:     "ok",
+						DurationMs: 18,
+					},
+					{
 						ID:             "step-gw-subagent",
 						Kind:           "subagent",
 						Label:          "Trace proxy keepalive config and recent deploys",
@@ -879,6 +955,73 @@ func (r *ThreadRunner) seedDemoThreads() {
 		},
 		Queue:            []QueuedMessage{},
 		PendingApprovals: []PendingApproval{awsApproval},
+	}
+
+	// 1b. Local peer Workspace thread receiving a cross-agent handoff and replying back.
+	r.demoIDs[threadKey(localSlug, "thr-retry-tests")] = true
+	r.managed[threadKey(localSlug, "thr-retry-tests")] = &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:            "thr-retry-tests",
+			Machine:       localSlug,
+			Title:         "Verify retry-backoff race tests",
+			Agent:         AgentCodex,
+			Model:         codexDefaultModel,
+			Worktree:      localWT,
+			Branch:        "fix/retry-backoff",
+			AccessMode:    AccessFull,
+			Bucket:        BucketReady,
+			Status:        "idle",
+			DiffAdditions: 4,
+			DiffDeletions: 1,
+			TurnCount:     1,
+			ContextTokens: 16800,
+			OutputTokens:  520,
+			UpdatedAt:     now.Add(-2 * time.Minute).Format(time.RFC3339),
+		},
+		Turns: []Turn{
+			{
+				ID:        "turn-retry-1",
+				Index:     0,
+				Prompt:    "Run the integration test suite on fix/retry-backoff and report any race failures.",
+				CreatedAt: now.Add(-3 * time.Minute).Format(time.RFC3339),
+				PeerOrigin: &PeerOrigin{
+					MsgID:        "demo-relay-1",
+					FromID:       "ws-conductor001",
+					FromName:     "conductor",
+					FromAgent:    AgentAgy,
+					FromThreadID: "thr-gateway-latency",
+					FromBranch:   localBranch,
+				},
+				DurationMs: 4120,
+				Steps: []ToolStep{
+					{
+						ID:         "step-retry-bash",
+						Kind:       "bash",
+						Label:      "Run go test -race ./internal/retry/...",
+						Detail:     "go test -race -count=1 ./internal/retry/...",
+						Output:     "ok  \tgithub.com/heracraft/repose/internal/retry\t1.84s",
+						Status:     "ok",
+						DurationMs: 1840,
+					},
+					{
+						ID:         "step-retry-send",
+						Kind:       "other",
+						Label:      "repose-agents: agent_send",
+						Detail:     `{"to":"conductor","reply_to":"demo-relay-1","text":"All 42 race tests pass on fix/retry-backoff; ready for merge."}`,
+						Output:     `{"msg_id":"demo-relay-2","to":"ws-conductor001","to_name":"conductor","state":"woke"}`,
+						Status:     "ok",
+						DurationMs: 14,
+					},
+				},
+				AssistantMD:   "Ran `go test -race ./internal/retry/...` across 42 tests with zero data races and sent the result back to `conductor`.",
+				Streaming:     false,
+				EditedFiles:   []string{},
+				ContextTokens: 16800,
+				OutputTokens:  520,
+			},
+		},
+		Queue:            []QueuedMessage{},
+		PendingApprovals: []PendingApproval{},
 	}
 
 	// 2. Frozen machine `billing-api` completed webhook-triggered thread with Turn 0 TriggerOriginCard + Myers diff edit step.
@@ -1140,7 +1283,7 @@ func (r *ThreadRunner) approvalsForThread(machine, threadID string) []PendingApp
 	var toolAps []PendingApproval
 	for _, pa := range r.toolApprovals {
 		if pa != nil && pa.approval.Machine == machine && pa.approval.ThreadID == threadID {
-			toolAps = append(toolAps, pa.approval)
+			toolAps = append(toolAps, clonePendingApproval(pa.approval))
 		}
 	}
 	r.mu.Unlock()
@@ -1359,6 +1502,7 @@ func (r *ThreadRunner) CreateThread(ctx context.Context, machine string, req Cre
 
 	cp := cloneThreadDetail(td)
 	r.publishThread(cp)
+	r.triggerRelaySync()
 	return cp, nil
 }
 
@@ -1529,6 +1673,7 @@ func (r *ThreadRunner) DeleteThread(ctx context.Context, machine, id string) err
 	r.mu.Unlock()
 
 	r.forgetHarnessThreadAsync(k, psMap)
+	r.revokeRelayThread(machine, id)
 	if r.checkpoints != nil && r.fleet.IsLocal(machine) {
 		if worktreeDir == "" {
 			if m, ok := r.fleet.Get(machine); ok {
@@ -1565,15 +1710,39 @@ func (r *ThreadRunner) SendMessage(ctx context.Context, machine, id string, req 
 // SendMessageCompact performs SendMessage in O(1) without deep-cloning full
 // thread history, returning only the updated summary, affected turn, queue, and approvals.
 func (r *ThreadRunner) SendMessageCompact(ctx context.Context, machine, id string, req SendMessageRequest) (CompactMutationResponse, error) {
-	_, compact, err := r.sendMessage(ctx, machine, id, req, false)
+	_, compact, _, err := r.sendMessageWithOpts(ctx, machine, id, req, false, false)
 	return compact, err
 }
 
+// DeliverPeerMessageIfIdle atomically checks under r.mu that the thread is
+// active (not settled/deleted) and has no running turn before dispatching a
+// peer-origin turn. Returns ("waiting", nil) if a turn is already active,
+// ("delivered", nil) on dispatch, or errThreadNotFound for missing/settled threads (I-2340).
+func (r *ThreadRunner) DeliverPeerMessageIfIdle(ctx context.Context, machine, id, text string, origin *PeerOrigin) (string, error) {
+	_, _, waiting, err := r.sendMessageWithOpts(ctx, machine, id, SendMessageRequest{
+		Text:       text,
+		Mode:       "send",
+		PeerOrigin: origin,
+	}, false, true)
+	if err != nil {
+		return "", err
+	}
+	if waiting {
+		return "waiting", nil
+	}
+	return "delivered", nil
+}
+
 func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req SendMessageRequest, wantFull bool) (ThreadDetail, CompactMutationResponse, error) {
+	detail, compact, _, err := r.sendMessageWithOpts(ctx, machine, id, req, wantFull, false)
+	return detail, compact, err
+}
+
+func (r *ThreadRunner) sendMessageWithOpts(ctx context.Context, machine, id string, req SendMessageRequest, wantFull, deliverIfIdle bool) (ThreadDetail, CompactMutationResponse, bool, error) {
 	text := strings.TrimSpace(req.Text)
 	atts := normalizeAttachmentRefs(req.Attachments)
 	if text == "" && len(atts) == 0 {
-		return ThreadDetail{}, CompactMutationResponse{}, errors.New("message text required")
+		return ThreadDetail{}, CompactMutationResponse{}, false, errors.New("message text required")
 	}
 	mode := req.Mode
 	if mode == "" {
@@ -1582,7 +1751,7 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 
 	td, err := r.ensureManagedThread(ctx, machine, id)
 	if err != nil {
-		return ThreadDetail{}, CompactMutationResponse{}, err
+		return ThreadDetail{}, CompactMutationResponse{}, false, err
 	}
 
 	k := threadKey(machine, id)
@@ -1604,13 +1773,25 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return ThreadDetail{}, CompactMutationResponse{}, errors.New("workspace is shutting down")
+		return ThreadDetail{}, CompactMutationResponse{}, false, errors.New("workspace is shutting down")
+	}
+	if r.deleted[k] {
+		r.mu.Unlock()
+		return ThreadDetail{}, CompactMutationResponse{}, false, errThreadNotFound
+	}
+	if deliverIfIdle && td.Settled {
+		r.mu.Unlock()
+		return ThreadDetail{}, CompactMutationResponse{}, false, errThreadNotFound
 	}
 	if wtTop != "" && r.rewindingWorktrees[wtTop] {
 		r.mu.Unlock()
-		return ThreadDetail{}, CompactMutationResponse{}, errRewindInProgress
+		return ThreadDetail{}, CompactMutationResponse{}, false, errRewindInProgress
 	}
 	prevAct, isRunning := r.active[k]
+	if deliverIfIdle && isRunning {
+		r.mu.Unlock()
+		return ThreadDetail{}, CompactMutationResponse{}, true, nil
+	}
 
 	// Only enqueue when a runner goroutine is actively executing this thread.
 	// If r.active[k] == nil (for instance, a local disk transcript modified <25s ago
@@ -1623,6 +1804,7 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 			Mentions:    cloneSlice(req.Mentions),
 			Effort:      normalizeEffort(req.Effort),
 			Attachments: atts,
+			PeerOrigin:  clonePeerOrigin(req.PeerOrigin),
 			CreatedAt:   time.Now().UTC().Format(time.RFC3339),
 		}
 		td.Queue = append(td.Queue, qm)
@@ -1635,7 +1817,7 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 		}
 		r.mu.Unlock()
 		r.publishThreadPatch(compact)
-		return cp, compact, nil
+		return cp, compact, false, nil
 	}
 
 	var cancelledApprovals []PendingApproval
@@ -1733,6 +1915,7 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 		Index:       len(td.Turns),
 		Prompt:      text,
 		SystemNote:  systemNote,
+		PeerOrigin:  clonePeerOrigin(req.PeerOrigin),
 		CreatedAt:   nowStr,
 		Steps:       []ToolStep{},
 		AssistantMD: "",
@@ -1771,7 +1954,7 @@ func (r *ThreadRunner) sendMessage(ctx context.Context, machine, id string, req 
 	r.publishCancelledToolApprovals(machine, id, cancelledApprovals)
 	r.publishThreadPatch(compact)
 
-	return cp, compact, nil
+	return cp, compact, false, nil
 }
 
 // RerunTurn cancels any active run on the thread, truncates turns from turnIndex
@@ -2401,6 +2584,7 @@ func (r *ThreadRunner) UpdateThread(ctx context.Context, machine, id string, req
 			Payload:  summary,
 		})
 	}
+	r.triggerRelaySync()
 	if liveSetMode != nil || len(pendingWakes) > 0 {
 		// Apply the live mode switch BEFORE unblocking any waiting approval
 		// callback so the agent observes the new mode (e.g. Claude
@@ -2568,7 +2752,7 @@ func toolApprovalKey(machine, approvalID string) string {
 	return machine + "\x00" + approvalID
 }
 
-// HasPendingToolApproval reports whether approvalID is an active mid-turn tool_exec approval.
+// HasPendingToolApproval reports whether approvalID is an active mid-turn approval or questionnaire.
 func (r *ThreadRunner) HasPendingToolApproval(machine, approvalID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -2576,14 +2760,41 @@ func (r *ThreadRunner) HasPendingToolApproval(machine, approvalID string) bool {
 	return ok
 }
 
-// PendingToolApprovals returns all pending mid-turn tool_exec approvals for machine (or all if machine == "").
+// RecentlyResolvedToolApproval reports whether approvalID was already resolved
+// as a mid-turn approval or questionnaire (so duplicate submits return 409).
+func (r *ThreadRunner) RecentlyResolvedToolApproval(machine, approvalID string) (PendingApproval, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ap, ok := r.resolvedToolApprovals[toolApprovalKey(machine, approvalID)]
+	if !ok {
+		return PendingApproval{}, false
+	}
+	return clonePendingApproval(ap), true
+}
+
+func (r *ThreadRunner) recordResolvedToolApprovalLocked(ak string, ap PendingApproval) {
+	if r.resolvedToolApprovals == nil {
+		r.resolvedToolApprovals = make(map[string]PendingApproval)
+	}
+	if _, exists := r.resolvedToolApprovals[ak]; !exists {
+		r.resolvedToolApprovalSeq = append(r.resolvedToolApprovalSeq, ak)
+	}
+	r.resolvedToolApprovals[ak] = clonePendingApproval(ap)
+	for len(r.resolvedToolApprovalSeq) > maxResolvedToolApprovals {
+		evict := r.resolvedToolApprovalSeq[0]
+		r.resolvedToolApprovalSeq = r.resolvedToolApprovalSeq[1:]
+		delete(r.resolvedToolApprovals, evict)
+	}
+}
+
+// PendingToolApprovals returns all pending mid-turn approvals and questionnaires for machine (or all if machine == "").
 func (r *ThreadRunner) PendingToolApprovals(machine string) []PendingApproval {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]PendingApproval, 0, len(r.toolApprovals))
 	for _, pa := range r.toolApprovals {
 		if pa != nil && pa.approval.Status == "pending" && (machine == "" || pa.approval.Machine == machine) {
-			out = append(out, pa.approval)
+			out = append(out, clonePendingApproval(pa.approval))
 		}
 	}
 	return out
@@ -2610,8 +2821,9 @@ func (r *ThreadRunner) cancelThreadToolApprovalsLocked(machine, threadID string,
 		if pa != nil && pa.approval.Machine == machine && pa.approval.ThreadID == threadID {
 			delete(r.toolApprovals, key)
 			pa.approval.Status = "denied"
+			r.recordResolvedToolApprovalLocked(key, pa.approval)
 			seen[pa.approval.ID] = true
-			cancelled = append(cancelled, pa.approval)
+			cancelled = append(cancelled, clonePendingApproval(pa.approval))
 			select {
 			case pa.decisionCh <- toolApprovalDecision{Allow: false}:
 			default:
@@ -2621,22 +2833,22 @@ func (r *ThreadRunner) cancelThreadToolApprovalsLocked(machine, threadID string,
 
 	if td, ok := r.managed[threadKey(machine, threadID)]; ok {
 		for i := range td.Turns {
-			if td.Turns[i].Approval != nil && td.Turns[i].Approval.Kind == "tool_exec" && td.Turns[i].Approval.Status == "pending" {
+			if td.Turns[i].Approval != nil && isMidTurnApprovalKind(td.Turns[i].Approval.Kind) && td.Turns[i].Approval.Status == "pending" {
 				td.Turns[i].Approval.Status = "denied"
 				if !seen[td.Turns[i].Approval.ID] {
 					seen[td.Turns[i].Approval.ID] = true
-					cancelled = append(cancelled, *td.Turns[i].Approval)
+					cancelled = append(cancelled, clonePendingApproval(*td.Turns[i].Approval))
 				}
 			}
 		}
 		if removeFromThread {
 			kept := make([]PendingApproval, 0, len(td.PendingApprovals))
 			for _, a := range td.PendingApprovals {
-				if a.Kind == "tool_exec" && a.Status == "pending" {
+				if isMidTurnApprovalKind(a.Kind) && a.Status == "pending" {
 					a.Status = "denied"
 					if !seen[a.ID] {
 						seen[a.ID] = true
-						cancelled = append(cancelled, a)
+						cancelled = append(cancelled, clonePendingApproval(a))
 					}
 					continue
 				}
@@ -2645,11 +2857,11 @@ func (r *ThreadRunner) cancelThreadToolApprovalsLocked(machine, threadID string,
 			td.PendingApprovals = kept
 		} else {
 			for i := range td.PendingApprovals {
-				if td.PendingApprovals[i].Kind == "tool_exec" && td.PendingApprovals[i].Status == "pending" {
+				if isMidTurnApprovalKind(td.PendingApprovals[i].Kind) && td.PendingApprovals[i].Status == "pending" {
 					td.PendingApprovals[i].Status = "denied"
 					if !seen[td.PendingApprovals[i].ID] {
 						seen[td.PendingApprovals[i].ID] = true
-						cancelled = append(cancelled, td.PendingApprovals[i])
+						cancelled = append(cancelled, clonePendingApproval(td.PendingApprovals[i]))
 					}
 				}
 			}
@@ -3135,6 +3347,27 @@ func (r *ThreadRunner) handleClaudeToolApproval(
 	stdinWriter *safeStdinWriter,
 ) bool {
 	toolName := fallbackStr(creq.ToolName, creq.DisplayName)
+	if strings.EqualFold(toolName, "AskUserQuestion") {
+		if items, err := parseClaudeAskUserQuestion(creq.Input); err == nil && len(items) > 0 {
+			reason := strings.TrimSpace(creq.Description)
+			if reason == "" {
+				reason = items[0].Question
+			}
+			dec, cancelled := r.requestQuestionnaire(
+				ctx,
+				machine,
+				threadID,
+				turnID,
+				"claude-"+requestID,
+				AgentClaude,
+				reason,
+				items,
+			)
+			resp := buildClaudeAskUserQuestionResponse(requestID, creq.Input, items, dec.Answers, cancelled || !dec.Allow)
+			_ = stdinWriter.WriteLine(resp)
+			return cancelled
+		}
+	}
 	dec, cancelled := r.requestToolExecApproval(
 		ctx,
 		machine,
@@ -3153,6 +3386,160 @@ func (r *ThreadRunner) handleClaudeToolApproval(
 	resp := buildClaudeControlResponse(requestID, dec.Allow, creq.Input, "Denied by user")
 	_ = stdinWriter.WriteLine(resp)
 	return false
+}
+
+// requestQuestionnaire creates a pending interactive questionnaire card
+// (kind: "questionnaire"), publishes live SSE updates, and blocks until the
+// user submits structured answers, dismisses, or ctx is cancelled.
+// Unlike tool_exec approvals, questionnaires are never auto-approved in YOLO
+// mode or auto-rejected in Plan mode.
+func (r *ThreadRunner) requestQuestionnaire(
+	ctx context.Context,
+	machine, threadID, turnID, approvalSuffix string,
+	agent AgentKind,
+	reason string,
+	questions []QuestionItem,
+) (toolApprovalDecision, bool) {
+	if len(questions) == 0 {
+		return toolApprovalDecision{Allow: false}, true
+	}
+	clonedQuestions := cloneQuestionItems(questions)
+	reasonText := strings.TrimSpace(reason)
+	if reasonText == "" {
+		reasonText = clonedQuestions[0].Question
+	}
+
+	approvalID := "apr-q-" + shortRandHex(6)
+	ap := PendingApproval{
+		ID:        approvalID,
+		Machine:   machine,
+		ThreadID:  threadID,
+		Kind:      "questionnaire",
+		Agent:     string(agent),
+		Questions: clonedQuestions,
+		Reason:    truncateUTF8(reasonText, maxQuestionTextLen),
+		Status:    "pending",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+
+	ch := make(chan toolApprovalDecision, 1)
+	pa := &pendingToolApproval{
+		approval:   ap,
+		toolName:   "ask_question",
+		turnID:     turnID,
+		decisionCh: ch,
+	}
+
+	tk := threadKey(machine, threadID)
+	ak := toolApprovalKey(machine, approvalID)
+
+	r.mu.Lock()
+	r.toolApprovals[ak] = pa
+	var tdPatch CompactMutationResponse
+	hasTD := false
+	if td, ok := r.managed[tk]; ok {
+		matchedTurnIdx := -1
+		for i := range td.Turns {
+			if td.Turns[i].ID == turnID {
+				apCopy := clonePendingApproval(ap)
+				td.Turns[i].Approval = &apCopy
+				matchedTurnIdx = i
+				break
+			}
+		}
+		td.PendingApprovals = append(td.PendingApprovals, clonePendingApproval(ap))
+		td.Status = "needs_you"
+		td.Bucket = BucketNeedsYou
+		if len(clonedQuestions) > 1 {
+			td.StatusLine = fmt.Sprintf("Waiting for %d answers", len(clonedQuestions))
+		} else {
+			td.StatusLine = "Waiting for your answer"
+		}
+		td.UpdatedAt = ap.CreatedAt
+		tdPatch = buildCompactMutationLocked(td, matchedTurnIdx)
+		hasTD = true
+	}
+	onBlocked := r.onApprovalNeeded
+	r.mu.Unlock()
+
+	if r.broker != nil {
+		r.broker.Publish(WorkspaceEvent{
+			Type:     "approval.updated",
+			Machine:  machine,
+			ThreadID: threadID,
+			Payload:  clonePendingApproval(ap),
+		})
+		if hasTD {
+			r.publishThreadPatch(tdPatch)
+		}
+		r.broker.Publish(WorkspaceEvent{
+			Type:    "fleet.updated",
+			Machine: machine,
+		})
+	}
+	if r.gov != nil {
+		r.gov.PublishState(machine)
+	}
+	if onBlocked != nil {
+		onBlocked(machine, threadID, "questionnaire", string(agent))
+	}
+
+	select {
+	case dec := <-ch:
+		return dec, false
+	case <-ctx.Done():
+		r.mu.Lock()
+		_, stillPending := r.toolApprovals[ak]
+		delete(r.toolApprovals, ak)
+		var updatedAp *PendingApproval
+		var tdDonePatch CompactMutationResponse
+		hasTDDone := false
+		if stillPending {
+			if td, ok := r.managed[tk]; ok {
+				updatedAp = markToolApprovalDeniedLocked(td, approvalID)
+				if updatedAp != nil {
+					r.recordResolvedToolApprovalLocked(ak, *updatedAp)
+				}
+				if !hasPendingApprovalLocked(td) && td.Status == "needs_you" {
+					td.Status = "working"
+					td.Bucket = BucketActive
+					td.StatusLine = ""
+				}
+				td.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				matchedIdx := -1
+				for i := range td.Turns {
+					if td.Turns[i].ID == turnID {
+						matchedIdx = i
+						break
+					}
+				}
+				tdDonePatch = buildCompactMutationLocked(td, matchedIdx)
+				hasTDDone = true
+			}
+		}
+		r.mu.Unlock()
+		if updatedAp != nil {
+			if r.broker != nil {
+				r.broker.Publish(WorkspaceEvent{
+					Type:     "approval.updated",
+					Machine:  machine,
+					ThreadID: threadID,
+					Payload:  clonePendingApproval(*updatedAp),
+				})
+				if hasTDDone {
+					r.publishThreadPatch(tdDonePatch)
+				}
+				r.broker.Publish(WorkspaceEvent{
+					Type:    "fleet.updated",
+					Machine: machine,
+				})
+			}
+			if r.gov != nil {
+				r.gov.PublishState(machine)
+			}
+		}
+		return toolApprovalDecision{Allow: false}, true
+	}
 }
 
 // requestToolExecApproval creates a pending tool_exec approval card, publishes
@@ -3216,13 +3603,13 @@ func (r *ThreadRunner) requestToolExecApproval(
 		matchedTurnIdx := -1
 		for i := range td.Turns {
 			if td.Turns[i].ID == turnID {
-				apCopy := ap
+				apCopy := clonePendingApproval(ap)
 				td.Turns[i].Approval = &apCopy
 				matchedTurnIdx = i
 				break
 			}
 		}
-		td.PendingApprovals = append(td.PendingApprovals, ap)
+		td.PendingApprovals = append(td.PendingApprovals, clonePendingApproval(ap))
 		td.Status = "needs_you"
 		td.Bucket = BucketNeedsYou
 		td.StatusLine = "Waiting for approval: " + toolName
@@ -3251,6 +3638,7 @@ func (r *ThreadRunner) requestToolExecApproval(
 	if r.gov != nil {
 		r.gov.PublishState(machine)
 	}
+	r.notifyRelayTurn(machine, threadID, "needs_input", "needs_input", "")
 	if onBlocked != nil {
 		onBlocked(machine, threadID, "tool_exec", toolName)
 	}
@@ -3310,45 +3698,86 @@ func (r *ThreadRunner) requestToolExecApproval(
 	}
 }
 
-// ResolveToolApproval resolves a pending mid-turn tool_exec approval, writes
-// the control_response to Claude's stdin pipe via the waiting channel, records
-// session-scoped tool allowances, and flips the thread back to active.
+// ResolveToolApproval resolves a pending mid-turn tool_exec approval.
 func (r *ThreadRunner) ResolveToolApproval(machine, approvalID, decision string) (ApprovalDecisionResponse, error) {
-	var allow, allowSession bool
-	var status, decScope string
+	return r.ResolveMidTurnApproval(machine, approvalID, decision, nil)
+}
 
-	switch strings.ToLower(strings.TrimSpace(decision)) {
-	case "allow_once", "grant":
-		allow = true
-		status = "granted"
-		decScope = "once"
-	case "allow_session":
-		allow = true
-		allowSession = true
-		status = "granted"
-		decScope = "session"
-	case "deny":
-		allow = false
-		status = "denied"
-	default:
-		return ApprovalDecisionResponse{}, errors.New("decision must be allow_once, allow_session, grant, or deny")
-	}
-
+// ResolveMidTurnApproval resolves a pending mid-turn tool_exec approval or
+// structured questionnaire, writes the response back to the waiting runner
+// channel, and flips the thread back to active.
+func (r *ThreadRunner) ResolveMidTurnApproval(
+	machine, approvalID, decision string,
+	rawAnswers map[string]QuestionAnswer,
+) (ApprovalDecisionResponse, error) {
 	ak := toolApprovalKey(machine, approvalID)
 	r.mu.Lock()
 	pa, ok := r.toolApprovals[ak]
 	if !ok || pa == nil {
+		_, wasResolved := r.resolvedToolApprovals[ak]
 		r.mu.Unlock()
+		if wasResolved {
+			return ApprovalDecisionResponse{}, ErrApprovalAlreadyResolved
+		}
 		return ApprovalDecisionResponse{}, fmt.Errorf("tool approval %q not found", approvalID)
 	}
+
+	var allow, allowSession bool
+	var status, decScope string
+	var cleanedAnswers map[string]QuestionAnswer
+
+	normDec := strings.ToLower(strings.TrimSpace(decision))
+	if pa.approval.Kind == "questionnaire" {
+		switch normDec {
+		case "submit", "answer", "grant", "allow_once":
+			var err error
+			cleanedAnswers, err = normalizeAndValidateQuestionnaireAnswers(pa.approval.Questions, rawAnswers)
+			if err != nil {
+				r.mu.Unlock()
+				return ApprovalDecisionResponse{}, err
+			}
+			allow = true
+			status = "granted"
+		case "cancel", "dismiss", "deny":
+			allow = false
+			status = "denied"
+		default:
+			r.mu.Unlock()
+			return ApprovalDecisionResponse{}, errors.New("decision must be submit, answer, grant, cancel, dismiss, or deny")
+		}
+	} else {
+		switch normDec {
+		case "allow_once", "grant":
+			allow = true
+			status = "granted"
+			decScope = "once"
+		case "allow_session":
+			allow = true
+			allowSession = true
+			status = "granted"
+			decScope = "session"
+		case "deny", "cancel", "dismiss":
+			allow = false
+			status = "denied"
+		default:
+			r.mu.Unlock()
+			return ApprovalDecisionResponse{}, errors.New("decision must be allow_once, allow_session, grant, or deny")
+		}
+	}
+
 	delete(r.toolApprovals, ak)
 
 	pa.approval.Status = status
 	pa.approval.DecisionScope = decScope
-	apCopy := pa.approval
+	if pa.approval.Kind == "questionnaire" && allow {
+		pa.approval.Answers = cloneQuestionAnswers(cleanedAnswers)
+		pa.approval.Answer = formatQuestionnaireSummary(pa.approval.Questions, cleanedAnswers)
+	}
+	apCopy := clonePendingApproval(pa.approval)
+	r.recordResolvedToolApprovalLocked(ak, apCopy)
 	tk := threadKey(machine, pa.approval.ThreadID)
 
-	if allow && allowSession && pa.toolName != "" {
+	if pa.approval.Kind == "tool_exec" && allow && allowSession && pa.toolName != "" {
 		if r.sessionAllowedTools[tk] == nil {
 			r.sessionAllowedTools[tk] = make(map[string]bool)
 		}
@@ -3361,7 +3790,7 @@ func (r *ThreadRunner) ResolveToolApproval(machine, approvalID, decision string)
 		matchedIdx := -1
 		for i := range td.Turns {
 			if td.Turns[i].Approval != nil && td.Turns[i].Approval.ID == approvalID {
-				cp := apCopy
+				cp := clonePendingApproval(apCopy)
 				td.Turns[i].Approval = &cp
 				matchedIdx = i
 			}
@@ -3369,7 +3798,7 @@ func (r *ThreadRunner) ResolveToolApproval(machine, approvalID, decision string)
 		otherPending := false
 		for i := range td.PendingApprovals {
 			if td.PendingApprovals[i].ID == approvalID {
-				td.PendingApprovals[i] = apCopy
+				td.PendingApprovals[i] = clonePendingApproval(apCopy)
 			} else if td.PendingApprovals[i].Status == "pending" {
 				otherPending = true
 			}
@@ -3377,7 +3806,13 @@ func (r *ThreadRunner) ResolveToolApproval(machine, approvalID, decision string)
 		if !otherPending {
 			td.Status = "working"
 			td.Bucket = BucketActive
-			if allow {
+			if pa.approval.Kind == "questionnaire" {
+				if allow {
+					td.StatusLine = "Resuming with your answers"
+				} else {
+					td.StatusLine = "Question dismissed, continuing"
+				}
+			} else if allow {
 				td.StatusLine = "Resuming after approval"
 			} else {
 				td.StatusLine = "Tool denied, continuing"
@@ -3390,7 +3825,11 @@ func (r *ThreadRunner) ResolveToolApproval(machine, approvalID, decision string)
 	r.mu.Unlock()
 
 	select {
-	case pa.decisionCh <- toolApprovalDecision{Allow: allow, AllowSession: allowSession}:
+	case pa.decisionCh <- toolApprovalDecision{
+		Allow:        allow,
+		AllowSession: allowSession,
+		Answers:      cloneQuestionAnswers(cleanedAnswers),
+	}:
 	default:
 	}
 
@@ -3443,7 +3882,7 @@ func (r *ThreadRunner) handleApprovalResolved(ap PendingApproval, grant *Connect
 	}
 	for i := range td.Turns {
 		if td.Turns[i].Approval != nil && td.Turns[i].Approval.ID == ap.ID {
-			cp := ap
+			cp := clonePendingApproval(ap)
 			td.Turns[i].Approval = &cp
 		}
 		for j := range td.Turns[i].Steps {
@@ -3458,7 +3897,18 @@ func (r *ThreadRunner) handleApprovalResolved(ap PendingApproval, grant *Connect
 			}
 		}
 	}
-	td.PendingApprovals = r.gov.ApprovalsForThread(ap.Machine, ap.ThreadID)
+	mergedApprovals := r.gov.ApprovalsForThread(ap.Machine, ap.ThreadID)
+	seenApp := make(map[string]bool, len(mergedApprovals))
+	for _, a := range mergedApprovals {
+		seenApp[a.ID] = true
+	}
+	for _, pa := range r.toolApprovals {
+		if pa.approval.Machine == ap.Machine && pa.approval.ThreadID == ap.ThreadID && !seenApp[pa.approval.ID] {
+			mergedApprovals = append(mergedApprovals, clonePendingApproval(pa.approval))
+			seenApp[pa.approval.ID] = true
+		}
+	}
+	td.PendingApprovals = mergedApprovals
 
 	if ap.Status == "denied" {
 		td.Status = "idle"
@@ -3788,13 +4238,24 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 			r.mu.Unlock()
 		}
 
-		spec := cliRunSpec{
+	var peerOrigin *PeerOrigin
+	if td != nil {
+		for i := len(td.Turns) - 1; i >= 0; i-- {
+			if td.Turns[i].ID == turnID {
+				peerOrigin = clonePeerOrigin(td.Turns[i].PeerOrigin)
+				break
+			}
+		}
+	}
+	modelPrompt := formatPeerModelPrompt(prompt, peerOrigin)
+
+	spec := cliRunSpec{
 			Agent:          agent,
 			WorkDir:        r.fleet.LocalRepo(),
 			HomeDir:        r.scanner.homeDir,
 			SessionID:      sessID,
 			ForkSession:    forkSess,
-			RawPrompt:      prompt,
+			RawPrompt:      modelPrompt,
 			PriorContext:   fallbackPriorCtx,
 			PriorContextFn: fallbackPriorCtxFn,
 			OnSessionID:    onSessionID,
@@ -3811,12 +4272,40 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 		}
 		r.mu.Unlock()
 
+		if b := r.getRelayBridge(); b != nil && r.fleet.IsLocal(machine) {
+			// Only ACP agents receive per-session capability tokens, scoped strictly
+			// to the repose-mcp relay child (never exported into agent shell env).
+			// Per-turn CLI runners (claude, codex fallback, pi) authenticate via
+			// kernel /proc ancestry against synchronously tracked ActivePIDs (I-2340).
+			if spec.Agent == AgentAgy || spec.Agent == AgentGemini || spec.Agent == AgentOpenCode {
+				spec.RelayToken = b.TokenForThread(threadID)
+			}
+			var trackedPID int
+			spec.OnProcessPID = func(pid int) {
+				if pid > 1 {
+					trackedPID = pid
+					b.TrackThreadPID(threadID, pid)
+				} else if trackedPID > 1 {
+					b.UntrackThreadPID(threadID, trackedPID)
+					trackedPID = 0
+				}
+			}
+		}
+
+		// For human-initiated turns, notify guestd of prompt start so hop
+		// budgets reset to 0 and guestd has the thread's latest token/state.
+		if peerOrigin == nil {
+			r.notifyRelayTurn(machine, threadID, "prompt", "working", "")
+		} else {
+			r.triggerRelaySync()
+		}
+
 		prefix := priorCtx
 		if prefix == "" && deltaNote != "" {
 			prefix = deltaNote
 		}
 		hasPrefix := prefix != "" || len(mentions) > 0 || len(attachments) > 0
-		dispatchedPrompt, resolvedSkills := resolvePromptSkillDispatch(spec.Agent, spec.WorkDir, spec.HomeDir, prompt, hasPrefix)
+		dispatchedPrompt, resolvedSkills := resolvePromptSkillDispatch(spec.Agent, spec.WorkDir, spec.HomeDir, modelPrompt, hasPrefix)
 		if prefix != "" {
 			spec.Prompt = prefix + "\n\n" + dispatchedPrompt
 		} else {
@@ -3887,7 +4376,11 @@ func (r *ThreadRunner) executeTurn(ctx context.Context, machine, threadID, turnI
 			if consumedPendingPrior != "" || skipPrior {
 				restorePendingLocked(tdCur)
 			}
+			superseded := r.active[k] != nil && r.active[k].turnID != turnID
 			r.mu.Unlock()
+			if !superseded {
+				r.notifyRelayTurn(machine, threadID, "error", "idle", "cancelled")
+			}
 			return
 		}
 		r.mu.Lock()
@@ -4331,6 +4824,7 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 			ID:          nextTurnID,
 			Index:       len(td.Turns),
 			Prompt:      nextQueued.Text,
+			PeerOrigin:  clonePeerOrigin(nextQueued.PeerOrigin),
 			CreatedAt:   nextNow,
 			Steps:       []ToolStep{},
 			AssistantMD: "",
@@ -4356,6 +4850,15 @@ func (r *ThreadRunner) finishTurn(machine, threadID, turnID string, durationMs, 
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 	r.publishThreadPatch(compact)
 	r.notifyCommandActivity()
+	turnSummary := ""
+	if compact.Turn != nil {
+		turnSummary = strings.TrimSpace(compact.Turn.AssistantMD)
+	}
+	nextState := "idle"
+	if hasNextQueued {
+		nextState = "working"
+	}
+	r.notifyRelayTurn(machine, threadID, "completed", nextState, turnSummary)
 	if shouldRefineTitle {
 		go r.maybeRefineThreadTitle(machine, threadID, refineExpectedTitle)
 	}
@@ -4457,6 +4960,7 @@ func (r *ThreadRunner) finishTurnError(machine, threadID, turnID string, duratio
 
 	r.publishCancelledToolApprovals(machine, threadID, cancelledApprovals)
 	r.publishThreadPatch(compact)
+	r.notifyRelayTurn(machine, threadID, "error", "idle", errMsg)
 	if failedIdx >= 0 {
 		r.spawnTurnCheckpoint(machine, threadID, cpWorktree, failedIdx+1, turnID)
 	}
@@ -4555,8 +5059,9 @@ func cloneTurn(t Turn) Turn {
 	t.Blocks = cloneSlice(t.Blocks)
 	t.EditedFiles = cloneSlice(t.EditedFiles)
 	t.Attachments = normalizeAttachmentRefs(t.Attachments)
+	t.PeerOrigin = clonePeerOrigin(t.PeerOrigin)
 	if t.Approval != nil {
-		ap := *t.Approval
+		ap := clonePendingApproval(*t.Approval)
 		t.Approval = &ap
 	}
 	return t
@@ -4575,12 +5080,14 @@ func buildCompactMutationLocked(td *ThreadDetail, turnIdx int) CompactMutationRe
 	}
 	queue := make([]QueuedMessage, len(td.Queue))
 	for i, q := range td.Queue {
+		q.Mentions = cloneSlice(q.Mentions)
 		q.Attachments = normalizeAttachmentRefs(q.Attachments)
+		q.PeerOrigin = clonePeerOrigin(q.PeerOrigin)
 		queue[i] = q
 	}
-	pending := cloneSlice(td.PendingApprovals)
-	if pending == nil {
-		pending = []PendingApproval{}
+	pending := make([]PendingApproval, len(td.PendingApprovals))
+	for i, a := range td.PendingApprovals {
+		pending[i] = clonePendingApproval(a)
 	}
 	return normalizeCompactMutation(CompactMutationResponse{
 		Summary:          sum,
@@ -4590,27 +5097,32 @@ func buildCompactMutationLocked(td *ThreadDetail, turnIdx int) CompactMutationRe
 	})
 }
 
+func clonePeerOrigin(p *PeerOrigin) *PeerOrigin {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Recipients = cloneSlice(p.Recipients)
+	return &cp
+}
+
 func cloneThreadDetail(td *ThreadDetail) ThreadDetail {
 	cp := *td
 	cp.Turns = make([]Turn, len(td.Turns))
 	for i, t := range td.Turns {
-		t.Steps = cloneToolSteps(t.Steps)
-		t.Blocks = cloneSlice(t.Blocks)
-		t.EditedFiles = cloneSlice(t.EditedFiles)
-		t.Attachments = normalizeAttachmentRefs(t.Attachments)
-		if t.Approval != nil {
-			ap := *t.Approval
-			t.Approval = &ap
-		}
-		cp.Turns[i] = t
+		cp.Turns[i] = cloneTurn(t)
 	}
 	cp.Queue = make([]QueuedMessage, len(td.Queue))
 	for i, q := range td.Queue {
 		q.Mentions = cloneSlice(q.Mentions)
 		q.Attachments = normalizeAttachmentRefs(q.Attachments)
+		q.PeerOrigin = clonePeerOrigin(q.PeerOrigin)
 		cp.Queue[i] = q
 	}
-	cp.PendingApprovals = cloneSlice(td.PendingApprovals)
+	cp.PendingApprovals = make([]PendingApproval, len(td.PendingApprovals))
+	for i, a := range td.PendingApprovals {
+		cp.PendingApprovals[i] = clonePendingApproval(a)
+	}
 	if td.TriggerOrigin != nil {
 		to := *td.TriggerOrigin
 		cp.TriggerOrigin = &to

@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
+	import { isMermaidFileName } from '$lib/workspace/diagrams';
 	import {
 		buildFallbackBreadcrumbs,
 		buildReposeCpCommand,
@@ -20,7 +21,9 @@
 		OpenFileTab
 	} from '$lib/workspace/types';
 	import Icons, { type IconName } from '../shell/Icons.svelte';
+	import SegmentedControl, { type SegmentedOption } from '../shell/SegmentedControl.svelte';
 	import FileCodeView from './file/FileCodeView.svelte';
+	import FileDiagramView from './file/FileDiagramView.svelte';
 	import FileFolderView from './file/FileFolderView.svelte';
 	import FileMarkdownView from './file/FileMarkdownView.svelte';
 	import FileMediaView from './file/FileMediaView.svelte';
@@ -91,6 +94,7 @@
 
 	const csvDelimiter = $derived(data?.kind === 'text' ? isCsvOrTsvName(data.name) : null);
 	const jsonFlavor = $derived(data?.kind === 'text' ? isJsonOrJsonlName(data.name) : null);
+	const isMermaidFile = $derived(data?.kind === 'text' ? isMermaidFileName(data.name) : false);
 	const hasGitDiff = $derived(
 		Boolean(data && data.kind !== 'dir' && data.git_status && data.git_rel_path)
 	);
@@ -100,6 +104,7 @@
 		if (res.kind === 'markdown' || res.kind === 'svg') return 'preview';
 		if (res.kind === 'html') return 'code';
 		if (res.kind === 'text') {
+			if (isMermaidFileName(res.name)) return 'preview';
 			if (isCsvOrTsvName(res.name)) return 'table';
 			if (isJsonOrJsonlName(res.name)) return 'tree';
 		}
@@ -110,7 +115,7 @@
 		if (!data) return 'code';
 		const req = activeTab?.viewMode;
 		if (req === 'diff' && hasGitDiff) return 'diff';
-		if (data.kind === 'markdown' || data.kind === 'svg' || data.kind === 'html') {
+		if (data.kind === 'markdown' || data.kind === 'svg' || data.kind === 'html' || isMermaidFile) {
 			if (req === 'preview' || req === 'code') return req;
 			return defaultModeFor(data);
 		}
@@ -132,6 +137,7 @@
 				(data.kind === 'markdown' ||
 					data.kind === 'svg' ||
 					data.kind === 'html' ||
+					isMermaidFile ||
 					csvDelimiter ||
 					jsonFlavor ||
 					hasGitDiff)
@@ -637,6 +643,57 @@
 		return 'file';
 	}
 
+	const modeOptions = $derived.by<SegmentedOption<FileViewMode>[]>(() => {
+		if (!data || fsError) return [];
+		if (data.kind === 'markdown' || data.kind === 'svg' || data.kind === 'html' || isMermaidFile) {
+			const opts: SegmentedOption<FileViewMode>[] = [
+				{ value: 'preview', label: 'Preview' },
+				{ value: 'code', label: 'Code' }
+			];
+			if (hasGitDiff) opts.push({ value: 'diff', label: 'Diff' });
+			return opts;
+		}
+		if (csvDelimiter) {
+			const opts: SegmentedOption<FileViewMode>[] = [
+				{ value: 'table', label: 'Table' },
+				{ value: 'raw', label: 'Raw' }
+			];
+			if (hasGitDiff) opts.push({ value: 'diff', label: 'Diff' });
+			return opts;
+		}
+		if (jsonFlavor) {
+			const opts: SegmentedOption<FileViewMode>[] = [
+				{ value: 'tree', label: 'Tree' },
+				{ value: 'raw', label: 'Raw' }
+			];
+			if (hasGitDiff) opts.push({ value: 'diff', label: 'Diff' });
+			return opts;
+		}
+		if (hasGitDiff) {
+			return [
+				{ value: 'code', label: 'File' },
+				{ value: 'diff', label: 'Diff' }
+			];
+		}
+		return [];
+	});
+
+	const modeControlAriaLabel = $derived(
+		csvDelimiter
+			? 'Table view mode'
+			: jsonFlavor
+				? 'JSON view mode'
+				: data && (data.kind === 'markdown' || data.kind === 'svg' || data.kind === 'html')
+					? 'View mode'
+					: 'File or diff view'
+	);
+
+	const modeControlValue = $derived<FileViewMode>(
+		modeOptions.some((o) => o.value === effectiveMode)
+			? effectiveMode
+			: (modeOptions[0]?.value ?? effectiveMode)
+	);
+
 	function handleBackOrClose(): void {
 		if (onClose) {
 			onClose();
@@ -664,8 +721,7 @@
 				aria-label={`Return to ${mobileBackLabel.toLowerCase()}`}
 				onclick={handleBackOrClose}
 			>
-				<Icons name="arrow-left" size={16} />
-				<span>{mobileBackLabel}</span>
+				<Icons name="chevron-left" size={18} />
 			</button>
 
 			<div class="fi-mob-title-group">
@@ -674,7 +730,7 @@
 					{#if mobileParentCrumb.path}
 						<button
 							type="button"
-							class="fi-mob-sub fi-mob-sub--btn ws-interactive"
+							class="fi-mob-sub fi-mob-sub--btn ws-mono ws-interactive"
 							title={`Open ${mobileParentCrumb.full}`}
 							onclick={() => {
 								if (mobileParentCrumb.path) handleNavigateParent(mobileParentCrumb.path);
@@ -683,7 +739,7 @@
 							<span class="fi-mob-sub-head">{mobileParentCrumb.head}</span>{#if mobileParentCrumb.tail}<span class="fi-mob-sub-tail">{mobileParentCrumb.tail}</span>{/if}
 						</button>
 					{:else}
-						<div class="fi-mob-sub" title={mobileParentCrumb.full}>
+						<div class="fi-mob-sub ws-mono" title={mobileParentCrumb.full}>
 							<span class="fi-mob-sub-head">{mobileParentCrumb.head}</span>{#if mobileParentCrumb.tail}<span class="fi-mob-sub-tail">{mobileParentCrumb.tail}</span>{/if}
 						</div>
 					{/if}
@@ -717,6 +773,19 @@
 						onclick={copyPath}
 					>
 						<Icons name={copiedPath ? 'check' : 'copy'} size={15} />
+					</button>
+				{/if}
+				{#if !isResting && !isStopped && !isRemoteUnavailable && !isProtectedError}
+					<button
+						type="button"
+						class="fi-mob-icon ws-interactive"
+						aria-label="Refresh file"
+						title="Refresh"
+						onclick={() => {
+							refreshTick += 1;
+						}}
+					>
+						<Icons name="refresh" size={15} />
 					</button>
 				{/if}
 			</div>
@@ -921,112 +990,15 @@
 						</div>
 					{/if}
 
-					{#if data.kind === 'markdown' || data.kind === 'svg' || data.kind === 'html'}
-						<div class="fi-seg" role="group" aria-label="View mode">
-							<button
-								type="button"
-								class="fi-seg-btn ws-interactive"
-								class:is-active={effectiveMode === 'preview'}
-								onclick={() => setViewMode('preview')}
-							>
-								Preview
-							</button>
-							<button
-								type="button"
-								class="fi-seg-btn ws-interactive"
-								class:is-active={effectiveMode === 'code'}
-								onclick={() => setViewMode('code')}
-							>
-								Code
-							</button>
-							{#if hasGitDiff}
-								<button
-									type="button"
-									class="fi-seg-btn ws-interactive"
-									class:is-active={effectiveMode === 'diff'}
-									onclick={() => setViewMode('diff')}
-								>
-									Diff
-								</button>
-							{/if}
-						</div>
-					{:else if csvDelimiter}
-						<div class="fi-seg" role="group" aria-label="Table view mode">
-							<button
-								type="button"
-								class="fi-seg-btn ws-interactive"
-								class:is-active={effectiveMode === 'table'}
-								onclick={() => setViewMode('table')}
-							>
-								Table
-							</button>
-							<button
-								type="button"
-								class="fi-seg-btn ws-interactive"
-								class:is-active={effectiveMode === 'raw'}
-								onclick={() => setViewMode('raw')}
-							>
-								Raw
-							</button>
-							{#if hasGitDiff}
-								<button
-									type="button"
-									class="fi-seg-btn ws-interactive"
-									class:is-active={effectiveMode === 'diff'}
-									onclick={() => setViewMode('diff')}
-								>
-									Diff
-								</button>
-							{/if}
-						</div>
-					{:else if jsonFlavor}
-						<div class="fi-seg" role="group" aria-label="JSON view mode">
-							<button
-								type="button"
-								class="fi-seg-btn ws-interactive"
-								class:is-active={effectiveMode === 'tree'}
-								onclick={() => setViewMode('tree')}
-							>
-								Tree
-							</button>
-							<button
-								type="button"
-								class="fi-seg-btn ws-interactive"
-								class:is-active={effectiveMode === 'raw'}
-								onclick={() => setViewMode('raw')}
-							>
-								Raw
-							</button>
-							{#if hasGitDiff}
-								<button
-									type="button"
-									class="fi-seg-btn ws-interactive"
-									class:is-active={effectiveMode === 'diff'}
-									onclick={() => setViewMode('diff')}
-								>
-									Diff
-								</button>
-							{/if}
-						</div>
-					{:else if hasGitDiff}
-						<div class="fi-seg" role="group" aria-label="File or diff view">
-							<button
-								type="button"
-								class="fi-seg-btn ws-interactive"
-								class:is-active={effectiveMode !== 'diff'}
-								onclick={() => setViewMode('code')}
-							>
-								File
-							</button>
-							<button
-								type="button"
-								class="fi-seg-btn ws-interactive"
-								class:is-active={effectiveMode === 'diff'}
-								onclick={() => setViewMode('diff')}
-							>
-								Diff
-							</button>
-						</div>
+					{#if modeOptions.length > 0}
+						<SegmentedControl
+							options={modeOptions}
+							value={modeControlValue}
+							ariaLabel={modeControlAriaLabel}
+							role="group"
+							size="sm"
+							onchange={(mode) => setViewMode(mode)}
+						/>
 					{/if}
 
 					<div class="fi-tool-group">
@@ -1070,19 +1042,21 @@
 							</button>
 						{/if}
 
-						<button
-							type="button"
-							class="fi-tool-icon ws-interactive"
-							title="Refresh"
-							aria-label="Refresh file"
-							onclick={() => {
-								refreshTick += 1;
-							}}
-						>
-							<Icons name="refresh" size={13} />
-						</button>
+						{#if !isMobile}
+							<button
+								type="button"
+								class="fi-tool-icon ws-interactive"
+								title="Refresh"
+								aria-label="Refresh file"
+								onclick={() => {
+									refreshTick += 1;
+								}}
+							>
+								<Icons name="refresh" size={13} />
+							</button>
+						{/if}
 					</div>
-				{:else if !isProtectedError}
+				{:else if !isProtectedError && !isMobile}
 					<button
 						type="button"
 						class="fi-tool-icon ws-interactive"
@@ -1214,6 +1188,8 @@
 						{data}
 						onOpenPath={(p, opts) => navigateInTab(p, opts)}
 					/>
+				{:else if isMermaidFile && effectiveMode === 'preview'}
+					<FileDiagramView {data} />
 				{:else if data.kind === 'html' && effectiveMode === 'preview'}
 					<FileStructuredView
 						{machine}
@@ -1441,55 +1417,69 @@
 		color: var(--ws-ink);
 	}
 
-	/* Mobile 48px consolidated header (back + filename + parent subtitle + primary action) */
+	/* Mobile 48px pushed navigation header (replaces TopHeader — matches TopHeader geometry) */
 	.fi-mob-head {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 6px;
+		gap: 4px;
+		height: 48px;
 		min-height: 48px;
-		padding: 3px 4px;
+		padding: 0 10px 0 6px;
 		box-sizing: border-box;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-canvas-bg);
+		border-bottom: 1px solid var(--ws-hairline);
+		background: var(--ws-header-glass, var(--ws-canvas-bg));
+		backdrop-filter: blur(16px);
+		-webkit-backdrop-filter: blur(16px);
 		flex: none;
 		min-width: 0;
 	}
 
 	.fi-mob-back {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
-		min-height: 44px;
-		min-width: 44px;
-		padding: 0 8px;
+		justify-content: center;
+		width: 34px;
+		height: 34px;
+		padding: 0;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-md);
-		font-weight: 500;
+		color: var(--ws-ink);
 		cursor: pointer;
 		flex: none;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.fi-mob-back::after {
+		content: '';
+		position: absolute;
+		inset: -5px;
+	}
+	.fi-mob-back:active {
+		background: var(--hk-hover);
+		transform: scale(0.97);
 	}
 
 	.fi-mob-title-group {
 		display: flex;
 		flex-direction: column;
-		align-items: center;
+		align-items: flex-start;
 		justify-content: center;
 		flex: 1 1 auto;
 		min-width: 0;
+		padding-left: 2px;
 		gap: 1px;
 	}
 
 	.fi-mob-title {
 		max-width: 100%;
-		text-align: center;
-		font-size: var(--ws-text-md);
+		font-size: 14px;
 		font-weight: 600;
-		line-height: 1.25;
+		line-height: 17px;
+		letter-spacing: -0.015em;
 		color: var(--ws-ink);
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -1499,11 +1489,11 @@
 	.fi-mob-sub {
 		display: inline-flex;
 		align-items: center;
-		justify-content: center;
+		justify-content: flex-start;
 		max-width: 100%;
 		min-width: 0;
 		font-size: 11px;
-		line-height: 1.25;
+		line-height: 14px;
 		color: var(--ws-ink-3);
 		white-space: nowrap;
 	}
@@ -1522,7 +1512,7 @@
 	}
 
 	.fi-mob-sub--btn {
-		padding: 0 4px;
+		padding: 0;
 		border: 0;
 		border-radius: 3px;
 		background: transparent;
@@ -1533,22 +1523,38 @@
 	.fi-mob-actions {
 		display: inline-flex;
 		align-items: center;
-		min-width: 44px;
+		gap: 4px;
 		justify-content: flex-end;
 		flex: none;
 	}
 
 	.fi-mob-icon {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 44px;
-		height: 44px;
+		width: 34px;
+		height: 34px;
+		padding: 0;
 		border: 0;
-		border-radius: var(--ws-radius-sm);
+		border-radius: var(--ws-radius-btn-md, 7px);
 		background: transparent;
 		color: var(--ws-ink-2);
 		cursor: pointer;
+		transition:
+			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+	}
+	.fi-mob-icon::after {
+		content: '';
+		position: absolute;
+		inset: -5px;
+	}
+	.fi-mob-icon:active {
+		background: var(--hk-hover);
+		color: var(--ws-ink);
+		transform: scale(0.97);
 	}
 
 	/* Adaptive Sub-Header Toolbar */
@@ -1737,46 +1743,23 @@
 		white-space: nowrap;
 	}
 
-	.fi-seg {
-		display: inline-flex;
-		align-items: center;
-		gap: 2px;
-		padding: 2px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-seg-track-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
-	}
-
-	.fi-seg-btn {
-		height: 22px;
-		padding: 0 8px;
-		border: 0;
-		border-radius: 4px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-	}
-	.fi-seg-btn.is-active {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
 	.fi-tool-icon {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 26px;
-		height: 26px;
+		width: 28px;
+		height: 28px;
 		border: 1px solid transparent;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-2);
 		cursor: pointer;
+	}
+	.fi-tool-icon::after {
+		content: '';
+		position: absolute;
+		inset: -8px;
 	}
 	.fi-tool-icon.is-active {
 		background: var(--ws-surface-muted);
@@ -1914,8 +1897,7 @@
 		.fi-tab:hover .fi-tab-close {
 			opacity: 1;
 		}
-		.fi-mob-back:hover,
-		.fi-seg-btn:hover {
+		.fi-mob-back:hover {
 			color: var(--ws-ink);
 		}
 		.fi-toc-btn:hover {
@@ -1933,24 +1915,13 @@
 
 	@media (max-width: 767.98px) {
 		.fi-subbar.is-mobile-strip {
-			padding: 4px 10px;
-			min-height: 44px;
-			gap: 6px;
-		}
-		.fi-tool-icon {
-			min-width: 44px;
-			min-height: 44px;
-			width: 44px;
-			height: 44px;
-		}
-		.fi-seg-btn {
-			min-height: 44px;
-			height: 44px;
-			padding: 0 12px;
+			padding: 5px 12px;
+			min-height: 38px;
+			gap: 8px;
 		}
 		.fi-primary-btn,
 		.fi-secondary-btn {
-			min-height: 44px;
+			min-height: 40px;
 			padding: 0 14px;
 		}
 	}

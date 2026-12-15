@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
+	import { enhanceMarkdown, type EnhanceMarkdownOptions } from '$lib/workspace/diagrams';
 	import { formatFileAnchor } from '$lib/workspace/fs';
 	import {
 		handleMarkdownClick,
@@ -14,13 +15,17 @@
 		workspaceStore.draftNewThread ? undefined : workspaceStore.activeThread
 	);
 	let isMainThreadWorking = $derived(activeThread?.status === 'working');
+	let asideMachine = $derived(activeThread?.machine || workspaceStore.activeMachineSlug || '');
+	let asideWorktree = $derived(activeThread?.worktree || workspaceStore.activeWorktreePath || undefined);
 
 	let copied = $state(false);
 	let branching = $state(false);
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
 	let renderedAnswer = $derived(
-		aside && aside.status === 'ready' && aside.answerMd ? renderMarkdown(aside.answerMd) : ''
+		aside && aside.status === 'ready' && aside.answerMd
+			? renderMarkdown(aside.answerMd, { baseDir: asideWorktree })
+			: ''
 	);
 
 	let metaLabel = $derived.by(() => {
@@ -92,14 +97,22 @@
 		});
 	}
 
-	function markdownCopyDelegate(node: HTMLElement): { destroy: () => void } {
+	function markdownCopyDelegate(
+		node: HTMLElement,
+		opts?: EnhanceMarkdownOptions
+	): { update: (next?: EnhanceMarkdownOptions) => void; destroy: () => void } {
 		const onClick = (e: MouseEvent) => {
 			handleMarkdownClick(e, handleAsideFileLink);
 		};
 		node.addEventListener('click', onClick);
+		const enhanced = enhanceMarkdown(node, opts);
 		return {
+			update(next?: EnhanceMarkdownOptions) {
+				enhanced.update(next);
+			},
 			destroy() {
 				node.removeEventListener('click', onClick);
+				enhanced.destroy();
 			}
 		};
 	}
@@ -134,7 +147,10 @@
 
 		<div class="aside-question">{aside.question}</div>
 
-		<div class="aside-body ws-scroll" use:markdownCopyDelegate>
+		<div
+			class="aside-body ws-scroll"
+			use:markdownCopyDelegate={{ machine: asideMachine, worktree: asideWorktree }}
+		>
 			{#if aside.status === 'loading'}
 				<div class="aside-loading" role="status">
 					<span class="aside-loading-lead">

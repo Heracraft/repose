@@ -165,15 +165,18 @@ type row struct {
 	// AutoExtend: an agent's ask for more time on its machine's live
 	// grant, at the same scope, is granted without asking (I-2050).
 	AutoExtend bool
+	// AutoRead: an agent's ask for a safe read-only narrow scope is
+	// granted immediately without waking the owner (I-2344).
+	AutoRead bool
 }
 
-const rowCols = `id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at, created_at, mcp_off, auto_extend`
+const rowCols = `id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at, created_at, mcp_off, auto_extend, auto_read`
 
 func scanRow(r pgx.Row) (*row, error) {
 	var x row
 	var inputs []byte
 	var kind string
-	if err := r.Scan(&x.ID, &x.UserID, &x.Name, &kind, &inputs, &x.Sealed, &x.SealedKeyID, &x.MCPCache, &x.EnvDefault, &x.Status, &x.StatusReason, &x.StatusAt, &x.CheckedAt, &x.CreatedAt, &x.MCPOff, &x.AutoExtend); err != nil {
+	if err := r.Scan(&x.ID, &x.UserID, &x.Name, &kind, &inputs, &x.Sealed, &x.SealedKeyID, &x.MCPCache, &x.EnvDefault, &x.Status, &x.StatusReason, &x.StatusAt, &x.CheckedAt, &x.CreatedAt, &x.MCPOff, &x.AutoExtend, &x.AutoRead); err != nil {
 		return nil, err
 	}
 	x.Kind = cn.Kind(kind)
@@ -365,10 +368,11 @@ func (s *Service) check(ctx context.Context, id uuid.UUID, kind cn.Kind, inputs 
 
 // ConnectInput is POST /v1/me/connectors.
 type ConnectInput struct {
-	Kind   string            `json:"kind"`
-	Name   string            `json:"name"`
-	Inputs map[string]string `json:"inputs"`
-	Token  string            `json:"token"`
+	Kind     string            `json:"kind"`
+	Name     string            `json:"name"`
+	Inputs   map[string]string `json:"inputs"`
+	Token    string            `json:"token"`
+	AutoRead bool              `json:"auto_read,omitempty"`
 }
 
 func (s *Service) checkName(ctx context.Context, q store.Querier, userID uuid.UUID, kind cn.Kind, name string) error {
@@ -415,6 +419,9 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 	}
 	if def.SetupOnly {
 		return nil, refuse(http.StatusBadRequest, "invalid", "Connect "+def.Title+" from its page under Connectors.")
+	}
+	if in.AutoRead && !def.HasNarrow() {
+		return nil, refuse(http.StatusBadRequest, "invalid", def.Title+" does not support narrow scopes.")
 	}
 	if in.Name == "" {
 		in.Name = string(kind)
@@ -468,8 +475,8 @@ func (s *Service) Connect(ctx context.Context, userID uuid.UUID, in ConnectInput
 			return err
 		}
 		now := s.now()
-		if _, err := tx.Exec(ctx, `insert into connectors (id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at, mcp_off)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nullif($11, ''), $12, $12, $13)`, id, userID, in.Name, string(kind), ij, sealed, keyID, nullJSON(cache), others == 0, status, reason, now, cres.mcpOff); err != nil {
+		if _, err := tx.Exec(ctx, `insert into connectors (id, user_id, name, kind, inputs, sealed, sealed_key_id, mcp_cache, env_default, status, status_reason, status_at, checked_at, mcp_off, auto_read)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, nullif($11, ''), $12, $12, $13, $14)`, id, userID, in.Name, string(kind), ij, sealed, keyID, nullJSON(cache), others == 0, status, reason, now, cres.mcpOff, in.AutoRead); err != nil {
 			return err
 		}
 		_, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_connect", id.String(), map[string]any{"kind": string(kind)})
@@ -546,13 +553,15 @@ func (s *Service) Check(ctx context.Context, userID uuid.UUID, name string) (*Vi
 }
 
 // PatchInput is PATCH /v1/me/connectors/{name}: any of a new name, the env
-// default, new inputs, a new token, the auto-extend switch (I-2050).
+// default, new inputs, a new token, the auto-extend switch (I-2050), or the
+// auto-read switch (I-2344).
 type PatchInput struct {
 	Name       *string           `json:"name,omitempty"`
 	EnvDefault *bool             `json:"env_default,omitempty"`
 	Inputs     map[string]string `json:"inputs,omitempty"`
 	Token      *string           `json:"token,omitempty"`
 	AutoExtend *bool             `json:"auto_extend,omitempty"`
+	AutoRead   *bool             `json:"auto_read,omitempty"`
 }
 
 // Patch renames, sets the env default, or replaces inputs or the token
@@ -569,6 +578,9 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 	def := cn.Lookup(r.Kind)
 	if def == nil {
 		return nil, refuse(http.StatusBadRequest, "invalid", "Repose cannot change this connector yet.")
+	}
+	if in.AutoRead != nil && *in.AutoRead && !def.HasNarrow() {
+		return nil, refuse(http.StatusBadRequest, "invalid", def.Title+" does not support narrow scopes.")
 	}
 	inputs := r.Inputs
 	sealed, keyID := r.Sealed, r.SealedKeyID
@@ -677,6 +689,14 @@ func (s *Service) Patch(ctx context.Context, userID uuid.UUID, name string, in P
 				return err
 			}
 			if _, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_auto_extend", r.ID.String(), map[string]any{"kind": string(r.Kind), "on": *in.AutoExtend}); err != nil {
+				return err
+			}
+		}
+		if in.AutoRead != nil && *in.AutoRead != r.AutoRead {
+			if _, err := tx.Exec(ctx, "update connectors set auto_read = $2 where id = $1", r.ID, *in.AutoRead); err != nil {
+				return err
+			}
+			if _, err := store.Audit(ctx, tx, "user:"+userID.String(), "connector_auto_read", r.ID.String(), map[string]any{"kind": string(r.Kind), "on": *in.AutoRead}); err != nil {
 				return err
 			}
 		}
@@ -1003,18 +1023,20 @@ func (s *Service) authFailed(ctx context.Context, connectorID uuid.UUID, grantID
 		return err
 	}
 	def := cn.Lookup(r.Kind)
-	// GitHub (no parent) is checked too, with a fresh token from the App:
-	// a 401 from a machine may be a token past its hour or one revoked as
-	// its grant ended (critic cr-cn-more P1-2).
-	checkable := def != nil && (def.HasParent && len(r.Sealed) > 0 && s.Proxy != nil || r.Kind == cn.KindGitHub && s.GitHub != nil)
+	// GitHub and Azure (no parent) are checked too, with fresh tokens:
+	// a 401 from a machine may be an expired token or a path-level refusal
+	// rather than a broken connector (critic cr-cn-more P1-2, DECISIONS I-2338).
+	checkable := def != nil && (def.HasParent && len(r.Sealed) > 0 && s.Proxy != nil ||
+		r.Kind == cn.KindGitHub && s.GitHub != nil ||
+		r.Kind == cn.KindAzure && s.Entra != nil && s.Issuer != nil)
 	if !checkable {
 		return s.markBroken(ctx, connectorID, "auth_failed")
 	}
-	if r.Kind == cn.KindGitHub && r.CheckedAt != nil && s.now().Sub(*r.CheckedAt) < authCheckEvery {
-		// Checked a moment ago: one check (a GitHub mint) per connector a
-		// minute, however many machines report (critic cr-cn-more P2-A).
-		// A parent kind's check is one proxy call and is not limited; the
-		// re-mint window bounds what it may lead to.
+	if (r.Kind == cn.KindGitHub || r.Kind == cn.KindAzure) && r.CheckedAt != nil && s.now().Sub(*r.CheckedAt) < authCheckEvery {
+		// Checked a moment ago: one check per connector a minute, however many
+		// machines report (critic cr-cn-more P2-A). A parent kind's check is
+		// one proxy call and is not limited; the re-mint window bounds what it
+		// may lead to.
 		return nil
 	}
 	_, cerr := s.check(withCheckUser(ctx, r.UserID), r.ID, r.Kind, r.Inputs, r.Sealed)
@@ -1024,6 +1046,9 @@ func (s *Service) authFailed(ctx context.Context, connectorID uuid.UUID, grantID
 		s.log().Info("connector refusal not confirmed by its check", "event", "connector_auth_check", "connector_id", connectorID.String(), "kind", string(r.Kind), "outcome", "ok")
 		if _, err := s.Pool.Exec(ctx, "update connectors set checked_at = $2 where id = $1", connectorID, s.now()); err != nil {
 			return err
+		}
+		if grantID != nil && r.Kind == cn.KindAzure {
+			s.refreshAzureGrant(ctx, *grantID)
 		}
 		if grantID != nil && def.Method == cn.MethodMint {
 			// A narrow grant's refusal is its scope's own: a provider may

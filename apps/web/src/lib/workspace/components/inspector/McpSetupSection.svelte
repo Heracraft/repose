@@ -18,6 +18,7 @@
 	} from '$lib/workspace/mcpForm';
 	import type { MCPServerItem } from '$lib/workspace/types';
 	import Icons from '../shell/Icons.svelte';
+	import SegmentedControl from '../shell/SegmentedControl.svelte';
 
 	let {
 		machineSlug,
@@ -302,32 +303,20 @@
 					<span class="mcp-form-heading">
 						{editingName ? `Edit ${editingName}` : 'Add MCP server'}
 					</span>
-					<div class="mcp-seg" role="group" aria-label="MCP transport type">
-						<button
-							type="button"
-							class="mcp-seg-btn ws-interactive"
-							class:is-selected={draft.mode === 'remote'}
-							aria-pressed={draft.mode === 'remote'}
-							onclick={() => {
-								draft.mode = 'remote';
-								formError = null;
-							}}
-						>
-							Remote URL
-						</button>
-						<button
-							type="button"
-							class="mcp-seg-btn ws-interactive"
-							class:is-selected={draft.mode === 'stdio'}
-							aria-pressed={draft.mode === 'stdio'}
-							onclick={() => {
-								draft.mode = 'stdio';
-								formError = null;
-							}}
-						>
-							Stdio command
-						</button>
-					</div>
+					<SegmentedControl
+						options={[
+							{ value: 'remote', label: 'Remote URL' },
+							{ value: 'stdio', label: 'Stdio command' }
+						]}
+						value={draft.mode}
+						ariaLabel="MCP transport type"
+						role="group"
+						size="sm"
+						onchange={(v) => {
+							draft.mode = v;
+							formError = null;
+						}}
+					/>
 				</div>
 
 				<div class="mcp-field">
@@ -348,26 +337,17 @@
 					<div class="mcp-field">
 						<div class="mcp-label-row">
 							<label class="mcp-label" for="mcp-url">Server URL</label>
-							<div class="mcp-mini-seg" role="group" aria-label="Remote protocol">
-								<button
-									type="button"
-									class="mcp-mini-seg-btn ws-interactive"
-									class:is-selected={draft.remoteTransport === 'http'}
-									aria-pressed={draft.remoteTransport === 'http'}
-									onclick={() => (draft.remoteTransport = 'http')}
-								>
-									HTTP
-								</button>
-								<button
-									type="button"
-									class="mcp-mini-seg-btn ws-interactive"
-									class:is-selected={draft.remoteTransport === 'sse'}
-									aria-pressed={draft.remoteTransport === 'sse'}
-									onclick={() => (draft.remoteTransport = 'sse')}
-								>
-									SSE
-								</button>
-							</div>
+							<SegmentedControl
+								options={[
+									{ value: 'http', label: 'HTTP' },
+									{ value: 'sse', label: 'SSE' }
+								]}
+								value={draft.remoteTransport}
+								ariaLabel="Remote protocol"
+								role="group"
+								size="sm"
+								onchange={(v) => (draft.remoteTransport = v)}
+							/>
 						</div>
 						<input
 							id="mcp-url"
@@ -861,55 +841,6 @@
 		color: var(--ws-ink);
 	}
 
-	.mcp-seg {
-		display: inline-flex;
-		padding: 2px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-seg-track-bg);
-		border: 1px solid var(--ws-border-soft);
-	}
-
-	.mcp-seg-btn {
-		height: 26px;
-		padding: 0 9px;
-		border: 0;
-		border-radius: calc(var(--ws-radius-sm) - 2px);
-		background: transparent;
-		color: var(--ws-ink-2);
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		cursor: pointer;
-	}
-	.mcp-seg-btn.is-selected {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
-	.mcp-mini-seg {
-		display: inline-flex;
-		padding: 1px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-seg-track-bg);
-		border: 1px solid var(--ws-border-soft);
-	}
-
-	.mcp-mini-seg-btn {
-		height: 20px;
-		padding: 0 7px;
-		border: 0;
-		border-radius: calc(var(--ws-radius-sm) - 2px);
-		background: transparent;
-		color: var(--ws-ink-3);
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		cursor: pointer;
-	}
-	.mcp-mini-seg-btn.is-selected {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-	}
-
 	.mcp-field {
 		display: flex;
 		flex-direction: column;
@@ -1354,7 +1285,6 @@
 	/* 44px touch targets on mobile */
 	@media (max-width: 767.98px) {
 		.mcp-add-btn,
-		.mcp-seg-btn,
 		.mcp-input,
 		.mcp-primary-btn,
 		.mcp-subtle-btn,
@@ -1364,10 +1294,6 @@
 		.mcp-copy-btn,
 		.mcp-disclosure {
 			min-height: 44px;
-		}
-		.mcp-mini-seg-btn {
-			min-height: 36px;
-			padding: 0 10px;
 		}
 		.mcp-kv-inputs {
 			grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px;

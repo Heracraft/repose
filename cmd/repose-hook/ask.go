@@ -838,7 +838,7 @@ func opened(code int, body []byte, o subOpts, c *http.Client) (hooks.AskState, *
 		case code == http.StatusNotFound && strings.Contains(string(body), "invalid_scope"):
 			msg := fmt.Sprintf("the %s connector has no scope %s", o.grant, o.scope)
 			if e, ok := connectorEntry(o.grant); ok {
-				if help := e.ScopeHelp(); help != "" {
+				if help := e.ScopeHintFor(o.scope); help != "" {
 					msg += " (" + help + ")"
 				}
 			}

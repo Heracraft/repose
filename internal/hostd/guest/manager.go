@@ -1263,9 +1263,10 @@ func (m *Manager) Hello() *hostdv1.Hello {
 	h.Os, h.MemBytes, h.Vcpus, h.Cores = hostinfo.OS(), m.cfg.TotalMemBytes, hostinfo.VCPUs(), m.cfg.Cores
 	h.HostBootId, h.HostBootAt = m.hostBootInfo()
 	// "connectors": this hostd relays UpdateConnectors and the connector
-	// fields; "connector_forward": it also binds vsock 5300 and reaches
-	// the proxy (DECISIONS I-1844, I-1860).
-	h.Features = append(h.Features, connectors.FeatureGuest)
+	// fields; "connector_products_128": accepts up to 128 narrow products per
+	// connector (I-2337); "connector_forward": it also binds vsock 5300 and
+	// reaches the proxy (DECISIONS I-1844, I-1860).
+	h.Features = append(h.Features, connectors.FeatureGuest, connectors.FeatureWideProducts)
 	if m.d.ConnFwd != nil {
 		h.Features = append(h.Features, connectors.FeatureForward, connectors.FeatureGitHubRelay)
 	}

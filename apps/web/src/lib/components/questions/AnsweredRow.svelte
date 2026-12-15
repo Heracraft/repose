@@ -10,7 +10,7 @@
 	import { resolve } from '$app/paths';
 	import { agentLink } from '$lib/agent-link';
 	import { dateTime } from '$lib/format';
-	import { scopeText } from '$lib/connectorScope';
+	import ScopeValue from '$lib/components/ScopeValue.svelte';
 	import type { AnsweredRow } from '$lib/question-view';
 
 	let {
@@ -29,9 +29,7 @@
 	 * so three grants of one connector do not read as one row three times. */
 	let granted = $derived.by(() => {
 		const g = q.grant;
-		if (!g || q.state !== 'answered' || q.answer !== 'granted') return '';
-		const scope = scopeText(g.scope);
-		const what = scope.named && g.repo ? `${scope.text} on ${g.repo}` : scope.text;
+		if (!g || q.state !== 'answered' || q.answer !== 'granted') return null;
 		const h = Math.round(g.duration_s / 360) / 10;
 		const long =
 			g.duration_s < 3600
@@ -39,7 +37,7 @@
 				: h === 1
 					? '1 hour'
 					: `${h} hours`;
-		return `${what} · ${long}`;
+		return { scope: g.scope, repo: g.repo, duration: long };
 	});
 
 	let open = $state(false);
@@ -117,7 +115,9 @@
 					>{#if row.rest}<span aria-hidden="true">&nbsp;·&nbsp;</span
 						>{row.rest}{/if}{:else}{row.rest}{/if}{#if granted}<span aria-hidden="true"
 						>&nbsp;·&nbsp;</span
-					>{granted}{/if}</span
+					><ScopeValue scope={granted.scope} repo={granted.repo} mono={false} /><span
+						aria-hidden="true">&nbsp;·&nbsp;</span
+					>{granted.duration}{/if}</span
 			>
 		</p>
 	</div>

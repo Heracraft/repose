@@ -528,8 +528,8 @@ func TestF1ScopeInSubIsEnforced(t *testing.T) {
 	if _, _, sealed = delivery(); len(sealed) == 0 {
 		t.Fatalf("narrow read: no sealed child")
 	}
-	if c := last(); c.RoleArn != viewer || !strings.Contains(c.Policy, `"arn:aws:s3:::my-bucket"`) || !strings.Contains(c.Policy, `"s3:prefix":["logs*"]`) ||
-		!strings.Contains(c.Policy, `"arn:aws:s3:::my-bucket/logs*"`) || strings.Contains(c.Policy, "s3:PutObject") || strings.Contains(c.Policy, "ListAllMyBuckets") {
+	if c := last(); c.RoleArn != viewer || !strings.Contains(c.Policy, `"arn:aws:s3:::my-bucket"`) || !strings.Contains(c.Policy, `"s3:prefix":["logs","logs/*"]`) ||
+		!strings.Contains(c.Policy, `"arn:aws:s3:::my-bucket/logs"`) || !strings.Contains(c.Policy, `"arn:aws:s3:::my-bucket/logs/*"`) || strings.Contains(c.Policy, "s3:PutObject") || strings.Contains(c.Policy, "ListAllMyBuckets") {
 		t.Fatalf("narrow read assume: role %s policy %s", c.RoleArn, c.Policy)
 	}
 	if _, err := e.svc.Issue(e.ctx, connectors.IssueInput{UserID: e.user, Name: "aws", ProjectID: e.proj, Scope: "lambda:edit:deploy-fn", Via: cn.ViaCLI}); err != nil {

@@ -280,11 +280,14 @@ func TestAgentRelayPeersMessagesSubagentsAndNoFalsePositives(t *testing.T) {
 	if !got.RelayAvailable || !got.RelayEnabled {
 		t.Fatalf("expected relay available & enabled, got %+v", got)
 	}
-	if len(got.Peers) != 2 {
-		t.Fatalf("peers len = %d, want 2", len(got.Peers))
+	if len(got.Peers) != 3 {
+		t.Fatalf("peers len = %d, want 3 (2 tmux peers + 1 workspace thread): %+v", len(got.Peers), got.Peers)
 	}
-	if got.Peers[0].ThreadID != "thr-relay-alpha" {
-		t.Fatalf("expected peer 0 linked to thr-relay-alpha, got %q", got.Peers[0].ThreadID)
+	if got.Peers[0].Terminal != "tmux" || got.Peers[0].ThreadID != "" {
+		t.Fatalf("expected tmux peer 0 NOT linked to a Workspace thread, got %+v", got.Peers[0])
+	}
+	if got.Peers[2].Terminal != "workspace" || got.Peers[2].ThreadID != "thr-relay-alpha" {
+		t.Fatalf("expected peer 2 to be Workspace thread thr-relay-alpha, got %+v", got.Peers[2])
 	}
 	if len(got.Messages) != 2 {
 		t.Fatalf("expected exactly 2 observed messages (no false positives), got %d: %+v", len(got.Messages), got.Messages)
@@ -646,5 +649,128 @@ func TestPaneRunsLiveAgentRejectsSuspendedOrBackgroundedShellForeground(t *testi
 	// Non-shell foreground command (e.g. versioned wrapper or node) with live child claude: MUST return true!
 	if !paneRunsLiveAgent(tmuxPaneInfo{Command: "node", PID: 100}, AgentClaude, procRoot) {
 		t.Fatal("expected non-shell foreground command with live child claude process to be accepted")
+	}
+}
+
+func TestRelayViewTmuxPeerNeverHijacksWorkspaceThreadAndBroadcastMixedStatus(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /relay/agents", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"agents": []map[string]any{
+				{
+					"id":       "tmux-ops-1",
+					"agent":    "codex",
+					"name":     "ops-shell",
+					"dir":      "repo",
+					"branch":   "main",
+					"pane":     "%3",
+					"terminal": "tmux",
+					"state":    "idle",
+					"reach":    "typed",
+					"can_send": true,
+				},
+				{
+					"id":        "ws-thr-codex-1",
+					"agent":     "codex",
+					"name":      "codex-ws",
+					"dir":       "repo",
+					"branch":    "main",
+					"terminal":  "workspace",
+					"state":     "idle",
+					"reach":     "workspace",
+					"can_send":  true,
+					"thread_id": "thr-codex-ws",
+				},
+			},
+		})
+	})
+	mux.HandleFunc("POST /relay/send", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"msg_id":  "relay-tmux-1",
+			"to":      "tmux-ops-1",
+			"to_name": "ops-shell",
+			"state":   "waiting",
+		})
+	})
+
+	sock := startMockHooksSocket(t, mux)
+	srv, ts, local := newRelayTestServer(t, sock, nil)
+	srv.runner.simulateLocal = true
+	srv.runner.streamStepDelay = 2 * time.Millisecond
+	srv.tmuxInspectFn = func(_ context.Context, _ string) (tmuxPaneInfo, error) {
+		return tmuxPaneInfo{Command: "codex", PID: 4321}, nil
+	}
+	srv.relayDeliverFn = func(_ context.Context, _ RelayPeerAgent, _ string) (string, error) {
+		return "queued", nil
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	srv.runner.mu.Lock()
+	srv.runner.managed[threadKey(local, "thr-codex-ws")] = &ThreadDetail{
+		ThreadSummary: ThreadSummary{
+			ID:        "thr-codex-ws",
+			Machine:   local,
+			Title:     "Codex Workspace Thread",
+			Agent:     AgentCodex,
+			Model:     "gpt-5.4",
+			Worktree:  "repo",
+			Branch:    "main",
+			Status:    "idle",
+			Bucket:    BucketReady,
+			UpdatedAt: now,
+		},
+		Turns:            []Turn{},
+		Queue:            []QueuedMessage{},
+		PendingApprovals: []PendingApproval{},
+	}
+	srv.runner.mu.Unlock()
+
+	// 1. Regression: tmux peer ops-shell must NEVER receive thr-codex-ws as its ThreadID.
+	resp, err := http.Get(ts.URL + "/api/v1/machines/" + local + "/agents/relay")
+	if err != nil {
+		t.Fatalf("GET relay: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var got AgentRelayResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode relay: %v", err)
+	}
+	var opsPeer, wsPeer *RelayPeerAgent
+	for i := range got.Peers {
+		switch got.Peers[i].ID {
+		case "tmux-ops-1":
+			opsPeer = &got.Peers[i]
+		case "ws-thr-codex-1":
+			wsPeer = &got.Peers[i]
+		}
+	}
+	if opsPeer == nil || wsPeer == nil {
+		t.Fatalf("expected both tmux and workspace codex peers, got %+v", got.Peers)
+	}
+	if opsPeer.ThreadID != "" {
+		t.Fatalf("tmux peer ops-shell falsely linked to thread %q", opsPeer.ThreadID)
+	}
+	if wsPeer.ThreadID != "thr-codex-ws" {
+		t.Fatalf("workspace peer thread_id = %q, want thr-codex-ws", wsPeer.ThreadID)
+	}
+
+	// 2. Regression: human @all broadcast with 1 delivered (workspace) + 1 queued (tmux)
+	// must report aggregate top-level status "queued" (matching aggregateBroadcastStatus).
+	bResp := doJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/machines/"+local+"/agents/relay/send", RelaySendRequest{
+		To:   "@all",
+		Text: "Run smoke checks",
+	})
+	defer func() { _ = bResp.Body.Close() }()
+	if bResp.StatusCode != http.StatusOK {
+		t.Fatalf("broadcast status = %d, want 200", bResp.StatusCode)
+	}
+	var bGot RelaySendResponse
+	if err := json.NewDecoder(bResp.Body).Decode(&bGot); err != nil {
+		t.Fatalf("decode broadcast: %v", err)
+	}
+	if !bGot.Broadcast || bGot.Status != "queued" || bGot.Message.Status != "queued" {
+		t.Fatalf("expected mixed delivered+queued broadcast status=queued, got status=%q msg.status=%q recips=%+v", bGot.Status, bGot.Message.Status, bGot.Recipients)
 	}
 }

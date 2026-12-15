@@ -287,6 +287,10 @@ func (m *piRPCManager) runTurnOnce(ctx context.Context, machine, threadID, turnI
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
 	}
+	if spec.OnProcessPID != nil && pid > 1 {
+		spec.OnProcessPID(pid)
+		defer spec.OnProcessPID(0)
+	}
 
 	waitDone := make(chan struct{})
 	var waitErr error

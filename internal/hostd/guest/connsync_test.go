@@ -8,6 +8,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/heracraft/repose/internal/connectors"
 	guestdv1 "github.com/heracraft/repose/internal/gen/guestd/v1"
 	hostdv1 "github.com/heracraft/repose/internal/gen/hostd/v1"
 )
@@ -281,5 +282,41 @@ func TestHostdDataDrivenMetadataAndHoldback(t *testing.T) {
 	}
 	if len(h.guestd(gid1).Connectors()[0].GetProducts()) != 2 {
 		t.Fatalf("updated products not delivered to guestd")
+	}
+}
+
+// TestHostdWideProductsAndLegacyGuestdFallback (DECISIONS I-2337): hostd
+// forwards the full 50-product AWS delivery to a current guestd, and falls
+// back cleanly to LegacyMaxProducts (32) when an older I-2097 guestd refuses
+// with "more than 32 products".
+func TestHostdWideProductsAndLegacyGuestdFallback(t *testing.T) {
+	awsDef := connectors.Lookup(connectors.KindAWS)
+	awsDel := &hostdv1.ConnectorDelivery{
+		Name:        "aws",
+		ConnectorId: "0193d000-0000-7000-8000-0000000000a1",
+		Kind:        string(connectors.KindAWS),
+		Transport:   string(connectors.TransportRelay),
+		Grant:       connectors.GrantNone,
+		State:       connectors.StateOK,
+	}
+	connectors.FillDeliveryMetadata(awsDel, awsDef)
+
+	// 1. Current guestd receives all products.
+	h := connRetryHarness(t)
+	h.createWithConnectors(gid1, []*hostdv1.ConnectorDelivery{awsDel})
+	got := h.guestd(gid1).Connectors()
+	if len(got) != 1 || len(got[0].GetProducts()) != len(awsDef.Products) {
+		t.Fatalf("current guestd got %d products, want %d", len(got[0].GetProducts()), len(awsDef.Products))
+	}
+
+	// 2. Older I-2097 guestd refusing > 32 products gets trimmed retry automatically.
+	h2 := connRetryHarness(t)
+	h2.gopts.FailOnce = map[string]*guestdv1.Error{
+		"WriteConnectors": {Code: CodeInvalidArgument, Message: "write connectors: aws has more than 32 products"},
+	}
+	h2.createWithConnectors(gid1, []*hostdv1.ConnectorDelivery{awsDel})
+	got2 := h2.guestd(gid1).Connectors()
+	if len(got2) != 1 || len(got2[0].GetProducts()) != connectors.LegacyMaxProducts {
+		t.Fatalf("legacy guestd fallback got %d products, want %d", len(got2[0].GetProducts()), connectors.LegacyMaxProducts)
 	}
 }

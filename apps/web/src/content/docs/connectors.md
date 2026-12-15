@@ -13,7 +13,7 @@ Your long-lived keys never enter the machine.
 
 - **API providers** (Coolify, Grafana, Cloudflare): the token stays sealed outside the machine and is swapped into each call on the way out.
 - **Providers that make tokens** (GitHub): each grant gets its own token, narrowed to the scope you approve, deleted when the grant ends. The token stays outside the machine and is swapped into each call on the way out.
-- **Clouds** (AWS, Azure, Google Cloud): nothing is stored. Your cloud trusts repose. AWS calls are signed outside the machine; Azure and Google Cloud machines get credentials that last an hour.
+- **Clouds** (AWS, Azure, Google Cloud): nothing is stored. Your cloud trusts repose. AWS and Azure calls are authenticated outside the machine; Google Cloud machines get credentials that last an hour.
 
 ## Connect a provider
 
@@ -80,6 +80,25 @@ $ repose connectors set aws --auto-extend on
 - An agent that asks for more time at the scope its machine has gets it, up to 24 hours. You get a notice.
 - An ask for a wider scope still waits for your answer.
 - Auto-extend is off until you turn it on.
+
+### Auto-approve safe reads
+
+Approve safe read-only narrow scopes on AWS, Azure, Cloudflare, or GitHub without waking you:
+
+::: tabs
+=== Dashboard
+Turn on **Auto-approve safe reads** when adding a connector, or later under **Connectors** → the connector → **Approvals**.
+=== CLI
+```
+$ repose connectors add aws --auto-read
+$ repose connectors set aws --auto-read on
+```
+:::
+
+- Auto-read approves narrow `:read` scopes for infrastructure metadata, observability, billing, DNS, container registries, and GitHub repositories. It logs a quiet `grant_auto_read` event without sending a channel notification.
+- Auto-read never approves presets (`viewer`, `editor`), any `:edit` scope, secret-value readers, or services whose reads expose stored data or runtime secrets: AWS `s3`, `dynamodb`, `sqs`, `ssm`, `kinesis`, `opensearch`, `athena`, `lambda`, `apigateway`, `ecs`, `codebuild`, `stepfunctions`, `amplify`; Azure `storage`; Cloudflare `kv`, `d1`, `r2`.
+- Adding a safe `:read` scope onto a live narrow `:edit` or sensitive-read grant while auto-extend is off caps the combined grant at the live grant's expiry. On GitHub, mixed `:edit` plus `:read` unions and live presets always ask so write permissions never expand to another repository.
+- Auto-read is off until you turn it on.
 
 Grant without being asked:
 

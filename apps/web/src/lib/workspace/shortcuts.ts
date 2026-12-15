@@ -130,7 +130,14 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 		) {
 			if (inTerminal || isApprovalInputTarget(e.target)) return;
 			const pending = workspaceStore.activePendingApprovals[0];
-			if (!pending || pending.kind === 'question' || pending.kind === 'secret') return;
+			if (
+				!pending ||
+				pending.kind === 'question' ||
+				pending.kind === 'secret' ||
+				pending.kind === 'questionnaire'
+			) {
+				return;
+			}
 			const editable = isEditableTarget(e.target);
 			if (!editable || !hasInputText(e.target)) {
 				if (code === 'KeyY' || key === 'y') {

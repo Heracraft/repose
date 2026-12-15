@@ -21,7 +21,9 @@ export type ApprovalDecision =
 	| 'allow_session'
 	| 'deny'
 	| 'answer'
-	| 'dismiss';
+	| 'dismiss'
+	| 'submit'
+	| 'cancel';
 export type ThreadBucket = 'needs_you' | 'active' | 'ready' | 'settled';
 export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file' | 'diff';
 export type RailGroupMode = 'machine' | 'groups' | 'recent';
@@ -146,6 +148,24 @@ export interface TurnBlock {
 	step_id?: string;
 }
 
+export interface PeerOrigin {
+	from_id: string;
+	from_name: string;
+	from_label?: string;
+	from_agent?: AgentKind;
+	from_thread_id?: string;
+	from_branch?: string;
+	msg_id?: string;
+	reply_to?: string;
+	broadcast_id?: string;
+	is_broadcast?: boolean;
+	to_all?: boolean;
+	recipients?: string[];
+	is_wake?: boolean;
+	wake_kind?: string;
+	received_at?: string;
+}
+
 export interface Turn {
 	id: string;
 	index: number;
@@ -155,6 +175,7 @@ export interface Turn {
 	plan_ready?: boolean;
 	plan_approved?: boolean;
 	system_note?: string;
+	peer_origin?: PeerOrigin;
 	created_at: string;
 	duration_ms?: number;
 	steps: ToolStep[];
@@ -198,11 +219,33 @@ export interface CompactMutationResponse {
 	pending_approvals: PendingApproval[];
 }
 
+export interface QuestionOption {
+	value: string;
+	label: string;
+	description?: string;
+	recommended?: boolean;
+}
+
+export interface QuestionItem {
+	id: string;
+	header?: string;
+	question: string;
+	multi_select?: boolean;
+	options?: QuestionOption[];
+	allow_other?: boolean;
+	required?: boolean;
+}
+
+export interface QuestionAnswer {
+	selected?: string[];
+	other_text?: string;
+}
+
 export interface PendingApproval {
 	id: string;
 	machine: string;
 	thread_id: string;
-	kind: 'connector_grant' | 'tool_exec' | 'secret' | 'question';
+	kind: 'connector_grant' | 'tool_exec' | 'secret' | 'question' | 'questionnaire';
 	connector?: string;
 	provider_kind?: string;
 	scope?: string;
@@ -215,6 +258,10 @@ export interface PendingApproval {
 	command?: string;
 	/** Choice options from repose-ask --options; empty or omitted means free-text input. */
 	options?: string[];
+	/** Ordered structured questions for kind === 'questionnaire'. */
+	questions?: QuestionItem[];
+	/** Structured per-question answers keyed by QuestionItem.id once submitted. */
+	answers?: Record<string, QuestionAnswer>;
 	/** Agent that raised the control-plane question (e.g. claude). */
 	agent?: string;
 	/** Agent window that raised the question (e.g. ap-evt_52331). */
@@ -639,6 +686,8 @@ export interface ApprovalDecisionRequest {
 	scope?: string;
 	/** Free-text or chosen option answer for kind === 'question'. */
 	answer?: string;
+	/** Structured per-question answers keyed by QuestionItem.id for kind === 'questionnaire'. */
+	answers?: Record<string, QuestionAnswer>;
 	/** Base64-encoded value for kind === 'secret' (control plane only; never sent to guest or logged). */
 	secret_value_b64?: string;
 	/** Optional approval kind hint for control-plane fallback on cache miss. */
@@ -675,6 +724,9 @@ export interface WorkspaceEvent {
 		| 'ports.updated'
 		| 'daemon.restarting'
 		| 'resync.required'
+		| 'relay.message'
+		| 'relay.delivery'
+		| 'relay.peers'
 		| 'relay.updated';
 	machine?: string;
 	thread_id?: string;
@@ -762,32 +814,63 @@ export interface OpenFileTab {
 	nonce: number;
 }
 
+export type CanvasMode = 'thread' | 'comms';
+
 export type RelayPeerState = 'working' | 'idle' | 'needs_input';
 
 export interface RelayPeerAgent {
 	id: string;
 	agent: AgentKind;
 	name: string;
+	title?: string;
 	dir?: string;
 	branch?: string;
 	pane?: string;
-	terminal?: 'tmux' | 'herdr' | 'none' | string;
+	terminal?: 'workspace' | 'tmux' | 'herdr' | 'none' | string;
 	state: RelayPeerState;
-	reach?: 'typed' | 'inbox' | 'none' | string;
+	reach?: 'workspace' | 'typed' | 'inbox' | 'none' | string;
 	can_send: boolean;
 	queued?: number;
 	unread?: number;
 	thread_id?: string;
 }
 
-export type RelayMessageStatus = 'delivered' | 'queued' | 'waiting' | 'observed' | 'failed';
+export type RelayMessageStatus =
+	| 'delivered'
+	| 'queued'
+	| 'waiting'
+	| 'woke'
+	| 'replied'
+	| 'skipped'
+	| 'observed'
+	| 'failed';
+
+export interface RelayRecipientStatus {
+	id: string;
+	name: string;
+	agent?: AgentKind;
+	thread_id?: string;
+	status: RelayMessageStatus;
+	queue_position?: number;
+	reason?: string;
+}
 
 export interface RelayMessage {
 	id: string;
+	broadcast_id?: string;
+	is_broadcast?: boolean;
+	to_all?: boolean;
 	from: string;
 	from_name: string;
+	from_agent?: AgentKind;
+	from_thread_id?: string;
+	from_branch?: string;
 	to: string;
 	to_name: string;
+	to_agent?: AgentKind;
+	to_thread_id?: string;
+	to_branch?: string;
+	recipients?: RelayRecipientStatus[];
 	timestamp: string;
 	preview: string;
 	body?: string;
@@ -820,6 +903,7 @@ export interface AgentRelayResponse {
 
 export interface RelaySendRequest {
 	to: string;
+	targets?: string[];
 	text: string;
 	reply_to?: string;
 }
@@ -829,10 +913,12 @@ export interface RelaySendResponse {
 	msg_id: string;
 	to: string;
 	to_name: string;
-	status: 'delivered' | 'queued' | 'waiting';
+	status: RelayMessageStatus;
 	queue_position?: number;
 	hint?: string;
 	thread_id?: string;
+	broadcast?: boolean;
+	recipients?: RelayRecipientStatus[];
 	message: RelayMessage;
 }
 

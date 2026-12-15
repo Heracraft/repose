@@ -609,6 +609,8 @@ test.describe('Workspace fleet sync, transitional labels, and offline recovery (
 			await expect
 				.poll(() => h.sseConnectCount[xlProj.id] ?? 0, { timeout: 8_000 })
 				.toBeGreaterThan(connectsBeforeOffline);
+			// Let any back-to-back online/visibility resume GET settle and EventSource finish opening.
+			await page.waitForTimeout(300);
 
 			const liveThread = makeThread('xl-new', 'th-xl-live-2', 'Post-reconnect live SSE thread');
 			h.threadsByMachine['xl-new'].push(liveThread);
@@ -619,8 +621,14 @@ test.describe('Workspace fleet sync, transitional labels, and offline recovery (
 			izmaProj.state = 'stopping';
 			await page.setViewportSize({ width: 390, height: 844 });
 			await page.goto(`${h.webURL}/workspace`);
+			const backToInbox = page.getByRole('button', { name: /Back to Workspace inbox/i });
 			const inboxTab = page.getByRole('button', { name: /^Inbox/i });
-			if (await inboxTab.isVisible().catch(() => false)) {
+			await expect(
+				page.locator('.mob-machine-group').first().or(backToInbox).or(inboxTab)
+			).toBeVisible({ timeout: 8_000 });
+			if (await backToInbox.isVisible().catch(() => false)) {
+				await backToInbox.click();
+			} else if (await inboxTab.isVisible().catch(() => false)) {
 				await inboxTab.click();
 			}
 			const mobileIzma = page

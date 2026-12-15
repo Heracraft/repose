@@ -24,21 +24,22 @@ import (
 
 // Config holds server configuration for cmd/repose-workspace or embedded tests.
 type Config struct {
-	Addr          string
-	PreviewAddr   string
-	PreviewOrigin string
-	SocketPath    string
-	RepoRoot      string
-	HomeDir       string
-	UIDir         string
-	AttachmentDir string
-	PrefsPath     string
-	TriggersPath  string
-	ThreadsDir    string
-	Demo          bool
-	Mode          string // "local" | "hosted"
-	Version       string
-	Logger        *slog.Logger
+	Addr              string
+	PreviewAddr       string
+	PreviewOrigin     string
+	SocketPath        string
+	RelayBridgeSocket string
+	RepoRoot          string
+	HomeDir           string
+	UIDir             string
+	AttachmentDir     string
+	PrefsPath         string
+	TriggersPath      string
+	ThreadsDir        string
+	Demo              bool
+	Mode              string // "local" | "hosted"
+	Version           string
+	Logger            *slog.Logger
 }
 
 // Server serves the unified workspace REST, SSE, and WebSocket API.
@@ -88,6 +89,7 @@ type Server struct {
 
 	// Agent relay socket & bounded in-memory send history (overridable in tests).
 	hooksSocketPath   string
+	relayBridge       *relayBridge
 	relayDeliverFn    func(ctx context.Context, peer RelayPeerAgent, text string) (string, error)
 	tmuxInspectFn     func(ctx context.Context, target string) (tmuxPaneInfo, error)
 	relayHistoryMu    sync.Mutex
@@ -193,6 +195,8 @@ func NewServer(cfg Config) *Server {
 		},
 	)
 	s.runner.SetCommandActivityHook(s.TriggerPortsScan)
+	s.relayBridge = newRelayBridge(s, defaultWorkspaceRelaySocket(cfg))
+	s.runner.SetRelayBridge(s.relayBridge)
 	s.registerRoutes()
 	return s
 }
@@ -206,6 +210,9 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Close() {
+	if s.relayBridge != nil {
+		s.relayBridge.Close()
+	}
 	s.runner.Close()
 	s.broker.Close()
 }
@@ -329,6 +336,9 @@ func (s *Server) StartWatchers(ctx context.Context) {
 	// Pre-warm live CLI model discovery asynchronously so the first /agents
 	// request returns from cache in <1ms.
 	go s.models.Warm(ctx)
+	if s.relayBridge != nil {
+		s.relayBridge.Start(ctx)
+	}
 
 	go func() {
 		// Reap any expired attachments left in /tmp/repose-paste on startup and hourly thereafter.
@@ -790,6 +800,7 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeDecodeJSONError(w, err)
 		return
 	}
+	req.PeerOrigin = nil // Never accept peer provenance from HTTP/browser callers (I-2340).
 	if len(req.Attachments) > 0 {
 		hydrated, err := s.hydrateAttachments(m, req.Attachments)
 		if err != nil {
@@ -1716,25 +1727,36 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req ApprovalDecisionRequest
-	if err := decodeJSON(w, r, &req, 4096); err != nil {
+	if err := decodeJSON(w, r, &req, 32<<10); err != nil {
 		writeDecodeJSONError(w, err)
 		return
 	}
 	if s.runner.HasPendingToolApproval(m, aid) {
 		dec := strings.ToLower(strings.TrimSpace(req.Decision))
-		if dec == "grant" {
+		if dec == "grant" && len(req.Answers) == 0 {
 			if req.AllowSession || strings.EqualFold(strings.TrimSpace(req.ApprovalScope), "session") {
 				dec = "allow_session"
 			} else {
 				dec = "allow_once"
 			}
 		}
-		res, err := s.runner.ResolveToolApproval(m, aid, dec)
+		res, err := s.runner.ResolveMidTurnApproval(m, aid, dec, req.Answers)
 		if err != nil {
+			if errors.Is(err, ErrApprovalAlreadyResolved) {
+				writeJSONError(w, http.StatusConflict, err.Error())
+				return
+			}
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, normalizeApprovalDecision(res))
+		return
+	}
+	if prev, wasResolved := s.runner.RecentlyResolvedToolApproval(m, aid); wasResolved {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":    ErrApprovalAlreadyResolved.Error(),
+			"approval": prev,
+		})
 		return
 	}
 	res, err := s.gov.DecideApproval(m, aid, req)

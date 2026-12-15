@@ -1370,8 +1370,7 @@
 	}
 	.think-detail {
 		margin: 2px 10px 10px 26px;
-		padding: 6px 10px;
-		border-left: 1.5px solid var(--ws-border-soft);
+		padding: 4px 2px;
 		max-height: 260px;
 		overflow-y: auto;
 		font-size: var(--ws-text-sm);

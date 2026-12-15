@@ -340,6 +340,48 @@ func (m *agyACPManager) ActiveTurns() int {
 	return m.activeTurns
 }
 
+// PIDs returns the live process IDs of the shared ACP daemon(s) owned by this
+// manager so guestd can deduplicate them from raw windowless agents (I-2340).
+func (m *agyACPManager) PIDs() []int {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []int
+	if m.proc != nil && m.proc.isAlive() && m.proc.pid > 1 {
+		out = append(out, m.proc.pid)
+	}
+	if m.supervisedProc != nil && m.supervisedProc.isAlive() && m.supervisedProc.pid > 1 {
+		out = append(out, m.supervisedProc.pid)
+	}
+	return out
+}
+
+// acpRelayMCPServers builds the per-session ACP mcpServers entry that binds
+// `repose-agents` (`repose-mcp relay`) to this exact Workspace thread's
+// ephemeral capability token (DECISIONS I-2340).
+func acpRelayMCPServers(relayToken string) []any {
+	tok := strings.TrimSpace(relayToken)
+	if tok == "" {
+		return []any{}
+	}
+	mcpBin, err := exec.LookPath("repose-mcp")
+	if err != nil {
+		return []any{}
+	}
+	return []any{
+		map[string]any{
+			"name":    "repose-agents",
+			"command": mcpBin,
+			"args":    []string{"relay"},
+			"env": []map[string]string{
+				{"name": "REPOSE_RELAY_TOKEN", "value": tok},
+			},
+		},
+	}
+}
+
 func (m *agyACPManager) beginTurn() {
 	m.mu.Lock()
 	m.activeTurns++
@@ -444,6 +486,9 @@ func (m *agyACPManager) ensureProcess(ctx context.Context, binPath string, super
 		m.proc = proc
 	}
 	m.mu.Unlock()
+	if m.runner != nil {
+		m.runner.triggerRelaySync()
+	}
 	return proc, nil
 }
 
@@ -517,8 +562,12 @@ func startACPProcess(ctx context.Context, binPath string, args []string, homeDir
 		} `json:"agentCapabilities"`
 	}
 	if err := p.call(initCtx, "initialize", map[string]any{
-		"protocolVersion":    1,
-		"clientCapabilities": map[string]any{},
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"elicitation": map[string]any{
+				"form": map[string]any{},
+			},
+		},
 		"clientInfo": map[string]any{
 			"name":    "repose-workspace",
 			"version": "1.0",
@@ -774,7 +823,44 @@ func (p *agyACPProcess) dispatchMessage(msg acpRPCMessage) {
 }
 
 func (p *agyACPProcess) handleServerRequest(msg acpRPCMessage) {
-	if msg.Method != "session/request_permission" {
+	switch msg.Method {
+	case "session/request_permission":
+		var req acpPermissionParams
+		if err := json.Unmarshal(msg.Params, &req); err != nil {
+			_ = p.sendJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  map[string]any{"outcome": map[string]any{"outcome": "cancelled"}},
+			})
+			return
+		}
+
+		p.mu.Lock()
+		sink := p.sinks[req.SessionID]
+		p.mu.Unlock()
+
+		if sink == nil {
+			_ = p.sendJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      msg.ID,
+				"result":  map[string]any{"outcome": map[string]any{"outcome": "cancelled"}},
+			})
+			return
+		}
+
+		replyOutcome := sink.handlePermissionRequest(normalizeRPCIDKey(msg.ID), req)
+		_ = p.sendJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      msg.ID,
+			"result":  map[string]any{"outcome": replyOutcome},
+		})
+		return
+
+	case "elicitation/create":
+		p.handleElicitationRequest(msg)
+		return
+
+	default:
 		_ = p.sendJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      msg.ID,
@@ -785,36 +871,70 @@ func (p *agyACPProcess) handleServerRequest(msg acpRPCMessage) {
 		})
 		return
 	}
+}
 
-	var req acpPermissionParams
-	if err := json.Unmarshal(msg.Params, &req); err != nil {
+func (p *agyACPProcess) handleElicitationRequest(msg acpRPCMessage) {
+	parsed, err := parseACPElicitationRequest(msg.Params)
+	if err != nil {
+		// Non-form modes (e.g. url) or unparseable schemas decline cleanly so the agent can fall back.
+		action := "decline"
+		if parsed.Mode == "" || parsed.Mode == "form" {
+			action = "cancel"
+		}
 		_ = p.sendJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      msg.ID,
-			"result":  map[string]any{"outcome": map[string]any{"outcome": "cancelled"}},
+			"result":  map[string]any{"action": action},
 		})
 		return
 	}
 
 	p.mu.Lock()
-	sink := p.sinks[req.SessionID]
+	sink := p.sinks[parsed.SessionID]
+	if sink == nil && len(p.sinks) == 1 {
+		for _, only := range p.sinks {
+			sink = only
+		}
+	}
 	p.mu.Unlock()
 
 	if sink == nil {
 		_ = p.sendJSON(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      msg.ID,
-			"result":  map[string]any{"outcome": map[string]any{"outcome": "cancelled"}},
+			"result":  map[string]any{"action": "cancel"},
 		})
 		return
 	}
 
-	replyOutcome := sink.handlePermissionRequest(normalizeRPCIDKey(msg.ID), req)
+	result := sink.handleElicitationRequest(normalizeRPCIDKey(msg.ID), parsed)
 	_ = p.sendJSON(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      msg.ID,
-		"result":  map[string]any{"outcome": replyOutcome},
+		"result":  result,
 	})
+}
+
+func (s *acpTurnSink) handleElicitationRequest(reqID string, parsed acpElicitationParsed) map[string]any {
+	if s.runner == nil || len(parsed.Questions) == 0 {
+		return map[string]any{"action": "cancel"}
+	}
+	agent := AgentAgy
+	if s.mgr != nil && s.mgr.agent != "" {
+		agent = s.mgr.agent
+	}
+	suffix := fmt.Sprintf("acp-%s-%s", shortRandHex(3), reqID)
+	dec, cancelled := s.runner.requestQuestionnaire(
+		s.ctx,
+		s.machine,
+		s.threadID,
+		s.turnID,
+		suffix,
+		agent,
+		parsed.Message,
+		parsed.Questions,
+	)
+	return buildACPElicitationResult(parsed, dec.Answers, cancelled || !dec.Allow)
 }
 
 func pickACPPermissionOption(opts []acpPermissionOption, allow, allowSession bool) string {
@@ -1477,7 +1597,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 				params := map[string]any{
 					"sessionId":  spec.SessionID,
 					"cwd":        workDir,
-					"mcpServers": []any{},
+					"mcpServers": acpRelayMCPServers(spec.RelayToken),
 				}
 				if p.canResume {
 					resCtx, cancelRes := context.WithTimeout(ctx, agyACPRPCTimeout)
@@ -1549,7 +1669,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 			forkErr := proc.call(forkCtx, "session/fork", map[string]any{
 				"sessionId":  spec.SessionID,
 				"cwd":        workDir,
-				"mcpServers": []any{},
+				"mcpServers": acpRelayMCPServers(spec.RelayToken),
 			}, &forkRes)
 			cancelFork()
 			if forkErr == nil && forkRes.SessionID != "" {
@@ -1580,7 +1700,7 @@ func (m *agyACPManager) RunTurn(ctx context.Context, machine, threadID, turnID s
 		var newRes acpSessionResult
 		newErr := proc.call(newCtx, "session/new", map[string]any{
 			"cwd":        workDir,
-			"mcpServers": []any{},
+			"mcpServers": acpRelayMCPServers(spec.RelayToken),
 		}, &newRes)
 		cancelNew()
 		if newErr != nil {

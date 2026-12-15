@@ -40,7 +40,7 @@
 	import Dialog from '$lib/components/Dialog.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import Disclosure from '$lib/components/Disclosure.svelte';
-	import { scopeText } from '$lib/connectorScope';
+	import ScopeValue from '$lib/components/ScopeValue.svelte';
 	import { grantPendingWord, isGrantRefused } from '$lib/connectorState';
 	import { historyRows, type HistoryRow } from '$lib/grantHistory';
 	import ConnectorStatus from '$lib/components/ConnectorStatus.svelte';
@@ -346,6 +346,35 @@
 		}
 	}
 
+	async function setAutoExtend(input: HTMLInputElement) {
+		if (!c) return;
+		const on = input.checked;
+		try {
+			c = await patchConnector(c.name, { auto_extend: on });
+		} catch (err) {
+			input.checked = Boolean(c.auto_extend);
+			toastApiError(err, 'Could not update auto-extend.');
+		}
+	}
+
+	async function setAutoRead(input: HTMLInputElement) {
+		if (!c) return;
+		const on = input.checked;
+		try {
+			c = await patchConnector(c.name, { auto_read: on });
+		} catch (err) {
+			input.checked = Boolean(c.auto_read);
+			toastApiError(err, 'Could not update auto-read.');
+		}
+	}
+
+	const supportsNarrow = (conn: Connector) =>
+		conn.has_narrow ??
+		(conn.kind === 'aws' ||
+			conn.kind === 'azure' ||
+			conn.kind === 'cloudflare' ||
+			conn.kind === 'github');
+
 	function openProjectsSheet() {
 		if (!c) return;
 		narrow = c.projects.length !== 0;
@@ -631,10 +660,9 @@
 	{/if}
 {/snippet}
 
-<!-- A scope as a cell prints it: a named scope in mono, a narrow one in words. -->
+<!-- A scope as a cell prints it: a named scope in mono, a narrow one grouped with +N more. -->
 {#snippet scopeCell(scope: string)}
-	{@const s = scopeText(scope)}
-	<span class:hk-mono={s.named}>{s.text}</span>
+	<ScopeValue {scope} />
 {/snippet}
 
 <!-- The connector's own named scopes, each with what it allows. One scope needs no choice. -->
@@ -943,7 +971,9 @@
 												>{grantPendingWord(g.pending_reason).toLowerCase()}</span
 											>{/if}
 										<span class="hk-row-sub"
-											>{scopeText(g.scope).text} · ends {stampTime(g.expires_at)}</span
+											><ScopeValue scope={g.scope} mono={false} /> · ends {stampTime(
+												g.expires_at
+											)}</span
 										>
 									</td>
 									<td class="hk-cell-fit hk-desk scope-cell">{@render scopeCell(g.scope)}</td>
@@ -1003,7 +1033,9 @@
 												>paused, not an allowed project</span
 											>{/if}
 										<span class="hk-row-sub"
-											>{scopeText(s.scope).text} · every {hours(s.max_duration_s)}</span
+											><ScopeValue scope={s.scope} mono={false} /> · every {hours(
+												s.max_duration_s
+											)}</span
 										>
 									</td>
 									<td class="hk-cell-fit hk-desk scope-cell">{@render scopeCell(s.scope)}</td>
@@ -1136,6 +1168,31 @@
 							</dd>
 						</div>
 					{/if}
+					<div>
+						<dt>Approvals</dt>
+						<dd class="approval-checks">
+							<label class="hk-check env-check">
+								<input
+									type="checkbox"
+									checked={Boolean(c.auto_extend)}
+									onchange={(e) => setAutoExtend(e.currentTarget)}
+									data-testid="auto-extend"
+								/>
+								<span>Auto-extend live grants on covered scopes</span>
+							</label>
+							{#if supportsNarrow(c)}
+								<label class="hk-check env-check">
+									<input
+										type="checkbox"
+										checked={Boolean(c.auto_read)}
+										onchange={(e) => setAutoRead(e.currentTarget)}
+										data-testid="auto-read"
+									/>
+									<span>Auto-approve safe reads (metadata, logs, and repos)</span>
+								</label>
+							{/if}
+						</dd>
+					</div>
 				</dl>
 			</section>
 
@@ -1164,7 +1221,7 @@
 										<td class="hk-cell-name">
 											{grantProject(r.first)}
 											<span class="hk-row-sub"
-												>{scopeText(r.first.scope).text} · {historyMeta(r)}</span
+												><ScopeValue scope={r.first.scope} mono={false} /> · {historyMeta(r)}</span
 											>
 										</td>
 										<td class="hk-cell-fit hk-desk scope-cell"
@@ -1268,9 +1325,8 @@
 				</select>
 				{#if grantReplaces}
 					<p class="hk-field-help" id="grant-replaces" data-testid="grant-replaces">
-						You replace its live grant ({scopeText(grantReplaces.scope).text}, ends {stampTime(
-							grantReplaces.expires_at
-						)}).
+						You replace its live grant (<ScopeValue scope={grantReplaces.scope} mono={false} />,
+						ends {stampTime(grantReplaces.expires_at)}).
 					</p>
 				{/if}
 			</div>
@@ -1555,8 +1611,9 @@
 		color: var(--hk-err);
 	}
 	/* A narrow scope is a sentence and may wrap; a named one never does. */
-	.scope-cell:has(> span:not(.hk-mono)) {
+	.scope-cell:has(> :global(.scope-val:not(.hk-mono))) {
 		min-width: 12rem;
+		max-width: 26rem;
 		white-space: normal;
 	}
 	/* History: a day's label over its rows, inside the one table. */
@@ -1624,6 +1681,11 @@
 	}
 	.env-check {
 		color: var(--hk-text);
+	}
+	.approval-checks {
+		display: flex;
+		flex-direction: column;
+		gap: var(--hk-s2);
 	}
 
 	/* A scope choice: the name in mono on the radio's line, what it allows under it. */

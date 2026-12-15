@@ -47,6 +47,8 @@ type FakeConnector struct {
 	CreatedAt    time.Time         `json:"created_at"`
 	MCPOff       bool              `json:"mcp_off,omitempty"`
 	AutoExtend   bool              `json:"auto_extend"`
+	AutoRead     bool              `json:"auto_read"`
+	HasNarrow    bool              `json:"has_narrow,omitempty"`
 	owner        string
 }
 
@@ -218,21 +220,22 @@ func (f *Fake) registerConnectors() {
 }
 
 type fakeKind struct {
-	Kind     string           `json:"kind"`
-	Title    string           `json:"title"`
-	Method   string           `json:"method"`
-	HasToken bool             `json:"has_token"`
-	Inputs   []map[string]any `json:"inputs"`
-	Scopes   []FakeScope      `json:"scopes"`
-	Warning  string           `json:"warning,omitempty"`
-	Steps    []string         `json:"steps"`
+	Kind      string           `json:"kind"`
+	Title     string           `json:"title"`
+	Method    string           `json:"method"`
+	HasToken  bool             `json:"has_token"`
+	HasNarrow bool             `json:"has_narrow,omitempty"`
+	Inputs    []map[string]any `json:"inputs"`
+	Scopes    []FakeScope      `json:"scopes"`
+	Warning   string           `json:"warning,omitempty"`
+	Steps     []string         `json:"steps"`
 }
 
 func (f *Fake) listConnectorKinds(w http.ResponseWriter, r *http.Request) *apiError {
 	var out []fakeKind
 	for _, k := range cn.Built() {
 		d := cn.Lookup(k)
-		fk := fakeKind{Kind: string(k), Title: d.Title, Method: string(d.Method), HasToken: d.HasParent, Warning: d.Warning, Steps: d.Steps}
+		fk := fakeKind{Kind: string(k), Title: d.Title, Method: string(d.Method), HasToken: d.HasParent, HasNarrow: d.HasNarrow(), Warning: d.Warning, Steps: d.Steps}
 		for _, in := range d.Inputs {
 			m := map[string]any{"name": in.Name, "label": in.Label, "required": in.Required, "kind": in.Kind}
 			if in.Scope != "" {
@@ -257,6 +260,9 @@ func (f *Fake) listConnectorKinds(w http.ResponseWriter, r *http.Request) *apiEr
 
 func (f *Fake) connectorView(c *FakeConnector) FakeConnector {
 	v := *c
+	if d := cn.Lookup(cn.Kind(c.Kind)); d != nil {
+		v.HasNarrow = d.HasNarrow()
+	}
 	v.LiveGrants = 0
 	for _, g := range f.cstate().grants {
 		if g.ConnectorID == c.ID && g.EndedAt == nil {
@@ -348,10 +354,11 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 		return e
 	}
 	var body struct {
-		Kind   string            `json:"kind"`
-		Name   string            `json:"name"`
-		Inputs map[string]string `json:"inputs"`
-		Token  string            `json:"token"`
+		Kind     string            `json:"kind"`
+		Name     string            `json:"name"`
+		Inputs   map[string]string `json:"inputs"`
+		Token    string            `json:"token"`
+		AutoRead bool              `json:"auto_read"`
 	}
 	if e := decodeBody(r, &body, false); e != nil {
 		return e
@@ -362,6 +369,9 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 	}
 	if d.SetupOnly {
 		return invalid("Connect %s from its page under Connectors.", d.Title)
+	}
+	if body.AutoRead && !d.HasNarrow() {
+		return invalid("%s does not support narrow scopes.", d.Title)
 	}
 	if body.Name == "" {
 		body.Name = body.Kind
@@ -384,7 +394,7 @@ func (f *Fake) createConnector(w http.ResponseWriter, r *http.Request) *apiError
 	}
 	now := time.Now().UTC()
 	c := &FakeConnector{ID: f.nextUUID(), Name: body.Name, Kind: body.Kind, Title: d.Title, Method: string(d.Method), Inputs: inputs, HasToken: d.HasParent,
-		Status: cn.StatusOK, StatusAt: now, CheckedAt: &now, UpstreamMCP: d.UpstreamMCP(inputs), CreatedAt: now, owner: u.ID}
+		Status: cn.StatusOK, StatusAt: now, CheckedAt: &now, UpstreamMCP: d.UpstreamMCP(inputs), AutoRead: body.AutoRead, CreatedAt: now, owner: u.ID}
 	if d.MCPPath != "" && strings.Contains(inputs["url"], "nomcp") {
 		// As the api: the REST check passed, the MCP server did not answer.
 		c.MCPOff = true
@@ -439,11 +449,15 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 		Inputs     map[string]string `json:"inputs"`
 		Token      *string           `json:"token"`
 		AutoExtend *bool             `json:"auto_extend"`
+		AutoRead   *bool             `json:"auto_read"`
 	}
 	if e := decodeBody(r, &body, false); e != nil {
 		return e
 	}
 	d := cn.Lookup(cn.Kind(c.Kind))
+	if body.AutoRead != nil && *body.AutoRead && !d.HasNarrow() {
+		return invalid("%s does not support narrow scopes.", d.Title)
+	}
 	if body.Token != nil {
 		if !d.HasParent {
 			return invalid("%s connectors have no token.", d.Title)
@@ -519,6 +533,9 @@ func (f *Fake) patchConnector(w http.ResponseWriter, r *http.Request) *apiError 
 	}
 	if body.AutoExtend != nil {
 		c.AutoExtend = *body.AutoExtend
+	}
+	if body.AutoRead != nil {
+		c.AutoRead = *body.AutoRead
 	}
 	if body.Token != nil || body.Inputs != nil {
 		now := time.Now().UTC()

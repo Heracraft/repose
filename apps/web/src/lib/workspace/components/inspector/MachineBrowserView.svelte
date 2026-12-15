@@ -13,13 +13,11 @@
 	let {
 		onClose,
 		fullWidth = false,
-		onToggleFullWidth,
-		showMobileSwitcher = false
+		onToggleFullWidth
 	}: {
 		onClose?: () => void;
 		fullWidth?: boolean;
 		onToggleFullWidth?: () => void;
-		showMobileSwitcher?: boolean;
 	} = $props();
 
 	const mobileQuery = new MediaQuery('max-width: 767.98px');
@@ -36,17 +34,6 @@
 	const isResting = $derived(Boolean(activeMachine?.resting));
 	const isStopped = $derived(activeMachine?.state === 'stopped');
 	const isUnavailable = $derived(isResting || isStopped);
-
-	const selfPort =
-		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
-
-	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
-
-	const nonSelfPortCount = $derived(
-		workspaceStore.ports.filter(
-			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
-		).length
-	);
 
 	let phase = $state<Phase>('idle');
 	let statusNote = $state<string>('Connecting to browser...');
@@ -305,18 +292,6 @@
 		}
 	}
 
-	function switchToPreview(): void {
-		const candidates = workspaceStore.ports.filter(
-			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
-		);
-		const preferred = candidates.find((p) => p.http_ok) ?? candidates[0];
-		if (preferred) {
-			workspaceStore.openPortPreview(preferred.port);
-		} else {
-			workspaceStore.openInspector('preview');
-		}
-	}
-
 	function onKeydownCapture(e: KeyboardEvent): void {
 		if (viewOnly) return;
 		if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v') {
@@ -375,29 +350,6 @@
 		<div class="ws-browser-head-left">
 			{#if !isMobile}
 				<h2 class="ws-browser-title">Browser</h2>
-			{:else if showMobileSwitcher}
-				<div class="ws-mobile-seg-inline" role="tablist" aria-label="Preview mode">
-					<button
-						type="button"
-						role="tab"
-						class="ws-mobile-seg-btn ws-interactive"
-						aria-selected="false"
-						onclick={switchToPreview}
-					>
-						<span>App</span>
-						{#if nonSelfPortCount > 0}
-							<span class="ws-mobile-seg-count ws-tabular">{nonSelfPortCount}</span>
-						{/if}
-					</button>
-					<button
-						type="button"
-						role="tab"
-						class="ws-mobile-seg-btn ws-interactive"
-						aria-selected="true"
-					>
-						<span>Browser</span>
-					</button>
-				</div>
 			{:else if !isUnavailable && browserAvailable !== false}
 				<button
 					type="button"
@@ -423,7 +375,7 @@
 
 		<div class="ws-browser-actions">
 			{#if !isUnavailable && browserAvailable !== false}
-				{#if !isMobile || showMobileSwitcher}
+				{#if !isMobile}
 					<button
 						type="button"
 						class="ws-control-pill ws-interactive"
@@ -709,62 +661,6 @@
 		width: 100%;
 		overflow: hidden;
 		background: var(--ws-canvas-bg);
-	}
-
-	.ws-mobile-seg-inline {
-		display: inline-flex;
-		align-items: center;
-		gap: 2px;
-		padding: 2px;
-		border-radius: var(--ws-radius-btn-md, 7px);
-		background: var(--ws-seg-track-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
-		flex: none;
-	}
-
-	.ws-mobile-seg-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 5px;
-		height: 28px;
-		padding: 0 10px;
-		border: 0;
-		border-radius: 5px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 12px;
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
-	}
-
-	.ws-mobile-seg-btn::after {
-		content: '';
-		position: absolute;
-		inset: -8px 0;
-	}
-
-	.ws-mobile-seg-btn[aria-selected='true'] {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
-	.ws-mobile-seg-count {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: 16px;
-		height: 16px;
-		padding: 0 4px;
-		border-radius: 999px;
-		background: var(--ws-surface-subtle);
-		color: var(--ws-ink-2);
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
 	}
 
 	/* Continuous 48px header rail */

@@ -98,10 +98,12 @@ type GrantAsk struct {
 	Refused string
 	// Auto: granted at once, with nobody asked: an agent's ask for its
 	// machine's own GitHub repository while App mode's automatic grant
-	// is on (DECISIONS I-1910), or an extension the connector's
-	// auto-extend gives (AutoExtend, I-2050).
+	// is on (DECISIONS I-1910), an extension the connector's auto-extend
+	// gives (AutoExtend, I-2050), or a safe read-only narrow grant
+	// approved by auto-read (AutoRead, I-2344).
 	Auto       bool
 	AutoExtend bool
+	AutoRead   bool
 	// LiveScope and LiveUntil are the machine's live grant of the
 	// connector, which this ask would replace: an extension (I-2048).
 	// LiveScope is "" when the machine has none.
@@ -443,8 +445,9 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		// closeAnswer: a rate_limited close's seconds to wait (I-2051).
 		var closeAnswer any
 		// auto: granted at once with nobody asked (DECISIONS I-1910,
-		// I-2050).
+		// I-2050, I-2344).
 		auto := false
+		autoRead := false
 		if n := q.GetGrantConnector(); n != "" {
 			if secret != nil || len(opts) > 0 {
 				return nil
@@ -464,10 +467,11 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 			} else {
 				grantID, grantScope, grantDur = ask.ConnectorID, ask.Scope, ask.DurationS
 				auto = ask.Auto
+				autoRead = ask.AutoRead
 				// The live grant is kept for an ask the owner sees, and for
-				// an automatic extension's notice; App mode's automatic
-				// GitHub ask is told to nobody (I-1910).
-				if ask.LiveScope != "" && (!ask.Auto || ask.AutoExtend) {
+				// an automatic extension's or auto-read's notice; App mode's
+				// automatic GitHub ask is told to nobody (I-1910).
+				if ask.LiveScope != "" && (!ask.Auto || ask.AutoExtend || ask.AutoRead) {
 					liveScope, liveUntil = ask.LiveScope, ask.LiveUntil
 				}
 				opts = []string{GrantYes, GrantNo}
@@ -545,9 +549,9 @@ func (s *Service) OnQuestion(ctx context.Context, ts time.Time, q *hostdv1.Agent
 		if closeAnswer != nil {
 			answerCol = closeAnswer
 		}
-		if _, err := s.pool.Exec(ctx, `insert into questions (id, project_id, guest_id, event_id, agent, tmux_window, text, options, state, expires_at, deliver_next_at, created_at, secret_name, grant_connector_id, grant_scope, grant_duration_s, answered_via, answer, grant_live_scope, grant_live_until)
-			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) on conflict (id) do nothing`,
-			id, p.ID, gid, eventID, agent, window, text, opts, state, ts.Add(timeout), nextAt, ts, secret, grantID, grantScope, grantDur, autoVia, answerCol, liveScope, liveUntil); err != nil {
+		if _, err := s.pool.Exec(ctx, `insert into questions (id, project_id, guest_id, event_id, agent, tmux_window, text, options, state, expires_at, deliver_next_at, created_at, secret_name, grant_connector_id, grant_scope, grant_duration_s, answered_via, answer, grant_live_scope, grant_live_until, grant_auto_read)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21) on conflict (id) do nothing`,
+			id, p.ID, gid, eventID, agent, window, text, opts, state, ts.Add(timeout), nextAt, ts, secret, grantID, grantScope, grantDur, autoVia, answerCol, liveScope, liveUntil, autoRead); err != nil {
 			return err
 		}
 		// Whatever row won a race, its event id is the one to use; a row
@@ -692,22 +696,35 @@ func UTCTime(t time.Time) string { return t.UTC().Format("Jan 2 15:04") + " UTC"
 // (DECISIONS I-2050).
 const KindGrantExtended = "grant_extended"
 
-// extendedNotice writes the notice of an automatic extension, once, under
-// the question's own event id: an automatic question makes no
-// agent_question event, so the id is free. A question that extended
-// nothing (App mode's GitHub grant, I-1910, or a grant not issued) sends
+// KindGrantAutoRead is the quiet notice an auto-approved safe read grant
+// writes to the project's event log without waking channels (DECISIONS I-2344).
+const KindGrantAutoRead = "grant_auto_read"
+
+// extendedNotice writes the notice of an automatic extension or auto-read
+// grant, once, under the question's own event id: an automatic question makes
+// no agent_question event, so the id is free. A question that neither extended
+// nor auto-read (App mode's GitHub grant, I-1910, or a grant not issued) sends
 // none.
 func (s *Service) extendedNotice(ctx context.Context, id, projectID uuid.UUID, slug string) error {
 	var eventID uuid.UUID
 	var state, text, connector, scope string
 	var liveScope *string
 	var liveUntil, until *time.Time
-	err := s.pool.QueryRow(ctx, `select q.event_id, q.state, q.text, coalesce(c.name, ''), coalesce(q.grant_scope, ''), q.grant_live_scope, q.grant_live_until,
+	var autoRead bool
+	err := s.pool.QueryRow(ctx, `select q.event_id, q.state, q.text, coalesce(c.name, ''), coalesce(q.grant_scope, ''), q.grant_live_scope, q.grant_live_until, q.grant_auto_read,
 		(select g.expires_at from connector_grants g where g.question_id = q.id order by g.created_at desc limit 1)
 		from questions q left join connectors c on c.id = q.grant_connector_id where q.id = $1 and q.project_id = $2`, id, projectID).
-		Scan(&eventID, &state, &text, &connector, &scope, &liveScope, &liveUntil, &until)
-	if err != nil || state != StateAnswered || liveScope == nil || liveUntil == nil || until == nil {
+		Scan(&eventID, &state, &text, &connector, &scope, &liveScope, &liveUntil, &autoRead, &until)
+	if err != nil || state != StateAnswered || until == nil {
 		return err
+	}
+	if autoRead {
+		summary := AutoReadText(connector, scope, slug, *until) + "\n\n" + text
+		_, _, err = s.events.Insert(ctx, events.Incoming{ID: eventID, ProjectID: projectID, TS: s.Now(), Kind: KindGrantAutoRead, Summary: summary, Source: "api"})
+		return err
+	}
+	if liveScope == nil || liveUntil == nil {
+		return nil
 	}
 	summary := ExtendedText(connector, scope, slug, *until, *liveUntil) + "\n\n" + text
 	_, _, err = s.events.Insert(ctx, events.Incoming{ID: eventID, ProjectID: projectID, TS: s.Now(), Kind: KindGrantExtended, Summary: summary, Source: "api"})
@@ -718,6 +735,11 @@ func (s *Service) extendedNotice(ctx context.Context, id, projectID uuid.UUID, s
 // has now, and when the grant it replaced was to end.
 func ExtendedText(connector, scope, project string, until, was time.Time) string {
 	return "You turned on auto-extend for " + connector + ". " + project + " has " + connector + " " + scope + " until " + UTCTime(until) + ", in place of " + UTCTime(was) + "."
+}
+
+// AutoReadText opens an auto-read grant's quiet event notice.
+func AutoReadText(connector, scope, project string, until time.Time) string {
+	return "You turned on auto-read for " + connector + ". " + project + " has " + connector + " " + scope + " until " + UTCTime(until) + "."
 }
 
 func grantLength(s int) string {

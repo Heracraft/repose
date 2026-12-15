@@ -70,7 +70,7 @@ func TestDataDrivenUnknownKindAndLiveScopeUpdateE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sockLn.Close()
+	defer func() { _ = sockLn.Close() }()
 	hookSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/ask" {
 			var body struct {
@@ -90,7 +90,7 @@ func TestDataDrivenUnknownKindAndLiveScopeUpdateE2E(t *testing.T) {
 		http.NotFound(w, r)
 	})}
 	go func() { _ = hookSrv.Serve(sockLn) }()
-	defer hookSrv.Close()
+	defer func() { _ = hookSrv.Close() }()
 
 	// Clean HOME for repose-mcp sync across all 6 harnesses.
 	home := paths.Home()

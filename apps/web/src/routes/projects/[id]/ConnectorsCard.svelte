@@ -15,7 +15,7 @@
 	import { pollWhileVisible } from '$lib/poll';
 	import { clockTime, dateTime, dayLabel } from '$lib/format';
 	import { grantPendingWord, stateWord } from '$lib/connectorState';
-	import { scopeText } from '$lib/connectorScope';
+	import ScopeValue from '$lib/components/ScopeValue.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import type { ConnectorGrant, ProjectConnector } from '$lib/api/types';
 
@@ -74,16 +74,11 @@
 	/** A grant lasts a day at most, so its end is a time today, or a day and a time. */
 	const until = (iso: string) => (dayLabel(iso) === 'Today' ? clockTime(iso) : dateTime(iso));
 
-	function stateText(r: ProjectConnector): string {
+	function nonLiveText(r: ProjectConnector): string | null {
 		if (r.state === 'not_on_this_host') return 'Not available on this host yet';
 		if (r.state === 'broken') return stateWord('broken', r.status_reason, r.method);
 		if (r.grant === 'pending') return grantPendingWord(liveGrant(r.name)?.pending_reason);
-		return [
-			r.scope ? scopeText(r.scope).text : '',
-			r.expires_at ? `until ${until(r.expires_at)}` : ''
-		]
-			.filter(Boolean)
-			.join(' · ');
+		return null;
 	}
 
 	async function confirmRevoke() {
@@ -128,6 +123,7 @@
 				</thead>
 				<tbody>
 					{#each rows as r (r.name)}
+						{@const statusMsg = nonLiveText(r)}
 						<tr>
 							<td class="hk-cell-name">
 								<a class="hk-name-link" href={resolve('/connectors/[name]', { name: r.name })}
@@ -137,7 +133,13 @@
 									class="hk-row-sub hk-row-sub--always"
 									data-state={r.state}
 									data-grant={r.grant}
-									data-testid={`project-connector-${r.name}`}>{stateText(r)}</span
+									data-testid={`project-connector-${r.name}`}
+									>{#if statusMsg}{statusMsg}{:else}{#if r.scope}<ScopeValue
+												scope={r.scope}
+												mono={false}
+											/>{/if}{#if r.scope && r.expires_at}<span aria-hidden="true"
+												>&nbsp;·&nbsp;</span
+											>{/if}{#if r.expires_at}until {until(r.expires_at)}{/if}{/if}</span
 								>
 							</td>
 							<td class="hk-cell-act">

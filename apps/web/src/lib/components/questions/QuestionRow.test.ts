@@ -160,4 +160,54 @@ describe('QuestionRow pending state', () => {
 		unmount(row);
 		target.remove();
 	});
+
+	it('renders every product of a 9-part narrow grant grouped cleanly without truncation', () => {
+		const target = document.createElement('div');
+		document.body.appendChild(target);
+		const ninePart =
+			'acr:edit:rag-prod,containerapps:edit:rag-prod,keyvault:edit:rag-prod,logs:read:rag-prod,monitor:read:rag-prod,openai:edit:rag-prod,postgres:edit:rag-prod,resources:edit:rag-prod,storage:edit:rag-prod';
+		const q = question({
+			text: 'Deploy the RAG stack to rag-prod',
+			grant: {
+				connector_id: 'c-az',
+				connector: 'azure',
+				kind: 'azure',
+				scope: ninePart,
+				duration_s: 14400,
+				repeat: false,
+				recent_grants: 2,
+				live_scope: 'logs:read:rag-prod,monitor:read:rag-prod,resources:read:rag-prod,storage:read:rag-prod'
+			}
+		});
+		const row = mount(QuestionRow, {
+			target,
+			props: { question: q, now: NOW, onanswer: () => {}, ondismiss: () => {} }
+		});
+		flushSync();
+
+		const scopeEl = target.querySelector('[data-testid="question-grant-scope"]');
+		const text = scopeEl?.textContent ?? '';
+		for (const prod of [
+			'acr',
+			'containerapps',
+			'keyvault',
+			'logs',
+			'monitor',
+			'openai',
+			'postgres',
+			'resources',
+			'storage',
+			'rag-prod'
+		]) {
+			expect(text).toContain(prod);
+		}
+		expect(text).not.toContain(':');
+		expect(text).not.toContain('more');
+		expect(target.querySelectorAll('[data-testid="question-scope-groups"] li')).toHaveLength(2);
+		const replacesEl = target.querySelector('[data-testid="question-grant-replaces"]');
+		expect(replacesEl?.textContent).toContain('+1 more');
+
+		unmount(row);
+		target.remove();
+	});
 });

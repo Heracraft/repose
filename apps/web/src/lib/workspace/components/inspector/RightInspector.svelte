@@ -57,14 +57,12 @@
 				/>
 			{:else if isPreview}
 				<PreviewInspector
-					showMobileSwitcher={false}
 					fullWidth={isFullWidth}
 					onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
 					onClose={showClose && !isMobile ? closeInspector : undefined}
 				/>
 			{:else if isBrowser}
 				<MachineBrowserView
-					showMobileSwitcher={false}
 					fullWidth={isFullWidth}
 					onToggleFullWidth={showClose && !isMobile ? toggleFullWidth : undefined}
 					onClose={showClose && !isMobile ? closeInspector : undefined}

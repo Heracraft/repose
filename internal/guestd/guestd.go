@@ -306,10 +306,12 @@ func New(cfg Config) (*Server, error) {
 	s.watcher.SetRunWindows(s.triggers.RunWindows)
 	// A done run's agent loses its OOM protection (DECISIONS I-1941).
 	s.watcher.SetDoneWindows(s.triggers.DoneWindows)
-	// The agent relay delivers through say, so it reads the watcher, and
-	// its switch is project.json's (DECISIONS I-1786).
+	// The agent relay delivers through say and the Workspace bridge, so it reads
+	// the watcher, and its switch is project.json's (DECISIONS I-1786, I-2340).
 	s.relay = relay.New(relay.Config{Source: s.watcher, ProcRoot: paths.Proc(),
 		IDsFile: filepath.Join(paths.RunDir(), "relay-ids.json"), Enabled: s.project.RelayOn, Now: cfg.Now, Log: log,
+		WorkspaceCgroupProcs:    paths.WorkspaceCgroupProcs(),
+		AllowedWorkspaceSockDir: filepath.Dir(paths.WorkspaceSocket()),
 		Emit: func(agent, window, agentID, summary string) {
 			s.agentEventOf(agent, window, agentID, sample.KindAgentPrompted, summary)
 		}})

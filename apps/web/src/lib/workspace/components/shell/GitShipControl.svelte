@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
+	import Dialog from '$lib/components/Dialog.svelte';
 	import * as api from '$lib/workspace/api';
 	import {
 		needsDefaultBranchGuard,
@@ -104,16 +105,6 @@
 
 	function handleWindowKey(e: KeyboardEvent): void {
 		if (e.key !== 'Escape') return;
-		if (guardOpen && !shipping) {
-			e.preventDefault();
-			guardOpen = false;
-			return;
-		}
-		if (commitOpen && !shipping) {
-			e.preventDefault();
-			commitOpen = false;
-			return;
-		}
 		if (menuOpen) {
 			e.preventDefault();
 			menuOpen = false;
@@ -371,240 +362,195 @@
 	</div>
 {/if}
 
-<!-- Commit Dialog -->
-{#if commitOpen}
-	<div
-		class="gsc-scrim"
-		role="presentation"
-		onclick={() => {
-			if (!shipping) commitOpen = false;
-		}}
-	>
-		<!-- svelte-ignore a11y_click_events_have_key_events -->
-		<div
-			class="gsc-dialog"
-			role="dialog"
-			tabindex="-1"
-			aria-modal="true"
-			aria-labelledby="gsc-commit-title"
-			onclick={(e) => e.stopPropagation()}
-		>
-			<div class="gsc-dialog-head">
-				<h2 id="gsc-commit-title" class="gsc-dialog-title">
-					{commitTargetAction === 'commit_push_pr'
-						? 'Commit, push & open PR'
-						: commitTargetAction === 'commit_push'
-							? 'Commit & push'
-							: 'Commit changes'}
-				</h2>
-				<button
-					type="button"
-					class="gsc-close ws-interactive"
-					aria-label="Close"
-					onclick={() => {
-						commitOpen = false;
-					}}
-				>
-					<Icons name="x" size={14} />
-				</button>
-			</div>
-
-			<div class="gsc-branch-row">
-				<span class="gsc-branch-badge ws-mono">
-					<Icons name="git-branch" size={12} />
-					<span>{currentBranch || 'HEAD'}</span>
+<!-- Commit Dialog (shared Dialog.svelte + .hk-* primitives) -->
+<Dialog
+	open={commitOpen}
+	title={commitTargetAction === 'commit_push_pr'
+		? 'Commit, push & open PR'
+		: commitTargetAction === 'commit_push'
+			? 'Commit & push'
+			: 'Commit changes'}
+	size="md"
+	phone="page"
+	testid="ws-git-commit-dialog"
+	onsubmit={() => submitCommitModal(false)}
+	onclose={() => {
+		if (!shipping) commitOpen = false;
+	}}
+>
+	<div class="hk-fields">
+		<div class="gsc-branch-row">
+			<span class="gsc-branch-badge ws-mono">
+				<Icons name="git-branch" size={12} />
+				<span>{currentBranch || 'HEAD'}</span>
+			</span>
+			{#if isOnDefaultBranch}
+				<span class="gsc-default-warn">
+					<Icons name="alert" size={12} />
+					<span>Default branch</span>
 				</span>
-				{#if isOnDefaultBranch}
-					<span class="gsc-default-warn">
-						<Icons name="alert" size={12} />
-						<span>Default branch</span>
-					</span>
-				{/if}
-			</div>
-
-			<div class="gsc-files-box">
-				<div class="gsc-files-head">
-					<span class="ws-tabular">
-						{selectedFileList.length} of {uniqueFiles.length} files selected
-					</span>
-					<button
-						type="button"
-						class="gsc-link-btn ws-interactive"
-						onclick={() => {
-							const allChecked = selectedFileList.length === uniqueFiles.length;
-							const next: Record<string, boolean> = {};
-							for (const f of uniqueFiles) next[f.path] = !allChecked;
-							selectedFiles = next;
-						}}
-					>
-						{selectedFileList.length === uniqueFiles.length ? 'Clear all' : 'Select all'}
-					</button>
-				</div>
-				<div class="gsc-files-list ws-scroll">
-					{#each uniqueFiles as f (f.path)}
-						<label class="gsc-file-row">
-							<input
-								type="checkbox"
-								checked={selectedFiles[f.path] !== false}
-								onchange={(e) => {
-									selectedFiles = { ...selectedFiles, [f.path]: e.currentTarget.checked };
-								}}
-							/>
-							<span class="gsc-file-st ws-mono">{f.status}</span>
-							<span class="gsc-file-path ws-mono" title={f.path}>{f.path}</span>
-							<span class="gsc-file-num ws-tabular">
-								{#if f.additions > 0 || f.deletions === 0}
-									<span class="gsc-add" class:is-zero={f.additions === 0}>+{f.additions}</span>
-								{/if}
-								{#if f.deletions > 0}
-									<span class="gsc-del">-{f.deletions}</span>
-								{/if}
-							</span>
-						</label>
-					{/each}
-				</div>
-			</div>
-
-			<label class="gsc-field">
-				<span class="gsc-field-label">Commit message</span>
-				<input
-					type="text"
-					class="gsc-input"
-					bind:value={commitMessage}
-					placeholder="Leave empty to auto-generate"
-				/>
-			</label>
-
-			{#if commitTargetAction === 'commit_push_pr'}
-				<label class="gsc-field">
-					<span class="gsc-field-label">PR title (optional)</span>
-					<input
-						type="text"
-						class="gsc-input"
-						bind:value={prTitle}
-						placeholder="Defaults to commit message"
-					/>
-				</label>
-				<label class="gsc-check-row">
-					<input type="checkbox" bind:checked={prDraft} />
-					<span>Open as draft pull request</span>
-				</label>
 			{/if}
+		</div>
 
-			<div class="gsc-dialog-actions">
+		<div class="gsc-files-box">
+			<div class="gsc-files-head">
+				<span class="ws-tabular">
+					{selectedFileList.length} of {uniqueFiles.length} files selected
+				</span>
 				<button
 					type="button"
-					class="gsc-btn gsc-btn--ghost ws-interactive"
+					class="gsc-link-btn ws-interactive"
 					onclick={() => {
-						commitOpen = false;
+						const allChecked = selectedFileList.length === uniqueFiles.length;
+						const next: Record<string, boolean> = {};
+						for (const f of uniqueFiles) next[f.path] = !allChecked;
+						selectedFiles = next;
 					}}
 				>
-					Cancel
-				</button>
-				<button
-					type="button"
-					class="gsc-btn gsc-btn--secondary ws-interactive"
-					disabled={uniqueFiles.length > 0 && selectedFileList.length === 0}
-					onclick={() => submitCommitModal(true)}
-				>
-					Commit on new branch
-				</button>
-				<button
-					type="button"
-					class="gsc-btn gsc-btn--primary ws-interactive"
-					disabled={uniqueFiles.length > 0 && selectedFileList.length === 0}
-					onclick={() => submitCommitModal(false)}
-				>
-					{commitTargetAction === 'commit_push_pr'
-						? 'Commit, push & PR'
-						: commitTargetAction === 'commit_push'
-							? 'Commit & push'
-							: 'Commit'}
+					{selectedFileList.length === uniqueFiles.length ? 'Clear all' : 'Select all'}
 				</button>
 			</div>
+			<div class="gsc-files-list ws-scroll">
+				{#each uniqueFiles as f (f.path)}
+					<label class="gsc-file-row">
+						<input
+							type="checkbox"
+							checked={selectedFiles[f.path] !== false}
+							onchange={(e) => {
+								selectedFiles = { ...selectedFiles, [f.path]: e.currentTarget.checked };
+							}}
+						/>
+						<span class="gsc-file-st ws-mono">{f.status}</span>
+						<span class="gsc-file-path ws-mono" title={f.path}>{f.path}</span>
+						<span class="gsc-file-num ws-tabular">
+							{#if f.additions > 0 || f.deletions === 0}
+								<span class="gsc-add" class:is-zero={f.additions === 0}>+{f.additions}</span>
+							{/if}
+							{#if f.deletions > 0}
+								<span class="gsc-del">-{f.deletions}</span>
+							{/if}
+						</span>
+					</label>
+				{/each}
+			</div>
 		</div>
-	</div>
-{/if}
 
-<!-- Default-Branch Guardrail Dialog -->
-{#if guardOpen}
-	<div
-		class="gsc-scrim"
-		role="presentation"
-		onclick={() => {
-			if (!shipping) guardOpen = false;
-		}}
-	>
-		<!-- svelte-ignore a11y_click_events_have_key_events -->
-		<div
-			class="gsc-dialog"
-			role="dialog"
-			tabindex="-1"
-			aria-modal="true"
-			aria-labelledby="gsc-guard-title"
-			onclick={(e) => e.stopPropagation()}
+		<div>
+			<label class="hk-field-label" for="gsc-commit-msg">Commit message</label>
+			<input
+				id="gsc-commit-msg"
+				type="text"
+				class="hk-input"
+				data-autofocus
+				bind:value={commitMessage}
+				placeholder="Leave empty to auto-generate"
+			/>
+		</div>
+
+		{#if commitTargetAction === 'commit_push_pr'}
+			<div>
+				<label class="hk-field-label" for="gsc-pr-title">PR title (optional)</label>
+				<input
+					id="gsc-pr-title"
+					type="text"
+					class="hk-input"
+					bind:value={prTitle}
+					placeholder="Defaults to commit message"
+				/>
+			</div>
+			<label class="hk-check">
+				<input type="checkbox" bind:checked={prDraft} />
+				<span>Open as draft pull request</span>
+			</label>
+		{/if}
+	</div>
+
+	{#snippet footer()}
+		<button
+			type="button"
+			class="hk-btn-ghost"
+			onclick={() => {
+				if (!shipping) commitOpen = false;
+			}}
 		>
-			<div class="gsc-dialog-head">
-				<h2 id="gsc-guard-title" class="gsc-dialog-title">You are on {defaultBranch}</h2>
-				<button
-					type="button"
-					class="gsc-close ws-interactive"
-					aria-label="Close"
-					onclick={() => {
-						guardOpen = false;
-					}}
-				>
-					<Icons name="x" size={14} />
-				</button>
-			</div>
+			Cancel
+		</button>
+		<button
+			type="button"
+			class="hk-btn-secondary"
+			disabled={uniqueFiles.length > 0 && selectedFileList.length === 0}
+			onclick={() => submitCommitModal(true)}
+		>
+			Commit on new branch
+		</button>
+		<button
+			type="submit"
+			class="hk-btn"
+			disabled={uniqueFiles.length > 0 && selectedFileList.length === 0}
+		>
+			{commitTargetAction === 'commit_push_pr'
+				? 'Commit, push & PR'
+				: commitTargetAction === 'commit_push'
+					? 'Commit & push'
+					: 'Commit'}
+		</button>
+	{/snippet}
+</Dialog>
 
-			<p class="gsc-guard-body">
-				Check out a new feature branch to keep <code class="ws-mono">{defaultBranch}</code> clean,
-				or push straight to <code class="ws-mono">{defaultBranch}</code>.
-			</p>
-
-			<div class="gsc-dialog-actions">
-				<button
-					type="button"
-					class="gsc-btn gsc-btn--ghost ws-interactive"
-					onclick={() => {
-						guardOpen = false;
-					}}
-				>
-					Abort
-				</button>
-				{#if guardAction === 'push' || guardAction === 'commit_push'}
-					<button
-						type="button"
-						class="gsc-btn gsc-btn--secondary ws-interactive"
-						onclick={() => {
-							const act = guardAction;
-							const pl = guardPayload;
-							guardOpen = false;
-							void executeShip(act, { ...pl, confirmDefaultBranch: true });
-						}}
-					>
-						{guardAction === 'commit_push'
-							? `Commit & push to ${defaultBranch}`
-							: `Push to ${defaultBranch}`}
-					</button>
-				{/if}
-				<button
-					type="button"
-					class="gsc-btn gsc-btn--primary ws-interactive"
-					onclick={() => {
-						const act = promoteDefaultBranchShipAction(guardAction, changes.dirty);
-						const pl = guardPayload;
-						guardOpen = false;
-						void executeShip(act, { ...pl, newBranch: 'auto' });
-					}}
-				>
-					Check out feature branch & continue
-				</button>
-			</div>
-		</div>
-	</div>
-{/if}
+<!-- Default-Branch Guardrail Dialog (shared Dialog.svelte + .hk-* primitives) -->
+<Dialog
+	open={guardOpen}
+	title={`You are on ${defaultBranch}`}
+	description={`Create a feature branch to keep ${defaultBranch} clean, or push straight to ${defaultBranch}.`}
+	size="sm"
+	phone="card"
+	closeButton={false}
+	autofocus={false}
+	testid="ws-git-guard-dialog"
+	onclose={() => {
+		if (!shipping) guardOpen = false;
+	}}
+>
+	{#snippet footer()}
+		<button
+			type="button"
+			class="hk-btn-ghost"
+			onclick={() => {
+				if (!shipping) guardOpen = false;
+			}}
+		>
+			Cancel
+		</button>
+		{#if guardAction === 'push' || guardAction === 'commit_push'}
+			<button
+				type="button"
+				class="hk-btn-secondary"
+				onclick={() => {
+					const act = guardAction;
+					const pl = guardPayload;
+					guardOpen = false;
+					void executeShip(act, { ...pl, confirmDefaultBranch: true });
+				}}
+			>
+				{guardAction === 'commit_push'
+					? `Commit & push to ${defaultBranch}`
+					: `Push to ${defaultBranch}`}
+			</button>
+		{/if}
+		<button
+			type="button"
+			class="hk-btn"
+			onclick={() => {
+				const act = promoteDefaultBranchShipAction(guardAction, changes.dirty);
+				const pl = guardPayload;
+				guardOpen = false;
+				void executeShip(act, { ...pl, newBranch: 'auto' });
+			}}
+		>
+			Use new branch
+		</button>
+	{/snippet}
+</Dialog>
 
 <style>
 	.gsc-wrap {
@@ -795,64 +741,6 @@
 		margin: 3px 0;
 	}
 
-	.gsc-scrim {
-		position: fixed;
-		inset: 0;
-		z-index: 95;
-		background: var(--ws-modal-scrim);
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		padding: 16px;
-	}
-
-	.gsc-dialog {
-		width: min(500px, 100%);
-		background: var(--ws-pop-bg);
-		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-lg);
-		box-shadow: var(--ws-pop-shadow);
-		padding: 18px 20px;
-		display: flex;
-		flex-direction: column;
-		gap: 12px;
-		color: var(--ws-ink);
-	}
-
-	.gsc-dialog-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 10px;
-	}
-
-	.gsc-dialog-title {
-		margin: 0;
-		font-size: var(--ws-text-lg);
-		font-weight: 600;
-		color: var(--ws-ink);
-	}
-
-	.gsc-close {
-		width: 28px;
-		height: 28px;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-3);
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		cursor: pointer;
-	}
-
-	@media (hover: hover) and (pointer: fine) {
-		.gsc-close:hover {
-			background: var(--ws-hover-canvas);
-			color: var(--ws-ink);
-		}
-	}
-
 	.gsc-branch-row {
 		display: flex;
 		align-items: center;
@@ -961,107 +849,6 @@
 		flex-shrink: 0;
 	}
 
-	.gsc-field {
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-	}
-
-	.gsc-field-label {
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		color: var(--ws-ink-2);
-	}
-
-	.gsc-input {
-		width: 100%;
-		box-sizing: border-box;
-		height: 34px;
-		padding: 0 10px;
-		border-radius: var(--ws-radius-sm);
-		border: 1px solid var(--ws-border-strong);
-		background: var(--ws-canvas-bg);
-		color: var(--ws-ink);
-		font-size: var(--ws-text-md);
-	}
-
-	.gsc-check-row {
-		display: inline-flex;
-		align-items: center;
-		gap: 8px;
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink-2);
-		cursor: pointer;
-	}
-
-	.gsc-guard-body {
-		margin: 0;
-		font-size: var(--ws-text-md);
-		line-height: 1.5;
-		color: var(--ws-ink-2);
-	}
-
-	.gsc-dialog-actions {
-		display: flex;
-		align-items: center;
-		justify-content: flex-end;
-		flex-wrap: wrap;
-		gap: 8px;
-		margin-top: 4px;
-	}
-
-	.gsc-btn {
-		height: 34px;
-		padding: 0 12px;
-		border-radius: var(--ws-radius-sm);
-		font-size: var(--ws-text-md);
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-	}
-
-	.gsc-btn:disabled {
-		opacity: 0.45;
-		cursor: not-allowed;
-	}
-
-	.gsc-btn--ghost {
-		background: transparent;
-		border: 1px solid var(--ws-border-soft);
-		color: var(--ws-ink-2);
-	}
-
-	.gsc-btn--secondary {
-		background: var(--ws-approval-secondary-bg);
-		border: 1px solid var(--ws-approval-secondary-border);
-		color: var(--ws-approval-secondary-ink);
-	}
-
-	.gsc-btn--primary {
-		background: var(--ws-invert-bg);
-		border: 1px solid transparent;
-		color: var(--ws-invert-ink);
-	}
-	.gsc-btn--primary:disabled {
-		background: var(--ws-primary-disabled-bg);
-		color: var(--ws-primary-disabled-ink);
-		border-color: var(--ws-primary-disabled-border, transparent);
-		opacity: 1;
-		cursor: not-allowed;
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.gsc-btn--primary:hover:not(:disabled) {
-			opacity: 0.9;
-		}
-	}
-
-	@media (pointer: coarse) {
-		.gsc-input {
-			font-size: 16px;
-			height: 40px;
-		}
-	}
-
 	@media (max-width: 767.98px) {
 		.gsc-diff-pill,
 		.gsc-split,
@@ -1074,17 +861,6 @@
 		}
 		.gsc-chev {
 			min-width: 44px;
-		}
-		.gsc-dialog-actions {
-			flex-direction: column-reverse;
-			align-items: stretch;
-		}
-		.gsc-btn {
-			min-height: 44px;
-		}
-		.gsc-close {
-			width: 44px;
-			height: 44px;
 		}
 	}
 </style>

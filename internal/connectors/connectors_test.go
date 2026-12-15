@@ -143,7 +143,7 @@ func TestMessageForAndScopeHelp(t *testing.T) {
 		want []string
 	}{
 		{connectors.KindGitHub, "github", connectors.ErrNoGrant, []string{"repose-ask --grant github --scope <scope>", "repo:<read|edit>:<owner/repo>", "presets: viewer, editor"}},
-		{connectors.KindAWS, "aws", connectors.ErrNoGrant, []string{"repose-ask --grant aws --scope <scope>", "s3:<read|edit>[:<bucket[/prefix]>]", "presets: viewer, editor"}},
+		{connectors.KindAWS, "aws", connectors.ErrNoGrant, []string{"repose-ask --grant aws --scope <scope>", "<product>:<read|edit>[:<resource>]", "pricing:read", "s3", "repose-mcp status --json", "presets: viewer, editor"}},
 		{connectors.KindCloudflare, "cloudflare", connectors.ErrGrantEnded, []string{"Ask again: repose-ask --grant cloudflare --scope <scope>", "dns:<read|edit>[:<zone>]", "workers:<read|edit>"}},
 		{connectors.KindGrafana, "grafana", connectors.ErrNoGrant, []string{"repose-ask --grant grafana --scope <scope>", "presets: viewer, editor"}},
 	} {

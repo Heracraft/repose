@@ -213,3 +213,72 @@ func TestRelayAWSSigV4(t *testing.T) {
 		t.Fatalf("revoked aws call: status=%d body=%s", w.Code, w.Body.String())
 	}
 }
+
+// TestRelayAWSSpecialEndpointsAndGlobalSigningRegion (DECISIONS I-2337)
+// verifies global AWS services normalize both host and SigV4 signing region
+// (even when the guest sent a non-us-east-1 region), SES routes to email.*,
+// and Bedrock routes data-plane paths to bedrock-runtime.*.
+func TestRelayAWSSpecialEndpointsAndGlobalSigningRegion(t *testing.T) {
+	now := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	var gotHost, gotAuth string
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotHost = req.URL.Host
+		gotAuth = req.Header.Get("Authorization")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{}`)),
+		}, nil
+	})
+	rg := newRig(t, nil)
+	rg.now = now
+	rg.s.Upstream = rt
+	rg.setState(cpc.State{
+		At:         now.UnixMilli(),
+		Placements: []cpc.Placement{{GuestID: guest1, HostID: hostA}},
+	})
+	deriveReq := cpc.DeriveRequest{
+		SigV4: &connectors.SigV4Spec{
+			AccessKeyID:     "ASIAREALKEY",
+			SecretAccessKey: "realsecretkey",
+			SessionToken:    "realsessiontoken",
+			Region:          "eu-west-1",
+			Partition:       "aws",
+		},
+		Binding: cpc.Binding{AccountID: "a1", ProjectID: "p1", GuestID: guest1, ConnectorID: "c-aws", GrantID: "gr1"},
+		Exp:     now.Add(time.Hour).Unix(),
+	}
+	body, _ := json.Marshal(deriveReq)
+	req := httptest.NewRequest(http.MethodPost, cpc.PathDerive, bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	rg.s.manage(w, req)
+	var dr cpc.DeriveResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &dr); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name, path, target, wantHost, wantScope string
+	}{
+		{"ce global", "/", "eu-west-1/ce", "ce.us-east-1.amazonaws.com", "/20261215/us-east-1/ce/aws4_request"},
+		{"budgets global", "/", "eu-west-1/budgets", "budgets.amazonaws.com", "/20261215/us-east-1/budgets/aws4_request"},
+		{"iam global", "/", "eu-west-1/iam", "iam.amazonaws.com", "/20261215/us-east-1/iam/aws4_request"},
+		{"ses email host", "/", "eu-west-1/ses", "email.eu-west-1.amazonaws.com", "/20261215/eu-west-1/ses/aws4_request"},
+		{"bedrock control", "/foundation-models", "eu-west-1/bedrock", "bedrock.eu-west-1.amazonaws.com", "/20261215/eu-west-1/bedrock/aws4_request"},
+		{"bedrock runtime", "/model/amazon.nova-pro-v1%3A0/converse", "eu-west-1/bedrock", "bedrock-runtime.eu-west-1.amazonaws.com", "/20261215/eu-west-1/bedrock/aws4_request"},
+	}
+	for _, tc := range cases {
+		r := httptest.NewRequest(http.MethodPost, "/r/c-aws"+tc.path, strings.NewReader(`{}`))
+		r.Header.Set(connectors.HeaderSealed, string(dr.Child))
+		r.Header.Set(connectors.HeaderSource, "guest="+guest1)
+		r.Header.Set(connectors.HeaderAWSTarget, tc.target)
+		w := httptest.NewRecorder()
+		rg.s.relay(w, r, hostA)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", tc.name, w.Code, w.Body.String())
+		}
+		if gotHost != tc.wantHost || !strings.Contains(gotAuth, tc.wantScope) {
+			t.Errorf("%s: host=%q auth=%q, want host=%q scope=%q", tc.name, gotHost, gotAuth, tc.wantHost, tc.wantScope)
+		}
+	}
+}

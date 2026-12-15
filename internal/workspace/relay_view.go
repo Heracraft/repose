@@ -45,32 +45,55 @@ type RelayPeerAgent struct {
 	ID       string    `json:"id"`
 	Agent    AgentKind `json:"agent"`
 	Name     string    `json:"name"`
+	Title    string    `json:"title,omitempty"`
 	Dir      string    `json:"dir,omitempty"`
 	Branch   string    `json:"branch,omitempty"`
 	Pane     string    `json:"pane,omitempty"`
-	Terminal string    `json:"terminal,omitempty"` // tmux | herdr | none
+	Terminal string    `json:"terminal,omitempty"` // workspace | tmux | herdr | none
 	State    string    `json:"state"`              // working | idle | needs_input
-	Reach    string    `json:"reach,omitempty"`    // typed | inbox | none
+	Reach    string    `json:"reach,omitempty"`    // workspace | typed | inbox | none
 	CanSend  bool      `json:"can_send"`
 	Queued   int       `json:"queued,omitempty"`
 	Unread   int       `json:"unread,omitempty"`
 	ThreadID string    `json:"thread_id,omitempty"`
 }
 
+// RelayRecipientStatus tracks one recipient's delivery state inside a broadcast
+// or group message (DECISIONS I-2341, I-2342).
+type RelayRecipientStatus struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Agent         AgentKind `json:"agent,omitempty"`
+	ThreadID      string    `json:"thread_id,omitempty"`
+	Status        string    `json:"status"` // delivered | queued | waiting | woke | replied | skipped | failed
+	QueuePosition int       `json:"queue_position,omitempty"`
+	Reason        string    `json:"reason,omitempty"`
+}
+
 // RelayMessage is a bounded cross-agent relay message visible in Workspace.
 // Bodies stay in memory only and are never persisted or logged.
 type RelayMessage struct {
-	ID        string `json:"id"`
-	From      string `json:"from"`
-	FromName  string `json:"from_name"`
-	To        string `json:"to"`
-	ToName    string `json:"to_name"`
-	Timestamp string `json:"timestamp"`
-	Preview   string `json:"preview"`
-	Body      string `json:"body,omitempty"`
-	ReplyTo   string `json:"reply_to,omitempty"`
-	Status    string `json:"status"` // delivered | queued | waiting | observed | failed
-	ThreadID  string `json:"thread_id,omitempty"`
+	ID           string                 `json:"id"`
+	BroadcastID  string                 `json:"broadcast_id,omitempty"`
+	IsBroadcast  bool                   `json:"is_broadcast,omitempty"`
+	ToAll        bool                   `json:"to_all,omitempty"`
+	From         string                 `json:"from"`
+	FromName     string                 `json:"from_name"`
+	FromAgent    AgentKind              `json:"from_agent,omitempty"`
+	FromThreadID string                 `json:"from_thread_id,omitempty"`
+	FromBranch   string                 `json:"from_branch,omitempty"`
+	To           string                 `json:"to"`
+	ToName       string                 `json:"to_name"`
+	ToAgent      AgentKind              `json:"to_agent,omitempty"`
+	ToThreadID   string                 `json:"to_thread_id,omitempty"`
+	ToBranch     string                 `json:"to_branch,omitempty"`
+	Recipients   []RelayRecipientStatus `json:"recipients,omitempty"`
+	Timestamp    string                 `json:"timestamp"`
+	Preview      string                 `json:"preview"`
+	Body         string                 `json:"body,omitempty"`
+	ReplyTo      string                 `json:"reply_to,omitempty"`
+	Status       string                 `json:"status"` // delivered | queued | waiting | woke | replied | observed | failed
+	ThreadID     string                 `json:"thread_id,omitempty"`
 }
 
 // ObservedSubagent summarizes an active or recent subagent step observed in a thread.
@@ -99,22 +122,25 @@ type AgentRelayResponse struct {
 
 // RelaySendRequest is the body of POST /api/v1/machines/{m}/agents/relay/send.
 type RelaySendRequest struct {
-	To      string `json:"to"`
-	Text    string `json:"text"`
-	ReplyTo string `json:"reply_to,omitempty"`
+	To      string   `json:"to"`
+	Targets []string `json:"targets,omitempty"`
+	Text    string   `json:"text"`
+	ReplyTo string   `json:"reply_to,omitempty"`
 }
 
 // RelaySendResponse is returned by POST /api/v1/machines/{m}/agents/relay/send.
 type RelaySendResponse struct {
-	OK            bool         `json:"ok"`
-	MsgID         string       `json:"msg_id"`
-	To            string       `json:"to"`
-	ToName        string       `json:"to_name"`
-	Status        string       `json:"status"` // delivered | queued | waiting
-	QueuePosition int          `json:"queue_position,omitempty"`
-	Hint          string       `json:"hint,omitempty"`
-	ThreadID      string       `json:"thread_id,omitempty"`
-	Message       RelayMessage `json:"message"`
+	OK            bool                   `json:"ok"`
+	MsgID         string                 `json:"msg_id"`
+	To            string                 `json:"to"`
+	ToName        string                 `json:"to_name"`
+	Status        string                 `json:"status"` // delivered | queued | waiting
+	QueuePosition int                    `json:"queue_position,omitempty"`
+	Hint          string                 `json:"hint,omitempty"`
+	ThreadID      string                 `json:"thread_id,omitempty"`
+	Broadcast     bool                   `json:"broadcast,omitempty"`
+	Recipients    []RelayRecipientStatus `json:"recipients,omitempty"`
+	Message       RelayMessage           `json:"message"`
 }
 
 // hooksRelayAgent matches guestd's GET /relay/agents row shape.
@@ -122,6 +148,8 @@ type hooksRelayAgent struct {
 	ID       string `json:"id"`
 	Agent    string `json:"agent"`
 	Name     string `json:"name"`
+	Title    string `json:"title,omitempty"`
+	ThreadID string `json:"thread_id,omitempty"`
 	Dir      string `json:"dir,omitempty"`
 	Branch   string `json:"branch,omitempty"`
 	Pane     string `json:"pane,omitempty"`
@@ -208,25 +236,7 @@ func (s *Server) handleAgentRelay(w http.ResponseWriter, r *http.Request) {
 
 	threads := s.runner.ListThreads(ctx, m, "")
 	rawPeers, available, enabled := s.fetchHooksRelayAgents(ctx)
-	peers := make([]RelayPeerAgent, 0, len(rawPeers))
-	for _, rp := range rawPeers {
-		peer := RelayPeerAgent{
-			ID:       rp.ID,
-			Agent:    normalizeRelayAgentKind(rp.Agent),
-			Name:     fallbackStr(strings.TrimSpace(rp.Name), rp.Agent),
-			Dir:      rp.Dir,
-			Branch:   rp.Branch,
-			Pane:     rp.Pane,
-			Terminal: rp.Terminal,
-			State:    normalizePeerState(rp.State),
-			Reach:    rp.Reach,
-			CanSend:  rp.CanSend,
-			Queued:   rp.Queued,
-			Unread:   rp.Unread,
-		}
-		peer.ThreadID = matchPeerThreadID(peer, threads)
-		peers = append(peers, peer)
-	}
+	peers := s.mergeWorkspacePeers(rawPeers, threads)
 
 	observedMsgs, subagents := s.collectThreadRelayData(ctx, m, threads)
 	historyMsgs := s.relayHistorySnapshot(m)
@@ -240,6 +250,93 @@ func (s *Server) handleAgentRelay(w http.ResponseWriter, r *http.Request) {
 		Messages:       nonNilSlice(messages),
 		Subagents:      nonNilSlice(subagents),
 	})
+}
+
+func (s *Server) mergeWorkspacePeers(rawPeers []hooksRelayAgent, threads []ThreadSummary) []RelayPeerAgent {
+	peers := make([]RelayPeerAgent, 0, len(rawPeers)+len(threads))
+	seenThread := make(map[string]bool, len(threads))
+	threadByID := make(map[string]ThreadSummary, len(threads))
+	for _, th := range threads {
+		threadByID[th.ID] = th
+	}
+	claimedThreads := make(map[string]bool, len(rawPeers))
+	for _, rp := range rawPeers {
+		if tid := strings.TrimSpace(rp.ThreadID); tid != "" {
+			claimedThreads[tid] = true
+		}
+	}
+	for _, rp := range rawPeers {
+		peer := RelayPeerAgent{
+			ID:       rp.ID,
+			Agent:    normalizeRelayAgentKind(rp.Agent),
+			Name:     fallbackStr(strings.TrimSpace(rp.Name), rp.Agent),
+			Title:    strings.TrimSpace(rp.Title),
+			Dir:      rp.Dir,
+			Branch:   rp.Branch,
+			Pane:     rp.Pane,
+			Terminal: rp.Terminal,
+			State:    normalizePeerState(rp.State),
+			Reach:    rp.Reach,
+			CanSend:  rp.CanSend,
+			Queued:   rp.Queued,
+			Unread:   rp.Unread,
+			ThreadID: strings.TrimSpace(rp.ThreadID),
+		}
+		if peer.ThreadID == "" && peer.Terminal != "tmux" && peer.Terminal != "herdr" {
+			peer.ThreadID = matchPeerThreadID(peer, threads, claimedThreads)
+		}
+		if peer.ThreadID != "" {
+			seenThread[peer.ThreadID] = true
+			claimedThreads[peer.ThreadID] = true
+			if th, ok := threadByID[peer.ThreadID]; ok && peer.Title == "" {
+				peer.Title = th.Title
+			}
+		}
+		peers = append(peers, peer)
+	}
+	// Expose active (unsettled) Workspace threads even before the first guestd
+	// sync or when guestd is temporarily unavailable (DECISIONS I-2340).
+	activeThreads := make([]ThreadSummary, 0, len(threads))
+	for _, th := range threads {
+		if !th.Settled {
+			activeThreads = append(activeThreads, th)
+		}
+	}
+	slugs := buildWorkspacePeerSlugs(activeThreads)
+	for _, th := range activeThreads {
+		if seenThread[th.ID] {
+			continue
+		}
+		peers = append(peers, RelayPeerAgent{
+			ID:       wsPeerID(th.ID),
+			Agent:    th.Agent,
+			Name:     slugs[th.ID],
+			Title:    th.Title,
+			Dir:      shortWorkspaceDir(th.Worktree, s.homeDir),
+			Branch:   th.Branch,
+			Terminal: "workspace",
+			State:    normalizePeerState(th.Status),
+			Reach:    "workspace",
+			CanSend:  true,
+			ThreadID: th.ID,
+		})
+	}
+	return peers
+}
+
+func isWorkspaceBroadcastTarget(req RelaySendRequest) bool {
+	t := strings.ToLower(strings.TrimSpace(req.To))
+	if t == "@all" || t == "all" {
+		return true
+	}
+	if len(req.Targets) > 1 {
+		return true
+	}
+	if len(req.Targets) == 1 {
+		t0 := strings.ToLower(strings.TrimSpace(req.Targets[0]))
+		return t0 == "@all" || t0 == "all"
+	}
+	return false
 }
 
 func (s *Server) handleAgentRelaySend(w http.ResponseWriter, r *http.Request) {
@@ -264,9 +361,12 @@ func (s *Server) handleAgentRelaySend(w http.ResponseWriter, r *http.Request) {
 	req.Text = strings.ReplaceAll(req.Text, "\r\n", "\n")
 	trimmedText := strings.TrimSpace(req.Text)
 
-	if req.To == "" {
+	if req.To == "" && len(req.Targets) == 0 {
 		writeJSONErrorWithCode(w, http.StatusBadRequest, "invalid_argument", "target agent is required")
 		return
+	}
+	if req.To == "" && len(req.Targets) == 1 {
+		req.To = strings.TrimSpace(req.Targets[0])
 	}
 	if trimmedText == "" {
 		writeJSONErrorWithCode(w, http.StatusBadRequest, "invalid_argument", "message text cannot be empty")
@@ -311,25 +411,7 @@ func (s *Server) handleAgentRelaySend(w http.ResponseWriter, r *http.Request) {
 
 	threads := s.runner.ListThreads(ctx, m, "")
 	rawPeers, available, enabled := s.fetchHooksRelayAgents(ctx)
-	peers := make([]RelayPeerAgent, 0, len(rawPeers))
-	for _, rp := range rawPeers {
-		peer := RelayPeerAgent{
-			ID:       rp.ID,
-			Agent:    normalizeRelayAgentKind(rp.Agent),
-			Name:     fallbackStr(strings.TrimSpace(rp.Name), rp.Agent),
-			Dir:      rp.Dir,
-			Branch:   rp.Branch,
-			Pane:     rp.Pane,
-			Terminal: rp.Terminal,
-			State:    normalizePeerState(rp.State),
-			Reach:    rp.Reach,
-			CanSend:  rp.CanSend,
-			Queued:   rp.Queued,
-			Unread:   rp.Unread,
-		}
-		peer.ThreadID = matchPeerThreadID(peer, threads)
-		peers = append(peers, peer)
-	}
+	peers := s.mergeWorkspacePeers(rawPeers, threads)
 
 	if available && !enabled {
 		s.log.Info("workspace relay send refused",
@@ -340,6 +422,11 @@ func (s *Server) handleAgentRelaySend(w http.ResponseWriter, r *http.Request) {
 			"duration_ms", time.Since(start).Milliseconds(),
 		)
 		writeJSONErrorWithCode(w, http.StatusConflict, "relay_off", "the agent relay is off for this machine")
+		return
+	}
+
+	if isWorkspaceBroadcastTarget(req) {
+		s.handleWorkspaceBroadcastSend(w, ctx, m, req, peers, threads, start)
 		return
 	}
 
@@ -372,10 +459,14 @@ func (s *Server) handleAgentRelaySend(w http.ResponseWriter, r *http.Request) {
 	targetID := peer.ID
 	targetName := peer.Name
 	targetThreadID := peer.ThreadID
+	targetAgent := peer.Agent
+	targetBranch := peer.Branch
 	if directThread != nil && targetID == "" {
 		targetID = directThread.ID
 		targetName = fallbackStr(directThread.Title, string(directThread.Agent))
 		targetThreadID = directThread.ID
+		targetAgent = directThread.Agent
+		targetBranch = directThread.Branch
 	}
 
 	deliveredText := formatWorkspaceRelayText(req.Text, req.ReplyTo)
@@ -402,6 +493,28 @@ func (s *Server) handleAgentRelaySend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		status = "delivered"
+
+	case peer.Reach == "workspace" && targetThreadID != "":
+		wasActive := s.runner.IsActive(m, targetThreadID)
+		if _, err := s.runner.SendMessage(ctx, m, targetThreadID, SendMessageRequest{
+			Text: deliveredText,
+			Mode: "send",
+		}); err != nil {
+			s.log.Info("workspace relay send thread failed",
+				"event", "workspace_relay_send",
+				"machine", m,
+				"outcome", "thread_send_failed",
+				"bytes", len(req.Text),
+				"duration_ms", time.Since(start).Milliseconds(),
+			)
+			writeJSONErrorWithCode(w, http.StatusConflict, "thread_send_failed", err.Error())
+			return
+		}
+		if wasActive {
+			status = "queued"
+		} else {
+			status = "delivered"
+		}
 
 	case peer.Reach == "none" && targetThreadID != "":
 		if _, err := s.runner.SendMessage(ctx, m, targetThreadID, SendMessageRequest{
@@ -506,22 +619,26 @@ func (s *Server) handleAgentRelaySend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg := RelayMessage{
-		ID:        msgID,
-		From:      "workspace",
-		FromName:  "You (Workspace)",
-		To:        targetID,
-		ToName:    targetName,
-		Timestamp: now,
-		Preview:   buildRelayPreview(trimmedText),
-		Body:      req.Text,
-		ReplyTo:   req.ReplyTo,
-		Status:    status,
-		ThreadID:  targetThreadID,
+		ID:         msgID,
+		From:       "workspace",
+		FromName:   "You",
+		To:         targetID,
+		ToName:     targetName,
+		ToAgent:    targetAgent,
+		ToThreadID: targetThreadID,
+		ToBranch:   targetBranch,
+		Timestamp:  now,
+		Preview:    buildRelayPreview(trimmedText),
+		Body:       req.Text,
+		ReplyTo:    req.ReplyTo,
+		Status:     status,
+		ThreadID:   targetThreadID,
 	}
 	s.recordRelayMessage(m, msg)
 	s.broker.Publish(WorkspaceEvent{
-		Type:    "relay.updated",
+		Type:    "relay.message",
 		Machine: m,
+		Payload: msg,
 	})
 
 	s.log.Info("workspace relay send",
@@ -542,6 +659,193 @@ func (s *Server) handleAgentRelaySend(w http.ResponseWriter, r *http.Request) {
 		Hint:          hint,
 		ThreadID:      targetThreadID,
 		Message:       msg,
+	})
+}
+
+func (s *Server) handleWorkspaceBroadcastSend(
+	w http.ResponseWriter,
+	ctx context.Context,
+	machine string,
+	req RelaySendRequest,
+	peers []RelayPeerAgent,
+	threads []ThreadSummary,
+	start time.Time,
+) {
+	const maxBroadcastCap = 8
+	toAll := strings.EqualFold(strings.TrimSpace(req.To), "@all") ||
+		strings.EqualFold(strings.TrimSpace(req.To), "all") ||
+		(len(req.Targets) == 1 && (strings.EqualFold(strings.TrimSpace(req.Targets[0]), "@all") || strings.EqualFold(strings.TrimSpace(req.Targets[0]), "all")))
+
+	var targets []RelayPeerAgent
+	var results []RelayRecipientStatus
+	seen := make(map[string]bool)
+
+	if toAll {
+		for _, p := range peers {
+			if seen[p.ID] {
+				continue
+			}
+			if p.Reach != "workspace" && !isTmuxRelayPeer(p) && p.ThreadID == "" {
+				results = append(results, RelayRecipientStatus{
+					ID: p.ID, Name: p.Name, Agent: p.Agent, ThreadID: p.ThreadID,
+					Status: "skipped", Reason: "no_reach",
+				})
+				continue
+			}
+			if len(targets) >= maxBroadcastCap {
+				results = append(results, RelayRecipientStatus{
+					ID: p.ID, Name: p.Name, Agent: p.Agent, ThreadID: p.ThreadID,
+					Status: "skipped", Reason: "fanout_cap",
+				})
+				continue
+			}
+			seen[p.ID] = true
+			targets = append(targets, p)
+		}
+	} else {
+		rawList := req.Targets
+		if req.To != "" {
+			rawList = append([]string{req.To}, rawList...)
+		}
+		for _, rawT := range rawList {
+			p, dt, err := resolveRelayTarget(strings.TrimSpace(rawT), peers, threads)
+			if err != nil {
+				results = append(results, RelayRecipientStatus{
+					ID: rawT, Name: rawT, Status: "skipped", Reason: err.Code,
+				})
+				continue
+			}
+			if dt != nil && p.ID == "" {
+				p = RelayPeerAgent{
+					ID: wsPeerID(dt.ID), Agent: dt.Agent, Name: fallbackStr(dt.Title, string(dt.Agent)),
+					Terminal: "workspace", Reach: "workspace", ThreadID: dt.ID,
+				}
+			}
+			if seen[p.ID] {
+				continue
+			}
+			if len(targets) >= maxBroadcastCap {
+				writeJSONErrorWithCode(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("broadcast supports at most %d recipients", maxBroadcastCap))
+				return
+			}
+			seen[p.ID] = true
+			targets = append(targets, p)
+		}
+	}
+
+	if len(targets) == 0 {
+		writeRelayRefusal(w, http.StatusConflict, &hooksRelayRefusal{
+			Code:    "not_found",
+			Message: "no reachable peers on this machine to broadcast to",
+			Hint:    "Start an agent in tmux or open a Workspace thread.",
+		})
+		return
+	}
+
+	msgID := newRelayMsgID()
+	now := time.Now().UTC().Format(time.RFC3339)
+	deliveredText := formatWorkspaceRelayText(req.Text, req.ReplyTo)
+	deliveredCount := 0
+	queuedCount := 0
+	var recipientNames []string
+
+	for _, peer := range targets {
+		recipientNames = append(recipientNames, peer.Name)
+		rs := RelayRecipientStatus{
+			ID:       peer.ID,
+			Name:     peer.Name,
+			Agent:    peer.Agent,
+			ThreadID: peer.ThreadID,
+		}
+		if peer.ThreadID != "" && (peer.Reach == "workspace" || !isTmuxRelayPeer(peer)) {
+			wasActive := s.runner.IsActive(machine, peer.ThreadID)
+			if _, err := s.runner.SendMessage(ctx, machine, peer.ThreadID, SendMessageRequest{
+				Text: deliveredText,
+				Mode: "send",
+			}); err != nil {
+				rs.Status = "failed"
+				rs.Reason = err.Error()
+			} else if wasActive {
+				rs.Status = "queued"
+				queuedCount++
+			} else {
+				rs.Status = "delivered"
+				deliveredCount++
+			}
+		} else if isTmuxRelayPeer(peer) {
+			st, ref := s.deliverToTmuxPeer(ctx, peer, deliveredText)
+			if ref != nil {
+				rs.Status = "skipped"
+				rs.Reason = ref.Code
+			} else {
+				rs.Status = normalizeDeliveryStatus(st)
+				if rs.Status == "queued" || rs.Status == "waiting" {
+					queuedCount++
+				} else {
+					deliveredCount++
+				}
+			}
+		} else {
+			rs.Status = "skipped"
+			rs.Reason = "no_reach"
+		}
+		results = append(results, rs)
+	}
+
+	if deliveredCount == 0 && queuedCount == 0 {
+		writeRelayRefusal(w, http.StatusConflict, &hooksRelayRefusal{
+			Code:    "delivery_failed",
+			Message: "no broadcast recipient accepted the message",
+		})
+		return
+	}
+
+	status := aggregateBroadcastStatus(results)
+	toCode := "@all"
+	toName := fmt.Sprintf("All peers (%d)", len(targets))
+	if !toAll {
+		toCode = "group"
+		toName = strings.Join(recipientNames, ", ")
+	}
+	msg := RelayMessage{
+		ID:          msgID,
+		BroadcastID: msgID,
+		IsBroadcast: true,
+		ToAll:       toAll,
+		From:        "workspace",
+		FromName:    "You",
+		To:          toCode,
+		ToName:      toName,
+		Recipients:  results,
+		Timestamp:   now,
+		Preview:     buildRelayPreview(strings.TrimSpace(req.Text)),
+		Body:        req.Text,
+		ReplyTo:     req.ReplyTo,
+		Status:      status,
+	}
+	s.recordRelayMessage(machine, msg)
+	s.broker.Publish(WorkspaceEvent{
+		Type:    "relay.message",
+		Machine: machine,
+		Payload: msg,
+	})
+	s.log.Info("workspace relay broadcast",
+		"event", "workspace_relay_send",
+		"machine", machine,
+		"outcome", status,
+		"recipients", len(targets),
+		"bytes", len(req.Text),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	writeJSON(w, http.StatusOK, RelaySendResponse{
+		OK:         true,
+		MsgID:      msgID,
+		To:         toCode,
+		ToName:     toName,
+		Status:     status,
+		Broadcast:  true,
+		Recipients: results,
+		Message:    msg,
 	})
 }
 
@@ -948,13 +1252,13 @@ func resolveRelayTarget(to string, peers []RelayPeerAgent, threads []ThreadSumma
 	}
 }
 
-func matchPeerThreadID(peer RelayPeerAgent, threads []ThreadSummary) string {
+func matchPeerThreadID(peer RelayPeerAgent, threads []ThreadSummary, claimed map[string]bool) string {
 	if len(threads) == 0 {
 		return ""
 	}
 	var sameAgent []ThreadSummary
 	for _, th := range threads {
-		if th.Agent == peer.Agent && !th.Settled {
+		if th.Agent == peer.Agent && !th.Settled && !claimed[th.ID] {
 			sameAgent = append(sameAgent, th)
 		}
 	}
@@ -1092,6 +1396,43 @@ func normalizeSubagentStatus(subStatus, stepStatus string) string {
 }
 
 func parseInboundRelayPrompt(td ThreadDetail, turn Turn) (RelayMessage, bool) {
+	if turn.PeerOrigin != nil {
+		po := turn.PeerOrigin
+		body := strings.TrimSpace(turn.Prompt)
+		if body == "" {
+			return RelayMessage{}, false
+		}
+		ts := fallbackStr(po.ReceivedAt, fallbackStr(turn.CreatedAt, td.UpdatedAt))
+		msgID := fallbackStr(po.MsgID, fmt.Sprintf("obs-in-%s-%s", td.ID, turn.ID))
+		toName := fallbackStr(td.Title, string(td.Agent))
+		toID := wsPeerID(td.ID)
+		if po.IsBroadcast && po.ToAll {
+			toID = "@all"
+			toName = "All peers"
+		}
+		return RelayMessage{
+			ID:           msgID,
+			BroadcastID:  po.BroadcastID,
+			IsBroadcast:  po.IsBroadcast,
+			ToAll:        po.ToAll,
+			From:         po.FromID,
+			FromName:     fallbackStr(po.FromName, po.FromLabel),
+			FromAgent:    po.FromAgent,
+			FromThreadID: po.FromThreadID,
+			FromBranch:   po.FromBranch,
+			To:           toID,
+			ToName:       toName,
+			ToAgent:      td.Agent,
+			ToThreadID:   td.ID,
+			ToBranch:     td.Branch,
+			Timestamp:    ts,
+			Preview:      buildRelayPreview(body),
+			Body:         truncateUTF8(body, maxRelayTextBytes),
+			ReplyTo:      po.ReplyTo,
+			Status:       "delivered",
+			ThreadID:     td.ID,
+		}, true
+	}
 	raw := strings.TrimSpace(turn.Prompt)
 	m := relayFromHeaderRe.FindStringSubmatchIndex(raw)
 	if m == nil {
@@ -1127,17 +1468,20 @@ func parseInboundRelayPrompt(td ThreadDetail, turn Turn) (RelayMessage, bool) {
 		ts = td.UpdatedAt
 	}
 	return RelayMessage{
-		ID:        msgID,
-		From:      fromID,
-		FromName:  fromLabel,
-		To:        td.ID,
-		ToName:    fallbackStr(td.Title, string(td.Agent)),
-		Timestamp: ts,
-		Preview:   buildRelayPreview(body),
-		Body:      truncateUTF8(body, maxRelayTextBytes),
-		ReplyTo:   replyTo,
-		Status:    "observed",
-		ThreadID:  td.ID,
+		ID:         msgID,
+		From:       fromID,
+		FromName:   fromLabel,
+		To:         td.ID,
+		ToName:     fallbackStr(td.Title, string(td.Agent)),
+		ToAgent:    td.Agent,
+		ToThreadID: td.ID,
+		ToBranch:   td.Branch,
+		Timestamp:  ts,
+		Preview:    buildRelayPreview(body),
+		Body:       truncateUTF8(body, maxRelayTextBytes),
+		ReplyTo:    replyTo,
+		Status:     "observed",
+		ThreadID:   td.ID,
 	}, true
 }
 
@@ -1158,8 +1502,13 @@ func parseOutboundRelayStep(td ThreadDetail, turn Turn, st ToolStep) (RelayMessa
 
 	rawBody := strings.TrimSpace(fallbackStr(st.Detail, fallbackStr(st.Summary, st.Output)))
 	toTarget := "peer"
+	toName := ""
 	bodyText := rawBody
 	replyTo := ""
+	msgID := ""
+	isBroadcast := false
+	toAll := false
+	status := "observed"
 
 	// Try JSON arguments if Detail holds a JSON object (common in MCP tool steps).
 	if strings.HasPrefix(rawBody, "{") {
@@ -1167,6 +1516,13 @@ func parseOutboundRelayStep(td ThreadDetail, turn Turn, st ToolStep) (RelayMessa
 		if json.Unmarshal([]byte(rawBody), &args) == nil {
 			if v := strMapVal(args, "to", "recipient", "Recipient", "target"); v != "" {
 				toTarget = v
+				if strings.EqualFold(v, "@all") || strings.EqualFold(v, "all") {
+					isBroadcast = true
+					toAll = true
+				}
+			}
+			if list, ok := args["targets"].([]any); ok && len(list) > 1 {
+				isBroadcast = true
 			}
 			if v := strMapVal(args, "text", "message", "Message", "content"); v != "" {
 				bodyText = v
@@ -1174,12 +1530,43 @@ func parseOutboundRelayStep(td ThreadDetail, turn Turn, st ToolStep) (RelayMessa
 			if v := strMapVal(args, "reply_to", "replyTo"); v != "" {
 				replyTo = v
 			}
+			if v := strMapVal(args, "msg_id"); v != "" {
+				msgID = v
+			}
+		}
+	}
+	// Parse tool output JSON for msg_id, resolved target, broadcast metadata, and delivery state
+	// so observed steps deduplicate cleanly against live relayHistory entries (P1-1).
+	if outRaw := strings.TrimSpace(st.Output); strings.HasPrefix(outRaw, "{") {
+		var out map[string]any
+		if json.Unmarshal([]byte(outRaw), &out) == nil {
+			if v := strMapVal(out, "msg_id"); v != "" {
+				msgID = v
+			}
+			if v := strMapVal(out, "to"); v != "" {
+				toTarget = v
+				if strings.EqualFold(v, "@all") || strings.EqualFold(v, "all") {
+					isBroadcast = true
+					toAll = true
+				}
+			}
+			if v := strMapVal(out, "to_name"); v != "" {
+				toName = v
+			}
+			if b, ok := out["broadcast"].(bool); ok && b {
+				isBroadcast = true
+			}
+			if v := strMapVal(out, "state"); v != "" {
+				status = normalizeDeliveryStatus(v)
+			}
 		}
 	}
 	if bodyText == "" {
 		bodyText = st.Label
 	}
-	status := "observed"
+	if toName == "" {
+		toName = toTarget
+	}
 	switch st.Status {
 	case "error":
 		status = "failed"
@@ -1190,22 +1577,86 @@ func parseOutboundRelayStep(td ThreadDetail, turn Turn, st ToolStep) (RelayMessa
 	if ts == "" {
 		ts = td.UpdatedAt
 	}
+	id := msgID
+	if id == "" {
+		id = fmt.Sprintf("obs-out-%s-%s", td.ID, st.ID)
+	}
 	return RelayMessage{
-		ID:        fmt.Sprintf("obs-out-%s-%s", td.ID, st.ID),
-		From:      td.ID,
-		FromName:  fallbackStr(td.Title, string(td.Agent)),
-		To:        toTarget,
-		ToName:    toTarget,
-		Timestamp: ts,
-		Preview:   buildRelayPreview(bodyText),
-		Body:      truncateUTF8(bodyText, maxRelayTextBytes),
-		ReplyTo:   replyTo,
-		Status:    status,
-		ThreadID:  td.ID,
+		ID:           id,
+		BroadcastID:  func() string { if isBroadcast { return id }; return "" }(),
+		IsBroadcast:  isBroadcast,
+		ToAll:        toAll,
+		From:         wsPeerID(td.ID),
+		FromName:     fallbackStr(td.Title, string(td.Agent)),
+		FromAgent:    td.Agent,
+		FromThreadID: td.ID,
+		FromBranch:   td.Branch,
+		To:           toTarget,
+		ToName:       toName,
+		Timestamp:    ts,
+		Preview:      buildRelayPreview(bodyText),
+		Body:         truncateUTF8(bodyText, maxRelayTextBytes),
+		ReplyTo:      replyTo,
+		Status:       status,
+		ThreadID:     td.ID,
 	}, true
 }
 
+func cloneRelayMessage(m RelayMessage) RelayMessage {
+	if len(m.Recipients) > 0 {
+		rec := make([]RelayRecipientStatus, len(m.Recipients))
+		copy(rec, m.Recipients)
+		m.Recipients = rec
+	}
+	return m
+}
+
+func aggregateBroadcastStatus(recips []RelayRecipientStatus) string {
+	if len(recips) == 0 {
+		return "delivered"
+	}
+	var pending, delivered, woke, replied, failed, skipped int
+	for _, r := range recips {
+		switch r.Status {
+		case "queued", "waiting":
+			pending++
+		case "woke":
+			woke++
+		case "replied":
+			replied++
+		case "delivered":
+			delivered++
+		case "failed":
+			failed++
+		case "skipped":
+			skipped++
+		default:
+			delivered++
+		}
+	}
+	if pending > 0 {
+		return "queued"
+	}
+	if failed > 0 && delivered == 0 && woke == 0 && replied == 0 {
+		return "failed"
+	}
+	if replied > 0 && delivered == 0 && woke == 0 && failed == 0 {
+		return "replied"
+	}
+	if woke > 0 && delivered == 0 && failed == 0 {
+		return "woke"
+	}
+	if delivered > 0 || woke > 0 || replied > 0 {
+		return "delivered"
+	}
+	if skipped > 0 {
+		return "skipped"
+	}
+	return "delivered"
+}
+
 func (s *Server) recordRelayMessage(machine string, msg RelayMessage) {
+	msg = cloneRelayMessage(msg)
 	s.relayHistoryMu.Lock()
 	defer s.relayHistoryMu.Unlock()
 	if s.relayHistory == nil {
@@ -1227,13 +1678,62 @@ func (s *Server) recordRelayMessage(machine string, msg RelayMessage) {
 	}
 	s.relayHistoryOrder = append(s.relayHistoryOrder, machine)
 
-	list := append(s.relayHistory[machine], msg)
+	list := s.relayHistory[machine]
+	// Upsert by message ID when present so status updates never duplicate rows.
+	replaced := false
+	if msg.ID != "" {
+		for i := range list {
+			if list[i].ID == msg.ID {
+				list[i] = msg
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		list = append(list, msg)
+	}
 	if len(list) > maxRelayHistoryPerMachine {
 		trimmed := make([]RelayMessage, maxRelayHistoryPerMachine)
 		copy(trimmed, list[len(list)-maxRelayHistoryPerMachine:])
 		list = trimmed
 	}
 	s.relayHistory[machine] = list
+}
+
+func (s *Server) updateRelayMessageDelivery(machine, msgID, recipientID, status, reason string) {
+	if msgID == "" {
+		return
+	}
+	s.relayHistoryMu.Lock()
+	defer s.relayHistoryMu.Unlock()
+	list := s.relayHistory[machine]
+	for i := range list {
+		if list[i].ID != msgID {
+			continue
+		}
+		if list[i].IsBroadcast && recipientID != "" && len(list[i].Recipients) > 0 {
+			// Copy-on-write slice so concurrent readers of snapshots never race (P0-5).
+			nextRec := make([]RelayRecipientStatus, len(list[i].Recipients))
+			copy(nextRec, list[i].Recipients)
+			for j := range nextRec {
+				if nextRec[j].ID == recipientID {
+					nextRec[j].Status = status
+					if reason != "" {
+						nextRec[j].Reason = reason
+					}
+					break
+				}
+			}
+			list[i].Recipients = nextRec
+			list[i].Status = aggregateBroadcastStatus(nextRec)
+			return
+		}
+		if status != "" {
+			list[i].Status = status
+		}
+		return
+	}
 }
 
 func (s *Server) relayHistorySnapshot(machine string) []RelayMessage {
@@ -1244,7 +1744,9 @@ func (s *Server) relayHistorySnapshot(machine string) []RelayMessage {
 		return nil
 	}
 	out := make([]RelayMessage, len(src))
-	copy(out, src)
+	for i := range src {
+		out[i] = cloneRelayMessage(src[i])
+	}
 	return out
 }
 
@@ -1281,23 +1783,40 @@ func mergeRelayMessages(history, observed []RelayMessage, capCount int) []RelayM
 func (s *Server) buildDemoAgentRelay(ctx context.Context, machine string) AgentRelayResponse {
 	threads := s.runner.ListThreads(ctx, machine, "")
 	firstThread := ""
+	secondThread := ""
 	if len(threads) > 0 {
 		firstThread = threads[0].ID
+	}
+	if len(threads) > 1 {
+		secondThread = threads[1].ID
 	}
 	now := time.Now().UTC()
 	peers := []RelayPeerAgent{
 		{
-			ID:       "a7f2c901b4e11001",
-			Agent:    AgentClaude,
-			Name:     "claude-main",
+			ID:       "ws-conductor001",
+			Agent:    AgentAgy,
+			Name:     "conductor",
+			Title:    "Investigate staging gateway p99 latency spike",
 			Dir:      machine,
 			Branch:   "main",
-			Pane:     "%1",
-			Terminal: "tmux",
+			Terminal: "workspace",
 			State:    "working",
-			Reach:    "typed",
+			Reach:    "workspace",
 			CanSend:  true,
 			ThreadID: firstThread,
+		},
+		{
+			ID:       "ws-uibuilder02",
+			Agent:    AgentClaude,
+			Name:     "ui-builder",
+			Title:    "Polish Workspace Comms timeline and cards",
+			Dir:      machine + "-ui",
+			Branch:   "feat/comms-ui",
+			Terminal: "workspace",
+			State:    "idle",
+			Reach:    "workspace",
+			CanSend:  true,
+			ThreadID: secondThread,
 		},
 		{
 			ID:       "a91d4408e2c72002",
@@ -1315,29 +1834,80 @@ func (s *Server) buildDemoAgentRelay(ctx context.Context, machine string) AgentR
 	}
 	demoMsgs := []RelayMessage{
 		{
-			ID:        "demo-relay-1",
-			From:      "a7f2c901b4e11001",
-			FromName:  "claude-main",
-			To:        "a91d4408e2c72002",
-			ToName:    "codex-tests",
-			Timestamp: now.Add(-3 * time.Minute).Format(time.RFC3339),
-			Preview:   "Run the integration test suite on fix/retry-backoff and report any race failures.",
-			Body:      "Run the integration test suite on fix/retry-backoff and report any race failures.",
+			ID:           "demo-bcast-1",
+			BroadcastID:  "demo-bcast-1",
+			IsBroadcast:  true,
+			ToAll:        true,
+			From:         "ws-conductor001",
+			FromName:     "conductor",
+			FromAgent:    AgentAgy,
+			FromThreadID: firstThread,
+			FromBranch:   "main",
+			To:           "@all",
+			ToName:       "All peers (2)",
+			Recipients: []RelayRecipientStatus{
+				{ID: "ws-uibuilder02", Name: "ui-builder", Agent: AgentClaude, ThreadID: secondThread, Status: "delivered"},
+				{ID: "a91d4408e2c72002", Name: "codex-tests", Agent: AgentCodex, Status: "delivered"},
+			},
+			Timestamp: now.Add(-6 * time.Minute).Format(time.RFC3339),
+			Preview:   "Schema freeze on relay SSE events. ui-builder owns PeerMessageCard + Comms view; codex-tests runs race tests on fix/retry-backoff.",
+			Body:      "Schema freeze on relay SSE events. ui-builder owns PeerMessageCard + Comms view; codex-tests runs race tests on fix/retry-backoff.",
 			Status:    "delivered",
 			ThreadID:  firstThread,
 		},
 		{
-			ID:        "demo-relay-2",
-			From:      "a91d4408e2c72002",
-			FromName:  "codex-tests",
-			To:        "a7f2c901b4e11001",
-			ToName:    "claude-main",
-			Timestamp: now.Add(-1 * time.Minute).Format(time.RFC3339),
-			Preview:   "All 42 race tests pass on fix/retry-backoff; ready for merge.",
-			Body:      "All 42 race tests pass on fix/retry-backoff; ready for merge.",
-			ReplyTo:   "demo-relay-1",
-			Status:    "delivered",
-			ThreadID:  firstThread,
+			ID:           "demo-relay-1",
+			From:         "ws-conductor001",
+			FromName:     "conductor",
+			FromAgent:    AgentAgy,
+			FromThreadID: firstThread,
+			FromBranch:   "main",
+			To:           "a91d4408e2c72002",
+			ToName:       "codex-tests",
+			ToAgent:      AgentCodex,
+			ToBranch:     "fix/retry-backoff",
+			Timestamp:    now.Add(-3 * time.Minute).Format(time.RFC3339),
+			Preview:      "Run the integration test suite on fix/retry-backoff and report any race failures.",
+			Body:         "Run the integration test suite on fix/retry-backoff and report any race failures.",
+			Status:       "replied",
+			ThreadID:     firstThread,
+		},
+		{
+			ID:           "demo-relay-2",
+			From:         "a91d4408e2c72002",
+			FromName:     "codex-tests",
+			FromAgent:    AgentCodex,
+			FromBranch:   "fix/retry-backoff",
+			To:           "ws-conductor001",
+			ToName:       "conductor",
+			ToAgent:      AgentAgy,
+			ToThreadID:   firstThread,
+			ToBranch:     "main",
+			Timestamp:    now.Add(-2 * time.Minute).Format(time.RFC3339),
+			Preview:      "All 42 race tests pass on fix/retry-backoff; ready for merge.",
+			Body:         "All 42 race tests pass on fix/retry-backoff; ready for merge.",
+			ReplyTo:      "demo-relay-1",
+			Status:       "woke",
+			ThreadID:     firstThread,
+		},
+		{
+			ID:           "demo-relay-3",
+			From:         "ws-uibuilder02",
+			FromName:     "ui-builder",
+			FromAgent:    AgentClaude,
+			FromThreadID: secondThread,
+			FromBranch:   "feat/comms-ui",
+			To:           "ws-conductor001",
+			ToName:       "conductor",
+			ToAgent:      AgentAgy,
+			ToThreadID:   firstThread,
+			ToBranch:     "main",
+			Timestamp:    now.Add(-40 * time.Second).Format(time.RFC3339),
+			Preview:      "PeerMessageCard and Comms view are ready. Verified 1440x900 and 390x844 in light and dark themes.",
+			Body:         "PeerMessageCard and Comms view are ready. Verified 1440x900 and 390x844 in light and dark themes.",
+			ReplyTo:      "demo-bcast-1",
+			Status:       "delivered",
+			ThreadID:     firstThread,
 		},
 	}
 	observedMsgs, subagents := s.collectThreadRelayData(ctx, machine, threads)
@@ -1355,35 +1925,82 @@ func (s *Server) buildDemoAgentRelay(ctx context.Context, machine string) AgentR
 
 func (s *Server) handleDemoAgentRelaySend(ctx context.Context, machine string, req RelaySendRequest) RelaySendResponse {
 	demo := s.buildDemoAgentRelay(ctx, machine)
+	msgID := newRelayMsgID()
+	now := time.Now().UTC().Format(time.RFC3339)
+	if isWorkspaceBroadcastTarget(req) {
+		recips := make([]RelayRecipientStatus, 0, len(demo.Peers))
+		for _, p := range demo.Peers {
+			recips = append(recips, RelayRecipientStatus{
+				ID: p.ID, Name: p.Name, Agent: p.Agent, ThreadID: p.ThreadID, Status: "delivered",
+			})
+		}
+		toName := fmt.Sprintf("All peers (%d)", len(recips))
+		msg := RelayMessage{
+			ID:          msgID,
+			BroadcastID: msgID,
+			IsBroadcast: true,
+			ToAll:       true,
+			From:        "workspace",
+			FromName:    "You",
+			To:          "@all",
+			ToName:      toName,
+			Recipients:  recips,
+			Timestamp:   now,
+			Preview:     buildRelayPreview(strings.TrimSpace(req.Text)),
+			Body:        req.Text,
+			ReplyTo:     req.ReplyTo,
+			Status:      "delivered",
+		}
+		s.recordRelayMessage(machine, msg)
+		s.broker.Publish(WorkspaceEvent{Type: "relay.message", Machine: machine, Payload: msg})
+		return RelaySendResponse{
+			OK:         true,
+			MsgID:      msgID,
+			To:         "@all",
+			ToName:     toName,
+			Status:     "delivered",
+			Broadcast:  true,
+			Recipients: recips,
+			Message:    msg,
+		}
+	}
+
 	targetID := req.To
 	targetName := req.To
 	targetThread := ""
+	var targetAgent AgentKind
+	targetBranch := ""
 	for _, p := range demo.Peers {
 		if p.ID == req.To || p.Name == req.To || string(p.Agent) == req.To {
 			targetID = p.ID
 			targetName = p.Name
 			targetThread = p.ThreadID
+			targetAgent = p.Agent
+			targetBranch = p.Branch
 			break
 		}
 	}
-	msgID := newRelayMsgID()
 	msg := RelayMessage{
-		ID:        msgID,
-		From:      "workspace",
-		FromName:  "You (Workspace)",
-		To:        targetID,
-		ToName:    targetName,
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
-		Preview:   buildRelayPreview(strings.TrimSpace(req.Text)),
-		Body:      req.Text,
-		ReplyTo:   req.ReplyTo,
-		Status:    "delivered",
-		ThreadID:  targetThread,
+		ID:         msgID,
+		From:       "workspace",
+		FromName:   "You",
+		To:         targetID,
+		ToName:     targetName,
+		ToAgent:    targetAgent,
+		ToThreadID: targetThread,
+		ToBranch:   targetBranch,
+		Timestamp:  now,
+		Preview:    buildRelayPreview(strings.TrimSpace(req.Text)),
+		Body:       req.Text,
+		ReplyTo:    req.ReplyTo,
+		Status:     "delivered",
+		ThreadID:   targetThread,
 	}
 	s.recordRelayMessage(machine, msg)
 	s.broker.Publish(WorkspaceEvent{
-		Type:    "relay.updated",
+		Type:    "relay.message",
 		Machine: machine,
+		Payload: msg,
 	})
 	return RelaySendResponse{
 		OK:       true,
@@ -1435,6 +2052,16 @@ func normalizeDeliveryStatus(raw string) string {
 		return "queued"
 	case "waiting":
 		return "waiting"
+	case "woke":
+		return "woke"
+	case "replied":
+		return "replied"
+	case "skipped":
+		return "skipped"
+	case "failed":
+		return "failed"
+	case "observed":
+		return "observed"
 	default:
 		return "delivered"
 	}

@@ -58,9 +58,20 @@
 	let name = $state('');
 	let token = $state('');
 	let inputs = $state<Record<string, string>>({});
+	let autoRead = $state(false);
 	let saving = $state(false);
 	let refusal = $state<string | undefined>(undefined);
 	let moreOpen = $state(false);
+
+	let supportsNarrow = $derived(
+		activeKind
+			? (activeKind.has_narrow ??
+					(activeKind.kind === 'aws' ||
+						activeKind.kind === 'azure' ||
+						activeKind.kind === 'cloudflare' ||
+						activeKind.kind === 'github'))
+			: false
+	);
 
 	// GitHub OAuth / App install state
 	let ghBusy = $state(false);
@@ -117,6 +128,7 @@
 				return;
 			}
 			name = suggestName(found, list);
+			autoRead = false;
 			const next: Record<string, string> = {};
 			for (const i of found.inputs) next[i.name] = i.default ?? '';
 			inputs = next;
@@ -244,7 +256,8 @@
 				kind: activeKind.kind,
 				name: name.trim(),
 				inputs,
-				token: activeKind.has_token ? token : undefined
+				token: activeKind.has_token ? token : undefined,
+				auto_read: supportsNarrow && autoRead ? true : undefined
 			});
 			token = '';
 			await goto(resolve('/connectors/[name]', { name: c.name }));
@@ -474,6 +487,23 @@
 						</Disclosure>
 					{/if}
 
+					{#if supportsNarrow}
+						<div class="auto-read-field">
+							<label class="hk-check">
+								<input
+									type="checkbox"
+									bind:checked={autoRead}
+									aria-describedby="cn-auto-read-hint"
+									data-testid="connect-auto-read"
+								/>
+								<span>Auto-approve safe reads (metadata, logs, and repos)</span>
+							</label>
+							<p class="hk-field-help auto-read-help" id="cn-auto-read-hint">
+								Presets, edit scopes, and sensitive data reads still ask.
+							</p>
+						</div>
+					{/if}
+
 					{#if refusal}
 						<p class="hk-field-error" role="alert" data-testid="connect-error">{refusal}</p>
 					{/if}
@@ -590,6 +620,12 @@
 	}
 	.more-body {
 		padding-top: var(--hk-s3);
+	}
+	.auto-read-field {
+		padding-top: var(--hk-s1);
+	}
+	.auto-read-help {
+		margin-left: 1.5rem;
 	}
 	/* The action under the last field, 24px down: the primary, then the way out. */
 	.actions {

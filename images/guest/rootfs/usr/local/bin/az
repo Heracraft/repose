@@ -1,0 +1,137 @@
+#!/bin/sh
+# Wrap az on the guest (DECISIONS I-2344):
+# 1. When a relayed Azure grant is live (/run/repose/connectors/azure-cli.env),
+#    export the loopback proxy, CA bundle, MSI endpoint, and isolated
+#    AZURE_CONFIG_DIR only for this az invocation (never into the global shell),
+#    run `az login --identity` once per grant signature, and exec real az.
+# 2. When a relayed Azure connector exists with no live grant (azure-cli.ask),
+#    print the repose-ask --grant guidance to stderr and exit 4.
+# 3. When no relayed Azure connector exists, or the user overrides HTTPS_PROXY
+#    or AZURE_CONFIG_DIR, exec real az untouched (preserving ~/.azure).
+connectors_dir="${REPOSE_CONNECTORS_DIR:-/run/repose/connectors}"
+
+find_real_az() {
+  self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+  if [ -n "${REPOSE_AZ_BIN:-}" ] && [ -x "${REPOSE_AZ_BIN}" ] && [ ! -d "${REPOSE_AZ_BIN}" ]; then
+    rcand=$(readlink -f "${REPOSE_AZ_BIN}" 2>/dev/null || printf '%s' "${REPOSE_AZ_BIN}")
+    if [ "$rcand" != "$self" ]; then
+      printf '%s\n' "${REPOSE_AZ_BIN}"
+      return 0
+    fi
+  fi
+  (
+    set -f
+    IFS=:
+    for dir in ${PATH:-} /usr/bin "$HOME/.local/bin" "$HOME/.nix-profile/bin"; do
+      [ -z "$dir" ] && continue
+      cand="$dir/az"
+      if [ -x "$cand" ] && [ ! -d "$cand" ]; then
+        rcand=$(readlink -f "$cand" 2>/dev/null || printf '%s' "$cand")
+        if [ "$rcand" != "$self" ]; then
+          printf '%s\n' "$cand"
+          exit 0
+        fi
+      fi
+    done
+    exit 1
+  )
+}
+
+real_az=$(find_real_az) || {
+  printf 'az is not installed. Install it with: curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash\n' >&2
+  exit 127
+}
+
+# Respect explicit user overrides untouched.
+if [ -n "${HTTPS_PROXY:-}" ] || [ -n "${https_proxy:-}" ] || [ -n "${AZURE_CONFIG_DIR:-}" ]; then
+  exec "$real_az" "$@"
+fi
+
+# Pass help, version, and completion commands straight through.
+pass=0
+if [ $# -eq 0 ]; then
+  pass=1
+else
+  case "$1" in
+    -h|--help|-v|--version|help|version|feedback) pass=1 ;;
+  esac
+  if [ "$pass" -eq 0 ]; then
+    for arg in "$@"; do
+      case "$arg" in
+        --) break ;;
+        -h|--help) pass=1; break ;;
+      esac
+    done
+  fi
+fi
+
+if [ "$pass" -eq 1 ]; then
+  exec "$real_az" "$@"
+fi
+
+env_file="$connectors_dir/azure-cli.env"
+ask_file="$connectors_dir/azure-cli.ask"
+
+if [ -r "$env_file" ] && [ -s "$env_file" ]; then
+  # shellcheck disable=SC1090
+  . "$env_file"
+  # If invoked as root (e.g. sudo az), keep a separate root config dir so
+  # root-owned lock/profile files never block the dev user's az-config (P9).
+  if [ "$(id -u)" -eq 0 ] && [ -n "${AZURE_CONFIG_DIR:-}" ]; then
+    AZURE_CONFIG_DIR="${AZURE_CONFIG_DIR}-root"
+  fi
+  export AZURE_CONFIG_DIR AZURE_CLIENT_ID AZURE_TENANT_ID IDENTITY_ENDPOINT IDENTITY_HEADER HTTPS_PROXY SSL_CERT_FILE REQUESTS_CA_BUNDLE NO_PROXY
+  mkdir -p "$AZURE_CONFIG_DIR" 2>/dev/null || true
+  chmod 0700 "$AZURE_CONFIG_DIR" 2>/dev/null || true
+
+  # Auto-login once per grant signature unless the caller is running login/logout.
+  case "${1:-}" in
+    login|logout) ;;
+    *)
+      sig_file="$AZURE_CONFIG_DIR/.repose-grant-sig"
+      cur_sig=""
+      if [ -r "$sig_file" ]; then
+        IFS= read -r cur_sig < "$sig_file" || cur_sig=""
+      fi
+      if [ "$cur_sig" != "${REPOSE_AZ_GRANT_SIG:-}" ]; then
+        do_login() {
+          cur_sig=""
+          if [ -r "$sig_file" ]; then
+            IFS= read -r cur_sig < "$sig_file" || cur_sig=""
+          fi
+          if [ "$cur_sig" = "${REPOSE_AZ_GRANT_SIG:-}" ]; then
+            return 0
+          fi
+          login_err=$("$real_az" login --identity --allow-no-subscriptions --output none 2>&1 >/dev/null)
+          login_rc=$?
+          if [ "$login_rc" -eq 0 ]; then
+            tmp_sig="$sig_file.tmp.$$"
+            if printf '%s\n' "${REPOSE_AZ_GRANT_SIG:-}" > "$tmp_sig" 2>/dev/null; then
+              mv -f "$tmp_sig" "$sig_file" 2>/dev/null || rm -f "$tmp_sig" 2>/dev/null
+            else
+              rm -f "$tmp_sig" 2>/dev/null
+            fi
+          elif [ -n "$login_err" ]; then
+            printf '%s\n' "$login_err" >&2
+          fi
+        }
+        if command -v flock >/dev/null 2>&1; then
+          (
+            flock -w 30 9 2>/dev/null || true
+            do_login
+          ) 9>"$AZURE_CONFIG_DIR/.repose-login.lock"
+        else
+          do_login
+        fi
+      fi
+      ;;
+  esac
+  exec "$real_az" "$@"
+fi
+
+if [ -r "$ask_file" ] && [ -s "$ask_file" ]; then
+  cat "$ask_file" >&2
+  exit 4
+fi
+
+exec "$real_az" "$@"

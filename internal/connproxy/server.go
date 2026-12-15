@@ -46,7 +46,9 @@ type Server struct {
 	// from the verified chain. Tests set it with Caller.
 	Serial func(r *http.Request) string
 
-	auth authTracker
+	auth   authTracker
+	azRG   azureRGCache
+	acrTok acrTokenCache
 }
 
 // MaxBody caps a relayed request's body and a management request's JSON

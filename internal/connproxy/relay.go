@@ -3,6 +3,7 @@ package connproxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -36,6 +37,7 @@ const (
 	OutcomeNotPlaced      = "not_placed"
 	OutcomeHostRefused    = "host_refused"
 	OutcomeRefusedByPath  = "upstream_401_path"
+	OutcomeScopeDenied    = "scope_denied"
 )
 
 // HeaderConnector is the connector's name, which guestd may add so the
@@ -57,7 +59,9 @@ var hopByHop = map[string]bool{
 func dropRequestHeader(h string) bool {
 	switch {
 	case hopByHop[h], h == "Authorization", h == "Cookie", h == "Host",
-		strings.HasPrefix(h, "Proxy-"), strings.HasPrefix(h, "Repose-"),
+		h == "X-Http-Method-Override", h == "X-Http-Method", h == "X-Method-Override",
+		h == "X-Original-Url", h == "X-Rewrite-Url", h == "X-Ms-Copy-Source-Authorization",
+		strings.HasPrefix(h, "Proxy-"), strings.HasPrefix(h, "Repose-"), strings.HasPrefix(h, "X-Repose-"),
 		h == "Forwarded", strings.HasPrefix(h, "X-Forwarded-"):
 		return true
 	}
@@ -240,7 +244,68 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 	// own host, fixed in code (DECISIONS I-1886). An AWS SigV4 child
 	// routes /mcp to aws-mcp.<region>.api.aws and CLI/SDK calls to the
 	// validated AWS service host from Repose-AWS-Target (DECISIONS I-1936).
-	escSub := "/" + strings.TrimPrefix(strings.TrimPrefix(r.URL.EscapedPath(), cpc.RequestPathPrefix+connID), "/")
+	// An Azure child enforces its sealed narrow scope before injecting the
+	// Entra bearer token and forwarding to management.azure.com or an
+	// allowlisted Azure data-plane host (DECISIONS I-2338, I-2344).
+	escSub := rawSubPath(r, connID)
+	var azureOrigin, azureBearer string
+	var preBufferedBody []byte
+	var hasPreBufferedBody bool
+	if c.Azure != nil {
+		azHost := strings.TrimSpace(r.Header.Get(connectors.HeaderAzureHost))
+		if azHost != "" && !strings.EqualFold(strings.TrimSuffix(azHost, "."), "management.azure.com") {
+			decision := connectors.CheckAzureDataPlaneRequest(c.Azure.Scope, azHost, r.Method, sub, escSub, r.URL.RawQuery)
+			if !decision.Allowed {
+				s.scopeDenied(w, rl, name, c.Azure.Scope, decision.Reason)
+				return
+			}
+			dpTok := c.Azure.Tokens[decision.Target.AudienceKey]
+			if dpTok == "" {
+				s.scopeDenied(w, rl, name, c.Azure.Scope, "Grant does not hold a token for Azure "+decision.Target.Product+" data plane.")
+				return
+			}
+			if len(decision.RequiredRGs) > 0 && !s.verifyAzureRG(r.Context(), c, decision.Target, decision.WorkspaceID, decision.RequiredRGs) {
+				s.scopeDenied(w, rl, name, c.Azure.Scope, "Target Azure "+decision.Target.Product+" resource was not found in the granted resource group.")
+				return
+			}
+			if ok, reason := s.checkAzureStorageCopySource(r.Context(), c, decision, r.Header); !ok {
+				s.scopeDenied(w, rl, name, c.Azure.Scope, reason)
+				return
+			}
+			if decision.Target.Product == "logs" && len(decision.RequiredRGs) > 0 && r.Method == http.MethodPost {
+				var berr error
+				if r.Body != nil {
+					preBufferedBody, berr = io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBody))
+				}
+				if berr != nil {
+					var mbe *http.MaxBytesError
+					if errors.As(berr, &mbe) {
+						s.tooLarge(w, rl)
+						return
+					}
+					s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
+					return
+				}
+				if ok, reason := checkAzureLogsQueryBody(preBufferedBody); !ok {
+					s.scopeDenied(w, rl, name, c.Azure.Scope, reason)
+					return
+				}
+				hasPreBufferedBody = true
+			}
+			if decision.Target.Product == "acr" {
+				s.relayAzureACR(w, r, rl, c, name, decision, sub, escSub)
+				return
+			}
+			azureOrigin = "https://" + decision.Target.Host
+			azureBearer = dpTok
+		} else {
+			if ok, reason := connectors.CheckAzureRequest(c.Azure.Scope, r.Method, sub, escSub, r.URL.RawQuery); !ok {
+				s.scopeDenied(w, rl, name, c.Azure.Scope, reason)
+				return
+			}
+			azureBearer = c.Azure.Token
+		}
+	}
 	var host string
 	var out *http.Request
 	var counted *countReader
@@ -254,13 +319,13 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 		var region, service string
 		var ok bool
 		if sub == "/mcp" || strings.HasPrefix(sub, "/mcp/") {
-			region, service = c.SigV4.Region, "aws-mcp"
-			host, ok = connectors.AWSUpstreamHost(service, region, c.SigV4.Partition)
+			service = "aws-mcp"
+			host, region, ok = connectors.AWSUpstreamTarget(service, c.SigV4.Region, c.SigV4.Partition, sub)
 		} else {
 			reg, svc, found := strings.Cut(r.Header.Get(connectors.HeaderAWSTarget), "/")
 			if found {
-				region, service = reg, svc
-				host, ok = connectors.AWSUpstreamHost(service, region, c.SigV4.Partition)
+				service = svc
+				host, region, ok = connectors.AWSUpstreamTarget(service, reg, c.SigV4.Partition, sub)
 			}
 		}
 		if !ok {
@@ -302,6 +367,9 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 		signSigV4(out, body, c.SigV4, region, service, s.now())
 	} else {
 		origin := connectors.RelayOrigin(c.Upstream, sub)
+		if azureOrigin != "" {
+			origin = azureOrigin
+		}
 		maxBody := int64(MaxBody)
 		if c.GitHub != nil {
 			// A GitHub child reaches its MCP server (the sealed upstream)
@@ -325,7 +393,12 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 		escBase := strings.TrimSuffix(u.EscapedPath(), "/")
 		target := &url.URL{Scheme: "https", Host: u.Host, Path: base + sub, RawPath: escBase + escSub, RawQuery: r.URL.RawQuery}
 		var reqBody io.Reader
-		if r.ContentLength != 0 {
+		if hasPreBufferedBody {
+			rl.toProvider = int64(len(preBufferedBody))
+			if len(preBufferedBody) > 0 {
+				reqBody = bytes.NewReader(preBufferedBody)
+			}
+		} else if r.ContentLength != 0 {
 			// A length of 0 with a body would go out as an unknown length,
 			// chunked; a request with none is sent with none.
 			counted = &countReader{r: http.MaxBytesReader(w, r.Body, maxBody)}
@@ -336,7 +409,9 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 			s.fail(w, rl, OutcomeBadRequest, connectors.ErrNoGrant, name, "")
 			return
 		}
-		if r.ContentLength > 0 {
+		if hasPreBufferedBody {
+			out.ContentLength = int64(len(preBufferedBody))
+		} else if r.ContentLength > 0 {
 			out.ContentLength = r.ContentLength
 		}
 		// 9. The guest's headers, less what the proxy owns, then the
@@ -349,6 +424,8 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 		}
 		if c.GitHub != nil {
 			out.Header.Set("Authorization", connectors.GitHubAuthorization(host, c.GitHub.TokenFor(r.Header.Get(connectors.HeaderGitHubOwner))))
+		} else if c.Azure != nil {
+			out.Header.Set("Authorization", "Bearer "+azureBearer)
 		} else {
 			out.Header.Set(c.Inject.Header, injectValue(c.Inject))
 		}
@@ -416,6 +493,68 @@ func (s *Server) relay(w http.ResponseWriter, r *http.Request, hostID string) {
 func (s *Server) badRequest(w http.ResponseWriter, rl *relayed) {
 	rl.outcome, rl.status = OutcomeBadRequest, http.StatusBadRequest
 	writeError(w, rl.status, "bad_request", "Not a connector request.")
+	s.finish(rl)
+}
+
+// rawSubPath extracts the raw escaped subpath after /r/<connID>, preserving
+// percent-encodings (such as %2e, %2f, %5c, %25) and duplicate slashes from
+// r.RequestURI or r.URL.RawPath so narrow policy enforcement catches path
+// smuggling before any normalization.
+func rawSubPath(r *http.Request, connID string) string {
+	prefix := cpc.RequestPathPrefix + connID
+	if r.RequestURI != "" {
+		raw := r.RequestURI
+		if q := strings.IndexByte(raw, '?'); q >= 0 {
+			raw = raw[:q]
+		}
+		if rest, ok := strings.CutPrefix(raw, prefix); ok {
+			if rest == "" {
+				return "/"
+			}
+			return rest
+		}
+	}
+	if r.URL.RawPath != "" {
+		if rest, ok := strings.CutPrefix(r.URL.RawPath, prefix); ok {
+			if rest == "" {
+				return "/"
+			}
+			return rest
+		}
+	}
+	return "/" + strings.TrimPrefix(strings.TrimPrefix(r.URL.EscapedPath(), prefix), "/")
+}
+
+// scopeDenied answers an Azure-compatible 403 when a sealed narrow scope
+// blocks a request before it reaches Azure Resource Manager. Logs record
+// only outcome=scope_denied and ids, never the path or query.
+func (s *Server) scopeDenied(w http.ResponseWriter, rl *relayed, name, scope, reason string) {
+	rl.outcome, rl.status = OutcomeScopeDenied, http.StatusForbidden
+	connLabel := "azure"
+	if name != "" && connectors.ValidName(name) {
+		connLabel = name
+	}
+	msg := "The " + connLabel + " grant"
+	if scope != "" {
+		msg += " (" + scope + ")"
+	}
+	msg += " does not allow this request."
+	if reason != "" {
+		msg += " " + reason
+	}
+	msg += " Ask for a wider scope: repose-ask --grant " + connLabel + ` --scope <scope> "<why>".`
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Repose-Error", "scope_denied")
+	w.WriteHeader(rl.status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{
+		"error": map[string]string{
+			"code":    "ScopeDenied",
+			"message": msg,
+		},
+	})
 	s.finish(rl)
 }
 

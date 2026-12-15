@@ -15,17 +15,18 @@ import (
 
 // Limits of docs/interfaces/vsock-guestd.md "WriteConnectors".
 const (
-	MaxSealedBytes = 8 << 10
+	MaxSealedBytes = 32 << 10
 	MaxFileBytes   = 16 << 10
 	// MaxConnectors bounds one set; an account has far fewer.
 	MaxConnectors = 64
 	// MaxEnvValueBytes bounds one env value of a delivery.
 	MaxEnvValueBytes = 4096
-	// Metadata bounds (DECISIONS I-2097).
+	// Metadata bounds (DECISIONS I-2097, I-2337).
 	MaxKindBytes            = 64
 	MaxTitleBytes           = 64
 	MaxScopes               = 16
-	MaxProducts             = 32
+	MaxProducts             = 128
+	LegacyMaxProducts       = 32
 	MaxResourceLabelBytes   = 64
 	MaxResourcePatternBytes = 256
 )
@@ -97,6 +98,53 @@ func FillDeliveryMetadata(d *hostdv1.ConnectorDelivery, def *Definition) {
 			d.NarrowEditBase = def.NarrowBase([]Need{{Product: sample, Access: "edit"}})
 		}
 	}
+}
+
+// TrimDeliveryProducts trims d.Products to at most limit entries (keeping them
+// sorted by name) when sending to an older hostd or guestd capped at
+// LegacyMaxProducts (DECISIONS I-2337, I-2338). For AWS and Azure it prefers
+// each provider's priority list of highest-utility services before alphabetical
+// remainder.
+func TrimDeliveryProducts(d *hostdv1.ConnectorDelivery, limit int) {
+	if d == nil || limit <= 0 || len(d.Products) <= limit {
+		return
+	}
+	var priority []string
+	switch Kind(d.GetKind()) {
+	case KindAWS:
+		priority = awsLegacyPriority
+	case KindAzure:
+		priority = azureLegacyPriority
+	default:
+		d.Products = d.Products[:limit]
+		return
+	}
+	byName := make(map[string]*hostdv1.ConnectorProduct, len(d.Products))
+	for _, p := range d.Products {
+		byName[p.GetName()] = p
+	}
+	keep := make(map[string]bool, limit)
+	for _, name := range priority {
+		if len(keep) >= limit {
+			break
+		}
+		if _, ok := byName[name]; ok {
+			keep[name] = true
+		}
+	}
+	for _, p := range d.Products {
+		if len(keep) >= limit {
+			break
+		}
+		keep[p.GetName()] = true
+	}
+	trimmed := make([]*hostdv1.ConnectorProduct, 0, len(keep))
+	for _, p := range d.Products {
+		if keep[p.GetName()] {
+			trimmed = append(trimmed, p)
+		}
+	}
+	d.Products = trimmed
 }
 
 // ProductSpecsFromDelivery converts c.Products to JSON-serializable ProductSpec

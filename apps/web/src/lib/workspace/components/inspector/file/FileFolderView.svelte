@@ -1059,16 +1059,21 @@
 			gap: 6px;
 		}
 		.ffv-filter-wrap {
-			height: 44px;
+			height: 32px;
 		}
 		.ffv-filter-input {
 			font-size: 16px;
 		}
 		.ffv-btn {
-			min-height: 44px;
-			height: 44px;
-			min-width: 44px;
-			padding: 0 10px;
+			position: relative;
+			height: 32px;
+			min-width: 32px;
+			padding: 0 9px;
+		}
+		.ffv-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px;
 		}
 		.ffv-btn-label,
 		.ffv-hidden-label,

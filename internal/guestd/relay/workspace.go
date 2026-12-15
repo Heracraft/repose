@@ -1,0 +1,707 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/heracraft/repose/internal/guestd/sample"
+)
+
+// Workspace bridge constants (DECISIONS I-2340, I-2342).
+const (
+	// TerminalWorkspace identifies a Workspace-managed peer in agents_list.
+	TerminalWorkspace = "workspace"
+	// MaxWorkspacePeers bounds how many Workspace threads guestd accepts
+	// in one sync snapshot.
+	MaxWorkspacePeers = 128
+	// MaxWorkspaceDaemonPIDs bounds tracked shared daemon PIDs (agy/gemini/opencode/codex).
+	MaxWorkspaceDaemonPIDs = 32
+	// feedQueueCap bounds in-memory relay events waiting to be pushed to repose-workspace.
+	feedQueueCap = 256
+
+	// wsDialTimeout bounds Unix socket dialing to repose-workspace's local bridge.
+	wsDialTimeout = 1 * time.Second
+	// wsDeliverTimeout bounds a single synchronous POST /internal/relay/deliver handoff
+	// to repose-workspace (which starts or queues a turn in memory and returns immediately).
+	wsDeliverTimeout = 5 * time.Second
+	// wsEventTimeout bounds pushing one live relay.message / relay.delivery / relay.peers
+	// event to repose-workspace's in-memory SSE broker.
+	wsEventTimeout = 1500 * time.Millisecond
+)
+
+// Caller identifies who invoked a relay route on /run/repose/hooks.sock.
+// PID comes from kernel SO_PEERCRED; Token is an optional per-thread ephemeral
+// Workspace capability token sent via X-Repose-Relay-Token (DECISIONS I-2340).
+type Caller struct {
+	PID   int
+	Token string
+}
+
+// WorkspacePeer describes one active (non-archived, non-deleted) Workspace thread
+// synchronized from repose-workspace to guestd (DECISIONS I-2340).
+type WorkspacePeer struct {
+	ID         string `json:"id"`
+	ThreadID   string `json:"thread_id"`
+	Name       string `json:"name"`
+	Title      string `json:"title,omitempty"`
+	Agent      string `json:"agent"`
+	Dir        string `json:"dir,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	State      string `json:"state"` // idle | working | needs_input
+	ActivePIDs []int  `json:"active_pids,omitempty"`
+	Token      string `json:"token,omitempty"`
+}
+
+// WorkspaceDaemonPID identifies a shared harness daemon managed by repose-workspace
+// (such as agy/gemini/opencode ACP or codex app-server) for process deduplication.
+type WorkspaceDaemonPID struct {
+	PID   int    `json:"pid"`
+	Agent string `json:"agent"`
+}
+
+// WorkspaceSyncRequest is POST /relay/workspace/sync on hooks.sock from repose-workspace.
+type WorkspaceSyncRequest struct {
+	CallbackSocket string               `json:"callback_socket,omitempty"`
+	Peers          []WorkspacePeer      `json:"peers"`
+	DaemonPIDs     []WorkspaceDaemonPID `json:"daemon_pids,omitempty"`
+}
+
+// WorkspaceTurnEvent is POST /relay/workspace/turn on hooks.sock from repose-workspace
+// reporting turn lifecycle transitions for a Workspace thread (prompt, completed, error, needs_input).
+type WorkspaceTurnEvent struct {
+	ThreadID string `json:"thread_id"`
+	Kind     string `json:"kind"` // prompt | completed | error | needs_input
+	State    string `json:"state,omitempty"`
+	Summary  string `json:"summary,omitempty"`
+}
+
+// WorkspaceDeliverRequest is POST /internal/relay/deliver from guestd to repose-workspace.
+type WorkspaceDeliverRequest struct {
+	SayID         string   `json:"say_id"`
+	ThreadID      string   `json:"thread_id"`
+	MsgID         string   `json:"msg_id,omitempty"`
+	ReplyTo       string   `json:"reply_to,omitempty"`
+	BroadcastID   string   `json:"broadcast_id,omitempty"`
+	IsBroadcast   bool     `json:"is_broadcast,omitempty"`
+	ToAll         bool     `json:"to_all,omitempty"`
+	Recipients    []string `json:"recipients,omitempty"`
+	FromID        string   `json:"from_id"`
+	FromName      string   `json:"from_name"`
+	FromLabel     string   `json:"from_label,omitempty"`
+	FromAgent     string   `json:"from_agent,omitempty"`
+	FromThreadID  string   `json:"from_thread_id,omitempty"`
+	FromBranch    string   `json:"from_branch,omitempty"`
+	FromCanSend   bool     `json:"from_can_send,omitempty"`
+	TargetCanSend bool     `json:"target_can_send,omitempty"`
+	Text          string   `json:"text"`
+	IsWake        bool     `json:"is_wake,omitempty"`
+	WakeKind      string   `json:"wake_kind,omitempty"`
+	Timestamp     string   `json:"timestamp,omitempty"`
+}
+
+// WorkspaceDeliverResponse is the JSON answer from POST /internal/relay/deliver.
+type WorkspaceDeliverResponse struct {
+	State  string `json:"state"` // delivered | waiting
+	Code   string `json:"code,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// RelayFeedRecipient records one recipient's delivery state inside a grouped broadcast feed event.
+type RelayFeedRecipient struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Agent         string `json:"agent,omitempty"`
+	ThreadID      string `json:"thread_id,omitempty"`
+	Status        string `json:"status"` // delivered | queued | waiting | woke | replied | skipped | failed
+	QueuePosition int    `json:"queue_position,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+}
+
+// RelayFeedEvent is a real-time in-memory event pushed from guestd to repose-workspace
+// (POST /internal/relay/event) so the Workspace Comms UI updates via SSE without polling
+// or scraping thread markdown (DECISIONS I-2342). Bodies stay in memory only and are
+// never persisted or logged.
+type RelayFeedEvent struct {
+	Type          string               `json:"type"` // relay.message | relay.delivery | relay.peers
+	ID            string               `json:"id,omitempty"`
+	BroadcastID   string               `json:"broadcast_id,omitempty"`
+	IsBroadcast   bool                 `json:"is_broadcast,omitempty"`
+	ToAll         bool                 `json:"to_all,omitempty"`
+	From          string               `json:"from,omitempty"`
+	FromName      string               `json:"from_name,omitempty"`
+	FromAgent     string               `json:"from_agent,omitempty"`
+	FromThreadID  string               `json:"from_thread_id,omitempty"`
+	FromBranch    string               `json:"from_branch,omitempty"`
+	To            string               `json:"to,omitempty"`
+	ToName        string               `json:"to_name,omitempty"`
+	ToAgent       string               `json:"to_agent,omitempty"`
+	ToThreadID    string               `json:"to_thread_id,omitempty"`
+	ToBranch      string               `json:"to_branch,omitempty"`
+	Recipients    []RelayFeedRecipient `json:"recipients,omitempty"`
+	RecipientID   string               `json:"recipient_id,omitempty"`
+	Body          string               `json:"body,omitempty"`
+	ReplyTo       string               `json:"reply_to,omitempty"`
+	Status        string               `json:"status,omitempty"` // delivered | queued | waiting | woke | replied | failed
+	QueuePosition int                  `json:"queue_position,omitempty"`
+	Reason        string               `json:"reason,omitempty"`
+	Timestamp     string               `json:"timestamp,omitempty"`
+}
+
+// SyncWorkspace registers or refreshes the active Workspace threads, shared daemon PIDs,
+// per-thread capability tokens, and local delivery callback socket from repose-workspace.
+func (r *Relay) SyncWorkspace(pid int, req WorkspaceSyncRequest) error {
+	if !r.verifyWorkspaceCaller(pid) {
+		r.log.Warn("relay workspace sync rejected", "event", "relay_workspace_rejected", "code", "unauthorized")
+		return refuse(CodeNoSender, "only repose-workspace may register workspace threads")
+	}
+	sock := strings.TrimSpace(req.CallbackSocket)
+	if sock != "" && !r.allowedWorkspaceSocket(sock) {
+		r.log.Warn("relay workspace callback socket rejected", "event", "relay_workspace_rejected", "code", "invalid_socket")
+		return refuse(CodeInvalidArg, "workspace callback socket path is outside the allowed directory")
+	}
+
+	now := r.now()
+	peers := make(map[string]WorkspacePeer, min(len(req.Peers), MaxWorkspacePeers))
+	tokens := make(map[string]string, min(len(req.Peers), MaxWorkspacePeers))
+	var becameIdle []string
+
+	for _, p := range req.Peers {
+		if len(peers) >= MaxWorkspacePeers {
+			break
+		}
+		tid := strings.TrimSpace(p.ThreadID)
+		id := strings.TrimSpace(p.ID)
+		if tid == "" || id == "" {
+			continue
+		}
+		p.ThreadID = tid
+		p.ID = id
+		p.Agent = normalizeWorkspaceAgent(p.Agent)
+		p.Name = sanitizeWorkspacePeerName(p.Name, p.Agent, tid)
+		p.State = normalizeWorkspaceState(p.State)
+		if len(p.ActivePIDs) > 16 {
+			p.ActivePIDs = p.ActivePIDs[:16]
+		}
+		peers[tid] = p
+		if tok := strings.TrimSpace(p.Token); len(tok) >= 32 {
+			tokens[tok] = tid
+		}
+	}
+
+	daemons := make(map[int]string, min(len(req.DaemonPIDs), MaxWorkspaceDaemonPIDs))
+	for _, d := range req.DaemonPIDs {
+		if len(daemons) >= MaxWorkspaceDaemonPIDs {
+			break
+		}
+		if d.PID > 1 {
+			daemons[d.PID] = normalizeWorkspaceAgent(d.Agent)
+		}
+	}
+
+	_, _, wsStart, _ := procStat(r.cfg.ProcRoot, pid)
+	digest := workspacePeersFingerprint(peers)
+
+	r.mu.Lock()
+	for tid, p := range peers {
+		prev, existed := r.wsPeers[tid]
+		if p.State != sample.StateWorking && (!existed || prev.State == sample.StateWorking) {
+			becameIdle = append(becameIdle, "ws:"+tid)
+		}
+	}
+	peersChanged := digest != r.wsPeersDigest
+	r.wsPeers = peers
+	r.wsTokens = tokens
+	r.wsDaemonPIDs = daemons
+	r.wsCallbackSock = sock
+	r.wsPID = pid
+	r.wsStart = wsStart
+	r.wsPeersDigest = digest
+	r.wsSyncedAt = now
+	hasPendingWork := false
+	for _, k := range becameIdle {
+		if len(r.outbox[k]) > 0 || len(r.mail[k]) > 0 {
+			hasPendingWork = true
+			break
+		}
+	}
+	r.mu.Unlock()
+
+	if hasPendingWork {
+		r.signalDrain()
+		r.signalWake()
+	}
+	if peersChanged {
+		r.emitFeedEvent(RelayFeedEvent{
+			Type:      "relay.peers",
+			Timestamp: now.UTC().Format(time.RFC3339),
+		})
+	}
+	r.log.Info("relay workspace synced", "event", "relay_workspace_sync", "count", len(peers))
+	return nil
+}
+
+func workspacePeersFingerprint(peers map[string]WorkspacePeer) string {
+	if len(peers) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(peers))
+	for k := range peers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		p := peers[k]
+		b.WriteString(p.ThreadID)
+		b.WriteByte('|')
+		b.WriteString(p.ID)
+		b.WriteByte('|')
+		b.WriteString(p.Agent)
+		b.WriteByte('|')
+		b.WriteString(p.Name)
+		b.WriteByte('|')
+		b.WriteString(p.Title)
+		b.WriteByte('|')
+		b.WriteString(p.State)
+		b.WriteByte('|')
+		b.WriteString(p.Branch)
+		b.WriteByte('|')
+		b.WriteString(p.Dir)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// ObserveWorkspaceTurn records a turn lifecycle event for a Workspace thread
+// (prompt, completed, error, needs_input), updating its live state, notifying
+// subscribers, and draining any queued peer messages or reactive wakes.
+func (r *Relay) ObserveWorkspaceTurn(pid int, ev WorkspaceTurnEvent) error {
+	if !r.verifyWorkspaceCaller(pid) {
+		r.log.Warn("relay workspace turn rejected", "event", "relay_workspace_rejected", "code", "unauthorized")
+		return refuse(CodeNoSender, "only repose-workspace may report workspace turn events")
+	}
+	tid := strings.TrimSpace(ev.ThreadID)
+	if tid == "" {
+		return refuse(CodeInvalidArg, "thread_id is required")
+	}
+
+	r.mu.Lock()
+	p, ok := r.wsPeers[tid]
+	if !ok {
+		r.mu.Unlock()
+		return refuse(CodeNotFound, "workspace thread %s is not registered", tid)
+	}
+	if ev.State != "" {
+		p.State = normalizeWorkspaceState(ev.State)
+	} else {
+		switch ev.Kind {
+		case sample.KindPrompt, sample.KindResume:
+			p.State = sample.StateWorking
+		case sample.KindNeedsInput:
+			p.State = sample.StateNeedsInput
+		case sample.KindCompleted, sample.KindError:
+			p.State = sample.StateIdle
+		}
+	}
+	r.wsPeers[tid] = p
+	r.wsPeersDigest = workspacePeersFingerprint(r.wsPeers)
+	agent := workspacePeerToRelayAgent(p)
+	r.mu.Unlock()
+
+	r.observeAgent(agent, ev.Kind, ev.Summary)
+	if ev.Kind == sample.KindCompleted || ev.Kind == sample.KindError {
+		r.signalDrain()
+		r.signalWake()
+	}
+	r.emitFeedEvent(RelayFeedEvent{
+		Type:      "relay.peers",
+		Timestamp: r.now().UTC().Format(time.RFC3339),
+	})
+	return nil
+}
+
+func (r *Relay) verifyWorkspaceCaller(pid int) bool {
+	if r.cfg.VerifyWorkspaceCaller != nil {
+		return r.cfg.VerifyWorkspaceCaller(pid)
+	}
+	if pid <= 1 {
+		return false
+	}
+	exe := exePath(r.cfg.ProcRoot, pid)
+	if exe == "" || strings.HasSuffix(exe, " (deleted)") {
+		return false
+	}
+	if filepath.Base(exe) != "repose-workspace" {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(r.cfg.ProcRoot, strconv.Itoa(pid), "exe"))
+	if err != nil {
+		return false
+	}
+	if !isTrustedWorkspaceExe(exe, fi) {
+		return false
+	}
+	if cgroupPath := r.cfg.WorkspaceCgroupProcs; cgroupPath != "" {
+		b, err := os.ReadFile(cgroupPath)
+		if err != nil {
+			return false
+		}
+		trimmed := strings.TrimSpace(string(b))
+		if trimmed == "" {
+			return false
+		}
+		want := strconv.Itoa(pid)
+		found := false
+		for _, line := range strings.Split(trimmed, "\n") {
+			if strings.TrimSpace(line) == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func isTrustedWorkspaceExe(exe string, fi os.FileInfo) bool {
+	if !filepath.IsAbs(exe) || filepath.Clean(exe) != exe {
+		return false
+	}
+	trustedPrefix := strings.HasPrefix(exe, "/usr/local/bin/") ||
+		strings.HasPrefix(exe, "/opt/repose/") ||
+		strings.HasPrefix(exe, "/nix/store/") ||
+		strings.HasPrefix(exe, "/usr/")
+	if !trustedPrefix {
+		return false
+	}
+	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == 0
+}
+
+func (r *Relay) allowedWorkspaceSocket(sock string) bool {
+	clean := filepath.Clean(sock)
+	if !filepath.IsAbs(clean) {
+		return false
+	}
+	if dir := strings.TrimSpace(r.cfg.AllowedWorkspaceSockDir); dir != "" {
+		allowed := filepath.Clean(dir)
+		return clean == allowed || strings.HasPrefix(clean, allowed+string(os.PathSeparator))
+	}
+	// Default guest convention: /run/repose/workspace/*.sock
+	return strings.HasPrefix(clean, "/run/repose/workspace/")
+}
+
+func normalizeWorkspaceAgent(a string) string {
+	switch strings.ToLower(strings.TrimSpace(a)) {
+	case "claude", "codex", "opencode", "gemini", "agy", "pi":
+		return strings.ToLower(strings.TrimSpace(a))
+	default:
+		return "claude"
+	}
+}
+
+func normalizeWorkspaceState(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case sample.StateWorking, "busy", "active":
+		return sample.StateWorking
+	case sample.StateNeedsInput, "needs_you", "waiting_input":
+		return sample.StateNeedsInput
+	default:
+		return sample.StateIdle
+	}
+}
+
+func sanitizeWorkspacePeerName(name, agent, threadID string) string {
+	name = strings.TrimSpace(name)
+	if name != "" {
+		if len(name) > 48 {
+			name = name[:48]
+		}
+		return name
+	}
+	if len(threadID) >= 6 {
+		return agent + "-" + threadID[len(threadID)-6:]
+	}
+	return agent
+}
+
+func workspacePeerToRelayAgent(p WorkspacePeer) sample.RelayAgent {
+	pids := make([]int, len(p.ActivePIDs))
+	copy(pids, p.ActivePIDs)
+	return sample.RelayAgent{
+		ID:       p.ID,
+		Agent:    p.Agent,
+		Name:     p.Name,
+		Title:    p.Title,
+		ThreadID: p.ThreadID,
+		PIDs:     pids,
+		Terminal: TerminalWorkspace,
+		State:    p.State,
+		Reach:    sample.ReachWorkspace,
+		Dir:      p.Dir,
+		Branch:   p.Branch,
+	}
+}
+
+// allAgents merges the watcher's live tmux/registry agents with registered
+// Workspace threads and deduplicates any raw windowless OS processes that
+// belong to repose-workspace or its managed harnesses (DECISIONS I-2340).
+func (r *Relay) allAgents() []sample.RelayAgent {
+	raw := r.cfg.Source.RelayAgents()
+
+	r.mu.Lock()
+	wsPID := r.wsPID
+	if wsPID > 1 && r.cfg.VerifyWorkspaceCaller == nil {
+		// Reap stale registration automatically if repose-workspace exited or its PID was reused.
+		_, _, start, alive := procStat(r.cfg.ProcRoot, wsPID)
+		if !alive || (r.wsStart != "" && start != r.wsStart) {
+			r.wsPeers = map[string]WorkspacePeer{}
+			r.wsTokens = map[string]string{}
+			r.wsDaemonPIDs = map[int]string{}
+			r.wsCallbackSock = ""
+			r.wsPID = 0
+			r.wsStart = ""
+			r.wsPeersDigest = ""
+			wsPID = 0
+		}
+	}
+	ownedPIDs := make(map[int]bool, len(r.wsDaemonPIDs)+len(r.wsPeers)+1)
+	if wsPID > 1 {
+		ownedPIDs[wsPID] = true
+	}
+	for pid := range r.wsDaemonPIDs {
+		ownedPIDs[pid] = true
+	}
+	wsList := make([]WorkspacePeer, 0, len(r.wsPeers))
+	for _, p := range r.wsPeers {
+		for _, pid := range p.ActivePIDs {
+			if pid > 1 {
+				ownedPIDs[pid] = true
+			}
+		}
+		wsList = append(wsList, p)
+	}
+	r.mu.Unlock()
+
+	sort.Slice(wsList, func(i, j int) bool {
+		if wsList[i].Name != wsList[j].Name {
+			return wsList[i].Name < wsList[j].Name
+		}
+		return wsList[i].ThreadID < wsList[j].ThreadID
+	})
+
+	out := make([]sample.RelayAgent, 0, len(raw)+len(wsList))
+	for _, a := range raw {
+		if a.Terminal == "none" && len(ownedPIDs) > 0 && r.isOwnedByWorkspace(a.Proc, ownedPIDs) {
+			// Deduplicate raw windowless process already represented as a Workspace peer.
+			continue
+		}
+		out = append(out, a)
+	}
+	for _, p := range wsList {
+		out = append(out, workspacePeerToRelayAgent(p))
+	}
+	return out
+}
+
+func (r *Relay) isOwnedByWorkspace(proc string, ownedPIDs map[int]bool) bool {
+	if proc == "" || len(ownedPIDs) == 0 {
+		return false
+	}
+	pidS, _, ok := strings.Cut(proc, ":")
+	if !ok {
+		return false
+	}
+	pid, err := strconv.Atoi(pidS)
+	if err != nil || pid <= 1 {
+		return false
+	}
+	if ownedPIDs[pid] {
+		return true
+	}
+	cur := pid
+	for i := 0; i < walkDepth && cur > 1; i++ {
+		if ownedPIDs[cur] {
+			return true
+		}
+		comm, ppid, _, ok := procStat(r.cfg.ProcRoot, cur)
+		if !ok || stopAt[comm] {
+			break
+		}
+		cur = ppid
+	}
+	return false
+}
+
+// lookupWorkspaceTokenLocked matches tok against registered per-thread tokens
+// using constant-time comparison so no timing oracle exists on token bytes.
+// Caller holds r.mu.
+func (r *Relay) lookupWorkspaceTokenLocked(tok string) (WorkspacePeer, bool) {
+	if tok == "" || len(r.wsTokens) == 0 {
+		return WorkspacePeer{}, false
+	}
+	if tid, ok := r.wsTokens[tok]; ok {
+		if p, exists := r.wsPeers[tid]; exists && subtle.ConstantTimeCompare([]byte(p.Token), []byte(tok)) == 1 {
+			return p, true
+		}
+	}
+	return WorkspacePeer{}, false
+}
+
+func (r *Relay) workspaceHTTPClient(timeout time.Duration, sock string) (*http.Client, func()) {
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: wsDialTimeout}
+			return d.DialContext(ctx, "unix", sock)
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}, tr.CloseIdleConnections
+}
+
+// deliverWorkspace sends a structured delivery or wake request to repose-workspace.
+func (r *Relay) deliverWorkspace(ctx context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+	if r.cfg.WorkspaceDeliver != nil {
+		return r.cfg.WorkspaceDeliver(ctx, req)
+	}
+	r.mu.Lock()
+	sock := r.wsCallbackSock
+	r.mu.Unlock()
+	if sock == "" {
+		return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "open Workspace or check repose-workspace service",
+			"workspace bridge is not connected on this machine")
+	}
+
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return WorkspaceDeliverResponse{}, fmt.Errorf("encode workspace delivery: %w", err)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, wsDeliverTimeout)
+	defer cancel()
+	client, cleanup := r.workspaceHTTPClient(wsDeliverTimeout, sock)
+	defer cleanup()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://workspace/internal/relay/deliver", bytes.NewReader(raw))
+	if err != nil {
+		return WorkspaceDeliverResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return WorkspaceDeliverResponse{}, refuseHint(CodeNoReach, "workspace daemon may be restarting; retry shortly",
+			"workspace bridge did not answer")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+	var out WorkspaceDeliverResponse
+	_ = json.Unmarshal(body, &out)
+	if resp.StatusCode == http.StatusNotFound {
+		return out, refuse(CodeNotFound, "workspace thread is no longer open")
+	}
+	if resp.StatusCode == http.StatusConflict {
+		code := out.Code
+		if code == "" {
+			code = CodeBusy
+		}
+		msg := out.Reason
+		if msg == "" {
+			msg = "workspace thread could not take the message"
+		}
+		return out, refuse(code, "%s", msg)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return out, refuse(CodeNoReach, "workspace bridge returned HTTP %d", resp.StatusCode)
+	}
+	if out.State == "" {
+		out.State = sample.SayDelivered
+	}
+	return out, nil
+}
+
+// emitFeedEvent queues a real-time in-memory feed event for repose-workspace
+// without ever blocking guestd's relay lock or delivery path.
+func (r *Relay) emitFeedEvent(ev RelayFeedEvent) {
+	if ev.Timestamp == "" {
+		ev.Timestamp = r.now().UTC().Format(time.RFC3339)
+	}
+	if r.cfg.OnFeedEvent != nil {
+		r.cfg.OnFeedEvent(ev)
+	}
+	if r.feedCh == nil {
+		return
+	}
+	select {
+	case r.feedCh <- ev:
+	default:
+		// Drop oldest queued feed event when consumer lags so guestd never stalls.
+		select {
+		case <-r.feedCh:
+		default:
+		}
+		select {
+		case r.feedCh <- ev:
+		default:
+		}
+	}
+}
+
+func (r *Relay) runFeedLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-r.feedCh:
+			r.pushFeedEvent(ctx, ev)
+		}
+	}
+}
+
+func (r *Relay) pushFeedEvent(ctx context.Context, ev RelayFeedEvent) {
+	r.mu.Lock()
+	sock := r.wsCallbackSock
+	r.mu.Unlock()
+	if sock == "" {
+		return
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, wsEventTimeout)
+	defer cancel()
+	client, cleanup := r.workspaceHTTPClient(wsEventTimeout, sock)
+	defer cleanup()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://workspace/internal/relay/event", bytes.NewReader(raw))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_ = resp.Body.Close()
+}

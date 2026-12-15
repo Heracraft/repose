@@ -119,6 +119,7 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 		return unknown, err
 	}
 	liveScope := live
+	askedExplicit := scope != ""
 	if scope == "" && live != "" {
 		// More time on what the machine has: an ask that names no scope
 		// keeps the live grant's, never the kind's first.
@@ -133,9 +134,23 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 		own = false
 	}
 	if !def.ScopeUsable(scope, r.Inputs) {
+		if why := def.NarrowProblem(scope); why != "" {
+			return questions.GrantAsk{Unknown: true, Refused: why}, nil
+		}
+		if def.HasScope(scope) {
+			need := scope
+			if base := def.NarrowBaseOf(scope); base != "" {
+				need = base
+			}
+			return questions.GrantAsk{Unknown: true, Refused: "The " + r.Name + " connector has no " + need + " scope set up."}, nil
+		}
 		return unknown, nil
 	}
 	scope = def.CanonicalScope(scope)
+	askedScope := scope
+	if r.Kind == cn.KindAzure && def.IsNarrow(scope) && !s.projectAzureRelays(ctx, projectID) {
+		return questions.GrantAsk{Unknown: true, Refused: azureRelayRequiredMsg}, nil
+	}
 	// A repository the connector does not reach is refused here, with its
 	// reason, so the owner is never asked for a grant that cannot be
 	// issued (ENG-388, DECISIONS I-1948).
@@ -156,8 +171,27 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 		}
 		live = "repo:" + access + ":" + liveRepo
 	}
-	if u, ok := def.NarrowUnion(live, scope); ok {
-		scope = u
+	unioned := false
+	if def.IsNarrow(live) && def.IsNarrow(scope) {
+		u, reason, ok := def.NarrowUnionReason(live, scope)
+		if ok {
+			if !def.ScopeUsable(u, r.Inputs) {
+				need := u
+				if base := def.NarrowBaseOf(u); base != "" {
+					need = base
+				}
+				return questions.GrantAsk{Unknown: true, Refused: "The " + r.Name + " connector has no " + need + " scope set up for the combined grant (" + u + ")."}, nil
+			}
+			scope = u
+			unioned = true
+		} else if r.Kind == cn.KindAWS && awsIncompatiblePair(def, live, scope) {
+			// Viewer-only AWS services (iam, organizations, account) cannot
+			// share a session with edit scopes (PowerUserAccess excludes them):
+			// let the new ask replace the live grant rather than deadlocking
+			// until expiry (DECISIONS I-2337).
+		} else if reason != "" {
+			return questions.GrantAsk{Unknown: true, Refused: "Cannot combine " + scope + " with the live grant (" + live + "). " + reason}, nil
+		}
 	}
 	if durationS <= 0 {
 		durationS = cn.DefaultGrantSeconds
@@ -173,9 +207,18 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 		idx[sc.Name] = i
 	}
 	var wider []string
-	for _, sc := range def.Scopes {
-		if idx[sc.Name] >= idx[scope] {
-			wider = append(wider, sc.Name)
+	if pos, isPreset := idx[scope]; isPreset {
+		for _, sc := range def.Scopes {
+			if idx[sc.Name] >= pos {
+				wider = append(wider, sc.Name)
+			}
+		}
+	} else {
+		wider = append(wider, scope)
+		for _, sc := range def.Scopes {
+			if def.ScopeCovers(sc.Name, scope) {
+				wider = append(wider, sc.Name)
+			}
 		}
 	}
 	var repeat bool
@@ -185,10 +228,39 @@ func (s *Service) ResolveAsk(ctx context.Context, projectID uuid.UUID, name, sco
 	ask := questions.GrantAsk{ConnectorID: r.ID, Connector: r.Name, Kind: string(r.Kind), Scope: scope, DurationS: durationS, Repeat: repeat, Auto: own}
 	if liveScope != "" {
 		ask.LiveScope, ask.LiveUntil = liveScope, liveUntil
-		// The connector's auto-extend gives more time at the scope the
-		// machine has, never a wider one (DECISIONS I-2050).
-		if !own && r.AutoExtend && scope == def.CanonicalScope(liveScope) {
+		// The connector's auto-extend gives more time at a scope the live
+		// grant already covers, never a wider or uncovered one (DECISIONS
+		// I-2050, I-2337).
+		if !own && r.AutoExtend && def.ScopeCovers(liveScope, scope) {
 			ask.Auto, ask.AutoExtend = true, true
+		}
+	}
+	// Auto-read (DECISIONS I-2344): when enabled on the connector, an explicit
+	// ask for a safe read-only narrow scope is granted without waking the
+	// owner. Merging a safe read into a live write or SensitiveRead grant
+	// never promotes roles and caps duration at liveUntil when auto_extend is
+	// off. Live presets (viewer/editor), incompatible narrow writes, and
+	// GitHub mixed-edit unions (where one installation token permission map
+	// applies to every repository_id in the grant) are never auto-approved.
+	if !ask.Auto && r.AutoRead && askedExplicit && def.IsAutoReadable(askedScope) {
+		switch {
+		case liveScope == "":
+			ask.Auto, ask.AutoRead = true, true
+		case def.IsAutoReadable(scope):
+			if def.IsNarrow(live) && (unioned || def.IsAutoReadable(live)) {
+				ask.Auto, ask.AutoRead = true, true
+			}
+		case r.Kind != cn.KindGitHub && unioned && def.IsNarrow(live) && def.NarrowBaseOf(scope) == def.NarrowBaseOf(live):
+			if !r.AutoExtend {
+				rem := int(liveUntil.Sub(s.now()).Seconds())
+				if rem < 60 {
+					break
+				}
+				if ask.DurationS > rem {
+					ask.DurationS = rem
+				}
+			}
+			ask.Auto, ask.AutoRead = true, true
 		}
 	}
 	return ask, nil
@@ -238,6 +310,22 @@ func (s *Service) IssueFromQuestion(ctx context.Context, projectID, questionID, 
 		return uuid.Nil, err
 	}
 	return g.pushOp, nil
+}
+
+// awsIncompatiblePair reports whether combining two individually valid AWS
+// narrow scopes fails specifically because one names a PowerUserAccess-excluded
+// viewer-only service (iam, organizations, account) and the other names an
+// edit part (DECISIONS I-2337).
+func awsIncompatiblePair(def *cn.Definition, live, scope string) bool {
+	na, _, okA := def.Narrow(live)
+	nb, _, okB := def.Narrow(scope)
+	if !okA || !okB {
+		return false
+	}
+	combined := make([]cn.Need, 0, len(na)+len(nb))
+	combined = append(combined, na...)
+	combined = append(combined, nb...)
+	return cn.AWSNeedsIncompatible(combined)
 }
 
 var _ questions.Grants = (*Service)(nil)

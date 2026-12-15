@@ -401,13 +401,13 @@ An account holds 20 live tokens. These commands need a login, not `REPOSE_TOKEN`
 | ---------------------------------------- | ------------ |
 | `repose connectors`                      | `repose connectors list`, with `--json` and `-q`/`--quiet`. |
 | `repose connectors list`                 | Your [connectors](/docs/connectors), their status and live grants. Alias `ls`, and `repose connectors` alone. `--json` for JSON, `-q`/`--quiet` for names. |
-| `repose connectors add KIND [NAME]`      | Connect a provider, such as `coolify`, `grafana`, `aws` or `cloudflare`. Asks for a token; never pass it as an argument. `--url URL` is the provider's address; `--input KEY=VALUE` sets other values. `--json` for JSON. |
+| `repose connectors add KIND [NAME]`      | Connect a provider, such as `coolify`, `grafana`, `aws` or `cloudflare`. Asks for a token; never pass it as an argument. `--url URL` is the provider's address; `--input KEY=VALUE` sets other values; `--auto-read` turns on auto-approval of safe read-only narrow scopes. `--json` for JSON. |
 | `repose connectors check NAME`           | Check it again. `--json` for JSON. |
 | `repose connectors replace NAME`         | Replace its token. |
 | `repose connectors default NAME`         | Make it the one whose environment variables machines get, when you have two of a kind. |
 | `repose connectors rm NAME`              | Disconnect it and end its grants. Alias `remove`. Asks first; `-y`/`--yes` doesn't. `--anyway` removes it even when a token it made can't be revoked. |
 | `repose connectors rename NAME NEW`      | Rename it. |
-| `repose connectors set NAME`             | Change a setting. `--auto-extend on` gives an agent more time on its grant of NAME when it asks, up to 24 hours at the same scope, without a question; you get a notice. `off`, the default, asks you. `--json` for JSON. |
+| `repose connectors set NAME`             | Change a setting. `--auto-extend on\|off` extends a live grant on a covered scope without asking you (up to 24 hours, with a notice). `--auto-read on\|off` approves safe read-only narrow scopes without asking you (logging a quiet event). Both default to `off`. `--json` for JSON. |
 | `repose connectors grant NAME [PROJECT]` | Grant the project's machine NAME without being asked. `--scope SCOPE` (default: the first); `--for DURATION` (default 1h, at most 24h). `--json` for JSON. |
 | `repose connectors revoke NAME [PROJECT]`| End the project's live grant of NAME. |
 | `repose connectors grants [NAME]`        | The project's grants, or every grant of NAME. `--all` adds ended ones; `--json` for JSON. |

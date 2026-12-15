@@ -40,7 +40,7 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 	if on, err := s.Enabled(ctx, userID); err != nil || !on {
 		return nil, err
 	}
-	forward, hostRelaysGitHub := false, false
+	forward, hostRelaysGitHub, hostWideProducts := false, false, false
 	if hostID != nil {
 		var feats []string
 		if err := s.Pool.QueryRow(ctx, "select features from hosts where id = $1", *hostID).Scan(&feats); err == nil {
@@ -50,6 +50,8 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 					forward = true
 				case cn.FeatureGitHubRelay:
 					hostRelaysGitHub = true
+				case cn.FeatureWideProducts:
+					hostWideProducts = true
 				}
 			}
 		}
@@ -75,6 +77,11 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 	// body (DECISIONS I-1982). Anywhere else the machine gets the token,
 	// never not_on_this_host.
 	ghRelay := forward && hostRelaysGitHub && s.githubRelays(ctx, base)
+	// Azure is relayed only where both ends can: a base whose guestd serves
+	// the loopback MSI endpoint and management.azure.com CONNECT proxy, on a
+	// host with connector_forward (DECISIONS I-2338). Older bases keep legacy
+	// federation tokens for viewer/editor presets and refuse narrow scopes.
+	azRelay := forward && s.azureRelays(ctx, base)
 	appMode := false
 	if m, err := githubMode(ctx, s.Pool, userID); err == nil {
 		appMode = m == GitHubModeApp
@@ -94,6 +101,9 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 		d := &hostdv1.ConnectorDelivery{Name: r.Name, ConnectorId: r.ID.String(), Kind: string(r.Kind), Transport: string(def.Transport),
 			Grant: cn.GrantNone, State: cn.StateOK, UpstreamMcp: def.UpstreamMCP(r.Inputs), McpCache: r.MCPCache, EnvDefault: r.EnvDefault}
 		cn.FillDeliveryMetadata(d, def)
+		if !hostWideProducts && len(d.Products) > cn.LegacyMaxProducts {
+			cn.TrimDeliveryProducts(d, cn.LegacyMaxProducts)
+		}
 		relayed := def.Relayed
 		if r.Kind == cn.KindGitHub && ghRelay {
 			// GitHub is relayed to a machine whose base relays it
@@ -101,6 +111,15 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 			// release.
 			d.Transport, relayed = string(cn.TransportRelay), true
 			d.Relayed = proto.Bool(true)
+		} else if r.Kind == cn.KindAzure && !azRelay {
+			// Pre-AzureRelayMinBase machine or host without connector_forward:
+			// presets use legacy federation tokens and narrow scopes are not
+			// advertised or delivered (DECISIONS I-2338).
+			relayed = false
+			d.Relayed = proto.Bool(false)
+			d.Products = nil
+			d.NarrowReadBase = ""
+			d.NarrowEditBase = ""
 		} else {
 			directFields(d, def, r)
 		}
@@ -131,6 +150,28 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 							d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.AWSConfigFile, Value: cn.AWSConfig(region)})
 						}
 					}
+				} else if r.Kind == cn.KindAzure {
+					if azRelay {
+						// Azure: relayed sealed child, never tokens on the machine (DECISIONS I-2338).
+						if len(g.SealedChild) > 0 {
+							d.Grant = cn.GrantLive
+							if sign {
+								d.Sealed = g.SealedChild
+							}
+						}
+					} else if !def.IsNarrow(g.Scope) {
+						// Legacy federation fallback for viewer/editor presets on
+						// pre-AzureRelayMinBase machines; narrow scopes never fall
+						// back to a raw federation token.
+						if !sign {
+							if s.Issuer != nil {
+								d.Grant = cn.GrantLive
+							}
+						} else if tok := s.federationToken(ctx, r, g); tok != "" {
+							d.Grant = cn.GrantLive
+							d.Files = append(d.Files, &hostdv1.ConnectorFile{Name: cn.TokenFile, Value: []byte(tok)})
+						}
+					}
 				} else if !sign {
 					if s.Issuer != nil {
 						d.Grant = cn.GrantLive
@@ -156,7 +197,11 @@ func (s *Service) deliveries(ctx context.Context, projectID uuid.UUID, sign bool
 				}
 			}
 			if d.Grant == cn.GrantLive {
-				d.Env = envFor(def, r, g, fileValue(d, cn.TokenFile))
+				if r.Kind == cn.KindAzure && !azRelay {
+					d.Env = envForVars(def, azureLegacyEnv, r, g, fileValue(d, cn.TokenFile))
+				} else {
+					d.Env = envFor(def, r, g, fileValue(d, cn.TokenFile))
+				}
 			}
 		}
 		// In App mode a GitHub connector with no grant carries the line
@@ -218,7 +263,11 @@ func (s *Service) federationTokenFor(ctx context.Context, r *row, g *grant, scop
 	}
 	aud := r.Inputs["audience"]
 	if aud == "" {
-		aud = "sts.amazonaws.com"
+		if r.Kind == cn.KindAzure || g.Kind == cn.KindAzure {
+			aud = cn.AzureAudience
+		} else {
+			aud = "sts.amazonaws.com"
+		}
 	}
 	tok, _, err := s.Issuer.Token(ctx, oidc.Claims{Sub: cn.FederationSub(r.ID.String(), scope), Aud: aud, Project: g.ProjectID.String(), Guest: g.GuestID.String(), NotAfter: g.ExpiresAt})
 	if err != nil {
@@ -231,13 +280,25 @@ func (s *Service) federationTokenFor(ctx context.Context, r *row, g *grant, scop
 	return tok
 }
 
+// azureLegacyEnv is the environment exported to pre-AzureRelayMinBase
+// machines for preset (viewer/editor) Azure grants (DECISIONS I-1854, I-2338).
+var azureLegacyEnv = []cn.EnvVar{
+	{Name: "AZURE_CLIENT_ID", Value: "{scope_id}"},
+	{Name: "AZURE_TENANT_ID", Value: "{input:tenant_id}"},
+	{Name: "AZURE_FEDERATED_TOKEN_FILE", Value: "{file}"},
+}
+
 // envFor fills the kind's env templates: stable values only (DECISIONS
 // I-1860).
 // A minted direct child's value fills {token}: Cloudflare's, which
 // changes once per grant (slice D).
 func envFor(def *cn.Definition, r *row, g *grant, token string) []*hostdv1.ConnectorEnv {
+	return envForVars(def, def.Env, r, g, token)
+}
+
+func envForVars(def *cn.Definition, vars []cn.EnvVar, r *row, g *grant, token string) []*hostdv1.ConnectorEnv {
 	var out []*hostdv1.ConnectorEnv
-	for _, e := range def.Env {
+	for _, e := range vars {
 		v := e.Value
 		if strings.Contains(v, "{token}") {
 			if def.Method != cn.MethodMint || def.Relayed || token == "" {
@@ -248,11 +309,15 @@ func envFor(def *cn.Definition, r *row, g *grant, token string) []*hostdv1.Conne
 		v = strings.ReplaceAll(v, "{file}", path.Join(cn.GuestDir, r.Name, cn.TokenFile))
 		v = strings.ReplaceAll(v, "{dir}", path.Join(cn.GuestDir, r.Name))
 		v = strings.ReplaceAll(v, "{name}", r.Name)
-		if in := def.ScopeInput(g.Scope, "id"); in != nil {
+		scopeForInput := g.Scope
+		if base := def.NarrowBaseOf(g.Scope); base != "" {
+			scopeForInput = base
+		}
+		if in := def.ScopeInput(scopeForInput, "id"); in != nil {
 			v = strings.ReplaceAll(v, "{scope_id}", r.Inputs[in.Name])
 		}
 		v = strings.ReplaceAll(v, "{session}", cn.SessionName(g.GuestID.String()))
-		if in := def.ScopeInput(g.Scope, "arn"); in != nil {
+		if in := def.ScopeInput(scopeForInput, "arn"); in != nil {
 			v = strings.ReplaceAll(v, "{role_arn}", r.Inputs[in.Name])
 		}
 		for k, iv := range r.Inputs {
@@ -380,9 +445,71 @@ const GitHubRelayMinBase = ""
 // githubRelayMin holds GitHubRelayMinBase, replaceable by tests.
 var githubRelayMin atomic.Pointer[string]
 
+// AzureRelayMinBase is the first base whose guestd serves the loopback MSI
+// endpoint and management.azure.com CONNECT proxy for relayed Azure grants
+// (DECISIONS I-2338): a machine on it, or a newer one, gets a sealed child
+// and never a federation token, and may use narrow Azure scopes. A machine
+// on an older base keeps legacy federation tokens for viewer/editor presets
+// and refuses narrow Azure scopes. Empty, or a version with no base_versions
+// row, means no base relays Azure yet; the conductor sets it in the release
+// that ships the guest side (after connector-proxy and api deploy).
+const AzureRelayMinBase = ""
+
+// azureRelayMin holds AzureRelayMinBase, replaceable by tests.
+var azureRelayMin atomic.Pointer[string]
+
 func init() {
 	v := GitHubRelayMinBase
 	githubRelayMin.Store(&v)
+	av := AzureRelayMinBase
+	azureRelayMin.Store(&av)
+}
+
+// SetAzureRelayMinBase replaces AzureRelayMinBase for a test and returns a
+// func that puts it back.
+func SetAzureRelayMinBase(v string) func() {
+	old := azureRelayMin.Load()
+	azureRelayMin.Store(&v)
+	return func() { azureRelayMin.Store(old) }
+}
+
+// azureRelays reports whether a machine on base relays Azure: its base was
+// released no earlier than AzureRelayMinBase. No base, or one with no row,
+// is older.
+func (s *Service) azureRelays(ctx context.Context, base *string) bool {
+	needs := *azureRelayMin.Load()
+	if needs == "" || base == nil || *base == "" {
+		return false
+	}
+	var ok bool
+	err := s.Pool.QueryRow(ctx, `select h.released_at >= m.released_at from base_versions h, base_versions m
+		where h.version = $1 and m.version = $2`, *base, needs).Scan(&ok)
+	return err == nil && ok
+}
+
+// projectAzureRelays reports whether projectID's current host and guest base
+// support relayed Azure grants and narrow Azure scopes.
+func (s *Service) projectAzureRelays(ctx context.Context, projectID uuid.UUID) bool {
+	if *azureRelayMin.Load() == "" {
+		return false
+	}
+	var hostID *uuid.UUID
+	var base *string
+	if err := s.Pool.QueryRow(ctx, "select host_id, base_version from projects where id = $1", projectID).Scan(&hostID, &base); err != nil || hostID == nil {
+		return false
+	}
+	var feats []string
+	if err := s.Pool.QueryRow(ctx, "select features from hosts where id = $1", *hostID).Scan(&feats); err != nil {
+		return false
+	}
+	forward := false
+	for _, f := range feats {
+		if f == cn.FeatureForward {
+			forward = true
+			break
+		}
+	}
+	return forward && s.azureRelays(ctx, base)
 }
 
 // SetGitHubRelayMinBase replaces GitHubRelayMinBase for a test and

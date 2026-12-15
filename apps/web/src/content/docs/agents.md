@@ -120,9 +120,11 @@ $ repose say "run the tests before you commit"
 
 ## Agents that talk to each other
 
-Agents on one machine can hand each other work, whatever their brand. Ask one: "give the tests to codex in w2, the docs to opencode in w3, and tell me when both are done." Messages stay on the machine, wait in order while a target agent works or sits in tmux scrollback, and never displace your own `repose say`.
+Agents on one machine can hand each other work across Workspace threads and tmux windows, whatever their brand. Ask one: "give the tests to codex in w2, the docs to opencode in w3, and tell me when both are done."
 
-Open the **Agents** tab in [Workspace](/docs/workspace#peer-agents-and-subagents) to inspect live peers, read cross-agent messages, and steer a peer agent.
+Send to one peer by name, branch or id, or broadcast to `@all` (up to 8 peers) with loop protection. Messages stay on the machine, wait in order while a target works or sits in tmux scrollback, wake idle Workspace threads, and never displace `repose say`.
+
+Open **Agent Comms** in [Workspace](/docs/workspace#peer-agents-and-subagents) to follow live peer exchanges, inspect 1-to-1 pair conversations and broadcasts, jump to any thread, or message peers from the browser.
 
 To turn it off:
 

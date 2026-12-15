@@ -1,0 +1,489 @@
+package relay
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/heracraft/repose/internal/guestd/sample"
+)
+
+func TestWorkspacePeersListDeduplicateAndSharedDaemonIdentity(t *testing.T) {
+	procDir := procTree(t, map[int]proc{
+		// Shared ACP daemon pid 500 under repose-workspace pid 400.
+		400: {comm: "repose-workspace", ppid: 1},
+		500: {comm: "agy", ppid: 400},
+		// Two concurrent MCP children spawned by the shared agy ACP daemon.
+		501: {comm: "repose-mcp", ppid: 500},
+		502: {comm: "repose-mcp", ppid: 500},
+		// Independent windowless Claude Desktop session pid 600 (must NOT be deduplicated).
+		600: {comm: "claude", ppid: 1},
+		// Tmux agent pid 700 with pane pid 699 and its MCP child 701.
+		699: {comm: "bash", ppid: 1},
+		700: {comm: "codex", ppid: 699},
+		701: {comm: "repose-mcp", ppid: 700},
+	})
+
+	src := &fakeSource{
+		agents: []sample.RelayAgent{
+			// Raw windowless agy process belonging to repose-workspace -> MUST be deduplicated.
+			{Proc: pk(500), ID: "raw-agy-acp-500", Agent: "agy", Terminal: "none", State: sample.StateWorking, Reach: sample.ReachNone},
+			// Independent windowless Claude Desktop -> MUST remain visible.
+			{Proc: pk(600), ID: "desktop-claude-600", Agent: "claude", Terminal: "none", State: sample.StateIdle, Reach: sample.ReachInbox},
+			// Tmux codex window.
+			{Proc: pk(700), ID: "tmux-codex-700", Agent: "codex", Window: "codex-tests", WindowID: "@1", PanePID: 699, Pane: "%1", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		},
+	}
+
+	tokA := strings.Repeat("a", 64)
+	tokB := strings.Repeat("b", 64)
+	now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+
+	var deliveredMu sync.Mutex
+	var delivered []WorkspaceDeliverRequest
+	rl := New(Config{
+		Source:                src,
+		ProcRoot:              procDir,
+		Now:                   func() time.Time { return now },
+		VerifyWorkspaceCaller: func(pid int) bool { return pid == 400 },
+		WorkspaceDeliver: func(_ context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			deliveredMu.Lock()
+			delivered = append(delivered, req)
+			deliveredMu.Unlock()
+			return WorkspaceDeliverResponse{State: sample.SayDelivered}, nil
+		},
+	})
+
+	// Unauthorized caller must be refused.
+	if err := rl.SyncWorkspace(701, WorkspaceSyncRequest{}); err == nil || AsRefusal(err).Code != CodeNoSender {
+		t.Fatalf("expected unauthorized sync refusal, got %v", err)
+	}
+
+	// Register two concurrent agy Workspace threads (one working, one parked idle).
+	if err := rl.SyncWorkspace(400, WorkspaceSyncRequest{
+		DaemonPIDs: []WorkspaceDaemonPID{{PID: 500, Agent: "agy"}},
+		Peers: []WorkspacePeer{
+			{ID: "ws-thread-a", ThreadID: "thr-a", Name: "conductor", Title: "Lead Conductor", Agent: "agy", Dir: "kanali", Branch: "main", State: sample.StateWorking, Token: tokA},
+			{ID: "ws-thread-b", ThreadID: "thr-b", Name: "ui-builder", Title: "UI Builder", Agent: "agy", Dir: "kanali-ui", Branch: "feat/ui", State: sample.StateIdle, Token: tokB},
+		},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+
+	// 1. Caller A (on shared ACP pid 501 with tokA) lists agents:
+	//    - raw-agy-acp-500 is deduplicated
+	//    - desktop-claude-600 and tmux-codex-700 remain
+	//    - both Workspace threads (including parked idle thr-b) appear with reach=workspace, can_send=true
+	//    - self=true ONLY on ws-thread-a.
+	listA, err := rl.ListAs(Caller{PID: 501, Token: tokA})
+	if err != nil {
+		t.Fatalf("ListAs A: %v", err)
+	}
+	byID := map[string]Agent{}
+	for _, a := range listA {
+		byID[a.ID] = a
+	}
+	if _, dup := byID["raw-agy-acp-500"]; dup {
+		t.Fatalf("raw Workspace ACP process should have been deduplicated from agents_list: %+v", listA)
+	}
+	if _, ok := byID["desktop-claude-600"]; !ok {
+		t.Fatalf("independent Claude Desktop process was wrongly deduplicated")
+	}
+	if a := byID["ws-thread-a"]; !a.Self || a.Reach != sample.ReachWorkspace || a.Terminal != TerminalWorkspace || !a.CanSend || a.ThreadID != "thr-a" {
+		t.Fatalf("unexpected ws-thread-a row: %+v", a)
+	}
+	if b := byID["ws-thread-b"]; b.Self || b.Reach != sample.ReachWorkspace || b.State != sample.StateIdle || !b.CanSend || b.Title != "UI Builder" {
+		t.Fatalf("unexpected parked ws-thread-b row: %+v", b)
+	}
+
+	// 2. Concurrent thread A sends to parked idle thread B using shared ACP PID 501 + tokA.
+	res, err := rl.SendAs(context.Background(), Caller{PID: 501, Token: tokA}, SendRequest{
+		To:   "ui-builder",
+		Text: "Build PeerMessageCard and PeerSendCard.",
+	})
+	if err != nil {
+		t.Fatalf("SendAs A->B: %v", err)
+	}
+	if res.State != sample.SayDelivered || res.To != "ws-thread-b" {
+		t.Fatalf("expected immediate delivery to parked Workspace thread, got %+v", res)
+	}
+	deliveredMu.Lock()
+	if len(delivered) != 1 || delivered[0].ThreadID != "thr-b" || delivered[0].FromID != "ws-thread-a" || delivered[0].FromName != "conductor" {
+		t.Fatalf("unexpected WorkspaceDeliver payload: %+v", delivered)
+	}
+	deliveredMu.Unlock()
+
+	// 3. Anti-spoofing: tmux caller 701 presenting tokA MUST STILL be attributed to tmux codex-tests,
+	//    NEVER allowed to impersonate Workspace thread A!
+	listTmuxSpoof, err := rl.ListAs(Caller{PID: 701, Token: tokA})
+	if err != nil {
+		t.Fatalf("ListAs tmux spoof: %v", err)
+	}
+	for _, a := range listTmuxSpoof {
+		if a.ID == "ws-thread-a" && a.Self {
+			t.Fatalf("SECURITY VIOLATION: tmux caller spoofed Workspace thread A using stolen token")
+		}
+		if a.ID == "tmux-codex-700" && !a.Self {
+			t.Fatalf("tmux caller should remain attributed to tmux-codex-700")
+		}
+	}
+
+	// 4. Thread B (now working) receives a second message -> queued FIFO, then drained when B finishes turn!
+	res2, err := rl.SendAs(context.Background(), Caller{PID: 701}, SendRequest{
+		To:   "ui-builder",
+		Text: "Second queued task from tmux codex.",
+	})
+	if err != nil {
+		t.Fatalf("SendAs tmux->busy B: %v", err)
+	}
+	if res2.State != sample.SayWaiting || res2.QueuePosition != 1 {
+		t.Fatalf("expected FIFO queued state=waiting pos=1, got %+v", res2)
+	}
+
+	// Thread B finishes its first turn -> conductor (now idle) gets reactive wake & queued msg drains!
+	if err := rl.ObserveWorkspaceTurn(400, WorkspaceTurnEvent{
+		ThreadID: "thr-a",
+		Kind:     sample.KindCompleted,
+		State:    sample.StateIdle,
+	}); err != nil {
+		t.Fatalf("ObserveWorkspaceTurn A idle: %v", err)
+	}
+	if err := rl.ObserveWorkspaceTurn(400, WorkspaceTurnEvent{
+		ThreadID: "thr-b",
+		Kind:     sample.KindCompleted,
+		State:    sample.StateIdle,
+		Summary:  "Cards built.",
+	}); err != nil {
+		t.Fatalf("ObserveWorkspaceTurn B completed: %v", err)
+	}
+
+	// Wake() runs DrainOutbox + immediate idle wake (without waiting WakeAfter 15s!).
+	rl.Wake(context.Background())
+
+	deliveredMu.Lock()
+	defer deliveredMu.Unlock()
+	if len(delivered) != 3 {
+		t.Fatalf("expected 3 deliveries (initial A->B, drained tmux->B, immediate wake B->A), got %d: %+v", len(delivered), delivered)
+	}
+	if delivered[1].ThreadID != "thr-b" || delivered[1].FromID != "tmux-codex-700" {
+		t.Fatalf("expected drained FIFO message from tmux-codex-700 to thr-b, got %+v", delivered[1])
+	}
+	if delivered[2].ThreadID != "thr-a" || !delivered[2].IsWake || delivered[2].WakeKind != KindTurnEnded {
+		t.Fatalf("expected immediate reactive wake to idle thr-a, got %+v", delivered[2])
+	}
+}
+
+func TestBroadcastFanoutStormGuardAndGroupedFeed(t *testing.T) {
+	procDir := procTree(t, map[int]proc{
+		400: {comm: "repose-workspace", ppid: 1},
+		410: {comm: "agy", ppid: 400},
+		501: {comm: "repose-mcp", ppid: 410},
+		420: {comm: "claude", ppid: 400},
+		502: {comm: "repose-mcp", ppid: 420},
+	})
+
+	src := &fakeSource{
+		agents: []sample.RelayAgent{
+			{Proc: pk(800), ID: "tmux-1", Agent: "codex", Window: "codex-1", WindowID: "@1", Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+			{Proc: pk(801), ID: "herdr-1", Agent: "pi", Window: "pi-herdr", Terminal: "herdr", State: sample.StateIdle, Reach: sample.ReachNone},
+		},
+	}
+
+	tokA := strings.Repeat("1", 64)
+	tokB := strings.Repeat("2", 64)
+	now := time.Date(2026, 12, 15, 16, 10, 0, 0, time.UTC)
+
+	var feedMu sync.Mutex
+	var feedEvents []RelayFeedEvent
+	var wsDeliv []WorkspaceDeliverRequest
+
+	rl := New(Config{
+		Source:                src,
+		ProcRoot:              procDir,
+		Now:                   func() time.Time { return now },
+		VerifyWorkspaceCaller: func(pid int) bool { return pid == 400 },
+		WorkspaceDeliver: func(_ context.Context, req WorkspaceDeliverRequest) (WorkspaceDeliverResponse, error) {
+			wsDeliv = append(wsDeliv, req)
+			return WorkspaceDeliverResponse{State: sample.SayDelivered}, nil
+		},
+		OnFeedEvent: func(ev RelayFeedEvent) {
+			feedMu.Lock()
+			feedEvents = append(feedEvents, ev)
+			feedMu.Unlock()
+		},
+	})
+	src.obs = rl
+
+	if err := rl.SyncWorkspace(400, WorkspaceSyncRequest{
+		DaemonPIDs: []WorkspaceDaemonPID{{PID: 410, Agent: "agy"}},
+		Peers: []WorkspacePeer{
+			{ID: "ws-a", ThreadID: "thr-a", Name: "lead", Agent: "agy", State: sample.StateWorking, Token: tokA},
+			{ID: "ws-b", ThreadID: "thr-b", Name: "worker-b", Agent: "claude", State: sample.StateIdle, ActivePIDs: []int{420}, Token: tokB},
+		},
+	}); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+
+	// Verify SendRequest JSON decoding for both string "@all" and array `to`.
+	var arrReq SendRequest
+	if err := json.Unmarshal([]byte(`{"to":["worker-b","codex-1"],"text":"sync up"}`), &arrReq); err != nil {
+		t.Fatalf("unmarshal array to: %v", err)
+	}
+	if len(arrReq.Targets) != 2 || arrReq.To != "" {
+		t.Fatalf("expected 2 targets from array to, got %+v", arrReq)
+	}
+
+	// 1. Lead broadcasts to @all -> reaches worker-b (Workspace) and codex-1 (tmux),
+	//    never echoes to lead, skips ReachNone herdr-1 cleanly.
+	bRes, err := rl.SendAs(context.Background(), Caller{PID: 501, Token: tokA}, SendRequest{
+		To:   "@all",
+		Text: "Freeze schema now and report status 1-to-1.",
+	})
+	if err != nil {
+		t.Fatalf("broadcast @all: %v", err)
+	}
+	if !bRes.Broadcast || bRes.State != sample.SayDelivered {
+		t.Fatalf("expected broadcast delivered, got %+v", bRes)
+	}
+	if len(bRes.Recipients) != 3 { // worker-b, codex-1, skipped herdr-1
+		t.Fatalf("expected 3 recipient rows (2 delivered + 1 skipped), got %+v", bRes.Recipients)
+	}
+	for _, rr := range bRes.Recipients {
+		if rr.To == "ws-a" {
+			t.Fatalf("broadcast must never echo back to sender")
+		}
+	}
+	if len(wsDeliv) != 1 || !wsDeliv[0].IsBroadcast || !wsDeliv[0].ToAll || wsDeliv[0].ThreadID != "thr-b" {
+		t.Fatalf("unexpected broadcast workspace delivery: %+v", wsDeliv)
+	}
+
+	// Verify a SINGLE grouped relay.message feed event was emitted for the broadcast.
+	feedMu.Lock()
+	bcastMsgCount := 0
+	for _, ev := range feedEvents {
+		if ev.Type == "relay.message" && ev.IsBroadcast {
+			bcastMsgCount++
+			if !ev.ToAll || len(ev.Recipients) != 3 {
+				t.Fatalf("unexpected grouped broadcast feed event: %+v", ev)
+			}
+		}
+	}
+	feedMu.Unlock()
+	if bcastMsgCount != 1 {
+		t.Fatalf("expected exactly 1 grouped broadcast feed event, got %d", bcastMsgCount)
+	}
+
+	// 2. Storm guard: worker-b (woken by broadcast) tries to re-broadcast @all -> MUST be refused with broadcast_loop!
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 502}, SendRequest{
+		To:   "@all",
+		Text: "Echoing broadcast to everyone!",
+	}); err == nil || AsRefusal(err).Code != CodeBroadcastLoop {
+		t.Fatalf("expected storm guard refusal (broadcast_loop) on re-broadcast, got %v", err)
+	}
+
+	// 3. worker-b CAN reply 1-to-1 to lead normally (identified via kernel /proc ActivePIDs with zero token)!
+	replyRes, err := rl.SendAs(context.Background(), Caller{PID: 502}, SendRequest{
+		To:      "lead",
+		ReplyTo: bRes.MsgID,
+		Text:    "Got it, working on my slice.",
+	})
+	if err != nil {
+		t.Fatalf("1-to-1 reply to broadcast should succeed, got %v", err)
+	}
+	if replyRes.To != "ws-a" {
+		t.Fatalf("unexpected 1-to-1 reply target: %+v", replyRes)
+	}
+
+	// 4. Fan-out cap check: register 10 peers and verify @all caps at MaxBroadcastRecipients (8).
+	many := make([]WorkspacePeer, 0, 11)
+	many = append(many, WorkspacePeer{ID: "ws-a", ThreadID: "thr-a", Name: "lead", Agent: "agy", State: sample.StateWorking, Token: tokA})
+	for i := 1; i <= 10; i++ {
+		many = append(many, WorkspacePeer{
+			ID:       fmt.Sprintf("ws-p%02d", i),
+			ThreadID: fmt.Sprintf("thr-p%02d", i),
+			Name:     fmt.Sprintf("peer-%02d", i),
+			Agent:    "claude",
+			State:    sample.StateIdle,
+			Token:    fmt.Sprintf("%064x", i+100),
+		})
+	}
+	if err := rl.SyncWorkspace(400, WorkspaceSyncRequest{
+		DaemonPIDs: []WorkspaceDaemonPID{{PID: 410, Agent: "agy"}},
+		Peers:      many,
+	}); err != nil {
+		t.Fatalf("SyncWorkspace many: %v", err)
+	}
+	// Reset lead's hop to 0 (human prompt) so it can broadcast once.
+	if err := rl.ObserveWorkspaceTurn(400, WorkspaceTurnEvent{ThreadID: "thr-a", Kind: sample.KindPrompt, State: sample.StateWorking}); err != nil {
+		t.Fatalf("ObserveWorkspaceTurn prompt: %v", err)
+	}
+	capRes, err := rl.SendAs(context.Background(), Caller{PID: 501, Token: tokA}, SendRequest{
+		Targets: []string{"@all", "peer-01"},
+		MsgID:   "bcast-idemp-1",
+		Text:    "Fanout cap check.",
+	})
+	if err != nil {
+		t.Fatalf("broadcast fanout cap: %v", err)
+	}
+	deliveredN, cappedN := 0, 0
+	for _, rr := range capRes.Recipients {
+		if rr.State == sample.SayDelivered {
+			deliveredN++
+		}
+		if rr.State == "skipped" && rr.Reason == "fanout_cap" {
+			cappedN++
+		}
+	}
+	if deliveredN != MaxBroadcastRecipients || cappedN == 0 {
+		t.Fatalf("expected exactly %d delivered and >0 fanout_cap skipped, got delivered=%d capped=%d (%+v)",
+			MaxBroadcastRecipients, deliveredN, cappedN, capRes.Recipients)
+	}
+
+	// Idempotent broadcast resend returns stored Recipients; reusing msg_id for a different target fails msg_id_used.
+	idempRes, err := rl.SendAs(context.Background(), Caller{PID: 501, Token: tokA}, SendRequest{
+		To:    "@all",
+		MsgID: "bcast-idemp-1",
+		Text:  "Fanout cap check.",
+	})
+	if err != nil {
+		t.Fatalf("idempotent broadcast resend: %v", err)
+	}
+	if len(idempRes.Recipients) != len(capRes.Recipients) {
+		t.Fatalf("expected idempotent resend to preserve %d recipients, got %d", len(capRes.Recipients), len(idempRes.Recipients))
+	}
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 501, Token: tokA}, SendRequest{
+		Targets: []string{"peer-01", "peer-02"},
+		MsgID:   "bcast-idemp-1",
+		Text:    "Different target same msg_id",
+	}); err == nil || AsRefusal(err).Code != CodeUsedID {
+		t.Fatalf("expected msg_id_used when reusing broadcast msg_id for group target, got %v", err)
+	}
+}
+
+func TestWorkspaceIdentityAntiSpoofingAndCgroupFailClosed(t *testing.T) {
+	procDir := procTree(t, map[int]proc{
+		100: {comm: "tmux: server", ppid: 1},
+		110: {comm: "claude", ppid: 100},
+		111: {comm: "repose-mcp", ppid: 110},
+		200: {comm: "sshd-session", ppid: 1},
+		201: {comm: "bash", ppid: 200},
+		202: {comm: "repose-mcp", ppid: 201},
+		300: {comm: "repose-workspace", ppid: 1},
+		310: {comm: "claude", ppid: 300},
+		311: {comm: "repose-mcp", ppid: 310},
+		320: {comm: "agy", ppid: 300},
+		321: {comm: "repose-mcp", ppid: 320},
+		330: {comm: "codex", ppid: 300},
+	})
+
+	src := &fakeSource{
+		agents: []sample.RelayAgent{
+			{Proc: pk(110), ID: "tmux-claude", Agent: "claude", Window: "w1", WindowID: "@1", PanePID: 110, Terminal: "tmux", State: sample.StateIdle, Reach: sample.ReachTyped},
+		},
+	}
+
+	tokA := strings.Repeat("a", 64)
+	tokB := strings.Repeat("b", 64)
+	var peerEvents int
+	rl := New(Config{
+		Source:                src,
+		ProcRoot:              procDir,
+		VerifyWorkspaceCaller: func(pid int) bool { return pid == 300 },
+		OnFeedEvent: func(ev RelayFeedEvent) {
+			if ev.Type == "relay.peers" {
+				peerEvents++
+			}
+		},
+	})
+	src.obs = rl
+
+	syncReq := WorkspaceSyncRequest{
+		DaemonPIDs: []WorkspaceDaemonPID{
+			{PID: 320, Agent: "agy"},
+			{PID: 330, Agent: "codex"},
+		},
+		Peers: []WorkspacePeer{
+			{ID: "ws-claude-a", ThreadID: "thr-claude-a", Name: "claude-a", Agent: "claude", State: sample.StateWorking, ActivePIDs: []int{310}, Token: tokA},
+			{ID: "ws-agy-b", ThreadID: "thr-agy-b", Name: "agy-b", Agent: "agy", State: sample.StateWorking, Token: tokB},
+			{ID: "ws-codex-1", ThreadID: "thr-codex-1", Name: "codex-1", Agent: "codex", State: sample.StateIdle},
+			{ID: "ws-codex-2", ThreadID: "thr-codex-2", Name: "codex-2", Agent: "codex", State: sample.StateIdle},
+		},
+	}
+	if err := rl.SyncWorkspace(300, syncReq); err != nil {
+		t.Fatalf("SyncWorkspace: %v", err)
+	}
+	if peerEvents != 1 {
+		t.Fatalf("expected 1 relay.peers event after initial sync, got %d", peerEvents)
+	}
+	// Identical periodic sync MUST emit 0 redundant relay.peers events (P1-3).
+	if err := rl.SyncWorkspace(300, syncReq); err != nil {
+		t.Fatalf("second SyncWorkspace: %v", err)
+	}
+	if peerEvents != 1 {
+		t.Fatalf("expected 0 redundant relay.peers events on identical sync, got %d", peerEvents)
+	}
+
+	// (a) Workspace thread A (PID 311 under claude PID 310) presenting thread B's token MUST be refused!
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 311, Token: tokB}, SendRequest{
+		To: "tmux-claude", Text: "spoof B from A",
+	}); err == nil || AsRefusal(err).Code != CodeNoSender {
+		t.Fatalf("expected thread A presenting thread B token to be refused no_sender, got %v", err)
+	}
+
+	// (b) Unrelated SSH bash process (PID 202) presenting a valid Workspace token MUST be refused!
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 202, Token: tokB}, SendRequest{
+		To: "tmux-claude", Text: "spoof from ssh",
+	}); err == nil || AsRefusal(err).Code != CodeNoSender {
+		t.Fatalf("expected SSH shell presenting Workspace token to be refused no_sender, got %v", err)
+	}
+
+	// (c) Tmux pane process (PID 111) presenting a valid Workspace token STILL resolves to tmux-claude, NEVER agy-b!
+	listFromTmux, err := rl.ListAs(Caller{PID: 111, Token: tokB})
+	if err != nil {
+		t.Fatalf("ListAs from tmux with stolen token: %v", err)
+	}
+	for _, a := range listFromTmux {
+		if a.Self && a.ID != "tmux-claude" {
+			t.Fatalf("tmux caller with Workspace token must resolve to tmux-claude, got self=%s", a.ID)
+		}
+		// (P1-2) 2+ Codex Workspace threads sharing codex daemon must report can_send=false.
+		if (a.ID == "ws-codex-1" || a.ID == "ws-codex-2") && a.CanSend {
+			t.Fatalf("expected concurrent Codex Workspace thread %s sharing daemon to report can_send=false", a.ID)
+		}
+	}
+
+	// (d) Shared agy daemon child (PID 321) presenting a claude thread token (tokA) MUST be refused!
+	if _, err := rl.SendAs(context.Background(), Caller{PID: 321, Token: tokA}, SendRequest{
+		To: "tmux-claude", Text: "wrong agent token",
+	}); err == nil || AsRefusal(err).Code != CodeNoSender {
+		t.Fatalf("expected agy daemon presenting claude token to be refused no_sender, got %v", err)
+	}
+
+	// (P0-4) verifyWorkspaceCaller MUST fail closed when WorkspaceCgroupProcs is missing or empty.
+	tmpDir := t.TempDir()
+	emptyCgroup := tmpDir + "/empty.procs"
+	if err := os.WriteFile(emptyCgroup, []byte("  \n"), 0o600); err != nil {
+		t.Fatalf("write empty cgroup: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"missing", tmpDir + "/does-not-exist.procs"},
+		{"empty", emptyCgroup},
+	} {
+		rlStrict := New(Config{
+			Source:               src,
+			ProcRoot:             procDir,
+			WorkspaceCgroupProcs: tc.path,
+		})
+		if rlStrict.verifyWorkspaceCaller(300) {
+			t.Fatalf("verifyWorkspaceCaller(%s) must fail closed", tc.name)
+		}
+	}
+}

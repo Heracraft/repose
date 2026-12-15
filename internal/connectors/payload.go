@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
 	"golang.org/x/crypto/nacl/box"
 )
@@ -39,6 +41,46 @@ type SigV4Spec struct {
 	SessionToken    string `json:"session_token,omitempty"`
 	Region          string `json:"region"`
 	Partition       string `json:"partition,omitempty"` // aws, aws-cn, aws-us-gov; default aws
+}
+
+// AzureSpec holds a short-lived Entra ARM access token, optional data-plane
+// audience tokens (keyed by audience key: storage, acr, openai, keyvault,
+// logs), and an optional canonical narrow scope inside a sealed child so the
+// connector proxy enforces Azure narrow scopes and injects bearer tokens off
+// the machine (DECISIONS I-2338, I-2344). It exists only inside a sealed box.
+type AzureSpec struct {
+	Token    string            `json:"token"`
+	Scope    string            `json:"scope,omitempty"`
+	Tokens   map[string]string `json:"tokens,omitempty"`
+	TenantID string            `json:"tenant_id,omitempty"`
+}
+
+// Check validates an AzureSpec before sealing or after opening a child.
+func (a *AzureSpec) Check() error {
+	if a == nil || a.Token == "" || strings.ContainsAny(a.Token, "\r\n\x00") {
+		return errors.New("azure credential is missing or has a line break")
+	}
+	if a.Scope != "" {
+		if strings.ContainsAny(a.Scope, "\r\n\x00") {
+			return errors.New("azure scope has a line break")
+		}
+		def := Lookup(KindAzure)
+		if def == nil || !def.IsNarrow(a.Scope) {
+			return errors.New("azure scope is not a valid narrow scope")
+		}
+	}
+	if a.TenantID != "" && !guidRe.MatchString(strings.ToLower(a.TenantID)) {
+		return errors.New("azure tenant_id is not a valid GUID")
+	}
+	for k, v := range a.Tokens {
+		if !ValidAzureAudienceKey(k) {
+			return errors.New("azure data-plane audience key is not valid")
+		}
+		if v == "" || strings.ContainsAny(v, "\r\n\x00") {
+			return errors.New("azure data-plane token is missing or has a line break")
+		}
+	}
+	return nil
 }
 
 // Parent is a connector's long-lived credential, sealed by the api to the
@@ -73,6 +115,7 @@ type Child struct {
 	Inject      InjectSpec  `json:"inject"`
 	SigV4       *SigV4Spec  `json:"sigv4,omitempty"`
 	GitHub      *GitHubSpec `json:"github,omitempty"`
+	Azure       *AzureSpec  `json:"azure,omitempty"`
 	KID         string      `json:"kid"`
 	MAC         string      `json:"mac,omitempty"`
 }
@@ -195,6 +238,7 @@ type GuestEntry struct {
 	GrantExpires   string        `json:"grant_expires,omitempty"`
 	Scope          string        `json:"scope,omitempty"`
 	State          string        `json:"state"`
+	EnvDefault     bool          `json:"env_default,omitempty"`
 	Cache          *MCPCache     `json:"cache,omitempty"`
 	Title          string        `json:"title,omitempty"`
 	Method         Method        `json:"method,omitempty"`
@@ -324,12 +368,40 @@ func (e GuestEntry) ScopeHelp() string {
 	return formatScopeHelp(e.NarrowSummary(), e.ScopeNames())
 }
 
-func (e GuestEntry) narrowProducts() map[string]NarrowProduct {
+// ScopeHintFor returns targeted syntax guidance when invalidScope names known
+// products of e, else e.ScopeHelp() (DECISIONS I-2337).
+func (e GuestEntry) ScopeHintFor(invalidScope string) string {
+	return formatScopeHint(invalidScope, e.NarrowSummary(), e.ScopeNames())
+}
+
+// narrowProductsFor compiles only the ProductSpecs referenced by scopes,
+// avoiding scanning all products and acquiring patternCacheMu for unrelated
+// services on hot guest-side checks (DECISIONS I-2337).
+func (e GuestEntry) narrowProductsFor(scopes ...string) map[string]NarrowProduct {
 	if len(e.Products) == 0 {
 		return nil
 	}
-	out := make(map[string]NarrowProduct, len(e.Products))
+	var want map[string]bool
+	for _, sc := range scopes {
+		for _, part := range strings.Split(sc, ",") {
+			prod, _, ok := strings.Cut(strings.TrimSpace(part), ":")
+			if !ok || prod == "" {
+				continue
+			}
+			if want == nil {
+				want = make(map[string]bool, 4)
+			}
+			want[strings.ToLower(prod)] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	out := make(map[string]NarrowProduct, len(want))
 	for _, p := range e.Products {
+		if !want[p.Name] {
+			continue
+		}
 		np := NarrowProduct{
 			Access:         p.Access,
 			Resource:       p.Resource,
@@ -343,7 +415,15 @@ func (e GuestEntry) narrowProducts() map[string]NarrowProduct {
 			}
 			np.ResourceRe = re
 		}
+		if e.Kind == KindAWS {
+			if ap, ok := awsProducts[p.Name]; ok {
+				np.ResourceCovers = ap.ResourceCovers
+			}
+		}
 		out[p.Name] = np
+		if len(out) == len(want) {
+			break
+		}
 	}
 	return out
 }
@@ -359,7 +439,7 @@ func (e GuestEntry) HasScope(s string) bool {
 				return true
 			}
 		}
-		_, _, ok := ParseNarrow(s, e.narrowProducts())
+		_, _, ok := ParseNarrow(s, e.narrowProductsFor(s))
 		return ok
 	}
 	if d := Lookup(e.Kind); d != nil {
@@ -374,7 +454,7 @@ func (e GuestEntry) NarrowBaseOf(s string) string {
 		if e.NarrowReadBase == "" && e.NarrowEditBase == "" {
 			return ""
 		}
-		needs, _, ok := ParseNarrow(s, e.narrowProducts())
+		needs, _, ok := ParseNarrow(s, e.narrowProductsFor(s))
 		if !ok {
 			return ""
 		}
@@ -401,20 +481,38 @@ func (e GuestEntry) ScopeCovers(have, want string) bool {
 		return true
 	}
 	if e.HasScopeMetadata() {
-		prods := e.narrowProducts()
+		if slices.Contains(e.Scopes, have) {
+			if d := Lookup(e.Kind); d != nil && d.PresetCovers != nil {
+				wantNeeds, _, wantOK := ParseNarrow(want, e.narrowProductsFor(want))
+				return wantOK && d.PresetCovers(have, wantNeeds)
+			}
+			return false
+		}
+		prods := e.narrowProductsFor(have, want)
 		if len(prods) == 0 {
 			return false
 		}
-		_, haveCanon, haveOK := ParseNarrow(have, prods)
-		_, wantCanon, wantOK := ParseNarrow(want, prods)
+		haveNeeds, haveCanon, haveOK := ParseNarrow(have, prods)
+		wantNeeds, wantCanon, wantOK := ParseNarrow(want, prods)
 		if !haveOK || !wantOK {
 			return false
 		}
 		if haveCanon == wantCanon {
 			return true
 		}
-		_, u, ok := ParseNarrow(have+","+want, prods)
-		return ok && u == haveCanon
+		for _, wn := range wantNeeds {
+			covered := false
+			for _, hn := range haveNeeds {
+				if needCovers(hn, wn, prods) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return false
+			}
+		}
+		return true
 	}
 	if d := Lookup(e.Kind); d != nil {
 		return d.ScopeCovers(have, want)

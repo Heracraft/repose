@@ -46,6 +46,7 @@
 	} from '$lib/workspace/types';
 	import ApprovalCard from '../canvas/ApprovalCard.svelte';
 	import Icons from './Icons.svelte';
+	import SegmentedControl from './SegmentedControl.svelte';
 
 	let orgState = $state<SidebarOrgState>(loadSidebarOrgState());
 	let searchQuery = $state('');
@@ -80,6 +81,15 @@
 		orgState = next;
 		saveSidebarOrgState(next);
 	}
+
+	let lastSidebarOrgNonce = 0;
+	$effect(() => {
+		const nonce = workspaceStore.sidebarOrgNonce;
+		if (nonce !== lastSidebarOrgNonce) {
+			lastSidebarOrgNonce = nonce;
+			orgState = loadSidebarOrgState();
+		}
+	});
 
 	let activeThreadKey = $derived(
 		workspaceStore.draftNewThread || !workspaceStore.activeThreadId || !workspaceStore.activeMachineSlug
@@ -515,6 +525,23 @@
 		workspaceStore.mobileTab = 'chat';
 	}
 
+	function startNewTaskInGroup(e: MouseEvent, group: ThreadGroup, groupThreads: ThreadSummary[]): void {
+		e.stopPropagation();
+		closeActionSheet();
+		if (workspaceStore.inspectorMode === 'diff') {
+			workspaceStore.inspectorMode = null;
+		}
+		if (group.collapsed) {
+			commitOrg(setGroupCollapsed(orgState, group.id, false));
+		}
+		const targetMachine =
+			groupThreads.find((t) => workspaceStore.machines.some((m) => m.slug === t.machine))?.machine ||
+			workspaceStore.activeMachineSlug ||
+			workspaceStore.machines[0]?.slug;
+		workspaceStore.startDraftThread(targetMachine, { groupId: group.id });
+		workspaceStore.mobileTab = 'chat';
+	}
+
 	function openNewMachine(): void {
 		closeActionSheet();
 		workspaceStore.newMachineModalOpen = true;
@@ -730,50 +757,19 @@
 					<Icons name="search" size={14} />
 				</button>
 
-				<div class="mob-group-seg" role="group" aria-label="Organize threads">
-					<button
-						type="button"
-						class="mob-seg-hit"
-						aria-pressed={workspaceStore.railGroupMode === 'machine'}
-						title="Organize by machine"
-						onclick={() => setOrgMode('machine')}
-					>
-						<span
-							class="mob-seg-pill ws-interactive"
-							class:is-selected={workspaceStore.railGroupMode === 'machine'}
-						>
-							Machine
-						</span>
-					</button>
-					<button
-						type="button"
-						class="mob-seg-hit"
-						aria-pressed={workspaceStore.railGroupMode === 'groups'}
-						title="Organize by custom groups"
-						onclick={() => setOrgMode('groups')}
-					>
-						<span
-							class="mob-seg-pill ws-interactive"
-							class:is-selected={workspaceStore.railGroupMode === 'groups'}
-						>
-							Groups
-						</span>
-					</button>
-					<button
-						type="button"
-						class="mob-seg-hit"
-						aria-pressed={workspaceStore.railGroupMode === 'recent'}
-						title="Organize by most recent"
-						onclick={() => setOrgMode('recent')}
-					>
-						<span
-							class="mob-seg-pill ws-interactive"
-							class:is-selected={workspaceStore.railGroupMode === 'recent'}
-						>
-							Recent
-						</span>
-					</button>
-				</div>
+				<SegmentedControl
+					options={[
+						{ value: 'machine', label: 'Machine', title: 'Organize by machine' },
+						{ value: 'groups', label: 'Groups', title: 'Organize by custom groups' },
+						{ value: 'recent', label: 'Recent', title: 'Organize by most recent' }
+					]}
+					value={workspaceStore.railGroupMode}
+					ariaLabel="Organize threads"
+					role="group"
+					size="md"
+					fullWidth={true}
+					onchange={(mode) => setOrgMode(mode)}
+				/>
 
 				<button
 					type="button"
@@ -886,7 +882,7 @@
 								</div>
 								<div class="mob-card-sub">
 									<span class="mob-needs-slug">{thread.machine}</span>
-									{#if apr && apr.kind !== 'question' && apr.kind !== 'secret'}
+									{#if apr && apr.kind !== 'question' && apr.kind !== 'secret' && apr.kind !== 'questionnaire'}
 										<span aria-hidden="true">·</span>
 										<span class="mob-card-reason">
 											{#if apr.connector}
@@ -903,7 +899,7 @@
 									{/if}
 								</div>
 								{#if apr}
-									{#if apr.kind === 'question' || apr.kind === 'secret'}
+									{#if apr.kind === 'question' || apr.kind === 'secret' || apr.kind === 'questionnaire'}
 										<!-- svelte-ignore a11y_no_static_element_interactions -->
 										<div
 											class="mob-inline-approval"
@@ -945,7 +941,7 @@
 						{/each}
 
 						{#each orphanApprovals as apr (apr.id)}
-							{#if apr.kind === 'question' || apr.kind === 'secret'}
+							{#if apr.kind === 'question' || apr.kind === 'secret' || apr.kind === 'questionnaire'}
 								<ApprovalCard approval={apr} showShortcuts={false} showMachine />
 							{:else}
 							{@const scopes = parseApprovalScopes(apr.scope, apr.kind)}
@@ -1172,6 +1168,14 @@
 												</span>
 											{/if}
 										</span>
+									</button>
+									<button
+										type="button"
+										class="mob-machine-add ws-interactive"
+										aria-label={`New thread in ${sec.group.name}`}
+										onclick={(e) => startNewTaskInGroup(e, sec.group, sec.threads)}
+									>
+										<Icons name="plus" size={15} />
 									</button>
 									<button
 										type="button"
@@ -1840,72 +1844,6 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 6px;
-	}
-
-	/* 3-way segmented control: 34px visual track matching search & sort controls, 44px touch targets */
-	.mob-group-seg {
-		position: relative;
-		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-		align-items: center;
-		gap: 2px;
-		flex: 1 1 auto;
-		min-width: 0;
-		height: 34px;
-		box-sizing: border-box;
-		padding: 2px;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-btn-md, 7px);
-		background: var(--ws-seg-track-bg);
-	}
-
-	.mob-seg-hit {
-		position: relative;
-		z-index: 1;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: 0;
-		height: 100%;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		font: inherit;
-		cursor: pointer;
-	}
-	.mob-seg-hit::after {
-		content: '';
-		position: absolute;
-		inset: -5px 0;
-	}
-
-	.mob-seg-pill {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 100%;
-		height: 100%;
-		padding: 0 6px;
-		border-radius: 5px;
-		color: var(--ws-ink-2);
-		font-size: 11.5px;
-		font-weight: 500;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		transition:
-			background-color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	.mob-seg-hit:active .mob-seg-pill {
-		transform: scale(0.97);
-	}
-	.mob-seg-pill.is-selected {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		font-weight: 600;
-		box-shadow: var(--ws-seg-shadow);
 	}
 
 	/* Fixed-width + CSS grid-stacked sort button: guaranteed 0.00px layout shift on Latest <-> Created */

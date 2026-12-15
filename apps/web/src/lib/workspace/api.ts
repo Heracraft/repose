@@ -272,6 +272,7 @@ export class WorkspaceApiError extends Error {
 	readonly displayPath?: string;
 	readonly parentPath?: string;
 	readonly breadcrumbs?: FsBreadcrumb[];
+	readonly approval?: PendingApproval;
 
 	constructor(
 		status: number,
@@ -283,6 +284,7 @@ export class WorkspaceApiError extends Error {
 			displayPath?: string;
 			parentPath?: string;
 			breadcrumbs?: FsBreadcrumb[];
+			approval?: PendingApproval;
 		}
 	) {
 		super(message);
@@ -294,6 +296,7 @@ export class WorkspaceApiError extends Error {
 		this.displayPath = fsMeta?.displayPath;
 		this.parentPath = fsMeta?.parentPath;
 		this.breadcrumbs = fsMeta?.breadcrumbs;
+		this.approval = fsMeta?.approval;
 	}
 }
 
@@ -336,7 +339,8 @@ async function parseErrorResponse(res: Response): Promise<WorkspaceApiError> {
 		hint: parsed.hint,
 		displayPath: parsed.displayPath,
 		parentPath: parsed.parentPath,
-		breadcrumbs: parsed.breadcrumbs
+		breadcrumbs: parsed.breadcrumbs,
+		approval: parsed.approval
 	});
 }
 
@@ -1169,12 +1173,20 @@ export async function getAgentRelay(
 		`/machines/${enc(machine)}/agents/relay`,
 		{ signal }
 	);
+	const rawMessages = coerceArray(res.messages);
+	const seenIds = new Set<string>();
+	const dedupedMessages = rawMessages.filter((m) => {
+		if (!m || !m.id) return false;
+		if (seenIds.has(m.id)) return false;
+		seenIds.add(m.id);
+		return true;
+	});
 	return {
 		machine: res.machine || machine,
 		relay_available: Boolean(res.relay_available),
 		relay_enabled: Boolean(res.relay_enabled),
 		peers: coerceArray(res.peers),
-		messages: coerceArray(res.messages),
+		messages: dedupedMessages,
 		subagents: coerceArray(res.subagents)
 	};
 }
@@ -1685,7 +1697,7 @@ export async function decideApproval(
 	approvalId: string,
 	body: ApprovalDecisionRequest
 ): Promise<ApprovalDecisionResponse> {
-	if (workspaceMode.isHosted) {
+	if (workspaceMode.isHosted && body.kind !== 'questionnaire') {
 		const question = getControlPlaneQuestion(approvalId);
 		if (question) {
 			return decideHostedControlPlaneQuestion(question, machine, body);
@@ -2085,6 +2097,9 @@ const SSE_EVENT_TYPES: readonly WorkspaceEvent['type'][] = [
 	'ports.updated',
 	'daemon.restarting',
 	'resync.required',
+	'relay.message',
+	'relay.delivery',
+	'relay.peers',
 	'relay.updated'
 ];
 

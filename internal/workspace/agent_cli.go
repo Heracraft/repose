@@ -42,6 +42,8 @@ type cliRunSpec struct {
 	PriorContext   string
 	PriorContextFn func() string // lazy fallback for stale-session recovery; avoids building summaries on the resumed-session hot path
 	OnSessionID    func(string)  // eager callback invoked as soon as the provider emits/creates a session ID
+	RelayToken     string        // per-thread ephemeral Workspace relay capability token (I-2340); never logged
+	OnProcessPID   func(int)     // invoked with child PID on start and 0 on exit for relay dedup/attribution
 	Mentions       []string
 	Attachments    []AttachmentRef
 	Skills         []ResolvedSkillRef
@@ -909,6 +911,10 @@ func (r *ThreadRunner) runStructuredAgentCLIOnce(ctx context.Context, machine, t
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		return cliRunResult{ErrMsg: fmt.Sprintf("failed to start %s: %v", inv.Bin, err)}
+	}
+	if spec.OnProcessPID != nil && cmd.Process != nil && cmd.Process.Pid > 1 {
+		spec.OnProcessPID(cmd.Process.Pid)
+		defer spec.OnProcessPID(0)
 	}
 	// Close parent's copy of write end so stdoutR observes EOF when child exits.
 	_ = stdoutW.Close()

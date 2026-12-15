@@ -11,6 +11,8 @@ import { WorkspaceApiError } from './api';
 import { parseWorkspaceErrorBody } from './hosted';
 import {
 	agentMarkFor,
+	applyRelayDeliveryUpdate,
+	buildCommsConversations,
 	canSteerPeer,
 	extractTurnSubagents,
 	formatRelaySendError,
@@ -18,6 +20,10 @@ import {
 	formatSubagentDuration,
 	formatSubagentSummaryLabel,
 	groupRelayMessages,
+	isPeerSendToolStep,
+	parsePeerSendStep,
+	parseTurnPeerMessage,
+	peerReachLabel,
 	peerStateLabel,
 	RELAY_TEXT_MAX_BYTES,
 	upsertRelayMessage,
@@ -312,5 +318,219 @@ describe('peer helpers, steer validation & WorkspaceApiError hint propagation', 
 			'Claude is at a dialog'
 		);
 		expect(formatRelaySendError(new Error('network timeout'))).toBe('network timeout');
+	});
+});
+
+describe('PeerMessageCard, PeerSendCard & Agent Comms helpers', () => {
+	it('parses structured peer_origin turns and strips legacy [from ...] protocol boilerplate', () => {
+		const structuredTurn: Turn = {
+			...makeTurn([]),
+			prompt: 'Run the race suite on fix/retry-backoff.',
+			peer_origin: {
+				msg_id: 'm-100',
+				from_id: 'ws-conductor001',
+				from_name: 'conductor',
+				from_agent: 'agy',
+				from_thread_id: 'thr-gateway-latency',
+				from_branch: 'main',
+				reply_to: 'm-099'
+			}
+		};
+		const parsedStructured = parseTurnPeerMessage(structuredTurn);
+		expect(parsedStructured).not.toBeNull();
+		expect(parsedStructured?.isLegacy).toBe(false);
+		expect(parsedStructured?.body).toBe('Run the race suite on fix/retry-backoff.');
+		expect(parsedStructured?.origin.from_thread_id).toBe('thr-gateway-latency');
+		expect(parsedStructured?.origin.reply_to).toBe('m-099');
+
+		const legacyTurn: Turn = {
+			...makeTurn([]),
+			prompt:
+				'[from claude reviewer (a1b2c3d4) · branch feat/auth] [broadcast] [reply_to m-050] Schema frozen for v2.\n\n(broadcast from a1b2c3d4; reply 1-to-1 with agent_send to=a1b2c3d4 reply_to=m-051)'
+		};
+		const parsedLegacy = parseTurnPeerMessage(legacyTurn);
+		expect(parsedLegacy).not.toBeNull();
+		expect(parsedLegacy?.isLegacy).toBe(true);
+		expect(parsedLegacy?.body).toBe('Schema frozen for v2.');
+		expect(parsedLegacy?.origin.from_agent).toBe('claude');
+		expect(parsedLegacy?.origin.from_name).toBe('reviewer');
+		expect(parsedLegacy?.origin.from_branch).toBe('feat/auth');
+		expect(parsedLegacy?.origin.is_broadcast).toBe(true);
+		expect(parsedLegacy?.origin.reply_to).toBe('m-050');
+		expect(parsedLegacy?.origin.msg_id).toBe('m-051');
+
+		const humanTurn: Turn = { ...makeTurn([]), prompt: 'Fix the failing build.' };
+		expect(parseTurnPeerMessage(humanTurn)).toBeNull();
+	});
+
+	it('parses outgoing agent_send steps and merges live SSE delivery updates', () => {
+		const step = {
+			id: 'step-send-1',
+			kind: 'other' as const,
+			label: 'repose-agents: agent_send',
+			detail: JSON.stringify({ to: 'codex-tests', text: 'Run integration tests' }),
+			output: JSON.stringify({
+				msg_id: 'msg-42',
+				to: 'peer-codex',
+				to_name: 'codex-tests',
+				state: 'queued',
+				queue_position: 1
+			}),
+			status: 'ok' as const
+		};
+		expect(isPeerSendToolStep(step)).toBe(true);
+		expect(isPeerSendToolStep({ id: 's2', kind: 'bash', label: 'agent_send', status: 'ok' })).toBe(
+			false
+		);
+
+		const peers: RelayPeerAgent[] = [
+			{
+				id: 'peer-codex',
+				agent: 'codex',
+				name: 'codex-tests',
+				branch: 'fix/retry-backoff',
+				terminal: 'workspace',
+				state: 'working',
+				reach: 'workspace',
+				can_send: true,
+				thread_id: 'thr-retry-tests'
+			}
+		];
+		const liveMessages: RelayMessage[] = [
+			{
+				id: 'msg-42',
+				from: 'ws-conductor',
+				from_name: 'conductor',
+				to: 'peer-codex',
+				to_name: 'codex-tests',
+				timestamp: '2026-12-15T12:00:00Z',
+				preview: 'Run integration tests',
+				body: 'Run integration tests',
+				status: 'woke'
+			}
+		];
+
+		const parsed = parsePeerSendStep(step, liveMessages, peers);
+		expect(parsed).not.toBeNull();
+		expect(parsed?.targetName).toBe('codex-tests');
+		expect(parsed?.targetThreadId).toBe('thr-retry-tests');
+		expect(parsed?.targetBranch).toBe('fix/retry-backoff');
+		expect(parsed?.status).toBe('woke');
+		expect(parsed?.statusLabel).toBe('Woke');
+		expect(peerReachLabel(peers[0].reach, peers[0].terminal)).toBe('Workspace');
+		expect(canSteerPeer(peers[0])).toBe(true);
+
+		const bcastStep = {
+			id: 'step-bcast-1',
+			kind: 'other' as const,
+			label: 'repose-agents: agent_send',
+			detail: JSON.stringify({ to: '@all', text: 'Schema frozen' }),
+			output: JSON.stringify({
+				msg_id: 'bcast-1',
+				to: '@all',
+				broadcast: true,
+				recipients: [
+					{ to: 'p1', to_name: 'ui-builder', state: 'delivered' },
+					{ to: 'p2', to_name: 'codex-tests', state: 'queued' }
+				]
+			}),
+			status: 'ok' as const
+		};
+		const parsedBcast = parsePeerSendStep(bcastStep, [], peers);
+		expect(parsedBcast?.isBroadcast).toBe(true);
+		expect(parsedBcast?.toAll).toBe(true);
+		expect(parsedBcast?.recipients).toHaveLength(2);
+	});
+
+	it('applies live delivery updates and groups 1-to-1 pair conversations cleanly', () => {
+		const peers: RelayPeerAgent[] = [
+			{
+				id: 'p-a',
+				agent: 'agy',
+				name: 'conductor',
+				terminal: 'workspace',
+				state: 'working',
+				reach: 'workspace',
+				can_send: true,
+				thread_id: 'thr-a'
+			},
+			{
+				id: 'p-b',
+				agent: 'codex',
+				name: 'codex-tests',
+				terminal: 'workspace',
+				state: 'idle',
+				reach: 'workspace',
+				can_send: true,
+				thread_id: 'thr-b'
+			}
+		];
+
+		const msgs: RelayMessage[] = [
+			{
+				id: 'm1',
+				from: 'p-a',
+				from_name: 'conductor',
+				to: 'p-b',
+				to_name: 'codex-tests',
+				timestamp: '2026-12-15T12:00:00Z',
+				preview: 'Run tests',
+				body: 'Run tests',
+				status: 'queued'
+			},
+			{
+				id: 'm2',
+				from: 'p-b',
+				from_name: 'codex-tests',
+				to: 'p-a',
+				to_name: 'conductor',
+				timestamp: '2026-12-15T12:01:00Z',
+				preview: 'All green',
+				body: 'All green',
+				reply_to: 'm1',
+				status: 'delivered'
+			},
+			{
+				id: 'b1',
+				broadcast_id: 'b1',
+				is_broadcast: true,
+				to_all: true,
+				from: 'p-a',
+				from_name: 'conductor',
+				to: '@all',
+				to_name: 'All peers (2)',
+				recipients: [
+					{ id: 'p-b', name: 'codex-tests', status: 'queued' },
+					{ id: 'p-c', name: 'claude-ops', status: 'queued' }
+				],
+				timestamp: '2026-12-15T12:02:00Z',
+				preview: 'Freeze schema',
+				status: 'queued'
+			}
+		];
+
+		// Updating one broadcast recipient while another stays queued keeps top-level status queued (P1-5).
+		const partial = applyRelayDeliveryUpdate(msgs, {
+			id: 'b1',
+			recipient_id: 'p-b',
+			status: 'delivered'
+		});
+		expect(partial[2].status).toBe('queued');
+		expect(partial[2].recipients?.[0].status).toBe('delivered');
+		expect(partial[2].recipients?.[1].status).toBe('queued');
+
+		const updated = applyRelayDeliveryUpdate(partial, {
+			id: 'b1',
+			recipient_id: 'p-c',
+			status: 'woke'
+		});
+		expect(updated[2].status).toBe('delivered');
+		expect(updated[2].recipients?.[1].status).toBe('woke');
+
+		const convs = buildCommsConversations(updated, peers, Date.parse('2026-12-15T12:05:00Z'));
+		expect(convs).toHaveLength(1);
+		expect(convs[0].messageCount).toBe(2);
+		expect(convs[0].hasWorkingPeer).toBe(true);
+		expect(convs[0].lastPreview).toBe('All green');
 	});
 });

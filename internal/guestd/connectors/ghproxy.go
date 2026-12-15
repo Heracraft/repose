@@ -222,7 +222,8 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 		target = r.URL.Host
 	}
 	host, port, err := net.SplitHostPort(target)
-	if err != nil || port != "443" || !allowedConnectHost(host) {
+	azureAllowed := connectors.ValidAzureProxyHost(host) && h.azureRelayPresent()
+	if err != nil || port != "443" || (!allowedConnectHost(host) && !azureAllowed) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -232,7 +233,11 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var inner http.Handler
+	var useAzureCA bool
 	switch {
+	case azureAllowed:
+		inner = h.serveAzureRelay(strings.ToLower(host))
+		useAzureCA = true
 	case connectors.GitHubRelayHost(host) && h.githubRelayPresent():
 		// A relayed GitHub grant (DECISIONS I-1982): every GitHub host
 		// git and gh use with a credential is answered by guestd.
@@ -241,7 +246,18 @@ func (h *Handler) serveConnect(w http.ResponseWriter, r *http.Request) {
 		inner = http.HandlerFunc(h.serveGitHubAPI)
 	}
 	if inner != nil {
-		_, leaf, err := h.ghProxy.ensure(h.now())
+		var leaf tls.Certificate
+		var err error
+		if useAzureCA {
+			var caPEM []byte
+			var rotated bool
+			leaf, caPEM, rotated, err = h.azProxy.leafFor(strings.ToLower(host), h.now())
+			if err == nil && rotated {
+				h.writeAzureProxyCA(caPEM)
+			}
+		} else {
+			_, leaf, err = h.ghProxy.ensure(h.now())
+		}
 		if err != nil {
 			http.Error(w, "proxy unavailable", http.StatusInternalServerError)
 			return

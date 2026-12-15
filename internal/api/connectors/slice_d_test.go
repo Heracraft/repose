@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 
 	"github.com/heracraft/repose/internal/api/connectors"
@@ -371,6 +370,9 @@ func TestCloudflareMintOnProxyRevoke(t *testing.T) {
 // the env WorkloadIdentityCredential reads.
 func TestAzureCredentialPerScopeFakeEntra(t *testing.T) {
 	e := newDEnv(t)
+	e.exec("insert into base_versions (version, nix_rev, released_at) values ('2026.12.15', 'a', $1)", e.now().Add(-time.Hour))
+	e.exec("update projects set base_version = '2026.12.15' where id = $1", e.proj)
+	defer connectors.SetAzureRelayMinBase("2026.12.15")()
 	viewer, editor := "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
 	v, err := e.svc.Connect(e.ctx, e.user, connectors.ConnectInput{Kind: "azure", Inputs: map[string]string{
 		"tenant_id": "AAAAAAAA-0000-0000-0000-000000000000", "viewer_client_id": viewer, "editor_client_id": editor}})
@@ -409,12 +411,12 @@ func TestAzureCredentialPerScopeFakeEntra(t *testing.T) {
 	// The viewer's token against the editor's identity, and its own.
 	cross := &connectors.HTTPEntra{Authority: e.entra.URL()}
 	tok := e.issuerToken(cn.FederationSub(v.ID, "viewer"), cn.AzureAudience)
-	err = cross.Exchange(e.ctx, v.Inputs["tenant_id"], editor, tok)
+	_, err = cross.Exchange(e.ctx, v.Inputs["tenant_id"], editor, tok)
 	var ee *connectors.EntraError
 	if !errorsAsEntra(err, &ee) || ee.AADSTS != "AADSTS700213" {
 		t.Fatalf("viewer token at the editor identity: %v", err)
 	}
-	if err := cross.Exchange(e.ctx, v.Inputs["tenant_id"], viewer, tok); err != nil {
+	if _, err := cross.Exchange(e.ctx, v.Inputs["tenant_id"], viewer, tok); err != nil {
 		t.Fatalf("viewer token at its own identity: %v", err)
 	}
 	t.Logf("fake Entra calls: %+v", e.entra.Calls())
@@ -424,15 +426,21 @@ func TestAzureCredentialPerScopeFakeEntra(t *testing.T) {
 	}
 	d := e.delivery("azure")
 	ev := envOf(d)
-	if d.Grant != "live" || ev["AZURE_CLIENT_ID"] != editor || ev["AZURE_TENANT_ID"] != v.Inputs["tenant_id"] || ev["AZURE_FEDERATED_TOKEN_FILE"] != "/run/repose/connectors/azure/token" {
+	if d.Grant != "live" || len(d.Sealed) == 0 || len(d.Files) != 0 ||
+		ev["AZURE_CLIENT_ID"] != editor || ev["AZURE_TENANT_ID"] != v.Inputs["tenant_id"] ||
+		ev["IDENTITY_ENDPOINT"] != "http://127.0.0.1:9228/azure/msi/token" ||
+		ev["IDENTITY_HEADER"] != cn.Placeholder {
 		t.Fatalf("delivery %+v env %v", d, ev)
 	}
-	claims := jwt.MapClaims{}
-	if _, _, err := jwt.NewParser().ParseUnverified(file(d, "token"), claims); err != nil || claims["sub"] != cn.FederationSub(v.ID, "editor") || claims["aud"] != cn.AzureAudience {
-		t.Fatalf("token claims %v %v", claims, err)
+	if _, hasTok := ev["AZURE_FEDERATED_TOKEN_FILE"]; hasTok {
+		t.Fatalf("azure delivery must not expose federation token file: %v", ev)
 	}
-	if err := cross.Exchange(e.ctx, v.Inputs["tenant_id"], editor, file(d, "token")); err != nil {
-		t.Fatalf("pushed editor token at the editor identity: %v", err)
+	c, err := e.proxy.OpenChild(d.Sealed)
+	if err != nil || c.Upstream != cn.AzureARMOrigin || c.Azure == nil || !strings.HasPrefix(c.Azure.Token, "eyFAKE-") || c.Azure.Scope != "" {
+		t.Fatalf("sealed azure child: %+v (%v)", c, err)
+	}
+	if strings.Contains(d.String(), c.Azure.Token) {
+		t.Fatal("entra access token leaked into delivery")
 	}
 }
 

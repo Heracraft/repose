@@ -131,10 +131,16 @@ var CloudflarePolicies = map[string][]CloudflarePermission{
 // cloudflareProducts are what a narrow Cloudflare scope names (DECISIONS
 // I-1912). A Cloudflare token reaches a whole account for all of them but
 // DNS, which a token may hold on named zones, so only dns takes a
-// resource: dns:edit:example.com.
+// resource: dns:edit:example.com. Data stores (kv, d1, r2) are marked
+// SensitiveRead so --auto-read never auto-approves reading stored values or
+// objects (DECISIONS I-2344).
 var cloudflareProducts = map[string]NarrowProduct{
-	"workers": {}, "pages": {}, "kv": {}, "d1": {}, "r2": {},
-	"dns": {Resource: "zone", ResourceRe: zoneRe, Fold: true},
+	"workers": {},
+	"pages":   {},
+	"kv":      {SensitiveRead: true},
+	"d1":      {SensitiveRead: true},
+	"r2":      {SensitiveRead: true},
+	"dns":     {Resource: "zone", ResourceRe: zoneRe, Fold: true},
 }
 
 // CloudflareProductPerms are each product's read and edit permissions;

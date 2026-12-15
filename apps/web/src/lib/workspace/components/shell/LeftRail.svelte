@@ -116,6 +116,15 @@
 		saveSidebarOrgState(next);
 	}
 
+	let lastSidebarOrgNonce = 0;
+	$effect(() => {
+		const nonce = workspaceStore.sidebarOrgNonce;
+		if (nonce !== lastSidebarOrgNonce) {
+			lastSidebarOrgNonce = nonce;
+			orgState = loadSidebarOrgState();
+		}
+	});
+
 	let activeThreadKey = $derived(
 		workspaceStore.draftNewThread || !workspaceStore.activeThreadId || !workspaceStore.activeMachineSlug
 			? undefined
@@ -258,13 +267,15 @@
 		if (apr.kind === 'secret') {
 			return apr.connector ? `Secret ${apr.connector}` : 'Secret requested';
 		}
-		if (apr.kind === 'question') {
+		if (apr.kind === 'question' || apr.kind === 'questionnaire') {
 			if (apr.agent) {
 				return apr.window && apr.window !== apr.agent
 					? `${apr.agent} asks · ${apr.window}`
 					: `${apr.agent} asks`;
 			}
-			return 'Question';
+			return apr.kind === 'questionnaire' && (apr.questions?.length ?? 0) > 1
+				? 'Questions'
+				: 'Question';
 		}
 		return apr.command || apr.reason || 'Approval needed';
 	}
@@ -273,8 +284,9 @@
 		const apr = workspaceStore.allPendingApprovals.find(
 			(a) => a.thread_id === t.id && a.machine === t.machine && a.status === 'pending'
 		);
-		if (apr?.kind === 'question') {
-			return apr.reason || (apr.agent ? `${apr.agent} asks` : 'Question');
+		if (apr?.kind === 'question' || apr?.kind === 'questionnaire') {
+			const firstPrompt = apr.questions?.[0]?.question;
+			return firstPrompt || apr.reason || (apr.agent ? `${apr.agent} asks` : 'Question');
 		}
 		if (apr?.kind === 'secret') {
 			return apr.connector ? `Secret ${apr.connector}` : 'Secret requested';
@@ -1009,6 +1021,23 @@
 		onSelect?.();
 	}
 
+	function handleNewThreadInGroup(group: ThreadGroup, groupThreads: ThreadSummary[]): void {
+		closeMenus();
+		clearHoverCard();
+		if (group.collapsed) {
+			commitOrg(setGroupCollapsed(orgState, group.id, false));
+		}
+		const targetMachine =
+			groupThreads.find((t) => workspaceStore.machines.some((m) => m.slug === t.machine))?.machine ||
+			workspaceStore.activeMachineSlug ||
+			workspaceStore.machines[0]?.slug;
+		if (targetMachine) {
+			workspaceStore.setMachineCollapsed(targetMachine, false);
+		}
+		workspaceStore.startDraftThread(targetMachine, { groupId: group.id });
+		onSelect?.();
+	}
+
 	function handleInspectMachine(slug: string): void {
 		closeMenus();
 		void workspaceStore.selectMachine(slug).then(() => {
@@ -1178,7 +1207,7 @@
 )}
 	{@const key = threadKeyOf(thread)}
 	{@const navId = `thread:${key}`}
-	{@const active = activeThreadKey === key}
+	{@const active = workspaceStore.canvasMode !== 'comms' && activeThreadKey === key}
 	{@const isRestingThread = workspaceStore.isThreadCachedResting(thread)}
 	{@const status = resolveThreadStatus(thread, statusCtx)}
 	{@const isMenuOpen = openThreadMenu === key}
@@ -1960,6 +1989,35 @@
 		</div>
 	{/if}
 
+	<div class="rail-comms-wrap">
+		<button
+			type="button"
+			class="rail-comms-btn ws-interactive"
+			class:is-active={workspaceStore.canvasMode === 'comms'}
+			aria-pressed={workspaceStore.canvasMode === 'comms'}
+			onclick={() => {
+				closeMenus();
+				clearHoverCard();
+				workspaceStore.openComms();
+				onSelect?.();
+			}}
+		>
+			<span class="rail-comms-icon" aria-hidden="true">
+				<Icons name="message" size={13} />
+			</span>
+			<span class="rail-comms-label">Agent Comms</span>
+			{#if workspaceStore.relayUnreadCount > 0}
+				<span class="rail-comms-badge is-unread ws-tabular">
+					{workspaceStore.relayUnreadCount}
+				</span>
+			{:else if (workspaceStore.relayData?.peers.length ?? 0) > 0}
+				<span class="rail-comms-badge ws-tabular">
+					{workspaceStore.relayData?.peers.length}
+				</span>
+			{/if}
+		</button>
+	</div>
+
 	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<div
 		class="rail-body ws-scroll"
@@ -2188,6 +2246,18 @@
 										<button
 											type="button"
 											class="rail-micro-btn ws-interactive"
+											title={`New thread in ${sec.group.name}`}
+											aria-label={`New thread in ${sec.group.name}`}
+											onclick={(e) => {
+												e.stopPropagation();
+												handleNewThreadInGroup(sec.group, sec.threads);
+											}}
+										>
+											<Icons name="plus" size={12} />
+										</button>
+										<button
+											type="button"
+											class="rail-micro-btn ws-interactive"
 											title={`${sec.group.name} actions`}
 											aria-label={`${sec.group.name} actions`}
 											aria-haspopup="menu"
@@ -2212,6 +2282,15 @@
 												onclick={(e) => e.stopPropagation()}
 												onkeydown={(e) => e.stopPropagation()}
 											>
+												<button
+													type="button"
+													role="menuitem"
+													class="rail-pop-item ws-interactive"
+													onclick={() => handleNewThreadInGroup(sec.group, sec.threads)}
+												>
+													<Icons name="plus" size={12} />
+													<span>New thread</span>
+												</button>
 												<button
 													type="button"
 													role="menuitem"
@@ -3626,5 +3705,79 @@
 		font-weight: 500;
 		text-decoration: none;
 		white-space: nowrap;
+	}
+
+	.rail-comms-wrap {
+		padding: 4px 8px 6px;
+		border-bottom: 1px solid var(--ws-border-soft);
+	}
+
+	.rail-comms-btn {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		height: 30px;
+		padding: 0 8px;
+		border: 0;
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+		text-align: left;
+	}
+
+	.rail-comms-btn.is-active {
+		background: var(--ws-active-rail);
+		color: var(--ws-ink);
+	}
+
+	@media (hover: hover) and (pointer: fine) {
+		.rail-comms-btn:hover {
+			background: var(--ws-hover-rail);
+			color: var(--ws-ink);
+		}
+	}
+
+	.rail-comms-icon {
+		display: inline-flex;
+		align-items: center;
+		color: var(--ws-ink-3);
+		flex: none;
+	}
+
+	.rail-comms-btn.is-active .rail-comms-icon {
+		color: var(--ws-ink);
+	}
+
+	.rail-comms-label {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.rail-comms-badge {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-width: 18px;
+		height: 18px;
+		padding: 0 5px;
+		border-radius: 999px;
+		background: var(--hk-surface-2);
+		color: var(--ws-ink-2);
+		font-size: 11px;
+		font-weight: 500;
+		flex: none;
+	}
+
+	.rail-comms-badge.is-unread {
+		background: var(--ws-invert-bg);
+		color: var(--ws-invert-ink);
 	}
 </style>

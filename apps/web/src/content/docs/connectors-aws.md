@@ -26,11 +26,31 @@ order: 14.225
 
 ## Scopes
 
-`viewer` and `editor`. A `viewer` grant can't use the `editor` role.
+`viewer` (`ReadOnlyAccess`) and `editor` (`PowerUserAccess`). A `viewer` grant cannot use the `editor` role.
 
-An agent can ask for less: `read` or `edit` of `s3`, `lambda`, `logs`, `dynamodb`, `sqs`, `ecr`, `cloudwatch` or `amplify`, on every resource or one, like `s3:edit:my-bucket/uploads` or `lambda:read:deploy-fn`. The grant then holds only those actions.
+An agent can ask for a narrow scope instead of a preset: comma-joined `service:read[:resource]` or `service:edit[:resource]` parts, like `s3:edit:my-bucket/uploads`, `lambda:read:deploy-fn`, or `ec2:read,pricing:read`. Repose attaches a session policy to the assumed role so the grant holds only those actions.
 
-`amplify` covers Amplify Hosting (`aws amplify`), which deploys static sites by upload. Only `amplify:edit` on every app can create an app. The new Amplify (`aws amplifygen3`) needs IAM to create one, which no AWS grant holds. When you add a domain, Amplify lists your Route 53 zones with the grant.
+| Category | Services (`read` and `edit`) | Read-only services (`read` only) |
+| --- | --- | --- |
+| Compute and containers | `ec2`, `ecs`, `eks`, `ecr`, `lambda`, `autoscaling`, `batch` | |
+| Storage | `s3`, `efs`, `backup` | |
+| Databases and analytics | `dynamodb`, `rds`, `elasticache`, `opensearch`, `athena`, `glue` | |
+| Networking, DNS and edge | `elb`, `route53`, `cloudfront`, `apigateway`, `acm`, `waf` | |
+| Messaging, events and workflow | `sqs`, `sns`, `events`, `scheduler`, `stepfunctions`, `ses`, `kinesis` | |
+| Observability | `logs`, `cloudwatch`, `xray` | |
+| Security, secrets and config | `secretsmanager`, `ssm`, `kms` | `iam`, `accessanalyzer`, `organizations`, `account` |
+| IaC and DevOps | `amplify`, `cloudformation`, `codebuild`, `codepipeline` | |
+| Billing, pricing and quotas | `budgets`, `quotas` | `pricing`, `ce`, `savingsplans`, `support` |
+| AI and ML | `bedrock` | |
+
+Run `repose-mcp status --json` on a machine to see each service's optional resource format.
+
+- `secretsmanager:read` inspects secret metadata under `ReadOnlyAccess`; `secretsmanager:edit` reads and updates secret values under `PowerUserAccess` and omits `DeleteSecret`.
+- `ssm` covers Parameter Store (`GetParameter*`, `PutParameter`, `DeleteParameter*`) and excludes `SendCommand` and `StartSession`.
+- `kms:read` inspects key metadata; `kms:edit` adds cryptographic operations and omits `ScheduleKeyDeletion` and `PutKeyPolicy`.
+- `iam:read`, `organizations:read`, and `account:read` ride on the `viewer` role (`ReadOnlyAccess`). Because `PowerUserAccess` excludes those three services, you cannot combine them with `edit` parts in one grant.
+- `amplify` covers Amplify Hosting (`aws amplify`), which deploys static sites by upload. Only `amplify:edit` on every app can create an app. The new Amplify (`aws amplifygen3`) needs IAM to create one, which no AWS grant holds. When you add a domain, Amplify lists your Route 53 zones with the grant.
+- AWS caps inline session policies at 2,048 characters. If combining a new ask with a live grant passes that limit, revoke the live grant first or ask for fewer services.
 
 ## What the agents see
 

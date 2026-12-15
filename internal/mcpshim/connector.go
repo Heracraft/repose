@@ -79,13 +79,17 @@ type cshim struct {
 	tools       []json.RawMessage
 	cacheInit   json.RawMessage
 	cacheVer    string
-	sess        session
-	sessLocal   bool // sess is a local server, whose credential errors are rewritten
-	starting    bool
-	held        [][]byte
-	pending     map[string]string
-	sentAt      map[string]time.Time // when each pending call left, for the last-failure match
-	lastSig     string               // cacheSig when the cache was last loaded
+	sess         session
+	sessLocal    bool   // sess is a local server, whose credential errors are rewritten
+	sessGrantSig string // grantSig when sess was opened (DECISIONS I-2337)
+	fileInfo     os.FileInfo
+	starting     bool
+	held         [][]byte
+	pending      map[string]string
+	pendingSess  map[string]session
+	sentAt       map[string]time.Time // when each pending call left, for the last-failure match
+	draining     map[session]struct{} // detached stale sessions finishing in-flight calls
+	lastSig      string               // cacheSig when the cache was last loaded
 	seq         int
 	failText    string       // why the last start or session failed; "" lets the poll start the server
 	title       atomic.Value // the upstream host or provider title, a string
@@ -108,7 +112,8 @@ func ServeConnector(name string, stdin io.Reader, stdout, stderr io.Writer) int 
 
 func serveConnector(p mcpreg.Paths, file, base, name string, stdin io.Reader, stdout, stderr io.Writer) int {
 	s := &cshim{name: name, paths: p, file: file, dir: filepath.Dir(file), base: base, stderr: stderr, out: stdout,
-		pending: map[string]string{}, sentAt: map[string]time.Time{}, quit: make(chan struct{}), wake: make(chan struct{}, 1)}
+		pending: map[string]string{}, pendingSess: map[string]session{}, sentAt: map[string]time.Time{},
+		draining: map[session]struct{}{}, quit: make(chan struct{}), wake: make(chan struct{}, 1)}
 	s.reload()
 	s.mu.Lock()
 	s.loadCache()
@@ -130,10 +135,18 @@ func serveConnector(p mcpreg.Paths, file, base, name string, stdin io.Reader, st
 	close(s.quit)
 	<-watched
 	s.mu.Lock()
-	sess := s.sess
-	s.sess = nil
+	var toClose []session
+	if s.sess != nil {
+		toClose = append(toClose, s.sess)
+		s.sess = nil
+		s.sessGrantSig = ""
+	}
+	for ds := range s.draining {
+		toClose = append(toClose, ds)
+		delete(s.draining, ds)
+	}
 	s.mu.Unlock()
-	if sess != nil {
+	for _, sess := range toClose {
 		sess.close()
 	}
 	return 0
@@ -189,15 +202,32 @@ func (s *cshim) cacheSig() string {
 	return string(s.entry.Kind) + "|" + string(s.entry.Transport) + "|" + string(b)
 }
 
-// reload reads the connector's entry from the file.
+// grantSigLocked identifies the live grant instance (state, scope, expiry)
+// so a grant replacement, widening, or narrowing invalidates any cached MCP
+// session bound to the previous credentials (DECISIONS I-2337). Called with
+// mu held.
+func (s *cshim) grantSigLocked() string {
+	return s.entry.Grant + "|" + s.entry.Scope + "|" + s.entry.GrantExpires
+}
+
+// reload reads the connector's entry from the file. Opening the file once and
+// calling f.Stat before io.ReadAll keeps fileInfo matched to the exact inode
+// and bytes read (no Stat/ReadFile TOCTOU).
 func (s *cshim) reload() {
+	var fi os.FileInfo
 	var gf connectors.GuestFile
-	b, err := os.ReadFile(s.file)
 	e, ok := connectors.GuestEntry{}, false
-	if err == nil && json.Unmarshal(b, &gf) == nil {
-		e, ok = gf.Connectors[s.name]
+	if f, err := os.Open(s.file); err == nil {
+		if st, serr := f.Stat(); serr == nil {
+			fi = st
+		}
+		if b, rerr := io.ReadAll(f); rerr == nil && json.Unmarshal(b, &gf) == nil {
+			e, ok = gf.Connectors[s.name]
+		}
+		_ = f.Close()
 	}
 	s.mu.Lock()
+	s.fileInfo = fi
 	s.entry, s.have = e, ok
 	s.entrySnap.Store(e.Clone())
 	if u, err := url.Parse(e.UpstreamMCP); err == nil && u.Hostname() != "" {
@@ -209,6 +239,74 @@ func (s *cshim) reload() {
 		s.everLive = true
 	}
 	s.mu.Unlock()
+}
+
+// reloadIfChanged calls reload when mcp.json's inode, mtime, or size changed
+// (one cheap stat on tmpfs), so atomic renames replacing same-length scopes
+// (like viewer -> editor within one clock tick) are detected immediately
+// without waiting for connPoll (DECISIONS I-2337).
+func (s *cshim) reloadIfChanged() {
+	st, err := os.Stat(s.file)
+	if err != nil {
+		s.reload()
+		return
+	}
+	s.mu.Lock()
+	same := s.fileInfo != nil && os.SameFile(s.fileInfo, st) && st.ModTime().Equal(s.fileInfo.ModTime()) && st.Size() == s.fileInfo.Size()
+	s.mu.Unlock()
+	if !same {
+		s.reload()
+	}
+}
+
+// hasPendingForLocked reports whether any in-flight request belongs to sess.
+// Called with mu held.
+func (s *cshim) hasPendingForLocked(sess session) bool {
+	for _, owner := range s.pendingSess {
+		if owner == sess {
+			return true
+		}
+	}
+	return false
+}
+
+// detachStaleLocked clears s.sess when its grant signature changed. If sess
+// has no pending requests, it is returned for immediate async close; else it
+// moves into s.draining so it closes as soon as its last pending request
+// finishes (or on shim shutdown). Called with mu held.
+func (s *cshim) detachStaleLocked() session {
+	sess := s.sess
+	if sess == nil {
+		return nil
+	}
+	s.sess = nil
+	s.sessGrantSig = ""
+	if !s.hasPendingForLocked(sess) {
+		return sess
+	}
+	s.draining[sess] = struct{}{}
+	return nil
+}
+
+// finishPendingLocked removes id from the pending tables and returns any
+// draining session whose last pending call just finished. Called with mu held.
+func (s *cshim) finishPendingLocked(id string) (method string, sent time.Time, ok bool, closeSess session) {
+	method, ok = s.pending[id]
+	if !ok {
+		return "", time.Time{}, false, nil
+	}
+	sent = s.sentAt[id]
+	owner := s.pendingSess[id]
+	delete(s.pending, id)
+	delete(s.pendingSess, id)
+	delete(s.sentAt, id)
+	if owner != nil {
+		if _, d := s.draining[owner]; d && !s.hasPendingForLocked(owner) {
+			delete(s.draining, owner)
+			closeSess = owner
+		}
+	}
+	return method, sent, true, closeSess
 }
 
 // usableLocked is "" when a call may go through now, else the §8.3 code
@@ -353,32 +451,60 @@ func (s *cshim) fromAgent(line []byte) {
 		s.poke()
 		return
 	}
+	s.reloadIfChanged()
+	var staleClose session
 	s.mu.Lock()
 	if sess := s.sess; sess != nil {
-		if m.request() {
-			s.pending[string(m.ID)] = m.Method
-			s.sentAt[string(m.ID)] = time.Now()
+		if code := s.usableLocked(); code != "" {
+			s.mu.Unlock()
+			s.down(sess, s.text(code))
+			s.answerLocally(m, s.text(code))
+			return
 		}
-		s.mu.Unlock()
-		if err := sess.send(line); err != nil {
-			s.down(sess, s.text(connectors.ErrUpstreamUnreachable))
+		if s.grantSigLocked() != s.sessGrantSig {
+			// The grant was replaced (widened, narrowed, or renewed with new
+			// credentials): detach the stale session under the same lock so no
+			// concurrent start/down interleaves before this call opens a fresh
+			// MCP session under the new grant (DECISIONS I-2337).
+			staleClose = s.detachStaleLocked()
+		} else {
+			if m.request() {
+				id := string(m.ID)
+				s.pending[id] = m.Method
+				s.pendingSess[id] = sess
+				s.sentAt[id] = time.Now()
+			}
+			s.mu.Unlock()
+			if err := sess.send(line); err != nil {
+				s.down(sess, s.text(connectors.ErrUpstreamUnreachable))
+			}
+			return
 		}
-		return
 	}
 	if fromCache[m.Method] || !m.request() {
 		s.mu.Unlock()
+		if staleClose != nil {
+			go staleClose.close()
+		}
 		s.answerLocally(m, "")
 		return
 	}
 	if s.starting {
 		s.held = append(s.held, append([]byte{}, line...))
 		s.mu.Unlock()
+		if staleClose != nil {
+			go staleClose.close()
+		}
 		return
 	}
 	if s.usableLocked() != "" {
 		// A grant pushed in the last second: read the file now rather than
 		// at the next poll.
 		s.mu.Unlock()
+		if staleClose != nil {
+			go staleClose.close()
+			staleClose = nil
+		}
 		s.reload()
 		s.mu.Lock()
 		if s.sess != nil || s.starting {
@@ -389,12 +515,18 @@ func (s *cshim) fromAgent(line []byte) {
 	}
 	if code := s.usableLocked(); code != "" {
 		s.mu.Unlock()
+		if staleClose != nil {
+			go staleClose.close()
+		}
 		s.answerLocally(m, s.text(code))
 		return
 	}
 	s.held = append(s.held, append([]byte{}, line...))
 	s.starting = true
 	s.mu.Unlock()
+	if staleClose != nil {
+		go staleClose.close()
+	}
 	go s.start()
 }
 
@@ -508,6 +640,17 @@ func (s *cshim) watch() {
 		}
 		code := s.usableLocked()
 		sess := s.sess
+		var staleSess session
+		if code == "" && sess != nil && s.grantSigLocked() != s.sessGrantSig {
+			staleSess = s.detachStaleLocked()
+			sess = nil
+		}
+		var drainDown []session
+		if code != "" && len(s.draining) > 0 {
+			for ds := range s.draining {
+				drainDown = append(drainDown, ds)
+			}
+		}
 		// After a failed start the next call starts it again, not the
 		// poll: a refused role would otherwise call STS every second.
 		startLocal := code == "" && sess == nil && !s.starting && s.initialized && s.local() != nil && s.failText == ""
@@ -515,12 +658,20 @@ func (s *cshim) watch() {
 			s.starting = true
 		}
 		s.mu.Unlock()
+		if staleSess != nil {
+			go staleSess.close()
+		}
 		if changed {
 			s.toAgent(notification("notifications/tools/list_changed"))
 		}
 		switch {
-		case code != "" && sess != nil:
-			s.down(sess, s.text(code))
+		case code != "":
+			if sess != nil {
+				s.down(sess, s.text(code))
+			}
+			for _, ds := range drainDown {
+				s.down(ds, s.text(code))
+			}
 		case startLocal:
 			go s.start()
 		}
@@ -530,6 +681,9 @@ func (s *cshim) watch() {
 // start opens a session, then sends the held calls over it, or answers
 // them with why it failed.
 func (s *cshim) start() {
+	s.mu.Lock()
+	grantSig := s.grantSigLocked()
+	s.mu.Unlock()
 	var sess session
 	var err error
 	if l := s.localSpec(); l != nil {
@@ -564,14 +718,17 @@ func (s *cshim) start() {
 	}
 	s.sess = sess
 	_, s.sessLocal = sess.(*localSession)
+	s.sessGrantSig = grantSig
 	held := s.held
 	s.held = nil
 	s.starting = false
 	s.failText = ""
 	for _, line := range held {
 		if m, ok := parse(line); ok && m.request() {
-			s.pending[string(m.ID)] = m.Method
-			s.sentAt[string(m.ID)] = time.Now()
+			id := string(m.ID)
+			s.pending[id] = m.Method
+			s.pendingSess[id] = sess
+			s.sentAt[id] = time.Now()
 		}
 	}
 	s.mu.Unlock()
@@ -597,13 +754,26 @@ func (s *cshim) localSpec() *connectors.Local {
 func (s *cshim) down(sess session, text string) {
 	sess.close()
 	s.mu.Lock()
-	if s.sess != sess {
+	active := s.sess == sess
+	_, draining := s.draining[sess]
+	if !active && !draining {
 		s.mu.Unlock()
 		return
 	}
-	s.sess = nil
-	pending := s.pending
-	s.pending = map[string]string{}
+	if active {
+		s.sess = nil
+		s.sessGrantSig = ""
+	}
+	delete(s.draining, sess)
+	pending := map[string]string{}
+	for id, owner := range s.pendingSess {
+		if owner == sess {
+			pending[id] = s.pending[id]
+			delete(s.pending, id)
+			delete(s.pendingSess, id)
+			delete(s.sentAt, id)
+		}
+	}
 	if code := s.usableLocked(); code != "" {
 		text = s.text(code)
 	}
@@ -627,10 +797,7 @@ func (s *cshim) fromServer(line []byte) {
 	}
 	if m.response() {
 		s.mu.Lock()
-		method, pending := s.pending[string(m.ID)]
-		sent := s.sentAt[string(m.ID)]
-		delete(s.pending, string(m.ID))
-		delete(s.sentAt, string(m.ID))
+		method, sent, pending, closeSess := s.finishPendingLocked(string(m.ID))
 		if pending && method == "tools/list" {
 			var tl struct {
 				Tools []json.RawMessage `json:"tools"`
@@ -640,6 +807,9 @@ func (s *cshim) fromServer(line []byte) {
 			}
 		}
 		s.mu.Unlock()
+		if closeSess != nil {
+			go closeSess.close()
+		}
 		if !pending {
 			return
 		}
@@ -930,17 +1100,34 @@ func (s *cshim) startLocal(spec *connectors.Local) (session, error) {
 	entry := s.entry
 	s.mu.Unlock()
 	if entry.EffectiveMethod() == connectors.MethodFederate {
-		// The grant's role, never the agent's own keys: botocore reads
-		// AWS_ACCESS_KEY_ID and a profile before web identity.
+		// The grant's role/identity, never the agent's own keys: botocore reads
+		// AWS_ACCESS_KEY_ID and a profile before web identity, and Azure SDKs
+		// check client secrets/certificates and proxy env before MSI.
 		envList = withoutEnv(envList, "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
 			"AWS_SECURITY_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
 			"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN")
+		if entry.Kind == connectors.KindAzure {
+			if entry.IsRelayed() {
+				envList = withoutEnv(envList, "AZURE_CLIENT_SECRET", "AZURE_CLIENT_CERTIFICATE_PATH",
+					"AZURE_FEDERATED_TOKEN_FILE", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+					"ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+					"npm_config_https_proxy", "npm_config_proxy", "SSL_CERT_FILE")
+			} else {
+				envList = withoutEnv(envList, "AZURE_CLIENT_SECRET", "AZURE_CLIENT_CERTIFICATE_PATH")
+			}
+		}
 	}
 	for k, v := range env {
 		envList = append(envList, k+"="+v)
 	}
-	for _, e := range spec.Env {
-		envList = append(envList, e.Name+"="+expandLocal(e.Value, s.name, s.dir, env))
+	if entry.Kind == connectors.KindAzure && !entry.IsRelayed() {
+		// Legacy federation token delivery while AzureRelayMinBase is off
+		// (DECISIONS I-2338): keep WorkloadIdentityCredential without proxy env.
+		envList = append(envList, "AZURE_TOKEN_CREDENTIALS=WorkloadIdentityCredential")
+	} else {
+		for _, e := range spec.Env {
+			envList = append(envList, e.Name+"="+expandLocal(e.Value, s.name, s.dir, env))
+		}
 	}
 	cmd.Env = envList
 	// A server's log may quote a request: it is read for stsSigns only,
@@ -1126,14 +1313,22 @@ func (h *httpSession) close() {
 
 // post sends one message and returns the messages that answer it.
 func (h *httpSession) post(ctx context.Context, line []byte, deliver func([]byte)) (int, error) {
+	status, _, err := h.postWith(ctx, line, deliver, false)
+	return status, err
+}
+
+// postWith sends one message; when omitSession is true (during renew's
+// initialize), it omits the old Mcp-Session-Id header and returns the new
+// response session ID without mutating h.id until the caller swaps it in.
+func (h *httpSession) postWith(ctx context.Context, line []byte, deliver func([]byte), omitSession bool) (int, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.url, bytes.NewReader(line))
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	h.mu.Lock()
-	if h.id != "" {
+	if !omitSession && h.id != "" {
 		req.Header.Set("Mcp-Session-Id", h.id)
 	}
 	if h.ver != "" {
@@ -1142,12 +1337,13 @@ func (h *httpSession) post(ctx context.Context, line []byte, deliver func([]byte
 	h.mu.Unlock()
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	defer resp.Body.Close() //nolint:errcheck // read to the end below
-	if id := resp.Header.Get("Mcp-Session-Id"); id != "" {
+	respID := resp.Header.Get("Mcp-Session-Id")
+	if !omitSession && respID != "" {
 		h.mu.Lock()
-		h.id = id
+		h.id = respID
 		h.mu.Unlock()
 	}
 	if resp.StatusCode >= 300 {
@@ -1157,9 +1353,9 @@ func (h *httpSession) post(ctx context.Context, line []byte, deliver func([]byte
 			Message string `json:"message"`
 		}
 		if json.Unmarshal(b, &e) == nil && e.Error != "" && e.Message != "" {
-			return resp.StatusCode, &guestError{code: e.Error, text: e.Message}
+			return resp.StatusCode, respID, &guestError{code: e.Error, text: e.Message}
 		}
-		return resp.StatusCode, fmt.Errorf("status %d", resp.StatusCode)
+		return resp.StatusCode, respID, &httpStatusError{status: resp.StatusCode, body: string(b)}
 	}
 	ct := resp.Header.Get("Content-Type")
 	switch {
@@ -1168,7 +1364,7 @@ func (h *httpSession) post(ctx context.Context, line []byte, deliver func([]byte
 	case strings.HasPrefix(ct, "application/json"):
 		b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		if err != nil {
-			return resp.StatusCode, err
+			return resp.StatusCode, respID, err
 		}
 		b = bytes.TrimSpace(b)
 		if len(b) > 0 && b[0] == '[' {
@@ -1182,13 +1378,36 @@ func (h *httpSession) post(ctx context.Context, line []byte, deliver func([]byte
 			deliver(b)
 		}
 	}
-	return resp.StatusCode, nil
+	return resp.StatusCode, respID, nil
 }
 
 // guestError is guestd's or the proxy's plain answer on the HTTP path.
 type guestError struct{ code, text string }
 
 func (e *guestError) Error() string { return e.text }
+
+// httpStatusError is a non-guestError HTTP >= 300 response from upstream.
+type httpStatusError struct {
+	status int
+	body   string
+}
+
+func (e *httpStatusError) Error() string { return fmt.Sprintf("status %d", e.status) }
+
+// isSessionBadRequest reports whether an HTTP 400 error came from an upstream
+// MCP server rejecting Mcp-Session-Id rather than a proxy/guestd guestError or
+// an application-level parameter validation error (DECISIONS I-2337).
+func isSessionBadRequest(status int, err error) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	var he *httpStatusError
+	if !errors.As(err, &he) {
+		return false
+	}
+	low := strings.ToLower(he.body)
+	return strings.Contains(low, "session") || strings.Contains(low, "mcp-session-id")
+}
 
 // readSSE delivers each event's data.
 func readSSE(r io.Reader, deliver func([]byte)) {
@@ -1216,6 +1435,12 @@ func readSSE(r io.Reader, deliver func([]byte)) {
 	flush()
 }
 
+func (h *httpSession) sessionID() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.id
+}
+
 // send posts one message from the agent; the answers come back through
 // fromServer, a guestd refusal as the §8.3 text.
 func (h *httpSession) send(line []byte) error {
@@ -1226,11 +1451,13 @@ func (h *httpSession) send(line []byte) error {
 	}
 	m, _ := parse(line)
 	go func() {
+		failedID := h.sessionID()
 		status, err := h.post(h.ctx, line, h.s.fromServer)
-		if err != nil && status == http.StatusNotFound && h.ctx.Err() == nil {
-			// The server forgot the session (a restart, an idle expiry):
-			// MCP's answer is a new one, and the call is sent again once.
-			if h.renew() == nil {
+		if err != nil && h.ctx.Err() == nil && (status == http.StatusNotFound || (failedID != "" && isSessionBadRequest(status, err))) {
+			// The server forgot the session (a restart, an idle expiry, or a
+			// credential/role change rejecting the old Mcp-Session-Id): open a
+			// fresh session and send the call again once (DECISIONS I-2337).
+			if h.renew(failedID) == nil {
 				status, err = h.post(h.ctx, line, h.s.fromServer)
 			}
 		}
@@ -1249,9 +1476,11 @@ func (h *httpSession) send(line []byte) error {
 			text = h.s.plain(ge)
 		}
 		h.s.mu.Lock()
-		method, pending := h.s.pending[string(m.ID)]
-		delete(h.s.pending, string(m.ID))
+		method, _, pending, closeSess := h.s.finishPendingLocked(string(m.ID))
 		h.s.mu.Unlock()
+		if closeSess != nil {
+			go closeSess.close()
+		}
 		if !pending {
 			return
 		}
@@ -1264,13 +1493,14 @@ func (h *httpSession) send(line []byte) error {
 	return nil
 }
 
-// renew opens a new session in place of one the server forgot.
-func (h *httpSession) renew() error {
+// renew opens a new session in place of failedID if another caller has not
+// already replaced it, keeping h.id intact until initialize succeeds.
+func (h *httpSession) renew(failedID string) error {
 	h.renewMu.Lock()
 	defer h.renewMu.Unlock()
-	h.mu.Lock()
-	h.id = ""
-	h.mu.Unlock()
+	if cur := h.sessionID(); cur != "" && cur != failedID {
+		return nil
+	}
 	h.s.mu.Lock()
 	params := h.s.initParams
 	h.s.mu.Unlock()
@@ -1281,13 +1511,17 @@ func (h *httpSession) renew() error {
 	ok := false
 	ctx, cancel := context.WithTimeout(h.ctx, 60*time.Second)
 	defer cancel()
-	if _, err := h.post(ctx, request(id, "initialize", params), func(b []byte) {
+	_, newID, err := h.postWith(ctx, request(id, "initialize", params), func(b []byte) {
 		if m, good := parse(b); good && m.response() && string(m.ID) == `"`+id+`"` && len(m.Result) > 0 {
 			ok = true
 		}
-	}); err != nil || !ok {
+	}, true)
+	if err != nil || !ok {
 		return errors.New("no new session")
 	}
+	h.mu.Lock()
+	h.id = newID
+	h.mu.Unlock()
 	_, _ = h.post(ctx, notification("notifications/initialized"), func([]byte) {})
 	return nil
 }

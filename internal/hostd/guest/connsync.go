@@ -87,7 +87,22 @@ func (m *Manager) writeConnectors(ctx context.Context, g *state.Guest, sess vsoc
 		return nil
 	}
 	send := m.sendable(g, set)
-	if err := sess.WriteConnectors(ctx, send); err != nil {
+	err := sess.WriteConnectors(ctx, send)
+	if err != nil {
+		if re, remote := vsockclient.IsRemote(err); remote && guestdLegacyProductCap(re) && anyProductsOver(send, connectors.LegacyMaxProducts) {
+			// An older I-2097 guestd caps products at 32: retry once with
+			// priority-trimmed products so the machine keeps working until
+			// its next base update (DECISIONS I-2337).
+			trimmed := trimConnectorSet(send, connectors.LegacyMaxProducts)
+			if err2 := sess.WriteConnectors(ctx, trimmed); err2 == nil {
+				m.log(g).Info("connectors written with legacy product cap", "event", "guest_connectors", "count", len(trimmed), "cap", connectors.LegacyMaxProducts)
+				err = nil
+			} else {
+				err = err2
+			}
+		}
+	}
+	if err != nil {
 		code := "unanswered"
 		re, remote := vsockclient.IsRemote(err)
 		if remote {
@@ -119,6 +134,35 @@ func (m *Manager) writeConnectors(ctx context.Context, g *state.Guest, sess vsoc
 // internal/guestd/dispatch.go since 2026-09-19).
 func guestdLacksConnectors(re *vsockrpc.RemoteError) bool {
 	return re.Code == "unimplemented" || (re.Code == CodeInvalidArgument && strings.Contains(re.Message, "does not know this request"))
+}
+
+// guestdLegacyProductCap reports whether an older I-2097 guestd refused the
+// batch solely because an entry carried more than 32 products (DECISIONS I-2337).
+func guestdLegacyProductCap(re *vsockrpc.RemoteError) bool {
+	return re.Code == CodeInvalidArgument && strings.Contains(re.Message, "more than 32 products")
+}
+
+func anyProductsOver(set []*hostdv1.ConnectorDelivery, limit int) bool {
+	for _, c := range set {
+		if len(c.GetProducts()) > limit {
+			return true
+		}
+	}
+	return false
+}
+
+func trimConnectorSet(set []*hostdv1.ConnectorDelivery, limit int) []*hostdv1.ConnectorDelivery {
+	out := make([]*hostdv1.ConnectorDelivery, len(set))
+	for i, c := range set {
+		if len(c.GetProducts()) > limit {
+			cp := proto.Clone(c).(*hostdv1.ConnectorDelivery)
+			connectors.TrimDeliveryProducts(cp, limit)
+			out[i] = cp
+		} else {
+			out[i] = c
+		}
+	}
+	return out
 }
 
 // connUnwritten records a write that failed and when to try again:

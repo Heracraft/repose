@@ -179,11 +179,34 @@ type TurnBlock struct {
 	StepID string `json:"step_id,omitempty"`
 }
 
+// PeerOrigin records structured provenance for a Workspace turn initiated by
+// another agent through the local agent relay (DECISIONS I-2340, I-2342).
+// Stored on Turn so the UI renders PeerMessageCard cleanly without scraping
+// protocol headers out of Prompt.
+type PeerOrigin struct {
+	FromID       string    `json:"from_id"`
+	FromName     string    `json:"from_name"`
+	FromLabel    string    `json:"from_label,omitempty"`
+	FromAgent    AgentKind `json:"from_agent,omitempty"`
+	FromThreadID string    `json:"from_thread_id,omitempty"`
+	FromBranch   string    `json:"from_branch,omitempty"`
+	MsgID        string    `json:"msg_id,omitempty"`
+	ReplyTo      string    `json:"reply_to,omitempty"`
+	BroadcastID  string    `json:"broadcast_id,omitempty"`
+	IsBroadcast  bool      `json:"is_broadcast,omitempty"`
+	ToAll        bool      `json:"to_all,omitempty"`
+	Recipients   []string  `json:"recipients,omitempty"`
+	IsWake       bool      `json:"is_wake,omitempty"`
+	WakeKind     string    `json:"wake_kind,omitempty"`
+	ReceivedAt   string    `json:"received_at,omitempty"`
+}
+
 type Turn struct {
 	ID            string           `json:"id"`
 	Index         int              `json:"index"`
 	Prompt        string           `json:"prompt"`
 	SystemNote    string           `json:"system_note,omitempty"`
+	PeerOrigin    *PeerOrigin      `json:"peer_origin,omitempty"`
 	CreatedAt     string           `json:"created_at"`
 	DurationMs    int64            `json:"duration_ms,omitempty"`
 	Steps         []ToolStep       `json:"steps"`
@@ -208,6 +231,7 @@ type QueuedMessage struct {
 	Mentions    []string        `json:"mentions,omitempty"`
 	Effort      EffortLevel     `json:"effort,omitempty"`
 	Attachments []AttachmentRef `json:"attachments,omitempty"`
+	PeerOrigin  *PeerOrigin     `json:"peer_origin,omitempty"`
 	CreatedAt   string          `json:"created_at"`
 }
 
@@ -244,28 +268,52 @@ type CompactMutationResponse struct {
 	PendingApprovals []PendingApproval `json:"pending_approvals"`
 }
 
+type QuestionOption struct {
+	Value       string `json:"value"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Recommended bool   `json:"recommended,omitempty"`
+}
+
+type QuestionItem struct {
+	ID          string           `json:"id"`
+	Header      string           `json:"header,omitempty"`
+	Question    string           `json:"question"`
+	MultiSelect bool             `json:"multi_select,omitempty"`
+	Options     []QuestionOption `json:"options,omitempty"`
+	AllowOther  bool             `json:"allow_other,omitempty"`
+	Required    bool             `json:"required,omitempty"`
+}
+
+type QuestionAnswer struct {
+	Selected  []string `json:"selected,omitempty"`
+	OtherText string   `json:"other_text,omitempty"`
+}
+
 type PendingApproval struct {
-	ID               string   `json:"id"`
-	Machine          string   `json:"machine"`
-	ThreadID         string   `json:"thread_id"`
-	Kind             string   `json:"kind"`
-	Connector        string   `json:"connector,omitempty"`
-	ProviderKind     string   `json:"provider_kind,omitempty"`
-	Scope            string   `json:"scope,omitempty"`
-	ScopeDescription string   `json:"scope_description,omitempty"`
-	DurationS        int      `json:"duration_s,omitempty"`
-	ToolName         string   `json:"tool_name,omitempty"`
-	ToolPattern      string   `json:"tool_pattern,omitempty"`
-	Command          string   `json:"command,omitempty"`
-	Options          []string `json:"options,omitempty"`
-	Agent            string   `json:"agent,omitempty"`
-	Window           string   `json:"window,omitempty"`
-	Answer           string   `json:"answer,omitempty"`
-	Reason           string   `json:"reason"`
-	ConfirmWebOnly   bool     `json:"confirm_web_only,omitempty"`
-	DecisionScope    string   `json:"decision_scope,omitempty"`
-	Status           string   `json:"status"`
-	CreatedAt        string   `json:"created_at"`
+	ID               string                    `json:"id"`
+	Machine          string                    `json:"machine"`
+	ThreadID         string                    `json:"thread_id"`
+	Kind             string                    `json:"kind"`
+	Connector        string                    `json:"connector,omitempty"`
+	ProviderKind     string                    `json:"provider_kind,omitempty"`
+	Scope            string                    `json:"scope,omitempty"`
+	ScopeDescription string                    `json:"scope_description,omitempty"`
+	DurationS        int                       `json:"duration_s,omitempty"`
+	ToolName         string                    `json:"tool_name,omitempty"`
+	ToolPattern      string                    `json:"tool_pattern,omitempty"`
+	Command          string                    `json:"command,omitempty"`
+	Options          []string                  `json:"options,omitempty"`
+	Questions        []QuestionItem            `json:"questions,omitempty"`
+	Answers          map[string]QuestionAnswer `json:"answers,omitempty"`
+	Agent            string                    `json:"agent,omitempty"`
+	Window           string                    `json:"window,omitempty"`
+	Answer           string                    `json:"answer,omitempty"`
+	Reason           string                    `json:"reason"`
+	ConfirmWebOnly   bool                      `json:"confirm_web_only,omitempty"`
+	DecisionScope    string                    `json:"decision_scope,omitempty"`
+	Status           string                    `json:"status"`
+	CreatedAt        string                    `json:"created_at"`
 }
 
 type ConnectorScope struct {
@@ -537,6 +585,7 @@ type SendMessageRequest struct {
 	Effort         EffortLevel     `json:"effort,omitempty"`
 	Mentions       []string        `json:"mentions,omitempty"`
 	Attachments    []AttachmentRef `json:"attachments,omitempty"`
+	PeerOrigin     *PeerOrigin     `json:"-"`
 	ApprovePlan    bool            `json:"approve_plan,omitempty"`
 	NextAccessMode AccessMode      `json:"next_access_mode,omitempty"`
 	FreshSession   bool            `json:"fresh_session,omitempty"`
@@ -618,13 +667,14 @@ type CreateTerminalRequest struct {
 }
 
 type ApprovalDecisionRequest struct {
-	Decision      string `json:"decision"`
-	AllowSession  bool   `json:"allow_session,omitempty"`
-	ApprovalScope string `json:"approval_scope,omitempty"`
-	DurationS     int    `json:"duration_s,omitempty"`
-	Scope         string `json:"scope,omitempty"`
-	Answer        string `json:"answer,omitempty"`
-	Kind          string `json:"kind,omitempty"`
+	Decision      string                    `json:"decision"`
+	AllowSession  bool                      `json:"allow_session,omitempty"`
+	ApprovalScope string                    `json:"approval_scope,omitempty"`
+	DurationS     int                       `json:"duration_s,omitempty"`
+	Scope         string                    `json:"scope,omitempty"`
+	Answer        string                    `json:"answer,omitempty"`
+	Answers       map[string]QuestionAnswer `json:"answers,omitempty"`
+	Kind          string                    `json:"kind,omitempty"`
 }
 
 type ApprovalDecisionResponse struct {

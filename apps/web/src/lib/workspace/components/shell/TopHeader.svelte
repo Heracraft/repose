@@ -8,6 +8,7 @@
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import Icons from './Icons.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
+	import SegmentedControl from './SegmentedControl.svelte';
 
 	let { compact = false }: { compact?: boolean } = $props();
 
@@ -102,8 +103,20 @@
 			0
 	);
 	let hasBrokenConnector = $derived(workspaceStore.brokenConnectorsCount > 0);
+	let commsActive = $derived(workspaceStore.canvasMode === 'comms');
+	let commsUnread = $derived(workspaceStore.relayUnreadCount);
+	let commsPeerCount = $derived(workspaceStore.relayData?.peers.length ?? 0);
+
+	function toggleCommsSurface(): void {
+		if (workspaceStore.canvasMode === 'comms') {
+			workspaceStore.closeComms();
+		} else {
+			workspaceStore.openComms();
+		}
+	}
 
 	let headerTitle = $derived.by(() => {
+		if (workspaceStore.canvasMode === 'comms') return 'Agent Comms';
 		if (isPreUpdate) return '';
 		if (!workspaceStore.initialized && !hasThreadTarget) return '';
 		if (isDraft) return 'New thread';
@@ -254,13 +267,57 @@
 		});
 	}
 
+	let mobilePreviewMode = $derived<'preview' | 'browser'>(
+		workspaceStore.inspectorMode === 'browser' ? 'browser' : 'preview'
+	);
+
+	function setMobilePreviewMode(mode: 'preview' | 'browser'): void {
+		if (mode === 'browser') {
+			workspaceStore.openBrowser();
+		} else {
+			workspaceStore.openInspector('preview');
+		}
+	}
+
+	let isSecondaryMachineTab = $derived(
+		mobileView === 'project' &&
+			(workspaceStore.machineInspectorTab === 'snapshots' ||
+				workspaceStore.machineInspectorTab === 'automations' ||
+				workspaceStore.machineInspectorTab === 'agents')
+	);
+
+	let secondaryMachineTitle = $derived(
+		workspaceStore.machineInspectorTab === 'snapshots'
+			? 'Snapshots'
+			: workspaceStore.machineInspectorTab === 'automations'
+				? 'Automations'
+				: workspaceStore.machineInspectorTab === 'agents'
+					? 'Agents'
+					: 'Machine'
+	);
+
 	let mobileDetailTitle = $derived(
 		mobileView === 'preview'
 			? 'Preview'
 			: mobileView === 'project'
-				? 'Machine'
+				? isSecondaryMachineTab
+					? secondaryMachineTitle
+					: 'Machine'
 				: headerTitle || machine?.slug || 'Workspace'
 	);
+
+	function handleMobileBack(): void {
+		if (isSecondaryMachineTab) {
+			workspaceStore.machineInspectorTab = 'overview';
+			workspaceStore.openInspector('machine');
+			return;
+		}
+		if (mobileView === 'chat' && commsActive) {
+			workspaceStore.closeComms();
+			return;
+		}
+		setMobileView(mobileView === 'chat' ? 'inbox' : 'chat');
+	}
 
 	let activeCheckoutPath = $derived(
 		thread?.worktree ||
@@ -331,6 +388,22 @@
 					<button
 						type="button"
 						class="mob-icon-btn ws-interactive"
+						aria-label={commsUnread > 0 ? `Open Agent Comms (${commsUnread} new)` : 'Open Agent Comms'}
+						title="Agent Comms"
+						onclick={() => {
+							menuOpen = false;
+							workspaceStore.projectSwitcherOpen = false;
+							workspaceStore.openComms();
+						}}
+					>
+						<Icons name="message" size={16} />
+						{#if commsUnread > 0}
+							<span class="mob-icon-dot mob-icon-dot--ok" aria-hidden="true"></span>
+						{/if}
+					</button>
+					<button
+						type="button"
+						class="mob-icon-btn ws-interactive"
 						aria-label="New thread"
 						onclick={() => {
 							menuOpen = false;
@@ -366,49 +439,89 @@
 			<button
 				type="button"
 				class="mob-back-btn ws-interactive"
-				aria-label={mobileView === 'chat' ? 'Back to Workspace inbox' : 'Back to chat'}
-				onclick={() => setMobileView(mobileView === 'chat' ? 'inbox' : 'chat')}
+				aria-label={isSecondaryMachineTab
+					? 'Back to Machine overview'
+					: mobileView === 'chat'
+						? commsActive
+							? 'Back to thread'
+							: 'Back to Workspace inbox'
+						: 'Back to chat'}
+				onclick={handleMobileBack}
 			>
 				<Icons name="chevron-left" size={18} />
 			</button>
 
-			<div class="mob-detail-center">
-				<h1 class="mob-detail-title" title={mobileDetailTitle}>{mobileDetailTitle}</h1>
-				{#if machine}
-					<button
-						type="button"
-						class="mob-machine-trigger ws-interactive"
-						class:is-frozen={isFrozen}
-						aria-haspopup="menu"
-						aria-expanded={workspaceStore.projectSwitcherOpen}
-						aria-label={`Switch machine (${machine.slug})`}
-						onclick={() => {
-							menuOpen = false;
-							workspaceStore.projectSwitcherOpen = !workspaceStore.projectSwitcherOpen;
-						}}
-					>
-						{#if isFrozen}
-							<span class="pill-ice"><Snowflake size={10} /></span>
-						{:else if isPaused}
-							<span class="ws-dot-paused"></span>
-						{:else if isStopped}
-							<span class="ws-dot-stopped"></span>
-						{:else if isError}
-							<span class="ws-dot-err"></span>
-						{:else if machine.state === 'running'}
-							<span class="ws-dot-ok"></span>
-						{:else if isMachineTransitional(machine)}
-							<span class="ws-arc-spinner"></span>
-						{/if}
-						<span class="mob-machine-slug ws-mono">{machine.slug}</span>
-						<span class="mob-machine-chev" aria-hidden="true">
-							<Icons name="chevron-down" size={10} />
-						</span>
-					</button>
-				{/if}
-			</div>
+			{#if mobileView === 'preview'}
+				<div class="mob-detail-center mob-detail-center--seg">
+					<SegmentedControl
+						options={[
+							{ value: 'preview', label: 'App', badge: portsCount > 0 ? portsCount : null },
+							{ value: 'browser', label: 'Browser' }
+						]}
+						value={mobilePreviewMode}
+						ariaLabel="Preview mode"
+						role="tablist"
+						size="sm"
+						equalWidth={true}
+						onchange={(mode) => setMobilePreviewMode(mode)}
+					/>
+				</div>
+			{:else}
+				<div class="mob-detail-center">
+					<h1 class="mob-detail-title" title={mobileDetailTitle}>{mobileDetailTitle}</h1>
+					{#if machine}
+						<button
+							type="button"
+							class="mob-machine-trigger ws-interactive"
+							class:is-frozen={isFrozen}
+							aria-haspopup="menu"
+							aria-expanded={workspaceStore.projectSwitcherOpen}
+							aria-label={`Switch machine (${machine.slug})`}
+							onclick={() => {
+								menuOpen = false;
+								workspaceStore.projectSwitcherOpen = !workspaceStore.projectSwitcherOpen;
+							}}
+						>
+							{#if isFrozen}
+								<span class="pill-ice"><Snowflake size={10} /></span>
+							{:else if isPaused}
+								<span class="ws-dot-paused"></span>
+							{:else if isStopped}
+								<span class="ws-dot-stopped"></span>
+							{:else if isError}
+								<span class="ws-dot-err"></span>
+							{:else if machine.state === 'running'}
+								<span class="ws-dot-ok"></span>
+							{:else if isMachineTransitional(machine)}
+								<span class="ws-arc-spinner"></span>
+							{/if}
+							<span class="mob-machine-slug ws-mono">{machine.slug}</span>
+							<span class="mob-machine-chev" aria-hidden="true">
+								<Icons name="chevron-down" size={10} />
+							</span>
+						</button>
+					{/if}
+				</div>
+			{/if}
 
 			<div class="mob-right">
+				{#if mobileView === 'chat'}
+					<button
+						type="button"
+						class="mob-icon-btn ws-interactive"
+						class:is-active={commsActive}
+						aria-pressed={commsActive}
+						aria-label={commsActive ? 'Close Agent Comms' : 'Open Agent Comms'}
+						title="Agent Comms"
+						onclick={toggleCommsSurface}
+					>
+						<Icons name="message" size={16} />
+						{#if commsUnread > 0 && !commsActive}
+							<span class="mob-icon-dot mob-icon-dot--ok" aria-hidden="true"></span>
+						{/if}
+					</button>
+				{/if}
+
 				{#if mobileView === 'chat' || mobileView === 'project'}
 					<button
 						type="button"
@@ -530,40 +643,23 @@
 				{/if}
 				{#if mobileView === 'inbox'}
 					<div class="mob-sheet-section-label">Organize</div>
-					<div class="mob-sheet-seg" role="group" aria-label="Organize threads">
-						<button
-							type="button"
-							class="mob-sheet-seg-btn ws-interactive"
-							class:is-active={workspaceStore.railGroupMode === 'machine'}
-							onclick={() => {
-								workspaceStore.railGroupMode = 'machine';
+					<div class="mob-sheet-seg-wrap">
+						<SegmentedControl
+							options={[
+								{ value: 'machine', label: 'Machine' },
+								{ value: 'groups', label: 'Groups' },
+								{ value: 'recent', label: 'Recent' }
+							]}
+							value={workspaceStore.railGroupMode}
+							ariaLabel="Organize threads"
+							role="group"
+							size="md"
+							fullWidth={true}
+							onchange={(mode) => {
+								workspaceStore.railGroupMode = mode;
 								closeMenu();
 							}}
-						>
-							Machine
-						</button>
-						<button
-							type="button"
-							class="mob-sheet-seg-btn ws-interactive"
-							class:is-active={workspaceStore.railGroupMode === 'groups'}
-							onclick={() => {
-								workspaceStore.railGroupMode = 'groups';
-								closeMenu();
-							}}
-						>
-							Groups
-						</button>
-						<button
-							type="button"
-							class="mob-sheet-seg-btn ws-interactive"
-							class:is-active={workspaceStore.railGroupMode === 'recent'}
-							onclick={() => {
-								workspaceStore.railGroupMode = 'recent';
-								closeMenu();
-							}}
-						>
-							Recent
-						</button>
+						/>
 					</div>
 					<div class="mob-sheet-div"></div>
 				{/if}
@@ -755,6 +851,27 @@
 					<span class="needs-count ws-tabular">{workspaceStore.needsYouCount}</span>
 				</button>
 			{/if}
+
+			<button
+				type="button"
+				class="comms-hdr-btn ws-interactive"
+				class:is-active={commsActive}
+				class:is-compact={previewCompact}
+				aria-pressed={commsActive}
+				aria-label={commsUnread > 0 ? `Comms (${commsUnread} unread)` : 'Comms'}
+				title="Agent Comms"
+				onclick={toggleCommsSurface}
+			>
+				<Icons name="message" size={13} />
+				{#if !previewCompact}
+					<span>Comms</span>
+				{/if}
+				{#if commsUnread > 0}
+					<span class="seg-badge ws-tabular">{commsUnread}</span>
+				{:else if commsPeerCount > 0}
+					<span class="seg-badge ws-tabular">{commsPeerCount}</span>
+				{/if}
+			</button>
 
 			<div class="inspector-seg" role="group" aria-label="Workspace panels">
 				<button
@@ -1159,10 +1276,42 @@
 		font-weight: 600;
 	}
 
+	.comms-hdr-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 28px;
+		box-sizing: border-box;
+		padding: 0 9px;
+		margin-right: 6px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: transparent;
+		color: var(--hk-text-2);
+		font: inherit;
+		font-size: var(--ws-text-sm);
+		font-weight: 500;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+	.comms-hdr-btn.is-active {
+		background: var(--ws-elevated-bg);
+		border-color: var(--ws-border-hover);
+		color: var(--hk-text);
+	}
+	@media (hover: hover) and (pointer: fine) {
+		.comms-hdr-btn:hover {
+			background: var(--hk-hover);
+			color: var(--hk-text);
+		}
+	}
+
 	.inspector-seg {
 		display: inline-flex;
 		align-items: center;
 		gap: 2px;
+		padding-left: 6px;
+		border-left: 1px solid var(--ws-border-soft);
 	}
 
 	.seg-item {
@@ -1479,6 +1628,10 @@
 		padding-left: 2px;
 		gap: 1px;
 	}
+	.mob-detail-center--seg {
+		align-items: center;
+		padding-left: 0;
+	}
 
 	.mob-detail-title {
 		margin: 0;
@@ -1671,31 +1824,7 @@
 		color: var(--ws-ink-3);
 	}
 
-	.mob-sheet-seg {
-		display: grid;
-		grid-template-columns: repeat(3, minmax(0, 1fr));
-		gap: 2px;
-		margin: 0 8px 4px;
-		padding: 3px;
-		border-radius: 9px;
-		background: var(--ws-seg-track-bg);
-	}
-
-	.mob-sheet-seg-btn {
-		height: 34px;
-		border: 0;
-		border-radius: 7px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-md);
-		font-weight: 500;
-		cursor: pointer;
-	}
-	.mob-sheet-seg-btn.is-active {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		font-weight: 600;
-		box-shadow: var(--ws-seg-shadow);
+	.mob-sheet-seg-wrap {
+		padding: 0 8px 4px;
 	}
 </style>

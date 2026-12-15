@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Definition is one kind, shaped like data so a template format can come
@@ -31,9 +32,21 @@ type Definition struct {
 	// NarrowCheck, when set, refuses a narrow scope the provider cannot
 	// take (AWS: a session policy past its size, I-1914).
 	NarrowCheck func([]Need) bool
+	// NarrowReason, when set, explains why NarrowCheck refused needs in
+	// one plain sentence for agent-facing refusals (DECISIONS I-2337).
+	NarrowReason func([]Need) string
 	// NarrowBase, when set, is the preset a narrow scope rides on (AWS:
 	// the role it assumes, viewer or editor, I-1914).
 	NarrowBase func([]Need) string
+	// PresetCovers, when set, reports whether preset covers every need of
+	// a narrow scope (AWS: viewer covers all read-only narrow scopes;
+	// editor covers all narrow scopes except viewerOnly services excluded
+	// by PowerUserAccess, DECISIONS I-2337).
+	PresetCovers func(preset string, needs []Need) bool
+	// narrowCache caches the immutable NarrowSummary and ScopeHelp strings.
+	narrowOnce    sync.Once
+	narrowSummary []string
+	scopeHelp     string
 	// Inject is how the proxy (relay) or guestd (direct) adds the
 	// credential to a request.
 	Inject Inject
@@ -325,17 +338,35 @@ func withKey(msg, key string) string {
 	return strings.TrimSuffix(msg, ".") + " (" + key + ")."
 }
 
+// isPreset reports whether s is one of d's named presets.
+func (d *Definition) isPreset(s string) bool {
+	for _, x := range d.Scopes {
+		if x.Name == s {
+			return true
+		}
+	}
+	return false
+}
+
 // ScopeUsable reports whether scope s has what it needs in inputs: its
 // role ARN or service account id, when the kind has one per scope.
 func (d *Definition) ScopeUsable(s string, inputs map[string]string) bool {
-	if !d.HasScope(s) {
-		return false
-	}
-	if base := d.NarrowBaseOf(s); base != "" {
-		return d.ScopeUsable(base, inputs)
+	target := s
+	if !d.isPreset(s) {
+		needs, _, ok := d.Narrow(s)
+		if !ok {
+			return false
+		}
+		if d.NarrowBase == nil {
+			return true
+		}
+		target = d.NarrowBase(needs)
+		if target == "" {
+			return true
+		}
 	}
 	for _, inp := range d.Inputs {
-		if inp.Scope == s && !inp.Auto && inputs[inp.Name] == "" {
+		if inp.Scope == target && !inp.Auto && inputs[inp.Name] == "" {
 			return false
 		}
 	}

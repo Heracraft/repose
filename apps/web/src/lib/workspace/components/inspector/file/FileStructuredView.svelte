@@ -941,15 +941,20 @@
 			padding: 8px 12px;
 		}
 		.fsv-filter-wrap {
-			height: 44px;
+			height: 32px;
 		}
 		.fsv-filter-input {
 			font-size: 16px;
 		}
 		.fsv-btn {
-			min-height: 44px;
-			height: 44px;
-			padding: 0 12px;
+			position: relative;
+			height: 32px;
+			padding: 0 10px;
+		}
+		.fsv-btn::after {
+			content: '';
+			position: absolute;
+			inset: -6px 0;
 		}
 	}
 

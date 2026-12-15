@@ -42,6 +42,9 @@ var Verbs = map[string]string{
 	// A connector's auto-extend gave an agent more time on a grant
 	// (DECISIONS I-2050).
 	"grant_extended": "grant extended",
+	// A connector's auto-read approved a safe read-only narrow grant
+	// without waking the owner (DECISIONS I-2344).
+	"grant_auto_read": "read grant approved",
 	// A host of the user's own ran out of memory and the kernel stopped
 	// this machine (DECISIONS I-1632).
 	"oom_stopped": "stopped, host out of memory",

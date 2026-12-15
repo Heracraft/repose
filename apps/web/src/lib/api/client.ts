@@ -510,10 +510,18 @@ export const createConnector = (body: {
 	name?: string;
 	inputs: Record<string, string>;
 	token?: string;
+	auto_read?: boolean;
 }) => request<Connector>('/me/connectors', { method: 'POST', body });
 export const patchConnector = (
 	name: string,
-	body: { name?: string; env_default?: boolean; inputs?: Record<string, string>; token?: string }
+	body: {
+		name?: string;
+		env_default?: boolean;
+		inputs?: Record<string, string>;
+		token?: string;
+		auto_extend?: boolean;
+		auto_read?: boolean;
+	}
 ) => request<Connector>(cname(name), { method: 'PATCH', body });
 export const deleteConnector = (name: string, anyway = false) =>
 	request<void>(`${cname(name)}${anyway ? '?anyway=1' : ''}`, { method: 'DELETE' });

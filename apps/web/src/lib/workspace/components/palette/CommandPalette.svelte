@@ -330,6 +330,15 @@
 				}
 			},
 			{
+				id: 'act:comms',
+				group: 'Actions',
+				title: 'Open Agent Comms',
+				subtitle: 'Live peer messages, pair conversations, and broadcasts',
+				keywords: 'comms messages relay peers agents broadcast chat dm',
+				icon: 'message',
+				run: () => workspaceStore.openComms()
+			},
+			{
 				id: 'act:preview',
 				group: 'Actions',
 				title: 'Open preview',

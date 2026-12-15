@@ -38,18 +38,45 @@ var stopAt = map[string]bool{
 // agentNames are the agents a process may be (agentproc.Binaries).
 var agentNames = []string{"claude", "codex", "opencode", "gemini", "pi", "agy"}
 
-func (r *Relay) senderOf(pid int, all []sample.RelayAgent) (*sample.RelayAgent, error) {
+func (r *Relay) senderOfCaller(caller Caller, all []sample.RelayAgent) (*sample.RelayAgent, error) {
 	byProc := map[string]int{}
+	byPane := map[int]int{}
+	byWSThread := map[string]int{}
+	byWSPID := map[int]int{}
 	for i, a := range all {
 		if a.Proc != "" {
 			byProc[a.Proc] = i
 		}
+		if a.PanePID > 0 {
+			byPane[a.PanePID] = i
+		}
+		if a.ThreadID != "" {
+			byWSThread[a.ThreadID] = i
+			for _, p := range a.PIDs {
+				if p > 1 {
+					byWSPID[p] = i
+				}
+			}
+		}
 	}
-	sharedBy := "" // the agent whose shared process the walk passed
+
+	r.mu.Lock()
+	wsDaemonPIDs := make(map[int]string, len(r.wsDaemonPIDs))
+	for pid, ag := range r.wsDaemonPIDs {
+		wsDaemonPIDs[pid] = ag
+	}
+	r.mu.Unlock()
+
+	sharedBy := ""   // the agent whose shared tmux/standalone daemon the walk passed
+	wsDaemonAg := "" // the agent whose shared Workspace daemon the walk passed
 	var found *sample.RelayAgent
+	var wsFound *sample.RelayAgent
+	sawTmuxPane := false
+
 	// The walk goes on past the first agent to the top: a trigger run
 	// anywhere above the caller makes the trigger run the sender, so an
 	// agent or a daemon it starts cannot send for it (ENG-284).
+	pid := caller.PID
 	for i := 0; i < walkDepth && pid > 1; i++ {
 		comm, ppid, start, ok := procStat(r.cfg.ProcRoot, pid)
 		if !ok || stopAt[comm] {
@@ -61,13 +88,77 @@ func (r *Relay) senderOf(pid int, all []sample.RelayAgent) (*sample.RelayAgent, 
 			} else if found == nil {
 				found = &a
 			}
-		} else if found == nil && sharedBy == "" {
+		} else if j, ok := byWSPID[pid]; ok && wsFound == nil {
+			a := all[j]
+			wsFound = &a
+		} else if ag, ok := wsDaemonPIDs[pid]; ok && wsDaemonAg == "" {
+			wsDaemonAg = ag
+		} else if found == nil && sharedBy == "" && wsFound == nil && wsDaemonAg == "" {
 			if ag := agentOf(comm, exeName(r.cfg.ProcRoot, pid)); shared[ag] && servesMany(r.cfg.ProcRoot, pid, ag) {
 				sharedBy = ag
 			}
 		}
+		if j, ok := byPane[pid]; ok {
+			if a := all[j]; a.Trigger {
+				return &a, nil
+			}
+			sawTmuxPane = true
+		}
 		pid = ppid
 	}
+
+	// Anti-spoofing invariant (DECISIONS I-2340):
+	//  1. A caller running inside a tmux/herdr window or matched via a non-Workspace
+	//     registry process can NEVER spoof a Workspace thread by passing a token.
+	//  2. A per-turn Workspace subprocess matched via /proc (`wsFound != nil`)
+	//     cannot impersonate another Workspace thread even if it presents another
+	//     thread's token.
+	//  3. A token presented without `wsFound` is ONLY accepted when the caller
+	//     descends from a registered shared Workspace daemon (`wsDaemonAg != ""`)
+	//     whose agent matches the token's thread. An SSH shell, empty tmux window,
+	//     herdr pane, or unrelated process presenting a token is refused.
+	if !sawTmuxPane && found == nil {
+		if wsFound != nil {
+			if caller.Token != "" {
+				r.mu.Lock()
+				peer, ok := r.lookupWorkspaceTokenLocked(caller.Token)
+				r.mu.Unlock()
+				if !ok || peer.ThreadID != wsFound.ThreadID {
+					return nil, refuse(CodeNoSender, "relay capability token does not match the calling Workspace thread")
+				}
+			}
+			return wsFound, nil
+		}
+		if wsDaemonAg != "" && caller.Token != "" {
+			r.mu.Lock()
+			peer, ok := r.lookupWorkspaceTokenLocked(caller.Token)
+			r.mu.Unlock()
+			if ok && peer.Agent == wsDaemonAg {
+				if j, exists := byWSThread[peer.ThreadID]; exists {
+					a := all[j]
+					return &a, nil
+				}
+			}
+			return nil, refuse(CodeNoSender, "relay capability token does not match a %s Workspace thread", wsDaemonAg)
+		}
+	}
+
+	// Shared Workspace daemon (e.g. global plugin on agy ACP or codex app-server)
+	// without a per-session token: only resolve when exactly one Workspace thread
+	// of that agent is currently working; otherwise fail closed.
+	if wsDaemonAg != "" && !sawTmuxPane && found == nil {
+		var active []sample.RelayAgent
+		for _, a := range all {
+			if a.ThreadID != "" && a.Agent == wsDaemonAg && a.State == sample.StateWorking {
+				active = append(active, a)
+			}
+		}
+		if len(active) == 1 {
+			return &active[0], nil
+		}
+		return nil, refuse(CodeNoSender, "repose cannot tell which %s Workspace thread is asking without its session token", wsDaemonAg)
+	}
+
 	if sharedBy == "" {
 		if found != nil {
 			return found, nil

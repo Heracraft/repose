@@ -709,12 +709,17 @@
 	@media (max-width: 639.98px) {
 		.fcv-action-btn,
 		.fcv-action-close {
-			min-height: 44px;
-			height: 44px;
+			position: relative;
+			height: 30px;
+		}
+		.fcv-action-btn::after,
+		.fcv-action-close::after {
+			content: '';
+			position: absolute;
+			inset: -7px 0;
 		}
 		.fcv-action-close {
-			min-width: 44px;
-			width: 44px;
+			width: 30px;
 		}
 	}
 

@@ -323,12 +323,21 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.GitHub != nil {
 			// As the proxy (manage.go): a GitHub grant's tokens alone.
-			if len(req.Parent) > 0 || len(req.Child) > 0 || req.SigV4 != nil || req.GitHub.Check() != nil {
+			if len(req.Parent) > 0 || len(req.Child) > 0 || req.SigV4 != nil || req.Azure != nil || req.GitHub.Check() != nil {
 				writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "bad github")
 				return
 			}
 			cp := connectors.GitHubSpec{Targets: append([]connectors.GitHubTarget(nil), req.GitHub.Targets...)}
-			writeJSON(w, f.makeChildFull(req.Binding, req.Exp, connectors.GitHubMCPOrigin, connectors.InjectSpec{}, nil, &cp))
+			writeJSON(w, f.makeChildFull(req.Binding, req.Exp, connectors.GitHubMCPOrigin, connectors.InjectSpec{}, nil, &cp, nil))
+			return
+		}
+		if req.Azure != nil {
+			if len(req.Parent) > 0 || len(req.Child) > 0 || req.SigV4 != nil || req.Azure.Check() != nil {
+				writeErr(w, http.StatusBadRequest, cpc.CodeBadRequest, "bad azure")
+				return
+			}
+			cp := *req.Azure
+			writeJSON(w, f.makeChildFull(req.Binding, req.Exp, connectors.AzureARMOrigin, connectors.InjectSpec{}, nil, nil, &cp))
 			return
 		}
 		if req.SigV4 != nil && len(req.Parent) == 0 && len(req.Child) == 0 {
@@ -518,10 +527,10 @@ func (f *Fake) sigV4Child(b cpc.Binding, exp int64, upstream string, sv *connect
 }
 
 func (f *Fake) makeChild(b cpc.Binding, exp int64, upstream string, inj connectors.InjectSpec, sv *connectors.SigV4Spec) cpc.DeriveResponse {
-	return f.makeChildFull(b, exp, upstream, inj, sv, nil)
+	return f.makeChildFull(b, exp, upstream, inj, sv, nil, nil)
 }
 
-func (f *Fake) makeChildFull(b cpc.Binding, exp int64, upstream string, inj connectors.InjectSpec, sv *connectors.SigV4Spec, gs *connectors.GitHubSpec) cpc.DeriveResponse {
+func (f *Fake) makeChildFull(b cpc.Binding, exp int64, upstream string, inj connectors.InjectSpec, sv *connectors.SigV4Spec, gs *connectors.GitHubSpec, az *connectors.AzureSpec) cpc.DeriveResponse {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	k := f.keys[0]
@@ -530,7 +539,7 @@ func (f *Fake) makeChildFull(b cpc.Binding, exp int64, upstream string, inj conn
 	}
 	c := connectors.Child{V: 1, Class: connectors.ClassChild, SID: uuid.Must(uuid.NewV7()).String(),
 		ConnectorID: b.ConnectorID, AccountID: b.AccountID, ProjectID: b.ProjectID, GuestID: b.GuestID, GrantID: b.GrantID,
-		Exp: exp, Upstream: upstream, Inject: inj, SigV4: sv, GitHub: gs, KID: k.kid}
+		Exp: exp, Upstream: upstream, Inject: inj, SigV4: sv, GitHub: gs, Azure: az, KID: k.kid}
 	c.MAC = macOf(k.mac, c)
 	js, _ := json.Marshal(c)
 	sealed, _ := connectors.SealTo(k.pub, js)

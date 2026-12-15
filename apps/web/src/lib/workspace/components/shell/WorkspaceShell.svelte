@@ -5,11 +5,14 @@
 	import type { MachineInspectorTab } from '$lib/workspace/types';
 	import LeftRail from './LeftRail.svelte';
 	import TopHeader from './TopHeader.svelte';
+	import DiagramLightbox from './DiagramLightbox.svelte';
+	import MarkdownImageLightbox from './MarkdownImageLightbox.svelte';
 	import MobileNav from './MobileNav.svelte';
 	import MobileInboxView from './MobileInboxView.svelte';
 	import NewMachineModal from './NewMachineModal.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 	import AgentCanvas from '../canvas/AgentCanvas.svelte';
+	import AgentCommsView from '../comms/AgentCommsView.svelte';
 	import FileInspector from '../inspector/FileInspector.svelte';
 	import RightInspector from '../inspector/RightInspector.svelte';
 	import CommandPalette from '../palette/CommandPalette.svelte';
@@ -81,22 +84,6 @@
 		return `min(${workspaceStore.inspectorWidthPct}vw, calc(100% - 360px))`;
 	});
 
-	// Mobile sub-tab helpers for Preview (App Preview | Browser) and Machine (4-tab underline bar)
-	let mobilePreviewMode = $derived<'preview' | 'browser'>(
-		workspaceStore.inspectorMode === 'browser' ? 'browser' : 'preview'
-	);
-
-	// Exclude well-known non-HTTP database/broker/platform ports from the App Preview count badge
-	const NON_HTTP_PREVIEW_PORTS = new Set([5432, 3306, 6379, 27017, 5672, 9227]);
-	let selfPort = $derived(
-		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0
-	);
-	let mobilePreviewPortCount = $derived(
-		workspaceStore.ports.filter(
-			(p) => !NON_HTTP_PREVIEW_PORTS.has(p.port) && (!selfPort || p.port !== selfPort)
-		).length
-	);
-
 	let pendingAccessCount = $derived(
 		workspaceStore.governance?.pending_approvals.filter((a) => a.status === 'pending').length ??
 			workspaceStore.activeMachine?.pending_approvals ??
@@ -112,14 +99,6 @@
 			workspaceStore.machineInspectorTab === 'automations' ||
 			workspaceStore.machineInspectorTab === 'agents'
 	);
-
-	function setMobilePreview(kind: 'preview' | 'browser'): void {
-		if (kind === 'browser') {
-			workspaceStore.openBrowser();
-		} else {
-			workspaceStore.openInspector('preview');
-		}
-	}
 
 	function setMobileMachineTab(tab: MachineInspectorTab): void {
 		workspaceStore.machineInspectorTab = tab;
@@ -211,7 +190,9 @@
 			class:is-hidden={isInspectorFull}
 			aria-hidden={isInspectorFull || undefined}
 		>
-			<TopHeader compact={isMobile} />
+			{#if !(isMobile && workspaceStore.mobileFileOpen)}
+				<TopHeader compact={isMobile} />
+			{/if}
 
 			{#if isMobile}
 				<div class="ws-mob-body">
@@ -225,38 +206,15 @@
 					{:else if mobileView === 'inbox'}
 						<MobileInboxView />
 					{:else if mobileView === 'chat'}
-						<section class="ws-canvas-slot" aria-label="Agent conversation">
-							<AgentCanvas />
+						<section class="ws-canvas-slot" aria-label={workspaceStore.canvasMode === 'comms' ? 'Agent Comms' : 'Agent conversation'}>
+							{#if workspaceStore.canvasMode === 'comms'}
+								<AgentCommsView />
+							{:else}
+								<AgentCanvas />
+							{/if}
 						</section>
 					{:else if mobileView === 'preview'}
 						<div class="ws-mob-pane">
-							<div class="ws-mob-subbar-wrap">
-								<div class="ws-mob-subbar" role="tablist" aria-label="Preview mode">
-									<button
-										type="button"
-										role="tab"
-										aria-selected={mobilePreviewMode === 'preview'}
-										class="ws-mob-subbtn ws-interactive"
-										class:is-active={mobilePreviewMode === 'preview'}
-										onclick={() => setMobilePreview('preview')}
-									>
-										<span>App Preview</span>
-										{#if mobilePreviewPortCount > 0}
-											<span class="ws-mob-subbadge ws-tabular">{mobilePreviewPortCount}</span>
-										{/if}
-									</button>
-									<button
-										type="button"
-										role="tab"
-										aria-selected={mobilePreviewMode === 'browser'}
-										class="ws-mob-subbtn ws-interactive"
-										class:is-active={mobilePreviewMode === 'browser'}
-										onclick={() => setMobilePreview('browser')}
-									>
-										<span>Browser</span>
-									</button>
-								</div>
-							</div>
 							<div class="ws-slot-fill">
 								<RightInspector showClose={false} />
 							</div>
@@ -302,8 +260,12 @@
 					<MobileNav />
 				{/if}
 			{:else}
-				<section class="ws-canvas-slot" aria-label="Agent conversation">
-					<AgentCanvas />
+				<section class="ws-canvas-slot" aria-label={workspaceStore.canvasMode === 'comms' ? 'Agent Comms' : 'Agent conversation'}>
+					{#if workspaceStore.canvasMode === 'comms'}
+						<AgentCommsView />
+					{:else}
+						<AgentCanvas />
+					{/if}
 				</section>
 			{/if}
 		</div>
@@ -346,6 +308,8 @@
 
 	<CommandPalette />
 	<NewMachineModal />
+	<DiagramLightbox />
+	<MarkdownImageLightbox />
 
 	{#if children}
 		<div class="ws-route-sync" hidden>
@@ -490,77 +454,6 @@
 		min-height: 0;
 		min-width: 0;
 		overflow: hidden;
-	}
-
-	.ws-mob-subbar-wrap {
-		padding: 0 16px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		background: var(--ws-canvas-bg);
-		flex: none;
-	}
-
-	.ws-mob-subbar {
-		display: flex;
-		align-items: stretch;
-		gap: 18px;
-	}
-
-	.ws-mob-subbtn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 5px;
-		height: 36px;
-		padding: 0 2px;
-		border: 0;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 13px;
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-		transition:
-			color var(--ws-dur-hover, 120ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
-			transform var(--ws-dur-press, 140ms) var(--ws-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
-	}
-	.ws-mob-subbtn:active {
-		transform: scale(0.97);
-	}
-	.ws-mob-subbtn::before {
-		content: '';
-		position: absolute;
-		inset: -4px -6px;
-	}
-
-	.ws-mob-subbtn.is-active {
-		color: var(--ws-ink);
-		font-weight: 600;
-	}
-	.ws-mob-subbtn.is-active::after {
-		content: '';
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: 0;
-		height: 2px;
-		border-radius: 2px 2px 0 0;
-		background: var(--ws-tab-active-underline, var(--ws-ink));
-	}
-
-	.ws-mob-subbadge {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: 17px;
-		height: 17px;
-		padding: 0 5px;
-		border-radius: var(--ws-radius-pill);
-		background: color-mix(in srgb, var(--hk-text) 10%, transparent);
-		color: var(--hk-text-2);
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
 	}
 
 	/* Mobile 2-Tab Underline Bar for Machine Inspector (Overview | Access) */

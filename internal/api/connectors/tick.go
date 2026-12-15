@@ -37,9 +37,10 @@ func (s *Service) Tick(ctx context.Context) error {
 			push[g.ProjectID] = true
 		}
 	}
-	// AWS and GitHub children are made again with their credential
-	// (makeAWSCredential, tickDirect), never derived from the old child.
-	due, err := s.liveGrants(ctx, "c.kind not in ('aws', 'github') and g.sealed_child is not null and g.sealed_child_exp <= $1 and g.expires_at > g.sealed_child_exp", now.Add(cn.RederiveBeforeSeconds*time.Second))
+	// AWS, Azure, and GitHub children are made again with their credential
+	// (makeAWSCredential, makeAzureCredential, tickDirect), never derived from
+	// the old child.
+	due, err := s.liveGrants(ctx, "c.kind not in ('aws', 'azure', 'github') and g.sealed_child is not null and g.sealed_child_exp <= $1 and g.expires_at > g.sealed_child_exp", now.Add(cn.RederiveBeforeSeconds*time.Second))
 	if err != nil {
 		return err
 	}
@@ -49,7 +50,7 @@ func (s *Service) Tick(ctx context.Context) error {
 			push[g.ProjectID] = true
 		}
 	}
-	awsDue, err := s.liveGrants(ctx, "c.kind = 'aws' and g.sealed_child is not null and g.sealed_child_exp <= $1 and g.expires_at > g.sealed_child_exp", now.Add(awsRefreshBefore))
+	awsDue, err := s.liveGrants(ctx, "c.kind = 'aws' and g.pending_reason is null and g.sealed_child is not null and g.sealed_child_exp <= $1 and g.expires_at > g.sealed_child_exp", now.Add(awsRefreshBefore))
 	if err != nil {
 		return err
 	}
@@ -59,9 +60,25 @@ func (s *Service) Tick(ctx context.Context) error {
 			push[g.ProjectID] = true
 		}
 	}
+	// Azure: refresh expiring sealed children AND migrate pre-upgrade live
+	// grants (sealed_child is null, pending_reason is null) once their
+	// machine's base supports Azure relay (DECISIONS I-2338).
+	azureDue, err := s.liveGrants(ctx, "c.kind = 'azure' and g.pending_reason is null and (g.sealed_child is null or (g.sealed_child_exp <= $1 and g.expires_at > g.sealed_child_exp))", now.Add(azureRefreshBefore))
+	if err != nil {
+		return err
+	}
+	for _, g := range azureDue {
+		if !s.projectAzureRelays(ctx, g.ProjectID) {
+			continue
+		}
+		s.makeAzureCredential(ctx, g)
+		if g.Pending == nil {
+			push[g.ProjectID] = true
+		}
+	}
 	s.tickDirect(ctx, push)
 	rows, err := s.Pool.Query(ctx, `select distinct g.project_id from connector_grants g join connectors c on c.id = g.connector_id join projects p on p.id = g.project_id
-		where g.ended_at is null and c.kind = any($1) and p.state = 'running' and p.resting_since is null
+		where g.ended_at is null and c.kind = any($1) and g.sealed_child is null and p.state = 'running' and p.resting_since is null
 		and (g.token_pushed_at is null or g.token_pushed_at <= $2)`, federatedKinds(), now.Add(-tokenStale))
 	if err != nil {
 		return err
@@ -83,7 +100,7 @@ func federatedKinds() []string {
 	var out []string
 	for _, k := range cn.Built() {
 		d := cn.Lookup(k)
-		if d.Method == cn.MethodFederate && !d.Relayed {
+		if d.Method == cn.MethodFederate && (!d.Relayed || k == cn.KindAzure) {
 			out = append(out, string(k))
 		}
 	}

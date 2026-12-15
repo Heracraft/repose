@@ -672,8 +672,7 @@ func (g *GovernanceManager) AllPendingApprovals() []PendingApproval {
 	for _, st := range g.machines {
 		for _, a := range st.approvals {
 			if a.Status == "pending" {
-				a.Options = cloneSlice(a.Options)
-				out = append(out, a)
+				out = append(out, clonePendingApproval(a))
 			}
 		}
 	}
@@ -690,8 +689,7 @@ func (g *GovernanceManager) ApprovalsForThread(machine, threadID string) []Pendi
 	out := []PendingApproval{}
 	for _, a := range st.approvals {
 		if a.ThreadID == threadID {
-			a.Options = cloneSlice(a.Options)
-			out = append(out, a)
+			out = append(out, clonePendingApproval(a))
 		}
 	}
 	return out
@@ -2143,8 +2141,7 @@ func cloneGovernance(machine string, st *machineGovState) MachineGovernance {
 	}
 	approvals := make([]PendingApproval, len(st.approvals))
 	for i, a := range st.approvals {
-		a.Options = cloneSlice(a.Options)
-		approvals[i] = a
+		approvals[i] = clonePendingApproval(a)
 	}
 	mcpServers := make([]MCPServerStatus, len(st.mcpServers))
 	for i, m := range st.mcpServers {

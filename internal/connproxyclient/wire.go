@@ -102,13 +102,15 @@ type CheckResponse struct {
 // Parent (a relayed connector's static token), Child (an earlier child of
 // the same grant, whose credential is kept: Grafana's minted token,
 // re-derived every 12 h), SigV4 (short-lived AWS STS credentials,
-// DECISIONS I-1936) or GitHub (a grant's scoped GitHub tokens by owner,
-// DECISIONS I-1982) is set.
+// DECISIONS I-1936), GitHub (a grant's scoped GitHub tokens by owner,
+// DECISIONS I-1982) or Azure (a short-lived Entra access token and optional
+// narrow scope, DECISIONS I-2338) is set.
 type DeriveRequest struct {
 	Parent  []byte                 `json:"parent,omitempty"`
 	Child   []byte                 `json:"child,omitempty"`
 	SigV4   *connectors.SigV4Spec  `json:"sigv4,omitempty"`
 	GitHub  *connectors.GitHubSpec `json:"github,omitempty"`
+	Azure   *connectors.AzureSpec  `json:"azure,omitempty"`
 	Binding Binding                `json:"binding"`
 	Exp     int64                  `json:"exp"` // unix seconds; the proxy caps it at now + 12 h
 }

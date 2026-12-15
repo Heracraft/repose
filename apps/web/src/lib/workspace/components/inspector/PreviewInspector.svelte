@@ -17,13 +17,11 @@
 	let {
 		onClose,
 		fullWidth = false,
-		onToggleFullWidth,
-		showMobileSwitcher = false
+		onToggleFullWidth
 	}: {
 		onClose?: () => void;
 		fullWidth?: boolean;
 		onToggleFullWidth?: () => void;
-		showMobileSwitcher?: boolean;
 	} = $props();
 
 	const mobileQuery = new MediaQuery('max-width: 767.98px');
@@ -47,8 +45,6 @@
 		typeof window !== 'undefined' && window.location.port ? Number(window.location.port) : 0;
 
 	const orderedPorts = $derived(filterPreviewablePorts(ports, selfPort));
-
-	const nonSelfPortCount = $derived(orderedPorts.length);
 
 	let userPickedPort = $state<boolean>(false);
 	let forceLoadPort = $state<number | null>(null);
@@ -530,40 +526,12 @@
 {/snippet}
 
 <section class="ws-preview-root" aria-label="App preview">
-	<header class="ws-omnibox" class:has-mobile-switcher={isMobile && showMobileSwitcher}>
+	<header class="ws-omnibox">
 		<div class="ws-omnibox-left">
-			{#if isMobile && showMobileSwitcher}
-				<div class="ws-mobile-seg-inline" role="tablist" aria-label="Preview mode">
-					<button
-						type="button"
-						role="tab"
-						class="ws-mobile-seg-btn ws-interactive"
-						aria-selected="true"
-					>
-						<span>App</span>
-						{#if nonSelfPortCount > 0}
-							<span class="ws-mobile-seg-count ws-tabular">{nonSelfPortCount}</span>
-						{/if}
-					</button>
-					<button
-						type="button"
-						role="tab"
-						class="ws-mobile-seg-btn ws-interactive"
-						aria-selected="false"
-						onclick={switchToBrowser}
-					>
-						<span>Browser</span>
-					</button>
-				</div>
-			{:else}
-				{@render portPicker(false)}
-			{/if}
+			{@render portPicker(false)}
 		</div>
 
 		<div class="ws-omnibox-right">
-			{#if isMobile && showMobileSwitcher}
-				{@render portPicker(true)}
-			{/if}
 			{#if !isMobile && hasLivePreview}
 				<div class="ws-vp-seg" role="group" aria-label="Viewport size">
 					<button
@@ -925,62 +893,6 @@
 		min-width: 0;
 		overflow: hidden;
 		background: var(--ws-canvas-bg);
-	}
-
-	.ws-mobile-seg-inline {
-		display: inline-flex;
-		align-items: center;
-		gap: 2px;
-		padding: 2px;
-		border-radius: var(--ws-radius-btn-md, 7px);
-		background: var(--ws-seg-track-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
-		flex: none;
-	}
-
-	.ws-mobile-seg-btn {
-		position: relative;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		gap: 5px;
-		height: 28px;
-		padding: 0 10px;
-		border: 0;
-		border-radius: 5px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: 12px;
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
-	}
-
-	.ws-mobile-seg-btn::after {
-		content: '';
-		position: absolute;
-		inset: -8px 0;
-	}
-
-	.ws-mobile-seg-btn[aria-selected='true'] {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
-	.ws-mobile-seg-count {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: 16px;
-		height: 16px;
-		padding: 0 4px;
-		border-radius: 999px;
-		background: var(--ws-surface-subtle);
-		color: var(--ws-ink-2);
-		font-size: var(--ws-text-xs);
-		font-weight: 600;
 	}
 
 	/* Continuous 48px header rail */

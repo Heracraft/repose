@@ -100,15 +100,30 @@ func (r *Ring) OpenChild(b []byte) (connectors.Child, error) {
 	if checkOrigin(c.Upstream) != nil {
 		return c, ErrBadSeal
 	}
-	switch {
-	case c.SigV4 != nil && c.GitHub != nil:
+	kinds := 0
+	if c.SigV4 != nil {
+		kinds++
+	}
+	if c.GitHub != nil {
+		kinds++
+	}
+	if c.Azure != nil {
+		kinds++
+	}
+	if kinds > 1 {
 		return c, ErrBadSeal
+	}
+	switch {
 	case c.SigV4 != nil:
 		if checkSigV4(c.SigV4) != nil || c.Inject != (connectors.InjectSpec{}) {
 			return c, ErrBadSeal
 		}
 	case c.GitHub != nil:
 		if c.GitHub.Check() != nil || c.Inject != (connectors.InjectSpec{}) {
+			return c, ErrBadSeal
+		}
+	case c.Azure != nil:
+		if c.Azure.Check() != nil || c.Inject != (connectors.InjectSpec{}) {
 			return c, ErrBadSeal
 		}
 	case checkInject(c.Inject) != nil:
@@ -123,7 +138,7 @@ func (r *Ring) MakeChild(b cpc.Binding, exp int64, upstream string, inj connecto
 	if err := checkInject(inj); err != nil {
 		return cpc.DeriveResponse{}, err
 	}
-	return r.makeChild(b, exp, upstream, inj, nil, nil, now)
+	return r.makeChild(b, exp, upstream, inj, nil, nil, nil, now)
 }
 
 // MakeSigV4Child builds, MACs and seals a child holding short-lived AWS
@@ -136,7 +151,7 @@ func (r *Ring) MakeSigV4Child(b cpc.Binding, exp int64, upstream string, sv *con
 	if cp.Partition == "" {
 		cp.Partition = "aws"
 	}
-	return r.makeChild(b, exp, upstream, connectors.InjectSpec{}, &cp, nil, now)
+	return r.makeChild(b, exp, upstream, connectors.InjectSpec{}, &cp, nil, nil, now)
 }
 
 // MakeGitHubChild builds, MACs and seals a child holding a GitHub grant's
@@ -147,10 +162,31 @@ func (r *Ring) MakeGitHubChild(b cpc.Binding, exp int64, gs *connectors.GitHubSp
 		return cpc.DeriveResponse{}, err
 	}
 	cp := connectors.GitHubSpec{Targets: append([]connectors.GitHubTarget(nil), gs.Targets...)}
-	return r.makeChild(b, exp, connectors.GitHubMCPOrigin, connectors.InjectSpec{}, nil, &cp, now)
+	return r.makeChild(b, exp, connectors.GitHubMCPOrigin, connectors.InjectSpec{}, nil, &cp, nil, now)
 }
 
-func (r *Ring) makeChild(b cpc.Binding, exp int64, upstream string, inj connectors.InjectSpec, sv *connectors.SigV4Spec, gs *connectors.GitHubSpec, now time.Time) (cpc.DeriveResponse, error) {
+// MakeAzureChild builds, MACs and seals a child holding a short-lived Entra
+// ARM access token and optional canonical narrow scope (DECISIONS I-2338).
+func (r *Ring) MakeAzureChild(b cpc.Binding, exp int64, az *connectors.AzureSpec, now time.Time) (cpc.DeriveResponse, error) {
+	if err := az.Check(); err != nil {
+		return cpc.DeriveResponse{}, err
+	}
+	cp := *az
+	if len(az.Tokens) > 0 {
+		cp.Tokens = make(map[string]string, len(az.Tokens))
+		for k, v := range az.Tokens {
+			cp.Tokens[k] = v
+		}
+	}
+	if cp.Scope != "" {
+		if def := connectors.Lookup(connectors.KindAzure); def != nil {
+			cp.Scope = def.CanonicalScope(cp.Scope)
+		}
+	}
+	return r.makeChild(b, exp, connectors.AzureARMOrigin, connectors.InjectSpec{}, nil, nil, &cp, now)
+}
+
+func (r *Ring) makeChild(b cpc.Binding, exp int64, upstream string, inj connectors.InjectSpec, sv *connectors.SigV4Spec, gs *connectors.GitHubSpec, az *connectors.AzureSpec, now time.Time) (cpc.DeriveResponse, error) {
 	if b.AccountID == "" || b.ProjectID == "" || b.GuestID == "" || b.ConnectorID == "" || b.GrantID == "" {
 		return cpc.DeriveResponse{}, errors.New("binding needs account, project, guest, connector and grant ids")
 	}
@@ -166,7 +202,7 @@ func (r *Ring) makeChild(b cpc.Binding, exp int64, upstream string, inj connecto
 	k := r.Active()
 	c := connectors.Child{V: connectors.PayloadVersion, Class: connectors.ClassChild, SID: uuid.Must(uuid.NewV7()).String(),
 		ConnectorID: b.ConnectorID, AccountID: b.AccountID, ProjectID: b.ProjectID, GuestID: b.GuestID, GrantID: b.GrantID,
-		Exp: exp, Upstream: upstream, Inject: inj, SigV4: sv, GitHub: gs, KID: k.ID}
+		Exp: exp, Upstream: upstream, Inject: inj, SigV4: sv, GitHub: gs, Azure: az, KID: k.ID}
 	mac, err := k.MACChild(c)
 	if err != nil {
 		return cpc.DeriveResponse{}, err

@@ -5,16 +5,22 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/heracraft/repose/internal/guestd/relay"
 )
 
-// The agent relay's routes (DECISIONS I-1786): `repose-mcp relay`, which
+// The agent relay's routes (DECISIONS I-1786, I-2340): `repose-mcp relay`, which
 // an agent starts as an MCP server, calls them for the agent's tools.
-// The caller is named from the socket's peer credentials, never from the
-// body. Bodies carry tenant text and are never logged here; the relay
+// The caller is named from the socket's peer credentials (and optional
+// per-thread Workspace capability token in X-Repose-Relay-Token), never from
+// the body. Bodies carry tenant text and are never logged here; the relay
 // logs ids and codes.
+
+// RelayTokenHeader carries a per-thread ephemeral Workspace capability token
+// issued by repose-workspace (DECISIONS I-2340). Never logged.
+const RelayTokenHeader = "X-Repose-Relay-Token"
 
 // Relay is what the routes call; *relay.Relay is one.
 type Relay interface {
@@ -23,12 +29,39 @@ type Relay interface {
 	Wait(ctx context.Context, pid int, req relay.WaitRequest) (relay.Event, error)
 }
 
-// SetRelay serves GET /relay/agents, POST /relay/send and POST
-// /relay/wait from rl. Without it the catch-all refuses them, which
-// `repose-mcp relay` reports as a base without the relay.
+// CallerRelay is an optional extension of Relay that accepts both SO_PEERCRED
+// PID and the optional Workspace capability token (DECISIONS I-2340).
+type CallerRelay interface {
+	ListAs(caller relay.Caller) ([]relay.Agent, error)
+	SendAs(ctx context.Context, caller relay.Caller, req relay.SendRequest) (relay.SendResult, error)
+	WaitAs(ctx context.Context, caller relay.Caller, req relay.WaitRequest) (relay.Event, error)
+}
+
+// WorkspaceRelay is an optional extension of Relay for repose-workspace's
+// local thread registration and turn lifecycle bridge (DECISIONS I-2340).
+type WorkspaceRelay interface {
+	SyncWorkspace(pid int, req relay.WorkspaceSyncRequest) error
+	ObserveWorkspaceTurn(pid int, ev relay.WorkspaceTurnEvent) error
+}
+
+// SetRelay serves GET /relay/agents, POST /relay/send, POST /relay/wait,
+// and (when supported) POST /relay/workspace/sync and POST /relay/workspace/turn
+// from rl. Without it the catch-all refuses them, which `repose-mcp relay`
+// reports as a base without the relay.
 func (s *Server) SetRelay(rl Relay) {
+	cr, hasCaller := rl.(CallerRelay)
+	wr, hasWS := rl.(WorkspaceRelay)
+
 	s.mux.HandleFunc("GET /relay/agents", func(w http.ResponseWriter, r *http.Request) {
-		out, err := rl.List(peerOf(r))
+		var (
+			out []relay.Agent
+			err error
+		)
+		if hasCaller {
+			out, err = cr.ListAs(callerOf(r))
+		} else {
+			out, err = rl.List(peerOf(r))
+		}
 		relayAnswer(w, map[string]any{"agents": out}, err)
 	})
 	s.mux.HandleFunc("POST /relay/send", func(w http.ResponseWriter, r *http.Request) {
@@ -37,7 +70,15 @@ func (s *Server) SetRelay(rl Relay) {
 			s.reject(w, r, http.StatusBadRequest, "malformed_json")
 			return
 		}
-		out, err := rl.Send(r.Context(), peerOf(r), req)
+		var (
+			out relay.SendResult
+			err error
+		)
+		if hasCaller {
+			out, err = cr.SendAs(r.Context(), callerOf(r), req)
+		} else {
+			out, err = rl.Send(r.Context(), peerOf(r), req)
+		}
 		relayAnswer(w, out, err)
 	})
 	s.mux.HandleFunc("POST /relay/wait", func(w http.ResponseWriter, r *http.Request) {
@@ -51,14 +92,49 @@ func (s *Server) SetRelay(rl Relay) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		// The server's write timeout is shorter than a wait.
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(relay.MaxWait + 10*time.Second))
-		out, err := rl.Wait(r.Context(), peerOf(r), req)
+		var (
+			out relay.Event
+			err error
+		)
+		if hasCaller {
+			out, err = cr.WaitAs(r.Context(), callerOf(r), req)
+		} else {
+			out, err = rl.Wait(r.Context(), peerOf(r), req)
+		}
 		relayAnswer(w, out, err)
 	})
+	if hasWS {
+		s.mux.HandleFunc("POST /relay/workspace/sync", func(w http.ResponseWriter, r *http.Request) {
+			var req relay.WorkspaceSyncRequest
+			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req) != nil {
+				s.reject(w, r, http.StatusBadRequest, "malformed_json")
+				return
+			}
+			err := wr.SyncWorkspace(peerOf(r), req)
+			relayAnswer(w, map[string]any{"ok": true}, err)
+		})
+		s.mux.HandleFunc("POST /relay/workspace/turn", func(w http.ResponseWriter, r *http.Request) {
+			var ev relay.WorkspaceTurnEvent
+			if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&ev) != nil {
+				s.reject(w, r, http.StatusBadRequest, "malformed_json")
+				return
+			}
+			err := wr.ObserveWorkspaceTurn(peerOf(r), ev)
+			relayAnswer(w, map[string]any{"ok": true}, err)
+		})
+	}
 }
 
 func peerOf(r *http.Request) int {
 	pid, _ := r.Context().Value(peerKey{}).(int)
 	return pid
+}
+
+func callerOf(r *http.Request) relay.Caller {
+	return relay.Caller{
+		PID:   peerOf(r),
+		Token: strings.TrimSpace(r.Header.Get(RelayTokenHeader)),
+	}
 }
 
 // relayAnswer writes 200 with v, or 409 with the refusal's code and

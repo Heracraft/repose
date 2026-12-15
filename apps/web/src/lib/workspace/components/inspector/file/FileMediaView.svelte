@@ -12,6 +12,7 @@
 	import type { AttachmentRef, FsEntry, FsResponse } from '$lib/workspace/types';
 	import AttachmentLightbox from '../../canvas/AttachmentLightbox.svelte';
 	import Icons from '../../shell/Icons.svelte';
+	import SegmentedControl from '../../shell/SegmentedControl.svelte';
 
 	const MAX_RAW_BYTES = 50 * 1024 * 1024;
 
@@ -326,30 +327,20 @@
 	{#if isVisual}
 		<div class="fm-toolbar">
 			<div class="fm-zoom-group" role="group" aria-label="Zoom controls">
-				<div class="fm-seg" role="group" aria-label="Zoom preset">
-					<button
-						type="button"
-						class="fm-seg-btn ws-interactive"
-						class:is-active={zoomMode === 'fit'}
-						onclick={() => {
-							zoomMode = 'fit';
-							zoomPct = 100;
-						}}
-					>
-						Fit
-					</button>
-					<button
-						type="button"
-						class="fm-seg-btn ws-interactive"
-						class:is-active={zoomMode === 'actual'}
-						onclick={() => {
-							zoomMode = 'actual';
-							zoomPct = 100;
-						}}
-					>
-						100%
-					</button>
-				</div>
+				<SegmentedControl
+					options={[
+						{ value: 'fit', label: 'Fit' },
+						{ value: 'actual', label: '100%' }
+					]}
+					value={zoomMode}
+					ariaLabel="Zoom preset"
+					role="group"
+					size="sm"
+					onchange={(v) => {
+						zoomMode = v;
+						zoomPct = 100;
+					}}
+				/>
 				<span class="fm-tool-sep" aria-hidden="true"></span>
 				<button
 					type="button"
@@ -652,46 +643,23 @@
 		flex: none;
 	}
 
-	.fm-seg {
-		display: inline-flex;
-		align-items: center;
-		gap: 2px;
-		padding: 2px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-seg-track-bg);
-		box-shadow: inset 0 0 0 1px var(--ws-border-soft);
-	}
-
-	.fm-seg-btn {
-		height: 22px;
-		padding: 0 8px;
-		border: 0;
-		border-radius: 4px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		cursor: pointer;
-		white-space: nowrap;
-	}
-	.fm-seg-btn.is-active {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
 	.fm-icon-btn {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 26px;
-		height: 26px;
+		width: 28px;
+		height: 28px;
 		border: 1px solid transparent;
 		border-radius: var(--ws-radius-sm);
 		background: transparent;
 		color: var(--ws-ink-2);
 		cursor: pointer;
+	}
+	.fm-icon-btn::after {
+		content: '';
+		position: absolute;
+		inset: -8px;
 	}
 	.fm-icon-btn.is-active {
 		background: var(--ws-surface-muted);
@@ -970,9 +938,6 @@
 	}
 
 	@media (hover: hover) and (pointer: fine) {
-		.fm-seg-btn:hover {
-			color: var(--ws-ink);
-		}
 		.fm-icon-btn:hover {
 			background: var(--ws-hover-canvas);
 			color: var(--ws-ink);
@@ -1019,16 +984,9 @@
 		.fm-tool-sep {
 			margin: 0 2px;
 		}
-		.fm-seg-btn {
-			min-height: 44px;
-			height: 44px;
-			padding: 0 10px;
-		}
 		.fm-icon-btn {
-			min-height: 44px;
-			height: 44px;
-			min-width: 40px;
-			width: 40px;
+			width: 30px;
+			height: 30px;
 		}
 		.fm-zoom-val {
 			min-width: 34px;

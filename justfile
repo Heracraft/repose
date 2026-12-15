@@ -77,7 +77,7 @@ done-check paths="cmd internal":
     # so the agreement between the CLI, its pages and the agent guide was
     # run by nothing anyone runs before saying done.
     go test ./internal/cli -run 'TestDocs|TestEvery|TestSuccessOutputNamesNoCommand|TestCLIReassures|AgentGuide' -count=1
-    cd apps/web && pnpm exec vitest run src/lib/docs.test.ts src/lib/copy.test.ts
+    cd apps/web && pnpm exec vitest run src/lib/docs.test.ts src/lib/copy.test.ts src/lib/workspace/ui-guardrails.test.ts
 
 # --- dashboard -------------------------------------------------------------
 

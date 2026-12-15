@@ -42,6 +42,14 @@ type NarrowProduct struct {
 	ResourceNeeded bool
 	// Fold lowercases the resource: a name the provider reads without case.
 	Fold bool
+	// ResourceCovers, when set, reports whether a grant on resource have
+	// covers resource want (e.g. an S3 bucket covers bucket/prefix, or a
+	// shorter S3/SSM prefix covers a longer one, DECISIONS I-2337).
+	ResourceCovers func(have, want string) bool
+	// SensitiveRead marks products whose :read access reads secret values,
+	// parameter values, or raw application data/object/queue stores
+	// (DECISIONS I-2344). Such scopes are never auto-approved by --auto-read.
+	SensitiveRead bool
 }
 
 func (p NarrowProduct) allowsAccess(a string) bool {
@@ -62,10 +70,56 @@ func (p NarrowProduct) allowsAccess(a string) bool {
 // MaxNeeds bounds a narrow scope's parts.
 const MaxNeeds = 10
 
-// covers reports whether a reaches everything b does: the same product,
-// edit or the same access, and all of it or the same resource.
-func (a Need) covers(b Need) bool {
-	return a.Product == b.Product && (a.Access == "edit" || a.Access == b.Access) && (a.Resource == "" || a.Resource == b.Resource)
+// needCovers reports whether a reaches everything b does: the same product,
+// edit or the same access, and all of it, the same resource, or a resource
+// covering b's according to the product's ResourceCovers rule.
+func needCovers(a, b Need, products map[string]NarrowProduct) bool {
+	if a.Product != b.Product || (a.Access != "edit" && a.Access != b.Access) {
+		return false
+	}
+	if a.Resource == "" || a.Resource == b.Resource {
+		return true
+	}
+	if b.Resource == "" {
+		return false
+	}
+	if p, ok := products[a.Product]; ok && p.ResourceCovers != nil {
+		return p.ResourceCovers(a.Resource, b.Resource)
+	}
+	return false
+}
+
+// canonicalizeNeeds drops redundant covered needs, sorts, and returns the
+// canonical comma-joined scope string.
+func canonicalizeNeeds(all []Need, products map[string]NarrowProduct) ([]Need, string) {
+	needs := make([]Need, 0, len(all))
+	for i, n := range all {
+		covered := false
+		for j, m := range all {
+			if i != j && needCovers(m, n, products) && (!needCovers(n, m, products) || j < i) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			needs = append(needs, n)
+		}
+	}
+	sort.Slice(needs, func(i, j int) bool {
+		a, b := needs[i], needs[j]
+		if a.Product != b.Product {
+			return a.Product < b.Product
+		}
+		if a.Resource != b.Resource {
+			return a.Resource < b.Resource
+		}
+		return a.Access < b.Access
+	})
+	parts := make([]string, len(needs))
+	for i, n := range needs {
+		parts[i] = n.String()
+	}
+	return needs, strings.Join(parts, ",")
 }
 
 // ParseNarrow returns scope's needs, in order and with none another one
@@ -102,33 +156,8 @@ func ParseNarrow(scope string, products map[string]NarrowProduct) (needs []Need,
 	if len(all) == 0 || len(all) > MaxNeeds {
 		return nil, "", false
 	}
-	for i, n := range all {
-		covered := false
-		for j, m := range all {
-			if i != j && m.covers(n) && (!n.covers(m) || j < i) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
-			needs = append(needs, n)
-		}
-	}
-	sort.Slice(needs, func(i, j int) bool {
-		a, b := needs[i], needs[j]
-		if a.Product != b.Product {
-			return a.Product < b.Product
-		}
-		if a.Resource != b.Resource {
-			return a.Resource < b.Resource
-		}
-		return a.Access < b.Access
-	})
-	parts := make([]string, len(needs))
-	for i, n := range needs {
-		parts[i] = n.String()
-	}
-	return needs, strings.Join(parts, ","), true
+	needs, canonical = canonicalizeNeeds(all, products)
+	return needs, canonical, true
 }
 
 // Narrow parses s as d's narrow scope: its needs and canonical form, ok
@@ -141,10 +170,54 @@ func (d *Definition) Narrow(s string) ([]Need, string, bool) {
 	return needs, c, true
 }
 
+// NarrowProblem returns a plain sentence explaining why s was refused as a
+// narrow scope of d when s parses against d.Products but fails d.NarrowCheck,
+// or "" when s is valid or syntactically not a narrow scope of d
+// (DECISIONS I-2337).
+func (d *Definition) NarrowProblem(s string) string {
+	needs, _, ok := ParseNarrow(s, d.Products)
+	if !ok {
+		return ""
+	}
+	if d.NarrowCheck != nil && !d.NarrowCheck(needs) {
+		if d.NarrowReason != nil {
+			return d.NarrowReason(needs)
+		}
+		return "The scope is not supported."
+	}
+	return ""
+}
+
 // IsNarrow reports whether s is a narrow scope of d.
 func (d *Definition) IsNarrow(s string) bool {
 	_, _, ok := d.Narrow(s)
 	return ok
+}
+
+// HasNarrow reports whether d supports narrow scopes.
+func (d *Definition) HasNarrow() bool {
+	return len(d.Products) > 0
+}
+
+// IsAutoReadable reports whether s may be approved automatically when a
+// connector has auto_read enabled (DECISIONS I-2344): s must be a valid narrow
+// scope of d (never a broad preset like viewer or editor), every part must
+// request read access only, and no referenced product may be marked
+// SensitiveRead.
+func (d *Definition) IsAutoReadable(s string) bool {
+	needs, _, ok := d.Narrow(s)
+	if !ok || len(needs) == 0 {
+		return false
+	}
+	for _, n := range needs {
+		if n.Access != "read" {
+			return false
+		}
+		if p, ok := d.Products[n.Product]; !ok || p.SensitiveRead {
+			return false
+		}
+	}
+	return true
 }
 
 // CanonicalScope is s as the api stores it: a narrow scope in its
@@ -172,29 +245,86 @@ func (d *Definition) NarrowBaseOf(s string) string {
 // NarrowUnion is a and b's needs together, canonical, when both are
 // narrow scopes of d: asks add up on a machine (DECISIONS I-1912).
 func (d *Definition) NarrowUnion(a, b string) (string, bool) {
-	if !d.IsNarrow(a) || !d.IsNarrow(b) {
-		return "", false
-	}
-	_, c, ok := d.Narrow(a + "," + b)
+	c, _, ok := d.NarrowUnionReason(a, b)
 	return c, ok
 }
 
+// NarrowUnionReason combines two narrow scopes a and b and, when both are
+// valid narrow scopes of d but their union is refused (past MaxNeeds or
+// failing NarrowCheck), returns the reason why (DECISIONS I-2337).
+func (d *Definition) NarrowUnionReason(a, b string) (canonical, reason string, ok bool) {
+	na, _, okA := d.Narrow(a)
+	if !okA {
+		return "", "", false
+	}
+	nb, _, okB := d.Narrow(b)
+	if !okB {
+		return "", "", false
+	}
+	combined := make([]Need, 0, len(na)+len(nb))
+	combined = append(combined, na...)
+	combined = append(combined, nb...)
+	merged, canon := canonicalizeNeeds(combined, d.Products)
+	if len(merged) > MaxNeeds {
+		return "", "The combined scope exceeds the 10-part narrow scope limit.", false
+	}
+	if d.NarrowCheck != nil && !d.NarrowCheck(merged) {
+		if d.NarrowReason != nil {
+			return "", d.NarrowReason(merged), false
+		}
+		return "", "The combined scope exceeds the provider's narrow scope limit.", false
+	}
+	return canon, "", true
+}
+
 // scopeTextRe is the characters a scope may hold: a preset's name, or a
-// narrow scope's parts.
-var scopeTextRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:,/ -]{0,511}$`)
+// narrow scope's parts. Includes #, +, =, and @ for AWS log groups,
+// Secrets Manager secret names, S3 prefixes, and CodePipeline names
+// (DECISIONS I-2337).
+var scopeTextRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:,/ #+=@-]{0,511}$`)
 
 // ValidScopeText reports whether s has a scope's shape, the check hostd
 // and repose-ask make before the api checks it against the connector.
 func ValidScopeText(s string) bool { return scopeTextRe.MatchString(s) }
 
 // ScopeCovers reports whether a grant at have reaches everything want
-// names: the same scope, or narrow scopes where want adds nothing.
+// names: the same scope, a preset covering a narrow scope (when
+// PresetCovers allows it), or narrow scopes where want adds nothing.
 func (d *Definition) ScopeCovers(have, want string) bool {
-	if have == want || d.CanonicalScope(have) == d.CanonicalScope(want) {
+	if have == want {
 		return true
 	}
-	u, ok := d.NarrowUnion(have, want)
-	return ok && u == d.CanonicalScope(have)
+	if d.isPreset(have) {
+		if d.PresetCovers == nil {
+			return false
+		}
+		wantNeeds, _, ok := d.Narrow(want)
+		return ok && d.PresetCovers(have, wantNeeds)
+	}
+	haveNeeds, haveCanon, okH := d.Narrow(have)
+	if !okH {
+		return false
+	}
+	wantNeeds, wantCanon, okW := d.Narrow(want)
+	if !okW {
+		return false
+	}
+	if haveCanon == wantCanon {
+		return true
+	}
+	for _, wn := range wantNeeds {
+		covered := false
+		for _, hn := range haveNeeds {
+			if needCovers(hn, wn, d.Products) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
 }
 
 // zoneRe is a DNS zone name: labels of letters, digits and hyphens.
@@ -222,12 +352,39 @@ func formatProductSummary(name string, access []string, resource string, needed 
 	return s
 }
 
+// compactScopeHelpThreshold is the product count above which ScopeHelp
+// switches from listing every full pattern to a compact product-name list
+// pointing at `repose-mcp status --json` for resource formats (DECISIONS
+// I-2337). Small kinds (GitHub, Cloudflare) keep their exact full line.
+const compactScopeHelpThreshold = 8
+
+func formatCompactNarrowList(narrow []string) string {
+	items := make([]string, 0, len(narrow))
+	for _, s := range narrow {
+		name, rest, _ := strings.Cut(s, ":")
+		// Keep ":read" on read-only products so agents know immediately
+		// which products accept only read without trying edit first.
+		if rest == "read" || strings.HasPrefix(rest, "read:") || strings.HasPrefix(rest, "read[") {
+			items = append(items, name+":read")
+		} else {
+			items = append(items, name)
+		}
+	}
+	return "<product>:<read|edit>[:<resource>] for " + strings.Join(items, ", ") + " (join with commas; run repose-mcp status --json for resource formats)"
+}
+
 func formatScopeHelp(narrow, presets []string) string {
+	narrowPart := ""
+	if len(narrow) > compactScopeHelpThreshold {
+		narrowPart = "narrow scopes: " + formatCompactNarrowList(narrow)
+	} else if len(narrow) > 0 {
+		narrowPart = "narrow scopes: " + strings.Join(narrow, ", ") + " (join with commas)"
+	}
 	switch {
-	case len(narrow) > 0 && len(presets) > 0:
-		return "narrow scopes: " + strings.Join(narrow, ", ") + " (join with commas); presets: " + strings.Join(presets, ", ")
-	case len(narrow) > 0:
-		return "narrow scopes: " + strings.Join(narrow, ", ") + " (join with commas)"
+	case narrowPart != "" && len(presets) > 0:
+		return narrowPart + "; presets: " + strings.Join(presets, ", ")
+	case narrowPart != "":
+		return narrowPart
 	case len(presets) > 0:
 		return "presets: " + strings.Join(presets, ", ")
 	default:
@@ -235,29 +392,81 @@ func formatScopeHelp(narrow, presets []string) string {
 	}
 }
 
+// formatScopeHint returns a targeted hint when invalidScope names known
+// product(s) from narrow (e.g. "pricing:edit" -> "pricing accepts pricing:read"),
+// falling back to formatScopeHelp when no product matches (DECISIONS I-2337).
+func formatScopeHint(invalidScope string, narrow, presets []string) string {
+	if invalidScope != "" && len(narrow) > compactScopeHelpThreshold {
+		byName := make(map[string]string, len(narrow))
+		for _, s := range narrow {
+			name, _, _ := strings.Cut(s, ":")
+			byName[name] = s
+		}
+		var matched []string
+		seen := map[string]bool{}
+		for _, part := range strings.Split(invalidScope, ",") {
+			prod, _, _ := strings.Cut(strings.TrimSpace(part), ":")
+			prod = strings.ToLower(prod)
+			if pat, ok := byName[prod]; ok && !seen[prod] {
+				seen[prod] = true
+				matched = append(matched, pat)
+				if len(matched) == 4 {
+					break
+				}
+			}
+		}
+		if len(matched) > 0 {
+			out := "accepted syntax: " + strings.Join(matched, ", ")
+			if len(presets) > 0 {
+				out += "; presets: " + strings.Join(presets, ", ")
+			}
+			return out
+		}
+	}
+	return formatScopeHelp(narrow, presets)
+}
+
+func (d *Definition) initNarrowCache() {
+	d.narrowOnce.Do(func() {
+		if len(d.Products) > 0 {
+			names := make([]string, 0, len(d.Products))
+			for k := range d.Products {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			out := make([]string, 0, len(names))
+			for _, k := range names {
+				p := d.Products[k]
+				out = append(out, formatProductSummary(k, p.Access, p.Resource, p.ResourceNeeded))
+			}
+			d.narrowSummary = out
+		}
+		d.scopeHelp = formatScopeHelp(d.narrowSummary, d.ScopeNames())
+	})
+}
+
 // NarrowSummary returns the sorted product:access[:resource] patterns d accepts
 // for narrow scopes, or nil when d has no narrow products (DECISIONS I-2088).
 func (d *Definition) NarrowSummary() []string {
-	if len(d.Products) == 0 {
+	d.initNarrowCache()
+	if len(d.narrowSummary) == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(d.Products))
-	for k := range d.Products {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	out := make([]string, 0, len(names))
-	for _, k := range names {
-		p := d.Products[k]
-		out = append(out, formatProductSummary(k, p.Access, p.Resource, p.ResourceNeeded))
-	}
-	return out
+	return append([]string(nil), d.narrowSummary...)
 }
 
 // ScopeHelp is one plain line naming d's narrow scopes (when it has any) and
 // its preset scopes, for agent-facing errors and usage hints (DECISIONS I-2088).
 func (d *Definition) ScopeHelp() string {
-	return formatScopeHelp(d.NarrowSummary(), d.ScopeNames())
+	d.initNarrowCache()
+	return d.scopeHelp
+}
+
+// ScopeHintFor returns targeted syntax guidance when invalidScope names known
+// products of d, else d.ScopeHelp() (DECISIONS I-2337).
+func (d *Definition) ScopeHintFor(invalidScope string) string {
+	d.initNarrowCache()
+	return formatScopeHint(invalidScope, d.narrowSummary, d.ScopeNames())
 }
 
 // Bounds on delivered narrow-scope resource regexes (DECISIONS I-2097).

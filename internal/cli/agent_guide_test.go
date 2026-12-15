@@ -75,6 +75,7 @@ var guestCommands = map[string]string{
 	"jq":        "images/guest/Dockerfile:jq",
 	"git":       "images/guest/Dockerfile:git",
 	"gh":        "images/guest/Dockerfile:gh",
+	"az":        "images/guest/rootfs/usr/local/bin/az:REPOSE_AZ_GRANT_SIG",
 	"npm":       "images/guest/Dockerfile:nodejs",
 	"npx":       "images/guest/Dockerfile:nodejs",
 	"go":        "images/guest/Dockerfile:go",

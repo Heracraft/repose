@@ -255,7 +255,24 @@ func (m *codexAppServerManager) ensureProcess(ctx context.Context, binPath strin
 	}
 	m.proc = proc
 	m.mu.Unlock()
+	if m.runner != nil {
+		m.runner.triggerRelaySync()
+	}
 	return proc, nil
+}
+
+// PIDs returns the live process ID of the shared codex app-server daemon so
+// guestd deduplicates it from raw windowless agents (I-2340).
+func (m *codexAppServerManager) PIDs() []int {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.proc != nil && m.proc.isAlive() && m.proc.pid > 1 {
+		return []int{m.proc.pid}
+	}
+	return nil
 }
 
 func startCodexAppServerProcess(ctx context.Context, binPath, homeDir string) (*codexAppServerProcess, error) {
@@ -665,6 +682,27 @@ func (s *codexTurnSink) handleApprovalRequest(reqID, method string, params json.
 			scope = "session"
 		}
 		return map[string]any{"permissions": req.Permissions, "scope": scope}
+
+	case "item/tool/requestUserInput":
+		parsed, err := parseCodexUserInputRequest(params)
+		if err != nil || len(parsed.Questions) == 0 || s.runner == nil {
+			return map[string]any{"answers": map[string]any{}}
+		}
+		reason := parsed.Questions[0].Question
+		if len(parsed.Questions) > 1 {
+			reason = fmt.Sprintf("Codex has %d questions.", len(parsed.Questions))
+		}
+		dec, cancelled := s.runner.requestQuestionnaire(
+			s.ctx,
+			s.machine,
+			s.threadID,
+			s.turnID,
+			fmt.Sprintf("codex-%s-%s", shortRandHex(3), reqID),
+			AgentCodex,
+			reason,
+			parsed.Questions,
+		)
+		return buildCodexUserInputResponse(parsed.Questions, dec.Answers, cancelled || !dec.Allow)
 
 	default:
 		return map[string]any{"decision": "decline"}

@@ -5,6 +5,7 @@
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import * as api from '$lib/workspace/api';
 	import { formatApprovalScopeInline } from '$lib/workspace/approvalFormat';
+	import { enhanceMarkdown, type EnhanceMarkdownOptions } from '$lib/workspace/diagrams';
 	import { formatFileAnchor } from '$lib/workspace/fs';
 	import { isMachineTransitional, transitionalBannerText } from '$lib/workspace/machineState';
 	import {
@@ -14,6 +15,7 @@
 		type MarkdownFileClick
 	} from '$lib/workspace/markdown';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
+	import { isPeerSendToolStep, parseTurnPeerMessage } from '$lib/workspace/relayUi';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
 	import { splitStableMarkdownBlocks } from '$lib/workspace/streamingMarkdown';
 	import type {
@@ -28,6 +30,8 @@
 	import AsideCard from './AsideCard.svelte';
 	import AttachmentLightbox from './AttachmentLightbox.svelte';
 	import ComposerBar from './ComposerBar.svelte';
+	import PeerMessageCard from './PeerMessageCard.svelte';
+	import PeerSendCard from './PeerSendCard.svelte';
 	import RewindDialog from './RewindDialog.svelte';
 	import SubagentActivityStrip from './SubagentActivityStrip.svelte';
 	import TriggerOriginCard from './TriggerOriginCard.svelte';
@@ -114,7 +118,7 @@
 			rewindTarget = null;
 			if (res) {
 				toast.success(
-					res.reverted_files ? 'Rewound chat and restored files' : 'Rewound chat to composer'
+					res.reverted_files ? 'Rewound thread and restored files' : 'Rewound to composer'
 				);
 			}
 		} catch (err) {
@@ -278,6 +282,7 @@
 
 	type TurnSegment =
 		| { kind: 'steps'; id: string; steps: ToolStep[] }
+		| { kind: 'peer_send'; id: string; step: ToolStep }
 		| { kind: 'text'; id: string; text: string };
 
 	const turnSegmentsCache = new WeakMap<
@@ -302,35 +307,9 @@
 			}
 		}
 
-		if (blocks.length === 0) {
-			const out: TurnSegment[] = [];
-			if (steps.length > 0) {
-				out.push({ kind: 'steps', id: `${turn.id}-steps`, steps });
-			}
-			if (hasRealAssistantReply(turn)) {
-				out.push({ kind: 'text', id: `${turn.id}-text`, text: turn.assistant_md });
-			}
-			if (!turn.streaming) {
-				turnSegmentsCache.set(turn, {
-					stepsLen: steps.length,
-					blocksLen: blocks.length,
-					mdLen,
-					segments: out
-				});
-			}
-			return out;
-		}
-
-		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local lookup inside helper
-		const stepById = new Map<string, ToolStep>();
-		for (const s of steps) {
-			stepById.set(s.id, s);
-		}
-		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside helper
-		const usedStepIds = new Set<string>();
+		let segIdx = 0;
 		const segments: TurnSegment[] = [];
 		let pendingSteps: ToolStep[] = [];
-		let segIdx = 0;
 
 		const flushSteps = () => {
 			if (pendingSteps.length > 0) {
@@ -343,12 +322,52 @@
 			}
 		};
 
+		const pushStep = (st: ToolStep) => {
+			if (isPeerSendToolStep(st)) {
+				flushSteps();
+				segments.push({
+					kind: 'peer_send',
+					id: `${turn.id}-peer-${st.id}`,
+					step: st
+				});
+			} else {
+				pendingSteps.push(st);
+			}
+		};
+
+		if (blocks.length === 0) {
+			for (const st of steps) {
+				pushStep(st);
+			}
+			flushSteps();
+			if (hasRealAssistantReply(turn)) {
+				segments.push({ kind: 'text', id: `${turn.id}-text`, text: turn.assistant_md });
+			}
+			if (!turn.streaming) {
+				turnSegmentsCache.set(turn, {
+					stepsLen: steps.length,
+					blocksLen: blocks.length,
+					mdLen,
+					segments
+				});
+			}
+			return segments;
+		}
+
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local lookup inside helper
+		const stepById = new Map<string, ToolStep>();
+		for (const s of steps) {
+			stepById.set(s.id, s);
+		}
+		// eslint-disable-next-line svelte/prefer-svelte-reactivity -- local accumulator inside helper
+		const usedStepIds = new Set<string>();
+
 		for (const blk of blocks) {
 			if (blk.kind === 'step' && blk.step_id) {
 				const st = stepById.get(blk.step_id);
 				if (st && !usedStepIds.has(st.id)) {
 					usedStepIds.add(st.id);
-					pendingSteps.push(st);
+					pushStep(st);
 				}
 			} else if (blk.kind === 'text' && blk.text) {
 				const trimmed = blk.text.trim();
@@ -370,7 +389,7 @@
 
 		for (const s of steps) {
 			if (!usedStepIds.has(s.id)) {
-				pendingSteps.push(s);
+				pushStep(s);
 			}
 		}
 		flushSteps();
@@ -564,27 +583,21 @@
 	}
 
 	function renderAssistantMarkdown(source: string, cacheable = true): string {
+		const baseDir = thread?.worktree || workspaceStore.activeWorktreePath || undefined;
+		const cacheKey = `${baseDir ?? ''}\0${source}`;
 		if (cacheable) {
-			const hit = mdRenderCache.get(source);
+			const hit = mdRenderCache.get(cacheKey);
 			if (hit !== undefined) {
-				mdRenderCache.delete(source);
-				mdRenderCache.set(source, hit);
+				mdRenderCache.delete(cacheKey);
+				mdRenderCache.set(cacheKey, hit);
 				return hit;
 			}
 		}
-		const html = renderMarkdown(source);
-		const out = html.replace(
-			/<code class="ws-inline-code">([^<]*)<\/code>/g,
-			(match, inner: string) => {
-				const plainLen = inner.replace(/&[a-z#0-9]+;/gi, '_').length;
-				if (plainLen > 28) {
-					return `<code class="ws-inline-code ws-inline-code--wrap">${inner}</code>`;
-				}
-				return match;
-			}
-		);
-		if (cacheable) {
-			mdRenderCache.set(source, out);
+		const out = renderMarkdown(source, { baseDir, streaming: !cacheable });
+		// Skip caching blocks that still contain a pending lazy diagram placeholder so
+		// re-renders after the diagram module loads emit the synchronous SVG directly.
+		if (cacheable && !out.includes('data-ws-diagram-state="pending"')) {
+			mdRenderCache.set(cacheKey, out);
 			if (mdRenderCache.size > MAX_RENDER_CACHE) {
 				const oldest = mdRenderCache.keys().next().value;
 				if (oldest !== undefined) mdRenderCache.delete(oldest);
@@ -917,12 +930,20 @@
 		});
 	}
 
-	function markdownCopyDelegate(node: HTMLElement): { destroy: () => void } {
+	function markdownCopyDelegate(
+		node: HTMLElement,
+		opts?: EnhanceMarkdownOptions
+	): { update: (next?: EnhanceMarkdownOptions) => void; destroy: () => void } {
 		const handler = (ev: MouseEvent) => handleMarkdownClick(ev, handleMarkdownFileLink);
 		node.addEventListener('click', handler);
+		const enhanced = enhanceMarkdown(node, opts);
 		return {
+			update(next?: EnhanceMarkdownOptions) {
+				enhanced.update(next);
+			},
 			destroy() {
 				node.removeEventListener('click', handler);
+				enhanced.destroy();
 			}
 		};
 	}
@@ -1270,7 +1291,10 @@
 				class="timeline-scroll ws-scroll"
 				bind:this={scrollEl}
 				onscroll={handleScroll}
-				use:markdownCopyDelegate
+				use:markdownCopyDelegate={{
+					machine: thread?.machine || machine?.slug || '',
+					worktree: thread?.worktree || workspaceStore.activeWorktreePath || undefined
+				}}
 				use:pinOnResize
 				role="region"
 				aria-label="Thread conversation"
@@ -1311,6 +1335,7 @@
 					)}
 					{@const isFindMatch = findMatches.includes(turn.id)}
 					{@const isFindActive = activeFindTurnId === turn.id}
+					{@const peerTurn = parseTurnPeerMessage(turn)}
 					<article
 						class="turn"
 						class:is-find-match={isFindMatch}
@@ -1326,6 +1351,8 @@
 									<span>{turn.system_note}</span>
 								</div>
 							{/if}
+						{:else if peerTurn}
+							<PeerMessageCard {turn} peer={peerTurn} machine={thread?.machine} />
 						{:else if turn.prompt || (turn.attachments && turn.attachments.length > 0)}
 							{@const turnAtts = Array.isArray(turn.attachments) ? turn.attachments : []}
 							{@const longPrompt = isLongPrompt(turn.prompt)}
@@ -1509,11 +1536,11 @@
 													disabled={rewindDisabled}
 													title={rewindDisabled
 														? 'Wait for the active turn to finish'
-														: 'Rewind to before this message and edit in the composer'}
+														: 'Rewind thread to before this message'}
 													onclick={() => void openRewindDialog(turn, turnIdx)}
 												>
 													<Icons name="arrow-left" size={12} />
-													<span>Edit from here</span>
+													<span>Rewind</span>
 												</button>
 											{/if}
 											{#if canEdit}
@@ -1544,6 +1571,8 @@
 									paused={turnPausedForApproval}
 									durationMs={turnSegments.length === 1 ? turn.duration_ms : undefined}
 								/>
+							{:else if seg.kind === 'peer_send'}
+								<PeerSendCard step={seg.step} machine={thread?.machine} />
 							{:else if isTurnActive && segIdx === turnSegments.length - 1}
 								{@const mdBlocks = splitStableMarkdownBlocks(seg.text)}
 								{#each mdBlocks as block, blockIdx (`${seg.id}:b:${blockIdx}`)}
@@ -1698,7 +1727,7 @@
 
 			<div class="dock-inner">
 				{#if showDockApproval && firstPending}
-					{#if firstPending.kind === 'question' || firstPending.kind === 'secret'}
+					{#if firstPending.kind === 'question' || firstPending.kind === 'secret' || firstPending.kind === 'questionnaire'}
 						<div class="dock-approval-card">
 							<ApprovalCard approval={firstPending} showShortcuts={false} />
 						</div>
@@ -1931,12 +1960,12 @@
 	open={rewindTarget !== null}
 	turnIndex={rewindTarget?.turnIdx ?? 0}
 	laterTurnsCount={rewindTarget ? Math.max(0, turns.length - 1 - rewindTarget.turnIdx) : 0}
-	promptPreview={rewindTarget?.turn.prompt ?? ''}
 	checkpoints={rewindCheckpoints}
 	loadingCheckpoints={rewindLoadingCp}
 	busy={workspaceStore.rewinding}
 	onCancel={closeRewindDialog}
 	onConfirm={(revertFiles) => void confirmRewind(revertFiles)}
+	onInspectDiff={(ordinal) => workspaceStore.openChanges({ turnOrdinal: ordinal })}
 />
 
 <style>
@@ -2748,7 +2777,7 @@
 
 	/* Assistant Markdown Prose (14px, 1.6 line-height) */
 	.ws-md {
-		font-size: var(--ws-text-base);
+		font-size: var(--ws-chat-font-size, var(--ws-text-base));
 		line-height: 1.6;
 		color: var(--hk-text);
 		word-break: break-word;
@@ -2777,130 +2806,10 @@
 		line-height: 1.45;
 		font-weight: 600;
 	}
-	.ws-md :global(blockquote) {
-		margin: 0 0 12px;
-		padding: 2px 0 2px 12px;
-		border-left: 2px solid var(--hk-border-strong);
-		color: var(--hk-text-2);
-	}
 	.ws-md :global(hr) {
 		border: 0;
 		border-top: 1px solid var(--ws-border-soft);
 		margin: 16px 0;
-	}
-	.ws-md :global(.ws-md-link) {
-		color: var(--hk-accent);
-		text-decoration: underline;
-		text-underline-offset: 3px;
-		text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
-	}
-	.ws-md :global(.ws-md-file-link) {
-		display: inline;
-		padding: 0;
-		border: 0;
-		background: transparent;
-		color: var(--hk-accent);
-		font: inherit;
-		cursor: pointer;
-		text-decoration: underline;
-		text-underline-offset: 3px;
-		text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
-		-webkit-box-decoration-break: clone;
-		box-decoration-break: clone;
-	}
-	.ws-md :global(.ws-md-file-link .ws-inline-code) {
-		background: transparent;
-		border: 0;
-		padding: 0;
-		color: inherit;
-		font-family: var(--hk-font-mono);
-		font-size: 0.875em;
-	}
-	.ws-md :global(.ws-code-block) {
-		position: relative;
-		margin: 10px 0 12px;
-	}
-	.ws-md :global(.ws-code-head) {
-		position: sticky;
-		top: 0;
-		z-index: 2;
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		height: 32px;
-		padding: 0 8px 0 12px;
-		background: var(--hk-code-bar);
-		border-bottom: 1px solid var(--hk-code-border);
-	}
-	.ws-md :global(.ws-code-foot) {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		height: 30px;
-		padding: 0 8px 0 12px;
-		background: var(--hk-code-bar);
-		border-top: 1px solid var(--hk-code-border);
-	}
-	.ws-md :global(.ws-code-lines) {
-		font-family: var(--hk-font-mono);
-		font-size: var(--ws-text-xs);
-		color: var(--hk-code-muted);
-	}
-	.ws-md {
-		font-size: var(--ws-chat-font-size, var(--ws-text-base));
-	}
-	@media (hover: hover) and (pointer: fine) {
-		.ws-md :global(.ws-code-copy:hover) {
-			background: rgb(255 255 255 / 0.06);
-		}
-	}
-	.ws-md :global(.ws-code-lang) {
-		font-family: var(--hk-font-mono);
-		font-size: var(--ws-text-xs);
-		color: var(--hk-code-muted);
-		text-transform: lowercase;
-	}
-	.ws-md :global(.ws-code-copy) {
-		height: 24px;
-		padding: 0 8px;
-		border: 1px solid var(--hk-code-border);
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--hk-code-key);
-		font-family: var(--hk-font-sans);
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		cursor: pointer;
-	}
-	.ws-md :global(.ws-code-copy[data-copied='true']) {
-		color: #f4f4f5;
-		border-color: rgb(255 255 255 / 0.28);
-	}
-	.ws-md :global(.ws-md-table-wrap) {
-		margin: 10px 0 12px;
-		overflow-x: auto;
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-	}
-	.ws-md :global(table) {
-		width: 100%;
-		border-collapse: collapse;
-		font-size: var(--ws-text-md);
-		line-height: 1.45;
-	}
-	.ws-md :global(th),
-	.ws-md :global(td) {
-		padding: 8px 10px;
-		border-bottom: 1px solid var(--ws-border-soft);
-		text-align: left;
-	}
-	.ws-md :global(th) {
-		background: var(--ws-rail-bg);
-		font-weight: 600;
-		color: var(--hk-text);
-	}
-	.ws-md :global(tr:last-child td) {
-		border-bottom: 0;
 	}
 
 	/* Calm Turn Footer (no permanent token/model telemetry wall) */
@@ -3599,14 +3508,6 @@
 			height: 44px;
 			padding: 0;
 		}
-		.ws-md :global(.ws-code-head) {
-			min-height: 44px;
-		}
-		.ws-md :global(.ws-code-copy) {
-			min-height: 44px;
-			min-width: 44px;
-			padding: 0 12px;
-		}
 	}
 
 	@media (hover: hover) and (pointer: fine) {
@@ -3663,12 +3564,6 @@
 		}
 		.plan-btn--primary:hover:not(:disabled) {
 			opacity: 0.9;
-		}
-		.ws-md :global(.ws-md-link:hover) {
-			text-decoration-color: currentColor;
-		}
-		.ws-md :global(.ws-md-file-link:hover) {
-			text-decoration-color: currentColor;
 		}
 		.turn-btn:hover {
 			background: var(--ws-hover-canvas);

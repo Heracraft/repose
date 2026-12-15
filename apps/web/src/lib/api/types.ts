@@ -952,6 +952,10 @@ export interface QuestionGrant {
 	repo?: string;
 	/** With no repo: how many repositories it reaches. */
 	repos?: number;
+	/** Existing live grant scope this ask replaces, if any. */
+	live_scope?: string;
+	/** Existing live grant expiry, if any. */
+	live_until?: string;
 }
 
 /** A connector kind's connect form (GET /connectors/kinds, I-1834). */
@@ -960,6 +964,7 @@ export interface ConnectorKind {
 	title: string;
 	method: 'relay' | 'mint' | 'federate';
 	has_token: boolean;
+	has_narrow?: boolean;
 	inputs: {
 		name: string;
 		label: string;
@@ -1020,6 +1025,12 @@ export interface Connector {
 	created_at: string;
 	/** The provider's MCP server did not answer at the last check (a Coolify with MCP off): machines get no MCP entry for it. */
 	mcp_off?: boolean;
+	/** Extend a live grant when an agent asks for more time at a covered scope. */
+	auto_extend?: boolean;
+	/** Approve safe read-only narrow scopes without asking the owner. */
+	auto_read?: boolean;
+	/** The connector supports narrow scopes. */
+	has_narrow?: boolean;
 }
 
 /** One repository returned by GET /connectors/github/repos (I-2334). */

@@ -47,14 +47,28 @@ func TestConnectorsCLI(t *testing.T) {
 	step("grant coolify --for 2h", ConnectorsGrantCmd(ctx, e, "coolify", p.Slug, "", "2h"))
 	step("grants", ConnectorsGrantsCmd(ctx, e, "", p.Slug, false))
 	step("grants coolify", ConnectorsGrantsCmd(ctx, e, "coolify", "", false))
-	step("set coolify --auto-extend on", ConnectorsSetCmd(ctx, e, "coolify", true))
+	on, off := true, false
+	step("set coolify --auto-extend on", ConnectorsSetCmd(ctx, e, "coolify", ConnectorsSetOptions{AutoExtend: &on}))
 	if c, err := e.Client.GetConnector(ctx, "coolify"); err != nil || !c.AutoExtend {
 		t.Fatalf("auto-extend on: %+v %v", c, err)
 	}
-	step("set coolify --auto-extend off", ConnectorsSetCmd(ctx, e, "coolify", false))
+	step("set coolify --auto-extend off", ConnectorsSetCmd(ctx, e, "coolify", ConnectorsSetOptions{AutoExtend: &off}))
 	if c, err := e.Client.GetConnector(ctx, "coolify"); err != nil || c.AutoExtend {
 		t.Fatalf("auto-extend off: %+v %v", c, err)
 	}
+	step("add cloudflare --input ... --auto-read", ConnectorsAddWithOptions(ctx, e, "cloudflare", "", "", []string{"account_id=0123456789abcdef0123456789abcdef"}, ConnectorsAddOptions{AutoRead: true}, token("")))
+	if c, err := e.Client.GetConnector(ctx, "cloudflare"); err != nil || !c.AutoRead {
+		t.Fatalf("add --auto-read: %+v %v", c, err)
+	}
+	step("set cloudflare --auto-read off", ConnectorsSetCmd(ctx, e, "cloudflare", ConnectorsSetOptions{AutoRead: &off}))
+	if c, err := e.Client.GetConnector(ctx, "cloudflare"); err != nil || c.AutoRead {
+		t.Fatalf("auto-read off: %+v %v", c, err)
+	}
+	step("set cloudflare --auto-read on", ConnectorsSetCmd(ctx, e, "cloudflare", ConnectorsSetOptions{AutoRead: &on}))
+	if c, err := e.Client.GetConnector(ctx, "cloudflare"); err != nil || !c.AutoRead {
+		t.Fatalf("auto-read on: %+v %v", c, err)
+	}
+	step("rm cloudflare --yes", ConnectorsRmCmd(ctx, e, "cloudflare", true, false))
 	step("revoke coolify", ConnectorsRevokeCmd(ctx, e, "coolify", p.Slug))
 	step("grants --all", ConnectorsGrantsCmd(ctx, e, "", p.Slug, true))
 	step("rm grafana-ops --yes", ConnectorsRmCmd(ctx, e, "grafana-ops", true, false))
@@ -73,7 +87,9 @@ func TestConnectorsCLI(t *testing.T) {
 		{"rm a missing one", ConnectorsRmCmd(ctx, e, "nope", true, false), "no connector named nope"},
 		{"revoke an unknown connector", ConnectorsRevokeCmd(ctx, e, "nope", p.Slug), "no connector named nope"},
 		{"grant for 25h", ConnectorsGrantCmd(ctx, e, "coolify", p.Slug, "", "25h"), "at most 24h"},
-		{"set a missing one", ConnectorsSetCmd(ctx, e, "nope", true), "no connector named nope"},
+		{"set a missing one", ConnectorsSetCmd(ctx, e, "nope", ConnectorsSetOptions{AutoExtend: &on}), "no connector named nope"},
+		{"set auto-read on non-narrow kind", ConnectorsSetCmd(ctx, e, "coolify", ConnectorsSetOptions{AutoRead: &on}), "does not support narrow scopes"},
+		{"add --auto-read on non-narrow kind", ConnectorsAddWithOptions(ctx, e, "coolify", "c3", "https://coolify.example.com", nil, ConnectorsAddOptions{AutoRead: true}, token("")), "does not support narrow scopes"},
 	} {
 		if c.err == nil || !strings.Contains(c.err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", c.what, c.err, c.want)

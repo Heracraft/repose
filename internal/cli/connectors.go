@@ -44,6 +44,11 @@ type Connector struct {
 	// AutoExtend: an agent's ask for more time on its machine's grant, at
 	// the same scope, is granted without asking (DECISIONS I-2050).
 	AutoExtend bool `json:"auto_extend"`
+	// AutoRead: an agent's ask for a safe read-only narrow scope is
+	// granted immediately without waking the owner (DECISIONS I-2344).
+	AutoRead bool `json:"auto_read"`
+	// HasNarrow: the kind accepts narrow scopes.
+	HasNarrow bool `json:"has_narrow,omitempty"`
 	// HasEnv: the kind sets environment variables, so the env default
 	// means something.
 	HasEnv bool `json:"has_env"`
@@ -67,10 +72,11 @@ type ConnectorGrant struct {
 }
 
 type connectInput struct {
-	Kind   string            `json:"kind"`
-	Name   string            `json:"name"`
-	Inputs map[string]string `json:"inputs"`
-	Token  string            `json:"token,omitempty"`
+	Kind     string            `json:"kind"`
+	Name     string            `json:"name"`
+	Inputs   map[string]string `json:"inputs"`
+	Token    string            `json:"token,omitempty"`
+	AutoRead bool              `json:"auto_read,omitempty"`
 }
 
 type grantInput struct {
@@ -241,6 +247,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 
 	var addURL string
 	var addInputs []string
+	var addAutoRead bool
 	add := &cobra.Command{
 		Use:   "add KIND [NAME]",
 		Short: "Connect a provider",
@@ -251,7 +258,7 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		Example: "  repose connectors add coolify --url https://coolify.example.com\n" +
 			"  op read op://ops/grafana/token | repose connectors add grafana \\\n" +
 			"      --url https://grafana.example.com\n" +
-			"  repose connectors add azure --input tenant_id=\"$AZURE_TENANT_ID\"",
+			"  repose connectors add azure --input tenant_id=\"$AZURE_TENANT_ID\" --auto-read",
 		Args: connArgs(1, 2, "KIND and an optional NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := ""
@@ -262,11 +269,12 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return ConnectorsAddCmd(cmd.Context(), e, args[0], name, addURL, addInputs, readConnectorToken(e))
+			return ConnectorsAddWithOptions(cmd.Context(), e, args[0], name, addURL, addInputs, ConnectorsAddOptions{AutoRead: addAutoRead}, readConnectorToken(e))
 		},
 	}
 	add.Flags().StringVar(&addURL, "url", "", "the provider's address (`URL`), https")
 	add.Flags().StringArrayVar(&addInputs, "input", nil, "another value the kind takes (`KEY=VALUE`, repeatable)")
+	add.Flags().BoolVar(&addAutoRead, "auto-read", false, "approve safe read-only narrow scopes without asking")
 	add.Flags().BoolVar(&g.json, "json", false, "print the connector as JSON")
 
 	var rmYes, rmAnyway bool
@@ -345,37 +353,49 @@ func newConnectorsCmd(env func() (*Env, error), g *globalFlags) *cobra.Command {
 		},
 	}
 
-	var setAutoExtend string
+	var setAutoExtend, setAutoRead string
 	set := &cobra.Command{
-		Use:   "set NAME --auto-extend on|off",
+		Use:   "set NAME [--auto-extend on|off] [--auto-read on|off]",
 		Short: "Change a connector's settings",
-		Long: "Change NAME's settings. --auto-extend on gives an agent more time on its\n" +
-			"machine's grant of NAME when it asks, up to 24 hours, at the scope the\n" +
-			"machine has, without a question; you get a notice. A wider scope still\n" +
-			"asks you. Off, the default, asks you every time.",
-		Example: "  repose connectors set aws --auto-extend on",
+		Long: "Change NAME's settings.\n\n" +
+			"--auto-extend on gives an agent more time on its machine's live grant\n" +
+			"of NAME when it asks, up to 24 hours, at a scope the live grant covers,\n" +
+			"without a question; you get a notice. A wider scope still asks you.\n\n" +
+			"--auto-read on grants an agent's ask for a safe read-only narrow scope\n" +
+			"without asking you, and logs a quiet event. Presets, edit scopes, and\n" +
+			"sensitive data or parameter reads still ask you.",
+		Example: "  repose connectors set aws --auto-extend on\n  repose connectors set azure --auto-read on",
 		Args:    connArgs(1, 1, "one NAME"),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !cmd.Flags().Changed("auto-extend") {
-				return cobraUsageError{errors.New("pass --auto-extend on or off")}
+			var opts ConnectorsSetOptions
+			if cmd.Flags().Changed("auto-extend") {
+				v, err := parseOnOff("--auto-extend", setAutoExtend)
+				if err != nil {
+					return err
+				}
+				opts.AutoExtend = &v
 			}
-			var on bool
-			switch setAutoExtend {
-			case "on":
-				on = true
-			case "off":
-			default:
-				return cobraUsageError{fmt.Errorf("--auto-extend is on or off, got %q", setAutoExtend)}
+			if cmd.Flags().Changed("auto-read") {
+				v, err := parseOnOff("--auto-read", setAutoRead)
+				if err != nil {
+					return err
+				}
+				opts.AutoRead = &v
+			}
+			if opts.AutoExtend == nil && opts.AutoRead == nil {
+				return cobraUsageError{errors.New("pass --auto-extend on|off or --auto-read on|off")}
 			}
 			e, err := env()
 			if err != nil {
 				return err
 			}
-			return ConnectorsSetCmd(cmd.Context(), e, args[0], on)
+			return ConnectorsSetCmd(cmd.Context(), e, args[0], opts)
 		},
 	}
 	set.Flags().StringVar(&setAutoExtend, "auto-extend", "", "`on|off`: extend a grant an agent asks more time for, without asking you")
 	_ = set.RegisterFlagCompletionFunc("auto-extend", cobra.FixedCompletions([]string{"on", "off"}, cobra.ShellCompDirectiveNoFileComp))
+	set.Flags().StringVar(&setAutoRead, "auto-read", "", "`on|off`: approve safe read-only narrow scopes without asking you")
+	_ = set.RegisterFlagCompletionFunc("auto-read", cobra.FixedCompletions([]string{"on", "off"}, cobra.ShellCompDirectiveNoFileComp))
 	set.Flags().BoolVar(&g.json, "json", false, "print the connector as JSON")
 
 	var grantScope, grantFor string
@@ -554,14 +574,27 @@ func inputFlag(key string) string {
 	return "--input " + key
 }
 
+// ConnectorsAddOptions are optional settings passed to `repose connectors add`.
+type ConnectorsAddOptions struct {
+	AutoRead bool
+}
+
 // ConnectorsAddCmd implements `repose connectors add KIND [NAME]`.
 func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, inputFlags []string, readToken func(*connectors.Definition) ([]byte, error)) error {
+	return ConnectorsAddWithOptions(ctx, e, kind, name, rawURL, inputFlags, ConnectorsAddOptions{}, readToken)
+}
+
+// ConnectorsAddWithOptions implements `repose connectors add KIND [NAME]` with optional flags.
+func ConnectorsAddWithOptions(ctx context.Context, e *Env, kind, name, rawURL string, inputFlags []string, opts ConnectorsAddOptions, readToken func(*connectors.Definition) ([]byte, error)) error {
 	def := connectors.Lookup(connectors.Kind(kind))
 	if def == nil {
 		return cobraUsageError{fmt.Errorf("KIND is one of %s, got %q", strings.Join(kindNames(), ", "), kind)}
 	}
 	if def.SetupOnly {
 		return exitf(ExitUsage, "Connect %s on the dashboard, through its install: %s/connect/%s", def.Title, connectors.SettingsURL, kind)
+	}
+	if opts.AutoRead && !def.HasNarrow() {
+		return exitf(ExitUsage, "%s does not support narrow scopes.", def.Title)
 	}
 	if name == "" {
 		name = kind
@@ -619,7 +652,7 @@ func ConnectorsAddCmd(ctx context.Context, e *Env, kind, name, rawURL string, in
 		}
 		return exitf(ExitUsage, "%s", err.Error())
 	}
-	in := connectInput{Kind: kind, Name: name, Inputs: norm}
+	in := connectInput{Kind: kind, Name: name, Inputs: norm, AutoRead: opts.AutoRead}
 	if def.HasParent {
 		tok, err := readToken(def)
 		if err != nil {
@@ -715,14 +748,43 @@ func ConnectorsDefaultCmd(ctx context.Context, e *Env, name string) error {
 	return nil
 }
 
-// ConnectorsSetCmd implements `repose connectors set NAME --auto-extend
-// on|off` (DECISIONS I-2050).
-func ConnectorsSetCmd(ctx context.Context, e *Env, name string, autoExtend bool) error {
-	c, err := e.Client.PatchConnector(ctx, name, map[string]any{"auto_extend": autoExtend})
+// ConnectorsSetOptions holds the settings changed by `repose connectors set`.
+type ConnectorsSetOptions struct {
+	AutoExtend *bool
+	AutoRead   *bool
+}
+
+func parseOnOff(flag, val string) (bool, error) {
+	switch val {
+	case "on":
+		return true, nil
+	case "off":
+		return false, nil
+	default:
+		return false, cobraUsageError{fmt.Errorf("%s is on or off, got %q", flag, val)}
+	}
+}
+
+// ConnectorsSetCmd implements `repose connectors set NAME` (DECISIONS I-2050,
+// I-2344).
+func ConnectorsSetCmd(ctx context.Context, e *Env, name string, opts ConnectorsSetOptions) error {
+	patch := map[string]any{}
+	if opts.AutoExtend != nil {
+		patch["auto_extend"] = *opts.AutoExtend
+	}
+	if opts.AutoRead != nil {
+		patch["auto_read"] = *opts.AutoRead
+	}
+	c, err := e.Client.PatchConnector(ctx, name, patch)
 	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr.Status == 400 && strings.Contains(apiErr.Message, "auto_extend") {
-		// An api from before I-2050 refuses the field it does not know.
-		return exitf(ExitGeneric, "This repose api cannot extend grants without asking yet.")
+	if errors.As(err, &apiErr) && apiErr.Status == 400 {
+		if strings.Contains(apiErr.Message, "auto_read") {
+			return exitf(ExitGeneric, "This repose api does not support --auto-read yet.")
+		}
+		if strings.Contains(apiErr.Message, "auto_extend") {
+			// An api from before I-2050 refuses the field it does not know.
+			return exitf(ExitGeneric, "This repose api cannot extend grants without asking yet.")
+		}
 	}
 	if err != nil {
 		return connectorErr(err, name)
@@ -730,11 +792,20 @@ func ConnectorsSetCmd(ctx context.Context, e *Env, name string, autoExtend bool)
 	if e.JSON {
 		return writeJSONOut(e.Out, c)
 	}
-	if autoExtend {
-		_, _ = fmt.Fprintf(e.Out, "An agent that asks for more time on its %s grant gets it without a question, up to 24 hours. You get a notice.\n", name)
-		return nil
+	if opts.AutoExtend != nil {
+		if *opts.AutoExtend {
+			_, _ = fmt.Fprintf(e.Out, "An agent that asks for more time on its %s grant gets it without a question, up to 24 hours. You get a notice.\n", name)
+		} else {
+			_, _ = fmt.Fprintf(e.Out, "An agent that asks for more time on its %s grant waits for your answer.\n", name)
+		}
 	}
-	_, _ = fmt.Fprintf(e.Out, "An agent that asks for more time on its %s grant waits for your answer.\n", name)
+	if opts.AutoRead != nil {
+		if *opts.AutoRead {
+			_, _ = fmt.Fprintf(e.Out, "Safe read-only narrow scopes on %s are granted without asking you. Presets, edit scopes, and sensitive data reads still ask.\n", name)
+		} else {
+			_, _ = fmt.Fprintf(e.Out, "Read-only narrow scopes on %s wait for your answer.\n", name)
+		}
+	}
 	return nil
 }
 

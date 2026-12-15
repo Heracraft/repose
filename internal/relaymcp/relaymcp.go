@@ -53,12 +53,23 @@ type msg struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
+// TokenEnvVar is the environment variable repose-workspace sets for a
+// thread's stdio repose-mcp relay child process (DECISIONS I-2340).
+// Read once at startup and cleared from the environment immediately.
+const TokenEnvVar = "REPOSE_RELAY_TOKEN"
+
+// TokenHeader is the HTTP header carrying the per-thread Workspace capability
+// token to guestd's hook socket. Never logged.
+const TokenHeader = "X-Repose-Relay-Token"
+
 // Server is one stdio session.
 type Server struct {
 	// Socket is guestd's hook socket.
 	Socket string
 	// Version is reported in serverInfo.
 	Version string
+	// Token is an optional per-thread Workspace capability token (I-2340).
+	Token string
 
 	out    io.Writer
 	outMu  sync.Mutex
@@ -202,15 +213,16 @@ func Tools() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "agents_list",
-			"description": "List the coding agents on this machine with their id, agent type, window name, working dir, git branch, tmux pane, state (working/idle/needs_input), reach, queued outbound count, and unread count on self.",
+			"description": "List coding agents and Workspace threads on this machine with their id, agent type, readable name, thread title, working dir, git branch, terminal (workspace/tmux/none), reach (workspace/typed/inbox/none), state (working/idle/needs_input), queued outbound count, and unread count on self.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
 			"name": "agent_send",
-			"description": "Send a message or reply to another agent on this machine. Delivered immediately when idle or inside agent_wait; queued in FIFO order when busy (up to 16 per peer) without clobbering other senders. " +
-				"Replies and turn ends arrive via agent_wait or wake you when you end your turn. For handoffs over 4 KB, write a file in the checkout and send its path.",
-			"inputSchema": map[string]any{"type": "object", "required": []string{"to", "text"}, "properties": map[string]any{
-				"to":       str("peer id, 6+ char short id, name, tmux pane (%N), or unique dir/branch from agents_list"),
+			"description": "Send a message or reply to another agent on this machine, or broadcast to \"@all\" or a list of targets. Delivered immediately when idle (including parked Workspace threads) or inside agent_wait; queued in FIFO order when busy (up to 16 per peer). " +
+				"Replies and turn ends arrive via agent_wait or wake you when you end your turn. Reply 1-to-1 to a broadcast instead of re-broadcasting. For handoffs over 4 KB, write a file in the checkout and send its path.",
+			"inputSchema": map[string]any{"type": "object", "required": []string{"text"}, "properties": map[string]any{
+				"to":       str("peer id, 6+ char short id, name, thread_id, tmux pane (%N), unique dir/branch from agents_list, or \"@all\" to broadcast to all reachable peers"),
+				"targets":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional list of peer targets for a group send (alternative to to; at most 8)"},
 				"text":     str("the message, at most 3.8 KB"),
 				"reply_to": str("optional msg_id of the incoming message you are replying to"),
 				"msg_id":   str("optional idempotency key; a resend with the same msg_id is one message"),
@@ -221,7 +233,7 @@ func Tools() []map[string]any {
 			"description": "Receive the next reply, incoming peer message, turn end, question, or delivery update. Pass block=false for an immediate non-blocking inbox check. " +
 				"For long peer tasks, prefer ending your turn instead of looping on timeout: the relay wakes you when the peer replies or finishes.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
-				"from":      str("optional; filter by peer id, short id, name, pane, dir, or branch"),
+				"from":      str("optional; filter by peer id, short id, name, thread_id, pane, dir, or branch"),
 				"timeout_s": map[string]any{"type": "integer", "description": "seconds to wait when blocking; capped for this client"},
 				"block":     map[string]any{"type": "boolean", "description": "default true; set false to check unread messages without waiting"},
 			}},
@@ -279,6 +291,9 @@ func (s *Server) forward(parent context.Context, method, path string, body []byt
 		return toolText("the agent relay could not be reached", true)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(s.Token); tok != "" {
+		req.Header.Set(TokenHeader, tok)
+	}
 	resp, err := s.http.Do(req)
 	if err != nil {
 		if parent.Err() == nil && ctx.Err() == nil && path == "/relay/wait" && !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, syscall.ENOENT) {

@@ -1,13 +1,19 @@
+<!--
+  Rewind confirmation for a user message. Built on the shared ConfirmDialog
+  (Dialog.svelte + .hk-* primitives; docs/design/dashboard-council/system.md).
+  Rewinds chat only by default; restoring working-tree files is an explicit
+  opt-in checkbox so ordinary prompt edits stay calm and never show unprompted
+  checkout warnings.
+-->
 <script lang="ts">
+	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import { evaluateRewindAvailability } from '$lib/workspace/checkpoints';
 	import type { ThreadCheckpointsResponse } from '$lib/workspace/types';
-	import Icons from '../shell/Icons.svelte';
 
 	let {
 		open = false,
 		turnIndex = 0,
 		laterTurnsCount = 0,
-		promptPreview = '',
 		checkpoints = null,
 		loadingCheckpoints = false,
 		busy = false,
@@ -18,7 +24,6 @@
 		open: boolean;
 		turnIndex: number;
 		laterTurnsCount?: number;
-		promptPreview?: string;
 		checkpoints?: ThreadCheckpointsResponse | null;
 		loadingCheckpoints?: boolean;
 		busy?: boolean;
@@ -27,21 +32,18 @@
 		onInspectDiff?: (ordinal: number) => void;
 	} = $props();
 
-	let sharedCheckoutConfirmed = $state(false);
+	let restoreFiles = $state(false);
 
 	$effect(() => {
 		if (open) {
-			sharedCheckoutConfirmed = false;
+			void turnIndex;
+			restoreFiles = false;
 		}
 	});
 
 	const availability = $derived(evaluateRewindAvailability(checkpoints, turnIndex));
-	const canRevertFiles = $derived(
-		!loadingCheckpoints &&
-			!busy &&
-			availability.checkpointReady &&
-			(!availability.sharedCheckoutWarning || sharedCheckoutConfirmed)
-	);
+	const canRestoreFiles = $derived(!loadingCheckpoints && availability.checkpointReady);
+	const willRestoreFiles = $derived(canRestoreFiles && restoreFiles);
 	const hasTurnDiff = $derived(
 		Boolean(
 			checkpoints?.is_git_repo &&
@@ -49,370 +51,112 @@
 		)
 	);
 
-	function handleKeydown(e: KeyboardEvent): void {
-		if (!open) return;
-		if (e.key === 'Escape' && !busy) {
-			e.preventDefault();
-			e.stopPropagation();
-			onCancel();
-		}
+	const description = $derived(
+		laterTurnsCount > 0
+			? `Removes this turn and ${laterTurnsCount} later ${laterTurnsCount === 1 ? 'turn' : 'turns'}, and returns your prompt to the composer.`
+			: 'Removes this turn and returns your prompt to the composer.'
+	);
+
+	function handleClose(): void {
+		if (!busy) onCancel();
+	}
+
+	function handleConfirm(): void {
+		if (!busy) onConfirm(willRestoreFiles);
+	}
+
+	function handleInspectDiff(): void {
+		if (busy || !onInspectDiff) return;
+		onCancel();
+		onInspectDiff(turnIndex + 1);
 	}
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<ConfirmDialog
+	{open}
+	title="Rewind to here?"
+	{description}
+	confirmLabel={willRestoreFiles ? 'Rewind and restore files' : 'Rewind'}
+	busyLabel="Rewinding…"
+	tone={willRestoreFiles ? 'danger' : 'primary'}
+	{busy}
+	testid="ws-rewind-dialog"
+	onconfirm={handleConfirm}
+	onclose={handleClose}
+>
+	{#if canRestoreFiles}
+		<div class="rw-opt">
+			<label class="hk-check">
+				<input type="checkbox" bind:checked={restoreFiles} disabled={busy} />
+				<span>Restore files to before this turn</span>
+			</label>
 
-{#if open}
-	<div
-		class="rw-scrim"
-		role="presentation"
-		onclick={() => {
-			if (!busy) onCancel();
-		}}
-	>
-		<!-- svelte-ignore a11y_click_events_have_key_events -->
-		<div
-			class="rw-dialog"
-			role="dialog"
-			tabindex="-1"
-			aria-modal="true"
-			aria-labelledby="rw-title"
-			aria-describedby="rw-desc"
-			onclick={(e) => e.stopPropagation()}
-		>
-			<div class="rw-head">
-				<h2 id="rw-title" class="rw-title">Edit from here?</h2>
-				<button
-					type="button"
-					class="rw-close ws-interactive"
-					aria-label="Close"
-					disabled={busy}
-					onclick={onCancel}
-				>
-					<Icons name="x" size={14} />
-				</button>
-			</div>
-
-			<p id="rw-desc" class="rw-body">
-				Rewind chat to before this message. Your prompt and attachments return to the composer.
-				'Revert files too' also undoes your own edits.
-			</p>
-
-			{#if promptPreview.trim()}
-				<div class="rw-preview">
-					<span class="rw-preview-label">Prompt returning to composer</span>
-					<p class="rw-preview-text">{promptPreview.trim()}</p>
-				</div>
-			{/if}
-
-			{#if laterTurnsCount > 0}
-				<p class="rw-meta ws-tabular">
-					Drops this message and {laterTurnsCount} later {laterTurnsCount === 1 ? 'turn' : 'turns'}.
-				</p>
-			{/if}
-
-			{#if !loadingCheckpoints && !availability.checkpointReady && availability.disabledReason}
-				<div class="rw-note" role="status">
-					<Icons name="info" size={13} />
-					<span>{availability.disabledReason}</span>
-				</div>
-			{:else if !loadingCheckpoints && availability.sharedCheckoutWarning}
-				<div class="rw-warn" role="alert">
-					<div class="rw-warn-head">
-						<Icons name="alert" size={13} />
-						<span>
-							Shared checkout: reverting files restores this checkout to before Turn {turnIndex + 1}
-							and affects uncommitted edits outside this thread.
-						</span>
+			{#if restoreFiles}
+				{#if availability.sharedCheckoutWarning}
+					<div class="hk-banner rw-banner" role="alert">
+						<p>
+							This thread shares a checkout. Restoring files undoes uncommitted edits outside this
+							thread.
+							{#if hasTurnDiff && onInspectDiff}
+								<button
+									type="button"
+									class="hk-banner-action"
+									disabled={busy}
+									onclick={handleInspectDiff}
+								>
+									View Turn {turnIndex + 1} diff
+								</button>
+							{/if}
+						</p>
 					</div>
-					<label class="rw-check">
-						<input type="checkbox" bind:checked={sharedCheckoutConfirmed} disabled={busy} />
-						<span>Confirm reverting files in this shared checkout</span>
-					</label>
-				</div>
+				{:else}
+					<p class="hk-field-help rw-help">
+						Undoes file edits made since this turn, including your own.
+						{#if hasTurnDiff && onInspectDiff}
+							<button
+								type="button"
+								class="hk-link rw-inline-link"
+								disabled={busy}
+								onclick={handleInspectDiff}
+							>
+								View Turn {turnIndex + 1} diff
+							</button>
+						{/if}
+					</p>
+				{/if}
 			{/if}
-
-			{#if hasTurnDiff && onInspectDiff}
-				<button
-					type="button"
-					class="rw-diff-link ws-interactive"
-					disabled={busy}
-					onclick={() => onInspectDiff(turnIndex + 1)}
-				>
-					<Icons name="diff" size={13} />
-					<span>Inspect Turn {turnIndex + 1} diff before rewinding</span>
-				</button>
-			{/if}
-
-			<div class="rw-actions">
-				<button
-					type="button"
-					class="rw-btn rw-btn--ghost ws-interactive"
-					disabled={busy}
-					onclick={onCancel}
-				>
-					Cancel
-				</button>
-				<button
-					type="button"
-					class="rw-btn rw-btn--danger-outline ws-interactive"
-					disabled={!canRevertFiles}
-					title={availability.disabledReason ??
-						(availability.sharedCheckoutWarning && !sharedCheckoutConfirmed
-							? 'Confirm the shared checkout checkbox to revert files'
-							: undefined)}
-					onclick={() => onConfirm(true)}
-				>
-					{busy ? 'Rewinding…' : 'Revert files too'}
-				</button>
-				<button
-					type="button"
-					class="rw-btn rw-btn--primary ws-interactive"
-					disabled={busy}
-					onclick={() => onConfirm(false)}
-				>
-					{busy ? 'Rewinding…' : 'Revert and keep changes'}
-				</button>
-			</div>
 		</div>
-	</div>
-{/if}
+	{:else if !loadingCheckpoints}
+		<p class="hk-field-help rw-help rw-help--solo">Files stay unchanged.</p>
+	{/if}
+</ConfirmDialog>
 
 <style>
-	.rw-scrim {
-		position: fixed;
-		inset: 0;
-		z-index: 90;
-		background: var(--ws-modal-scrim);
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		padding: 16px;
-	}
-
-	.rw-dialog {
-		width: min(480px, 100%);
-		background: var(--ws-pop-bg);
-		border: 1px solid var(--ws-border-strong);
-		border-radius: var(--ws-radius-lg);
-		box-shadow: var(--ws-pop-shadow);
-		padding: 18px 20px;
+	.rw-opt {
 		display: flex;
 		flex-direction: column;
-		gap: 12px;
-		color: var(--ws-ink);
 	}
 
-	.rw-head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
-	}
-
-	.rw-title {
-		margin: 0;
-		font-size: var(--ws-text-lg);
-		font-weight: 600;
-		line-height: 1.3;
-		color: var(--ws-ink);
-	}
-
-	.rw-close {
-		width: 28px;
-		height: 28px;
-		border-radius: var(--ws-radius-sm);
-		border: 0;
-		background: transparent;
-		color: var(--ws-ink-3);
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		cursor: pointer;
-	}
-
-	.rw-body {
-		margin: 0;
-		font-size: var(--ws-text-md);
-		line-height: 1.5;
-		color: var(--ws-ink-2);
-	}
-
-	.rw-preview {
-		background: var(--ws-surface-subtle);
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-		padding: 8px 10px;
-		display: flex;
-		flex-direction: column;
-		gap: 4px;
-	}
-
-	.rw-preview-label {
-		font-size: var(--ws-text-xs);
-		color: var(--ws-ink-3);
-		font-weight: 500;
-	}
-
-	.rw-preview-text {
-		margin: 0;
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink);
-		display: -webkit-box;
-		-webkit-line-clamp: 2;
-		line-clamp: 2;
-		-webkit-box-orient: vertical;
-		overflow: hidden;
-		white-space: pre-wrap;
-		word-break: break-word;
-	}
-
-	.rw-meta {
-		margin: 0;
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink-3);
-	}
-
-	.rw-note {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		font-size: var(--ws-text-sm);
-		color: var(--ws-ink-2);
-		background: var(--ws-surface-subtle);
-		border: 1px solid var(--ws-border-soft);
-		border-radius: var(--ws-radius-sm);
-		padding: 8px 10px;
-	}
-
-	.rw-warn {
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-		font-size: var(--ws-text-sm);
-		color: var(--hk-warn);
-		background: var(--ws-warn-bg);
-		border: 1px solid var(--ws-warn-border);
-		border-radius: var(--ws-radius-sm);
-		padding: 10px 12px;
-	}
-
-	.rw-warn-head {
-		display: flex;
-		align-items: flex-start;
-		gap: 8px;
+	.rw-banner {
+		margin: var(--hk-s3) 0 0;
+		padding: 0.625rem 0.75rem;
+		font-size: 0.8125rem;
 		line-height: 1.45;
 	}
 
-	.rw-warn-head :global(svg) {
-		flex-shrink: 0;
-		margin-top: 2px;
+	.rw-help {
+		margin: var(--hk-s2) 0 0;
 	}
 
-	.rw-check {
-		display: inline-flex;
-		align-items: center;
-		gap: 8px;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		color: var(--ws-ink);
+	.rw-help--solo {
+		margin-top: 0;
+	}
+
+	.rw-inline-link {
+		padding: 0;
+		border: 0;
+		background: none;
+		font: inherit;
 		cursor: pointer;
-	}
-
-	.rw-diff-link {
-		align-self: flex-start;
-		display: inline-flex;
-		align-items: center;
-		gap: 6px;
-		padding: 4px 8px;
-		border-radius: var(--ws-radius-sm);
-		border: 1px solid var(--ws-border-soft);
-		background: transparent;
-		color: var(--ws-ink-2);
-		font-size: var(--ws-text-sm);
-		cursor: pointer;
-	}
-
-	.rw-actions {
-		display: flex;
-		align-items: center;
-		justify-content: flex-end;
-		flex-wrap: wrap;
-		gap: 8px;
-		margin-top: 4px;
-	}
-
-	.rw-btn {
-		height: 34px;
-		padding: 0 12px;
-		border-radius: var(--ws-radius-sm);
-		font-size: var(--ws-text-md);
-		font-weight: 500;
-		cursor: pointer;
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		white-space: nowrap;
-	}
-
-	.rw-btn:disabled {
-		opacity: 0.45;
-		cursor: not-allowed;
-	}
-
-	.rw-btn--ghost {
-		background: var(--ws-approval-secondary-bg);
-		border: 1px solid var(--ws-approval-secondary-border);
-		color: var(--ws-approval-secondary-ink);
-	}
-
-	.rw-btn--danger-outline {
-		background: transparent;
-		border: 1px solid var(--hk-err);
-		color: var(--hk-err);
-	}
-
-	.rw-btn--primary {
-		background: var(--ws-invert-bg);
-		border: 1px solid transparent;
-		color: var(--ws-invert-ink);
-	}
-
-	@media (hover: hover) and (pointer: fine) {
-		.rw-close:hover {
-			background: var(--ws-hover-canvas);
-			color: var(--ws-ink);
-		}
-		.rw-diff-link:hover {
-			background: var(--ws-hover-canvas);
-			color: var(--ws-ink);
-			border-color: var(--ws-border-strong);
-		}
-		.rw-btn--ghost:hover:not(:disabled) {
-			background: var(--ws-approval-secondary-bg-hover);
-			color: var(--ws-ink);
-		}
-		.rw-btn--danger-outline:hover:not(:disabled) {
-			background: var(--hk-err-wash);
-		}
-		.rw-btn--primary:hover:not(:disabled) {
-			opacity: 0.9;
-		}
-	}
-
-	@media (max-width: 767.98px) {
-		.rw-diff-link {
-			min-height: 44px;
-		}
-		.rw-actions {
-			flex-direction: column-reverse;
-			align-items: stretch;
-		}
-		.rw-btn {
-			min-height: 44px;
-		}
-		.rw-close {
-			width: 44px;
-			height: 44px;
-		}
 	}
 </style>

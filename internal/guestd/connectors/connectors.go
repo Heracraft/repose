@@ -66,6 +66,7 @@ type Entry struct {
 	DirectHeader   string
 	DirectFormat   string
 	HasSealed      bool
+	EnvDefault     bool
 	Title          string
 	Method         connectors.Method
 	Relayed        *bool
@@ -87,6 +88,7 @@ func (e *Entry) guestEntry() connectors.GuestEntry {
 		Grant:          e.Grant,
 		Scope:          e.Scope,
 		State:          e.State,
+		EnvDefault:     e.EnvDefault,
 		Title:          e.Title,
 		Method:         e.Method,
 		Relayed:        e.Relayed,
@@ -148,6 +150,8 @@ type Handler struct {
 	// ghProxy holds the ephemeral CA and api.github.com leaf cert for the
 	// loopback CONNECT proxy; the optional override fields are for tests.
 	ghProxy           ghProxyTLS
+	azProxy           azProxyTLS
+	azProxyPort       int // optional test override for GuestPort (9228) in azure-cli.env
 	ghSystemCA        string
 	ghAPIUpstream     string
 	ghClient          *http.Client
@@ -289,23 +293,10 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 		return err
 	}
 	h.linkGhHosts(ghName)
-	b, err := json.MarshalIndent(gf, "", "  ")
-	if err != nil {
-		return sysdep.Errf(sysdep.CodeInternal, "encode connectors file: %w", err)
-	}
-	// dev reads it (sync, the shim, repose-mcp status); it holds no secret.
-	if err := sysdep.WriteFileAtomic(filepath.Join(dir, "mcp.json"), append(b, '\n'), 0o644, 0, 0); err != nil {
-		return sysdep.Errf(sysdep.CodeInternal, "write connectors file: %w", err)
-	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
-	rb, _ := json.Marshal(rows)
-	if rows == nil {
-		rb = []byte("[]")
-	}
-	if err := sysdep.WriteFileAtomic(EnvRowsFile(h.paths), rb, 0o600, 0, 0); err != nil {
-		return sysdep.Errf(sysdep.CodeInternal, "write connectors env: %w", err)
-	}
 
+	// Commit the live set and write proxy CA bundles before mcp.json so an
+	// agent or mcpshim process that notices mcp.json immediately finds the
+	// CA bundle on disk and the active relay entries in memory.
 	h.mu.Lock()
 	for name, old := range h.set {
 		if n, ok := next[name]; old.Grant == connectors.GrantLive && (!ok || n.Grant != connectors.GrantLive) {
@@ -323,6 +314,24 @@ func (h *Handler) Write(ctx context.Context, list []*hostdv1.ConnectorDelivery) 
 	h.mcpSessions = map[string]string{}
 	h.mu.Unlock()
 	h.syncGitHubProxyCA()
+	h.syncAzureProxyCA()
+
+	b, err := json.MarshalIndent(gf, "", "  ")
+	if err != nil {
+		return sysdep.Errf(sysdep.CodeInternal, "encode connectors file: %w", err)
+	}
+	// dev reads it (sync, the shim, repose-mcp status); it holds no secret.
+	if err := sysdep.WriteFileAtomic(filepath.Join(dir, "mcp.json"), append(b, '\n'), 0o644, 0, 0); err != nil {
+		return sysdep.Errf(sysdep.CodeInternal, "write connectors file: %w", err)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
+	rb, _ := json.Marshal(rows)
+	if rows == nil {
+		rb = []byte("[]")
+	}
+	if err := sysdep.WriteFileAtomic(EnvRowsFile(h.paths), rb, 0o600, 0, 0); err != nil {
+		return sysdep.Errf(sysdep.CodeInternal, "write connectors env: %w", err)
+	}
 
 	if h.RefreshEnv != nil {
 		if err := h.RefreshEnv(ctx); err != nil {
@@ -349,6 +358,13 @@ func (h *Handler) writeOne(c *hostdv1.ConnectorDelivery, ghHosts []byte) (*Entry
 		return nil, sysdep.Errf(sysdep.CodeInternal, "create connector directory: %w", err)
 	}
 	keep := map[string]bool{envFile: true, LastFailureFile: true}
+	if connectors.Kind(c.GetKind()) == connectors.KindAzure && c.GetGrant() == connectors.GrantLive {
+		azCfg := filepath.Join(d, azConfigDirName)
+		if err := os.MkdirAll(azCfg, 0o700); err == nil {
+			_ = os.Chown(azCfg, h.uid, h.gid)
+			keep[azConfigDirName] = true
+		}
+	}
 	if c.GetTransport() == string(connectors.TransportDirect) {
 		db, _ := json.Marshal(directSpec{Origin: c.GetDirectOrigin(), Header: c.GetDirectHeader(), Format: c.GetDirectFormat()})
 		if err := sysdep.WriteFileAtomic(filepath.Join(d, directFile), db, 0o644, 0, 0); err != nil {
@@ -410,7 +426,7 @@ func (h *Handler) writeOne(c *hostdv1.ConnectorDelivery, ghHosts []byte) (*Entry
 		Name: c.GetName(), ID: c.GetConnectorId(), Kind: c.GetKind(), Transport: c.GetTransport(),
 		Grant: c.GetGrant(), GrantExpires: c.GetGrantExpiresUnix(), State: c.GetState(), Scope: c.GetScope(),
 		UpstreamMCP: c.GetUpstreamMcp(), DirectOrigin: c.GetDirectOrigin(), DirectHeader: c.GetDirectHeader(),
-		DirectFormat: c.GetDirectFormat(), HasSealed: len(c.GetSealed()) > 0,
+		DirectFormat: c.GetDirectFormat(), HasSealed: len(c.GetSealed()) > 0, EnvDefault: c.GetEnvDefault(),
 		Title: c.GetTitle(), Method: connectors.Method(c.GetMethod()), Relayed: relayedPtr, HasMCP: hasMCPPtr,
 		Scopes: scopes, Products: connectors.ProductSpecsFromDelivery(c),
 		NarrowReadBase: c.GetNarrowReadBase(), NarrowEditBase: c.GetNarrowEditBase(),
@@ -462,7 +478,7 @@ func (h *Handler) Restore() {
 		}
 		ge = ge.Clone()
 		e := &Entry{Name: name, ID: ge.ID, Kind: string(ge.Kind), Transport: string(ge.Transport), Grant: ge.Grant,
-			State: ge.State, Scope: ge.Scope, UpstreamMCP: ge.UpstreamMCP,
+			State: ge.State, Scope: ge.Scope, UpstreamMCP: ge.UpstreamMCP, EnvDefault: ge.EnvDefault,
 			Title: ge.Title, Method: ge.Method, Relayed: ge.Relayed, HasMCP: ge.HasMCP,
 			Scopes: ge.Scopes, Products: ge.Products,
 			NarrowReadBase: ge.NarrowReadBase, NarrowEditBase: ge.NarrowEditBase}
@@ -489,6 +505,7 @@ func (h *Handler) Restore() {
 	h.set = set
 	h.mu.Unlock()
 	h.syncGitHubProxyCA()
+	h.syncAzureProxyCA()
 }
 
 // lookup returns a copy of the named entry.

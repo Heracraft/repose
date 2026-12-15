@@ -20,6 +20,9 @@ const (
 	ReachTyped = "typed"
 	// ReachInbox: say posts it to Claude Code's inbox socket (I-1766).
 	ReachInbox = "inbox"
+	// ReachWorkspace: delivered over the local Workspace bridge directly
+	// into a repose-workspace thread (I-2340).
+	ReachWorkspace = "workspace"
 	// ReachNone: nothing reaches it (a herdr pane, an agent with no
 	// terminal and no inbox).
 	ReachNone = "none"
@@ -28,12 +31,24 @@ const (
 // RelayAgent is one agent as the relay sees it.
 type RelayAgent struct {
 	// Proc is the agent process as "pid:starttime", "" for a window
-	// whose process the watcher has not found yet.
+	// whose process the watcher has not found yet or a parked Workspace
+	// thread with no live child process.
 	Proc string
 	// ID is the agent_id the agent is known by off the guest, the same
-	// one `repose ps --json` prints.
+	// one `repose ps --json` prints, or the stable Workspace peer id.
 	ID    string
 	Agent string
+	// Name is an explicit readable peer slug (Workspace threads, I-2340);
+	// empty for tmux/windowless peers, which use Window or Agent.
+	Name string
+	// Title is the human-readable Workspace thread title (local-only; never
+	// logged or sent off the guest, I-2340).
+	Title string
+	// ThreadID is the Workspace thread id for ReachWorkspace peers (I-2340).
+	ThreadID string
+	// PIDs are live subprocess PIDs currently owned by this Workspace thread
+	// for deduplication and /proc sender attribution fallback (I-2340).
+	PIDs []int
 	// Window is the tmux window or herdr key, "" for an agent with no
 	// terminal.
 	Window string
@@ -45,7 +60,7 @@ type RelayAgent struct {
 	// agent with no terminal. Used as a fallback caller-ownership anchor
 	// before the watcher has resolved Proc (ENG-318).
 	PanePID int
-	// Terminal is "tmux", "herdr" or "none".
+	// Terminal is "tmux", "herdr", "workspace" or "none".
 	Terminal string
 	State    string
 	Reach    string

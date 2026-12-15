@@ -99,6 +99,8 @@ export const EVENT_FILTERS = {
 		'host_back',
 		// Its guestd stopped answering for about three minutes (I-1652).
 		'not_answering',
+		'grant_extended',
+		'grant_auto_read',
 		'snapshot.created',
 		'project.created'
 	]
@@ -162,7 +164,10 @@ const LABELS: Record<string, { label: string; tone: EventTone }> = {
 	disk_errors: { label: 'disk errors, host disk full', tone: 'error' },
 	// The kernel killed a process because the machine ran out of memory
 	// (I-1943); the CLI's words (eventverbs).
-	oom_killed: { label: 'out of memory', tone: 'error' }
+	oom_killed: { label: 'out of memory', tone: 'error' },
+	// Connector automatic grant notices (I-2050, I-2344).
+	grant_extended: { label: 'grant extended', tone: 'neutral' },
+	grant_auto_read: { label: 'read grant approved', tone: 'neutral' }
 };
 
 /** How long the machine card says the machine ran out of memory (I-1943). */

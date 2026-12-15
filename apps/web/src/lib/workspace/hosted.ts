@@ -156,6 +156,7 @@ export interface ParsedWorkspaceError {
 	displayPath?: string;
 	parentPath?: string;
 	breadcrumbs?: FsBreadcrumb[];
+	approval?: PendingApproval;
 }
 
 function parseFsBreadcrumbs(raw: unknown): FsBreadcrumb[] | undefined {
@@ -187,9 +188,16 @@ export function parseWorkspaceErrorBody(
 	let displayPath: string | undefined;
 	let parentPath: string | undefined;
 	let breadcrumbs: FsBreadcrumb[] | undefined;
+	let approval: PendingApproval | undefined;
 
 	if (data && typeof data === 'object') {
 		const rec = data as Record<string, unknown>;
+		if (rec.approval && typeof rec.approval === 'object') {
+			const ap = rec.approval as Partial<PendingApproval>;
+			if (typeof ap.id === 'string' && typeof ap.status === 'string') {
+				approval = ap as PendingApproval;
+			}
+		}
 		if (rec.error && typeof rec.error === 'object') {
 			const nested = rec.error as Record<string, unknown>;
 			if (typeof nested.message === 'string' && nested.message) {
@@ -258,7 +266,8 @@ export function parseWorkspaceErrorBody(
 		pendingBaseVersion,
 		...(displayPath ? { displayPath } : {}),
 		...(parentPath ? { parentPath } : {}),
-		...(breadcrumbs ? { breadcrumbs } : {})
+		...(breadcrumbs ? { breadcrumbs } : {}),
+		...(approval ? { approval } : {})
 	};
 }
 
@@ -475,16 +484,21 @@ export async function fetchHostedGovernance(machineSlug: string): Promise<Machin
 	};
 }
 
-export function isClosedQuestionApiError(err: unknown): err is ApiError {
-	return (
-		err instanceof ApiError &&
-		(err.code === 'conflict' || err.status === 409 || err.status === 404 || err.status === 410)
-	);
+export function isClosedQuestionApiError(err: unknown): boolean {
+	if (err instanceof ApiError) {
+		return err.code === 'conflict' || err.status === 409 || err.status === 404 || err.status === 410;
+	}
+	if (err && typeof err === 'object' && 'status' in err) {
+		const status = (err as { status?: unknown }).status;
+		const code = (err as { code?: unknown }).code;
+		return code === 'conflict' || status === 409 || status === 404 || status === 410;
+	}
+	return false;
 }
 
 /**
- * Extracts a settled PendingApproval from a 409/404/410 control-plane question error
- * so Workspace removes stale cards and matches Dashboard WaitingCard reconciliation.
+ * Extracts a settled PendingApproval from a 409/404/410 control-plane question
+ * or guest questionnaire error so Workspace removes stale cards cleanly.
  */
 export function extractClosedApprovalFromError(
 	err: unknown,
@@ -494,7 +508,13 @@ export function extractClosedApprovalFromError(
 ): PendingApproval | undefined {
 	if (!isClosedQuestionApiError(err)) return undefined;
 	deleteControlPlaneQuestion(approvalId);
-	const rawQ = err.detail?.question as Question | undefined;
+	if (err && typeof err === 'object' && 'approval' in err) {
+		const ap = (err as { approval?: PendingApproval }).approval;
+		if (ap && typeof ap.id === 'string' && ap.status !== 'pending') {
+			return ap;
+		}
+	}
+	const rawQ = err instanceof ApiError ? (err.detail?.question as Question | undefined) : undefined;
 	if (rawQ && typeof rawQ === 'object' && typeof rawQ.id === 'string') {
 		const mapped = questionToPendingApproval(rawQ, machineSlug);
 		if (mapped.status !== 'pending') {

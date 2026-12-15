@@ -133,6 +133,10 @@ const (
 	// (ENG-399): the api relays GitHub only to a guest of such a host
 	// (DECISIONS I-1982). A host without it gets GitHub's token shape.
 	FeatureGitHubRelay = "github_relay"
+	// FeatureWideProducts: hostd accepts up to MaxProducts (128) narrow
+	// products per ConnectorDelivery instead of LegacyMaxProducts (32)
+	// (DECISIONS I-2337).
+	FeatureWideProducts = "connector_products_128"
 )
 
 // Guest-side constants (docs/interfaces/guest-conventions.md).
@@ -174,8 +178,11 @@ const (
 	AutomaticGrantSeconds = 3600
 	// MaxGrantSeconds is the longest grant: 24 h.
 	MaxGrantSeconds = 24 * 3600
-	// MaxPayloadBytes caps a sealed payload's JSON.
-	MaxPayloadBytes = 8 << 10
+	// MaxPayloadBytes caps a sealed payload's JSON. Raised to 24,000 bytes
+	// (32,064 bytes base64, fitting inside MaxSealedBytes = 32 KiB) so an
+	// Azure sealed child can hold 1 ARM JWT + up to 5 data-plane JWTs + a
+	// 10-part narrow scope (DECISIONS I-2344).
+	MaxPayloadBytes = 24000
 )
 
 // LastsFor reports whether a live grant that ends at expires covers an
@@ -428,7 +435,7 @@ func OAuthPath(path string) bool {
 // StripHeaders are the request headers guestd and the proxy drop from
 // whatever the guest sent, before adding their own (proposal §4.1, §4.4
 // item 9). Prefixes end in "-".
-var StripHeaders = []string{"Authorization", "Cookie", "Proxy-", "Repose-"}
+var StripHeaders = []string{"Authorization", "Cookie", "Proxy-", "Repose-", "X-Repose-"}
 
 // Header names on the relayed path.
 const (

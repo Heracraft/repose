@@ -17,6 +17,13 @@ import {
 import { isMachineTransitional } from './machineState';
 import { workspaceMode } from './mode.svelte';
 import { filterPreviewablePorts, pickPreferredPreviewPort } from './ports';
+import { applyRelayDeliveryUpdate, upsertRelayMessage } from './relayUi';
+import {
+	assignThreadToGroup,
+	loadSidebarOrgState,
+	makeThreadKey,
+	saveSidebarOrgState
+} from './sidebarOrg';
 import {
 	isThreadDetailEquivalent,
 	workspaceThreadCache
@@ -27,9 +34,11 @@ import {
 	type AgentKind,
 	type AgentModelOption,
 	type AgentOption,
+	type AgentRelayResponse,
 	type ApprovalDecision,
 	type AsideEntry,
 	type AttachmentRef,
+	type CanvasMode,
 	type CompactMutationResponse,
 	type ComposerAttachment,
 	type CreateMachineRequest,
@@ -52,7 +61,12 @@ import {
 	type OpenFileTab,
 	type PendingApproval,
 	type PreviewTarget,
+	type QuestionAnswer,
 	type QueuedMessage,
+	type RelayMessage,
+	type RelayMessageStatus,
+	type RelaySendRequest,
+	type RelaySendResponse,
 	type RailGroupMode,
 	type RewindThreadResponse,
 	type SlashCommandOption,
@@ -204,8 +218,15 @@ export interface WorkspaceStoreAPI {
 	readonly mobileFileOpen: boolean;
 	readonly fsGitRefreshNonce: number;
 	readonly relayRefreshNonce: number;
+	readonly relayData: AgentRelayResponse | null;
+	readonly relayLoading: boolean;
+	readonly relayError: string | null;
+	readonly relayUnreadCount: number;
 	readonly activeWorktreePath: string | undefined;
 	// Layout state
+	canvasMode: CanvasMode;
+	commsChannel: string;
+	commsComposerTarget: string;
 	railOpen: boolean;
 	railGroupMode: RailGroupMode;
 	inspectorMode: InspectorMode | null;
@@ -215,6 +236,8 @@ export interface WorkspaceStoreAPI {
 	machineInspectorTab: MachineInspectorTab;
 	mobileTab: MobileTab | 'diff';
 	draftNewThread: boolean;
+	readonly draftTargetGroupId: string | null;
+	readonly sidebarOrgNonce: number;
 	previewTarget: PreviewTarget;
 	selectedDiffPath: string | null;
 	paletteOpen: boolean;
@@ -225,13 +248,17 @@ export interface WorkspaceStoreAPI {
 	// Actions
 	selectMachine(slug: string): Promise<void>;
 	openMachineAccess(slug: string): Promise<void>;
+	openComms(opts?: { channel?: string; peerId?: string }): void;
+	closeComms(): void;
+	refreshRelay(opts?: { silent?: boolean; machine?: string }): Promise<void>;
+	sendRelayMessage(req: RelaySendRequest, machine?: string): Promise<RelaySendResponse>;
 	selectThread(machine: string, threadId: string): Promise<void>;
 	isMachineWaking(slug: string): boolean;
 	wakingTierFor(slug: string): 'paused' | 'frozen' | 'stopped' | undefined;
 	isThreadCachedResting(thread: ThreadSummary): boolean;
 	retryWake(): Promise<void>;
 	cancelWakeView(): void;
-	startDraftThread(machine?: string): void;
+	startDraftThread(machine?: string, opts?: { groupId?: string | null }): void;
 	setDraftAgentModel(agent: AgentKind, model: string, effort?: EffortLevel): void;
 	setEffort(effort: EffortLevel): Promise<void>;
 	cycleEffort(): Promise<EffortLevel | null>;
@@ -317,6 +344,12 @@ export interface WorkspaceStoreAPI {
 		scope?: string
 	): Promise<void>;
 	answerQuestion(machine: string, approvalId: string, answer: string): Promise<void>;
+	submitQuestionnaire(
+		machine: string,
+		approvalId: string,
+		answers: Record<string, QuestionAnswer>
+	): Promise<void>;
+	cancelQuestionnaire(machine: string, approvalId: string): Promise<void>;
 	dismissQuestion(
 		machine: string,
 		approvalId: string,
@@ -1004,6 +1037,8 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#machineInspectorTab = $state<MachineInspectorTab>('overview');
 	#mobileTab = $state<MobileTab | 'diff'>('chat');
 	#draftNewThread = $state<boolean>(false);
+	#draftTargetGroupId = $state<string | null>(null);
+	#sidebarOrgNonce = $state<number>(0);
 	#previewTarget = $state<PreviewTarget>({ kind: 'browser' });
 	#previewPortUserPicked = false;
 	#selectedDiffPath = $state<string | null>(null);
@@ -1013,6 +1048,14 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	#mobileFileOpen = $state<boolean>(false);
 	#fsGitRefreshNonce = $state<number>(0);
 	#relayRefreshNonce = $state<number>(0);
+	#canvasMode = $state<CanvasMode>('thread');
+	#commsChannel = $state<string>('all');
+	#commsComposerTarget = $state<string>('');
+	#relayData = $state<AgentRelayResponse | null>(null);
+	#relayLoading = $state<boolean>(false);
+	#relayError = $state<string | null>(null);
+	#relayUnreadCount = $state<number>(0);
+	#relayFetchSeq = 0;
 	#fileTabSeq = 0;
 	#paletteOpen = $state<boolean>(false);
 	#projectSwitcherOpen = $state<boolean>(false);
@@ -1844,6 +1887,109 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		return this.#relayRefreshNonce;
 	}
 
+	get relayData(): AgentRelayResponse | null {
+		return this.#relayData;
+	}
+
+	get relayLoading(): boolean {
+		return this.#relayLoading;
+	}
+
+	get relayError(): string | null {
+		return this.#relayError;
+	}
+
+	get relayUnreadCount(): number {
+		return this.#relayUnreadCount;
+	}
+
+	get canvasMode(): CanvasMode {
+		return this.#canvasMode;
+	}
+	set canvasMode(v: CanvasMode) {
+		this.#canvasMode = v;
+		if (v === 'comms') {
+			this.#relayUnreadCount = 0;
+		}
+	}
+
+	get commsChannel(): string {
+		return this.#commsChannel;
+	}
+	set commsChannel(v: string) {
+		this.#commsChannel = v || 'all';
+	}
+
+	get commsComposerTarget(): string {
+		return this.#commsComposerTarget;
+	}
+	set commsComposerTarget(v: string) {
+		this.#commsComposerTarget = v;
+	}
+
+	openComms(opts?: { channel?: string; peerId?: string }): void {
+		this.#canvasMode = 'comms';
+		this.#relayUnreadCount = 0;
+		this.#inspectorFullWidth = false;
+		if (opts?.channel) {
+			this.#commsChannel = opts.channel;
+		}
+		if (opts?.peerId) {
+			this.#commsComposerTarget = opts.peerId;
+		}
+		if (isMobileViewport()) {
+			this.#mobileTab = 'chat';
+			this.#mobileFileOpen = false;
+		}
+		void this.refreshRelay({ silent: Boolean(this.#relayData) });
+	}
+
+	closeComms(): void {
+		this.#canvasMode = 'thread';
+	}
+
+	async refreshRelay(opts?: { silent?: boolean; machine?: string }): Promise<void> {
+		const slug = opts?.machine || this.#activeMachineSlug;
+		if (!slug) return;
+		const m = this.#machines.find((item) => item.slug === slug);
+		if (m && (m.state !== 'running' || Boolean(m.resting))) return;
+		const seq = ++this.#relayFetchSeq;
+		if (!opts?.silent) {
+			this.#relayLoading = true;
+		}
+		try {
+			const res = await api.getAgentRelay(slug);
+			if (seq !== this.#relayFetchSeq || slug !== this.#activeMachineSlug) return;
+			this.#relayData = res;
+			this.#relayError = null;
+		} catch (err) {
+			if (seq !== this.#relayFetchSeq || slug !== this.#activeMachineSlug) return;
+			if (!opts?.silent) {
+				this.#relayError = err instanceof Error ? err.message : 'Could not load peer agents';
+			}
+		} finally {
+			if (seq === this.#relayFetchSeq) {
+				this.#relayLoading = false;
+			}
+		}
+	}
+
+	async sendRelayMessage(req: RelaySendRequest, machine?: string): Promise<RelaySendResponse> {
+		const slug = machine || this.#activeMachineSlug;
+		if (!slug) {
+			throw new Error('No active machine selected');
+		}
+		const res = await api.sendAgentRelay(slug, req);
+		if (slug === this.#activeMachineSlug && this.#relayData && res.message) {
+			this.#relayData = {
+				...this.#relayData,
+				messages: upsertRelayMessage(this.#relayData.messages, res.message)
+			};
+		}
+		this.#relayRefreshNonce += 1;
+		return res;
+	}
+
 	get activeWorktreePath(): string | undefined {
 		return (
 			this.#activeWorktreeOverride ||
@@ -1858,6 +2004,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	}
 	set draftNewThread(v: boolean) {
 		this.#draftNewThread = v;
+		if (!v) {
+			this.#draftTargetGroupId = null;
+		}
+	}
+
+	get draftTargetGroupId(): string | null {
+		return this.#draftTargetGroupId;
+	}
+
+	get sidebarOrgNonce(): number {
+		return this.#sidebarOrgNonce;
 	}
 
 	get previewTarget(): PreviewTarget {
@@ -3178,11 +3335,74 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				break;
 			}
 
+			case 'relay.message': {
+				const hostedStreamMatch =
+					workspaceMode.isHosted && this.#sseMachineSlug === this.#activeMachineSlug;
+				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
+				if (isObject(event.payload) && typeof event.payload.id === 'string') {
+					const incoming = event.payload as unknown as RelayMessage;
+					const fromSelf = incoming.from === 'workspace';
+					if (this.#relayData) {
+						const existed = this.#relayData.messages.some((m) => m.id === incoming.id);
+						this.#relayData = {
+							...this.#relayData,
+							messages: upsertRelayMessage(this.#relayData.messages, incoming)
+						};
+						if (!existed && !fromSelf && this.#canvasMode !== 'comms') {
+							this.#relayUnreadCount += 1;
+						}
+					} else {
+						if (!fromSelf && this.#canvasMode !== 'comms') {
+							this.#relayUnreadCount += 1;
+						}
+						void this.refreshRelay({ silent: true });
+					}
+				} else {
+					void this.refreshRelay({ silent: true });
+				}
+				break;
+			}
+
+			case 'relay.delivery': {
+				const hostedStreamMatch =
+					workspaceMode.isHosted && this.#sseMachineSlug === this.#activeMachineSlug;
+				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
+				if (isObject(event.payload) && typeof event.payload.id === 'string') {
+					if (this.#relayData) {
+						const status =
+							typeof event.payload.status === 'string'
+								? (event.payload.status as RelayMessageStatus)
+								: undefined;
+						const recipientId =
+							typeof event.payload.recipient_id === 'string'
+								? event.payload.recipient_id
+								: undefined;
+						const reason =
+							typeof event.payload.reason === 'string' ? event.payload.reason : undefined;
+						const nextMessages = applyRelayDeliveryUpdate(this.#relayData.messages, {
+							id: event.payload.id,
+							recipient_id: recipientId,
+							status,
+							reason
+						});
+						this.#relayData = {
+							...this.#relayData,
+							messages: nextMessages
+						};
+					} else {
+						void this.refreshRelay({ silent: true });
+					}
+				}
+				break;
+			}
+
+			case 'relay.peers':
 			case 'relay.updated': {
 				const hostedStreamMatch =
 					workspaceMode.isHosted && this.#sseMachineSlug === this.#activeMachineSlug;
 				if (!hostedStreamMatch && event.machine && event.machine !== this.#activeMachineSlug) break;
 				this.#relayRefreshNonce += 1;
+				void this.refreshRelay({ silent: true });
 				break;
 			}
 		}
@@ -3899,6 +4119,17 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		if (this.#workspaceUnavailable?.slug === machine) {
 			this.#workspaceUnavailable = null;
 		}
+		void this.refreshRelay({ silent: true, machine });
+	}
+
+	#resetRelayForMachineSwitch(): void {
+		++this.#relayFetchSeq;
+		this.#relayData = null;
+		this.#relayError = null;
+		this.#relayLoading = false;
+		this.#relayUnreadCount = 0;
+		this.#commsChannel = 'all';
+		this.#commsComposerTarget = '';
 	}
 
 	// ---------- Selection, Wake & Navigation Actions ----------
@@ -3950,6 +4181,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 		this.#activeMachineSlug = machine;
 		this.#activeThreadId = threadId;
+		this.#canvasMode = 'thread';
 		this.#selectedCheckpointOrdinal = null;
 		this.#draftNewThread = false;
 		this.#findInThreadOpen = false;
@@ -4111,6 +4343,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#activeTerminalId = null;
 			this.#previewPortUserPicked = false;
 			this.#resetFileViewerForMachineSwitch();
+			this.#resetRelayForMachineSwitch();
 			if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== slug) {
 				this.#workspaceUnavailable = null;
 			}
@@ -4157,6 +4390,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		opts?: { skipMachineResources?: boolean }
 	): Promise<void> {
 		if (!machine || !threadId) return;
+		this.#draftTargetGroupId = null;
 		const navSeq = ++this.#navSeq;
 		const targetMachineObj = this.#machines.find((m) => m.slug === machine);
 
@@ -4180,10 +4414,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 		this.#error = null;
 		this.#activeMachineSlug = machine;
 		this.#activeThreadId = threadId;
+		this.#canvasMode = 'thread';
 		this.#selectedCheckpointOrdinal = null;
 
 		if (machineChanged) {
 			this.#resetFileViewerForMachineSwitch();
+			this.#resetRelayForMachineSwitch();
 			if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== machine) {
 				this.#workspaceUnavailable = null;
 			}
@@ -4303,10 +4539,12 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	// ---------- Thread Creation, Settling & Messaging ----------
 
-	startDraftThread(machine?: string): void {
+	startDraftThread(machine?: string, opts?: { groupId?: string | null }): void {
 		++this.#navSeq;
 		const target = machine || this.#activeMachineSlug || this.#machines[0]?.slug || '';
 		this.#draftNewThread = true;
+		this.#canvasMode = 'thread';
+		this.#draftTargetGroupId = opts?.groupId ?? null;
 		this.#findInThreadOpen = false;
 		this.#inspectorFullWidth = false;
 		this.#wakingState = null;
@@ -4324,6 +4562,7 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#selectedDiffPath = null;
 			this.#activeTerminalId = null;
 			this.#activeWorktreeOverride = undefined;
+			this.#resetRelayForMachineSwitch();
 			if (this.#workspaceUnavailable && this.#workspaceUnavailable.slug !== target) {
 				this.#workspaceUnavailable = null;
 			}
@@ -4419,11 +4658,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 				? [...this.#attachmentsByKey[machineDraftKey]]
 				: undefined;
 		const prevDraftNewThread = this.#draftNewThread;
+		const targetGroupId = this.#draftTargetGroupId;
 		const prevActiveMachine = this.#activeMachineSlug;
 		const prevActiveThreadId = this.#activeThreadId;
 		const prevActiveThread = this.#activeThread;
 
 		const tempThreadId = `opt-thr-${++this.#optimisticSeq}`;
+		const tempThreadKey = makeThreadKey(machine, tempThreadId);
 		const tempTurnId = `opt-turn-${++this.#optimisticSeq}`;
 		const nowIso = nowIsoString();
 		const optimisticTitle =
@@ -4475,10 +4716,20 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			this.#clearDraftKey(machineDraftKey, { revokeObjectUrls: false, flush: false });
 		}
 		this.#draftNewThread = false;
+		this.#canvasMode = 'thread';
+		this.#draftTargetGroupId = null;
 		this.#activeMachineSlug = machine;
 		this.#activeThreadId = tempThreadId;
 		this.#activeThread = optimisticDetail;
 		this.#activeThreadFromCache = false;
+		if (targetGroupId) {
+			const org = loadSidebarOrgState();
+			const nextOrg = assignThreadToGroup(org, tempThreadKey, targetGroupId);
+			if (nextOrg !== org) {
+				saveSidebarOrgState(nextOrg);
+				this.#sidebarOrgNonce += 1;
+			}
+		}
 		this.#threads = sortThreads(
 			[extractSummary(optimisticDetail), ...this.#threads],
 			this.#activeThreadId
@@ -4503,6 +4754,13 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			});
 			revokeAttachmentObjectUrls(prevOriginAtts);
 			revokeAttachmentObjectUrls(prevMachineAtts);
+			if (targetGroupId) {
+				let org = loadSidebarOrgState();
+				org = assignThreadToGroup(org, tempThreadKey, null);
+				org = assignThreadToGroup(org, makeThreadKey(machine, thread.id), targetGroupId);
+				saveSidebarOrgState(org);
+				this.#sidebarOrgNonce += 1;
+			}
 			this.#threads = this.#threads.filter((t) => t.id !== tempThreadId);
 			if (this.#activeThreadId === tempThreadId) {
 				this.#activeMachineSlug = machine;
@@ -4514,9 +4772,18 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			}
 			this.#upsertThreadSummary(extractSummary(thread));
 		} catch (err) {
+			if (targetGroupId) {
+				const org = loadSidebarOrgState();
+				const cleaned = assignThreadToGroup(org, tempThreadKey, null);
+				if (cleaned !== org) {
+					saveSidebarOrgState(cleaned);
+					this.#sidebarOrgNonce += 1;
+				}
+			}
 			this.#threads = this.#threads.filter((t) => t.id !== tempThreadId);
 			if (this.#activeThreadId === tempThreadId) {
 				this.#draftNewThread = prevDraftNewThread;
+				this.#draftTargetGroupId = targetGroupId;
 				this.#activeMachineSlug = prevActiveMachine;
 				this.#activeThreadId = prevActiveThreadId;
 				this.#activeThread = prevActiveThread;
@@ -5650,6 +5917,51 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 			]);
 		} catch (err) {
 			this.#reconcileClosedQuestionError(err, machine, approvalId, 'question');
+			throw err;
+		}
+	}
+
+	async submitQuestionnaire(
+		machine: string,
+		approvalId: string,
+		answers: Record<string, QuestionAnswer>
+	): Promise<void> {
+		try {
+			const res = await api.decideApproval(machine, approvalId, {
+				decision: 'submit',
+				answers,
+				kind: 'questionnaire'
+			});
+			this.#applyApprovalUpdate(res.approval);
+			void Promise.allSettled([
+				this.refreshFleet({ passive: true }),
+				this.refreshThreads(),
+				machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
+			]);
+		} catch (err) {
+			if (this.#reconcileClosedQuestionError(err, machine, approvalId, 'questionnaire')) {
+				return;
+			}
+			throw err;
+		}
+	}
+
+	async cancelQuestionnaire(machine: string, approvalId: string): Promise<void> {
+		try {
+			const res = await api.decideApproval(machine, approvalId, {
+				decision: 'cancel',
+				kind: 'questionnaire'
+			});
+			this.#applyApprovalUpdate(res.approval);
+			void Promise.allSettled([
+				this.refreshFleet({ passive: true }),
+				this.refreshThreads(),
+				machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
+			]);
+		} catch (err) {
+			if (this.#reconcileClosedQuestionError(err, machine, approvalId, 'questionnaire')) {
+				return;
+			}
 			throw err;
 		}
 	}

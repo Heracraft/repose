@@ -866,3 +866,348 @@ func TestConnectorShimDataDrivenUnknownKind(t *testing.T) {
 		t.Fatalf("unknown federated broken message: %s", l2)
 	}
 }
+
+// TestConnectorShimResetsSessionOnGrantScopeChange (DECISIONS I-2337):
+// when a live grant is widened, narrowed, or replaced (scope or expiry
+// changes in mcp.json via atomic rename, even within the same tick and with
+// identical file size), the shim drops the old Mcp-Session-Id and opens a
+// fresh session immediately on the next call — even before connPoll fires.
+// Also verifies HTTP 400 retry rules: retries once on an upstream session-ID
+// error, and NEVER retries on a proxy guestError bad_request or a plain
+// non-session 400 parameter error.
+func TestConnectorShimResetsSessionOnGrantScopeChange(t *testing.T) {
+	var mu sync.Mutex
+	sessSeq := 0
+	var activeSess string
+	nextMode := ""
+	callCount := map[string]int{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch req["method"] {
+		case "initialize":
+			sessSeq++
+			activeSess = fmt.Sprintf("aws-sess-%d", sessSeq)
+			w.Header().Set("Mcp-Session-Id", activeSess)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"protocolVersion": "2025-06-18",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "aws-mcp", "version": "1.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			idKey := fmt.Sprint(req["id"])
+			callCount[idKey]++
+			gotSid := r.Header.Get("Mcp-Session-Id")
+			mode := nextMode
+			nextMode = ""
+			switch mode {
+			case "session-400":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: Invalid Mcp-Session-Id"}}`))
+				return
+			case "guest-bad-request":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"bad_request","message":"Not a connector request."}`))
+				return
+			case "plain-400":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid argument"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "sid=" + gotSid}},
+				},
+			})
+		}
+	}))
+	defer up.Close()
+
+	p := testPaths(t)
+	dir := t.TempDir()
+	exp1 := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	connFile(t, dir, map[string]connectors.GuestEntry{"aws": {
+		ID: "aws-1", Kind: connectors.KindAWS, Transport: connectors.TransportRelay,
+		Grant: connectors.GrantLive, Scope: "viewer", GrantExpires: exp1, State: connectors.StateOK,
+	}})
+
+	// Slow connPoll to prove fromAgent's reloadIfChanged catches the change immediately.
+	oldPoll := connPoll.get()
+	connPoll.set(10 * time.Second)
+	t.Cleanup(func() { connPoll.set(oldPoll) })
+
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), up.URL, "aws")
+	a.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`)
+	a.next()
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+
+	// Call 1 under viewer -> opens aws-sess-1.
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`)
+	if got := a.next(); !strings.Contains(got, "sid=aws-sess-1") {
+		t.Fatalf("call 1 = %s, want sid=aws-sess-1", got)
+	}
+
+	// Upgrade grant viewer -> editor (same length, same timestamp, NO sleep) via atomic rename.
+	connFile(t, dir, map[string]connectors.GuestEntry{"aws": {
+		ID: "aws-1", Kind: connectors.KindAWS, Transport: connectors.TransportRelay,
+		Grant: connectors.GrantLive, Scope: "editor", GrantExpires: exp1, State: connectors.StateOK,
+	}})
+
+	// Call 2 immediately after upgrade -> os.SameFile catches new inode and opens aws-sess-2.
+	a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`)
+	if got := a.next(); !strings.Contains(got, "sid=aws-sess-2") {
+		t.Fatalf("call 2 after scope change = %s, want sid=aws-sess-2", got)
+	}
+
+	// Call 3: upstream returns 400 naming invalid Mcp-Session-Id -> shim renews once and succeeds on aws-sess-3.
+	mu.Lock()
+	nextMode = "session-400"
+	mu.Unlock()
+	a.send(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`)
+	if got := a.next(); !strings.Contains(got, "sid=aws-sess-3") {
+		t.Fatalf("call 3 after session-error 400 = %s, want sid=aws-sess-3", got)
+	}
+
+	// Call 4: proxy returns guestError bad_request 400 -> MUST NOT retry (count == 1).
+	mu.Lock()
+	nextMode = "guest-bad-request"
+	mu.Unlock()
+	a.send(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`)
+	if got := a.next(); !strings.Contains(got, "Not a connector request.") {
+		t.Fatalf("call 4 guest bad_request = %s", got)
+	}
+	mu.Lock()
+	c5 := callCount["5"]
+	mu.Unlock()
+	if c5 != 1 {
+		t.Fatalf("guest bad_request retried: callCount[5]=%d, want 1", c5)
+	}
+
+	// Call 5: upstream returns non-session plain 400 -> MUST NOT retry (count == 1).
+	mu.Lock()
+	nextMode = "plain-400"
+	mu.Unlock()
+	a.send(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`)
+	if got := a.next(); !strings.Contains(got, `"isError":true`) {
+		t.Fatalf("call 5 plain 400 = %s, want tool error", got)
+	}
+	mu.Lock()
+	c6, seqAfter := callCount["6"], sessSeq
+	mu.Unlock()
+	if c6 != 1 || seqAfter != 3 {
+		t.Fatalf("plain 400 should not retry or renew: callCount[6]=%d sessSeq=%d", c6, seqAfter)
+	}
+}
+
+// TestConnectorShimConcurrentRenewRace verifies that multiple concurrent calls
+// hitting HTTP 404 on the same expired Mcp-Session-Id trigger only ONE renewal
+// initialize handshake and never wipe h.id while another caller uses it.
+func TestConnectorShimConcurrentRenewRace(t *testing.T) {
+	var mu sync.Mutex
+	sessSeq := 0
+	expired := map[string]bool{}
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch req["method"] {
+		case "initialize":
+			// Slight delay during initialize so concurrent callers contend on renewMu.
+			mu.Unlock()
+			time.Sleep(20 * time.Millisecond)
+			mu.Lock()
+			sessSeq++
+			sid := fmt.Sprintf("sess-%d", sessSeq)
+			w.Header().Set("Mcp-Session-Id", sid)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"protocolVersion": "2025-06-18",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "aws-mcp", "version": "1.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			sid := r.Header.Get("Mcp-Session-Id")
+			if expired[sid] {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"unknown session"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "sid=" + sid}},
+				},
+			})
+		}
+	}))
+	defer up.Close()
+
+	p := testPaths(t)
+	dir := t.TempDir()
+	exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	connFile(t, dir, map[string]connectors.GuestEntry{"aws": {
+		ID: "aws-1", Kind: connectors.KindAWS, Transport: connectors.TransportRelay,
+		Grant: connectors.GrantLive, Scope: "viewer", GrantExpires: exp, State: connectors.StateOK,
+	}})
+
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), up.URL, "aws")
+	a.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`)
+	a.next()
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+
+	// Open sess-1.
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`)
+	if got := a.next(); !strings.Contains(got, "sid=sess-1") {
+		t.Fatalf("initial call = %s, want sid=sess-1", got)
+	}
+
+	// Expire sess-1 on the server and fire 4 concurrent calls.
+	mu.Lock()
+	expired["sess-1"] = true
+	mu.Unlock()
+	for id := 10; id < 14; id++ {
+		a.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`, id))
+	}
+	for i := 0; i < 4; i++ {
+		got := a.next()
+		if !strings.Contains(got, "sid=sess-2") {
+			t.Fatalf("concurrent call %d = %s, want sid=sess-2", i, got)
+		}
+	}
+	mu.Lock()
+	inits := sessSeq
+	mu.Unlock()
+	if inits != 2 {
+		t.Fatalf("expected exactly 2 initialize handshakes (1 initial + 1 shared renewal), got %d", inits)
+	}
+}
+
+// TestConnectorShimGrantSwitchWithInFlightCall verifies that when a grant
+// changes while an earlier call is in flight on sess-1:
+//   - the new call immediately opens and completes on sess-2,
+//   - the in-flight call on sess-1 still completes cleanly without being
+//     failed by sess-2 or leaked, and
+//   - sess-1 is closed (HTTP DELETE) as soon as its last in-flight call ends.
+func TestConnectorShimGrantSwitchWithInFlightCall(t *testing.T) {
+	var mu sync.Mutex
+	sessSeq := 0
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	deleted := make(chan string, 4)
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleted <- r.Header.Get("Mcp-Session-Id")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req["method"] {
+		case "initialize":
+			mu.Lock()
+			sessSeq++
+			sid := fmt.Sprintf("sess-%d", sessSeq)
+			mu.Unlock()
+			w.Header().Set("Mcp-Session-Id", sid)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"protocolVersion": "2025-06-18",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]any{"name": "aws-mcp", "version": "1.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			sid := r.Header.Get("Mcp-Session-Id")
+			params, _ := req["params"].(map[string]any)
+			args, _ := params["arguments"].(map[string]any)
+			if args["slow"] == true {
+				close(slowStarted)
+				<-releaseSlow
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "sid=" + sid}},
+				},
+			})
+		}
+	}))
+	defer up.Close()
+
+	p := testPaths(t)
+	dir := t.TempDir()
+	exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	connFile(t, dir, map[string]connectors.GuestEntry{"aws": {
+		ID: "aws-1", Kind: connectors.KindAWS, Transport: connectors.TransportRelay,
+		Grant: connectors.GrantLive, Scope: "viewer", GrantExpires: exp, State: connectors.StateOK,
+	}})
+
+	oldPoll := connPoll.get()
+	connPoll.set(10 * time.Second)
+	t.Cleanup(func() { connPoll.set(oldPoll) })
+
+	a := startConnShim(t, p, filepath.Join(dir, "mcp.json"), up.URL, "aws")
+	a.send(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`)
+	a.next()
+	a.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+
+	// Start slow call 2 on sess-1 and wait until server is handling it.
+	a.send(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"call_aws","arguments":{"slow":true}}}`)
+	select {
+	case <-slowStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow call did not reach server")
+	}
+
+	// Switch grant while call 2 is in flight, then send fast call 3.
+	connFile(t, dir, map[string]connectors.GuestEntry{"aws": {
+		ID: "aws-1", Kind: connectors.KindAWS, Transport: connectors.TransportRelay,
+		Grant: connectors.GrantLive, Scope: "editor", GrantExpires: exp, State: connectors.StateOK,
+	}})
+	a.send(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"call_aws","arguments":{}}}`)
+	if got := a.next(); !strings.Contains(got, `"id":3`) || !strings.Contains(got, "sid=sess-2") {
+		t.Fatalf("call 3 after mid-flight grant switch = %s, want id=3 sid=sess-2", got)
+	}
+
+	// Release slow call 2 -> completes on sess-1, and sess-1 closes via HTTP DELETE.
+	close(releaseSlow)
+	if got := a.next(); !strings.Contains(got, `"id":2`) || !strings.Contains(got, "sid=sess-1") {
+		t.Fatalf("in-flight call 2 = %s, want id=2 sid=sess-1", got)
+	}
+	select {
+	case sid := <-deleted:
+		if sid != "sess-1" {
+			t.Fatalf("deleted session = %q, want sess-1", sid)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("draining sess-1 was not closed after its in-flight call finished")
+	}
+}

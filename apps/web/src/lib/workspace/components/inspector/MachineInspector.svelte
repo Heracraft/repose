@@ -20,6 +20,7 @@
 	} from '$lib/workspace/types';
 	import ApprovalCard from '../canvas/ApprovalCard.svelte';
 	import Icons from '../shell/Icons.svelte';
+	import SegmentedControl from '../shell/SegmentedControl.svelte';
 	import McpSetupSection from './McpSetupSection.svelte';
 	import AgentRelayPanel from './AgentRelayPanel.svelte';
 
@@ -399,7 +400,7 @@
 		if (apr.kind === 'secret') {
 			return apr.connector ? `Secret ${apr.connector}` : 'Secret requested';
 		}
-		if (apr.kind === 'question') {
+		if (apr.kind === 'question' || apr.kind === 'questionnaire') {
 			return apr.agent ? `${apr.agent} asks` : 'Question';
 		}
 		return apr.command ? `Allow ${apr.command}` : 'Command approval requested';
@@ -1200,7 +1201,7 @@
 
 					<div class="mi-apr-list">
 						{#each pendingApprovals as apr (apr.id)}
-							{#if apr.kind === 'question' || apr.kind === 'secret'}
+							{#if apr.kind === 'question' || apr.kind === 'secret' || apr.kind === 'questionnaire'}
 								<ApprovalCard approval={apr} showShortcuts={false} />
 							{:else}
 							{@const selectedDur = getApprovalDuration(apr)}
@@ -1541,44 +1542,20 @@
 
 						<div class="mi-field">
 							<span class="mi-field-label">Schedule</span>
-							<div class="mi-seg-track" role="group" aria-label="Schedule cadence">
-								<button
-									type="button"
-									class="mi-seg-btn ws-interactive"
-									class:is-selected={schedPreset === 'every_15m'}
-									aria-pressed={schedPreset === 'every_15m'}
-									onclick={() => (schedPreset = 'every_15m')}
-								>
-									Every 15m
-								</button>
-								<button
-									type="button"
-									class="mi-seg-btn ws-interactive"
-									class:is-selected={schedPreset === 'hourly'}
-									aria-pressed={schedPreset === 'hourly'}
-									onclick={() => (schedPreset = 'hourly')}
-								>
-									Hourly
-								</button>
-								<button
-									type="button"
-									class="mi-seg-btn ws-interactive"
-									class:is-selected={schedPreset === 'daily'}
-									aria-pressed={schedPreset === 'daily'}
-									onclick={() => (schedPreset = 'daily')}
-								>
-									Daily
-								</button>
-								<button
-									type="button"
-									class="mi-seg-btn ws-interactive"
-									class:is-selected={schedPreset === 'custom'}
-									aria-pressed={schedPreset === 'custom'}
-									onclick={() => (schedPreset = 'custom')}
-								>
-									Custom
-								</button>
-							</div>
+							<SegmentedControl
+								options={[
+									{ value: 'every_15m', label: 'Every 15m' },
+									{ value: 'hourly', label: 'Hourly' },
+									{ value: 'daily', label: 'Daily' },
+									{ value: 'custom', label: 'Custom' }
+								]}
+								value={schedPreset}
+								ariaLabel="Schedule cadence"
+								role="group"
+								size="md"
+								fullWidth={true}
+								onchange={(v) => (schedPreset = v)}
+							/>
 
 							{#if schedPreset === 'daily'}
 								<div class="mi-time-row">
@@ -2127,7 +2104,7 @@
 			</section>
 		{/snippet}
 
-		{#if isSecondaryTab}
+		{#if isSecondaryTab && !isMobile}
 			<div class="mi-subview-bar">
 				<button
 					type="button"
@@ -3413,37 +3390,6 @@
 		box-shadow: var(--ws-focus-ring);
 	}
 
-	.mi-seg-track {
-		display: grid;
-		grid-template-columns: repeat(4, minmax(0, 1fr));
-		gap: 2px;
-		padding: 2px;
-		border-radius: var(--ws-radius-sm);
-		background: var(--ws-seg-track-bg);
-	}
-
-	.mi-seg-btn {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		height: 30px;
-		padding: 0 4px;
-		border: 0;
-		border-radius: 5px;
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-xs);
-		font-weight: 500;
-		white-space: nowrap;
-		cursor: pointer;
-	}
-	.mi-seg-btn.is-selected {
-		background: var(--ws-seg-thumb-bg);
-		color: var(--ws-ink);
-		box-shadow: var(--ws-seg-shadow);
-	}
-
 	.mi-time-row {
 		display: flex;
 		align-items: center;
@@ -3698,7 +3644,6 @@
 		}
 		.mi-tab:hover,
 		.mi-dur-btn:hover:not(:disabled),
-		.mi-seg-btn:hover,
 		.mi-prefs-trigger:hover {
 			color: var(--ws-ink);
 		}
@@ -4009,9 +3954,14 @@
 		}
 
 		.mi-dur-btn {
-			min-height: 44px;
-			height: 44px;
-			font-size: var(--ws-text-md);
+			position: relative;
+			height: 28px;
+			font-size: var(--ws-text-sm);
+		}
+		.mi-dur-btn::after {
+			content: '';
+			position: absolute;
+			inset: -8px 0;
 		}
 
 		.mi-apr-btns {
@@ -4047,12 +3997,6 @@
 
 		.mi-textarea {
 			font-size: 16px;
-		}
-
-		.mi-seg-btn {
-			min-height: 44px;
-			height: 44px;
-			font-size: var(--ws-text-sm);
 		}
 
 		.mi-kv-switch-row {

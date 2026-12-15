@@ -186,8 +186,8 @@ const MaxGrantDuration = 24 * time.Hour
 var grantName = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
 
 // grantScope is a scope's characters: a preset's name or a narrow scope
-// (DECISIONS I-1912); guestd and the api check it against the connector.
-var grantScope = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:,/ -]{0,511}$`) // connectors.ValidScopeText
+// (DECISIONS I-1912, I-2337); guestd and the api check it against the connector.
+var grantScope = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:,/ #+=@-]{0,511}$`) // connectors.ValidScopeText
 
 // ValidGrant reports whether a `repose-ask --grant` names a connector and
 // scope in the right shape.

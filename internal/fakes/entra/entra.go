@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 
@@ -32,9 +33,9 @@ type Credential struct {
 
 // Call is one token request answered.
 type Call struct {
-	Tenant, ClientID, Sub string
-	OK                    bool
-	AADSTS                string
+	Tenant, ClientID, Sub, Scope string
+	OK                           bool
+	AADSTS                       string
 }
 
 // Fake is the fake Entra.
@@ -42,9 +43,13 @@ type Fake struct {
 	srv *httptest.Server
 	hc  *http.Client
 
-	mu    sync.Mutex
-	creds map[string][]Credential // client id -> credentials
-	calls []Call
+	mu           sync.Mutex
+	creds        map[string][]Credential // client id -> credentials
+	calls        []Call
+	nextTok      int
+	failStatus   int
+	refuseScopes map[string]string // scope -> AADSTS code
+	now          func() time.Time
 }
 
 // New starts a fake; jwksClient fetches issuers' JWKS (nil: the default).
@@ -79,6 +84,43 @@ func (f *Fake) AddCredential(clientID string, c Credential) error {
 	}
 	f.creds[clientID] = append(f.creds[clientID], c)
 	return nil
+}
+
+// RemoveCredentials drops all federated credentials for clientID.
+func (f *Fake) RemoveCredentials(clientID string) {
+	f.mu.Lock()
+	delete(f.creds, clientID)
+	f.mu.Unlock()
+}
+
+// SetFailStatus makes the fake respond with status (e.g. 503 or 429) on every
+// token request when > 0, simulating transient Entra outages.
+func (f *Fake) SetFailStatus(status int) {
+	f.mu.Lock()
+	f.failStatus = status
+	f.mu.Unlock()
+}
+
+// RefuseScope makes the fake refuse token requests for a specific OAuth scope
+// (e.g. "https://vault.azure.net/.default") with aadsts (or clear it when "").
+func (f *Fake) RefuseScope(scope, aadsts string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refuseScopes == nil {
+		f.refuseScopes = map[string]string{}
+	}
+	if aadsts == "" {
+		delete(f.refuseScopes, scope)
+	} else {
+		f.refuseScopes[scope] = aadsts
+	}
+}
+
+// SetNow replaces the fake's clock for JWT validation.
+func (f *Fake) SetNow(now func() time.Time) {
+	f.mu.Lock()
+	f.now = now
+	f.mu.Unlock()
 }
 
 // Calls are every call answered.
@@ -122,12 +164,29 @@ func (f *Fake) keyFor(iss string) jwt.Keyfunc {
 }
 
 func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	fs := f.failStatus
+	f.mu.Unlock()
+	if fs > 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(fs)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "temporarily_unavailable", "error_description": "transient failure"})
+		return
+	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	_ = r.ParseForm()
-	c := Call{ClientID: r.Form.Get("client_id")}
+	c := Call{ClientID: r.Form.Get("client_id"), Scope: r.Form.Get("scope")}
 	if len(parts) != 4 || parts[1] != "oauth2" || parts[3] != "token" || r.Form.Get("grant_type") != "client_credentials" ||
 		r.Form.Get("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
 		f.fail(w, c, "invalid_request", "AADSTS900144: The request body must contain the required parameters.")
+		return
+	}
+	f.mu.Lock()
+	refusedAADSTS := f.refuseScopes[c.Scope]
+	f.mu.Unlock()
+	if refusedAADSTS != "" {
+		c.Tenant = parts[0]
+		f.fail(w, c, "invalid_scope", refusedAADSTS+": Resource scope '"+c.Scope+"' is not provisioned in this tenant.")
 		return
 	}
 	c.Tenant = parts[0]
@@ -153,6 +212,12 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		claims := jwt.MapClaims{}
 		opts := []jwt.ParserOption{jwt.WithValidMethods([]string{"RS256"}), jwt.WithIssuer(cr.Issuer), jwt.WithExpirationRequired()}
+		f.mu.Lock()
+		nowFn := f.now
+		f.mu.Unlock()
+		if nowFn != nil {
+			opts = append(opts, jwt.WithTimeFunc(nowFn))
+		}
 		if len(cr.Audiences) > 0 {
 			opts = append(opts, jwt.WithAudience(cr.Audiences[0]))
 		}
@@ -162,11 +227,27 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		c.OK = true
 		f.mu.Lock()
+		f.nextTok++
+		n := f.nextTok
 		f.calls = append(f.calls, c)
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"token_type": "Bearer", "expires_in": 3599, "access_token": "eyFAKE"})
+		_ = json.NewEncoder(w).Encode(map[string]any{"token_type": "Bearer", "expires_in": 3599, "access_token": "eyFAKE-" + c.ClientID + "-" + itoaFake(n)})
 		return
 	}
 	f.fail(w, c, "invalid_client", "AADSTS700213: No matching federated identity record found for presented assertion subject '"+sub+"'. Please note that matching is done using a case-sensitive comparison.")
+}
+
+func itoaFake(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
 }

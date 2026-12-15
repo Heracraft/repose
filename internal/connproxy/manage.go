@@ -164,7 +164,7 @@ func (s *Server) check(ctx context.Context, w http.ResponseWriter, req cpc.Check
 }
 
 func (s *Server) derive(w http.ResponseWriter, req cpc.DeriveRequest) {
-	if req.SigV4 != nil && req.GitHub == nil && len(req.Parent) == 0 && len(req.Child) == 0 {
+	if req.SigV4 != nil && req.GitHub == nil && req.Azure == nil && len(req.Parent) == 0 && len(req.Child) == 0 {
 		host, ok := connectors.AWSUpstreamHost("aws-mcp", req.SigV4.Region, req.SigV4.Partition)
 		if !ok {
 			// Non-aws partitions (gov/cn) have no aws-mcp.api.aws; seal the regional sts origin.
@@ -186,11 +186,27 @@ func (s *Server) derive(w http.ResponseWriter, req cpc.DeriveRequest) {
 	if req.GitHub != nil {
 		// A GitHub grant's tokens, minted by the api with repose's App
 		// (DECISIONS I-1982): sealed as they come, never stored here.
-		if len(req.Parent) > 0 || len(req.Child) > 0 || req.SigV4 != nil {
+		if len(req.Parent) > 0 || len(req.Child) > 0 || req.SigV4 != nil || req.Azure != nil {
 			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadRequest)
 			return
 		}
 		out, err := s.Ring.MakeGitHubChild(req.Binding, req.Exp, req.GitHub, s.now())
+		if err != nil {
+			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadRequest)
+			return
+		}
+		s.mgmtDone(cpc.PathDerive, "ok")
+		writeJSON(w, out)
+		return
+	}
+	if req.Azure != nil {
+		// An Azure grant's short-lived Entra token and optional narrow scope
+		// (DECISIONS I-2338): sealed as it comes, never stored here.
+		if len(req.Parent) > 0 || len(req.Child) > 0 || req.SigV4 != nil {
+			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadRequest)
+			return
+		}
+		out, err := s.Ring.MakeAzureChild(req.Binding, req.Exp, req.Azure, s.now())
 		if err != nil {
 			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadRequest)
 			return
@@ -223,9 +239,10 @@ func (s *Server) derive(w http.ResponseWriter, req cpc.DeriveRequest) {
 			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeBadSeal)
 			return
 		}
-		if c.SigV4 != nil || c.GitHub != nil {
-			// AWS credentials expire with STS, and GitHub's scoped tokens
-			// within the hour: a refresh mints anew instead of re-deriving.
+		if c.SigV4 != nil || c.GitHub != nil || c.Azure != nil {
+			// AWS credentials expire with STS, GitHub's scoped tokens and
+			// Azure's Entra tokens within the hour: a refresh mints/exchanges
+			// anew instead of re-deriving.
 			s.mgmtFail(w, cpc.PathDerive, http.StatusBadRequest, cpc.CodeUnsupported)
 			return
 		}

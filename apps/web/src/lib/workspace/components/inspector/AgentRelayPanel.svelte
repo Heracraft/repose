@@ -2,12 +2,12 @@
 	import { toast } from 'svelte-sonner';
 	import * as api from '$lib/workspace/api';
 	import {
-		agentMarkFor,
 		canSteerPeer,
 		formatPeerAgentKind,
 		formatRelaySendError,
 		formatSubagentDuration,
 		groupRelayMessages,
+		peerReachLabel,
 		peerStateLabel,
 		RELAY_TEXT_MAX_BYTES,
 		upsertRelayMessage,
@@ -16,6 +16,7 @@
 	} from '$lib/workspace/relayUi';
 	import { workspaceStore } from '$lib/workspace/store.svelte';
 	import type { AgentRelayResponse, RelayPeerAgent } from '$lib/workspace/types';
+	import AgentBrandIcon from '../shell/AgentBrandIcon.svelte';
 	import Icons from '../shell/Icons.svelte';
 
 	let {
@@ -60,16 +61,27 @@
 		return '';
 	});
 
-	const peers = $derived(data?.peers ?? []);
+	const isStoreMachine = $derived(machine === workspaceStore.activeMachineSlug);
+	const effectiveData = $derived(isStoreMachine ? (workspaceStore.relayData ?? data) : data);
+	const effectiveLoading = $derived(
+		isStoreMachine ? workspaceStore.relayLoading || loading : loading
+	);
+	const effectiveError = $derived(isStoreMachine ? (workspaceStore.relayError ?? loadError) : loadError);
+
+	const peers = $derived(effectiveData?.peers ?? []);
 	const steerablePeers = $derived(peers.filter(canSteerPeer));
-	const subagents = $derived(data?.subagents ?? []);
-	const feedGroups = $derived(groupRelayMessages(data?.messages ?? []));
-	const messageCount = $derived(data?.messages?.length ?? 0);
+	const subagents = $derived(effectiveData?.subagents ?? []);
+	const allMessages = $derived(effectiveData?.messages ?? []);
+	const recentMessages = $derived(allMessages.slice(-5));
+	const feedGroups = $derived(groupRelayMessages(recentMessages));
+	const messageCount = $derived(allMessages.length);
 	const draftBytes = $derived(utf8ByteLength(draftText));
 	const nearByteCap = $derived(draftBytes > RELAY_TEXT_MAX_BYTES * 0.75);
 	const overByteCap = $derived(draftBytes > RELAY_TEXT_MAX_BYTES);
 
-	const selectedPeer = $derived(peers.find((p) => p.id === selectedTarget) ?? null);
+	const relayOff = $derived(
+		Boolean(effectiveData?.relay_available && !effectiveData.relay_enabled)
+	);
 	const canSend = $derived(
 		Boolean(
 			machine &&
@@ -78,7 +90,7 @@
 				draftText.trim() &&
 				!overByteCap &&
 				!sending &&
-				(data === null || data.relay_enabled || Boolean(selectedPeer?.thread_id))
+				!relayOff
 		)
 	);
 
@@ -133,34 +145,42 @@
 		resetPanelState();
 	});
 
-	// Fetch and poll strictly while the machine is awake (running & not resting).
+	// Keep target selection valid as live SSE peers arrive.
+	$effect(() => {
+		if (selectedTarget === '@all' && steerablePeers.length > 1) return;
+		const currentExists = peers.some((p) => p.id === selectedTarget);
+		if (!currentExists) {
+			const firstSteerable = peers.find(canSteerPeer);
+			selectedTarget = firstSteerable?.id ?? peers[0]?.id ?? '';
+		}
+	});
+
+	// Fetch once on mount/machine-switch while awake; live updates arrive via SSE relay.* events.
 	$effect(() => {
 		const slug = machine;
 		const awake = isMachineAwake;
 		if (!slug || !awake) {
 			return;
 		}
+		if (slug === workspaceStore.activeMachineSlug) {
+			if (!workspaceStore.relayData && !workspaceStore.relayLoading) {
+				void workspaceStore.refreshRelay({ silent: false, machine: slug });
+			}
+			return;
+		}
 		const ac = new AbortController();
 		void fetchRelay(slug, { signal: ac.signal });
-
-		const timer = setInterval(() => {
-			if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-			if (!sending && !loading && !refreshing) {
-				void fetchRelay(slug, { silent: true, signal: ac.signal });
-			}
-		}, 6000);
-
 		return () => {
-			clearInterval(timer);
 			ac.abort();
 		};
 	});
 
-	// React to SSE relay.updated events with a guarded silent refresh.
+	// React to SSE relay updates only when displaying a non-active machine fallback.
 	$effect(() => {
 		const nonce = workspaceStore.relayRefreshNonce;
 		if (nonce === 0 || nonce === lastRelayNonce) return;
 		lastRelayNonce = nonce;
+		if (isStoreMachine) return;
 		if (!machine || !isMachineAwake || sending || loading || refreshing) return;
 		void fetchRelay(machine, { silent: true });
 	});
@@ -188,7 +208,7 @@
 	}
 
 	async function handleSend(): Promise<void> {
-		if (!machine || !isMachineAwake || sending) return;
+		if (!machine || !isMachineAwake || sending || relayOff) return;
 		const validation = validateRelaySendDraft(selectedTarget, draftText);
 		if (validation) {
 			sendError = validation;
@@ -201,23 +221,41 @@
 		const target = selectedTarget;
 		const replyTo = replyToId.trim() || undefined;
 		try {
-			const res = await api.sendAgentRelay(slug, {
-				to: target,
-				text: payloadText,
-				reply_to: replyTo
-			});
+			const res = isStoreMachine
+				? await workspaceStore.sendRelayMessage(
+						{
+							to: target,
+							text: payloadText,
+							reply_to: replyTo
+						},
+						slug
+					)
+				: await api.sendAgentRelay(slug, {
+						to: target,
+						text: payloadText,
+						reply_to: replyTo
+					});
 			if (slug !== machine) return;
 			draftText = '';
 			replyToId = '';
-			if (data) {
+			if (!isStoreMachine && data) {
 				data = {
 					...data,
 					messages: upsertRelayMessage(data.messages, res.message)
 				};
 			}
-			const verb = res.status === 'queued' || res.status === 'waiting' ? 'Queued for' : 'Sent to';
-			toast.success(`${verb} ${res.to_name}`);
-			void fetchRelay(slug, { silent: true });
+			if (res.broadcast) {
+				const count = res.recipients?.length ?? 0;
+				toast.success(`Broadcast sent to ${count} ${count === 1 ? 'peer' : 'peers'}`);
+			} else {
+				const verb = res.status === 'queued' || res.status === 'waiting' ? 'Queued for' : 'Sent to';
+				toast.success(`${verb} ${res.to_name}`);
+			}
+			if (isStoreMachine) {
+				void workspaceStore.refreshRelay({ silent: true, machine: slug });
+			} else {
+				void fetchRelay(slug, { silent: true });
+			}
 		} catch (err) {
 			if (slug !== machine) return;
 			const msg = formatRelaySendError(err);
@@ -241,40 +279,55 @@
 		<div class="ar-head-meta">
 			<span class="ar-head-title">Live peers</span>
 			<span class="ar-count ws-tabular">{peers.length}</span>
-			{#if data && data.relay_available && !data.relay_enabled}
+			{#if effectiveData && effectiveData.relay_available && !effectiveData.relay_enabled}
 				<span class="ar-status-pill is-warn">Relay off</span>
-			{:else if data && !data.relay_available}
+			{:else if effectiveData && !effectiveData.relay_available}
 				<span class="ar-status-pill">Unavailable</span>
 			{/if}
 		</div>
-		<button
-			type="button"
-			class="ar-refresh-btn ws-interactive"
-			disabled={!isMachineAwake || loading || refreshing}
-			aria-label="Refresh peer agents"
-			title="Refresh peer agents"
-			onclick={() => void fetchRelay(machine, { silent: Boolean(data) })}
-		>
-			<Icons name="refresh" size={13} />
-			<span>{refreshing ? 'Syncing…' : 'Refresh'}</span>
-		</button>
+		<div class="ar-head-actions">
+			<button
+				type="button"
+				class="ar-open-comms-btn ws-interactive"
+				onclick={() => workspaceStore.openComms()}
+			>
+				<Icons name="message" size={12} />
+				<span>Open Comms</span>
+			</button>
+			<button
+				type="button"
+				class="ar-refresh-btn ws-interactive"
+				disabled={!isMachineAwake || effectiveLoading || refreshing}
+				aria-label="Refresh peer agents"
+				title="Refresh peer agents"
+				onclick={() => {
+					if (isStoreMachine) {
+						void workspaceStore.refreshRelay({ silent: Boolean(effectiveData), machine });
+					} else {
+						void fetchRelay(machine, { silent: Boolean(data) });
+					}
+				}}
+			>
+				<Icons name="refresh" size={13} />
+			</button>
+		</div>
 	</div>
 
 	{#if !isMachineAwake}
 		<div class="ar-empty">{restingLabel || 'Machine is not running.'}</div>
 	{:else}
-	{#if loadError}
+	{#if effectiveError}
 		<div class="ar-banner is-err" role="alert">
-			<span>{loadError}</span>
+			<span>{effectiveError}</span>
 		</div>
 	{/if}
 
 	<section class="ar-section" aria-label="Peer agents on this machine">
-		{#if loading && !data}
+		{#if effectiveLoading && !effectiveData}
 			<div class="ar-empty">Loading peer agents…</div>
 		{:else if peers.length === 0}
 			<div class="ar-empty">
-				{#if data?.relay_available && !data.relay_enabled}
+				{#if effectiveData?.relay_available && !effectiveData.relay_enabled}
 					Agent relay is switched off on this machine.
 				{:else}
 					No active peer agents on this machine.
@@ -283,7 +336,6 @@
 		{:else}
 			<ul class="ar-peer-list">
 				{#each peers as peer (peer.id)}
-					{@const mark = agentMarkFor(peer.agent)}
 					{@const steerable = canSteerPeer(peer)}
 					{@const isSelected = selectedTarget === peer.id}
 					<li class="ar-peer-row" class:is-selected={isSelected}>
@@ -295,23 +347,15 @@
 								aria-hidden="true"
 							></span>
 							<span class="ar-agent-icon" title={formatPeerAgentKind(peer.agent)} aria-hidden="true">
-								{#if mark}
-									<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
-										{#each mark.paths as d (d)}
-											<path {d} fill-rule={mark.evenodd ? 'evenodd' : undefined} />
-										{/each}
-									</svg>
-								{:else}
-									<Icons name="cpu" size={13} />
-								{/if}
+								<AgentBrandIcon kind={peer.agent} size={13} />
 							</span>
 							<div class="ar-peer-copy">
 								<div class="ar-peer-top">
 									<span class="ar-peer-name">{peer.name}</span>
-									<span class="ar-peer-kind">{formatPeerAgentKind(peer.agent)}</span>
 									<span class="ar-peer-state">{peerStateLabel(peer.state)}</span>
 								</div>
 								<div class="ar-peer-sub">
+									<span class="ar-reach-pill">{peerReachLabel(peer.reach, peer.terminal)}</span>
 									{#if peer.branch}
 										<span class="ar-meta-chip ws-mono">
 											<Icons name="git-branch" size={11} />
@@ -340,7 +384,7 @@
 									Thread
 								</button>
 							{/if}
-							{#if steerable}
+							{#if steerable && !relayOff}
 								<button
 									type="button"
 									class="ar-mini-btn ws-interactive"
@@ -411,8 +455,17 @@
 
 	<section class="ar-section" aria-label="Cross-agent messages">
 		<div class="ar-subhead">
-			<span class="ar-head-title">Messages</span>
+			<span class="ar-head-title">Recent exchanges</span>
 			<span class="ar-count ws-tabular">{messageCount}</span>
+			{#if messageCount > 0}
+				<button
+					type="button"
+					class="ar-view-all-btn ws-interactive"
+					onclick={() => workspaceStore.openComms()}
+				>
+					Open Comms
+				</button>
+			{/if}
 		</div>
 
 		{#if feedGroups.length === 0}
@@ -509,16 +562,19 @@
 				id="ar-peer-select"
 				class="ar-select"
 				bind:value={selectedTarget}
-				disabled={sending || peers.length === 0}
+				disabled={sending || peers.length === 0 || relayOff}
 			>
 				{#if peers.length === 0}
 					<option value="">No peers available</option>
 				{:else}
 					{#each peers as peer (peer.id)}
-						<option value={peer.id} disabled={!canSteerPeer(peer)}>
+						<option value={peer.id} disabled={!canSteerPeer(peer) || relayOff}>
 							{peer.name} ({peerStateLabel(peer.state)}{peer.branch ? ` · ${peer.branch}` : ''})
 						</option>
 					{/each}
+					{#if steerablePeers.length > 1 && !relayOff}
+						<option value="@all">@all ({steerablePeers.length} reachable peers)</option>
+					{/if}
 				{/if}
 			</select>
 		</div>
@@ -541,11 +597,13 @@
 			bind:this={composerInputEl}
 			class="ar-textarea ws-scroll"
 			rows="2"
-			placeholder={steerablePeers.length > 0
-				? 'Send instructions or hand off a task…'
-				: 'Start an agent in tmux or a thread to steer it'}
+			placeholder={relayOff
+				? 'Agent relay is turned off on this machine'
+				: steerablePeers.length > 0
+					? 'Send instructions or hand off a task…'
+					: 'Start an agent in tmux or a thread to steer it'}
 			bind:value={draftText}
-			disabled={sending || steerablePeers.length === 0}
+			disabled={sending || steerablePeers.length === 0 || relayOff}
 			onkeydown={handleComposerKeydown}
 		></textarea>
 
@@ -745,7 +803,7 @@
 	.ar-peer-top {
 		display: flex;
 		align-items: center;
-		flex-wrap: wrap;
+		flex-wrap: nowrap;
 		gap: 6px;
 		min-width: 0;
 	}
@@ -759,10 +817,11 @@
 		white-space: nowrap;
 	}
 
-	.ar-peer-kind,
 	.ar-peer-state {
 		font-size: var(--ws-text-xs);
 		color: var(--ws-ink-3);
+		white-space: nowrap;
+		flex-shrink: 0;
 	}
 
 	.ar-peer-sub {
@@ -1045,7 +1104,7 @@
 		padding: 0;
 		border: 0;
 		background: transparent;
-		color: var(--ws-accent);
+		color: var(--ws-ink-2);
 		font: inherit;
 		font-size: var(--ws-text-xs);
 		font-weight: 500;
@@ -1172,16 +1231,62 @@
 		border: 0;
 	}
 
+	.ar-head-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+	}
+
+	.ar-open-comms-btn {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		height: 26px;
+		padding: 0 8px;
+		border: 1px solid var(--ws-border-soft);
+		border-radius: var(--ws-radius-sm);
+		background: var(--ws-elevated-bg);
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		cursor: pointer;
+		white-space: nowrap;
+	}
+
+	.ar-reach-pill {
+		font-size: 10px;
+		padding: 1px 5px;
+		border-radius: var(--ws-radius-sm);
+		background: var(--hk-surface-2);
+		color: var(--ws-ink-2);
+	}
+
+	.ar-view-all-btn {
+		margin-left: auto;
+		border: 0;
+		background: transparent;
+		padding: 0;
+		color: var(--ws-ink-2);
+		font: inherit;
+		font-size: var(--ws-text-xs);
+		font-weight: 500;
+		cursor: pointer;
+	}
+
 	@media (hover: hover) and (pointer: fine) {
+		.ar-open-comms-btn:hover,
 		.ar-refresh-btn:hover:not(:disabled),
 		.ar-mini-btn:hover {
 			background: var(--ws-hover-canvas);
 			color: var(--ws-ink);
 		}
+		.ar-view-all-btn:hover,
 		.ar-msg-toggle:hover {
 			color: var(--ws-ink);
 		}
 		.ar-link-btn:hover {
+			color: var(--ws-ink);
 			text-decoration: underline;
 		}
 	}
@@ -1194,6 +1299,7 @@
 	}
 
 	@media (max-width: 767.98px) {
+		.ar-open-comms-btn,
 		.ar-refresh-btn,
 		.ar-mini-btn,
 		.ar-select,

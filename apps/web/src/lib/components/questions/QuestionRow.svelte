@@ -17,6 +17,8 @@
 	import { dateTime } from '$lib/format';
 	import { askedLine, closedLine, expiryLine } from '$lib/question-view';
 	import { agentLink } from '$lib/agent-link';
+	import { scopeGroups } from '$lib/connectorScope';
+	import ScopeValue from '$lib/components/ScopeValue.svelte';
 	import type { Question } from '$lib/api/types';
 
 	let {
@@ -236,6 +238,7 @@
 			>
 		{/if}
 		{#if q.grant}
+			{@const groups = scopeGroups(q.grant.scope)}
 			<!-- A grant question (I-1852): what the agent asks for, from the
 			     api, which the machine cannot write; the text above is the
 			     agent's reason. -->
@@ -246,12 +249,45 @@
 				</div>
 				<div>
 					<dt>Scope</dt>
-					<dd>
-						<span class="qrow-mono">{q.grant.scope}</span>{q.grant.scope_description
-							? `: ${q.grant.scope_description}`
-							: ''}
+					<dd data-testid="question-grant-scope">
+						{#if groups}
+							{#if groups.length === 1}
+								{@const g = groups[0]}
+								<span class="qrow-scope-group"
+									><span class="qrow-scope-verb">{g.verb}</span>{' '}<span class="qrow-scope-items"
+										>{g.items.join(', ')}</span
+									>{#if g.resource}{' '}<span class="qrow-scope-in">in</span>{' '}<span
+											class="qrow-mono">{g.resource}</span
+										>{/if}</span
+								>
+							{:else}
+								<ul class="qrow-scope-list" data-testid="question-scope-groups">
+									{#each groups as g, i (i)}
+										<li>
+											<span class="qrow-scope-verb">{g.verb}</span>{' '}<span
+												class="qrow-scope-items">{g.items.join(', ')}</span
+											>{#if g.resource}{' '}<span class="qrow-scope-in">in</span>{' '}<span
+													class="qrow-mono">{g.resource}</span
+												>{/if}
+										</li>
+									{/each}
+								</ul>
+							{/if}
+						{:else}
+							<span class="qrow-mono">{q.grant.scope}</span>{q.grant.scope_description
+								? `: ${q.grant.scope_description}`
+								: ''}
+						{/if}
 					</dd>
 				</div>
+				{#if q.grant.live_scope}
+					<div>
+						<dt>Replaces</dt>
+						<dd data-testid="question-grant-replaces">
+							<ScopeValue scope={q.grant.live_scope} />
+						</dd>
+					</div>
+				{/if}
 				{#if q.grant.repo}
 					<div>
 						<dt>Repository</dt>
@@ -406,6 +442,24 @@
 	}
 	.qrow-mono {
 		font-family: var(--hk-font-mono);
+	}
+	.qrow-scope-list {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+		display: flex;
+		flex-direction: column;
+		gap: 0.125rem;
+	}
+	.qrow-scope-verb {
+		font-weight: 500;
+		color: var(--hk-text);
+	}
+	.qrow-scope-items {
+		overflow-wrap: anywhere;
+	}
+	.qrow-scope-in {
+		color: var(--hk-text-3);
 	}
 	/* A row of the page's list (system.md "Rows"): 12px over and under, no
 	   box and no rule down its side. The amber dot hangs before the

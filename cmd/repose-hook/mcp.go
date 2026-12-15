@@ -175,9 +175,14 @@ func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "git-credential":
 		return gitCredential(args[1:], stdin, stdout, stderr)
 	case "relay":
-		// The agent relay's tools (DECISIONS I-1786), for the agent
-		// that started this process.
-		srv := &relaymcp.Server{Socket: socketDefault(), Version: "1"}
+		// The agent relay's tools (DECISIONS I-1786, I-2340), for the agent
+		// that started this process. Read any per-thread Workspace capability
+		// token once and clear it from the process environment immediately.
+		tok := strings.TrimSpace(os.Getenv(relaymcp.TokenEnvVar))
+		if tok != "" {
+			_ = os.Unsetenv(relaymcp.TokenEnvVar)
+		}
+		srv := &relaymcp.Server{Socket: socketDefault(), Version: "1", Token: tok}
 		if err := srv.Serve(stdin, stdout); err != nil {
 			_, _ = fmt.Fprintln(stderr, "repose-mcp relay: stdin ended with an error")
 			return 1

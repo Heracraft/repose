@@ -34,10 +34,12 @@ func init() {
 			{Name: "editor", Description: "What the editor role allows", Confirm: true},
 		},
 		// Narrower than a role: products, read or edit, on one resource
-		// or every one, as a session policy (DECISIONS I-1914).
-		Products:    awsNarrowProducts(),
-		NarrowCheck: awsFits,
-		NarrowBase:  awsBase,
+		// or every one, as a session policy (DECISIONS I-1914, I-2337).
+		Products:     awsNarrowProducts(),
+		NarrowCheck:  awsFits,
+		NarrowReason: awsNarrowReason,
+		NarrowBase:   awsBase,
+		PresetCovers: awsPresetCovers,
 		MCPURL:      "https://aws-mcp.{input:region}.api.aws/mcp",
 		Env: []EnvVar{
 			{Name: "AWS_ENDPOINT_URL", Value: fmt.Sprintf("http://127.0.0.1:%d/{name}", GuestPort)},
@@ -112,8 +114,20 @@ func ParseSigV4Target(auth string) (region, service string, ok bool) {
 // AWSUpstreamHost returns the AWS HTTPS hostname for service in region
 // and partition, or ("", false) when any component is invalid.
 func AWSUpstreamHost(service, region, partition string) (string, bool) {
+	host, _, ok := AWSUpstreamTarget(service, region, partition, "")
+	return host, ok
+}
+
+// AWSUpstreamTarget returns the AWS HTTPS hostname and SigV4 signing region
+// for service, region, partition, and request path (DECISIONS I-1936,
+// I-2337). Global services (iam, route53, cloudfront, waf, budgets,
+// savingsplans, ce, organizations, account, support) normalize both host and
+// signing region to their partition's global endpoint so CLI/SDK calls made
+// with a non-us-east-1 AWS_REGION still verify under SigV4. SES routes to
+// email.<region>, and Bedrock data-plane paths route to bedrock-runtime.
+func AWSUpstreamTarget(service, region, partition, reqPath string) (host, signingRegion string, ok bool) {
 	if !ValidAWSService(service) || !ValidAWSRegion(region) || !ValidAWSPartition(partition) {
-		return "", false
+		return "", "", false
 	}
 	if partition == "" {
 		partition = "aws"
@@ -121,9 +135,9 @@ func AWSUpstreamHost(service, region, partition string) (string, bool) {
 	switch service {
 	case "aws-mcp", "eks-mcp":
 		if partition != "aws" {
-			return "", false
+			return "", "", false
 		}
-		return service + "." + region + ".api.aws", true
+		return service + "." + region + ".api.aws", region, true
 	}
 	suffix := "amazonaws.com"
 	if partition == "aws-cn" {
@@ -131,14 +145,53 @@ func AWSUpstreamHost(service, region, partition string) (string, bool) {
 	}
 	switch service {
 	case "ecr", "pricing":
-		return "api." + service + "." + region + "." + suffix, true
-	case "iam", "route53", "cloudfront", "waf":
-		if partition == "aws" {
-			return service + ".amazonaws.com", true
+		return "api." + service + "." + region + "." + suffix, region, true
+	case "ses":
+		return "email." + region + "." + suffix, region, true
+	case "bedrock":
+		if isBedrockRuntimePath(reqPath) {
+			return "bedrock-runtime." + region + "." + suffix, region, true
 		}
-		if partition == "aws-us-gov" && service == "iam" {
-			return "iam.us-gov.amazonaws.com", true
+		return "bedrock." + region + "." + suffix, region, true
+	}
+	switch partition {
+	case "aws":
+		switch service {
+		case "iam", "route53", "cloudfront", "waf", "budgets", "savingsplans":
+			return service + ".amazonaws.com", "us-east-1", true
+		case "ce", "organizations", "account", "support":
+			return service + ".us-east-1.amazonaws.com", "us-east-1", true
+		}
+	case "aws-us-gov":
+		switch service {
+		case "iam", "route53":
+			return service + ".us-gov.amazonaws.com", "us-gov-west-1", true
+		case "budgets":
+			return "budgets.amazonaws.com", "us-gov-west-1", true
+		case "organizations", "support", "ce", "account":
+			return service + ".us-gov-west-1.amazonaws.com", "us-gov-west-1", true
+		}
+	case "aws-cn":
+		switch service {
+		case "iam", "support":
+			return service + ".cn-north-1.amazonaws.com.cn", "cn-north-1", true
+		case "route53", "budgets":
+			return service + ".amazonaws.com.cn", "cn-northwest-1", true
+		case "cloudfront", "ce", "organizations", "account":
+			return service + ".cn-northwest-1.amazonaws.com.cn", "cn-northwest-1", true
 		}
 	}
-	return service + "." + region + "." + suffix, true
+	return service + "." + region + "." + suffix, region, true
+}
+
+// isBedrockRuntimePath reports whether an HTTP path signed for service
+// "bedrock" belongs to the bedrock-runtime data-plane host rather than the
+// bedrock control-plane host.
+func isBedrockRuntimePath(reqPath string) bool {
+	seg, _, _ := strings.Cut(strings.TrimPrefix(reqPath, "/"), "/")
+	switch seg {
+	case "model", "guardrail", "guardrail-checks", "async-invoke":
+		return true
+	}
+	return false
 }

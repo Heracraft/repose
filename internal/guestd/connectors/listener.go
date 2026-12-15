@@ -153,12 +153,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	name, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	rawPath := r.URL.EscapedPath()
+	name, rest, _ := strings.Cut(strings.TrimPrefix(rawPath, "/"), "/")
 	rest = "/" + rest
-	if r.URL.Path == "" || !connectors.ValidName(name) {
+	if rawPath == "" || !connectors.ValidName(name) {
 		http.NotFound(w, r)
 		return
 	}
+	_, plainRest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	plainRest = "/" + plainRest
 	if fromABrowser(r) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
@@ -175,7 +178,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Discovery first: no agent or script starts OAuth against a
 	// connector, grant or not (proposal §8.2 rule 2, DECISIONS I-1850).
-	if connectors.OAuthPath(rest) {
+	if connectors.OAuthPath(rest) || connectors.OAuthPath(plainRest) {
 		h.discovery.n.Add(1)
 		h.log.Info("oauth discovery refused", "event", "connector_request", "connector_id", e.ID, "outcome", "discovery_404")
 		http.NotFound(w, r)
@@ -212,6 +215,9 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request, e Entry, ended b
 	}
 	switch {
 	case e.relayed():
+		if connectors.Kind(e.Kind) == connectors.KindAzure && (rest == "/msi/token" || strings.HasPrefix(rest, "/msi/token/")) {
+			return h.serveAzureMSI(w, r, e)
+		}
 		if !e.HasSealed {
 			return refuse(connectors.ErrNoGrant)
 		}
@@ -272,20 +278,37 @@ func passResponse(w http.ResponseWriter, resp *http.Response, before func(code s
 	code := ""
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		var e struct {
-			Error string `json:"error"`
+		if resp.Header.Get("X-Repose-Error") == "scope_denied" {
+			// Narrow scope denial carries an Azure-compatible message the agent
+			// should read verbatim rather than being overwritten by a generic
+			// last-failure rewrite in mcpshim.
+			resp.Body = io.NopCloser(bytes.NewReader(b))
+		} else {
+			var e struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(b, &e) == nil && e.Error != "" && len(e.Error) <= 64 {
+				code = e.Error
+			}
+			switch {
+			case code != "":
+			case resp.StatusCode == http.StatusForbidden:
+				// Azure ARM returns {"error":{"code":"AuthorizationFailed",...}}
+				// for RBAC denials; only stamp generic forbidden when there is
+				// no structured provider error object.
+				var obj struct {
+					Error struct {
+						Code string `json:"code"`
+					} `json:"error"`
+				}
+				if json.Unmarshal(b, &obj) != nil || obj.Error.Code == "" {
+					code = ErrForbidden
+				}
+			case resp.StatusCode >= 500:
+				code = ErrUpstreamError
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(b))
 		}
-		if json.Unmarshal(b, &e) == nil && e.Error != "" && len(e.Error) <= 64 {
-			code = e.Error
-		}
-		switch {
-		case code != "":
-		case resp.StatusCode == http.StatusForbidden:
-			code = ErrForbidden
-		case resp.StatusCode >= 500:
-			code = ErrUpstreamError
-		}
-		resp.Body = io.NopCloser(bytes.NewReader(b))
 	}
 	// Recorded before the answer leaves: the local server that reads it
 	// returns to the shim at once, and the shim reads the record then.

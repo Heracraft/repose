@@ -34,7 +34,7 @@ export function safeHttpUrl(raw?: string | null): string | null {
 }
 
 /**
- * Evaluates whether "Revert files too" is available for rewinding before `turnIndex`
+ * Evaluates whether restoring files is available for rewinding before `turnIndex`
  * (which restores hidden checkpoint ordinal `turnIndex`).
  */
 export function evaluateRewindAvailability(
