@@ -12,6 +12,11 @@ function isEditableTarget(target: EventTarget | null): boolean {
 	return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
+function isApprovalInputTarget(target: EventTarget | null): boolean {
+	if (!isEditableTarget(target) || !(target instanceof HTMLElement)) return false;
+	return Boolean(target.closest('.approval-card, .mi-apr-row, .dock-approval, .mob-card'));
+}
+
 function hasInputText(target: EventTarget | null): boolean {
 	if (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) {
 		return target.value.trim().length > 0;
@@ -115,19 +120,20 @@ export function bindWorkspaceShortcuts(opts?: ShortcutOptions): () => void {
 		}
 
 		// Alt+Y / Alt+N: Approve or Deny focused pending approval when one is active
-		// on the current thread and no input is holding text.
+		// on the current thread and no input is holding text. Never fires for free-text/choice
+		// questions or secret prompts, and never steals keystrokes from an approval/question input.
 		if (
 			e.altKey &&
 			!mod &&
 			!e.shiftKey &&
 			(code === 'KeyY' || key === 'y' || code === 'KeyN' || key === 'n')
 		) {
-			if (inTerminal) return;
+			if (inTerminal || isApprovalInputTarget(e.target)) return;
 			const pending = workspaceStore.activePendingApprovals[0];
+			if (!pending || pending.kind === 'question' || pending.kind === 'secret') return;
 			const editable = isEditableTarget(e.target);
-			if (pending && (!editable || !hasInputText(e.target))) {
+			if (!editable || !hasInputText(e.target)) {
 				if (code === 'KeyY' || key === 'y') {
-					if (pending.kind === 'secret') return;
 					e.preventDefault();
 					const decision = pending.kind === 'tool_exec' ? 'allow_once' : 'grant';
 					void workspaceStore.decideApproval(

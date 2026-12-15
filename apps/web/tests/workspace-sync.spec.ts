@@ -581,6 +581,11 @@ test.describe('Workspace fleet sync, transitional labels, and offline recovery (
 			await page.waitForTimeout(2_500);
 
 			// Return online and trigger visibilitychange (returning to tab after sleep/away).
+			const postReconnectThreads = page.waitForResponse(
+				(res) =>
+					res.url().includes(`/v1/projects/${xlProj.id}/workspace/threads`) && res.status() === 200,
+				{ timeout: 8_000 }
+			);
 			await context.setOffline(false);
 			await page.evaluate(() => {
 				Object.defineProperty(document, 'visibilityState', {
@@ -596,10 +601,11 @@ test.describe('Workspace fleet sync, transitional labels, and offline recovery (
 				window.dispatchEvent(new Event('online'));
 			});
 
-			// izma catches up to running (no badge), and xl-new's real SSE reconnects and delivers a live event.
+			// izma catches up to running (no badge), and xl-new's catch-up fetch + SSE reconnect settle.
 			await expect(railMachineRow(page, 'izma').locator('.rail-machine-state')).toHaveCount(0, {
 				timeout: 8_000
 			});
+			await postReconnectThreads;
 			await expect
 				.poll(() => h.sseConnectCount[xlProj.id] ?? 0, { timeout: 8_000 })
 				.toBeGreaterThan(connectsBeforeOffline);

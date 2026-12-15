@@ -101,11 +101,20 @@ export function projectToMachine(project: Project, pendingApprovals = 0): Machin
 
 /** Maps a control-plane repose-ask Question into Workspace PendingApproval (Spec Section 7.2). */
 export function questionToPendingApproval(q: Question, machineSlug: string): PendingApproval {
+	const kind: PendingApproval['kind'] = q.grant
+		? 'connector_grant'
+		: q.secret
+			? 'secret'
+			: 'question';
+	const options =
+		kind === 'question' && Array.isArray(q.options) && q.options.length > 0
+			? q.options.filter((o) => typeof o === 'string' && o.length > 0)
+			: undefined;
 	return {
 		id: q.id,
 		machine: machineSlug || q.project,
 		thread_id: '',
-		kind: q.grant ? 'connector_grant' : q.secret ? 'secret' : 'tool_exec',
+		kind,
 		connector: q.grant?.connector ?? (q.secret || undefined),
 		provider_kind: q.grant?.kind,
 		scope: q.grant?.scope,
@@ -113,6 +122,11 @@ export function questionToPendingApproval(q: Question, machineSlug: string): Pen
 		duration_s: q.grant?.duration_s,
 		...(q.grant ? { fixed_duration: true } : {}),
 		confirm_web_only: q.grant?.confirm,
+		...(options && options.length > 0 ? { options } : {}),
+		...(q.agent ? { agent: q.agent } : {}),
+		...(q.window ? { window: q.window } : {}),
+		...(q.link ? { link: q.link } : {}),
+		...(!q.secret && q.answer ? { answer: q.answer } : {}),
 		reason: q.text,
 		status: q.state === 'pending' ? 'pending' : q.state === 'answered' ? 'granted' : 'denied',
 		created_at: q.created_at
@@ -461,23 +475,86 @@ export async function fetchHostedGovernance(machineSlug: string): Promise<Machin
 	};
 }
 
+export function isClosedQuestionApiError(err: unknown): err is ApiError {
+	return (
+		err instanceof ApiError &&
+		(err.code === 'conflict' || err.status === 409 || err.status === 404 || err.status === 410)
+	);
+}
+
+/**
+ * Extracts a settled PendingApproval from a 409/404/410 control-plane question error
+ * so Workspace removes stale cards and matches Dashboard WaitingCard reconciliation.
+ */
+export function extractClosedApprovalFromError(
+	err: unknown,
+	machineSlug: string,
+	approvalId: string,
+	fallback?: Partial<PendingApproval>
+): PendingApproval | undefined {
+	if (!isClosedQuestionApiError(err)) return undefined;
+	deleteControlPlaneQuestion(approvalId);
+	const rawQ = err.detail?.question as Question | undefined;
+	if (rawQ && typeof rawQ === 'object' && typeof rawQ.id === 'string') {
+		const mapped = questionToPendingApproval(rawQ, machineSlug);
+		if (mapped.status !== 'pending') {
+			return mapped;
+		}
+	}
+	return {
+		id: approvalId,
+		machine: fallback?.machine || machineSlug,
+		thread_id: fallback?.thread_id ?? '',
+		kind: fallback?.kind ?? 'question',
+		connector: fallback?.connector,
+		provider_kind: fallback?.provider_kind,
+		scope: fallback?.scope,
+		scope_description: fallback?.scope_description,
+		duration_s: fallback?.duration_s,
+		fixed_duration: fallback?.fixed_duration,
+		agent: fallback?.agent,
+		window: fallback?.window,
+		reason: fallback?.reason ?? '',
+		status: 'denied',
+		created_at: fallback?.created_at ?? new Date().toISOString()
+	};
+}
+
 export async function decideHostedControlPlaneQuestion(
 	q: Question,
 	machineSlug: string,
 	body: ApprovalDecisionRequest
 ): Promise<ApprovalDecisionResponse> {
-	if (q.secret && body.decision !== 'deny') {
-		throw new Error('Enter secret in dashboard (/questions) so the value stays encrypted.');
-	}
+	const isCancel = body.decision === 'deny' || body.decision === 'dismiss';
 	let updated: Question;
-	if (q.grant) {
-		const answer = body.decision === 'deny' ? 'Deny' : 'Grant';
-		updated = await apiClient.answerQuestion(q.project_id, q.id, answer);
-	} else if (body.decision === 'deny') {
-		updated = await apiClient.cancelQuestion(q.project_id, q.id);
-	} else {
-		const answer = q.options?.[0] ?? 'yes';
-		updated = await apiClient.answerQuestion(q.project_id, q.id, answer);
+	try {
+		if (q.grant) {
+			const answer = isCancel ? 'Deny' : 'Grant';
+			updated = await apiClient.answerQuestion(q.project_id, q.id, answer);
+		} else if (q.secret) {
+			if (isCancel) {
+				updated = await apiClient.cancelQuestion(q.project_id, q.id);
+			} else {
+				const encoded = body.secret_value_b64?.trim();
+				if (!encoded) {
+					throw new Error('Enter a secret value before saving.');
+				}
+				updated = await apiClient.answerSecretQuestion(q.project_id, q.id, encoded);
+			}
+		} else if (isCancel) {
+			updated = await apiClient.cancelQuestion(q.project_id, q.id);
+		} else {
+			const answer = body.answer?.trim();
+			if (!answer) {
+				throw new Error('Enter an answer before sending.');
+			}
+			updated = await apiClient.answerQuestion(q.project_id, q.id, answer);
+		}
+	} catch (err) {
+		if (isClosedQuestionApiError(err)) {
+			deleteControlPlaneQuestion(q.id);
+		}
+		throw err;
 	}
 	deleteControlPlaneQuestion(q.id);
 	return {
@@ -488,9 +565,9 @@ export async function decideHostedControlPlaneQuestion(
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Fallback for hosted control-plane grant questions when the in-memory question
- * map missed (e.g. transient poll error or cross-tab cache race). Only triggers
- * for UUID approval IDs so guest-local tool_exec IDs still route to the guest.
+ * Fallback for hosted control-plane questions/grants/secrets when the in-memory
+ * question map missed (e.g. transient poll error or cross-tab cache race). Only
+ * triggers for UUID approval IDs so guest-local tool_exec IDs still route to the guest.
  */
 export async function decideHostedControlPlaneQuestionFallback(
 	machineSlug: string,
@@ -501,12 +578,66 @@ export async function decideHostedControlPlaneQuestionFallback(
 	if (body.decision === 'allow_once' || body.decision === 'allow_session') return undefined;
 	const projectId = workspaceMode.projectIdForSlug(machineSlug);
 	if (!projectId) return undefined;
-	const answer = body.decision === 'deny' ? 'Deny' : 'Grant';
-	const updated = await apiClient.answerQuestion(projectId, approvalId, answer);
+	const isCancel = body.decision === 'deny' || body.decision === 'dismiss';
+	let updated: Question;
+	try {
+		if (body.kind === 'secret' || body.secret_value_b64 !== undefined) {
+			if (isCancel) {
+				updated = await apiClient.cancelQuestion(projectId, approvalId);
+			} else {
+				const encoded = body.secret_value_b64?.trim();
+				if (!encoded) {
+					throw new Error('Enter a secret value before saving.');
+				}
+				updated = await apiClient.answerSecretQuestion(projectId, approvalId, encoded);
+			}
+		} else if (
+			body.kind === 'question' ||
+			body.answer !== undefined ||
+			body.decision === 'answer' ||
+			body.decision === 'dismiss'
+		) {
+			if (isCancel) {
+				updated = await apiClient.cancelQuestion(projectId, approvalId);
+			} else {
+				const answer = body.answer?.trim();
+				if (!answer) {
+					throw new Error('Enter an answer before sending.');
+				}
+				updated = await apiClient.answerQuestion(projectId, approvalId, answer);
+			}
+		} else {
+			const answer = isCancel ? 'Deny' : 'Grant';
+			updated = await apiClient.answerQuestion(projectId, approvalId, answer);
+		}
+	} catch (err) {
+		if (isClosedQuestionApiError(err)) {
+			deleteControlPlaneQuestion(approvalId);
+		}
+		throw err;
+	}
 	deleteControlPlaneQuestion(approvalId);
 	return {
 		approval: questionToPendingApproval(updated, machineSlug)
 	};
+}
+
+/** Keeps a hosted control-plane question open while the user types an answer. */
+export async function holdHostedControlPlaneQuestion(
+	machineSlug: string,
+	approvalId: string
+): Promise<void> {
+	const cached = getControlPlaneQuestion(approvalId);
+	const projectId = cached?.project_id ?? workspaceMode.projectIdForSlug(machineSlug);
+	if (!projectId || (!cached && !UUID_RE.test(approvalId))) return;
+	try {
+		await apiClient.holdQuestion(projectId, approvalId);
+	} catch (err) {
+		if (isClosedQuestionApiError(err)) {
+			deleteControlPlaneQuestion(approvalId);
+		}
+		throw err;
+	}
 }
 
 export async function createHostedMachine(

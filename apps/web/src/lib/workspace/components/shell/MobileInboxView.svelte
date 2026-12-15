@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { toast } from 'svelte-sonner';
-	import { resolve } from '$app/paths';
 	import Snowflake from '$lib/components/Snowflake.svelte';
 	import { formatApprovalScopeInline, parseApprovalScopes } from '$lib/workspace/approvalFormat';
 	import {
@@ -44,6 +43,7 @@
 		RailGroupMode,
 		ThreadSummary
 	} from '$lib/workspace/types';
+	import ApprovalCard from '../canvas/ApprovalCard.svelte';
 	import Icons from './Icons.svelte';
 
 	let orgState = $state<SidebarOrgState>(loadSidebarOrgState());
@@ -822,40 +822,45 @@
 								</div>
 								<div class="mob-card-sub">
 									<span class="ws-mono mob-needs-slug">{thread.machine}</span>
-									{#if apr}
+									{#if apr && apr.kind !== 'question' && apr.kind !== 'secret'}
 										<span aria-hidden="true">·</span>
 										<span class="mob-card-reason">
-											{apr.connector
-												? `Allow ${apr.connector}${apr.scope ? ` (${formatApprovalScopeInline(apr.scope, apr.kind)})` : ''}`
-												: apr.reason}
+											{#if apr.connector}
+												Allow {apr.connector}{apr.scope
+													? ` (${formatApprovalScopeInline(apr.scope, apr.kind)})`
+													: ''}
+											{:else}
+												{apr.reason}
+											{/if}
 										</span>
-									{:else if thread.status_line}
+									{:else if !apr && thread.status_line}
 										<span aria-hidden="true">·</span>
 										<span>{thread.status_line}</span>
 									{/if}
 								</div>
 								{#if apr}
-									<div class="mob-approve-bar">
-										<button
-											type="button"
-											class="mob-act-btn mob-act-btn--ghost ws-interactive"
-											disabled={busyApproval?.id === apr.id}
-											aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'deny'}
-											onclick={(e) => void quickDecide(e, apr, 'deny')}
+									{#if apr.kind === 'question' || apr.kind === 'secret'}
+										<!-- svelte-ignore a11y_no_static_element_interactions -->
+										<div
+											class="mob-inline-approval"
+											onclick={(e) => e.stopPropagation()}
+											onkeydown={(e) => e.stopPropagation()}
 										>
-											{busyApproval?.id === apr.id && busyApproval.decision === 'deny'
-												? 'Denying…'
-												: 'Deny'}
-										</button>
-										{#if apr.kind === 'secret'}
-											<a
-												href={resolve('/questions')}
-												class="mob-act-btn mob-act-btn--primary mob-act-link ws-interactive"
-												onclick={(e) => e.stopPropagation()}
+											<ApprovalCard approval={apr} showShortcuts={false} />
+										</div>
+									{:else}
+										<div class="mob-approve-bar">
+											<button
+												type="button"
+												class="mob-act-btn mob-act-btn--ghost ws-interactive"
+												disabled={busyApproval?.id === apr.id}
+												aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'deny'}
+												onclick={(e) => void quickDecide(e, apr, 'deny')}
 											>
-												Enter secret ↗
-											</a>
-										{:else}
+												{busyApproval?.id === apr.id && busyApproval.decision === 'deny'
+													? 'Denying…'
+													: 'Deny'}
+											</button>
 											<button
 												type="button"
 												class="mob-act-btn mob-act-btn--primary ws-interactive"
@@ -869,26 +874,23 @@
 														? `Allow ${formatDuration(apr.duration_s)}`
 														: 'Approve'}
 											</button>
-										{/if}
-									</div>
+										</div>
+									{/if}
 								{/if}
 							</div>
 						{/each}
 
 						{#each orphanApprovals as apr (apr.id)}
+							{#if apr.kind === 'question' || apr.kind === 'secret'}
+								<ApprovalCard approval={apr} showShortcuts={false} showMachine />
+							{:else}
 							{@const scopes = parseApprovalScopes(apr.scope, apr.kind)}
 							<div class="mob-card mob-card--warn">
 								<div class="mob-card-row">
 									<span class="mob-row-title-wrap">
 										<span class="ws-status-dot ws-status-dot--approval" aria-hidden="true"></span>
 										<span class="mob-card-title">
-											{apr.kind === 'secret'
-												? apr.connector
-													? `Secret ${apr.connector}`
-													: 'Secret requested'
-												: apr.connector
-													? `Allow ${apr.connector}`
-													: 'Approval needed'}
+											{apr.connector ? `Allow ${apr.connector}` : 'Approval needed'}
 										</span>
 									</span>
 									<span class="ws-mono mob-card-age">{apr.machine}</span>
@@ -917,30 +919,22 @@
 											? 'Denying…'
 											: 'Deny'}
 									</button>
-									{#if apr.kind === 'secret'}
-										<a
-											href={resolve('/questions')}
-											class="mob-act-btn mob-act-btn--primary mob-act-link ws-interactive"
-										>
-											Enter secret ↗
-										</a>
-									{:else}
-										<button
-											type="button"
-											class="mob-act-btn mob-act-btn--primary ws-interactive"
-											disabled={busyApproval?.id === apr.id}
-											aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'grant'}
-											onclick={(e) => void quickDecide(e, apr, 'grant')}
-										>
-											{busyApproval?.id === apr.id && busyApproval.decision === 'grant'
-												? 'Allowing…'
-												: apr.kind === 'connector_grant'
-													? `Allow ${formatDuration(apr.duration_s)}`
-													: 'Approve'}
-										</button>
-									{/if}
+									<button
+										type="button"
+										class="mob-act-btn mob-act-btn--primary ws-interactive"
+										disabled={busyApproval?.id === apr.id}
+										aria-busy={busyApproval?.id === apr.id && busyApproval.decision === 'grant'}
+										onclick={(e) => void quickDecide(e, apr, 'grant')}
+									>
+										{busyApproval?.id === apr.id && busyApproval.decision === 'grant'
+											? 'Allowing…'
+											: apr.kind === 'connector_grant'
+												? `Allow ${formatDuration(apr.duration_s)}`
+												: 'Approve'}
+									</button>
 								</div>
 							</div>
+							{/if}
 						{/each}
 					</div>
 				</section>
@@ -2394,6 +2388,11 @@
 		color: var(--ws-ink-2);
 	}
 
+	.mob-inline-approval {
+		padding-top: 4px;
+		min-width: 0;
+	}
+
 	.mob-approve-bar {
 		display: flex;
 		flex-wrap: wrap;
@@ -2445,9 +2444,6 @@
 	.mob-act-btn--primary:hover:not(:disabled),
 	.mob-act-btn--primary:active:not(:disabled) {
 		background: var(--ws-approval-primary-bg-hover);
-	}
-	.mob-act-link {
-		text-decoration: none;
 	}
 	.mob-act-btn:disabled {
 		opacity: 0.6;

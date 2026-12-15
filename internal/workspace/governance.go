@@ -672,6 +672,7 @@ func (g *GovernanceManager) AllPendingApprovals() []PendingApproval {
 	for _, st := range g.machines {
 		for _, a := range st.approvals {
 			if a.Status == "pending" {
+				a.Options = cloneSlice(a.Options)
 				out = append(out, a)
 			}
 		}
@@ -689,6 +690,7 @@ func (g *GovernanceManager) ApprovalsForThread(machine, threadID string) []Pendi
 	out := []PendingApproval{}
 	for _, a := range st.approvals {
 		if a.ThreadID == threadID {
+			a.Options = cloneSlice(a.Options)
 			out = append(out, a)
 		}
 	}
@@ -696,8 +698,10 @@ func (g *GovernanceManager) ApprovalsForThread(machine, threadID string) []Pendi
 }
 
 func (g *GovernanceManager) DecideApproval(machine, approvalID string, req ApprovalDecisionRequest) (ApprovalDecisionResponse, error) {
-	if req.Decision != "grant" && req.Decision != "deny" {
-		return ApprovalDecisionResponse{}, errors.New("decision must be grant or deny")
+	switch req.Decision {
+	case "grant", "deny", "answer", "dismiss":
+	default:
+		return ApprovalDecisionResponse{}, errors.New("decision must be grant, deny, answer, or dismiss")
 	}
 
 	g.mu.Lock()
@@ -719,20 +723,56 @@ func (g *GovernanceManager) DecideApproval(machine, approvalID string, req Appro
 	}
 
 	ap := &st.approvals[idx]
-	if req.Decision == "grant" {
+	if ap.Status != "pending" {
+		status := ap.Status
+		g.mu.Unlock()
+		return ApprovalDecisionResponse{}, fmt.Errorf("approval %q is already %s", approvalID, status)
+	}
+	if req.Decision == "answer" && ap.Kind != "question" {
+		g.mu.Unlock()
+		return ApprovalDecisionResponse{}, errors.New("answer decision is only valid for question approvals")
+	}
+	if req.Decision == "grant" && (ap.Kind == "question" || ap.Kind == "secret") {
+		g.mu.Unlock()
+		return ApprovalDecisionResponse{}, errors.New("grant decision is not valid for question or secret prompts")
+	}
+	if req.Decision == "answer" {
+		trimmed := strings.TrimSpace(req.Answer)
+		if trimmed == "" {
+			g.mu.Unlock()
+			return ApprovalDecisionResponse{}, errors.New("answer is required")
+		}
+		if len(ap.Options) > 0 {
+			matched := false
+			for _, opt := range ap.Options {
+				if opt == trimmed {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				g.mu.Unlock()
+				return ApprovalDecisionResponse{}, errors.New("answer must be one of the options")
+			}
+		}
+		ap.Answer = trimmed
+		ap.Status = "granted"
+	} else if req.Decision == "grant" {
 		ap.Status = "granted"
 	} else {
 		ap.Status = "denied"
 	}
-	if req.Scope != "" {
-		ap.Scope = req.Scope
-	}
-	if req.DurationS > 0 {
-		ap.DurationS = req.DurationS
+	if ap.Kind == "connector_grant" {
+		if req.Scope != "" {
+			ap.Scope = req.Scope
+		}
+		if req.DurationS > 0 {
+			ap.DurationS = req.DurationS
+		}
 	}
 
 	var granted *ConnectorGrant
-	if ap.Connector != "" {
+	if ap.Kind == "connector_grant" && ap.Connector != "" {
 		dur := ap.DurationS
 		if dur <= 0 {
 			dur = 14400
@@ -758,6 +798,7 @@ func (g *GovernanceManager) DecideApproval(machine, approvalID string, req Appro
 	}
 
 	apCopy := *ap
+	apCopy.Options = cloneSlice(ap.Options)
 	govCopy := cloneGovernance(machine, st)
 	cb := g.onApprovalDecided
 	g.mu.Unlock()
@@ -2100,7 +2141,11 @@ func cloneGovernance(machine string, st *machineGovState) MachineGovernance {
 		c.AvailableScopes = cloneSlice(c.AvailableScopes)
 		connectors[i] = c
 	}
-	approvals := cloneSlice(st.approvals)
+	approvals := make([]PendingApproval, len(st.approvals))
+	for i, a := range st.approvals {
+		a.Options = cloneSlice(a.Options)
+		approvals[i] = a
+	}
 	mcpServers := make([]MCPServerStatus, len(st.mcpServers))
 	for i, m := range st.mcpServers {
 		m.Agents = cloneSlice(m.Agents)

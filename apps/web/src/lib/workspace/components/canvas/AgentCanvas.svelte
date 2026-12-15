@@ -243,7 +243,21 @@
 	let pendingApprovals = $derived(
 		workspaceStore.draftNewThread ? [] : workspaceStore.activePendingApprovals
 	);
-	let firstPending = $derived(pendingApprovals[0]);
+	let pinnedDockApprovalId = $state<string | null>(null);
+	let firstPending = $derived.by(() => {
+		if (pendingApprovals.length === 0) return undefined;
+		if (pinnedDockApprovalId) {
+			const pinned = pendingApprovals.find((a) => a.id === pinnedDockApprovalId);
+			if (pinned) return pinned;
+		}
+		return pendingApprovals[0];
+	});
+	$effect(() => {
+		const id = firstPending?.id ?? null;
+		if (id !== pinnedDockApprovalId) {
+			pinnedDockApprovalId = id;
+		}
+	});
 	let hasInlineFirstPending = $derived(
 		Boolean(firstPending && turns.some((t) => t.approval?.id === firstPending.id))
 	);
@@ -1861,42 +1875,38 @@
 
 			<div class="dock-inner">
 				{#if showDockApproval && firstPending}
-					<div class="dock-approval">
-						<div class="dock-approval-info">
-							<span class="ws-dot-warn"></span>
-							<span
-								class="dock-approval-text"
-								class:ws-mono={firstPending.kind === 'tool_exec' && Boolean(firstPending.command)}
-							>
-								{#if firstPending.kind === 'tool_exec'}
-									{firstPending.command || firstPending.reason}
-								{:else if firstPending.connector}
-									Allow {firstPending.connector}{firstPending.scope ? ` (${formatApprovalScopeInline(firstPending.scope, firstPending.kind)})` : ''}
-								{:else}
-									{firstPending.reason}
-								{/if}
-							</span>
+					{#if firstPending.kind === 'question' || firstPending.kind === 'secret'}
+						<div class="dock-approval-card">
+							<ApprovalCard approval={firstPending} showShortcuts={false} />
 						</div>
-						<div class="dock-approval-btns">
-							<button
-								type="button"
-								class="dock-btn dock-btn--secondary ws-interactive"
-								disabled={dockedBusy !== null}
-								aria-busy={dockedBusy === 'deny'}
-								onclick={() => void decideDocked('deny')}
-							>
-								<span>{dockedBusy === 'deny' ? 'Denying…' : 'Deny'}</span>
-								<kbd class="ws-kbd">⌥N</kbd>
-							</button>
-							{#if firstPending.kind === 'secret'}
-								<a
-									href={resolve('/questions')}
-									class="dock-btn dock-btn--primary dock-btn--link ws-interactive"
+					{:else}
+						<div class="dock-approval">
+							<div class="dock-approval-info">
+								<span class="ws-dot-warn"></span>
+								<span
+									class="dock-approval-text"
+									class:ws-mono={firstPending.kind === 'tool_exec' && Boolean(firstPending.command)}
 								>
-									<span>Enter secret in dashboard</span>
-									<span aria-hidden="true">↗</span>
-								</a>
-							{:else}
+									{#if firstPending.kind === 'tool_exec'}
+										{firstPending.command || firstPending.reason}
+									{:else if firstPending.connector}
+										Allow {firstPending.connector}{firstPending.scope ? ` (${formatApprovalScopeInline(firstPending.scope, firstPending.kind)})` : ''}
+									{:else}
+										{firstPending.reason}
+									{/if}
+								</span>
+							</div>
+							<div class="dock-approval-btns">
+								<button
+									type="button"
+									class="dock-btn dock-btn--secondary ws-interactive"
+									disabled={dockedBusy !== null}
+									aria-busy={dockedBusy === 'deny'}
+									onclick={() => void decideDocked('deny')}
+								>
+									<span>{dockedBusy === 'deny' ? 'Denying…' : 'Deny'}</span>
+									<kbd class="ws-kbd">⌥N</kbd>
+								</button>
 								<button
 									type="button"
 									class="dock-btn dock-btn--primary ws-interactive"
@@ -1917,9 +1927,9 @@
 									</span>
 									<kbd class="ws-kbd dock-kbd-inv">⌥Y</kbd>
 								</button>
-							{/if}
+							</div>
 						</div>
-					</div>
+					{/if}
 				{/if}
 
 				{#if thread && queue.length > 0}
@@ -3349,6 +3359,11 @@
 		gap: 8px;
 	}
 
+	.dock-approval-card {
+		width: 100%;
+		min-width: 0;
+	}
+
 	.dock-approval {
 		display: flex;
 		flex-wrap: wrap;
@@ -3419,9 +3434,6 @@
 	}
 	.dock-btn--primary:hover:not(:disabled) {
 		background: var(--ws-approval-primary-bg-hover);
-	}
-	.dock-btn--link {
-		text-decoration: none;
 	}
 
 	.dock-kbd-inv {

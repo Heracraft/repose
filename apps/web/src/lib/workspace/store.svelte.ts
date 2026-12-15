@@ -1,5 +1,6 @@
 import { toast } from 'svelte-sonner';
 import { ApiError } from '$lib/api/errors';
+import { encodeBase64 } from '$lib/base64';
 import * as api from './api';
 import { mergeRewoundPrompt } from './checkpoints';
 import { fileBaseName, formatFileQuote, fsBlobCache } from './fs';
@@ -8,7 +9,11 @@ import {
 	resolveVariantForEffort
 } from './modelVariants';
 import type { EventStreamHandle } from './api';
-import { isMachineReachable, pickDefaultHostedSlug } from './hosted';
+import {
+	extractClosedApprovalFromError,
+	isMachineReachable,
+	pickDefaultHostedSlug
+} from './hosted';
 import { isMachineTransitional } from './machineState';
 import { workspaceMode } from './mode.svelte';
 import { filterPreviewablePorts, pickPreferredPreviewPort } from './ports';
@@ -311,6 +316,14 @@ export interface WorkspaceStoreAPI {
 		duration_s?: number,
 		scope?: string
 	): Promise<void>;
+	answerQuestion(machine: string, approvalId: string, answer: string): Promise<void>;
+	dismissQuestion(
+		machine: string,
+		approvalId: string,
+		kind?: 'question' | 'secret'
+	): Promise<void>;
+	submitSecretPrompt(machine: string, approvalId: string, secretValue: string): Promise<void>;
+	holdApprovalQuestion(machine: string, approvalId: string): void;
 	grantConnector(
 		machine: string,
 		connector: string,
@@ -5523,6 +5536,27 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 
 	// ---------- Approvals, Grants, Lifecycle, Triggers & Snapshots ----------
 
+	#reconcileClosedQuestionError(
+		err: unknown,
+		machine: string,
+		approvalId: string,
+		fallbackKind: PendingApproval['kind']
+	): boolean {
+		const existing = this.allPendingApprovals.find((a) => a.id === approvalId);
+		const closed = extractClosedApprovalFromError(err, machine, approvalId, {
+			...existing,
+			kind: existing?.kind ?? fallbackKind
+		});
+		if (!closed) return false;
+		this.#applyApprovalUpdate(closed);
+		void Promise.allSettled([
+			this.refreshFleet({ passive: true }),
+			this.refreshThreads(),
+			machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
+		]);
+		return true;
+	}
+
 	async decideApproval(
 		machine: string,
 		approvalId: string,
@@ -5532,21 +5566,110 @@ export class WorkspaceStore implements WorkspaceStoreAPI {
 	): Promise<void> {
 		const approval_scope =
 			decision === 'allow_once' ? 'once' : decision === 'allow_session' ? 'session' : undefined;
-		const res = await api.decideApproval(machine, approvalId, {
-			decision,
-			allow_session: decision === 'allow_session' ? true : undefined,
-			approval_scope,
-			duration_s,
-			scope
+		try {
+			const res = await api.decideApproval(machine, approvalId, {
+				decision,
+				allow_session: decision === 'allow_session' ? true : undefined,
+				approval_scope,
+				duration_s,
+				scope
+			});
+			this.#applyApprovalUpdate(res.approval);
+			// Reconcile fleet, threads and governance in the background so the grant
+			// button responds immediately instead of blocking on slow guest probes.
+			void Promise.allSettled([
+				this.refreshFleet({ passive: true }),
+				this.refreshThreads(),
+				machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
+			]);
+		} catch (err) {
+			this.#reconcileClosedQuestionError(err, machine, approvalId, 'connector_grant');
+			throw err;
+		}
+	}
+
+	async answerQuestion(machine: string, approvalId: string, answer: string): Promise<void> {
+		const trimmed = answer.trim();
+		if (!trimmed) {
+			throw new Error('Enter an answer before sending.');
+		}
+		try {
+			const res = await api.decideApproval(machine, approvalId, {
+				decision: 'answer',
+				answer: trimmed,
+				kind: 'question'
+			});
+			this.#applyApprovalUpdate(res.approval);
+			void Promise.allSettled([
+				this.refreshFleet({ passive: true }),
+				this.refreshThreads(),
+				machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
+			]);
+		} catch (err) {
+			this.#reconcileClosedQuestionError(err, machine, approvalId, 'question');
+			throw err;
+		}
+	}
+
+	async dismissQuestion(
+		machine: string,
+		approvalId: string,
+		kind: 'question' | 'secret' = 'question'
+	): Promise<void> {
+		try {
+			const res = await api.decideApproval(machine, approvalId, {
+				decision: 'dismiss',
+				kind
+			});
+			this.#applyApprovalUpdate(res.approval);
+			void Promise.allSettled([
+				this.refreshFleet({ passive: true }),
+				this.refreshThreads(),
+				machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
+			]);
+		} catch (err) {
+			if (this.#reconcileClosedQuestionError(err, machine, approvalId, kind)) {
+				return;
+			}
+			throw err;
+		}
+	}
+
+	async submitSecretPrompt(
+		machine: string,
+		approvalId: string,
+		secretValue: string
+	): Promise<void> {
+		const normalized = secretValue.replace(/\r?\n$/, '');
+		if (!normalized) {
+			throw new Error('Paste a secret value before saving.');
+		}
+		const byteLen = new TextEncoder().encode(normalized).byteLength;
+		if (byteLen > 64 * 1024) {
+			throw new Error('Keep secret values under 64 KB.');
+		}
+		try {
+			const res = await api.decideApproval(machine, approvalId, {
+				decision: 'answer',
+				secret_value_b64: encodeBase64(normalized),
+				kind: 'secret'
+			});
+			this.#applyApprovalUpdate(res.approval);
+			void Promise.allSettled([
+				this.refreshFleet({ passive: true }),
+				this.refreshThreads(),
+				machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
+			]);
+		} catch (err) {
+			this.#reconcileClosedQuestionError(err, machine, approvalId, 'secret');
+			throw err;
+		}
+	}
+
+	holdApprovalQuestion(machine: string, approvalId: string): void {
+		void api.holdApprovalQuestion(machine, approvalId).catch((err) => {
+			this.#reconcileClosedQuestionError(err, machine, approvalId, 'question');
 		});
-		this.#applyApprovalUpdate(res.approval);
-		// Reconcile fleet, threads and governance in the background so the grant
-		// button responds immediately instead of blocking on slow guest probes.
-		void Promise.allSettled([
-			this.refreshFleet({ passive: true }),
-			this.refreshThreads(),
-			machine === this.#activeMachineSlug ? this.refreshGovernance() : Promise.resolve()
-		]);
 	}
 
 	async grantConnector(

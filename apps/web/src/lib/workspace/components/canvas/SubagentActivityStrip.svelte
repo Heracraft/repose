@@ -372,7 +372,6 @@
 		gap: 4px;
 		margin: 2px 8px 6px 28px;
 		padding: 6px 8px;
-		border-left: 2px solid var(--ws-border-soft);
 		font-size: var(--ws-text-xs);
 		color: var(--ws-ink-2);
 	}

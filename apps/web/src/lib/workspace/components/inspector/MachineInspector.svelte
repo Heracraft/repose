@@ -18,6 +18,7 @@
 		LifecycleAction,
 		PendingApproval
 	} from '$lib/workspace/types';
+	import ApprovalCard from '../canvas/ApprovalCard.svelte';
 	import Icons from '../shell/Icons.svelte';
 	import McpSetupSection from './McpSetupSection.svelte';
 	import AgentRelayPanel from './AgentRelayPanel.svelte';
@@ -381,6 +382,9 @@
 		}
 		if (apr.kind === 'secret') {
 			return apr.connector ? `Secret ${apr.connector}` : 'Secret requested';
+		}
+		if (apr.kind === 'question') {
+			return apr.agent ? `${apr.agent} asks` : 'Question';
 		}
 		return apr.command ? `Allow ${apr.command}` : 'Command approval requested';
 	}
@@ -1098,6 +1102,9 @@
 
 					<div class="mi-apr-list">
 						{#each pendingApprovals as apr (apr.id)}
+							{#if apr.kind === 'question' || apr.kind === 'secret'}
+								<ApprovalCard approval={apr} showShortcuts={false} />
+							{:else}
 							{@const selectedDur = getApprovalDuration(apr)}
 							{@const scopes = parseApprovalScopes(apr.scope, apr.kind)}
 							{@const inlineSingleScope = scopes.length === 1 && scopes[0].length <= 20}
@@ -1210,13 +1217,6 @@
 													? 'Allowing…'
 													: 'Allow session'}
 											</button>
-										{:else if apr.kind === 'secret'}
-											<a
-												href={resolve('/questions')}
-												class="mi-primary-btn mi-link-btn ws-interactive"
-											>
-												Enter secret in dashboard ↗
-											</a>
 										{:else}
 											<button
 												type="button"
@@ -1243,6 +1243,7 @@
 									</div>
 								</div>
 							</div>
+							{/if}
 						{/each}
 					</div>
 				</section>

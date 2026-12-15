@@ -1199,17 +1199,6 @@
 		min-width: 0;
 	}
 
-	.step-item.is-running:not(.is-standalone)::before {
-		content: '';
-		position: absolute;
-		left: 4px;
-		top: 7px;
-		bottom: 7px;
-		width: 2px;
-		border-radius: 999px;
-		background: var(--ws-ink);
-	}
-
 	.step-row {
 		display: flex;
 		align-items: center;

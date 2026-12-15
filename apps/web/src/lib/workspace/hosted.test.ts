@@ -192,26 +192,53 @@ describe('questionToPendingApproval', () => {
 			duration_s: 14400,
 			fixed_duration: true,
 			confirm_web_only: true,
+			agent: 'claude',
 			reason: 'Inspect staging EKS cluster latency metrics',
 			status: 'pending',
 			created_at: q.created_at
 		});
 	});
 
-	it('maps secret and plain questions plus non-pending statuses', () => {
+	it('maps secret, free-text question, choice question, and non-pending statuses', () => {
 		const secretApproval = questionToPendingApproval(
-			makeQuestion({ secret: 'STRIPE_KEY', state: 'answered' }),
+			makeQuestion({ secret: 'STRIPE_KEY', state: 'answered', answer: 'should-never-surface' }),
 			'billing'
 		);
 		expect(secretApproval.kind).toBe('secret');
+		expect(secretApproval.connector).toBe('STRIPE_KEY');
 		expect(secretApproval.status).toBe('granted');
+		expect(secretApproval.answer).toBeUndefined();
 
-		const deniedApproval = questionToPendingApproval(
+		const freeTextApproval = questionToPendingApproval(
+			makeQuestion({
+				window: 'ap-evt_52331',
+				text: "DRW essay: ready for your Obsidian notes. Reply 'skip' to continue.",
+				options: []
+			}),
+			'kanali'
+		);
+		expect(freeTextApproval.kind).toBe('question');
+		expect(freeTextApproval.options).toBeUndefined();
+		expect(freeTextApproval.agent).toBe('claude');
+		expect(freeTextApproval.window).toBe('ap-evt_52331');
+		expect(freeTextApproval.status).toBe('pending');
+
+		const choiceApproval = questionToPendingApproval(
+			makeQuestion({
+				options: ['staging', 'prod', 'skip'],
+				text: 'Which environment should I deploy to?'
+			}),
+			'kanali'
+		);
+		expect(choiceApproval.kind).toBe('question');
+		expect(choiceApproval.options).toEqual(['staging', 'prod', 'skip']);
+
+		const dismissedApproval = questionToPendingApproval(
 			makeQuestion({ state: 'cancelled' }),
 			'billing'
 		);
-		expect(deniedApproval.kind).toBe('tool_exec');
-		expect(deniedApproval.status).toBe('denied');
+		expect(dismissedApproval.kind).toBe('question');
+		expect(dismissedApproval.status).toBe('denied');
 	});
 });
 
@@ -593,24 +620,267 @@ describe('hosted vs local transport routing', () => {
 		]);
 	});
 
-	it('P1-7: refuses plain grant on secret questions and allows cancel on deny', async () => {
+	it('P1-7: refuses empty secret submission, saves base64 secret to control plane, and cancels on dismiss', async () => {
 		const q = makeQuestion({ secret: 'STRIPE_KEY', text: 'Need STRIPE_KEY for webhook check' });
-		const fetchSpy = vi.fn<typeof fetch>(async () =>
-			jsonResponse({ ...q, state: 'cancelled' })
-		);
+		const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+		const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
+			const url = String(input);
+			const method = (init?.method ?? 'GET').toUpperCase();
+			const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+			calls.push({ url, method, body });
+			if (url.endsWith('/cancel')) {
+				return jsonResponse({ ...q, state: 'cancelled' });
+			}
+			return jsonResponse({ ...q, state: 'answered', answer: null });
+		});
 		globalThis.fetch = fetchSpy;
 
 		await expect(
 			decideHostedControlPlaneQuestion(q, 'kanali', { decision: 'grant' })
-		).rejects.toThrow(/dashboard/i);
+		).rejects.toThrow(/secret value/i);
 		expect(fetchSpy).not.toHaveBeenCalled();
 
-		const denied = await decideHostedControlPlaneQuestion(q, 'kanali', { decision: 'deny' });
-		expect(denied.approval.status).toBe('denied');
-		expect(fetchSpy).toHaveBeenCalledWith(
-			`https://api.repose.test/v1/projects/${q.project_id}/questions/${q.id}/cancel`,
-			expect.objectContaining({ method: 'POST' })
+		const saved = await decideHostedControlPlaneQuestion(q, 'kanali', {
+			decision: 'answer',
+			secret_value_b64: 'c2tfbGl2ZV90ZXN0',
+			kind: 'secret'
+		});
+		expect(saved.approval.kind).toBe('secret');
+		expect(saved.approval.status).toBe('granted');
+		expect(saved.approval.answer).toBeUndefined();
+		expect(calls[0]).toEqual({
+			url: `https://api.repose.test/v1/projects/${q.project_id}/questions/${q.id}/answer`,
+			method: 'POST',
+			body: { value: 'c2tfbGl2ZV90ZXN0', via: 'dashboard' }
+		});
+
+		const dismissed = await decideHostedControlPlaneQuestion(q, 'kanali', {
+			decision: 'dismiss',
+			kind: 'secret'
+		});
+		expect(dismissed.approval.status).toBe('denied');
+		expect(calls[1].url).toBe(
+			`https://api.repose.test/v1/projects/${q.project_id}/questions/${q.id}/cancel`
 		);
+	});
+
+	it('answers free-text and choice control-plane questions with exact text, dismisses via cancel, and survives cache miss', async () => {
+		const proj = makeProject();
+		const freeQ = makeQuestion({
+			id: '01900000-0000-7000-8000-000000000101',
+			window: 'ap-evt_52331',
+			text: 'Copy Obsidian notes and reply with the path.',
+			options: []
+		});
+		const choiceQ = makeQuestion({
+			id: '01900000-0000-7000-8000-000000000102',
+			text: 'Pick target environment',
+			options: ['staging', 'prod', 'skip']
+		});
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+		rememberControlPlaneQuestions([freeQ, choiceQ], true);
+
+		const requests: Array<{ url: string; body?: unknown }> = [];
+		globalThis.fetch = vi.fn<typeof fetch>(async (input, init) => {
+			const url = String(input);
+			const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+			requests.push({ url, body });
+			if (url.endsWith('/cancel')) {
+				return jsonResponse({ ...freeQ, state: 'cancelled' });
+			}
+			const answer = typeof body?.answer === 'string' ? body.answer : null;
+			const target = url.includes(choiceQ.id) ? choiceQ : freeQ;
+			return jsonResponse({ ...target, state: 'answered', answer });
+		});
+
+		// Blank answer rejected without network call
+		await expect(
+			decideHostedControlPlaneQuestion(freeQ, 'kanali', { decision: 'answer', answer: '   ' })
+		).rejects.toThrow(/enter an answer/i);
+		expect(requests).toHaveLength(0);
+
+		// Free-text submission sends exact user answer (never hardcoded 'yes')
+		const freeRes = await api.decideApproval('kanali', freeQ.id, {
+			decision: 'answer',
+			answer: '/home/dev/obsidian',
+			kind: 'question'
+		});
+		expect(freeRes.approval.kind).toBe('question');
+		expect(freeRes.approval.status).toBe('granted');
+		expect(freeRes.approval.answer).toBe('/home/dev/obsidian');
+		expect(requests[0]).toEqual({
+			url: `https://api.repose.test/v1/projects/${proj.id}/questions/${freeQ.id}/answer`,
+			body: { answer: '/home/dev/obsidian', via: 'dashboard' }
+		});
+
+		// Choice question sends chosen option ('prod', not options[0] 'staging')
+		const choiceRes = await api.decideApproval('kanali', choiceQ.id, {
+			decision: 'answer',
+			answer: 'prod',
+			kind: 'question'
+		});
+		expect(choiceRes.approval.answer).toBe('prod');
+		expect(requests[1]).toEqual({
+			url: `https://api.repose.test/v1/projects/${proj.id}/questions/${choiceQ.id}/answer`,
+			body: { answer: 'prod', via: 'dashboard' }
+		});
+
+		// Cache-miss UUID fallback for dismiss calls /cancel (not /answer with 'Deny')
+		clearControlPlaneCaches();
+		const missDismiss = await api.decideApproval('kanali', freeQ.id, {
+			decision: 'dismiss',
+			kind: 'question'
+		});
+		expect(missDismiss.approval.status).toBe('denied');
+		expect(requests[2].url).toBe(
+			`https://api.repose.test/v1/projects/${proj.id}/questions/${freeQ.id}/cancel`
+		);
+
+		// Never forwards secret_value_b64 to guest daemon on non-UUID ID
+		await expect(
+			api.decideApproval('kanali', 'not-a-uuid', {
+				decision: 'answer',
+				secret_value_b64: 'c2VjcmV0',
+				kind: 'secret'
+			})
+		).rejects.toThrow(/control plane/i);
+	});
+
+	it('reconciles 409 conflict / 404 / 410 on answer, dismiss, secret, and hold without stranding stale cards', async () => {
+		const proj = makeProject({ slug: 'kanali', state: 'running' });
+		const qAnswer = makeQuestion({
+			id: '01900000-0000-7000-8000-000000000201',
+			text: 'Already answered in CLI'
+		});
+		const qDismiss = makeQuestion({
+			id: '01900000-0000-7000-8000-000000000202',
+			text: 'Already expired before dismiss'
+		});
+		const qSecret = makeQuestion({
+			id: '01900000-0000-7000-8000-000000000203',
+			secret: 'STRIPE_KEY',
+			text: 'Closed before secret saved'
+		});
+		const qHold = makeQuestion({
+			id: '01900000-0000-7000-8000-000000000204',
+			text: 'Closed while holding'
+		});
+
+		workspaceMode.setModeForTest('hosted');
+		workspaceMode.registerProjects([proj]);
+
+		const closedIds = new Set<string>();
+		globalThis.fetch = vi.fn<typeof fetch>(async (input, init) => {
+			const url = String(input);
+			const method = (init?.method ?? 'GET').toUpperCase();
+			if (url.endsWith('/v1/projects') && method === 'GET') {
+				return jsonResponse([proj]);
+			}
+			if (url.includes(`/questions/${qAnswer.id}/answer`)) {
+				closedIds.add(qAnswer.id);
+				return jsonResponse(
+					{
+						error: {
+							code: 'conflict',
+							message: 'Answered from the CLI',
+							detail: { question: { ...qAnswer, state: 'answered', answer: 'from-cli' } }
+						}
+					},
+					409
+				);
+			}
+			if (url.includes(`/questions/${qDismiss.id}/cancel`)) {
+				closedIds.add(qDismiss.id);
+				return jsonResponse(
+					{
+						error: {
+							code: 'conflict',
+							message: 'Expired',
+							detail: { question: { ...qDismiss, state: 'expired' } }
+						}
+					},
+					409
+				);
+			}
+			if (url.includes(`/questions/${qSecret.id}/answer`)) {
+				closedIds.add(qSecret.id);
+				return jsonResponse(
+					{
+						error: {
+							code: 'not_found',
+							message: 'Question no longer exists'
+						}
+					},
+					404
+				);
+			}
+			if (url.includes(`/questions/${qHold.id}/hold`)) {
+				closedIds.add(qHold.id);
+				return jsonResponse(
+					{
+						error: {
+							code: 'conflict',
+							message: 'Withdrawn by the agent',
+							detail: { question: { ...qHold, state: 'cancelled' } }
+						}
+					},
+					409
+				);
+			}
+			if (url.includes('/questions')) {
+				const open = [qAnswer, qDismiss, qSecret, qHold].filter((q) => !closedIds.has(q.id));
+				return jsonResponse({ questions: open });
+			}
+			if (url.includes('/workspace/machines/kanali/threads')) return jsonResponse({ threads: [] });
+			if (url.includes('/workspace/machines/kanali/agents')) return jsonResponse({ agents: [] });
+			if (url.includes('/workspace/machines/kanali/governance')) {
+				return jsonResponse({
+					machine: 'kanali',
+					connectors: [],
+					pending_approvals: [],
+					mcp_servers: [],
+					webhooks: [],
+					triggers: [],
+					trigger_runs: [],
+					snapshots: []
+				});
+			}
+			return jsonResponse({});
+		});
+
+		const store = new WorkspaceStore();
+		await store.init({ machine: 'kanali' });
+		expect(store.activePendingApprovals).toHaveLength(4);
+
+		// 1. answerQuestion reconciles stale card AND surfaces ApiError message
+		await expect(store.answerQuestion('kanali', qAnswer.id, 'late')).rejects.toThrow(
+			/Answered from the CLI/i
+		);
+		expect(getControlPlaneQuestion(qAnswer.id)).toBeUndefined();
+		expect(store.activePendingApprovals.some((a) => a.id === qAnswer.id)).toBe(false);
+
+		// 2. dismissQuestion settles cleanly on 409 without throwing
+		await expect(store.dismissQuestion('kanali', qDismiss.id, 'question')).resolves.toBeUndefined();
+		expect(getControlPlaneQuestion(qDismiss.id)).toBeUndefined();
+		expect(store.activePendingApprovals.some((a) => a.id === qDismiss.id)).toBe(false);
+
+		// 3. submitSecretPrompt reconciles on 404 (no detail.question) AND surfaces error message
+		await expect(
+			store.submitSecretPrompt('kanali', qSecret.id, 'sk_test_123')
+		).rejects.toThrow(/no longer exists/i);
+		expect(getControlPlaneQuestion(qSecret.id)).toBeUndefined();
+		expect(store.activePendingApprovals.some((a) => a.id === qSecret.id)).toBe(false);
+
+		// 4. holdApprovalQuestion reconciles on 409 so closed card disappears
+		store.holdApprovalQuestion('kanali', qHold.id);
+		await vi.waitFor(() => {
+			expect(store.activePendingApprovals.some((a) => a.id === qHold.id)).toBe(false);
+		});
+		expect(getControlPlaneQuestion(qHold.id)).toBeUndefined();
+		expect(store.activePendingApprovals).toHaveLength(0);
+
+		store.dispose();
 	});
 
 	it('P1-8: stops connectEvents immediately on workspace_unavailable after SSE zero-open error without looping', async () => {

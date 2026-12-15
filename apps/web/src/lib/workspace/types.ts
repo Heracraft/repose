@@ -15,7 +15,13 @@ export type AgentKind = 'claude' | 'codex' | 'opencode' | 'gemini' | 'agy' | 'pi
 export type AccessMode = 'supervised' | 'full' | 'plan';
 export type EffortLevel = 'low' | 'medium' | 'high' | 'max';
 export type ReasoningEffort = EffortLevel;
-export type ApprovalDecision = 'grant' | 'allow_once' | 'allow_session' | 'deny';
+export type ApprovalDecision =
+	| 'grant'
+	| 'allow_once'
+	| 'allow_session'
+	| 'deny'
+	| 'answer'
+	| 'dismiss';
 export type ThreadBucket = 'needs_you' | 'active' | 'ready' | 'settled';
 export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file' | 'diff';
 export type RailGroupMode = 'machine' | 'groups' | 'recent';
@@ -196,7 +202,7 @@ export interface PendingApproval {
 	id: string;
 	machine: string;
 	thread_id: string;
-	kind: 'connector_grant' | 'tool_exec' | 'secret';
+	kind: 'connector_grant' | 'tool_exec' | 'secret' | 'question';
 	connector?: string;
 	provider_kind?: string;
 	scope?: string;
@@ -207,6 +213,16 @@ export interface PendingApproval {
 	tool_name?: string;
 	tool_pattern?: string;
 	command?: string;
+	/** Choice options from repose-ask --options; empty or omitted means free-text input. */
+	options?: string[];
+	/** Agent that raised the control-plane question (e.g. claude). */
+	agent?: string;
+	/** Agent window that raised the question (e.g. ap-evt_52331). */
+	window?: string;
+	/** Optional external link attached via repose-ask --link. */
+	link?: { url: string; label?: string };
+	/** Recorded answer text after a question closes (never populated for secrets). */
+	answer?: string;
 	reason: string;
 	confirm_web_only?: boolean;
 	decision_scope?: 'once' | 'session';
@@ -621,6 +637,12 @@ export interface ApprovalDecisionRequest {
 	approval_scope?: 'once' | 'session';
 	duration_s?: number;
 	scope?: string;
+	/** Free-text or chosen option answer for kind === 'question'. */
+	answer?: string;
+	/** Base64-encoded value for kind === 'secret' (control plane only; never sent to guest or logged). */
+	secret_value_b64?: string;
+	/** Optional approval kind hint for control-plane fallback on cache miss. */
+	kind?: PendingApproval['kind'];
 }
 
 export interface ApprovalDecisionResponse {

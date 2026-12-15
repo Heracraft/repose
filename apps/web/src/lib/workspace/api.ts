@@ -9,6 +9,7 @@ import {
 	fetchHostedGovernance,
 	getCachedHostedBrowserWsUrl,
 	getControlPlaneQuestion,
+	holdHostedControlPlaneQuestion,
 	mapApiTriggerRunToWorkspaceRun,
 	mapApiTriggerToWorkspaceTrigger,
 	mintHostedBrowserViewUrl,
@@ -1694,6 +1695,9 @@ export async function decideApproval(
 			return fallback;
 		}
 	}
+	if (body.secret_value_b64 !== undefined) {
+		throw new Error('Secrets can only be saved to the control plane.');
+	}
 	const res = await machineRequest<ApprovalDecisionResponse>(
 		machine,
 		`/machines/${enc(machine)}/approvals/${enc(approvalId)}`,
@@ -1706,6 +1710,11 @@ export async function decideApproval(
 		...res,
 		grant: res.grant ? normalizeConnectorGrant(res.grant) : undefined
 	};
+}
+
+export async function holdApprovalQuestion(machine: string, approvalId: string): Promise<void> {
+	if (!workspaceMode.isHosted) return;
+	await holdHostedControlPlaneQuestion(machine, approvalId);
 }
 
 export async function grantConnector(

@@ -264,6 +264,14 @@
 		if (apr.kind === 'secret') {
 			return apr.connector ? `Secret ${apr.connector}` : 'Secret requested';
 		}
+		if (apr.kind === 'question') {
+			if (apr.agent) {
+				return apr.window && apr.window !== apr.agent
+					? `${apr.agent} asks · ${apr.window}`
+					: `${apr.agent} asks`;
+			}
+			return 'Question';
+		}
 		return apr.command || apr.reason || 'Approval needed';
 	}
 
@@ -271,6 +279,12 @@
 		const apr = workspaceStore.allPendingApprovals.find(
 			(a) => a.thread_id === t.id && a.machine === t.machine && a.status === 'pending'
 		);
+		if (apr?.kind === 'question') {
+			return apr.reason || (apr.agent ? `${apr.agent} asks` : 'Question');
+		}
+		if (apr?.kind === 'secret') {
+			return apr.connector ? `Secret ${apr.connector}` : 'Secret requested';
+		}
 		if (apr?.connector) {
 			return apr.scope ? `Allow ${apr.connector} (${apr.scope})` : `Allow ${apr.connector}`;
 		}

@@ -89,23 +89,37 @@
 		const seenApprovalThreads: Record<string, boolean> = {};
 
 		// 1. Needs you
-		const govPending =
-			workspaceStore.governance?.pending_approvals.filter((a) => a.status === 'pending') ?? [];
+		const govPending = workspaceStore.allPendingApprovals;
 		for (const apr of govPending) {
-			seenApprovalThreads[apr.thread_id] = true;
+			if (apr.thread_id) {
+				seenApprovalThreads[apr.thread_id] = true;
+			}
+			const itemTitle =
+				apr.kind === 'question'
+					? apr.agent
+						? `Answer ${apr.agent}`
+						: 'Answer question'
+					: apr.kind === 'secret'
+						? apr.connector
+							? `Enter secret ${apr.connector}`
+							: 'Enter secret'
+						: `Allow ${apr.connector ?? apr.command ?? apr.tool_name ?? 'action'}`;
+			const itemSubtitle =
+				apr.kind === 'question' || apr.kind === 'secret'
+					? `${apr.machine}${apr.reason ? ` · ${apr.reason}` : ''}`
+					: `${apr.machine}${apr.scope ? ` · ${apr.scope}` : ''}`;
 			items.push({
 				id: `approval:${apr.id}`,
 				group: 'Needs you',
-				title: `Allow ${apr.connector ?? apr.command ?? apr.kind}`,
-				subtitle: `${apr.machine}${apr.scope ? ` · ${apr.scope}` : ''}`,
-				keywords: `grant approval allow ${apr.connector ?? ''} ${apr.reason}`,
+				title: itemTitle,
+				subtitle: itemSubtitle,
+				keywords: `${apr.kind} grant approval question secret ${apr.agent ?? ''} ${apr.window ?? ''} ${apr.connector ?? ''} ${apr.reason}`,
 				tone: 'warn',
 				run: async () => {
 					if (apr.thread_id) {
 						await workspaceStore.selectThread(apr.machine, apr.thread_id);
 					} else {
-						await workspaceStore.selectMachine(apr.machine);
-						workspaceStore.openInspector('machine');
+						await workspaceStore.openMachineAccess(apr.machine);
 					}
 				}
 			});

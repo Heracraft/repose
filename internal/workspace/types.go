@@ -245,23 +245,27 @@ type CompactMutationResponse struct {
 }
 
 type PendingApproval struct {
-	ID               string `json:"id"`
-	Machine          string `json:"machine"`
-	ThreadID         string `json:"thread_id"`
-	Kind             string `json:"kind"`
-	Connector        string `json:"connector,omitempty"`
-	ProviderKind     string `json:"provider_kind,omitempty"`
-	Scope            string `json:"scope,omitempty"`
-	ScopeDescription string `json:"scope_description,omitempty"`
-	DurationS        int    `json:"duration_s,omitempty"`
-	ToolName         string `json:"tool_name,omitempty"`
-	ToolPattern      string `json:"tool_pattern,omitempty"`
-	Command          string `json:"command,omitempty"`
-	Reason           string `json:"reason"`
-	ConfirmWebOnly   bool   `json:"confirm_web_only,omitempty"`
-	DecisionScope    string `json:"decision_scope,omitempty"`
-	Status           string `json:"status"`
-	CreatedAt        string `json:"created_at"`
+	ID               string   `json:"id"`
+	Machine          string   `json:"machine"`
+	ThreadID         string   `json:"thread_id"`
+	Kind             string   `json:"kind"`
+	Connector        string   `json:"connector,omitempty"`
+	ProviderKind     string   `json:"provider_kind,omitempty"`
+	Scope            string   `json:"scope,omitempty"`
+	ScopeDescription string   `json:"scope_description,omitempty"`
+	DurationS        int      `json:"duration_s,omitempty"`
+	ToolName         string   `json:"tool_name,omitempty"`
+	ToolPattern      string   `json:"tool_pattern,omitempty"`
+	Command          string   `json:"command,omitempty"`
+	Options          []string `json:"options,omitempty"`
+	Agent            string   `json:"agent,omitempty"`
+	Window           string   `json:"window,omitempty"`
+	Answer           string   `json:"answer,omitempty"`
+	Reason           string   `json:"reason"`
+	ConfirmWebOnly   bool     `json:"confirm_web_only,omitempty"`
+	DecisionScope    string   `json:"decision_scope,omitempty"`
+	Status           string   `json:"status"`
+	CreatedAt        string   `json:"created_at"`
 }
 
 type ConnectorScope struct {
@@ -619,6 +623,8 @@ type ApprovalDecisionRequest struct {
 	ApprovalScope string `json:"approval_scope,omitempty"`
 	DurationS     int    `json:"duration_s,omitempty"`
 	Scope         string `json:"scope,omitempty"`
+	Answer        string `json:"answer,omitempty"`
+	Kind          string `json:"kind,omitempty"`
 }
 
 type ApprovalDecisionResponse struct {
