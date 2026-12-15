@@ -41,26 +41,19 @@ export interface ParsedPeerSendCall {
 	durationMs?: number;
 }
 
-export interface CommsPairParticipant {
-	id: string;
-	name: string;
-	agent?: AgentKind;
-	branch?: string;
-	threadId?: string;
-	state?: RelayPeerState;
-	reach?: string;
-}
-
-export interface CommsConversation {
-	key: string; // "pair:<aKey>::<bKey>"
-	participants: [CommsPairParticipant, CommsPairParticipant];
-	label: string;
-	messageCount: number;
-	lastTimestamp: string;
-	lastTimeLabel: string;
-	lastPreview: string;
-	hasWorkingPeer: boolean;
-	messages: RelayMessage[];
+export interface ParsedPeerWaitCall {
+	stepId: string;
+	kind: 'message' | 'turn_ended';
+	from: string;
+	fromName: string;
+	fromAgent?: AgentKind;
+	fromThreadId?: string;
+	fromBranch?: string;
+	body: string;
+	replyTo?: string;
+	msgId?: string;
+	isBroadcast: boolean;
+	durationMs?: number;
 }
 
 const LEGACY_FROM_RE = /^\[from\s+([^\]]+)\]\s*/;
@@ -72,26 +65,18 @@ const LEGACY_HEARS_FOOTER_RE = /\n\n\([^)\n]+ hears when this turn ends\)\s*$/;
 const LEGACY_SENDER_ID_RE = /\(([a-z0-9-]{6,32})\)$/i;
 const KNOWN_AGENTS = new Set<string>(['claude', 'codex', 'opencode', 'gemini', 'agy', 'pi']);
 
-/**
- * Extracts structured peer message provenance and clean display body from a Turn.
- * Prefers structured `turn.peer_origin` (I-2342) and falls back cleanly for
- * legacy/imported turns carrying `[from ...]` headers.
- */
-export function parseTurnPeerMessage(turn: Turn | null | undefined): ParsedPeerTurnMessage | null {
-	if (!turn) return null;
-	if (turn.peer_origin) {
-		return {
-			origin: turn.peer_origin,
-			body: (turn.prompt || '').trim(),
-			isLegacy: false
-		};
+function stripRelayProtocolBoilerplate(raw: string): {
+	body: string;
+	isBroadcast: boolean;
+	replyTo?: string;
+	msgId?: string;
+	fromId?: string;
+} {
+	let body = raw.trim();
+	const headerMatch = LEGACY_FROM_RE.exec(body);
+	if (headerMatch) {
+		body = body.slice(headerMatch[0].length).trim();
 	}
-	const raw = (turn.prompt || '').trim();
-	const headerMatch = LEGACY_FROM_RE.exec(raw);
-	if (!headerMatch) return null;
-
-	const rawHeader = headerMatch[1].trim();
-	let body = raw.slice(headerMatch[0].length).trim();
 	let isBroadcast = false;
 	if (LEGACY_BCAST_RE.test(body)) {
 		isBroadcast = true;
@@ -104,7 +89,7 @@ export function parseTurnPeerMessage(turn: Turn | null | undefined): ParsedPeerT
 		body = body.slice(rpMatch[0].length).trim();
 	}
 	let msgId: string | undefined;
-	let fromId = rawHeader;
+	let fromId: string | undefined;
 	const footerMatch = LEGACY_REPLY_FOOTER_RE.exec(body);
 	if (footerMatch) {
 		if (footerMatch[1]) fromId = footerMatch[1];
@@ -114,6 +99,35 @@ export function parseTurnPeerMessage(turn: Turn | null | undefined): ParsedPeerT
 	} else if (LEGACY_HEARS_FOOTER_RE.test(body)) {
 		body = body.replace(LEGACY_HEARS_FOOTER_RE, '').trim();
 	}
+	return { body, isBroadcast, replyTo, msgId, fromId };
+}
+
+/**
+ * Extracts structured peer message provenance and clean display body from a Turn.
+ * Prefers structured `turn.peer_origin` (I-2342) and falls back cleanly for
+ * legacy/imported turns carrying `[from ...]` headers.
+ */
+export function parseTurnPeerMessage(turn: Turn | null | undefined): ParsedPeerTurnMessage | null {
+	if (!turn) return null;
+	if (turn.peer_origin) {
+		const stripped = stripRelayProtocolBoilerplate(turn.prompt || '');
+		return {
+			origin: turn.peer_origin,
+			body: stripped.body,
+			isLegacy: false
+		};
+	}
+	const raw = (turn.prompt || '').trim();
+	const headerMatch = LEGACY_FROM_RE.exec(raw);
+	if (!headerMatch) return null;
+
+	const rawHeader = headerMatch[1].trim();
+	const stripped = stripRelayProtocolBoilerplate(raw);
+	const body = stripped.body;
+	const isBroadcast = stripped.isBroadcast;
+	const replyTo = stripped.replyTo;
+	const msgId = stripped.msgId;
+	let fromId = stripped.fromId || rawHeader;
 
 	const isWake = rawHeader.toLowerCase() === 'the agent relay';
 	let fromBranch: string | undefined;
@@ -165,6 +179,17 @@ export function isPeerSendToolStep(step: ToolStep | null | undefined): boolean {
 		label === 'sendmessage' ||
 		label === 'send_message' ||
 		label.startsWith('send message')
+	);
+}
+
+export function isPeerWaitToolStep(step: ToolStep | null | undefined): boolean {
+	if (!step) return false;
+	if (step.kind && step.kind !== 'other') return false;
+	const label = (step.label || '').trim().toLowerCase();
+	return (
+		label.includes('agent_wait') ||
+		label.includes('agent wait') ||
+		label.includes('repose-agents: wait')
 	);
 }
 
@@ -278,6 +303,17 @@ export function parsePeerSendStep(
 	if (liveMsg?.recipients && liveMsg.recipients.length > 0) {
 		recipients = liveMsg.recipients;
 	}
+	if (recipients.length > 0 && peers && peers.length > 0) {
+		recipients = recipients.map((rec) => {
+			if (rec.thread_id) return rec;
+			const p = peers.find(
+				(peer) =>
+					(rec.id && (peer.id === rec.id || peer.thread_id === rec.id)) ||
+					(rec.name && peer.name === rec.name)
+			);
+			return p?.thread_id ? { ...rec, thread_id: p.thread_id, agent: rec.agent ?? p.agent } : rec;
+		});
+	}
 
 	const resolvedTarget = outTo || liveMsg?.to || target || inputTargets[0] || 'peer';
 	const matchedPeer = !isBroadcast
@@ -322,6 +358,91 @@ export function parsePeerSendStep(
 		statusLabel: relayStatusLabel(status),
 		queuePosition: outQueuePos,
 		errorMsg: step.error_msg?.trim() || (step.status === 'error' ? step.output?.trim() : undefined),
+		durationMs: step.duration_ms && step.duration_ms > 0 ? step.duration_ms : undefined
+	};
+}
+
+/**
+ * Parses a completed `agent_wait` tool step that received a peer message/reply
+ * or a `turn_ended` notification into inline disclosure data. Returns `null`
+ * for `timeout`, running waits, or non-JSON outputs so they stay unobtrusively
+ * inside `WorkLogFold`.
+ */
+export function parsePeerWaitStep(
+	step: ToolStep | null | undefined,
+	relayMessages?: RelayMessage[],
+	peers?: RelayPeerAgent[]
+): ParsedPeerWaitCall | null {
+	if (!isPeerWaitToolStep(step) || !step || step.status === 'running' || step.status === 'error') {
+		return null;
+	}
+	const outputRec = tryParseJSONRecord(step.output);
+	if (!outputRec) return null;
+
+	const kind = pickStr(outputRec, ['kind']).toLowerCase();
+	if (
+		kind === 'timeout' ||
+		kind === 'error' ||
+		kind === 'not_delivered' ||
+		kind === 'needs_input' ||
+		kind === 'question'
+	) {
+		return null;
+	}
+
+	const inputRec = tryParseJSONRecord(step.detail) ?? tryParseJSONRecord(step.summary) ?? null;
+	const rawText = pickStr(outputRec, ['text']);
+	const rawSummary = pickStr(outputRec, ['summary', 'message']);
+
+	const isTurnEnded = kind === 'turn_ended';
+	const isMessage = kind === 'message' || (!isTurnEnded && Boolean(rawText));
+	if (!isMessage && !isTurnEnded) return null;
+
+	const stripped = isMessage ? stripRelayProtocolBoilerplate(rawText || rawSummary) : null;
+	const msgId = pickStr(outputRec, ['msg_id', 'msgId']) || stripped?.msgId || undefined;
+	const replyTo = pickStr(outputRec, ['reply_to', 'replyTo']) || stripped?.replyTo || undefined;
+	const isBroadcast = Boolean(
+		outputRec.is_broadcast || outputRec.broadcast || stripped?.isBroadcast
+	);
+
+	const liveMsg = msgId ? relayMessages?.find((m) => m.id === msgId) : undefined;
+	const outFrom = pickStr(outputRec, ['from', 'from_id']) || stripped?.fromId || '';
+	const outFromName = pickStr(outputRec, ['from_name', 'fromName']);
+	const outFromThread = pickStr(outputRec, ['from_thread_id', 'thread_id']);
+	const outFromBranch = pickStr(outputRec, ['from_branch', 'branch']);
+	const outFromAgentRaw = pickStr(outputRec, ['from_agent', 'agent']).toLowerCase();
+	const outFromAgent = KNOWN_AGENTS.has(outFromAgentRaw)
+		? (outFromAgentRaw as AgentKind)
+		: undefined;
+	const inputFrom = pickStr(inputRec, ['from']);
+
+	const matchedPeer = peers?.find(
+		(p) =>
+			(outFrom && (p.id === outFrom || p.thread_id === outFrom || p.name === outFrom)) ||
+			(outFromThread && p.thread_id === outFromThread) ||
+			(outFromName && p.name === outFromName) ||
+			(inputFrom && (p.id === inputFrom || p.name === inputFrom))
+	);
+
+	const from = outFrom || liveMsg?.from || matchedPeer?.id || inputFrom || 'peer';
+	const fromName =
+		outFromName || matchedPeer?.name || liveMsg?.from_name || outFrom || inputFrom || 'Peer agent';
+	const fromAgent = outFromAgent || matchedPeer?.agent || liveMsg?.from_agent;
+	const fromThreadId = outFromThread || matchedPeer?.thread_id || liveMsg?.from_thread_id;
+	const fromBranch = outFromBranch || matchedPeer?.branch || liveMsg?.from_branch;
+
+	return {
+		stepId: step.id,
+		kind: isTurnEnded ? 'turn_ended' : 'message',
+		from,
+		fromName,
+		fromAgent,
+		fromThreadId,
+		fromBranch,
+		body: isTurnEnded ? rawSummary || rawText : stripped?.body || '',
+		replyTo,
+		msgId,
+		isBroadcast,
 		durationMs: step.duration_ms && step.duration_ms > 0 ? step.duration_ms : undefined
 	};
 }
@@ -403,110 +524,6 @@ export function applyRelayDeliveryUpdate(
 		};
 	});
 	return changed ? next : messages;
-}
-
-function canonicalParticipant(
-	id: string,
-	name: string,
-	agent: AgentKind | undefined,
-	branch: string | undefined,
-	threadId: string | undefined,
-	peers: RelayPeerAgent[]
-): CommsPairParticipant {
-	if (id === 'workspace' || name.toLowerCase() === 'you' || name.toLowerCase() === 'you (workspace)') {
-		return { id: 'workspace', name: 'You' };
-	}
-	const peer = peers.find(
-		(p) =>
-			p.id === id ||
-			(threadId && p.thread_id === threadId) ||
-			(name && p.name === name)
-	);
-	if (peer) {
-		return {
-			id: peer.id,
-			name: peer.name,
-			agent: peer.agent,
-			branch: peer.branch || branch,
-			threadId: peer.thread_id || threadId,
-			state: peer.state,
-			reach: peer.reach
-		};
-	}
-	return {
-		id: id || name,
-		name: name || id || 'Peer',
-		agent,
-		branch,
-		threadId
-	};
-}
-
-/**
- * Groups 1-to-1 relay exchanges by canonical peer pair (`peerA ↔ peerB`),
- * sorted by most recent activity, for the Agent Comms sidebar.
- */
-export function buildCommsConversations(
-	messages: RelayMessage[],
-	peers: RelayPeerAgent[],
-	nowMs = Date.now()
-): CommsConversation[] {
-	if (!Array.isArray(messages) || messages.length === 0) return [];
-	const sorted = [...messages].sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
-	const map = new Map<string, CommsConversation>();
-
-	for (const msg of sorted) {
-		if (msg.is_broadcast || msg.to === '@all' || msg.to === 'group') {
-			continue;
-		}
-		const a = canonicalParticipant(
-			msg.from,
-			msg.from_name,
-			msg.from_agent,
-			msg.from_branch,
-			msg.from_thread_id,
-			peers
-		);
-		const b = canonicalParticipant(
-			msg.to,
-			msg.to_name,
-			msg.to_agent,
-			msg.to_branch,
-			msg.to_thread_id || msg.thread_id,
-			peers
-		);
-		if (a.id === b.id) continue;
-		const ordered: [CommsPairParticipant, CommsPairParticipant] =
-			a.id < b.id ? [a, b] : [b, a];
-		const key = `pair:${ordered[0].id}::${ordered[1].id}`;
-		let conv = map.get(key);
-		if (!conv) {
-			conv = {
-				key,
-				participants: ordered,
-				label: `${ordered[0].name} ↔ ${ordered[1].name}`,
-				messageCount: 0,
-				lastTimestamp: msg.timestamp,
-				lastTimeLabel: formatRelayTimestamp(msg.timestamp, nowMs),
-				lastPreview: (msg.preview || msg.body || '').trim(),
-				hasWorkingPeer:
-					ordered[0].state === 'working' || ordered[1].state === 'working',
-				messages: []
-			};
-			map.set(key, conv);
-		}
-		conv.messages.push(msg);
-		conv.messageCount = conv.messages.length;
-		conv.lastTimestamp = msg.timestamp;
-		conv.lastTimeLabel = formatRelayTimestamp(msg.timestamp, nowMs);
-		conv.lastPreview = (msg.preview || msg.body || '').trim();
-		conv.hasWorkingPeer =
-			ordered[0].state === 'working' || ordered[1].state === 'working';
-	}
-
-	return [...map.values()].sort((a, b) =>
-		(b.lastTimestamp || '').localeCompare(a.lastTimestamp || '')
-	);
 }
 
 export interface TurnSubagentItem {

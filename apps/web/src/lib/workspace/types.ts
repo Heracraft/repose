@@ -29,7 +29,7 @@ export type InspectorMode = 'preview' | 'browser' | 'machine' | 'file' | 'diff';
 export type RailGroupMode = 'machine' | 'groups' | 'recent';
 export type RailSortMode = 'updated_at' | 'created_at';
 export type MobileTab = 'inbox' | 'chat' | 'preview' | 'project';
-export type MachineInspectorTab = 'overview' | 'agents' | 'access' | 'automations' | 'snapshots';
+export type MachineInspectorTab = 'overview' | 'access' | 'automations' | 'snapshots';
 export type LifecycleAction = 'wake' | 'freeze' | 'pause' | 'start' | 'stop' | 'keep_awake';
 
 export function normalizeInspectorMode(raw: string | null | undefined): InspectorMode | undefined {
@@ -813,8 +813,6 @@ export interface OpenFileTab {
 	viewMode?: FileViewMode;
 	nonce: number;
 }
-
-export type CanvasMode = 'thread' | 'comms';
 
 export type RelayPeerState = 'working' | 'idle' | 'needs_input';
 

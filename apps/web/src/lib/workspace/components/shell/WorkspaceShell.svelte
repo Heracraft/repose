@@ -12,7 +12,6 @@
 	import NewMachineModal from './NewMachineModal.svelte';
 	import ProjectSwitcher from './ProjectSwitcher.svelte';
 	import AgentCanvas from '../canvas/AgentCanvas.svelte';
-	import AgentCommsView from '../comms/AgentCommsView.svelte';
 	import FileInspector from '../inspector/FileInspector.svelte';
 	import RightInspector from '../inspector/RightInspector.svelte';
 	import CommandPalette from '../palette/CommandPalette.svelte';
@@ -96,8 +95,7 @@
 	];
 	let isSecondaryMachineTab = $derived(
 		workspaceStore.machineInspectorTab === 'snapshots' ||
-			workspaceStore.machineInspectorTab === 'automations' ||
-			workspaceStore.machineInspectorTab === 'agents'
+			workspaceStore.machineInspectorTab === 'automations'
 	);
 
 	function setMobileMachineTab(tab: MachineInspectorTab): void {
@@ -206,12 +204,8 @@
 					{:else if mobileView === 'inbox'}
 						<MobileInboxView />
 					{:else if mobileView === 'chat'}
-						<section class="ws-canvas-slot" aria-label={workspaceStore.canvasMode === 'comms' ? 'Agent Comms' : 'Agent conversation'}>
-							{#if workspaceStore.canvasMode === 'comms'}
-								<AgentCommsView />
-							{:else}
-								<AgentCanvas />
-							{/if}
+						<section class="ws-canvas-slot" aria-label="Agent conversation">
+							<AgentCanvas />
 						</section>
 					{:else if mobileView === 'preview'}
 						<div class="ws-mob-pane">
@@ -260,12 +254,8 @@
 					<MobileNav />
 				{/if}
 			{:else}
-				<section class="ws-canvas-slot" aria-label={workspaceStore.canvasMode === 'comms' ? 'Agent Comms' : 'Agent conversation'}>
-					{#if workspaceStore.canvasMode === 'comms'}
-						<AgentCommsView />
-					{:else}
-						<AgentCanvas />
-					{/if}
+				<section class="ws-canvas-slot" aria-label="Agent conversation">
+					<AgentCanvas />
 				</section>
 			{/if}
 		</div>

@@ -12,7 +12,6 @@ import { parseWorkspaceErrorBody } from './hosted';
 import {
 	agentMarkFor,
 	applyRelayDeliveryUpdate,
-	buildCommsConversations,
 	canSteerPeer,
 	extractTurnSubagents,
 	formatRelaySendError,
@@ -21,7 +20,9 @@ import {
 	formatSubagentSummaryLabel,
 	groupRelayMessages,
 	isPeerSendToolStep,
+	isPeerWaitToolStep,
 	parsePeerSendStep,
+	parsePeerWaitStep,
 	parseTurnPeerMessage,
 	peerReachLabel,
 	peerStateLabel,
@@ -321,7 +322,7 @@ describe('peer helpers, steer validation & WorkspaceApiError hint propagation', 
 	});
 });
 
-describe('PeerMessageCard, PeerSendCard & Agent Comms helpers', () => {
+describe('Inline peer disclosures (PeerMessageCard, PeerSendCard & PeerWaitCard helpers)', () => {
 	it('parses structured peer_origin turns and strips legacy [from ...] protocol boilerplate', () => {
 		const structuredTurn: Turn = {
 			...makeTurn([]),
@@ -442,30 +443,7 @@ describe('PeerMessageCard, PeerSendCard & Agent Comms helpers', () => {
 		expect(parsedBcast?.recipients).toHaveLength(2);
 	});
 
-	it('applies live delivery updates and groups 1-to-1 pair conversations cleanly', () => {
-		const peers: RelayPeerAgent[] = [
-			{
-				id: 'p-a',
-				agent: 'agy',
-				name: 'conductor',
-				terminal: 'workspace',
-				state: 'working',
-				reach: 'workspace',
-				can_send: true,
-				thread_id: 'thr-a'
-			},
-			{
-				id: 'p-b',
-				agent: 'codex',
-				name: 'codex-tests',
-				terminal: 'workspace',
-				state: 'idle',
-				reach: 'workspace',
-				can_send: true,
-				thread_id: 'thr-b'
-			}
-		];
-
+	it('applies live delivery updates cleanly across broadcast recipients', () => {
 		const msgs: RelayMessage[] = [
 			{
 				id: 'm1',
@@ -526,11 +504,95 @@ describe('PeerMessageCard, PeerSendCard & Agent Comms helpers', () => {
 		});
 		expect(updated[2].status).toBe('delivered');
 		expect(updated[2].recipients?.[1].status).toBe('woke');
+	});
 
-		const convs = buildCommsConversations(updated, peers, Date.parse('2026-12-15T12:05:00Z'));
-		expect(convs).toHaveLength(1);
-		expect(convs[0].messageCount).toBe(2);
-		expect(convs[0].hasWorkingPeer).toBe(true);
-		expect(convs[0].lastPreview).toBe('All green');
+	it('parses agent_wait message replies and turn_ended events while leaving timeouts and non-other tools in work log', () => {
+		const peers: RelayPeerAgent[] = [
+			{
+				id: 'ws-auth01',
+				agent: 'claude',
+				name: 'auth-builder',
+				branch: 'fix/oauth-refresh',
+				terminal: 'workspace',
+				state: 'idle',
+				reach: 'workspace',
+				can_send: true,
+				thread_id: 'thr-auth-builder'
+			}
+		];
+
+		expect(
+			isPeerWaitToolStep({ id: 'w-fp', kind: 'read', label: 'Read agent_wait.go', status: 'ok' })
+		).toBe(false);
+		expect(
+			isPeerWaitToolStep({
+				id: 'w-1',
+				kind: 'other',
+				label: 'repose-agents: agent wait',
+				status: 'ok'
+			})
+		).toBe(true);
+
+		const replyStep = {
+			id: 'step-wait-reply',
+			kind: 'other' as const,
+			label: 'repose-agents: agent_wait',
+			detail: JSON.stringify({ from: 'auth-builder', timeout_s: 30 }),
+			output: JSON.stringify({
+				kind: 'message',
+				from: 'ws-auth01',
+				from_name: 'auth-builder',
+				msg_id: 'msg-202',
+				reply_to: 'msg-201',
+				text: 'Token refresh race fixed and all 28 auth tests pass.'
+			}),
+			status: 'ok' as const,
+			duration_ms: 4120
+		};
+		const parsedReply = parsePeerWaitStep(replyStep, [], peers);
+		expect(parsedReply).not.toBeNull();
+		expect(parsedReply?.kind).toBe('message');
+		expect(parsedReply?.fromName).toBe('auth-builder');
+		expect(parsedReply?.fromThreadId).toBe('thr-auth-builder');
+		expect(parsedReply?.fromBranch).toBe('fix/oauth-refresh');
+		expect(parsedReply?.replyTo).toBe('msg-201');
+		expect(parsedReply?.body).toBe('Token refresh race fixed and all 28 auth tests pass.');
+
+		const turnEndedStep = {
+			id: 'step-wait-ended',
+			kind: 'other' as const,
+			label: 'repose-agents: agent_wait',
+			output: JSON.stringify({
+				kind: 'turn_ended',
+				from: 'ws-auth01',
+				from_name: 'auth-builder',
+				summary: 'Finished auth refresh patch.'
+			}),
+			status: 'ok' as const
+		};
+		const parsedEnded = parsePeerWaitStep(turnEndedStep, [], peers);
+		expect(parsedEnded).not.toBeNull();
+		expect(parsedEnded?.kind).toBe('turn_ended');
+		expect(parsedEnded?.fromName).toBe('auth-builder');
+		expect(parsedEnded?.fromThreadId).toBe('thr-auth-builder');
+		expect(parsedEnded?.body).toBe('Finished auth refresh patch.');
+
+		const timeoutStep = {
+			id: 'step-wait-timeout',
+			kind: 'other' as const,
+			label: 'repose-agents: agent_wait',
+			output: JSON.stringify({ kind: 'timeout', hint: 'no unread messages' }),
+			status: 'ok' as const
+		};
+		expect(parsePeerWaitStep(timeoutStep, [], peers)).toBeNull();
+
+		const runningWaitStep = {
+			id: 'step-wait-running',
+			kind: 'other' as const,
+			label: 'repose-agents: agent_wait',
+			output: JSON.stringify({ kind: 'message', from_name: 'auth-builder', text: 'partial' }),
+			status: 'running' as const
+		};
+		expect(parsePeerWaitStep(runningWaitStep, [], peers)).toBeNull();
 	});
 });

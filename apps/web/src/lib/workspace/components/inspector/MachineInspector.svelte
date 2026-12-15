@@ -22,9 +22,8 @@
 	import Icons from '../shell/Icons.svelte';
 	import SegmentedControl from '../shell/SegmentedControl.svelte';
 	import McpSetupSection from './McpSetupSection.svelte';
-	import AgentRelayPanel from './AgentRelayPanel.svelte';
 
-	type MachineTab = 'overview' | 'agents' | 'access' | 'automations' | 'snapshots';
+	type MachineTab = 'overview' | 'access' | 'automations' | 'snapshots';
 
 	let {
 		onClose,
@@ -44,13 +43,10 @@
 	const isMobile = $derived(mobileQuery.current);
 
 	const currentTab = $derived<MachineTab>(activeTab ?? workspaceStore.machineInspectorTab);
-	const isSecondaryTab = $derived(
-		currentTab === 'snapshots' || currentTab === 'automations' || currentTab === 'agents'
-	);
+	const isSecondaryTab = $derived(currentTab === 'snapshots' || currentTab === 'automations');
 	const secondaryTabTitle = $derived.by(() => {
 		if (currentTab === 'snapshots') return 'Snapshots';
 		if (currentTab === 'automations') return 'Automations';
-		if (currentTab === 'agents') return 'Agents';
 		return '';
 	});
 
@@ -59,7 +55,7 @@
 		onTabChange?.(tab);
 	}
 
-	function openSecondaryTab(tab: 'snapshots' | 'automations' | 'agents'): void {
+	function openSecondaryTab(tab: 'snapshots' | 'automations'): void {
 		powerMenuOpen = false;
 		selectTab(tab);
 	}
@@ -943,15 +939,6 @@
 												{scheduleTriggers.length + webhooks.length + webhookTriggers.length}
 											</span>
 										{/if}
-									</button>
-									<button
-										type="button"
-										role="menuitem"
-										class="mi-overflow-item ws-interactive"
-										onclick={() => openSecondaryTab('agents')}
-									>
-										<Icons name="cpu" size={13} />
-										<span class="mi-overflow-label">Agents</span>
 									</button>
 								</div>
 							{/if}
@@ -2163,8 +2150,6 @@
 			<div class="mi-pane">
 				{#if currentTab === 'overview'}
 					{@render overviewContent()}
-				{:else if currentTab === 'agents'}
-					<AgentRelayPanel machine={slug} />
 				{:else if currentTab === 'access'}
 					{@render accessContent()}
 				{:else if currentTab === 'automations'}

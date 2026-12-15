@@ -1207,7 +1207,7 @@
 )}
 	{@const key = threadKeyOf(thread)}
 	{@const navId = `thread:${key}`}
-	{@const active = workspaceStore.canvasMode !== 'comms' && activeThreadKey === key}
+	{@const active = activeThreadKey === key}
 	{@const isRestingThread = workspaceStore.isThreadCachedResting(thread)}
 	{@const status = resolveThreadStatus(thread, statusCtx)}
 	{@const isMenuOpen = openThreadMenu === key}
@@ -1988,35 +1988,6 @@
 			</div>
 		</div>
 	{/if}
-
-	<div class="rail-comms-wrap">
-		<button
-			type="button"
-			class="rail-comms-btn ws-interactive"
-			class:is-active={workspaceStore.canvasMode === 'comms'}
-			aria-pressed={workspaceStore.canvasMode === 'comms'}
-			onclick={() => {
-				closeMenus();
-				clearHoverCard();
-				workspaceStore.openComms();
-				onSelect?.();
-			}}
-		>
-			<span class="rail-comms-icon" aria-hidden="true">
-				<Icons name="message" size={13} />
-			</span>
-			<span class="rail-comms-label">Agent Comms</span>
-			{#if workspaceStore.relayUnreadCount > 0}
-				<span class="rail-comms-badge is-unread ws-tabular">
-					{workspaceStore.relayUnreadCount}
-				</span>
-			{:else if (workspaceStore.relayData?.peers.length ?? 0) > 0}
-				<span class="rail-comms-badge ws-tabular">
-					{workspaceStore.relayData?.peers.length}
-				</span>
-			{/if}
-		</button>
-	</div>
 
 	<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 	<div
@@ -3705,79 +3676,5 @@
 		font-weight: 500;
 		text-decoration: none;
 		white-space: nowrap;
-	}
-
-	.rail-comms-wrap {
-		padding: 4px 8px 6px;
-		border-bottom: 1px solid var(--ws-border-soft);
-	}
-
-	.rail-comms-btn {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		width: 100%;
-		height: 30px;
-		padding: 0 8px;
-		border: 0;
-		border-radius: var(--ws-radius-sm);
-		background: transparent;
-		color: var(--ws-ink-2);
-		font: inherit;
-		font-size: var(--ws-text-sm);
-		font-weight: 500;
-		cursor: pointer;
-		text-align: left;
-	}
-
-	.rail-comms-btn.is-active {
-		background: var(--ws-active-rail);
-		color: var(--ws-ink);
-	}
-
-	@media (hover: hover) and (pointer: fine) {
-		.rail-comms-btn:hover {
-			background: var(--ws-hover-rail);
-			color: var(--ws-ink);
-		}
-	}
-
-	.rail-comms-icon {
-		display: inline-flex;
-		align-items: center;
-		color: var(--ws-ink-3);
-		flex: none;
-	}
-
-	.rail-comms-btn.is-active .rail-comms-icon {
-		color: var(--ws-ink);
-	}
-
-	.rail-comms-label {
-		flex: 1;
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.rail-comms-badge {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		min-width: 18px;
-		height: 18px;
-		padding: 0 5px;
-		border-radius: 999px;
-		background: var(--hk-surface-2);
-		color: var(--ws-ink-2);
-		font-size: 11px;
-		font-weight: 500;
-		flex: none;
-	}
-
-	.rail-comms-badge.is-unread {
-		background: var(--ws-invert-bg);
-		color: var(--ws-invert-ink);
 	}
 </style>

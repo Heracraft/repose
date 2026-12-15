@@ -124,7 +124,7 @@ Agents on one machine can hand each other work across Workspace threads and tmux
 
 Send to one peer by name, branch or id, or broadcast to `@all` (up to 8 peers) with loop protection. Messages stay on the machine, wait in order while a target works or sits in tmux scrollback, wake idle Workspace threads, and never displace `repose say`.
 
-Open **Agent Comms** in [Workspace](/docs/workspace#peer-agents-and-subagents) to follow live peer exchanges, inspect 1-to-1 pair conversations and broadcasts, jump to any thread, or message peers from the browser.
+Peer turns, `agent_send` calls, `@all` broadcasts and `agent_wait` replies render inline in [Workspace](/docs/workspace#peer-agents-and-subagents) threads as collapsed disclosures, with clickable peer names that jump to their thread.
 
 To turn it off:
 

@@ -71,12 +71,11 @@ Open **Preview** on a running machine for ports `1024`–`65535` (excluding `535
 
 ## Peer agents and subagents
 
-Open **Agent Comms** from the rail, header or command palette to follow cross-agent traffic live:
+Peer exchanges appear inline in the thread timeline as quiet disclosures, collapsed by default:
 
-- **Channels and pair chats:** switch between **All activity**, **Broadcasts** and 1-to-1 peer threads (`peerA ↔ peerB`), or jump to a peer's thread.
-- **In-thread cards:** incoming peer messages render with sender, branch and thread jump; outgoing `agent_send` steps show live status (`Queued`, `Delivered`, `Woke`, `Replied`).
-- **Message or broadcast:** pick a reachable Workspace or tmux peer, or `@all` (up to 3,840 bytes, kept in guest memory).
-- **Inspector summary:** Machine **Agents** shows live peers (`Workspace`, `tmux`, `Inbox`), recent exchanges, **Steer peer** and **Open Comms**. Subagent turns show a **Subagents** strip with role, status, steps and duration.
+- **Incoming messages:** peer turns and mid-turn `agent_wait` replies show sender and branch or reply context. Click the disclosure row to read the message, or click the peer name to open its thread.
+- **Outgoing sends and broadcasts:** `agent_send` calls show the recipient or `@all` count with live delivery status (`Queued`, `Delivered`, `Woke`, `Replied`, `Failed`). Expand a broadcast to see per-recipient status.
+- **Subagents:** turns that run nested subagents show a **Subagents** strip with role, status, steps and duration.
 
 ## Older machines
 

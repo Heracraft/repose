@@ -1,7 +1,7 @@
-// End-to-end browser verification of Workspace inter-agent messaging, live SSE
-// relay events, in-thread PeerMessageCard + PeerSendCard, full-canvas Agent Comms
-// view (All activity, Broadcasts, 1-to-1 pair conversations, human composer),
-// and compact Inspector AgentRelayPanel (DECISIONS I-2340, I-2341, I-2342).
+// End-to-end browser verification of Workspace inline thought-style peer message
+// disclosures (incoming peer turns, outgoing agent_send & @all broadcasts with
+// live SSE delivery updates, mid-turn agent_wait replies & turn_ended notices)
+// and removal of standalone Agent Comms & Inspector Agents chrome (DECISIONS I-2347).
 import { expect, test, type Page } from '@playwright/test';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,6 +9,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import type { AgentRelayResponse, RelayMessage, RelayMessageStatus } from '../src/lib/workspace/types';
+import { auditWorkspaceVisualHealth } from './helpers/workspaceVisualAudit';
 
 const WEB_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -47,24 +48,14 @@ async function waitForHealthz(url: string, child: ChildProcessWithoutNullStreams
 	throw new Error(`timed out waiting for ${url}`);
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
-	const chunks: Buffer[] = [];
-	for await (const chunk of req) {
-		chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-	}
-	return Buffer.concat(chunks).toString('utf8');
-}
-
-interface CommsHarness {
+interface InlinePeerHarness {
 	webURL: string;
 	projectId: string;
-	sendRequests: Array<{ to?: string; targets?: string[]; text: string; reply_to?: string }>;
 	broadcastSSE: (eventType: string, payload: unknown) => void;
-	setRelayEnabled: (enabled: boolean) => void;
 	close: () => Promise<void>;
 }
 
-async function startCommsHarness(): Promise<CommsHarness> {
+async function startInlinePeerHarness(): Promise<InlinePeerHarness> {
 	const logtoEndpoint = process.env.PUBLIC_LOGTO_ENDPOINT;
 	if (!logtoEndpoint) {
 		throw new Error('PUBLIC_LOGTO_ENDPOINT is required (run through Playwright global-setup)');
@@ -96,9 +87,9 @@ async function startCommsHarness(): Promise<CommsHarness> {
 		{
 			id: 'thr-conductor',
 			machine: slug,
-			title: 'Coordinate gateway latency investigation',
-			agent: 'agy',
-			model: 'gemini-3-pro',
+			title: 'Coordinate OAuth token refresh fix',
+			agent: 'claude',
+			model: 'claude-sonnet-4-6',
 			worktree: '/home/dev/kanali',
 			branch: 'main',
 			access_mode: 'full',
@@ -106,146 +97,231 @@ async function startCommsHarness(): Promise<CommsHarness> {
 			status: 'idle',
 			pinned: true,
 			settled: false,
-			diff_additions: 14,
-			diff_deletions: 3,
+			diff_additions: 24,
+			diff_deletions: 7,
 			turn_count: 1,
-			context_tokens: 24100,
-			output_tokens: 940,
+			context_tokens: 28400,
+			output_tokens: 1120,
 			created_at: iso(-600),
-			updated_at: iso(-30),
+			updated_at: iso(-15),
 			turns: [
 				{
 					id: 'turn-cond-1',
 					index: 0,
-					prompt: 'Ask codex-tests to run the retry-backoff race suite and report back.',
-					created_at: iso(-300),
-					duration_ms: 3420,
+					prompt:
+						'Found a lock-ordering race in `RefreshToken` when two requests renew simultaneously. Should I serialize behind a per-session `singleflight.Group` before touching the cache invalidation path?',
+					peer_origin: {
+						msg_id: 'msg-200',
+						from_id: 'ws-auth01',
+						from_name: 'auth-builder',
+						from_agent: 'claude',
+						from_thread_id: 'thr-auth-builder',
+						from_branch: 'fix/oauth-refresh',
+						received_at: iso(-180)
+					},
+					created_at: iso(-180),
+					duration_ms: 8640,
 					steps: [
 						{
-							id: 'step-read-1',
-							kind: 'read',
-							label: 'Read internal/gateway/transport.go',
-							file_path: 'internal/gateway/transport.go',
+							id: 'step-think-1',
+							kind: 'think',
+							label: 'Thought',
+							output:
+								'Using singleflight keyed by session ID avoids holding the global token-store mutex across network round trips. Let auth-builder land the singleflight guard first, broadcast the contract freeze to all peers so perf-profiler and docs-writer stay aligned, then wait for auth-builder to confirm tests are green.',
 							status: 'ok',
-							duration_ms: 110
+							duration_ms: 4000
 						},
 						{
-							id: 'step-send-1',
+							id: 'step-send-direct',
 							kind: 'other',
 							label: 'repose-agents: agent_send',
 							detail: JSON.stringify({
-								to: 'codex-tests',
-								text: 'Run go test -race ./internal/retry/... on fix/retry-backoff and report any failures.'
+								to: 'auth-builder',
+								reply_to: 'msg-200',
+								text: 'Yes, use singleflight keyed by session ID so we never hold the store mutex during token exchange. Run `go test -race ./internal/auth/...` and reply when green.'
 							}),
 							output: JSON.stringify({
-								msg_id: 'msg-101',
-								to: 'ws-codex002',
-								to_name: 'codex-tests',
+								msg_id: 'msg-201',
+								to: 'ws-auth01',
+								to_name: 'auth-builder',
 								state: 'queued',
 								queue_position: 1
 							}),
 							status: 'ok',
-							duration_ms: 22
+							duration_ms: 18
+						},
+						{
+							id: 'step-send-bcast',
+							kind: 'other',
+							label: 'repose-agents: agent_send',
+							detail: JSON.stringify({
+								to: '@all',
+								text: 'Contract freeze: `RefreshToken` stays idempotent behind per-session singleflight. Hold benchmarks and docs updates until `auth-builder` reports green.'
+							}),
+							output: JSON.stringify({
+								msg_id: 'bcast-200',
+								to: '@all',
+								broadcast: true,
+								recipients: [
+									{ to: 'ws-auth01', to_name: 'auth-builder', state: 'replied' },
+									{ to: 'ws-perf02', to_name: 'perf-profiler', state: 'queued' },
+									{ to: 'ws-docs03', to_name: 'docs-writer', state: 'delivered' }
+								]
+							}),
+							status: 'ok',
+							duration_ms: 24
+						},
+						{
+							id: 'step-wait-reply',
+							kind: 'other',
+							label: 'repose-agents: agent_wait',
+							detail: JSON.stringify({ from: 'auth-builder', timeout_s: 45 }),
+							output: JSON.stringify({
+								kind: 'message',
+								from: 'ws-auth01',
+								from_name: 'auth-builder',
+								msg_id: 'msg-202',
+								reply_to: 'msg-201',
+								text: 'Singleflight guard is in place on `fix/oauth-refresh`. All 28 `go test -race ./internal/auth/...` tests passed with zero contention.'
+							}),
+							status: 'ok',
+							duration_ms: 4120
 						}
 					],
 					blocks: [
-						{ kind: 'step', step_id: 'step-read-1' },
-						{ kind: 'step', step_id: 'step-send-1' },
+						{ kind: 'step', step_id: 'step-think-1' },
+						{ kind: 'step', step_id: 'step-send-direct' },
+						{ kind: 'step', step_id: 'step-send-bcast' },
+						{ kind: 'step', step_id: 'step-wait-reply' },
 						{
 							kind: 'text',
-							text: 'Dispatched the race test run to `codex-tests`. Waiting for results before adjusting the gateway idle timeout.'
+							text: 'Confirmed with `auth-builder`: the per-session `singleflight.Group` fix is green across all 28 race tests on `fix/oauth-refresh`. Ready to run the benchmark pass next.'
 						}
 					],
 					assistant_md:
-						'Dispatched the race test run to `codex-tests`. Waiting for results before adjusting the gateway idle timeout.',
+						'Confirmed with `auth-builder`: the per-session `singleflight.Group` fix is green across all 28 race tests on `fix/oauth-refresh`. Ready to run the benchmark pass next.',
 					streaming: false,
 					edited_files: [],
-					context_tokens: 24100,
-					output_tokens: 940
+					context_tokens: 28400,
+					output_tokens: 1120
 				}
 			],
 			queue: [],
 			pending_approvals: []
 		},
 		{
-			id: 'thr-codex-tests',
+			id: 'thr-auth-builder',
 			machine: slug,
-			title: 'Verify retry-backoff race tests',
-			agent: 'codex',
-			model: 'gpt-5.4',
-			worktree: '/home/dev/kanali-retry',
-			branch: 'fix/retry-backoff',
+			title: 'Fix OAuth token refresh race',
+			agent: 'claude',
+			model: 'claude-sonnet-4-6',
+			worktree: '/home/dev/kanali-auth',
+			branch: 'fix/oauth-refresh',
 			access_mode: 'full',
 			bucket: 'ready',
 			status: 'idle',
 			pinned: false,
 			settled: false,
-			diff_additions: 4,
-			diff_deletions: 1,
+			diff_additions: 48,
+			diff_deletions: 12,
 			turn_count: 1,
-			context_tokens: 15800,
-			output_tokens: 510,
+			context_tokens: 19200,
+			output_tokens: 680,
 			created_at: iso(-500),
 			updated_at: iso(-20),
 			turns: [
 				{
-					id: 'turn-codex-1',
+					id: 'turn-auth-1',
 					index: 0,
-					prompt: 'Run go test -race ./internal/retry/... on fix/retry-backoff and report any failures.',
+					prompt:
+						'Yes—use singleflight keyed by session ID so we never hold the store mutex during token exchange. Run `go test -race ./internal/auth/...` and reply when green.',
 					peer_origin: {
-						msg_id: 'msg-101',
+						msg_id: 'msg-201',
 						from_id: 'ws-conductor01',
 						from_name: 'conductor',
-						from_agent: 'agy',
+						from_agent: 'claude',
 						from_thread_id: 'thr-conductor',
 						from_branch: 'main',
-						received_at: iso(-280)
+						reply_to: 'msg-200',
+						received_at: iso(-120)
 					},
-					created_at: iso(-280),
-					duration_ms: 4820,
+					created_at: iso(-120),
+					duration_ms: 5210,
 					steps: [
 						{
-							id: 'step-codex-bash',
-							kind: 'bash',
-							label: 'Run go test -race ./internal/retry/...',
-							detail: 'go test -race -count=1 ./internal/retry/...',
-							output: 'ok  \tgithub.com/heracraft/repose/internal/retry\t1.92s',
+							id: 'step-auth-wait-timeout',
+							kind: 'other',
+							label: 'repose-agents: agent_wait',
+							detail: JSON.stringify({ block: false }),
+							output: JSON.stringify({ kind: 'timeout', hint: 'no unread messages' }),
 							status: 'ok',
-							duration_ms: 1920
+							duration_ms: 8
 						},
 						{
-							id: 'step-codex-reply',
+							id: 'step-auth-wait-ended',
 							kind: 'other',
-							label: 'repose-agents: agent_send',
-							detail: JSON.stringify({
-								to: 'conductor',
-								reply_to: 'msg-101',
-								text: 'All 42 race tests passed on fix/retry-backoff with zero contention.'
-							}),
+							label: 'repose-agents: agent_wait',
+							detail: JSON.stringify({ from: 'perf-profiler' }),
 							output: JSON.stringify({
-								msg_id: 'msg-102',
-								to: 'ws-conductor01',
-								to_name: 'conductor',
-								state: 'woke'
+								kind: 'turn_ended',
+								from: 'ws-perf02',
+								from_name: 'perf-profiler'
 							}),
 							status: 'ok',
-							duration_ms: 19
+							duration_ms: 110
 						}
 					],
 					blocks: [
-						{ kind: 'step', step_id: 'step-codex-bash' },
-						{ kind: 'step', step_id: 'step-codex-reply' },
+						{ kind: 'step', step_id: 'step-auth-wait-timeout' },
+						{ kind: 'step', step_id: 'step-auth-wait-ended' },
 						{
 							kind: 'text',
-							text: 'Completed `go test -race ./internal/retry/...` across 42 tests with zero data races and sent the summary back to `conductor`.'
+							text: 'Landed the per-session `singleflight.Group` wrapper and verified all 28 race tests pass.'
 						}
 					],
 					assistant_md:
-						'Completed `go test -race ./internal/retry/...` across 42 tests with zero data races and sent the summary back to `conductor`.',
+						'Landed the per-session `singleflight.Group` wrapper and verified all 28 race tests pass.',
 					streaming: false,
 					edited_files: [],
-					context_tokens: 15800,
-					output_tokens: 510
+					context_tokens: 19200,
+					output_tokens: 680
+				}
+			],
+			queue: [],
+			pending_approvals: []
+		},
+		{
+			id: 'thr-perf-profiler',
+			machine: slug,
+			title: 'Profile refresh lock contention',
+			agent: 'codex',
+			model: 'gpt-5.4',
+			worktree: '/home/dev/kanali-perf',
+			branch: 'perf/auth-bench',
+			access_mode: 'full',
+			bucket: 'ready',
+			status: 'idle',
+			pinned: false,
+			settled: false,
+			diff_additions: 0,
+			diff_deletions: 0,
+			turn_count: 1,
+			context_tokens: 8200,
+			output_tokens: 310,
+			created_at: iso(-420),
+			updated_at: iso(-40),
+			turns: [
+				{
+					id: 'turn-perf-1',
+					index: 0,
+					prompt: 'Standing by for the singleflight patch.',
+					created_at: iso(-420),
+					steps: [],
+					assistant_md: 'Ready to run the refresh contention benchmarks.',
+					streaming: false,
+					edited_files: [],
+					context_tokens: 8200,
+					output_tokens: 310
 				}
 			],
 			queue: [],
@@ -260,36 +336,49 @@ async function startCommsHarness(): Promise<CommsHarness> {
 		peers: [
 			{
 				id: 'ws-conductor01',
-				agent: 'agy',
+				agent: 'claude',
 				name: 'conductor',
-				title: 'Coordinate gateway latency investigation',
+				title: 'Coordinate OAuth token refresh fix',
 				dir: 'kanali',
 				branch: 'main',
 				terminal: 'workspace',
-				state: 'working',
+				state: 'idle',
 				reach: 'workspace',
 				can_send: true,
 				thread_id: 'thr-conductor'
 			},
 			{
-				id: 'ws-codex002',
-				agent: 'codex',
-				name: 'codex-tests',
-				title: 'Verify retry-backoff race tests',
-				dir: 'kanali-retry',
-				branch: 'fix/retry-backoff',
+				id: 'ws-auth01',
+				agent: 'claude',
+				name: 'auth-builder',
+				title: 'Fix OAuth token refresh race',
+				dir: 'kanali-auth',
+				branch: 'fix/oauth-refresh',
 				terminal: 'workspace',
 				state: 'idle',
 				reach: 'workspace',
 				can_send: true,
-				thread_id: 'thr-codex-tests'
+				thread_id: 'thr-auth-builder'
 			},
 			{
-				id: 'tmux-claude03',
-				agent: 'claude',
-				name: 'claude-ops',
+				id: 'ws-perf02',
+				agent: 'codex',
+				name: 'perf-profiler',
+				title: 'Profile refresh lock contention',
+				dir: 'kanali-perf',
+				branch: 'perf/auth-bench',
+				terminal: 'workspace',
+				state: 'working',
+				reach: 'workspace',
+				can_send: true,
+				thread_id: 'thr-perf-profiler'
+			},
+			{
+				id: 'tmux-docs03',
+				agent: 'opencode',
+				name: 'docs-writer',
 				dir: 'kanali',
-				branch: 'ops/deploy',
+				branch: 'docs/oauth',
 				pane: '%2',
 				terminal: 'tmux',
 				state: 'idle',
@@ -299,73 +388,62 @@ async function startCommsHarness(): Promise<CommsHarness> {
 		],
 		messages: [
 			{
-				id: 'bcast-100',
-				broadcast_id: 'bcast-100',
-				is_broadcast: true,
-				to_all: true,
+				id: 'msg-201',
 				from: 'ws-conductor01',
 				from_name: 'conductor',
-				from_agent: 'agy',
+				from_agent: 'claude',
 				from_thread_id: 'thr-conductor',
 				from_branch: 'main',
-				to: '@all',
-				to_name: 'All peers (2)',
-				recipients: [
-					{
-						id: 'ws-codex002',
-						name: 'codex-tests',
-						agent: 'codex',
-						thread_id: 'thr-codex-tests',
-						status: 'delivered'
-					},
-					{
-						id: 'tmux-claude03',
-						name: 'claude-ops',
-						agent: 'claude',
-						status: 'delivered'
-					}
-				],
-				timestamp: iso(-360),
-				preview: 'Schema freeze on relay SSE events. codex-tests owns retry race checks; claude-ops holds staging deploy.',
-				body: 'Schema freeze on relay SSE events. codex-tests owns retry race checks; claude-ops holds staging deploy.',
-				status: 'delivered',
-				thread_id: 'thr-conductor'
-			},
-			{
-				id: 'msg-101',
-				from: 'ws-conductor01',
-				from_name: 'conductor',
-				from_agent: 'agy',
-				from_thread_id: 'thr-conductor',
-				from_branch: 'main',
-				to: 'ws-codex002',
-				to_name: 'codex-tests',
-				to_agent: 'codex',
-				to_thread_id: 'thr-codex-tests',
-				to_branch: 'fix/retry-backoff',
-				timestamp: iso(-280),
-				preview: 'Run go test -race ./internal/retry/... on fix/retry-backoff and report any failures.',
-				body: 'Run go test -race ./internal/retry/... on fix/retry-backoff and report any failures.',
+				to: 'ws-auth01',
+				to_name: 'auth-builder',
+				to_agent: 'claude',
+				to_thread_id: 'thr-auth-builder',
+				to_branch: 'fix/oauth-refresh',
+				timestamp: iso(-140),
+				preview: 'Use singleflight keyed by session ID',
+				body: 'Yes—use singleflight keyed by session ID so we never hold the store mutex during token exchange.',
+				reply_to: 'msg-200',
 				status: 'queued',
 				thread_id: 'thr-conductor'
 			},
 			{
-				id: 'msg-102',
-				from: 'ws-codex002',
-				from_name: 'codex-tests',
-				from_agent: 'codex',
-				from_thread_id: 'thr-codex-tests',
-				from_branch: 'fix/retry-backoff',
-				to: 'ws-conductor01',
-				to_name: 'conductor',
-				to_agent: 'agy',
-				to_thread_id: 'thr-conductor',
-				to_branch: 'main',
-				timestamp: iso(-210),
-				preview: 'All 42 race tests passed on fix/retry-backoff with zero contention.',
-				body: 'All 42 race tests passed on fix/retry-backoff with zero contention.',
-				reply_to: 'msg-101',
-				status: 'woke',
+				id: 'bcast-200',
+				broadcast_id: 'bcast-200',
+				is_broadcast: true,
+				to_all: true,
+				from: 'ws-conductor01',
+				from_name: 'conductor',
+				from_agent: 'claude',
+				from_thread_id: 'thr-conductor',
+				from_branch: 'main',
+				to: '@all',
+				to_name: '3 peers',
+				recipients: [
+					{
+						id: 'ws-auth01',
+						name: 'auth-builder',
+						agent: 'claude',
+						thread_id: 'thr-auth-builder',
+						status: 'replied'
+					},
+					{
+						id: 'ws-perf02',
+						name: 'perf-profiler',
+						agent: 'codex',
+						thread_id: 'thr-perf-profiler',
+						status: 'queued'
+					},
+					{
+						id: 'tmux-docs03',
+						name: 'docs-writer',
+						agent: 'opencode',
+						status: 'delivered'
+					}
+				],
+				timestamp: iso(-130),
+				preview: 'Contract freeze: RefreshToken stays idempotent behind per-session singleflight.',
+				body: 'Contract freeze: `RefreshToken` stays idempotent behind per-session singleflight. Hold benchmarks and docs updates until `auth-builder` reports green.',
+				status: 'delivered',
 				thread_id: 'thr-conductor'
 			}
 		],
@@ -373,7 +451,6 @@ async function startCommsHarness(): Promise<CommsHarness> {
 	};
 
 	const sseClients = new Set<ServerResponse>();
-	const sendRequests: CommsHarness['sendRequests'] = [];
 
 	const sendJSON = (
 		req: IncomingMessage,
@@ -417,8 +494,6 @@ async function startCommsHarness(): Promise<CommsHarness> {
 			client.write(frame);
 		}
 	};
-
-	let msgSeq = 200;
 
 	const apiServer = http.createServer(async (req, res) => {
 		const origin = req.headers.origin;
@@ -531,94 +606,15 @@ async function startCommsHarness(): Promise<CommsHarness> {
 				sendJSON(req, res, 200, relayState);
 				return;
 			}
-			if (sub === 'agents/relay/send' && req.method === 'POST') {
-				const body = JSON.parse((await readBody(req)) || '{}') as {
-					to?: string;
-					targets?: string[];
-					text: string;
-					reply_to?: string;
-				};
-				sendRequests.push(body);
-				const id = `msg-${++msgSeq}`;
-				const isBcast = body.to === '@all' || (Array.isArray(body.targets) && body.targets.length > 1);
-				if (isBcast) {
-					const recipients = relayState.peers.map((p) => ({
-						id: p.id,
-						name: p.name,
-						agent: p.agent,
-						thread_id: p.thread_id,
-						status: 'delivered' as const
-					}));
-					const msg = {
-						id,
-						broadcast_id: id,
-						is_broadcast: true,
-						to_all: true,
-						from: 'workspace',
-						from_name: 'You',
-						to: '@all',
-						to_name: `All peers (${recipients.length})`,
-						recipients,
-						timestamp: new Date().toISOString(),
-						preview: body.text,
-						body: body.text,
-						reply_to: body.reply_to,
-						status: 'delivered' as const
-					};
-					relayState.messages.push(msg);
-					broadcastSSE('relay.message', msg);
-					sendJSON(req, res, 200, {
-						ok: true,
-						msg_id: id,
-						to: '@all',
-						to_name: msg.to_name,
-						status: 'delivered',
-						broadcast: true,
-						recipients,
-						message: msg
-					});
-					return;
-				}
-
-				const target = relayState.peers.find((p) => p.id === body.to || p.name === body.to);
-				const msg = {
-					id,
-					from: 'workspace',
-					from_name: 'You',
-					to: target?.id || body.to || '',
-					to_name: target?.name || body.to || '',
-					to_agent: target?.agent,
-					to_thread_id: target?.thread_id,
-					to_branch: target?.branch,
-					timestamp: new Date().toISOString(),
-					preview: body.text,
-					body: body.text,
-					reply_to: body.reply_to,
-					status: 'delivered' as const,
-					thread_id: target?.thread_id
-				};
-				relayState.messages.push(msg);
-				broadcastSSE('relay.message', msg);
-				sendJSON(req, res, 200, {
-					ok: true,
-					msg_id: id,
-					to: msg.to,
-					to_name: msg.to_name,
-					status: 'delivered',
-					thread_id: msg.to_thread_id,
-					message: msg
-				});
-				return;
-			}
 			if (sub === 'agents') {
 				sendJSON(req, res, 200, {
 					agents: [
 						{
-							kind: 'agy',
-							label: 'Antigravity',
+							kind: 'claude',
+							label: 'Claude Code',
 							installed: true,
-							default_model: 'gemini-3-pro',
-							models: [{ id: 'gemini-3-pro', label: 'Gemini 3 Pro' }]
+							default_model: 'claude-sonnet-4-6',
+							models: [{ id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' }]
 						},
 						{
 							kind: 'codex',
@@ -685,11 +681,7 @@ async function startCommsHarness(): Promise<CommsHarness> {
 	return {
 		webURL,
 		projectId,
-		sendRequests,
 		broadcastSSE,
-		setRelayEnabled(enabled: boolean) {
-			relayState.relay_enabled = enabled;
-		},
 		async close() {
 			for (const client of sseClients) {
 				client.end();
@@ -726,19 +718,24 @@ async function setColorTheme(page: Page, mode: 'light' | 'dark'): Promise<void> 
 	await page.waitForTimeout(150);
 }
 
-test.describe('Workspace Agent Comms UI & live SSE relay delivery (I-2340..I-2342)', () => {
+test.describe('Workspace inline thought-style peer disclosures (I-2347)', () => {
 	test.setTimeout(90_000);
 
-	test('renders in-thread PeerMessageCard + PeerSendCard, full-canvas Agent Comms with live SSE & broadcast, and compact Inspector summary', async ({
+	test('renders collapsed-by-default inline peer disclosures, live SSE delivery status, thread jump, and zero Comms/Inspector Agents chrome', async ({
 		page
 	}) => {
-		const h = await startCommsHarness();
+		const h = await startInlinePeerHarness();
 		const shotDir = process.env.COMMS_SCREENSHOT_DIR || '';
 		if (shotDir) {
 			fs.mkdirSync(shotDir, { recursive: true });
 		}
 		const snap = async (name: string) => {
 			if (!shotDir) return;
+			const vp = page.viewportSize();
+			if (vp) {
+				await page.mouse.move(vp.width - 8, 8);
+				await page.waitForTimeout(120);
+			}
 			await page.screenshot({ path: path.join(shotDir, `${name}.png`), fullPage: false });
 		};
 
@@ -750,181 +747,117 @@ test.describe('Workspace Agent Comms UI & live SSE relay delivery (I-2340..I-234
 			await signInOnHarness(page, h.webURL);
 			await page.goto(`${h.webURL}/workspace/kanali`);
 
-			// 1. In-thread outgoing PeerSendCard on thr-conductor with live SSE delivery upgrade.
-			const sendCard = page.getByTestId('peer-send-card');
-			await expect(sendCard).toBeVisible({ timeout: 10_000 });
-			await expect(sendCard).toContainText('codex-tests');
-			await expect(sendCard).toContainText('Queued');
+			// 1. Verify standalone Agent Comms & Inspector Agents chrome are completely gone.
+			const msgDisclosure = page.getByTestId('peer-message-card');
+			await expect(msgDisclosure).toBeVisible({ timeout: 10_000 });
+			await expect(page.locator('.rail-comms-btn')).toHaveCount(0);
+			await expect(page.locator('.comms-hdr-btn')).toHaveCount(0);
+			await expect(page.getByTestId('agent-comms-view')).toHaveCount(0);
+			await expect(page.getByTestId('agent-relay-panel')).toHaveCount(0);
+			await expect(page.getByRole('button', { name: /Agent Comms|Comms/i })).toHaveCount(0);
 
-			// Stream a live SSE relay.delivery upgrade (queued -> woke) without reload.
-			h.broadcastSSE('relay.delivery', { id: 'msg-101', status: 'woke' });
-			await expect(sendCard).toContainText('Woke', { timeout: 5_000 });
+			// 2. Verify all four inline peer disclosures render alongside the thinking block and start COLLAPSED by default.
+			const sendCards = page.getByTestId('peer-send-card');
+			const waitCard = page.getByTestId('peer-wait-card');
+			await expect(sendCards).toHaveCount(2);
+			await expect(waitCard).toHaveCount(1);
+			await expect(page.getByTestId('peer-fold-body')).toHaveCount(0);
 
-			// 2. Click "Open thread" on PeerSendCard -> jumps to thr-codex-tests showing PeerMessageCard + outgoing reply PeerSendCard.
-			await sendCard.getByRole('button', { name: 'Open thread' }).click();
-			const msgCard = page.getByTestId('peer-message-card');
-			await expect(msgCard).toBeVisible({ timeout: 10_000 });
-			await expect(msgCard).toContainText('conductor');
-			await expect(msgCard).toContainText('Run go test -race ./internal/retry/...');
-			await expect(page.getByTestId('peer-send-card')).toContainText('conductor');
+			await expect(msgDisclosure).toContainText('Message from');
+			await expect(msgDisclosure).toContainText('auth-builder');
+			await expect(sendCards.nth(0)).toContainText('Sent to');
+			await expect(sendCards.nth(0)).toContainText('auth-builder');
+			await expect(sendCards.nth(0)).toContainText('Queued');
+			await expect(sendCards.nth(1)).toContainText('Broadcast to');
+			await expect(sendCards.nth(1)).toContainText('3 peers');
+			await expect(sendCards.nth(1)).toContainText('Delivered');
+			await expect(waitCard).toContainText('Reply from');
+			await expect(waitCard).toContainText('auth-builder');
 
-			// Capture desktop 1x screenshots of in-thread PeerMessageCard + PeerSendCard (light + dark).
+			// 3. Stream live SSE relay.delivery upgrade (queued -> replied) without reload.
+			h.broadcastSSE('relay.delivery', { id: 'msg-201', status: 'replied' });
+			await expect(sendCards.nth(0)).toContainText('Replied', { timeout: 5_000 });
+
+			// Capture desktop 1x collapsed screenshots (light + dark) and run visual audit.
 			await setColorTheme(page, 'light');
-			await snap('desktop-1440-light-thread-cards');
+			expect(await auditWorkspaceVisualHealth(page)).toEqual([]);
+			await snap('desktop-1440-light-collapsed');
+
 			await setColorTheme(page, 'dark');
-			await snap('desktop-1440-dark-thread-cards');
+			expect(await auditWorkspaceVisualHealth(page)).toEqual([]);
+			await snap('desktop-1440-dark-collapsed');
 
-			// 3. Stream an own-origin (workspace) message first -> must NOT increment unread badge.
-			h.broadcastSSE('relay.message', {
-				id: 'msg-own-check',
-				from: 'workspace',
-				from_name: 'You',
-				to: 'ws-conductor01',
-				to_name: 'conductor',
-				to_agent: 'agy',
-				to_thread_id: 'thr-conductor',
-				timestamp: new Date().toISOString(),
-				preview: 'Own steering note should not trigger unread badge.',
-				body: 'Own steering note should not trigger unread badge.',
-				status: 'delivered'
-			});
-			await page.waitForTimeout(200);
-			await expect(page.locator('.rail-comms-badge.is-unread')).toHaveCount(0);
+			// 4. Expand all inline peer disclosures AND the thinking block to verify clean borderless prose.
+			await msgDisclosure.getByTestId('peer-fold-toggle').click();
+			await page.locator('.step-trigger').first().click();
+			await sendCards.nth(0).getByTestId('peer-fold-toggle').click();
+			await sendCards.nth(1).getByTestId('peer-fold-toggle').click();
+			await waitCard.getByTestId('peer-fold-toggle').click();
 
-			// Now stream a peer SSE relay.message while viewing a thread -> increments LeftRail unread badge.
-			h.broadcastSSE('relay.message', {
-				id: 'msg-103',
-				from: 'tmux-claude03',
-				from_name: 'claude-ops',
-				from_agent: 'claude',
-				from_branch: 'ops/deploy',
-				to: 'ws-conductor01',
-				to_name: 'conductor',
-				to_agent: 'agy',
-				to_thread_id: 'thr-conductor',
-				timestamp: new Date().toISOString(),
-				preview: 'Staging ALB idle timeout confirmed at 60s. Holding deploy until keepalive patch lands.',
-				body: 'Staging ALB idle timeout confirmed at 60s. Holding deploy until keepalive patch lands.',
-				status: 'delivered'
-			});
-			await expect(page.locator('.rail-comms-badge.is-unread')).toHaveText('1', { timeout: 5_000 });
+			await expect(page.getByTestId('peer-fold-body')).toHaveCount(4);
+			await expect(msgDisclosure).toContainText('Found a lock-ordering race in RefreshToken');
+			await expect(sendCards.nth(0)).toContainText('use singleflight keyed by session ID');
+			await expect(sendCards.nth(1)).toContainText('Recipients:');
+			await expect(sendCards.nth(1)).toContainText('auth-builder (replied)');
+			await expect(sendCards.nth(1)).toContainText('perf-profiler (queued)');
+			await expect(sendCards.nth(1)).toContainText('docs-writer (delivered)');
+			await expect(waitCard).toContainText('All 28 go test -race ./internal/auth/... tests passed');
+			// Ensure raw JSON is never shown for agent_wait replies.
+			await expect(waitCard).not.toContainText('"kind"');
+			await expect(waitCard).not.toContainText('"reply_to"');
 
-			// 4. Open dedicated full-canvas Agent Comms view from LeftRail.
-			await page.locator('.rail-comms-btn').click();
-			const commsView = page.getByTestId('agent-comms-view');
-			await expect(commsView).toBeVisible({ timeout: 5_000 });
-			await expect(commsView).toContainText('All activity');
-			await expect(commsView).toContainText('Staging ALB idle timeout confirmed at 60s.');
-			await expect(commsView).toContainText('conductor is working');
-
-			// Capture desktop 1x screenshots of Agent Comms (All activity, light + dark).
+			// Capture desktop 1x expanded screenshots (light + dark).
 			await setColorTheme(page, 'light');
-			await snap('desktop-1440-light-comms-all');
+			await snap('desktop-1440-light-expanded');
 			await setColorTheme(page, 'dark');
-			await snap('desktop-1440-dark-comms-all');
+			await snap('desktop-1440-dark-expanded');
 
-			// 5. Switch to 1-to-1 pair conversation (codex-tests <-> conductor).
-			await commsView.getByRole('button', { name: /codex-tests ↔ conductor/i }).first().click();
-			await expect(commsView.locator('.comms-channel-title')).toHaveText('codex-tests ↔ conductor');
-			await expect(commsView).toContainText('All 42 race tests passed');
-			await expect(commsView).not.toContainText('Schema freeze on relay SSE events.');
-			await setColorTheme(page, 'light');
-			await snap('desktop-1440-light-comms-pair');
-
-			// 6. From the pair conversation, choose @all in composer and send a broadcast:
-			// verifies workspaceStore.commsChannel cleanly switches to Broadcasts (Svelte 5 $derived fix)
-			// and persists across close/reopen.
-			await commsView.locator('.comms-target-select').selectOption('@all');
-			await commsView.locator('.comms-textarea').fill('Proceed with staging rollout once CI finishes.');
-			await commsView.getByRole('button', { name: 'Send', exact: true }).click();
-			await expect(commsView.locator('.comms-channel-title')).toHaveText('Broadcasts', {
-				timeout: 5_000
-			});
-			await expect(commsView).toContainText('Schema freeze on relay SSE events.');
-			await expect(commsView).toContainText('Proceed with staging rollout once CI finishes.', {
-				timeout: 5_000
-			});
-			expect(h.sendRequests.at(-1)?.to).toBe('@all');
-			await setColorTheme(page, 'dark');
-			await snap('desktop-1440-dark-comms-broadcasts');
-
-			// 7. Return to thread and open compact Inspector AgentRelayPanel -> click Open Comms.
-			await commsView.getByRole('button', { name: 'Back to thread' }).click();
-			await expect(page.getByTestId('peer-message-card')).toBeVisible();
-			await page.getByRole('button', { name: 'Machine', exact: true }).click();
-			await page.getByRole('button', { name: 'Machine actions' }).click();
-			await page.getByRole('menuitem', { name: 'Agents' }).click();
-			const relayPanel = page.getByTestId('agent-relay-panel');
-			await expect(relayPanel).toBeVisible({ timeout: 5_000 });
-			await expect(relayPanel).toContainText('conductor');
-			await expect(relayPanel).toContainText('Workspace');
-			await expect(relayPanel).toContainText('tmux');
-			await setColorTheme(page, 'light');
-			await snap('desktop-1440-light-inspector-relay');
-			await setColorTheme(page, 'dark');
-			await snap('desktop-1440-dark-inspector-relay');
-
-			await relayPanel.getByRole('button', { name: 'Open Comms' }).first().click();
-			await expect(page.getByTestId('agent-comms-view')).toBeVisible();
-			// Confirm Broadcasts channel persisted in workspaceStore across close/reopen.
-			await expect(page.getByTestId('agent-comms-view').locator('.comms-channel-title')).toHaveText(
-				'Broadcasts'
-			);
-
-			// 8. Verify responsive 390x844 mobile viewport in both light and dark themes.
+			// 5. Verify mobile 390x844 (collapsed light + expanded dark) with zero horizontal overflow.
+			// Switching into the mobile shell remounts AgentCanvas, starting all disclosures collapsed.
 			await page.setViewportSize({ width: 390, height: 844 });
 			await page.waitForTimeout(200);
-			const mobComms = page.getByTestId('agent-comms-view');
-			await expect(mobComms).toBeVisible();
-			const overflowX = await page.evaluate(
+			await expect(page.getByTestId('peer-fold-body')).toHaveCount(0);
+			await setColorTheme(page, 'light');
+			const mobCollapsedOverflow = await page.evaluate(
 				() => document.documentElement.scrollWidth - window.innerWidth
 			);
-			expect(overflowX).toBeLessThanOrEqual(2);
-			// Open mobile Peers drawer and exit cleanly via its Close button (P1-7 regression).
-			await mobComms.getByRole('button', { name: /Peers \(3\)/ }).click();
-			const closePeersBtn = mobComms.getByRole('button', { name: 'Back to messages' });
-			await expect(closePeersBtn).toBeVisible();
-			await closePeersBtn.click();
-			await expect(closePeersBtn).toBeHidden();
+			expect(mobCollapsedOverflow).toBeLessThanOrEqual(2);
+			await snap('mobile-390-light-collapsed');
 
-			// Capture mobile Comms in light and dark themes.
-			await setColorTheme(page, 'light');
-			await snap('mobile-390-light-comms');
+			// Expand all peer disclosures + thinking block on mobile for the dark expanded capture.
+			await msgDisclosure.getByTestId('peer-fold-toggle').click();
+			await page.locator('.step-trigger').first().click();
+			await sendCards.nth(0).getByTestId('peer-fold-toggle').click();
+			await sendCards.nth(1).getByTestId('peer-fold-toggle').click();
+			await waitCard.getByTestId('peer-fold-toggle').click();
+			await expect(page.getByTestId('peer-fold-body')).toHaveCount(4);
 			await setColorTheme(page, 'dark');
-			await snap('mobile-390-dark-comms');
+			const mobExpandedOverflow = await page.evaluate(
+				() => document.documentElement.scrollWidth - window.innerWidth
+			);
+			expect(mobExpandedOverflow).toBeLessThanOrEqual(2);
+			await snap('mobile-390-dark-expanded');
 
-			// Back to thread on mobile via TopHeader Comms toggle (single header back affordance).
-			await page.getByRole('button', { name: 'Back to thread' }).click();
-			await expect(page.getByTestId('peer-message-card')).toBeVisible();
-			await setColorTheme(page, 'light');
-			await snap('mobile-390-light-thread-cards');
-			await setColorTheme(page, 'dark');
-			await snap('mobile-390-dark-thread-cards');
-
-			// 9. Verify relay_enabled: false consistently disables composers in both Comms and Inspector.
+			// 6. Back to desktop: verify Machine Inspector overflow menu has NO Agents item.
 			await page.setViewportSize({ width: 1440, height: 900 });
-			h.setRelayEnabled(false);
-			await page.locator('.rail-comms-btn').click();
-			const commsOff = page.getByTestId('agent-comms-view');
-			await commsOff.getByRole('button', { name: 'Refresh peer messages' }).click();
-			await expect(commsOff).toContainText('Relay off', { timeout: 5_000 });
-			await expect(commsOff.locator('.comms-textarea')).toBeDisabled();
-			await expect(commsOff.locator('.comms-textarea')).toHaveAttribute(
-				'placeholder',
-				'Agent relay is turned off on this machine'
-			);
-			await expect(commsOff.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
-			await expect(commsOff.locator('.comms-target-select')).toBeDisabled();
-			await commsOff.getByRole('button', { name: 'Back to thread' }).click();
-			const inspectorOff = page.getByTestId('agent-relay-panel');
-			await expect(inspectorOff).toBeVisible({ timeout: 5_000 });
-			await expect(inspectorOff.locator('.ar-textarea')).toBeDisabled();
-			await expect(inspectorOff.locator('.ar-textarea')).toHaveAttribute(
-				'placeholder',
-				'Agent relay is turned off on this machine'
-			);
-			await expect(inspectorOff.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
-			await expect(inspectorOff.locator('.ar-select')).toBeDisabled();
+			await page.waitForTimeout(150);
+			await page.getByRole('button', { name: 'Machine', exact: true }).click();
+			await page.getByRole('button', { name: 'Machine actions' }).click();
+			await expect(page.getByRole('menuitem', { name: 'Snapshots' })).toBeVisible();
+			await expect(page.getByRole('menuitem', { name: 'Automations' })).toBeVisible();
+			await expect(page.getByRole('menuitem', { name: 'Agents' })).toHaveCount(0);
+			await page.keyboard.press('Escape');
+
+			// 7. Click peer name link (`auth-builder`) to jump straight to their Workspace thread.
+			await msgDisclosure.getByTestId('peer-thread-link').click();
+			await expect(page.getByTestId('peer-message-card')).toContainText('Reply from', {
+				timeout: 10_000
+			});
+			await expect(page.getByTestId('peer-message-card')).toContainText('conductor');
+			// Verify turn_ended agent_wait renders as quiet 1-line muted row, while timeout stays in WorkLogFold.
+			await expect(page.getByTestId('peer-wait-card')).toHaveCount(1);
+			await expect(page.getByTestId('peer-wait-card')).toContainText('perf-profiler');
+			await expect(page.getByTestId('peer-wait-card')).toContainText('finished turn');
 
 			expect(pageErrors).toEqual([]);
 		} finally {

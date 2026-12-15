@@ -15,7 +15,11 @@
 		type MarkdownFileClick
 	} from '$lib/workspace/markdown';
 	import { workspaceMode } from '$lib/workspace/mode.svelte';
-	import { isPeerSendToolStep, parseTurnPeerMessage } from '$lib/workspace/relayUi';
+	import {
+		isPeerSendToolStep,
+		parsePeerWaitStep,
+		parseTurnPeerMessage
+	} from '$lib/workspace/relayUi';
 	import { formatModelName, workspaceStore } from '$lib/workspace/store.svelte';
 	import { splitStableMarkdownBlocks } from '$lib/workspace/streamingMarkdown';
 	import type {
@@ -32,6 +36,7 @@
 	import ComposerBar from './ComposerBar.svelte';
 	import PeerMessageCard from './PeerMessageCard.svelte';
 	import PeerSendCard from './PeerSendCard.svelte';
+	import PeerWaitCard from './PeerWaitCard.svelte';
 	import RewindDialog from './RewindDialog.svelte';
 	import SubagentActivityStrip from './SubagentActivityStrip.svelte';
 	import TriggerOriginCard from './TriggerOriginCard.svelte';
@@ -283,6 +288,7 @@
 	type TurnSegment =
 		| { kind: 'steps'; id: string; steps: ToolStep[] }
 		| { kind: 'peer_send'; id: string; step: ToolStep }
+		| { kind: 'peer_wait'; id: string; step: ToolStep }
 		| { kind: 'text'; id: string; text: string };
 
 	const turnSegmentsCache = new WeakMap<
@@ -328,6 +334,13 @@
 				segments.push({
 					kind: 'peer_send',
 					id: `${turn.id}-peer-${st.id}`,
+					step: st
+				});
+			} else if (parsePeerWaitStep(st)) {
+				flushSteps();
+				segments.push({
+					kind: 'peer_wait',
+					id: `${turn.id}-peerwait-${st.id}`,
 					step: st
 				});
 			} else {
@@ -1573,6 +1586,8 @@
 								/>
 							{:else if seg.kind === 'peer_send'}
 								<PeerSendCard step={seg.step} machine={thread?.machine} />
+							{:else if seg.kind === 'peer_wait'}
+								<PeerWaitCard step={seg.step} machine={thread?.machine} />
 							{:else if isTurnActive && segIdx === turnSegments.length - 1}
 								{@const mdBlocks = splitStableMarkdownBlocks(seg.text)}
 								{#each mdBlocks as block, blockIdx (`${seg.id}:b:${blockIdx}`)}

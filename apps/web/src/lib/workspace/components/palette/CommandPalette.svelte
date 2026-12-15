@@ -330,15 +330,6 @@
 				}
 			},
 			{
-				id: 'act:comms',
-				group: 'Actions',
-				title: 'Open Agent Comms',
-				subtitle: 'Live peer messages, pair conversations, and broadcasts',
-				keywords: 'comms messages relay peers agents broadcast chat dm',
-				icon: 'message',
-				run: () => workspaceStore.openComms()
-			},
-			{
 				id: 'act:preview',
 				group: 'Actions',
 				title: 'Open preview',
@@ -399,15 +390,6 @@
 				keywords: 'automations webhooks triggers schedules cron',
 				icon: 'bolt',
 				run: () => openMachineTab('automations')
-			},
-			{
-				id: 'act:agents',
-				group: 'Actions',
-				title: 'Agents',
-				subtitle: 'Installed agents and defaults',
-				keywords: 'agents claude codex gemini models settings',
-				icon: 'sliders',
-				run: () => openMachineTab('agents')
 			},
 			{
 				id: 'act:theme',
